@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+
+# 個人設定・運用データ（リポジトリに含めない）
+config.json
+data/
+*.sqlite3

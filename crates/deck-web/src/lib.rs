@@ -1,0 +1,16 @@
+//! Web の画面（Leptos、CSR）。deck-service の API を呼ぶだけで、書き込みは持たない。
+//!
+//! 移植中の骨格。実装はモジュール単位で移していく。
+
+/// 骨格がビルドできることの確認用。
+pub fn placeholder() -> &'static str {
+    "deck-web"
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn placeholder_returns_crate_name() {
+        assert_eq!(super::placeholder(), "deck-web");
+    }
+}

@@ -1,0 +1,32 @@
+{
+    "_comment": "設定ファイルの雛形。コピーして config.json を作り、自分の環境に合わせて書き換える。config.json はリポジトリに含めない。移植中のため項目は今後変わる可能性がある。",
+    "bind": [
+        "127.0.0.1:18765"
+    ],
+    "data_dir": "/path/to/projectdeck-data",
+    "host_id": "my-host",
+    "worktree_root": "/path/to/worktrees",
+    "repos": {
+        "owner/example-repo": "/path/to/example-repo"
+    },
+    "devices": [
+        {
+            "id": "my-device",
+            "name": "My Device",
+            "kind": "other"
+        }
+    ],
+    "projects": [
+        {
+            "id": "example-project",
+            "name": "Example Project",
+            "column": "in_progress",
+            "repos": [
+                {
+                    "owner": "owner",
+                    "name": "example-repo"
+                }
+            ]
+        }
+    ]
+}
