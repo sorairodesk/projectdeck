@@ -1,0 +1,203 @@
+//! 送る欄の順番待ちの表。
+
+use deck_api::{CoordinatorId, QueuedMessageId, SessionId};
+use rusqlite::{Row, params};
+
+use super::SqliteStore;
+use super::read::many;
+use super::value::time;
+use crate::{QueueTarget, QueuedRecord, SendQueueStore, StoreError};
+
+fn columns(target: &QueueTarget) -> (&'static str, &str) {
+    match target {
+        QueueTarget::Session(id) => ("session", &id.0),
+        QueueTarget::Coordinator(id) => ("coordinator", &id.0),
+    }
+}
+
+fn target_of(kind: &str, id: String) -> Result<QueueTarget, StoreError> {
+    match kind {
+        "session" => Ok(QueueTarget::Session(SessionId(id))),
+        "coordinator" => Ok(QueueTarget::Coordinator(CoordinatorId(id))),
+        other => Err(StoreError::Io(format!("知らない送り先の種類: {other}"))),
+    }
+}
+
+fn record(row: &Row<'_>) -> Result<QueuedRecord, StoreError> {
+    let kind: String = row.get("target_kind")?;
+    Ok(QueuedRecord {
+        id: QueuedMessageId(row.get("id")?),
+        target: target_of(&kind, row.get("target")?)?,
+        text: row.get("text")?,
+        queued_at: time(row.get("queued_at")?)?,
+    })
+}
+
+impl SendQueueStore for SqliteStore {
+    fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError> {
+        let (kind, id) = columns(target);
+        many(
+            &self.connection,
+            "SELECT * FROM send_queue WHERE target_kind = ?1 AND target = ?2 ORDER BY seq",
+            params![kind, id],
+            record,
+        )
+    }
+
+    fn queue_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
+        many(
+            &self.connection,
+            "SELECT target_kind, target FROM send_queue GROUP BY target_kind, target
+             ORDER BY min(seq)",
+            [],
+            |row| target_of(&row.get::<_, String>(0)?, row.get(1)?),
+        )
+    }
+
+    fn queued_message(&self, id: &QueuedMessageId) -> Result<Option<QueuedRecord>, StoreError> {
+        let mut found = many(
+            &self.connection,
+            "SELECT * FROM send_queue WHERE id = ?1",
+            [&id.0],
+            record,
+        )?;
+        Ok(found.pop())
+    }
+
+    fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
+        let (kind, target) = columns(&record.target);
+        self.connection.execute(
+            "INSERT INTO send_queue(id, target_kind, target, text, queued_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET text = excluded.text",
+            params![
+                record.id.0,
+                kind,
+                target,
+                record.text,
+                record.queued_at.unix_secs()
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError> {
+        let removed = self
+            .connection
+            .execute("DELETE FROM send_queue WHERE id = ?1", [&id.0])?;
+        Ok(removed > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::Timestamp;
+
+    use super::*;
+    use crate::fake::MemoryStore;
+    use crate::{DeckStore, StoreLocation};
+
+    fn queued(id: &str, target: QueueTarget, text: &str, secs: i64) -> QueuedRecord {
+        QueuedRecord {
+            id: QueuedMessageId(id.into()),
+            target,
+            text: text.into(),
+            queued_at: Timestamp::from_unix_secs(secs).unwrap(),
+        }
+    }
+
+    fn check(store: &mut dyn DeckStore) {
+        let s1 = QueueTarget::Session(SessionId("s1".into()));
+        let dot = QueueTarget::Coordinator(CoordinatorId("global".into()));
+        assert!(store.queue_targets().unwrap().is_empty());
+        // 同じ秒に足しても、足した順に並ぶ。
+        store
+            .put_queued_message(&queued("q1", s1.clone(), "一つ目", 10))
+            .unwrap();
+        store
+            .put_queued_message(&queued("q2", dot.clone(), "dot へ", 10))
+            .unwrap();
+        store
+            .put_queued_message(&queued("q3", s1.clone(), "二つ目", 10))
+            .unwrap();
+        assert_eq!(
+            store.queue_targets().unwrap(),
+            vec![s1.clone(), dot.clone()]
+        );
+
+        // 書き直しても並びと時刻は変えない。
+        let mut edited = queued("q1", s1.clone(), "一つ目（直した）", 99);
+        store.put_queued_message(&edited).unwrap();
+        edited.queued_at = Timestamp::from_unix_secs(10).unwrap();
+        assert_eq!(
+            store.queued_messages(&s1).unwrap(),
+            vec![edited.clone(), queued("q3", s1.clone(), "二つ目", 10)]
+        );
+        assert_eq!(
+            store.queued_message(&QueuedMessageId("q1".into())).unwrap(),
+            Some(edited)
+        );
+
+        assert!(
+            store
+                .remove_queued_message(&QueuedMessageId("q1".into()))
+                .unwrap()
+        );
+        assert!(
+            !store
+                .remove_queued_message(&QueuedMessageId("q1".into()))
+                .unwrap()
+        );
+        assert_eq!(
+            store.queued_message(&QueuedMessageId("q1".into())).unwrap(),
+            None
+        );
+        assert_eq!(
+            store.queued_messages(&dot).unwrap(),
+            vec![queued("q2", dot.clone(), "dot へ", 10)]
+        );
+        // 送り先の並びは、残っているいちばん古い発言の順。
+        assert_eq!(
+            store.queue_targets().unwrap(),
+            vec![dot.clone(), s1.clone()]
+        );
+        assert!(
+            store
+                .remove_queued_message(&QueuedMessageId("q2".into()))
+                .unwrap()
+        );
+        assert!(
+            store
+                .remove_queued_message(&QueuedMessageId("q3".into()))
+                .unwrap()
+        );
+        assert!(store.queue_targets().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sqlite_keeps_the_send_queue_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        };
+        let mut store = SqliteStore::open(location.clone()).unwrap();
+        check(&mut store);
+        // 開き直しても残る。
+        let target = QueueTarget::Session(SessionId("s9".into()));
+        store
+            .put_queued_message(&queued("q9", target.clone(), "残る", 20))
+            .unwrap();
+        drop(store);
+        let store = SqliteStore::open(location).unwrap();
+        assert_eq!(
+            store.queued_messages(&target).unwrap(),
+            vec![queued("q9", target, "残る", 20)]
+        );
+    }
+
+    #[test]
+    fn memory_keeps_the_send_queue_in_order() {
+        check(&mut MemoryStore::default());
+    }
+}

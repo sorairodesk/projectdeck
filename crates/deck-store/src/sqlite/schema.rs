@@ -1,0 +1,760 @@
+//! 表の定義と版の移行。
+//!
+//! 出来事は [`events`] の1行と、種類ごとの表の行（`rev` が同じ）に分けて持つ。企画・作業・
+//! セッションは版（`*_versions`）を残し、今の状態は最新の版を指す行（`projects` など）で表す。
+//! このため、出来事の記録と今の状態で同じ値を二重に持たない。
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::{SchemaVersion, StoreError};
+
+/// Deck の保存の形式の印（`PRAGMA application_id`）。旧実装の `catalog.sqlite3` は 0 のままで、
+/// `user_version` が重なるため、この印で見分ける。
+pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
+
+/// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
+pub(crate) const MIGRATIONS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
+    V22,
+];
+
+pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
+
+/// 企画の種類のタグ。表を足すだけで、既存の企画は種類なしになる。色は保存せず、読むときに
+/// `deck_api::project_tone` で作る。
+const V15: &str = "
+CREATE TABLE project_version_kinds (
+    rev INTEGER NOT NULL REFERENCES project_versions(rev),
+    pos INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+";
+
+/// PR の CI と、取得元の状態の「送っていない変更の件数」。列を足すだけで、既存の行は値なしになる。
+const V12: &str = "
+ALTER TABLE work_versions ADD COLUMN pr_ci TEXT;
+ALTER TABLE source_status_events ADD COLUMN held_writes INTEGER;
+";
+
+/// 企画の Active とアイコンの版。列を足すだけで、既存の企画は Active、アイコンなしになる。
+/// アイコンの画像は表に入れず、[`crate::IconStore`] のファイルに置く。
+const V6: &str = "
+ALTER TABLE project_versions ADD COLUMN active INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE project_versions ADD COLUMN icon_version TEXT;
+";
+
+/// スレッドの起点と、スレッドの会話のセッション。列と表を足すだけで、既存のスレッドは企画の
+/// チャンネルの、起点の発言がないスレッドになる。
+///
+/// - `threads.track` が NULL なら企画（`project`）のチャンネル、そうでなければその Track のチャンネル。
+/// - `origin_session` と `origin_seq` は起点の発言。両方あるか、両方 NULL。
+/// - `thread_sessions` は1つのスレッドに1行で、`event_rev` は出来事の再送に使う。
+const V16: &str = "
+ALTER TABLE threads ADD COLUMN track TEXT;
+ALTER TABLE threads ADD COLUMN origin_session TEXT;
+ALTER TABLE threads ADD COLUMN origin_seq INTEGER;
+CREATE TABLE thread_sessions (
+    event_rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    thread TEXT NOT NULL UNIQUE REFERENCES threads(id),
+    session TEXT NOT NULL
+);
+";
+
+/// Track（Issue・PR・書類・会話をまとめた単位）と、GitHub Projects への反映。表を足すだけ。
+///
+/// - `track_versions` などは Work と同じ版ごとの記録で、`tracks` が今の版を指す。カードの計算した欄
+///   （`activity` など）は持たず、deck-service が読むときに計算する。行は消さず、しまった Track は
+///   `archived_at` に時刻が入る。
+/// - `track_items` は（owner、repo、番号）から、しまっていない Track を引く。1つの Issue・PR は高々1つの
+///   Track に入る。owner と repo は小文字にそろえて入れる。
+/// - セッションと Track の紐づけは `bindings` の `target_kind = 'track'` で、Track の id を `project` に入れる。
+/// - `board_items` は GitHub Projects の項目の対応、`board_outbox` は GitHub へ書く列の変更の待ち行列。
+///   どちらも Project（`board_owner`、`board_number`）ごとに分ける。`seq` は AUTOINCREMENT で、消した番号を
+///   使い回さない（送っている間に積み直した変更を見分ける）。
+const V11: &str = "
+CREATE TABLE track_versions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    title TEXT NOT NULL,
+    board_column TEXT NOT NULL,
+    priority TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    archived_at INTEGER
+);
+CREATE TABLE track_version_tags (
+    rev INTEGER NOT NULL REFERENCES track_versions(rev),
+    pos INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+CREATE TABLE track_version_links (
+    rev INTEGER NOT NULL REFERENCES track_versions(rev),
+    pos INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    owner TEXT,
+    repo TEXT,
+    number INTEGER,
+    path TEXT,
+    PRIMARY KEY (rev, pos)
+);
+CREATE TABLE tracks (
+    id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES track_versions(rev)
+);
+CREATE TABLE track_items (
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    track TEXT NOT NULL REFERENCES tracks(id),
+    PRIMARY KEY (owner, repo, number)
+);
+CREATE INDEX track_items_track ON track_items(track);
+
+CREATE TABLE board_items (
+    board_owner TEXT NOT NULL,
+    board_number INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    project_item_id TEXT NOT NULL,
+    status TEXT,
+    github_updated_at INTEGER NOT NULL,
+    PRIMARY KEY (board_owner, board_number, owner, repo, number)
+);
+CREATE TABLE board_outbox (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    board_owner TEXT NOT NULL,
+    board_number INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    board_column TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    next_at INTEGER NOT NULL,
+    last_error TEXT,
+    enqueued_at INTEGER NOT NULL,
+    UNIQUE (board_owner, board_number, owner, repo, number)
+);
+CREATE INDEX board_outbox_next_at ON board_outbox(next_at);
+";
+
+/// スレッドの投稿の下書き。出来事ごとに1行（`event_rev` が主キー）。イベントリプレイのため
+/// 全履歴を残す。投稿ごとの最新の下書きは `event_rev` の最大値で求める。
+const V10: &str = "
+CREATE TABLE thread_post_drafts (
+    event_rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    post_id TEXT NOT NULL REFERENCES thread_posts(id),
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX thread_post_drafts_post_id ON thread_post_drafts(post_id);
+";
+
+/// 報告のスレッド。`thread_created` で1件のスレッドと最初の投稿を作る。`thread_post_added` で
+/// 既存のスレッドに投稿を追加する。既存の報告はスレッドに移行する。
+/// `created_rev`・`event_rev` は出来事の再送に使う。移行した行は `reports` の `rev` を使う。
+const V9: &str = "
+CREATE TABLE threads (
+    id TEXT PRIMARY KEY,
+    created_rev INTEGER NOT NULL,
+    project TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE thread_posts (
+    id TEXT PRIMARY KEY,
+    event_rev INTEGER,
+    thread TEXT NOT NULL REFERENCES threads(id),
+    pos INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    author TEXT,
+    media_kind TEXT,
+    content_type TEXT,
+    size_bytes INTEGER,
+    width INTEGER,
+    height INTEGER,
+    posted_at INTEGER NOT NULL,
+    UNIQUE(thread, pos)
+);
+INSERT INTO threads (id, created_rev, project, title, created_at)
+    SELECT id, rev, project, title, posted_at FROM reports;
+INSERT INTO thread_posts (id, event_rev, thread, pos, body, author, media_kind, content_type, size_bytes, width, height, posted_at)
+    SELECT id, rev, id, 0, summary, author, media_kind, content_type, size_bytes, width, height, posted_at FROM reports;
+";
+
+/// 節目の報告（`report_posted`）。ファイルの本体はデータのフォルダに置き、ここには持たない。
+const V8: &str = "
+CREATE TABLE reports (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL UNIQUE,
+    project TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    author TEXT,
+    posted_at INTEGER NOT NULL,
+    media_kind TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL
+);
+CREATE TABLE report_links (
+    rev INTEGER NOT NULL REFERENCES reports(rev),
+    pos INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+";
+
+/// 企画とセッションのモデルと推論の強さの設定。`agent_settings` は今の値の版を指し、消した先の行は消す。
+const V4: &str = "
+CREATE TABLE agent_settings_events (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    model TEXT,
+    effort TEXT
+);
+CREATE TABLE agent_settings (
+    target_kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    rev INTEGER NOT NULL REFERENCES agent_settings_events(rev),
+    PRIMARY KEY (target_kind, target_id)
+);
+";
+
+/// セッションを起動したときの推論の強さ。列を足すだけで、既存の行は NULL のまま。
+const V7: &str = "
+ALTER TABLE session_versions ADD COLUMN effort TEXT;
+";
+
+/// 統括 dot の索引と世代の履歴。記憶と引き継ぎの本文は Markdown のファイルに置き、ここにはファイル名を
+/// 持つ。表を足すだけ。
+const V5: &str = "
+CREATE TABLE coordinators (
+    id TEXT PRIMARY KEY,
+    project TEXT,
+    created_at INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    session TEXT,
+    generation_started_at INTEGER,
+    used INTEGER NOT NULL,
+    context_tokens INTEGER,
+    last_handoff_at INTEGER,
+    last_handoff_file TEXT,
+    last_error TEXT
+);
+CREATE TABLE coordinator_sessions (
+    coordinator TEXT NOT NULL REFERENCES coordinators(id),
+    session TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    reason TEXT,
+    handoff_file TEXT,
+    PRIMARY KEY (coordinator, session)
+);
+";
+
+/// 権限の確認の `block_id`（入力の全文を取る ID）。列を足すだけで、既存の行は NULL のまま。
+const V3: &str = "
+ALTER TABLE attention ADD COLUMN permission_block_id TEXT;
+";
+
+/// 取得元の状態の出来事（`source_updated`）の中身。今の状態は deck-service がメモリで持つので、
+/// 出来事の記録だけを残す。
+const V2: &str = "
+CREATE TABLE source_status_events (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    source TEXT NOT NULL,
+    state TEXT NOT NULL,
+    last_success_at INTEGER,
+    message TEXT
+);
+";
+
+const V1: &str = "
+-- バックアップから復元するたびに1行増える。以後の rev は floor より後にする。復元の前に配った rev を
+-- 中身の違う出来事に割り当て直すと、クライアントが食い違いに気づけないため。
+CREATE TABLE restores (
+    floor INTEGER NOT NULL
+);
+
+CREATE TABLE events (
+    rev INTEGER PRIMARY KEY,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL
+);
+
+CREATE TABLE project_versions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    board_column TEXT NOT NULL,
+    priority TEXT,
+    updated_at INTEGER
+);
+CREATE TABLE project_version_tags (
+    rev INTEGER NOT NULL REFERENCES project_versions(rev),
+    pos INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+CREATE TABLE project_version_repos (
+    rev INTEGER NOT NULL REFERENCES project_versions(rev),
+    pos INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES project_versions(rev)
+);
+
+CREATE TABLE work_versions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    project TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    board_column TEXT NOT NULL,
+    priority TEXT,
+    pr_number INTEGER,
+    pr_url TEXT,
+    pr_state TEXT,
+    pr_head_sha TEXT,
+    updated_at INTEGER
+);
+CREATE TABLE work_version_tags (
+    rev INTEGER NOT NULL REFERENCES work_versions(rev),
+    pos INTEGER NOT NULL,
+    tag TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+CREATE TABLE works (
+    project TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    rev INTEGER NOT NULL REFERENCES work_versions(rev),
+    PRIMARY KEY (project, owner, repo, issue)
+);
+
+CREATE TABLE session_versions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    role TEXT,
+    owned_pid INTEGER,
+    external_source TEXT,
+    state TEXT NOT NULL,
+    observed_at INTEGER,
+    observed_source TEXT,
+    freshness TEXT NOT NULL,
+    host TEXT NOT NULL,
+    cwd TEXT,
+    name TEXT,
+    model TEXT,
+    permission_mode TEXT,
+    cli_version TEXT,
+    parent TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cost_usd REAL,
+    context_tokens INTEGER,
+    last_message_preview TEXT
+);
+-- observed_at と observed_source は observe で書き換える今の観測。版の側は出来事の時点の値。
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES session_versions(rev),
+    observed_at INTEGER,
+    observed_source TEXT
+);
+
+-- binding_added と binding_removed の中身。どちらかは events.kind で分かる。
+-- 企画への紐づけは owner と repo を空、issue を 0 にする。
+CREATE TABLE binding_events (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    target_kind TEXT NOT NULL,
+    project TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    session TEXT NOT NULL
+);
+CREATE TABLE bindings (
+    target_kind TEXT NOT NULL,
+    project TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    issue INTEGER NOT NULL,
+    session TEXT NOT NULL,
+    rev INTEGER NOT NULL REFERENCES binding_events(rev),
+    PRIMARY KEY (target_kind, project, owner, repo, issue, session)
+);
+
+CREATE TABLE messages (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    session TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    turn_id TEXT,
+    uuid TEXT,
+    parent_uuid TEXT,
+    parent_tool_use_id TEXT,
+    UNIQUE (session, seq)
+);
+CREATE TABLE message_blocks (
+    rev INTEGER NOT NULL REFERENCES messages(rev),
+    pos INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    block_id TEXT,
+    tool_use_id TEXT,
+    name TEXT,
+    text TEXT,
+    is_error INTEGER,
+    shown_chars INTEGER,
+    total_bytes INTEGER,
+    media_type TEXT,
+    omit_reason TEXT,
+    PRIMARY KEY (rev, pos)
+);
+
+CREATE TABLE turns_finished (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    session TEXT NOT NULL,
+    turn_id TEXT,
+    is_error INTEGER NOT NULL,
+    stop_reason TEXT,
+    duration_ms INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cost_usd REAL NOT NULL
+);
+
+-- 判断待ちの回答。開いた出来事か閉じた出来事の rev ごとに持つ。
+CREATE TABLE answers (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    kind TEXT NOT NULL,
+    text TEXT,
+    remember INTEGER
+);
+CREATE TABLE answer_indexes (
+    rev INTEGER NOT NULL REFERENCES answers(rev),
+    pos INTEGER NOT NULL,
+    choice INTEGER NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+-- 開いたときの値。閉じたあとの値は resolution_rev が指す attention_resolutions にある。
+CREATE TABLE attention (
+    id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL UNIQUE REFERENCES events(rev),
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    ask TEXT NOT NULL,
+    multi_select INTEGER NOT NULL,
+    recommended INTEGER,
+    work_project TEXT,
+    work_owner TEXT,
+    work_repo TEXT,
+    work_issue INTEGER,
+    session TEXT,
+    permission_request_id TEXT,
+    permission_tool_name TEXT,
+    permission_tool_use_id TEXT,
+    permission_input_preview TEXT,
+    permission_shown_chars INTEGER,
+    permission_total_bytes INTEGER,
+    permission_blocked_path TEXT,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER,
+    resolution_rev INTEGER REFERENCES attention_resolutions(rev)
+);
+CREATE TABLE attention_options (
+    rev INTEGER NOT NULL REFERENCES attention(rev),
+    pos INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+CREATE TABLE attention_resolutions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL REFERENCES attention(id),
+    status TEXT NOT NULL,
+    resolved_at INTEGER NOT NULL
+);
+
+CREATE TABLE timeline (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    work_project TEXT,
+    work_owner TEXT,
+    work_repo TEXT,
+    work_issue INTEGER,
+    session TEXT
+);
+
+-- 再送の鍵。response はサービスが作った応答の文字列で、保存の側は中身を読まない。
+CREATE TABLE idempotency (
+    key TEXT PRIMARY KEY,
+    response TEXT NOT NULL
+);
+
+-- ここから下は旧形式から移した、新しい型に置き場のないデータ。
+-- issue が 0 の行は企画そのものを指す。
+CREATE TABLE legacy_projects (
+    project TEXT PRIMARY KEY,
+    implementation_project TEXT NOT NULL,
+    next_action TEXT,
+    source_kind TEXT,
+    source_captured_at INTEGER
+);
+CREATE TABLE legacy_evidence_links (
+    project TEXT NOT NULL REFERENCES legacy_projects(project),
+    pos INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    PRIMARY KEY (project, pos)
+);
+CREATE TABLE legacy_issues (
+    project TEXT NOT NULL REFERENCES legacy_projects(project),
+    issue INTEGER NOT NULL,
+    pr_url TEXT,
+    waiting_for_decision INTEGER NOT NULL,
+    decision_reason TEXT,
+    PRIMARY KEY (project, issue)
+);
+CREATE TABLE legacy_codex_links (
+    project TEXT NOT NULL REFERENCES legacy_projects(project),
+    issue INTEGER NOT NULL,
+    chat_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    mock INTEGER NOT NULL,
+    app_url TEXT,
+    PRIMARY KEY (project, issue)
+);
+-- 旧実装の Claude の紐づけは claude.ai の session_... で、SessionId（Claude Code の UUID）とは別。
+CREATE TABLE legacy_claude_links (
+    project TEXT NOT NULL REFERENCES legacy_projects(project),
+    issue INTEGER NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (project, issue)
+);
+CREATE TABLE legacy_branches (
+    project TEXT NOT NULL REFERENCES legacy_projects(project),
+    branch INTEGER NOT NULL,
+    parent INTEGER,
+    title TEXT NOT NULL,
+    collapsed INTEGER NOT NULL,
+    issue INTEGER,
+    note TEXT,
+    log TEXT,
+    PRIMARY KEY (project, branch)
+);
+CREATE TABLE legacy_documents (
+    project TEXT NOT NULL REFERENCES legacy_projects(project),
+    pos INTEGER NOT NULL,
+    path TEXT NOT NULL,
+    markdown TEXT NOT NULL,
+    PRIMARY KEY (project, pos)
+);
+";
+
+/// UI pick の指示メモと、企画ごとの mod の設定。表を足すだけ。指示メモは型ごと JSON で持ち、並べて引く
+/// 列だけを分ける。指示メモに添える画像は表に入れず、[`crate::PickImageStore`] のファイルに置く。
+const V13: &str = "
+CREATE TABLE project_mods (
+    project TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    enabled INTEGER NOT NULL,
+    config TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project, kind)
+);
+CREATE TABLE ui_notes (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    note TEXT NOT NULL
+);
+CREATE INDEX ui_notes_by_project ON ui_notes(project, created_at);
+";
+
+/// 企画の dot の書き込みの承認の設定。`manual` は「手動」にした種類の JSON の配列。`dot_approvals` は
+/// 今の値の版を指し、すべて「自動」に戻した企画の行は消す。
+const V14: &str = "
+CREATE TABLE dot_approval_events (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    project TEXT NOT NULL,
+    manual TEXT NOT NULL
+);
+CREATE TABLE dot_approvals (
+    project TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES dot_approval_events(rev)
+);
+";
+
+/// 企画の「Idea を Issue にするときの設定」。`idea_issue_settings` は今の値の版を指し、既定（manual）に
+/// 戻した企画の行は消す。表を足すだけ。
+const V17: &str = "
+CREATE TABLE idea_issue_setting_events (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    project TEXT NOT NULL,
+    mode TEXT NOT NULL
+);
+CREATE TABLE idea_issue_settings (
+    project TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES idea_issue_setting_events(rev)
+);
+";
+
+/// Track の依存（前の Track）と、前の Track が終わったら作業のセッションを自動で始める設定。
+/// 表と列を足すだけで、既存の Track は依存なし、自動で始めない。
+///
+/// - `track_version_after` は Track の版ごとの前の Track（`pos` の順）。
+/// - `auto_start` が 0 なら自動で始めない（`auto_start_*` は NULL）。`auto_started_at` があれば始めた
+///   （または始めようとした）結果で、`auto_started_session` と `auto_start_error` のどちらかを持つ。
+const V18: &str = "
+CREATE TABLE track_version_after (
+    rev INTEGER NOT NULL REFERENCES track_versions(rev),
+    pos INTEGER NOT NULL,
+    track TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+ALTER TABLE track_versions ADD COLUMN auto_start INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE track_versions ADD COLUMN auto_start_prompt TEXT;
+ALTER TABLE track_versions ADD COLUMN auto_started_at INTEGER;
+ALTER TABLE track_versions ADD COLUMN auto_started_session TEXT;
+ALTER TABLE track_versions ADD COLUMN auto_start_error TEXT;
+";
+
+/// マージキュー。1件の版は JSON（`deck_api::MergeQueueEntry`）で持ち、`merge_queue` は今の版と、
+/// 最初に入れた版（並べる順）を指す。表を足すだけ。
+const V19: &str = "
+CREATE TABLE merge_queue_versions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE TABLE merge_queue (
+    id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES merge_queue_versions(rev),
+    first_rev INTEGER NOT NULL REFERENCES merge_queue_versions(rev)
+);
+";
+
+/// マージキューの前のレビュー。1件の版は JSON（`deck_api::PrReview`）で持ち、`pr_reviews` は今の版と、
+/// 最初の版（並べる順）を指す。表を足すだけ。
+const V20: &str = "
+CREATE TABLE pr_review_versions (
+    rev INTEGER PRIMARY KEY REFERENCES events(rev),
+    id TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE TABLE pr_reviews (
+    id TEXT PRIMARY KEY,
+    rev INTEGER NOT NULL REFERENCES pr_review_versions(rev),
+    first_rev INTEGER NOT NULL REFERENCES pr_review_versions(rev)
+);
+";
+
+/// 送る欄の順番待ち。渡した発言は消すので、版は残さない。`seq` が渡す順で、本文を書き直しても
+/// 変えない。`target_kind` は `session` か `coordinator`。表を足すだけ。
+const V21: &str = "
+CREATE TABLE send_queue (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    target_kind TEXT NOT NULL,
+    target TEXT NOT NULL,
+    text TEXT NOT NULL,
+    queued_at INTEGER NOT NULL
+);
+CREATE INDEX send_queue_by_target ON send_queue(target_kind, target, seq);
+";
+
+/// Track の区画（`deck_api::Track::lanes`）。Track の版ごとの区画を `pos` の順に持つ。表を足すだけで、
+/// 既存の Track は区画なし。
+const V22: &str = "
+CREATE TABLE track_version_lanes (
+    rev INTEGER NOT NULL REFERENCES track_versions(rev),
+    pos INTEGER NOT NULL,
+    lane TEXT NOT NULL,
+    PRIMARY KEY (rev, pos)
+);
+";
+
+/// 保存先のファイルが何かを、書き込まずに調べた結果。
+pub(crate) enum Found {
+    /// 表が1つもない。
+    Empty,
+    Deck(SchemaVersion),
+}
+
+/// 保存先の印と版を読む。Deck の形式でないファイルと、新しすぎる版は断る。
+pub(crate) fn inspect(connection: &Connection, migrations: usize) -> Result<Found, StoreError> {
+    let application_id: i64 =
+        connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if application_id == APPLICATION_ID && version > 0 {
+        if version as usize > migrations {
+            return Err(StoreError::NewerSchema {
+                found: SchemaVersion(version),
+                supported: SchemaVersion(migrations as u32),
+            });
+        }
+        return Ok(Found::Deck(SchemaVersion(version)));
+    }
+    let objects: i64 =
+        connection.query_row("SELECT count(*) FROM sqlite_master", [], |row| row.get(0))?;
+    if application_id == 0 && version == 0 && objects == 0 {
+        Ok(Found::Empty)
+    } else {
+        Err(StoreError::Conflict(
+            "Deck の保存の形式ではないファイルなので開かない（旧実装の catalog.sqlite3 は \
+             deck-store-admin import-legacy で移す）"
+                .into(),
+        ))
+    }
+}
+
+/// 残りの移行を、版ごとに1つのトランザクションで当てる。
+pub(crate) fn migrate(connection: &mut Connection, migrations: &[&str]) -> Result<(), StoreError> {
+    loop {
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version = match inspect(&tx, migrations.len())? {
+            Found::Empty => 0,
+            Found::Deck(version) => version.0 as usize,
+        };
+        let Some(sql) = migrations.get(version) else {
+            return Ok(());
+        };
+        tx.execute_batch(sql)?;
+        // 外部キーは移行の間は強制せず（表の作り直しができるように）、確定の前にまとめて確かめる。
+        let violations: i64 =
+            tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+                row.get(0)
+            })?;
+        if violations != 0 {
+            return Err(StoreError::Io(format!(
+                "移行で外部キーの食い違いが {violations} 件できた"
+            )));
+        }
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", version as i64 + 1)?;
+        tx.commit()?;
+    }
+}

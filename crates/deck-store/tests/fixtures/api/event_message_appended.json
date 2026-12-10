@@ -1,0 +1,43 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "at": "2026-12-01T09:29:48Z",
+      "blocks": [
+        {
+          "data": {
+            "reason": "thinking"
+          },
+          "kind": "omitted"
+        },
+        {
+          "data": {
+            "text": "Cargo.toml に workspace を足します。"
+          },
+          "kind": "text"
+        },
+        {
+          "data": {
+            "block_id": "blk-12-2",
+            "input_preview": "{\"file_path\":\"Cargo.toml\"",
+            "name": "Edit",
+            "tool_use_id": "toolu_01",
+            "truncation": {
+              "shown_chars": 25,
+              "total_bytes": 912
+            }
+          },
+          "kind": "tool_use"
+        }
+      ],
+      "parent_uuid": "b7e0c1d2-0000-4000-8000-000000000011",
+      "role": "assistant",
+      "seq": 12,
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "turn_id": "turn-5",
+      "uuid": "b7e0c1d2-0000-4000-8000-000000000012"
+    },
+    "kind": "message_appended"
+  },
+  "rev": 1206
+}
