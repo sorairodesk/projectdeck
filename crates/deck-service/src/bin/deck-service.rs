@@ -163,6 +163,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         reports_limit_bytes: config.reports_limit_bytes(),
         media_runner: Arc::new(SystemRunner {
             timeout: Duration::from_secs(60),
+            ..Default::default()
         }),
         dots,
         icons: IconStore::new(settings.data_dir.join("icons")),
@@ -187,6 +188,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 board,
                 Box::new(SystemRunner {
                     timeout: Duration::from_secs(60),
+                    ..Default::default()
                 }),
                 Box::new(CommandLauncher::new(command)),
             );
@@ -224,6 +226,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let web = SlackWeb::new(
             Arc::new(SystemRunner {
                 timeout: Duration::from_secs(30),
+                ..Default::default()
             }),
             slack.token_file.clone(),
         );
@@ -256,6 +259,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .ok_or("Orca の窓には、除外する場所を決めるための HOME が要る")?;
             let runner = SystemRunner {
                 timeout: Duration::from_secs(20),
+                ..Default::default()
             };
             let cli = OrcaCli::new(
                 settings.program(),
@@ -306,11 +310,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(finished) = servers.join_next() => Err(format!("待ち受けが止まった: {finished:?}")),
     };
     println!("deck-service: 止める");
-    if let Some(gateway) = gateway {
-        tokio::task::spawn_blocking(move || gateway.stop()).await?;
-    }
+    // 定期の処理を先に止め、新しい取得を始めないようにする。
     for task in background {
         task.abort();
+    }
+    // 取得中の `gh` などを打ち切る。待つと、応答しないときに実行の上限まで終われない（#37）。
+    // 書き込みのコマンドは打ち切らず、終わるのを待つ（[`SystemRunner::stop_running`]）。
+    deck_sources::stop_commands();
+    if let Some(gateway) = gateway {
+        tokio::task::spawn_blocking(move || gateway.stop()).await?;
     }
     // 子プロセスを終わらせて、終わりを記録してから抜ける。
     tokio::task::spawn_blocking(move || service.shutdown()).await?;

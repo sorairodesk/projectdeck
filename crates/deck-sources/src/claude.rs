@@ -63,7 +63,7 @@ pub struct ClaudeAgentsSource<R = SystemRunner> {
 
 impl ClaudeAgentsSource {
     pub fn new(host: HostId) -> Self {
-        Self::with_runner(host, SystemRunner::default())
+        Self::with_runner(host, SystemRunner::reads())
     }
 }
 

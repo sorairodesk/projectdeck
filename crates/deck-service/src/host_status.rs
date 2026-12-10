@@ -500,6 +500,7 @@ impl SystemProbe {
             disks: sysinfo::Disks::new_with_refreshed_list().ok(),
             nvidia: Some(Arc::new(deck_sources::SystemRunner {
                 timeout: Duration::from_secs(3),
+                ..Default::default()
             })),
         }
     }

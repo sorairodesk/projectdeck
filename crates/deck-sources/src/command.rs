@@ -2,6 +2,7 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,14 +14,41 @@ use crate::{CommandOutput, CommandRunner, SourceError};
 #[derive(Debug, Clone, Copy)]
 pub struct SystemRunner {
     pub timeout: Duration,
+    /// [`stop_commands`] のあと、実行中のコマンドも止めるか。読むだけの取得（`gh` の一覧など）だけを
+    /// `true` にする。書き込み（Issue の作成、ラベル、git の worktree など）を途中で止めると、半端な
+    /// 状態が残ったり、やり直しで二重になったりするので、`false` のまま終わるまで待つ。
+    pub stop_running: bool,
 }
 
 impl Default for SystemRunner {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(60),
+            stop_running: false,
         }
     }
+}
+
+impl SystemRunner {
+    /// 読むだけの取得に使う runner。止めるときは実行中でも打ち切る。
+    pub fn reads() -> Self {
+        Self {
+            stop_running: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// サービスを止めるところか。立てたら [`SystemRunner`] は新しいコマンドを起動せず、
+/// [`SystemRunner::stop_running`] なら実行中のコマンドも止める。
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// 外のコマンドの実行を打ち切る。サービスを止めるときに呼ぶ。
+///
+/// 取得は `spawn_blocking` の中で走り、tokio は終わるときにそれを待つ。`gh` が応答しないと
+/// 実行の上限（既定で60秒）まで終われないので、止めるときは待たずに打ち切る（#37）。
+pub fn stop_commands() {
+    STOPPING.store(true, Ordering::SeqCst);
 }
 
 /// パイプを別スレッドで読み切る。読まないと、出力が多いコマンドはパイプが詰まって終わらない。
@@ -37,6 +65,22 @@ fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        self.run_until(program, args, &STOPPING)
+    }
+}
+
+impl SystemRunner {
+    /// `stop` が立ったら、実行中でも子プロセスを止めて失敗にする。テストは自分の `stop` を渡す。
+    fn run_until(
+        &self,
+        program: &str,
+        args: &[&str],
+        stop: &AtomicBool,
+    ) -> Result<CommandOutput, SourceError> {
+        let stopped = || SourceError::Failed(format!("止めるので {program} を打ち切った"));
+        if stop.load(Ordering::SeqCst) {
+            return Err(stopped());
+        }
         let mut child = Command::new(program)
             .args(args)
             // 対話の入力を求められても待たないようにする。
@@ -64,10 +108,11 @@ impl CommandRunner for SystemRunner {
             if let Some(status) = child.try_wait().map_err(failed)? {
                 break status;
             }
-            if Instant::now() >= deadline {
+            let stopping = self.stop_running && stop.load(Ordering::SeqCst);
+            if stopping || Instant::now() >= deadline {
                 child.kill().map_err(failed)?;
                 child.wait().map_err(failed)?;
-                return Err(timed_out());
+                return Err(if stopping { stopped() } else { timed_out() });
             }
             thread::sleep(Duration::from_millis(20));
         };
@@ -102,6 +147,7 @@ mod tests {
     fn runner(millis: u64) -> SystemRunner {
         SystemRunner {
             timeout: Duration::from_millis(millis),
+            stop_running: true,
         }
     }
 
@@ -129,6 +175,45 @@ mod tests {
         let result = runner(100).run("sleep", &["30"]);
         assert!(matches!(result, Err(SourceError::Failed(_))));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn stop_ends_running_command_and_refuses_new_ones() {
+        let stop = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = thread::scope(|scope| {
+            let running = scope.spawn(|| runner(30_000).run_until("sleep", &["30"], &stop));
+            thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap()
+        });
+        assert!(matches!(result, Err(SourceError::Failed(_))), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // 止めたあとは起動もしない。
+        let refused = runner(30_000).run_until("sh", &["-c", "exit 0"], &stop);
+        assert!(
+            matches!(refused, Err(SourceError::Failed(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn stop_lets_a_write_runner_finish_what_it_started() {
+        let stop = AtomicBool::new(false);
+        let writer = SystemRunner {
+            stop_running: false,
+            ..runner(30_000)
+        };
+        let result = thread::scope(|scope| {
+            let running =
+                scope.spawn(|| writer.run_until("sh", &["-c", "sleep 0.3; echo done"], &stop));
+            thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap()
+        });
+        assert_eq!(result.unwrap().stdout, "done\n");
+        // 新しいコマンドは起動しない。
+        assert!(writer.run_until("sh", &["-c", "exit 0"], &stop).is_err());
     }
 
     #[test]

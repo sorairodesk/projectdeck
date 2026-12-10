@@ -325,31 +325,33 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
     }
 }
 
-/// 作業の一覧を取得した回数を数える。
+/// 作業の一覧を取得した回数を数える。取得元はテストの途中で変えられるように共有する。
 pub struct CountedWorks(
-    pub FakeWorkSource,
+    pub Arc<Mutex<FakeWorkSource>>,
     pub Arc<AtomicUsize>,
     pub Arc<AtomicUsize>,
 );
 
 impl WorkSource for CountedWorks {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
-        self.0.fetch_projects()
+        self.0.lock().unwrap().fetch_projects()
     }
 
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
         self.1.fetch_add(1, Ordering::SeqCst);
-        self.0.fetch_works()
+        self.0.lock().unwrap().fetch_works()
     }
 
     fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
         self.2.fetch_add(1, Ordering::SeqCst);
-        self.0.fetch_work_detail(work)
+        self.0.lock().unwrap().fetch_work_detail(work)
     }
 }
 
 pub struct Harness {
     pub github: TestGitHub,
+    /// 企画と作業の取得元。失敗させるテストが書き換える。
+    pub works: Arc<Mutex<FakeWorkSource>>,
     pub work_fetches: Arc<AtomicUsize>,
     pub detail_fetches: Arc<AtomicUsize>,
     pub service: Arc<Service>,
@@ -504,10 +506,16 @@ pub fn harness_full(
         details: vec![detail()],
         fetched_at: Some(at(T0)),
         fail_with: None,
+        fail_works: None,
     };
+    let works_shared = Arc::new(Mutex::new(works));
     let work_fetches = Arc::new(AtomicUsize::new(0));
     let detail_fetches = Arc::new(AtomicUsize::new(0));
-    let works = CountedWorks(works, work_fetches.clone(), detail_fetches.clone());
+    let works = CountedWorks(
+        works_shared.clone(),
+        work_fetches.clone(),
+        detail_fetches.clone(),
+    );
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
     let process: Box<dyn AgentRuntime> = match idle_stop_secs {
@@ -574,6 +582,7 @@ pub fn harness_full(
     );
     Harness {
         github,
+        works: works_shared,
         work_fetches,
         detail_fetches,
         app: router(service.clone()),

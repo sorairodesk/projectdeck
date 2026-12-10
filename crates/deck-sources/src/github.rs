@@ -465,7 +465,7 @@ pub struct GitHubSource<R = SystemRunner> {
 
 impl GitHubSource {
     pub fn new(projects: Vec<ProjectConfig>) -> Self {
-        Self::with_runner(projects, SystemRunner::default())
+        Self::with_runner(projects, SystemRunner::reads())
     }
 }
 

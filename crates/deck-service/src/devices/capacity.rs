@@ -113,6 +113,7 @@ impl HostCapacities {
         Self {
             runner: Some(Arc::new(SystemRunner {
                 timeout: PROBE_TIMEOUT,
+                ..Default::default()
             })),
             ssh_program: ssh_program.display().to_string(),
             service_root,
