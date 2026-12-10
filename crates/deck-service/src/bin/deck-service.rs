@@ -1,7 +1,11 @@
 //! Project Deck のサービス。本物の保存（SQLite）、取得元（GitHub、Claude Code）、Claude Code の実行を
 //! 組み立てて起動する。
 //!
-//! 使い方: `deck-service <設定.json>`（設定の欄は `deck_service::FileConfig`）
+//! 使い方: `deck-service [--standby] <設定.json>`（設定の欄は `deck_service::FileConfig`）
+//!
+//! `--standby` は切り替えの前の起動確認用。API と画面の配信だけを行い、定期の取得・統括 bot・
+//! マージキュー・通知・Slack・Claude Duet の窓口・worktree の片付けは動かさない。本番の保存先の
+//! 写しで新しい版を立てて確かめるときに使う（`deploy/deckctl preflight`）。
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -28,10 +32,17 @@ use tokio::task::JoinSet;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    let standby = args.first().is_some_and(|arg| arg == "--standby");
+    if standby {
+        args.remove(0);
+    }
     let [path] = args.as_slice() else {
-        return Err("使い方: deck-service <設定.json>".into());
+        return Err("使い方: deck-service [--standby] <設定.json>".into());
     };
+    if standby {
+        println!("deck-service: 待機の起動（裏方の処理は動かさない）");
+    }
     let config = FileConfig::load(Path::new(path))?;
     let settings = config.service();
     let store = SqliteStore::open(StoreLocation {
@@ -187,7 +198,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         eprintln!("deck-service: {note}");
     }
     let queue_repos = config.queue_repos();
-    if !queue_repos.is_empty() {
+    if !standby && !queue_repos.is_empty() {
         // auto_enqueue の前の独立レビュー。統括 bot と同じモデルの使い捨てのプロセスとして動かす。
         // キューに入れるかの判断は、AI でなく決まりで行う。
         let reviewer = ClaudePrReviewer::new(
@@ -203,7 +214,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ))?;
     }
     // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。
-    if let Some(slack) = &config.slack {
+    if let Some(slack) = config.slack.as_ref().filter(|_| !standby) {
         let web = SlackWeb::new(
             Arc::new(SystemRunner {
                 timeout: Duration::from_secs(30),
@@ -217,18 +228,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
             slack.check_every(),
         ))?;
     }
-    let mut background = spawn_background(service.clone(), config.intervals());
-    background.push(spawn_board_tick(service.clone()));
-    if let Some(workspaces) = cleaner {
-        background.push(spawn_cleanup(service.clone(), workspaces));
-    }
-    if let Some(settings) = config.ntfy() {
-        let ntfy = Arc::new(deck_service::Ntfy::new(settings));
-        background.push(deck_service::spawn_push(service.clone(), ntfy));
-    }
-
-    if config.slack.is_some() {
-        background.push(spawn_slack_tick(service.clone()));
+    let mut background = Vec::new();
+    if !standby {
+        background = spawn_background(service.clone(), config.intervals());
+        background.push(spawn_board_tick(service.clone()));
+        if let Some(workspaces) = cleaner {
+            background.push(spawn_cleanup(service.clone(), workspaces));
+        }
+        if let Some(settings) = config.ntfy() {
+            let ntfy = Arc::new(deck_service::Ntfy::new(settings));
+            background.push(deck_service::spawn_push(service.clone(), ntfy));
+        }
+        if config.slack.is_some() {
+            background.push(spawn_slack_tick(service.clone()));
+        }
     }
 
     let orca = match &config.orca {
@@ -263,7 +276,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         servers.spawn(async move { axum::serve(cloud, cloud_app).await });
     }
     // Claude Duet の窓口は、MCP の待ち受けを始めてから起こす。
-    let gateway = match duet {
+    let gateway = match duet.filter(|_| !standby) {
         Some(duet) => Some(DuetGateway::start(duet, &mcp_base)?),
         None => None,
     };

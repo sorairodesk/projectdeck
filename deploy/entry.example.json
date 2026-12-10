@@ -1,0 +1,18 @@
+{
+    "listen": [
+        {
+            "bind": "127.0.0.1:18765",
+            "target": "api"
+        },
+        {
+            "bind": "100.64.0.1:18765",
+            "target": "api"
+        },
+        {
+            "bind": "127.0.0.1:18766",
+            "target": "cloud"
+        }
+    ],
+    "active_file": "/path/to/projectdeck-deploy/active.json",
+    "hold_secs": 30
+}

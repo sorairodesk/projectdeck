@@ -29,6 +29,7 @@ Cargo workspace で、crate ごとに役割を分けています。
 | `deck-ui` | egui の Web 閲覧窓口 |
 | `deck-cli` | サービスの API を呼ぶ CLI |
 | `deck-pick` | 画面の要素を選んで修正の指示を出す部品 |
+| `deck-entry` | 決まったポートで待ち受け、今の版の deck-service へ中継する入口 |
 
 `apps/apple/DeckKit/Sources/DeckKit/Generated/` には、deck-api の型から生成した Swift のルート定義だけがあります。Apple クライアント本体は未移植です。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
 
@@ -49,7 +50,12 @@ Cargo workspace で、crate ごとに役割を分けています。
 - `deck-ui`（egui の閲覧窓口。Web（WASM）と native の窓（`deck-window`、feature `window`）の両方）を移植済みです。単体テスト（33件）と WASM 向けのビルド確認までで、実画面での表示や実サービスとの接続は未確認です。Web 版は同じオリジンへ接続し、native の窓は接続先の既定が `http://127.0.0.1:18765` で、引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です
 - `deck-web`（Leptos の CSR の Web 画面）を移植済みです。単体テスト（186件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの表示や実サービスとの接続は未確認です。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
 - `deck-service`（HTTP API の本体）を移植済みです。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本物の `gh` / `claude` / Orca / Slack への接続と、画面との組み合わせは未確認です。認証はないため、待ち受けは loopback と tailnet のアドレスだけに制限しています（信頼できる経路での利用が前提です）
+- 本番の版の切り替え（`deck-entry` と `deploy/deckctl`）は、手元の一時フォルダで、偽の systemctl を相手に「待機の起動での確認 → 切り替え → 戻し」と、切り替えの間も入口への要求が失敗しないことまで確認しています。本物の systemd と本番での切り替えは未実施です
 - 移植はモジュール単位で進め、移植した範囲をここに追記していきます
+
+## 本番の版の切り替え
+
+本番は、新しい版を別のポートで立てて確かめてから入口だけを向け直す形で、数秒のメンテナンスで入れ替え、だめならすぐ前の版へ戻します。手順は [docs/release-switch.md](docs/release-switch.md)、データの形を変えるときの決まりは [docs/data-compat.md](docs/data-compat.md) です。
 
 ## 開発の進め方
 

@@ -1,0 +1,14 @@
+# Deck の入口。決まったポートで待ち受け、active.json が指す版へ中継する。版を変えても止めない。
+# 置き場所: ~/.config/systemd/user/deck-entry.service（DECK_HOME を変えたらパスも変える）
+[Unit]
+Description=ProjectDeck の入口（deck-entry）
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/projectdeck-deploy/bin/deck-entry %h/.local/share/projectdeck-deploy/entry.json
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target

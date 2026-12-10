@@ -4,7 +4,7 @@
 //! セッションは版（`*_versions`）を残し、今の状態は最新の版を指す行（`projects` など）で表す。
 //! このため、出来事の記録と今の状態で同じ値を二重に持たない。
 
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{SchemaVersion, StoreError};
 
@@ -19,6 +19,24 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
+
+/// このコードが書いた保存先を読める、最も古い版（その版のコードが知っている `user_version`）。
+///
+/// 切り替えのあとに前の版のサービスへすぐ戻せるように、移行は古い版でも読める形（表・NULL を許す
+/// 列・索引を足すだけ）で入れ、この値は変えない。古い版が読めない移行（列を消す・名前や意味を変える、
+/// 既定値のない NOT NULL の列を足す、行を書き換えるなど）を足すときだけ、この値をその移行の版に上げる。
+/// 上げた版へ切り替えたあとに戻すには、移行の前に取った写し（`backups/deck-v<n>-*.sqlite3`）から
+/// 復元する。決まりの全体は `docs/data-compat.md`。
+pub(crate) const MIN_READER: u32 = 22;
+
+/// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
+/// この表を知らない版は、この表を読まずに無視する。
+const COMPAT_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS deck_compat (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    min_reader INTEGER NOT NULL
+);
+";
 
 /// 企画の種類のタグ。表を足すだけで、既存の企画は種類なしになる。色は保存せず、読むときに
 /// `deck_api::project_tone` で作る。
@@ -704,17 +722,24 @@ pub(crate) enum Found {
     Deck(SchemaVersion),
 }
 
-/// 保存先の印と版を読む。Deck の形式でないファイルと、新しすぎる版は断る。
+/// 保存先の印と版を読む。Deck の形式でないファイルは断る。
+///
+/// 知っている版より新しい保存先は、新しい版が「この版でも読める」と書いていれば（[`MIN_READER`]）
+/// 移行せずにそのまま開き、書いていなければ断る。
 pub(crate) fn inspect(connection: &Connection, migrations: usize) -> Result<Found, StoreError> {
     let application_id: i64 =
         connection.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if application_id == APPLICATION_ID && version > 0 {
         if version as usize > migrations {
-            return Err(StoreError::NewerSchema {
-                found: SchemaVersion(version),
-                supported: SchemaVersion(migrations as u32),
-            });
+            let readable =
+                min_reader(connection)?.is_some_and(|floor| floor as usize <= migrations);
+            if !readable {
+                return Err(StoreError::NewerSchema {
+                    found: SchemaVersion(version),
+                    supported: SchemaVersion(migrations as u32),
+                });
+            }
         }
         return Ok(Found::Deck(SchemaVersion(version)));
     }
@@ -729,6 +754,48 @@ pub(crate) fn inspect(connection: &Connection, migrations: usize) -> Result<Foun
                 .into(),
         ))
     }
+}
+
+/// 保存先に書いてある、読める最も古い版。表がなければ（この決まりより前の版が作った保存先）`None`。
+pub(crate) fn min_reader(connection: &Connection) -> Result<Option<u32>, StoreError> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'deck_compat')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    Ok(connection
+        .query_row(
+            "SELECT min_reader FROM deck_compat WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// 移行を終えた保存先に、読める最も古い版を書く。前に書いた値より下げない（古い版が読めない移行を
+/// 一度でも当てたら、その先の版でも読めないままにする）。知っている版より新しい保存先には書かない。
+pub(crate) fn raise_min_reader(
+    connection: &mut Connection,
+    migrations: usize,
+) -> Result<(), StoreError> {
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version as usize != migrations {
+        return Ok(());
+    }
+    // 試験で途中の版までの保存先を作るときは、その版を超えない。
+    let floor = MIN_READER.min(migrations as u32);
+    tx.execute_batch(COMPAT_TABLE)?;
+    tx.execute(
+        "INSERT INTO deck_compat(id, min_reader) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET min_reader = max(min_reader, excluded.min_reader)",
+        [floor],
+    )?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// 残りの移行を、版ごとに1つのトランザクションで当てる。
