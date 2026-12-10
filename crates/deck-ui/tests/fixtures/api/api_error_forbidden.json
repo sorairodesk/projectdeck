@@ -1,0 +1,4 @@
+{
+  "kind": "forbidden",
+  "message": "観測しているだけのセッションには送れない。fork して送る"
+}

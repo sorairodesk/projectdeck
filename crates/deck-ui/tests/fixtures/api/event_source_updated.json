@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "last_success_at": "2026-12-01T09:28:00Z",
+      "message": "gh の認証が切れている",
+      "source": "github",
+      "state": "failed"
+    },
+    "kind": "source_updated"
+  },
+  "rev": 1213
+}

@@ -1,0 +1,480 @@
+{
+  "agent_settings": [
+    {
+      "effort": "high",
+      "model": "opus",
+      "target": {
+        "data": "project-deck",
+        "kind": "project"
+      }
+    },
+    {
+      "model": "fable",
+      "target": {
+        "data": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+        "kind": "session"
+      }
+    }
+  ],
+  "attention": [
+    {
+      "ask": "Edit を Cargo.toml に使ってよいか",
+      "created_at": "2026-12-01T09:29:50Z",
+      "display": {
+        "can_remember": true,
+        "kind_label": "権限の確認",
+        "permission_input": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",
+        "title": "Edit の実行を許可しますか"
+      },
+      "id": "att-1",
+      "kind": "permission",
+      "multi_select": false,
+      "permission": {
+        "block_id": "blk-12-2",
+        "input_preview": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",
+        "request_id": "req-7",
+        "tool_name": "Edit",
+        "tool_use_id": "toolu_01",
+        "truncation": {
+          "shown_chars": 48,
+          "total_bytes": 912
+        }
+      },
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "status": "open",
+      "work": {
+        "issue": 44,
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      }
+    }
+  ],
+  "bindings": [
+    {
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "target": {
+        "data": {
+          "issue": 44,
+          "project": "project-deck",
+          "repo": {
+            "name": "project-deck",
+            "owner": "example"
+          }
+        },
+        "kind": "work"
+      }
+    },
+    {
+      "session": "c0ffee00-1111-4222-8333-444455556666",
+      "target": {
+        "data": "project-deck",
+        "kind": "project"
+      }
+    },
+    {
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "target": {
+        "data": "tr6a1f0000-0123456789abcdef",
+        "kind": "track"
+      }
+    }
+  ],
+  "dot_approvals": [
+    {
+      "manual": [
+        "start_session",
+        "send_message"
+      ],
+      "project": "project-deck"
+    }
+  ],
+  "generated_at": "2026-12-01T09:30:00Z",
+  "idea_issue_settings": [
+    {
+      "mode": "auto",
+      "project": "project-deck"
+    }
+  ],
+  "merge_queue": [
+    {
+      "base": "develop",
+      "enqueued_at": "2026-12-01T09:10:00Z",
+      "head_sha": "3f2a9c1d0b8e7f6a5c4d3e2f1a0b9c8d7e6f5a4b",
+      "id": "mq6930f1a0-1f2e3d4c5b6a7980",
+      "message": "develop を取り込んだので CI を待っている",
+      "position": 1,
+      "pr": {
+        "number": 134,
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      },
+      "project": "project-deck",
+      "state": "waiting",
+      "title": "看板の並びを保存する",
+      "updated_at": "2026-12-01T09:20:00Z",
+      "updating_from": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
+      "url": "https://github.com/example/project-deck/pull/134"
+    },
+    {
+      "base": "develop",
+      "enqueued_at": "2026-12-01T09:00:00Z",
+      "head_sha": "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d",
+      "id": "mq6930f0c2-0a1b2c3d4e5f6071",
+      "merge_sha": "5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c",
+      "message": "develop に merge した。develop の CI を待っている",
+      "position": 0,
+      "pr": {
+        "number": 131,
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      },
+      "project": "project-deck",
+      "requested_by": "projectdeck-dot",
+      "state": "merged",
+      "title": "dot の承認を企画ごとに分ける",
+      "updated_at": "2026-12-01T09:18:00Z",
+      "url": "https://github.com/example/project-deck/pull/131"
+    }
+  ],
+  "pr_reviews": [
+    {
+      "base": "develop",
+      "head_sha": "7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a",
+      "id": "rv6930f1b0-2a3b4c5d6e7f8091",
+      "judgment": "本文に #134 のあとで入れるとあり、#134 がまだ merge されていない。",
+      "message": "bot が今は入れないと判断した。少しして判断し直す",
+      "pr": {
+        "number": 136,
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      },
+      "project": "project-deck",
+      "review": "目的どおりの小さな変更で、テストもある。",
+      "started_at": "2026-12-01T09:12:00Z",
+      "state": "held",
+      "title": "通知をまとめる",
+      "updated_at": "2026-12-01T09:16:00Z",
+      "url": "https://github.com/example/project-deck/pull/136"
+    },
+    {
+      "base": "develop",
+      "entry": "mq6930f1a0-1f2e3d4c5b6a7980",
+      "head_sha": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
+      "id": "rv6930f0a0-1a2b3c4d5e6f7081",
+      "judgment": "今入れてよい。",
+      "message": "キューに入れた",
+      "pr": {
+        "number": 134,
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      },
+      "project": "project-deck",
+      "review": "問題は見当たらない。",
+      "started_at": "2026-12-01T09:02:00Z",
+      "state": "enqueued",
+      "title": "看板の並びを保存する",
+      "updated_at": "2026-12-01T09:10:00Z",
+      "url": "https://github.com/example/project-deck/pull/134"
+    }
+  ],
+  "projects": [
+    {
+      "active": true,
+      "column": "in_progress",
+      "icon_version": "3f9a1c0b5d2e4f6a8b7c9d0e1f2a3b4c",
+      "id": "project-deck",
+      "kinds": [
+        "personal",
+        "research"
+      ],
+      "name": "Project Deck",
+      "priority": "p1",
+      "repos": [
+        {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      ],
+      "tags": [
+        "rebuild"
+      ],
+      "tone": {
+        "mix": {
+          "dark": "#a9acf8",
+          "light": "#5a58a6"
+        },
+        "parts": [
+          {
+            "dark": "#79b9ff",
+            "light": "#1364b0"
+          },
+          {
+            "dark": "#cf9cee",
+            "light": "#7e479c"
+          }
+        ]
+      },
+      "updated_at": "2026-12-01T09:00:00Z"
+    }
+  ],
+  "rev": 1204,
+  "sessions": [
+    {
+      "cli_version": "2.1.333",
+      "context_tokens": 48000,
+      "cwd": "/home/example/worktrees/project-deck/cargo-workspace",
+      "effort": "high",
+      "freshness": "fresh",
+      "host": "deck-server",
+      "id": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "last_message_preview": "Cargo.toml を書き換えてよいか確認します",
+      "model": "claude-sonnet-5-5",
+      "name": "段0 の実装",
+      "observed": {
+        "at": "2026-12-01T09:29:50Z",
+        "source": "stream_json"
+      },
+      "ownership": {
+        "data": {
+          "pid": 41234
+        },
+        "kind": "owned"
+      },
+      "permission_mode": "default",
+      "provider": "claude_code",
+      "role": "work",
+      "state": "waiting_permission",
+      "usage": {
+        "cache_read_tokens": 6000000000,
+        "cost_usd": 1.25,
+        "input_tokens": 5000000000,
+        "output_tokens": 3400
+      }
+    },
+    {
+      "cwd": "/home/example/Projects/project-deck",
+      "freshness": "stale",
+      "host": "deck-server",
+      "id": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+      "observed": {
+        "at": "2026-12-01T09:25:00Z",
+        "source": "agents_cli"
+      },
+      "ownership": {
+        "data": {
+          "source": "agents_cli"
+        },
+        "kind": "external"
+      },
+      "provider": "claude_code",
+      "state": "idle"
+    },
+    {
+      "freshness": "unobserved",
+      "host": "deck-server",
+      "id": "legacy-codex-thread",
+      "ownership": {
+        "data": {
+          "source": "transcript"
+        },
+        "kind": "external"
+      },
+      "provider": "codex",
+      "role": "work",
+      "state": "unknown"
+    }
+  ],
+  "sources": [
+    {
+      "last_success_at": "2026-12-01T09:28:00Z",
+      "source": "github",
+      "state": "ok"
+    },
+    {
+      "last_success_at": "2026-12-01T09:25:00Z",
+      "message": "claude agents --json が終了コード 1 で終わった",
+      "source": "claude_code",
+      "state": "failed"
+    },
+    {
+      "held_writes": 2,
+      "last_success_at": "2026-12-01T09:29:00Z",
+      "source": "github_projects",
+      "state": "ok"
+    }
+  ],
+  "tracks": [
+    {
+      "activity": "waiting_permission",
+      "display": {
+        "agent": {
+          "label": "Agent・許可待ち",
+          "tone": "waiting"
+        },
+        "issue": {
+          "number": 127,
+          "url": "https://github.com/example/project-deck/issues/127",
+          "work": {
+            "issue": 44,
+            "project": "project-deck",
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          }
+        },
+        "order": {
+          "after": [
+            {
+              "done": true,
+              "title": "保存の版を足す",
+              "track": "tr6a1e0000-fedcba9876543210"
+            }
+          ],
+          "badge": {
+            "label": "前の Track の merge 後に自動で開始",
+            "tone": "working"
+          },
+          "next": []
+        },
+        "pr": {
+          "ci": {
+            "label": "CI 成功",
+            "tone": "working"
+          },
+          "label": "Draft #134",
+          "url": "https://github.com/example/project-deck/pull/134"
+        },
+        "queue": {
+          "label": "キュー 2番目",
+          "tone": "working"
+        },
+        "stale_agent": {
+          "label": "Agent・未確認",
+          "tone": "waiting"
+        },
+        "tags": [
+          "foundation"
+        ]
+      },
+      "freshness": "fresh",
+      "lane_lock": {
+        "held": [
+          "tracks"
+        ],
+        "waiting": [
+          {
+            "lane": "api",
+            "title": "契約 PR：Track に区画を足す",
+            "track": "tr6a1d0000-0011223344556677"
+          }
+        ]
+      },
+      "observed_at": "2026-12-01T09:19:00Z",
+      "open_attention": 1,
+      "pr": {
+        "number": 134,
+        "state": "draft",
+        "url": "https://github.com/example/project-deck/pull/134"
+      },
+      "sort_key": "0-1-8000000000",
+      "track": {
+        "after": [
+          "tr6a1e0000-fedcba9876543210"
+        ],
+        "auto_start": {
+          "prompt": "Issue を実装して Draft PR を作る",
+          "started": {
+            "at": "2026-12-01T09:10:00Z",
+            "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01"
+          }
+        },
+        "column": "in_progress",
+        "created_at": "2026-12-01T09:00:00Z",
+        "id": "tr6a1f0000-0123456789abcdef",
+        "lanes": [
+          "tracks",
+          "api"
+        ],
+        "links": [
+          {
+            "item": {
+              "data": {
+                "number": 127,
+                "repo": {
+                  "name": "project-deck",
+                  "owner": "example"
+                }
+              },
+              "kind": "issue"
+            },
+            "origin": "auto"
+          },
+          {
+            "item": {
+              "data": {
+                "number": 134,
+                "repo": {
+                  "name": "project-deck",
+                  "owner": "example"
+                }
+              },
+              "kind": "pr"
+            },
+            "origin": "auto"
+          },
+          {
+            "item": {
+              "data": {
+                "path": "dot-track/design.md"
+              },
+              "kind": "doc"
+            },
+            "origin": "manual"
+          }
+        ],
+        "priority": "p1",
+        "project": "project-deck",
+        "tags": [
+          "foundation"
+        ],
+        "title": "dot と Track の型と保存",
+        "updated_at": "2026-12-01T09:20:00Z"
+      }
+    }
+  ],
+  "works": [
+    {
+      "column": "in_progress",
+      "pr": {
+        "ci": "passed",
+        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+        "number": 50,
+        "state": "draft",
+        "url": "https://github.com/example/project-deck/pull/50"
+      },
+      "priority": "p1",
+      "title": "段0：Cargo workspace と deck-api",
+      "updated_at": "2026-12-01T09:20:00Z",
+      "work": {
+        "issue": 44,
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      }
+    }
+  ]
+}
