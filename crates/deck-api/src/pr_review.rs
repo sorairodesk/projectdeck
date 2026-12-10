@@ -1,0 +1,109 @@
+//! マージキューの前の、PR のレビューと判断。マージキューとは別の段で、キューの中には入らない。
+//!
+//! 1. 独立レビュー：PR を書いたセッションとも統括 bot とも別の、使い捨てのレビュー担当のエージェントが
+//!    本文と差分を読む。CI を待たずに、開いている PR を並列で読む。通さなければ「差し戻し」で止まる。
+//! 2. キューに入れるかの判断：レビューを通した PR を、決まり（`hold` ラベル、前の Track、本文の
+//!    `前: #123`、二重）で確かめる。当たらなければマージキューに入れ、当たれば外れるまで見送る。
+//! 3. マージキュー（[`crate::MergeQueueEntry`]）：入った順に、CI が通り次第 merge する。
+//!
+//! 1件は PR の1つの head についての記録で、新しい push があれば新しい件として読み直す。状態は保存し
+//! （出来事は [`crate::DeckEvent::PrReviewUpdated`]）、画面はマージキューとは別の欄に出す。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{GitHubItem, MergeQueueEntryId, ProjectId, Timestamp};
+
+/// レビューの1件の ID。サービスが `rv{始めた時刻の秒の16進}-{乱数16桁の16進}` の形で作る。
+#[typeshare]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(transparent)]
+pub struct PrReviewId(pub String);
+
+impl std::fmt::Display for PrReviewId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// レビューの1件の状態。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrReviewState {
+    /// 独立したレビュー担当が読んでいる（読めなかったときの読み直し待ちも含む）。
+    Reviewing,
+    /// レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。
+    Declined,
+    /// レビューを通した。決まり（`hold` ラベル、前の Track、本文の `前: #123`、二重）で、今キューに
+    /// 入れてよいかを確かめている。
+    Judging,
+    /// 決まりに当たるので今は入れない。理由は `judgment` にあり、外れたら入れる。
+    Held,
+    /// マージキューに入れた。ここから先はマージキューの件（`entry`）。
+    Enqueued,
+    /// 読み終わる前に PR が閉じられたか、Draft に戻った。
+    Closed,
+}
+
+impl PrReviewState {
+    /// レビューか判断が続いている状態。
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            PrReviewState::Reviewing | PrReviewState::Judging | PrReviewState::Held
+        )
+    }
+}
+
+/// PR の1つの head のレビューと判断。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrReview {
+    pub id: PrReviewId,
+    pub project: ProjectId,
+    pub pr: GitHubItem,
+    /// PR の題（読み始めたときの値）。
+    pub title: String,
+    /// PR のページ。
+    pub url: String,
+    /// merge する先のブランチ（マージキューの `base`）。
+    pub base: String,
+    /// 読んだ head。
+    pub head_sha: String,
+    pub state: PrReviewState,
+    /// レビュー担当の判断の理由。通さなかったときは直す点。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
+    /// キューに入れるかの判断の理由（どの決まりに当たったか、当たらなかったか）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judgment: Option<String>,
+    /// 入れたマージキューの件。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry: Option<MergeQueueEntryId>,
+    /// 最後の動き（読めなかった理由など）。画面にそのまま出す1行。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub started_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl PrReview {
+    /// 画面に出す状態の名前。
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            PrReviewState::Reviewing => "独立レビュー中",
+            PrReviewState::Declined => "レビューで差し戻し",
+            PrReviewState::Judging => "キューに入れるか確認中",
+            PrReviewState::Held => "キュー入りを見送り中",
+            PrReviewState::Enqueued => "キューに入れた",
+            PrReviewState::Closed => "PR が閉じた",
+        }
+    }
+}
+
+/// [`crate::StateSnapshot::pr_reviews`] に入れる、終わった件の数。
+pub const PR_REVIEW_RECENT: usize = 10;

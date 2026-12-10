@@ -1,0 +1,244 @@
+//! 二層 Deck（企画から作業へのカンバン）と、全体のスナップショット。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{
+    AgentSession, AgentSettings, AttentionItem, Column, Detail, DotApproval, IdeaIssueSetting,
+    MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef, Rev, Tag,
+    Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
+};
+
+/// 企画（上の層のカード）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectSummary {
+    pub id: ProjectId,
+    pub name: String,
+    /// 設定の列。企画の層は [`ProjectSummary::active`] で分けるので、画面はこの値で並べない。
+    /// 古いアプリが読めなくならないように残している。
+    pub column: Column,
+    /// 企画の層の Active か非アクティブか。`POST /v2/projects/{project}/active` で切り替える。
+    /// 既定は Active。
+    pub active: bool,
+    /// アイコンの版（画像の内容から作る16進の文字列）。アイコンがなければ持たない。
+    /// 画像は `GET /v2/projects/{project}/icon?v=<版>` で取る。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// 取得元（設定）の自由なタグ。企画の色には使わない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Tag>,
+    /// 利用者が付けた種類のタグ。定義の順で、重複はない。
+    /// `POST /v2/projects/{project}/kinds` で置き換える。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<ProjectKind>,
+    /// [`ProjectSummary::kinds`] から決めた色。種類がなければ持たない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tone: Option<ProjectTone>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<RepoRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+}
+
+/// アイコンとして受け付ける画像の大きさ（バイト）の上限。
+pub const PROJECT_ICON_MAX_BYTES: usize = 512 * 1024;
+/// アイコンの1辺の下限と上限（画素）。
+pub const PROJECT_ICON_MIN_SIDE: u32 = 16;
+pub const PROJECT_ICON_MAX_SIDE: u32 = 1024;
+
+/// `POST /v2/projects/{project}/active` の本文。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetProjectActiveRequest {
+    pub active: bool,
+}
+
+/// `GET /v2/projects/{project}/icon` の問い合わせ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectIconQuery {
+    /// [`ProjectSummary::icon_version`]。今の版と同じなら、長く保存してよい応答を返す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v: Option<String>,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PrState {
+    Draft,
+    Open,
+    Merged,
+    Closed,
+}
+
+/// PR の head の CI をまとめた結果。1つでも失敗していれば `failed`、次に実行中があれば `pending`。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CiState {
+    Pending,
+    Passed,
+    Failed,
+}
+
+/// 作業に対応する PR。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrRef {
+    pub number: u32,
+    pub url: String,
+    pub state: PrState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    /// 開いている PR の CI。検査がないときと、閉じた PR では持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CiState>,
+}
+
+/// 作業（下の層のカード）。判断待ちの有無はここに持たず、[`StateSnapshot::attention`] から出す。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkSummary {
+    pub work: WorkRef,
+    pub title: String,
+    pub column: Column,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Tag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+}
+
+/// 取得元。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    #[serde(rename = "github")]
+    GitHub,
+    ClaudeCode,
+    /// GitHub Projects の Status の取得と、列の書き込み。
+    #[serde(rename = "github_projects")]
+    GitHubProjects,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FetchState {
+    /// まだ一度も取得していない。
+    NotFetched,
+    Fetching,
+    Ok,
+    /// 最後の取得に失敗した。前回の値と `last_success_at` を残して出す。
+    Failed,
+}
+
+/// 取得元ごとの状態。取得中や失敗しても前回の表示を残し、最終取得時刻を出すために使う。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceStatus {
+    pub source: SourceKind,
+    pub state: FetchState,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_success_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// GitHub Projects への書き込みを止めている間の、送っていない変更の件数。止めていなければ、
+    /// この欄はない。取得の失敗（`state`）とは別に扱う。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_writes: Option<u32>,
+}
+
+/// 全体のスナップショット（`GET /v2/state`）。
+///
+/// HTTP では `ETag: "<rev>"` を付け、`If-None-Match` が同じなら本文なしの 304 を返す。
+/// 続きの変化は `GET /v2/events?since=<rev>` で受ける。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StateSnapshot {
+    pub rev: Rev,
+    pub generated_at: Timestamp,
+    pub projects: Vec<ProjectSummary>,
+    pub works: Vec<WorkSummary>,
+    pub sessions: Vec<AgentSession>,
+    pub bindings: Vec<WorkBinding>,
+    /// 開いている判断待ち。
+    pub attention: Vec<AttentionItem>,
+    pub sources: Vec<SourceStatus>,
+    /// 企画とセッションに保存した、モデルと推論の強さの設定。設定がない先は入らない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_settings: Vec<AgentSettings>,
+    /// dot の書き込みを「手動」にした企画の設定。すべて「自動」の企画は入らない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dot_approvals: Vec<DotApproval>,
+    /// 看板のカード。Track が1つもなければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<TrackCard>,
+    /// Idea を Issue にするときの設定が「自動」の企画。ない企画は「手動」。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub idea_issue_settings: Vec<IdeaIssueSetting>,
+    /// マージキュー。続いている件のすべてと、終わった件の新しいもの（[`MERGE_QUEUE_RECENT`] 件まで）。
+    /// 1件もなければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_queue: Vec<MergeQueueEntry>,
+    /// マージキューの前のレビューと判断。PR ごとに一番新しい件のうち、続いている件と差し戻した件の
+    /// すべてと、終わった件の新しいもの（[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pr_reviews: Vec<PrReview>,
+}
+
+/// [`StateSnapshot::merge_queue`] に入れる、終わった件の数。
+pub const MERGE_QUEUE_RECENT: usize = 20;
+
+/// PR の中で変わったファイル。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrFile {
+    pub path: String,
+    pub additions: u32,
+    pub deletions: u32,
+    /// 差分（unified diff）。`detail=summary` では送らない。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncation: Option<Truncation>,
+}
+
+/// PR の本文と変わったファイル。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrDetail {
+    pub pr: PrRef,
+    pub title: String,
+    pub body_markdown: String,
+    pub files: Vec<PrFile>,
+}
+
+/// 作業の詳細（`GET /v2/projects/{project}/works/{owner}/{repo}/{issue}`）。Issue と PR を読む画面に使う。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkDetail {
+    pub summary: WorkSummary,
+    pub body_markdown: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrDetail>,
+    /// GitHub から取った時刻。
+    pub fetched_at: Timestamp,
+}
+
+/// `GET /v2/projects/{project}/works/{owner}/{repo}/{issue}` の問い合わせ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkDetailQuery {
+    #[serde(default)]
+    pub detail: Detail,
+}
