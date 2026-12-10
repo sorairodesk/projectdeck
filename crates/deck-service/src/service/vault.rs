@@ -8,6 +8,10 @@
 //! 1つずつにするが、SMB の書き込みとは調停できない。保存は書く直前に版を確かめ、新しい書類は
 //! `hard_link` で置いて、すでにあるファイルを上書きしない。
 //!
+//! 読むときは、パスを確かめたあとに [`open_beneath`] で要素ごとに symlink をたどらずに開き直し、開いた
+//! ハンドルで読む。確かめてから開くまでの間に SMB で途中を symlink へ差し替えられても、企画のフォルダの外を
+//! 読まない。
+//!
 //! 検索・リンク・タグは `vault/index.rs` の索引で答える。本文の読み出しは `vault/parse.rs`。
 
 mod index;
@@ -108,6 +112,15 @@ impl VaultFiles {
         Ok(current)
     }
 
+    /// 書類を読むために開く。[`Self::file`] でパスを確かめたあと、置き場所から要素ごとに symlink を
+    /// たどらずに開き直すので、確かめてから開くまでの間に途中を symlink へ差し替えられても外を読まない。
+    /// なければ `not_found`。
+    fn open(&self, project: &ProjectId, path: &str) -> Result<(File, fs::Metadata), ApiError> {
+        self.file(project, path, false)?;
+        no_symlink(&self.root)?;
+        open_beneath(&self.root, &format!("{}/{path}", project.0), path)
+    }
+
     /// 企画のフォルダ。置き場所と企画のフォルダが symlink なら断る。
     fn project_dir(&self, project: &ProjectId) -> Result<PathBuf, ApiError> {
         check_project_dir(project)?;
@@ -148,9 +161,8 @@ pub(crate) fn doc_version(bytes: &[u8]) -> String {
 }
 
 /// 大きいファイルも、少しずつ読んで版を求める。
-fn file_version(file: &Path) -> io::Result<String> {
+fn file_version(mut reader: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut reader = File::open(file)?;
     let mut chunk = vec![0; 64 * 1024];
     loop {
         let n = reader.read(&mut chunk)?;
@@ -183,6 +195,89 @@ fn no_symlink(path: &Path) -> Result<(), ApiError> {
         ))),
         _ => Ok(()),
     }
+}
+
+/// `base` の下の `relative`（`/` 区切りで、確かめ済みのパス）を読むために開く。`base` から要素ごとに
+/// `O_NOFOLLOW` で開いていき、途中のフォルダも最後のファイルも symlink なら断る。開いたハンドルの上で次を
+/// 開くので、確かめたあとに途中を差し替えられても、たどる先は変わらない。`shown` は断るときに見せるパス。
+/// 開いたのが普通のファイルでなければ断る。
+#[cfg(unix)]
+fn open_beneath(
+    base: &Path,
+    relative: &str,
+    shown: &str,
+) -> Result<(File, fs::Metadata), ApiError> {
+    use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, fcntl_setfl, openat, statat};
+    use rustix::io::Errno;
+
+    let parts: Vec<&str> = relative.split('/').collect();
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // FIFO などを開いて止まらないように、最後のファイルは待たずに開き、普通のファイルと確かめてから戻す。
+    let file_flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    // 開けなかった理由を、symlink・フォルダでない途中・ないものに分ける。
+    let refused = |parent: &rustix::fd::OwnedFd, name: &str, last: bool, error: Errno| {
+        if error == Errno::NOENT {
+            return not_found(format!("書類 {shown}"));
+        }
+        match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink => {
+                forbidden(format!("{shown} は symlink を通るので使えない"))
+            }
+            Ok(_) if !last && error == Errno::NOTDIR => {
+                invalid(format!("{shown} の途中がフォルダではない"))
+            }
+            _ => internal(io::Error::from(error)),
+        }
+    };
+    let mut dir = match openat(CWD, base, dir_flags, Mode::empty()) {
+        Ok(dir) => dir,
+        Err(Errno::NOENT) => return Err(not_found(format!("書類 {shown}"))),
+        Err(Errno::LOOP | Errno::NOTDIR) => {
+            return Err(forbidden(format!(
+                "書類の置き場所 {} が symlink なので使えない",
+                base.display()
+            )));
+        }
+        Err(error) => return Err(internal(io::Error::from(error))),
+    };
+    let (name, folders) = parts.split_last().expect("split は1つ以上を返す");
+    for part in folders {
+        dir = openat(&dir, *part, dir_flags, Mode::empty())
+            .map_err(|error| refused(&dir, part, false, error))?;
+    }
+    let fd = openat(&dir, *name, file_flags, Mode::empty())
+        .map_err(|error| refused(&dir, name, true, error))?;
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(internal)?;
+    if meta.is_dir() {
+        return Err(invalid(format!("{shown} はフォルダ")));
+    }
+    if !meta.is_file() {
+        return Err(invalid(format!("{shown} はファイルではない")));
+    }
+    fcntl_setfl(&file, OFlags::empty()).map_err(|error| internal(io::Error::from(error)))?;
+    Ok((file, meta))
+}
+
+/// Unix のほかでは symlink を作る人を考えないので、確かめた場所をそのまま開く。
+#[cfg(not(unix))]
+fn open_beneath(
+    base: &Path,
+    relative: &str,
+    shown: &str,
+) -> Result<(File, fs::Metadata), ApiError> {
+    let file = match File::open(base.join(relative)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(not_found(format!("書類 {shown}")));
+        }
+        Err(error) => return Err(internal(error)),
+    };
+    let meta = file.metadata().map_err(internal)?;
+    if !meta.is_file() {
+        return Err(invalid(format!("{shown} はファイルではない")));
+    }
+    Ok((file, meta))
 }
 
 fn modified_at(meta: &fs::Metadata) -> Timestamp {
@@ -256,13 +351,17 @@ fn frontmatter_tracks(head: &str) -> Vec<String> {
     })
 }
 
-/// ファイルの頭を読み、frontmatter の `track:` を返す。
-fn read_frontmatter_tracks(file: &Path) -> Vec<String> {
+/// 企画のフォルダの中のファイルの頭を読み、frontmatter の `track:` を返す。
+fn read_frontmatter_tracks(dir: &Path, path: &str) -> Vec<String> {
     let mut head = Vec::new();
-    let read = File::open(file).and_then(|f| f.take(FRONTMATTER_MAX_BYTES).read_to_end(&mut head));
+    let read = open_beneath(dir, path, path).map(|(file, _)| {
+        file.take(FRONTMATTER_MAX_BYTES)
+            .read_to_end(&mut head)
+            .is_ok()
+    });
     match read {
-        Ok(_) => frontmatter_tracks(&String::from_utf8_lossy(&head)),
-        Err(_) => Vec::new(),
+        Ok(true) => frontmatter_tracks(&String::from_utf8_lossy(&head)),
+        _ => Vec::new(),
     }
 }
 
@@ -335,7 +434,7 @@ impl Service {
             .map(|(path, meta)| {
                 let kind = VaultFileKind::of(&path);
                 let frontmatter = match kind {
-                    VaultFileKind::Markdown => read_frontmatter_tracks(&dir.join(&path)),
+                    VaultFileKind::Markdown => read_frontmatter_tracks(&dir, &path),
                     _ => Vec::new(),
                 };
                 VaultEntry {
@@ -371,21 +470,21 @@ impl Service {
     /// 書類1つ。なければ `not_found`。
     pub fn vault_doc(&self, project: &ProjectId, path: &str) -> Result<VaultDoc, ApiError> {
         let links = self.vault_links(project)?;
-        let file = self.vault.file(project, path, false)?;
-        self.read_vault_doc(&links, &file, path)
+        self.read_vault_doc(&links, project, path)
     }
 
-    fn read_vault_doc(&self, links: &Links, file: &Path, path: &str) -> Result<VaultDoc, ApiError> {
-        let meta = match fs::metadata(file) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(not_found(format!("書類 {path}")));
-            }
-            Err(error) => return Err(internal(error)),
-        };
+    /// 書類を開いて、開いたハンドルで読む。
+    fn read_vault_doc(
+        &self,
+        links: &Links,
+        project: &ProjectId,
+        path: &str,
+    ) -> Result<VaultDoc, ApiError> {
+        let (mut file, meta) = self.vault.open(project, path)?;
         let kind = VaultFileKind::of(path);
         let (version, text) = if kind.is_text() && meta.len() <= VAULT_TEXT_MAX_BYTES as u64 {
-            let bytes = fs::read(file).map_err(internal)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).map_err(internal)?;
             (doc_version(&bytes), String::from_utf8(bytes).ok())
         } else {
             (file_version(file).map_err(internal)?, None)
@@ -405,25 +504,18 @@ impl Service {
         })
     }
 
-    /// `GetVaultFile` で送るファイルの場所と種類。なければ `not_found`。
+    /// `GetVaultFile` で送るファイル（パスを確かめて開いたハンドル）と種類。なければ `not_found`。
     pub fn vault_file(
         &self,
         project: &ProjectId,
         path: &str,
-    ) -> Result<(PathBuf, VaultFileKind), ApiError> {
+    ) -> Result<(File, VaultFileKind), ApiError> {
         {
             let inner = lock(&self.inner);
             stored_project(&inner, project)?;
         }
-        let file = self.vault.file(project, path, false)?;
-        match fs::metadata(&file) {
-            Ok(meta) if meta.is_file() => Ok((file, VaultFileKind::of(path))),
-            Ok(_) => Err(invalid(format!("{path} はファイルではない"))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(not_found(format!("書類 {path}")))
-            }
-            Err(error) => Err(internal(error)),
-        }
+        let (file, _) = self.vault.open(project, path)?;
+        Ok((file, VaultFileKind::of(path)))
     }
 
     /// 新しい書類を作る。同じ中身がもうあれば（再送）、そのまま返す。
@@ -486,8 +578,7 @@ impl Service {
         }
         self.vault.index.touch(project);
         let links = self.vault_links(project)?;
-        let file = self.vault.file(project, path, false)?;
-        self.read_vault_doc(&links, &file, path)
+        self.read_vault_doc(&links, project, path)
     }
 
     /// 版を確かめて書類を保存する。今の中身が同じなら（再送）、書かずに返す。
@@ -529,7 +620,7 @@ impl Service {
             }
         }
         self.vault.index.touch(project);
-        self.read_vault_doc(&links, &file, path)
+        self.read_vault_doc(&links, project, path)
     }
 
     /// 企画があることを確かめ、企画のフォルダを返す。
@@ -708,6 +799,73 @@ mod tests {
         assert!(files.file(&other, "secret.md", false).is_err());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_symlinks_even_when_swapped_in_after_the_check() {
+        let (dir, files) = files();
+        let project = ProjectId("PD-DEV-0001".into());
+        let root = dir.path().join("docs").join("PD-DEV-0001");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/plan.md"), "inside").unwrap();
+        fs::write(root.join("top.md"), "inside").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("plan.md"), "secret").unwrap();
+        fs::write(outside.join("top.md"), "secret").unwrap();
+
+        let read = |path: &str| {
+            let (mut file, _) = files.open(&project, path)?;
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            Ok::<_, ApiError>(text)
+        };
+        assert_eq!(read("notes/plan.md").unwrap(), "inside");
+
+        // パスを確かめたあと、開く前に途中のフォルダを外への symlink へ差し替える。
+        files.file(&project, "notes/plan.md", false).unwrap();
+        fs::rename(root.join("notes"), root.join("notes-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("notes")).unwrap();
+        let error = open_beneath(&root, "notes/plan.md", "notes/plan.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        assert_eq!(
+            read("notes/plan.md").unwrap_err().kind,
+            ApiErrorKind::Forbidden
+        );
+
+        // 最後のファイルを差し替えても同じ。
+        files.file(&project, "top.md", false).unwrap();
+        fs::remove_file(root.join("top.md")).unwrap();
+        std::os::unix::fs::symlink(outside.join("top.md"), root.join("top.md")).unwrap();
+        let error = open_beneath(&root, "top.md", "top.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+
+        // 企画のフォルダそのものを差し替えても、置き場所から開くので外を読まない。
+        fs::rename(&root, dir.path().join("docs").join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        let error =
+            open_beneath(&dir.path().join("docs"), "PD-DEV-0001/plan.md", "plan.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+
+        // フォルダやないものは、それぞれの理由で断る。
+        fs::remove_file(&root).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("file.md"), "x").unwrap();
+        for (path, kind) in [
+            ("sub", ApiErrorKind::Invalid),
+            ("file.md/x.md", ApiErrorKind::Invalid),
+            ("none.md", ApiErrorKind::NotFound),
+            ("none/x.md", ApiErrorKind::NotFound),
+        ] {
+            assert_eq!(
+                open_beneath(&root, path, path).unwrap_err().kind,
+                kind,
+                "{path}"
+            );
+            assert_eq!(read(path).unwrap_err().kind, kind, "{path}");
+        }
+        assert_eq!(read("file.md").unwrap(), "x");
+    }
+
     #[test]
     fn frontmatter_tracks_are_read_in_three_forms() {
         assert_eq!(frontmatter_tracks("---\ntrack: t1\n---\nbody"), ["t1"]);
@@ -737,6 +895,9 @@ mod tests {
         let (dir, _) = files();
         let file = dir.path().join("a.bin");
         fs::write(&file, b"abc").unwrap();
-        assert_eq!(file_version(&file).unwrap(), "ba7816bf8f01cfea");
+        assert_eq!(
+            file_version(File::open(&file).unwrap()).unwrap(),
+            "ba7816bf8f01cfea"
+        );
     }
 }

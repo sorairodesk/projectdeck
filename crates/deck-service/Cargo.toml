@@ -30,6 +30,11 @@ tower-http = { version = "0.7", default-features = false, features = ["compressi
 # HEIC を変換するときの作業用の一時フォルダ。試験では本物の SqliteStore も一時ディレクトリで動かす。
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+# Vault の書類を、symlink をたどらずにパスの要素ごとに開く（openat と O_NOFOLLOW）。unsafe なしで書ける。
+# tempfile が同じ版と機能で使っているので、新しく取ってくるものはない。
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 http-body-util = "0.1"
 # アイコンの登録の試験で送る PNG を作る（deck-store が使うのと同じ crate）。

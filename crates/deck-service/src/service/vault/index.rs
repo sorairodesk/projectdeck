@@ -226,12 +226,22 @@ fn sync(
     Ok(())
 }
 
+/// 企画のフォルダの中のファイルを、symlink をたどらずに開いて読む。歩いたあとに途中を差し替えられても、
+/// 外のファイルの中身を索引（検索の抜き出し）に入れない。
+fn read_beneath(dir: &Path, path: &str) -> Option<Vec<u8>> {
+    let (mut file, _) = open_beneath(dir, path, path).ok()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// ファイルを読んで索引に入れるものにする。文章の種類で上限までの大きさなら本文を、Markdown ならリンクと
-/// タグも。読めない（書いている途中で消えた、UTF-8 でない）ファイルは、パスだけを入れる。
+/// タグも。読めない（書いている途中で消えた、UTF-8 でない、歩いたあとに symlink へ差し替わった）ファイルは、
+/// パスだけを入れる。
 fn read_entry(dir: &Path, path: &str, meta: &fs::Metadata) -> VaultIndexFile {
     let kind = VaultFileKind::of(path);
     let body = (kind.is_text() && meta.len() <= VAULT_TEXT_MAX_BYTES as u64)
-        .then(|| fs::read(dir.join(path)).ok())
+        .then(|| read_beneath(dir, path))
         .flatten()
         .and_then(|bytes| String::from_utf8(bytes).ok());
     let parsed = match (&body, kind) {
