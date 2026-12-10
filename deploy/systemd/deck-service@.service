@@ -1,0 +1,20 @@
+# 版ごとの deck-service。%i は版の名前（DECK_HOME/releases/<版>/）。
+# 置き場所: ~/.config/systemd/user/deck-service@.service（DECK_HOME を変えたらパスも変える）
+# 動かすのは deckctl（switch / rollback）。手で start しない。
+[Unit]
+Description=ProjectDeck deck-service（版 %i）
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/projectdeck-deploy/releases/%i/bin/deck-service %h/.local/share/projectdeck-deploy/releases/%i/config.json
+# claude・gh・ssh などを探す PATH。今の本番のユニットと同じにする。
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# 止めるときは本体にだけ TERM を送る。本体が子プロセス（claude）を終わらせ、再開できる印を残してから抜ける。
+KillMode=mixed
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

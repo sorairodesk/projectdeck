@@ -49,7 +49,8 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// 保存先を開く。ファイルがなければ作り、古い版なら `backup_dir` に写しを取ってから移行する。
     ///
-    /// 新しすぎる版と、Deck の形式でないファイルは、書き換えずに断る。
+    /// 新しすぎる版と、Deck の形式でないファイルは、書き換えずに断る。新しい版でも、その版が
+    /// 「この版でも読める」と書いた保存先（`docs/data-compat.md`）は、移行せずにそのまま開く。
     pub fn open(location: StoreLocation) -> Result<Self, StoreError> {
         Self::open_with(location, schema::MIGRATIONS)
     }
@@ -74,6 +75,7 @@ impl SqliteStore {
         }
         connection.pragma_update(None, "foreign_keys", false)?;
         schema::migrate(&mut connection, migrations)?;
+        schema::raise_min_reader(&mut connection, migrations.len())?;
         connection.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
             connection,
@@ -510,6 +512,79 @@ mod tests {
         assert_eq!(version, SUPPORTED.0);
     }
 
+    fn min_reader_of(location: &StoreLocation) -> Option<u32> {
+        schema::min_reader(&Connection::open(&location.database).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn min_reader_never_exceeds_the_supported_version() {
+        const { assert!(schema::MIN_READER <= SUPPORTED.0) };
+    }
+
+    #[test]
+    fn a_new_store_records_the_oldest_version_that_can_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        assert_eq!(min_reader_of(&location), Some(schema::MIN_READER));
+    }
+
+    #[test]
+    fn older_code_opens_a_newer_store_that_says_it_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        // 次の版が表を足すだけの移行を当てた（古い版でも読める）。
+        let next = [schema::MIGRATIONS, &["CREATE TABLE added(value TEXT);"]].concat();
+        drop(SqliteStore::open_with(location.clone(), &next).unwrap());
+        assert_eq!(min_reader_of(&location), Some(schema::MIN_READER));
+
+        // 今の版に戻しても、移行せず、印も下げずに開ける。
+        let store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            SchemaVersion(SUPPORTED.0 + 1)
+        );
+        store.state().unwrap();
+        drop(store);
+        assert_eq!(min_reader_of(&location), Some(schema::MIN_READER));
+
+        // 写しも取れる。
+        let backup = crate::backup_database(&location.database, &dir.path().join("copies"));
+        assert!(backup.is_ok(), "{backup:?}");
+    }
+
+    #[test]
+    fn a_store_without_the_record_is_not_opened_by_older_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        // この決まりより前の版が新しい移行を当てた保存先（印の表がない）。
+        Connection::open(&location.database)
+            .unwrap()
+            .execute_batch(&format!(
+                "DROP TABLE deck_compat; PRAGMA user_version = {};",
+                SUPPORTED.0 + 1
+            ))
+            .unwrap();
+        assert!(matches!(
+            SqliteStore::open(location),
+            Err(StoreError::NewerSchema { .. })
+        ));
+    }
+
+    #[test]
+    fn min_reader_is_never_lowered() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        Connection::open(&location.database)
+            .unwrap()
+            .execute("UPDATE deck_compat SET min_reader = ?1", [SUPPORTED.0 + 1])
+            .unwrap();
+        drop(SqliteStore::open(location.clone()).unwrap());
+        assert_eq!(min_reader_of(&location), Some(SUPPORTED.0 + 1));
+    }
+
     #[test]
     fn version_1_is_upgraded_and_keeps_its_events() {
         let dir = tempfile::tempdir().unwrap();
@@ -578,9 +653,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let location = location(dir.path());
         drop(SqliteStore::open(location.clone()).unwrap());
+        // 新しい版が「古い版では読めない」と書いた保存先。
         Connection::open(&location.database)
             .unwrap()
-            .pragma_update(None, "user_version", 99)
+            .execute_batch("PRAGMA user_version = 99; UPDATE deck_compat SET min_reader = 99;")
             .unwrap();
         let before = fs::read(&location.database).unwrap();
         assert!(matches!(

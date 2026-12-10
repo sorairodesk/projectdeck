@@ -4,6 +4,7 @@ members = [
     "crates/deck-agent",
     "crates/deck-api",
     "crates/deck-cli",
+    "crates/deck-entry",
     "crates/deck-pick",
     "crates/deck-service",
     "crates/deck-sources",
