@@ -57,6 +57,7 @@ impl Ntfy {
             settings,
             Arc::new(SystemRunner {
                 timeout: Duration::from_secs(20),
+                ..Default::default()
             }),
         )
     }

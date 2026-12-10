@@ -14,17 +14,33 @@ use crate::{CommandOutput, CommandRunner, SourceError};
 #[derive(Debug, Clone, Copy)]
 pub struct SystemRunner {
     pub timeout: Duration,
+    /// [`stop_commands`] のあと、実行中のコマンドも止めるか。読むだけの取得（`gh` の一覧など）だけを
+    /// `true` にする。書き込み（Issue の作成、ラベル、git の worktree など）を途中で止めると、半端な
+    /// 状態が残ったり、やり直しで二重になったりするので、`false` のまま終わるまで待つ。
+    pub stop_running: bool,
 }
 
 impl Default for SystemRunner {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(60),
+            stop_running: false,
         }
     }
 }
 
-/// サービスを止めるところか。立てたら [`SystemRunner`] は実行中のコマンドを止め、新しいコマンドも起動しない。
+impl SystemRunner {
+    /// 読むだけの取得に使う runner。止めるときは実行中でも打ち切る。
+    pub fn reads() -> Self {
+        Self {
+            stop_running: true,
+            ..Self::default()
+        }
+    }
+}
+
+/// サービスを止めるところか。立てたら [`SystemRunner`] は新しいコマンドを起動せず、
+/// [`SystemRunner::stop_running`] なら実行中のコマンドも止める。
 static STOPPING: AtomicBool = AtomicBool::new(false);
 
 /// 外のコマンドの実行を打ち切る。サービスを止めるときに呼ぶ。
@@ -92,7 +108,7 @@ impl SystemRunner {
             if let Some(status) = child.try_wait().map_err(failed)? {
                 break status;
             }
-            let stopping = stop.load(Ordering::SeqCst);
+            let stopping = self.stop_running && stop.load(Ordering::SeqCst);
             if stopping || Instant::now() >= deadline {
                 child.kill().map_err(failed)?;
                 child.wait().map_err(failed)?;
@@ -131,6 +147,7 @@ mod tests {
     fn runner(millis: u64) -> SystemRunner {
         SystemRunner {
             timeout: Duration::from_millis(millis),
+            stop_running: true,
         }
     }
 
@@ -178,6 +195,25 @@ mod tests {
             matches!(refused, Err(SourceError::Failed(_))),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn stop_lets_a_write_runner_finish_what_it_started() {
+        let stop = AtomicBool::new(false);
+        let writer = SystemRunner {
+            stop_running: false,
+            ..runner(30_000)
+        };
+        let result = thread::scope(|scope| {
+            let running =
+                scope.spawn(|| writer.run_until("sh", &["-c", "sleep 0.3; echo done"], &stop));
+            thread::sleep(Duration::from_millis(100));
+            stop.store(true, Ordering::SeqCst);
+            running.join().unwrap()
+        });
+        assert_eq!(result.unwrap().stdout, "done\n");
+        // 新しいコマンドは起動しない。
+        assert!(writer.run_until("sh", &["-c", "exit 0"], &stop).is_err());
     }
 
     #[test]

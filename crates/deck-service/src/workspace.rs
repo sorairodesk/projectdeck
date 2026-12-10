@@ -154,6 +154,7 @@ impl Shell {
 fn runner() -> SystemRunner {
     SystemRunner {
         timeout: GIT_TIMEOUT,
+        ..Default::default()
     }
 }
 
