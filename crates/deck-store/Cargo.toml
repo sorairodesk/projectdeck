@@ -12,7 +12,7 @@ rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
 # API の enum と、同じ文字列で表に保存するために使う。旧データの JSON の読み取りにも使う。
 serde.workspace = true
 serde_json.workspace = true
-# 受け取ったアイコンを実際に読めるかと、画素の大きさを確かめる。PNG と JPEG の読み取りだけを入れる。
+# 受け取ったアイコンを実際に読めるかと、画素の大きさを確かめる。PNG・JPEG・WebP の読み取りだけを入れる。
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 # アイコンの版（ファイル名と ETag）を内容から作る。Rust の版が変わっても同じ値になるハッシュが要る。
 sha2 = "0.10"

@@ -1,4 +1,4 @@
-//! SQLite の保存。使うのは deck-service だけ（依存の向きは `ci/check_crate_deps.py` で検査する）。
+//! SQLite の保存。使うのは deck-service だけ。
 //!
 //! - 本物の実装は [`SqliteStore`]。テスト用のメモリ上の実装は [`fake::MemoryStore`]。
 //! - バックアップと復元は [`backup_database`] と [`restore_database`]。
