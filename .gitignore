@@ -5,3 +5,7 @@
 config.json
 data/
 *.sqlite3
+.env
+*.db
+*-wal
+*-shm
