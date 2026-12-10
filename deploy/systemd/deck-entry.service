@@ -2,13 +2,14 @@
 # 置き場所: ~/.config/systemd/user/deck-entry.service（DECK_HOME を変えたらパスも変える）
 [Unit]
 Description=ProjectDeck の入口（deck-entry）
-After=network-online.target
+# Tailscale のアドレスが付く前に起きると待ち受けられずに終わるので、回数の上限なしで起こし直す。
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 ExecStart=%h/.local/share/projectdeck-deploy/bin/deck-entry %h/.local/share/projectdeck-deploy/entry.json
 Restart=always
-RestartSec=1
+RestartSec=5
 
 [Install]
 WantedBy=default.target

@@ -14,9 +14,10 @@
 
 - 利用者がつなぐ先は入口だけで、入口は版を変えても止めません。版は枠 a・b を交互に使い、このPCの中（loopback）だけで待ち受けます。
 - 入口は HTTP を解かず TCP のまま中継するので、`Host` のヘッダーや SSE はそのまま deck-service に届きます。中継先はこのPCの中に限ります。
-- 統括 bot・定期の取得・通知・マージキューは、同じ保存先に対して2つ同時に動くと二重に働くので、**全部の仕事をする版は常に1つ**です。そのため切り替えは「前の版を止める → 新しい版を立てる → 確かめる → 入口を向け直す」の順で、その間（数秒）に来た接続は入口が待たせます（`hold_secs`、既定30秒）。利用者からは少し遅い応答に見えるだけで、失敗にはなりません。
+- 統括 bot・定期の取得・通知・マージキューは、同じ保存先に対して2つ同時に動くと二重に働くので、**全部の仕事をする版は常に1つ**です。そのため切り替えは「前の版を止める → 新しい版を立てる → 確かめる → 入口を向け直す」の順で、その間に来た接続は入口が待たせます（`hold_secs`、既定120秒）。手元の試験では止まっていた時間は1〜2秒でした。前の版が動かしている claude を終わらせるのに時間がかかると、そのぶん延びます（最長で停止60秒と起動確認60秒）。利用者からは少し遅い応答に見えるだけで、失敗にはなりません。
 - 前の版はファイルも設定も残すので、戻すのも同じ手順で数秒です。
-- 新しい版を本番で立てる前に、本番の保存先の写しで「待機の起動」（`deck-service --standby`。API と画面の配信だけで、裏方の処理は動かさない）を確かめます。本番には触りません。
+- 新しい版を本番で立てる前に、本番の保存先の写しで「待機の起動」（`deck-service --standby`。読むだけの要求に答える API と画面の配信だけで、裏方の処理も書き込みも動かさない）を確かめます。本番には触りません。
+- `switch` と `rollback` は同時に1つしか動かず（`DECK_HOME/.lock`）、前の版を止めてから入口を向け直すまでに失敗したり中断したりしたら、前の版を立て直します。Deck の中（deck-service が起こした claude など）から呼ぶと、前の版を止めた時点で自分も止まるので、別のユニット（`deck-switch-<時刻>`）として動かし直します。
 
 ## 置き場所
 
@@ -60,14 +61,19 @@ deploy/deckctl rollback   # 1つ前の版へ。その版が前に使った設定
 
 保存先の形が、前の版では読めない形に進んでいた場合（[data-compat.md](data-compat.md) の `MIN_READER` を上げた版）は、前の版が起動確認を通らず、今の版に戻ります。そのときは保存先を写しから戻します。
 
+写しは2か所にあります。
+
+- `<data_dir>/backups/deck-v<n>-<時刻>.sqlite3`: 新しい版が移行する直前に自動で取る（`<n>` は移行の前の版）
+- `DECK_HOME/backups/deck-<時刻>.sqlite3`: `deckctl switch` が切り替えの直前に取る
+
 ```bash
 systemctl --user stop deck-service@<今の版>
 mv <data_dir>/deck.sqlite3 <data_dir>/deck.sqlite3.broken    # -wal・-shm も一緒に
-releases/<前の版>/bin/deck-store-admin restore <DECK_HOME>/backups/deck-v<n>-…sqlite3 <data_dir>/deck.sqlite3
+releases/<前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<時刻>.sqlite3 <data_dir>/deck.sqlite3
 deploy/deckctl rollback
 ```
 
-移行の前の写しは、新しい版が移行するときに `<data_dir>/backups/deck-v<n>-*.sqlite3` へ自動で取ります。`deckctl switch` も切り替えの直前に `DECK_HOME/backups/` へ取ります。写しから戻すと、写しのあとの書き込みは失われます。
+写しから戻すと、写しのあとの書き込みは失われます。
 
 ## 旧実装からの最初の移行
 
@@ -87,7 +93,7 @@ deploy/deckctl rollback
 
 1. 上の「初めての準備」を済ませ、`install` と `preflight` が通ることを確かめる（旧実装は動かしたまま）。
 2. 旧実装を止める（`systemctl --user stop <旧実装のユニット>` など）。ここからメンテナンス。
-3. `deploy/deckctl switch <版>` で新しい版を枠 a に立てる。
+3. `deploy/deckctl switch <版>` で新しい版を枠 a に立てる。ここで失敗したら、deckctl は新しい版を止めるだけなので、旧実装のユニットを `start` し直す。
 4. 入口を起こす: `systemctl --user enable --now deck-entry`。今までと同じポートで答えることを `deploy/deckctl status` で確かめる。
 5. 旧実装のユニットを `disable` し、ファイルは残す。
 

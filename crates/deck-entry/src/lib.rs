@@ -18,8 +18,9 @@ use serde::Deserialize;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Instant, sleep, timeout};
 
-/// 切り替えの間に接続を待たせる長さの既定（秒）。
-pub const DEFAULT_HOLD_SECS: u64 = 30;
+/// 切り替えの間に接続を待たせる長さの既定（秒）。前の版の停止（子プロセスの終了を待って最長60秒）と
+/// 新しい版の起動確認（最長60秒）を合わせても切れない長さにする。
+pub const DEFAULT_HOLD_SECS: u64 = 120;
 /// 中継先へつなぐ1回の待ち時間。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// つなぎ直しの間隔。

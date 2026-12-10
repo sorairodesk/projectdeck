@@ -26,12 +26,18 @@
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
+mkdir -p "$DECK_HOME"
+DECK_HOME="$(cd "$DECK_HOME" && pwd)"
+export DECK_HOME
 read -r -a SYSTEMCTL <<<"${DECK_SYSTEMCTL:-systemctl --user}"
 SLOT_A="${DECK_SLOT_A:-18781,18782}"
 SLOT_B="${DECK_SLOT_B:-18791,18792}"
 CHECK="${DECK_CHECK:-18771,18772}"
 HEALTH_SECS="${DECK_HEALTH_SECS:-60}"
 PREFLIGHT_SKIP="${DECK_PREFLIGHT_SKIP:-backups reports attachments ui-picks chat drafts reviews judges docs}"
+
+# ロック（fd 9）を、起こすプロセスに持たせない。
+ctl() { "${SYSTEMCTL[@]}" "$@" 9>&-; }
 
 say() { printf 'deckctl: %s\n' "$*"; }
 die() { printf 'deckctl: %s\n' "$*" >&2; exit 1; }
@@ -85,8 +91,8 @@ PY
 # 保存先の形の版と、読める最も古い版（docs/data-compat.md）。読むだけで開く。
 schema_of() {
     python3 -I - "$1" <<'PY'
-import sqlite3, sys
-db = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+import pathlib, sqlite3, sys
+db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro", uri=True)
 version = db.execute("PRAGMA user_version").fetchone()[0]
 has = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='deck_compat'").fetchone()
 floor = db.execute("SELECT min_reader FROM deck_compat WHERE id = 1").fetchone() if has else None
@@ -164,10 +170,14 @@ probe() { # <API の host:port> <クラウドの host:port か空> <画面: 1 �
     fi
 }
 
-wait_healthy() { # <API> <クラウドか空> <画面: 1 か 0>
+wait_healthy() { # <API> <クラウドか空> <画面: 1 か 0> [<見張るプロセス>]
     local until=$((SECONDS + HEALTH_SECS))
     while ((SECONDS < until)); do
         if probe "$1" "$2" "$3"; then return 0; fi
+        if [ -n "${4:-}" ] && ! kill -0 "$4" 2>/dev/null; then
+            say "起動したプロセスが終わった"
+            return 1
+        fi
         sleep 1
     done
     probe "$1" "$2" "$3" verbose
@@ -177,8 +187,8 @@ has_web() { # <版>
     if [ -f "$(release_dir "$1")/site/web/index.html" ]; then echo 1; else echo 0; fi
 }
 
-cloud_target() { # <ポート>  クラウドの MCP を使う設定のときだけ場所を返す
-    if [ -n "$(config_field "$(base_config)" cloud_mcp.bind)" ]; then printf '127.0.0.1:%s' "$1"; fi
+cloud_target() { # <設定> <ポート>  その設定がクラウドの MCP を使うときだけ場所を返す
+    if [ -n "$(config_field "$1" cloud_mcp.bind)" ]; then printf '127.0.0.1:%s' "$2"; fi
 }
 
 cmd_install() {
@@ -246,7 +256,7 @@ cmd_preflight() {
     say "待機の起動で確かめる（127.0.0.1:$api）"
     "$rel/bin/deck-service" --standby "$snap/config.json" >"$snap/service.log" 2>&1 &
     pid=$!
-    if wait_healthy "127.0.0.1:$api" "$(cloud_target "$cloud")" "$(has_web "$version")"; then
+    if wait_healthy "127.0.0.1:$api" "$(cloud_target "$snap/config.json" "$cloud")" "$(has_web "$version")" "$pid"; then
         ok=1
     fi
     kill "$pid" 2>/dev/null || true
@@ -264,14 +274,58 @@ cmd_preflight() {
     fi
 }
 
+# deck-service が起こしたプロセス（Deck の中の claude など）から走らせると、前の版を止めた時点で
+# 同じ cgroup にいるこの道具も殺される。そのときは別のユニットとして動かし直す。
+detach_if_inside_service() { # <コマンド> <引数…>
+    if [ -n "${DECK_DETACHED:-}" ] || [ -n "${DECK_SYSTEMCTL:-}" ]; then return 0; fi
+    grep -q 'deck-service@' /proc/self/cgroup 2>/dev/null || return 0
+    local unit="deck-switch-$(date +%Y%m%d%H%M%S)"
+    systemd-run --user --collect --unit="$unit" --setenv=DECK_HOME="$DECK_HOME" \
+        --setenv=DECK_DETACHED=1 ${DECK_TOKEN_FILE:+--setenv=DECK_TOKEN_FILE="$DECK_TOKEN_FILE"} \
+        -- "$(readlink -f "$0")" "$@" >/dev/null
+    say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
+    exit 0
+}
+
+take_lock() {
+    exec 9>"$DECK_HOME/.lock"
+    flock -n 9 || die "ほかの deckctl が切り替えている"
+}
+
+# 前の版を止めてから入口を向け直すまでに失敗・中断したら、前の版を立て直す。
+SWITCH_STOPPED=""
+SWITCH_NEW=""
+recover() {
+    local status=$?
+    trap - EXIT INT TERM HUP
+    if [ -n "$SWITCH_NEW" ]; then
+        say "切り替えが途中で終わったので、元に戻す"
+        ctl stop "deck-service@$SWITCH_NEW.service" || true
+        if [ -n "$SWITCH_STOPPED" ]; then
+            ctl start "deck-service@$SWITCH_STOPPED.service" || true
+            local cur_cloud=""
+            cur_cloud="$(cloud_target "$(release_dir "$SWITCH_STOPPED")/config.json" "$(active_target cloud | cut -d: -f2)")"
+            if wait_healthy "$(active_target api)" "$cur_cloud" "$(has_web "$SWITCH_STOPPED")"; then
+                say "$SWITCH_STOPPED に戻った（入口は向け直していない）"
+            else
+                say "$SWITCH_STOPPED も起動確認を通らない。保存先の形が変わっていれば、写しから戻す（docs/release-switch.md）"
+            fi
+        else
+            say "前の版は入口の外にあるので、手で起こし直す（docs/release-switch.md の最初の移行）"
+        fi
+    fi
+    exit "$((status == 0 ? 1 : status))"
+}
+
 cmd_switch() {
     local keep_config=0
     if [ "${1:-}" = --keep-config ]; then keep_config=1; shift; fi
     [ $# -eq 1 ] || die "使い方: deckctl switch <版>"
-    local version="$1" rel current slot ports api cloud data db before="" started
+    local version="$1" rel current slot ports api cloud data db before="" started snapshot
     check_version_name "$version"
     rel="$(release_dir "$version")"
     [ -x "$rel/bin/deck-service" ] || die "版がない: $rel"
+    take_lock
     current="$(active_field version)"
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }
     # 今の版がいない枠を使う。
@@ -284,43 +338,40 @@ cmd_switch() {
     else
         make_config "$(base_config)" "$rel/config.json" "$api" "$cloud" "$rel/site"
     fi
-    data="$(config_field "$(base_config)" data_dir)"
+    data="$(config_field "$rel/config.json" data_dir)"
     db="$data/deck.sqlite3"
     if [ -f "$db" ]; then
         before="$(schema_of "$db")"
-        say "保存先の写しを取った: $("$rel/bin/deck-store-admin" backup "$db" "$DECK_HOME/backups" | sed 's/^バックアップした: //')"
+        snapshot="$("$rel/bin/deck-store-admin" backup "$db" "$DECK_HOME/backups")" ||
+            die "保存先の写しを取れないので、切り替えない"
+        say "保存先の写しを取った: ${snapshot#バックアップした: }"
     fi
 
     say "メンテナンス開始: ${current:-（入口の外の版）} → $version（枠 $slot、127.0.0.1:$api）"
     started=$SECONDS
-    if [ -n "$current" ]; then "${SYSTEMCTL[@]}" stop "deck-service@$current.service"; fi
-    "${SYSTEMCTL[@]}" start "deck-service@$version.service"
-    if wait_healthy "127.0.0.1:$api" "$(cloud_target "$cloud")" "$(has_web "$version")"; then
-        write_active "$version" "$slot" "$api" "$cloud" "$current"
-        "${SYSTEMCTL[@]}" enable "deck-service@$version.service" >/dev/null 2>&1 || true
-        if [ -n "$current" ]; then "${SYSTEMCTL[@]}" disable "deck-service@$current.service" >/dev/null 2>&1 || true; fi
-        say "切り替えた: 入口は $version を向いている（止まっていた時間 約 $((SECONDS - started)) 秒。その間の接続は入口が待たせた）"
-        if [ -f "$db" ]; then
-            local after
-            after="$(schema_of "$db")"
-            if [ "$before" != "$after" ]; then say "保存先の形が変わった: ${before:-（なし）} → $after"; fi
-        fi
-        if [ -n "$current" ]; then say "戻すとき: deckctl rollback（$current へ）"; fi
-        return 0
-    fi
-    say "$version が起動確認を通らないので、${current:-前の版} に戻す。記録: journalctl --user -u deck-service@$version"
-    "${SYSTEMCTL[@]}" stop "deck-service@$version.service" || true
+    trap recover EXIT INT TERM HUP
+    SWITCH_NEW="$version"
     if [ -n "$current" ]; then
-        "${SYSTEMCTL[@]}" start "deck-service@$current.service"
-        local cur_cloud=""
-        if [ -n "$(config_field "$(base_config)" cloud_mcp.bind)" ]; then cur_cloud="$(active_target cloud)"; fi
-        if wait_healthy "$(active_target api)" "$cur_cloud" "$(has_web "$current")"; then
-            say "$current に戻った（入口は向け直していない）"
-        else
-            say "$current も起動確認を通らない。保存先の形が進んでいれば、写しから戻す（docs/release-switch.md）"
-        fi
+        SWITCH_STOPPED="$current"
+        ctl stop "deck-service@$current.service"
     fi
-    exit 1
+    ctl start "deck-service@$version.service"
+    if ! wait_healthy "127.0.0.1:$api" "$(cloud_target "$rel/config.json" "$cloud")" "$(has_web "$version")"; then
+        say "$version が起動確認を通らない。記録: journalctl --user -u deck-service@$version"
+        exit 1
+    fi
+    write_active "$version" "$slot" "$api" "$cloud" "$current"
+    SWITCH_NEW=""
+    trap - EXIT INT TERM HUP
+    ctl enable "deck-service@$version.service" >/dev/null 2>&1 || true
+    if [ -n "$current" ]; then ctl disable "deck-service@$current.service" >/dev/null 2>&1 || true; fi
+    say "切り替えた: 入口は $version を向いている（止まっていた時間 約 $((SECONDS - started)) 秒。その間の接続は入口が待たせた）"
+    if [ -f "$db" ]; then
+        local after
+        after="$(schema_of "$db")"
+        if [ "$before" != "$after" ]; then say "保存先の形が変わった: ${before:-（なし）} → $after"; fi
+    fi
+    if [ -n "$current" ]; then say "戻すとき: deckctl rollback（$current へ）"; fi
 }
 
 cmd_rollback() {
@@ -340,12 +391,18 @@ cmd_status() {
     say "前の版: ${previous:-（なし）}"
     local unit
     for unit in deck-entry.service ${current:+deck-service@$current.service} ${previous:+deck-service@$previous.service}; do
-        say "$unit: $("${SYSTEMCTL[@]}" is-active "$unit" 2>/dev/null || true)"
+        say "$unit: $(ctl is-active "$unit" 2>/dev/null || true)"
     done
     if [ -f "$DECK_HOME/entry.json" ]; then
         local entry_api
-        entry_api="$(python3 -I -c 'import json,sys; print(next(l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"))' "$DECK_HOME/entry.json")"
-        if probe "$entry_api" "" "${current:+$(has_web "$current")}" verbose; then say "入口 $entry_api: 答えた"; else say "入口 $entry_api: 答えない"; fi
+        entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
+        if [ -z "$entry_api" ]; then
+            say "entry.json に api の待ち受けがない"
+        elif probe "$entry_api" "" "${current:+$(has_web "$current")}" verbose; then
+            say "入口 $entry_api: 答えた"
+        else
+            say "入口 $entry_api: 答えない"
+        fi
     fi
 }
 
@@ -360,8 +417,8 @@ main() {
     case "$command" in
         install) cmd_install "$@" ;;
         preflight) cmd_preflight "$@" ;;
-        switch) cmd_switch "$@" ;;
-        rollback) cmd_rollback "$@" ;;
+        switch) detach_if_inside_service switch "$@"; cmd_switch "$@" ;;
+        rollback) detach_if_inside_service rollback "$@"; cmd_rollback "$@" ;;
         status) cmd_status "$@" ;;
         health) cmd_health "$@" ;;
         *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;

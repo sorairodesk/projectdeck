@@ -3,7 +3,7 @@
 //!
 //! 使い方: `deck-service [--standby] <設定.json>`（設定の欄は `deck_service::FileConfig`）
 //!
-//! `--standby` は切り替えの前の起動確認用。API と画面の配信だけを行い、定期の取得・統括 bot・
+//! `--standby` は切り替えの前の起動確認用。API と画面の配信（読むだけの要求）だけを行い、定期の取得・統括 bot・
 //! マージキュー・通知・Slack・Claude Duet の窓口・worktree の片付けは動かさない。本番の保存先の
 //! 写しで新しい版を立てて確かめるときに使う（`deploy/deckctl preflight`）。
 
@@ -262,7 +262,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         None => None,
     };
-    let app = router_with_orca(service.clone(), config.web_dir.clone(), orca);
+    let mut app = router_with_orca(service.clone(), config.web_dir.clone(), orca);
+    if standby {
+        app = app.layer(axum::middleware::from_fn(read_only));
+    }
     let mut servers = JoinSet::new();
     let mcp_app = mcp_router(service.clone());
     servers.spawn(async move { axum::serve(mcp, mcp_app).await });
@@ -272,7 +275,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             cloud.local_addr()?,
             deck_service::CLOUD_MCP_PATH
         );
-        let cloud_app = cloud_router(service.clone());
+        let mut cloud_app = cloud_router(service.clone());
+        if standby {
+            cloud_app = cloud_app.layer(axum::middleware::from_fn(read_only));
+        }
         servers.spawn(async move { axum::serve(cloud, cloud_app).await });
     }
     // Claude Duet の窓口は、MCP の待ち受けを始めてから起こす。
@@ -303,6 +309,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // 子プロセスを終わらせて、終わりを記録してから抜ける。
     tokio::task::spawn_blocking(move || service.shutdown()).await?;
     Ok(result?)
+}
+
+/// 待機の起動では読むだけの要求（GET・HEAD）だけを受ける。本物の作業フォルダやリポジトリで
+/// セッションを起こしたり、掲示板へ書いたりしないため。
+async fn read_only(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::http::{Method, StatusCode};
+    use axum::response::IntoResponse;
+    if request.method() == Method::GET || request.method() == Method::HEAD {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "待機の起動では書き込みを受けない",
+        )
+            .into_response()
+    }
 }
 
 /// 掲示板の見回りの間隔。

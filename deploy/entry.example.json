@@ -14,5 +14,5 @@
         }
     ],
     "active_file": "/path/to/projectdeck-deploy/active.json",
-    "hold_secs": 30
+    "hold_secs": 120
 }
