@@ -16,6 +16,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::idea_draft::{self, DraftEdit};
 use crate::ideas::{self, NextStep, ProjectChoice, SendKey};
+use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::idea_draft::{AutoSetting, DraftEditor};
@@ -439,7 +440,7 @@ fn IdeaCard(
             .unwrap_or_default();
         view! {
             <p class="meta">
-                <a href=issue.url target="_blank" rel="noopener">{format!("{repo}#{}", issue.number.0)}</a>
+                <a href=safe_external(issue.url) target="_blank" rel="noopener">{format!("{repo}#{}", issue.number.0)}</a>
             </p>
         }
     });

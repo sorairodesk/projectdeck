@@ -6,6 +6,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, BoardCard, column_class, column_key, column_label};
 use crate::client;
+use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
@@ -257,7 +258,7 @@ fn pr_kind(label: &str) -> String {
 fn entry_link(href: String, external: bool, class: &'static str, children: AnyView) -> AnyView {
     if external {
         view! {
-            <a class=class href=href target="_blank" rel="noopener noreferrer">{children}</a>
+            <a class=class href=safe_external(href) target="_blank" rel="noopener noreferrer">{children}</a>
         }
         .into_any()
     } else {

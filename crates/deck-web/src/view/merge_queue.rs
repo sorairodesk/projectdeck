@@ -7,6 +7,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, QueueLine, ReviewLine};
 use crate::client;
+use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::icons::{bot_icon, merge_icon};
 use crate::view::parts::{Notice, NoticeKind};
@@ -136,7 +137,7 @@ fn ReviewRow(line: ReviewLine) -> impl IntoView {
     } = line;
     view! {
         <li class=if finished { "queue-line weak" } else { "queue-line" } data-ui="review-line" data-ui-key=id.0.clone()>
-            <a href=url target="_blank" rel="noopener noreferrer">{title}</a>
+            <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{title}</a>
             <span class="badge">{state}</span>
             {detail.map(|d| view! { <span class="weak">{d}</span> })}
         </li>
@@ -188,7 +189,7 @@ fn QueueRow(
     };
     view! {
         <li class=if finished { "queue-line weak" } else { "queue-line" } data-ui="queue-line" data-ui-key=id.0.clone()>
-            <a href=url target="_blank" rel="noopener noreferrer">{title}</a>
+            <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{title}</a>
             <span class="badge">{state}</span>
             {message.map(|m| view! { <span class="weak">{m}</span> })}
             {waiting.then(|| view! {

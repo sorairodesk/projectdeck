@@ -84,7 +84,7 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
             base_url: String::new(),
             names: Box::new(move |project| project_name(shared, project)),
             viewing: Box::new(move || page.with_untracked(|page| page.project().cloned())),
-            // 企画の dot の画面。会話は #132 で入る。
+            // 企画の dot の画面。会話もここに入る。
             dot_href: Box::new(route::dot_href),
             session_href: Box::new(route::session_href),
             on_status: Box::new(move |status| pick.status.set(status)),

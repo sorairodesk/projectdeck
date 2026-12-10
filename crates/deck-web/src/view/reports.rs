@@ -12,6 +12,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
+use crate::markdown::safe_external;
 use crate::reports::{self, Target};
 use crate::route;
 use crate::sync::Shared;
@@ -180,7 +181,7 @@ fn item_view(history: &ProjectHistory, item: HistoryItem, saver: Memo<bool>) -> 
             };
             let row = match target {
                 Some(Target::External(url)) => view! {
-                    <a class="history-line" href=url target="_blank" rel="noopener" title=line.text.clone()>{body}</a>
+                    <a class="history-line" href=safe_external(url) target="_blank" rel="noopener" title=line.text.clone()>{body}</a>
                 }
                 .into_any(),
                 Some(Target::Inside(href)) => view! {

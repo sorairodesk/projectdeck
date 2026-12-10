@@ -5,6 +5,7 @@ use leptos::prelude::*;
 
 use crate::cards::{self, ReadingGroup, ReadingLine, column_class, column_label};
 use crate::client;
+use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::load::load;
@@ -173,7 +174,7 @@ fn PrCard(pr: PrDetail, column: &'static str) -> impl IntoView {
             <div class="reading-row">
                 <Chip>{cards::pr_state_label(pr.state)}</Chip>
                 <span class="weak">{meta}</span>
-                <a href=pr.url target="_blank" rel="noopener noreferrer">"GitHub で開く"</a>
+                <a href=safe_external(pr.url) target="_blank" rel="noopener noreferrer">"GitHub で開く"</a>
             </div>
             <hr />
             {markdown_view(&body_markdown)}

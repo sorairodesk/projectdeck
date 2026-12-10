@@ -1,4 +1,4 @@
-//! 企画の書類（Deck の Vault、#240・#241）の API。
+//! 企画の書類（Deck の Vault）の API。
 
 use deck_api::{
     CreateVaultDocRequest, ProjectId, SaveVaultDocRequest, TrackId, VaultDoc, VaultDocLinks,

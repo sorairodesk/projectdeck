@@ -113,6 +113,11 @@ pub fn parse(source: &str) -> Vec<Block> {
 }
 
 /// 開いてよいリンク先か。`javascript:` や `data:` と、サービスの中を指す相対の指定は開かない。
+/// API から来た外部 URL をリンク先にする。開いてよい形でなければ `#` に落とす。
+pub fn safe_external(url: String) -> String {
+    if safe_href(&url) { url } else { "#".to_owned() }
+}
+
 pub fn safe_href(href: &str) -> bool {
     let lower = href.trim().to_ascii_lowercase();
     ["http://", "https://", "mailto:"]
@@ -626,7 +631,7 @@ mod tests {
 
     #[test]
     fn keeps_a_choices_fence_as_a_code_block_with_its_language() {
-        // #268 が ```choices の囲みを押せるボタンにする。言語名と中身がそのまま取り出せること。
+        // choices の囲みを押せるボタンにする。言語名と中身がそのまま取り出せること。
         let blocks = parse("前置き\n\n```choices\nA\nB\n```");
         assert_eq!(
             blocks[1],

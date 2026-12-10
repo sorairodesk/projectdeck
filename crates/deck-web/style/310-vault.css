@@ -1,4 +1,4 @@
-/* 企画の「書類」（Deck の Vault、#242）。左に Track ごとの書類・フォルダ・検索、右にタブとエディタ。 */
+/* 企画の「書類」（Deck の Vault）。左に Track ごとの書類・フォルダ・検索、右にタブとエディタ。 */
 .vault {
   display: grid;
   grid-template-columns: minmax(14rem, 18rem) minmax(0, 1fr);

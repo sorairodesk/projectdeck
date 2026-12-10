@@ -51,7 +51,7 @@ pub enum Page {
     History(ProjectId),
     /// サービスの PC の稼働状況。
     Load,
-    /// 企画の「書類」（Deck の Vault、#242）。カードから開いたときは、その Track を先に出す。
+    /// 企画の「書類」（Deck の Vault）。カードから開いたときは、その Track を先に出す。
     Docs(ProjectId, Option<TrackId>),
 }
 

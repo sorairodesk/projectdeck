@@ -1,4 +1,4 @@
-//! 企画の「書類」（Deck の Vault、#242）。左に Track ごとの書類・フォルダの並び・検索、右にタブで開いた
+//! 企画の「書類」（Deck の Vault）。左に Track ごとの書類・フォルダの並び・検索、右にタブで開いた
 //! 書類のエディタ（VS Code と同じ編集部品の Monaco。読めないときとスマホでは簡易の編集欄）と、
 //! リンク先・バックリンク・結んだ Track を出す。
 //!
@@ -16,6 +16,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::base::ClientError;
 use crate::client;
+use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::vault::{self, DocGroup, DocTabs, TabSummary};
@@ -769,7 +770,7 @@ fn Related(
             <ul>
                 {found.into_iter().map(|card| {
                     let issue = card.display.issue.clone().map(|issue| {
-                        let href = issue.work.as_ref().map_or_else(|| issue.url.clone(), route::work_href);
+                        let href = issue.work.as_ref().map_or_else(|| safe_external(issue.url.clone()), route::work_href);
                         let external = issue.work.is_none();
                         view! {
                             <a href=href target=external.then_some("_blank") rel=external.then_some("noopener")>
@@ -778,7 +779,7 @@ fn Related(
                         }
                     });
                     let pr = card.display.pr.clone().map(|pr| view! {
-                        <a href=pr.url target="_blank" rel="noopener">{pr.label}</a>
+                        <a href=safe_external(pr.url) target="_blank" rel="noopener">{pr.label}</a>
                     });
                     view! { <li>{card.track.title.clone()} " " {issue} " " {pr}</li> }
                 }).collect_view()}

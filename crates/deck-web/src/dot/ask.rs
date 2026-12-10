@@ -121,7 +121,7 @@ fn says_nothing(text: &str) -> bool {
 }
 
 /// 最新の未回答の選択肢。`items` は1つのセッションの発言を古い順に並べたもの（番号、役割、本文）。
-/// 利用者が自分で書いた発言（Deck の知らせは数えない。#303）が後にあれば、答え済みとして `None`。
+/// 利用者が自分で書いた発言（Deck の知らせは数えない）が後にあれば、答え済みとして `None`。
 pub fn pending_choices(items: &[(u32, MessageRole, String)]) -> Option<(u32, Vec<Choice>)> {
     let (seq, items_found) = items.iter().rev().find_map(|(seq, role, text)| {
         if *role != MessageRole::Assistant {

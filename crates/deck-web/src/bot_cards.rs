@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::cards::{column_class, column_label, session_class};
 use crate::chat;
+use crate::markdown::safe_href;
 use crate::route;
 
 /// bot が書き込んだもの。結果から読めた ID だけを持つ。
@@ -124,7 +125,7 @@ fn notice(text: &str) -> Option<Written> {
         .unwrap_or_default()
         .to_owned();
     let outcome = body.split_once("結果: ")?.1;
-    // 断られたときは、知らせそのものを #276 のカードが出すので、ここでは出さない。
+    // 断られたときは、知らせそのものを別のカードが出すので、ここでは出さない。
     let json = outcome.strip_prefix("許可され、行いました。")?;
     let json = json.split("\n内容:").next().unwrap_or(json).trim();
     let value: Value = serde_json::from_str(json).ok()?;
@@ -206,7 +207,7 @@ fn done(name: &str, input: &Value, result: &Value, ask: Option<&str>) -> Option<
             Some(Written::Issue {
                 repo: text(result, "repo"),
                 number: u32::try_from(issue.get("number")?.as_u64()?).ok()?,
-                url: text(issue, "url"),
+                url: text(issue, "url").filter(|url| safe_href(url)),
                 title: input_title(),
             })
         }
@@ -403,7 +404,7 @@ pub fn card(written: &Written, snapshot: &StateSnapshot) -> BotCard {
                 tone,
                 pending: false,
                 link: Some(Link {
-                    href: e.url.clone(),
+                    href: crate::markdown::safe_external(e.url.clone()),
                     label: "PR を開く",
                     external: true,
                 }),
