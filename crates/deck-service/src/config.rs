@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use deck_agent::{DotPolicy, PoolLimits, SshKeys};
 use deck_api::{ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, Tag};
-use deck_sources::{Exclusions, GitHubBoard, OrcaPolicy, ProjectConfig};
+use deck_sources::{Exclusions, GhAccounts, GitHubBoard, OrcaPolicy, ProjectConfig};
 use serde::Deserialize;
 
 use crate::devices::push::NtfySettings;
@@ -16,6 +16,36 @@ use crate::{
     DefaultModels, DeviceSettings, DotSettings, DuetGatewaySettings, Intervals, QueueRepo,
     RemoteDevice, ServiceConfig, Shell, WORK_PERMISSION_MODES, Workspaces, check_bind, check_model,
 };
+
+/// `github_accounts` を確かめる。owner は GitHub の login に使える文字（英数字と `-`）だけにし、
+/// 大文字と小文字だけが違う owner の重なりを断る。フォルダは環境変数で渡すので、制御文字のない
+/// UTF-8 の絶対パスに限る。
+fn check_github_accounts(accounts: &BTreeMap<String, PathBuf>) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for (owner, dir) in accounts {
+        if owner.is_empty() || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!(
+                "github_accounts の owner は英数字と - だけで書く: {owner:?}"
+            ));
+        }
+        if !seen.insert(owner.to_ascii_lowercase()) {
+            return Err(format!(
+                "github_accounts の owner {owner} が2回ある（大文字と小文字は区別しない）"
+            ));
+        }
+        let Some(text) = dir.to_str() else {
+            return Err(format!(
+                "github_accounts の {owner} のフォルダが UTF-8 でない"
+            ));
+        };
+        if !dir.is_absolute() || text.chars().any(char::is_control) {
+            return Err(format!(
+                "github_accounts の {owner} のフォルダは制御文字のない絶対パスで書く: {text:?}"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// 作業の列（Status）を読む GitHub Projects。企画の Active はここから決めない。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -452,6 +482,12 @@ pub struct FileConfig {
     /// 送っていない変更は残る。
     #[serde(default)]
     pub github_projects_write: bool,
+    /// GitHub の owner（利用者か組織の login。大文字と小文字は区別しない）ごとに、`gh` が使う設定の
+    /// フォルダ（`GH_CONFIG_DIR` に渡す絶対パス）。その owner のリポジトリと GitHub Projects の読み書き、
+    /// その owner の Issue の作業用のセッションで使う。ここにない owner と、省いたときは、サービスの
+    /// 環境の `gh` のまま（今までどおり）。
+    #[serde(default)]
+    pub github_accounts: BTreeMap<String, PathBuf>,
     #[serde(default)]
     pub orca: Option<OrcaSettings>,
     /// 統括 dot の定期整理の条件。
@@ -760,6 +796,7 @@ impl FileConfig {
             }
         }
         config.check_merge_queue()?;
+        check_github_accounts(&config.github_accounts)?;
         let mut ids = std::collections::BTreeSet::new();
         for device in &config.devices {
             device.check(&config.host_id)?;
@@ -841,6 +878,36 @@ impl FileConfig {
             }
         }
         Ok(())
+    }
+
+    /// owner ごとの `gh` のアカウント（`github_accounts`）。
+    pub fn gh_accounts(&self) -> GhAccounts {
+        GhAccounts::new(
+            self.github_accounts
+                .iter()
+                .map(|(owner, dir)| (owner.clone(), dir.clone())),
+        )
+    }
+
+    /// `github_accounts` のフォルダがないときの注意（起動のときにログに出す）。後から
+    /// `gh auth login` で作ることもあるので、断らずに起動する。そのあいだ、その owner の `gh` は
+    /// ログインのないフォルダで動いて失敗する。作業の取得（`fetch_works`）と GitHub Projects の
+    /// 取得は、初めに企画が使うアカウントごとに利用枠を調べ（`check_rate_limits`）、1つでも失敗すると
+    /// 全体を失敗にするので、その owner だけでなく、ほかの owner の作業も取れなくなる。
+    pub fn account_notes(&self) -> Vec<String> {
+        self.github_accounts
+            .iter()
+            .filter(|(_, dir)| !dir.is_dir())
+            .map(|(owner, dir)| {
+                format!(
+                    "github_accounts の {owner} のフォルダ {} がない。GH_CONFIG_DIR={} gh auth login \
+                     でログインするまで、その owner の gh は失敗し、作業と GitHub Projects の取得も\
+                     （ほかの owner の分を含めて）丸ごと失敗する",
+                    dir.display(),
+                    dir.display()
+                )
+            })
+            .collect()
     }
 
     /// マージキューの設定にある、前の版の項目への注意（起動のときにログに出す）。前の版の
@@ -994,6 +1061,8 @@ impl FileConfig {
                             destination: ssh.clone(),
                             keys: keys.clone(),
                         },
+                        // 別の端末の git は、その端末のログインのまま使う。
+                        gh_accounts: GhAccounts::default(),
                     };
                     RemoteDevice {
                         ssh: ssh.clone(),
@@ -1098,6 +1167,70 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
         let text = std::fs::read_to_string(&path).unwrap();
         FileConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn github_accounts_map_owners_to_gh_config_dirs() {
+        // 省くと今までどおり、どの owner もサービスの環境の gh を使う。
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert!(config.github_accounts.is_empty());
+        assert!(config.gh_accounts().is_empty());
+        assert_eq!(config.gh_accounts().config_dir("o"), None);
+
+        let with = |accounts: &str| {
+            SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"github_accounts\": {accounts}, \"host_id\""),
+            )
+        };
+        let good =
+            with(r#"{"SoraIroDesk": "/home/u/.config/project-deck/gh", "my-org-2": "/gh/org"}"#);
+        let accounts = FileConfig::parse(&good).unwrap().gh_accounts();
+        assert_eq!(
+            accounts.config_dir("sorairodesk"),
+            Some(Path::new("/home/u/.config/project-deck/gh"))
+        );
+        assert_eq!(accounts.config_dir("MY-ORG-2"), Some(Path::new("/gh/org")));
+        assert_eq!(accounts.config_dir("somadayon"), None);
+        assert!(
+            FileConfig::parse(&with("{}"))
+                .unwrap()
+                .gh_accounts()
+                .is_empty()
+        );
+
+        // ないフォルダは断らず、起動のときに注意する。
+        let missing = FileConfig::parse(&good).unwrap();
+        let notes = missing.account_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("my-org-2") && note.contains("/gh/org"))
+        );
+        assert!(notes.iter().any(|note| note.contains("SoraIroDesk")));
+        let dir = tempfile::TempDir::new().unwrap();
+        let present = with(&serde_json::json!({ "o": dir.path() }).to_string());
+        assert!(
+            FileConfig::parse(&present)
+                .unwrap()
+                .account_notes()
+                .is_empty()
+        );
+
+        for broken in [
+            r#"{"": "/gh"}"#,
+            r#"{"owner/name": "/gh"}"#,
+            r#"{"has space": "/gh"}"#,
+            r#"{"under_score": "/gh"}"#,
+            r#"{"o": "relative/gh"}"#,
+            r#"{"o": "~/.config/gh"}"#,
+            r#"{"o": "/gh\nX=1"}"#,
+            r#"{"Owner": "/a", "owner": "/b"}"#,
+            r#"["/gh"]"#,
+        ] {
+            assert!(FileConfig::parse(&with(broken)).is_err(), "{broken}");
+        }
     }
 
     #[test]

@@ -116,6 +116,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
         github_projects_write,
         vault_exclude_names: Vec::new(),
         devices: crate::Devices::none(),
+        gh_accounts: Default::default(),
     })
     .unwrap();
     Harness {

@@ -106,6 +106,7 @@ impl LaunchSpec {
             prior_usage: None,
             remote: None,
             wait_ports: Vec::new(),
+            env: Vec::new(),
         }
     }
 

@@ -27,6 +27,9 @@
     "reports_limit_gib": 20,
     "max_work_sessions": 4,
     "github_projects_write": false,
+    "github_accounts": {
+        "example-org": "/path/to/gh-config/example-org"
+    },
     "orca": {
         "program": "/opt/Orca/resources/bin/orca-ide",
         "allow": [

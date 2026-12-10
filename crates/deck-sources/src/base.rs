@@ -1,5 +1,6 @@
 //! deck-sources の trait と値の型。
 
+use std::ffi::OsStr;
 use std::fmt;
 
 use deck_api::{
@@ -40,6 +41,17 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
+impl SourceError {
+    /// 種類はそのままで、文だけを変える（どのアカウントかを足すなど）。
+    pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            SourceError::Unavailable(message) => SourceError::Unavailable(f(message)),
+            SourceError::Failed(message) => SourceError::Failed(f(message)),
+            SourceError::Unauthorized(message) => SourceError::Unauthorized(f(message)),
+        }
+    }
+}
+
 /// 企画と作業の取得元（GitHub）。テストで偽物に差し替える。
 pub trait WorkSource: Send + Sync {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError>;
@@ -70,6 +82,35 @@ pub struct CommandOutput {
 /// コマンドを実行して、終了まで待つ。終了コードが 0 でなくても `Ok` を返す。
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError>;
+
+    /// `env` の環境変数を足して実行する（`gh` のアカウントを選ぶ `GH_CONFIG_DIR` など）。
+    ///
+    /// 既定は `env` を使わずに [`CommandRunner::run`] を呼ぶ。環境を見ないテストの偽物は
+    /// `run` だけを書けばよい。本物の [`crate::SystemRunner`] は子プロセスに渡す。
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<CommandOutput, SourceError> {
+        let _ = env;
+        self.run(program, args)
+    }
+}
+
+impl<T: CommandRunner + ?Sized> CommandRunner for &T {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        (**self).run(program, args)
+    }
+
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<CommandOutput, SourceError> {
+        (**self).run_env(program, args, env)
+    }
 }
 
 /// GitHub Projects の項目1つ（Issue か PR）。

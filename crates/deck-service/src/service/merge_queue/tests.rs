@@ -106,6 +106,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         board_reader: board,
         github_projects_write: false,
         vault_exclude_names: Vec::new(),
+        gh_accounts: Default::default(),
     })
     .unwrap();
     let github = Arc::new(FakeMergeQueueGitHub::default());

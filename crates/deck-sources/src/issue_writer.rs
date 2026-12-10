@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::command::SystemRunner;
 use crate::github::gh_json;
-use crate::{CommandRunner, ProjectConfig, SourceError};
+use crate::{CommandRunner, GhAccounts, ProjectConfig, SourceError};
 
 /// ボードの Status で Idea の列にあたる値。
 const STATUS_FIELD: &str = "Status";
@@ -28,6 +28,8 @@ struct ApiIssue {
 pub struct GitHubIssueWriter {
     projects: Vec<ProjectConfig>,
     runner: Box<dyn CommandRunner>,
+    /// owner ごとの `gh` のアカウント。
+    accounts: GhAccounts,
 }
 
 impl GitHubIssueWriter {
@@ -36,7 +38,26 @@ impl GitHubIssueWriter {
     }
 
     pub fn with_runner(projects: Vec<ProjectConfig>, runner: Box<dyn CommandRunner>) -> Self {
-        Self { projects, runner }
+        Self {
+            projects,
+            runner,
+            accounts: GhAccounts::default(),
+        }
+    }
+
+    /// `gh` を GitHub の owner ごとのアカウントで動かす。省くと、すべてサービスの環境の `gh`。
+    pub fn with_accounts(mut self, accounts: GhAccounts) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// `owner` のアカウントで `gh` を実行して、応答の JSON を読む。
+    fn gh<T: serde::de::DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<T, SourceError> {
+        gh_json(&self.accounts.runner(&*self.runner, owner), args)
     }
 
     /// Issue を作る先を、設定の企画とリポジトリから決める。設定にないものは理由を返して断る。
@@ -90,7 +111,7 @@ impl GitHubIssueWriter {
             repo.owner, repo.name
         );
         let pages: Vec<Vec<ApiIssue>> =
-            gh_json(&*self.runner, &["api", &path, "--paginate", "--slurp"])?;
+            self.gh(&repo.owner, &["api", &path, "--paginate", "--slurp"])?;
         Ok(pages
             .into_iter()
             .flatten()
@@ -111,7 +132,7 @@ impl GitHubIssueWriter {
         let path = format!("repos/{}/{}/issues", repo.owner, repo.name);
         let title = format!("title={title}");
         let body = format!("body={body}");
-        let issue: ApiIssue = gh_json(&*self.runner, &["api", &path, "-f", &title, "-f", &body])?;
+        let issue: ApiIssue = self.gh(&repo.owner, &["api", &path, "-f", &title, "-f", &body])?;
         Ok(IdeaIssue {
             number: IssueNumber(issue.number),
             url: issue.html_url,
@@ -136,15 +157,15 @@ impl GitHubIssueWriter {
         };
         let number = board.number.to_string();
         let owner = board.owner.as_str();
-        let _: serde::de::IgnoredAny = gh_json(
-            &*self.runner,
+        let _: serde::de::IgnoredAny = self.gh(
+            owner,
             &[
                 "project", "item-add", &number, "--owner", owner, "--url", issue_url, "--format",
                 "json",
             ],
         )?;
-        let _: serde::de::IgnoredAny = gh_json(
-            &*self.runner,
+        let _: serde::de::IgnoredAny = self.gh(
+            owner,
             &[
                 "project",
                 "item-edit",
@@ -265,6 +286,39 @@ mod tests {
             .unwrap();
         assert_eq!(created.number, IssueNumber(9));
         assert_eq!(runner.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn writes_with_the_account_of_the_owner() {
+        let create = "gh api repos/Owner/a/issues -f title=t -f body=b";
+        let add = "gh project item-add 3 --owner Owner --url u --format json";
+        let edit = "gh project item-edit 3 --owner Owner --url u --field Status --value Idea \
+                    --format json";
+        let runner = Arc::new(
+            FakeRunner::default()
+                .ok(create, r#"{"number": 9, "html_url": "u9", "body": "b"}"#)
+                .ok(add, "{}")
+                .ok(edit, "{}"),
+        );
+        let projects = vec![config("one", &["a"], true)];
+        let accounts = GhAccounts::new([("owner".to_string(), "/owner-gh".into())]);
+        let writer = GitHubIssueWriter::with_runner(projects.clone(), Box::new(runner.clone()))
+            .with_accounts(accounts);
+        writer.create_issue(&repo("a"), "t", "b").unwrap();
+        writer.put_in_idea_column(&id("one"), "u").unwrap();
+        let dir = Some("/owner-gh".to_string());
+        assert_eq!(
+            *runner.dirs.lock().unwrap(),
+            [dir.clone(), dir.clone(), dir]
+        );
+
+        // 設定にない owner は、サービスの環境の gh のまま。
+        let runner =
+            Arc::new(FakeRunner::default().ok(create, r#"{"number": 9, "html_url": "u9"}"#));
+        let writer = GitHubIssueWriter::with_runner(projects, Box::new(runner.clone()))
+            .with_accounts(GhAccounts::new([("someone".to_string(), "/x".into())]));
+        writer.create_issue(&repo("a"), "t", "b").unwrap();
+        assert_eq!(*runner.dirs.lock().unwrap(), [None]);
     }
 
     #[test]

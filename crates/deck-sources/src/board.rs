@@ -11,9 +11,10 @@ use deck_api::{Column, GitHubItem, IssueNumber, RepoRef, Timestamp};
 use serde::Deserialize;
 
 use crate::command::{SystemRunner, stderr_excerpt};
-use crate::github::{GraphQl, check_rate_limit, column_from_status, gh_json};
+use crate::github::{GraphQl, check_rate_limits, column_from_status, gh_json};
 use crate::{
-    BoardReader, BoardWriter, CommandRunner, GitHubBoard, ProjectConfig, ProjectItem, SourceError,
+    BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubBoard, ProjectConfig, ProjectItem,
+    SourceError,
 };
 
 const ITEMS_QUERY: &str = "query=query($owner: String!, $number: Int!, $endCursor: String) { \
@@ -203,6 +204,8 @@ fn option_for(options: &[StatusOption], column: Column) -> Option<&StatusOption>
 pub struct GitHubBoards<R = SystemRunner> {
     projects: Vec<ProjectConfig>,
     runner: R,
+    /// owner ごとの `gh` のアカウント。
+    accounts: GhAccounts,
     /// REST の URL ごとの、最後に見た ETag。起動のたびに取り直す。
     etags: Mutex<HashMap<String, String>>,
 }
@@ -218,14 +221,32 @@ impl<R: CommandRunner> GitHubBoards<R> {
         Self {
             projects,
             runner,
+            accounts: GhAccounts::default(),
             etags: Mutex::default(),
         }
     }
 
+    /// `gh` を GitHub の owner ごとのアカウントで動かす。省くと、すべてサービスの環境の `gh`。
+    pub fn with_accounts(mut self, accounts: GhAccounts) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// `owner` のアカウントで `gh` を実行して、応答の JSON を読む。
+    fn gh<T: serde::de::DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<T, SourceError> {
+        gh_json(&self.accounts.runner(&self.runner, owner), args)
+    }
+
     /// `path` の内容が、前に見た ETag から変わったか。`initial` は最初の回で、比べる相手がない。
+    /// `owner` は `path` のリポジトリの持ち主で、そのアカウントで読む。
     fn changed(
         &self,
         etags: &mut HashMap<String, String>,
+        owner: &str,
         path: &str,
         initial: bool,
     ) -> Result<bool, SourceError> {
@@ -236,7 +257,7 @@ impl<R: CommandRunner> GitHubBoards<R> {
             args.extend(["-H", &header]);
         }
         args.push(path);
-        let output = self.runner.run("gh", &args)?;
+        let output = self.accounts.runner(&self.runner, owner).run("gh", &args)?;
         // `gh` は 304 を失敗の終了コードで返すので、状態の行を先に見る。
         let mut lines = output.stdout.lines();
         let status = lines.next().and_then(|line| line.split_whitespace().nth(1));
@@ -283,8 +304,9 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
         let repo_owner = format!("repoOwner={}", item.repo().owner);
         let repo = format!("repo={}", item.repo().name);
         let issue = format!("item={}", item.number().0);
-        let found: GraphQl<LookupData> = gh_json(
-            &self.runner,
+        // Project の ID で書く変更も、Project の持ち主のアカウントで行う（読み書きの権限はそこにある）。
+        let found: GraphQl<LookupData> = self.gh(
+            &board.owner,
             &[
                 "api",
                 "graphql",
@@ -319,8 +341,8 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
 
         let project_id = format!("project={}", project.id);
         let content_id = format!("content={}", content.id);
-        let added: GraphQl<AddData> = gh_json(
-            &self.runner,
+        let added: GraphQl<AddData> = self.gh(
+            &board.owner,
             &[
                 "api",
                 "graphql",
@@ -336,8 +358,8 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
         let item_arg = format!("item={item_id}");
         let field_arg = format!("field={field_id}");
         let option_arg = format!("option={}", option.id);
-        let written: GraphQl<SetData> = gh_json(
-            &self.runner,
+        let written: GraphQl<SetData> = self.gh(
+            &board.owner,
             &[
                 "api",
                 "graphql",
@@ -369,14 +391,14 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
 
 impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
     fn check_quota(&self) -> Result<(), SourceError> {
-        check_rate_limit(&self.runner)
+        check_rate_limits(&self.runner, &self.accounts, &self.projects)
     }
 
     fn fetch_items(&self, board: &GitHubBoard) -> Result<Vec<ProjectItem>, SourceError> {
         let owner = format!("owner={}", board.owner);
         let number = format!("number={}", board.number);
-        let pages: Vec<GraphQl<ItemsData>> = gh_json(
-            &self.runner,
+        let pages: Vec<GraphQl<ItemsData>> = self.gh(
+            &board.owner,
             &[
                 "api",
                 "graphql",
@@ -431,27 +453,30 @@ impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
         let initial = etags.is_empty();
         let repos = self.projects.iter().flat_map(|project| &project.repos);
         // いちばん新しく更新された1件が変われば、ETag が変わる。PR も Issue の一覧に出る。
-        let mut paths: Vec<String> = repos
+        // 読むアカウントを選べるよう、URL とリポジトリの持ち主を組にする。
+        let mut paths: Vec<(String, &str)> = repos
             .map(|repo| {
-                format!(
+                let path = format!(
                     "repos/{}/{}/issues?state=all&sort=updated&direction=desc&per_page=1",
                     repo.owner, repo.name
-                )
+                );
+                (path, repo.owner.as_str())
             })
             .collect();
         paths.extend(heads.iter().map(|(repo, sha)| {
-            format!(
+            let path = format!(
                 "repos/{}/{}/commits/{sha}/check-runs",
                 repo.owner, repo.name
-            )
+            );
+            (path, repo.owner.as_str())
         }));
         paths.sort();
-        paths.dedup();
+        paths.dedup_by(|a, b| a.0 == b.0);
         // 閉じた PR の head は、もう調べない。
-        etags.retain(|path, _| paths.contains(path));
+        etags.retain(|path, _| paths.iter().any(|(p, _)| p == path));
         let mut changed = false;
-        for path in &paths {
-            changed |= self.changed(&mut etags, path, initial)?;
+        for (path, owner) in &paths {
+            changed |= self.changed(&mut etags, owner, path, initial)?;
         }
         Ok(changed)
     }

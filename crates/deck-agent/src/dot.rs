@@ -213,6 +213,8 @@ pub struct DotLaunch {
     pub remote: Option<RemoteHost>,
     /// 別の端末で、起動の前に待つポート（[`LaunchSpec::wait_ports`]）。
     pub wait_ports: Vec<u16>,
+    /// 足す環境変数（[`LaunchSpec::env`]）。
+    pub env: Vec<(String, String)>,
 }
 
 impl DotLaunch {
@@ -227,6 +229,7 @@ impl DotLaunch {
             host: None,
             remote: None,
             wait_ports: Vec::new(),
+            env: Vec::new(),
         }
     }
 }
@@ -617,6 +620,7 @@ impl Dot {
         spec.add_dirs = self.launch.add_dirs.clone();
         spec.remote = self.launch.remote.clone();
         spec.wait_ports = self.launch.wait_ports.clone();
+        spec.env = self.launch.env.clone();
         spec.system_prompt_files = vec![prompt];
         let resumed = self.state.session.is_some();
         if let Some(session) = &self.state.session {

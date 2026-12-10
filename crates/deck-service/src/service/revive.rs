@@ -99,6 +99,10 @@ impl Service {
         let mut spec = launch_spec(role, cwd.into(), StartFrom::Resume(id.clone()), None);
         spec.permission_mode = self.permission_mode_for(role);
         spec.remote = remote;
+        // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
+        if spec.remote.is_none() {
+            spec.env = self.gh_env_of_session(id);
+        }
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);

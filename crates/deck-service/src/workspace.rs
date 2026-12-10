@@ -14,6 +14,7 @@
 //! 会話用のフォルダは別の端末には作らない。
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -23,7 +24,7 @@ use deck_agent::{SshKeys, shell_quote, ssh_args_with};
 use deck_api::{
     AgentSession, BindingTarget, PrState, SessionRole, SessionState, WorkRef, WorkSummary,
 };
-use deck_sources::{CommandOutput, CommandRunner, SystemRunner};
+use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, SystemRunner};
 
 use crate::WorkHint;
 
@@ -71,13 +72,25 @@ impl Shell {
 
     /// `repo` で `git` を実行して、stdout を返す。
     fn git(&self, repo: &Path, args: &[&str]) -> Result<String, String> {
+        self.git_env(repo, args, &[])
+    }
+
+    /// [`Shell::git`] に環境変数を足したもの。`origin` と話す `git`（fetch、ls-remote）に、`gh` の
+    /// アカウント（`GH_CONFIG_DIR`）を渡すのに使う（`gh` を認証の helper にしている clone のため）。
+    /// 別の端末では渡さない（フォルダはサービスの PC のパス）。
+    fn git_env(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<String, String> {
         let repo_text = repo.to_str().ok_or("リポジトリのパスが UTF-8 でない")?;
         let output = match self {
             Shell::Local => {
                 let mut full = vec!["-C", repo_text];
                 full.extend_from_slice(args);
                 runner()
-                    .run("git", &full)
+                    .run_env("git", &full, env)
                     .map_err(|error| error.to_string())?
             }
             Shell::Ssh { .. } => {
@@ -173,6 +186,8 @@ pub struct Workspaces {
     pub chat_root: PathBuf,
     /// フォルダを作る場所。`worktree_root` と `repos` は、この場所のパス。
     pub shell: Shell,
+    /// GitHub の owner ごとの `gh` のアカウント。`origin` と話す `git` に渡す（サービスの PC だけ）。
+    pub gh_accounts: GhAccounts,
 }
 
 impl Workspaces {
@@ -244,15 +259,20 @@ impl Workspaces {
                 Err(format!("{} は {name} の worktree ではない", path.display()))
             };
         }
+        let gh_dir = self.gh_accounts.config_dir(&work.repo.owner);
+        let env: Vec<(&str, &OsStr)> = gh_dir
+            .map(|dir| (GH_CONFIG_DIR, dir.as_os_str()))
+            .into_iter()
+            .collect();
         // 取れなくても、手元にある最新から作る（オフラインでも起動できるように）。
-        if let Err(error) = shell.git(repo, &["fetch", "--quiet", "origin"]) {
+        if let Err(error) = shell.git_env(repo, &["fetch", "--quiet", "origin"], &env) {
             eprintln!("deck-service: {name} を fetch できない: {error}");
         }
         let parent = path.parent().ok_or("worktree の親がない")?;
         shell.create_dir_all(parent)?;
         let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
         if let Some(number) = hint.pr {
-            match pr_branch(shell, repo, number) {
+            match pr_branch(shell, repo, number, &env) {
                 Some(branch) => {
                     // 手元に同じ名前のブランチがあれば、まだ push していないコミットごと使う。
                     if exists(shell, repo, &format!("refs/heads/{branch}")) {
@@ -607,9 +627,11 @@ fn usage(sessions: &[AgentSession], path: &Path) -> Use {
 
 /// PR の head と同じコミットを指す origin のブランチの名前。fork からの PR など、origin に
 /// ブランチがなければ `None`。複数あれば名前の順で最初のものにする。
-fn pr_branch(shell: &Shell, repo: &Path, number: u32) -> Option<String> {
+fn pr_branch(shell: &Shell, repo: &Path, number: u32, env: &[(&str, &OsStr)]) -> Option<String> {
     let head = format!("refs/pull/{number}/head");
-    let listed = shell.git(repo, &["ls-remote", "origin", &head]).ok()?;
+    let listed = shell
+        .git_env(repo, &["ls-remote", "origin", &head], env)
+        .ok()?;
     let sha = listed.split_whitespace().next()?;
     let refs = shell
         .git(
@@ -778,6 +800,7 @@ mod tests {
             repos: BTreeMap::from([("O/R".to_string(), repo)]),
             chat_root: dir.join("chat"),
             shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
         }
     }
 
@@ -1124,6 +1147,7 @@ mod tests {
             repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
             chat_root: dir.path().join("chat"),
             shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
         };
         let hint = WorkHint {
             title: Some("Fix the thing"),

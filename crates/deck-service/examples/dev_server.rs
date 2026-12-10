@@ -74,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         github_projects_write: false,
         vault_exclude_names: Vec::new(),
         devices: deck_service::Devices::none(),
+        gh_accounts: Default::default(),
     })?);
     spawn_background(service.clone(), Intervals::default());
     let listener = tokio::net::TcpListener::bind(bind).await?;

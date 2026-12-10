@@ -130,6 +130,7 @@ fn service() -> Arc<Service> {
             github_projects_write: false,
             vault_exclude_names: Vec::new(),
             devices: deck_service::Devices::none(),
+            gh_accounts: Default::default(),
         })
         .unwrap(),
     )

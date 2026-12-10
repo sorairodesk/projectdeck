@@ -2,12 +2,14 @@
 //! と [`BoardWriter`]（Track の列を GitHub Projects の Status へ）と [`MergeQueueGitHub`]（マージキュー）
 //! だけで、呼ぶのは deck-service だけ。
 //!
-//! - GitHub: [`GitHubSource`]（`gh`）。GitHub Projects との同期は [`GitHubBoards`]。
+//! - GitHub: [`GitHubSource`]（`gh`）。GitHub Projects との同期は [`GitHubBoards`]。`gh` のアカウントは
+//!   GitHub の owner ごとに [`GhAccounts`] で選ぶ。
 //! - Claude Code: [`ClaudeAgentsSource`]（`claude agents --json`）と、会話の記録を読む
 //!   [`TranscriptReader`]。[`ClaudeSessions`] が2つを合わせる。
 //! - Orca: [`OrcaCli`]（Orca の窓の読み取りだけ）。
 //! - Slack: [`SlackReader`]（設定で決めたチャンネルの読み取りだけ）。
 
+mod accounts;
 mod base;
 mod board;
 mod claude;
@@ -24,6 +26,7 @@ mod slack;
 mod testing;
 mod transcript;
 
+pub use accounts::{AccountRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, GhAccounts};
 pub use base::*;
 pub use board::GitHubBoards;
 pub use claude::ClaudeAgentsSource;

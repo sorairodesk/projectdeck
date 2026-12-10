@@ -124,6 +124,7 @@ impl Service {
         };
         let start = StartFrom::Resume(id.clone());
         let mut spec = launch_spec(SessionRole::Chat, cwd.into(), start, None);
+        spec.env = self.gh_env_of_session(id);
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
         spec.effort = saved.effort;
