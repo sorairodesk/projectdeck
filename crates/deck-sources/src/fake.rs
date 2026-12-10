@@ -21,6 +21,8 @@ pub struct FakeWorkSource {
     pub details: Vec<WorkDetail>,
     pub fetched_at: Option<Timestamp>,
     pub fail_with: Option<SourceError>,
+    /// [`WorkSource::fetch_works`] だけを失敗にする（`gh` が応答しないときの形。企画は設定から作れる）。
+    pub fail_works: Option<SourceError>,
 }
 
 impl FakeWorkSource {
@@ -43,6 +45,9 @@ impl WorkSource for FakeWorkSource {
     }
 
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
+        if let Some(error) = &self.fail_works {
+            return Err(error.clone());
+        }
         self.result(&self.works)
     }
 

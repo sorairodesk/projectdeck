@@ -306,6 +306,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Some(finished) = servers.join_next() => Err(format!("待ち受けが止まった: {finished:?}")),
     };
     println!("deck-service: 止める");
+    // 取得中の `gh` などを打ち切る。待つと、応答しないときに実行の上限まで終われない（#37）。
+    deck_sources::stop_commands();
     if let Some(gateway) = gateway {
         tokio::task::spawn_blocking(move || gateway.stop()).await?;
     }

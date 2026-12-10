@@ -879,40 +879,30 @@ impl Service {
         Ok(status)
     }
 
+    /// 企画は設定から作るので、作業の取得（`gh`）に失敗しても記録する。`gh` が応答しないときにも
+    /// 企画が state に出て、スレッドなどの企画に結びつく API が使えるようにするため（#37）。
+    /// 作業の取得の失敗は取得元の状態（`sources`）で伝える。
     fn fetch_works_locked(&self, fetched_at: &mut Option<Timestamp>) -> Result<(), StoreError> {
-        let fetched = self
-            .work_source
-            .fetch_projects()
-            .and_then(|projects| Ok((projects, self.work_source.fetch_works()?)));
+        let projects = self.work_source.fetch_projects();
+        // 企画の取得に失敗したときは、作業だけの取得もしない（企画のない作業は記録できないため）。
+        let works = match &projects {
+            Ok(_) => self.work_source.fetch_works(),
+            Err(error) => Err(error.clone()),
+        };
         let now = self.clock.now();
         *fetched_at = Some(now);
         let mut inner = lock(&self.inner);
-        let (projects, works) = match fetched {
-            Ok(fetched) => fetched,
+        let projects = match projects {
+            Ok(projects) => projects,
             Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
         };
+        // 作業と Track も、企画を記録する前に読んだ state との違いで決める。
         let state = inner.store.state()?;
-        for mut project in projects.items {
-            // Active・種類・アイコンは利用者が決める値なので、取得した値で上書きしない。
-            if let Some(stored) = state.projects.iter().find(|p| p.id == project.id) {
-                project.active = stored.active;
-                project.icon_version = stored.icon_version.clone();
-                project.set_kinds(&stored.kinds);
-            }
-            if !state.projects.contains(&project) {
-                let mut events = Vec::new();
-                // 初めて取り込んだ企画だけに、承認の既定を保存する。前からある企画は変えない。
-                if !state.projects.iter().any(|p| p.id == project.id) {
-                    let approval = DotApproval::for_new_project(project.id.clone());
-                    events.push(DeckEvent::DotApprovalUpdated(approval));
-                }
-                events.insert(0, DeckEvent::ProjectUpdated(project));
-                let events = batch(&inner, now, events)?;
-                let count = events.len();
-                let rev = inner.store.commit(now, events)?;
-                self.publish(&inner, rev, count)?;
-            }
-        }
+        self.record_projects(&mut inner, &state, now, projects.items)?;
+        let works = match works {
+            Ok(works) => works,
+            Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
+        };
         let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
         // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
         let done = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
@@ -939,6 +929,38 @@ impl Service {
             self.publish(&inner, rev, count)?;
         }
         self.set_source(&mut inner, 0, Ok(works.at))
+    }
+
+    /// 取得した企画のうち、変わったものを記録する。
+    fn record_projects(
+        &self,
+        inner: &mut Inner,
+        state: &StoredState,
+        now: Timestamp,
+        projects: Vec<ProjectSummary>,
+    ) -> Result<(), StoreError> {
+        for mut project in projects {
+            // Active・種類・アイコンは利用者が決める値なので、取得した値で上書きしない。
+            if let Some(stored) = state.projects.iter().find(|p| p.id == project.id) {
+                project.active = stored.active;
+                project.icon_version = stored.icon_version.clone();
+                project.set_kinds(&stored.kinds);
+            }
+            if !state.projects.contains(&project) {
+                let mut events = Vec::new();
+                // 初めて取り込んだ企画だけに、承認の既定を保存する。前からある企画は変えない。
+                if !state.projects.iter().any(|p| p.id == project.id) {
+                    let approval = DotApproval::for_new_project(project.id.clone());
+                    events.push(DeckEvent::DotApprovalUpdated(approval));
+                }
+                events.insert(0, DeckEvent::ProjectUpdated(project));
+                let events = batch(inner, now, events)?;
+                let count = events.len();
+                let rev = inner.store.commit(now, events)?;
+                self.publish(inner, rev, count)?;
+            }
+        }
+        Ok(())
     }
 
     /// 観測しているだけのセッションを取得する。Deck が持つセッションは deck-agent の出来事が正しいので

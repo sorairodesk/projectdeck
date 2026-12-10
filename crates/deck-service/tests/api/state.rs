@@ -717,3 +717,39 @@ async fn refresh_sources_fetches_only_after_a_minute() {
         .unwrap();
     error(h.raw(request).await, ApiErrorKind::Forbidden).await;
 }
+
+#[tokio::test]
+async fn projects_from_config_appear_even_when_fetching_works_fails() {
+    // gh が応答しない（未認証・オフライン）ときの形。企画は設定から作れるが、作業は取れない。
+    let h = harness_with(MemoryStore::default());
+    h.works.lock().unwrap().fail_works = Some(SourceError::Failed("gh が応答しない".into()));
+    h.service.poll_works().unwrap();
+    let failed = h.state().await;
+    assert_eq!(failed.projects.len(), 1);
+    assert_eq!(failed.projects[0].id, project().id);
+    assert!(failed.works.is_empty());
+    assert_eq!(failed.sources[0].state, FetchState::Failed);
+    assert!(
+        failed.sources[0]
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("gh が応答しない")),
+        "{:?}",
+        failed.sources[0].message
+    );
+    // 企画に結びつく API も 404 にならない。
+    let list: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    assert!(list.threads.is_empty());
+
+    // 失敗が続いても、変わっていない企画は記録し直さない。
+    h.service.poll_works().unwrap();
+    assert_eq!(h.state().await.rev, failed.rev);
+
+    // gh が戻れば作業も取れて、取得元は Ok に戻る。
+    h.works.lock().unwrap().fail_works = None;
+    h.service.poll_works().unwrap();
+    let recovered = h.state().await;
+    assert_eq!(recovered.projects.len(), 1);
+    assert_eq!(recovered.works.len(), 2);
+    assert_eq!(recovered.sources[0].state, FetchState::Ok);
+}

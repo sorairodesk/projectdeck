@@ -27,7 +27,7 @@ mod transcript;
 pub use base::*;
 pub use board::GitHubBoards;
 pub use claude::ClaudeAgentsSource;
-pub use command::SystemRunner;
+pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
 pub use issue_writer::GitHubIssueWriter;
 pub use merge_queue::{GitHubMergeQueue, MergeQueueGitHub, QueuePr, ReviewMaterial};
