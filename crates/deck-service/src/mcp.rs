@@ -35,7 +35,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -46,6 +46,7 @@ use tokio::task::spawn_blocking;
 
 use crate::Service;
 use crate::coordinator::DuetTarget;
+use crate::limits::{BodyError, MCP_BODY_MAX, read_limited};
 
 /// 作業の詳細で返す本文の上限（文字数）。
 const WORK_CHARS: usize = 60_000;
@@ -78,6 +79,7 @@ pub fn mcp_router(service: Arc<Service>) -> Router {
     Router::new()
         .route("/mcp/{coordinator}", post(handle_dot))
         .route(DUET_MCP_PATH, post(handle_duet))
+        .layer(axum::extract::DefaultBodyLimit::max(MCP_BODY_MAX))
         .with_state(service)
 }
 
@@ -91,7 +93,7 @@ async fn handle_dot(
     State(service): State<Arc<Service>>,
     Path(coordinator): Path<String>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     respond(
         service,
@@ -105,7 +107,7 @@ async fn handle_dot(
 async fn handle_duet(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     respond(service, Caller::Duet, headers, body).await
 }
@@ -114,7 +116,7 @@ async fn respond(
     service: Arc<Service>,
     caller: Caller,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     // ブラウザのページからの要求は受けない（DNS rebinding を含む）。`claude` は `Origin` を送らない。
     let local = headers
@@ -124,6 +126,12 @@ async fn respond(
     if headers.contains_key(header::ORIGIN) || !local {
         return StatusCode::FORBIDDEN.into_response();
     }
+    // 本文は Host と Origin を確かめてから、上限までしか読まない。
+    let body = match read_limited(body, &headers, MCP_BODY_MAX).await {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
     };

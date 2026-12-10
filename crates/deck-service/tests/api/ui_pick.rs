@@ -435,7 +435,6 @@ async fn ui_pick_images_are_checked_and_reach_the_agent() {
     for (content_type, body) in [
         ("image/png", b"not an image".to_vec()),
         ("image/jpeg", png.clone()),
-        ("image/png", vec![0; MAX_IMAGE_BYTES as usize + 1]),
     ] {
         error(
             h.raw(image_upload("bad", content_type, body)).await,
@@ -443,6 +442,15 @@ async fn ui_pick_images_are_checked_and_reach_the_agent() {
         )
         .await;
     }
+    too_large(
+        h.raw(image_upload(
+            "bad",
+            "image/png",
+            vec![0; MAX_IMAGE_BYTES as usize + 1],
+        ))
+        .await,
+    )
+    .await;
 
     let response = h.get(&format!("/v2/ui-pick-images/{}", image.id.0)).await;
     assert_eq!(response.status(), StatusCode::OK);

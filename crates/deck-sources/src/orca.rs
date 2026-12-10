@@ -726,6 +726,11 @@ impl OrcaCli {
         Ok(inventory)
     }
 
+    /// 決まりの基準にしているホームフォルダ。
+    pub fn home(&self) -> &Path {
+        &self.policy.home
+    }
+
     /// 前に取った一覧に、いまの決まりを当て直す。CLI は呼ばない。あとから業務の remote を
     /// 指すようになった workspace などを、取り直しを待たずに除くために、持っている一覧を返すたびに呼ぶ。
     pub fn revalidate(&self, inventory: &OrcaInventory) -> OrcaInventory {

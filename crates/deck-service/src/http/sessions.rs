@@ -10,6 +10,20 @@ pub(super) fn body_limit(route: SessionRoute) -> Option<usize> {
     }
 }
 
+/// 本文を読む前に断る応答。写真の添付は、受けない種類なら 20 MiB を受け取る前に 415 で断る。
+pub(super) fn refused_before_body(route: SessionRoute, headers: &HeaderMap) -> Option<Response> {
+    if route != SessionRoute::UploadAttachment
+        || ATTACHMENT_CONTENT_TYPES.contains(&media_type(headers))
+    {
+        return None;
+    }
+    let error = invalid(format!(
+        "Content-Type は {} のどれかにする",
+        ATTACHMENT_CONTENT_TYPES.join("・")
+    ));
+    Some((StatusCode::UNSUPPORTED_MEDIA_TYPE, axum::Json(error)).into_response())
+}
+
 pub(super) fn dispatch(
     service: &Arc<Service>,
     route: SessionRoute,
@@ -27,13 +41,7 @@ pub(super) fn dispatch(
     let session = || SessionId(param(0));
     match route {
         SessionRoute::UploadAttachment => {
-            if !ATTACHMENT_CONTENT_TYPES.contains(&media_type(headers)) {
-                let error = invalid(format!(
-                    "Content-Type は {} のどれかにする",
-                    ATTACHMENT_CONTENT_TYPES.join("・")
-                ));
-                return Ok((StatusCode::UNSUPPORTED_MEDIA_TYPE, axum::Json(error)).into_response());
-            }
+            // 種類は本文を読む前に `refused_before_body` で確かめた。
             json(service.upload_attachment(query(uri)?, media_type(headers), payload)?)
         }
         SessionRoute::GetAttachment => {
@@ -53,8 +61,10 @@ pub(super) fn dispatch(
             Ok(response)
         }
         SessionRoute::ListAgents => json(service.agents()?),
-        SessionRoute::StartSession => json(service.start_session(body(headers, payload)?)?),
-        SessionRoute::GetSession => json(service.session(&session())?),
+        SessionRoute::StartSession => json(view::session_response(
+            service.start_session(body(headers, payload)?)?,
+        )),
+        SessionRoute::GetSession => json(view::session_response(service.session(&session())?)),
         SessionRoute::ListMessages => {
             with_etag(headers, &service.messages(&session(), query(uri)?)?)
         }
@@ -66,11 +76,15 @@ pub(super) fn dispatch(
             json(service.send_message(&session(), body(headers, payload)?)?)
         }
         SessionRoute::GetBlock => json(service.block(&session(), &BlockId(param(1)))?),
-        SessionRoute::InterruptSession => json(service.interrupt_session(&session())?),
-        SessionRoute::ForkSession => {
-            json(service.fork_session(&session(), body(headers, payload)?)?)
+        SessionRoute::InterruptSession => json(view::session_response(
+            service.interrupt_session(&session())?,
+        )),
+        SessionRoute::ForkSession => json(view::session_response(
+            service.fork_session(&session(), body(headers, payload)?)?,
+        )),
+        SessionRoute::CloseSession => {
+            json(view::session_response(service.close_session(&session())?))
         }
-        SessionRoute::CloseSession => json(service.close_session(&session())?),
         SessionRoute::AddBinding => json(service.add_binding(body(headers, payload)?)?),
         SessionRoute::RemoveBinding => json(service.remove_binding(body(headers, payload)?)?),
     }

@@ -22,9 +22,7 @@ pub(super) fn dispatch(
         payload,
         ..
     } = *req;
-    if let Some(rejection) = unsupported_pick_content_type(route, headers) {
-        return Ok(rejection);
-    }
+    // `Content-Type` は本文を読む前に `unsupported_pick_content_type` で確かめた。
     // ひな形の `{…}` の数だけ値がある。
     let param = |index: usize| params[index].clone();
     match route {
@@ -81,9 +79,12 @@ fn media_type(headers: &HeaderMap) -> &str {
         .map_or("", str::trim)
 }
 
-/// UI pick の書き込みで受けない `Content-Type` なら、415 の応答。ブラウザが事前の確認（CORS
+/// UI pick の書き込みで受けない `Content-Type` なら、415 の応答。本文を読む前に確かめる。ブラウザが事前の確認（CORS
 /// preflight）なしに別のサイトへ送れる `text/plain` などを断る。
-fn unsupported_pick_content_type(route: UiPickRoute, headers: &HeaderMap) -> Option<Response> {
+pub(super) fn unsupported_pick_content_type(
+    route: UiPickRoute,
+    headers: &HeaderMap,
+) -> Option<Response> {
     let accepted: &[&str] = match route {
         UiPickRoute::CreateUiNote | UiPickRoute::ResendUiNote | UiPickRoute::CreateUiNoteIssue => {
             &["application/json"]

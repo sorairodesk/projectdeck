@@ -188,6 +188,9 @@ async fn overview_and_conversation_do_not_show_business_workspaces() {
     );
     let text = serde_json::to_string(&overview).unwrap();
     assert!(!text.contains("company") && !text.contains("業務"));
+    // workspace の場所は、ホームフォルダの絶対パス（利用者の名前を含む）を出さない（#19）。
+    assert_eq!(overview.agents[0].workspace.path, "~/.orca/bots/dot");
+    assert!(!text.contains("/home/u"), "{text}");
 
     let hidden = get(&app, &format!("/v2/orca/agents/{BUSINESS}/conversation")).await;
     assert_eq!(hidden.status(), StatusCode::NOT_FOUND);

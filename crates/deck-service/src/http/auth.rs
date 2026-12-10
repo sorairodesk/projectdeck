@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, header};
 use axum::middleware::Next;
@@ -15,8 +15,9 @@ use deck_api::{
 };
 use serde::Deserialize;
 
-use super::{body, error_response};
+use super::{body, body_error_response, error_response};
 use crate::Service;
+use crate::limits::{LOGIN_BODY_MAX, read_limited, shown_limit};
 
 /// Cookie を持たせておく秒数（400日。ブラウザが受け付ける上限）。
 const COOKIE_MAX_AGE: u32 = 400 * 24 * 60 * 60;
@@ -71,13 +72,22 @@ pub(super) fn routes() -> Router<Arc<Service>> {
     async fn login(
         State(service): State<Arc<Service>>,
         headers: HeaderMap,
-        payload: Bytes,
+        payload: Body,
     ) -> Response {
         let Some(token) = service.api_token() else {
             return error_response(ApiError {
                 kind: ApiErrorKind::NotFound,
                 message: "トークン認証は設定していない".into(),
             });
+        };
+        // トークンなしで呼べるので、本文は小さな上限までしか読まない。
+        let payload = match read_limited(payload, &headers, LOGIN_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(LOGIN_BODY_MAX))
+                });
+            }
         };
         let request: LoginRequest = match body(&headers, &payload) {
             Ok(request) => request,

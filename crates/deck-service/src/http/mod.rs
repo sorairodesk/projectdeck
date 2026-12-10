@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::rejection::BytesRejection;
 use axum::extract::{
     DefaultBodyLimit, FromRequestParts, MatchedPath, Query, RawPathParams, Request, State,
 };
@@ -35,6 +34,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tower_http::compression::CompressionLayer;
 use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Predicate};
 
+use crate::limits::{BodyError, JSON_BODY_MAX, announced_length, read_limited, shown_limit};
 use crate::media::{Format, too_large};
 use crate::service::{media_error, url_origin};
 use crate::{Intervals, OrcaService, Service, Subscription, orca, view, web};
@@ -101,52 +101,36 @@ pub fn router_with_orca(
                             params: RawPathParams,
                             uri: Uri,
                             headers: HeaderMap,
-                            body: Result<Bytes, BytesRejection>| async move {
+                            body: Body| async move {
             let params: Vec<String> = params.iter().map(|(_, v)| v.to_string()).collect();
             if route == Route::State(StateRoute::StreamEvents) {
                 return state::stream_events(service, &uri, &headers)
                     .unwrap_or_else(error_response);
             }
+            // 受けない種類の画像は、本文を読む前に断る。
+            if let Some(refused) = refused_before_body(route, &headers) {
+                return refused;
+            }
+            // 上限を超える本文は、読み切る前に断る。
+            let limit = body_limit(route);
+            let body = match read_limited(body, &headers, limit).await {
+                Ok(body) => body,
+                Err(error) => {
+                    return body_error_response(error, || too_large_message(route, limit));
+                }
+            };
             // 保存と子プロセスの操作は同期の処理なので、実行環境のスレッドを塞がないようにする。
-            spawn_blocking(move || {
-                let body = body.map_err(|error| {
-                    let too_large = error.status() == StatusCode::PAYLOAD_TOO_LARGE;
-                    match route {
-                        Route::Projects(ProjectRoute::SetProjectIcon) if too_large => {
-                            invalid(IconError::TooLarge.to_string())
-                        }
-                        Route::Sessions(SessionRoute::UploadAttachment) if too_large => {
-                            invalid(AttachmentError::TooLarge.to_string())
-                        }
-                        Route::UiPick(UiPickRoute::UploadPickImage) if too_large => {
-                            invalid(PickImageError::TooLarge.to_string())
-                        }
-                        _ => invalid(error.body_text()),
-                    }
-                })?;
-                dispatch(&service, route, &params, &uri, &headers, &body)
-            })
-            .await
-            .unwrap_or_else(|error| {
-                Err(ApiError {
-                    kind: ApiErrorKind::Internal,
-                    message: error.to_string(),
+            spawn_blocking(move || dispatch(&service, route, &params, &uri, &headers, &body))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(ApiError {
+                        kind: ApiErrorKind::Internal,
+                        message: error.to_string(),
+                    })
                 })
-            })
-            .unwrap_or_else(error_response)
+                .unwrap_or_else(error_response)
         };
-        let mut method_router = on(filter, handler);
-        // 上限を超える画像は、読み切る前に断る。
-        let image_limit = match route {
-            Route::Projects(route) => projects::body_limit(route),
-            Route::UiPick(route) => ui_pick::body_limit(route),
-            Route::Sessions(route) => sessions::body_limit(route),
-            _ => None,
-        };
-        if let Some(limit) = image_limit {
-            method_router = method_router.layer(DefaultBodyLimit::max(limit));
-        }
-        router = router.route(route.path(), method_router);
+        router = router.route(route.path(), on(filter, handler));
     }
     router
         .merge(orca::routes(orca))
@@ -180,6 +164,9 @@ pub fn router_with_orca(
         .method_not_allowed_fallback(|| async {
             error_response(invalid("そのメソッドは使えない".into()))
         })
+        // 本文は各ルートが `read_limited` で上限を決めて読む。axum の extractor（`Bytes` など）で読む
+        // ルートを足したときにも、既定の上限が効くようにしておく。
+        .layer(DefaultBodyLimit::max(JSON_BODY_MAX))
         // 書き込みの本文の種類。`check_origin` で通した書き込みにも効かせるため、その内側に置く。
         .layer(middleware::from_fn(check_write_content_type))
         // `check_host` より内側に置く（`layer` は後に足したものが先に動く）。
@@ -433,9 +420,14 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
 }
 
 /// すべての応答に版番号を付ける。本文の版番号を持つ応答は、自分で付けた値を残す。
+/// トークンを設定したサービスでは、トークンのない要求（Web の配信物、ログイン、断った応答）には
+/// 付けない。版番号の進み方から、使われている様子が外から分からないようにする。
 async fn add_rev(State(service): State<Arc<Service>>, request: Request, next: Next) -> Response {
+    let authorized = service
+        .api_token()
+        .is_none_or(|token| token.allows(request.headers()));
     let mut response = next.run(request).await;
-    if !response.headers().contains_key(REV_HEADER) {
+    if authorized && !response.headers().contains_key(REV_HEADER) {
         let rev = HeaderValue::from(service.rev().0);
         response.headers_mut().insert(REV_HEADER, rev);
     }
@@ -453,6 +445,55 @@ fn internal(message: String) -> ApiError {
     ApiError {
         kind: ApiErrorKind::Internal,
         message,
+    }
+}
+
+/// ルートの本文の上限（[`crate::limits`] の表）。
+fn body_limit(route: Route) -> usize {
+    let own = match route {
+        Route::Projects(route) => projects::body_limit(route),
+        Route::UiPick(route) => ui_pick::body_limit(route),
+        Route::Sessions(route) => sessions::body_limit(route),
+        Route::Vault(route) => vault::body_limit(route),
+        _ => None,
+    };
+    own.unwrap_or(JSON_BODY_MAX)
+}
+
+/// 上限を超えたときの説明。画像は保存の側と同じ文にする。
+fn too_large_message(route: Route, limit: usize) -> String {
+    match route {
+        Route::Projects(ProjectRoute::SetProjectIcon) => IconError::TooLarge.to_string(),
+        Route::Sessions(SessionRoute::UploadAttachment) => AttachmentError::TooLarge.to_string(),
+        Route::UiPick(UiPickRoute::UploadPickImage) => PickImageError::TooLarge.to_string(),
+        _ => format!("本文は {} までにする", shown_limit(limit)),
+    }
+}
+
+/// 本文を読む前に断る応答（受けない `Content-Type` の画像など）。
+fn refused_before_body(route: Route, headers: &HeaderMap) -> Option<Response> {
+    match route {
+        Route::Sessions(route) => sessions::refused_before_body(route, headers),
+        Route::UiPick(route) => ui_pick::unsupported_pick_content_type(route, headers),
+        _ => None,
+    }
+}
+
+/// 上限を超えた本文の応答（413）。古いアプリが読めるように、本文の `kind` は `invalid` にする
+/// （`ApiErrorKind` に値を足さない）。
+pub(crate) fn too_large_response(message: String) -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(invalid(message))).into_response()
+}
+
+/// 本文を読めなかったときの応答。
+pub(crate) fn body_error_response(
+    error: BodyError,
+    too_large: impl FnOnce() -> String,
+) -> Response {
+    match error {
+        BodyError::TooLarge => too_large_response(too_large()),
+        BodyError::Stalled => error_response(invalid("本文が届かないので打ち切った".into())),
+        BodyError::Broken(error) => error_response(invalid(format!("本文を読めない: {error}"))),
     }
 }
 
@@ -481,8 +522,16 @@ fn send_queue_routes() -> Router<Arc<Service>> {
         State(service): State<Arc<Service>>,
         UrlPath(id): UrlPath<String>,
         headers: HeaderMap,
-        payload: Bytes,
+        payload: Body,
     ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
         blocking(service, move |s| {
             let request = body(&headers, &payload)?;
             json(s.update_queued_message(&QueuedMessageId(id), request)?)
@@ -656,12 +705,9 @@ async fn receive_thread_media(
             )))
         })?;
     let format = ct;
-    let announced = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
-    if announced.is_some_and(|length| length > format.max_bytes()) {
-        return Err(error_response(invalid(too_large(format))));
+    // 申告が上限を超えていれば、枠を取る前に断る。
+    if announced_length(&headers).is_some_and(|length| length > format.max_bytes()) {
+        return Err(too_large_response(too_large(format)));
     }
     let failed = |e: tokio::task::JoinError| internal(e.to_string());
     let slot = service
@@ -692,6 +738,8 @@ async fn receive_thread_media(
     });
     let mut stream = body.into_data_stream();
     let deadline = Instant::now() + UPLOAD_TOTAL;
+    // 申告のない本文（chunked）も、受け取りながら数えて、上限を超えたところで読むのをやめる。
+    let mut received: u64 = 0;
     loop {
         let wait = UPLOAD_IDLE.min(deadline.saturating_duration_since(Instant::now()));
         let next = timeout(wait, stream.next())
@@ -704,6 +752,13 @@ async fn receive_thread_media(
         }
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| error_response(invalid(format!("本文を読めない: {e}"))))?;
+        received += chunk.len() as u64;
+        if received > format.max_bytes() {
+            // 書きかけのファイルは、書き手が終わって upload を手放すときに消える。
+            drop(sender);
+            let _ = writer.await;
+            return Err(too_large_response(too_large(format)));
+        }
         if sender.send(chunk).await.is_err() {
             break;
         }

@@ -143,12 +143,19 @@ async fn bad_icons_and_uploads_from_other_sites_are_refused() {
         icon_upload("image/svg+xml", b"<svg/>".to_vec()),
         icon_upload("image/jpeg", small_png(1)),
         icon_upload("application/json", small_png(1)),
-        icon_upload("image/png", vec![0; PROJECT_ICON_MAX_BYTES + 1]),
         icon_upload("image/png", b"\x89PNG\r\n\x1a\nbroken".to_vec()),
     ];
     for request in cases {
         error(h.raw(request).await, ApiErrorKind::Invalid).await;
     }
+    too_large(
+        h.raw(icon_upload(
+            "image/png",
+            vec![0; PROJECT_ICON_MAX_BYTES + 1],
+        ))
+        .await,
+    )
+    .await;
     for uri in ["/v2/projects/p/icon", "/v2/projects/p/icon/remove"] {
         let request = Request::builder()
             .method("POST")

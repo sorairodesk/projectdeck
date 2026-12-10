@@ -9,6 +9,7 @@ mod devices;
 mod dot;
 mod duet;
 mod ideas;
+mod limits;
 mod projects;
 mod reports;
 mod send_queue;

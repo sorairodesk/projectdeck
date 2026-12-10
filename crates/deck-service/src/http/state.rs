@@ -55,7 +55,8 @@ fn state_response(service: &Service, headers: &HeaderMap) -> Result<Response, Ap
             (rev, response)
         }
         None => {
-            let snapshot = service.snapshot()?;
+            let mut snapshot = service.snapshot()?;
+            view::snapshot(&mut snapshot);
             (snapshot.rev, json(snapshot)?)
         }
     };

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use tokio::task::spawn_blocking;
 
 use crate::Service;
+use crate::limits::{BodyError, JSON_BODY_MAX, MCP_BODY_MAX, read_limited, shown_limit};
 use crate::service::TokenCheck;
 
 /// クラウドのエージェントの MCP の入口。
@@ -51,19 +52,19 @@ pub const CLOUD_MCP_PATH: &str = "/mcp-cloud";
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// トークンが違うときに、応答を遅らせる時間。
 const DENY_DELAY: Duration = Duration::from_millis(500);
-/// 要求の本文の上限。書類の書き込み（512 KiB）に、JSON の分を足す。
-const BODY_LIMIT: usize = 2 * 1024 * 1024;
-
 /// クラウドのエージェントの MCP の router。トンネルの先にする待ち受けに使う。
 pub fn cloud_router(service: Arc<Service>) -> Router {
     Router::new()
         .route(CLOUD_MCP_PATH, post(handle))
         .fallback(|| async { StatusCode::NOT_FOUND })
-        .layer(axum::extract::DefaultBodyLimit::max(BODY_LIMIT))
+        // 本文は `handle` がトークンを確かめてから読む。extractor で読むルートを足したときの受け皿。
+        .layer(axum::extract::DefaultBodyLimit::max(MCP_BODY_MAX))
         .with_state(service)
 }
 
-async fn handle(State(service): State<Arc<Service>>, headers: HeaderMap, body: Bytes) -> Response {
+/// 外（トンネルの先）から届くので、トークンを確かめるまで本文を読まない。本文は
+/// [`MCP_BODY_MAX`] までしか読まず、超えれば 413 を返す。
+async fn handle(State(service): State<Arc<Service>>, headers: HeaderMap, body: Body) -> Response {
     if headers.contains_key(header::ORIGIN) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -85,6 +86,11 @@ async fn handle(State(service): State<Arc<Service>>, headers: HeaderMap, body: B
             };
             return (status, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
         }
+    };
+    let body = match read_limited(body, &headers, MCP_BODY_MAX).await {
+        Ok(body) => body,
+        Err(BodyError::TooLarge) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
     let Ok(request) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -410,8 +416,17 @@ async fn revoke_board_token(State(service): State<Arc<Service>>) -> Response {
 async fn set_track(
     State(service): State<Arc<Service>>,
     Path(track): Path<String>,
-    body: Bytes,
+    headers: HeaderMap,
+    body: Body,
 ) -> Response {
+    let body = match read_limited(body, &headers, JSON_BODY_MAX).await {
+        Ok(body) => body,
+        Err(error) => {
+            return crate::http::body_error_response(error, || {
+                format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+            });
+        }
+    };
     run(service, move |s| s.cloud_set_track(&TrackId(track), &body)).await
 }
 

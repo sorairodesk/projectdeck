@@ -204,14 +204,10 @@ async fn unacceptable_uploads_leave_nothing_behind() {
         header::CONTENT_LENGTH,
         (u64::from(MAX_IMAGE_BYTES) + 1).into(),
     );
-    error(harness.raw(announced).await, ApiErrorKind::Invalid).await;
+    too_large(harness.raw(announced).await).await;
     // 申告のない本文も、受け取りながら大きさを確かめる。
     let huge = Body::from(vec![0u8; MAX_IMAGE_BYTES as usize + 1]);
-    error(
-        harness.raw(upload(query, "image/png", huge)).await,
-        ApiErrorKind::Invalid,
-    )
-    .await;
+    too_large(harness.raw(upload(query, "image/png", huge)).await).await;
     // H.264 でない映像。
     harness.media.0.lock().unwrap().codec = "hevc";
     error(

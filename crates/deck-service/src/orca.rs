@@ -9,6 +9,7 @@
 //! HTTP の取り決めは `deck_api` の `orca.rs` に書いてある。
 
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -91,7 +92,18 @@ fn cut(text: &mut String, limit: usize) -> bool {
     }
 }
 
-fn shorten_agent(agent: &mut OrcaAgent, detail: Detail) {
+/// workspace の場所を、ホームフォルダから見た形（`~/…`）にする（#19）。ホームの外は
+/// そのまま返す。画面は名前と repo だけを使い、ホームの絶対パスは利用者の名前を含むので出さない。
+fn shown_workspace_path(path: &str, home: &Path) -> String {
+    match Path::new(path).strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Ok(rest) => format!("~/{}", rest.display()),
+        Err(_) => path.to_owned(),
+    }
+}
+
+fn shorten_agent(agent: &mut OrcaAgent, detail: Detail, home: &Path) {
+    agent.workspace.path = shown_workspace_path(&agent.workspace.path, home);
     cut(&mut agent.title, TITLE_CHARS);
     if let Some(preview) = &mut agent.last_message_preview {
         let limit = match detail {
@@ -261,7 +273,7 @@ impl OrcaService {
         let inventory = self.inventory()?;
         let mut agents = inventory.agents.clone();
         for agent in &mut agents {
-            shorten_agent(agent, detail);
+            shorten_agent(agent, detail, self.cli.home());
         }
         Ok(OrcaOverview {
             generated_at: self.clock.now(),
@@ -289,7 +301,7 @@ impl OrcaService {
                 .map_err(upstream)?
                 .ok_or_else(not_found)?
         };
-        shorten_agent(&mut agent, detail);
+        shorten_agent(&mut agent, detail, self.cli.home());
         if detail == Detail::Summary {
             transcript.entries.iter_mut().for_each(shorten_entry);
         }
@@ -454,4 +466,19 @@ where
         router = router.route(route.path(), get(handler));
     }
     router.with_state(orca)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_paths_under_home_are_shown_from_home() {
+        let home = Path::new("/home/u");
+        assert_eq!(shown_workspace_path("/home/u", home), "~");
+        assert_eq!(shown_workspace_path("/home/u/src/a", home), "~/src/a");
+        // 名前の前方だけが同じフォルダは、ホームの下ではない。
+        assert_eq!(shown_workspace_path("/home/user2/a", home), "/home/user2/a");
+        assert_eq!(shown_workspace_path("/srv/a", home), "/srv/a");
+    }
 }
