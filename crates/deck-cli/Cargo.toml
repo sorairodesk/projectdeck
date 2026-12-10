@@ -5,5 +5,18 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+deck-api.workspace = true
+# ファイルを流して投稿する HTTP クライアント。deck-ui が使っているものと同じ。TLS は入れない
+# （サービスへは LAN と Tailscale の HTTP でつなぐ）。
+ureq = { version = "3.5", default-features = false }
+# サービスの応答（JSON）を読む。
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "deck-cli"
+path = "src/main.rs"
+
 [lints]
 workspace = true
