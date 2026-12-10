@@ -121,14 +121,14 @@ Deck の画面では、この囲みの中の行が押せるボタンになり、
 
 ## 作業を分けるとき（契約 PR）
 
-企画のリポジトリに、サービスと画面が共有する API の型（Project Deck では `crates/deck-api/` と、その生成物の `schema/api/`・`tests/fixtures/api/`・Swift の `DeckRoute.swift` と `DeckApi.swift`）があり、作業がその型かルートを変えるときは、型だけを変える「契約 PR」の Issue と Track を先に分けてください。
+企画のリポジトリに、サービスと画面が共有する API の型（Project Deck では `crates/deck-api/` と、その生成物の `schema/api/`・`tests/fixtures/api/`・Swift の `DeckRoute.swift`）があり、作業がその型かルートを変えるときは、型だけを変える「契約 PR」の Issue と Track を先に分けてください。
 
 1. 契約 PR の Issue には、足す型・ルート・値と、それを使う実装の Issue を書きます。契約 PR に入れるのは、型とルート、見本、生成物の作り直し、build を通すための最小の変更だけです。画面・サービスの処理・保存は実装の Issue に入れます。
 2. 契約 PR の作業を先に `start_track_session` で始めます。開いている契約 PR があるあいだは、次の契約 PR の作業を始めないでください。
 3. 実装の Issue と Track は同時に作ってかまいませんが、実装の作業は契約 PR が develop に merge されてから始めます。区画が違う実装は、そのあと並列に進めてかまいません。
 4. 実装の途中で型の変更が足りないと分かったら、実装の PR で型を変えさせず、追加の契約 PR を出して先に merge します。
 
-契約 PR の Track の区画には `api` を入れてください。`api` は同時に1つの Track しか持てないので、2本目の契約 PR は Deck が自動で待たせます。実装の Track は、契約 PR の Track を前の Track にして待たせてください。決まりの全文は Project Deck の `docs/process/contract-pr.md` にあります。
+契約 PR の Track の区画には `api` を入れてください。`api` は同時に1つの Track しか持てないので、2本目の契約 PR は Deck が自動で待たせます。実装の Track は、契約 PR の Track を前の Track にして待たせてください。
 
 ## 区画のロック
 

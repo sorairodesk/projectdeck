@@ -39,9 +39,10 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 12] = [
 /// 使う、ビルド・試験・手元の git・PR の読み書きは、ここで先に許して止まらないようにする。
 ///
 /// 外へ出ていくもの（`git push`、`gh api`）と、任意のコードを動かす汎用のもの（`python3`、`node`、
-/// `sh`）、作業フォルダの外を消せるもの（`rm`、`find`）は入れない。それらは分類器に任せ、通らなければ
+/// `sh`）、作業フォルダの外を消せるもの（`rm`、`find`）は入れない。ビルドや試験のコマンド（`cargo`、
+/// `just`）は作業フォルダの中身を実行しうるが、作業用セッションの前提として許す。それ以外は分類器に任せ、通らなければ
 /// 判断待ちになる（待つ上限を過ぎたら Deck が断って先へ進ませる）。
-pub const WORK_TOOLS: [&str; 39] = [
+pub const WORK_TOOLS: [&str; 38] = [
     "Bash(cargo:*)",
     "Bash(just:*)",
     "Bash(rustup show:*)",
@@ -79,7 +80,6 @@ pub const WORK_TOOLS: [&str; 39] = [
     "Bash(gh run list:*)",
     "Bash(ls:*)",
     "Bash(wc:*)",
-    "Bash(rg:*)",
     "Bash(grep:*)",
 ];
 

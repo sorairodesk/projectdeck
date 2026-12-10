@@ -489,7 +489,6 @@ fn instructions_split_the_contract_pr_first() {
     let instructions = dot_instructions("d", "すべての企画", &[]);
     assert!(instructions.contains("## 作業を分けるとき（契約 PR）"));
     assert!(instructions.contains("実装の作業は契約 PR が develop に merge されてから始めます"));
-    assert!(instructions.contains("docs/process/contract-pr.md"));
 }
 
 #[test]

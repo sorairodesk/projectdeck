@@ -240,7 +240,12 @@ impl DotFiles {
             text.push_str(tail(&memory, PROMPT_MEMORY_BYTES));
         }
         if let Some(name) = last_handoff {
-            let handoff = read_or_empty(&self.handoff_dir().join(name))?;
+            // 名前は保存先から来るので、フォルダの外を指すものは読まない（read_handoff と同じ検査）。
+            let handoff = if name.contains(['/', '\\']) || name.starts_with('.') {
+                String::new()
+            } else {
+                read_or_empty(&self.handoff_dir().join(name))?
+            };
             if !handoff.is_empty() {
                 text.push_str("\n\n## 前のセッションからの引き継ぎ\n\n");
                 text.push_str(head(&handoff, PROMPT_HANDOFF_BYTES));
