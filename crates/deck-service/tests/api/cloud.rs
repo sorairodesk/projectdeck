@@ -365,6 +365,39 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
         .collect();
     assert_eq!(history.len(), 1, "前の中身を残す");
 
+    // 途中のフォルダを外への symlink へ差し替えると、読みも書きも断り、外のファイルに触れない。
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("plan.md"), "そと").unwrap();
+        std::fs::rename(docs.join("p/notes"), docs.join("p/notes-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, docs.join("p/notes")).unwrap();
+        let (failed, refused) = cloud_tool(
+            &app,
+            &token,
+            "read_doc",
+            serde_json::json!({ "track": id, "path": "notes/plan.md" }),
+        )
+        .await;
+        assert!(failed, "{refused}");
+        assert!(refused.to_string().contains("symlink"), "{refused}");
+        let (failed, refused) = cloud_tool(
+            &app,
+            &token,
+            "doc_write",
+            write("notes/plan.md", "三", None),
+        )
+        .await;
+        assert!(failed, "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(outside.join("plan.md")).unwrap(),
+            "そと"
+        );
+        std::fs::remove_file(docs.join("p/notes")).unwrap();
+        std::fs::rename(docs.join("p/notes-old"), docs.join("p/notes")).unwrap();
+    }
+
     // 新しく作った書類は Track につなぐ。つないでいない書類は読めない。
     let (failed, made) =
         cloud_tool(&app, &token, "doc_write", write("memo.md", "メモ", None)).await;

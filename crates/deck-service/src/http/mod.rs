@@ -781,14 +781,23 @@ fn file_response(
     content_type: &'static str,
     headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let read_failed = |error: std::io::Error| internal(format!("ファイルを読めない: {error}"));
-    let mut file = File::open(path).map_err(|error| match error.kind() {
+    let file = File::open(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => ApiError {
             kind: ApiErrorKind::NotFound,
             message: "報告のファイルがない".into(),
         },
-        _ => read_failed(error),
+        _ => internal(format!("ファイルを読めない: {error}")),
     })?;
+    opened_file_response(file, content_type, headers)
+}
+
+/// 開いたファイルを少しずつ送る。パスを確かめて開いたハンドル（Vault）を、開き直さずにそのまま使う。
+fn opened_file_response(
+    mut file: File,
+    content_type: &'static str,
+    headers: &HeaderMap,
+) -> Result<Response, ApiError> {
+    let read_failed = |error: std::io::Error| internal(format!("ファイルを読めない: {error}"));
     let length = file.metadata().map_err(read_failed)?.len();
     let Ok(range) = byte_range(headers, length) else {
         let content_range = format!("bytes */{length}");

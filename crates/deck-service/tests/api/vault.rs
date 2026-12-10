@@ -238,7 +238,58 @@ async fn paths_cannot_leave_the_project_folder() {
         .await;
         let list: VaultList = read(h.get("/v2/projects/p/vault").await).await;
         assert!(list.entries.is_empty(), "symlink は一覧に出さない");
+
+        // 途中のフォルダが外への symlink でも、書類としてもファイルとしても読めない。
+        let outside = h.home.path().join("outside-dir");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.md"), "secret").unwrap();
+        fs::write(outside.join("secret.svg"), "<svg/>").unwrap();
+        std::os::unix::fs::symlink(&outside, vault_dir(&h).join("dir")).unwrap();
+        for path in ["dir/secret.md", "dir/secret.svg"] {
+            error(
+                h.get(&format!("/v2/projects/p/vault/doc?path={path}"))
+                    .await,
+                ApiErrorKind::Forbidden,
+            )
+            .await;
+            error(
+                h.get(&format!("/v2/projects/p/vault/file?path={path}"))
+                    .await,
+                ApiErrorKind::Forbidden,
+            )
+            .await;
+        }
+        let found = search(&h, "secret").await;
+        assert!(found.hits.is_empty(), "symlink の先は検索に出さない");
     }
+}
+
+#[tokio::test]
+async fn svg_files_are_served_with_a_sandbox_csp() {
+    let h = harness();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#;
+    put_file(&h, "figures/chart.svg", svg);
+    let response = h
+        .get("/v2/projects/p/vault/file?path=figures/chart.svg")
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/svg+xml");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let directives: Vec<&str> = csp.split(';').map(str::trim).collect();
+    assert!(directives.contains(&"default-src 'none'"), "{csp}");
+    assert!(directives.contains(&"sandbox"), "{csp}");
+    assert!(
+        !directives.iter().any(|d| d.starts_with("script-src")),
+        "スクリプトを許さない: {csp}"
+    );
+    assert_eq!(bytes(response).await, svg);
 }
 
 #[tokio::test]

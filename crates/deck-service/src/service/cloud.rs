@@ -20,7 +20,10 @@
 //! # 書類の置き場所
 //!
 //! 企画の書類は `<data_dir>/docs/<企画の ID>/` に置く（Vault の置き場所）。パスは
-//! [`check_doc_path`] を通し、symlink をたどらない。
+//! [`check_doc_path`] を通し、symlink をたどらない。確かめたあとは Vault と同じく `doc_files.rs` の
+//! ハンドルで開き直して読み書きするので、途中を symlink へ差し替えられても置き場所の外を読み書きしない。
+//! 書くときは Vault の書き込みのロックを、今の中身を読んでから置き換えるまで持つので、Deck での保存と
+//! クラウドの書き込みは1つずつになり、版の確かめと置き換えの間に他の書き込みが入らない。
 //!
 //! # トークン
 //!
@@ -32,11 +35,13 @@ use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::doc_files::{DocDir, keep_history, open_dir_beneath, split_path};
 use super::dot_questions::{Ask, parse_ask};
 use super::dot_writes::same_repo;
 use super::*;
@@ -292,20 +297,13 @@ fn check_project_dir(project: &ProjectId) -> Result<(), ApiError> {
     }
 }
 
-/// 書類のファイルの場所。途中に symlink があれば断る。`create` なら、なかった親のフォルダを作る。
-fn doc_file(
-    root: &Path,
-    project: &ProjectId,
-    path: &str,
-    create: bool,
-) -> Result<PathBuf, ApiError> {
+/// 書類のファイルの場所。途中に symlink があれば断る。ここで確かめたパスはそのまま使わず、
+/// `doc_files.rs` のハンドルで開き直す。
+fn doc_file(root: &Path, project: &ProjectId, path: &str) -> Result<PathBuf, ApiError> {
     check_project_dir(project)?;
     check_doc_path(path)?;
     let parts: Vec<&str> = path.split('/').collect();
     let mut current = root.join(&project.0);
-    if create {
-        fs::create_dir_all(&current).map_err(internal)?;
-    }
     no_symlink(root)?;
     no_symlink(&current)?;
     for (index, part) in parts.iter().enumerate() {
@@ -322,11 +320,7 @@ fn doc_file(
                 return Err(invalid(format!("{path} はフォルダ")));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if create && !last {
-                    fs::create_dir(&current).map_err(internal)?;
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(internal(error)),
         }
     }
@@ -868,9 +862,7 @@ impl Service {
         match exists {
             // 新しく作る書類は、作ったあと Track につなぐ。
             false => Ok(()),
-            true => Err(forbidden(format!(
-                "{path} はこの Track につないだ書類ではない"
-            ))),
+            true => Err(not_linked(path)),
         }
     }
 
@@ -884,8 +876,8 @@ impl Service {
         let linked: Vec<Value> = track_docs(&scoped.track)
             .into_iter()
             .map(|path| {
-                let exists = doc_file(&access.docs_root, project, &path, false)
-                    .is_ok_and(|file| file.is_file());
+                let exists =
+                    doc_file(&access.docs_root, project, &path).is_ok_and(|file| file.is_file());
                 json!({ "path": path, "exists": exists })
             })
             .collect();
@@ -906,21 +898,12 @@ impl Service {
     fn cloud_read_doc(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
         let access = self.cloud_access()?;
         let path = text_arg(arguments, "path")?;
-        let file = doc_file(&access.docs_root, &scoped.track.project, path, false)?;
+        let project = &scoped.track.project;
+        doc_file(&access.docs_root, project, path)?;
         Self::doc_allowed(scoped, path, true)?;
-        let meta = match fs::metadata(&file) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(json!({ "path": path, "exists": false, "version": Value::Null }));
-            }
-            Err(error) => return Err(internal(error)),
+        let Some(bytes) = read_doc_checked(&access.docs_root, project, path)? else {
+            return Ok(json!({ "path": path, "exists": false, "version": Value::Null }));
         };
-        if meta.len() > DOC_READ_MAX_BYTES {
-            return Err(invalid(format!(
-                "{path} は {DOC_READ_MAX_BYTES} バイトより大きい"
-            )));
-        }
-        let bytes = fs::read(&file).map_err(internal)?;
         let text = String::from_utf8(bytes.clone())
             .map_err(|_| invalid(format!("{path} は UTF-8 の文章ではない")))?;
         Ok(json!({
@@ -940,60 +923,26 @@ impl Service {
         if text.len() > DOC_WRITE_MAX_BYTES {
             return Err(invalid(format!("text は {DOC_WRITE_MAX_BYTES} バイトまで")));
         }
-        let expected = arguments["version"].as_str();
         let project = &scoped.track.project;
         // 先に、作らずに場所を確かめる（範囲の外にフォルダを作らない）。
-        let file = doc_file(&access.docs_root, project, path, false)?;
-        let current = match fs::read(&file) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(internal(error)),
-        };
-        Self::doc_allowed(scoped, path, current.is_some())?;
+        doc_file(&access.docs_root, project, path)?;
+        // 中身を読む前に、書ける範囲かを確かめる。つないでいない書類は、新しく作るときだけ書ける（あるか
+        // どうかは、読まずに確かめる）。
+        Self::doc_allowed(scoped, path, false)?;
+        let may_overwrite = Self::doc_allowed(scoped, path, true).is_ok();
         let now = self.clock.now();
-        match (&current, expected) {
-            (Some(bytes), Some(version)) if doc_version(bytes) == version => {}
-            (Some(bytes), Some(_)) => {
-                return Err(api_error(
-                    ApiErrorKind::Conflict,
-                    format!(
-                        "{path} は読んだあとに書き換わった（今の版 {}）。read_doc で読み直して、変更を合わせてから書く",
-                        doc_version(bytes)
-                    ),
-                ));
-            }
-            (Some(_), None) => {
-                return Err(api_error(
-                    ApiErrorKind::Conflict,
-                    format!("{path} はもうある。read_doc で読み、その version を渡して書く"),
-                ));
-            }
-            (None, Some(_)) => {
-                return Err(api_error(
-                    ApiErrorKind::Conflict,
-                    format!("{path} はない（消された）。新しく作るなら version を省く"),
-                ));
-            }
-            (None, None) => {}
-        }
-        let file = doc_file(&access.docs_root, project, path, true)?;
-        if let Some(bytes) = &current {
-            let history = access
-                .docs_root
-                .join(".history")
-                .join(&project.0)
-                .join(format!("{path}@{}-{}", now.unix_secs(), doc_version(bytes)));
-            if let Some(parent) = history.parent() {
-                fs::create_dir_all(parent).map_err(internal)?;
-            }
-            fs::write(&history, bytes).map_err(internal)?;
-        }
-        let tmp = file.with_file_name(format!(
-            ".{}.cloud-tmp",
-            file.file_name().and_then(|n| n.to_str()).unwrap_or("doc")
-        ));
-        fs::write(&tmp, text.as_bytes()).map_err(internal)?;
-        fs::rename(&tmp, &file).map_err(internal)?;
+        let created = write_doc_checked(
+            &access.docs_root,
+            self.vault.write_lock(),
+            &DocWrite {
+                project,
+                path,
+                text: text.as_bytes(),
+                expected: arguments["version"].as_str(),
+                may_overwrite,
+            },
+            now,
+        )?;
         eprintln!(
             "deck-service: クラウドのエージェントが書類を書いた: {project}/{path}（Track {}）",
             scoped.track.id
@@ -1001,7 +950,7 @@ impl Service {
         let mut linked = false;
         let reads = scoped.cloud.reads;
         let already = track_docs(&scoped.track).iter().any(|p| p == path);
-        if current.is_none() && reads.track_docs && !already {
+        if created && reads.track_docs && !already {
             self.add_track_link(
                 &scoped.track.id,
                 TrackLinkRequest {
@@ -1014,7 +963,7 @@ impl Service {
         Ok(json!({
             "path": path,
             "version": doc_version(text.as_bytes()),
-            "created": current.is_none(),
+            "created": created,
             "linked_to_track": linked,
         }))
     }
@@ -1165,6 +1114,148 @@ impl Service {
     }
 }
 
+/// Track につないでいない書類を断る。
+fn not_linked(path: &str) -> ApiError {
+    forbidden(format!("{path} はこの Track につないだ書類ではない"))
+}
+
+/// 書類のフォルダを、置き場所から symlink をたどらずに開き、最後の名前と返す。パスは [`doc_file`] で
+/// 確かめ済みのもの。`create` なら、ないフォルダを作る。
+fn open_doc_dir<'a>(
+    root: &Path,
+    project: &ProjectId,
+    path: &'a str,
+    create: bool,
+) -> Result<(DocDir, &'a str), ApiError> {
+    let (folders, name) = split_path(path);
+    let mut parts = vec![project.0.as_str()];
+    parts.extend(folders);
+    Ok((open_dir_beneath(root, &parts, path, create)?, name))
+}
+
+/// [`Service::cloud_read_doc`] の、パスと読める範囲を確かめたあと。確かめたパスを置き場所から symlink を
+/// たどらずに開き直して、[`DOC_READ_MAX_BYTES`] まで読む。なければ `None`。
+fn read_doc_checked(
+    root: &Path,
+    project: &ProjectId,
+    path: &str,
+) -> Result<Option<Vec<u8>>, ApiError> {
+    match open_doc_dir(root, project, path, false) {
+        Ok((dir, name)) => dir.read(name, DOC_READ_MAX_BYTES),
+        Err(error) if error.kind == ApiErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// クラウドから書く書類。
+struct DocWrite<'a> {
+    project: &'a ProjectId,
+    path: &'a str,
+    text: &'a [u8],
+    /// 読んだときの版。新しく作るときは `None`。
+    expected: Option<&'a str>,
+    /// すでにある書類を上書きしてよいか（Track につないだ書類か、企画の書類を全部読めるか）。`false` なら
+    /// 新しく作るときだけ書け、今の中身は読まない。
+    may_overwrite: bool,
+}
+
+/// [`Service::cloud_write_doc`] の、パスと書ける範囲を確かめたあと。新しく作ったら `true`。
+///
+/// `writing`（Vault の書き込みのロック）を、今の中身を読んでから置き換えるまで持つので、Deck での保存や
+/// 他のクラウドの書き込みと、版の確かめと置き換えの間で混ざらない。読むのも、前の中身を残すのも、置くのも
+/// 開いたフォルダのハンドルの上で行う。新しい書類は `linkat` で置き、同時に作られたファイルを上書きしない。
+fn write_doc_checked(
+    root: &Path,
+    writing: &Mutex<()>,
+    doc: &DocWrite<'_>,
+    now: Timestamp,
+) -> Result<bool, ApiError> {
+    let DocWrite {
+        project,
+        path,
+        text,
+        expected,
+        may_overwrite,
+    } = *doc;
+    let _writing = lock(writing);
+    let dir = match open_doc_dir(root, project, path, false) {
+        Ok((dir, _)) => Some(dir),
+        Err(error) if error.kind == ApiErrorKind::NotFound => None,
+        // 上書きできない書類では、途中に何があるかを見せない。
+        Err(_) if !may_overwrite => return Err(not_linked(path)),
+        Err(error) => return Err(error),
+    };
+    let (_, name) = split_path(path);
+    let current = match &dir {
+        None => None,
+        Some(dir) if may_overwrite => dir.read(name, DOC_READ_MAX_BYTES)?,
+        // つないでいない書類は、何があるか（フォルダか、大きすぎるか など）を見せずに断る。
+        Some(dir) => match dir.exists(name) {
+            Ok(false) => None,
+            Ok(true) | Err(_) => return Err(not_linked(path)),
+        },
+    };
+    match (&current, expected) {
+        (Some(bytes), Some(version)) if doc_version(bytes) == version => {}
+        (Some(bytes), Some(_)) => {
+            return Err(api_error(
+                ApiErrorKind::Conflict,
+                format!(
+                    "{path} は読んだあとに書き換わった（今の版 {}）。read_doc で読み直して、変更を合わせてから書く",
+                    doc_version(bytes)
+                ),
+            ));
+        }
+        (Some(_), None) => {
+            return Err(api_error(
+                ApiErrorKind::Conflict,
+                format!("{path} はもうある。read_doc で読み、その version を渡して書く"),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(api_error(
+                ApiErrorKind::Conflict,
+                format!("{path} はない（消された）。新しく作るなら version を省く"),
+            ));
+        }
+        (None, None) => {}
+    }
+    let dir = match dir {
+        Some(dir) => dir,
+        None => open_doc_dir(root, project, path, true)?.0,
+    };
+    let Some(bytes) = &current else {
+        let tmp = dir.write_tmp(name, text)?;
+        // `linkat` は置き先があれば失敗するので、SMB などで同時に作られたファイルを上書きしない。
+        let placed = dir.link_new(&tmp, name);
+        let _ = dir.remove(&tmp);
+        return match placed {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(api_error(
+                ApiErrorKind::Conflict,
+                format!(
+                    "{path} は作る途中に他で作られた。read_doc で読み、その version を渡して書く"
+                ),
+            )),
+            Err(error) => Err(internal(error)),
+        };
+    };
+    keep_history(
+        root,
+        &project.0,
+        path,
+        bytes,
+        &doc_version(bytes),
+        now.unix_secs(),
+    )?;
+    let tmp = dir.write_tmp(name, text)?;
+    if let Err(error) = dir.replace(&tmp, name) {
+        let _ = dir.remove(&tmp);
+        return Err(internal(error));
+    }
+    Ok(false)
+}
+
 /// クラウドから使える Track か（Done でなく、しまっていない）。
 fn open_for_cloud(track: &Track) -> bool {
     track.column != Column::Done && track.archived_at.is_none()
@@ -1203,19 +1294,213 @@ mod tests {
             "a\\b",
             "%2e%2e/x",
         ] {
-            assert!(doc_file(&root, &project, bad, true).is_err(), "{bad}");
+            assert!(doc_file(&root, &project, bad).is_err(), "{bad}");
         }
-        assert!(doc_file(&root, &ProjectId("../x".into()), "a.md", true).is_err());
-        let ok = doc_file(&root, &project, "notes/a.md", true).unwrap();
+        assert!(doc_file(&root, &ProjectId("../x".into()), "a.md").is_err());
+        let ok = doc_file(&root, &project, "notes/a.md").unwrap();
         assert!(ok.starts_with(root.join("PD-DEV-0001")));
         #[cfg(unix)]
         {
             let outside = dir.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(root.join("PD-DEV-0001")).unwrap();
             std::os::unix::fs::symlink(&outside, root.join("PD-DEV-0001").join("link")).unwrap();
-            assert!(doc_file(&root, &project, "link/x.md", true).is_err());
+            assert!(doc_file(&root, &project, "link/x.md").is_err());
             assert!(!outside.join("x.md").exists());
         }
+    }
+
+    /// 置き場所の下の `dir` に残ったファイルの名前（並べ替え済み）。
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doc_reads_and_writes_refuse_symlinks_swapped_in_after_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        let root = docs.join("PD-DEV-0001");
+        let project = ProjectId("PD-DEV-0001".into());
+        let writing = Mutex::new(());
+        let now = Timestamp::from_unix_secs(1_000).unwrap();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/plan.md"), "inside").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("plan.md"), "secret").unwrap();
+        let secret_version = doc_version(b"secret");
+        let write = |path: &str, expected: Option<&str>, may_overwrite: bool| {
+            write_doc_checked(
+                &docs,
+                &writing,
+                &DocWrite {
+                    project: &project,
+                    path,
+                    text: b"written",
+                    expected,
+                    may_overwrite,
+                },
+                now,
+            )
+        };
+        assert_eq!(
+            read_doc_checked(&docs, &project, "notes/plan.md").unwrap(),
+            Some(b"inside".to_vec())
+        );
+
+        // パスを確かめたあと、読み書きする前に途中のフォルダを外への symlink へ差し替える。
+        doc_file(&docs, &project, "notes/plan.md").unwrap();
+        fs::rename(root.join("notes"), root.join("notes-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("notes")).unwrap();
+        let error = read_doc_checked(&docs, &project, "notes/plan.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        for (path, expected, may_overwrite) in [
+            ("notes/plan.md", Some(secret_version.as_str()), true),
+            ("notes/plan.md", Some("0000"), true),
+            ("notes/new.md", None, true),
+            ("notes/plan.md", Some(secret_version.as_str()), false),
+            ("notes/new.md", None, false),
+        ] {
+            let error = write(path, expected, may_overwrite).unwrap_err();
+            assert_eq!(
+                error.kind,
+                ApiErrorKind::Forbidden,
+                "{path}: {}",
+                error.message
+            );
+            assert!(!error.message.contains(&secret_version), "外の版を見せない");
+        }
+        assert_eq!(names_in(&outside), ["plan.md"], "外に書かない");
+        assert_eq!(
+            fs::read_to_string(outside.join("plan.md")).unwrap(),
+            "secret"
+        );
+        assert!(!docs.join(".history").exists(), "外の中身を残さない");
+
+        // 戻すと書け、前の中身を残す。一時のファイルは残さない。
+        fs::remove_file(root.join("notes")).unwrap();
+        fs::rename(root.join("notes-old"), root.join("notes")).unwrap();
+        assert!(!write("notes/plan.md", Some(&doc_version(b"inside")), true).unwrap());
+        assert!(write("notes/new.md", None, true).unwrap());
+        assert_eq!(names_in(&root.join("notes")), ["new.md", "plan.md"]);
+        assert_eq!(fs::read(root.join("notes/plan.md")).unwrap(), b"written");
+        let kept = docs
+            .join(".history/PD-DEV-0001/notes")
+            .join(format!("plan.md@1000-{}", doc_version(b"inside")));
+        assert_eq!(fs::read(kept).unwrap(), b"inside");
+
+        // つないでいない書類は、あるものの種類を見せずに断る（フォルダでも、ファイルでも同じ）。
+        fs::create_dir_all(root.join("notes/folder.md")).unwrap();
+        for path in ["notes/plan.md", "notes/folder.md", "notes/plan.md/x.md"] {
+            let error = write(path, None, false).unwrap_err();
+            assert_eq!(error.kind, ApiErrorKind::Forbidden, "{path}");
+            assert_eq!(error.message, not_linked(path).message, "{path}");
+        }
+        // もうある書類に version なしで書いても、上書きせずに Conflict。
+        assert_eq!(
+            write("notes/plan.md", None, true).unwrap_err().kind,
+            ApiErrorKind::Conflict
+        );
+    }
+
+    #[test]
+    fn concurrent_writes_keep_one_version_and_leave_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        let notes = docs.join("PD-DEV-0001/notes");
+        let project = ProjectId("PD-DEV-0001".into());
+        let writing = Mutex::new(());
+        let now = Timestamp::from_unix_secs(1_000).unwrap();
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("plan.md"), "first").unwrap();
+        let first = doc_version(b"first");
+        let texts: Vec<String> = (0..8).map(|n| format!("writer {n}")).collect();
+
+        // 同じ版を読んだ8つの書き込みを同時に走らせる。置き換えられるのは1つだけで、ほかは Conflict。
+        let results: Vec<Result<bool, ApiError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = texts
+                .iter()
+                .map(|text| {
+                    let (docs, writing, project, first) = (&docs, &writing, &project, &first);
+                    scope.spawn(move || {
+                        write_doc_checked(
+                            docs,
+                            writing,
+                            &DocWrite {
+                                project,
+                                path: "notes/plan.md",
+                                text: text.as_bytes(),
+                                expected: Some(first),
+                                may_overwrite: true,
+                            },
+                            now,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let winners: Vec<&String> = texts
+            .iter()
+            .zip(&results)
+            .filter(|(_, result)| matches!(result, Ok(false)))
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        for result in &results {
+            if let Err(error) = result {
+                assert_eq!(error.kind, ApiErrorKind::Conflict, "{}", error.message);
+            }
+        }
+        let now_text = fs::read_to_string(notes.join("plan.md")).unwrap();
+        assert_eq!(&now_text, winners[0], "置き換えた中身と版が合う");
+
+        // 新しい書類を同時に作っても、置けるのは1つだけで、ほかは上書きせずに Conflict。
+        let created: Vec<Result<bool, ApiError>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = texts
+                .iter()
+                .map(|text| {
+                    let (docs, writing, project) = (&docs, &writing, &project);
+                    scope.spawn(move || {
+                        write_doc_checked(
+                            docs,
+                            writing,
+                            &DocWrite {
+                                project,
+                                path: "notes/new.md",
+                                text: text.as_bytes(),
+                                expected: None,
+                                may_overwrite: true,
+                            },
+                            now,
+                        )
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(
+            created.iter().filter(|r| matches!(r, Ok(true))).count(),
+            1,
+            "{created:?}"
+        );
+        assert!(
+            created.iter().all(|r| r.as_ref().is_ok_and(|c| *c)
+                || r.as_ref().is_err_and(|e| e.kind == ApiErrorKind::Conflict)),
+            "{created:?}"
+        );
+        assert_eq!(
+            names_in(&notes),
+            ["new.md", "plan.md"],
+            "一時のファイルを残さない"
+        );
     }
 
     #[test]

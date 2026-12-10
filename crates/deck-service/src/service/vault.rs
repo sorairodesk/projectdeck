@@ -4,9 +4,13 @@
 //! 置き場所は `<data_dir>/docs/<企画 ID>/`。クラウドの MCP の書類（`cloud.rs`）と同じ場所で、版の求め方
 //! （中身の SHA-256 の頭16桁）と前の中身の残し方（`<data_dir>/docs/.history/`）も同じにする。
 //!
-//! SMBで他の端末も同じファイルを書き換える。Deck の中の書き込みどうしは [`VaultFiles`] のロックで
-//! 1つずつにするが、SMB の書き込みとは調停できない。保存は書く直前に版を確かめ、新しい書類は
-//! `hard_link` で置いて、すでにあるファイルを上書きしない。
+//! SMBで他の端末も同じファイルを書き換える。Deck の中の書き込みどうし（クラウドの MCP の書き込みも）は
+//! [`VaultFiles`] のロックで1つずつにするが、SMB の書き込みとは調停できない。保存は書く直前に版を確かめ、新しい書類は
+//! `linkat` で置いて、すでにあるファイルを上書きしない。
+//!
+//! 読み書きは、パスを確かめたあとに `doc_files.rs` の [`open_beneath`] と [`open_dir_beneath`] で要素ごとに
+//! symlink をたどらずに開き直し、開いたハンドル（書くときは書類のフォルダのハンドル）の上で行う。確かめて
+//! から開くまでの間に SMB で途中を symlink へ差し替えられても、企画のフォルダの外を読み書きしない。
 //!
 //! 検索・リンク・タグは `vault/index.rs` の索引で答える。本文の読み出しは `vault/parse.rs`。
 
@@ -21,6 +25,7 @@ use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
+use super::doc_files::{DocDir, keep_history, open_beneath, open_dir_beneath, split_path};
 use super::*;
 
 /// 索引のファイルの名前（`<data_dir>` の下）。
@@ -54,6 +59,12 @@ impl VaultFiles {
         }
     }
 
+    /// Deck の中の書き込みのロック。同じ置き場所に書くクラウドの MCP（`cloud.rs`）も、今の中身を読んで
+    /// から置き換えるまでこのロックを持つ。
+    pub(crate) fn write_lock(&self) -> &Mutex<()> {
+        &self.writing
+    }
+
     /// 除く名前の要素か。完全一致と `-<名前>` で終わる名前の両方を除く（設定の説明と同じ）。
     fn excluded(&self, part: &str) -> bool {
         let part = part.to_ascii_lowercase();
@@ -62,9 +73,9 @@ impl VaultFiles {
             .any(|name| part == *name || part.ends_with(&format!("-{name}")))
     }
 
-    /// 企画のフォルダの中の、書類のファイルの場所。途中に symlink があれば断る。`create` なら、なかった
-    /// 親のフォルダを作る。
-    fn file(&self, project: &ProjectId, path: &str, create: bool) -> Result<PathBuf, ApiError> {
+    /// 企画のフォルダの中の、書類のファイルの場所。途中に symlink があれば断る。ここで確かめたパスは
+    /// そのまま使わず、[`open_beneath`] などで開き直す。
+    fn file(&self, project: &ProjectId, path: &str) -> Result<PathBuf, ApiError> {
         check_project_dir(project)?;
         check_doc_path(path)?;
         let parts: Vec<&str> = path.split('/').collect();
@@ -79,10 +90,6 @@ impl VaultFiles {
             )));
         }
         let mut current = self.project_dir(project)?;
-        if create {
-            fs::create_dir_all(&current).map_err(internal)?;
-            no_symlink(&current)?;
-        }
         for (index, part) in parts.iter().enumerate() {
             current.push(part);
             let last = index + 1 == parts.len();
@@ -97,15 +104,132 @@ impl VaultFiles {
                     return Err(invalid(format!("{path} はフォルダ")));
                 }
                 Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if create && !last {
-                        fs::create_dir(&current).map_err(internal)?;
-                    }
-                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(internal(error)),
             }
         }
         Ok(current)
+    }
+
+    /// 書類を読むために開く。[`Self::file`] でパスを確かめたあと、置き場所から要素ごとに symlink を
+    /// たどらずに開き直すので、確かめてから開くまでの間に途中を symlink へ差し替えられても外を読まない。
+    /// なければ `not_found`。
+    fn open(&self, project: &ProjectId, path: &str) -> Result<(File, fs::Metadata), ApiError> {
+        self.file(project, path)?;
+        no_symlink(&self.root)?;
+        open_beneath(&self.root, &format!("{}/{path}", project.0), path)
+    }
+
+    /// 書類の入るフォルダを、置き場所から要素ごとに symlink をたどらずに開き、最後の名前と返す。`create`
+    /// なら、ないフォルダを作る。パスは [`Self::file`] で確かめ済みのもの。
+    fn open_parent<'a>(
+        &self,
+        project: &ProjectId,
+        path: &'a str,
+        create: bool,
+    ) -> Result<(DocDir, &'a str), ApiError> {
+        let (folders, name) = split_path(path);
+        let mut parts = vec![project.0.as_str()];
+        parts.extend(folders);
+        Ok((open_dir_beneath(&self.root, &parts, path, create)?, name))
+    }
+
+    /// 新しい書類を置く。同じ中身がもうあれば（再送）、何もしない。Deck の中の書き込みのロックを持って呼ぶ。
+    fn create_doc(&self, project: &ProjectId, path: &str, text: &[u8]) -> Result<(), ApiError> {
+        // 先に、作らずに場所を確かめる（断るパスのフォルダを作らない）。
+        self.file(project, path)?;
+        self.create_checked(project, path, text)
+    }
+
+    /// [`Self::create_doc`] の、パスを確かめたあと。読むのも置くのも、開いたフォルダのハンドルの上で行う。
+    fn create_checked(&self, project: &ProjectId, path: &str, text: &[u8]) -> Result<(), ApiError> {
+        let current = match self.open_parent(project, path, false) {
+            Ok((dir, name)) => dir.read(name, VAULT_TEXT_MAX_BYTES as u64)?,
+            Err(error) if error.kind == ApiErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        match current {
+            Some(bytes) if bytes == text => Ok(()),
+            Some(_) => Err(api_error(
+                ApiErrorKind::Conflict,
+                format!("{path} はもうある。開いて保存する"),
+            )),
+            None => {
+                let (dir, name) = self.open_parent(project, path, true)?;
+                let tmp = dir.write_tmp(name, text)?;
+                // `linkat` は置き先があれば失敗するので、SMB で同時に作られたファイルを上書きしない。
+                let placed = dir.link_new(&tmp, name);
+                let _ = dir.remove(&tmp);
+                match placed {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(api_error(
+                        ApiErrorKind::Conflict,
+                        format!("{path} は作る途中に他で作られた。開いて確かめる"),
+                    )),
+                    Err(error) => Err(internal(error)),
+                }
+            }
+        }
+    }
+
+    /// 版を確かめて書類を保存する。今の中身が同じなら（再送）、書かない。Deck の中の書き込みのロックを
+    /// 持って呼ぶ。
+    fn save_doc(
+        &self,
+        project: &ProjectId,
+        path: &str,
+        text: &[u8],
+        version: &str,
+        now: Timestamp,
+    ) -> Result<(), ApiError> {
+        self.file(project, path)?;
+        self.save_checked(project, path, text, version, now)
+    }
+
+    /// [`Self::save_doc`] の、パスを確かめたあと。今の中身を読むのも、前の中身を残すのも、置き換えるのも、
+    /// 開いたハンドルの上で行う。
+    fn save_checked(
+        &self,
+        project: &ProjectId,
+        path: &str,
+        text: &[u8],
+        version: &str,
+        now: Timestamp,
+    ) -> Result<(), ApiError> {
+        let gone = || not_found(format!("書類 {path}（開いたあとに消されたか、移された）"));
+        let (dir, name) = match self.open_parent(project, path, false) {
+            Err(error) if error.kind == ApiErrorKind::NotFound => return Err(gone()),
+            opened => opened?,
+        };
+        let current = dir
+            .read(name, VAULT_TEXT_MAX_BYTES as u64)?
+            .ok_or_else(gone)?;
+        if current == text {
+            return Ok(());
+        }
+        let current_version = doc_version(&current);
+        if current_version != version {
+            return Err(api_error(
+                ApiErrorKind::Conflict,
+                format!(
+                    "{path} は開いたあとに他で書き換わった（今の版 {current_version}）。上書きしていない"
+                ),
+            ));
+        }
+        keep_history(
+            &self.root,
+            &project.0,
+            path,
+            &current,
+            &current_version,
+            now.unix_secs(),
+        )?;
+        let tmp = dir.write_tmp(name, text)?;
+        if let Err(error) = dir.replace(&tmp, name) {
+            let _ = dir.remove(&tmp);
+            return Err(internal(error));
+        }
+        Ok(())
     }
 
     /// 企画のフォルダ。置き場所と企画のフォルダが symlink なら断る。
@@ -115,25 +239,6 @@ impl VaultFiles {
         let dir = self.root.join(&project.0);
         no_symlink(&dir)?;
         Ok(dir)
-    }
-
-    /// 上書きする前の中身を `<root>/.history/<企画>/<パス>@<秒>-<版>` に残す。
-    fn keep_history(
-        &self,
-        project: &ProjectId,
-        path: &str,
-        bytes: &[u8],
-        now: Timestamp,
-    ) -> Result<(), ApiError> {
-        let history = self.root.join(".history").join(&project.0).join(format!(
-            "{path}@{}-{}",
-            now.unix_secs(),
-            doc_version(bytes)
-        ));
-        if let Some(parent) = history.parent() {
-            fs::create_dir_all(parent).map_err(internal)?;
-        }
-        fs::write(&history, bytes).map_err(internal)
     }
 }
 
@@ -148,9 +253,8 @@ pub(crate) fn doc_version(bytes: &[u8]) -> String {
 }
 
 /// 大きいファイルも、少しずつ読んで版を求める。
-fn file_version(file: &Path) -> io::Result<String> {
+fn file_version(mut reader: impl Read) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut reader = File::open(file)?;
     let mut chunk = vec![0; 64 * 1024];
     loop {
         let n = reader.read(&mut chunk)?;
@@ -256,13 +360,17 @@ fn frontmatter_tracks(head: &str) -> Vec<String> {
     })
 }
 
-/// ファイルの頭を読み、frontmatter の `track:` を返す。
-fn read_frontmatter_tracks(file: &Path) -> Vec<String> {
+/// 企画のフォルダの中のファイルの頭を読み、frontmatter の `track:` を返す。
+fn read_frontmatter_tracks(dir: &Path, path: &str) -> Vec<String> {
     let mut head = Vec::new();
-    let read = File::open(file).and_then(|f| f.take(FRONTMATTER_MAX_BYTES).read_to_end(&mut head));
+    let read = open_beneath(dir, path, path).map(|(file, _)| {
+        file.take(FRONTMATTER_MAX_BYTES)
+            .read_to_end(&mut head)
+            .is_ok()
+    });
     match read {
-        Ok(_) => frontmatter_tracks(&String::from_utf8_lossy(&head)),
-        Err(_) => Vec::new(),
+        Ok(true) => frontmatter_tracks(&String::from_utf8_lossy(&head)),
+        _ => Vec::new(),
     }
 }
 
@@ -335,7 +443,7 @@ impl Service {
             .map(|(path, meta)| {
                 let kind = VaultFileKind::of(&path);
                 let frontmatter = match kind {
-                    VaultFileKind::Markdown => read_frontmatter_tracks(&dir.join(&path)),
+                    VaultFileKind::Markdown => read_frontmatter_tracks(&dir, &path),
                     _ => Vec::new(),
                 };
                 VaultEntry {
@@ -352,7 +460,7 @@ impl Service {
             .filter(|(_, path)| {
                 !self
                     .vault
-                    .file(project, path, false)
+                    .file(project, path)
                     .is_ok_and(|file| fs::symlink_metadata(file).is_ok_and(|m| m.is_file()))
             })
             .map(|(track, path)| VaultMissingLink {
@@ -371,22 +479,33 @@ impl Service {
     /// 書類1つ。なければ `not_found`。
     pub fn vault_doc(&self, project: &ProjectId, path: &str) -> Result<VaultDoc, ApiError> {
         let links = self.vault_links(project)?;
-        let file = self.vault.file(project, path, false)?;
-        self.read_vault_doc(&links, &file, path)
+        self.read_vault_doc(&links, project, path)
     }
 
-    fn read_vault_doc(&self, links: &Links, file: &Path, path: &str) -> Result<VaultDoc, ApiError> {
-        let meta = match fs::metadata(file) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(not_found(format!("書類 {path}")));
-            }
-            Err(error) => return Err(internal(error)),
-        };
+    /// 書類を開いて、開いたハンドルで読む。
+    fn read_vault_doc(
+        &self,
+        links: &Links,
+        project: &ProjectId,
+        path: &str,
+    ) -> Result<VaultDoc, ApiError> {
+        let (mut file, meta) = self.vault.open(project, path)?;
         let kind = VaultFileKind::of(path);
         let (version, text) = if kind.is_text() && meta.len() <= VAULT_TEXT_MAX_BYTES as u64 {
-            let bytes = fs::read(file).map_err(internal)?;
-            (doc_version(&bytes), String::from_utf8(bytes).ok())
+            // 開いたあとに伸びても、上限の次の1バイトまでしか持たない。超えたら大きいファイルとして扱う。
+            let mut bytes = Vec::new();
+            (&mut file)
+                .take(VAULT_TEXT_MAX_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(internal)?;
+            if bytes.len() <= VAULT_TEXT_MAX_BYTES {
+                (doc_version(&bytes), String::from_utf8(bytes).ok())
+            } else {
+                (
+                    file_version(bytes.as_slice().chain(file)).map_err(internal)?,
+                    None,
+                )
+            }
         } else {
             (file_version(file).map_err(internal)?, None)
         };
@@ -405,25 +524,18 @@ impl Service {
         })
     }
 
-    /// `GetVaultFile` で送るファイルの場所と種類。なければ `not_found`。
+    /// `GetVaultFile` で送るファイル（パスを確かめて開いたハンドル）と種類。なければ `not_found`。
     pub fn vault_file(
         &self,
         project: &ProjectId,
         path: &str,
-    ) -> Result<(PathBuf, VaultFileKind), ApiError> {
+    ) -> Result<(File, VaultFileKind), ApiError> {
         {
             let inner = lock(&self.inner);
             stored_project(&inner, project)?;
         }
-        let file = self.vault.file(project, path, false)?;
-        match fs::metadata(&file) {
-            Ok(meta) if meta.is_file() => Ok((file, VaultFileKind::of(path))),
-            Ok(_) => Err(invalid(format!("{path} はファイルではない"))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                Err(not_found(format!("書類 {path}")))
-            }
-            Err(error) => Err(internal(error)),
-        }
+        let (file, _) = self.vault.open(project, path)?;
+        Ok((file, VaultFileKind::of(path)))
     }
 
     /// 新しい書類を作る。同じ中身がもうあれば（再送）、そのまま返す。
@@ -444,36 +556,8 @@ impl Service {
         }
         {
             let _writing = lock(&self.vault.writing);
-            // 先に、作らずに場所を確かめる（断るパスのフォルダを作らない）。
-            let file = self.vault.file(project, path, false)?;
-            match fs::read(&file) {
-                Ok(bytes) if bytes == request.text.as_bytes() => {}
-                Ok(_) => {
-                    return Err(api_error(
-                        ApiErrorKind::Conflict,
-                        format!("{path} はもうある。開いて保存する"),
-                    ));
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let file = self.vault.file(project, path, true)?;
-                    let tmp = tmp_path(&file);
-                    fs::write(&tmp, request.text.as_bytes()).map_err(internal)?;
-                    // `hard_link` は置き先があれば失敗するので、SMB で同時に作られたファイルを上書きしない。
-                    let placed = fs::hard_link(&tmp, &file);
-                    let _ = fs::remove_file(&tmp);
-                    match placed {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                            return Err(api_error(
-                                ApiErrorKind::Conflict,
-                                format!("{path} は作る途中に他で作られた。開いて確かめる"),
-                            ));
-                        }
-                        Err(error) => return Err(internal(error)),
-                    }
-                }
-                Err(error) => return Err(internal(error)),
-            }
+            self.vault
+                .create_doc(project, path, request.text.as_bytes())?;
         }
         if let Some(track) = &request.track {
             self.add_track_link(
@@ -486,8 +570,7 @@ impl Service {
         }
         self.vault.index.touch(project);
         let links = self.vault_links(project)?;
-        let file = self.vault.file(project, path, false)?;
-        self.read_vault_doc(&links, &file, path)
+        self.read_vault_doc(&links, project, path)
     }
 
     /// 版を確かめて書類を保存する。今の中身が同じなら（再送）、書かずに返す。
@@ -499,37 +582,18 @@ impl Service {
         let path = request.path.as_str();
         check_text(path, &request.text)?;
         let links = self.vault_links(project)?;
-        let file = self.vault.file(project, path, false)?;
         {
             let _writing = lock(&self.vault.writing);
-            let current = match fs::read(&file) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(not_found(format!(
-                        "書類 {path}（開いたあとに消されたか、移された）"
-                    )));
-                }
-                Err(error) => return Err(internal(error)),
-            };
-            if current != request.text.as_bytes() {
-                let version = doc_version(&current);
-                if version != request.version {
-                    return Err(api_error(
-                        ApiErrorKind::Conflict,
-                        format!(
-                            "{path} は開いたあとに他で書き換わった（今の版 {version}）。上書きしていない"
-                        ),
-                    ));
-                }
-                self.vault
-                    .keep_history(project, path, &current, self.clock.now())?;
-                let tmp = tmp_path(&file);
-                fs::write(&tmp, request.text.as_bytes()).map_err(internal)?;
-                fs::rename(&tmp, &file).map_err(internal)?;
-            }
+            self.vault.save_doc(
+                project,
+                path,
+                request.text.as_bytes(),
+                &request.version,
+                self.clock.now(),
+            )?;
         }
         self.vault.index.touch(project);
-        self.read_vault_doc(&links, &file, path)
+        self.read_vault_doc(&links, project, path)
     }
 
     /// 企画があることを確かめ、企画のフォルダを返す。
@@ -585,7 +649,7 @@ impl Service {
     ) -> Result<VaultDocLinks, ApiError> {
         let dir = self.vault_project_dir(project)?;
         // パスの決まり（外へ出ない、symlink を通らない）を、ほかのルートと同じに確かめる。
-        self.vault.file(project, path, false)?;
+        self.vault.file(project, path)?;
         self.vault
             .index
             .links(project, &dir, path)?
@@ -620,12 +684,6 @@ impl Service {
     }
 }
 
-/// 書き込む前の一時のファイル。`.` で始めて、一覧と SMB に出さない。
-fn tmp_path(file: &Path) -> PathBuf {
-    let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("doc");
-    file.with_file_name(format!(".{name}.vault-tmp"))
-}
-
 /// 書けるのは文章の種類で、上限までの大きさ。
 fn check_text(path: &str, text: &str) -> Result<(), ApiError> {
     if !VaultFileKind::of(path).is_text() {
@@ -642,6 +700,8 @@ fn check_text(path: &str, text: &str) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::FileTypeExt;
 
     fn files() -> (tempfile::TempDir, VaultFiles) {
         let dir = tempfile::tempdir().unwrap();
@@ -667,18 +727,16 @@ mod tests {
             "work/Company/x.md",
             "",
         ] {
-            assert!(files.file(&project, bad, true).is_err(), "{bad}");
+            assert!(files.file(&project, bad).is_err(), "{bad}");
         }
         for project in ["../x", "", ".x", "a/b"] {
             assert!(
-                files
-                    .file(&ProjectId(project.into()), "a.md", true)
-                    .is_err(),
+                files.file(&ProjectId(project.into()), "a.md").is_err(),
                 "{project}"
             );
         }
         assert!(!dir.path().join("x.md").exists());
-        let ok = files.file(&project, "notes/a.md", true).unwrap();
+        let ok = files.file(&project, "notes/a.md").unwrap();
         assert!(ok.starts_with(dir.path().join("docs").join("PD-DEV-0001")));
     }
 
@@ -694,9 +752,9 @@ mod tests {
         fs::write(outside.join("secret.md"), "s").unwrap();
         std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
         std::os::unix::fs::symlink(outside.join("secret.md"), root.join("file.md")).unwrap();
-        assert!(files.file(&project, "link/secret.md", false).is_err());
-        assert!(files.file(&project, "link/new.md", true).is_err());
-        assert!(files.file(&project, "file.md", false).is_err());
+        assert!(files.file(&project, "link/secret.md").is_err());
+        assert!(files.file(&project, "link/new.md").is_err());
+        assert!(files.file(&project, "file.md").is_err());
         assert!(!outside.join("new.md").exists());
         let mut found = Vec::new();
         walk(&root, "", 100, &files.exclude_names, &mut found);
@@ -705,7 +763,234 @@ mod tests {
         // 企画のフォルダそのものが symlink でも断る。
         let other = ProjectId("PD-DEV-0002".into());
         std::os::unix::fs::symlink(&outside, dir.path().join("docs").join("PD-DEV-0002")).unwrap();
-        assert!(files.file(&other, "secret.md", false).is_err());
+        assert!(files.file(&other, "secret.md").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_refuses_symlinks_even_when_swapped_in_after_the_check() {
+        let (dir, files) = files();
+        let project = ProjectId("PD-DEV-0001".into());
+        let root = dir.path().join("docs").join("PD-DEV-0001");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("notes/plan.md"), "inside").unwrap();
+        fs::write(root.join("top.md"), "inside").unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("plan.md"), "secret").unwrap();
+        fs::write(outside.join("top.md"), "secret").unwrap();
+
+        let read = |path: &str| {
+            let (mut file, _) = files.open(&project, path)?;
+            let mut text = String::new();
+            file.read_to_string(&mut text).unwrap();
+            Ok::<_, ApiError>(text)
+        };
+        assert_eq!(read("notes/plan.md").unwrap(), "inside");
+
+        // パスを確かめたあと、開く前に途中のフォルダを外への symlink へ差し替える。
+        files.file(&project, "notes/plan.md").unwrap();
+        fs::rename(root.join("notes"), root.join("notes-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("notes")).unwrap();
+        let error = open_beneath(&root, "notes/plan.md", "notes/plan.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        assert_eq!(
+            read("notes/plan.md").unwrap_err().kind,
+            ApiErrorKind::Forbidden
+        );
+
+        // 最後のファイルを差し替えても同じ。
+        files.file(&project, "top.md").unwrap();
+        fs::remove_file(root.join("top.md")).unwrap();
+        std::os::unix::fs::symlink(outside.join("top.md"), root.join("top.md")).unwrap();
+        let error = open_beneath(&root, "top.md", "top.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+
+        // 企画のフォルダそのものを差し替えても、置き場所から開くので外を読まない。
+        fs::rename(&root, dir.path().join("docs").join("moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        let error =
+            open_beneath(&dir.path().join("docs"), "PD-DEV-0001/plan.md", "plan.md").unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+
+        // フォルダやないものは、それぞれの理由で断る。
+        fs::remove_file(&root).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("file.md"), "x").unwrap();
+        for (path, kind) in [
+            ("sub", ApiErrorKind::Invalid),
+            ("file.md/x.md", ApiErrorKind::Invalid),
+            ("none.md", ApiErrorKind::NotFound),
+            ("none/x.md", ApiErrorKind::NotFound),
+        ] {
+            assert_eq!(
+                open_beneath(&root, path, path).unwrap_err().kind,
+                kind,
+                "{path}"
+            );
+            assert_eq!(read(path).unwrap_err().kind, kind, "{path}");
+        }
+        assert_eq!(read("file.md").unwrap(), "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_refuse_symlinks_swapped_in_after_the_check() {
+        let (dir, files) = files();
+        let project = ProjectId("PD-DEV-0001".into());
+        let docs = dir.path().join("docs");
+        let root = docs.join("PD-DEV-0001");
+        let now = Timestamp::from_unix_secs(1_000).unwrap();
+        files
+            .create_doc(&project, "notes/plan.md", b"inside")
+            .unwrap();
+        // 同じ中身の再送は、何もしない。
+        files
+            .create_doc(&project, "notes/plan.md", b"inside")
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("notes/plan.md")).unwrap(),
+            "inside"
+        );
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("plan.md"), "secret").unwrap();
+        let secret_version = doc_version(b"secret");
+
+        // パスを確かめたあと、書く前に途中のフォルダを外への symlink へ差し替える。
+        files.file(&project, "notes/plan.md").unwrap();
+        fs::rename(root.join("notes"), root.join("notes-old")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("notes")).unwrap();
+        let error = files
+            .save_checked(&project, "notes/plan.md", b"written", &secret_version, now)
+            .unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        let error = files
+            .save_checked(&project, "notes/plan.md", b"written", "0000", now)
+            .unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        assert!(!error.message.contains(&secret_version), "外の版を見せない");
+        let error = files
+            .create_checked(&project, "notes/new.md", b"written")
+            .unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        // 検査からでも断る。
+        assert_eq!(
+            files
+                .save_doc(&project, "notes/plan.md", b"written", &secret_version, now)
+                .unwrap_err()
+                .kind,
+            ApiErrorKind::Forbidden
+        );
+        assert_eq!(
+            fs::read_to_string(outside.join("plan.md")).unwrap(),
+            "secret"
+        );
+        assert!(!outside.join("new.md").exists());
+        assert!(!docs.join(".history").exists(), "外の中身を残さない");
+
+        // 戻すと保存でき、前の中身を残す。古い版では上書きしない。
+        fs::remove_file(root.join("notes")).unwrap();
+        fs::rename(root.join("notes-old"), root.join("notes")).unwrap();
+        files
+            .save_doc(
+                &project,
+                "notes/plan.md",
+                b"second",
+                &doc_version(b"inside"),
+                now,
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("notes/plan.md")).unwrap(),
+            "second"
+        );
+        let kept = docs
+            .join(".history/PD-DEV-0001/notes")
+            .join(format!("plan.md@1000-{}", doc_version(b"inside")));
+        assert_eq!(fs::read(kept).unwrap(), b"inside");
+        assert_eq!(
+            files
+                .save_doc(
+                    &project,
+                    "notes/plan.md",
+                    b"third",
+                    &doc_version(b"inside"),
+                    now
+                )
+                .unwrap_err()
+                .kind,
+            ApiErrorKind::Conflict
+        );
+        let left: Vec<_> = fs::read_dir(root.join("notes"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(left, ["plan.md"], "一時のファイルを残さない");
+
+        // 前の中身の置き場所の途中が symlink でも、外に書かず、書類も書き換えない。
+        fs::remove_dir_all(docs.join(".history/PD-DEV-0001")).unwrap();
+        std::os::unix::fs::symlink(&outside, docs.join(".history/PD-DEV-0001")).unwrap();
+        let error = files
+            .save_doc(
+                &project,
+                "notes/plan.md",
+                b"third",
+                &doc_version(b"second"),
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind, ApiErrorKind::Forbidden, "{}", error.message);
+        assert!(!outside.join("notes").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("notes/plan.md")).unwrap(),
+            "second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifos_and_sockets_at_the_target_do_not_hang() {
+        let (dir, files) = files();
+        let project = ProjectId("PD-DEV-0001".into());
+        let root = dir.path().join("docs").join("PD-DEV-0001");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(root.join("notes/pipe.md"))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("notes/sock.md")).unwrap();
+
+        // 止まったら試験が終わらないので、別のスレッドで動かして待つ時間を限る。
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let now = Timestamp::from_unix_secs(0).unwrap();
+            let kinds: Vec<_> = ["notes/pipe.md", "notes/sock.md"]
+                .into_iter()
+                .flat_map(|path| {
+                    [
+                        files.create_doc(&project, path, b"x").map_err(|e| e.kind),
+                        files
+                            .save_doc(&project, path, b"x", "0000", now)
+                            .map_err(|e| e.kind),
+                        files.open(&project, path).map(|_| ()).map_err(|e| e.kind),
+                    ]
+                })
+                .collect();
+            let _ = sent.send(kinds);
+        });
+        let kinds = received
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("FIFO やソケットを開いて止まらない");
+        assert_eq!(kinds, vec![Err(ApiErrorKind::Invalid); 6]);
+        assert!(
+            fs::symlink_metadata(root.join("notes/pipe.md"))
+                .unwrap()
+                .file_type()
+                .is_fifo()
+        );
     }
 
     #[test]
@@ -737,6 +1022,9 @@ mod tests {
         let (dir, _) = files();
         let file = dir.path().join("a.bin");
         fs::write(&file, b"abc").unwrap();
-        assert_eq!(file_version(&file).unwrap(), "ba7816bf8f01cfea");
+        assert_eq!(
+            file_version(File::open(&file).unwrap()).unwrap(),
+            "ba7816bf8f01cfea"
+        );
     }
 }

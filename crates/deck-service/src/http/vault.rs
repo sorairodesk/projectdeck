@@ -24,7 +24,7 @@ pub(super) fn dispatch(
         VaultRoute::GetVaultFile => {
             let VaultPathQuery { path } = query(uri)?;
             let (file, kind) = service.vault_file(&project, &path)?;
-            vault_file_response(&file, &path, kind, headers)
+            vault_file_response(file, &path, kind, headers)
         }
         VaultRoute::CreateVaultDoc => {
             let request: CreateVaultDocRequest = body(headers, payload)?;
@@ -47,7 +47,7 @@ pub(super) fn dispatch(
 /// Vault のファイルの中身。利用者や SMB が置いた何でもありのファイルを、認証のないサービスが同じ
 /// オリジンで配るので、ブラウザがページとして動かさないようにする。
 fn vault_file_response(
-    file: &Path,
+    file: File,
     path: &str,
     kind: VaultFileKind,
     headers: &HeaderMap,
@@ -63,7 +63,7 @@ fn vault_file_response(
         VaultFileKind::Markdown | VaultFileKind::Text => "text/plain; charset=utf-8",
         VaultFileKind::Other => "application/octet-stream",
     };
-    let mut response = file_response(file, content_type, headers)?;
+    let mut response = opened_file_response(file, content_type, headers)?;
     let out = response.headers_mut();
     // 中身は SMB などで変わるので、毎回確かめさせる。
     out.insert(
@@ -74,7 +74,9 @@ fn vault_file_response(
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    // PDF はブラウザの表示部品が sandbox の下で開けないので、スクリプトを止めるだけにする。
+    // PDF はブラウザの表示部品が sandbox の下で開けないので、スクリプトを止めるだけにする。SVG を含む
+    // ほかのものは、直に開かれても中の `<script>` やイベント属性が動かないよう、何も読み込ませず sandbox に
+    // 入れる（見た目のための inline の style だけ許す）。
     let policy = match kind {
         VaultFileKind::Pdf => "script-src 'none'; object-src 'none'",
         _ => "default-src 'none'; style-src 'unsafe-inline'; sandbox",
