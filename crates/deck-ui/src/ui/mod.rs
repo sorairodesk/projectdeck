@@ -351,7 +351,12 @@ impl<C: DeckClient> DeckApp<C> {
                 self.model
                     .answer(&mut self.client, &id, answer, &mut self.env.new_key);
             }
-            Action::OpenUrl(url) => ctx.open_url(egui::OpenUrl::new_tab(url)),
+            Action::OpenUrl(url) => {
+                // サービスが返した URL をそのまま開かない。GitHub の https だけ開く。
+                if url.starts_with("https://github.com/") {
+                    ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
         }
         ctx.request_repaint();
     }

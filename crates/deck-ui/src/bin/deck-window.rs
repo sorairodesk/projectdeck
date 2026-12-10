@@ -1,7 +1,7 @@
 //! ローカルの画面に常に出す native の窓。Web の閲覧窓口と同じ画面（[`DeckApp`]）を、
 //! サービスの API を呼ぶだけで動かす。書き込む先も範囲も Web 版と同じで、この窓は何も持たない。
 //!
-//! 使い方: `deck-window [サービスの根の URL]`（省くと `DECK_URL`、それもなければ `http://127.0.0.1:18765`）
+//! 使い方: `deck-window [サービスの根の URL]`（省くと `PROJECT_DECK_URL`、それもなければ `http://127.0.0.1:18765`）
 
 use std::process::Command;
 use std::sync::Arc;
@@ -107,7 +107,7 @@ fn window_icon() -> Arc<egui::viewport::IconData> {
 fn main() -> eframe::Result {
     let base = std::env::args()
         .nth(1)
-        .or_else(|| std::env::var("DECK_URL").ok())
+        .or_else(|| std::env::var("PROJECT_DECK_URL").ok())
         .unwrap_or_else(|| "http://127.0.0.1:18765".to_owned());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
