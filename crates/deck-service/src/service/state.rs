@@ -1,0 +1,194 @@
+//! 状態の読み取り：スナップショット、全体の流れ、作業の詳細、出来事の購読。
+
+use std::sync::Arc;
+
+use deck_api::*;
+use deck_store::EventsSince;
+
+use super::{
+    HeldDetail, MAX_REPLAY, REPLAY_PAGE, Service, Subscription, api_error, lock, merge_queue,
+    page_limit, session_of, tracks, upstream,
+};
+use crate::{attention, view};
+
+/// 持っている作業の詳細がこの秒数より古ければ、返したうえで裏で取り直す。[`STALE_AFTER_SECS`] 以上
+/// 古ければ返さない。
+const DETAIL_FRESH_SECS: i64 = 60;
+
+impl Service {
+    pub fn snapshot(&self) -> Result<StateSnapshot, ApiError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        self.refresh_locked(&mut inner, now)?;
+        let mut state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        state.sessions.retain(|s| !hidden.contains(&s.id));
+        state.bindings.retain(|b| !hidden.contains(&b.session));
+        state
+            .open_attention
+            .retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
+        state
+            .agent_settings
+            .retain(|s| session_of(&s.target).is_none_or(|id| !hidden.contains(id)));
+        state
+            .open_attention
+            .iter_mut()
+            .for_each(attention::decorate);
+        // 看板のバッジは処理が続いている件だけから作る。
+        let (active, finished) = self.visible_queue(std::mem::take(&mut state.merge_queue));
+        state.merge_queue = active;
+        let queueable =
+            |project: &ProjectId, pr: &GitHubItem| self.queue_config(project, pr).is_ok();
+        let tracks = tracks::track_cards(&state, now, &queueable, &|id| {
+            self.cloud_thread(id).is_some()
+        });
+        let mut merge_queue = std::mem::take(&mut state.merge_queue);
+        merge_queue.extend(finished);
+        let pr_reviews = merge_queue::visible_reviews(std::mem::take(&mut state.pr_reviews));
+        Ok(StateSnapshot {
+            rev: state.rev,
+            generated_at: now,
+            projects: state.projects,
+            works: state.works,
+            sessions: state.sessions,
+            bindings: state.bindings,
+            attention: state.open_attention,
+            sources: inner.sources.to_vec(),
+            agent_settings: state.agent_settings,
+            tracks,
+            dot_approvals: state.dot_approvals,
+            idea_issue_settings: state.idea_issue_settings,
+            merge_queue,
+            pr_reviews,
+        })
+    }
+
+    /// `freshness` を判定し直したうえで、版番号が `known` のどれかのままかを確かめる。304 を返すときに、
+    /// 保存の全体を読み、出さないセッションを調べる手間を省く。版番号を返せば変わっていない。
+    pub fn unchanged_rev(&self, known: &[Rev]) -> Result<Option<Rev>, ApiError> {
+        if known.is_empty() {
+            return Ok(None);
+        }
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        self.refresh_locked(&mut inner, now)?;
+        let rev = self.rev();
+        Ok(known.contains(&rev).then_some(rev))
+    }
+
+    pub fn timeline(&self, mut query: TimelineQuery) -> Result<TimelinePage, ApiError> {
+        query.limit = page_limit(query.limit)?;
+        let inner = lock(&self.inner);
+        let mut page = inner.store.timeline(&query)?;
+        let hidden = self.hidden_ids(&inner.store.state()?);
+        page.entries
+            .retain(|e| e.session.as_ref().is_none_or(|id| !hidden.contains(id)));
+        Ok(page)
+    }
+
+    /// 作業の詳細。同じ作業の取得済みの値が [`STALE_AFTER_SECS`] 秒より新しく、保存している作業が
+    /// 変わっていなければ、それをすぐ返す。取得した時刻は `fetched_at` に入ったままになる。
+    pub fn work_detail(
+        self: &Arc<Self>,
+        work: &WorkRef,
+        detail: Detail,
+    ) -> Result<WorkDetail, ApiError> {
+        let stored = lock(&self.inner)
+            .store
+            .state()?
+            .works
+            .into_iter()
+            .find(|w| &w.work == work)
+            .ok_or_else(|| api_error(ApiErrorKind::NotFound, "作業が見つからない"))?;
+        let now = self.clock.now();
+        let held = lock(&self.details)
+            .get(work)
+            .filter(|held| held.stored == stored && held.at.secs_until(now) < STALE_AFTER_SECS)
+            .map(|held| (held.at.secs_until(now), held.detail.clone()));
+        let mut fetched = match held {
+            Some((age, held)) => {
+                if age >= DETAIL_FRESH_SECS {
+                    self.refresh_detail_later(work.clone(), stored);
+                }
+                held
+            }
+            None => self.fetch_detail(work, stored)?,
+        };
+        view::work_detail(&mut fetched, detail);
+        Ok(fetched)
+    }
+
+    /// 取得して持つ。失敗したら持っている値を捨てるので、次の要求が取り直して失敗を返す。
+    fn fetch_detail(&self, work: &WorkRef, stored: WorkSummary) -> Result<WorkDetail, ApiError> {
+        let at = self.clock.now();
+        // 取得には時間がかかるので、ロックを持たずに呼ぶ。
+        let fetched = self.work_source.fetch_work_detail(work);
+        let mut details = lock(&self.details);
+        details.retain(|_, held| held.at.secs_until(at) < STALE_AFTER_SECS);
+        match fetched {
+            Ok(detail) => {
+                let held = HeldDetail {
+                    at,
+                    stored,
+                    detail: detail.clone(),
+                };
+                details.insert(work.clone(), held);
+                Ok(detail)
+            }
+            Err(error) => {
+                details.remove(work);
+                Err(upstream(error))
+            }
+        }
+    }
+
+    fn refresh_detail_later(self: &Arc<Self>, work: WorkRef, stored: WorkSummary) {
+        if !lock(&self.refreshing_details).insert(work.clone()) {
+            return;
+        }
+        let service = self.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = service.fetch_detail(&work, stored) {
+                eprintln!("deck-service: 作業の詳細を取り直せない: {}", error.message);
+            }
+            lock(&service.refreshing_details).remove(&work);
+        });
+    }
+
+    /// `since` より後の出来事と、以後の出来事を受け取る。`since` がなければ以後の分だけ。
+    pub fn subscribe(&self, since: Option<Rev>) -> Result<Subscription, ApiError> {
+        let inner = lock(&self.inner);
+        // 記録は inner を持って行うので、ここで購読すると backlog と重ならない。
+        let live = self.live.subscribe();
+        let mut backlog = Vec::new();
+        let Some(since) = since else {
+            return Ok(Subscription { backlog, live });
+        };
+        let gap = |reason: String| EventEnvelope {
+            rev: self.rev(),
+            at: self.clock.now(),
+            event: DeckEvent::Gap(Gap { since, reason }),
+        };
+        let mut cursor = since;
+        loop {
+            match inner.store.events_since(cursor, REPLAY_PAGE)? {
+                EventsSince::Gap { .. } => {
+                    backlog = vec![gap(format!("rev {since} の続きは送れない"))];
+                    break;
+                }
+                EventsSince::Events(events) => {
+                    let Some(last) = events.last() else { break };
+                    cursor = last.rev;
+                    backlog.extend(events);
+                    if backlog.len() > MAX_REPLAY {
+                        backlog = vec![gap(format!("rev {since} からの出来事が多すぎる"))];
+                        break;
+                    }
+                }
+            }
+        }
+        let hidden = self.hidden_ids(&inner.store.state()?);
+        backlog.retain(|envelope| !self.hidden_event(&envelope.event, &hidden));
+        Ok(Subscription { backlog, live })
+    }
+}

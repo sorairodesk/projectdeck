@@ -1,0 +1,377 @@
+//! Project Deck のサービス。本物の保存（SQLite）、取得元（GitHub、Claude Code）、Claude Code の実行を
+//! 組み立てて起動する。
+//!
+//! 使い方: `deck-service <設定.json>`（設定の欄は `deck_service::FileConfig`）
+
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use deck_agent::{
+    ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, ProcessCliLauncher, ProcessPool,
+};
+use deck_api::HostId;
+use deck_service::{
+    CloudAccess, CommandLauncher, Deps, Devices, DuetGateway, FileConfig, HostMonitor, MergeQueue,
+    OrcaService, Service, Shell, SlackAccess, SystemClock, SystemDeployer, Workspaces,
+    cloud_router, mcp_router, router_with_orca, spawn_background,
+};
+use deck_sources::{
+    ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
+    GitHubSource, OrcaCli, ProjectConfig, SlackReader, SlackWeb, SystemRunner, TranscriptReader,
+};
+use deck_store::{BoardRef, IconStore, IdeaStore, SqliteStore, StoreLocation};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinSet;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let [path] = args.as_slice() else {
+        return Err("使い方: deck-service <設定.json>".into());
+    };
+    let config = FileConfig::load(Path::new(path))?;
+    let settings = config.service();
+    let store = SqliteStore::open(StoreLocation {
+        database: settings.data_dir.join("deck.sqlite3"),
+        backup_dir: settings.data_dir.join("backups"),
+    })?;
+    let host = HostId(config.host_id.clone());
+    let workspaces = Workspaces {
+        worktree_root: config.worktree_root.clone(),
+        repos: config.repos.clone(),
+        chat_root: settings.data_dir.join("chat"),
+        shell: Shell::Local,
+    };
+    let cleaner = config.cleanup_merged_worktrees.then(|| workspaces.clone());
+    let devices = Devices::load(
+        config.device_settings(Path::new("ssh")),
+        settings.data_dir.join("devices.json"),
+    )?;
+    let (service_host, service_mounts) = config.service_mounts();
+    // ホストごとの空きは、作業フォルダを置くディスクを読む。
+    let device_roots = config
+        .devices
+        .iter()
+        .filter_map(|device| Some((HostId(device.id.clone()), device.worktree_root.clone()?)))
+        .collect();
+    let devices = devices
+        .serving(service_host, service_mounts)
+        .tunneling(PathBuf::from("ssh"))
+        .measuring(Path::new("ssh"), config.worktree_root.clone(), device_roots)
+        .limiting(config.work_limits())
+        .keeping_explicit(config.explicit_devices());
+    // 会話の記録は `$HOME/.claude/projects/` の下だけを読む。
+    let home = std::env::var_os("HOME").ok_or("HOME がない")?;
+    // 設定で除いた作業フォルダのセッションは出さない（`exclude_dirs`、`exclude_names`）。
+    // 下書きを作る使い捨ての `claude` は、一覧に出さない。
+    let draft_dir = settings.data_dir.join("drafts");
+    // マージキューに入れる前に PR を読む使い捨ての `claude` も同じ。
+    let review_dir = settings.data_dir.join("reviews");
+    // 前の版でキューに入れるかを判断していた使い捨ての `claude` の記録も同じ（で決まりに置き換えた）。
+    let judge_dir = settings.data_dir.join("judges");
+    // Claude Duet の窓口の会話も、外のセッションの一覧に出さない。
+    let duet = config.duet_gateway();
+    let exclusions = config.exclusions(Path::new(&home)).with_dirs(
+        [draft_dir.clone(), review_dir.clone(), judge_dir]
+            .into_iter()
+            .chain(duet.iter().map(|d| d.dir.clone())),
+    );
+    let transcripts = Arc::new(TranscriptReader::for_home(&home).with_exclusions(exclusions));
+    let projects: Vec<_> = config
+        .projects
+        .iter()
+        .cloned()
+        .map(ProjectConfig::from)
+        .collect();
+
+    // 先に全部の場所を確保する。1つでも取れなければ、何も始めずに失敗する。
+    let mut listeners = Vec::new();
+    for bind in &settings.binds {
+        let listener = TcpListener::bind(bind)
+            .await
+            .map_err(|error| format!("{bind}: {error}"))?;
+        listeners.push((*bind, listener));
+    }
+
+    // クラウドのエージェントの MCP。トンネルの先にするので、画面の API とは別の待ち受けにする。
+    let cloud = match &config.cloud_mcp {
+        Some(cloud) => Some(
+            TcpListener::bind(cloud.bind)
+                .await
+                .map_err(|error| format!("cloud_mcp {}: {error}", cloud.bind))?,
+        ),
+        None => None,
+    };
+
+    // 統括 dot が Deck を読む MCP は、このPCの中だけで待ち受ける。
+    let mcp = TcpListener::bind("127.0.0.1:0").await?;
+    let mcp_base = format!("http://{}", mcp.local_addr()?);
+    let mcp_url = format!("{mcp_base}/mcp");
+    let dots = config.dot_settings(Path::new(&home), Some(mcp_url));
+
+    let boards = projects
+        .iter()
+        .filter_map(|project| {
+            let board = project.board.as_ref()?;
+            Some((
+                project.id.clone(),
+                BoardRef::new(&board.owner, board.number),
+            ))
+        })
+        .collect();
+    let board_io = Arc::new(GitHubBoards::new(projects.clone()));
+    let service = Arc::new(Service::new(Deps {
+        store: Box::new(store),
+        runtime: Box::new(ProcessPool::new(
+            ClaudeRuntime::new(ProcessCliLauncher::default(), host.clone()),
+            config.pool_limits(),
+            host.clone(),
+        )),
+        work_source: Arc::new(GitHubSource::new(projects.clone())),
+        agent_source: Arc::new(ClaudeSessions::new(
+            host.clone(),
+            ClaudeAgentsSource::new(host),
+            transcripts.clone(),
+        )),
+        transcripts,
+        clock: Arc::new(SystemClock),
+        workspaces: Arc::new(move |role, target, hint| workspaces.resolve(role, target, hint)),
+        models: config.default_models(),
+        host_names: config.host_names.clone(),
+        ideas: IdeaStore::new(settings.data_dir.join("ideas")),
+        issues: GitHubIssueWriter::new(projects),
+        drafter: Arc::new(ClaudeIdeaDrafter::new(
+            ProcessCliLauncher::default(),
+            draft_dir,
+            config.default_models().chat,
+        )),
+        reports_dir: settings.data_dir.join("reports"),
+        reports_limit_bytes: config.reports_limit_bytes(),
+        media_runner: Arc::new(SystemRunner {
+            timeout: Duration::from_secs(60),
+        }),
+        dots,
+        icons: IconStore::new(settings.data_dir.join("icons")),
+        boards,
+        board_writer: board_io.clone(),
+        board_reader: board_io,
+        github_projects_write: config.github_projects_write,
+        vault_exclude_names: config.exclude_names.clone(),
+        devices,
+    })?);
+    if cloud.is_some() {
+        let mut access = CloudAccess::load(&settings.data_dir)?;
+        // 掲示板。書き込みは手元の gh で行い、見直しは設定の命令で起こす。
+        if let Some(board) = config.cloud_mcp.as_ref().and_then(|c| c.board.as_ref()) {
+            let board = board.check()?;
+            let command = board
+                .review
+                .as_ref()
+                .map(|review| review.command.clone())
+                .unwrap_or_default();
+            access = access.with_board(
+                board,
+                Box::new(SystemRunner {
+                    timeout: Duration::from_secs(60),
+                }),
+                Box::new(CommandLauncher::new(command)),
+            );
+        }
+        service.enable_cloud(access)?;
+    }
+    service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    for note in config.queue_notes() {
+        eprintln!("deck-service: {note}");
+    }
+    let queue_repos = config.queue_repos();
+    if !queue_repos.is_empty() {
+        // auto_enqueue の前の独立レビュー。統括 bot と同じモデルの使い捨てのプロセスとして動かす。
+        // キューに入れるかの判断は、AI でなく決まりで行う。
+        let reviewer = ClaudePrReviewer::new(
+            ProcessCliLauncher::default(),
+            review_dir,
+            config.default_models().coordinator,
+        );
+        service.enable_merge_queue(MergeQueue::new(
+            queue_repos,
+            Arc::new(GitHubMergeQueue::default()),
+            Arc::new(SystemDeployer),
+            Arc::new(reviewer),
+        ))?;
+    }
+    // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。
+    if let Some(slack) = &config.slack {
+        let web = SlackWeb::new(
+            Arc::new(SystemRunner {
+                timeout: Duration::from_secs(30),
+            }),
+            slack.token_file.clone(),
+        );
+        let reader = SlackReader::new(Arc::new(web), slack.channels());
+        service.enable_slack(SlackAccess::new(
+            reader,
+            settings.data_dir.join("slack-seen.json"),
+            slack.check_every(),
+        ))?;
+    }
+    let mut background = spawn_background(service.clone(), config.intervals());
+    background.push(spawn_board_tick(service.clone()));
+    if let Some(workspaces) = cleaner {
+        background.push(spawn_cleanup(service.clone(), workspaces));
+    }
+    if let Some(settings) = config.ntfy() {
+        let ntfy = Arc::new(deck_service::Ntfy::new(settings));
+        background.push(deck_service::spawn_push(service.clone(), ntfy));
+    }
+
+    if config.slack.is_some() {
+        background.push(spawn_slack_tick(service.clone()));
+    }
+
+    let orca = match &config.orca {
+        Some(settings) => {
+            let home = std::env::var_os("HOME")
+                .ok_or("Orca の窓には、除外する場所を決めるための HOME が要る")?;
+            let runner = SystemRunner {
+                timeout: Duration::from_secs(20),
+            };
+            let cli = OrcaCli::new(
+                settings.program(),
+                Arc::new(runner),
+                settings.policy(Path::new(&home), &config.exclude_names),
+            );
+            let orca = Arc::new(OrcaService::new(cli, Arc::new(SystemClock)));
+            orca.prefetch();
+            Some(orca)
+        }
+        None => None,
+    };
+    let app = router_with_orca(service.clone(), config.web_dir.clone(), orca);
+    let mut servers = JoinSet::new();
+    let mcp_app = mcp_router(service.clone());
+    servers.spawn(async move { axum::serve(mcp, mcp_app).await });
+    if let Some(cloud) = cloud {
+        println!(
+            "deck-service: クラウドの MCP: http://{}{}",
+            cloud.local_addr()?,
+            deck_service::CLOUD_MCP_PATH
+        );
+        let cloud_app = cloud_router(service.clone());
+        servers.spawn(async move { axum::serve(cloud, cloud_app).await });
+    }
+    // Claude Duet の窓口は、MCP の待ち受けを始めてから起こす。
+    let gateway = match duet {
+        Some(duet) => Some(DuetGateway::start(duet, &mcp_base)?),
+        None => None,
+    };
+    for (bind, listener) in listeners {
+        println!("deck-service: http://{bind}/");
+        let app = app.clone();
+        servers.spawn(async move { axum::serve(listener, app).await });
+    }
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let result = tokio::select! {
+        _ = terminate.recv() => Ok(()),
+        _ = interrupt.recv() => Ok(()),
+        Some(finished) = servers.join_next() => Err(format!("待ち受けが止まった: {finished:?}")),
+    };
+    println!("deck-service: 止める");
+    if let Some(gateway) = gateway {
+        tokio::task::spawn_blocking(move || gateway.stop()).await?;
+    }
+    for task in background {
+        task.abort();
+    }
+    // 子プロセスを終わらせて、終わりを記録してから抜ける。
+    tokio::task::spawn_blocking(move || service.shutdown()).await?;
+    Ok(result?)
+}
+
+/// 掲示板の見回りの間隔。
+const BOARD_TICK: Duration = Duration::from_secs(60);
+
+/// 掲示板の見回り：見直しの Claude を起こし、確認済みの増加を知らせる。掲示板がなければ何もしない。
+fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(BOARD_TICK);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || service.cloud_board_tick()).await
+            {
+                eprintln!("deck-service: 掲示板の見回りが止まった: {error}");
+            }
+        }
+    })
+}
+
+/// Slack の新しい発言を見るかを判断する間隔。実際に見るのは設定の `check_minutes` ごと。
+const SLACK_TICK: Duration = Duration::from_secs(60);
+
+/// 決めた Slack のチャンネルに新しい発言があれば、統括 bot に知らせる。
+fn spawn_slack_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(SLACK_TICK);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || service.slack_tick()).await {
+                eprintln!("deck-service: Slack の見回りが止まった: {error}");
+            }
+        }
+    })
+}
+
+/// PR がマージされたか閉じられた作業の worktree を片付ける間隔。
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(600);
+
+/// 設定の `cleanup_merged_worktrees` で頼まれたときだけ、PR が終わった worktree を定期的に片付ける。
+/// 片付けたものはログ（journal）に1件1行で残す。
+fn spawn_cleanup(service: Arc<Service>, workspaces: Workspaces) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CLEANUP_INTERVAL);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            let workspaces = workspaces.clone();
+            let swept = tokio::task::spawn_blocking(move || {
+                let state = service.snapshot().map_err(|error| error.message)?;
+                // セッションの様子は、片付ける worktree ごとに読み直す。
+                let sessions = || {
+                    service
+                        .snapshot()
+                        .map(|state| state.sessions)
+                        .map_err(|error| error.message)
+                };
+                Ok::<_, String>(workspaces.clean_merged(&state.works, sessions))
+            })
+            .await;
+            match swept {
+                Ok(Ok(sweep)) => {
+                    for path in sweep.removed {
+                        println!(
+                            "deck-service: PR が終わった worktree を外した: {}",
+                            path.display()
+                        );
+                    }
+                    for path in sweep.cleared {
+                        println!(
+                            "deck-service: PR が終わった worktree の target/ を消した（変更が残るので worktree は残す）: {}",
+                            path.display()
+                        );
+                    }
+                }
+                Ok(Err(error)) => {
+                    eprintln!("deck-service: worktree の片付けで状態を読めない: {error}")
+                }
+                Err(error) => eprintln!("deck-service: worktree の片付けが止まった: {error}"),
+            }
+        }
+    })
+}

@@ -1,0 +1,334 @@
+//! 独立レビュー（AI）の前に置く、決まった検査。
+//!
+//! - 書きかけの印（題か本文の `WIP`・`作業中`・`[draft]` など）と、差分の足した行の秘密の形の文字列は、
+//!   AI を呼ばずに差し戻す。理由はそのまま作業セッションへ届く（今の差し戻しと同じ扱い）。
+//! - 差分の変えた行（足した行と消した行）と題・本文が、前に通した head と同じなら、読み直さずに前の
+//!   判断を引き継ぐ。develop を取り込んだだけの head はこれに当たる。取り込みで手で衝突を直していれば、
+//!   変えた行が変わるので読み直す。
+//!
+//! テストの削除や CI の検査を弱める変更は、正しい変更のこともあるので、ここでは落とさず AI に任せる。
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// 題がこれで始まるか、これを含むと書きかけ（英字は小文字にして比べる）。
+const TITLE_STARTS: [&str; 3] = ["wip", "作業中", "書きかけ"];
+const TITLE_CONTAINS: [&str; 7] = [
+    "[wip]",
+    "(wip)",
+    "【wip】",
+    "[draft]",
+    "【作業中】",
+    "[作業中]",
+    "【書きかけ】",
+];
+/// 本文の行（前後の空白を除き、英字は小文字にして比べる）がこれで始まると書きかけ。本文の途中の
+/// 「作業中」は列の名前などにも使うので、行頭の印だけを見る。
+const BODY_LINE_STARTS: [&str; 9] = [
+    "[wip]",
+    "【wip】",
+    "wip:",
+    "[draft]",
+    "【作業中】",
+    "[作業中]",
+    "作業中:",
+    "作業中：",
+    "【書きかけ】",
+];
+/// 本文の行がこれだけなら書きかけ。
+const BODY_LINES: [&str; 4] = ["wip", "作業中", "作業中です", "書きかけ"];
+
+/// 秘密の形。`prefix` のあとに `chars` の文字が `min` 個以上続き、前が英数字でないもの。
+struct Secret {
+    name: &'static str,
+    prefix: &'static str,
+    min: usize,
+    chars: fn(char) -> bool,
+}
+
+fn alnum(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn alnum_underscore(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn token_chars(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn upper_digit(c: char) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit()
+}
+
+/// 足した行で探す秘密の形の表。新しい形はここに足す。
+const SECRETS: [Secret; 9] = [
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "ghp_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "gho_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "ghu_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "ghs_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "github_pat_",
+        min: 22,
+        chars: alnum_underscore,
+    },
+    Secret {
+        name: "Anthropic の API キー",
+        prefix: "sk-ant-",
+        min: 20,
+        chars: token_chars,
+    },
+    Secret {
+        name: "AWS のアクセスキー",
+        prefix: "AKIA",
+        min: 16,
+        chars: upper_digit,
+    },
+    Secret {
+        name: "Slack のトークン",
+        prefix: "xoxb-",
+        min: 10,
+        chars: token_chars,
+    },
+    Secret {
+        name: "Slack のトークン",
+        prefix: "xoxp-",
+        min: 10,
+        chars: token_chars,
+    },
+];
+
+/// 秘密鍵の頭（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）。この検査で自分を落とさないよう、分けて持つ。
+const KEY_DASHES: &str = "-----";
+const KEY_BEGIN: &str = "BEGIN";
+const KEY_END: &str = "PRIVATE KEY";
+
+/// 題か本文の書きかけの印。
+pub(crate) fn wip_mark(title: &str, body: &str) -> Option<String> {
+    let title = title.trim().to_lowercase();
+    let starts = TITLE_STARTS.iter().find(|mark| {
+        title
+            .strip_prefix(**mark)
+            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    });
+    if let Some(mark) = starts.or_else(|| TITLE_CONTAINS.iter().find(|m| title.contains(**m))) {
+        return Some(format!("題に書きかけの印「{mark}」がある"));
+    }
+    for line in body.lines() {
+        let line = line.trim().to_lowercase();
+        if let Some(mark) = BODY_LINE_STARTS
+            .iter()
+            .find(|m| line.starts_with(**m))
+            .or_else(|| BODY_LINES.iter().find(|m| line == **m))
+        {
+            return Some(format!("本文に書きかけの印「{mark}」がある"));
+        }
+    }
+    None
+}
+
+/// 差分の1行。
+enum Line<'a> {
+    File(&'a str),
+    Added(&'a str),
+    Removed(&'a str),
+    Other,
+}
+
+/// unified diff を行に分ける。ファイルの頭（`diff --git` から最初の `@@` まで）は飛ばす。
+fn lines(diff: &str) -> impl Iterator<Item = Line<'_>> {
+    let mut header = false;
+    diff.lines().map(move |line| {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            header = true;
+            return Line::File(rest);
+        }
+        if line.starts_with("@@") {
+            header = false;
+            return Line::Other;
+        }
+        if header {
+            return Line::Other;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            Line::Added(added)
+        } else if let Some(removed) = line.strip_prefix('-') {
+            Line::Removed(removed)
+        } else {
+            Line::Other
+        }
+    })
+}
+
+fn secret_in(line: &str) -> Option<&'static str> {
+    if let Some(at) = line.find(&format!("{KEY_DASHES}{KEY_BEGIN}"))
+        && line[at..].contains(&format!("{KEY_END}{KEY_DASHES}"))
+    {
+        return Some("秘密鍵");
+    }
+    for secret in &SECRETS {
+        for (at, _) in line.match_indices(secret.prefix) {
+            let before = line[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let run = line[at + secret.prefix.len()..]
+                .chars()
+                .take_while(|c| (secret.chars)(*c))
+                .count();
+            if run >= secret.min {
+                return Some(secret.name);
+            }
+        }
+    }
+    None
+}
+
+/// 差分の足した行の秘密の形。見つけたファイルと種類を返す（値は返さない）。
+pub(crate) fn secret(diff: &str) -> Option<String> {
+    let mut file = "";
+    for line in lines(diff) {
+        match line {
+            Line::File(name) => file = name.split(" b/").last().unwrap_or(name),
+            Line::Added(text) => {
+                if let Some(kind) = secret_in(text) {
+                    return Some(format!("{file} の足した行に {kind} の形の文字列がある"));
+                }
+            }
+            Line::Removed(_) | Line::Other => {}
+        }
+    }
+    None
+}
+
+/// AI を呼ばずに差し戻す理由。なければ `None`。
+pub(crate) fn decline_reason(title: &str, body: &str, diff: &str) -> Option<String> {
+    if let Some(mark) = wip_mark(title, body) {
+        return Some(format!(
+            "{mark}ので、書きかけとして差し戻した（AI のレビューは呼んでいない）。仕上がったら印を外して push してください"
+        ));
+    }
+    if let Some(found) = secret(diff) {
+        return Some(format!(
+            "{found}ので差し戻した（AI のレビューは呼んでいない）。秘密を消し、履歴から外してから push し、\
+             漏れた値は無効にしてください。テスト用の偽の値なら、実行時に組み立てる形にしてください"
+        ));
+    }
+    None
+}
+
+/// 題・本文と、差分の変えた行（ファイルごとの足した行と消した行。前後の文脈と位置は見ない）の指紋。
+/// 同じなら、同じ変更を同じ説明で出している。
+pub(crate) fn change_print(title: &str, body: &str, diff: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    title.trim().hash(&mut hasher);
+    body.trim().hash(&mut hasher);
+    for line in lines(diff) {
+        match line {
+            Line::File(name) => ('f', name).hash(&mut hasher),
+            Line::Added(text) => ('+', text).hash(&mut hasher),
+            Line::Removed(text) => ('-', text).hash(&mut hasher),
+            Line::Other => {}
+        }
+    }
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_wip_marks_only_where_they_are_marks() {
+        assert!(wip_mark("WIP: ログイン", "").is_some());
+        assert!(wip_mark("ログインを直す [WIP]", "").is_some());
+        assert!(wip_mark("作業中：ログイン", "").is_some());
+        assert!(wip_mark("ログイン", "説明\n\n[draft] まだ途中").is_some());
+        assert!(wip_mark("ログイン", "作業中").is_some());
+        // 語の一部や、本文の途中の「作業中」（列の名前）は印でない。
+        assert!(wip_mark("wipe the cache", "").is_none());
+        assert!(wip_mark("ログイン", "Track を作業中の列に移す").is_none());
+        assert!(wip_mark("ログイン", "- 作業中（in_progress）に動かす").is_none());
+    }
+
+    #[test]
+    fn finds_secret_shapes_in_added_lines_only() {
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let diff = |sign: char, text: &str| {
+            format!(
+                "diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\n@@ -1 +1 @@\n{sign}let t = \"{text}\";\n"
+            )
+        };
+        let found = secret(&diff('+', &token)).unwrap();
+        assert!(
+            found.contains("x.rs") && found.contains("GitHub"),
+            "{found}"
+        );
+        assert!(!found.contains(&token), "値は返さない");
+        assert_eq!(secret(&diff('-', &token)), None, "消した行は見ない");
+        assert_eq!(secret(&diff('+', "ghp_short")), None, "短いものは違う");
+        assert_eq!(
+            secret(&diff('+', &format!("x{token}"))),
+            None,
+            "語の途中は違う"
+        );
+        let key = format!("{KEY_DASHES}{KEY_BEGIN} RSA {KEY_END}{KEY_DASHES}");
+        assert!(secret(&diff('+', &key)).unwrap().contains("秘密鍵"));
+        let aws = format!("AKIA{}", "ABCD2345EFGH6789");
+        assert!(secret(&diff('+', &aws)).unwrap().contains("AWS"));
+        let anthropic = format!("sk-ant-{}", "x".repeat(30));
+        assert!(
+            secret(&diff('+', &anthropic))
+                .unwrap()
+                .contains("Anthropic")
+        );
+        assert!(decline_reason("題", "本文", &diff('+', &token)).is_some());
+        assert!(decline_reason("題", "本文", &diff('+', "ok")).is_none());
+    }
+
+    #[test]
+    fn a_develop_merge_keeps_the_same_change_print() {
+        let before = "diff --git a/a.rs b/a.rs\nindex 1..2 100644\n--- a/a.rs\n+++ b/a.rs\n\
+                      @@ -10,3 +10,3 @@ fn a() {\n ctx\n-old\n+new\n ctx\n";
+        // develop を取り込むと、位置と前後の文脈が変わっても、変えた行は同じ。
+        let after = "diff --git a/a.rs b/a.rs\nindex 3..4 100644\n--- a/a.rs\n+++ b/a.rs\n\
+                     @@ -20,3 +20,3 @@ fn a() {\n other ctx\n-old\n+new\n ctx\n";
+        assert_eq!(
+            change_print("題", "本文", before),
+            change_print("題", "本文", after)
+        );
+        // 衝突を手で直して変えた行が変われば、違う。
+        let fixed = after.replace("+new", "+newer");
+        assert_ne!(
+            change_print("題", "本文", before),
+            change_print("題", "本文", &fixed)
+        );
+        // 本文が変わっても読み直す。
+        assert_ne!(
+            change_print("題", "本文", before),
+            change_print("題", "本文2", before)
+        );
+    }
+}

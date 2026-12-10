@@ -1,0 +1,1247 @@
+//! クラウドのエージェント（Claude Code のクラウドセッション、Claude Duet のスレッドなど）に、Deck の
+//! MCP を Track ごとの範囲で使わせる。HTTP の層は `crate::cloud`。
+//!
+//! # 範囲
+//!
+//! トークンは1つで、開けるのは「クラウドで動かす」の印を付けた Track だけ。印は
+//! `<data_dir>/cloud.json` に置き、Track が Done になるか、しまうか、印を外すと、すぐに読めなくなる。
+//! 同時に印を付けた Track どうしは見え合う（2026-12-07 の利用者の決定）。
+//!
+//! Track ごとに読めるもの（[`CloudReads`]）：
+//!
+//! - `work`：Track につないだ Issue の本文と、PR の本文・変更ファイル（既定で ON）
+//! - `track_docs`：Track につないだ書類（既定で ON）
+//! - `project_docs`：企画の書類の置き場所の全部（既定で OFF）
+//!
+//! 書けるもの：進み具合の報告（Track のスレッドに積む）、利用者への質問（判断待ちを開く）、読める
+//! 範囲の書類の作成と保存。書類は、開いたときの版と今の版が違えば上書きしない。前の中身は
+//! `<data_dir>/docs/.history/` に残す。Track・マージキュー・承認は動かせない。
+//!
+//! # 書類の置き場所
+//!
+//! 企画の書類は `<data_dir>/docs/<企画の ID>/` に置く（Vault の置き場所）。パスは
+//! [`check_doc_path`] を通し、symlink をたどらない。
+//!
+//! # トークン
+//!
+//! 値は作ったときに1回だけ返し、SHA-256 だけを保存する。比べるのも SHA-256 どうしで、時間は一定に
+//! する。違うトークンが続くと 429 を返し、HTTP の層は失敗した応答を遅らせる。
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::dot_questions::{Ask, parse_ask};
+use super::dot_writes::same_repo;
+use super::*;
+
+mod board;
+pub use board::{
+    BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
+};
+
+/// Track のトークンで使うツール。掲示板のトークンでは断る。
+const TRACK_TOOLS: [&str; 9] = [
+    "deck_state",
+    "host_status",
+    "deck_work",
+    "list_docs",
+    "read_doc",
+    "doc_write",
+    "report_progress",
+    "ask_user",
+    "get_answers",
+];
+
+/// クラウドのエージェントの質問の判断待ちの ID の頭。`cloud-ask:<Track の ID>:...`。
+const CLOUD_ASK_PREFIX: &str = "cloud-ask:";
+/// 報告の長さの上限（文字数）。
+const REPORT_MAX_CHARS: usize = 4000;
+/// 読む書類の上限（バイト）。
+const DOC_READ_MAX_BYTES: u64 = 512 * 1024;
+/// 書く書類の上限（バイト）。
+const DOC_WRITE_MAX_BYTES: usize = 512 * 1024;
+/// `list_docs` で企画の書類を並べる上限。
+const LIST_DOCS_MAX: usize = 500;
+/// Track ごとに覚えておく質問の数。
+const ASKS_KEPT: usize = 30;
+/// トークンの失敗を数える時間。
+const FAILURE_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// [`FAILURE_WINDOW`] の間にこの回数を超えて失敗したら、違うトークンには 429 を返す。
+const FAILURE_LIMIT: usize = 30;
+/// トークンの頭。ログや設定で見分けやすくする。
+const TOKEN_PREFIX: &str = "pdc_";
+/// 報告と質問の投稿者の名前。
+const AUTHOR: &str = "クラウドのエージェント";
+
+/// Track ごとに、クラウドのエージェントが読めるもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudReads {
+    #[serde(default = "yes")]
+    pub work: bool,
+    #[serde(default = "yes")]
+    pub track_docs: bool,
+    #[serde(default)]
+    pub project_docs: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for CloudReads {
+    fn default() -> Self {
+        Self {
+            work: true,
+            track_docs: true,
+            project_docs: false,
+        }
+    }
+}
+
+/// クラウドで動かす Track の記録。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudTrack {
+    #[serde(default)]
+    pub reads: CloudReads,
+    pub since: Timestamp,
+    /// 報告を積むスレッド。初めての報告で作る。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadId>,
+    /// 開いた質問（新しいものが後ろ）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<AttentionId>,
+    /// クラウドのエージェントが最後にこの Track を使った時刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<Timestamp>,
+}
+
+/// `cloud.json` の中身。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CloudState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_created_at: Option<Timestamp>,
+    /// Track の ID ごと。
+    #[serde(default)]
+    tracks: BTreeMap<String, CloudTrack>,
+    /// 掲示板。
+    #[serde(default)]
+    board: board::BoardState,
+}
+
+/// トークンを確かめた結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenCheck {
+    /// Track のトークン。
+    Ok,
+    /// 掲示板のトークン。
+    Board,
+    /// トークンがないか違う。
+    Denied,
+    /// トークンが違い、失敗が続いている。
+    Throttled,
+}
+
+/// クラウド接続の状態。config.json の `cloud_mcp` があるときだけ作る。
+pub struct CloudAccess {
+    state_file: PathBuf,
+    docs_root: PathBuf,
+    state: Mutex<CloudState>,
+    failures: Mutex<VecDeque<Instant>>,
+    /// 掲示板（config.json の `cloud_mcp.board`）。
+    board: Option<board::BoardRuntime>,
+}
+
+impl CloudAccess {
+    /// `<data_dir>/cloud.json` を読み、書類の置き場所を `<data_dir>/docs` にする。
+    pub fn load(data_dir: &Path) -> io::Result<Self> {
+        Self::open(data_dir.join("cloud.json"), data_dir.join("docs"))
+    }
+
+    pub fn open(state_file: PathBuf, docs_root: PathBuf) -> io::Result<Self> {
+        let state = match fs::read(&state_file) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => CloudState::default(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            state_file,
+            docs_root,
+            state: Mutex::new(state),
+            failures: Mutex::new(VecDeque::new()),
+            board: None,
+        })
+    }
+
+    fn save(&self, state: &CloudState) -> Result<(), ApiError> {
+        let mut text = serde_json::to_string_pretty(state).map_err(internal)?;
+        text.push('\n');
+        if let Some(parent) = self.state_file.parent() {
+            fs::create_dir_all(parent).map_err(internal)?;
+        }
+        let tmp = self.state_file.with_extension("json.tmp");
+        write_private(&tmp, text.as_bytes()).map_err(internal)?;
+        fs::rename(&tmp, &self.state_file).map_err(internal)
+    }
+
+    /// `Authorization` の値を確かめる。
+    pub fn check_token(&self, authorization: Option<&str>) -> TokenCheck {
+        let now = Instant::now();
+        // ロックは1つずつ取る（state を先に読んで離してから failures）。cloud_new_token と順が
+        // 逆になってデッドロックしないように、2つを同時には持たない。
+        let (stored, board) = {
+            let state = lock(&self.state);
+            // 掲示板を設定していなければ、掲示板のトークンは通さない。
+            let board = self.board.as_ref().and(state.board.token_sha256.clone());
+            (state.token_sha256.clone(), board)
+        };
+        let mut failures = lock(&self.failures);
+        while failures
+            .front()
+            .is_some_and(|at| now.duration_since(*at) > FAILURE_WINDOW)
+        {
+            failures.pop_front();
+        }
+        let presented = authorization
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|token| !token.is_empty());
+        let hashed = presented.map(|token| sha256_hex(token.as_bytes()));
+        let matches = |stored: Option<String>| match (&hashed, stored) {
+            (Some(hashed), Some(stored)) => same(hashed, &stored),
+            _ => false,
+        };
+        // 正しいトークンは、失敗が続いていても通す（だれかが叩き続けても、エージェントを締め出さない）。
+        if matches(stored) {
+            return TokenCheck::Ok;
+        }
+        if matches(board) {
+            return TokenCheck::Board;
+        }
+        let throttled = failures.len() >= FAILURE_LIMIT;
+        if !throttled {
+            failures.push_back(now);
+        }
+        match throttled {
+            true => TokenCheck::Throttled,
+            false => TokenCheck::Denied,
+        }
+    }
+}
+
+/// 時間が一定の比較。
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn new_token(prefix: &str) -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(format!("{prefix}{}", hex(&bytes)))
+}
+
+/// 本人だけが読めるファイルとして書く。
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)
+}
+
+fn forbidden(message: impl Into<String>) -> ApiError {
+    api_error(ApiErrorKind::Forbidden, message)
+}
+
+/// 書類の版。中身の SHA-256 の頭。
+fn doc_version(bytes: &[u8]) -> String {
+    sha256_hex(bytes)[..16].to_string()
+}
+
+/// 企画の ID が、ファイルの名前に使えるか。
+fn check_project_dir(project: &ProjectId) -> Result<(), ApiError> {
+    let ok = !project.0.is_empty()
+        && project.0 != "."
+        && project.0 != ".."
+        && !project.0.starts_with('.')
+        && project
+            .0
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    match ok {
+        true => Ok(()),
+        false => Err(invalid(format!(
+            "企画の ID {project} は書類の置き場所に使えない"
+        ))),
+    }
+}
+
+/// 書類のファイルの場所。途中に symlink があれば断る。`create` なら、なかった親のフォルダを作る。
+fn doc_file(
+    root: &Path,
+    project: &ProjectId,
+    path: &str,
+    create: bool,
+) -> Result<PathBuf, ApiError> {
+    check_project_dir(project)?;
+    check_doc_path(path)?;
+    let parts: Vec<&str> = path.split('/').collect();
+    let mut current = root.join(&project.0);
+    if create {
+        fs::create_dir_all(&current).map_err(internal)?;
+    }
+    no_symlink(root)?;
+    no_symlink(&current)?;
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let last = index + 1 == parts.len();
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(forbidden(format!("{path} は symlink を通るので使えない")));
+            }
+            Ok(meta) if !last && !meta.is_dir() => {
+                return Err(invalid(format!("{path} の途中がフォルダではない")));
+            }
+            Ok(meta) if last && meta.is_dir() => {
+                return Err(invalid(format!("{path} はフォルダ")));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if create && !last {
+                    fs::create_dir(&current).map_err(internal)?;
+                }
+            }
+            Err(error) => return Err(internal(error)),
+        }
+    }
+    Ok(current)
+}
+
+fn no_symlink(path: &Path) -> Result<(), ApiError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(forbidden(format!(
+            "書類の置き場所 {} が symlink なので使えない",
+            path.display()
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// 企画の書類の一覧（相対パス、`/` 区切り）。隠しファイルと symlink は出さない。
+fn walk_docs(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if out.len() >= LIST_DOCS_MAX {
+            return;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = match prefix {
+            "" => name.clone(),
+            _ => format!("{prefix}/{name}"),
+        };
+        if kind.is_dir() {
+            walk_docs(&entry.path(), &path, out);
+        } else if kind.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+fn track_docs(track: &Track) -> Vec<String> {
+    track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Doc(doc) => Some(doc.path.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn track_issues(track: &Track) -> Vec<WorkRef> {
+    track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => Some(WorkRef {
+                project: track.project.clone(),
+                repo: item.repo().clone(),
+                issue: item.number(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_arg<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ApiError> {
+    arguments[key]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| invalid(format!("{key} を指定する")))
+}
+
+fn idempotency(label: &str, now: Timestamp) -> IdempotencyKey {
+    let random = RandomState::new().hash_one((label, now.unix_secs()));
+    IdempotencyKey(format!("cloud-{label}-{:x}-{random:016x}", now.unix_secs()))
+}
+
+/// ツールが使う Track。
+struct Scoped {
+    track: Track,
+    cloud: CloudTrack,
+}
+
+impl Service {
+    /// クラウド接続を使えるようにする。1回だけ呼べる。
+    pub fn enable_cloud(&self, access: CloudAccess) -> Result<(), String> {
+        self.cloud
+            .set(access)
+            .map_err(|_| "クラウド接続はもう設定してある".to_string())
+    }
+
+    pub(crate) fn cloud_access(&self) -> Result<&CloudAccess, ApiError> {
+        self.cloud
+            .get()
+            .ok_or_else(|| invalid("クラウド接続を有効にしていない（config.json の cloud_mcp）"))
+    }
+
+    /// `GET /v2/cloud`：オン・オフ、トークンの有無、クラウドで動かす Track。
+    pub(crate) fn cloud_status(&self) -> Result<Value, ApiError> {
+        let Some(access) = self.cloud.get() else {
+            return Ok(json!({ "enabled": false, "tracks": [] }));
+        };
+        let tracks = lock(&self.inner).store.state()?.tracks;
+        let cloud = lock(&access.state).clone();
+        let list: Vec<Value> = cloud
+            .tracks
+            .iter()
+            .map(|(id, entry)| {
+                let track = tracks.iter().find(|t| t.id.0 == *id);
+                json!({
+                    "track": id,
+                    "title": track.map(|t| t.title.clone()),
+                    "project": track.map(|t| t.project.clone()),
+                    "column": track.map(|t| t.column),
+                    "open": track.is_some_and(open_for_cloud),
+                    "reads": entry.reads,
+                    "since": entry.since,
+                    "thread": entry.thread,
+                    "last_seen": entry.last_seen,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "enabled": true,
+            "token": {
+                "set": cloud.token_sha256.is_some(),
+                "created_at": cloud.token_created_at,
+            },
+            "tracks": list,
+            "board": self.cloud_board_status(access),
+        }))
+    }
+
+    /// `POST /v2/cloud/token`：トークンを作り直す。値はこの応答でだけ返す。
+    pub(crate) fn cloud_new_token(&self) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let token = new_token(TOKEN_PREFIX).map_err(internal)?;
+        let now = self.clock.now();
+        let mut state = lock(&access.state);
+        let mut next = state.clone();
+        next.token_sha256 = Some(sha256_hex(token.as_bytes()));
+        next.token_created_at = Some(now);
+        access.save(&next)?;
+        *state = next;
+        // state を離してから failures を空にする（check_token と同じく、2つを同時に持たない）。
+        drop(state);
+        lock(&access.failures).clear();
+        Ok(json!({
+            "token": token,
+            "created_at": now,
+            "note": "この値はもう表示しない。クラウド環境の Network secrets（Authorization: Bearer）に貼る。前のトークンは使えなくなった。",
+        }))
+    }
+
+    /// `DELETE /v2/cloud/token`：トークンを取り消す。
+    pub(crate) fn cloud_revoke_token(&self) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let mut state = lock(&access.state);
+        let mut next = state.clone();
+        next.token_sha256 = None;
+        next.token_created_at = None;
+        access.save(&next)?;
+        *state = next;
+        Ok(json!({ "revoked": true }))
+    }
+
+    /// `PUT /v2/cloud/tracks/{track}`：Track に「クラウドで動かす」の印を付ける（付いていれば読めるものを
+    /// 変える）。
+    pub(crate) fn cloud_set_track(&self, id: &TrackId, body: &[u8]) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Body {
+            #[serde(default)]
+            reads: Option<CloudReads>,
+        }
+        let body: Body = match body.is_empty() {
+            true => Body { reads: None },
+            false => serde_json::from_slice(body)
+                .map_err(|error| invalid(format!("本文が正しくない: {error}")))?,
+        };
+        let state = lock(&self.inner).store.state()?;
+        let track = super::tracks::stored_track(&state, id)?;
+        if !open_for_cloud(track) {
+            return Err(invalid("Done の Track としまった Track には付けられない"));
+        }
+        let now = self.clock.now();
+        let mut cloud = lock(&access.state);
+        let mut next = cloud.clone();
+        let entry = next.tracks.entry(id.0.clone()).or_insert(CloudTrack {
+            reads: CloudReads::default(),
+            since: now,
+            thread: None,
+            asks: Vec::new(),
+            last_seen: None,
+        });
+        if let Some(reads) = body.reads {
+            entry.reads = reads;
+        }
+        let entry = entry.clone();
+        access.save(&next)?;
+        *cloud = next;
+        Ok(json!({ "track": id, "reads": entry.reads, "since": entry.since }))
+    }
+
+    /// `DELETE /v2/cloud/tracks/{track}`：印を外す。
+    pub(crate) fn cloud_clear_track(&self, id: &TrackId) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let mut cloud = lock(&access.state);
+        let mut next = cloud.clone();
+        let removed = next.tracks.remove(&id.0).is_some();
+        if removed {
+            access.save(&next)?;
+            *cloud = next;
+        }
+        Ok(json!({ "track": id, "removed": removed }))
+    }
+
+    /// 印のある Track。Done になった、しまった、なくなった Track は断る。
+    fn cloud_scoped(&self, arguments: &Value) -> Result<Scoped, ApiError> {
+        let access = self.cloud_access()?;
+        let id = TrackId(text_arg(arguments, "track")?.into());
+        let entry = lock(&access.state).tracks.get(&id.0).cloned();
+        let not_cloud = || {
+            forbidden(format!(
+                "Track {id} はクラウドで動かしている Track ではない（deck_state の tracks から選ぶ）"
+            ))
+        };
+        let entry = entry.ok_or_else(not_cloud)?;
+        let state = lock(&self.inner).store.state()?;
+        let track = state
+            .tracks
+            .into_iter()
+            .find(|t| t.id == id)
+            .filter(open_for_cloud)
+            .ok_or_else(not_cloud)?;
+        Ok(Scoped {
+            track,
+            cloud: entry,
+        })
+    }
+
+    /// 印のある Track の記録を書き換える。
+    fn cloud_update(
+        &self,
+        id: &TrackId,
+        change: impl FnOnce(&mut CloudTrack),
+    ) -> Result<(), ApiError> {
+        let access = self.cloud_access()?;
+        let mut cloud = lock(&access.state);
+        let mut next = cloud.clone();
+        let Some(entry) = next.tracks.get_mut(&id.0) else {
+            return Ok(());
+        };
+        change(entry);
+        access.save(&next)?;
+        *cloud = next;
+        Ok(())
+    }
+
+    /// クラウドで動かす Track なら、その報告のスレッド（まだなければ `Some(None)`）。クラウドで動かさない
+    /// Track と、クラウド接続を使っていないときは `None`（作業の節目、`tracks/progress.rs`）。
+    pub(crate) fn cloud_thread(&self, id: &TrackId) -> Option<Option<ThreadId>> {
+        let access = self.cloud.get()?;
+        let cloud = lock(&access.state);
+        cloud.tracks.get(&id.0).map(|entry| entry.thread.clone())
+    }
+
+    /// クラウドで動かす Track の報告のスレッドを覚える（作業の節目で作ったとき）。
+    pub(crate) fn set_cloud_thread(&self, id: &TrackId, thread: ThreadId) -> Result<(), ApiError> {
+        self.cloud_update(id, |entry| entry.thread = Some(thread))
+    }
+
+    fn cloud_seen(&self, id: &TrackId) {
+        let now = self.clock.now();
+        if let Err(error) = self.cloud_update(id, |entry| entry.last_seen = Some(now)) {
+            eprintln!(
+                "deck-service: クラウドの最後の時刻を残せない: {}",
+                error.message
+            );
+        }
+    }
+
+    /// MCP の `tools/call`（`crate::cloud`）。
+    pub(crate) fn cloud_call(
+        self: &Arc<Self>,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<Value, ApiError> {
+        if name.starts_with("board_") {
+            return Err(forbidden(format!(
+                "{name} は Track のトークンでは使えない（掲示板のトークンで使う）"
+            )));
+        }
+        if name == "deck_state" {
+            return self.cloud_state();
+        }
+        if name == "host_status" {
+            return self.cloud_host_status();
+        }
+        let scoped = self.cloud_scoped(arguments)?;
+        let result = match name {
+            "deck_work" => self.cloud_work(&scoped, arguments),
+            "list_docs" => self.cloud_list_docs(&scoped),
+            "read_doc" => self.cloud_read_doc(&scoped, arguments),
+            "doc_write" => self.cloud_write_doc(&scoped, arguments),
+            "report_progress" => self.cloud_report(&scoped, arguments),
+            "ask_user" => self.cloud_ask(&scoped, arguments),
+            "get_answers" => self.cloud_answers(&scoped),
+            _ => Err(not_found(format!("{name} というツール"))),
+        };
+        self.cloud_seen(&scoped.track.id);
+        result
+    }
+
+    /// `deck_state`：印のある Track の分だけ。
+    fn cloud_state(&self) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let cloud = lock(&access.state).tracks.clone();
+        let snapshot = self.snapshot()?;
+        let tracks: Vec<Value> = snapshot
+            .tracks
+            .iter()
+            .filter(|card| open_for_cloud(&card.track))
+            .filter_map(|card| {
+                let entry = cloud.get(&card.track.id.0)?;
+                let track = &card.track;
+                let items: Vec<Value> = track
+                    .links
+                    .iter()
+                    .filter_map(|link| match &link.item {
+                        TrackItem::Issue(item) | TrackItem::Pr(item) => {
+                            let kind = match link.item {
+                                TrackItem::Pr(_) => "pr",
+                                _ => "issue",
+                            };
+                            let work = snapshot.works.iter().find(|w| {
+                                w.work.project == track.project
+                                    && &w.work.repo == item.repo()
+                                    && w.work.issue == item.number()
+                            });
+                            Some(json!({
+                                "kind": kind,
+                                "repo": format!("{}/{}", item.repo().owner, item.repo().name),
+                                "number": item.number().0,
+                                "title": work.map(|w| w.title.clone()),
+                                "column": work.map(|w| w.column),
+                                "pr": work.and_then(|w| w.pr.clone()),
+                            }))
+                        }
+                        TrackItem::Doc(_) => None,
+                    })
+                    .collect();
+                Some(json!({
+                    "id": track.id,
+                    "project": track.project,
+                    "title": track.title,
+                    "column": track.column,
+                    "reads": entry.reads,
+                    "items": items,
+                    "docs": if entry.reads.track_docs || entry.reads.project_docs { json!(track_docs(track)) } else { json!([]) },
+                    "pr": card.pr,
+                    "open_attention": card.open_attention,
+                    "since": entry.since,
+                }))
+            })
+            .collect();
+        Ok(json!({
+            "generated_at": snapshot.generated_at,
+            "note": "クラウドで動かしている Track だけを出す。ほかのツールは track に、ここの id を渡す。GitHub で見える節目と列は Deck が書く。詰まったことと GitHub に出ない進み具合は report_progress で知らせ、利用者が要る判断は ask_user で聞き、get_answers で答えを確かめる。",
+            "tracks": tracks,
+        }))
+    }
+
+    /// `host_status`：サービスの PC（本番・CI・bot の PC）の状態を、読み取りだけで返す（2026-12-07
+    /// 利用者の決定「見せる案」）。クラウドのエージェントには SSH や Tailscale の鍵を渡さず、ハードの様子は
+    /// ここで見せる。ほかの企画のセッションの名前やコマンドの名前は出さず、数だけにする。マージキューは
+    /// 印のある Track の PR の分だけ。
+    fn cloud_host_status(&self) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let cloud = lock(&access.state).tracks.clone();
+        let status = self.host_status()?;
+        let snapshot = self.snapshot()?;
+        let state = lock(&self.inner).store.state()?;
+        // 印のある Track の PR：つないだ PR と、つないだ Issue の作業の PR。
+        let mut prs: Vec<(ProjectId, RepoRef, u32)> = Vec::new();
+        for card in snapshot
+            .tracks
+            .iter()
+            .filter(|card| open_for_cloud(&card.track) && cloud.contains_key(&card.track.id.0))
+        {
+            let track = &card.track;
+            for link in &track.links {
+                match &link.item {
+                    TrackItem::Pr(item) => {
+                        prs.push((track.project.clone(), item.repo().clone(), item.number().0));
+                    }
+                    TrackItem::Issue(item) => {
+                        let pr = snapshot.works.iter().find_map(|w| {
+                            (w.work.project == track.project
+                                && &w.work.repo == item.repo()
+                                && w.work.issue == item.number())
+                            .then_some(w.pr.as_ref())
+                            .flatten()
+                        });
+                        if let Some(pr) = pr {
+                            prs.push((track.project.clone(), item.repo().clone(), pr.number));
+                        }
+                    }
+                    TrackItem::Doc(_) => {}
+                }
+            }
+        }
+        let queue: Vec<Value> = state
+            .merge_queue
+            .iter()
+            .filter(|entry| {
+                prs.iter().any(|(project, repo, number)| {
+                    &entry.project == project
+                        && same_repo(entry.pr.repo(), repo)
+                        && entry.pr.number().0 == *number
+                })
+            })
+            .map(|entry| {
+                json!({
+                    "repo": format!("{}/{}", entry.pr.repo().owner, entry.pr.repo().name),
+                    "number": entry.pr.number().0,
+                    "state": entry.state,
+                    "label": entry.state_label(),
+                    "message": entry.message,
+                    "merge_sha": entry.merge_sha,
+                    "updated_at": entry.updated_at,
+                })
+            })
+            .collect();
+        let count = |kind: HostJobKind, busy: bool| {
+            status
+                .jobs
+                .iter()
+                .filter(|job| job.kind == kind && (!busy || job.busy))
+                .count()
+        };
+        let cpu = &status.cpu;
+        Ok(json!({
+            "generated_at": status.generated_at,
+            "host": status.host,
+            "cpu": {
+                "cores": cpu.cores,
+                "used_percent": cpu.used_permille / 10,
+                "load_1m": cpu.load_1m_centi.map(|load| f64::from(load) / 100.0),
+                "temperature_c": cpu.temperature_c,
+            },
+            "memory": {
+                "total_mib": status.memory.total_mib,
+                "used_mib": status.memory.used_mib,
+                "swap_used_mib": status.memory.swap_used_mib,
+            },
+            "disks": status.disks.iter().map(|disk| json!({
+                "mount": disk.mount,
+                "total_mib": disk.total_mib,
+                "used_mib": disk.used_mib,
+            })).collect::<Vec<_>>(),
+            "gpus": status.gpus.iter().map(|gpu| json!({
+                "name": gpu.name,
+                "memory_total_mib": gpu.memory_total_mib,
+                "memory_used_mib": gpu.memory_used_mib,
+                "utilization_percent": gpu.utilization_percent,
+            })).collect::<Vec<_>>(),
+            "ci": {
+                "runners": count(HostJobKind::Ci, false),
+                "busy": count(HostJobKind::Ci, true),
+            },
+            "claude_processes": {
+                "live": status.live_processes,
+                "max": status.max_live_processes,
+            },
+            "merge_queue": queue,
+            "note": status.note,
+            "how_to": "読み取りだけ。本番のログ、デプロイ、Mac や iPhone での Swift のビルドなど実機が要ることは、この PC の bot に任せる（Deck が起こした作業なら返答に書けば bot に届く。そうでなければ report_progress か ask_user で頼む）。",
+        }))
+    }
+
+    fn cloud_work(self: &Arc<Self>, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
+        if !scoped.cloud.reads.work {
+            return Err(forbidden("この Track では Issue と PR を読めない"));
+        }
+        let issues = track_issues(&scoped.track);
+        let work = match (arguments["repo"].as_str(), arguments["issue"].as_u64()) {
+            (Some(repo), Some(issue)) => {
+                let (owner, name) = repo
+                    .split_once('/')
+                    .ok_or_else(|| invalid("repo は owner/name"))?;
+                issues
+                    .into_iter()
+                    .find(|w| {
+                        w.repo.owner == owner.to_lowercase()
+                            && w.repo.name == name.to_lowercase()
+                            && u64::from(w.issue.0) == issue
+                    })
+                    .ok_or_else(|| forbidden("その Issue はこの Track につないでいない"))?
+            }
+            (None, None) if issues.len() == 1 => {
+                issues.into_iter().next().unwrap_or_else(|| unreachable!())
+            }
+            (None, None) if issues.is_empty() => {
+                return Err(invalid("この Track には Issue をつないでいない"));
+            }
+            _ => {
+                return Err(invalid(
+                    "Issue が複数あるので repo（owner/name）と issue を指定する",
+                ));
+            }
+        };
+        let detail = self.work_detail(&work, Detail::Full)?;
+        Ok(crate::mcp::work_summary_of(detail))
+    }
+
+    /// 読める書類か。`create` は、まだない書類を新しく作るとき。
+    fn doc_allowed(scoped: &Scoped, path: &str, exists: bool) -> Result<(), ApiError> {
+        let reads = scoped.cloud.reads;
+        if reads.project_docs {
+            return Ok(());
+        }
+        if !reads.track_docs {
+            return Err(forbidden("この Track では書類を扱えない"));
+        }
+        if track_docs(&scoped.track).iter().any(|p| p == path) {
+            return Ok(());
+        }
+        match exists {
+            // 新しく作る書類は、作ったあと Track につなぐ。
+            false => Ok(()),
+            true => Err(forbidden(format!(
+                "{path} はこの Track につないだ書類ではない"
+            ))),
+        }
+    }
+
+    fn cloud_list_docs(&self, scoped: &Scoped) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let reads = scoped.cloud.reads;
+        if !reads.track_docs && !reads.project_docs {
+            return Err(forbidden("この Track では書類を扱えない"));
+        }
+        let project = &scoped.track.project;
+        let linked: Vec<Value> = track_docs(&scoped.track)
+            .into_iter()
+            .map(|path| {
+                let exists = doc_file(&access.docs_root, project, &path, false)
+                    .is_ok_and(|file| file.is_file());
+                json!({ "path": path, "exists": exists })
+            })
+            .collect();
+        let mut all = Vec::new();
+        if reads.project_docs {
+            check_project_dir(project)?;
+            let dir = access.docs_root.join(&project.0);
+            no_symlink(&dir)?;
+            walk_docs(&dir, "", &mut all);
+        }
+        Ok(json!({
+            "track_docs": linked,
+            "project_docs": if reads.project_docs { json!(all) } else { Value::Null },
+            "truncated": all.len() >= LIST_DOCS_MAX,
+        }))
+    }
+
+    fn cloud_read_doc(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let path = text_arg(arguments, "path")?;
+        let file = doc_file(&access.docs_root, &scoped.track.project, path, false)?;
+        Self::doc_allowed(scoped, path, true)?;
+        let meta = match fs::metadata(&file) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(json!({ "path": path, "exists": false, "version": Value::Null }));
+            }
+            Err(error) => return Err(internal(error)),
+        };
+        if meta.len() > DOC_READ_MAX_BYTES {
+            return Err(invalid(format!(
+                "{path} は {DOC_READ_MAX_BYTES} バイトより大きい"
+            )));
+        }
+        let bytes = fs::read(&file).map_err(internal)?;
+        let text = String::from_utf8(bytes.clone())
+            .map_err(|_| invalid(format!("{path} は UTF-8 の文章ではない")))?;
+        Ok(json!({
+            "path": path,
+            "exists": true,
+            "version": doc_version(&bytes),
+            "text": text,
+        }))
+    }
+
+    fn cloud_write_doc(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let path = text_arg(arguments, "path")?;
+        let text = arguments["text"]
+            .as_str()
+            .ok_or_else(|| invalid("text を指定する"))?;
+        if text.len() > DOC_WRITE_MAX_BYTES {
+            return Err(invalid(format!("text は {DOC_WRITE_MAX_BYTES} バイトまで")));
+        }
+        let expected = arguments["version"].as_str();
+        let project = &scoped.track.project;
+        // 先に、作らずに場所を確かめる（範囲の外にフォルダを作らない）。
+        let file = doc_file(&access.docs_root, project, path, false)?;
+        let current = match fs::read(&file) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(internal(error)),
+        };
+        Self::doc_allowed(scoped, path, current.is_some())?;
+        let now = self.clock.now();
+        match (&current, expected) {
+            (Some(bytes), Some(version)) if doc_version(bytes) == version => {}
+            (Some(bytes), Some(_)) => {
+                return Err(api_error(
+                    ApiErrorKind::Conflict,
+                    format!(
+                        "{path} は読んだあとに書き換わった（今の版 {}）。read_doc で読み直して、変更を合わせてから書く",
+                        doc_version(bytes)
+                    ),
+                ));
+            }
+            (Some(_), None) => {
+                return Err(api_error(
+                    ApiErrorKind::Conflict,
+                    format!("{path} はもうある。read_doc で読み、その version を渡して書く"),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(api_error(
+                    ApiErrorKind::Conflict,
+                    format!("{path} はない（消された）。新しく作るなら version を省く"),
+                ));
+            }
+            (None, None) => {}
+        }
+        let file = doc_file(&access.docs_root, project, path, true)?;
+        if let Some(bytes) = &current {
+            let history = access
+                .docs_root
+                .join(".history")
+                .join(&project.0)
+                .join(format!("{path}@{}-{}", now.unix_secs(), doc_version(bytes)));
+            if let Some(parent) = history.parent() {
+                fs::create_dir_all(parent).map_err(internal)?;
+            }
+            fs::write(&history, bytes).map_err(internal)?;
+        }
+        let tmp = file.with_file_name(format!(
+            ".{}.cloud-tmp",
+            file.file_name().and_then(|n| n.to_str()).unwrap_or("doc")
+        ));
+        fs::write(&tmp, text.as_bytes()).map_err(internal)?;
+        fs::rename(&tmp, &file).map_err(internal)?;
+        eprintln!(
+            "deck-service: クラウドのエージェントが書類を書いた: {project}/{path}（Track {}）",
+            scoped.track.id
+        );
+        let mut linked = false;
+        let reads = scoped.cloud.reads;
+        let already = track_docs(&scoped.track).iter().any(|p| p == path);
+        if current.is_none() && reads.track_docs && !already {
+            self.add_track_link(
+                &scoped.track.id,
+                TrackLinkRequest {
+                    item: TrackItem::Doc(DocItem { path: path.into() }),
+                    idempotency_key: idempotency("doc", now),
+                },
+            )?;
+            linked = true;
+        }
+        Ok(json!({
+            "path": path,
+            "version": doc_version(text.as_bytes()),
+            "created": current.is_none(),
+            "linked_to_track": linked,
+        }))
+    }
+
+    fn cloud_report(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
+        let text = text_arg(arguments, "text")?.trim();
+        if text.chars().count() > REPORT_MAX_CHARS {
+            return Err(invalid(format!("text は {REPORT_MAX_CHARS} 文字まで")));
+        }
+        let now = self.clock.now();
+        let track = &scoped.track;
+        if let Some(thread) = &scoped.cloud.thread {
+            let posted = self.add_text_post(
+                thread,
+                &AddTextPostRequest {
+                    idempotency_key: idempotency("report", now),
+                    body: text.into(),
+                    author: Some(AUTHOR.into()),
+                },
+            );
+            match posted {
+                Ok(post) => {
+                    return Ok(json!({ "status": "posted", "thread": thread, "post": post.id }));
+                }
+                // スレッドが消えていれば、作り直す。
+                Err(error) if error.kind == ApiErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let created = self.create_text_thread(
+            &track.project,
+            &CreateTextThreadRequest {
+                idempotency_key: idempotency("thread", now),
+                title: format!("クラウドの作業：{}", track.title),
+                body: text.into(),
+                author: Some(AUTHOR.into()),
+                anchor: Some(ThreadAnchor {
+                    channel: ChannelRef::Track(track.id.clone()),
+                    message: None,
+                }),
+            },
+        )?;
+        let thread = created.thread.clone();
+        self.cloud_update(&track.id, |entry| entry.thread = Some(thread.clone()))?;
+        Ok(json!({ "status": "posted", "thread": created.thread, "post": created.first_post.id }))
+    }
+
+    fn cloud_ask(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
+        let mut input = arguments.clone();
+        if let Some(object) = input.as_object_mut() {
+            object.remove("track");
+        }
+        let Ask {
+            question,
+            options,
+            multi_select,
+            recommended,
+            kind,
+        } = parse_ask(&input)?;
+        let track = &scoped.track;
+        let now = self.clock.now();
+        let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
+        let id = {
+            let mut inner = lock(&self.inner);
+            let waiting = inner.store.state()?.open_attention.into_iter().find(|a| {
+                a.id.0.starts_with(&prefix)
+                    && a.ask == question
+                    && a.options == options
+                    && a.multi_select == multi_select
+            });
+            match waiting {
+                Some(item) => item.id,
+                None => {
+                    let random = RandomState::new().hash_one((&question, &options));
+                    let id = AttentionId(format!("{prefix}{:x}-{random:016x}", now.unix_secs()));
+                    let item = AttentionItem {
+                        id: id.clone(),
+                        kind,
+                        status: AttentionStatus::Open,
+                        ask: format!("［クラウド：{}］{question}", track.title),
+                        options,
+                        multi_select,
+                        recommended,
+                        // 企画の判断待ちとして出すために、Track の Issue を付ける。
+                        work: track_issues(track).into_iter().next(),
+                        session: None,
+                        permission: None,
+                        answer: None,
+                        created_at: now,
+                        resolved_at: None,
+                        display: None,
+                    };
+                    self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
+                    id
+                }
+            }
+        };
+        let remembered = id.clone();
+        self.cloud_update(&track.id, |entry| {
+            if !entry.asks.contains(&remembered) {
+                entry.asks.push(remembered);
+            }
+            let extra = entry.asks.len().saturating_sub(ASKS_KEPT);
+            entry.asks.drain(..extra);
+        })?;
+        Ok(json!({
+            "status": "asked",
+            "attention": id,
+            "message": "利用者の判断待ちに出した。答えは届かないので、しばらくしてから get_answers で確かめる。待つ間は、答えに関わらない作業を進める。同じ質問を繰り返し呼ばない。",
+        }))
+    }
+
+    fn cloud_answers(&self, scoped: &Scoped) -> Result<Value, ApiError> {
+        let inner = lock(&self.inner);
+        let answers: Vec<Value> = scoped
+            .cloud
+            .asks
+            .iter()
+            .filter_map(|id| inner.store.attention(id).ok())
+            .map(|item| {
+                let answer = match &item.answer {
+                    Some(AttentionAnswer::Choice(choice)) => json!({
+                        "chosen": choice
+                            .indexes
+                            .iter()
+                            .filter_map(|&index| item.options.get(index as usize))
+                            .collect::<Vec<_>>(),
+                    }),
+                    Some(AttentionAnswer::Text(text)) => json!({ "text": text.text }),
+                    Some(AttentionAnswer::Dismiss(_)) => json!({ "dismissed": true }),
+                    _ => Value::Null,
+                };
+                json!({
+                    "attention": item.id,
+                    "question": item.ask,
+                    "options": item.options,
+                    "status": item.status,
+                    "answer": answer,
+                    "asked_at": item.created_at,
+                    "resolved_at": item.resolved_at,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "answers": answers,
+            "note": "status が open の問いは、まだ答えがない。dismissed は答えずに閉じたもの。",
+        }))
+    }
+}
+
+/// クラウドから使える Track か（Done でなく、しまっていない）。
+fn open_for_cloud(track: &Track) -> bool {
+    track.column != Column::Done && track.archived_at.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_compares_whole_strings() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "abcd"));
+    }
+
+    #[test]
+    fn tokens_are_random_and_prefixed() {
+        let a = new_token(TOKEN_PREFIX).unwrap();
+        let b = new_token(TOKEN_PREFIX).unwrap();
+        assert!(a.starts_with(TOKEN_PREFIX));
+        assert_eq!(a.len(), TOKEN_PREFIX.len() + 64);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn doc_file_refuses_outside_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("docs");
+        let project = ProjectId("PD-DEV-0001".into());
+        for bad in [
+            "../x.md",
+            "/etc/passwd",
+            "a/../../x",
+            "a//b",
+            "a\\b",
+            "%2e%2e/x",
+        ] {
+            assert!(doc_file(&root, &project, bad, true).is_err(), "{bad}");
+        }
+        assert!(doc_file(&root, &ProjectId("../x".into()), "a.md", true).is_err());
+        let ok = doc_file(&root, &project, "notes/a.md", true).unwrap();
+        assert!(ok.starts_with(root.join("PD-DEV-0001")));
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("PD-DEV-0001").join("link")).unwrap();
+            assert!(doc_file(&root, &project, "link/x.md", true).is_err());
+            assert!(!outside.join("x.md").exists());
+        }
+    }
+
+    #[test]
+    fn token_check_counts_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let access =
+            CloudAccess::open(dir.path().join("cloud.json"), dir.path().join("docs")).unwrap();
+        assert_eq!(access.check_token(Some("Bearer x")), TokenCheck::Denied);
+        lock(&access.state).token_sha256 = Some(sha256_hex(b"pdc_good"));
+        assert_eq!(access.check_token(Some("Bearer pdc_good")), TokenCheck::Ok);
+        assert_eq!(access.check_token(Some("pdc_good")), TokenCheck::Denied);
+        for _ in 0..FAILURE_LIMIT {
+            access.check_token(Some("Bearer bad"));
+        }
+        assert_eq!(
+            access.check_token(Some("Bearer bad")),
+            TokenCheck::Throttled
+        );
+        assert_eq!(access.check_token(Some("Bearer pdc_good")), TokenCheck::Ok);
+    }
+}

@@ -1,0 +1,791 @@
+//! 統括 dot。定期整理は deck-agent の [`Dot`] が行い、ここは保存と API をつなぐ。
+//!
+//! dot は `runtime` のロックと同じ順で扱う（`runtime` → `dots` → `inner`）。読み取りは `inner` の
+//! 保存と記憶のファイルだけを見るので、プロセスを終わらせている間も止まらない。
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::path::PathBuf;
+
+use deck_agent::{
+    AgentRuntime, Dot, DotError, DotFiles, DotLaunch, DotNote, DotPolicy, DotSent, DotState,
+    ImageInput, ResumeInfo, dot_dir_name, dot_instructions,
+};
+use deck_api::*;
+use deck_store::{CoordinatorRecord, CoordinatorSessionRecord, QueueTarget, StoreError};
+
+use crate::Service;
+use crate::service::{Chosen, Inner, agent_error, api_error, internal, lock, not_found};
+
+/// 全体の dot の ID。
+pub const GLOBAL_COORDINATOR: &str = "global";
+/// ほかのエージェントの窓口から dot へ送る発言の頭に付ける文（画面側がこの印で知らせとして認識する）。
+pub(crate) const DUET_PREFIX: &str = "【ほかのエージェントの窓口から】利用者がほかのエージェントで頼んだことを、窓口のセッションが伝えたもの。利用者がこの画面で直接書いたものではない。Deck への書き込みは、いつもの承認の設定に従う。\n\n";
+/// 詳細に出す世代の数。
+const HISTORY: u32 = 20;
+
+/// 統括 dot の設定。
+#[derive(Debug, Clone, Default)]
+pub struct DotSettings {
+    /// 記憶と引き継ぎを置くフォルダ（`<data_dir>/coordinators`）。
+    pub dir: PathBuf,
+    /// dot に読ませる clone。キーは `owner/name`。業務のフォルダは呼ぶ側が除く。
+    pub repos: BTreeMap<String, PathBuf>,
+    /// Deck を読む MCP の待ち受け（`http://127.0.0.1:<port>/mcp`）。なければ MCP なしで起動する。
+    pub mcp_url: Option<String>,
+    pub policy: DotPolicy,
+    /// 無操作のプロセスを止めるまでの秒数。画面に出すだけで、止めるのは [`deck_agent::ProcessPool`]。
+    pub idle_stop_secs: Option<u32>,
+}
+
+/// メモリに持つ dot。
+pub(crate) struct DotEntry {
+    dot: Dot,
+    project: Option<ProjectId>,
+    created_at: Timestamp,
+    /// 最後に保存した状態。
+    saved: DotState,
+    /// まだ保存できていない世代の開始と終了。失敗したら残して、次の機会にやり直す。
+    notes: VecDeque<DotNote>,
+    /// まだ送れていない、承認の結果の知らせ。
+    results: VecDeque<String>,
+}
+
+impl DotEntry {
+    /// 順番待ちの発言を渡せる（引き継ぎの途中でも、ターンの途中でもない）。
+    pub(crate) fn ready_for_queue(&self) -> bool {
+        !self.dot.handing_off() && !self.dot.busy()
+    }
+}
+
+pub(crate) type Dots = BTreeMap<CoordinatorId, DotEntry>;
+
+/// 窓口が送る先。
+pub(crate) enum DuetTarget {
+    Dot(CoordinatorId),
+    /// 企画の dot。なければ作る。
+    Project(ProjectId),
+}
+
+/// 窓口から送った結果。
+pub(crate) struct DuetSent {
+    pub dot: CoordinatorId,
+    pub outcome: CoordinatorSendOutcome,
+}
+
+pub(crate) fn coordinator_id(project: &ProjectId) -> CoordinatorId {
+    CoordinatorId(format!("project-{project}"))
+}
+
+fn state_of(record: &CoordinatorRecord) -> DotState {
+    DotState {
+        generation: record.generation,
+        session: record.session.clone(),
+        generation_started_at: record.generation_started_at,
+        used: record.used,
+        context_tokens: record.context_tokens,
+        last_handoff_at: record.last_handoff_at,
+        last_handoff_file: record.last_handoff_file.clone(),
+        last_error: record.last_error.clone(),
+    }
+}
+
+fn record_of(
+    id: &CoordinatorId,
+    project: Option<ProjectId>,
+    created_at: Timestamp,
+    state: &DotState,
+) -> CoordinatorRecord {
+    CoordinatorRecord {
+        id: id.clone(),
+        project,
+        created_at,
+        generation: state.generation,
+        session: state.session.clone(),
+        generation_started_at: state.generation_started_at,
+        used: state.used,
+        context_tokens: state.context_tokens,
+        last_handoff_at: state.last_handoff_at,
+        last_handoff_file: state.last_handoff_file.clone(),
+        last_error: state.last_error.clone(),
+    }
+}
+
+fn dot_error(error: DotError) -> ApiError {
+    match error {
+        DotError::HandingOff => api_error(ApiErrorKind::Conflict, error.to_string()),
+        DotError::Agent(error) => agent_error(error),
+        DotError::Io(_) => internal(error),
+    }
+}
+
+/// `http://127.0.0.1:<port>/…` のポート。loopback でなければ `None`（トンネルは要らない）。
+fn loopback_port(url: &str) -> Option<u16> {
+    url.strip_prefix("http://127.0.0.1:")?
+        .split('/')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// `--resume` で再開するときに、保存から渡す値。
+pub(crate) fn resume_info(inner: &std::sync::Mutex<Inner>, session: &SessionId) -> ResumeInfo {
+    let inner = lock(inner);
+    let last = MessagePageQuery {
+        before: None,
+        after: None,
+        limit: 1,
+        detail: Detail::Summary,
+    };
+    // 読めなければ 1 から数える。保存が重なる `seq` を断って、ログに残る。
+    let first_seq = inner
+        .store
+        .messages(session, &last)
+        .ok()
+        .and_then(|page| page.messages.last().map(|m| m.seq.saturating_add(1)))
+        .unwrap_or(1);
+    let saved = inner
+        .store
+        .state()
+        .ok()
+        .and_then(|state| state.sessions.into_iter().find(|s| &s.id == session));
+    ResumeInfo {
+        first_seq,
+        prior_usage: saved.as_ref().and_then(|s| s.usage.clone()),
+        host: saved.map(|s| s.host),
+    }
+}
+
+impl Service {
+    /// 保存してある dot を開き、全体の dot がなければ作る。起動のときに1回呼ぶ。
+    pub(crate) fn open_coordinators(&self) -> Result<(), StoreError> {
+        let mut dots = lock(&self.dots);
+        let now = self.clock.now();
+        let global = CoordinatorId(GLOBAL_COORDINATOR.into());
+        let mut inner = lock(&self.inner);
+        let mut records = inner.store.coordinators()?;
+        if !records.iter().any(|r| r.id == global) {
+            let record = record_of(&global, None, now, &DotState::default());
+            inner.store.put_coordinator(&record)?;
+            records.push(record);
+        }
+        drop(inner);
+        for record in records {
+            let entry = self.dot_entry(&record);
+            dots.insert(record.id, entry);
+        }
+        Ok(())
+    }
+
+    fn dot_entry(&self, record: &CoordinatorRecord) -> DotEntry {
+        let state = state_of(record);
+        let files = DotFiles::new(self.dot_settings.dir.join(dot_dir_name(&record.id)));
+        let launch = DotLaunch::empty();
+        DotEntry {
+            dot: Dot::new(state.clone(), files, launch, self.dot_settings.policy),
+            project: record.project.clone(),
+            created_at: record.created_at,
+            saved: state,
+            notes: VecDeque::new(),
+            results: VecDeque::new(),
+        }
+    }
+
+    /// 起動に使う設定。企画の名前とリポジトリは取得のたびに変わりうるので、使う前に作る。
+    /// `session` は今の世代のセッション（引き継ぎの直後は前の世代の最後のもの）で、そのモデルと effort の設定を企画の設定より先に使う。
+    fn dot_launch(
+        &self,
+        id: &CoordinatorId,
+        project: Option<&ProjectId>,
+        session: Option<&SessionId>,
+    ) -> Result<DotLaunch, ApiError> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        // 引き継ぎのあとで新しい世代を起動するときは、今のセッションがない。
+        // 前の世代のセッションの設定を使い、開始時に新しいセッションへ持ち越す。
+        let latest = match session {
+            Some(_) => None,
+            None => inner
+                .store
+                .coordinator_sessions(id, HISTORY)?
+                .into_iter()
+                .max_by_key(|s| s.generation)
+                .map(|s| s.session),
+        };
+        drop(inner);
+        let session = session.or(latest.as_ref());
+        let saved = |target: SettingsTarget| Chosen::saved(&state.agent_settings, &target);
+        let own = session
+            .map(|id| saved(SettingsTarget::Session(id.clone())))
+            .unwrap_or_default();
+        let inherited = project
+            .map(|id| saved(SettingsTarget::Project(id.clone())))
+            .unwrap_or_default();
+        let projects = state.projects;
+        let summary = project.and_then(|id| projects.iter().find(|p| &p.id == id));
+        let name = dot_name(project, summary);
+        let scope = match project {
+            None => "すべての企画".to_string(),
+            Some(project) => format!(
+                "企画「{}」（ID {project}）",
+                summary.map_or_else(|| project.0.clone(), |p| p.name.clone())
+            ),
+        };
+        let add_dirs: Vec<PathBuf> = self
+            .dot_settings
+            .repos
+            .iter()
+            .filter(|(repo, dir)| {
+                let own = match project {
+                    None => true,
+                    Some(_) => summary.is_some_and(|p| {
+                        p.repos
+                            .iter()
+                            .any(|r| **repo == format!("{}/{}", r.owner, r.name))
+                    }),
+                };
+                own && dir.is_dir()
+            })
+            .map(|(_, dir)| dir.clone())
+            .collect();
+        let mcp_config = self.dot_settings.mcp_url.as_ref().map(|base| {
+            let url = format!("{base}/{}", dot_dir_name(id));
+            serde_json::json!({
+                "mcpServers": { deck_agent::DECK_MCP_SERVER: { "type": "http", "url": url } }
+            })
+            .to_string()
+        });
+        let (remote, wait_ports) = self.dot_remote(id, project);
+        let service = self.devices.service_host();
+        let host = match &remote {
+            Some(remote) => Some(remote.host.clone()),
+            None => (!service.0.is_empty()).then(|| service.clone()),
+        };
+        Ok(DotLaunch {
+            model: own
+                .model
+                .or(inherited.model)
+                .unwrap_or_else(|| self.models.for_role(SessionRole::Coordinator).into()),
+            effort: own.effort.or(inherited.effort),
+            instructions: dot_instructions(&name, &scope, &add_dirs),
+            mcp_config,
+            add_dirs,
+            host,
+            remote,
+            wait_ports,
+        })
+    }
+
+    /// 企画で「AI を動かす PC」に選んだ端末で dot を動かせるなら、その端末と、起動の前に待つ MCP の
+    /// ポート。端末では、サービスの PC のフォルダ（記憶、引き継ぎ、clone）が同じパスで見え、MCP は
+    /// トンネルでサービスの PC へ戻る。トンネルを張れなければ、サービスの PC で動かす。
+    fn dot_remote(
+        &self,
+        id: &CoordinatorId,
+        project: Option<&ProjectId>,
+    ) -> (Option<deck_agent::RemoteHost>, Vec<u16>) {
+        let (_, Some(remote)) = self.devices.bot_host(project) else {
+            return (None, Vec::new());
+        };
+        let Some(port) = self.dot_settings.mcp_url.as_deref().and_then(loopback_port) else {
+            return (Some(remote), Vec::new());
+        };
+        match self.devices.reach_service(&remote, port) {
+            Ok(()) => (Some(remote), vec![port]),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: {id} を {} で動かすトンネルを張れないので、サービスの PC で動かす: {error}",
+                    remote.host
+                );
+                (None, Vec::new())
+            }
+        }
+    }
+
+    /// dot の出来事と状態の変化を保存する。`pump_locked` の中から、`runtime` のロックを持ったまま呼ぶ。
+    pub(crate) fn observe_coordinators(&self, events: &[DeckEvent]) {
+        let now = self.clock.now();
+        let mut dots = lock(&self.dots);
+        for (id, entry) in dots.iter_mut() {
+            for event in events {
+                entry.dot.observe(event, now);
+            }
+            if let Err(error) = self.save_dot(id, entry, now) {
+                eprintln!("deck-service: {id} の状態を保存できない: {error}");
+            }
+        }
+    }
+
+    fn save_dot(
+        &self,
+        id: &CoordinatorId,
+        entry: &mut DotEntry,
+        now: Timestamp,
+    ) -> Result<(), StoreError> {
+        entry.notes.extend(entry.dot.take_notes());
+        let state = entry.dot.state().clone();
+        let handing_off = entry.dot.handing_off();
+        let mut inner = lock(&self.inner);
+        if handing_off {
+            inner.handing_off.insert(id.clone());
+        } else {
+            inner.handing_off.remove(id);
+        }
+        if state != entry.saved {
+            let record = record_of(id, entry.project.clone(), entry.created_at, &state);
+            inner.store.put_coordinator(&record)?;
+            entry.saved = state;
+        }
+        while let Some(note) = entry.notes.front().cloned() {
+            match note {
+                DotNote::Started {
+                    generation,
+                    session,
+                } => {
+                    inner
+                        .store
+                        .put_coordinator_session(&CoordinatorSessionRecord {
+                            coordinator: id.clone(),
+                            session: session.clone(),
+                            generation,
+                            started_at: now,
+                            ended_at: None,
+                            reason: None,
+                            handoff_file: None,
+                        })?;
+                    // 引き継ぎで世代が替わっても、利用者から見ると同じ dot なので、
+                    // 前の世代のセッションに上書きしていたモデルと effort を新しい世代へ持ち越す。
+                    let previous = inner
+                        .store
+                        .coordinator_sessions(id, HISTORY)?
+                        .into_iter()
+                        .filter(|s| s.generation < generation)
+                        .max_by_key(|s| s.generation);
+                    if let Some(previous) = previous {
+                        let state = inner.store.state()?;
+                        let old = Chosen::saved(
+                            &state.agent_settings,
+                            &SettingsTarget::Session(previous.session),
+                        );
+                        let target = SettingsTarget::Session(session.clone());
+                        let fresh = Chosen::saved(&state.agent_settings, &target);
+                        if fresh.model.is_none()
+                            && fresh.effort.is_none()
+                            && (old.model.is_some() || old.effort.is_some())
+                        {
+                            let carried = AgentSettings {
+                                target,
+                                model: old.model,
+                                effort: old.effort,
+                            };
+                            self.record(&mut inner, now, DeckEvent::AgentSettingsUpdated(carried))?;
+                        }
+                    }
+                    if let Some(project) = &entry.project {
+                        let binding = WorkBinding {
+                            target: BindingTarget::Project(project.clone()),
+                            session,
+                        };
+                        self.record(&mut inner, now, DeckEvent::BindingAdded(binding))?;
+                    }
+                }
+                DotNote::Ended {
+                    session,
+                    reason,
+                    handoff_file,
+                } => {
+                    let found = inner
+                        .store
+                        .coordinator_sessions(id, HISTORY)?
+                        .into_iter()
+                        .find(|s| s.session == session);
+                    if let Some(mut record) = found {
+                        record.ended_at = Some(now);
+                        record.reason = reason;
+                        record.handoff_file = handoff_file;
+                        inner.store.put_coordinator_session(&record)?;
+                    }
+                }
+            }
+            entry.notes.pop_front();
+        }
+        Ok(())
+    }
+
+    /// 定期整理。引き継ぎを進め、待機の長い dot を終える。
+    pub fn tick_coordinators(&self) {
+        let mut runtime = lock(&self.runtime);
+        self.pump_locked(runtime.as_mut());
+        self.expire_permission_waits(runtime.as_mut());
+        self.report_interrupted_workers(runtime.as_mut());
+        let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
+        for id in ids {
+            if let Err(error) = self.tick_one(runtime.as_mut(), &id) {
+                eprintln!("deck-service: {id} の定期整理に失敗した: {}", error.message);
+            }
+            self.send_dot_results(runtime.as_mut(), &id);
+            self.pump_locked(runtime.as_mut());
+        }
+        // 引き継ぎが終わった dot に、ためた発言を渡す。
+        self.deliver_queued(runtime.as_mut());
+    }
+
+    /// 承認の結果を dot の会話へ送る。`runtime` のロックを持ったまま呼ぶ。
+    pub(crate) fn queue_dot_result(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        text: String,
+    ) {
+        self.push_dot_result(id, text);
+        self.send_dot_results(runtime, id);
+    }
+
+    /// 知らせをためるだけで、送らない。続けて [`Self::send_dot_results`] を呼ぶと、ためた分を1通で送る。
+    pub(crate) fn push_dot_result(&self, id: &CoordinatorId, text: String) {
+        if let Some(entry) = lock(&self.dots).get_mut(id) {
+            entry.results.push_back(text);
+        }
+    }
+
+    /// 待っている知らせを、古い順に1通にまとめて送る。止まっている会話は再開する。
+    ///
+    /// dot がターンの途中か引き継ぎの途中なら送らずにため、ターンが終わってからの定期整理でまとめて
+    /// 送る。知らせを1件ずつ送ると、dot は1件ごとにターンを使い、そのあいだ利用者の依頼が後ろで待つ
+    /// ため。送れなければ残して、次の定期整理でやり直す。
+    pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
+        self.pump_locked(runtime);
+        let pending: Vec<String> = match lock(&self.dots).get(id) {
+            Some(entry) if entry.ready_for_queue() => entry.results.iter().cloned().collect(),
+            _ => return,
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let text = bundle_results(&pending);
+        if let Err(error) = self.send_to_dot(runtime, id, &text, &[]) {
+            eprintln!("deck-service: {id} に知らせを送れない: {}", error.message);
+            return;
+        }
+        if let Some(entry) = lock(&self.dots).get_mut(id) {
+            let sent = pending.len().min(entry.results.len());
+            entry.results.drain(..sent);
+        }
+    }
+
+    fn tick_one(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) -> Result<(), ApiError> {
+        let mut dots = lock(&self.dots);
+        let Some(entry) = dots.get_mut(id) else {
+            return Ok(());
+        };
+        let session = entry.dot.state().session.as_ref();
+        let launch = self.dot_launch(id, entry.project.as_ref(), session)?;
+        entry.dot.set_launch(launch);
+        let now = self.clock.now();
+        entry
+            .dot
+            .tick(runtime, now, &|session| resume_info(&self.inner, session))
+            .map_err(dot_error)
+    }
+
+    /// `POST /v2/coordinators/{coordinator}/messages`。
+    pub fn send_coordinator_message(
+        &self,
+        id: &CoordinatorId,
+        request: SendRequest,
+    ) -> Result<CoordinatorSendOutcome, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let print = Self::fingerprint(DotRoute::SendCoordinatorMessage, &id.0, &request);
+        let (mut sent, duplicate) = self.once(&request.idempotency_key, print, || {
+            let prepared = self.prepare_attachments(&request)?;
+            let text = prepared.text(&request.text);
+            // 作業中・引き継ぎの途中か、ためた発言が残っていれば、後ろに並べる。セッションがまだ
+            // なければ（起こす前）、そのまま送って起こす。
+            self.pump_locked(runtime.as_mut());
+            let (session, ready) = {
+                let dots = lock(&self.dots);
+                let entry = dots.get(id).ok_or_else(|| not_found(id))?;
+                (entry.dot.state().session.clone(), entry.ready_for_queue())
+            };
+            let target = QueueTarget::Coordinator(id.clone());
+            if let Some(session) = session
+                && (!ready || self.has_queued(&target)?)
+            {
+                let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
+                self.mark_attachments_sent(&prepared);
+                return Ok((CoordinatorSendOutcome { session, outcome }, Vec::new()));
+            }
+            let sent = self.send_to_dot(runtime.as_mut(), id, &text, &[])?;
+            self.mark_attachments_sent(&prepared);
+            let response = CoordinatorSendOutcome {
+                session: sent.session,
+                outcome: sent.outcome,
+            };
+            Ok((response, Vec::new()))
+        })?;
+        sent.outcome.duplicate |= duplicate;
+        Ok(sent)
+    }
+
+    /// ほかのエージェントの窓口から dot へ送る（MCP の `send_to_dot`）。発言の頭に [`DUET_PREFIX`] を付ける。
+    pub(crate) fn send_from_duet(
+        &self,
+        target: &DuetTarget,
+        text: &str,
+    ) -> Result<DuetSent, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let id = match target {
+            DuetTarget::Dot(id) => id.clone(),
+            DuetTarget::Project(project) => self.ensure_project_coordinator(project)?,
+        };
+        let sent = self.send_to_dot(runtime.as_mut(), &id, &format!("{DUET_PREFIX}{text}"), &[])?;
+        Ok(DuetSent {
+            dot: id,
+            outcome: CoordinatorSendOutcome {
+                session: sent.session,
+                outcome: sent.outcome,
+            },
+        })
+    }
+
+    /// `runtime` のロックを持ったまま呼ぶ。画像があれば発言に添える。
+    ///
+    /// bot に送らなかった知らせがあれば、その数を発言の終わりに1行で添える。頭に置かないのは、
+    /// 画面が先頭の印（［Deck からの…の知らせ］など）で知らせのカードを見分けるため。
+    pub(crate) fn send_to_dot(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<DotSent, ApiError> {
+        let quiet = lock(&self.dot_workers).take_quiet_line(id);
+        let with_quiet;
+        let text = match &quiet {
+            Some((line, _)) => {
+                with_quiet = format!("{text}\n\n{line}");
+                with_quiet.as_str()
+            }
+            None => text,
+        };
+        let sent = self.send_to_dot_now(runtime, id, text, images);
+        if sent.is_err()
+            && let Some((_, counts)) = quiet
+        {
+            lock(&self.dot_workers).restore_quiet(id, counts);
+        }
+        sent
+    }
+
+    fn send_to_dot_now(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &CoordinatorId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<DotSent, ApiError> {
+        // 終わったプロセスや引き継ぎの完了を、送る前に反映する。
+        self.pump_locked(runtime);
+        let sent = {
+            let mut dots = lock(&self.dots);
+            let entry = dots.get_mut(id).ok_or_else(|| not_found(id))?;
+            let session = entry.dot.state().session.as_ref();
+            let launch = self.dot_launch(id, entry.project.as_ref(), session)?;
+            entry.dot.set_launch(launch);
+            let now = self.clock.now();
+            entry
+                .dot
+                .send_with_images(runtime, text, images, now, &|session| {
+                    resume_info(&self.inner, session)
+                })
+        };
+        // 失敗しても、起動した分の出来事と状態を保存する。
+        self.pump_locked(runtime);
+        sent.map_err(dot_error)
+    }
+
+    /// 企画の dot がなければ作る。`runtime` のロックを持ったまま呼ぶ。
+    pub(crate) fn ensure_project_coordinator(
+        &self,
+        project: &ProjectId,
+    ) -> Result<CoordinatorId, ApiError> {
+        let id = coordinator_id(project);
+        let mut dots = lock(&self.dots);
+        if !dots.contains_key(&id) {
+            let now = self.clock.now();
+            let record = record_of(&id, Some(project.clone()), now, &DotState::default());
+            let entry = self.dot_entry(&record);
+            let mut inner = lock(&self.inner);
+            if !inner
+                .store
+                .state()?
+                .projects
+                .iter()
+                .any(|p| &p.id == project)
+            {
+                return Err(not_found(project));
+            }
+            entry.dot.files().prepare().map_err(internal)?;
+            inner.store.put_coordinator(&record)?;
+            dots.insert(id.clone(), entry);
+        }
+        Ok(id)
+    }
+
+    /// `POST /v2/coordinators`。
+    pub fn create_coordinator(
+        &self,
+        request: CreateCoordinatorRequest,
+    ) -> Result<Coordinator, ApiError> {
+        let _writes = lock(&self.runtime);
+        let id = self.ensure_project_coordinator(&request.project)?;
+        Ok(self.coordinator(&id)?.coordinator)
+    }
+
+    /// `GET /v2/coordinators`。
+    pub fn coordinators(&self) -> Result<CoordinatorList, ApiError> {
+        let inner = lock(&self.inner);
+        let projects = inner.store.state()?.projects;
+        let coordinators = inner
+            .store
+            .coordinators()?
+            .into_iter()
+            .map(|record| self.view_coordinator(record, &projects, &inner.handing_off))
+            .collect();
+        Ok(CoordinatorList { coordinators })
+    }
+
+    /// 企画の dot が最後に書いた引き継ぎ。dot がいないときと、まだ引き継いでいないときは `None`。
+    pub(crate) fn last_project_handoff(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<Handoff>, ApiError> {
+        let id = coordinator_id(project);
+        let last_file = lock(&self.inner)
+            .store
+            .coordinators()?
+            .into_iter()
+            .find(|record| record.id == id)
+            .and_then(|record| record.last_handoff_file);
+        // ファイルを読む間は、ロックを持たない。
+        match last_file {
+            Some(name) => DotFiles::new(self.dot_settings.dir.join(dot_dir_name(&id)))
+                .read_handoff(&name)
+                .map_err(internal),
+            None => Ok(None),
+        }
+    }
+
+    /// `GET /v2/coordinators/{coordinator}`。
+    pub fn coordinator(&self, id: &CoordinatorId) -> Result<CoordinatorDetail, ApiError> {
+        let (coordinator, history, last_file) = {
+            let inner = lock(&self.inner);
+            let record = inner
+                .store
+                .coordinators()?
+                .into_iter()
+                .find(|r| &r.id == id)
+                .ok_or_else(|| not_found(id))?;
+            let last_file = record.last_handoff_file.clone();
+            let history = inner.store.coordinator_sessions(id, HISTORY)?;
+            let projects = inner.store.state()?.projects;
+            let coordinator = self.view_coordinator(record, &projects, &inner.handing_off);
+            (coordinator, history, last_file)
+        };
+        // ファイルを読む間は、ロックを持たない。
+        let files = DotFiles::new(self.dot_settings.dir.join(dot_dir_name(id)));
+        let read = |name: &Option<String>| -> Result<Option<Handoff>, ApiError> {
+            match name {
+                Some(name) => files.read_handoff(name).map_err(internal),
+                None => Ok(None),
+            }
+        };
+        let sessions = history
+            .into_iter()
+            .map(|s| {
+                Ok(CoordinatorSession {
+                    generation: s.generation,
+                    session: s.session,
+                    started_at: s.started_at,
+                    ended_at: s.ended_at,
+                    reason: s.reason,
+                    handoff: read(&s.handoff_file)?,
+                })
+            })
+            .collect::<Result<_, ApiError>>()?;
+        Ok(CoordinatorDetail {
+            coordinator,
+            memory: files.memory().map_err(internal)?,
+            last_handoff: read(&last_file)?,
+            sessions,
+        })
+    }
+
+    /// dot の受け持ちの企画。全体の dot は `None`。
+    pub(crate) fn coordinator_scope(
+        &self,
+        id: &CoordinatorId,
+    ) -> Result<Option<ProjectId>, ApiError> {
+        lock(&self.inner)
+            .store
+            .coordinators()?
+            .into_iter()
+            .find(|r| &r.id == id)
+            .map(|r| r.project)
+            .ok_or_else(|| not_found(id))
+    }
+
+    fn view_coordinator(
+        &self,
+        record: CoordinatorRecord,
+        projects: &[ProjectSummary],
+        handing_off: &HashSet<CoordinatorId>,
+    ) -> Coordinator {
+        let policy = self.dot_settings.policy;
+        let summary = record
+            .project
+            .as_ref()
+            .and_then(|id| projects.iter().find(|p| &p.id == id));
+        Coordinator {
+            name: dot_name(record.project.as_ref(), summary),
+            handing_off: handing_off.contains(&record.id),
+            id: record.id,
+            scope: record.project.into_iter().collect(),
+            session: record.session,
+            generation: record.generation,
+            context_tokens: record.context_tokens,
+            last_error: record.last_error,
+            idle_shutdown_after_secs: self.dot_settings.idle_stop_secs,
+            housekeeping: Housekeeping {
+                every_secs: policy.every_secs,
+                on_tokens: policy.on_tokens,
+            },
+            last_handoff_at: record.last_handoff_at,
+        }
+    }
+}
+
+pub(crate) fn dot_name(project: Option<&ProjectId>, summary: Option<&ProjectSummary>) -> String {
+    match project {
+        None => "統括 bot".into(),
+        Some(id) => format!("{} の bot", summary.map_or(&id.0, |p| &p.name)),
+    }
+}
+
+/// まとめて送る知らせの区切り。
+const RESULT_SEPARATOR: &str = "\n\n――――――――\n\n";
+
+/// dot にまとめて送る知らせ。1件ならそのまま、複数なら件数を添えて区切る。それぞれの知らせは先頭の
+/// 種類の印（［Deck からの…の知らせ］）を持ったまま並べる。画面は最初の知らせの印でカードにする。
+fn bundle_results(pending: &[String]) -> String {
+    match pending {
+        [one] => one.clone(),
+        many => {
+            let mut text = many.join(RESULT_SEPARATOR);
+            text.push_str(&format!(
+                "{RESULT_SEPARATOR}（Deck からの知らせ {} 件を1通にまとめました。必要なものだけに対応し、ほかは確かめるだけでかまいません）",
+                many.len()
+            ));
+            text
+        }
+    }
+}
