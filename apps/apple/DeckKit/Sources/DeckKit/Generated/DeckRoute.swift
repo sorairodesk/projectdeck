@@ -1,7 +1,7 @@
 // 生成したファイル。直接直さない。
 // crates/deck-api の Route から書き出す（crates/deck-api/tests/samples/mod.rs の swift_routes）。`DECK_API_BLESS=1` で生成し直す。
 
-/// API のルート。`tests/fixtures/api/routes.json` と照合する。
+/// API のルート。`tests/fixtures/api/routes.json` と照合する想定。
 public enum DeckRoute: CaseIterable, Sendable {
     // MARK: - state
     case getState

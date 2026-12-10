@@ -83,7 +83,7 @@ fn case<T: Serialize + DeserializeOwned>(fixture: &'static str, value: T) -> Cas
     }
 }
 
-/// `constants.json`。typeshare は定数を書き出さないので、Swift のテストがこの値と照合する。
+/// `constants.json`。typeshare は定数を書き出さないので、将来の Swift のテストがこの値と照合する想定。
 pub fn constants() -> Value {
     json!({
         "stale_after_secs": STALE_AFTER_SECS,
@@ -92,7 +92,7 @@ pub fn constants() -> Value {
     })
 }
 
-/// `routes.json`。Swift のクライアントが自分のパスと照合する。
+/// `routes.json`。将来の Swift のクライアントが自分のパスと照合する想定。
 pub fn routes() -> Value {
     Value::Array(
         Route::all()
@@ -135,7 +135,7 @@ pub fn swift_routes() -> String {
         "// crates/deck-api の Route から書き出す（crates/deck-api/tests/samples/mod.rs の swift_routes）。\
          `DECK_API_BLESS=1` で生成し直す。\n\n",
     );
-    out.push_str("/// API のルート。`tests/fixtures/api/routes.json` と照合する。\n");
+    out.push_str("/// API のルート。`tests/fixtures/api/routes.json` と照合する想定。\n");
     out.push_str("public enum DeckRoute: CaseIterable, Sendable {\n");
     each(&mut out, "    ", &|case, _| format!("case {case}"));
     out.push_str("\n    public var name: String {\n");

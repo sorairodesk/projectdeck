@@ -3,14 +3,14 @@
   "hosts": [
     {
       "cpu": {
-        "cores": 16,
+        "cores": 8,
         "load_1m_centi": 712,
         "used_permille": 412
       },
       "disk": {
         "free_mib": 552649,
         "mount": "/",
-        "total_mib": 953869
+        "total_mib": 1000000
       },
       "host": "deck-server",
       "measured_at": "2026-12-08T07:00:00Z",
