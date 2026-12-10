@@ -1,0 +1,600 @@
+//! Track（Issue・PR・書類・会話をまとめた単位）と、看板に出すカード。
+//!
+//! 1枚のカードが1つの Track を表す。階層で見るときは「企画 / Track / 書類」になる。
+//! Track と列の元のデータは deck-store に置き、GitHub Projects はその写しにする。
+//!
+//! 保存するのは [`Track`] だけで、カード（[`TrackCard`]）の `track` 以外の欄は、deck-service が応答を作る
+//! ときに Track・PR・セッション・判断待ちから計算する。計算した値は保存しないので、セッションの状態が
+//! 変わっても `TrackUpdated` は出ない。画面（deck-web、deck-ui、Swift のアプリ）はこれらの値を描くだけにし、
+//! 自分で決め直さない。
+//!
+//! 計算した欄だけを配る出来事はない。計算した欄を出す画面は、元になる出来事（`TrackUpdated`、
+//! `WorkUpdated`、`SessionUpdated`、`BindingAdded`、`BindingRemoved`、`AttentionOpened`、
+//! `AttentionResolved`）を受けたら `GET /v2/state` を取り直す。
+
+use std::fmt;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{
+    Column, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority, ProjectId, RepoRef, SessionId,
+    SessionState, Tag, Timestamp, TrackId, WorkRef,
+};
+
+/// 会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum ChannelRef {
+    Project(ProjectId),
+    Track(TrackId),
+}
+
+/// GitHub の Issue か PR 1つ。Issue と PR は同じリポジトリの中で同じ番号の空間を使うので、
+/// （リポジトリ、番号）で1つに決まる。
+///
+/// GitHub は owner とリポジトリの名前の大文字・小文字を区別しないので、作るときに小文字にそろえる
+/// （[`GitHubItem::new`]、JSON から読むときも同じ）。そろえないと、同じ Issue が別の項目として
+/// Track の重なりの検査をすり抜ける。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, JsonSchema)]
+pub struct GitHubItem {
+    repo: RepoRef,
+    number: IssueNumber,
+}
+
+/// 読んだあと [`GitHubItem::new`] で小文字にそろえる。
+impl<'de> Deserialize<'de> for GitHubItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Fields {
+            repo: RepoRef,
+            number: IssueNumber,
+        }
+        let fields = Fields::deserialize(deserializer)?;
+        Ok(Self::new(fields.repo, fields.number))
+    }
+}
+
+impl GitHubItem {
+    pub fn new(repo: RepoRef, number: IssueNumber) -> Self {
+        Self {
+            repo: RepoRef {
+                owner: repo.owner.to_lowercase(),
+                name: repo.name.to_lowercase(),
+            },
+            number,
+        }
+    }
+
+    pub fn repo(&self) -> &RepoRef {
+        &self.repo
+    }
+
+    pub fn number(&self) -> IssueNumber {
+        self.number
+    }
+}
+
+/// `owner/name#番号`。
+impl fmt::Display for GitHubItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}/{}#{}",
+            self.repo.owner, self.repo.name, self.number.0
+        )
+    }
+}
+
+/// 企画の書類（Markdown）1つ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct DocItem {
+    /// 企画の書類の置き場所から見た相対パス（`/` 区切り）。
+    pub path: String,
+}
+
+/// Track に入れるもの。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum TrackItem {
+    Issue(GitHubItem),
+    Pr(GitHubItem),
+    Doc(DocItem),
+}
+
+impl TrackItem {
+    /// Issue か PR なら、その（リポジトリ、番号）。1つの Issue・PR は高々1つの Track に入る。
+    pub fn github(&self) -> Option<&GitHubItem> {
+        match self {
+            TrackItem::Issue(item) | TrackItem::Pr(item) => Some(item),
+            TrackItem::Doc(_) => None,
+        }
+    }
+}
+
+/// つないだ経緯。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkOrigin {
+    /// サービスが自動でつないだ（Issue から作った Track、Issue を閉じる PR など）。
+    Auto,
+    /// 利用者か dot が手でつないだ。
+    Manual,
+}
+
+/// Track につないだもの1つ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct TrackLink {
+    pub item: TrackItem,
+    pub origin: LinkOrigin,
+}
+
+/// Track。保存するのはこの値だけで、カードの残りの欄はサービスが読むときに計算する。
+///
+/// 消さずに、しまう（`archived_at`）。しまった Track は一覧（`StateSnapshot::tracks`）から外れ、
+/// つないでいた Issue・PR はほかの Track に入れてよくなる。行と出来事の記録は残る。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Track {
+    pub id: TrackId,
+    pub project: ProjectId,
+    pub title: String,
+    pub column: Column,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Tag>,
+    /// つないだ順。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<TrackLink>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    /// しまった時刻。しまっていなければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<Timestamp>,
+    /// 前の Track（この Track より先に終わらせるもの）。指定した順。
+    /// 前の Track が終わる（PR が merge される）まで、この Track は待つ（[`TrackCard`] の `display`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<TrackId>,
+    /// 前の Track がすべて終わったら、作業のセッションを自動で始める設定。始めないなら省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_start: Option<AutoStart>,
+    /// 作業で触る区画（企画のリポジトリの `lanes.toml` の区画の名前）。決めていなければ省く。
+    /// 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<String>,
+}
+
+/// Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。
+///
+/// 作業を始めた Track は、選んだ PR が merge か close されるまで（PR がなければ Done の列に入るか
+/// しまうまで）、自分の区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる
+/// （共有の区画 `api`・`store.schema`・`docs`・`ci` も同じ）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LaneLock {
+    /// この Track が今持っている区画。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
+    /// ほかの Track が持っていて、空くのを待っている区画。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<LaneHolder>,
+}
+
+/// 区画と、それを持っている Track。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LaneHolder {
+    pub lane: String,
+    pub track: TrackId,
+    pub title: String,
+}
+
+/// 前の Track がすべて終わったら、作業のセッションを自動で始める設定（[`Track::auto_start`]）。
+///
+/// 始めるのは1回だけで、結果を `started` に残す。もう一度始めるときは、依存を設定し直す
+/// （`POST /v2/tracks/{track}/after`）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AutoStart {
+    /// セッションに最初に送る指示。省くとサービスの既定の文（Issue を実装する）にする。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// 始めた結果。まだ始めていなければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started: Option<AutoStarted>,
+}
+
+/// 自動で始めた結果。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AutoStarted {
+    /// 始めようとした時刻。
+    pub at: Timestamp,
+    /// 始めたセッション。すでに動いているセッションがあって始めなかったときは、そのセッション。
+    /// 始められなかったときは省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// 始められなかった理由。始めたときは省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `POST /v2/tracks/{track}/after` の本文。前の Track と自動で始める設定を、まとめて置き換える。
+/// 自動で始めた結果は消え、条件がそろえばもう一度始める。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetTrackAfterRequest {
+    /// 前の Track。空にすると依存を外す。自分自身、しまった Track、輪になる指定は `invalid`。
+    #[serde(default)]
+    pub after: Vec<TrackId>,
+    /// 前の Track がすべて終わったら、作業のセッションを自動で始めるか。
+    #[serde(default)]
+    pub auto_start: bool,
+    /// 自動で始めるセッションに送る指示。省くか空ならサービスの既定の文。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    pub idempotency_key: IdempotencyKey,
+}
+
+/// `POST /v2/tracks` の本文。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CreateTrackRequest {
+    pub project: ProjectId,
+    pub title: String,
+    pub column: Column,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<Tag>,
+    /// 手で付けたもの（[`LinkOrigin::Manual`]）になる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<TrackItem>,
+    pub idempotency_key: IdempotencyKey,
+}
+
+/// `POST /v2/tracks/{track}` の本文。ある欄だけを変える。省いた欄は今の値のままにするので、
+/// 古い画面が題名を直しても、ほかで動かした列は戻らない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateTrackRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column: Option<Column>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<Priority>,
+    /// 優先度を外す。`priority` と一緒には指定できない。
+    #[serde(default)]
+    pub clear_priority: bool,
+    /// あれば、タグ全体を置き換える。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<Tag>>,
+    pub idempotency_key: IdempotencyKey,
+}
+
+/// `POST /v2/tracks/{track}/links` と `.../links/remove` の本文。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackLinkRequest {
+    pub item: TrackItem,
+    pub idempotency_key: IdempotencyKey,
+}
+
+/// 画面にそのまま出すタグ。列と同じ意味の `kanban:` と、チップで出す `priority:` は除く。
+pub fn visible_tags(tags: &[Tag]) -> impl Iterator<Item = &str> {
+    tags.iter()
+        .map(|tag| tag.0.as_str())
+        .filter(|t| !t.starts_with("kanban:") && !t.starts_with("priority:"))
+}
+
+/// 看板のカード（`StateSnapshot::tracks`）。保存せず、deck-service が応答を作るときに計算する。
+/// 画面はこの値を描くだけにする。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TrackCard {
+    pub track: Track,
+    /// 紐づいたセッションの状態から選んだ1つ（[`TrackCard::pick_activity`]）。セッションがなければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<SessionState>,
+    /// `activity` の元にした観測の新しさ。応答を作った時刻（`generated_at`）で判定した値で、
+    /// 古い応答を出すときは [`Freshness::for_display`] で下げる。
+    pub freshness: Freshness,
+    /// `freshness` の元にした、いちばん新しい観測の時刻。観測がなければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed_at: Option<Timestamp>,
+    /// Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。
+    pub open_attention: u32,
+    /// つないだ PR のうち、開いているものか、いちばん新しいもの。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrRef>,
+    /// 列の中の並び。画面はこの文字列の昇順（バイト順）に並べるだけにする。
+    pub sort_key: String,
+    /// カードに描く値（タグ、Issue と PR の行き先、Agent の表示）。
+    #[serde(default)]
+    pub display: CardDisplay,
+    /// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane_lock: Option<LaneLock>,
+}
+
+/// カードのバッジの色の種類。実際の色は各画面が持つ。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CardTone {
+    /// 観測がないか古い。
+    #[default]
+    Unknown,
+    Idle,
+    Working,
+    /// 人の操作を待っている。
+    Waiting,
+    Done,
+    Failed,
+}
+
+/// 文言と色を持つバッジ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct CardBadge {
+    pub label: String,
+    pub tone: CardTone,
+}
+
+/// カードから Issue を開く先。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardIssue {
+    pub number: IssueNumber,
+    /// 取得した作業にある Issue なら、その作業。画面の中の作業の画面を開く。
+    /// なければ `url`（GitHub のページ）を開く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work: Option<WorkRef>,
+    pub url: String,
+}
+
+/// カードから PR を開く先（GitHub のページ）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardPr {
+    /// PR の状態と番号（`Draft #12` など）。
+    pub label: String,
+    pub url: String,
+    /// CI の結果。検査がないとき、閉じた PR、状態を知らない PR では省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ci: Option<CardBadge>,
+}
+
+/// カードに描く値。deck-service が計算し、画面は描くだけにする。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardDisplay {
+    /// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
+    pub tags: Vec<String>,
+    /// つないだ最初の Issue。Issue のない Track では省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issue: Option<CardIssue>,
+    /// つないだ PR。なければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<CardPr>,
+    /// Agent のバッジ。`tone` はカード全体の色にも使い、判断待ちがあれば待ちの色にする。
+    /// [`TrackCard::freshness`] が表示の時点で `fresh` のときに出す。
+    pub agent: CardBadge,
+    /// 観測が古くなったときの Agent のバッジ。
+    pub stale_agent: CardBadge,
+    /// つないだ PR がマージキューで処理中なら、その状態（`キュー 2番目`、`本番に投入中` など）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<CardBadge>,
+    /// マージキューに入れられる PR（開いていて Draft でなく、キューを設定したリポジトリのもので、
+    /// まだキューにない）。画面はこれがあるときだけ「キューに入れる」を出す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueue: Option<GitHubItem>,
+    /// 前の Track と後の Track。どちらもなければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<CardOrder>,
+}
+
+/// カードに描く、Track の前後のつながり。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardOrder {
+    /// 前の Track（[`Track::after`] の順）。しまった Track と見つからない Track は除く。
+    pub after: Vec<CardOrderTrack>,
+    /// この Track を前に置いた、後の Track。
+    pub next: Vec<CardOrderTrack>,
+    /// 前の Track を待っているか、自動で始めたかのバッジ。前の Track がなければ省く。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<CardBadge>,
+}
+
+/// 前後につながった Track 1つ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardOrderTrack {
+    pub track: TrackId,
+    pub title: String,
+    /// 終わったか（PR が merge された、PR がなく Done の列にある）。
+    pub done: bool,
+}
+
+/// サービスがまだ計算していないカードの値。
+impl Default for CardDisplay {
+    fn default() -> Self {
+        let agent = CardBadge {
+            label: "Agent 未着手".into(),
+            tone: CardTone::Unknown,
+        };
+        Self {
+            tags: Vec::new(),
+            issue: None,
+            pr: None,
+            stale_agent: agent.clone(),
+            agent,
+            queue: None,
+            enqueue: None,
+            order: None,
+        }
+    }
+}
+
+impl TrackCard {
+    /// 計算した欄を空にしたカード。サービスがまだ計算していない Track（`TrackUpdated` で初めて
+    /// 届いたもの）を画面に出すときに使う。計算した欄は次の `StateSnapshot` で埋まる。
+    pub fn unobserved(track: Track) -> Self {
+        Self {
+            track,
+            activity: None,
+            freshness: Freshness::Unobserved,
+            observed_at: None,
+            open_attention: 0,
+            pr: None,
+            sort_key: String::new(),
+            display: CardDisplay::default(),
+            lane_lock: None,
+        }
+    }
+
+    /// 今出す Agent のバッジ。応答が古くなっていれば [`CardDisplay::stale_agent`]。
+    pub fn agent_badge(&self, generated_at: Timestamp, now: Timestamp) -> &CardBadge {
+        if self.freshness.for_display(generated_at, now).is_fresh() {
+            &self.display.agent
+        } else {
+            &self.display.stale_agent
+        }
+    }
+
+    /// `DeckEvent::TrackUpdated` を看板のカードの一覧に当てる。
+    /// しまった Track はカードを外す。あるカードは Track だけを差し替え、計算した欄は次の取得まで残す。
+    /// ないカードは計算していないカードとして足す。
+    pub fn apply_update(cards: &mut Vec<TrackCard>, track: Track) {
+        if track.archived_at.is_some() {
+            cards.retain(|card| card.track.id != track.id);
+            return;
+        }
+        match cards.iter_mut().find(|card| card.track.id == track.id) {
+            Some(card) => card.track = track,
+            None => cards.push(Self::unobserved(track)),
+        }
+    }
+
+    /// 紐づいたセッションの状態から、カードに出す1つを選ぶ。人の操作を待つものを先にする。
+    pub fn pick_activity(states: impl IntoIterator<Item = SessionState>) -> Option<SessionState> {
+        states.into_iter().min_by_key(|state| match state {
+            SessionState::WaitingPermission => 0,
+            SessionState::WaitingInput => 1,
+            SessionState::Working => 2,
+            SessionState::Queued => 3,
+            SessionState::Failed => 4,
+            SessionState::Interrupted => 5,
+            SessionState::Idle => 6,
+            SessionState::Done => 7,
+            SessionState::Unknown => 8,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn activity_prefers_states_waiting_for_the_user() {
+        let pick = |states: &[SessionState]| TrackCard::pick_activity(states.iter().copied());
+        assert_eq!(pick(&[]), None);
+        assert_eq!(
+            pick(&[
+                SessionState::Idle,
+                SessionState::Working,
+                SessionState::WaitingInput
+            ]),
+            Some(SessionState::WaitingInput)
+        );
+        assert_eq!(
+            pick(&[SessionState::Done, SessionState::Failed]),
+            Some(SessionState::Failed)
+        );
+    }
+
+    #[test]
+    fn track_item_uses_adjacent_tags() {
+        let item = TrackItem::Pr(GitHubItem::new(
+            RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            IssueNumber(7),
+        ));
+        let json = serde_json::to_value(&item).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "pr", "data": {"repo": {"owner": "o", "name": "r"}, "number": 7}})
+        );
+    }
+
+    #[test]
+    fn github_item_lowercases_owner_and_repo() {
+        let made = GitHubItem::new(
+            RepoRef {
+                owner: "Example".into(),
+                name: "Sample-App".into(),
+            },
+            IssueNumber(127),
+        );
+        let read: GitHubItem = serde_json::from_value(serde_json::json!(
+            {"repo": {"owner": "EXAMPLE", "name": "sample-app"}, "number": 127}
+        ))
+        .unwrap();
+        assert_eq!(made, read);
+        assert_eq!(made.to_string(), "example/sample-app#127");
+    }
+
+    #[test]
+    fn track_update_keeps_computed_fields_and_drops_archived() {
+        let at = Timestamp::from_unix_secs(1_796_117_400).unwrap();
+        let track = |id: &str, title: &str| Track {
+            id: TrackId(id.into()),
+            project: ProjectId("p".into()),
+            title: title.into(),
+            column: Column::Todo,
+            priority: None,
+            tags: vec![],
+            links: vec![],
+            created_at: at,
+            updated_at: at,
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+        };
+        let mut cards = vec![TrackCard {
+            open_attention: 2,
+            freshness: Freshness::Fresh,
+            ..TrackCard::unobserved(track("a", "old"))
+        }];
+
+        TrackCard::apply_update(&mut cards, track("a", "new"));
+        TrackCard::apply_update(&mut cards, track("b", "added"));
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].track.title, "new");
+        assert_eq!(cards[0].open_attention, 2);
+        assert_eq!(cards[0].freshness, Freshness::Fresh);
+        assert_eq!(cards[1], TrackCard::unobserved(track("b", "added")));
+
+        let archived = Track {
+            archived_at: Some(at),
+            ..track("a", "new")
+        };
+        TrackCard::apply_update(&mut cards, archived);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].track.id, TrackId("b".into()));
+    }
+}

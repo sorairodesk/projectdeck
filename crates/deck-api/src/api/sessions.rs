@@ -1,0 +1,38 @@
+lane_routes! {
+    /// セッションのルート。
+    pub enum SessionRoute {
+        /// [`crate::StartSessionRequest`] → [`crate::SessionResponse`]
+        StartSession = (Post, "/v2/sessions", "start_session"),
+        /// → [`crate::SessionResponse`]
+        GetSession = (Get, "/v2/sessions/{session}", "get_session"),
+        /// → [`crate::AgentList`]。企画をまたいだ Agent の一覧。区分、並び、鮮度はサービスが計算する。
+        ListAgents = (Get, "/v2/agents", "list_agents"),
+        /// `?before=&after=&limit=&detail=`（[`crate::MessagePageQuery`]）→ [`crate::MessagePage`]。
+        /// `ETag` を付け、`If-None-Match` が同じなら 304 を返す。観測しているだけのセッションの会話は、
+        /// Claude Code の会話の記録から読んで返す（読むだけ。考えた内容は出さない）。
+        ListMessages = (Get, "/v2/sessions/{session}/messages", "list_messages"),
+        /// 問い合わせは [`SessionRoute::ListMessages`] と同じ → [`crate::ChatPage`]。話題の会話に出す発言。
+        ListChat = (Get, "/v2/sessions/{session}/chat", "list_chat"),
+        /// [`crate::SendRequest`] → [`crate::SendOutcome`]。観測しているだけのセッションには `forbidden`。
+        SendMessage = (Post, "/v2/sessions/{session}/messages", "send_message"),
+        /// 本文は画像そのもの、`?idempotency_key=`（[`crate::AttachmentUploadQuery`]）→
+        /// [`crate::AttachmentRef`]。会話に添える画像を上げる（流れは `attachment.rs` の先頭の説明）。
+        UploadAttachment = (Post, "/v2/attachments", "upload_attachment"),
+        /// → 添えた画像の本体（`Content-Type` は [`crate::AttachmentRef::content_type`] と同じ。HEIC は変換後の `image/jpeg`）
+        GetAttachment = (Get, "/v2/attachments/{attachment}", "get_attachment"),
+        /// → [`crate::BlockBody`]（添付は本体をそのまま返す）
+        GetBlock = (Get, "/v2/sessions/{session}/blocks/{block}", "get_block"),
+        /// 本文なし → [`crate::SessionResponse`]。ターンを止め、セッションは続けて使える。
+        InterruptSession = (Post, "/v2/sessions/{session}/interrupt", "interrupt_session"),
+        /// [`crate::ForkSessionRequest`] → [`crate::SessionResponse`]（新しいセッション）
+        ForkSession = (Post, "/v2/sessions/{session}/fork", "fork_session"),
+        /// 本文なし → [`crate::SessionResponse`]。Deck が持つプロセスを終わらせる（会話の記録は残る）。
+        /// 観測しているだけのセッションには `forbidden`。
+        CloseSession = (Post, "/v2/sessions/{session}/close", "close_session"),
+        /// [`crate::BindingRequest`] → [`crate::WorkBinding`]。既存のセッション（観測しているだけのものも）を
+        /// 企画・作業に紐づける。
+        AddBinding = (Post, "/v2/bindings", "add_binding"),
+        /// [`crate::BindingRequest`] → [`crate::WorkBinding`]（外した紐づけ）
+        RemoveBinding = (Post, "/v2/bindings/remove", "remove_binding"),
+    }
+}

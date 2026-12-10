@@ -1,0 +1,211 @@
+//! Agent のセッション（Claude Code など）と、企画・作業への紐づけ。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::{
+    Freshness, HostId, IdempotencyKey, ProjectId, SessionId, SessionObservation, Timestamp,
+    TrackId, WorkRef,
+};
+
+/// セッションの提供元。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    ClaudeCode,
+    /// 旧実装で保存した Codex の紐づけを読むためだけに残す。新しくは起動しない。
+    Codex,
+}
+
+/// セッションの役割。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRole {
+    /// 作業用。Issue の worktree で実装・調査する。
+    Work,
+    /// 普通の会話用。相談・壁打ちに使い、ツールを絞ってリポジトリを書き換えない。
+    Chat,
+    /// 統括 dot。
+    Coordinator,
+}
+
+/// セッションの状態。`idle` は完了ではない。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionState {
+    /// 同時に動かせるプロセスの上限に達していて、起こす順番を待っている。
+    Queued,
+    /// ターンを処理している（stream-json の `running`）。
+    Working,
+    /// 権限の確認を待っている（`requires_action`）。判断待ちが1つ以上開いている。
+    WaitingPermission,
+    /// 利用者の入力を待っている（質問への回答など）。
+    WaitingInput,
+    /// 次の送信を待っている（`idle`）。作業の完了を意味しない。
+    Idle,
+    /// 中断でターンを止めた。セッションは続けて使える。
+    Interrupted,
+    /// プロセスが正常に終わった。
+    Done,
+    /// エラーで終わった。
+    Failed,
+    /// 観測がない、または解釈できない。
+    Unknown,
+}
+
+/// 観測しているだけのセッションの観測元。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalSource {
+    AgentsCli,
+    Hook,
+    Transcript,
+}
+
+/// Deck が起動して持っているプロセス。無操作や上限で止めたあとは、止める前の `pid` のまま持つ。
+/// まだ起こしていない順番待ちでは、`pid` が 0。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OwnedProcess {
+    pub pid: u32,
+}
+
+/// Deck が観測しているだけのセッション。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalSession {
+    pub source: ExternalSource,
+}
+
+/// セッションを誰が持っているか。送信できるのは `owned` だけ。
+///
+/// `external`（ターミナルや Remote Control で開いているもの）に送ると会話が枝分かれするので、
+/// サービスは送信を `forbidden` で断る。続けて送るときは fork した新しいセッションにする。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum Ownership {
+    Owned(OwnedProcess),
+    External(ExternalSession),
+}
+
+impl Ownership {
+    pub fn accepts_send(&self) -> bool {
+        matches!(self, Ownership::Owned(_))
+    }
+}
+
+/// 1ターン分のトークンと費用（stream-json の `result` から）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Usage {
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cache_read_tokens: u32,
+    pub cost_usd: f64,
+}
+
+/// セッションの累計のトークンと費用。ターンを重ねると `u32` を超えうるので、[`crate::Rev`] と同じく
+/// `i64` を 54 ビットの範囲（`I54`）として書き出す。
+#[typeshare]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct UsageTotal {
+    #[typeshare(serialized_as = "I54")]
+    pub input_tokens: i64,
+    #[typeshare(serialized_as = "I54")]
+    pub output_tokens: i64,
+    #[typeshare(serialized_as = "I54")]
+    pub cache_read_tokens: i64,
+    pub cost_usd: f64,
+}
+
+/// Agent のセッション。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentSession {
+    pub id: SessionId,
+    pub provider: Provider,
+    /// Deck が起動していない外部のセッションでは分からないことがある。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<SessionRole>,
+    pub ownership: Ownership,
+    pub state: SessionState,
+    /// 最後の観測。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observed: Option<SessionObservation>,
+    /// サービスが応答を作った時刻（`generated_at`）で判定した新しさ（[`Freshness::classify`]）。
+    /// `stale` と `unobserved` の `state` は、画面で未確認として出す。
+    ///
+    /// クライアントは古い応答を表示し続けることがある（省データのモード、オフライン）。
+    /// 表示するときは [`Freshness::for_display`] に応答の `generated_at`（出来事なら
+    /// [`crate::EventEnvelope::at`]）と今の時刻を渡し、応答が古ければ `fresh` を下げる。
+    /// そのため `AgentSession` は単独で返さず、必ず時刻を持つ応答に入れて返す。
+    pub freshness: Freshness,
+    pub host: HostId,
+    /// 作業フォルダ。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Deck が起動するときに `claude --effort` に渡した値。省くのは、指定せず Claude Code の既定で
+    /// 起動したセッション、観測しているだけのセッション、この欄を保存する前のセッションである。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::Effort>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
+    /// fork・引き継ぎの元のセッション。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageTotal>,
+    /// 今のコンテキストの大きさ（引き継ぎの判定に使う）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_tokens: Option<u32>,
+    /// 最後の発言の先頭。一覧に出すための短い文。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_message_preview: Option<String>,
+}
+
+/// セッション1つの応答（`GET /v2/sessions/{session}`、起動・中断・fork の応答）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionResponse {
+    /// この応答を作った時刻。`session.freshness` はこの時刻で判定した。
+    pub generated_at: Timestamp,
+    pub session: AgentSession,
+}
+
+/// セッションを紐づける先。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "data", rename_all = "snake_case")]
+pub enum BindingTarget {
+    Project(ProjectId),
+    Work(WorkRef),
+    Track(TrackId),
+}
+
+/// 企画・作業とセッションの紐づけ。1つのセッションを複数の先に紐づけてよい（統括 dot など）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct WorkBinding {
+    pub target: BindingTarget,
+    pub session: SessionId,
+}
+
+/// 紐づけを足す・外す（`POST /v2/bindings`、`POST /v2/bindings/remove`）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BindingRequest {
+    pub binding: WorkBinding,
+    pub idempotency_key: IdempotencyKey,
+}
