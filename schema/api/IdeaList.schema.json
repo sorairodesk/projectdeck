@@ -1,0 +1,242 @@
+{
+  "$defs": {
+    "Idea": {
+      "properties": {
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "draft": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaDraft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "下書き。下書きを作る機能より前に保存した Idea にはない。"
+        },
+        "error": {
+          "description": "Issue 化の最後の失敗の理由。画面に出せる。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/IdeaId"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaIssue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/IdeaState"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "created_at",
+        "state"
+      ],
+      "type": "object"
+    },
+    "IdeaDraft": {
+      "description": "AI が作る、Issue の下書き。",
+      "oneOf": [
+        {
+          "description": "作成中。`GET /v2/ideas/{idea}` で取り直す。",
+          "properties": {
+            "kind": {
+              "const": "pending",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "できた。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/IssueText"
+            },
+            "kind": {
+              "const": "ready",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "作れなかった理由。画面に出せる。",
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "IdeaId": {
+      "description": "保存した Idea の ID。Markdown のファイル名（拡張子なし）でもある。",
+      "type": "string"
+    },
+    "IdeaIssue": {
+      "description": "Idea から作った Issue。",
+      "properties": {
+        "number": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "url"
+      ],
+      "type": "object"
+    },
+    "IdeaState": {
+      "oneOf": [
+        {
+          "const": "saved",
+          "description": "保存しただけ。GitHub には何も書いていない。",
+          "type": "string"
+        },
+        {
+          "const": "creating",
+          "description": "Issue の作成を始めたが、結果が分からない（失敗、タイムアウト、サービスの停止）。\nもう一度ボタンを押すと、作成済みの Issue を探してから続ける。",
+          "type": "string"
+        },
+        {
+          "const": "column_pending",
+          "description": "Issue は作ったが、GitHub Project の Idea 列に入れられていない。もう一度ボタンを押すと列に入れる。",
+          "type": "string"
+        },
+        {
+          "const": "promoted",
+          "description": "Issue を作り、Idea 列に入れた（ボードのない企画では、Issue を作っただけ）。",
+          "type": "string"
+        }
+      ]
+    },
+    "IdeaTarget": {
+      "description": "Issue を作る先。",
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo"
+      ],
+      "type": "object"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "IssueText": {
+      "description": "Issue の題と本文。",
+      "properties": {
+        "body": {
+          "description": "Markdown。[`IDEA_ISSUE_BODY_MAX_CHARS`] 文字まで。",
+          "type": "string"
+        },
+        "title": {
+          "description": "1行。[`IDEA_ISSUE_TITLE_MAX_CHARS`] 文字まで。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "body"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "保存した Idea。新しいものから並べる。",
+  "properties": {
+    "ideas": {
+      "items": {
+        "$ref": "#/$defs/Idea"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "ideas"
+  ],
+  "title": "IdeaList",
+  "type": "object"
+}

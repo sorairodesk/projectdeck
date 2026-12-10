@@ -1,0 +1,11 @@
+{
+  "idempotency_key": "9b2d6c1e-enqueue-0001",
+  "pr": {
+    "number": 134,
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  },
+  "project": "project-deck"
+}

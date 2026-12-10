@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`?path=` で書類を指す問い合わせ（`GetVaultDoc`・`GetVaultFile`）。",
+  "properties": {
+    "path": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "path"
+  ],
+  "title": "VaultPathQuery",
+  "type": "object"
+}

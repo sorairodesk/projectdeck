@@ -1,0 +1,10 @@
+{
+  "data": {
+    "data": "nas",
+    "kind": "device"
+  },
+  "project": "project-deck",
+  "work": {
+    "kind": "auto"
+  }
+}

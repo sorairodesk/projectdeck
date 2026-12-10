@@ -1,0 +1,255 @@
+//! devices の見本。値はすべて架空。
+
+use deck_api::*;
+use serde_json::Value;
+
+use super::{Case, at, case, schema};
+
+pub fn cases() -> Vec<Case> {
+    vec![
+        case(
+            "device_list",
+            DeviceList {
+                generated_at: at("2026-12-05T14:20:00Z"),
+                devices: vec![
+                    Device {
+                        id: HostId("macbook".into()),
+                        name: "MacBook Air".into(),
+                        kind: DeviceKind::Mac,
+                        runs_sessions: true,
+                        available: true,
+                        changed_at: Some(at("2026-12-05T14:10:00Z")),
+                        mounts: vec![HostId("deck-server".into())],
+                    },
+                    Device {
+                        id: HostId("iphone".into()),
+                        name: "iPhone".into(),
+                        kind: DeviceKind::Phone,
+                        runs_sessions: false,
+                        available: false,
+                        changed_at: None,
+                        mounts: vec![],
+                    },
+                ],
+                work_host: Some(HostId("macbook".into())),
+                go_ahead: false,
+                project_hosts: vec![ProjectHosts {
+                    project: ProjectId("project-deck".into()),
+                    work: WorkHostChoice::Device(HostId("macbook".into())),
+                    data: DataHostChoice::Service,
+                }],
+                service_host: HostId("deck-server".into()),
+                service_mounts: vec![],
+            },
+        ),
+        case(
+            "host_status",
+            HostStatus {
+                generated_at: at("2026-12-07T03:10:00Z"),
+                host: HostId("deck-server".into()),
+                host_name: Some("deck-server".into()),
+                cpu: CpuStatus {
+                    cores: 8,
+                    used_permille: 412,
+                    deck_permille: 305,
+                    load_1m_centi: Some(712),
+                    temperature_c: Some(64),
+                    frequency_mhz: Some(3800),
+                    model: Some("Example CPU 8-Core".into()),
+                },
+                memory: MemoryStatus {
+                    total_mib: 32_768,
+                    used_mib: 12_288,
+                    deck_mib: 4_096,
+                    swap_total_mib: 8_192,
+                    swap_used_mib: 0,
+                },
+                gpus: vec![GpuStatus {
+                    index: 0,
+                    name: "Example GPU".into(),
+                    memory_total_mib: 16_384,
+                    memory_used_mib: 1_024,
+                    deck_memory_mib: 0,
+                    utilization_percent: Some(3),
+                    temperature_c: Some(41),
+                    power_w: Some(14),
+                    clock_mhz: Some(210),
+                    fan_percent: Some(0),
+                }],
+                disks: vec![DiskStatus {
+                    mount: "/".into(),
+                    total_mib: 1_000_000,
+                    used_mib: 400_000,
+                }],
+                jobs: vec![
+                    HostJob {
+                        kind: HostJobKind::Ci,
+                        label: "GitHub Actions の runner".into(),
+                        busy: true,
+                        session: None,
+                        role: None,
+                        session_state: None,
+                        project: None,
+                        remote_host: None,
+                        pid: Some(2210),
+                        processes: 14,
+                        cpu_permille: 3_400,
+                        memory_mib: 5_210,
+                        gpu_memory_mib: None,
+                        busiest_command: Some("rustc".into()),
+                        started_at: Some(at("2026-12-06T22:01:00Z")),
+                    },
+                    HostJob {
+                        kind: HostJobKind::Session,
+                        label: "稼働状況の画面".into(),
+                        busy: true,
+                        session: Some(SessionId("7c0f2a64-0d1e-4b6a-9b8e-1f2a3b4c5d6e".into())),
+                        role: Some(SessionRole::Work),
+                        session_state: Some(SessionState::Working),
+                        project: Some(ProjectId("project-deck".into())),
+                        remote_host: None,
+                        pid: Some(48_211),
+                        processes: 5,
+                        cpu_permille: 1_150,
+                        memory_mib: 2_480,
+                        gpu_memory_mib: None,
+                        busiest_command: Some("cargo".into()),
+                        started_at: Some(at("2026-12-07T02:58:00Z")),
+                    },
+                    HostJob {
+                        kind: HostJobKind::Service,
+                        label: "deck-service".into(),
+                        busy: true,
+                        session: None,
+                        role: None,
+                        session_state: None,
+                        project: None,
+                        remote_host: None,
+                        pid: Some(1_042),
+                        processes: 1,
+                        cpu_permille: 20,
+                        memory_mib: 96,
+                        gpu_memory_mib: None,
+                        busiest_command: None,
+                        started_at: Some(at("2026-12-07T01:10:00Z")),
+                    },
+                    HostJob {
+                        kind: HostJobKind::Session,
+                        label: "Swift 版の確認".into(),
+                        busy: false,
+                        session: Some(SessionId("0b8e2d1c-5a4f-4e3d-8c2b-9a0f1e2d3c4b".into())),
+                        role: Some(SessionRole::Work),
+                        session_state: Some(SessionState::Queued),
+                        project: Some(ProjectId("project-deck".into())),
+                        remote_host: Some(HostId("macbook".into())),
+                        pid: None,
+                        processes: 0,
+                        cpu_permille: 0,
+                        memory_mib: 0,
+                        gpu_memory_mib: None,
+                        busiest_command: None,
+                        started_at: None,
+                    },
+                ],
+                live_processes: 3,
+                max_live_processes: Some(8),
+                note: None,
+            },
+        ),
+        case(
+            "host_capacity_list",
+            HostCapacityList {
+                generated_at: at("2026-12-08T07:00:30Z"),
+                hosts: vec![
+                    HostCapacity {
+                        host: HostId("deck-server".into()),
+                        name: "deck-server".into(),
+                        service: true,
+                        measured_at: Some(at("2026-12-08T07:00:00Z")),
+                        reachable: true,
+                        cpu: Some(HostCpuLoad {
+                            cores: 8,
+                            used_permille: Some(412),
+                            load_1m_centi: Some(712),
+                        }),
+                        disk: Some(HostDiskFree {
+                            mount: "/".into(),
+                            total_mib: 1_000_000,
+                            free_mib: 552_649,
+                        }),
+                        work_sessions: 2,
+                        runner: Some(RunnerState::Busy),
+                        error: None,
+                    },
+                    HostCapacity {
+                        host: HostId("laptop".into()),
+                        name: "Laptop".into(),
+                        service: false,
+                        measured_at: Some(at("2026-12-08T06:59:00Z")),
+                        reachable: false,
+                        cpu: Some(HostCpuLoad {
+                            cores: 8,
+                            used_permille: None,
+                            load_1m_centi: Some(35),
+                        }),
+                        disk: Some(HostDiskFree {
+                            mount: "/home".into(),
+                            total_mib: 476_940,
+                            free_mib: 301_200,
+                        }),
+                        work_sessions: 0,
+                        runner: Some(RunnerState::Idle),
+                        error: Some("laptop に SSH でつながらない: Connection timed out".into()),
+                    },
+                ],
+                projects: vec![ProjectHostPool {
+                    project: ProjectId("project-deck".into()),
+                    hosts: vec![HostId("deck-server".into()), HostId("laptop".into())],
+                }],
+            },
+        ),
+        case(
+            "device",
+            Device {
+                id: HostId("macbook".into()),
+                name: "MacBook Air".into(),
+                kind: DeviceKind::Mac,
+                runs_sessions: true,
+                available: false,
+                changed_at: Some(at("2026-12-05T18:00:00Z")),
+                mounts: vec![],
+            },
+        ),
+        case(
+            "project_hosts",
+            ProjectHosts {
+                project: ProjectId("project-deck".into()),
+                work: WorkHostChoice::Auto,
+                data: DataHostChoice::Device(HostId("nas".into())),
+            },
+        ),
+        case(
+            "set_project_hosts_request",
+            SetProjectHostsRequest {
+                work: Some(WorkHostChoice::Service),
+                data: None,
+            },
+        ),
+        case(
+            "set_device_available_request",
+            SetDeviceAvailableRequest { available: true },
+        ),
+    ]
+}
+
+pub fn root_schemas() -> Vec<(String, Value)> {
+    vec![
+        schema::<DeviceList>(),
+        schema::<HostStatus>(),
+        schema::<HostCapacityList>(),
+        schema::<Device>(),
+        schema::<SetDeviceAvailableRequest>(),
+        schema::<ProjectHosts>(),
+        schema::<SetProjectHostsRequest>(),
+    ]
+}

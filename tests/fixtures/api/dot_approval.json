@@ -1,0 +1,7 @@
+{
+  "manual": [
+    "start_session",
+    "send_message"
+  ],
+  "project": "project-deck"
+}

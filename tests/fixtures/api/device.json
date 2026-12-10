@@ -1,0 +1,9 @@
+{
+  "available": false,
+  "changed_at": "2026-12-05T18:00:00Z",
+  "id": "macbook",
+  "kind": "mac",
+  "mounts": [],
+  "name": "MacBook Air",
+  "runs_sessions": true
+}

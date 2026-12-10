@@ -1,0 +1,5 @@
+{
+  "block_id": "blk-12-2",
+  "media_type": "application/json",
+  "text": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\",\"new_string\":\"[workspace]\"}"
+}

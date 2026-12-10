@@ -1,0 +1,29 @@
+{
+  "chat": {
+    "model": "sonnet"
+  },
+  "coordinator": {
+    "effort": "high",
+    "model": "opus"
+  },
+  "efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "models": [
+    {
+      "efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "model": "opus"
+    }
+  ],
+  "work": {
+    "model": "sonnet"
+  }
+}

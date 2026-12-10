@@ -1,0 +1,31 @@
+{
+  "has_more": false,
+  "lines": [
+    {
+      "at": "2026-12-09T09:00:00Z",
+      "attachments": [
+        {
+          "content_type": "image/jpeg",
+          "height": 3024,
+          "id": "at00000000-0000000000000001",
+          "size_bytes": 1536000,
+          "width": 4032
+        }
+      ],
+      "from_user": true,
+      "seq": 10,
+      "text": "この画面の崩れを直してください",
+      "tools": []
+    },
+    {
+      "at": "2026-12-01T09:29:48Z",
+      "from_user": false,
+      "seq": 12,
+      "text": "Cargo.toml に workspace を足します。",
+      "tools": [
+        "Edit"
+      ]
+    }
+  ],
+  "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01"
+}

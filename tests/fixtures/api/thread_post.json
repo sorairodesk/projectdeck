@@ -1,0 +1,15 @@
+{
+  "author": "example-worker",
+  "body": "架空の説明",
+  "id": "tp-00000000-0000",
+  "media": {
+    "content_type": "video/mp4",
+    "height": 720,
+    "kind": "video",
+    "size_bytes": 1048576,
+    "width": 1280
+  },
+  "pos": 0,
+  "posted_at": "2026-12-01T09:00:00Z",
+  "thread": "th-00000000-0000"
+}

@@ -1,0 +1,128 @@
+{
+  "$defs": {
+    "DocItem": {
+      "description": "企画の書類（Markdown）1つ。",
+      "properties": {
+        "path": {
+          "description": "企画の書類の置き場所から見た相対パス（`/` 区切り）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "GitHubItem": {
+      "description": "GitHub の Issue か PR 1つ。Issue と PR は同じリポジトリの中で同じ番号の空間を使うので、\n（リポジトリ、番号）で1つに決まる。\n\nGitHub は owner とリポジトリの名前の大文字・小文字を区別しないので、作るときに小文字にそろえる\n（[`GitHubItem::new`]、JSON から読むときも同じ）。そろえないと、同じ Issue が別の項目として\nTrack の重なりの検査をすり抜ける。",
+      "properties": {
+        "number": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "TrackItem": {
+      "description": "Track に入れるもの。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GitHubItem"
+            },
+            "kind": {
+              "const": "issue",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GitHubItem"
+            },
+            "kind": {
+              "const": "pr",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DocItem"
+            },
+            "kind": {
+              "const": "doc",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/tracks/{track}/links` と `.../links/remove` の本文。",
+  "properties": {
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "item": {
+      "$ref": "#/$defs/TrackItem"
+    }
+  },
+  "required": [
+    "item",
+    "idempotency_key"
+  ],
+  "title": "TrackLinkRequest",
+  "type": "object"
+}

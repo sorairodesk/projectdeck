@@ -1,0 +1,50 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "投稿の問い合わせ文字列。",
+  "properties": {
+    "author": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "issues": {
+      "description": "関係する Issue。`owner/repo#番号` を `,` で区切る。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "pulls": {
+      "description": "関係する PR。書き方は `issues` と同じ。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "summary": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "title"
+  ],
+  "title": "ReportUploadQuery",
+  "type": "object"
+}

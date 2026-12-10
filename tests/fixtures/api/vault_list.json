@@ -1,0 +1,26 @@
+{
+  "entries": [
+    {
+      "kind": "image",
+      "modified_at": "2026-12-07T12:00:00Z",
+      "path": "figures/sketch.png",
+      "size": 18432
+    },
+    {
+      "kind": "markdown",
+      "modified_at": "2026-12-08T09:30:00Z",
+      "path": "notes/merge-queue-plan.md",
+      "size": 42,
+      "tracks": [
+        "7f3c-example"
+      ]
+    }
+  ],
+  "missing": [
+    {
+      "path": "notes/old-name.md",
+      "track": "7f3c-example"
+    }
+  ],
+  "project": "project-deck"
+}

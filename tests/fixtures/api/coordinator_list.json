@@ -1,0 +1,21 @@
+{
+  "coordinators": [
+    {
+      "context_tokens": 42000,
+      "generation": 3,
+      "handing_off": false,
+      "housekeeping": {
+        "every_secs": 86400,
+        "on_tokens": 150000
+      },
+      "id": "projectdeck-dot",
+      "idle_shutdown_after_secs": 1800,
+      "last_handoff_at": "2026-12-01T06:00:00Z",
+      "name": "Project Deck の dot",
+      "scope": [
+        "project-deck"
+      ],
+      "session": "c0ffee00-1111-4222-8333-444455556666"
+    }
+  ]
+}

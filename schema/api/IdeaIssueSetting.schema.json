@@ -1,0 +1,31 @@
+{
+  "$defs": {
+    "ApprovalMode": {
+      "enum": [
+        "auto",
+        "manual"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "企画の、下書きができたあとの Issue の作り方。[`ApprovalMode::Manual`] は利用者がボタンを押したとき\nだけ GitHub に書き、[`ApprovalMode::Auto`] は確認なしで書く。保存していない企画は手動\n（dot の書き込みの承認 [`crate::DotApproval`] とは別の設定で、既定も違う）。",
+  "properties": {
+    "mode": {
+      "$ref": "#/$defs/ApprovalMode"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectId"
+    }
+  },
+  "required": [
+    "project",
+    "mode"
+  ],
+  "title": "IdeaIssueSetting",
+  "type": "object"
+}

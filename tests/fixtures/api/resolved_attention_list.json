@@ -1,0 +1,41 @@
+{
+  "items": [
+    {
+      "answer": {
+        "data": {
+          "indexes": [
+            0
+          ]
+        },
+        "kind": "choice"
+      },
+      "ask": "SessionId を提供元の ID のままにするか",
+      "created_at": "2026-12-01T08:00:00Z",
+      "display": {
+        "answer_summary": "提供元の ID のまま",
+        "can_remember": false,
+        "kind_label": "決めてほしいこと",
+        "recommendation": "推奨：提供元の ID のまま（ほか1案）",
+        "title": "SessionId を提供元の ID のままにするか"
+      },
+      "id": "att-2",
+      "kind": "decision",
+      "multi_select": false,
+      "options": [
+        "提供元の ID のまま",
+        "Deck が別に振る"
+      ],
+      "recommended": 0,
+      "resolved_at": "2026-12-01T08:10:00Z",
+      "status": "answered",
+      "work": {
+        "issue": 44,
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      }
+    }
+  ]
+}

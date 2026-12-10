@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/vault/search?q=&limit=`。",
+  "properties": {
+    "limit": {
+      "description": "結果の数。既定は [`VAULT_SEARCH_DEFAULT_LIMIT`]、上限は [`VAULT_SEARCH_MAX_LIMIT`]。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "q": {
+      "description": "探す語。空白で区切ると、すべてを含む書類を返す。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "q"
+  ],
+  "title": "VaultSearchQuery",
+  "type": "object"
+}

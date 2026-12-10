@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "ModelChoice": {
+      "description": "選べるモデル1つと、そのモデルで選べる推論の強さ。",
+      "properties": {
+        "efforts": {
+          "items": {
+            "$ref": "#/$defs/Effort"
+          },
+          "type": "array"
+        },
+        "model": {
+          "description": "`claude --model` に渡す別名か ID。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model",
+        "efforts"
+      ],
+      "type": "object"
+    },
+    "RoleDefault": {
+      "description": "1つの役割の既定。起動の要求にも、セッションと企画の設定にもない項目に使う。",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "省くと `--effort` を渡さず、Claude Code の既定になる。今はどの役割も省く。"
+        },
+        "model": {
+          "description": "`claude --model` に渡す別名か ID。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "model"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "役割ごとの既定と、画面で選べる値（`GET /v2/agent-defaults`）。サービスの起動中は変わらない。",
+  "properties": {
+    "chat": {
+      "$ref": "#/$defs/RoleDefault",
+      "description": "普通の会話用（[`crate::SessionRole::Chat`]）。"
+    },
+    "coordinator": {
+      "$ref": "#/$defs/RoleDefault",
+      "description": "統括の dot（[`crate::SessionRole::Coordinator`]）。"
+    },
+    "efforts": {
+      "description": "モデルを指定しないとき（継承するとき）に選べる推論の強さ。",
+      "items": {
+        "$ref": "#/$defs/Effort"
+      },
+      "type": "array"
+    },
+    "models": {
+      "description": "選べるモデル。画面はこの一覧を出し、自分の一覧を持たない。保存の要求はこの一覧に限らない。",
+      "items": {
+        "$ref": "#/$defs/ModelChoice"
+      },
+      "type": "array"
+    },
+    "work": {
+      "$ref": "#/$defs/RoleDefault",
+      "description": "作業用（[`crate::SessionRole::Work`]）。"
+    }
+  },
+  "required": [
+    "chat",
+    "work",
+    "coordinator",
+    "models",
+    "efforts"
+  ],
+  "title": "AgentDefaults",
+  "type": "object"
+}

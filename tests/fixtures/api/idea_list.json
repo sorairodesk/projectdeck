@@ -1,0 +1,48 @@
+{
+  "ideas": [
+    {
+      "created_at": "2026-12-01T09:00:00Z",
+      "draft": {
+        "data": {
+          "body": "## 目的\n思いつきをすぐ Issue にする",
+          "title": "一言の入力から Issue を作れるようにする"
+        },
+        "kind": "ready"
+      },
+      "error": "Idea 列に入れられなかった",
+      "id": "20261201-090000-1",
+      "issue": {
+        "number": 120,
+        "url": "https://github.com/example/sample-app/issues/120"
+      },
+      "state": "column_pending",
+      "target": {
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      },
+      "text": "一言の入力から Issue を作る\n詳しい条件はあとで書く"
+    },
+    {
+      "created_at": "2026-12-01T09:30:00Z",
+      "draft": {
+        "kind": "pending"
+      },
+      "id": "20261201-093000-1",
+      "state": "saved",
+      "text": "通勤中の思いつきを残したい"
+    },
+    {
+      "created_at": "2026-12-01T09:20:00Z",
+      "draft": {
+        "data": "claude が時間内に応答しなかった",
+        "kind": "failed"
+      },
+      "id": "20261201-092000-1",
+      "state": "saved",
+      "text": "下書きが作れなかった一言"
+    }
+  ]
+}

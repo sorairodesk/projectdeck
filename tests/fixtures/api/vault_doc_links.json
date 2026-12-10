@@ -1,0 +1,25 @@
+{
+  "backlinks": [
+    {
+      "context": "[[merge-queue-plan]] を読み直す",
+      "line": 3,
+      "path": "notes/2026-12-08.md"
+    }
+  ],
+  "links": [
+    {
+      "line": 5,
+      "raw": "lanes",
+      "target": "notes/lanes.md"
+    },
+    {
+      "line": 6,
+      "raw": "old-name"
+    }
+  ],
+  "path": "notes/merge-queue-plan.md",
+  "tags": [
+    "設計",
+    "進捗/週"
+  ]
+}

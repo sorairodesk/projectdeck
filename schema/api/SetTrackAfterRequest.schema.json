@@ -1,0 +1,44 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "TrackId": {
+      "description": "Track（Issue・PR・書類・会話をまとめた単位）の ID。サービスが\n`tr{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/tracks/{track}/after` の本文。前の Track と自動で始める設定を、まとめて置き換える。\n自動で始めた結果は消え、条件がそろえばもう一度始める。",
+  "properties": {
+    "after": {
+      "default": [],
+      "description": "前の Track。空にすると依存を外す。自分自身、しまった Track、輪になる指定は `invalid`。",
+      "items": {
+        "$ref": "#/$defs/TrackId"
+      },
+      "type": "array"
+    },
+    "auto_start": {
+      "default": false,
+      "description": "前の Track がすべて終わったら、作業のセッションを自動で始めるか。",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "prompt": {
+      "description": "自動で始めるセッションに送る指示。省くか空ならサービスの既定の文。",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "SetTrackAfterRequest",
+  "type": "object"
+}

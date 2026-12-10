@@ -1,0 +1,12 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "text": "workspace を",
+      "turn_id": "turn-6"
+    },
+    "kind": "message_delta"
+  },
+  "rev": 1207
+}

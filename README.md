@@ -30,13 +30,15 @@ Cargo workspace で、crate ごとに役割を分けています。
 | `deck-cli` | サービスの API を呼ぶ CLI |
 | `deck-pick` | 画面の要素を選んで修正の指示を出す部品 |
 
+`apps/apple/DeckKit/Sources/DeckKit/Generated/` には、deck-api の型から生成した Swift のルート定義だけがあります。Apple クライアント本体は未移植です。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
+
 ## 設定
 
 起動時の設定は JSON ファイルで渡します。雛形は [config.example.json](config.example.json) で、コピーして `config.json` を作り、自分の環境に合わせて書き換えます。`config.json` と運用データはリポジトリに含めません。
 
 ## 確認済みの範囲
 
-- `deck-api`（API の型、I/O なし）を移植済みです。型の単体テスト（27件）がローカルで通ることまで確認しています。CI でも同じテストを回します
+- `deck-api`（API の型、I/O なし）を移植済みです。型の単体テスト（27件）と準拠テスト（9件。JSON Schema・見本 JSON・Swift ルートの生成物が型と一致すること、見本が Schema に合うことを検査）がローカルで通ることまで確認しています。CI でも同じテストを回します。Swift 側は生成だけで、コンパイルと照合は未確認です
 - `deck-cli`（サービスの API を呼ぶ CLI）を移植済みです。テストは仮の HTTP サービス相手までで、実サービスとはまだつないでいません。接続先の既定は `http://127.0.0.1:18765` で、`--server` 引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です（LAN や tailnet など信頼できる経路での利用を前提にしています）
 - `deck-agent`（コーディングエージェントのセッション管理）を移植済みです。単体テストと、偽の `claude` / `ssh` スクリプト相手のテストが通ることまで確認しています。本物の claude を呼ぶテスト（`--ignored`）と、SSH での起動を本物の端末で確かめることは未実施です
 - `deck-pick`（画面の要素を選んで修正の指示を出す部品）を移植済みです。単体テスト（27件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの動作は未確認です。スタイルと組み込み側は deck-web の移植時に入ります
@@ -47,7 +49,7 @@ Cargo workspace で、crate ごとに役割を分けています。
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api の WASM ビルド確認が走ります。フォーマットとテストが通らないと develop / main へは入れません
+- CI（GitHub Actions）ではフォーマットチェック、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api と deck-pick の WASM ビルド確認が走ります。フォーマットとテストが通らないと develop / main へは入れません
 
 ```bash
 cargo fmt --all

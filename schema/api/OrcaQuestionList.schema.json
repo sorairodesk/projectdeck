@@ -1,0 +1,126 @@
+{
+  "$defs": {
+    "OrcaDecision": {
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "replies": {
+          "items": {
+            "$ref": "#/$defs/OrcaReply"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "question",
+        "replies"
+      ],
+      "type": "object"
+    },
+    "OrcaQuestion": {
+      "description": "bot の Item の Needs you。回答は Orca の画面で行う。",
+      "properties": {
+        "bot": {
+          "type": "string"
+        },
+        "chat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OrcaSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "紐づくチャット。読めるチャットのときだけ入る。"
+        },
+        "context": {
+          "description": "背景の説明。`summary` では要点だけ。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decisions": {
+          "items": {
+            "$ref": "#/$defs/OrcaDecision"
+          },
+          "type": "array"
+        },
+        "item_number": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "item_number",
+        "bot",
+        "title",
+        "decisions"
+      ],
+      "type": "object"
+    },
+    "OrcaReply": {
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "recommended": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "label",
+        "recommended"
+      ],
+      "type": "object"
+    },
+    "OrcaSessionId": {
+      "description": "Orca のセッション ID（UUID）。Claude Code のセッション ID（[`crate::SessionId`]）とは別の値。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "fetched_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "questions": {
+      "items": {
+        "$ref": "#/$defs/OrcaQuestion"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "generated_at",
+    "fetched_at",
+    "questions"
+  ],
+  "title": "OrcaQuestionList",
+  "type": "object"
+}

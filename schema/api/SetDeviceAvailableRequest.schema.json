@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "端末の「開発に使える」の印を切り替える（`POST /v2/devices/{device}/available`）。値を置き換える\nだけで、同じ要求を何度送っても同じ結果になるので、鍵を持たない。",
+  "properties": {
+    "available": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "available"
+  ],
+  "title": "SetDeviceAvailableRequest",
+  "type": "object"
+}

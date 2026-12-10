@@ -1,0 +1,74 @@
+{
+  "$defs": {
+    "DeviceKind": {
+      "description": "端末の種類。画面のアイコンと文言に使う。",
+      "enum": [
+        "mac",
+        "phone",
+        "other"
+      ],
+      "type": "string"
+    },
+    "HostId": {
+      "description": "セッションが動くホスト（例: `deck-server`）。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "開発に使う端末。",
+  "properties": {
+    "available": {
+      "description": "利用者が立てた「開発に使える」の印。",
+      "type": "boolean"
+    },
+    "changed_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "印を最後に切り替えた時刻。一度も切り替えていなければ省く。"
+    },
+    "id": {
+      "$ref": "#/$defs/HostId",
+      "description": "端末の ID。この端末で動いたセッションの [`crate::AgentSession::host`] と同じ値。"
+    },
+    "kind": {
+      "$ref": "#/$defs/DeviceKind"
+    },
+    "mounts": {
+      "description": "この端末から同じパスで見える、ほかの PC（サービスの PC か端末）のデータ（設定の `mounts`）。",
+      "items": {
+        "$ref": "#/$defs/HostId"
+      },
+      "type": "array"
+    },
+    "name": {
+      "description": "画面に出す名前。",
+      "type": "string"
+    },
+    "runs_sessions": {
+      "description": "Deck がこの端末で作業用のセッションを動かせる（設定に SSH の接続先がある）。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "kind",
+    "runs_sessions",
+    "available",
+    "mounts"
+  ],
+  "title": "Device",
+  "type": "object"
+}

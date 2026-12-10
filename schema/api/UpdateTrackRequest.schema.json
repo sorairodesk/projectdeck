@@ -1,0 +1,93 @@
+{
+  "$defs": {
+    "Column": {
+      "description": "カンバンの列。",
+      "oneOf": [
+        {
+          "enum": [
+            "idea",
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "preview",
+          "description": "PR と確認の手順がそろい、利用者のレビュー・動作確認を待つ。",
+          "type": "string"
+        }
+      ]
+    },
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "Priority": {
+      "description": "優先度（GitHub のタグ `priority:1/2/3`）。",
+      "enum": [
+        "p1",
+        "p2",
+        "p3"
+      ],
+      "type": "string"
+    },
+    "Tag": {
+      "description": "企画と作業に付けるタグ。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/tracks/{track}` の本文。ある欄だけを変える。省いた欄は今の値のままにするので、\n古い画面が題名を直しても、ほかで動かした列は戻らない。",
+  "properties": {
+    "clear_priority": {
+      "default": false,
+      "description": "優先度を外す。`priority` と一緒には指定できない。",
+      "type": "boolean"
+    },
+    "column": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Column"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "priority": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Priority"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "tags": {
+      "description": "あれば、タグ全体を置き換える。",
+      "items": {
+        "$ref": "#/$defs/Tag"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "title": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "UpdateTrackRequest",
+  "type": "object"
+}

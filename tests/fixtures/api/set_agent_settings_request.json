@@ -1,0 +1,9 @@
+{
+  "effort": "xhigh",
+  "idempotency_key": "9b2d6c1e-settings-0001",
+  "model": "opus",
+  "target": {
+    "data": "project-deck",
+    "kind": "project"
+  }
+}

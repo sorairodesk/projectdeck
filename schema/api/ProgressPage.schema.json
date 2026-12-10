@@ -1,0 +1,1022 @@
+{
+  "$defs": {
+    "AllowAnswer": {
+      "properties": {
+        "remember": {
+          "description": "同じ種類の操作を、このセッションでは以後も許可する。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "remember"
+      ],
+      "type": "object"
+    },
+    "AttentionAnswer": {
+      "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ChoiceAnswer"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AllowAnswer"
+            },
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DenyAnswer"
+            },
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DismissAnswer"
+            },
+            "kind": {
+              "const": "dismiss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AttentionDisplay": {
+      "description": "判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。",
+      "properties": {
+        "answer_summary": {
+          "description": "閉じた判断待ちの答えの要約。開いている間は省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "can_remember": {
+          "description": "許可するときに「以後も許可」を選べる。",
+          "type": "boolean"
+        },
+        "kind_label": {
+          "description": "種類の名前（「権限の確認」など）。",
+          "type": "string"
+        },
+        "permission_input": {
+          "description": "権限の確認の入力を読む形にしたもの。省いた入力は、省いたままの文字列。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommendation": {
+          "description": "推す選択肢の1行（「推奨：A（ほか1案）」）。推す選択肢がなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "一覧と詳細の題名。CLI の権限の確認はツール名を入れた問い、ほか（dot の書き込みの承認を含む）は\n`ask`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind_label",
+        "title",
+        "can_remember"
+      ],
+      "type": "object"
+    },
+    "AttentionId": {
+      "description": "判断待ちの ID。",
+      "type": "string"
+    },
+    "AttentionItem": {
+      "description": "判断待ち。",
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ask": {
+          "description": "何を聞いているか（画面にそのまま出す1〜2文）。",
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。"
+        },
+        "id": {
+          "$ref": "#/$defs/AttentionId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttentionKind"
+        },
+        "multi_select": {
+          "default": false,
+          "description": "`options` から複数を選べるか。1つの判断待ちは1つの問いにし、問いが複数あるときは判断待ちを分ける。",
+          "type": "boolean"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recommended": {
+          "description": "推す選択肢の添字。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resolved_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AttentionStatus"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "ask",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "AttentionKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "review_request",
+            "blocked"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "permission",
+          "description": "ツールを使ってよいかの確認（stream-json の `can_use_tool`）。`permission` を持つ。",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "選択肢から決めてほしいこと。",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "自由に答える質問。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionStatus": {
+      "enum": [
+        "open",
+        "answered",
+        "dismissed"
+      ],
+      "type": "string"
+    },
+    "BlockId": {
+      "description": "会話の中の省略した本文（ツールの入出力、添付）の ID。本文は別のルートで取る。",
+      "type": "string"
+    },
+    "ChannelRef": {
+      "description": "会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "kind": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TrackId"
+            },
+            "kind": {
+              "const": "track",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ChoiceAnswer": {
+      "properties": {
+        "indexes": {
+          "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "indexes"
+      ],
+      "type": "object"
+    },
+    "CiState": {
+      "description": "PR の head の CI をまとめた結果。1つでも失敗していれば `failed`、次に実行中があれば `pending`。",
+      "enum": [
+        "pending",
+        "passed",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "Column": {
+      "description": "カンバンの列。",
+      "oneOf": [
+        {
+          "enum": [
+            "idea",
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "preview",
+          "description": "PR と確認の手順がそろい、利用者のレビュー・動作確認を待つ。",
+          "type": "string"
+        }
+      ]
+    },
+    "DenyAnswer": {
+      "properties": {
+        "message": {
+          "description": "Agent に返す理由。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "DismissAnswer": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "MessageRef": {
+      "description": "会話の中の1つの発言の指し方。",
+      "properties": {
+        "seq": {
+          "description": "[`ConversationMessage::seq`]。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session",
+        "seq"
+      ],
+      "type": "object"
+    },
+    "PermissionRequest": {
+      "description": "権限の確認の中身。",
+      "properties": {
+        "block_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "入力の全文を `GET /v2/sessions/{session}/blocks/{block}` で取るための ID。"
+        },
+        "blocked_path": {
+          "description": "作業フォルダの外への書き込みなどで止められたパス。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_preview": {
+          "type": "string"
+        },
+        "request_id": {
+          "description": "CLI の `control_request` の ID。答えるときにサービスが使う。",
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_use_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request_id",
+        "tool_name",
+        "input_preview"
+      ],
+      "type": "object"
+    },
+    "PrRef": {
+      "description": "作業に対応する PR。",
+      "properties": {
+        "ci": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CiState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "開いている PR の CI。検査がないときと、閉じた PR では持たない。"
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/PrState"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "url",
+        "state"
+      ],
+      "type": "object"
+    },
+    "PrState": {
+      "enum": [
+        "draft",
+        "open",
+        "merged",
+        "closed"
+      ],
+      "type": "string"
+    },
+    "Priority": {
+      "description": "優先度（GitHub のタグ `priority:1/2/3`）。",
+      "enum": [
+        "p1",
+        "p2",
+        "p3"
+      ],
+      "type": "string"
+    },
+    "ProgressContent": {
+      "description": "進捗の1件の中身。",
+      "oneOf": [
+        {
+          "description": "旧形式の報告（移行前）。移行後は `Thread` を使う。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProgressReport"
+            },
+            "kind": {
+              "const": "report",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "スレッド（移行後の報告を含む）。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ThreadListItem"
+            },
+            "kind": {
+              "const": "thread",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "最近 Done になった作業。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorkSummary"
+            },
+            "kind": {
+              "const": "done",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "最近動いた、Done でない作業の PR（下書き、レビュー中、merge 済み）。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorkSummary"
+            },
+            "kind": {
+              "const": "pull_request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "開いている判断待ち。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AttentionItem"
+            },
+            "kind": {
+              "const": "attention",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ProgressItem": {
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "並べ替えに使う時刻。報告は投稿、判断待ちは発生、作業は GitHub の Issue の更新の時刻\n（Done になった時刻そのものではない）。"
+        },
+        "content": {
+          "$ref": "#/$defs/ProgressContent"
+        }
+      },
+      "required": [
+        "at",
+        "content"
+      ],
+      "type": "object"
+    },
+    "ProgressReport": {
+      "description": "節目の報告。",
+      "properties": {
+        "author": {
+          "description": "投稿した人や Agent の名乗り。確かめていない値（認証はない）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ReportId"
+        },
+        "links": {
+          "items": {
+            "$ref": "#/$defs/ReportLink"
+          },
+          "type": "array"
+        },
+        "media": {
+          "$ref": "#/$defs/ReportMedia"
+        },
+        "posted_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "summary": {
+          "description": "短い説明。空でもよい。",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "project",
+        "title",
+        "summary",
+        "posted_at",
+        "media",
+        "links"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ReportId": {
+      "description": "節目の報告の ID。サービスが作る。",
+      "type": "string"
+    },
+    "ReportLink": {
+      "description": "報告に関係する Issue か PR。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ReportLinkKind"
+        },
+        "number": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "kind",
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "ReportLinkKind": {
+      "enum": [
+        "issue",
+        "pull_request"
+      ],
+      "type": "string"
+    },
+    "ReportMedia": {
+      "description": "報告の動画か画像。本体と縮小版は別のルートで取る。",
+      "properties": {
+        "content_type": {
+          "description": "[`REPORT_CONTENT_TYPES`] のどれか。",
+          "type": "string"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/ReportMediaKind"
+        },
+        "size_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "content_type",
+        "size_bytes",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "ReportMediaKind": {
+      "enum": [
+        "video",
+        "image"
+      ],
+      "type": "string"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "Tag": {
+      "description": "企画と作業に付けるタグ。",
+      "type": "string"
+    },
+    "TextAnswer": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ThreadAnchor": {
+      "description": "スレッドの起点。",
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/ChannelRef"
+        },
+        "message": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MessageRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "起点の発言。報告だけを投稿して作ったスレッドは `None`。"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "ThreadId": {
+      "description": "報告のスレッドの ID。サービスが作る。",
+      "type": "string"
+    },
+    "ThreadListItem": {
+      "description": "スレッドの一覧の行。進捗ページにも使う。",
+      "properties": {
+        "anchor": {
+          "$ref": "#/$defs/ThreadAnchor"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "id": {
+          "$ref": "#/$defs/ThreadId"
+        },
+        "last_post_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "latest_media": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReportMedia"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最新の投稿のメディア情報。文字だけの投稿は `None`。"
+        },
+        "latest_post_id": {
+          "$ref": "#/$defs/ThreadPostId",
+          "description": "サムネイルと動画を取るための最新の投稿の ID。"
+        },
+        "post_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "project",
+        "title",
+        "post_count",
+        "created_at",
+        "last_post_at",
+        "latest_post_id",
+        "anchor"
+      ],
+      "type": "object"
+    },
+    "ThreadPostId": {
+      "description": "スレッドの投稿の ID。サービスが作る。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "TrackId": {
+      "description": "Track（Issue・PR・書類・会話をまとめた単位）の ID。サービスが\n`tr{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "Truncation": {
+      "description": "本文を短くしたときの情報。",
+      "properties": {
+        "shown_chars": {
+          "description": "送った文字数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "元の本文の大きさ（バイト）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shown_chars",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    },
+    "WorkSummary": {
+      "description": "作業（下の層のカード）。判断待ちの有無はここに持たず、[`StateSnapshot::attention`] から出す。",
+      "properties": {
+        "column": {
+          "$ref": "#/$defs/Column"
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "items": {
+            "$ref": "#/$defs/Tag"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "work": {
+          "$ref": "#/$defs/WorkRef"
+        }
+      },
+      "required": [
+        "work",
+        "title",
+        "column"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/progress`。`items` は `at` の新しい順。\n\n完了と PR は直近14日の30件まで、報告は新しい200件まで、開いている判断待ちはすべて。",
+  "properties": {
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "items": {
+      "items": {
+        "$ref": "#/$defs/ProgressItem"
+      },
+      "type": "array"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectId"
+    }
+  },
+  "required": [
+    "generated_at",
+    "project",
+    "items"
+  ],
+  "title": "ProgressPage",
+  "type": "object"
+}

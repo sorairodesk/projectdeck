@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/ui-pick/context` の問い合わせ文字列。",
+  "properties": {
+    "url": {
+      "description": "開いている画面の URL（ハッシュまで）。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "url"
+  ],
+  "title": "PickContextQuery",
+  "type": "object"
+}

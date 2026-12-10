@@ -1,0 +1,21 @@
+{
+  "generated_at": "2026-12-01T09:30:00Z",
+  "session": {
+    "cwd": "/home/example/Projects/project-deck",
+    "freshness": "stale",
+    "host": "deck-server",
+    "id": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+    "observed": {
+      "at": "2026-12-01T09:25:00Z",
+      "source": "agents_cli"
+    },
+    "ownership": {
+      "data": {
+        "source": "agents_cli"
+      },
+      "kind": "external"
+    },
+    "provider": "claude_code",
+    "state": "idle"
+  }
+}

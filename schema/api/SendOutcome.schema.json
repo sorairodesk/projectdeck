@@ -1,0 +1,36 @@
+{
+  "$defs": {
+    "TurnId": {
+      "description": "送信で始まったターンの ID。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "送信の結果。",
+  "properties": {
+    "duplicate": {
+      "description": "同じ `idempotency_key` で受け付け済みだった。",
+      "type": "boolean"
+    },
+    "queued": {
+      "description": "作業中に送ったので、今のターンのあとに処理する。",
+      "type": "boolean"
+    },
+    "turn_id": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TurnId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "queued",
+    "duplicate"
+  ],
+  "title": "SendOutcome",
+  "type": "object"
+}

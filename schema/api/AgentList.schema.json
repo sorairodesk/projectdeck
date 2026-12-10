@@ -1,0 +1,312 @@
+{
+  "$defs": {
+    "AgentRow": {
+      "description": "一覧の1行。",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に観測した時刻。観測がなければ省く。"
+        },
+        "outside": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExternalSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck の外のセッションの出どころ。Deck が持つセッションでは省く。"
+        },
+        "preview": {
+          "description": "最後の発言の先頭。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project": {
+          "description": "紐づく企画の名前。紐づけがなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "会話用か作業用か。Deck の外のセッションでは省くことがある。"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState",
+          "description": "表示する状態。観測がない・5分以上古いときは `unknown`（未確認）にする。"
+        },
+        "title": {
+          "description": "作業名。作業にも Track にも紐づかなければ、セッションの名前。",
+          "type": "string"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "紐づく作業。作業に紐づいていなければ省く。"
+        }
+      },
+      "required": [
+        "session",
+        "title",
+        "state"
+      ],
+      "type": "object"
+    },
+    "AgentSection": {
+      "description": "区分1つ。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/AgentSectionKind"
+        },
+        "rows": {
+          "description": "最後の観測が新しい順。観測がないものは末尾。",
+          "items": {
+            "$ref": "#/$defs/AgentRow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind",
+        "rows"
+      ],
+      "type": "object"
+    },
+    "AgentSectionKind": {
+      "description": "一覧の区分。[`AgentList::sections`] はこの並びで返す。",
+      "oneOf": [
+        {
+          "const": "needs_action",
+          "description": "対応が必要。開いた判断待ちがある、許可や回答を待っている、失敗した。",
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "動いている。",
+          "type": "string"
+        },
+        {
+          "const": "others",
+          "description": "そのほか。状態を確かめられない（未確認）もの。",
+          "type": "string"
+        },
+        {
+          "const": "outside",
+          "description": "Deck の外で開いたもの（読むだけ）。",
+          "type": "string"
+        },
+        {
+          "const": "finished",
+          "description": "終了。5分以内の観測で終了を確かめたものだけ。",
+          "type": "string"
+        }
+      ]
+    },
+    "Effort": {
+      "description": "推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "ExternalSource": {
+      "description": "観測しているだけのセッションの観測元。",
+      "enum": [
+        "agents_cli",
+        "hook",
+        "transcript"
+      ],
+      "type": "string"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "SessionRole": {
+      "description": "セッションの役割。",
+      "oneOf": [
+        {
+          "const": "work",
+          "description": "作業用。Issue の worktree で実装・調査する。",
+          "type": "string"
+        },
+        {
+          "const": "chat",
+          "description": "普通の会話用。相談・壁打ちに使い、ツールを絞ってリポジトリを書き換えない。",
+          "type": "string"
+        },
+        {
+          "const": "coordinator",
+          "description": "統括 dot。",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionState": {
+      "description": "セッションの状態。`idle` は完了ではない。",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "同時に動かせるプロセスの上限に達していて、起こす順番を待っている。",
+          "type": "string"
+        },
+        {
+          "const": "working",
+          "description": "ターンを処理している（stream-json の `running`）。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_permission",
+          "description": "権限の確認を待っている（`requires_action`）。判断待ちが1つ以上開いている。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_input",
+          "description": "利用者の入力を待っている（質問への回答など）。",
+          "type": "string"
+        },
+        {
+          "const": "idle",
+          "description": "次の送信を待っている（`idle`）。作業の完了を意味しない。",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "中断でターンを止めた。セッションは続けて使える。",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "プロセスが正常に終わった。",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "エラーで終わった。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "観測がない、または解釈できない。",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Agent の一覧。統括 dot のセッションは含めない。",
+  "properties": {
+    "sections": {
+      "description": "行のない区分は含めない。",
+      "items": {
+        "$ref": "#/$defs/AgentSection"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "sections"
+  ],
+  "title": "AgentList",
+  "type": "object"
+}

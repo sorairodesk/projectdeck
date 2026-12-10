@@ -1,0 +1,27 @@
+{
+  "project": "project-deck",
+  "threads": [
+    {
+      "anchor": {
+        "channel": {
+          "data": "project-deck",
+          "kind": "project"
+        }
+      },
+      "created_at": "2026-12-01T09:00:00Z",
+      "id": "th-00000000-0000",
+      "last_post_at": "2026-12-01T10:00:00Z",
+      "latest_media": {
+        "content_type": "image/png",
+        "height": 1080,
+        "kind": "image",
+        "size_bytes": 204800,
+        "width": 1920
+      },
+      "latest_post_id": "tp-00000000-0001",
+      "post_count": 2,
+      "project": "project-deck",
+      "title": "架空のスレッド"
+    }
+  ]
+}

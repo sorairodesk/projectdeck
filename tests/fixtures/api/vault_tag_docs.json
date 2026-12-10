@@ -1,0 +1,11 @@
+{
+  "hits": [
+    {
+      "kind": "markdown",
+      "modified_at": "2026-12-08T09:30:00Z",
+      "path": "notes/merge-queue-plan.md"
+    }
+  ],
+  "project": "project-deck",
+  "tag": "設計"
+}
