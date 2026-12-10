@@ -19,6 +19,7 @@
 mod activity;
 mod agents;
 mod attention;
+mod auth;
 mod base;
 mod cloud;
 mod config;
@@ -37,6 +38,7 @@ mod view;
 mod web;
 mod workspace;
 
+pub use auth::ApiToken;
 pub use base::*;
 pub use cloud::{CLOUD_MCP_PATH, cloud_router};
 pub use config::{

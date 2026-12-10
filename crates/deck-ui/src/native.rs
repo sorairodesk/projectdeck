@@ -79,6 +79,16 @@ fn agent(timeout: Duration) -> ureq::Agent {
     )
 }
 
+/// 環境変数 [`deck_api::TOKEN_FILE_ENV`] のファイルから作る `Authorization` の値。変数がなければ `None`。
+fn authorization() -> Result<Option<String>, ClientError> {
+    let Some(path) = std::env::var_os(deck_api::TOKEN_FILE_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let text = std::fs::read_to_string(&path).map_err(offline)?;
+    let token = deck_api::token_from_file_text(&text).map_err(ClientError::Offline)?;
+    Ok(Some(format!("Bearer {token}")))
+}
+
 fn offline(error: impl std::fmt::Display) -> ClientError {
     ClientError::Offline(error.to_string())
 }
@@ -92,6 +102,11 @@ fn once(base: &str, request: &ClientRequest) -> Result<ClientResponse, ClientErr
     } = wire::build(request);
     let url = format!("{base}{path}");
     let agent = agent(REQUEST_TIMEOUT);
+    let auth = authorization()?;
+    let headers = headers
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .chain(auth.map(|value| ("Authorization".to_string(), value)));
     let result = match method {
         Method::Get => {
             let mut builder = agent.get(&url);
@@ -130,6 +145,14 @@ fn stream(
     let mut parser = SseParser::default();
     loop {
         let mut builder = agent(STREAM_TIMEOUT).get(&url);
+        match authorization() {
+            Ok(Some(value)) => builder = builder.header("Authorization", value),
+            Ok(None) => {}
+            Err(error) => {
+                reply(Err(error));
+                return;
+            }
+        }
         if let Some(id) = &parser.last_event_id {
             builder = builder.header("Last-Event-ID", id);
         }

@@ -13,8 +13,8 @@ use deck_agent::{
 };
 use deck_api::HostId;
 use deck_service::{
-    CloudAccess, CommandLauncher, Deps, Devices, DuetGateway, FileConfig, HostMonitor, MergeQueue,
-    OrcaService, Service, Shell, SlackAccess, SystemClock, SystemDeployer, Workspaces,
+    ApiToken, CloudAccess, CommandLauncher, Deps, Devices, DuetGateway, FileConfig, HostMonitor,
+    MergeQueue, OrcaService, Service, Shell, SlackAccess, SystemClock, SystemDeployer, Workspaces,
     cloud_router, mcp_router, router_with_orca, spawn_background,
 };
 use deck_sources::{
@@ -181,6 +181,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             );
         }
         service.enable_cloud(access)?;
+    }
+    match &config.api_token_file {
+        Some(path) => service.enable_api_token(ApiToken::from_file(path)?)?,
+        None => eprintln!(
+            "deck-service: api_token_file がないので、API に認証をかけない（信頼できる経路だけで使う）"
+        ),
     }
     service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
     for note in config.queue_notes() {

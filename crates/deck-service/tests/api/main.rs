@@ -2,6 +2,7 @@
 
 mod attachments;
 mod attention;
+mod auth;
 mod cloud;
 mod common;
 mod devices;

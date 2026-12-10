@@ -396,6 +396,11 @@ pub struct FileConfig {
     /// `Host` に IP アドレスと `localhost` のほかに許す名前。
     #[serde(default)]
     pub host_names: Vec<String>,
+    /// API のトークンを書いたファイル（本人だけが読める権限にする。中身は32文字以上）。書くと
+    /// `/v2/…` のすべての要求にトークンが要る（`deck_api::AUTH_SESSION_PATH` の説明を見る）。
+    /// 省くと認証はなく、信頼できる経路（loopback と tailnet）だけで使う前提になる。
+    #[serde(default)]
+    pub api_token_file: Option<PathBuf>,
     /// このサービスが動いているホストの名前。
     pub host_id: String,
     /// 作業用セッションの worktree を作る場所（`<ここ>/<リポジトリ名>/issue-<番号>`）。

@@ -40,6 +40,7 @@ use crate::service::{media_error, url_origin};
 use crate::{Intervals, OrcaService, Service, Subscription, orca, view, web};
 
 mod attention;
+mod auth;
 mod devices;
 mod dot;
 mod ideas;
@@ -151,6 +152,7 @@ pub fn router_with_orca(
         .merge(orca::routes(orca))
         .merge(crate::cloud::admin_routes())
         .merge(send_queue_routes())
+        .merge(auth::routes())
         .fallback(move |method: HttpMethod, uri: Uri, headers: HeaderMap| {
             let web_dir = web_dir.clone();
             async move {
@@ -187,6 +189,11 @@ pub fn router_with_orca(
         .layer(middleware::from_fn_with_state(
             service.clone(),
             ui_pick::pick_cors,
+        ))
+        // トークンの検査。`check_host` の内側、CORS と `check_origin` の外側に置く。
+        .layer(middleware::from_fn_with_state(
+            service.clone(),
+            auth::check_token,
         ))
         .layer(middleware::from_fn_with_state(service.clone(), check_host))
         .layer(middleware::from_fn_with_state(service.clone(), add_rev))

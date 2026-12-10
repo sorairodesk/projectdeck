@@ -165,6 +165,8 @@ pub struct Service {
     pub(crate) devices: Devices,
     pub(crate) models: DefaultModels,
     host_names: Vec<String>,
+    /// API のトークン。設定したときだけ `/v2/…` にトークンを求める。
+    api_token: std::sync::OnceLock<crate::auth::ApiToken>,
     /// 画像と版の食い違いを防ぐため、書き込みと削除は `inner` のロックを持ったまま行う。
     icons: IconStore,
     boards: HashMap<ProjectId, BoardRef>,
@@ -535,6 +537,7 @@ impl Service {
             devices: deps.devices,
             models: deps.models,
             host_names: deps.host_names,
+            api_token: std::sync::OnceLock::new(),
             icons: deps.icons,
             boards: deps.boards,
             live: broadcast::channel(LIVE_BUFFER).0,
@@ -605,6 +608,18 @@ impl Service {
     /// `Host` に許す名前。
     pub(crate) fn host_names(&self) -> &[String] {
         &self.host_names
+    }
+
+    /// API（`/v2/…`）にトークンを求める。1回だけ設定できる。
+    pub fn enable_api_token(&self, token: crate::auth::ApiToken) -> Result<(), String> {
+        self.api_token
+            .set(token)
+            .map_err(|_| "API のトークンはもう設定してある".to_string())
+    }
+
+    /// 設定したトークン。`None` なら認証はない。
+    pub(crate) fn api_token(&self) -> Option<&crate::auth::ApiToken> {
+        self.api_token.get()
     }
 
     /// 出さないセッションか。観測しているだけのもののうち、除く範囲の作業フォルダのもの。
