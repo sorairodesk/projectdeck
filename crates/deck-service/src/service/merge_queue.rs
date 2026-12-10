@@ -288,6 +288,11 @@ impl Service {
         }
         let github = &self.queue()?.github;
         let found = github.pr(&config.repo, pr.number().0).map_err(upstream)?;
+        if found.from_fork {
+            return Err(conflict(
+                "fork からの PR はキューに入れられない（人が確かめて GitHub で merge する）",
+            ));
+        }
         match found.state {
             PrState::Open => {}
             PrState::Draft => return Err(conflict("Draft の PR はキューに入れられない")),

@@ -84,6 +84,19 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
             push("--session-id", &new_id()?);
         }
     }
+    // 呼ぶ側の値が `-` で始まると、`claude` は別の指定として読む。設定の検証と同じ決まりをここでも守る。
+    for (flag, value) in [
+        ("--model", &spec.model),
+        ("--permission-mode", &spec.permission_mode),
+        ("--mcp-config", &spec.mcp_config),
+    ] {
+        if value
+            .as_deref()
+            .is_some_and(|v| v.trim().is_empty() || v.starts_with('-'))
+        {
+            return Err(AgentError::Spawn(format!("{flag} の値が不正")));
+        }
+    }
     if let Some(model) = &spec.model {
         push("--model", model);
     }
@@ -216,6 +229,7 @@ pub fn ssh_args_with(
             "SSH の接続先が不正: {destination}"
         )));
     }
+    keys.check().map_err(AgentError::Spawn)?;
     let mut args: Vec<String> = SSH_OPTIONS.map(String::from).into();
     args.extend(keys.args());
     args.extend([
@@ -503,6 +517,31 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             program: program.to_str().unwrap().into(),
         });
         spec
+    }
+
+    #[test]
+    fn refuses_values_that_would_be_read_as_flags_and_bad_ssh_paths() {
+        let dir = TempDir::new();
+        for edit in [
+            (|spec: &mut LaunchSpec| spec.model = Some("--dangerously-skip-permissions".into()))
+                as fn(&mut LaunchSpec),
+            |spec| spec.permission_mode = Some("-x".into()),
+            |spec| spec.mcp_config = Some("--help".into()),
+            |spec| spec.model = Some(" ".into()),
+        ] {
+            let mut spec = remote_spec(dir.path(), Path::new("/c"));
+            spec.remote = None;
+            edit(&mut spec);
+            assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
+        }
+        for path in ["/k h", "/k/%h", "~/.ssh/kh", "relative", "/k\"#x", "/a~b"] {
+            let keys = SshKeys {
+                identity_file: None,
+                known_hosts: Some(path.into()),
+            };
+            assert!(keys.check().is_err(), "{path}");
+            assert!(ssh_args_with(&keys, "mac", "true").is_err(), "{path}");
+        }
     }
 
     #[test]

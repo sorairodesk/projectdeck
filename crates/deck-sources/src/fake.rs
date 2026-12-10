@@ -197,6 +197,8 @@ pub struct FakeQueuePr {
     pub labeled_before: Vec<String>,
     /// 本文。空なら「題 の本文」を返す。
     pub body: String,
+    /// head のブランチが fork にある。
+    pub from_fork: bool,
 }
 
 fn fake_body(pr: &FakeQueuePr) -> String {
@@ -263,6 +265,7 @@ fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr
         labels: pr.labels.clone(),
         merge_sha: (pr.state == deck_api::PrState::Merged).then(|| format!("m{number}")),
         body: fake_body(pr),
+        from_fork: pr.from_fork,
     })
 }
 
@@ -299,9 +302,12 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         number: u32,
     ) -> Result<crate::ReviewMaterial, SourceError> {
         self.with(|repo| {
-            let body = fake_body(fake_pr(repo, number)?);
+            let pr = fake_pr(repo, number)?;
+            let body = fake_body(pr);
+            let from_fork = pr.from_fork;
             Ok(crate::ReviewMaterial {
                 body,
+                from_fork,
                 diff: repo
                     .diffs
                     .get(&number)

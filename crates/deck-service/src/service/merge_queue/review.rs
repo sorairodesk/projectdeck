@@ -34,6 +34,10 @@ const RETRY_SECS: i64 = 600;
 /// PR を読まないため）。
 pub(crate) const DRAFT_QUIET_SECS: i64 = 30 * 60;
 
+/// fork からの PR を読まずに止めたときの理由。
+pub(crate) const FORK_REASON: &str =
+    "fork からの PR は自動では読まない。人が中身を確かめて GitHub で merge してください";
+
 /// 1つのレビューの鍵：`owner/name`（小文字）、PR の番号、読んだ head。
 type JobKey = (String, u32, String);
 
@@ -107,6 +111,11 @@ fn run_review(
             print,
         })
     };
+    if pr.from_fork || material.from_fork {
+        // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
+        // 進められないよう、AI に読ませずに止める。
+        return done(false, FORK_REASON.into(), None);
+    }
     let too_large =
         |what: String| format!("{what}ので、読まずに止めた。人が見てキューに入れてください");
     let diff = match material.diff {
