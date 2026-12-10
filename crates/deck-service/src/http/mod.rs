@@ -180,6 +180,8 @@ pub fn router_with_orca(
         .method_not_allowed_fallback(|| async {
             error_response(invalid("そのメソッドは使えない".into()))
         })
+        // 書き込みの本文の種類。`check_origin` で通した書き込みにも効かせるため、その内側に置く。
+        .layer(middleware::from_fn(check_write_content_type))
         // `check_host` より内側に置く（`layer` は後に足したものが先に動く）。
         .layer(middleware::from_fn_with_state(
             service.clone(),
@@ -369,6 +371,52 @@ fn other_site() -> ApiError {
         kind: ApiErrorKind::Forbidden,
         message: "別のサイトからの書き込みは受けない".into(),
     }
+}
+
+/// ブラウザが事前の確認（CORS preflight）なしに別のサイトへ送れる `Content-Type`。
+const SIMPLE_CONTENT_TYPES: [&str; 3] = [
+    "application/x-www-form-urlencoded",
+    "multipart/form-data",
+    "text/plain",
+];
+
+/// 書き込み（GET・HEAD・OPTIONS 以外）の本文の種類を確かめる。本文があるのに `Content-Type` が
+/// ないもの（`fetch` の `no-cors` で送れる）と、フォームと `text/plain` を 415 で断る。
+/// `Origin` の検査（[`check_origin`]）が古いブラウザや拡張で抜けても、別のサイトのページからは
+/// 事前の確認なしに書き込めないようにする。本文のない書き込み（ボタンの操作）はそのまま通す。
+async fn check_write_content_type(request: Request, next: Next) -> Response {
+    if request.method().is_safe() {
+        return next.run(request).await;
+    }
+    let headers = request.headers();
+    let media_type = headers.get(header::CONTENT_TYPE).map(|value| {
+        value
+            .to_str()
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    });
+    let has_body = headers.contains_key(header::TRANSFER_ENCODING)
+        || headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .is_some_and(|length| length > 0);
+    let refused = match &media_type {
+        Some(media_type) => {
+            media_type.is_empty() || SIMPLE_CONTENT_TYPES.contains(&media_type.as_str())
+        }
+        None => has_body,
+    };
+    if !refused {
+        return next.run(request).await;
+    }
+    let error =
+        invalid("書き込みの本文は application/json（画像・動画はその Content-Type）で送る".into());
+    (StatusCode::UNSUPPORTED_MEDIA_TYPE, axum::Json(error)).into_response()
 }
 
 /// `Origin` がない（ブラウザでないクライアント）か、`Host` と一致する。

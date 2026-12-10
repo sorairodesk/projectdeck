@@ -184,8 +184,6 @@ async fn unacceptable_uploads_leave_nothing_behind() {
     let quicktime = b"\0\0\0\x14ftypqt  0123".as_slice();
     for (content_type, body) in [
         ("image/gif", PNG),
-        ("multipart/form-data; boundary=x", PNG),
-        ("text/plain", PNG),
         ("image/jpeg", PNG),
         ("video/mp4", PNG),
         ("video/mp4", quicktime),
@@ -196,6 +194,10 @@ async fn unacceptable_uploads_leave_nothing_behind() {
             ApiErrorKind::Invalid,
         )
         .await;
+    }
+    // フォームと text/plain は、本文を見る前に断る。
+    for content_type in ["multipart/form-data; boundary=x", "text/plain"] {
+        unsupported(harness.raw(upload(query, content_type, PNG)).await).await;
     }
     let mut announced = upload(query, "image/png", PNG);
     announced.headers_mut().insert(
