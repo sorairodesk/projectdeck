@@ -1,0 +1,23 @@
+name: auto-merge
+
+# develop 向けの PR は、必須チェックが全部通ったら自動で squash merge する。
+# main 向けは対象にしない（昇格は確認してから）。
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  enable:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: 自動マージを有効にする
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"
