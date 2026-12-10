@@ -2,7 +2,7 @@
 
 複数の企画・リポジトリ・コーディングエージェントのセッションを、1つの画面で束ねて回すための開発用ダッシュボードです。
 
-> **開発段階です。** 既存の個人用実装からモジュール単位で移植している最中で、現在移植済みなのは、API の型（`deck-api`）、CLI（`deck-cli`）、エージェントのセッション管理（`deck-agent`）、画面要素の選択部品（`deck-pick`）、SQLite への保存（`deck-store`）、外部からの取得（`deck-sources`）、egui の閲覧窓口（`deck-ui`）、Web の画面（`deck-web`）、サービス本体（`deck-service`）までで、全モジュールが揃いました。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
+> **開発段階です。** API の型（`deck-api`）、CLI（`deck-cli`）、エージェントのセッション管理（`deck-agent`）、画面要素の選択部品（`deck-pick`）、SQLite への保存（`deck-store`）、外部からの取得（`deck-sources`）、egui の閲覧窓口（`deck-ui`）、Web の画面（`deck-web`）、サービス本体（`deck-service`）の全モジュールが揃っています。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
 
 ## 課題と価値
 
@@ -31,7 +31,7 @@ Cargo workspace で、crate ごとに役割を分けています。
 | `deck-pick` | 画面の要素を選んで修正の指示を出す部品 |
 | `deck-entry` | 決まったポートで待ち受け、今の版の deck-service へ中継する入口 |
 
-`apps/apple/DeckKit/Sources/DeckKit/Generated/` には、deck-api の型から生成した Swift のルート定義だけがあります。Apple クライアント本体は未移植です。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
+`apps/apple/DeckKit/Sources/DeckKit/Generated/` には、deck-api の型から生成した Swift のルート定義だけがあります。Apple クライアント本体は、このリポジトリにはまだありません。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
 
 ## 設定
 
@@ -76,17 +76,16 @@ API のトークンを設定すると、`/v2/…` のすべての要求（読み
 
 ## 確認済みの範囲
 
-- `deck-api`（API の型、I/O なし）を移植済みです。型の単体テスト（27件）と準拠テスト（9件。JSON Schema・見本 JSON・Swift ルートの生成物が型と一致すること、見本が Schema に合うことを検査）がローカルで通ることまで確認しています。CI でも同じテストを回します。Swift 側は生成だけで、コンパイルと照合は未確認です
-- `deck-cli`（サービスの API を呼ぶ CLI）を移植済みです。テストは仮の HTTP サービス相手までで、実サービスとはまだつないでいません。接続先の既定は `http://127.0.0.1:18765` で、`--server` 引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です（LAN や tailnet など信頼できる経路での利用を前提にしています）
-- `deck-agent`（コーディングエージェントのセッション管理）を移植済みです。単体テストと、偽の `claude` / `ssh` スクリプト相手のテストが通ることまで確認しています。本物の claude を呼ぶテスト（`--ignored`）と、SSH での起動を本物の端末で確かめることは未実施です
-- `deck-pick`（画面の要素を選んで修正の指示を出す部品）を移植済みです。単体テスト（27件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの動作は未確認です。別のオリジンの画面に付ける単体 bundle（`crates/deck-pick/build.sh`）も入っています
-- `deck-store`（SQLite への保存、バックアップ・復元、旧形式の保存先からの移行、管理コマンド `deck-store-admin`）を移植済みです。単体テストと、一時フォルダに作った保存先・旧形式の見本相手のテスト（合わせて56件）が通ることまで確認しています。Idea の Markdown 保存、Vault 索引、アイコン・添付・ピック画像のファイル保存も含みます（画像ファイルは SQLite のバックアップには含まれません）。実データの移行と、サービス（deck-service）との組み合わせは未確認です
-- `deck-sources`（GitHub・コーディングエージェント・Orca・Slack からの取得と、Issue 作成などの限られた書き込み）を移植済みです。単体テストと、偽のコマンド・一時ディレクトリ相手のテストが通ることまで確認しています。本物の `gh` / `claude` / Orca と本物の会話記録を読むテスト（`--ignored`）は未実施です。見せたくない作業フォルダの除外は既定では空で、設定で場所と名前を渡す形にしています。設定しなければ、そのフォルダの会話も画面に出ます（設定は deck-service が読みます）
-- `deck-ui`（egui の閲覧窓口。Web（WASM）と native の窓（`deck-window`、feature `window`）の両方）を移植済みです。単体テスト（33件）と WASM 向けのビルド確認までで、実画面での表示や実サービスとの接続は未確認です。Web 版は同じオリジンへ接続し、native の窓は接続先の既定が `http://127.0.0.1:18765` で、引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です
-- `deck-web`（Leptos の CSR の Web 画面）を移植済みです。単体テスト（186件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの表示や実サービスとの接続は未確認です。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
-- `deck-service`（HTTP API の本体）を移植済みです。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本物の `gh` / `claude` / Orca / Slack への接続と、画面との組み合わせは未確認です。待ち受けは loopback と `100.64.0.0/10`（Tailscale が使う範囲。CGNAT と共用で、tailnet だけには限りません）のアドレスだけに制限しています。API のトークンは任意で、設定方法は「セキュリティの前提と API のトークン」を見てください
+- `deck-api`（API の型、I/O なし）が入っています。型の単体テスト（27件）と準拠テスト（9件。JSON Schema・見本 JSON・Swift ルートの生成物が型と一致すること、見本が Schema に合うことを検査）がローカルで通ることまで確認しています。CI でも同じテストを回します。Swift 側は生成だけで、コンパイルと照合は未確認です
+- `deck-cli`（サービスの API を呼ぶ CLI）が入っています。テストは仮の HTTP サービス相手までで、実サービスとはまだつないでいません。接続先の既定は `http://127.0.0.1:18765` で、`--server` 引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です（LAN や tailnet など信頼できる経路での利用を前提にしています）
+- `deck-agent`（コーディングエージェントのセッション管理）が入っています。単体テストと、偽の `claude` / `ssh` スクリプト相手のテストが通ることまで確認しています。本物の claude を呼ぶテスト（`--ignored`）と、SSH での起動を本物の端末で確かめることは未実施です
+- `deck-pick`（画面の要素を選んで修正の指示を出す部品）が入っています。単体テスト（27件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの動作は未確認です。別のオリジンの画面に付ける単体 bundle（`crates/deck-pick/build.sh`）も入っています
+- `deck-store`（SQLite への保存、バックアップ・復元、旧形式の保存先からの移行、管理コマンド `deck-store-admin`）が入っています。単体テストと、一時フォルダに作った保存先・旧形式の見本相手のテスト（合わせて56件）が通ることまで確認しています。Idea の Markdown 保存、Vault 索引、アイコン・添付・ピック画像のファイル保存も含みます（画像ファイルは SQLite のバックアップには含まれません）。実データの移行と、サービス（deck-service）との組み合わせは未確認です
+- `deck-sources`（GitHub・コーディングエージェント・Orca・Slack からの取得と、Issue 作成などの限られた書き込み）が入っています。単体テストと、偽のコマンド・一時ディレクトリ相手のテストが通ることまで確認しています。本物の `gh` / `claude` / Orca と本物の会話記録を読むテスト（`--ignored`）は未実施です。見せたくない作業フォルダの除外は既定では空で、設定で場所と名前を渡す形にしています。設定しなければ、そのフォルダの会話も画面に出ます（設定は deck-service が読みます）
+- `deck-ui`（egui の閲覧窓口。Web（WASM）と native の窓（`deck-window`、feature `window`）の両方）が入っています。単体テスト（33件）と WASM 向けのビルド確認までで、実画面での表示や実サービスとの接続は未確認です。Web 版は同じオリジンへ接続し、native の窓は接続先の既定が `http://127.0.0.1:18765` で、引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です
+- `deck-web`（Leptos の CSR の Web 画面）が入っています。単体テスト（186件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの表示や実サービスとの接続は未確認です。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
+- `deck-service`（HTTP API の本体）が入っています。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本物の `gh` / `claude` / Orca / Slack への接続と、画面との組み合わせは未確認です。待ち受けは loopback と `100.64.0.0/10`（Tailscale が使う範囲。CGNAT と共用で、tailnet だけには限りません）のアドレスだけに制限しています。API のトークンは任意で、設定方法は「セキュリティの前提と API のトークン」を見てください
 - 本番の版の切り替え（`deck-entry` と `deploy/deckctl`）は、手元の一時フォルダで、偽の systemctl を相手に「待機の起動での確認 → 切り替え → 戻し」と、切り替えの間も入口への要求が失敗しないことまで確認しています。本物の systemd と本番での切り替えは未実施です
-- 移植はモジュール単位で進め、移植した範囲をここに追記していきます
 
 ## 本番の版の切り替え
 

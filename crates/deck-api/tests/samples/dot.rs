@@ -32,7 +32,7 @@ fn handoff() -> Handoff {
         done: vec!["Issue #44 を作った".into()],
         open: vec!["段1 の担当を決める".into()],
         changes: vec!["docs/architecture.md を足した".into()],
-        verification: vec!["just check は通った".into()],
+        verification: vec!["cargo test は通った".into()],
         policies: vec!["develop へは squash merge".into()],
         unknowns: vec!["swift test を CI で回せるか".into()],
     }

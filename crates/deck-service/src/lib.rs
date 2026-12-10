@@ -13,8 +13,6 @@
 //!   読んで dot に送れるようにする。設定は [`FileConfig`] の `duet_gateway`。
 //! - クラウド接続：クラウドのエージェントに、印を付けた Track の分だけ Deck の MCP を使わせる。
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
-//!
-//! 旧実装の常時起動のサービス（`prototype/`）はそのまま動かす。
 
 mod activity;
 mod agents;

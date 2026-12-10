@@ -132,7 +132,7 @@ Deck の画面では、この囲みの中の行が押せるボタンになり、
 
 ## 区画のロック
 
-企画のリポジトリに区画の表（Project Deck では `lanes.toml`）があるときは、作業を始める前に、その作業で触る区画を決めて、`create_track` か `start_track_session` の `lanes` に書いてください。区画の名前は表のとおりに書きます。
+企画のリポジトリに区画の表（区画の名前と、それぞれが持つファイルの範囲）があるときは、作業を始める前に、その作業で触る区画を決めて、`create_track` か `start_track_session` の `lanes` に書いてください。区画の名前は表のとおりに書きます。
 
 - 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業します。作業を始めた Track は、PR が merge か close されるまで（PR がなければ Done の列に入るまで）区画を持ちます。共有の区画（`api`、`store.schema`、`docs`、`ci`）も同じです。
 - `start_track_session` で始めようとした区画がほかの Track に使われていると、作業は始まらず、`status` が `waiting` の結果が返ります。Deck は使っている Track を前の Track にし、その PR が merge か close されたら、渡した指示で自動で始めます。同じ作業を重ねて始めないでください。

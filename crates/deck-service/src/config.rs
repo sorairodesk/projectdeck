@@ -332,9 +332,8 @@ pub struct MergeQueueSettings {
     /// 前の版の項目（main を進める決め方）。読んで使わない。
     #[serde(default)]
     pub promote: Option<serde_json::Value>,
-    /// 前の版の項目（誰が merge するか）。今は GitHub Actions のワークフロー
-    /// （`.github/workflows/merge-queue.yml`）だけが merge するので、`deck` と書いてあっても
-    /// Actions のキューに渡す。
+    /// 前の版の項目（誰が merge するか）。今は対象のリポジトリの GitHub Actions のキューのワークフロー
+    /// だけが merge するので、`deck` と書いてあっても Actions のキューに渡す。
     #[serde(default)]
     pub merged_by: Option<QueueMerger>,
     /// キューに入れるときに PR に付けるラベル。ワークフローの `QUEUE_LABEL` と同じにする。省くと `queue`。
@@ -931,7 +930,7 @@ impl FileConfig {
                 .collect();
                 (!old.is_empty()).then(|| {
                     format!(
-                        "merge_queue の {}/{} の {} は使わない（merge は Actions のキュー、本番投入は deploy ワークフローが行う）。消してよい",
+                        "merge_queue の {}/{} の {} は使わない（merge は Actions のキューが行い、本番投入はキューの外で行う）。消してよい",
                         queue.repo.owner,
                         queue.repo.name,
                         old.join("、")

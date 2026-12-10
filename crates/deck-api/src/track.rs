@@ -166,7 +166,7 @@ pub struct Track {
     /// 前の Track がすべて終わったら、作業のセッションを自動で始める設定。始めないなら省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_start: Option<AutoStart>,
-    /// 作業で触る区画（企画のリポジトリの `lanes.toml` の区画の名前）。決めていなければ省く。
+    /// 作業で触る区画（企画のリポジトリの区画の表にある名前）。決めていなければ省く。
     /// 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lanes: Vec<String>,

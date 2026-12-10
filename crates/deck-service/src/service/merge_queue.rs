@@ -1,11 +1,11 @@
-//! マージキュー（[`deck_api::MergeQueueEntry`]）。merge は GitHub Actions のキュー
-//! （`.github/workflows/merge-queue.yml`）が行い、Deck は PR にキューのラベルを付けるだけにする
-//! （2026-12-08 利用者の決定「Deck でのキューはなくそう」）。
+//! マージキュー（[`deck_api::MergeQueueEntry`]）。merge は対象のリポジトリの GitHub Actions のキューの
+//! ワークフロー（キューのラベル `QUEUE_LABEL` を見るもの。このリポジトリには置かない）が行い、Deck は
+//! PR にキューのラベルを付けるだけにする（Deck の中で merge の順番を持たない）。
 //!
 //! キューに入れるのは利用者（カードの「キューに入れる」）、統括 dot の `enqueue_pr`、または
 //! `auto_enqueue` の前の段（[`review`]：独立レビュー → 統括 bot の判断）。どれも PR にラベルを付けて
-//! 件を記録する。ラベルを付けた順に、CI が通り次第 merge するのはワークフローで、develop の CI のあとに
-//! 本番へ入れるのは deploy ワークフロー。
+//! 件を記録する。ラベルを付けた順に、CI が通り次第 merge するのはワークフローで、本番へ入れるのは
+//! キューの外（Deck 自身なら `deploy/deckctl` での版の切り替え）。
 //!
 //! 定期の処理（[`Service::advance_merge_queue`]）は、リポジトリごとに件を PR の様子に合わせるだけにする：
 //! merge されたら merge 済み、動いているサービスの版がそれを含んだら本番に投入済み、閉じたら・ラベルが
@@ -57,14 +57,15 @@ pub struct QueueRepo {
     pub review_parallel: usize,
 }
 
-/// 動いているサービスの版を調べる。本物は [`SystemDeployer`]。本番投入そのものは deploy ワークフローが
-/// 行うので、Deck は版を読むだけにする。
+/// 動いているサービスの版を調べる。本物は [`SystemDeployer`]。本番投入そのものはキューの外で行うので、
+/// Deck は版を読むだけにする。
 pub trait Deployer: Send + Sync {
     /// 動いているサービスの版（コミット）。分からなければ `None`。
     fn running_sha(&self) -> Option<String>;
 }
 
-/// 版を実行ファイルのパス（`releases/<コミット>/bin/deck-service`）から読む。
+/// 動いている版のコミットを、実行ファイルのある版のフォルダ（`releases/<版>/bin/deck-service`）から読む
+/// （[`release_of`]）。
 #[derive(Debug, Default)]
 pub struct SystemDeployer;
 
@@ -74,14 +75,25 @@ impl Deployer for SystemDeployer {
     }
 }
 
-/// `…/releases/<コミット>/bin/deck-service` の `<コミット>`。
+/// `…/releases/<版>/bin/deck-service` の版のコミット。`deploy/deckctl install` が版のフォルダに書く
+/// `release.json` の `commit` を読む。`release.json` がないか `commit` がなければ、版の名前がコミットの
+/// 形（16進）のときだけ、その名前をコミットとみなす。
 pub(crate) fn release_of(path: &std::path::Path) -> Option<String> {
-    let parts: Vec<&str> = path.iter().filter_map(|p| p.to_str()).collect();
-    let at = parts.iter().position(|p| *p == "releases")?;
-    let sha = parts.get(at + 1)?;
-    sha.chars()
-        .all(|c| c.is_ascii_hexdigit())
-        .then(|| sha.to_string())
+    let bin = path.parent()?;
+    let release = bin.parent()?;
+    if bin.file_name()? != "bin" || release.parent()?.file_name()? != "releases" {
+        return None;
+    }
+    let is_commit = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit());
+    let recorded = std::fs::read_to_string(release.join("release.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|info| info["commit"].as_str().map(str::to_string))
+        .filter(|commit| is_commit(commit));
+    recorded.or_else(|| {
+        let name = release.file_name()?.to_str()?;
+        is_commit(name).then(|| name.to_string())
+    })
 }
 
 /// マージキューに要るもの。[`MergeQueue::new`] で作り、サービスを作ったあとに
@@ -615,7 +627,7 @@ impl Service {
     }
 
     /// merge 済みの件のうち、動いているサービスの版が merge のコミットを含むようになったものを「本番に
-    /// 投入済み」にする。本番投入は deploy ワークフローが行う。動いている版が分からないときは何もしない
+    /// 投入済み」にする。本番投入はキューの外で行う。動いている版が分からないときは何もしない
     /// （「本番待ち」とも言わない）。同じ版で含まないと分かった件は、版が変わるまで聞き直さない。
     fn observe_deployed(
         &self,

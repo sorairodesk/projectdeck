@@ -587,6 +587,18 @@ fn reads_the_release_from_the_executable_path() {
         release_of(std::path::Path::new("/usr/bin/deck-service")),
         None
     );
+    // deckctl の版の名前はコミットの形でないので、版のフォルダの release.json の commit を読む。
+    let home = tempfile::tempdir().unwrap();
+    let release = home.path().join("releases/2026-12-11-abc1234");
+    std::fs::create_dir_all(release.join("bin")).unwrap();
+    let exe = release.join("bin/deck-service");
+    assert_eq!(release_of(&exe), None);
+    std::fs::write(
+        release.join("release.json"),
+        r#"{ "version": "2026-12-11-abc1234", "commit": "abc1234def", "built_at": "x" }"#,
+    )
+    .unwrap();
+    assert_eq!(release_of(&exe).as_deref(), Some("abc1234def"));
 }
 
 #[test]
