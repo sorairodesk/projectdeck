@@ -1,0 +1,13 @@
+{
+  "project": "project-deck",
+  "tags": [
+    {
+      "count": 3,
+      "name": "設計"
+    },
+    {
+      "count": 1,
+      "name": "進捗/週"
+    }
+  ]
+}

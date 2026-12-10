@@ -1,0 +1,36 @@
+{
+  "$defs": {
+    "AttachmentId": {
+      "description": "会話に添付する画像の ID。サービスが\n`at{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "発言を送る（`POST /v2/sessions/{session}/messages`）。",
+  "properties": {
+    "attachments": {
+      "description": "添える画像。[`crate::SessionRoute::UploadAttachment`] で上げた ID を、添える順に並べる。省くと\n添付なしで、今までの動きのまま。[`crate::MAX_ATTACHMENTS_PER_SEND`] 件まで。同じ ID の重複、\n知らない ID、すでに別の発言に添えた ID は `invalid`。`text` が空（空白だけも含む）でも、`attachments` が1件以上\nあれば送れる（写真だけの発言。`text` と `attachments` の両方が空なら今までどおり `invalid`）。ルートが `SendMessage`・\n`SendCoordinatorMessage`・`SendThreadMessage` のどれでも同じ。",
+      "items": {
+        "$ref": "#/$defs/AttachmentId"
+      },
+      "type": "array"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey",
+      "description": "同じ鍵の再送は、最初の結果を返して二重に送らない。CLI には同じ仕組みがないので、サービスで止める。"
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "text",
+    "idempotency_key"
+  ],
+  "title": "SendRequest",
+  "type": "object"
+}

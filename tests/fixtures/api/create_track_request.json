@@ -1,0 +1,22 @@
+{
+  "column": "todo",
+  "idempotency_key": "9b2d6c1e-track-0001",
+  "links": [
+    {
+      "data": {
+        "number": 127,
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      },
+      "kind": "issue"
+    }
+  ],
+  "priority": "p1",
+  "project": "project-deck",
+  "tags": [
+    "web"
+  ],
+  "title": "Track の API を足す"
+}

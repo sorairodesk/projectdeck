@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/projects/{project}/vault/doc`：書類を保存する。\n\n`version` が今の版と違えば上書きせず `conflict`。ただし今の中身が `text` と同じなら（再送）、そのまま\n返す。ファイルが消えていれば `not_found`。",
+  "properties": {
+    "path": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    },
+    "version": {
+      "description": "開いたときの [`VaultDoc::version`]。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "path",
+    "text",
+    "version"
+  ],
+  "title": "SaveVaultDocRequest",
+  "type": "object"
+}

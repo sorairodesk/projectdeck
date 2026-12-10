@@ -1,0 +1,52 @@
+{
+  "generated_at": "2026-12-08T07:00:30Z",
+  "hosts": [
+    {
+      "cpu": {
+        "cores": 16,
+        "load_1m_centi": 712,
+        "used_permille": 412
+      },
+      "disk": {
+        "free_mib": 552649,
+        "mount": "/",
+        "total_mib": 953869
+      },
+      "host": "deck-server",
+      "measured_at": "2026-12-08T07:00:00Z",
+      "name": "deck-server",
+      "reachable": true,
+      "runner": "busy",
+      "service": true,
+      "work_sessions": 2
+    },
+    {
+      "cpu": {
+        "cores": 8,
+        "load_1m_centi": 35
+      },
+      "disk": {
+        "free_mib": 301200,
+        "mount": "/home",
+        "total_mib": 476940
+      },
+      "error": "laptop に SSH でつながらない: Connection timed out",
+      "host": "laptop",
+      "measured_at": "2026-12-08T06:59:00Z",
+      "name": "Laptop",
+      "reachable": false,
+      "runner": "idle",
+      "service": false,
+      "work_sessions": 0
+    }
+  ],
+  "projects": [
+    {
+      "hosts": [
+        "deck-server",
+        "laptop"
+      ],
+      "project": "project-deck"
+    }
+  ]
+}

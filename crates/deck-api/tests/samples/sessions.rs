@@ -1,0 +1,315 @@
+//! sessions の見本。値はすべて架空。
+
+use deck_api::*;
+use serde_json::Value;
+
+use super::{Case, NOW, at, case, envelope, schema, session_external, session_owned, work_ref};
+
+fn usage() -> Usage {
+    Usage {
+        input_tokens: 1200,
+        output_tokens: 340,
+        cache_read_tokens: 56000,
+        cost_usd: 0.0425,
+    }
+}
+
+/// 画像を添えて送った利用者の発言。
+fn photo_message() -> ConversationMessage {
+    ConversationMessage {
+        attachments: vec![AttachmentRef {
+            id: AttachmentId("at00000000-0000000000000001".into()),
+            content_type: "image/jpeg".into(),
+            size_bytes: 1_536_000,
+            width: 4032,
+            height: 3024,
+        }],
+        session: session_owned().id,
+        seq: 10,
+        role: MessageRole::User,
+        blocks: vec![ContentBlock::Text(TextBlock {
+            text: "この画面の崩れを直してください".into(),
+        })],
+        at: at("2026-12-09T09:00:00Z"),
+        turn_id: None,
+        uuid: None,
+        parent_uuid: None,
+        parent_tool_use_id: None,
+    }
+}
+
+fn message() -> ConversationMessage {
+    ConversationMessage {
+        attachments: Vec::new(),
+        session: session_owned().id,
+        seq: 12,
+        role: MessageRole::Assistant,
+        blocks: vec![
+            ContentBlock::Omitted(OmittedBlock {
+                reason: OmitReason::Thinking,
+                block_id: None,
+            }),
+            ContentBlock::Text(TextBlock {
+                text: "Cargo.toml に workspace を足します。".into(),
+            }),
+            ContentBlock::ToolUse(ToolUseBlock {
+                block_id: BlockId("blk-12-2".into()),
+                tool_use_id: "toolu_01".into(),
+                name: "Edit".into(),
+                input_preview: "{\"file_path\":\"Cargo.toml\"".into(),
+                truncation: Some(Truncation {
+                    shown_chars: 25,
+                    total_bytes: 912,
+                }),
+            }),
+        ],
+        at: at("2026-12-01T09:29:48Z"),
+        turn_id: Some(TurnId("turn-5".into())),
+        uuid: Some("b7e0c1d2-0000-4000-8000-000000000012".into()),
+        parent_uuid: Some("b7e0c1d2-0000-4000-8000-000000000011".into()),
+        parent_tool_use_id: None,
+    }
+}
+
+fn tool_result_message() -> ConversationMessage {
+    ConversationMessage {
+        attachments: Vec::new(),
+        session: session_owned().id,
+        seq: 13,
+        role: MessageRole::User,
+        blocks: vec![
+            ContentBlock::ToolResult(ToolResultBlock {
+                block_id: BlockId("blk-13-0".into()),
+                tool_use_id: "toolu_01".into(),
+                is_error: false,
+                preview: "The file Cargo.toml has been updated.".into(),
+                truncation: None,
+            }),
+            ContentBlock::Attachment(AttachmentBlock {
+                block_id: BlockId("blk-13-1".into()),
+                media_type: "image/png".into(),
+                total_bytes: 48213,
+            }),
+            ContentBlock::Omitted(OmittedBlock {
+                reason: OmitReason::Detail,
+                block_id: Some(BlockId("blk-13-2".into())),
+            }),
+        ],
+        at: at("2026-12-01T09:29:55Z"),
+        turn_id: Some(TurnId("turn-5".into())),
+        uuid: None,
+        parent_uuid: None,
+        parent_tool_use_id: Some("toolu_00".into()),
+    }
+}
+
+pub fn cases() -> Vec<Case> {
+    let binding = WorkBinding {
+        target: BindingTarget::Work(work_ref()),
+        session: session_owned().id,
+    };
+    vec![
+        case("event_session_updated", envelope(1203, DeckEvent::SessionUpdated(session_owned()))),
+        case("event_binding_added", envelope(1204, DeckEvent::BindingAdded(binding.clone()))),
+        case("event_binding_removed", envelope(1205, DeckEvent::BindingRemoved(binding))),
+        case("event_message_appended", envelope(1206, DeckEvent::MessageAppended(message()))),
+        case(
+            "event_message_delta",
+            envelope(
+                1207,
+                DeckEvent::MessageDelta(MessageDelta {
+                    session: session_owned().id,
+                    turn_id: Some(TurnId("turn-6".into())),
+                    text: "workspace を".into(),
+                }),
+            ),
+        ),
+        case(
+            "event_turn_finished",
+            envelope(
+                1208,
+                DeckEvent::TurnFinished(TurnFinished {
+                    session: session_owned().id,
+                    turn_id: Some(TurnId("turn-5".into())),
+                    is_error: false,
+                    stop_reason: Some("end_turn".into()),
+                    duration_ms: 18250,
+                    usage: usage(),
+                }),
+            ),
+        ),
+        case(
+            "agent_list",
+            AgentList {
+                sections: vec![
+                    AgentSection {
+                        kind: AgentSectionKind::NeedsAction,
+                        rows: vec![AgentRow {
+                            session: SessionId("session-work".into()),
+                            project: Some("Project Deck".into()),
+                            work: Some(work_ref()),
+                            title: "段0の骨組みを作る".into(),
+                            preview: Some("どちらの案にしますか。".into()),
+                            state: SessionState::WaitingInput,
+                            observed_at: Some(at(NOW)),
+                            model: Some("sonnet".into()),
+                            effort: Some(Effort::High),
+                            role: Some(SessionRole::Work),
+                            outside: None,
+                        }],
+                    },
+                    AgentSection {
+                        kind: AgentSectionKind::Outside,
+                        rows: vec![AgentRow {
+                            session: SessionId("session-terminal".into()),
+                            project: None,
+                            work: None,
+                            title: "example-host の端末".into(),
+                            preview: None,
+                            state: SessionState::Unknown,
+                            observed_at: None,
+                            model: None,
+                            effort: None,
+                            role: None,
+                            outside: Some(ExternalSource::Hook),
+                        }],
+                    },
+                ],
+            },
+        ),
+        case(
+            "session_response_owned",
+            SessionResponse {
+                generated_at: at(NOW),
+                session: session_owned(),
+            },
+        ),
+        case(
+            "session_response_external",
+            SessionResponse {
+                generated_at: at(NOW),
+                session: session_external(),
+            },
+        ),
+        case(
+            "message_page",
+            MessagePage {
+                session: session_owned().id,
+                messages: vec![photo_message(), message(), tool_result_message()],
+                has_more: false,
+            },
+        ),
+        case(
+            "chat_page",
+            ChatPage::from_messages(&MessagePage {
+                session: session_owned().id,
+                messages: vec![photo_message(), message(), tool_result_message()],
+                has_more: false,
+            }),
+        ),
+        case(
+            "block_body",
+            BlockBody {
+                block_id: BlockId("blk-12-2".into()),
+                media_type: "application/json".into(),
+                text: "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\",\"new_string\":\"[workspace]\"}".into(),
+            },
+        ),
+        case(
+            "send_request",
+            SendRequest {
+                text: "続けてください".into(),
+                attachments: Vec::new(),
+                idempotency_key: IdempotencyKey("9b2d6c1e-send-0001".into()),
+            },
+        ),
+        case(
+            "send_request_with_attachments",
+            SendRequest {
+                text: "この画面の崩れを直してください".into(),
+                attachments: vec![
+                    AttachmentId("at00000000-0000000000000001".into()),
+                    AttachmentId("at00000000-0000000000000002".into()),
+                ],
+                idempotency_key: IdempotencyKey("9b2d6c1e-send-0002".into()),
+            },
+        ),
+        case(
+            "attachment_ref",
+            AttachmentRef {
+                id: AttachmentId("at00000000-0000000000000001".into()),
+                content_type: "image/heic".into(),
+                size_bytes: 2_048_000,
+                width: 4032,
+                height: 3024,
+            },
+        ),
+        case(
+            "attachment_upload_query",
+            AttachmentUploadQuery {
+                idempotency_key: IdempotencyKey("9b2d6c1e-attach-0001".into()),
+            },
+        ),
+        case(
+            "send_outcome",
+            SendOutcome {
+                turn_id: Some(TurnId("turn-6".into())),
+                queued: true,
+                duplicate: false,
+            },
+        ),
+        case(
+            "start_session_request",
+            StartSessionRequest {
+                role: SessionRole::Chat,
+                target: BindingTarget::Project(ProjectId("project-deck".into())),
+                prompt: Some("段1の分担を相談したい".into()),
+                model: Some("sonnet".into()),
+                effort: Some(Effort::Medium),
+                idempotency_key: IdempotencyKey("9b2d6c1e-start-0001".into()),
+            },
+        ),
+        case(
+            "fork_session_request",
+            ForkSessionRequest {
+                prompt: None,
+                idempotency_key: IdempotencyKey("9b2d6c1e-fork-0001".into()),
+            },
+        ),
+        case(
+            "binding_request",
+            BindingRequest {
+                binding: WorkBinding {
+                    target: BindingTarget::Work(work_ref()),
+                    session: session_external().id,
+                },
+                idempotency_key: IdempotencyKey("9b2d6c1e-bind-0001".into()),
+            },
+        ),
+        case(
+            "work_binding",
+            WorkBinding {
+                target: BindingTarget::Work(work_ref()),
+                session: session_external().id,
+            },
+        ),
+    ]
+}
+
+pub fn root_schemas() -> Vec<(String, Value)> {
+    vec![
+        schema::<AgentList>(),
+        schema::<SessionResponse>(),
+        schema::<MessagePage>(),
+        schema::<ChatPage>(),
+        schema::<BlockBody>(),
+        schema::<SendRequest>(),
+        schema::<SendOutcome>(),
+        schema::<AttachmentRef>(),
+        schema::<AttachmentUploadQuery>(),
+        schema::<StartSessionRequest>(),
+        schema::<ForkSessionRequest>(),
+        schema::<BindingRequest>(),
+        schema::<WorkBinding>(),
+    ]
+}

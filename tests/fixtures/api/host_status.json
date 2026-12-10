@@ -1,0 +1,95 @@
+{
+  "cpu": {
+    "cores": 16,
+    "deck_permille": 305,
+    "frequency_mhz": 3800,
+    "load_1m_centi": 712,
+    "model": "AMD Ryzen 7 7700",
+    "temperature_c": 64,
+    "used_permille": 412
+  },
+  "disks": [
+    {
+      "mount": "/",
+      "total_mib": 953869,
+      "used_mib": 401220
+    }
+  ],
+  "generated_at": "2026-12-07T03:10:00Z",
+  "gpus": [
+    {
+      "clock_mhz": 210,
+      "deck_memory_mib": 0,
+      "fan_percent": 0,
+      "index": 0,
+      "memory_total_mib": 16380,
+      "memory_used_mib": 812,
+      "name": "NVIDIA GeForce RTX 4060 Ti",
+      "power_w": 14,
+      "temperature_c": 41,
+      "utilization_percent": 3
+    }
+  ],
+  "host": "deck-server",
+  "host_name": "deck-server",
+  "jobs": [
+    {
+      "busiest_command": "rustc",
+      "busy": true,
+      "cpu_permille": 3400,
+      "kind": "ci",
+      "label": "GitHub Actions の runner",
+      "memory_mib": 5210,
+      "pid": 2210,
+      "processes": 14,
+      "started_at": "2026-12-06T22:01:00Z"
+    },
+    {
+      "busiest_command": "cargo",
+      "busy": true,
+      "cpu_permille": 1150,
+      "kind": "session",
+      "label": "稼働状況の画面",
+      "memory_mib": 2480,
+      "pid": 48211,
+      "processes": 5,
+      "project": "project-deck",
+      "role": "work",
+      "session": "7c0f2a64-0d1e-4b6a-9b8e-1f2a3b4c5d6e",
+      "session_state": "working",
+      "started_at": "2026-12-07T02:58:00Z"
+    },
+    {
+      "busy": true,
+      "cpu_permille": 20,
+      "kind": "service",
+      "label": "deck-service",
+      "memory_mib": 96,
+      "pid": 1042,
+      "processes": 1,
+      "started_at": "2026-12-07T01:10:00Z"
+    },
+    {
+      "busy": false,
+      "cpu_permille": 0,
+      "kind": "session",
+      "label": "Swift 版の確認",
+      "memory_mib": 0,
+      "processes": 0,
+      "project": "project-deck",
+      "remote_host": "macbook",
+      "role": "work",
+      "session": "0b8e2d1c-5a4f-4e3d-8c2b-9a0f1e2d3c4b",
+      "session_state": "queued"
+    }
+  ],
+  "live_processes": 3,
+  "max_live_processes": 8,
+  "memory": {
+    "deck_mib": 9120,
+    "swap_total_mib": 8191,
+    "swap_used_mib": 0,
+    "total_mib": 63420,
+    "used_mib": 21830
+  }
+}

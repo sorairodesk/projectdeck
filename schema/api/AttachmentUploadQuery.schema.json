@@ -1,0 +1,20 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "画像の投稿（`POST /v2/attachments`）の問い合わせ文字列。",
+  "properties": {
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "AttachmentUploadQuery",
+  "type": "object"
+}

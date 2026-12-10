@@ -1,0 +1,57 @@
+{
+  "$defs": {
+    "SendOutcome": {
+      "description": "送信の結果。",
+      "properties": {
+        "duplicate": {
+          "description": "同じ `idempotency_key` で受け付け済みだった。",
+          "type": "boolean"
+        },
+        "queued": {
+          "description": "作業中に送ったので、今のターンのあとに処理する。",
+          "type": "boolean"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "queued",
+        "duplicate"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "TurnId": {
+      "description": "送信で始まったターンの ID。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/threads/{thread}/messages` の応答。",
+  "properties": {
+    "outcome": {
+      "$ref": "#/$defs/SendOutcome"
+    },
+    "session": {
+      "$ref": "#/$defs/SessionId",
+      "description": "発言を受けた、スレッドのセッション。"
+    }
+  },
+  "required": [
+    "session",
+    "outcome"
+  ],
+  "title": "ThreadSendOutcome",
+  "type": "object"
+}

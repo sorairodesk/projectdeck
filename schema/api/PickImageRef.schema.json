@@ -1,0 +1,67 @@
+{
+  "$defs": {
+    "PickImageId": {
+      "description": "UI の指示に貼った画像の ID。サービスが\n`pi{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "ReportMedia": {
+      "description": "報告の動画か画像。本体と縮小版は別のルートで取る。",
+      "properties": {
+        "content_type": {
+          "description": "[`REPORT_CONTENT_TYPES`] のどれか。",
+          "type": "string"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "$ref": "#/$defs/ReportMediaKind"
+        },
+        "size_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "kind",
+        "content_type",
+        "size_bytes",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "ReportMediaKind": {
+      "enum": [
+        "video",
+        "image"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "貼った画像への参照。本体は `GET /v2/ui-pick-images/{image}` で取る。",
+  "properties": {
+    "id": {
+      "$ref": "#/$defs/PickImageId"
+    },
+    "media": {
+      "$ref": "#/$defs/ReportMedia",
+      "description": "種類・バイト数・幅と高さ。`kind` は常に画像。"
+    }
+  },
+  "required": [
+    "id",
+    "media"
+  ],
+  "title": "PickImageRef",
+  "type": "object"
+}

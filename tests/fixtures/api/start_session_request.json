@@ -1,0 +1,11 @@
+{
+  "effort": "medium",
+  "idempotency_key": "9b2d6c1e-start-0001",
+  "model": "sonnet",
+  "prompt": "段1の分担を相談したい",
+  "role": "chat",
+  "target": {
+    "data": "project-deck",
+    "kind": "project"
+  }
+}

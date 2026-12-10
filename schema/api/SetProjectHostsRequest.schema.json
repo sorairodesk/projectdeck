@@ -1,0 +1,130 @@
+{
+  "$defs": {
+    "DataHostChoice": {
+      "description": "企画の作業フォルダと書類の置き場所を、どの PC に置くか。",
+      "oneOf": [
+        {
+          "description": "決めない：作業フォルダは `claude` を動かす PC に置く。書類の置き場所はサービスの PC。",
+          "properties": {
+            "kind": {
+              "const": "auto",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "サービスの PC（設定の `worktree_root` と `repos`）。",
+          "properties": {
+            "kind": {
+              "const": "service",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "この端末（端末の設定の `worktree_root` と `repos`）。SSH の接続先がある端末だけ選べる。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/HostId"
+            },
+            "kind": {
+              "const": "device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HostId": {
+      "description": "セッションが動くホスト（例: `deck-server`）。",
+      "type": "string"
+    },
+    "WorkHostChoice": {
+      "description": "企画の作業用のセッションを、どの端末で動かすか。",
+      "oneOf": [
+        {
+          "description": "決めない：印が立っていて作業用のセッションを動かせる端末のうち設定で最初のもの、なければ\nサービスの PC（[`DeviceList::work_host`]）。",
+          "properties": {
+            "kind": {
+              "const": "auto",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "いつもサービスの PC で動かす。",
+          "properties": {
+            "kind": {
+              "const": "service",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "この端末で動かす。端末の印が下りている、または設定から消えたときは、サービスの PC で動かす。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/HostId"
+            },
+            "kind": {
+              "const": "device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "企画の端末を決める（`POST /v2/projects/{project}/hosts`）。省いた項目は変えない。値を置き換える\nだけなので、鍵を持たない。どちらも `auto` にすると決めていない状態に戻す。設定にない端末は `not_found`、\nSSH の接続先がない端末は `conflict`。データの PC を変えても、今ある作業フォルダは動かさない。",
+  "properties": {
+    "data": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/DataHostChoice"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "work": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkHostChoice"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "title": "SetProjectHostsRequest",
+  "type": "object"
+}

@@ -1,0 +1,100 @@
+{
+  "$defs": {
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "VaultFileKind": {
+      "description": "Vault のファイルの種類。拡張子で決める。",
+      "oneOf": [
+        {
+          "const": "markdown",
+          "description": "`.md`・`.markdown`。",
+          "type": "string"
+        },
+        {
+          "const": "text",
+          "description": "そのほかの文章（`.txt`、`.json`、`.toml`、ソースコードなど）。",
+          "type": "string"
+        },
+        {
+          "const": "image",
+          "description": "画像（`.png`・`.jpg`・`.gif`・`.webp`・`.svg`）。",
+          "type": "string"
+        },
+        {
+          "const": "pdf",
+          "description": "`.pdf`。",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "それ以外。中身は `GetVaultFile` で読む。",
+          "type": "string"
+        }
+      ]
+    },
+    "VaultHit": {
+      "description": "検索やタグで見つかった書類1つ。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/VaultFileKind"
+        },
+        "modified_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "path": {
+          "type": "string"
+        },
+        "snippet": {
+          "description": "本文の中で最初に当たったところの前後（改行は空白にする）。パスだけで当たったときやタグの一覧では\n省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "modified_at"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/vault/search` の応答。",
+  "properties": {
+    "hits": {
+      "description": "新しく書き換わった順（同じならパスの順）。",
+      "items": {
+        "$ref": "#/$defs/VaultHit"
+      },
+      "type": "array"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectId"
+    },
+    "query": {
+      "description": "受け取った語（前後の空白を除く）。",
+      "type": "string"
+    },
+    "truncated": {
+      "description": "数の上限で切った。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "project",
+    "query",
+    "hits"
+  ],
+  "title": "VaultSearchResult",
+  "type": "object"
+}

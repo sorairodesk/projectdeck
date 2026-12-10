@@ -1,0 +1,409 @@
+{
+  "$defs": {
+    "AttachmentBlock": {
+      "description": "添付。本文は [`crate::SessionRoute::GetBlock`] で取る。",
+      "properties": {
+        "block_id": {
+          "$ref": "#/$defs/BlockId"
+        },
+        "media_type": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "block_id",
+        "media_type",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "AttachmentId": {
+      "description": "会話に添付する画像の ID。サービスが\n`at{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "AttachmentRef": {
+      "description": "上げた画像への参照。",
+      "properties": {
+        "content_type": {
+          "description": "[`ATTACHMENT_CONTENT_TYPES`] のうち heic 以外（heic は上げたときに jpeg へ変換する）。",
+          "type": "string"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "size_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "content_type",
+        "size_bytes",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "BlockId": {
+      "description": "会話の中の省略した本文（ツールの入出力、添付）の ID。本文は別のルートで取る。",
+      "type": "string"
+    },
+    "ContentBlock": {
+      "description": "発言の中身の1区切り。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextBlock"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ToolUseBlock"
+            },
+            "kind": {
+              "const": "tool_use",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ToolResultBlock"
+            },
+            "kind": {
+              "const": "tool_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AttachmentBlock"
+            },
+            "kind": {
+              "const": "attachment",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/OmittedBlock"
+            },
+            "kind": {
+              "const": "omitted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ConversationMessage": {
+      "description": "会話の発言。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "attachments": {
+          "description": "この発言に添えた画像（[`crate::SendRequest::attachments`] で送ったもの）。添えていなければ空で、\nJSON では省く。本体は [`crate::SessionRoute::GetAttachment`] で取る。ツールの結果や CLI の\n会話の記録から読む発言には付かない。",
+          "items": {
+            "$ref": "#/$defs/AttachmentRef"
+          },
+          "type": "array"
+        },
+        "blocks": {
+          "items": {
+            "$ref": "#/$defs/ContentBlock"
+          },
+          "type": "array"
+        },
+        "parent_tool_use_id": {
+          "description": "サブエージェントの発言なら、それを呼んだツールの ID。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "parent_uuid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/MessageRole"
+        },
+        "seq": {
+          "description": "セッションの中の順番を表す番号。発言の順序は時刻ではなくこれで決め、ページ分けのカーソルにも使う。\n値は増えていくが、連番とは限らない（観測しているだけのセッションでは、会話の記録の中の位置）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck から送って始まったターンの発言なら、そのターン。"
+        },
+        "uuid": {
+          "description": "CLI が付けた発言の UUID。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session",
+        "seq",
+        "role",
+        "blocks",
+        "at"
+      ],
+      "type": "object"
+    },
+    "MessageRole": {
+      "enum": [
+        "user",
+        "assistant",
+        "system"
+      ],
+      "type": "string"
+    },
+    "OmitReason": {
+      "description": "省いた理由。",
+      "oneOf": [
+        {
+          "const": "thinking",
+          "description": "思考の本文（thinking）。`detail` によらず送らない。",
+          "type": "string"
+        },
+        {
+          "const": "detail",
+          "description": "`detail=summary` で省いた。",
+          "type": "string"
+        }
+      ]
+    },
+    "OmittedBlock": {
+      "properties": {
+        "block_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/OmitReason"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "TextBlock": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "ToolResultBlock": {
+      "properties": {
+        "block_id": {
+          "$ref": "#/$defs/BlockId"
+        },
+        "is_error": {
+          "type": "boolean"
+        },
+        "preview": {
+          "description": "出力の先頭（`detail=full` なら全部）。",
+          "type": "string"
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "block_id",
+        "tool_use_id",
+        "is_error",
+        "preview"
+      ],
+      "type": "object"
+    },
+    "ToolUseBlock": {
+      "properties": {
+        "block_id": {
+          "$ref": "#/$defs/BlockId"
+        },
+        "input_preview": {
+          "description": "入力の先頭（`detail=full` なら全部）。",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "tool_use_id": {
+          "type": "string"
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "block_id",
+        "tool_use_id",
+        "name",
+        "input_preview"
+      ],
+      "type": "object"
+    },
+    "Truncation": {
+      "description": "本文を短くしたときの情報。",
+      "properties": {
+        "shown_chars": {
+          "description": "送った文字数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "元の本文の大きさ（バイト）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shown_chars",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "TurnId": {
+      "description": "送信で始まったターンの ID。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "会話のページ。`messages` は `seq` の昇順。",
+  "properties": {
+    "has_more": {
+      "description": "問い合わせの向きに、まだ続きがあるか。",
+      "type": "boolean"
+    },
+    "messages": {
+      "items": {
+        "$ref": "#/$defs/ConversationMessage"
+      },
+      "type": "array"
+    },
+    "session": {
+      "$ref": "#/$defs/SessionId"
+    }
+  },
+  "required": [
+    "session",
+    "messages",
+    "has_more"
+  ],
+  "title": "MessagePage",
+  "type": "object"
+}

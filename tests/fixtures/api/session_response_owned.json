@@ -1,0 +1,35 @@
+{
+  "generated_at": "2026-12-01T09:30:00Z",
+  "session": {
+    "cli_version": "2.1.333",
+    "context_tokens": 48000,
+    "cwd": "/home/example/worktrees/project-deck/cargo-workspace",
+    "effort": "high",
+    "freshness": "fresh",
+    "host": "deck-server",
+    "id": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+    "last_message_preview": "Cargo.toml を書き換えてよいか確認します",
+    "model": "claude-sonnet-5-5",
+    "name": "段0 の実装",
+    "observed": {
+      "at": "2026-12-01T09:29:50Z",
+      "source": "stream_json"
+    },
+    "ownership": {
+      "data": {
+        "pid": 41234
+      },
+      "kind": "owned"
+    },
+    "permission_mode": "default",
+    "provider": "claude_code",
+    "role": "work",
+    "state": "waiting_permission",
+    "usage": {
+      "cache_read_tokens": 6000000000,
+      "cost_usd": 1.25,
+      "input_tokens": 5000000000,
+      "output_tokens": 3400
+    }
+  }
+}

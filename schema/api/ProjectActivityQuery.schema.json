@@ -1,0 +1,34 @@
+{
+  "$defs": {
+    "Rev": {
+      "description": "サービスの全体の版番号。画面に出る値が変わるたびに1つ増える（いつ上げるかは `api.rs` の\n「版番号（rev）を上げるとき」）。\n\nスナップショットの `ETag`、出来事のストリームの `since` と SSE の `id:` に使う。\nAPI の整数で `i64` を使うのは、これと [`crate::UsageTotal`] だけ。typeshare は `i64` をそのままでは受けないので、\nJS で正確に表せる 54 ビットの範囲（`I54`）として書き出す。",
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/activity` の問い合わせ。`before` より前（`rev` が小さい）の出来事を返す。",
+  "properties": {
+    "before": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Rev"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "limit": {
+      "description": "1回に返す出来事の件数。省くと [`ACTIVITY_DEFAULT_LIMIT`]。上限は全体の流れと同じ。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "ProjectActivityQuery",
+  "type": "object"
+}

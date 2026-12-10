@@ -1,0 +1,101 @@
+{
+  "branches": [
+    {
+      "items": [
+        {
+          "entries": [
+            {
+              "at": "2026-12-01T09:20:00Z",
+              "kind": "pr_opened",
+              "rev": 1203,
+              "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+              "summary": "#44 の Draft PR を開いた",
+              "work": {
+                "issue": 44,
+                "project": "project-deck",
+                "repo": {
+                  "name": "project-deck",
+                  "owner": "example"
+                }
+              }
+            }
+          ],
+          "kind": "pr",
+          "label": "PR #51（#44）",
+          "work": {
+            "issue": 44,
+            "project": "project-deck",
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          }
+        },
+        {
+          "entries": [
+            {
+              "at": "2026-12-01T09:00:00Z",
+              "kind": "session_started",
+              "rev": 1198,
+              "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+              "summary": "セッションを始めた",
+              "work": {
+                "issue": 44,
+                "project": "project-deck",
+                "repo": {
+                  "name": "project-deck",
+                  "owner": "example"
+                }
+              }
+            }
+          ],
+          "kind": "session",
+          "label": "段0の実装",
+          "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01"
+        }
+      ],
+      "kind": "track",
+      "label": "段0の骨組み",
+      "track": "tr6a1f0000-0123456789abcdef"
+    },
+    {
+      "items": [
+        {
+          "entries": [
+            {
+              "at": "2026-12-01T08:30:00Z",
+              "kind": "column_changed",
+              "rev": 1190,
+              "summary": "#44 を In progress に移した",
+              "work": {
+                "issue": 44,
+                "project": "project-deck",
+                "repo": {
+                  "name": "project-deck",
+                  "owner": "example"
+                }
+              }
+            }
+          ],
+          "kind": "issue",
+          "label": "#44 段0の骨組み",
+          "work": {
+            "issue": 44,
+            "project": "project-deck",
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          }
+        }
+      ],
+      "kind": "untracked",
+      "label": "Track なし"
+    }
+  ],
+  "generated_at": "2026-12-01T09:30:00Z",
+  "has_more": true,
+  "name": "Project Deck",
+  "next_before": 1190,
+  "project": "project-deck"
+}

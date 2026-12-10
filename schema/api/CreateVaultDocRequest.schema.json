@@ -1,0 +1,44 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "TrackId": {
+      "description": "Track（Issue・PR・書類・会話をまとめた単位）の ID。サービスが\n`tr{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/projects/{project}/vault/docs`：新しい書類を作る。\n\n同じパスにファイルがあれば `conflict`。ただし中身が同じなら（再送）、そのまま返す。作れるのは文章の\n種類（[`VaultFileKind::is_text`]）だけ。",
+  "properties": {
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey",
+      "description": "Track の link を足すときの再送の鍵に使う。"
+    },
+    "path": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    },
+    "track": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TrackId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "作った書類を結ぶ Track（企画の Track）。Track の link に足す。"
+    }
+  },
+  "required": [
+    "path",
+    "text",
+    "idempotency_key"
+  ],
+  "title": "CreateVaultDocRequest",
+  "type": "object"
+}

@@ -1,0 +1,22 @@
+{
+  "config": {
+    "data": {
+      "pages": [
+        {
+          "kind": "deck_web"
+        },
+        {
+          "data": {
+            "origin": "http://127.0.0.1:8000",
+            "path_prefix": "/viewer/"
+          },
+          "kind": "url"
+        }
+      ]
+    },
+    "kind": "ui_pick"
+  },
+  "enabled": true,
+  "project": "project-deck",
+  "updated_at": "2026-12-01T09:00:00Z"
+}

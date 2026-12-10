@@ -1,0 +1,14 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "manual": [
+        "start_session",
+        "send_message"
+      ],
+      "project": "project-deck"
+    },
+    "kind": "dot_approval_updated"
+  },
+  "rev": 1224
+}

@@ -1,0 +1,56 @@
+{
+  "agent": {
+    "bot": "example-dot",
+    "home": false,
+    "id": "00000000-0000-4000-8000-000000000002",
+    "kind": "chat",
+    "last_message_preview": "架空の返事",
+    "open": true,
+    "parent": "00000000-0000-4000-8000-000000000001",
+    "role": "worker",
+    "state": "waiting",
+    "title": "架空の作業",
+    "updated_at": "2026-12-01T09:29:00Z",
+    "workspace": {
+      "name": "example",
+      "path": "/home/example/Projects/example",
+      "repo": "example"
+    }
+  },
+  "entries": [
+    {
+      "data": {
+        "role": "user",
+        "shortened": false,
+        "text": "架空の依頼"
+      },
+      "kind": "message"
+    },
+    {
+      "data": {
+        "from": "架空の送り主",
+        "mail_type": "status",
+        "shortened": true,
+        "subject": "架空の件名",
+        "text": "架空の本文"
+      },
+      "kind": "mail"
+    },
+    {
+      "data": {
+        "name": "Bash",
+        "state": "completed"
+      },
+      "kind": "tool"
+    },
+    {
+      "data": {
+        "text": "架空の失敗"
+      },
+      "kind": "failure"
+    }
+  ],
+  "fetched_at": "2026-12-01T09:30:00Z",
+  "generated_at": "2026-12-01T09:30:00Z",
+  "limited": true
+}

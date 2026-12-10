@@ -1,0 +1,350 @@
+{
+  "$defs": {
+    "Coordinator": {
+      "properties": {
+        "context_tokens": {
+          "description": "今の世代のコンテキストの大きさ。応答がまだなければ持たない。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "generation": {
+          "description": "引き継いだ回数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "handing_off": {
+          "description": "引き継ぎの途中。この間の送信は `conflict` で断る。",
+          "type": "boolean"
+        },
+        "housekeeping": {
+          "$ref": "#/$defs/Housekeeping"
+        },
+        "id": {
+          "$ref": "#/$defs/CoordinatorId"
+        },
+        "idle_shutdown_after_secs": {
+          "description": "無操作がこの秒数を超えたらプロセスを止める。止めない設定では省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_error": {
+          "description": "直前の引き継ぎの失敗。次に引き継げたら消える。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_handoff_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "scope": {
+          "description": "受け持つ企画。空なら全体の dot。",
+          "items": {
+            "$ref": "#/$defs/ProjectId"
+          },
+          "type": "array"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "今の世代のセッション。引き継いで次の発言を待っているときは `None`。待機が長くてプロセスを\n終えたときは残り、次の発言で同じセッションを再開する。"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "scope",
+        "generation",
+        "handing_off",
+        "housekeeping"
+      ],
+      "type": "object"
+    },
+    "CoordinatorId": {
+      "description": "統括 dot の ID。",
+      "type": "string"
+    },
+    "CoordinatorSession": {
+      "description": "dot の1世代のセッション。過去の世代の会話は `session` の発言で読める。",
+      "properties": {
+        "ended_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "次の世代へ交代した時刻。今の世代は持たない。"
+        },
+        "generation": {
+          "description": "何回引き継いだ後のセッションか（最初は0）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "handoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Handoff"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "この世代の終わりに書いた引き継ぎ。"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandoffReason"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "引き継いだ理由。引き継ぎなしで終えた世代（再開できなかったなど）は持たない。"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "generation",
+        "session",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "Handoff": {
+      "description": "引き継ぎ。新しいセッションに渡す。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "changes": {
+          "description": "変更したこと。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "decided": {
+          "description": "決まったこと。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "done": {
+          "description": "終わったこと。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open": {
+          "description": "残りの作業。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "policies": {
+          "description": "方針。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "purpose": {
+          "description": "目的。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "unknowns": {
+          "description": "未確認のこと。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "verification": {
+          "description": "検証の状況。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "at",
+        "purpose",
+        "decided",
+        "done",
+        "open",
+        "changes",
+        "verification",
+        "policies",
+        "unknowns"
+      ],
+      "type": "object"
+    },
+    "HandoffReason": {
+      "description": "引き継いだ理由。",
+      "oneOf": [
+        {
+          "const": "tokens",
+          "description": "コンテキストが大きくなった。",
+          "type": "string"
+        },
+        {
+          "const": "daily",
+          "description": "世代を始めてから時間がたった。",
+          "type": "string"
+        }
+      ]
+    },
+    "Housekeeping": {
+      "description": "定期整理（引き継ぎ）の条件。時間と量のどちらかを満たしたら行う。利用者の発言がまだない\n世代は引き継がない。",
+      "properties": {
+        "every_secs": {
+          "description": "世代を始めてからこの秒数がたったら引き継ぐ。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "on_tokens": {
+          "description": "コンテキストがこのトークン数を超えたら引き継ぐ。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "every_secs",
+        "on_tokens"
+      ],
+      "type": "object"
+    },
+    "MemoryEntry": {
+      "description": "記憶の1項目。保存は Markdown で、Obsidian でも読める。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "kind": {
+          "$ref": "#/$defs/MemoryKind"
+        },
+        "source": {
+          "description": "根拠（利用者の発言、Issue、PR など）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "kind",
+        "text"
+      ],
+      "type": "object"
+    },
+    "MemoryKind": {
+      "enum": [
+        "rule",
+        "decision",
+        "lesson",
+        "fact"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/coordinators/{coordinator}`。",
+  "properties": {
+    "coordinator": {
+      "$ref": "#/$defs/Coordinator"
+    },
+    "last_handoff": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Handoff"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "memory": {
+      "description": "記憶（Markdown の `memory.md`）の項目。古い順。",
+      "items": {
+        "$ref": "#/$defs/MemoryEntry"
+      },
+      "type": "array"
+    },
+    "sessions": {
+      "description": "世代ごとのセッション。新しい順で、最大20件。",
+      "items": {
+        "$ref": "#/$defs/CoordinatorSession"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "coordinator",
+    "memory",
+    "sessions"
+  ],
+  "title": "CoordinatorDetail",
+  "type": "object"
+}

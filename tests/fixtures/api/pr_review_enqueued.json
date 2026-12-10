@@ -1,0 +1,22 @@
+{
+  "base": "develop",
+  "entry": "mq6930f1a0-1f2e3d4c5b6a7980",
+  "head_sha": "1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b",
+  "id": "rv6930f0a0-1a2b3c4d5e6f7081",
+  "judgment": "今入れてよい。",
+  "message": "キューに入れた",
+  "pr": {
+    "number": 134,
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  },
+  "project": "project-deck",
+  "review": "問題は見当たらない。",
+  "started_at": "2026-12-01T09:02:00Z",
+  "state": "enqueued",
+  "title": "看板の並びを保存する",
+  "updated_at": "2026-12-01T09:10:00Z",
+  "url": "https://github.com/example/project-deck/pull/134"
+}

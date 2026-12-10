@@ -1,0 +1,25 @@
+{
+  "created_at": "2026-12-01T09:00:00Z",
+  "draft": {
+    "data": {
+      "body": "## 目的\n思いつきをすぐ Issue にする",
+      "title": "一言の入力から Issue を作れるようにする"
+    },
+    "kind": "ready"
+  },
+  "error": "Idea 列に入れられなかった",
+  "id": "20261201-090000-1",
+  "issue": {
+    "number": 120,
+    "url": "https://github.com/example/sample-app/issues/120"
+  },
+  "state": "column_pending",
+  "target": {
+    "project": "project-deck",
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  },
+  "text": "一言の入力から Issue を作る\n詳しい条件はあとで書く"
+}

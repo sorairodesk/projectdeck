@@ -1,0 +1,39 @@
+{
+  "sections": [
+    {
+      "kind": "needs_action",
+      "rows": [
+        {
+          "effort": "high",
+          "model": "sonnet",
+          "observed_at": "2026-12-01T09:30:00Z",
+          "preview": "どちらの案にしますか。",
+          "project": "Project Deck",
+          "role": "work",
+          "session": "session-work",
+          "state": "waiting_input",
+          "title": "段0の骨組みを作る",
+          "work": {
+            "issue": 44,
+            "project": "project-deck",
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "outside",
+      "rows": [
+        {
+          "outside": "hook",
+          "session": "session-terminal",
+          "state": "unknown",
+          "title": "example-host の端末"
+        }
+      ]
+    }
+  ]
+}

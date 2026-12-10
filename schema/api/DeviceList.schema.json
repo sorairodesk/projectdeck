@@ -1,0 +1,252 @@
+{
+  "$defs": {
+    "DataHostChoice": {
+      "description": "企画の作業フォルダと書類の置き場所を、どの PC に置くか。",
+      "oneOf": [
+        {
+          "description": "決めない：作業フォルダは `claude` を動かす PC に置く。書類の置き場所はサービスの PC。",
+          "properties": {
+            "kind": {
+              "const": "auto",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "サービスの PC（設定の `worktree_root` と `repos`）。",
+          "properties": {
+            "kind": {
+              "const": "service",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "この端末（端末の設定の `worktree_root` と `repos`）。SSH の接続先がある端末だけ選べる。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/HostId"
+            },
+            "kind": {
+              "const": "device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Device": {
+      "description": "開発に使う端末。",
+      "properties": {
+        "available": {
+          "description": "利用者が立てた「開発に使える」の印。",
+          "type": "boolean"
+        },
+        "changed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "印を最後に切り替えた時刻。一度も切り替えていなければ省く。"
+        },
+        "id": {
+          "$ref": "#/$defs/HostId",
+          "description": "端末の ID。この端末で動いたセッションの [`crate::AgentSession::host`] と同じ値。"
+        },
+        "kind": {
+          "$ref": "#/$defs/DeviceKind"
+        },
+        "mounts": {
+          "description": "この端末から同じパスで見える、ほかの PC（サービスの PC か端末）のデータ（設定の `mounts`）。",
+          "items": {
+            "$ref": "#/$defs/HostId"
+          },
+          "type": "array"
+        },
+        "name": {
+          "description": "画面に出す名前。",
+          "type": "string"
+        },
+        "runs_sessions": {
+          "description": "Deck がこの端末で作業用のセッションを動かせる（設定に SSH の接続先がある）。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "runs_sessions",
+        "available",
+        "mounts"
+      ],
+      "type": "object"
+    },
+    "DeviceKind": {
+      "description": "端末の種類。画面のアイコンと文言に使う。",
+      "enum": [
+        "mac",
+        "phone",
+        "other"
+      ],
+      "type": "string"
+    },
+    "HostId": {
+      "description": "セッションが動くホスト（例: `deck-server`）。",
+      "type": "string"
+    },
+    "ProjectHosts": {
+      "description": "1つの企画の、端末の決め方。",
+      "properties": {
+        "data": {
+          "$ref": "#/$defs/DataHostChoice",
+          "description": "作業フォルダと書類の置き場所を置く PC。"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "work": {
+          "$ref": "#/$defs/WorkHostChoice",
+          "description": "作業用のセッションの `claude` を動かす PC。"
+        }
+      },
+      "required": [
+        "project",
+        "work",
+        "data"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "WorkHostChoice": {
+      "description": "企画の作業用のセッションを、どの端末で動かすか。",
+      "oneOf": [
+        {
+          "description": "決めない：印が立っていて作業用のセッションを動かせる端末のうち設定で最初のもの、なければ\nサービスの PC（[`DeviceList::work_host`]）。",
+          "properties": {
+            "kind": {
+              "const": "auto",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "いつもサービスの PC で動かす。",
+          "properties": {
+            "kind": {
+              "const": "service",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "この端末で動かす。端末の印が下りている、または設定から消えたときは、サービスの PC で動かす。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/HostId"
+            },
+            "kind": {
+              "const": "device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "端末の一覧（`GET /v2/devices`）。並びは設定の順。",
+  "properties": {
+    "devices": {
+      "items": {
+        "$ref": "#/$defs/Device"
+      },
+      "type": "array"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "go_ahead": {
+      "description": "「使っていいよ」：携帯の印が立っている。立っている間、統括 dot は承認を待たずに作業を始めてよい。",
+      "type": "boolean"
+    },
+    "project_hosts": {
+      "description": "端末を決めた企画。何も決めていない（すべて既定の）企画は入らない。並びは企画の ID の順。",
+      "items": {
+        "$ref": "#/$defs/ProjectHosts"
+      },
+      "type": "array"
+    },
+    "service_host": {
+      "$ref": "#/$defs/HostId",
+      "description": "サービスの PC の ID（設定の `host_id`）。"
+    },
+    "service_mounts": {
+      "description": "サービスの PC から同じパスで見える、端末のデータ（設定の `mounts`）。",
+      "items": {
+        "$ref": "#/$defs/HostId"
+      },
+      "type": "array"
+    },
+    "work_host": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HostId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "今、新しい作業用のセッションを動かす端末。印が立っていて作業用のセッションを動かせる端末のうち、\n設定で最初のもの。ないときは省き、サービスの PC で動かす。"
+    }
+  },
+  "required": [
+    "generated_at",
+    "devices",
+    "go_ahead",
+    "project_hosts",
+    "service_host",
+    "service_mounts"
+  ],
+  "title": "DeviceList",
+  "type": "object"
+}

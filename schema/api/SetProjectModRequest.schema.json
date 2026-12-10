@@ -1,0 +1,110 @@
+{
+  "$defs": {
+    "ModConfig": {
+      "description": "mod の種類と、その設定。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UiPickConfig"
+            },
+            "kind": {
+              "const": "ui_pick",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PageMatch": {
+      "description": "画面の当てはめ方。",
+      "oneOf": [
+        {
+          "description": "このサービスが配る deck-web（`/web/`）。ホスト名は問わない。",
+          "properties": {
+            "kind": {
+              "const": "deck_web",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "別のオリジンの画面。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/UrlPageMatch"
+            },
+            "kind": {
+              "const": "url",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "UiPickConfig": {
+      "description": "UI pick の設定。",
+      "properties": {
+        "pages": {
+          "description": "この企画が持ち主になる画面。",
+          "items": {
+            "$ref": "#/$defs/PageMatch"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "pages"
+      ],
+      "type": "object"
+    },
+    "UrlPageMatch": {
+      "description": "オリジンとパスの先頭で指す画面。",
+      "properties": {
+        "origin": {
+          "description": "`http://127.0.0.1:8000` の形（末尾の `/` は付けない）。",
+          "type": "string"
+        },
+        "path_prefix": {
+          "description": "`/` で始まるパスの先頭。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "origin",
+        "path_prefix"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "mod の設定を置き換える（`POST /v2/projects/{project}/mods`）。同じ種類の設定があれば置き換える。",
+  "properties": {
+    "config": {
+      "$ref": "#/$defs/ModConfig"
+    },
+    "enabled": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "enabled",
+    "config"
+  ],
+  "title": "SetProjectModRequest",
+  "type": "object"
+}

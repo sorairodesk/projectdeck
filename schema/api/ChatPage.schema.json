@@ -1,0 +1,120 @@
+{
+  "$defs": {
+    "AttachmentId": {
+      "description": "会話に添付する画像の ID。サービスが\n`at{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "AttachmentRef": {
+      "description": "上げた画像への参照。",
+      "properties": {
+        "content_type": {
+          "description": "[`ATTACHMENT_CONTENT_TYPES`] のうち heic 以外（heic は上げたときに jpeg へ変換する）。",
+          "type": "string"
+        },
+        "height": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "$ref": "#/$defs/AttachmentId"
+        },
+        "size_bytes": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "width": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "content_type",
+        "size_bytes",
+        "width",
+        "height"
+      ],
+      "type": "object"
+    },
+    "ChatLine": {
+      "description": "話題の会話の1件。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "attachments": {
+          "description": "元の発言の [`ConversationMessage::attachments`]。添えていなければ空で、JSON では省く。",
+          "items": {
+            "$ref": "#/$defs/AttachmentRef"
+          },
+          "type": "array"
+        },
+        "from_user": {
+          "type": "boolean"
+        },
+        "seq": {
+          "description": "元の発言の [`ConversationMessage::seq`]。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "text": {
+          "description": "本文（[`ConversationMessage::text`]）。ツールだけの発言では空。",
+          "type": "string"
+        },
+        "tools": {
+          "description": "この発言で使ったツールの名前。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "seq",
+        "from_user",
+        "at",
+        "text",
+        "tools"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/sessions/{session}/chat` の応答。`lines` は `seq` の昇順。",
+  "properties": {
+    "has_more": {
+      "description": "元の発言のページ（[`MessagePage::has_more`]）に続きがあるか。",
+      "type": "boolean"
+    },
+    "lines": {
+      "items": {
+        "$ref": "#/$defs/ChatLine"
+      },
+      "type": "array"
+    },
+    "session": {
+      "$ref": "#/$defs/SessionId"
+    }
+  },
+  "required": [
+    "session",
+    "lines",
+    "has_more"
+  ],
+  "title": "ChatPage",
+  "type": "object"
+}

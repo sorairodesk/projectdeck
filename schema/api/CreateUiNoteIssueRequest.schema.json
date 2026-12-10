@@ -1,0 +1,20 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "指示メモから Issue を作る（`POST /v2/ui-notes/{note}/issue`）。dot を通さずに、企画のリポジトリ\nに Issue を1つ作り、[`UiNote::issue`] に残す。作ってあればそれを返し、もう1つは作らない。\n企画のリポジトリが1つに決まらなければ `invalid`。送れたかどうかは問わない。",
+  "properties": {
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "CreateUiNoteIssueRequest",
+  "type": "object"
+}

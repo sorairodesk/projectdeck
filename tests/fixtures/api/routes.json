@@ -1,0 +1,432 @@
+[
+  {
+    "method": "GET",
+    "name": "get_state",
+    "path": "/v2/state"
+  },
+  {
+    "method": "GET",
+    "name": "stream_events",
+    "path": "/v2/events"
+  },
+  {
+    "method": "GET",
+    "name": "list_timeline",
+    "path": "/v2/timeline"
+  },
+  {
+    "method": "POST",
+    "name": "refresh_sources",
+    "path": "/v2/sources/refresh"
+  },
+  {
+    "method": "GET",
+    "name": "get_work_detail",
+    "path": "/v2/projects/{project}/works/{owner}/{repo}/{issue}"
+  },
+  {
+    "method": "POST",
+    "name": "start_session",
+    "path": "/v2/sessions"
+  },
+  {
+    "method": "GET",
+    "name": "get_session",
+    "path": "/v2/sessions/{session}"
+  },
+  {
+    "method": "GET",
+    "name": "list_agents",
+    "path": "/v2/agents"
+  },
+  {
+    "method": "GET",
+    "name": "list_messages",
+    "path": "/v2/sessions/{session}/messages"
+  },
+  {
+    "method": "GET",
+    "name": "list_chat",
+    "path": "/v2/sessions/{session}/chat"
+  },
+  {
+    "method": "POST",
+    "name": "send_message",
+    "path": "/v2/sessions/{session}/messages"
+  },
+  {
+    "method": "POST",
+    "name": "upload_attachment",
+    "path": "/v2/attachments"
+  },
+  {
+    "method": "GET",
+    "name": "get_attachment",
+    "path": "/v2/attachments/{attachment}"
+  },
+  {
+    "method": "GET",
+    "name": "get_block",
+    "path": "/v2/sessions/{session}/blocks/{block}"
+  },
+  {
+    "method": "POST",
+    "name": "interrupt_session",
+    "path": "/v2/sessions/{session}/interrupt"
+  },
+  {
+    "method": "POST",
+    "name": "fork_session",
+    "path": "/v2/sessions/{session}/fork"
+  },
+  {
+    "method": "POST",
+    "name": "close_session",
+    "path": "/v2/sessions/{session}/close"
+  },
+  {
+    "method": "POST",
+    "name": "add_binding",
+    "path": "/v2/bindings"
+  },
+  {
+    "method": "POST",
+    "name": "remove_binding",
+    "path": "/v2/bindings/remove"
+  },
+  {
+    "method": "POST",
+    "name": "answer_attention",
+    "path": "/v2/attention/{attention}/answer"
+  },
+  {
+    "method": "GET",
+    "name": "list_resolved_attention",
+    "path": "/v2/attention/resolved"
+  },
+  {
+    "method": "GET",
+    "name": "list_coordinators",
+    "path": "/v2/coordinators"
+  },
+  {
+    "method": "GET",
+    "name": "get_coordinator",
+    "path": "/v2/coordinators/{coordinator}"
+  },
+  {
+    "method": "POST",
+    "name": "create_coordinator",
+    "path": "/v2/coordinators"
+  },
+  {
+    "method": "POST",
+    "name": "send_coordinator_message",
+    "path": "/v2/coordinators/{coordinator}/messages"
+  },
+  {
+    "method": "POST",
+    "name": "set_dot_approval",
+    "path": "/v2/dot-approvals"
+  },
+  {
+    "method": "GET",
+    "name": "get_dot_report",
+    "path": "/v2/projects/{project}/dot-report"
+  },
+  {
+    "method": "GET",
+    "name": "list_ideas",
+    "path": "/v2/ideas"
+  },
+  {
+    "method": "POST",
+    "name": "create_idea",
+    "path": "/v2/ideas"
+  },
+  {
+    "method": "POST",
+    "name": "promote_idea",
+    "path": "/v2/ideas/{idea}/issue"
+  },
+  {
+    "method": "GET",
+    "name": "get_idea",
+    "path": "/v2/ideas/{idea}"
+  },
+  {
+    "method": "POST",
+    "name": "create_idea_draft",
+    "path": "/v2/ideas/{idea}/draft"
+  },
+  {
+    "method": "POST",
+    "name": "set_idea_issue_setting",
+    "path": "/v2/idea-issue-settings"
+  },
+  {
+    "method": "GET",
+    "name": "get_agent_defaults",
+    "path": "/v2/agent-defaults"
+  },
+  {
+    "method": "POST",
+    "name": "set_agent_settings",
+    "path": "/v2/agent-settings"
+  },
+  {
+    "method": "GET",
+    "name": "list_progress",
+    "path": "/v2/projects/{project}/progress"
+  },
+  {
+    "method": "GET",
+    "name": "get_project_activity",
+    "path": "/v2/projects/{project}/activity"
+  },
+  {
+    "method": "GET",
+    "name": "get_project_history",
+    "path": "/v2/projects/{project}/history"
+  },
+  {
+    "method": "POST",
+    "name": "post_report",
+    "path": "/v2/projects/{project}/reports"
+  },
+  {
+    "method": "GET",
+    "name": "get_report_media",
+    "path": "/v2/reports/{report}/media"
+  },
+  {
+    "method": "GET",
+    "name": "get_report_thumbnail",
+    "path": "/v2/reports/{report}/thumbnail"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_active",
+    "path": "/v2/projects/{project}/active"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_kinds",
+    "path": "/v2/projects/{project}/kinds"
+  },
+  {
+    "method": "GET",
+    "name": "get_project_icon",
+    "path": "/v2/projects/{project}/icon"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_icon",
+    "path": "/v2/projects/{project}/icon"
+  },
+  {
+    "method": "POST",
+    "name": "remove_project_icon",
+    "path": "/v2/projects/{project}/icon/remove"
+  },
+  {
+    "method": "GET",
+    "name": "list_threads",
+    "path": "/v2/projects/{project}/threads"
+  },
+  {
+    "method": "POST",
+    "name": "create_thread",
+    "path": "/v2/projects/{project}/threads"
+  },
+  {
+    "method": "GET",
+    "name": "get_thread",
+    "path": "/v2/threads/{thread}"
+  },
+  {
+    "method": "POST",
+    "name": "add_thread_post",
+    "path": "/v2/threads/{thread}/posts"
+  },
+  {
+    "method": "GET",
+    "name": "get_thread_post_media",
+    "path": "/v2/thread-posts/{post}/media"
+  },
+  {
+    "method": "GET",
+    "name": "get_thread_post_thumbnail",
+    "path": "/v2/thread-posts/{post}/thumbnail"
+  },
+  {
+    "method": "PUT",
+    "name": "update_thread_post_draft",
+    "path": "/v2/thread-posts/{post}/draft"
+  },
+  {
+    "method": "POST",
+    "name": "confirm_thread_post_draft",
+    "path": "/v2/thread-posts/{post}/draft/confirm"
+  },
+  {
+    "method": "POST",
+    "name": "send_thread_message",
+    "path": "/v2/threads/{thread}/messages"
+  },
+  {
+    "method": "POST",
+    "name": "create_track",
+    "path": "/v2/tracks"
+  },
+  {
+    "method": "POST",
+    "name": "update_track",
+    "path": "/v2/tracks/{track}"
+  },
+  {
+    "method": "POST",
+    "name": "add_track_link",
+    "path": "/v2/tracks/{track}/links"
+  },
+  {
+    "method": "POST",
+    "name": "remove_track_link",
+    "path": "/v2/tracks/{track}/links/remove"
+  },
+  {
+    "method": "POST",
+    "name": "set_track_after",
+    "path": "/v2/tracks/{track}/after"
+  },
+  {
+    "method": "GET",
+    "name": "get_pick_context",
+    "path": "/v2/ui-pick/context"
+  },
+  {
+    "method": "POST",
+    "name": "upload_pick_image",
+    "path": "/v2/projects/{project}/ui-pick-images"
+  },
+  {
+    "method": "GET",
+    "name": "get_pick_image",
+    "path": "/v2/ui-pick-images/{image}"
+  },
+  {
+    "method": "GET",
+    "name": "list_ui_notes",
+    "path": "/v2/projects/{project}/ui-notes"
+  },
+  {
+    "method": "POST",
+    "name": "create_ui_note",
+    "path": "/v2/projects/{project}/ui-notes"
+  },
+  {
+    "method": "POST",
+    "name": "resend_ui_note",
+    "path": "/v2/ui-notes/{note}/resend"
+  },
+  {
+    "method": "POST",
+    "name": "create_ui_note_issue",
+    "path": "/v2/ui-notes/{note}/issue"
+  },
+  {
+    "method": "GET",
+    "name": "list_project_mods",
+    "path": "/v2/projects/{project}/mods"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_mod",
+    "path": "/v2/projects/{project}/mods"
+  },
+  {
+    "method": "GET",
+    "name": "list_devices",
+    "path": "/v2/devices"
+  },
+  {
+    "method": "GET",
+    "name": "get_host_status",
+    "path": "/v2/host-status"
+  },
+  {
+    "method": "GET",
+    "name": "get_host_capacity",
+    "path": "/v2/host-capacity"
+  },
+  {
+    "method": "POST",
+    "name": "set_device_available",
+    "path": "/v2/devices/{device}/available"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_hosts",
+    "path": "/v2/projects/{project}/hosts"
+  },
+  {
+    "method": "POST",
+    "name": "enqueue_pr",
+    "path": "/v2/merge-queue"
+  },
+  {
+    "method": "POST",
+    "name": "remove_merge_queue_entry",
+    "path": "/v2/merge-queue/{entry}/remove"
+  },
+  {
+    "method": "POST",
+    "name": "move_merge_queue_entry",
+    "path": "/v2/merge-queue/{entry}/move"
+  },
+  {
+    "method": "GET",
+    "name": "list_vault",
+    "path": "/v2/projects/{project}/vault"
+  },
+  {
+    "method": "GET",
+    "name": "get_vault_doc",
+    "path": "/v2/projects/{project}/vault/doc"
+  },
+  {
+    "method": "GET",
+    "name": "get_vault_file",
+    "path": "/v2/projects/{project}/vault/file"
+  },
+  {
+    "method": "POST",
+    "name": "create_vault_doc",
+    "path": "/v2/projects/{project}/vault/docs"
+  },
+  {
+    "method": "POST",
+    "name": "save_vault_doc",
+    "path": "/v2/projects/{project}/vault/doc"
+  },
+  {
+    "method": "GET",
+    "name": "search_vault",
+    "path": "/v2/projects/{project}/vault/search"
+  },
+  {
+    "method": "GET",
+    "name": "get_vault_links",
+    "path": "/v2/projects/{project}/vault/links"
+  },
+  {
+    "method": "GET",
+    "name": "list_vault_tags",
+    "path": "/v2/projects/{project}/vault/tags"
+  },
+  {
+    "method": "GET",
+    "name": "get_vault_tag",
+    "path": "/v2/projects/{project}/vault/tag"
+  }
+]

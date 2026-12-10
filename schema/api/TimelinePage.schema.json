@@ -1,0 +1,151 @@
+{
+  "$defs": {
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Rev": {
+      "description": "サービスの全体の版番号。画面に出る値が変わるたびに1つ増える（いつ上げるかは `api.rs` の\n「版番号（rev）を上げるとき」）。\n\nスナップショットの `ETag`、出来事のストリームの `since` と SSE の `id:` に使う。\nAPI の整数で `i64` を使うのは、これと [`crate::UsageTotal`] だけ。typeshare は `i64` をそのままでは受けないので、\nJS で正確に表せる 54 ビットの範囲（`I54`）として書き出す。",
+      "format": "int64",
+      "type": "integer"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "TimelineEntry": {
+      "description": "全体の流れ（チャットの右側に出す）の1行。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "kind": {
+          "$ref": "#/$defs/TimelineKind"
+        },
+        "rev": {
+          "$ref": "#/$defs/Rev"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "description": "画面にそのまま出す1行。",
+          "type": "string"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "rev",
+        "at",
+        "kind",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "TimelineKind": {
+      "description": "全体の流れに出す出来事の種類。",
+      "oneOf": [
+        {
+          "enum": [
+            "column_changed",
+            "pr_opened",
+            "pr_merged",
+            "session_started",
+            "session_ended",
+            "attention_opened",
+            "attention_answered"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "message_summary",
+          "description": "会話の要約（長い会話の区切りなど）。",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "entries": {
+      "description": "`rev` の降順。",
+      "items": {
+        "$ref": "#/$defs/TimelineEntry"
+      },
+      "type": "array"
+    },
+    "has_more": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "entries",
+    "has_more"
+  ],
+  "title": "TimelinePage",
+  "type": "object"
+}

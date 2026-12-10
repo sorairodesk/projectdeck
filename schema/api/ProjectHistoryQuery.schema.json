@@ -1,0 +1,33 @@
+{
+  "$defs": {
+    "HistoryCursor": {
+      "description": "履歴の続きの位置。中身はサービスが決める。クライアントは [`ProjectHistory::next_before`] を\nそのまま `before` に入れて送る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/history` の問い合わせ。`before` より古い項目を、新しい順に返す。",
+  "properties": {
+    "before": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HistoryCursor"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "limit": {
+      "description": "1回に返す件数。省くと [`HISTORY_DEFAULT_LIMIT`]。上限は全体の流れと同じ。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "title": "ProjectHistoryQuery",
+  "type": "object"
+}

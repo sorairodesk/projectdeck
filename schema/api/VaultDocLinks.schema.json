@@ -1,0 +1,90 @@
+{
+  "$defs": {
+    "VaultBacklink": {
+      "description": "ほかの書類からのリンク（バックリンク）1つ。",
+      "properties": {
+        "context": {
+          "description": "リンクを書いた行（前後の空白を除き、長ければ切る）。",
+          "type": "string"
+        },
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "description": "リンクを書いた書類。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "line",
+        "context"
+      ],
+      "type": "object"
+    },
+    "VaultLink": {
+      "description": "書類の中のリンク1つ。",
+      "properties": {
+        "line": {
+          "description": "書いてある行（1から）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "raw": {
+          "description": "書いてあるリンク先（`[[…]]` の中の名前、Markdown のリンクの括弧の中）。",
+          "type": "string"
+        },
+        "target": {
+          "description": "先にあるファイルのパス。見つからなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "raw",
+        "line"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/vault/links?path=` の応答。",
+  "properties": {
+    "backlinks": {
+      "description": "パスの順、行の順。",
+      "items": {
+        "$ref": "#/$defs/VaultBacklink"
+      },
+      "type": "array"
+    },
+    "links": {
+      "description": "書いてある順。",
+      "items": {
+        "$ref": "#/$defs/VaultLink"
+      },
+      "type": "array"
+    },
+    "path": {
+      "type": "string"
+    },
+    "tags": {
+      "description": "書類のタグ（重なりなし、名前の順）。",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "path",
+    "links",
+    "backlinks"
+  ],
+  "title": "VaultDocLinks",
+  "type": "object"
+}

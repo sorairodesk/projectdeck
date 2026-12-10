@@ -1,0 +1,16 @@
+{
+  "anchor": {
+    "channel": {
+      "data": "tr-00000000-0000",
+      "kind": "track"
+    },
+    "message": {
+      "seq": 3,
+      "session": "00000000-0000-4000-8000-000000000054"
+    }
+  },
+  "author": "example-worker",
+  "body": "架空の説明",
+  "idempotency_key": "00000000-0000-4000-8000-000000000052",
+  "title": "架空のスレッド"
+}

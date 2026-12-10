@@ -1,0 +1,5 @@
+{
+  "api_prefix": "/v2",
+  "rev_header": "X-Deck-Rev",
+  "stale_after_secs": 300
+}
