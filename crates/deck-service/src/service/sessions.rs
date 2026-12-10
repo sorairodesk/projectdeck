@@ -118,29 +118,45 @@ impl Service {
         Ok(session)
     }
 
-    /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
-    /// サービスの PC で起こすセッションに渡す環境変数。紐づけ先（最初のもの）の GitHub の owner に
-    /// `gh` のアカウントを決めていれば、`GH_CONFIG_DIR` にそのフォルダを入れる（セッションの中の `gh`
-    /// が、その owner のリポジトリを読み書きできるように）。Issue の作業はその repo の owner で決め、
-    /// 企画と Track は、企画のリポジトリがすべて同じアカウントのときだけ渡す。
+    /// サービスの PC で起こすセッションに渡す環境変数。紐づけ先の GitHub の owner（Issue の作業は
+    /// その repo の owner、企画と Track は企画のリポジトリの owner）がすべて同じ `gh` のアカウントなら、
+    /// `GH_CONFIG_DIR` にそのフォルダを入れる（セッションの中の `gh` が、その owner のリポジトリを
+    /// 読み書きできるように）。アカウントが分かれるか、決めていない owner が1つでもあれば渡さず、
+    /// サービスの環境の `gh` のまま（どれか1つのアカウントに寄せると、残りの owner を読めないため）。
     pub(crate) fn gh_env(&self, targets: &[BindingTarget]) -> Vec<(String, String)> {
-        let Some(primary) = targets.first() else {
-            return Vec::new();
-        };
-        if self.gh_accounts.is_empty() {
+        if targets.is_empty() || self.gh_accounts.is_empty() {
             return Vec::new();
         }
-        if let BindingTarget::Work(work) = primary {
-            return gh_env_for(&self.gh_accounts, [work.repo.owner.as_str()]);
+        let works: Option<Vec<&str>> = targets
+            .iter()
+            .map(|target| match target {
+                BindingTarget::Work(work) => Some(work.repo.owner.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some(owners) = works {
+            return gh_env_for(&self.gh_accounts, owners);
         }
         let Ok(state) = lock(&self.inner).store.state() else {
             return Vec::new();
         };
-        let repos = project_of(primary, &state.tracks)
-            .and_then(|id| state.projects.iter().find(|p| &p.id == id))
-            .map(|project| project.repos.as_slice())
-            .unwrap_or_default();
-        gh_env_for(&self.gh_accounts, repos.iter().map(|r| r.owner.as_str()))
+        let mut owners = Vec::new();
+        for target in targets {
+            if let BindingTarget::Work(work) = target {
+                owners.push(work.repo.owner.as_str());
+                continue;
+            }
+            let repos = project_of(target, &state.tracks)
+                .and_then(|id| state.projects.iter().find(|p| &p.id == id))
+                .map(|project| project.repos.as_slice())
+                .unwrap_or_default();
+            // リポジトリの分からない企画があれば、どのアカウントか決められない。
+            if repos.is_empty() {
+                return Vec::new();
+            }
+            owners.extend(repos.iter().map(|r| r.owner.as_str()));
+        }
+        gh_env_for(&self.gh_accounts, owners)
     }
 
     /// 保存しているセッションの紐づけ先に合わせた環境変数（[`Service::gh_env`]）。`--resume` で
@@ -161,6 +177,7 @@ impl Service {
         self.gh_env(&targets)
     }
 
+    /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
     pub(super) fn launch(
         &self,
         runtime: &mut dyn AgentRuntime,

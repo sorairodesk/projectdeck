@@ -516,3 +516,71 @@ async fn sessions_of_owners_without_an_account_get_no_gh_env() {
     read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
     assert!(launched_spec(&h).env.is_empty());
 }
+
+#[tokio::test]
+async fn sessions_of_works_with_different_accounts_get_no_gh_env() {
+    let gh_env = |dir: &str| vec![("GH_CONFIG_DIR".to_string(), dir.to_string())];
+    let accounts = GhAccounts::new([
+        ("O".to_string(), PathBuf::from("/home/u/deck-gh")),
+        ("someone".to_string(), PathBuf::from("/home/u/other-gh")),
+    ]);
+    let h = harness_with_accounts(
+        MemoryStore::default(),
+        None,
+        true,
+        None,
+        devices(),
+        accounts,
+    );
+    let other = WorkRef {
+        repo: RepoRef {
+            owner: "someone".into(),
+            name: "x".into(),
+        },
+        ..work_ref(3)
+    };
+    {
+        let mut works = h.works.lock().unwrap();
+        let mut summary = work_summary(3, Column::Todo);
+        summary.work = other.clone();
+        works.works.push(summary);
+    }
+    h.service.poll_works().unwrap();
+    let bind = |session: &SessionId, work: &WorkRef, k: &str| BindingRequest {
+        binding: WorkBinding {
+            target: BindingTarget::Work(work.clone()),
+            session: session.clone(),
+        },
+        idempotency_key: key(k),
+    };
+    let fork = |k: &str| ForkSessionRequest {
+        prompt: None,
+        idempotency_key: key(k),
+    };
+
+    let mut work = start_request(SessionRole::Work, "w1");
+    work.target = BindingTarget::Work(work_ref(1));
+    let id = read::<SessionResponse>(h.post("/v2/sessions", &work).await)
+        .await
+        .session
+        .id;
+    assert_eq!(launched_spec(&h).env, gh_env("/home/u/deck-gh"));
+
+    // 同じアカウントの作業をもう1つ紐づけても、そのアカウントのまま。
+    read::<WorkBinding>(h.post("/v2/bindings", &bind(&id, &work_ref(2), "b1")).await).await;
+    read::<SessionResponse>(
+        h.post(&format!("/v2/sessions/{id}/fork"), &fork("f1"))
+            .await,
+    )
+    .await;
+    assert_eq!(launched_spec(&h).env, gh_env("/home/u/deck-gh"));
+
+    // 別のアカウントの作業も紐づけると、最初の owner のアカウントに寄せず、何も渡さない。
+    read::<WorkBinding>(h.post("/v2/bindings", &bind(&id, &other, "b2")).await).await;
+    read::<SessionResponse>(
+        h.post(&format!("/v2/sessions/{id}/fork"), &fork("f2"))
+            .await,
+    )
+    .await;
+    assert!(launched_spec(&h).env.is_empty());
+}

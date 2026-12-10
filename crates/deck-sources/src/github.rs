@@ -427,14 +427,26 @@ pub(crate) fn project_owners(projects: &[ProjectConfig]) -> impl Iterator<Item =
 }
 
 /// 企画が使うアカウントごとに利用枠を調べる。利用枠はアカウントごとにあるため。設定の企画が
-/// どれも使わないアカウントは調べない。
+/// どれも使わないアカウントは調べない。アカウントを設定していれば、失敗の文にどのアカウント
+/// （owner とフォルダ）かを入れる。
 pub(crate) fn check_rate_limits(
     runner: &(impl CommandRunner + ?Sized),
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
 ) -> Result<(), SourceError> {
-    for dir in accounts.used(project_owners(projects)) {
-        check_rate_limit(&AccountRunner::new(runner, dir))?;
+    for (dir, owners) in accounts.used(project_owners(projects)) {
+        let checked = check_rate_limit(&AccountRunner::new(runner, dir.clone()));
+        if accounts.is_empty() {
+            checked?;
+            continue;
+        }
+        checked.map_err(|error| {
+            let account = match &dir {
+                Some(dir) => format!("{} のアカウント（{}）", owners.join(", "), dir.display()),
+                None => format!("{} のアカウント（サービスの環境の gh）", owners.join(", ")),
+            };
+            error.map_message(|message| format!("{account}: {message}"))
+        })?;
     }
     Ok(())
 }

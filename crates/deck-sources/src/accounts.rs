@@ -14,6 +14,11 @@ use crate::{CommandOutput, CommandRunner, SourceError};
 /// `gh` の設定のフォルダを渡す環境変数。
 pub const GH_CONFIG_DIR: &str = "GH_CONFIG_DIR";
 
+/// `gh` が `GH_CONFIG_DIR` のログインより先に使うトークンの環境変数（github.com の分）。サービスの
+/// 環境にあると、フォルダを渡してもそのトークンのアカウントで動くので、フォルダを渡すコマンドでは
+/// 環境から外す（[`crate::SystemRunner`] と、セッションの起動）。
+pub const GH_TOKEN_VARS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
+
 /// owner ごとの `gh` の設定のフォルダ。owner は大文字と小文字を区別しない。空なら今までどおり
 /// サービスの環境の `gh` を使う。複製は安い（中身を共有する）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,17 +51,24 @@ impl GhAccounts {
         AccountRunner::new(inner, self.config_dir(owner).map(Path::to_path_buf))
     }
 
-    /// `owners` の読み書きに使うアカウント（`None` はサービスの環境の `gh`）。重なりは1つにする。
-    /// owner が1つもなければ、サービスの環境の `gh` だけを返す。
-    pub fn used<'a>(&self, owners: impl IntoIterator<Item = &'a str>) -> Vec<Option<PathBuf>> {
-        let used: BTreeSet<Option<PathBuf>> = owners
-            .into_iter()
-            .map(|owner| self.config_dir(owner).map(Path::to_path_buf))
-            .collect();
-        if used.is_empty() {
-            return vec![None];
+    /// `owners` の読み書きに使うアカウント（`None` はサービスの環境の `gh`）と、それを使う owner
+    /// （小文字、重なりは1つ）。owner が1つもなければ、サービスの環境の `gh` だけを返す。
+    pub fn used<'a>(
+        &self,
+        owners: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<(Option<PathBuf>, Vec<String>)> {
+        let mut used: BTreeMap<Option<PathBuf>, BTreeSet<String>> = BTreeMap::new();
+        for owner in owners {
+            used.entry(self.config_dir(owner).map(Path::to_path_buf))
+                .or_default()
+                .insert(owner.to_ascii_lowercase());
         }
-        used.into_iter().collect()
+        if used.is_empty() {
+            return vec![(None, Vec::new())];
+        }
+        used.into_iter()
+            .map(|(dir, owners)| (dir, owners.into_iter().collect()))
+            .collect()
     }
 
     /// `owners` がすべて同じ設定のアカウントなら、そのフォルダ。1つでもサービスの環境の `gh` の
@@ -167,10 +179,13 @@ mod tests {
     fn used_and_common_dirs() {
         let accounts = accounts();
         let deck = PathBuf::from("/home/u/.config/deck-gh");
-        assert_eq!(accounts.used([]), [None]);
+        assert_eq!(accounts.used([]), [(None, vec![])]);
         assert_eq!(
             accounts.used(["sorairodesk", "SoraIroDesk", "somadayon"]),
-            [None, Some(deck.clone())]
+            [
+                (None, vec!["somadayon".to_string()]),
+                (Some(deck.clone()), vec!["sorairodesk".to_string()])
+            ]
         );
         assert_eq!(
             accounts.common_dir(["sorairodesk", "SORAIRODESK"]),

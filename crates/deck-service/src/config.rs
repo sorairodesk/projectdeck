@@ -889,6 +889,24 @@ impl FileConfig {
         )
     }
 
+    /// `github_accounts` のフォルダがないときの注意（起動のときにログに出す）。後から
+    /// `gh auth login` で作ることもあるので、断らずに起動する。そのあいだ、その owner の `gh` は
+    /// ログインのないフォルダで動いて失敗する。
+    pub fn account_notes(&self) -> Vec<String> {
+        self.github_accounts
+            .iter()
+            .filter(|(_, dir)| !dir.is_dir())
+            .map(|(owner, dir)| {
+                format!(
+                    "github_accounts の {owner} のフォルダ {} がない。その owner の gh は、\
+                     GH_CONFIG_DIR={} gh auth login でログインするまで失敗する",
+                    dir.display(),
+                    dir.display()
+                )
+            })
+            .collect()
+    }
+
     /// マージキューの設定にある、前の版の項目への注意（起動のときにログに出す）。前の版の
     /// config.json のままでも起動できるように、断らずに読み飛ばす。
     pub fn queue_notes(&self) -> Vec<String> {
@@ -1175,6 +1193,25 @@ mod tests {
             FileConfig::parse(&with("{}"))
                 .unwrap()
                 .gh_accounts()
+                .is_empty()
+        );
+
+        // ないフォルダは断らず、起動のときに注意する。
+        let missing = FileConfig::parse(&good).unwrap();
+        let notes = missing.account_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("my-org-2") && note.contains("/gh/org"))
+        );
+        assert!(notes.iter().any(|note| note.contains("SoraIroDesk")));
+        let dir = tempfile::TempDir::new().unwrap();
+        let present = with(&serde_json::json!({ "o": dir.path() }).to_string());
+        assert!(
+            FileConfig::parse(&present)
+                .unwrap()
+                .account_notes()
                 .is_empty()
         );
 

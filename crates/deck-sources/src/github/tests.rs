@@ -568,3 +568,26 @@ fn work_detail_uses_the_account_of_the_repo_owner() {
         "{dirs:?}"
     );
 }
+
+#[test]
+fn low_rate_limit_names_the_account() {
+    let runner = FakeRunner::default().ok(&rate_line(), &rate(MIN_REMAINING - 1));
+    let source = accounts_source(runner);
+    // 最初に調べるのはサービスの環境の gh（owner x）。どのアカウントの枠かを文に入れる。
+    assert!(matches!(
+        source.fetch_works(),
+        Err(SourceError::Failed(message))
+            if message.contains("延期") && message.contains("x のアカウント（サービスの環境の gh）")
+    ));
+    // アカウントの owner なら、owner とフォルダを入れる。
+    let error = check_rate_limits(
+        &FakeRunner::default().ok(&rate_line(), &rate(MIN_REMAINING - 1)),
+        &GhAccounts::new([("O".to_string(), std::path::PathBuf::from("/o-gh"))]),
+        &[config()],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SourceError::Failed(message) if message.contains("o のアカウント（/o-gh）")),
+        "{error}"
+    );
+}

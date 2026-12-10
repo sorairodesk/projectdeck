@@ -275,6 +275,9 @@ fn wait_for_port(port: u16) -> String {
     )
 }
 
+/// `gh` が `GH_CONFIG_DIR` のログインより先に使うトークン（`deck_sources::GH_TOKEN_VARS` と同じ）。
+const GH_TOKEN_VARS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
+
 /// `claude` を起動する。stderr はサービスのログにそのまま流す。
 ///
 /// [`LaunchSpec::remote`] があれば、`ssh_program` でその端末に入って起動する。
@@ -300,6 +303,13 @@ impl ProcessCliLauncher {
             command.args(claude_args(spec)?).current_dir(&spec.cwd);
             for (key, value) in DECK_ENV {
                 command.env(key, value);
+            }
+            // `gh` のアカウントのフォルダを渡すときは、サービスの環境のトークンを外す。あると、セッションの
+            // 中の `gh` がフォルダのログインでなくトークンのアカウントを使うため。
+            if spec.env.iter().any(|(key, _)| key == "GH_CONFIG_DIR") {
+                for key in GH_TOKEN_VARS {
+                    command.env_remove(key);
+                }
             }
             command.envs(spec.env.iter().map(|(key, value)| (key, value)));
             return Ok(command);
@@ -560,7 +570,11 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             let command = ProcessCliLauncher::default().command(spec).unwrap();
             command
                 .get_envs()
-                .filter(|(key, _)| *key == "GH_CONFIG_DIR")
+                .filter(|(key, _)| {
+                    ["GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN"]
+                        .iter()
+                        .any(|name| *key == *name)
+                })
                 .map(|(key, value)| {
                     let value = value.map(|v| v.to_string_lossy().into_owned());
                     (key.to_string_lossy().into_owned(), value)
@@ -577,10 +591,18 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 .contains("GH_CONFIG_DIR")
         );
         spec.remote = None;
+        // サービスの PC では渡し、トークンは外す（`gh` がフォルダのログインを使うように）。
         assert_eq!(
             env_of(&spec),
-            [("GH_CONFIG_DIR".to_string(), Some("/deck-gh".to_string()))]
+            [
+                ("GH_CONFIG_DIR".to_string(), Some("/deck-gh".to_string())),
+                ("GH_TOKEN".to_string(), None),
+                ("GITHUB_TOKEN".to_string(), None),
+            ]
         );
+        // 渡さないときは、トークンもそのまま。
+        spec.env.clear();
+        assert!(env_of(&spec).is_empty());
     }
 
     #[test]

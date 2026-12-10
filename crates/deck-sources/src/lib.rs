@@ -26,7 +26,7 @@ mod slack;
 mod testing;
 mod transcript;
 
-pub use accounts::{AccountRunner, GH_CONFIG_DIR, GhAccounts};
+pub use accounts::{AccountRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, GhAccounts};
 pub use base::*;
 pub use board::GitHubBoards;
 pub use claude::ClaudeAgentsSource;

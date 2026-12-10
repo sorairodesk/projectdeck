@@ -53,6 +53,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // `gh` のアカウントは GitHub の owner ごとに選ぶ（`github_accounts`。書いていない owner は
     // サービスの環境の `gh`）。
     let gh_accounts = config.gh_accounts();
+    for note in config.account_notes() {
+        eprintln!("deck-service: {note}");
+    }
     let workspaces = Workspaces {
         worktree_root: config.worktree_root.clone(),
         repos: config.repos.clone(),

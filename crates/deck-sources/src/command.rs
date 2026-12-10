@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::{CommandOutput, CommandRunner, SourceError};
+use crate::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, SourceError};
 
 /// 子プロセスを起動する [`CommandRunner`]。`timeout` を過ぎたら子プロセスを止めて失敗にする
 /// （`gh` が認証の問題で応答しなくなったことがあるため）。
@@ -79,6 +79,24 @@ impl CommandRunner for SystemRunner {
     }
 }
 
+/// `env` を足した子プロセスのコマンド。`gh` のアカウントのフォルダ（`GH_CONFIG_DIR`）を渡すときは、
+/// サービスの環境の `GH_TOKEN`・`GITHUB_TOKEN` を外す。あると `gh` はフォルダのログインでなく
+/// トークンのアカウントを使うため。
+fn command(program: &str, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        // 対話の入力を求められても待たないようにする。
+        .env("GH_PROMPT_DISABLED", "1");
+    if env.iter().any(|(key, _)| *key == GH_CONFIG_DIR) {
+        for key in GH_TOKEN_VARS {
+            command.env_remove(key);
+        }
+    }
+    command.envs(env.iter().copied());
+    command
+}
+
 impl SystemRunner {
     /// `env` を子プロセスの環境に足して実行する。`stop` が立ったら、実行中でも子プロセスを止めて
     /// 失敗にする。テストは自分の `stop` を渡す。
@@ -93,11 +111,7 @@ impl SystemRunner {
         if stop.load(Ordering::SeqCst) {
             return Err(stopped());
         }
-        let mut child = Command::new(program)
-            .args(args)
-            // 対話の入力を求められても待たないようにする。
-            .env("GH_PROMPT_DISABLED", "1")
-            .envs(env.iter().copied())
+        let mut child = command(program, args, env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -232,6 +246,26 @@ mod tests {
         // サービスの環境にあればそのまま見える。テストの環境にはない前提で、なければ unset。
         let inherited = std::env::var("GH_CONFIG_DIR").unwrap_or_else(|_| "unset".into());
         assert_eq!(output.stdout, inherited);
+    }
+
+    #[test]
+    fn account_dir_drops_gh_tokens_from_the_env() {
+        let removed = |env: &[(&str, &OsStr)]| -> Vec<String> {
+            command("gh", &[], env)
+                .get_envs()
+                .filter(|(_, value)| value.is_none())
+                .map(|(key, _)| key.to_string_lossy().into_owned())
+                .collect()
+        };
+        let dir = OsStr::new("/home/u/.config/deck-gh");
+        // フォルダを渡すときは、トークンがあっても使わせない。
+        assert_eq!(
+            removed(&[(GH_CONFIG_DIR, dir)]),
+            ["GH_TOKEN", "GITHUB_TOKEN"]
+        );
+        // 渡さないときは、サービスの環境のまま。
+        assert!(removed(&[]).is_empty());
+        assert!(removed(&[("OTHER", dir)]).is_empty());
     }
 
     #[test]

@@ -41,6 +41,17 @@ impl fmt::Display for SourceError {
 
 impl std::error::Error for SourceError {}
 
+impl SourceError {
+    /// 種類はそのままで、文だけを変える（どのアカウントかを足すなど）。
+    pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
+        match self {
+            SourceError::Unavailable(message) => SourceError::Unavailable(f(message)),
+            SourceError::Failed(message) => SourceError::Failed(f(message)),
+            SourceError::Unauthorized(message) => SourceError::Unauthorized(f(message)),
+        }
+    }
+}
+
 /// 企画と作業の取得元（GitHub）。テストで偽物に差し替える。
 pub trait WorkSource: Send + Sync {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError>;
