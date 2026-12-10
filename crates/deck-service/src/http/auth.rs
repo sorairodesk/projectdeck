@@ -15,7 +15,7 @@ use deck_api::{
 };
 use serde::Deserialize;
 
-use super::{body, body_error_response, error_response};
+use super::{body, body_error_response, error_response, pick_write_allowed};
 use crate::Service;
 use crate::limits::{LOGIN_BODY_MAX, read_limited, shown_limit};
 
@@ -25,8 +25,16 @@ const COOKIE_MAX_AGE: u32 = 400 * 24 * 60 * 60;
 /// トークンを設定したときに、トークンのない要求を断る。
 ///
 /// トークンなしで通すのは、`/v2` の外の GET と HEAD（Web の配信物と [`LOGIN_PATH`]）、
-/// [`AUTH_SESSION_PATH`]、CORS の事前の確認（OPTIONS。資格情報を付けずに来る）だけ。
+/// [`AUTH_SESSION_PATH`]、CORS の事前の確認（OPTIONS。資格情報を付けずに来る）と、
+/// 企画の mod の画面からの UI pick の4つの POST（[`pick_write_allowed`] で決める。#108）だけ。
 /// 知らないパスも断る側に倒す。
+///
+/// mod の画面は別のオリジンにあり、SameSite=Strict の Cookie は送られない。画面にトークンを
+/// 持たせたくないので、`Origin` がそのルートの企画の mod にあるオリジンと完全に一致するときだけ、
+/// トークンなしで通す。`Origin` はブラウザでないクライアントなら偽れるので、この4つはサービスに
+/// 届く相手ならだれでも呼べる（README に書いた）。決めるのは本文を読む前で、本文の上限と
+/// `Content-Type` の検査はこれまでどおり内側で動く。通した応答には版番号（`X-Deck-Rev`）を付けない
+/// （[`super::add_rev`] はトークンのある要求にだけ付ける）。
 pub(super) async fn check_token(
     State(service): State<Arc<Service>>,
     request: Request,
@@ -44,7 +52,12 @@ pub(super) async fn check_token(
     if open || token.allows(request.headers()) {
         return next.run(request).await;
     }
-    unauthorized()
+    let (mut parts, body) = request.into_parts();
+    match pick_write_allowed(service, &mut parts).await {
+        Ok(true) => next.run(Request::from_parts(parts, body)).await,
+        // 調べられなかったときも、トークンのない相手には理由を見せずに断る。
+        Ok(false) | Err(_) => unauthorized(),
+    }
 }
 
 /// 401。古いアプリが読めるように、本文の `kind` は `forbidden` にする（`ApiErrorKind` に値を足さない）。

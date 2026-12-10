@@ -316,7 +316,9 @@ async fn check_origin(
 }
 
 /// 別のオリジンからの UI pick の書き込みを通すか。ルートの企画（送り直しと Issue では指示メモの
-/// 企画）の mod にあるオリジンだけを通す。
+/// 企画）の mod にあるオリジンだけを、完全に一致するときだけ通す。本文は読まない。
+///
+/// [`auth::check_token`] も、トークンのない要求をこれで通すかを決める（#108）。
 async fn pick_write_allowed(service: Arc<Service>, parts: &mut Parts) -> Result<bool, ApiError> {
     if parts.method != HttpMethod::POST {
         return Ok(false);
@@ -337,6 +339,10 @@ async fn pick_write_allowed(service: Arc<Service>, parts: &mut Parts) -> Result<
     let Some(origin) = origin.and_then(|v| v.to_str().ok()).map(str::to_owned) else {
         return Ok(false);
     };
+    // `null`（ファイルや sandbox のページ）は、どの企画のオリジンとも見なさない。
+    if origin == "null" {
+        return Ok(false);
+    }
     let Ok(params) = RawPathParams::from_request_parts(parts, &()).await else {
         return Ok(false);
     };
