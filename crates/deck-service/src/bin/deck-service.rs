@@ -189,11 +189,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // 掲示板。書き込みは手元の gh で行い、見直しは設定の命令で起こす。
         if let Some(board) = config.cloud_mcp.as_ref().and_then(|c| c.board.as_ref()) {
             let board = board.check()?;
-            let command = board
-                .review
-                .as_ref()
-                .map(|review| review.command.clone())
-                .unwrap_or_default();
+            let launcher = match &board.review {
+                Some(review) => {
+                    CommandLauncher::new(review.command.clone()).with_timeout(review.timeout)
+                }
+                None => CommandLauncher::new(Vec::new()),
+            };
             // 掲示板のリポジトリの owner のアカウントで `gh` を動かす。
             let gh = gh_accounts.runner(
                 SystemRunner {
@@ -202,8 +203,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 },
                 &board.repo.owner,
             );
-            access =
-                access.with_board(board, Box::new(gh), Box::new(CommandLauncher::new(command)));
+            access = access.with_board(board, Box::new(gh), Box::new(launcher));
         }
         service.enable_cloud(access)?;
     }

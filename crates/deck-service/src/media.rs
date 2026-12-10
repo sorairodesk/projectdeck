@@ -3,7 +3,10 @@
 //! 置き場所は `<data_dir>/reports/<報告の ID>/`（`media.<拡張子>` と `thumbnail.jpg`）。受け取り中の
 //! ファイルは専用の一時の置き場所 `<data_dir>/reports/incoming/` に置き、調べて通ったものだけを報告の
 //! 下へ移す。起動時には、ここにある1日より古いファイルだけを消す（報告のファイルには触らない）。
-//! 報告のファイルの合計が上限に達したら、新しい投稿を断る。
+//! 報告のファイルとスレッドの投稿のファイル（`<data_dir>/thread-posts/`）の合計が上限に達したら、
+//! 新しい投稿を断る。受け取り中の大きさはメモリの予約（[`Usage`]）で数え、上限を確かめて予約するのは
+//! 1つのロックの中で行う。同時に受け取る投稿が、それぞれ残りの全部を使えると思って上限の倍近くまで
+//! 書くことはない。
 //! パスに入るのはサービスが作った名前だけで、要求の値は入れない。
 //!
 //! 調べるのと縮小版を作るのは `ffprobe` と `ffmpeg`。受け取るのは信頼できないファイルなので、
@@ -22,8 +25,8 @@ use deck_sources::{CommandOutput, CommandRunner, SourceError};
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 
-/// 1枚（1コマ）の画素数の上限。8K（7680×4320）が入る大きさ。
-const MAX_PIXELS: &str = "40000000";
+/// 1枚（1コマ）の画素数の上限。8K（7680×4320）が入る大きさ。添付の HEIC の変換でも使う。
+pub(crate) const MAX_PIXELS: &str = "40000000";
 /// 同時に受け取る投稿の数。
 const CONCURRENT_UPLOADS: usize = 2;
 /// 受け取り途中で止まって残った一時ファイルを、起動時に消す古さ。
@@ -126,6 +129,8 @@ pub(crate) struct Prepared {
     pub digest: u64,
     upload: TempFile,
     thumbnail: TempFile,
+    /// 本体と縮小版の予約。置き場所へ移すまで持つ。
+    reservation: Reservation,
 }
 
 /// 作りかけのファイル。移さずに捨てたら消す。
@@ -142,6 +147,69 @@ impl Drop for TempFile {
     }
 }
 
+/// 上限に数える大きさ。`stored` は置き場所にあるファイルの合計（受け取りを始めるたびに数え直す）、
+/// `reserved` はこのプロセスが受け取り中・処理中のファイルの合計。
+#[derive(Debug, Default)]
+struct Usage {
+    stored: u64,
+    reserved: u64,
+}
+
+/// 受け取り中・処理中のファイルの予約。捨てたら予約を返す。置き場所へ移したら [`Reservation::commit`] で
+/// `stored` に移す。
+#[derive(Debug)]
+struct Reservation {
+    usage: Arc<Mutex<Usage>>,
+    limit: u64,
+    /// 予約している大きさ。`commit` のあとは 0。
+    bytes: AtomicU64,
+}
+
+fn lock_usage(usage: &Mutex<Usage>) -> std::sync::MutexGuard<'_, Usage> {
+    usage
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Reservation {
+    /// `more` バイトを足しても上限を超えないことを確かめて予約する。確かめるのと予約するのは
+    /// 同じロックの中なので、同時に受け取る投稿が同じ残りを二重に使うことはない。
+    fn grow(&self, more: u64) -> Result<(), MediaError> {
+        let mut usage = lock_usage(&self.usage);
+        let total = usage
+            .stored
+            .saturating_add(usage.reserved)
+            .saturating_add(more);
+        if total > self.limit {
+            return Err(MediaError::Full(storage_full(self.limit)));
+        }
+        usage.reserved += more;
+        self.bytes.fetch_add(more, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// ファイルを置き場所へ移す `place` を、予約のロックを持ったまま動かし、通れば予約を `stored` に移す。
+    /// 移すあいだに数え直しが入って、同じファイルを二重に数えたり、数え漏らしたりしないようにする。
+    fn commit(&self, place: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut usage = lock_usage(&self.usage);
+        place()?;
+        let bytes = self.bytes.swap(0, Ordering::Relaxed);
+        usage.reserved = usage.reserved.saturating_sub(bytes);
+        usage.stored = usage.stored.saturating_add(bytes);
+        Ok(())
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let bytes = *self.bytes.get_mut();
+        if bytes > 0 {
+            let mut usage = lock_usage(&self.usage);
+            usage.reserved = usage.reserved.saturating_sub(bytes);
+        }
+    }
+}
+
 /// 受け取り中の本文。大きさを確かめながら書く。
 #[derive(Debug)]
 pub(crate) struct Upload {
@@ -149,9 +217,8 @@ pub(crate) struct Upload {
     file: File,
     path: TempFile,
     size: u64,
-    /// 受け取りを始めたときの、報告のファイルと受け取り中のファイルの合計と上限。
-    used: u64,
-    limit: u64,
+    /// 書いた分の予約。上限は予約で確かめる。
+    reservation: Reservation,
     /// FNV-1a。版が変わっても同じ値になるので、再送の照合に使える。
     digest: u64,
 }
@@ -162,9 +229,7 @@ impl Upload {
         if self.size > self.format.max_bytes() {
             return Err(MediaError::Rejected(too_large(self.format)));
         }
-        if self.used.saturating_add(self.size) > self.limit {
-            return Err(MediaError::Full(storage_full(self.limit)));
-        }
+        self.reservation.grow(chunk.len() as u64)?;
         for byte in chunk {
             self.digest = (self.digest ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
@@ -190,8 +255,15 @@ pub(crate) fn storage_full(limit: u64) -> String {
 /// 報告のファイルの置き場所と、調べる道具。
 pub(crate) struct ReportFiles {
     dir: PathBuf,
-    /// 報告のファイルの合計の上限（バイト）。
+    /// このインスタンスの受け取り中のファイルの名前の頭（プロセス番号と起動の時刻）。前の実行が同じ
+    /// プロセス番号で残したファイルを、自分のものと取り違えないため。
+    prefix: String,
+    /// 上限に一緒に数えるほかの置き場所（スレッドの投稿の `thread-posts/`）。
+    counted: Vec<PathBuf>,
+    /// 報告のファイルとスレッドの投稿のファイルの合計の上限（バイト）。
     limit: u64,
+    /// 置き場所の合計と、受け取り中の予約。
+    usage: Arc<Mutex<Usage>>,
     runner: Arc<dyn CommandRunner>,
     next: AtomicU64,
     uploads: Arc<Semaphore>,
@@ -203,9 +275,16 @@ impl ReportFiles {
     /// 前の実行が受け取り途中で止まって残した一時ファイルのうち、1日より古いものを消す。
     /// 消すのは `incoming/` の直下のファイルだけで、報告のファイルには触らない。
     pub(crate) fn new(dir: PathBuf, limit: u64, runner: Arc<dyn CommandRunner>) -> Self {
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let files = Self {
             dir,
+            prefix: format!("{}-{started}-", std::process::id()),
+            counted: Vec::new(),
             limit,
+            usage: Arc::default(),
             runner,
             next: AtomicU64::new(0),
             uploads: Arc::new(Semaphore::new(CONCURRENT_UPLOADS)),
@@ -213,6 +292,12 @@ impl ReportFiles {
         };
         files.remove_stale_incoming(SystemTime::now());
         files
+    }
+
+    /// 上限に一緒に数える置き場所を足す。直下のファイルと、1段下のフォルダの中のファイルを数える。
+    pub(crate) fn counting(mut self, dir: PathBuf) -> Self {
+        self.counted.push(dir);
+        self
     }
 
     fn remove_stale_incoming(&self, now: SystemTime) {
@@ -244,27 +329,27 @@ impl ReportFiles {
         }
     }
 
-    /// 報告のファイルと受け取り中のファイルの合計の大きさ。
-    fn used_bytes(&self) -> io::Result<u64> {
-        let mut total = 0;
-        let entries = match fs::read_dir(&self.dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => return Err(error),
-        };
-        for entry in entries {
-            let entry = entry?;
-            let meta = entry.metadata()?;
-            if meta.is_file() {
-                total += meta.len();
-            } else if meta.is_dir() {
-                for inner in fs::read_dir(entry.path())? {
-                    let meta = inner?.metadata()?;
-                    if meta.is_file() {
-                        total += meta.len();
-                    }
+    /// 置き場所にあるファイルの合計の大きさ。報告のファイル、上限に一緒に数える置き場所のファイル、
+    /// ほかのプロセスや前の実行が残した受け取り中のファイルを数える。このインスタンスの受け取り中の
+    /// ファイル（名前が `prefix` で始まる）は予約で数えるので、ここでは数えない。
+    fn stored_bytes(&self) -> io::Result<u64> {
+        let incoming = self.incoming();
+        let mut total = dir_bytes(&self.dir, &|path| path == incoming)?;
+        if let Ok(entries) = fs::read_dir(&incoming) {
+            for entry in entries {
+                let entry = entry?;
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&self.prefix)
+                {
+                    continue;
                 }
+                total += file_bytes(entry.metadata())?;
             }
+        }
+        for dir in &self.counted {
+            total += dir_bytes(dir, &|_| false)?;
         }
         Ok(total)
     }
@@ -282,15 +367,19 @@ impl ReportFiles {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         TempFile(
             self.incoming()
-                .join(format!("{}-{number}.{extension}", std::process::id())),
+                .join(format!("{}{number}.{extension}", self.prefix)),
         )
     }
 
     pub(crate) fn begin(&self, format: Format) -> Result<Upload, MediaError> {
         fs::create_dir_all(self.incoming())?;
-        let used = self.used_bytes()?;
-        if used >= self.limit {
-            return Err(MediaError::Full(storage_full(self.limit)));
+        {
+            // 数え直しと確かめは予約と同じロックの中で行う。
+            let mut usage = lock_usage(&self.usage);
+            usage.stored = self.stored_bytes()?;
+            if usage.stored.saturating_add(usage.reserved) >= self.limit {
+                return Err(MediaError::Full(storage_full(self.limit)));
+            }
         }
         let path = self.temp(format.extension());
         Ok(Upload {
@@ -298,8 +387,11 @@ impl ReportFiles {
             file: File::create_new(&path.0)?,
             path,
             size: 0,
-            used,
-            limit: self.limit,
+            reservation: Reservation {
+                usage: self.usage.clone(),
+                limit: self.limit,
+                bytes: AtomicU64::new(0),
+            },
             digest: 0xcbf2_9ce4_8422_2325,
         })
     }
@@ -312,7 +404,7 @@ impl ReportFiles {
             path,
             size,
             digest,
-            ..
+            reservation,
         } = upload;
         file.sync_all()?;
         drop(file);
@@ -331,6 +423,7 @@ impl ReportFiles {
         let (width, height) = self.probe(format, &path.0)?;
         let thumbnail = self.temp("jpg");
         self.thumbnail(format, &path.0, &thumbnail.0)?;
+        reservation.grow(fs::metadata(&thumbnail.0)?.len())?;
         Ok(Prepared {
             format,
             size_bytes: u32::try_from(size).map_err(|_| MediaError::Rejected(too_large(format)))?,
@@ -339,6 +432,7 @@ impl ReportFiles {
             digest,
             upload: path,
             thumbnail,
+            reservation,
         })
     }
 
@@ -534,16 +628,18 @@ impl ThreadPostFiles {
         self.locate(id).join("thumbnail.jpg")
     }
 
-    /// 本体と縮小版を `thread-posts/{id}/` 下へ移す。
+    /// 本体と縮小版を `thread-posts/{id}/` 下へ移す。移したら、予約を置き場所の合計に移す。
     pub(crate) fn store(&self, id: &ThreadPostId, prepared: &Prepared) -> io::Result<()> {
         let dir = self.post_dir(id);
         fs::create_dir_all(&self.new_dir)?;
-        fs::create_dir(&dir)?;
-        fs::rename(
-            &prepared.upload.0,
-            dir.join(format!("media.{}", prepared.format.extension())),
-        )?;
-        fs::rename(&prepared.thumbnail.0, dir.join("thumbnail.jpg"))?;
+        prepared.reservation.commit(|| {
+            fs::create_dir(&dir)?;
+            fs::rename(
+                &prepared.upload.0,
+                dir.join(format!("media.{}", prepared.format.extension())),
+            )?;
+            fs::rename(&prepared.thumbnail.0, dir.join("thumbnail.jpg"))
+        })?;
         File::open(&dir)?.sync_all()?;
         File::open(&self.new_dir)?.sync_all()
     }
@@ -555,6 +651,50 @@ impl ThreadPostFiles {
         {
             eprintln!("deck-service: 投稿 {id} のファイルを消せない: {error}");
         }
+    }
+}
+
+/// `dir` の直下のファイルと、1段下のフォルダの中のファイルの合計の大きさ。`skip` に当たる直下の
+/// フォルダは数えない。`dir` がなければ 0。
+fn dir_bytes(dir: &Path, skip: &dyn Fn(&Path) -> bool) -> io::Result<u64> {
+    let mut total = 0;
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            // 数えている間に消えたもの（記録できなかった投稿の片付けなど）は 0 とする。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if meta.is_file() {
+            total += meta.len();
+        } else if meta.is_dir() && !skip(&entry.path()) {
+            let inner = match fs::read_dir(entry.path()) {
+                Ok(inner) => inner,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for inner in inner {
+                total += file_bytes(inner?.metadata())?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// ファイルの大きさ。ファイルでなければ 0。数えている間に消えていたら（受け取りを終えて移した、
+/// 片付けたなど）0 とする。
+fn file_bytes(meta: io::Result<fs::Metadata>) -> io::Result<u64> {
+    match meta {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
     }
 }
 
@@ -619,6 +759,95 @@ mod tests {
             reports.begin(Format::Png),
             Err(MediaError::Full(_))
         ));
+    }
+
+    #[test]
+    fn thread_post_files_count_toward_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports_dir = dir.path().join("reports");
+        let posts_dir = dir.path().join("thread-posts");
+        let reports = files(&reports_dir, 100).counting(posts_dir.clone());
+        // スレッドの投稿のファイルが 60 バイト。
+        let post = posts_dir.join("tp1-a");
+        fs::create_dir_all(&post).unwrap();
+        fs::write(post.join("media.png"), [0; 60]).unwrap();
+
+        let mut upload = reports.begin(Format::Png).unwrap();
+        upload.write(&[0; 40]).unwrap();
+        assert!(matches!(upload.write(&[0]), Err(MediaError::Full(_))));
+        drop(upload);
+
+        fs::write(post.join("thumbnail.jpg"), [0; 40]).unwrap();
+        assert!(matches!(
+            reports.begin(Format::Png),
+            Err(MediaError::Full(_))
+        ));
+    }
+
+    #[test]
+    fn leftovers_of_a_previous_run_with_the_same_pid_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let incoming = dir.path().join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        // 前の実行が同じプロセス番号で残した、受け取り途中のファイル。
+        fs::write(
+            incoming.join(format!("{}-0.mp4", std::process::id())),
+            [0; 60],
+        )
+        .unwrap();
+        let reports = files(dir.path(), 100);
+        let mut upload = reports.begin(Format::Png).unwrap();
+        upload.write(&[0; 40]).unwrap();
+        assert!(matches!(upload.write(&[0]), Err(MediaError::Full(_))));
+    }
+
+    #[test]
+    fn files_that_vanish_while_counting_are_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            file_bytes(fs::metadata(dir.path().join("gone"))).unwrap(),
+            0
+        );
+        assert_eq!(dir_bytes(&dir.path().join("gone"), &|_| false).unwrap(), 0);
+    }
+
+    #[test]
+    fn concurrent_uploads_share_the_remaining_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = files(dir.path(), 100);
+        // 2つが同時に受け取りを始めても、残りの 100 バイトを二重には使えない。
+        let mut first = reports.begin(Format::Png).unwrap();
+        let mut second = reports.begin(Format::Png).unwrap();
+        first.write(&[0; 60]).unwrap();
+        assert!(matches!(second.write(&[0; 41]), Err(MediaError::Full(_))));
+        second.write(&[0; 40]).unwrap();
+        assert!(matches!(
+            reports.begin(Format::Png),
+            Err(MediaError::Full(_))
+        ));
+        // 受け取りをやめた分は空く。
+        drop(first);
+        second.write(&[0; 60]).unwrap();
+    }
+
+    #[test]
+    fn a_committed_reservation_moves_to_the_stored_total() {
+        let dir = tempfile::tempdir().unwrap();
+        let reports = files(dir.path(), 100);
+        let mut upload = reports.begin(Format::Png).unwrap();
+        upload.write(&[0; 30]).unwrap();
+        let Upload { reservation, .. } = upload;
+        // 置き場所へ移すのに失敗したら、予約のまま。
+        assert!(
+            reservation
+                .commit(|| Err(io::Error::other("移せない")))
+                .is_err()
+        );
+        assert_eq!(lock_usage(&reports.usage).reserved, 30);
+        reservation.commit(|| Ok(())).unwrap();
+        drop(reservation);
+        let usage = lock_usage(&reports.usage);
+        assert_eq!((usage.stored, usage.reserved), (30, 0));
     }
 
     #[test]

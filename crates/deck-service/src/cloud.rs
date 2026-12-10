@@ -12,7 +12,7 @@
 //!
 //! # 設定の API（[`admin_routes`]）
 //!
-//! 画面の API の待ち受け（loopback と Tailscale）に足す。画面の API と同じく認証はなく、Host と
+//! 画面の API の待ち受け（loopback と 100.64.0.0/10）に足す。画面の API と同じく認証はなく、Host と
 //! Origin の確かめを通る。
 //!
 //! - `GET /v2/cloud`：オン・オフ、トークンの有無、クラウドで動かす Track

@@ -555,11 +555,13 @@ impl Service {
             pick_images: PickImageStore::new(data_dir.join("ui-picks")),
             attachments: AttachmentStore::new(data_dir.join("attachments")),
             vault: vault::VaultFiles::new(data_dir.join("docs"), deps.vault_exclude_names),
+            // スレッドの投稿のファイルも、報告の上限に一緒に数える。
             reports: ReportFiles::new(
                 deps.reports_dir,
                 deps.reports_limit_bytes,
                 deps.media_runner,
-            ),
+            )
+            .counting(data_dir.join("thread-posts")),
             details: Mutex::default(),
             refreshing_details: Mutex::default(),
             board_writer: deps.board_writer,

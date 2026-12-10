@@ -88,7 +88,9 @@ impl EntryConfig {
 }
 
 /// 待ち受けてよい場所かを確かめる。deck-service と同じく、入口自体に認証はないので、このPCの中
-/// （loopback）と Tailscale のアドレス（100.64.0.0/10）だけを許す。
+/// （loopback）と 100.64.0.0/10 のアドレスだけを許す。100.64.0.0/10 は Tailscale が使う範囲だが、
+/// CGNAT（RFC 6598）と共用で、そのアドレスが Tailscale のものかは確かめない（tailnet だけに限るのでは
+/// ない）。
 pub fn check_bind(bind: SocketAddr) -> Result<(), String> {
     let allowed = match bind.ip() {
         IpAddr::V4(ip) => {

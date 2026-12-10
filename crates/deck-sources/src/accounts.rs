@@ -126,6 +126,17 @@ impl<R: CommandRunner> CommandRunner for AccountRunner<R> {
             }
         }
     }
+
+    /// `inner` の `run_input` にそのまま渡す。`run_input` は環境変数を取らないので、
+    /// `GH_CONFIG_DIR` は足せない（標準入力を使うのは ntfy の curl などで、`gh` には使わない）。
+    fn run_input(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CommandOutput, SourceError> {
+        self.inner.run_input(program, args, input)
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +183,46 @@ mod tests {
         assert_eq!(
             *fake.dirs.lock().unwrap(),
             [Some("/home/u/.config/deck-gh".to_string()), None]
+        );
+    }
+
+    #[test]
+    fn runner_forwards_standard_input_to_the_inner_runner() {
+        #[derive(Default)]
+        struct InputRunner(std::sync::Mutex<Vec<String>>);
+        impl CommandRunner for InputRunner {
+            fn run(&self, program: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
+                Err(SourceError::Unavailable(program.to_string()))
+            }
+            fn run_input(
+                &self,
+                program: &str,
+                args: &[&str],
+                input: &[u8],
+            ) -> Result<CommandOutput, SourceError> {
+                self.0.lock().unwrap().push(format!(
+                    "{program} {} <{}>",
+                    args.join(" "),
+                    String::from_utf8_lossy(input)
+                ));
+                Ok(CommandOutput {
+                    stdout: "ok".into(),
+                    ..CommandOutput::default()
+                })
+            }
+        }
+        let inner = InputRunner::default();
+        let accounts = accounts();
+        for owner in ["SoraIroDesk", "somadayon"] {
+            let output = accounts
+                .runner(&inner, owner)
+                .run_input("curl", &["-d", "@-"], b"body")
+                .unwrap();
+            assert_eq!(output.stdout, "ok");
+        }
+        assert_eq!(
+            *inner.0.lock().unwrap(),
+            ["curl -d @- <body>", "curl -d @- <body>"]
         );
     }
 

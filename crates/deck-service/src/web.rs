@@ -83,6 +83,13 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
         })
 }
 
+/// 末尾に `/` を足した転送先。先頭の `/`（と、ブラウザが `/` と同じに読む `\`）を1つにそろえ、
+/// 必ず `/` 1つで始まるパスにする。`//web` をそのまま返すと `//web/` は別のホストを指す URL
+/// （protocol-relative）として読まれ、外のサイトへ転送させられる。
+fn slash_redirect(url_path: &str) -> String {
+    format!("/{}/", url_path.trim_start_matches(['/', '\\']))
+}
+
 impl WebFiles {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self {
@@ -121,7 +128,7 @@ impl WebFiles {
             *response.status_mut() = StatusCode::PERMANENT_REDIRECT;
             response.headers_mut().insert(
                 header::LOCATION,
-                HeaderValue::from_str(&format!("{url_path}/")).ok()?,
+                HeaderValue::from_str(&slash_redirect(url_path)).ok()?,
             );
             return Some(response);
         }
@@ -201,6 +208,15 @@ mod tests {
     }
 
     #[test]
+    fn redirects_always_start_with_a_single_slash() {
+        assert_eq!(slash_redirect("/web"), "/web/");
+        assert_eq!(slash_redirect("//web"), "/web/");
+        assert_eq!(slash_redirect("//evil.example/web"), "/evil.example/web/");
+        assert_eq!(slash_redirect("/\\evil.example"), "/evil.example/");
+        assert_eq!(slash_redirect("web"), "/web/");
+    }
+
+    #[test]
     fn a_trailing_slash_means_the_index_of_that_folder() {
         let root = Path::new("/srv/web");
         assert_eq!(resolve(root, "/web/"), Some(root.join("web/index.html")));
@@ -232,6 +248,16 @@ mod tests {
         let redirect = files.response("/web", false, &headers).unwrap();
         assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
         assert_eq!(redirect.headers()[header::LOCATION], "/web/");
+        // 先頭の `/` が重なっても、別のホストを指す `//web/` にはしない。
+        for path in ["//web", "///web"] {
+            let redirect = files.response(path, false, &headers).expect(path);
+            assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT, "{path}");
+            assert_eq!(redirect.headers()[header::LOCATION], "/web/", "{path}");
+        }
+        // `\web` という名前のフォルダはないので、転送もせず見つからない。
+        assert!(files.response("/\\web", false, &headers).is_none());
+        // 転送先は `\` が前にあっても、`/` 1つで始まる。
+        assert_eq!(slash_redirect("/\\web"), "/web/");
 
         // 既存の `/` は変わらない。
         assert_eq!(

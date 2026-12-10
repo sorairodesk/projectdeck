@@ -380,15 +380,18 @@ async fn new_work_skips_explicit_devices_unless_the_project_chose_one() {
     );
 }
 
-/// ntfy へ送った `curl` の引数を覚える。
+/// ntfy へ送った `curl` の本文（標準入力）を覚える。
 #[derive(Default)]
-struct NtfyRecorder(Mutex<Vec<Vec<String>>>);
+struct NtfyRecorder(Mutex<Vec<String>>);
 
 impl CommandRunner for NtfyRecorder {
-    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
-        let mut call = vec![program.to_owned()];
-        call.extend(args.iter().map(|arg| arg.to_string()));
-        self.0.lock().unwrap().push(call);
+    fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
+        panic!("ntfy の本文は標準入力で渡す");
+    }
+
+    fn run_input(&self, _: &str, _: &[&str], input: &[u8]) -> Result<CommandOutput, SourceError> {
+        let body = String::from_utf8(input.to_vec()).unwrap();
+        self.0.lock().unwrap().push(body);
         Ok(CommandOutput {
             code: Some(0),
             ..CommandOutput::default()
@@ -435,10 +438,7 @@ async fn ntfy_tells_only_about_attention_still_open_after_the_delay() {
     push.abort();
     let calls = recorder.0.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "{calls:?}");
-    let body = calls[0]
-        .iter()
-        .find(|arg| arg.starts_with('{'))
-        .expect("JSON の本文");
+    let body = &calls[0];
     assert!(body.contains("残る判断待ち"), "{body}");
     assert!(body.contains("決めてほしいこと"), "{body}");
 }

@@ -8,6 +8,8 @@
 //!   まだ開いていれば送る。
 //! - 既定では、判断待ちの中身（`ask`）を送らず、種類だけを送る（ntfy.sh は外のサーバーなので）。
 //!   設定の `detail` で中身も送る。
+//! - 本文（JSON）は `curl` の引数に置かず、標準入力から渡す（`--data-binary @-`）。引数は `ps` で
+//!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
 //! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
 
 use std::path::PathBuf;
@@ -105,8 +107,8 @@ impl Ntfy {
         body
     }
 
-    /// `curl` に渡す引数。
-    pub fn args(&self, body: &Value) -> Vec<String> {
+    /// `curl` に渡す引数。本文は標準入力から読ませる（[`Ntfy::send`]）。
+    pub fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = [
             "-fsS",
             "--max-time",
@@ -121,18 +123,18 @@ impl Ntfy {
             args.push(format!("@{}", file.display()));
         }
         args.push("--data-binary".into());
-        args.push(body.to_string());
+        args.push("@-".into());
         args.push(self.settings.server.clone());
         args
     }
 
     /// 送る。失敗したらそのわけ。
     pub fn send(&self, body: &Value) -> Result<(), String> {
-        let args = self.args(body);
+        let args = self.args();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = self
             .runner
-            .run("curl", &args)
+            .run_input("curl", &args, body.to_string().as_bytes())
             .map_err(|error| error.to_string())?;
         match output.code {
             Some(0) => Ok(()),
@@ -216,14 +218,25 @@ mod tests {
 
     use super::*;
 
+    /// 送った `curl` の引数と標準入力を覚える。
     #[derive(Default)]
-    struct Recorder(Mutex<Vec<Vec<String>>>);
+    struct Recorder(Mutex<Vec<(Vec<String>, String)>>);
 
     impl CommandRunner for Recorder {
-        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
+            panic!("本文は標準入力で渡す");
+        }
+
+        fn run_input(
+            &self,
+            program: &str,
+            args: &[&str],
+            input: &[u8],
+        ) -> Result<CommandOutput, SourceError> {
             let mut call = vec![program.to_owned()];
             call.extend(args.iter().map(|arg| arg.to_string()));
-            self.0.lock().unwrap().push(call);
+            let input = String::from_utf8(input.to_vec()).unwrap();
+            self.0.lock().unwrap().push((call, input));
             Ok(CommandOutput {
                 code: Some(0),
                 ..CommandOutput::default()
@@ -279,16 +292,33 @@ mod tests {
         assert_eq!(body["click"], "http://100.64.1.3:18765/web/#/attention/a1");
         assert_eq!(body["priority"], 3);
         ntfy.send(&body).unwrap();
-        let calls = recorder.0.lock().unwrap();
-        let call = &calls[0];
-        assert_eq!(call[0], "curl");
-        assert!(call.contains(&"@/etc/deck/ntfy-token".to_owned()));
-        assert_eq!(call.last().unwrap(), "https://ntfy.sh");
-        // 鍵は引数に出さず、ファイルから読ませる。
-        assert!(!call.iter().any(|arg| arg.contains("Bearer")));
+        {
+            let calls = recorder.0.lock().unwrap();
+            let (call, _) = &calls[0];
+            assert_eq!(call[0], "curl");
+            assert!(call.contains(&"@/etc/deck/ntfy-token".to_owned()));
+            assert_eq!(call.last().unwrap(), "https://ntfy.sh");
+            // 鍵は引数に出さず、ファイルから読ませる。
+            assert!(!call.iter().any(|arg| arg.contains("Bearer")));
+        }
 
-        let detailed = Ntfy::with_runner(settings(true), recorder.clone()).message(&item());
+        let detailed_ntfy = Ntfy::with_runner(settings(true), recorder.clone());
+        let detailed = detailed_ntfy.message(&item());
         assert_eq!(detailed["message"], "どちらの案で進めますか\no/r#7");
+        // 中身を送るときも、本文は引数（`ps` で見える）に出さず、標準入力で渡す。
+        detailed_ntfy.send(&detailed).unwrap();
+        let calls = recorder.0.lock().unwrap();
+        let (call, input) = &calls[1];
+        assert!(
+            call.windows(2).any(|pair| pair == ["--data-binary", "@-"]),
+            "{call:?}"
+        );
+        assert!(
+            !call.iter().any(|arg| arg.contains("どちらの案")),
+            "{call:?}"
+        );
+        let sent: Value = serde_json::from_str(input).unwrap();
+        assert_eq!(sent, detailed);
     }
 
     #[test]

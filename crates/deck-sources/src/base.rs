@@ -96,11 +96,37 @@ pub trait CommandRunner: Send + Sync {
         let _ = env;
         self.run(program, args)
     }
+
+    /// `input` を標準入力に流して実行する。引数は `ps` などでほかの利用者からも見えるので、
+    /// 知らせの本文のように引数に出したくないものを渡すときに使う。
+    ///
+    /// 既定は渡せないとして失敗にする（入力を黙って捨てて、空の本文で送らないため）。
+    /// 本物の [`crate::SystemRunner`] は子プロセスの標準入力に書く。
+    fn run_input(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CommandOutput, SourceError> {
+        let _ = (args, input);
+        Err(SourceError::Unavailable(format!(
+            "{program} に標準入力を渡せない"
+        )))
+    }
 }
 
 impl<T: CommandRunner + ?Sized> CommandRunner for &T {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
         (**self).run(program, args)
+    }
+
+    fn run_input(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CommandOutput, SourceError> {
+        (**self).run_input(program, args, input)
     }
 
     fn run_env(

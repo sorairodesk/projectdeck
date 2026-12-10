@@ -1,7 +1,7 @@
 //! 外のコマンド（`gh`、`claude`）の実行。
 
 use std::ffi::OsStr;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -66,7 +66,7 @@ fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
-        self.run_until(program, args, &[], &STOPPING)
+        self.run_until(program, args, &[], None, &STOPPING)
     }
 
     fn run_env(
@@ -75,7 +75,16 @@ impl CommandRunner for SystemRunner {
         args: &[&str],
         env: &[(&str, &OsStr)],
     ) -> Result<CommandOutput, SourceError> {
-        self.run_until(program, args, env, &STOPPING)
+        self.run_until(program, args, env, None, &STOPPING)
+    }
+
+    fn run_input(
+        &self,
+        program: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CommandOutput, SourceError> {
+        self.run_until(program, args, &[], Some(input), &STOPPING)
     }
 }
 
@@ -98,13 +107,14 @@ fn command(program: &str, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
 }
 
 impl SystemRunner {
-    /// `env` を子プロセスの環境に足して実行する。`stop` が立ったら、実行中でも子プロセスを止めて
-    /// 失敗にする。テストは自分の `stop` を渡す。
+    /// `env` を子プロセスの環境に足して実行する。`input` があれば標準入力に流し、なければ標準入力は
+    /// 空にする。`stop` が立ったら、実行中でも子プロセスを止めて失敗にする。テストは自分の `stop` を渡す。
     fn run_until(
         &self,
         program: &str,
         args: &[&str],
         env: &[(&str, &OsStr)],
+        input: Option<&[u8]>,
         stop: &AtomicBool,
     ) -> Result<CommandOutput, SourceError> {
         let stopped = || SourceError::Failed(format!("止めるので {program} を打ち切った"));
@@ -112,7 +122,11 @@ impl SystemRunner {
             return Err(stopped());
         }
         let mut child = command(program, args, env)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -121,6 +135,15 @@ impl SystemRunner {
             })?;
         let stdout = drain(child.stdout.take().expect("stdout は piped で起動した"));
         let stderr = drain(child.stderr.take().expect("stderr は piped で起動した"));
+        if let Some(input) = input {
+            // 読まないコマンドでパイプが詰まっても待たないよう、別スレッドで書いて閉じる。書けないのは
+            // 子プロセスが先に終わったときで、結果は終了コードで分かる。
+            let mut stdin = child.stdin.take().expect("stdin は piped で起動した");
+            let input = input.to_vec();
+            thread::spawn(move || {
+                let _ = stdin.write_all(&input);
+            });
+        }
 
         let deadline = Instant::now() + self.timeout;
         let timed_out = || {
@@ -189,6 +212,21 @@ mod tests {
     }
 
     #[test]
+    fn passes_input_on_stdin_not_in_the_arguments() {
+        let output = runner(10_000)
+            .run_input("sh", &["-c", "cat; echo \" $#\""], b"secret body")
+            .unwrap();
+        assert_eq!(output.code, Some(0));
+        assert_eq!(output.stdout, "secret body 0\n");
+        // 読まないコマンドに大きい入力を渡しても、詰まらずに終わる。
+        let big = vec![b'a'; 1_000_000];
+        let output = runner(10_000)
+            .run_input("sh", &["-c", "exit 0"], &big)
+            .unwrap();
+        assert_eq!(output.code, Some(0));
+    }
+
+    #[test]
     fn reads_output_larger_than_pipe_buffer() {
         let output = runner(10_000)
             .run("sh", &["-c", "head -c 1000000 /dev/zero | tr '\\0' a"])
@@ -209,7 +247,8 @@ mod tests {
         let stop = AtomicBool::new(false);
         let started = Instant::now();
         let result = thread::scope(|scope| {
-            let running = scope.spawn(|| runner(30_000).run_until("sleep", &["30"], &[], &stop));
+            let running =
+                scope.spawn(|| runner(30_000).run_until("sleep", &["30"], &[], None, &stop));
             thread::sleep(Duration::from_millis(100));
             stop.store(true, Ordering::SeqCst);
             running.join().unwrap()
@@ -217,7 +256,7 @@ mod tests {
         assert!(matches!(result, Err(SourceError::Failed(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
         // 止めたあとは起動もしない。
-        let refused = runner(30_000).run_until("sh", &["-c", "exit 0"], &[], &stop);
+        let refused = runner(30_000).run_until("sh", &["-c", "exit 0"], &[], None, &stop);
         assert!(
             matches!(refused, Err(SourceError::Failed(_))),
             "{refused:?}"
@@ -278,6 +317,7 @@ mod tests {
             "sh",
             &["-c", "exit 0"],
             &[(crate::GH_CONFIG_DIR, dir)],
+            None,
             &stop,
         );
         assert!(
@@ -294,8 +334,9 @@ mod tests {
             ..runner(30_000)
         };
         let result = thread::scope(|scope| {
-            let running =
-                scope.spawn(|| writer.run_until("sh", &["-c", "sleep 0.3; echo done"], &[], &stop));
+            let running = scope.spawn(|| {
+                writer.run_until("sh", &["-c", "sleep 0.3; echo done"], &[], None, &stop)
+            });
             thread::sleep(Duration::from_millis(100));
             stop.store(true, Ordering::SeqCst);
             running.join().unwrap()
@@ -304,7 +345,7 @@ mod tests {
         // 新しいコマンドは起動しない。
         assert!(
             writer
-                .run_until("sh", &["-c", "exit 0"], &[], &stop)
+                .run_until("sh", &["-c", "exit 0"], &[], None, &stop)
                 .is_err()
         );
     }

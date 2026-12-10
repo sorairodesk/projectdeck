@@ -1,5 +1,7 @@
 //! 開発用のサーバー。保存・子プロセス・取得元を各 crate の fake にして、127.0.0.1:18767 で待ち受ける。
 //! 画面とクライアントの開発に使う。節目の報告のファイルのほかは何も保存せず、`claude` も `gh` も起動しない。
+//! ファイルは起動ごとに作る新しい一時フォルダ（`project-deck-dev-*`）の下にだけ置く。Ctrl+C などの
+//! シグナルで止めると後片付けが走らないので、このフォルダは残る（OS の一時フォルダの掃除に任せる）。
 //!
 //! 使い方: `cargo run -p deck-service --example dev_server [-- 待ち受けるアドレス]`
 
@@ -23,6 +25,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => DEV_BIND,
     };
     check_bind(bind)?;
+    // 置くものは全部この一時フォルダの下にまとめる。サービスは報告の置き場所の親をデータの置き場所に
+    // するので、報告の置き場所を一時フォルダの直下に置くと、ほかのファイルが一時フォルダそのものに
+    // 散らばる。名前は推測できず、ほかのプロセスやほかの利用者のフォルダとも重ならない。
+    let root = tempfile::Builder::new()
+        .prefix("project-deck-dev-")
+        .tempdir()?;
     let work_source = FakeWorkSource {
         projects: vec![ProjectSummary {
             id: ProjectId("sample".into()),
@@ -52,21 +60,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         host_names: Vec::new(),
         // 記憶は一時フォルダに置く。
         dots: DotSettings {
-            dir: std::env::temp_dir().join(format!("deck-dev-dots-{}", std::process::id())),
+            dir: root.path().join("dots"),
             ..Default::default()
         },
         // 見本のサーバーは Idea を一時フォルダに置き、GitHub の書き込み先を持たない。
-        ideas: IdeaStore::new(std::env::temp_dir().join("project-deck-dev-ideas")),
+        ideas: IdeaStore::new(root.path().join("ideas")),
         issues: GitHubIssueWriter::new(Vec::new()),
         // 下書きは決まった形で返し、`claude` を呼ばない。
         drafter: Arc::new(FakeIdeaDrafter::default()),
-        // 投稿を試せるように、一時フォルダに置く。ほかの dev_server の受け取り中のファイルを
-        // 消さないように、プロセスごとに分ける。
-        reports_dir: std::env::temp_dir()
-            .join(format!("project-deck-dev-reports-{}", std::process::id())),
+        // 投稿を試せるように、一時フォルダに置く。起動ごとのフォルダなので、ほかの dev_server の
+        // 受け取り中のファイルを消すこともない。
+        reports_dir: root.path().join("reports"),
         reports_limit_bytes: 1 << 30,
         media_runner: Arc::new(SystemRunner::default()),
-        icons: IconStore::new(std::env::temp_dir().join("deck-dev-icons")),
+        icons: IconStore::new(root.path().join("icons")),
         // 見本のサーバーは GitHub Projects を持たない。
         boards: Default::default(),
         board_writer: Arc::new(FakeBoard::default()),
@@ -80,5 +87,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("http://{bind}/v2/state");
     serve(service, listener).await?;
+    drop(root);
     Ok(())
 }
