@@ -27,6 +27,9 @@ pub struct QueuePr {
     pub merge_sha: Option<String>,
     /// PR の本文（なければ空）。開いている PR の一覧に入っているので、読み直さずに使える。
     pub body: String,
+    /// head のブランチがこのリポジトリの外（fork、または消えた fork）にある。公開のリポジトリでは誰でも
+    /// fork から PR を出せるので、自動のレビューとキューには入れない。
+    pub from_fork: bool,
 }
 
 /// bot が PR をレビューするときに読むもの。
@@ -36,6 +39,8 @@ pub struct ReviewMaterial {
     pub body: String,
     /// merge 先との unified diff。GitHub が大きすぎて出さないときは `None`。
     pub diff: Option<String>,
+    /// head のブランチがこのリポジトリの外にある（[`QueuePr::from_fork`] と同じ）。
+    pub from_fork: bool,
 }
 
 /// マージキューの GitHub の操作。本物は [`GitHubMergeQueue`]、テストは
@@ -206,9 +211,20 @@ fn repo_path(repo: &RepoRef) -> String {
     format!("repos/{}/{}", repo.owner, repo.name)
 }
 
-fn queue_pr(pr: ApiPr) -> QueuePr {
+/// head のブランチが `repo` の外にあるか。fork が消えて head のリポジトリが読めないときも外とみなす。
+fn from_fork(pr: &ApiPr, repo: &RepoRef) -> bool {
+    let name = format!("{}/{}", repo.owner, repo.name);
+    !pr.head
+        .repo
+        .as_ref()
+        .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&name))
+}
+
+fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
     let state = pr_state(&pr);
+    let from_fork = from_fork(&pr, repo);
     QueuePr {
+        from_fork,
         number: pr.number,
         state,
         title: pr.title,
@@ -224,7 +240,7 @@ fn queue_pr(pr: ApiPr) -> QueuePr {
 impl MergeQueueGitHub for GitHubMergeQueue {
     fn pr(&self, repo: &RepoRef, number: u32) -> Result<QueuePr, SourceError> {
         let pr: ApiPr = self.read(&format!("{}/pulls/{number}", repo_path(repo)))?;
-        Ok(queue_pr(pr))
+        Ok(queue_pr(pr, repo))
     }
 
     fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError> {
@@ -232,16 +248,10 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             "{}/pulls?state=open&base={base}&per_page=100",
             repo_path(repo)
         ))?;
-        let name = format!("{}/{}", repo.owner, repo.name);
         Ok(prs
             .into_iter()
-            .filter(|pr| {
-                pr.head
-                    .repo
-                    .as_ref()
-                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&name))
-            })
-            .map(queue_pr)
+            .filter(|pr| !from_fork(pr, repo))
+            .map(|pr| queue_pr(pr, repo))
             .collect())
     }
 
@@ -269,6 +279,7 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             )));
         };
         Ok(ReviewMaterial {
+            from_fork: from_fork(&pr, repo),
             body: pr.body.unwrap_or_default(),
             diff,
         })
@@ -442,6 +453,28 @@ mod tests {
                 "repos/example/project-deck/pulls?state=open&base=develop&per_page=100"
             ]
         );
+    }
+
+    #[test]
+    fn tells_a_pr_from_a_fork_when_read_one_by_one() {
+        let pr = |head: &str| {
+            format!(
+                r#"{{"number":7,"title":"t","html_url":"u","state":"open","draft":false,
+                    "base":{{"ref":"develop"}},"head":{{"sha":"abc"{head}}}}}"#
+            )
+        };
+        let cases = [
+            (r#","repo":{"full_name":"Example/Project-Deck"}"#, false),
+            (r#","repo":{"full_name":"someone/project-deck"}"#, true),
+            (r#","repo":null"#, true),
+            ("", true),
+        ];
+        for (head, fork) in cases {
+            let (github, _) = queue(vec![ok(&pr(head)), ok(&pr(head)), ok("+x\n")]);
+            assert_eq!(github.pr(&repo(), 7).unwrap().from_fork, fork, "{head}");
+            let material = github.review_material(&repo(), 7).unwrap();
+            assert_eq!(material.from_fork, fork, "{head}");
+        }
     }
 
     #[test]

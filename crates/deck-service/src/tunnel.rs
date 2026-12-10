@@ -21,6 +21,8 @@ pub(crate) fn tunnel_args(keys: &SshKeys, destination: &str, port: u16) -> io::R
             format!("SSH の接続先が不正: {destination}"),
         ));
     }
+    keys.check()
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let mut args: Vec<String> = SSH_OPTIONS.map(String::from).into();
     args.extend(keys.args());
     args.extend(

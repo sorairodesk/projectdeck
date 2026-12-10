@@ -199,6 +199,7 @@ mod tests {
             labels: labels.iter().map(|l| (*l).to_string()).collect(),
             merge_sha: None,
             body: body.into(),
+            from_fork: false,
         }
     }
 
