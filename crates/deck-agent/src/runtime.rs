@@ -1,0 +1,338 @@
+//! [`AgentRuntime`] の実装。
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TurnId};
+
+use crate::machine::{Machine, Output};
+use crate::{
+    AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, ImageInput, LaunchSpec,
+    PermissionDecision, ProcessCliLauncher, ProcessExit, StartFrom, StartedSession,
+};
+
+/// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
+const DEFAULT_CLOSE_GRACE: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
+
+struct Handle<W> {
+    pid: u32,
+    stdin: Arc<Mutex<W>>,
+    machine: Arc<Mutex<Machine>>,
+    reader: JoinHandle<()>,
+}
+
+/// `claude` の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを止める。
+pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
+    launcher: L,
+    host: HostId,
+    close_grace: Duration,
+    sessions: HashMap<SessionId, Handle<L::Writer>>,
+    events: Sender<DeckEvent>,
+    received: Receiver<DeckEvent>,
+}
+
+impl<L: CliLauncher> ClaudeRuntime<L>
+where
+    L::Writer: 'static,
+    L::Reader: 'static,
+{
+    pub fn new(launcher: L, host: HostId) -> Self {
+        let (events, received) = mpsc::channel();
+        Self {
+            launcher,
+            host,
+            close_grace: DEFAULT_CLOSE_GRACE,
+            sessions: HashMap::new(),
+            events,
+            received,
+        }
+    }
+
+    pub fn with_close_grace(mut self, grace: Duration) -> Self {
+        self.close_grace = grace;
+        self
+    }
+
+    fn handle(&self, session: &SessionId) -> Result<&Handle<L::Writer>, AgentError> {
+        self.sessions
+            .get(session)
+            .ok_or_else(|| AgentError::NotOwned(session.clone()))
+    }
+
+    /// 状態を変え、出来事を積んでから、CLI に行を書く。
+    fn apply<T>(
+        &self,
+        session: &SessionId,
+        change: impl FnOnce(&mut Machine) -> Result<(T, Output), AgentError>,
+    ) -> Result<T, AgentError> {
+        let handle = self.handle(session)?;
+        let (value, replies) = {
+            let mut machine = lock(&handle.machine);
+            let (value, out) = change(&mut machine)?;
+            emit(&self.events, out.events);
+            (value, out.replies)
+        };
+        if let Err(error) = write_lines(&handle.stdin, &replies) {
+            // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。
+            if let AgentError::Exited { code } = error {
+                let out = lock(&handle.machine).exit(code, now());
+                emit(&self.events, out.events);
+            }
+            return Err(error);
+        }
+        Ok(value)
+    }
+
+    fn shutdown(&self, handle: Handle<L::Writer>) -> Result<(), AgentError> {
+        let busy = {
+            let mut machine = lock(&handle.machine);
+            machine.closing = true;
+            machine.busy() && machine.exit_code().is_none()
+        };
+        if busy {
+            // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
+            let out = lock(&handle.machine).interrupt(&new_uuid()?, now());
+            if let Ok(out) = out {
+                emit(&self.events, out.events);
+                // 書けなくても、このあと閉じるか止める。
+                let _ = write_lines(&handle.stdin, &out.replies);
+            }
+        }
+        let closed = lock(&handle.stdin).close_stdin();
+        let exit = reap(&handle.stdin, self.close_grace);
+        // 残りの出力を読み終えるのを少し待つ。子プロセスの子が stdout を開いたままのことがあるので、
+        // 無期限には待たない。
+        let deadline = Instant::now() + self.close_grace;
+        while !handle.reader.is_finished() && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        let code = exit.as_ref().ok().and_then(|exit| exit.code);
+        let out = lock(&handle.machine).exit(code, now());
+        emit(&self.events, out.events);
+        closed.and(exit.map(|_| ()))
+    }
+}
+
+impl<L: CliLauncher> AgentRuntime for ClaudeRuntime<L>
+where
+    L::Writer: 'static,
+    L::Reader: 'static,
+{
+    fn start(&mut self, mut spec: LaunchSpec) -> Result<StartedSession, AgentError> {
+        let id = match &spec.start {
+            StartFrom::Resume(id) => id.clone(),
+            StartFrom::New | StartFrom::Fork(_) => match spec.session_id.take() {
+                Some(id) => id,
+                None => SessionId(new_uuid()?),
+            },
+        };
+        if let Some(handle) = self.sessions.get(&id) {
+            if lock(&handle.machine).exit_code().is_none() {
+                return Err(AgentError::Spawn(format!("{id} はもう動いている")));
+            }
+            self.sessions.remove(&id);
+        }
+        spec.session_id = Some(id.clone());
+        let CliChild { pid, stdin, stdout } = self.launcher.launch(&spec)?;
+        let stdin = Arc::new(Mutex::new(stdin));
+        let mut machine = Machine::new(&spec, id.clone(), spec.host_or(&self.host), pid);
+        emit(&self.events, machine.started(now()).events);
+        let machine = Arc::new(Mutex::new(machine));
+        let reader = {
+            let stdin = Arc::clone(&stdin);
+            let machine = Arc::clone(&machine);
+            let events = self.events.clone();
+            thread::spawn(move || read_loop(stdout, &stdin, &machine, &events))
+        };
+        self.sessions.insert(
+            id.clone(),
+            Handle {
+                pid,
+                stdin,
+                machine,
+                reader,
+            },
+        );
+        if let Some(prompt) = &spec.prompt
+            && let Err(error) = self.send(&id, prompt)
+        {
+            let _ = self.close(&id);
+            return Err(error);
+        }
+        let pid = self.handle(&id)?.pid;
+        Ok(StartedSession { id, pid })
+    }
+
+    fn send(&mut self, session: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(session, text, &[])
+    }
+
+    fn send_with_images(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        let turn = TurnId(new_uuid()?);
+        let queued = self.apply(session, |machine| {
+            machine.send(text, images, turn.clone(), now())
+        })?;
+        Ok(SendOutcome {
+            turn_id: Some(turn),
+            queued,
+            duplicate: false,
+        })
+    }
+
+    fn answer_permission(
+        &mut self,
+        session: &SessionId,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), AgentError> {
+        self.apply(session, |machine| {
+            machine
+                .answer_permission(request_id, decision, now())
+                .map(|out| ((), out))
+        })
+    }
+
+    fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        let request_id = new_uuid()?;
+        self.apply(session, |machine| {
+            machine.interrupt(&request_id, now()).map(|out| ((), out))
+        })
+    }
+
+    fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        let handle = self
+            .sessions
+            .remove(session)
+            .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
+        self.shutdown(handle)
+    }
+
+    fn drain_events(&mut self) -> Vec<DeckEvent> {
+        self.received.try_iter().collect()
+    }
+
+    fn live_sessions(&self) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|(_, handle)| lock(&handle.machine).exit_code().is_none())
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+}
+
+impl<L: CliLauncher> Drop for ClaudeRuntime<L> {
+    fn drop(&mut self) {
+        for (_, handle) in self.sessions.drain() {
+            let mut stdin = lock(&handle.stdin);
+            // drop では失敗を返せない。止めて回収するところまで行う。
+            let _ = stdin.kill();
+            let _ = stdin.wait();
+        }
+    }
+}
+
+/// スレッドが panic しても、ほかのセッションの操作と後始末は続ける。
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn emit(events: &Sender<DeckEvent>, new: Vec<DeckEvent>) {
+    for event in new {
+        // 受け手は ClaudeRuntime が持つ。drop したあとの出来事は捨ててよい。
+        let _ = events.send(event);
+    }
+}
+
+fn write_lines<W: CliWriter>(stdin: &Mutex<W>, lines: &[String]) -> Result<(), AgentError> {
+    let mut stdin = lock(stdin);
+    lines.iter().try_for_each(|line| stdin.write_line(line))
+}
+
+/// 終わりを待って回収する。`grace` を過ぎたら kill する。待つ間はロックを持たない。
+fn reap<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Result<ProcessExit, AgentError> {
+    let deadline = Instant::now() + grace;
+    loop {
+        if let Some(exit) = lock(stdin).try_wait()? {
+            return Ok(exit);
+        }
+        if Instant::now() >= deadline {
+            let mut stdin = lock(stdin);
+            stdin.kill()?;
+            return stdin.wait();
+        }
+        thread::sleep(POLL);
+    }
+}
+
+fn read_loop<R: CliReader, W: CliWriter>(
+    mut stdout: R,
+    stdin: &Mutex<W>,
+    machine: &Mutex<Machine>,
+    events: &Sender<DeckEvent>,
+) {
+    loop {
+        match stdout.read_line() {
+            Ok(Some(line)) => {
+                let replies = {
+                    let mut machine = lock(machine);
+                    let out = machine.line(&line, now());
+                    emit(events, out.events);
+                    out.replies
+                };
+                // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
+                if let Err(error) = write_lines(stdin, &replies) {
+                    eprintln!("deck-agent: CLI への応答を書けない: {error}");
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                eprintln!("deck-agent: stdout を読めない: {error}");
+                break;
+            }
+        }
+    }
+    let exit = reap(stdin, DEFAULT_CLOSE_GRACE);
+    let code = exit.ok().and_then(|exit| exit.code);
+    let out = lock(machine).exit(code, now());
+    emit(events, out.events);
+}
+
+pub(crate) fn now() -> Timestamp {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0);
+    Timestamp::from_unix_secs(secs).expect("OS の時計は RFC 3339 の範囲内")
+}
+
+/// 乱数の UUID（v4）。`claude --session-id` は UUID だけを受ける。
+pub(crate) fn new_uuid() -> Result<String, AgentError> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| AgentError::Io(format!("/dev/urandom: {error}")))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    ))
+}

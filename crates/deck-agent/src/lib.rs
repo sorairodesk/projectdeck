@@ -1,16 +1,37 @@
-//! コーディングエージェントのセッションを子プロセスとして起動・送信・中断する。呼ぶのは deck-service だけ。
+//! Claude Code のセッションを `claude -p --input-format stream-json --output-format stream-json`
+//! の子プロセスとして起動・送信・中断する。呼ぶのは deck-service だけ。
 //!
-//! 移植中の骨格。実装はモジュール単位で移していく。
+//! - [`ClaudeRuntime`]：[`AgentRuntime`] の実装。子プロセスごとに stdout を読むスレッドを1つ持つ。
+//! - [`ProcessCliLauncher`]：本物の `claude` を起動する [`CliLauncher`]。
+//! - [`LaunchSpec::work`]・[`LaunchSpec::chat`]・[`LaunchSpec::coordinator`]：作業用、普通の会話用、
+//!   統括 dot の起動の設定。
+//! - [`Dot`]：統括 dot の定期整理（引き継ぎ、プロセスの再開）。
+//!   記憶と引き継ぎの Markdown は [`DotFiles`]。
+//! - [`IdeaDrafter`]：Idea の一言から Issue の下書きを作る。本物は [`ClaudeIdeaDrafter`]。
+//! - [`PrReviewer`]：マージキューの前の独立レビュー。PR の差分を読み、merge してよい内容かを判断する。
+//!   本物は [`ClaudePrReviewer`]。
+//! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
-/// 骨格がビルドできることの確認用。
-pub fn placeholder() -> &'static str {
-    "deck-agent"
-}
-
+mod base;
+mod dot;
+mod draft;
+pub mod fake;
+mod machine;
+mod memory;
+mod pool;
+mod process;
+mod review;
+mod runtime;
+mod spec;
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder_returns_crate_name() {
-        assert_eq!(super::placeholder(), "deck-agent");
-    }
-}
+mod testing;
+
+pub use base::*;
+pub use dot::*;
+pub use draft::*;
+pub use memory::{DotFiles, dot_dir_name};
+pub use pool::*;
+pub use process::*;
+pub use review::*;
+pub use runtime::*;
+pub use spec::*;

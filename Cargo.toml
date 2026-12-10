@@ -20,6 +20,7 @@ publish = false
 
 # 依存の版はここで一元管理する。各 crate は workspace = true で参照する。
 [workspace.dependencies]
+base64 = "0.22"
 deck-api = { path = "crates/deck-api" }
 deck-pick = { path = "crates/deck-pick" }
 chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
