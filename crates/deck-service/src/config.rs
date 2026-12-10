@@ -686,6 +686,15 @@ impl FileConfig {
                 WORK_PERMISSION_MODES.join("・")
             ));
         }
+        // 企画の ID は書類のフォルダの名前と会話の作業フォルダに使うので、そのまま名前にできる形に限る。
+        for project in &config.projects {
+            if !deck_api::is_plain_id(&project.id.0) {
+                return Err(format!(
+                    "projects の id「{}」は英数字と - _ . だけで、先頭を . と - 以外にして書く（128文字まで）",
+                    project.id
+                ));
+            }
+        }
         // 空の名前は、どのフォルダにも当たるので断る。
         if config.exclude_names.iter().any(String::is_empty) {
             return Err("exclude_names に空の名前は書けない".into());
@@ -1234,6 +1243,10 @@ mod tests {
                 "\"work_permission_mode\": \"yolo\", \"host_id\"",
             ),
             SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 5, \"host_id\""),
+            SAMPLE.replace("\"P1\"", "\"..\""),
+            SAMPLE.replace("\"P1\"", "\"a/b\""),
+            SAMPLE.replace("\"P1\"", "\"-rf\""),
+            SAMPLE.replace("\"P1\"", "\"\""),
         ] {
             assert!(FileConfig::parse(&broken).is_err(), "{broken}");
         }

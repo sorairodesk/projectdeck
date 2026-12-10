@@ -18,6 +18,19 @@ macro_rules! display_inner {
     };
 }
 
+/// ID の文字列が、ファイルやフォルダの名前とコマンドの引数にそのまま使える形か。
+///
+/// 英数字と `-` `_` `.` だけで、1〜128文字、先頭は `.` と `-` でない（`..` や隠しファイル、
+/// 別の指定として読まれる値にならない）。ID の newtype は読み込むときに中身を確かめないので、
+/// パスや引数に使う側でこれを通す。
+pub fn is_plain_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !id.starts_with(['.', '-'])
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。
 #[typeshare]
 #[derive(
@@ -289,5 +302,43 @@ mod tests {
         assert_eq!(Rev::from_etag("W/\"42\""), Some(Rev(42)));
         assert_eq!(Rev::from_etag("42"), None);
         assert_eq!(Rev::from_etag("\"x\""), None);
+    }
+}
+
+#[cfg(test)]
+mod plain_id_tests {
+    use super::is_plain_id;
+
+    #[test]
+    fn plain_ids_are_safe_for_paths_and_arguments() {
+        for ok in [
+            "PD-DEV-0001",
+            "p",
+            "th19a3f-0123456789abcdef",
+            "9b2f8c4e-1d2a-4f3b-8c5d-6e7f8a9b0c1d",
+            "a.b_c",
+            "_inbox",
+        ] {
+            assert!(is_plain_id(ok), "{ok}");
+        }
+        let long = "a".repeat(129);
+        for ng in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "../etc",
+            "a/b",
+            "a\\b",
+            "-x",
+            "--dangerously-skip-permissions",
+            "a b",
+            "a\nb",
+            "a:b",
+            "企画",
+            long.as_str(),
+        ] {
+            assert!(!is_plain_id(ng), "{ng:?}");
+        }
     }
 }

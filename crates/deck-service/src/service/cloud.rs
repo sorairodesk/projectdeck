@@ -284,15 +284,7 @@ fn doc_version(bytes: &[u8]) -> String {
 
 /// 企画の ID が、ファイルの名前に使えるか。
 fn check_project_dir(project: &ProjectId) -> Result<(), ApiError> {
-    let ok = !project.0.is_empty()
-        && project.0 != "."
-        && project.0 != ".."
-        && !project.0.starts_with('.')
-        && project
-            .0
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    match ok {
+    match is_plain_id(&project.0) {
         true => Ok(()),
         false => Err(invalid(format!(
             "企画の ID {project} は書類の置き場所に使えない"
