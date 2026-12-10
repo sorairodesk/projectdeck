@@ -268,8 +268,10 @@ mod tests {
         assert!(removed(&[("OTHER", dir)]).is_empty());
     }
 
+    /// 止めたあとは、`env` を渡すコマンドも起動しない。実行中のコマンドを止めるほうは、
+    /// グローバルの印を立てるので別のテストのバイナリ（`tests/stop_commands.rs`）で確かめる。
     #[test]
-    fn stop_also_ends_commands_run_with_env() {
+    fn stop_refuses_to_start_commands_with_env() {
         let stop = AtomicBool::new(true);
         let dir = OsStr::new("/tmp");
         let refused = runner(30_000).run_until(

@@ -590,4 +590,16 @@ fn low_rate_limit_names_the_account() {
         matches!(&error, SourceError::Failed(message) if message.contains("o のアカウント（/o-gh）")),
         "{error}"
     );
+    // 企画がなければ owner もないので、アカウントの前置きを付けない。
+    let error = check_rate_limits(
+        &FakeRunner::default().ok(&rate_line(), &rate(MIN_REMAINING - 1)),
+        &GhAccounts::new([("O".to_string(), std::path::PathBuf::from("/o-gh"))]),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SourceError::Failed(message)
+            if message.contains("延期") && !message.contains("のアカウント")),
+        "{error}"
+    );
 }

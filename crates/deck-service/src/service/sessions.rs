@@ -10,17 +10,46 @@ use super::{
 use crate::{DeviceSettings, WorkHint, check_model, view};
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
-/// そうでなければ空（サービスの環境の `gh` のまま）。
+/// そうでなければ空（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
+/// アカウントがあるのにサービスの環境の `gh` で動く owner をログに出す。
 pub(crate) fn gh_env_for<'a>(
     accounts: &deck_sources::GhAccounts,
     owners: impl IntoIterator<Item = &'a str>,
 ) -> Vec<(String, String)> {
+    let owners: Vec<&str> = owners.into_iter().collect();
     // 設定を読むときに UTF-8 のパスに限っている。
-    accounts
-        .common_dir(owners)
+    let env: Vec<(String, String)> = accounts
+        .common_dir(owners.iter().copied())
         .and_then(|dir| dir.to_str())
         .map(|dir| vec![(deck_sources::GH_CONFIG_DIR.to_string(), dir.to_string())])
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if env.is_empty() {
+        let used = accounts.used(owners.iter().copied());
+        let left: Vec<String> = used
+            .iter()
+            .filter(|(dir, _)| dir.is_some())
+            .flat_map(|(_, owners)| owners.iter().cloned())
+            .collect();
+        // どの owner もアカウントを決めていなければ、今までどおりなので出さない。
+        if !left.is_empty() {
+            let default: Vec<String> = used
+                .iter()
+                .filter(|(dir, _)| dir.is_none())
+                .flat_map(|(_, owners)| owners.iter().cloned())
+                .collect();
+            eprintln!(
+                "deck-service: セッションの紐づけ先の owner の gh のアカウントが分かれるので、GH_CONFIG_DIR を\
+                 渡さず、サービスの環境の gh で動かす（アカウントを決めた owner: {}、決めていない owner: {}）",
+                left.join(", "),
+                if default.is_empty() {
+                    "なし".to_string()
+                } else {
+                    default.join(", ")
+                },
+            );
+        }
+    }
+    env
 }
 
 /// 会話を保存ではなく、Claude Code の会話の記録から読むセッションか。Deck が持たないものは、
@@ -119,9 +148,9 @@ impl Service {
     }
 
     /// サービスの PC で起こすセッションに渡す環境変数。紐づけ先の GitHub の owner（Issue の作業は
-    /// その repo の owner、企画と Track は企画のリポジトリの owner）がすべて同じ `gh` のアカウントなら、
-    /// `GH_CONFIG_DIR` にそのフォルダを入れる（セッションの中の `gh` が、その owner のリポジトリを
-    /// 読み書きできるように）。アカウントが分かれるか、決めていない owner が1つでもあれば渡さず、
+    /// その repo の owner、企画と Track は企画のリポジトリと GitHub Projects の owner）がすべて同じ
+    /// `gh` のアカウントなら、`GH_CONFIG_DIR` にそのフォルダを入れる（セッションの中の `gh` が、
+    /// その owner のリポジトリを読み書きできるように）。アカウントが分かれるか、決めていない owner が1つでもあれば渡さず、
     /// サービスの環境の `gh` のまま（どれか1つのアカウントに寄せると、残りの owner を読めないため）。
     pub(crate) fn gh_env(&self, targets: &[BindingTarget]) -> Vec<(String, String)> {
         if targets.is_empty() || self.gh_accounts.is_empty() {
@@ -146,7 +175,8 @@ impl Service {
                 owners.push(work.repo.owner.as_str());
                 continue;
             }
-            let repos = project_of(target, &state.tracks)
+            let project = project_of(target, &state.tracks);
+            let repos = project
                 .and_then(|id| state.projects.iter().find(|p| &p.id == id))
                 .map(|project| project.repos.as_slice())
                 .unwrap_or_default();
@@ -155,6 +185,12 @@ impl Service {
                 return Vec::new();
             }
             owners.extend(repos.iter().map(|r| r.owner.as_str()));
+            // 企画の取得（`project_owners`）と同じく、GitHub Projects の owner も数える。
+            // Issue の作業は数えない（Project の Status はサービスが同期するため、作業のセッションは
+            // その repo だけを読み書きする）。
+            if let Some(board) = project.and_then(|id| self.boards.get(id)) {
+                owners.push(board.owner());
+            }
         }
         gh_env_for(&self.gh_accounts, owners)
     }

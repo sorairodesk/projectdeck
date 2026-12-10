@@ -891,15 +891,18 @@ impl FileConfig {
 
     /// `github_accounts` のフォルダがないときの注意（起動のときにログに出す）。後から
     /// `gh auth login` で作ることもあるので、断らずに起動する。そのあいだ、その owner の `gh` は
-    /// ログインのないフォルダで動いて失敗する。
+    /// ログインのないフォルダで動いて失敗する。作業の取得（`fetch_works`）と GitHub Projects の
+    /// 取得は、初めに企画が使うアカウントごとに利用枠を調べ（`check_rate_limits`）、1つでも失敗すると
+    /// 全体を失敗にするので、その owner だけでなく、ほかの owner の作業も取れなくなる。
     pub fn account_notes(&self) -> Vec<String> {
         self.github_accounts
             .iter()
             .filter(|(_, dir)| !dir.is_dir())
             .map(|(owner, dir)| {
                 format!(
-                    "github_accounts の {owner} のフォルダ {} がない。その owner の gh は、\
-                     GH_CONFIG_DIR={} gh auth login でログインするまで失敗する",
+                    "github_accounts の {owner} のフォルダ {} がない。GH_CONFIG_DIR={} gh auth login \
+                     でログインするまで、その owner の gh は失敗し、作業と GitHub Projects の取得も\
+                     （ほかの owner の分を含めて）丸ごと失敗する",
                     dir.display(),
                     dir.display()
                 )

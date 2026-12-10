@@ -436,7 +436,8 @@ pub(crate) fn check_rate_limits(
 ) -> Result<(), SourceError> {
     for (dir, owners) in accounts.used(project_owners(projects)) {
         let checked = check_rate_limit(&AccountRunner::new(runner, dir.clone()));
-        if accounts.is_empty() {
+        // owner がなければ（企画がない）、どのアカウントかを言う意味がない。
+        if accounts.is_empty() || owners.is_empty() {
             checked?;
             continue;
         }

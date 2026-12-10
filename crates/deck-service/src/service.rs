@@ -173,7 +173,8 @@ pub struct Service {
     api_token: std::sync::OnceLock<crate::auth::ApiToken>,
     /// 画像と版の食い違いを防ぐため、書き込みと削除は `inner` のロックを持ったまま行う。
     icons: IconStore,
-    boards: HashMap<ProjectId, BoardRef>,
+    /// 企画の GitHub Projects。dot の `gh` のアカウントを決めるのにも使う。
+    pub(crate) boards: HashMap<ProjectId, BoardRef>,
     live: broadcast::Sender<Arc<EventEnvelope>>,
     rev: AtomicI64,
     /// 直前の取得で一覧にあった外のセッション。ほかのロックを持ったまま取ってよい。

@@ -255,16 +255,20 @@ impl Service {
             .to_string()
         });
         let (remote, wait_ports) = self.dot_remote(id, project);
-        // 企画のリポジトリ（企画のない dot はすべての企画のリポジトリ）がすべて同じ `gh` のアカウントなら、
-        // dot の中の `gh` もそのアカウントで動かす。別の端末で動かす dot には渡さない（フォルダは
-        // サービスの PC のパス）。
+        // 企画のリポジトリと GitHub Projects（企画のない dot はすべての企画のもの）の owner が
+        // すべて同じ `gh` のアカウントなら、dot の中の `gh` もそのアカウントで動かす。別の端末で
+        // 動かす dot には渡さない（フォルダはサービスの PC のパス）。
         let env = match &remote {
             Some(_) => Vec::new(),
             None => {
+                // 企画の取得（`project_owners`）と同じく、GitHub Projects の owner も数える。
                 let owners = projects
                     .iter()
                     .filter(|p| project.is_none_or(|id| &p.id == id))
-                    .flat_map(|p| p.repos.iter().map(|r| r.owner.as_str()));
+                    .flat_map(|p| {
+                        let repos = p.repos.iter().map(|r| r.owner.as_str());
+                        repos.chain(self.boards.get(&p.id).map(|board| board.owner()))
+                    });
                 crate::service::gh_env_for(&self.gh_accounts, owners)
             }
         };

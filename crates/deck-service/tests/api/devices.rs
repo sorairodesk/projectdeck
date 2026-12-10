@@ -584,3 +584,47 @@ async fn sessions_of_works_with_different_accounts_get_no_gh_env() {
     .await;
     assert!(launched_spec(&h).env.is_empty());
 }
+
+#[tokio::test]
+async fn project_sessions_count_the_github_projects_owner() {
+    let gh_env = |dir: &str| vec![("GH_CONFIG_DIR".to_string(), dir.to_string())];
+    // 企画 p のリポジトリは someone/x だけで、GitHub Projects（Harness では o の3番）は o のもの。
+    let accounts = GhAccounts::new([
+        ("O".to_string(), PathBuf::from("/home/u/deck-gh")),
+        ("someone".to_string(), PathBuf::from("/home/u/other-gh")),
+    ]);
+    let h = harness_with_accounts(
+        MemoryStore::default(),
+        None,
+        true,
+        None,
+        devices(),
+        accounts,
+    );
+    let repo = RepoRef {
+        owner: "someone".into(),
+        name: "x".into(),
+    };
+    let other = WorkRef {
+        repo: repo.clone(),
+        ..work_ref(3)
+    };
+    {
+        let mut works = h.works.lock().unwrap();
+        works.projects[0].repos = vec![repo];
+        let mut summary = work_summary(3, Column::Todo);
+        summary.work = other.clone();
+        works.works.push(summary);
+    }
+    h.service.poll_works().unwrap();
+
+    // 企画の会話は、リポジトリと GitHub Projects のアカウントが分かれるので、何も渡さない。
+    h.start(SessionRole::Chat, "c1").await;
+    assert!(launched_spec(&h).env.is_empty());
+
+    // Issue の作業は repo の owner だけを数えるので、その owner のアカウントを使う。
+    let mut work = start_request(SessionRole::Work, "w1");
+    work.target = BindingTarget::Work(other);
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(launched_spec(&h).env, gh_env("/home/u/other-gh"));
+}
