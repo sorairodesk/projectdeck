@@ -1,0 +1,444 @@
+use crate::common::*;
+
+fn launched_spec(h: &Harness) -> LaunchSpec {
+    match h.runtime.calls().pop() {
+        Some(RuntimeCall::Start(spec)) => spec,
+        other => panic!("起動していない: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn work_sessions_run_on_the_device_that_is_marked_available() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let list: DeviceList = read(h.get("/v2/devices").await).await;
+    assert_eq!(list.work_host, None);
+    assert_eq!(
+        list.devices
+            .iter()
+            .map(|d| (d.id.0.as_str(), d.runs_sessions, d.available))
+            .collect::<Vec<_>>(),
+        [("iphone", false, false), ("macbook", true, false)]
+    );
+    let on = SetDeviceAvailableRequest { available: true };
+    let off = SetDeviceAvailableRequest { available: false };
+    error(
+        h.post("/v2/devices/nope/available", &on).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+
+    // 印が立っていなければ、今までどおりサービスの PC で動く。携帯の印は起動先を変えない。
+    let phone: Device = read(h.post("/v2/devices/iphone/available", &on).await).await;
+    assert!(phone.available);
+    assert_eq!(phone.changed_at, Some(at(T0)));
+    let mut work = start_request(SessionRole::Work, "w1");
+    work.target = BindingTarget::Work(work_ref(1));
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let spec = launched_spec(&h);
+    assert_eq!(spec.remote, None);
+    assert_eq!(spec.cwd, PathBuf::from("/tmp/ws-work"));
+
+    // Mac の印を立てると、新しい作業用のセッションは Mac で動く。会話用はサービスの PC のまま。
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let list: DeviceList = read(h.get("/v2/devices").await).await;
+    assert_eq!(list.work_host, Some(HostId("macbook".into())));
+    work.idempotency_key = key("w2");
+    let on_mac: SessionResponse = read(h.post("/v2/sessions", &work).await).await;
+    let spec = launched_spec(&h);
+    assert_eq!(
+        spec.remote,
+        Some(RemoteHost {
+            host: HostId("macbook".into()),
+            ssh: "user@macbook".into(),
+            program: "/Users/user/.local/bin/claude".into(),
+            keys: SshKeys::default(),
+        })
+    );
+    assert_eq!(spec.cwd, PathBuf::from("/Users/user/wt"));
+    h.start(SessionRole::Chat, "c1").await;
+    assert_eq!(launched_spec(&h).remote, None);
+
+    // Mac で動いたセッションの fork は Mac で動く。印を下ろすと断る（動いているものは止めない）。
+    h.service.pump_runtime();
+    let id = on_mac.session.id;
+    assert_eq!(h.service.session(&id).unwrap().session.host.0, "macbook");
+    h.fork(&id, "f1").await;
+    assert_eq!(
+        launched_spec(&h).remote.map(|remote| remote.host),
+        Some(HostId("macbook".into()))
+    );
+    read::<Device>(h.post("/v2/devices/macbook/available", &off).await).await;
+    let fork = ForkSessionRequest {
+        prompt: None,
+        idempotency_key: key("f2"),
+    };
+    error(
+        h.post(&format!("/v2/sessions/{id}/fork"), &fork).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    work.idempotency_key = key("w3");
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(launched_spec(&h).remote, None);
+}
+
+#[tokio::test]
+async fn project_hosts_choose_where_work_runs_and_where_its_folder_lives() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    let set = |work, data| SetProjectHostsRequest { work, data };
+    error(
+        h.post(
+            "/v2/projects/nope/hosts",
+            &set(Some(WorkHostChoice::Service), None),
+        )
+        .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    error(
+        h.post(
+            "/v2/projects/p/hosts",
+            &set(Some(WorkHostChoice::Device(HostId("nope".into()))), None),
+        )
+        .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    error(
+        h.post(
+            "/v2/projects/p/hosts",
+            &set(None, Some(DataHostChoice::Device(HostId("iphone".into())))),
+        )
+        .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+
+    // 企画で「サービスの PC」に決めると、Mac の印が立っていてもサービスの PC で動く。
+    let hosts: ProjectHosts = read(
+        h.post(
+            "/v2/projects/p/hosts",
+            &set(Some(WorkHostChoice::Service), None),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(hosts.work, WorkHostChoice::Service);
+    assert_eq!(hosts.data, DataHostChoice::Auto);
+    let mut work = start_request(SessionRole::Work, "w1");
+    work.target = BindingTarget::Work(work_ref(1));
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let spec = launched_spec(&h);
+    assert_eq!(spec.remote, None);
+    assert_eq!(spec.cwd, PathBuf::from("/tmp/ws-work"));
+
+    // データを Mac に置くと、サービスの PC から Mac のフォルダは見えないので、Mac で動かす。
+    let hosts: ProjectHosts = read(
+        h.post(
+            "/v2/projects/p/hosts",
+            &set(None, Some(DataHostChoice::Device(HostId("macbook".into())))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(hosts.work, WorkHostChoice::Service, "省いた項目は変えない");
+    let list: DeviceList = read(h.get("/v2/devices").await).await;
+    assert_eq!(list.project_hosts, vec![hosts]);
+    assert_eq!(list.service_host, HostId("server".into()));
+    work.idempotency_key = key("w2");
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let spec = launched_spec(&h);
+    assert_eq!(
+        spec.remote.map(|remote| remote.host),
+        Some(HostId("macbook".into()))
+    );
+    assert_eq!(spec.cwd, PathBuf::from("/Users/user/wt"));
+
+    // Mac の印を下ろすと、フォルダに届く PC がないので始めない。
+    let off = SetDeviceAvailableRequest { available: false };
+    read::<Device>(h.post("/v2/devices/macbook/available", &off).await).await;
+    work.idempotency_key = key("w3");
+    error(h.post("/v2/sessions", &work).await, ApiErrorKind::Conflict).await;
+
+    // 既定に戻すと一覧から外れ、今までどおりになる。
+    read::<ProjectHosts>(
+        h.post(
+            "/v2/projects/p/hosts",
+            &set(Some(WorkHostChoice::Auto), Some(DataHostChoice::Auto)),
+        )
+        .await,
+    )
+    .await;
+    let list: DeviceList = read(h.get("/v2/devices").await).await;
+    assert!(list.project_hosts.is_empty());
+    work.idempotency_key = key("w4");
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(launched_spec(&h).remote, None);
+}
+
+/// 稼働状況の試験用：決めたプロセスの一覧を返す。
+struct FixedProbe(Vec<ProcRow>);
+
+impl HostProbe for FixedProbe {
+    fn sample(&mut self, _fresh_cpu: bool) -> HostSample {
+        HostSample {
+            cores: 8,
+            cpu_used_permille: 500,
+            memory_total_mib: 32_000,
+            memory_used_mib: 12_000,
+            processes: self.0.clone(),
+            ..HostSample::default()
+        }
+    }
+}
+
+fn proc_row(pid: u32, parent: u32, name: &str, cpu_permille: u32) -> ProcRow {
+    ProcRow {
+        pid,
+        parent: Some(parent),
+        name: name.into(),
+        cpu_permille,
+        memory_bytes: 256 * 1024 * 1024,
+        start_unix: 1_765_000_000,
+    }
+}
+
+#[tokio::test]
+async fn host_status_lists_deck_sessions_with_their_processes() {
+    let h = harness();
+    let started = h.start(SessionRole::Work, "host-status-1").await;
+    let Ownership::Owned(owned) = &started.session.ownership else {
+        panic!("Deck が持つセッションではない");
+    };
+    let pid = owned.pid;
+    h.service
+        .enable_host_monitor(
+            HostMonitor::new(
+                Box::new(FixedProbe(vec![
+                    proc_row(42, 1, "deck-service", 10),
+                    proc_row(pid, 42, "claude", 300),
+                    proc_row(pid + 1, pid, "cargo", 2000),
+                ])),
+                Some(4),
+            )
+            .with_service_pid(42),
+        )
+        .unwrap();
+    let status: HostStatus = read(h.get("/v2/host-status").await).await;
+    assert_eq!(status.max_live_processes, Some(4));
+    assert_eq!(status.live_processes, 1);
+    let job = &status.jobs[0];
+    assert_eq!(job.kind, HostJobKind::Session);
+    assert_eq!(job.session.as_ref(), Some(&started.session.id));
+    assert_eq!(job.project, Some(ProjectId("p".into())));
+    assert_eq!((job.processes, job.cpu_permille), (2, 2300));
+    assert_eq!(job.busiest_command.as_deref(), Some("cargo"));
+    assert_eq!(status.jobs[1].kind, HostJobKind::Service);
+    // Deck の CPU は (10 + 2300) / 8 コア。
+    assert_eq!(status.cpu.deck_permille, 288);
+}
+
+#[tokio::test]
+async fn host_capacity_lists_each_host_with_its_work_sessions_and_project_pools() {
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    h.service
+        .enable_host_monitor(
+            HostMonitor::new(
+                Box::new(FixedProbe(vec![proc_row(42, 1, "deck-service", 10)])),
+                None,
+            )
+            .with_service_pid(42),
+        )
+        .unwrap();
+    h.start(SessionRole::Work, "capacity-1").await;
+    read::<ProjectHosts>(
+        h.post(
+            "/v2/projects/p/hosts",
+            &SetProjectHostsRequest {
+                work: Some(WorkHostChoice::Device(HostId("macbook".into()))),
+                data: Some(DataHostChoice::Service),
+            },
+        )
+        .await,
+    )
+    .await;
+
+    let list: HostCapacityList = read(h.get("/v2/host-capacity").await).await;
+    let ids: Vec<&str> = list.hosts.iter().map(|host| host.host.0.as_str()).collect();
+    // 印だけの携帯は入らない。
+    assert_eq!(ids, ["server", "macbook"]);
+    let service = &list.hosts[0];
+    assert!(service.service && service.reachable);
+    assert_eq!(service.cpu.as_ref().map(|cpu| cpu.cores), Some(8));
+    assert_eq!(service.runner, Some(RunnerState::Off));
+    assert_eq!(service.work_sessions, 1);
+    // 試験の設定では端末を SSH で読まない。
+    let mac = &list.hosts[1];
+    assert_eq!((mac.name.as_str(), mac.reachable), ("MacBook", false));
+    assert!(mac.measured_at.is_none() && mac.error.is_some());
+    assert_eq!(
+        list.projects,
+        [ProjectHostPool {
+            project: ProjectId("p".into()),
+            hosts: vec![HostId("server".into()), HostId("macbook".into())],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn new_work_avoids_hosts_at_their_session_limit() {
+    let limits = std::collections::BTreeMap::from([(HostId("server".into()), 1)]);
+    let h = harness_full(
+        MemoryStore::default(),
+        None,
+        true,
+        None,
+        devices().limiting(limits),
+    );
+    h.service.poll_works().unwrap();
+    let mut work = start_request(SessionRole::Work, "limit-1");
+    work.target = BindingTarget::Work(work_ref(1));
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(launched_spec(&h).remote, None);
+
+    // サービスの PC は上限の1件に届いていて、ほかに使える端末もないので断る。
+    work.idempotency_key = key("limit-2");
+    let response = h.post("/v2/sessions", &work).await;
+    assert_eq!(response.status().as_u16(), 409);
+    let refused: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert!(
+        refused.message.contains("上限の 1 件"),
+        "{}",
+        refused.message
+    );
+    // 会話用のセッションは上限に数えない。
+    h.start(SessionRole::Chat, "limit-chat").await;
+
+    // Mac の印を立てると、空いている Mac で起こす。
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    work.idempotency_key = key("limit-3");
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(
+        launched_spec(&h).remote.map(|remote| remote.host),
+        Some(HostId("macbook".into()))
+    );
+    let list: HostCapacityList = read(h.get("/v2/host-capacity").await).await;
+    let counts: Vec<u32> = list.hosts.iter().map(|host| host.work_sessions).collect();
+    assert_eq!(counts, [1, 1]);
+}
+
+#[tokio::test]
+async fn new_work_skips_explicit_devices_unless_the_project_chose_one() {
+    let limits = std::collections::BTreeMap::from([(HostId("server".into()), 1)]);
+    let explicit = std::collections::BTreeSet::from([HostId("macbook".into())]);
+    let h = harness_full(
+        MemoryStore::default(),
+        None,
+        true,
+        None,
+        devices().limiting(limits).keeping_explicit(explicit),
+    );
+    h.service.poll_works().unwrap();
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+
+    let mut work = start_request(SessionRole::Work, "explicit-1");
+    work.target = BindingTarget::Work(work_ref(1));
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(launched_spec(&h).remote, None);
+
+    // サービスの PC が上限に届いても、explicit の Mac へは逃がさず、わけを添えて断る。
+    work.idempotency_key = key("explicit-2");
+    let response = h.post("/v2/sessions", &work).await;
+    assert_eq!(response.status().as_u16(), 409);
+    let refused: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert!(refused.message.contains("explicit"), "{}", refused.message);
+
+    // 企画で Mac を決めれば、そこに置く。
+    read::<ProjectHosts>(
+        h.post(
+            "/v2/projects/p/hosts",
+            &SetProjectHostsRequest {
+                work: Some(WorkHostChoice::Device(HostId("macbook".into()))),
+                data: None,
+            },
+        )
+        .await,
+    )
+    .await;
+    work.idempotency_key = key("explicit-3");
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(
+        launched_spec(&h).remote.map(|remote| remote.host),
+        Some(HostId("macbook".into()))
+    );
+}
+
+/// ntfy へ送った `curl` の引数を覚える。
+#[derive(Default)]
+struct NtfyRecorder(Mutex<Vec<Vec<String>>>);
+
+impl CommandRunner for NtfyRecorder {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        let mut call = vec![program.to_owned()];
+        call.extend(args.iter().map(|arg| arg.to_string()));
+        self.0.lock().unwrap().push(call);
+        Ok(CommandOutput {
+            code: Some(0),
+            ..CommandOutput::default()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ntfy_tells_only_about_attention_still_open_after_the_delay() {
+    use deck_service::{Ntfy, NtfySettings, spawn_push};
+
+    let h = harness();
+    let recorder = Arc::new(NtfyRecorder::default());
+    let ntfy = Ntfy::with_runner(
+        NtfySettings {
+            server: "https://ntfy.sh".into(),
+            topic: "deck-test".into(),
+            token_file: None,
+            detail: true,
+            click: None,
+            delay: Duration::from_millis(300),
+        },
+        recorder.clone(),
+    );
+    let push = spawn_push(h.service.clone(), Arc::new(ntfy));
+    // 見張りが出来事を受け取り始めるのを待つ。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut kept = attention("kept", AttentionKind::Decision);
+    kept.ask = "残る判断待ち".into();
+    let mut gone = attention("gone", AttentionKind::Question);
+    gone.ask = "すぐ答える問い".into();
+    h.emit(vec![
+        DeckEvent::AttentionOpened(kept),
+        DeckEvent::AttentionOpened(gone),
+    ]);
+    let dismiss = AnswerRequest {
+        answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
+        idempotency_key: key("dismiss"),
+    };
+    read::<AttentionItem>(h.post("/v2/attention/gone/answer", &dismiss).await).await;
+
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    push.abort();
+    let calls = recorder.0.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let body = calls[0]
+        .iter()
+        .find(|arg| arg.starts_with('{'))
+        .expect("JSON の本文");
+    assert!(body.contains("残る判断待ち"), "{body}");
+    assert!(body.contains("決めてほしいこと"), "{body}");
+}

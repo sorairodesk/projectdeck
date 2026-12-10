@@ -1,0 +1,413 @@
+//! 作業と PR の状態から、Track の列（作業中・Preview）を進め、Track のスレッドに節目を書く。
+//!
+//! 前は統括 bot が作業の知らせのたびに `move_track` で列を動かし、クラウドのエージェントが
+//! `report_progress` で節目を書いていた。どちらも Deck が知っている状態の写しなので、ここで書く。
+//!
+//! - 節目は、Deck の記録から決まる出来事に鍵を付けて見つける（[`milestones`]）。作業のセッションを
+//!   始めた、PR を作った、Ready にした、マージキューに入った・外れた、merge された・閉じた。
+//! - 定期の処理のたびに鍵の集まりを作り、前の回になかった鍵だけを新しい節目として扱う。起動して最初の
+//!   回は今ある鍵を覚えるだけにする（止まっていたあいだの節目は書かない。`merge_queue/notices.rs` と同じ）。
+//! - 列は前へ進む向きだけで、新しい節目が出たときに1回だけ動かす。作業のセッションを始めたか、Issue を
+//!   閉じる PR ができたら Todo から作業中へ。PR が Ready になったか、マージキューに入ったら、Todo か作業中
+//!   から Preview へ。Idea は動かさない（Idea → Todo はやると決める判断なので bot が動かす）。Done への
+//!   移動は `done.rs`が受け持つ。利用者が手で戻した列は、次の節目まで戻さない。
+//! - GitHub Projects へは、ほかの列の変更と同じ outbox で書く。Project でもう同じか先の列にある項目には
+//!   書かない。
+//! - 節目は Track のスレッドに1行ずつ積む。クラウドで動かす Track は「クラウドの作業：…」のスレッド、
+//!   それ以外は「作業の節目：…」のスレッド（なければ作る）。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use deck_api::*;
+use deck_store::{BoardMove, StoreError, StoreWrite, StoredState};
+
+use super::super::{Service, batch, lock};
+use super::{github_items, issue_of, pr_of};
+
+/// 節目を書くスレッドの題の頭（クラウドで動かさない Track）。
+const THREAD_PREFIX: &str = "作業の節目：";
+/// クラウドで動かす Track のスレッドの題の頭（`service/cloud.rs` と同じ）。
+const CLOUD_THREAD_PREFIX: &str = "クラウドの作業：";
+/// 節目の投稿の書き手。
+const AUTHOR: &str = "Deck";
+
+/// 1つの節目。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Milestone {
+    /// 同じ節目を2回書かないための鍵。
+    pub key: String,
+    pub track: TrackId,
+    /// スレッドに書く1行。`None` なら書かない（同じ回の別の節目の行にまとめたとき）。
+    pub text: Option<String>,
+    /// この節目で進める先の列。
+    pub advance: Option<Column>,
+    /// 同じ回に `key` も新しければ、この節目の行は書かない（PR を作った行に Ready をまとめる）。
+    pub merged_into: Option<String>,
+}
+
+/// 覚えた節目の鍵。
+#[derive(Debug, Default)]
+pub(crate) struct ProgressMemory {
+    seeded: bool,
+    seen: HashSet<String>,
+}
+
+impl ProgressMemory {
+    /// 前の回になかった節目を返して覚える。最初の回は覚えるだけで何も返さない。
+    fn take_new(&mut self, found: Vec<Milestone>) -> Vec<Milestone> {
+        let fresh: Vec<Milestone> = found
+            .into_iter()
+            .filter(|m| !self.seen.contains(&m.key))
+            .collect();
+        self.seen.extend(fresh.iter().map(|m| m.key.clone()));
+        if !self.seeded {
+            self.seeded = true;
+            return Vec::new();
+        }
+        let keys: HashSet<String> = fresh.iter().map(|m| m.key.clone()).collect();
+        fresh
+            .into_iter()
+            .map(|mut m| {
+                if m.merged_into.as_ref().is_some_and(|k| keys.contains(k)) {
+                    m.text = None;
+                }
+                m
+            })
+            .collect()
+    }
+}
+
+/// 列の進み具合の順。Idea を進める節目はないので、Idea は進めない。
+fn rank(column: Column) -> u8 {
+    match column {
+        Column::Idea => 0,
+        Column::Todo => 1,
+        Column::InProgress => 2,
+        Column::Preview => 3,
+        Column::Done => 4,
+    }
+}
+
+fn column_name(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "Idea",
+        Column::Todo => "Todo",
+        Column::InProgress => "WIP",
+        Column::Preview => "Review",
+        Column::Done => "Done",
+    }
+}
+
+/// Track につながる作業：Track の Issue の作業と、Track につないだ PR を持つ作業。
+fn works_of<'a>(track: &Track, works: &'a [WorkSummary]) -> Vec<&'a WorkSummary> {
+    let items: HashSet<GitHubItem> = github_items(track).into_iter().collect();
+    works
+        .iter()
+        .filter(|w| {
+            w.work.project == track.project
+                && (items.contains(&issue_of(w)) || pr_of(w).is_some_and(|pr| items.contains(&pr)))
+        })
+        .collect()
+}
+
+/// 今の記録から決まる、すべての Track の節目。しまった Track は見ない。
+pub(crate) fn milestones(state: &StoredState) -> Vec<Milestone> {
+    let mut found = Vec::new();
+    for track in state.tracks.iter().filter(|t| t.archived_at.is_none()) {
+        let id = &track.id;
+        let works = works_of(track, &state.works);
+        // 作業のセッションを始めた。
+        let work_refs: HashSet<&WorkRef> = works.iter().map(|w| &w.work).collect();
+        let mut sessions: Vec<&SessionId> = state
+            .bindings
+            .iter()
+            .filter(|b| match &b.target {
+                BindingTarget::Track(t) => t == id,
+                BindingTarget::Work(w) => work_refs.contains(w),
+                BindingTarget::Project(_) => false,
+            })
+            .map(|b| &b.session)
+            .filter(|s| {
+                state
+                    .sessions
+                    .iter()
+                    .any(|session| &session.id == *s && session.role == Some(SessionRole::Work))
+            })
+            .collect();
+        sessions.sort();
+        sessions.dedup();
+        for session in sessions {
+            found.push(Milestone {
+                key: format!("start:{}:{}", id.0, session.0),
+                track: id.clone(),
+                text: Some("作業のセッションを始めた".into()),
+                advance: Some(Column::InProgress),
+                merged_into: None,
+            });
+        }
+        // PR の節目。
+        let mut prs: Vec<(GitHubItem, &PrRef)> = works
+            .iter()
+            .filter_map(|w| Some((pr_of(w)?, w.pr.as_ref()?)))
+            .collect();
+        prs.sort_by_key(|(item, _)| item.to_string());
+        prs.dedup_by(|a, b| a.0 == b.0);
+        for (item, pr) in &prs {
+            let n = pr.number;
+            let pr_key = format!("pr:{}:{item}", id.0);
+            let draft = pr.state == PrState::Draft;
+            let made = if draft {
+                format!("PR #{n} を Draft で作った")
+            } else {
+                format!("PR #{n} を作った")
+            };
+            found.push(Milestone {
+                key: pr_key.clone(),
+                track: id.clone(),
+                text: Some(made),
+                // Draft なら作業中へ、Ready なら Preview へ。閉じた PR では列を動かさない（Done は `done.rs`）。
+                advance: match pr.state {
+                    PrState::Draft => Some(Column::InProgress),
+                    PrState::Open => Some(Column::Preview),
+                    PrState::Merged | PrState::Closed => None,
+                },
+                merged_into: None,
+            });
+            match pr.state {
+                PrState::Open => found.push(Milestone {
+                    key: format!("ready:{}:{item}", id.0),
+                    track: id.clone(),
+                    text: Some(format!("PR #{n} を Ready にした")),
+                    advance: Some(Column::Preview),
+                    merged_into: Some(pr_key),
+                }),
+                PrState::Merged => found.push(Milestone {
+                    key: format!("merged:{}:{item}", id.0),
+                    track: id.clone(),
+                    text: Some(format!("PR #{n} が merge された")),
+                    advance: None,
+                    merged_into: None,
+                }),
+                PrState::Closed => found.push(Milestone {
+                    key: format!("closed:{}:{item}", id.0),
+                    track: id.clone(),
+                    text: Some(format!("PR #{n} が merge されずに閉じた")),
+                    advance: None,
+                    merged_into: None,
+                }),
+                PrState::Draft => {}
+            }
+        }
+        // マージキュー。
+        let items: HashSet<&GitHubItem> = prs.iter().map(|(item, _)| item).collect();
+        for entry in state.merge_queue.iter().filter(|e| items.contains(&e.pr)) {
+            let n = entry.pr.number().0;
+            if entry.state != MergeQueueState::Removed {
+                found.push(Milestone {
+                    key: format!("queue:{}:{}", id.0, entry.id.0),
+                    track: id.clone(),
+                    text: Some(format!("PR #{n} がマージキューに入った")),
+                    advance: Some(Column::Preview),
+                    merged_into: None,
+                });
+            }
+            if entry.state == MergeQueueState::Failed {
+                let why = entry
+                    .message
+                    .as_deref()
+                    .map(|m| format!("：{}", m.chars().take(200).collect::<String>()))
+                    .unwrap_or_default();
+                found.push(Milestone {
+                    key: format!("queue-failed:{}:{}", id.0, entry.id.0),
+                    track: id.clone(),
+                    text: Some(format!("PR #{n} がマージキューから外れた{why}")),
+                    advance: None,
+                    merged_into: None,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// 新しい節目で Track を進めた先の列。進めないなら `None`。
+fn advanced(track: &Track, fresh: &[&Milestone]) -> Option<Column> {
+    if track.archived_at.is_some() || track.column == Column::Idea {
+        return None;
+    }
+    let target = fresh
+        .iter()
+        .filter_map(|m| m.advance)
+        .max_by_key(|c| rank(*c))?;
+    (rank(target) > rank(track.column)).then_some(target)
+}
+
+impl Service {
+    /// 新しい節目で Track の列を進め、Track のスレッドに書く。定期の処理から呼ぶ。
+    pub fn advance_track_progress(&self) -> Result<(), StoreError> {
+        let state = lock(&self.inner).store.state()?;
+        let fresh = lock(&self.track_progress).take_new(milestones(&state));
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        let mut by_track: BTreeMap<TrackId, Vec<&Milestone>> = BTreeMap::new();
+        for milestone in &fresh {
+            by_track
+                .entry(milestone.track.clone())
+                .or_default()
+                .push(milestone);
+        }
+        let moved = self.advance_columns(&by_track)?;
+        let state = lock(&self.inner).store.state()?;
+        for (id, items) in &by_track {
+            let Some(track) = state.tracks.iter().find(|t| &t.id == id) else {
+                continue;
+            };
+            let mut lines: Vec<String> = items.iter().filter_map(|m| m.text.clone()).collect();
+            if let Some(column) = moved.get(id) {
+                lines.push(format!("列を「{}」に動かした", column_name(*column)));
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            let key = items
+                .iter()
+                .map(|m| m.key.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Err(error) = self.post_milestone(&state, track, &lines.join("\n"), &key) {
+                eprintln!(
+                    "deck-service: Track {} の節目を書けない: {}",
+                    track.id, error.message
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 新しい節目のあった Track を前へ進め、GitHub Projects へ書く待ちを積む。進めた Track の列を返す。
+    fn advance_columns(
+        &self,
+        by_track: &BTreeMap<TrackId, Vec<&Milestone>>,
+    ) -> Result<HashMap<TrackId, Column>, StoreError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let mut tracks = Vec::new();
+        let mut moved = HashMap::new();
+        for track in &state.tracks {
+            let Some(target) = by_track.get(&track.id).and_then(|f| advanced(track, f)) else {
+                continue;
+            };
+            let mut track = track.clone();
+            track.column = target;
+            track.updated_at = now;
+            moved.insert(track.id.clone(), target);
+            tracks.push(track);
+        }
+        if tracks.is_empty() {
+            return Ok(moved);
+        }
+        let on_board: HashMap<(deck_store::BoardRef, GitHubItem), Column> = inner
+            .store
+            .board_items()?
+            .into_iter()
+            .filter_map(|row| Some(((row.board, row.item), row.status?)))
+            .collect();
+        let mut moves = Vec::new();
+        for track in &tracks {
+            let Some(board) = self.boards.get(&track.project) else {
+                continue;
+            };
+            for item in github_items(track) {
+                let ahead = on_board
+                    .get(&(board.clone(), item.clone()))
+                    .is_some_and(|c| rank(*c) >= rank(track.column));
+                if !ahead {
+                    moves.push(BoardMove {
+                        board: board.clone(),
+                        item,
+                        column: track.column,
+                    });
+                }
+            }
+        }
+        let events = tracks.into_iter().map(DeckEvent::TrackUpdated).collect();
+        let events = batch(&inner, now, events)?;
+        let count = events.len();
+        let rev = inner.store.write(
+            now,
+            StoreWrite {
+                events,
+                moves,
+                response: None,
+            },
+        )?;
+        self.publish(&inner, rev, count)?;
+        Ok(moved)
+    }
+
+    /// Track のスレッドに節目を書く。スレッドがなければ作る。
+    fn post_milestone(
+        &self,
+        state: &StoredState,
+        track: &Track,
+        text: &str,
+        key: &str,
+    ) -> Result<(), ApiError> {
+        let cloud = self.cloud_thread(&track.id);
+        let prefix = if cloud.is_some() {
+            CLOUD_THREAD_PREFIX
+        } else {
+            THREAD_PREFIX
+        };
+        let known = cloud.clone().flatten().or_else(|| {
+            state
+                .threads
+                .iter()
+                .filter(|t| {
+                    t.anchor.channel == ChannelRef::Track(track.id.clone())
+                        && t.title.starts_with(prefix)
+                })
+                .max_by_key(|t| t.created_at)
+                .map(|t| t.id.clone())
+        });
+        let idempotency_key = IdempotencyKey(format!("milestone:{}:{key}", track.id.0));
+        if let Some(thread) = known {
+            let posted = self.add_text_post(
+                &thread,
+                &AddTextPostRequest {
+                    idempotency_key: idempotency_key.clone(),
+                    body: text.into(),
+                    author: Some(AUTHOR.into()),
+                },
+            );
+            match posted {
+                Ok(_) => return Ok(()),
+                // スレッドが消えていれば、作り直す。
+                Err(error) if error.kind == ApiErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let created = self.create_text_thread(
+            &track.project,
+            &CreateTextThreadRequest {
+                idempotency_key,
+                title: format!("{prefix}{}", track.title),
+                body: text.into(),
+                author: Some(AUTHOR.into()),
+                anchor: Some(ThreadAnchor {
+                    channel: ChannelRef::Track(track.id.clone()),
+                    message: None,
+                }),
+            },
+        )?;
+        if cloud.is_some() {
+            self.set_cloud_thread(&track.id, created.thread)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

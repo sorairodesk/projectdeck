@@ -1,0 +1,1254 @@
+//! セッションの作業フォルダ。
+//!
+//! - 作業用：`<worktree_root>/<リポジトリ名>/issue-<番号>` に `git worktree add` で作る。同じ Issue の
+//!   フォルダがあれば、そのまま使う。ブランチは `feature/<タイトルの英単語>`（番号は入れない）。
+//!   Issue に開いた PR があれば、新しいブランチは作らず、その PR のブランチで作る（別の機械や、
+//!   Orca などほかの道具で始めた作業の続き）。
+//! - 普通の会話用：`<chat_root>/<紐づけ先>` の空のフォルダ。リポジトリを書き換えない。
+//!
+//! PR がマージされたか閉じられた作業の worktree は、設定で頼まれていれば
+//! [`Workspaces::clean_merged`] で片付ける（外すか、`target/` だけを消す）。ブランチは消さない
+//! （コミットは PR の head として GitHub に残っている）。
+//!
+//! [`Shell::Ssh`] の作業フォルダは、別の端末（開発に使う Mac）に SSH で入って同じ手順で作る。
+//! 会話用のフォルダは別の端末には作らない。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use deck_agent::{SshKeys, shell_quote, ssh_args_with};
+use deck_api::{
+    AgentSession, BindingTarget, PrState, SessionRole, SessionState, WorkRef, WorkSummary,
+};
+use deck_sources::{CommandOutput, CommandRunner, SystemRunner};
+
+use crate::WorkHint;
+
+/// `git fetch` を待つ時間。起動の要求はこのあいだ待たされる。
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// フォルダを作り、`git` を動かす場所。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shell {
+    /// サービスの PC。
+    Local,
+    /// 別の端末。`program`（ふつうは `ssh`）で `destination` に入って動かす。
+    Ssh {
+        program: PathBuf,
+        destination: String,
+        keys: SshKeys,
+    },
+}
+
+impl Shell {
+    fn exists(&self, path: &Path) -> Result<bool, String> {
+        match self {
+            Shell::Local => Ok(path.exists()),
+            Shell::Ssh { .. } => {
+                let output = self.remote(&format!("test -e {}", quoted_path(path)?))?;
+                Ok(output.code == Some(0))
+            }
+        }
+    }
+
+    fn create_dir_all(&self, path: &Path) -> Result<(), String> {
+        match self {
+            Shell::Local => {
+                fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))
+            }
+            Shell::Ssh { .. } => {
+                let output = self.remote(&format!("mkdir -p {}", quoted_path(path)?))?;
+                match output.code {
+                    Some(0) => Ok(()),
+                    _ => Err(format!("{}: {}", path.display(), output.stderr.trim())),
+                }
+            }
+        }
+    }
+
+    /// `repo` で `git` を実行して、stdout を返す。
+    fn git(&self, repo: &Path, args: &[&str]) -> Result<String, String> {
+        let repo_text = repo.to_str().ok_or("リポジトリのパスが UTF-8 でない")?;
+        let output = match self {
+            Shell::Local => {
+                let mut full = vec!["-C", repo_text];
+                full.extend_from_slice(args);
+                runner()
+                    .run("git", &full)
+                    .map_err(|error| error.to_string())?
+            }
+            Shell::Ssh { .. } => {
+                let mut words = vec!["git".to_string(), "-C".into(), shell_quote(repo_text)];
+                words.extend(args.iter().map(|arg| shell_quote(arg)));
+                self.remote(&words.join(" "))?
+            }
+        };
+        let CommandOutput {
+            code,
+            stdout,
+            stderr,
+        } = output;
+        if code == Some(0) {
+            Ok(stdout.trim().to_string())
+        } else {
+            Err(format!("git {}: {}", args.join(" "), stderr.trim()))
+        }
+    }
+
+    /// `path` の中を作業フォルダ（cwd）にしているプロセスがあるか。サービスの PC では `/proc` を
+    /// 読んで確かめる。見えるのはサービスと同じ利用者のプロセスだけで、cwd を読めないプロセス
+    /// （ほかの利用者のものなど）は数えない。`/proc` を読めないときと別の端末では、あるとみなす
+    /// （片付けない側に倒す）。
+    fn in_use(&self, path: &Path) -> bool {
+        if *self != Shell::Local {
+            return true;
+        }
+        // worktree_root がシンボリックリンクを含むと、/proc の cwd（実体のパス）と比べられない。
+        let Ok(path) = fs::canonicalize(path) else {
+            return true;
+        };
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return true;
+        };
+        entries.flatten().any(|entry| {
+            let is_pid = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
+            // ほかの利用者のプロセスや、読む間に終わったプロセスは読めない。
+            is_pid
+                && fs::read_link(entry.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(&path))
+        })
+    }
+
+    /// 別の端末で、シェルの文字列 `command` を実行する。つながらないときは失敗にする。
+    fn remote(&self, command: &str) -> Result<CommandOutput, String> {
+        let Shell::Ssh {
+            program,
+            destination,
+            keys,
+        } = self
+        else {
+            return Err("サービスの PC では使わない".into());
+        };
+        let program = program.to_str().ok_or("ssh のパスが UTF-8 でない")?;
+        let args = ssh_args_with(keys, destination, command).map_err(|error| error.to_string())?;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = runner()
+            .run(program, &args)
+            .map_err(|error| error.to_string())?;
+        // ssh は、つながらないときに 255 で終わる。
+        if output.code == Some(255) {
+            return Err(format!(
+                "{destination} に SSH でつながらない: {}",
+                output.stderr.trim()
+            ));
+        }
+        Ok(output)
+    }
+}
+
+fn runner() -> SystemRunner {
+    SystemRunner {
+        timeout: GIT_TIMEOUT,
+    }
+}
+
+fn quoted_path(path: &Path) -> Result<String, String> {
+    path.to_str()
+        .map(shell_quote)
+        .ok_or_else(|| "パスが UTF-8 でない".to_string())
+}
+
+/// 作業フォルダを用意する。
+#[derive(Debug, Clone)]
+pub struct Workspaces {
+    pub worktree_root: PathBuf,
+    /// `owner/name`（大文字と小文字は区別しない）ごとの手元の clone。
+    pub repos: BTreeMap<String, PathBuf>,
+    pub chat_root: PathBuf,
+    /// フォルダを作る場所。`worktree_root` と `repos` は、この場所のパス。
+    pub shell: Shell,
+}
+
+impl Workspaces {
+    pub fn resolve(
+        &self,
+        role: SessionRole,
+        target: &BindingTarget,
+        hint: WorkHint<'_>,
+    ) -> Result<PathBuf, String> {
+        match (role, target) {
+            (SessionRole::Chat, _) if self.shell != Shell::Local => {
+                Err("会話用のセッションは別の端末で動かさない".into())
+            }
+            (SessionRole::Chat, target) => self.chat(target),
+            (SessionRole::Work, BindingTarget::Work(work)) => self.work(work, hint),
+            (SessionRole::Work, BindingTarget::Project(_) | BindingTarget::Track(_)) => {
+                Err("作業用のセッションは Issue に紐づけて始める".into())
+            }
+            (SessionRole::Coordinator, _) => Err("coordinator の作業フォルダはない".into()),
+        }
+    }
+
+    fn chat(&self, target: &BindingTarget) -> Result<PathBuf, String> {
+        let name = match target {
+            BindingTarget::Project(project) => safe_name(&project.0),
+            BindingTarget::Track(track) => safe_name(&track.0),
+            BindingTarget::Work(work) => safe_name(&format!(
+                "{}-{}-{}-{}",
+                work.project, work.repo.owner, work.repo.name, work.issue.0
+            )),
+        };
+        let path = self.chat_root.join(name);
+        fs::create_dir_all(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(path)
+    }
+
+    /// 作業用の worktree を用意する。片付けと同時に動かないよう [`HANDED_OUT`] の鍵を取り、渡した
+    /// フォルダと時刻を残す（セッションが起きて状態に載るまでのあいだ、片付けに外させないため）。
+    fn work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
+        let mut handed_out = handed_out();
+        let path = self.prepare_work(work, hint)?;
+        handed_out.insert(path.clone(), Instant::now());
+        Ok(path)
+    }
+
+    fn prepare_work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
+        let name = format!("{}/{}", work.repo.owner, work.repo.name);
+        let (_, repo) = self
+            .repos
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+            .ok_or_else(|| format!("{name} の手元の clone が設定にない"))?;
+        if safe_name(&work.repo.name) != work.repo.name {
+            return Err(format!(
+                "リポジトリ名 {} はフォルダ名にできない",
+                work.repo.name
+            ));
+        }
+        let path = self
+            .worktree_root
+            .join(&work.repo.name)
+            .join(format!("issue-{}", work.issue.0));
+        let shell = &self.shell;
+        if shell.exists(&path)? {
+            let ours = common_dir(shell, repo)?;
+            return if common_dir(shell, &path)? == ours {
+                Ok(path)
+            } else {
+                Err(format!("{} は {name} の worktree ではない", path.display()))
+            };
+        }
+        // 取れなくても、手元にある最新から作る（オフラインでも起動できるように）。
+        if let Err(error) = shell.git(repo, &["fetch", "--quiet", "origin"]) {
+            eprintln!("deck-service: {name} を fetch できない: {error}");
+        }
+        let parent = path.parent().ok_or("worktree の親がない")?;
+        shell.create_dir_all(parent)?;
+        let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
+        if let Some(number) = hint.pr {
+            match pr_branch(shell, repo, number) {
+                Some(branch) => {
+                    // 手元に同じ名前のブランチがあれば、まだ push していないコミットごと使う。
+                    if exists(shell, repo, &format!("refs/heads/{branch}")) {
+                        shell.git(repo, &["worktree", "add", path_text, &branch])?;
+                    } else {
+                        let remote = format!("origin/{branch}");
+                        shell.git(
+                            repo,
+                            &[
+                                "worktree", "add", "--track", "-b", &branch, path_text, &remote,
+                            ],
+                        )?;
+                    }
+                    return Ok(path);
+                }
+                None => eprintln!(
+                    "deck-service: {name}#{number} の PR のブランチが origin に見つからない。新しいブランチで始める"
+                ),
+            }
+        }
+        let base = ["origin/develop", "origin/HEAD", "HEAD"]
+            .into_iter()
+            .find(|base| exists(shell, repo, base))
+            .ok_or_else(|| format!("{name} に起点のコミットがない"))?;
+        let slug = slug(hint.title.unwrap_or_default());
+        let branch = (1..100)
+            .map(|n| match n {
+                1 => format!("feature/{slug}"),
+                n => format!("feature/{slug}-{n}"),
+            })
+            .find(|branch| {
+                !exists(shell, repo, &format!("refs/heads/{branch}"))
+                    && !exists(shell, repo, &format!("refs/remotes/origin/{branch}"))
+            })
+            .ok_or_else(|| format!("feature/{slug} の空いたブランチ名がない"))?;
+        shell.git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                &branch,
+                path_text,
+                base,
+            ],
+        )?;
+        Ok(path)
+    }
+}
+
+/// 片付けの1回分の結果。どちらにも入らなかった worktree は、何もしなかったもの。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sweep {
+    /// `git worktree remove` で外した worktree（`target/` も一緒に消える）。
+    pub removed: Vec<PathBuf>,
+    /// 変更などが残るので worktree は残し、`target/`（ビルドの出力）だけを消したもの。
+    pub cleared: Vec<PathBuf>,
+}
+
+/// 1つの worktree に対してしたこと。
+enum Tidied {
+    Removed,
+    Cleared,
+    Nothing,
+}
+
+/// 作業用の worktree を渡してから、この時間は片付けに外させない。セッションが起きて状態に載る
+/// まで（起こす順番を待つ `queued` の前を含む）のあいだを覆う。
+const HANDED_OUT_GRACE: Duration = Duration::from_secs(600);
+
+/// 作業用の worktree を渡した時刻。鍵を兼ねていて、[`Workspaces::work`] と片付けの1件分は
+/// 同時に動かない。
+static HANDED_OUT: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
+fn handed_out() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+    HANDED_OUT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// その worktree を使うセッションの様子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Use {
+    /// セッションがないか、すべて終わった（`done`・`failed`）。
+    Free,
+    /// 続きを送れるセッションがある（`idle`・`interrupted`、観測のない `unknown`）。プロセスは
+    /// 止まっているかもしれないが、次の送信で同じフォルダで起き直すので、worktree は外さない。
+    Resumable,
+    /// 動いているか、利用者を待っているセッションがある。
+    Active,
+}
+
+impl Workspaces {
+    /// PR がマージされたか閉じられた作業の worktree を片付ける。PR の状態は Deck が持っている
+    /// `works[].pr.state` だけで判断し、GitHub には問い合わせない（squash merge なので
+    /// `git branch --merged` は使えない）。セッションの様子は1件ごとに `sessions` で読み直す。
+    ///
+    /// 次のどれかに当たる worktree には、何もしない（`target/` も消さない）。
+    ///
+    /// - そのフォルダで動いているか、利用者を待っているセッションがある
+    /// - そのフォルダの中を作業フォルダにしているプロセスがある（idle のセッションの CLI や、
+    ///   裏で動いている `cargo` など。サービスの PC でだけ確かめられる）
+    /// - 作業用のセッションのために渡してから [`HANDED_OUT_GRACE`] が過ぎていない
+    /// - この clone の worktree でない
+    ///
+    /// 残りのうち、次のすべてに当たるものは `git worktree remove`（`--force` なし）で外し、
+    /// `git worktree prune` する。
+    ///
+    /// - 続きを送れるセッション（`idle` など）がない
+    /// - 変更も、追跡していないファイルもなく、git が無視するファイルは `target/` だけ
+    ///   （`.env` や `data/` のような、無視しているが残すべきかもしれないファイルがない）
+    /// - HEAD が PR の head と同じ（push していないコミットがない）
+    ///
+    /// そうでないものは worktree を残し、`target/` だけを消す（`cargo clean` に当たる）。
+    /// ブランチは消さない（コミットは PR の head として GitHub に残っている）。
+    pub fn clean_merged(
+        &self,
+        works: &[WorkSummary],
+        sessions: impl Fn() -> Result<Vec<AgentSession>, String>,
+    ) -> Sweep {
+        self.clean(works, sessions, HANDED_OUT_GRACE)
+    }
+
+    fn clean(
+        &self,
+        works: &[WorkSummary],
+        sessions: impl Fn() -> Result<Vec<AgentSession>, String>,
+        grace: Duration,
+    ) -> Sweep {
+        // 前の回で消し終わらなかった（サービスが止まったなど）退避の残りを先に消す。
+        self.empty_trash();
+        let mut sweep = Sweep::default();
+        for summary in works {
+            let Some(pr) = &summary.pr else { continue };
+            if !matches!(pr.state, PrState::Merged | PrState::Closed) {
+                continue;
+            }
+            let work = &summary.work;
+            let path = self
+                .worktree_root
+                .join(&work.repo.name)
+                .join(format!("issue-{}", work.issue.0));
+            if !self.shell.exists(&path).unwrap_or(false) {
+                continue;
+            }
+            let result = {
+                // 鍵を取ってから、セッションとプロセスを確かめる。片付けるあいだは、同じ worktree で
+                // 新しいセッションを始められない。鍵の中では target/ を退避の場所へ移すだけにして、
+                // 重い削除は鍵を外してから行う（起動を長く待たせないため）。
+                let mut handed_out = handed_out();
+                handed_out.retain(|_, at| at.elapsed() < HANDED_OUT_GRACE.max(grace));
+                if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace) {
+                    continue;
+                }
+                let sessions = match sessions() {
+                    Ok(sessions) => sessions,
+                    Err(error) => {
+                        eprintln!("deck-service: worktree の片付けでセッションを読めない: {error}");
+                        break;
+                    }
+                };
+                let used = usage(&sessions, &path);
+                if used == Use::Active || self.shell.in_use(&path) {
+                    continue;
+                }
+                self.tidy(work, &path, pr.head_sha.as_deref(), used == Use::Free)
+            };
+            match result {
+                Ok(Tidied::Removed) => sweep.removed.push(path),
+                Ok(Tidied::Cleared) => sweep.cleared.push(path),
+                Ok(Tidied::Nothing) => {}
+                Err(error) => {
+                    eprintln!("deck-service: {} を片付けられない: {error}", path.display())
+                }
+            }
+            self.empty_trash();
+        }
+        sweep
+    }
+
+    fn tidy(
+        &self,
+        work: &WorkRef,
+        path: &Path,
+        head: Option<&str>,
+        may_remove: bool,
+    ) -> Result<Tidied, String> {
+        let name = format!("{}/{}", work.repo.owner, work.repo.name);
+        let Some((_, repo)) = self
+            .repos
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+        else {
+            return Ok(Tidied::Nothing);
+        };
+        let shell = &self.shell;
+        if common_dir(shell, path)? != common_dir(shell, repo)? {
+            return Ok(Tidied::Nothing);
+        }
+        let removable = may_remove && self.nothing_to_lose(path, head)?;
+        // 外すときも、先に target/ を移しておくと `git worktree remove` がすぐ終わる。
+        let moved = self.take_target(work, path)?;
+        if removable {
+            let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
+            match shell.git(repo, &["worktree", "remove", path_text]) {
+                Ok(_) => {
+                    if let Err(error) = shell.git(repo, &["worktree", "prune"]) {
+                        eprintln!("deck-service: {name} の worktree prune に失敗: {error}");
+                    }
+                    return Ok(Tidied::Removed);
+                }
+                // 鍵が掛かっているときなど。worktree は残す（target/ はもう移してある）。
+                Err(error) => eprintln!(
+                    "deck-service: {} を外せないので target/ だけを消す: {error}",
+                    path.display()
+                ),
+            }
+        }
+        Ok(if moved {
+            Tidied::Cleared
+        } else {
+            Tidied::Nothing
+        })
+    }
+
+    /// worktree を外しても何も失わないか。変更も追跡していないファイルもなく、git が無視する
+    /// ファイルは `target/` だけで、HEAD が PR の head と同じ。head が分からなければ、push したかを
+    /// 確かめられないので `false`。
+    fn nothing_to_lose(&self, path: &Path, head: Option<&str>) -> Result<bool, String> {
+        let Some(head) = head else {
+            return Ok(false);
+        };
+        // 利用者の git の設定（status.showUntrackedFiles=no など）で、追跡していないファイルが
+        // 隠れないようにする。
+        let status = self.shell.git(
+            path,
+            &[
+                "status",
+                "--porcelain",
+                "--ignored",
+                "--untracked-files=normal",
+            ],
+        )?;
+        if !status.lines().all(|line| line == "!! target/") {
+            return Ok(false);
+        }
+        Ok(self.shell.git(path, &["rev-parse", "HEAD"])? == head)
+    }
+
+    /// 消し終わるまで target/ を置いておく場所。worktree と同じファイルシステムに置き、移すのを
+    /// rename だけで済ませる。
+    fn trash(&self) -> PathBuf {
+        self.worktree_root.join(".deck-trash")
+    }
+
+    /// worktree の `target/` を退避の場所へ移して、移したら `true` を返す。git が無視していて、
+    /// 追跡しているファイルを含まない、本物のフォルダ（シンボリックリンクでない）のときだけ扱う。
+    /// 同じファイルシステムに移せなければ、その場で消す。サービスの PC の worktree だけを扱う。
+    fn take_target(&self, work: &WorkRef, path: &Path) -> Result<bool, String> {
+        if self.shell != Shell::Local {
+            return Ok(false);
+        }
+        let target = path.join("target");
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("{}: {error}", target.display())),
+        }
+        if !self
+            .shell
+            .git(path, &["ls-files", "--", "target"])?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        // 無視していなければ 1 で終わる（`Err` になる）。
+        if self
+            .shell
+            .git(path, &["check-ignore", "-q", "target/"])
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let trash = self.trash();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let to = trash.join(format!(
+            "{}-issue-{}-{stamp}",
+            safe_name(&work.repo.name),
+            work.issue.0
+        ));
+        let moved = fs::create_dir_all(&trash).and_then(|()| fs::rename(&target, &to));
+        if let Err(error) = moved {
+            eprintln!(
+                "deck-service: {} を退避できないので、その場で消す: {error}",
+                target.display()
+            );
+            fs::remove_dir_all(&target)
+                .map_err(|error| format!("{}: {error}", target.display()))?;
+        }
+        Ok(true)
+    }
+
+    /// 退避の場所の中身を消す。鍵の外で呼ぶ。
+    fn empty_trash(&self) {
+        if self.shell != Shell::Local {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(self.trash()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // シンボリックリンクはたどらない（remove_dir_all もたどらない）。
+            let removed = match entry.file_type() {
+                Ok(kind) if kind.is_dir() => fs::remove_dir_all(&path),
+                Ok(_) => fs::remove_file(&path),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = removed {
+                eprintln!("deck-service: {} を消せない: {error}", path.display());
+            }
+        }
+    }
+}
+
+/// `path` の中を作業フォルダにしたセッションのうち、一番強い使い方。
+fn usage(sessions: &[AgentSession], path: &Path) -> Use {
+    sessions
+        .iter()
+        .filter(|session| {
+            session
+                .cwd
+                .as_deref()
+                .is_some_and(|cwd| Path::new(cwd).starts_with(path))
+        })
+        .map(|session| match session.state {
+            SessionState::Queued
+            | SessionState::Working
+            | SessionState::WaitingPermission
+            | SessionState::WaitingInput => Use::Active,
+            SessionState::Idle | SessionState::Interrupted | SessionState::Unknown => {
+                Use::Resumable
+            }
+            SessionState::Done | SessionState::Failed => Use::Free,
+        })
+        .max()
+        .unwrap_or(Use::Free)
+}
+
+/// PR の head と同じコミットを指す origin のブランチの名前。fork からの PR など、origin に
+/// ブランチがなければ `None`。複数あれば名前の順で最初のものにする。
+fn pr_branch(shell: &Shell, repo: &Path, number: u32) -> Option<String> {
+    let head = format!("refs/pull/{number}/head");
+    let listed = shell.git(repo, &["ls-remote", "origin", &head]).ok()?;
+    let sha = listed.split_whitespace().next()?;
+    let refs = shell
+        .git(
+            repo,
+            &[
+                "for-each-ref",
+                "--points-at",
+                sha,
+                "--format=%(refname)",
+                "refs/remotes/origin/",
+            ],
+        )
+        .ok()?;
+    refs.lines()
+        .filter_map(|line| line.strip_prefix("refs/remotes/origin/"))
+        .filter(|branch| *branch != "HEAD")
+        .map(str::to_string)
+        .min()
+}
+
+fn exists(shell: &Shell, repo: &Path, name: &str) -> bool {
+    shell
+        .git(
+            repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{name}^{{commit}}"),
+            ],
+        )
+        .is_ok()
+}
+
+fn common_dir(shell: &Shell, path: &Path) -> Result<PathBuf, String> {
+    shell
+        .git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .map(PathBuf::from)
+}
+
+/// 英数字と `_.-` だけにする。`.` で始まる名前にはしない。
+fn safe_name(name: &str) -> String {
+    let mut safe: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_.-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe.starts_with('.') {
+        safe.insert(0, '_');
+    }
+    safe
+}
+
+/// ブランチ名にする英単語。数字だけの語（Issue の番号など）は落とし、なければ `deck-work`。
+fn slug(title: &str) -> String {
+    let words: Vec<String> = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| word.chars().any(|c| c.is_ascii_alphabetic()))
+        .take(4)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut slug = words.join("-");
+    slug.truncate(40);
+    let slug = slug.trim_matches('-');
+    if slug.is_empty() {
+        "deck-work".into()
+    } else {
+        slug.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{
+        Column, Freshness, HostId, IssueNumber, OwnedProcess, Ownership, PrRef, ProjectId,
+        Provider, RepoRef, SessionId,
+    };
+
+    use super::*;
+
+    fn work(issue: u32) -> BindingTarget {
+        BindingTarget::Work(WorkRef {
+            project: ProjectId("P1".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(issue),
+        })
+    }
+
+    fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
+        Shell::Local.git(repo, args)
+    }
+
+    /// 最後の引数（端末で動かすシェルの文字列）を手元で動かす ssh の代わり。引数を `ssh-args` に残す。
+    fn fake_ssh(dir: &Path) -> PathBuf {
+        let path = dir.join("fake-ssh");
+        let log = dir.join("ssh-args");
+        write_script(
+            &path,
+            &format!(
+                "#!/bin/sh\n[ \"$#\" -eq 0 ] && exit 0\nprintf '%s\\n' \"$@\" >> '{}'\nfor a; do last=$a; done\nexec sh -c \"$last\"\n",
+                log.display()
+            ),
+        );
+        path
+    }
+
+    /// 試験用のスクリプトを書いて、動かせるようになるまで待つ。
+    ///
+    /// 書いている間にほかの試験が子プロセスを作ると、その子が exec するまで書き込みの fd を持ち続け、
+    /// すぐ動かすと `Text file busy`（ETXTBSY）で落ちる。引数なしで一度動かせたら、その fd はもう残っていない。
+    fn write_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..100 {
+            match std::process::Command::new(path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => {
+                    other.unwrap();
+                    return;
+                }
+            }
+        }
+        panic!("{} を動かせるようにならない", path.display());
+    }
+
+    fn fixture(dir: &Path) -> Workspaces {
+        let repo = dir.join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "--quiet", "-b", "develop"]).unwrap();
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        Workspaces {
+            worktree_root: dir.join("worktrees"),
+            repos: BTreeMap::from([("O/R".to_string(), repo)]),
+            chat_root: dir.join("chat"),
+            shell: Shell::Local,
+        }
+    }
+
+    #[test]
+    fn work_session_gets_a_worktree_and_reuses_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = fixture(dir.path());
+        let title = WorkHint {
+            title: Some("段1の結線: wire up the service #65"),
+            pr: None,
+        };
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(65), title)
+            .unwrap();
+        assert_eq!(path, dir.path().join("worktrees/r/issue-65"));
+        assert_eq!(
+            git(&path, &["branch", "--show-current"]).unwrap(),
+            "feature/wire-up-the-service"
+        );
+        let again = workspaces.resolve(SessionRole::Work, &work(65), WorkHint::default());
+        assert_eq!(again, Ok(path));
+        // 同じ名前のブランチがあれば、番号を足す。
+        let other = workspaces
+            .resolve(SessionRole::Work, &work(66), title)
+            .unwrap();
+        assert_eq!(
+            git(&other, &["branch", "--show-current"]).unwrap(),
+            "feature/wire-up-the-service-2"
+        );
+    }
+
+    fn merged(issue: u32, head: &str) -> WorkSummary {
+        let BindingTarget::Work(work) = work(issue) else {
+            unreachable!()
+        };
+        WorkSummary {
+            work,
+            title: "t".into(),
+            column: Column::Done,
+            priority: None,
+            tags: vec![],
+            pr: Some(PrRef {
+                number: 1,
+                url: "u".into(),
+                state: PrState::Merged,
+                head_sha: Some(head.into()),
+                ci: None,
+            }),
+            updated_at: None,
+        }
+    }
+
+    fn session(cwd: &Path, state: SessionState) -> AgentSession {
+        AgentSession {
+            id: SessionId("s".into()),
+            provider: Provider::ClaudeCode,
+            role: Some(SessionRole::Work),
+            ownership: Ownership::Owned(OwnedProcess { pid: 1 }),
+            state,
+            observed: None,
+            freshness: Freshness::Fresh,
+            host: HostId("host".into()),
+            cwd: Some(cwd.to_str().unwrap().into()),
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+        }
+    }
+
+    /// 読み直すたびに同じセッションを返す。
+    fn now(sessions: Vec<AgentSession>) -> impl Fn() -> Result<Vec<AgentSession>, String> {
+        move || Ok(sessions.clone())
+    }
+
+    /// `target/` と `data/` を無視する clone と、ビルドの出力の代わりのファイルを置いた worktree を作る。
+    fn built_worktrees(dir: &Path, issues: &[u32]) -> (Workspaces, Vec<PathBuf>, String) {
+        let workspaces = fixture(dir);
+        let repo = &workspaces.repos["O/R"];
+        fs::write(repo.join(".gitignore"), "/target/\n/data/\n").unwrap();
+        git(repo, &["add", ".gitignore"]).unwrap();
+        commit(repo, "ignore target");
+        let head = git(repo, &["rev-parse", "HEAD"]).unwrap();
+        let paths = issues
+            .iter()
+            .map(|&issue| {
+                let path = workspaces
+                    .resolve(SessionRole::Work, &work(issue), WorkHint::default())
+                    .unwrap();
+                fs::create_dir_all(path.join("target/debug")).unwrap();
+                fs::write(path.join("target/debug/big"), "x").unwrap();
+                path
+            })
+            .collect();
+        (workspaces, paths, head)
+    }
+
+    #[test]
+    fn merged_worktree_is_removed_after_its_session_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        let works = vec![merged(1, &head)];
+        // 動いている・利用者を待っているセッションがあるうちは、target/ も含めて触らない。
+        for state in [
+            SessionState::Queued,
+            SessionState::Working,
+            SessionState::WaitingPermission,
+            SessionState::WaitingInput,
+        ] {
+            let sweep = workspaces.clean(
+                &works,
+                now(vec![session(&path.join("crates"), state)]),
+                Duration::ZERO,
+            );
+            assert_eq!(sweep, Sweep::default(), "{state:?}");
+            assert!(path.join("target/debug/big").exists(), "{state:?}");
+        }
+        // セッションが終わったら、次の片付けで worktree ごと外れる。
+        let sweep = workspaces.clean(
+            &works,
+            now(vec![session(path, SessionState::Done)]),
+            Duration::ZERO,
+        );
+        assert_eq!(sweep.removed, vec![path.clone()]);
+        assert!(sweep.cleared.is_empty());
+        assert!(!path.exists());
+        // 移した target/ は、鍵を外したあとで消える。
+        let trash = fs::read_dir(dir.path().join("worktrees/.deck-trash")).unwrap();
+        assert_eq!(trash.count(), 0);
+        let repo = &workspaces.repos["O/R"];
+        let listed = git(repo, &["worktree", "list", "--porcelain"]).unwrap();
+        assert!(!listed.contains("issue-1"), "{listed}");
+        // ブランチは残る。
+        assert!(exists(&Shell::Local, repo, "refs/heads/feature/deck-work"));
+    }
+
+    #[test]
+    fn worktree_used_by_a_live_process_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        // idle のセッションの CLI や、裏で動いている cargo の代わり。
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .current_dir(path.join("target"))
+            .spawn()
+            .unwrap();
+        let works = vec![merged(1, &head)];
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(sweep, Sweep::default());
+        assert!(path.join("target/debug/big").exists());
+        // プロセスが終われば片付く。
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![path.clone()]);
+    }
+
+    #[test]
+    fn worktree_with_unsaved_work_keeps_everything_but_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1, 2, 3, 4, 5, 6]);
+        let [dirty, untracked, unpushed, no_head, open, closed] = &paths[..] else {
+            unreachable!()
+        };
+        fs::write(dirty.join(".gitignore"), "/target/\n/data/\nchanged\n").unwrap();
+        fs::write(untracked.join("new.txt"), "x").unwrap();
+        commit(unpushed, "not pushed");
+        let mut works = vec![
+            merged(1, &head),
+            merged(2, &head),
+            merged(3, &head),
+            merged(4, &head),
+            merged(5, &head),
+            merged(6, &head),
+        ];
+        works[3].pr.as_mut().unwrap().head_sha = None;
+        works[4].pr.as_mut().unwrap().state = PrState::Open;
+        works[5].pr.as_mut().unwrap().state = PrState::Closed;
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        // 閉じた PR の worktree も、何も失わなければ外す。
+        assert_eq!(sweep.removed, vec![closed.clone()]);
+        assert!(!closed.exists());
+        // 変更・追跡していないファイル・push していないコミットがある（か確かめられない）worktree は
+        // 外さず、target/ だけを消す。
+        assert_eq!(
+            sweep.cleared,
+            vec![
+                dirty.clone(),
+                untracked.clone(),
+                unpushed.clone(),
+                no_head.clone()
+            ]
+        );
+        for kept in [dirty, untracked, unpushed, no_head] {
+            assert!(kept.join(".git").exists(), "{}", kept.display());
+            assert!(!kept.join("target").exists(), "{}", kept.display());
+        }
+        assert_eq!(
+            fs::read_to_string(dirty.join(".gitignore")).unwrap(),
+            "/target/\n/data/\nchanged\n"
+        );
+        assert!(untracked.join("new.txt").exists());
+        // 開いている PR の worktree には触らない。
+        assert!(open.join("target/debug/big").exists());
+        // 2回目は消すものがない。
+        assert_eq!(
+            workspaces.clean(&works, now(vec![]), Duration::ZERO),
+            Sweep::default()
+        );
+    }
+
+    #[test]
+    fn resumable_session_keeps_the_worktree_but_frees_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        let works = vec![merged(1, &head)];
+        // プロセスを止めた idle のセッションなどは、次の送信で同じフォルダで起き直すので外さない。
+        for state in [
+            SessionState::Idle,
+            SessionState::Interrupted,
+            SessionState::Unknown,
+        ] {
+            fs::create_dir_all(path.join("target/debug")).unwrap();
+            let sessions = now(vec![
+                session(path, state),
+                session(path, SessionState::Done),
+            ]);
+            let sweep = workspaces.clean(&works, sessions, Duration::ZERO);
+            assert_eq!(sweep.cleared, vec![path.clone()], "{state:?}");
+            assert!(sweep.removed.is_empty(), "{state:?}");
+            assert!(path.join(".git").exists(), "{state:?}");
+            assert!(!path.join("target").exists(), "{state:?}");
+        }
+    }
+
+    #[test]
+    fn ignored_files_other_than_target_keep_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        // 無視しているが、残すべきかもしれないファイル（手元で試したデータなど）。
+        fs::create_dir_all(path.join("data")).unwrap();
+        fs::write(path.join("data/deck.sqlite3"), "x").unwrap();
+        let sweep = workspaces.clean(&[merged(1, &head)], now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.cleared, vec![path.clone()]);
+        assert!(path.join("data/deck.sqlite3").exists());
+        assert!(!path.join("target").exists());
+    }
+
+    #[test]
+    fn worktree_just_handed_to_a_session_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, head) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        // 渡した直後は、セッションがまだ状態に載っていなくても触らない。
+        let works = vec![merged(1, &head)];
+        let sweep = workspaces.clean(&works, now(vec![]), HANDED_OUT_GRACE);
+        assert_eq!(sweep, Sweep::default());
+        assert!(path.join("target/debug/big").exists());
+        // セッションを読めなければ、何もしない。
+        let sweep = workspaces.clean(&works, || Err("down".to_string()), Duration::ZERO);
+        assert_eq!(sweep, Sweep::default());
+        assert!(path.join("target/debug/big").exists());
+    }
+
+    #[test]
+    fn leftover_trash_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, _, _) = built_worktrees(dir.path(), &[1]);
+        // 前の回で消し終わらなかった残り。
+        let left = dir.path().join("worktrees/.deck-trash/r-issue-9-1/debug");
+        fs::create_dir_all(&left).unwrap();
+        fs::write(left.join("big"), "x").unwrap();
+        workspaces.clean(&[], now(vec![]), Duration::ZERO);
+        let trash = fs::read_dir(dir.path().join("worktrees/.deck-trash")).unwrap();
+        assert_eq!(trash.count(), 0);
+    }
+
+    #[test]
+    fn target_that_git_does_not_ignore_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = fixture(dir.path());
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap();
+        // target/ を無視していない clone では、target/ は追跡していないファイルになる。
+        fs::create_dir_all(path.join("target")).unwrap();
+        fs::write(path.join("target/notes.txt"), "x").unwrap();
+        let head = git(&path, &["rev-parse", "HEAD"]).unwrap();
+        let sweep = workspaces.clean(&[merged(1, &head)], now(vec![]), Duration::ZERO);
+        assert_eq!(sweep, Sweep::default());
+        assert!(path.join("target/notes.txt").exists());
+    }
+
+    fn commit(repo: &Path, message: &str) {
+        git(
+            repo,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                message,
+            ],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn open_pr_continues_on_its_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        // GitHub の代わりの origin。PR #7 のブランチと、その head を指す refs/pull/7/head を持つ。
+        let origin = dir.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "-b", "develop"]).unwrap();
+        commit(&origin, "init");
+        git(
+            &origin,
+            &["checkout", "--quiet", "-b", "fix/started-elsewhere"],
+        )
+        .unwrap();
+        commit(&origin, "work in progress");
+        let head = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["update-ref", "refs/pull/7/head", &head]).unwrap();
+        git(&origin, &["checkout", "--quiet", "develop"]).unwrap();
+        let repo = dir.path().join("repo");
+        let origin_text = origin.to_str().unwrap();
+        let repo_text = repo.to_str().unwrap();
+        git(dir.path(), &["clone", "--quiet", origin_text, repo_text]).unwrap();
+        let workspaces = Workspaces {
+            worktree_root: dir.path().join("worktrees"),
+            repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
+            chat_root: dir.path().join("chat"),
+            shell: Shell::Local,
+        };
+        let hint = WorkHint {
+            title: Some("Fix the thing"),
+            pr: Some(7),
+        };
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(5), hint)
+            .unwrap();
+        assert_eq!(
+            git(&path, &["branch", "--show-current"]).unwrap(),
+            "fix/started-elsewhere"
+        );
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(
+            git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
+            "origin/fix/started-elsewhere"
+        );
+        // origin に PR のブランチが見つからなければ、これまでどおり新しいブランチで始める。
+        let missing = WorkHint {
+            title: Some("Fix the thing"),
+            pr: Some(8),
+        };
+        let other = workspaces
+            .resolve(SessionRole::Work, &work(6), missing)
+            .unwrap();
+        assert_eq!(
+            git(&other, &["branch", "--show-current"]).unwrap(),
+            "feature/fix-the-thing"
+        );
+    }
+
+    #[test]
+    fn foreign_folder_and_unknown_repo_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        fs::create_dir_all(dir.path().join("worktrees/r/issue-1")).unwrap();
+        assert!(
+            workspaces
+                .resolve(SessionRole::Work, &work(1), WorkHint::default())
+                .is_err()
+        );
+        let project = BindingTarget::Project(ProjectId("P1".into()));
+        assert!(
+            workspaces
+                .resolve(SessionRole::Work, &project, WorkHint::default())
+                .is_err()
+        );
+        workspaces.repos.clear();
+        assert!(
+            workspaces
+                .resolve(SessionRole::Work, &work(2), WorkHint::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn chat_session_gets_a_folder_outside_the_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = fixture(dir.path());
+        let target = BindingTarget::Project(ProjectId("../x".into()));
+        let path = workspaces
+            .resolve(SessionRole::Chat, &target, WorkHint::default())
+            .unwrap();
+        assert_eq!(path.parent(), Some(dir.path().join("chat").as_path()));
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn work_session_on_another_device_is_prepared_over_ssh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        workspaces.shell = Shell::Ssh {
+            program: fake_ssh(dir.path()),
+            destination: "user@mac".into(),
+            keys: SshKeys::default(),
+        };
+        let path = workspaces
+            .resolve(
+                SessionRole::Work,
+                &work(7),
+                WorkHint {
+                    title: Some("Mac で動かす"),
+                    pr: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(path, dir.path().join("worktrees/r/issue-7"));
+        assert_eq!(
+            git(&path, &["branch", "--show-current"]).unwrap(),
+            "feature/mac"
+        );
+        // 2回目は同じ worktree を返す（ssh で `test -e` と `git rev-parse` を確かめる）。
+        let again = workspaces.resolve(SessionRole::Work, &work(7), WorkHint::default());
+        assert_eq!(again, Ok(path));
+        let args = fs::read_to_string(dir.path().join("ssh-args")).unwrap();
+        assert!(args.contains("user@mac\n--\n"), "{args}");
+        assert!(args.contains("BatchMode=yes"), "{args}");
+        // 会話用のフォルダは別の端末に作らない。
+        let project = BindingTarget::Project(ProjectId("P1".into()));
+        assert!(
+            workspaces
+                .resolve(SessionRole::Chat, &project, WorkHint::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn unreachable_device_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        let ssh = dir.path().join("down-ssh");
+        write_script(&ssh, "#!/bin/sh\necho 'connection refused' >&2\nexit 255\n");
+        workspaces.shell = Shell::Ssh {
+            program: ssh,
+            destination: "user@mac".into(),
+            keys: SshKeys::default(),
+        };
+        let error = workspaces
+            .resolve(SessionRole::Work, &work(8), WorkHint::default())
+            .unwrap_err();
+        assert!(error.contains("SSH でつながらない"), "{error}");
+    }
+
+    #[test]
+    fn slug_drops_numbers_and_japanese() {
+        assert_eq!(slug("段1の結線 #65"), "deck-work");
+        assert_eq!(slug("deck-ui: Add WASM build 2"), "deck-ui-add-wasm");
+    }
+}

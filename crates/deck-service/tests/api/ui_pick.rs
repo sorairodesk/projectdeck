@@ -1,0 +1,963 @@
+use crate::common::*;
+
+const DECK_PAGE: &str = "http://127.0.0.1:18765/web/p";
+
+const OTHER_PAGE: &str = "http://app.example:3000/works";
+
+fn url_page(origin: &str, path_prefix: &str) -> PageMatch {
+    PageMatch::Url(UrlPageMatch {
+        origin: origin.into(),
+        path_prefix: path_prefix.into(),
+    })
+}
+
+fn pick_mod(enabled: bool, pages: Vec<PageMatch>) -> SetProjectModRequest {
+    SetProjectModRequest {
+        enabled,
+        config: ModConfig::UiPick(UiPickConfig { pages }),
+    }
+}
+
+impl Harness {
+    async fn set_pick_mod(&self, project: &str, request: &SetProjectModRequest) -> Response {
+        self.post(&format!("/v2/projects/{project}/mods"), request)
+            .await
+    }
+
+    async fn pick_context(&self, url: &str) -> PickContext {
+        read(self.get(&format!("/v2/ui-pick/context?url={url}")).await).await
+    }
+
+    async fn ui_notes(&self) -> Vec<UiNote> {
+        let page: UiNotePage = read(self.get("/v2/projects/p/ui-notes").await).await;
+        page.notes
+    }
+
+    /// エージェントに届いた発言（本文と画像）。
+    fn delivered(&self) -> Vec<(String, Vec<ImageInput>)> {
+        self.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                RuntimeCall::Send { text, .. } => Some((text, Vec::new())),
+                RuntimeCall::SendImages { text, images, .. } => Some((text, images)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// 企画 p の画面を、Deck の Web にした状態。
+async fn pick_harness() -> Harness {
+    let h = harness();
+    let request = pick_mod(true, vec![PageMatch::DeckWeb]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &request).await).await;
+    h
+}
+
+/// 企画 p と q を持つ状態。p は Deck の Web。
+async fn two_project_harness() -> Harness {
+    let mut other = project();
+    other.id = ProjectId("q".into());
+    other.name = "Q".into();
+    let mut store = MemoryStore::default();
+    let events = vec![
+        DeckEvent::ProjectUpdated(project()),
+        DeckEvent::ProjectUpdated(other),
+    ];
+    store.commit(at(T0), events).unwrap();
+    let h = harness_with(store);
+    let request = pick_mod(true, vec![PageMatch::DeckWeb]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &request).await).await;
+    h
+}
+
+fn element() -> PickedElement {
+    let mark = |name: &str, key: Option<&str>| UiMark {
+        name: name.into(),
+        key: key.map(Into::into),
+    };
+    PickedElement {
+        ui_marks: vec![
+            mark("works-board", None),
+            mark("column", Some("in_progress")),
+            mark("work-card", Some("o/r#1")),
+        ],
+        selector: r#"[data-ui="work-card"]"#.into(),
+        tag: "div".into(),
+        // 改行は、指示の文の見出しに見せかけられないように空白にする。
+        text: "題名\nの行".into(),
+        rect: PageRect {
+            x: 727,
+            y: 378,
+            width: 343,
+            height: 202,
+        },
+    }
+}
+
+fn note_request(k: &str) -> CreateUiNoteRequest {
+    CreateUiNoteRequest {
+        idempotency_key: key(k),
+        text: "余白を詰める".into(),
+        pick: UiPick {
+            page: PageContext {
+                url: DECK_PAGE.into(),
+                title: "Project Deck".into(),
+                viewport: Viewport {
+                    width: 1440,
+                    height: 900,
+                },
+            },
+            elements: vec![element()],
+            image: None,
+        },
+        destination: ChannelRef::Project(ProjectId("p".into())),
+    }
+}
+
+fn resend(k: &str) -> ResendUiNoteRequest {
+    ResendUiNoteRequest {
+        idempotency_key: key(k),
+    }
+}
+
+/// ほかのオリジンや `Content-Type` を指定して送る。
+fn pick_post(path: &str, origin: Option<&str>, content_type: &str, body: Vec<u8>) -> Request<Body> {
+    let mut request = Request::post(path)
+        .header(header::HOST, "127.0.0.1:18765")
+        .header(header::CONTENT_TYPE, content_type);
+    if let Some(origin) = origin {
+        request = request.header(header::ORIGIN, origin);
+    }
+    request.body(Body::from(body)).unwrap()
+}
+
+fn image_upload(k: &str, content_type: &str, bytes: Vec<u8>) -> Request<Body> {
+    let path = format!("/v2/projects/p/ui-pick-images?idempotency_key={k}");
+    pick_post(&path, None, content_type, bytes)
+}
+
+#[tokio::test]
+async fn ui_note_is_saved_and_delivered_once_to_a_new_dot() {
+    let h = pick_harness().await;
+    error(
+        h.get("/v2/coordinators/project-p").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+
+    let request = note_request("n1");
+    let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
+    let NoteDelivery::Sent(sent) = &note.delivery else {
+        panic!("{:?}", note.delivery);
+    };
+    assert!(!sent.queued);
+    let dot: CoordinatorDetail = read(h.get("/v2/coordinators/project-p").await).await;
+    assert_eq!(dot.coordinator.session.as_ref(), Some(&sent.session));
+    let expected = format!(
+        "## 画面の修正の指示（UI pick）\n\
+         \n\
+         {DECK_PAGE}\n\
+         ページ：Project Deck ／ 表示領域：1440×900\n\
+         \n\
+         ### 要素 1\n\
+         - 部品：works-board › column[in_progress] › work-card[o/r#1]\n\
+         - セレクタ：[data-ui=\"work-card\"]\n\
+         - 文字：「題名 の行」\n\
+         - 位置：x 727, y 378, 幅 343, 高さ 202\n\
+         \n\
+         ### 指示\n\
+         余白を詰める\n\
+         \n\
+         （指示メモ {}）",
+        note.id.0
+    );
+    assert_eq!(h.delivered(), [(expected, Vec::new())]);
+
+    // 同じ鍵の再送は同じ指示メモを返し、2回目は届かない。
+    let again: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
+    assert_eq!(again, note);
+    assert_eq!(h.delivered().len(), 1);
+    assert_eq!(h.ui_notes().await, std::slice::from_ref(&note));
+
+    // 送れた指示メモは送り直さない。
+    let path = format!("/v2/ui-notes/{}/resend", note.id.0);
+    error(h.post(&path, &resend("r1")).await, ApiErrorKind::Conflict).await;
+    error(
+        h.post("/v2/ui-notes/un-none/resend", &resend("r2")).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    assert_eq!(h.delivered().len(), 1);
+}
+
+#[tokio::test]
+async fn ui_note_requests_are_checked_before_saving() {
+    let h = two_project_harness().await;
+    let q_pages = pick_mod(true, vec![url_page("http://app.example:3000", "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("q", &q_pages).await).await;
+
+    type Break = fn(&mut CreateUiNoteRequest);
+    let broken: [Break; 10] = [
+        |r| r.pick.elements.clear(),
+        |r| r.pick.elements = vec![element(); MAX_PICK_ELEMENTS + 1],
+        |r| r.pick.elements[0].text = "あ".repeat(MAX_PICK_TEXT_CHARS + 1),
+        |r| r.pick.elements[0].selector = "a".repeat(MAX_PICK_SELECTOR_CHARS + 1),
+        |r| r.text = " \n".into(),
+        |r| r.text = "あ".repeat(MAX_UI_NOTE_TEXT_CHARS + 1),
+        // 画面の持ち主が、ルートの企画と違う。
+        |r| r.pick.page.url = OTHER_PAGE.into(),
+        |r| r.destination = ChannelRef::Track(TrackId("t1".into())),
+        |r| r.destination = ChannelRef::Project(ProjectId("q".into())),
+        |r| {
+            r.pick.image = Some(PickImageRef {
+                id: PickImageId("pi-none".into()),
+                media: ReportMedia {
+                    kind: ReportMediaKind::Image,
+                    content_type: "image/png".into(),
+                    size_bytes: 1,
+                    width: 1,
+                    height: 1,
+                },
+            });
+        },
+    ];
+    for (index, change) in broken.into_iter().enumerate() {
+        let mut request = note_request(&format!("bad{index}"));
+        change(&mut request);
+        let response = h.post("/v2/projects/p/ui-notes", &request).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{index}");
+        error(response, ApiErrorKind::Invalid).await;
+    }
+    error(
+        h.post("/v2/projects/none/ui-notes", &note_request("k"))
+            .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    assert_eq!(h.ui_notes().await, []);
+    assert_eq!(h.delivered(), []);
+
+    // 上限ちょうどは受ける。
+    let mut request = note_request("limit");
+    request.pick.elements = vec![element(); MAX_PICK_ELEMENTS];
+    request.pick.elements[0].text = "あ".repeat(MAX_PICK_TEXT_CHARS);
+    request.text = "あ".repeat(MAX_UI_NOTE_TEXT_CHARS);
+    let _: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
+    assert_eq!(h.delivered().len(), 1);
+}
+
+#[tokio::test]
+async fn ui_pick_writes_check_the_origin_and_the_content_type() {
+    let h = harness();
+    let pages = vec![
+        PageMatch::DeckWeb,
+        url_page("http://App.example:3000/", "/"),
+    ];
+    // 末尾の / は付けない。
+    error(
+        h.set_pick_mod("p", &pick_mod(true, pages)).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    let pages = vec![
+        PageMatch::DeckWeb,
+        url_page("http://App.example:3000", "/works"),
+    ];
+    let saved: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, pages.clone())).await).await;
+    let ModConfig::UiPick(config) = &saved.config;
+    // オリジンは、ブラウザの `Origin` と同じ形で保存する。
+    assert_eq!(
+        config.pages[1],
+        url_page("http://app.example:3000", "/works")
+    );
+
+    let notes = "/v2/projects/p/ui-notes";
+    let json_body = serde_json::to_vec(&note_request("o1")).unwrap();
+    let post = |origin, content_type| pick_post(notes, origin, content_type, json_body.clone());
+    for origin in ["http://evil.example", "null"] {
+        error(
+            h.raw(post(Some(origin), "application/json")).await,
+            ApiErrorKind::Forbidden,
+        )
+        .await;
+        let upload = pick_post(
+            "/v2/projects/p/ui-pick-images?idempotency_key=i",
+            Some(origin),
+            "image/png",
+            small_png(0),
+        );
+        error(h.raw(upload).await, ApiErrorKind::Forbidden).await;
+        let again = pick_post(
+            "/v2/ui-notes/un-none/resend",
+            Some(origin),
+            "application/json",
+            serde_json::to_vec(&resend("r")).unwrap(),
+        );
+        error(h.raw(again).await, ApiErrorKind::Forbidden).await;
+    }
+
+    for request in [
+        post(None, "text/plain"),
+        post(Some("http://app.example:3000"), "text/plain;charset=UTF-8"),
+        pick_post(
+            "/v2/ui-notes/un-none/resend",
+            None,
+            "text/plain",
+            Vec::new(),
+        ),
+        image_upload("t", "text/plain", small_png(0)),
+        image_upload("g", "image/gif", small_png(0)),
+    ] {
+        let response = h.raw(request).await;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let body: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(body.kind, ApiErrorKind::Invalid);
+    }
+    assert_eq!(h.delivered(), []);
+
+    // mod の画面の指定にあるオリジンと、同じオリジンは受ける。
+    for (key_text, origin, page) in [
+        ("o1", "http://app.example:3000", OTHER_PAGE),
+        ("o2", "http://127.0.0.1:18765", DECK_PAGE),
+    ] {
+        let mut note = note_request(key_text);
+        note.pick.page.url = page.into();
+        let body = serde_json::to_vec(&note).unwrap();
+        let request = pick_post(notes, Some(origin), "application/json; charset=utf-8", body);
+        let _: UiNote = read(h.raw(request).await).await;
+    }
+    assert_eq!(h.delivered().len(), 2);
+
+    // 設定の変更は、同じオリジンからだけ受ける。
+    let request = pick_post(
+        "/v2/projects/p/mods",
+        Some("http://app.example:3000"),
+        "application/json",
+        serde_json::to_vec(&pick_mod(false, pages.clone())).unwrap(),
+    );
+    error(h.raw(request).await, ApiErrorKind::Forbidden).await;
+
+    // 無効にした mod のオリジンは受けない。
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(false, pages)).await).await;
+    error(
+        h.raw(post(Some("http://app.example:3000"), "application/json"))
+            .await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+}
+
+/// 別のオリジンから書けるのは、ルートの企画の mod にあるオリジンが、自分の画面の指示を出すときだけ。
+#[tokio::test]
+async fn ui_pick_writes_from_another_origin_stay_within_the_project() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let q_origin = "http://q.example";
+    let p_pages = vec![PageMatch::DeckWeb, url_page(app, "/works")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, p_pages)).await).await;
+    let q_pages = pick_mod(true, vec![url_page(q_origin, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("q", &q_pages).await).await;
+
+    let create = |k: &str, origin: &str, page: &str| {
+        let mut note = note_request(k);
+        note.pick.page.url = page.into();
+        let body = serde_json::to_vec(&note).unwrap();
+        pick_post(
+            "/v2/projects/p/ui-notes",
+            Some(origin),
+            "application/json",
+            body,
+        )
+    };
+    let upload = |origin| {
+        let path = "/v2/projects/p/ui-pick-images?idempotency_key=i";
+        pick_post(path, Some(origin), "image/png", small_png(0))
+    };
+    let resend_from = |note: &UiNote, k: &str, origin| {
+        let path = format!("/v2/ui-notes/{}/resend", note.id.0);
+        let body = serde_json::to_vec(&resend(k)).unwrap();
+        pick_post(&path, Some(origin), "application/json", body)
+    };
+
+    // 別の企画の mod にあるオリジンは、画面の URL を偽っても受けない。
+    for request in [
+        create("a", q_origin, OTHER_PAGE),
+        create("b", q_origin, "http://q.example/web/p"),
+        upload(q_origin),
+        // 画面の URL が、送ってきたページのオリジンと違う。
+        create("c", app, DECK_PAGE),
+    ] {
+        error(h.raw(request).await, ApiErrorKind::Forbidden).await;
+    }
+    assert_eq!(h.ui_notes().await, []);
+
+    let _: PickImageRef = read(h.raw(upload(app)).await).await;
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let own: UiNote = read(h.raw(create("d", app, OTHER_PAGE)).await).await;
+    let deck: UiNote = read(h.post("/v2/projects/p/ui-notes", &note_request("e")).await).await;
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+    assert_eq!(h.delivered(), []);
+
+    // 送り直しも、指示メモの企画の mod にあって、指示を出した画面と同じオリジンだけ。
+    for request in [
+        resend_from(&own, "r1", q_origin),
+        resend_from(&deck, "r2", app),
+    ] {
+        error(h.raw(request).await, ApiErrorKind::Forbidden).await;
+    }
+    let sent: UiNote = read(h.raw(resend_from(&own, "r3", app)).await).await;
+    assert!(
+        matches!(sent.delivery, NoteDelivery::Sent(_)),
+        "{:?}",
+        sent.delivery
+    );
+    assert_eq!(h.delivered().len(), 1);
+}
+
+#[tokio::test]
+async fn ui_pick_images_are_checked_and_reach_the_agent() {
+    let h = pick_harness().await;
+    let png = small_png(7);
+    let image: PickImageRef = read(h.raw(image_upload("i1", "image/png", png.clone())).await).await;
+    assert_eq!(image.media.content_type, "image/png");
+    assert_eq!((image.media.width, image.media.height), (16, 16));
+    assert_eq!(image.media.size_bytes as usize, png.len());
+    let again: PickImageRef = read(h.raw(image_upload("i1", "image/png", png.clone())).await).await;
+    assert_eq!(again, image);
+    // 同じ鍵で別の画像は送れない。
+    error(
+        h.raw(image_upload("i1", "image/png", small_png(8))).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    for (content_type, body) in [
+        ("image/png", b"not an image".to_vec()),
+        ("image/jpeg", png.clone()),
+        ("image/png", vec![0; MAX_IMAGE_BYTES as usize + 1]),
+    ] {
+        error(
+            h.raw(image_upload("bad", content_type, body)).await,
+            ApiErrorKind::Invalid,
+        )
+        .await;
+    }
+
+    let response = h.get(&format!("/v2/ui-pick-images/{}", image.id.0)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    assert_eq!(bytes(response).await, png);
+    error(
+        h.get("/v2/ui-pick-images/pi-none").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+
+    let mut request = note_request("n1");
+    let mut claimed = image.clone();
+    // 種類と大きさは、要求の値ではなく保存した画像から入れる。
+    claimed.media.width = 9_999;
+    claimed.media.content_type = "text/html".into();
+    request.pick.image = Some(claimed);
+    let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &request).await).await;
+    assert_eq!(note.pick.image, Some(image));
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1);
+    assert!(
+        delivered[0]
+            .0
+            .ends_with(&format!("（指示メモ {}。画像 1 枚つき）", note.id.0))
+    );
+    assert_eq!(
+        delivered[0].1,
+        [ImageInput {
+            media_type: "image/png".into(),
+            bytes: png,
+        }]
+    );
+}
+
+#[tokio::test]
+async fn ui_pick_context_follows_the_enabled_mods() {
+    let h = two_project_harness().await;
+    let none = PickContext {
+        project: None,
+        project_name: None,
+        destinations: vec![],
+    };
+    let owner = |id: &str, name: &str| PickContext {
+        project: Some(ProjectId(id.into())),
+        project_name: Some(name.into()),
+        destinations: vec![DestinationOption {
+            channel: ChannelRef::Project(ProjectId(id.into())),
+            label: format!("{name} の bot"),
+            unavailable: None,
+        }],
+    };
+    assert_eq!(h.pick_context(DECK_PAGE).await, owner("p", "P"));
+    assert_eq!(h.pick_context(OTHER_PAGE).await, none);
+    assert_eq!(h.pick_context("file:///web/p").await, none);
+
+    // 同じ画面の指定は、2つの企画で有効にできない。
+    let deck = pick_mod(true, vec![PageMatch::DeckWeb]);
+    error(h.set_pick_mod("q", &deck).await, ApiErrorKind::Conflict).await;
+    let off = pick_mod(false, vec![PageMatch::DeckWeb]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &off).await).await;
+    assert_eq!(h.pick_context(DECK_PAGE).await, none);
+    let _: ProjectMod = read(h.set_pick_mod("q", &deck).await).await;
+    assert_eq!(h.pick_context(DECK_PAGE).await, owner("q", "Q"));
+
+    // オリジンが一致する `Url` は、パスの先頭の長さによらず `DeckWeb` より先になる。
+    for prefix in ["/", "/web", "/web/", "/web/p"] {
+        let url = pick_mod(true, vec![url_page("http://127.0.0.1:18765", prefix)]);
+        let _: ProjectMod = read(h.set_pick_mod("p", &url).await).await;
+        assert_eq!(h.pick_context(DECK_PAGE).await, owner("p", "P"), "{prefix}");
+        // `Url` はオリジンが違えば当てはまらず、`DeckWeb` はどのオリジンでも当てはまる。
+        let elsewhere = "http://localhost:8080/web/p";
+        assert_eq!(h.pick_context(elsewhere).await, owner("q", "Q"));
+    }
+    // パスの先頭は区切りの単位で比べるので、`/we` は `/web/p` に当てはまらない。
+    let url = pick_mod(true, vec![url_page("http://127.0.0.1:18765", "/we")]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &url).await).await;
+    assert_eq!(h.pick_context(DECK_PAGE).await, owner("q", "Q"));
+
+    let listed: ProjectModList = read(h.get("/v2/projects/p/mods").await).await;
+    assert_eq!(listed.mods.len(), 1);
+    error(
+        h.get("/v2/projects/none/mods").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    error(h.set_pick_mod("none", &deck).await, ApiErrorKind::NotFound).await;
+    error(
+        h.set_pick_mod(
+            "p",
+            &pick_mod(true, vec![url_page("http://a.example", "x")]),
+        )
+        .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    error(
+        h.set_pick_mod("p", &pick_mod(true, vec![url_page("a.example", "/")]))
+            .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn failed_ui_notes_stay_and_can_be_resent() {
+    let h = pick_harness().await;
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &note_request("n1")).await).await;
+    let NoteDelivery::Failed(failed) = &note.delivery else {
+        panic!("{:?}", note.delivery);
+    };
+    assert!(failed.error.contains("台本の失敗"), "{}", failed.error);
+    assert_eq!(h.ui_notes().await, std::slice::from_ref(&note));
+    assert_eq!(h.delivered(), []);
+
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+    let path = format!("/v2/ui-notes/{}/resend", note.id.0);
+    let sent: UiNote = read(h.post(&path, &resend("r1")).await).await;
+    assert!(
+        matches!(sent.delivery, NoteDelivery::Sent(_)),
+        "{:?}",
+        sent.delivery
+    );
+    assert_eq!(h.delivered().len(), 1);
+    // 同じ鍵の再送では、もう一度は届かない。
+    let again: UiNote = read(h.post(&path, &resend("r1")).await).await;
+    assert_eq!(again, sent);
+    assert_eq!(h.delivered().len(), 1);
+    assert_eq!(h.ui_notes().await, [sent]);
+}
+
+fn make_issue(k: &str) -> CreateUiNoteIssueRequest {
+    CreateUiNoteIssueRequest {
+        idempotency_key: key(k),
+    }
+}
+
+#[tokio::test]
+async fn ui_note_becomes_one_issue_without_going_through_the_dot() {
+    let h = pick_harness().await;
+    // 届かなかった指示メモからも作れる。
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &note_request("n1")).await).await;
+    assert!(matches!(note.delivery, NoteDelivery::Failed(_)));
+    assert_eq!(note.issue, None);
+    let path = format!("/v2/ui-notes/{}/issue", note.id.0);
+
+    let made: UiNote = read(h.post(&path, &make_issue("i1")).await).await;
+    let issue = made.issue.clone().expect("Issue ができる");
+    assert_eq!(issue.number, IssueNumber(FIRST_NUMBER as u32));
+    assert_eq!(made.delivery, note.delivery);
+    {
+        let github = h.github.state();
+        assert_eq!(github.issues.len(), 1);
+        let body = &github.issues[0];
+        assert!(body.contains("### 指示\n余白を詰める"), "{body}");
+        assert!(
+            body.contains(&format!("<!-- project-deck-ui-note: {} -->", note.id.0)),
+            "{body}"
+        );
+        let title = github
+            .calls
+            .iter()
+            .flatten()
+            .find_map(|arg| arg.strip_prefix("title="))
+            .expect("題を付けて作る");
+        assert_eq!(title, "UI pick：余白を詰める");
+    }
+    // dot には何も送らない。
+    assert_eq!(h.delivered(), []);
+    assert_eq!(h.ui_notes().await, std::slice::from_ref(&made));
+
+    // 作ってあれば、別の鍵でももう1つは作らない。
+    let again: UiNote = read(h.post(&path, &make_issue("i2")).await).await;
+    assert_eq!(again, made);
+    assert_eq!(h.github.state().issues.len(), 1);
+
+    let missing = "/v2/ui-notes/un-none/issue";
+    error(
+        h.post(missing, &make_issue("i3")).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ui_note_issue_is_found_again_after_a_lost_response() {
+    let h = pick_harness().await;
+    let note: UiNote = read(h.post("/v2/projects/p/ui-notes", &note_request("n1")).await).await;
+    let path = format!("/v2/ui-notes/{}/issue", note.id.0);
+    {
+        let mut github = h.github.state();
+        github.fail_create = true;
+        github.created_anyway = true;
+    }
+    error(
+        h.post(&path, &make_issue("i1")).await,
+        ApiErrorKind::Upstream,
+    )
+    .await;
+    assert_eq!(h.ui_notes().await[0].issue, None);
+
+    h.github.state().fail_create = false;
+    // 同じ鍵で押し直しても、できていた Issue を引き取る。
+    let made: UiNote = read(h.post(&path, &make_issue("i1")).await).await;
+    assert_eq!(made.issue.unwrap().number, IssueNumber(FIRST_NUMBER as u32));
+    assert_eq!(h.github.state().issues.len(), 1);
+
+    // 書き込みの決まりは指示メモの作成と同じ。
+    let body = serde_json::to_vec(&make_issue("i4")).unwrap();
+    let plain = pick_post(&path, None, "text/plain", body.clone());
+    assert_eq!(
+        h.raw(plain).await.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
+    let other = pick_post(&path, Some("https://example.com"), "application/json", body);
+    error(h.raw(other).await, ApiErrorKind::Forbidden).await;
+}
+
+fn session_on_track(role: SessionRole, track: &TrackId, k: &str) -> StartSessionRequest {
+    StartSessionRequest {
+        target: BindingTarget::Track(track.clone()),
+        ..start_request(role, k)
+    }
+}
+
+fn to_track(k: &str, track: &TrackId) -> CreateUiNoteRequest {
+    CreateUiNoteRequest {
+        destination: ChannelRef::Track(track.clone()),
+        ..note_request(k)
+    }
+}
+
+#[tokio::test]
+async fn ui_note_goes_to_the_latest_work_session_of_the_track() {
+    let h = pick_harness().await;
+    let track: Track = read(h.post("/v2/tracks", &new_track("余白", vec![], "t1")).await).await;
+    let idle: Track = read(h.post("/v2/tracks", &new_track("別", vec![], "t2")).await).await;
+    // 会話用のセッションは、Track に紐づいていても送り先にしない。
+    let chat = session_on_track(SessionRole::Chat, &track.id, "c");
+    read::<SessionResponse>(h.post("/v2/sessions", &chat).await).await;
+
+    let unavailable = Some("この Track で動いている作業セッションがない".to_owned());
+    let context = h.pick_context(DECK_PAGE).await;
+    // 先頭は企画の dot。どの Track にも作業セッションがない。
+    assert_eq!(
+        context.destinations[0].channel,
+        ChannelRef::Project(ProjectId("p".into()))
+    );
+    assert!(context.destinations.len() >= 3);
+    assert!(
+        context.destinations[1..]
+            .iter()
+            .all(|d| d.unavailable == unavailable)
+    );
+
+    // 作業セッションがなければ、新しく起動せずに送れなかったことを残す。
+    let starts = h.runtime.calls().len();
+    let note: UiNote = read(
+        h.post("/v2/projects/p/ui-notes", &to_track("n1", &track.id))
+            .await,
+    )
+    .await;
+    assert_eq!(note.destination, ChannelRef::Track(track.id.clone()));
+    let NoteDelivery::Failed(failed) = &note.delivery else {
+        panic!("{:?}", note.delivery);
+    };
+    assert_eq!(Some(&failed.error), unavailable.as_ref());
+    assert_eq!(h.runtime.calls().len(), starts);
+
+    // 作業セッションが2つあれば、最後の観測が新しいほうへ送る。
+    let first = h
+        .post(
+            "/v2/sessions",
+            &session_on_track(SessionRole::Work, &track.id, "w1"),
+        )
+        .await;
+    let first = read::<SessionResponse>(first).await.session.id;
+    h.clock.0.store(T0 + 10, Ordering::SeqCst);
+    let second = h
+        .post(
+            "/v2/sessions",
+            &session_on_track(SessionRole::Work, &track.id, "w2"),
+        )
+        .await;
+    let second = read::<SessionResponse>(second).await.session.id;
+
+    let context = h.pick_context(DECK_PAGE).await;
+    let option = |channel: &ChannelRef| {
+        context
+            .destinations
+            .iter()
+            .find(|d| &d.channel == channel)
+            .cloned()
+            .unwrap()
+    };
+    // 送れる Track を、送れない Track より先に並べる。
+    assert_eq!(
+        context.destinations[1].channel,
+        ChannelRef::Track(track.id.clone())
+    );
+    let ready = option(&ChannelRef::Track(track.id.clone()));
+    assert_eq!(ready.label, "Track「余白」の作業セッション");
+    assert_eq!(ready.unavailable, None);
+    assert_eq!(
+        option(&ChannelRef::Track(idle.id.clone())).unavailable,
+        unavailable
+    );
+
+    // 送り直しでは、そのときの作業セッションを選び直す。
+    let path = format!("/v2/ui-notes/{}/resend", note.id.0);
+    let sent: UiNote = read(h.post(&path, &resend("r1")).await).await;
+    let NoteSent { session, .. } = match &sent.delivery {
+        NoteDelivery::Sent(sent) => sent.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(session, second);
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1);
+    assert!(
+        delivered[0]
+            .0
+            .ends_with(&format!("（指示メモ {}）", note.id.0))
+    );
+    // dot は作らない。
+    error(
+        h.get("/v2/coordinators/project-p").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+
+    // 新しいほうを閉じると、残った作業セッションへ送る。
+    read::<SessionResponse>(
+        h.post(&format!("/v2/sessions/{}/close", second.0), &())
+            .await,
+    )
+    .await;
+    let note: UiNote = read(
+        h.post("/v2/projects/p/ui-notes", &to_track("n2", &track.id))
+            .await,
+    )
+    .await;
+    assert!(
+        matches!(&note.delivery, NoteDelivery::Sent(sent) if sent.session == first),
+        "{:?}",
+        note.delivery
+    );
+}
+
+#[tokio::test]
+async fn ui_note_to_a_track_must_be_an_open_track_of_the_owner() {
+    let h = two_project_harness().await;
+    let mut elsewhere = new_track("Q の Track", vec![], "tq");
+    elsewhere.project = ProjectId("q".into());
+    let elsewhere: Track = read(h.post("/v2/tracks", &elsewhere).await).await;
+    let mut archived: Track = read(
+        h.post("/v2/tracks", &new_track("しまった", vec![], "ta"))
+            .await,
+    )
+    .await;
+    archived.archived_at = Some(at(T0));
+    h.emit(vec![DeckEvent::TrackUpdated(archived.clone())]);
+
+    for (k, track) in [
+        ("n1", elsewhere.id.clone()),
+        ("n2", archived.id.clone()),
+        ("n3", TrackId("none".into())),
+    ] {
+        let response = h
+            .post("/v2/projects/p/ui-notes", &to_track(k, &track))
+            .await;
+        error(response, ApiErrorKind::Invalid).await;
+    }
+    assert_eq!(h.ui_notes().await, []);
+    // しまった Track と、ほかの企画の Track は候補に出さない。
+    let context = h.pick_context(DECK_PAGE).await;
+    for track in [&elsewhere.id, &archived.id] {
+        let channel = ChannelRef::Track(track.clone());
+        assert!(context.destinations.iter().all(|d| d.channel != channel));
+    }
+}
+
+/// 別のオリジンのページから送る要求（`Host` はこのサービス）。
+fn cross(method: &str, path: &str, origin: &str) -> axum::http::request::Builder {
+    Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:18765")
+        .header(header::ORIGIN, origin)
+}
+
+fn allowed_origin(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .map(|v| v.to_str().unwrap())
+}
+
+/// 別のオリジンの画面には、mod にあるオリジンにだけ、画面が使うルートの CORS を開ける。
+#[tokio::test]
+async fn ui_pick_opens_cors_only_to_the_mod_origins() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let q_origin = "http://q.example";
+    let evil = "http://evil.example";
+    let p_pages = vec![PageMatch::DeckWeb, url_page(app, "/works")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, p_pages)).await).await;
+    let q_pages = pick_mod(true, vec![url_page(q_origin, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("q", &q_pages).await).await;
+
+    // 事前の確認。手元のネットワークへの確認（Private Network Access）にも答える。
+    let preflight = |origin: &str| {
+        cross("OPTIONS", "/v2/projects/p/ui-notes", origin)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .header("access-control-request-private-network", "true")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let ok = h.raw(preflight(app)).await;
+    assert_eq!(ok.status(), StatusCode::NO_CONTENT);
+    assert_eq!(allowed_origin(&ok), Some(app));
+    let headers = ok.headers();
+    assert_eq!(headers[header::ACCESS_CONTROL_ALLOW_METHODS], "GET, POST");
+    assert_eq!(
+        headers[header::ACCESS_CONTROL_ALLOW_HEADERS],
+        "content-type"
+    );
+    assert_eq!(headers["access-control-allow-private-network"], "true");
+    assert_eq!(headers[header::VARY], "origin");
+    assert_eq!(allowed_origin(&h.raw(preflight(evil)).await), None);
+
+    // 画面の持ち主を聞く。名前も返す（別のオリジンの画面は企画の一覧を持たない）。
+    let context = |origin: &str| {
+        let path = format!("/v2/ui-pick/context?url={app}/works/1");
+        cross("GET", &path, origin).body(Body::empty()).unwrap()
+    };
+    let response = h.raw(context(app)).await;
+    assert_eq!(allowed_origin(&response), Some(app));
+    let read_context: PickContext = read(response).await;
+    assert_eq!(read_context.project, Some(ProjectId("p".into())));
+    assert_eq!(read_context.project_name.as_deref(), Some("P"));
+    assert_eq!(allowed_origin(&h.raw(context(evil)).await), None);
+
+    // 書き込みを断ったときも、ページが理由を読めるよう許しを付ける。
+    let mut note = note_request("a");
+    note.pick.page.url = format!("{app}/works/1");
+    let body = serde_json::to_vec(&note).unwrap();
+    let create = |origin: &str| {
+        cross("POST", "/v2/projects/p/ui-notes", origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+    let refused = h.raw(create(q_origin)).await;
+    assert_eq!(allowed_origin(&refused), Some(q_origin));
+    error(refused, ApiErrorKind::Forbidden).await;
+    let made = h.raw(create(app)).await;
+    assert_eq!(allowed_origin(&made), Some(app));
+    let note: UiNote = read(made).await;
+
+    // Issue を作るボタンも、指示を出した画面のオリジンから押せる。
+    let issue = |origin: &str| {
+        let path = format!("/v2/ui-notes/{}/issue", note.id.0);
+        cross("POST", &path, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&make_issue("i")).unwrap()))
+            .unwrap()
+    };
+    error(h.raw(issue(q_origin)).await, ApiErrorKind::Forbidden).await;
+    let with_issue: UiNote = read(h.raw(issue(app)).await).await;
+    assert!(with_issue.issue.is_some());
+
+    // UI pick の外のルートには開けない。
+    let state = h
+        .raw(cross("GET", "/v2/state", app).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(allowed_origin(&state), None);
+    let notes = cross("GET", "/v2/projects/p/ui-notes", app);
+    let notes = h.raw(notes.body(Body::empty()).unwrap()).await;
+    assert_eq!(allowed_origin(&notes), None);
+    let list = cross("OPTIONS", "/v2/projects/p/ui-notes", app)
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(allowed_origin(&h.raw(list).await), None);
+}
+
+/// 配り物は `/web/pick/` の下だけを、mod にあるオリジンに開ける。
+#[tokio::test]
+async fn ui_pick_bundle_is_shared_only_with_the_mod_origins() {
+    let h = pick_harness().await;
+    let app = "http://app.example:3000";
+    let pages = pick_mod(true, vec![PageMatch::DeckWeb, url_page(app, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("p", &pages).await).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("web/pick")).unwrap();
+    std::fs::write(dir.path().join("web/pick/loader.js"), "start()").unwrap();
+    std::fs::write(dir.path().join("web/index.html"), "deck").unwrap();
+    let web = router_with_web(h.service.clone(), Some(dir.path().into()));
+    let call = |path: &str, origin: &str| {
+        let request = cross("GET", path, origin).body(Body::empty()).unwrap();
+        let web = web.clone();
+        async move { web.oneshot(request).await.unwrap() }
+    };
+
+    let loader = call("/web/pick/loader.js", app).await;
+    assert_eq!(loader.status(), StatusCode::OK);
+    assert_eq!(allowed_origin(&loader), Some(app));
+    let evil = call("/web/pick/loader.js", "http://evil.example").await;
+    assert_eq!(allowed_origin(&evil), None);
+    assert_eq!(allowed_origin(&call("/web/index.html", app).await), None);
+}

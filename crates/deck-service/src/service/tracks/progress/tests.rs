@@ -1,0 +1,282 @@
+use super::*;
+
+fn at(secs: i64) -> Timestamp {
+    Timestamp::from_unix_secs(secs).unwrap()
+}
+
+fn repo() -> RepoRef {
+    RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    }
+}
+
+fn item(number: u32) -> GitHubItem {
+    GitHubItem::new(repo(), IssueNumber(number))
+}
+
+fn work_ref(issue: u32) -> WorkRef {
+    WorkRef {
+        project: ProjectId("p".into()),
+        repo: repo(),
+        issue: IssueNumber(issue),
+    }
+}
+
+fn work(issue: u32, pr: Option<(u32, PrState)>) -> WorkSummary {
+    WorkSummary {
+        work: work_ref(issue),
+        title: format!("#{issue}"),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![],
+        pr: pr.map(|(number, state)| PrRef {
+            number,
+            url: format!("https://github.com/o/r/pull/{number}"),
+            state,
+            head_sha: None,
+            ci: None,
+        }),
+        updated_at: None,
+    }
+}
+
+fn track(id: &str, column: Column, issue: u32) -> Track {
+    Track {
+        id: TrackId(id.into()),
+        project: ProjectId("p".into()),
+        title: id.into(),
+        column,
+        priority: None,
+        tags: vec![],
+        links: vec![TrackLink {
+            item: TrackItem::Issue(item(issue)),
+            origin: LinkOrigin::Auto,
+        }],
+        created_at: at(1),
+        updated_at: at(1),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+    }
+}
+
+fn session(id: &str, role: SessionRole) -> AgentSession {
+    AgentSession {
+        id: SessionId(id.into()),
+        provider: Provider::ClaudeCode,
+        role: Some(role),
+        ownership: Ownership::Owned(OwnedProcess { pid: 1 }),
+        state: SessionState::Working,
+        observed: None,
+        freshness: Freshness::Fresh,
+        host: HostId("host".into()),
+        cwd: None,
+        name: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        cli_version: None,
+        parent: None,
+        usage: None,
+        context_tokens: None,
+        last_message_preview: None,
+    }
+}
+
+fn entry(id: &str, pr: u32, state: MergeQueueState, message: Option<&str>) -> MergeQueueEntry {
+    MergeQueueEntry {
+        id: MergeQueueEntryId(id.into()),
+        project: ProjectId("p".into()),
+        pr: item(pr),
+        title: "t".into(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: "abc".into(),
+        state,
+        position: 0,
+        enqueued_at: at(1),
+        updated_at: at(1),
+        requested_by: None,
+        updating_from: None,
+        merge_sha: None,
+        message: message.map(str::to_string),
+    }
+}
+
+fn state(tracks: Vec<Track>, works: Vec<WorkSummary>) -> StoredState {
+    StoredState {
+        tracks,
+        works,
+        ..StoredState::default()
+    }
+}
+
+/// 最初の回を覚えさせてから、`next` の記録で新しく出た節目。
+fn fresh(memory: &mut ProgressMemory, next: &StoredState) -> Vec<Milestone> {
+    memory.take_new(milestones(next))
+}
+
+fn texts(found: &[Milestone]) -> Vec<String> {
+    found.iter().filter_map(|m| m.text.clone()).collect()
+}
+
+#[test]
+fn the_first_run_only_remembers() {
+    let mut memory = ProgressMemory::default();
+    let now = state(
+        vec![track("t", Column::Todo, 1)],
+        vec![work(1, Some((10, PrState::Open)))],
+    );
+    assert!(fresh(&mut memory, &now).is_empty());
+    // 同じ記録では、次の回も何も出ない。
+    assert!(fresh(&mut memory, &now).is_empty());
+}
+
+#[test]
+fn a_work_session_starts_the_track() {
+    let mut memory = ProgressMemory::default();
+    let before = state(vec![track("t", Column::Todo, 1)], vec![work(1, None)]);
+    fresh(&mut memory, &before);
+    let mut now = before.clone();
+    now.sessions = vec![
+        session("s", SessionRole::Work),
+        session("c", SessionRole::Coordinator),
+    ];
+    now.bindings = vec![
+        WorkBinding {
+            target: BindingTarget::Work(work_ref(1)),
+            session: SessionId("s".into()),
+        },
+        // 作業でないセッションの紐づけは節目にしない。
+        WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("c".into()),
+        },
+    ];
+    let found = fresh(&mut memory, &now);
+    assert_eq!(texts(&found), ["作業のセッションを始めた"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&now.tracks[0], &refs), Some(Column::InProgress));
+}
+
+#[test]
+fn a_draft_pr_moves_to_in_progress_and_ready_moves_to_preview() {
+    let mut memory = ProgressMemory::default();
+    let before = state(vec![track("t", Column::Todo, 1)], vec![work(1, None)]);
+    fresh(&mut memory, &before);
+
+    let draft = state(
+        vec![track("t", Column::Todo, 1)],
+        vec![work(1, Some((10, PrState::Draft)))],
+    );
+    let found = fresh(&mut memory, &draft);
+    assert_eq!(texts(&found), ["PR #10 を Draft で作った"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&draft.tracks[0], &refs), Some(Column::InProgress));
+
+    let ready = state(
+        vec![track("t", Column::InProgress, 1)],
+        vec![work(1, Some((10, PrState::Open)))],
+    );
+    let found = fresh(&mut memory, &ready);
+    assert_eq!(texts(&found), ["PR #10 を Ready にした"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&ready.tracks[0], &refs), Some(Column::Preview));
+
+    // 利用者が手で作業中に戻したら、次の節目まで戻さない。
+    let back = state(
+        vec![track("t", Column::InProgress, 1)],
+        vec![work(1, Some((10, PrState::Open)))],
+    );
+    assert!(fresh(&mut memory, &back).is_empty());
+}
+
+#[test]
+fn a_pr_made_ready_at_once_is_one_line() {
+    let mut memory = ProgressMemory::default();
+    let before = state(vec![track("t", Column::Todo, 1)], vec![work(1, None)]);
+    fresh(&mut memory, &before);
+    let now = state(
+        vec![track("t", Column::Todo, 1)],
+        vec![work(1, Some((10, PrState::Open)))],
+    );
+    let found = fresh(&mut memory, &now);
+    assert_eq!(texts(&found), ["PR #10 を作った"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&now.tracks[0], &refs), Some(Column::Preview));
+}
+
+#[test]
+fn idea_and_later_columns_do_not_move() {
+    let found = [Milestone {
+        key: "k".into(),
+        track: TrackId("t".into()),
+        text: None,
+        advance: Some(Column::Preview),
+        merged_into: None,
+    }];
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&track("t", Column::Idea, 1), &refs), None);
+    assert_eq!(advanced(&track("t", Column::Preview, 1), &refs), None);
+    assert_eq!(advanced(&track("t", Column::Done, 1), &refs), None);
+    let mut archived = track("t", Column::Todo, 1);
+    archived.archived_at = Some(at(2));
+    assert_eq!(advanced(&archived, &refs), None);
+}
+
+#[test]
+fn the_merge_queue_and_the_end_of_a_pr_are_written() {
+    let mut memory = ProgressMemory::default();
+    let before = state(
+        vec![track("t", Column::Preview, 1)],
+        vec![work(1, Some((10, PrState::Open)))],
+    );
+    fresh(&mut memory, &before);
+
+    let mut queued = before.clone();
+    queued.merge_queue = vec![entry("q1", 10, MergeQueueState::Waiting, None)];
+    assert_eq!(
+        texts(&fresh(&mut memory, &queued)),
+        ["PR #10 がマージキューに入った"]
+    );
+
+    let mut failed = before.clone();
+    failed.merge_queue = vec![entry(
+        "q1",
+        10,
+        MergeQueueState::Failed,
+        Some("CI が落ちた"),
+    )];
+    assert_eq!(
+        texts(&fresh(&mut memory, &failed)),
+        ["PR #10 がマージキューから外れた：CI が落ちた"]
+    );
+
+    let merged = state(
+        vec![track("t", Column::Preview, 1)],
+        vec![work(1, Some((10, PrState::Merged)))],
+    );
+    let found = fresh(&mut memory, &merged);
+    assert_eq!(texts(&found), ["PR #10 が merge された"]);
+    let refs: Vec<&Milestone> = found.iter().collect();
+    assert_eq!(advanced(&merged.tracks[0], &refs), None);
+}
+
+#[test]
+fn works_of_other_tracks_are_not_mixed_in() {
+    let mut memory = ProgressMemory::default();
+    let before = state(
+        vec![track("t", Column::Todo, 1), track("u", Column::Todo, 2)],
+        vec![work(1, None), work(2, None)],
+    );
+    fresh(&mut memory, &before);
+    let now = state(
+        vec![track("t", Column::Todo, 1), track("u", Column::Todo, 2)],
+        vec![work(1, None), work(2, Some((20, PrState::Draft)))],
+    );
+    let found = fresh(&mut memory, &now);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].track, TrackId("u".into()));
+}

@@ -1,0 +1,584 @@
+use crate::common::*;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_fetched_issue_gets_a_track_in_the_snapshot_and_events() {
+    let h = harness();
+    let state = h.state().await;
+    assert_eq!(state.tracks.len(), 2);
+    for issue in [1, 2] {
+        let card = card_of(&state, issue);
+        assert_eq!(card.track.title, "W");
+        assert_eq!(card.track.column, Column::Todo);
+        let auto = TrackLink {
+            item: TrackItem::Issue(item(issue)),
+            origin: LinkOrigin::Auto,
+        };
+        assert_eq!(card.track.links, [auto]);
+    }
+
+    let mut body = h.get("/v2/events?since=0").await.into_body();
+    let mut tracks = 0;
+    loop {
+        let envelope = envelope(&chunk(&mut body).await);
+        tracks += u32::from(matches!(envelope.event, DeckEvent::TrackUpdated(_)));
+        if envelope.rev == state.rev {
+            break;
+        }
+    }
+    assert_eq!(tracks, 2);
+
+    h.service.poll_works().unwrap();
+    assert_eq!(
+        h.state().await.rev,
+        state.rev,
+        "同じ取得では Track を変えない"
+    );
+}
+
+#[tokio::test]
+async fn tracks_are_created_and_updated_through_the_api() {
+    let h = harness();
+    let doc = TrackItem::Doc(DocItem {
+        path: "a.md".into(),
+    });
+    let request = new_track(" 調査 ", vec![doc.clone(), doc.clone()], "c");
+    let created: Track = read(h.post("/v2/tracks", &request).await).await;
+    assert_eq!(created.title, "調査");
+    assert_eq!(created.links, [manual(doc)]);
+
+    // 同じ鍵の再送は同じ応答を返し、別の内容に使い回すと断る。
+    let rev = h.state().await.rev;
+    let again: Track = read(h.post("/v2/tracks", &request).await).await;
+    assert_eq!(again, created);
+    assert_eq!(h.state().await.rev, rev);
+    let other = new_track("別", vec![], "c");
+    error(h.post("/v2/tracks", &other).await, ApiErrorKind::Conflict).await;
+
+    let path = format!("/v2/tracks/{}", created.id);
+    let update = UpdateTrackRequest {
+        title: Some("調査2".into()),
+        column: Some(Column::Preview),
+        priority: Some(Priority::P1),
+        tags: Some(vec![Tag("t".into())]),
+        ..track_change("u1")
+    };
+    let updated: Track = read(h.post(&path, &update).await).await;
+    assert_eq!(updated.title, "調査2");
+    assert_eq!(updated.column, Column::Preview);
+    assert_eq!(updated.priority, Some(Priority::P1));
+    assert_eq!(updated.tags, [Tag("t".into())]);
+
+    let rev = h.state().await.rev;
+    let same = UpdateTrackRequest {
+        column: Some(Column::Preview),
+        ..track_change("u2")
+    };
+    read::<Track>(h.post(&path, &same).await).await;
+    assert_eq!(
+        h.state().await.rev,
+        rev,
+        "変わらない更新では版番号を進めない"
+    );
+
+    let clear = UpdateTrackRequest {
+        clear_priority: true,
+        ..track_change("u3")
+    };
+    let cleared: Track = read(h.post(&path, &clear).await).await;
+    assert_eq!(cleared.priority, None);
+    assert_eq!(cleared.title, "調査2");
+
+    let both = UpdateTrackRequest {
+        priority: Some(Priority::P2),
+        clear_priority: true,
+        ..track_change("u4")
+    };
+    error(h.post(&path, &both).await, ApiErrorKind::Invalid).await;
+    let blank = new_track("  ", vec![], "e1");
+    error(h.post("/v2/tracks", &blank).await, ApiErrorKind::Invalid).await;
+    let nowhere = CreateTrackRequest {
+        project: ProjectId("none".into()),
+        ..new_track("t", vec![], "e2")
+    };
+    error(h.post("/v2/tracks", &nowhere).await, ApiErrorKind::NotFound).await;
+    error(
+        h.post("/v2/tracks/none", &track_change("e3")).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn links_are_added_and_removed_and_overlaps_are_conflicts() {
+    let h = harness();
+    let created: Track = read(h.post("/v2/tracks", &new_track("t", vec![], "c")).await).await;
+    let links = format!("/v2/tracks/{}/links", created.id);
+    let remove = format!("/v2/tracks/{}/links/remove", created.id);
+
+    // ほかの Track が持つ Issue は、作るときも足すときも断る。
+    let taken = TrackItem::Issue(item(1));
+    let overlapping = new_track("重なる", vec![taken.clone()], "o1");
+    error(
+        h.post("/v2/tracks", &overlapping).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    error(
+        h.post(&links, &link_request(taken.clone(), "o2")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert_eq!(h.state().await.tracks.len(), 3);
+
+    let pr = TrackItem::Pr(item(9));
+    let added: Track = read(h.post(&links, &link_request(pr.clone(), "a1")).await).await;
+    assert_eq!(added.links, [manual(pr.clone())]);
+    let rev = h.state().await.rev;
+    read::<Track>(h.post(&links, &link_request(pr.clone(), "a2")).await).await;
+    assert_eq!(
+        h.state().await.rev,
+        rev,
+        "もうある link では版番号を進めない"
+    );
+
+    let removed: Track = read(h.post(&remove, &link_request(pr.clone(), "r1")).await).await;
+    assert!(removed.links.is_empty());
+    error(
+        h.post(&remove, &link_request(pr, "r2")).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+
+    // 自動の link を指定して足すと、手で付けたものに変わる。次の取得でも残る。
+    let first = card_of(&h.state().await, 1).track;
+    let path = format!("/v2/tracks/{}/links", first.id);
+    let kept: Track = read(h.post(&path, &link_request(taken.clone(), "a3")).await).await;
+    assert_eq!(kept.links, [manual(taken.clone())]);
+    h.service.poll_works().unwrap();
+    assert_eq!(
+        card_of(&h.state().await, 1).track.links,
+        [manual(taken.clone())]
+    );
+
+    // 外した Issue は、次の取得で新しい Track に入る。
+    let path = format!("/v2/tracks/{}/links/remove", first.id);
+    read::<Track>(h.post(&path, &link_request(taken, "r3")).await).await;
+    h.service.poll_works().unwrap();
+    assert_ne!(card_of(&h.state().await, 1).track.id, first.id);
+}
+
+#[tokio::test]
+async fn column_changes_are_queued_for_github() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+    h.service.poll_works().unwrap();
+    let first = card_of(&h.state().await, 1).track;
+    let path = format!("/v2/tracks/{}", first.id);
+    let move_column = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("u1")
+    };
+    read::<Track>(h.post(&path, &move_column).await).await;
+    let rename = UpdateTrackRequest {
+        title: Some("改名".into()),
+        ..track_change("u2")
+    };
+    read::<Track>(h.post(&path, &rename).await).await;
+    let links = format!("{path}/links");
+    let pr = link_request(TrackItem::Pr(item(9)), "a1");
+    read::<Track>(h.post(&links, &pr).await).await;
+    let create = new_track("t", vec![TrackItem::Issue(item(50))], "c");
+    read::<Track>(h.post("/v2/tracks", &create).await).await;
+    drop(h);
+
+    // 取得で作った Trackは、列が GitHub から来たので積まない。
+    let store = SqliteStore::open(location).unwrap();
+    let mut queued: Vec<(GitHubItem, Column)> = store
+        .outbox()
+        .unwrap()
+        .into_iter()
+        .map(|entry| (entry.item, entry.column))
+        .collect();
+    queued.sort_by_key(|(item, _)| item.clone());
+    assert_eq!(
+        queued,
+        [
+            (item(1), Column::InProgress),
+            (item(9), Column::InProgress),
+            (item(50), Column::Idea),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cards_are_computed_from_sessions_attention_and_works() {
+    // 前の取得で保存した、PR のある作業。
+    let mut store = MemoryStore::default();
+    let mut reviewed = work_summary(3, Column::Preview);
+    reviewed.pr = Some(pr(PrState::Open));
+    store
+        .commit(at(T0), vec![DeckEvent::WorkUpdated(reviewed)])
+        .unwrap();
+    let h = harness_with(store);
+    h.service.poll_works().unwrap();
+
+    let state = h.state().await;
+    let with_pr = card_of(&state, 3);
+    assert_eq!(with_pr.track.links.len(), 2, "Issue と PR の自動の link");
+    assert_eq!(with_pr.pr, Some(pr(PrState::Open)));
+    let idle = card_of(&state, 1);
+    assert_eq!(idle.activity, None);
+    assert_eq!(idle.freshness, Freshness::Unobserved);
+    assert_eq!(idle.observed_at, None);
+    assert_eq!(idle.open_attention, 0);
+
+    h.observe_external(vec![session("ext", SessionState::Working)]);
+    let binding = BindingRequest {
+        binding: WorkBinding {
+            target: BindingTarget::Work(work_ref(2)),
+            session: SessionId("ext".into()),
+        },
+        idempotency_key: key("b"),
+    };
+    read::<WorkBinding>(h.post("/v2/bindings", &binding).await).await;
+    let mut ask = attention("q", AttentionKind::Question);
+    ask.work = Some(work_ref(2));
+    h.emit(vec![DeckEvent::AttentionOpened(ask)]);
+    // #1 は優先度が高くても、判断待ちのある #2 より後に並ぶ。
+    let urgent = UpdateTrackRequest {
+        priority: Some(Priority::P1),
+        ..track_change("u")
+    };
+    let path = format!("/v2/tracks/{}", idle.track.id);
+    read::<Track>(h.post(&path, &urgent).await).await;
+
+    let state = h.state().await;
+    let busy = card_of(&state, 2);
+    assert_eq!(busy.activity, Some(SessionState::Working));
+    assert_eq!(busy.freshness, Freshness::Fresh);
+    assert_eq!(busy.observed_at, Some(at(T0)));
+    assert_eq!(busy.open_attention, 1);
+    assert!(busy.sort_key < card_of(&state, 1).sort_key);
+    assert!(card_of(&state, 1).sort_key < card_of(&state, 3).sort_key);
+
+    h.clock.0.store(T0 + 300, Ordering::SeqCst);
+    assert_eq!(card_of(&h.state().await, 2).freshness, Freshness::Stale);
+}
+
+#[tokio::test]
+async fn an_in_progress_track_without_a_live_session_is_flagged() {
+    let h = harness();
+    h.service.poll_works().unwrap();
+    let first = card_of(&h.state().await, 1).track;
+    let move_column = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("u1")
+    };
+    read::<Track>(
+        h.post(&format!("/v2/tracks/{}", first.id), &move_column)
+            .await,
+    )
+    .await;
+    let mut work = work_summary(1, Column::InProgress);
+    work.updated_at = Some(at(T0));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    let agent = card_of(&h.state().await, 1).display.agent;
+    assert_eq!(agent.label, "作業中だが、動いているセッションがない");
+    assert_eq!(agent.tone, CardTone::Failed);
+
+    // 作業が済んだ（つないだ PR が merge された）なら、警告しない。
+    let link = link_request(TrackItem::Pr(item(7)), "l1");
+    read::<Track>(
+        h.post(&format!("/v2/tracks/{}/links", first.id), &link)
+            .await,
+    )
+    .await;
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    assert_eq!(
+        card_of(&h.state().await, 1).display.agent.label,
+        "Agent 未着手"
+    );
+
+    // 作業中でない列は警告しない。
+    let todo = card_of(&h.state().await, 2).display.agent;
+    assert_eq!(todo.label, "Agent 未着手");
+}
+
+fn set_after(
+    after: Vec<TrackId>,
+    auto_start: bool,
+    prompt: Option<&str>,
+    k: &str,
+) -> SetTrackAfterRequest {
+    SetTrackAfterRequest {
+        after,
+        auto_start,
+        prompt: prompt.map(str::to_owned),
+        idempotency_key: key(k),
+    }
+}
+
+#[tokio::test]
+async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    let path = |id: &TrackId| format!("/v2/tracks/{id}/after");
+
+    // 自分自身、見つからない Track、前のない自動の開始は断る。
+    let own = set_after(vec![second.clone()], false, None, "a0");
+    error(h.post(&path(&second), &own).await, ApiErrorKind::Invalid).await;
+    let missing = set_after(vec![TrackId("tr-none".into())], false, None, "a1");
+    error(
+        h.post(&path(&second), &missing).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    let alone = set_after(vec![], true, None, "a2");
+    error(h.post(&path(&second), &alone).await, ApiErrorKind::Invalid).await;
+
+    let request = set_after(vec![first.clone()], true, Some(" テストの指示 "), "a3");
+    let saved: Track = read(h.post(&path(&second), &request).await).await;
+    assert_eq!(saved.after, std::slice::from_ref(&first));
+    let auto = saved.auto_start.clone().unwrap();
+    assert_eq!(auto.prompt.as_deref(), Some("テストの指示"));
+    assert_eq!(auto.started, None);
+
+    // 輪になる指定は断る。
+    let back = set_after(vec![second.clone()], false, None, "a4");
+    error(h.post(&path(&first), &back).await, ApiErrorKind::Invalid).await;
+
+    // 前の Track の PR が merge されるまでは始めず、カードは待ちを出す。
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+    let state = h.state().await;
+    let order = card_of(&state, 2).display.order.unwrap();
+    assert_eq!(order.after.len(), 1);
+    assert!(!order.after[0].done);
+    assert_eq!(order.badge.unwrap().tone, CardTone::Idle);
+    let next = card_of(&state, 1).display.order.unwrap();
+    assert_eq!(next.next[0].track, second);
+
+    // 前の Track に PR をつなぎ、開いているあいだも始めない。
+    let links = format!("/v2/tracks/{first}/links");
+    let link = link_request(TrackItem::Pr(item(7)), "l1");
+    let _: Track = read(h.post(&links, &link).await).await;
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Open));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let state = h.state().await;
+    assert!(card_of(&state, 2).display.order.unwrap().after[0].done);
+    h.service.start_ready_tracks().unwrap();
+    let started: Vec<_> = h.runtime.calls().split_off(calls);
+    let [RuntimeCall::Start(spec)] = started.as_slice() else {
+        panic!("1回だけ始める: {started:?}");
+    };
+    let prompt = spec.prompt.clone().unwrap();
+    assert!(prompt.contains("merge"), "{prompt}");
+    assert!(
+        prompt.contains("テストの指示\n\n［Deck での進め方］"),
+        "{prompt}"
+    );
+
+    let state = h.state().await;
+    let track = card_of(&state, 2).track;
+    let result = track.auto_start.unwrap().started.unwrap();
+    assert!(result.session.is_some());
+    assert_eq!(result.error, None);
+
+    // 始めた Track は、次の回にもう一度は始めない。
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn a_session_started_in_order_belongs_to_the_project_dot() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    let _app = lane_dot(&h).await;
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    let request = set_after(vec![first.clone()], true, None, "o1");
+    let _: Track = read(
+        h.post(&format!("/v2/tracks/{second}/after"), &request)
+            .await,
+    )
+    .await;
+    let link = link_request(TrackItem::Pr(item(7)), "o2");
+    let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    h.service.start_ready_tracks().unwrap();
+
+    // 順番待ちから Deck が始めた作業のセッションも、止まったときに企画の dot へ知らせられるよう覚える。
+    let session = card_of(&h.state().await, 2)
+        .track
+        .auto_start
+        .unwrap()
+        .started
+        .unwrap()
+        .session
+        .expect("始めたセッション");
+    let saved = std::fs::read_to_string(h.home.path().join("coordinators/workers.json")).unwrap();
+    assert!(
+        saved.contains(&session.0) && saved.contains("project-p"),
+        "{saved}"
+    );
+}
+
+/// 区画のロックの確かめに使う、企画の dot。作業を始める書き込みは確かめなしで通す。
+async fn lane_dot(h: &Harness) -> Router {
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    set_mode(
+        h,
+        DotWriteKind::StartSession,
+        ApprovalMode::Auto,
+        "auto-start",
+    )
+    .await;
+    mcp_router(h.service.clone())
+}
+
+async fn dot_start(app: &Router, track: &TrackId, lanes: &[&str]) -> serde_json::Value {
+    let args = serde_json::json!({ "track": track.0, "prompt": "実装して", "lanes": lanes });
+    let (is_error, text) = tool(app, "project-p", "start_track_session", args).await;
+    assert!(!is_error, "{text}");
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn a_track_waits_for_its_lane_and_starts_once_the_holder_closes_its_pr() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    let app = lane_dot(&h).await;
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+
+    // 区画の名前はそろえ、使えない名前は断る。
+    let bad = serde_json::json!({ "track": first.0, "prompt": "x", "lanes": ["a b"] });
+    let (is_error, _) = tool(&app, "project-p", "start_track_session", bad).await;
+    assert!(is_error);
+
+    // 1つ目は始まり、区画 api を持つ。
+    let started = dot_start(&app, &first, &[" API ", "tracks"]).await;
+    assert!(started["session"].is_string(), "{started}");
+    let state = h.state().await;
+    let holder = card_of(&state, 1);
+    assert_eq!(holder.track.lanes, ["api", "tracks"]);
+    let lock = holder.lane_lock.unwrap();
+    assert_eq!(lock.held, ["api", "tracks"]);
+    assert!(lock.waiting.is_empty());
+
+    // 2つ目は同じ区画を使うので始めず、持ち主のあとに自動で始める設定にする。
+    let calls = h.runtime.calls().len();
+    let waiting = dot_start(&app, &second, &["api"]).await;
+    assert_eq!(waiting["status"], "waiting", "{waiting}");
+    assert_eq!(waiting["holders"][0]["track"], first.0);
+    assert_eq!(h.runtime.calls().len(), calls, "まだ始めない");
+    let state = h.state().await;
+    let card = card_of(&state, 2);
+    assert_eq!(card.track.after, std::slice::from_ref(&first));
+    let auto = card.track.auto_start.clone().unwrap();
+    assert_eq!(auto.prompt.as_deref(), Some("実装して"));
+    assert_eq!(auto.started, None);
+    let lock = card.lane_lock.unwrap();
+    assert!(lock.held.is_empty());
+    assert_eq!(lock.waiting[0].lane, "api");
+    assert_eq!(lock.waiting[0].track, first);
+    let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(
+        text.contains("\"lane_lock\""),
+        "dot はロックを読める: {text}"
+    );
+
+    // 持ち主の PR が開いているあいだは始めない。
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Open));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+
+    // PR が close されるとロックが外れ、2つ目を1回だけ始める。
+    work.pr = Some(pr(PrState::Closed));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 1).lane_lock, None);
+    h.service.start_ready_tracks().unwrap();
+    let launched: Vec<_> = h.runtime.calls().split_off(calls);
+    let [RuntimeCall::Start(_)] = launched.as_slice() else {
+        panic!("1回だけ始める: {launched:?}");
+    };
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls + 1);
+    let lock = card_of(&h.state().await, 2).lane_lock.unwrap();
+    assert_eq!(lock.held, ["api"]);
+}
+
+#[tokio::test]
+async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread() {
+    let h = harness();
+    // 最初の回は今の状態を覚えるだけにする。
+    h.service.advance_track_progress().unwrap();
+    let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    assert!(threads.threads.is_empty());
+
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Draft));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.service.advance_track_progress().unwrap();
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 1).track.column, Column::InProgress);
+    assert_eq!(card_of(&state, 2).track.column, Column::Todo);
+
+    work.pr = Some(pr(PrState::Open));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.service.advance_track_progress().unwrap();
+    // 同じ状態では、次の回に何もしない。
+    h.service.advance_track_progress().unwrap();
+    let track = card_of(&h.state().await, 1).track;
+    assert_eq!(track.column, Column::Preview);
+
+    let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    let [thread] = threads.threads.as_slice() else {
+        panic!("Track のスレッドは1つ: {:?}", threads.threads);
+    };
+    assert_eq!(thread.title, "作業の節目：W");
+    assert_eq!(thread.anchor.channel, ChannelRef::Track(track.id.clone()));
+    let page: ThreadPage = read(h.get(&format!("/v2/threads/{}", thread.id.0)).await).await;
+    let posts: Vec<&str> = page.posts.iter().map(|p| p.body.as_str()).collect();
+    assert_eq!(
+        posts,
+        [
+            "PR #7 を Draft で作った\n列を「WIP」に動かした",
+            "PR #7 を Ready にした\n列を「Review」に動かした",
+        ]
+    );
+    assert!(
+        page.posts
+            .iter()
+            .all(|p| p.author.as_deref() == Some("Deck"))
+    );
+}

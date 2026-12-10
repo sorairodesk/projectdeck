@@ -1,0 +1,480 @@
+//! Idea の保存、Issue の下書き、Issue 化。GitHub に書くのは Issue 化の処理（`promote_locked`）だけで、
+//! 呼ぶのは [`Service::promote_idea`] と、自動の設定の企画で下書きができたときの2つ。
+//!
+//! 下書きは保存した Idea を返したあとに別のスレッドで作る。AI の失敗や遅れは、Idea の保存に
+//! 影響しない。
+//!
+//! 同じ Idea から Issue を2つ作らないために、次の順で進める。
+//!
+//! 1. Issue 化の要求は1件ずつ処理する。
+//! 2. 作成を頼む前に、状態を `creating` にして保存する。
+//! 3. Issue の本文に Idea の目印を入れる。`creating` のままの Idea をもう一度 Issue 化するときは、
+//!    先に目印を持つ Issue を探し、あればそれを使う。
+
+use std::sync::Arc;
+
+use deck_agent::AgentError;
+use deck_api::*;
+use deck_store::{IdeaRecord, StoreError};
+
+use super::{
+    Service, api_error, check_target, conflict, internal, invalid, lock, not_found, upstream,
+};
+
+/// Issue の題名の長さの上限（本文の1行目から取る）。
+const TITLE_CHARS: usize = 100;
+
+const KEY_MAX_CHARS: usize = 200;
+
+/// 最初に作成を頼んだ時刻より前から Issue を探す幅。サーバーと GitHub の時計のずれを見込む。
+const SEARCH_MARGIN_SECS: i64 = 3600;
+
+impl Service {
+    pub fn ideas(&self) -> Result<IdeaList, ApiError> {
+        let (records, broken) = lock(&self.ideas).list().map_err(idea_error)?;
+        for reason in broken {
+            eprintln!("deck-service: Idea を読めない: {reason}");
+        }
+        Ok(IdeaList {
+            ideas: records.into_iter().map(|record| record.idea).collect(),
+        })
+    }
+
+    pub fn get_idea(&self, id: &IdeaId) -> Result<Idea, ApiError> {
+        Ok(self.idea_record(id)?.idea)
+    }
+
+    /// 保存してから、下書きを裏で作り始める。
+    pub fn create_idea(self: &Arc<Self>, request: CreateIdeaRequest) -> Result<Idea, ApiError> {
+        let key = &request.idempotency_key;
+        if key.0.is_empty() || key.0.chars().count() > KEY_MAX_CHARS {
+            return Err(invalid("idempotency_key は 1〜200 文字にする"));
+        }
+        let text = request.text.replace("\r\n", "\n");
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > IDEA_TEXT_MAX_CHARS {
+            return Err(invalid(format!(
+                "Idea の本文は 1〜{IDEA_TEXT_MAX_CHARS} 文字にする"
+            )));
+        }
+        if has_control(text) {
+            return Err(invalid("Idea の本文に制御文字は入れられない"));
+        }
+        let target = match (&request.project, &request.repo) {
+            (Some(project), repo) => Some(
+                self.issues
+                    .target(project, repo.as_ref())
+                    .map_err(invalid)?,
+            ),
+            (None, Some(_)) => return Err(invalid("repo は project と一緒に指定する")),
+            (None, None) => None,
+        };
+        let (record, created) = lock(&self.ideas)
+            .create(text, target, key, self.clock.now())
+            .map_err(idea_error)?;
+        if created {
+            self.draft_later(record.idea.id.clone(), record.idea.text.clone(), true);
+        }
+        Ok(record.idea)
+    }
+
+    /// 下書きを作り直す。作成中なら、今の Idea をそのまま返す。作り直した下書きは、自動の設定の
+    /// 企画でも Issue にせず、画面で確かめてから作る。
+    pub fn create_idea_draft(self: &Arc<Self>, id: &IdeaId) -> Result<Idea, ApiError> {
+        let _one_at_a_time = lock(&self.promotion);
+        let mut record = self.idea_record(id)?;
+        if record.idea.state != IdeaState::Saved {
+            return Err(conflict("Issue の作成を始めた Idea の下書きは作り直せない"));
+        }
+        if record.idea.draft != Some(IdeaDraft::Pending) {
+            record.idea.draft = Some(IdeaDraft::Pending);
+            record.idea.error = None;
+            self.save_idea(&record)?;
+            self.draft_later(id.clone(), record.idea.text.clone(), false);
+        }
+        Ok(record.idea)
+    }
+
+    /// 企画ごとの、下書きから Issue を作るときの設定を置き換える。保存した Idea と下書きは変えない。
+    pub fn set_idea_issue_setting(
+        &self,
+        request: SetIdeaIssueSettingRequest,
+    ) -> Result<IdeaIssueSetting, ApiError> {
+        let _writes = lock(&self.runtime);
+        let print = Self::fingerprint(IdeaRoute::SetIdeaIssueSetting, "", &request);
+        let key = request.idempotency_key.clone();
+        let (setting, _) = self.once(&key, print, || {
+            let inner = lock(&self.inner);
+            check_target(&inner, &BindingTarget::Project(request.project.clone()))?;
+            let current = mode_of(&inner.store.state()?.idea_issue_settings, &request.project);
+            let setting = IdeaIssueSetting {
+                project: request.project,
+                mode: request.mode,
+            };
+            let events = match current == setting.mode {
+                true => Vec::new(),
+                false => vec![DeckEvent::IdeaIssueSettingUpdated(setting.clone())],
+            };
+            Ok((setting, events))
+        })?;
+        Ok(setting)
+    }
+
+    /// 前の実行で作成中のままになった下書きを、失敗にする。自動では作り直さない。
+    pub(super) fn fail_interrupted_drafts(&self) {
+        let ideas = lock(&self.ideas);
+        let records = match ideas.list() {
+            Ok((records, _)) => records,
+            Err(error) => {
+                eprintln!("deck-service: Idea を読めない: {error}");
+                return;
+            }
+        };
+        for mut record in records {
+            if record.idea.draft != Some(IdeaDraft::Pending) {
+                continue;
+            }
+            record.idea.draft = Some(IdeaDraft::Failed(
+                "下書きの作成中にサービスが止まった".into(),
+            ));
+            if let Err(error) = ideas.save(&record) {
+                eprintln!(
+                    "deck-service: Idea {} を保存できない: {error}",
+                    record.idea.id
+                );
+            }
+        }
+    }
+
+    /// 裏で下書きを作る。`auto` で、作成先の企画が自動の設定なら、できた下書きで Issue も作る。
+    fn draft_later(self: &Arc<Self>, id: IdeaId, text: String, auto: bool) {
+        let service = self.clone();
+        std::thread::spawn(move || {
+            let drafted = {
+                let _one_at_a_time = lock(&service.drafting);
+                service.drafter.draft(&text)
+            };
+            if let Err(error) = service.finish_draft(&id, drafted, auto) {
+                eprintln!(
+                    "deck-service: Idea {id} の下書きを反映できない: {}",
+                    error.message
+                );
+            }
+        });
+    }
+
+    fn finish_draft(
+        &self,
+        id: &IdeaId,
+        drafted: Result<IssueText, AgentError>,
+        auto: bool,
+    ) -> Result<(), ApiError> {
+        let checked = drafted
+            .map_err(|error| error.to_string())
+            .and_then(|text| check_issue_text(text).map_err(|error| error.message));
+        let _one_at_a_time = lock(&self.promotion);
+        let mut record = self.idea_record(id)?;
+        // 自動で作るかは、下書きを見せる前に決める。見せたあとに読むと、下書きができてから変えた
+        // 設定で Issue を作ってしまう。
+        let auto = match (auto, &record.idea.target) {
+            (true, Some(target)) => {
+                let settings = lock(&self.inner).store.state()?.idea_issue_settings;
+                mode_of(&settings, &target.project) == ApprovalMode::Auto
+            }
+            _ => false,
+        };
+        // 作成中にそのまま Issue にした Idea でも、下書きは残す。
+        record.idea.draft = Some(match &checked {
+            Ok(text) => IdeaDraft::Ready(text.clone()),
+            Err(reason) => IdeaDraft::Failed(reason.clone()),
+        });
+        self.save_idea(&record)?;
+        let (Ok(content), true, IdeaState::Saved, Some(target)) =
+            (checked, auto, record.idea.state, record.idea.target)
+        else {
+            return Ok(());
+        };
+        let request = PromoteIdeaRequest {
+            project: target.project,
+            repo: Some(target.repo),
+            content: Some(content),
+        };
+        // 失敗しても再試行しない。理由を Idea に残し、画面から続きを進めてもらう。
+        if let Err(error) = self.promote_locked(id, request) {
+            let mut record = self.idea_record(id)?;
+            record.idea.error = Some(error.message.clone());
+            self.save_idea(&record)?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// 途中で失敗した Idea は、もう一度呼ぶと続きから進める。
+    pub fn promote_idea(&self, id: &IdeaId, request: PromoteIdeaRequest) -> Result<Idea, ApiError> {
+        let content = request.content.map(check_issue_text).transpose()?;
+        let _one_at_a_time = lock(&self.promotion);
+        self.promote_locked(id, PromoteIdeaRequest { content, ..request })
+    }
+
+    /// bot が頼んだ Issue を作る（`dot_writes.rs` の `create_issue`）。`idea` を省くと、題と本文から
+    /// 新しい Idea を保存してから作る。画面の Issue 化と同じ道を通すので、同じ Idea から2つ作らず、
+    /// Idea 列へも入れる。AI の下書きは作らない（bot が書いた題と本文をそのまま使う）。
+    pub(super) fn dot_create_issue(
+        &self,
+        project: &ProjectId,
+        repo: Option<&RepoRef>,
+        content: IssueText,
+        idea: Option<&IdeaId>,
+    ) -> Result<Idea, ApiError> {
+        let content = check_issue_text(content)?;
+        let _one_at_a_time = lock(&self.promotion);
+        let id = match idea {
+            Some(id) => id.clone(),
+            None => {
+                let target = self.issues.target(project, repo).map_err(invalid)?;
+                let text: String = format!("{}\n\n{}", content.title, content.body)
+                    .trim()
+                    .chars()
+                    .take(IDEA_TEXT_MAX_CHARS)
+                    .collect();
+                let text = text.trim_end();
+                // 同じ内容を2回許可しても、Idea も Issue も1つにする。
+                let key = IdempotencyKey(format!(
+                    "dot-issue:{:016x}",
+                    stable_hash(&[&project.0, &target.repo.owner, &target.repo.name, text])
+                ));
+                let (record, _) = lock(&self.ideas)
+                    .create(text, Some(target), &key, self.clock.now())
+                    .map_err(idea_error)?;
+                record.idea.id
+            }
+        };
+        let request = PromoteIdeaRequest {
+            project: project.clone(),
+            repo: repo.cloned(),
+            content: Some(content),
+        };
+        self.promote_locked(&id, request)
+    }
+
+    /// 呼ぶ側が `promotion` のロックを持つ。
+    fn promote_locked(&self, id: &IdeaId, request: PromoteIdeaRequest) -> Result<Idea, ApiError> {
+        let mut record = self.idea_record(id)?;
+        match record.idea.state {
+            IdeaState::Promoted => return Ok(record.idea),
+            IdeaState::ColumnPending => {}
+            IdeaState::Saved | IdeaState::Creating => self.create_issue(&mut record, request)?,
+        }
+        self.put_in_column(record)
+    }
+
+    pub(super) fn idea_record(&self, id: &IdeaId) -> Result<IdeaRecord, ApiError> {
+        lock(&self.ideas).get(id).map_err(|error| match error {
+            StoreError::NotFound => not_found(format!("Idea {id}")),
+            other => idea_error(other),
+        })
+    }
+
+    /// Issue を作り（作成済みなら見つけて）、`column_pending` にして保存する。
+    fn create_issue(
+        &self,
+        record: &mut IdeaRecord,
+        request: PromoteIdeaRequest,
+    ) -> Result<(), ApiError> {
+        let marker = format!("<!-- project-deck-idea: {} -->", record.idea.id);
+        // 前の作成の結果が分からなければ、そのときの作成先を先に確かめる。今回の要求や設定が
+        // 変わっていても、作成済みの Issue は引き取る。
+        if record.idea.state == IdeaState::Creating
+            && let Some(previous) = record.idea.target.clone()
+        {
+            let from = record.attempted_at.unwrap_or(record.idea.created_at);
+            let since = Timestamp::from_unix_secs(from.unix_secs() - SEARCH_MARGIN_SECS)
+                .ok_or_else(|| internal("Issue を探す起点の時刻が範囲外"))?;
+            let found = self
+                .issues
+                .find_issue(&previous.repo, &marker, since)
+                .map_err(upstream)?;
+            if let Some(issue) = found {
+                return self.save_issue(record, issue);
+            }
+        }
+        let target = self
+            .issues
+            .target(&request.project, request.repo.as_ref())
+            .map_err(invalid)?;
+        record.attempted_at.get_or_insert_with(|| self.clock.now());
+        record.idea.state = IdeaState::Creating;
+        record.idea.target = Some(target.clone());
+        record.idea.error = None;
+        let (title, body) = match request.content {
+            Some(content) => (content.title, content.body),
+            None => (title(&record.idea.text), record.idea.text.clone()),
+        };
+        record.issue_title = Some(title.clone());
+        self.save_idea(record)?;
+        let body = format!("{body}\n\n{marker}\n");
+        match self.issues.create_issue(&target.repo, &title, &body) {
+            Ok(issue) => self.save_issue(record, issue),
+            Err(error) => {
+                record.idea.error = Some(error.to_string());
+                self.save_idea(record)?;
+                Err(upstream(error))
+            }
+        }
+    }
+
+    fn save_issue(&self, record: &mut IdeaRecord, issue: IdeaIssue) -> Result<(), ApiError> {
+        record.idea.state = IdeaState::ColumnPending;
+        record.idea.issue = Some(issue);
+        record.idea.error = None;
+        self.save_idea(record)
+    }
+
+    /// Issue を Idea 列に入れる。失敗しても Issue はできているので、`column_pending` のまま返す。
+    fn put_in_column(&self, mut record: IdeaRecord) -> Result<Idea, ApiError> {
+        let (Some(target), Some(issue)) = (record.idea.target.clone(), record.idea.issue.clone())
+        else {
+            return Err(api_error(
+                ApiErrorKind::Internal,
+                "Idea のファイルに作成先か Issue がない",
+            ));
+        };
+        match self.issues.put_in_idea_column(&target.project, &issue.url) {
+            Ok(()) => {
+                record.idea.state = IdeaState::Promoted;
+                record.idea.error = None;
+            }
+            Err(error) => record.idea.error = Some(error.to_string()),
+        }
+        self.save_idea(&record)?;
+        // GitHub への反映は済んでいるので、カードを出せなくても失敗にしない（次の取得で出る）。
+        if record.idea.state == IdeaState::Promoted
+            && let Err(error) = self.show_new_work(&record, target, issue.number)
+        {
+            eprintln!("deck-service: Idea の Issue をカードに出せない: {error:?}");
+        }
+        Ok(record.idea)
+    }
+
+    /// 次の GitHub の取得を待たずに、新しい Issue のカードを Deck に出す。
+    fn show_new_work(
+        &self,
+        record: &IdeaRecord,
+        target: IdeaTarget,
+        issue: IssueNumber,
+    ) -> Result<(), ApiError> {
+        let work = WorkSummary {
+            work: WorkRef {
+                project: target.project,
+                repo: target.repo,
+                issue,
+            },
+            title: record
+                .issue_title
+                .clone()
+                .unwrap_or_else(|| title(&record.idea.text)),
+            column: Column::Idea,
+            priority: None,
+            tags: Vec::new(),
+            pr: None,
+            updated_at: Some(self.clock.now()),
+        };
+        let mut inner = lock(&self.inner);
+        // 先に取得が取り込んでいたら、そちらを正とする。
+        if inner
+            .store
+            .state()?
+            .works
+            .iter()
+            .any(|w| w.work == work.work)
+        {
+            return Ok(());
+        }
+        self.record(&mut inner, self.clock.now(), DeckEvent::WorkUpdated(work))?;
+        Ok(())
+    }
+
+    fn save_idea(&self, record: &IdeaRecord) -> Result<(), ApiError> {
+        lock(&self.ideas).save(record).map_err(idea_error)
+    }
+}
+
+fn idea_error(error: StoreError) -> ApiError {
+    match error {
+        StoreError::Conflict(message) => api_error(ApiErrorKind::Conflict, message),
+        other => internal(other),
+    }
+}
+
+pub(super) fn mode_of(settings: &[IdeaIssueSetting], project: &ProjectId) -> ApprovalMode {
+    settings
+        .iter()
+        .find(|setting| &setting.project == project)
+        .map(|setting| setting.mode)
+        .unwrap_or(ApprovalMode::Manual)
+}
+
+/// 実行ごとに変わらないハッシュ（FNV-1a）。区切りを入れて、境目の違う並びを同じにしない。
+fn stable_hash(parts: &[&str]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in part.bytes().chain([0xff]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// 改行とタブのほかの制御文字があるか。
+fn has_control(text: &str) -> bool {
+    text.chars()
+        .any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
+/// Issue の題と本文の形を整えて確かめる。下書きと、画面で直した内容の両方に使う。
+pub(super) fn check_issue_text(text: IssueText) -> Result<IssueText, ApiError> {
+    let title = text.title.trim();
+    let body = text.body.replace("\r\n", "\n");
+    let body = body.trim();
+    if title.is_empty()
+        || title.chars().count() > IDEA_ISSUE_TITLE_MAX_CHARS
+        || title.chars().any(char::is_control)
+    {
+        return Err(invalid(format!(
+            "Issue の題は 1〜{IDEA_ISSUE_TITLE_MAX_CHARS} 文字の1行にする"
+        )));
+    }
+    if body.chars().count() > IDEA_ISSUE_BODY_MAX_CHARS || has_control(body) {
+        return Err(invalid(format!(
+            "Issue の本文は {IDEA_ISSUE_BODY_MAX_CHARS} 文字までで、制御文字を入れない"
+        )));
+    }
+    Ok(IssueText {
+        title: title.into(),
+        body: body.into(),
+    })
+}
+
+/// 本文の1行目を題名にする。長ければ切って「…」を付ける。
+fn title(text: &str) -> String {
+    let line = text.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= TITLE_CHARS {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(TITLE_CHARS - 1).collect();
+    format!("{head}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_is_the_first_line() {
+        assert_eq!(title("一言\n詳しい話"), "一言");
+        let long = "あ".repeat(101);
+        assert_eq!(title(&long).chars().count(), TITLE_CHARS);
+        assert!(title(&long).ends_with('…'));
+    }
+}

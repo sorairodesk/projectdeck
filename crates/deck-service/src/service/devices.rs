@@ -1,0 +1,274 @@
+//! 端末、サービスの PC の稼働状況、企画の PC、ホストごとの空き。
+
+use std::collections::BTreeMap;
+
+use deck_agent::RemoteHost;
+use deck_api::*;
+
+use super::{Service, conflict, internal, lock, not_found, stored_project};
+use crate::WorkHostError;
+use crate::devices::PlaceError;
+use crate::host_status::{HostMonitor, SessionInfo};
+use deck_store::StoredState;
+
+impl Service {
+    /// 判断待ちがまだ開いているか（ntfy の知らせを送る前に確かめる）。読めなければ `false`。
+    pub(crate) fn attention_is_open(&self, id: &AttentionId) -> bool {
+        lock(&self.inner)
+            .store
+            .attention(id)
+            .is_ok_and(|item| item.status == AttentionStatus::Open)
+    }
+
+    /// 開発に使う端末と、その印。
+    pub fn devices(&self) -> DeviceList {
+        self.devices.list(self.clock.now())
+    }
+
+    /// 稼働状況を測るものを決める（本番の起動で、プロセスの上限を渡すため）。2回目は断る。
+    pub fn enable_host_monitor(&self, monitor: HostMonitor) -> Result<(), String> {
+        self.host_monitor
+            .set(monitor)
+            .map_err(|_| "稼働状況はもう設定してある".to_string())
+    }
+
+    /// サービスの PC の稼働状況（`GET /v2/host-status`）。呼ばれたときに測る。
+    pub fn host_status(&self) -> Result<HostStatus, ApiError> {
+        let state = lock(&self.inner).store.state()?;
+        let host = self.devices.service_host().clone();
+        let sessions = SessionInfo::collect(&state.sessions, &state.bindings, &host);
+        let monitor = self.host_monitor.get_or_init(|| HostMonitor::system(None));
+        Ok(monitor.status(self.clock.now(), host, &sessions))
+    }
+
+    /// ホストごとの空きを測り直す（定期の処理、約1分ごと）。サービスの PC は稼働状況から、端末は SSH で
+    /// 読む。つながらない端末は前の値を残す。
+    pub fn refresh_host_capacity(&self) {
+        let host = self.devices.service_host().clone();
+        match self.host_status() {
+            Ok(status) => self
+                .devices
+                .capacity()
+                .record_service(self.clock.now(), &status),
+            Err(error) => self
+                .devices
+                .capacity()
+                .record_service_error(&host, error.message),
+        }
+        for target in self.devices.probe_targets() {
+            self.devices.capacity().probe(self.clock.now(), &target);
+        }
+    }
+
+    /// ホストごとの空き（`GET /v2/host-capacity`）。まだ一度も測っていなければ、その場で測る。
+    pub fn host_capacity(&self) -> Result<HostCapacityList, ApiError> {
+        if self.devices.capacity().is_empty() {
+            self.refresh_host_capacity();
+        }
+        let state = lock(&self.inner).store.state()?;
+        let work_sessions = self.work_sessions_by_host(&state);
+        Ok(self.devices.capacity_list(self.clock.now(), &work_sessions))
+    }
+
+    /// セッションが動いた（動いている）ホスト。端末のセッションはその端末、ほかはサービスの PC。
+    fn session_host(&self, session: &AgentSession) -> HostId {
+        match self.devices.find(&session.host) {
+            Some(device) if device.remote.is_some() => session.host.clone(),
+            _ => self.devices.service_host().clone(),
+        }
+    }
+
+    /// ホストごとの、動いている Deck の作業用のセッションの数。
+    fn work_sessions_by_host(&self, state: &StoredState) -> BTreeMap<HostId, u32> {
+        let mut work_sessions: BTreeMap<HostId, u32> = BTreeMap::new();
+        for session in &state.sessions {
+            if session.role == Some(SessionRole::Work)
+                && matches!(session.ownership, Ownership::Owned(_))
+                && !matches!(
+                    session.state,
+                    SessionState::Done | SessionState::Failed | SessionState::Unknown
+                )
+            {
+                *work_sessions.entry(self.session_host(session)).or_default() += 1;
+            }
+        }
+        work_sessions
+    }
+
+    /// 新しい作業用のセッションを、どのホストで起こし、どこにフォルダを置くか。`host` は bot が
+    /// 選んだホスト。空きは最後に測った値を使い、ここでは測り直さない（起動を待たせないため）。
+    pub(super) fn place_work(
+        &self,
+        state: &StoredState,
+        project: Option<&ProjectId>,
+        primary: &BindingTarget,
+        host: Option<&WorkHostChoice>,
+    ) -> Result<HostPlan, ApiError> {
+        let capacity = self
+            .devices
+            .capacity_list(self.clock.now(), &self.work_sessions_by_host(state));
+        // 同じ作業を前に動かしたホスト（作業フォルダがそこにある）。紐づけの新しい順。
+        let mut prefer: Vec<HostId> = Vec::new();
+        for binding in state.bindings.iter().rev() {
+            if &binding.target != primary {
+                continue;
+            }
+            let Some(session) = state
+                .sessions
+                .iter()
+                .find(|session| session.id == binding.session)
+                .filter(|session| session.role == Some(SessionRole::Work))
+            else {
+                continue;
+            };
+            let host = self.session_host(session);
+            if !prefer.contains(&host) {
+                prefer.push(host);
+            }
+        }
+        self.devices
+            .place(project, host, &capacity, &prefer)
+            .map_err(|error| conflict(self.place_error(error)))
+    }
+
+    /// dot が `start_track_session` の `host` に書いたホスト。サービスの PC の ID（または `service`）か、
+    /// SSH の接続先がある端末の ID。
+    pub(super) fn dot_host_choice(&self, host: &str) -> Result<WorkHostChoice, ApiError> {
+        let id = HostId(host.trim().to_owned());
+        if id.0 == "service" || &id == self.devices.service_host() {
+            return Ok(WorkHostChoice::Service);
+        }
+        match self.devices.find(&id) {
+            Some(device) if device.remote.is_some() => Ok(WorkHostChoice::Device(id)),
+            Some(device) => Err(ApiError {
+                kind: ApiErrorKind::Invalid,
+                message: format!(
+                    "{} には SSH の接続先がないので、作業用のセッションを動かせない",
+                    device.name
+                ),
+            }),
+            None => Err(ApiError {
+                kind: ApiErrorKind::Invalid,
+                message: format!(
+                    "host の {} は、サービスの PC（{}）でも設定の端末でもない。deck_state の hosts で選べるホストが分かる",
+                    id.0,
+                    self.devices.service_host().0
+                ),
+            }),
+        }
+    }
+
+    fn host_name(&self, host: &HostId) -> String {
+        if host == self.devices.service_host() {
+            return format!("サービスの PC（{}）", host.0);
+        }
+        self.devices
+            .find(host)
+            .map_or_else(|| host.0.clone(), |device| device.name.clone())
+    }
+
+    fn place_error(&self, error: PlaceError) -> String {
+        match error {
+            PlaceError::Plan(error) => self.plan_error(error),
+            PlaceError::Unknown(host) => format!("{} という端末は設定にない", host.0),
+            PlaceError::NoSessions(host) => format!(
+                "{} には SSH の接続先がないので、作業用のセッションを動かせない",
+                self.host_name(&host)
+            ),
+            PlaceError::NotAvailable(host) => format!(
+                "{} の「開発に使える」の印が立っていない",
+                self.host_name(&host)
+            ),
+            PlaceError::Refused(refused) => {
+                let reasons: Vec<String> = refused
+                    .iter()
+                    .map(|(host, why)| format!("{}: {}", self.host_name(host), why.describe()))
+                    .collect();
+                format!(
+                    "新しい作業を置けるホストがない（{}）。動いている作業が終わるか、空きができるのを待つ",
+                    reasons.join("、")
+                )
+            }
+        }
+    }
+
+    /// 端末の「開発に使える」の印を切り替える。動いているセッションは止めない。携帯の印を立てると、
+    /// 開いている dot の「使っていいよ」の頼みも閉じる。
+    pub fn set_device_available(&self, id: &HostId, available: bool) -> Result<Device, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let device = self
+            .devices
+            .set_available(id, available, self.clock.now())
+            .map_err(internal)?
+            .ok_or_else(|| not_found(format!("端末 {}", id.0)))?;
+        if device.kind == DeviceKind::Phone && available {
+            self.close_go_ahead_requests(runtime.as_mut(), None)?;
+        }
+        Ok(device)
+    }
+
+    /// 企画の端末（作業用のセッションを動かす端末）を決める。動いているセッションは動かさない。
+    pub fn set_project_hosts(
+        &self,
+        project: &ProjectId,
+        request: SetProjectHostsRequest,
+    ) -> Result<ProjectHosts, ApiError> {
+        stored_project(&lock(&self.inner), project)?;
+        self.devices
+            .set_project_hosts(project, request)
+            .map_err(|error| match error {
+                WorkHostError::UnknownDevice(id) => not_found(format!("端末 {}", id.0)),
+                WorkHostError::NoSessions(name) => {
+                    conflict(format!("{name} では作業用のセッションを動かせない"))
+                }
+                WorkHostError::Save(reason) => internal(reason),
+            })
+    }
+
+    /// 作業用のセッションを始められないわけを、画面に出す文にする。
+    pub(super) fn plan_error(&self, error: PlanError) -> String {
+        let name = |host: &HostId| {
+            self.devices
+                .find(host)
+                .map_or_else(|| host.0.clone(), |device| device.name.clone())
+        };
+        match error {
+            PlanError::DataMissing(host) => format!(
+                "この企画のデータの PC（{}）が設定にないか、SSH の接続先がない",
+                name(&host)
+            ),
+            PlanError::DataUnreachable { work, data } => format!(
+                "{} から {} のフォルダが見えず（設定の mounts）、{} の「開発に使える」の印も立っていない",
+                work.as_ref()
+                    .map_or_else(|| "サービスの PC".to_owned(), name),
+                name(&data),
+                name(&data)
+            ),
+        }
+    }
+
+    /// 端末で動いたセッションを続ける（fork する）ときの、その端末。サービスの PC で動いたなら `None`。
+    /// 端末の印が下りていれば断る。
+    pub(super) fn remote_for(
+        &self,
+        parent: &AgentSession,
+        role: SessionRole,
+    ) -> Result<Option<RemoteHost>, ApiError> {
+        let Some(device) = self.devices.find(&parent.host) else {
+            return Ok(None);
+        };
+        let Some(remote) = device.remote_host().filter(|_| role == SessionRole::Work) else {
+            return Err(conflict(format!(
+                "{} のセッションは Deck から続けられない",
+                device.name
+            )));
+        };
+        if !self.devices.is_available(&device.id) {
+            return Err(conflict(format!(
+                "{} の「開発に使える」の印が立っていない",
+                device.name
+            )));
+        }
+        Ok(Some(remote))
+    }
+}

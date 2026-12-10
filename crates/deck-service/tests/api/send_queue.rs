@@ -1,0 +1,262 @@
+use crate::common::*;
+use crate::dot::MESSAGES;
+
+// ---- 送る欄の順番待ち ----
+
+impl Harness {
+    pub(crate) async fn queue(&self, path: &str) -> QueuedMessageList {
+        read(self.get(path).await).await
+    }
+
+    pub(crate) async fn session_queue(&self, id: &SessionId) -> Vec<String> {
+        let list = self.queue(&queue_paths::session(id)).await;
+        list.messages.into_iter().map(|m| m.text).collect()
+    }
+
+    pub(crate) async fn coordinator_queue(&self, id: &str) -> Vec<String> {
+        let list = self
+            .queue(&queue_paths::coordinator(&CoordinatorId(id.into())))
+            .await;
+        list.messages.into_iter().map(|m| m.text).collect()
+    }
+
+    pub(crate) async fn delete(&self, path: &str) -> Response {
+        self.raw(Request::delete(path).body(Body::empty()).unwrap())
+            .await
+    }
+
+    /// Deck が持つセッションの状態が変わったことを、本物の deck-agent と同じように出す。
+    pub(crate) fn owned_state(&self, id: &SessionId, state: SessionState, role: SessionRole) {
+        let mut session = session(&id.0, state);
+        session.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        session.role = Some(role);
+        self.emit(vec![DeckEvent::SessionUpdated(session)]);
+    }
+
+    pub(crate) fn sent_to(&self, id: &SessionId) -> Vec<String> {
+        self.sent()
+            .into_iter()
+            .filter(|(session, _)| session == id)
+            .map(|(_, text)| text)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn messages_sent_while_working_wait_and_go_out_one_per_turn() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let path = format!("/v2/sessions/{id}/messages");
+    let first: SendOutcome = read(h.post(&path, &say("一つ目", "q1")).await).await;
+    assert!(!first.queued);
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+
+    // 作業中に2つ続けて送ると、2つとも順番待ちに並び、CLI には渡さない。
+    let second: SendOutcome = read(h.post(&path, &say("二つ目", "q2")).await).await;
+    let third: SendOutcome = read(h.post(&path, &say("三つ目", "q3")).await).await;
+    assert!(second.queued && third.queued);
+    assert_eq!(second.turn_id, None);
+    assert_eq!(h.session_queue(&id).await, ["二つ目", "三つ目"]);
+    assert_eq!(h.sent_to(&id), ["一つ目"]);
+    // 同じ鍵の再送は、二重にためない。
+    let again: SendOutcome = read(h.post(&path, &say("二つ目", "q2")).await).await;
+    assert!(again.queued && again.duplicate);
+    assert_eq!(h.session_queue(&id).await.len(), 2);
+
+    // ターンが終わっていなければ、定期の取り出しでも渡さない。
+    h.service.pump_runtime();
+    assert_eq!(h.sent_to(&id), ["一つ目"]);
+
+    // ターンが終わったら、古い順に1つだけ渡す。
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id), ["一つ目", "二つ目"]);
+    assert_eq!(h.session_queue(&id).await, ["三つ目"]);
+
+    // 残りがあるあいだは、相手が空いていても追い越さずに後ろに並べる。
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    let fourth: SendOutcome = read(h.post(&path, &say("四つ目", "q4")).await).await;
+    assert!(fourth.queued);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id), ["一つ目", "二つ目", "三つ目"]);
+    h.owned_state(&id, SessionState::Working, SessionRole::Work);
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id), ["一つ目", "二つ目", "三つ目", "四つ目"]);
+    assert!(h.session_queue(&id).await.is_empty());
+}
+
+#[tokio::test]
+async fn queued_messages_can_be_edited_or_cancelled_before_they_go_out() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let path = format!("/v2/sessions/{id}/messages");
+    // 権限の確認を待っているあいだも、送った文はためる。
+    h.owned_state(&id, SessionState::WaitingPermission, SessionRole::Work);
+    for (text, k) in [("直す前", "e1"), ("消す", "e2"), ("残す", "e3")] {
+        let sent: SendOutcome = read(h.post(&path, &say(text, k)).await).await;
+        assert!(sent.queued);
+    }
+    let list = h.queue(&queue_paths::session(&id)).await;
+    let (edit, cancel) = (list.messages[0].clone(), list.messages[1].clone());
+
+    let request = UpdateQueuedMessageRequest {
+        text: "直した".into(),
+    };
+    let edited: QueuedMessage = read(h.put(&queue_paths::message(&edit.id), &request).await).await;
+    assert_eq!(edited.text, "直した");
+    assert_eq!(edited.queued_at, edit.queued_at);
+    let blank = UpdateQueuedMessageRequest { text: " ".into() };
+    error(
+        h.put(&queue_paths::message(&edit.id), &blank).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    let cancelled: QueuedMessage = read(h.delete(&queue_paths::message(&cancel.id)).await).await;
+    assert_eq!(cancelled.text, "消す");
+    error(
+        h.delete(&queue_paths::message(&cancel.id)).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    assert_eq!(h.session_queue(&id).await, ["直した", "残す"]);
+
+    // 渡したあとは、書き直しも取り消しもできない。
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert_eq!(h.sent_to(&id), ["直した"]);
+    error(
+        h.put(&queue_paths::message(&edit.id), &request).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    error(
+        h.get(&queue_paths::session(&SessionId("none".into())))
+            .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn ended_sessions_refuse_with_a_reason() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Done, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    error(
+        h.post(&path, &say("続き", "x1")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(h.session_queue(&id).await.is_empty());
+    assert!(h.sent_to(&id).is_empty());
+
+    // 前の実行のセッション（未確認）で、作業フォルダがもうないものは、ためずに断る。
+    let other = h.start(SessionRole::Work, "k2").await.session.id;
+    h.runtime.0.lock().unwrap().fake.close(&other).unwrap();
+    let mut gone = session(&other.0, SessionState::Unknown);
+    gone.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    gone.role = Some(SessionRole::Work);
+    gone.cwd = Some("/nonexistent/deck-worktree".into());
+    h.emit(vec![DeckEvent::SessionUpdated(gone)]);
+    let path = format!("/v2/sessions/{other}/messages");
+    error(
+        h.post(&path, &say("続き", "x2")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(h.session_queue(&other).await.is_empty());
+}
+
+/// サービスの再起動で前の実行のもの（未確認）になったセッションに送ると、同じ会話を `--resume` で
+/// 起こし直してから渡す（fork して最初からやり直さない）。
+#[tokio::test]
+async fn sessions_from_the_previous_run_resume_the_same_conversation() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    // 再起動でプロセスを失い、状態が未確認になった。
+    h.runtime.0.lock().unwrap().fake.close(&id).unwrap();
+    let mut old = session(&id.0, SessionState::Unknown);
+    old.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    old.role = Some(SessionRole::Work);
+    old.cwd = Some(dir.path().display().to_string());
+    old.model = Some("opus".into());
+    h.emit(vec![DeckEvent::SessionUpdated(old)]);
+
+    let path = format!("/v2/sessions/{id}/messages");
+    let sent: SendOutcome = read(h.post(&path, &say("続きをお願い", "r1")).await).await;
+    assert!(!sent.queued);
+    let Some(RuntimeCall::Start(spec)) = h
+        .runtime
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|c| matches!(c, RuntimeCall::Start(_)))
+    else {
+        panic!("起こし直していない");
+    };
+    assert_eq!(spec.start, StartFrom::Resume(id.clone()));
+    assert_eq!(spec.role, SessionRole::Work);
+    assert_eq!(spec.model.as_deref(), Some("opus"));
+    assert!(spec.allowed_tools.iter().any(|t| t == "Bash(cargo:*)"));
+    assert_eq!(h.sent_to(&id), ["続きをお願い"]);
+}
+
+#[tokio::test]
+async fn interrupting_a_session_waiting_to_start_drops_its_queue() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.owned_state(&id, SessionState::Queued, SessionRole::Work);
+    let path = format!("/v2/sessions/{id}/messages");
+    let queued: SendOutcome = read(h.post(&path, &say("あとで", "i1")).await).await;
+    assert!(queued.queued);
+    assert_eq!(h.session_queue(&id).await, ["あとで"]);
+    let interrupt = Request::post(format!("/v2/sessions/{id}/interrupt"))
+        .body(Body::empty())
+        .unwrap();
+    read::<SessionResponse>(h.raw(interrupt).await).await;
+    assert!(h.session_queue(&id).await.is_empty());
+    h.owned_state(&id, SessionState::Idle, SessionRole::Work);
+    assert!(h.sent_to(&id).is_empty());
+}
+
+#[tokio::test]
+async fn messages_to_a_working_dot_wait_for_the_turn_to_end() {
+    let h = harness();
+    let first = h.say(MESSAGES, "相談", "w1").await;
+    assert!(!first.outcome.queued);
+    // 本物の deck-agent は、送ると作業中になったことを出す。
+    h.owned_state(
+        &first.session,
+        SessionState::Working,
+        SessionRole::Coordinator,
+    );
+    // 返答の途中に送った2つは、順番待ちにためる。
+    let second = h.say(MESSAGES, "追加1", "w2").await;
+    let third = h.say(MESSAGES, "追加2", "w3").await;
+    assert!(second.outcome.queued && third.outcome.queued);
+    assert_eq!(second.session, first.session);
+    assert_eq!(h.coordinator_queue("global").await, ["追加1", "追加2"]);
+    assert_eq!(h.sent_to(&first.session), ["相談"]);
+
+    // ターンが終わったら、1つ目だけを渡す。
+    h.dot_turn(&first, 10, "はい", 100);
+    assert_eq!(h.sent_to(&first.session), ["相談", "追加1"]);
+    assert_eq!(h.coordinator_queue("global").await, ["追加2"]);
+    let next = CoordinatorSendOutcome {
+        session: first.session.clone(),
+        outcome: SendOutcome {
+            turn_id: Some(TurnId("fake-turn-2".into())),
+            queued: false,
+            duplicate: false,
+        },
+    };
+    h.dot_turn(&next, 20, "はい", 101);
+    assert_eq!(h.sent_to(&first.session), ["相談", "追加1", "追加2"]);
+    assert!(h.coordinator_queue("global").await.is_empty());
+    error(
+        h.get(&queue_paths::coordinator(&CoordinatorId("none".into())))
+            .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
