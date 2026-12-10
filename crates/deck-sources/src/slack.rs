@@ -142,6 +142,17 @@ pub struct SlackPage {
     pub messages: Vec<SlackMessage>,
     /// 上限で切って、期間の中にまだ発言がある。
     pub has_more: bool,
+    /// Slack から来た生の発言（参加・退出などの読まない知らせも含む）のうち、一番古い ts。古いほうへ
+    /// さかのぼるときの境目に使う（読まない知らせだけのページでも進めるように）。発言がなければ `None`。
+    pub oldest_raw: Option<SlackTs>,
+}
+
+/// 生の発言のうち一番古い ts。
+fn oldest_raw(raw: &[Value]) -> Option<SlackTs> {
+    raw.iter()
+        .filter_map(|item| item["ts"].as_str())
+        .map(|ts| SlackTs(ts.into()))
+        .min()
 }
 
 /// Web API の応答。
@@ -390,7 +401,11 @@ impl SlackReader {
         let mut messages = self.messages(&channel, &me, &raw)?;
         // 新しい順に来るので、古い順にする。
         messages.sort_by(|a, b| a.ts.cmp(&b.ts));
-        Ok(SlackPage { messages, has_more })
+        Ok(SlackPage {
+            messages,
+            has_more,
+            oldest_raw: oldest_raw(&raw),
+        })
     }
 
     /// スレッドの親と返信を、古い順に最大 `limit` 件返す。
@@ -411,7 +426,11 @@ impl SlackReader {
         let (raw, has_more) = self.pages("conversations.replies", params, limit)?;
         let mut messages = self.messages(&channel, &me, &raw)?;
         messages.sort_by(|a, b| a.ts.cmp(&b.ts));
-        Ok(SlackPage { messages, has_more })
+        Ok(SlackPage {
+            messages,
+            has_more,
+            oldest_raw: oldest_raw(&raw),
+        })
     }
 
     /// 決めたチャンネルの、期間の中の自分へのメンション（スレッドの返信も含む）を古い順に返す。
@@ -458,7 +477,12 @@ impl SlackReader {
             has_more = true;
             messages.drain(..messages.len() - limit);
         }
-        Ok(SlackPage { messages, has_more })
+        let oldest_raw = messages.first().map(|message| message.ts.clone());
+        Ok(SlackPage {
+            messages,
+            has_more,
+            oldest_raw,
+        })
     }
 
     /// ページをたどって、最大 `limit` 件の生の発言を返す。

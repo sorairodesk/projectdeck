@@ -62,6 +62,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         chat_root: settings.data_dir.join("chat"),
         shell: Shell::Local,
         gh_accounts: gh_accounts.clone(),
+        bases: config.worktree_bases(),
     };
     let cleaner = config.cleanup_merged_worktrees.then(|| workspaces.clone());
     let devices = Devices::load(

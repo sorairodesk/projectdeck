@@ -152,6 +152,9 @@ impl Service {
         thread: &ThreadId,
         req: &AddTextPostRequest,
     ) -> Result<ThreadPost, ApiError> {
+        // pos は今の投稿の数から決めるので、数えてから記録するまでを、ほかの投稿と重ねない
+        // （画像つきの投稿と同じ書き込みのロック）。
+        let _writes = lock(&self.runtime);
         let print = Self::fingerprint(ThreadRoute::AddThreadPost, &thread.0, req);
         let result = self.once(&req.idempotency_key, print, || {
             let now = self.clock.now();

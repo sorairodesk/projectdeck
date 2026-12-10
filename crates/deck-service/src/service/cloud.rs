@@ -5,7 +5,7 @@
 //!
 //! トークンは1つで、開けるのは「クラウドで動かす」の印を付けた Track だけ。印は
 //! `<data_dir>/cloud.json` に置き、Track が Done になるか、しまうか、印を外すと、すぐに読めなくなる。
-//! 同時に印を付けた Track どうしは見え合う（2026-12-07 の利用者の決定）。
+//! 同時に印を付けた Track どうしは見え合う（Track ごとにトークンを分けない）。
 //!
 //! Track ごとに読めるもの（[`CloudReads`]）：
 //!
@@ -30,7 +30,7 @@
 //! 値は作ったときに1回だけ返し、SHA-256 だけを保存する。比べるのも SHA-256 どうしで、時間は一定に
 //! する。違うトークンが続くと 429 を返し、HTTP の層は失敗した応答を遅らせる。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
@@ -122,6 +122,10 @@ pub struct CloudTrack {
     /// 開いた質問（新しいものが後ろ）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<AttentionId>,
+    /// 開いた質問の、頭（「［クラウド：Track 名］」）を付ける前の文（判断待ちの ID ごと）。同じ問いの
+    /// 重ねを、Track の名前に左右されずに見分けるのに使う。`asks` と一緒に古いものを捨てる。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub questions: BTreeMap<String, String>,
     /// クラウドのエージェントが最後にこの Track を使った時刻。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<Timestamp>,
@@ -524,6 +528,7 @@ impl Service {
             since: now,
             thread: None,
             asks: Vec::new(),
+            questions: BTreeMap::new(),
             last_seen: None,
         });
         if let Some(reads) = body.reads {
@@ -704,8 +709,8 @@ impl Service {
         }))
     }
 
-    /// `host_status`：サービスの PC（本番・CI・bot の PC）の状態を、読み取りだけで返す（2026-12-07
-    /// 利用者の決定「見せる案」）。クラウドのエージェントには SSH や Tailscale の鍵を渡さず、ハードの様子は
+    /// `host_status`：サービスの PC（本番・CI・bot の PC）の状態を、読み取りだけで返す。クラウドの
+    /// エージェントには SSH や Tailscale の鍵を渡さず、ハードの様子は
     /// ここで見せる。ほかの企画のセッションの名前やコマンドの名前は出さず、数だけにする。マージキューは
     /// 印のある Track の PR の分だけ。
     fn cloud_host_status(&self) -> Result<Value, ApiError> {
@@ -1026,11 +1031,20 @@ impl Service {
         let track = &scoped.track;
         let now = self.clock.now();
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
+        // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは、頭を付ける前の文を別に
+        // 覚えたもの（`questions`）で比べる。Track の名前が変わっても同じ問いと分かる。覚えていない
+        // 前の版の判断待ちは、今の名前の頭を付けた文とそのまま比べる（名前の中の「］」で切り違えない
+        // よう、後ろが合うかでは比べない）。
+        let shown = format!("［クラウド：{}］{question}", track.title);
+        let same_question = |item: &AttentionItem| match scoped.cloud.questions.get(&item.id.0) {
+            Some(asked) => *asked == question,
+            None => item.ask == shown,
+        };
         let id = {
             let mut inner = lock(&self.inner);
             let waiting = inner.store.state()?.open_attention.into_iter().find(|a| {
                 a.id.0.starts_with(&prefix)
-                    && a.ask == question
+                    && same_question(a)
                     && a.options == options
                     && a.multi_select == multi_select
             });
@@ -1043,7 +1057,7 @@ impl Service {
                         id: id.clone(),
                         kind,
                         status: AttentionStatus::Open,
-                        ask: format!("［クラウド：{}］{question}", track.title),
+                        ask: shown.clone(),
                         options,
                         multi_select,
                         recommended,
@@ -1064,10 +1078,16 @@ impl Service {
         let remembered = id.clone();
         self.cloud_update(&track.id, |entry| {
             if !entry.asks.contains(&remembered) {
-                entry.asks.push(remembered);
+                entry.asks.push(remembered.clone());
             }
+            entry
+                .questions
+                .entry(remembered.0)
+                .or_insert_with(|| question.clone());
             let extra = entry.asks.len().saturating_sub(ASKS_KEPT);
             entry.asks.drain(..extra);
+            let kept: BTreeSet<&str> = entry.asks.iter().map(|id| id.0.as_str()).collect();
+            entry.questions.retain(|id, _| kept.contains(id.as_str()));
         })?;
         Ok(json!({
             "status": "asked",

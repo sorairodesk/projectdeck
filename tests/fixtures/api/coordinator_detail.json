@@ -40,7 +40,7 @@
       "swift test を CI で回せるか"
     ],
     "verification": [
-      "just check は通った"
+      "cargo test は通った"
     ]
   },
   "memory": [
@@ -84,7 +84,7 @@
           "swift test を CI で回せるか"
         ],
         "verification": [
-          "just check は通った"
+          "cargo test は通った"
         ]
       },
       "reason": "daily",

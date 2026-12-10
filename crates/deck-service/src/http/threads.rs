@@ -69,11 +69,7 @@ async fn create_thread_handler(
     let Some(project) = project else {
         return error_response(internal("企画の指定がない".into()));
     };
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if content_type == "application/json" {
+    if is_json(&headers) {
         let data = match read_limited(body, &headers, THREAD_TEXT_BODY_MAX).await {
             Ok(data) => data,
             Err(error) => {
@@ -111,11 +107,7 @@ async fn add_thread_post_handler(
     let Some(thread) = thread else {
         return error_response(internal("スレッドの指定がない".into()));
     };
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if content_type == "application/json" {
+    if is_json(&headers) {
         let data = match read_limited(body, &headers, THREAD_TEXT_BODY_MAX).await {
             Ok(data) => data,
             Err(error) => {

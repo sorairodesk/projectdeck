@@ -188,7 +188,7 @@ static LANES_SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     json!({
         "type": "array",
         "items": { "type": "string" },
-        "description": "作業で触る区画（企画のリポジトリの lanes.toml の区画の名前。例：tracks、api）。同じ区画の作業は同時に1つだけ走る。省くと Track の今の区画のまま",
+        "description": "作業で触る区画（企画のリポジトリの区画の表にある名前。例：tracks、api）。同じ区画の作業は同時に1つだけ走る。省くと Track の今の区画のまま",
     })
 });
 
@@ -288,7 +288,7 @@ fn tools() -> Value {
         },
         {
             "name": "enqueue_pr",
-            "description": "PR をマージキューに入れる。入れると PR にキューのラベルが付き、GitHub Actions のキューが順に CI を通して develop へ squash で merge し、develop の CI と deploy ワークフローのあとに本番へ入る。config.json の dot_enqueue が auto でなければ利用者の承認を挟む（企画の承認の設定は効かない）。利用者に頼まれたとき、または go_ahead が true の間に Draft でない PR に使う（CI はキューが待つ）。auto_enqueue の企画では、独立レビューを通した PR を Deck が自動で判断して入れるので、ふつうは使わなくてよい。結果の status が awaiting_approval なら、まだ入っていない。",
+            "description": "PR をマージキューに入れる。入れると PR にキューのラベルが付き、GitHub Actions のキューが順に CI を通して merge 先（ふつうは develop）へ squash で merge する。本番へ入れるのはキューの外（版の切り替え）。config.json の dot_enqueue が auto でなければ利用者の承認を挟む（企画の承認の設定は効かない）。利用者に頼まれたとき、または go_ahead が true の間に Draft でない PR に使う（CI はキューが待つ）。auto_enqueue の企画では、独立レビューを通した PR を Deck が自動で判断して入れるので、ふつうは使わなくてよい。結果の status が awaiting_approval なら、まだ入っていない。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

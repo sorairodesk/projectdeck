@@ -69,7 +69,7 @@ pub struct DefaultModels {
 pub const WORK_PERMISSION_MODES: [&str; 4] =
     ["auto", "default", "acceptEdits", "bypassPermissions"];
 
-/// 設定で `work_permission_mode` を省いたときのモード（2026-12-07 利用者「デフォルトで auto」）。
+/// 設定で `work_permission_mode` を省いたときのモード。
 pub const DEFAULT_WORK_PERMISSION_MODE: &str = "auto";
 
 impl Default for DefaultModels {
@@ -93,7 +93,8 @@ impl DefaultModels {
     }
 }
 
-/// 開発用の待ち受け。常時起動の旧実装（18765・18766）と重ならないポートにする。
+/// 開発用の待ち受け。本番の入口の決まったポート（API 18765、クラウドの MCP 18766。
+/// docs/release-switch.md）と重ならないポートにする。
 pub const DEV_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18767);
 
 /// 待ち受けてよい場所かを確かめる。認証を持たないので、このPCの中（loopback）と 100.64.0.0/10 の

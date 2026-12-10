@@ -170,7 +170,7 @@ impl Harness {
 const HANDOFF_REPLY: &str = r#"書きました。
 ```deck-handoff
 {"purpose":["段1を作る"],"decided":["squash merge"],"done":[],"open":["レビュー"],
- "changes":[],"verification":["just check は通った"],"policies":[],"unknowns":["CI"],
+ "changes":[],"verification":["cargo test は通った"],"policies":[],"unknowns":["CI"],
  "memory":[{"kind":"rule","text":"develop へ直接 push しない","source":"利用者"}]}
 ```
 "#;
@@ -243,7 +243,7 @@ fn hands_off_when_context_exceeds_threshold_then_starts_fresh_with_memory() {
         }]
     );
     let handoff = h.dot.files().read_handoff(&file).unwrap().unwrap();
-    assert_eq!(handoff.verification, ["just check は通った"]);
+    assert_eq!(handoff.verification, ["cargo test は通った"]);
     assert_eq!(
         h.dot.files().memory().unwrap()[0].source.as_deref(),
         Some("利用者")
@@ -261,7 +261,7 @@ fn hands_off_when_context_exceeds_threshold_then_starts_fresh_with_memory() {
         "指示",
         "develop へ直接 push しない",
         "段1を作る",
-        "just check は通った",
+        "cargo test は通った",
     ] {
         assert!(prompt.contains(part), "{prompt}");
     }

@@ -588,14 +588,20 @@ fn query<T: DeserializeOwned>(uri: &Uri) -> Result<T, ApiError> {
         .map_err(|error| invalid(error.body_text()))
 }
 
+/// `Content-Type` が JSON か。`application/json; charset=utf-8` のような引数つきも、大文字小文字の
+/// 違いも JSON として受ける。
+pub(super) fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("application/json"))
+}
+
 /// 本文の JSON を読む。`Content-Type` を求めるので、ブラウザの別のサイトからは
 /// 事前の確認（CORS preflight。応じない）なしに送れない。
 fn body<T: DeserializeOwned>(headers: &HeaderMap, body: &[u8]) -> Result<T, ApiError> {
-    let is_json = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(';').next().map(str::trim) == Some("application/json"));
-    if !is_json {
+    if !is_json(headers) {
         return Err(invalid("Content-Type は application/json にする".into()));
     }
     serde_json::from_slice(body).map_err(|error| invalid(error.to_string()))

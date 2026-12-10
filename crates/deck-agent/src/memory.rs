@@ -402,7 +402,7 @@ mod tests {
         let files = DotFiles::new(dir.path());
         let mut handoff = empty_handoff(at("2026-12-02T01:02:03Z"));
         handoff.purpose.push("段1".into());
-        handoff.verification.push("just check は通った".into());
+        handoff.verification.push("cargo test は通った".into());
         let name = files.write_handoff(2, &handoff).unwrap();
         assert_eq!(name, "0002-2026-12-02T010203Z.md");
         assert_eq!(files.read_handoff(&name).unwrap(), Some(handoff));
@@ -413,7 +413,7 @@ mod tests {
             .unwrap();
         let prompt = files.write_system_prompt("指示", Some(&name)).unwrap();
         let prompt = fs::read_to_string(prompt).unwrap();
-        for part in ["指示", "覚えること", "just check は通った"] {
+        for part in ["指示", "覚えること", "cargo test は通った"] {
             assert!(prompt.contains(part), "{prompt}");
         }
     }

@@ -8,7 +8,7 @@ use deck_api::{NewThread, ReportRoute, percent_encode};
 use crate::http::send_file;
 use crate::{CliError, Endpoint, args};
 
-/// `--server` も環境変数もないときの送り先（サービスと同じ機械の常時起動）。
+/// `--server` も環境変数もないときの送り先（サービスと同じ機械の、本番の入口の API のポート）。
 pub const DEFAULT_SERVER: &str = "http://127.0.0.1:18765";
 /// 送り先を指定する環境変数。
 pub const SERVER_ENV: &str = "PROJECT_DECK_URL";

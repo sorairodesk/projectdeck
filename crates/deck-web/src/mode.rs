@@ -198,7 +198,7 @@ mod tests {
 
     #[test]
     fn a_fast_downlink_is_normal_even_when_latency_makes_it_look_slow() {
-        // 下り 20 Mbps でも、混んで遅延が伸びると Chrome は 3g や 2g と知らせる（2026-12-07 利用者の回線）。
+        // 下り 20 Mbps でも、混んで遅延が伸びると Chrome は 3g や 2g と知らせる（実際の回線で見た値）。
         for effective_type in ["slow-2g", "2g", "3g", "4g"] {
             assert_eq!(hint_reason(&line(effective_type, 10_000)), None);
             assert_eq!(hint_reason(&line(effective_type, 1_000)), None);

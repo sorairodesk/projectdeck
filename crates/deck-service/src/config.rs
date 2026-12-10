@@ -332,9 +332,8 @@ pub struct MergeQueueSettings {
     /// 前の版の項目（main を進める決め方）。読んで使わない。
     #[serde(default)]
     pub promote: Option<serde_json::Value>,
-    /// 前の版の項目（誰が merge するか）。今は GitHub Actions のワークフロー
-    /// （`.github/workflows/merge-queue.yml`）だけが merge するので、`deck` と書いてあっても
-    /// Actions のキューに渡す。
+    /// 前の版の項目（誰が merge するか）。今は対象のリポジトリの GitHub Actions のキューのワークフロー
+    /// だけが merge するので、`deck` と書いてあっても Actions のキューに渡す。
     #[serde(default)]
     pub merged_by: Option<QueueMerger>,
     /// キューに入れるときに PR に付けるラベル。ワークフローの `QUEUE_LABEL` と同じにする。省くと `queue`。
@@ -435,7 +434,8 @@ pub struct FileConfig {
     pub api_token_file: Option<PathBuf>,
     /// このサービスが動いているホストの名前。
     pub host_id: String,
-    /// 作業用セッションの worktree を作る場所（`<ここ>/<リポジトリ名>/issue-<番号>`）。
+    /// 作業用セッションの worktree を作る場所（`<ここ>/<owner>/<リポジトリ名>/issue-<番号>`。前の版の
+    /// `<ここ>/<リポジトリ名>/issue-<番号>` にあるものも使う）。
     pub worktree_root: PathBuf,
     /// PR がマージされたか閉じられた作業の worktree を片付ける。省くと片付けない。動いている
     /// セッションも、そのフォルダを cwd にしたプロセスもない worktree のうち、何も失わないもの
@@ -930,12 +930,26 @@ impl FileConfig {
                 .collect();
                 (!old.is_empty()).then(|| {
                     format!(
-                        "merge_queue の {}/{} の {} は使わない（merge は Actions のキュー、本番投入は deploy ワークフローが行う）。消してよい",
+                        "merge_queue の {}/{} の {} は使わない（merge は Actions のキューが行い、本番投入はキューの外で行う）。消してよい",
                         queue.repo.owner,
                         queue.repo.name,
                         old.join("、")
                     )
                 })
+            })
+            .collect()
+    }
+
+    /// 作業用の worktree で新しいブランチの起点にするブランチ（`owner/name` ごと）。マージキューを
+    /// 設定したリポジトリは、その merge 先（`base`）。
+    pub fn worktree_bases(&self) -> BTreeMap<String, String> {
+        self.merge_queue
+            .iter()
+            .map(|queue| {
+                (
+                    format!("{}/{}", queue.repo.owner, queue.repo.name),
+                    queue.base().to_owned(),
+                )
             })
             .collect()
     }
@@ -1065,6 +1079,7 @@ impl FileConfig {
                         },
                         // 別の端末の git は、その端末のログインのまま使う。
                         gh_accounts: GhAccounts::default(),
+                        bases: self.worktree_bases(),
                     };
                     RemoteDevice {
                         ssh: ssh.clone(),

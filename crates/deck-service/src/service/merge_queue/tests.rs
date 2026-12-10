@@ -31,12 +31,27 @@ impl Clock for TestClock {
 
 #[derive(Default)]
 struct FakeDeployer {
-    running: Mutex<Option<String>>,
+    running: Mutex<Option<RunningRelease>>,
 }
 
 impl Deployer for FakeDeployer {
-    fn running_sha(&self) -> Option<String> {
+    fn running(&self) -> Option<RunningRelease> {
         self.running.lock().unwrap().clone()
+    }
+}
+
+impl FakeDeployer {
+    /// キューのリポジトリ（[`repo`]）から作った版 `commit` が動いていることにする。
+    fn run(&self, commit: &str) {
+        self.run_from(commit, Some("Example/Project-Deck"));
+    }
+
+    /// `repo`（`owner/name`。`None` なら分からない）から作った版 `commit` が動いていることにする。
+    fn run_from(&self, commit: &str, repo: Option<&str>) {
+        *self.running.lock().unwrap() = Some(RunningRelease {
+            commit: commit.into(),
+            repo: repo.map(str::to_string),
+        });
     }
 }
 
@@ -354,7 +369,7 @@ fn marks_deployed_when_the_running_version_has_the_merge() {
     assert!(!h.service.queue_active(&h.entry(1)));
 
     // まだ含まない版のあいだは、聞き直さない。
-    *h.deployer.running.lock().unwrap() = Some("d0".into());
+    h.deployer.run("d0");
     h.tick();
     h.tick();
     assert_eq!(h.github.repo.lock().unwrap().contains_calls, 1);
@@ -367,11 +382,41 @@ fn marks_deployed_when_the_running_version_has_the_merge() {
         .unwrap()
         .descendants
         .insert(("m1".into(), "m2".into()));
-    *h.deployer.running.lock().unwrap() = Some("m2".into());
+    h.deployer.run("m2");
     h.tick();
     let entry = h.entry(1);
     assert_eq!(entry.state, MergeQueueState::Deployed);
     assert_eq!(entry.message.as_deref(), Some("本番に入った（m2）"));
+}
+
+#[test]
+fn only_the_repo_the_running_version_was_built_from_is_observed() {
+    let h = harness();
+    h.open_pr(1);
+    h.enqueue(1);
+    set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+    h.tick();
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .descendants
+        .insert(("m1".into(), "m2".into()));
+    // ほかのリポジトリから作った版は、このリポジトリの件と比べない（GitHub にも聞かない）。
+    h.deployer.run_from("m2", Some("example/other-deck"));
+    h.tick();
+    assert_eq!(h.github.repo.lock().unwrap().contains_calls, 0);
+    assert_eq!(h.entry(1).state, MergeQueueState::Merged);
+    // 前の版の release.json（repo がない）でも、どのリポジトリと比べるか分からないので見ない。
+    h.deployer.run_from("m2", None);
+    h.tick();
+    assert_eq!(h.github.repo.lock().unwrap().contains_calls, 0);
+    assert_eq!(h.entry(1).state, MergeQueueState::Merged);
+    // 同じリポジトリ（大文字小文字は問わない）から作った版なら見る。
+    h.deployer.run_from("m2", Some("EXAMPLE/project-deck"));
+    h.tick();
+    assert_eq!(h.github.repo.lock().unwrap().contains_calls, 1);
+    assert_eq!(h.entry(1).state, MergeQueueState::Deployed);
 }
 
 #[test]
@@ -381,7 +426,7 @@ fn a_failed_version_check_does_not_stop_the_queue() {
     h.enqueue(1);
     set_pr(&h, 1, |pr| pr.state = PrState::Merged);
     h.tick();
-    *h.deployer.running.lock().unwrap() = Some("m1x".into());
+    h.deployer.run("m1x");
     h.github.repo.lock().unwrap().fail_contains = Some(SourceError::Failed("404".into()));
     h.open_pr(2);
     h.enqueue(2);
@@ -582,11 +627,49 @@ fn the_card_badge_shows_the_rank() {
 #[test]
 fn reads_the_release_from_the_executable_path() {
     let path = std::path::Path::new("/home/me/.local/share/deck/releases/abc123/bin/deck-service");
-    assert_eq!(release_of(path).as_deref(), Some("abc123"));
+    // 版の名前だけでは、版を作ったリポジトリは分からない。
+    assert_eq!(
+        release_of(path),
+        Some(RunningRelease {
+            commit: "abc123".into(),
+            repo: None,
+        })
+    );
     assert_eq!(
         release_of(std::path::Path::new("/usr/bin/deck-service")),
         None
     );
+    // deckctl の版の名前はコミットの形でないので、版のフォルダの release.json の commit を読む。
+    let home = tempfile::tempdir().unwrap();
+    let release = home.path().join("releases/2026-12-11-abc1234");
+    std::fs::create_dir_all(release.join("bin")).unwrap();
+    let exe = release.join("bin/deck-service");
+    assert_eq!(release_of(&exe), None);
+    // 前の版の release.json には repo がない。読みはするが、リポジトリは分からない。
+    std::fs::write(
+        release.join("release.json"),
+        r#"{ "version": "2026-12-11-abc1234", "commit": "abc1234def", "built_at": "x" }"#,
+    )
+    .unwrap();
+    assert_eq!(
+        release_of(&exe),
+        Some(RunningRelease {
+            commit: "abc1234def".into(),
+            repo: None,
+        })
+    );
+    std::fs::write(
+        release.join("release.json"),
+        r#"{ "version": "2026-12-11-abc1234", "commit": "abc1234def", "repo": "example/project-deck", "built_at": "x" }"#,
+    )
+    .unwrap();
+    let running = release_of(&exe).unwrap();
+    assert_eq!(running.repo.as_deref(), Some("example/project-deck"));
+    assert!(running.is_from(&repo()));
+    assert!(!running.is_from(&RepoRef {
+        owner: "example".into(),
+        name: "other".into(),
+    }));
 }
 
 #[test]
