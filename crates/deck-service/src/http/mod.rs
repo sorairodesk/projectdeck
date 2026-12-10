@@ -493,6 +493,8 @@ pub(crate) fn body_error_response(
     match error {
         BodyError::TooLarge => too_large_response(too_large()),
         BodyError::Stalled => error_response(invalid("本文が届かないので打ち切った".into())),
+        // `receive_thread_media` の全体の期限と同じ応答にする。
+        BodyError::TimedOut => error_response(invalid("本文の受け取りに時間がかかりすぎた".into())),
         BodyError::Broken(error) => error_response(invalid(format!("本文を読めない: {error}"))),
     }
 }

@@ -100,6 +100,109 @@ async fn image_and_video_uploads_over_the_limit_are_refused_while_reading() {
 }
 
 #[tokio::test]
+async fn video_uploads_over_the_limit_are_refused() {
+    let h = harness();
+    let video = MAX_VIDEO_BYTES as usize;
+    for path in [
+        "/v2/projects/p/threads?idempotency_key=a&title=t",
+        "/v2/projects/p/reports?idempotency_key=a&title=t",
+    ] {
+        // 申告が上限を超えていれば、読む前に断る。
+        let read = Arc::new(AtomicUsize::new(0));
+        let announced = Request::post(path)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CONTENT_LENGTH, video as u64 + 1)
+            .body(chunked_body(video + 1, read.clone()))
+            .unwrap();
+        too_large(h.raw(announced).await).await;
+        assert_eq!(read.load(Ordering::SeqCst), 0, "{path}");
+        // 申告のない本文は、上限を超えたところで読むのをやめる（64 KiB ずつ作るので、
+        // 200 MiB をまとめて持つことはない）。
+        refused_while_reading(
+            &h,
+            |read| post_chunked(path, "video/mp4", video + 1, read),
+            video,
+        )
+        .await;
+    }
+    assert_eq!(stored_thread_post_files(&h).len(), 0);
+}
+
+/// 雑音の PNG。圧縮が効かないので、ほぼ `side`×`side` バイトになる。
+fn noisy_png(side: u32) -> Vec<u8> {
+    let mut seed: u32 = 0x1234_5678;
+    let image = image::GrayImage::from_fn(side, side, |_, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        image::Luma([seed as u8])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+/// 全体の既定の上限（`DefaultBodyLimit` の 1 MiB）より大きくても、ルートの上限に入る本文は通る。
+#[tokio::test]
+async fn large_uploads_within_their_own_limits_still_succeed() {
+    let h = harness();
+    let over_default = 1 << 20;
+
+    // 約 2 MiB の写真の添付。
+    let png = noisy_png(1448);
+    assert!(png.len() > 2 * over_default - 64 * 1024, "{}", png.len());
+    let request = Request::post("/v2/attachments?idempotency_key=big")
+        .header(header::CONTENT_TYPE, "image/png")
+        .body(Body::from(png.clone()))
+        .unwrap();
+    let attached: AttachmentRef = read(h.raw(request).await).await;
+    assert_eq!(attached.size_bytes as usize, png.len());
+    assert_eq!((attached.width, attached.height), (1448, 1448));
+
+    // 約 2 MiB のスレッドの画像（申告のない本文でも）。
+    let mut image = PNG.to_vec();
+    image.resize(2 * over_default, 0);
+    for (key, announced) in [("t1", true), ("t2", false)] {
+        let mut request = Request::post(format!(
+            "/v2/projects/p/threads?idempotency_key={key}&title=t"
+        ))
+        .header(header::CONTENT_TYPE, "image/png");
+        let body = if announced {
+            request = request.header(header::CONTENT_LENGTH, image.len());
+            Body::from(image.clone())
+        } else {
+            let chunks: Vec<_> = image
+                .chunks(64 * 1024)
+                .map(|chunk| Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(chunk)))
+                .collect();
+            Body::from_stream(tokio_stream::iter(chunks))
+        };
+        let made: NewThread = read(h.raw(request.body(body).unwrap()).await).await;
+        let post = &made.first_post.id.0;
+        let media = bytes(h.get(&format!("/v2/thread-posts/{post}/media")).await).await;
+        assert_eq!(media.len(), image.len(), "{key}");
+    }
+
+    // JSON にすると約 1.5 MiB になる Vault の書類（改行が `\n` の 2 バイトになる）。
+    let request = CreateVaultDocRequest {
+        path: "big.md".into(),
+        text: "ab\n".repeat(VAULT_TEXT_MAX_BYTES / 3),
+        track: None,
+        idempotency_key: key("big"),
+    };
+    let body = serde_json::to_vec(&request).unwrap();
+    assert!(
+        body.len() > over_default + over_default / 3,
+        "{}",
+        body.len()
+    );
+    let created: VaultDoc = read(h.post("/v2/projects/p/vault/docs", &request).await).await;
+    assert_eq!(created.path, "big.md");
+}
+
+#[tokio::test]
 async fn unaccepted_image_types_are_refused_before_reading() {
     let h = harness();
     for path in [
@@ -150,8 +253,8 @@ async fn json_bodies_over_the_limit_are_refused_while_reading() {
         64 * 1024,
     )
     .await;
-    // Vault の書類（本文の 1 MiB を JSON にした分まで受ける）。
-    let vault = 2 * VAULT_TEXT_MAX_BYTES + 64 * 1024;
+    // Vault の書類（本文の 1 MiB を JSON にした分まで受ける。制御文字は 6 バイトになる）。
+    let vault = 6 * VAULT_TEXT_MAX_BYTES + 64 * 1024;
     for path in ["/v2/projects/p/vault/doc", "/v2/projects/p/vault/docs"] {
         refused_while_reading(&h, |read| post_chunked(path, json, vault + 1, read), vault).await;
     }
@@ -176,6 +279,16 @@ async fn a_vault_doc_of_the_maximum_size_still_fits() {
     };
     let created: VaultDoc = read(h.post("/v2/projects/p/vault/docs", &request).await).await;
     assert_eq!(created.path, "a.md");
+    // 制御文字だけの書類は、JSON にすると 6 倍（`\u0001`）になるが、それでも入る。
+    let request = CreateVaultDocRequest {
+        path: "c.md".into(),
+        text: "\u{1}".repeat(VAULT_TEXT_MAX_BYTES),
+        track: None,
+        idempotency_key: key("v2"),
+    };
+    assert!(serde_json::to_vec(&request).unwrap().len() > 6 * VAULT_TEXT_MAX_BYTES);
+    let created: VaultDoc = read(h.post("/v2/projects/p/vault/docs", &request).await).await;
+    assert_eq!(created.path, "c.md");
 }
 
 #[tokio::test]
