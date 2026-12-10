@@ -103,7 +103,7 @@ impl DotApproval {
 }
 
 /// 企画の1種類の書き込みの承認を変える（`POST /v2/dot-approvals`）。
-/// 画面で変えるための操作で、dot の MCP には出さない。
+/// 画面で変えるための操作で、統括エージェント向けの窓口には出さない。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SetDotApprovalRequest {

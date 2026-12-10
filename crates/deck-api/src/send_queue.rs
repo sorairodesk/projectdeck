@@ -5,7 +5,7 @@
 //! 書き直しと取り消しができる。
 //!
 //! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
-//! 入れない（`routes.json` と Swift のクライアントの照合に入れない）。パスは [`queue_paths`] に置く。
+//! 入れない（ルート一覧の見本と Swift のクライアントの照合に入れない）。パスは [`queue_paths`] に置く。
 //! Swift のアプリで使うときに、typeshare と `Route` に移す。
 
 use std::fmt;

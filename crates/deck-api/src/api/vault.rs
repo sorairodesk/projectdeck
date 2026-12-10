@@ -1,5 +1,5 @@
 lane_routes! {
-    /// Deck の Vault（企画ごとの書類の置き場所、#240）のルート。決まりは `vault.rs` の冒頭。
+    /// Deck の Vault（企画ごとの書類の置き場所）のルート。決まりは `vault.rs` の冒頭。
     pub enum VaultRoute {
         /// → [`crate::VaultList`]。企画の書類の一覧と、先にファイルがない Track の link。
         ListVault = (Get, "/v2/projects/{project}/vault", "list_vault"),

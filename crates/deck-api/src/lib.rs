@@ -3,7 +3,7 @@
 //!
 //! - I/O を持たない。WASM（`wasm32-unknown-unknown`）でもビルドできる。
 //! - 型には JSON Schema（schemars）と Swift の型（typeshare）を書き出すための注釈を付ける。
-//! - サービスの内部だけで使う型（SQLite の行、子プロセスの設定など）は、各 crate の `base.rs` に置く。
+//! - サービスの内部だけで使う型（SQLite の行、子プロセスの設定など）は、各 crate の内部に置く。
 //!
 //! # 型の決まり（Swift・JS と共有するため）
 //!

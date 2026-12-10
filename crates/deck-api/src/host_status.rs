@@ -130,7 +130,7 @@ pub enum HostJobKind {
     Session,
     /// GitHub Actions の self-hosted runner（子孫のプロセスを含む）。
     Ci,
-    /// サービスが動かしているほかのもの（`gh`、SSH のトンネル、Duet の窓口など）。
+    /// サービスが動かしているほかのもの（`gh`、SSH のトンネル、ほかのエージェントの窓口など）。
     Other,
 }
 

@@ -26,7 +26,7 @@
 //!   セッションの `freshness` の値が変わるときも（どちらの向きでも、`unobserved` との行き来も）、
 //!   サービスがその時刻に `SessionUpdated` を記録して上げる。
 //! - 上げない：`state` も `freshness` も変わらない再観測（`observed.at` だけの更新）。サービスは
-//!   `DeckStore::observe` で観測の時刻だけを保存する。クライアントに届く `observed.at` は、次にその
+//!   保存側で観測の時刻だけを保存する。クライアントに届く `observed.at` は、次にその
 //!   セッションの `SessionUpdated` が出るまで古いままでよい（表示の判断は `freshness` で行う）。
 //! - [`crate::DeckEvent::MessageDelta`] は `rev` を進めず、その時点の `rev` を入れて送る。記録せず、
 //!   `since` での再送もしない（途中経過は、あとから届く発言で置き換わるため）。
@@ -50,7 +50,7 @@ use typeshare::typeshare;
 /// 全体の版番号を返すヘッダー。
 pub const REV_HEADER: &str = "X-Deck-Rev";
 
-/// API のパスの先頭。旧実装の `/v1` と並べて動かすため、`/v2` から始める。
+/// API のパスの先頭。`/v2` から始める。
 pub const API_PREFIX: &str = "/v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -93,7 +93,7 @@ macro_rules! lane_routes {
                 }
             }
 
-            /// ルートの名前（snake_case）。JSON の見本 `routes.json` と Swift のクライアントの照合に使う。
+            /// ルートの名前（snake_case）。ルート一覧の見本と Swift のクライアントの照合に使う。
             pub fn name(self) -> &'static str {
                 match self {
                     $( $name::$variant => $rname, )+

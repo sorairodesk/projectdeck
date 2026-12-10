@@ -352,7 +352,7 @@ fn one_line(text: &str) -> String {
         .collect()
 }
 
-/// 指示メモを AI に渡す文（Markdown）。サービスが dot に送る文と、deck-pick がコピーして Duet などに
+/// 指示メモを AI に渡す文（Markdown）。サービスが dot に送る文と、deck-pick がコピーしてほかのエージェントなどに
 /// 貼る写しは、この関数で作る。`note` が `None`（保存する前の写し）なら、末尾の指示メモの番号を省く。
 pub fn ui_note_prompt(text: &str, pick: &UiPick, note: Option<&UiNoteId>) -> String {
     let page = &pick.page;
