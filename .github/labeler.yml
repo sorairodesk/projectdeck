@@ -1,0 +1,35 @@
+# PR の変更パスから area ラベルを自動付与する
+area:deck-agent:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-agent/**"
+area:deck-api:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-api/**"
+area:deck-cli:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-cli/**"
+area:deck-pick:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-pick/**"
+area:deck-service:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-service/**"
+area:deck-sources:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-sources/**"
+area:deck-store:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-store/**"
+area:deck-ui:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-ui/**"
+area:deck-web:
+  - changed-files:
+      - any-glob-to-any-file: "crates/deck-web/**"
+ci:
+  - changed-files:
+      - any-glob-to-any-file: ".github/**"
+documentation:
+  - changed-files:
+      - any-glob-to-any-file: "docs/**"
+      - any-glob-to-any-file: "**/*.md"
