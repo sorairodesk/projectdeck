@@ -5,5 +5,50 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# 架空の見本のデータで画面を出す（`?demo`）。通常のビルドには入れない。
+demo = []
+# ローカルの画面に出す native の窓（`deck-window`）。Web の閲覧窓口には入らない。
+window = ["dep:eframe"]
+
+[[bin]]
+name = "deck-window"
+path = "src/bin/deck-window.rs"
+required-features = ["window"]
+
+[dependencies]
+deck-api.workspace = true
+egui = { version = "0.37.0", default-features = false, features = ["default_fonts"] }
+serde_json.workspace = true
+# 企画のアイコン（PNG と JPEG）を画素にする。サービスが受け付ける2種類だけを入れる。
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { workspace = true, features = ["gzip"] }
+# Wayland（GNOME）だけを対象にし、描画は OpenGL（glow）にする。X11 と wgpu は入れない。
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland"], optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortSignal",
+    "Document",
+    "EventSource",
+    "Headers",
+    "HtmlCanvasElement",
+    "Location",
+    "MessageEvent",
+    "Request",
+    "RequestInit",
+    "Response",
+    "Window",
+] }
+
 [lints]
 workspace = true

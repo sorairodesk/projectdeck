@@ -72,3 +72,5 @@ jobs:
         run: cargo check -p deck-api --target wasm32-unknown-unknown --locked
       - name: deck-pick の WASM ビルド確認
         run: cargo check -p deck-pick --target wasm32-unknown-unknown --features page --locked
+      - name: deck-ui の WASM ビルド確認
+        run: cargo check -p deck-ui --target wasm32-unknown-unknown --locked
