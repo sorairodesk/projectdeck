@@ -177,6 +177,19 @@ fn resume_and_fork() {
 
     spec.start = StartFrom::Resume(SessionId("--dangerously-skip-permissions".into()));
     assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
+    // 引数に紛れ込める形（空白、パスの区切り、空）も断る。
+    for id in ["a b", "../x", "", "x;rm"] {
+        spec.start = StartFrom::Resume(SessionId(id.into()));
+        assert!(
+            matches!(claude_args(&spec), Err(AgentError::Spawn(_))),
+            "{id:?}"
+        );
+        spec.start = StartFrom::Fork(SessionId(id.into()));
+        assert!(
+            matches!(claude_args(&spec), Err(AgentError::Spawn(_))),
+            "{id:?}"
+        );
+    }
 }
 
 #[test]

@@ -520,3 +520,17 @@ async fn files_changed_outside_are_picked_up() {
     let names: Vec<_> = tags.tags.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(names, ["新"]);
 }
+
+#[tokio::test]
+async fn project_ids_that_climb_out_are_refused() {
+    let h = harness();
+    // URL の中で戻せば `..` になる ID でも、書類の置き場所の外には届かない。
+    for project in ["%2e%2e", "..", "%2E%2E%2Fdocs", "-x"] {
+        let response = h.get(&format!("/v2/projects/{project}/vault")).await;
+        assert!(
+            response.status().is_client_error(),
+            "{project}: {}",
+            response.status()
+        );
+    }
+}

@@ -49,10 +49,10 @@ const SESSION_ENV: [&str; 13] = [
 /// `claude -p` の引数。プロンプトは引数でなく stdin に書く。
 pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
     if let StartFrom::Resume(id) | StartFrom::Fork(id) = &spec.start
-        && (id.0.is_empty() || id.0.starts_with('-'))
+        && !deck_api::is_plain_id(&id.0)
     {
-        // `-` で始まる値は別の指定として読まれる。
-        return Err(AgentError::Spawn(format!("セッション ID が不正: {id}")));
+        // `-` で始まる値は別の指定として読まれ、空白や記号は SSH の先で別の語になりうる。
+        return Err(AgentError::Spawn(format!("セッション ID が不正: {id:?}")));
     }
     let mut args: Vec<String> = [
         "-p",
