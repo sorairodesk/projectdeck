@@ -1,6 +1,15 @@
 //! `Vault` の区画の HTTP の振り分け。
 
 use super::*;
+use crate::limits::VAULT_BODY_MAX;
+
+/// 書類の作成と保存の本文の上限。本文の JSON の文字列は、書類の上限より長くなる。
+pub(super) fn body_limit(route: VaultRoute) -> Option<usize> {
+    match route {
+        VaultRoute::CreateVaultDoc | VaultRoute::SaveVaultDoc => Some(VAULT_BODY_MAX),
+        _ => None,
+    }
+}
 
 pub(super) fn dispatch(
     service: &Arc<Service>,

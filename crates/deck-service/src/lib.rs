@@ -28,6 +28,7 @@ mod devices;
 mod duet;
 mod host_status;
 mod http;
+mod limits;
 mod mcp;
 mod media;
 mod orca;

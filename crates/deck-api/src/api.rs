@@ -10,7 +10,10 @@
 //!   再接続は `Last-Event-ID` か `?since=`。サービスは出来事がなくても30秒ごとに SSE のコメント行
 //!   （`: keep-alive`）を送る。`?ping=true` なら代わりに15秒ごとに `event: ping`（`data: 1`）を送る
 //!   （ブラウザの EventSource はコメント行を出来事にしないため。Web 版が使う）。
-//! - 失敗は [`ApiError`] の JSON と [`ApiErrorKind::http_status`] の状態で返す。
+//! - 失敗は [`ApiError`] の JSON と [`ApiErrorKind::http_status`] の状態で返す。例外は、本文の
+//!   大きさの上限を超えた要求（413）と受けない `Content-Type`（415）で、どちらも `kind` は `invalid`。
+//!   上限はルートごとに決め（JSON は既定で 1 MiB、画像・動画は形式ごと）、申告のない本文も受け取り
+//!   ながら数えて、超えたところで読むのをやめる。
 //! - 書き込みの要求は `idempotency_key` を持ち、同じ鍵の再送は最初の結果を返す。企画の Active・種類のタグ・
 //!   アイコンの書き込みは値を置き換えるだけで、同じ要求を何度送っても同じ結果になるので、鍵を持たない。
 //! - 報告の投稿と取得だけは本文が JSON ではない（`report.rs`）。UI pick の画像の投稿と取得も

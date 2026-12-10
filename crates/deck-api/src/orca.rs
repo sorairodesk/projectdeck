@@ -153,7 +153,8 @@ pub enum OrcaAgentRole {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OrcaWorkspace {
     pub name: String,
-    /// このサービスのホストでの絶対パス。
+    /// このサービスのホストでの場所。ホームフォルダの下は `~/…` の形にし、絶対パスは出さない
+    /// （ホームの外はそのまま）。
     pub path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,

@@ -147,7 +147,8 @@ pub struct AgentSession {
     /// そのため `AgentSession` は単独で返さず、必ず時刻を持つ応答に入れて返す。
     pub freshness: Freshness,
     pub host: HostId,
-    /// 作業フォルダ。
+    /// 作業フォルダ（サービスの PC か端末の絶対パス）。サービスの中でだけ使い、HTTP の応答（状態・
+    /// 出来事・セッション）には入れない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

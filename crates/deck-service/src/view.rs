@@ -1,8 +1,8 @@
 //! 応答を詳細度（`detail`）に合わせる。保存は省かない本文を持ち、返すときに省く。
 
 use deck_api::{
-    BlockBody, BlockId, ContentBlock, ConversationMessage, DeckEvent, Detail, OmitReason,
-    OmittedBlock, Truncation, WorkDetail,
+    AgentSession, BlockBody, BlockId, ContentBlock, ConversationMessage, DeckEvent, Detail,
+    OmitReason, OmittedBlock, SessionResponse, StateSnapshot, Truncation, WorkDetail,
 };
 
 use crate::attention;
@@ -58,9 +58,30 @@ pub(crate) fn event(mut event: DeckEvent, detail: Detail) -> Option<DeckEvent> {
         DeckEvent::MessageDelta(_) if detail == Detail::Summary => return None,
         DeckEvent::MessageAppended(appended) => message(appended, detail),
         DeckEvent::AttentionOpened(item) => attention::decorate(item),
+        DeckEvent::SessionUpdated(updated) => session(updated),
         _ => {}
     }
     Some(event)
+}
+
+/// HTTP で返すセッションから、サービスの PC の中のことを外す（#19）。
+///
+/// 作業フォルダ（`cwd`）はサービスの PC（か端末）の絶対パスで、利用者の名前やフォルダの構成が
+/// 分かる。画面（deck-web、deck-ui）もアプリも使わないので返さない。保存と内部の処理（再開、fork、
+/// worktree の片付け）と、dot・Duet の MCP（loopback）にはそのまま残す。
+pub(crate) fn session(session: &mut AgentSession) {
+    session.cwd = None;
+}
+
+/// [`session`] を、状態の全体に当てる。
+pub(crate) fn snapshot(snapshot: &mut StateSnapshot) {
+    snapshot.sessions.iter_mut().for_each(session);
+}
+
+/// [`session`] を、セッション1つの応答に当てる。
+pub(crate) fn session_response(mut response: SessionResponse) -> SessionResponse {
+    session(&mut response.session);
+    response
 }
 
 pub(crate) fn work_detail(work: &mut WorkDetail, detail: Detail) {

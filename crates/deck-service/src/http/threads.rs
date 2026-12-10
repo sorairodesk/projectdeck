@@ -1,6 +1,7 @@
 //! `Threads` の区画の HTTP の振り分け。
 
 use super::*;
+use crate::limits::THREAD_TEXT_BODY_MAX;
 
 /// 本文が大きいので、まとめて読まずにファイルへ流す handler を持つルート。
 pub(super) fn special(route: ThreadRoute) -> Option<axum::routing::MethodRouter<Arc<Service>>> {
@@ -73,16 +74,15 @@ async fn create_thread_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     if content_type == "application/json" {
-        let result: Result<_, ApiError> = async {
-            let mut stream = body.into_data_stream();
-            let mut data = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| invalid(format!("本文を読めない: {e}")))?;
-                data.extend_from_slice(&chunk);
-                if data.len() > 64 * 1024 {
-                    return Err(invalid("本文が大きすぎる".to_string()));
-                }
+        let data = match read_limited(body, &headers, THREAD_TEXT_BODY_MAX).await {
+            Ok(data) => data,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(THREAD_TEXT_BODY_MAX))
+                });
             }
+        };
+        let result: Result<_, ApiError> = async {
             let req: CreateTextThreadRequest =
                 serde_json::from_slice(&data).map_err(|e| invalid(e.to_string()))?;
             let thread = spawn_blocking(move || service.create_text_thread(&project, &req))
@@ -116,16 +116,15 @@ async fn add_thread_post_handler(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
     if content_type == "application/json" {
-        let result: Result<_, ApiError> = async {
-            let mut stream = body.into_data_stream();
-            let mut data = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| invalid(format!("本文を読めない: {e}")))?;
-                data.extend_from_slice(&chunk);
-                if data.len() > 64 * 1024 {
-                    return Err(invalid("本文が大きすぎる".to_string()));
-                }
+        let data = match read_limited(body, &headers, THREAD_TEXT_BODY_MAX).await {
+            Ok(data) => data,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(THREAD_TEXT_BODY_MAX))
+                });
             }
+        };
+        let result: Result<_, ApiError> = async {
             let req: AddTextPostRequest =
                 serde_json::from_slice(&data).map_err(|e| invalid(e.to_string()))?;
             let post = spawn_blocking(move || service.add_text_post(&thread, &req))

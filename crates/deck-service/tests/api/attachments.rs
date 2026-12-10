@@ -35,7 +35,6 @@ async fn images_are_checked_stored_and_served() {
     for (content_type, body) in [
         ("image/png", b"not an image".to_vec()),
         ("image/jpeg", png.clone()),
-        ("image/png", vec![0; MAX_IMAGE_BYTES as usize + 1]),
         ("image/heic", png.clone()),
     ] {
         error(
@@ -44,6 +43,15 @@ async fn images_are_checked_stored_and_served() {
         )
         .await;
     }
+    too_large(
+        h.raw(upload(
+            "bad",
+            "image/png",
+            vec![0; MAX_IMAGE_BYTES as usize + 1],
+        ))
+        .await,
+    )
+    .await;
     let gif = h.raw(upload("g", "image/gif", png.clone())).await;
     assert_eq!(gif.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 

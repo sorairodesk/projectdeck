@@ -715,6 +715,25 @@ pub async fn error(response: Response, kind: ApiErrorKind) {
     assert_eq!(error.kind, kind, "{}", error.message);
 }
 
+/// 本文の大きさの上限で断った書き込み（413、`kind` は `invalid`）。
+pub async fn too_large(response: Response) {
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(error.kind, ApiErrorKind::Invalid, "{}", error.message);
+}
+
+/// `Content-Length` を付けずに少しずつ送る本文（chunked）。中身は `size` バイトの 0。
+/// 読まれた量を `read` に足すので、上限を超えたところで読むのをやめたかを確かめられる。
+pub fn chunked_body(size: usize, read: Arc<AtomicUsize>) -> Body {
+    const CHUNK: usize = 64 * 1024;
+    let chunks = (0..size.div_ceil(CHUNK)).map(move |index| {
+        let length = CHUNK.min(size - index * CHUNK);
+        read.fetch_add(length, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0u8; length]))
+    });
+    Body::from_stream(tokio_stream::iter(chunks))
+}
+
 /// 本文の種類で断った書き込み（415、`kind` は `invalid`）。
 pub async fn unsupported(response: Response) {
     assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
