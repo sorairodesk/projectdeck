@@ -227,12 +227,14 @@ fn sync(
 }
 
 /// 企画のフォルダの中のファイルを、symlink をたどらずに開いて読む。歩いたあとに途中を差し替えられても、
-/// 外のファイルの中身を索引（検索の抜き出し）に入れない。
+/// 外のファイルの中身を索引（検索の抜き出し）に入れない。歩いたあとに上限を超えて伸びていれば読まない。
 fn read_beneath(dir: &Path, path: &str) -> Option<Vec<u8>> {
-    let (mut file, _) = open_beneath(dir, path, path).ok()?;
+    let (file, _) = open_beneath(dir, path, path).ok()?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    file.take(VAULT_TEXT_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= VAULT_TEXT_MAX_BYTES).then_some(bytes)
 }
 
 /// ファイルを読んで索引に入れるものにする。文章の種類で上限までの大きさなら本文を、Markdown ならリンクと

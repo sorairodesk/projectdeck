@@ -20,7 +20,8 @@
 //! # 書類の置き場所
 //!
 //! 企画の書類は `<data_dir>/docs/<企画の ID>/` に置く（Vault の置き場所）。パスは
-//! [`check_doc_path`] を通し、symlink をたどらない。
+//! [`check_doc_path`] を通し、symlink をたどらない。確かめたあとは Vault と同じく `doc_files.rs` の
+//! ハンドルで開き直して読み書きするので、途中を symlink へ差し替えられても置き場所の外を読み書きしない。
 //!
 //! # トークン
 //!
@@ -37,6 +38,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::doc_files::{keep_history, open_beneath, open_dir_beneath, split_path};
 use super::dot_questions::{Ask, parse_ask};
 use super::dot_writes::same_repo;
 use super::*;
@@ -292,20 +294,13 @@ fn check_project_dir(project: &ProjectId) -> Result<(), ApiError> {
     }
 }
 
-/// 書類のファイルの場所。途中に symlink があれば断る。`create` なら、なかった親のフォルダを作る。
-fn doc_file(
-    root: &Path,
-    project: &ProjectId,
-    path: &str,
-    create: bool,
-) -> Result<PathBuf, ApiError> {
+/// 書類のファイルの場所。途中に symlink があれば断る。ここで確かめたパスはそのまま使わず、
+/// `doc_files.rs` のハンドルで開き直す。
+fn doc_file(root: &Path, project: &ProjectId, path: &str) -> Result<PathBuf, ApiError> {
     check_project_dir(project)?;
     check_doc_path(path)?;
     let parts: Vec<&str> = path.split('/').collect();
     let mut current = root.join(&project.0);
-    if create {
-        fs::create_dir_all(&current).map_err(internal)?;
-    }
     no_symlink(root)?;
     no_symlink(&current)?;
     for (index, part) in parts.iter().enumerate() {
@@ -322,11 +317,7 @@ fn doc_file(
                 return Err(invalid(format!("{path} はフォルダ")));
             }
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if create && !last {
-                    fs::create_dir(&current).map_err(internal)?;
-                }
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(internal(error)),
         }
     }
@@ -884,8 +875,8 @@ impl Service {
         let linked: Vec<Value> = track_docs(&scoped.track)
             .into_iter()
             .map(|path| {
-                let exists = doc_file(&access.docs_root, project, &path, false)
-                    .is_ok_and(|file| file.is_file());
+                let exists =
+                    doc_file(&access.docs_root, project, &path).is_ok_and(|file| file.is_file());
                 json!({ "path": path, "exists": exists })
             })
             .collect();
@@ -906,21 +897,30 @@ impl Service {
     fn cloud_read_doc(&self, scoped: &Scoped, arguments: &Value) -> Result<Value, ApiError> {
         let access = self.cloud_access()?;
         let path = text_arg(arguments, "path")?;
-        let file = doc_file(&access.docs_root, &scoped.track.project, path, false)?;
+        let project = &scoped.track.project;
+        doc_file(&access.docs_root, project, path)?;
         Self::doc_allowed(scoped, path, true)?;
-        let meta = match fs::metadata(&file) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Ok(json!({ "path": path, "exists": false, "version": Value::Null }));
-            }
-            Err(error) => return Err(internal(error)),
-        };
+        // 確かめたパスを、置き場所から symlink をたどらずに開き直して読む。
+        let (file, meta) =
+            match open_beneath(&access.docs_root, &format!("{}/{path}", project.0), path) {
+                Ok(opened) => opened,
+                Err(error) if error.kind == ApiErrorKind::NotFound => {
+                    return Ok(json!({ "path": path, "exists": false, "version": Value::Null }));
+                }
+                Err(error) => return Err(error),
+            };
+        let too_large = || invalid(format!("{path} は {DOC_READ_MAX_BYTES} バイトより大きい"));
         if meta.len() > DOC_READ_MAX_BYTES {
-            return Err(invalid(format!(
-                "{path} は {DOC_READ_MAX_BYTES} バイトより大きい"
-            )));
+            return Err(too_large());
         }
-        let bytes = fs::read(&file).map_err(internal)?;
+        // 開いたあとに伸びても、上限の次の1バイトまでしか読まない。
+        let mut bytes = Vec::new();
+        file.take(DOC_READ_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(internal)?;
+        if bytes.len() as u64 > DOC_READ_MAX_BYTES {
+            return Err(too_large());
+        }
         let text = String::from_utf8(bytes.clone())
             .map_err(|_| invalid(format!("{path} は UTF-8 の文章ではない")))?;
         Ok(json!({
@@ -943,11 +943,20 @@ impl Service {
         let expected = arguments["version"].as_str();
         let project = &scoped.track.project;
         // 先に、作らずに場所を確かめる（範囲の外にフォルダを作らない）。
-        let file = doc_file(&access.docs_root, project, path, false)?;
-        let current = match fs::read(&file) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(internal(error)),
+        doc_file(&access.docs_root, project, path)?;
+        // 確かめたパスの書類のフォルダを、置き場所から symlink をたどらずに開き直し、今の中身も置き換えも
+        // そのハンドルの上で行う。
+        let (folders, name) = split_path(path);
+        let mut parts = vec![project.0.as_str()];
+        parts.extend(folders);
+        let dir = match open_dir_beneath(&access.docs_root, &parts, path, false) {
+            Ok(dir) => Some(dir),
+            Err(error) if error.kind == ApiErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        let current = match &dir {
+            Some(dir) => dir.read(name)?,
+            None => None,
         };
         Self::doc_allowed(scoped, path, current.is_some())?;
         let now = self.clock.now();
@@ -976,24 +985,26 @@ impl Service {
             }
             (None, None) => {}
         }
-        let file = doc_file(&access.docs_root, project, path, true)?;
+        let dir = match dir {
+            Some(dir) => dir,
+            None => open_dir_beneath(&access.docs_root, &parts, path, true)?,
+        };
         if let Some(bytes) = &current {
-            let history = access
-                .docs_root
-                .join(".history")
-                .join(&project.0)
-                .join(format!("{path}@{}-{}", now.unix_secs(), doc_version(bytes)));
-            if let Some(parent) = history.parent() {
-                fs::create_dir_all(parent).map_err(internal)?;
-            }
-            fs::write(&history, bytes).map_err(internal)?;
+            keep_history(
+                &access.docs_root,
+                &project.0,
+                path,
+                bytes,
+                &doc_version(bytes),
+                now.unix_secs(),
+            )?;
         }
-        let tmp = file.with_file_name(format!(
-            ".{}.cloud-tmp",
-            file.file_name().and_then(|n| n.to_str()).unwrap_or("doc")
-        ));
-        fs::write(&tmp, text.as_bytes()).map_err(internal)?;
-        fs::rename(&tmp, &file).map_err(internal)?;
+        let tmp = format!(".{name}.cloud-tmp");
+        dir.write_tmp(&tmp, text.as_bytes())?;
+        if let Err(error) = dir.replace(&tmp, name) {
+            let _ = dir.remove(&tmp);
+            return Err(internal(error));
+        }
         eprintln!(
             "deck-service: クラウドのエージェントが書類を書いた: {project}/{path}（Track {}）",
             scoped.track.id
@@ -1203,17 +1214,18 @@ mod tests {
             "a\\b",
             "%2e%2e/x",
         ] {
-            assert!(doc_file(&root, &project, bad, true).is_err(), "{bad}");
+            assert!(doc_file(&root, &project, bad).is_err(), "{bad}");
         }
-        assert!(doc_file(&root, &ProjectId("../x".into()), "a.md", true).is_err());
-        let ok = doc_file(&root, &project, "notes/a.md", true).unwrap();
+        assert!(doc_file(&root, &ProjectId("../x".into()), "a.md").is_err());
+        let ok = doc_file(&root, &project, "notes/a.md").unwrap();
         assert!(ok.starts_with(root.join("PD-DEV-0001")));
         #[cfg(unix)]
         {
             let outside = dir.path().join("outside");
             fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(root.join("PD-DEV-0001")).unwrap();
             std::os::unix::fs::symlink(&outside, root.join("PD-DEV-0001").join("link")).unwrap();
-            assert!(doc_file(&root, &project, "link/x.md", true).is_err());
+            assert!(doc_file(&root, &project, "link/x.md").is_err());
             assert!(!outside.join("x.md").exists());
         }
     }

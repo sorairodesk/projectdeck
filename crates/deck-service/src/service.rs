@@ -42,6 +42,7 @@ pub use cloud::{
     CloudReads, CommandLauncher, TokenCheck,
 };
 mod devices;
+mod doc_files;
 mod dot_go_ahead;
 mod dot_questions;
 mod dot_slack;
