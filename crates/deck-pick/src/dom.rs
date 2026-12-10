@@ -129,7 +129,7 @@ pub fn new_key() -> IdempotencyKey {
 
 /// 文をクリップボードに入れる。押した操作の中で呼ぶ。
 ///
-/// `navigator.clipboard` は安全な文脈（https と localhost）にしかない。Tailscale の http で開いた
+/// `navigator.clipboard` は安全な文脈（https と localhost）にしかない。http で開いた
 /// 画面にはないので、そのときは隠した textarea を選んで `execCommand("copy")` で写す。
 pub fn copy_text(text: &str) -> Copy {
     use js_sys::{Function, Promise, Reflect};

@@ -63,7 +63,7 @@ pub fn quote_markdown(page: &PageContext, element: &PickedElement) -> String {
     } else {
         lines.push(format!(
             "**部品**：{}",
-            chain_parts(&element.ui_marks).join(" › ")
+            one_line(&chain_parts(&element.ui_marks).join(" › "))
         ));
     }
     if !element.text.trim().is_empty() {
