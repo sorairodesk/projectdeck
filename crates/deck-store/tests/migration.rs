@@ -1,0 +1,600 @@
+//! V8 から最新の版への移行と、下書き操作の確かめ。
+
+use deck_api::*;
+use deck_store::{DeckStore, EventsSince, SchemaVersion, SqliteStore, StoreError, StoreLocation};
+
+fn at() -> Timestamp {
+    Timestamp::from_unix_secs(1_796_117_400).unwrap()
+}
+
+fn at2() -> Timestamp {
+    Timestamp::from_unix_secs(1_796_117_500).unwrap()
+}
+
+fn at3() -> Timestamp {
+    Timestamp::from_unix_secs(1_796_117_600).unwrap()
+}
+
+fn project() -> DeckEvent {
+    DeckEvent::ProjectUpdated(ProjectSummary {
+        active: true,
+        icon_version: None,
+        id: ProjectId("p".into()),
+        name: "企画".into(),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        kinds: vec![],
+        tone: None,
+        repos: vec![],
+        updated_at: None,
+    })
+}
+
+fn report(
+    id: &str,
+    content_type: &str,
+    kind: ReportMediaKind,
+    posted_at: Timestamp,
+) -> ProgressReport {
+    ProgressReport {
+        id: ReportId(id.into()),
+        project: ProjectId("p".into()),
+        title: format!("報告 {id}"),
+        summary: format!("本文 {id}"),
+        author: Some("agent".into()),
+        posted_at,
+        media: ReportMedia {
+            kind,
+            content_type: content_type.into(),
+            size_bytes: 100,
+            width: 800,
+            height: 600,
+        },
+        links: vec![],
+    }
+}
+
+#[test]
+fn v8_reports_are_migrated_to_v9_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+
+    // V8 データベースを作って報告を3件入れる（画像・動画・JPEG）。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 8).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(8));
+        store.commit(at(), vec![project()]).unwrap();
+        store
+            .commit(
+                at(),
+                vec![DeckEvent::ReportPosted(report(
+                    "r1",
+                    "image/png",
+                    ReportMediaKind::Image,
+                    at(),
+                ))],
+            )
+            .unwrap();
+        store
+            .commit(
+                at2(),
+                vec![DeckEvent::ReportPosted(report(
+                    "r2",
+                    "video/mp4",
+                    ReportMediaKind::Video,
+                    at2(),
+                ))],
+            )
+            .unwrap();
+        store
+            .commit(
+                at3(),
+                vec![DeckEvent::ReportPosted(report(
+                    "r3",
+                    "image/jpeg",
+                    ReportMediaKind::Image,
+                    at3(),
+                ))],
+            )
+            .unwrap();
+    }
+
+    // V9 移行を当てる（SqliteStore::open は全移行を当てる）。
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(
+        store.schema_version().unwrap(),
+        SchemaVersion(22),
+        "user_version が 22 になる"
+    );
+
+    let state = store.state().unwrap();
+
+    // 報告3件がスレッドになっている。
+    assert_eq!(state.threads.len(), 3, "スレッドの数");
+    // reports テーブルはそのまま残る（state.reports も 3 件）。
+    assert_eq!(state.reports.len(), 3, "元の reports テーブルはそのまま");
+
+    // 各スレッドの中身を確かめる。
+    for (id, expected_kind) in [
+        ("r1", ReportMediaKind::Image),
+        ("r2", ReportMediaKind::Video),
+        ("r3", ReportMediaKind::Image),
+    ] {
+        let page = store.thread(&ThreadId(id.into())).unwrap();
+        assert_eq!(page.id.0, id, "スレッド ID");
+        assert_eq!(page.project, ProjectId("p".into()), "企画 ID");
+        assert_eq!(page.title, format!("報告 {id}"), "スレッドの題");
+        assert_eq!(page.posts.len(), 1, "投稿は1件");
+        let post = &page.posts[0];
+        assert_eq!(post.id.0, id, "投稿 ID（報告の ID と同じ）");
+        assert_eq!(post.thread.0, id, "スレッド ID の参照");
+        assert_eq!(post.pos, 0, "最初の投稿は 0 番");
+        assert_eq!(post.body, format!("本文 {id}"), "summary → body");
+        assert_eq!(post.author.as_deref(), Some("agent"), "author");
+        let media = post.media.as_ref().expect("メディアがある");
+        assert_eq!(media.kind, expected_kind, "メディアの種類");
+    }
+
+    // 一覧の最終投稿の新しい順を確かめる（r3 が一番新しい）。
+    let list_ids: Vec<_> = state.threads.iter().map(|t| t.id.0.as_str()).collect();
+    assert_eq!(list_ids, ["r3", "r2", "r1"], "最終投稿の新しい順");
+
+    // latest_post_id が各スレッド自身の投稿 ID と一致する。
+    for item in &state.threads {
+        assert_eq!(
+            item.latest_post_id.0, item.id.0,
+            "latest_post_id = スレッド ID"
+        );
+    }
+
+    // events_since は元の report_posted 出来事を返す（移行しても出来事は変わらない）。
+    let events = match store.events_since(Rev(0), 100).unwrap() {
+        EventsSince::Events(events) => events,
+        EventsSince::Gap { .. } => panic!("gap が返った"),
+    };
+    // 企画1 + 報告3 = 4件
+    assert_eq!(events.len(), 4);
+    let report_events: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.event, DeckEvent::ReportPosted(_)))
+        .collect();
+    assert_eq!(report_events.len(), 3, "report_posted 出来事が3件");
+}
+
+#[test]
+fn thread_created_and_post_added_events_are_in_events_since() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(22));
+
+    // 企画とスレッドを作る。
+    store.commit(at(), vec![project()]).unwrap();
+    let thread_id = ThreadId("th-test".into());
+    let post_id = ThreadPostId("tp-test-0".into());
+    let post2_id = ThreadPostId("tp-test-1".into());
+    let new_thread = NewThread {
+        thread: thread_id.clone(),
+        project: ProjectId("p".into()),
+        title: "スレッドの題".into(),
+        created_at: at(),
+        first_post: ThreadPost {
+            id: post_id.clone(),
+            thread: thread_id.clone(),
+            pos: 0,
+            body: "最初の投稿".into(),
+            author: None,
+            media: None,
+            draft: None,
+            posted_at: at(),
+        },
+        anchor: None,
+    };
+    store
+        .commit(at(), vec![DeckEvent::ThreadCreated(new_thread)])
+        .unwrap();
+
+    // 投稿を追加する。
+    let post2 = ThreadPost {
+        id: post2_id.clone(),
+        thread: thread_id.clone(),
+        pos: 1,
+        body: "2番目の投稿".into(),
+        author: Some("user".into()),
+        media: None,
+        draft: None,
+        posted_at: at2(),
+    };
+    store
+        .commit(at2(), vec![DeckEvent::ThreadPostAdded(post2)])
+        .unwrap();
+
+    // events_since でスレッドの出来事が読める。
+    let events = match store.events_since(Rev(0), 100).unwrap() {
+        EventsSince::Events(events) => events,
+        EventsSince::Gap { .. } => panic!("gap"),
+    };
+    assert_eq!(
+        events.len(),
+        3,
+        "企画1 + thread_created + thread_post_added"
+    );
+
+    let thread_event = events
+        .iter()
+        .find(|e| matches!(e.event, DeckEvent::ThreadCreated(_)))
+        .expect("thread_created がある");
+    if let DeckEvent::ThreadCreated(ref nt) = thread_event.event {
+        assert_eq!(nt.thread, thread_id);
+        assert_eq!(nt.first_post.id, post_id);
+    }
+
+    let post_event = events
+        .iter()
+        .find(|e| matches!(e.event, DeckEvent::ThreadPostAdded(_)))
+        .expect("thread_post_added がある");
+    if let DeckEvent::ThreadPostAdded(ref p) = post_event.event {
+        assert_eq!(p.id, post2_id);
+        assert_eq!(p.thread, thread_id);
+        assert_eq!(p.pos, 1);
+        assert_eq!(p.body, "2番目の投稿");
+    }
+}
+
+#[test]
+fn v9_to_v10_adds_thread_post_drafts_table() {
+    // V9 データベースを作り、V10 移行が当たることと thread_post_drafts テーブルが使えることを確かめる。
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(22));
+
+    // 投稿を作り、下書きを保存・確認できる。
+    let thread_id = ThreadId("th-draft-test".into());
+    let post_id = ThreadPostId("tp-draft-test".into());
+    let new_thread = NewThread {
+        thread: thread_id.clone(),
+        project: ProjectId("p".into()),
+        title: "下書きのテスト".into(),
+        created_at: at(),
+        first_post: ThreadPost {
+            id: post_id.clone(),
+            thread: thread_id.clone(),
+            pos: 0,
+            body: "最初".into(),
+            author: None,
+            media: None,
+            draft: None,
+            posted_at: at(),
+        },
+        anchor: None,
+    };
+    store
+        .commit(at(), vec![DeckEvent::ThreadCreated(new_thread)])
+        .unwrap();
+
+    // 下書きを保存する。
+    let with_draft = ThreadPost {
+        id: post_id.clone(),
+        thread: thread_id.clone(),
+        pos: 0,
+        body: "最初".into(),
+        author: None,
+        media: None,
+        draft: Some(PostDraft {
+            text: "下書きの文".into(),
+            state: DraftState::Draft,
+            updated_at: at2(),
+        }),
+        posted_at: at(),
+    };
+    store
+        .commit(at2(), vec![DeckEvent::ThreadPostDraftUpdated(with_draft)])
+        .unwrap();
+
+    // 投稿を読み返すと draft が入っている。
+    let post = store.thread_post(&post_id).unwrap();
+    let draft = post.draft.expect("draft がある");
+    assert_eq!(draft.text, "下書きの文");
+    assert_eq!(draft.state, DraftState::Draft);
+
+    // 確認状態に更新する。
+    let confirmed = ThreadPost {
+        id: post_id.clone(),
+        thread: thread_id.clone(),
+        pos: 0,
+        body: "最初".into(),
+        author: None,
+        media: None,
+        draft: Some(PostDraft {
+            text: "下書きの文".into(),
+            state: DraftState::Confirmed,
+            updated_at: at3(),
+        }),
+        posted_at: at(),
+    };
+    store
+        .commit(at3(), vec![DeckEvent::ThreadPostDraftUpdated(confirmed)])
+        .unwrap();
+
+    let post = store.thread_post(&post_id).unwrap();
+    assert_eq!(post.draft.as_ref().unwrap().state, DraftState::Confirmed);
+
+    // events_since で thread_post_draft_updated が読める（イベントリプレイ）。
+    let events = match store.events_since(Rev(0), 100).unwrap() {
+        EventsSince::Events(events) => events,
+        EventsSince::Gap { .. } => panic!("gap"),
+    };
+    let draft_events: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.event, DeckEvent::ThreadPostDraftUpdated(_)))
+        .collect();
+    assert_eq!(draft_events.len(), 2, "下書き出来事が2件");
+    if let DeckEvent::ThreadPostDraftUpdated(ref p) = draft_events[0].event {
+        assert_eq!(p.draft.as_ref().unwrap().state, DraftState::Draft);
+    }
+    if let DeckEvent::ThreadPostDraftUpdated(ref p) = draft_events[1].event {
+        assert_eq!(p.draft.as_ref().unwrap().state, DraftState::Confirmed);
+    }
+}
+
+#[test]
+fn v10_to_v11_keeps_old_data_and_adds_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 10).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SchemaVersion(10));
+        store.commit(at(), vec![project()]).unwrap();
+    }
+    let mut store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(22));
+    let before = store.state().unwrap();
+    assert_eq!(before.rev, Rev(1));
+    assert_eq!(before.projects.len(), 1);
+    assert!(before.tracks.is_empty());
+
+    let id = TrackId("tr1".into());
+    let track = Track {
+        id: id.clone(),
+        project: ProjectId("p".into()),
+        title: "Track".into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![],
+        links: vec![],
+        created_at: at2(),
+        updated_at: at2(),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+    };
+    let binding = WorkBinding {
+        target: BindingTarget::Track(id),
+        session: SessionId("s".into()),
+    };
+    store
+        .commit(
+            at2(),
+            vec![
+                DeckEvent::TrackUpdated(track.clone()),
+                DeckEvent::BindingAdded(binding.clone()),
+            ],
+        )
+        .unwrap();
+    let after = store.state().unwrap();
+    assert_eq!(after.tracks, vec![track]);
+    assert_eq!(after.bindings, vec![binding]);
+}
+
+#[test]
+fn v15_to_v16_keeps_threads_and_drafts_in_the_project_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 15).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+    }
+    // 今の書き込みは V16 の列を使うので、V15 までのサービスが残す行は SQL で作る。
+    {
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        let (created, posted, drafted) = (at().unix_secs(), at2().unix_secs(), at3().unix_secs());
+        c.execute_batch(&format!(
+            "INSERT INTO events(rev, at, kind) VALUES (2, {created}, 'thread_created');
+             INSERT INTO threads(id, created_rev, project, title, created_at)
+                 VALUES ('th-old', 2, 'p', '移行前のスレッド', {created});
+             INSERT INTO thread_posts(id, event_rev, thread, pos, body, posted_at)
+                 VALUES ('tp-old-0', 2, 'th-old', 0, '最初の投稿', {created});
+             INSERT INTO events(rev, at, kind) VALUES (3, {posted}, 'thread_post_added');
+             INSERT INTO thread_posts(id, event_rev, thread, pos, body, author, posted_at)
+                 VALUES ('tp-old-1', 3, 'th-old', 1, '2番目の投稿', 'agent', {posted});
+             INSERT INTO events(rev, at, kind) VALUES (4, {drafted}, 'thread_post_draft_updated');
+             INSERT INTO thread_post_drafts(event_rev, post_id, text, state, updated_at)
+                 VALUES (4, 'tp-old-1', '移行前の下書き', 'confirmed', {drafted});"
+        ))
+        .unwrap();
+    }
+
+    let mut store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(22));
+    let id = ThreadId("th-old".into());
+    let anchor = ThreadAnchor::project(ProjectId("p".into()));
+
+    let page = store.thread(&id).unwrap();
+    assert_eq!(page.title, "移行前のスレッド");
+    assert_eq!(page.anchor, anchor);
+    assert_eq!(page.session, None);
+    let bodies: Vec<_> = page.posts.iter().map(|p| p.body.as_str()).collect();
+    assert_eq!(bodies, ["最初の投稿", "2番目の投稿"]);
+    let draft = page.posts[1].draft.as_ref().expect("下書きが残る");
+    assert_eq!(draft.text, "移行前の下書き");
+    assert_eq!(draft.state, DraftState::Confirmed);
+    let list = store.state().unwrap().threads;
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].anchor, anchor);
+    assert_eq!(list[0].post_count, 2);
+    let events = match store.events_since(Rev(1), 100).unwrap() {
+        EventsSince::Events(events) => events,
+        EventsSince::Gap { .. } => panic!("gap"),
+    };
+    assert!(matches!(
+        &events[0].event,
+        DeckEvent::ThreadCreated(new) if new.anchor.is_none()
+    ));
+    assert_eq!(events.len(), 3);
+
+    // 移行のあとに、Track のチャンネルの発言からスレッドを作り、セッションを1度だけ決められる。
+    let anchor = ThreadAnchor {
+        channel: ChannelRef::Track(TrackId("tr1".into())),
+        message: Some(MessageRef {
+            session: SessionId("s".into()),
+            seq: 3,
+        }),
+    };
+    let thread = ThreadId("th-new".into());
+    let new_thread = NewThread {
+        thread: thread.clone(),
+        project: ProjectId("p".into()),
+        title: "発言から".into(),
+        created_at: at3(),
+        first_post: ThreadPost {
+            id: ThreadPostId("tp-new-0".into()),
+            thread: thread.clone(),
+            pos: 0,
+            body: String::new(),
+            author: None,
+            media: None,
+            draft: None,
+            posted_at: at3(),
+        },
+        anchor: Some(anchor.clone()),
+    };
+    let started = DeckEvent::ThreadSessionStarted(ThreadSession {
+        thread: thread.clone(),
+        session: SessionId("forked".into()),
+    });
+    let events = vec![DeckEvent::ThreadCreated(new_thread), started.clone()];
+    store.commit(at3(), events.clone()).unwrap();
+    let page = store.thread(&thread).unwrap();
+    assert_eq!(page.anchor, anchor);
+    assert_eq!(page.session, Some(SessionId("forked".into())));
+    let replayed = match store.events_since(Rev(4), 100).unwrap() {
+        EventsSince::Events(events) => events,
+        EventsSince::Gap { .. } => panic!("gap"),
+    };
+    let replayed: Vec<_> = replayed.into_iter().map(|e| e.event).collect();
+    assert_eq!(replayed, events);
+    assert!(matches!(
+        store.commit(at3(), vec![started]),
+        Err(StoreError::Conflict(_))
+    ));
+}
+
+#[test]
+fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let plain = |id: &str| Track {
+        id: TrackId(id.into()),
+        project: ProjectId("p".into()),
+        title: format!("Track {id}"),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![],
+        links: vec![],
+        created_at: at(),
+        updated_at: at(),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+    };
+    // V17 までのサービスが残す行は SQL で作る（今の書き込みは V18 の列を使う）。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 17).unwrap();
+        store.commit(at(), vec![project()]).unwrap();
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        let created = at().unix_secs();
+        c.execute_batch(&format!(
+            "INSERT INTO events(rev, at, kind) VALUES (2, {created}, 'track_updated');
+             INSERT INTO track_versions(rev, id, project, title, board_column, created_at, updated_at)
+                 VALUES (2, 'a', 'p', 'Track a', 'todo', {created}, {created});
+             INSERT INTO tracks(id, rev) VALUES ('a', 2);"
+        ))
+        .unwrap();
+    }
+
+    let mut store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(22));
+    assert_eq!(store.state().unwrap().tracks, vec![plain("a")]);
+
+    let waiting = Track {
+        after: vec![TrackId("a".into()), TrackId("c".into())],
+        auto_start: Some(AutoStart {
+            prompt: Some("続きを実装する".into()),
+            started: None,
+        }),
+        ..plain("b")
+    };
+    let started = Track {
+        auto_start: Some(AutoStart {
+            prompt: None,
+            started: Some(AutoStarted {
+                at: at2(),
+                session: Some(SessionId("s".into())),
+                error: None,
+            }),
+        }),
+        ..waiting.clone()
+    };
+    let failed = Track {
+        auto_start: Some(AutoStart {
+            prompt: None,
+            started: Some(AutoStarted {
+                at: at3(),
+                session: None,
+                error: Some("作業フォルダを用意できない".into()),
+            }),
+        }),
+        ..plain("d")
+    };
+    store
+        .commit(
+            at2(),
+            vec![
+                DeckEvent::TrackUpdated(waiting.clone()),
+                DeckEvent::TrackUpdated(failed.clone()),
+            ],
+        )
+        .unwrap();
+    let tracks = store.state().unwrap().tracks;
+    assert!(tracks.contains(&waiting));
+    assert!(tracks.contains(&failed));
+
+    store
+        .commit(at3(), vec![DeckEvent::TrackUpdated(started.clone())])
+        .unwrap();
+    let tracks = store.state().unwrap().tracks;
+    assert!(tracks.contains(&started));
+    assert!(!tracks.contains(&waiting));
+}

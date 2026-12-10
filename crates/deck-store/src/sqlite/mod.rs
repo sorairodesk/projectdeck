@@ -1,0 +1,620 @@
+//! SQLite の [`DeckStore`]。
+
+mod board;
+mod coordinator;
+mod read;
+mod schema;
+mod send_queue;
+mod ui_pick;
+mod value;
+mod write;
+
+use std::fs;
+use std::time::Duration;
+
+use deck_api::{
+    AttentionId, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, IdempotencyKey,
+    MessagePage, MessagePageQuery, ProgressReport, ReportId, Rev, SessionId, SessionObservation,
+    ThreadId, ThreadPage, ThreadPost, ThreadPostId, TimelinePage, TimelineQuery, Timestamp,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+
+pub(crate) use read::current_rev;
+pub(crate) use schema::{Found, SUPPORTED, inspect};
+
+use crate::backup::{backup_into_dir, now};
+use crate::{
+    DeckStore, EventsSince, IdempotentResponse, SchemaVersion, StoreError, StoreLocation,
+    StoreWrite, StoredState, TimelineScope,
+};
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        StoreError::Io(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(error: std::io::Error) -> Self {
+        StoreError::Io(error.to_string())
+    }
+}
+
+/// SQLite のファイルに保存する [`DeckStore`]。
+pub struct SqliteStore {
+    pub(crate) connection: Connection,
+    location: StoreLocation,
+}
+
+impl SqliteStore {
+    /// 保存先を開く。ファイルがなければ作り、古い版なら `backup_dir` に写しを取ってから移行する。
+    ///
+    /// 新しすぎる版と、Deck の形式でないファイルは、書き換えずに断る。
+    pub fn open(location: StoreLocation) -> Result<Self, StoreError> {
+        Self::open_with(location, schema::MIGRATIONS)
+    }
+
+    fn open_with(location: StoreLocation, migrations: &[&str]) -> Result<Self, StoreError> {
+        if let Some(parent) = location.database.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let mut connection = Connection::open(&location.database)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        if let Found::Deck(version) = inspect(&connection, migrations.len())?
+            && (version.0 as usize) < migrations.len()
+        {
+            backup_into_dir(
+                &connection,
+                &location.backup_dir,
+                &format!("deck-v{}", version.0),
+                now()?,
+            )?;
+        }
+        connection.pragma_update(None, "foreign_keys", false)?;
+        schema::migrate(&mut connection, migrations)?;
+        connection.pragma_update(None, "foreign_keys", true)?;
+        Ok(Self {
+            connection,
+            location,
+        })
+    }
+
+    pub fn schema_version(&self) -> Result<SchemaVersion, StoreError> {
+        Ok(SchemaVersion(self.connection.pragma_query_value(
+            None,
+            "user_version",
+            |row| row.get(0),
+        )?))
+    }
+
+    /// テスト用：指定した版数までの移行だけを当てた保存先を作る。
+    /// 例えば `target = 8` は V9 を当てる前の状態を作る。
+    #[doc(hidden)]
+    pub fn create_up_to_version(
+        location: StoreLocation,
+        target: usize,
+    ) -> Result<Self, StoreError> {
+        Self::open_with(location, &schema::MIGRATIONS[..target])
+    }
+
+    /// `backup_dir` に今の内容の写しを作り、そのパスを返す。同じ名前のファイルがあれば断る。
+    pub fn backup(&self, at: Timestamp) -> Result<std::path::PathBuf, StoreError> {
+        backup_into_dir(&self.connection, &self.location.backup_dir, "deck", at)
+    }
+
+    /// 書き込みのトランザクション。先に書き込みの鍵を取る。
+    pub(crate) fn write_transaction(&mut self) -> Result<Transaction<'_>, StoreError> {
+        Ok(self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+}
+
+/// 出来事を順に当てはめて、最後の `rev` を返す。確定は呼ぶ側がする。
+pub(crate) fn apply_events(
+    tx: &Transaction<'_>,
+    at: Timestamp,
+    events: &[DeckEvent],
+) -> Result<Rev, StoreError> {
+    let mut rev = read::current_rev(tx)?;
+    for event in events {
+        rev = Rev(rev.0 + 1);
+        write::apply(tx, rev, at, event)?;
+    }
+    Ok(rev)
+}
+
+impl DeckStore for SqliteStore {
+    fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
+        let tx = self.write_transaction()?;
+        if let Some(IdempotentResponse { key, .. }) = &write.response {
+            let known: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM idempotency WHERE key = ?1)",
+                [&key.0],
+                |row| row.get(0),
+            )?;
+            if known {
+                return Err(StoreError::idempotency_known(key));
+            }
+        }
+        let rev = apply_events(&tx, at, &write.events)?;
+        board::enqueue(&tx, at, &write.moves)?;
+        if let Some(IdempotentResponse { key, response }) = &write.response {
+            tx.execute(
+                "INSERT INTO idempotency(key, response) VALUES (?1, ?2)",
+                params![key.0, response],
+            )?;
+        }
+        tx.commit()?;
+        Ok(rev)
+    }
+
+    fn observe(
+        &mut self,
+        session: &SessionId,
+        observation: SessionObservation,
+    ) -> Result<(), StoreError> {
+        let changed = self.connection.execute(
+            "UPDATE sessions SET observed_at = ?1, observed_source = ?2 WHERE id = ?3",
+            params![
+                observation.at.unix_secs(),
+                value::text(&observation.source)?,
+                session.0
+            ],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn state(&self) -> Result<StoredState, StoreError> {
+        // 途中でほかの接続が書いても、同じ時点の内容を読むようにまとめる。
+        let tx = self.connection.unchecked_transaction()?;
+        let revs = |sql: &str| read::many(&tx, sql, [], |row| Ok(Rev(row.get(0)?)));
+        // 企画は最初に登録した順にする。Active やアイコンを変えても、並びが動かないようにする。
+        let projects = revs(
+            "SELECT rev FROM projects p ORDER BY
+                 (SELECT min(v.rev) FROM project_versions v WHERE v.id = p.id)",
+        )?
+        .into_iter()
+        .map(|rev| read::project(&tx, rev))
+        .collect::<Result<_, _>>()?;
+        let works = revs("SELECT rev FROM works ORDER BY rev")?
+            .into_iter()
+            .map(|rev| read::work(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        let bindings = read::many(
+            &tx,
+            "SELECT * FROM bindings ORDER BY rev",
+            [],
+            read::binding,
+        )?;
+        let open = value::text(&AttentionStatus::Open)?;
+        let open_ids = read::many(
+            &tx,
+            "SELECT a.id FROM attention a
+             LEFT JOIN attention_resolutions r ON r.rev = a.resolution_rev
+             WHERE coalesce(r.status, a.status) = ?1 ORDER BY a.rev",
+            [open],
+            |row| Ok(AttentionId(row.get(0)?)),
+        )?;
+        let open_attention = open_ids
+            .iter()
+            .map(|id| read::attention(&tx, id))
+            .collect::<Result<_, _>>()?;
+        let agent_settings = revs("SELECT rev FROM agent_settings ORDER BY rev")?
+            .into_iter()
+            .map(|rev| read::agent_settings(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        let idea_issue_settings = revs("SELECT rev FROM idea_issue_settings ORDER BY rev")?
+            .into_iter()
+            .map(|rev| read::idea_issue_setting(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        let dot_approvals = revs("SELECT rev FROM dot_approvals ORDER BY rev")?
+            .into_iter()
+            .map(|rev| read::dot_approval(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        let reports = revs("SELECT rev FROM reports ORDER BY rev")?
+            .into_iter()
+            .map(|rev| read::report(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        let threads = read::thread_list(&tx)?;
+        // Track は最初に作った順にする。列や題名を変えても、並びが動かないようにする。
+        let tracks = revs(
+            "SELECT t.rev FROM tracks t JOIN track_versions now ON now.rev = t.rev
+             WHERE now.archived_at IS NULL
+             ORDER BY (SELECT min(v.rev) FROM track_versions v WHERE v.id = t.id)",
+        )?
+        .into_iter()
+        .map(|rev| read::track(&tx, rev))
+        .collect::<Result<_, _>>()?;
+        let merge_queue = revs("SELECT rev FROM merge_queue ORDER BY first_rev")?
+            .into_iter()
+            .map(|rev| read::merge_queue_entry(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        let pr_reviews = revs("SELECT rev FROM pr_reviews ORDER BY first_rev")?
+            .into_iter()
+            .map(|rev| read::pr_review(&tx, rev))
+            .collect::<Result<_, _>>()?;
+        Ok(StoredState {
+            tracks,
+            merge_queue,
+            pr_reviews,
+            reports,
+            threads,
+            rev: read::current_rev(&tx)?,
+            projects,
+            works,
+            sessions: read::current_sessions(&tx)?,
+            bindings,
+            open_attention,
+            agent_settings,
+            dot_approvals,
+            idea_issue_settings,
+        })
+    }
+
+    fn events_since(&self, since: Rev, limit: u32) -> Result<EventsSince, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let current = read::current_rev(&tx)?;
+        // 出来事は捨てないので、続きを送れる最も古い rev は 1（空なら 0）。復元したあとは、復元より
+        // 前の rev からの続きを送らず、スナップショットを取り直させる。
+        let floor = read::restore_floor(&tx)?;
+        let oldest_kept = if floor.0 > 0 {
+            Rev(floor.0 + 1)
+        } else {
+            Rev(
+                tx.query_row("SELECT coalesce(min(rev), 0) FROM events", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        };
+        if since > current || since.0.saturating_add(1) < oldest_kept.0 {
+            return Ok(EventsSince::Gap { oldest_kept });
+        }
+        let rows = read::many(
+            &tx,
+            "SELECT rev, at, kind FROM events WHERE rev > ?1 ORDER BY rev LIMIT ?2",
+            params![since.0, limit],
+            |row| {
+                Ok((
+                    Rev(row.get(0)?),
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )?;
+        let events = rows
+            .into_iter()
+            .map(|(rev, at, kind)| {
+                Ok(EventEnvelope {
+                    rev,
+                    at: value::time(at)?,
+                    event: read::event(&tx, rev, &kind)?,
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok(EventsSince::Events(events))
+    }
+
+    fn messages(
+        &self,
+        session: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<MessagePage, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        // after があれば古いほうから、なければ新しいほうから limit 件を取る。
+        let forward = query.after.is_some();
+        let sql = if forward {
+            "SELECT rev FROM messages WHERE session = ?1 AND (?2 IS NULL OR seq < ?2)
+                 AND (?3 IS NULL OR seq > ?3) ORDER BY seq ASC LIMIT ?4"
+        } else {
+            "SELECT rev FROM messages WHERE session = ?1 AND (?2 IS NULL OR seq < ?2)
+                 AND (?3 IS NULL OR seq > ?3) ORDER BY seq DESC LIMIT ?4"
+        };
+        let mut revs = read::many(
+            &tx,
+            sql,
+            params![
+                session.0,
+                query.before,
+                query.after,
+                i64::from(query.limit) + 1
+            ],
+            |row| Ok(Rev(row.get(0)?)),
+        )?;
+        let has_more = revs.len() > query.limit as usize;
+        revs.truncate(query.limit as usize);
+        if !forward {
+            revs.reverse();
+        }
+        Ok(MessagePage {
+            session: session.clone(),
+            messages: revs
+                .into_iter()
+                .map(|rev| read::message(&tx, rev))
+                .collect::<Result<_, _>>()?,
+            has_more,
+        })
+    }
+
+    fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let mut revs = read::many(
+            &tx,
+            "SELECT rev FROM timeline WHERE (?1 IS NULL OR rev < ?1) ORDER BY rev DESC LIMIT ?2",
+            params![query.before.map(|rev| rev.0), i64::from(query.limit) + 1],
+            |row| Ok(Rev(row.get(0)?)),
+        )?;
+        let has_more = revs.len() > query.limit as usize;
+        revs.truncate(query.limit as usize);
+        Ok(TimelinePage {
+            entries: revs
+                .into_iter()
+                .map(|rev| read::timeline_entry(&tx, rev))
+                .collect::<Result<_, _>>()?,
+            has_more,
+        })
+    }
+
+    fn project_timeline(
+        &self,
+        scope: &TimelineScope,
+        query: &TimelineQuery,
+    ) -> Result<TimelinePage, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        // セッションの数は決まっていないので、JSON の配列で渡して json_each で開く。
+        let sessions = serde_json::Value::from(
+            scope
+                .sessions
+                .iter()
+                .map(|session| session.0.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .to_string();
+        let mut revs = read::many(
+            &tx,
+            "SELECT rev FROM timeline
+             WHERE (?1 IS NULL OR rev < ?1)
+               AND (work_project = ?2 OR session IN (SELECT value FROM json_each(?3)))
+             ORDER BY rev DESC LIMIT ?4",
+            params![
+                query.before.map(|rev| rev.0),
+                scope.project.0,
+                sessions,
+                i64::from(query.limit) + 1
+            ],
+            |row| Ok(Rev(row.get(0)?)),
+        )?;
+        let has_more = revs.len() > query.limit as usize;
+        revs.truncate(query.limit as usize);
+        Ok(TimelinePage {
+            entries: revs
+                .into_iter()
+                .map(|rev| read::timeline_entry(&tx, rev))
+                .collect::<Result<_, _>>()?,
+            has_more,
+        })
+    }
+
+    fn attention(&self, id: &AttentionId) -> Result<AttentionItem, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        read::attention(&tx, id)
+    }
+
+    fn closed_attention(&self, limit: u32) -> Result<Vec<AttentionItem>, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let open = value::text(&AttentionStatus::Open)?;
+        let ids = read::many(
+            &tx,
+            "SELECT a.id FROM attention a
+             LEFT JOIN attention_resolutions r ON r.rev = a.resolution_rev
+             WHERE coalesce(r.status, a.status) != ?1
+             ORDER BY coalesce(a.resolution_rev, a.rev) DESC LIMIT ?2",
+            params![open, limit],
+            |row| Ok(AttentionId(row.get(0)?)),
+        )?;
+        ids.iter().map(|id| read::attention(&tx, id)).collect()
+    }
+
+    fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let rev: Option<i64> = tx
+            .query_row("SELECT rev FROM reports WHERE id = ?1", [&id.0], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        match rev {
+            Some(rev) => read::report(&tx, Rev(rev)),
+            None => Err(StoreError::NotFound),
+        }
+    }
+
+    fn thread(&self, id: &ThreadId) -> Result<ThreadPage, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        read::thread(&tx, id)
+    }
+
+    fn thread_post(&self, id: &ThreadPostId) -> Result<ThreadPost, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        read::thread_post_by_id(&tx, id)
+    }
+
+    fn idempotent_response(&self, key: &IdempotencyKey) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT response FROM idempotency WHERE key = ?1",
+                [&key.0],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn location(dir: &Path) -> StoreLocation {
+        StoreLocation {
+            database: dir.join("deck.sqlite3"),
+            backup_dir: dir.join("backups"),
+        }
+    }
+
+    fn backups(location: &StoreLocation) -> usize {
+        match fs::read_dir(&location.backup_dir) {
+            Ok(entries) => entries.count(),
+            Err(_) => 0,
+        }
+    }
+
+    #[test]
+    fn creates_and_reopens_without_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        let store = SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SUPPORTED);
+        drop(store);
+        SqliteStore::open(location.clone()).unwrap();
+        assert_eq!(backups(&location), 0);
+    }
+
+    #[test]
+    fn upgrading_takes_a_backup_of_the_old_version_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        let next = [schema::MIGRATIONS, &["CREATE TABLE added(value TEXT);"]].concat();
+        let store = SqliteStore::open_with(location.clone(), &next).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            SchemaVersion(SUPPORTED.0 + 1)
+        );
+        let backup = fs::read_dir(&location.backup_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let old = Connection::open(backup).unwrap();
+        let version: u32 = old
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SUPPORTED.0);
+    }
+
+    #[test]
+    fn version_1_is_upgraded_and_keeps_its_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        let v1 = SqliteStore::open_with(location.clone(), &schema::MIGRATIONS[..1]).unwrap();
+        v1.connection
+            .execute(
+                "INSERT INTO events(rev, at, kind) VALUES (1, 0, 'turn_finished')",
+                [],
+            )
+            .unwrap();
+        drop(v1);
+        let store = SqliteStore::open(location).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SUPPORTED);
+        assert_eq!(store.state().unwrap().rev, Rev(1));
+    }
+
+    #[test]
+    fn projects_saved_before_version_6_become_active_without_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        let v5 = SqliteStore::open_with(location.clone(), &schema::MIGRATIONS[..5]).unwrap();
+        v5.connection
+            .execute_batch(
+                "INSERT INTO events(rev, at, kind) VALUES (1, 0, 'project_updated');
+                 INSERT INTO project_versions(rev, id, name, board_column)
+                     VALUES (1, 'P1', 'one', 'idea');
+                 INSERT INTO projects(id, rev) VALUES ('P1', 1);",
+            )
+            .unwrap();
+        drop(v5);
+        let store = SqliteStore::open(location.clone()).unwrap();
+        let projects = store.state().unwrap().projects;
+        assert_eq!(projects.len(), 1);
+        assert!(projects[0].active);
+        assert_eq!(projects[0].icon_version, None);
+        assert_eq!(backups(&location), 1);
+    }
+
+    #[test]
+    fn failed_migration_keeps_the_old_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        let broken = [
+            schema::MIGRATIONS,
+            &["CREATE TABLE half(value TEXT); THIS IS NOT SQL;"],
+        ]
+        .concat();
+        assert!(SqliteStore::open_with(location.clone(), &broken).is_err());
+        let store = SqliteStore::open(location).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SUPPORTED);
+        let half: i64 = store
+            .connection
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'half'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(half, 0);
+    }
+
+    #[test]
+    fn newer_and_foreign_files_are_refused_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = location(dir.path());
+        drop(SqliteStore::open(location.clone()).unwrap());
+        Connection::open(&location.database)
+            .unwrap()
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let before = fs::read(&location.database).unwrap();
+        assert!(matches!(
+            SqliteStore::open(location.clone()),
+            Err(StoreError::NewerSchema {
+                found: SchemaVersion(99),
+                ..
+            })
+        ));
+        assert_eq!(fs::read(&location.database).unwrap(), before);
+
+        // 旧実装の catalog は user_version が 2 で、application_id がない。
+        let old = dir.path().join("catalog.sqlite3");
+        Connection::open(&old)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE projects(id TEXT PRIMARY KEY, json TEXT NOT NULL);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        let before = fs::read(&old).unwrap();
+        let foreign = StoreLocation {
+            database: old.clone(),
+            ..location.clone()
+        };
+        assert!(matches!(
+            SqliteStore::open(foreign.clone()),
+            Err(StoreError::Conflict(_))
+        ));
+        assert_eq!(fs::read(&old).unwrap(), before);
+
+        fs::write(&old, b"not a database").unwrap();
+        assert!(SqliteStore::open(foreign).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"not a database");
+        assert_eq!(backups(&location), 0);
+    }
+}
