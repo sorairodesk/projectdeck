@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 deck-api.workspace = true
 # bundled: SQLite を同梱して、環境の版に頼らない。backup: Online Backup API を使う。
-rusqlite = { version = "0.32.1", features = ["bundled", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
 # API の enum と、同じ文字列で表に保存するために使う。旧データの JSON の読み取りにも使う。
 serde.workspace = true
 serde_json.workspace = true
@@ -21,7 +21,7 @@ tempfile = "3"
 
 [dev-dependencies]
 # 試験で旧実装の catalog を作り、保存したファイルを直接確かめる。
-rusqlite = { version = "0.32.1", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde_json.workspace = true
 
 [lints]
