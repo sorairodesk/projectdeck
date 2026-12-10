@@ -2,6 +2,8 @@
 
 use std::process::ExitCode;
 
+use deck_api::TOKEN_FILE_ENV;
+
 use deck_cli::{
     CliError, SERVER_ENV, THREAD_USAGE, ThreadCommand, USAGE, new_key, parse, parse_thread, post,
     run_thread_draft, run_thread_new, run_thread_post,
@@ -10,7 +12,9 @@ use deck_cli::{
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
-        println!("{USAGE}\n\n{THREAD_USAGE}");
+        println!(
+            "{USAGE}\n\n{THREAD_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+        );
         return ExitCode::SUCCESS;
     }
     let server = std::env::var(SERVER_ENV).ok().filter(|s| !s.is_empty());

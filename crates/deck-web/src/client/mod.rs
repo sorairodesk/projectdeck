@@ -104,6 +104,10 @@ async fn fetch(path: &str, init: &RequestInit) -> Result<Response, ClientError> 
     if response.ok() {
         return Ok(response);
     }
+    // サービスがトークンを求めている（`api_token_file`）。トークンを入れる画面へ移る。
+    if response.status() == 401 {
+        let _ = window.location().set_href(deck_api::LOGIN_PATH);
+    }
     let text = response_text(&response).await?;
     Err(match serde_json::from_str::<ApiError>(&text) {
         Ok(error) => ClientError::Api(error),

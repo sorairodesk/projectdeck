@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::path::Path;
 
-use deck_api::{ApiError, REPORT_CONTENT_TYPES};
+use deck_api::{ApiError, REPORT_CONTENT_TYPES, TOKEN_FILE_ENV, token_from_file_text};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -24,6 +24,25 @@ pub(crate) fn content_type(file: &Path) -> Result<&'static str, CliError> {
             REPORT_CONTENT_TYPES.join("、")
         ))),
     }
+}
+
+/// 環境変数 [`TOKEN_FILE_ENV`] が指すファイルのトークン（サービスが `api_token_file` を設定しているとき要る）。
+/// 変数がなければ `None`（トークンなしで送る）。
+fn bearer() -> Result<Option<String>, CliError> {
+    match std::env::var_os(TOKEN_FILE_ENV).filter(|value| !value.is_empty()) {
+        Some(path) => bearer_from(Path::new(&path)).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// `path` のファイルから `Authorization` の値を作る。
+fn bearer_from(path: &Path) -> Result<String, CliError> {
+    let shown = path.display();
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| CliError::Usage(format!("{TOKEN_FILE_ENV}（{shown}）: {error}")))?;
+    let token = token_from_file_text(&text)
+        .map_err(|error| CliError::Usage(format!("{TOKEN_FILE_ENV}（{shown}）: {error}")))?;
+    Ok(format!("Bearer {token}"))
 }
 
 fn agent() -> ureq::Agent {
@@ -55,6 +74,9 @@ pub(crate) fn send_file<T: DeserializeOwned>(
         // 断られる投稿は、本文を送る前に理由を受け取る。
         .header("Expect", "100-continue")
         .query("idempotency_key", key);
+    if let Some(value) = bearer()? {
+        request = request.header("Authorization", value);
+    }
     for (name, value) in query {
         request = request.query(*name, *value);
     }
@@ -78,11 +100,13 @@ pub(crate) fn put_json<T: DeserializeOwned>(
     let body = serde_json::to_string(body)
         .map_err(|e| CliError::Unreachable(format!("リクエストを作れない: {e}")))?;
     let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
-    let mut response = agent()
+    let mut request = agent()
         .put(server.url(path))
-        .header("Content-Type", "application/json")
-        .send(body.as_bytes())
-        .map_err(unreachable)?;
+        .header("Content-Type", "application/json");
+    if let Some(value) = bearer()? {
+        request = request.header("Authorization", value);
+    }
+    let mut response = request.send(body.as_bytes()).map_err(unreachable)?;
     let status = response.status();
     let text = response.body_mut().read_to_string().map_err(unreachable)?;
     reply(status, &text)
@@ -99,5 +123,22 @@ fn reply<T: DeserializeOwned>(status: ureq::http::StatusCode, body: &str) -> Res
         Err(CliError::Api(
             serde_json::from_str::<ApiError>(body).map_err(broken)?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_is_read_from_the_token_file() {
+        let path = std::env::temp_dir().join(format!("deck-cli-token-{}", std::process::id()));
+        let token = "0123456789abcdef".repeat(4);
+        std::fs::write(&path, format!("{token}\n")).unwrap();
+        assert_eq!(bearer_from(&path).unwrap(), format!("Bearer {token}"));
+        std::fs::write(&path, "short").unwrap();
+        assert!(matches!(bearer_from(&path), Err(CliError::Usage(_))));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(bearer_from(&path), Err(CliError::Usage(_))));
     }
 }
