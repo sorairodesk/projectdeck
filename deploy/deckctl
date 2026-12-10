@@ -15,7 +15,8 @@
 #   entry.json              入口（deck-entry）の設定
 #   active.json             今の版と中継先。入口が接続ごとに読む
 #   previous                1つ前の版の名前
-#   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json
+#   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json、
+#                           release.json（版・commit・repo・作った時刻）
 #   backups/                切り替えの直前に取った保存先の写し
 #
 # 環境変数:
@@ -23,6 +24,8 @@
 #   DECK_SLOT_A=18781,18782  DECK_SLOT_B=18791,18792  DECK_CHECK=18771,18772  枠ごとの API とクラウドのポート
 #   DECK_TOKEN_FILE  起動確認で API に送るトークンのファイル（省くと本番の設定の api_token_file）
 #   DECK_HEALTH_SECS 起動確認を待つ秒数（既定 60）
+#   DECK_SOURCE_REPO install で release.json に書く、版を作ったソースのリポジトリ（owner/name）。
+#                    省くと origin の URL から読む
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
@@ -218,13 +221,25 @@ cmd_install() {
     cp "$target/release/deck-service" "$target/release/deck-store-admin" \
         "$target/release/deck-entry" "$work/bin/"
     "$source/crates/deck-web/build.sh" "$work/site/web"
+    # repo（owner/name）は、マージキューが「本番に入った」を見るリポジトリを決める。
+    # DECK_SOURCE_REPO があればそれを、なければ origin の URL（GitHub の形）から読む。
     python3 -I - "$work/release.json" "$version" \
-        "$(git -C "$source" rev-parse HEAD 2>/dev/null || true)" <<'PY'
-import datetime, json, sys
-out, version, commit = sys.argv[1:]
+        "$(git -C "$source" rev-parse HEAD 2>/dev/null || true)" \
+        "${DECK_SOURCE_REPO:-$(git -C "$source" remote get-url origin 2>/dev/null || true)}" <<'PY'
+import datetime, json, re, sys
+out, version, commit, origin = sys.argv[1:]
+
+def repo_of(url):
+    # owner/name、git@github.com:owner/name.git、https://github.com/owner/name(.git)、
+    # ssh://git@github.com/owner/name.git の形を受ける。分からなければ None（本番に入ったかは見ない）。
+    url = url.strip()
+    m = re.fullmatch(r"(?:[^/:@]+@[^:/]+:|[a-z+]+://(?:[^@/]+@)?[^/]+/)?([^/:\s]+)/([^/\s]+?)(?:\.git)?/?", url)
+    return f"{m.group(1)}/{m.group(2)}" if m else None
+
 json.dump({
     "version": version,
     "commit": commit or None,
+    "repo": repo_of(origin),
     "built_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
 }, open(out, "w"), indent=2)
 PY

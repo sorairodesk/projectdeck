@@ -55,7 +55,7 @@ mod ideas;
 mod merge_queue;
 mod permission_wait;
 
-pub use merge_queue::{Deployer, MergeQueue, QueueRepo, SystemDeployer};
+pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod lane_lock;
 mod projects;
 mod reports;

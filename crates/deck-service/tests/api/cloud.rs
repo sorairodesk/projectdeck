@@ -292,6 +292,29 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     );
     let item = open.iter().find(|a| a.id == attention).unwrap();
     assert_eq!(item.work, Some(work_ref(1)));
+    // 問いの後ろが同じでも、別の問いは重ねない（「］」を含む問いで、頭を切り違えない）。
+    let ask = async |question: &str| {
+        let (failed, asked) = cloud_tool(
+            &app,
+            &token,
+            "ask_user",
+            serde_json::json!({ "track": id, "question": question, "options": ["A", "B"] }),
+        )
+        .await;
+        assert!(!failed, "{asked}");
+        asked["attention"].clone()
+    };
+    let longer = ask("前提］いつにしますか").await;
+    let shorter = ask("いつにしますか").await;
+    assert_ne!(longer, shorter);
+    // Track の名前が変わっても、開いている同じ問いは同じ判断待ちにする。
+    let renamed = serde_json::json!({ "title": "名前を変えた", "idempotency_key": "rename" });
+    let reply = h
+        .post(&format!("/v2/tracks/{}", track.id.0), &renamed)
+        .await;
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert_eq!(ask("いつにしますか").await, shorter);
+    assert_eq!(ask("前提］いつにしますか").await, longer);
     let (_, answers) = cloud_tool(
         &app,
         &token,
@@ -543,6 +566,8 @@ struct BoardGhState {
     prs: Vec<u32>,
     /// ラベルで絞らない一覧に出す Issue の数。0 なら作った数。
     listed: u32,
+    /// Issue のコメントの数。0 なら1つ。
+    comments: usize,
 }
 
 fn arg_value<'a>(args: &'a [&str], key: &str) -> Option<&'a str> {
@@ -614,12 +639,14 @@ impl CommandRunner for BoardGh {
                 };
                 ok(serde_json::json!(page_of(args, list)))
             }
-            ("GET", rest) if rest.ends_with("/comments") => ok(serde_json::json!(page_of(
-                args,
-                vec![
-                    serde_json::json!({ "user": { "login": "u" }, "created_at": "2026-12-08T00:00:00Z", "body": "【見直し】" })
-                ]
-            ))),
+            ("GET", rest) if rest.ends_with("/comments") => {
+                let comment = |body: String| serde_json::json!({ "user": { "login": "u" }, "created_at": "2026-12-08T00:00:00Z", "body": body });
+                let list = match state.comments {
+                    0 => vec![comment("【見直し】".into())],
+                    n => (1..=n).map(|i| comment(format!("c{i}"))).collect(),
+                };
+                ok(serde_json::json!(page_of(args, list)))
+            }
             ("POST", rest) if rest.ends_with("/comments") => {
                 ok(serde_json::json!({ "html_url": "https://github.com/o/board/issues/1#c" }))
             }
@@ -976,4 +1003,60 @@ async fn board_reads_lists_past_the_first_page() {
     h.service.cloud_board_tick();
     let status: serde_json::Value = read(h.get("/v2/cloud").await).await;
     assert_eq!(status["board"]["confirmed"], 230);
+}
+
+#[tokio::test]
+async fn board_says_when_comments_were_cut() {
+    let h = harness();
+    let b = board(&h, 30, 10).await;
+    b.gh.0.lock().unwrap().comments = 5_001;
+    let (failed, read_back) = cloud_tool(
+        &b.app,
+        &b.board,
+        "board_read_issue",
+        serde_json::json!({ "number": 1 }),
+    )
+    .await;
+    assert!(!failed, "{read_back}");
+    assert_eq!(read_back["comment_list"].as_array().unwrap().len(), 5_000);
+    assert_eq!(read_back["comment_list"][0]["body"], "c1", "古いほうから");
+    assert_eq!(read_back["truncated"], true);
+
+    b.gh.0.lock().unwrap().comments = 3;
+    let (failed, read_back) = cloud_tool(
+        &b.app,
+        &b.board,
+        "board_read_issue",
+        serde_json::json!({ "number": 1 }),
+    )
+    .await;
+    assert!(!failed, "{read_back}");
+    assert!(read_back.get("truncated").is_none(), "{read_back}");
+}
+
+#[tokio::test]
+async fn board_does_not_recount_confirmed_every_tick_when_it_cannot() {
+    let h = harness();
+    let b = board(&h, 30, 10).await;
+    b.gh.0.lock().unwrap().confirmed = (1..=5_001).collect();
+    let listed = |gh: &BoardGh| {
+        gh.0.lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|call| call.iter().any(|a| a == "labels=確認済み"))
+            .count()
+    };
+    h.service.cloud_board_tick();
+    let first = listed(&b.gh);
+    assert_eq!(first, 50, "上限のページまで読んで断る");
+    let status: serde_json::Value = read(h.get("/v2/cloud").await).await;
+    assert!(status["board"]["confirmed"].is_null(), "{status}");
+    // 数えられなくても確かめた時刻は残すので、10分たつまでは聞き直さない。
+    h.advance(60);
+    h.service.cloud_board_tick();
+    assert_eq!(listed(&b.gh), first);
+    h.advance(10 * 60);
+    h.service.cloud_board_tick();
+    assert_eq!(listed(&b.gh), first * 2);
 }

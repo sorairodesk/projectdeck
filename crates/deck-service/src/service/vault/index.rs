@@ -5,8 +5,12 @@
 //! SMB などで外から変わったファイルは、問い合わせのたびに（企画ごとに [`SYNC_INTERVAL`] に1回まで）
 //! 企画のフォルダを歩き、大きさと更新時刻（ナノ秒）が索引と違うファイルだけを読み直す。消えたファイルは
 //! 索引から消す。
+//!
+//! 歩くのは [`VAULT_LIST_MAX`] 件までで、それを超えた企画では、歩けなかったファイルは前の行（本文・
+//! リンク・タグ）のまま残り、読み直さない（変わっても索引に入らない。新しく足したファイルも入らない
+//! ことがある）。消えたファイルの行だけは、1つずつ確かめて消す。
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -25,6 +29,8 @@ const APPLY_BATCH: usize = 100;
 pub(crate) struct VaultSearch {
     index: VaultIndex,
     synced: Mutex<HashMap<String, Instant>>,
+    /// 歩く上限を超えていると、ログに出した企画（上限を下回るまで出し直さない）。
+    capped: Mutex<HashSet<String>>,
     /// 索引に入れないフォルダの名前（小文字。設定の `exclude_names`）。
     exclude_names: Vec<String>,
 }
@@ -54,6 +60,7 @@ impl VaultSearch {
         Self {
             index: VaultIndex::new(file),
             synced: Mutex::default(),
+            capped: Mutex::default(),
             exclude_names,
         }
     }
@@ -75,7 +82,7 @@ impl VaultSearch {
             .get(&project.0)
             .is_none_or(|at| at.elapsed() >= SYNC_INTERVAL);
         if due {
-            sync(
+            let capped = sync(
                 &self.index,
                 project,
                 dir,
@@ -83,6 +90,16 @@ impl VaultSearch {
                 VAULT_LIST_MAX,
             )?;
             synced.insert(project.0.clone(), Instant::now());
+            let mut logged = lock(&self.capped);
+            if !capped {
+                logged.remove(&project.0);
+            } else if logged.insert(project.0.clone()) {
+                eprintln!(
+                    "deck-service: 企画 {} の Vault が {VAULT_LIST_MAX} 件を超えるので、歩けなかった\
+                     ファイルは前の索引のまま（変わっても読み直さない）",
+                    project.0
+                );
+            }
         }
         f(&self.index)
     }
@@ -195,13 +212,17 @@ impl VaultSearch {
 /// 企画のフォルダを歩き、索引を合わせる。歩くのは `limit` 件までで、それを超えたら、歩けなかった
 /// ところにある索引の行は、ファイルがまだあるかを1つずつ確かめ、消えたものだけを消す（上限を超えた分を
 /// 消してしまわない）。
+///
+/// 上限を超えたときに歩けなかったファイルは、前の行（本文・リンク・タグ）のまま残し、読み直さない
+/// （大きさや更新時刻を見ていないので、変わったかも分からない）。上限を超えて歩けなかったところが
+/// あれば `true` を返す。
 fn sync(
     index: &VaultIndex,
     project: &ProjectId,
     dir: &Path,
     exclude_names: &[String],
     limit: usize,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let mut files = Vec::new();
     let truncated = walk(dir, "", limit, exclude_names, &mut files);
     let known = index.known(&project.0)?;
@@ -233,7 +254,7 @@ fn sync(
         let removed: &[String] = if batch == 0 { &removed } else { &[] };
         index.apply(&project.0, removed, &entries)?;
     }
-    Ok(())
+    Ok(truncated)
 }
 
 /// 索引にあるファイルが、歩いたときに出すファイルとしてまだあるか（隠しファイル、除く名前のフォルダ、
@@ -500,18 +521,24 @@ mod tests {
             paths.sort();
             paths
         };
-        sync(&index, &project, &dir, &[], 3).unwrap();
+        assert!(!sync(&index, &project, &dir, &[], 3).unwrap());
         assert_eq!(known(&index), ["a.md", "b.md", "c.md"]);
 
-        // 上限を超えて、歩けなかった c.md は消さない。
+        // 上限を超えて、歩けなかった c.md は消さない。上限を超えたことを返す。
         fs::write(dir.join("0.md"), "計画").unwrap();
-        sync(&index, &project, &dir, &[], 3).unwrap();
+        assert!(sync(&index, &project, &dir, &[], 3).unwrap());
         assert_eq!(known(&index), ["0.md", "a.md", "b.md", "c.md"]);
+
+        // 歩けなかった c.md は、書き換えても前の行のまま（読み直さない）。
+        let before = index.known(&project.0).unwrap()["c.md"];
+        fs::write(dir.join("c.md"), "書き換えた計画").unwrap();
+        assert!(sync(&index, &project, &dir, &[], 3).unwrap());
+        assert_eq!(index.known(&project.0).unwrap()["c.md"], before);
 
         // 本当に消えたものは、歩けなくても消す。
         fs::remove_file(dir.join("c.md")).unwrap();
         fs::write(dir.join("00.md"), "計画").unwrap();
-        sync(&index, &project, &dir, &[], 3).unwrap();
+        assert!(sync(&index, &project, &dir, &[], 3).unwrap());
         assert_eq!(known(&index), ["0.md", "00.md", "a.md", "b.md"]);
     }
 

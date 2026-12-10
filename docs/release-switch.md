@@ -30,7 +30,7 @@
 | `active.json` | 今の版と中継先。deckctl が書き、入口が読む |
 | `previous` | 1つ前の版の名前 |
 | `bin/deck-entry` | 入口のプログラム（入口を更新するときだけ置き換える） |
-| `releases/<版>/` | `bin/`（deck-service・deck-store-admin・deck-entry）、`site/web/`（画面）、`config.json`、`release.json` |
+| `releases/<版>/` | `bin/`（deck-service・deck-store-admin・deck-entry）、`site/web/`（画面）、`config.json`、`release.json`（版・`commit`・`repo`（`owner/name`）・作った時刻。マージキューは `repo` が同じリポジトリの件だけ、本番に入ったかを `commit` で見る。`repo` は `DECK_SOURCE_REPO` か origin の URL から読む） |
 | `backups/` | 切り替えの直前に取った保存先の写し |
 
 ## 初めての準備（1回だけ）

@@ -56,8 +56,8 @@ pub use mcp::{DUET_MCP_PATH, mcp_router};
 pub use orca::OrcaService;
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
-    CloudReads, CommandLauncher, Deployer, Deps, MergeQueue, QueueRepo, Service, SlackAccess,
-    Subscription, SystemDeployer, TokenCheck,
+    CloudReads, CommandLauncher, Deployer, Deps, MergeQueue, QueueRepo, RunningRelease, Service,
+    SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。

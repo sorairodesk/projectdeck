@@ -182,8 +182,8 @@ impl Service {
             if args.thread.is_some() || args.mentions {
                 return Err(invalid("new は thread・mentions と一緒に使えない"));
             }
-            let page = self.read_new_slack(access, args.channel.as_deref(), limit)?;
-            return Ok(self.new_page_json(access, page));
+            let (page, skipped) = self.read_new_slack(access, args.channel.as_deref(), limit)?;
+            return Ok(self.new_page_json(access, page, skipped));
         } else if let Some(thread) = &args.thread {
             let channel = args
                 .channel
@@ -254,13 +254,16 @@ impl Service {
     /// `limit` 件読む。読んだところは進めない（返した分だけを [`Self::new_page_json`] が進める）。
     ///
     /// Slack の履歴は件数の上限で切ると新しいほうが残るので、切られたときは古いほうへさかのぼって
-    /// 読み、まだ返していない発言を飛ばさないようにする。
+    /// 読み、まだ返していない発言を飛ばさないようにする。さかのぼる境目は、参加・退出などの読まない
+    /// 知らせも含めた生の発言の一番古い ts にする（読まない知らせだけのページで止まらないように）。
+    /// [`NEW_WALK_PAGES`] 回さかのぼってもまだ古いほうが残るチャンネルがあれば、2つ目に `true` を返す
+    /// （その間の発言は飛ばすことになり、new ではもう読まない）。
     fn read_new_slack(
         &self,
         access: &SlackAccess,
         channel: Option<&str>,
         limit: usize,
-    ) -> Result<SlackPage, ApiError> {
+    ) -> Result<(SlackPage, bool), ApiError> {
         let reader = &access.reader;
         let ids: Vec<String> = match channel {
             Some(key) => vec![reader.channel(key).map_err(slack_error)?.id.clone()],
@@ -270,6 +273,7 @@ impl Service {
             .map(SlackTs::from_timestamp);
         let mut messages = Vec::new();
         let mut has_more = false;
+        let mut skipped = false;
         for id in ids {
             let from = lock(&access.seen)
                 .channels
@@ -283,26 +287,26 @@ impl Service {
             let page = reader.history(&id, &window, limit).map_err(slack_error)?;
             let mut found = page.messages;
             let mut older_left = page.has_more;
+            let mut cursor = page.oldest_raw;
             for _ in 0..NEW_WALK_PAGES {
                 if !older_left {
                     break;
                 }
-                let Some(first) = found.first() else {
+                let Some(oldest) = cursor.take() else {
                     break;
                 };
-                window.latest = Some(first.ts.clone());
+                window.latest = Some(oldest);
                 let older = reader
                     .history(&id, &window, deck_sources::SLACK_MAX_MESSAGES)
                     .map_err(slack_error)?;
                 older_left = older.has_more;
-                if older.messages.is_empty() {
-                    break;
-                }
+                cursor = older.oldest_raw;
                 found.splice(0..0, older.messages);
             }
-            if older_left {
-                // さかのぼりきれなかった。読める中で古いほうから返す（間の発言は読めない）。
-                has_more = true;
+            if older_left && cursor.is_some() {
+                // さかのぼりきれなかった。読めた中で古いほうから返し、前に読んだところとの間の発言は
+                // 飛ばす（読んだところが返した発言まで進むので、new ではもう読まない）。
+                skipped = true;
             }
             if found.len() > limit {
                 has_more = true;
@@ -310,11 +314,17 @@ impl Service {
             }
             messages.extend(found);
         }
-        Ok(SlackPage { messages, has_more })
+        let page = SlackPage {
+            messages,
+            has_more,
+            oldest_raw: None,
+        };
+        Ok((page, skipped))
     }
 
     /// `new` の結果。古い順に、本文の合計の上限まで返し、返した最後の発言までを読んだところにする。
-    fn new_page_json(&self, access: &SlackAccess, mut page: SlackPage) -> Value {
+    /// `skipped` なら、さかのぼりきれずに飛ばした古い発言があることを知らせる。
+    fn new_page_json(&self, access: &SlackAccess, mut page: SlackPage, skipped: bool) -> Value {
         page.messages.sort_by(|a, b| a.ts.cmp(&b.ts));
         let (items, dropped) = fit_messages(&access.reader, &page.messages, true);
         let kept = &page.messages[..items.len()];
@@ -335,16 +345,23 @@ impl Service {
             access.save(&snapshot);
         }
         let mut note = String::from(READ_NOTE);
+        if skipped {
+            note.push_str(
+                " 前に読んだところから発言が多すぎて、さかのぼりきれなかった。その間の古い発言は飛ばした\
+                 （読んでいない。new ではもう返さない）。",
+            );
+        }
         let has_more = page.has_more || dropped;
         if has_more {
             note.push_str(
-                " 件数か長さの上限で、新しいほうを残した。読んだところは返した発言までなので、もう一度 new で読むと続きを読める。",
+                " 件数か長さの上限で、古いほうから返した。読んだところは返した発言までなので、もう一度 new で読むと続きを読める。",
             );
         }
         json!({
             "kind": "new",
             "messages": items,
             "has_more": has_more,
+            "skipped_older": skipped,
             "note": note,
         })
     }

@@ -60,39 +60,84 @@ pub struct QueueRepo {
 /// 動いているサービスの版を調べる。本物は [`SystemDeployer`]。本番投入そのものはキューの外で行うので、
 /// Deck は版を読むだけにする。
 pub trait Deployer: Send + Sync {
-    /// 動いているサービスの版（コミット）。分からなければ `None`。
-    fn running_sha(&self) -> Option<String>;
+    /// 動いているサービスの版。分からなければ `None`。
+    fn running(&self) -> Option<RunningRelease>;
 }
 
-/// 動いている版のコミットを、実行ファイルのある版のフォルダ（`releases/<版>/bin/deck-service`）から読む
+/// 動いているサービスの版。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningRelease {
+    /// 版のコミット。
+    pub commit: String,
+    /// 版を作ったソースのリポジトリ（`owner/name`）。分からなければ `None`。
+    /// 本番に入ったかを見るのは、このリポジトリのキューの件だけにする（ほかのリポジトリの件を Deck
+    /// 自身のコミットと比べない）。分からない版では、どのリポジトリの件も見ない。
+    pub repo: Option<String>,
+}
+
+impl RunningRelease {
+    /// 版を作ったソースのリポジトリが `repo` か（大文字小文字は区別しない）。
+    pub fn is_from(&self, repo: &RepoRef) -> bool {
+        let Some((owner, name)) = self.repo.as_deref().and_then(|r| r.split_once('/')) else {
+            return false;
+        };
+        same_repo(
+            &RepoRef {
+                owner: owner.to_string(),
+                name: name.to_string(),
+            },
+            repo,
+        )
+    }
+}
+
+/// 動いている版を、実行ファイルのある版のフォルダ（`releases/<版>/bin/deck-service`）から読む
 /// （[`release_of`]）。
 #[derive(Debug, Default)]
 pub struct SystemDeployer;
 
 impl Deployer for SystemDeployer {
-    fn running_sha(&self) -> Option<String> {
+    fn running(&self) -> Option<RunningRelease> {
         release_of(&std::env::current_exe().ok()?)
     }
 }
 
-/// `…/releases/<版>/bin/deck-service` の版のコミット。`deploy/deckctl install` が版のフォルダに書く
-/// `release.json` の `commit` を読む。`release.json` がないか `commit` がなければ、版の名前がコミットの
-/// 形（16進）のときだけ、その名前をコミットとみなす。
-pub(crate) fn release_of(path: &std::path::Path) -> Option<String> {
+/// `…/releases/<版>/bin/deck-service` の版。`deploy/deckctl install` が版のフォルダに書く
+/// `release.json` の `commit` と `repo`（`owner/name`）を読む。`repo` は前の版の `release.json` には
+/// ないので、なくても読む（そのときは `repo` を `None` にし、本番に入ったかは見ない）。
+/// `release.json` がないか `commit` がなければ、版の名前がコミットの形（16進）のときだけ、その名前を
+/// コミットとみなす（リポジトリは分からない）。
+pub(crate) fn release_of(path: &std::path::Path) -> Option<RunningRelease> {
     let bin = path.parent()?;
     let release = bin.parent()?;
     if bin.file_name()? != "bin" || release.parent()?.file_name()? != "releases" {
         return None;
     }
     let is_commit = |text: &str| !text.is_empty() && text.chars().all(|c| c.is_ascii_hexdigit());
-    let recorded = std::fs::read_to_string(release.join("release.json"))
+    let info = std::fs::read_to_string(release.join("release.json"))
         .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|info| info["commit"].as_str().map(str::to_string))
-        .filter(|commit| is_commit(commit));
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let recorded = info.as_ref().and_then(|info| {
+        let commit = info["commit"].as_str().filter(|c| is_commit(c))?;
+        let repo = info["repo"]
+            .as_str()
+            .map(str::trim)
+            .filter(|r| {
+                r.split_once('/')
+                    .is_some_and(|(o, n)| !o.is_empty() && !n.is_empty())
+            })
+            .map(str::to_string);
+        Some(RunningRelease {
+            commit: commit.to_string(),
+            repo,
+        })
+    });
     recorded.or_else(|| {
         let name = release.file_name()?.to_str()?;
-        is_commit(name).then(|| name.to_string())
+        is_commit(name).then(|| RunningRelease {
+            commit: name.to_string(),
+            repo: None,
+        })
     })
 }
 
@@ -627,8 +672,9 @@ impl Service {
     }
 
     /// merge 済みの件のうち、動いているサービスの版が merge のコミットを含むようになったものを「本番に
-    /// 投入済み」にする。本番投入はキューの外で行う。動いている版が分からないときは何もしない
-    /// （「本番待ち」とも言わない）。同じ版で含まないと分かった件は、版が変わるまで聞き直さない。
+    /// 投入済み」にする。本番投入はキューの外で行う。動いている版が分からないとき、版を作ったリポジトリが
+    /// `config` のものでないか分からないときは何もしない（「本番待ち」とも言わない）。同じ版で含まないと
+    /// 分かった件は、版が変わるまで聞き直さない。
     fn observe_deployed(
         &self,
         queue: &MergeQueue,
@@ -641,9 +687,16 @@ impl Service {
         if merged.is_empty() {
             return Ok(());
         }
-        let Some(running) = queue.deployer.running_sha() else {
+        let Some(release) = queue.deployer.running() else {
             return Ok(());
         };
+        // 動いている版は1つのリポジトリ（Deck 自身）のもの。ほかのリポジトリの件をそのコミットと比べると
+        // 毎回 404 になるので、版を作ったリポジトリのキューだけを見る。分からない版（前の版の
+        // release.json）では見ない。
+        if !release.is_from(&config.repo) {
+            return Ok(());
+        }
+        let running = release.commit;
         for entry in merged {
             let seen = (entry.id.clone(), running.clone());
             if lock(&queue.not_deployed).contains(&seen) {

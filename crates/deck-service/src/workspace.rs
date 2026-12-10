@@ -4,9 +4,11 @@
 //!   （owner は小文字。owner が違う同じ名前のリポジトリでぶつからないように）。同じ Issue のフォルダが
 //!   あれば、そのまま使う。前の版の置き場所 `<worktree_root>/<リポジトリ名>/issue-<番号>` に、この clone
 //!   の worktree があれば、それも使い、片付けの対象にする。ブランチは `feature/<タイトルの英単語>`
-//!   （番号は入れない）。起点は、設定の merge 先（`bases`）、origin の既定のブランチ（`origin/HEAD`）、
-//!   手元の HEAD の順に、あるもの。Issue に開いた PR があれば、新しいブランチは作らず、その PR の
-//!   ブランチで作る（別の機械や、Orca などほかの道具で始めた作業の続き）。
+//!   （番号は入れない）。起点は、fetch のあと、設定の merge 先（`bases`）、origin の既定のブランチ
+//!   （`git ls-remote --symref origin HEAD` で聞く）、`origin/develop`、`origin/main` の順に、あるもの。
+//!   どれもなければ断る（手元の HEAD は作業中の別のブランチのことがあるので使わない）。Issue に開いた
+//!   PR があれば、新しいブランチは作らず、その PR のブランチで作る（別の機械や、Orca などほかの道具で
+//!   始めた作業の続き）。
 //! - 普通の会話用：`<chat_root>/<紐づけ先>` の空のフォルダ。リポジトリを書き換えない。
 //!
 //! PR がマージされたか閉じられた作業の worktree は、設定で頼まれていれば
@@ -320,16 +322,25 @@ impl Workspaces {
                 ),
             }
         }
+        // 起点は origin のブランチだけから選ぶ。手元の HEAD（作業中の別のブランチや detached HEAD の
+        // ことがある）や、clone したときのままかもしれない origin/HEAD は使わない。
         let configured = self
             .bases
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(&name))
             .map(|(_, base)| format!("origin/{base}"));
+        let default = default_branch(shell, repo, &env).map(|branch| format!("origin/{branch}"));
         let base = configured
             .into_iter()
-            .chain(["origin/HEAD".to_string(), "HEAD".to_string()])
+            .chain(default)
+            .chain(["origin/develop".to_string(), "origin/main".to_string()])
             .find(|base| exists(shell, repo, base))
-            .ok_or_else(|| format!("{name} に起点のコミットがない"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{name} の新しいブランチの起点が見つからない（設定の merge 先、origin の既定のブランチ、\
+                     origin/develop、origin/main のどれもない）。手元の HEAD からは始めない"
+                )
+            })?;
         let slug = slug(hint.title.unwrap_or_default());
         let branch = (1..100)
             .map(|n| match n {
@@ -705,6 +716,30 @@ fn pr_branch(shell: &Shell, repo: &Path, number: u32, env: &[(&str, &OsStr)]) ->
         .min()
 }
 
+/// origin の既定のブランチ（origin の `HEAD` が指すブランチ）を `git ls-remote --symref` で聞く。
+/// 手元の `origin/HEAD` は clone したときのままのことがあるので読まない。聞けなければ `None`。
+fn default_branch(shell: &Shell, repo: &Path, env: &[(&str, &OsStr)]) -> Option<String> {
+    let listed = shell
+        .git_env(
+            repo,
+            &[
+                "ls-remote",
+                "--symref",
+                "--end-of-options",
+                "origin",
+                "HEAD",
+            ],
+            env,
+        )
+        .map_err(|error| eprintln!("deck-service: origin の既定のブランチを聞けない: {error}"))
+        .ok()?;
+    listed.lines().find_map(|line| {
+        let (target, name) = line.strip_prefix("ref:")?.trim().split_once('\t')?;
+        let branch = target.trim().strip_prefix("refs/heads/")?;
+        (name.trim() == "HEAD" && check_branch(branch).is_ok()).then(|| branch.to_string())
+    })
+}
+
 /// `git worktree add` に渡すブランチ名として使えるか。PR のブランチ名は GitHub から来るので、
 /// `-` で始まる名前（git のオプションとして読まれうる）や、空・制御文字を含む名前を断る。
 fn check_branch(branch: &str) -> Result<(), String> {
@@ -838,6 +873,25 @@ mod tests {
         panic!("{} を動かせるようにならない", path.display());
     }
 
+    /// `repo` の bare な写しを `<repo>.origin.git` に作り、`repo` の origin にして fetch する
+    /// （新しいブランチの起点は origin のブランチだけから選ぶので）。
+    fn add_origin(repo: &Path) {
+        let origin = repo.with_extension("origin.git");
+        git(
+            repo.parent().unwrap(),
+            &[
+                "clone",
+                "--quiet",
+                "--bare",
+                repo.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        git(repo, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(repo, &["fetch", "--quiet", "origin"]).unwrap();
+    }
+
     fn fixture(dir: &Path) -> Workspaces {
         let repo = dir.join("repo");
         fs::create_dir(&repo).unwrap();
@@ -857,6 +911,7 @@ mod tests {
             ],
         )
         .unwrap();
+        add_origin(&repo);
         Workspaces {
             worktree_root: dir.join("worktrees"),
             repos: BTreeMap::from([("O/R".to_string(), repo)]),
@@ -951,6 +1006,7 @@ mod tests {
         fs::write(repo.join(".gitignore"), "/target/\n/data/\n").unwrap();
         git(repo, &["add", ".gitignore"]).unwrap();
         commit(repo, "ignore target");
+        git(repo, &["push", "--quiet", "origin", "develop"]).unwrap();
         let head = git(repo, &["rev-parse", "HEAD"]).unwrap();
         let paths = issues
             .iter()
@@ -1303,6 +1359,7 @@ mod tests {
         fs::create_dir(&other).unwrap();
         git(&other, &["init", "--quiet", "-b", "main"]).unwrap();
         commit(&other, "init");
+        add_origin(&other);
         workspaces.repos.insert("x/r".into(), other.clone());
         let ours = workspaces
             .resolve(SessionRole::Work, &work(3), WorkHint::default())
@@ -1402,6 +1459,90 @@ mod tests {
             .resolve(SessionRole::Work, &work(2), WorkHint::default())
             .unwrap();
         assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), next);
+    }
+
+    #[test]
+    fn a_stale_origin_head_does_not_pick_the_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "-b", "main"]).unwrap();
+        commit(&origin, "main");
+        git(&origin, &["checkout", "--quiet", "-b", "trunk"]).unwrap();
+        commit(&origin, "trunk");
+        let trunk = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["checkout", "--quiet", "main"]).unwrap();
+        let repo = dir.path().join("repo");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        // clone のあとで origin の既定のブランチが trunk に変わった。手元の origin/HEAD は main のまま。
+        git(&origin, &["symbolic-ref", "HEAD", "refs/heads/trunk"]).unwrap();
+        // 手元は作業中の別のブランチにいる。
+        git(&repo, &["checkout", "--quiet", "-b", "feature/elsewhere"]).unwrap();
+        commit(&repo, "local work");
+        let workspaces = Workspaces {
+            worktree_root: dir.path().join("worktrees"),
+            repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
+            chat_root: dir.path().join("chat"),
+            shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::new(),
+        };
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), trunk);
+    }
+
+    #[test]
+    fn without_an_origin_base_the_local_head_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "-b", "trunk"]).unwrap();
+        commit(&origin, "trunk");
+        let repo = dir.path().join("repo");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        // origin に届かない（既定のブランチを聞けない）。手元には origin/HEAD（trunk）と HEAD がある
+        // が、どちらも使わず、origin/develop も origin/main もないので断る。
+        fs::remove_dir_all(&origin).unwrap();
+        let workspaces = Workspaces {
+            worktree_root: dir.path().join("worktrees"),
+            repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
+            chat_root: dir.path().join("chat"),
+            shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::new(),
+        };
+        let error = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap_err();
+        assert!(error.contains("起点が見つからない"), "{error}");
+        assert!(!dir.path().join("worktrees/o/r/issue-1").exists());
+        // origin に届かなくても、手元に origin/main があればそこから始める。
+        let head = git(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git(&repo, &["update-ref", "refs/remotes/origin/main", &head]).unwrap();
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), head);
     }
 
     #[test]

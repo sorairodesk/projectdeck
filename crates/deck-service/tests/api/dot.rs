@@ -1850,3 +1850,103 @@ async fn read_slack_new_marks_only_what_it_returned() {
     let saved = std::fs::read_to_string(dir.path().join("slack-seen.json")).unwrap();
     assert!(saved.contains(&ts[3]), "{saved}");
 }
+
+/// `ts` の参加の知らせ（read_slack では読まない）。
+fn slack_join(ts: &str) -> serde_json::Value {
+    serde_json::json!({ "ts": ts, "subtype": "channel_join", "user": "UTA", "text": "joined" })
+}
+
+/// 参加の知らせだけの、上限（200件）いっぱいのページ。ts は `{secs}.000001`〜`{secs}.000200`。
+fn slack_joins_page(secs: i64) -> serde_json::Value {
+    let joins: Vec<serde_json::Value> = (1..=200)
+        .rev()
+        .map(|k| slack_join(&format!("{secs}.{k:06}")))
+        .collect();
+    serde_json::json!({ "ok": true, "has_more": true, "messages": joins })
+}
+
+#[tokio::test]
+async fn read_slack_new_walks_past_pages_of_only_joins() {
+    let since = format!("{}.000000", T0 - 7 * 86_400);
+    let ts: Vec<String> = (1..=4)
+        .map(|i| format!("{}.000{i}00", T0 - 400 + i * 60))
+        .collect();
+    let message =
+        |i: usize| serde_json::json!({ "ts": ts[i], "user": "UTA", "text": format!("発言{i}") });
+    let first_join = format!("{}.000500", T0 - 190);
+    let fake = slack_me()
+        .respond(
+            &format!("conversations.history channel=C0GENERAL1 limit=2 oldest={since}"),
+            serde_json::json!({ "ok": true, "has_more": true, "messages": [message(3), slack_join(&first_join)] }),
+        )
+        // さかのぼった1ページが参加の知らせだけでも、その一番古い ts からさらにさかのぼる。
+        .respond(
+            &format!(
+                "conversations.history channel=C0GENERAL1 limit=200 oldest={since} latest={first_join}"
+            ),
+            slack_joins_page(T0 - 200),
+        )
+        .respond(
+            &format!(
+                "conversations.history channel=C0GENERAL1 limit=200 oldest={since} latest={}.000001",
+                T0 - 200
+            ),
+            serde_json::json!({ "ok": true, "messages": [message(2), message(1), message(0)] }),
+        );
+    let (h, _fake, _dir) = slack_harness(fake);
+    let app = mcp_router(h.service.clone());
+    let args = serde_json::json!({ "new": true, "limit": 2 });
+    let (is_error, text) = tool(&app, "global", "read_slack", args).await;
+    assert!(!is_error, "{text}");
+    let read: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let texts: Vec<&str> = read["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["発言0", "発言1"], "古いほうから返す");
+    assert_eq!(read["has_more"], true);
+    assert_eq!(read["skipped_older"], false);
+}
+
+#[tokio::test]
+async fn read_slack_new_says_plainly_when_it_skipped_older_messages() {
+    let since = format!("{}.000000", T0 - 7 * 86_400);
+    let newest = format!("{}.000100", T0 - 60);
+    let first_join = format!("{}.000500", T0 - 100);
+    let mut fake = slack_me().respond(
+        &format!("conversations.history channel=C0GENERAL1 limit=2 oldest={since}"),
+        serde_json::json!({ "ok": true, "has_more": true, "messages": [
+            { "ts": newest, "user": "UTA", "text": "新しい発言" },
+            slack_join(&first_join),
+        ] }),
+    );
+    // さかのぼる上限（10ページ）まで、まだ古いほうが残る。
+    let mut latest = first_join.clone();
+    for page in 1..=10 {
+        let secs = T0 - 100 - page;
+        fake = fake.respond(
+            &format!(
+                "conversations.history channel=C0GENERAL1 limit=200 oldest={since} latest={latest}"
+            ),
+            slack_joins_page(secs),
+        );
+        latest = format!("{secs}.000001");
+    }
+    let (h, _fake, dir) = slack_harness(fake);
+    let app = mcp_router(h.service.clone());
+    let args = serde_json::json!({ "new": true, "limit": 2 });
+    let (is_error, text) = tool(&app, "global", "read_slack", args).await;
+    assert!(!is_error, "{text}");
+    let read: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(read["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(read["skipped_older"], true);
+    // 飛ばした発言は new ではもう読まないので、続きを読めるとは言わない。
+    assert_eq!(read["has_more"], false);
+    let note = read["note"].as_str().unwrap();
+    assert!(note.contains("飛ばした"), "{note}");
+    assert!(!note.contains("続きを読める"), "{note}");
+    let saved = std::fs::read_to_string(dir.path().join("slack-seen.json")).unwrap();
+    assert!(saved.contains(&newest), "{saved}");
+}

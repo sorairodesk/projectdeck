@@ -455,6 +455,20 @@ impl CloudAccess {
     }
 }
 
+/// 確認済みを数えられなかったときも、確かめた時刻だけは残す。確認済みの一覧は変えない。
+fn record_confirmed_check(access: &CloudAccess, now: Timestamp) {
+    let mut state = lock(&access.state);
+    let mut next = state.clone();
+    next.board.confirmed_checked = Some(now);
+    match access.save(&next) {
+        Ok(()) => *state = next,
+        Err(error) => eprintln!(
+            "deck-service: 掲示板の確認の時刻を残せない: {}",
+            error.message
+        ),
+    }
+}
+
 fn upstream(message: impl Into<String>) -> ApiError {
     api_error(ApiErrorKind::Upstream, message)
 }
@@ -697,7 +711,7 @@ impl Service {
     ) -> Result<Value, ApiError> {
         let number = number_arg(arguments)?;
         let issue = self.board_issue(access, base, number)?;
-        let (comments, _) = access.gh_list(&format!("{base}/{number}/comments"), &[])?;
+        let (comments, complete) = access.gh_list(&format!("{base}/{number}/comments"), &[])?;
         let comments: Vec<Value> = comments
             .iter()
             .map(|comment| {
@@ -711,6 +725,15 @@ impl Service {
         let mut summary = issue_summary(&issue);
         summary["body"] = issue["body"].clone();
         summary["comment_list"] = json!(comments);
+        if !complete {
+            // コメントは古い順に来るので、上限を超えた新しいほうは返していない。
+            summary["truncated"] = true.into();
+            summary["note"] = format!(
+                "コメントが {} 件を超えるので、古いほうから読める分だけを返した（新しいコメントは入っていない）。",
+                PER_PAGE * MAX_PAGES
+            )
+            .into();
+        }
         Ok(summary)
     }
 
@@ -969,14 +992,24 @@ impl Service {
         let repo = &board.settings.repo;
         let base = format!("repos/{}/{}/issues", repo.owner, repo.name);
         let label = format!("labels={}", board.settings.confirmed_label);
-        let (list, complete) = access.gh_list(&base, &["state=all", &label])?;
-        if !complete {
-            // 一部だけで覚えると、読めなかった分が次の回に「増えた」と出るので、覚えずに断る。
-            return Err(upstream(format!(
-                "確認済みが {} 件を超えるので、数えきれない",
-                PER_PAGE * MAX_PAGES
-            )));
-        }
+        let listed = access.gh_list(&base, &["state=all", &label]);
+        let list = match listed {
+            Ok((list, true)) => list,
+            // 一部だけで覚えると、読めなかった分が次の回に「増えた」と出るので、確認済みは覚えずに
+            // 断る。数えられなくても確かめた時刻は残し、見回りのたびに GitHub に聞き直さない
+            // （次は CONFIRM_CHECK_SECS のあと）。
+            Ok((_, false)) => {
+                record_confirmed_check(access, now);
+                return Err(upstream(format!(
+                    "確認済みが {} 件を超えるので、数えきれない",
+                    PER_PAGE * MAX_PAGES
+                )));
+            }
+            Err(error) => {
+                record_confirmed_check(access, now);
+                return Err(error);
+            }
+        };
         let found: Vec<(u32, String, String)> = list
             .iter()
             .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))

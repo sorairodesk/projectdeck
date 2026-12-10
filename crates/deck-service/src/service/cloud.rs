@@ -30,7 +30,7 @@
 //! 値は作ったときに1回だけ返し、SHA-256 だけを保存する。比べるのも SHA-256 どうしで、時間は一定に
 //! する。違うトークンが続くと 429 を返し、HTTP の層は失敗した応答を遅らせる。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
@@ -122,6 +122,10 @@ pub struct CloudTrack {
     /// 開いた質問（新しいものが後ろ）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub asks: Vec<AttentionId>,
+    /// 開いた質問の、頭（「［クラウド：Track 名］」）を付ける前の文（判断待ちの ID ごと）。同じ問いの
+    /// 重ねを、Track の名前に左右されずに見分けるのに使う。`asks` と一緒に古いものを捨てる。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub questions: BTreeMap<String, String>,
     /// クラウドのエージェントが最後にこの Track を使った時刻。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<Timestamp>,
@@ -524,6 +528,7 @@ impl Service {
             since: now,
             thread: None,
             asks: Vec::new(),
+            questions: BTreeMap::new(),
             last_seen: None,
         });
         if let Some(reads) = body.reads {
@@ -1026,20 +1031,20 @@ impl Service {
         let track = &scoped.track;
         let now = self.clock.now();
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
-        // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは付けた後の文で比べる。
-        // Track の名前が変わっても同じ問いと分かるよう、頭の名前は問わない。
+        // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは、頭を付ける前の文を別に
+        // 覚えたもの（`questions`）で比べる。Track の名前が変わっても同じ問いと分かる。覚えていない
+        // 前の版の判断待ちは、今の名前の頭を付けた文とそのまま比べる（名前の中の「］」で切り違えない
+        // よう、後ろが合うかでは比べない）。
         let shown = format!("［クラウド：{}］{question}", track.title);
-        let same_question = |ask: &str| {
-            ask == shown
-                || ask
-                    .strip_suffix(question.as_str())
-                    .is_some_and(|head| head.starts_with("［クラウド：") && head.ends_with('］'))
+        let same_question = |item: &AttentionItem| match scoped.cloud.questions.get(&item.id.0) {
+            Some(asked) => *asked == question,
+            None => item.ask == shown,
         };
         let id = {
             let mut inner = lock(&self.inner);
             let waiting = inner.store.state()?.open_attention.into_iter().find(|a| {
                 a.id.0.starts_with(&prefix)
-                    && same_question(&a.ask)
+                    && same_question(a)
                     && a.options == options
                     && a.multi_select == multi_select
             });
@@ -1073,10 +1078,16 @@ impl Service {
         let remembered = id.clone();
         self.cloud_update(&track.id, |entry| {
             if !entry.asks.contains(&remembered) {
-                entry.asks.push(remembered);
+                entry.asks.push(remembered.clone());
             }
+            entry
+                .questions
+                .entry(remembered.0)
+                .or_insert_with(|| question.clone());
             let extra = entry.asks.len().saturating_sub(ASKS_KEPT);
             entry.asks.drain(..extra);
+            let kept: BTreeSet<&str> = entry.asks.iter().map(|id| id.0.as_str()).collect();
+            entry.questions.retain(|id, _| kept.contains(id.as_str()));
         })?;
         Ok(json!({
             "status": "asked",

@@ -12,7 +12,7 @@
 //! そのあとの回は、新しく現れた節目だけを1回ずつ送る。覚えるのはメモリだけで、再起動のあいだに
 //! 現れて消えた節目は送らない。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use deck_agent::escape_data;
 use deck_api::*;
@@ -46,11 +46,16 @@ sleep をせず、ターンを終えてかまいません。ほかの PR より�
 /// Draft の PR を書いているセッションが手を止めてから、この長さ head が変わらなければレビューする。
 pub(crate) const DRAFT_IDLE_QUIET_SECS: i64 = 3 * 60;
 
+/// 同じ知らせを作業セッションに送れなかったのがこの回数続いたら、送り直しをやめる。
+pub(crate) const NOTICE_RETRIES: u32 = 5;
+
 /// 知らせた節目の鍵。
 #[derive(Debug, Default)]
 pub(crate) struct NoticeMemory {
     seeded: bool,
     seen: HashSet<String>,
+    /// 送り直している知らせの、続けて送れなかった回数。
+    failures: HashMap<String, u32>,
 }
 
 /// 1件の知らせ。
@@ -368,16 +373,42 @@ impl NoticeMemory {
     pub(crate) fn take_new(&mut self, notices: Vec<PrNotice>) -> Vec<PrNotice> {
         let seeding = !self.seeded;
         self.seeded = true;
+        // 節目がなくなった知らせの、送れなかった回数は捨てる。
+        self.failures
+            .retain(|key, _| notices.iter().any(|n| &n.key == key));
         notices
             .into_iter()
             .filter(|n| self.seen.insert(n.key.clone()) && !seeding)
             .collect()
     }
 
-    /// 送れなかった知らせを忘れる。次の回に、まだ節目が残っていればもう一度送る。
-    pub(crate) fn forget(&mut self, key: &str) {
-        self.seen.remove(key);
+    /// 送れた知らせの、続けて送れなかった回数を消す。
+    pub(crate) fn sent(&mut self, key: &str) {
+        self.failures.remove(key);
     }
+
+    /// 送れなかった（送っていないと分かっている）知らせを数える。続けて [`NOTICE_RETRIES`] 回に
+    /// 達するまでは忘れて（知らせ済みにせず）、次の回に、まだ節目が残っていればもう一度送る。達したら
+    /// 知らせ済みのままにして `true`（送り直しをやめる）を返す。
+    pub(crate) fn failed(&mut self, key: &str) -> bool {
+        let count = self.failures.entry(key.to_string()).or_default();
+        *count += 1;
+        if *count >= NOTICE_RETRIES {
+            self.failures.remove(key);
+            true
+        } else {
+            self.seen.remove(key);
+            false
+        }
+    }
+}
+
+/// 作業セッションに続けて送れなかった知らせを、企画の dot に回すときの本文。
+fn gave_up_text(text: &str) -> String {
+    format!(
+        "{text}\n（この PR の作業セッションに {NOTICE_RETRIES} 回続けて送れなかったので、送り直しをやめました。\
+         直しが要るなら start_track_session か send_to_session で頼んでください。）"
+    )
 }
 
 impl Service {
@@ -414,15 +445,45 @@ impl Service {
                     idempotency_key: IdempotencyKey(format!("pr-notice:{}", notice.key)),
                 };
                 match self.send_message(&session.id, request) {
-                    Ok(_) => continue,
+                    Ok(_) => {
+                        lock(&self.pr_notices).sent(&notice.key);
+                        continue;
+                    }
+                    // 内部の失敗は、送ったあとの記録（再送の鍵など）で起きたかもしれない。送り直すと
+                    // 同じ知らせが2通になるので、知らせ済みのままにして送り直さない。
+                    Err(error) if error.kind == ApiErrorKind::Internal => {
+                        eprintln!(
+                            "deck-service: PR の知らせを {} に送れたか分からない（送り直さない）: {}",
+                            session.id, error.message
+                        );
+                    }
                     Err(error) => {
                         eprintln!(
                             "deck-service: PR の知らせを {} に送れない: {}",
                             session.id, error.message
                         );
                         // dot にも回さない知らせは、どこにも届かない。知らせ済みにせず、次の回に送り直す。
+                        // 続けて送れないときは、送り直しをやめて企画の dot に回す（dot がいなければ捨てる）。
                         if !notice.tell_dot {
-                            lock(&self.pr_notices).forget(&notice.key);
+                            if !lock(&self.pr_notices).failed(&notice.key) {
+                                continue;
+                            }
+                            let dot = coordinator_id(&notice.project);
+                            let has_dot = lock(&self.dots).contains_key(&dot);
+                            eprintln!(
+                                "deck-service: PR の知らせ {} を {NOTICE_RETRIES} 回続けて送れなかったので、\
+                                 送り直しをやめる{}",
+                                notice.key,
+                                if has_dot {
+                                    "（企画の dot に回す）"
+                                } else {
+                                    ""
+                                }
+                            );
+                            if has_dot {
+                                self.push_dot_result(&dot, gave_up_text(&notice.text));
+                            }
+                            continue;
                         }
                     }
                 }
@@ -476,9 +537,41 @@ mod tests {
         assert!(memory.take_new(Vec::new()).is_empty());
         assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
         // 送れなかったので忘れる。節目が残っていれば、次の回にもう一度出す。
-        memory.forget("a");
+        assert!(!memory.failed("a"));
         assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
+        memory.sent("a");
         assert!(memory.take_new(vec![notice("a")]).is_empty());
+    }
+
+    #[test]
+    fn a_notice_that_keeps_failing_is_given_up() {
+        let mut memory = NoticeMemory::default();
+        assert!(memory.take_new(Vec::new()).is_empty());
+        assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
+        for _ in 1..NOTICE_RETRIES {
+            assert!(!memory.failed("a"));
+            assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
+        }
+        // 続けて NOTICE_RETRIES 回送れなかったら、知らせ済みのままにして送り直さない。
+        assert!(memory.failed("a"));
+        assert!(memory.take_new(vec![notice("a")]).is_empty());
+        assert!(memory.failures.is_empty());
+    }
+
+    #[test]
+    fn a_success_resets_the_failure_count() {
+        let mut memory = NoticeMemory::default();
+        assert!(memory.take_new(Vec::new()).is_empty());
+        memory.take_new(vec![notice("a")]);
+        for _ in 1..NOTICE_RETRIES {
+            assert!(!memory.failed("a"));
+            memory.take_new(vec![notice("a")]);
+        }
+        memory.sent("a");
+        // 送れたあとは数え直す。節目がなくなった知らせの回数も捨てる。
+        assert!(!memory.failed("a"));
+        assert!(memory.take_new(Vec::new()).is_empty());
+        assert!(memory.failures.is_empty());
     }
 
     #[test]
