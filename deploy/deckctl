@@ -21,7 +21,7 @@
 # 環境変数:
 #   DECK_SYSTEMCTL   サービスを動かす命令（既定 "systemctl --user"）
 #   DECK_SLOT_A=18781,18782  DECK_SLOT_B=18791,18792  DECK_CHECK=18771,18772  枠ごとの API とクラウドのポート
-#   DECK_TOKEN_FILE  起動確認で API に送るトークンのファイル（API に認証を入れたあと）
+#   DECK_TOKEN_FILE  起動確認で API に送るトークンのファイル（省くと本番の設定の api_token_file）
 #   DECK_HEALTH_SECS 起動確認を待つ秒数（既定 60）
 set -euo pipefail
 
@@ -134,9 +134,20 @@ PY
     fi
 }
 
-curl_api() {
+# API のトークンのファイル。DECK_TOKEN_FILE か、本番の設定の api_token_file。
+token_file() {
     if [ -n "${DECK_TOKEN_FILE:-}" ]; then
-        curl -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$DECK_TOKEN_FILE")") "$@"
+        printf '%s' "$DECK_TOKEN_FILE"
+    elif [ -f "$DECK_HOME/config.json" ]; then
+        config_field "$DECK_HOME/config.json" api_token_file
+    fi
+}
+
+curl_api() {
+    local token
+    token="$(token_file)"
+    if [ -n "$token" ]; then
+        curl -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$token")") "$@"
     else
         curl "$@"
     fi
