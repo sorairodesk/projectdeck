@@ -4,8 +4,8 @@
 //! 置き場所は `<data_dir>/docs/<企画 ID>/`。クラウドの MCP の書類（`cloud.rs`）と同じ場所で、版の求め方
 //! （中身の SHA-256 の頭16桁）と前の中身の残し方（`<data_dir>/docs/.history/`）も同じにする。
 //!
-//! SMBで他の端末も同じファイルを書き換える。Deck の中の書き込みどうしは [`VaultFiles`] のロックで
-//! 1つずつにするが、SMB の書き込みとは調停できない。保存は書く直前に版を確かめ、新しい書類は
+//! SMBで他の端末も同じファイルを書き換える。Deck の中の書き込みどうし（クラウドの MCP の書き込みも）は
+//! [`VaultFiles`] のロックで1つずつにするが、SMB の書き込みとは調停できない。保存は書く直前に版を確かめ、新しい書類は
 //! `linkat` で置いて、すでにあるファイルを上書きしない。
 //!
 //! 読み書きは、パスを確かめたあとに `doc_files.rs` の [`open_beneath`] と [`open_dir_beneath`] で要素ごとに
@@ -57,6 +57,12 @@ impl VaultFiles {
             exclude_names,
             writing: Mutex::default(),
         }
+    }
+
+    /// Deck の中の書き込みのロック。同じ置き場所に書くクラウドの MCP（`cloud.rs`）も、今の中身を読んで
+    /// から置き換えるまでこのロックを持つ。
+    pub(crate) fn write_lock(&self) -> &Mutex<()> {
+        &self.writing
     }
 
     /// 除く名前の要素か。完全一致と `-<名前>` で終わる名前の両方を除く（設定の説明と同じ）。
@@ -138,7 +144,7 @@ impl VaultFiles {
     /// [`Self::create_doc`] の、パスを確かめたあと。読むのも置くのも、開いたフォルダのハンドルの上で行う。
     fn create_checked(&self, project: &ProjectId, path: &str, text: &[u8]) -> Result<(), ApiError> {
         let current = match self.open_parent(project, path, false) {
-            Ok((dir, name)) => dir.read(name)?,
+            Ok((dir, name)) => dir.read(name, VAULT_TEXT_MAX_BYTES as u64)?,
             Err(error) if error.kind == ApiErrorKind::NotFound => None,
             Err(error) => return Err(error),
         };
@@ -150,8 +156,7 @@ impl VaultFiles {
             )),
             None => {
                 let (dir, name) = self.open_parent(project, path, true)?;
-                let tmp = tmp_name(name);
-                dir.write_tmp(&tmp, text)?;
+                let tmp = dir.write_tmp(name, text)?;
                 // `linkat` は置き先があれば失敗するので、SMB で同時に作られたファイルを上書きしない。
                 let placed = dir.link_new(&tmp, name);
                 let _ = dir.remove(&tmp);
@@ -196,7 +201,9 @@ impl VaultFiles {
             Err(error) if error.kind == ApiErrorKind::NotFound => return Err(gone()),
             opened => opened?,
         };
-        let current = dir.read(name)?.ok_or_else(gone)?;
+        let current = dir
+            .read(name, VAULT_TEXT_MAX_BYTES as u64)?
+            .ok_or_else(gone)?;
         if current == text {
             return Ok(());
         }
@@ -217,8 +224,7 @@ impl VaultFiles {
             &current_version,
             now.unix_secs(),
         )?;
-        let tmp = tmp_name(name);
-        dir.write_tmp(&tmp, text)?;
+        let tmp = dir.write_tmp(name, text)?;
         if let Err(error) = dir.replace(&tmp, name) {
             let _ = dir.remove(&tmp);
             return Err(internal(error));
@@ -676,11 +682,6 @@ impl Service {
             tag,
         })
     }
-}
-
-/// 書き込む前の一時のファイルの名前（同じフォルダに置く）。`.` で始めて、一覧と SMB に出さない。
-fn tmp_name(name: &str) -> String {
-    format!(".{name}.vault-tmp")
 }
 
 /// 書けるのは文章の種類で、上限までの大きさ。
