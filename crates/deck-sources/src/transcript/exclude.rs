@@ -132,7 +132,7 @@ mod tests {
             "/home/u/company/other-repo/src",
             "/home/u/company/worktrees/company-repo/fix",
             "/home/other/company/x",
-            "/home/u/orca/workspaces/otherhost-company-repo/dagon",
+            "/home/u/orca/workspaces/otherhost-company-repo/work",
             "/home/u/orca/workspaces/legacy-repo/task",
             "/tmp/claude-1000/-home-u-company-company-repo/abc/scratchpad",
             "/tmp/claude-1000/-home-u-company/abc/scratchpad",

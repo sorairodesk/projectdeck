@@ -1,4 +1,4 @@
-//! 取得の adapter（GitHub、Claude Code）。外へ書き込むのは [`GitHubIssueWriter`]（Idea の Issue 化）
+//! 取得の adapter（GitHub、Claude Code、Orca、Slack）。外へ書き込むのは [`GitHubIssueWriter`]（Idea の Issue 化）
 //! と [`BoardWriter`]（Track の列を GitHub Projects の Status へ）と [`MergeQueueGitHub`]（マージキュー）
 //! だけで、呼ぶのは deck-service だけ。
 //!

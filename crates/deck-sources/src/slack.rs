@@ -177,7 +177,7 @@ impl SlackWeb {
 
     /// `curl` に渡す引数。トークンはファイルの場所だけで、値は入らない。
     pub fn args(&self, method: &str, params: &[(&str, String)]) -> Vec<String> {
-        let mut args: Vec<String> = ["-sS", "-i", "--max-time", "20", "--get"]
+        let mut args: Vec<String> = ["-q", "-sS", "-i", "--max-time", "20", "--get"]
             .map(String::from)
             .into();
         args.push("-H".into());
@@ -834,7 +834,7 @@ mod tests {
     #[test]
     fn web_passes_the_token_file_not_the_token() {
         let runner = Arc::new(FakeRunner::default().ok(
-            "curl -sS -i --max-time 20 --get -H @/etc/deck/slack-token --data-urlencode channel=C0GENE00001 https://slack.com/api/conversations.history",
+            "curl -q -sS -i --max-time 20 --get -H @/etc/deck/slack-token --data-urlencode channel=C0GENE00001 https://slack.com/api/conversations.history",
             "HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200 \r\ncontent-type: application/json\r\nx-oauth-scopes: channels:history,users:read\r\n\r\n{\"ok\":true,\"messages\":[]}",
         ));
         let web = SlackWeb::new(runner.clone(), PathBuf::from("/etc/deck/slack-token"));

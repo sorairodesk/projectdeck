@@ -462,14 +462,14 @@ fn work_detail_outside_config_does_not_call_gh() {
     assert!(source.runner.calls.lock().unwrap().is_empty());
 }
 
-/// 本物の `gh` で Project Deck の repo を読む。
+/// 本物の `gh` でこのリポジトリ（sorairodesk/projectdeck）を読む。
 /// 手で `cargo test -p deck-sources -- --ignored` を流して確かめる。
 #[test]
 #[ignore = "本物の gh を呼ぶ"]
 fn real_gh_reads_project_deck() {
     let repo = RepoRef {
-        owner: "example-owner".into(),
-        name: "project-deck".into(),
+        owner: "sorairodesk".into(),
+        name: "projectdeck".into(),
     };
     let project = ProjectConfig {
         id: ProjectId("project-deck".into()),
