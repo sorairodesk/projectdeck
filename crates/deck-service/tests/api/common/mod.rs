@@ -686,6 +686,13 @@ pub async fn error(response: Response, kind: ApiErrorKind) {
     assert_eq!(error.kind, kind, "{}", error.message);
 }
 
+/// 本文の種類で断った書き込み（415、`kind` は `invalid`）。
+pub async fn unsupported(response: Response) {
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(error.kind, ApiErrorKind::Invalid, "{}", error.message);
+}
+
 /// SSE の次のかたまり。
 pub async fn chunk(body: &mut Body) -> String {
     let frame = tokio::time::timeout(Duration::from_secs(120), body.frame())

@@ -294,7 +294,7 @@ async fn writes_from_other_sites_and_non_json_bodies_are_refused() {
         .header(header::CONTENT_TYPE, "text/plain")
         .body(Body::from(body.clone()))
         .unwrap();
-    error(h.raw(plain).await, ApiErrorKind::Invalid).await;
+    unsupported(h.raw(plain).await).await;
     let request = |origin: &str| {
         Request::post("/v2/sessions")
             .header(header::CONTENT_TYPE, "application/json")
@@ -341,6 +341,61 @@ async fn every_write_route_refuses_other_sites() {
         error(response, ApiErrorKind::Forbidden).await;
     }
     assert!(h.runtime.calls().is_empty());
+}
+
+/// 別のサイトのページが事前の確認なしに送れる形（フォーム、text/plain、種類のない本文）の書き込みは、
+/// `Origin` がなくても（検査が抜けても）すべてのルートで断る。
+#[tokio::test]
+async fn every_write_route_refuses_bodies_a_form_can_send() {
+    let h = harness();
+    let writes = Route::all().filter(|route| route.method() != Method::Get);
+    for route in writes {
+        let method = match route.method() {
+            Method::Get => unreachable!(),
+            Method::Post => "POST",
+            Method::Put => "PUT",
+        };
+        let path: Vec<&str> = route
+            .path()
+            .split('/')
+            .map(|part| if part.starts_with('{') { "p" } else { part })
+            .collect();
+        let path = path.join("/");
+        for content_type in [
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+            Some("text/plain;charset=UTF-8"),
+            Some("Text/Plain"),
+            None,
+        ] {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(&path)
+                .header(header::CONTENT_LENGTH, "2");
+            if let Some(content_type) = content_type {
+                request = request.header(header::CONTENT_TYPE, content_type);
+            }
+            let response = h.raw(request.body(Body::from("{}")).unwrap()).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "{} {content_type:?}",
+                route.name()
+            );
+        }
+    }
+    assert!(h.runtime.calls().is_empty());
+}
+
+#[tokio::test]
+async fn writes_without_a_body_still_pass_the_content_type_check() {
+    let h = harness();
+    // 本文のない操作（アイコンの削除）は、Content-Type がなくても種類の検査では断らない。
+    let request = Request::post("/v2/projects/p/icon/remove")
+        .body(Body::empty())
+        .unwrap();
+    let response = h.raw(request).await;
+    assert_ne!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
 #[tokio::test]
