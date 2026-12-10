@@ -1,0 +1,43 @@
+/* Liquid Glass（案3）：窓の外枠だけをガラスにする。左の欄、下のタブ、下から開く欄が対象で、
+   カードの中身（.card、.plate）は不透明のまま。backdrop-filter が使えない環境は、上の不透明の色のまま。
+   値は tokens.css の --glass-*、--blur-*、--shadow-glass、--shadow-highlight。 */
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  .deck-nav {
+    background: var(--glass-frame);
+    border-right-color: var(--glass-line);
+    -webkit-backdrop-filter: blur(var(--blur-frame)) saturate(var(--glass-saturate));
+    backdrop-filter: blur(var(--blur-frame)) saturate(var(--glass-saturate));
+  }
+}
+@media (max-width: 759px) {
+  .shell-main { padding-bottom: calc(var(--size-icon-lg) + var(--space-6) * 3 + env(safe-area-inset-bottom)); }
+  /* 下のタブは画面の下に浮かぶ丸いガラス */
+  .tab-bar {
+    left: var(--space-6);
+    right: var(--space-6);
+    bottom: calc(var(--space-5) + env(safe-area-inset-bottom));
+    padding: var(--space-3) var(--space-4);
+    border: var(--border-hair) solid var(--glass-line);
+    border-radius: calc(var(--radius-frame) * 2);
+    box-shadow: var(--shadow-highlight), var(--shadow-glass);
+  }
+  /* 後ろに accent の塗りのボタンが来ても読めるよう、選んでいないタブの文字は ink-muted にする（ink-subtle ではライトで 4.5:1 を割る） */
+  .tab-item { color: var(--ink-muted); }
+  .sheet { border-radius: var(--radius-sheet) var(--radius-sheet) 0 0; border-top: var(--border-hair) solid var(--glass-line); box-shadow: var(--shadow-highlight), var(--shadow-glass); }
+  .tab-item.on, button.tab-item.on:hover:not(:disabled) { background: var(--surface-control); border-radius: var(--radius-frame); }
+}
+@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
+  @media (max-width: 759px) {
+    .tab-bar {
+      background: var(--glass-frame);
+      -webkit-backdrop-filter: blur(var(--blur-frame)) saturate(var(--glass-saturate));
+      backdrop-filter: blur(var(--blur-frame)) saturate(var(--glass-saturate));
+    }
+    .sheet {
+      background: var(--glass-sheet);
+      -webkit-backdrop-filter: blur(var(--blur-sheet)) saturate(var(--glass-saturate));
+      backdrop-filter: blur(var(--blur-sheet)) saturate(var(--glass-saturate));
+    }
+  }
+}
+

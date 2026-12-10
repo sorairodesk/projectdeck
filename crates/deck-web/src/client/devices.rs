@@ -1,0 +1,40 @@
+use deck_api::{
+    DataHostChoice, Device, DeviceList, DeviceRoute, HostCapacityList, HostId, HostStatus,
+    ProjectHosts, ProjectId, SetDeviceAvailableRequest, SetProjectHostsRequest, WorkHostChoice,
+};
+
+use super::{ClientError, json_call, json_text};
+use crate::route;
+
+/// サービスの PC の稼働状況（`GET /v2/host-status`）。
+pub async fn fetch_host_status() -> Result<HostStatus, ClientError> {
+    json_call("GET", DeviceRoute::GetHostStatus.path(), None).await
+}
+
+/// ホストごとの空き（`GET /v2/host-capacity`）。
+pub async fn fetch_host_capacity() -> Result<HostCapacityList, ClientError> {
+    json_call("GET", DeviceRoute::GetHostCapacity.path(), None).await
+}
+
+/// 開発に使う端末と、その「開発に使える」の印（`GET /v2/devices`）。
+pub async fn fetch_devices() -> Result<DeviceList, ClientError> {
+    json_call("GET", DeviceRoute::ListDevices.path(), None).await
+}
+
+/// 端末の「開発に使える」の印を切り替える（`POST /v2/devices/{device}/available`）。
+pub async fn set_device_available(device: &HostId, available: bool) -> Result<Device, ClientError> {
+    let body = json_text(&SetDeviceAvailableRequest { available })?;
+    let path = route::api_path(DeviceRoute::SetDeviceAvailable, &[&device.0]);
+    json_call("POST", &path, Some(body)).await
+}
+
+/// 企画の作業の PC とデータの PC を決める（`POST /v2/projects/{project}/hosts`）。`None` は変えない。
+pub async fn set_project_hosts(
+    project: &ProjectId,
+    work: Option<WorkHostChoice>,
+    data: Option<DataHostChoice>,
+) -> Result<ProjectHosts, ClientError> {
+    let body = json_text(&SetProjectHostsRequest { work, data })?;
+    let path = route::api_path(DeviceRoute::SetProjectHosts, &[&project.0]);
+    json_call("POST", &path, Some(body)).await
+}

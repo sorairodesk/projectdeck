@@ -1,0 +1,284 @@
+//! ブラウザの fetch と EventSource でサービス（同じオリジンの `/v2/…`）を呼ぶ層。
+//!
+//! 状態の持ち方は知らない。取って返す、または出来事を渡すだけ。
+
+use deck_api::{
+    ApiError, Detail, EventEnvelope, IdempotencyKey, OrcaConversation, OrcaOverview,
+    OrcaQuestionList, OrcaRoute, OrcaSessionId, Rev, StateRoute,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{AbortSignal, EventSource, Headers, MessageEvent, Request, RequestInit, Response};
+
+use crate::base::ClientError;
+use crate::deck;
+use crate::orca;
+
+mod attention;
+mod cloud;
+mod devices;
+mod dot;
+mod ideas;
+mod merge_queue;
+mod projects;
+mod reports;
+mod send_queue;
+mod sessions;
+mod settings;
+mod state;
+mod threads;
+mod tracks;
+mod ui_pick;
+mod vault;
+
+pub use attention::*;
+pub use cloud::*;
+pub use devices::*;
+pub use dot::*;
+pub use ideas::*;
+pub use merge_queue::*;
+pub use projects::*;
+pub use reports::*;
+pub use send_queue::*;
+pub use sessions::*;
+pub use settings::*;
+pub use state::*;
+pub use threads::*;
+pub use tracks::*;
+pub use ui_pick::*;
+pub use vault::*;
+
+const REQUEST_TIMEOUT_MS: u32 = 30_000;
+
+fn offline(error: JsValue) -> ClientError {
+    ClientError::Offline(
+        error
+            .as_string()
+            .or_else(|| {
+                js_sys::Reflect::get(&error, &"message".into())
+                    .ok()?
+                    .as_string()
+            })
+            .unwrap_or_else(|| "通信に失敗した".to_owned()),
+    )
+}
+
+/// 時間の上限を付けない。動画の取得は30秒では足りないことがある。
+const NO_TIMEOUT: Option<u32> = None;
+
+/// 応答（HTTP の失敗は、本文を [`ApiError`] として読んで返す）。
+async fn send(
+    method: &str,
+    path: &str,
+    json_body: Option<String>,
+    timeout_ms: Option<u32>,
+) -> Result<Response, ClientError> {
+    let init = RequestInit::new();
+    init.set_method(method);
+    if let Some(ms) = timeout_ms {
+        init.set_signal(Some(&AbortSignal::timeout_with_u32(ms)));
+    }
+    if let Some(body) = json_body {
+        let headers = Headers::new().map_err(offline)?;
+        headers
+            .set("content-type", "application/json")
+            .map_err(offline)?;
+        init.set_headers(&headers);
+        init.set_body(&JsValue::from_str(&body));
+    }
+    fetch(path, &init).await
+}
+
+/// 組み立てた要求を送る。HTTP の失敗の読み方は [`send`] と同じ。
+async fn fetch(path: &str, init: &RequestInit) -> Result<Response, ClientError> {
+    let request = Request::new_with_str_and_init(path, init).map_err(offline)?;
+    let window = web_sys::window().ok_or_else(|| ClientError::Offline("window がない".into()))?;
+    let response: Response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(offline)?
+        .dyn_into()
+        .map_err(offline)?;
+    if response.ok() {
+        return Ok(response);
+    }
+    let text = response_text(&response).await?;
+    Err(match serde_json::from_str::<ApiError>(&text) {
+        Ok(error) => ClientError::Api(error),
+        Err(_) => ClientError::Offline(format!("HTTP {}", response.status())),
+    })
+}
+
+async fn response_text(response: &Response) -> Result<String, ClientError> {
+    Ok(JsFuture::from(response.text().map_err(offline)?)
+        .await
+        .map_err(offline)?
+        .as_string()
+        .unwrap_or_default())
+}
+
+async fn json_call<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body: Option<String>,
+) -> Result<T, ClientError> {
+    json_call_within(method, path, body, REQUEST_TIMEOUT_MS).await
+}
+
+/// [`json_call`] の時間の上限を変えたもの。
+async fn json_call_within<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body: Option<String>,
+    timeout_ms: u32,
+) -> Result<T, ClientError> {
+    let response = send(method, path, body, Some(timeout_ms)).await?;
+    let text = response_text(&response).await?;
+    serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
+}
+
+/// Orca の bot とエージェントの一覧（`GET /v2/orca/overview`）。直近の発言は短くてよい。
+pub async fn fetch_orca_overview() -> Result<OrcaOverview, ClientError> {
+    let path = orca::api_path(OrcaRoute::Overview, None, Detail::Summary);
+    json_call("GET", &path, None).await
+}
+
+/// Orca の Needs you（`GET /v2/orca/questions`）。
+pub async fn fetch_orca_questions(detail: Detail) -> Result<OrcaQuestionList, ClientError> {
+    let path = orca::api_path(OrcaRoute::Questions, None, detail);
+    json_call("GET", &path, None).await
+}
+
+/// Orca の会話（`GET /v2/orca/agents/{agent}/conversation`）。
+pub async fn fetch_orca_conversation(
+    agent: &OrcaSessionId,
+    detail: Detail,
+) -> Result<OrcaConversation, ClientError> {
+    let path = orca::api_path(OrcaRoute::Conversation, Some(agent), detail);
+    json_call("GET", &path, None).await
+}
+
+fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {
+    serde_json::to_string(value).map_err(|error| ClientError::Decode(error.to_string()))
+}
+
+/// 二重に実行しないための鍵（`idempotency_key`）。同じ要求の再送には、同じ鍵を使い回す
+/// （[`crate::base::RetryKey`]）。`crypto.randomUUID` は https でないと使えないので、時刻と乱数で作る。
+pub fn new_key() -> IdempotencyKey {
+    IdempotencyKey(format!(
+        "web-{}-{:x}",
+        js_sys::Date::now() as u64,
+        (js_sys::Math::random() * f64::from(u32::MAX)) as u32
+    ))
+}
+
+/// 出来事のストリームで起きたこと。
+pub enum StreamNotice {
+    /// つながった（つなぎ直しを含む）。
+    Open,
+    /// 出来事が1件届いた。
+    Event(Box<EventEnvelope>),
+    /// つながっている印（`event: ping`）が届いた。
+    Alive,
+    /// 切れた。`closed` が真ならブラウザはつなぎ直さない。
+    Error { closed: bool },
+}
+
+/// 開いているストリーム。捨てると閉じる。
+pub struct Stream {
+    source: EventSource,
+    _on_open: Closure<dyn FnMut(web_sys::Event)>,
+    _on_message: Closure<dyn FnMut(MessageEvent)>,
+    _on_ping: Closure<dyn FnMut(web_sys::Event)>,
+    _on_error: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.source.close();
+    }
+}
+
+/// `detail` の値。`Summary` は途中経過の文字を送らせず、ツールの入出力を先頭だけにする。
+fn detail_param(detail: Detail) -> &'static str {
+    match detail {
+        Detail::Summary => "summary",
+        Detail::Full => "full",
+    }
+}
+
+/// `since` の続きの出来事を受ける（`GET /v2/events?since=…&detail=…&ping=true`）。
+/// つなぎ直しは、ブラウザが `Last-Event-ID` を付けて行う（`detail` は URL に残る）。
+/// `ping=true` で、サービスは決まった間隔で `event: ping` を送る。黙って死んだ接続に気づくのに使う。
+pub fn open_stream(
+    since: Rev,
+    detail: Detail,
+    notify: impl Fn(StreamNotice) + Clone + 'static,
+) -> Result<Stream, ClientError> {
+    let url = format!(
+        "{}?since={}&detail={}&ping=true",
+        StateRoute::StreamEvents.path(),
+        since.0,
+        detail_param(detail)
+    );
+    let source = EventSource::new(&url).map_err(offline)?;
+
+    let on_open = {
+        let notify = notify.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |_| notify(StreamNotice::Open))
+    };
+    source.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+
+    let on_message = {
+        let notify = notify.clone();
+        Closure::<dyn FnMut(MessageEvent)>::new(move |message: MessageEvent| {
+            // 知らない種類の出来事は読み飛ばす。
+            if let Some(event) = message
+                .data()
+                .as_string()
+                .and_then(|d| deck::parse_event(&d))
+            {
+                notify(StreamNotice::Event(Box::new(event)));
+            }
+        })
+    };
+    source.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+
+    let on_ping = {
+        let notify = notify.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |_| notify(StreamNotice::Alive))
+    };
+    source
+        .add_event_listener_with_callback("ping", on_ping.as_ref().unchecked_ref())
+        .map_err(offline)?;
+
+    let on_error = {
+        let handle = source.clone();
+        Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+            notify(StreamNotice::Error {
+                closed: handle.ready_state() == EventSource::CLOSED,
+            });
+        })
+    };
+    source.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+    Ok(Stream {
+        source,
+        _on_open: on_open,
+        _on_message: on_message,
+        _on_ping: on_ping,
+        _on_error: on_error,
+    })
+}
+
+/// 指定のミリ秒だけ待つ。
+pub async fn sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = JsFuture::from(promise).await;
+}

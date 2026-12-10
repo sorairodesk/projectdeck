@@ -1,0 +1,64 @@
+/* 企画の「動き」のマインドマップ。節の位置は activity::layout が決め、ここは形と色だけを持つ */
+.map-scroll { overflow-x: auto; padding: var(--space-2); }
+.map { position: relative; }
+.map-links { position: absolute; inset: 0; pointer-events: none; }
+.map-link { fill: none; stroke: color-mix(in srgb, var(--tone) var(--mix-border-soft), transparent); stroke-width: var(--border-plate); }
+.map-track { --tone: var(--info); --tone-fill: var(--info-fill); }
+.map-project { --tone: var(--violet); --tone-fill: var(--violet-fill); }
+.map-untracked { --tone: var(--ink-subtle); --tone-fill: var(--neutral-fill); }
+.map-node {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 0 var(--space-4);
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-control);
+  color: var(--ink);
+  font-size: var(--text-md);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.map-root { background: var(--surface-control); font-weight: var(--weight-strong); }
+.map-branch {
+  background: var(--tone-fill);
+  border: var(--border-plate) solid color-mix(in srgb, var(--tone) var(--mix-border-soft), transparent);
+  font-weight: var(--weight-strong);
+}
+a.map-item:hover { text-decoration: none; border-color: var(--tone); background: var(--surface-hover); }
+.map-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.map-entry {
+  position: absolute;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 0 var(--space-4);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+.map-time { flex: none; min-width: var(--size-time); color: var(--ink-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.map-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 進捗（履歴をチャットの形で出す）。古いものを上、新しいものを下に並べる。 */
+.history { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
+.history-older { justify-content: center; }
+.history-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-control);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+a.history-line:hover { text-decoration: none; background: var(--surface-hover); color: var(--ink); }
+.history-time { flex: none; min-width: var(--size-time); color: var(--ink-subtle); font-variant-numeric: tabular-nums; }
+.history-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.history-post { display: grid; gap: var(--space-4); }
+.history-post .meta { margin: 0; }
+.history-post .body { margin: 0; white-space: pre-wrap; }

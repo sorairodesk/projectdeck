@@ -1,0 +1,61 @@
+/* 企画の画面の dot の報告欄（元のデータがないものは「まだない」） */
+.dot-panel {
+  display: grid;
+  grid-template-columns: var(--width-label) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-4) calc(var(--space-5) * 2);
+  padding: var(--space-4) var(--space-5);
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line);
+  border-radius: var(--radius-card);
+}
+.dot-panel h2 { margin: 0; font-size: var(--text-sm); font-weight: var(--weight-strong); color: var(--ink-subtle); white-space: nowrap; }
+.dot-panel ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: var(--space-2); }
+.dot-panel li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 進捗の報告と注意が要るものは、見出しを左、中身を右に横に並べる */
+.dot-progress, .dot-asks {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: var(--space-2) var(--space-5);
+}
+.dot-progress > h2, .dot-asks > h2 { grid-row: 1 / span 3; }
+.dot-progress > :not(h2), .dot-asks > :not(h2) { grid-column: 2; }
+/* dot の欄。押すと dot の画面を開く。dot は二重丸の印で示す */
+.dot-who {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  min-height: var(--size-control);
+  margin: calc(var(--space-2) * -1) calc(var(--space-4) * -1);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-control);
+  color: var(--ink);
+}
+.dot-who:hover { text-decoration: none; background: var(--surface-hover); }
+.dot-who .glyph { flex: none; color: var(--ink-muted); }
+.dot-who:hover .glyph { color: var(--ink); }
+.dot-core { fill: currentColor; stroke: none; }
+.dot-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dot-asks li { color: var(--warn); }
+/* 進捗の報告は読む文なので、2行までは折り返す。それより長い分は省き、全文は title で出す */
+.dot-progress li { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+.dot-progress .chip { margin-right: var(--space-4); vertical-align: var(--border-hair); }
+.dot-done { color: var(--ok); border-color: color-mix(in srgb, var(--ok) var(--mix-border-faint), transparent); }
+.dot-more { display: flex; gap: var(--space-4); }
+
+
+/* bot の会話の幅：画面の幅に合わせて広く取る。読みやすさのため、広い画面では --width-read の1.5倍までにする */
+.dot-main .chat-scroll > .posts, .dot-main .chat-foot .composer { max-width: min(100%, calc(var(--width-read) * 1.5)); }
+
+/* 会話の右に開く画面の欄。欄を閉じているあいだは、会話だけが全幅を使う */
+.dot-split { flex: 1 1 0; min-height: 0; display: flex; gap: var(--space-4); }
+.dot-main { flex: 1 1 0; min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: var(--space-4); }
+.quote-to-pane { display: none; align-self: flex-start; }
+@media (max-width: 759px) {
+  .dot-split.with-pane > .dot-main { flex: 1 1 100%; }
+  .dot-split.with-pane.chat-front > .quote-pane { display: none; }
+  .dot-split.with-pane:not(.chat-front) > .dot-main { display: none; }
+  .quote-to-pane { display: inline-flex; }
+}

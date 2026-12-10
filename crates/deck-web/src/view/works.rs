@@ -1,0 +1,440 @@
+//! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
+
+use deck_api::{Column, ProjectId, TrackId};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::cards::{self, BoardCard, column_class, column_key, column_label};
+use crate::client;
+use crate::route;
+use crate::sync::Shared;
+use crate::view::bot_pane::BotPane;
+use crate::view::icons::{back_icon, bot_icon};
+use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
+use crate::view::parts::{
+    ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
+    priority_chip, tag_row,
+};
+use crate::view::time::{now, utc_offset_secs};
+use crate::view::track_order::{OrderPanel, order_rows};
+
+#[component]
+pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
+    let Shared { snapshot, mode, .. } = shared;
+    let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
+    let show_more = RwSignal::new(false);
+    // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
+    let picked = RwSignal::new(Column::InProgress);
+    // 広くない画面で bot の欄を開いているか。
+    let bot_open = RwSignal::new(false);
+    let summary = Memo::new({
+        let project = project.clone();
+        move |_| {
+            snapshot.with(|s| {
+                s.as_ref()
+                    .and_then(|s| cards::project_card(s, &project))
+                    .map(|card| {
+                        (
+                            card.name,
+                            card.icon_url,
+                            card.priority,
+                            card.columns,
+                            card.attention,
+                        )
+                    })
+            })
+        }
+    });
+    let loaded = Memo::new(move |_| snapshot.with(Option::is_some));
+    let dot_project = project.clone();
+    let pane_project = project.clone();
+    let id = project.0;
+    let head_key = id.clone();
+    let board_key = id.clone();
+    let columns = Memo::new(move |_| cards::board_columns(show_more.get()));
+    // 出している列から外れたら、WIP に戻す。
+    Effect::new(move |_| {
+        if !columns.with(|c| c.contains(&picked.get_untracked())) {
+            picked.set(Column::InProgress);
+        }
+    });
+    let counts = move |column: Column| {
+        summary.with(|s| {
+            s.as_ref().map_or(0, |(_, _, _, c, _)| match column {
+                Column::Idea => c.idea,
+                Column::Todo => c.todo,
+                Column::InProgress => c.wip,
+                Column::Preview => c.review,
+                Column::Done => c.done,
+            })
+        })
+    };
+    // 左右のスワイプで、スマホ幅の列を移る。
+    let touch_x = StoredValue::new(None::<i32>);
+    let step = move |delta: isize| {
+        let list = columns.get_untracked();
+        let at = list
+            .iter()
+            .position(|c| *c == picked.get_untracked())
+            .unwrap_or(0);
+        let next = at
+            .saturating_add_signed(delta)
+            .min(list.len().saturating_sub(1));
+        if let Some(column) = list.get(next) {
+            picked.set(*column);
+        }
+    };
+
+    view! {
+        <div class="works-split" class:bot-open=move || bot_open.get()>
+        <section class="works-center" aria-label="看板">
+        {move || match (loaded.get(), summary.get()) {
+            (false, _) => view! { <Loading /> }.into_any(),
+            (true, None) => view! {
+                <a class="button" href=route::HOME_HREF>"← Deck"</a>
+                <p class="weak">"この企画は見つかりません。"</p>
+            }
+            .into_any(),
+            (true, Some((name, icon, priority, columns, attention))) => view! {
+                <div class="works-head" data-ui="works-head" data-ui-key=head_key.clone()>
+                    <a class="icon-button works-back" href=route::HOME_HREF title="Deck へ" aria-label="Deck へ">{back_icon()}</a>
+                    <ProjectIcon name=name.clone() url=icon size=IconSize::Small show_image=show_icon />
+                    <h1 class="works-name">{name}</h1>
+                    {priority_chip(priority)}
+                    <span class="works-stats weak" data-ui="works-stats">
+                        {format!("Track {} · WIP {} · 判断待ち {attention}", columns.open(), columns.wip)}
+                    </span>
+                    <a
+                        class="button works-docs"
+                        href=route::docs_href(&ProjectId(head_key.clone()), None)
+                        title="企画の書類を開く"
+                        data-ui="works-docs"
+                    >
+                        "書類"
+                    </a>
+                    <button
+                        type="button"
+                        class="icon-button works-bot"
+                        title="bot の欄を開く"
+                        aria-label="bot の欄を開く"
+                        data-ui="works-bot"
+                        on:click=move |_| bot_open.set(true)
+                    >
+                        {bot_icon()}
+                    </button>
+                </div>
+            }
+            .into_any(),
+        }}
+        <Show when=move || summary.with(Option::is_some)>
+            <div class="col-switch" role="tablist" aria-label="列" data-ui="column-switch">
+                <For
+                    each=move || columns.get()
+                    key=|column| *column
+                    children=move |column| {
+                        let on = move || picked.get() == column;
+                        view! {
+                            <button
+                                type="button"
+                                role="tab"
+                                class="col-switch-item"
+                                class:on=on
+                                aria-selected=move || on().to_string()
+                                data-ui-key=column_key(column)
+                                on:click=move |_| picked.set(column)
+                            >
+                                {move || match counts(column) {
+                                    0 if column == Column::Done => column_label(column).to_owned(),
+                                    n => format!("{} {n}", column_label(column)),
+                                }}
+                            </button>
+                        }
+                    }
+                />
+            </div>
+            <PrReviewBand shared=shared project=dot_project.clone() />
+            <MergeQueueBand shared=shared project=dot_project.clone() />
+            <div
+                class="board"
+                role="list"
+                data-ui="works-board"
+                data-ui-key=board_key.clone()
+                on:touchstart=move |ev: web_sys::TouchEvent| {
+                    touch_x.set_value(ev.changed_touches().get(0).map(|t| t.client_x()));
+                }
+                on:touchend=move |ev: web_sys::TouchEvent| {
+                    let start = touch_x.get_value();
+                    let end = ev.changed_touches().get(0).map(|t| t.client_x());
+                    if let (Some(start), Some(end)) = (start, end) {
+                        let moved = end - start;
+                        if moved.abs() >= SWIPE_PX {
+                            step(if moved < 0 { 1 } else { -1 });
+                        }
+                    }
+                    touch_x.set_value(None);
+                }
+            >
+                <For
+                    each=move || columns.get()
+                    key=|column| *column
+                    children={
+                        let id = id.clone();
+                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked /> }
+                    }
+                />
+            </div>
+            <label class="check board-more">
+                <input type="checkbox" bind:checked=show_more />
+                "Idea と Done も出す"
+            </label>
+        </Show>
+        </section>
+        <Show when=move || summary.with(Option::is_some)>
+            <div class="bot-backdrop" on:click=move |_| bot_open.set(false)></div>
+            <BotPane shared=shared project=pane_project.clone() open=bot_open />
+        </Show>
+        </div>
+    }
+}
+
+/// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。
+const SWIPE_PX: i32 = 60;
+
+#[component]
+fn WorkColumn(
+    shared: Shared,
+    project: String,
+    column: Column,
+    /// スマホ幅で出している列。ほかの列は CSS で隠す。
+    picked: RwSignal<Column>,
+) -> impl IntoView {
+    let board = project.clone();
+    let tracks = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| cards::board_cards(s, &board, column, now()))
+                .unwrap_or_default()
+        })
+    });
+    view! {
+        <section
+            class="column"
+            class:picked=move || picked.get() == column
+            role="listitem"
+            aria-label=column_label(column)
+            data-ui="column"
+            data-ui-key=column_key(column)
+        >
+            <ColumnHeading
+                name=column_label(column)
+                class=column_class(column)
+                count=Signal::derive(move || tracks.with(Vec::len))
+            />
+            <ul class="work-cards">
+                <For
+                    each=move || tracks.get()
+                    key=|card| card.clone()
+                    children={
+                        let project = project.clone();
+                        move |card| view! { <TrackCardView shared=shared project=project.clone() card=card /> }
+                    }
+                />
+            </ul>
+        </section>
+    }
+}
+
+/// PR の札の文言。`Draft #12` は「PR Draft」、ほかは「PR」にする（番号はカードの左上に出す）。
+fn pr_kind(label: &str) -> String {
+    if label.starts_with("Draft") {
+        "PR Draft".to_owned()
+    } else {
+        "PR".to_owned()
+    }
+}
+
+/// 外のページ（GitHub）は新しいタブで開き、画面の中の行き先は同じタブで開く。
+fn entry_link(href: String, external: bool, class: &'static str, children: AnyView) -> AnyView {
+    if external {
+        view! {
+            <a class=class href=href target="_blank" rel="noopener noreferrer">{children}</a>
+        }
+        .into_any()
+    } else {
+        view! { <a class=class href=href>{children}</a> }.into_any()
+    }
+}
+
+/// 左右の列に移すボタン。移したカードは、サービスの出来事が届くと移り先の列に出る。
+#[component]
+fn MoveButtons(id: String, column: Column) -> impl IntoView {
+    let sending = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let (left, right) = cards::adjacent_columns(column);
+    let button = move |to: Column, label: String| {
+        let id = TrackId(id.clone());
+        view! {
+            <button
+                type="button"
+                data-ui="work-move"
+                data-ui-key=column_key(to)
+                disabled=move || sending.get()
+                aria-label=format!("{} に移す", column_label(to))
+                on:click=move |_| {
+                    sending.set(true);
+                    error.set(None);
+                    let id = id.clone();
+                    spawn_local(async move {
+                        // 返事の前に列が変わると、このカードは作り直されて信号がなくなる。
+                        if let Err(failed) = client::move_track(&id, to).await {
+                            error.try_set(Some(failed.to_string()));
+                        }
+                        sending.try_set(false);
+                    });
+                }
+            >
+                {label}
+            </button>
+        }
+    };
+    view! {
+        <span class="actions">
+            {left.map(|to| button(to, format!("← {}", column_label(to))))}
+            {right.map(|to| button(to, format!("{} →", column_label(to))))}
+        </span>
+        {move || error.get().map(|e| view! {
+            <Notice kind=NoticeKind::Error>{format!("移せません：{e}")}</Notice>
+        })}
+    }
+}
+
+/// 看板のカード（deck-ui の `work_card`）。下地と枠はエージェントの状態の色にする。
+/// 本体は Issue を開き、下の入口は Issue、PR、エージェントと会話のセッションの会話を開く。
+#[component]
+fn TrackCardView(shared: Shared, project: String, card: BoardCard) -> impl IntoView {
+    let BoardCard {
+        id,
+        title,
+        column,
+        priority,
+        tags,
+        issue,
+        pr,
+        agent,
+        tone,
+        observed_at,
+        waiting,
+        sessions,
+        queue,
+        enqueue,
+        order,
+        order_setting,
+    } = card;
+    let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
+    let kind = match &pr {
+        Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
+        None if issue.is_some() => ("Issue".to_owned(), "chip chip-info"),
+        None => ("Track".to_owned(), "chip"),
+    };
+    let observed =
+        observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
+    let key = id.clone();
+    let key_docs = id.clone();
+    // 案C の作業のカード：番号と題、札（Issue か PR、CI、判断待ち、キュー）、bot の今の様子を1行。
+    let body = view! {
+        <span class="work-title-row">
+            {issue.as_ref().map(|issue| view! {
+                <span class=format!("issue {}", column_class(column))>{format!("#{}", issue.number)}</span>
+            })}
+            <span class="work-title">{title}</span>
+        </span>
+        <span class="work-chips">
+            <span class=kind.1>{kind.0}</span>
+            {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
+            {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
+            {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
+            {priority_chip(priority)}
+        </span>
+        {tag_row(tags)}
+        <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
+            <i class="dot"></i>
+            {agent}
+        </span>
+        {order_rows(order)}
+    }
+    .into_any();
+    let body = match &issue {
+        Some(issue) => entry_link(issue.href.clone(), issue.external, "work-body", body),
+        None => view! { <div class="work-body">{body}</div> }.into_any(),
+    };
+    let issue_entry = match issue {
+        Some(issue) => entry_link(
+            issue.href,
+            issue.external,
+            "entry-link",
+            entry_icon(Entry::Requirements, true, "Issue を開く").into_any(),
+        ),
+        None => entry_icon(Entry::Requirements, false, "Issue 未紐づけ").into_any(),
+    };
+    let (pr_entry, pr_label) = match pr {
+        Some(pr) => (
+            entry_link(
+                pr.url,
+                true,
+                "entry-link",
+                entry_icon(Entry::Pr, true, "PR を開く").into_any(),
+            ),
+            Some(pr.label),
+        ),
+        None => (entry_icon(Entry::Pr, false, "PR 未紐づけ").into_any(), None),
+    };
+    let session_entry = |kind, href: Option<String>, open, none| match href {
+        Some(href) => entry_link(
+            href,
+            false,
+            "entry-link",
+            entry_icon(kind, true, open).into_any(),
+        ),
+        None => entry_icon(kind, false, none).into_any(),
+    };
+    let agent_entry = session_entry(
+        Entry::Agent,
+        sessions.work,
+        "Agent の会話を開く",
+        "Agent のセッションなし",
+    );
+    let chat_entry = session_entry(
+        Entry::Chat,
+        sessions.chat,
+        "チャットの会話を開く",
+        "チャットのセッションなし",
+    );
+    view! {
+        <li>
+            <div class=format!("plate work-card {tone}") data-ui="work-card" data-ui-key=key>
+                {body}
+                <span class="entries">
+                    {issue_entry}
+                    {pr_entry}
+                    {agent_entry}
+                    {chat_entry}
+                    <a
+                        class="entry-link entry-docs"
+                        href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
+                        title="この Track の書類を開く・作る"
+                        aria-label="この Track の書類を開く・作る"
+                        data-ui="work-docs"
+                    >
+                        "書類"
+                    </a>
+                    {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
+                </span>
+                {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
+                <div class="work-tools">
+                    <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
+                    <MoveButtons id=id column=column />
+                </div>
+            </div>
+        </li>
+    }
+}

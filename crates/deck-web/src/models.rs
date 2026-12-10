@@ -1,0 +1,244 @@
+//! 「モデルと推論」の画面に出す値。ブラウザなしで試験できる。
+//!
+//! 選べるモデルと推論の強さは、サービスの応答（[`AgentDefaults`]）だけから作り、ここには一覧を持たない。
+
+use deck_api::{
+    AgentDefaults, AgentSession, BindingTarget, Effort, ProjectId, SessionRole, SettingsTarget,
+    StateSnapshot,
+};
+
+use crate::chat::role_label;
+
+/// 企画1つの設定。`None` は「既定のまま」。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Choice {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
+/// 保存してある企画の設定。設定がなければ、どちらも「既定のまま」。
+pub fn saved(snapshot: &StateSnapshot, project: &ProjectId) -> Choice {
+    snapshot
+        .agent_settings
+        .iter()
+        .find(|s| matches!(&s.target, SettingsTarget::Project(id) if id == project))
+        .map(|s| Choice {
+            model: s.model.clone(),
+            effort: s.effort,
+        })
+        .unwrap_or_default()
+}
+
+/// モデルの選択肢。一覧にないモデルを保存してあるとき（API で直接保存した値など）は、それも足す。
+pub fn model_options(defaults: &AgentDefaults, current: Option<&str>) -> Vec<String> {
+    let mut options: Vec<String> = defaults.models.iter().map(|m| m.model.clone()).collect();
+    if let Some(current) = current
+        && !options.iter().any(|m| m == current)
+    {
+        options.push(current.into());
+    }
+    options
+}
+
+/// `model` を選んでいるときに選べる推論の強さ。モデルを指定しないときと、一覧にないモデルのときは、
+/// サービスが返した共通の選択肢を使う。
+fn allowed_efforts<'a>(defaults: &'a AgentDefaults, model: Option<&str>) -> &'a [Effort] {
+    model
+        .and_then(|model| defaults.models.iter().find(|m| m.model == model))
+        .map_or(&defaults.efforts, |m| &m.efforts)
+}
+
+/// 推論の強さの選択肢。今の値が選択肢にないときは、それも足す。
+pub fn effort_options(defaults: &AgentDefaults, choice: &Choice) -> Vec<Effort> {
+    let mut options = allowed_efforts(defaults, choice.model.as_deref()).to_vec();
+    if let Some(current) = choice.effort
+        && !options.contains(&current)
+    {
+        options.push(current);
+    }
+    options
+}
+
+/// モデルを選び直す。新しいモデルで選べない推論の強さは「既定のまま」に戻す。
+pub fn with_model(defaults: &AgentDefaults, choice: &Choice, model: Option<String>) -> Choice {
+    let effort = choice
+        .effort
+        .filter(|effort| allowed_efforts(defaults, model.as_deref()).contains(effort));
+    Choice { model, effort }
+}
+
+/// `<select>` の値（`Effort::as_str`）を推論の強さにする。空（既定のまま）は `None`。
+pub fn parse_effort(value: &str) -> Option<Effort> {
+    Effort::ALL.into_iter().find(|e| e.as_str() == value)
+}
+
+/// 役割ごとの既定の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRow {
+    pub role: &'static str,
+    pub model: String,
+    /// 指定しないとき（Claude Code の既定になる）は「指定なし」。
+    pub effort: &'static str,
+}
+
+pub fn role_rows(defaults: &AgentDefaults) -> Vec<RoleRow> {
+    [
+        (SessionRole::Chat, &defaults.chat),
+        (SessionRole::Work, &defaults.work),
+        (SessionRole::Coordinator, &defaults.coordinator),
+    ]
+    .map(|(role, value)| RoleRow {
+        role: role_label(Some(role)),
+        model: value.model.clone(),
+        effort: value.effort.map_or("指定なし", Effort::as_str),
+    })
+    .into()
+}
+
+/// セッションが実際に使っているモデルと推論の強さの1行。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SessionRow {
+    pub id: String,
+    pub name: String,
+    /// 紐づいた企画と役割。分からないものは入れない。
+    pub origin: String,
+    pub model: String,
+    pub effort: &'static str,
+}
+
+/// 紐づけの先が属する企画。
+fn project_of<'a>(snapshot: &'a StateSnapshot, target: &'a BindingTarget) -> Option<&'a ProjectId> {
+    match target {
+        BindingTarget::Project(id) => Some(id),
+        BindingTarget::Work(work) => Some(&work.project),
+        BindingTarget::Track(id) => snapshot
+            .tracks
+            .iter()
+            .find(|card| &card.track.id == id)
+            .map(|card| &card.track.project),
+    }
+}
+
+fn origin(snapshot: &StateSnapshot, session: &AgentSession) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for binding in snapshot.bindings.iter().filter(|b| b.session == session.id) {
+        let name = project_of(snapshot, &binding.target)
+            .and_then(|id| snapshot.projects.iter().find(|p| &p.id == id))
+            .map(|p| p.name.as_str());
+        if let Some(name) = name
+            && !parts.contains(&name)
+        {
+            parts.push(name);
+        }
+    }
+    parts.extend(session.role.map(|role| role_label(Some(role))));
+    parts.join(" · ")
+}
+
+/// モデルか推論の強さが分かっているセッション（Swift のアプリと同じ）。スナップショットの順に並べる。
+pub fn session_rows(snapshot: &StateSnapshot) -> Vec<SessionRow> {
+    snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.model.is_some() || s.effort.is_some())
+        .map(|s| SessionRow {
+            id: s.id.0.clone(),
+            name: s.name.clone().unwrap_or_else(|| s.id.0.clone()),
+            origin: origin(snapshot, s),
+            model: s.model.clone().unwrap_or_else(|| "未確認".into()),
+            effort: s.effort.map_or("記録なし", Effort::as_str),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{AgentSettings, ModelChoice, RoleDefault};
+
+    use super::*;
+
+    fn defaults() -> AgentDefaults {
+        let role = |model: &str| RoleDefault {
+            model: model.into(),
+            effort: None,
+        };
+        AgentDefaults {
+            chat: role("a"),
+            work: role("a"),
+            coordinator: role("b"),
+            models: vec![
+                ModelChoice {
+                    model: "a".into(),
+                    efforts: vec![Effort::Low, Effort::High],
+                },
+                ModelChoice {
+                    model: "b".into(),
+                    efforts: vec![Effort::Max],
+                },
+            ],
+            efforts: vec![Effort::Low, Effort::High, Effort::Max],
+        }
+    }
+
+    fn choice(model: Option<&str>, effort: Option<Effort>) -> Choice {
+        Choice {
+            model: model.map(Into::into),
+            effort,
+        }
+    }
+
+    #[test]
+    fn options_come_from_the_service_response() {
+        let d = defaults();
+        assert_eq!(model_options(&d, None), ["a", "b"]);
+        assert_eq!(model_options(&d, Some("old")), ["a", "b", "old"]);
+        assert_eq!(effort_options(&d, &choice(None, None)), d.efforts);
+        assert_eq!(
+            effort_options(&d, &choice(Some("a"), None)),
+            [Effort::Low, Effort::High]
+        );
+        assert_eq!(effort_options(&d, &choice(Some("old"), None)), d.efforts);
+        assert_eq!(
+            effort_options(&d, &choice(Some("b"), Some(Effort::Low))),
+            [Effort::Max, Effort::Low]
+        );
+    }
+
+    #[test]
+    fn changing_the_model_drops_an_effort_it_does_not_offer() {
+        let d = defaults();
+        let current = choice(Some("a"), Some(Effort::High));
+        assert_eq!(
+            with_model(&d, &current, Some("b".into())),
+            choice(Some("b"), None)
+        );
+        assert_eq!(
+            with_model(&d, &current, None),
+            choice(None, Some(Effort::High))
+        );
+    }
+
+    #[test]
+    fn effort_values_round_trip_through_the_select() {
+        for effort in Effort::ALL {
+            assert_eq!(parse_effort(effort.as_str()), Some(effort));
+        }
+        assert_eq!(parse_effort(""), None);
+    }
+
+    #[test]
+    fn reads_the_saved_project_setting() {
+        let mut snapshot: StateSnapshot = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/api/state_snapshot.json"
+        ))
+        .unwrap();
+        let project = ProjectId("p".into());
+        snapshot.agent_settings = vec![AgentSettings {
+            target: SettingsTarget::Project(project.clone()),
+            model: Some("a".into()),
+            effort: None,
+        }];
+        assert_eq!(saved(&snapshot, &project), choice(Some("a"), None));
+        assert_eq!(saved(&snapshot, &ProjectId("q".into())), Choice::default());
+    }
+}

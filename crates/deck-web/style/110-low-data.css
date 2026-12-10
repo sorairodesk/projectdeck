@@ -1,0 +1,21 @@
+/* 通信量を抑えるモード。琥珀の帯 */
+.saver-band {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-5);
+  padding: var(--space-4) var(--space-6);
+  background: var(--warn-fill);
+  color: var(--warn);
+  border-bottom: var(--border-hair) solid var(--warn-line);
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+}
+.saver-text { display: grid; gap: var(--space-1); min-width: 0; }
+.saver-text strong { font-weight: var(--weight-strong); }
+.saver-band .saver-button { color: var(--warn); background: transparent; border-color: var(--warn-line); }
+.saver-band .saver-button:hover { background: color-mix(in srgb, var(--warn) var(--mix-tint), transparent); border-color: var(--warn); }
+

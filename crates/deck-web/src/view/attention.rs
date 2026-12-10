@@ -1,0 +1,402 @@
+//! 「判断待ち」のタブ。左の一覧で未回答と回答済みを切り替え、右で中身を読んで答える。
+//! 権限の確認は、一覧の行の下でもそのまま答えられる。
+//! 見出し、種類の名前、推奨の案、回答の要約は、サービスが返す `display` を描く。
+
+mod decision_band;
+
+use std::cmp::Reverse;
+
+use deck_api::{
+    AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, StateSnapshot,
+    ThreadPost, ThreadRoute,
+};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::attention_context::{Links, project_of, related_threads};
+use crate::sync::Shared;
+use crate::view::answer::AnswerPanel;
+use crate::view::markdown::markdown_view;
+use crate::view::parts::{Chip, ColumnHeading, Loading};
+use crate::view::time::now;
+use crate::{cards, client, route};
+
+/// 判断待ち1件に添える画像と動画の数の上限。
+const MAX_CONTEXT_MEDIA: usize = 4;
+
+pub(super) use decision_band::DecisionBand;
+
+/// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
+/// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。
+fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView {
+    if kind == AttentionKind::Permission {
+        view! { <p class=class>{title}</p> }.into_any()
+    } else {
+        let class = format!("{class} attention-ask-md");
+        view! { <div class=class>{markdown_view(&title)}</div> }.into_any()
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Entry {
+    item: AttentionItem,
+    origin: String,
+}
+
+impl Entry {
+    fn new(snapshot: Option<&StateSnapshot>, item: AttentionItem) -> Self {
+        Self {
+            origin: snapshot.map_or_else(String::new, |s| cards::attention_origin(s, &item)),
+            item,
+        }
+    }
+}
+
+/// サービスが付ける表示の文言。
+pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
+    item.display.clone().unwrap_or_else(|| AttentionDisplay {
+        kind_label: String::new(),
+        title: item.ask.clone(),
+        recommendation: None,
+        permission_input: None,
+        answer_summary: None,
+        can_remember: false,
+    })
+}
+
+/// 判断待ちのタブ。`focus` は通知から開いた1件（`#/attention/<id>`）で、狭い画面では中身を上に出す。
+#[component]
+pub fn AttentionPage(
+    shared: Shared,
+    #[prop(optional)] focus: Option<AttentionId>,
+) -> impl IntoView {
+    // 未回答。新しい順。
+    let entries = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().map(|s| {
+                let mut entries: Vec<Entry> = s
+                    .attention
+                    .iter()
+                    .map(|item| Entry::new(Some(s), item.clone()))
+                    .collect();
+                entries.sort_by_key(|entry| Reverse(entry.item.created_at));
+                entries
+            })
+        })
+    });
+    let count = Signal::derive(move || entries.with(|e| e.as_ref().map_or(0, Vec::len)));
+    let show_resolved = RwSignal::new(false);
+    let focused = focus.is_some();
+    // 通知から開いた1件がもう閉じていれば、そう伝える。
+    let focus_closed = {
+        let focus = focus.clone();
+        Memo::new(move |_| {
+            let focus = focus.as_ref()?;
+            entries.with(|e| {
+                let e = e.as_ref()?;
+                (!e.iter().any(|e| &e.item.id == focus)).then_some(())
+            })
+        })
+    };
+    // 最初に開いたときだけ先頭を選ぶ（deck-ui と同じ）。通知から開いたときはその1件を選ぶ。
+    let selected = RwSignal::new(focus);
+    Effect::new(move |_| {
+        if selected.with_untracked(Option::is_none)
+            && let Some(first) = entries.with(|e| {
+                e.as_ref()
+                    .and_then(|e| e.first().map(|e| e.item.id.clone()))
+            })
+        {
+            selected.set(Some(first));
+        }
+    });
+    let current = Memo::new(move |_| {
+        let id = selected.get()?;
+        entries.with(|e| {
+            e.as_ref()?
+                .iter()
+                .find(|e| e.item.id == id)
+                .map(|e| e.item.clone())
+        })
+    });
+
+    view! {
+        <Show
+            when=move || entries.with(Option::is_some)
+            fallback=|| view! { <Loading /> }
+        >
+            <div class="attention" class:focused=focused>
+                <div class="attention-list">
+                    <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
+                    <div class="tabs">
+                        <button
+                            type="button"
+                            class="tab"
+                            class:on=move || !show_resolved.get()
+                            aria-pressed=move || (!show_resolved.get()).to_string()
+                            on:click=move |_| show_resolved.set(false)
+                        >
+                            "未回答"
+                        </button>
+                        <button
+                            type="button"
+                            class="tab"
+                            class:on=move || show_resolved.get()
+                            aria-pressed=move || show_resolved.get().to_string()
+                            on:click=move |_| show_resolved.set(true)
+                        >
+                            "回答済み"
+                        </button>
+                    </div>
+                    <Show
+                        when=move || !show_resolved.get()
+                        fallback=move || view! { <ResolvedList shared=shared /> }
+                    >
+                        {move || (count.get() == 0).then(|| view! { <p>"判断待ちはありません。"</p> })}
+                        <ul class="attention-items">
+                            <For
+                                each=move || entries.get().unwrap_or_default()
+                                key=|entry| entry.item.id.clone()
+                                children=move |entry| view! { <OpenRow entry=entry selected=selected /> }
+                            />
+                        </ul>
+                    </Show>
+                </div>
+                <div class="attention-detail">
+                    {move || focus_closed.get().map(|()| view! {
+                        <p class="notice" role="status">"通知の判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
+                    })}
+                    <Show when=move || !show_resolved.get() && count.get() != 0>
+                        {move || match current.get() {
+                            Some(item) => view! {
+                                <AttentionCard item=item.clone() />
+                                <AttentionContext shared=shared item=item />
+                            }
+                            .into_any(),
+                            None => view! { <p class="weak">"次の判断待ちを一覧から選んでください。"</p> }.into_any(),
+                        }}
+                    </Show>
+                    <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
+                </div>
+            </div>
+        </Show>
+    }
+}
+
+#[component]
+fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoView {
+    let Entry { item, origin } = entry;
+    let shown = display(&item);
+    let meta = format!(
+        "{}{origin}・{}",
+        shown.kind_label,
+        cards::ago(item.created_at, now())
+    );
+    let id = item.id.clone();
+    let key = id.0.clone();
+    let on = {
+        let id = id.clone();
+        move || selected.with(|s| s.as_ref() == Some(&id))
+    };
+    let inline = (item.kind == AttentionKind::Permission).then(|| {
+        view! {
+            <div class="card">
+                <AnswerPanel item=item />
+            </div>
+        }
+    });
+    view! {
+        <li>
+            <button
+                type="button"
+                class="plate attention-item ses-waiting"
+                class:on=on.clone()
+                aria-pressed=move || on().to_string()
+                data-ui="attention-item"
+                data-ui-key=key
+                on:click=move |_| selected.set(Some(id.clone()))
+            >
+                <span class="weak">{meta}</span>
+                <span class="attention-ask">{shown.title}</span>
+                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+            </button>
+            {inline}
+        </li>
+    }
+}
+
+/// 閉じた判断待ち。開いたときと、未回答の顔ぶれが変わったときに取り直す。
+#[component]
+fn ResolvedList(shared: Shared) -> impl IntoView {
+    let fetched = RwSignal::new(None::<Result<Vec<AttentionItem>, String>>);
+    let open_ids = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| s.attention.iter().map(|a| a.id.clone()).collect::<Vec<_>>())
+        })
+    });
+    Effect::new(move |_| {
+        open_ids.track();
+        spawn_local(async move {
+            let result = client::fetch_resolved_attention()
+                .await
+                .map(|list| list.items)
+                .map_err(|failure| failure.to_string());
+            // 取っている間に未回答へ切り替えることがある。
+            fetched.try_set(Some(result));
+        });
+    });
+
+    view! {
+        {move || match fetched.get() {
+            None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+            Some(Err(message)) => view! { <p class="notice notice-error" role="alert">{message}</p> }.into_any(),
+            Some(Ok(items)) if items.is_empty() => view! { <p>"回答済みはありません。"</p> }.into_any(),
+            Some(Ok(items)) => {
+                let rows = items
+                    .into_iter()
+                    .map(|item| {
+                        let entry = shared.snapshot.with_untracked(|s| Entry::new(s.as_ref(), item));
+                        view! { <ResolvedRow entry=entry /> }
+                    })
+                    .collect_view();
+                view! { <ul class="attention-items">{rows}</ul> }.into_any()
+            }
+        }}
+    }
+}
+
+#[component]
+fn ResolvedRow(entry: Entry) -> impl IntoView {
+    let Entry { item, origin } = entry;
+    let shown = display(&item);
+    let meta = format!(
+        "{}{origin}・{}",
+        shown.kind_label,
+        cards::ago(item.resolved_at.unwrap_or(item.created_at), now())
+    );
+    view! {
+        <li class="card">
+            <span class="weak">{meta}</span>
+            <span class="attention-ask">{shown.title}</span>
+            {shown.answer_summary.map(|text| view! { <span>{text}</span> })}
+        </li>
+    }
+}
+
+#[component]
+pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
+    let shown = display(&item);
+    let choice = (!item.options.is_empty()).then(|| {
+        view! { <Chip>{if item.multi_select { "複数選択" } else { "1つ選択" }}</Chip> }
+    });
+    let class = if item.kind == AttentionKind::Permission {
+        "card attention-card attention-permission"
+    } else {
+        "card attention-card"
+    };
+    view! {
+        <article class=class>
+            <div class="attention-kind">
+                <span class="kind-name">{shown.kind_label}</span>
+                {choice}
+            </div>
+            {ask_view(item.kind, shown.title, "attention-ask")}
+            <AnswerPanel item=item />
+        </article>
+    }
+}
+
+/// 判断待ちを読む手がかり：会話と作業への行き先と、同じセッションや Track のスレッドの画像と動画。
+#[component]
+fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
+    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let session = item.session.as_ref().map(
+        |session| view! { <a class="button" href=route::session_href(session)>"会話を開く"</a> },
+    );
+    let work = item.work.as_ref().map(
+        |work| view! { <a class="button" href=route::work_href(work)>"Issue と PR を開く"</a> },
+    );
+    let posts = RwSignal::new(None::<Vec<ThreadPost>>);
+    // 紐づけと Track だけを写して、スレッドの一覧が届いてから突き合わせる。
+    let found = shared.snapshot.with_untracked(|s| {
+        let s = s.as_ref()?;
+        let project = project_of(&Links::of(s), &item)?;
+        let tracks: Vec<deck_api::Track> = s.tracks.iter().map(|card| card.track.clone()).collect();
+        Some((project, s.bindings.clone(), tracks))
+    });
+    if let Some((project, bindings, tracks)) = found {
+        spawn_local(async move {
+            let Ok(list) = client::fetch_threads(&project).await else {
+                return;
+            };
+            let links = Links {
+                bindings: &bindings,
+                tracks: tracks.iter().collect(),
+            };
+            let related = related_threads(&links, &item, &list.threads);
+            let mut media = Vec::new();
+            for thread in related {
+                if let Ok(page) = client::fetch_thread(&thread).await {
+                    media.extend(page.posts.into_iter().filter(|post| post.media.is_some()));
+                }
+            }
+            media.sort_by_key(|post| Reverse(post.posted_at));
+            media.truncate(MAX_CONTEXT_MEDIA);
+            // 取っている間に別の判断待ちへ移ることがある。
+            posts.try_set(Some(media));
+        });
+    }
+    view! {
+        <div class="attention-context">
+            <div class="attention-links">{session}{work}</div>
+            {move || posts.get().filter(|p| !p.is_empty()).map(|p| {
+                let items = p.into_iter().map(|post| media_view(post, saver)).collect_view();
+                view! {
+                    <p class="weak">"関係するスレッドの画像と動画（新しい順）"</p>
+                    <div class="attention-media">{items}</div>
+                }
+            })}
+        </div>
+    }
+}
+
+/// 投稿1件の画像か動画と、その説明の先頭。画像は押すと元の大きさで開く。
+fn media_view(post: ThreadPost, saver: Memo<bool>) -> AnyView {
+    let Some(media) = post.media.clone() else {
+        return ().into_any();
+    };
+    let src = route::api_path(ThreadRoute::GetThreadPostMedia, &[&post.id.0]);
+    let thumbnail = route::api_path(ThreadRoute::GetThreadPostThumbnail, &[&post.id.0]);
+    let ratio = format!("aspect-ratio: {} / {}", media.width, media.height);
+    let caption = post
+        .body
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| {
+            let text: String = line.chars().take(120).collect();
+            view! { <figcaption class="weak">{text}</figcaption> }
+        });
+    let body = match media.kind {
+        ReportMediaKind::Video => view! {
+            <video class="media" controls playsinline preload="none" poster=thumbnail src=src style=ratio></video>
+        }
+        .into_any(),
+        ReportMediaKind::Image => {
+            let full = src.clone();
+            view! {
+                <a href=full target="_blank" rel="noopener">
+                    <img
+                        class="media"
+                        src=move || if saver.get() { thumbnail.clone() } else { src.clone() }
+                        alt=""
+                        loading="lazy"
+                        style=ratio
+                    />
+                </a>
+            }
+            .into_any()
+        }
+    };
+    view! { <figure class="attention-figure">{body}{caption}</figure> }.into_any()
+}

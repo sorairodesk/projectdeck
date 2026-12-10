@@ -1,0 +1,63 @@
+/* 会話：入力欄は下に固定し、答えを待っているものをその上に出す */
+.composer { position: sticky; bottom: 0; display: grid; gap: var(--space-4); max-width: var(--width-read); padding: var(--space-4) 0; background: var(--surface-page); }
+.composer textarea.draft-text { font-family: var(--font-mono); }
+.composer-preview, .composer-waiting { max-height: var(--size-scroll-max); overflow-y: auto; }
+/* 送る欄の順番待ち。まだ渡していない文は破線の枠で、送った発言と見分ける */
+.queued { display: grid; gap: var(--space-4); max-height: var(--size-scroll-max); overflow-y: auto; }
+.composer-bot > .queued { grid-column: 1 / -1; }
+.queued-post { border-style: dashed; }
+.queued-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* チャットの右の欄：全体の流れと判断待ち。会話は左に --width-read まで、欄は右端に寄せる。
+   欄の上端は右上の道具の下から始め、ページを送っても見えるように貼り付ける */
+.with-rail { display: grid; grid-template-columns: minmax(0, 1fr) var(--width-list); gap: var(--space-6); align-items: stretch; }
+.with-rail.rail-hidden { grid-template-columns: minmax(0, 1fr) auto; }
+.rail-main { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+/* 欄を畳んだときと狭い画面では、見出しの右を道具のために空ける（main の直下と同じ） */
+.with-rail.rail-hidden .rail-main > .page-head { padding-right: var(--width-tools); }
+.side-rail, .side-rail-closed {
+  position: sticky;
+  top: var(--space-5);
+  align-self: start;
+  margin-top: calc(var(--size-control) + var(--space-4));
+}
+.side-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  max-height: calc(100vh - var(--space-5) * 2);
+  overflow-y: auto;
+  padding: var(--space-4) var(--space-5);
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line);
+  border-radius: var(--radius-card);
+}
+.rail-head { display: flex; justify-content: flex-end; }
+.rail-toggle { font-size: var(--text-sm); color: var(--ink-muted); background: transparent; }
+.rail-section { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.rail-title { font-size: var(--text-sm); font-weight: var(--weight-strong); color: var(--ink-subtle); }
+.rail-events { display: flex; flex-direction: column; gap: var(--space-2); }
+.rail-more { display: flex; justify-content: space-between; gap: var(--space-4); font-size: var(--text-sm); }
+.rail-more a { margin-left: auto; }
+/* 狭い画面では会話だけにする。全体の流れと判断待ちはそれぞれのタブで読む。
+   左に企画の欄（--width-column）があるので、そのぶん広い画面から畳む */
+@media (max-width: 1439px) {
+  .with-rail, .with-rail.rail-hidden { grid-template-columns: minmax(0, 1fr); }
+  .side-rail, .side-rail-closed { display: none; }
+  .rail-main > .page-head { padding-right: var(--width-tools); }
+}
+
+
+/*
+ * 要素を選んで指示を出す部品（deck-pick、#125）。名前は up- で始める。
+ * 帯・枠・欄は shadow DOM の中にあり、このファイルを中でも読み込んで当てる。
+ * ボタンと、欄の分だけ中身を寄せる指定は、ページの側に当たる。
+ */
+.up-pick-btn svg, .up-icon-btn svg, .up-add svg, .up-send svg, .up-copy svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+.up-pick-btn { gap: var(--space-3); }
+.up-pick-btn.on { background: var(--accent); color: var(--on-accent); border-color: var(--on-accent); }
+.up-with-panel main { margin-right: var(--width-list); }
+.up-picking, .up-picking * { cursor: crosshair !important; }
+.up-host { display: contents; }
+.up-band[hidden], .up-panel[hidden], .up-panel [hidden] { display: none !important; }
+

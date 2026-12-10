@@ -1,0 +1,7 @@
+/* bot の書き込みのカード。返答の下に小さく出す。承認待ちは枠を黄色の点線にして、行われていないと見分ける */
+.bot-cards { display: flex; flex-direction: column; gap: var(--space-3); list-style: none; }
+.bot-card { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); padding: var(--space-3) var(--space-4); background: var(--surface-panel); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-control); font-size: var(--text-sm); }
+.bot-card-title { min-width: 0; overflow-wrap: anywhere; }
+.bot-card .badge { margin-left: 0; }
+.bot-card a { margin-left: auto; white-space: nowrap; }
+.bot-card-pending { border-style: dashed; border-color: var(--warn); background: var(--warn-fill); }

@@ -1,0 +1,24 @@
+/* Issue と PR：読む作業を選ぶ一覧 */
+.pick { display: flex; flex-direction: column; gap: var(--space-6); max-width: var(--width-read); }
+.pick-group { display: flex; flex-direction: column; gap: var(--space-4); }
+.pick-name { font-size: var(--text-lg); line-height: var(--leading-tight); color: var(--ink); }
+.pick-lines { display: flex; flex-direction: column; gap: var(--space-4); }
+.pick-line { --stroke: var(--mix-border-faint); flex-direction: row; align-items: center; gap: var(--space-4); padding: var(--space-4); min-height: calc(var(--size-control) + 2 * var(--space-4) + 2 * var(--border-plate)); }
+.pick-title { min-width: 0; overflow-wrap: anywhere; }
+
+/* Issue と PR：作業の Issue と PR を2列で読む */
+.reading { display: grid; gap: var(--space-6); align-items: start; }
+@media (min-width: 760px) { .reading { grid-template-columns: 1fr 1.2fr; } }
+.reading-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  border: var(--border-plate) solid color-mix(in srgb, var(--tone) var(--mix-border-soft), transparent);
+}
+.reading-number { font-size: var(--text-xl); line-height: var(--leading-tight); color: var(--ink); }
+.reading-title { font-size: var(--text-lg); line-height: var(--leading-tight); color: var(--ink); overflow-wrap: anywhere; }
+.reading-row { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; min-height: var(--size-control); }
+.column-mark { display: inline-flex; align-items: center; gap: var(--space-3); color: var(--tone); }
+.reading-card hr { width: 100%; margin: 0; border: 0; border-top: var(--border-hair) solid var(--line); }
+.markdown { display: flex; flex-direction: column; gap: var(--space-4); line-height: var(--leading-tight); overflow-wrap: anywhere; }
