@@ -1,0 +1,109 @@
+//! deck-sources の trait と値の型。
+
+use std::fmt;
+
+use deck_api::{
+    AgentSession, Column, GitHubItem, ProjectSummary, RepoRef, Timestamp, WorkDetail, WorkRef,
+    WorkSummary,
+};
+
+use crate::GitHubBoard;
+
+/// 1回の取得の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fetched<T> {
+    /// 取得を終えた時刻。
+    pub at: Timestamp,
+    pub items: Vec<T>,
+}
+
+/// 取得の失敗。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    /// コマンド（`gh`、`claude`）が見つからない、または起動できない。
+    Unavailable(String),
+    /// コマンドが失敗した、または応答が想定の形でない。
+    Failed(String),
+    /// 認証が切れている。
+    Unauthorized(String),
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SourceError::Unavailable(message) => write!(f, "取得元を使えない: {message}"),
+            SourceError::Failed(message) => write!(f, "取得に失敗した: {message}"),
+            SourceError::Unauthorized(message) => write!(f, "認証が必要: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
+/// 企画と作業の取得元（GitHub）。テストで偽物に差し替える。
+pub trait WorkSource: Send + Sync {
+    fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError>;
+    fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError>;
+    /// 作業1つの詳細。取得した時刻は `WorkDetail::fetched_at` に入れる。
+    fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError>;
+}
+
+/// Agent のセッションを観測する取得元。`claude agents --json`、hooks、会話の記録（JSONL）と
+/// 実装が複数あり、テストでも差し替える。
+///
+/// 返すセッションはすべて観測しているだけのもの（`Ownership::External`）で、`freshness` は
+/// `Freshness::classify(observed.at, now)` で決める。Deck が起動したセッション（`Owned`）は
+/// deck-agent が持つ。準拠テストは [`crate::conformance::check_agent_source`]。
+pub trait AgentSource: Send + Sync {
+    fn fetch_sessions(&self, now: Timestamp) -> Result<Fetched<AgentSession>, SourceError>;
+}
+
+/// 終了したコマンドの結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// 終了コード。シグナルで終わったときは `None`。
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// コマンドを実行して、終了まで待つ。終了コードが 0 でなくても `Ok` を返す。
+pub trait CommandRunner: Send + Sync {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError>;
+}
+
+/// GitHub Projects の項目1つ（Issue か PR）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectItem {
+    pub item: GitHubItem,
+    /// Project の項目の ID（GraphQL の node ID）。
+    pub project_item_id: String,
+    /// Status の値。Deck の列に当たらない値と空欄は `None`。
+    pub status: Option<Column>,
+    /// Status を変えた時刻。空欄なら項目を更新した時刻。
+    pub updated_at: Timestamp,
+}
+
+/// GitHub Projects へ Track の列を書く。本物は [`crate::GitHubBoards`]、テストは
+/// [`crate::fake::FakeBoard`]。
+pub trait BoardWriter: Send + Sync {
+    /// Issue・PR を Project に足し（もう入っていれば足さない）、Status を列に当たる値にする。
+    /// 何度呼んでも同じ結果になる。Project に列に当たる選択肢がなければ失敗する。
+    fn set_column(
+        &self,
+        board: &GitHubBoard,
+        item: &GitHubItem,
+        column: Column,
+    ) -> Result<ProjectItem, SourceError>;
+}
+
+/// GitHub 側の変化を読む。本物は [`crate::GitHubBoards`]、テストは [`crate::fake::FakeBoard`]。
+pub trait BoardReader: Send + Sync {
+    /// GraphQL の利用枠の残りが少なければ失敗にする。読み書きの前に呼ぶ。
+    fn check_quota(&self) -> Result<(), SourceError>;
+    /// Project に入っている Issue と PR の全部。
+    fn fetch_items(&self, board: &GitHubBoard) -> Result<Vec<ProjectItem>, SourceError>;
+    /// 前に呼んだときから、設定のリポジトリの Issue・PR か、`heads`（開いている PR の head）の
+    /// CI が変わったか。最初の呼び出しは `false`。
+    fn poll_changes(&self, heads: &[(RepoRef, String)]) -> Result<bool, SourceError>;
+}

@@ -238,6 +238,12 @@ version = "0.1.0"
 [[package]]
 name = "deck-sources"
 version = "0.1.0"
+dependencies = [
+ "deck-api",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "deck-store"
