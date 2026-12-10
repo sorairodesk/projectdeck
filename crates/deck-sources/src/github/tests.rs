@@ -508,3 +508,63 @@ fn missing_board_fails() {
         Err(SourceError::Failed(message)) if message.contains("7 番")
     ));
 }
+
+/// `o` だけにアカウントを決め、設定にない owner `x` の企画も並べる。
+fn accounts_source(runner: FakeRunner) -> GitHubSource<FakeRunner> {
+    let other = ProjectConfig {
+        id: ProjectId("side".into()),
+        name: "Side".into(),
+        repos: vec![RepoRef {
+            owner: "x".into(),
+            name: "y".into(),
+        }],
+        board: None,
+        ..config()
+    };
+    let accounts = GhAccounts::new([("O".to_string(), std::path::PathBuf::from("/o-gh"))]);
+    GitHubSource::with_runner(vec![config(), other], runner).with_accounts(accounts)
+}
+
+#[test]
+fn works_use_the_account_of_each_owner() {
+    let side_issues = ISSUES.replace("o/r", "x/y");
+    let side_prs = PRS.replace("o/r", "x/y");
+    let runner = runner()
+        .ok(&board_line(), &board(&[(1, Some("Todo"))]))
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(PRS, &json(vec![]))
+        .ok(&side_issues, &json(vec![issue(2, "OPEN", &[])]))
+        .ok(&side_prs, &json(vec![]));
+    let source = accounts_source(runner);
+    assert_eq!(source.fetch_works().unwrap().items.len(), 2);
+    let calls = source.runner.calls.lock().unwrap().clone();
+    let dirs = source.runner.dirs.lock().unwrap().clone();
+    let got: Vec<_> = calls.into_iter().zip(dirs).collect();
+    let o = Some("/o-gh".to_string());
+    assert_eq!(
+        got,
+        [
+            // 利用枠は使うアカウントごと（サービスの環境の gh と /o-gh）に調べる。
+            (rate_line(), None),
+            (rate_line(), o.clone()),
+            (board_line(), o.clone()),
+            (ISSUES.to_string(), o.clone()),
+            (PRS.to_string(), o),
+            (side_issues, None),
+            (side_prs, None),
+        ]
+    );
+}
+
+#[test]
+fn work_detail_uses_the_account_of_the_repo_owner() {
+    let source = accounts_source(detail_runner(true));
+    assert!(source.fetch_work_detail(&work_1()).unwrap().pr.is_some());
+    let dirs = source.runner.dirs.lock().unwrap().clone();
+    // Issue、board、PR の一覧、PR の本文、差分。並べて取るので順は決まらない。
+    assert_eq!(dirs.len(), 5, "{dirs:?}");
+    assert!(
+        dirs.iter().all(|dir| dir.as_deref() == Some("/o-gh")),
+        "{dirs:?}"
+    );
+}

@@ -255,6 +255,19 @@ impl Service {
             .to_string()
         });
         let (remote, wait_ports) = self.dot_remote(id, project);
+        // 企画のリポジトリ（企画のない dot はすべての企画のリポジトリ）がすべて同じ `gh` のアカウントなら、
+        // dot の中の `gh` もそのアカウントで動かす。別の端末で動かす dot には渡さない（フォルダは
+        // サービスの PC のパス）。
+        let env = match &remote {
+            Some(_) => Vec::new(),
+            None => {
+                let owners = projects
+                    .iter()
+                    .filter(|p| project.is_none_or(|id| &p.id == id))
+                    .flat_map(|p| p.repos.iter().map(|r| r.owner.as_str()));
+                crate::service::gh_env_for(&self.gh_accounts, owners)
+            }
+        };
         let service = self.devices.service_host();
         let host = match &remote {
             Some(remote) => Some(remote.host.clone()),
@@ -272,6 +285,7 @@ impl Service {
             host,
             remote,
             wait_ports,
+            env,
         })
     }
 

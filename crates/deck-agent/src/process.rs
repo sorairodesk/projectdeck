@@ -301,8 +301,11 @@ impl ProcessCliLauncher {
             for (key, value) in DECK_ENV {
                 command.env(key, value);
             }
+            command.envs(spec.env.iter().map(|(key, value)| (key, value)));
             return Ok(command);
         };
+        // `spec.env` は別の端末では渡さない。値（`GH_CONFIG_DIR` のフォルダなど）はサービスの PC の
+        // パスで、その端末にはないため。端末の `gh` は、その端末のログインのまま使う。
         if !matches!(spec.role, SessionRole::Work | SessionRole::Coordinator) {
             // 会話用は、サービスの PC のファイルを読むので、別の端末では動かさない。dot は、サービスの
             // PC のフォルダが同じパスで見える端末で、MCP へ戻るトンネルを付けて動かす（呼ぶ側が確かめる）。
@@ -548,6 +551,36 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             known_hosts: Some("/data/ssh/known_hosts~".into()),
         };
         assert!(keys.check().is_ok());
+    }
+
+    #[test]
+    fn extra_env_goes_only_to_local_sessions() {
+        let dir = TempDir::new();
+        let env_of = |spec: &LaunchSpec| -> Vec<(String, Option<String>)> {
+            let command = ProcessCliLauncher::default().command(spec).unwrap();
+            command
+                .get_envs()
+                .filter(|(key, _)| *key == "GH_CONFIG_DIR")
+                .map(|(key, value)| {
+                    let value = value.map(|v| v.to_string_lossy().into_owned());
+                    (key.to_string_lossy().into_owned(), value)
+                })
+                .collect()
+        };
+        let mut spec = remote_spec(dir.path(), Path::new("/c"));
+        spec.env = vec![("GH_CONFIG_DIR".into(), "/deck-gh".into())];
+        // 別の端末には、サービスの PC のパスを渡さない。
+        assert!(env_of(&spec).is_empty());
+        assert!(
+            !remote_command(&spec, spec.remote.as_ref().unwrap())
+                .unwrap()
+                .contains("GH_CONFIG_DIR")
+        );
+        spec.remote = None;
+        assert_eq!(
+            env_of(&spec),
+            [("GH_CONFIG_DIR".to_string(), Some("/deck-gh".to_string()))]
+        );
     }
 
     #[test]

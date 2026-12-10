@@ -9,6 +9,20 @@ use super::{
 };
 use crate::{DeviceSettings, WorkHint, check_model, view};
 
+/// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
+/// そうでなければ空（サービスの環境の `gh` のまま）。
+pub(crate) fn gh_env_for<'a>(
+    accounts: &deck_sources::GhAccounts,
+    owners: impl IntoIterator<Item = &'a str>,
+) -> Vec<(String, String)> {
+    // 設定を読むときに UTF-8 のパスに限っている。
+    accounts
+        .common_dir(owners)
+        .and_then(|dir| dir.to_str())
+        .map(|dir| vec![(deck_sources::GH_CONFIG_DIR.to_string(), dir.to_string())])
+        .unwrap_or_default()
+}
+
 /// 会話を保存ではなく、Claude Code の会話の記録から読むセッションか。Deck が持たないものは、
 /// 保存に発言がない。
 fn from_transcript(session: &AgentSession) -> bool {
@@ -105,13 +119,59 @@ impl Service {
     }
 
     /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
+    /// サービスの PC で起こすセッションに渡す環境変数。紐づけ先（最初のもの）の GitHub の owner に
+    /// `gh` のアカウントを決めていれば、`GH_CONFIG_DIR` にそのフォルダを入れる（セッションの中の `gh`
+    /// が、その owner のリポジトリを読み書きできるように）。Issue の作業はその repo の owner で決め、
+    /// 企画と Track は、企画のリポジトリがすべて同じアカウントのときだけ渡す。
+    pub(crate) fn gh_env(&self, targets: &[BindingTarget]) -> Vec<(String, String)> {
+        let Some(primary) = targets.first() else {
+            return Vec::new();
+        };
+        if self.gh_accounts.is_empty() {
+            return Vec::new();
+        }
+        if let BindingTarget::Work(work) = primary {
+            return gh_env_for(&self.gh_accounts, [work.repo.owner.as_str()]);
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Vec::new();
+        };
+        let repos = project_of(primary, &state.tracks)
+            .and_then(|id| state.projects.iter().find(|p| &p.id == id))
+            .map(|project| project.repos.as_slice())
+            .unwrap_or_default();
+        gh_env_for(&self.gh_accounts, repos.iter().map(|r| r.owner.as_str()))
+    }
+
+    /// 保存しているセッションの紐づけ先に合わせた環境変数（[`Service::gh_env`]）。`--resume` で
+    /// 起こし直すときに使う。
+    pub(super) fn gh_env_of_session(&self, id: &SessionId) -> Vec<(String, String)> {
+        if self.gh_accounts.is_empty() {
+            return Vec::new();
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Vec::new();
+        };
+        let targets: Vec<BindingTarget> = state
+            .bindings
+            .into_iter()
+            .filter(|b| &b.session == id)
+            .map(|b| b.target)
+            .collect();
+        self.gh_env(&targets)
+    }
+
     pub(super) fn launch(
         &self,
         runtime: &mut dyn AgentRuntime,
-        spec: LaunchSpec,
+        mut spec: LaunchSpec,
         targets: Vec<BindingTarget>,
         settings: Chosen,
     ) -> Result<SessionResponse, ApiError> {
+        // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
+        if spec.remote.is_none() && spec.env.is_empty() {
+            spec.env = self.gh_env(&targets);
+        }
         let started = runtime.start(spec).map_err(agent_error)?;
         self.pump_locked(runtime);
         let response = self.bind_started(&started.id, targets, settings);

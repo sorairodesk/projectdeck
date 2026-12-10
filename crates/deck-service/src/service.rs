@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom};
 use deck_api::*;
 use deck_sources::{
-    AgentSource, BoardReader, BoardWriter, CommandRunner, GitHubIssueWriter, SourceError,
-    TranscriptReader, Visibility, WorkSource,
+    AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
+    SourceError, TranscriptReader, Visibility, WorkSource,
 };
 use deck_store::{
     AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, PickImageStore,
@@ -49,6 +49,7 @@ pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
 pub(crate) use dot_writes::is_dot_write;
+pub(crate) use sessions::gh_env_for;
 mod ideas;
 mod merge_queue;
 mod permission_wait;
@@ -121,6 +122,9 @@ pub struct Deps {
     pub vault_exclude_names: Vec<String>,
     /// 開発に使う端末と、その印。新しい作業用のセッションは、印の立った端末で動かす。
     pub devices: Devices,
+    /// GitHub の owner ごとの `gh` のアカウント（設定の `github_accounts`）。サービスの PC で起こす
+    /// セッションに、紐づけ先の owner のアカウントを `GH_CONFIG_DIR` で渡す。
+    pub gh_accounts: GhAccounts,
 }
 
 pub(crate) struct Inner {
@@ -208,6 +212,8 @@ pub struct Service {
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
     github_projects_write: bool,
+    /// GitHub の owner ごとの `gh` のアカウント。
+    pub(crate) gh_accounts: GhAccounts,
     /// Issue・PR・CI の変化を見つけて、まだ取り直していない。
     works_changed: AtomicBool,
     /// 順番待ちの発言を渡している途中（渡す処理の中から入り直さない）。
@@ -566,6 +572,7 @@ impl Service {
             pr_notices: Mutex::default(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
+            gh_accounts: deps.gh_accounts,
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),

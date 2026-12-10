@@ -41,6 +41,7 @@ fn dot_at(dir: &TempDir, state: DotState) -> Dot {
             host: None,
             remote: None,
             wait_ports: Vec::new(),
+            env: vec![("GH_CONFIG_DIR".into(), "/deck-gh".into())],
         },
         DotPolicy {
             on_tokens: 100,
@@ -183,6 +184,10 @@ fn first_send_starts_an_opus_session_with_read_only_setup() {
     assert_eq!(spec.model.as_deref(), Some("opus"));
     assert_eq!(spec.start, StartFrom::New);
     assert_eq!(spec.add_dirs, [PathBuf::from("/repo")]);
+    assert_eq!(
+        spec.env,
+        [("GH_CONFIG_DIR".to_string(), "/deck-gh".to_string())]
+    );
     assert!(spec.system_prompt_files[0].ends_with("system-prompt.md"));
     assert_eq!(
         h.dot.take_notes(),

@@ -422,6 +422,7 @@ mod tests {
             prior_usage: None,
             remote: None,
             wait_ports: vec![],
+            env: vec![],
         }
     }
 

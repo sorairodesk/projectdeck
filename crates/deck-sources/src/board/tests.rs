@@ -193,3 +193,128 @@ fn poll_failure_is_reported() {
     );
     assert!(boards(runner).poll_changes(&[]).is_err());
 }
+
+/// `deck` の Project と repo は `SoraIroDesk` の持ち物で、`side` の repo は設定にない owner のもの。
+fn accounts_boards(runner: FakeRunner) -> GitHubBoards<FakeRunner> {
+    let deck_repo = RepoRef {
+        owner: "SoraIroDesk".into(),
+        name: "deck".into(),
+    };
+    let side_repo = RepoRef {
+        owner: "somadayon".into(),
+        name: "side".into(),
+    };
+    let project = |id: &str, repo: RepoRef, board: Option<GitHubBoard>| ProjectConfig {
+        id: ProjectId(id.into()),
+        name: id.into(),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        repos: vec![repo],
+        board,
+    };
+    let deck_board = GitHubBoard {
+        owner: "sorairodesk".into(),
+        number: 2,
+    };
+    let accounts = GhAccounts::new([("SORAIRODESK".into(), "/deck-gh".into())]);
+    GitHubBoards::with_runner(
+        vec![
+            project("deck", deck_repo, Some(deck_board)),
+            project("side", side_repo, None),
+        ],
+        runner,
+    )
+    .with_accounts(accounts)
+}
+
+#[test]
+fn every_call_uses_the_account_of_the_owner() {
+    let deck_board = GitHubBoard {
+        owner: "sorairodesk".into(),
+        number: 2,
+    };
+    // Project は sorairodesk、Issue は somadayon の repo。Project の読み書きは Project の持ち主で行う。
+    let side_item = GitHubItem::new(
+        RepoRef {
+            owner: "somadayon".into(),
+            name: "side".into(),
+        },
+        IssueNumber(5),
+    );
+    let lookup_line = format!(
+        "gh api graphql -f {LOOKUP_QUERY} -f owner=sorairodesk -F number=2 \
+         -f repoOwner=somadayon -f repo=side -F item=5"
+    );
+    let add = format!("gh api graphql -f {ADD_QUERY} -f project=P -f content=C");
+    let set =
+        format!("gh api graphql -f {SET_QUERY} -f project=P -f item=I -f field=F -f option=o-Todo");
+    let items = format!(
+        "gh api graphql --paginate --slurp -f {ITEMS_QUERY} -f owner=sorairodesk -F number=2"
+    );
+    let empty_items =
+        json!([{"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": []}}}}}]);
+    let rate = format!("gh api graphql -f {}", crate::github::RATE_QUERY);
+    let issues = |owner: &str, name: &str| {
+        format!(
+            "gh api -i repos/{owner}/{name}/issues?state=all&sort=updated&direction=desc&per_page=1"
+        )
+    };
+    let fresh = "HTTP/2.0 200 OK\nEtag: W/\"1\"\n\n[]";
+    let runner = FakeRunner::default()
+        .ok(
+            &rate,
+            r#"{"data": {"rateLimit": {"remaining": 5000, "resetAt": "2026-12-01T10:00:00Z"}}}"#,
+        )
+        .ok(&lookup_line, &lookup(&["Todo"]))
+        .ok(
+            &add,
+            r#"{"data": {"addProjectV2ItemById": {"item": {"id": "I"}}}}"#,
+        )
+        .ok(
+            &set,
+            r#"{"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {
+                "updatedAt": "2026-12-01T00:00:00Z", "fieldValueByName": null}}}}"#,
+        )
+        .ok(&items, &empty_items.to_string())
+        .ok(&issues("SoraIroDesk", "deck"), fresh)
+        .ok(&issues("somadayon", "side"), fresh);
+    let boards = accounts_boards(runner);
+    boards.check_quota().unwrap();
+    boards
+        .set_column(&deck_board, &side_item, Column::Todo)
+        .unwrap();
+    boards.fetch_items(&deck_board).unwrap();
+    boards.poll_changes(&[]).unwrap();
+
+    let calls = boards.runner.calls.lock().unwrap().clone();
+    let dirs = boards.runner.dirs.lock().unwrap().clone();
+    let deck = Some("/deck-gh".to_string());
+    let got: Vec<_> = calls.into_iter().zip(dirs).collect();
+    assert_eq!(
+        got,
+        [
+            // 利用枠は、企画が使うアカウントごとに1回ずつ調べる。
+            (rate.clone(), None),
+            (rate, deck.clone()),
+            (lookup_line, deck.clone()),
+            (add, deck.clone()),
+            (set, deck.clone()),
+            (items, deck.clone()),
+            (issues("SoraIroDesk", "deck"), deck),
+            (issues("somadayon", "side"), None),
+        ]
+    );
+}
+
+#[test]
+fn without_accounts_the_quota_is_checked_once_with_the_default() {
+    let rate = format!("gh api graphql -f {}", crate::github::RATE_QUERY);
+    let boards = boards(FakeRunner::default().ok(
+        &rate,
+        r#"{"data": {"rateLimit": {"remaining": 5000, "resetAt": "2026-12-01T10:00:00Z"}}}"#,
+    ));
+    boards.check_quota().unwrap();
+    assert_eq!(*boards.runner.calls.lock().unwrap(), [rate]);
+    assert_eq!(*boards.runner.dirs.lock().unwrap(), [None]);
+}

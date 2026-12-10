@@ -18,8 +18,8 @@ pub use deck_service::{
 };
 pub use deck_sources::fake::{FakeAgentSource, FakeWorkSource};
 pub use deck_sources::{
-    AgentSource, CommandOutput, CommandRunner, Exclusions, Fetched, GitHubBoard, GitHubIssueWriter,
-    ProjectConfig, SourceError, TranscriptReader, WorkSource,
+    AgentSource, CommandOutput, CommandRunner, Exclusions, Fetched, GhAccounts, GitHubBoard,
+    GitHubIssueWriter, ProjectConfig, SourceError, TranscriptReader, WorkSource,
 };
 pub use deck_store::fake::MemoryStore;
 pub use deck_store::{
@@ -493,6 +493,25 @@ pub fn harness_full(
     idle_stop_secs: Option<u32>,
     devices: Devices,
 ) -> Harness {
+    harness_with_accounts(
+        store,
+        dots_dir,
+        work_folders,
+        idle_stop_secs,
+        devices,
+        GhAccounts::default(),
+    )
+}
+
+/// `gh_accounts`（設定の `github_accounts`）を決めた Harness。
+pub fn harness_with_accounts(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    idle_stop_secs: Option<u32>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+) -> Harness {
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
@@ -577,6 +596,7 @@ pub fn harness_full(
             github_projects_write: false,
             vault_exclude_names: vec!["company".into()],
             devices,
+            gh_accounts,
         })
         .unwrap(),
     );

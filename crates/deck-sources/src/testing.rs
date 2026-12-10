@@ -1,15 +1,18 @@
 //! この crate のテストで使う、決めた応答を返す [`CommandRunner`]。
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::sync::Mutex;
 
-use crate::{CommandOutput, CommandRunner, SourceError};
+use crate::{CommandOutput, CommandRunner, GH_CONFIG_DIR, SourceError};
 
 /// コマンドの行（`program arg…`）ごとに応答を決める。決めていない行は失敗にする。
 #[derive(Default)]
 pub(crate) struct FakeRunner {
     responses: HashMap<String, Result<CommandOutput, SourceError>>,
     pub calls: Mutex<Vec<String>>,
+    /// 呼び出しごとに渡された `GH_CONFIG_DIR`（`calls` と同じ順）。渡されなければ `None`。
+    pub dirs: Mutex<Vec<Option<String>>>,
 }
 
 impl FakeRunner {
@@ -32,11 +35,45 @@ impl FakeRunner {
 
 impl CommandRunner for FakeRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        self.run_env(program, args, &[])
+    }
+
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<CommandOutput, SourceError> {
         let line = format!("{program} {}", args.join(" "));
-        self.calls.lock().unwrap().push(line.clone());
+        let dir = env
+            .iter()
+            .find(|(key, _)| *key == GH_CONFIG_DIR)
+            .map(|(_, value)| value.to_string_lossy().into_owned());
+        // 2つの記録を同じ順にするため、両方のロックを取ってから足す。
+        let mut calls = self.calls.lock().unwrap();
+        let mut dirs = self.dirs.lock().unwrap();
+        calls.push(line.clone());
+        dirs.push(dir);
+        drop((calls, dirs));
         self.responses
             .get(&line)
             .cloned()
             .unwrap_or_else(|| panic!("応答を決めていないコマンド: {line}"))
+    }
+}
+
+/// `Box<dyn CommandRunner>` を受け取る型に渡したあとも、呼び出しの記録を読めるようにする。
+impl CommandRunner for std::sync::Arc<FakeRunner> {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        (**self).run(program, args)
+    }
+
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<CommandOutput, SourceError> {
+        (**self).run_env(program, args, env)
     }
 }

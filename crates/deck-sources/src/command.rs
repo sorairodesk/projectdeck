@@ -1,5 +1,6 @@
 //! 外のコマンド（`gh`、`claude`）の実行。
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,16 +66,27 @@ fn drain(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<std::io::Result
 
 impl CommandRunner for SystemRunner {
     fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
-        self.run_until(program, args, &STOPPING)
+        self.run_until(program, args, &[], &STOPPING)
+    }
+
+    fn run_env(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &OsStr)],
+    ) -> Result<CommandOutput, SourceError> {
+        self.run_until(program, args, env, &STOPPING)
     }
 }
 
 impl SystemRunner {
-    /// `stop` が立ったら、実行中でも子プロセスを止めて失敗にする。テストは自分の `stop` を渡す。
+    /// `env` を子プロセスの環境に足して実行する。`stop` が立ったら、実行中でも子プロセスを止めて
+    /// 失敗にする。テストは自分の `stop` を渡す。
     fn run_until(
         &self,
         program: &str,
         args: &[&str],
+        env: &[(&str, &OsStr)],
         stop: &AtomicBool,
     ) -> Result<CommandOutput, SourceError> {
         let stopped = || SourceError::Failed(format!("止めるので {program} を打ち切った"));
@@ -85,6 +97,7 @@ impl SystemRunner {
             .args(args)
             // 対話の入力を求められても待たないようにする。
             .env("GH_PROMPT_DISABLED", "1")
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -182,7 +195,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let started = Instant::now();
         let result = thread::scope(|scope| {
-            let running = scope.spawn(|| runner(30_000).run_until("sleep", &["30"], &stop));
+            let running = scope.spawn(|| runner(30_000).run_until("sleep", &["30"], &[], &stop));
             thread::sleep(Duration::from_millis(100));
             stop.store(true, Ordering::SeqCst);
             running.join().unwrap()
@@ -190,7 +203,47 @@ mod tests {
         assert!(matches!(result, Err(SourceError::Failed(_))), "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(10));
         // 止めたあとは起動もしない。
-        let refused = runner(30_000).run_until("sh", &["-c", "exit 0"], &stop);
+        let refused = runner(30_000).run_until("sh", &["-c", "exit 0"], &[], &stop);
+        assert!(
+            matches!(refused, Err(SourceError::Failed(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn exports_extra_env_to_the_child() {
+        let script = ["-c", "printf %s \"$GH_CONFIG_DIR\""];
+        let dir = OsStr::new("/home/u/.config/deck-gh");
+        let output = runner(10_000)
+            .run_env("sh", &script, &[(crate::GH_CONFIG_DIR, dir)])
+            .unwrap();
+        assert_eq!(output.stdout, "/home/u/.config/deck-gh");
+        // アカウントを通しても同じ。決めていない owner には渡さない。
+        let accounts = crate::GhAccounts::new([("o".to_string(), dir.into())]);
+        let output = accounts
+            .runner(runner(10_000), "O")
+            .run("sh", &script)
+            .unwrap();
+        assert_eq!(output.stdout, "/home/u/.config/deck-gh");
+        let output = accounts
+            .runner(runner(10_000), "someone")
+            .run("sh", &["-c", "printf %s \"${GH_CONFIG_DIR-unset}\""])
+            .unwrap();
+        // サービスの環境にあればそのまま見える。テストの環境にはない前提で、なければ unset。
+        let inherited = std::env::var("GH_CONFIG_DIR").unwrap_or_else(|_| "unset".into());
+        assert_eq!(output.stdout, inherited);
+    }
+
+    #[test]
+    fn stop_also_ends_commands_run_with_env() {
+        let stop = AtomicBool::new(true);
+        let dir = OsStr::new("/tmp");
+        let refused = runner(30_000).run_until(
+            "sh",
+            &["-c", "exit 0"],
+            &[(crate::GH_CONFIG_DIR, dir)],
+            &stop,
+        );
         assert!(
             matches!(refused, Err(SourceError::Failed(_))),
             "{refused:?}"
@@ -206,14 +259,18 @@ mod tests {
         };
         let result = thread::scope(|scope| {
             let running =
-                scope.spawn(|| writer.run_until("sh", &["-c", "sleep 0.3; echo done"], &stop));
+                scope.spawn(|| writer.run_until("sh", &["-c", "sleep 0.3; echo done"], &[], &stop));
             thread::sleep(Duration::from_millis(100));
             stop.store(true, Ordering::SeqCst);
             running.join().unwrap()
         });
         assert_eq!(result.unwrap().stdout, "done\n");
         // 新しいコマンドは起動しない。
-        assert!(writer.run_until("sh", &["-c", "exit 0"], &stop).is_err());
+        assert!(
+            writer
+                .run_until("sh", &["-c", "exit 0"], &[], &stop)
+                .is_err()
+        );
     }
 
     #[test]

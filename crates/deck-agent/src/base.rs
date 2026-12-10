@@ -77,6 +77,9 @@ pub struct LaunchSpec {
     /// 別の端末で動かすとき、`claude` を起動する前に、その端末の `127.0.0.1` で開くのを待つポート。
     /// サービスの PC へ戻るトンネル（統括 dot の MCP）を待つのに使う。待ちきれなくても起動する。
     pub wait_ports: Vec<u16>,
+    /// `claude` に足す環境変数（セッションの中の `gh` のアカウントを選ぶ `GH_CONFIG_DIR` など）。
+    /// サービスの PC で動かすときだけ渡し、別の端末（`remote`）では渡さない。
+    pub env: Vec<(String, String)>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は

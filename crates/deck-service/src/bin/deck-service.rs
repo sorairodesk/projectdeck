@@ -50,11 +50,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         backup_dir: settings.data_dir.join("backups"),
     })?;
     let host = HostId(config.host_id.clone());
+    // `gh` のアカウントは GitHub の owner ごとに選ぶ（`github_accounts`。書いていない owner は
+    // サービスの環境の `gh`）。
+    let gh_accounts = config.gh_accounts();
     let workspaces = Workspaces {
         worktree_root: config.worktree_root.clone(),
         repos: config.repos.clone(),
         chat_root: settings.data_dir.join("chat"),
         shell: Shell::Local,
+        gh_accounts: gh_accounts.clone(),
     };
     let cleaner = config.cleanup_merged_worktrees.then(|| workspaces.clone());
     let devices = Devices::load(
@@ -133,7 +137,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             ))
         })
         .collect();
-    let board_io = Arc::new(GitHubBoards::new(projects.clone()));
+    let board_io = Arc::new(GitHubBoards::new(projects.clone()).with_accounts(gh_accounts.clone()));
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
@@ -141,7 +145,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             config.pool_limits(),
             host.clone(),
         )),
-        work_source: Arc::new(GitHubSource::new(projects.clone())),
+        work_source: Arc::new(
+            GitHubSource::new(projects.clone()).with_accounts(gh_accounts.clone()),
+        ),
         agent_source: Arc::new(ClaudeSessions::new(
             host.clone(),
             ClaudeAgentsSource::new(host),
@@ -153,7 +159,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         models: config.default_models(),
         host_names: config.host_names.clone(),
         ideas: IdeaStore::new(settings.data_dir.join("ideas")),
-        issues: GitHubIssueWriter::new(projects),
+        issues: GitHubIssueWriter::new(projects).with_accounts(gh_accounts.clone()),
         drafter: Arc::new(ClaudeIdeaDrafter::new(
             ProcessCliLauncher::default(),
             draft_dir,
@@ -173,6 +179,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         github_projects_write: config.github_projects_write,
         vault_exclude_names: config.exclude_names.clone(),
         devices,
+        gh_accounts: gh_accounts.clone(),
     })?);
     if cloud.is_some() {
         let mut access = CloudAccess::load(&settings.data_dir)?;
@@ -184,14 +191,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .as_ref()
                 .map(|review| review.command.clone())
                 .unwrap_or_default();
-            access = access.with_board(
-                board,
-                Box::new(SystemRunner {
+            // 掲示板のリポジトリの owner のアカウントで `gh` を動かす。
+            let gh = gh_accounts.runner(
+                SystemRunner {
                     timeout: Duration::from_secs(60),
                     ..Default::default()
-                }),
-                Box::new(CommandLauncher::new(command)),
+                },
+                &board.repo.owner,
             );
+            access =
+                access.with_board(board, Box::new(gh), Box::new(CommandLauncher::new(command)));
         }
         service.enable_cloud(access)?;
     }
@@ -216,7 +225,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
         service.enable_merge_queue(MergeQueue::new(
             queue_repos,
-            Arc::new(GitHubMergeQueue::default()),
+            Arc::new(GitHubMergeQueue::default().with_accounts(gh_accounts.clone())),
             Arc::new(SystemDeployer),
             Arc::new(reviewer),
         ))?;

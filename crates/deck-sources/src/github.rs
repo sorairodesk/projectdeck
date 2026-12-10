@@ -18,7 +18,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::command::{SystemRunner, stderr_excerpt};
-use crate::{CommandRunner, Fetched, SourceError, WorkSource};
+use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
 
 /// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
 const LIST_LIMIT: usize = 1000;
@@ -41,7 +41,7 @@ const BOARD_SHARE: Duration = Duration::from_secs(30);
 
 /// board ごとの、取得した時刻と Status。
 type SharedBoards = Arc<Mutex<HashMap<(String, u32), (Instant, HashMap<String, String>)>>>;
-const RATE_QUERY: &str = "query={rateLimit{remaining resetAt}}";
+pub(crate) const RATE_QUERY: &str = "query={rateLimit{remaining resetAt}}";
 
 /// Issue の URL と Status だけを読む。`gh project item-list` はすべての欄を読み、100件で約101点を
 /// 使うが、この問い合わせは100件で1点で済む。
@@ -418,6 +418,27 @@ pub(crate) fn check_rate_limit(runner: &(impl CommandRunner + ?Sized)) -> Result
     Ok(())
 }
 
+/// 企画の読み書きに使う GitHub の owner（リポジトリと GitHub Projects の持ち主）。
+pub(crate) fn project_owners(projects: &[ProjectConfig]) -> impl Iterator<Item = &str> {
+    projects.iter().flat_map(|project| {
+        let repos = project.repos.iter().map(|repo| repo.owner.as_str());
+        repos.chain(project.board.iter().map(|board| board.owner.as_str()))
+    })
+}
+
+/// 企画が使うアカウントごとに利用枠を調べる。利用枠はアカウントごとにあるため。設定の企画が
+/// どれも使わないアカウントは調べない。
+pub(crate) fn check_rate_limits(
+    runner: &(impl CommandRunner + ?Sized),
+    accounts: &GhAccounts,
+    projects: &[ProjectConfig],
+) -> Result<(), SourceError> {
+    for dir in accounts.used(project_owners(projects)) {
+        check_rate_limit(&AccountRunner::new(runner, dir))?;
+    }
+    Ok(())
+}
+
 fn now() -> Timestamp {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -460,6 +481,8 @@ pub(crate) fn gh_json<T: DeserializeOwned>(
 pub struct GitHubSource<R = SystemRunner> {
     projects: Vec<ProjectConfig>,
     runner: R,
+    /// owner ごとの `gh` のアカウント。
+    accounts: GhAccounts,
     boards: SharedBoards,
 }
 
@@ -474,16 +497,28 @@ impl<R: CommandRunner> GitHubSource<R> {
         Self {
             projects,
             runner,
+            accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
         }
     }
 
-    fn gh<T: DeserializeOwned>(&self, args: &[&str]) -> Result<T, SourceError> {
-        gh_json(&self.runner, args)
+    /// `gh` を GitHub の owner ごとのアカウントで動かす。省くと、すべてサービスの環境の `gh`。
+    pub fn with_accounts(mut self, accounts: GhAccounts) -> Self {
+        self.accounts = accounts;
+        self
     }
 
-    fn gh_list<T: DeserializeOwned>(&self, args: &[&str]) -> Result<Vec<T>, SourceError> {
-        let items: Vec<T> = self.gh(args)?;
+    /// `owner` のアカウントで `gh` を実行する。
+    fn gh<T: DeserializeOwned>(&self, owner: &str, args: &[&str]) -> Result<T, SourceError> {
+        gh_json(&self.accounts.runner(&self.runner, owner), args)
+    }
+
+    fn gh_list<T: DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<Vec<T>, SourceError> {
+        let items: Vec<T> = self.gh(owner, args)?;
         complete(items.len(), args)?;
         Ok(items)
     }
@@ -529,18 +564,21 @@ impl<R: CommandRunner> GitHubSource<R> {
         let owner = format!("owner={}", board.owner);
         let number = format!("number={}", board.number);
         // --slurp でページごとの応答を1つの配列にまとめる。
-        let pages: Vec<GraphQl<BoardData>> = self.gh(&[
-            "api",
-            "graphql",
-            "--paginate",
-            "--slurp",
-            "-f",
-            BOARD_QUERY,
-            "-f",
-            &owner,
-            "-F",
-            &number,
-        ])?;
+        let pages: Vec<GraphQl<BoardData>> = self.gh(
+            &board.owner,
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                BOARD_QUERY,
+                "-f",
+                &owner,
+                "-F",
+                &number,
+            ],
+        )?;
         let mut statuses = HashMap::new();
         for page in pages {
             let project = page
@@ -564,9 +602,13 @@ impl<R: CommandRunner> GitHubSource<R> {
     fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
         let name = format!("{}/{}", repo.owner, repo.name);
         let limit = LIST_LIMIT.to_string();
-        let prs: Vec<Pr> = self.gh_list(&[
-            "pr", "list", "--repo", &name, "--state", "all", "--limit", &limit, "--json", PR_FIELDS,
-        ])?;
+        let prs: Vec<Pr> = self.gh_list(
+            &repo.owner,
+            &[
+                "pr", "list", "--repo", &name, "--state", "all", "--limit", &limit, "--json",
+                PR_FIELDS,
+            ],
+        )?;
         link_prs(repo, &prs)
     }
 
@@ -577,10 +619,13 @@ impl<R: CommandRunner> GitHubSource<R> {
         }
         let name = format!("{}/{}", repo.owner, repo.name);
         let limit = LIST_LIMIT.to_string();
-        let checks: Vec<PrChecks> = self.gh_list(&[
-            "pr", "list", "--repo", &name, "--state", "open", "--limit", &limit, "--json",
-            CI_FIELDS,
-        ])?;
+        let checks: Vec<PrChecks> = self.gh_list(
+            &repo.owner,
+            &[
+                "pr", "list", "--repo", &name, "--state", "open", "--limit", &limit, "--json",
+                CI_FIELDS,
+            ],
+        )?;
         let states: HashMap<u32, Option<CiState>> = checks
             .into_iter()
             .map(|pr| (pr.number, ci_state(&pr.status_check_rollup)))
@@ -591,24 +636,28 @@ impl<R: CommandRunner> GitHubSource<R> {
         Ok(())
     }
 
-    /// PR の本文と差分。`gh` を2つ並べて呼ぶ。
-    fn pr_detail(&self, repo: &str, pr: &PrRef) -> Result<PrDetail, SourceError> {
+    /// PR の本文と差分。`gh` を2つ並べて呼ぶ。`repo` は `owner/name`。
+    fn pr_detail(&self, owner: &str, repo: &str, pr: &PrRef) -> Result<PrDetail, SourceError> {
         let number = pr.number.to_string();
         let path = format!("repos/{repo}/pulls/{number}/files?per_page=100");
         let (text, pages) = thread::scope(|scope| {
             let text = scope.spawn(|| {
-                self.gh::<PrText>(&[
-                    "pr",
-                    "view",
-                    &number,
-                    "--repo",
-                    repo,
-                    "--json",
-                    "title,body,statusCheckRollup",
-                ])
+                self.gh::<PrText>(
+                    owner,
+                    &[
+                        "pr",
+                        "view",
+                        &number,
+                        "--repo",
+                        repo,
+                        "--json",
+                        "title,body,statusCheckRollup",
+                    ],
+                )
             });
             // --slurp でページごとの配列を1つの配列にまとめる。
-            let pages = self.gh::<Vec<Vec<ApiFile>>>(&["api", "--paginate", "--slurp", &path]);
+            let pages =
+                self.gh::<Vec<Vec<ApiFile>>>(owner, &["api", "--paginate", "--slurp", &path]);
             (join(text), pages)
         });
         let (text, pages) = (text?, pages?);
@@ -677,7 +726,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
 
     /// どれか1つの取得に失敗したら全体を失敗にする（一部だけの一覧で前回の値を置き換えないため）。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        check_rate_limit(&self.runner)?;
+        check_rate_limits(&self.runner, &self.accounts, &self.projects)?;
         let limit = LIST_LIMIT.to_string();
         let mut items = Vec::new();
         for project in &self.projects {
@@ -685,18 +734,21 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             self.share_board(project.board.as_ref(), &statuses);
             for repo in &project.repos {
                 let name = format!("{}/{}", repo.owner, repo.name);
-                let issues: Vec<Issue> = self.gh_list(&[
-                    "issue",
-                    "list",
-                    "--repo",
-                    &name,
-                    "--state",
-                    "all",
-                    "--limit",
-                    &limit,
-                    "--json",
-                    ISSUE_FIELDS,
-                ])?;
+                let issues: Vec<Issue> = self.gh_list(
+                    &repo.owner,
+                    &[
+                        "issue",
+                        "list",
+                        "--repo",
+                        &name,
+                        "--state",
+                        "all",
+                        "--limit",
+                        &limit,
+                        "--json",
+                        ISSUE_FIELDS,
+                    ],
+                )?;
                 let mut prs = self.linked_prs(repo)?;
                 self.add_ci(repo, &mut prs)?;
                 for issue in &issues {
@@ -724,22 +776,25 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
         // 対応する PR が分かった時点で取り始める（`gh` の同時の呼び出しは多くて4つ）。
         let (issue, statuses, linked) = thread::scope(|scope| {
             let issue = scope.spawn(|| {
-                self.gh::<Issue>(&[
-                    "issue",
-                    "view",
-                    &number,
-                    "--repo",
-                    &name,
-                    "--json",
-                    ISSUE_FIELDS,
-                ])
+                self.gh::<Issue>(
+                    &work.repo.owner,
+                    &[
+                        "issue",
+                        "view",
+                        &number,
+                        "--repo",
+                        &name,
+                        "--json",
+                        ISSUE_FIELDS,
+                    ],
+                )
             });
             let statuses = scope.spawn(|| self.shared_board_statuses(project.board.as_ref()));
             let linked = self.linked_prs(&work.repo).and_then(|prs| {
                 let pr = prs.get(&work.issue.0).cloned();
                 let detail = pr
                     .as_ref()
-                    .map(|pr| self.pr_detail(&name, pr))
+                    .map(|pr| self.pr_detail(&work.repo.owner, &name, pr))
                     .transpose()?;
                 Ok((prs, detail))
             });

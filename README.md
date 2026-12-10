@@ -37,6 +37,8 @@ Cargo workspace で、crate ごとに役割を分けています。
 
 起動時の設定は JSON ファイルで渡します。雛形は [config.example.json](config.example.json) で、コピーして `config.json` を作り、自分の環境に合わせて書き換えます。必須は `bind`、`data_dir`、`host_id`、`worktree_root`、`projects` で、ほかは省けます（雛形には任意の項目も含めています）。知らない項目は書き間違いとして断ります。`config.json` と運用データはリポジトリに含めません。
 
+GitHub の読み書きはサービスの PC の `gh` で行います。owner（利用者か組織）ごとに別のアカウントを使うときは、`github_accounts` に owner と `gh` の設定のフォルダ（`GH_CONFIG_DIR` に渡す絶対パス）を書きます。その owner のリポジトリと GitHub Projects の読み書き、その owner の Issue の作業用のセッション（サービスの PC で動くもの）がそのアカウントを使います。書いていない owner は、サービスの環境の `gh` のままです。フォルダには、`GH_CONFIG_DIR=<フォルダ> gh auth login` でログインしておきます。
+
 見せたくない作業フォルダは `exclude_dirs`（場所）と `exclude_names`（フォルダの名前）で除きます。`exclude_names` は外のセッションの一覧、Orca の窓、Vault の書類に効きます。書かなければ除かれないので、業務のフォルダなどは必ず書いてください。
 
 ## セキュリティの前提と API のトークン

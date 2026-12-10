@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::command::{SystemRunner, stderr_excerpt};
-use crate::{CommandRunner, SourceError};
+use crate::{CommandRunner, GhAccounts, SourceError};
 
 /// キューが見る PR の今の状態。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +138,8 @@ struct ApiFailure {
 /// `gh api` を使う [`MergeQueueGitHub`]。
 pub struct GitHubMergeQueue {
     runner: Box<dyn CommandRunner>,
+    /// owner ごとの `gh` のアカウント。
+    accounts: GhAccounts,
 }
 
 impl Default for GitHubMergeQueue {
@@ -148,17 +150,34 @@ impl Default for GitHubMergeQueue {
 
 impl GitHubMergeQueue {
     pub fn with_runner(runner: Box<dyn CommandRunner>) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            accounts: GhAccounts::default(),
+        }
     }
 
-    /// `gh api` を呼ぶ。HTTP の失敗は [`ApiFailure`] で返し、起動できないなどは [`SourceError`]。
+    /// `gh` を GitHub の owner ごとのアカウントで動かす。省くと、すべてサービスの環境の `gh`。
+    pub fn with_accounts(mut self, accounts: GhAccounts) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// `repo` の持ち主のアカウントで `gh` を実行する。
+    fn run(&self, repo: &RepoRef, args: &[&str]) -> Result<crate::CommandOutput, SourceError> {
+        self.accounts
+            .runner(&*self.runner, &repo.owner)
+            .run("gh", args)
+    }
+
+    /// `repo` の `gh api` を呼ぶ。HTTP の失敗は [`ApiFailure`] で返し、起動できないなどは [`SourceError`]。
     fn call<T: DeserializeOwned>(
         &self,
+        repo: &RepoRef,
         args: &[&str],
     ) -> Result<Result<T, ApiFailure>, SourceError> {
         let mut full = vec!["api"];
         full.extend_from_slice(args);
-        let output = self.runner.run("gh", &full)?;
+        let output = self.run(repo, &full)?;
         let operation = args
             .iter()
             .find(|a| a.starts_with("repos/"))
@@ -186,8 +205,8 @@ impl GitHubMergeQueue {
     }
 
     /// HTTP の失敗も [`SourceError`] にする読み取り。
-    fn read<T: DeserializeOwned>(&self, path: &str) -> Result<T, SourceError> {
-        self.call(&[path])?
+    fn read<T: DeserializeOwned>(&self, repo: &RepoRef, path: &str) -> Result<T, SourceError> {
+        self.call(repo, &[path])?
             .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
     }
 }
@@ -239,15 +258,18 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
 
 impl MergeQueueGitHub for GitHubMergeQueue {
     fn pr(&self, repo: &RepoRef, number: u32) -> Result<QueuePr, SourceError> {
-        let pr: ApiPr = self.read(&format!("{}/pulls/{number}", repo_path(repo)))?;
+        let pr: ApiPr = self.read(repo, &format!("{}/pulls/{number}", repo_path(repo)))?;
         Ok(queue_pr(pr, repo))
     }
 
     fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError> {
-        let prs: Vec<ApiPr> = self.read(&format!(
-            "{}/pulls?state=open&base={base}&per_page=100",
-            repo_path(repo)
-        ))?;
+        let prs: Vec<ApiPr> = self.read(
+            repo,
+            &format!(
+                "{}/pulls?state=open&base={base}&per_page=100",
+                repo_path(repo)
+            ),
+        )?;
         Ok(prs
             .into_iter()
             .filter(|pr| !from_fork(pr, repo))
@@ -257,9 +279,9 @@ impl MergeQueueGitHub for GitHubMergeQueue {
 
     fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError> {
         let path = format!("{}/pulls/{number}", repo_path(repo));
-        let pr: ApiPr = self.read(&path)?;
-        let output = self.runner.run(
-            "gh",
+        let pr: ApiPr = self.read(repo, &path)?;
+        let output = self.run(
+            repo,
             &["api", &path, "-H", "Accept: application/vnd.github.diff"],
         )?;
         let diff = if output.code == Some(0) {
@@ -287,7 +309,7 @@ impl MergeQueueGitHub for GitHubMergeQueue {
 
     fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError> {
         let path = format!("{}/pulls/{number}", repo_path(repo));
-        let pr: ApiPr = self.read(&path)?;
+        let pr: ApiPr = self.read(repo, &path)?;
         if pr.node_id.is_empty() {
             return Err(SourceError::Failed(format!(
                 "gh api {path}: node_id がない"
@@ -295,14 +317,14 @@ impl MergeQueueGitHub for GitHubMergeQueue {
         }
         let query = "query=mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
         let id = format!("id={}", pr.node_id);
-        let reply: serde_json::Value =
-            self.call(&["graphql", "-f", query, "-f", &id])?
-                .map_err(|failure| {
-                    SourceError::Failed(format!(
-                        "#{number} を Ready にできない: {}",
-                        failure.message
-                    ))
-                })?;
+        let reply: serde_json::Value = self
+            .call(repo, &["graphql", "-f", query, "-f", &id])?
+            .map_err(|failure| {
+                SourceError::Failed(format!(
+                    "#{number} を Ready にできない: {}",
+                    failure.message
+                ))
+            })?;
         if reply["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"] == false {
             Ok(())
         } else {
@@ -319,24 +341,24 @@ impl MergeQueueGitHub for GitHubMergeQueue {
         ancestor: &str,
         descendant: &str,
     ) -> Result<bool, SourceError> {
-        let compare: ApiCompare = self.read(&format!(
-            "{}/compare/{ancestor}...{descendant}",
-            repo_path(repo)
-        ))?;
+        let compare: ApiCompare = self.read(
+            repo,
+            &format!("{}/compare/{ancestor}...{descendant}", repo_path(repo)),
+        )?;
         Ok(matches!(compare.status.as_str(), "identical" | "ahead"))
     }
 
     fn add_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         let path = format!("{}/issues/{number}/labels", repo_path(repo));
         let value = format!("labels[]={label}");
-        self.call::<serde_json::Value>(&["-X", "POST", &path, "-f", &value])?
+        self.call::<serde_json::Value>(repo, &["-X", "POST", &path, "-f", &value])?
             .map(|_| ())
             .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
     }
 
     fn remove_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
         let path = format!("{}/issues/{number}/labels/{label}", repo_path(repo));
-        match self.call::<serde_json::Value>(&["-X", "DELETE", &path])? {
+        match self.call::<serde_json::Value>(repo, &["-X", "DELETE", &path])? {
             Ok(_) => Ok(()),
             Err(failure) if failure.status == Some(404) => Ok(()),
             Err(failure) => Err(SourceError::Failed(format!(
@@ -348,10 +370,10 @@ impl MergeQueueGitHub for GitHubMergeQueue {
 
     fn ever_labeled(&self, repo: &RepoRef, number: u32, label: &str) -> Result<bool, SourceError> {
         // 出来事は古い順に並ぶ。100件を超える PR はまれなので、1ページ目だけを見る。
-        let events: Vec<ApiEvent> = self.read(&format!(
-            "{}/issues/{number}/events?per_page=100",
-            repo_path(repo)
-        ))?;
+        let events: Vec<ApiEvent> = self.read(
+            repo,
+            &format!("{}/issues/{number}/events?per_page=100", repo_path(repo)),
+        )?;
         Ok(events
             .iter()
             .any(|e| e.event == "labeled" && e.label.as_ref().is_some_and(|l| l.name == label)))
@@ -547,6 +569,44 @@ mod tests {
                 "api",
                 "repos/example/project-deck/issues/7/events?per_page=100"
             ]
+        );
+    }
+
+    #[test]
+    fn uses_the_account_of_the_repo_owner() {
+        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":true,
+            "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let deck = RepoRef {
+            owner: "SoraIroDesk".into(),
+            name: "deck".into(),
+        };
+        let other = RepoRef {
+            owner: "somadayon".into(),
+            name: "other".into(),
+        };
+        let fake = Arc::new(
+            crate::testing::FakeRunner::default()
+                .ok("gh api repos/SoraIroDesk/deck/pulls/7", pr)
+                .ok("gh api repos/somadayon/other/pulls/7", pr)
+                .ok(
+                    "gh api repos/SoraIroDesk/deck/pulls/7 -H Accept: application/vnd.github.diff",
+                    "+x\n",
+                )
+                .ok(
+                    "gh api -X POST repos/somadayon/other/issues/7/labels -f labels[]=queue",
+                    "[]",
+                ),
+        );
+        let accounts = GhAccounts::new([("sorairodesk".to_string(), "/deck-gh".into())]);
+        let github = GitHubMergeQueue::with_runner(Box::new(fake.clone())).with_accounts(accounts);
+        github.pr(&deck, 7).unwrap();
+        github.pr(&other, 7).unwrap();
+        github.review_material(&deck, 7).unwrap();
+        github.add_label(&other, 7, "queue").unwrap();
+        let deck_dir = Some("/deck-gh".to_string());
+        assert_eq!(
+            *fake.dirs.lock().unwrap(),
+            [deck_dir.clone(), None, deck_dir.clone(), deck_dir, None]
         );
     }
 
