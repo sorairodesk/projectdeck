@@ -74,6 +74,12 @@ async fn writes_and_reads_without_a_token_are_refused() {
     let other_cookie = Some((header::COOKIE, format!("other={}", token())));
     assert_unauthorized(h.raw(post_idea("c", other_cookie)).await).await;
     assert!(h.service.ideas().unwrap().ideas.is_empty());
+    // 別のオリジンに書き込みを許す一覧（企画の mod）も、トークンなしでは書き換えられない。
+    let mods = Request::post("/v2/projects/p/mods")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"enabled":true,"config":{}}"#))
+        .unwrap();
+    assert_unauthorized(h.raw(mods).await).await;
 }
 
 #[tokio::test]
@@ -121,7 +127,10 @@ async fn login_sets_a_strict_http_only_cookie() {
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(Body::from(format!("token={}", token())))
         .unwrap();
-    assert_eq!(h.raw(form).await.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        h.raw(form).await.status(),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 
     let logout = Request::delete(deck_api::AUTH_SESSION_PATH)
         .body(Body::empty())
