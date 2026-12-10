@@ -1026,11 +1026,20 @@ impl Service {
         let track = &scoped.track;
         let now = self.clock.now();
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
+        // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは付けた後の文で比べる。
+        // Track の名前が変わっても同じ問いと分かるよう、頭の名前は問わない。
+        let shown = format!("［クラウド：{}］{question}", track.title);
+        let same_question = |ask: &str| {
+            ask == shown
+                || ask
+                    .strip_suffix(question.as_str())
+                    .is_some_and(|head| head.starts_with("［クラウド：") && head.ends_with('］'))
+        };
         let id = {
             let mut inner = lock(&self.inner);
             let waiting = inner.store.state()?.open_attention.into_iter().find(|a| {
                 a.id.0.starts_with(&prefix)
-                    && a.ask == question
+                    && same_question(&a.ask)
                     && a.options == options
                     && a.multi_select == multi_select
             });
@@ -1043,7 +1052,7 @@ impl Service {
                         id: id.clone(),
                         kind,
                         status: AttentionStatus::Open,
-                        ask: format!("［クラウド：{}］{question}", track.title),
+                        ask: shown.clone(),
                         options,
                         multi_select,
                         recommended,

@@ -207,6 +207,73 @@ async fn text_post_is_added_to_a_thread() {
 }
 
 #[tokio::test]
+async fn text_posts_accept_a_charset_in_the_content_type() {
+    let h = harness();
+    let send = |path: &str, content_type: &str, body: &serde_json::Value| {
+        Request::post(path)
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let create = serde_json::json!({ "idempotency_key": "k1", "title": "題", "body": "1番目" });
+    let new_thread: NewThread = read(
+        h.raw(send(
+            "/v2/projects/p/threads",
+            "application/json; charset=utf-8",
+            &create,
+        ))
+        .await,
+    )
+    .await;
+    let add = serde_json::json!({ "idempotency_key": "k2", "body": "2番目" });
+    let post: ThreadPost = read(
+        h.raw(send(
+            &format!("/v2/threads/{}/posts", new_thread.thread.0),
+            "Application/JSON;charset=UTF-8",
+            &add,
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(post.pos, 1);
+    assert_eq!(post.body, "2番目");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn text_posts_sent_at_once_get_distinct_positions() {
+    let h = harness();
+    let create = CreateTextThreadRequest {
+        idempotency_key: key("k1"),
+        title: "題".into(),
+        body: "1番目".into(),
+        author: None,
+        anchor: None,
+    };
+    let new_thread: NewThread = read(h.post("/v2/projects/p/threads", &create).await).await;
+    let path = format!("/v2/threads/{}/posts", new_thread.thread.0);
+
+    // 同時に送った投稿でも、pos は重ならない。
+    let mut sends = tokio::task::JoinSet::new();
+    for i in 0..16 {
+        let add = AddTextPostRequest {
+            idempotency_key: key(&format!("add-{i}")),
+            body: format!("投稿 {i}"),
+            author: None,
+        };
+        let request = Request::post(path.as_str())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&add).unwrap()))
+            .unwrap();
+        let app = h.app.clone();
+        sends.spawn(async move { read::<ThreadPost>(app.oneshot(request).await.unwrap()).await });
+    }
+    let posts = sends.join_all().await;
+    let mut positions: Vec<u32> = posts.iter().map(|p| p.pos).collect();
+    positions.sort_unstable();
+    assert_eq!(positions, (1..=16).collect::<Vec<u32>>());
+}
+
+#[tokio::test]
 async fn threads_are_ordered_by_last_post_at_newest_first() {
     let h = harness();
     h.clock.0.store(T0, std::sync::atomic::Ordering::SeqCst);

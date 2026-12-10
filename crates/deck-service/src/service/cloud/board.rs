@@ -62,6 +62,10 @@ const TITLE_MAX_CHARS: usize = 256;
 const BATCH_MAX: usize = 30;
 /// 確認済みを数え直す間隔（秒）。
 const CONFIRM_CHECK_SECS: i64 = 10 * 60;
+/// 一覧を読むときの1ページの件数（GitHub の上限）。
+const PER_PAGE: usize = 100;
+/// 一覧を読むページの上限。これを超える分は読まない（結果に切ったことを書く）。
+const MAX_PAGES: usize = 50;
 const HOUR_SECS: i64 = 60 * 60;
 const DAY_SECS: i64 = 24 * HOUR_SECS;
 /// 知らせの投稿者の名前。
@@ -409,6 +413,29 @@ impl CloudAccess {
             .ok_or_else(|| invalid("掲示板を設定していない（config.json の cloud_mcp.board）"))
     }
 
+    /// 一覧の API を `page` でたどって全部読む（`gh api --paginate` には頼らない）。最後のページが
+    /// 埋まったまま [`MAX_PAGES`] に達したら、そこまでを返し、2つめを `false` にする。
+    fn gh_list(&self, path: &str, fields: &[&str]) -> Result<(Vec<Value>, bool), ApiError> {
+        let per_page = format!("per_page={PER_PAGE}");
+        let mut items = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let page = format!("page={page}");
+            let mut args = vec!["api", "-X", "GET", path, "-f", &per_page, "-f", &page];
+            for field in fields {
+                args.extend(["-f", field]);
+            }
+            let list = self.gh(&args)?;
+            let list = list
+                .as_array()
+                .ok_or_else(|| upstream("GitHub の一覧の応答が配列でない"))?;
+            items.extend(list.iter().cloned());
+            if list.len() < PER_PAGE {
+                return Ok((items, true));
+            }
+        }
+        Ok((items, false))
+    }
+
     /// `gh api` を実行して JSON を読む。
     fn gh(&self, args: &[&str]) -> Result<Value, ApiError> {
         let board = self.board()?;
@@ -625,20 +652,27 @@ impl Service {
             }
         };
         let state = format!("state={state}");
-        let mut args = vec!["api", "-X", "GET", base, "-f", &state, "-f", "per_page=100"];
+        let mut fields = vec![state.as_str()];
         let joined = format!("labels={}", labels.join(","));
         if !labels.is_empty() {
-            args.extend(["-f", &joined]);
+            fields.push(&joined);
         }
-        let list = access.gh(&args)?;
+        let (list, complete) = access.gh_list(base, &fields)?;
         let issues: Vec<Value> = list
-            .as_array()
-            .into_iter()
-            .flatten()
+            .iter()
             .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))
             .map(issue_summary)
             .collect();
-        Ok(json!({ "issues": issues }))
+        let mut result = json!({ "issues": issues });
+        if !complete {
+            result["truncated"] = true.into();
+            result["note"] = format!(
+                "{} 件を超えるので、新しいほうから読める分だけを返した。labels や state で絞って読み直す。",
+                PER_PAGE * MAX_PAGES
+            )
+            .into();
+        }
+        Ok(result)
     }
 
     /// Issue を1つ読む。PR は断る。
@@ -663,18 +697,9 @@ impl Service {
     ) -> Result<Value, ApiError> {
         let number = number_arg(arguments)?;
         let issue = self.board_issue(access, base, number)?;
-        let comments = access.gh(&[
-            "api",
-            "-X",
-            "GET",
-            &format!("{base}/{number}/comments"),
-            "-f",
-            "per_page=100",
-        ])?;
+        let (comments, _) = access.gh_list(&format!("{base}/{number}/comments"), &[])?;
         let comments: Vec<Value> = comments
-            .as_array()
-            .into_iter()
-            .flatten()
+            .iter()
             .map(|comment| {
                 json!({
                     "author": comment["user"]["login"],
@@ -944,22 +969,16 @@ impl Service {
         let repo = &board.settings.repo;
         let base = format!("repos/{}/{}/issues", repo.owner, repo.name);
         let label = format!("labels={}", board.settings.confirmed_label);
-        let list = access.gh(&[
-            "api",
-            "-X",
-            "GET",
-            &base,
-            "-f",
-            "state=all",
-            "-f",
-            &label,
-            "-f",
-            "per_page=100",
-        ])?;
+        let (list, complete) = access.gh_list(&base, &["state=all", &label])?;
+        if !complete {
+            // 一部だけで覚えると、読めなかった分が次の回に「増えた」と出るので、覚えずに断る。
+            return Err(upstream(format!(
+                "確認済みが {} 件を超えるので、数えきれない",
+                PER_PAGE * MAX_PAGES
+            )));
+        }
         let found: Vec<(u32, String, String)> = list
-            .as_array()
-            .into_iter()
-            .flatten()
+            .iter()
             .filter(|issue| issue.get("pull_request").is_none_or(Value::is_null))
             .filter_map(|issue| {
                 Some((

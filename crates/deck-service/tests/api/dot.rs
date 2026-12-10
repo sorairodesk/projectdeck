@@ -1790,3 +1790,63 @@ async fn global_dot_hears_about_new_slack_messages_once() {
     h.service.tick_coordinators();
     assert_eq!(notices(&h).len(), 1);
 }
+
+#[tokio::test]
+async fn read_slack_new_marks_only_what_it_returned() {
+    let since = format!("{}.000000", T0 - 7 * 86_400);
+    let ts: Vec<String> = (1..=4)
+        .map(|i| format!("{}.000{i}00", T0 - 400 + i * 60))
+        .collect();
+    let message =
+        |i: usize| serde_json::json!({ "ts": ts[i], "user": "UTA", "text": format!("発言{i}") });
+    let fake = slack_me()
+        // 件数の上限で切ると、Slack は新しいほうを返す。
+        .respond(
+            &format!("conversations.history channel=C0GENERAL1 limit=2 oldest={since}"),
+            serde_json::json!({ "ok": true, "has_more": true, "messages": [message(3), message(2)] }),
+        )
+        // 切られた古いほうを、さかのぼって読む。
+        .respond(
+            &format!(
+                "conversations.history channel=C0GENERAL1 limit=200 oldest={since} latest={}",
+                ts[2]
+            ),
+            serde_json::json!({ "ok": true, "messages": [message(1), message(0)] }),
+        )
+        // 2回目は、1回目に返した最後の発言より後だけ。
+        .respond(
+            &format!("conversations.history channel=C0GENERAL1 limit=2 oldest={}", ts[1]),
+            serde_json::json!({ "ok": true, "messages": [message(3), message(2)] }),
+        );
+    let (h, _fake, dir) = slack_harness(fake);
+    let app = mcp_router(h.service.clone());
+    let texts = |read: &serde_json::Value| -> Vec<String> {
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let args = serde_json::json!({ "new": true, "limit": 2 });
+    let (is_error, text) = tool(&app, "global", "read_slack", args.clone()).await;
+    assert!(!is_error, "{text}");
+    let first: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(texts(&first), ["発言0", "発言1"], "古いほうから返す");
+    assert_eq!(first["has_more"], true);
+    let saved = std::fs::read_to_string(dir.path().join("slack-seen.json")).unwrap();
+    assert!(saved.contains(&ts[1]) && !saved.contains(&ts[3]), "{saved}");
+
+    let (is_error, text) = tool(&app, "global", "read_slack", args).await;
+    assert!(!is_error, "{text}");
+    let second: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        texts(&second),
+        ["発言2", "発言3"],
+        "返していない発言は既読にしない"
+    );
+    assert_eq!(second["has_more"], false);
+    let saved = std::fs::read_to_string(dir.path().join("slack-seen.json")).unwrap();
+    assert!(saved.contains(&ts[3]), "{saved}");
+}

@@ -75,7 +75,13 @@ impl VaultSearch {
             .get(&project.0)
             .is_none_or(|at| at.elapsed() >= SYNC_INTERVAL);
         if due {
-            sync(&self.index, project, dir, &self.exclude_names)?;
+            sync(
+                &self.index,
+                project,
+                dir,
+                &self.exclude_names,
+                VAULT_LIST_MAX,
+            )?;
             synced.insert(project.0.clone(), Instant::now());
         }
         f(&self.index)
@@ -186,20 +192,24 @@ impl VaultSearch {
     }
 }
 
-/// 企画のフォルダを歩き、索引を合わせる。
+/// 企画のフォルダを歩き、索引を合わせる。歩くのは `limit` 件までで、それを超えたら、歩けなかった
+/// ところにある索引の行は、ファイルがまだあるかを1つずつ確かめ、消えたものだけを消す（上限を超えた分を
+/// 消してしまわない）。
 fn sync(
     index: &VaultIndex,
     project: &ProjectId,
     dir: &Path,
     exclude_names: &[String],
+    limit: usize,
 ) -> Result<(), ApiError> {
     let mut files = Vec::new();
-    walk(dir, "", VAULT_LIST_MAX, exclude_names, &mut files);
+    let truncated = walk(dir, "", limit, exclude_names, &mut files);
     let known = index.known(&project.0)?;
     let seen: BTreeSet<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
     let removed: Vec<String> = known
         .keys()
         .filter(|path| !seen.contains(path.as_str()))
+        .filter(|path| !truncated || !still_there(dir, path, exclude_names))
         .cloned()
         .collect();
     let changed: Vec<&(String, fs::Metadata)> = files
@@ -224,6 +234,30 @@ fn sync(
         index.apply(&project.0, removed, &entries)?;
     }
     Ok(())
+}
+
+/// 索引にあるファイルが、歩いたときに出すファイルとしてまだあるか（隠しファイル、除く名前のフォルダ、
+/// symlink は出さないので、ないことにする）。
+fn still_there(dir: &Path, path: &str, exclude_names: &[String]) -> bool {
+    let mut at = dir.to_path_buf();
+    for part in path.split('/') {
+        if part.is_empty()
+            || part.starts_with('.')
+            || exclude_names
+                .iter()
+                .any(|excluded| excluded == &part.to_ascii_lowercase())
+        {
+            return false;
+        }
+        at.push(part);
+        // symlink はたどらない。途中のフォルダが symlink でも、ないことにする。
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    fs::symlink_metadata(&at).is_ok_and(|meta| meta.is_file())
 }
 
 /// 企画のフォルダの中のファイルを、symlink をたどらずに開いて読む。歩いたあとに途中を差し替えられても、
@@ -449,6 +483,36 @@ mod tests {
             dump(&VaultSearch::new(file, Vec::new()), &project, &dir),
             first
         );
+    }
+
+    #[test]
+    fn files_past_the_walk_limit_stay_in_the_index() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("docs").join("p");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.md", "b.md", "c.md"] {
+            fs::write(dir.join(name), "計画").unwrap();
+        }
+        let project = ProjectId("p".into());
+        let index = VaultIndex::new(home.path().join("vault-index.sqlite3"));
+        let known = |index: &VaultIndex| -> Vec<String> {
+            let mut paths: Vec<String> = index.known(&project.0).unwrap().into_keys().collect();
+            paths.sort();
+            paths
+        };
+        sync(&index, &project, &dir, &[], 3).unwrap();
+        assert_eq!(known(&index), ["a.md", "b.md", "c.md"]);
+
+        // 上限を超えて、歩けなかった c.md は消さない。
+        fs::write(dir.join("0.md"), "計画").unwrap();
+        sync(&index, &project, &dir, &[], 3).unwrap();
+        assert_eq!(known(&index), ["0.md", "a.md", "b.md", "c.md"]);
+
+        // 本当に消えたものは、歩けなくても消す。
+        fs::remove_file(dir.join("c.md")).unwrap();
+        fs::write(dir.join("00.md"), "計画").unwrap();
+        sync(&index, &project, &dir, &[], 3).unwrap();
+        assert_eq!(known(&index), ["0.md", "00.md", "a.md", "b.md"]);
     }
 
     #[test]

@@ -145,14 +145,15 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
             continue;
         }
         let reason = entry.message.as_deref().unwrap_or("（理由の記録なし）");
+        let base = &entry.base;
         notices.push(PrNotice {
             key: format!("queue-failed:{}:{}", entry.id.0, entry.head_sha),
             project: entry.project.clone(),
             target: NoticeTarget::Pr(entry.pr.clone()),
             text: format!(
                 "{PR_NOTICE}PR #{} は、マージキューで止まりました。理由は下の <reason> です。\
-                 CI の失敗なら `gh pr checks` と `gh run view --log-failed` で確かめて直し、develop との衝突なら\
-                 最新の origin/develop を取り込んで直してから push してください。\n\n{}",
+                 CI の失敗なら `gh pr checks` と `gh run view --log-failed` で確かめて直し、{base} との衝突なら\
+                 最新の origin/{base} を取り込んで直してから push してください。\n\n{}",
                 entry.pr.number().0,
                 data_block(&[
                     ("title", &clip(&entry.title, TITLE_CHARS)),
@@ -242,8 +243,8 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
                 project: project.clone(),
                 target: NoticeTarget::Track(track.id.clone()),
                 text: format!(
-                    "{PR_NOTICE}前の Track の PR #{} が develop に merge されました。待っていた作業なら、\
-                     最新の origin/develop を取り込んで続けてください。\n\n{}",
+                    "{PR_NOTICE}前の Track の PR #{} が merge されました。待っていた作業なら、\
+                     merge 先のブランチの最新（origin の）を取り込んで続けてください。\n\n{}",
                     item.number().0,
                     data_block(&[("track", &clip(&done.title, TITLE_CHARS))])
                 ),
@@ -372,6 +373,11 @@ impl NoticeMemory {
             .filter(|n| self.seen.insert(n.key.clone()) && !seeding)
             .collect()
     }
+
+    /// 送れなかった知らせを忘れる。次の回に、まだ節目が残っていればもう一度送る。
+    pub(crate) fn forget(&mut self, key: &str) {
+        self.seen.remove(key);
+    }
 }
 
 impl Service {
@@ -409,10 +415,16 @@ impl Service {
                 };
                 match self.send_message(&session.id, request) {
                     Ok(_) => continue,
-                    Err(error) => eprintln!(
-                        "deck-service: PR の知らせを {} に送れない: {}",
-                        session.id, error.message
-                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "deck-service: PR の知らせを {} に送れない: {}",
+                            session.id, error.message
+                        );
+                        // dot にも回さない知らせは、どこにも届かない。知らせ済みにせず、次の回に送り直す。
+                        if !notice.tell_dot {
+                            lock(&self.pr_notices).forget(&notice.key);
+                        }
+                    }
                 }
             }
             if notice.tell_dot {
@@ -456,6 +468,17 @@ mod tests {
                 .take_new(vec![notice("old"), notice("new")])
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_forgotten_notice_is_sent_again_while_it_remains() {
+        let mut memory = NoticeMemory::default();
+        assert!(memory.take_new(Vec::new()).is_empty());
+        assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
+        // 送れなかったので忘れる。節目が残っていれば、次の回にもう一度出す。
+        memory.forget("a");
+        assert_eq!(memory.take_new(vec![notice("a")]), vec![notice("a")]);
+        assert!(memory.take_new(vec![notice("a")]).is_empty());
     }
 
     #[test]

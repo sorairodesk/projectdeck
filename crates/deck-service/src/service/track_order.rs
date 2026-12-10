@@ -285,7 +285,7 @@ fn start_prompt(track: &Track, state: &StoredState, issue: &GitHubItem) -> Strin
     };
     format!(
         "{lead}、Track「{}」の作業を始めます。\
-         作業フォルダが前からあるときは、最新の origin/develop を取り込んでから始めてください。\n\n{body}\n\n{}",
+         作業フォルダが前からあるときは、merge 先のブランチの最新（origin の）を取り込んでから始めてください。\n\n{body}\n\n{}",
         track.title,
         super::merge_queue::WORK_GUIDE
     )

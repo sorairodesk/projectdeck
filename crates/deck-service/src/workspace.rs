@@ -1,9 +1,12 @@
 //! セッションの作業フォルダ。
 //!
-//! - 作業用：`<worktree_root>/<リポジトリ名>/issue-<番号>` に `git worktree add` で作る。同じ Issue の
-//!   フォルダがあれば、そのまま使う。ブランチは `feature/<タイトルの英単語>`（番号は入れない）。
-//!   Issue に開いた PR があれば、新しいブランチは作らず、その PR のブランチで作る（別の機械や、
-//!   Orca などほかの道具で始めた作業の続き）。
+//! - 作業用：`<worktree_root>/<owner>/<リポジトリ名>/issue-<番号>` に `git worktree add` で作る
+//!   （owner は小文字。owner が違う同じ名前のリポジトリでぶつからないように）。同じ Issue のフォルダが
+//!   あれば、そのまま使う。前の版の置き場所 `<worktree_root>/<リポジトリ名>/issue-<番号>` に、この clone
+//!   の worktree があれば、それも使い、片付けの対象にする。ブランチは `feature/<タイトルの英単語>`
+//!   （番号は入れない）。起点は、設定の merge 先（`bases`）、origin の既定のブランチ（`origin/HEAD`）、
+//!   手元の HEAD の順に、あるもの。Issue に開いた PR があれば、新しいブランチは作らず、その PR の
+//!   ブランチで作る（別の機械や、Orca などほかの道具で始めた作業の続き）。
 //! - 普通の会話用：`<chat_root>/<紐づけ先>` の空のフォルダ。リポジトリを書き換えない。
 //!
 //! PR がマージされたか閉じられた作業の worktree は、設定で頼まれていれば
@@ -188,6 +191,9 @@ pub struct Workspaces {
     pub shell: Shell,
     /// GitHub の owner ごとの `gh` のアカウント。`origin` と話す `git` に渡す（サービスの PC だけ）。
     pub gh_accounts: GhAccounts,
+    /// `owner/name`（大文字と小文字は区別しない）ごとの、新しいブランチの起点にするブランチ（マージキューの
+    /// `base`）。書いていないリポジトリは origin の既定のブランチから始める。
+    pub bases: BTreeMap<String, String>,
 }
 
 impl Workspaces {
@@ -246,10 +252,10 @@ impl Workspaces {
                 work.repo.name
             ));
         }
-        let path = self
-            .worktree_root
-            .join(&work.repo.name)
-            .join(format!("issue-{}", work.issue.0));
+        if safe_name(&work.repo.owner) != work.repo.owner {
+            return Err(format!("owner {} はフォルダ名にできない", work.repo.owner));
+        }
+        let path = self.work_path(work);
         let shell = &self.shell;
         if shell.exists(&path)? {
             let ours = common_dir(shell, repo)?;
@@ -258,6 +264,14 @@ impl Workspaces {
             } else {
                 Err(format!("{} は {name} の worktree ではない", path.display()))
             };
+        }
+        // 前の版の置き場所（owner なし）に、この clone の worktree があれば、それを使い続ける。
+        // ほかの owner の同じ名前のリポジトリのものなら、触らずに新しい置き場所に作る。
+        let legacy = self.legacy_work_path(work);
+        if shell.exists(&legacy)?
+            && common_dir(shell, &legacy).ok() == Some(common_dir(shell, repo)?)
+        {
+            return Ok(legacy);
         }
         let gh_dir = self.gh_accounts.config_dir(&work.repo.owner);
         let env: Vec<(&str, &OsStr)> = gh_dir
@@ -306,8 +320,14 @@ impl Workspaces {
                 ),
             }
         }
-        let base = ["origin/develop", "origin/HEAD", "HEAD"]
+        let configured = self
+            .bases
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+            .map(|(_, base)| format!("origin/{base}"));
+        let base = configured
             .into_iter()
+            .chain(["origin/HEAD".to_string(), "HEAD".to_string()])
             .find(|base| exists(shell, repo, base))
             .ok_or_else(|| format!("{name} に起点のコミットがない"))?;
         let slug = slug(hint.title.unwrap_or_default());
@@ -332,10 +352,27 @@ impl Workspaces {
                 &branch,
                 "--end-of-options",
                 path_text,
-                base,
+                &base,
             ],
         )?;
         Ok(path)
+    }
+}
+
+impl Workspaces {
+    /// 作業用の worktree の置き場所。`<worktree_root>/<owner（小文字）>/<リポジトリ名>/issue-<番号>`。
+    fn work_path(&self, work: &WorkRef) -> PathBuf {
+        self.worktree_root
+            .join(work.repo.owner.to_ascii_lowercase())
+            .join(&work.repo.name)
+            .join(format!("issue-{}", work.issue.0))
+    }
+
+    /// 前の版の置き場所（owner なし）。読むのと片付けるのにだけ使い、新しくは作らない。
+    fn legacy_work_path(&self, work: &WorkRef) -> PathBuf {
+        self.worktree_root
+            .join(&work.repo.name)
+            .join(format!("issue-{}", work.issue.0))
     }
 }
 
@@ -419,50 +456,51 @@ impl Workspaces {
         // 前の回で消し終わらなかった（サービスが止まったなど）退避の残りを先に消す。
         self.empty_trash();
         let mut sweep = Sweep::default();
-        for summary in works {
+        'works: for summary in works {
             let Some(pr) = &summary.pr else { continue };
             if !matches!(pr.state, PrState::Merged | PrState::Closed) {
                 continue;
             }
             let work = &summary.work;
-            let path = self
-                .worktree_root
-                .join(&work.repo.name)
-                .join(format!("issue-{}", work.issue.0));
-            if !self.shell.exists(&path).unwrap_or(false) {
-                continue;
-            }
-            let result = {
-                // 鍵を取ってから、セッションとプロセスを確かめる。片付けるあいだは、同じ worktree で
-                // 新しいセッションを始められない。鍵の中では target/ を退避の場所へ移すだけにして、
-                // 重い削除は鍵を外してから行う（起動を長く待たせないため）。
-                let mut handed_out = handed_out();
-                handed_out.retain(|_, at| at.elapsed() < HANDED_OUT_GRACE.max(grace));
-                if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace) {
+            // 前の版の置き場所の worktree も片付ける（ほかの clone のものなら `tidy` が触らない）。
+            for path in [self.work_path(work), self.legacy_work_path(work)] {
+                if !self.shell.exists(&path).unwrap_or(false) {
                     continue;
                 }
-                let sessions = match sessions() {
-                    Ok(sessions) => sessions,
-                    Err(error) => {
-                        eprintln!("deck-service: worktree の片付けでセッションを読めない: {error}");
-                        break;
+                let result = {
+                    // 鍵を取ってから、セッションとプロセスを確かめる。片付けるあいだは、同じ worktree で
+                    // 新しいセッションを始められない。鍵の中では target/ を退避の場所へ移すだけにして、
+                    // 重い削除は鍵を外してから行う（起動を長く待たせないため）。
+                    let mut handed_out = handed_out();
+                    handed_out.retain(|_, at| at.elapsed() < HANDED_OUT_GRACE.max(grace));
+                    if handed_out.get(&path).is_some_and(|at| at.elapsed() < grace) {
+                        continue;
                     }
+                    let sessions = match sessions() {
+                        Ok(sessions) => sessions,
+                        Err(error) => {
+                            eprintln!(
+                                "deck-service: worktree の片付けでセッションを読めない: {error}"
+                            );
+                            break 'works;
+                        }
+                    };
+                    let used = usage(&sessions, &path);
+                    if used == Use::Active || self.shell.in_use(&path) {
+                        continue;
+                    }
+                    self.tidy(work, &path, pr.head_sha.as_deref(), used == Use::Free)
                 };
-                let used = usage(&sessions, &path);
-                if used == Use::Active || self.shell.in_use(&path) {
-                    continue;
+                match result {
+                    Ok(Tidied::Removed) => sweep.removed.push(path),
+                    Ok(Tidied::Cleared) => sweep.cleared.push(path),
+                    Ok(Tidied::Nothing) => {}
+                    Err(error) => {
+                        eprintln!("deck-service: {} を片付けられない: {error}", path.display())
+                    }
                 }
-                self.tidy(work, &path, pr.head_sha.as_deref(), used == Use::Free)
-            };
-            match result {
-                Ok(Tidied::Removed) => sweep.removed.push(path),
-                Ok(Tidied::Cleared) => sweep.cleared.push(path),
-                Ok(Tidied::Nothing) => {}
-                Err(error) => {
-                    eprintln!("deck-service: {} を片付けられない: {error}", path.display())
-                }
+                self.empty_trash();
             }
-            self.empty_trash();
         }
         sweep
     }
@@ -825,6 +863,7 @@ mod tests {
             chat_root: dir.join("chat"),
             shell: Shell::Local,
             gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::new(),
         }
     }
 
@@ -839,7 +878,7 @@ mod tests {
         let path = workspaces
             .resolve(SessionRole::Work, &work(65), title)
             .unwrap();
-        assert_eq!(path, dir.path().join("worktrees/r/issue-65"));
+        assert_eq!(path, dir.path().join("worktrees/o/r/issue-65"));
         assert_eq!(
             git(&path, &["branch", "--show-current"]).unwrap(),
             "feature/wire-up-the-service"
@@ -1172,6 +1211,7 @@ mod tests {
             chat_root: dir.path().join("chat"),
             shell: Shell::Local,
             gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::new(),
         };
         let hint = WorkHint {
             title: Some("Fix the thing"),
@@ -1228,6 +1268,7 @@ mod tests {
             chat_root: dir.path().join("chat"),
             shell: Shell::Local,
             gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::new(),
         };
         let hint = WorkHint {
             title: Some("Fix the thing"),
@@ -1255,10 +1296,119 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_of_same_named_repos_from_two_owners_do_not_collide() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut workspaces = fixture(dir.path());
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        git(&other, &["init", "--quiet", "-b", "main"]).unwrap();
+        commit(&other, "init");
+        workspaces.repos.insert("x/r".into(), other.clone());
+        let ours = workspaces
+            .resolve(SessionRole::Work, &work(3), WorkHint::default())
+            .unwrap();
+        let BindingTarget::Work(mut theirs) = work(3) else {
+            unreachable!()
+        };
+        theirs.repo.owner = "X".into();
+        let theirs = workspaces
+            .resolve(
+                SessionRole::Work,
+                &BindingTarget::Work(theirs),
+                WorkHint::default(),
+            )
+            .unwrap();
+        assert_eq!(ours, dir.path().join("worktrees/o/r/issue-3"));
+        assert_eq!(theirs, dir.path().join("worktrees/x/r/issue-3"));
+        assert_eq!(
+            common_dir(&Shell::Local, &theirs).unwrap(),
+            other.join(".git")
+        );
+    }
+
+    #[test]
+    fn a_worktree_in_the_old_place_is_reused_and_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = fixture(dir.path());
+        let repo = &workspaces.repos["O/R"];
+        // 前の版が owner なしの場所に作った worktree。
+        let legacy = dir.path().join("worktrees/r/issue-4");
+        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "feature/old",
+                legacy.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(4), WorkHint::default())
+            .unwrap();
+        assert_eq!(path, legacy);
+        let head = git(&legacy, &["rev-parse", "HEAD"]).unwrap();
+        let sweep = workspaces.clean(&[merged(4, &head)], now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![legacy.clone()]);
+        assert!(!legacy.exists());
+    }
+
+    #[test]
+    fn new_branches_start_from_the_configured_base_or_the_default_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "-b", "main"]).unwrap();
+        commit(&origin, "main");
+        let main = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["checkout", "--quiet", "-b", "develop"]).unwrap();
+        commit(&origin, "develop");
+        let develop = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["checkout", "--quiet", "-b", "next"]).unwrap();
+        commit(&origin, "next");
+        let next = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["checkout", "--quiet", "main"]).unwrap();
+        let repo = dir.path().join("repo");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                origin.to_str().unwrap(),
+                repo.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut workspaces = Workspaces {
+            worktree_root: dir.path().join("worktrees"),
+            repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
+            chat_root: dir.path().join("chat"),
+            shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::new(),
+        };
+        // 設定がなければ、origin に develop があっても既定のブランチ（main）から始める。
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(1), WorkHint::default())
+            .unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), main);
+        assert_ne!(main, develop);
+        // 設定の merge 先があれば、そこから始める。
+        workspaces.bases.insert("O/R".into(), "next".into());
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(2), WorkHint::default())
+            .unwrap();
+        assert_eq!(git(&path, &["rev-parse", "HEAD"]).unwrap(), next);
+    }
+
+    #[test]
     fn foreign_folder_and_unknown_repo_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let mut workspaces = fixture(dir.path());
-        fs::create_dir_all(dir.path().join("worktrees/r/issue-1")).unwrap();
+        fs::create_dir_all(dir.path().join("worktrees/o/r/issue-1")).unwrap();
         assert!(
             workspaces
                 .resolve(SessionRole::Work, &work(1), WorkHint::default())
@@ -1309,7 +1459,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(path, dir.path().join("worktrees/r/issue-7"));
+        assert_eq!(path, dir.path().join("worktrees/o/r/issue-7"));
         assert_eq!(
             git(&path, &["branch", "--show-current"]).unwrap(),
             "feature/mac"
