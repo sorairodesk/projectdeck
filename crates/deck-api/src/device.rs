@@ -214,7 +214,7 @@ impl WorkHostPick {
 
 /// 企画の統括 bot（dot）を動かす端末（[`DeviceList::bot_host_for`]）。
 ///
-/// bot は記憶と引き継ぎをサービスの PC のフォルダに置き、Deck の MCP をサービスの PC で読む。なので
+/// bot は記憶と引き継ぎをサービスの PC のフォルダに置き、Deck の窓口をサービスの PC で読む。なので
 /// 「AI を動かす PC」に端末を選び、その端末からサービスの PC のフォルダが同じパスで見える（設定の
 /// `mounts` にサービスの PC がある）ときだけ、その端末で動かす。「自動」では今までどおりサービスの PC。
 #[derive(Debug, Clone, PartialEq, Eq)]

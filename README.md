@@ -36,7 +36,7 @@ Cargo workspace で、crate ごとに役割を分けています。
 
 ## 確認済みの範囲
 
-- `deck-api`（API の型、I/O なし）を移植済みです。型の単体テストが CI で通ることまで確認しています
+- `deck-api`（API の型、I/O なし）を移植済みです。型の単体テスト（27件）がローカルで通ることまで確認しています。CI でも同じテストを回します
 - ほかの crate は骨格（最小の `lib.rs` とテスト1件）のみで、サービスや画面としてはまだ動きません
 - 移植はモジュール単位で進め、移植した範囲をここに追記していきます
 
@@ -44,10 +44,10 @@ Cargo workspace で、crate ごとに役割を分けています。
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、Clippy、テストが走り、すべて通らないと develop / main へは入れません
+- CI（GitHub Actions）ではフォーマットチェック、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api の WASM ビルド確認が走ります。フォーマットとテストが通らないと develop / main へは入れません
 
 ```bash
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```
