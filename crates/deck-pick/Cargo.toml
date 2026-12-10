@@ -1,9 +1,73 @@
 [package]
 name = "deck-pick"
+description = "画面の要素を選んで修正の指示を出す部品（shadow DOM に描く）。依存は deck-api と web-sys の系列だけ"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+# 選んだ内容の持ち方と値の組み立ては、ブラウザなしで native の試験にかける。
+# DOM と通信は WASM のときだけ組み込む。画面の持ち主の状態（deck-web）には頼らない。
+[dependencies]
+deck-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+# 別のオリジンの画面に付ける入口（`page::start_pick`）。単体の bundle を作るときだけ付ける。
+# deck-web は付けない（同じ cargo の呼び出しで付けると、deck-web の WASM にも入る）。
+page = []
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortSignal",
+    "AddEventListenerOptions",
+    "Blob",
+    "CanvasRenderingContext2d",
+    "ClipboardEvent",
+    "CssStyleDeclaration",
+    "DataTransfer",
+    "Document",
+    "DomRect",
+    "DomTokenList",
+    "DragEvent",
+    "Element",
+    "Event",
+    "EventTarget",
+    "File",
+    "FileList",
+    "FilePropertyBag",
+    "Headers",
+    "HtmlCanvasElement",
+    "HtmlCollection",
+    "HtmlElement",
+    "HtmlInputElement",
+    "HtmlMediaElement",
+    "HtmlTextAreaElement",
+    "HtmlVideoElement",
+    "KeyboardEvent",
+    "Location",
+    "MessageEvent",
+    "MediaStream",
+    "MediaStreamTrack",
+    "MediaTrackSettings",
+    "MouseEvent",
+    "Navigator",
+    "Node",
+    "NodeList",
+    "Request",
+    "RequestInit",
+    "Response",
+    "ShadowRoot",
+    "ShadowRootInit",
+    "ShadowRootMode",
+    "Url",
+    "Window",
+] }
+
 
 [lints]
 workspace = true
