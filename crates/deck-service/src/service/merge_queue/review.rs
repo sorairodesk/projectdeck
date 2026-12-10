@@ -21,7 +21,9 @@
 
 use std::collections::HashMap;
 
-use deck_agent::{MAX_REVIEW_DIFF_CHARS, PrReviewRequest, PrReviewer, PrVerdict};
+use deck_agent::{
+    MAX_REVIEW_DIFF_CHARS, PrReviewRequest, PrReviewer, PrVerdict, escaped_review_len,
+};
 use deck_api::{PrReview, PrReviewId, PrReviewState};
 use deck_sources::{MergeQueueGitHub, QueuePr};
 
@@ -102,6 +104,17 @@ fn run_review(
     pr: &QueuePr,
     passed: Option<u64>,
 ) -> Result<Outcome, String> {
+    if pr.from_fork {
+        // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
+        // 進められないよう、GitHub も AI も読まずに止める（読み直した head でも下でもう一度確かめる）。
+        return Ok(Outcome {
+            verdict: PrVerdict {
+                pass: false,
+                reason: FORK_REASON.into(),
+            },
+            print: None,
+        });
+    }
     let material = github
         .review_material(repo, pr.number)
         .map_err(|error| error.to_string())?;
@@ -111,9 +124,7 @@ fn run_review(
             print,
         })
     };
-    if pr.from_fork || material.from_fork {
-        // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
-        // 進められないよう、AI に読ませずに止める。
+    if material.from_fork {
         return done(false, FORK_REASON.into(), None);
     }
     let too_large =
@@ -126,8 +137,8 @@ fn run_review(
                 None,
             );
         }
-        Some(diff) if diff.chars().count() > MAX_REVIEW_DIFF_CHARS => {
-            let size = diff.chars().count();
+        Some(diff) if escaped_review_len(&diff) > MAX_REVIEW_DIFF_CHARS => {
+            let size = escaped_review_len(&diff);
             return done(
                 false,
                 too_large(format!("差分が大きすぎる（{size} 文字）")),

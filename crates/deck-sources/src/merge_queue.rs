@@ -456,6 +456,28 @@ mod tests {
     }
 
     #[test]
+    fn tells_a_pr_from_a_fork_when_read_one_by_one() {
+        let pr = |head: &str| {
+            format!(
+                r#"{{"number":7,"title":"t","html_url":"u","state":"open","draft":false,
+                    "base":{{"ref":"develop"}},"head":{{"sha":"abc"{head}}}}}"#
+            )
+        };
+        let cases = [
+            (r#","repo":{"full_name":"Example/Project-Deck"}"#, false),
+            (r#","repo":{"full_name":"someone/project-deck"}"#, true),
+            (r#","repo":null"#, true),
+            ("", true),
+        ];
+        for (head, fork) in cases {
+            let (github, _) = queue(vec![ok(&pr(head)), ok(&pr(head)), ok("+x\n")]);
+            assert_eq!(github.pr(&repo(), 7).unwrap().from_fork, fork, "{head}");
+            let material = github.review_material(&repo(), 7).unwrap();
+            assert_eq!(material.from_fork, fork, "{head}");
+        }
+    }
+
+    #[test]
     fn reads_the_body_and_diff_and_tells_a_too_large_diff() {
         let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":true,
             "body":"本文","base":{"ref":"develop"},"head":{"sha":"abc"}}"#;

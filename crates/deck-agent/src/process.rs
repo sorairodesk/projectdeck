@@ -534,7 +534,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             edit(&mut spec);
             assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
         }
-        for path in ["/k h", "/k/%h", "~/.ssh/kh", "relative", "/k\"#x", "/a~b"] {
+        for path in ["/k h", "/k/%h", "~/.ssh/kh", "relative", "/k\"#x"] {
             let keys = SshKeys {
                 identity_file: None,
                 known_hosts: Some(path.into()),
@@ -542,6 +542,12 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             assert!(keys.check().is_err(), "{path}");
             assert!(ssh_args_with(&keys, "mac", "true").is_err(), "{path}");
         }
+        // 途中の `~` は ssh が展開しないので通す（設定の検証と同じ）。
+        let keys = SshKeys {
+            identity_file: Some("/home/u/a~b/key".into()),
+            known_hosts: Some("/data/ssh/known_hosts~".into()),
+        };
+        assert!(keys.check().is_ok());
     }
 
     #[test]

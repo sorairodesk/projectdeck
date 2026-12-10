@@ -105,8 +105,9 @@ pub struct SshKeys {
 
 impl SshKeys {
     /// 鍵と known_hosts のパスを `ssh` に渡してよいか確かめる。`-o` の値は ssh が設定の1行として読み、
-    /// 空白で区切り、`%h` などのトークンと先頭の `~` を展開するので、絶対パスで、空白・制御文字・引用符・
-    /// `#` `%` `\` `~` を含まないものだけを通す。設定の検証と同じ決まりを、引数を作る側でも守る。
+    /// 空白で区切り、`%h` などのトークンと先頭の `~` を展開するので、絶対パス（先頭が `~` にならない）で、
+    /// 空白・制御文字・引用符・`#` `%` `\` を含まないものだけを通す。設定の検証と同じ決まりを、引数を作る
+    /// 側でも守る。
     pub fn check(&self) -> Result<(), String> {
         for (key, path) in [
             ("identity_file", &self.identity_file),
@@ -119,10 +120,10 @@ impl SshKeys {
             let bad = !path.is_absolute()
                 || text
                     .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || "\"'#%\\~".contains(c));
+                    .any(|c| c.is_whitespace() || c.is_control() || "\"'#%\\".contains(c));
             if bad {
                 return Err(format!(
-                    "{key} は空白・引用符・# % \\ ~ を含まない絶対パスで書く: {text:?}"
+                    "{key} は空白・引用符・# % \\ を含まない絶対パスで書く: {text:?}"
                 ));
             }
         }
