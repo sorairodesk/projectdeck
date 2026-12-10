@@ -249,15 +249,15 @@ mod tests {
         assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT);
         assert_eq!(redirect.headers()[header::LOCATION], "/web/");
         // 先頭の `/` が重なっても、別のホストを指す `//web/` にはしない。
-        for path in ["//web", "///web", "/\\web"] {
-            if let Some(redirect) = files.response(path, false, &headers) {
-                assert_eq!(redirect.headers()[header::LOCATION], "/web/", "{path}");
-            }
+        for path in ["//web", "///web"] {
+            let redirect = files.response(path, false, &headers).expect(path);
+            assert_eq!(redirect.status(), StatusCode::PERMANENT_REDIRECT, "{path}");
+            assert_eq!(redirect.headers()[header::LOCATION], "/web/", "{path}");
         }
-        assert_eq!(
-            files.response("//web", false, &headers).unwrap().headers()[header::LOCATION],
-            "/web/"
-        );
+        // `\web` という名前のフォルダはないので、転送もせず見つからない。
+        assert!(files.response("/\\web", false, &headers).is_none());
+        // 転送先は `\` が前にあっても、`/` 1つで始まる。
+        assert_eq!(slash_redirect("/\\web"), "/web/");
 
         // 既存の `/` は変わらない。
         assert_eq!(

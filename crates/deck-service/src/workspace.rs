@@ -273,8 +273,8 @@ impl Workspaces {
         let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
         if let Some(number) = hint.pr {
             match pr_branch(shell, repo, number, &env) {
+                // `pr_branch` は `check_branch` に通る名前だけを返す。
                 Some(branch) => {
-                    check_branch(&branch)?;
                     // 手元に同じ名前のブランチがあれば、まだ push していないコミットごと使う。
                     // ブランチ名は GitHub から来るので、`--end-of-options` のあとに置き、`-` で始まる
                     // 名前を git のオプションとして読ませない。

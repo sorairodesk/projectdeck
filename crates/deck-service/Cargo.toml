@@ -32,8 +32,10 @@ tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 # Vault の書類を、symlink をたどらずにパスの要素ごとに開く（openat と O_NOFOLLOW）。unsafe なしで書ける。
-# tempfile が同じ版と機能で使っているので、新しく取ってくるものはない。
-rustix = { version = "1", features = ["fs"] }
+# 掲示板の review.command を打ち切るとき、包みのスクリプトが起こした孫までプロセスグループごと止める
+# （unsafe_code を禁じているので libc::kill は使えない）。
+# tempfile が同じ版で使っているので、新しく取ってくるものはない。
+rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 http-body-util = "0.1"

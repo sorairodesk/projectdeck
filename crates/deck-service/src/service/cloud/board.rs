@@ -272,7 +272,34 @@ impl CommandLauncher {
     }
 }
 
-/// 子プロセスの終わりを `timeout` まで待つ。過ぎたら止めて片付け、`None` を返す。
+/// 子プロセスを自分のプロセスグループで起こすようにする。review.command はふつう `claude -p` を
+/// 起こす包みのスクリプトなので、打ち切るときに孫までまとめて止められるようにする。
+fn own_process_group(command: &mut Command) -> &mut Command {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+}
+
+/// 子プロセスを止める。unix では子が頭のプロセスグループ（[`own_process_group`] で起こしたもの）
+/// ごと止め、包みのスクリプトが起こした孫も残さない。
+fn kill_tree(child: &mut std::process::Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        match kill_process_group(Pid::from_child(child), Signal::KILL) {
+            Ok(()) => return Ok(()),
+            // グループがもう無い（子も孫も終わった）なら、子だけを片付ければよい。
+            Err(rustix::io::Errno::SRCH) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    child.kill()
+}
+
+/// 子プロセスの終わりを `timeout` まで待つ。過ぎたらプロセスグループごと止めて片付け、`None` を返す。
 fn wait_or_kill(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -283,7 +310,7 @@ fn wait_or_kill(
             return Ok(Some(status));
         }
         if Instant::now() >= deadline {
-            child.kill()?;
+            kill_tree(child)?;
             child.wait()?;
             return Ok(None);
         }
@@ -294,7 +321,7 @@ fn wait_or_kill(
 impl BoardLauncher for CommandLauncher {
     fn launch(&self, prompt: &str) -> Result<(), String> {
         let (program, args) = self.command.split_first().ok_or("見直しの命令が空")?;
-        let mut child = Command::new(program)
+        let mut child = own_process_group(&mut Command::new(program))
             .args(args)
             .arg(prompt)
             .stdin(Stdio::null())
@@ -1082,6 +1109,53 @@ mod tests {
         let mut quick = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
         let status = wait_or_kill(&mut quick, Duration::from_secs(10)).unwrap();
         assert_eq!(status.and_then(|s| s.code()), Some(3));
+    }
+
+    /// 包みのスクリプトが起こした孫（`claude -p` の代わりの sleep）も、打ち切りで残らない。
+    #[cfg(unix)]
+    #[test]
+    fn a_timed_out_review_command_takes_its_grandchildren_down() {
+        use rustix::process::{Pid, test_kill_process};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let mut child = own_process_group(Command::new("sh").args(["-c", &script]))
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        // 孫が起きて pid を書くまで待つ。
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild = loop {
+            if let Some(pid) = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                break Pid::from_raw(pid).unwrap();
+            }
+            assert!(Instant::now() < deadline, "孫の pid が書かれない");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(test_kill_process(grandchild).is_ok());
+
+        let status = wait_or_kill(&mut child, Duration::from_millis(300)).unwrap();
+        assert_eq!(status, None);
+        // 止まった孫は init に引き取られて片付くまで zombie で残ることがある（コンテナの init が
+        // 片付けないこともある）ので、zombie は止まったものとして数える。
+        let alive = |pid: Pid| {
+            test_kill_process(pid).is_ok()
+                && !std::fs::read_to_string(format!("/proc/{}/stat", pid.as_raw_pid())).is_ok_and(
+                    |stat| {
+                        stat.rsplit_once(')')
+                            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+                    },
+                )
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive(grandchild) {
+            assert!(Instant::now() < deadline, "孫の sleep が残っている");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

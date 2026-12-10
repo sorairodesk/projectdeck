@@ -255,6 +255,9 @@ pub(crate) fn storage_full(limit: u64) -> String {
 /// 報告のファイルの置き場所と、調べる道具。
 pub(crate) struct ReportFiles {
     dir: PathBuf,
+    /// このインスタンスの受け取り中のファイルの名前の頭（プロセス番号と起動の時刻）。前の実行が同じ
+    /// プロセス番号で残したファイルを、自分のものと取り違えないため。
+    prefix: String,
     /// 上限に一緒に数えるほかの置き場所（スレッドの投稿の `thread-posts/`）。
     counted: Vec<PathBuf>,
     /// 報告のファイルとスレッドの投稿のファイルの合計の上限（バイト）。
@@ -272,8 +275,13 @@ impl ReportFiles {
     /// 前の実行が受け取り途中で止まって残した一時ファイルのうち、1日より古いものを消す。
     /// 消すのは `incoming/` の直下のファイルだけで、報告のファイルには触らない。
     pub(crate) fn new(dir: PathBuf, limit: u64, runner: Arc<dyn CommandRunner>) -> Self {
+        let started = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         let files = Self {
             dir,
+            prefix: format!("{}-{started}-", std::process::id()),
             counted: Vec::new(),
             limit,
             usage: Arc::default(),
@@ -322,19 +330,22 @@ impl ReportFiles {
     }
 
     /// 置き場所にあるファイルの合計の大きさ。報告のファイル、上限に一緒に数える置き場所のファイル、
-    /// ほかのプロセスが残した受け取り中のファイルを数える。このプロセスの受け取り中のファイルは
-    /// 予約で数えるので、ここでは数えない。
+    /// ほかのプロセスや前の実行が残した受け取り中のファイルを数える。このインスタンスの受け取り中の
+    /// ファイル（名前が `prefix` で始まる）は予約で数えるので、ここでは数えない。
     fn stored_bytes(&self) -> io::Result<u64> {
-        let own = format!("{}-", std::process::id());
         let incoming = self.incoming();
         let mut total = dir_bytes(&self.dir, &|path| path == incoming)?;
         if let Ok(entries) = fs::read_dir(&incoming) {
             for entry in entries {
                 let entry = entry?;
-                let meta = entry.metadata()?;
-                if meta.is_file() && !entry.file_name().to_string_lossy().starts_with(&own) {
-                    total += meta.len();
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(&self.prefix)
+                {
+                    continue;
                 }
+                total += file_bytes(entry.metadata())?;
             }
         }
         for dir in &self.counted {
@@ -356,7 +367,7 @@ impl ReportFiles {
         let number = self.next.fetch_add(1, Ordering::Relaxed);
         TempFile(
             self.incoming()
-                .join(format!("{}-{number}.{extension}", std::process::id())),
+                .join(format!("{}{number}.{extension}", self.prefix)),
         )
     }
 
@@ -654,19 +665,37 @@ fn dir_bytes(dir: &Path, skip: &dyn Fn(&Path) -> bool) -> io::Result<u64> {
     };
     for entry in entries {
         let entry = entry?;
-        let meta = entry.metadata()?;
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            // 数えている間に消えたもの（記録できなかった投稿の片付けなど）は 0 とする。
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
         if meta.is_file() {
             total += meta.len();
         } else if meta.is_dir() && !skip(&entry.path()) {
-            for inner in fs::read_dir(entry.path())? {
-                let meta = inner?.metadata()?;
-                if meta.is_file() {
-                    total += meta.len();
-                }
+            let inner = match fs::read_dir(entry.path()) {
+                Ok(inner) => inner,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for inner in inner {
+                total += file_bytes(inner?.metadata())?;
             }
         }
     }
     Ok(total)
+}
+
+/// ファイルの大きさ。ファイルでなければ 0。数えている間に消えていたら（受け取りを終えて移した、
+/// 片付けたなど）0 とする。
+fn file_bytes(meta: io::Result<fs::Metadata>) -> io::Result<u64> {
+    match meta {
+        Ok(meta) if meta.is_file() => Ok(meta.len()),
+        Ok(_) => Ok(0),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(error),
+    }
 }
 
 fn utf8(path: &Path) -> Result<&str, MediaError> {
@@ -753,6 +782,33 @@ mod tests {
             reports.begin(Format::Png),
             Err(MediaError::Full(_))
         ));
+    }
+
+    #[test]
+    fn leftovers_of_a_previous_run_with_the_same_pid_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let incoming = dir.path().join("incoming");
+        fs::create_dir_all(&incoming).unwrap();
+        // 前の実行が同じプロセス番号で残した、受け取り途中のファイル。
+        fs::write(
+            incoming.join(format!("{}-0.mp4", std::process::id())),
+            [0; 60],
+        )
+        .unwrap();
+        let reports = files(dir.path(), 100);
+        let mut upload = reports.begin(Format::Png).unwrap();
+        upload.write(&[0; 40]).unwrap();
+        assert!(matches!(upload.write(&[0]), Err(MediaError::Full(_))));
+    }
+
+    #[test]
+    fn files_that_vanish_while_counting_are_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            file_bytes(fs::metadata(dir.path().join("gone"))).unwrap(),
+            0
+        );
+        assert_eq!(dir_bytes(&dir.path().join("gone"), &|_| false).unwrap(), 0);
     }
 
     #[test]
