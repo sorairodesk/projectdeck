@@ -1,0 +1,129 @@
+/*
+ * deck-web の部品の形。値は tokens.css の変数だけを使う。
+ * 色・px の数をここに直接書かない。新しい値が要るときは tokens.css に足す。
+ * 部品の配置と配色は、egui の deck-ui（crates/deck-ui/src/ui/theme.rs と widgets.rs）から引き継いでいる。
+ */
+:root { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }
+/* 企画の種類の色を、下地と非アクティブの枠へ混ぜる割合。下地の混ぜる相手は --kind-base */
+:root { --kind-mix: var(--mix-tint); --kind-weak-mix: var(--mix-kind-weak); --kind-base: var(--surface-page); }
+:root[data-theme="light"] { --kind-mix: var(--mix-kind-light); --kind-base: var(--surface-panel); }
+
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--surface-page) var(--background-page) fixed;
+  color: var(--ink);
+  caret-color: var(--ink);
+  font: var(--text-md)/var(--leading-normal) var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+::selection { background: var(--accent); color: var(--on-accent); }
+:focus-visible { outline: var(--border-strong) solid var(--link); outline-offset: var(--space-1); }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+h1, h2, h3 { font-weight: var(--weight-normal); margin: 0; }
+p { margin: 0; }
+ul { list-style: none; margin: 0; padding: 0; }
+
+/* 小さい文字。weak・meta・hint は同じ大きさと色（deck-ui の weak）。複数行になる meta と hint は行を空ける */
+.weak, .meta, .hint { font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-subtle); }
+.meta, .hint { line-height: var(--leading-normal); }
+
+/* 色の組。--tone（枠と文字）と --tone-fill（下地）を決める。
+ * 列（col-*）と Claude の状態（ses-*）は、同じ意味の色を共有する */
+.col-todo, .ses-done { --tone: var(--info); --tone-fill: var(--info-fill); }
+.col-idea, .col-preview { --tone: var(--violet); --tone-fill: var(--violet-fill); }
+.col-wip, .ses-waiting { --tone: var(--warn); --tone-fill: var(--warn-fill); }
+.col-done, .ses-working { --tone: var(--ok); --tone-fill: var(--ok-fill); }
+.ses-failed { --tone: var(--danger); --tone-fill: var(--danger-fill); }
+.ses-idle { --tone: var(--idle); --tone-fill: var(--idle-fill); }
+.ses-unknown { --tone: var(--ink-subtle); --tone-fill: var(--neutral-fill); }
+/* 色に意味を持たせない見出し。青は個人開発の色なので、企画の「Active」には使わない */
+.col-plain { --tone: var(--ink-muted); --tone-fill: var(--surface-panel); }
+
+/* 丸い印。大きさは dot-sm・dot-md・dot-lg から選ぶ */
+.dot { flex: none; width: var(--size-dot-md); height: var(--size-dot-md); border-radius: var(--radius-round); background: var(--tone, currentColor); }
+
+/* 右上の道具の幅（記号4つ分） */
+:root { --width-tools: calc(var(--size-control) * 4 + var(--space-4) * 4); }
+
+/* 右上の道具：要素を選ぶ部品、Project Deck のアイコン（企画の一覧へ）、取得中・更新・設定の歯車。
+   帯と枠は持たず、本文の最初の行の右端に重ねる。本文の最初の行は --width-tools だけ右を空ける。 */
+.top {
+  position: absolute;
+  top: var(--space-5);
+  right: var(--space-6);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+}
+main > .page-head, main > .works-head, main > .board-title { padding-right: var(--width-tools); }
+main > .notice { margin-right: var(--width-tools); }
+
+/* 記号だけのボタン（更新、設定） */
+.icon-button { width: var(--size-control); padding: 0; color: var(--ink-muted); background: transparent; }
+.icon-button:hover:not(:disabled) { color: var(--ink); }
+.icon-button.on { color: var(--on-accent); background: var(--accent); }
+.glyph { width: var(--size-glyph); height: var(--size-glyph); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+/* 「その他」の中身（view/nav.rs の MoreMenu）。左の欄の下と、スマホ幅の下からの欄に置く */
+.menu-body { display: flex; flex-direction: column; gap: var(--space-5); }
+.menu-body section { display: flex; flex-direction: column; gap: var(--space-2); }
+.menu-body section + section { padding-top: var(--space-5); border-top: var(--border-hair) solid var(--line); }
+.menu-body h2 { margin: 0 0 var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-strong); color: var(--ink-subtle); }
+.menu-body a {
+  display: flex;
+  align-items: center;
+  min-height: var(--size-control);
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-chip);
+  color: var(--ink-muted);
+}
+.menu-body a:hover { text-decoration: none; background: var(--surface-hover); color: var(--ink); }
+.menu-body a.on { background: var(--accent); color: var(--on-accent); }
+.menu-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-5); margin: var(--space-2) 0 0; }
+
+.top-end { display: flex; align-items: center; gap: var(--space-4); min-width: 0; margin-left: auto; }
+.top-end .weak { white-space: nowrap; }
+.link-state {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-md);
+  white-space: nowrap;
+}
+.link-state::before { content: ""; width: var(--size-dot-md); height: var(--size-dot-md); border-radius: var(--radius-round); background: currentColor; }
+.link-state.online { color: var(--ok); }
+.link-state.offline { color: var(--warn); }
+button.link-state { padding: 0 var(--space-3); background: transparent; }
+.spinner {
+  display: inline-block;
+  width: var(--size-dot-lg);
+  height: var(--size-dot-lg);
+  flex: none;
+  border: var(--border-strong) solid var(--line-strong);
+  border-top-color: var(--ink-muted);
+  border-radius: var(--radius-round);
+  animation: spin 0.9s linear infinite;
+  vertical-align: calc(-1 * var(--space-1));
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+.loading { display: flex; align-items: center; gap: var(--space-4); }
+
+main { padding: var(--space-5) var(--space-6); display: flex; flex-direction: column; gap: var(--space-4); }
+
+/* 知らせ（deck-ui の notice）。部品は view/parts.rs の Notice */
+.notice {
+  padding: var(--space-4) var(--space-5);
+  border-radius: var(--radius-card);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  background: var(--surface-panel);
+}
+.notice-amber { color: var(--warn); background: var(--warn-fill); }
+.notice-error { color: var(--danger); background: var(--danger-fill); }
+.notice-action { margin-left: var(--space-4); min-height: 0; padding: var(--space-1) var(--space-4); font-size: var(--text-sm); }
+

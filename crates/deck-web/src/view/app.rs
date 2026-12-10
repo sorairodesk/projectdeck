@@ -1,0 +1,60 @@
+//! Deck の上の層：企画のプレートの一覧（deck-ui の `projects_board`）。
+
+use leptos::prelude::*;
+
+use crate::cards::{self, Board};
+use crate::sync::Shared;
+use crate::view::attention::DecisionBand;
+use crate::view::parts::Loading;
+use crate::view::project_card::ProjectCardView;
+
+#[component]
+pub fn App(shared: Shared) -> impl IntoView {
+    let Shared { snapshot, mode, .. } = shared;
+    // 省通信の間は、企画のアイコンの画像を取らない。
+    let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
+    // 値が変わったプレートだけ描き直すよう、スナップショットからプレートの値を作って比べる。
+    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(cards::board)));
+    let active = Memo::new(move |_| {
+        board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
+    });
+    let inactive = Memo::new(move |_| {
+        board.with(|b| b.as_ref().map(|b| b.inactive.clone()).unwrap_or_default())
+    });
+
+    view! {
+        <DecisionBand shared=shared />
+        {move || match board.get() {
+            None => view! { <Loading /> }.into_any(),
+            Some(Board { active, inactive }) if active.is_empty() && inactive.is_empty() => {
+                view! { <p class="weak">"企画がありません"</p> }.into_any()
+            }
+            Some(_) => ().into_any(),
+        }}
+        <Show when=move || board.with(Option::is_some)>
+            <div class="page-head deck-head" data-ui="deck-head">
+                <h1 class="crumb">"Deck"</h1>
+                <span class="weak">{move || format!("企画 {} · Active", active.with(Vec::len))}</span>
+            </div>
+        </Show>
+        <ul class="plates" aria-label="企画">
+            <For
+                each=move || active.get()
+                key=|card| card.clone()
+                children=move |card| view! { <ProjectCardView card=card show_icon=show_icons /> }
+            />
+        </ul>
+        <Show when=move || inactive.with(|v| !v.is_empty())>
+            <details class="fold">
+                <summary>{move || format!("Inactive の企画 {} 件", inactive.with(Vec::len))}</summary>
+                <ul class="plates plates-inactive" aria-label="非アクティブの企画">
+                    <For
+                        each=move || inactive.get()
+                        key=|card| card.clone()
+                        children=move |card| view! { <ProjectCardView card=card show_icon=show_icons /> }
+                    />
+                </ul>
+            </details>
+        </Show>
+    }
+}

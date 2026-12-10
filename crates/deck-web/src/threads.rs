@@ -1,0 +1,334 @@
+//! スレッドの画面に出す値の計算。下書きの状態、共有で渡すもの、容量の表記、チャンネルの表示。
+//! ブラウザなしで試験できる。
+
+use deck_api::{
+    BindingTarget, ChannelRef, DraftState, PostDraft, ProjectId, ReportMedia, SessionId,
+    ThreadPost, TrackCard, WorkBinding,
+};
+
+/// 投稿を一覧に出すか。起点の発言から始めたスレッドの、中身のない最初の投稿は出さない。
+pub fn has_content(post: &ThreadPost) -> bool {
+    !post.body.trim().is_empty() || post.media.is_some() || post.draft.is_some()
+}
+
+/// Track のチャンネルのスレッドに付ける名前。企画のチャンネルには付けない。
+pub fn channel_label(channel: &ChannelRef, tracks: &[TrackCard]) -> Option<String> {
+    let ChannelRef::Track(id) = channel else {
+        return None;
+    };
+    let title = tracks
+        .iter()
+        .find(|card| &card.track.id == id)
+        .map_or(id.0.as_str(), |card| card.track.title.as_str());
+    Some(format!("Track「{title}」"))
+}
+
+/// 会話の画面の発言からスレッドを始めるときの、企画とチャンネル。紐づけのないセッションは `None`。
+/// Track に紐づいていれば Track のチャンネル、作業か企画だけなら企画のチャンネルにする。
+pub fn session_channel(
+    bindings: &[WorkBinding],
+    tracks: &[TrackCard],
+    session: &SessionId,
+) -> Option<(ProjectId, ChannelRef)> {
+    let targets = || {
+        bindings
+            .iter()
+            .filter(|binding| &binding.session == session)
+            .map(|binding| &binding.target)
+    };
+    let track = targets().find_map(|target| {
+        let BindingTarget::Track(id) = target else {
+            return None;
+        };
+        let card = tracks.iter().find(|card| &card.track.id == id)?;
+        Some((card.track.project.clone(), ChannelRef::Track(id.clone())))
+    });
+    track.or_else(|| {
+        targets().find_map(|target| {
+            let project = match target {
+                BindingTarget::Project(id) => id,
+                BindingTarget::Work(work) => &work.project,
+                BindingTarget::Track(_) => return None,
+            };
+            Some((project.clone(), ChannelRef::Project(project.clone())))
+        })
+    })
+}
+
+/// 下書きの欄の状態。保存した下書き（サービスの値）と、欄に書いてある文を比べて決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftStatus {
+    /// 下書きがなく、欄も空。
+    Empty,
+    /// 保存した下書きと欄の文が同じ。
+    Saved,
+    /// 欄の文が、保存した下書きと違う（下書きがなければ、書き始めている）。
+    Unsaved,
+    /// 確認済み。欄は読むだけで、編集に戻すまで直せない。
+    Confirmed,
+}
+
+/// 下書きの欄で押せるもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftForm {
+    pub status: DraftStatus,
+    pub can_save: bool,
+    /// 保存していない文では確認できない。保存した文のときだけ。
+    pub can_confirm: bool,
+    /// 確認済みから編集に戻せる。
+    pub can_reopen: bool,
+}
+
+/// `server` は保存してある下書き、`local` は欄に書いてある文。
+pub fn draft_form(server: Option<&PostDraft>, local: &str) -> DraftForm {
+    let (status, can_save, can_confirm, can_reopen) = match server {
+        None if local.trim().is_empty() => (DraftStatus::Empty, false, false, false),
+        None => (DraftStatus::Unsaved, true, false, false),
+        Some(draft) if draft.state == DraftState::Confirmed => {
+            (DraftStatus::Confirmed, false, false, true)
+        }
+        Some(draft) if draft.text == local => (DraftStatus::Saved, false, true, false),
+        Some(_) => (DraftStatus::Unsaved, !local.trim().is_empty(), false, false),
+    };
+    DraftForm {
+        status,
+        can_save,
+        can_confirm,
+        can_reopen,
+    }
+}
+
+/// 共有で渡すファイル。取ってから `File` にする。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareFile {
+    pub name: String,
+    pub content_type: String,
+    pub size_bytes: u32,
+}
+
+/// 共有で渡すもの。確認済みの下書きの文と、あれば動画か画像のファイル。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharePlan {
+    pub text: String,
+    pub file: Option<ShareFile>,
+}
+
+/// 確認済みの下書きがあるときだけ、共有で渡すものを返す。
+pub fn share_plan(post: &ThreadPost) -> Option<SharePlan> {
+    let draft = post.draft.as_ref()?;
+    if draft.state != DraftState::Confirmed {
+        return None;
+    }
+    Some(SharePlan {
+        text: draft.text.clone(),
+        file: post.media.as_ref().map(|media| share_file(post, media)),
+    })
+}
+
+fn share_file(post: &ThreadPost, media: &ReportMedia) -> ShareFile {
+    let extension = match media.content_type.as_str() {
+        "video/mp4" => "mp4",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        _ => "bin",
+    };
+    ShareFile {
+        name: format!("{}.{extension}", post.id),
+        content_type: media.content_type.clone(),
+        size_bytes: media.size_bytes,
+    }
+}
+
+/// 容量の表記。1 MB は 10 の 6 乗バイト（iOS の表示に合わせる）。
+pub fn format_size(bytes: u32) -> String {
+    const KB: f64 = 1_000.0;
+    const MB: f64 = 1_000_000.0;
+    let size = f64::from(bytes);
+    if size >= MB {
+        format!("{:.1} MB", size / MB)
+    } else if size >= KB {
+        format!("{:.0} KB", size / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{SessionId, ThreadId, ThreadPostId, Timestamp};
+
+    use super::*;
+
+    fn at() -> Timestamp {
+        Timestamp::from_unix_secs(1_000).unwrap()
+    }
+
+    fn draft(text: &str, state: DraftState) -> PostDraft {
+        PostDraft {
+            text: text.into(),
+            state,
+            updated_at: at(),
+        }
+    }
+
+    fn post(draft: Option<PostDraft>, media: Option<ReportMedia>) -> ThreadPost {
+        ThreadPost {
+            id: ThreadPostId("tp1-ab".into()),
+            thread: ThreadId("th1-ab".into()),
+            pos: 0,
+            body: String::new(),
+            author: None,
+            media,
+            posted_at: at(),
+            draft,
+        }
+    }
+
+    fn video(size_bytes: u32) -> ReportMedia {
+        ReportMedia {
+            kind: deck_api::ReportMediaKind::Video,
+            content_type: "video/mp4".into(),
+            size_bytes,
+            width: 1280,
+            height: 720,
+        }
+    }
+
+    #[test]
+    fn empty_and_unsaved_text_cannot_be_confirmed() {
+        let none = draft_form(None, "");
+        assert_eq!(none.status, DraftStatus::Empty);
+        assert!(!none.can_save && !none.can_confirm);
+
+        let started = draft_form(None, "書き始め");
+        assert_eq!(started.status, DraftStatus::Unsaved);
+        assert!(started.can_save && !started.can_confirm);
+
+        let saved = draft("保存した文", DraftState::Draft);
+        let edited = draft_form(Some(&saved), "保存した文を直した");
+        assert_eq!(edited.status, DraftStatus::Unsaved);
+        assert!(edited.can_save && !edited.can_confirm);
+
+        // 全部消した欄は、保存も確認もできない（サービスは空の文を断る）。
+        let cleared = draft_form(Some(&saved), "  ");
+        assert!(!cleared.can_save && !cleared.can_confirm);
+    }
+
+    #[test]
+    fn saved_text_can_be_confirmed_and_confirmed_can_reopen() {
+        let saved = draft("保存した文", DraftState::Draft);
+        let form = draft_form(Some(&saved), "保存した文");
+        assert_eq!(form.status, DraftStatus::Saved);
+        assert!(!form.can_save && form.can_confirm && !form.can_reopen);
+
+        let confirmed = draft("保存した文", DraftState::Confirmed);
+        let form = draft_form(Some(&confirmed), "保存した文");
+        assert_eq!(form.status, DraftStatus::Confirmed);
+        assert!(!form.can_save && !form.can_confirm && form.can_reopen);
+    }
+
+    #[test]
+    fn share_plan_needs_a_confirmed_draft() {
+        let video = Some(video(12_345_678));
+        let confirmed = post(Some(draft("報告文", DraftState::Confirmed)), video.clone());
+        let plan = share_plan(&confirmed).unwrap();
+        assert_eq!(plan.text, "報告文");
+        assert_eq!(
+            plan.file,
+            Some(ShareFile {
+                name: "tp1-ab.mp4".into(),
+                content_type: "video/mp4".into(),
+                size_bytes: 12_345_678,
+            })
+        );
+
+        assert_eq!(
+            share_plan(&post(
+                Some(draft("報告文", DraftState::Draft)),
+                video.clone()
+            )),
+            None
+        );
+        assert_eq!(share_plan(&post(None, video)), None);
+
+        // 文字だけの投稿は、ファイルなしで共有する。
+        let text_only = post(Some(draft("報告文", DraftState::Confirmed)), None);
+        assert_eq!(share_plan(&text_only).unwrap().file, None);
+    }
+
+    #[test]
+    fn empty_first_post_is_hidden_but_a_draft_keeps_it() {
+        assert!(!has_content(&post(None, None)));
+        assert!(has_content(&post(None, Some(video(1)))));
+        assert!(has_content(&post(
+            Some(draft("報告文", DraftState::Draft)),
+            None
+        )));
+    }
+
+    #[test]
+    fn a_session_starts_threads_in_the_channel_it_is_bound_to() {
+        let session = SessionId("s1".into());
+        let project = ProjectId("demo".into());
+        let track = deck_api::TrackId("tr1".into());
+        let bind = |session: &SessionId, target| WorkBinding {
+            target,
+            session: session.clone(),
+        };
+        let work = deck_api::WorkRef {
+            project: project.clone(),
+            repo: deck_api::RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: deck_api::IssueNumber(1),
+        };
+        let channel = Some((project.clone(), ChannelRef::Project(project.clone())));
+
+        assert_eq!(session_channel(&[], &[], &session), None);
+        let others = [bind(
+            &SessionId("s2".into()),
+            BindingTarget::Project(project.clone()),
+        )];
+        assert_eq!(session_channel(&others, &[], &session), None);
+
+        let to_work = [bind(&session, BindingTarget::Work(work))];
+        assert_eq!(session_channel(&to_work, &[], &session), channel);
+
+        // 一覧にない Track は企画が分からないので使わない。
+        let to_track = [bind(&session, BindingTarget::Track(track.clone()))];
+        assert_eq!(session_channel(&to_track, &[], &session), None);
+
+        let cards = [TrackCard::unobserved(deck_api::Track {
+            id: track.clone(),
+            project: project.clone(),
+            title: "一つめ".into(),
+            column: deck_api::Column::Todo,
+            priority: None,
+            tags: Vec::new(),
+            links: Vec::new(),
+            created_at: at(),
+            updated_at: at(),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+        })];
+        // 作業と Track の両方に紐づいていれば、Track のチャンネルにする。
+        let both = [to_work[0].clone(), to_track[0].clone()];
+        assert_eq!(
+            session_channel(&both, &cards, &session),
+            Some((project.clone(), ChannelRef::Track(track)))
+        );
+    }
+
+    #[test]
+    fn sizes_use_decimal_units() {
+        assert_eq!(format_size(0), "0 B");
+        assert_eq!(format_size(999), "999 B");
+        assert_eq!(format_size(1_500), "2 KB");
+        assert_eq!(format_size(850_000), "850 KB");
+        assert_eq!(format_size(12_345_678), "12.3 MB");
+        assert_eq!(format_size(200 * 1024 * 1024), "209.7 MB");
+    }
+}

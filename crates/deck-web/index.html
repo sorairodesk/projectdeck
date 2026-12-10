@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#111a28">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Deck">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>Project Deck</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+<link rel="apple-touch-icon" href="./icons/icon-180.png">
+<script>
+  // 既定は暗い配色。deck-ui と同じく `?theme=light` のときだけ明るい配色にする。
+  if (new URLSearchParams(location.search).get("theme") === "light") {
+    document.documentElement.dataset.theme = "light";
+    document.querySelector('meta[name="theme-color"]').content = "#ffffff";
+  }
+</script>
+<link rel="stylesheet" href="./tokens.css">
+<link rel="stylesheet" href="./style.css">
+<!-- JS の読み込みを待たずに、WASM の取得も始める。 -->
+<link rel="modulepreload" href="./deck_web.js">
+<link rel="preload" href="./deck_web_bg.wasm" as="fetch" type="application/wasm" crossorigin>
+</head>
+<body>
+<script type="module">
+  import init from "./deck_web.js";
+  try {
+    await init({ module_or_path: new URL("./deck_web_bg.wasm", import.meta.url) });
+  } catch (error) {
+    document.body.insertAdjacentHTML("beforeend", "<p class=\"weak\">画面を読み込めません。再読み込みしてください。</p>");
+    console.error(error);
+  }
+</script>
+</body>
+</html>

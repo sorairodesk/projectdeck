@@ -1,0 +1,44 @@
+use deck_api::{Column, SetTrackAfterRequest, Track, TrackId, TrackRoute, UpdateTrackRequest};
+
+use super::{ClientError, json_call, json_text, new_key};
+use crate::route;
+
+/// Track を別の列に移す（`POST /v2/tracks/{track}`）。画面には `TrackUpdated` の出来事で反映する。
+pub async fn move_track(track: &TrackId, column: Column) -> Result<Track, ClientError> {
+    let body = json_text(&UpdateTrackRequest {
+        title: None,
+        column: Some(column),
+        priority: None,
+        clear_priority: false,
+        tags: None,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::UpdateTrack, &[&track.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// Track の前の Track と、自動で始める設定を置き換える（`POST /v2/tracks/{track}/after`）。
+/// 画面には `TrackUpdated` の出来事で反映する。
+pub async fn set_track_after(
+    track: &TrackId,
+    after: Vec<TrackId>,
+    auto_start: bool,
+    prompt: Option<String>,
+) -> Result<Track, ClientError> {
+    let body = json_text(&SetTrackAfterRequest {
+        after,
+        auto_start,
+        prompt,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::SetTrackAfter, &[&track.0]),
+        Some(body),
+    )
+    .await
+}

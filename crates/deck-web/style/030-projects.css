@@ -1,0 +1,72 @@
+/* Deck の上の層：企画のプレート */
+.plates {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(var(--width-column), 1fr));
+  gap: var(--space-5);
+  align-items: start;
+}
+.plate-item { min-width: 0; }
+/* 企画のプレート。枠と下地は種類のタグの色で、Active かどうかでは色を変えない */
+.project-plate { --tone: var(--ink-subtle); --tone-fill: var(--neutral-fill); }
+.project-plate.has-kinds {
+  border-color: transparent;
+  background:
+    linear-gradient(90deg, var(--kind-fill)) padding-box,
+    linear-gradient(90deg, var(--kind-line)) border-box;
+}
+a.project-plate.has-kinds:hover { border-color: transparent; box-shadow: 0 0 0 var(--border-hair) var(--line-strong); }
+/* 非アクティブは下地を塗らず、枠を細く薄くする */
+.project-plate.is-inactive { --tone-fill: transparent; --stroke: var(--mix-border-faint); border-width: var(--border-hair); }
+.project-plate.has-kinds.is-inactive {
+  background:
+    linear-gradient(var(--surface-page), var(--surface-page)) padding-box,
+    linear-gradient(90deg, var(--kind-weak)) border-box;
+}
+.project-plate.is-inactive .name { color: var(--ink-muted); }
+.plate-state { margin-left: auto; flex: none; }
+.kinds { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-height: var(--size-control); align-items: center; }
+.kind { display: inline-flex; align-items: center; gap: var(--space-3); font-size: var(--text-sm); color: var(--ink-muted); white-space: nowrap; }
+.kind i { width: var(--size-dot-sm); height: var(--size-dot-sm); border-radius: var(--space-1); background: var(--kind-color); flex: none; }
+.plate-head { display: flex; align-items: center; gap: var(--space-4); }
+.name { font-size: var(--text-lg); color: var(--ink); min-width: 0; overflow-wrap: anywhere; line-height: var(--leading-tight); }
+.plate-meta { font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-muted); }
+.plate .tags, .plate .waiting { min-height: var(--size-control); align-items: center; }
+
+/* 企画のアイコン。大きさは icon-sm（看板の見出し）と icon-lg（プレート） */
+.icon {
+  --icon: var(--size-icon-lg);
+  width: var(--icon);
+  height: var(--icon);
+  flex: none;
+  border-radius: var(--radius-control);
+  object-fit: contain;
+}
+.icon-sm { --icon: var(--size-icon-sm); }
+.icon-letter {
+  display: grid;
+  place-items: center;
+  background: var(--surface-sunken);
+  color: var(--ink);
+  font-size: calc(var(--icon) / 2);
+  line-height: 1;
+}
+.fold summary {
+  cursor: pointer;
+  width: fit-content;
+  padding: var(--space-2) 0;
+  color: var(--ink-muted);
+}
+.fold[open] summary { margin-bottom: var(--space-4); }
+
+/* 判断待ち。琥珀の丸と文字 */
+.waiting {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-md);
+  color: var(--warn);
+}
+.waiting::before { content: ""; width: var(--size-dot-md); height: var(--size-dot-md); border-radius: var(--radius-round); background: var(--warn); flex: none; }
+.waiting-small { font-size: var(--text-sm); min-height: var(--size-control); }
+.waiting-small::before { width: var(--size-dot-sm); height: var(--size-dot-sm); }
+

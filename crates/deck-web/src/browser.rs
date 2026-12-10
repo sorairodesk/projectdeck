@@ -1,0 +1,194 @@
+//! ブラウザの持ち物を読み書きする層。保存したモード（localStorage）と、回線の情報（`navigator.connection`）。
+//!
+//! どちらも使えないことがある（プライベートブラウズ、iOS の Safari）。そのときは無いものとして扱う。
+
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::prelude::*;
+
+use deck_api::StateSnapshot;
+
+use crate::base::{DataMode, NetworkHint};
+use crate::reconnect::Wake;
+use crate::{cache, mode};
+
+fn storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// 保存したモード。
+pub fn stored_mode() -> Option<DataMode> {
+    let value = storage()?.get_item(mode::STORAGE_KEY).ok().flatten()?;
+    mode::from_stored(&value)
+}
+
+/// モードを保存する。書けなくても画面は動く。
+pub fn store_mode(value: DataMode) {
+    if let Some(storage) = storage() {
+        let _ = storage.set_item(mode::STORAGE_KEY, mode::to_stored(value));
+    }
+}
+
+/// 前回保存した状態。読めないもの（形が変わったなど）は消して、無いものとして扱う。
+pub fn stored_snapshot() -> Option<StateSnapshot> {
+    let storage = storage()?;
+    let text = storage.get_item(cache::STORAGE_KEY).ok().flatten()?;
+    let snapshot = cache::decode(&text);
+    if snapshot.is_none() {
+        let _ = storage.remove_item(cache::STORAGE_KEY);
+    }
+    snapshot
+}
+
+/// 状態を保存する。大きすぎるときと書けないとき（容量切れ）は、古いものを残さず消す。
+pub fn store_snapshot(snapshot: &StateSnapshot) {
+    let Some(storage) = storage() else {
+        return;
+    };
+    let stored = cache::encode(snapshot)
+        .is_some_and(|text| storage.set_item(cache::STORAGE_KEY, &text).is_ok());
+    if !stored {
+        let _ = storage.remove_item(cache::STORAGE_KEY);
+    }
+}
+
+/// チャットの右の欄を畳んだことを覚えるキー。
+const SIDE_RAIL_KEY: &str = "deck-web.side-rail-hidden";
+
+/// チャットの右の欄を畳んでいるか。保存がなければ開いておく。
+pub fn stored_side_rail_hidden() -> bool {
+    storage()
+        .and_then(|storage| storage.get_item(SIDE_RAIL_KEY).ok().flatten())
+        .is_some_and(|value| value == "1")
+}
+
+/// チャットの右の欄を畳んだかを保存する。書けなくても画面は動く。
+pub fn store_side_rail_hidden(hidden: bool) {
+    if let Some(storage) = storage() {
+        let _ = if hidden {
+            storage.set_item(SIDE_RAIL_KEY, "1")
+        } else {
+            storage.remove_item(SIDE_RAIL_KEY)
+        };
+    }
+}
+
+/// 左のバーの畳み状態を覚えるキーの前に付ける名前。
+const NAV_KEY_PREFIX: &str = "deck-web.nav.";
+
+/// 左のバーの畳み状態（バー全体、節ごと）。保存がなければ開いておく（`false`）。
+pub fn stored_nav_collapsed(part: &str) -> bool {
+    storage()
+        .and_then(|storage| {
+            storage
+                .get_item(&format!("{NAV_KEY_PREFIX}{part}"))
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|value| value == "1")
+}
+
+/// 左のバーの畳み状態を保存する。書けなくても画面は動く。
+pub fn store_nav_collapsed(part: &str, collapsed: bool) {
+    if let Some(storage) = storage() {
+        let key = format!("{NAV_KEY_PREFIX}{part}");
+        let _ = if collapsed {
+            storage.set_item(&key, "1")
+        } else {
+            storage.remove_item(&key)
+        };
+    }
+}
+
+/// `navigator.connection`。Safari では無い。
+fn connection() -> Option<JsValue> {
+    let navigator = web_sys::window()?.navigator();
+    let connection = js_sys::Reflect::get(&navigator, &"connection".into()).ok()?;
+    (!connection.is_undefined() && !connection.is_null()).then_some(connection)
+}
+
+/// いまの回線の情報。
+pub fn network_hint() -> NetworkHint {
+    let Some(connection) = connection() else {
+        return NetworkHint::default();
+    };
+    let field = |name: &str| js_sys::Reflect::get(&connection, &name.into()).ok();
+    NetworkHint {
+        save_data: field("saveData").and_then(|v| v.as_bool()).unwrap_or(false),
+        effective_type: field("effectiveType").and_then(|v| v.as_string()),
+        downlink_kbps: field("downlink")
+            .and_then(|v| v.as_f64())
+            .filter(|mbps| mbps.is_finite() && *mbps >= 0.0)
+            // 見積もりは 10 Mbps で頭打ちなので、u32 に収まる。
+            .map(|mbps| (mbps * 1000.0).round() as u32),
+    }
+}
+
+/// 回線の情報が変わったら `on_change` を呼ぶ。ページが開いている間ずっと続ける。
+pub fn watch_network(on_change: impl Fn() + 'static) {
+    let Some(target) = connection().and_then(|c| c.dyn_into::<web_sys::EventTarget>().ok()) else {
+        return;
+    };
+    let callback = Closure::<dyn FnMut()>::new(on_change);
+    let _ = target.add_event_listener_with_callback("change", callback.as_ref().unchecked_ref());
+    callback.forget();
+}
+
+/// いまの時刻（ミリ秒）。
+pub fn now_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+/// 画面が見えているか。分からなければ見えているとみなす。
+pub fn is_visible() -> bool {
+    web_sys::window()
+        .and_then(|w| w.document())
+        .is_none_or(|d| !d.hidden())
+}
+
+/// 画面が前面に戻ったとき、ページが表示されたとき、回線が戻ったときに `on_wake` を呼ぶ。
+/// ページが開いている間ずっと続ける。
+pub fn watch_wake(on_wake: impl Fn(Wake) + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let on_wake = std::rc::Rc::new(on_wake);
+    let listen = |target: &web_sys::EventTarget, name: &str, wake: Wake| {
+        let on_wake = std::rc::Rc::clone(&on_wake);
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            // 隠れたときの visibilitychange は無視する。
+            if wake != Wake::Visible || is_visible() {
+                on_wake(wake);
+            }
+        });
+        let _ = target.add_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
+        callback.forget();
+    };
+    if let Some(document) = window.document() {
+        listen(&document, "visibilitychange", Wake::Visible);
+    }
+    listen(&window, "pageshow", Wake::PageShow);
+    listen(&window, "online", Wake::Online);
+}
+
+/// 画面が隠れるとき（裏に回す、閉じる）に `on_hide` を呼ぶ。iPhone の Safari は裏で止められることがあるので、
+/// その前に保存するのに使う。
+pub fn watch_hide(on_hide: impl Fn() + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let on_hide = std::rc::Rc::new(on_hide);
+    let listen = |target: &web_sys::EventTarget, name: &str, only_hidden: bool| {
+        let on_hide = std::rc::Rc::clone(&on_hide);
+        let callback = Closure::<dyn FnMut()>::new(move || {
+            if !only_hidden || !is_visible() {
+                on_hide();
+            }
+        });
+        let _ = target.add_event_listener_with_callback(name, callback.as_ref().unchecked_ref());
+        callback.forget();
+    };
+    if let Some(document) = window.document() {
+        listen(&document, "visibilitychange", true);
+    }
+    listen(&window, "pagehide", false);
+}

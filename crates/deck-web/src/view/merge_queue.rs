@@ -1,0 +1,240 @@
+//! 企画のマージキュー。待っている件を外せ、merge したあとと終わった件も出す。並びは Actions のキューが
+//! ラベルを付けた順に決めるので、ここでは変えない。カードの「キューに入れる」も置く。表示はサービスの出来事（状態の取り直し）で変わる。
+
+use deck_api::{GitHubItem, ProjectId};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::cards::{self, QueueLine, ReviewLine};
+use crate::client;
+use crate::markdown::safe_external;
+use crate::sync::Shared;
+use crate::view::icons::{bot_icon, merge_icon};
+use crate::view::parts::{Notice, NoticeKind};
+
+/// 企画のマージキュー。案C のとおり看板の上の帯にたたんで置き、「開く」で中身を出す。
+/// キューに件がなければ出さない。
+#[component]
+pub fn MergeQueueBand(shared: Shared, project: ProjectId) -> impl IntoView {
+    let lines = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| cards::queue_lines(s, &project.0))
+                .unwrap_or_default()
+        })
+    });
+    let error = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let open = RwSignal::new(false);
+    let active = Memo::new(move |_| lines.with(|l| l.iter().filter(|l| !l.finished).count()));
+    // 帯に出す、先頭の件の番号と状態。
+    let head = Memo::new(move |_| {
+        lines.with(|l| {
+            l.iter().find(|l| !l.finished).map(|line| {
+                let number = line.title.split_whitespace().next().unwrap_or_default();
+                format!("{number} {}", line.state)
+            })
+        })
+    });
+    view! {
+        <Show when=move || lines.with(|l| !l.is_empty())>
+            <section class="queue-band" class:open=move || open.get() data-ui="merge-queue">
+                <button
+                    type="button"
+                    class="queue-band-head"
+                    aria-expanded=move || open.get().to_string()
+                    on:click=move |_| open.update(|o| *o = !*o)
+                >
+                    {merge_icon()}
+                    <span class="queue-band-title">
+                        {move || match active.get() {
+                            0 => "マージキュー 処理中の件なし".to_owned(),
+                            n => format!("マージキュー 処理中 {n} 件"),
+                        }}
+                    </span>
+                    {move || head.get().map(|text| view! { <span class="chip chip-info">{text}</span> })}
+                    <span class="queue-band-open">{move || if open.get() { "閉じる" } else { "開く" }}</span>
+                </button>
+                <Show when=move || open.get()>
+                    <ol class="queue-lines">
+                        <For
+                            each=move || lines.get()
+                            key=|line| line.clone()
+                            children=move |line| view! { <QueueRow line=line error=error busy=busy /> }
+                        />
+                    </ol>
+                </Show>
+                {move || error.get().map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })}
+            </section>
+        </Show>
+    }
+}
+
+/// 企画のレビュー（独立レビューと、キューに入れるかの bot の判断）。マージキューの帯とは別の帯に
+/// たたんで置き、「開く」で中身を出す。件がなければ出さない。
+#[component]
+pub fn PrReviewBand(shared: Shared, project: ProjectId) -> impl IntoView {
+    let lines = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| cards::review_lines(s, &project.0))
+                .unwrap_or_default()
+        })
+    });
+    let open = RwSignal::new(false);
+    let active = Memo::new(move |_| lines.with(|l| l.iter().filter(|l| !l.finished).count()));
+    // 帯に出す、一番上の件の番号と状態。
+    let head = Memo::new(move |_| {
+        lines.with(|l| {
+            l.iter().find(|l| !l.finished).map(|line| {
+                let number = line.title.split_whitespace().next().unwrap_or_default();
+                format!("{number} {}", line.state)
+            })
+        })
+    });
+    view! {
+        <Show when=move || lines.with(|l| !l.is_empty())>
+            <section class="queue-band" class:open=move || open.get() data-ui="pr-reviews">
+                <button
+                    type="button"
+                    class="queue-band-head"
+                    aria-expanded=move || open.get().to_string()
+                    on:click=move |_| open.update(|o| *o = !*o)
+                >
+                    {bot_icon()}
+                    <span class="queue-band-title">
+                        {move || match active.get() {
+                            0 => "レビュー 進行中の件なし".to_owned(),
+                            n => format!("レビュー 進行中 {n} 件"),
+                        }}
+                    </span>
+                    {move || head.get().map(|text| view! { <span class="chip chip-info">{text}</span> })}
+                    <span class="queue-band-open">{move || if open.get() { "閉じる" } else { "開く" }}</span>
+                </button>
+                <Show when=move || open.get()>
+                    <ol class="queue-lines">
+                        <For
+                            each=move || lines.get()
+                            key=|line| line.clone()
+                            children=move |line| view! { <ReviewRow line=line /> }
+                        />
+                    </ol>
+                </Show>
+            </section>
+        </Show>
+    }
+}
+
+#[component]
+fn ReviewRow(line: ReviewLine) -> impl IntoView {
+    let ReviewLine {
+        id,
+        title,
+        url,
+        state,
+        detail,
+        finished,
+    } = line;
+    view! {
+        <li class=if finished { "queue-line weak" } else { "queue-line" } data-ui="review-line" data-ui-key=id.0.clone()>
+            <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{title}</a>
+            <span class="badge">{state}</span>
+            {detail.map(|d| view! { <span class="weak">{d}</span> })}
+        </li>
+    }
+}
+
+fn run(
+    busy: RwSignal<bool>,
+    error: RwSignal<Option<String>>,
+    task: impl std::future::Future<Output = Result<(), String>> + 'static,
+) {
+    busy.set(true);
+    error.set(None);
+    spawn_local(async move {
+        if let Err(message) = task.await {
+            error.try_set(Some(message));
+        }
+        busy.try_set(false);
+    });
+}
+
+#[component]
+fn QueueRow(
+    line: QueueLine,
+    error: RwSignal<Option<String>>,
+    busy: RwSignal<bool>,
+) -> impl IntoView {
+    let QueueLine {
+        id,
+        title,
+        url,
+        state,
+        message,
+        waiting,
+        finished,
+        ..
+    } = line;
+    let remove = {
+        let id = id.clone();
+        move |_| {
+            let id = id.clone();
+            run(busy, error, async move {
+                client::remove_merge_queue_entry(&id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| format!("外せません：{e}"))
+            });
+        }
+    };
+    view! {
+        <li class=if finished { "queue-line weak" } else { "queue-line" } data-ui="queue-line" data-ui-key=id.0.clone()>
+            <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{title}</a>
+            <span class="badge">{state}</span>
+            {message.map(|m| view! { <span class="weak">{m}</span> })}
+            {waiting.then(|| view! {
+                <span class="actions">
+                    <button type="button" disabled=move || busy.get() on:click=remove>"外す"</button>
+                </span>
+            })}
+        </li>
+    }
+}
+
+/// カードの「キューに入れる」。入れると Actions のキューが CI のあと merge し、本番にも入るので、確かめてから入れる。
+#[component]
+pub fn EnqueueButton(project: ProjectId, pr: GitHubItem) -> impl IntoView {
+    let asking = RwSignal::new(false);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let number = pr.number().0;
+    let confirm = move |_| {
+        let (project, pr) = (project.clone(), pr.clone());
+        run(busy, error, async move {
+            let result = client::enqueue_pr(&project, &pr)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("キューに入れられません：{e}"));
+            asking.try_set(false);
+            result
+        });
+    };
+    view! {
+        <span class="actions" data-ui="enqueue">
+            {move || if asking.get() {
+                view! {
+                    <span class="weak">{format!("#{number} を入れると、Actions のキューが CI を通して merge し、本番にも入る")}</span>
+                    <button type="button" disabled=move || busy.get() on:click=confirm.clone()>"入れる"</button>
+                    <button type="button" disabled=move || busy.get() on:click=move |_| asking.set(false)>"やめる"</button>
+                }
+                .into_any()
+            } else {
+                view! {
+                    <button type="button" on:click=move |_| asking.set(true)>"キューに入れる"</button>
+                }
+                .into_any()
+            }}
+        </span>
+        {move || error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
+    }
+}

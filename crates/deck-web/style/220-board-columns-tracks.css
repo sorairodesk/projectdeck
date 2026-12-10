@@ -1,0 +1,30 @@
+/* 看板の列：見出しは名前と件数だけにし、色は案C（Todo は灰、WIP は緑、Review は青） */
+.works-center .board { touch-action: pan-y; }
+.works-center .column-heading { min-height: 0; margin: 0; padding: 0 var(--space-2); border-bottom: 0; }
+.works-center .column-heading .dot { display: none; }
+.works-center .column-name { font-size: var(--text-md); font-weight: var(--weight-strong); }
+.works-center .column-count { display: inline-grid; place-items: center; min-width: var(--size-badge); height: var(--size-badge); padding: 0 var(--space-3); border-radius: var(--size-badge); font-size: var(--text-xs); background: var(--surface-control); }
+.works-center .column-heading.col-todo { --tone: var(--ink-muted); }
+.works-center .column-heading.col-wip { --tone: var(--ok); }
+.works-center .column-heading.col-preview { --tone: var(--info); }
+.works-center .column-heading.col-done { --tone: var(--idle); }
+.works-center .work-cards { gap: var(--space-4); }
+
+/* 作業のカード（案C）：題、札、bot の今の様子。開く入口と操作は、指を乗せたときだけ出す */
+.works-center .work-card { gap: var(--space-3); padding: var(--space-5); background: var(--surface-panel); border-color: transparent; }
+.works-center .work-card:has(.work-body:hover), .works-center .work-card:hover { border-color: var(--line-strong); }
+.works-center .work-body { gap: var(--space-3); }
+.work-title-row { display: flex; align-items: baseline; gap: var(--space-3); min-width: 0; }
+.works-center .issue { flex: none; font-weight: var(--weight-strong); color: var(--ink-muted); }
+.works-center .work-title { font-weight: var(--weight-strong); }
+.work-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.work-chips .chip { font-size: var(--text-sm); padding: 0 var(--space-3); }
+.work-status { display: flex; align-items: center; gap: var(--space-3); min-width: 0; font-size: var(--text-sm); color: var(--ink-muted); }
+.work-status .dot { width: var(--size-dot-sm); height: var(--size-dot-sm); }
+.work-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.works-center .entries { padding-top: var(--space-3); }
+@media (hover: hover) {
+  .works-center .work-card:not(:hover):not(:focus-within) .work-tools,
+  .works-center .work-card:not(:hover):not(:focus-within) .entries { display: none; }
+}
+

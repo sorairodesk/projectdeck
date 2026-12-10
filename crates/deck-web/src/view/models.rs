@@ -1,0 +1,228 @@
+//! 「モデルと推論」のタブ。役割ごとの既定を読み、企画ごとの指定を保存し、セッションが実際に使っている
+//! 値を出す。選択肢はサービスの応答（`GET /v2/agent-defaults`）から作る。
+
+use deck_api::{AgentDefaults, ProjectId, SettingsTarget};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::client;
+use crate::models::{self, Choice};
+use crate::sync::Shared;
+use crate::view::load::load;
+use crate::view::parts::{Loading, Notice, NoticeKind, SectionTitle};
+
+#[component]
+pub fn ModelsPage(shared: Shared) -> impl IntoView {
+    let defaults = load(client::fetch_agent_defaults);
+    let projects = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().map_or_else(Vec::new, |s| {
+                s.projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let sessions = Memo::new(move |_| {
+        shared
+            .snapshot
+            .with(|s| s.as_ref().map_or_else(Vec::new, models::session_rows))
+    });
+
+    view! {
+        {move || {
+            defaults.error.get().map(|error| {
+                view! { <Notice kind=NoticeKind::Error>{format!("選べる値を取得できません：{error}")}</Notice> }
+            })
+        }}
+        {move || match defaults.data.get() {
+            None => view! { <Loading /> }.into_any(),
+            Some(values) => {
+                let roles = models::role_rows(&values);
+                let values = StoredValue::new(values);
+                view! {
+                    <div class="cards">
+                        <section class="card" aria-label="役割ごとの既定">
+                            <SectionTitle>"役割ごとの既定"</SectionTitle>
+                            {roles
+                                .into_iter()
+                                .map(|row| {
+                                    view! {
+                                        <p class="reading-row">
+                                            <span>{row.role}</span>
+                                            <span class="meta">
+                                                {format!("モデル {}・推論の強さ {}", row.model, row.effort)}
+                                            </span>
+                                        </p>
+                                    }
+                                })
+                                .collect_view()}
+                        </section>
+                        <section class="card" aria-label="企画の設定">
+                            <SectionTitle>"企画の設定"</SectionTitle>
+                            <p class="hint">
+                                "保存しても、動いているセッションは変わりません。このあと起動する、または分岐するセッション（企画の統括 bot を含む）に使います。"
+                            </p>
+                            <ul class="cards">
+                                <For
+                                    each=move || projects.get()
+                                    key=|project| project.clone()
+                                    children=move |(id, name)| {
+                                        view! { <ProjectRow shared=shared values=values id=id name=name /> }
+                                    }
+                                />
+                            </ul>
+                        </section>
+                        <section class="card" aria-label="セッションの実際の設定">
+                            <SectionTitle>"セッションが使っているモデルと推論の強さ"</SectionTitle>
+                            <Show when=move || sessions.with(Vec::is_empty)>
+                                <p class="weak">"モデルや推論の強さが分かるセッションはありません。"</p>
+                            </Show>
+                            <ul class="cards">
+                                <For
+                                    each=move || sessions.get()
+                                    key=|row| row.clone()
+                                    children=|row| {
+                                        view! {
+                                            <li>
+                                                <p>{row.name}</p>
+                                                <p class="meta">
+                                                    {(!row.origin.is_empty()).then(|| format!("{}　", row.origin))}
+                                                    {format!("モデル {}・推論の強さ {}", row.model, row.effort)}
+                                                </p>
+                                            </li>
+                                        }
+                                    }
+                                />
+                            </ul>
+                        </section>
+                    </div>
+                }
+                .into_any()
+            }
+        }}
+    }
+}
+
+/// 企画1件の指定。直していない間は、保存してある値を追いかける。
+#[component]
+fn ProjectRow(
+    shared: Shared,
+    values: StoredValue<AgentDefaults>,
+    id: ProjectId,
+    name: String,
+) -> impl IntoView {
+    let saved = Memo::new({
+        let id = id.clone();
+        move |_| {
+            shared.snapshot.with(|s| {
+                s.as_ref()
+                    .map(|s| models::saved(s, &id))
+                    .unwrap_or_default()
+            })
+        }
+    });
+    let edit = RwSignal::new(None::<Choice>);
+    // 保存が反映されて手元と同じになったら、保存してある値を追いかけるのに戻る。
+    Effect::new(move |_| {
+        let saved = saved.get();
+        if edit.with_untracked(|e| e.as_ref() == Some(&saved)) {
+            edit.set(None);
+        }
+    });
+    let shown = Memo::new(move |_| edit.get().unwrap_or_else(|| saved.get()));
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+
+    let save = move |_| {
+        let target = SettingsTarget::Project(id.clone());
+        let Choice { model, effort } = shown.get_untracked();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            // 保存した値は、出来事のストリームでスナップショットに届く。
+            let result = client::set_agent_settings(target, model, effort).await;
+            error.set(result.err().map(|e| e.to_string()));
+            busy.set(false);
+        });
+    };
+
+    view! {
+        <li>
+            <p>{name.clone()}</p>
+            <div class="reading-row">
+                <label class="meta">
+                    "モデル "
+                    <select
+                        aria-label=format!("{name} のモデル")
+                        on:change=move |ev| {
+                            let value = event_target_value(&ev);
+                            let model = (!value.is_empty()).then_some(value);
+                            let next = values
+                                .with_value(|v| models::with_model(v, &shown.get_untracked(), model));
+                            edit.set(Some(next));
+                        }
+                    >
+                        {move || {
+                            let current = shown.get().model;
+                            let options = values
+                                .with_value(|v| models::model_options(v, current.as_deref()));
+                            view! {
+                                <option value="" prop:selected=current.is_none()>"既定のまま"</option>
+                                {options
+                                    .into_iter()
+                                    .map(|model| {
+                                        let on = current.as_ref() == Some(&model);
+                                        view! {
+                                            <option value=model.clone() prop:selected=on>{model.clone()}</option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            }
+                        }}
+                    </select>
+                </label>
+                <label class="meta">
+                    "推論の強さ "
+                    <select
+                        aria-label=format!("{name} の推論の強さ")
+                        on:change=move |ev| {
+                            let effort = models::parse_effort(&event_target_value(&ev));
+                            edit.set(Some(Choice { effort, ..shown.get_untracked() }));
+                        }
+                    >
+                        {move || {
+                            let current = shown.get();
+                            let options = values.with_value(|v| models::effort_options(v, &current));
+                            view! {
+                                <option value="" prop:selected=current.effort.is_none()>"既定のまま"</option>
+                                {options
+                                    .into_iter()
+                                    .map(|effort| {
+                                        let on = current.effort == Some(effort);
+                                        view! {
+                                            <option value=effort.as_str() prop:selected=on>{effort.as_str()}</option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            }
+                        }}
+                    </select>
+                </label>
+                <button
+                    type="button"
+                    disabled=move || busy.get() || shown.get() == saved.get()
+                    on:click=save
+                >
+                    "保存"
+                </button>
+            </div>
+            {move || {
+                error.get().map(|error| {
+                    view! { <Notice kind=NoticeKind::Error>{format!("保存できません：{error}")}</Notice> }
+                })
+            }}
+        </li>
+    }
+}

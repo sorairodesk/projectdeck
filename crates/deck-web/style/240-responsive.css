@@ -1,0 +1,107 @@
+/* 下のタブと、その他の欄。スマホ幅だけ出す */
+.tab-bar, .sheet, .sheet-backdrop { display: none; }
+
+/* 広い画面では、右上の道具を bot の欄の左（看板の右上）に置く */
+@media (min-width: 1280px) {
+  .shell-main:has(.works-split) .top { right: calc(var(--width-list) + var(--space-6) * 2); }
+}
+
+/* 右の欄から畳む：bot の欄は看板の見出しの bot のボタンで右から開く */
+@media (max-width: 1279px) {
+  .works-split { grid-template-columns: minmax(0, 1fr); }
+  .works-bot { display: inline-flex; align-items: center; justify-content: center; }
+  .bot-pane { display: none; }
+  .bot-close { display: inline-flex; }
+  .works-split.bot-open .bot-pane {
+    display: flex;
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 9;
+    width: min(var(--width-list), 100vw);
+    height: auto;
+    border-radius: 0;
+    box-shadow: var(--shadow-panel);
+  }
+  .works-split.bot-open .bot-backdrop { display: block; position: fixed; inset: 0; z-index: 8; background: color-mix(in srgb, var(--surface-sunken) var(--mix-border-soft), transparent); }
+}
+
+/* スマホ幅：左の欄を下のタブにし、看板は1列ずつ（上の切り替えか左右のスワイプで移る） */
+@media (max-width: 759px) {
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .deck-nav { display: none; }
+  .shell-main { padding-bottom: calc(var(--size-icon-lg) + var(--space-6) + env(safe-area-inset-bottom)); }
+  main { padding: var(--space-4) var(--space-5); }
+  .tab-bar {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 6;
+    padding: var(--space-3) 0 calc(var(--space-3) + env(safe-area-inset-bottom));
+    background: var(--surface-bar);
+    border-top: var(--border-hair) solid var(--line);
+  }
+  .tab-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: var(--space-1);
+    min-height: 0;
+    padding: var(--space-2) 0;
+    font-size: var(--text-xs);
+    color: var(--ink-subtle);
+    background: transparent;
+    border: 0;
+  }
+  .tab-item:hover, button.tab-item:hover:not(:disabled) { text-decoration: none; color: var(--ink); background: transparent; border-color: transparent; }
+  .tab-item.on, button.tab-item.on:hover:not(:disabled) { color: var(--teal); }
+  .tab-icon { position: relative; display: inline-flex; }
+  .tab-icon .glyph { width: var(--size-icon-sm); height: var(--size-icon-sm); }
+  .tab-count {
+    position: absolute;
+    top: calc(var(--space-3) * -1);
+    right: calc(var(--space-5) * -1);
+    display: inline-grid;
+    place-items: center;
+    min-width: var(--size-badge);
+    height: var(--size-badge);
+    padding: 0 var(--space-2);
+    border-radius: var(--size-badge);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-strong);
+    color: var(--surface-sunken);
+    background: var(--danger);
+  }
+  .sheet-backdrop { display: block; position: fixed; inset: 0; z-index: 7; background: color-mix(in srgb, var(--surface-sunken) var(--mix-border-soft), transparent); }
+  .sheet {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 8;
+    max-height: 80vh;
+    overflow-y: auto;
+    padding: var(--space-6) var(--space-6) calc(var(--space-6) + env(safe-area-inset-bottom));
+    background: var(--surface-panel);
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    box-shadow: var(--shadow-pop);
+  }
+  .works-back { display: inline-flex; align-items: center; justify-content: center; }
+  .works-center > .works-head { flex-wrap: wrap; }
+  .works-stats { order: 9; flex-basis: 100%; padding-left: calc(var(--size-control) + var(--space-4)); }
+  .col-switch { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-2); background: var(--surface-panel); border-radius: var(--radius-card); }
+  .col-switch-item { min-height: var(--size-control); padding: 0 var(--space-2); font-size: var(--text-sm); color: var(--ink-muted); background: transparent; border: 0; }
+  .col-switch-item.on, .col-switch-item.on:hover:not(:disabled) { color: var(--on-accent); background: var(--accent); }
+  .works-center .board { overflow-x: visible; }
+  .works-center .column { min-width: 0; }
+  .works-center .column:not(.picked) { display: none; }
+  .works-center .column-heading { display: none; }
+  .works-split.bot-open .bot-pane { width: 100vw; }
+  .plates { grid-template-columns: minmax(0, 1fr); }
+}
+

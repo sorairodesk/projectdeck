@@ -1,0 +1,191 @@
+//! 送る欄で押した文を、押した順に1つずつサービスへ送るための待ち行列。
+//!
+//! 送っている途中でも、次の文を書いて押せる。並行して送ると届く順が入れ替わることがあるので、
+//! 前の文の結果を待ってから次を送る。鍵（`idempotency_key`）は押したときに決め、送り直しでも
+//! 同じ鍵を使うので、結果が分からないまま送り直してもサービスは二重に受け取らない。
+
+use std::collections::VecDeque;
+
+use deck_api::{AttachmentId, IdempotencyKey};
+
+/// まだサービスが受け取っていない文1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pending {
+    pub text: String,
+    /// 添える画像（上げ済みのもの）。
+    pub attachments: Vec<AttachmentId>,
+    pub key: IdempotencyKey,
+}
+
+/// 順番待ちの一覧の取り直しで、どの応答を画面に当てるかを決める番号。
+///
+/// 当てた応答より後に頼んだものは、さらに後の要求が出ていても当てる。最後の要求の応答だけを使うと、
+/// 出来事が応答より短い間隔で続くあいだは一度も当たらず、渡した発言が欄に残る。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fetches {
+    asked: u64,
+    applied: u64,
+}
+
+impl Fetches {
+    /// 要求を出すときに呼び、返った番号を [`Fetches::accept`] に渡す。
+    pub fn ask(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+
+    /// 応答を当ててよいか。当てた応答より古い要求のものは当てない。
+    pub fn accept(&mut self, ticket: u64) -> bool {
+        let newer = ticket > self.applied;
+        if newer {
+            self.applied = ticket;
+        }
+        newer
+    }
+
+    /// 持ち主が替わったときに呼ぶ。それまでの要求の応答は当てない。
+    pub fn forget(&mut self) {
+        self.applied = self.asked;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outbox {
+    items: VecDeque<Pending>,
+    /// 先頭の文を送れなかった理由。あるあいだは、送り直すまで次を送らない。
+    failed: Option<String>,
+}
+
+impl Outbox {
+    pub fn push(&mut self, text: String, key: IdempotencyKey) {
+        self.push_with(text, Vec::new(), key);
+    }
+
+    /// 画像を添えた文を並べる。
+    pub fn push_with(&mut self, text: String, attachments: Vec<AttachmentId>, key: IdempotencyKey) {
+        self.items.push_back(Pending {
+            text,
+            attachments,
+            key,
+        });
+    }
+
+    /// 次に送る文。送れなかった文があれば、送り直すまで `None`。
+    pub fn next(&self) -> Option<Pending> {
+        match self.failed {
+            Some(_) => None,
+            None => self.items.front().cloned(),
+        }
+    }
+
+    /// 先頭の文をサービスが受け取った。
+    pub fn sent(&mut self) {
+        self.items.pop_front();
+        self.failed = None;
+    }
+
+    /// 先頭の文を送れなかった。残りも止める。
+    pub fn fail(&mut self, reason: String) {
+        self.failed = Some(reason);
+    }
+
+    /// 止めた文を、同じ鍵で送り直す。
+    pub fn retry(&mut self) {
+        self.failed = None;
+    }
+
+    /// 送るのをやめる。残っていた文を、押した順に空行でつないで返す（送る欄に書き戻す）。
+    pub fn discard(&mut self) -> String {
+        self.failed = None;
+        let texts: Vec<String> = self.items.drain(..).map(|p| p.text).collect();
+        texts.join("\n\n")
+    }
+
+    /// 送る待ちの文と、添える画像の数。
+    pub fn texts(&self) -> Vec<(String, usize)> {
+        self.items
+            .iter()
+            .map(|p| (p.text.clone(), p.attachments.len()))
+            .collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn failed(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(text: &str) -> IdempotencyKey {
+        IdempotencyKey(text.into())
+    }
+
+    #[test]
+    fn a_response_is_applied_even_while_newer_requests_are_out() {
+        let mut fetches = Fetches::default();
+        let first = fetches.ask();
+        let second = fetches.ask();
+        // 後の要求が出ていても、届いた順に当てる。
+        assert!(fetches.accept(first));
+        let third = fetches.ask();
+        assert!(fetches.accept(third));
+        // 追い越された古い応答は当てない。
+        assert!(!fetches.accept(second));
+    }
+
+    #[test]
+    fn responses_for_the_previous_owner_are_dropped() {
+        let mut fetches = Fetches::default();
+        let old = fetches.ask();
+        fetches.forget();
+        let new = fetches.ask();
+        assert!(!fetches.accept(old));
+        assert!(fetches.accept(new));
+    }
+
+    #[test]
+    fn sends_in_the_order_pressed() {
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        outbox.push("二つ目".into(), key("k2"));
+        assert_eq!(outbox.next().unwrap().text, "一つ目");
+        // 結果を待っているあいだに押した文は、後ろに並ぶ。
+        outbox.push("三つ目".into(), key("k3"));
+        outbox.sent();
+        assert_eq!(outbox.next().unwrap().text, "二つ目");
+        outbox.sent();
+        outbox.sent();
+        assert!(outbox.is_empty());
+        assert_eq!(outbox.next(), None);
+    }
+
+    #[test]
+    fn keeps_the_images_with_their_text() {
+        let mut outbox = Outbox::default();
+        outbox.push_with("見て".into(), vec![AttachmentId("a1".into())], key("k1"));
+        assert_eq!(outbox.texts(), [("見て".to_string(), 1)]);
+        assert_eq!(outbox.next().unwrap().attachments.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_holds_the_rest_and_retries_with_the_same_key() {
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        outbox.push("二つ目".into(), key("k2"));
+        outbox.fail("つながらない".into());
+        assert_eq!(outbox.next(), None);
+        assert_eq!(outbox.failed(), Some("つながらない"));
+        outbox.retry();
+        assert_eq!(outbox.next().unwrap().key, key("k1"));
+        outbox.fail("つながらない".into());
+        assert_eq!(outbox.discard(), "一つ目\n\n二つ目");
+        assert!(outbox.is_empty());
+        assert_eq!(outbox.failed(), None);
+    }
+}

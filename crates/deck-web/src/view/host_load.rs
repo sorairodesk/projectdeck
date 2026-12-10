@@ -1,0 +1,324 @@
+//! 「稼働状況」の画面。ホストごとの空き（サービスの PC と SSH で入れる端末。30秒ごと）と、サービスの PC の
+//! CPU・メモリ・GPU・ディスク、Deck が動かしているもの（セッション・CI・そのほか）の使用量（5秒ごと）を出す。
+
+use std::collections::HashMap;
+
+use deck_api::{HostCapacityList, HostStatus, ProjectId};
+use leptos::prelude::*;
+
+use crate::client;
+use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
+use crate::sync::Shared;
+use crate::view::orca::{Polled, poll};
+use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
+use crate::view::time::utc_offset_secs;
+
+/// 取り直す間隔（秒）。
+const EVERY_SECS: u32 = 5;
+/// ホストごとの空きを取り直す間隔（秒）。サービスは約1分ごとに測る。
+const CAPACITY_EVERY_SECS: u32 = 30;
+
+#[component]
+pub fn LoadPage(shared: Shared) -> impl IntoView {
+    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    let polled: Polled<HostStatus> = poll(EVERY_SECS, saver, client::fetch_host_status);
+    let Polled {
+        loaded,
+        again,
+        clock,
+        ..
+    } = polled;
+    let names = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| {
+                    s.projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect::<HashMap<ProjectId, String>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    let head = move || {
+        loaded.data.with(|d| {
+            d.as_ref().map(|status| {
+                let host = status
+                    .host_name
+                    .clone()
+                    .unwrap_or_else(|| status.host.0.clone());
+                (
+                    host,
+                    host_load::clock(status.generated_at, utc_offset_secs()),
+                )
+            })
+        })
+    };
+
+    view! {
+        <div class="load-page">
+            <PageHead>
+                <PageTitle>"稼働状況"</PageTitle>
+                <span class="load-updated">
+                    {move || head().map(|(host, at)| view! {
+                        <span class="load-host">{host}</span>
+                        <span>"更新 "<b>{at}</b></span>
+                    })}
+                    <span class="weak">
+                        {move || if saver.get() { "通信を抑えるモードでは自動で取り直しません" } else { "5秒ごと" }}
+                    </span>
+                    <button type="button" class="button" on:click=move |_| again.update(|n| *n += 1)>"取り直す"</button>
+                </span>
+            </PageHead>
+            <HostCapacityPanel saver names />
+            {move || loaded.error.get().map(|error| view! {
+                <Notice kind=NoticeKind::Error>{format!("稼働状況を読めません：{error}")}</Notice>
+            })}
+            {move || loaded.data.with(|d| d.as_ref().and_then(|s| s.note.clone())).map(|note| view! {
+                <Notice kind=NoticeKind::Warn>{note}</Notice>
+            })}
+            {move || match loaded.data.get() {
+                None => loaded.error.with(Option::is_none).then(|| view! { <Loading /> }).into_any(),
+                Some(status) => {
+                    let rows = host_load::resource_rows(&status);
+                    let (running, queued) = status.job_counts();
+                    let jobs = names.with(|names| host_load::job_rows(&status, names, clock.get()));
+                    view! {
+                        <section class="load-panel" data-ui="load-resources">
+                            {rows.into_iter().map(resource_row).collect_view()}
+                            <Legend />
+                        </section>
+                        <section class="load-jobs" data-ui="load-jobs">
+                            <div class="load-jobs-head">
+                                <SectionTitle>"Deck が動かしているもの"</SectionTitle>
+                                <span class="weak">{format!("動作中 {running}")}</span>
+                                {(queued > 0).then(|| view! { <span class="weak">{format!("順番待ち {queued}")}</span> })}
+                            </div>
+                            <JobTable rows=jobs />
+                        </section>
+                    }
+                    .into_any()
+                }
+            }}
+        </div>
+    }
+}
+
+/// ホストごとの空き。ホストが1台（サービスの PC だけ）で企画の置き場もなければ出さない。
+#[component]
+fn HostCapacityPanel(saver: Memo<bool>, names: Memo<HashMap<ProjectId, String>>) -> impl IntoView {
+    let polled: Polled<HostCapacityList> =
+        poll(CAPACITY_EVERY_SECS, saver, client::fetch_host_capacity);
+    let loaded = polled.loaded;
+    move || {
+        loaded.data.get().and_then(|list| {
+            if list.hosts.len() < 2 && list.projects.is_empty() {
+                return None;
+            }
+            let rows = host_load::capacity_rows(&list, utc_offset_secs());
+            let pools = names.with(|names| host_load::pool_lines(&list, names));
+            Some(view! {
+                <section class="load-capacity" data-ui="load-capacity">
+                    <SectionTitle>"ホストごとの空き"</SectionTitle>
+                    <div class="load-table">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>"ホスト"</th>
+                                    <th>"CPU"</th>
+                                    <th>"作業フォルダのディスク"</th>
+                                    <th class="num">"作業"</th>
+                                    <th>"CI"</th>
+                                </tr>
+                            </thead>
+                            <tbody>{rows.into_iter().map(capacity_row).collect_view()}</tbody>
+                        </table>
+                    </div>
+                    {(!pools.is_empty()).then(|| view! {
+                        <div class="load-pools">
+                            <span class="weak">"企画の置き場"</span>
+                            {pools.into_iter().map(|line| view! { <span>{line}</span> }).collect_view()}
+                        </div>
+                    })}
+                </section>
+            })
+        })
+    }
+}
+
+fn capacity_row(row: CapacityRow) -> impl IntoView {
+    let CapacityRow {
+        key,
+        name,
+        service,
+        stale,
+        cpu,
+        disk,
+        mount,
+        low_disk,
+        work_sessions,
+        runner,
+        error,
+    } = row;
+    let unreachable = stale.is_some();
+    view! {
+        <tr class:load-unreachable=unreachable data-ui="load-capacity-host" data-ui-key=key>
+            <td class="load-job-name">
+                <b>{name}</b>
+                {service.then(|| view! { <span class="badge">"サービスの PC"</span> })}
+                {stale.map(|text| view! { <span class="load-stale" title=error>{text}</span> })}
+            </td>
+            <td>{cpu}</td>
+            <td class:load-low=low_disk>
+                {disk}
+                {mount.map(|m| view! { <span class="weak load-mono">{m}</span> })}
+            </td>
+            <td class="num">{work_sessions}</td>
+            <td>{runner}</td>
+        </tr>
+    }
+}
+
+fn resource_row(row: ResourceRow) -> impl IntoView {
+    let ResourceRow {
+        key,
+        name,
+        model,
+        facts,
+        bar,
+        sub_bar,
+        free,
+        side,
+    } = row;
+    view! {
+        <div class="load-row" data-ui="load-row" data-ui-key=key>
+            <div class="load-meta">
+                <div class="load-name">
+                    <b>{name}</b>
+                    {model.map(|m| view! { <span class="weak">{m}</span> })}
+                </div>
+                <div class="load-facts">
+                    {facts
+                        .into_iter()
+                        .map(|(label, value)| view! {
+                            <span>{label}" "<b class="load-value">{value}</b></span>
+                        })
+                        .collect_view()}
+                </div>
+            </div>
+            <div class="load-bars">
+                {bar_view(bar, "load-bar")}
+                {sub_bar.map(|bar| bar_view(bar, "load-bar load-bar-sub"))}
+            </div>
+            <div class="load-free">
+                <div><b class="load-big">{free.0}</b>" "<span class="load-of">{free.1}</span></div>
+                {side.map(|text| view! { <div class="load-of">{text}</div> })}
+            </div>
+        </div>
+    }
+}
+
+fn bar_view(bar: Bar, class: &'static str) -> impl IntoView {
+    let over = bar.over;
+    view! {
+        <div class=class class:load-over=over role="img">
+            {bar
+                .segments
+                .into_iter()
+                .map(|(segment, permille)| {
+                    let width = format!("width: {}.{}%", permille / 10, permille % 10);
+                    view! { <span class=segment.class() style=width></span> }
+                })
+                .collect_view()}
+        </div>
+    }
+}
+
+#[component]
+fn Legend() -> impl IntoView {
+    let item = |segment: Segment, text: &'static str| {
+        view! { <span><i class=format!("load-swatch {}", segment.class())></i>{text}</span> }
+    };
+    view! {
+        <div class="load-legend">
+            {item(Segment::Deck, "Deck の使用")}
+            {item(Segment::Others, "ほかの使用")}
+            {item(Segment::Used, "使用")}
+            <span><i class="load-swatch load-over-swatch"></i>"9割以上"</span>
+            <span><i class="load-swatch load-free-swatch"></i>"空き"</span>
+        </div>
+    }
+}
+
+#[component]
+fn JobTable(rows: Vec<JobRow>) -> impl IntoView {
+    if rows.is_empty() {
+        return view! { <p class="weak">"Deck が動かしているものはありません。"</p> }.into_any();
+    }
+    view! {
+        <div class="load-table">
+            <table>
+                <thead>
+                    <tr>
+                        <th>"状態"</th>
+                        <th>"種類"</th>
+                        <th>"名前"</th>
+                        <th class="num">"CPU（コア）"</th>
+                        <th class="num">"メモリ GB"</th>
+                        <th class="num">"VRAM GB"</th>
+                        <th class="num">"プロセス"</th>
+                        <th class="num">"時間"</th>
+                        <th>"重いコマンド"</th>
+                        <th class="num">"pid"</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows.into_iter().map(job_row).collect_view()}
+                </tbody>
+            </table>
+        </div>
+    }
+    .into_any()
+}
+
+fn job_row(row: JobRow) -> impl IntoView {
+    let JobRow {
+        key,
+        state,
+        state_text,
+        kind_text,
+        label,
+        href,
+        project,
+        remote,
+        cpu,
+        memory,
+        gpu,
+        processes,
+        elapsed,
+        busiest,
+        pid,
+    } = row;
+    let name = match href {
+        Some(href) => view! { <a href=href>{label}</a> }.into_any(),
+        None => view! { <span>{label}</span> }.into_any(),
+    };
+    view! {
+        <tr class=state.class() data-ui="load-job" data-ui-key=key>
+            <td class="load-state">{state_text}</td>
+            <td><span class="badge">{kind_text}</span></td>
+            <td class="load-job-name">
+                {name}
+                {project.map(|p| view! { <span class="weak">{p}</span> })}
+                {remote.map(|h| view! { <span class="weak">{format!("{h} で動作")}</span> })}
+            </td>
+            <td class="num">{cpu}</td>
+            <td class="num">{memory}</td>
+            <td class="num">{gpu}</td>
+            <td class="num">{processes}</td>
+            <td class="num">{elapsed}</td>
+            <td class="load-mono">{busiest.unwrap_or_else(|| "—".to_owned())}</td>
+            <td class="num load-mono">{pid}</td>
+        </tr>
+    }
+}

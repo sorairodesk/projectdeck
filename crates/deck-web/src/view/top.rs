@@ -1,0 +1,205 @@
+//! どの画面にも出す右上の道具（要素を選ぶ部品と更新）と、本文の上の知らせ。
+//! 企画へは左の欄（スマホ幅では下のタブの Deck）から移る。全体の画面と通信の設定は、
+//! 決めた画面の形のとおり左の欄の「その他」に置く（view/nav.rs）。
+
+use deck_api::{FetchState, StateSnapshot};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::base::Connection;
+use crate::cards;
+use crate::client;
+use crate::deck;
+use crate::sync::Shared;
+use crate::view::parts::{Notice, NoticeKind};
+use crate::view::pick::{Pick, PickButton};
+use crate::view::time::{now, utc_offset_secs};
+
+/// 更新の操作の状態。上のバーと知らせの両方から読むので、画面の外で1つだけ持つ。
+#[derive(Clone, Copy)]
+pub struct Refresh {
+    pub running: RwSignal<bool>,
+    pub error: RwSignal<Option<String>>,
+    /// 取り直さなかったときの、サービスの説明。
+    pub skipped: RwSignal<Option<String>>,
+}
+
+impl Refresh {
+    pub fn new() -> Self {
+        Self {
+            running: RwSignal::new(false),
+            error: RwSignal::new(None),
+            skipped: RwSignal::new(None),
+        }
+    }
+
+    /// GitHub の取り直しをサービスに頼む。変わった内容は出来事のストリームで届く。
+    /// 取得の失敗は、応答の状態を手元に当てて取得元の知らせに出す。
+    fn start(self, snapshot: RwSignal<Option<StateSnapshot>>) {
+        if self.running.get_untracked() {
+            return;
+        }
+        self.running.set(true);
+        self.skipped.set(None);
+        spawn_local(async move {
+            match client::refresh_sources().await {
+                Ok(status) => {
+                    self.error.set(None);
+                    // 取得できた状態の説明は、取り直さなかったことだけ。失敗は取得元の知らせに出る。
+                    if status.state == FetchState::Ok {
+                        self.skipped.set(status.message.clone());
+                    }
+                    snapshot.update(|s| {
+                        if let Some(s) = s {
+                            deck::put_source(s, status);
+                        }
+                    });
+                }
+                Err(error) => self.error.set(Some(error.to_string())),
+            }
+            self.running.set(false);
+        });
+    }
+}
+
+/// 循環する矢印（更新）。Feather の refresh-cw と同じ線画。
+fn refresh_icon() -> impl IntoView {
+    view! {
+        <svg class="glyph" viewBox="0 0 24 24" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10" />
+            <polyline points="1 20 1 14 7 14" />
+            <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+        </svg>
+    }
+}
+
+/// 右上の道具。案C のとおり、照準（UI pick）と更新だけを置く。歯車のメニューの中身は左の欄の「その他」へ移した。
+#[component]
+pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick) -> impl IntoView {
+    let Shared {
+        snapshot,
+        connection,
+        ..
+    } = shared;
+    let fetching = move || refresh.running.get() || connection.get() == Connection::Connecting;
+    view! {
+        <header class="top" data-ui="top-bar">
+            <div class="top-end">
+                {move || matches!(connection.get(), Connection::Offline(_)).then(|| {
+                    view! {
+                        <button
+                            type="button"
+                            class="link-state offline"
+                            title="今すぐつなぐ"
+                            on:click=move |_| shared.connect_now.update(|n| *n = n.wrapping_add(1))
+                        >
+                            "オフライン"
+                        </button>
+                    }
+                })}
+                <Show when=fetching>
+                    <span class="spinner" role="progressbar" aria-label="取得中"></span>
+                </Show>
+                <PickButton pick=pick />
+                <button
+                    type="button"
+                    class="icon-button"
+                    title="更新"
+                    aria-label="更新"
+                    on:click=move |_| refresh.start(snapshot)
+                    disabled=move || refresh.running.get()
+                >
+                    {refresh_icon()}
+                </button>
+            </div>
+        </header>
+    }
+}
+
+/// 本文の上の知らせ。オフラインと GitHub Projects への書き込みの停止（琥珀）、取得の失敗と
+/// 取得元ごとの失敗（赤）、取り直さなかったこと。
+#[component]
+pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
+    let Shared {
+        snapshot,
+        cached,
+        connection,
+        retry_in,
+        connect_now,
+        ..
+    } = shared;
+    // 前回保存した状態を出していて、まだつながっていない（つながらずにオフラインになったら下の知らせに任せる）。
+    let from_cache = move || {
+        (cached.get() && connection.get() == Connection::Connecting)
+            .then(|| {
+                snapshot.with(|s| {
+                    s.as_ref().map(|s| {
+                        format!(
+                            "前回 {} の状態を表示しています。つないでいます。",
+                            cards::clock(s.generated_at, now(), utc_offset_secs())
+                        )
+                    })
+                })
+            })
+            .flatten()
+            .map(|text| view! { <p class="notice" role="status">{text}</p> })
+    };
+    let offline = move || match connection.get() {
+        Connection::Offline(reason) => {
+            let shown = snapshot.with(|s| match s {
+                Some(s) => format!(
+                    "{} に取得した内容を表示しています。",
+                    cards::clock(s.generated_at, now(), utc_offset_secs())
+                ),
+                None => "まだ何も取得できていません。".to_owned(),
+            });
+            Some(view! {
+                <Notice kind=NoticeKind::Warn title=reason>
+                    {format!("オフライン：サービスに届きません。{shown}")}
+                    {move || retry_in.get().map(|n| format!("{n}秒後にもう一度つなぎます。"))}
+                    <button
+                        type="button"
+                        class="notice-action"
+                        on:click=move |_| connect_now.update(|n| *n = n.wrapping_add(1))
+                    >
+                        "今すぐつなぐ"
+                    </button>
+                </Notice>
+            })
+        }
+        _ => None,
+    };
+    let failures = Memo::new(move |_| {
+        snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| cards::source_failures(s, now(), utc_offset_secs()))
+                .unwrap_or_default()
+        })
+    });
+    let held = Memo::new(move |_| snapshot.with(|s| s.as_ref().and_then(cards::held_writes)));
+    view! {
+        {from_cache}
+        {offline}
+        {move || {
+            refresh.skipped.get().map(|text| {
+                view! { <p class="notice" role="status">{text}</p> }
+            })
+        }}
+        {move || {
+            held.get()
+                .map(|text| view! { <Notice kind=NoticeKind::Warn>{text}</Notice> })
+        }}
+        {move || {
+            refresh.error.get().map(|error| {
+                view! { <Notice kind=NoticeKind::Error>{format!("取得に失敗しました：{error}")}</Notice> }
+            })
+        }}
+        {move || {
+            failures
+                .get()
+                .into_iter()
+                .map(|text| view! { <Notice kind=NoticeKind::Error>{text}</Notice> })
+                .collect_view()
+        }}
+    }
+}

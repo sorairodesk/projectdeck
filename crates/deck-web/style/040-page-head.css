@@ -1,0 +1,16 @@
+/* 画面の見出しの行（部品は view/parts.rs の PageHead）：戻るボタン、題名、操作 */
+.page-head, .works-head { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; min-height: var(--size-control); margin-bottom: var(--space-2); }
+.crumb, .works-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xl); color: var(--ink); }
+.works-name { flex: 0 1 auto; }
+/* 見出しの行の戻るボタン。どの画面でも同じ幅と高さにし、長い名前は1行で切る */
+.page-head > a.button:first-child, .works-head > a.button:first-child {
+  display: inline-block;
+  width: var(--size-back);
+  height: var(--size-control);
+  line-height: calc(var(--size-control) - 2 * var(--border-hair));
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.page-head h1 { font-size: var(--text-lg); font-weight: var(--weight-strong); }
+

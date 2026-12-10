@@ -1,0 +1,218 @@
+//! 企画の「進捗」（履歴をチャットの形で出す画面）の、取ったページの持ち方。
+//!
+//! 何を履歴に入れ、どう1行にするかはサービスが決める（`GET /v2/projects/{project}/history`）。
+//! ここは、読み足したページをつなぐことと、チャットの向き（古いものを上、新しいものを下）に
+//! 並べることだけを行う。ブラウザにも通信にも依存しないので、native の試験で確かめる。
+
+use deck_api::{
+    HistoryContent, HistoryCursor, HistoryItem, ProjectHistory, ProjectId, ReportRoute, ThreadId,
+    percent_encode,
+};
+
+use crate::route;
+
+/// 1回に取る件数。
+pub const PAGE_SIZE: u32 = 30;
+
+/// `GET /v2/projects/{project}/history` のパス。`before` があれば、その位置より古いものを取る。
+pub fn api_path(project: &ProjectId, before: Option<&HistoryCursor>) -> String {
+    let path = route::api_path(ReportRoute::GetProjectHistory, &[&project.0]);
+    match before {
+        Some(before) => format!(
+            "{path}?before={}&limit={PAGE_SIZE}",
+            percent_encode(&before.0)
+        ),
+        None => format!("{path}?limit={PAGE_SIZE}"),
+    }
+}
+
+fn absorb_threads(history: &mut ProjectHistory, extra: Vec<deck_api::ThreadListItem>) {
+    for thread in extra {
+        match history.threads.iter_mut().find(|t| t.id == thread.id) {
+            Some(found) => *found = thread,
+            None => history.threads.push(thread),
+        }
+    }
+}
+
+/// 古いページを足す。続きがあるかと次の位置は、足したページの値にする。
+pub fn append_older(history: &mut ProjectHistory, older: ProjectHistory) {
+    history.has_more = older.has_more;
+    history.next_before = older.next_before;
+    let fresh: Vec<HistoryItem> = older
+        .items
+        .into_iter()
+        .filter(|item| !history.items.contains(item))
+        .collect();
+    history.items.extend(fresh);
+    absorb_threads(history, older.threads);
+}
+
+/// 最初のページを取り直した結果を、画面に出ている履歴と入れ替える。
+///
+/// 画面に出ている履歴が、取り直したページのいちばん古い項目を含み、それより古い項目まで持つときは、
+/// 古い分を残す（新しい項目が届いても、読み進めた分が消えないように）。つながらないときは、
+/// 取り直したページだけにする。
+pub fn refresh(shown: Option<ProjectHistory>, fresh: ProjectHistory) -> ProjectHistory {
+    let Some(shown) = shown else {
+        return fresh;
+    };
+    if !fresh.has_more {
+        return fresh;
+    }
+    let Some(oldest) = fresh.items.last() else {
+        return fresh;
+    };
+    let Some(at) = shown.items.iter().position(|item| item == oldest) else {
+        return fresh;
+    };
+    if at + 1 >= shown.items.len() {
+        return fresh;
+    }
+    let mut history = fresh;
+    history.has_more = shown.has_more;
+    history.next_before = shown.next_before;
+    history.items.extend(shown.items.into_iter().skip(at + 1));
+    absorb_threads(&mut history, shown.threads);
+    history
+}
+
+/// チャットの向きに並べる（古いものを上、新しいものを下）。
+pub fn chat_order(history: &ProjectHistory) -> Vec<HistoryItem> {
+    history.items.iter().rev().cloned().collect()
+}
+
+/// スレッドの題。履歴が持っていなければ `None`。
+pub fn thread_title<'a>(history: &'a ProjectHistory, thread: &ThreadId) -> Option<&'a str> {
+    history
+        .threads
+        .iter()
+        .find(|t| &t.id == thread)
+        .map(|t| t.title.as_str())
+}
+
+/// 項目を押したときに開く先。GitHub の Issue か PR なら外の URL、スレッドなら Deck の中の `href`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    External(String),
+    Inside(String),
+}
+
+pub fn target(item: &HistoryItem) -> Option<Target> {
+    match &item.content {
+        HistoryContent::Post(post) => Some(Target::Inside(route::thread_href(&post.thread))),
+        HistoryContent::Line(line) => line
+            .thread
+            .as_ref()
+            .map(|thread| Target::Inside(route::thread_href(thread)))
+            .or_else(|| line.url.clone().map(Target::External)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_api::{HistoryLine, HistoryLineKind, Timestamp};
+
+    fn line(secs: i64, text: &str) -> HistoryItem {
+        HistoryItem {
+            at: Timestamp::from_unix_secs(1_764_000_000 + secs).unwrap(),
+            content: HistoryContent::Line(HistoryLine {
+                kind: HistoryLineKind::Column,
+                text: text.into(),
+                url: Some(format!("https://example.invalid/{text}")),
+                work: None,
+                thread: None,
+            }),
+        }
+    }
+
+    fn page(items: Vec<HistoryItem>, next: Option<&str>) -> ProjectHistory {
+        ProjectHistory {
+            generated_at: Timestamp::from_unix_secs(1_764_000_100).unwrap(),
+            project: ProjectId("p".into()),
+            items,
+            threads: vec![],
+            has_more: next.is_some(),
+            next_before: next.map(|n| HistoryCursor(n.into())),
+        }
+    }
+
+    fn texts(history: &ProjectHistory) -> Vec<String> {
+        history
+            .items
+            .iter()
+            .map(|item| match &item.content {
+                HistoryContent::Line(line) => line.text.clone(),
+                HistoryContent::Post(post) => post.id.0.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_path_carries_the_cursor_encoded() {
+        let project = ProjectId("p d".into());
+        assert_eq!(
+            api_path(&project, None),
+            "/v2/projects/p%20d/history?limit=30"
+        );
+        let cursor = HistoryCursor("t12~p34.tp-a".into());
+        assert_eq!(
+            api_path(&project, Some(&cursor)),
+            format!(
+                "/v2/projects/p%20d/history?before={}&limit=30",
+                percent_encode("t12~p34.tp-a")
+            )
+        );
+    }
+
+    #[test]
+    fn older_pages_append_and_chat_order_puts_the_newest_last() {
+        let mut history = page(vec![line(9, "c"), line(8, "b")], Some("n1"));
+        append_older(&mut history, page(vec![line(8, "b"), line(7, "a")], None));
+        assert_eq!(texts(&history), ["c", "b", "a"]);
+        assert!(!history.has_more);
+        let order: Vec<_> = chat_order(&history)
+            .into_iter()
+            .map(|item| match item.content {
+                HistoryContent::Line(line) => line.text,
+                HistoryContent::Post(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!(order, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn refreshing_keeps_the_older_pages_when_they_connect() {
+        let mut shown = page(vec![line(9, "c"), line(8, "b")], Some("n1"));
+        append_older(&mut shown, page(vec![line(7, "a")], Some("n2")));
+        // 新しい項目が1件増えて、最初のページが d・c になった。
+        let fresh = page(vec![line(10, "d"), line(9, "c")], Some("m1"));
+        let merged = refresh(Some(shown.clone()), fresh);
+        assert_eq!(texts(&merged), ["d", "c", "b", "a"]);
+        assert_eq!(merged.next_before, Some(HistoryCursor("n2".into())));
+
+        // つながらない（間が抜ける）ときは、取り直したページだけにする。
+        let gap = page(vec![line(20, "x"), line(19, "y")], Some("m2"));
+        assert_eq!(texts(&refresh(Some(shown), gap)), ["x", "y"]);
+    }
+
+    #[test]
+    fn lines_open_github_and_posts_open_the_thread() {
+        assert_eq!(
+            target(&line(1, "a")),
+            Some(Target::External("https://example.invalid/a".into()))
+        );
+        let post = HistoryItem {
+            at: Timestamp::from_unix_secs(1_764_000_000).unwrap(),
+            content: HistoryContent::Line(HistoryLine {
+                kind: HistoryLineKind::Post,
+                text: "「題」本文".into(),
+                url: None,
+                work: None,
+                thread: Some(ThreadId("th1".into())),
+            }),
+        };
+        assert_eq!(target(&post), Some(Target::Inside("#/threads/th1".into())));
+    }
+}

@@ -1,0 +1,6 @@
+/* 続けて並んだツールの発言を畳んだ1行 */
+.quiet { list-style: none; }
+.quiet .posts { margin: 0; padding: 0; list-style: none; }
+.quiet .fold summary { color: var(--ink-subtle); }
+.quiet .spinner { margin-left: var(--space-3); vertical-align: middle; }
+
