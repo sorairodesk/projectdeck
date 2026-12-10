@@ -1,0 +1,510 @@
+use super::*;
+use crate::CommandOutput;
+use crate::testing::FakeRunner;
+
+const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt";
+const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
+const CHECKS: &str =
+    "gh pr list --repo o/r --state open --limit 1000 --json number,statusCheckRollup";
+
+fn board_line() -> String {
+    format!("gh api graphql --paginate --slurp -f {BOARD_QUERY} -f owner=o -F number=7")
+}
+
+fn rate_line() -> String {
+    format!("gh api graphql -f {RATE_QUERY}")
+}
+
+fn rate(remaining: u32) -> String {
+    serde_json::json!({"data": {"rateLimit": {"remaining": remaining, "resetAt": "2026-12-01T10:00:00Z"}}})
+        .to_string()
+}
+
+/// 利用枠が残っている状態の偽の `gh`。
+fn runner() -> FakeRunner {
+    FakeRunner::default().ok(&rate_line(), &rate(5000))
+}
+
+fn repo() -> RepoRef {
+    RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    }
+}
+
+fn config() -> ProjectConfig {
+    ProjectConfig {
+        id: ProjectId("deck".into()),
+        name: "Deck".into(),
+        column: Column::InProgress,
+        priority: Some(Priority::P1),
+        tags: vec![Tag("rebuild".into())],
+        repos: vec![repo()],
+        board: Some(GitHubBoard {
+            owner: "o".into(),
+            number: 7,
+        }),
+    }
+}
+
+fn issue(number: u32, state: &str, labels: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "number": number, "title": format!("t{number}"), "body": "本文", "state": state,
+        "labels": labels.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+        "updatedAt": "2026-12-01T09:00:00Z",
+    })
+}
+
+fn pr(number: u32, state: &str, draft: bool, body: &str, closes: &[u32]) -> serde_json::Value {
+    serde_json::json!({
+        "number": number, "url": format!("https://github.com/o/r/pull/{number}"),
+        "state": state, "isDraft": draft, "headRefOid": "abc", "body": body,
+        "closingIssuesReferences": closes.iter().map(|n| serde_json::json!(
+            {"number": n, "repository": {"name": "R", "owner": {"login": "O"}}}
+        )).collect::<Vec<_>>(),
+    })
+}
+
+fn board(items: &[(u32, Option<&str>)]) -> String {
+    let nodes: Vec<_> = items
+        .iter()
+        .map(|(number, status)| {
+            serde_json::json!({
+                "content": {"url": format!("https://github.com/O/R/issues/{number}")},
+                "fieldValueByName": status.map(|name| serde_json::json!({"name": name})),
+            })
+        })
+        // 下書きの項目（URL なし）が混ざっていても読み飛ばす。
+        .chain([serde_json::json!({"content": {}, "fieldValueByName": {"name": "Todo"}})])
+        .collect();
+    // 2ページに分けて、全部のページを読むことを確かめる。
+    let (first, rest) = nodes.split_at(nodes.len() / 2);
+    let page = |nodes: &[serde_json::Value]| serde_json::json!({"data": {"repositoryOwner": {"projectV2": {"items": {"nodes": nodes}}}}});
+    serde_json::json!([page(first), page(rest)]).to_string()
+}
+
+fn json(values: Vec<serde_json::Value>) -> String {
+    serde_json::Value::Array(values).to_string()
+}
+
+fn source(runner: FakeRunner) -> GitHubSource<FakeRunner> {
+    GitHubSource::with_runner(vec![config()], runner)
+}
+
+fn failing(code: i32, stderr: &str) -> Result<CommandOutput, SourceError> {
+    Ok(CommandOutput {
+        code: Some(code),
+        stdout: String::new(),
+        stderr: stderr.into(),
+    })
+}
+
+/// `IN_PROGRESS` は実行中の check run、ほかは終わった check run の結果。
+fn checks(number: u32, results: &[&str]) -> serde_json::Value {
+    let rollup: Vec<_> = results
+        .iter()
+        .map(|result| match *result {
+            "IN_PROGRESS" => serde_json::json!(
+                {"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}),
+            result => serde_json::json!(
+                {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": result}),
+        })
+        .collect();
+    serde_json::json!({"number": number, "statusCheckRollup": rollup})
+}
+
+#[test]
+fn ci_is_failed_over_pending_over_passed() {
+    let parse = |value: serde_json::Value| -> Option<CiState> {
+        let pr: PrChecks = serde_json::from_value(value).unwrap();
+        ci_state(&pr.status_check_rollup)
+    };
+    assert_eq!(parse(checks(1, &[])), None);
+    assert_eq!(
+        parse(checks(1, &["SUCCESS", "SKIPPED"])),
+        Some(CiState::Passed)
+    );
+    assert_eq!(
+        parse(checks(1, &["IN_PROGRESS", "FAILURE", "SUCCESS"])),
+        Some(CiState::Failed)
+    );
+    let status = |state: &str| {
+        parse(serde_json::json!({"number": 1,
+            "statusCheckRollup": [{"__typename": "StatusContext", "state": state}]}))
+    };
+    assert_eq!(status("PENDING"), Some(CiState::Pending));
+    assert_eq!(status("ERROR"), Some(CiState::Failed));
+}
+
+#[test]
+fn projects_come_from_config_without_calling_gh() {
+    let source = source(FakeRunner::default());
+    let projects = source.fetch_projects().unwrap().items;
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "Deck");
+    assert_eq!(projects[0].repos, [repo()]);
+    assert!(source.runner.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn works_get_column_priority_tags_and_pr() {
+    let runner = runner()
+        .ok(
+            &board_line(),
+            // 閉じた #3 は Project で In Progress のままでも Done になる。
+            &board(&[
+                (1, Some("In Progress")),
+                (2, Some("Preview")),
+                (3, Some("In Progress")),
+                (4, None),
+            ]),
+        )
+        .ok(
+            ISSUES,
+            &json(vec![
+                issue(1, "OPEN", &["priority:3", "priority:2", "feature"]),
+                issue(2, "OPEN", &["priority:9"]),
+                issue(3, "CLOSED", &[]),
+                issue(4, "OPEN", &[]),
+            ]),
+        )
+        .ok(
+            PRS,
+            &json(vec![pr(10, "OPEN", true, "Refs #1\nRefs #2", &[])]),
+        )
+        .ok(CHECKS, &json(vec![checks(10, &["SUCCESS", "IN_PROGRESS"])]));
+    let works = source(runner).fetch_works().unwrap().items;
+    let columns: Vec<_> = works.iter().map(|w| w.column).collect();
+    assert_eq!(
+        columns,
+        [
+            Column::InProgress,
+            Column::Preview,
+            Column::Done,
+            Column::Idea
+        ]
+    );
+    assert_eq!(works[0].priority, Some(Priority::P2));
+    assert_eq!(works[0].tags, [Tag("feature".into())]);
+    assert_eq!(works[1].priority, None);
+    assert_eq!(works[1].tags, [Tag("priority:9".into())]);
+    assert_eq!(works[0].pr.as_ref().unwrap().state, PrState::Draft);
+    assert_eq!(works[0].pr.as_ref().unwrap().ci, Some(CiState::Pending));
+    // 2つ目の Refs（親の Issue）には PR を付けない。
+    assert_eq!(works[1].pr, None);
+    assert_eq!(works[0].work.project, ProjectId("deck".into()));
+}
+
+#[test]
+fn pr_choice_prefers_closing_then_open_then_newest() {
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![
+        pr(10, "MERGED", false, "", &[1]),
+        pr(11, "OPEN", false, "refs #1", &[]),
+        pr(12, "CLOSED", false, "Refs #2", &[]),
+        pr(13, "MERGED", false, "Refs #2", &[]),
+        pr(14, "OPEN", false, "Refs #2", &[]),
+        pr(15, "OPEN", false, "Refs #2", &[]),
+    ]))
+    .unwrap();
+    let linked = link_prs(&repo(), &prs).unwrap();
+    assert_eq!(linked[&1].number, 10);
+    assert_eq!(linked[&2].number, 15);
+}
+
+#[test]
+fn closing_reference_of_another_repo_is_ignored() {
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![pr(10, "OPEN", false, "", &[1])])).unwrap();
+    let other = RepoRef {
+        owner: "o".into(),
+        name: "other".into(),
+    };
+    assert!(link_prs(&other, &prs).unwrap().is_empty());
+}
+
+#[test]
+fn first_refs_boundaries() {
+    assert_eq!(first_refs("Refs #12。"), Some(12));
+    assert_eq!(first_refs("関連: refs #3, #4"), Some(3));
+    assert_eq!(first_refs("Refs #abc\nRefs #5"), Some(5));
+    assert_eq!(first_refs("Refs 5"), None);
+    assert_eq!(first_refs("Refs #"), None);
+    assert_eq!(first_refs("Refs #99999999999"), None);
+    assert_eq!(first_refs(""), None);
+}
+
+#[test]
+fn unknown_status_fails() {
+    let runner = runner()
+        .ok(&board_line(), &board(&[(1, Some("Blocked"))]))
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(PRS, "[]");
+    assert!(matches!(
+        source(runner).fetch_works(),
+        Err(SourceError::Failed(message)) if message.contains("Blocked")
+    ));
+}
+
+#[test]
+fn list_at_limit_fails_and_below_limit_succeeds() {
+    let issues = |count: u32| json((1..=count).map(|n| issue(n, "OPEN", &[])).collect());
+    let runner = |count| {
+        self::runner()
+            .ok(&board_line(), &board(&[]))
+            .ok(ISSUES, &issues(count))
+            .ok(PRS, "[]")
+    };
+    assert_eq!(source(runner(999)).fetch_works().unwrap().items.len(), 999);
+    assert!(matches!(
+        source(runner(1000)).fetch_works(),
+        Err(SourceError::Failed(_))
+    ));
+}
+
+#[test]
+fn auth_errors_are_unauthorized() {
+    for (code, stderr, unauthorized) in [
+        (4, "To get started with GitHub CLI", true),
+        (1, "HTTP 401: Bad credentials", true),
+        (1, "please run: gh auth login", true),
+        (
+            1,
+            "error: your authentication token is missing required scopes [read:project]",
+            true,
+        ),
+        (1, "HTTP 502", false),
+    ] {
+        let runner = runner().respond(&board_line(), failing(code, stderr));
+        let error = source(runner).fetch_works().unwrap_err();
+        assert_eq!(
+            matches!(error, SourceError::Unauthorized(_)),
+            unauthorized,
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn runner_errors_are_passed_through() {
+    let timeout = SourceError::Failed("時間切れ".into());
+    let runner = runner().respond(&board_line(), Err(timeout.clone()));
+    assert_eq!(source(runner).fetch_works(), Err(timeout));
+}
+
+#[test]
+fn work_detail_includes_pr_body_and_files_from_all_pages() {
+    let runner = runner()
+        .ok(
+            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt",
+            &issue(1, "OPEN", &[]).to_string(),
+        )
+        .ok(&board_line(), &board(&[(1, Some("Todo"))]))
+        .ok(PRS, &json(vec![pr(10, "OPEN", false, "Refs #1", &[])]))
+        .ok(
+            "gh pr view 10 --repo o/r --json title,body,statusCheckRollup",
+            r#"{"title":"PR","body":"Refs #1"}"#,
+        )
+        .ok(
+            "gh api --paginate --slurp repos/o/r/pulls/10/files?per_page=100",
+            r#"[[{"filename":"a","additions":1,"deletions":0,"patch":"@@"}],
+                [{"filename":"b.png","additions":0,"deletions":0}]]"#,
+        );
+    let work = WorkRef {
+        project: ProjectId("deck".into()),
+        repo: repo(),
+        issue: IssueNumber(1),
+    };
+    let detail = source(runner).fetch_work_detail(&work).unwrap();
+    assert_eq!(detail.body_markdown, "本文");
+    assert_eq!(detail.summary.column, Column::Todo);
+    let pr = detail.pr.unwrap();
+    assert_eq!(pr.title, "PR");
+    let files: Vec<_> = pr
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.patch.is_some()))
+        .collect();
+    assert_eq!(files, [("a", true), ("b.png", false)]);
+}
+
+/// 1回の実行に時間をかけ、同時に動いた数の最大を数える偽の `gh`。
+struct SlowRunner {
+    inner: FakeRunner,
+    running: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl CommandRunner for SlowRunner {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let now = self.running.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let result = self.inner.run(program, args);
+        self.running.fetch_sub(1, SeqCst);
+        result
+    }
+}
+
+fn detail_runner(pr_for_issue: bool) -> FakeRunner {
+    let body = if pr_for_issue { "Refs #1" } else { "Refs #2" };
+    runner()
+        .ok(
+            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt",
+            &issue(1, "OPEN", &[]).to_string(),
+        )
+        .ok(&board_line(), &board(&[(1, Some("Todo"))]))
+        .ok(PRS, &json(vec![pr(10, "OPEN", false, body, &[])]))
+        .ok(
+            "gh pr view 10 --repo o/r --json title,body,statusCheckRollup",
+            r#"{"title":"PR","body":"Refs #1"}"#,
+        )
+        .ok(
+            "gh api --paginate --slurp repos/o/r/pulls/10/files?per_page=100",
+            r#"[[{"filename":"a","additions":1,"deletions":0,"patch":"@@"}]]"#,
+        )
+}
+
+fn work_1() -> WorkRef {
+    WorkRef {
+        project: ProjectId("deck".into()),
+        repo: repo(),
+        issue: IssueNumber(1),
+    }
+}
+
+#[test]
+fn work_detail_runs_gh_in_parallel_with_at_most_four_at_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let runner = SlowRunner {
+        inner: detail_runner(true),
+        running: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    };
+    let source = GitHubSource::with_runner(vec![config()], runner);
+    let started = std::time::Instant::now();
+    assert!(source.fetch_work_detail(&work_1()).unwrap().pr.is_some());
+    // 順に呼ぶと 5 回 × 100ms かかる。並べると、PR の一覧のあとに PR の本文と差分を並べた 2 段になる。
+    assert!(started.elapsed() < std::time::Duration::from_millis(400));
+    let peak = source.runner.peak.load(SeqCst);
+    assert!((2..=4).contains(&peak), "同時に動いた数: {peak}");
+}
+
+#[test]
+fn work_detail_without_linked_pr_skips_pr_calls() {
+    let source = source(detail_runner(false));
+    let detail = source.fetch_work_detail(&work_1()).unwrap();
+    assert!(detail.pr.is_none() && detail.summary.pr.is_none());
+    let calls = source.runner.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+}
+
+#[test]
+fn work_detail_failure_of_any_call_fails_the_whole_detail() {
+    let runner = detail_runner(true).respond(
+        "gh pr view 10 --repo o/r --json title,body,statusCheckRollup",
+        Err(SourceError::Failed("時間切れ".into())),
+    );
+    assert_eq!(
+        source(runner).fetch_work_detail(&work_1()),
+        Err(SourceError::Failed("時間切れ".into()))
+    );
+}
+
+#[test]
+fn work_detail_shares_the_board_fetch_and_works_refresh_it() {
+    let source = source(detail_runner(true));
+    let board_calls = |source: &GitHubSource<FakeRunner>| {
+        source
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| **line == board_line())
+            .count()
+    };
+    source.fetch_work_detail(&work_1()).unwrap();
+    source.fetch_work_detail(&work_1()).unwrap();
+    assert_eq!(
+        board_calls(&source),
+        1,
+        "30秒以内の2回目は board を取り直さない"
+    );
+    // 一覧の取得は必ず取り直し、その結果を詳細が使う。
+    let runner = detail_runner(true)
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(CHECKS, "[]");
+    let source = self::source(runner);
+    source.fetch_works().unwrap();
+    source.fetch_work_detail(&work_1()).unwrap();
+    assert_eq!(board_calls(&source), 1);
+}
+
+#[test]
+fn failed_board_fetch_is_not_kept() {
+    let failed = detail_runner(true).respond(&board_line(), Err(SourceError::Failed("x".into())));
+    let source = source(failed);
+    assert!(source.fetch_work_detail(&work_1()).is_err());
+    assert!(source.fetch_work_detail(&work_1()).is_err());
+    let calls = source.runner.calls.lock().unwrap();
+    assert_eq!(calls.iter().filter(|l| **l == board_line()).count(), 2);
+}
+
+#[test]
+fn work_detail_outside_config_does_not_call_gh() {
+    let source = source(FakeRunner::default());
+    let work = WorkRef {
+        project: ProjectId("other".into()),
+        repo: repo(),
+        issue: IssueNumber(1),
+    };
+    assert!(source.fetch_work_detail(&work).is_err());
+    assert!(source.runner.calls.lock().unwrap().is_empty());
+}
+
+/// 本物の `gh` でこのリポジトリ（sorairodesk/projectdeck）を読む。
+/// 手で `cargo test -p deck-sources -- --ignored` を流して確かめる。
+#[test]
+#[ignore = "本物の gh を呼ぶ"]
+fn real_gh_reads_project_deck() {
+    let repo = RepoRef {
+        owner: "sorairodesk".into(),
+        name: "projectdeck".into(),
+    };
+    let project = ProjectConfig {
+        id: ProjectId("project-deck".into()),
+        name: "Project Deck".into(),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        repos: vec![repo],
+        board: None,
+    };
+    let source = GitHubSource::new(vec![project]);
+    let works = source.fetch_works().unwrap().items;
+    assert!(!works.is_empty());
+    let with_pr = works.iter().find(|work| work.pr.is_some()).unwrap();
+    let detail = source.fetch_work_detail(&with_pr.work).unwrap();
+    assert!(!detail.pr.unwrap().files.is_empty());
+}
+
+#[test]
+fn low_rate_limit_defers_without_listing() {
+    let runner = FakeRunner::default().ok(&rate_line(), &rate(MIN_REMAINING - 1));
+    let source = source(runner);
+    assert!(matches!(
+        source.fetch_works(),
+        Err(SourceError::Failed(message))
+            if message.contains("延期") && message.contains("2026-12-01T10:00:00Z")
+    ));
+    assert_eq!(*source.runner.calls.lock().unwrap(), [rate_line()]);
+}
+
+#[test]
+fn missing_board_fails() {
+    let runner = runner().ok(&board_line(), r#"[{"data":{"repositoryOwner":null}}]"#);
+    assert!(matches!(
+        source(runner).fetch_works(),
+        Err(SourceError::Failed(message)) if message.contains("7 番")
+    ));
+}

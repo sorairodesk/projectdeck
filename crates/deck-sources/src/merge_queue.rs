@@ -1,0 +1,525 @@
+//! マージキューが GitHub に対して行う読み書き（`gh api`）。呼んでよいのは deck-service のマージキュー
+//! だけで、キューに入れる PR（`auto_enqueue` では、入れる前に bot が読んで通した PR を含む）にだけ使う。
+//! merge は GitHub Actions のキューが行うので、ここにあるのはラベルの付け外しと読み取りだけ。
+//!
+//! 値は引数として渡し、シェルを通さない。本文の値は `-f`（そのままの文字列）で渡す。
+
+use deck_api::{PrState, RepoRef};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::command::{SystemRunner, stderr_excerpt};
+use crate::{CommandRunner, SourceError};
+
+/// キューが見る PR の今の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuePr {
+    pub number: u32,
+    pub title: String,
+    pub url: String,
+    pub state: PrState,
+    /// merge する先のブランチ。
+    pub base: String,
+    pub head_sha: String,
+    /// 付いているラベルの名前。
+    pub labels: Vec<String>,
+    /// merge されていれば、merge でできたコミット。
+    pub merge_sha: Option<String>,
+    /// PR の本文（なければ空）。開いている PR の一覧に入っているので、読み直さずに使える。
+    pub body: String,
+}
+
+/// bot が PR をレビューするときに読むもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewMaterial {
+    /// PR の本文。
+    pub body: String,
+    /// merge 先との unified diff。GitHub が大きすぎて出さないときは `None`。
+    pub diff: Option<String>,
+}
+
+/// マージキューの GitHub の操作。本物は [`GitHubMergeQueue`]、テストは
+/// [`crate::fake::FakeMergeQueueGitHub`]。
+pub trait MergeQueueGitHub: Send + Sync {
+    fn pr(&self, repo: &RepoRef, number: u32) -> Result<QueuePr, SourceError>;
+    /// merge 先が `base` の開いている PR（Draft も含む）。fork からの PR は入れない。定期の処理で
+    /// 1回に1度だけ読み、待っている件を合わせるのと、自動でキューに入れる（`auto_enqueue`）のに使う。
+    fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError>;
+    /// bot がレビューで読む本文と差分。`auto_enqueue` で bot がレビューするときだけ使う。
+    fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError>;
+    /// Draft の PR を Ready にする。bot がレビューで通した Draft の PR をキューに入れる前だけ使う。
+    fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError>;
+    /// `descendant` が `ancestor` と同じか、その先にあるか（`ancestor` を含むか）。短い sha でもよい。
+    fn contains(
+        &self,
+        repo: &RepoRef,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, SourceError>;
+    /// PR にラベルを付ける。GitHub Actions のキューに渡すときだけ使う。
+    fn add_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError>;
+    /// PR のラベルを外す。付いていなければ何もしない。GitHub Actions のキューから外すときだけ使う。
+    fn remove_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError>;
+    /// PR にこのラベルを付けたことが一度でもあるか（今は外れていても）。前の版の件を引き継ぐときだけ使う。
+    fn ever_labeled(&self, repo: &RepoRef, number: u32, label: &str) -> Result<bool, SourceError>;
+}
+
+#[derive(Deserialize)]
+struct ApiPr {
+    number: u32,
+    /// GraphQL で使う ID（Ready にするとき）。
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    body: Option<String>,
+    title: String,
+    html_url: String,
+    state: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
+    #[serde(default)]
+    labels: Vec<ApiLabel>,
+    base: ApiRef,
+    head: ApiHead,
+}
+
+#[derive(Deserialize)]
+struct ApiLabel {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ApiRef {
+    #[serde(rename = "ref")]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct ApiHead {
+    sha: String,
+    /// head のブランチがあるリポジトリ。fork が消えていると `null`。
+    #[serde(default)]
+    repo: Option<ApiRepo>,
+}
+
+#[derive(Deserialize)]
+struct ApiRepo {
+    full_name: String,
+}
+
+#[derive(Deserialize)]
+struct ApiCompare {
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct ApiEvent {
+    event: String,
+    #[serde(default)]
+    label: Option<ApiLabel>,
+}
+
+/// `gh api` の失敗。GitHub の HTTP の番号が分かれば持つ。
+struct ApiFailure {
+    status: Option<u16>,
+    message: String,
+}
+
+/// `gh api` を使う [`MergeQueueGitHub`]。
+pub struct GitHubMergeQueue {
+    runner: Box<dyn CommandRunner>,
+}
+
+impl Default for GitHubMergeQueue {
+    fn default() -> Self {
+        Self::with_runner(Box::new(SystemRunner::default()))
+    }
+}
+
+impl GitHubMergeQueue {
+    pub fn with_runner(runner: Box<dyn CommandRunner>) -> Self {
+        Self { runner }
+    }
+
+    /// `gh api` を呼ぶ。HTTP の失敗は [`ApiFailure`] で返し、起動できないなどは [`SourceError`]。
+    fn call<T: DeserializeOwned>(
+        &self,
+        args: &[&str],
+    ) -> Result<Result<T, ApiFailure>, SourceError> {
+        let mut full = vec!["api"];
+        full.extend_from_slice(args);
+        let output = self.runner.run("gh", &full)?;
+        let operation = args
+            .iter()
+            .find(|a| a.starts_with("repos/"))
+            .copied()
+            .unwrap_or("");
+        if output.code != Some(0) {
+            let excerpt = stderr_excerpt(&output);
+            if output.stderr.contains("HTTP 401") || output.stderr.contains("gh auth login") {
+                return Err(SourceError::Unauthorized(format!(
+                    "gh api {operation}: {excerpt}"
+                )));
+            }
+            return Ok(Err(ApiFailure {
+                status: http_status(&output.stderr),
+                message: excerpt,
+            }));
+        }
+        serde_json::from_str(&output.stdout)
+            .map(Ok)
+            .map_err(|error| {
+                SourceError::Failed(format!(
+                    "gh api {operation} の応答の形が想定と違う: {error}"
+                ))
+            })
+    }
+
+    /// HTTP の失敗も [`SourceError`] にする読み取り。
+    fn read<T: DeserializeOwned>(&self, path: &str) -> Result<T, SourceError> {
+        self.call(&[path])?
+            .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
+    }
+}
+
+/// `gh` のエラーの文にある `HTTP 422` などの番号。
+fn http_status(stderr: &str) -> Option<u16> {
+    let at = stderr.find("HTTP ")?;
+    stderr[at + 5..].get(..3)?.parse().ok()
+}
+
+fn pr_state(pr: &ApiPr) -> PrState {
+    match (pr.state.as_str(), pr.merged, pr.draft) {
+        (_, true, _) => PrState::Merged,
+        ("open", _, true) => PrState::Draft,
+        ("open", _, false) => PrState::Open,
+        _ => PrState::Closed,
+    }
+}
+
+fn repo_path(repo: &RepoRef) -> String {
+    format!("repos/{}/{}", repo.owner, repo.name)
+}
+
+fn queue_pr(pr: ApiPr) -> QueuePr {
+    let state = pr_state(&pr);
+    QueuePr {
+        number: pr.number,
+        state,
+        title: pr.title,
+        url: pr.html_url,
+        base: pr.base.name,
+        head_sha: pr.head.sha,
+        labels: pr.labels.into_iter().map(|l| l.name).collect(),
+        merge_sha: pr.merge_commit_sha.filter(|_| state == PrState::Merged),
+        body: pr.body.unwrap_or_default(),
+    }
+}
+
+impl MergeQueueGitHub for GitHubMergeQueue {
+    fn pr(&self, repo: &RepoRef, number: u32) -> Result<QueuePr, SourceError> {
+        let pr: ApiPr = self.read(&format!("{}/pulls/{number}", repo_path(repo)))?;
+        Ok(queue_pr(pr))
+    }
+
+    fn open_prs(&self, repo: &RepoRef, base: &str) -> Result<Vec<QueuePr>, SourceError> {
+        let prs: Vec<ApiPr> = self.read(&format!(
+            "{}/pulls?state=open&base={base}&per_page=100",
+            repo_path(repo)
+        ))?;
+        let name = format!("{}/{}", repo.owner, repo.name);
+        Ok(prs
+            .into_iter()
+            .filter(|pr| {
+                pr.head
+                    .repo
+                    .as_ref()
+                    .is_some_and(|r| r.full_name.eq_ignore_ascii_case(&name))
+            })
+            .map(queue_pr)
+            .collect())
+    }
+
+    fn review_material(&self, repo: &RepoRef, number: u32) -> Result<ReviewMaterial, SourceError> {
+        let path = format!("{}/pulls/{number}", repo_path(repo));
+        let pr: ApiPr = self.read(&path)?;
+        let output = self.runner.run(
+            "gh",
+            &["api", &path, "-H", "Accept: application/vnd.github.diff"],
+        )?;
+        let diff = if output.code == Some(0) {
+            Some(output.stdout)
+        } else if output.stderr.contains("HTTP 401") || output.stderr.contains("gh auth login") {
+            return Err(SourceError::Unauthorized(format!(
+                "gh api {path}: {}",
+                stderr_excerpt(&output)
+            )));
+        } else if matches!(http_status(&output.stderr), Some(406 | 422)) {
+            // 差分が GitHub の出せる大きさを超えている。
+            None
+        } else {
+            return Err(SourceError::Failed(format!(
+                "gh api {path}（差分）: {}",
+                stderr_excerpt(&output)
+            )));
+        };
+        Ok(ReviewMaterial {
+            body: pr.body.unwrap_or_default(),
+            diff,
+        })
+    }
+
+    fn mark_ready(&self, repo: &RepoRef, number: u32) -> Result<(), SourceError> {
+        let path = format!("{}/pulls/{number}", repo_path(repo));
+        let pr: ApiPr = self.read(&path)?;
+        if pr.node_id.is_empty() {
+            return Err(SourceError::Failed(format!(
+                "gh api {path}: node_id がない"
+            )));
+        }
+        let query = "query=mutation($id: ID!) { markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { isDraft } } }";
+        let id = format!("id={}", pr.node_id);
+        let reply: serde_json::Value =
+            self.call(&["graphql", "-f", query, "-f", &id])?
+                .map_err(|failure| {
+                    SourceError::Failed(format!(
+                        "#{number} を Ready にできない: {}",
+                        failure.message
+                    ))
+                })?;
+        if reply["data"]["markPullRequestReadyForReview"]["pullRequest"]["isDraft"] == false {
+            Ok(())
+        } else {
+            Err(SourceError::Failed(format!(
+                "#{number} を Ready にできない: {}",
+                reply["errors"]
+            )))
+        }
+    }
+
+    fn contains(
+        &self,
+        repo: &RepoRef,
+        ancestor: &str,
+        descendant: &str,
+    ) -> Result<bool, SourceError> {
+        let compare: ApiCompare = self.read(&format!(
+            "{}/compare/{ancestor}...{descendant}",
+            repo_path(repo)
+        ))?;
+        Ok(matches!(compare.status.as_str(), "identical" | "ahead"))
+    }
+
+    fn add_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
+        let path = format!("{}/issues/{number}/labels", repo_path(repo));
+        let value = format!("labels[]={label}");
+        self.call::<serde_json::Value>(&["-X", "POST", &path, "-f", &value])?
+            .map(|_| ())
+            .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
+    }
+
+    fn remove_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
+        let path = format!("{}/issues/{number}/labels/{label}", repo_path(repo));
+        match self.call::<serde_json::Value>(&["-X", "DELETE", &path])? {
+            Ok(_) => Ok(()),
+            Err(failure) if failure.status == Some(404) => Ok(()),
+            Err(failure) => Err(SourceError::Failed(format!(
+                "gh api {path}: {}",
+                failure.message
+            ))),
+        }
+    }
+
+    fn ever_labeled(&self, repo: &RepoRef, number: u32, label: &str) -> Result<bool, SourceError> {
+        // 出来事は古い順に並ぶ。100件を超える PR はまれなので、1ページ目だけを見る。
+        let events: Vec<ApiEvent> = self.read(&format!(
+            "{}/issues/{number}/events?per_page=100",
+            repo_path(repo)
+        ))?;
+        Ok(events
+            .iter()
+            .any(|e| e.event == "labeled" && e.label.as_ref().is_some_and(|l| l.name == label)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::CommandOutput;
+
+    /// 決めた応答を順に返し、呼ばれた引数を覚える。
+    #[derive(Clone, Default)]
+    struct Script {
+        replies: Arc<Mutex<Vec<CommandOutput>>>,
+        calls: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl CommandRunner for Script {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+            assert_eq!(program, "gh");
+            self.calls
+                .lock()
+                .unwrap()
+                .push(args.iter().map(|a| a.to_string()).collect());
+            Ok(self.replies.lock().unwrap().remove(0))
+        }
+    }
+
+    fn ok(stdout: &str) -> CommandOutput {
+        CommandOutput {
+            code: Some(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    fn fail(stderr: &str) -> CommandOutput {
+        CommandOutput {
+            code: Some(1),
+            stdout: String::new(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn queue(replies: Vec<CommandOutput>) -> (GitHubMergeQueue, Script) {
+        let script = Script::default();
+        *script.replies.lock().unwrap() = replies;
+        (
+            GitHubMergeQueue::with_runner(Box::new(script.clone())),
+            script,
+        )
+    }
+
+    fn repo() -> RepoRef {
+        RepoRef {
+            owner: "example".into(),
+            name: "project-deck".into(),
+        }
+    }
+
+    #[test]
+    fn reads_a_draft_pr() {
+        let (github, script) = queue(vec![ok(
+            r#"{"number":7,"title":"t","html_url":"u","state":"open","draft":true,"merged":false,
+                "base":{"ref":"develop"},"head":{"sha":"abc"}}"#,
+        )]);
+        let pr = github.pr(&repo(), 7).unwrap();
+        assert_eq!(pr.state, PrState::Draft);
+        assert_eq!(pr.base, "develop");
+        assert_eq!(pr.head_sha, "abc");
+        assert_eq!(
+            script.calls.lock().unwrap()[0],
+            ["api", "repos/example/project-deck/pulls/7"]
+        );
+    }
+
+    #[test]
+    fn lists_open_prs_from_the_same_repo_only() {
+        let (github, script) = queue(vec![ok(r#"[
+            {"number":1,"title":"a","html_url":"u1","state":"open","draft":false,
+             "base":{"ref":"develop"},"head":{"sha":"h1","repo":{"full_name":"Example/project-deck"}}},
+            {"number":2,"title":"fork","html_url":"u2","state":"open","draft":false,
+             "base":{"ref":"develop"},"head":{"sha":"h2","repo":{"full_name":"someone/project-deck"}}},
+            {"number":3,"title":"gone","html_url":"u3","state":"open","draft":false,
+             "base":{"ref":"develop"},"head":{"sha":"h3","repo":null}},
+            {"number":4,"title":"draft","html_url":"u4","state":"open","draft":true,
+             "base":{"ref":"develop"},"head":{"sha":"h4","repo":{"full_name":"example/project-deck"}}}
+        ]"#)]);
+        let prs = github.open_prs(&repo(), "develop").unwrap();
+        let numbers: Vec<_> = prs.iter().map(|p| (p.number, p.state)).collect();
+        assert_eq!(numbers, [(1, PrState::Open), (4, PrState::Draft)]);
+        assert_eq!(
+            script.calls.lock().unwrap()[0],
+            [
+                "api",
+                "repos/example/project-deck/pulls?state=open&base=develop&per_page=100"
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_body_and_diff_and_tells_a_too_large_diff() {
+        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":true,
+            "body":"本文","base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let (github, script) = queue(vec![
+            ok(pr),
+            ok("diff --git a/x b/x\n+1\n"),
+            ok(pr),
+            fail("gh: Sorry, the diff exceeded the maximum number of lines (HTTP 406)"),
+        ]);
+        let material = github.review_material(&repo(), 7).unwrap();
+        assert_eq!(material.body, "本文");
+        assert_eq!(material.diff.as_deref(), Some("diff --git a/x b/x\n+1\n"));
+        assert_eq!(
+            script.calls.lock().unwrap()[1],
+            [
+                "api",
+                "repos/example/project-deck/pulls/7",
+                "-H",
+                "Accept: application/vnd.github.diff"
+            ]
+        );
+        assert_eq!(github.review_material(&repo(), 7).unwrap().diff, None);
+    }
+
+    #[test]
+    fn marks_a_draft_ready_with_graphql() {
+        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":true,
+            "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let (github, script) = queue(vec![
+            ok(pr),
+            ok(r#"{"data":{"markPullRequestReadyForReview":{"pullRequest":{"isDraft":false}}}}"#),
+            ok(pr),
+            ok(r#"{"data":null,"errors":[{"message":"no"}]}"#),
+        ]);
+        github.mark_ready(&repo(), 7).unwrap();
+        let calls = script.calls.lock().unwrap().clone();
+        assert_eq!(calls[1][1], "graphql");
+        assert!(calls[1].contains(&"id=PR_x".to_string()));
+        assert!(github.mark_ready(&repo(), 7).is_err());
+    }
+
+    #[test]
+    fn tells_whether_a_commit_contains_another() {
+        for (status, expected) in [
+            ("identical", true),
+            ("ahead", true),
+            ("behind", false),
+            ("diverged", false),
+        ] {
+            let (github, script) = queue(vec![ok(&format!(r#"{{"status":"{status}"}}"#))]);
+            assert_eq!(github.contains(&repo(), "m1", "m2").unwrap(), expected);
+            let call = script.calls.lock().unwrap()[0].join(" ");
+            assert!(call.contains("compare/m1...m2"), "{call}");
+        }
+    }
+
+    #[test]
+    fn tells_whether_the_label_was_ever_put_on() {
+        let events = r#"[{"event":"labeled","label":{"name":"queue"}},
+            {"event":"unlabeled","label":{"name":"queue"}},{"event":"closed"}]"#;
+        let (github, script) = queue(vec![ok(events), ok(events)]);
+        assert!(github.ever_labeled(&repo(), 7, "queue").unwrap());
+        assert!(!github.ever_labeled(&repo(), 7, "ship-it").unwrap());
+        assert_eq!(
+            script.calls.lock().unwrap()[0],
+            [
+                "api",
+                "repos/example/project-deck/issues/7/events?per_page=100"
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_http_status() {
+        assert_eq!(http_status("gh: Not Found (HTTP 404)"), Some(404));
+        assert_eq!(http_status("network down"), None);
+    }
+}

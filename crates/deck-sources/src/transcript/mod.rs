@@ -1,0 +1,699 @@
+//! Claude Code の会話の記録（`~/.claude/projects/<作業フォルダ>/<セッション ID>.jsonl`）を読むだけの部品。
+//!
+//! # 読む範囲
+//!
+//! 開くのは `<home>/.claude/projects/` の直下のフォルダにある、名前がセッション ID（UUID）の
+//! `.jsonl` だけにする。フォルダもファイルもシンボリックリンクは辿らないので、`~/.claude/sessions/`
+//! の `.key` や `~/.claude/.credentials.json` には届かない。書き込みはしない。
+//!
+//! # 除くセッション
+//!
+//! [`Exclusions`]（Orca の窓と同じ範囲と、設定で除く名前）に当たる作業フォルダのセッションは、
+//! 記録がないものとして扱う。途中で作業フォルダを移ることがあるので、記録の中のすべての `cwd` と、
+//! 記録のフォルダ名を調べる。調べられない記録は除く。
+//!
+//! # 発言の `seq`
+//!
+//! 大きな記録を末尾から必要な分だけ読めるように、`seq` は行の先頭のファイル内の位置（バイト）にする。
+//! 順序とページ分けには使えるが、連番ではない。記録は追記されるので、位置は変わらない。
+
+mod exclude;
+mod lines;
+mod parse;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use deck_api::{
+    ContentBlock, ConversationMessage, MessagePage, MessagePageQuery, MessageRole, SessionId,
+    Timestamp,
+};
+use serde_json::Value;
+
+use crate::SourceError;
+pub use exclude::Exclusions;
+use lines::{ForwardLines, Line, ReverseLines};
+
+/// 一覧の情報を探すときに、末尾からここまで読んだら打ち切る。
+const TAIL_BYTES: usize = 256 * 1024;
+/// 末尾に作業フォルダの行がないときに、先頭から見る行数。
+const HEAD_LINES: usize = 200;
+/// 一覧に出す最後の発言の文字数（deck-agent と同じ）。
+const PREVIEW_CHARS: usize = 120;
+/// `cwd` を調べるときに1度に読む大きさと、区切りをまたぐ値のために重ねて読む大きさ。
+const SCAN_CHUNK: usize = 1024 * 1024;
+const SCAN_OVERLAP: u64 = 8 * 1024;
+
+/// 一覧に出すための、記録1つの情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptSummary {
+    pub id: SessionId,
+    /// 記録を最後に書いた時刻。
+    pub modified: Timestamp,
+    pub cwd: String,
+    /// 作業フォルダなどから推測した表示名（「Orca の bot（名前）・件名」の形）。
+    pub name: String,
+    /// 最後の発言の先頭。
+    pub preview: Option<String>,
+}
+
+/// 記録の中身から取った分。ファイルが変わらなければ使い回す。
+#[derive(Debug, Clone)]
+struct Meta {
+    cwd: String,
+    name: String,
+    preview: Option<String>,
+}
+
+/// ファイルごとに、読んだときの大きさと更新時刻を覚える。
+type Cache = HashMap<PathBuf, (u64, SystemTime, Option<Meta>)>;
+
+/// ファイルごとの、除くかの判定と、調べ終えた大きさ。一度除いた記録は除いたままにする。
+#[derive(Debug, Clone, Copy, Default)]
+struct Verdict {
+    scanned: u64,
+    excluded: bool,
+}
+
+#[derive(Debug)]
+struct Found {
+    id: SessionId,
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+}
+
+/// [`TranscriptReader::visibility`] の、観測しているだけのセッション1件の判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    /// 出さない（[`TranscriptReader::hides`] と同じ）。
+    Hidden,
+    /// 出せる記録がある。
+    Recorded,
+    /// 作業フォルダは出せる範囲だが、記録がない。
+    Unrecorded,
+}
+
+/// 会話の記録の読み取り。
+#[derive(Debug)]
+pub struct TranscriptReader {
+    home: PathBuf,
+    exclusions: Exclusions,
+    cache: Mutex<Cache>,
+    verdicts: Mutex<HashMap<PathBuf, Verdict>>,
+}
+
+fn failed(error: io::Error) -> SourceError {
+    SourceError::Failed(format!("会話の記録を読めない: {error}"))
+}
+
+const CWD_KEY: &str = "\"cwd\":\"";
+
+/// まとめて判定する件数がこれを超えたら、1件ずつ確かめずに記録のフォルダの一覧を読む。
+const LIST_ABOVE: usize = 4;
+
+/// `folder` の直下にある名前のうち、`wanted` にあるもの。
+fn names_in(folder: &Path, wanted: &HashMap<String, &SessionId>) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(folder)? {
+        if let Ok(name) = entry?.file_name().into_string()
+            && wanted.contains_key(&name)
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// ファイル名にしてよいセッション ID（UUID の形）か。パスの区切りや `..` を通さない。
+fn is_session_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// シンボリックリンクでない通常のファイルだけを開く。確かめたあとで差し替えられた場合も断る。
+fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::MetadataExt;
+    let before = fs::symlink_metadata(path)?;
+    if !before.file_type().is_file() {
+        return Err(io::Error::other("通常のファイルではない"));
+    }
+    let file = File::open(path)?;
+    let after = file.metadata()?;
+    if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+        return Err(io::Error::other("開く間にファイルが差し替わった"));
+    }
+    Ok(file)
+}
+
+fn unix_secs(time: SystemTime) -> i64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn timestamp(time: SystemTime) -> Option<Timestamp> {
+    Timestamp::from_unix_secs(unix_secs(time))
+}
+
+impl TranscriptReader {
+    /// `home` はホームフォルダ。読むのはその下の `.claude/projects/` だけ。
+    pub fn for_home(home: impl Into<PathBuf>) -> Self {
+        let home = home.into();
+        Self {
+            exclusions: Exclusions::for_home(&home),
+            home,
+            cache: Mutex::new(HashMap::new()),
+            verdicts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 除く範囲を変える。
+    pub fn with_exclusions(mut self, exclusions: Exclusions) -> Self {
+        self.exclusions = exclusions;
+        self
+    }
+
+    fn root(&self) -> PathBuf {
+        self.home.join(".claude/projects")
+    }
+
+    /// 記録のフォルダ（直下の本物のフォルダ）。記録がまだなければ空。
+    fn folders(&self) -> Result<Vec<PathBuf>, SourceError> {
+        let entries = match fs::read_dir(self.root()) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(failed(error)),
+        };
+        let mut folders = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(failed)?;
+            // `file_type` はリンクを辿らない。
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                folders.push(entry.path());
+            }
+        }
+        Ok(folders)
+    }
+
+    fn found(id: &str, path: PathBuf) -> Option<Found> {
+        let metadata = fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        Some(Found {
+            id: SessionId(id.to_string()),
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+            path,
+        })
+    }
+
+    /// 同じ ID の記録のすべて。
+    fn copies(&self, id: &SessionId) -> Result<Vec<Found>, SourceError> {
+        if !is_session_id(&id.0) {
+            return Ok(Vec::new());
+        }
+        let name = format!("{}.jsonl", id.0);
+        Ok(self
+            .folders()?
+            .into_iter()
+            .filter_map(|folder| Self::found(&id.0, folder.join(&name)))
+            .collect())
+    }
+
+    /// 表示してよいセッションの記録。同じ ID が複数のフォルダにあれば新しいほう。
+    /// 1つでも除く範囲に当たれば `None`。
+    fn find(&self, id: &SessionId) -> Result<Option<Found>, SourceError> {
+        let copies = self.copies(id)?;
+        if copies.iter().any(|found| self.excluded_record(found)) {
+            return Ok(None);
+        }
+        Ok(copies.into_iter().max_by_key(|found| found.modified))
+    }
+
+    /// 観測しているだけのセッションを、一覧にも件数にも会話にも出さないか。`cwd` は観測した作業フォルダ。
+    /// 作業フォルダが分からず記録もないセッションと、調べられないセッションは除く。
+    pub fn hides(&self, id: &SessionId, cwd: Option<&str>) -> bool {
+        if cwd.is_some_and(|cwd| self.exclusions.excludes(Path::new(cwd))) {
+            return true;
+        }
+        match self.copies(id) {
+            Ok(copies) if copies.is_empty() => cwd.is_none(),
+            Ok(copies) => copies.iter().any(|found| self.excluded_record(found)),
+            Err(_) => true,
+        }
+    }
+
+    /// 表示できる記録があるか。
+    pub fn has_record(&self, id: &SessionId) -> bool {
+        matches!(self.find(id), Ok(Some(_)))
+    }
+
+    /// `(ID, 観測した作業フォルダ)` の並びをまとめて判定し、同じ順で返す。判定は [`Self::hides`] と
+    /// [`Self::has_record`] を1件ずつ呼んだ場合と同じで、記録のフォルダの読み直しと、同じ作業フォルダの
+    /// 判定を1回にする（1件ずつだと、件数×フォルダ数だけファイルを調べる）。
+    pub fn visibility(&self, sessions: &[(&SessionId, Option<&str>)]) -> Vec<Visibility> {
+        let wanted: HashMap<String, &SessionId> = sessions
+            .iter()
+            .filter(|(id, _)| is_session_id(&id.0))
+            .map(|(id, _)| (format!("{}.jsonl", id.0), *id))
+            .collect();
+        let mut copies: HashMap<&SessionId, Vec<Found>> = HashMap::new();
+        // 記録がないのに調べに行かないよう、対象がなければ読まない。
+        let folders = match wanted.is_empty() {
+            true => Ok(Vec::new()),
+            false => self.folders(),
+        };
+        for folder in folders.iter().flatten() {
+            // 少ないときは名前で直接確かめる。多いときと違って、フォルダの中身を読むより速い。
+            let listed = (wanted.len() > LIST_ABOVE).then(|| names_in(folder, &wanted));
+            // 一覧を読めないフォルダも、1件ずつ確かめる。
+            let names = listed
+                .and_then(Result::ok)
+                .unwrap_or_else(|| wanted.keys().cloned().collect());
+            for name in names {
+                let id = wanted[&name];
+                if let Some(found) = Self::found(&id.0, folder.join(&name)) {
+                    copies.entry(id).or_default().push(found);
+                }
+            }
+        }
+        let mut cwds: HashMap<&str, bool> = HashMap::new();
+        sessions
+            .iter()
+            .map(|&(id, cwd)| {
+                let excluded_cwd = cwd.is_some_and(|cwd| {
+                    *cwds
+                        .entry(cwd)
+                        .or_insert_with(|| self.exclusions.excludes(Path::new(cwd)))
+                });
+                if excluded_cwd || (is_session_id(&id.0) && folders.is_err()) {
+                    return Visibility::Hidden;
+                }
+                match copies.get(id) {
+                    None if cwd.is_none() => Visibility::Hidden,
+                    None => Visibility::Unrecorded,
+                    Some(copies) if copies.iter().any(|found| self.excluded_record(found)) => {
+                        Visibility::Hidden
+                    }
+                    Some(_) => Visibility::Recorded,
+                }
+            })
+            .collect()
+    }
+
+    /// 記録のフォルダ名か、記録の中の `cwd` が除く範囲に当たるか。追記された分だけを調べ直す。
+    fn excluded_record(&self, found: &Found) -> bool {
+        let folder = found.path.parent().and_then(Path::file_name);
+        if folder.is_some_and(|f| self.exclusions.matches_encoded(&f.to_string_lossy())) {
+            return true;
+        }
+        let mut verdict = {
+            let verdicts = self.verdicts.lock().unwrap_or_else(|p| p.into_inner());
+            verdicts.get(&found.path).copied().unwrap_or_default()
+        };
+        if verdict.excluded {
+            return true;
+        }
+        if verdict.scanned == found.len {
+            return false;
+        }
+        // 短くなっていたら書き直されたので、最初から調べる。
+        let from = match verdict.scanned <= found.len {
+            true => verdict.scanned.saturating_sub(SCAN_OVERLAP),
+            false => 0,
+        };
+        let Ok(excluded) = self.scan_cwds(&found.path, from) else {
+            return true;
+        };
+        verdict = Verdict {
+            scanned: found.len,
+            excluded,
+        };
+        let mut verdicts = self.verdicts.lock().unwrap_or_else(|p| p.into_inner());
+        let kept = verdicts.entry(found.path.clone()).or_default();
+        // 並行して調べたほうが除くと判定していたら、そのままにする。
+        verdict.excluded |= kept.excluded;
+        *kept = verdict;
+        verdict.excluded
+    }
+
+    /// `from` から後ろの `"cwd":"…"` に、除く範囲のものがあるか。行の長さによらず調べる。
+    fn scan_cwds(&self, path: &Path, from: u64) -> io::Result<bool> {
+        let mut file = open_regular(path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut buf = Vec::new();
+        // 同じ作業フォルダは何度も出るので、1度だけ判定する。
+        let mut seen = HashSet::new();
+        loop {
+            let read = (&mut file).take(SCAN_CHUNK as u64).read_to_end(&mut buf)?;
+            if read == 0 {
+                return Ok(false);
+            }
+            let text = String::from_utf8_lossy(&buf);
+            for (start, key) in text.match_indices(CWD_KEY) {
+                // 値は JSON の文字列。途中で切れていれば、次の読み込みで重ねて読む。
+                let value = &text[start + key.len() - 1..];
+                let mut strings = serde_json::Deserializer::from_str(value).into_iter::<String>();
+                if let Some(Ok(cwd)) = strings.next()
+                    && seen.insert(cwd.clone())
+                    && self.exclusions.excludes(Path::new(&cwd))
+                {
+                    return Ok(true);
+                }
+            }
+            let keep = buf.len().saturating_sub(SCAN_OVERLAP as usize);
+            buf.drain(..keep);
+        }
+    }
+
+    /// `since` 以降に書かれた記録を、新しい順に `limit` 件まで返す。読めない記録は飛ばす。
+    pub fn recent(
+        &self,
+        since: Timestamp,
+        limit: usize,
+    ) -> Result<Vec<TranscriptSummary>, SourceError> {
+        let mut newest: BTreeMap<SessionId, Found> = BTreeMap::new();
+        for folder in self.folders()? {
+            let Ok(entries) = fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) else {
+                    continue;
+                };
+                if !is_session_id(id) {
+                    continue;
+                }
+                let Some(found) = Self::found(id, entry.path()) else {
+                    continue;
+                };
+                if unix_secs(found.modified) < since.unix_secs() {
+                    continue;
+                }
+                if newest
+                    .get(&found.id)
+                    .is_none_or(|kept| kept.modified < found.modified)
+                {
+                    newest.insert(found.id.clone(), found);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for candidate in newest.into_values() {
+            // 古いほうの写しが除く範囲に当たることもあるので、`find` で確かめる。
+            if let Some(shown) = self.find(&candidate.id)? {
+                found.push(shown);
+            }
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.modified));
+        Ok(found
+            .iter()
+            .filter_map(|f| self.summarize(f))
+            .take(limit)
+            .collect())
+    }
+
+    /// セッション1つの一覧の情報。記録がなければ `None`。
+    pub fn summary(&self, id: &SessionId) -> Result<Option<TranscriptSummary>, SourceError> {
+        Ok(self.find(id)?.and_then(|found| self.summarize(&found)))
+    }
+
+    /// 作業フォルダが分からない記録（会話がまだないもの）と、読めない記録は `None`。
+    fn summarize(&self, found: &Found) -> Option<TranscriptSummary> {
+        let meta = {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache
+                .get(&found.path)
+                .filter(|(len, modified, _)| (*len, *modified) == (found.len, found.modified))
+                .map(|(_, _, meta)| meta.clone())
+        };
+        let meta = match meta {
+            Some(meta) => meta,
+            None => {
+                let meta = self.read_meta(found).ok()?;
+                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache.insert(
+                    found.path.clone(),
+                    (found.len, found.modified, meta.clone()),
+                );
+                meta
+            }
+        }?;
+        Some(TranscriptSummary {
+            id: found.id.clone(),
+            modified: timestamp(found.modified)?,
+            cwd: meta.cwd,
+            name: meta.name,
+            preview: meta.preview,
+        })
+    }
+
+    fn read_meta(&self, found: &Found) -> io::Result<Option<Meta>> {
+        let mut tail = Tail::default();
+        let mut read = 0;
+        for line in ReverseLines::new(open_regular(&found.path)?, found.len) {
+            let line = line?;
+            read += line.bytes.len();
+            if let Some(value) = parse::value(&line.bytes) {
+                tail.collect(&found.id, &value);
+            }
+            if read >= TAIL_BYTES || tail.complete() {
+                break;
+            }
+        }
+        if tail.cwd.is_none() {
+            // 先頭の発言は「最後の発言」ではないので、末尾から取った値を残す。
+            let preview = tail.preview.clone();
+            let head = ForwardLines::new(open_regular(&found.path)?, 0)?;
+            for line in head.take(HEAD_LINES) {
+                if let Some(value) = parse::value(&line?.bytes) {
+                    tail.collect(&found.id, &value);
+                }
+                if tail.cwd.is_some() {
+                    break;
+                }
+            }
+            tail.preview = preview;
+        }
+        let Some(cwd) = tail.cwd else {
+            return Ok(None);
+        };
+        let kind = classify(
+            Path::new(&cwd),
+            &self.home,
+            tail.entrypoint.as_deref(),
+            tail.remote_control,
+        );
+        let name = match tail.custom_title.or(tail.agent_name).or(tail.ai_title) {
+            Some(title) => format!("{kind}・{title}"),
+            None => kind,
+        };
+        Ok(Some(Meta {
+            cwd,
+            name,
+            preview: tail.preview,
+        }))
+    }
+
+    /// 会話の1ページ。`detail` による省略は呼ぶ側で行う（ここは本文を全部返す）。
+    /// 記録がなければ `None`。
+    pub fn page(
+        &self,
+        id: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<Option<MessagePage>, SourceError> {
+        let Some(found) = self.find(id)? else {
+            return Ok(None);
+        };
+        let file = open_regular(&found.path).map_err(failed)?;
+        let limit = query.limit as usize;
+        let before = query.before.map(u64::from);
+        // 1件多く読んで、続きがあるかを確かめる。
+        let mut messages = match query.after {
+            Some(after) => {
+                // `after` の行そのものは含めない。
+                let after = u64::from(after);
+                let lines = ForwardLines::new(file, after).map_err(failed)?;
+                let lines = lines
+                    .filter(|line| !matches!(line, Ok(l) if l.offset <= after))
+                    .take_while(|line| line.as_ref().map_or(true, |l| within(l, found.len)))
+                    .take_while(
+                        |line| !matches!((line, before), (Ok(l), Some(b)) if l.offset >= b),
+                    );
+                collect(id, lines, limit + 1)?
+            }
+            None => {
+                let end = before.map_or(found.len, |b| b.min(found.len));
+                collect(id, ReverseLines::new(file, end), limit + 1)?
+            }
+        };
+        let has_more = messages.len() > limit;
+        messages.truncate(limit);
+        if query.after.is_none() {
+            messages.reverse();
+        }
+        Ok(Some(MessagePage {
+            session: id.clone(),
+            messages,
+            has_more,
+        }))
+    }
+
+    /// `seq` の発言（省いた本文を取るときに使う）。`seq` が行の先頭でなければ `None`。
+    pub fn message(
+        &self,
+        id: &SessionId,
+        seq: u32,
+    ) -> Result<Option<ConversationMessage>, SourceError> {
+        let Some(found) = self.find(id)? else {
+            return Ok(None);
+        };
+        let mut file = open_regular(&found.path).map_err(failed)?;
+        if seq > 0 {
+            let mut previous = [0];
+            file.seek(SeekFrom::Start(u64::from(seq) - 1))
+                .map_err(failed)?;
+            if file.read(&mut previous).map_err(failed)? != 1 || previous[0] != b'\n' {
+                return Ok(None);
+            }
+        }
+        let mut lines = ForwardLines::new(file, u64::from(seq)).map_err(failed)?;
+        let Some(line) = lines.next().transpose().map_err(failed)? else {
+            return Ok(None);
+        };
+        // 長すぎて飛ばされたら、次の行は別の発言になる。
+        if line.offset != u64::from(seq) || !within(&line, found.len) {
+            return Ok(None);
+        }
+        Ok(parse::value(&line.bytes).and_then(|value| parse::message(id, seq, &value)))
+    }
+}
+
+/// 行が `len` より前で終わっているか。除くかを調べたのは `len` までなので、その後に追記された行は
+/// 次に調べ直すまで返さない。
+fn within(line: &Line, len: u64) -> bool {
+    line.offset + line.bytes.len() as u64 <= len
+}
+
+fn collect(
+    id: &SessionId,
+    lines: impl Iterator<Item = io::Result<Line>>,
+    limit: usize,
+) -> Result<Vec<ConversationMessage>, SourceError> {
+    let mut messages = Vec::new();
+    for line in lines {
+        let line = line.map_err(failed)?;
+        // `seq` は u32 なので、4 GiB より後ろの行は扱わない。
+        let Ok(seq) = u32::try_from(line.offset) else {
+            continue;
+        };
+        if let Some(message) =
+            parse::value(&line.bytes).and_then(|value| parse::message(id, seq, &value))
+        {
+            messages.push(message);
+            if messages.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(messages)
+}
+
+/// 末尾から読んで集める情報。新しい行が先に来るので、最初に見つけた値を残す。
+#[derive(Default)]
+struct Tail {
+    cwd: Option<String>,
+    entrypoint: Option<String>,
+    custom_title: Option<String>,
+    agent_name: Option<String>,
+    ai_title: Option<String>,
+    preview: Option<String>,
+    remote_control: bool,
+}
+
+impl Tail {
+    fn collect(&mut self, id: &SessionId, line: &Value) {
+        let field = |slot: &mut Option<String>, key: &str| {
+            if slot.is_none() {
+                *slot = line
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(String::from);
+            }
+        };
+        field(&mut self.cwd, "cwd");
+        field(&mut self.entrypoint, "entrypoint");
+        match line.get("type").and_then(Value::as_str) {
+            Some("custom-title") => field(&mut self.custom_title, "customTitle"),
+            Some("agent-name") => field(&mut self.agent_name, "agentName"),
+            Some("ai-title") => field(&mut self.ai_title, "aiTitle"),
+            Some("bridge-session") => self.remote_control = true,
+            _ => {}
+        }
+        if self.preview.is_none()
+            && let Some(message) = parse::message(id, 0, line)
+            && message.role != MessageRole::System
+        {
+            self.preview = message.blocks.iter().rev().find_map(|block| match block {
+                ContentBlock::Text(text) => Some(text.text.chars().take(PREVIEW_CHARS).collect()),
+                _ => None,
+            });
+        }
+    }
+
+    /// これ以上読んでも名前と表示が変わらないか。
+    fn complete(&self) -> bool {
+        self.cwd.is_some()
+            && self.entrypoint.is_some()
+            && self.custom_title.is_some()
+            && self.preview.is_some()
+    }
+}
+
+/// 作業フォルダと起動元から、どこで動かした会話かを推測する。
+fn classify(cwd: &Path, home: &Path, entrypoint: Option<&str>, remote_control: bool) -> String {
+    let parts: Vec<&str> = cwd
+        .strip_prefix(home)
+        .map(|rest| rest.iter().filter_map(|p| p.to_str()).collect())
+        .unwrap_or_default();
+    let last = cwd
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("/");
+    if let [".orca", "bots", bot, ..] = parts.as_slice() {
+        return format!("Orca の bot（{bot}）");
+    }
+    let orca = entrypoint == Some("orca");
+    // Orca の worktree は `orca/workspaces/<repo>/<名前>` か `…/worktrees/<repo>/<名前>`。
+    let worktree = match parts.as_slice() {
+        ["orca", "workspaces", repo, name, ..] => Some((repo, name)),
+        [_, "worktrees", repo, name, ..] if orca => Some((repo, name)),
+        _ => None,
+    };
+    if let Some((repo, name)) = worktree {
+        return format!("Orca の worktree（{repo}/{name}）");
+    }
+    let bridge = parts
+        .windows(3)
+        .any(|w| w[0] == ".claude" && w[1] == "worktrees" && w[2].starts_with("bridge-"));
+    if remote_control || bridge {
+        return format!("Remote Control（{last}）");
+    }
+    if orca {
+        return format!("Orca（{last}）");
+    }
+    format!("その他（{last}）")
+}
+
+#[cfg(test)]
+mod tests;
