@@ -1,0 +1,742 @@
+//! 1つのセッションの状態。stream-json の行と Deck からの操作を受けて、[`DeckEvent`] と
+//! CLI に返す行を作る。子プロセスやスレッドは持たない。
+
+use std::collections::{HashMap, VecDeque};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use deck_api::{
+    AgentSession, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId, AttentionItem,
+    AttentionKind, AttentionResolved, AttentionStatus, BlockId, ContentBlock, ConversationMessage,
+    DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole, ObservationSource,
+    OmitReason, OmittedBlock, OwnedProcess, Ownership, PermissionRequest, Provider, SessionId,
+    SessionObservation, SessionRole, SessionState, TextBlock, Timestamp, ToolResultBlock,
+    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
+};
+use serde_json::{Value, json};
+
+use crate::{AgentError, ImageInput, LaunchSpec, PermissionDecision, StartFrom};
+
+/// 一覧に出す最後の発言の長さ（文字数）。
+const LAST_MESSAGE_CHARS: usize = 120;
+
+/// 状態を変えた結果。`events` は deck-service に渡し、`replies` は CLI の stdin に書く。
+#[derive(Debug, Default)]
+pub(crate) struct Output {
+    pub events: Vec<DeckEvent>,
+    pub replies: Vec<String>,
+}
+
+#[derive(Debug)]
+struct PendingPermission {
+    attention: AttentionId,
+    input: Value,
+    suggestions: Vec<Value>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Machine {
+    session: AgentSession,
+    /// 送ったがまだ `result` が来ていないターン。先頭が今のターン。
+    turns: VecDeque<TurnId>,
+    /// 最後の `result` の時点で残っていたターンの数。`idle` になっても残っていれば、
+    /// 今のターンに取り込まれて単独の `result` が出なかった発言なので捨てる。
+    turns_at_result: usize,
+    permissions: HashMap<String, PendingPermission>,
+    next_seq: u32,
+    /// 中断を送って、`result` を待っている。
+    interrupting: bool,
+    /// `result` の `total_cost_usd` は累計（再開先と fork 先には元の分も入る）なので、差分を取る。
+    /// 元の累計が分からないあいだは `None`。
+    cost_seen: Option<f64>,
+    /// 最後に `SessionUpdated` で出した値。
+    emitted: Option<AgentSession>,
+    exited: Option<Option<i32>>,
+    /// Deck が終わらせようとしている。シグナルで終わっても失敗にしない。
+    pub closing: bool,
+}
+
+impl Machine {
+    pub fn new(spec: &LaunchSpec, id: SessionId, host: HostId, pid: u32) -> Self {
+        let parent = match &spec.start {
+            StartFrom::Fork(from) => Some(from.clone()),
+            StartFrom::New | StartFrom::Resume(_) => None,
+        };
+        Self {
+            session: AgentSession {
+                id,
+                provider: Provider::ClaudeCode,
+                role: Some(spec.role),
+                ownership: Ownership::Owned(OwnedProcess { pid }),
+                state: SessionState::Idle,
+                observed: None,
+                freshness: Freshness::Fresh,
+                host,
+                cwd: Some(spec.cwd.display().to_string()),
+                name: None,
+                model: spec.model.clone(),
+                effort: spec.effort,
+                permission_mode: None,
+                cli_version: None,
+                parent,
+                usage: spec.prior_usage.clone(),
+                context_tokens: None,
+                last_message_preview: None,
+            },
+            turns: VecDeque::new(),
+            turns_at_result: 0,
+            permissions: HashMap::new(),
+            next_seq: spec.first_seq,
+            interrupting: false,
+            cost_seen: match (&spec.start, &spec.prior_usage) {
+                (_, Some(prior)) => Some(prior.cost_usd),
+                (StartFrom::New, None) => Some(0.0),
+                (StartFrom::Resume(_) | StartFrom::Fork(_), None) => None,
+            },
+            emitted: None,
+            exited: None,
+            closing: false,
+        }
+    }
+
+    /// 今の記録。
+    pub fn snapshot(&self) -> AgentSession {
+        self.session.clone()
+    }
+
+    pub fn exit_code(&self) -> Option<Option<i32>> {
+        self.exited
+    }
+
+    /// 処理中か、権限の確認を待っている。
+    pub fn busy(&self) -> bool {
+        !self.turns.is_empty()
+            || !self.permissions.is_empty()
+            || self.session.state == SessionState::Working
+    }
+
+    fn check_running(&self) -> Result<(), AgentError> {
+        match self.exited {
+            Some(code) => Err(AgentError::Exited { code }),
+            None => Ok(()),
+        }
+    }
+
+    /// 起動した直後の出来事。
+    pub fn started(&mut self, now: Timestamp) -> Output {
+        let mut out = Output::default();
+        self.refresh(now, &mut out);
+        out
+    }
+
+    /// 発言を送る。返す値は (作業中だったので後で処理される, CLI に書く行を含む出力)。
+    pub fn send(
+        &mut self,
+        text: &str,
+        images: &[ImageInput],
+        turn: TurnId,
+        now: Timestamp,
+    ) -> Result<(bool, Output), AgentError> {
+        self.check_running()?;
+        let queued = self.busy();
+        let mut out = Output::default();
+        let mut blocks = vec![ContentBlock::Text(TextBlock { text: text.into() })];
+        let content = if images.is_empty() {
+            Value::from(text)
+        } else {
+            let mut parts = vec![json!({ "type": "text", "text": text })];
+            for (index, image) in images.iter().enumerate() {
+                parts.push(json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": image.media_type,
+                        "data": BASE64.encode(&image.bytes),
+                    },
+                }));
+                // 本体は発言に残さない。画面には種類と大きさだけを出す。
+                blocks.push(ContentBlock::Attachment(AttachmentBlock {
+                    block_id: BlockId(format!("{}:{index}", turn.0)),
+                    media_type: image.media_type.clone(),
+                    total_bytes: clamp_u32(image.bytes.len() as i64),
+                }));
+            }
+            Value::Array(parts)
+        };
+        out.replies.push(
+            json!({
+                "type": "user",
+                "message": { "role": "user", "content": content },
+                "parent_tool_use_id": null,
+                "session_id": self.session.id.0,
+                "uuid": turn.0,
+            })
+            .to_string(),
+        );
+        self.turns.push_back(turn.clone());
+        let message = self.message(
+            MessageRole::User,
+            blocks,
+            Some(turn.0.clone()),
+            None,
+            Some(turn),
+            now,
+        );
+        out.events.push(DeckEvent::MessageAppended(message));
+        if self.permissions.is_empty() {
+            self.session.state = SessionState::Working;
+        }
+        self.session.last_message_preview = Some(preview(text, LAST_MESSAGE_CHARS).0);
+        self.refresh(now, &mut out);
+        Ok((queued, out))
+    }
+
+    pub fn answer_permission(
+        &mut self,
+        request_id: &str,
+        decision: PermissionDecision,
+        now: Timestamp,
+    ) -> Result<Output, AgentError> {
+        self.check_running()?;
+        let Some(pending) = self.permissions.remove(request_id) else {
+            return Err(AgentError::UnknownRequest(request_id.to_string()));
+        };
+        let (response, answer) = match decision {
+            PermissionDecision::Allow { remember } => {
+                let mut response = json!({ "behavior": "allow", "updatedInput": pending.input });
+                let rules = session_rules(&pending.suggestions);
+                // 返せる規則がなければ覚えないので、答えの記録もそうする。
+                let remember = remember && !rules.is_empty();
+                if remember {
+                    response["updatedPermissions"] = Value::Array(rules);
+                }
+                (response, AttentionAnswer::Allow(AllowAnswer { remember }))
+            }
+            PermissionDecision::Deny { message } => (
+                json!({ "behavior": "deny", "message": message }),
+                AttentionAnswer::Deny(DenyAnswer { message }),
+            ),
+        };
+        let mut out = Output::default();
+        out.replies.push(control_success(request_id, response));
+        out.events
+            .push(DeckEvent::AttentionResolved(AttentionResolved {
+                id: pending.attention,
+                status: AttentionStatus::Answered,
+                answer: Some(answer),
+                resolved_at: now,
+            }));
+        if self.permissions.is_empty() {
+            self.session.state = SessionState::Working;
+        }
+        self.refresh(now, &mut out);
+        Ok(out)
+    }
+
+    /// 今のターンを止める。止めるものがなければ何も書かない。
+    pub fn interrupt(&mut self, request_id: &str, now: Timestamp) -> Result<Output, AgentError> {
+        self.check_running()?;
+        let mut out = Output::default();
+        if !self.busy() {
+            return Ok(out);
+        }
+        self.interrupting = true;
+        out.replies.push(
+            json!({
+                "type": "control_request",
+                "request_id": request_id,
+                "request": { "subtype": "interrupt" },
+            })
+            .to_string(),
+        );
+        self.dismiss_permissions(now, &mut out);
+        self.refresh(now, &mut out);
+        Ok(out)
+    }
+
+    /// プロセスが終わった。2回目からは何もしない。
+    pub fn exit(&mut self, code: Option<i32>, now: Timestamp) -> Output {
+        let mut out = Output::default();
+        if self.exited.is_some() {
+            return out;
+        }
+        self.exited = Some(code);
+        self.dismiss_permissions(now, &mut out);
+        let ok = self.closing || code == Some(0);
+        // 終わっていないターンは、`result` なしで終わったことを知らせる。
+        for turn in std::mem::take(&mut self.turns) {
+            out.events.push(DeckEvent::TurnFinished(TurnFinished {
+                session: self.session.id.clone(),
+                turn_id: Some(turn),
+                is_error: !self.closing,
+                stop_reason: Some("process_exited".into()),
+                duration_ms: 0,
+                usage: Usage {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    cache_read_tokens: 0,
+                    cost_usd: 0.0,
+                },
+            }));
+        }
+        self.session.state = if ok {
+            SessionState::Done
+        } else {
+            SessionState::Failed
+        };
+        self.refresh(now, &mut out);
+        out
+    }
+
+    /// stdout の1行。解釈できない行と知らない種類は読み飛ばす。
+    pub fn line(&mut self, line: &str, now: Timestamp) -> Output {
+        let mut out = Output::default();
+        if self.exited.is_some() {
+            return out;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(line) else {
+            return out;
+        };
+        match str_of(&value, "type") {
+            Some("system") => self.system(&value),
+            Some("stream_event") => self.stream_event(&value, &mut out),
+            Some("assistant") => self.assistant(&value, now, &mut out),
+            Some("user") => self.tool_results(&value, now, &mut out),
+            Some("result") => self.result(&value, &mut out),
+            Some("control_request") => self.control_request(&value, now, &mut out),
+            Some("control_cancel_request") => {
+                if let Some(id) = str_of(&value, "request_id")
+                    && let Some(pending) = self.permissions.remove(id)
+                {
+                    out.events.push(dismissed(pending.attention, now));
+                    if self.permissions.is_empty() {
+                        self.session.state = SessionState::Working;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.refresh(now, &mut out);
+        out
+    }
+
+    fn system(&mut self, value: &Value) {
+        match str_of(value, "subtype") {
+            Some("init") => {
+                let set = |target: &mut Option<String>, key: &str| {
+                    if let Some(text) = str_of(value, key) {
+                        *target = Some(text.to_string());
+                    }
+                };
+                set(&mut self.session.model, "model");
+                set(&mut self.session.permission_mode, "permissionMode");
+                set(&mut self.session.cli_version, "claude_code_version");
+            }
+            Some("session_state_changed") => match str_of(value, "state") {
+                Some("running") if self.permissions.is_empty() => {
+                    self.session.state = SessionState::Working;
+                }
+                // `requires_action` は権限の確認より先に届く。判断待ちがないうちは状態を変えない。
+                Some("requires_action") if !self.permissions.is_empty() => {
+                    self.session.state = SessionState::WaitingPermission;
+                }
+                Some("idle") => {
+                    // 中断の前にターンが終わっていた場合に、次のターンを中断扱いにしない。
+                    self.interrupting = false;
+                    let absorbed = self.turns_at_result.min(self.turns.len());
+                    self.turns.drain(..absorbed);
+                    self.turns_at_result = 0;
+                    if self.session.state != SessionState::Interrupted {
+                        self.session.state = SessionState::Idle;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn stream_event(&mut self, value: &Value, out: &mut Output) {
+        if str_of(value, "parent_tool_use_id").is_some() {
+            return;
+        }
+        let delta = &value["event"]["delta"];
+        if str_of(delta, "type") == Some("text_delta")
+            && let Some(text) = str_of(delta, "text")
+        {
+            out.events.push(DeckEvent::MessageDelta(MessageDelta {
+                session: self.session.id.clone(),
+                turn_id: self.turns.front().cloned(),
+                text: text.to_string(),
+            }));
+        }
+    }
+
+    fn assistant(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
+        let message = &value["message"];
+        let parent_tool = str_of(value, "parent_tool_use_id").map(String::from);
+        if parent_tool.is_none()
+            && let Some(usage) = message.get("usage")
+        {
+            let total = [
+                "input_tokens",
+                "cache_read_input_tokens",
+                "cache_creation_input_tokens",
+                "output_tokens",
+            ]
+            .iter()
+            .map(|key| count(usage, key))
+            .sum();
+            self.session.context_tokens = Some(clamp_u32(total));
+        }
+        let uuid = str_of(value, "uuid").map(String::from);
+        let mut blocks = Vec::new();
+        for (index, block) in message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            match str_of(block, "type") {
+                Some("text") => {
+                    let text = str_of(block, "text").unwrap_or_default();
+                    if parent_tool.is_none() {
+                        self.session.last_message_preview =
+                            Some(preview(text, LAST_MESSAGE_CHARS).0);
+                    }
+                    blocks.push(ContentBlock::Text(TextBlock { text: text.into() }));
+                }
+                Some("tool_use") => {
+                    let id = str_of(block, "id").unwrap_or_default();
+                    blocks.push(ContentBlock::ToolUse(ToolUseBlock {
+                        block_id: BlockId(id.to_string()),
+                        tool_use_id: id.to_string(),
+                        name: str_of(block, "name").unwrap_or_default().to_string(),
+                        input_preview: block["input"].to_string(),
+                        truncation: None,
+                    }));
+                }
+                Some("thinking" | "redacted_thinking") => {
+                    let base = uuid.as_deref().unwrap_or("thinking");
+                    blocks.push(ContentBlock::Omitted(OmittedBlock {
+                        reason: OmitReason::Thinking,
+                        block_id: Some(BlockId(format!("{base}:{index}"))),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        // 思考だけの行は発言にしない。
+        if blocks
+            .iter()
+            .all(|block| matches!(block, ContentBlock::Omitted(_)))
+        {
+            return;
+        }
+        let turn = self.turns.front().cloned();
+        let message = self.message(MessageRole::Assistant, blocks, uuid, parent_tool, turn, now);
+        out.events.push(DeckEvent::MessageAppended(message));
+    }
+
+    /// CLI が出す `user` の行のうち、ツールの結果だけを発言にする。利用者の発言は送ったときに
+    /// 出している。ツールの結果は利用者の発言と区別して `system` にする。
+    fn tool_results(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
+        let mut blocks = Vec::new();
+        for block in value["message"]["content"].as_array().into_iter().flatten() {
+            if str_of(block, "type") != Some("tool_result") {
+                continue;
+            }
+            let id = str_of(block, "tool_use_id").unwrap_or_default().to_string();
+            let mut texts = Vec::new();
+            let mut attachments = Vec::new();
+            match &block["content"] {
+                Value::String(text) => texts.push(text.clone()),
+                Value::Array(parts) => {
+                    for (index, part) in parts.iter().enumerate() {
+                        if let Some(text) = str_of(part, "text") {
+                            texts.push(text.to_string());
+                        } else if let Some(data) = str_of(&part["source"], "data") {
+                            attachments.push(ContentBlock::Attachment(AttachmentBlock {
+                                block_id: BlockId(format!("{id}:{index}")),
+                                media_type: str_of(&part["source"], "media_type")
+                                    .unwrap_or("application/octet-stream")
+                                    .to_string(),
+                                total_bytes: clamp_u32(data.len() as i64 / 4 * 3),
+                            }));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            blocks.push(ContentBlock::ToolResult(ToolResultBlock {
+                block_id: BlockId(format!("{id}:result")),
+                tool_use_id: id,
+                is_error: block["is_error"].as_bool().unwrap_or(false),
+                preview: texts.join("\n"),
+                truncation: None,
+            }));
+            blocks.append(&mut attachments);
+        }
+        if blocks.is_empty() {
+            return;
+        }
+        let uuid = str_of(value, "uuid").map(String::from);
+        let parent_tool = str_of(value, "parent_tool_use_id").map(String::from);
+        let turn = self.turns.front().cloned();
+        let message = self.message(MessageRole::System, blocks, uuid, parent_tool, turn, now);
+        out.events.push(DeckEvent::MessageAppended(message));
+    }
+
+    fn result(&mut self, value: &Value, out: &mut Output) {
+        let usage = &value["usage"];
+        let input = count(usage, "input_tokens") + count(usage, "cache_creation_input_tokens");
+        let output = count(usage, "output_tokens");
+        let cache_read = count(usage, "cache_read_input_tokens");
+        let total_cost = value["total_cost_usd"].as_f64();
+        let cost = match (total_cost, self.cost_seen) {
+            (Some(total), Some(seen)) => (total - seen).max(0.0),
+            _ => 0.0,
+        };
+        self.cost_seen = total_cost.or(self.cost_seen);
+
+        let total = self.session.usage.get_or_insert_with(UsageTotal::default);
+        total.input_tokens += input;
+        total.output_tokens += output;
+        total.cache_read_tokens += cache_read;
+        total.cost_usd = self.cost_seen.unwrap_or(total.cost_usd);
+
+        // 中断を送る前に終わっていたターンの `result` は中断にしない。
+        let aborted = str_of(value, "subtype") == Some("error_during_execution")
+            || str_of(value, "terminal_reason").is_some_and(|r| r.starts_with("aborted"));
+        let interrupted = self.interrupting && aborted;
+        if interrupted {
+            self.interrupting = false;
+        }
+        let is_error = !interrupted && value["is_error"].as_bool().unwrap_or(false);
+        let stop_reason = if interrupted {
+            Some("interrupted".to_string())
+        } else {
+            str_of(value, "stop_reason")
+                .or_else(|| str_of(value, "subtype").filter(|_| is_error))
+                .map(String::from)
+        };
+        out.events.push(DeckEvent::TurnFinished(TurnFinished {
+            session: self.session.id.clone(),
+            turn_id: self.turns.pop_front(),
+            is_error,
+            stop_reason,
+            duration_ms: clamp_u32(count(value, "duration_ms")),
+            usage: Usage {
+                input_tokens: clamp_u32(input),
+                output_tokens: clamp_u32(output),
+                cache_read_tokens: clamp_u32(cache_read),
+                cost_usd: cost,
+            },
+        }));
+        self.turns_at_result = self.turns.len();
+        if interrupted {
+            // 中断の前に送ってキューにある発言は、このあと CLI が続けて処理する。
+            self.session.state = if self.turns.is_empty() {
+                SessionState::Interrupted
+            } else {
+                SessionState::Working
+            };
+        }
+    }
+
+    fn control_request(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
+        let Some(request_id) = str_of(value, "request_id") else {
+            return;
+        };
+        let request = &value["request"];
+        let subtype = str_of(request, "subtype").unwrap_or_default();
+        if subtype != "can_use_tool" {
+            // 答えないと CLI が待ち続けるので、対応していないと返す。
+            out.replies.push(
+                json!({
+                    "type": "control_response",
+                    "response": {
+                        "subtype": "error",
+                        "request_id": request_id,
+                        "error": format!("deck-agent は {subtype} に対応していない"),
+                    },
+                })
+                .to_string(),
+            );
+            return;
+        }
+        let tool_name = str_of(request, "tool_name").unwrap_or_default().to_string();
+        let refusal = if self.session.role == Some(SessionRole::Chat) {
+            Some("会話用のセッションでは、確認が要る操作はできません。")
+        } else if self.session.role == Some(SessionRole::Coordinator) {
+            Some("統括 dot はこの操作ができません。利用者がする操作として提案してください。")
+        } else if tool_name == "AskUserQuestion" {
+            Some("選択式の質問にはまだ答えられません。質問は本文に書いてください。")
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            out.replies.push(control_success(
+                request_id,
+                json!({ "behavior": "deny", "message": message }),
+            ));
+            return;
+        }
+
+        let input = request["input"].clone();
+        let attention = AttentionId(format!("permission:{}:{request_id}", self.session.id));
+        out.events.push(DeckEvent::AttentionOpened(AttentionItem {
+            id: attention.clone(),
+            kind: AttentionKind::Permission,
+            status: AttentionStatus::Open,
+            ask: format!("{tool_name} を使ってよいですか"),
+            options: Vec::new(),
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: Some(self.session.id.clone()),
+            permission: Some(PermissionRequest {
+                request_id: request_id.to_string(),
+                tool_name,
+                tool_use_id: str_of(request, "tool_use_id").map(String::from),
+                // 直前の `assistant` の発言の `tool_use` と同じ ID（`GET .../blocks/{block}` で全文を取れる）。
+                block_id: str_of(request, "tool_use_id").map(|id| BlockId(id.to_string())),
+                // 許可すると入力の全体が実行されるので、切り詰めずに見せる。
+                input_preview: input.to_string(),
+                truncation: None,
+                blocked_path: str_of(request, "blocked_path").map(String::from),
+            }),
+            answer: None,
+            created_at: now,
+            resolved_at: None,
+            display: None,
+        }));
+        // CLI が「以後も許可する」を出すなと言う確認では、規則を返さない。
+        let suggestions = if request["suppress_always_allow_rule"] == true {
+            Vec::new()
+        } else {
+            request["permission_suggestions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        };
+        self.permissions.insert(
+            request_id.to_string(),
+            PendingPermission {
+                attention,
+                input,
+                suggestions,
+            },
+        );
+        self.session.state = SessionState::WaitingPermission;
+    }
+
+    fn dismiss_permissions(&mut self, now: Timestamp, out: &mut Output) {
+        let mut pending: Vec<_> = self.permissions.drain().map(|(_, p)| p.attention).collect();
+        pending.sort();
+        out.events
+            .extend(pending.into_iter().map(|id| dismissed(id, now)));
+    }
+
+    fn message(
+        &mut self,
+        role: MessageRole,
+        blocks: Vec<ContentBlock>,
+        uuid: Option<String>,
+        parent_tool_use_id: Option<String>,
+        turn_id: Option<TurnId>,
+        at: Timestamp,
+    ) -> ConversationMessage {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        ConversationMessage {
+            attachments: Vec::new(),
+            session: self.session.id.clone(),
+            seq,
+            role,
+            blocks,
+            at,
+            turn_id,
+            uuid,
+            parent_uuid: None,
+            parent_tool_use_id,
+        }
+    }
+
+    /// 観測の時刻以外が変わっていたら `SessionUpdated` を足す。
+    fn refresh(&mut self, now: Timestamp, out: &mut Output) {
+        if self.emitted.as_ref() == Some(&self.session) {
+            return;
+        }
+        self.emitted = Some(self.session.clone());
+        let mut session = self.session.clone();
+        session.observed = Some(SessionObservation {
+            at: now,
+            source: ObservationSource::StreamJson,
+        });
+        out.events.push(DeckEvent::SessionUpdated(session));
+    }
+}
+
+/// 「以後も許可する」で CLI に返す規則。CLI の提案のうち、操作を許可する規則だけを使う。
+/// 権限のモードの切り替え（`acceptEdits` など）と作業フォルダの追加は、利用者に見えないまま
+/// 許可を大きく広げるので返さない。保存先は必ずこのセッションにする（利用者やリポジトリの
+/// 設定ファイルは書き換えない）。
+fn session_rules(suggestions: &[Value]) -> Vec<Value> {
+    suggestions
+        .iter()
+        .filter(|rule| {
+            str_of(rule, "type") == Some("addRules") && str_of(rule, "behavior") == Some("allow")
+        })
+        .map(|rule| {
+            let mut rule = rule.clone();
+            rule["destination"] = json!("session");
+            rule
+        })
+        .collect()
+}
+
+fn control_success(request_id: &str, response: Value) -> String {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response },
+    })
+    .to_string()
+}
+
+fn dismissed(id: AttentionId, now: Timestamp) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id,
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: now,
+    })
+}
+
+fn str_of<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn count(value: &Value, key: &str) -> i64 {
+    value.get(key).and_then(Value::as_i64).unwrap_or(0).max(0)
+}
+
+fn clamp_u32(value: i64) -> u32 {
+    value.clamp(0, i64::from(u32::MAX)) as u32
+}
+
+fn preview(text: &str, max_chars: usize) -> (String, Option<Truncation>) {
+    match text.char_indices().nth(max_chars) {
+        None => (text.to_string(), None),
+        Some((end, _)) => (
+            text[..end].to_string(),
+            Some(Truncation {
+                shown_chars: clamp_u32(max_chars as i64),
+                total_bytes: clamp_u32(text.len() as i64),
+            }),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,191 @@
+//! `claude` の起動の引数。
+
+use std::path::PathBuf;
+
+use deck_agent::{AgentError, LaunchSpec, StartFrom, claude_args};
+use deck_api::{Effort, SessionId};
+
+fn value_of<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let at = args.iter().position(|arg| arg == flag)?;
+    args.get(at + 1).map(String::as_str)
+}
+
+fn with_id(mut spec: LaunchSpec) -> LaunchSpec {
+    spec.session_id = Some(SessionId("new-id".into()));
+    spec
+}
+
+#[test]
+fn work_session_asks_deck_for_permission() {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.model = Some("haiku".into());
+    spec.effort = Some(Effort::Xhigh);
+    spec.allowed_tools = vec!["Read".into(), "Bash(git status)".into()];
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(value_of(&args, "--input-format"), Some("stream-json"));
+    assert_eq!(value_of(&args, "--output-format"), Some("stream-json"));
+    assert_eq!(value_of(&args, "--session-id"), Some("new-id"));
+    assert_eq!(value_of(&args, "--permission-prompt-tool"), Some("stdio"));
+    assert_eq!(value_of(&args, "--model"), Some("haiku"));
+    assert_eq!(value_of(&args, "--effort"), Some("xhigh"));
+    assert_eq!(
+        value_of(&args, "--allowedTools"),
+        Some("Read,Bash(git status)")
+    );
+    assert_eq!(
+        value_of(&args, "--permission-mode"),
+        None,
+        "利用者の設定に従う"
+    );
+    assert!(!args.iter().any(|arg| arg == "--restricted"));
+}
+
+/// 作業用のセッションは、毎回使う開発のコマンドを権限の確認なしで使える。外へ出ていくものは入れない。
+#[test]
+fn work_session_allows_dev_commands_without_asking() {
+    let args = claude_args(&with_id(LaunchSpec::work("/work"))).unwrap();
+    let allowed: Vec<&str> = value_of(&args, "--allowedTools")
+        .unwrap()
+        .split(',')
+        .collect();
+    for tool in [
+        "Bash(cargo:*)",
+        "Bash(just:*)",
+        "Bash(git commit:*)",
+        "Bash(gh pr create:*)",
+    ] {
+        assert!(allowed.contains(&tool), "{tool}");
+    }
+    for tool in allowed {
+        assert!(
+            !["git push", "gh api", "rm", "python", "node", "sh "]
+                .iter()
+                .any(|bad| tool.contains(bad)),
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn chat_session_cannot_be_given_writing_tools() {
+    let mut spec = with_id(LaunchSpec::chat("/repo"));
+    spec.allowed_tools
+        .extend(["Edit", "Write", "Bash", "NotebookEdit", "mcp__ws"].map(String::from));
+    spec.permission_mode = Some("bypassPermissions".into());
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(value_of(&args, "--tools"), Some("Read,Glob,Grep"));
+    assert_eq!(value_of(&args, "--permission-mode"), Some("dontAsk"));
+    for flag in [
+        "--restricted",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+    ] {
+        assert!(args.iter().any(|arg| arg == flag), "{flag}");
+    }
+    for flag in ["--allowedTools", "--permission-prompt-tool"] {
+        assert!(!args.iter().any(|arg| arg == flag), "{flag}");
+    }
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.contains("bypass") || arg.contains("mcp__"))
+    );
+    assert!(
+        value_of(&args, "--settings")
+            .unwrap()
+            .contains("Read(**/.env)")
+    );
+
+    spec.allowed_tools.clear();
+    assert_eq!(
+        value_of(&claude_args(&spec).unwrap(), "--tools"),
+        Some(""),
+        "指定がなければツールなし"
+    );
+}
+
+/// 統括 dot は承認なしに書き込めない。呼ぶ側が何を指定しても、読み取りのツールと
+/// Deck を読む MCP のツールだけで、確認が要る操作は断る。
+#[test]
+fn coordinator_session_cannot_be_given_writing_tools() {
+    let mut spec = with_id(LaunchSpec::coordinator("/dot"));
+    spec.allowed_tools
+        .extend(["Edit", "Write", "Bash", "mcp__ws__job_run"].map(String::from));
+    spec.permission_mode = Some("bypassPermissions".into());
+    spec.model = Some("opus".into());
+    spec.mcp_config = Some(r#"{"mcpServers":{"deck":{}}}"#.into());
+    spec.add_dirs = vec![PathBuf::from("/repo")];
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(value_of(&args, "--model"), Some("opus"));
+    assert_eq!(value_of(&args, "--tools"), Some("Read,Glob,Grep"));
+    assert_eq!(value_of(&args, "--permission-mode"), Some("dontAsk"));
+    assert_eq!(
+        value_of(&args, "--allowedTools"),
+        Some(
+            "mcp__deck__deck_state,mcp__deck__deck_work,mcp__deck__read_session,\
+             mcp__deck__read_slack,mcp__deck__create_track,\
+             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__ask_user,mcp__deck__request_go_ahead,\
+             mcp__deck__enqueue_pr"
+        )
+    );
+    assert_eq!(value_of(&args, "--add-dir"), Some("/repo"));
+    assert_eq!(
+        value_of(&args, "--mcp-config"),
+        Some(r#"{"mcpServers":{"deck":{}}}"#)
+    );
+    for flag in [
+        "--restricted",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+    ] {
+        assert!(args.iter().any(|arg| arg == flag), "{flag}");
+    }
+    assert!(!args.iter().any(|arg| arg == "--permission-prompt-tool"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.contains("bypass") || arg.contains("mcp__ws"))
+    );
+    assert!(
+        value_of(&args, "--settings")
+            .unwrap()
+            .contains("Read(~/.ssh/**)")
+    );
+
+    spec.add_dirs = vec![PathBuf::from("--dangerously-skip-permissions")];
+    assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
+}
+
+#[test]
+fn resume_and_fork() {
+    let mut spec = LaunchSpec::work("/work");
+    spec.start = StartFrom::Resume(SessionId("old-id".into()));
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(value_of(&args, "--resume"), Some("old-id"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == "--session-id" || arg == "--fork-session")
+    );
+
+    spec = with_id(spec);
+    spec.start = StartFrom::Fork(SessionId("old-id".into()));
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(value_of(&args, "--resume"), Some("old-id"));
+    assert_eq!(value_of(&args, "--session-id"), Some("new-id"));
+    assert!(args.iter().any(|arg| arg == "--fork-session"));
+
+    spec.start = StartFrom::Resume(SessionId("--dangerously-skip-permissions".into()));
+    assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
+}
+
+#[test]
+fn missing_files_and_ids_are_errors() {
+    assert!(
+        claude_args(&LaunchSpec::work("/work")).is_err(),
+        "ID がない"
+    );
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.system_prompt_files = vec![PathBuf::from("/nonexistent/memory.md")];
+    assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
+}

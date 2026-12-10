@@ -1,0 +1,271 @@
+//! deck-agent の trait と値の型。
+
+use std::fmt;
+use std::path::PathBuf;
+
+use deck_api::{DeckEvent, Effort, HostId, SendOutcome, SessionId, SessionRole, UsageTotal};
+
+/// どこからセッションを始めるか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartFrom {
+    /// 新しいセッション。
+    New,
+    /// Deck が前に起動したセッションを続ける（サービスを再起動したあとなど）。
+    Resume(SessionId),
+    /// 既存のセッションから fork した新しいセッション（`--resume <id> --fork-session`）。
+    /// 観測しているだけのセッションに続けて送るときは、必ずこれを使う。
+    Fork(SessionId),
+}
+
+/// 発言に添える画像。stream-json の画像ブロック（base64）にして送る。
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageInput {
+    /// `image/png` か `image/jpeg`。
+    pub media_type: String,
+    pub bytes: Vec<u8>,
+}
+
+// 画像の中身はログやテストの失敗の表示に出さない。
+impl fmt::Debug for ImageInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "ImageInput {{ {}, {} bytes }}",
+            self.media_type,
+            self.bytes.len()
+        )
+    }
+}
+
+/// 子プロセスの起動の設定。
+#[derive(Debug, Clone, PartialEq)]
+pub struct LaunchSpec {
+    pub role: SessionRole,
+    /// 作業フォルダ。作業用はその Issue の worktree。
+    pub cwd: PathBuf,
+    pub start: StartFrom,
+    /// 起動してすぐ送る最初の発言。
+    pub prompt: Option<String>,
+    pub model: Option<String>,
+    /// 推論の強さ（`--effort`）。`None` は `claude` の既定。
+    pub effort: Option<Effort>,
+    pub permission_mode: Option<String>,
+    /// 使ってよいツール。普通の会話用では読み取りのツールだけにする。
+    pub allowed_tools: Vec<String>,
+    /// 起動時にシステムプロンプトの末尾に足すファイル（dot の記憶など）。中身を読んで
+    /// `--append-system-prompt` で渡す。
+    pub system_prompt_files: Vec<PathBuf>,
+    /// 新しいセッションと fork で使うセッション ID。`claude -p` は最初の入力まで ID を出さないので、
+    /// Deck が決めて `--session-id` で渡す。呼ぶ側は `None` にし、[`AgentRuntime::start`] が埋める。
+    /// [`crate::ProcessPool`] だけは、順番待ちの前に決めた ID を入れて中の runtime に渡す。
+    pub session_id: Option<SessionId>,
+    /// このセッションで次に出す発言の `seq`。新しいセッションと fork は 1。`Resume` では、
+    /// 呼ぶ側が保存済みの最後の `seq` の次を入れる（同じ `seq` は保存で断られる）。
+    pub first_seq: u32,
+    /// 統括 dot で、追加で読ませるフォルダ（リポジトリの clone）。ほかの役割では使わない。
+    pub add_dirs: Vec<PathBuf>,
+    /// 統括 dot に渡す MCP の設定（`--mcp-config` の JSON）。ほかの役割では使わない。
+    pub mcp_config: Option<String>,
+    /// `false` なら会話の記録を残さない（`--no-session-persistence`）。使い捨てのセッションで使う。
+    pub persist_session: bool,
+    /// `Resume` と `Fork` で、元のセッションの保存済みの累計。CLI の費用の累計は再開先と fork 先に
+    /// 引き継がれるので、これがないと最初のターンの費用を 0 として扱い、トークンの累計は 0 から数え直す。
+    pub prior_usage: Option<UsageTotal>,
+    /// 別の端末で動かすとき、その端末（SSH で入って `claude` を起動する）。`None` はサービスの PC。
+    /// 作業用のセッションと統括 dot が使う。`cwd` はその端末のパスになる。
+    pub remote: Option<RemoteHost>,
+    /// 別の端末で動かすとき、`claude` を起動する前に、その端末の `127.0.0.1` で開くのを待つポート。
+    /// サービスの PC へ戻るトンネル（統括 dot の MCP）を待つのに使う。待ちきれなくても起動する。
+    pub wait_ports: Vec<u16>,
+}
+
+/// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は
+/// `ssh <ssh> -- cd <cwd> && exec env … <program> <引数>` で起動し、stdin と stdout を SSH でつなぐ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHost {
+    /// 端末の ID。セッションの `host` になる。
+    pub host: HostId,
+    /// SSH の接続先（`user@host` か `~/.ssh/config` の名前）。
+    pub ssh: String,
+    /// 端末の `claude` のパス。SSH のログインでは PATH が短いことがあるので、絶対パスで渡す。
+    pub program: String,
+    /// この端末に入る鍵と known_hosts。どちらも省くと `ssh` の既定（`~/.ssh`）に任せる。
+    pub keys: SshKeys,
+}
+
+/// `ssh` に渡す鍵と known_hosts のファイル（設定の `identity_file` と `known_hosts`）。
+/// 指定がなければ何も足さず、`ssh` の既定の動きのままにする。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SshKeys {
+    /// 秘密鍵。指定すると `-i <鍵> -o IdentitiesOnly=yes` を渡し、ほかの鍵や agent を試さない。
+    pub identity_file: Option<std::path::PathBuf>,
+    /// known_hosts のファイル。指定すると `-o UserKnownHostsFile=<ファイル>` を渡す。
+    pub known_hosts: Option<std::path::PathBuf>,
+}
+
+impl SshKeys {
+    /// `ssh` に足す引数。指定がなければ空。
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(file) = &self.identity_file {
+            args.extend(["-i".to_string(), file.display().to_string()]);
+            args.extend(["-o".to_string(), "IdentitiesOnly=yes".to_string()]);
+        }
+        if let Some(file) = &self.known_hosts {
+            args.extend([
+                "-o".to_string(),
+                format!("UserKnownHostsFile={}", file.display()),
+            ]);
+        }
+        args
+    }
+}
+
+/// 起動したセッション。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedSession {
+    pub id: SessionId,
+    pub pid: u32,
+}
+
+/// 権限の確認への答え。deck-service が `AttentionAnswer` の `allow`・`deny` から作る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionDecision {
+    Allow { remember: bool },
+    Deny { message: String },
+}
+
+/// deck-agent の失敗。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    /// `claude` を起動できなかった。
+    Spawn(String),
+    /// 子プロセスとのやり取り（stdin・stdout）が失敗した。
+    Io(String),
+    /// stream-json の行を解釈できなかった。
+    Protocol(String),
+    /// 子プロセスが終わっている。
+    Exited { code: Option<i32> },
+    /// deck-agent が持っていないセッション（観測しているだけのもの、終わったもの）。
+    NotOwned(SessionId),
+    /// その権限の確認はもう答え済みか、存在しない。
+    UnknownRequest(String),
+    /// Idea の下書きを作れなかった。画面に出すので、理由だけを持つ。
+    Draft(String),
+    /// PR のレビューができなかった。理由だけを持つ。
+    Review(String),
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgentError::Spawn(message) => write!(f, "claude を起動できない: {message}"),
+            AgentError::Io(message) => write!(f, "子プロセスとのやり取りに失敗した: {message}"),
+            AgentError::Protocol(message) => write!(f, "stream-json を解釈できない: {message}"),
+            AgentError::Exited { code: Some(code) } => {
+                write!(f, "子プロセスが終了コード {code} で終わった")
+            }
+            AgentError::Exited { code: None } => f.write_str("子プロセスがシグナルで終わった"),
+            AgentError::NotOwned(session) => write!(f, "{session} は Deck が持つセッションでない"),
+            AgentError::UnknownRequest(id) => write!(f, "権限の確認 {id} は答えられない"),
+            AgentError::Draft(reason) | AgentError::Review(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+/// deck-service が呼ぶ窓口。Deck が起動したセッション（Owned）だけを扱う。
+///
+/// 出来事（状態の変化、発言、途中経過、ターンの終わり、権限の確認）は [`AgentRuntime::drain_events`] で
+/// 受け取り、deck-service が `MessageDelta` 以外を deck-store に記録する。権限の確認は
+/// `AttentionOpened`（`kind = permission`）として届く。deck-service のテストは
+/// [`crate::fake::FakeAgentRuntime`] に差し替える。
+pub trait AgentRuntime: Send {
+    /// `claude -p` は最初の入力まで何も出さない（`system init` も出ない）ので、セッション ID は
+    /// Deck が決めて `--session-id` で渡す。`Resume` では元の ID をそのまま使う。
+    fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError>;
+    /// 作業中に送ると、今のターンのあとに処理する（`SendOutcome::queued`）。
+    fn send(&mut self, session: &SessionId, text: &str) -> Result<SendOutcome, AgentError>;
+    /// 画像を添えて送る。ほかは [`AgentRuntime::send`] と同じ。
+    fn send_with_images(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError>;
+    fn answer_permission(
+        &mut self,
+        session: &SessionId,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), AgentError>;
+    /// 今のターンを止める。セッションは続けて使える。
+    fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError>;
+    /// プロセスを終わらせ、終わりを回収する。
+    ///
+    /// 権限の確認の `AttentionResolved` は deck-agent が出す（答えたとき、中断やプロセスの終了で
+    /// 取り下げたとき）。deck-service は自分で `AttentionResolved` を作らず、この出来事を記録する。
+    fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
+    /// 前に呼んでから届いた出来事を、届いた順に取り出す。呼ぶ間隔は deck-service が決める
+    /// （途中経過をまとめる間隔もこれで決まる）。記録の時刻は deck-service が `commit` に渡す時刻になる。
+    fn drain_events(&mut self) -> Vec<DeckEvent>;
+    /// 子プロセスが動いているセッションと、起こす順番を待っているセッション（終わったものは含まない）。
+    /// 待機中のセッションは出来事を出さないので、deck-service はこの一覧と
+    /// [`AgentRuntime::parked_sessions`] を定期的に観測して `freshness` を保つ。
+    fn live_sessions(&self) -> Vec<SessionId>;
+    /// プロセスを止めてあり、次の送信で続きから起こすセッション。
+    fn parked_sessions(&self) -> Vec<SessionId> {
+        Vec::new()
+    }
+    /// このセッションに送ると、順番を待たずに処理が始まる。
+    fn can_run_now(&self, _session: &SessionId) -> bool {
+        true
+    }
+}
+
+/// 起動した子プロセス。stdin 側と stdout 側を別の値にして、出力を読んで待っているあいだも、
+/// 別のスレッドから中断や権限への答えを書けるようにする。
+pub struct CliChild<W, R> {
+    pub pid: u32,
+    pub stdin: W,
+    pub stdout: R,
+}
+
+/// 子プロセスの終わり方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessExit {
+    /// 終了コード。シグナルで終わったときは `None`。
+    pub code: Option<i32>,
+}
+
+/// 子プロセスの stdin と、プロセスそのもの（終わらせる・終わりを待つ）。1行が stream-json の1件。
+///
+/// 本物の実装は `std::process::Child` をここに持つ。`Child` は drop しても終わりを待たないので、
+/// 終わったプロセスは必ず [`CliWriter::wait`] か [`CliWriter::try_wait`] で回収する（ゾンビを残さない）。
+pub trait CliWriter: Send {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
+    /// stdin を閉じる。CLI は入力の終わりを受けて、今のターンのあとに終わる（穏やかな終わらせ方）。
+    fn close_stdin(&mut self) -> Result<(), AgentError>;
+    /// プロセスをすぐ終わらせる。終わりの回収は `wait` で行う。
+    fn kill(&mut self) -> Result<(), AgentError>;
+    /// 終わっていればその終わり方、まだ動いていれば `None`。待たない。
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError>;
+    /// 終わるまで待つ。
+    fn wait(&mut self) -> Result<ProcessExit, AgentError>;
+}
+
+/// 子プロセスの stdout。
+pub trait CliReader: Send {
+    /// 次の1行。プロセスが stdout を閉じたら `Ok(None)`。
+    fn read_line(&mut self) -> Result<Option<String>, AgentError>;
+}
+
+/// 子プロセスを起動する。本物は `claude` を起動し、deck-agent のテストでは
+/// [`crate::fake::FakeCliLauncher`] に差し替える。
+pub trait CliLauncher: Send + Sync {
+    type Writer: CliWriter;
+    type Reader: CliReader;
+    fn launch(&self, spec: &LaunchSpec)
+    -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
+}
