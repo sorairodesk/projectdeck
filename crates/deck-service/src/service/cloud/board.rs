@@ -17,6 +17,14 @@
 //! 見直しの指示（[`review_prompt`]）を渡す。中身は、採用ラベルを付けない、ほかのリポジトリに
 //! 書かない、といった決まりを書く。命令は Deck の外のもの（`claude -p` を起こす
 //! スクリプト、クラウドの routine を起こすスクリプトなど）で、秘密はそのスクリプトか設定の側に置く。
+//! 命令は `timeout_minutes`（既定 30 分）で打ち切る（止まった命令が残り続けないため）。
+//!
+//! # 題と本文
+//!
+//! 掲示板の Issue の題と本文は、クラウドのエージェントが書いたものをそのまま GitHub に書く。
+//! 仕事先・取引先の名前などを消したり置き換えたりする仕組みはない。載せてはいけない名前があるなら、
+//! クラウドのエージェントへの指示（routine のプロンプトなど）の側で書かせないようにし、
+//! 掲示板のリポジトリは非公開にする。
 //!
 //! # 知らせ
 //!
@@ -67,11 +75,15 @@ fn ten() -> u32 {
     10
 }
 
+/// 見直しの命令を打ち切るまでの分の既定。
+const DEFAULT_REVIEW_TIMEOUT_MINUTES: u32 = 30;
+
 /// config.json の `cloud_mcp.board`。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudBoardConfig {
-    /// 掲示板のリポジトリ（`owner/name`）。
+    /// 掲示板のリポジトリ（`owner/name`）。Issue の題と本文は書かれたまま入り、仕事先などの名前を
+    /// 消す仕組みはないので、非公開のリポジトリにする。
     pub repo: String,
     /// 作るときに付けてよいラベル。省くと付けられない。
     #[serde(default)]
@@ -108,6 +120,9 @@ pub struct BoardReviewConfig {
     /// 24 時間に起こす回数の上限。
     #[serde(default = "ten")]
     pub max_per_day: u32,
+    /// 命令がこの分たっても終わらなければ打ち切る。省くと 30。1以上。
+    #[serde(default)]
+    pub timeout_minutes: Option<u32>,
 }
 
 /// 掲示板の設定（確かめたもの）。
@@ -129,6 +144,8 @@ pub struct BoardReview {
     pub command: Vec<String>,
     pub delay_secs: i64,
     pub max_per_day: u32,
+    /// 命令を打ち切るまでの時間。
+    pub timeout: Duration,
 }
 
 impl CloudBoardConfig {
@@ -175,10 +192,17 @@ impl CloudBoardConfig {
                 if review.max_per_day == 0 {
                     return Err("cloud_mcp.board.review の max_per_day は 1 以上にする".into());
                 }
+                let timeout_minutes = review
+                    .timeout_minutes
+                    .unwrap_or(DEFAULT_REVIEW_TIMEOUT_MINUTES);
+                if timeout_minutes == 0 {
+                    return Err("cloud_mcp.board.review の timeout_minutes は 1 以上にする".into());
+                }
                 Some(BoardReview {
                     command: review.command.clone(),
                     delay_secs: i64::from(review.delay_minutes) * 60,
                     max_per_day: review.max_per_day,
+                    timeout: Duration::from_secs(u64::from(timeout_minutes) * 60),
                 })
             }
         };
@@ -227,14 +251,43 @@ pub trait BoardLauncher: Send + Sync {
     fn launch(&self, prompt: &str) -> Result<(), String>;
 }
 
-/// 設定の命令を子プロセスで起こす。終わりは別のスレッドで待ち、結果をログに残す。
+/// 設定の命令を子プロセスで起こす。終わりは別のスレッドで待ち、結果をログに残す。`timeout` を
+/// 過ぎても終わらなければ打ち切る。
 pub struct CommandLauncher {
     command: Vec<String>,
+    timeout: Duration,
 }
 
 impl CommandLauncher {
     pub fn new(command: Vec<String>) -> Self {
-        Self { command }
+        Self {
+            command,
+            timeout: Duration::from_secs(u64::from(DEFAULT_REVIEW_TIMEOUT_MINUTES) * 60),
+        }
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+}
+
+/// 子プロセスの終わりを `timeout` まで待つ。過ぎたら止めて片付け、`None` を返す。
+fn wait_or_kill(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> io::Result<Option<std::process::ExitStatus>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        if Instant::now() >= deadline {
+            child.kill()?;
+            child.wait()?;
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(200).min(timeout));
     }
 }
 
@@ -250,13 +303,18 @@ impl BoardLauncher for CommandLauncher {
             .spawn()
             .map_err(|error| format!("{program} を起こせない: {error}"))?;
         let program = program.clone();
-        std::thread::spawn(move || match child.wait() {
-            Ok(status) if status.success() => {
+        let timeout = self.timeout;
+        std::thread::spawn(move || match wait_or_kill(&mut child, timeout) {
+            Ok(Some(status)) if status.success() => {
                 eprintln!("deck-service: 掲示板の見直し（{program}）が終わった");
             }
-            Ok(status) => {
+            Ok(Some(status)) => {
                 eprintln!("deck-service: 掲示板の見直し（{program}）が失敗した: {status}");
             }
+            Ok(None) => eprintln!(
+                "deck-service: 掲示板の見直し（{program}）が {} 秒で終わらないので打ち切った",
+                timeout.as_secs()
+            ),
             Err(error) => eprintln!("deck-service: 掲示板の見直しを待てない: {error}"),
         });
         Ok(())
@@ -732,6 +790,7 @@ impl Service {
             "review": settings.review.as_ref().map(|review| json!({
                 "delay_minutes": review.delay_secs / 60,
                 "max_per_day": review.max_per_day,
+                "timeout_minutes": review.timeout.as_secs() / 60,
                 "last_day": reviews.len(),
                 "waiting": state.touched.iter().collect::<Vec<_>>(),
                 "last_write": state.last_write,
@@ -982,6 +1041,13 @@ mod tests {
         .unwrap();
         let review = board.review.unwrap();
         assert_eq!((review.delay_secs, review.max_per_day), (600, 10));
+        assert_eq!(review.timeout, Duration::from_secs(30 * 60));
+        let board = config(json!({
+            "repo": "o/r",
+            "review": { "command": ["/usr/local/bin/review"], "timeout_minutes": 5 },
+        }))
+        .unwrap();
+        assert_eq!(board.review.unwrap().timeout, Duration::from_secs(5 * 60));
 
         for bad in [
             json!({ "repo": "o" }),
@@ -992,10 +1058,30 @@ mod tests {
             json!({ "repo": "o/r", "writes_per_hour": 0 }),
             json!({ "repo": "o/r", "review": { "command": [] } }),
             json!({ "repo": "o/r", "review": { "command": ["review.sh"] } }),
+            json!({ "repo": "o/r", "review": { "command": ["/r"], "timeout_minutes": 0 } }),
             json!({ "repo": "o/r", "token": "x" }),
         ] {
             assert!(config(bad.clone()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_review_command_that_does_not_finish_is_killed() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        let status = wait_or_kill(&mut child, Duration::from_millis(200)).unwrap();
+        assert_eq!(status, None);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // 止めたあとは片付いていて、もう動いていない。
+        assert!(child.try_wait().unwrap().is_some());
+
+        let mut quick = Command::new("sh").args(["-c", "exit 3"]).spawn().unwrap();
+        let status = wait_or_kill(&mut quick, Duration::from_secs(10)).unwrap();
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
     }
 
     #[test]

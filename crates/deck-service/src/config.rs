@@ -416,7 +416,8 @@ const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
-    /// 待ち受ける場所。127.0.0.1 か Tailscale のアドレス。
+    /// 待ち受ける場所。127.0.0.1 か 100.64.0.0/10 のアドレス（Tailscale が割り当てたものを書く。
+    /// この範囲は CGNAT と共用で、サービスは Tailscale のアドレスかを確かめない）。
     pub bind: Vec<SocketAddr>,
     /// SQLite（`deck.sqlite3`）、バックアップ、会話用の作業フォルダを置く場所。
     pub data_dir: PathBuf,
@@ -428,7 +429,8 @@ pub struct FileConfig {
     pub host_names: Vec<String>,
     /// API のトークンを書いたファイル（本人だけが読める権限にする。中身は32文字以上）。書くと
     /// `/v2/…` のすべての要求にトークンが要る（`deck_api::AUTH_SESSION_PATH` の説明を見る）。
-    /// 省くと認証はなく、信頼できる経路（loopback と tailnet）だけで使う前提になる。
+    /// 省くと認証はなく、信頼できる経路（loopback と tailnet）だけで使う前提になる（待ち受けの制限は
+    /// 100.64.0.0/10 の範囲までで、tailnet だけには限らない）。
     #[serde(default)]
     pub api_token_file: Option<PathBuf>,
     /// このサービスが動いているホストの名前。
@@ -470,7 +472,7 @@ pub struct FileConfig {
     /// GitHub を自動で取得する間隔（秒）。省くと1800（30分）。60以上。
     #[serde(default)]
     pub works_interval_secs: Option<u32>,
-    /// 節目の報告のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
+    /// 節目の報告とスレッドの投稿のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
     /// サービスの PC で同時に動かす作業用のセッションの上限。省くと4。1以上。端末の上限は

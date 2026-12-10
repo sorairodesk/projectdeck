@@ -39,7 +39,8 @@ impl Clock for FixedClock {
 /// サービスの設定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceConfig {
-    /// 待ち受ける場所（複数）。Tailscale のアドレスか 127.0.0.1 にし、0.0.0.0 にはしない。
+    /// 待ち受ける場所（複数）。Tailscale が割り当てたアドレス（100.64.0.0/10）か 127.0.0.1 にし、
+    /// 0.0.0.0 にはしない。
     pub binds: Vec<SocketAddr>,
     /// SQLite・記憶の Markdown などを置く場所。
     pub data_dir: PathBuf,
@@ -95,8 +96,10 @@ impl DefaultModels {
 /// 開発用の待ち受け。常時起動の旧実装（18765・18766）と重ならないポートにする。
 pub const DEV_BIND: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 18767);
 
-/// 待ち受けてよい場所かを確かめる。認証を持たないので、このPCの中（loopback）と
-/// Tailscale のアドレス（100.64.0.0/10）だけを許す。
+/// 待ち受けてよい場所かを確かめる。認証を持たないので、このPCの中（loopback）と 100.64.0.0/10 の
+/// アドレスだけを許す。100.64.0.0/10 は Tailscale がアドレスを割り当てる範囲だが、CGNAT（RFC 6598）と
+/// 共用の範囲でもあり、ここではそのアドレスが Tailscale のものかを確かめない（tailnet だけに限るのでは
+/// ない）。
 pub fn check_bind(bind: SocketAddr) -> Result<(), String> {
     let allowed = match bind.ip() {
         IpAddr::V4(ip) => {

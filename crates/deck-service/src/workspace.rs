@@ -274,15 +274,28 @@ impl Workspaces {
         if let Some(number) = hint.pr {
             match pr_branch(shell, repo, number, &env) {
                 Some(branch) => {
+                    check_branch(&branch)?;
                     // 手元に同じ名前のブランチがあれば、まだ push していないコミットごと使う。
+                    // ブランチ名は GitHub から来るので、`--end-of-options` のあとに置き、`-` で始まる
+                    // 名前を git のオプションとして読ませない。
                     if exists(shell, repo, &format!("refs/heads/{branch}")) {
-                        shell.git(repo, &["worktree", "add", path_text, &branch])?;
+                        shell.git(
+                            repo,
+                            &["worktree", "add", "--end-of-options", path_text, &branch],
+                        )?;
                     } else {
                         let remote = format!("origin/{branch}");
                         shell.git(
                             repo,
                             &[
-                                "worktree", "add", "--track", "-b", &branch, path_text, &remote,
+                                "worktree",
+                                "add",
+                                "--track",
+                                "-b",
+                                &branch,
+                                "--end-of-options",
+                                path_text,
+                                &remote,
                             ],
                         )?;
                     }
@@ -308,6 +321,7 @@ impl Workspaces {
                     && !exists(shell, repo, &format!("refs/remotes/origin/{branch}"))
             })
             .ok_or_else(|| format!("feature/{slug} の空いたブランチ名がない"))?;
+        check_branch(&branch)?;
         shell.git(
             repo,
             &[
@@ -316,6 +330,7 @@ impl Workspaces {
                 "--no-track",
                 "-b",
                 &branch,
+                "--end-of-options",
                 path_text,
                 base,
             ],
@@ -647,9 +662,18 @@ fn pr_branch(shell: &Shell, repo: &Path, number: u32, env: &[(&str, &OsStr)]) ->
         .ok()?;
     refs.lines()
         .filter_map(|line| line.strip_prefix("refs/remotes/origin/"))
-        .filter(|branch| *branch != "HEAD")
+        .filter(|branch| *branch != "HEAD" && check_branch(branch).is_ok())
         .map(str::to_string)
         .min()
+}
+
+/// `git worktree add` に渡すブランチ名として使えるか。PR のブランチ名は GitHub から来るので、
+/// `-` で始まる名前（git のオプションとして読まれうる）や、空・制御文字を含む名前を断る。
+fn check_branch(branch: &str) -> Result<(), String> {
+    if branch.is_empty() || branch.starts_with('-') || branch.chars().any(char::is_control) {
+        return Err(format!("ブランチ名 {branch:?} は使えない"));
+    }
+    Ok(())
 }
 
 fn exists(shell: &Shell, repo: &Path, name: &str) -> bool {
@@ -1177,6 +1201,57 @@ mod tests {
             git(&other, &["branch", "--show-current"]).unwrap(),
             "feature/fix-the-thing"
         );
+    }
+
+    #[test]
+    fn a_pr_branch_that_looks_like_an_option_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        // PR #9 のブランチ名が `-` で始まる origin。
+        let origin = dir.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "-b", "develop"]).unwrap();
+        commit(&origin, "init");
+        git(&origin, &["checkout", "--quiet", "-b", "side"]).unwrap();
+        commit(&origin, "evil");
+        let head = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+        git(&origin, &["update-ref", "refs/heads/--detach", &head]).unwrap();
+        git(&origin, &["update-ref", "refs/pull/9/head", &head]).unwrap();
+        git(&origin, &["checkout", "--quiet", "develop"]).unwrap();
+        git(&origin, &["branch", "--quiet", "-D", "side"]).unwrap();
+        let repo = dir.path().join("repo");
+        let origin_text = origin.to_str().unwrap();
+        let repo_text = repo.to_str().unwrap();
+        git(dir.path(), &["clone", "--quiet", origin_text, repo_text]).unwrap();
+        let workspaces = Workspaces {
+            worktree_root: dir.path().join("worktrees"),
+            repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
+            chat_root: dir.path().join("chat"),
+            shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
+        };
+        let hint = WorkHint {
+            title: Some("Fix the thing"),
+            pr: Some(9),
+        };
+        let path = workspaces
+            .resolve(SessionRole::Work, &work(5), hint)
+            .unwrap();
+        // `-` で始まるブランチは使わず、新しいブランチで始める。
+        assert_eq!(
+            git(&path, &["branch", "--show-current"]).unwrap(),
+            "feature/fix-the-thing"
+        );
+        assert!(!exists(&Shell::Local, &repo, "refs/heads/--detach"));
+    }
+
+    #[test]
+    fn branch_names_that_look_like_options_are_refused() {
+        assert!(check_branch("feature/x").is_ok());
+        assert!(check_branch("fix/started-elsewhere").is_ok());
+        assert!(check_branch("-b").is_err());
+        assert!(check_branch("--detach").is_err());
+        assert!(check_branch("").is_err());
+        assert!(check_branch("a\nb").is_err());
     }
 
     #[test]

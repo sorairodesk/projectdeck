@@ -13,6 +13,7 @@ use deck_api::*;
 use deck_store::{AttachmentImage, is_heic};
 
 use super::Service;
+use crate::media::MAX_PIXELS;
 use crate::service::{internal, invalid, lock, not_found};
 
 /// 添える部分の見出し。この行の次から、画像のパスを1行に1つずつ並べる。
@@ -229,10 +230,18 @@ fn heic_to_jpeg(bytes: &[u8]) -> Result<Vec<u8>, ApiError> {
     let input = dir.path().join("in.heic");
     let output = dir.path().join("out.jpg");
     std::fs::write(&input, bytes).map_err(internal)?;
+    // 受け取るのは信頼できないファイルなので、報告の動画と同じく（`media.rs`）demuxer を指定して
+    // 中身から推測させず、ほかのファイルや通信を読めないようにする。HEIC は ffmpeg の mov の demuxer が
+    // 読む。大きすぎる画像は `-max_pixels` で展開する前に断り、書き出す大きさも添付の上限で打ち切る。
+    let max_bytes = MAX_IMAGE_BYTES.to_string();
     let mut child = Command::new("ffmpeg")
-        .args(["-v", "error", "-y", "-i"])
+        .args(["-v", "error", "-nostdin", "-y", "-threads", "1"])
+        .args(["-protocol_whitelist", "file"])
+        .args(["-max_pixels", MAX_PIXELS])
+        .args(["-f", "mov", "-i"])
         .arg(&input)
-        .args(["-frames:v", "1", "-q:v", "2"])
+        .args(["-frames:v", "1", "-q:v", "2", "-fs", &max_bytes])
+        .args(["-f", "image2", "-update", "1"])
         .arg(&output)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
