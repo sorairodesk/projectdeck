@@ -117,6 +117,18 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
     }
 }
 
+/// 1タップの答えを持っている（取り消せる4秒のあいだ）か、送っている判断待ちか。読んだところは、
+/// 送る待ちが変わったときに描き直す。そのあいだは「あとで見る」を押せなくする（外すと取り消しが
+/// 見えなくなるのに、答えは送られるため）。
+pub fn is_pending(id: &AttentionId) -> bool {
+    holds()
+        .try_with(|h| {
+            h.get(id)
+                .is_some_and(|held| matches!(held.hold, Hold::Held { .. } | Hold::Sending { .. }))
+        })
+        .unwrap_or(false)
+}
+
 /// 送る途中の答えを、タブの間の保存に書く。
 fn store_pending(pending: &[answer::Pending]) {
     browser::store_session_item(

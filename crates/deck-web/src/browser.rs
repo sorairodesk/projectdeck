@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
-use crate::{cache, draft_store, mode};
+use crate::{cache, draft_store, mode, snooze};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -141,6 +141,73 @@ pub fn store_nav_collapsed(part: &str, collapsed: bool) {
             storage.remove_item(&key)
         };
     }
+}
+
+/// この端末でスヌーズ中の判断待ち。保存が無いもの、形が読めないものは空。保存先が使えない、読めない
+/// ときは `None`（画面の中の表をそのまま使う）。
+pub fn stored_snoozes() -> Option<snooze::Snoozes> {
+    let raw = storage()?.get_item(snooze::STORAGE_KEY).ok()?;
+    Some(raw.map_or_else(snooze::Snoozes::default, |raw| {
+        snooze::Snoozes::decode(&raw)
+    }))
+}
+
+/// スヌーズ中の判断待ちを保存する。空なら消す。書けたら `true`。
+///
+/// 書けないとき（容量切れ）は、下書きは消さない。前と比べて増える分を、前回保存した状態
+/// （[`cache::STORAGE_KEY`]、サービスから取り直せる）を消して空けられるときだけ、それを消して書き直す。
+/// それでも書けなければ諦める（画面の中のスヌーズは続け、開き直すと戻る）。
+pub fn store_snoozes(snoozes: &snooze::Snoozes) -> bool {
+    let Some(storage) = storage() else {
+        return false;
+    };
+    let Some(raw) = snoozes.encode() else {
+        return storage.remove_item(snooze::STORAGE_KEY).is_ok();
+    };
+    let write = || storage.set_item(snooze::STORAGE_KEY, &raw).is_ok();
+    if write() {
+        return true;
+    }
+    let old = storage
+        .get_item(snooze::STORAGE_KEY)
+        .ok()
+        .flatten()
+        .map_or(draft_store::units(snooze::STORAGE_KEY), |old| {
+            draft_store::units(snooze::STORAGE_KEY) + draft_store::units(&old)
+        });
+    let need =
+        (draft_store::units(snooze::STORAGE_KEY) + draft_store::units(&raw)).saturating_sub(old);
+    let cached = storage
+        .get_item(cache::STORAGE_KEY)
+        .ok()
+        .flatten()
+        .map_or(0, |text| {
+            draft_store::units(cache::STORAGE_KEY) + draft_store::units(&text)
+        });
+    if need == 0 || cached < need {
+        return false;
+    }
+    let _ = storage.remove_item(cache::STORAGE_KEY);
+    write()
+}
+
+/// ほかのタブが localStorage の `key` を書き換えた（消した、全部消した）ときに `on_change` を呼ぶ。
+/// 自分のタブが書いたときは呼ばれない。ページが開いている間ずっと続ける。
+pub fn watch_storage(key: &'static str, on_change: impl Fn() + 'static) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let callback = Closure::<dyn FnMut(web_sys::Event)>::new(move |event: web_sys::Event| {
+        // `key` が null なのは、ほかのタブが全部消したとき。
+        let changed = js_sys::Reflect::get(&event, &"key".into())
+            .ok()
+            .is_none_or(|name| name.is_null() || name.as_string().is_some_and(|name| name == key));
+        if changed {
+            on_change();
+        }
+    });
+    let _ = window.add_event_listener_with_callback("storage", callback.as_ref().unchecked_ref());
+    callback.forget();
 }
 
 /// 下書きを置く localStorage。使えないブラウザでは、読めず書けないものとして扱う。

@@ -17,14 +17,15 @@ use crate::view::icons::{
 };
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::saver::SaverSwitch;
+use crate::view::snooze as snoozing;
 use crate::view::time::{now, utc_offset_secs};
 
-/// 開いている判断待ちの数。
+/// 開いている判断待ちの数（スヌーズ中を除く）。
 fn waiting_count(shared: Shared) -> Memo<usize> {
     Memo::new(move |_| {
         shared
             .snapshot
-            .with(|s| s.as_ref().map_or(0, |s| s.attention.len()))
+            .with(|s| s.as_ref().map_or(0, snoozing::count))
     })
 }
 
@@ -95,7 +96,7 @@ fn SectionHead(
 pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
     let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
-    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(cards::board)));
+    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(snoozing::board)));
     let active = Memo::new(move |_| {
         board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
     });

@@ -28,6 +28,7 @@ use crate::view::saver::SaverBand;
 use crate::view::search::SearchPage;
 use crate::view::session::SessionPage;
 use crate::view::side_rail::{RailState, WithSideRail};
+use crate::view::snooze;
 use crate::view::thread_list::ThreadListPage;
 use crate::view::thread_page::ThreadPageView;
 use crate::view::timeline_page::TimelinePageView;
@@ -70,6 +71,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     answer::install(shared.snapshot);
     // 相対時刻のための、1分ごとに進む今。画面の外に1つだけ置き、どの画面からも読む。
     minute::install();
+    // 判断待ちのスヌーズの時計と片付け。同じく画面の外に付ける。
+    snooze::install(shared);
     // 探す語。画面の外に持ち、開いた先から戻っても残す。
     let search_query = RwSignal::new(String::new());
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、

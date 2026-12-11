@@ -97,6 +97,31 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: var(--accent); c
 }
 .answer-failed, .answer-dropped { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
 
+/* あとで見る（スヌーズ）：時刻の選び方と、相手が止まったままの注意。スヌーズ中のものは一覧の下の畳んだ節にまとめる */
+.snooze { display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-3); min-width: 0; }
+.snooze-on { flex-direction: row; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+.snooze-text { flex: 1 1 auto; min-width: 0; font-size: var(--text-sm); color: var(--ink-muted); overflow-wrap: anywhere; }
+.snooze-pick {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  width: 100%;
+  padding: var(--space-4);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-card);
+  background: var(--surface-sunken);
+}
+.snooze-warn { margin: 0; font-size: var(--text-sm); color: var(--warn); }
+.snooze-hint { margin: 0; font-size: var(--text-sm); }
+.snooze-choices { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.snoozed-head { padding: var(--space-3) 0; color: var(--ink-muted); cursor: pointer; }
+.snoozed[open] > .attention-items { margin-top: var(--space-4); }
+.snoozed .snooze-button { align-self: flex-start; }
+@media (pointer: coarse), (max-width: 759px) {
+  .snooze-button { min-height: var(--size-touch); }
+  .snoozed-head { padding: var(--space-5) 0; }
+}
+
 /* 判断待ちを読む手がかり（会話・作業への行き先と、関係するスレッドの画像） */
 .attention-context { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .attention-links { display: flex; flex-wrap: wrap; gap: var(--space-4); }

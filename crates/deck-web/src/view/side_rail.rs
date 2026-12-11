@@ -4,8 +4,6 @@
 //! 全体の流れは最初のページを取ってストリームで届いた行を足す。省通信の間は取り直さない。
 //! 畳んだことはブラウザに覚える。
 
-use std::cmp::Reverse;
-
 use deck_api::{AttentionId, AttentionItem};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -15,6 +13,7 @@ use crate::timeline::Timeline;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::attention::display;
 use crate::view::parts::ColumnHeading;
+use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::now;
 use crate::view::timeline_page::TimelineRow;
 use crate::{browser, cards, client, route};
@@ -85,19 +84,16 @@ pub fn WithSideRail(shared: Shared, state: RailState, children: Children) -> imp
     }
 }
 
-/// 判断待ち。新しい順に数件を出し、行を押すと下で答えられる。
+/// 判断待ち。判断待ちの画面と同じ並びで数件を出し、行を押すと下で答えられる。スヌーズ中のものは出さない。
 #[component]
 fn RailAttention(shared: Shared) -> impl IntoView {
     let items = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
-                let mut items: Vec<(AttentionItem, String)> = s
-                    .attention
-                    .iter()
+                snoozing::shown(s)
+                    .into_iter()
                     .map(|item| (item.clone(), cards::attention_origin(s, item)))
-                    .collect();
-                items.sort_by_key(|(item, _)| Reverse(item.created_at));
-                items
+                    .collect::<Vec<(AttentionItem, String)>>()
             })
         })
     });
@@ -172,7 +168,16 @@ fn RailAsk(
     };
     let answer = {
         let on = on.clone();
-        move || on().then(|| view! { <div class="card"><AnswerPanel item=item.clone() /></div> })
+        move || {
+            on().then(|| {
+                view! {
+                    <div class="card">
+                        <AnswerPanel item=item.clone() />
+                        <SnoozeControl item=item.clone() />
+                    </div>
+                }
+            })
+        }
     };
     view! {
         <li>

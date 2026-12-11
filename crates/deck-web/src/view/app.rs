@@ -2,11 +2,12 @@
 
 use leptos::prelude::*;
 
-use crate::cards::{self, Board};
+use crate::cards::Board;
 use crate::sync::Shared;
 use crate::view::attention::DecisionBand;
 use crate::view::parts::Loading;
 use crate::view::project_card::ProjectCardView;
+use crate::view::snooze as snoozing;
 
 #[component]
 pub fn App(shared: Shared) -> impl IntoView {
@@ -14,7 +15,8 @@ pub fn App(shared: Shared) -> impl IntoView {
     // 省通信の間は、企画のアイコンの画像を取らない。
     let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
     // 値が変わったプレートだけ描き直すよう、スナップショットからプレートの値を作って比べる。
-    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(cards::board)));
+    // 判断待ちの数は、スヌーズ中のものを除く。
+    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(snoozing::board)));
     let active = Memo::new(move |_| {
         board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
     });
