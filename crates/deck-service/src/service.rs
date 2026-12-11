@@ -71,7 +71,7 @@ mod tracks;
 mod ui_pick;
 mod vault;
 
-pub(crate) use ui_pick::url_origin;
+pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
 /// 会話と全体の流れの1ページと、閉じた判断待ちの一覧の上限。
 const MAX_PAGE: u32 = 200;

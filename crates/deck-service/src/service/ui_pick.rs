@@ -24,6 +24,16 @@ const DECK_WEB_PREFIX: &str = "/web/";
 const UNRECORDED: &str = "送信の結果が記録されていない（サービスが途中で止まった可能性がある）";
 /// Track に送れる作業セッションがないときの理由。新しくは起動しない。
 const NO_WORK_SESSION: &str = "この Track で動いている作業セッションがない";
+/// 送り先の Track を送る前に失ったときの理由。
+const TRACK_GONE: &str = "送り先の Track がしまわれたか、なくなった";
+/// 送れなかった理由のうち、トークンなしで通した要求（mod の画面）にもそのまま見せる、決まった文。
+/// ほかの理由（エージェントの起動や入出力の失敗の文）は、パスなどを含みうるので伏せる（#108）。
+const SHOWN_DELIVERY_ERRORS: [&str; 3] = [UNRECORDED, NO_WORK_SESSION, TRACK_GONE];
+/// トークンなしで通した要求に、伏せた理由の代わりに見せる文。
+const HIDDEN_DELIVERY_ERROR: &str = "送れなかった（理由は Deck の画面で確かめる）";
+/// 指示メモの Issue の作る先が決まらないときの文の始め。トークンなしで通した要求には、ここまでを
+/// 見せる（あとに続く理由は企画とリポジトリの設定を含む。#108）。
+pub(crate) const NOTE_ISSUE_NO_TARGET: &str = "Issue を作る先のリポジトリが決まらない";
 /// 指示メモから作る Issue の題の長さ（文字の数。前置きの「UI pick：」を含まない）。
 const ISSUE_TITLE_CHARS: usize = 80;
 /// 作った Issue を探すとき、指示メモの時刻より前にさかのぼる幅（秒）。時計のずれを見込む。
@@ -138,6 +148,21 @@ fn issue_marker(id: &UiNoteId) -> String {
 }
 
 /// 指示メモから作る Issue の題と本文。本文は dot に送る文と同じで、画像は Deck に残る。
+/// トークンなしで通した要求（mod の画面）に返す指示メモ。送れなかった理由は、決まった文の
+/// ほかは伏せる。保存した指示メモはそのままで、トークンのある一覧では元の理由が読める。
+pub(crate) fn hide_delivery_error(mut note: UiNote) -> UiNote {
+    if let NoteDelivery::Failed(failed) = &mut note.delivery
+        && !SHOWN_DELIVERY_ERRORS.contains(&failed.error.as_str())
+    {
+        eprintln!(
+            "deck-service: 指示メモ {} を送れなかった理由を、トークンのない応答では伏せた: {}",
+            note.id.0, failed.error
+        );
+        failed.error = HIDDEN_DELIVERY_ERROR.into();
+    }
+    note
+}
+
 fn issue_text(note: &UiNote) -> (String, String) {
     let first = note
         .text
@@ -472,7 +497,10 @@ impl Service {
         if note.issue.is_some() {
             return Ok(note);
         }
-        let target = self.issues.target(&note.project, None).map_err(invalid)?;
+        let target = self
+            .issues
+            .target(&note.project, None)
+            .map_err(|reason| invalid(format!("{NOTE_ISSUE_NO_TARGET}: {reason}")))?;
         let marker = issue_marker(&note.id);
         let since =
             Timestamp::from_unix_secs(note.created_at.unix_secs() - ISSUE_SEARCH_MARGIN_SECS)
@@ -630,7 +658,7 @@ impl Service {
                 let session = {
                     let state = lock(&self.inner).store.state()?;
                     let track = open_track(&state, &note.project, id)
-                        .ok_or_else(|| conflict("送り先の Track がしまわれたか、なくなった"))?;
+                        .ok_or_else(|| conflict(TRACK_GONE))?;
                     track_work_session(&state, track, &held)
                         .ok_or_else(|| conflict(NO_WORK_SESSION))?
                 };

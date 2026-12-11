@@ -12,7 +12,8 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{
-    DefaultBodyLimit, FromRequestParts, MatchedPath, Query, RawPathParams, Request, State,
+    DefaultBodyLimit, Extension, FromRequestParts, MatchedPath, Query, RawPathParams, Request,
+    State,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, Uri, header};
@@ -36,7 +37,7 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 
 use crate::limits::{BodyError, JSON_BODY_MAX, announced_length, read_limited, shown_limit};
 use crate::media::{Format, too_large};
-use crate::service::{media_error, url_origin};
+use crate::service::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin};
 use crate::{Intervals, OrcaService, Service, Subscription, orca, view, web};
 
 mod attention;
@@ -98,10 +99,12 @@ pub fn router_with_orca(
             Method::Put => MethodFilter::PUT,
         };
         let handler = move |State(service): State<Arc<Service>>,
+                            mod_origin_only: Option<Extension<auth::ModOriginOnly>>,
                             params: RawPathParams,
                             uri: Uri,
                             headers: HeaderMap,
                             body: Body| async move {
+            let mod_origin_only = mod_origin_only.is_some();
             let params: Vec<String> = params.iter().map(|(_, v)| v.to_string()).collect();
             if route == Route::State(StateRoute::StreamEvents) {
                 return state::stream_events(service, &uri, &headers)
@@ -120,15 +123,24 @@ pub fn router_with_orca(
                 }
             };
             // 保存と子プロセスの操作は同期の処理なので、実行環境のスレッドを塞がないようにする。
-            spawn_blocking(move || dispatch(&service, route, &params, &uri, &headers, &body))
-                .await
-                .unwrap_or_else(|error| {
-                    Err(ApiError {
-                        kind: ApiErrorKind::Internal,
-                        message: error.to_string(),
-                    })
+            spawn_blocking(move || {
+                let req = Req {
+                    params: &params,
+                    uri: &uri,
+                    headers: &headers,
+                    payload: &body,
+                    mod_origin_only,
+                };
+                dispatch(&service, route, &req)
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(ApiError {
+                    kind: ApiErrorKind::Internal,
+                    message: error.to_string(),
                 })
-                .unwrap_or_else(error_response)
+            })
+            .unwrap_or_else(|error| error_response(shown_error(error, mod_origin_only)))
         };
         router = router.route(route.path(), on(filter, handler));
     }
@@ -311,7 +323,42 @@ async fn check_origin(
     match pick_write_allowed(service, &mut parts).await {
         Ok(true) => next.run(Request::from_parts(parts, body)).await,
         Ok(false) => error_response(other_site()),
-        Err(error) => error_response(error),
+        // トークンのない要求（`check_token` が mod のオリジンだからと通したもの）も来るので、
+        // 内部の文は見せずに決まった文で断る。元の文はログに残す。
+        Err(error) => {
+            eprintln!("deck-service: 別のオリジンからの書き込みを確かめられない: {error:?}");
+            error_response(internal(ORIGIN_CHECK_FAILED.into()))
+        }
+    }
+}
+
+/// [`check_origin`] と [`ui_pick::pick_cors`] が、オリジンを確かめられなかったときに返す文。
+const ORIGIN_CHECK_FAILED: &str = "書き込みを受けてよいオリジンかを確かめられなかった";
+
+/// トークンなしで通した要求（[`auth::ModOriginOnly`]）に返す、取得元の失敗の文。
+const UPSTREAM_HIDDEN: &str = "取得元の処理に失敗した（詳しくは Deck のログを見る）";
+/// トークンなしで通した要求に返す、内部の失敗の文。
+const INTERNAL_HIDDEN: &str = "Deck の中で失敗した（詳しくは Deck のログを見る）";
+
+/// 応答に載せる誤り。トークンなしで通した要求（`mod_origin_only`）には、取得元と内部の失敗の文を
+/// 決まった文にする。元の文はパス、リポジトリの設定、`gh` の標準エラーを含みうる（#108）。
+/// 元の文はログに残し、トークンのある要求にはそのまま返す。
+fn shown_error(error: ApiError, mod_origin_only: bool) -> ApiError {
+    if !mod_origin_only {
+        return error;
+    }
+    let message = match error.kind {
+        ApiErrorKind::Upstream => UPSTREAM_HIDDEN,
+        ApiErrorKind::Internal => INTERNAL_HIDDEN,
+        _ => return error,
+    };
+    eprintln!(
+        "deck-service: トークンのない UI pick の要求に失敗した（応答では伏せた）: {:?}: {}",
+        error.kind, error.message
+    );
+    ApiError {
+        kind: error.kind,
+        message: message.into(),
     }
 }
 
@@ -665,22 +712,13 @@ struct Req<'a> {
     uri: &'a Uri,
     headers: &'a HeaderMap,
     payload: &'a [u8],
+    /// トークンなしで、mod のオリジンだからと通した要求（[`auth::ModOriginOnly`]）。応答で
+    /// 内部の文を見せない。
+    mod_origin_only: bool,
 }
 
-fn dispatch(
-    service: &Arc<Service>,
-    route: Route,
-    params: &[String],
-    uri: &Uri,
-    headers: &HeaderMap,
-    payload: &[u8],
-) -> Result<Response, ApiError> {
-    let req = Req {
-        params,
-        uri,
-        headers,
-        payload,
-    };
+fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response, ApiError> {
+    let req = *req;
     match route {
         Route::State(route) => state::dispatch(service, route, &req),
         Route::Sessions(route) => sessions::dispatch(service, route, &req),
