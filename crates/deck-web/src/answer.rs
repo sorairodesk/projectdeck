@@ -54,6 +54,65 @@ pub fn can_allow(request: &PermissionRequest, full: Option<&str>) -> bool {
     request.truncation.is_none() || full.is_some_and(|full| request.is_full_input(full))
 }
 
+/// 修正して許可するときに、直し始める入力。JSON なら読みやすく整え、そうでなければそのまま。
+pub fn editable_input(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| raw.to_owned()),
+        Err(_) => raw.to_owned(),
+    }
+}
+
+/// 直した入力を確かめ、送る形（詰めた JSON）にする。JSON のオブジェクトでなければ理由を返す。
+pub fn edited_input(text: &str) -> Result<String, &'static str> {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(value @ serde_json::Value::Object(_)) => Ok(value.to_string()),
+        Ok(_) => Err("入力は { } で囲んだ JSON のオブジェクトにしてください。"),
+        Err(_) => Err("JSON として読めません。括弧や引用符を確かめてください。"),
+    }
+}
+
+/// 修正して選ぶときに、最初に選んでおく案。推奨の案、なければ最初の案。
+pub fn edit_choice(item: &AttentionItem) -> u32 {
+    item.recommended
+        .filter(|&index| (index as usize) < item.options.len())
+        .unwrap_or(0)
+}
+
+/// 修正して選んだ答え。直してほしいことが空なら `None`（送らない）。
+pub fn edited_choice(index: u32, edits: &str) -> Option<AttentionAnswer> {
+    let edits = edits.trim();
+    (!edits.is_empty()).then(|| {
+        AttentionAnswer::Choice(deck_api::ChoiceAnswer {
+            indexes: vec![index],
+            edits: Some(edits.to_owned()),
+        })
+    })
+}
+
+/// bot の書き込みの承認か。ツールの名前ではなく、Deck が付ける判断待ちの ID で見分ける。
+pub fn is_bot_write(id: &deck_api::AttentionId) -> bool {
+    id.0.starts_with("dot-write:")
+}
+
+/// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
+pub fn diff_head(diff: &deck_api::DiffPreview) -> String {
+    let mut head = diff.path.clone();
+    if diff.replace_all {
+        head.push_str("（一致をすべて置き換え）");
+    }
+    if diff.cut {
+        head.push_str("（長いので途中まで）");
+    }
+    head
+}
+
+/// 差分の見本を、消す行（`false`）と足す行（`true`）に分ける。
+pub fn diff_lines(diff: &deck_api::DiffPreview) -> Vec<(bool, String)> {
+    let removed = diff.before.lines().map(|line| (false, format!("- {line}")));
+    let added = diff.after.lines().map(|line| (true, format!("+ {line}")));
+    removed.chain(added).collect()
+}
+
 /// 送った回答と、その冪等性の鍵。同じ回答を送り直すときは同じ鍵を使い、二重に答えない。
 pub type SentAnswer = RetryKey<AttentionAnswer>;
 
@@ -238,6 +297,7 @@ impl Hold {
     pub fn answer(index: u32) -> AttentionAnswer {
         AttentionAnswer::Choice(deck_api::ChoiceAnswer {
             indexes: vec![index],
+            edits: None,
         })
     }
 }
@@ -825,8 +885,81 @@ mod tests {
         assert!(matches!(hold, Hold::Held { .. }));
         assert_eq!(
             Hold::answer(2),
-            AttentionAnswer::Choice(deck_api::ChoiceAnswer { indexes: vec![2] })
+            AttentionAnswer::Choice(deck_api::ChoiceAnswer {
+                indexes: vec![2],
+                edits: None
+            })
         );
+    }
+
+    #[test]
+    fn edited_input_must_be_a_json_object() {
+        assert_eq!(
+            edited_input("{\n  \"command\": \"ls\"\n}"),
+            Ok(r#"{"command":"ls"}"#.to_owned())
+        );
+        assert!(edited_input("ls").is_err());
+        assert!(edited_input("[1]").is_err());
+        assert_eq!(
+            editable_input(r#"{"command":"ls"}"#),
+            "{\n  \"command\": \"ls\"\n}"
+        );
+        assert_eq!(editable_input("ls"), "ls");
+    }
+
+    #[test]
+    fn edited_choice_starts_at_the_recommended_option_and_needs_edits() {
+        let mut item = item(&["承認", "却下"], false, None);
+        assert_eq!(edit_choice(&item), 0);
+        item.recommended = Some(1);
+        assert_eq!(edit_choice(&item), 1);
+        item.recommended = Some(5);
+        assert_eq!(edit_choice(&item), 0);
+        assert_eq!(edited_choice(0, "  "), None);
+        assert_eq!(
+            edited_choice(0, " 題を短く "),
+            Some(AttentionAnswer::Choice(deck_api::ChoiceAnswer {
+                indexes: vec![0],
+                edits: Some("題を短く".into()),
+            }))
+        );
+    }
+
+    #[test]
+    fn diff_lines_mark_removed_and_added_lines() {
+        let diff = deck_api::DiffPreview {
+            path: "a".into(),
+            before: "x\ny".into(),
+            after: "z".into(),
+            cut: false,
+            replace_all: false,
+        };
+        assert_eq!(
+            diff_lines(&diff),
+            [
+                (false, "- x".to_owned()),
+                (false, "- y".to_owned()),
+                (true, "+ z".to_owned()),
+            ]
+        );
+        assert_eq!(diff_head(&diff), "a");
+        let marked = deck_api::DiffPreview {
+            cut: true,
+            replace_all: true,
+            ..diff
+        };
+        assert_eq!(
+            diff_head(&marked),
+            "a（一致をすべて置き換え）（長いので途中まで）"
+        );
+    }
+
+    #[test]
+    fn bot_writes_are_told_by_their_id() {
+        assert!(is_bot_write(&deck_api::AttentionId("dot-write:c:1".into())));
+        assert!(!is_bot_write(&deck_api::AttentionId(
+            "permission:s:mcp__deck__x".into()
+        )));
     }
 
     #[test]

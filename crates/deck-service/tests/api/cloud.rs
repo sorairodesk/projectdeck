@@ -326,7 +326,10 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     let reply = answer(
         &h,
         &attention,
-        AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] }),
+        AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: Some("日付は金曜にして".into()),
+        }),
         "ans",
     )
     .await;
@@ -342,6 +345,8 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
         answers["answers"][0]["answer"]["chosen"],
         serde_json::json!(["B"])
     );
+    // 修正して選んだときは、直してほしいことも渡す。
+    assert_eq!(answers["answers"][0]["answer"]["edits"], "日付は金曜にして");
 
     // 書類：つないだ書類を作り、版を確かめて書き換える。
     let write = |path: &str, text: &str, version: Option<&str>| {

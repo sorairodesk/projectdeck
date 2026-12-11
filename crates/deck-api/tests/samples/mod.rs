@@ -303,6 +303,8 @@ fn permission_attention() -> AttentionItem {
             answer_summary: None,
             can_remember: true,
             one_tap: false,
+            can_edit: false,
+            impact: None,
         }),
     }
 }
@@ -319,7 +321,10 @@ fn decision_attention() -> AttentionItem {
         work: Some(work_ref()),
         session: None,
         permission: None,
-        answer: Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] })),
+        answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        })),
         created_at: at("2026-12-01T08:00:00Z"),
         resolved_at: Some(at("2026-12-01T08:10:00Z")),
         deadline: Some(at("2026-12-02T08:00:00Z")),
@@ -337,6 +342,8 @@ fn decision_attention() -> AttentionItem {
             answer_summary: Some("提供元の ID のまま".into()),
             can_remember: false,
             one_tap: true,
+            can_edit: false,
+            impact: None,
         }),
     }
 }

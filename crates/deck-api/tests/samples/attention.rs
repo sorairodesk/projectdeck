@@ -18,7 +18,11 @@ pub fn cases() -> Vec<Case> {
                 DeckEvent::AttentionResolved(AttentionResolved {
                     id: AttentionId("att-1".into()),
                     status: AttentionStatus::Answered,
-                    answer: Some(AttentionAnswer::Allow(AllowAnswer { remember: false })),
+                    answer: Some(AttentionAnswer::Allow(AllowAnswer {
+                        remember: false,
+                        edited_input: None,
+                        edited_risk: None,
+                    })),
                     resolved_at: at(NOW),
                     resolution: None,
                 }),
@@ -31,7 +35,10 @@ pub fn cases() -> Vec<Case> {
                 DeckEvent::AttentionResolved(AttentionResolved {
                     id: AttentionId("att-2".into()),
                     status: AttentionStatus::Answered,
-                    answer: Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] })),
+                    answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
+                        indexes: vec![0],
+                        edits: None,
+                    })),
                     resolved_at: at(NOW),
                     resolution: Some(AttentionResolution::Expired),
                 }),
@@ -40,7 +47,11 @@ pub fn cases() -> Vec<Case> {
         case(
             "answer_request_allow",
             AnswerRequest {
-                answer: AttentionAnswer::Allow(AllowAnswer { remember: true }),
+                answer: AttentionAnswer::Allow(AllowAnswer {
+                    remember: true,
+                    edited_input: None,
+                    edited_risk: None,
+                }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0001".into()),
             },
         ),
@@ -69,7 +80,31 @@ pub fn cases() -> Vec<Case> {
                 idempotency_key: IdempotencyKey("9b2d6c1e-answer-0004".into()),
             },
         ),
+        case(
+            "answer_request_choice_with_edits",
+            AnswerRequest {
+                answer: AttentionAnswer::Choice(ChoiceAnswer {
+                    indexes: vec![0],
+                    edits: Some("題は「12月の変更」にする".into()),
+                }),
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0005".into()),
+            },
+        ),
+        case(
+            "answer_request_allow_edited",
+            AnswerRequest {
+                answer: AttentionAnswer::Allow(AllowAnswer {
+                    remember: false,
+                    edited_input: Some(
+                        "{\"file_path\":\"Cargo.toml\",\"old_string\":\"edition = \\\"2021\\\"\",\"new_string\":\"edition = \\\"2024\\\"\"}".into(),
+                    ),
+                    edited_risk: None,
+                }),
+                idempotency_key: IdempotencyKey("9b2d6c1e-answer-0006".into()),
+            },
+        ),
         case("attention_item_decision", decision_attention()),
+        case("attention_item_editable_permission", editable_permission()),
         case("attention_item_auto_approved", auto_approved()),
         case("attention_stats", stats()),
         case(
@@ -101,7 +136,11 @@ fn auto_approved() -> AttentionItem {
         permission.input_preview = "{\"file_path\":\"/work/project-deck/README.md\"}".into();
         permission.truncation = None;
     }
-    item.answer = Some(AttentionAnswer::Allow(AllowAnswer { remember: false }));
+    item.answer = Some(AttentionAnswer::Allow(AllowAnswer {
+        remember: false,
+        edited_input: None,
+        edited_risk: None,
+    }));
     item.resolved_at = Some(item.created_at);
     item.risk = Some(RiskTier::Read);
     item.by_policy = Some(true);
@@ -195,4 +234,38 @@ fn stats() -> AttentionStats {
             empty(AttentionKind::Blocked),
         ],
     }
+}
+
+/// 入力を直して許可できる権限の確認と、許可すると起きること。
+fn editable_permission() -> AttentionItem {
+    let mut item = permission_attention();
+    let input = "{\"file_path\":\"Cargo.toml\",\"old_string\":\"edition = \\\"2021\\\"\",\"new_string\":\"edition = \\\"2024\\\"\"}";
+    if let Some(permission) = item.permission.as_mut() {
+        permission.input_preview = input.into();
+        permission.truncation = None;
+    }
+    item.display = Some(AttentionDisplay {
+        kind_label: "権限の確認".into(),
+        title: "Edit の実行を許可しますか".into(),
+        recommendation: None,
+        permission_input: Some(input.into()),
+        answer_summary: None,
+        can_remember: true,
+        one_tap: false,
+        can_edit: true,
+        impact: Some(ActionImpact {
+            files: vec!["Cargo.toml".into()],
+            commands: Vec::new(),
+            destinations: Vec::new(),
+            diffs: vec![DiffPreview {
+                path: "Cargo.toml".into(),
+                before: "edition = \"2021\"".into(),
+                after: "edition = \"2024\"".into(),
+                cut: false,
+                replace_all: false,
+            }],
+            more_diffs: None,
+        }),
+    });
+    item
 }

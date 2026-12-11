@@ -402,6 +402,14 @@ fn PermissionAnswer(
     let reason = RwSignal::new(String::new());
 
     let can_remember = item.display.as_ref().is_some_and(|d| d.can_remember);
+    let can_edit = item.display.as_ref().is_some_and(|d| d.can_edit);
+    // 修正して許可するときの、直している入力。`None` は直していない。
+    let editing = RwSignal::new(None::<String>);
+    // 直しているか。打つたびに欄を描き直さない（入力の場所を失わない）よう、切り替わりだけを伝える。
+    let is_editing = Memo::new(move |_| editing.with(Option::is_some));
+    let edit_error = RwSignal::new(None::<&'static str>);
+    let bot_write = answer::is_bot_write(&item.id);
+    let impact = impact_view(&item);
     let shown = item
         .display
         .and_then(|display| display.permission_input)
@@ -442,10 +450,86 @@ fn PermissionAnswer(
         });
     };
 
+    // 直し始める入力は、全文を読み込んでいれば全文、そうでなければ見せている入力（省いていない）。
+    let start_edit = move |_| {
+        let raw = full
+            .try_get_untracked()
+            .flatten()
+            .or_else(|| request.try_with_value(|r| r.input_preview.clone()));
+        if let Some(raw) = raw {
+            edit_error.try_set(None);
+            // 直した入力は以後の許しにしないので、「以後も許可」は外す。
+            remember.try_set(false);
+            editing.try_set(Some(answer::editable_input(&raw)));
+        }
+    };
+    let send_edit = move |_| {
+        let Some(text) = editing.try_get_untracked().flatten() else {
+            return;
+        };
+        match answer::edited_input(&text) {
+            Ok(input) => {
+                edit_error.try_set(None);
+                sending.send(AttentionAnswer::Allow(AllowAnswer {
+                    remember: false,
+                    edited_input: Some(input),
+                    edited_risk: None,
+                }));
+            }
+            Err(reason) => drop(edit_error.try_set(Some(reason))),
+        }
+    };
+    let edit_panel = move || {
+        is_editing.get().then(|| {
+            view! {
+                <div class="answer-edit" data-ui="answer-edit-input">
+                    <p class="weak">
+                        {if bot_write {
+                            "直してから許可します。bot の書き込みは、題・本文・指示・理由の文だけ直せます。"
+                        } else {
+                            "入力（JSON）を直してから許可します。直した入力のとおりに実行されます。"
+                        }}
+                    </p>
+                    <textarea
+                        class="draft-text answer-edit-text"
+                        rows="8"
+                        aria-label="直す入力"
+                        prop:value=move || editing.get().unwrap_or_default()
+                        on:input=move |ev| {
+                            editing.try_set(Some(event_target_value(&ev)));
+                        }
+                    ></textarea>
+                    {move || edit_error.get().map(|text| view! { <p class="notice notice-error" role="alert">{text}</p> })}
+                    <div class="actions">
+                        <button
+                            type="button"
+                            class="primary"
+                            disabled=move || sending.locked()
+                            on:click=send_edit
+                        >
+                            "この内容で許可"
+                        </button>
+                        <button
+                            type="button"
+                            disabled=move || sending.locked()
+                            on:click=move |_| {
+                                editing.try_set(None);
+                                edit_error.try_set(None);
+                            }
+                        >
+                            "やめる"
+                        </button>
+                    </div>
+                </div>
+            }
+        })
+    };
+
     view! {
         <p class="weak">{tool}</p>
         <pre class="preview">{move || full.get().unwrap_or_else(|| shown.clone())}</pre>
         {blocked.map(|text| view! { <p class="weak">{text}</p> })}
+        {impact}
         {move || {
             (!allowed.get()).then(|| {
                 if source.with_value(Option::is_some) {
@@ -468,13 +552,16 @@ fn PermissionAnswer(
                 }
             })
         }}
-        {can_remember.then(|| {
+        {edit_panel}
+        {move || (can_remember && !is_editing.get()).then(|| {
             view! {
                 <label class="check">
                     <input
                         type="checkbox"
                         prop:checked=move || remember.get()
-                        on:change=move |ev| remember.set(event_target_checked(&ev))
+                        on:change=move |ev| {
+                            remember.try_set(event_target_checked(&ev));
+                        }
                     />
                     "このセッションでは以後も許可する"
                 </label>
@@ -486,27 +573,47 @@ fn PermissionAnswer(
             placeholder="拒否する理由（任意）"
             aria-label="拒否する理由"
             prop:value=move || reason.get()
-            on:input=move |ev| reason.set(event_target_value(&ev))
+            on:input=move |ev| {
+                reason.try_set(event_target_value(&ev));
+            }
         ></textarea>
         <div class="actions">
+            // 直しているあいだは、見せた入力のままの「許可」は押せない（直した入力は「この内容で許可」で送る）。
             <button
                 type="button"
                 class="primary"
-                disabled=move || sending.locked() || !allowed.get()
+                disabled=move || sending.locked() || !allowed.get() || is_editing.get()
                 on:click=move |_| {
+                    if is_editing.try_get_untracked() != Some(false) {
+                        return;
+                    }
                     sending.send(AttentionAnswer::Allow(AllowAnswer {
-                        remember: remember.get_untracked(),
+                        remember: remember.try_get_untracked().unwrap_or(false),
+                        edited_input: None,
+                        edited_risk: None,
                     }))
                 }
             >
                 "許可"
             </button>
+            {can_edit.then(|| view! {
+                <button
+                    type="button"
+                    data-ui="answer-edit"
+                    disabled=move || sending.locked() || !allowed.get() || is_editing.get()
+                    on:click=start_edit
+                >
+                    "修正して許可"
+                </button>
+            })}
             <button
                 type="button"
                 disabled=move || sending.locked()
                 on:click=move |_| {
                     sending.send(AttentionAnswer::Deny(DenyAnswer {
-                        message: reason.get_untracked().trim().to_owned(),
+                        message: reason
+                            .try_with_untracked(|r| r.trim().to_owned())
+                            .unwrap_or_default(),
                     }))
                 }
             >
@@ -534,8 +641,13 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         Some(multi_choices(&item, sending))
     };
     let others_locked = move || sending.locked() || hold.with(Hold::locks_other_answers);
+    let can_edit = item.display.as_ref().is_some_and(|d| d.can_edit)
+        && !item.options.is_empty()
+        && !item.multi_select;
+    let edit = can_edit.then(|| edit_choice_view(&item, sending, others_locked));
     view! {
         {choices}
+        {edit}
         <textarea
             class="draft-text"
             rows="3"
@@ -707,6 +819,153 @@ fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> 
     .into_any()
 }
 
+/// 修正して承認：案を選び、直してほしいことを添えて「回答する」で送る。1タップにはしない
+/// （直した中身を確かめてから送る）。
+fn edit_choice_view(
+    item: &AttentionItem,
+    sending: Sending,
+    others_locked: impl Fn() -> bool + Copy + Send + Sync + 'static,
+) -> AnyView {
+    let labels = StoredValue::new(item.options.clone());
+    let picked = RwSignal::new(answer::edit_choice(item));
+    let edits = RwSignal::new(String::new());
+    let first = picked.get_untracked();
+    let options = (0_u32..)
+        .zip(item.options.clone())
+        .map(|(index, label)| {
+            view! { <option value=index.to_string() selected=index == first>{label}</option> }
+        })
+        .collect_view();
+    let label = move || {
+        labels
+            .with_value(|l| l.get(picked.get() as usize).cloned())
+            .unwrap_or_default()
+    };
+    view! {
+        <details class="fold answer-edit" data-ui="answer-edit">
+            <summary>"修正して承認する"</summary>
+            <p class="weak">"案を選び、直してほしいことを添えて答えます。相手は出し直さずに、選んだ案をそのとおり直して進めます。"</p>
+            <select
+                aria-label="直す案"
+                on:change=move |ev| {
+                    if let Ok(index) = event_target_value(&ev).parse::<u32>() {
+                        picked.try_set(index);
+                    }
+                }
+            >
+                {options}
+            </select>
+            <textarea
+                class="draft-text"
+                rows="3"
+                placeholder="直してほしいこと（例：題を短くする）"
+                aria-label="直してほしいこと"
+                prop:value=move || edits.get()
+                on:input=move |ev| {
+                    edits.try_set(event_target_value(&ev));
+                }
+            ></textarea>
+            <div class="actions">
+                <button
+                    type="button"
+                    class="primary"
+                    disabled=move || others_locked() || edits.with(|t| t.trim().is_empty())
+                    on:click=move |_| {
+                        let (Some(index), Some(text)) =
+                            (picked.try_get_untracked(), edits.try_get_untracked())
+                        else {
+                            return;
+                        };
+                        if let Some(answer) = answer::edited_choice(index, &text) {
+                            sending.send(answer);
+                        }
+                    }
+                >
+                    {move || format!("「{}」に直してほしいことを添えて回答", label())}
+                </button>
+            </div>
+        </details>
+    }
+    .into_any()
+}
+
+/// 許可すると起きること（段階、触るファイル、実行するコマンド、外への送り先、変更の見本）。サービスが
+/// 読み取った分だけ出す。
+fn impact_view(item: &AttentionItem) -> Option<AnyView> {
+    let impact = item
+        .display
+        .as_ref()
+        .and_then(|d| d.impact.clone())
+        .unwrap_or_default();
+    let risk = item.risk.map(|risk| format!("段階：{}", risk.label()));
+    if impact.is_empty() && risk.is_none() {
+        return None;
+    }
+    let line = |name: &str, values: &[String]| {
+        (!values.is_empty()).then(|| {
+            let text = format!("{name}：{}", values.join("、"));
+            view! { <li>{text}</li> }
+        })
+    };
+    let files = line("触るファイル", &impact.files);
+    let commands = line("実行するコマンド", &impact.commands);
+    // コマンドの送り先は字面から読めた分だけなので、そう書く（すべてとは限らない）。
+    let from_command = item
+        .permission
+        .as_ref()
+        .is_some_and(|p| p.tool_name == "Bash" && !answer::is_bot_write(&item.id));
+    let destinations = line(
+        if from_command {
+            "読み取れた送り先"
+        } else {
+            "外への送り先"
+        },
+        &impact.destinations,
+    );
+    let diffs = impact
+        .diffs
+        .iter()
+        .map(|diff| {
+            let lines = answer::diff_lines(diff)
+                .into_iter()
+                .map(|(added, text)| {
+                    let class = if added { "diff-add" } else { "diff-del" };
+                    view! { <span class=class>{text}</span> }
+                })
+                .collect_view();
+            let head = answer::diff_head(diff);
+            view! {
+                <p class="weak">{head}</p>
+                <pre class="diff answer-diff">{lines}</pre>
+            }
+        })
+        .collect_view();
+    let more = impact
+        .more_diffs
+        .map(|count| view! { <p class="weak">{format!("ほか {count} 件の書き換え")}</p> });
+    let has_diffs = !impact.diffs.is_empty() || impact.more_diffs.is_some();
+    Some(
+        view! {
+            <div class="answer-impact" data-ui="answer-impact">
+                <ul class="answer-impact-list">
+                    {risk.map(|text| view! { <li>{text}</li> })}
+                    {files}
+                    {commands}
+                    {destinations}
+                </ul>
+                {has_diffs.then(|| view! {
+                    <details class="fold answer-diffs">
+                        <summary>"変更の見本"</summary>
+                        {diffs}
+                        {more}
+                    </details>
+                })}
+            </div>
+        }
+        .into_any(),
+    )
+}
+
 /// 送るまでの残りの秒数（切り上げ）。
 fn seconds_left(due_ms: f64) -> u32 {
     ((due_ms - browser::now_ms()) / 1_000.0).ceil().max(0.0) as u32
@@ -746,6 +1005,7 @@ fn multi_choices(item: &AttentionItem, sending: Sending) -> AnyView {
                 on:click=move |_| {
                     sending.send(AttentionAnswer::Choice(ChoiceAnswer {
                         indexes: selected.get_untracked(),
+                        edits: None,
                     }))
                 }
             >

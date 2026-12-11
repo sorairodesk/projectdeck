@@ -10,9 +10,9 @@ use deck_api::{
     AttentionKind, AttentionResolution, AttentionResolved, AttentionStatus, BlockId, ContentBlock,
     ConversationMessage, DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole,
     ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
-    PermissionRequest, Provider, SessionId, SessionObservation, SessionRole, SessionState,
-    TextBlock, TimeoutDefault, Timestamp, ToolResultBlock, ToolUseBlock, Truncation, TurnFinished,
-    TurnId, Usage, UsageTotal,
+    PermissionRequest, Provider, RiskTier, SessionId, SessionObservation, SessionRole,
+    SessionState, TextBlock, TimeoutDefault, Timestamp, ToolResultBlock, ToolUseBlock, Truncation,
+    TurnFinished, TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
@@ -36,6 +36,12 @@ struct PendingPermission {
     attention: AttentionId,
     input: Value,
     suggestions: Vec<Value>,
+    /// 段階を決め直すための道具の名前と、CLI が言った作業フォルダの外のパス（修正して許可したとき、
+    /// 直した入力の段階を同じ決め方で決める）。
+    tool_name: String,
+    blocked_path: Option<String>,
+    /// 見せた入力の段階。
+    risk: RiskTier,
 }
 
 #[derive(Debug)]
@@ -215,21 +221,47 @@ impl Machine {
         now: Timestamp,
     ) -> Result<Output, AgentError> {
         self.check_running()?;
+        let Some(pending) = self.permissions.get(request_id) else {
+            return Err(AgentError::UnknownRequest(request_id.to_string()));
+        };
+        // 修正して許可するときは、直した入力の段階を決め直す。断る段階や、見せた入力より上の段階に
+        // なる修正は受けない（判断待ちは開いたまま残す）。
+        let edited_risk = match &decision {
+            PermissionDecision::Allow {
+                updated_input: Some(updated),
+                ..
+            } => self.check_edited(pending, updated)?,
+            _ => None,
+        };
         let Some(pending) = self.permissions.remove(request_id) else {
             return Err(AgentError::UnknownRequest(request_id.to_string()));
         };
         let resolution = matches!(decision, PermissionDecision::Expire { .. })
             .then_some(AttentionResolution::Expired);
         let (response, answer) = match decision {
-            PermissionDecision::Allow { remember } => {
-                let mut response = json!({ "behavior": "allow", "updatedInput": pending.input });
+            PermissionDecision::Allow {
+                remember,
+                updated_input,
+            } => {
+                // 修正して許可したときは、利用者が直した入力で行わせ、答えの記録にもそれを残す。
+                let edited_input = updated_input.as_ref().map(Value::to_string);
+                let input = updated_input.unwrap_or(pending.input);
+                let mut response = json!({ "behavior": "allow", "updatedInput": input });
                 let rules = session_rules(&pending.suggestions);
-                // 返せる規則がなければ覚えないので、答えの記録もそうする。
-                let remember = remember && !rules.is_empty();
+                // 返せる規則がなければ覚えないので、答えの記録もそうする。直した入力は元の確認の規則に
+                // 当てはまるとは限らないので、以後の許しにしない。
+                let remember = remember && !rules.is_empty() && edited_input.is_none();
                 if remember {
                     response["updatedPermissions"] = Value::Array(rules);
                 }
-                (response, AttentionAnswer::Allow(AllowAnswer { remember }))
+                (
+                    response,
+                    AttentionAnswer::Allow(AllowAnswer {
+                        remember,
+                        edited_input,
+                        edited_risk,
+                    }),
+                )
             }
             PermissionDecision::Deny { message } | PermissionDecision::Expire { message } => (
                 json!({ "behavior": "deny", "message": message }),
@@ -252,6 +284,43 @@ impl Machine {
         }
         self.refresh(now, &mut out);
         Ok(out)
+    }
+
+    /// 修正して許可する入力を、確認を出したときと同じ決め方で段階分けする。設定で断る段階か、見せた入力
+    /// より上の段階なら断る。見せた入力と段階が違えば、実際に行う入力の段階を返す（答えの記録に残す）。
+    fn check_edited(
+        &self,
+        pending: &PendingPermission,
+        updated: &Value,
+    ) -> Result<Option<RiskTier>, AgentError> {
+        let risk = classify_tool(
+            &pending.tool_name,
+            updated,
+            pending.blocked_path.as_deref(),
+            self.worktree.as_ref(),
+        );
+        if self.risk_policy.action_in(risk, self.permission_mode()) == TierAction::Deny {
+            return Err(AgentError::EditRefused(format!(
+                "直した入力は{}の操作で、Deck の設定（risk_policy）で断る段階です。拒否して出し直してもらってください",
+                risk.label()
+            )));
+        }
+        if risk > pending.risk {
+            return Err(AgentError::EditRefused(format!(
+                "段階が上がる修正はできません（{}→{}）。拒否して出し直してもらってください",
+                pending.risk.label(),
+                risk.label()
+            )));
+        }
+        Ok((risk != pending.risk).then_some(risk))
+    }
+
+    /// 今の CLI の権限のモード。CLI の `init` が言ったものを、なければ起動で渡したものを使う。
+    fn permission_mode(&self) -> Option<&str> {
+        self.session
+            .permission_mode
+            .as_deref()
+            .or(self.launch_permission_mode.as_deref())
     }
 
     /// 今のターンを止める。止めるものがなければ何も書かない。
@@ -613,12 +682,7 @@ impl Machine {
             self.worktree.as_ref(),
         );
         // `auto` は、CLI が毎回聞くモード（`default`・`acceptEdits`）のときだけ効かせる。
-        let mode = self
-            .session
-            .permission_mode
-            .as_deref()
-            .or(self.launch_permission_mode.as_deref());
-        let action = self.risk_policy.action_in(risk, mode);
+        let action = self.risk_policy.action_in(risk, self.permission_mode());
         let attention = AttentionId(format!("permission:{}:{request_id}", self.session.id));
         out.events.push(DeckEvent::AttentionOpened(AttentionItem {
             id: attention.clone(),
@@ -632,14 +696,14 @@ impl Machine {
             session: Some(self.session.id.clone()),
             permission: Some(PermissionRequest {
                 request_id: request_id.to_string(),
-                tool_name,
+                tool_name: tool_name.clone(),
                 tool_use_id: str_of(request, "tool_use_id").map(String::from),
                 // 直前の `assistant` の発言の `tool_use` と同じ ID（`GET .../blocks/{block}` で全文を取れる）。
                 block_id: str_of(request, "tool_use_id").map(|id| BlockId(id.to_string())),
                 // 許可すると入力の全体が実行されるので、切り詰めずに見せる。
                 input_preview: input.to_string(),
                 truncation: None,
-                blocked_path,
+                blocked_path: blocked_path.clone(),
             }),
             answer: None,
             created_at: now,
@@ -660,7 +724,11 @@ impl Machine {
             TierAction::Ask => None,
             TierAction::Auto => Some((
                 json!({ "behavior": "allow", "updatedInput": input }),
-                AttentionAnswer::Allow(AllowAnswer { remember: false }),
+                AttentionAnswer::Allow(AllowAnswer {
+                    remember: false,
+                    edited_input: None,
+                    edited_risk: None,
+                }),
             )),
             TierAction::Deny => {
                 let message = format!(
@@ -700,6 +768,9 @@ impl Machine {
                 attention,
                 input,
                 suggestions,
+                tool_name,
+                blocked_path,
+                risk,
             },
         );
         self.session.state = SessionState::WaitingPermission;

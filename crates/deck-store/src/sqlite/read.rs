@@ -606,13 +606,26 @@ fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreErro
                 [rev.0],
                 |row| Ok(row.get(0)?),
             )?,
+            edits: body,
         }),
         "text" => AttentionAnswer::Text(TextAnswer {
             text: required(body)?,
         }),
-        "allow" => AttentionAnswer::Allow(AllowAnswer {
-            remember: remember.unwrap_or(false),
-        }),
+        "allow" => {
+            // 直した入力の段階が見せた入力と違えば、1行目にある（`insert_answer`）。
+            let (edited_risk, edited_input) = match body {
+                Some(body) if !body.starts_with('{') => match body.split_once('\n') {
+                    Some((risk, input)) => (parse_known(Some(risk.into())), Some(input.into())),
+                    None => (None, Some(body)),
+                },
+                body => (None, body),
+            };
+            AttentionAnswer::Allow(AllowAnswer {
+                remember: remember.unwrap_or(false),
+                edited_input,
+                edited_risk,
+            })
+        }
         "deny" => AttentionAnswer::Deny(DenyAnswer {
             message: required(body)?,
         }),

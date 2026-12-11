@@ -1,0 +1,10 @@
+{
+  "answer": {
+    "data": {
+      "edited_input": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"edition = \\\"2021\\\"\",\"new_string\":\"edition = \\\"2024\\\"\"}",
+      "remember": false
+    },
+    "kind": "allow"
+  },
+  "idempotency_key": "9b2d6c1e-answer-0006"
+}
