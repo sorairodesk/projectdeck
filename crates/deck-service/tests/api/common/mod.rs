@@ -13,8 +13,8 @@ pub use deck_agent::{
 pub use deck_api::*;
 pub use deck_service::{
     CLOUD_MCP_PATH, Clock, CloudAccess, DUET_MCP_PATH, DefaultModels, Deps, DeviceSettings,
-    Devices, DotSettings, GLOBAL_COORDINATOR, HostMonitor, HostProbe, HostSample, ProcRow,
-    RemoteDevice, Service, cloud_router, mcp_router, router, router_with_web,
+    Devices, DotSettings, GLOBAL_COORDINATOR, HostMonitor, HostProbe, HostSample, MCP_USAGE_PATH,
+    ProcRow, RemoteDevice, Service, cloud_router, mcp_router, router, router_with_web,
 };
 pub use deck_sources::fake::{FakeAgentSource, FakeWorkSource};
 pub use deck_sources::{

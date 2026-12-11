@@ -7,6 +7,7 @@
 #   deckctl rollback                         1つ前の版へ同じ手順で戻す
 #   deckctl status                           今の版・前の版・動いているかを出す
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
+#   deckctl backup                           定期のバックアップ（保存先と DB の外のファイルの写し、復元の確かめ、古い写しの片付け）
 #
 # 仕組みと決まりは docs/release-switch.md と docs/data-compat.md。
 #
@@ -18,6 +19,8 @@
 #   releases/<版>/          bin/（deck-service・deck-store-admin・deck-entry）、site/web/、config.json、
 #                           release.json（版・commit・repo・作った時刻）
 #   backups/                切り替えの直前に取った保存先の写し
+#   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
+#   backups/.staging/       deckctl backup が保存先を DECK_BACKUP_DIR へ写す前に置く一時の置き場所
 #
 # 環境変数:
 #   DECK_SYSTEMCTL   サービスを動かす命令（既定 "systemctl --user"）
@@ -26,6 +29,9 @@
 #   DECK_HEALTH_SECS 起動確認を待つ秒数（既定 60）
 #   DECK_SOURCE_REPO install で release.json に書く、版を作ったソースのリポジトリ（owner/name）。
 #                    省くと origin の URL から読む
+#   DECK_BACKUP_DIR  backup の写しの置き場所（既定 DECK_HOME/backups/daily）。別のディスクを勧める。
+#                    ハードリンク・symlink・unix の権限が使えるファイルシステムにする（exFAT や FAT は不可）
+#   DECK_BACKUP_KEEP backup で、種類ごとに残す写しの数（既定 14）
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
@@ -83,12 +89,67 @@ if config.get("cloud_mcp"):
     config["cloud_mcp"]["bind"] = f"127.0.0.1:{cloud}"
 if rest and rest[0]:
     config["data_dir"] = rest[0]
+# 設定には ntfy の topic などの秘密が入ることがあるので、持ち主だけが読めるように作る
+# （0600。元の設定がそれより狭ければ、元の設定に合わせる）。
+mode = (0o600 & os.stat(base).st_mode) | 0o400  # 持ち主が読めない設定は作らない
 tmp = out + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(config, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-os.replace(tmp, out)
+try:
+    os.unlink(tmp)  # 前に残った書きかけの権限を引き継がない
+except FileNotFoundError:
+    pass
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    os.fchmod(fd, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, out)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    raise
 PY
+}
+
+# 入口（deck-entry）が loopback の外（tailnet など）で API を待ち受けるのに、版の設定に api_token_file が
+# なければ止める。deck-service の起動前の検査は版の設定の bind しか見ず、deckctl はそれを 127.0.0.1 に
+# するので、入口の待ち受けはここで見る。cloud の待ち受けはクラウドの MCP が自分のトークンで守るので見ない。
+# 戻すとき（rollback）は急ぎなので止めず、同じ文を注意として出す。
+check_entry_token() { # <版の設定か、その元の設定> [warn]
+    local entry="$DECK_HOME/entry.json" exposed message token
+    [ -f "$entry" ] || return 0
+    token="$(config_field "$1" api_token_file)" || die "設定を読めない: $1"
+    [ -n "$token" ] && return 0
+    exposed="$(python3 -I - "$entry" <<'PY'
+import ipaddress, json, sys
+exposed = []
+for listen in json.load(open(sys.argv[1])).get("listen") or []:
+    if listen.get("target") != "api":
+        continue
+    bind = str(listen.get("bind", ""))
+    # 127.0.0.1:18765 と [::1]:18765 の形。読めないものは loopback の外とみなす。
+    host = bind[1:].split("]", 1)[0] if bind.startswith("[") else bind.rsplit(":", 1)[0]
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        exposed.append(bind or "(bind なし)")
+print(" ".join(exposed))
+PY
+)" || die "入口の設定を読めない: $entry"
+    [ -n "$exposed" ] || return 0
+    message="入口（$entry）が $exposed で API を待ち受けるのに、設定 $1 に api_token_file がない。"
+    message+="トークンなしでは loopback の外から API を使えてしまう。"
+    if [ "${2:-}" = warn ]; then
+        say "注意: ${message}このまま戻す。戻したあと、本番の設定に api_token_file を書いて版を入れ直す（README の「セキュリティの前提と API のトークン」）"
+        return 0
+    fi
+    die "${message}止めた。$1 に api_token_file を書いてから、やり直す（README の「セキュリティの前提と API のトークン」）"
 }
 
 # 保存先の形の版と、読める最も古い版（docs/data-compat.md）。読むだけで開く。
@@ -256,8 +317,10 @@ cmd_preflight() {
     data="$(config_field "$(base_config)" data_dir)"
     db="$data/deck.sqlite3"
     mkdir -p "$DECK_HOME/preflight"
+    check_entry_token "$(base_config)"
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
-    mkdir -p "$snap/data"
+    # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
+    mkdir -p -m 700 "$snap/data"
     say "本番の保存先の写しを作る: $snap"
     if [ -f "$db" ]; then
         local copy
@@ -315,7 +378,7 @@ detach_if_inside_service() { # <コマンド> <引数…>
 
 take_lock() {
     exec 9>"$DECK_HOME/.lock"
-    flock -n 9 || die "ほかの deckctl が切り替えている"
+    flock -n 9 || die "ほかの deckctl が切り替えかバックアップをしている"
 }
 
 # 前の版を止めてから入口を向け直すまでに失敗・中断したら、前の版を立て直す。
@@ -359,11 +422,19 @@ cmd_switch() {
     IFS=, read -r api cloud <<<"$ports"
     # 戻すときは、その版が前に動いたときの設定を使う（本番の設定に新しい欄を足していると、
     # 古い版は知らない欄として断るため）。進めるときは本番の設定から作る。
+    local source
     if [ "$keep_config" = 1 ] && [ -f "$rel/config.json" ]; then
-        make_config "$rel/config.json" "$rel/config.json" "$api" "$cloud" "$rel/site"
+        source="$rel/config.json"
     else
-        make_config "$(base_config)" "$rel/config.json" "$api" "$cloud" "$rel/site"
+        source="$(base_config)"
     fi
+    # 本番に手を入れる前に、入口の待ち受けとトークンを確かめる。戻すときは止めずに注意だけ出す。
+    if [ "$keep_config" = 1 ]; then
+        check_entry_token "$source" warn
+    else
+        check_entry_token "$source"
+    fi
+    make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     data="$(config_field "$rel/config.json" data_dir)"
     db="$data/deck.sqlite3"
     if [ -f "$db" ]; then
@@ -437,6 +508,59 @@ cmd_health() {
     if wait_healthy "$1" "${2:-}" 0; then say "答えた"; else exit 1; fi
 }
 
+# 定期のバックアップ。今の版の deck-store-admin で、保存先（Online Backup API）と DB の外のファイルを写し、
+# 今作った写しを一時フォルダに戻して開けるかを確かめ、通ったら古い写しを片付ける。
+# 確かめに通らなければ片付けない。サービスは止めない。
+#
+# 保存先は、まず data_dir と同じディスクの一時の置き場所（DECK_HOME/backups/.staging）に写してから、
+# DECK_BACKUP_DIR へ写す。遅い置き場所（NAS や外付けのディスク）へ直に写すと、写し終わるまで保存先の
+# 読むロックを持ち続け、サービスの書き込みを待たせるため。
+# 切り替えのロックは、今の版を読んで保存先を一時の置き場所に写す間だけ持つ。そのあとの写し・確かめ・
+# 片付けは、ロックの間に選んだ deck-store-admin で、ロックを放してから行う（切り替えを長く待たせない）。
+BACKUP_RUN=""
+cmd_backup() {
+    [ $# -eq 0 ] || die "使い方: deckctl backup"
+    local dest keep staging current rel admin config data staged placed
+    dest="${DECK_BACKUP_DIR:-$DECK_HOME/backups/daily}"
+    keep="${DECK_BACKUP_KEEP:-14}"
+    [[ "$keep" =~ ^[1-9][0-9]*$ ]] || die "DECK_BACKUP_KEEP は 1 以上の数にする: $keep"
+    # 写しにはトークンなどが入ることがあるので、持ち主だけが読めるように作る。
+    umask 077
+    # 切り替えの途中に写すと、止めた版の道具で新しい形の保存先を読むことがあるので、切り替えと重ねない。
+    # 今の版を読む前にロックを取る。
+    exec 9>"$DECK_HOME/.lock"
+    flock -w 600 9 || die "ほかの deckctl の切り替えかバックアップが終わらないので、バックアップしない"
+    current="$(active_field version)"
+    [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）"
+    rel="$(release_dir "$current")"
+    admin="$rel/bin/deck-store-admin"
+    [ -x "$admin" ] || die "deck-store-admin がない: $admin"
+    config="$rel/config.json"
+    [ -f "$config" ] || config="$(base_config)"
+    data="$(config_field "$config" data_dir)"
+    [ -f "$data/deck.sqlite3" ] || die "保存先がない: $data/deck.sqlite3"
+    staging="$DECK_HOME/backups/.staging"
+    mkdir -p -m 700 "$staging"
+    BACKUP_RUN="$(mktemp -d "$staging/.deck-partial-run.XXXXXX")"
+    trap '[ -z "$BACKUP_RUN" ] || rm -rf -- "$BACKUP_RUN"' EXIT
+    staged="$("$admin" backup "$data/deck.sqlite3" "$BACKUP_RUN" | sed 's/^バックアップした: //')"
+    [ -f "$staged" ] || die "保存先の写しを取れなかった"
+    exec 9>&-
+
+    placed="$("$admin" place "$staged" "$dest" | sed 's/^写しを置いた: //')"
+    [ -f "$placed" ] || die "写しを置けなかった: $dest"
+    rm -rf -- "$BACKUP_RUN"
+    BACKUP_RUN=""
+    say "バックアップした: $placed"
+    "$admin" backup-files "$data" "$dest"
+    # 確かめの一時フォルダも data_dir と同じディスクに置く（途中で止まって残っても、下の片付けで消える）。
+    TMPDIR="$staging" "$admin" drill "$placed" ||
+        die "今作った写しから戻せないので、古い写しは片付けない: $placed"
+    "$admin" prune "$dest" "$keep"
+    # 一時の置き場所に残った書きかけ（1時間より前のもの）を片付ける。
+    "$admin" prune "$staging" "$keep" | sed -n 's/^途中で止まって/一時の置き場所の、途中で止まって/p'
+}
+
 main() {
     local command="${1:-}"
     shift || true
@@ -447,7 +571,8 @@ main() {
         rollback) detach_if_inside_service rollback "$@"; cmd_rollback "$@" ;;
         status) cmd_status "$@" ;;
         health) cmd_health "$@" ;;
-        *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+        backup) cmd_backup "$@" ;;
+        *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
     esac
 }
 

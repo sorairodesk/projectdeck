@@ -486,6 +486,43 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     assert!(!failed);
     assert_eq!(secret["text"], "ひみつ");
 
+    // 設定の `exclude_names` のフォルダ（`company` と `-company` で終わる名前）は、企画の書類の全部を
+    // 許しても、画面の Vault と同じく読み書きできず、一覧にも出ない。
+    std::fs::create_dir_all(docs.join("p/acme-company")).unwrap();
+    std::fs::write(docs.join("p/acme-company/deal.md"), "業務").unwrap();
+    for path in ["acme-company/deal.md", "company/new.md"] {
+        let (failed, refused) = cloud_tool(
+            &app,
+            &token,
+            "read_doc",
+            serde_json::json!({ "track": id, "path": path }),
+        )
+        .await;
+        assert!(failed, "{path}: {refused}");
+        let (failed, refused) = cloud_tool(&app, &token, "doc_write", write(path, "x", None)).await;
+        assert!(failed, "{path}: {refused}");
+    }
+    assert!(!docs.join("p/company").exists());
+    assert_eq!(
+        std::fs::read_to_string(docs.join("p/acme-company/deal.md")).unwrap(),
+        "業務"
+    );
+    let (_, listed) = cloud_tool(
+        &app,
+        &token,
+        "list_docs",
+        serde_json::json!({ "track": id }),
+    )
+    .await;
+    let all: Vec<&str> = listed["project_docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|path| path.as_str().unwrap())
+        .collect();
+    assert!(all.contains(&"secret.md"), "{all:?}");
+    assert!(!all.iter().any(|path| path.contains("company")), "{all:?}");
+
     // Done にすると、すぐに見えなくなる。
     let done = UpdateTrackRequest {
         column: Some(Column::Done),
@@ -548,6 +585,124 @@ async fn cloud_marks_are_removed_and_refused_for_done_tracks() {
         ApiErrorKind::NotFound,
     )
     .await;
+}
+
+#[tokio::test]
+async fn cloud_agents_never_see_linked_docs_in_excluded_folders() {
+    let h = harness();
+    let dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let docs = dir.path().join("docs");
+    std::fs::create_dir_all(docs.join("p/acme-company")).unwrap();
+    std::fs::write(docs.join("p/acme-company/deal.md"), "業務").unwrap();
+    std::fs::create_dir_all(docs.join("p/notes")).unwrap();
+    std::fs::write(docs.join("p/notes/ok.md"), "ふつう").unwrap();
+
+    // つなぐ側はパスの形しか確かめないので、除くフォルダの書類も Track にはつなげる。
+    let doc = |path: &str| TrackItem::Doc(DocItem { path: path.into() });
+    let track: Track = read(
+        h.post(
+            "/v2/tracks",
+            &new_track(
+                "雲",
+                vec![doc("acme-company/deal.md"), doc("notes/ok.md")],
+                "c1",
+            ),
+        )
+        .await,
+    )
+    .await;
+    let id = track.id.0.clone();
+    read::<serde_json::Value>(
+        h.put(&format!("/v2/cloud/tracks/{id}"), &serde_json::json!({}))
+            .await,
+    )
+    .await;
+
+    // deck_state にも list_docs にも、除くフォルダの書類のパスは出さない。
+    let (failed, state) = cloud_tool(&app, &token, "deck_state", serde_json::json!({})).await;
+    assert!(!failed, "{state}");
+    assert_eq!(
+        state["tracks"][0]["docs"],
+        serde_json::json!(["notes/ok.md"])
+    );
+    assert!(!state.to_string().contains("company"), "{state}");
+    let (failed, listed) = cloud_tool(
+        &app,
+        &token,
+        "list_docs",
+        serde_json::json!({ "track": id }),
+    )
+    .await;
+    assert!(!failed, "{listed}");
+    let linked: Vec<&str> = listed["track_docs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(linked, ["notes/ok.md"]);
+
+    // つないであっても、読めず書けない。
+    let (failed, refused) = cloud_tool(
+        &app,
+        &token,
+        "read_doc",
+        serde_json::json!({ "track": id, "path": "acme-company/deal.md" }),
+    )
+    .await;
+    assert!(failed, "{refused}");
+    assert!(!refused.to_string().contains("業務"), "{refused}");
+    let (failed, refused) = cloud_tool(
+        &app,
+        &token,
+        "doc_write",
+        serde_json::json!({ "track": id, "path": "acme-company/deal.md", "text": "x" }),
+    )
+    .await;
+    assert!(failed, "{refused}");
+    assert_eq!(
+        std::fs::read_to_string(docs.join("p/acme-company/deal.md")).unwrap(),
+        "業務"
+    );
+    let (failed, ok) = cloud_tool(
+        &app,
+        &token,
+        "read_doc",
+        serde_json::json!({ "track": id, "path": "notes/ok.md" }),
+    )
+    .await;
+    assert!(!failed, "{ok}");
+    assert_eq!(ok["text"], "ふつう");
+
+    // 除くフォルダの中にあるものとないもので、断る理由を変えない（中の作りを明かさない）。途中が
+    // ファイルのものと、フォルダそのものを、ないものと比べる。
+    std::fs::create_dir_all(docs.join("p/company/sub")).unwrap();
+    std::fs::write(docs.join("p/company/a.md"), "x").unwrap();
+    let wide =
+        serde_json::json!({ "reads": { "work": true, "track_docs": true, "project_docs": true } });
+    read::<serde_json::Value>(h.put(&format!("/v2/cloud/tracks/{id}"), &wide).await).await;
+    for (there, missing) in [
+        ("company/a.md/x.md", "company/b.md/x.md"),
+        ("company/sub", "company/gone"),
+    ] {
+        for tool in ["read_doc", "doc_write"] {
+            let refusal = async |path: &str| {
+                let arguments = serde_json::json!({ "track": id, "path": path, "text": "x" });
+                let (failed, refused) = cloud_tool(&app, &token, tool, arguments).await;
+                assert!(failed, "{tool} {path}: {refused}");
+                let text = refused.to_string().replace(path, "<path>");
+                assert!(text.contains("除くフォルダ"), "{tool} {path}: {text}");
+                text
+            };
+            assert_eq!(refusal(there).await, refusal(missing).await, "{tool}");
+        }
+    }
+    assert!(!docs.join("p/company/gone").exists());
+    assert!(!docs.join("p/company/b.md").exists());
 }
 
 // ---- 掲示板 ----
@@ -795,6 +950,49 @@ async fn board_and_track_tokens_do_not_cross() {
 }
 
 #[tokio::test]
+async fn board_calls_are_counted_apart_from_track() {
+    let h = harness();
+    let b = board(&h, 30, 10).await;
+    let (failed, listed) =
+        cloud_tool(&b.app, &b.board, "board_list_issues", serde_json::json!({})).await;
+    assert!(!failed, "{listed}");
+
+    // 掲示板のトークンの呼び出しは cloud_board で数え、Track の cloud には入らない。
+    let report: serde_json::Value = read(h.get(MCP_USAGE_PATH).await).await;
+    let server = |name: &str| {
+        report["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["server"] == name)
+            .unwrap()
+            .clone()
+    };
+    let board = server("cloud_board");
+    assert_eq!(board["calls"], 1);
+    let list = board["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "board_list_issues")
+        .unwrap()
+        .clone();
+    assert_eq!(list["calls"], 1);
+    assert_eq!(list["errors"], 0);
+    assert!(list["definition_tokens"].as_u64().unwrap() > 0);
+    let cloud = server("cloud");
+    assert_eq!(cloud["calls"], 0);
+    assert!(
+        cloud["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "board_list_issues"),
+        "{cloud}"
+    );
+}
+
+#[tokio::test]
 async fn board_writes_stay_in_the_repo_and_limits() {
     let h = harness();
     let b = board(&h, 4, 10).await;
@@ -906,7 +1104,7 @@ async fn board_writes_stay_in_the_repo_and_limits() {
 }
 
 #[tokio::test]
-async fn board_wakes_a_review_after_muse_writes() {
+async fn board_wakes_a_review_after_the_cloud_agent_writes() {
     let h = harness();
     let b = board(&h, 30, 1).await;
     b.gh.0.lock().unwrap().confirmed = vec![];

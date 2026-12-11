@@ -147,7 +147,7 @@ mod tests {
     fn accounts() -> GhAccounts {
         GhAccounts::new([
             (
-                "SoraIroDesk".to_string(),
+                "Example-Org".to_string(),
                 PathBuf::from("/home/u/.config/deck-gh"),
             ),
             (
@@ -161,11 +161,11 @@ mod tests {
     fn lookup_ignores_case_and_unknown_owners_get_none() {
         let accounts = accounts();
         let dir = Some(Path::new("/home/u/.config/deck-gh"));
-        assert_eq!(accounts.config_dir("sorairodesk"), dir);
-        assert_eq!(accounts.config_dir("SORAIRODESK"), dir);
-        assert_eq!(accounts.config_dir("somadayon"), None);
+        assert_eq!(accounts.config_dir("example-org"), dir);
+        assert_eq!(accounts.config_dir("EXAMPLE-ORG"), dir);
+        assert_eq!(accounts.config_dir("example-user"), None);
         assert!(GhAccounts::default().is_empty());
-        assert_eq!(GhAccounts::default().config_dir("sorairodesk"), None);
+        assert_eq!(GhAccounts::default().config_dir("example-org"), None);
     }
 
     #[test]
@@ -173,11 +173,11 @@ mod tests {
         let fake = FakeRunner::default().ok("gh api user", "{}");
         let accounts = accounts();
         accounts
-            .runner(&fake, "SORAIRODESK")
+            .runner(&fake, "EXAMPLE-ORG")
             .run("gh", &["api", "user"])
             .unwrap();
         accounts
-            .runner(&fake, "somadayon")
+            .runner(&fake, "example-user")
             .run("gh", &["api", "user"])
             .unwrap();
         assert_eq!(
@@ -213,7 +213,7 @@ mod tests {
         }
         let inner = InputRunner::default();
         let accounts = accounts();
-        for owner in ["SoraIroDesk", "somadayon"] {
+        for owner in ["Example-Org", "example-user"] {
             let output = accounts
                 .runner(&inner, owner)
                 .run_input("curl", &["-d", "@-"], b"body")
@@ -232,18 +232,18 @@ mod tests {
         let deck = PathBuf::from("/home/u/.config/deck-gh");
         assert_eq!(accounts.used([]), [(None, vec![])]);
         assert_eq!(
-            accounts.used(["sorairodesk", "SoraIroDesk", "somadayon"]),
+            accounts.used(["example-org", "Example-Org", "example-user"]),
             [
-                (None, vec!["somadayon".to_string()]),
-                (Some(deck.clone()), vec!["sorairodesk".to_string()])
+                (None, vec!["example-user".to_string()]),
+                (Some(deck.clone()), vec!["example-org".to_string()])
             ]
         );
         assert_eq!(
-            accounts.common_dir(["sorairodesk", "SORAIRODESK"]),
+            accounts.common_dir(["example-org", "EXAMPLE-ORG"]),
             Some(deck.as_path())
         );
-        assert_eq!(accounts.common_dir(["sorairodesk", "somadayon"]), None);
-        assert_eq!(accounts.common_dir(["sorairodesk", "other"]), None);
+        assert_eq!(accounts.common_dir(["example-org", "example-user"]), None);
+        assert_eq!(accounts.common_dir(["example-org", "other"]), None);
         assert_eq!(accounts.common_dir([]), None);
     }
 }

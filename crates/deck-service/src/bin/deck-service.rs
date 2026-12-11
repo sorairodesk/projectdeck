@@ -1,11 +1,17 @@
 //! Project Deck のサービス。本物の保存（SQLite）、取得元（GitHub、Claude Code）、Claude Code の実行を
 //! 組み立てて起動する。
 //!
-//! 使い方: `deck-service [--standby] <設定.json>`（設定の欄は `deck_service::FileConfig`）
+//! 使い方: `deck-service [--standby] <設定.json>`、`deck-service --check <設定.json>`（設定の欄は
+//! `deck_service::FileConfig`）
 //!
 //! `--standby` は切り替えの前の起動確認用。API と画面の配信（読むだけの要求）だけを行い、定期の取得・統括 bot・
 //! マージキュー・通知・Slack・Claude Duet の窓口・worktree の片付けは動かさない。本番の保存先の
 //! 写しで新しい版を立てて確かめるときに使う（`deploy/deckctl preflight`）。
+//!
+//! 設定を読んだら、待ち受けを始める前に危ない設定の組み合わせを調べる（`deck_service::examine_config`）。
+//! 注意は `deck-service: 注意: …` として標準エラーに出して起動し、断るものが1つでもあれば全部を出して
+//! 何も始めずに止まる（`--standby` でも同じ）。`deck-service --check <設定.json>` は調べた結果だけを出し、
+//! 断るものがあれば 0 以外で終わる（何も起こさない）。
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -19,7 +25,7 @@ use deck_api::HostId;
 use deck_service::{
     ApiToken, CloudAccess, CommandLauncher, Deps, Devices, DuetGateway, FileConfig, HostMonitor,
     MergeQueue, OrcaService, Service, Shell, SlackAccess, SystemClock, SystemDeployer, Workspaces,
-    cloud_router, mcp_router, router_with_orca, spawn_background,
+    cloud_router, examine_config, has_refusal, mcp_router, router_with_orca, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -30,21 +36,58 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
+const USAGE: &str = "使い方: deck-service [--standby] <設定.json>（起動）、deck-service --check <設定.json>（危ない設定を調べるだけ）";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     let standby = args.first().is_some_and(|arg| arg == "--standby");
-    if standby {
+    let check = !standby && args.first().is_some_and(|arg| arg == "--check");
+    if standby || check {
         args.remove(0);
     }
     let [path] = args.as_slice() else {
-        return Err("使い方: deck-service [--standby] <設定.json>".into());
+        return Err(USAGE.into());
     };
+    let config = FileConfig::load(Path::new(path))?;
+    // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
+    let findings = examine_config(&config, Path::new(path));
+    if check {
+        if findings.is_empty() {
+            println!("問題は見つからなかった");
+        }
+        for finding in &findings {
+            println!("{finding}");
+        }
+        if has_refusal(&findings) {
+            return Err("断る設定がある".into());
+        }
+        return Ok(());
+    }
+    for finding in &findings {
+        eprintln!("deck-service: {finding}");
+    }
+    if has_refusal(&findings) {
+        return Err(format!(
+            "危ない設定があるので起動しない（直したら deck-service --check {} で確かめる）",
+            Path::new(path).display()
+        )
+        .into());
+    }
     if standby {
         println!("deck-service: 待機の起動（裏方の処理は動かさない）");
     }
-    let config = FileConfig::load(Path::new(path))?;
     let settings = config.service();
+    // 初めての起動では data_dir を本人だけが入れるフォルダ（700）として作る。umask のまま保存の側に
+    // 作らせると 755 になり、毎回の起動で注意が出る。もうあるフォルダの権限は変えない。
+    if !settings.data_dir.try_exists()? {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&settings.data_dir)
+            .map_err(|error| format!("data_dir {}: {error}", settings.data_dir.display()))?;
+    }
     let store = SqliteStore::open(StoreLocation {
         database: settings.data_dir.join("deck.sqlite3"),
         backup_dir: settings.data_dir.join("backups"),

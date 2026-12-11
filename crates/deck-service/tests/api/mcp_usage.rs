@@ -1,0 +1,236 @@
+//! MCP の道具の定義と返却の見積もり（`GET /v2/mcp-usage`、#144）。
+
+use crate::common::*;
+
+/// サービスと同じ見積もりの式（ASCII は4文字で1トークン、ほかは1文字で1トークン）。
+fn estimate(text: &str) -> u64 {
+    let ascii = text.chars().filter(char::is_ascii).count() as u64;
+    let other = text.chars().count() as u64 - ascii;
+    ascii.div_ceil(4) + other
+}
+
+async fn usage(h: &Harness) -> serde_json::Value {
+    read(h.get(MCP_USAGE_PATH).await).await
+}
+
+fn server<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    report["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["server"] == name)
+        .unwrap_or_else(|| panic!("{name} がない: {report}"))
+}
+
+fn tool_usage<'a>(server: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    server["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == name)
+        .unwrap_or_else(|| panic!("{name} がない: {server}"))
+}
+
+/// クラウドの MCP の道具を1回呼ぶ。
+async fn cloud_tool(app: &Router, token: &str, name: &str) -> String {
+    let params = serde_json::json!({ "name": name, "arguments": {} });
+    let body =
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+    let request = Request::post(CLOUD_MCP_PATH)
+        .header(header::HOST, "deck-server.example.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let reply: serde_json::Value = read(app.clone().oneshot(request).await.unwrap()).await;
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn mcp_usage_counts_definitions_and_results_per_tool() {
+    let h = harness();
+
+    // 呼ぶ前から、どのサーバーにも定義の見積もりがある。
+    let before = usage(&h).await;
+    let names: Vec<_> = before["servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["server"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["dot", "duet", "cloud", "cloud_board"]);
+    assert_eq!(before["ascii_chars_per_token"], 4);
+    for server in before["servers"].as_array().unwrap() {
+        assert_eq!(server["calls"], 0, "{server}");
+        assert_eq!(server["lists"], 0, "{server}");
+        let tools = server["tools"].as_array().unwrap();
+        assert!(!tools.is_empty(), "{server}");
+        let sum: u64 = tools
+            .iter()
+            .map(|t| t["definition_tokens"].as_u64().unwrap())
+            .inspect(|&n| assert!(n > 0, "{server}"))
+            .sum();
+        assert_eq!(server["definition_tokens"], sum, "{server}");
+    }
+    // 定義の見積もりは、tools/list で送る1件の JSON の見積もり。
+    let app = mcp_router(h.service.clone());
+    let listed = mcp(&app, "global", "tools/list", serde_json::json!({})).await;
+    let sent = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "deck_state")
+        .unwrap()
+        .to_string();
+    let dot = server(&before, "dot");
+    assert_eq!(
+        tool_usage(dot, "deck_state")["definition_tokens"],
+        estimate(&sent)
+    );
+
+    // dot・Duet・クラウドで道具を呼ぶ。
+    let (is_error, state) = tool(&app, "global", "deck_state", serde_json::json!({})).await;
+    assert!(!is_error, "{state}");
+    let (is_error, small) = tool(
+        &app,
+        "global",
+        "deck_state",
+        serde_json::json!({ "sections": ["projects"] }),
+    )
+    .await;
+    assert!(!is_error, "{small}");
+    let (is_error, missing) = tool(&app, "global", "no_such_tool", serde_json::json!({})).await;
+    assert!(is_error);
+
+    let duet = Request::post(DUET_MCP_PATH)
+        .header(header::HOST, "127.0.0.1:5000")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "list_dots", "arguments": {} },
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let duet: serde_json::Value = read(app.clone().oneshot(duet).await.unwrap()).await;
+    let dots = duet["result"]["content"][0]["text"].as_str().unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let access = CloudAccess::open(dir.path().join("cloud.json"), dir.path().join("docs")).unwrap();
+    h.service.enable_cloud(access).unwrap();
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap();
+    let cloud = cloud_router(h.service.clone());
+    let cloud_state = cloud_tool(&cloud, token, "deck_state").await;
+
+    let after = usage(&h).await;
+    let dot = server(&after, "dot");
+    assert_eq!(dot["lists"], 1);
+    assert_eq!(dot["calls"], 3);
+    assert_eq!(
+        dot["definition_tokens_listed"],
+        dot["definition_tokens"].as_u64().unwrap()
+    );
+    let deck_state = tool_usage(dot, "deck_state");
+    assert_eq!(deck_state["calls"], 2);
+    assert_eq!(deck_state["errors"], 0);
+    assert_eq!(
+        deck_state["result_tokens_total"],
+        estimate(&state) + estimate(&small)
+    );
+    assert_eq!(
+        deck_state["result_tokens_max"],
+        estimate(&state).max(estimate(&small))
+    );
+    assert_eq!(
+        deck_state["result_tokens_mean"],
+        (estimate(&state) + estimate(&small)) / 2
+    );
+    // 見積もりを直すための元の文字の数も足す。
+    let chars = |text: &str| text.chars().count() as u64;
+    assert_eq!(
+        deck_state["result_ascii_chars"].as_u64().unwrap()
+            + deck_state["result_other_chars"].as_u64().unwrap(),
+        chars(&state) + chars(&small)
+    );
+    // 呼ばれていない道具も、定義の見積もりと 0 の返却で並ぶ。返却の大きい順。
+    assert_eq!(dot["tools"][0]["name"], "deck_state");
+    assert_eq!(tool_usage(dot, "create_track")["calls"], 0);
+    // ない道具は、定義の見積もりを持たずに失敗として数える。
+    let unknown = tool_usage(dot, "no_such_tool");
+    assert!(unknown.get("definition_tokens").is_none(), "{unknown}");
+    assert_eq!(unknown["errors"], 1);
+    assert_eq!(unknown["result_tokens_total"], estimate(&missing));
+
+    let duet = server(&after, "duet");
+    assert_eq!(duet["calls"], 1);
+    assert_eq!(
+        tool_usage(duet, "list_dots")["result_tokens_total"],
+        estimate(dots)
+    );
+    let cloud = server(&after, "cloud");
+    assert_eq!(cloud["calls"], 1);
+    assert_eq!(
+        tool_usage(cloud, "deck_state")["result_tokens_total"],
+        estimate(&cloud_state)
+    );
+    assert_eq!(server(&after, "cloud_board")["calls"], 0);
+    // 返却の中身は持たない。
+    assert!(!after.to_string().contains(&state), "{after}");
+}
+
+#[tokio::test]
+async fn mcp_usage_refuses_a_foreign_host() {
+    let h = harness();
+    let foreign = Request::get(MCP_USAGE_PATH)
+        .header(header::HOST, "evil.example")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.raw(foreign).await.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn mcp_usage_reports_cloud_instructions() {
+    let h = harness();
+    let report = usage(&h).await;
+    // クラウドは initialize で instructions を返すので、定義とは別に見積もる。dot と Duet は返さない。
+    for name in ["cloud", "cloud_board"] {
+        let s = server(&report, name);
+        assert!(s["instructions_tokens"].as_u64().unwrap() > 0, "{s}");
+    }
+    for name in ["dot", "duet"] {
+        assert_eq!(server(&report, name)["instructions_tokens"], 0);
+    }
+    // instructions の見積もりは、initialize で送る文の見積もり。
+    let dir = tempfile::tempdir().unwrap();
+    let access = CloudAccess::open(dir.path().join("cloud.json"), dir.path().join("docs")).unwrap();
+    h.service.enable_cloud(access).unwrap();
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap();
+    let body =
+        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} });
+    let request = Request::post(CLOUD_MCP_PATH)
+        .header(header::HOST, "deck-server.example.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let reply: serde_json::Value = read(
+        cloud_router(h.service.clone())
+            .oneshot(request)
+            .await
+            .unwrap(),
+    )
+    .await;
+    let instructions = reply["result"]["instructions"].as_str().unwrap();
+    assert_eq!(
+        server(&report, "cloud")["instructions_tokens"],
+        estimate(instructions)
+    );
+}

@@ -1,6 +1,7 @@
 //! 画面の切り替え。上のバーを出し、URL の `#` 以降を読んで本文の画面を選ぶ。
 
 use leptos::prelude::*;
+use leptos::tachys::reactive_graph::OwnedView;
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::Closure;
 
@@ -76,53 +77,62 @@ pub fn Root(shared: Shared) -> impl IntoView {
             {move || {
                 let current = page.get();
                 let rail_beside = current.shows_side_rail();
-                let body = match current {
-                    Page::Home => view! { <App shared=shared /> }.into_any(),
-                    Page::Works(project) => view! { <WorksPage shared=shared project=project /> }.into_any(),
-                    Page::Reading => view! { <ReadingPage shared=shared /> }.into_any(),
-                    Page::Work(work) => view! { <WorkPage shared=shared work=work /> }.into_any(),
-                    Page::Attention => view! { <AttentionPage shared=shared /> }.into_any(),
-                    Page::AttentionItem(item) => {
-                        view! { <AttentionPage shared=shared focus=item /> }.into_any()
+                // 画面ごとに Owner を分ける。この閉包の Owner は画面を替えても作り直されず（片付けてから
+                // 使い回される）、そこへ置いた context は片付けで消えない。画面が自分の Owner に
+                // `provide_context` すると、捨てた画面の値（中の信号はもう片付いている）が次の画面に
+                // 見えてしまう（#51：bot の画面の `PaneScroll` を次の画面が拾い、読んで異常終了した）。
+                // 子の Owner に作り、描くときもその Owner の下で描く（`OwnedView`）。
+                let owner = Owner::new();
+                let view = owner.with(|| {
+                    let body = match current {
+                        Page::Home => view! { <App shared=shared /> }.into_any(),
+                        Page::Works(project) => view! { <WorksPage shared=shared project=project /> }.into_any(),
+                        Page::Reading => view! { <ReadingPage shared=shared /> }.into_any(),
+                        Page::Work(work) => view! { <WorkPage shared=shared work=work /> }.into_any(),
+                        Page::Attention => view! { <AttentionPage shared=shared /> }.into_any(),
+                        Page::AttentionItem(item) => {
+                            view! { <AttentionPage shared=shared focus=item /> }.into_any()
+                        }
+                        Page::Agents => view! { <AgentsPage shared=shared /> }.into_any(),
+                        Page::Ideas(project) => {
+                            view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any()
+                        }
+                        Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
+                        Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),
+                        Page::Orca => view! { <OrcaPage shared=shared /> }.into_any(),
+                        Page::OrcaChat(agent) => view! { <OrcaChatPage shared=shared agent=agent /> }.into_any(),
+                        Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
+                        Page::Threads(project) => {
+                            view! { <ThreadListPage shared=shared project=project /> }.into_any()
+                        }
+                        Page::Thread(thread) => {
+                            view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
+                        }
+                        Page::Session(session) => {
+                            view! { <SessionPage shared=shared session=session /> }.into_any()
+                        }
+                        Page::ProjectSettings(project) => {
+                            view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }
+                                .into_any()
+                        }
+                        Page::Dot(project) => view! { <DotPage shared=shared project=project /> }.into_any(),
+                        Page::Activity(project) => {
+                            view! { <ActivityPage shared=shared project=project /> }.into_any()
+                        }
+                        Page::History(project) => {
+                            view! { <HistoryPage shared=shared project=project /> }.into_any()
+                        }
+                        Page::Docs(project, track) => {
+                            view! { <DocsPage shared=shared project=project track=track /> }.into_any()
+                        }
+                    };
+                    if rail_beside {
+                        view! { <WithSideRail shared=shared state=rail>{body}</WithSideRail> }.into_any()
+                    } else {
+                        body
                     }
-                    Page::Agents => view! { <AgentsPage shared=shared /> }.into_any(),
-                    Page::Ideas(project) => {
-                        view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any()
-                    }
-                    Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
-                    Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),
-                    Page::Orca => view! { <OrcaPage shared=shared /> }.into_any(),
-                    Page::OrcaChat(agent) => view! { <OrcaChatPage shared=shared agent=agent /> }.into_any(),
-                    Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
-                    Page::Threads(project) => {
-                        view! { <ThreadListPage shared=shared project=project /> }.into_any()
-                    }
-                    Page::Thread(thread) => {
-                        view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
-                    }
-                    Page::Session(session) => {
-                        view! { <SessionPage shared=shared session=session /> }.into_any()
-                    }
-                    Page::ProjectSettings(project) => {
-                        view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }
-                            .into_any()
-                    }
-                    Page::Dot(project) => view! { <DotPage shared=shared project=project /> }.into_any(),
-                    Page::Activity(project) => {
-                        view! { <ActivityPage shared=shared project=project /> }.into_any()
-                    }
-                    Page::History(project) => {
-                        view! { <HistoryPage shared=shared project=project /> }.into_any()
-                    }
-                    Page::Docs(project, track) => {
-                        view! { <DocsPage shared=shared project=project track=track /> }.into_any()
-                    }
-                };
-                if rail_beside {
-                    view! { <WithSideRail shared=shared state=rail>{body}</WithSideRail> }.into_any()
-                } else {
-                    body
-                }
+                });
+                OwnedView::new_with_owner(view, owner)
             }}
         </main>
         </div>

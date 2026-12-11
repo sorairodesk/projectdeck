@@ -1,11 +1,11 @@
-//! 看板の振り分け（[`plan`]）の試験。
+//! 看板の整理（[`plan`]）の試験。
 
 use std::collections::{HashMap, HashSet};
 
 use deck_api::*;
 use deck_store::{BoardMove, BoardRef, StoredState};
 
-use super::{ADOPTED_LABEL, DECLINED_LABEL, plan};
+use super::{DECLINED_LABEL, plan};
 
 fn project() -> ProjectId {
     ProjectId("deck".into())
@@ -107,106 +107,65 @@ impl Case {
         self
     }
 
-    fn plan(&self) -> super::Plan {
+    fn plan(&self) -> Vec<BoardMove> {
         let boards = [(project(), board())].into();
         plan(&self.state, &boards, &self.on_board, &self.pending)
     }
 }
 
 #[test]
-fn adopted_candidate_goes_to_todo() {
-    let case = Case::new(vec![work(1, Column::Idea, &[ADOPTED_LABEL])], vec![])
-        .on_board(1, Some(Column::Idea));
-    let plan = case.plan();
-    assert_eq!(plan.moves, vec![mv(1, Column::Todo)]);
-    assert!(plan.tracks.is_empty());
-}
-
-#[test]
-fn undecided_and_further_items_stay() {
+fn items_on_the_board_keep_their_column() {
+    // 「採用」ラベルがあっても、候補から採用・未着手へは上げない（利用者が決める）。
     let case = Case::new(
         vec![
-            work(1, Column::Idea, &["候補"]),
-            work(2, Column::InProgress, &[ADOPTED_LABEL]),
-            work(3, Column::Idea, &[ADOPTED_LABEL, DECLINED_LABEL]),
-            // Status が空か読めない名前（Blocked など）は触らない。
-            work(4, Column::Idea, &[ADOPTED_LABEL]),
-            // 閉じた Issue は見ない。
-            work(5, Column::Done, &[ADOPTED_LABEL]),
+            work(1, Column::Idea, &["採用"]),
+            work(2, Column::InProgress, &[]),
+            // Status が空か読めない名前（Blocked など）も触らない。
+            work(3, Column::Idea, &[]),
         ],
         vec![],
     )
     .on_board(1, Some(Column::Idea))
     .on_board(2, Some(Column::InProgress))
-    .on_board(3, Some(Column::Idea))
-    .on_board(4, None);
-    assert_eq!(case.plan(), super::Plan::default());
+    .on_board(3, None);
+    assert!(case.plan().is_empty());
 }
 
 #[test]
-fn issues_off_the_board_are_added() {
+fn issues_off_the_board_are_added_as_candidates() {
     let case = Case::new(
         vec![
             work(1, Column::Idea, &[]),
-            work(2, Column::Idea, &[ADOPTED_LABEL]),
+            // 「採用」ラベルがあっても候補に足す。
+            work(2, Column::Idea, &["採用"]),
             work(3, Column::Idea, &[DECLINED_LABEL]),
             // 書く待ちが残っている項目は、待ちに任せる。
             work(4, Column::Idea, &[]),
+            // 閉じた Issue は見ない。
+            work(5, Column::Done, &[]),
         ],
         vec![],
     )
     .pending(4);
-    assert_eq!(
-        case.plan().moves,
-        vec![mv(1, Column::Idea), mv(2, Column::Todo)]
-    );
-}
-
-#[test]
-fn adopted_issue_moves_its_track_with_a_reason() {
-    let case = Case::new(
-        vec![
-            work(1, Column::Idea, &[ADOPTED_LABEL]),
-            work(2, Column::Idea, &[]),
-        ],
-        vec![track("t1", Column::Idea, &[1, 2])],
-    )
-    .on_board(1, Some(Column::Idea));
-    let plan = case.plan();
-    assert_eq!(plan.tracks.len(), 1);
-    let (moved, reason) = &plan.tracks[0];
-    assert_eq!(moved.column, Column::Todo);
-    assert!(reason.contains("#1"), "{reason}");
-    assert!(reason.contains("ラベルを外して"), "{reason}");
-    // 看板にない #2 も、Track の新しい列で足す。
-    assert_eq!(plan.moves, vec![mv(1, Column::Todo), mv(2, Column::Todo)]);
+    assert_eq!(case.plan(), vec![mv(1, Column::Idea), mv(2, Column::Idea)]);
 }
 
 #[test]
 fn tracked_issue_off_the_board_takes_the_track_column() {
     let case = Case::new(
-        vec![work(1, Column::Idea, &[])],
-        vec![track("t1", Column::InProgress, &[1])],
+        vec![
+            work(1, Column::Idea, &[]),
+            work(2, Column::Idea, &[DECLINED_LABEL]),
+        ],
+        vec![track("t1", Column::InProgress, &[1, 2])],
     );
-    let plan = case.plan();
-    assert!(plan.tracks.is_empty());
-    assert_eq!(plan.moves, vec![mv(1, Column::InProgress)]);
-}
-
-#[test]
-fn track_past_idea_is_not_moved_again() {
-    let case = Case::new(
-        vec![work(1, Column::Todo, &[ADOPTED_LABEL])],
-        vec![track("t1", Column::Todo, &[1])],
-    )
-    .on_board(1, Some(Column::Todo));
-    assert_eq!(case.plan(), super::Plan::default());
+    assert_eq!(case.plan(), vec![mv(1, Column::InProgress)]);
 }
 
 #[test]
 fn other_projects_are_left_alone() {
-    let mut other = work(1, Column::Idea, &[ADOPTED_LABEL]);
+    let mut other = work(1, Column::Idea, &[]);
     other.work.project = ProjectId("other".into());
     let case = Case::new(vec![other], vec![]);
-    assert_eq!(case.plan(), super::Plan::default());
+    assert!(case.plan().is_empty());
 }
