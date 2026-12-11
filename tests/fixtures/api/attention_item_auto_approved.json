@@ -1,0 +1,42 @@
+{
+  "answer": {
+    "data": {
+      "remember": false
+    },
+    "kind": "allow"
+  },
+  "ask": "Read を使ってよいですか",
+  "by_policy": true,
+  "created_at": "2026-12-01T09:29:50Z",
+  "deadline": "2026-12-01T09:39:50Z",
+  "display": {
+    "answer_summary": "許可（自動・読み取り）",
+    "can_remember": true,
+    "kind_label": "権限の確認",
+    "permission_input": "/work/project-deck/README.md",
+    "title": "Read の実行を許可しますか"
+  },
+  "id": "att-3",
+  "kind": "permission",
+  "multi_select": false,
+  "on_timeout": "cancel",
+  "permission": {
+    "block_id": "blk-12-2",
+    "input_preview": "{\"file_path\":\"/work/project-deck/README.md\"}",
+    "request_id": "req-7",
+    "tool_name": "Read",
+    "tool_use_id": "toolu_01"
+  },
+  "resolved_at": "2026-12-01T09:29:50Z",
+  "risk": "read",
+  "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+  "status": "answered",
+  "work": {
+    "issue": 44,
+    "project": "project-deck",
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  }
+}

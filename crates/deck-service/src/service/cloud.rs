@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::doc_files::{DocDir, keep_history, open_dir_beneath, split_path};
-use super::dot_questions::{Ask, parse_ask};
+use super::dot_questions::{Ask, Prepared, asked_reply, parse_ask, prepare_ask};
 use super::dot_writes::same_repo;
 use super::*;
 
@@ -1056,35 +1056,43 @@ impl Service {
         if let Some(object) = input.as_object_mut() {
             object.remove("track");
         }
-        let Ask {
-            question,
-            options,
-            multi_select,
-            recommended,
-            kind,
-        } = parse_ask(&input)?;
-        let track = &scoped.track;
         let now = self.clock.now();
+        let ask = parse_ask(&input, now)?;
+        let track = &scoped.track;
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
         // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは、頭を付ける前の文を別に
         // 覚えたもの（`questions`）で比べる。Track の名前が変わっても同じ問いと分かる。覚えていない
         // 前の版の判断待ちは、今の名前の頭を付けた文とそのまま比べる（名前の中の「］」で切り違えない
         // よう、後ろが合うかでは比べない）。
+        let question = ask.question.clone();
         let shown = format!("［クラウド：{}］{question}", track.title);
         let same_question = |item: &AttentionItem| match scoped.cloud.questions.get(&item.id.0) {
             Some(asked) => *asked == question,
             None => item.ask == shown,
         };
-        let id = {
+        let (id, superseded) = {
             let mut inner = lock(&self.inner);
-            let waiting = inner.store.state()?.open_attention.into_iter().find(|a| {
-                a.id.0.starts_with(&prefix)
-                    && same_question(a)
-                    && a.options == options
-                    && a.multi_select == multi_select
-            });
-            match waiting {
-                Some(item) => item.id,
+            // 同じ問い・前提が変わった問いの扱いは dot と同じ（`prepare_ask`）。
+            let mine = |id: &AttentionId| id.0.starts_with(&prefix);
+            let Prepared {
+                waiting,
+                replaces,
+                superseded,
+                mut events,
+            } = prepare_ask(inner.store.as_ref(), &ask, mine, same_question, now)?;
+            let Ask {
+                question: _,
+                options,
+                multi_select,
+                recommended,
+                kind,
+                deadline,
+                on_timeout,
+                premise,
+                replaces: _,
+            } = ask;
+            let id = match waiting {
+                Some(id) => id,
                 None => {
                     let random = RandomState::new().hash_one((&question, &options));
                     let id = AttentionId(format!("{prefix}{:x}-{random:016x}", now.unix_secs()));
@@ -1103,12 +1111,21 @@ impl Service {
                         answer: None,
                         created_at: now,
                         resolved_at: None,
+                        deadline,
+                        on_timeout,
+                        premise,
+                        replaces,
+                        resolution: None,
+                        risk: None,
+                        by_policy: None,
                         display: None,
                     };
-                    self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
+                    events.push(DeckEvent::AttentionOpened(item));
                     id
                 }
-            }
+            };
+            self.record_all(&mut inner, now, events)?;
+            (id, superseded)
         };
         let remembered = id.clone();
         self.cloud_update(&track.id, |entry| {
@@ -1124,14 +1141,15 @@ impl Service {
             let kept: BTreeSet<&str> = entry.asks.iter().map(|id| id.0.as_str()).collect();
             entry.questions.retain(|id, _| kept.contains(id.as_str()));
         })?;
-        Ok(json!({
-            "status": "asked",
-            "attention": id,
-            "message": "利用者の判断待ちに出した。答えは届かないので、しばらくしてから get_answers で確かめる。待つ間は、答えに関わらない作業を進める。同じ質問を繰り返し呼ばない。",
-        }))
+        Ok(asked_reply(
+            &id,
+            &superseded,
+            "利用者の判断待ちに出した。答えは届かないので、しばらくしてから get_answers で確かめる。待つ間は、答えに関わらない作業を進める。同じ質問を繰り返し呼ばない。",
+        ))
     }
 
     fn cloud_answers(&self, scoped: &Scoped) -> Result<Value, ApiError> {
+        let now = self.clock.now();
         let inner = lock(&self.inner);
         let answers: Vec<Value> = scoped
             .cloud
@@ -1159,12 +1177,18 @@ impl Service {
                     "answer": answer,
                     "asked_at": item.created_at,
                     "resolved_at": item.resolved_at,
+                    "premise": item.premise,
+                    "deadline": item.deadline,
+                    "on_timeout": item.on_timeout,
+                    "overdue": item.is_overdue(now),
+                    "resolution": item.resolution,
+                    "replaces": item.replaces,
                 })
             })
             .collect();
         Ok(json!({
             "answers": answers,
-            "note": "status が open の問いは、まだ答えがない。dismissed は答えずに閉じたもの。",
+            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。",
         }))
     }
 }

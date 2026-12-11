@@ -342,6 +342,22 @@ fn check_permission_modes(config: &FileConfig, findings: &mut Vec<Finding>) {
                 .into(),
         ));
     }
+    // risk_policy の auto は、CLI が毎回聞くモードでだけ効かせる（deck-agent の RiskPolicy::action_in）。
+    let mode = config
+        .work_permission_mode
+        .as_deref()
+        .unwrap_or(crate::DEFAULT_WORK_PERMISSION_MODE);
+    let has_auto = config
+        .risk_policy
+        .as_ref()
+        .is_some_and(|policy| policy.has_auto());
+    if has_auto && !deck_agent::auto_allowed_in(Some(mode)) {
+        findings.push(Finding::warn(format!(
+            "risk_policy に auto があるが、work_permission_mode が {mode}（省くと auto）なので、auto は効かず\
+             聞く（ask）として扱う。auto を使うなら work_permission_mode を {} にする",
+            deck_agent::AUTO_PERMISSION_MODES.join(" か ")
+        )));
+    }
 }
 
 /// `host_names` は名前が完全に一致したときだけ許すので、`*` などはワイルドカードとして効かない。
@@ -571,6 +587,37 @@ mod tests {
             let duet = config(serde_json::json!({"duet_gateway": {"permission_mode": mode}}));
             assert!(examine_with(&duet, path, &none()).is_empty(), "{mode}");
         }
+    }
+
+    #[test]
+    fn risk_policy_auto_without_an_asking_mode_is_warned() {
+        let path = Path::new("/etc/deck.json");
+        let policy = serde_json::json!({"read": "auto"});
+        // 省いた work_permission_mode は auto なので、効かない。
+        for value in [
+            serde_json::json!({"risk_policy": policy}),
+            serde_json::json!({"risk_policy": policy, "work_permission_mode": "auto"}),
+        ] {
+            let findings = examine_with(&config(value.clone()), path, &none());
+            assert_eq!(levels(&findings), [Level::Warn], "{value}");
+            assert!(findings[0].message.contains("risk_policy"), "{value}");
+        }
+        let bypass = config(
+            serde_json::json!({"risk_policy": policy, "work_permission_mode": "bypassPermissions"}),
+        );
+        assert_eq!(
+            levels(&examine_with(&bypass, path, &none())),
+            [Level::Warn, Level::Warn]
+        );
+        for mode in ["default", "acceptEdits"] {
+            let ok =
+                config(serde_json::json!({"risk_policy": policy, "work_permission_mode": mode}));
+            assert!(examine_with(&ok, path, &none()).is_empty(), "{mode}");
+        }
+        // auto のない設定は注意しない。
+        let ask =
+            config(serde_json::json!({"risk_policy": {"read": "ask", "irreversible": "deny"}}));
+        assert!(examine_with(&ask, path, &none()).is_empty());
     }
 
     #[test]

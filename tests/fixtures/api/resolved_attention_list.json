@@ -11,6 +11,7 @@
       },
       "ask": "SessionId を提供元の ID のままにするか",
       "created_at": "2026-12-01T08:00:00Z",
+      "deadline": "2026-12-02T08:00:00Z",
       "display": {
         "answer_summary": "提供元の ID のまま",
         "can_remember": false,
@@ -21,10 +22,12 @@
       "id": "att-2",
       "kind": "decision",
       "multi_select": false,
+      "on_timeout": "proceed",
       "options": [
         "提供元の ID のまま",
         "Deck が別に振る"
       ],
+      "premise": "a1b2c3d",
       "recommended": 0,
       "resolved_at": "2026-12-01T08:10:00Z",
       "status": "answered",

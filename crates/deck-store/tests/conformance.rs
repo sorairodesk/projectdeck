@@ -136,6 +136,13 @@ fn attention(id: &str) -> AttentionItem {
         answer: None,
         created_at: at(0),
         resolved_at: None,
+        deadline: None,
+        on_timeout: deck_api::TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
+        risk: None,
+        by_policy: None,
         display: None,
     }
 }
@@ -146,6 +153,7 @@ fn resolve(id: &str, answer: Option<AttentionAnswer>) -> DeckEvent {
         status: AttentionStatus::Answered,
         answer,
         resolved_at: at(5),
+        resolution: None,
     })
 }
 
@@ -281,6 +289,22 @@ fn batches() -> Vec<Vec<DeckEvent>> {
         resolutions.push(DeckEvent::AttentionOpened(attention(&id)));
         resolutions.push(resolve(&id, answer));
     }
+    // 期限・期限切れの既定・前提の印・出し直す前の判断待ちと、期限切れで閉じた理由も残る。
+    let mut timed = attention("timed");
+    timed.deadline = Some(at(4));
+    timed.on_timeout = deck_api::TimeoutDefault::Proceed;
+    timed.premise = Some("abc123".into());
+    timed.replaces = Some(AttentionId("answer-0".into()));
+    timed.risk = Some(deck_api::RiskTier::ReversibleWrite);
+    timed.by_policy = Some(true);
+    resolutions.push(DeckEvent::AttentionOpened(timed));
+    resolutions.push(DeckEvent::AttentionResolved(AttentionResolved {
+        id: AttentionId("timed".into()),
+        status: AttentionStatus::Answered,
+        answer: Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] })),
+        resolved_at: at(5),
+        resolution: Some(deck_api::AttentionResolution::Expired),
+    }));
 
     let names = [
         "project_updated",
@@ -488,7 +512,7 @@ fn assert_same(sqlite: &SqliteStore, memory: &MemoryStore) {
     for item in state.open_attention.iter().map(|a| &a.id) {
         assert_eq!(sqlite.attention(item), memory.attention(item));
     }
-    for id in ["answer-0", "answer-1", "answer-7", "none"] {
+    for id in ["answer-0", "answer-1", "answer-7", "timed", "none"] {
         let id = AttentionId(id.into());
         assert_eq!(sqlite.attention(&id), memory.attention(&id));
     }
@@ -520,8 +544,82 @@ fn matches_the_memory_store_and_survives_reopening() {
         assert!(expected.is_ok(), "{index} 番目のまとまり: {expected:?}");
     }
     assert_same(&sqlite, &memory);
+    assert_timed(&sqlite);
+    assert_timed(&memory);
     drop(sqlite);
-    assert_same(&SqliteStore::open(location(dir.path())).unwrap(), &memory);
+    let reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_same(&reopened, &memory);
+    assert_timed(&reopened);
+}
+
+/// `batches` の判断待ち `timed` の、期限・期限切れの既定・前提の印・出し直す前の判断待ちと、期限切れで
+/// 閉じた理由が残っている。
+fn assert_timed(store: &dyn DeckStore) {
+    let timed = store
+        .attention(&AttentionId("timed".into()))
+        .expect("timed の判断待ちが記録にない");
+    assert_eq!(timed.deadline, Some(at(4)));
+    assert_eq!(timed.on_timeout, deck_api::TimeoutDefault::Proceed);
+    assert_eq!(timed.premise.as_deref(), Some("abc123"));
+    assert_eq!(timed.replaces, Some(AttentionId("answer-0".into())));
+    assert_eq!(
+        timed.resolution,
+        Some(deck_api::AttentionResolution::Expired)
+    );
+    assert_eq!(timed.risk, Some(deck_api::RiskTier::ReversibleWrite));
+    assert_eq!(timed.by_policy, Some(true));
+}
+
+#[test]
+fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStore::open(location(dir.path())).unwrap();
+    let mut open = attention("open");
+    open.on_timeout = deck_api::TimeoutDefault::Proceed;
+    open.risk = Some(deck_api::RiskTier::Read);
+    let mut closed = attention("closed");
+    closed.on_timeout = deck_api::TimeoutDefault::Cancel;
+    let mut expired = resolve("closed", None);
+    if let DeckEvent::AttentionResolved(resolved) = &mut expired {
+        resolved.resolution = Some(deck_api::AttentionResolution::Expired);
+    }
+    store
+        .commit(
+            at(1),
+            vec![
+                DeckEvent::AttentionOpened(open),
+                DeckEvent::AttentionOpened(closed),
+                expired,
+            ],
+        )
+        .unwrap();
+    drop(store);
+    // 後の版が足した値を書いたものとして、知らない値に書き換える。
+    let c = rusqlite::Connection::open(dir.path().join("deck.sqlite3")).unwrap();
+    c.execute(
+        "UPDATE attention SET on_timeout = 'later_default', risk = 'later_tier'",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "UPDATE attention_resolutions SET resolution = 'later_reason'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let store = SqliteStore::open(location(dir.path())).unwrap();
+    let state = store.state().unwrap();
+    let open = state
+        .open_attention
+        .iter()
+        .find(|a| a.id.0 == "open")
+        .unwrap();
+    assert_eq!(open.on_timeout, deck_api::TimeoutDefault::Hold);
+    assert_eq!(open.risk, None);
+    let closed = store.attention(&AttentionId("closed".into())).unwrap();
+    assert_eq!(closed.on_timeout, deck_api::TimeoutDefault::Hold);
+    assert_eq!(closed.status, AttentionStatus::Answered);
+    assert_eq!(closed.resolution, None);
 }
 
 #[test]
@@ -559,6 +657,40 @@ fn closed_attention_is_newest_closed_first() {
         sqlite.closed_attention(10).unwrap(),
         memory.closed_attention(10).unwrap()
     );
+}
+
+#[test]
+fn closed_attention_can_be_read_apart_by_policy() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let mut auto = attention("auto");
+    auto.by_policy = Some(true);
+    let mut human = attention("human");
+    human.by_policy = Some(false);
+    let mut open_auto = attention("open-auto");
+    open_auto.by_policy = Some(true);
+    let setup = vec![
+        DeckEvent::AttentionOpened(attention("old")),
+        DeckEvent::AttentionOpened(auto),
+        DeckEvent::AttentionOpened(human),
+        DeckEvent::AttentionOpened(open_auto),
+        resolve("old", None),
+        resolve("auto", None),
+        resolve("human", None),
+    ];
+    memory.commit(at(0), setup.clone()).unwrap();
+    sqlite.commit(at(0), setup).unwrap();
+    for store in [&sqlite as &dyn DeckStore, &memory] {
+        let ids = |by_policy, limit| -> Vec<String> {
+            let closed = store.closed_attention_by_policy(by_policy, limit).unwrap();
+            closed.into_iter().map(|a| a.id.0).collect()
+        };
+        // 印のない前の版のもの（NULL）と `false` は、Deck が答えたものではない。
+        assert_eq!(ids(false, 10), ["human", "old"]);
+        assert_eq!(ids(false, 1), ["human"]);
+        assert_eq!(ids(true, 10), ["auto"]);
+    }
 }
 
 #[test]

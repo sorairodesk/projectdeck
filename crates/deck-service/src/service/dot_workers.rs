@@ -647,8 +647,10 @@ impl Service {
                     },
                 ),
                 // dot の書き込みの承認待ちと、dot が開いた質問・頼みは、答えの知らせで伝わる。
+                // リスクの段階の設定で Deck がその場で答えた権限の確認は、止まっていないので知らせない。
                 DeckEvent::AttentionOpened(item)
-                    if !is_dot_write(&item.id)
+                    if !item.is_by_policy()
+                        && !is_dot_write(&item.id)
                         && !super::dot_questions::is_dot_ask(&item.id)
                         && !super::dot_go_ahead::is_dot_go(&item.id) =>
                 {
@@ -750,7 +752,7 @@ impl Service {
                 "が利用者の判断を待っています（{}）。答えられるのは利用者だけです。\
                  権限の確認に{}分たっても答えがなければ、Deck が断ってセッションを先に進めます",
                 clip(ask, 300),
-                super::permission_wait::PERMISSION_WAIT_SECS / 60
+                PERMISSION_WAIT_SECS / 60
             ),
         };
         let mut text = format!("{WORKER_NOTICE}作業セッション「{name}」（ID {session}）{what}。");

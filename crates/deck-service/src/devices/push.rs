@@ -184,7 +184,8 @@ pub fn spawn_push(service: Arc<Service>, ntfy: Arc<Ntfy>) -> JoinHandle<()> {
             let DeckEvent::AttentionOpened(item) = &envelope.event else {
                 continue;
             };
-            if item.status != AttentionStatus::Open {
+            // リスクの段階の設定で Deck がその場で答えたものは知らせない。
+            if item.status != AttentionStatus::Open || item.is_by_policy() {
                 continue;
             }
             let item = item.clone();
@@ -277,6 +278,13 @@ mod tests {
             answer: None,
             created_at: Timestamp::from_unix_secs(1).unwrap(),
             resolved_at: None,
+            deadline: None,
+            on_timeout: deck_api::TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }

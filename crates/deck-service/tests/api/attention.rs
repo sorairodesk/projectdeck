@@ -115,3 +115,76 @@ async fn closed_attention_is_listed_with_display_text() {
         .collect();
     assert_eq!(rows, [("q", "取り下げ".into()), ("d", "B".into())]);
 }
+
+#[tokio::test]
+async fn work_session_permissions_are_denied_at_the_deadline_and_never_allowed() {
+    let h = harness();
+    let owned = h.start(SessionRole::Work, "k").await.session.id;
+    // 期限の欄がない前の版の権限の確認は、開いてから10分で断る。
+    h.emit(vec![DeckEvent::AttentionOpened(permission("1", &owned.0))]);
+    // 10分より早い期限なら、その期限で断る。期限で許可することはない（proceed でも断る）。
+    let mut proceed = permission("2", &owned.0);
+    proceed.deadline = Some(at(T0 + 60));
+    proceed.on_timeout = TimeoutDefault::Proceed;
+    // hold と遅い期限が入っていても、10分で断る（CLI を何時間も止めない）。
+    let mut held = permission("3", &owned.0);
+    held.deadline = Some(at(T0 + 24 * 60 * 60));
+    held.on_timeout = TimeoutDefault::Hold;
+    // deck-agent が今開く形（10分の期限と cancel）。
+    let mut current = permission("4", &owned.0);
+    current.deadline = Some(at(T0 + PERMISSION_WAIT_SECS));
+    current.on_timeout = TimeoutDefault::Cancel;
+    h.emit(vec![
+        DeckEvent::AttentionOpened(proceed),
+        DeckEvent::AttentionOpened(held),
+        DeckEvent::AttentionOpened(current),
+    ]);
+    let answered = |h: &Harness| -> Vec<(String, PermissionDecision)> {
+        h.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                RuntimeCall::AnswerPermission {
+                    request_id,
+                    decision,
+                    ..
+                } => Some((request_id, decision)),
+                _ => None,
+            })
+            .collect()
+    };
+    h.advance(59);
+    assert!(answered(&h).is_empty());
+    h.advance(1);
+    let calls = answered(&h);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].0, "2");
+    h.advance(PERMISSION_WAIT_SECS - 61);
+    assert_eq!(answered(&h).len(), 1);
+    h.advance(1);
+    let calls = answered(&h);
+    let mut denied: Vec<&str> = calls.iter().map(|(id, _)| id.as_str()).collect();
+    denied.sort_unstable();
+    assert_eq!(denied, ["1", "2", "3", "4"], "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .all(|(_, d)| matches!(d, PermissionDecision::Expire { .. })),
+        "{calls:?}"
+    );
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    for id in ["a-1", "a-2", "a-3", "a-4"] {
+        let item = closed.items.iter().find(|a| a.id.0 == id).unwrap();
+        assert_eq!(item.resolution, Some(AttentionResolution::Expired), "{id}");
+    }
+    // 断ったあとは、整理をくり返しても二重に答えず、開いた権限の確認も残らない。
+    h.advance(24 * 60 * 60);
+    assert_eq!(answered(&h).len(), 4);
+    assert!(
+        !h.state()
+            .await
+            .attention
+            .iter()
+            .any(|a| a.kind == AttentionKind::Permission)
+    );
+}

@@ -17,7 +17,7 @@ pub const CHAT_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// `deck_state`・`deck_work`・`read_session`・`read_slack` は読むだけ（`read_slack` はサービスが Slack を
 /// 設定しているときだけ出す）。残りは Deck への書き込みで、利用者の承認を挟むかは
 /// サービスが企画の設定で決める（CLI の権限の確認では止めない）。
-pub const COORDINATOR_MCP_TOOLS: [&str; 12] = [
+pub const COORDINATOR_MCP_TOOLS: [&str; 13] = [
     "mcp__deck__deck_state",
     "mcp__deck__deck_work",
     "mcp__deck__read_session",
@@ -28,6 +28,7 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 12] = [
     "mcp__deck__send_to_session",
     "mcp__deck__create_issue",
     "mcp__deck__ask_user",
+    "mcp__deck__supersede_asks",
     "mcp__deck__request_go_ahead",
     "mcp__deck__enqueue_pr",
 ];
@@ -96,6 +97,7 @@ impl LaunchSpec {
             model: None,
             effort: None,
             permission_mode: None,
+            risk_policy: crate::RiskPolicy::default(),
             allowed_tools: Vec::new(),
             system_prompt_files: Vec::new(),
             session_id: None,

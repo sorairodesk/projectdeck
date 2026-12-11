@@ -13,6 +13,7 @@ mod limits;
 mod mcp_usage;
 mod projects;
 mod reports;
+mod risk;
 mod send_queue;
 mod sessions;
 mod settings;

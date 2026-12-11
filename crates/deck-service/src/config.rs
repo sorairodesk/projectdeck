@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use deck_agent::{DotPolicy, PoolLimits, SshKeys};
+use deck_agent::{DotPolicy, PoolLimits, RiskPolicy, SshKeys, TierAction};
 use deck_api::{ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, Tag};
 use deck_sources::{Exclusions, GhAccounts, GitHubBoard, OrcaPolicy, ProjectConfig};
 use serde::{Deserialize, Deserializer};
@@ -428,6 +428,66 @@ pub struct DuetGatewayConfig {
     pub permission_mode: Option<String>,
 }
 
+/// リスクの段階ごとの扱い（`risk_policy`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RiskPolicyConfig {
+    /// 読むだけの操作。省くと `ask`。
+    #[serde(default)]
+    pub read: Option<TierActionConfig>,
+    /// 作業フォルダの中の編集など、元に戻せる書き込み。省くと `ask`。
+    #[serde(default)]
+    pub reversible_write: Option<TierActionConfig>,
+    /// 元に戻せない・外へ出る操作と、分からない操作。`ask` か `deny` だけ。省くと `ask`。
+    #[serde(default)]
+    pub irreversible: Option<TierActionConfig>,
+}
+
+/// リスクの段階の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TierActionConfig {
+    Auto,
+    Ask,
+    Deny,
+}
+
+impl From<TierActionConfig> for TierAction {
+    fn from(action: TierActionConfig) -> Self {
+        match action {
+            TierActionConfig::Auto => TierAction::Auto,
+            TierActionConfig::Ask => TierAction::Ask,
+            TierActionConfig::Deny => TierAction::Deny,
+        }
+    }
+}
+
+impl RiskPolicyConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.irreversible == Some(TierActionConfig::Auto) {
+            return Err(
+                "risk_policy の irreversible は auto にできない（元に戻せない・外へ出る操作は、いつも利用者が決める）。ask か deny にする"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// `auto` の段階があるか。
+    pub fn has_auto(&self) -> bool {
+        self.policy().has_auto()
+    }
+
+    fn policy(&self) -> RiskPolicy {
+        let action = |value: Option<TierActionConfig>| value.map_or(TierAction::Ask, Into::into);
+        RiskPolicy {
+            read: action(self.read),
+            reversible_write: action(self.reversible_write),
+            irreversible: action(self.irreversible),
+        }
+    }
+}
+
 /// クラウド接続。書いたときだけ、クラウドのエージェントの MCP を待ち受ける。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -492,6 +552,14 @@ pub struct FileConfig {
     /// `bypassPermissions` は何も聞かない。
     #[serde(default)]
     pub work_permission_mode: Option<String>,
+    /// 作業用のセッションの権限の確認を、リスクの段階（`read`・`reversible_write`・`irreversible`）ごとに
+    /// 自動で許可する（`auto`）か、聞く（`ask`）か、断る（`deny`）か。省いた段階は `ask`（今までどおり）。
+    /// `irreversible` は `auto` にできない。`work_permission_mode` で CLI が聞かないと決めた操作は
+    /// Deck に届かないので、ここは届いた確認にだけ効く（`bypassPermissions` では何も届かない）。`auto` は
+    /// `work_permission_mode` が `default` か `acceptEdits` のときだけ効き、ほかでは `ask` として扱う
+    /// （doctor が注意を出す）。
+    #[serde(default)]
+    pub risk_policy: Option<RiskPolicyConfig>,
     /// この下を作業フォルダにした外のセッションも出さない。
     #[serde(default)]
     pub exclude_dirs: Vec<PathBuf>,
@@ -755,6 +823,9 @@ impl FileConfig {
                 "work_permission_mode は {} のどれかにする: {mode:?}",
                 WORK_PERMISSION_MODES.join("・")
             ));
+        }
+        if let Some(policy) = &config.risk_policy {
+            policy.check()?;
         }
         // 企画の ID は書類のフォルダの名前と会話の作業フォルダに使うので、そのまま名前にできる形に限る。
         for project in &config.projects {
@@ -1072,6 +1143,11 @@ impl FileConfig {
                     .clone()
                     .unwrap_or_else(|| crate::DEFAULT_WORK_PERMISSION_MODE.to_string()),
             ),
+            risk_policy: self
+                .risk_policy
+                .as_ref()
+                .map(RiskPolicyConfig::policy)
+                .unwrap_or_default(),
         }
     }
 
@@ -1466,6 +1542,58 @@ mod tests {
             SAMPLE.replace("\"P1\"", "\"\""),
         ] {
             assert!(FileConfig::parse(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn risk_policy_defaults_to_asking_and_refuses_auto_for_irreversible() {
+        // 書かなければ、すべて今までどおり聞く。
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.default_models().risk_policy, RiskPolicy::default());
+        for tier in deck_api::RiskTier::ALL {
+            assert_eq!(
+                config.default_models().risk_policy.action(tier),
+                TierAction::Ask
+            );
+        }
+        // 書いた段階だけが変わる。
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"risk_policy\": {\"read\": \"auto\", \"irreversible\": \"deny\"}, \"host_id\"",
+        );
+        let policy = FileConfig::parse(&text)
+            .unwrap()
+            .default_models()
+            .risk_policy;
+        assert_eq!(
+            policy,
+            RiskPolicy {
+                read: TierAction::Auto,
+                reversible_write: TierAction::Ask,
+                irreversible: TierAction::Deny,
+            }
+        );
+        let text = SAMPLE.replace("\"host_id\"", "\"risk_policy\": {}, \"host_id\"");
+        assert_eq!(
+            FileConfig::parse(&text)
+                .unwrap()
+                .default_models()
+                .risk_policy,
+            RiskPolicy::default()
+        );
+        // 元に戻せない操作は自動にできない。
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"risk_policy\": {\"irreversible\": \"auto\"}, \"host_id\"",
+        );
+        let error = FileConfig::parse(&text).unwrap_err();
+        assert!(error.contains("irreversible は auto にできない"), "{error}");
+        for broken in [
+            "\"risk_policy\": {\"read\": \"always\"}, \"host_id\"",
+            "\"risk_policy\": {\"write\": \"auto\"}, \"host_id\"",
+        ] {
+            let text = SAMPLE.replace("\"host_id\"", broken);
+            assert!(FileConfig::parse(&text).is_err(), "{text}");
         }
     }
 

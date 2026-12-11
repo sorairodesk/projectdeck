@@ -15,7 +15,9 @@ use deck_api::{
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
-use super::value::{parse, parse_opt, read_github, read_usage, read_work, time, time_opt};
+use super::value::{
+    parse, parse_known, parse_opt, read_github, read_usage, read_work, time, time_opt,
+};
 use crate::StoreError;
 
 /// 1行を読む。行がなければ `NotFound`。
@@ -665,6 +667,16 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                 answer,
                 created_at: time(row.get("created_at")?)?,
                 resolved_at: time_opt(row.get("resolved_at")?)?,
+                deadline: time_opt(row.get("deadline")?)?,
+                // 前の版が書いた行は NULL で、期限なし・`hold`。知らない値（後の版が足した既定）も、
+                // 状態全体を読めなくせず、いちばん安全な `hold` として読む。
+                on_timeout: parse_known(row.get("on_timeout")?).unwrap_or_default(),
+                premise: row.get("premise")?,
+                replaces: row.get::<_, Option<String>>("replaces")?.map(AttentionId),
+                resolution: None,
+                // 知らない段階（後の版が足したもの）は、状態全体を読めなくせず、段階なしとして読む。
+                risk: parse_known(row.get("risk")?),
+                by_policy: row.get("by_policy")?,
                 display: None,
             })
         },
@@ -683,6 +695,8 @@ fn resolution(c: &Connection, rev: Rev) -> Result<AttentionResolved, StoreError>
                 status: parse(row.get("status")?)?,
                 answer,
                 resolved_at: time(row.get("resolved_at")?)?,
+                // 知らない理由（後の版が足したもの）は、状態全体を読めなくせず、理由なしとして読む。
+                resolution: parse_known(row.get("resolution")?),
             })
         },
     )
@@ -702,6 +716,7 @@ pub(super) fn attention(c: &Connection, id: &AttentionId) -> Result<AttentionIte
         item.status = resolved.status;
         item.answer = resolved.answer;
         item.resolved_at = Some(resolved.resolved_at);
+        item.resolution = resolved.resolution;
     }
     Ok(item)
 }

@@ -32,6 +32,12 @@ pub(super) fn parse_opt<T: DeserializeOwned>(
     value.map(parse).transpose()
 }
 
+/// 後の版が足した値を前の版が読んでも状態全体を読めなくしないための、知らない値を `None` にする読み方。
+/// 欠けても困らない列（判断待ちの `on_timeout`・`resolution` など）にだけ使う。
+pub(super) fn parse_known<T: DeserializeOwned>(value: Option<String>) -> Option<T> {
+    value.and_then(|text| parse(text).ok())
+}
+
 pub(super) fn time(secs: i64) -> Result<Timestamp, StoreError> {
     Timestamp::from_unix_secs(secs)
         .ok_or_else(|| StoreError::Io(format!("保存した時刻が範囲外: {secs}")))

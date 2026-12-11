@@ -59,6 +59,88 @@ GitHub の読み書きはサービスの PC の `gh` で行います。owner（�
 
 看板にない開いた Issue は、Deck が利用者に聞かずに看板に足します。Track につないでいれば Track の列、「見送り」ラベルがあれば足さず、ほかは候補です。看板にある項目の列は変えません。列を書く待ちが残っている項目にも触りません。GitHub Projects の取得が成功したあとにだけ動き、`github_projects_write` が `false` なら動きません。
 
+### 判断待ちの期限と失効
+
+判断待ちは、開くときに答えの期限（`deadline`）と、期限までに答えがなかったときにすること（`on_timeout`）を必ず持ちます。
+
+- `hold`：閉じずに待ち続けます。期限を過ぎたものは「期限切れで待っている」になります。期限切れは API の欄（判断待ちの `deadline`、クラウドの `get_answers` では `overdue` も）で分かります。画面（deck-web）にはまだ出しません。
+- `proceed`：推す選択肢（`recommended`）で答えたことにして進めます。推す選択肢のある選択肢の問いにだけ使えます。
+- `cancel`：答えずに取り下げ、頼んだエージェントにその手順をやめるよう伝えます。権限の確認なら断ります。
+
+エージェント（統括 dot とクラウドのエージェント）は、MCP の `ask_user` で `deadline_minutes`（1分から30日）と `on_timeout` を指定できます。省いたときの既定は、利用者の代わりに決めない側に寄せています。
+
+| 判断待ち | 期限 | 既定 |
+|---|---|---|
+| 作業セッションの権限の確認 | 10分 | `cancel`（断る） |
+| bot の書き込みの承認 | なし | `hold` |
+| `ask_user`・`request_go_ahead` | 24時間 | `hold` |
+
+権限の確認と bot の書き込みの承認は、期限で許可しません。作業セッションの権限の確認は、入っている期限と `on_timeout` にかかわらず、開いてから10分（それより早い期限があればその期限）でいつも断ります。期限はサービスの定期整理（約10秒ごと）で当て、利用者の答えと同じ道で閉じるので、先に閉じたほうが勝ちます。期限で閉じた判断待ちは `resolution` が `expired` になり、答えの要約に「期限切れで既定」と出ます。
+
+問いが前提にしているもの（コミットの SHA や書類の版）は `premise` に入れられます。`key=value` の形（例 `pr/123=abc123`）にすると、key ごとにまとめて失効させられます。問いを失効させる（`resolution` が `superseded`）のは、エージェントが明示したときだけです。
+
+- `ask_user` の `replaces`：前の問い（自分が `ask_user` で出したものだけ）を失効させて出し直します。
+- dot の `supersede_asks`：`attention` に渡した ID の問いを失効させます。`premise` には `key=value` を渡し、同じ key で value が違う開いた問いを失効させます。`premise` のない問い、key が違う問い、`key=value` の形でない `premise` の問いには触りません。自分の `ask_user` の問いでない ID（ほかのエージェントの問い、bot の書き込みの承認、権限の確認など）にも触りません。
+
+同じ文・選択肢の問いでも `premise` が違えば、別の問いとして新しく開きます（前の問いは残ります。2つの PR に同じ文で聞くことがあるため）。同じ問い・同じ `premise` を、違う `deadline_minutes` か `on_timeout` で出し直したときは、前の問いを失効させて今の設定で出し直します（`hold` で出し直したのに前の `proceed` のまま進む、といったことを防ぎます）。どの場合も、失効させた問いの ID は `ask_user` の応答の `superseded`（`supersede_asks` も `superseded`）に返します。
+
+### 判断待ちのリスクの段階
+
+権限の確認（作業セッションの `can_use_tool` と bot の書き込みの承認）は、操作のリスクの段階（`risk`）を持ちます。分け方は慎重にし、読むだけ・元に戻せると言い切れる操作だけを下の段階にします。分からない操作はいつも `irreversible` です。
+
+| 段階 | 入る操作 |
+|---|---|
+| `read`（読み取り） | 作業フォルダの中の `Read`・`Glob`・`Grep`・`LS`・`NotebookRead`、`BashOutput`、ごく狭い読み取りだけの Bash（`pwd`、作業フォルダの中の `ls`、決まった引数の `git status`・`git diff`・`git log`・`git show`・`git branch`） |
+| `reversible_write`（元に戻せる書き込み） | 作業フォルダの中の `Edit`・`MultiEdit`・`Write`・`NotebookEdit`（下の守る名前を除く）、`TodoWrite`。bot の書き込みでは Track を作る・動かす |
+| `irreversible`（元に戻せない・外へ出る操作） | ほかのすべて。上にない Bash（`;` `&&` `|` `>` `$(` `` ` `` 引用符などシェルが特別に読む文字を1つでも含むものを含む）、`git push`・`gh` の書き込み、`WebFetch`・`WebSearch`（URL や検索語に中身を載せて外へ送れる）、MCP の道具、`ExitPlanMode`、作業フォルダの外のパス、絶対パスでないパス（`~` で始まるもの・相対パス）、`/`・`~` で始まるか `..` を含む `Glob` の `pattern`・`Grep` の `glob`、作業フォルダより下に ASCII でない文字・`~`・`:`・`\` を含む名前か `.`・空白で終わる名前があるパス、守る名前への書き込み、別の端末で動くセッションのパスを持つ操作（リンクの先を確かめられないため）。bot の書き込みでは作業を始める・送る・Issue を作る・マージキューに入れる |
+
+作業フォルダは他人の PR のブランチから作ることもあるので、中のファイルとシンボリックリンクは悪意のある人が置いたものとして扱います。
+
+- パスを持つ道具（`Read`・`Write`・`Edit`・`MultiEdit`・`NotebookEdit`・`NotebookRead`・`LS`、`Glob`・`Grep` の `path`）は、絶対パスのときだけ下の段階にします
+- 作業フォルダの中かは、`..` を含まないパスで、シンボリックリンクをたどった実際の場所も作業フォルダの中にあるときだけ認めます。先のないリンクや、たどれないリンクを途中に含むパスは外とみなします
+- 書き込みは、字面のパスと、リンクをたどった実際の場所の両方を作業フォルダからの相対パスにし、どちらかに守る名前があれば `irreversible` にします（`g -> .git` のようなリンクで `.git` に書かせない）。作業フォルダより上の名前は見ません（作業フォルダ自身が `.claude` の下にあっても、中の普通のファイルは書けます）
+- 守る名前（大文字と小文字を区別せず、パスのどこにあっても）：`.git`・`.claude`・`.mcp.json`・`.envrc`・`.vscode`・`.github`・`.husky`・`.githooks`・`lefthook.yml`・`lefthook.yaml`・`.pre-commit-config.yaml`・`.cargo`・`build.rs`・`rust-toolchain`・`rust-toolchain.toml`・`package.json`・`Makefile`・`GNUmakefile`・`justfile`・`.devcontainer`・`.idea`・`.zed`・`CLAUDE.md`・`CLAUDE.local.md`・`.gitattributes`・`.gitmodules`・`.env` と `.env.*`・`.npmrc`・`.yarnrc*`・`pyproject.toml`・`setup.py`・`Dockerfile` と `Dockerfile.*`・`docker-compose*.yml`（`.yaml` も）。どの深さでも、`HEAD`・`config` という名前のファイルへの書き込みも守ります（git のフォルダに見えるものを作らせないため）
+- `ls` のパスは作業フォルダから読んで確かめ、外を指すリンクなら `irreversible` にします。Bash の今のフォルダが作業フォルダの下のフォルダに移っていると、確かめた場所とずれることがあります（見えるのは名前と属性だけ）
+- `Grep`・`Glob` は作業フォルダの中のリンクをたどって下りることがあるので、`read` を `auto` にすると、リンクの先にあるファイルの名前（`Grep` では中身も）が聞かずに見えることがあります
+- 確かめてから Claude Code が実際にファイルに触るまでの間にリンクを差し替えられること（TOCTOU）は防げません
+
+段階ごとに、作業用のセッションの権限の確認をどう扱うかを設定の `risk_policy` で決めます。
+
+```json
+"work_permission_mode": "default",
+"risk_policy": { "read": "auto", "reversible_write": "ask", "irreversible": "ask" }
+```
+
+- `ask`：判断待ちを出して利用者に聞きます。**既定はすべての段階で `ask`** で、書かなければ今までと何も変わりません
+- `auto`：利用者に聞かずに許可します。`irreversible` には書けません（書くと起動のときに断ります）。**`work_permission_mode` が `default` か `acceptEdits` のときだけ効きます**。省いたとき（`auto`）や `bypassPermissions` などほかのモードでは `ask` として扱い、起動のときと `deck-service --check` で注意を出します。Claude Code が今は別のモードだと言えば（起動の `init`）、そちらに従います
+- `deny`：利用者に聞かずに断ります。どのモードでも効きます
+
+`reversible_write` を `auto` にすると、次に承認したビルド・テスト・commit・push でエージェントが書いたコードが動きます。書いたものは git で戻せますが、`.gitignore` で外したファイルは git では戻せません。
+
+`irreversible` を `deny` にすると、計画のモードを抜ける `ExitPlanMode` も断るので、計画のモードから出られなくなります（Deck は計画のモードで起動しません）。
+
+`auto` と `deny` で Deck が答えたものも、判断待ちとして開いてその場で閉じた記録を残します（`by_policy` が `true`、答えの要約は「許可（自動・読み取り）」など）。全体の流れには「自動で許可した: Read（読み取り、risk_policy）」のように段階と道具を1行で書き、開いた行は出しません。スマホへの知らせも送りません。「以後も許可」の規則は返しません。この記録を保存できなかったときは、`deck-service: [!!! risk_policy 監査]` で始まる行を標準エラーに出します（答えは CLI に送り済みです）。
+
+`work_permission_mode` との関係：先に Claude Code が `work_permission_mode` と許可の規則（「以後も許可」で覚えたものを含む）で聞くかを決め、Deck に聞いてきた確認にだけ `risk_policy` が効きます。`bypassPermissions` では何も聞いてこず、`auto`（既定）では Claude Code が危ないと見たものだけが届くので、どちらでも `auto` は効かせません。毎回聞く `default` と組み合わせると、読み取りを `auto` にして確認の数を減らせます。会話用のセッションと統括 dot の確認は今までどおりすべて断ります。
+
+bot の書き込みの承認（企画の承認の設定が「手動」のもの）は利用者が決めるもので、段階を添えるだけにし、`risk_policy` にかかわらず自動では答えません。
+
+## 判断待ちの答え方の集計（`GET /v2/attention-stats`）
+
+承認が形骸化していないかを見るために、保存した判断待ち（開いているものと、閉じたのが新しいものから、Deck が `risk_policy` で答えたものとそれ以外をそれぞれ2000件）を、リスクの段階ごと（`tiers`）と種類ごと（`kinds`）に数えます（#152）。自動の答えを分けて読むので、自動の答えが多くても利用者の判断が数える範囲から押し出されません。新しい表は作らず、読むたびに数えます。
+
+- `approved`・`denied`：利用者が許可したか答えたもの、断ったか取り下げたもの。2つを足したものが `decisions`（利用者の判断）で、`approval_percent` はそのうち許可した割合（%、切り捨て）です
+- `expired`・`superseded`・`withdrawn`：期限切れで Deck が閉じたもの、前提が変わって失効させたもの、セッションが終わったなどで答えずに閉じたもの。判断には数えません
+- `auto_approved`・`auto_denied`：`risk_policy` で Deck が答えたもの。判断には数えません
+- `median_secs`・`p90_secs`：開いてから利用者が判断するまでの秒数の中央値と90パーセンタイル
+- `suggest_auto`：判断が20件以上で、許可が95%以上の段階で `true` になります（承認率95%超は形骸化の合図）。`irreversible` ではいつも `false` です。設定は変えないので、`risk_policy` を変えるかは自分で決めます
+- `tiers` は `risk_policy` が効く判断待ち（作業用のセッションの権限の確認）だけを数えます。段階を持たない判断待ち（権限の確認でないものと、前の版で開いたもの）と、bot の書き込みの承認（段階は持つが `risk_policy` が効かない）は `kinds` にだけ入ります
+- 読み取りだけで、ほかの `/v2/…` と同じく Host・API のトークン・`Origin` の確かめを通ります。画面には出しません
+
+```bash
+curl -s http://127.0.0.1:18765/v2/attention-stats | jq '.tiers[] | {tier, suggest_auto, decisions: .counts.decisions, approval_percent: .counts.approval_percent, median_secs: .counts.median_secs, auto_approved: .counts.auto_approved}'
+```
+
 ## MCP が文脈に入れる量の計測（`GET /v2/mcp-usage`）
 
 Deck の MCP（統括 dot と企画の dot の `/mcp/{coordinator}`、Claude Duet の窓口の `/mcp-duet`、クラウドのエージェントの `/mcp-cloud` の Track と掲示板）の道具ごとに、定義と返却がエージェントの文脈をどれだけ使っているかを見積もって数えます。MCP のコード実行モード（#65）が要るかを決めるための計測です（#144）。

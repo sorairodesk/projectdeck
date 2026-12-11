@@ -13,6 +13,10 @@
 //!   config.json に `slack` があるときだけ出す
 //!
 //! 利用者への質問：`ask_user`（`service/dot_questions.rs`）。判断待ちを開くだけで、承認は挟まない。
+//! 質問には答えの期限（`deadline_minutes`、省くと24時間）と、期限までに答えがなかったときにすること
+//! （`on_timeout`：`hold`・`proceed`・`cancel`、省くと `hold`）と、前提の印（`premise`）を付けられる
+//! （`service/attention_timeout.rs`）。前提が変わった質問は `supersede_asks`（ID か `key=value` の前提）で
+//! 失効させ、`ask_user` の `replaces` で出し直す。Deck が前提の違いだけで質問を失効させることはない。
 //! 「使っていいよ」（携帯の印）の頼み：`request_go_ahead`（`service/dot_go_ahead.rs`）。これも判断待ちを
 //! 開くだけ。印が立っている間は、dot は頼まれていない書き込みもしてよく、`start_track_session` は承認を待たない。
 //!
@@ -345,6 +349,7 @@ fn tools() -> Value {
         read_session_tool(),
         create_issue_tool(),
         ask_user_tool(),
+        supersede_asks_tool(),
         request_go_ahead_tool(),
     ])
 }
@@ -399,9 +404,9 @@ fn request_go_ahead_tool() -> Value {
 
 /// `ask_user` の説明。
 fn ask_user_tool() -> Value {
-    json!({
+    let mut tool = json!({
         "name": "ask_user",
-        "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えはあとでこの会話に「Deck からの答えの知らせ」として届く。会話の中で聞けば済むことには使わず、利用者がいないあいだに判断が要るときに使う。",
+        "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えはあとでこの会話に「Deck からの答えの知らせ」として届く。会話の中で聞けば済むことには使わず、利用者がいないあいだに判断が要るときに使う。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。問いが前提にしているもの（コミットや書類の版）があれば premise に key=value の形（例 pr/123=abc123）で入れる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）。前提が変わったら supersede_asks で失効させるか、replaces を付けて出し直す。失効させた問いは応答の superseded に返る。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -411,6 +416,25 @@ fn ask_user_tool() -> Value {
                 "recommended": { "type": "integer", "description": "推す選択肢の添字（0から）。options を渡すときは付け、省くときは付けない" },
             },
             "required": ["question"],
+        },
+    });
+    if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+        properties.extend(crate::service::ask_timeout_properties());
+    }
+    tool
+}
+
+/// `supersede_asks` の説明。
+fn supersede_asks_tool() -> Value {
+    json!({
+        "name": "supersede_asks",
+        "description": "前提が変わった自分の ask_user の質問を失効させる（判断待ちから外し、答えは届かなくなる）。attention に ID を渡すと、その質問を失効させる。premise に今の前提を key=value の形（例 pr/123=abc123）で渡すと、同じ key で value が違う premise で出した開いている質問を失効させる（premise のない質問・key が違う質問・key=value の形でない premise の質問は対象外）。自分の ask_user の質問でない ID には触らない。失効させた質問は superseded に返る。まだ判断が要るものは、今の前提で ask_user に replaces を付けて出し直す。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "premise": { "type": "string", "description": "今の前提の印。key=value の形（例 pr/123=abc123）。同じ key で value が違う質問を失効させる" },
+                "attention": { "type": "array", "items": { "type": "string" }, "description": "失効させる質問の attention の ID" },
+            },
         },
     })
 }
@@ -713,6 +737,7 @@ fn call(
         }
         "read_slack" => service.dot_read_slack(coordinator, arguments),
         "ask_user" => service.dot_ask(coordinator, arguments),
+        "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
         "create_track"
         | "move_track"

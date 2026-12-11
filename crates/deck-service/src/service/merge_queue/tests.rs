@@ -541,6 +541,13 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         answer: None,
         created_at: now,
         resolved_at: None,
+        deadline: None,
+        on_timeout: deck_api::TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
+        risk: None,
+        by_policy: None,
         display: None,
     };
     {

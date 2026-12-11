@@ -360,6 +360,7 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
             "read_session",
             "create_issue",
             "ask_user",
+            "supersede_asks",
             "request_go_ahead",
         ]
     );
@@ -761,6 +762,384 @@ async fn dot_asks_the_user_and_hears_the_answer() {
     assert!(answer_notices(&h)[1].contains("答え:\n金曜"));
 }
 
+/// 閉じた判断待ち1件。
+async fn closed_item(h: &Harness, id: &AttentionId) -> AttentionItem {
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    closed
+        .items
+        .into_iter()
+        .find(|a| &a.id == id)
+        .unwrap_or_else(|| panic!("{id} が閉じていない"))
+}
+
+fn asked_id(asked: &serde_json::Value) -> AttentionId {
+    AttentionId(asked["attention"].as_str().unwrap().into())
+}
+
+#[tokio::test]
+async fn dot_asks_get_a_deadline_and_a_default_even_when_omitted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let now = h.clock.now();
+    let free = serde_json::json!({ "question": "締め切りはいつ？" });
+    let id = asked_id(&written(&app, "ask_user", free).await);
+    let state = h.state().await;
+    let item = state.attention.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(
+        item.deadline,
+        Timestamp::from_unix_secs(now.unix_secs() + 24 * 60 * 60)
+    );
+    assert_eq!(item.on_timeout, TimeoutDefault::Hold);
+
+    // proceed は推す選択肢のある問いだけ。範囲の外の期限も断る。
+    for bad in [
+        serde_json::json!({ "question": "どちら？", "options": ["A", "B"], "on_timeout": "proceed" }),
+        serde_json::json!({ "question": "何？", "on_timeout": "proceed" }),
+        serde_json::json!({ "question": "何？", "deadline_minutes": 0 }),
+        serde_json::json!({ "question": "何？", "deadline_minutes": 43_201 }),
+        serde_json::json!({ "question": "何？", "on_timeout": "allow" }),
+        serde_json::json!({ "question": "何？", "premise": "" }),
+    ] {
+        let (is_error, text) = tool(&app, "project-p", "ask_user", bad.clone()).await;
+        assert!(is_error, "{bad}: {text}");
+    }
+
+    // hold は期限を過ぎても閉じず、期限切れになるだけ。
+    let hold = serde_json::json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0, "deadline_minutes": 1 });
+    let id = asked_id(&written(&app, "ask_user", hold).await);
+    h.advance(61);
+    let state = h.state().await;
+    let item = state.attention.iter().find(|a| a.id == id).unwrap();
+    assert!(item.is_overdue(h.clock.now()));
+    assert!(answer_notices(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let arguments = serde_json::json!({
+        "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 1,
+        "deadline_minutes": 1, "on_timeout": "proceed",
+    });
+    let id = asked_id(&written(&app, "ask_user", arguments).await);
+    h.advance(30);
+    assert!(h.state().await.attention.iter().any(|a| a.id == id));
+
+    h.advance(31);
+    let closed = closed_item(&h, &id).await;
+    assert_eq!(closed.status, AttentionStatus::Answered);
+    assert_eq!(
+        closed.answer,
+        Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] }))
+    );
+    assert_eq!(closed.resolution, Some(AttentionResolution::Expired));
+    assert_eq!(
+        closed.display.unwrap().answer_summary.as_deref(),
+        Some("B 案（期限切れで既定）")
+    );
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("期限までに利用者の答えがありませんでした"),
+        "{told:?}"
+    );
+    assert!(
+        told[0].contains("既定の案（recommended）で進めてください: B 案"),
+        "{told:?}"
+    );
+
+    // 後から来た利用者の答えは断り、整理をくり返しても二重に答えない。
+    let pick = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] });
+    error(answer(&h, &id, pick, "late").await, ApiErrorKind::Conflict).await;
+    h.advance(600);
+    assert_eq!(answer_notices(&h).len(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_ask_can_be_cancelled_and_the_dot_is_told_to_stop() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let arguments = serde_json::json!({
+        "question": "本番の設定を変えてよいですか", "deadline_minutes": 5, "on_timeout": "cancel",
+    });
+    let id = asked_id(&written(&app, "ask_user", arguments).await);
+    h.advance(5 * 60);
+    let closed = closed_item(&h, &id).await;
+    assert_eq!(closed.status, AttentionStatus::Dismissed);
+    assert_eq!(closed.resolution, Some(AttentionResolution::Expired));
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("この判断が要る手順はやめてください"),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_human_answer_before_the_deadline_wins() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let arguments = serde_json::json!({
+        "question": "どちら？", "options": ["A", "B"], "recommended": 1,
+        "deadline_minutes": 1, "on_timeout": "proceed",
+    });
+    let id = asked_id(&written(&app, "ask_user", arguments).await);
+    let pick = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] });
+    let _: AttentionItem = read(answer(&h, &id, pick.clone(), "human").await).await;
+    h.advance(120);
+    let closed = closed_item(&h, &id).await;
+    assert_eq!(
+        closed.answer,
+        Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] }))
+    );
+    assert_eq!(closed.resolution, None);
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("選んだもの: A"), "{told:?}");
+}
+
+/// 応答の `superseded` の ID（`ask_user` は ID の列、`supersede_asks` は `attention` を持つものの列）。
+fn superseded_ids(reply: &serde_json::Value) -> Vec<String> {
+    reply["superseded"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .map(|v| v.as_str().or(v["attention"].as_str()).unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn open_ids(h: &Harness) -> Vec<AttentionId> {
+    h.state()
+        .await
+        .attention
+        .into_iter()
+        .map(|a| a.id)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_same_ask_on_another_premise_is_a_new_ask_and_keeps_the_old_one() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = |premise: &str| serde_json::json!({ "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "premise": premise });
+    let first = written(&app, "ask_user", ask("pr/1=aaa")).await;
+    let again = written(&app, "ask_user", ask("pr/1=aaa")).await;
+    assert_eq!(
+        asked_id(&again),
+        asked_id(&first),
+        "同じ前提の同じ質問は増やさない"
+    );
+    assert!(superseded_ids(&again).is_empty());
+
+    // 違う PR に同じ文で聞いても、前の質問は失効させず、別の質問として開く。
+    let other = written(&app, "ask_user", ask("pr/2=bbb")).await;
+    assert_ne!(asked_id(&other), asked_id(&first));
+    assert!(superseded_ids(&other).is_empty(), "{other}");
+    assert!(other.get("superseded").is_none(), "{other}");
+    let open = open_ids(&h).await;
+    assert!(open.contains(&asked_id(&first)) && open.contains(&asked_id(&other)));
+    let state = h.state().await;
+    let new = state
+        .attention
+        .iter()
+        .find(|a| a.id == asked_id(&other))
+        .unwrap();
+    assert_eq!(new.replaces, None);
+    assert!(answer_notices(&h).is_empty());
+}
+
+#[tokio::test]
+async fn supersede_asks_by_premise_touches_only_the_same_key() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = |question: &str, premise: Option<&str>| {
+        let mut arguments = serde_json::json!({ "question": question });
+        if let Some(premise) = premise {
+            arguments["premise"] = premise.into();
+        }
+        arguments
+    };
+    let pr1 =
+        asked_id(&written(&app, "ask_user", ask("PR 1 を直しますか", Some("pr/1=aaa"))).await);
+    let pr2 =
+        asked_id(&written(&app, "ask_user", ask("PR 2 を直しますか", Some("pr/2=bbb"))).await);
+    let plain = asked_id(&written(&app, "ask_user", ask("締め切りは？", None)).await);
+    let bare = asked_id(&written(&app, "ask_user", ask("この版でよいですか", Some("ccc"))).await);
+
+    // key=value でない premise は断る。
+    for bad in ["ccc", "=x", "pr/1="] {
+        let (is_error, text) = tool(
+            &app,
+            "project-p",
+            "supersede_asks",
+            serde_json::json!({ "premise": bad }),
+        )
+        .await;
+        assert!(is_error, "{bad}: {text}");
+    }
+    // 同じ value なら何も失効させない。
+    let same = written(
+        &app,
+        "supersede_asks",
+        serde_json::json!({ "premise": "pr/1=aaa" }),
+    )
+    .await;
+    assert!(superseded_ids(&same).is_empty(), "{same}");
+
+    // pr/1 の前提が変わった。pr/2・前提のない質問・key=value でない前提の質問は残す。
+    let result = written(
+        &app,
+        "supersede_asks",
+        serde_json::json!({ "premise": "pr/1=zzz" }),
+    )
+    .await;
+    assert_eq!(superseded_ids(&result), [pr1.0.as_str()]);
+    let old = closed_item(&h, &pr1).await;
+    assert_eq!(old.status, AttentionStatus::Dismissed);
+    assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
+    assert_eq!(
+        open_ids(&h).await,
+        [pr2.clone(), plain.clone(), bare.clone()]
+    );
+
+    // replaces で出し直すと、前の質問を失効させ、応答の superseded に返す。
+    let replaced = written(
+        &app,
+        "ask_user",
+        serde_json::json!({ "question": "PR 2 を直しますか", "premise": "pr/2=ccc", "replaces": pr2.0 }),
+    )
+    .await;
+    assert_eq!(superseded_ids(&replaced), [pr2.0.as_str()]);
+    let state = h.state().await;
+    let new = state
+        .attention
+        .iter()
+        .find(|a| a.id == asked_id(&replaced))
+        .unwrap();
+    assert_eq!(new.replaces.as_ref(), Some(&pr2));
+    assert_eq!(
+        closed_item(&h, &pr2).await.resolution,
+        Some(AttentionResolution::Superseded)
+    );
+    // 閉じた質問を replaces にしても、失効させるものはない。
+    let again = written(
+        &app,
+        "ask_user",
+        serde_json::json!({ "question": "PR 1 を直しますか", "premise": "pr/1=zzz", "replaces": pr1.0 }),
+    )
+    .await;
+    assert!(superseded_ids(&again).is_empty(), "{again}");
+
+    let (is_error, _) = tool(&app, "project-p", "supersede_asks", serde_json::json!({})).await;
+    assert!(is_error, "premise も attention もなければ断る");
+    let result = written(
+        &app,
+        "supersede_asks",
+        serde_json::json!({ "attention": [plain.0] }),
+    )
+    .await;
+    assert_eq!(superseded_ids(&result), [plain.0.as_str()]);
+    // 失効させた質問は dot に知らせない。
+    assert!(answer_notices(&h).is_empty());
+}
+
+#[tokio::test]
+async fn asking_again_with_another_timeout_replaces_the_old_ask() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = |on_timeout: &str, minutes: u32| {
+        serde_json::json!({
+            "question": "どちらの案で進めますか", "options": ["A 案", "B 案"], "recommended": 1,
+            "deadline_minutes": minutes, "on_timeout": on_timeout,
+        })
+    };
+    let proceed = written(&app, "ask_user", ask("proceed", 2)).await;
+    let first = asked_id(&proceed);
+    // 少しあとに同じ設定で聞き直しても、同じ質問のまま（期限は長さで比べる）。
+    h.advance(30);
+    let same = written(&app, "ask_user", ask("proceed", 2)).await;
+    assert_eq!(asked_id(&same), first);
+    assert!(superseded_ids(&same).is_empty());
+
+    // hold で聞き直すと、前の proceed の質問を失効させ、hold の質問に替える。
+    let held = written(&app, "ask_user", ask("hold", 2)).await;
+    let second = asked_id(&held);
+    assert_ne!(second, first);
+    assert_eq!(superseded_ids(&held), [first.0.as_str()]);
+    assert_eq!(
+        closed_item(&h, &first).await.resolution,
+        Some(AttentionResolution::Superseded)
+    );
+    let state = h.state().await;
+    let item = state.attention.iter().find(|a| a.id == second).unwrap();
+    assert_eq!(item.on_timeout, TimeoutDefault::Hold);
+    assert_eq!(item.replaces.as_ref(), Some(&first));
+    // 前の proceed の期限を過ぎても、既定の案では進めない。
+    h.advance(3 * 60);
+    assert!(open_ids(&h).await.contains(&second));
+    assert!(answer_notices(&h).is_empty());
+
+    // 期限の長さだけを変えても、出し直す。
+    let longer = written(&app, "ask_user", ask("hold", 60)).await;
+    assert_eq!(superseded_ids(&longer), [second.0.as_str()]);
+    assert_eq!(open_ids(&h).await, [asked_id(&longer)]);
+}
+
+#[tokio::test]
+async fn a_dot_cannot_replace_or_supersede_what_is_not_its_own_ask() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mine = asked_id(
+        &written(
+            &app,
+            "ask_user",
+            serde_json::json!({ "question": "締め切りは？", "premise": "pr/1=aaa" }),
+        )
+        .await,
+    );
+    let coordinator = mine.0.split(':').nth(1).unwrap().to_string();
+    // ほかの dot の開いた質問（同じ key の前提）、この dot の「使っていいよ」の頼み、bot の書き込みの
+    // 承認、作業セッションの権限の確認。
+    let mut theirs = attention("dot-ask:coordinator-other:1-2", AttentionKind::Question);
+    theirs.premise = Some("pr/1=old".into());
+    let others = [
+        theirs,
+        attention(
+            &format!("dot-go:{coordinator}:1-2"),
+            AttentionKind::Decision,
+        ),
+        attention("dot-write:1-2", AttentionKind::Permission),
+        attention("a-9", AttentionKind::Permission),
+    ];
+    let ids: Vec<AttentionId> = others.iter().map(|a| a.id.clone()).collect();
+    h.emit(others.into_iter().map(DeckEvent::AttentionOpened).collect());
+    for id in &ids {
+        assert!(open_ids(&h).await.contains(id), "{id}");
+        let (is_error, text) = tool(
+            &app,
+            "project-p",
+            "ask_user",
+            serde_json::json!({ "question": "何？", "replaces": id.0 }),
+        )
+        .await;
+        assert!(is_error, "{id}: {text}");
+    }
+    let result = written(
+        &app,
+        "supersede_asks",
+        serde_json::json!({ "attention": ids.iter().map(|id| id.0.clone()).collect::<Vec<_>>() }),
+    )
+    .await;
+    assert!(superseded_ids(&result).is_empty(), "{result}");
+    // 同じ key の前提でも、ほかの dot の質問には触らない。
+    let result = written(
+        &app,
+        "supersede_asks",
+        serde_json::json!({ "premise": "pr/1=new" }),
+    )
+    .await;
+    assert_eq!(superseded_ids(&result), [mine.0.as_str()]);
+    let open = open_ids(&h).await;
+    for id in &ids {
+        assert!(open.contains(id), "{id} が閉じた");
+    }
+}
+
 #[tokio::test]
 async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     // 携帯のない設定では頼めない。
@@ -1054,8 +1433,11 @@ async fn manual_dot_writes_do_nothing_without_permission() {
     unchanged().await;
     let state = h.state().await;
     assert_eq!(state.attention.len(), 4);
-    for (item, (name, _)) in state.attention.iter().zip(&requests) {
+    for ((item, (name, _)), kind) in state.attention.iter().zip(&requests).zip(DotWriteKind::ALL) {
         assert_eq!(item.kind, AttentionKind::Permission);
+        // リスクの段階を添えるが、dot の書き込みは段階の設定で自動に答えない。
+        assert_eq!(item.risk, Some(kind.risk()), "{name}");
+        assert_eq!(item.by_policy, None, "{name}");
         let permission = item.permission.as_ref().unwrap();
         assert_eq!(permission.tool_name, format!("mcp__deck__{name}"));
         assert_eq!(permission.truncation, None, "全文を見せる");

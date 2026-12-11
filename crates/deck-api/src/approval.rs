@@ -36,6 +36,16 @@ impl DotWriteKind {
         DotWriteKind::SendMessage,
     ];
 
+    /// リスクの段階。Track を作る・動かすのは Deck の中の変更で、戻せる。作業を始める・セッションに
+    /// 送るのは、エージェントが動き出して戻せないので `irreversible`。dot の書き込みの承認は利用者が
+    /// 決めるもので、段階は判断待ちに添えるだけにし、設定にかかわらず自動では許可しない。
+    pub fn risk(self) -> crate::RiskTier {
+        match self {
+            DotWriteKind::CreateTrack | DotWriteKind::MoveTrack => crate::RiskTier::ReversibleWrite,
+            DotWriteKind::StartSession | DotWriteKind::SendMessage => crate::RiskTier::Irreversible,
+        }
+    }
+
     /// 画面に出す名前。
     pub fn label(self) -> &'static str {
         match self {

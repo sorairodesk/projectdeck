@@ -394,8 +394,26 @@
           "description": "何を聞いているか（画面にそのまま出す1〜2文）。",
           "type": "string"
         },
+        "by_policy": {
+          "description": "リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。\n開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。\n記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
+        },
+        "deadline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えの期限。過ぎたら `on_timeout` に従う。ないものは期限なし（前の版の判断待ちも）。"
         },
         "display": {
           "anyOf": [
@@ -419,6 +437,11 @@
           "description": "`options` から複数を選べるか。1つの判断待ちは1つの問いにし、問いが複数あるときは判断待ちを分ける。",
           "type": "boolean"
         },
+        "on_timeout": {
+          "$ref": "#/$defs/TimeoutDefault",
+          "default": "hold",
+          "description": "期限までに答えがなかったときにすること。サービスは判断待ちを開くたびに必ず決めて入れる。\n欄がない前の版の判断待ちは `hold`。"
+        },
         "options": {
           "items": {
             "type": "string"
@@ -435,6 +458,13 @@
             }
           ]
         },
+        "premise": {
+          "description": "問いの前提の印（コミットの SHA や書類の版など、頼んだエージェントが渡す中身を読まない文字列）。\n前提が変わったら、この判断待ちは失効させて（`superseded`）出し直す。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "recommended": {
           "description": "推す選択肢の添字。",
           "format": "uint32",
@@ -443,6 +473,28 @@
             "integer",
             "null"
           ]
+        },
+        "replaces": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "前提が変わって出し直した判断待ちなら、失効させた前の判断待ち。"
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionResolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えではない理由で閉じたときの、その理由（期限切れ・失効）。開いている間と、利用者や頼んだ\nエージェントが閉じたときは省く。"
         },
         "resolved_at": {
           "anyOf": [
@@ -453,6 +505,17 @@
               "type": "null"
             }
           ]
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\nほかの判断待ちと、欄がない前の版の判断待ちは省く。"
         },
         "session": {
           "anyOf": [
@@ -513,6 +576,21 @@
         }
       ]
     },
+    "AttentionResolution": {
+      "description": "判断待ちを、利用者や頼んだエージェントの答えではない理由で閉じたときの、その理由。\n状態（[`AttentionStatus`]）は前の版も読める値（`answered`・`dismissed`）のままにし、理由をこの欄で足す。",
+      "oneOf": [
+        {
+          "const": "expired",
+          "description": "期限が来て、`on_timeout` に従って Deck が閉じた（`proceed` なら `answered`、`cancel` なら\n`dismissed` か、権限の確認なら拒否の `answered`）。",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "前提（`premise`）が変わったので失効させた（`dismissed`）。新しい判断待ちが出し直されていれば、\nその `replaces` がこの判断待ちを指す。",
+          "type": "string"
+        }
+      ]
+    },
     "AttentionResolved": {
       "description": "判断待ちが閉じた出来事の中身。",
       "properties": {
@@ -528,6 +606,17 @@
         },
         "id": {
           "$ref": "#/$defs/AttentionId"
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionResolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えではない理由で閉じたときの、その理由。[`AttentionItem::resolution`] と同じ。"
         },
         "resolved_at": {
           "$ref": "#/$defs/Timestamp"
@@ -2438,6 +2527,26 @@
       "format": "int64",
       "type": "integer"
     },
+    "RiskTier": {
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。",
+          "type": "string"
+        },
+        {
+          "const": "reversible_write",
+          "description": "元に戻せる書き込み（作業フォルダの中のファイルの編集、Deck の中の Track の変更など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "元に戻せない、または外へ出る操作（push、GitHub への書き込み、外への送信、作業フォルダの外の\n削除、作業を始める・指示を送るなど）。分からない操作もここに入れる。",
+          "type": "string"
+        }
+      ]
+    },
     "SessionId": {
       "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
       "type": "string"
@@ -2839,6 +2948,15 @@
           "type": "string"
         }
       ]
+    },
+    "TimeoutDefault": {
+      "description": "期限（`deadline`）までに答えがなかったときに、Deck がすること。\n\n- `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。\n  期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は\n  まだ出さない。\n- `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ\n  使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う\n  （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。\n- `cancel`：答えずに閉じ、頼んだエージェントにその手順をやめるよう伝える。権限の確認なら断る（deny）。\n\n作業セッションの権限の確認は、サービスがこの欄にかかわらず、開いてから [`PERMISSION_WAIT_SECS`]\n（それより早い期限があればその期限）でいつも断る。\n\n欄がない前の版の判断待ちは `hold`（期限もないので、ずっと待つ）。",
+      "enum": [
+        "hold",
+        "proceed",
+        "cancel"
+      ],
+      "type": "string"
     },
     "Timestamp": {
       "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",

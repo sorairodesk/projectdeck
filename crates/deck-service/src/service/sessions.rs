@@ -305,6 +305,15 @@ impl Service {
         }
     }
 
+    /// 起動に渡すリスクの段階ごとの扱い。作業用だけ設定の `risk_policy` を使う（会話用と統括 dot は
+    /// 権限の確認をすべて断るので、既定のまま）。
+    pub(super) fn risk_policy_for(&self, role: SessionRole) -> deck_agent::RiskPolicy {
+        match role {
+            SessionRole::Work => self.models.risk_policy,
+            SessionRole::Chat | SessionRole::Coordinator => deck_agent::RiskPolicy::default(),
+        }
+    }
+
     pub(super) fn start_new(
         &self,
         runtime: &mut dyn AgentRuntime,
@@ -377,6 +386,7 @@ impl Service {
         };
         let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
         spec.permission_mode = self.permission_mode_for(role);
+        spec.risk_policy = self.risk_policy_for(role);
         spec.remote = run.and_then(DeviceSettings::remote_host);
         let project = {
             let state = lock(&self.inner).store.state()?;
@@ -441,6 +451,7 @@ impl Service {
             let start = StartFrom::Fork(id.clone());
             let mut spec = launch_spec(role, cwd.into(), start, request.prompt);
             spec.permission_mode = self.permission_mode_for(role);
+            spec.risk_policy = self.risk_policy_for(role);
             spec.remote = remote;
             // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
             // 企画の設定、役割の既定の順にする。

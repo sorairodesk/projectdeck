@@ -105,6 +105,7 @@ impl MemoryStore {
                 item.status = resolved.status;
                 item.answer = resolved.answer.clone();
                 item.resolved_at = Some(resolved.resolved_at);
+                item.resolution = resolved.resolution;
                 // 後ろへ移し、閉じた順を `closed_attention` で読めるようにする。開いているものの順は変わらない。
                 let item = self.attention.remove(at);
                 self.attention.push(item);
@@ -622,6 +623,21 @@ impl DeckStore for MemoryStore {
             .collect())
     }
 
+    fn closed_attention_by_policy(
+        &self,
+        by_policy: bool,
+        limit: u32,
+    ) -> Result<Vec<AttentionItem>, StoreError> {
+        Ok(self
+            .attention
+            .iter()
+            .rev()
+            .filter(|a| a.status != AttentionStatus::Open && a.is_by_policy() == by_policy)
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
     fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError> {
         self.state
             .reports
@@ -712,6 +728,13 @@ mod tests {
             answer: None,
             created_at: at(),
             resolved_at: None,
+            deadline: None,
+            on_timeout: deck_api::TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }
@@ -766,6 +789,7 @@ mod tests {
                 status: AttentionStatus::Dismissed,
                 answer: None,
                 resolved_at: at(),
+                resolution: None,
             })
         };
         store.commit(at(), vec![resolve()]).unwrap();

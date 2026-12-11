@@ -98,6 +98,7 @@ impl Service {
         };
         let mut spec = launch_spec(role, cwd.into(), StartFrom::Resume(id.clone()), None);
         spec.permission_mode = self.permission_mode_for(role);
+        spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
         // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
         if spec.remote.is_none() {

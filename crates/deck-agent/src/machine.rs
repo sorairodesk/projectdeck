@@ -7,15 +7,19 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use deck_api::{
     AgentSession, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId, AttentionItem,
-    AttentionKind, AttentionResolved, AttentionStatus, BlockId, ContentBlock, ConversationMessage,
-    DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole, ObservationSource,
-    OmitReason, OmittedBlock, OwnedProcess, Ownership, PermissionRequest, Provider, SessionId,
-    SessionObservation, SessionRole, SessionState, TextBlock, Timestamp, ToolResultBlock,
-    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
+    AttentionKind, AttentionResolution, AttentionResolved, AttentionStatus, BlockId, ContentBlock,
+    ConversationMessage, DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole,
+    ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
+    PermissionRequest, Provider, SessionId, SessionObservation, SessionRole, SessionState,
+    TextBlock, TimeoutDefault, Timestamp, ToolResultBlock, ToolUseBlock, Truncation, TurnFinished,
+    TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
-use crate::{AgentError, ImageInput, LaunchSpec, PermissionDecision, StartFrom};
+use crate::{
+    AgentError, ImageInput, LaunchSpec, PermissionDecision, RiskPolicy, StartFrom, TierAction,
+    Worktree, classify_tool,
+};
 
 /// 一覧に出す最後の発言の長さ（文字数）。
 const LAST_MESSAGE_CHARS: usize = 120;
@@ -43,6 +47,13 @@ pub(crate) struct Machine {
     /// 今のターンに取り込まれて単独の `result` が出なかった発言なので捨てる。
     turns_at_result: usize,
     permissions: HashMap<String, PendingPermission>,
+    /// 権限の確認をリスクの段階ごとにどう扱うか。
+    risk_policy: RiskPolicy,
+    /// パスを持つ操作の段階を決めるための作業フォルダ。別の端末で動くセッションは `None`（リンクの先を
+    /// 確かめられないので、パスを持つ操作はいつも `irreversible`）。
+    worktree: Option<Worktree>,
+    /// 起動で渡した CLI の権限のモード。CLI の `init` が今のモードを言えば、そちらを使う。
+    launch_permission_mode: Option<String>,
     next_seq: u32,
     /// 中断を送って、`result` を待っている。
     interrupting: bool,
@@ -86,6 +97,12 @@ impl Machine {
             turns: VecDeque::new(),
             turns_at_result: 0,
             permissions: HashMap::new(),
+            risk_policy: spec.risk_policy,
+            worktree: spec
+                .remote
+                .is_none()
+                .then(|| Worktree::local(spec.cwd.clone())),
+            launch_permission_mode: spec.permission_mode.clone(),
             next_seq: spec.first_seq,
             interrupting: false,
             cost_seen: match (&spec.start, &spec.prior_usage) {
@@ -201,6 +218,8 @@ impl Machine {
         let Some(pending) = self.permissions.remove(request_id) else {
             return Err(AgentError::UnknownRequest(request_id.to_string()));
         };
+        let resolution = matches!(decision, PermissionDecision::Expire { .. })
+            .then_some(AttentionResolution::Expired);
         let (response, answer) = match decision {
             PermissionDecision::Allow { remember } => {
                 let mut response = json!({ "behavior": "allow", "updatedInput": pending.input });
@@ -212,11 +231,12 @@ impl Machine {
                 }
                 (response, AttentionAnswer::Allow(AllowAnswer { remember }))
             }
-            PermissionDecision::Deny { message } => (
+            PermissionDecision::Deny { message } | PermissionDecision::Expire { message } => (
                 json!({ "behavior": "deny", "message": message }),
                 AttentionAnswer::Deny(DenyAnswer { message }),
             ),
         };
+
         let mut out = Output::default();
         out.replies.push(control_success(request_id, response));
         out.events
@@ -225,6 +245,7 @@ impl Machine {
                 status: AttentionStatus::Answered,
                 answer: Some(answer),
                 resolved_at: now,
+                resolution,
             }));
         if self.permissions.is_empty() {
             self.session.state = SessionState::Working;
@@ -584,6 +605,20 @@ impl Machine {
         }
 
         let input = request["input"].clone();
+        let blocked_path = str_of(request, "blocked_path").map(String::from);
+        let risk = classify_tool(
+            &tool_name,
+            &input,
+            blocked_path.as_deref(),
+            self.worktree.as_ref(),
+        );
+        // `auto` は、CLI が毎回聞くモード（`default`・`acceptEdits`）のときだけ効かせる。
+        let mode = self
+            .session
+            .permission_mode
+            .as_deref()
+            .or(self.launch_permission_mode.as_deref());
+        let action = self.risk_policy.action_in(risk, mode);
         let attention = AttentionId(format!("permission:{}:{request_id}", self.session.id));
         out.events.push(DeckEvent::AttentionOpened(AttentionItem {
             id: attention.clone(),
@@ -604,13 +639,52 @@ impl Machine {
                 // 許可すると入力の全体が実行されるので、切り詰めずに見せる。
                 input_preview: input.to_string(),
                 truncation: None,
-                blocked_path: str_of(request, "blocked_path").map(String::from),
+                blocked_path,
             }),
             answer: None,
             created_at: now,
             resolved_at: None,
+            // 利用者がいないあいだに何時間も止まらないように、期限が来たら Deck が断る
+            // （deck-service の定期整理）。期限で許可することはない。
+            deadline: Timestamp::from_unix_secs(now.unix_secs() + PERMISSION_WAIT_SECS),
+            on_timeout: TimeoutDefault::Cancel,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: Some(risk),
+            by_policy: (action != TierAction::Ask).then_some(true),
             display: None,
         }));
+        // 設定で聞かないと決めた段階は、その場で答えて閉じる。開いて閉じた記録は残す（監査と集計のため）。
+        let decided = match action {
+            TierAction::Ask => None,
+            TierAction::Auto => Some((
+                json!({ "behavior": "allow", "updatedInput": input }),
+                AttentionAnswer::Allow(AllowAnswer { remember: false }),
+            )),
+            TierAction::Deny => {
+                let message = format!(
+                    "Deck の設定（risk_policy）で、{}の操作は利用者に聞かずに断っています。",
+                    risk.label()
+                );
+                Some((
+                    json!({ "behavior": "deny", "message": message }),
+                    AttentionAnswer::Deny(DenyAnswer { message }),
+                ))
+            }
+        };
+        if let Some((response, answer)) = decided {
+            out.replies.push(control_success(request_id, response));
+            out.events
+                .push(DeckEvent::AttentionResolved(AttentionResolved {
+                    id: attention,
+                    status: AttentionStatus::Answered,
+                    answer: Some(answer),
+                    resolved_at: now,
+                    resolution: None,
+                }));
+            return;
+        }
         // CLI が「以後も許可する」を出すなと言う確認では、規則を返さない。
         let suggestions = if request["suppress_always_allow_rule"] == true {
             Vec::new()
@@ -710,6 +784,7 @@ fn dismissed(id: AttentionId, now: Timestamp) -> DeckEvent {
         status: AttentionStatus::Dismissed,
         answer: None,
         resolved_at: now,
+        resolution: None,
     })
 }
 

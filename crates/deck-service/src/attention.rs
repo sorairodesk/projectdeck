@@ -2,8 +2,8 @@
 //! 保存はしないので、応答と出来事を返すところで [`decorate`] を通す。
 
 use deck_api::{
-    AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind, AttentionStatus,
-    PermissionRequest,
+    AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind, AttentionResolution,
+    AttentionStatus, PermissionRequest,
 };
 
 use crate::service::is_dot_write;
@@ -63,7 +63,28 @@ fn permission_input(permission: &PermissionRequest) -> String {
     raw.clone()
 }
 
+/// 閉じた判断待ちの答えの要約。期限で Deck が閉じたものと、前提が変わって失効させたものは、
+/// 利用者の答えと取り違えないようにそう書く。
 fn answer_summary(item: &AttentionItem) -> String {
+    // リスクの段階の設定で Deck が答えたものは、利用者の答えと取り違えないようにそう書く。
+    if item.is_by_policy() {
+        let verb = match item.answer {
+            Some(AttentionAnswer::Deny(_)) => "拒否",
+            _ => "許可",
+        };
+        return match item.risk {
+            Some(risk) => format!("{verb}（自動・{}）", risk.label()),
+            None => format!("{verb}（自動）"),
+        };
+    }
+    match item.resolution {
+        Some(AttentionResolution::Superseded) => "失効（前提が変わった）".into(),
+        Some(AttentionResolution::Expired) => format!("{}（期限切れで既定）", answered(item)),
+        None => answered(item),
+    }
+}
+
+fn answered(item: &AttentionItem) -> String {
     match &item.answer {
         Some(AttentionAnswer::Choice(choice)) => choice
             .indexes
@@ -107,6 +128,13 @@ mod tests {
             answer: None,
             created_at: Timestamp::from_unix_secs(0).unwrap(),
             resolved_at: None,
+            deadline: None,
+            on_timeout: deck_api::TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }
@@ -228,5 +256,44 @@ mod tests {
         );
         assert_eq!(summary(AttentionStatus::Dismissed, None), "取り下げ");
         assert_eq!(summary(AttentionStatus::Answered, None), "回答済み");
+    }
+
+    #[test]
+    fn answer_summary_tells_expired_and_superseded_apart() {
+        let mut item = item(AttentionKind::Decision);
+        item.status = AttentionStatus::Answered;
+        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] }));
+        item.resolution = Some(AttentionResolution::Expired);
+        assert_eq!(
+            display(item.clone()).answer_summary.as_deref(),
+            Some("B（期限切れで既定）")
+        );
+        item.status = AttentionStatus::Dismissed;
+        item.answer = Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None }));
+        item.resolution = Some(AttentionResolution::Superseded);
+        assert_eq!(
+            display(item).answer_summary.as_deref(),
+            Some("失効（前提が変わった）")
+        );
+    }
+
+    #[test]
+    fn answer_summary_tells_policy_answers_apart() {
+        let mut item = permission("{}", None);
+        item.status = AttentionStatus::Answered;
+        item.answer = Some(AttentionAnswer::Allow(AllowAnswer { remember: false }));
+        item.risk = Some(deck_api::RiskTier::Read);
+        item.by_policy = Some(true);
+        assert_eq!(
+            display(item.clone()).answer_summary.as_deref(),
+            Some("許可（自動・読み取り）")
+        );
+        item.answer = Some(AttentionAnswer::Deny(DenyAnswer {
+            message: "断る".into(),
+        }));
+        assert_eq!(
+            display(item).answer_summary.as_deref(),
+            Some("拒否（自動・読み取り）")
+        );
     }
 }
