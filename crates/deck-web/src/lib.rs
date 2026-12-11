@@ -36,6 +36,7 @@ pub mod outbox;
 pub mod reconnect;
 pub mod reports;
 pub mod route;
+pub mod search;
 pub mod threads;
 pub mod timeline;
 pub mod vault;

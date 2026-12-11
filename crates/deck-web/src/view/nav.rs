@@ -305,6 +305,7 @@ pub fn MoreMenu(
         })}
         <section>
             <h2>"全体"</h2>
+            {menu_link(Tab::Search, "search", route::SEARCH_HREF, "探す")}
             {with_main.then(|| view! {
                 {menu_link(Tab::Timeline, "timeline", route::TIMELINE_HREF, "全体の流れ")}
                 {menu_link(Tab::Agents, "agents", route::AGENTS_HREF, "Agent")}
