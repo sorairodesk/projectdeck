@@ -406,6 +406,43 @@ async fn pick_write_allowed(service: Arc<Service>, parts: &mut Parts) -> Result<
     .map_err(|error| internal(error.to_string()))?
 }
 
+/// トークンなしで `GET /v2/ui-pick/context` を通すか（#108）。mod の画面が自分のページの持ち主と
+/// 送り先を読むためのもの。`Origin` がどれかの企画の有効な mod の画面の指定にあるオリジンと完全に
+/// 一致し、問い合わせの `url` のオリジン（保存した mod のオリジンと同じ形にそろえたもの）が、その
+/// `Origin` と同じときだけ通す。`url` がない、読めない、`http`・`https` でないときは通さない。
+/// HEAD は通さない。
+async fn pick_context_allowed(service: Arc<Service>, parts: &Parts) -> Result<bool, ApiError> {
+    if parts.method != HttpMethod::GET {
+        return Ok(false);
+    }
+    let context = Route::UiPick(UiPickRoute::GetPickContext);
+    if parts
+        .extensions
+        .get::<MatchedPath>()
+        .is_none_or(|path| path.as_str() != context.path())
+    {
+        return Ok(false);
+    }
+    let origin = parts.headers.get(header::ORIGIN);
+    let Some(origin) = origin.and_then(|v| v.to_str().ok()).map(str::to_owned) else {
+        return Ok(false);
+    };
+    // `null`（ファイルや sandbox のページ）は、どの企画のオリジンとも見なさない。
+    if origin == "null" {
+        return Ok(false);
+    }
+    // ハンドラと同じ読み方で読む。ほかのオリジンのページの持ち主は聞かせない。
+    let Ok(PickContextQuery { url }) = query::<PickContextQuery>(&parts.uri) else {
+        return Ok(false);
+    };
+    if url_origin(&url).as_deref() != Some(origin.as_str()) {
+        return Ok(false);
+    }
+    spawn_blocking(move || service.pick_cors_origin(&origin))
+        .await
+        .map_err(|error| internal(error.to_string()))?
+}
+
 fn other_site() -> ApiError {
     ApiError {
         kind: ApiErrorKind::Forbidden,

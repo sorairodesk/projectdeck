@@ -36,7 +36,14 @@ pub(super) fn dispatch(
     match route {
         UiPickRoute::GetPickContext => {
             let query: PickContextQuery = query(uri)?;
-            json(service.pick_context(&query.url)?)
+            // トークンなしで通した要求（`check_token` が `url` と `Origin` を確かめた）には、
+            // その `Origin` を mod に持つ企画の文脈だけを返す（#108）。
+            if !mod_origin_only {
+                return json(service.pick_context(&query.url)?);
+            }
+            let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+            let origin = origin.ok_or_else(other_site)?;
+            json(service.pick_context_for_origin(&query.url, origin)?)
         }
         UiPickRoute::UploadPickImage => json(service.upload_pick_image(
             &ProjectId(param(0)),

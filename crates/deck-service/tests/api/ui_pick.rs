@@ -1103,10 +1103,12 @@ async fn ui_pick_writes_from_a_mod_origin_need_no_token() {
     );
     too_large(h.raw(huge).await).await;
 
-    // ほかのルートとメソッドは、mod のオリジンからでもトークンが要る。
+    // ほかのルートとメソッドは、mod のオリジンからでもトークンが要る（文脈の GET は、ほかの
+    // オリジンのページを聞いたとき）。
     for (method, path) in [
+        ("GET", "/v2/ui-pick/context?url=http://q.example/x"),
         (
-            "GET",
+            "HEAD",
             "/v2/ui-pick/context?url=http://app.example:3000/works/1",
         ),
         ("GET", "/v2/projects/p/ui-notes"),
@@ -1493,4 +1495,139 @@ async fn ui_pick_without_a_token_gets_no_internal_error_text() {
         failure(response, ApiErrorKind::Invalid).await.message,
         "指示が空"
     );
+}
+
+/// 文脈を読むトークンなしの GET を組み立てる。
+fn context_get(method: &str, query: &str, origin: Option<&str>) -> Request<Body> {
+    let path = format!("/v2/ui-pick/context{query}");
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::HOST, "127.0.0.1:18765");
+    if let Some(origin) = origin {
+        request = request.header(header::ORIGIN, origin);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+/// mod の画面は、自分のページの文脈（企画、その名前、送り先）だけをトークンなしで読める（#108）。
+/// `Origin` がどれかの企画の有効な mod にあり、`url` のオリジンがその `Origin` と同じときだけ。
+#[tokio::test]
+async fn ui_pick_context_from_a_mod_origin_needs_no_token_for_its_own_page() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let q_origin = "http://q.example";
+    let p_pages = vec![PageMatch::DeckWeb, url_page(app, "/works")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, p_pages)).await).await;
+    let q_pages = pick_mod(true, vec![url_page(q_origin, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("q", &q_pages).await).await;
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let own_page = format!("?url={app}/works/1");
+
+    // mod のオリジンから、そのオリジンのページを聞くと、トークンなしで通る。CORS の許しを付け、
+    // 版番号は付けない。
+    let response = h.raw(context_get("GET", &own_page, Some(app))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(allowed_origin(&response), Some(app));
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let context: PickContext = read(response).await;
+    assert_eq!(context.project, Some(ProjectId("p".into())));
+    assert_eq!(context.project_name.as_deref(), Some("P"));
+    assert_eq!(
+        context.destinations[0].channel,
+        ChannelRef::Project(ProjectId("p".into()))
+    );
+    // `%` で書いた `url` も、読めば同じページ。
+    let encoded = "?url=http%3A%2F%2Fapp.example%3A3000%2Fworks%2F1";
+    let context: PickContext = read(h.raw(context_get("GET", encoded, Some(app))).await).await;
+    assert_eq!(context.project, Some(ProjectId("p".into())));
+    // 別の企画の mod のオリジンも、自分のページなら通る。
+    let q_page = format!("?url={q_origin}/x");
+    let context: PickContext = read(h.raw(context_get("GET", &q_page, Some(q_origin))).await).await;
+    assert_eq!(context.project, Some(ProjectId("q".into())));
+
+    // ほかのオリジンのページ（Deck の Web、別の mod、ポートやスキームの違うもの）は 401。
+    for url in [
+        DECK_PAGE.to_string(),
+        format!("{q_origin}/x"),
+        "http://app.example/works/1".to_string(),
+        "http://app.example:30000/works/1".to_string(),
+        "https://app.example:3000/works/1".to_string(),
+        "http://evil.example/works/1".to_string(),
+    ] {
+        let query = format!("?url={url}");
+        assert_unauthorized(h.raw(context_get("GET", &query, Some(app))).await);
+    }
+    // `Origin` がない、`null`、mod にないオリジンは 401（`url` を合わせても）。
+    assert_unauthorized(h.raw(context_get("GET", &own_page, None)).await);
+    for origin in ["null", "http://evil.example"] {
+        let query = format!("?url={origin}/works/1");
+        assert_unauthorized(h.raw(context_get("GET", &query, Some(origin))).await);
+        assert_unauthorized(h.raw(context_get("GET", &own_page, Some(origin))).await);
+    }
+    // `url` がない、読めない、`http`・`https` でないときも 401。
+    for query in [
+        "",
+        "?",
+        "?url=",
+        "?page=http://app.example:3000/works/1",
+        "?url=not%20a%20url",
+        "?url=app.example:3000/works/1",
+        "?url=/works/1",
+        "?url=file:///works/1",
+        "?url=ftp://app.example:3000/works/1",
+    ] {
+        assert_unauthorized(h.raw(context_get("GET", query, Some(app))).await);
+    }
+    // HEAD は通さない。画像の GET も、mod のオリジンからでもトークンが要る。
+    assert_unauthorized(h.raw(context_get("HEAD", &own_page, Some(app))).await);
+    let image = cross("GET", "/v2/ui-pick-images/pi-none", app)
+        .body(Body::empty())
+        .unwrap();
+    assert_unauthorized(h.raw(image).await);
+
+    // mod のオリジンのページでも、その `Origin` を mod に持たない企画（Deck の Web の指定だけで
+    // 当てはまった企画）は見せない。トークンがあれば、これまでどおり持ち主を返す。
+    let narrow = pick_mod(true, vec![url_page(q_origin, "/only")]);
+    set_mod_with_token(&h, "q", &narrow).await;
+    let deck_path = format!("?url={q_origin}/web/p");
+    let response = h.raw(context_get("GET", &deck_path, Some(q_origin))).await;
+    assert_eq!(allowed_origin(&response), Some(q_origin));
+    let hidden: PickContext = read(response).await;
+    assert_eq!(hidden.project, None);
+    assert_eq!(hidden.project_name, None);
+    assert!(hidden.destinations.is_empty());
+    let shown: PickContext = read(
+        h.raw(with_token(context_get("GET", &deck_path, Some(q_origin))))
+            .await,
+    )
+    .await;
+    assert_eq!(shown.project, Some(ProjectId("p".into())));
+
+    // mod を無効にすると、そのオリジンからは 401。
+    let p_off = pick_mod(false, vec![PageMatch::DeckWeb, url_page(app, "/works")]);
+    set_mod_with_token(&h, "p", &p_off).await;
+    assert_unauthorized(h.raw(context_get("GET", &own_page, Some(app))).await);
+
+    // トークンを付ければ、これまでどおりどのページも聞け、版番号も付く。
+    let deck = format!("?url={DECK_PAGE}");
+    let response = h.raw(with_token(context_get("GET", &deck, None))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().contains_key(REV_HEADER));
+    let response = h
+        .raw(with_token(context_get(
+            "GET",
+            &deck,
+            Some("http://evil.example"),
+        )))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers().contains_key(REV_HEADER));
+    assert_eq!(allowed_origin(&response), None);
+    let response = h
+        .raw(with_token(context_get("HEAD", &own_page, Some(app))))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
 }
