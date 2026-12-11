@@ -11,10 +11,11 @@ use crate::client;
 use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
 use crate::sync::Shared;
-use crate::view::composer::{Composer, Draft};
+use crate::view::composer::{Composer, ComposerSlot, Draft};
 use crate::view::day_break::DayBreak;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
+use crate::view::quote_reply::quote_button;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_date, local_time};
 
@@ -36,6 +37,8 @@ pub fn ThreadChat(
             .with(|s| s.as_ref()?.sessions.iter().find(|x| x.id == id).cloned())
     });
     let sent = RwSignal::new(0_u32);
+    // 発言の「引用して返す」が、下の入力欄へ入れる口。
+    ComposerSlot::provide();
     let level = Memo::new(move |_| shared.mode.get().mode.detail());
     let loaded = load(move || {
         observed.track();
@@ -100,7 +103,8 @@ fn LineView(line: ChatLine, start: Option<(ProjectId, ThreadAnchor)>) -> impl In
     } else {
         "Claude"
     };
-    let meta = format!("{who} · {}", local_time(line.at));
+    let at = local_time(line.at);
+    let meta = format!("{who} · {at}");
     let body = (!line.text.is_empty()).then(|| {
         if line.from_user {
             view! { <p class="body">{line.text.clone()}</p> }.into_any()
@@ -110,17 +114,26 @@ fn LineView(line: ChatLine, start: Option<(ProjectId, ThreadAnchor)>) -> impl In
     });
     let tools = (!line.tools.is_empty())
         .then(|| view! { <p class="meta">"ツール: "{line.tools.join(", ")}</p> });
-    let start = (!line.text.is_empty())
-        .then_some(start)
-        .flatten()
-        .map(|(project, anchor)| view! { <StartThreadButton project=project anchor=anchor /> });
+    // 本文のある発言には、引用して返すボタンとスレッドを作るボタンを並べる。
+    let actions = (!line.text.is_empty()).then(|| {
+        let start = start.map(|(project, anchor)| {
+            let label = format!("{who}（{at}）の発言からスレッドを作る");
+            view! { <StartThreadButton project=project anchor=anchor label=label /> }
+        });
+        view! {
+            <div class="actions post-actions">
+                {quote_button(&line.text, who, line.from_user, &at)}
+                {start}
+            </div>
+        }
+    });
     view! {
         <li class="card post">
             <p class="meta">{meta}</p>
             {body}
             <crate::view::attach::AttachmentThumbs attachments=line.attachments.clone() />
             {tools}
-            {start}
+            {actions}
         </li>
     }
 }

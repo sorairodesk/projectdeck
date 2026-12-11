@@ -48,6 +48,121 @@ pub fn put_back(current: &str, back: &str) -> String {
     }
 }
 
+/// 欄へ文を差し込む場所（[`insert`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertAt {
+    /// 欄のカーソルの所。カーソルの位置が分からなければ末尾。
+    Cursor,
+    /// 欄の先頭。
+    Start,
+    /// 欄の末尾。
+    End,
+}
+
+/// 差し込む文の形（[`insert`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertShape {
+    /// 行の途中へそのまま入れる（定型文の語句など）。カーソルは入れた文の直後に置く。
+    Inline,
+    /// ひとかたまりの段落として入れる（引用、表など）。行の途中なら、その行の終わりへずらす。
+    /// 前後の文とは空行で分け、カーソルは入れた段落の下の空いた行に置く（続けて書ける）。
+    Block,
+}
+
+/// 差し込んだあとの欄。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inserted {
+    /// 欄の文。
+    pub text: String,
+    /// カーソルを置く位置（`text` のバイトの位置。文字の切れ目にある）。
+    pub caret: usize,
+}
+
+/// 欄の文 `current` へ `piece` を差し込む。`caret` は欄のカーソルの位置（バイト、[`byte_index`] で
+/// 直したもの）で、[`InsertAt::Cursor`] のときだけ使う。文字の途中を指していたら、その文字の前にする。
+pub fn insert(
+    current: &str,
+    caret: Option<usize>,
+    at: InsertAt,
+    shape: InsertShape,
+    piece: &str,
+) -> Inserted {
+    let mut pos = match at {
+        InsertAt::Start => 0,
+        InsertAt::End => current.len(),
+        InsertAt::Cursor => caret.map_or(current.len(), |caret| floor_boundary(current, caret)),
+    };
+    match shape {
+        InsertShape::Inline => {
+            let mut text = String::with_capacity(current.len() + piece.len());
+            text.push_str(&current[..pos]);
+            text.push_str(piece);
+            text.push_str(&current[pos..]);
+            Inserted {
+                text,
+                caret: pos + piece.len(),
+            }
+        }
+        InsertShape::Block => {
+            let piece = piece.trim_start_matches(['\n', '\r']).trim_end();
+            if piece.is_empty() {
+                return Inserted {
+                    text: current.to_owned(),
+                    caret: pos,
+                };
+            }
+            // 行の途中なら、その行の終わりへ。
+            if pos > 0 && !current[..pos].ends_with('\n') {
+                pos = current[pos..].find('\n').map_or(current.len(), |n| pos + n);
+            }
+            let (before, after) = current.split_at(pos);
+            let mut text = String::with_capacity(current.len() + piece.len() + 4);
+            text.push_str(before);
+            if !before.is_empty() && !before.ends_with("\n\n") {
+                text.push_str(if before.ends_with('\n') { "\n" } else { "\n\n" });
+            }
+            text.push_str(piece);
+            text.push_str("\n\n");
+            let caret = text.len();
+            // 後ろに文が続くなら、カーソルの行のあとにも空行をはさむ。空白だけなら捨てる。
+            if !after.trim().is_empty() {
+                text.push_str("\n\n");
+                text.push_str(after.trim_start_matches(['\n', '\r']));
+            }
+            Inserted { text, caret }
+        }
+    }
+}
+
+/// `index` 以下で一番近い、文字の切れ目。
+fn floor_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// 欄のカーソルの位置（`selectionStart`、UTF-16 の単位）を、文のバイトの位置にする。
+/// 文字の途中（サロゲートの間）を指していたら、その文字の前にする。末尾より先なら末尾。
+pub fn byte_index(text: &str, utf16: u32) -> usize {
+    let mut units = 0_u32;
+    for (index, ch) in text.char_indices() {
+        let next = units + ch.len_utf16() as u32;
+        if next > utf16 {
+            return index;
+        }
+        units = next;
+    }
+    text.len()
+}
+
+/// 文のバイトの位置を、欄のカーソルの位置（`setSelectionRange`、UTF-16 の単位）にする。
+pub fn utf16_index(text: &str, byte: usize) -> u32 {
+    let end = floor_boundary(text, byte);
+    text[..end].chars().map(|ch| ch.len_utf16() as u32).sum()
+}
+
 /// 入力欄を内容に合わせて伸ばしたときの高さ。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fit {
@@ -196,6 +311,134 @@ mod tests {
         assert_eq!(put_back("", "戻す文"), "戻す文");
         assert_eq!(put_back("  \n", "戻す文"), "戻す文");
         assert_eq!(put_back("書きかけ", "戻す文"), "戻す文\n\n書きかけ");
+    }
+
+    fn block(current: &str, caret: Option<usize>, at: InsertAt) -> Inserted {
+        insert(current, caret, at, InsertShape::Block, "> 引用\n")
+    }
+
+    #[test]
+    fn inserts_a_block_into_an_empty_field() {
+        let done = block("", None, InsertAt::Cursor);
+        assert_eq!(done.text, "> 引用\n\n");
+        assert_eq!(done.caret, done.text.len());
+    }
+
+    #[test]
+    fn inserts_a_block_after_what_is_written_with_a_blank_line() {
+        let done = block("書きかけ", None, InsertAt::End);
+        assert_eq!(done.text, "書きかけ\n\n> 引用\n\n");
+        assert_eq!(done.caret, done.text.len());
+        // 改行で終わっていれば、空行になるだけ足す。
+        assert_eq!(
+            block("書きかけ\n", None, InsertAt::End).text,
+            "書きかけ\n\n> 引用\n\n"
+        );
+        assert_eq!(
+            block("書きかけ\n\n", None, InsertAt::End).text,
+            "書きかけ\n\n> 引用\n\n"
+        );
+    }
+
+    #[test]
+    fn inserts_a_block_at_the_start_and_leaves_a_line_to_write_on() {
+        let done = block("書きかけ", None, InsertAt::Start);
+        assert_eq!(done.text, "> 引用\n\n\n\n書きかけ");
+        // カーソルは引用と書きかけの間の、空いた行。
+        assert_eq!(&done.text[..done.caret], "> 引用\n\n");
+        assert_eq!(&done.text[done.caret..], "\n\n書きかけ");
+    }
+
+    #[test]
+    fn moves_a_block_to_the_end_of_the_line_under_the_cursor() {
+        let current = "1行目\n2行目\n3行目";
+        // 「2行」と「目」の間にカーソル。
+        let caret = "1行目\n2行".len();
+        let done = block(current, Some(caret), InsertAt::Cursor);
+        assert_eq!(done.text, "1行目\n2行目\n\n> 引用\n\n\n\n3行目");
+        assert_eq!(&done.text[..done.caret], "1行目\n2行目\n\n> 引用\n\n");
+        // 行の頭なら、その行の前に入れる。
+        let caret = "1行目\n".len();
+        let done = block(current, Some(caret), InsertAt::Cursor);
+        assert_eq!(done.text, "1行目\n\n> 引用\n\n\n\n2行目\n3行目");
+    }
+
+    #[test]
+    fn drops_only_trailing_blank_space_after_a_block() {
+        // 引用の後ろが空白だけなら捨てる。
+        let done = block("\n  \n", Some(0), InsertAt::Cursor);
+        assert_eq!(done.text, "> 引用\n\n");
+        // 引用の前の空白は、書いた人のものなので残す。
+        let done = block("書きかけ\n\n  \n", None, InsertAt::End);
+        assert_eq!(done.text, "書きかけ\n\n  \n\n> 引用\n\n");
+    }
+
+    #[test]
+    fn stacks_blocks_added_at_the_end() {
+        // 右の欄で選んだ要素の引用は、届いた順に末尾へ段落として足す。
+        let first = insert("", None, InsertAt::End, InsertShape::Block, "> 1つ目");
+        let second = insert(
+            &first.text,
+            None,
+            InsertAt::End,
+            InsertShape::Block,
+            "> 2つ目",
+        );
+        assert_eq!(second.text, "> 1つ目\n\n> 2つ目\n\n");
+        assert_eq!(second.caret, second.text.len());
+        // 位置を指していても、末尾なら末尾へ。
+        let done = insert(
+            "書きかけ",
+            Some(0),
+            InsertAt::End,
+            InsertShape::Block,
+            "> 引用",
+        );
+        assert_eq!(done.text, "書きかけ\n\n> 引用\n\n");
+    }
+
+    #[test]
+    fn inserts_inline_at_the_cursor() {
+        let done = insert(
+            "前後",
+            Some("前".len()),
+            InsertAt::Cursor,
+            InsertShape::Inline,
+            "中",
+        );
+        assert_eq!(done.text, "前中後");
+        assert_eq!(done.caret, "前中".len());
+        // 文字の途中を指していたら、その文字の前に入れる。
+        let done = insert("前後", Some(1), InsertAt::Cursor, InsertShape::Inline, "中");
+        assert_eq!(done.text, "中前後");
+        // 先より先なら末尾。
+        let done = insert("前", Some(99), InsertAt::Cursor, InsertShape::Inline, "後");
+        assert_eq!(done.text, "前後");
+    }
+
+    #[test]
+    fn leaves_the_field_alone_for_an_empty_block() {
+        let done = insert("文", None, InsertAt::End, InsertShape::Block, "\n \n");
+        assert_eq!(done.text, "文");
+        assert_eq!(done.caret, "文".len());
+    }
+
+    #[test]
+    fn converts_cursor_positions_between_utf16_and_bytes() {
+        let text = "aあ😀b";
+        // a=1, あ=1, 😀=2 （UTF-16）。
+        assert_eq!(byte_index(text, 0), 0);
+        assert_eq!(byte_index(text, 1), 1);
+        assert_eq!(byte_index(text, 2), 4);
+        // サロゲートの間は、その文字の前。
+        assert_eq!(byte_index(text, 3), 4);
+        assert_eq!(byte_index(text, 4), 8);
+        assert_eq!(byte_index(text, 5), 9);
+        assert_eq!(byte_index(text, 99), 9);
+        for (utf16, byte) in [(0, 0), (1, 1), (2, 4), (4, 8), (5, 9)] {
+            assert_eq!(utf16_index(text, byte), utf16);
+        }
+        assert_eq!(utf16_index(text, 5), 2);
     }
 
     #[test]
