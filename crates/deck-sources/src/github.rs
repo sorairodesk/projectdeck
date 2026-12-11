@@ -438,21 +438,20 @@ pub(crate) fn check_rate_limits(
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
 ) -> Result<(), SourceError> {
-    match rate_limit_failures(runner, accounts, projects)
-        .into_iter()
-        .next()
-    {
+    match rate_limit_failures(runner, accounts, projects, true).pop() {
         Some((_, error)) => Err(error),
         None => Ok(()),
     }
 }
 
 /// 利用枠を調べられなかったか残りの少ないアカウントごとに、それを使う owner（小文字）と失敗。
-/// すべてのアカウントを調べる（1つのアカウントの失敗で、ほかのアカウントの取得を止めないため）。
+/// `first_only` でなければすべてのアカウントを調べる（1つのアカウントの失敗で、ほかのアカウントの
+/// 取得を止めないため）。
 fn rate_limit_failures(
     runner: &(impl CommandRunner + ?Sized),
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
+    first_only: bool,
 ) -> Vec<(Vec<String>, SourceError)> {
     let mut failures = Vec::new();
     for (dir, owners) in accounts.used(project_owners(projects)) {
@@ -470,6 +469,9 @@ fn rate_limit_failures(
             error.map_message(|message| format!("{account}: {message}"))
         };
         failures.push((owners, error));
+        if first_only {
+            break;
+        }
     }
     failures
 }
@@ -488,7 +490,8 @@ impl Problems {
         }
     }
 
-    /// 1つにまとめる。種類は最初の失敗のものにする。1つだけならそのまま返す。
+    /// 1つにまとめる。認証切れがあれば種類を認証切れにし（ログインし直せば直ると伝えるため）、
+    /// なければ最初の失敗の種類にする。1つだけならそのまま返す。
     fn combined(mut self) -> Option<SourceError> {
         if self.0.len() <= 1 {
             return self.0.pop();
@@ -503,8 +506,13 @@ impl Problems {
         if rest > 0 {
             messages.push(format!("ほか {rest} 件"));
         }
-        let first = self.0.swap_remove(0);
-        Some(first.map_message(|_| messages.join(" ／ ")))
+        let kind = self
+            .0
+            .iter()
+            .position(|error| matches!(error, SourceError::Unauthorized(_)))
+            .unwrap_or(0);
+        let kind = self.0.swap_remove(kind);
+        Some(kind.map_message(|_| messages.join(" ／ ")))
     }
 }
 
@@ -847,7 +855,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        let limited = rate_limit_failures(&self.runner, &self.accounts, &self.projects);
+        let limited = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
         let mut problems = Problems::default();
         for (_, error) in &limited {
             problems.push(error.clone());

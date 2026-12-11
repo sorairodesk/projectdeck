@@ -325,6 +325,29 @@ fn an_item_seen_for_the_first_time_does_not_override_a_newer_track() {
 }
 
 #[test]
+fn a_status_that_becomes_readable_is_imported_only_when_newer_than_the_track() {
+    let h = harness();
+    h.add_track(&[1]);
+    // 前は読めなかった Status（日本語の名前を知らなかったときなど）。
+    h.board
+        .state
+        .lock()
+        .unwrap()
+        .put(&github_board(), &item(1), None, T0 - 50);
+    h.service.fetch_boards().unwrap();
+    // 同じ Status が読めるようになっても、Track より古い変化なら取り込まない。
+    h.move_on_github(1, Column::Idea, T0 - 50);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    assert!(h.written().is_empty());
+    // その後 GitHub で変えれば取り込む。
+    h.set_time(T0 + 100);
+    h.move_on_github(1, Column::InProgress, T0 + 90);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::InProgress);
+}
+
+#[test]
 fn deck_wins_while_a_move_is_pending() {
     let h = harness();
     h.add_track(&[1]);

@@ -728,9 +728,9 @@ fn every_failure_fails_the_whole_fetch() {
         .respond(&board_line(), failing(1, "HTTP 502"))
         .respond(&ISSUES.replace("o/r", "x/y"), failing(4, "gh auth login"));
     let error = two_projects(runner).fetch_works().unwrap_err();
-    // 種類は最初の失敗のもの。文には両方を並べる。
+    // 認証切れがあれば種類は認証切れにする。文には両方を並べる。
     assert!(
-        matches!(&error, SourceError::Failed(message)
+        matches!(&error, SourceError::Unauthorized(message)
             if message.contains("HTTP 502") && message.contains("x/y: ") && message.contains(" ／ ")),
         "{error}"
     );
@@ -761,4 +761,30 @@ fn low_rate_limit_of_one_account_does_not_stop_the_other() {
     ));
     // 枠の足りないアカウントの企画は、GitHub Projects も読まない。
     assert!(!source.runner.calls.lock().unwrap().contains(&board_line()));
+}
+
+#[test]
+fn a_project_is_skipped_when_the_account_of_its_board_is_low() {
+    // リポジトリは x（サービスの環境の gh）、看板は o（/o-gh）の企画。
+    let project = ProjectConfig {
+        repos: vec![RepoRef {
+            owner: "x".into(),
+            name: "y".into(),
+        }],
+        ..config()
+    };
+    let runner = FakeRunner::default()
+        .respond_in(&rate_line(), None, Ok(ok_output(&rate(5000))))
+        .respond_in(
+            &rate_line(),
+            Some("/o-gh"),
+            Ok(ok_output(&rate(MIN_REMAINING - 1))),
+        );
+    let accounts = GhAccounts::new([("O".to_string(), std::path::PathBuf::from("/o-gh"))]);
+    let source = GitHubSource::with_runner(vec![project], runner).with_accounts(accounts);
+    assert!(matches!(
+        source.fetch_works(),
+        Err(SourceError::Failed(message)) if message.contains("o のアカウント（/o-gh）")
+    ));
+    assert_eq!(source.runner.calls.lock().unwrap().len(), 2);
 }
