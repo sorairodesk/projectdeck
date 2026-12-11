@@ -54,9 +54,9 @@ impl PaneScroll {
         }
     }
 
-    /// 欄のスクロールの位置と高さ。
+    /// 欄のスクロールの位置と高さ。欄が片付いたあと（画面を移った直後に届いた出来事など）は `None`。
     fn scroll(self) -> Option<(f64, f64, f64)> {
-        let node = self.node.get_untracked()?;
+        let node = self.node.try_get_untracked().flatten()?;
         Some((
             f64::from(node.scroll_top()),
             f64::from(node.client_height()),
@@ -109,10 +109,11 @@ pub(super) fn scroll_to_bottom() {
 }
 
 /// 一番下へ送る。`pane` があれば欄の中を、なければページを送る。
+/// 送るのは次の描画の前なので、それまでに画面を移って欄が片付いていたら何もしない。
 pub(super) fn scroll_to_bottom_in(pane: Option<PaneScroll>) {
     request_animation_frame(move || match pane {
         Some(pane) => {
-            if let Some(node) = pane.node.get_untracked() {
+            if let Some(node) = pane.node.try_get_untracked().flatten() {
                 node.set_scroll_top(node.scroll_height());
             }
         }
