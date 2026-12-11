@@ -54,6 +54,7 @@ deploy/deckctl status
 ```
 
 - `preflight` は保存先の形が進むかも出します（例: `本番 v22 → この版で開いたあと v23`）。進む場合は [data-compat.md](data-compat.md) の決まりで、前の版でも読めるかが分かります。
+- `deck-service` は起動の前に危ない設定（トークンなしの loopback の外の待ち受け、だれでも書ける設定ファイルや `data_dir` など）を調べ、断るものがあれば起動しません。deckctl が作る版の設定は `bind` と `cloud_mcp.bind` を `127.0.0.1` の枠のポートにするので、トークンの有無では断られません（`api_token_file` は本番の設定のものをそのまま使い、そのファイルとフォルダの権限は調べます）。注意（`data_dir` の権限など）は `preflight` の記録と journal に出ます。本番の設定は、切り替えの前に `releases/<版>/bin/deck-service --check DECK_HOME/config.json` でも確かめられます。入口（deck-entry）の `listen` はこの検査の外なので、tailnet で待ち受けるなら本番の設定に `api_token_file` を書きます。
 - `switch` は、新しい版が60秒以内に起動確認を通らなければ、新しい版を止めて前の版を立て直し、入口は向け直しません。
 - 起動確認は、`GET /v2/state` が JSON を返すこと、画面を配る版なら `GET /web/` が 200、クラウドの MCP の待ち受けがあれば `GET /mcp-cloud` が 405（POST だけを受ける）を返すことです。本番の設定に `api_token_file` があれば、そのトークンを送ります（`DECK_TOKEN_FILE` で別のファイルも渡せます）。
 

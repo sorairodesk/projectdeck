@@ -13,6 +13,8 @@
 //!   読んで dot に送れるようにする。設定は [`FileConfig`] の `duet_gateway`。
 //! - クラウド接続：クラウドのエージェントに、印を付けた Track の分だけ Deck の MCP を使わせる。
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
+//! - [`examine_config`]：起動の前に、危ない設定の組み合わせ（トークンなしの tailnet の待ち受け、だれでも
+//!   書ける設定やデータなど）を調べる。`deck-service --check <設定.json>` でも出せる。
 
 mod activity;
 mod agents;
@@ -23,6 +25,7 @@ mod cloud;
 mod config;
 mod coordinator;
 mod devices;
+mod doctor;
 mod duet;
 mod host_status;
 mod http;
@@ -46,6 +49,8 @@ pub use config::{
 };
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
+// 起動の前に、危ない設定の組み合わせを調べる。
+pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{
     DEFAULT_DUET_NAME, DEFAULT_DUET_PERMISSION_MODE, DUET_PERMISSION_MODES, DuetGateway,
     DuetGatewaySettings,
