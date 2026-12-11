@@ -47,6 +47,7 @@ mod tests {
             Ok(Fetched {
                 at: now,
                 items: self.0.clone(),
+                problem: None,
             })
         }
     }

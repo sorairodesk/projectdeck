@@ -97,7 +97,11 @@ impl<A: AgentSource> AgentSource for ClaudeSessions<A> {
             items.push(session);
         }
         items.extend(recent.into_values().map(|s| self.recorded(s, now)));
-        Ok(Fetched { at: live.at, items })
+        Ok(Fetched {
+            at: live.at,
+            items,
+            problem: None,
+        })
     }
 }
 

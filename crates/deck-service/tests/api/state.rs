@@ -753,3 +753,48 @@ async fn projects_from_config_appear_even_when_fetching_works_fails() {
     assert_eq!(recovered.works.len(), 2);
     assert_eq!(recovered.sources[0].state, FetchState::Ok);
 }
+
+#[tokio::test]
+async fn works_fetched_in_part_are_recorded_and_the_source_reports_the_rest() {
+    // 1つの看板やリポジトリだけ取れなかったときの形。取れた作業は記録し、取れなかった作業は前の値の
+    // まま残して、取得元は失敗として伝える。
+    let h = harness_with(MemoryStore::default());
+    h.service.poll_works().unwrap();
+    let before = h.state().await;
+    assert_eq!(before.works.len(), 2);
+    {
+        let mut works = h.works.lock().unwrap();
+        // #1 は取れて列が変わり、#2 は取れなかった。
+        works.works = vec![work_summary(1, Column::InProgress)];
+        works.works_problem = Some(SourceError::Failed("企画「Side」: HTTP 502".into()));
+    }
+    h.service.poll_works().unwrap();
+    let partial = h.state().await;
+    let column = |number: u32| {
+        partial
+            .works
+            .iter()
+            .find(|w| w.work.issue.0 == number)
+            .map(|w| w.column)
+    };
+    assert_eq!(column(1), Some(Column::InProgress));
+    assert_eq!(column(2), Some(Column::Todo));
+    assert_eq!(partial.sources[0].state, FetchState::Failed);
+    assert_eq!(
+        partial.sources[0].last_success_at,
+        before.sources[0].last_success_at
+    );
+    assert!(
+        partial.sources[0]
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("企画「Side」")),
+        "{:?}",
+        partial.sources[0].message
+    );
+
+    // 全部取れれば Ok に戻る。
+    h.works.lock().unwrap().works_problem = None;
+    h.service.poll_works().unwrap();
+    assert_eq!(h.state().await.sources[0].state, FetchState::Ok);
+}

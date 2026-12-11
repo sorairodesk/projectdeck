@@ -124,6 +124,7 @@ impl<R: CommandRunner> AgentSource for ClaudeAgentsSource<R> {
         Ok(Fetched {
             at: now,
             items: sessions.into_values().collect(),
+            problem: None,
         })
     }
 }

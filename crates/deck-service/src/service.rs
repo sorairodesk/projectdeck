@@ -890,7 +890,8 @@ impl Service {
         Ok(status)
     }
 
-    /// 企画は設定から作るので、作業の取得（`gh`）に失敗しても記録する。`gh` が応答しないときにも
+    /// 企画は設定から作るので、作業の取得（`gh`）に失敗しても記録する。1つの企画やリポジトリの
+    /// 取得の失敗はほかを止めず、取れた分を記録する（[`deck_sources::Fetched::problem`]）。`gh` が応答しないときにも
     /// 企画が state に出て、スレッドなどの企画に結びつく API が使えるようにするため（#37）。
     /// 作業の取得の失敗は取得元の状態（`sources`）で伝える。
     fn fetch_works_locked(&self, fetched_at: &mut Option<Timestamp>) -> Result<(), StoreError> {
@@ -939,7 +940,12 @@ impl Service {
             )?;
             self.publish(&inner, rev, count)?;
         }
-        self.set_source(&mut inner, 0, Ok(works.at))
+        // 一部だけ取れなかったときは、取れた分を記録したうえで、取得元を失敗として伝える。
+        // 取れなかった分は前回の値のまま残る（`tracks_from_works` も取れなかった作業を消さない）。
+        match &works.problem {
+            Some(problem) => self.set_source(&mut inner, 0, Err(problem)),
+            None => self.set_source(&mut inner, 0, Ok(works.at)),
+        }
     }
 
     /// 取得した企画のうち、変わったものを記録する。

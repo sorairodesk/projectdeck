@@ -100,9 +100,11 @@ impl Seen<'_> {
                 continue;
             }
             let at = found.updated_at.unix_secs();
-            let changed = match self.before.get(item) {
-                Some(before) => before.status != Some(column),
-                // 初めて見る項目は、Track より新しいときだけ変化とする。
+            let changed = match self.before.get(item).and_then(|before| before.status) {
+                Some(before) => before != column,
+                // 初めて見る項目と、前は Status を列として読めなかった項目（空、知らない名前）は、
+                // Track より新しいときだけ変化とする。読める名前が増えた（日本語の名前など）だけで、
+                // GitHub で変わっていない古い Status を取り込まないため。
                 None => column != track.column && at >= track.updated_at.unix_secs(),
             };
             if changed
