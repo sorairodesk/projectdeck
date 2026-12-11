@@ -400,6 +400,7 @@ fn track_card() -> TrackCard {
         activity: Some(SessionState::WaitingPermission),
         freshness: Freshness::Fresh,
         observed_at: Some(at("2026-12-01T09:19:00Z")),
+        moved_at: Some(at("2026-12-01T09:18:00Z")),
         open_attention: 1,
         pr: Some(PrRef {
             number: 134,

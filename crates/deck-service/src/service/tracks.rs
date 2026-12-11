@@ -475,17 +475,19 @@ pub(super) fn track_session_ids<'a>(
 
 /// 看板のカードを作る。`state` は出さないセッションを除いたもの。
 /// `queueable` は、企画のその PR をマージキューに入れられる（キューを設定してある）か。
+/// `moved` は、セッションが最後に動いた時刻（[`deck_store::DeckStore::session_moved_at`] を今の版で引いたもの）。
 pub(super) fn track_cards(
     state: &StoredState,
     now: Timestamp,
     queueable: &dyn Fn(&ProjectId, &GitHubItem) -> bool,
     cloud: &dyn Fn(&TrackId) -> bool,
+    moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
 ) -> Vec<TrackCard> {
     let holders = lane_lock::holders(state);
     state
         .tracks
         .iter()
-        .map(|track| track_card(track, state, &holders, now, queueable, cloud))
+        .map(|track| track_card(track, state, &holders, now, queueable, cloud, moved))
         .collect()
 }
 
@@ -496,6 +498,7 @@ fn track_card(
     now: Timestamp,
     queueable: &dyn Fn(&ProjectId, &GitHubItem) -> bool,
     cloud: &dyn Fn(&TrackId) -> bool,
+    moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
 ) -> TrackCard {
     let linked = |wanted: &GitHubItem| {
         track
@@ -513,11 +516,16 @@ fn track_card(
         .filter(|session| session_ids.contains(&session.id))
         .collect();
     let activity = TrackCard::pick_activity(sessions.iter().map(|session| session.state));
-    let observed_at = sessions
-        .iter()
-        .filter(|session| Some(session.state) == activity)
+    let picked = || {
+        sessions
+            .iter()
+            .filter(|session| Some(session.state) == activity)
+    };
+    let observed_at = picked()
         .filter_map(|session| session.observed.as_ref().map(|o| o.at))
         .max();
+    // 観測できていても、状態や発言が長く変わらなければ「動きがない」として出す。
+    let moved_at = picked().filter_map(|session| moved(&session.id)).max();
 
     let open_attention = state
         .open_attention
@@ -583,6 +591,7 @@ fn track_card(
         activity,
         freshness,
         observed_at,
+        moved_at,
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
@@ -797,6 +806,62 @@ mod tests {
         state.tracks = tracks_from_works(&state, &works, at());
         state.works = works;
         state
+    }
+
+    #[test]
+    fn card_takes_the_moved_time_of_the_sessions_it_shows() {
+        let mut state = fetched(vec![work(1, None)]);
+        let track = state.tracks[0].id.clone();
+        let session = |id: &str, state: SessionState, observed: i64| AgentSession {
+            id: SessionId(id.into()),
+            provider: Provider::ClaudeCode,
+            role: Some(SessionRole::Work),
+            ownership: Ownership::Owned(OwnedProcess { pid: 1 }),
+            state,
+            observed: Some(SessionObservation {
+                at: Timestamp::from_unix_secs(at().unix_secs() + observed).unwrap(),
+                source: ObservationSource::StreamJson,
+            }),
+            freshness: Freshness::Fresh,
+            host: HostId("h".into()),
+            cwd: None,
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+        };
+        state.sessions = vec![
+            session("working", SessionState::Working, 60),
+            session("idle", SessionState::Idle, 120),
+        ];
+        state.bindings = ["working", "idle"]
+            .map(|id| WorkBinding {
+                target: BindingTarget::Track(track.clone()),
+                session: SessionId(id.into()),
+            })
+            .to_vec();
+        let moved_of = |id: &SessionId| match id.0.as_str() {
+            "working" => Some(at()),
+            _ => Some(Timestamp::from_unix_secs(at().unix_secs() + 100).unwrap()),
+        };
+        let now = Timestamp::from_unix_secs(at().unix_secs() + 130).unwrap();
+        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of);
+        // 出す状態（作業中）のセッションの時刻だけを使う。
+        assert_eq!(cards[0].activity, Some(SessionState::Working));
+        assert_eq!(
+            cards[0].observed_at,
+            Some(Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap())
+        );
+        assert_eq!(cards[0].moved_at, Some(at()));
+
+        state.bindings.clear();
+        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of);
+        assert_eq!(cards[0].moved_at, None, "セッションがなければ省く");
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub mod mods;
 pub mod notice;
 pub mod orca;
 pub mod outbox;
+pub mod pulse;
 pub mod reconnect;
 pub mod reports;
 pub mod route;

@@ -5,7 +5,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use deck_api::{DeckEvent, Rev, StateSnapshot};
+use deck_api::{DeckEvent, Rev, StateSnapshot, Timestamp};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -30,6 +30,9 @@ pub struct Shared {
     /// `snapshot` が前回ブラウザに保存したもので、まだサービスから取れていない。
     pub cached: RwSignal<bool>,
     pub connection: RwSignal<Connection>,
+    /// サービスの時計がブラウザの時計より進んでいる秒数（[`crate::pulse::clock_skew`]）。
+    /// 最後に取った全体の応答で決める。相対時刻（`3分前`）や停滞の判定は、ブラウザの時刻にこれを足す。
+    pub clock_skew: RwSignal<i64>,
     /// つなぎ直しを待っている間の、次に試すまでの秒数。待っていなければ `None`。
     pub retry_in: RwSignal<Option<u32>>,
     /// 「今すぐつなぐ」を押した回数。変わったら待ちを切り上げてつなぎ直す。
@@ -52,6 +55,7 @@ impl Shared {
             cached: RwSignal::new(stored.is_some()),
             snapshot: RwSignal::new(stored),
             connection: RwSignal::new(Connection::Connecting),
+            clock_skew: RwSignal::new(0),
             retry_in: RwSignal::new(None),
             connect_now: RwSignal::new(0),
             mode: RwSignal::new(mode::initial(
@@ -183,6 +187,21 @@ fn keep_stored(shared: Shared) {
     });
 }
 
+/// 取った応答の時刻から、サービスの時計とのずれを決め直す。
+fn note_clock(shared: Shared, snapshot: &StateSnapshot) {
+    let browser = Timestamp::from_unix_secs((browser::now_ms() / 1000.0) as i64);
+    if let Some(browser) = browser
+        && let Some(skew) = crate::pulse::clock_skew(
+            snapshot.generated_at,
+            browser,
+            shared.clock_skew.get_untracked(),
+        )
+    {
+        // 非同期の処理の中なので、信号が片付いていても（ないはず）止まらないようにする。
+        let _ = shared.clock_skew.try_set(skew);
+    }
+}
+
 /// 印が立っていれば、全体を取り直す。計算した欄は出来事で届かないためである。
 /// 手元より古い版の応答は捨てて、次の回に取り直す。
 async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>) {
@@ -194,6 +213,7 @@ async fn refetch_cards(shared: Shared, outdated: Rc<Cell<bool>>) {
         }
         match client::fetch_state().await {
             Ok(fetched) => {
+                note_clock(shared, &fetched);
                 let current = shared
                     .snapshot
                     .with_untracked(|s| s.as_ref().map(|s| s.rev));
@@ -227,6 +247,7 @@ async fn run(
         if need_state {
             match client::fetch_state().await {
                 Ok(snapshot) => {
+                    note_clock(shared, &snapshot);
                     shared.snapshot.set(Some(snapshot));
                     shared.cached.set(false);
                     shared.chat.update(Chat::mark_stale);
