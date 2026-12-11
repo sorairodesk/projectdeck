@@ -339,6 +339,7 @@ async fn requests_without_the_token_learn_nothing_about_the_host() {
         "/v2/sessions/s1",
         "/v2/events?since=0",
         "/v2/cloud",
+        "/v2/mcp-usage",
         "/v2/orca/overview",
         "/v2/agent-defaults",
     ] {
