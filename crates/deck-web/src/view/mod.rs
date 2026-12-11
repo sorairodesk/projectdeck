@@ -40,6 +40,7 @@ mod pick;
 mod post;
 mod project_card;
 mod project_settings;
+mod quick_reply;
 mod quote_reply;
 mod reading;
 mod reports;

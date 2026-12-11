@@ -22,6 +22,7 @@ use crate::view::orca::OrcaPage;
 use crate::view::orca_chat::OrcaChatPage;
 use crate::view::pick::{Pick, PickHost};
 use crate::view::project_settings::ProjectSettingsPage;
+use crate::view::quick_reply::QuickRepliesPage;
 use crate::view::reading::{ReadingPage, WorkPage};
 use crate::view::reports::HistoryPage;
 use crate::view::saver::SaverBand;
@@ -117,6 +118,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
                         Page::Orca => view! { <OrcaPage shared=shared /> }.into_any(),
                         Page::OrcaChat(agent) => view! { <OrcaChatPage shared=shared agent=agent /> }.into_any(),
                         Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
+                        Page::QuickReplies => view! { <QuickRepliesPage /> }.into_any(),
                         Page::Search => {
                             view! { <SearchPage shared=shared query=search_query /> }.into_any()
                         }

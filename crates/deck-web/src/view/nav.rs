@@ -356,6 +356,10 @@ pub fn MoreMenu(
             {menu_link(Tab::Orca, "orca", route::ORCA_HREF, "Orca")}
             {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
         </section>
+        <section>
+            <h2>"この端末の設定"</h2>
+            {menu_link(Tab::QuickReplies, "quick-replies", route::QUICK_REPLIES_HREF, "定型文")}
+        </section>
         <DeviceMenu />
         <CloudMenu snapshot=shared.snapshot />
         <section>

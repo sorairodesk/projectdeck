@@ -54,6 +54,14 @@ impl Staged {
         self.items.with(|items| !items.is_empty())
     }
 
+    /// 添える写真が1枚でもあるか、上げている途中か（追う。欄が片付いていたら `false`）。
+    pub fn has_any(&self) -> bool {
+        self.items
+            .try_with(|items| !items.is_empty())
+            .unwrap_or(false)
+            || self.uploading.try_get().is_some_and(|count| count > 0)
+    }
+
     /// 上げ済みの ID。欄は空にしない（送れなかったときの送り直し用）。
     pub fn ids(&self) -> Vec<AttachmentId> {
         self.items.with_untracked(|items| {
