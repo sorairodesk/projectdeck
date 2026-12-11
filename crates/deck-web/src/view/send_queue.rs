@@ -49,8 +49,12 @@ pub fn QueuedMessages(
     // 古い応答で新しい一覧を上書きしないようにする。
     let fetches = StoredValue::new(Fetches::default());
     let refetch = move || {
-        let Some(owner) = owner.get_untracked() else {
-            items.set(Vec::new());
+        // 取り消しや書き直しの応答が、画面を移ったあとに返ることがある。そのときは何もしない。
+        let Some(owner) = owner.try_get_untracked() else {
+            return;
+        };
+        let Some(owner) = owner else {
+            items.try_set(Vec::new());
             return;
         };
         let Some(ticket) = fetches.try_update_value(Fetches::ask) else {
@@ -139,7 +143,10 @@ pub fn QueuedMessages(
             if let Err(failure) = client::cancel_queued_message(&id).await {
                 error.try_set(Some(format!("取り消せませんでした：{failure}")));
             }
-            if editing.with_untracked(|e| e.as_ref().is_some_and(|(e, _)| *e == id)) {
+            // 応答を待つ間に画面を移っていたら、片付いた信号は読まない。
+            if editing.try_with_untracked(|e| e.as_ref().is_some_and(|(e, _)| *e == id))
+                == Some(true)
+            {
                 editing.try_set(None);
             }
             busy.try_set(false);

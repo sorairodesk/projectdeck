@@ -113,7 +113,10 @@ fn PermissionAnswer(
         sending.error.set(None);
         spawn_local(async move {
             match client::fetch_block(&session, &block).await {
-                Ok(body) if request.with_value(|r| r.is_full_input(&body.text)) => {
+                // 応答を待つ間に画面を移っていたら、片付いた値は読まない（下の枝へ進み、`try_set` は何もしない）。
+                Ok(body)
+                    if request.try_with_value(|r| r.is_full_input(&body.text)) == Some(true) =>
+                {
                     drop(full.try_set(Some(body.text)));
                 }
                 Ok(_) => drop(
