@@ -229,7 +229,7 @@ fn ThreadComposer(
                 label="スレッドへの本文"
                 rows=4
                 placeholder="このスレッドで相談する（Ctrl+Enter で送信）"
-                blocked=busy
+                sending=busy
             />
             {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </div>

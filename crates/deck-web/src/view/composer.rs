@@ -1,7 +1,8 @@
 //! 会話の入力欄。セッション・dot・スレッドの3つの会話が、同じこの部品を使う。
 //!
-//! 入力欄の右下に丸い送るボタンを置き、その下に写真を添えるボタンと、会話ごとの道具（プレビュー、
-//! 中断など）を並べる。送るキーは Ctrl+Enter（Mac は Cmd+Enter）で、Enter だけでは改行になる。
+//! 入力欄の右下に丸い送るボタンを置き、その下に「挿入」メニュー、写真を添えるボタンと、会話ごとの
+//! 道具（プレビュー、中断など）を並べる。送るキーは Ctrl+Enter（Mac は Cmd+Enter）で、Enter だけでは
+//! 改行になる。
 //! 欄は書いた量に合わせて伸ばし、上限（CSS の `max-height`）を超えたら欄の中をスクロールさせる。
 //! 伸ばすのは、使えるブラウザでは CSS（`field-sizing: content`）に任せ、ほかでは部品が測って決める。
 //!
@@ -11,10 +12,12 @@
 //! 外から欄へ文を入れるとき（発言の「引用して返す」、右の欄で選んだ要素の引用など）は
 //! [`Draft::insert`]（焦点を移す）か [`Draft::insert_quietly`]（移さない）を使う。カーソルの所か
 //! 先頭・末尾へ入れ、入れる位置と形は [`composer::insert`] が決める。会話の画面は [`ComposerSlot`] を
-//! 渡しておけば、発言の側から、その会話で開いている欄へ入れられる。
+//! 渡しておけば、発言の側から、その会話で開いている欄へ入れられる。欄の下の「挿入」メニュー
+//! （[`InsertMenu`]、コードの囲み・引用）は、選んだ文に記号を付ける [`Draft::mark`] を使う。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 
 use leptos::html::Textarea;
 use leptos::prelude::*;
@@ -25,12 +28,14 @@ use web_sys::{HtmlTextAreaElement, ResizeObserver};
 
 use crate::browser;
 use crate::composer::{
-    self, InsertAt, InsertShape, Keystroke, Measured, SEND_SHORTCUTS, can_send, fit_height,
-    is_send_key, parse_px, put_back, sized_by_css,
+    self, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
+    fit_height, is_send_key, parse_px, put_back, sized_by_css,
 };
 use crate::draft_store::{self, AfterSend};
+use crate::insert_menu::{self, Markup};
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
 use crate::view::icons::send_icon;
+use crate::view::insert_menu::InsertMenu;
 use crate::view::markdown::markdown_view;
 use crate::view::session::PaneScroll;
 
@@ -138,20 +143,52 @@ impl Draft {
         self.put(piece, at, shape, false)
     }
 
+    /// 欄で選んだ文に記号を付ける（「挿入」メニューのコードの囲み・引用。[`insert_menu::mark`]）。
+    /// `at_cursor` は押す直前に欄へ焦点があったか（[`Draft::focused`]）で、無ければ選んだ範囲は
+    /// 古いので使わず、末尾に入れる。焦点の移し方とカーソルの置き方は [`Draft::insert`] と同じで、
+    /// 同じく欄の文を丸ごと入れ替えるので、ブラウザの「元に戻す」の履歴には残らない。
+    pub fn mark(self, markup: Markup, at_cursor: bool) -> bool {
+        self.edit(at_cursor, true, |current, selection| {
+            insert_menu::mark(current, selection, markup)
+        })
+    }
+
     fn put(self, piece: &str, at: InsertAt, shape: InsertShape, focus: bool) -> bool {
+        self.edit(at == InsertAt::Cursor, focus, |current, selection| {
+            composer::insert(current, selection.map(|r| r.start), at, shape, piece)
+        })
+    }
+
+    /// 欄の文を `change` で書き換える。`change` は今の文と、欄で選んでいる範囲（バイト。何も選んで
+    /// いなければカーソルの位置の空の範囲）を受け取る。範囲は `use_selection` のときだけ読み、
+    /// 分からなければ `None`。`focus` なら欄へ焦点を移して、書き換えたあとのカーソルを置く。
+    fn edit(
+        self,
+        use_selection: bool,
+        focus: bool,
+        change: impl FnOnce(&str, Option<Range<usize>>) -> Inserted,
+    ) -> bool {
         let Some(current) = self.text.try_get_untracked() else {
             return false;
         };
+        // 欄の `value` は改行を \n にして返すので、手元の文もそろえて比べる（戻した下書きが \r\n でも
+        // 選んだ範囲を使える）。
+        let current = composer::lf_newlines(&current, 0).text;
         let area = self.area();
-        // カーソルの位置は、欄の文が手元の文と同じときだけ使う（改行の書き方の違いなどで食い違って
-        // いたら、位置がずれるので末尾にする）。
-        let caret = area
+        // 選んでいる範囲は、欄の文が手元の文と同じときだけ使う（食い違っていたら、位置がずれるので
+        // 使わない）。
+        let selection = area
             .as_ref()
-            .filter(|_| at == InsertAt::Cursor)
+            .filter(|_| use_selection)
             .filter(|area| area.value() == current)
-            .and_then(|area| area.selection_start().ok().flatten())
-            .map(|caret| composer::byte_index(&current, caret));
-        let done = composer::insert(&current, caret, at, shape, piece);
+            .and_then(|area| {
+                let start = area.selection_start().ok().flatten()?;
+                let end = area.selection_end().ok().flatten().unwrap_or(start);
+                Some(composer::byte_range(&current, start, end))
+            });
+        // 入れた文（引用など）の改行もそろえ、書き換えたあとも欄の文と手元の文が同じになるようにする。
+        let done = change(&current, selection);
+        let done = composer::lf_newlines(&done.text, done.caret);
         let caret = composer::utf16_index(&done.text, done.caret);
         if focus {
             if let Some(preview) = self.preview.try_get_value().flatten() {
@@ -189,6 +226,14 @@ impl Draft {
             .try_get_untracked()
             .flatten()
             .filter(|area| area.is_connected())
+    }
+
+    /// 書く欄へ焦点を戻す（押したボタンへ焦点が移ってしまうブラウザで、押す前に欄にあったとき）。
+    /// 欄が片付いていたら何もしない。
+    pub fn refocus(self) {
+        if let Some(area) = self.area() {
+            let _ = area.focus();
+        }
     }
 
     /// 書く欄に焦点があるか。
@@ -323,7 +368,7 @@ struct Attached {
     draft: Draft,
     /// 書くことも送ることもできない（[`Composer`] の `disabled`）。
     disabled: Signal<bool>,
-    /// 書けるが、まだ送れない（送っている途中など。[`Composer`] の `blocked`）。
+    /// 書けるが、まだ送れない（送っている途中など。[`Composer`] の `blocked` と `sending`）。
     blocked: Signal<bool>,
 }
 
@@ -404,9 +449,13 @@ pub fn Composer(
     /// 書くことも送ることもできない（終わったセッションなど）。
     #[prop(into, default = Signal::stored(false))]
     disabled: Signal<bool>,
-    /// 書けるが、まだ送れない（送っている途中、送り先が分からないなど）。
+    /// 書けるが、まだ送れない（送り先が分からないなど）。送っている途中は `sending` で渡す。
     #[prop(into, default = Signal::stored(false))]
     blocked: Signal<bool>,
+    /// 送っている途中（送れたら、送った文を欄から外す）。`blocked` と同じく送れなくし、加えて
+    /// 「挿入」メニューも止める（送り終えるまでに欄の文を組み替えると、送った文を外せなくなる）。
+    #[prop(into, default = Signal::stored(false))]
+    sending: Signal<bool>,
     /// 送るボタンの読み上げ名と見出し。
     #[prop(into, default = Signal::stored("送る"))]
     send_label: Signal<&'static str>,
@@ -418,6 +467,8 @@ pub fn Composer(
     let staged = draft.staged;
     let input = draft.input;
     draft.preview.set_value(preview);
+    // 送れないのは、止められているときと送っている途中。
+    let blocked = Signal::derive(move || blocked.get() || sending.get());
     // 会話の画面が口を渡していれば、発言の側から（引用など）この欄へ入れられるようにする。
     if let Some(slot) = use_context::<ComposerSlot>() {
         slot.attach(draft, disabled, blocked);
@@ -595,6 +646,11 @@ pub fn Composer(
                 </button>
             </div>
             <div class="composer-tools">
+                <InsertMenu
+                    draft=draft
+                    disabled=disabled
+                    off=Signal::derive(move || disabled.get() || sending.get() || previewing())
+                />
                 <AttachBar staged=staged disabled=disabled />
                 {children.map(|children| children())}
             </div>
