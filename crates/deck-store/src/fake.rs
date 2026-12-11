@@ -157,6 +157,7 @@ impl MemoryStore {
                     latest_post_id: p.id.clone(),
                     latest_media: p.media.clone(),
                     anchor: new_thread.full_anchor(),
+                    session: None,
                 };
                 self.thread_posts.push(p.clone());
                 state.threads.insert(0, item);
@@ -206,6 +207,9 @@ impl MemoryStore {
                 }
                 self.thread_sessions
                     .insert(started.thread.clone(), started.session.clone());
+                if let Some(item) = state.threads.iter_mut().find(|t| t.id == started.thread) {
+                    item.session = Some(started.session.clone());
+                }
             }
             // 本物と同じく、Track は最初に作った順のままにする。しまった Track も残し、`state()` で外す。
             DeckEvent::TrackUpdated(track) => {
@@ -590,6 +594,40 @@ impl DeckStore for MemoryStore {
             messages,
             has_more,
         })
+    }
+
+    fn said_gists(
+        &self,
+        session: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<crate::SaidGistPage, StoreError> {
+        let page = self.messages(session, query)?;
+        Ok(crate::SaidGistPage {
+            gists: page
+                .messages
+                .iter()
+                .map(|m| crate::SaidGist {
+                    seq: m.seq,
+                    at: m.at,
+                    kind: m.said_kind(),
+                })
+                .collect(),
+            has_more: page.has_more,
+        })
+    }
+
+    fn latest_message_seqs(
+        &self,
+        sessions: &[SessionId],
+    ) -> Result<HashMap<SessionId, u32>, StoreError> {
+        let mut out = HashMap::new();
+        for m in &self.messages {
+            if sessions.contains(&m.session) {
+                let seq = out.entry(m.session.clone()).or_insert(m.seq);
+                *seq = (*seq).max(m.seq);
+            }
+        }
+        Ok(out)
     }
 
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {

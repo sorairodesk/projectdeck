@@ -42,6 +42,7 @@ pub mod search;
 pub mod snooze;
 pub mod threads;
 pub mod timeline;
+pub mod unread;
 pub mod vault;
 
 #[cfg(target_arch = "wasm32")]

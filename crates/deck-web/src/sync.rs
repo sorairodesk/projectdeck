@@ -363,7 +363,8 @@ fn on_notice(
                     .timeline
                     .update(|live| live.entries.push(entry.clone()));
             }
-            let changes_cards = deck::changes_cards(&event.event);
+            let changes_cards =
+                deck::changes_cards(&event.event) || deck::changes_said(&event.event);
             let mut applied = Applied::Stale;
             shared.snapshot.update(|current| {
                 if let Some(snapshot) = current {

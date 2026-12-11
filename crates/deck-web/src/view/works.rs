@@ -22,6 +22,7 @@ use crate::view::parts::{
 use crate::view::snooze as snoozing;
 use crate::view::time::{now, utc_offset_secs};
 use crate::view::track_order::{OrderPanel, order_rows};
+use crate::view::unread::{self, NewDot};
 
 #[component]
 pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
@@ -57,6 +58,11 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
         }
     });
     let loaded = Memo::new(move |_| snapshot.with(Option::is_some));
+    // bot の新着。狭い画面で bot の欄を閉じているときに、開くボタンへ印を出す。
+    let bot_new = Memo::new({
+        let project = project.clone();
+        move |_| snapshot.with(|s| s.as_ref().is_some_and(|s| unread::bot_has_new(s, &project)))
+    });
     let dot_project = project.clone();
     let pane_project = project.clone();
     let id = project.0;
@@ -127,11 +133,18 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                         type="button"
                         class="icon-button works-bot"
                         title="bot の欄を開く"
-                        aria-label="bot の欄を開く"
+                        aria-label=move || {
+                            if bot_new.get() {
+                                "bot の欄を開く（新着あり）"
+                            } else {
+                                "bot の欄を開く"
+                            }
+                        }
                         data-ui="works-bot"
                         on:click=move |_| bot_open.set(true)
                     >
                         {bot_icon()}
+                        {move || bot_new.get().then(|| view! { <NewDot /> })}
                     </button>
                 </div>
             }

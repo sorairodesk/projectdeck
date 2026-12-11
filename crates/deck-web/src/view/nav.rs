@@ -3,6 +3,7 @@
 //! 今までの歯車のメニューの中身は左の欄の「その他」に移す。スマホ幅では左の欄を畳み、
 //! 下のタブ（Deck・判断待ち・Idea・その他）にする。
 
+use deck_api::ProjectId;
 use leptos::prelude::*;
 
 use crate::base::Connection;
@@ -19,6 +20,7 @@ use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::saver::SaverSwitch;
 use crate::view::snooze as snoozing;
 use crate::view::time::{now, utc_offset_secs};
+use crate::view::unread::{self, NewDot, NewMark};
 
 /// 開いている判断待ちの数（スヌーズ中を除く）。
 fn waiting_count(shared: Shared) -> Memo<usize> {
@@ -26,6 +28,15 @@ fn waiting_count(shared: Shared) -> Memo<usize> {
         shared
             .snapshot
             .with(|s| s.as_ref().map_or(0, snoozing::count))
+    })
+}
+
+/// Agent の一覧に出るセッション（bot を除く）に、まだ読んでいない返答や知らせがあるか（未読の印）。
+fn agents_new(shared: Shared) -> Memo<bool> {
+    Memo::new(move |_| {
+        shared
+            .snapshot
+            .with(|s| s.as_ref().is_some_and(unread::agents_have_new))
     })
 }
 
@@ -104,6 +115,7 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let current = Memo::new(move |_| page.with(|p| p.project().map(|id| id.0.clone())));
     let tab = Signal::derive(move || page.with(Page::tab));
     let waiting = waiting_count(shared);
+    let agents_fresh = agents_new(shared);
     let more = RwSignal::new(false);
     let bar = Fold::new("bar");
     let projects_fold = Fold::new("projects");
@@ -122,7 +134,13 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 class:on=on
                 href=href
                 title=name
-                aria-label=name
+                aria-label=move || {
+                    if target == Tab::Agents && agents_fresh.get() {
+                        format!("{name}（新着あり）")
+                    } else {
+                        name.to_owned()
+                    }
+                }
                 aria-current=move || on().then_some("page")
                 data-ui="nav-link"
                 data-ui-key=key
@@ -162,7 +180,13 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 <For
                     each=move || active.get()
                     key=|card| card.clone()
-                    children=move |card| view! { <NavProject card=card current=current show_icon=show_icons /> }
+                    children=move |card| {
+                        let id = ProjectId(card.id.clone());
+                        let bot_new = Signal::derive(move || {
+                            snapshot.with(|s| s.as_ref().is_some_and(|s| unread::bot_has_new(s, &id)))
+                        });
+                        view! { <NavProject card=card current=current show_icon=show_icons bot_new=bot_new /> }
+                    }
                 />
             </ul>
             {move || match board.with(Option::is_some) {
@@ -181,7 +205,8 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 Some(count_badge(waiting, "nav-count").into_any()))}
             {link(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None)}
             {link(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None)}
-            {link(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent", None)}
+            {link(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",
+                Some((move || agents_fresh.get().then(|| view! { <NewDot /> })).into_any()))}
             <button
                 type="button"
                 class="nav-link nav-more-toggle"
@@ -209,6 +234,8 @@ fn NavProject(
     card: ProjectCard,
     current: Memo<Option<String>>,
     show_icon: Memo<bool>,
+    /// 企画の bot に、まだ読んでいない返答や知らせがあるか。
+    bot_new: Signal<bool>,
 ) -> impl IntoView {
     let ProjectCard {
         id,
@@ -234,11 +261,18 @@ fn NavProject(
                 data-ui="nav-project"
                 data-ui-key=key
                 title=hover
-                aria-label=label
+                aria-label=move || {
+                    if bot_new.get() {
+                        format!("{label}（新着あり）")
+                    } else {
+                        label.clone()
+                    }
+                }
             >
                 <span class="nav-project-head">
                     <ProjectIcon name=name.clone() url=icon_url size=IconSize::Small show_image=show_icon />
                     <span class="nav-project-name">{name}</span>
+                    {move || bot_new.get().then(|| view! { <NewDot /> })}
                     {(attention > 0).then(|| view! {
                         <span class="nav-count nav-count-warn" title="判断待ち">{attention}</span>
                     })}
@@ -281,9 +315,14 @@ pub fn MoreMenu(
                 .map(|s| cards::github_fetched(s, now(), utc_offset_secs()))
         })
     });
+    let agents_fresh = agents_new(shared);
     let menu_link =
         move |target: Tab, key: &'static str, href: &'static str, name: &'static str| {
             let on = move || tab.get() == target;
+            // Agent には、まだ読んでいない返答や知らせがあれば印を添える。
+            let mark = move || {
+                (target == Tab::Agents && agents_fresh.get()).then(|| view! { " " <NewMark /> })
+            };
             view! {
                 <a
                     href=href
@@ -294,6 +333,7 @@ pub fn MoreMenu(
                     data-ui-key=key
                 >
                     {name}
+                    {mark}
                 </a>
             }
         };
@@ -342,6 +382,13 @@ pub fn MoreMenu(
 pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let tab = Signal::derive(move || page.with(Page::tab));
     let waiting = waiting_count(shared);
+    // 未読の印。Deck は企画の bot、その他は Agent の一覧（その他の中にある）。
+    let bots_fresh = Memo::new(move |_| {
+        shared
+            .snapshot
+            .with(|s| s.as_ref().is_some_and(unread::any_bot_has_new))
+    });
+    let agents_fresh = agents_new(shared);
     let sheet = RwSignal::new(false);
     Effect::new(move |_| {
         page.track();
@@ -379,7 +426,8 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
             </div>
         </Show>
         <nav class="tab-bar" aria-label="タブ" data-ui="tab-bar">
-            {item(Tab::Deck, "deck", route::HOME_HREF, grid_icon().into_any(), "Deck", None)}
+            {item(Tab::Deck, "deck", route::HOME_HREF, grid_icon().into_any(), "Deck",
+                Some((move || bots_fresh.get().then(|| view! { <NewDot /> })).into_any()))}
             {item(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち",
                 Some(count_badge(waiting, "tab-count").into_any()))}
             {item(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None)}
@@ -392,7 +440,10 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 data-ui-key="more"
                 on:click=move |_| sheet.update(|open| *open = !*open)
             >
-                <span class="tab-icon">{more_icon()}</span>
+                <span class="tab-icon">
+                    {more_icon()}
+                    {move || agents_fresh.get().then(|| view! { <NewDot /> })}
+                </span>
                 <span class="tab-label">"その他"</span>
             </button>
         </nav>

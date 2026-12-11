@@ -96,6 +96,11 @@ pub fn cases() -> Vec<Case> {
                 idea_issue_settings: vec![idea_issue_setting()],
                 merge_queue: vec![merge_queue_entry(), merge_queue_merged()],
                 pr_reviews: vec![pr_review_held(), pr_review_enqueued()],
+                said: vec![SessionSaid {
+                    session: session_owned().id,
+                    seq: 41,
+                    at: at("2026-12-01T09:27:00Z"),
+                }],
             },
         ),
         case(

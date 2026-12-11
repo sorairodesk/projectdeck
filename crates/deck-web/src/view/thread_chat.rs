@@ -11,6 +11,7 @@ use crate::client;
 use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
 use crate::sync::Shared;
+use crate::unread::{self, Before};
 use crate::view::composer::{Composer, ComposerSlot, Draft};
 use crate::view::day_break::DayBreak;
 use crate::view::load::load;
@@ -18,6 +19,7 @@ use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_date, local_time};
+use crate::view::unread::{break_before, earlier_if};
 
 /// 読む発言の数。
 const MESSAGES: u32 = 100;
@@ -27,6 +29,8 @@ pub fn ThreadChat(
     shared: Shared,
     thread: ThreadId,
     data: RwSignal<Option<ThreadPage>>,
+    /// 開く前の既読の位置。会話の中に「ここから新着」の区切りを置かないときは `None`。
+    before: Memo<Option<Before>>,
 ) -> impl IntoView {
     let session = Memo::new(move |_| data.with(|p| p.as_ref().and_then(|p| p.session.clone())));
     // セッションの状態や累計が変わったら、発言を取り直す。返答の終わりもこれで分かる。
@@ -47,14 +51,35 @@ pub fn ThreadChat(
         let level = level.get();
         async move {
             let Some(id) = id else {
-                return Ok::<_, ClientError>(Vec::new());
+                return Ok::<_, ClientError>((Vec::new(), false));
             };
-            Ok(client::fetch_chat(&id, MESSAGES, level).await?.lines)
+            let page = client::fetch_chat(&id, MESSAGES, level).await?;
+            Ok((page.lines, page.has_more))
         }
     });
-    let lines = move || loaded.data.get().unwrap_or_default();
+    let lines = move || {
+        loaded
+            .data
+            .get()
+            .map(|(lines, _)| lines)
+            .unwrap_or_default()
+    };
     let working =
         move || observed.with(|s| s.as_ref().map(|s| s.state)) == Some(SessionState::Working);
+    // 区切りを置く発言。人に向けた発言（bot の返答と節目の知らせ）のうち、開く前に読んでいなかった最初のもの。
+    // 読み込んだ最初のものから新着で、それより前の発言を読み込んでいなければ、先頭に断りを出す。
+    let new_at = Memo::new(move |_| {
+        let before = before.get()?;
+        let busy = observed.with(|s| s.as_ref().is_some_and(|s| s.state.in_turn()));
+        loaded.data.with(|page| {
+            let (lines, has_more) = page.as_ref()?;
+            let list: Vec<_> = lines
+                .iter()
+                .map(|line| (line.seq, line.said_kind(), line.at))
+                .collect();
+            unread::new_at(&before, &unread::said_in(&list, busy), *has_more)
+        })
+    });
 
     // 発言から別のスレッドを始めるときの、企画とチャンネル。
     let origin = move |session: &SessionId, seq: u32| -> Option<(ProjectId, ThreadAnchor)> {
@@ -76,6 +101,7 @@ pub fn ThreadChat(
         <section class="posts" aria-label="スレッドの会話">
             {move || loaded.error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
             <ol class="posts">
+                {earlier_if(move || new_at.get())}
                 <For
                     each=move || keyed(with_day_breaks(lines(), |line| Some(local_date(line.at))), |line| line.seq)
                     key=|(key, _)| key.clone()
@@ -85,7 +111,12 @@ pub fn ThreadChat(
                             let start = session
                                 .get_untracked()
                                 .and_then(|id| origin(&id, line.seq));
-                            view! { <LineView line=line start=start /> }.into_any()
+                            let seq = line.seq;
+                            view! {
+                                {break_before(move || new_at.get(), seq)}
+                                <LineView line=line start=start />
+                            }
+                            .into_any()
                         }
                     }
                 />

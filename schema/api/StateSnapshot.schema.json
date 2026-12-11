@@ -1976,6 +1976,30 @@
         }
       ]
     },
+    "SessionSaid": {
+      "description": "セッションごとの、人に向けた最新の発言（[`crate::StateSnapshot::said`]）。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "その発言の時刻。"
+        },
+        "seq": {
+          "description": "その発言の [`ConversationMessage::seq`]。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session",
+        "seq",
+        "at"
+      ],
+      "type": "object"
+    },
     "SessionState": {
       "description": "セッションの状態。`idle` は完了ではない。",
       "oneOf": [
@@ -2635,6 +2659,13 @@
     },
     "rev": {
       "$ref": "#/$defs/Rev"
+    },
+    "said": {
+      "description": "セッションごとの、人に向けた最新の発言（bot の返答と節目の知らせ、[`crate::said_seqs`] の決まり）。\n画面はこれと端末に覚えた既読の位置を比べて、未読の印を出す。Deck が持つセッションのうち、\n数える発言が1つでもあるものだけを入れる（観測しているだけのセッションは入れない）。\n出来事では届かないので、[`crate::DeckEvent::SessionUpdated`] などで全体を取り直したときに変わる。",
+      "items": {
+        "$ref": "#/$defs/SessionSaid"
+      },
+      "type": "array"
     },
     "sessions": {
       "items": {

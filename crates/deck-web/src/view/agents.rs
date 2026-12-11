@@ -1,5 +1,6 @@
 //! Agent の一覧。区分、並び、状態はサービスが返したものをそのまま出す。
 
+use deck_api::{SessionId, StateSnapshot};
 use leptos::prelude::*;
 
 use crate::agent_list::{self, RowView};
@@ -9,6 +10,7 @@ use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::parts::ColumnHeading;
 use crate::view::time::{now, utc_offset_secs};
+use crate::view::unread::{self as reads, NewMark};
 
 #[component]
 pub fn AgentsPage(shared: Shared) -> impl IntoView {
@@ -49,9 +51,26 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
                 .map(|list| agent_list::sections(list, offline.get(), now(), utc_offset_secs()))
         })
     });
+    // どれかに新着があれば、まとめて既読にする操作を出す。
+    let any_new =
+        Memo::new(move |_| snapshot.with(|s| s.as_ref().is_some_and(reads::agents_any_new)));
+    let read_all = move |_| {
+        snapshot.try_with_untracked(|s| {
+            if let Some(s) = s {
+                reads::read_all_agents(s);
+            }
+        });
+    };
     view! {
         <div class="pick">
             {move || loaded.error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
+            <Show when=move || any_new.get()>
+                <div class="actions">
+                    <button type="button" data-ui="agents-read-all" on:click=read_all>
+                        "すべて既読にする"
+                    </button>
+                </div>
+            </Show>
             {move || match sections.get() {
                 None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
                 Some(sections) if sections.is_empty() => {
@@ -65,7 +84,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
                             <section class="pick-group">
                                 <ColumnHeading name=section.name class=section.class count=Signal::stored(count) />
                                 <ul class="pick-lines">
-                                    {section.rows.into_iter().map(agent_row).collect_view()}
+                                    {section.rows.into_iter().map(|row| agent_row(snapshot, row)).collect_view()}
                                 </ul>
                             </section>
                         }
@@ -78,7 +97,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     }
 }
 
-fn agent_row(row: RowView) -> impl IntoView {
+fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl IntoView {
     let RowView {
         key,
         href,
@@ -88,11 +107,20 @@ fn agent_row(row: RowView) -> impl IntoView {
         preview,
         meta,
     } = row;
+    // まだ読んでいない bot の返答か節目の知らせがあれば、印を添える。
+    let session = SessionId(key.clone());
+    let fresh = move || {
+        snapshot.with(|s| {
+            s.as_ref()
+                .is_some_and(|s| reads::session_is_new(s, &session))
+        })
+    };
     view! {
         <li>
             <a class=format!("plate {class}") href=href data-ui="agent-row" data-ui-key=key>
                 <span class="work-row">
                     <span class="pick-title">{title}</span>
+                    {move || fresh().then(|| view! { <NewMark /> })}
                     <span class="badge">{badge}</span>
                 </span>
                 {preview.map(|text| view! { <span class="pick-title">{text}</span> })}

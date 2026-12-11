@@ -414,6 +414,93 @@ fn block(row: &Row<'_>) -> Result<ContentBlock, StoreError> {
     })
 }
 
+/// 未読の数え方に読む本文の先頭の長さ（文字）。知らせの印（「［Deck からの…の知らせ］」）が収まればよい。
+const GIST_TEXT_CHARS: i64 = 64;
+
+/// 本文の区切りの先頭から落とす空白。先頭の形と、空白でない文字があるかだけを見るので、区切りごとに
+/// 先頭の空白を落としてから先頭を切り出す（空白だけの長い区切りで本文を見落とさないように）。
+const GIST_BLANKS: &str = " \t\n\r\u{3000}";
+
+/// [`crate::DeckStore::said_gists`]。発言の表と、区切りの表の種類と本文の先頭だけを読む。
+pub(super) fn said_gists(
+    c: &Connection,
+    session: &SessionId,
+    before: Option<u32>,
+    after: Option<u32>,
+    limit: u32,
+) -> Result<crate::SaidGistPage, StoreError> {
+    // after があれば古いほうから、なければ新しいほうから limit 件を取る（DeckStore::messages と同じ）。
+    let forward = after.is_some();
+    let order = if forward { "ASC" } else { "DESC" };
+    let sql = format!(
+        "SELECT m.seq, m.role, m.at, m.parent_tool_use_id IS NOT NULL,
+             EXISTS (SELECT 1 FROM message_blocks b WHERE b.rev = m.rev AND b.kind = 'tool_use'),
+             (SELECT group_concat(substr(ltrim(b.text, ?5), 1, ?6), char(10) ORDER BY b.pos)
+                FROM message_blocks b WHERE b.rev = m.rev AND b.kind = 'text')
+         FROM messages m WHERE m.session = ?1 AND (?2 IS NULL OR m.seq < ?2)
+             AND (?3 IS NULL OR m.seq > ?3) ORDER BY m.seq {order} LIMIT ?4"
+    );
+    let mut gists = many(
+        c,
+        &sql,
+        rusqlite::params![
+            session.0,
+            before,
+            after,
+            i64::from(limit) + 1,
+            GIST_BLANKS,
+            GIST_TEXT_CHARS
+        ],
+        |row| {
+            let role = parse(row.get(1)?)?;
+            let text: Option<String> = row.get(5)?;
+            Ok(crate::SaidGist {
+                seq: row.get(0)?,
+                at: time(row.get(2)?)?,
+                kind: deck_api::said_kind_of(
+                    role,
+                    row.get(3)?,
+                    row.get(4)?,
+                    text.as_deref().unwrap_or_default(),
+                    false,
+                ),
+            })
+        },
+    )?;
+    let has_more = gists.len() > limit as usize;
+    gists.truncate(limit as usize);
+    if !forward {
+        gists.reverse();
+    }
+    Ok(crate::SaidGistPage { gists, has_more })
+}
+
+/// [`crate::DeckStore::latest_message_seqs`]。セッションごとに索引（session, seq）の最後を引く。
+pub(super) fn latest_message_seqs(
+    c: &Connection,
+    sessions: &[SessionId],
+) -> Result<std::collections::HashMap<SessionId, u32>, StoreError> {
+    // セッションの数は決まっていないので、JSON の配列で渡して json_each で開く。
+    let list = serde_json::Value::from(
+        sessions
+            .iter()
+            .map(|session| session.0.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .to_string();
+    let rows = many(
+        c,
+        "SELECT value, (SELECT MAX(seq) FROM messages WHERE session = value)
+         FROM json_each(?1)",
+        [list],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<u32>>(1)?)),
+    )?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(session, seq)| Some((SessionId(session), seq?)))
+        .collect())
+}
+
 pub(super) fn message(c: &Connection, rev: Rev) -> Result<ConversationMessage, StoreError> {
     let blocks = many(
         c,
@@ -946,10 +1033,12 @@ pub(super) fn thread_list(c: &Connection) -> Result<Vec<ThreadListItem>, StoreEr
                 COALESCE(a.post_count, 0) AS post_count,
                 COALESCE(a.last_post_at, t.created_at) AS last_post_at,
                 COALESCE(l.id, t.id) AS latest_post_id,
-                l.media_kind, l.content_type, l.size_bytes, l.width, l.height
+                l.media_kind, l.content_type, l.size_bytes, l.width, l.height,
+                s.session AS thread_session
          FROM threads t
          LEFT JOIN agg a ON a.thread = t.id
          LEFT JOIN latest l ON l.thread = t.id
+         LEFT JOIN thread_sessions s ON s.thread = t.id
          ORDER BY COALESCE(a.last_post_at, t.created_at) DESC",
         [],
         |row| {
@@ -974,6 +1063,9 @@ pub(super) fn thread_list(c: &Connection) -> Result<Vec<ThreadListItem>, StoreEr
                 latest_post_id: ThreadPostId(row.get("latest_post_id")?),
                 latest_media,
                 anchor: thread_anchor(row)?,
+                session: row
+                    .get::<_, Option<String>>("thread_session")?
+                    .map(SessionId),
             })
         },
     )
