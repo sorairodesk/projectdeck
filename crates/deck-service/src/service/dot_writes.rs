@@ -117,9 +117,6 @@ enum Gate {
     Enqueue {
         auto: bool,
     },
-    /// Idea から Todo に上げる（採用する）。利用者に聞かずに bot が決めるので、承認を挟まない。
-    /// 理由は Track のスレッドに残り、利用者は後から列を戻せる。
-    Adopt,
 }
 
 /// ツールの入力を確かめた結果。
@@ -391,9 +388,6 @@ fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]
     if let Gate::Enqueue { auto } = gate {
         return !auto;
     }
-    if let Gate::Adopt = gate {
-        return false;
-    }
     let Some(projects) = projects else {
         return true;
     };
@@ -406,7 +400,6 @@ fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]
             ideas::mode_of(&state.idea_issue_settings, project) == ApprovalMode::Manual
         }
         Gate::Enqueue { auto } => !auto,
-        Gate::Adopt => false,
     })
 }
 
@@ -502,18 +495,11 @@ impl Service {
         let Some(found) = state.tracks.iter().find(|t| &t.id == track) else {
             return;
         };
-        let text = if *from == Column::Idea && *to == Column::Todo {
-            format!(
-                "bot が採用と判断して、列を「{}」に動かした：{reason}\n違えば列を Idea に戻す（bot は上げ直さない）",
-                tracks::column_name(*to)
-            )
-        } else {
-            format!(
-                "bot が列を「{}」から「{}」に動かした：{reason}",
-                tracks::column_name(*from),
-                tracks::column_name(*to)
-            )
-        };
+        let text = format!(
+            "bot が列を「{}」から「{}」に動かした：{reason}",
+            tracks::column_name(*from),
+            tracks::column_name(*to)
+        );
         let key = format!("move:{}", now.unix_secs());
         if let Err(error) = self.post_milestone(&state, found, &text, &key) {
             eprintln!(
@@ -612,10 +598,9 @@ impl Service {
                         "reason は {MAX_REASON_CHARS} 文字までの1行にする"
                     )));
                 }
-                let adopt = track.column == Column::Idea && args.column == Column::Todo;
-                if adopt && reason.is_none() {
+                if track.column == Column::Idea && args.column == Column::Todo {
                     return Err(invalid(
-                        "Idea から Todo に上げるときは、reason に採用の理由を1行で渡す",
+                        "Idea から Todo に上げる（採用する）のは利用者が決める。bot は動かさない",
                     ));
                 }
                 Ok(Resolved::Write {
@@ -625,11 +610,7 @@ impl Service {
                         column_label(track.column),
                         column_label(args.column)
                     ),
-                    gate: if adopt {
-                        Gate::Adopt
-                    } else {
-                        Gate::Kind(DotWriteKind::MoveTrack)
-                    },
+                    gate: Gate::Kind(DotWriteKind::MoveTrack),
                     projects: Some(vec![track.project.clone()]),
                     work: None,
                     write: Box::new(DotWrite::MoveTrack {
