@@ -13,7 +13,9 @@ use web_sys::{
     HtmlInputElement, ImageBitmap, Url,
 };
 
-use crate::attach::{declared_type, fit, is_accepted, needs_shrink};
+use crate::attach::{
+    declared_type, fit, image_alt, is_accepted, load_label, needs_shrink, retry_src,
+};
 use crate::client;
 use crate::route;
 
@@ -50,6 +52,14 @@ impl Staged {
     /// 上げ済みの写真が1枚以上あるか（送る文に添えられるか）。
     pub fn has_ready(&self) -> bool {
         self.items.with(|items| !items.is_empty())
+    }
+
+    /// 添える写真が1枚でもあるか、上げている途中か（追う。欄が片付いていたら `false`）。
+    pub fn has_any(&self) -> bool {
+        self.items
+            .try_with(|items| !items.is_empty())
+            .unwrap_or(false)
+            || self.uploading.try_get().is_some_and(|count| count > 0)
     }
 
     /// 上げ済みの ID。欄は空にしない（送れなかったときの送り直し用）。
@@ -292,27 +302,156 @@ pub fn AttachBar(
     }
 }
 
-/// 送った発言に添えた写真の小さな表示。開くと元の大きさで見られる。
+/// 会話に出す画像1枚。小さく出し、押すと画面いっぱいに広げる（スレッドと会話で同じ部品を使う）。
+/// 省データの間は自動では取らず、押してから取る。取れなかったら `failed_note` の文と「もう一度」の
+/// ボタンを出す（押すと、ブラウザが持つ失敗をよけて取り直す）。`src` は ID で引く API のパスで、
+/// 認証はログインの Cookie で通る。
 #[component]
-pub fn AttachmentThumbs(attachments: Vec<AttachmentRef>) -> impl IntoView {
+pub fn ConversationImage(
+    src: String,
+    /// 画像の大きさが分かっていれば、読み込む前から場所を取る。
+    #[prop(optional)]
+    size: Option<(u32, u32)>,
+    /// 読み上げの文（[`image_alt`]）。
+    alt: String,
+    /// 省データの間に出す、押して取りに行くボタンの文。
+    load_label: String,
+    /// 取れなかったときの文。
+    failed_note: String,
+    #[prop(into)] saver: Signal<bool>,
+) -> impl IntoView {
+    let asked = RwSignal::new(false);
+    let failed = RwSignal::new(false);
+    // 取り直した回数。0 でなければ、パスに付けてブラウザの持つ結果を使わない。
+    let attempt = RwSignal::new(0_u32);
+    let zoomed = RwSignal::new(false);
+    let opener = NodeRef::<leptos::html::A>::new();
+    let src = StoredValue::new(src);
+    let alt = StoredValue::new(alt);
+    let load_label = StoredValue::new(load_label);
+    let failed_note = StoredValue::new(failed_note);
+    let shown_src = move || {
+        let src = src.try_get_value().unwrap_or_default();
+        retry_src(&src, attempt.try_get().unwrap_or(0))
+    };
+    // 閉じたら、開いた画像へ焦点を戻す。
+    let close = move || {
+        zoomed.try_set(false);
+        if let Some(link) = opener.try_get_untracked().flatten() {
+            let _ = link.focus();
+        }
+    };
+    move || {
+        if failed.try_get().unwrap_or(false) {
+            let retry = move |_| {
+                attempt.try_update(|n| *n = n.wrapping_add(1));
+                failed.try_set(false);
+            };
+            return view! {
+                <span class="attach-failed">
+                    <span class="weak">{failed_note.try_get_value().unwrap_or_default()}</span>
+                    <button type="button" class="attach-load" on:click=retry>"もう一度"</button>
+                </span>
+            }
+            .into_any();
+        }
+        if saver.try_get().unwrap_or(true) && !asked.try_get().unwrap_or(false) {
+            return view! {
+                <button type="button" class="attach-load" on:click=move |_| { asked.try_set(true); }>
+                    {load_label.try_get_value().unwrap_or_default()}
+                </button>
+            }
+            .into_any();
+        }
+        let href = shown_src();
+        let link = href.clone();
+        let alt_text = alt.try_get_value().unwrap_or_default();
+        // 押すと画面いっぱいに広げる。新しいタブで開く操作（長押しや中ボタン）は、リンクのまま使える。
+        let open = move |ev: leptos::ev::MouseEvent| {
+            if ev.button() == 0 && !(ev.ctrl_key() || ev.meta_key() || ev.shift_key()) {
+                ev.prevent_default();
+                zoomed.try_set(true);
+            }
+        };
+        view! {
+            <a node_ref=opener href=link target="_blank" rel="noopener" class="attach-open" title="押すと大きく出します" on:click=open>
+                <img
+                    src=href
+                    loading="lazy"
+                    width=size.map(|(width, _)| width)
+                    height=size.map(|(_, height)| height)
+                    alt=alt_text
+                    on:error=move |_| { failed.try_set(true); }
+                />
+            </a>
+            // 外枠（下から開く欄など）の中でも画面いっぱいに出すよう、body の直下に置く。
+            <Show when=move || zoomed.try_get().unwrap_or(false)>
+                <leptos::portal::Portal>
+                    <ZoomDialog
+                        src=shown_src()
+                        alt=alt.try_get_value().unwrap_or_default()
+                        close=Callback::new(move |()| close())
+                    />
+                </leptos::portal::Portal>
+            </Show>
+        }
+        .into_any()
+    }
+}
+
+/// 画像を画面いっぱいに出す欄。開いたら「閉じる」へ焦点を置き、Esc かどこかを押すと閉じる。
+#[component]
+fn ZoomDialog(src: String, alt: String, close: Callback<()>) -> impl IntoView {
+    let close_button = NodeRef::<leptos::html::Button>::new();
+    Effect::new(move |_| {
+        if let Some(button) = close_button.try_get().flatten() {
+            let _ = button.focus();
+        }
+    });
+    let esc = window_event_listener(leptos::ev::keydown, move |event: web_sys::KeyboardEvent| {
+        if event.key() == "Escape" && !event.is_composing() {
+            event.prevent_default();
+            close.run(());
+        }
+    });
+    on_cleanup(move || esc.remove());
+    view! {
+        <div
+            class="attach-zoom"
+            role="dialog"
+            aria-modal="true"
+            aria-label="画像を大きく出しています"
+            on:click=move |_| close.run(())
+        >
+            <img src=src alt=alt />
+            <button type="button" class="attach-zoom-close" node_ref=close_button>"閉じる"</button>
+        </div>
+    }
+}
+
+/// 送った発言に添えた写真の小さな表示。押すと大きく出す。
+#[component]
+pub fn AttachmentThumbs(
+    attachments: Vec<AttachmentRef>,
+    /// 省データの間は、押すまで取らない。
+    #[prop(into, default = Signal::stored(false))]
+    saver: Signal<bool>,
+) -> impl IntoView {
     (!attachments.is_empty()).then(|| {
         view! {
             <div class="attach-thumbs">
                 {attachments
                     .into_iter()
                     .map(|image| {
-                        let href = route::api_path(SessionRoute::GetAttachment, &[&image.id.0]);
-                        let link = href.clone();
                         view! {
-                            <a href=link target="_blank" rel="noopener">
-                                <img
-                                    src=href
-                                    loading="lazy"
-                                    width=image.width
-                                    height=image.height
-                                    alt="添えた写真"
-                                />
-                            </a>
+                            <ConversationImage
+                                src=route::api_path(SessionRoute::GetAttachment, &[&image.id.0])
+                                size=(image.width, image.height)
+                                alt=image_alt("添えた写真", &image.content_type, Some(image.size_bytes))
+                                load_label=load_label("写真", Some(image.size_bytes))
+                                failed_note="写真を読み込めませんでした。".to_string()
+                                saver=saver
+                            />
                         }
                     })
                     .collect_view()}

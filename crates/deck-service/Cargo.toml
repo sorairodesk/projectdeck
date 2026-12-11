@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 # HTTP サーバー、ルーティング、SSE（keep-alive のコメント行まで持つ）。
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+# 会話の記録（JSONL）に base64 で入っている添付の画像を取り出して返す（deck-agent と同じ crate）。
+base64.workspace = true
 deck-agent = { path = "../deck-agent" }
 deck-api.workspace = true
 deck-sources = { path = "../deck-sources" }

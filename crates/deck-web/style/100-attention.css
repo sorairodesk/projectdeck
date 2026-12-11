@@ -118,7 +118,7 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: var(--accent); c
 .snoozed[open] > .attention-items { margin-top: var(--space-4); }
 .snoozed .snooze-button { align-self: flex-start; }
 @media (pointer: coarse), (max-width: 759px) {
-  .snooze-button { min-height: var(--size-touch); }
+  .snooze-button, button.option { min-height: var(--size-touch); }
   .snoozed-head { padding: var(--space-5) 0; }
 }
 

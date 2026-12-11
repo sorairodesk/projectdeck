@@ -29,8 +29,8 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deck_api::{
-    ContentBlock, ConversationMessage, MessagePage, MessagePageQuery, MessageRole, SessionId,
-    Timestamp,
+    BlockId, ContentBlock, ConversationMessage, MessagePage, MessagePageQuery, MessageRole,
+    SessionId, Timestamp,
 };
 use serde_json::Value;
 
@@ -98,6 +98,40 @@ pub enum Visibility {
     Unrecorded,
 }
 
+/// 会話に出した添付（画像など）の本体。記録の中の base64 のまま返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedAttachment {
+    /// 記録に書かれた種類（`image/png` など）。
+    pub media_type: String,
+    /// base64 の本体。
+    pub data: String,
+}
+
+/// 記録から読んだ発言の区切り1つ（[`TranscriptReader::block`]）。
+#[derive(Debug, Clone, PartialEq)]
+pub enum TranscriptBlock {
+    /// 会話に出した添付の本体。
+    Attachment(EncodedAttachment),
+    /// 添付でない区切りの、その発言（呼ぶ側が区切りの本文を探す）。
+    Message(ConversationMessage),
+}
+
+/// 記録の1行の大きさの上限。これより長い行は読み飛ばすので、その中の添付（base64 で約 16 MiB、
+/// 元の大きさで約 12 MiB を超える画像）は返せない。
+pub const MAX_TRANSCRIPT_LINE: usize = lines::MAX_LINE;
+
+/// Deck が持つセッションの添付を探すときの、鍵の長さの上限（ツールの呼び出しの ID か UUID）。
+const MAX_KEY: usize = 128;
+/// Deck が持つセッションの添付を探すとき、記録の末尾からここまでしか読まない。記録は数百 MB に
+/// なることがあり、見つからない ID のたびに全部を読むと重い。会話に出したばかりの添付は末尾の近くにある。
+const KEYED_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// 見つからなかった添付を覚えておく件数。超えたら忘れる。
+const KEYED_MISSES: usize = 256;
+
+/// 見つからなかった添付。`(記録, 区切りの ID)` ごとに、探したときの記録の大きさ。記録が伸びるまでは
+/// 探し直さない。
+type Misses = HashMap<(PathBuf, String), u64>;
+
 /// 会話の記録の読み取り。
 #[derive(Debug)]
 pub struct TranscriptReader {
@@ -105,6 +139,7 @@ pub struct TranscriptReader {
     exclusions: Exclusions,
     cache: Mutex<Cache>,
     verdicts: Mutex<HashMap<PathBuf, Verdict>>,
+    misses: Mutex<Misses>,
 }
 
 fn failed(error: io::Error) -> SourceError {
@@ -171,6 +206,7 @@ impl TranscriptReader {
             home,
             cache: Mutex::new(HashMap::new()),
             verdicts: Mutex::new(HashMap::new()),
+            misses: Mutex::new(HashMap::new()),
         }
     }
 
@@ -554,6 +590,127 @@ impl TranscriptReader {
         id: &SessionId,
         seq: u32,
     ) -> Result<Option<ConversationMessage>, SourceError> {
+        Ok(self
+            .line_at(id, seq)?
+            .and_then(|value| parse::message(id, seq, &value)))
+    }
+
+    /// 記録から読んだ発言の区切り（`block_id` は `{seq}-{番号}`、ツールの結果の中の添付は
+    /// `{seq}-{番号}-{中の番号}`）。行を1度だけ読み、会話に出した添付ならその本体を、そうでなければ
+    /// その発言を返す。会話に出していない行（サブエージェントの中など）や、記録がなければ `None`。
+    /// ID はファイルの場所に使わず、行の位置と番号として読むだけ。
+    pub fn block(
+        &self,
+        id: &SessionId,
+        block: &BlockId,
+    ) -> Result<Option<TranscriptBlock>, SourceError> {
+        let Some(seq) = parse::block_seq(&block.0) else {
+            return Ok(None);
+        };
+        let Some(mut value) = self.line_at(id, seq)? else {
+            return Ok(None);
+        };
+        let Some(message) = parse::message(id, seq, &value) else {
+            return Ok(None);
+        };
+        let shown = message
+            .blocks
+            .iter()
+            .any(|shown| matches!(shown, ContentBlock::Attachment(a) if a.block_id == *block));
+        if !shown {
+            return Ok(Some(TranscriptBlock::Message(message)));
+        }
+        Ok(parse::attachment_place(&block.0)
+            .filter(|&(place, _, _)| place == seq)
+            .and_then(|(_, index, inner)| parse::take_attachment_at(&mut value, index, inner))
+            .map(TranscriptBlock::Attachment))
+    }
+
+    /// 記録から読んだ発言の添付（[`Self::block`] の添付だけ）。
+    pub fn attachment(
+        &self,
+        id: &SessionId,
+        block: &BlockId,
+    ) -> Result<Option<EncodedAttachment>, SourceError> {
+        Ok(match self.block(id, block)? {
+            Some(TranscriptBlock::Attachment(attachment)) => Some(attachment),
+            _ => None,
+        })
+    }
+
+    /// Deck が持つセッションの添付（deck-agent が付ける `{鍵}:{番号}` の ID）を、記録の末尾から探す。
+    /// 鍵はツールの呼び出しの ID か、Deck が送った発言の UUID。Deck は出来事の添付の本体を保存しない
+    /// ので、CLI が書いた記録から読む。見つからなければ `None`。
+    ///
+    /// 読むのは末尾の [`KEYED_SCAN_BYTES`] まで。鍵を `"uuid":"…"` か `"tool_use_id":"…"` の形で
+    /// 含む行だけを JSON として読む。見つからなかった ID は、記録が伸びるまで探し直さない。
+    pub fn keyed_attachment(
+        &self,
+        id: &SessionId,
+        block: &BlockId,
+    ) -> Result<Option<EncodedAttachment>, SourceError> {
+        let Some((key, index)) = block.0.rsplit_once(':') else {
+            return Ok(None);
+        };
+        let Some(index) = parse::number::<usize>(Some(index)) else {
+            return Ok(None);
+        };
+        // 鍵は ID の形（英数字と `-`・`_`）に限る。JSON の文字列を書き換えずにそのまま探せる。
+        let id_like = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        if key.is_empty() || key.len() > MAX_KEY || !key.bytes().all(id_like) {
+            return Ok(None);
+        }
+        let Some(found) = self.find(id)? else {
+            return Ok(None);
+        };
+        let missed = (found.path.clone(), block.0.clone());
+        {
+            let misses = self.misses.lock().unwrap_or_else(|p| p.into_inner());
+            if misses.get(&missed) == Some(&found.len) {
+                return Ok(None);
+            }
+        }
+        let attachment = self.scan_keyed(&found, key, index)?;
+        if attachment.is_none() {
+            let mut misses = self.misses.lock().unwrap_or_else(|p| p.into_inner());
+            if misses.len() >= KEYED_MISSES {
+                misses.clear();
+            }
+            misses.insert(missed, found.len);
+        }
+        Ok(attachment)
+    }
+
+    /// [`Self::keyed_attachment`] の、記録の末尾を読む部分。
+    fn scan_keyed(
+        &self,
+        found: &Found,
+        key: &str,
+        index: usize,
+    ) -> Result<Option<EncodedAttachment>, SourceError> {
+        let file = open_regular(&found.path).map_err(failed)?;
+        // 鍵を値に持つ行のほかは、JSON として読まずに飛ばす。
+        let needles = [
+            format!("\"uuid\":\"{key}\""),
+            format!("\"tool_use_id\":\"{key}\""),
+        ];
+        let floor = found.len.saturating_sub(KEYED_SCAN_BYTES);
+        for line in ReverseLines::between(file, floor, found.len) {
+            let line = line.map_err(failed)?;
+            if !needles.iter().any(|needle| contains(&line.bytes, needle)) {
+                continue;
+            }
+            if let Some(decided) = parse::value(&line.bytes)
+                .and_then(|mut value| parse::take_keyed_attachment(&mut value, key, index))
+            {
+                return Ok(decided);
+            }
+        }
+        Ok(None)
+    }
+
+    /// `seq` の行。`seq` が行の先頭でなければ `None`。
+    fn line_at(&self, id: &SessionId, seq: u32) -> Result<Option<Value>, SourceError> {
         let Some(found) = self.find(id)? else {
             return Ok(None);
         };
@@ -574,8 +731,14 @@ impl TranscriptReader {
         if line.offset != u64::from(seq) || !within(&line, found.len) {
             return Ok(None);
         }
-        Ok(parse::value(&line.bytes).and_then(|value| parse::message(id, seq, &value)))
+        Ok(parse::value(&line.bytes))
     }
+}
+
+/// `haystack` に `needle` が含まれるか。標準の文字列の検索（Two-Way）を使う。記録の行はふつう
+/// UTF-8 なので写さずに探し、そうでない行だけ置き換えた写しで探す。
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    String::from_utf8_lossy(haystack).contains(needle)
 }
 
 /// 行が `len` より前で終わっているか。除くかを調べたのは `len` までなので、その後に追記された行は

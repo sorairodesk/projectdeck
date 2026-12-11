@@ -30,5 +30,18 @@
 .attach-thumb { position: relative; display: inline-block; }
 .attach-thumb img { display: block; height: var(--size-thumb-h); width: auto; max-width: calc(var(--size-thumb-w) * 2); object-fit: cover; border-radius: var(--radius-card); border: var(--border-hair) solid var(--line-strong); }
 .attach-remove { position: absolute; top: calc(var(--space-3) * -1); right: calc(var(--space-3) * -1); width: var(--size-badge); height: var(--size-badge); padding: 0; line-height: 1; border-radius: var(--radius-round); }
+/* 指で触る画面では、写真を外す × の押せる範囲を内側（下と左、写真の上）にだけ広げる。× は写真の右上から
+   はみ出していて、上と右へ広げると上の入力欄や隣の写真に重なる。棚の上も空け、× と入力欄の間を取る */
+@media (pointer: coarse), (max-width: 759px) {
+  .attach-bar { padding-top: var(--space-5); }
+  .attach-remove::after { top: 0; right: 0; bottom: calc(-1 * var(--space-5)); left: calc(-1 * var(--space-5)); }
+}
 .attach-thumbs { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-3); }
 .attach-thumbs img { display: block; height: auto; width: auto; max-width: calc(var(--size-thumb-w) * 3); max-height: calc(var(--size-thumb-h) * 3); object-fit: cover; border-radius: var(--radius-card); border: var(--border-hair) solid var(--line-strong); }
+/* 会話の画像を押したときの拡大。画面のどこを押しても閉じる。 */
+.attach-zoom { position: fixed; inset: 0; z-index: 9; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-5); padding: var(--space-6); background: color-mix(in srgb, var(--surface-sunken) var(--mix-border), transparent); cursor: zoom-out; }
+.attach-zoom img { display: block; max-width: 100%; max-height: calc(100% - var(--size-thumb-h)); width: auto; height: auto; object-fit: contain; border-radius: var(--radius-card); }
+.attach-thumbs .attach-open { display: block; cursor: zoom-in; }
+/* 作業セッションの会話の画像は、読み込む前から同じ高さの箱を取る（読み込みで下の発言が押し出されない）。 */
+.attach-thumbs.attach-session img { height: calc(var(--size-thumb-h) * 3); max-height: none; object-fit: contain; }
+.attach-failed { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }

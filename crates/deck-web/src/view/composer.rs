@@ -13,7 +13,8 @@
 //! [`Draft::insert`]（焦点を移す）か [`Draft::insert_quietly`]（移さない）を使う。カーソルの所か
 //! 先頭・末尾へ入れ、入れる位置と形は [`composer::insert`] が決める。会話の画面は [`ComposerSlot`] を
 //! 渡しておけば、発言の側から、その会話で開いている欄へ入れられる。欄の下の「挿入」メニュー
-//! （[`InsertMenu`]、コードの囲み・引用）は、選んだ文に記号を付ける [`Draft::mark`] を使う。
+//! （[`InsertMenu`]、コードの囲み・引用）は、選んだ文に記号を付ける [`Draft::mark`] を、定型文の札は
+//! [`Draft::quick_reply`] を使う。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use crate::composer::{
 };
 use crate::draft_store::{self, AfterSend};
 use crate::insert_menu::{self, Markup};
+use crate::quick_reply;
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
 use crate::view::icons::send_icon;
 use crate::view::insert_menu::InsertMenu;
@@ -150,6 +152,14 @@ impl Draft {
     pub fn mark(self, markup: Markup, at_cursor: bool) -> bool {
         self.edit(at_cursor, true, |current, selection| {
             insert_menu::mark(current, selection, markup)
+        })
+    }
+
+    /// 定型文を入れる（「挿入」メニューの定型文の札。[`quick_reply::put`]）。送りはしない。
+    /// `at_cursor` の扱い、焦点の移し方とカーソルの置き方は [`Draft::mark`] と同じ。
+    pub fn quick_reply(self, item: &str, at_cursor: bool) -> bool {
+        self.edit(at_cursor, true, |current, selection| {
+            quick_reply::put(current, selection, item)
         })
     }
 

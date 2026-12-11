@@ -1,6 +1,8 @@
 //! `Sessions` の区画の HTTP の振り分け。
 
 use super::*;
+use crate::service::{BlockAttachment, BlockReply};
+use sha2::{Digest, Sha256};
 
 /// 上限を超える画像は、読み切る前に断る。
 pub(super) fn body_limit(route: SessionRoute) -> Option<usize> {
@@ -75,7 +77,15 @@ pub(super) fn dispatch(
         SessionRoute::SendMessage => {
             json(service.send_message(&session(), body(headers, payload)?)?)
         }
-        SessionRoute::GetBlock => json(service.block(&session(), &BlockId(param(1)))?),
+        SessionRoute::GetBlock => {
+            // 添付は本体をそのまま返す（JSON にしない）。添付でなければ省いた本文を返す。
+            match service.block_reply(&session(), &BlockId(param(1)))? {
+                BlockReply::Attachment(attachment) => {
+                    Ok(block_attachment_response(attachment, headers))
+                }
+                BlockReply::Body(body) => json(body),
+            }
+        }
         SessionRoute::InterruptSession => json(view::session_response(
             service.interrupt_session(&session())?,
         )),
@@ -88,6 +98,55 @@ pub(super) fn dispatch(
         SessionRoute::AddBinding => json(service.add_binding(body(headers, payload)?)?),
         SessionRoute::RemoveBinding => json(service.remove_binding(body(headers, payload)?)?),
     }
+}
+
+/// 会話に出した添付の本体を、ブラウザに持たせておく秒数。観測しているだけのセッションの ID は
+/// 記録の中の位置なので、記録が書き直されると同じ ID が別の添付を指しうる。immutable にはせず、
+/// 中身の ETag で確かめ直させる。
+const BLOCK_ATTACHMENT_MAX_AGE: &str = "private, max-age=300";
+
+/// 会話に出した添付の本体の応答。中身が同じなら（`If-None-Match` が ETag と同じなら）304。
+fn block_attachment_response(attachment: BlockAttachment, headers: &HeaderMap) -> Response {
+    let content_type = attachment.content_type;
+    let digest = Sha256::digest(&attachment.bytes);
+    let etag = format!("\"{}\"", hex(&digest[..16]));
+    let fresh = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|tags| {
+            tags.split(',')
+                .any(|tag| tag.trim().trim_start_matches("W/") == etag || tag.trim() == "*")
+        });
+    let mut response = match fresh {
+        true => StatusCode::NOT_MODIFIED.into_response(),
+        false => (
+            [(header::CONTENT_TYPE, HeaderValue::from_static(content_type))],
+            attachment.bytes,
+        )
+            .into_response(),
+    };
+    let out = response.headers_mut();
+    out.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(BLOCK_ATTACHMENT_MAX_AGE),
+    );
+    if let Ok(etag) = HeaderValue::from_str(&etag) {
+        out.insert(header::ETAG, etag);
+    }
+    // 画像として出せない種類は、開かずに保存させる。
+    if !content_type.starts_with("image/") {
+        out.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+    guard_image(out);
+    response
+}
+
+/// バイト列の16進。
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// `Content-Type` の、`;` より前。

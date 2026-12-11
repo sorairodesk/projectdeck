@@ -40,4 +40,7 @@ pub use slack::{
     SLACK_API, SLACK_MAX_MESSAGES, SlackApi, SlackChannel, SlackMe, SlackMessage, SlackPage,
     SlackReader, SlackResponse, SlackTs, SlackWeb, SlackWindow, check_scopes,
 };
-pub use transcript::{Exclusions, TranscriptReader, TranscriptSummary, Visibility};
+pub use transcript::{
+    EncodedAttachment, Exclusions, MAX_TRANSCRIPT_LINE, TranscriptBlock, TranscriptReader,
+    TranscriptSummary, Visibility,
+};

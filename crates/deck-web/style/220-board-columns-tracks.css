@@ -24,7 +24,7 @@
 /* bot の動きの様子：最後の動きからの経過をいつも出す。動きがない WIP のカードは警告の色の枠と文字、
    観測できていないものは斜体で分ける（警告の色にはしない）。人や順番を待っているもの、終わったものは
    ふつうの色のまま（警告しない） */
-.work-pulse { min-width: 0; font-size: var(--text-xs); color: var(--ink-muted); }
+.work-pulse { min-width: 0; font-size: var(--text-note); color: var(--ink-muted); }
 .work-pulse.pulse-unobserved { font-style: italic; }
 .work-pulse.pulse-warn { color: var(--warn); font-weight: var(--weight-strong); }
 .works-center .work-card.stalled { border-color: var(--warn-line); }

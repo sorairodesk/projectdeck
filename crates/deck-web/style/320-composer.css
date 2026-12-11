@@ -39,12 +39,30 @@
   .composer-input, .composer-row > .composer-preview { max-height: var(--size-composer-max-narrow); }
 }
 /* 「挿入」メニュー（view/insert_menu.rs）。画面を狭めないよう既定は「挿入」だけを出して畳み、
-   開くとコードの囲み・引用のボタンを1行に並べる（折り返さない） */
-.insert-menu { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); min-width: 0; }
-.insert-items { display: flex; flex-wrap: nowrap; gap: var(--space-2); }
+   開くとコードの囲み・引用のボタン、「定型文を編集」、定型文の札を1行に並べる（折り返さず、入り
+   きらなければ横にスクロールする）。
+   メニューは道具の列（.composer-tools、折り返す）の残りの幅を取り、その中で縮む（flex-basis 0 と
+   min-width 0）。中身の幅で場所を取ると、札が増えたときにメニューごと次の行へ折り返し、写真の
+   ボタンなどほかの道具が2行目へ落ちるので、幅は列に合わせ、はみ出す分は .insert-items の横の
+   スクロールで見せる。「定型文を編集」は札より前に置くので、iPhone の幅でもスクロールせずに見える */
+.insert-menu { display: flex; flex: 1 1 0; flex-wrap: nowrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.insert-items { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); min-width: 0; overflow-x: auto; padding: var(--space-1); }
 .insert-items[hidden] { display: none; }
+.insert-items > * { flex: none; }
 .insert-toggle[aria-expanded="true"] { border-color: var(--ink-subtle); }
+/* 記号のボタンと定型文の札の間の区切り */
+.insert-sep { align-self: stretch; width: var(--border-hair); margin: 0 var(--space-2); background: var(--line-strong); }
+/* 定型文の札。長いものは1行で切る（全文は見出しと読み上げ名に出す） */
+.insert-items .quick-reply { max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insert-edit { white-space: nowrap; }
+/* 添える写真がある間の「定型文を編集」（移ると写真が外れるので押せなくする。href を外してある） */
+.insert-edit[aria-disabled="true"] { opacity: 0.45; cursor: default; }
+.insert-edit[aria-disabled="true"]:hover, .insert-edit[aria-disabled="true"]:active { background: var(--surface-control); border-color: transparent; }
 /* 指で触る画面では、押せる大きさ（--size-touch）を取る */
 @media (pointer: coarse), (max-width: 759px) {
-  .insert-menu button { min-height: var(--size-touch); min-width: var(--size-touch); }
+  .insert-menu button, .insert-menu .insert-edit { min-height: var(--size-touch); min-width: var(--size-touch); }
+  .insert-menu .insert-edit { display: inline-flex; align-items: center; }
 }
+/* 定型文の画面（view/quick_reply.rs）。1行に1つずつ書く欄 */
+.quick-replies { display: grid; gap: var(--space-4); max-width: var(--width-read); }
+.quick-replies-text { width: 100%; resize: vertical; font-family: var(--font-sans); line-height: var(--leading-normal); }

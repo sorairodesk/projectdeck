@@ -39,11 +39,15 @@
   --space-4: 8px;
   --space-5: 12px;
   --space-6: 16px;
+  /* 11px はバッジ・件数・札などの短い印だけに使う。注記（meta・hint・経過・パス）は --text-note から */
   --text-xs: 11px;
+  --text-note: 13px;
   --text-sm: 13px;
   --text-md: 15px;
   --text-lg: 17px;
   --text-xl: 19px;
+  /* 入力欄の文字。16px より小さいと、iOS の Safari が焦点を置いたときに画面を拡大する */
+  --text-input: 16px;
   --leading-tight: 1.2;
   --leading-normal: 1.45;
   --weight-normal: 400;
@@ -66,6 +70,7 @@
   --size-button-min: 120px;
   --size-badge: 20px;
   --size-entry: 34px;
+  /* 指で押す場所の大きさ（Apple の 44pt）。見た目の大きさ --size-control とは別に持つ */
   --size-touch: 44px;
   --size-dot-sm: 8px;
   --size-dot-md: 10px;

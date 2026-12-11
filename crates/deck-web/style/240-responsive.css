@@ -45,6 +45,7 @@
     background: var(--surface-bar);
     border-top: var(--border-hair) solid var(--line);
   }
+  /* タブの名前は --text-xs（11px）のままにする例外（style/README.md） */
   .tab-item {
     display: flex;
     flex-direction: column;

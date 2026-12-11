@@ -20,7 +20,12 @@ lane_routes! {
         UploadAttachment = (Post, "/v2/attachments", "upload_attachment"),
         /// → 添えた画像の本体（`Content-Type` は [`crate::AttachmentRef::content_type`] と同じ。HEIC は変換後の `image/jpeg`）
         GetAttachment = (Get, "/v2/attachments/{attachment}", "get_attachment"),
-        /// → [`crate::BlockBody`]（添付は本体をそのまま返す）
+        /// → [`crate::BlockBody`]（添付は本体をそのまま返す）。添付（[`crate::ContentBlock::Attachment`]）の本体は
+        /// JSON にせず、PNG・JPEG・GIF・WebP はその `Content-Type`、それ以外は `application/octet-stream`
+        /// （`Content-Disposition: attachment`）で返す。`ETag` は中身から作り（`If-None-Match` が同じなら
+        /// 304）、`Cache-Control` は `private, max-age=300`（記録が書き直されると同じ ID が別の添付を
+        /// 指しうるので immutable にしない）。本体は会話の記録から読むので、記録がない添付と、記録の1行が
+        /// 16 MiB を超える添付は 404。
         GetBlock = (Get, "/v2/sessions/{session}/blocks/{block}", "get_block"),
         /// 本文なし → [`crate::SessionResponse`]。ターンを止め、セッションは続けて使える。
         InterruptSession = (Post, "/v2/sessions/{session}/interrupt", "interrupt_session"),

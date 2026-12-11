@@ -55,6 +55,8 @@ pub enum Page {
     Docs(ProjectId, Option<TrackId>),
     /// 探す（Track・Issue・書類の題と番号）。その他から開く。
     Search,
+    /// 定型文（入力欄の「挿入」に並べる短い返事）を書き換える。その他と「挿入」から開く。
+    QuickReplies,
 }
 
 /// 上のタブ。
@@ -70,6 +72,7 @@ pub enum Tab {
     Orca,
     Load,
     Search,
+    QuickReplies,
 }
 
 impl Page {
@@ -95,6 +98,7 @@ impl Page {
             Page::Orca | Page::OrcaChat(_) => Tab::Orca,
             Page::Load => Tab::Load,
             Page::Search => Tab::Search,
+            Page::QuickReplies => Tab::QuickReplies,
         }
     }
 
@@ -122,7 +126,8 @@ impl Page {
             | Page::Orca
             | Page::OrcaChat(_)
             | Page::Load
-            | Page::Search => None,
+            | Page::Search
+            | Page::QuickReplies => None,
         }
     }
 
@@ -179,6 +184,7 @@ pub fn parse(hash: &str) -> Page {
         ["orca"] => Some(Page::Orca),
         ["load"] => Some(Page::Load),
         ["search"] => Some(Page::Search),
+        ["quick-replies"] => Some(Page::QuickReplies),
         ["orca", "agents", agent] => OrcaSessionId::parse(agent).map(Page::OrcaChat),
         _ => None,
     };
@@ -221,6 +227,7 @@ pub const MODELS_HREF: &str = "#/models";
 pub const ORCA_HREF: &str = "#/orca";
 pub const LOAD_HREF: &str = "#/load";
 pub const SEARCH_HREF: &str = "#/search";
+pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
 
 /// Orca の会話への `href`。
 pub fn orca_chat_href(agent: &OrcaSessionId) -> String {
@@ -339,6 +346,9 @@ mod tests {
         assert_eq!(Page::Load.tab(), Tab::Load);
         assert_eq!(parse(SEARCH_HREF), Page::Search);
         assert_eq!(Page::Search.tab(), Tab::Search);
+        assert_eq!(parse(QUICK_REPLIES_HREF), Page::QuickReplies);
+        assert_eq!(Page::QuickReplies.tab(), Tab::QuickReplies);
+        assert_eq!(Page::QuickReplies.project(), None);
         assert_eq!(Page::Search.project(), None);
         assert_eq!(parse("#/reading/PD-1/o/r/x"), Page::Home);
         assert_eq!(parse("#/threads/%ZZ"), Page::Home);
