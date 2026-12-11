@@ -1,8 +1,8 @@
 /* 右上の道具：照準（UI pick）は記号だけにし、案C の色にする */
 .top .up-pick-label { display: none; }
-.top .up-pick-btn { width: var(--size-control); padding: 0; color: var(--teal); background: transparent; }
+.top .up-pick-btn { width: var(--size-control); padding: 0; color: var(--ink-muted); background: transparent; }
 .top .up-pick-btn svg { width: var(--size-glyph); height: var(--size-glyph); }
-.top .up-pick-btn.on { color: var(--on-accent); background: var(--accent); }
+.top .up-pick-btn.on { color: var(--accent-ink); background: var(--accent-fill); }
 
 /* 左の欄 */
 .deck-nav {
@@ -30,7 +30,9 @@
   border-radius: var(--radius-card);
 }
 .nav-project:hover { text-decoration: none; background: var(--surface-hover); }
-.nav-project.on { color: var(--on-accent); background: var(--accent); }
+/* 選んでいる企画は、触れたときの面（--surface-hover）にアクセントの面を重ね、内側に枠を引く。
+   触れただけのものより、どちらの配色でも強く見せる */
+.nav-project.on, .nav-project.on:hover { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-hover); box-shadow: inset 0 0 0 var(--border-hair) var(--accent-line); }
 .nav-project-head { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
 .nav-project-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-strong); }
 .nav-count {
@@ -77,8 +79,8 @@ a.nav-note:hover { color: var(--ink); }
 .progress { display: block; height: var(--space-2); overflow: hidden; background: var(--surface-control); border-radius: var(--space-2); }
 .progress i { display: block; width: var(--progress, 0%); height: 100%; background: var(--teal); border-radius: inherit; }
 .nav-project .progress { background: var(--line); }
-.nav-project.on .progress { background: color-mix(in srgb, var(--on-accent) var(--mix-tint), transparent); }
-.nav-project.on .progress i { background: var(--on-accent); }
+.nav-project.on .progress { background: var(--accent-fill); }
+.nav-project.on .progress i { background: var(--accent); }
 
 /* 札の色の種類 */
 .chip-info, .chip-violet, .chip-warn, .chip-tone { border-color: transparent; font-weight: var(--weight-strong); }

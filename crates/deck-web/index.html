@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" content="#111a28">
+<meta name="theme-color" content="#1d1d1f">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Deck">
@@ -14,11 +14,57 @@
 <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
 <script>
-  // 既定は暗い配色。deck-ui と同じく `?theme=light` のときだけ明るい配色にする。
-  if (new URLSearchParams(location.search).get("theme") === "light") {
-    document.documentElement.dataset.theme = "light";
-    document.querySelector('meta[name="theme-color"]').content = "#ffffff";
-  }
+  // 配色（#168）。既定はダーク。この端末の設定（その他 › この端末の設定 › 配色、localStorage の
+  // `deck-web.theme`）が "light" ならライト、"system" なら端末の設定（prefers-color-scheme）に合わせる。
+  // deck-ui と同じく、URL の `?theme=light`（`dark`）はこの端末の設定より先に従う。
+  // 画面（WASM）は設定を書いたあと `deckApplyTheme()` を呼ぶ。配色の欄で選んだら URL の指定はやめ
+  // （URL からも消す）、選んだものを当てる。ほかのタブで書き換えたときと、端末の設定が変わったときは、
+  // ここで付け直す。値の名前と既定は src/theme.rs と同じにする。
+  (() => {
+    const key = "deck-web.theme";
+    let asked = new URLSearchParams(location.search).get("theme");
+    const system = window.matchMedia("(prefers-color-scheme: light)");
+    const apply = () => {
+      let choice = asked;
+      if (choice !== "light" && choice !== "dark") {
+        try {
+          choice = localStorage.getItem(key);
+        } catch (_) {
+          choice = null;
+        }
+      }
+      const light = choice === "light" || (choice === "system" && system.matches);
+      document.documentElement.dataset.theme = light ? "light" : "dark";
+      // 画面の上の帯の色。tokens.css の --surface-center と同じ値にする
+      document.querySelector('meta[name="theme-color"]').content = light ? "#fafafa" : "#1d1d1f";
+    };
+    apply();
+    // 画面が呼ぶ関数は、見張りを付ける前に置く（付けるところで止まっても、選んだ配色は当たる）
+    window.deckApplyTheme = () => {
+      asked = null;
+      try {
+        const url = new URL(location.href);
+        if (url.searchParams.has("theme")) {
+          url.searchParams.delete("theme");
+          history.replaceState(history.state, "", url);
+        }
+      } catch (_) {
+        // URL を書き換えられなくても、選んだ配色は当てる
+      }
+      apply();
+    };
+    // 古い Safari（14 より前）の MediaQueryList には addEventListener が無い
+    if (system.addEventListener) {
+      system.addEventListener("change", apply);
+    } else if (system.addListener) {
+      system.addListener(apply);
+    }
+    window.addEventListener("storage", (event) => {
+      if (event.key === null || event.key === key) {
+        apply();
+      }
+    });
+  })();
 </script>
 <link rel="stylesheet" href="./tokens.css">
 <link rel="stylesheet" href="./style.css">

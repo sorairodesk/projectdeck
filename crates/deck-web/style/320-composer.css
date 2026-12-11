@@ -29,8 +29,8 @@
 .composer-input[hidden] { display: none; }
 .composer-row > .composer-preview { min-width: 0; max-height: var(--size-composer-max); }
 /* 送るボタンは丸い記号。指で押しやすい大きさ（--size-icon-lg）にする */
-.send-button { flex: none; width: var(--size-icon-lg); height: var(--size-icon-lg); min-height: var(--size-icon-lg); padding: 0; color: var(--on-accent); background: var(--accent); border-radius: var(--radius-round); }
-.send-button:hover:not(:disabled) { background: var(--accent); border-color: var(--on-accent); }
+.send-button { flex: none; width: var(--size-icon-lg); height: var(--size-icon-lg); min-height: var(--size-icon-lg); padding: 0; color: var(--accent-ink); background: var(--accent-fill); border-color: var(--accent-line); border-radius: var(--radius-round); }
+.send-button:hover:not(:disabled) { background: var(--accent-fill); border-color: var(--accent); }
 .composer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); min-width: 0; }
 /* スレッドの送る欄。送れなかった知らせを入力欄の下に出す */
 .composer-stack { display: grid; gap: var(--space-4); max-width: var(--width-read); }

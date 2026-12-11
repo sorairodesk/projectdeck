@@ -1,4 +1,4 @@
-/* ボタン（egui の Button）。主ボタンは選択の色。リンクのボタンも同じ形にする */
+/* ボタン（egui の Button）。ベタ塗りの操作面で、主張させない。主ボタンだけアクセントの面と枠にする。リンクのボタンも同じ形にする */
 button, .button {
   display: inline-flex;
   align-items: center;
@@ -18,9 +18,13 @@ button, .button {
 .button:hover { text-decoration: none; }
 button:hover:not(:disabled), .button:hover { background: var(--surface-hover); border-color: var(--ink-subtle); }
 button:active:not(:disabled), .button:active { border-color: var(--ink); }
-button.primary { color: var(--on-accent); background: var(--accent); min-width: var(--size-button-min); }
-button.primary:hover:not(:disabled) { background: var(--accent); border-color: var(--on-accent); }
+/* 主ボタンは操作面にアクセントの面を重ね、枠を --accent にする。透ける面だけだと下の面が透けて
+   ふつうのボタンより弱く見え、押せないとき（薄くしたとき）に見分けられない */
+button.primary { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); border-color: var(--accent); min-width: var(--size-button-min); }
+button.primary:hover:not(:disabled) { background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-hover); border-color: var(--accent-ink); }
 button:disabled { opacity: 0.45; cursor: default; }
+/* 押せない主ボタンも、アクセントの枠と文字が分かる濃さに留める */
+button.primary:disabled { opacity: 0.6; }
 
 /* 選ぶ欄と書く欄。同じ色と形にする */
 select, .draft-text {

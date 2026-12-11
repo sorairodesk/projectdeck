@@ -3,20 +3,37 @@
  */
 
 :root {
-  --surface-page: #0e1521;
-  --surface-bar: #111a28;
-  --surface-panel: #172131;
-  --surface-control: #222f41;
-  --surface-sunken: #0b121d;
-  --surface-hover: #2e4156;
-  --ink: #e2eaf6;
-  --ink-muted: #bac6da;
-  --ink-subtle: #91a5bd;
-  --link: #85c1ff;
-  --line: #2c394d;
-  --line-strong: #43546e;
-  --accent: #1e6766;
-  --on-accent: #f2fbfa;
+  /* 配色（#168）。無彩色のグラファイトの面に、青灰のアクセントを「今ここ」（選んでいるもの・判断が要るもの）
+     だけに使う。値の表と、Swift の側が合わせる名前は style/README.md の「配色のトークン」にある。
+     面は外から内へ明るくする：レール < 左右の欄 < 中央 < カード。境界は髪の毛ほどの線と明るさの差で分ける */
+  --surface-rail: #101011;
+  --surface-side: #161617;
+  --surface-center: #1d1d1f;
+  --surface-card: #27272a;
+  --surface-footer: #232325;
+  --surface-control: #303034;
+  --surface-hover: #323236;
+  /* 前からの名前。区画のファイルはこちらも使う */
+  --surface-page: var(--surface-center);
+  --surface-bar: var(--surface-rail);
+  --surface-panel: var(--surface-card);
+  /* 入力欄・バッジの下地。明るい札（--danger など）の上の文字の色にも使う */
+  --surface-sunken: var(--surface-side);
+  --ink: #f0f0f2;
+  --ink-muted: #c3c4c8;
+  /* 補助の文字。カードの面（--surface-card）の上で 5.31:1 */
+  --ink-subtle: #999aa0;
+  --link: #9fbcdb;
+  /* 境界。--line は髪の毛ほどの線（hairline）、--line-strong は少し見える線（subtle） */
+  --line: rgb(255 255 255 / 0.09);
+  --line-strong: rgb(255 255 255 / 0.14);
+  /* アクセント。塗るときは --accent-fill の面に --accent-ink の文字、枠は --accent-line。
+     --accent そのものは細い印（チェック、進みの棒、選んだ枠）にだけ使い、面をベタに塗らない */
+  --accent: #7c9cbf;
+  --accent-ink: #d4e4f4;
+  --accent-fill: rgb(124 156 191 / 0.16);
+  --accent-line: rgb(124 156 191 / 0.42);
+  --on-accent: var(--accent-ink);
   --info: #6fb2ff;
   --info-fill: #192a3f;
   --violet: #bb9fff;
@@ -30,7 +47,7 @@
   --danger-fill: #311a21;
   --idle: #a79dc4;
   --idle-fill: #20202f;
-  --neutral-fill: #1a212c;
+  --neutral-fill: #212123;
   --teal: #3fbf9f;
   --orange: #d29461;
   --space-1: 2px;
@@ -95,13 +112,15 @@
   --mix-tint: 12%;
   --mix-kind-weak: 50%;
   --mix-kind-light: 7%;
-  --glass-frame: rgb(17 26 40 / 0.62);
-  --glass-sheet: rgb(17 26 40 / 0.78);
-  --glass-line: rgb(255 255 255 / 0.13);
+  /* ガラスの面。下の面の色（--surface-rail、--surface-side）に透けを足したもの */
+  --glass-frame: rgb(16 16 17 / 0.86);
+  --glass-sheet: rgb(22 22 23 / 0.9);
+  --glass-line: var(--line-strong);
   --glass-saturate: 1.6;
   --blur-frame: 24px;
   --blur-sheet: 24px;
-  --background-page: radial-gradient(700px 500px at 20% 0, #1d3b52 0, transparent 65%);
+  /* 発光や派手なグラデーションは使わない（#168）。面の色だけにする */
+  --background-page: none;
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.35);
   --shadow-float: 0 2px 6px rgb(0 0 0 / 0.45);
   --shadow-panel: -8px 0 24px rgb(0 0 0 / 0.35);
@@ -109,19 +128,26 @@
   --shadow-highlight: inset 0 1px 0 rgb(255 255 255 / 0.12);
 }
 :root[data-theme="light"] {
-  --surface-page: #f3f5f9;
-  --surface-bar: #ffffff;
-  --surface-panel: #ffffff;
-  --surface-control: #e4e9f1;
-  --surface-sunken: #ffffff;
-  --surface-hover: #d5dce6;
-  --ink: #141b27;
-  --ink-muted: #445066;
-  --ink-subtle: #5b697f;
+  /* ライト（ホワイト）。ダークと同じ名前で、明暗だけを入れ替える */
+  --surface-rail: #e8e8ea;
+  --surface-side: #f1f1f2;
+  --surface-center: #fafafa;
+  --surface-card: #ffffff;
+  --surface-footer: #f3f3f4;
+  --surface-control: #ebebed;
+  --surface-hover: #e1e1e4;
+  --surface-sunken: var(--surface-card);
+  --ink: #17181a;
+  --ink-muted: #3f4045;
+  /* 補助の文字。カードの面の上で 6.46:1、いちばん暗い面（--surface-rail）の上でも 5.28:1 */
+  --ink-subtle: #5d5e64;
   --link: #1c5fa8;
-  --line: #d5dce6;
-  --line-strong: #bcc6d4;
-  --on-accent: #ffffff;
+  --line: rgb(23 24 26 / 0.1);
+  --line-strong: rgb(23 24 26 / 0.16);
+  --accent: #6d90b5;
+  --accent-ink: #3c5d80;
+  --accent-fill: rgb(109 144 181 / 0.16);
+  --accent-line: rgb(109 144 181 / 0.42);
   --info: #1c5fa8;
   --info-fill: #eff4f9;
   --violet: #5b3fb0;
@@ -135,14 +161,14 @@
   --danger-fill: #fbe9e7;
   --idle: #5f5480;
   --idle-fill: #f4f3f6;
-  --neutral-fill: #f4f5f6;
+  --neutral-fill: #f4f4f5;
   --teal: #12705c;
   --orange: #8f5320;
-  --glass-frame: rgb(255 255 255 / 0.62);
-  --glass-sheet: rgb(255 255 255 / 0.78);
-  --glass-line: rgb(20 30 50 / 0.10);
-  --background-page: radial-gradient(700px 500px at 20% 0, #d7e7f5 0, transparent 65%);
+  --glass-frame: rgb(232 232 234 / 0.86);
+  --glass-sheet: rgb(241 241 242 / 0.9);
   --shadow-pop: 0 8px 24px rgb(0 0 0 / 0.12);
-  --shadow-glass: 0 8px 24px rgb(30 50 90 / 0.12);
+  --shadow-float: 0 2px 6px rgb(0 0 0 / 0.12);
+  --shadow-panel: -8px 0 24px rgb(0 0 0 / 0.12);
+  --shadow-glass: 0 8px 24px rgb(0 0 0 / 0.1);
   --shadow-highlight: inset 0 1px 0 rgb(255 255 255 / 0.9);
 }

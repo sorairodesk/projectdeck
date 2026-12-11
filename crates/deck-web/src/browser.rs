@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
+use crate::theme::{self, ThemeChoice};
 use crate::{cache, draft_store, mode, quick_reply, review, snooze, unread};
 
 fn storage() -> Option<web_sys::Storage> {
@@ -94,6 +95,30 @@ pub fn store_snapshot(snapshot: &StateSnapshot) {
 
 /// 状態を書けなかったときに、下書きから空けるゆとり（UTF-16 の単位の数）。
 const SNAPSHOT_SLACK_UNITS: usize = 64 * 1024;
+
+/// この端末の配色の選び方。保存が無ければ既定（ダーク）。
+pub fn stored_theme() -> ThemeChoice {
+    let value = storage().and_then(|storage| storage.get_item(theme::STORAGE_KEY).ok().flatten());
+    theme::from_storage(value.as_deref())
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// index.html の先頭のスクリプトが置く、保存した選択から配色を付け直す関数。
+    #[wasm_bindgen(js_name = deckApplyTheme, catch)]
+    fn deck_apply_theme() -> Result<(), JsValue>;
+}
+
+/// 配色の選び方を保存し、画面に当てる。書けなくても画面は動く（当てるのは保存できたときだけ）。
+pub fn store_theme(choice: ThemeChoice) {
+    if let Some(storage) = storage()
+        && storage
+            .set_item(theme::STORAGE_KEY, choice.to_stored())
+            .is_ok()
+    {
+        let _ = deck_apply_theme();
+    }
+}
 
 /// チャットの右の欄を畳んだことを覚えるキー。
 const SIDE_RAIL_KEY: &str = "deck-web.side-rail-hidden";

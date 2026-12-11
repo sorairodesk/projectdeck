@@ -54,6 +54,7 @@ mod share_panel;
 mod side_rail;
 mod snooze;
 mod start_thread;
+mod theme;
 mod thread_chat;
 mod thread_list;
 mod thread_page;
