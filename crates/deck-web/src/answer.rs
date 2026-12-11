@@ -1,12 +1,40 @@
 //! 判断待ちに答えるときの、入力の持ち方と送る値。ブラウザなしで試験できる。
+//!
+//! 1つ選択の判断待ちは、肢を押すとすぐには送らず、端末の中で [`UNDO_MS`] だけ持つ（[`Hold`]）。
+//! そのあいだだけ取り消せる。送ったあとはエージェントがすぐ動き出すので取り消せない。
 
-use deck_api::{AttentionAnswer, AttentionItem, PermissionRequest};
+use std::collections::HashMap;
 
-use crate::base::RetryKey;
+use deck_api::{
+    AnswerRequest, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
+    IdempotencyKey, PermissionRequest,
+};
+use serde::{Deserialize, Serialize};
 
-/// 最初に選んでおく案（推奨の案）。
+use crate::base::{ClientError, RetryKey};
+
+/// 1つ選択の肢を押してから送るまで、取り消せる時間（ミリ秒）。
+pub const UNDO_MS: f64 = 4_000.0;
+
+/// 複数選択で最初に選んでおく案（推奨の案）。1つ選択は押すとすぐ送る（送る待ちに入る）ので、
+/// 推奨の案は選んでおかず、「推奨」の印を付けるだけにする。
 pub fn initial_selection(item: &AttentionItem) -> Vec<u32> {
-    item.recommended.into_iter().collect()
+    if item.multi_select {
+        item.recommended.into_iter().collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// 1タップで答えるか。サービスが1タップでよいとした（[`deck_api::AttentionDisplay::one_tap`]）、
+/// 選択肢があり1つだけ選ぶ判断待ち。権限の確認は、印があっても1タップにしない。
+/// 複数選択・文章と、1タップにしない選択肢（「使っていいよ」の頼みなど）は「回答する」で送る。
+pub fn answers_in_one_tap(item: &AttentionItem) -> bool {
+    !item.options.is_empty()
+        && !item.multi_select
+        && item.kind != AttentionKind::Permission
+        && item.permission.is_none()
+        && item.display.as_ref().is_some_and(|d| d.one_tap)
 }
 
 /// 案を押したあとの選択。1つ選択は入れ替え、複数選択は足し引きする。
@@ -29,11 +57,777 @@ pub fn can_allow(request: &PermissionRequest, full: Option<&str>) -> bool {
 /// 送った回答と、その冪等性の鍵。同じ回答を送り直すときは同じ鍵を使い、二重に答えない。
 pub type SentAnswer = RetryKey<AttentionAnswer>;
 
+/// 1つ選択の判断待ちの、押してから送り終えるまでの状態。
+///
+/// ```text
+/// Idle ─tap→ Held ─期限→ Sending ─→ Sent
+///             │  ↑tap（ほかの肢に替える。時間は数え直す）
+///             ├─undo→ Idle
+///             └─close→ Closed（送らない）
+/// Sending ─409→ Closed、400 など→ Rejected、ほかの失敗→ Failed ─retry→ Sending（同じ鍵）
+/// ```
+///
+/// 一度でも送った答えのある判断待ちが閉じたときは、届いたかどうかを閉じた判断待ちの答えと比べて決め、
+/// 分からなければ `Unknown` にする（[`Holds`]）。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Hold {
+    /// まだ押していない（取り消した）。
+    #[default]
+    Idle,
+    /// 押した肢を端末で持っている。`due_ms`（`Date.now()` のミリ秒）に送る。その前なら取り消せる。
+    Held { index: u32, due_ms: f64 },
+    /// 送っている。もう取り消せない。
+    Sending { index: u32 },
+    /// サービスが受け取った。
+    Sent { index: u32 },
+    /// 送れなかった（つながらないなど）。判断待ちは開いたままなので、送り直せる。
+    Failed { index: u32, reason: String },
+    /// サービスが受け付けなかった（400 など）。送り直しても同じなので、送り直さずに理由だけ出す。
+    Rejected { index: u32, reason: String },
+    /// 送る前か送っている間に、判断待ちが閉じた（ほかで答えた・期限切れ・失効）。この答えは使われていない。
+    Closed { index: u32 },
+    /// 送った（が応答を受け取れなかった）答えのある判断待ちが閉じ、その答えが届いたか分からない。
+    Unknown { index: u32 },
+}
+
+/// 送った結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Sent,
+    /// 判断待ちがもう閉じていた（409）。
+    Closed,
+    /// 要求を受け付けなかった（400 など）。送り直しても同じ。
+    Rejected(String),
+    /// 届かなかった・サービスの中の失敗など。同じ鍵で送り直せる。
+    Failed(String),
+}
+
+impl Outcome {
+    /// 応答から。409 は閉じていた、400・403・404 は受け付けなかった（送り直しても同じ）、ほかは送り直せる。
+    pub fn of<T>(result: &Result<T, ClientError>) -> Self {
+        let Err(failure) = result else {
+            return Outcome::Sent;
+        };
+        match failure {
+            ClientError::Api(error) if error.kind == ApiErrorKind::Conflict => Outcome::Closed,
+            ClientError::Api(error)
+                if matches!(
+                    error.kind,
+                    ApiErrorKind::Invalid | ApiErrorKind::Forbidden | ApiErrorKind::NotFound
+                ) =>
+            {
+                Outcome::Rejected(failure.to_string())
+            }
+            _ => Outcome::Failed(failure.to_string()),
+        }
+    }
+}
+
+impl Hold {
+    /// 肢を押した。持っている間にほかの肢を押したら替え、時間を数え直す。持っている肢をもう一度押しても
+    /// 時間は延ばさない。送っている・送った・閉じた・受け付けられなかったあとは何もしない（二重に答えない）。
+    /// 持ち始めたら `true`。
+    pub fn tap(&mut self, index: u32, now_ms: f64) -> bool {
+        match self {
+            Hold::Held { index: held, .. } if *held == index => false,
+            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } => {
+                *self = Hold::Held {
+                    index,
+                    due_ms: now_ms + UNDO_MS,
+                };
+                true
+            }
+            Hold::Sending { .. }
+            | Hold::Sent { .. }
+            | Hold::Rejected { .. }
+            | Hold::Closed { .. }
+            | Hold::Unknown { .. } => false,
+        }
+    }
+
+    /// 取り消す。持っている間だけ。取り消したら `true`。
+    pub fn undo(&mut self) -> bool {
+        let held = matches!(self, Hold::Held { .. });
+        if held {
+            *self = Hold::Idle;
+        }
+        held
+    }
+
+    /// 送るまでの残り（ミリ秒、0 以上）。持っていなければ `None`。
+    pub fn remaining_ms(&self, now_ms: f64) -> Option<f64> {
+        match self {
+            Hold::Held { due_ms, .. } => Some((due_ms - now_ms).max(0.0)),
+            _ => None,
+        }
+    }
+
+    /// 期限が来ていれば送る側へ移し、送る肢を返す。
+    pub fn take_due(&mut self, now_ms: f64) -> Option<u32> {
+        match *self {
+            Hold::Held { due_ms, .. } if now_ms >= due_ms => self.send_now(),
+            _ => None,
+        }
+    }
+
+    /// 期限を待たずに送る（「今すぐ送る」、画面が隠れたとき、送り直し）。送る肢を返す。
+    pub fn send_now(&mut self) -> Option<u32> {
+        match *self {
+            Hold::Held { index, .. } | Hold::Failed { index, .. } => {
+                *self = Hold::Sending { index };
+                Some(index)
+            }
+            _ => None,
+        }
+    }
+
+    /// 送った結果を当てる。送っている間でなければ何もしない。
+    pub fn finish(&mut self, outcome: Outcome) {
+        let Hold::Sending { index } = *self else {
+            return;
+        };
+        *self = match outcome {
+            Outcome::Sent => Hold::Sent { index },
+            Outcome::Closed => Hold::Closed { index },
+            Outcome::Rejected(reason) => Hold::Rejected { index, reason },
+            Outcome::Failed(reason) => Hold::Failed { index, reason },
+        };
+    }
+
+    /// 判断待ちが閉じた（一覧から消えた）。持っていた答え・送れなかった答えは送らずに捨て、
+    /// 捨てたことを知らせるため `Closed` にする。そうしたら `true`。送っている間は応答に任せる。
+    pub fn close(&mut self) -> bool {
+        match *self {
+            Hold::Held { index, .. } | Hold::Failed { index, .. } => {
+                *self = Hold::Closed { index };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 選んだ肢（持っている・送っている・送った・送れなかった・閉じた・分からない）。
+    pub fn chosen(&self) -> Option<u32> {
+        match *self {
+            Hold::Idle => None,
+            Hold::Held { index, .. }
+            | Hold::Sending { index }
+            | Hold::Sent { index }
+            | Hold::Failed { index, .. }
+            | Hold::Rejected { index, .. }
+            | Hold::Closed { index }
+            | Hold::Unknown { index } => Some(index),
+        }
+    }
+
+    /// 肢を押せないか。持っている間は、ほかの肢に替えられるよう押せるままにする。
+    pub fn locks_choices(&self) -> bool {
+        !matches!(self, Hold::Idle | Hold::Held { .. } | Hold::Failed { .. })
+    }
+
+    /// 文章の回答と取り下げを押せないか。選んだ答えと食い違う答えを同時に送らないようにする。
+    /// 受け付けられなかった答えは使われていないので、ほかの答え方はできる。
+    pub fn locks_other_answers(&self) -> bool {
+        !matches!(
+            self,
+            Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. }
+        )
+    }
+
+    /// 送る答え。
+    pub fn answer(index: u32) -> AttentionAnswer {
+        AttentionAnswer::Choice(deck_api::ChoiceAnswer {
+            indexes: vec![index],
+        })
+    }
+}
+
+/// 送る待ちの答え1つと、画面に出す言葉。
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeldAnswer {
+    pub hold: Hold,
+    /// 押した肢の文（押した肢ごと）。
+    labels: HashMap<u32, String>,
+    /// 判断待ちの問い（閉じて一覧から消えたあとの知らせに出す）。
+    pub ask: String,
+    /// 送った答えの鍵（肢ごと）。送り直しや、ほかの肢から戻って送るときは同じ鍵で送り、二重に答えない。
+    /// ここにある肢は、一度は送った（届いたかもしれない）。
+    keys: HashMap<u32, IdempotencyKey>,
+    /// 閉じた（`Closed`・`Unknown` になった）順。知らせを古いものから並べる。
+    closed_seq: u64,
+    /// `Unknown` の答えを、閉じた判断待ちの答えと比べたか。
+    checked: bool,
+}
+
+impl HeldAnswer {
+    /// 押した肢の文。
+    pub fn label_of(&self, index: u32) -> String {
+        self.labels.get(&index).cloned().unwrap_or_default()
+    }
+
+    /// 選んだ肢の文。
+    pub fn label(&self) -> String {
+        self.hold
+            .chosen()
+            .map(|index| self.label_of(index))
+            .unwrap_or_default()
+    }
+
+    /// 一度でも送った答えがあるか（届いたかもしれない）。
+    fn attempted(&self) -> bool {
+        !self.keys.is_empty()
+    }
+}
+
+/// 送る前に閉じた答えの知らせの種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dropped {
+    /// 送っていない。
+    NotSent,
+    /// 届いたか分からない。
+    Unknown,
+}
+
+/// 閉じた判断待ちの、知らせに出す答え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub id: AttentionId,
+    pub label: String,
+    pub ask: String,
+    pub dropped: Dropped,
+}
+
+/// 送る途中の答え（タブを閉じるまで保存し、ページを開き直したら同じ鍵で送り直す）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    pub id: AttentionId,
+    pub index: u32,
+    /// まだ一度も送っていなければ `None`（送るときに作る）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<IdempotencyKey>,
+    pub label: String,
+    pub ask: String,
+}
+
+/// 送る途中の答えを保存するキー（sessionStorage）。
+pub const PENDING_KEY: &str = "deck-web.held-answers";
+
+/// 保存する文字列。送る途中の答えがなければ `None`（保存を消す）。
+pub fn encode_pending(pending: &[Pending]) -> Option<String> {
+    if pending.is_empty() {
+        return None;
+    }
+    serde_json::to_string(pending).ok()
+}
+
+/// 保存した文字列から読む。読めなければ空。
+pub fn decode_pending(text: &str) -> Vec<Pending> {
+    serde_json::from_str(text).unwrap_or_default()
+}
+
+/// 判断待ちごとの、1タップの答えの送る待ち。画面（パネル）ではなくアプリが持つので、画面を移っても残る。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Holds {
+    items: HashMap<AttentionId, HeldAnswer>,
+    /// 閉じた順の数え（[`HeldAnswer::closed_seq`]）。
+    seq: u64,
+}
+
+impl Holds {
+    pub fn get(&self, id: &AttentionId) -> Option<&HeldAnswer> {
+        self.items.get(id)
+    }
+
+    /// 何も持っていないか。
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// 肢を押した。持ち始めたら（替えたら）`true`。押せない状態（送った・閉じたなど）では、文も問いも変えない。
+    pub fn tap(
+        &mut self,
+        id: &AttentionId,
+        index: u32,
+        label: String,
+        ask: String,
+        now_ms: f64,
+    ) -> bool {
+        let held = self.items.entry(id.clone()).or_insert_with(|| HeldAnswer {
+            hold: Hold::Idle,
+            labels: HashMap::new(),
+            ask: String::new(),
+            keys: HashMap::new(),
+            closed_seq: 0,
+            checked: false,
+        });
+        let tapped = held.hold.tap(index, now_ms);
+        if tapped {
+            held.labels.insert(index, label);
+            held.ask = ask;
+        }
+        tapped
+    }
+
+    /// 取り消す。取り消したら、一度も送っていなければ記録ごと消す（送った鍵は、戻って送るときのために残す）。
+    pub fn undo(&mut self, id: &AttentionId) -> bool {
+        let Some(held) = self.items.get_mut(id) else {
+            return false;
+        };
+        let undone = held.hold.undo();
+        if undone && !held.attempted() {
+            self.items.remove(id);
+        }
+        undone
+    }
+
+    /// 送るまでの残り（ミリ秒）。持っていなければ `None`。
+    pub fn remaining_ms(&self, id: &AttentionId, now_ms: f64) -> Option<f64> {
+        self.items.get(id)?.hold.remaining_ms(now_ms)
+    }
+
+    /// 送る要求を作り、送っている印にする。`now` なら期限を待たない（今すぐ送る・送り直し・画面が隠れた）。
+    /// 期限前か、送るものがなければ `None`。鍵は肢ごとに1つで、同じ肢は何度送っても同じ鍵になる。
+    pub fn start_send(
+        &mut self,
+        id: &AttentionId,
+        now_ms: f64,
+        now: bool,
+        new_key: impl FnOnce() -> IdempotencyKey,
+    ) -> Option<AnswerRequest> {
+        let held = self.items.get_mut(id)?;
+        let index = if now {
+            held.hold.send_now()
+        } else {
+            held.hold.take_due(now_ms)
+        }?;
+        let idempotency_key = held.keys.entry(index).or_insert_with(new_key).clone();
+        Some(AnswerRequest {
+            answer: Hold::answer(index),
+            idempotency_key,
+        })
+    }
+
+    /// 送った結果を当てる。409 でも、ほかの肢を前に送っていれば、そちらが届いたかもしれないので `Unknown`。
+    pub fn finish(&mut self, id: &AttentionId, outcome: Outcome) {
+        let Some(held) = self.items.get_mut(id) else {
+            return;
+        };
+        held.hold.finish(outcome);
+        if let Hold::Closed { index } = held.hold {
+            // この肢の鍵は、届いていれば同じ応答が返るので、409 なら届いていない。
+            if held.keys.keys().any(|&other| other != index) {
+                held.hold = Hold::Unknown { index };
+                held.checked = false;
+            }
+            self.seq += 1;
+            held.closed_seq = self.seq;
+        }
+    }
+
+    /// `open` が `false` を返した判断待ち（閉じたもの）の答えを片付ける。
+    /// 持っていた答え・送れなかった答えは送らずに「閉じた」にし（知らせに出す）、一度でも送った答えが
+    /// あれば「分からない」にする（閉じた判断待ちの答えと比べて決める、[`Holds::settle`]）。
+    /// 送り終えた・受け付けられなかった記録は消し、送っている間は応答に任せる。何か変えたら `true`。
+    pub fn close_missing(&mut self, open: impl Fn(&AttentionId) -> bool) -> bool {
+        let mut changed = false;
+        let mut seq = self.seq;
+        self.items.retain(|id, held| {
+            if open(id) {
+                return true;
+            }
+            let attempted = held.attempted();
+            let closed = if held.hold.close() {
+                true
+            } else if held.hold == Hold::Idle
+                && let Some(&index) = held.keys.keys().min()
+            {
+                // 送れなかった答えを取り消したあとに閉じた。送った答えが届いたかもしれない。
+                held.hold = Hold::Closed { index };
+                true
+            } else {
+                false
+            };
+            if closed {
+                changed = true;
+                seq += 1;
+                held.closed_seq = seq;
+                if attempted && let Hold::Closed { index } = held.hold {
+                    held.hold = Hold::Unknown { index };
+                    held.checked = false;
+                }
+            }
+            let keep = matches!(
+                held.hold,
+                Hold::Sending { .. } | Hold::Closed { .. } | Hold::Unknown { .. }
+            );
+            changed |= !keep;
+            keep
+        });
+        self.seq = seq;
+        changed
+    }
+
+    /// まだ確かめていない「分からない」答えがあれば、確かめた印を付けて `true`（閉じた判断待ちを取りに行く）。
+    pub fn take_unchecked(&mut self) -> bool {
+        let mut any = false;
+        for held in self.items.values_mut() {
+            if matches!(held.hold, Hold::Unknown { .. }) && !held.checked {
+                held.checked = true;
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// 「分からない」答えを、閉じた判断待ち（`GET /v2/attention/resolved`）の答えと比べて決める。
+    /// 送った肢のどれかで答えてあれば届いた（記録を消し、知らせない）。ほかの答えか取り下げなら、この答えは
+    /// 使われていないので「送っていない」。一覧に見つからなければ「分からない」のまま。何か変えたら `true`。
+    pub fn settle(&mut self, resolved: &[AttentionItem]) -> bool {
+        let mut changed = false;
+        self.items.retain(|id, held| {
+            let Hold::Unknown { index } = held.hold else {
+                return true;
+            };
+            let Some(item) = resolved.iter().find(|item| &item.id == id) else {
+                return true;
+            };
+            changed = true;
+            let arrived = match &item.answer {
+                Some(AttentionAnswer::Choice(choice)) => match choice.indexes.as_slice() {
+                    [chosen] => held.keys.contains_key(chosen),
+                    _ => false,
+                },
+                _ => false,
+            };
+            if arrived {
+                return false;
+            }
+            held.hold = Hold::Closed { index };
+            true
+        });
+        changed
+    }
+
+    /// 閉じて送らなかった答えと、届いたか分からない答え（知らせに出す）。閉じたのが古いものから。
+    pub fn notices(&self) -> Vec<Notice> {
+        let mut notices: Vec<_> = self
+            .items
+            .iter()
+            .filter_map(|(id, held)| {
+                let dropped = match held.hold {
+                    Hold::Closed { .. } => Dropped::NotSent,
+                    Hold::Unknown { .. } => Dropped::Unknown,
+                    _ => return None,
+                };
+                Some((
+                    held.closed_seq,
+                    Notice {
+                        id: id.clone(),
+                        label: held.label(),
+                        ask: held.ask.clone(),
+                        dropped,
+                    },
+                ))
+            })
+            .collect();
+        notices.sort_by_key(|(seq, _)| *seq);
+        notices.into_iter().map(|(_, notice)| notice).collect()
+    }
+
+    /// 閉じた答えの知らせを消す。
+    pub fn dismiss(&mut self, id: &AttentionId) {
+        if self
+            .items
+            .get(id)
+            .is_some_and(|held| matches!(held.hold, Hold::Closed { .. } | Hold::Unknown { .. }))
+        {
+            self.items.remove(id);
+        }
+    }
+
+    /// 文章・取り下げなど、ほかの答え方で答え終えた。送れなかった・受け付けられなかった1タップの答えは
+    /// 使われていないので忘れる（閉じたあとに「送っていない」と知らせない）。
+    pub fn forget(&mut self, id: &AttentionId) -> bool {
+        let forget = self.items.get(id).is_some_and(|held| {
+            matches!(
+                held.hold,
+                Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. }
+            )
+        });
+        if forget {
+            self.items.remove(id);
+        }
+        forget
+    }
+
+    /// 持っている答えの判断待ち（画面が隠れるときに、まとめて送る）。送れなかった答えは、利用者が
+    /// 「もう一度送る」を選ぶまで送らない。
+    pub fn held(&self) -> Vec<AttentionId> {
+        let mut ids: Vec<_> = self
+            .items
+            .iter()
+            .filter(|(_, held)| matches!(held.hold, Hold::Held { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// 送る途中の答え（持っている・送っている）。保存して、ページを開き直したら送り直す。
+    pub fn pending(&self) -> Vec<Pending> {
+        let mut pending: Vec<_> = self
+            .items
+            .iter()
+            .filter_map(|(id, held)| {
+                let (Hold::Held { index, .. } | Hold::Sending { index }) = held.hold else {
+                    return None;
+                };
+                Some(Pending {
+                    id: id.clone(),
+                    index,
+                    key: held.keys.get(&index).cloned(),
+                    label: held.label_of(index),
+                    ask: held.ask.clone(),
+                })
+            })
+            .collect();
+        pending.sort_by(|a, b| a.id.cmp(&b.id));
+        pending
+    }
+
+    /// 保存してあった送る途中の答えを、すぐ送る持ち方で戻す。もう持っている判断待ちは飛ばす。
+    /// 戻した判断待ちを返す（呼び出し側がすぐ送る。鍵は保存した鍵を使う）。
+    pub fn restore(&mut self, pending: Vec<Pending>) -> Vec<AttentionId> {
+        let mut restored = Vec::new();
+        for entry in pending {
+            if self.items.contains_key(&entry.id) {
+                continue;
+            }
+            restored.push(entry.id.clone());
+            self.items.insert(
+                entry.id,
+                HeldAnswer {
+                    hold: Hold::Held {
+                        index: entry.index,
+                        due_ms: 0.0,
+                    },
+                    labels: HashMap::from([(entry.index, entry.label)]),
+                    ask: entry.ask,
+                    keys: entry
+                        .key
+                        .map(|key| HashMap::from([(entry.index, key)]))
+                        .unwrap_or_default(),
+                    closed_seq: 0,
+                    checked: false,
+                },
+            );
+        }
+        restored
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use deck_api::Truncation;
 
     use super::*;
+
+    fn item(options: &[&str], multi: bool, recommended: Option<u32>) -> AttentionItem {
+        serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "kind": "decision",
+            "status": "open",
+            "ask": "どれにしますか",
+            "options": options,
+            "multi_select": multi,
+            "recommended": recommended,
+            "created_at": "2026-12-11T00:00:00Z",
+            "display": {
+                "kind_label": "決めてほしいこと",
+                "title": "どれにしますか",
+                "can_remember": false,
+                "one_tap": !multi && !options.is_empty(),
+            },
+        }))
+        .unwrap()
+    }
+
+    fn resolved(id: &str, answer: AttentionAnswer) -> AttentionItem {
+        let mut item = item(&["A", "B", "C"], false, None);
+        item.id = AttentionId(id.into());
+        item.status = deck_api::AttentionStatus::Answered;
+        item.answer = Some(answer);
+        item
+    }
+
+    fn api_error(kind: ApiErrorKind) -> ClientError {
+        ClientError::Api(deck_api::ApiError {
+            kind,
+            message: "失敗".into(),
+        })
+    }
+
+    fn keys() -> impl FnMut() -> IdempotencyKey {
+        let mut count = 0;
+        move || {
+            count += 1;
+            IdempotencyKey(format!("k{count}"))
+        }
+    }
+
+    fn conflict() -> ClientError {
+        api_error(ApiErrorKind::Conflict)
+    }
+
+    #[test]
+    fn the_recommended_option_is_only_preselected_for_multi_select() {
+        assert!(answers_in_one_tap(&item(&["A", "B"], false, Some(1))));
+        assert_eq!(
+            initial_selection(&item(&["A", "B"], false, Some(1))),
+            [0_u32; 0]
+        );
+        assert!(!answers_in_one_tap(&item(&["A", "B"], true, Some(1))));
+        assert_eq!(initial_selection(&item(&["A", "B"], true, Some(1))), [1]);
+        // 選択肢のない判断待ちは文章で答える。
+        assert!(!answers_in_one_tap(&item(&[], false, None)));
+    }
+
+    #[test]
+    fn one_tap_needs_the_service_flag_and_never_applies_to_permissions() {
+        let mut one = item(&["A", "B"], false, None);
+        assert!(answers_in_one_tap(&one));
+        // 「使っていいよ」の頼み（dot-go:）など、サービスが1タップにしないものは確かめてから送る。
+        let mut go_ahead = one.clone();
+        go_ahead.id = AttentionId("dot-go:c1:1-2".into());
+        go_ahead.display.as_mut().unwrap().one_tap = false;
+        assert!(!answers_in_one_tap(&go_ahead));
+        // 印のない前の版のサービスも、確かめてから送る。
+        let mut old = one.clone();
+        old.display = None;
+        assert!(!answers_in_one_tap(&old));
+        // 印があっても、権限の確認は1タップにしない。
+        one.kind = AttentionKind::Permission;
+        assert!(!answers_in_one_tap(&one));
+        let mut with_permission = item(&["A", "B"], false, None);
+        with_permission.permission = Some(PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: None,
+            block_id: None,
+            input_preview: "ls".into(),
+            truncation: None,
+            blocked_path: None,
+        });
+        assert!(!answers_in_one_tap(&with_permission));
+    }
+
+    #[test]
+    fn a_tap_is_held_and_sent_when_the_window_elapses() {
+        let mut hold = Hold::default();
+        assert!(hold.tap(1, 1_000.0));
+        assert_eq!(hold.chosen(), Some(1));
+        assert_eq!(hold.remaining_ms(1_000.0), Some(UNDO_MS));
+        // 持っている間は、ほかの肢に替えられるが、文章や取り下げとは食い違わせない。
+        assert!(!hold.locks_choices());
+        assert!(hold.locks_other_answers());
+        assert_eq!(hold.take_due(1_000.0 + UNDO_MS - 1.0), None);
+        assert_eq!(hold.take_due(1_000.0 + UNDO_MS), Some(1));
+        assert_eq!(hold, Hold::Sending { index: 1 });
+        // 送り始めたら取り消せず、押し直しても二重に送らない。
+        assert!(!hold.undo());
+        assert!(!hold.tap(0, 9_000.0));
+        assert!(hold.locks_choices());
+        assert_eq!(hold.take_due(99_000.0), None);
+        hold.finish(Outcome::of(&Ok::<(), ClientError>(())));
+        assert_eq!(hold, Hold::Sent { index: 1 });
+        assert!(!hold.close());
+    }
+
+    #[test]
+    fn undo_only_works_while_held() {
+        let mut hold = Hold::default();
+        assert!(!hold.undo());
+        hold.tap(0, 0.0);
+        assert!(hold.undo());
+        assert_eq!(hold, Hold::Idle);
+        assert_eq!(hold.chosen(), None);
+        // 取り消したあとに期限が来ても送らない。
+        assert_eq!(hold.take_due(UNDO_MS * 2.0), None);
+        assert_eq!(hold.remaining_ms(0.0), None);
+    }
+
+    #[test]
+    fn tapping_another_option_restarts_the_window() {
+        let mut hold = Hold::default();
+        hold.tap(0, 0.0);
+        // 同じ肢をもう一度押しても延ばさない。
+        assert!(!hold.tap(0, 1_000.0));
+        assert_eq!(hold.remaining_ms(1_000.0), Some(UNDO_MS - 1_000.0));
+        assert!(hold.tap(2, 3_000.0));
+        assert_eq!(hold.chosen(), Some(2));
+        // 最初の押下の期限では送らない（先に起きた待ちは何もしない）。
+        assert_eq!(hold.take_due(UNDO_MS), None);
+        assert_eq!(hold.take_due(3_000.0 + UNDO_MS), Some(2));
+    }
+
+    #[test]
+    fn send_now_skips_the_rest_of_the_window() {
+        let mut hold = Hold::default();
+        assert_eq!(hold.send_now(), None);
+        hold.tap(1, 0.0);
+        assert_eq!(hold.send_now(), Some(1));
+        assert_eq!(hold.send_now(), None);
+    }
+
+    #[test]
+    fn a_closed_item_drops_the_held_answer() {
+        let mut hold = Hold::default();
+        assert!(!hold.close());
+        hold.tap(1, 0.0);
+        assert!(hold.close());
+        assert_eq!(hold, Hold::Closed { index: 1 });
+        assert_eq!(hold.take_due(UNDO_MS), None);
+        assert!(!hold.tap(0, UNDO_MS));
+        assert!(!hold.undo());
+    }
+
+    #[test]
+    fn a_409_while_sending_means_closed_and_other_failures_can_be_retried() {
+        let mut hold = Hold::default();
+        hold.tap(0, 0.0);
+        hold.send_now();
+        // 送っている間に閉じても、応答を待つ。
+        assert!(!hold.close());
+        hold.finish(Outcome::of(&Err::<(), _>(conflict())));
+        assert_eq!(hold, Hold::Closed { index: 0 });
+
+        let mut hold = Hold::default();
+        hold.tap(1, 0.0);
+        hold.send_now();
+        hold.finish(Outcome::of(&Err::<(), _>(ClientError::Offline("x".into()))));
+        assert!(matches!(hold, Hold::Failed { index: 1, .. }));
+        assert!(!hold.locks_choices());
+        assert!(!hold.locks_other_answers());
+        assert_eq!(hold.send_now(), Some(1));
+        hold.finish(Outcome::Failed("x".into()));
+        // 送れなかったまま判断待ちが閉じたら、送らずに知らせる。
+        assert!(hold.close());
+        assert_eq!(hold, Hold::Closed { index: 1 });
+    }
+
+    #[test]
+    fn a_result_outside_sending_is_ignored() {
+        let mut hold = Hold::default();
+        hold.finish(Outcome::Sent);
+        assert_eq!(hold, Hold::Idle);
+        hold.tap(0, 0.0);
+        hold.finish(Outcome::Sent);
+        assert!(matches!(hold, Hold::Held { .. }));
+        assert_eq!(
+            Hold::answer(2),
+            AttentionAnswer::Choice(deck_api::ChoiceAnswer { indexes: vec![2] })
+        );
+    }
 
     #[test]
     fn toggle_replaces_or_adds_and_removes() {
@@ -67,5 +861,348 @@ mod tests {
         assert!(!can_allow(&request, Some("ls")));
         assert!(!can_allow(&request, Some("rm -r")));
         assert!(can_allow(&request, Some("ls -l")));
+    }
+
+    #[test]
+    fn holds_survive_and_send_with_one_key_per_answer() {
+        let id = AttentionId("a1".into());
+        let mut new_key = keys();
+        let mut holds = Holds::default();
+        assert!(holds.tap(&id, 1, "B".into(), "どれ".into(), 0.0));
+        assert_eq!(holds.remaining_ms(&id, 1_000.0), Some(UNDO_MS - 1_000.0));
+        assert_eq!(holds.held(), std::slice::from_ref(&id));
+        assert_eq!(holds.start_send(&id, 1_000.0, false, &mut new_key), None);
+        let request = holds.start_send(&id, UNDO_MS, false, &mut new_key).unwrap();
+        assert_eq!(request.answer, Hold::answer(1));
+        assert_eq!(request.idempotency_key.0, "k1");
+        // 送れなかった答えは、同じ鍵で送り直す。
+        holds.finish(&id, Outcome::Failed("x".into()));
+        let again = holds.start_send(&id, 0.0, true, &mut new_key).unwrap();
+        assert_eq!(again.idempotency_key.0, "k1");
+        holds.finish(&id, Outcome::Sent);
+        assert_eq!(holds.get(&id).unwrap().hold, Hold::Sent { index: 1 });
+        assert!(holds.held().is_empty());
+        // 一覧から消えたら（答えが届いた）、記録も消す。知らせは出さない。
+        assert!(holds.close_missing(|_| false));
+        assert!(holds.is_empty());
+        assert!(holds.notices().is_empty());
+    }
+
+    #[test]
+    fn switching_back_to_an_option_reuses_its_key() {
+        let id = AttentionId("a1".into());
+        let mut new_key = keys();
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        let first = holds.start_send(&id, 0.0, true, &mut new_key).unwrap();
+        holds.finish(&id, Outcome::Failed("x".into()));
+        // 送れなかったあと、ほかの肢に替えて送ると、その肢の鍵を作る。
+        assert!(holds.tap(&id, 1, "B".into(), "どれ".into(), 0.0));
+        let other = holds.start_send(&id, 0.0, true, &mut new_key).unwrap();
+        assert_ne!(other.idempotency_key, first.idempotency_key);
+        holds.finish(&id, Outcome::Failed("x".into()));
+        // 最初の肢に戻すと、最初の鍵で送る（前の要求が届いていても二重に答えない）。
+        assert!(holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0));
+        let back = holds.start_send(&id, 0.0, true, &mut new_key).unwrap();
+        assert_eq!(back.idempotency_key, first.idempotency_key);
+        assert_eq!(back.answer, Hold::answer(0));
+    }
+
+    #[test]
+    fn an_item_closed_while_sending_waits_for_the_reply_and_is_cleaned_up() {
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        // 送っている間に一覧から消えても（答えの出来事が先に届いた）、応答を待つ。
+        assert!(!holds.close_missing(|_| false));
+        assert_eq!(holds.get(&id).unwrap().hold, Hold::Sending { index: 0 });
+        assert_eq!(
+            holds.pending(),
+            [Pending {
+                id: id.clone(),
+                index: 0,
+                key: Some(IdempotencyKey("k1".into())),
+                label: "A".into(),
+                ask: "どれ".into(),
+            }]
+        );
+        holds.finish(&id, Outcome::Sent);
+        // 応答のあとに片付ける。届いたので知らせない。
+        assert!(holds.close_missing(|_| false));
+        assert!(holds.is_empty());
+        assert!(holds.notices().is_empty());
+        assert!(holds.pending().is_empty());
+    }
+
+    #[test]
+    fn a_tap_on_a_closed_answer_keeps_its_label_and_ask() {
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.close_missing(|_| false);
+        // 一覧に残ったままの画面から押しても、知らせの文は変えない。
+        assert!(!holds.tap(&id, 1, "B".into(), "別の問い".into(), 0.0));
+        assert_eq!(
+            holds.notices(),
+            [Notice {
+                id,
+                label: "A".into(),
+                ask: "どれ".into(),
+                dropped: Dropped::NotSent,
+            }]
+        );
+    }
+
+    #[test]
+    fn held_excludes_failed_answers() {
+        let held = AttentionId("held".into());
+        let failed = AttentionId("failed".into());
+        let mut holds = Holds::default();
+        holds.tap(&held, 0, "A".into(), "どれ".into(), 0.0);
+        holds.tap(&failed, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&failed, 0.0, true, keys()).unwrap();
+        holds.finish(&failed, Outcome::Failed("x".into()));
+        // 画面が隠れても、送れなかった答えは利用者が選ぶまで送り直さない。
+        assert_eq!(holds.held(), std::slice::from_ref(&held));
+        assert_eq!(
+            holds.pending().iter().map(|p| &p.id).collect::<Vec<_>>(),
+            [&held]
+        );
+    }
+
+    #[test]
+    fn errors_other_than_409_are_failed_or_rejected() {
+        let outcome = |error| Outcome::of(&Err::<(), _>(error));
+        assert_eq!(outcome(conflict()), Outcome::Closed);
+        for kind in [
+            ApiErrorKind::Invalid,
+            ApiErrorKind::Forbidden,
+            ApiErrorKind::NotFound,
+        ] {
+            assert!(
+                matches!(outcome(api_error(kind)), Outcome::Rejected(ref m) if m.contains("失敗")),
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            ApiErrorKind::Internal,
+            ApiErrorKind::Upstream,
+            ApiErrorKind::NotFetched,
+            ApiErrorKind::StorageFull,
+        ] {
+            assert!(
+                matches!(outcome(api_error(kind)), Outcome::Failed(_)),
+                "{kind:?}"
+            );
+        }
+        assert!(matches!(
+            outcome(ClientError::Offline("x".into())),
+            Outcome::Failed(_)
+        ));
+        assert!(matches!(
+            outcome(ClientError::Decode("x".into())),
+            Outcome::Failed(_)
+        ));
+
+        // 受け付けられなかった答えは送り直さず、ほかの肢も押せない。文章や取り下げでは答えられる。
+        let mut hold = Hold::default();
+        hold.tap(0, 0.0);
+        hold.send_now();
+        hold.finish(outcome(api_error(ApiErrorKind::Invalid)));
+        assert!(matches!(hold, Hold::Rejected { index: 0, .. }));
+        assert_eq!(hold.send_now(), None);
+        assert!(!hold.tap(1, 0.0));
+        assert!(hold.locks_choices());
+        assert!(!hold.locks_other_answers());
+        // 閉じたら記録を消す（使われていないので知らせない）。
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, outcome(api_error(ApiErrorKind::Invalid)));
+        assert!(holds.close_missing(|_| false));
+        assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn a_sent_but_unconfirmed_answer_is_checked_against_the_closed_item() {
+        let id = AttentionId("a1".into());
+        let failed_then_closed = || {
+            let mut holds = Holds::default();
+            holds.tap(&id, 1, "B".into(), "どれ".into(), 0.0);
+            holds.start_send(&id, 0.0, true, keys()).unwrap();
+            holds.finish(&id, Outcome::Failed("時間切れ".into()));
+            assert!(holds.close_missing(|_| false));
+            holds
+        };
+        // 時間切れでも届いていたかもしれないので、「送っていない」とは言わない。
+        let mut holds = failed_then_closed();
+        assert_eq!(holds.get(&id).unwrap().hold, Hold::Unknown { index: 1 });
+        assert_eq!(holds.notices()[0].dropped, Dropped::Unknown);
+        assert_eq!(holds.notices()[0].label, "B");
+        assert!(holds.get(&id).unwrap().hold.locks_choices());
+        assert!(holds.take_unchecked());
+        assert!(!holds.take_unchecked(), "確かめるのは1度");
+        // 閉じた判断待ちに見つからなければ、分からないまま。
+        assert!(!holds.settle(&[resolved("other", Hold::answer(1))]));
+        assert_eq!(holds.notices()[0].dropped, Dropped::Unknown);
+        // この肢で答えてあれば、届いた。知らせない。
+        assert!(holds.settle(&[resolved("a1", Hold::answer(1))]));
+        assert!(holds.is_empty());
+
+        // ほかの答えなら、この答えは使われていない。
+        let mut holds = failed_then_closed();
+        assert!(holds.settle(&[resolved("a1", Hold::answer(0))]));
+        assert_eq!(holds.notices()[0].dropped, Dropped::NotSent);
+        assert_eq!(holds.notices()[0].label, "B");
+
+        // 前に送った肢から替えて送ったものが 409 なら、前の肢が届いたかもしれない。
+        let mut holds = Holds::default();
+        let mut new_key = keys();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, &mut new_key).unwrap();
+        holds.finish(&id, Outcome::Failed("x".into()));
+        holds.tap(&id, 1, "B".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, &mut new_key).unwrap();
+        holds.finish(&id, Outcome::of(&Err::<(), _>(conflict())));
+        assert_eq!(holds.get(&id).unwrap().hold, Hold::Unknown { index: 1 });
+        assert!(holds.settle(&[resolved("a1", Hold::answer(0))]));
+        assert!(holds.is_empty(), "前に送った肢で答えてある");
+
+        // 送れなかった答えを取り消してから閉じても、送った答えのことは知らせる。
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, Outcome::Failed("x".into()));
+        holds.tap(&id, 1, "B".into(), "どれ".into(), 0.0);
+        assert!(holds.undo(&id));
+        assert!(holds.close_missing(|_| false));
+        assert_eq!(holds.get(&id).unwrap().hold, Hold::Unknown { index: 0 });
+        assert_eq!(holds.notices()[0].label, "A");
+    }
+
+    #[test]
+    fn another_answer_forgets_a_failed_tap() {
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        assert!(!holds.forget(&id), "持っている答えは忘れない");
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, Outcome::Failed("x".into()));
+        // 文章で答え終えたら、送れなかった1タップの答えは使われていないので、閉じても知らせない。
+        assert!(holds.forget(&id));
+        assert!(!holds.close_missing(|_| false));
+        assert!(holds.notices().is_empty());
+    }
+
+    #[test]
+    fn pending_answers_round_trip_and_resend_with_the_same_key() {
+        let sending = AttentionId("sending".into());
+        let held = AttentionId("held".into());
+        let mut holds = Holds::default();
+        holds.tap(&sending, 2, "C".into(), "送っている".into(), 0.0);
+        holds.start_send(&sending, 0.0, true, || IdempotencyKey("kept".into()));
+        holds.tap(&held, 0, "A".into(), "持っている".into(), 0.0);
+        let pending = holds.pending();
+        assert_eq!(pending.len(), 2);
+        let text = encode_pending(&pending).unwrap();
+        assert_eq!(decode_pending(&text), pending);
+        assert_eq!(encode_pending(&[]), None);
+        assert!(decode_pending("{壊れた").is_empty());
+
+        // 開き直したページで戻し、すぐ送る。送っていた答えは同じ鍵で、持っていた答えは新しい鍵で送る。
+        let mut restored = Holds::default();
+        let mut ids = restored.restore(decode_pending(&text));
+        ids.sort();
+        assert_eq!(ids, [held.clone(), sending.clone()]);
+        let again = restored
+            .start_send(&sending, 0.0, true, || IdempotencyKey("new".into()))
+            .unwrap();
+        assert_eq!(again.idempotency_key.0, "kept");
+        assert_eq!(again.answer, Hold::answer(2));
+        let first = restored
+            .start_send(&held, 0.0, true, || IdempotencyKey("new".into()))
+            .unwrap();
+        assert_eq!(first.idempotency_key.0, "new");
+        // 開き直したあとの 409 は、ふだんどおり「送っていない」と知らせる。
+        restored.finish(&sending, Outcome::of(&Err::<(), _>(conflict())));
+        assert_eq!(
+            restored.notices(),
+            [Notice {
+                id: sending.clone(),
+                label: "C".into(),
+                ask: "送っている".into(),
+                dropped: Dropped::NotSent,
+            }]
+        );
+        restored.finish(&held, Outcome::Sent);
+        assert_eq!(
+            restored.pending(),
+            [],
+            "送り終えたら保存から消える（送っていない答えは知らせだけ残る）"
+        );
+        // すでに持っている判断待ちは戻さない。
+        assert!(restored.restore(pending).is_empty());
+    }
+
+    #[test]
+    fn undo_forgets_the_item() {
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        assert!(!holds.undo(&id));
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        assert!(holds.undo(&id));
+        assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn an_item_closed_while_held_is_not_sent_and_is_reported_until_dismissed() {
+        let open = AttentionId("open".into());
+        let gone = AttentionId("gone".into());
+        let later = AttentionId("a-later".into());
+        let mut holds = Holds::default();
+        holds.tap(&open, 0, "A".into(), "残る".into(), 0.0);
+        holds.tap(&gone, 1, "B".into(), "消える".into(), 0.0);
+        holds.tap(&later, 0, "C".into(), "あとで消える".into(), 0.0);
+        assert!(holds.close_missing(|id| id != &gone));
+        // 2回目は新たに閉じたものがない。
+        assert!(!holds.close_missing(|id| id != &gone));
+        assert!(holds.close_missing(|id| id == &open));
+        // 閉じたのが古いものから（ID の順ではない）。
+        let notices = holds.notices();
+        assert_eq!(
+            notices.iter().map(|n| &n.id).collect::<Vec<_>>(),
+            [&gone, &later]
+        );
+        assert_eq!(notices[0].label, "B");
+        assert_eq!(notices[0].ask, "消える");
+        assert_eq!(notices[0].dropped, Dropped::NotSent);
+        assert_eq!(
+            holds.start_send(&gone, UNDO_MS, true, || IdempotencyKey("k".into())),
+            None
+        );
+        assert_eq!(holds.held(), std::slice::from_ref(&open));
+        holds.dismiss(&open);
+        assert!(
+            holds.get(&open).is_some(),
+            "持っている答えは知らせを消しても残す"
+        );
+        holds.dismiss(&gone);
+        holds.dismiss(&later);
+        assert!(holds.notices().is_empty());
+    }
+
+    #[test]
+    fn a_409_reply_is_reported_as_closed() {
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds
+            .start_send(&id, 0.0, true, || IdempotencyKey("k".into()))
+            .unwrap();
+        holds.finish(&id, Outcome::of(&Err::<(), _>(conflict())));
+        assert_eq!(holds.notices().len(), 1);
+        assert_eq!(holds.notices()[0].dropped, Dropped::NotSent);
     }
 }

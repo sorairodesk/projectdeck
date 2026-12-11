@@ -47,6 +47,7 @@ pub use cloud::{
 mod devices;
 mod doc_files;
 mod dot_go_ahead;
+pub(crate) use dot_go_ahead::is_dot_go;
 mod dot_questions;
 mod dot_slack;
 pub use dot_slack::SlackAccess;
@@ -56,6 +57,7 @@ pub(crate) use dot_writes::is_dot_write;
 pub(crate) use sessions::gh_env_for;
 mod ideas;
 mod merge_queue;
+pub(crate) use merge_queue::is_promote;
 
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod lane_lock;

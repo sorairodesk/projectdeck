@@ -6,7 +6,7 @@ use deck_api::{
     AttentionStatus, PermissionRequest,
 };
 
-use crate::service::is_dot_write;
+use crate::service::{is_dot_go, is_dot_write, is_promote};
 
 pub(crate) fn decorate(item: &mut AttentionItem) {
     item.display = Some(AttentionDisplay {
@@ -17,7 +17,22 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
         answer_summary: (item.status != AttentionStatus::Open).then(|| answer_summary(item)),
         // dot の書き込みの承認は、「以後も許可」を受け付けない。
         can_remember: item.kind == AttentionKind::Permission && !is_dot_write(&item.id),
+        one_tap: one_tap(item),
     });
+}
+
+/// 選択肢を1つ押すだけで答えてよいか（画面は数秒持ってから送り、そのあいだだけ取り消せる）。
+/// 1つ選択の決めてほしいこと・質問で、答えが権限や以後の許しにならないものだけ。権限の確認、
+/// dot の書き込みの承認、「使っていいよ」の頼み（印を立てると以後は承認を待たずに進める）、
+/// 前の版の main へ進めるかの問いは、画面で確かめてから送る。
+fn one_tap(item: &AttentionItem) -> bool {
+    matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
+        && !item.multi_select
+        && !item.options.is_empty()
+        && item.permission.is_none()
+        && !is_dot_write(&item.id)
+        && !is_dot_go(&item.id)
+        && !is_promote(&item.id)
 }
 
 fn kind_label(kind: AttentionKind) -> &'static str {
@@ -206,6 +221,41 @@ mod tests {
         item.options = vec!["A".into()];
         item.recommended = Some(0);
         assert_eq!(display(item).recommendation.as_deref(), Some("推奨：A"));
+    }
+
+    #[test]
+    fn only_single_choice_decisions_and_questions_answer_in_one_tap() {
+        let mut item = item(AttentionKind::Decision);
+        item.multi_select = false;
+        assert!(display(item.clone()).one_tap);
+        let mut question = item.clone();
+        question.kind = AttentionKind::Question;
+        assert!(display(question.clone()).one_tap);
+        question.options.clear();
+        assert!(!display(question).one_tap, "選択肢のない質問は文章で答える");
+        let mut multi = item.clone();
+        multi.multi_select = true;
+        assert!(!display(multi).one_tap);
+        for kind in [AttentionKind::ReviewRequest, AttentionKind::Blocked] {
+            let mut other = item.clone();
+            other.kind = kind;
+            assert!(!display(other).one_tap, "{kind:?}");
+        }
+        // 「使っていいよ」の頼み（2択の決めてほしいこと）は、以後の許しを与えるので確かめてから送る。
+        for id in ["dot-go:c1:1-2", "dot-write:1", "merge-queue-promote:p"] {
+            let mut special = item.clone();
+            special.id = AttentionId(id.into());
+            assert!(!display(special).one_tap, "{id}");
+        }
+        let mut with_permission = permission("{}", None);
+        assert!(!display(with_permission.clone()).one_tap);
+        with_permission.kind = AttentionKind::Decision;
+        with_permission.options = vec!["A".into(), "B".into()];
+        with_permission.multi_select = false;
+        assert!(
+            !display(with_permission).one_tap,
+            "権限の中身を持つものは除く"
+        );
     }
 
     #[test]
