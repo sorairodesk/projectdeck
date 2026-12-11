@@ -46,7 +46,7 @@ ol.md-list { list-style: decimal outside; }
 .tok-comment { color: var(--ink-subtle); font-style: italic; }
 .tok-str { color: var(--ok); }
 .tok-num { color: var(--warn); }
-.tok-kw { color: var(--accent); }
+.tok-kw { color: var(--info); }
 .tok-add { color: var(--ok); }
 .tok-del { color: var(--danger); }
 .tok-hunk { color: var(--ink-subtle); }
@@ -62,7 +62,7 @@ ol.md-list { list-style: decimal outside; }
   background: transparent;
   overflow-wrap: anywhere;
 }
-.file.on { color: var(--on-accent); background: var(--accent); }
+.file.on { color: var(--accent-ink); background: var(--accent-fill); }
 /* 指で触る画面では、詰めて並べたファイルの行の高さを --size-touch にする（押せる範囲を広げると隣の行に重なる） */
 @media (pointer: coarse), (max-width: 759px) { .file { min-height: var(--size-touch); } }
 .diff, .preview {

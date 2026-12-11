@@ -6,7 +6,7 @@
   flex-direction: column;
   height: calc(100vh - var(--space-5) * 2);
   overflow: hidden;
-  background: var(--surface-panel);
+  background: var(--surface-side);
   border: var(--border-hair) solid var(--line);
   border-radius: var(--radius-card);
 }
@@ -15,7 +15,9 @@
 .bot-head .icon-button { display: inline-flex; align-items: center; justify-content: center; height: var(--size-control); }
 .bot-tabs { display: flex; gap: var(--space-3); padding: var(--space-4) var(--space-5); }
 .bot-tab { min-height: 0; padding: var(--space-2) var(--space-5); font-size: var(--text-sm); color: var(--ink-muted); background: var(--surface-control); border-radius: var(--size-control); }
-.bot-tab.on, .bot-tab.on:hover:not(:disabled) { color: var(--on-accent); background: var(--accent); }
+/* 選んでいるタブは、止まっているときの面（--surface-control）にアクセントの面を重ね、枠も付ける。
+   透ける面だけだと下の欄の色が透け、触れたとき（--surface-hover）より弱く見える */
+.bot-tab.on, .bot-tab.on:hover:not(:disabled) { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); border-color: var(--accent-line); }
 /* 指で触る画面：タブは見た目を --size-control にし、残りは押せる範囲を広げて取る（350-touch.css）。
    見出しの記号のボタンは、左右に広げた範囲が隣に重ならないよう間を空ける */
 @media (pointer: coarse), (max-width: 759px) {
@@ -32,8 +34,8 @@
 /* 会話は吹き出し：自分の発言は右に選択の色、bot の発言は左 */
 .bot-body .posts { gap: var(--space-4); }
 .bot-body .post { gap: var(--space-3); max-width: 92%; padding: var(--space-4) var(--space-5); background: var(--surface-control); border-radius: var(--radius-card); }
-.bot-body .post-user { align-self: flex-end; color: var(--on-accent); background: var(--accent); }
-.bot-body .post-user .meta { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
+.bot-body .post-user { align-self: flex-end; color: var(--ink); background: var(--surface-hover); }
+.bot-body .post-user .meta { color: var(--ink-subtle); }
 .bot-body .post-assistant { align-self: flex-start; }
 .bot-body .post-system { align-self: stretch; max-width: none; background: transparent; padding: 0; }
 @media (hover: hover) { .bot-body .post:not(:hover):not(:focus-within) > .actions:not(.post-actions) { display: none; } }
@@ -42,5 +44,5 @@
 .attention-permission .kind-name { color: var(--danger); }
 
 /* bot に書く欄。欄の一番下に貼り付ける（入力欄と送るボタンの形は 320-composer.css） */
-.bot-body .composer { margin: auto calc(var(--space-5) * -1) 0; padding: var(--space-4) var(--space-5); max-width: none; background: var(--surface-panel); border-top: var(--border-hair) solid var(--line); }
+.bot-body .composer { margin: auto calc(var(--space-5) * -1) 0; padding: var(--space-4) var(--space-5); max-width: none; background: var(--surface-footer); border-top: var(--border-hair) solid var(--line); }
 

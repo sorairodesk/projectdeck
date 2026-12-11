@@ -50,7 +50,7 @@
 .option.on { background: var(--ok-fill); border: var(--border-strong) solid var(--ok); }
 button.option { justify-content: flex-start; text-align: left; font-size: var(--text-md); }
 button.option.on:hover:not(:disabled) { background: var(--ok-fill); border-color: var(--ok); }
-button.tab.on, button.tab.on:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
+button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); color: var(--accent-ink); border-color: var(--accent-line); }
 .option-box {
   flex: none;
   width: var(--size-dot-lg);

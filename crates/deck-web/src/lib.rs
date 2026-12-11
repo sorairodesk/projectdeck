@@ -43,6 +43,7 @@ pub mod review;
 pub mod route;
 pub mod search;
 pub mod snooze;
+pub mod theme;
 pub mod threads;
 pub mod timeline;
 pub mod unread;

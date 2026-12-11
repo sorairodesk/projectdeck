@@ -1,11 +1,13 @@
-/* 会話の吹き出し：自分の発言は右に選択の色、bot やエージェントの発言は左に寄せる。
+/* 会話の吹き出し：自分の発言は右に操作面より少し明るい面（アクセントは「今ここ」だけに使うので塗らない）、bot やエージェントの発言は左に寄せる。
    知らせのカード、畳んだツールの行、本文のない system の発言は全幅にして、3つを見分けられるようにする。
    bot の欄（.bot-body）は 230-bot-panel-dot.css で同じ形にしてある */
 .posts > .post-user, .posts > .post-assistant { max-width: 92%; }
-.posts > .post-user { align-self: flex-end; color: var(--on-accent); background: var(--accent); }
-.posts > .post-user .meta { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
-.posts > .post-user a { color: inherit; text-decoration: underline; }
-.posts > .post-user .post-action { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
+.posts > .post-user { align-self: flex-end; color: var(--ink); background: var(--surface-hover); }
+.posts > .post-user .meta { color: var(--ink-subtle); }
+.posts > .post-user a { color: var(--link); text-decoration: underline; }
+.posts > .post-user .post-action { color: var(--ink-subtle); }
+/* 吹き出し（--surface-hover）の上では、ボタンの触れたときの面が吹き出しと同じ色になるので、別の面にする */
+.posts > .post-user .post-action:hover:not(:disabled) { background: var(--surface-card); }
 .posts > .post-assistant { align-self: flex-start; }
 .posts > .post-system, .posts > .post-notice-row, .posts > .quiet { align-self: stretch; max-width: none; }
 /* 畳んだ行の中のツールの結果は利用者の発言ではないので、吹き出しにしない */

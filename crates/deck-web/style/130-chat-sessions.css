@@ -53,7 +53,8 @@
  */
 .up-pick-btn svg, .up-icon-btn svg, .up-add svg, .up-send svg, .up-copy svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
 .up-pick-btn { gap: var(--space-3); }
-.up-pick-btn.on { background: var(--accent); color: var(--on-accent); border-color: var(--on-accent); }
+/* よそのページの上に浮くので、透ける --accent-fill は不透明な操作面に重ねる（.jump-latest と同じ） */
+.up-pick-btn.on { background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); color: var(--accent-ink); border-color: var(--accent-line); }
 .up-with-panel main { margin-right: var(--width-list); }
 .up-picking, .up-picking * { cursor: crosshair !important; }
 .up-host { display: contents; }

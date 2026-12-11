@@ -19,6 +19,7 @@ use crate::view::icons::{
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::saver::SaverSwitch;
 use crate::view::snooze as snoozing;
+use crate::view::theme::ThemeSwitch;
 use crate::view::time::{now, utc_offset_secs};
 use crate::view::unread::{self, NewDot, NewMark};
 
@@ -359,6 +360,7 @@ pub fn MoreMenu(
         <section>
             <h2>"この端末の設定"</h2>
             {menu_link(Tab::QuickReplies, "quick-replies", route::QUICK_REPLIES_HREF, "定型文")}
+            <ThemeSwitch />
         </section>
         <DeviceMenu />
         <CloudMenu snapshot=shared.snapshot />
