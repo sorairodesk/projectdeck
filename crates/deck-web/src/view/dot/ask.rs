@@ -11,7 +11,7 @@ use leptos::prelude::*;
 use crate::choices::Choice;
 use crate::dot::ask::{Part, parts};
 use crate::route;
-use crate::view::choices::ChoiceAnswer;
+use crate::view::choices::{ChoiceAnswer, ChoiceButtons, ChoiceItem};
 use crate::view::markdown::markdown_view;
 
 /// 会話の中の bot の発言の本文。`ChoiceAnswer` が文脈にあれば、答えた印も出す。
@@ -95,6 +95,7 @@ fn options_view(ctx: Option<ChoiceAnswer>, items: Vec<Choice>) -> AnyView {
 
 /// 入力欄の上の選択パネル。最新の未回答の問い1つの選択肢を、大きなボタンで出す。
 /// 押すと `ChoiceAnswer` と同じく「1. …」を送る。答えが一覧に入るとパネルは閉じる。
+/// ボタンは会話の中の選択肢・判断待ちと同じ部品（[`ChoiceButtons`]）。
 #[component]
 pub(crate) fn ChoicePanel(
     /// 未回答の問い。なければ出さない。
@@ -106,29 +107,22 @@ pub(crate) fn ChoicePanel(
 ) -> impl IntoView {
     move || {
         pending.get().map(|items| {
-            let buttons = items
-                .into_iter()
-                .map(|item| {
-                    let answer = item.answer();
-                    let label = answer.clone();
-                    view! {
-                        <li>
-                            <button
-                                type="button"
-                                class="ask-button"
-                                disabled=move || locked.get()
-                                on:click=move |_| send.run(answer.clone())
-                            >
-                                {label}
-                            </button>
-                        </li>
-                    }
-                })
-                .collect_view();
+            let answers: Vec<String> = items.iter().map(Choice::answer).collect();
+            let buttons = answers
+                .iter()
+                .cloned()
+                .map(ChoiceItem::plain)
+                .collect();
+            // 答えが一覧に入るとパネルごと閉じるので、選んだ印は本文の一覧（`options_view`）に任せる。
+            let pick = Callback::new(move |index: usize| {
+                if let Some(answer) = answers.get(index) {
+                    send.run(answer.clone());
+                }
+            });
             view! {
                 <section class="ask-panel" aria-label="選択パネル">
                     <p class="ask-label">"あなたの判断が要る：選ぶか、下に自由に書いて送る"</p>
-                    <ul class="ask-buttons">{buttons}</ul>
+                    <ChoiceButtons items=buttons chosen=Signal::stored(None) locked=locked pick=pick wide=true />
                     {move || error.get().map(|m| view! { <p class="notice notice-error" role="alert">{m}</p> })}
                 </section>
             }

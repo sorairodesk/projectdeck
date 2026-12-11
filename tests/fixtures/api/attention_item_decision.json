@@ -14,6 +14,7 @@
     "answer_summary": "提供元の ID のまま",
     "can_remember": false,
     "kind_label": "決めてほしいこと",
+    "one_tap": true,
     "recommendation": "推奨：提供元の ID のまま（ほか1案）",
     "title": "SessionId を提供元の ID のままにするか"
   },

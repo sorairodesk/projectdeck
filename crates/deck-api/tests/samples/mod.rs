@@ -302,6 +302,7 @@ fn permission_attention() -> AttentionItem {
             ),
             answer_summary: None,
             can_remember: true,
+            one_tap: false,
         }),
     }
 }
@@ -335,6 +336,7 @@ fn decision_attention() -> AttentionItem {
             permission_input: None,
             answer_summary: Some("提供元の ID のまま".into()),
             can_remember: false,
+            one_tap: true,
         }),
     }
 }

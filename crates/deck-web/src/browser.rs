@@ -1,4 +1,5 @@
-//! ブラウザの持ち物を読み書きする層。保存したモード（localStorage）と、回線の情報（`navigator.connection`）。
+//! ブラウザの持ち物を読み書きする層。保存したモード（localStorage）、タブの間だけの保存（sessionStorage）と、
+//! 回線の情報（`navigator.connection`）。
 //!
 //! どちらも使えないことがある（プライベートブラウズ、iOS の Safari）。そのときは無いものとして扱う。
 
@@ -13,6 +14,26 @@ use crate::{cache, mode};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
+}
+
+/// タブを閉じるまで残る保存（sessionStorage）。再読み込みや、裏で捨てられたタブを開き直したときも残る。
+fn session_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.session_storage().ok().flatten()
+}
+
+/// タブの間だけの保存から読む。
+pub fn session_item(key: &str) -> Option<String> {
+    session_storage()?.get_item(key).ok().flatten()
+}
+
+/// タブの間だけの保存に書く。`None` なら消す。書けなくても画面は動く。
+pub fn store_session_item(key: &str, value: Option<&str>) {
+    if let Some(storage) = session_storage() {
+        let _ = match value {
+            Some(value) => storage.set_item(key, value),
+            None => storage.remove_item(key),
+        };
+    }
 }
 
 /// 保存したモード。

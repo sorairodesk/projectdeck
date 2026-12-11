@@ -1,8 +1,21 @@
-/* 会話の中の選択肢（押して答える） */
+/*
+ * 押して答える選択肢（view/choices.rs の ChoiceButtons）。会話の中の選択肢、bot の選択パネル、
+ * 判断待ちの1つ選択で共通。選んだ肢は太字と ✓、答えたあとは選ばなかった肢を薄くする。
+ * 推奨の肢は「推奨」の札と線の色で目立たせるだけ（選んではおかない）。
+ */
 .choices { list-style: none; margin: var(--space-2) 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); align-items: flex-start; }
-.choice { text-align: left; }
-.choice-chosen { font-weight: 600; border-color: var(--accent); }
+.choice { text-align: left; gap: var(--space-3); }
+.choice-label { min-width: 0; overflow-wrap: anywhere; }
+.choice-chosen { font-weight: var(--weight-strong); border-color: var(--accent); }
+.choice-chosen::before { content: "✓"; flex: none; }
+.choice-chosen:disabled { opacity: 1; }
 .choice:disabled:not(.choice-chosen) { opacity: 0.55; }
+.choice-recommended:not(.choice-chosen) { border-color: var(--ok); }
+.choices-wide { margin: 0; align-items: stretch; }
+.choices-wide .choice { width: 100%; justify-content: flex-start; min-height: var(--size-entry); padding: var(--space-3) var(--space-5); font-size: var(--text-md); line-height: var(--leading-normal); }
+.choices-wide .choice-label { flex: 1 1 auto; }
+/* 指で押す端末と狭い画面では、押し間違えないよう高さを指の大きさにする */
+@media (pointer: coarse), (max-width: 759px) { .choices-wide .choice { min-height: var(--size-touch); } }
 
 /*
  * bot の画面：ページ全体はスクロールさせず、会話（.chat-scroll）と右の欄（.side-rail）の

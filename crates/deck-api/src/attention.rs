@@ -262,6 +262,12 @@ pub struct AttentionDisplay {
     pub answer_summary: Option<String>,
     /// 許可するときに「以後も許可」を選べる。
     pub can_remember: bool,
+    /// 選択肢を1つ押すだけで答えてよい（画面は押した肢を数秒持ってから送り、そのあいだだけ取り消せる）。
+    /// 1つ選択の `decision`・`question` のうち、押した答えで権限や以後の許しを与えないものだけ `true`。
+    /// 権限の確認、dot の書き込みの承認、「使っていいよ」の頼みなどは `false` で、画面は確かめてから送る。
+    /// 欄がない前の版は `false`（確かめてから送る）として読む。
+    #[serde(default)]
+    pub one_tap: bool,
 }
 
 /// 閉じた判断待ち（回答済みと取り下げ）。閉じたのが新しいものから、サービスの上限の件数まで。

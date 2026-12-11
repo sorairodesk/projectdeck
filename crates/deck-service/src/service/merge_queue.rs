@@ -29,7 +29,7 @@ use super::*;
 pub(super) const PROMOTE_PREFIX: &str = "merge-queue-promote:";
 
 /// `promote_branch` を進めるかを聞く判断待ちか。
-pub(super) fn is_promote(id: &AttentionId) -> bool {
+pub(crate) fn is_promote(id: &AttentionId) -> bool {
     id.0.starts_with(PROMOTE_PREFIX)
 }
 

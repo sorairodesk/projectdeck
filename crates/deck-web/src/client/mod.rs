@@ -76,8 +76,24 @@ async fn send(
     json_body: Option<String>,
     timeout_ms: Option<u32>,
 ) -> Result<Response, ClientError> {
+    send_with(method, path, json_body, timeout_ms, false).await
+}
+
+/// [`send`] に `keepalive` を付けられるもの。`keepalive` の要求は、送っている途中でページが閉じられたり
+/// 捨てられたりしても、ブラウザが送り終える（本文は 64 KB まで）。
+async fn send_with(
+    method: &str,
+    path: &str,
+    json_body: Option<String>,
+    timeout_ms: Option<u32>,
+    keepalive: bool,
+) -> Result<Response, ClientError> {
     let init = RequestInit::new();
     init.set_method(method);
+    // web-sys の RequestInit には `keepalive` の setter がないので、欄を直接書く。
+    if keepalive {
+        js_sys::Reflect::set(&init, &"keepalive".into(), &JsValue::TRUE).map_err(offline)?;
+    }
     if let Some(ms) = timeout_ms {
         init.set_signal(Some(&AbortSignal::timeout_with_u32(ms)));
     }
@@ -139,7 +155,21 @@ async fn json_call_within<T: DeserializeOwned>(
     timeout_ms: u32,
 ) -> Result<T, ClientError> {
     let response = send(method, path, body, Some(timeout_ms)).await?;
-    let text = response_text(&response).await?;
+    decode(&response).await
+}
+
+/// [`json_call`] を `keepalive` で送るもの（[`send_with`]）。ページを閉じる間際の送信に使う。
+async fn json_call_keepalive<T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body: Option<String>,
+) -> Result<T, ClientError> {
+    let response = send_with(method, path, body, Some(REQUEST_TIMEOUT_MS), true).await?;
+    decode(&response).await
+}
+
+async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {
+    let text = response_text(response).await?;
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
 }
 

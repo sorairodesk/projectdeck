@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use crate::cards;
 use crate::route;
 use crate::sync::Shared;
-use crate::view::answer::AnswerPanel;
+use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::time::now;
 
 use super::display;
@@ -47,6 +47,8 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
     let shown =
         Memo::new(move |_| rows.with(|rows| rows.iter().take(SHOWN).cloned().collect::<Vec<_>>()));
     view! {
+        // 帯が消えても（最後の判断待ちが閉じても）、送らなかった答えの知らせは出す。
+        <HeldNotices snapshot=shared.snapshot />
         <Show when=move || total.get() != 0>
             <section class="decision-band" aria-label="判断待ち" data-ui="decision-band">
                 <h2 class="decision-head">

@@ -15,7 +15,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_context::{Links, project_of, related_threads};
 use crate::sync::Shared;
-use crate::view::answer::AnswerPanel;
+use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::time::now;
@@ -61,6 +61,7 @@ pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
         permission_input: None,
         answer_summary: None,
         can_remember: false,
+        one_tap: false,
     })
 }
 
@@ -163,6 +164,7 @@ pub fn AttentionPage(
                     </Show>
                 </div>
                 <div class="attention-detail">
+                    <HeldNotices snapshot=shared.snapshot />
                     {move || focus_closed.get().map(|()| view! {
                         <p class="notice" role="status">"通知の判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
                     })}

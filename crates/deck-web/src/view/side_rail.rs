@@ -12,7 +12,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::sync::Shared;
 use crate::timeline::Timeline;
-use crate::view::answer::AnswerPanel;
+use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::attention::display;
 use crate::view::parts::ColumnHeading;
 use crate::view::time::now;
@@ -115,6 +115,7 @@ fn RailAttention(shared: Shared) -> impl IntoView {
     view! {
         <section class="rail-section" aria-label="判断待ち">
             <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
+            <HeldNotices snapshot=shared.snapshot />
             {move || {
                 items.with(|items| match items {
                     None => Some("読み込み中…"),

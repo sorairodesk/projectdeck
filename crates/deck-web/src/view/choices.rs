@@ -1,4 +1,10 @@
-//! 会話の中の選択肢の描画。解析は [`crate::choices`] が行い、本文のほかの部分は Markdown に渡す。
+//! 押して答える選択肢の描画。
+//!
+//! [`ChoiceButtons`] は、会話の中の選択肢（ここ）、bot の選択パネル（[`crate::view::dot::ask`]）、
+//! 判断待ちの1つ選択（[`crate::view::answer`]）が使う共通の部品。どれも1タップで答え、選んだ肢は
+//! 太字と ✓、答えたあとは選ばなかった肢を薄くして押せなくする。
+//!
+//! 会話の中の選択肢の解析は [`crate::choices`] が行い、本文のほかの部分は Markdown に渡す。
 
 use leptos::prelude::*;
 
@@ -41,37 +47,25 @@ pub fn chat_markdown_view(source: &str) -> AnyView {
 }
 
 fn choices_view(ctx: ChoiceAnswer, items: Vec<Choice>) -> AnyView {
-    let buttons = items
-        .into_iter()
-        .map(|item| {
-            let answer = item.answer();
-            let label = answer.clone();
-            let chosen = {
-                let answer = answer.clone();
-                move || {
-                    ctx.answered
-                        .with(|a| a.as_deref().map(str::trim) == Some(answer.as_str()))
-                }
-            };
-            let locked = move || ctx.sending.get() || ctx.answered.with(Option::is_some);
-            view! {
-                <li>
-                    <button
-                        type="button"
-                        class="choice"
-                        class:choice-chosen=chosen.clone()
-                        aria-pressed=move || chosen().to_string()
-                        disabled=locked
-                        on:click=move |_| ctx.send.run(answer.clone())
-                    >
-                        {label}
-                    </button>
-                </li>
-            }
+    let answers: Vec<String> = items.iter().map(Choice::answer).collect();
+    let buttons = answers.iter().cloned().map(ChoiceItem::plain).collect();
+    let chosen = {
+        let answers = answers.clone();
+        Signal::derive(move || {
+            ctx.answered.with(|answered| {
+                let answered = answered.as_deref().map(str::trim)?;
+                answers.iter().position(|answer| answer == answered)
+            })
         })
-        .collect_view();
+    };
+    let locked = Signal::derive(move || ctx.sending.get() || ctx.answered.with(Option::is_some));
+    let pick = Callback::new(move |index: usize| {
+        if let Some(answer) = answers.get(index) {
+            ctx.send.run(answer.clone());
+        }
+    });
     view! {
-        <ul class="choices" aria-label="選択肢">{buttons}</ul>
+        <ChoiceButtons items=buttons chosen=chosen locked=locked pick=pick />
         {move || {
             ctx.answered
                 .with(Option::is_none)
@@ -81,4 +75,63 @@ fn choices_view(ctx: ChoiceAnswer, items: Vec<Choice>) -> AnyView {
         }}
     }
     .into_any()
+}
+
+/// 押して答える肢1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceItem {
+    pub label: String,
+    /// 推す肢。「推奨」の印を付けて目立たせるだけで、選んではおかない。
+    pub recommended: bool,
+}
+
+impl ChoiceItem {
+    /// 推奨の印のない肢。
+    pub fn plain(label: String) -> Self {
+        Self {
+            label,
+            recommended: false,
+        }
+    }
+}
+
+/// 押して答える選択肢の並び。押すと、その肢の位置で `pick` を呼ぶ（すぐ送るか、少し待つかは呼ぶ側が決める）。
+#[component]
+pub fn ChoiceButtons(
+    items: Vec<ChoiceItem>,
+    /// 選んだ肢の位置。太字と ✓ で示す。
+    #[prop(into)]
+    chosen: Signal<Option<usize>>,
+    /// 押せないあいだ（送っている・答えた）。選ばなかった肢は薄くなる。
+    #[prop(into)]
+    locked: Signal<bool>,
+    pick: Callback<usize>,
+    /// 大きなボタンを幅いっぱいに縦に並べる（選択パネルと判断待ち）。会話の本文の中では文の幅にする。
+    #[prop(optional)]
+    wide: bool,
+) -> impl IntoView {
+    let buttons = items
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let on = move || chosen.get() == Some(index);
+            view! {
+                <li>
+                    <button
+                        type="button"
+                        class="choice"
+                        class:choice-chosen=on
+                        class:choice-recommended=item.recommended
+                        aria-pressed=move || on().to_string()
+                        disabled=move || locked.get()
+                        on:click=move |_| pick.run(index)
+                    >
+                        <span class="choice-label">{item.label}</span>
+                        {item.recommended.then(|| view! { <span class="chip">"推奨"</span> })}
+                    </button>
+                </li>
+            }
+        })
+        .collect_view();
+    view! { <ul class="choices" class:choices-wide=wide aria-label="選択肢">{buttons}</ul> }
 }
