@@ -48,6 +48,7 @@ mod send_queue;
 mod session;
 mod share_panel;
 mod side_rail;
+mod snooze;
 mod start_thread;
 mod thread_chat;
 mod thread_list;

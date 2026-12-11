@@ -275,7 +275,10 @@ fn open_attention<'a>(
         .filter(move |a| a.work.as_ref().is_some_and(&matches))
 }
 
-fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
+/// 判断待ちの数から除くもの（この端末でスヌーズ中のもの、[`crate::snooze`]）を選ぶ関数。
+pub type Hidden<'a> = &'a dyn Fn(&AttentionItem) -> bool;
+
+fn card(snapshot: &StateSnapshot, project: &ProjectSummary, hidden: Hidden) -> ProjectCard {
     let (works, prs) = snapshot
         .works
         .iter()
@@ -283,7 +286,9 @@ fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
         .fold((0, 0), |(count, prs), w| {
             (count + 1, prs + u32::from(w.pr.is_some()))
         });
-    let attention = open_attention(snapshot, |w| w.project == project.id).count();
+    let attention = open_attention(snapshot, |w| w.project == project.id)
+        .filter(|a| !hidden(a))
+        .count();
     ProjectCard {
         id: project.id.0.clone(),
         name: project.name.clone(),
@@ -302,18 +307,32 @@ fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
 
 /// 企画1つのプレートの値。看板の見出しと左の欄に使う。企画がなければ `None`。
 pub fn project_card(snapshot: &StateSnapshot, project: &ProjectId) -> Option<ProjectCard> {
+    project_card_except(snapshot, project, &|_| false)
+}
+
+/// [`project_card`] の、判断待ちの数から `hidden` を除くもの。
+pub fn project_card_except(
+    snapshot: &StateSnapshot,
+    project: &ProjectId,
+    hidden: Hidden,
+) -> Option<ProjectCard> {
     snapshot
         .projects
         .iter()
         .find(|p| p.id == *project)
-        .map(|p| card(snapshot, p))
+        .map(|p| card(snapshot, p, hidden))
 }
 
 /// スナップショットから企画の一覧を作る。並びはスナップショットのまま変えない。
 pub fn board(snapshot: &StateSnapshot) -> Board {
+    board_except(snapshot, &|_| false)
+}
+
+/// [`board`] の、判断待ちの数から `hidden` を除くもの。
+pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden) -> Board {
     let mut board = Board::default();
     for project in &snapshot.projects {
-        let card = card(snapshot, project);
+        let card = card(snapshot, project, hidden);
         if project.active {
             board.active.push(card);
         } else {
@@ -324,13 +343,16 @@ pub fn board(snapshot: &StateSnapshot) -> Board {
 }
 
 /// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
+/// `hidden`（この端末でスヌーズ中のもの）は除く。
 pub fn project_attention(
     snapshot: &StateSnapshot,
     project: &ProjectId,
     limit: usize,
+    hidden: Hidden,
 ) -> Vec<String> {
-    let mut items: Vec<&AttentionItem> =
-        open_attention(snapshot, |w| &w.project == project).collect();
+    let mut items: Vec<&AttentionItem> = open_attention(snapshot, |w| &w.project == project)
+        .filter(|a| !hidden(a))
+        .collect();
     items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     items
         .into_iter()
@@ -1082,6 +1104,14 @@ mod tests {
         let board = board(&state);
         assert_eq!(board.active[0].attention, 2);
         assert_eq!(board.active[1].attention, 1);
+        // スヌーズ中のものは数えない。
+        let hidden = |a: &AttentionItem| a.id.0 == "a1";
+        let shown = board_except(&state, &hidden);
+        assert_eq!(shown.active[0].attention, 1);
+        assert_eq!(
+            project_card_except(&state, &ProjectId("p".into()), &hidden).map(|c| c.attention),
+            Some(1)
+        );
         assert_eq!(attention_origin(&state, &state.attention[0]), "・企画 #1");
     }
 
@@ -1521,9 +1551,15 @@ mod tests {
         let other = attention("p2", "a3");
         let snap = snapshot(vec![], vec![], vec![old, new, other]);
         let p1 = ProjectId("p1".into());
-        assert_eq!(project_attention(&snap, &p1, 3), vec!["新しい", "古い"]);
-        assert_eq!(project_attention(&snap, &p1, 1), vec!["新しい"]);
-        assert!(project_attention(&snap, &ProjectId("p9".into()), 3).is_empty());
+        assert_eq!(
+            project_attention(&snap, &p1, 3, &|_| false),
+            vec!["新しい", "古い"]
+        );
+        assert_eq!(project_attention(&snap, &p1, 1, &|_| false), vec!["新しい"]);
+        // スヌーズ中のものは除く。
+        let hidden = |a: &AttentionItem| a.id.0 == "a2";
+        assert_eq!(project_attention(&snap, &p1, 3, &hidden), vec!["古い"]);
+        assert!(project_attention(&snap, &ProjectId("p9".into()), 3, &|_| false).is_empty());
     }
 
     #[test]

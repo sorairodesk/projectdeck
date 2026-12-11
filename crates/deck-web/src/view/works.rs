@@ -19,6 +19,7 @@ use crate::view::parts::{
     ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
     priority_chip, tag_row,
 };
+use crate::view::snooze as snoozing;
 use crate::view::time::{now, utc_offset_secs};
 use crate::view::track_order::{OrderPanel, order_rows};
 
@@ -36,7 +37,13 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
         move |_| {
             snapshot.with(|s| {
                 s.as_ref()
-                    .and_then(|s| cards::project_card(s, &project))
+                    .and_then(|s| {
+                        snoozing::with(|snoozes, now| {
+                            cards::project_card_except(s, &project, &|item| {
+                                snoozes.is_snoozed(&item.id, now)
+                            })
+                        })
+                    })
                     .map(|card| {
                         (
                             card.name,

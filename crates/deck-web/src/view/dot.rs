@@ -15,6 +15,7 @@ use crate::sync::Shared;
 use crate::view::dot_channel::DotChannel;
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{BackLink, PageHead, PageTitle};
+use crate::view::snooze as snoozing;
 use crate::view::time::local_time;
 use crate::view::ui_pick::{QuotePane, QuoteToggle, Quotes, take_open_request};
 
@@ -39,7 +40,13 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
         move |_| {
             shared.snapshot.with(|s| {
                 s.as_ref()
-                    .map(|s| cards::project_attention(s, &project, 3))
+                    .map(|s| {
+                        snoozing::with(|snoozes, now| {
+                            cards::project_attention(s, &project, 3, &|item| {
+                                snoozes.is_snoozed(&item.id, now)
+                            })
+                        })
+                    })
                     .unwrap_or_default()
             })
         }

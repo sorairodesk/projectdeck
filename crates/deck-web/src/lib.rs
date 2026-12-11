@@ -38,6 +38,7 @@ pub mod reconnect;
 pub mod reports;
 pub mod route;
 pub mod search;
+pub mod snooze;
 pub mod threads;
 pub mod timeline;
 pub mod vault;

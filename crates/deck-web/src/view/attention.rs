@@ -1,6 +1,7 @@
 //! 「判断待ち」のタブ。左の一覧で未回答と回答済みを切り替え、右で中身を読んで答える。
 //! 権限の確認は、一覧の行の下でもそのまま答えられる。
 //! 見出し、種類の名前、推奨の案、回答の要約は、サービスが返す `display` を描く。
+//! 「あとで見る」でスヌーズしたものは一覧から外し、下の畳んだ「あとで見る (n)」にまとめる（[`crate::snooze`]）。
 
 mod decision_band;
 
@@ -8,7 +9,7 @@ use std::cmp::Reverse;
 
 use deck_api::{
     AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, StateSnapshot,
-    ThreadPost, ThreadRoute,
+    ThreadPost, ThreadRoute, Timestamp,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -18,8 +19,9 @@ use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
-use crate::view::time::now;
-use crate::{cards, client, route};
+use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
+use crate::view::time::{now, utc_offset_secs};
+use crate::{cards, client, route, snooze};
 
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
@@ -71,31 +73,42 @@ pub fn AttentionPage(
     shared: Shared,
     #[prop(optional)] focus: Option<AttentionId>,
 ) -> impl IntoView {
-    // 未回答。新しい順。
+    // 未回答のうち、スヌーズ中でないもの。急ぐもの（期限の近いもの）、新しいものの順。
     let entries = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map(|s| {
-                let mut entries: Vec<Entry> = s
-                    .attention
-                    .iter()
+                snoozing::shown(s)
+                    .into_iter()
                     .map(|item| Entry::new(Some(s), item.clone()))
-                    .collect();
-                entries.sort_by_key(|entry| Reverse(entry.item.created_at));
-                entries
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    // スヌーズ中のものと、一覧に戻す時刻。戻すのが近い順。
+    let resting = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            let Some(s) = s else {
+                return Vec::new();
+            };
+            snoozing::with(|snoozes, now| {
+                snooze::snoozed(&s.attention, snoozes, now)
+                    .into_iter()
+                    .map(|(item, until)| (Entry::new(Some(s), item.clone()), until))
+                    .collect::<Vec<_>>()
             })
         })
     });
     let count = Signal::derive(move || entries.with(|e| e.as_ref().map_or(0, Vec::len)));
     let show_resolved = RwSignal::new(false);
     let focused = focus.is_some();
-    // 通知から開いた1件がもう閉じていれば、そう伝える。
+    // 通知から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
     let focus_closed = {
         let focus = focus.clone();
         Memo::new(move |_| {
             let focus = focus.as_ref()?;
-            entries.with(|e| {
-                let e = e.as_ref()?;
-                (!e.iter().any(|e| &e.item.id == focus)).then_some(())
+            shared.snapshot.with(|s| {
+                let s = s.as_ref()?;
+                (!s.attention.iter().any(|a| &a.id == focus)).then_some(())
             })
         })
     };
@@ -111,14 +124,12 @@ pub fn AttentionPage(
             selected.set(Some(first));
         }
     });
+    // 選んだ1件。スヌーズ中のものも選んで読める。
     let current = Memo::new(move |_| {
         let id = selected.get()?;
-        entries.with(|e| {
-            e.as_ref()?
-                .iter()
-                .find(|e| e.item.id == id)
-                .map(|e| e.item.clone())
-        })
+        shared
+            .snapshot
+            .with(|s| s.as_ref()?.attention.iter().find(|a| a.id == id).cloned())
     });
 
     view! {
@@ -153,7 +164,15 @@ pub fn AttentionPage(
                         when=move || !show_resolved.get()
                         fallback=move || view! { <ResolvedList shared=shared /> }
                     >
-                        {move || (count.get() == 0).then(|| view! { <p>"判断待ちはありません。"</p> })}
+                        {move || (count.get() == 0).then(|| {
+                            let resting = resting.with(Vec::len);
+                            let text = if resting == 0 {
+                                "判断待ちはありません。".to_owned()
+                            } else {
+                                format!("今出ている判断待ちはありません（あとで見る {resting} 件）。")
+                            };
+                            view! { <p>{text}</p> }
+                        })}
                         <ul class="attention-items">
                             <For
                                 each=move || entries.get().unwrap_or_default()
@@ -161,6 +180,7 @@ pub fn AttentionPage(
                                 children=move |entry| view! { <OpenRow entry=entry selected=selected /> }
                             />
                         </ul>
+                        <SnoozedList resting=resting selected=selected />
                     </Show>
                 </div>
                 <div class="attention-detail">
@@ -168,10 +188,13 @@ pub fn AttentionPage(
                     {move || focus_closed.get().map(|()| view! {
                         <p class="notice" role="status">"通知の判断待ちは、もう答えてあります。「回答済み」で確かめられます。"</p>
                     })}
-                    <Show when=move || !show_resolved.get() && count.get() != 0>
+                    <Show when=move || {
+                        !show_resolved.get() && (count.get() != 0 || current.with(Option::is_some))
+                    }>
                         {move || match current.get() {
                             Some(item) => view! {
                                 <AttentionCard item=item.clone() />
+                                <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
                             }
                             .into_any(),
@@ -223,6 +246,76 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
             </button>
             {inline}
+        </li>
+    }
+}
+
+/// スヌーズ中の判断待ち。畳んで「あとで見る (n)」とだけ出し、開くと戻る時刻と「今すぐ戻す」を出す。
+/// 行を押すと、右で中身を読んで答えられる。
+#[component]
+fn SnoozedList(
+    resting: Memo<Vec<(Entry, Timestamp)>>,
+    selected: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    let count = Memo::new(move |_| resting.with(Vec::len));
+    view! {
+        <Show when=move || { count.get() != 0 }>
+            <details class="snoozed" data-ui="attention-snoozed">
+                <summary class="snoozed-head">{move || format!("あとで見る ({})", count.get())}</summary>
+                <ul class="attention-items">
+                    <For
+                        each=move || resting.get()
+                        key=|(entry, until)| (entry.item.id.clone(), *until)
+                        children=move |(entry, until)| view! { <SnoozedRow entry=entry until=until selected=selected /> }
+                    />
+                </ul>
+            </details>
+        </Show>
+    }
+}
+
+#[component]
+fn SnoozedRow(
+    entry: Entry,
+    until: Timestamp,
+    selected: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    let Entry { item, origin } = entry;
+    let shown = display(&item);
+    let when = snooze::when_label(until, now(), utc_offset_secs());
+    let stopped = if snooze::holds_agent(&item) {
+        "・相手は止まっています"
+    } else {
+        ""
+    };
+    let meta = format!("{}{origin}・{when} に戻ります{stopped}", shown.kind_label);
+    let id = item.id.clone();
+    let key = id.0.clone();
+    let on = {
+        let id = id.clone();
+        move || selected.with(|s| s.as_ref() == Some(&id))
+    };
+    let pick = {
+        let id = id.clone();
+        move |_| {
+            selected.try_set(Some(id.clone()));
+        }
+    };
+    view! {
+        <li>
+            <button
+                type="button"
+                class="plate attention-item attention-snoozed"
+                class:on=on.clone()
+                aria-pressed=move || on().to_string()
+                data-ui="attention-snoozed-item"
+                data-ui-key=key
+                on:click=pick
+            >
+                <span class="weak">{meta}</span>
+                <span class="attention-ask">{shown.title}</span>
+            </button>
+            <WakeButton item=item />
         </li>
     }
 }
