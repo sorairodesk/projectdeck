@@ -8,9 +8,11 @@ use wasm_bindgen::prelude::*;
 
 use deck_api::StateSnapshot;
 
+use std::cell::{Cell, RefCell};
+
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
-use crate::{cache, mode};
+use crate::{cache, draft_store, mode};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -60,17 +62,38 @@ pub fn stored_snapshot() -> Option<StateSnapshot> {
     snapshot
 }
 
-/// 状態を保存する。大きすぎるときと書けないとき（容量切れ）は、古いものを残さず消す。
+/// 状態を保存する。書けないとき（容量切れ）は、まず下書きを古いものから空けて書き直し、それでも
+/// 書けなければ前の状態を消してから書き直す（下書きのせいで前の状態を失わない）。
+/// 大きすぎるときと、それでも書けないときは、古いものを残さず消す。
 pub fn store_snapshot(snapshot: &StateSnapshot) {
     let Some(storage) = storage() else {
         return;
     };
-    let stored = cache::encode(snapshot)
-        .is_some_and(|text| storage.set_item(cache::STORAGE_KEY, &text).is_ok());
-    if !stored {
+    let Some(text) = cache::encode(snapshot) else {
         let _ = storage.remove_item(cache::STORAGE_KEY);
+        return;
+    };
+    let write = || storage.set_item(cache::STORAGE_KEY, &text).is_ok();
+    if write() {
+        return;
     }
+    // 前の状態より大きくなった分に、ゆとりを足して空ける。
+    let old = storage
+        .get_item(cache::STORAGE_KEY)
+        .ok()
+        .flatten()
+        .map_or(0, |old| draft_store::units(&old));
+    let need = draft_store::units(&text).saturating_sub(old) + SNAPSHOT_SLACK_UNITS;
+    let local = Local(Some(storage.clone()));
+    if draft_store::evict(&local, now_ms(), None, need) && write() {
+        return;
+    }
+    let _ = storage.remove_item(cache::STORAGE_KEY);
+    let _ = write();
 }
+
+/// 状態を書けなかったときに、下書きから空けるゆとり（UTF-16 の単位の数）。
+const SNAPSHOT_SLACK_UNITS: usize = 64 * 1024;
 
 /// チャットの右の欄を畳んだことを覚えるキー。
 const SIDE_RAIL_KEY: &str = "deck-web.side-rail-hidden";
@@ -118,6 +141,105 @@ pub fn store_nav_collapsed(part: &str, collapsed: bool) {
             storage.remove_item(&key)
         };
     }
+}
+
+/// 下書きを置く localStorage。使えないブラウザでは、読めず書けないものとして扱う。
+struct Local(Option<web_sys::Storage>);
+
+impl Local {
+    fn open() -> Self {
+        Self(storage())
+    }
+}
+
+impl draft_store::Store for Local {
+    fn get(&self, name: &str) -> Option<String> {
+        self.0.as_ref()?.get_item(name).ok().flatten()
+    }
+
+    fn set(&self, name: &str, value: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|storage| storage.set_item(name, value).is_ok())
+    }
+
+    fn remove(&self, name: &str) {
+        if let Some(storage) = &self.0 {
+            let _ = storage.remove_item(name);
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        let Some(storage) = &self.0 else {
+            return Vec::new();
+        };
+        let count = storage.length().unwrap_or(0);
+        (0..count)
+            .filter_map(|index| storage.key(index).ok().flatten())
+            .collect()
+    }
+}
+
+thread_local! {
+    /// 書くのを待っている下書き。打つのが止まってから、まとめて書く。
+    static PENDING_DRAFTS: RefCell<draft_store::Pending> = RefCell::new(draft_store::Pending::default());
+    /// 待っている書き込みのタイマー。
+    static DRAFT_TIMER: Cell<Option<i32>> = const { Cell::new(None) };
+    /// 待ち終えたときに呼ぶもの。ページが開いている間ずっと使い回す。
+    static DRAFT_TICK: Closure<dyn FnMut()> = Closure::new(flush_drafts);
+    /// 画面が隠れるときに書く見張りを付けたか。
+    static DRAFT_HIDE_WATCHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// 残した下書き（`name` は [`draft_store::storage_key`]）。書くのを待っているものがあれば、そちらを返す。
+/// 読めないもの、古すぎるものは消して、無いものとして扱う。
+pub fn stored_draft(name: &str) -> Option<draft_store::Restored> {
+    PENDING_DRAFTS.with_borrow(|pending| pending.read(&Local::open(), name, now_ms()))
+}
+
+/// 下書きを残す。すぐには書かず、打つのが止まってから（[`draft_store::DEBOUNCE_MS`]）書く。
+/// 画面が隠れるとき（裏に回す、閉じる）は待たずに書く。書けなくても入力は止めない。
+pub fn save_draft(name: String, text: String) {
+    PENDING_DRAFTS.with_borrow_mut(|pending| pending.insert(name, text));
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    if let Some(timer) = DRAFT_TIMER.take() {
+        window.clear_timeout_with_handle(timer);
+    }
+    let timer = DRAFT_TICK.with(|tick| {
+        window
+            .set_timeout_with_callback_and_timeout_and_arguments_0(
+                tick.as_ref().unchecked_ref(),
+                draft_store::DEBOUNCE_MS,
+            )
+            .ok()
+    });
+    DRAFT_TIMER.set(timer);
+    if !DRAFT_HIDE_WATCHED.replace(true) {
+        watch_hide(flush_drafts);
+    }
+}
+
+/// 下書きを消す（送る文を順番待ちに入れた、送れた）。書くのを待っているものも捨てる。
+pub fn forget_draft(name: &str) {
+    PENDING_DRAFTS.with_borrow_mut(|pending| pending.forget(&Local::open(), name));
+}
+
+/// 書くのを待っている下書きを、いますぐ全部書く。書けないとき（容量切れ）は、ほかの古い下書きを
+/// 捨ててもう一度書き、それでも書けなければ古い文を残さないよう消す。
+pub fn flush_drafts() {
+    if let Some(timer) = DRAFT_TIMER.take()
+        && let Some(window) = web_sys::window()
+    {
+        window.clear_timeout_with_handle(timer);
+    }
+    if PENDING_DRAFTS.with_borrow(draft_store::Pending::is_empty) {
+        return;
+    }
+    let local = Local::open();
+    let now = now_ms();
+    PENDING_DRAFTS.with_borrow_mut(|pending| pending.flush(&local, now));
 }
 
 /// `navigator.connection`。Safari では無い。

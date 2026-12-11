@@ -8,6 +8,9 @@
 //! 書きかけの文と添える写真は [`Draft`] が持つ。送った文をどう扱うか（順番待ちに入れる、すぐ送る）は
 //! 会話ごとに違うので、送る操作は `on_send` で持ち主に任せる。
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use leptos::html::Textarea;
 use leptos::prelude::*;
 
@@ -15,35 +18,80 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use web_sys::{HtmlTextAreaElement, ResizeObserver};
 
+use crate::browser;
 use crate::composer::{
     Keystroke, Measured, SEND_SHORTCUTS, can_send, fit_height, is_send_key, parse_px, put_back,
     sized_by_css,
 };
+use crate::draft_store::{self, AfterSend};
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
 use crate::view::icons::send_icon;
 use crate::view::markdown::markdown_view;
 use crate::view::session::PaneScroll;
 
+thread_local! {
+    /// いま開いている欄（下書きの保存先の名前 → 欄）。送っている間に画面を移って戻ってきたとき、
+    /// 送れたら新しい欄の文を確かめるのに使う（[`Sending::done`]）。
+    static LIVE_DRAFTS: RefCell<HashMap<String, Draft>> = RefCell::new(HashMap::new());
+}
+
+/// いま開いている、その会話の欄。
+fn live_draft(saved: &str) -> Option<Draft> {
+    LIVE_DRAFTS.with_borrow(|live| live.get(saved).copied())
+}
+
 /// 1つの会話の、書きかけの文と添える写真。
 ///
-/// 会話ごとの鍵（[`crate::composer::DraftKey`]）を持つ。書きかけの文を会話ごとに残す（下書きの
-/// 自動保存）ときは、ここで読み書きする：作るとき（[`Draft::new`]）に残した文を読み、文が変わったら
-/// 残し、送って欄を空にしたとき（[`Draft::clear`]、[`Draft::clear_if_unchanged`]）に消す。
+/// 会話ごとの鍵（[`crate::composer::DraftKey`]）があれば、書きかけの文を会話ごとにブラウザへ残す
+/// （下書きの自動保存）：作るとき（[`Draft::new`]）に残した文を読んで欄へ戻し、文が変わったら
+/// 少し待ってから残し、送る文を順番待ちに入れて欄を空にしたとき（[`Draft::clear`]）や送れたとき
+/// （[`Sending::done`]）に消す。残すのは文だけで、添える写真は残さない。省データモードでも残す。
 #[derive(Clone, Copy)]
 pub struct Draft {
     text: RwSignal<String>,
     staged: Staged,
     key: StoredValue<Option<String>>,
+    /// 戻した下書きが長すぎて、頭の部分だけだった。欄の下に知らせる。
+    cut: RwSignal<bool>,
 }
 
 impl Draft {
-    /// 空の欄。`key` は会話ごとに下書きを分ける鍵（今は印として欄に付けるだけ）。
+    /// 欄。`key` は会話ごとに下書きを分ける鍵で、残した下書きがあれば、それを入れておく。
     pub fn new(key: Option<String>) -> Self {
-        Self {
-            text: RwSignal::new(String::new()),
+        let saved = key.as_deref().map(draft_store::storage_key);
+        let restored = saved.as_deref().and_then(browser::stored_draft);
+        let cut = RwSignal::new(restored.as_ref().is_some_and(|r| r.cut));
+        let restored = restored.map(|r| r.text).unwrap_or_default();
+        let text = RwSignal::new(restored.clone());
+        let draft = Self {
+            text,
             staged: Staged::new(),
             key: StoredValue::new(key),
+            cut,
+        };
+        if let Some(saved) = saved {
+            // 文が変わったら残す（打つたびには書かず、止まってから書く）。最初の1回は、いま戻した文と
+            // 同じなら書かない（作ってから最初に動くまでに、引用などで文が変わっていれば書く）。
+            let name = saved.clone();
+            Effect::new(move |first: Option<()>| {
+                let now = text.get();
+                if first.is_some() || now != restored {
+                    browser::save_draft(name.clone(), now);
+                }
+            });
+            LIVE_DRAFTS.with_borrow_mut(|live| live.insert(saved.clone(), draft));
+            on_cleanup(move || {
+                // 画面を移って欄が片付くときは、待たずに書く。
+                browser::flush_drafts();
+                // 同じ会話の新しい欄が先にできていたら、そちらは外さない。
+                LIVE_DRAFTS.with_borrow_mut(|live| {
+                    if live.get(&saved).is_some_and(|other| other.text == text) {
+                        live.remove(&saved);
+                    }
+                });
+            });
         }
+        draft
     }
 
     /// いま書いてある文（追わない）。
@@ -61,21 +109,39 @@ impl Draft {
         self.staged
     }
 
-    /// 送ったので欄を空にする。
+    /// 送る文を受け取った（順番待ちに入れた）ので、欄と残した下書きを空にする。
     pub fn clear(self) {
         self.text.try_set(String::new());
-    }
-
-    /// 送った文がまだそのまま残っていれば空にする（送っている間に書き足した文は残す）。
-    pub fn clear_if_unchanged(self, sent: &str) {
-        if self.text.try_get_untracked().is_some_and(|now| now == sent) {
-            self.clear();
+        self.cut.try_set(false);
+        if let Some(saved) = self.saved() {
+            browser::forget_draft(&saved);
         }
     }
 
-    /// 送れなかった文を欄へ戻す。書きかけの文があれば、その前に置く。
+    /// いまの文を送り始める。送れたら [`Sending::done`] を呼ぶ。送れなかったときは何もしない
+    /// （欄の文も残した下書きもそのまま）。
+    pub fn sending(self) -> Sending {
+        Sending {
+            draft: self,
+            body: self.text(),
+            saved: self.saved(),
+        }
+    }
+
+    /// 送れなかった文を欄へ戻す。書きかけの文があれば、その前に置く。戻した文は下書きとして残る。
     pub fn put_back(self, back: &str) {
         self.text.try_update(|t| *t = put_back(t, back));
+    }
+
+    /// 画面を移って欄が片付くときに、まだ送っていない文（順番待ちに残った文）を、書きかけの文の前に
+    /// 置いて下書きとして残す。戻ってきたら欄に戻る。欄が片付く処理（`on_cleanup`）から呼ぶ。
+    pub fn keep_unsent(self, unsent: &str) {
+        let Some(saved) = self.saved() else {
+            return;
+        };
+        let now = self.text.try_get_untracked().unwrap_or_default();
+        browser::save_draft(saved, put_back(&now, unsent));
+        browser::flush_drafts();
     }
 
     /// 文か上げ済みの写真があり、写真を上げている途中でなく、止められていないか（追う）。
@@ -88,6 +154,64 @@ impl Draft {
 
     fn key(self) -> Option<String> {
         self.key.get_value()
+    }
+
+    /// 下書きの保存先の名前。欄が片付いていたら `None`。
+    fn saved(self) -> Option<String> {
+        self.key
+            .try_get_value()
+            .flatten()
+            .map(|key| draft_store::storage_key(&key))
+    }
+}
+
+/// 送っている途中の文（[`Draft::sending`]）。
+pub struct Sending {
+    draft: Draft,
+    body: String,
+    saved: Option<String>,
+}
+
+impl Sending {
+    /// 送る文。
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    /// 送れた。その会話の欄（送った欄、または送っている間に画面を移って戻ってきたあとの新しい欄）が
+    /// 送った文のままなら、欄と残した下書きを空にする。送っている間に改行して書き足した文は、
+    /// 書き足した部分だけを残し、書き換えた文はそのままにする（[`draft_store::after_send`]）。
+    /// 欄が無ければ、残した下書きが送った文のままなら消す（戻ってきたとき、送った文と下書きが
+    /// 二重に見えないように）。
+    pub fn done(self) {
+        let field = if self.draft.text.try_get_untracked().is_some() {
+            Some(self.draft)
+        } else {
+            self.saved.as_deref().and_then(live_draft)
+        };
+        let live = field.and_then(|field| field.text.try_get_untracked());
+        let stored = match (&live, &self.saved) {
+            (None, Some(saved)) => browser::stored_draft(saved).map(|r| r.text),
+            _ => None,
+        };
+        match draft_store::after_send(live.as_deref(), stored.as_deref(), &self.body) {
+            AfterSend::Clear => {
+                if let Some(field) = field {
+                    field.clear();
+                }
+            }
+            AfterSend::Keep(added) => {
+                if let Some(field) = field {
+                    field.text.try_set(added);
+                }
+            }
+            AfterSend::Forget => {
+                if let Some(saved) = &self.saved {
+                    browser::forget_draft(saved);
+                }
+            }
+            AfterSend::Leave => {}
+        }
     }
 }
 
@@ -223,15 +347,29 @@ pub fn Composer(
                 style=format!("--composer-rows: {rows}")
                 aria-label=label
                 placeholder=placeholder
-                disabled=move || disabled.get()
+                // 書けないとき（終わったセッション）でも、戻した下書きは選んで写せるよう、文があれば
+                // 読むだけにする。
+                disabled=move || disabled.get() && draft.text.with(|t| t.is_empty())
+                readonly=move || disabled.get()
                 prop:value=move || draft.text.get()
                 on:input=move |ev| {
                     draft.text.set(event_target_value(&ev));
                     fit();
                 }
-                on:paste=move |ev| on_paste(staged, ev)
+                on:paste=move |ev| {
+                    if !disabled.get_untracked() {
+                        on_paste(staged, ev);
+                    }
+                }
                 on:dragover=on_dragover
-                on:drop=move |ev| on_drop(staged, ev)
+                on:drop=move |ev| {
+                    if disabled.get_untracked() {
+                        // 読むだけの欄に置いた写真を、ブラウザが開いてしまわないように。
+                        ev.prevent_default();
+                    } else {
+                        on_drop(staged, ev);
+                    }
+                }
                 on:keydown=move |ev| {
                     let key = ev.key();
                     let stroke = Keystroke {
@@ -252,6 +390,11 @@ pub fn Composer(
 
     view! {
         <div class="composer-field" data-draft-key=draft.key()>
+            <Show when=move || draft.cut.get()>
+                <p class="notice notice-amber" role="status">
+                    "長すぎたので、下書きは先頭の部分だけを残しています。"
+                </p>
+            </Show>
             <div class="composer-row">
                 <Show
                     when=move || !previewing()

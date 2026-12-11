@@ -529,6 +529,14 @@ fn DotComposer(
     }
     let outbox = RwSignal::new(Outbox::default());
     let running = RwSignal::new(false);
+    // 画面を移るとき、まだ送っていない文（順番待ちに残った文）は下書きとして残す。戻ってきたら欄に戻る。
+    // 送っている途中の文は、届いたかどうか分からないので戻さない。
+    on_cleanup(move || {
+        let in_flight = running.try_get_untracked().unwrap_or(false);
+        if let Some(unsent) = outbox.try_with_untracked(|o| o.unsent(in_flight)).flatten() {
+            draft.keep_unsent(&unsent);
+        }
+    });
     // 送れたら増やして、順番待ちを取り直す。
     let reload = RwSignal::new(0_u32);
 
