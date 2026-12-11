@@ -89,12 +89,67 @@ if config.get("cloud_mcp"):
     config["cloud_mcp"]["bind"] = f"127.0.0.1:{cloud}"
 if rest and rest[0]:
     config["data_dir"] = rest[0]
+# 設定には ntfy の topic などの秘密が入ることがあるので、持ち主だけが読めるように作る
+# （0600。元の設定がそれより狭ければ、元の設定に合わせる）。
+mode = (0o600 & os.stat(base).st_mode) | 0o400  # 持ち主が読めない設定は作らない
 tmp = out + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(config, f, ensure_ascii=False, indent=2)
-    f.write("\n")
-os.replace(tmp, out)
+try:
+    os.unlink(tmp)  # 前に残った書きかけの権限を引き継がない
+except FileNotFoundError:
+    pass
+try:
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    os.fchmod(fd, mode)
+    with os.fdopen(fd, "w") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, out)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    raise
 PY
+}
+
+# 入口（deck-entry）が loopback の外（tailnet など）で API を待ち受けるのに、版の設定に api_token_file が
+# なければ止める。deck-service の起動前の検査は版の設定の bind しか見ず、deckctl はそれを 127.0.0.1 に
+# するので、入口の待ち受けはここで見る。cloud の待ち受けはクラウドの MCP が自分のトークンで守るので見ない。
+# 戻すとき（rollback）は急ぎなので止めず、同じ文を注意として出す。
+check_entry_token() { # <版の設定か、その元の設定> [warn]
+    local entry="$DECK_HOME/entry.json" exposed message token
+    [ -f "$entry" ] || return 0
+    token="$(config_field "$1" api_token_file)" || die "設定を読めない: $1"
+    [ -n "$token" ] && return 0
+    exposed="$(python3 -I - "$entry" <<'PY'
+import ipaddress, json, sys
+exposed = []
+for listen in json.load(open(sys.argv[1])).get("listen") or []:
+    if listen.get("target") != "api":
+        continue
+    bind = str(listen.get("bind", ""))
+    # 127.0.0.1:18765 と [::1]:18765 の形。読めないものは loopback の外とみなす。
+    host = bind[1:].split("]", 1)[0] if bind.startswith("[") else bind.rsplit(":", 1)[0]
+    try:
+        loopback = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        exposed.append(bind or "(bind なし)")
+print(" ".join(exposed))
+PY
+)" || die "入口の設定を読めない: $entry"
+    [ -n "$exposed" ] || return 0
+    message="入口（$entry）が $exposed で API を待ち受けるのに、設定 $1 に api_token_file がない。"
+    message+="トークンなしでは loopback の外から API を使えてしまう。"
+    if [ "${2:-}" = warn ]; then
+        say "注意: ${message}このまま戻す。戻したあと、本番の設定に api_token_file を書いて版を入れ直す（README の「セキュリティの前提と API のトークン」）"
+        return 0
+    fi
+    die "${message}止めた。$1 に api_token_file を書いてから、やり直す（README の「セキュリティの前提と API のトークン」）"
 }
 
 # 保存先の形の版と、読める最も古い版（docs/data-compat.md）。読むだけで開く。
@@ -262,8 +317,10 @@ cmd_preflight() {
     data="$(config_field "$(base_config)" data_dir)"
     db="$data/deck.sqlite3"
     mkdir -p "$DECK_HOME/preflight"
+    check_entry_token "$(base_config)"
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
-    mkdir -p "$snap/data"
+    # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
+    mkdir -p -m 700 "$snap/data"
     say "本番の保存先の写しを作る: $snap"
     if [ -f "$db" ]; then
         local copy
@@ -365,11 +422,19 @@ cmd_switch() {
     IFS=, read -r api cloud <<<"$ports"
     # 戻すときは、その版が前に動いたときの設定を使う（本番の設定に新しい欄を足していると、
     # 古い版は知らない欄として断るため）。進めるときは本番の設定から作る。
+    local source
     if [ "$keep_config" = 1 ] && [ -f "$rel/config.json" ]; then
-        make_config "$rel/config.json" "$rel/config.json" "$api" "$cloud" "$rel/site"
+        source="$rel/config.json"
     else
-        make_config "$(base_config)" "$rel/config.json" "$api" "$cloud" "$rel/site"
+        source="$(base_config)"
     fi
+    # 本番に手を入れる前に、入口の待ち受けとトークンを確かめる。戻すときは止めずに注意だけ出す。
+    if [ "$keep_config" = 1 ]; then
+        check_entry_token "$source" warn
+    else
+        check_entry_token "$source"
+    fi
+    make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
     data="$(config_field "$rel/config.json" data_dir)"
     db="$data/deck.sqlite3"
     if [ -f "$db" ]; then
