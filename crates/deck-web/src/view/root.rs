@@ -9,6 +9,7 @@ use crate::route::{self, Page};
 use crate::sync::Shared;
 use crate::view::activity::ActivityPage;
 use crate::view::agents::AgentsPage;
+use crate::view::answer;
 use crate::view::app::App;
 use crate::view::attention::AttentionPage;
 use crate::view::dot::DotPage;
@@ -23,6 +24,7 @@ use crate::view::project_settings::ProjectSettingsPage;
 use crate::view::reading::{ReadingPage, WorkPage};
 use crate::view::reports::HistoryPage;
 use crate::view::saver::SaverBand;
+use crate::view::search::SearchPage;
 use crate::view::session::SessionPage;
 use crate::view::side_rail::{RailState, WithSideRail};
 use crate::view::thread_list::ThreadListPage;
@@ -63,6 +65,10 @@ pub fn Root(shared: Shared) -> impl IntoView {
     let pick = Pick::new();
     let ideas = IdeasState::new();
     let rail = RailState::new();
+    // 1タップの答えの送る待ちの見張り。画面ごとの Owner の外（ここ）に付け、どの画面でも動かす。
+    answer::install(shared.snapshot);
+    // 探す語。画面の外に持ち、開いた先から戻っても残す。
+    let search_query = RwSignal::new(String::new());
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、
     // 右に本文（右上に照準と更新）。スマホ幅では左の欄を畳み、下のタブにする。
     view! {
@@ -102,6 +108,9 @@ pub fn Root(shared: Shared) -> impl IntoView {
                         Page::Orca => view! { <OrcaPage shared=shared /> }.into_any(),
                         Page::OrcaChat(agent) => view! { <OrcaChatPage shared=shared agent=agent /> }.into_any(),
                         Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
+                        Page::Search => {
+                            view! { <SearchPage shared=shared query=search_query /> }.into_any()
+                        }
                         Page::Threads(project) => {
                             view! { <ThreadListPage shared=shared project=project /> }.into_any()
                         }

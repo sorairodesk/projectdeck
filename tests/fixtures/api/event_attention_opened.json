@@ -8,6 +8,7 @@
       "display": {
         "can_remember": true,
         "kind_label": "権限の確認",
+        "one_tap": false,
         "permission_input": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",
         "title": "Edit の実行を許可しますか"
       },

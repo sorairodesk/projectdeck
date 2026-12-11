@@ -53,6 +53,8 @@ pub enum Page {
     Load,
     /// 企画の「書類」（Deck の Vault）。カードから開いたときは、その Track を先に出す。
     Docs(ProjectId, Option<TrackId>),
+    /// 探す（Track・Issue・書類の題と番号）。その他から開く。
+    Search,
 }
 
 /// 上のタブ。
@@ -67,6 +69,7 @@ pub enum Tab {
     Models,
     Orca,
     Load,
+    Search,
 }
 
 impl Page {
@@ -91,6 +94,7 @@ impl Page {
             Page::Models => Tab::Models,
             Page::Orca | Page::OrcaChat(_) => Tab::Orca,
             Page::Load => Tab::Load,
+            Page::Search => Tab::Search,
         }
     }
 
@@ -117,7 +121,8 @@ impl Page {
             | Page::Timeline
             | Page::Orca
             | Page::OrcaChat(_)
-            | Page::Load => None,
+            | Page::Load
+            | Page::Search => None,
         }
     }
 
@@ -173,6 +178,7 @@ pub fn parse(hash: &str) -> Page {
         ["models"] => Some(Page::Models),
         ["orca"] => Some(Page::Orca),
         ["load"] => Some(Page::Load),
+        ["search"] => Some(Page::Search),
         ["orca", "agents", agent] => OrcaSessionId::parse(agent).map(Page::OrcaChat),
         _ => None,
     };
@@ -214,6 +220,7 @@ pub const TIMELINE_HREF: &str = "#/timeline";
 pub const MODELS_HREF: &str = "#/models";
 pub const ORCA_HREF: &str = "#/orca";
 pub const LOAD_HREF: &str = "#/load";
+pub const SEARCH_HREF: &str = "#/search";
 
 /// Orca の会話への `href`。
 pub fn orca_chat_href(agent: &OrcaSessionId) -> String {
@@ -330,6 +337,9 @@ mod tests {
         assert_eq!(parse("#/agents"), Page::Agents);
         assert_eq!(parse(LOAD_HREF), Page::Load);
         assert_eq!(Page::Load.tab(), Tab::Load);
+        assert_eq!(parse(SEARCH_HREF), Page::Search);
+        assert_eq!(Page::Search.tab(), Tab::Search);
+        assert_eq!(Page::Search.project(), None);
         assert_eq!(parse("#/reading/PD-1/o/r/x"), Page::Home);
         assert_eq!(parse("#/threads/%ZZ"), Page::Home);
         assert_eq!(parse("#/unknown/x"), Page::Home);

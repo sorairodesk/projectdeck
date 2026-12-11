@@ -61,6 +61,42 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: var(--accent); c
 .option-box.multi { border-radius: var(--radius-chip); }
 .option.on .option-box { border-color: var(--ink); background: var(--ink); box-shadow: inset 0 0 0 var(--border-strong) var(--ok-fill); }
 
+/* 1つ選択の送る待ち：押した肢を数秒持つあいだ、取り消しと今すぐ送るを出し、下の帯で残りの時間を示す */
+.answer-hint { margin: 0; font-size: var(--text-sm); }
+.answer-hold {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-card);
+  background: var(--surface-sunken);
+}
+.answer-hold-text { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.answer-hold-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: var(--border-accent);
+  background: var(--accent);
+  transform-origin: left center;
+  animation-name: answer-hold-drain;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+@keyframes answer-hold-drain { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+/* 残りの秒数は、動きを減らす設定のときだけ文字で出す（止まった帯では残りが分からないため） */
+.answer-hold-left { display: none; flex: none; font-variant-numeric: tabular-nums; color: var(--ink-muted); }
+@media (prefers-reduced-motion: reduce) {
+  .answer-hold-bar { display: none; }
+  .answer-hold-left { display: inline; }
+}
+.answer-failed, .answer-dropped { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); }
+
 /* 判断待ちを読む手がかり（会話・作業への行き先と、関係するスレッドの画像） */
 .attention-context { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .attention-links { display: flex; flex-wrap: wrap; gap: var(--space-4); }

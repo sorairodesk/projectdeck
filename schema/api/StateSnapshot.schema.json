@@ -286,6 +286,11 @@
           "description": "種類の名前（「権限の確認」など）。",
           "type": "string"
         },
+        "one_tap": {
+          "default": false,
+          "description": "選択肢を1つ押すだけで答えてよい（画面は押した肢を数秒持ってから送り、そのあいだだけ取り消せる）。\n1つ選択の `decision`・`question` のうち、押した答えで権限や以後の許しを与えないものだけ `true`。\n権限の確認、dot の書き込みの承認、「使っていいよ」の頼みなどは `false` で、画面は確かめてから送る。\n欄がない前の版は `false`（確かめてから送る）として読む。",
+          "type": "boolean"
+        },
         "permission_input": {
           "description": "権限の確認の入力を読む形にしたもの。省いた入力は、省いたままの文字列。",
           "type": [

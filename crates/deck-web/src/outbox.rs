@@ -101,6 +101,21 @@ impl Outbox {
         texts.join("\n\n")
     }
 
+    /// まだ送っていない文を、押した順に空行でつないで返す（画面を移るときに、下書きとして残す）。
+    /// `in_flight` なら先頭の文は送っている途中なので含めない（届いたかどうかは送りの結果で決まり、
+    /// 下書きに戻すと二重に送るおそれがある）。空の文（写真だけ）は含めない。残す文が無ければ `None`。
+    pub fn unsent(&self, in_flight: bool) -> Option<String> {
+        let skip = usize::from(in_flight && self.failed.is_none());
+        let texts: Vec<&str> = self
+            .items
+            .iter()
+            .skip(skip)
+            .map(|p| p.text.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
     /// 送る待ちの文と、添える画像の数。
     pub fn texts(&self) -> Vec<(String, usize)> {
         self.items
@@ -187,5 +202,24 @@ mod tests {
         assert_eq!(outbox.discard(), "一つ目\n\n二つ目");
         assert!(outbox.is_empty());
         assert_eq!(outbox.failed(), None);
+    }
+
+    #[test]
+    fn unsent_texts_skip_the_one_in_flight() {
+        let mut outbox = Outbox::default();
+        assert_eq!(outbox.unsent(false), None);
+        outbox.push("一".into(), key("1"));
+        outbox.push(String::new(), key("2"));
+        outbox.push("三".into(), key("3"));
+        assert_eq!(outbox.unsent(false).as_deref(), Some("一\n\n三"));
+        // 先頭は送っている途中。
+        assert_eq!(outbox.unsent(true).as_deref(), Some("三"));
+        // 先頭が送れずに止まっていれば、送っている途中のものは無い。
+        outbox.fail("x".into());
+        assert_eq!(outbox.unsent(true).as_deref(), Some("一\n\n三"));
+        outbox.sent();
+        outbox.sent();
+        outbox.sent();
+        assert_eq!(outbox.unsent(false), None);
     }
 }

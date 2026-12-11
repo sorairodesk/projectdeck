@@ -66,6 +66,7 @@
   --size-button-min: 120px;
   --size-badge: 20px;
   --size-entry: 34px;
+  --size-touch: 44px;
   --size-dot-sm: 8px;
   --size-dot-md: 10px;
   --size-dot-lg: 14px;
@@ -76,6 +77,8 @@
   --size-thumb-h: 48px;
   --size-draft-min: 112px;
   --size-scroll-max: 40vh;
+  --size-composer-max: 40vh;
+  --size-composer-max-narrow: 30vh;
   --width-label: 200px;
   --width-column: 250px;
   --width-list: 380px;

@@ -19,7 +19,6 @@ use crate::view::bot_cards::{BotCards, QuietBotCards};
 use crate::view::choices::{BodyView, ChoiceAnswer};
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::dot::ask::{ChoicePanel, body_view};
-use crate::view::icons::send_icon;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
@@ -35,6 +34,8 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         provide_context(scroll);
     }
     let pane = Some(scroll);
+    // 書きかけの文は企画の dot ごとに分ける。
+    let draft_key = crate::composer::DraftKey::Dot(&project).key();
     // 企画に紐づくセッションの状態。dot の起動や交代で変わるので、dot を取り直すきっかけにする。
     let linked = Memo::new({
         let project = project.clone();
@@ -455,13 +456,14 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
     };
     let composer = view! {
         {notice}
-        <Composer
+        <DotComposer
             shared=shared
             id=id
+            draft_key=draft_key
             on_sent=on_sent
         >
             <ChoicePanel pending=panel_items locked=choice_locked error=panel_error send=panel_send />
-        </Composer>
+        </DotComposer>
     };
     if own_scroll {
         view! {
@@ -502,29 +504,39 @@ fn is_user_text(message: &deck_api::ConversationMessage) -> bool {
 /// 送る欄。送っている途中でも次の文を押せる（押した順に1つずつ送る）。bot が作業中・定期整理の
 /// 途中なら、サービスが順番待ちにため、その一覧を入力欄の上に出す。送れなかったら、同じ鍵で送り直す。
 #[component]
-fn Composer(
+fn DotComposer(
     shared: Shared,
     id: Memo<Option<CoordinatorId>>,
+    /// 書きかけの文を会話ごとに分ける鍵。
+    draft_key: String,
     /// 送れたら、送った先のセッションを渡す。
     on_sent: Callback<SessionId>,
     /// 入力欄のすぐ上に置くもの（選択パネル）。
     children: Children,
 ) -> impl IntoView {
     use crate::outbox::Outbox;
+    use crate::view::composer::{Composer, Draft};
     use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
 
-    let text = RwSignal::new(String::new());
-    let staged = crate::view::attach::Staged::new();
+    let draft = Draft::new(Some(draft_key));
     // 右の欄（画面の欄）で選んだ要素の引用が届いたら、入力欄の末尾に足す。
     if let Some(quotes) = use_context::<crate::view::ui_pick::Quotes>() {
         Effect::new(move |_| {
             if quotes.arrived() {
-                quotes.drain_into(text);
+                quotes.drain_into(draft.signal());
             }
         });
     }
     let outbox = RwSignal::new(Outbox::default());
     let running = RwSignal::new(false);
+    // 画面を移るとき、まだ送っていない文（順番待ちに残った文）は下書きとして残す。戻ってきたら欄に戻る。
+    // 送っている途中の文は、届いたかどうか分からないので戻さない。
+    on_cleanup(move || {
+        let in_flight = running.try_get_untracked().unwrap_or(false);
+        if let Some(unsent) = outbox.try_with_untracked(|o| o.unsent(in_flight)).flatten() {
+            draft.keep_unsent(&unsent);
+        }
+    });
     // 送れたら増やして、順番待ちを取り直す。
     let reload = RwSignal::new(0_u32);
 
@@ -545,16 +557,12 @@ fn Composer(
             }),
         );
     };
-    let send = move || {
-        let body = text.get_untracked();
-        let empty = body.trim().is_empty() && !staged.has_ready();
-        if id.with_untracked(Option::is_none) || empty || staged.uploading() {
-            return;
-        }
-        outbox.update(|o| o.push_with(body, staged.take(), client::new_key()));
-        text.set(String::new());
+    // 押せるかどうか（空でない、写真を上げ終えた、送り先の dot が分かっている）は入力欄の部品が確かめる。
+    let send = Callback::new(move |()| {
+        outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));
+        draft.clear();
         drain();
-    };
+    });
 
     view! {
         <div class="composer composer-bot">
@@ -569,45 +577,16 @@ fn Composer(
                     outbox.update(Outbox::retry);
                     drain();
                 })
-                on_discard=Callback::new(move |back: String| {
-                    text.update(|t| {
-                        if t.trim().is_empty() {
-                            *t = back;
-                        } else {
-                            *t = format!("{back}\n\n{t}");
-                        }
-                    });
-                })
+                on_discard=Callback::new(move |back: String| draft.put_back(&back))
             />
             {children()}
-            <textarea
-                class="draft-text"
-                rows="2"
-                aria-label="bot への本文"
+            <Composer
+                draft=draft
+                on_send=send
+                label="bot への本文"
                 placeholder="bot に書く…（Ctrl+Enter で送信）"
-                prop:value=move || text.get()
-                on:input=move |ev| text.set(event_target_value(&ev))
-                on:paste=move |ev| crate::view::attach::on_paste(staged, ev)
-                on:dragover=crate::view::attach::on_dragover
-                on:drop=move |ev| crate::view::attach::on_drop(staged, ev)
-                on:keydown=move |ev| {
-                    if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) && !ev.is_composing() {
-                        ev.prevent_default();
-                        send();
-                    }
-                }
-            ></textarea>
-            <crate::view::attach::AttachBar staged=staged />
-            <button
-                type="button"
-                class="send-button"
-                title="送る（Ctrl+Enter）"
-                aria-label="送る"
-                disabled=move || id.with(Option::is_none) || staged.uploading() || (text.with(|t| t.trim().is_empty()) && !staged.has_ready())
-                on:click=move |_| send()
-            >
-                {send_icon()}
-            </button>
+                blocked=Signal::derive(move || id.with(Option::is_none))
+            />
         </div>
     }
 }

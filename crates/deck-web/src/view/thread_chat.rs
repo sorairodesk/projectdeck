@@ -8,8 +8,10 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::base::{ClientError, RetryKey};
 use crate::client;
+use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
 use crate::sync::Shared;
+use crate::view::composer::{Composer, Draft};
 use crate::view::day_break::DayBreak;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
@@ -86,7 +88,7 @@ pub fn ThreadChat(
                 />
             </ol>
             {move || working().then(|| view! { <p class="weak" role="status">"返答を待っています…"</p> })}
-            <Composer thread=thread data=data sent=sent />
+            <ThreadComposer thread=thread data=data sent=sent />
         </section>
     }
 }
@@ -125,25 +127,23 @@ fn LineView(line: ChatLine, start: Option<(ProjectId, ThreadAnchor)>) -> impl In
 
 /// 送る欄。失敗したら本文を残し、同じ鍵で送り直す。
 #[component]
-fn Composer(
+fn ThreadComposer(
     thread: ThreadId,
     data: RwSignal<Option<ThreadPage>>,
     /// 送れるたびに増やす。発言を取り直す。
     sent: RwSignal<u32>,
 ) -> impl IntoView {
-    let text = RwSignal::new(String::new());
-    let staged = crate::view::attach::Staged::new();
+    let draft = Draft::new(Some(DraftKey::Thread(&thread).key()));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     // 直前に送ろうとした本文と鍵。
     let attempt = StoredValue::new(RetryKey::<(String, Vec<deck_api::AttachmentId>)>::default());
 
-    let send = move || {
-        let (thread, body) = (thread.clone(), text.get_untracked());
-        let empty = body.trim().is_empty() && !staged.has_ready();
-        if busy.get_untracked() || empty || staged.uploading() {
-            return;
-        }
+    // 押せるかどうか（空でない、写真を上げ終えた、送っている途中でない）は入力欄の部品が確かめる。
+    let send = Callback::new(move |()| {
+        let (thread, sending) = (thread.clone(), draft.sending());
+        let body = sending.body().to_owned();
+        let staged = draft.staged();
         // 送れなかったときに同じ写真で送り直せるよう、写真は送れるまで欄に残す。
         let images = staged.ids();
         let Some(key) = attempt
@@ -159,10 +159,8 @@ fn Composer(
                     attempt.try_update_value(RetryKey::clear);
                     // 送った写真だけを外す（送っている間に足した写真は残す）。
                     staged.remove_ids(&images);
-                    // 送っている間に書き足した文は残す。
-                    if text.try_get_untracked().is_some_and(|now| now == body) {
-                        text.try_set(String::new());
-                    }
+                    // 欄と残した下書きを空にする。送っている間に書き足した文は残す。
+                    sending.done();
                     // 最初の発言ではセッションができたばかりなので、出来事を待たずに入れる。
                     data.try_update(|page| {
                         if let Some(page) = page {
@@ -177,41 +175,18 @@ fn Composer(
             }
             busy.try_set(false);
         });
-    };
+    });
 
     view! {
-        <div class="card post">
-            <textarea
-                class="draft-text"
-                rows="4"
+        <div class="composer-stack">
+            <Composer
+                draft=draft
+                on_send=send
+                label="スレッドへの本文"
+                rows=4
                 placeholder="このスレッドで相談する（Ctrl+Enter で送信）"
-                aria-label="スレッドへの本文"
-                prop:value=move || text.get()
-                on:input=move |ev| text.set(event_target_value(&ev))
-                on:paste=move |ev| crate::view::attach::on_paste(staged, ev)
-                on:dragover=crate::view::attach::on_dragover
-                on:drop=move |ev| crate::view::attach::on_drop(staged, ev)
-                on:keydown={
-                    let send = send.clone();
-                    move |ev| {
-                        if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) && !ev.is_composing() {
-                            ev.prevent_default();
-                            send();
-                        }
-                    }
-                }
-            ></textarea>
-            <crate::view::attach::AttachBar staged=staged />
-            <div class="actions">
-                <button
-                    type="button"
-                    class="primary"
-                    disabled=move || busy.get() || staged.uploading() || (text.with(|t| t.trim().is_empty()) && !staged.has_ready())
-                    on:click=move |_| send()
-                >
-                    "送る"
-                </button>
-            </div>
+                blocked=busy
+            />
             {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </div>
     }

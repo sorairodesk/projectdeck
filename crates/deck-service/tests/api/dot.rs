@@ -1188,6 +1188,8 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
         item.options,
         ["使っていいよ（スマホの印を ON）", "今はやめておく"]
     );
+    // 1つ選択の決めてほしいことでも、以後の許しを与える頼みなので、画面は1タップで送らない。
+    assert!(!item.display.as_ref().unwrap().one_tap);
     assert!(
         item.ask.contains("#1 の続きを夜のうちに進めたい"),
         "{}",
@@ -1444,6 +1446,7 @@ async fn manual_dot_writes_do_nothing_without_permission() {
         let display = item.display.as_ref().unwrap();
         assert_eq!(display.title, item.ask);
         assert!(!display.can_remember);
+        assert!(!display.one_tap, "{name}");
     }
     assert!(
         state.attention[0]

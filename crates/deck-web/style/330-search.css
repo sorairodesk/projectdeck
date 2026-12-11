@@ -1,0 +1,32 @@
+/* 探す（view/search.rs）。その他から開く。入力欄と、Track・Issue・書類のまとまりごとの結果 */
+.search-page { display: flex; flex-direction: column; gap: var(--space-5); max-width: var(--width-read); }
+/* スマホで焦点を置いたときに拡大されないよう、入力欄の文字は大きめにする */
+.search-input {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  min-height: var(--size-entry);
+  padding: 0 var(--space-5);
+  font: inherit;
+  font-size: var(--text-lg);
+  color: var(--ink);
+  background: var(--surface-sunken);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-control);
+}
+.search-input:focus-visible { outline-offset: 0; border-color: var(--link); }
+.search-count, .search-keys { margin-top: calc(-1 * var(--space-2)); }
+@media (hover: none) { .search-keys { display: none; } }
+.search-results { display: flex; flex-direction: column; gap: var(--space-5); }
+.search-results[hidden], .search-keys[hidden] { display: none; }
+.search-group { display: flex; flex-direction: column; gap: var(--space-4); }
+.search-kind { display: flex; align-items: baseline; gap: var(--space-4); font-size: var(--text-lg); line-height: var(--leading-tight); color: var(--ink); }
+.search-hits { display: flex; flex-direction: column; gap: var(--space-3); }
+.search-hit { --stroke: var(--mix-border-faint); gap: var(--space-2); padding: var(--space-4) var(--space-5); min-height: var(--size-entry); }
+.search-hit.on { border-color: var(--tone); }
+.search-hit-head { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
+.search-hit .issue { flex: none; font-weight: var(--weight-strong); }
+.search-title { min-width: 0; overflow-wrap: anywhere; }
+.search-meta { padding-left: calc(var(--size-dot-md) + var(--space-4)); font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-subtle); overflow-wrap: anywhere; }
+/* スマホ幅とタッチでは、入力欄と結果の押せる高さを指の大きさにそろえる */
+@media (pointer: coarse), (max-width: 759px) { .search-input, .search-hit { min-height: var(--size-touch); } }
