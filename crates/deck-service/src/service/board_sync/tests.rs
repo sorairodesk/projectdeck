@@ -563,3 +563,61 @@ fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet()
     assert_eq!(h.written(), [(1, Column::Done)]);
     assert_eq!(h.track().column, Column::Done);
 }
+
+/// 「採用」ラベルの Issue は Todo になり、看板にない Issue は看板に足す。書き込みを止めていれば何もしない。
+#[test]
+fn triage_adds_missing_issues_without_promoting_them() {
+    let work = |issue: u32, labels: &[&str]| WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(issue),
+        },
+        title: format!("#{issue}"),
+        column: Column::Idea,
+        priority: None,
+        tags: labels.iter().map(|l| Tag((*l).into())).collect(),
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let works = vec![work(1, &["採用"]), work(2, &[]), work(3, &["見送り"])];
+    let held = build(works.clone(), false);
+    held.service.poll_works().unwrap();
+    held.move_on_github(1, Column::Idea, T0);
+    held.sync();
+    held.service.triage_board().unwrap();
+    assert!(
+        held.pending().is_empty(),
+        "書き込みを止めている間は積まない"
+    );
+
+    let h = harness_with(works);
+    // 取得の前は、看板にあるかを決められないので何もしない。
+    h.service.poll_works().unwrap();
+    h.service.triage_board().unwrap();
+    assert!(h.pending().is_empty());
+
+    h.move_on_github(1, Column::Idea, T0);
+    h.sync();
+    h.set_time(T0 + 10);
+    h.service.triage_board().unwrap();
+    h.service.send_board_moves().unwrap();
+    // 「採用」ラベルの #1 は看板の候補のまま。看板にない #2 だけ候補に足す。
+    assert_eq!(h.written(), [(2, Column::Idea)]);
+    let state = lock(&h.service.inner).store.state().unwrap();
+    let column_of = |n: u32| {
+        state
+            .tracks
+            .iter()
+            .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item(n))))
+            .map(|t| t.column)
+    };
+    assert_eq!(column_of(1), Some(Column::Idea), "候補から上げるのは利用者");
+    assert_eq!(column_of(3), Some(Column::Idea), "見送りは看板に足さない");
+
+    // 同じ状態では、次の回に何もしない。
+    h.sync();
+    h.service.triage_board().unwrap();
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written().len(), 1);
+}

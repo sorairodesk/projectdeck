@@ -1,0 +1,14 @@
+# deck-backup.service を1日1回起こす。
+# 置き場所: ~/.config/systemd/user/deck-backup.timer
+# 有効にする: systemctl --user enable --now deck-backup.timer、次の時刻: systemctl --user list-timers
+[Unit]
+Description=ProjectDeck の定期のバックアップ（1日1回）
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=15m
+# PC が止まっていて時刻を過ぎたら、起きたあとに走らせる。
+Persistent=true
+
+[Install]
+WantedBy=timers.target

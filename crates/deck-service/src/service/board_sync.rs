@@ -379,5 +379,7 @@ impl Service {
     }
 }
 
+mod triage;
+
 #[cfg(test)]
 mod tests;

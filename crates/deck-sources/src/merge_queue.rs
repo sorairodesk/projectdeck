@@ -577,27 +577,27 @@ mod tests {
         let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":true,
             "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
         let deck = RepoRef {
-            owner: "SoraIroDesk".into(),
+            owner: "Example-Org".into(),
             name: "deck".into(),
         };
         let other = RepoRef {
-            owner: "somadayon".into(),
+            owner: "example-user".into(),
             name: "other".into(),
         };
         let fake = Arc::new(
             crate::testing::FakeRunner::default()
-                .ok("gh api repos/SoraIroDesk/deck/pulls/7", pr)
-                .ok("gh api repos/somadayon/other/pulls/7", pr)
+                .ok("gh api repos/Example-Org/deck/pulls/7", pr)
+                .ok("gh api repos/example-user/other/pulls/7", pr)
                 .ok(
-                    "gh api repos/SoraIroDesk/deck/pulls/7 -H Accept: application/vnd.github.diff",
+                    "gh api repos/Example-Org/deck/pulls/7 -H Accept: application/vnd.github.diff",
                     "+x\n",
                 )
                 .ok(
-                    "gh api -X POST repos/somadayon/other/issues/7/labels -f labels[]=queue",
+                    "gh api -X POST repos/example-user/other/issues/7/labels -f labels[]=queue",
                     "[]",
                 ),
         );
-        let accounts = GhAccounts::new([("sorairodesk".to_string(), "/deck-gh".into())]);
+        let accounts = GhAccounts::new([("example-org".to_string(), "/deck-gh".into())]);
         let github = GitHubMergeQueue::with_runner(Box::new(fake.clone())).with_accounts(accounts);
         github.pr(&deck, 7).unwrap();
         github.pr(&other, 7).unwrap();

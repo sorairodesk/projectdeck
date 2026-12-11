@@ -1,4 +1,4 @@
-//! スレッドの会話。スレッドのセッションの発言を古い順に並べ、送る欄を置く。
+//! スレッドの会話。スレッドのセッションの発言を古い順に並べ、日付が変わる所に区切りを入れ、送る欄を置く。
 
 use deck_api::{
     ChatLine, MessageRef, ProjectId, SessionId, SessionState, ThreadAnchor, ThreadId, ThreadPage,
@@ -8,11 +8,13 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::base::{ClientError, RetryKey};
 use crate::client;
+use crate::day_break::{Dated, keyed, with_day_breaks};
 use crate::sync::Shared;
+use crate::view::day_break::DayBreak;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::start_thread::StartThreadButton;
-use crate::view::time::local_time;
+use crate::view::time::{local_date, local_time};
 
 /// 読む発言の数。
 const MESSAGES: u32 = 100;
@@ -70,13 +72,16 @@ pub fn ThreadChat(
             {move || loaded.error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
             <ol class="posts">
                 <For
-                    each=lines
-                    key=|line| line.seq
-                    children=move |line| {
-                        let start = session
-                            .get_untracked()
-                            .and_then(|id| origin(&id, line.seq));
-                        view! { <LineView line=line start=start /> }
+                    each=move || keyed(with_day_breaks(lines(), |line| Some(local_date(line.at))), |line| line.seq)
+                    key=|(key, _)| key.clone()
+                    children=move |(_, entry)| match entry {
+                        Dated::Day(date) => view! { <DayBreak date=date /> }.into_any(),
+                        Dated::Item(line) => {
+                            let start = session
+                                .get_untracked()
+                                .and_then(|id| origin(&id, line.seq));
+                            view! { <LineView line=line start=start /> }.into_any()
+                        }
                     }
                 />
             </ol>

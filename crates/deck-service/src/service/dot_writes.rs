@@ -48,6 +48,9 @@ pub(super) enum DotWrite {
         title: String,
         from: Column,
         to: Column,
+        /// bot が書いた、動かした理由（Idea から Todo に上げる採用の理由）。Track のスレッドに書く。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     StartSession {
         track: TrackId,
@@ -160,6 +163,9 @@ enum LinkArg {
 struct MoveTrackArgs {
     track: TrackId,
     column: Column,
+    /// 動かした理由の1行。Idea から Todo に上げる（採用する）ときは要る。
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -405,6 +411,9 @@ fn approval_id(now: Timestamp, preview: &str) -> AttentionId {
     ))
 }
 
+/// `move_track` の理由の長さの上限（文字）。
+const MAX_REASON_CHARS: usize = 300;
+
 fn done(mut value: Value) -> Value {
     value["status"] = "done".into();
     value
@@ -456,9 +465,48 @@ impl Service {
                 },
             )?;
             self.publish(&inner, rev, count)?;
+            drop(inner);
+            self.post_move_reason(&write, now);
             return Ok(value);
         }
         self.process_dot_write(runtime.as_mut(), &write, Some(coordinator))
+    }
+
+    /// bot が理由を添えて Track を動かしたら、理由を Track のスレッドに1行書く。書けなくても、
+    /// 動かしたことは取り消さない。
+    fn post_move_reason(&self, write: &DotWrite, now: Timestamp) {
+        let DotWrite::MoveTrack {
+            track,
+            from,
+            to,
+            reason: Some(reason),
+            ..
+        } = write
+        else {
+            return;
+        };
+        let state = match lock(&self.inner).store.state() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("deck-service: Track {track} の理由を書けない: {error}");
+                return;
+            }
+        };
+        let Some(found) = state.tracks.iter().find(|t| &t.id == track) else {
+            return;
+        };
+        let text = format!(
+            "bot が列を「{}」から「{}」に動かした：{reason}",
+            tracks::column_name(*from),
+            tracks::column_name(*to)
+        );
+        let key = format!("move:{}", now.unix_secs());
+        if let Err(error) = self.post_milestone(&state, found, &text, &key) {
+            eprintln!(
+                "deck-service: Track {track} の理由を書けない: {}",
+                error.message
+            );
+        }
     }
 
     fn resolve_dot_write(
@@ -538,6 +586,23 @@ impl Service {
                         "message": "Track はもうその列にある",
                     })));
                 }
+                let reason = args
+                    .reason
+                    .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .filter(|r| !r.is_empty());
+                if reason
+                    .as_ref()
+                    .is_some_and(|r| r.chars().count() > MAX_REASON_CHARS)
+                {
+                    return Err(invalid(format!(
+                        "reason は {MAX_REASON_CHARS} 文字までの1行にする"
+                    )));
+                }
+                if track.column == Column::Idea && args.column == Column::Todo {
+                    return Err(invalid(
+                        "Idea から Todo に上げる（採用する）のは利用者が決める。bot は動かさない",
+                    ));
+                }
                 Ok(Resolved::Write {
                     ask: format!(
                         "bot が Track「{}」を {} から {} に動かそうとしています",
@@ -554,6 +619,7 @@ impl Service {
                         title: track.title.clone(),
                         from: track.column,
                         to: args.column,
+                        reason,
                     }),
                 })
             }

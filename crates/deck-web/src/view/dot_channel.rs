@@ -11,18 +11,18 @@ use crate::base::{ClientError, DataMode, RetryKey};
 use crate::bot_cards;
 use crate::chat::{self, Chat, PAGE_LIMIT};
 use crate::client;
+use crate::day_break::Dated;
 use crate::dot;
 use crate::sync::Shared;
 use crate::view::attention::AttentionCard;
 use crate::view::bot_cards::{BotCards, QuietBotCards};
 use crate::view::choices::{BodyView, ChoiceAnswer};
+use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::dot::ask::{ChoicePanel, body_view};
 use crate::view::icons::send_icon;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
-use crate::view::session::{
-    Message, PaneScroll, QuietGroup, follow_bottom, row_key, scroll_to_bottom_in,
-};
+use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
 
 #[component]
 pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
@@ -376,10 +376,11 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         }}
         <ol class="posts" aria-label="bot との会話">
             <For
-                each=move || all_rows.get()
-                key=row_key
-                children=move |row| match row {
-                    chat::Row::One((session, message)) => {
+                each=move || all_rows.with(|rows| dated_rows(rows))
+                key=|(key, _)| key.clone()
+                children=move |(_, entry)| match entry {
+                    Dated::Day(date) => view! { <DayBreak date=date /> }.into_any(),
+                    Dated::Item(chat::Row::One((session, message))) => {
                     // 押して答えられるのは、今のセッションの bot の発言だけ。
                     // 前のセッションの発言には答えが入らないので、最初から押せなくする。
                     if message.role == deck_api::MessageRole::Assistant {
@@ -417,7 +418,7 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
                             <BotCards shared=shared message=cards results=tool_results />
                         }.into_any()
                     }
-                    chat::Row::Quiet(list) => {
+                    Dated::Item(chat::Row::Quiet(list)) => {
                         let first = (list[0].0.clone(), list[0].1.seq);
                         view! {
                             <QuietGroup shared=shared channel=channel first=first.clone() rows=all_rows busy=Signal::from(working) assistant="bot" />

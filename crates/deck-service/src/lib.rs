@@ -13,6 +13,10 @@
 //!   読んで dot に送れるようにする。設定は [`FileConfig`] の `duet_gateway`。
 //! - クラウド接続：クラウドのエージェントに、印を付けた Track の分だけ Deck の MCP を使わせる。
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
+//! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
+//!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
+//! - [`examine_config`]：起動の前に、危ない設定の組み合わせ（トークンなしの tailnet の待ち受け、だれでも
+//!   書ける設定やデータなど）を調べる。`deck-service --check <設定.json>` でも出せる。
 
 mod activity;
 mod agents;
@@ -23,11 +27,13 @@ mod cloud;
 mod config;
 mod coordinator;
 mod devices;
+mod doctor;
 mod duet;
 mod host_status;
 mod http;
 mod limits;
 mod mcp;
+mod mcp_usage;
 mod media;
 mod orca;
 mod progress;
@@ -46,6 +52,8 @@ pub use config::{
 };
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
+// 起動の前に、危ない設定の組み合わせを調べる。
+pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{
     DEFAULT_DUET_NAME, DEFAULT_DUET_PERMISSION_MODE, DUET_PERMISSION_MODES, DuetGateway,
     DuetGatewaySettings,
@@ -53,6 +61,7 @@ pub use duet::{
 pub use host_status::{HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe};
 pub use http::{router, router_with_orca, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
+pub use mcp_usage::MCP_USAGE_PATH;
 pub use orca::OrcaService;
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,

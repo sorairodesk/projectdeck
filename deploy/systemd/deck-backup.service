@@ -1,0 +1,26 @@
+# Deck の定期のバックアップ（deckctl backup）。deck-backup.timer が1日1回起こす。
+# 置き場所: ~/.config/systemd/user/deck-backup.service（DECK_HOME を変えたらパスも変える）
+# deckctl は DECK_HOME/bin/deckctl に置く（deploy/deckctl を写す）。サービスは止めずに写す。
+# 手で走らせるとき: systemctl --user start deck-backup.service、記録は journalctl --user -u deck-backup
+[Unit]
+Description=ProjectDeck の定期のバックアップ（保存先と DB の外のファイルの写し、復元の確かめ、古い写しの片付け）
+# 写しの名前は時刻で並べるので、時刻を合わせてから走らせる（システムのユニットとして置いたときに効く。
+# ユーザーのユニットからはシステムの time-sync.target は見えないので、何もしない）。
+Wants=time-sync.target
+After=time-sync.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/projectdeck-deploy/bin/deckctl backup
+# DECK_HOME を既定の場所から変えたときは、ExecStart のパスと一緒に書く。
+#Environment=DECK_HOME=/srv/projectdeck-deploy
+# 写しは別のディスクに置くのを勧める（同じディスクが壊れると写しも一緒になくなる）。ハードリンク・symlink・
+# unix の権限が使えるファイルシステム（ext4・btrfs・NFS など。exFAT や FAT は不可）にする。
+#Environment=DECK_BACKUP_DIR=/mnt/backup/projectdeck
+# 種類ごとに残す写しの数（既定 14）。
+#Environment=DECK_BACKUP_KEEP=14
+# 写しにはトークンなどが入ることがあるので、持ち主だけが読めるように作る。
+UMask=0077
+# CPU の優先だけを下げる。I/O の優先は下げない（保存先を写す間はサービスの書き込みを待たせるので、
+# 待たされて写しが長引かないようにする）。
+Nice=10

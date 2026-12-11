@@ -31,6 +31,9 @@
 //! - `send_to_dot`：dot に発言を送る。Track や作業を動かすのは dot で、承認の設定はそのまま効く
 //!
 //! 窓口は Deck を直接は書き換えない。
+//!
+//! どちらの入口も、`tools/list` の回数と、`tools/call` の返却の大きさの見積もりを数える
+//! （`crate::mcp_usage`、`GET /v2/mcp-usage`）。
 
 use std::sync::Arc;
 
@@ -47,6 +50,7 @@ use tokio::task::spawn_blocking;
 use crate::Service;
 use crate::coordinator::DuetTarget;
 use crate::limits::{BodyError, MCP_BODY_MAX, read_limited};
+use crate::mcp_usage::McpServer;
 
 /// 作業の詳細で返す本文の上限（文字数）。
 const WORK_CHARS: usize = 60_000;
@@ -87,6 +91,24 @@ pub fn mcp_router(service: Arc<Service>) -> Router {
 enum Caller {
     Dot(CoordinatorId),
     Duet,
+}
+
+impl Caller {
+    /// 見積もり（`crate::mcp_usage`）で数えるサーバー。dot は dot ごとに分けない。
+    fn server(&self) -> McpServer {
+        match self {
+            Caller::Dot(_) => McpServer::Dot,
+            Caller::Duet => McpServer::Duet,
+        }
+    }
+
+    /// `tools/list` で返す道具の定義。
+    fn tools(&self, service: &Service) -> Value {
+        match self {
+            Caller::Dot(_) => dot_tools(service),
+            Caller::Duet => duet_tools(),
+        }
+    }
 }
 
 async fn handle_dot(
@@ -162,10 +184,10 @@ fn answer(
             "serverInfo": { "name": deck_agent::DECK_MCP_SERVER, "version": env!("CARGO_PKG_VERSION") },
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": match caller {
-            Caller::Dot(_) => dot_tools(service),
-            Caller::Duet => duet_tools(),
-        } })),
+        "tools/list" => {
+            service.mcp_usage.listed(caller.server());
+            Ok(json!({ "tools": caller.tools(service) }))
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let arguments = &params["arguments"];
@@ -177,6 +199,14 @@ fn answer(
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (error.message, true),
             };
+            // 返却の大きさだけを数える（中身は残さない）。定義にある名前は自分の名前で数える。
+            service.mcp_usage.called(
+                caller.server(),
+                name,
+                &caller.tools(service),
+                &text,
+                is_error,
+            );
             Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
         method => Err((-32601, format!("{method} はない"))),
@@ -258,12 +288,13 @@ fn tools() -> Value {
         },
         {
             "name": "move_track",
-            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。{APPROVAL_NOTE}"),
+            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。Idea から Todo に上げる（採用する）のは利用者が決めるので、bot からは動かせない（断られる）。ほかの列の移動は{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "track": { "type": "string", "description": "Track の ID" },
                     "column": column_schema(),
+                    "reason": { "type": "string", "description": "動かした理由の1行（300文字まで）。渡すと Track のスレッドに書かれ、利用者が後から読める" },
                 },
                 "required": ["track", "column"],
             },
@@ -319,7 +350,7 @@ fn tools() -> Value {
 }
 
 /// dot のツール。Slack は設定しているときだけ出す。
-fn dot_tools(service: &Service) -> Value {
+pub(crate) fn dot_tools(service: &Service) -> Value {
     let mut list = tools();
     if service.slack_enabled()
         && let Some(items) = list.as_array_mut()
@@ -450,7 +481,7 @@ fn read_session_tool() -> Value {
 }
 
 /// 窓口のツール。`deck_state` と `deck_work` は dot と同じもの。
-fn duet_tools() -> Value {
+pub(crate) fn duet_tools() -> Value {
     let read_only = json!({ "readOnlyHint": true });
     let dot_tools = tools();
     let shared = dot_tools

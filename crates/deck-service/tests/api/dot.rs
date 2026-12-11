@@ -557,17 +557,29 @@ async fn dot_writes_run_directly_by_default() {
     let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
     assert!(text.contains(&track), "dot は作った Track を読める: {text}");
 
-    let to_todo = serde_json::json!({ "track": track, "column": "todo" });
+    // Idea から Todo に上げる（採用する）のは利用者。bot からは、理由を添えても動かせない。
+    for adopt in [
+        serde_json::json!({ "track": track, "column": "todo" }),
+        serde_json::json!({ "track": track, "column": "todo", "reason": "優先度が高い" }),
+    ] {
+        let (is_error, text) = tool(&app, "project-p", "move_track", adopt).await;
+        assert!(is_error, "{text}");
+    }
     assert_eq!(
-        written(&app, "move_track", to_todo.clone()).await["status"],
+        card_by_id(&h.state().await, &track).track.column,
+        Column::Idea
+    );
+    let to_wip = serde_json::json!({ "track": track, "column": "in_progress" });
+    assert_eq!(
+        written(&app, "move_track", to_wip.clone()).await["status"],
         "done"
     );
     assert_eq!(
         card_by_id(&h.state().await, &track).track.column,
-        Column::Todo
+        Column::InProgress
     );
     assert_eq!(
-        written(&app, "move_track", to_todo).await["status"],
+        written(&app, "move_track", to_wip).await["status"],
         "unchanged"
     );
 
@@ -1121,7 +1133,7 @@ async fn dot_approval_is_chosen_per_write_and_can_return_to_auto() {
     let created = written(&app, "create_track", serde_json::json!({ "title": "T" })).await;
     assert_eq!(created["status"], "done");
     let track = created["track"]["id"].clone();
-    let to_todo = serde_json::json!({ "track": track, "column": "todo" });
+    let to_todo = serde_json::json!({ "track": track, "column": "in_progress" });
     let reply = written(&app, "move_track", to_todo.clone()).await;
     assert_eq!(reply["status"], "awaiting_approval");
 
@@ -1142,6 +1154,60 @@ async fn dot_approval_is_chosen_per_write_and_can_return_to_auto() {
         ApiErrorKind::NotFound,
     )
     .await;
+}
+
+#[tokio::test]
+async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "採用候補" }),
+    )
+    .await;
+    let track = created["track"]["id"].as_str().unwrap().to_string();
+    // 列の移動を「手動」にしていても、Idea から Todo へは判断待ちにもせず断る（決めるのは利用者）。
+    set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
+    let adopt = serde_json::json!({ "track": track, "column": "todo", "reason": "目標に直結する" });
+    let (is_error, text) = tool(&app, "project-p", "move_track", adopt).await;
+    assert!(is_error, "{text}");
+    let state = h.state().await;
+    assert!(state.attention.is_empty());
+    assert_eq!(card_by_id(&state, &track).track.column, Column::Idea);
+
+    // ほかの列への移動は、理由を Track のスレッドに書く。
+    set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Auto, "a").await;
+    let wip = serde_json::json!({
+        "track": track,
+        "column": "in_progress",
+        "reason": "  利用者に\n頼まれた  ",
+    });
+    assert_eq!(written(&app, "move_track", wip).await["status"], "done");
+    let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    let thread = threads
+        .threads
+        .iter()
+        .find(|t| t.anchor.channel == ChannelRef::Track(TrackId(track.clone())))
+        .expect("Track のスレッドができる");
+    let page: ThreadPage = read(h.get(&format!("/v2/threads/{}", thread.id.0)).await).await;
+    let [post] = page.posts.as_slice() else {
+        panic!("理由は1件: {:?}", page.posts);
+    };
+    assert!(
+        post.body.starts_with("bot が列を「Idea」から「"),
+        "{}",
+        post.body
+    );
+    assert!(
+        post.body.ends_with("に動かした：利用者に 頼まれた"),
+        "{}",
+        post.body
+    );
+
+    // 長すぎる理由は断る。
+    let long = serde_json::json!({ "track": track, "column": "done", "reason": "あ".repeat(301) });
+    let (is_error, text) = tool(&app, "project-p", "move_track", long).await;
+    assert!(is_error, "{text}");
 }
 
 #[tokio::test]

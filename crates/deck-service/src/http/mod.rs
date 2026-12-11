@@ -148,6 +148,7 @@ pub fn router_with_orca(
         .merge(orca::routes(orca))
         .merge(crate::cloud::admin_routes())
         .merge(send_queue_routes())
+        .merge(mcp_usage_routes())
         .merge(auth::routes())
         .fallback(move |method: HttpMethod, uri: Uri, headers: HeaderMap| {
             let web_dir = web_dir.clone();
@@ -261,6 +262,8 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             Service::advance_track_progress,
         ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
+        // 看板の振り分け（採用ラベルを Todo にし、看板にない Issue を足す）。取得のあとの値で決める。
+        repeat(service.clone(), every.boards, Service::triage_board),
         repeat(service.clone(), every.boards, Service::poll_github_changes),
         repeat(
             service.clone(),
@@ -644,6 +647,16 @@ fn send_queue_routes() -> Router<Arc<Service>> {
             queue_paths::MESSAGE_TEMPLATE,
             axum::routing::put(update).delete(cancel),
         )
+}
+
+/// MCP の道具の定義と返却の見積もり（`crate::mcp_usage`）。読み取りだけ。画面は使わないので
+/// [`Route`] に入れない。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+fn mcp_usage_routes() -> Router<Arc<Service>> {
+    async fn usage(State(service): State<Arc<Service>>) -> Response {
+        blocking(service, |s| json(crate::mcp_usage::usage_report(s))).await
+    }
+
+    Router::new().route(crate::mcp_usage::MCP_USAGE_PATH, axum::routing::get(usage))
 }
 
 /// 保存と子プロセスの操作は同期の処理なので、実行環境のスレッドを塞がないようにする。

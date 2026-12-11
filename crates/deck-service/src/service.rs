@@ -226,6 +226,8 @@ pub struct Service {
     queue_retry: Mutex<send_queue::QueueRetry>,
     /// `shutdown` の最中。止める途中の出来事は dot に知らせない（再起動後に失敗として知らせる）。
     pub(crate) stopping: AtomicBool,
+    /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
+    pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
 }
 
 /// 要求による取得で、前回の取得からこの秒数がたつまでは取り直さない。
@@ -519,6 +521,7 @@ impl Service {
                 ..status(SourceKind::GitHubProjects)
             });
         }
+        let started = deps.clock.now();
         let service = Self {
             ideas: Mutex::new(deps.ideas),
             issues: deps.issues,
@@ -582,6 +585,7 @@ impl Service {
             queue_dirty: AtomicBool::new(true),
             queue_retry: Mutex::default(),
             stopping: AtomicBool::new(false),
+            mcp_usage: crate::mcp_usage::McpUsage::new(started),
         };
         service.forget_owned_processes()?;
         service.open_coordinators()?;
