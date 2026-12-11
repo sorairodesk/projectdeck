@@ -9,7 +9,7 @@ use std::time::Duration;
 use deck_agent::{DotPolicy, PoolLimits, SshKeys};
 use deck_api::{ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, Tag};
 use deck_sources::{Exclusions, GhAccounts, GitHubBoard, OrcaPolicy, ProjectConfig};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::devices::push::NtfySettings;
 use crate::{
@@ -47,6 +47,35 @@ fn check_github_accounts(accounts: &BTreeMap<String, PathBuf>) -> Result<(), Str
     Ok(())
 }
 
+/// 設定に書くリポジトリ（`{"owner": …, "name": …}`）。API の [`RepoRef`] は知らない項目を黙って
+/// 捨てるので、設定ではこれで読み、書き間違いの項目を断る。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictRepo {
+    owner: String,
+    name: String,
+}
+
+impl From<StrictRepo> for RepoRef {
+    fn from(repo: StrictRepo) -> Self {
+        Self {
+            owner: repo.owner,
+            name: repo.name,
+        }
+    }
+}
+
+/// 設定のリポジトリ1つを、知らない項目を断って読む。
+fn strict_repo<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RepoRef, D::Error> {
+    StrictRepo::deserialize(deserializer).map(RepoRef::from)
+}
+
+/// 設定のリポジトリの並びを、知らない項目を断って読む。
+fn strict_repos<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<RepoRef>, D::Error> {
+    let repos = Vec::<StrictRepo>::deserialize(deserializer)?;
+    Ok(repos.into_iter().map(RepoRef::from).collect())
+}
+
 /// 作業の列（Status）を読む GitHub Projects。企画の Active はここから決めない。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +96,7 @@ pub struct ProjectSettings {
     pub priority: Option<Priority>,
     #[serde(default)]
     pub tags: Vec<Tag>,
+    #[serde(deserialize_with = "strict_repos")]
     pub repos: Vec<RepoRef>,
     #[serde(default)]
     pub board: Option<BoardSettings>,
@@ -293,6 +323,7 @@ pub struct CoordinatorSettings {
 pub struct MergeQueueSettings {
     /// 企画。`repo` はその企画の `repos` にあるもの。
     pub project: ProjectId,
+    #[serde(deserialize_with = "strict_repo")]
     pub repo: RepoRef,
     /// merge する先のブランチ。省くと `develop`。
     #[serde(default)]
@@ -465,8 +496,9 @@ pub struct FileConfig {
     #[serde(default)]
     pub exclude_dirs: Vec<PathBuf>,
     /// この名前（または `-<名前>` で終わる名前）のフォルダを含む作業フォルダも出さない。
-    /// Orca の窓と Vault の書類のパスにも同じ名前が効く。見せたくない業務のフォルダ名はここに書く
-    /// （書かなければ除かれない）。
+    /// Orca の窓と Vault の書類のパス（画面の一覧・検索・読み書きと、クラウドの MCP の書類）にも
+    /// 同じ名前が効く。見せたくない業務のフォルダ名はここに書く
+    /// （書かなければ除かれない。コードに決め打ちの名前はない）。
     #[serde(default)]
     pub exclude_names: Vec<String>,
     /// GitHub を自動で取得する間隔（秒）。省くと1800（30分）。60以上。
@@ -1187,6 +1219,41 @@ mod tests {
     }
 
     #[test]
+    fn unknown_fields_are_refused_in_every_section() {
+        // 書き間違いの項目は、どの段に書いても黙って捨てずに断る。雛形のすべての節で確かめる。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
+        let example: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for at in [
+            "",
+            "/orca",
+            "/coordinator",
+            "/duet_gateway",
+            "/cloud_mcp",
+            "/cloud_mcp/board",
+            "/cloud_mcp/board/review",
+            "/devices/0",
+            "/projects/0",
+            "/projects/0/repos/0",
+            "/projects/0/board",
+            "/merge_queue/0",
+            "/merge_queue/0/repo",
+            "/ntfy",
+            "/slack",
+            "/slack/channels/0",
+        ] {
+            let mut config = example.clone();
+            config
+                .pointer_mut(at)
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap_or_else(|| panic!("雛形に {at} がない"))
+                .insert("typo_field".into(), serde_json::json!(1));
+            let error = FileConfig::parse(&config.to_string()).unwrap_err();
+            assert!(error.contains("typo_field"), "{at}: {error}");
+        }
+    }
+
+    #[test]
     fn github_accounts_map_owners_to_gh_config_dirs() {
         // 省くと今までどおり、どの owner もサービスの環境の gh を使う。
         let config = FileConfig::parse(SAMPLE).unwrap();
@@ -1201,14 +1268,14 @@ mod tests {
             )
         };
         let good =
-            with(r#"{"SoraIroDesk": "/home/u/.config/project-deck/gh", "my-org-2": "/gh/org"}"#);
+            with(r#"{"Example-Org": "/home/u/.config/project-deck/gh", "my-org-2": "/gh/org"}"#);
         let accounts = FileConfig::parse(&good).unwrap().gh_accounts();
         assert_eq!(
-            accounts.config_dir("sorairodesk"),
+            accounts.config_dir("example-org"),
             Some(Path::new("/home/u/.config/project-deck/gh"))
         );
         assert_eq!(accounts.config_dir("MY-ORG-2"), Some(Path::new("/gh/org")));
-        assert_eq!(accounts.config_dir("somadayon"), None);
+        assert_eq!(accounts.config_dir("example-user"), None);
         assert!(
             FileConfig::parse(&with("{}"))
                 .unwrap()
@@ -1225,7 +1292,7 @@ mod tests {
                 .iter()
                 .any(|note| note.contains("my-org-2") && note.contains("/gh/org"))
         );
-        assert!(notes.iter().any(|note| note.contains("SoraIroDesk")));
+        assert!(notes.iter().any(|note| note.contains("Example-Org")));
         let dir = tempfile::TempDir::new().unwrap();
         let present = with(&serde_json::json!({ "o": dir.path() }).to_string());
         assert!(

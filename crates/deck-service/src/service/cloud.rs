@@ -20,8 +20,10 @@
 //! # 書類の置き場所
 //!
 //! 企画の書類は `<data_dir>/docs/<企画の ID>/` に置く（Vault の置き場所）。パスは
-//! [`check_doc_path`] を通し、symlink をたどらない。確かめたあとは Vault と同じく `doc_files.rs` の
-//! ハンドルで開き直して読み書きするので、途中を symlink へ差し替えられても置き場所の外を読み書きしない。
+//! [`check_doc_path`] を通し、symlink をたどらない。設定の `exclude_names` のフォルダを通る書類は、
+//! Track につないであっても、一覧・`deck_state`・読み書きのどれにも出さず、ファイルに触れる前に断る。
+//! 確かめたあとは Vault と同じく `doc_files.rs` のハンドルで開き直して読み書きするので、途中を
+//! symlink へ差し替えられても置き場所の外を読み書きしない。
 //! 書くときは Vault の書き込みのロックを、今の中身を読んでから置き換えるまで持つので、Deck での保存と
 //! クラウドの書き込みは1つずつになり、版の確かめと置き換えの間に他の書き込みが入らない。
 //!
@@ -341,8 +343,9 @@ fn no_symlink(path: &Path) -> Result<(), ApiError> {
     }
 }
 
-/// 企画の書類の一覧（相対パス、`/` 区切り）。隠しファイルと symlink は出さない。
-fn walk_docs(dir: &Path, prefix: &str, out: &mut Vec<String>) {
+/// 企画の書類の一覧（相対パス、`/` 区切り）。隠しファイル、symlink、設定の `exclude_names` の
+/// フォルダは出さない。
+fn walk_docs(dir: &Path, prefix: &str, vault: &vault::VaultFiles, out: &mut Vec<String>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -355,7 +358,8 @@ fn walk_docs(dir: &Path, prefix: &str, out: &mut Vec<String>) {
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if name.starts_with('.') {
+        // 設定の `exclude_names` のフォルダは、画面の Vault と同じく出さない。
+        if name.starts_with('.') || vault.excluded(&name) {
             continue;
         }
         let Ok(kind) = entry.file_type() else {
@@ -366,7 +370,7 @@ fn walk_docs(dir: &Path, prefix: &str, out: &mut Vec<String>) {
             _ => format!("{prefix}/{name}"),
         };
         if kind.is_dir() {
-            walk_docs(&entry.path(), &path, out);
+            walk_docs(&entry.path(), &path, vault, out);
         } else if kind.is_file() {
             out.push(path);
         }
@@ -695,7 +699,7 @@ impl Service {
                     "column": track.column,
                     "reads": entry.reads,
                     "items": items,
-                    "docs": if entry.reads.track_docs || entry.reads.project_docs { json!(track_docs(track)) } else { json!([]) },
+                    "docs": if entry.reads.track_docs || entry.reads.project_docs { json!(self.cloud_track_docs(track)) } else { json!([]) },
                     "pr": card.pr,
                     "open_attention": card.open_attention,
                     "since": entry.since,
@@ -852,8 +856,30 @@ impl Service {
         Ok(crate::mcp::work_summary_of(detail))
     }
 
-    /// 読める書類か。`create` は、まだない書類を新しく作るとき。
-    fn doc_allowed(scoped: &Scoped, path: &str, exists: bool) -> Result<(), ApiError> {
+    /// クラウドのエージェントに見せる、Track につないだ書類。つなぐ側（`add_track_link` や dot の書き込み）は
+    /// パスの形しか確かめないので、設定の `exclude_names` のフォルダを通る書類もつなげる。それらは
+    /// `deck_state`・`list_docs`・読み書きの許しのどれでも、ここで除いて出さない。
+    fn cloud_track_docs(&self, track: &Track) -> Vec<String> {
+        track_docs(track)
+            .into_iter()
+            .filter(|path| !self.vault.excludes_path(path))
+            .collect()
+    }
+
+    /// 書類のパスの形と、設定の `exclude_names` のフォルダを通らないかを、ファイルに触れる前に確かめる。
+    /// 除くフォルダの中にファイルやフォルダがあるかどうかで、断る理由が変わらないようにする。
+    fn doc_path_usable(&self, path: &str) -> Result<(), ApiError> {
+        check_doc_path(path)?;
+        if self.vault.excludes_path(path) {
+            return Err(forbidden(format!(
+                "{path} は除くフォルダを通るので使えない"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 読める書類か。`exists` が `false` なら、まだない書類を新しく作るとき。
+    fn doc_allowed(&self, scoped: &Scoped, path: &str, exists: bool) -> Result<(), ApiError> {
         let reads = scoped.cloud.reads;
         if reads.project_docs {
             return Ok(());
@@ -861,7 +887,11 @@ impl Service {
         if !reads.track_docs {
             return Err(forbidden("この Track では書類を扱えない"));
         }
-        if track_docs(&scoped.track).iter().any(|p| p == path) {
+        if self
+            .cloud_track_docs(&scoped.track)
+            .iter()
+            .any(|p| p == path)
+        {
             return Ok(());
         }
         match exists {
@@ -878,7 +908,8 @@ impl Service {
             return Err(forbidden("この Track では書類を扱えない"));
         }
         let project = &scoped.track.project;
-        let linked: Vec<Value> = track_docs(&scoped.track)
+        let linked: Vec<Value> = self
+            .cloud_track_docs(&scoped.track)
             .into_iter()
             .map(|path| {
                 let exists =
@@ -891,7 +922,7 @@ impl Service {
             check_project_dir(project)?;
             let dir = access.docs_root.join(&project.0);
             no_symlink(&dir)?;
-            walk_docs(&dir, "", &mut all);
+            walk_docs(&dir, "", &self.vault, &mut all);
         }
         Ok(json!({
             "track_docs": linked,
@@ -904,8 +935,10 @@ impl Service {
         let access = self.cloud_access()?;
         let path = text_arg(arguments, "path")?;
         let project = &scoped.track.project;
+        // 除くフォルダかどうかは、ファイルに触れる前に確かめる。
+        self.doc_path_usable(path)?;
         doc_file(&access.docs_root, project, path)?;
-        Self::doc_allowed(scoped, path, true)?;
+        self.doc_allowed(scoped, path, true)?;
         let Some(bytes) = read_doc_checked(&access.docs_root, project, path)? else {
             return Ok(json!({ "path": path, "exists": false, "version": Value::Null }));
         };
@@ -929,12 +962,14 @@ impl Service {
             return Err(invalid(format!("text は {DOC_WRITE_MAX_BYTES} バイトまで")));
         }
         let project = &scoped.track.project;
+        // 除くフォルダかどうかは、ファイルに触れる前に確かめる。
+        self.doc_path_usable(path)?;
         // 先に、作らずに場所を確かめる（範囲の外にフォルダを作らない）。
         doc_file(&access.docs_root, project, path)?;
         // 中身を読む前に、書ける範囲かを確かめる。つないでいない書類は、新しく作るときだけ書ける（あるか
         // どうかは、読まずに確かめる）。
-        Self::doc_allowed(scoped, path, false)?;
-        let may_overwrite = Self::doc_allowed(scoped, path, true).is_ok();
+        self.doc_allowed(scoped, path, false)?;
+        let may_overwrite = self.doc_allowed(scoped, path, true).is_ok();
         let now = self.clock.now();
         let created = write_doc_checked(
             &access.docs_root,
