@@ -1,8 +1,7 @@
 //! Deck の一番上に出す判断待ちの帯。スマホで開いてすぐ、スクロールせずに許可・選択を押せるようにする。
 //! 一覧は `snapshot.attention` をそのまま読むので、出来事が届けば、全体の取り直しを待たずに出る。
-//! 一覧の画面（判断待ち）と同じ並び（新しい順）と回答の欄（`AnswerPanel`）を使う。
-
-use std::cmp::Reverse;
+//! 一覧の画面（判断待ち）と同じ並び（急ぐもの、新しいものの順）と回答の欄（`AnswerPanel`）を使う。
+//! スヌーズ中のものは出さず、数えない。
 
 use deck_api::{AttentionId, AttentionItem, AttentionKind};
 use leptos::prelude::*;
@@ -11,6 +10,7 @@ use crate::cards;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
+use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::now;
 
 use super::display;
@@ -31,16 +31,13 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
             let Some(s) = s else {
                 return Vec::new();
             };
-            let mut rows: Vec<Row> = s
-                .attention
-                .iter()
+            snoozing::shown(s)
+                .into_iter()
                 .map(|item| Row {
                     origin: cards::attention_origin(s, item),
                     item: item.clone(),
                 })
-                .collect();
-            rows.sort_by_key(|row| Reverse(row.item.created_at));
-            rows
+                .collect::<Vec<_>>()
         })
     });
     let total = Memo::new(move |_| rows.with(Vec::len));
@@ -92,7 +89,8 @@ fn DecisionRow(row: Row) -> impl IntoView {
             <article class=class data-ui="decision-card" data-ui-key=id.0>
                 <span class="weak">{meta}</span>
                 {super::ask_view(item.kind, shown.title, "attention-ask decision-ask")}
-                <AnswerPanel item=item />
+                <AnswerPanel item=item.clone() />
+                <SnoozeControl item=item />
             </article>
         </li>
     }

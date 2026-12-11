@@ -57,6 +57,7 @@ pub(crate) use dot_writes::is_dot_write;
 pub(crate) use sessions::gh_env_for;
 mod ideas;
 mod merge_queue;
+mod moved;
 pub(crate) use merge_queue::is_promote;
 
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
@@ -141,6 +142,8 @@ pub(crate) struct Inner {
     pub(crate) handing_off: HashSet<CoordinatorId>,
     /// 子プロセスへの操作を行い終えた dot の承認待ち。
     performed_dot_writes: HashSet<AttentionId>,
+    /// 看板のカードに出す、セッションが最後に動いた時刻の覚え。
+    moved: moved::MovedMemo,
 }
 
 /// 出来事の購読。`backlog` を送ってから `live` を送る。重なりも抜けもない。
@@ -562,6 +565,7 @@ impl Service {
                 board_fetch: board_sync::BoardFetch::default(),
                 handing_off: HashSet::new(),
                 performed_dot_writes: HashSet::new(),
+                moved: moved::MovedMemo::default(),
             }),
             work_source: deps.work_source,
             works_fetched_at: Mutex::new(None),

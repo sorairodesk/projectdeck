@@ -311,6 +311,13 @@ pub struct TrackCard {
     /// `freshness` の元にした、いちばん新しい観測の時刻。観測がなければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<Timestamp>,
+    /// `activity` の元にしたセッションが最後に動いた（状態・発言・使用量などが変わった）時刻。
+    /// 観測の時刻と新しさだけが変わった再観測、名前やモデルなど人が変える設定の変更、サービスの
+    /// 再起動で観測が途切れたことは動きに数えない。`observed_at` が新しいのにこの時刻が
+    /// 古ければ「観測できているが動きがない」、`freshness` が `fresh` でなければ「観測できていない」と
+    /// 分けて出す。セッションがないか、この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_at: Option<Timestamp>,
     /// Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。
     pub open_attention: u32,
     /// つないだ PR のうち、開いているものか、いちばん新しいもの。
@@ -455,6 +462,7 @@ impl TrackCard {
             activity: None,
             freshness: Freshness::Unobserved,
             observed_at: None,
+            moved_at: None,
             open_attention: 0,
             pr: None,
             sort_key: String::new(),

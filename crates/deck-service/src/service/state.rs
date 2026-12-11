@@ -1,5 +1,6 @@
 //! 状態の読み取り：スナップショット、全体の流れ、作業の詳細、出来事の購読。
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use deck_api::*;
@@ -39,9 +40,16 @@ impl Service {
         state.merge_queue = active;
         let queueable =
             |project: &ProjectId, pr: &GitHubItem| self.queue_config(project, pr).is_ok();
-        let tracks = tracks::track_cards(&state, now, &queueable, &|id| {
-            self.cloud_thread(id).is_some()
-        });
+        // 動いた時刻は、版が進んだセッションだけ保存に聞き直す（同じ看板の中で同じセッションも1回）。
+        let round = RefCell::new(inner.moved.round());
+        let tracks = tracks::track_cards(
+            &state,
+            now,
+            &queueable,
+            &|id| self.cloud_thread(id).is_some(),
+            &|id| round.borrow_mut().get(&*inner.store, id),
+        );
+        round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
         let pr_reviews = merge_queue::visible_reviews(std::mem::take(&mut state.pr_reviews));

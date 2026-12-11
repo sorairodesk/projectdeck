@@ -7,6 +7,11 @@
 //!
 //! 書きかけの文と添える写真は [`Draft`] が持つ。送った文をどう扱うか（順番待ちに入れる、すぐ送る）は
 //! 会話ごとに違うので、送る操作は `on_send` で持ち主に任せる。
+//!
+//! 外から欄へ文を入れるとき（発言の「引用して返す」、右の欄で選んだ要素の引用など）は
+//! [`Draft::insert`]（焦点を移す）か [`Draft::insert_quietly`]（移さない）を使う。カーソルの所か
+//! 先頭・末尾へ入れ、入れる位置と形は [`composer::insert`] が決める。会話の画面は [`ComposerSlot`] を
+//! 渡しておけば、発言の側から、その会話で開いている欄へ入れられる。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -20,8 +25,8 @@ use web_sys::{HtmlTextAreaElement, ResizeObserver};
 
 use crate::browser;
 use crate::composer::{
-    Keystroke, Measured, SEND_SHORTCUTS, can_send, fit_height, is_send_key, parse_px, put_back,
-    sized_by_css,
+    self, InsertAt, InsertShape, Keystroke, Measured, SEND_SHORTCUTS, can_send, fit_height,
+    is_send_key, parse_px, put_back, sized_by_css,
 };
 use crate::draft_store::{self, AfterSend};
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
@@ -53,6 +58,12 @@ pub struct Draft {
     key: StoredValue<Option<String>>,
     /// 戻した下書きが長すぎて、頭の部分だけだった。欄の下に知らせる。
     cut: RwSignal<bool>,
+    /// 書く欄（`textarea`）。プレビューを出している間も、隠して残す（押した操作の中で焦点を移せる
+    /// ように）。欄が片付いても、つないだ要素は外れない（tachys の `NodeRef` は消えない）ので、
+    /// 読むときは [`Draft::area`] で、ページにあるかを確かめる。
+    input: NodeRef<Textarea>,
+    /// 欄が Markdown の見た目（プレビュー）を出しているか。[`Composer`] がつなぐ。
+    preview: StoredValue<Option<RwSignal<bool>>>,
 }
 
 impl Draft {
@@ -68,6 +79,8 @@ impl Draft {
             staged: Staged::new(),
             key: StoredValue::new(key),
             cut,
+            input: NodeRef::new(),
+            preview: StoredValue::new(None),
         };
         if let Some(saved) = saved {
             // 文が変わったら残す（打つたびには書かず、止まってから書く）。最初の1回は、いま戻した文と
@@ -99,14 +112,91 @@ impl Draft {
         self.text.get_untracked()
     }
 
-    /// 文の信号。外から文を足すとき（選んだ要素の引用など）に使う。
-    pub fn signal(self) -> RwSignal<String> {
-        self.text
-    }
-
     /// 添える写真。
     pub fn staged(self) -> Staged {
         self.staged
+    }
+
+    /// 欄へ文を入れる（引用、定型文など）。入れる場所と形は [`composer::insert`] が決める。
+    ///
+    /// プレビューを出していたら書く欄へ戻し、欄へ焦点を移して、入れた文の後ろにカーソルを置く。
+    /// 欄の高さと下書きの保存は、文が変わったのを見て欄が自分で合わせる。押されたボタンの中から呼ぶ
+    /// （スマホは、押した操作の中で焦点を移さないとキーボードを出さない）。[`InsertAt::Cursor`] は、
+    /// 押す直前に欄へ焦点があったとき（[`Draft::focused`]）だけ渡す（焦点が外れても欄のカーソルの
+    /// 位置は残るので、前に触った古い位置へ入ってしまう）。欄が片付いていたら何もせず `false` を返す。
+    ///
+    /// 欄の文は丸ごと入れ替えるので、ブラウザの「元に戻す」（Ctrl+Z）の履歴には残らない（入れた引用を
+    /// Ctrl+Z では消せず、それより前に打った分の履歴も消えることがある）。`execCommand("insertText")`
+    /// なら残せるが、非推奨で、ブラウザによって動きが違うので使わない。
+    pub fn insert(self, piece: &str, at: InsertAt, shape: InsertShape) -> bool {
+        self.put(piece, at, shape, true)
+    }
+
+    /// 焦点を移さずに欄へ文を入れる（[`Draft::insert`]）。押された操作の外で入れるとき（右の欄で
+    /// 選んだ要素の引用が届いたときなど）に使う。プレビューを出していれば、そのまま（見た目に入る）。
+    pub fn insert_quietly(self, piece: &str, at: InsertAt, shape: InsertShape) -> bool {
+        self.put(piece, at, shape, false)
+    }
+
+    fn put(self, piece: &str, at: InsertAt, shape: InsertShape, focus: bool) -> bool {
+        let Some(current) = self.text.try_get_untracked() else {
+            return false;
+        };
+        let area = self.area();
+        // カーソルの位置は、欄の文が手元の文と同じときだけ使う（改行の書き方の違いなどで食い違って
+        // いたら、位置がずれるので末尾にする）。
+        let caret = area
+            .as_ref()
+            .filter(|_| at == InsertAt::Cursor)
+            .filter(|area| area.value() == current)
+            .and_then(|area| area.selection_start().ok().flatten())
+            .map(|caret| composer::byte_index(&current, caret));
+        let done = composer::insert(&current, caret, at, shape, piece);
+        let caret = composer::utf16_index(&done.text, done.caret);
+        if focus {
+            if let Some(preview) = self.preview.try_get_value().flatten() {
+                preview.try_set(false);
+            }
+            // 隠している欄（プレビューの間）は、焦点を移せるよう、ここで出しておく（描画を待つと、
+            // 押した操作の外になってスマホがキーボードを出さない）。
+            if let Some(area) = &area {
+                area.set_hidden(false);
+                let _ = area.focus();
+            }
+        }
+        self.text.try_set(done.text);
+        if focus {
+            // 文が欄に入ってから、カーソルを置く。
+            let input = self.input;
+            request_animation_frame(move || {
+                let Some(area) = input
+                    .try_get_untracked()
+                    .flatten()
+                    .filter(|area| area.is_connected())
+                else {
+                    return;
+                };
+                let _ = area.focus();
+                let _ = area.set_selection_range(caret, caret);
+            });
+        }
+        true
+    }
+
+    /// 書く欄。ページに無ければ（欄が片付いた）`None`。
+    fn area(self) -> Option<HtmlTextAreaElement> {
+        self.input
+            .try_get_untracked()
+            .flatten()
+            .filter(|area| area.is_connected())
+    }
+
+    /// 書く欄に焦点があるか。
+    pub fn focused(self) -> bool {
+        self.area().is_some_and(|area| {
+            let active = document().active_element();
+            area.is_same_node(active.as_ref().map(AsRef::as_ref))
+        })
     }
 
     /// 送る文を受け取った（順番待ちに入れた）ので、欄と残した下書きを空にする。
@@ -215,6 +305,90 @@ impl Sending {
     }
 }
 
+/// 会話の発言から、その会話の入力欄へ文を入れる口。
+///
+/// 会話の画面（発言の一覧と入力欄の両方を持つ所）が [`ComposerSlot::provide`] で渡し、中の入力欄
+/// （[`Composer`]）が開いている間だけ自分をつなぐ。発言の「引用して返す」などは、これで欄へ入れる。
+/// 入力欄の無い会話（観測しているだけのセッションなど）では、つながる欄が無いので何もしない。
+/// 1つの口に欄がいくつかつながったら（作り直す間に新旧が重なったときなど）、最後につないだ欄へ
+/// 入れ、欄が片付くときは自分だけを外す。
+#[derive(Clone, Copy)]
+pub struct ComposerSlot {
+    open: RwSignal<Vec<Attached>>,
+}
+
+/// 口につないだ欄。
+#[derive(Clone, Copy)]
+struct Attached {
+    draft: Draft,
+    /// 書くことも送ることもできない（[`Composer`] の `disabled`）。
+    disabled: Signal<bool>,
+    /// 書けるが、まだ送れない（送っている途中など。[`Composer`] の `blocked`）。
+    blocked: Signal<bool>,
+}
+
+impl ComposerSlot {
+    /// 口を作って、この部品の下へ渡す。
+    pub fn provide() -> Self {
+        let slot = Self {
+            open: RwSignal::new(Vec::new()),
+        };
+        provide_context(slot);
+        slot
+    }
+
+    /// いま入れる先の欄（最後につないだ欄。追う）。
+    fn top(self) -> Option<Attached> {
+        self.open.try_with(|open| open.last().copied()).flatten()
+    }
+
+    /// 書ける欄がつながっているか（追う）。送っている途中でも、書けるなら `true`。
+    pub fn attached(self) -> bool {
+        self.top()
+            .is_some_and(|top| top.disabled.try_get() == Some(false))
+    }
+
+    /// つながっている欄が、送っている途中などで、まだ送れないか（追う）。
+    pub fn blocked(self) -> bool {
+        self.top()
+            .is_some_and(|top| top.blocked.try_get() != Some(false))
+    }
+
+    /// つながっている欄に焦点があるか（追わない）。
+    pub fn focused(self) -> bool {
+        untrack(|| self.top()).is_some_and(|top| top.draft.focused())
+    }
+
+    /// つながっている欄へ文を入れる（[`Draft::insert`]）。書ける欄が無いか、送っている途中など
+    /// （`blocked`）なら入れずに `false`。
+    pub fn insert(self, piece: &str, at: InsertAt, shape: InsertShape) -> bool {
+        let Some(top) = untrack(|| self.top()) else {
+            return false;
+        };
+        if top.disabled.try_get_untracked() != Some(false)
+            || top.blocked.try_get_untracked() != Some(false)
+        {
+            return false;
+        }
+        top.draft.insert(piece, at, shape)
+    }
+
+    /// 欄をつなぐ。欄が片付くときに、自分だけを外す（ほかにつながっている欄は残す）。
+    fn attach(self, draft: Draft, disabled: Signal<bool>, blocked: Signal<bool>) {
+        self.open.try_update(|open| {
+            open.push(Attached {
+                draft,
+                disabled,
+                blocked,
+            });
+        });
+        on_cleanup(move || {
+            self.open
+                .try_update(|open| open.retain(|other| other.draft.text != draft.text));
+        });
+    }
+}
+
 /// 入力欄と丸い送るボタン、写真を添えるボタン。`children` は写真のボタンの横に並べる道具。
 #[component]
 pub fn Composer(
@@ -242,7 +416,12 @@ pub fn Composer(
     #[prop(optional)] children: Option<Children>,
 ) -> impl IntoView {
     let staged = draft.staged;
-    let input = NodeRef::<Textarea>::new();
+    let input = draft.input;
+    draft.preview.set_value(preview);
+    // 会話の画面が口を渡していれば、発言の側から（引用など）この欄へ入れられるようにする。
+    if let Some(slot) = use_context::<ComposerSlot>() {
+        slot.attach(draft, disabled, blocked);
+    }
     // 会話を欄の中でスクロールしているとき（dot の欄）の、その欄。
     let pane = use_context::<PaneScroll>();
 
@@ -259,16 +438,19 @@ pub fn Composer(
     // 片付いたあとでも読み書きで落ちないよう、信号はすべて try_ で触る。
     let measured = StoredValue::new(None::<Measured>);
     let fit = move || {
-        let Some(area) = input.try_get_untracked().flatten() else {
+        let Some(area) = draft.area() else {
             return;
         };
         fit_area(&area, pane, measured);
     };
+    let previewing = move || preview.is_some_and(|p| p.try_get() == Some(true));
     // 送って空にしたとき、引用や戻した文が入ったとき、プレビューから戻ったときにも測り直す。
     // 文が欄に入るのを待ってから測る（打ったときは入力の場で測ってあるので、ここでは測り直さない）。
+    // プレビューの間は欄を隠している（幅が無いので測らない）。
     Effect::new(move |_| {
         draft.text.track();
         input.track();
+        previewing();
         request_animation_frame(fit);
     });
 
@@ -276,7 +458,7 @@ pub fn Composer(
     // 開いた）に測り直し、欄が伸び縮みしたときは、会話の一番下を見ていればそのまま一番下に置く。
     let last_height = StoredValue::new(None::<i32>);
     let on_resize = Closure::<dyn FnMut()>::new(move || {
-        let Some(area) = input.try_get_untracked().flatten() else {
+        let Some(area) = draft.area() else {
             return;
         };
         let height = area.offset_height();
@@ -298,11 +480,12 @@ pub fn Composer(
         let Some(area) = input.get() else {
             return;
         };
-        // 作り直した欄はまだ伸ばしていないので、文と幅が前と同じでも測り直す。
+        // 作り直した欄はまだ伸ばしていないので、文と幅が前と同じでも測り直す（欄はプレビューの間も
+        // 隠して残すので、ふつうは最初の1度だけ）。
         measured.set_value(None);
         watch.with_value(|watch| {
             if let Some((observer, _)) = watch {
-                // プレビューから戻ると欄が作り直されるので、前の欄の見張りはやめる。
+                // 前の欄があれば、その見張りはやめる。
                 observer.disconnect();
                 observer.observe(&area);
             }
@@ -321,22 +504,17 @@ pub fn Composer(
     let refocus = StoredValue::new(false);
     let on_press = move |ev: leptos::ev::PointerEvent| {
         ev.prevent_default();
-        let focused = input.try_get_untracked().flatten().is_some_and(|area| {
-            let active = document().active_element();
-            area.is_same_node(active.as_ref().map(AsRef::as_ref))
-        });
-        refocus.try_set_value(focused);
+        refocus.try_set_value(draft.focused());
     };
     let on_click = move |_| {
         send();
         if refocus.try_update_value(std::mem::take) == Some(true)
-            && let Some(area) = input.try_get_untracked().flatten()
+            && let Some(area) = draft.area()
         {
             let _ = area.focus();
         }
     };
 
-    let previewing = move || preview.is_some_and(|p| p.get());
     let field = move || {
         view! {
             <textarea
@@ -347,6 +525,9 @@ pub fn Composer(
                 style=format!("--composer-rows: {rows}")
                 aria-label=label
                 placeholder=placeholder
+                // プレビューの間も欄は残し、隠すだけにする（引用を入れるとき、押した操作の中で
+                // 焦点を移せるように）。
+                hidden=previewing
                 // 書けないとき（終わったセッション）でも、戻した下書きは選んで写せるよう、文があれば
                 // 読むだけにする。
                 disabled=move || disabled.get() && draft.text.with(|t| t.is_empty())
@@ -396,14 +577,10 @@ pub fn Composer(
                 </p>
             </Show>
             <div class="composer-row">
-                <Show
-                    when=move || !previewing()
-                    fallback=move || view! {
-                        <div class="card composer-preview">{markdown_view(&draft.text.get())}</div>
-                    }
-                >
-                    {field()}
-                </Show>
+                {field()}
+                {move || previewing().then(|| view! {
+                    <div class="card composer-preview">{markdown_view(&draft.text.get())}</div>
+                })}
                 <button
                     type="button"
                     class="send-button"

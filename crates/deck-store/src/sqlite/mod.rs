@@ -172,6 +172,43 @@ impl DeckStore for SqliteStore {
         Ok(())
     }
 
+    fn session_rev(&self, session: &SessionId) -> Result<Option<Rev>, StoreError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT rev FROM sessions WHERE id = ?1",
+                [&session.0],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .map(Rev))
+    }
+
+    fn session_moved_at(
+        &self,
+        session: &SessionId,
+        as_of: Rev,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        // session_versions には id の索引がない。SQLite は rev（主キー）を `as_of` から古い方へたどり、
+        // このセッションの版を MOVE_LOOKBACK 個見つけるまで、ほかのセッションの版も読み飛ばす。版の
+        // 少ないセッションでは表の先頭まで読むので、サービスはセッションと版の組で結果を覚え、版が
+        // 変わったときだけ呼ぶ。速くするなら、あとの移行で
+        // `CREATE INDEX IF NOT EXISTS session_versions_by_id ON session_versions(id, rev)` を足す。
+        let versions = read::many(
+            &tx,
+            "SELECT v.rev, e.at FROM session_versions v JOIN events e ON e.rev = v.rev
+             WHERE v.id = ?1 AND v.rev <= ?2 ORDER BY v.rev DESC LIMIT ?3",
+            params![session.0, as_of.0, crate::MOVE_LOOKBACK as i64],
+            |row| Ok((Rev(row.get(0)?), value::time(row.get(1)?)?)),
+        )?;
+        crate::base::moved_at(
+            versions
+                .into_iter()
+                .map(|(rev, at)| Ok((read::session(&tx, rev)?, at))),
+        )
+    }
+
     fn state(&self) -> Result<StoredState, StoreError> {
         // 途中でほかの接続が書いても、同じ時点の内容を読むようにまとめる。
         let tx = self.connection.unchecked_transaction()?;

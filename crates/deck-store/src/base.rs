@@ -12,6 +12,54 @@ use deck_api::{
     Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
+/// [`DeckStore::session_moved_at`] がさかのぼる版の数。動きに数えない版（観測の時刻と新しさだけ、
+/// 名前などの設定だけが変わった版、再起動で状態を `unknown` にした版）がこれより続けば、調べたうち
+/// いちばん古い版の時刻にする。そのとき実際に動いた時刻はそれより前かもしれない（動きがない時間は
+/// 短めに出る）。
+pub const MOVE_LOOKBACK: usize = 64;
+
+/// セッションの版を新しい順に受け、最後に動いた時刻を返す。
+///
+/// 動いたとは、bot が変える値（状態、最後の発言、使用量、文脈の大きさ）が1つ前の版から変わったこと。
+/// 観測の時刻（`observed`）と新しさ（`freshness`）、名前・モデル・推論の強さ・権限のモードなど人が
+/// 変える設定、プロセスの持ち方は比べない。状態が `unknown` の版（サービスの再起動で観測を消した版など）
+/// は観測が途切れただけなので、比べずに飛ばす。
+///
+/// 動いた版の観測の時刻を返し、観測の時刻がない版は記録した時刻（出来事の `at`）にする。変わった版が
+/// なければ、受けたうちいちばん古い版（`unknown` でない版があればそのうちいちばん古い版）の時刻に
+/// する。版を1つも受けなければ `None`。
+pub(crate) fn moved_at(
+    versions: impl IntoIterator<Item = Result<(AgentSession, Timestamp), StoreError>>,
+) -> Result<Option<Timestamp>, StoreError> {
+    // 今に続く、動きのない版の並びのうち、いちばん古い版。
+    let mut run: Option<(AgentSession, Timestamp)> = None;
+    // `unknown` の版しかないときに使う、いちばん古い版の時刻。
+    let mut oldest: Option<Timestamp> = None;
+    for version in versions.into_iter().take(MOVE_LOOKBACK) {
+        let (session, at) = version?;
+        let time = session.observed.as_ref().map_or(at, |o| o.at);
+        oldest = Some(time);
+        if session.state == deck_api::SessionState::Unknown {
+            continue;
+        }
+        if let Some((newer, newer_time)) = &run
+            && !same_movement(&session, newer)
+        {
+            return Ok(Some(*newer_time));
+        }
+        run = Some((session, time));
+    }
+    Ok(run.map(|(_, time)| time).or(oldest))
+}
+
+/// bot が変える値が同じか。
+fn same_movement(a: &AgentSession, b: &AgentSession) -> bool {
+    a.state == b.state
+        && a.last_message_preview == b.last_message_preview
+        && a.usage == b.usage
+        && a.context_tokens == b.context_tokens
+}
+
 /// 流れ（timeline）を企画で絞るときの範囲。
 ///
 /// 出来事の作業が `project` のものか、出来事のセッションが `sessions` のどれかなら、範囲に入る。
@@ -394,6 +442,17 @@ pub trait DeckStore:
         session: &SessionId,
         observation: SessionObservation,
     ) -> Result<(), StoreError>;
+    /// セッションの今の版（最後の `SessionUpdated` の `rev`）。知らないセッションなら `None`。
+    /// 観測だけの更新（[`DeckStore::observe`]）では変わらない。
+    fn session_rev(&self, session: &SessionId) -> Result<Option<Rev>, StoreError>;
+    /// `as_of` の版の時点で、セッションが最後に動いた時刻（[`moved_at`] の決まり）。`as_of` 以前の版が
+    /// なければ `None`。`as_of` 以前の版は書き換わらないので、同じ引数には同じ値を返す（呼び出し側が
+    /// セッションと版の組で覚えてよい）。新しい版から [`MOVE_LOOKBACK`] 個までをさかのぼって調べる。
+    fn session_moved_at(
+        &self,
+        session: &SessionId,
+        as_of: Rev,
+    ) -> Result<Option<Timestamp>, StoreError>;
     fn state(&self) -> Result<StoredState, StoreError>;
     fn events_since(&self, since: Rev, limit: u32) -> Result<EventsSince, StoreError>;
     fn messages(

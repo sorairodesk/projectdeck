@@ -12,6 +12,9 @@ use leptos::ev;
 use leptos::html::Iframe;
 use leptos::prelude::*;
 
+use crate::composer::{InsertAt, InsertShape};
+use crate::view::composer::Draft;
+
 thread_local! {
     /// 次に開く bot の画面で、欄を最初から開くか。[`OpenPaneButton`] が立て、画面が取り出して下ろす。
     static OPEN_REQUESTED: Cell<bool> = const { Cell::new(false) };
@@ -70,18 +73,20 @@ impl Quotes {
         self.count.update(|n| *n += 1);
     }
 
-    /// 入力欄の今の中身に、届いている引用を足す。入力欄が、届いたときに呼ぶ。
-    pub fn drain_into(self, text: RwSignal<String>) {
-        if self.inbox.with(Vec::is_empty) {
+    /// 届いている引用を、入力欄の末尾へ段落として足す（[`Draft::insert_quietly`]。発言の「引用して
+    /// 返す」と同じ入れ方）。入力欄が、届いたときに呼ぶ。焦点は移さない（選んでいる途中の欄から
+    /// 焦点を奪わないように）。
+    pub fn drain_into(self, draft: Draft) {
+        let Some(quotes) = self.inbox.try_get_untracked() else {
+            return;
+        };
+        if quotes.is_empty() {
             return;
         }
-        let quotes = self.inbox.get_untracked();
-        self.inbox.set(Vec::new());
-        text.update(|current| {
-            for quote in &quotes {
-                *current = quote::append_quote(current, quote);
-            }
-        });
+        self.inbox.try_set(Vec::new());
+        for quote in &quotes {
+            draft.insert_quietly(quote, InsertAt::End, InsertShape::Block);
+        }
     }
 
     /// 引用が届いたときに変わる値。入力欄の Effect が読む。

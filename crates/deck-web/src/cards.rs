@@ -13,6 +13,7 @@ use deck_api::{
 };
 
 use crate::kind::{KindMark, kind_marks, tone_style};
+use crate::pulse::Pulse;
 use crate::route;
 
 /// 企画1つ分のプレート（Deck の上の層）。
@@ -120,6 +121,8 @@ pub struct BoardCard {
     pub tone: &'static str,
     /// エージェントの状態の元にした観測の時刻。セッションか観測がなければ `None`。
     pub observed_at: Option<Timestamp>,
+    /// bot の動きの様子（最後の動きからの経過、観測できているか）。セッションがなければ `None`。
+    pub pulse: Option<Pulse>,
     /// Track に開いている判断待ちがあるか。
     pub waiting: bool,
     /// 紐づいたセッション。
@@ -272,7 +275,10 @@ fn open_attention<'a>(
         .filter(move |a| a.work.as_ref().is_some_and(&matches))
 }
 
-fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
+/// 判断待ちの数から除くもの（この端末でスヌーズ中のもの、[`crate::snooze`]）を選ぶ関数。
+pub type Hidden<'a> = &'a dyn Fn(&AttentionItem) -> bool;
+
+fn card(snapshot: &StateSnapshot, project: &ProjectSummary, hidden: Hidden) -> ProjectCard {
     let (works, prs) = snapshot
         .works
         .iter()
@@ -280,7 +286,9 @@ fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
         .fold((0, 0), |(count, prs), w| {
             (count + 1, prs + u32::from(w.pr.is_some()))
         });
-    let attention = open_attention(snapshot, |w| w.project == project.id).count();
+    let attention = open_attention(snapshot, |w| w.project == project.id)
+        .filter(|a| !hidden(a))
+        .count();
     ProjectCard {
         id: project.id.0.clone(),
         name: project.name.clone(),
@@ -299,18 +307,32 @@ fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
 
 /// 企画1つのプレートの値。看板の見出しと左の欄に使う。企画がなければ `None`。
 pub fn project_card(snapshot: &StateSnapshot, project: &ProjectId) -> Option<ProjectCard> {
+    project_card_except(snapshot, project, &|_| false)
+}
+
+/// [`project_card`] の、判断待ちの数から `hidden` を除くもの。
+pub fn project_card_except(
+    snapshot: &StateSnapshot,
+    project: &ProjectId,
+    hidden: Hidden,
+) -> Option<ProjectCard> {
     snapshot
         .projects
         .iter()
         .find(|p| p.id == *project)
-        .map(|p| card(snapshot, p))
+        .map(|p| card(snapshot, p, hidden))
 }
 
 /// スナップショットから企画の一覧を作る。並びはスナップショットのまま変えない。
 pub fn board(snapshot: &StateSnapshot) -> Board {
+    board_except(snapshot, &|_| false)
+}
+
+/// [`board`] の、判断待ちの数から `hidden` を除くもの。
+pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden) -> Board {
     let mut board = Board::default();
     for project in &snapshot.projects {
-        let card = card(snapshot, project);
+        let card = card(snapshot, project, hidden);
         if project.active {
             board.active.push(card);
         } else {
@@ -321,13 +343,16 @@ pub fn board(snapshot: &StateSnapshot) -> Board {
 }
 
 /// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
+/// `hidden`（この端末でスヌーズ中のもの）は除く。
 pub fn project_attention(
     snapshot: &StateSnapshot,
     project: &ProjectId,
     limit: usize,
+    hidden: Hidden,
 ) -> Vec<String> {
-    let mut items: Vec<&AttentionItem> =
-        open_attention(snapshot, |w| &w.project == project).collect();
+    let mut items: Vec<&AttentionItem> = open_attention(snapshot, |w| &w.project == project)
+        .filter(|a| !hidden(a))
+        .collect();
     items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
     items
         .into_iter()
@@ -452,9 +477,16 @@ fn card_tone_class(tone: CardTone) -> &'static str {
     }
 }
 
-/// サービスが計算した [`deck_api::CardDisplay`] を、画面の値にする。
-fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> BoardCard {
-    let agent = card.agent_badge(snapshot.generated_at, now);
+/// サービスが計算した [`deck_api::CardDisplay`] を、画面の値にする。`live` は出来事のストリームが
+/// つながっているか（[`board_cards`]）。
+fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: bool) -> BoardCard {
+    // 観測の新しさを、いつの時点の値として見るか。ストリームがつながっていれば、サービスが記録した
+    // 値をそのまま使う：観測が古くなるとサービスが `SessionUpdated` を記録し、それを受けて全体を
+    // 取り直すので、出来事が来ない間も手元の値は今のもの。応答の時刻（`generated_at`）は出来事が来た
+    // ときしか進まないので、それで下げると、静かに観測できている bot まで5分で「未確認」になる。
+    // 切れていれば手元の値が古いかもしれないので、応答の時刻から下げる。
+    let as_of = if live { now } else { snapshot.generated_at };
+    let agent = card.agent_badge(as_of, now);
     BoardCard {
         id: card.track.id.0.clone(),
         title: card.track.title.clone(),
@@ -480,6 +512,12 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> Boa
         agent: agent.label.clone(),
         tone: card_tone_class(agent.tone),
         observed_at: card.activity.and(card.observed_at),
+        pulse: card.activity.map(|activity| Pulse {
+            activity,
+            observing: card.freshness.for_display(as_of, now).is_fresh(),
+            observed_at: card.observed_at,
+            moved_at: card.moved_at,
+        }),
         waiting: card.open_attention > 0,
         sessions: card_sessions(snapshot, card),
         queue: card.display.queue.as_ref().map(|q| q.label.clone()),
@@ -532,11 +570,14 @@ pub fn order_choices(snapshot: &StateSnapshot, project: &str, track: &str) -> Ve
 }
 
 /// 企画の、ある列のカード。サービスが返す `sort_key` の昇順に並べる。
+/// `live` は出来事のストリームがつながっているか。つながっていれば観測の新しさはサービスの値を信じ、
+/// 切れていれば応答の時刻から [`deck_api::Freshness::for_display`] で下げる。
 pub fn board_cards(
     snapshot: &StateSnapshot,
     project: &str,
     column: Column,
     now: Timestamp,
+    live: bool,
 ) -> Vec<BoardCard> {
     let mut cards: Vec<&TrackCard> = snapshot
         .tracks
@@ -546,7 +587,7 @@ pub fn board_cards(
     cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
     cards
         .into_iter()
-        .map(|c| board_card(snapshot, c, now))
+        .map(|c| board_card(snapshot, c, now, live))
         .collect()
 }
 
@@ -1063,6 +1104,14 @@ mod tests {
         let board = board(&state);
         assert_eq!(board.active[0].attention, 2);
         assert_eq!(board.active[1].attention, 1);
+        // スヌーズ中のものは数えない。
+        let hidden = |a: &AttentionItem| a.id.0 == "a1";
+        let shown = board_except(&state, &hidden);
+        assert_eq!(shown.active[0].attention, 1);
+        assert_eq!(
+            project_card_except(&state, &ProjectId("p".into()), &hidden).map(|c| c.attention),
+            Some(1)
+        );
         assert_eq!(attention_origin(&state, &state.attention[0]), "・企画 #1");
     }
 
@@ -1079,7 +1128,7 @@ mod tests {
             keyed("c", "p", Column::Done, "0"),
             keyed("d", "other", Column::Todo, "0"),
         ];
-        let ids: Vec<String> = board_cards(&state, "p", Column::Todo, at())
+        let ids: Vec<String> = board_cards(&state, "p", Column::Todo, at(), true)
             .into_iter()
             .map(|c| c.id)
             .collect();
@@ -1108,7 +1157,7 @@ mod tests {
             }),
         });
         state.tracks = vec![waiting, track("a", "p", Column::InProgress, vec![])];
-        let cards = board_cards(&state, "p", Column::Todo, at());
+        let cards = board_cards(&state, "p", Column::Todo, at(), true);
         let card = &cards[0];
         let order = card.order.as_ref().unwrap();
         assert_eq!(order.badge, Some(("待ち：「Track a」".into(), "ses-idle")));
@@ -1127,7 +1176,7 @@ mod tests {
                 prompt: "続きを実装する".into(),
             }
         );
-        let plain = &board_cards(&state, "p", Column::InProgress, at())[0];
+        let plain = &board_cards(&state, "p", Column::InProgress, at(), true)[0];
         assert_eq!(plain.order, None);
         assert_eq!(plain.order_setting, OrderSetting::default());
     }
@@ -1185,7 +1234,7 @@ mod tests {
             },
             ..track("t", "p", Column::Todo, vec![])
         }];
-        let card = &board_cards(&state, "p", Column::Todo, at())[0];
+        let card = &board_cards(&state, "p", Column::Todo, at(), true)[0];
         assert_eq!(card.tags, ["ui"]);
         assert_eq!(
             card.issue,
@@ -1203,14 +1252,42 @@ mod tests {
         assert_eq!(card.agent, "Agent・回答待ち");
         assert_eq!(card.tone, "ses-waiting");
         assert_eq!(card.observed_at, Some(at()));
+        assert_eq!(
+            card.pulse,
+            Some(Pulse {
+                activity: SessionState::WaitingInput,
+                observing: true,
+                observed_at: Some(at()),
+                moved_at: None,
+            })
+        );
         assert!(card.waiting);
-        // 応答から5分たつと、古いときのバッジにする。
+        // ストリームがつながっていれば、出来事が来ないまま5分たっても、サービスの新しさを信じる
+        // （観測が古くなれば、サービスが出来事を記録して取り直しになる）。
         let later = Timestamp::from_unix_secs(1_300).unwrap();
-        let card = &board_cards(&state, "p", Column::Todo, later)[0];
+        let card = &board_cards(&state, "p", Column::Todo, later, true)[0];
+        assert_eq!(card.agent, "Agent・回答待ち");
+        assert!(card.pulse.unwrap().observing);
+        // 切れていれば、応答から5分たつと古いときのバッジにし、観測できていないとして出す。
+        let card = &board_cards(&state, "p", Column::Todo, later, false)[0];
         assert_eq!(card.agent, "Agent・未確認");
+        assert!(!card.pulse.unwrap().observing);
+        // サービスが古いと記録した観測は、つながっていても観測できていないとして出す。
+        state.tracks[0].freshness = Freshness::Stale;
+        let card = &board_cards(&state, "p", Column::Todo, at(), true)[0];
+        assert_eq!(card.agent, "Agent・未確認");
+        assert!(!card.pulse.unwrap().observing);
+        state.tracks[0].freshness = Freshness::Fresh;
+        // セッションのないカードは動きの様子を出さない。
+        state.tracks[0].activity = None;
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].pulse,
+            None
+        );
+        state.tracks[0].activity = Some(SessionState::WaitingInput);
         // 取得した作業にない Issue は GitHub を開く。
         state.tracks[0].display.issue = Some(issue(None));
-        let card = &board_cards(&state, "p", Column::Todo, at())[0];
+        let card = &board_cards(&state, "p", Column::Todo, at(), true)[0];
         let entry = card.issue.as_ref().unwrap();
         assert_eq!(entry.href, "https://github.com/o/r/issues/1");
         assert!(entry.external);
@@ -1240,7 +1317,7 @@ mod tests {
             vec![TrackItem::Issue(item(1))],
         )];
         let sessions = |state: &StateSnapshot| {
-            board_cards(state, "p", Column::Todo, at())[0]
+            board_cards(state, "p", Column::Todo, at(), true)[0]
                 .sessions
                 .clone()
         };
@@ -1474,9 +1551,15 @@ mod tests {
         let other = attention("p2", "a3");
         let snap = snapshot(vec![], vec![], vec![old, new, other]);
         let p1 = ProjectId("p1".into());
-        assert_eq!(project_attention(&snap, &p1, 3), vec!["新しい", "古い"]);
-        assert_eq!(project_attention(&snap, &p1, 1), vec!["新しい"]);
-        assert!(project_attention(&snap, &ProjectId("p9".into()), 3).is_empty());
+        assert_eq!(
+            project_attention(&snap, &p1, 3, &|_| false),
+            vec!["新しい", "古い"]
+        );
+        assert_eq!(project_attention(&snap, &p1, 1, &|_| false), vec!["新しい"]);
+        // スヌーズ中のものは除く。
+        let hidden = |a: &AttentionItem| a.id.0 == "a2";
+        assert_eq!(project_attention(&snap, &p1, 3, &hidden), vec!["古い"]);
+        assert!(project_attention(&snap, &ProjectId("p9".into()), 3, &|_| false).is_empty());
     }
 
     #[test]

@@ -509,6 +509,30 @@ impl DeckStore for MemoryStore {
         Ok(())
     }
 
+    fn session_rev(&self, session: &SessionId) -> Result<Option<Rev>, StoreError> {
+        Ok(self.events.iter().rev().find_map(|e| match &e.event {
+            DeckEvent::SessionUpdated(s) if &s.id == session => Some(e.rev),
+            _ => None,
+        }))
+    }
+
+    fn session_moved_at(
+        &self,
+        session: &SessionId,
+        as_of: Rev,
+    ) -> Result<Option<Timestamp>, StoreError> {
+        crate::base::moved_at(
+            self.events
+                .iter()
+                .rev()
+                .filter(|e| e.rev <= as_of)
+                .filter_map(|e| match &e.event {
+                    DeckEvent::SessionUpdated(s) if &s.id == session => Some(Ok((s.clone(), e.at))),
+                    _ => None,
+                }),
+        )
+    }
+
     fn state(&self) -> Result<StoredState, StoreError> {
         let mut state = self.state.clone();
         state.tracks.retain(|t| t.archived_at.is_none());

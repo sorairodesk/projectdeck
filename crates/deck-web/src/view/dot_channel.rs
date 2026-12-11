@@ -34,6 +34,8 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
         provide_context(scroll);
     }
     let pane = Some(scroll);
+    // 発言の「引用して返す」が、この会話の入力欄へ入れる口（ほかの会話の欄とは分ける）。
+    crate::view::composer::ComposerSlot::provide();
     // 書きかけの文は企画の dot ごとに分ける。
     let draft_key = crate::composer::DraftKey::Dot(&project).key();
     // 企画に紐づくセッションの状態。dot の起動や交代で変わるので、dot を取り直すきっかけにする。
@@ -523,7 +525,7 @@ fn DotComposer(
     if let Some(quotes) = use_context::<crate::view::ui_pick::Quotes>() {
         Effect::new(move |_| {
             if quotes.arrived() {
-                quotes.drain_into(draft.signal());
+                quotes.drain_into(draft);
             }
         });
     }

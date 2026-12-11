@@ -828,6 +828,221 @@ fn observe_changes_only_the_current_observation() {
     assert_eq!(store.state().unwrap().sessions[0].observed, None);
 }
 
+/// 今の版の時点で、セッションが最後に動いた時刻。
+fn moved(store: &dyn DeckStore, id: &SessionId) -> Option<Timestamp> {
+    let rev = store.session_rev(id).unwrap()?;
+    store.session_moved_at(id, rev).unwrap()
+}
+
+#[test]
+fn session_moved_at_skips_versions_that_only_change_the_observation() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<Timestamp>> {
+        let id = SessionId("s".into());
+        let owned = Ownership::Owned(OwnedProcess { pid: 1 });
+        let observed = |state: SessionState, offset: i64, freshness: Freshness| {
+            let mut s = session("s", owned.clone());
+            s.state = state;
+            s.freshness = freshness;
+            s.observed = Some(SessionObservation {
+                at: at(offset),
+                source: ObservationSource::StreamJson,
+            });
+            DeckEvent::SessionUpdated(s)
+        };
+        let mut log = vec![moved(store, &id)];
+        // 始めた版。観測の時刻がない版は、記録した時刻にする。
+        store
+            .commit(
+                at(5),
+                vec![DeckEvent::SessionUpdated(session("s", owned.clone()))],
+            )
+            .unwrap();
+        log.push(moved(store, &id));
+        // 状態が変わった。観測の時刻を使う。
+        store
+            .commit(
+                at(20),
+                vec![observed(SessionState::Working, 10, Freshness::Fresh)],
+            )
+            .unwrap();
+        log.push(moved(store, &id));
+        // 観測だけの更新（rev を進めない）は動きではない。
+        store
+            .observe(
+                &id,
+                SessionObservation {
+                    at: at(500),
+                    source: ObservationSource::StreamJson,
+                },
+            )
+            .unwrap();
+        log.push(moved(store, &id));
+        // 新しさだけが変わった版（観測が途切れた、戻った）も動きではない。
+        store
+            .commit(
+                at(600),
+                vec![observed(SessionState::Working, 500, Freshness::Stale)],
+            )
+            .unwrap();
+        store
+            .commit(
+                at(700),
+                vec![observed(SessionState::Working, 700, Freshness::Fresh)],
+            )
+            .unwrap();
+        log.push(moved(store, &id));
+        // ほかのセッションの版は混ぜない。
+        store
+            .commit(
+                at(800),
+                vec![DeckEvent::SessionUpdated(session("t", owned.clone()))],
+            )
+            .unwrap();
+        log.push(moved(store, &id));
+        // 観測だけの版がさかのぼる数より続けば、調べたうちいちばん古い版の時刻にする。
+        for i in 0..deck_store::MOVE_LOOKBACK as i64 {
+            let freshness = if i % 2 == 0 {
+                Freshness::Stale
+            } else {
+                Freshness::Fresh
+            };
+            store
+                .commit(
+                    at(900 + i),
+                    vec![observed(SessionState::Working, 900 + i, freshness)],
+                )
+                .unwrap();
+        }
+        log.push(moved(store, &id));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!(
+        log,
+        vec![
+            None,
+            Some(at(5)),
+            Some(at(10)),
+            Some(at(10)),
+            Some(at(10)),
+            Some(at(10)),
+            Some(at(900)),
+        ]
+    );
+}
+
+#[test]
+fn session_moved_at_ignores_restarts_and_settings() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<Timestamp>> {
+        let id = SessionId("s".into());
+        let owned = Ownership::Owned(OwnedProcess { pid: 1 });
+        let version = |state: SessionState, preview: &str, observed: Option<i64>| {
+            let mut s = session("s", owned.clone());
+            s.state = state;
+            s.last_message_preview = Some(preview.into());
+            s.observed = observed.map(|offset| SessionObservation {
+                at: at(offset),
+                source: ObservationSource::StreamJson,
+            });
+            s.freshness = if observed.is_some() {
+                Freshness::Fresh
+            } else {
+                Freshness::Unobserved
+            };
+            s
+        };
+        let mut log = Vec::new();
+        let commit = |store: &mut dyn DeckStore, offset: i64, session: AgentSession| {
+            store
+                .commit(at(offset), vec![DeckEvent::SessionUpdated(session)])
+                .unwrap();
+            moved(store, &id)
+        };
+        log.push(commit(
+            store,
+            10,
+            version(SessionState::Working, "a", Some(10)),
+        ));
+        // サービスの再起動：状態を unknown にし、観測を消す。そのあと同じ様子を観測し直す。
+        log.push(commit(
+            store,
+            100,
+            version(SessionState::Unknown, "a", None),
+        ));
+        log.push(commit(
+            store,
+            200,
+            version(SessionState::Working, "a", Some(200)),
+        ));
+        // 名前・モデル・推論の強さ・権限のモードは人が変える設定なので、動きに数えない。
+        let mut renamed = version(SessionState::Working, "a", Some(300));
+        renamed.name = Some("新しい名前".into());
+        renamed.model = Some("opus".into());
+        renamed.effort = Some(deck_api::Effort::High);
+        renamed.permission_mode = Some("plan".into());
+        log.push(commit(store, 300, renamed.clone()));
+        // 発言が変われば動き。
+        renamed.last_message_preview = Some("b".into());
+        renamed.observed = Some(SessionObservation {
+            at: at(400),
+            source: ObservationSource::StreamJson,
+        });
+        log.push(commit(store, 400, renamed));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!(
+        log,
+        vec![
+            Some(at(10)),
+            Some(at(10)),
+            Some(at(10)),
+            Some(at(10)),
+            Some(at(400)),
+        ]
+    );
+}
+
+#[test]
+fn session_moved_at_answers_as_of_a_version() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<Timestamp>> {
+        let id = SessionId("s".into());
+        let owned = Ownership::Owned(OwnedProcess { pid: 1 });
+        let mut first = session("s", owned.clone());
+        first.state = SessionState::Working;
+        let mut second = first.clone();
+        second.state = SessionState::Idle;
+        let before = store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(first)])
+            .unwrap();
+        store
+            .commit(at(20), vec![DeckEvent::SessionUpdated(second)])
+            .unwrap();
+        let now = store.session_rev(&id).unwrap().unwrap();
+        vec![
+            store.session_moved_at(&id, Rev(0)).unwrap(),
+            store.session_moved_at(&id, before).unwrap(),
+            store.session_moved_at(&id, now).unwrap(),
+            store.session_moved_at(&SessionId("x".into()), now).unwrap(),
+        ]
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!(log, vec![None, Some(at(10)), Some(at(20)), None]);
+    assert_eq!(sqlite.session_rev(&SessionId("x".into())).unwrap(), None);
+}
+
 #[test]
 fn timeline_rev_and_time_come_from_the_store() {
     let dir = tempfile::tempdir().unwrap();
