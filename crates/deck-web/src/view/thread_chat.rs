@@ -17,6 +17,7 @@ use crate::view::day_break::DayBreak;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
+use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_date, local_time};
 use crate::view::unread::{break_before, earlier_if};
@@ -44,6 +45,8 @@ pub fn ThreadChat(
     // 発言の「引用して返す」が、下の入力欄へ入れる口。
     ComposerSlot::provide();
     let level = Memo::new(move |_| shared.mode.get().mode.detail());
+    // 省データの間は、添えた写真を押すまで取らない（作業セッションの会話と同じ）。
+    let saver = saver_signal(shared);
     let loaded = load(move || {
         observed.track();
         sent.track();
@@ -114,7 +117,7 @@ pub fn ThreadChat(
                             let seq = line.seq;
                             view! {
                                 {break_before(move || new_at.get(), seq)}
-                                <LineView line=line start=start />
+                                <LineView line=line start=start saver=saver />
                             }
                             .into_any()
                         }
@@ -128,7 +131,11 @@ pub fn ThreadChat(
 }
 
 #[component]
-fn LineView(line: ChatLine, start: Option<(ProjectId, ThreadAnchor)>) -> impl IntoView {
+fn LineView(
+    line: ChatLine,
+    start: Option<(ProjectId, ThreadAnchor)>,
+    saver: Signal<bool>,
+) -> impl IntoView {
     let who = if line.from_user {
         "あなた"
     } else {
@@ -162,7 +169,7 @@ fn LineView(line: ChatLine, start: Option<(ProjectId, ThreadAnchor)>) -> impl In
         <li class="card post">
             <p class="meta">{meta}</p>
             {body}
-            <crate::view::attach::AttachmentThumbs attachments=line.attachments.clone() />
+            <crate::view::attach::AttachmentThumbs attachments=line.attachments.clone() saver=saver />
             {tools}
             {actions}
         </li>

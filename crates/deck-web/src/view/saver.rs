@@ -13,6 +13,16 @@ fn reason_text(reason: Option<SaverReason>) -> &'static str {
     }
 }
 
+/// 省データか（画像を押すまで取らない）。読めなくなったら省データとみなす。
+pub fn saver_signal(shared: Shared) -> Signal<bool> {
+    Signal::derive(move || {
+        shared
+            .mode
+            .try_with(|mode| mode.mode == DataMode::Saver)
+            .unwrap_or(true)
+    })
+}
+
 /// 画面の最上部の帯。通常のときは何も出さない。
 #[component]
 pub fn SaverBand(shared: Shared) -> impl IntoView {
