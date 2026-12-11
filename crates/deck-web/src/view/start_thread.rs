@@ -1,4 +1,4 @@
-//! 発言からスレッドを始める操作。会話の発言に添えて置く。
+//! 発言からスレッドを始める操作。会話の発言の操作の列（`.post-actions`）に置く。
 
 use deck_api::{IdempotencyKey, ProjectId, ThreadAnchor};
 use leptos::prelude::*;
@@ -9,7 +9,13 @@ use crate::route;
 
 /// `anchor` の発言を起点にスレッドを作り、そのスレッドを開く。
 #[component]
-pub fn StartThreadButton(project: ProjectId, anchor: ThreadAnchor) -> impl IntoView {
+pub fn StartThreadButton(
+    project: ProjectId,
+    anchor: ThreadAnchor,
+    /// 読み上げ名（「Claude（12/11 10:32）の発言からスレッドを作る」）。発言ごとに並ぶボタンを
+    /// 読み上げで見分けられるように。
+    label: String,
+) -> impl IntoView {
     // 送り直しても二重に作らないように、鍵はこのボタンで1つ使う。
     let key = RwSignal::new(None::<IdempotencyKey>);
     let busy = RwSignal::new(false);
@@ -17,10 +23,13 @@ pub fn StartThreadButton(project: ProjectId, anchor: ThreadAnchor) -> impl IntoV
 
     let start = move |_| {
         let (project, anchor) = (project.clone(), anchor.clone());
-        let current = key.get_untracked().unwrap_or_else(client::new_key);
-        key.set(Some(current.clone()));
-        busy.set(true);
-        error.set(None);
+        let current = key
+            .try_get_untracked()
+            .flatten()
+            .unwrap_or_else(client::new_key);
+        key.try_set(Some(current.clone()));
+        busy.try_set(true);
+        error.try_set(None);
         spawn_local(async move {
             match client::create_thread(&project, anchor, current).await {
                 Ok(created) => {
@@ -40,18 +49,18 @@ pub fn StartThreadButton(project: ProjectId, anchor: ThreadAnchor) -> impl IntoV
         });
     };
 
+    // 発言の操作の列（`.post-actions`）に、引用して返すボタンと並べて置く。
     view! {
-        <div class="actions">
-            <button
-                type="button"
-                class="start-thread"
-                title="この発言を起点に新しいスレッドを作り、そこで相談を続ける"
-                disabled=move || busy.get()
-                on:click=start
-            >
-                "スレッドを作る"
-            </button>
-        </div>
+        <button
+            type="button"
+            class="post-action start-thread"
+            title="この発言を起点に新しいスレッドを作り、別の画面で腰を据えて相談を続ける"
+            aria-label=label
+            disabled=move || busy.get()
+            on:click=start
+        >
+            "スレッドを作る"
+        </button>
         {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
     }
 }

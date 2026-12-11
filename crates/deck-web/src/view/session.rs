@@ -25,6 +25,7 @@ use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
+use crate::view::quote_reply::quote_button;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_time, now};
 
@@ -201,6 +202,8 @@ impl Info {
 #[component]
 pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     shared.chat.update(|chat| chat.open(session.clone()));
+    // 発言の「引用して返す」が、下の入力欄へ入れる口。
+    crate::view::composer::ComposerSlot::provide();
     let id = StoredValue::new(session);
     let alive = Arc::new(AtomicBool::new(true));
     on_cleanup({
@@ -569,15 +572,14 @@ pub(super) fn Message(
     #[prop(default = "Claude")]
     assistant: &'static str,
 ) -> AnyView {
-    let meta = format!(
-        "{}・{}",
-        speaker(&message, assistant),
-        local_time(message.at)
-    );
-    // 起点にできるのは、本文のある自分と返答の発言。サブエージェントの中の発言は除く。
+    let who = speaker(&message, assistant);
+    let at = local_time(message.at);
+    let meta = format!("{who}・{at}");
+    // 引用やスレッドの起点にできるのは、本文のある自分と返答の発言。サブエージェントの中の発言は除く。
+    let text = message.text();
     let origin = (message.role != MessageRole::System
         && message.parent_tool_use_id.is_none()
-        && !message.text().is_empty())
+        && !text.is_empty())
     .then_some(message.seq);
     let blocks = message
         .blocks
@@ -586,7 +588,7 @@ pub(super) fn Message(
         .collect_view();
     // dot へ届いた Deck やほかのエージェントの知らせは、普通の発言と見分けがつくカードにする。
     if message.role == MessageRole::User
-        && let Some(notice) = crate::notice::parse(&message.text())
+        && let Some(notice) = crate::notice::parse(&text)
     {
         return view! {
             <li class="post-notice-row">
@@ -605,7 +607,20 @@ pub(super) fn Message(
             <p class="meta">{meta}</p>
             {blocks}
             <crate::view::attach::AttachmentThumbs attachments=message.attachments.clone() />
-            {origin.map(|seq| view! { <StartFrom session=session channel=channel seq=seq /> })}
+            {origin.map(|seq| {
+                let mine = message.role == MessageRole::User;
+                view! {
+                    <div class="actions post-actions">
+                        {quote_button(&text, who, mine, &at)}
+                        <StartFrom
+                            session=session
+                            channel=channel
+                            seq=seq
+                            label=format!("{who}（{at}）の発言からスレッドを作る")
+                        />
+                    </div>
+                }
+            })}
         </li>
     }
     .into_any()
@@ -617,9 +632,12 @@ fn StartFrom(
     session: StoredValue<SessionId>,
     channel: Memo<Option<(ProjectId, ChannelRef)>>,
     seq: u32,
+    /// 読み上げ名（[`StartThreadButton`] の `label`）。
+    label: String,
 ) -> impl IntoView {
     move || {
         channel.get().map(|(project, channel)| {
+            let label = label.clone();
             let anchor = ThreadAnchor {
                 channel,
                 message: Some(MessageRef {
@@ -627,7 +645,7 @@ fn StartFrom(
                     seq,
                 }),
             };
-            view! { <StartThreadButton project=project anchor=anchor /> }
+            view! { <StartThreadButton project=project anchor=anchor label=label /> }
         })
     }
 }

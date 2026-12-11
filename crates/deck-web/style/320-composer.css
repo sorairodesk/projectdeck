@@ -25,6 +25,8 @@
     overflow-y: auto;
   }
 }
+/* プレビューの間は、欄を消さずに隠す（引用を入れるとき、押した操作の中で欄へ焦点を移せるように） */
+.composer-input[hidden] { display: none; }
 .composer-row > .composer-preview { min-width: 0; max-height: var(--size-composer-max); }
 /* 送るボタンは丸い記号。指で押しやすい大きさ（--size-icon-lg）にする */
 .send-button { flex: none; width: var(--size-icon-lg); height: var(--size-icon-lg); min-height: var(--size-icon-lg); padding: 0; color: var(--on-accent); background: var(--accent); border-radius: var(--radius-round); }

@@ -30,7 +30,7 @@
 .bot-body .post-user .meta { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
 .bot-body .post-assistant { align-self: flex-start; }
 .bot-body .post-system { align-self: stretch; max-width: none; background: transparent; padding: 0; }
-@media (hover: hover) { .bot-body .post:not(:hover):not(:focus-within) > .actions { display: none; } }
+@media (hover: hover) { .bot-body .post:not(:hover):not(:focus-within) > .actions:not(.post-actions) { display: none; } }
 .bot-body .attention-card { background: var(--surface-panel); border-color: var(--warn-line); }
 .attention-permission { border-color: color-mix(in srgb, var(--danger) var(--mix-border), transparent); }
 .attention-permission .kind-name { color: var(--danger); }

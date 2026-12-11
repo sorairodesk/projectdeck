@@ -5,6 +5,7 @@
 .posts > .post-user { align-self: flex-end; color: var(--on-accent); background: var(--accent); }
 .posts > .post-user .meta { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
 .posts > .post-user a { color: inherit; text-decoration: underline; }
+.posts > .post-user .post-action { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
 .posts > .post-assistant { align-self: flex-start; }
 .posts > .post-system, .posts > .post-notice-row, .posts > .quiet { align-self: stretch; max-width: none; }
 /* 畳んだ行の中のツールの結果は利用者の発言ではないので、吹き出しにしない */
@@ -12,6 +13,7 @@
 .quiet .posts > .post-user { color: var(--ink); background: var(--surface-control); }
 .quiet .posts > .post-user .meta { color: var(--ink-muted); }
 .quiet .posts > .post-user a { color: var(--link); text-decoration: none; }
+.quiet .posts > .post-user .post-action { color: var(--ink-muted); }
 
 /* 会話の日付の区切り：日付が変わる所に、両側に線を引いた日付の見出しを全幅で出す（セッション・bot・スレッドの会話） */
 .posts > .day-break { list-style: none; align-self: stretch; max-width: none; display: flex; align-items: center; gap: var(--space-4); }
