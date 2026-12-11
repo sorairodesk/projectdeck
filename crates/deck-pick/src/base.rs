@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(owner_note(None, "Deck"), None);
         assert_eq!(owner_note(Some("Deck"), "Deck"), None);
         assert!(
-            owner_note(Some("BasketStar"), "Deck")
+            owner_note(Some("Example App"), "Deck")
                 .is_some_and(|n| n.contains("指示は Deck の dot か Track"))
         );
     }

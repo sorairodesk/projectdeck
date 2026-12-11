@@ -66,11 +66,14 @@ impl VaultFiles {
     }
 
     /// 除く名前の要素か。完全一致と `-<名前>` で終わる名前の両方を除く（設定の説明と同じ）。
-    fn excluded(&self, part: &str) -> bool {
-        let part = part.to_ascii_lowercase();
-        self.exclude_names
-            .iter()
-            .any(|name| part == *name || part.ends_with(&format!("-{name}")))
+    pub(crate) fn excluded(&self, part: &str) -> bool {
+        excluded_name(&self.exclude_names, part)
+    }
+
+    /// `/` で区切った相対パスが、除く名前の要素を通るか。クラウドの MCP の書類の読み書きも、
+    /// 画面の Vault と同じくこれで断る。
+    pub(crate) fn excludes_path(&self, path: &str) -> bool {
+        path.split('/').any(|part| self.excluded(part))
     }
 
     /// 企画のフォルダの中の、書類のファイルの場所。途中に symlink があれば断る。ここで確かめたパスは
@@ -302,8 +305,18 @@ fn size32(meta: &fs::Metadata) -> u32 {
     u32::try_from(meta.len()).unwrap_or(u32::MAX)
 }
 
+/// 除く名前（小文字）に当たるパスの要素か。完全一致と `-<名前>` で終わる名前の両方を除く
+/// （設定の `exclude_names` の説明と同じ）。一覧・索引・読み書きのどれもこれで決める。
+pub(crate) fn excluded_name(exclude_names: &[String], part: &str) -> bool {
+    let part = part.to_ascii_lowercase();
+    exclude_names.iter().any(|name| {
+        part.strip_suffix(name.as_str())
+            .is_some_and(|head| head.is_empty() || head.ends_with('-'))
+    })
+}
+
 /// 企画のフォルダの中のファイル（相対パスと、その情報）。隠しファイル、symlink、除く名前の
-/// フォルダは出さない。`limit` を超えたら止め、`true` を返す。
+/// フォルダとファイルは出さない。`limit` を超えたら止め、`true` を返す。
 fn walk(
     dir: &Path,
     prefix: &str,
@@ -320,11 +333,7 @@ fn walk(
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        if name.starts_with('.')
-            || exclude_names
-                .iter()
-                .any(|excluded| excluded == &name.to_ascii_lowercase())
-        {
+        if name.starts_with('.') || excluded_name(exclude_names, &name) {
             continue;
         }
         // `DirEntry::metadata` は symlink をたどらない。
@@ -738,6 +747,70 @@ mod tests {
         assert!(!dir.path().join("x.md").exists());
         let ok = files.file(&project, "notes/a.md").unwrap();
         assert!(ok.starts_with(dir.path().join("docs").join("PD-DEV-0001")));
+    }
+
+    #[test]
+    fn excluded_names_match_whole_names_and_dash_suffixes() {
+        let names = vec!["company".to_string()];
+        for hit in ["company", "Company", "acme-company", "x-COMPANY"] {
+            assert!(excluded_name(&names, hit), "{hit}");
+        }
+        for miss in ["companyx", "mycompany", "company-notes", "notes", ""] {
+            assert!(!excluded_name(&names, miss), "{miss}");
+        }
+        // 設定に書かなければ何も除かない。
+        assert!(!excluded_name(&[], "company"));
+    }
+
+    #[test]
+    fn listing_skips_the_same_folders_that_reading_refuses() {
+        let (dir, files) = files();
+        let project = ProjectId("PD-DEV-0001".into());
+        let root = dir.path().join("docs").join("PD-DEV-0001");
+        for folder in ["notes", "company", "acme-company", "companyx"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::write(root.join(folder).join("a.md"), "x").unwrap();
+        }
+        let mut found = Vec::new();
+        walk(&root, "", 100, &files.exclude_names, &mut found);
+        let found: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(found, ["companyx/a.md", "notes/a.md"]);
+        // 一覧に出ないものは、開くこともできない。
+        for path in ["company/a.md", "acme-company/a.md"] {
+            assert!(files.excludes_path(path), "{path}");
+            assert!(files.file(&project, path).is_err(), "{path}");
+        }
+        for path in found {
+            assert!(!files.excludes_path(path), "{path}");
+            assert!(files.file(&project, path).is_ok(), "{path}");
+        }
+    }
+
+    #[test]
+    fn excluded_names_apply_to_file_names_too() {
+        // 除く名前はフォルダだけでなくファイルの名前にも効く。ファイルは拡張子まで含めた名前で比べる。
+        let (dir, files) = files();
+        let project = ProjectId("PD-DEV-0001".into());
+        let root = dir.path().join("docs").join("PD-DEV-0001");
+        fs::create_dir_all(root.join("notes")).unwrap();
+        for file in [
+            "x-company",
+            "company",
+            "notes/acme-COMPANY",
+            "company.md",
+            "notes/a.md",
+        ] {
+            fs::write(root.join(file), "x").unwrap();
+        }
+        let mut found = Vec::new();
+        walk(&root, "", 100, &files.exclude_names, &mut found);
+        let found: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(found, ["company.md", "notes/a.md"]);
+        for path in ["x-company", "company", "notes/acme-COMPANY"] {
+            assert!(files.excludes_path(path), "{path}");
+            assert!(files.file(&project, path).is_err(), "{path}");
+        }
+        assert!(!files.excludes_path("company.md"));
     }
 
     #[cfg(unix)]

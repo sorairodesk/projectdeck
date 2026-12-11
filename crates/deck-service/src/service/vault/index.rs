@@ -262,12 +262,7 @@ fn sync(
 fn still_there(dir: &Path, path: &str, exclude_names: &[String]) -> bool {
     let mut at = dir.to_path_buf();
     for part in path.split('/') {
-        if part.is_empty()
-            || part.starts_with('.')
-            || exclude_names
-                .iter()
-                .any(|excluded| excluded == &part.to_ascii_lowercase())
-        {
+        if part.is_empty() || part.starts_with('.') || excluded_name(exclude_names, part) {
             return false;
         }
         at.push(part);
