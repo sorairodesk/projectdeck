@@ -283,6 +283,7 @@ fn AdoptBar(selected: RwSignal<Vec<String>>) -> impl IntoView {
     let sending = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let count = move || selected.with(Vec::len);
+    let any = move || selected.with(|s| !s.is_empty());
     let adopt = move |_| {
         let ids = selected.get_untracked();
         if ids.is_empty() {
@@ -328,7 +329,7 @@ fn AdoptBar(selected: RwSignal<Vec<String>>) -> impl IntoView {
                     n => format!("{n} 件を採用"),
                 }}
             </button>
-            <Show when=move || count() > 0>
+            <Show when=any>
                 <button
                     type="button"
                     data-ui="adopt-clear"
