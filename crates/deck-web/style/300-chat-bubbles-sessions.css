@@ -13,6 +13,11 @@
 .quiet .posts > .post-user .meta { color: var(--ink-muted); }
 .quiet .posts > .post-user a { color: var(--link); text-decoration: none; }
 
+/* 会話の日付の区切り：日付が変わる所に、両側に線を引いた日付の見出しを全幅で出す（セッション・bot・スレッドの会話） */
+.posts > .day-break { list-style: none; align-self: stretch; max-width: none; display: flex; align-items: center; gap: var(--space-4); }
+.posts > .day-break::before, .posts > .day-break::after { content: ""; flex: 1; border-top: var(--border-hair) solid var(--line); }
+.day-break-label { font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-subtle); white-space: nowrap; }
+
 /* 会話に添える写真 */
 .attach-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .attach-button { display: inline-flex; align-items: center; padding: var(--space-2) var(--space-4); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-card); cursor: pointer; color: var(--ink); background: transparent; }

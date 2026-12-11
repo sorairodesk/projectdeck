@@ -16,10 +16,12 @@ use wasm_bindgen_futures::spawn_local;
 use crate::base::DataMode;
 use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
+use crate::day_break::Dated;
 use crate::route;
 use crate::sync::Shared;
 use crate::threads;
 use crate::view::choices::chat_markdown_view;
+use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
@@ -395,11 +397,12 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }}
         <ol class="posts" aria-label="会話">
             <For
-                each=move || all_rows.get()
-                key=row_key
-                children=move |row| match row {
-                    chat::Row::One((session, message)) => view! { <Message shared=shared session=StoredValue::new(session) channel=channel message=message /> }.into_any(),
-                    chat::Row::Quiet(list) => {
+                each=move || all_rows.with(|rows| dated_rows(rows))
+                key=|(key, _)| key.clone()
+                children=move |(_, entry)| match entry {
+                    Dated::Day(date) => view! { <DayBreak date=date /> }.into_any(),
+                    Dated::Item(chat::Row::One((session, message))) => view! { <Message shared=shared session=StoredValue::new(session) channel=channel message=message /> }.into_any(),
+                    Dated::Item(chat::Row::Quiet(list)) => {
                         let first = (list[0].0.clone(), list[0].1.seq);
                         view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy /> }.into_any()
                     }
