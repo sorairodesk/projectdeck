@@ -377,6 +377,35 @@ fn remember_is_ignored_when_cli_forbids_it() {
 }
 
 #[test]
+fn permission_gets_a_deadline_and_expiry_denies_without_allowing() {
+    let mut machine = machine();
+    send(&mut machine, "touch", "t1");
+    let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    // 期限で許可はせず、期限が来たら断る。
+    assert_eq!(
+        item.deadline.map(|d| now().secs_until(d)),
+        Some(deck_api::PERMISSION_WAIT_SECS)
+    );
+    assert_eq!(item.on_timeout, deck_api::TimeoutDefault::Cancel);
+    let out = machine
+        .answer_permission(
+            "req-1",
+            PermissionDecision::Expire {
+                message: "期限".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(reply(&out)["response"]["response"]["behavior"], "deny");
+    assert_eq!(reply(&out)["response"]["response"]["message"], "期限");
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.resolution == Some(deck_api::AttentionResolution::Expired)));
+}
+
+#[test]
 fn permission_deny_and_cancel() {
     let mut machine = machine();
     send(&mut machine, "touch", "t1");

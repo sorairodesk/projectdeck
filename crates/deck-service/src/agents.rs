@@ -276,6 +276,11 @@ mod tests {
             answer: None,
             created_at: at(NOW),
             resolved_at: None,
+            deadline: None,
+            on_timeout: deck_api::TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
             display: None,
         }
     }

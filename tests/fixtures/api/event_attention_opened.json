@@ -4,6 +4,7 @@
     "data": {
       "ask": "Edit を Cargo.toml に使ってよいか",
       "created_at": "2026-12-01T09:29:50Z",
+      "deadline": "2026-12-01T09:39:50Z",
       "display": {
         "can_remember": true,
         "kind_label": "権限の確認",
@@ -13,6 +14,7 @@
       "id": "att-1",
       "kind": "permission",
       "multi_select": false,
+      "on_timeout": "cancel",
       "permission": {
         "block_id": "blk-12-2",
         "input_preview": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",

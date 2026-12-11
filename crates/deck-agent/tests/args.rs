@@ -124,7 +124,7 @@ fn coordinator_session_cannot_be_given_writing_tools() {
         Some(
             "mcp__deck__deck_state,mcp__deck__deck_work,mcp__deck__read_session,\
              mcp__deck__read_slack,mcp__deck__create_track,\
-             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__ask_user,mcp__deck__request_go_ahead,\
+             mcp__deck__move_track,mcp__deck__start_track_session,mcp__deck__send_to_session,mcp__deck__create_issue,mcp__deck__ask_user,mcp__deck__supersede_asks,mcp__deck__request_go_ahead,\
              mcp__deck__enqueue_pr"
         )
     );

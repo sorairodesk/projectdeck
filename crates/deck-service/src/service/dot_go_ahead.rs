@@ -117,6 +117,15 @@ impl Service {
                     answer: None,
                     created_at: now,
                     resolved_at: None,
+                    // 印を立てるかは利用者だけが決めるので、期限を過ぎても待つ（期限切れの印だけ付く）。
+                    deadline: super::attention_timeout::after(
+                        now,
+                        super::attention_timeout::ASK_DEADLINE_SECS,
+                    ),
+                    on_timeout: TimeoutDefault::Hold,
+                    premise: None,
+                    replaces: None,
+                    resolution: None,
                     display: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
@@ -185,6 +194,7 @@ impl Service {
                     status: AttentionStatus::Answered,
                     answer: Some(answer.clone()),
                     resolved_at: now,
+                    resolution: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved))?;
                 closed.extend(asker(&item.id));

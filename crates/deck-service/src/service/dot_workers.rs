@@ -750,7 +750,7 @@ impl Service {
                 "が利用者の判断を待っています（{}）。答えられるのは利用者だけです。\
                  権限の確認に{}分たっても答えがなければ、Deck が断ってセッションを先に進めます",
                 clip(ask, 300),
-                super::permission_wait::PERMISSION_WAIT_SECS / 60
+                PERMISSION_WAIT_SECS / 60
             ),
         };
         let mut text = format!("{WORKER_NOTICE}作業セッション「{name}」（ID {session}）{what}。");

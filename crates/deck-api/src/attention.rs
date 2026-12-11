@@ -29,6 +29,48 @@ pub enum AttentionStatus {
     Dismissed,
 }
 
+/// 作業セッションの権限の確認（CLI の `can_use_tool`）を待つ上限（秒）。過ぎると Deck が断る
+/// （[`TimeoutDefault::Cancel`]）。deck-agent が判断待ちを開くときに期限として入れる。
+pub const PERMISSION_WAIT_SECS: i64 = 600;
+
+/// 期限（`deadline`）までに答えがなかったときに、Deck がすること。
+///
+/// - `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。
+///   期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は
+///   まだ出さない。
+/// - `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ
+///   使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う
+///   （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。
+/// - `cancel`：答えずに閉じ、頼んだエージェントにその手順をやめるよう伝える。権限の確認なら断る（deny）。
+///
+/// 作業セッションの権限の確認は、サービスがこの欄にかかわらず、開いてから [`PERMISSION_WAIT_SECS`]
+/// （それより早い期限があればその期限）でいつも断る。
+///
+/// 欄がない前の版の判断待ちは `hold`（期限もないので、ずっと待つ）。
+#[typeshare]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutDefault {
+    #[default]
+    Hold,
+    Proceed,
+    Cancel,
+}
+
+/// 判断待ちを、利用者や頼んだエージェントの答えではない理由で閉じたときの、その理由。
+/// 状態（[`AttentionStatus`]）は前の版も読める値（`answered`・`dismissed`）のままにし、理由をこの欄で足す。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionResolution {
+    /// 期限が来て、`on_timeout` に従って Deck が閉じた（`proceed` なら `answered`、`cancel` なら
+    /// `dismissed` か、権限の確認なら拒否の `answered`）。
+    Expired,
+    /// 前提（`premise`）が変わったので失効させた（`dismissed`）。新しい判断待ちが出し直されていれば、
+    /// その `replaces` がこの判断待ちを指す。
+    Superseded,
+}
+
 /// 権限の確認の中身。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -135,9 +177,53 @@ pub struct AttentionItem {
     pub created_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<Timestamp>,
+    /// 答えの期限。過ぎたら `on_timeout` に従う。ないものは期限なし（前の版の判断待ちも）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<Timestamp>,
+    /// 期限までに答えがなかったときにすること。サービスは判断待ちを開くたびに必ず決めて入れる。
+    /// 欄がない前の版の判断待ちは `hold`。
+    #[serde(default)]
+    pub on_timeout: TimeoutDefault,
+    /// 問いの前提の印（コミットの SHA や書類の版など、頼んだエージェントが渡す中身を読まない文字列）。
+    /// 前提が変わったら、この判断待ちは失効させて（`superseded`）出し直す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premise: Option<String>,
+    /// 前提が変わって出し直した判断待ちなら、失効させた前の判断待ち。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<AttentionId>,
+    /// 答えではない理由で閉じたときの、その理由（期限切れ・失効）。開いている間と、利用者や頼んだ
+    /// エージェントが閉じたときは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<AttentionResolution>,
     /// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<AttentionDisplay>,
+}
+
+impl AttentionItem {
+    /// 期限を過ぎたときに実際に行うこと。`proceed` は、推す選択肢が `options` の中にある `decision`
+    /// のときだけで、ほか（権限の確認を含む）は `hold` にする。
+    pub fn timeout_action(&self) -> TimeoutDefault {
+        match self.on_timeout {
+            TimeoutDefault::Proceed if !self.can_proceed() => TimeoutDefault::Hold,
+            other => other,
+        }
+    }
+
+    /// 期限で推す選択肢に進めてよいか。推す選択肢が `options` の中にある `decision` だけ。
+    pub fn can_proceed(&self) -> bool {
+        self.kind == AttentionKind::Decision
+            && self
+                .recommended
+                .is_some_and(|index| (index as usize) < self.options.len())
+    }
+
+    /// 開いたまま期限を過ぎているか（`hold` の判断待ちは、期限を過ぎても閉じずにこうなる）。API の
+    /// 受け手が `deadline` から計算するためのもので、画面（deck-web）はまだ出さない。
+    pub fn is_overdue(&self, now: Timestamp) -> bool {
+        self.status == AttentionStatus::Open
+            && self.deadline.is_some_and(|deadline| deadline <= now)
+    }
 }
 
 /// 判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。
@@ -188,4 +274,78 @@ pub struct AttentionResolved {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer: Option<AttentionAnswer>,
     pub resolved_at: Timestamp,
+    /// 答えではない理由で閉じたときの、その理由。[`AttentionItem::resolution`] と同じ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<AttentionResolution>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decision() -> AttentionItem {
+        AttentionItem {
+            id: AttentionId("d".into()),
+            kind: AttentionKind::Decision,
+            status: AttentionStatus::Open,
+            ask: "どれにするか".into(),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+            recommended: Some(1),
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: Timestamp::from_unix_secs(0).unwrap(),
+            resolved_at: None,
+            deadline: None,
+            on_timeout: TimeoutDefault::Proceed,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn old_json_without_deadline_fields_means_no_deadline_and_hold() {
+        let old = r#"{"id":"a","kind":"question","status":"open","ask":"?","created_at":"2026-12-01T00:00:00Z"}"#;
+        let item: AttentionItem = serde_json::from_str(old).unwrap();
+        assert_eq!(item.deadline, None);
+        assert_eq!(item.on_timeout, TimeoutDefault::Hold);
+        assert_eq!(item.premise, None);
+        assert_eq!(item.replaces, None);
+        assert_eq!(item.resolution, None);
+        let old = r#"{"id":"a","status":"answered","resolved_at":"2026-12-01T00:00:00Z"}"#;
+        let resolved: AttentionResolved = serde_json::from_str(old).unwrap();
+        assert_eq!(resolved.resolution, None);
+    }
+
+    #[test]
+    fn proceed_falls_back_to_hold_without_a_recommended_option() {
+        let mut item = decision();
+        assert_eq!(item.timeout_action(), TimeoutDefault::Proceed);
+        item.recommended = Some(2);
+        assert_eq!(item.timeout_action(), TimeoutDefault::Hold);
+        item.recommended = None;
+        assert_eq!(item.timeout_action(), TimeoutDefault::Hold);
+        // 権限の確認は期限で許可しない。
+        let mut permission = decision();
+        permission.kind = AttentionKind::Permission;
+        assert_eq!(permission.timeout_action(), TimeoutDefault::Hold);
+        permission.on_timeout = TimeoutDefault::Cancel;
+        assert_eq!(permission.timeout_action(), TimeoutDefault::Cancel);
+    }
+
+    #[test]
+    fn overdue_only_while_open_and_past_the_deadline() {
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        let mut item = decision();
+        assert!(!item.is_overdue(at(100)));
+        item.deadline = Some(at(50));
+        assert!(!item.is_overdue(at(49)));
+        assert!(item.is_overdue(at(50)));
+        item.status = AttentionStatus::Answered;
+        assert!(!item.is_overdue(at(100)));
+    }
 }

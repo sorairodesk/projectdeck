@@ -100,6 +100,11 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         answer: None,
         created_at: before(now, age),
         resolved_at: None,
+        deadline: None,
+        on_timeout: deck_api::TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
         display: None,
     };
     let mut permission = attention(

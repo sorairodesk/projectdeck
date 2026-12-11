@@ -747,6 +747,7 @@ impl Service {
                 status: item.status,
                 answer: item.answer.clone(),
                 resolved_at: now,
+                resolution: None,
             })];
             Ok((item, events))
         })?;

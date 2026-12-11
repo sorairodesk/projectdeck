@@ -306,7 +306,7 @@ fn track_property() -> Value {
 /// クラウドのエージェントのツール。Track・マージキュー・承認を動かすツールは出さない。
 pub(crate) fn tools() -> Value {
     let read_only = json!({ "readOnlyHint": true });
-    json!([
+    let mut list = json!([
         {
             "name": "deck_state",
             "description": "クラウドで動かしている Track（題、列、つないだ Issue・PR・書類、読めるもの）を返す。読み取りだけ。",
@@ -380,7 +380,7 @@ pub(crate) fn tools() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えは届かないので、しばらくしてから get_answers で確かめる。",
+            "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えは届かないので、しばらくしてから get_answers で確かめる。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。同じ問いでも premise が違えば別の問いとして開く（前の問いは残る）。前提が変わった問いは、replaces に前の問いの attention を付けて出し直すと前の問いを失効させ、応答の superseded に返す。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -399,7 +399,16 @@ pub(crate) fn tools() -> Value {
             "inputSchema": { "type": "object", "properties": { "track": track_property() }, "required": ["track"] },
             "annotations": read_only,
         },
-    ])
+    ]);
+    // `ask_user` の期限・期限切れの既定・前提の印・出し直しの引数は、dot と同じ。
+    if let Some(items) = list.as_array_mut() {
+        for tool in items.iter_mut().filter(|t| t["name"] == "ask_user") {
+            if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
+                properties.extend(crate::service::ask_timeout_properties());
+            }
+        }
+    }
+    list
 }
 
 /// 設定の API（画面の API の待ち受けに足す）。

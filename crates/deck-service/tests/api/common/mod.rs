@@ -128,6 +128,9 @@ impl AgentRuntime for TestRuntime {
         decision: PermissionDecision,
     ) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
+        // deck-agent と同じく、期限で断ったものは期限切れとして閉じる。
+        let resolution = matches!(decision, PermissionDecision::Expire { .. })
+            .then_some(AttentionResolution::Expired);
         state.fake.answer_permission(id, request_id, decision)?;
         state
             .pending
@@ -136,6 +139,7 @@ impl AgentRuntime for TestRuntime {
                 status: AttentionStatus::Answered,
                 answer: None,
                 resolved_at: at(T0),
+                resolution,
             }));
         Ok(())
     }
@@ -321,6 +325,11 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         answer: None,
         created_at: at(T0),
         resolved_at: None,
+        deadline: None,
+        on_timeout: deck_api::TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
         display: None,
     }
 }
