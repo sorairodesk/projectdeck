@@ -15,7 +15,7 @@
 .choices-wide .choice { width: 100%; justify-content: flex-start; min-height: var(--size-entry); padding: var(--space-3) var(--space-5); font-size: var(--text-md); line-height: var(--leading-normal); }
 .choices-wide .choice-label { flex: 1 1 auto; }
 /* 指で押す端末と狭い画面では、押し間違えないよう高さを指の大きさにする */
-@media (pointer: coarse), (max-width: 759px) { .choices-wide .choice { min-height: var(--size-touch); } }
+@media (pointer: coarse), (max-width: 759px) { .choice, .choices-wide .choice { min-height: var(--size-touch); } }
 
 /*
  * bot の画面：ページ全体はスクロールさせず、会話（.chat-scroll）と右の欄（.side-rail）の
@@ -38,6 +38,6 @@ main > .with-rail:has(.chat-scroll) { flex: 1 1 0; min-height: 0; grid-template-
 .post-actions { gap: var(--space-2); }
 .post-actions:not(:has(> button)) { display: none; }
 .post-actions > .notice { flex-basis: 100%; }
-.post-action { min-height: 0; padding: var(--space-1) var(--space-4); font-size: var(--text-xs); color: var(--ink-muted); background: transparent; }
+.post-action { min-height: 0; padding: var(--space-1) var(--space-4); font-size: var(--text-note); color: var(--ink-muted); background: transparent; }
 @media (pointer: coarse), (max-width: 759px) { .post-action { min-height: var(--size-touch); } }
 

@@ -27,8 +27,8 @@ h1, h2, h3 { font-weight: var(--weight-normal); margin: 0; }
 p { margin: 0; }
 ul { list-style: none; margin: 0; padding: 0; }
 
-/* 小さい文字。weak・meta・hint は同じ大きさと色（deck-ui の weak）。複数行になる meta と hint は行を空ける */
-.weak, .meta, .hint { font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-subtle); }
+/* 小さい文字。weak・meta・hint は同じ大きさ（注記の下限 --text-note）と色（deck-ui の weak）。複数行になる meta と hint は行を空ける */
+.weak, .meta, .hint { font-size: var(--text-note); line-height: var(--leading-tight); color: var(--ink-subtle); }
 .meta, .hint { line-height: var(--leading-normal); }
 
 /* 色の組。--tone（枠と文字）と --tone-fill（下地）を決める。
