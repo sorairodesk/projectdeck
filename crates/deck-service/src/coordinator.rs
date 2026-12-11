@@ -429,11 +429,11 @@ impl Service {
         Ok(())
     }
 
-    /// 定期整理。引き継ぎを進め、待機の長い dot を終える。
+    /// 定期整理。期限を過ぎた判断待ちに既定を当て、引き継ぎを進め、待機の長い dot を終える。
     pub fn tick_coordinators(&self) {
         let mut runtime = lock(&self.runtime);
         self.pump_locked(runtime.as_mut());
-        self.expire_permission_waits(runtime.as_mut());
+        self.expire_attention(runtime.as_mut());
         self.report_interrupted_workers(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         for id in ids {

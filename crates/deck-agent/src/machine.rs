@@ -7,11 +7,12 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use deck_api::{
     AgentSession, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId, AttentionItem,
-    AttentionKind, AttentionResolved, AttentionStatus, BlockId, ContentBlock, ConversationMessage,
-    DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole, ObservationSource,
-    OmitReason, OmittedBlock, OwnedProcess, Ownership, PermissionRequest, Provider, SessionId,
-    SessionObservation, SessionRole, SessionState, TextBlock, Timestamp, ToolResultBlock,
-    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
+    AttentionKind, AttentionResolution, AttentionResolved, AttentionStatus, BlockId, ContentBlock,
+    ConversationMessage, DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole,
+    ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
+    PermissionRequest, Provider, SessionId, SessionObservation, SessionRole, SessionState,
+    TextBlock, TimeoutDefault, Timestamp, ToolResultBlock, ToolUseBlock, Truncation, TurnFinished,
+    TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
@@ -201,6 +202,8 @@ impl Machine {
         let Some(pending) = self.permissions.remove(request_id) else {
             return Err(AgentError::UnknownRequest(request_id.to_string()));
         };
+        let resolution = matches!(decision, PermissionDecision::Expire { .. })
+            .then_some(AttentionResolution::Expired);
         let (response, answer) = match decision {
             PermissionDecision::Allow { remember } => {
                 let mut response = json!({ "behavior": "allow", "updatedInput": pending.input });
@@ -212,11 +215,12 @@ impl Machine {
                 }
                 (response, AttentionAnswer::Allow(AllowAnswer { remember }))
             }
-            PermissionDecision::Deny { message } => (
+            PermissionDecision::Deny { message } | PermissionDecision::Expire { message } => (
                 json!({ "behavior": "deny", "message": message }),
                 AttentionAnswer::Deny(DenyAnswer { message }),
             ),
         };
+
         let mut out = Output::default();
         out.replies.push(control_success(request_id, response));
         out.events
@@ -225,6 +229,7 @@ impl Machine {
                 status: AttentionStatus::Answered,
                 answer: Some(answer),
                 resolved_at: now,
+                resolution,
             }));
         if self.permissions.is_empty() {
             self.session.state = SessionState::Working;
@@ -609,6 +614,13 @@ impl Machine {
             answer: None,
             created_at: now,
             resolved_at: None,
+            // 利用者がいないあいだに何時間も止まらないように、期限が来たら Deck が断る
+            // （deck-service の定期整理）。期限で許可することはない。
+            deadline: Timestamp::from_unix_secs(now.unix_secs() + PERMISSION_WAIT_SECS),
+            on_timeout: TimeoutDefault::Cancel,
+            premise: None,
+            replaces: None,
+            resolution: None,
             display: None,
         }));
         // CLI が「以後も許可する」を出すなと言う確認では、規則を返さない。
@@ -710,6 +722,7 @@ fn dismissed(id: AttentionId, now: Timestamp) -> DeckEvent {
         status: AttentionStatus::Dismissed,
         answer: None,
         resolved_at: now,
+        resolution: None,
     })
 }
 

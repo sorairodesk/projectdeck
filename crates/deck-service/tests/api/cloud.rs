@@ -1258,3 +1258,104 @@ async fn board_does_not_recount_confirmed_every_tick_when_it_cannot() {
     h.service.cloud_board_tick();
     assert_eq!(listed(&b.gh), first * 2);
 }
+
+#[tokio::test]
+async fn cloud_asks_carry_a_deadline_and_a_premise_and_replace_only_their_own() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let mut tracks = Vec::new();
+    for (title, key) in [("一", "c1"), ("二", "c2")] {
+        let track: Track = read(h.post("/v2/tracks", &new_track(title, vec![], key)).await).await;
+        let marked = h
+            .put(
+                &format!("/v2/cloud/tracks/{}", track.id.0),
+                &serde_json::json!({}),
+            )
+            .await;
+        assert_eq!(marked.status(), StatusCode::OK);
+        tracks.push(track.id.0);
+    }
+    let ask = async |arguments: serde_json::Value| {
+        let (failed, asked) = cloud_tool(&app, &token, "ask_user", arguments).await;
+        assert!(!failed, "{asked}");
+        asked
+    };
+    let question = |track: &str, premise: &str| {
+        serde_json::json!({
+            "track": track, "question": "この PR を merge しますか", "options": ["はい", "いいえ"],
+            "recommended": 0, "deadline_minutes": 30, "on_timeout": "proceed", "premise": premise,
+        })
+    };
+    let first = ask(question(&tracks[0], "pr/1=aaa")).await;
+    let first_id = first["attention"].as_str().unwrap().to_string();
+    // 同じ問いでも前提が違えば、別の問いとして開き、前の問いは残す。
+    let other = ask(question(&tracks[0], "pr/2=bbb")).await;
+    assert_ne!(other["attention"], first["attention"]);
+    assert!(other.get("superseded").is_none(), "{other}");
+    // ほかの Track の問いは replaces にできない。
+    let elsewhere = ask(question(&tracks[1], "pr/1=aaa")).await;
+    let mut wrong = question(&tracks[0], "pr/1=ccc");
+    wrong["replaces"] = elsewhere["attention"].clone();
+    let (failed, _) = cloud_tool(&app, &token, "ask_user", wrong).await;
+    assert!(failed, "ほかの Track の問いは失効させない");
+    // 前提が変わったので出し直す。
+    let mut again = question(&tracks[0], "pr/1=ccc");
+    again["replaces"] = first_id.clone().into();
+    let replaced = ask(again).await;
+    assert_eq!(replaced["superseded"], serde_json::json!([first_id]));
+    let state = h.state().await;
+    assert!(state.attention.iter().any(|a| a.id.0 == other["attention"]));
+    assert!(
+        state
+            .attention
+            .iter()
+            .any(|a| a.id.0 == elsewhere["attention"])
+    );
+    assert!(!state.attention.iter().any(|a| a.id.0 == first_id));
+
+    let (_, answers) = cloud_tool(
+        &app,
+        &token,
+        "get_answers",
+        serde_json::json!({ "track": tracks[0] }),
+    )
+    .await;
+    let answers = answers["answers"].as_array().unwrap();
+    let find = |id: &serde_json::Value| answers.iter().find(|a| a["attention"] == *id).unwrap();
+    let old = find(&first["attention"]);
+    assert_eq!(old["status"], "dismissed");
+    assert_eq!(old["resolution"], "superseded");
+    assert_eq!(old["premise"], "pr/1=aaa");
+    let new = find(&replaced["attention"]);
+    assert_eq!(new["status"], "open");
+    assert_eq!(new["on_timeout"], "proceed");
+    assert_eq!(new["premise"], "pr/1=ccc");
+    assert_eq!(new["replaces"], first["attention"]);
+    assert_eq!(new["overdue"], false);
+    let deadline: Timestamp = serde_json::from_value(new["deadline"].clone()).unwrap();
+    assert_eq!(deadline.unix_secs(), h.clock.now().unix_secs() + 30 * 60);
+
+    // 期限が来ると、推す選択肢で進め、get_answers に期限切れとして出る。
+    h.advance(30 * 60);
+    let (_, answers) = cloud_tool(
+        &app,
+        &token,
+        "get_answers",
+        serde_json::json!({ "track": tracks[0] }),
+    )
+    .await;
+    let new = answers["answers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["attention"] == replaced["attention"])
+        .unwrap()
+        .clone();
+    assert_eq!(new["status"], "answered");
+    assert_eq!(new["resolution"], "expired");
+    assert_eq!(new["answer"]["chosen"], serde_json::json!(["はい"]));
+}

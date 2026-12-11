@@ -904,6 +904,12 @@ impl Service {
                     answer: None,
                     created_at: now,
                     resolved_at: None,
+                    // 書くかは利用者が決める。期限で許可も拒否もせず、答えがあるまで待つ。
+                    deadline: None,
+                    on_timeout: TimeoutDefault::Hold,
+                    premise: None,
+                    replaces: None,
+                    resolution: None,
                     display: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
@@ -1007,6 +1013,7 @@ impl Service {
             status: item.status,
             answer: item.answer.clone(),
             resolved_at: now,
+            resolution: None,
         }));
         let response = Some(IdempotentResponse {
             key: request.idempotency_key.clone(),

@@ -714,11 +714,13 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
              work_project, work_owner, work_repo, work_issue, session, permission_request_id,
              permission_tool_name, permission_tool_use_id, permission_input_preview,
              permission_shown_chars, permission_total_bytes, permission_blocked_path,
-             permission_block_id, created_at, resolved_at)
+             permission_block_id, created_at, resolved_at, deadline, on_timeout, premise,
+             replaces)
          VALUES (:id, :rev, :kind, :status, :ask, :multi_select, :recommended,
              :work_project, :work_owner, :work_repo, :work_issue, :session, :request_id,
              :tool_name, :tool_use_id, :input_preview, :shown_chars, :total_bytes,
-             :blocked_path, :block_id, :created_at, :resolved_at)",
+             :blocked_path, :block_id, :created_at, :resolved_at, :deadline, :on_timeout,
+             :premise, :replaces)",
         named_params! {
             ":id": item.id.0,
             ":rev": rev.0,
@@ -742,6 +744,10 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
             ":block_id": permission.and_then(|p| p.block_id.as_ref()).map(|b| b.0.as_str()),
             ":created_at": item.created_at.unix_secs(),
             ":resolved_at": item.resolved_at.map(Timestamp::unix_secs),
+            ":deadline": item.deadline.map(Timestamp::unix_secs),
+            ":on_timeout": text(&item.on_timeout)?,
+            ":premise": item.premise,
+            ":replaces": item.replaces.as_ref().map(|r| r.0.as_str()),
         },
     )?;
     for (pos, label) in item.options.iter().enumerate() {
@@ -775,12 +781,14 @@ fn resolve_attention(
         )));
     }
     c.execute(
-        "INSERT INTO attention_resolutions(rev, id, status, resolved_at) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO attention_resolutions(rev, id, status, resolved_at, resolution)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             rev.0,
             resolved.id.0,
             text(&resolved.status)?,
-            resolved.resolved_at.unix_secs()
+            resolved.resolved_at.unix_secs(),
+            text_opt(resolved.resolution.as_ref())?,
         ],
     )?;
     insert_answer(c, rev, resolved.answer.as_ref())?;

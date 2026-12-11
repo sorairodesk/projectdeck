@@ -35,6 +35,8 @@ use crate::{Clock, DefaultModels, Devices, DotSettings, WorkspaceResolver};
 mod activity;
 mod attachments;
 mod attention;
+mod attention_timeout;
+pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod cloud;
 pub use cloud::{
@@ -53,7 +55,6 @@ pub(crate) use dot_writes::is_dot_write;
 pub(crate) use sessions::gh_env_for;
 mod ideas;
 mod merge_queue;
-mod permission_wait;
 
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod lane_lock;
@@ -605,6 +606,7 @@ impl Service {
                     status: AttentionStatus::Dismissed,
                     answer: None,
                     resolved_at: now,
+                    resolution: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved))?;
             }
@@ -732,7 +734,21 @@ impl Service {
         at: Timestamp,
         event: DeckEvent,
     ) -> Result<(), StoreError> {
-        let batch = batch(inner, at, vec![event])?;
+        self.record_all(inner, at, vec![event])
+    }
+
+    /// 出来事を1つのトランザクションで記録して配る。どれかを記録できなければ、どれも記録しない。
+    /// 出来事がなければ何もしない。
+    pub(crate) fn record_all(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+    ) -> Result<(), StoreError> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let batch = batch(inner, at, events)?;
         let count = batch.len();
         let rev = inner.store.commit(at, batch)?;
         self.publish(inner, rev, count)

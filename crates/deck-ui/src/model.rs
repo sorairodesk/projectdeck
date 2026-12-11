@@ -515,6 +515,7 @@ mod tests {
                     status: AttentionStatus::Answered,
                     answer: None,
                     resolved_at: at(10),
+                    resolution: None,
                 }),
             })))
         };
@@ -546,6 +547,7 @@ mod tests {
                     status: AttentionStatus::Answered,
                     answer: None,
                     resolved_at: at(31),
+                    resolution: None,
                 }),
             }))),
         );

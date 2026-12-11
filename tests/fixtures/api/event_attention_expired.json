@@ -1,0 +1,21 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "answer": {
+        "data": {
+          "indexes": [
+            0
+          ]
+        },
+        "kind": "choice"
+      },
+      "id": "att-2",
+      "resolution": "expired",
+      "resolved_at": "2026-12-01T09:30:00Z",
+      "status": "answered"
+    },
+    "kind": "attention_resolved"
+  },
+  "rev": 1211
+}

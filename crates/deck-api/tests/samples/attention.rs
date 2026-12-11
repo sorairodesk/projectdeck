@@ -20,6 +20,20 @@ pub fn cases() -> Vec<Case> {
                     status: AttentionStatus::Answered,
                     answer: Some(AttentionAnswer::Allow(AllowAnswer { remember: false })),
                     resolved_at: at(NOW),
+                    resolution: None,
+                }),
+            ),
+        ),
+        case(
+            "event_attention_expired",
+            envelope(
+                1211,
+                DeckEvent::AttentionResolved(AttentionResolved {
+                    id: AttentionId("att-2".into()),
+                    status: AttentionStatus::Answered,
+                    answer: Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] })),
+                    resolved_at: at(NOW),
+                    resolution: Some(AttentionResolution::Expired),
                 }),
             ),
         ),

@@ -105,6 +105,7 @@ impl MemoryStore {
                 item.status = resolved.status;
                 item.answer = resolved.answer.clone();
                 item.resolved_at = Some(resolved.resolved_at);
+                item.resolution = resolved.resolution;
                 // 後ろへ移し、閉じた順を `closed_attention` で読めるようにする。開いているものの順は変わらない。
                 let item = self.attention.remove(at);
                 self.attention.push(item);
@@ -712,6 +713,11 @@ mod tests {
             answer: None,
             created_at: at(),
             resolved_at: None,
+            deadline: None,
+            on_timeout: deck_api::TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
             display: None,
         }
     }
@@ -766,6 +772,7 @@ mod tests {
                 status: AttentionStatus::Dismissed,
                 answer: None,
                 resolved_at: at(),
+                resolution: None,
             })
         };
         store.commit(at(), vec![resolve()]).unwrap();

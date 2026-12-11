@@ -160,8 +160,17 @@ pub struct StartedSession {
 /// 権限の確認への答え。deck-service が `AttentionAnswer` の `allow`・`deny` から作る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PermissionDecision {
-    Allow { remember: bool },
-    Deny { message: String },
+    Allow {
+        remember: bool,
+    },
+    Deny {
+        message: String,
+    },
+    /// 期限（`deadline`）が来たので Deck が断る。CLI には deny を返し、判断待ちは期限切れ
+    /// （`AttentionResolution::Expired`）として閉じる。
+    Expire {
+        message: String,
+    },
 }
 
 /// deck-agent の失敗。

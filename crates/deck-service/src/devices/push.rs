@@ -277,6 +277,11 @@ mod tests {
             answer: None,
             created_at: Timestamp::from_unix_secs(1).unwrap(),
             resolved_at: None,
+            deadline: None,
+            on_timeout: deck_api::TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
             display: None,
         }
     }

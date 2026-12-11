@@ -1,6 +1,6 @@
 //! 判断待ちへの回答と、閉じた判断待ちの一覧。
 
-use deck_agent::PermissionDecision;
+use deck_agent::{AgentRuntime, PermissionDecision};
 use deck_api::*;
 
 use super::{
@@ -22,8 +22,22 @@ impl Service {
             return Ok(item);
         }
         let mut runtime = lock(&self.runtime);
+        self.answer_attention_locked(runtime.as_mut(), id, request, None)
+    }
+
+    /// 判断待ちに答える。`runtime` のロックを持ったまま呼ぶ。利用者の答えと、期限が来たときの Deck の
+    /// 答え（`resolution` が `expired`、`attention_timeout.rs`）が同じ道を通るので、どちらかが先に閉じれば、
+    /// 後のほうは「もう閉じている」になる。
+    pub(super) fn answer_attention_locked(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &AttentionId,
+        request: AnswerRequest,
+        resolution: Option<AttentionResolution>,
+    ) -> Result<AttentionItem, ApiError> {
+        let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
         if is_dot_write(id) {
-            let mut item = self.answer_dot_write(runtime.as_mut(), id, &request, print)?;
+            let mut item = self.answer_dot_write(runtime, id, &request, print)?;
             attention::decorate(&mut item);
             return Ok(item);
         }
@@ -50,7 +64,7 @@ impl Service {
                     .answer_permission(session, &permission.request_id, decision)
                     .map_err(agent_error)?;
                 // 閉じる出来事は deck-agent が出す。
-                self.pump_locked(runtime.as_mut());
+                self.pump_locked(runtime);
                 let closed = lock(&self.inner).store.attention(id)?;
                 return Ok((closed, Vec::new()));
             }
@@ -61,20 +75,22 @@ impl Service {
             item.answer = Some(request.answer.clone());
             let now = self.clock.now();
             item.resolved_at = Some(now);
+            item.resolution = resolution;
             let resolved = AttentionResolved {
                 id: id.clone(),
                 status: item.status,
                 answer: item.answer.clone(),
                 resolved_at: now,
+                resolution,
             };
             Ok((item, vec![DeckEvent::AttentionResolved(resolved)]))
         })?;
         // dot の質問の答えは、頼んだ dot に送る（同じ要求の繰り返しでは送り直さない）。
         if !duplicate && dot_questions::is_dot_ask(id) {
-            self.deliver_dot_answer(runtime.as_mut(), &item);
+            self.deliver_dot_answer(runtime, &item);
         }
         if !duplicate && dot_go_ahead::is_dot_go(id) {
-            self.deliver_go_ahead_answer(runtime.as_mut(), &item)?;
+            self.deliver_go_ahead_answer(runtime, &item)?;
         }
         let mut item = item;
         attention::decorate(&mut item);
