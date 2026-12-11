@@ -1,0 +1,8 @@
+// 署名の設定。自分の Team ID は Local.xcconfig（commit しない）に `DEVELOPMENT_TEAM = …` と書く。
+// 既定の接続先（アドレス:ポート）。自分の本番の Deck のアドレスは Local.xcconfig に
+// `DECK_DEFAULT_ADDRESS = 100.x.x.x:18765` と書く。書かなければ設定の画面で入れる。
+DECK_DEFAULT_ADDRESS =
+// バンドル ID の頭。無料の Personal Team ではほかの人と重ならない値が要るので、Local.xcconfig で
+// `DECK_BUNDLE_PREFIX = <自分の逆ドメイン>` と上書きする。入れ直しで前のアプリを置き換えるには前と同じ値にする。
+DECK_BUNDLE_PREFIX = dev.example
+#include? "Local.xcconfig"

@@ -1,0 +1,174 @@
+import DeckKit
+import SwiftUI
+
+/// 判断待ち1件に答える部品。
+struct AskCard: View {
+    let item: AttentionItem
+    @Environment(DeckModel.self) var model
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label(Presentation.attentionKindLabel(item.kind), systemImage: Presentation.attentionSymbol(item.kind))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.amber)
+            MarkdownBody(content: item.ask)
+            if item.kind == .permission, let request = item.permission {
+                PermissionBody(item: item, request: request)
+            } else {
+                QuestionBody(item: item)
+            }
+        }
+        .plateStyle(.waiting)
+        .disabled(!model.isOnline)
+    }
+}
+
+/// 権限の確認。内容を全部表示できるときだけ、許可できる。
+struct PermissionBody: View {
+    let item: AttentionItem
+    let request: PermissionRequest
+    /// 一覧では「以後も許可」を出さない。
+    var compact = false
+    @Environment(DeckModel.self) var model
+    @State var fullText: String?
+    @State var remember = false
+    @State var denying = false
+    @State var reason = ""
+    /// 内容の1行の高さ。文字の大きさの設定に合わせて伸びる。
+    @ScaledMetric(relativeTo: .caption) var lineHeight: CGFloat = 17
+
+    private var preview: PermissionPreview { PermissionPreview(request) }
+
+    private var canAllow: Bool { preview.isComplete || fullText != nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // 内容が画面の外へはみ出さないように、決まった高さまでの枠の中をスクロールして読む。
+            ScrollView { command }
+                .frame(height: min(CGFloat(estimatedLines) * lineHeight + 16, 180))
+                .background(Theme.sunken, in: RoundedRectangle(cornerRadius: 8))
+            if CGFloat(estimatedLines) * lineHeight + 16 > 180 {
+                Text("枠の中をスクロールして、全部読んでください。").font(.caption).foregroundStyle(Theme.ink2)
+            }
+            if let path = preview.blockedPath {
+                Text("作業フォルダの外：\(path)").font(.caption).foregroundStyle(Theme.ink2)
+            }
+            if !canAllow {
+                Text("内容の一部が省かれています。全体を表示できるまで許可できません。")
+                    .font(.caption)
+                    .foregroundStyle(Theme.red)
+            }
+            if !compact {
+                Toggle("このセッションでは以後も許可", isOn: $remember).font(.subheadline).tint(Theme.select)
+            }
+            HStack(spacing: 8) {
+                Button("拒否…") { denying = true }
+                    .buttonStyle(DeckButtonStyle(kind: .danger))
+                if canAllow {
+                    Button("許可") { reply(.allow(AllowAnswer(remember: remember, edited_input: nil, edited_risk: nil))) }
+                        .buttonStyle(DeckButtonStyle(kind: .primary))
+                }
+            }
+        }
+        // 届かなくて取れなかったときは、つながり直したら取り直す。
+        .task(id: model.isOnline) {
+            guard model.isOnline, !preview.isComplete, fullText == nil else { return }
+            fullText = await model.fullInput(of: item)
+        }
+        .alert("拒否する", isPresented: $denying) {
+            TextField("Agent に伝える理由（任意）", text: $reason)
+            Button("拒否", role: .destructive) { reply(.deny(DenyAnswer(message: reason))) }
+            Button("やめる", role: .cancel) {}
+        }
+    }
+
+    private var shownText: String { fullText ?? preview.text }
+
+    /// 折り返しを含めた行数の見積もり。多めに数え、足りないときも枠の中でスクロールできる。
+    private var estimatedLines: Int {
+        shownText.split(separator: "\n", omittingEmptySubsequences: false)
+            .reduce(0) { $0 + 1 + $1.count / 32 }
+    }
+
+    private var command: some View {
+        Text(shownText)
+            .font(.caption.monospaced())
+            .textSelection(.enabled)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func reply(_ answer: AttentionAnswer) {
+        Task { await model.answer(item, with: answer) }
+    }
+}
+
+/// 選択肢と推奨、自由回答。
+struct QuestionBody: View {
+    let item: AttentionItem
+    @Environment(DeckModel.self) var model
+    @State var selected: Set<UInt32>
+    @State var writing = false
+    @State var text = ""
+
+    init(item: AttentionItem) {
+        self.item = item
+        _selected = State(initialValue: Set(item.recommended.map { [$0] } ?? []))
+    }
+
+    private var options: [String] { item.options ?? [] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(options.enumerated()), id: \.offset) { index, option in
+                optionRow(UInt32(index), option)
+            }
+            if writing {
+                MarkdownInput(text: $text, placeholder: "答えを入力")
+                Button("この文章で回答") { reply(.text(TextAnswer(text: text))) }
+                    .buttonStyle(DeckButtonStyle(kind: .primary))
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            HStack(spacing: 8) {
+                Button(writing ? "文章をやめる" : "文章で答える") { writing.toggle() }
+                    .buttonStyle(DeckButtonStyle())
+                if !options.isEmpty && !writing {
+                    Button("この案で回答") { reply(.choice(ChoiceAnswer(indexes: selected.sorted(), edits: nil))) }
+                        .buttonStyle(DeckButtonStyle(kind: .primary))
+                        .disabled(selected.isEmpty)
+                }
+            }
+        }
+    }
+
+    private func optionRow(_ index: UInt32, _ option: String) -> some View {
+        Button {
+            if item.multi_select == true {
+                selected.formSymmetricDifference([index])
+            } else {
+                selected = [index]
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: selected.contains(index) ? "largecircle.fill.circle" : "circle")
+                Text(option).fontWeight(.semibold).multilineTextAlignment(.leading)
+                if item.recommended == index {
+                    TagView(text: "推奨")
+                }
+                Spacer()
+            }
+            .contentShape(Rectangle())
+            .padding(10)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(
+                        selected.contains(index) ? Theme.link : Theme.strongLine,
+                        lineWidth: selected.contains(index) ? 1.5 : 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func reply(_ answer: AttentionAnswer) {
+        Task { await model.answer(item, with: answer) }
+    }
+}

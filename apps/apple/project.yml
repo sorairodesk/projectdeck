@@ -1,0 +1,79 @@
+# ProjectDeck.xcodeproj の生成元（XcodeGen）。作り直し: apps/apple で `xcodegen generate`
+name: ProjectDeck
+options:
+  minimumXcodeGenVersion: 2.49.0
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+configFiles:
+  Debug: Signing.xcconfig
+  Release: Signing.xcconfig
+packages:
+  DeckKit:
+    path: DeckKit
+  MarkdownUI:
+    url: https://github.com/gonzalezreal/swift-markdown-ui
+    from: "2.4.1"
+targets:
+  ProjectDeck:
+    type: application
+    supportedDestinations: [iOS, macOS]
+    sources: [Shared]
+    dependencies:
+      - package: DeckKit
+      - package: MarkdownUI
+        product: MarkdownUI
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Project Deck
+        # 既定の接続先。値は Local.xcconfig の DECK_DEFAULT_ADDRESS（公開のリポジトリには入れない）。
+        DeckDefaultAddress: $(DECK_DEFAULT_ADDRESS)
+        # 暗号化していない http で常時起動のサーバー（Tailscale のアドレス）に接続する。開発版だけの設定。
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: 常時起動のサーバーの deck-service に接続します。
+        UILaunchScreen: {}
+        CFBundleURLTypes:
+          - CFBundleURLName: $(DECK_BUNDLE_PREFIX).projectdeck
+            CFBundleURLSchemes:
+              - projectdeck
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(DECK_BUNDLE_PREFIX).projectdeck.preview
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: Apple Development
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: NO
+  ProjectDeckTests:
+    type: bundle.unit-test
+    supportedDestinations: [iOS, macOS]
+    sources:
+      - Tests
+      - path: Shared/ImageProcessing.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(DECK_BUNDLE_PREFIX).projectdeck.tests
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: ""
+        BUNDLE_LOADER: ""
+  ProjectDeckUITests:
+    type: bundle.ui-testing
+    supportedDestinations: [iOS]
+    sources: [UITests]
+    dependencies:
+      - target: ProjectDeck
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(DECK_BUNDLE_PREFIX).projectdeck.uitests
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: ProjectDeck
+        GENERATE_INFOPLIST_FILE: YES
