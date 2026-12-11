@@ -841,3 +841,109 @@ async fn work_sessions_are_not_exposed() {
     assert!(received.iter().any(|e| e.contains("mine")));
     assert!(!received.iter().any(|e| e.contains("業務の件名")));
 }
+
+/// 作業用のセッションの worktree の変更。起点との分かれ目からの変更を行ごとに返し、worktree のない
+/// セッション（会話用、観測しているだけ）には返さない。
+#[tokio::test]
+async fn work_session_diff_reads_its_own_worktree() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+    git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(&["switch", "-q", "-c", "feature/x"]);
+    std::fs::write(repo.join("a.rs"), "fn a() { b(); }\n").unwrap();
+
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut idle = session(&id.0, SessionState::Idle);
+    idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    idle.role = Some(SessionRole::Work);
+    idle.cwd = Some(repo.display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(idle.clone())]);
+    // 読む場所を設定するまでは読まない。
+    error(
+        h.get(&format!("/v2/sessions/{id}/diff")).await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    let other = tempfile::tempdir().unwrap();
+    h.service
+        .enable_session_diff(deck_service::DiffPlaces {
+            roots: vec![other.path().to_path_buf()],
+            bases: Default::default(),
+        })
+        .unwrap();
+    // 置き場所の外の作業フォルダは読まない。
+    error(
+        h.get(&format!("/v2/sessions/{id}/diff")).await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    let h = harness();
+    h.service
+        .enable_session_diff(deck_service::DiffPlaces {
+            roots: vec![dir.path().to_path_buf()],
+            bases: Default::default(),
+        })
+        .unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut idle = session(&id.0, SessionState::Idle);
+    idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    idle.role = Some(SessionRole::Work);
+    idle.cwd = Some(repo.display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(idle)]);
+
+    let diff: SessionDiff = read(h.get(&format!("/v2/sessions/{id}/diff")).await).await;
+    assert_eq!(diff.session, id);
+    assert_eq!(diff.base.as_deref(), Some("origin/main"));
+    assert_eq!(diff.branch.as_deref(), Some("feature/x"));
+    assert_eq!(diff.files.len(), 1);
+    let file = &diff.files[0];
+    assert_eq!(
+        (file.path.as_str(), file.status),
+        ("a.rs", DiffFileStatus::Modified)
+    );
+    let added: Vec<_> = file.hunks[0]
+        .lines
+        .iter()
+        .filter(|line| line.kind == DiffLineKind::Added)
+        .map(|line| (line.new_line, line.text.as_str()))
+        .collect();
+    assert_eq!(added, vec![(Some(1), "fn a() { b(); }")]);
+    // 作業フォルダは応答に出さない。
+    let text = serde_json::to_string(&diff).unwrap();
+    assert!(!text.contains(&repo.display().to_string()));
+
+    let chat = h.start(SessionRole::Chat, "k2").await.session.id;
+    error(
+        h.get(&format!("/v2/sessions/{chat}/diff")).await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    h.observe_external(vec![session("ext", SessionState::Idle)]);
+    error(
+        h.get("/v2/sessions/ext/diff").await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    error(
+        h.get("/v2/sessions/none/diff").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}

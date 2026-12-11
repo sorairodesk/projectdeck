@@ -15,6 +15,9 @@ pub struct Pending {
     /// 添える画像（上げ済みのもの）。
     pub attachments: Vec<AttachmentId>,
     pub key: IdempotencyKey,
+    /// 溜めたレビューのコメントをまとめた文。取りやめても送る欄には書き戻さない（コメントは
+    /// レビューの一覧に残っていて、そこから送り直せるので、書き戻すと二重に送れてしまう）。
+    pub review: bool,
 }
 
 /// 順番待ちの一覧の取り直しで、どの応答を画面に当てるかを決める番号。
@@ -67,6 +70,17 @@ impl Outbox {
             text,
             attachments,
             key,
+            review: false,
+        });
+    }
+
+    /// 溜めたレビューのコメントをまとめた文を並べる（[`Pending::review`]）。
+    pub fn push_review(&mut self, text: String, key: IdempotencyKey) {
+        self.items.push_back(Pending {
+            text,
+            attachments: Vec::new(),
+            key,
+            review: true,
         });
     }
 
@@ -94,22 +108,30 @@ impl Outbox {
         self.failed = None;
     }
 
-    /// 送るのをやめる。残っていた文を、押した順に空行でつないで返す（送る欄に書き戻す）。
+    /// 送るのをやめる。残っていた文を、押した順に空行でつないで返す（送る欄に書き戻す）。レビューの
+    /// 文は返さない（コメントはレビューの一覧に残っている）。
     pub fn discard(&mut self) -> String {
         self.failed = None;
-        let texts: Vec<String> = self.items.drain(..).map(|p| p.text).collect();
+        let texts: Vec<String> = self
+            .items
+            .drain(..)
+            .filter(|p| !p.review)
+            .map(|p| p.text)
+            .collect();
         texts.join("\n\n")
     }
 
     /// まだ送っていない文を、押した順に空行でつないで返す（画面を移るときに、下書きとして残す）。
     /// `in_flight` なら先頭の文は送っている途中なので含めない（届いたかどうかは送りの結果で決まり、
-    /// 下書きに戻すと二重に送るおそれがある）。空の文（写真だけ）は含めない。残す文が無ければ `None`。
+    /// 下書きに戻すと二重に送るおそれがある）。空の文（写真だけ）とレビューの文は含めない。残す文が無ければ
+    /// `None`。
     pub fn unsent(&self, in_flight: bool) -> Option<String> {
         let skip = usize::from(in_flight && self.failed.is_none());
         let texts: Vec<&str> = self
             .items
             .iter()
             .skip(skip)
+            .filter(|p| !p.review)
             .map(|p| p.text.as_str())
             .filter(|text| !text.trim().is_empty())
             .collect();
@@ -221,5 +243,20 @@ mod tests {
         outbox.sent();
         outbox.sent();
         assert_eq!(outbox.unsent(false), None);
+    }
+
+    #[test]
+    fn review_texts_are_never_written_back() {
+        let mut outbox = Outbox::default();
+        outbox.push("一".into(), key("1"));
+        outbox.push_review("レビューのコメント（1件）".into(), key("2"));
+        outbox.push("三".into(), key("3"));
+        assert_eq!(outbox.unsent(false).as_deref(), Some("一\n\n三"));
+        outbox.fail("x".into());
+        assert_eq!(outbox.discard(), "一\n\n三");
+        let mut only = Outbox::default();
+        only.push_review("レビュー".into(), key("r"));
+        assert_eq!(only.unsent(false), None);
+        assert_eq!(only.discard(), "");
     }
 }

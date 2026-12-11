@@ -95,6 +95,7 @@ pub(super) fn dispatch(
         SessionRoute::CloseSession => {
             json(view::session_response(service.close_session(&session())?))
         }
+        SessionRoute::GetSessionDiff => json(service.session_diff(&session())?),
         SessionRoute::AddBinding => json(service.add_binding(body(headers, payload)?)?),
         SessionRoute::RemoveBinding => json(service.remove_binding(body(headers, payload)?)?),
     }

@@ -49,6 +49,8 @@ web-sys = { version = "0.3", features = [
     "HtmlTextAreaElement",
     "History",
     "Node",
+    # 変更の行を上下の矢印で移るときに、同じファイルの行を集める。
+    "NodeList",
     "KeyboardEvent",
     "Event",
     "EventSource",
@@ -68,6 +70,8 @@ web-sys = { version = "0.3", features = [
     "Response",
     "ScrollIntoViewOptions",
     "ScrollLogicalPosition",
+    # 文字を選んでいる間は、変更の行を押してもコメントの欄を開かない。
+    "Selection",
     "Storage",
     "Touch",
     "TouchEvent",

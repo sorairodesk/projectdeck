@@ -85,6 +85,11 @@
     "path": "/v2/sessions/{session}/close"
   },
   {
+    "method": "GET",
+    "name": "get_session_diff",
+    "path": "/v2/sessions/{session}/diff"
+  },
+  {
     "method": "POST",
     "name": "add_binding",
     "path": "/v2/bindings"

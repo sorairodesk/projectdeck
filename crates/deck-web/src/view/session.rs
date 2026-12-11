@@ -25,6 +25,7 @@ use crate::unread;
 use crate::view::attach::ConversationImage;
 use crate::view::choices::chat_markdown_view;
 use crate::view::day_break::{DayBreak, dated_rows};
+use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
@@ -181,6 +182,37 @@ where
     });
 }
 
+/// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）を出せる。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionTab {
+    Chat = 0,
+    Diff = 1,
+}
+
+/// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
+fn scroll_top(pane: Option<PaneScroll>) -> Option<f64> {
+    match pane {
+        Some(pane) => pane
+            .node
+            .try_get_untracked()
+            .flatten()
+            .map(|node| f64::from(node.scroll_top())),
+        None => page_scroll().map(|(top, _, _)| top),
+    }
+}
+
+/// 縦のスクロールを `top` へ戻す。
+fn scroll_top_to(pane: Option<PaneScroll>, top: f64) {
+    match pane {
+        Some(pane) => {
+            if let Some(node) = pane.node.try_get_untracked().flatten() {
+                node.set_scroll_top(top as i32);
+            }
+        }
+        None => scroll_to(top),
+    }
+}
+
 /// 画面に出すセッションと、その値を作った時刻。
 #[derive(Clone, PartialEq)]
 struct Info {
@@ -209,6 +241,9 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     shared.chat.update(|chat| chat.open(session.clone()));
     // 発言の「引用して返す」が、下の入力欄へ入れる口。
     crate::view::composer::ComposerSlot::provide();
+    // 変更の行へのコメント（送る前のレビュー）。端末の中にセッションごとに残す。
+    let review = ReviewDraft::new(&session);
+    let tab = RwSignal::new(SessionTab::Chat);
     let id = StoredValue::new(session);
     let alive = Arc::new(AtomicBool::new(true));
     on_cleanup({
@@ -232,6 +267,40 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         });
         listed.or_else(|| fetched.get())
     });
+    // 変更を出せるのは、Deck が持つ作業用のセッション（worktree がある）だけ。
+    let can_diff = Memo::new(move |_| {
+        info.with(|i| {
+            i.as_ref().is_some_and(|i| {
+                i.session.role == Some(SessionRole::Work) && i.session.ownership.accepts_send()
+            })
+        })
+    });
+    let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
+    // 変更は初めて開いたときに読み、そのあとはタブを替えても描いたまま隠すだけにする（開いたファイル、
+    // 横のスクロール、書きかけのコメントが残る）。
+    let diff_mounted = RwSignal::new(false);
+    Effect::new(move |_| {
+        if showing_diff.get() {
+            diff_mounted.try_set(true);
+        }
+    });
+    // タブごとの縦のスクロールの位置。替えたら、そのタブで見ていた所へ戻す。
+    let pane = use_context::<PaneScroll>();
+    let tab_tops = StoredValue::new([None::<f64>; 2]);
+    let switch_tab = move |to: SessionTab| {
+        let Some(from) = tab.try_get_untracked() else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let top = scroll_top(pane);
+        tab_tops.try_update_value(|tops| tops[from as usize] = top);
+        tab.try_set(to);
+        if let Some(Some(back)) = tab_tops.try_with_value(|tops| tops[to as usize]) {
+            request_animation_frame(move || scroll_top_to(pane, back));
+        }
+    };
     let missing = RwSignal::new(None::<String>);
     spawn_local(async move {
         match client::fetch_session(&id.get_value()).await {
@@ -310,8 +379,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }
     });
 
-    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。
-    let tail = Memo::new(move |_| {
+    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更を見ている間は追わず
+    // （読んでいる変更が下へ送られないように）、会話へ戻ったときに追いつく。
+    let tail = Memo::new(move |previous: Option<&(Option<u32>, Option<usize>)>| {
+        if showing_diff.get()
+            && let Some(previous) = previous
+        {
+            return *previous;
+        }
         shared.chat.with(|c| {
             (
                 c.messages().last().map(|m| m.seq),
@@ -426,61 +501,93 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
 
     view! {
         <SessionHead shared=shared info=info />
+        <Show when=move || can_diff.get()>
+            <div class="tabs session-tabs" role="group" aria-label="出すもの">
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Chat
+                    aria-pressed=move || (tab.get() == SessionTab::Chat).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Chat)
+                >
+                    "会話"
+                </button>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Diff
+                    aria-pressed=move || (tab.get() == SessionTab::Diff).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Diff)
+                >
+                    {move || match review.count() {
+                        0 => "変更".to_string(),
+                        count => format!("変更・コメント {count}"),
+                    }}
+                </button>
+            </div>
+        </Show>
         {move || {
             (info.with(Option::is_none))
                 .then(|| missing.get())
                 .flatten()
                 .map(|m| view! { <Notice kind=NoticeKind::Error>{format!("セッションを取得できません：{m}")}</Notice> })
         }}
-        {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("会話を取得できません：{m}")}</Notice> })}
-        <Show when=move || shared.chat.with(|c| c.has_older())>
-            <div class="actions">
-                <button type="button" disabled=move || loading_older.get() on:click=load_older>
-                    "これより前の発言を読み込む"
-                </button>
+        <Show when=move || diff_mounted.get() && can_diff.get()>
+            <div class="session-pane" hidden=move || !showing_diff.get()>
+                <SessionDiffView session=id review=review />
             </div>
         </Show>
-        {move || {
-            let (loaded, empty) = shared.chat.with(|c| (c.loaded(), c.messages().next().is_none()));
-            if !loaded && error.with(Option::is_none) {
-                view! { <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p> }.into_any()
-            } else if loaded && empty {
-                view! { <p class="weak">"まだ発言はありません。"</p> }.into_any()
-            } else {
-                ().into_any()
-            }
-        }}
-        <ol class="posts" aria-label="会話">
-            {reads::earlier_if(move || new_at.get())}
-            <For
-                each=move || all_rows.with(|rows| dated_rows(rows))
-                key=|(key, _)| key.clone()
-                children=move |(_, entry)| match entry {
-                    Dated::Day(date) => view! { <DayBreak date=date /> }.into_any(),
-                    Dated::Item(chat::Row::One((session, message))) => {
-                        let seq = message.seq;
-                        view! {
-                            {reads::break_before(move || new_at.get(), seq)}
-                            <Message shared=shared session=StoredValue::new(session) channel=channel message=message />
-                        }
-                        .into_any()
-                    }
-                    Dated::Item(chat::Row::Quiet(list)) => {
-                        let first = (list[0].0.clone(), list[0].1.seq);
-                        view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy /> }.into_any()
-                    }
-                }
-            />
+        <div class="session-pane" hidden=move || showing_diff.get()>
+            {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("会話を取得できません：{m}")}</Notice> })}
+            <Show when=move || shared.chat.with(|c| c.has_older())>
+                <div class="actions">
+                    <button type="button" disabled=move || loading_older.get() on:click=load_older>
+                        "これより前の発言を読み込む"
+                    </button>
+                </div>
+            </Show>
             {move || {
-                partial().map(|text| view! {
-                    <li class="card post">
-                        <p class="meta">"Claude・返答中"</p>
-                        {markdown_view(&text)}
-                    </li>
-                })
+                let (loaded, empty) = shared.chat.with(|c| (c.loaded(), c.messages().next().is_none()));
+                if !loaded && error.with(Option::is_none) {
+                    view! { <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p> }.into_any()
+                } else if loaded && empty {
+                    view! { <p class="weak">"まだ発言はありません。"</p> }.into_any()
+                } else {
+                    ().into_any()
+                }
             }}
-        </ol>
-        <Footer shared=shared info=info id=id refresh=refresh />
+            <ol class="posts" aria-label="会話">
+                {reads::earlier_if(move || new_at.get())}
+                <For
+                    each=move || all_rows.with(|rows| dated_rows(rows))
+                    key=|(key, _)| key.clone()
+                    children=move |(_, entry)| match entry {
+                        Dated::Day(date) => view! { <DayBreak date=date /> }.into_any(),
+                        Dated::Item(chat::Row::One((session, message))) => {
+                            let seq = message.seq;
+                            view! {
+                                {reads::break_before(move || new_at.get(), seq)}
+                                <Message shared=shared session=StoredValue::new(session) channel=channel message=message />
+                            }
+                            .into_any()
+                        }
+                        Dated::Item(chat::Row::Quiet(list)) => {
+                            let first = (list[0].0.clone(), list[0].1.seq);
+                            view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy /> }.into_any()
+                        }
+                    }
+                />
+                {move || {
+                    partial().map(|text| view! {
+                        <li class="card post">
+                            <p class="meta">"Claude・返答中"</p>
+                            {markdown_view(&text)}
+                        </li>
+                    })
+                }}
+            </ol>
+        </div>
+        <Footer shared=shared info=info id=id refresh=refresh review=review tab=tab />
     }
 }
 
@@ -862,6 +969,8 @@ fn Footer(
     info: Memo<Option<Info>>,
     id: StoredValue<SessionId>,
     refresh: Callback<()>,
+    review: ReviewDraft,
+    tab: RwSignal<SessionTab>,
 ) -> impl IntoView {
     let operable =
         Memo::new(move |_| info.with(|i| i.as_ref().map(|i| chat::can_operate(&i.session))));
@@ -884,7 +993,7 @@ fn Footer(
             </Show>
             {move || match operable.get() {
                 None => ().into_any(),
-                Some(true) => view! { <SessionComposer shared=shared info=info id=id refresh=refresh /> }.into_any(),
+                Some(true) => view! { <SessionComposer shared=shared info=info id=id refresh=refresh review=review tab=tab /> }.into_any(),
                 Some(false) => {
                     let note = if info.with_untracked(|i| {
                         i.as_ref().is_some_and(|i| i.session.role == Some(SessionRole::Coordinator))
@@ -941,6 +1050,8 @@ fn SessionComposer(
     info: Memo<Option<Info>>,
     id: StoredValue<SessionId>,
     refresh: Callback<()>,
+    review: ReviewDraft,
+    tab: RwSignal<SessionTab>,
 ) -> impl IntoView {
     use crate::composer::DraftKey;
     use crate::outbox::Outbox;
@@ -967,12 +1078,42 @@ fn SessionComposer(
     let busy = move || state.get().is_some_and(chat::is_busy);
     let ended = move || state.get().is_some_and(chat::is_ended);
 
+    // 順番待ちに入れたレビューの発言の鍵と、そこに入れたコメント。送れたら、そのコメントを外す
+    // （送っている間に足したコメントは残す）。
+    let review_sent = StoredValue::new(None::<(IdempotencyKey, Vec<u32>)>);
     let drain = move || {
+        // 送り終わる前に画面を移ると、この画面の信号は片付く。送り先と、送ったレビューのコメントの
+        // 番号は、送り始める前に持っておく。
+        let Some(session) = id.try_get_value() else {
+            return;
+        };
         drain_outbox(
             outbox,
             running,
-            move |body: String, attachments, key| async move {
-                client::send_message(&id.get_value(), &body, attachments, key).await
+            move |body: String, attachments, key: IdempotencyKey| {
+                let session = session.clone();
+                let sent = review_sent
+                    .try_with_value(|sent| match sent {
+                        Some((sent_key, ids)) if *sent_key == key => Some(ids.clone()),
+                        _ => None,
+                    })
+                    .flatten();
+                async move {
+                    let result =
+                        client::send_message(&session, &body, attachments, key.clone()).await;
+                    if result.is_ok()
+                        && let Some(ids) = sent
+                    {
+                        review_sent.try_update_value(|sent| {
+                            if sent.as_ref().is_some_and(|(sent_key, _)| *sent_key == key) {
+                                *sent = None;
+                            }
+                        });
+                        // 画面が片付いていても、保存から外す（残ると、戻ったときに二重に送れる）。
+                        review.remove_sent(&session.0, &ids);
+                    }
+                    result
+                }
             },
             Callback::new(move |_| {
                 reload.update(|n| *n = n.wrapping_add(1));
@@ -987,6 +1128,40 @@ fn SessionComposer(
         draft.clear();
         preview.set(false);
         drain();
+    });
+    // 溜めたレビューを1つの発言にして、入力欄と同じ道（順番待ち）で送る。終わったセッションと、
+    // 送っている途中（前の文の結果を待っている）には送らない。
+    let review_blocked = move || {
+        state.try_get().flatten().is_some_and(chat::is_ended)
+            || running.try_get().unwrap_or(true)
+            || !outbox.try_with(Outbox::is_empty).unwrap_or(false)
+    };
+    let send_review = Callback::new(move |()| {
+        if untrack(review_blocked) {
+            return;
+        }
+        let Some((text, ids)) = review.message() else {
+            return;
+        };
+        let key = client::new_key();
+        review_sent.try_set_value(Some((key.clone(), ids)));
+        // 取りやめても入力欄へは書き戻さない（コメントはレビューの一覧に残る）。
+        outbox.try_update(|o| o.push_review(text, key));
+        drain();
+        // 送った発言と返事が見えるよう、会話へ戻る。
+        tab.try_set(SessionTab::Chat);
+        scroll_to_bottom();
+    });
+    let review_note = Signal::derive(move || {
+        if ended() {
+            Some("このセッションは終わっているので送れません。")
+        } else if running.get() || !outbox.with(Outbox::is_empty) {
+            Some("前の文を送っている途中です。終わったら送れます。")
+        } else if busy() {
+            Some("作業中なので、送ると順番待ちに入ります。")
+        } else {
+            None
+        }
     });
     let interrupt = move |_| {
         stopping.set(true);
@@ -1006,13 +1181,25 @@ fn SessionComposer(
             reload=reload
             stuck=Signal::derive(move || ended() || state.get() == Some(SessionState::Unknown))
         />
+        <ReviewPending
+            review=review
+            can_send=Signal::derive(move || !review_blocked())
+            note=review_note
+            on_send=send_review
+        />
         <OutboxView
             outbox=outbox
             on_retry=Callback::new(move |()| {
                 outbox.update(Outbox::retry);
                 drain();
             })
-            on_discard=Callback::new(move |back: String| draft.put_back(&back))
+            on_discard=Callback::new(move |back: String| {
+                // 取りやめたレビューの文は、コメントとして一覧に残っている。
+                review_sent.try_set_value(None);
+                if !back.is_empty() {
+                    draft.put_back(&back);
+                }
+            })
         />
         <Composer
             draft=draft
