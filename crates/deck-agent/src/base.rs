@@ -50,6 +50,11 @@ pub struct LaunchSpec {
     /// 推論の強さ（`--effort`）。`None` は `claude` の既定。
     pub effort: Option<Effort>,
     pub permission_mode: Option<String>,
+    /// 権限の確認（`can_use_tool`）をリスクの段階ごとにどう扱うか。CLI が `permission_mode` と
+    /// 許可の規則で聞かないと決めた操作は Deck に届かないので、ここは届いた確認にだけ効く。既定は
+    /// すべて聞く（今までの動き）。作業用のセッションだけが使う（会話用と統括 dot は確認をすべて断る）。
+    /// `auto` は CLI の権限のモードが `default`・`acceptEdits` のときだけ効く（[`crate::RiskPolicy::action_in`]）。
+    pub risk_policy: crate::RiskPolicy,
     /// 使ってよいツール。普通の会話用では読み取りのツールだけにする。
     pub allowed_tools: Vec<String>,
     /// 起動時にシステムプロンプトの末尾に足すファイル（dot の記憶など）。中身を読んで

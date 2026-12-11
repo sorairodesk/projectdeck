@@ -412,6 +412,7 @@ mod tests {
             model: None,
             effort: None,
             permission_mode: None,
+            risk_policy: crate::RiskPolicy::default(),
             allowed_tools: vec!["Read".into()],
             system_prompt_files: vec![],
             session_id: None,

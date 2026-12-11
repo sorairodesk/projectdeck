@@ -66,6 +66,17 @@ fn permission_input(permission: &PermissionRequest) -> String {
 /// 閉じた判断待ちの答えの要約。期限で Deck が閉じたものと、前提が変わって失効させたものは、
 /// 利用者の答えと取り違えないようにそう書く。
 fn answer_summary(item: &AttentionItem) -> String {
+    // リスクの段階の設定で Deck が答えたものは、利用者の答えと取り違えないようにそう書く。
+    if item.is_by_policy() {
+        let verb = match item.answer {
+            Some(AttentionAnswer::Deny(_)) => "拒否",
+            _ => "許可",
+        };
+        return match item.risk {
+            Some(risk) => format!("{verb}（自動・{}）", risk.label()),
+            None => format!("{verb}（自動）"),
+        };
+    }
     match item.resolution {
         Some(AttentionResolution::Superseded) => "失効（前提が変わった）".into(),
         Some(AttentionResolution::Expired) => format!("{}（期限切れで既定）", answered(item)),
@@ -122,6 +133,8 @@ mod tests {
             premise: None,
             replaces: None,
             resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }
@@ -261,6 +274,26 @@ mod tests {
         assert_eq!(
             display(item).answer_summary.as_deref(),
             Some("失効（前提が変わった）")
+        );
+    }
+
+    #[test]
+    fn answer_summary_tells_policy_answers_apart() {
+        let mut item = permission("{}", None);
+        item.status = AttentionStatus::Answered;
+        item.answer = Some(AttentionAnswer::Allow(AllowAnswer { remember: false }));
+        item.risk = Some(deck_api::RiskTier::Read);
+        item.by_policy = Some(true);
+        assert_eq!(
+            display(item.clone()).answer_summary.as_deref(),
+            Some("許可（自動・読み取り）")
+        );
+        item.answer = Some(AttentionAnswer::Deny(DenyAnswer {
+            message: "断る".into(),
+        }));
+        assert_eq!(
+            display(item).answer_summary.as_deref(),
+            Some("拒否（自動・読み取り）")
         );
     }
 }

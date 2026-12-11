@@ -623,6 +623,21 @@ impl DeckStore for MemoryStore {
             .collect())
     }
 
+    fn closed_attention_by_policy(
+        &self,
+        by_policy: bool,
+        limit: u32,
+    ) -> Result<Vec<AttentionItem>, StoreError> {
+        Ok(self
+            .attention
+            .iter()
+            .rev()
+            .filter(|a| a.status != AttentionStatus::Open && a.is_by_policy() == by_policy)
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
     fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError> {
         self.state
             .reports
@@ -718,6 +733,8 @@ mod tests {
             premise: None,
             replaces: None,
             resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }

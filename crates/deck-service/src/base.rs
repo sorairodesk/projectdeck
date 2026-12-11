@@ -60,6 +60,10 @@ pub struct DefaultModels {
     /// 作業用のセッションに渡す `--permission-mode`（[`WORK_PERMISSION_MODES`] のどれか）。設定で
     /// 省くと [`DEFAULT_WORK_PERMISSION_MODE`]。`None` は渡さず、`claude` の既定にする（テスト用）。
     pub work_permission_mode: Option<String>,
+    /// 作業用のセッションの権限の確認を、リスクの段階ごとにどう扱うか（設定の `risk_policy`）。
+    /// 既定はすべて聞く（今までどおり）。`work_permission_mode` の CLI の判断が先で、CLI が Deck に
+    /// 聞いてきた確認にだけ効く。
+    pub risk_policy: deck_agent::RiskPolicy,
 }
 
 /// 作業用のセッションの権限のモードとして書ける値。`auto` は Claude Code が操作ごとに危なさを判断し、
@@ -79,6 +83,7 @@ impl Default for DefaultModels {
             work: "sonnet".into(),
             coordinator: "opus".into(),
             work_permission_mode: Some(DEFAULT_WORK_PERMISSION_MODE.into()),
+            risk_policy: deck_agent::RiskPolicy::default(),
         }
     }
 }

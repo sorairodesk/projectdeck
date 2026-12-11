@@ -330,6 +330,8 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         premise: None,
         replaces: None,
         resolution: None,
+        risk: None,
+        by_policy: None,
         display: None,
     }
 }
@@ -521,6 +523,32 @@ pub fn harness_with_accounts(
     devices: Devices,
     gh_accounts: GhAccounts,
 ) -> Harness {
+    // 作業用のセッションは権限の確認を省く設定にして、会話用には効かないことも確かめる。
+    let models = DefaultModels {
+        work_permission_mode: Some("bypassPermissions".into()),
+        ..DefaultModels::default()
+    };
+    harness_with_models(
+        store,
+        dots_dir,
+        work_folders,
+        idle_stop_secs,
+        devices,
+        gh_accounts,
+        models,
+    )
+}
+
+/// 役割ごとの既定（作業用の権限のモードとリスクの段階の扱いを含む）を決めた Harness。
+pub fn harness_with_models(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    idle_stop_secs: Option<u32>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+    models: DefaultModels,
+) -> Harness {
     let runtime = TestRuntime::default();
     let agents = SharedAgents::default();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
@@ -577,11 +605,7 @@ pub fn harness_with_accounts(
                 BindingTarget::Work(_) if work_folders => Ok(PathBuf::from("/tmp/ws-work")),
                 BindingTarget::Work(_) => Err("見本の作業にはフォルダがない".into()),
             }),
-            // 作業用のセッションは権限の確認を省く設定にして、会話用には効かないことも確かめる。
-            models: DefaultModels {
-                work_permission_mode: Some("bypassPermissions".into()),
-                ..DefaultModels::default()
-            },
+            models,
             host_names: vec!["deck-server".into()],
             dots: DotSettings {
                 dir: dots_dir.unwrap_or_else(|| home.path().join("coordinators")),

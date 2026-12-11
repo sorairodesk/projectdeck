@@ -10,6 +10,8 @@
 //! - [`IdeaDrafter`]：Idea の一言から Issue の下書きを作る。本物は [`ClaudeIdeaDrafter`]。
 //! - [`PrReviewer`]：マージキューの前の独立レビュー。PR の差分を読み、merge してよい内容かを判断する。
 //!   本物は [`ClaudePrReviewer`]。
+//! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
+//!   聞くか、断るかを決める。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod base;
@@ -21,6 +23,7 @@ mod memory;
 mod pool;
 mod process;
 mod review;
+mod risk;
 mod runtime;
 mod spec;
 #[cfg(test)]
@@ -33,5 +36,6 @@ pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;
 pub use review::*;
+pub use risk::*;
 pub use runtime::*;
 pub use spec::*;

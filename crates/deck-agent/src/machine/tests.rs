@@ -558,3 +558,225 @@ fn preview_truncates_on_char_boundary() {
     assert_eq!(text.chars().count(), 120);
     assert_eq!(truncation.unwrap().total_bytes, 363);
 }
+
+/// リスクの段階の設定を入れた作業用のセッション。作業フォルダは本物の一時フォルダ（リンクの先を確かめる）。
+fn machine_with_policy(dir: &crate::testing::TempDir, policy: crate::RiskPolicy) -> Machine {
+    let mut spec = LaunchSpec::work(dir.path());
+    spec.risk_policy = policy;
+    // `auto` は CLI が毎回聞くモードでだけ効く。
+    spec.permission_mode = Some("default".into());
+    machine_for(spec)
+}
+
+fn can_use(request_id: &str, tool: &str, input: Value) -> Value {
+    json!({
+        "type": "control_request", "request_id": request_id,
+        "request": {
+            "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "toolu_1",
+            "input": input,
+        },
+    })
+}
+
+#[test]
+fn permission_carries_its_risk_and_default_policy_still_asks() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = machine_with_policy(&dir, crate::RiskPolicy::default());
+    send(&mut machine, "read", "t1");
+    let file = dir.path().join("README.md").display().to_string();
+    let out = feed(
+        &mut machine,
+        can_use("req-1", "Read", json!({ "file_path": file })),
+    );
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Read));
+    assert_eq!(item.by_policy, None);
+    assert!(out.replies.is_empty(), "既定では聞く");
+    assert_eq!(session_of(&out).state, SessionState::WaitingPermission);
+    // 期限と期限切れの既定も、カードだけで判断できるように入る。
+    assert!(item.deadline.is_some());
+    assert_eq!(item.on_timeout, deck_api::TimeoutDefault::Cancel);
+    let out = feed(&mut machine, can_use_tool("req-2", "Bash"));
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Irreversible));
+}
+
+#[test]
+fn auto_tier_is_answered_at_once_and_recorded() {
+    let dir = crate::testing::TempDir::new();
+    let policy = crate::RiskPolicy {
+        read: crate::TierAction::Auto,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = machine_with_policy(&dir, policy);
+    send(&mut machine, "read", "t1");
+    let file = dir.path().join("README.md").display().to_string();
+    let out = feed(
+        &mut machine,
+        can_use("req-1", "Read", json!({ "file_path": file })),
+    );
+    let response = &reply(&out)["response"];
+    assert_eq!(response["request_id"], "req-1");
+    assert_eq!(response["response"]["behavior"], "allow");
+    assert_eq!(response["response"]["updatedInput"]["file_path"], file);
+    assert!(response["response"].get("updatedPermissions").is_none());
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Read));
+    assert_eq!(item.by_policy, Some(true));
+    assert!(matches!(&out.events[1], DeckEvent::AttentionResolved(r)
+        if r.id == item.id
+            && r.status == AttentionStatus::Answered
+            && r.answer == Some(AttentionAnswer::Allow(AllowAnswer { remember: false }))));
+    assert_ne!(machine.session.state, SessionState::WaitingPermission);
+    // 答えたので、あとから答えることはできない。
+    assert!(
+        machine
+            .answer_permission(
+                "req-1",
+                PermissionDecision::Allow { remember: false },
+                now()
+            )
+            .is_err()
+    );
+
+    // 同じ設定でも、元に戻せない操作は聞く。
+    let out = feed(
+        &mut machine,
+        can_use("req-2", "Bash", json!({ "command": "git push" })),
+    );
+    assert!(out.replies.is_empty());
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Irreversible));
+    assert_eq!(item.by_policy, None);
+    assert_eq!(session_of(&out).state, SessionState::WaitingPermission);
+}
+
+#[test]
+fn irreversible_is_never_auto_and_deny_tier_is_refused_and_recorded() {
+    let dir = crate::testing::TempDir::new();
+    let policy = crate::RiskPolicy {
+        read: crate::TierAction::Auto,
+        reversible_write: crate::TierAction::Auto,
+        // 設定の読み込みが断る値が紛れ込んでも、聞く。
+        irreversible: crate::TierAction::Auto,
+    };
+    let mut machine = machine_with_policy(&dir, policy);
+    send(&mut machine, "x", "t1");
+    let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
+    assert!(out.replies.is_empty(), "元に戻せない操作は自動で許可しない");
+
+    let policy = crate::RiskPolicy {
+        irreversible: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = machine_with_policy(&dir, policy);
+    send(&mut machine, "x", "t1");
+    let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
+    let response = &reply(&out)["response"]["response"];
+    assert_eq!(response["behavior"], "deny");
+    assert!(
+        response["message"]
+            .as_str()
+            .unwrap()
+            .contains("risk_policy")
+    );
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.by_policy, Some(true));
+    assert!(matches!(&out.events[1], DeckEvent::AttentionResolved(r)
+        if matches!(r.answer, Some(AttentionAnswer::Deny(_)))));
+}
+
+#[test]
+fn auto_is_ignored_unless_the_cli_asks_every_time() {
+    let dir = crate::testing::TempDir::new();
+    let file = dir.path().join("README.md").display().to_string();
+    let policy = crate::RiskPolicy {
+        read: crate::TierAction::Auto,
+        reversible_write: crate::TierAction::Auto,
+        ..crate::RiskPolicy::default()
+    };
+    let asks = |machine: &mut Machine, id: &str| {
+        let out = feed(machine, can_use(id, "Read", json!({ "file_path": file })));
+        let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+            panic!("{:?}", out.events);
+        };
+        out.replies.is_empty() && item.by_policy.is_none()
+    };
+    // 起動のモードが auto・bypassPermissions・分からないときは、auto でも聞く。
+    for mode in [Some("auto"), Some("bypassPermissions"), Some("plan"), None] {
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.risk_policy = policy;
+        spec.permission_mode = mode.map(String::from);
+        let mut machine = machine_for(spec);
+        send(&mut machine, "x", "t1");
+        assert!(asks(&mut machine, "req-1"), "{mode:?}");
+    }
+    // 起動では default でも、CLI が今は別のモードだと言えばそちらに従う。
+    let mut machine = machine_with_policy(&dir, policy);
+    feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "permissionMode": "auto" }),
+    );
+    send(&mut machine, "x", "t1");
+    assert!(asks(&mut machine, "req-1"));
+    // default・acceptEdits なら自動で答える。
+    for mode in ["default", "acceptEdits"] {
+        let mut machine = machine_with_policy(&dir, policy);
+        feed(
+            &mut machine,
+            json!({ "type": "system", "subtype": "init", "permissionMode": mode }),
+        );
+        send(&mut machine, "x", "t1");
+        assert!(!asks(&mut machine, "req-1"), "{mode}");
+    }
+    // 断るのはどのモードでも効く。
+    let mut spec = LaunchSpec::work(dir.path());
+    spec.risk_policy = crate::RiskPolicy {
+        irreversible: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    spec.permission_mode = Some("auto".into());
+    let mut machine = machine_for(spec);
+    send(&mut machine, "x", "t1");
+    let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
+    assert_eq!(reply(&out)["response"]["response"]["behavior"], "deny");
+}
+
+#[test]
+fn remote_sessions_never_auto_approve_paths() {
+    let dir = crate::testing::TempDir::new();
+    let mut spec = LaunchSpec::work(dir.path());
+    spec.risk_policy = crate::RiskPolicy {
+        read: crate::TierAction::Auto,
+        reversible_write: crate::TierAction::Auto,
+        ..crate::RiskPolicy::default()
+    };
+    spec.remote = Some(crate::RemoteHost {
+        host: HostId("laptop".into()),
+        ssh: "user@laptop".into(),
+        program: "/usr/local/bin/claude".into(),
+        keys: crate::SshKeys::default(),
+    });
+    let mut machine = machine_for(spec);
+    send(&mut machine, "x", "t1");
+    let file = dir.path().join("a.rs").display().to_string();
+    let out = feed(
+        &mut machine,
+        can_use("req-1", "Edit", json!({ "file_path": file })),
+    );
+    assert!(out.replies.is_empty());
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Irreversible));
+}

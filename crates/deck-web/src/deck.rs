@@ -239,6 +239,8 @@ mod tests {
             premise: None,
             replaces: None,
             resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }

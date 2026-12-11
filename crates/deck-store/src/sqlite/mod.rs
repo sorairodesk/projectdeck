@@ -422,6 +422,26 @@ impl DeckStore for SqliteStore {
         ids.iter().map(|id| read::attention(&tx, id)).collect()
     }
 
+    fn closed_attention_by_policy(
+        &self,
+        by_policy: bool,
+        limit: u32,
+    ) -> Result<Vec<AttentionItem>, StoreError> {
+        let tx = self.connection.unchecked_transaction()?;
+        let open = value::text(&AttentionStatus::Open)?;
+        // 印のない前の版の判断待ち（NULL）は、Deck が答えたものではない。
+        let ids = read::many(
+            &tx,
+            "SELECT a.id FROM attention a
+             LEFT JOIN attention_resolutions r ON r.rev = a.resolution_rev
+             WHERE coalesce(r.status, a.status) != ?1 AND (coalesce(a.by_policy, 0) != 0) = ?3
+             ORDER BY coalesce(a.resolution_rev, a.rev) DESC LIMIT ?2",
+            params![open, limit, by_policy],
+            |row| Ok(AttentionId(row.get(0)?)),
+        )?;
+        ids.iter().map(|id| read::attention(&tx, id)).collect()
+    }
+
     fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError> {
         let tx = self.connection.unchecked_transaction()?;
         let rev: Option<i64> = tx

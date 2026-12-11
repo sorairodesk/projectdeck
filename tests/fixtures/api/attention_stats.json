@@ -1,0 +1,144 @@
+{
+  "closed_counted": 56,
+  "closed_limit": 2000,
+  "generated_at": "2026-12-01T09:30:00Z",
+  "kinds": [
+    {
+      "counts": {
+        "approval_percent": 92,
+        "approved": 26,
+        "auto_approved": 24,
+        "auto_denied": 0,
+        "decisions": 28,
+        "denied": 2,
+        "expired": 2,
+        "median_secs": 15,
+        "open": 1,
+        "opened": 55,
+        "p90_secs": 240,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "kind": "permission"
+    },
+    {
+      "counts": {
+        "approval_percent": 100,
+        "approved": 1,
+        "auto_approved": 0,
+        "auto_denied": 0,
+        "decisions": 1,
+        "denied": 0,
+        "expired": 0,
+        "median_secs": 600,
+        "open": 1,
+        "opened": 3,
+        "p90_secs": 600,
+        "superseded": 1,
+        "withdrawn": 0
+      },
+      "kind": "decision"
+    },
+    {
+      "counts": {
+        "approved": 0,
+        "auto_approved": 0,
+        "auto_denied": 0,
+        "decisions": 0,
+        "denied": 0,
+        "expired": 0,
+        "open": 0,
+        "opened": 0,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "kind": "question"
+    },
+    {
+      "counts": {
+        "approved": 0,
+        "auto_approved": 0,
+        "auto_denied": 0,
+        "decisions": 0,
+        "denied": 0,
+        "expired": 0,
+        "open": 0,
+        "opened": 0,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "kind": "review_request"
+    },
+    {
+      "counts": {
+        "approved": 0,
+        "auto_approved": 0,
+        "auto_denied": 0,
+        "decisions": 0,
+        "denied": 0,
+        "expired": 0,
+        "open": 0,
+        "opened": 0,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "kind": "blocked"
+    }
+  ],
+  "tiers": [
+    {
+      "counts": {
+        "approval_percent": 100,
+        "approved": 20,
+        "auto_approved": 24,
+        "auto_denied": 0,
+        "decisions": 20,
+        "denied": 0,
+        "expired": 1,
+        "median_secs": 12,
+        "open": 1,
+        "opened": 46,
+        "p90_secs": 95,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "suggest_auto": true,
+      "tier": "read"
+    },
+    {
+      "counts": {
+        "approved": 0,
+        "auto_approved": 0,
+        "auto_denied": 0,
+        "decisions": 0,
+        "denied": 0,
+        "expired": 0,
+        "open": 0,
+        "opened": 0,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "suggest_auto": false,
+      "tier": "reversible_write"
+    },
+    {
+      "counts": {
+        "approval_percent": 75,
+        "approved": 6,
+        "auto_approved": 0,
+        "auto_denied": 0,
+        "decisions": 8,
+        "denied": 2,
+        "expired": 1,
+        "median_secs": 40,
+        "open": 0,
+        "opened": 9,
+        "p90_secs": 300,
+        "superseded": 0,
+        "withdrawn": 0
+      },
+      "suggest_auto": false,
+      "tier": "irreversible"
+    }
+  ]
+}

@@ -412,6 +412,14 @@ pub trait DeckStore:
     fn attention(&self, id: &AttentionId) -> Result<AttentionItem, StoreError>;
     /// 閉じた判断待ち（回答済みと取り下げ）を、閉じたのが新しいものから `limit` 件まで。
     fn closed_attention(&self, limit: u32) -> Result<Vec<AttentionItem>, StoreError>;
+    /// [`DeckStore::closed_attention`] のうち、リスクの段階の設定で Deck が聞かずに答えたもの
+    /// （`by_policy` が `true`）だけか、それ以外だけ。並びは同じで `limit` 件まで。自動の答えが多くても、
+    /// 利用者の判断を数える範囲が押し出されないように分けて読む。
+    fn closed_attention_by_policy(
+        &self,
+        by_policy: bool,
+        limit: u32,
+    ) -> Result<Vec<AttentionItem>, StoreError>;
     /// 節目の報告1件。ない ID は [`StoreError::NotFound`]。メディアの取得のたびに全状態を読まないために使う。
     fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError>;
     /// スレッドと全投稿。ない ID は [`StoreError::NotFound`]。
