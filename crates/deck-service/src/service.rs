@@ -1,0 +1,1262 @@
+//! サービスの本体（同期）。HTTP の層は [`Service`] のメソッドを呼ぶだけにする。
+//!
+//! # ロック
+//!
+//! - `runtime`：書き込みの要求と、deck-agent の出来事の取り出しを1つずつ処理する。子プロセスを
+//!   終わらせる操作は数秒かかるので、読み取りはこのロックを取らない。
+//! - `inner`：保存と取得元の状態。短い間だけ持つ。両方取るときは `runtime` が先。
+//!
+//! 出来事は `inner` を持ったまま記録して配るので、配る順は `rev` の順と一致する。
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom};
+use deck_api::*;
+use deck_sources::{
+    AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
+    SourceError, TranscriptReader, Visibility, WorkSource,
+};
+use deck_store::{
+    AttachmentStore, BoardRef, DeckStore, EventsSince, IconStore, IdeaStore, PickImageStore,
+    StoreError, StoreWrite, StoredState,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::coordinator::Dots;
+use crate::host_status::HostMonitor;
+use crate::media::{MediaError, Prepared, ReportFiles, ThreadPostFiles};
+use crate::{Clock, DefaultModels, Devices, DotSettings, WorkspaceResolver};
+
+mod activity;
+mod attachments;
+mod attention;
+mod board_sync;
+mod cloud;
+pub use cloud::{
+    BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
+    CloudReads, CommandLauncher, TokenCheck,
+};
+mod devices;
+mod doc_files;
+mod dot_go_ahead;
+mod dot_questions;
+mod dot_slack;
+pub use dot_slack::SlackAccess;
+mod dot_workers;
+mod dot_writes;
+pub(crate) use dot_writes::is_dot_write;
+pub(crate) use sessions::gh_env_for;
+mod ideas;
+mod merge_queue;
+mod permission_wait;
+
+pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
+mod lane_lock;
+mod projects;
+mod reports;
+mod revive;
+mod send_queue;
+mod sessions;
+mod settings;
+mod state;
+mod thread_chat;
+mod threads;
+mod track_order;
+mod tracks;
+mod ui_pick;
+mod vault;
+
+pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
+
+/// 会話と全体の流れの1ページと、閉じた判断待ちの一覧の上限。
+const MAX_PAGE: u32 = 200;
+/// 再接続で1度に送り直す出来事の上限。超えたら `Gap` を返し、スナップショットを取り直してもらう。
+const MAX_REPLAY: usize = 5_000;
+const REPLAY_PAGE: u32 = 500;
+/// 配信が遅れたクライアントのために残す出来事の数。あふれたら接続を閉じ、再接続で送り直す。
+const LIVE_BUFFER: usize = 1_024;
+
+/// [`Service`] が使うもの。
+pub struct Deps {
+    pub store: Box<dyn DeckStore>,
+    pub runtime: Box<dyn AgentRuntime>,
+    pub work_source: Arc<dyn WorkSource>,
+    pub agent_source: Arc<dyn AgentSource>,
+    /// 観測しているだけのセッションの会話は、ここから読む（保存には取り込まない）。
+    pub transcripts: Arc<TranscriptReader>,
+    pub clock: Arc<dyn Clock + Send + Sync>,
+    pub workspaces: WorkspaceResolver,
+    /// 起動の要求がモデルを指定しないときの既定。
+    pub models: DefaultModels,
+    /// `Host` に IP アドレスと `localhost` のほかに許す名前（MagicDNS の名前など）。
+    pub host_names: Vec<String>,
+    /// 統括 dot の設定。
+    pub dots: DotSettings,
+    /// Idea の Markdown の置き場。
+    pub ideas: IdeaStore,
+    /// Idea から Issue を作る書き込み先。
+    pub issues: GitHubIssueWriter,
+    /// Idea の一言から Issue の下書きを作る。
+    pub drafter: Arc<dyn IdeaDrafter>,
+    /// 節目の報告の動画と画像を置くフォルダ。
+    pub reports_dir: PathBuf,
+    /// 報告のファイルの合計の上限（バイト）。
+    pub reports_limit_bytes: u64,
+    /// `ffprobe` と `ffmpeg` を動かす。
+    pub media_runner: Arc<dyn CommandRunner>,
+    /// 企画のアイコンの画像を置く場所。
+    pub icons: IconStore,
+    /// 企画ごとの GitHub Projects。Track の列を変えると、ここへ書く待ちを積む。設定のない企画は入れない。
+    pub boards: HashMap<ProjectId, BoardRef>,
+    /// 列の変更を GitHub Projects へ書く。
+    pub board_writer: Arc<dyn BoardWriter>,
+    /// GitHub Projects の Status と、Issue・PR・CI の変化を読む。
+    pub board_reader: Arc<dyn BoardReader>,
+    /// `false` なら `board_writer` を呼ばず、列を書く待ちを残す。
+    pub github_projects_write: bool,
+    /// Vault で扱わないフォルダの名前（設定の `exclude_names`）。この名前の要素を通るパスは出さない。
+    pub vault_exclude_names: Vec<String>,
+    /// 開発に使う端末と、その印。新しい作業用のセッションは、印の立った端末で動かす。
+    pub devices: Devices,
+    /// GitHub の owner ごとの `gh` のアカウント（設定の `github_accounts`）。サービスの PC で起こす
+    /// セッションに、紐づけ先の owner のアカウントを `GH_CONFIG_DIR` で渡す。
+    pub gh_accounts: GhAccounts,
+}
+
+pub(crate) struct Inner {
+    pub(crate) store: Box<dyn DeckStore>,
+    /// GitHub、Claude Code の順。GitHub Projects の設定があれば、3番目に足す。
+    sources: Vec<SourceStatus>,
+    board_fetch: board_sync::BoardFetch,
+    /// 引き継ぎの途中の dot。
+    pub(crate) handing_off: HashSet<CoordinatorId>,
+    /// 子プロセスへの操作を行い終えた dot の承認待ち。
+    performed_dot_writes: HashSet<AttentionId>,
+}
+
+/// 出来事の購読。`backlog` を送ってから `live` を送る。重なりも抜けもない。
+pub struct Subscription {
+    pub backlog: Vec<EventEnvelope>,
+    pub live: broadcast::Receiver<Arc<EventEnvelope>>,
+}
+
+pub struct Service {
+    ideas: Mutex<IdeaStore>,
+    issues: GitHubIssueWriter,
+    /// Issue 化と下書きの反映は1件ずつにする（同じ Idea から2つ作らない）。
+    promotion: Mutex<()>,
+    drafter: Arc<dyn IdeaDrafter>,
+    /// 下書きは1件ずつ作る（`claude` を同時に何個も起動しない）。
+    drafting: Mutex<()>,
+    pub(crate) runtime: Mutex<Box<dyn AgentRuntime>>,
+    /// `runtime` のロックのあと、`inner` のロックの前に取る。
+    pub(crate) dots: Mutex<Dots>,
+    pub(crate) dot_settings: DotSettings,
+    /// dot が始めた・送った作業のセッション。ほかのロックを持ったまま取ってよい。
+    pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
+    pub(crate) inner: Mutex<Inner>,
+    work_source: Arc<dyn WorkSource>,
+    /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
+    works_fetched_at: Mutex<Option<Timestamp>>,
+    agent_source: Arc<dyn AgentSource>,
+    transcripts: Arc<TranscriptReader>,
+    pub(crate) clock: Arc<dyn Clock + Send + Sync>,
+    workspaces: WorkspaceResolver,
+    pub(crate) devices: Devices,
+    pub(crate) models: DefaultModels,
+    host_names: Vec<String>,
+    /// API のトークン。設定したときだけ `/v2/…` にトークンを求める。
+    api_token: std::sync::OnceLock<crate::auth::ApiToken>,
+    /// 画像と版の食い違いを防ぐため、書き込みと削除は `inner` のロックを持ったまま行う。
+    icons: IconStore,
+    /// 企画の GitHub Projects。dot の `gh` のアカウントを決めるのにも使う。
+    pub(crate) boards: HashMap<ProjectId, BoardRef>,
+    live: broadcast::Sender<Arc<EventEnvelope>>,
+    rev: AtomicI64,
+    /// 直前の取得で一覧にあった外のセッション。ほかのロックを持ったまま取ってよい。
+    listed: Mutex<HashSet<SessionId>>,
+    reports: ReportFiles,
+    thread_posts: ThreadPostFiles,
+    /// UI pick で貼った画像。
+    pick_images: PickImageStore,
+    /// 会話に添える画像。
+    attachments: AttachmentStore,
+    /// Deck の Vault（`<data_dir>/docs`）。
+    vault: vault::VaultFiles,
+    details: Mutex<HashMap<WorkRef, HeldDetail>>,
+    /// 裏で詳細を取り直している作業。
+    refreshing_details: Mutex<HashSet<WorkRef>>,
+    board_writer: Arc<dyn BoardWriter>,
+    board_reader: Arc<dyn BoardReader>,
+    /// GitHub Projects への送信と取り込みは1つずつにする。ほかのロックより先に取る。
+    board_sync: Mutex<()>,
+    /// マージキュー。設定がなければ空のまま。
+    merge_queue: std::sync::OnceLock<merge_queue::MergeQueue>,
+    /// クラウド接続。config.json の `cloud_mcp` がなければ空のまま。
+    cloud: std::sync::OnceLock<cloud::CloudAccess>,
+    /// Slack の読み取り。config.json の `slack` がなければ空のまま。
+    slack: std::sync::OnceLock<SlackAccess>,
+    /// 稼働状況を測るもの。設定しなければ、初めて要求されたときに本番のもので作る。
+    host_monitor: std::sync::OnceLock<HostMonitor>,
+    /// キューの書き込みと定期の処理を1つずつにする。`runtime` のあと、`inner` の前に取る（定期の
+    /// 処理は `runtime` を取らない）。
+    queue_lock: Mutex<()>,
+    /// キューの処理が dot へ送る知らせ。`queue_lock` を放してから送る。
+    queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
+    /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
+    pr_notices: Mutex<merge_queue::NoticeMemory>,
+    /// 書いた作業の節目（`tracks/progress.rs`）。
+    track_progress: Mutex<tracks::ProgressMemory>,
+    /// `false` なら GitHub Projects へ書かない。
+    github_projects_write: bool,
+    /// GitHub の owner ごとの `gh` のアカウント。
+    pub(crate) gh_accounts: GhAccounts,
+    /// Issue・PR・CI の変化を見つけて、まだ取り直していない。
+    works_changed: AtomicBool,
+    /// 順番待ちの発言を渡している途中（渡す処理の中から入り直さない）。
+    delivering: AtomicBool,
+    /// セッションの状態が変わってから、まだ順番待ちを渡そうとしていない。
+    queue_dirty: AtomicBool,
+    /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
+    queue_retry: Mutex<send_queue::QueueRetry>,
+    /// `shutdown` の最中。止める途中の出来事は dot に知らせない（再起動後に失敗として知らせる）。
+    pub(crate) stopping: AtomicBool,
+}
+
+/// 要求による取得で、前回の取得からこの秒数がたつまでは取り直さない。
+const REFRESH_MIN_SECS: i64 = 60;
+
+/// 取得した作業の詳細。取得には `gh` を数回呼んで数秒かかるので持っておく。
+struct HeldDetail {
+    at: Timestamp,
+    /// 取得したときに保存していた作業。定期の取得で変わっていたら、詳細も取り直す。
+    stored: WorkSummary,
+    detail: WorkDetail,
+}
+
+/// 再送の鍵と一緒に保存する値。同じ鍵を別の要求に使ったら断るために、要求も持つ。
+#[derive(Serialize, Deserialize)]
+struct Remembered {
+    request: String,
+    response: serde_json::Value,
+}
+
+pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiError {
+    ApiError {
+        kind,
+        message: message.into(),
+    }
+}
+
+pub(crate) fn not_found(what: impl std::fmt::Display) -> ApiError {
+    api_error(ApiErrorKind::NotFound, format!("{what} は見つからない"))
+}
+
+pub(crate) fn invalid(message: impl Into<String>) -> ApiError {
+    api_error(ApiErrorKind::Invalid, message)
+}
+
+fn conflict(message: impl Into<String>) -> ApiError {
+    api_error(ApiErrorKind::Conflict, message)
+}
+
+pub(crate) fn internal(error: impl std::fmt::Display) -> ApiError {
+    api_error(ApiErrorKind::Internal, error.to_string())
+}
+
+/// 外部のセッションは呼ぶ前に断るので、ここの `NotOwned` はプロセスがもうない場合になる。
+pub(crate) fn agent_error(error: AgentError) -> ApiError {
+    let kind = match error {
+        AgentError::NotOwned(_) | AgentError::Exited { .. } | AgentError::UnknownRequest(_) => {
+            ApiErrorKind::Conflict
+        }
+        AgentError::Spawn(_)
+        | AgentError::Io(_)
+        | AgentError::Protocol(_)
+        | AgentError::Draft(_)
+        | AgentError::Review(_) => ApiErrorKind::Upstream,
+    };
+    api_error(kind, error.to_string())
+}
+
+pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn upstream(error: SourceError) -> ApiError {
+    api_error(ApiErrorKind::Upstream, error.to_string())
+}
+
+/// Deck が持っているセッション。プロセスを止めてあるものも含む。
+fn held_sessions(runtime: &dyn AgentRuntime) -> Vec<SessionId> {
+    let mut held = runtime.live_sessions();
+    held.extend(runtime.parked_sessions());
+    held
+}
+
+fn is_ended(state: SessionState) -> bool {
+    matches!(state, SessionState::Done | SessionState::Failed)
+}
+
+fn page_limit(limit: u32) -> Result<u32, ApiError> {
+    if limit == 0 {
+        return Err(invalid("limit は1以上にする"));
+    }
+    Ok(limit.min(MAX_PAGE))
+}
+
+fn check_target(inner: &Inner, target: &BindingTarget) -> Result<(), ApiError> {
+    let state = inner.store.state()?;
+    let known = match target {
+        BindingTarget::Project(id) => state.projects.iter().any(|p| &p.id == id),
+        BindingTarget::Work(work) => state.works.iter().any(|w| &w.work == work),
+        BindingTarget::Track(id) => state.tracks.iter().any(|t| &t.id == id),
+    };
+    if known {
+        Ok(())
+    } else {
+        Err(api_error(
+            ApiErrorKind::NotFound,
+            "紐づけ先の企画・作業は見つからない",
+        ))
+    }
+}
+
+fn stored_project(inner: &Inner, id: &ProjectId) -> Result<ProjectSummary, ApiError> {
+    inner
+        .store
+        .state()?
+        .projects
+        .into_iter()
+        .find(|p| &p.id == id)
+        .ok_or_else(|| not_found(format!("企画 {id}")))
+}
+
+/// 書類のパスが、企画の中を指す相対パスかを確かめる。dot の入力は LLM が作るので、書類をつなぐ
+/// 要求はサービスの境界でここを通す。
+///
+/// 許すのは `/` で区切った相対パスだけにする。ここは文字列しか見ないので、書類を読む処理を足すときは、
+/// symlink を解いた実際のパスが企画の中にあるかを、読む側でも確かめる。
+pub(crate) fn check_doc_path(path: &str) -> Result<(), ApiError> {
+    let drive = matches!(path.as_bytes(), [letter, b':', ..] if letter.is_ascii_alphabetic());
+    // `%2e%2e` のような URL エンコードは、展開して読むと外を指しうる。
+    let encoded = path
+        .as_bytes()
+        .windows(3)
+        .any(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit());
+    let inside = !drive
+        && !encoded
+        && !path.contains('\\')
+        && !path.chars().any(char::is_control)
+        && path
+            .split('/')
+            .all(|part| !matches!(part.trim(), "" | "." | ".."));
+    if !inside {
+        return Err(invalid(format!(
+            "書類のパスは `/` 区切りの相対パスにする（空・`.`・`..` の要素、`\\`、ドライブ指定、制御文字、URL エンコードは使えない）: {path:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// 記録する出来事に、`freshness` の判定し直しと全体の流れの行を足す。
+fn batch(
+    inner: &Inner,
+    at: Timestamp,
+    events: Vec<DeckEvent>,
+) -> Result<Vec<DeckEvent>, StoreError> {
+    let mut batch = Vec::new();
+    for mut event in events {
+        if let DeckEvent::SessionUpdated(session) = &mut event {
+            session.freshness = Freshness::classify(session.observed.as_ref().map(|o| o.at), at);
+        }
+        let timeline = timeline_of(inner, at, &event)?;
+        batch.push(event);
+        batch.extend(timeline.into_iter().map(DeckEvent::TimelineAppended));
+    }
+    Ok(batch)
+}
+
+/// 出来事から、全体の流れに足す行を作る。当てはめる前の状態と比べる。
+fn timeline_of(
+    inner: &Inner,
+    at: Timestamp,
+    event: &DeckEvent,
+) -> Result<Vec<TimelineEntry>, StoreError> {
+    let mut lines = Vec::new();
+    // `rev` と `at` は保存が上書きする。
+    let line = |kind, summary, work, session| TimelineEntry {
+        rev: Rev(0),
+        at,
+        kind,
+        summary,
+        work,
+        session,
+    };
+    match event {
+        DeckEvent::WorkUpdated(work) => {
+            let state = inner.store.state()?;
+            // 初めて取得した作業は基準として保存するだけにし、変化として出さない。保存にない作業と、
+            // 旧データから移しただけで一度も取得していない作業（移行は `updated_at` を持たず、GitHub の
+            // 取得は必ず入れる）が当たる。
+            let Some(before) = state
+                .works
+                .iter()
+                .find(|w| w.work == work.work && w.updated_at.is_some())
+            else {
+                return Ok(lines);
+            };
+            let target = Some(work.work.clone());
+            if before.column != work.column {
+                let column = match work.column {
+                    Column::Idea => "Idea",
+                    Column::Todo => "Todo",
+                    Column::InProgress => "WIP",
+                    Column::Preview => "Preview",
+                    Column::Done => "Done",
+                };
+                lines.push(line(
+                    TimelineKind::ColumnChanged,
+                    format!("「{}」が {column} に移った", work.title),
+                    target.clone(),
+                    None,
+                ));
+            }
+            if let Some(pr) = &work.pr {
+                let before_state = before.pr.as_ref().map(|pr| pr.state);
+                if before.pr.as_ref().map(|pr| pr.number) != Some(pr.number)
+                    && pr.state != PrState::Merged
+                {
+                    lines.push(line(
+                        TimelineKind::PrOpened,
+                        format!("「{}」の PR #{} が作られた", work.title, pr.number),
+                        target.clone(),
+                        None,
+                    ));
+                }
+                if pr.state == PrState::Merged && before_state != Some(PrState::Merged) {
+                    lines.push(line(
+                        TimelineKind::PrMerged,
+                        format!("「{}」の PR #{} が merge された", work.title, pr.number),
+                        target,
+                        None,
+                    ));
+                }
+            }
+        }
+        DeckEvent::SessionUpdated(session) if matches!(session.ownership, Ownership::Owned(_)) => {
+            let state = inner.store.state()?;
+            let before = state.sessions.iter().find(|s| s.id == session.id);
+            let name = session.name.clone().unwrap_or_else(|| session.id.0.clone());
+            let id = Some(session.id.clone());
+            match before {
+                None => lines.push(line(
+                    TimelineKind::SessionStarted,
+                    format!("セッション {name} を始めた"),
+                    None,
+                    id,
+                )),
+                Some(before) if !is_ended(before.state) && is_ended(session.state) => {
+                    lines.push(line(
+                        TimelineKind::SessionEnded,
+                        format!("セッション {name} が終わった"),
+                        None,
+                        id,
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        DeckEvent::AttentionOpened(item) => lines.push(line(
+            TimelineKind::AttentionOpened,
+            format!("判断待ち: {}", item.ask),
+            item.work.clone(),
+            item.session.clone(),
+        )),
+        DeckEvent::AttentionResolved(resolved) if resolved.status == AttentionStatus::Answered => {
+            let item = inner.store.attention(&resolved.id)?;
+            lines.push(line(
+                TimelineKind::AttentionAnswered,
+                format!("回答した: {}", item.ask),
+                item.work,
+                item.session,
+            ));
+        }
+        _ => {}
+    }
+    Ok(lines)
+}
+
+impl Service {
+    /// 起動する。前の実行が持っていた子プロセスはもうないので、そのセッションは未確認に戻し、
+    /// 答えられなくなった権限の確認は閉じる。
+    pub fn new(deps: Deps) -> Result<Self, StoreError> {
+        let data_dir = deps
+            .reports_dir
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| deps.reports_dir.clone());
+        let rev = deps.store.state()?.rev;
+        let status = |source| SourceStatus {
+            source,
+            state: FetchState::NotFetched,
+            last_success_at: None,
+            message: None,
+            held_writes: None,
+        };
+        let mut sources = vec![status(SourceKind::GitHub), status(SourceKind::ClaudeCode)];
+        if !deps.boards.is_empty() {
+            let held = deps.store.outbox()?.len();
+            sources.push(SourceStatus {
+                held_writes: (!deps.github_projects_write).then(|| board_sync::count(held)),
+                ..status(SourceKind::GitHubProjects)
+            });
+        }
+        let service = Self {
+            ideas: Mutex::new(deps.ideas),
+            issues: deps.issues,
+            promotion: Mutex::default(),
+            drafter: deps.drafter,
+            drafting: Mutex::default(),
+            runtime: Mutex::new(deps.runtime),
+            dots: Mutex::default(),
+            dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
+            dot_settings: deps.dots,
+            inner: Mutex::new(Inner {
+                store: deps.store,
+                sources,
+                board_fetch: board_sync::BoardFetch::default(),
+                handing_off: HashSet::new(),
+                performed_dot_writes: HashSet::new(),
+            }),
+            work_source: deps.work_source,
+            works_fetched_at: Mutex::new(None),
+            agent_source: deps.agent_source,
+            transcripts: deps.transcripts,
+            clock: deps.clock,
+            workspaces: deps.workspaces,
+            devices: deps.devices,
+            models: deps.models,
+            host_names: deps.host_names,
+            api_token: std::sync::OnceLock::new(),
+            icons: deps.icons,
+            boards: deps.boards,
+            live: broadcast::channel(LIVE_BUFFER).0,
+            rev: AtomicI64::new(rev.0),
+            listed: Mutex::default(),
+            thread_posts: ThreadPostFiles::new(&data_dir),
+            pick_images: PickImageStore::new(data_dir.join("ui-picks")),
+            attachments: AttachmentStore::new(data_dir.join("attachments")),
+            vault: vault::VaultFiles::new(data_dir.join("docs"), deps.vault_exclude_names),
+            // スレッドの投稿のファイルも、報告の上限に一緒に数える。
+            reports: ReportFiles::new(
+                deps.reports_dir,
+                deps.reports_limit_bytes,
+                deps.media_runner,
+            )
+            .counting(data_dir.join("thread-posts")),
+            details: Mutex::default(),
+            refreshing_details: Mutex::default(),
+            board_writer: deps.board_writer,
+            board_reader: deps.board_reader,
+            board_sync: Mutex::default(),
+            merge_queue: std::sync::OnceLock::new(),
+            cloud: std::sync::OnceLock::new(),
+            slack: std::sync::OnceLock::new(),
+            host_monitor: std::sync::OnceLock::new(),
+            queue_lock: Mutex::default(),
+            queue_notes: Mutex::default(),
+            pr_notices: Mutex::default(),
+            track_progress: Mutex::default(),
+            github_projects_write: deps.github_projects_write,
+            gh_accounts: deps.gh_accounts,
+            works_changed: AtomicBool::new(false),
+            delivering: AtomicBool::new(false),
+            queue_dirty: AtomicBool::new(true),
+            queue_retry: Mutex::default(),
+            stopping: AtomicBool::new(false),
+        };
+        service.forget_owned_processes()?;
+        service.open_coordinators()?;
+        service.fail_interrupted_drafts();
+        Ok(service)
+    }
+
+    fn forget_owned_processes(&self) -> Result<(), StoreError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        for item in state.open_attention {
+            // dot の書き込みの承認待ちは CLI のプロセスを待たないので、再起動しても残す。
+            if item.kind == AttentionKind::Permission && !is_dot_write(&item.id) {
+                let resolved = AttentionResolved {
+                    id: item.id,
+                    status: AttentionStatus::Dismissed,
+                    answer: None,
+                    resolved_at: now,
+                };
+                self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved))?;
+            }
+        }
+        for mut session in state.sessions {
+            let owned = matches!(session.ownership, Ownership::Owned(_));
+            if owned && !is_ended(session.state) && session.state != SessionState::Unknown {
+                session.state = SessionState::Unknown;
+                session.observed = None;
+                self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `Host` に許す名前。
+    pub(crate) fn host_names(&self) -> &[String] {
+        &self.host_names
+    }
+
+    /// API（`/v2/…`）にトークンを求める。1回だけ設定できる。
+    pub fn enable_api_token(&self, token: crate::auth::ApiToken) -> Result<(), String> {
+        self.api_token
+            .set(token)
+            .map_err(|_| "API のトークンはもう設定してある".to_string())
+    }
+
+    /// 設定したトークン。`None` なら認証はない。
+    pub(crate) fn api_token(&self) -> Option<&crate::auth::ApiToken> {
+        self.api_token.get()
+    }
+
+    /// 出さないセッションか。観測しているだけのもののうち、除く範囲の作業フォルダのもの。
+    /// 前の版や前の設定で保存したものも、ここで隠す。
+    ///
+    /// 記録が消えると、途中で除く範囲へ移ったかを確かめられない。そのため、記録がなく直前の取得の
+    /// 一覧にもないものは、保存に残っていても出さない。
+    fn hidden(&self, session: &AgentSession) -> bool {
+        !self.hidden_among([session]).is_empty()
+    }
+
+    /// 出さないセッションの ID。記録のフォルダを読むのが1回で済むように、まとめて判定する。
+    fn hidden_among<'a>(
+        &self,
+        sessions: impl IntoIterator<Item = &'a AgentSession>,
+    ) -> HashSet<SessionId> {
+        let external: Vec<(&SessionId, Option<&str>)> = sessions
+            .into_iter()
+            .filter(|s| matches!(s.ownership, Ownership::External(_)))
+            .map(|s| (&s.id, s.cwd.as_deref()))
+            .collect();
+        let verdicts = self.transcripts.visibility(&external);
+        let listed = lock(&self.listed);
+        external
+            .iter()
+            .zip(verdicts)
+            .filter(|((id, _), verdict)| match verdict {
+                Visibility::Hidden => true,
+                Visibility::Unrecorded => !listed.contains(*id),
+                Visibility::Recorded => false,
+            })
+            .map(|((id, _), _)| (*id).clone())
+            .collect()
+    }
+
+    fn hidden_ids(&self, state: &StoredState) -> HashSet<SessionId> {
+        self.hidden_among(&state.sessions)
+    }
+
+    /// 出さないセッションは、ないものとして扱う。
+    fn find_session(&self, inner: &Inner, id: &SessionId) -> Result<AgentSession, ApiError> {
+        inner
+            .store
+            .state()?
+            .sessions
+            .into_iter()
+            .find(|s| &s.id == id && !self.hidden(s))
+            .ok_or_else(|| not_found(id))
+    }
+
+    /// 出さないセッションの出来事か。
+    fn hidden_event(&self, event: &DeckEvent, hidden: &HashSet<SessionId>) -> bool {
+        let session = match event {
+            // 出来事の中の作業フォルダは古いことがあるので、今の判定も見る。
+            DeckEvent::SessionUpdated(session) => {
+                return hidden.contains(&session.id) || self.hidden(session);
+            }
+            DeckEvent::BindingAdded(binding) | DeckEvent::BindingRemoved(binding) => {
+                Some(&binding.session)
+            }
+            DeckEvent::MessageAppended(message) => Some(&message.session),
+            DeckEvent::MessageDelta(delta) => Some(&delta.session),
+            DeckEvent::TurnFinished(turn) => Some(&turn.session),
+            DeckEvent::AttentionOpened(item) => item.session.as_ref(),
+            DeckEvent::TimelineAppended(entry) => entry.session.as_ref(),
+            DeckEvent::ProjectUpdated(_)
+            | DeckEvent::WorkUpdated(_)
+            | DeckEvent::TrackUpdated(_)
+            | DeckEvent::DotApprovalUpdated(_)
+            | DeckEvent::AttentionResolved(_)
+            | DeckEvent::ReportPosted(_)
+            | DeckEvent::Gap(_)
+            | DeckEvent::IdeaIssueSettingUpdated(_)
+            | DeckEvent::MergeQueueUpdated(_)
+            | DeckEvent::PrReviewUpdated(_)
+            | DeckEvent::SourceUpdated(_) => None,
+            DeckEvent::AgentSettingsUpdated(settings) => session_of(&settings.target),
+            DeckEvent::ThreadSessionStarted(started) => Some(&started.session),
+            DeckEvent::ThreadCreated(_)
+            | DeckEvent::ThreadPostAdded(_)
+            | DeckEvent::ThreadPostDraftUpdated(_) => None,
+        };
+        session.is_some_and(|id| hidden.contains(id))
+    }
+
+    /// 今の版番号。
+    pub fn rev(&self) -> Rev {
+        Rev(self.rev.load(Ordering::SeqCst))
+    }
+
+    /// 出来事を1件記録して配る。全体の流れの行も、同じトランザクションで足す。
+    pub(crate) fn record(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        event: DeckEvent,
+    ) -> Result<(), StoreError> {
+        let batch = batch(inner, at, vec![event])?;
+        let count = batch.len();
+        let rev = inner.store.commit(at, batch)?;
+        self.publish(inner, rev, count)
+    }
+
+    /// 記録した `count` 件（最後が `rev`）を配る。保存が上書きする値（`TimelineEntry` の `rev` など）が
+    /// あるので、記録したものを読み返す。
+    fn publish(&self, inner: &Inner, rev: Rev, count: usize) -> Result<(), StoreError> {
+        self.rev.store(rev.0, Ordering::SeqCst);
+        if count == 0 {
+            return Ok(());
+        }
+        let since = Rev(rev.0 - count as i64);
+        if let EventsSince::Events(events) = inner.store.events_since(since, count as u32)? {
+            let hidden = self.hidden_ids(&inner.store.state()?);
+            for envelope in events {
+                if self.hidden_event(&envelope.event, &hidden) {
+                    continue;
+                }
+                // 購読者がいなければ捨ててよい。
+                let _ = self.live.send(Arc::new(envelope));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- 出来事の取り出しと取得 ----
+
+    /// deck-agent の出来事を取り出して、記録して配る。ターンが終わった相手には、順番待ちの発言を渡す。
+    pub fn pump_runtime(&self) {
+        let mut runtime = lock(&self.runtime);
+        self.pump_locked(runtime.as_mut());
+        // ターンの終わりはセッションの状態の出来事で分かるので、そのときだけ渡そうとする。
+        // 渡せなかった相手のやり直しは、dot の定期整理（10秒ごと）が受け持つ。
+        if self.queue_dirty.swap(false, Ordering::SeqCst) {
+            self.deliver_queued(runtime.as_mut());
+        }
+    }
+
+    pub(crate) fn pump_locked(&self, runtime: &mut dyn AgentRuntime) {
+        let mut events: Vec<DeckEvent> = Vec::new();
+        // 続けて届いた同じターンの途中経過は、1つにまとめる。
+        for event in runtime.drain_events() {
+            match (events.last_mut(), event) {
+                (Some(DeckEvent::MessageDelta(last)), DeckEvent::MessageDelta(next))
+                    if last.session == next.session && last.turn_id == next.turn_id =>
+                {
+                    last.text.push_str(&next.text);
+                }
+                (_, event) => events.push(event),
+            }
+        }
+        self.record_events(&events);
+        // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
+        self.observe_coordinators(&events);
+        // dot が始めた作業の節目を、その dot に知らせる。
+        self.notify_dot_workers(runtime, &events);
+    }
+
+    fn record_events(&self, events: &[DeckEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event, DeckEvent::SessionUpdated(_)))
+        {
+            self.queue_dirty.store(true, Ordering::SeqCst);
+        }
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        for event in events.iter().cloned() {
+            if matches!(event, DeckEvent::MessageDelta(_)) {
+                let envelope = EventEnvelope {
+                    rev: self.rev(),
+                    at: now,
+                    event,
+                };
+                let _ = self.live.send(Arc::new(envelope));
+            } else if let Err(error) = self.record(&mut inner, now, event) {
+                // 1件の失敗で、残りの出来事を失わない。
+                eprintln!("deck-service: 出来事を記録できない: {error}");
+            }
+        }
+    }
+
+    /// `freshness` が変わったセッションを記録する。
+    pub fn refresh_freshness(&self) -> Result<(), StoreError> {
+        let now = self.clock.now();
+        self.refresh_locked(&mut lock(&self.inner), now)
+    }
+
+    fn refresh_locked(&self, inner: &mut Inner, now: Timestamp) -> Result<(), StoreError> {
+        for session in inner.store.state()?.sessions {
+            let observed_at = session.observed.as_ref().map(|o| o.at);
+            if Freshness::classify(observed_at, now) != session.freshness {
+                self.record(inner, now, DeckEvent::SessionUpdated(session))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn set_source(
+        &self,
+        inner: &mut Inner,
+        index: usize,
+        result: Result<Timestamp, &SourceError>,
+    ) -> Result<(), StoreError> {
+        let before = &inner.sources[index];
+        let next = match result {
+            Ok(at) => SourceStatus {
+                source: before.source,
+                state: FetchState::Ok,
+                last_success_at: Some(at),
+                message: None,
+                held_writes: before.held_writes,
+            },
+            Err(error) => SourceStatus {
+                source: before.source,
+                state: FetchState::Failed,
+                last_success_at: before.last_success_at,
+                message: Some(error.to_string()),
+                held_writes: before.held_writes,
+            },
+        };
+        let changed = before.state != next.state || before.message != next.message;
+        inner.sources[index] = next.clone();
+        if changed {
+            self.record(inner, self.clock.now(), DeckEvent::SourceUpdated(next))?;
+        }
+        Ok(())
+    }
+
+    /// 企画と作業を取得して、変わったものを記録する。取得中は保存のロックを持たない。
+    pub fn poll_works(&self) -> Result<(), StoreError> {
+        self.fetch_works_locked(&mut lock(&self.works_fetched_at))
+    }
+
+    /// 要求を受けて企画と作業を取り直し、取得元の状態を返す。取得中なら終わるのを待つ。
+    /// 直近 `REFRESH_MIN_SECS` 秒以内に取得していれば取り直さず、そのことを返す値の `message` に
+    /// 書く。保存している取得元の状態は変えない。
+    pub fn refresh_works(&self) -> Result<SourceStatus, StoreError> {
+        let mut fetched_at = lock(&self.works_fetched_at);
+        let fetch = fetched_at.is_none_or(|at| at.secs_until(self.clock.now()) >= REFRESH_MIN_SECS);
+        if fetch {
+            self.fetch_works_locked(&mut fetched_at)?;
+        }
+        // 画面の更新操作のあとは、作業の詳細も取り直す。
+        lock(&self.details).clear();
+        let mut status = lock(&self.inner).sources[0].clone();
+        if !fetch {
+            let skipped =
+                format!("前回の取得から{REFRESH_MIN_SECS}秒たっていないので、取り直していません");
+            status.message = Some(match status.message {
+                Some(failure) => format!("{failure}（{skipped}）"),
+                None => skipped,
+            });
+        }
+        Ok(status)
+    }
+
+    /// 企画は設定から作るので、作業の取得（`gh`）に失敗しても記録する。`gh` が応答しないときにも
+    /// 企画が state に出て、スレッドなどの企画に結びつく API が使えるようにするため（#37）。
+    /// 作業の取得の失敗は取得元の状態（`sources`）で伝える。
+    fn fetch_works_locked(&self, fetched_at: &mut Option<Timestamp>) -> Result<(), StoreError> {
+        let projects = self.work_source.fetch_projects();
+        // 企画の取得に失敗したときは、作業だけの取得もしない（企画のない作業は記録できないため）。
+        let works = match &projects {
+            Ok(_) => self.work_source.fetch_works(),
+            Err(error) => Err(error.clone()),
+        };
+        let now = self.clock.now();
+        *fetched_at = Some(now);
+        let mut inner = lock(&self.inner);
+        let projects = match projects {
+            Ok(projects) => projects,
+            Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
+        };
+        // 作業と Track も、企画を記録する前に読んだ state との違いで決める。
+        let state = inner.store.state()?;
+        self.record_projects(&mut inner, &state, now, projects.items)?;
+        let works = match works {
+            Ok(works) => works,
+            Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
+        };
+        let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
+        // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
+        let done = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
+        let moves = self.done_moves(&inner, &tracks, &done)?;
+        // PR の結びつきと Issue が閉じたことは前回の作業との違いで見るので、作業と Track は一緒に記録する。
+        let events: Vec<DeckEvent> = works
+            .items
+            .into_iter()
+            .filter(|work| !state.works.contains(work))
+            .map(DeckEvent::WorkUpdated)
+            .chain(tracks.into_iter().map(DeckEvent::TrackUpdated))
+            .collect();
+        if !events.is_empty() {
+            let events = batch(&inner, now, events)?;
+            let count = events.len();
+            let rev = inner.store.write(
+                now,
+                StoreWrite {
+                    events,
+                    moves,
+                    response: None,
+                },
+            )?;
+            self.publish(&inner, rev, count)?;
+        }
+        self.set_source(&mut inner, 0, Ok(works.at))
+    }
+
+    /// 取得した企画のうち、変わったものを記録する。
+    fn record_projects(
+        &self,
+        inner: &mut Inner,
+        state: &StoredState,
+        now: Timestamp,
+        projects: Vec<ProjectSummary>,
+    ) -> Result<(), StoreError> {
+        for mut project in projects {
+            // Active・種類・アイコンは利用者が決める値なので、取得した値で上書きしない。
+            if let Some(stored) = state.projects.iter().find(|p| p.id == project.id) {
+                project.active = stored.active;
+                project.icon_version = stored.icon_version.clone();
+                project.set_kinds(&stored.kinds);
+            }
+            if !state.projects.contains(&project) {
+                let mut events = Vec::new();
+                // 初めて取り込んだ企画だけに、承認の既定を保存する。前からある企画は変えない。
+                if !state.projects.iter().any(|p| p.id == project.id) {
+                    let approval = DotApproval::for_new_project(project.id.clone());
+                    events.push(DeckEvent::DotApprovalUpdated(approval));
+                }
+                events.insert(0, DeckEvent::ProjectUpdated(project));
+                let events = batch(inner, now, events)?;
+                let count = events.len();
+                let rev = inner.store.commit(now, events)?;
+                self.publish(inner, rev, count)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 観測しているだけのセッションを取得する。Deck が持つセッションは deck-agent の出来事が正しいので
+    /// 上書きしない。一覧から消えたセッションは残し、時間がたてば `stale` になる。
+    pub fn poll_agents(&self) -> Result<(), StoreError> {
+        let fetched = self.agent_source.fetch_sessions(self.clock.now());
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let fetched = match fetched {
+            Ok(fetched) => fetched,
+            Err(error) => return self.set_source(&mut inner, 1, Err(&error)),
+        };
+        *lock(&self.listed) = fetched.items.iter().map(|s| s.id.clone()).collect();
+        let state = inner.store.state()?;
+        for mut session in fetched.items {
+            session.freshness = Freshness::classify(session.observed.as_ref().map(|o| o.at), now);
+            let Some(before) = state.sessions.iter().find(|s| s.id == session.id) else {
+                self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
+                continue;
+            };
+            if matches!(before.ownership, Ownership::Owned(_)) {
+                continue;
+            }
+            let mut same_time = session.clone();
+            same_time.observed = before.observed.clone();
+            if &same_time != before {
+                self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
+            } else if let Some(observation) = session.observed
+                && before.observed.as_ref() != Some(&observation)
+            {
+                inner.store.observe(&session.id, observation)?;
+            }
+        }
+        self.set_source(&mut inner, 1, Ok(fetched.at))
+    }
+
+    /// Deck が持つ待機中のセッションは出来事を出さないので、持っていることを観測として記録する。
+    /// しないと `STALE_AFTER_SECS` で `stale` になる。
+    pub fn observe_owned(&self) -> Result<(), StoreError> {
+        let runtime = lock(&self.runtime);
+        let now = self.clock.now();
+        let held = held_sessions(runtime.as_ref());
+        let mut inner = lock(&self.inner);
+        for id in held {
+            let observation = SessionObservation {
+                at: now,
+                source: ObservationSource::StreamJson,
+            };
+            match inner.store.observe(&id, observation) {
+                // 起動した直後で、まだ出来事を記録していないセッション。
+                Ok(()) | Err(StoreError::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.refresh_locked(&mut inner, now)
+    }
+
+    /// 持っているセッションをすべて終わらせて、終わりを記録する。サービスを止める前に呼ぶ。
+    pub fn shutdown(&self) {
+        let mut runtime = lock(&self.runtime);
+        // 直前までの出来事を先に記録して、終わったターンを途中と数えない。
+        self.pump_locked(runtime.as_mut());
+        self.stopping.store(true, Ordering::SeqCst);
+        // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で dot に知らせる）。
+        self.record_interrupted_workers(&held_sessions(runtime.as_ref()));
+        let held = held_sessions(runtime.as_ref());
+        // まだ起動していない順番待ち（`Queued`）のセッションは、再開する会話がまだないので、終わった記録のままにする。
+        let queued: Vec<SessionId> = lock(&self.inner)
+            .store
+            .state()
+            .map(|state| {
+                state
+                    .sessions
+                    .into_iter()
+                    .filter(|s| s.state == SessionState::Queued)
+                    .map(|s| s.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in &held {
+            if let Err(error) = runtime.close(id) {
+                eprintln!("deck-service: {id} を終わらせられない: {error}");
+            }
+        }
+        self.pump_locked(runtime.as_mut());
+        // 入れ替えで閉じただけのセッションは、終わりではなく、次の起動で再開できるものとして残す。
+        let resumable: Vec<SessionId> =
+            held.into_iter().filter(|id| !queued.contains(id)).collect();
+        self.keep_resumable(&resumable);
+    }
+
+    // ---- 書き込み ----
+
+    /// 同じ鍵の再送には最初の結果を返す。失敗は覚えないので、再送でやり直せる。
+    /// `runtime` のロックを持ったまま呼ぶので、同じ鍵の要求が同時に走ることはない。
+    ///
+    /// `run` が返す出来事は、鍵と応答と同じトランザクションで記録する。子プロセスへの操作のように、
+    /// 呼んだ時点で済んでいるものは空で返す。
+    pub(crate) fn once<T: Serialize + DeserializeOwned>(
+        &self,
+        key: &IdempotencyKey,
+        request: String,
+        run: impl FnOnce() -> Result<(T, Vec<DeckEvent>), ApiError>,
+    ) -> Result<(T, bool), ApiError> {
+        if let Some(response) = Self::replay(&lock(&self.inner), key, &request)? {
+            return Ok((response, true));
+        }
+        let (response, events) = run()?;
+        let stored = Self::remembered(request, &response).map_err(internal)?;
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let batch = batch(&inner, now, events)?;
+        let count = batch.len();
+        match inner
+            .store
+            .commit_with_response(now, batch, key.clone(), stored)
+        {
+            Ok(rev) => self.publish(&inner, rev, count)?,
+            Err(error) if count > 0 => return Err(error.into()),
+            // 子プロセスへの操作は済んでいるので、鍵を記録できなくても結果は返す。
+            Err(error) => eprintln!("deck-service: 再送の鍵を記録できない: {error}"),
+        }
+        Ok((response, false))
+    }
+
+    /// この鍵で前に返した応答。鍵が別の要求のものなら `conflict`。
+    fn replay<T: DeserializeOwned>(
+        inner: &Inner,
+        key: &IdempotencyKey,
+        request: &str,
+    ) -> Result<Option<T>, ApiError> {
+        if key.0.is_empty() {
+            return Err(invalid("idempotency_key が空"));
+        }
+        let Some(stored) = inner.store.idempotent_response(key)? else {
+            return Ok(None);
+        };
+        let stored: Remembered = serde_json::from_str(&stored).map_err(internal)?;
+        if stored.request != request {
+            return Err(conflict("この idempotency_key は別の要求で使われている"));
+        }
+        serde_json::from_value(stored.response)
+            .map(Some)
+            .map_err(internal)
+    }
+
+    /// 再送の鍵と一緒に記録する値。
+    fn remembered(request: String, response: &impl Serialize) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&Remembered {
+            request,
+            response: serde_json::to_value(response)?,
+        })
+    }
+
+    pub(crate) fn fingerprint(
+        route: impl Into<Route>,
+        target: &str,
+        request: &impl Serialize,
+    ) -> String {
+        let body = serde_json::to_string(request).unwrap_or_default();
+        format!("{} {target} {body}", route.into().name())
+    }
+}
+
+pub(crate) fn media_error(error: MediaError) -> ApiError {
+    match error {
+        MediaError::Rejected(message) => invalid(message),
+        MediaError::Full(message) => api_error(ApiErrorKind::StorageFull, message),
+        MediaError::Failed(message) => internal(message),
+    }
+}
+
+/// 調べたファイルを、API で返すメディアの説明にする。
+fn media_of(prepared: &Prepared) -> ReportMedia {
+    ReportMedia {
+        kind: prepared.format.kind(),
+        content_type: prepared.format.content_type().into(),
+        size_bytes: prepared.size_bytes,
+        width: prepared.width,
+        height: prepared.height,
+    }
+}
+
+/// 時刻と乱数で作る ID。`prefix` は種類ごとの頭の文字。ファイルの置き場所の名前にもなる。
+fn new_id(prefix: &str, now: Timestamp, random: u64) -> String {
+    format!("{prefix}{:x}-{random:016x}", now.unix_secs())
+}
+
+impl Service {
+    /// 保存している企画か。
+    fn require_project(&self, project: &ProjectId) -> Result<(), ApiError> {
+        let known = lock(&self.inner).store.state()?.projects;
+        if !known.iter().any(|p| &p.id == project) {
+            return Err(not_found(project));
+        }
+        Ok(())
+    }
+}
+
+/// 答えの形が判断待ちの種類に合うかを確かめる。
+fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
+    let permission = item.kind == AttentionKind::Permission;
+    match answer {
+        AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),
+        AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) => {
+            Err(invalid("allow と deny は権限の確認にだけ使える"))
+        }
+        // 権限の確認を閉じるだけにすると、CLI が答えを待ち続ける。
+        _ if permission => Err(invalid("権限の確認には allow か deny で答える")),
+        AttentionAnswer::Choice(choice) => {
+            let mut seen = HashMap::new();
+            let in_range = choice.indexes.iter().all(|&index| {
+                (index as usize) < item.options.len() && seen.insert(index, ()).is_none()
+            });
+            let count_ok = match choice.indexes.len() {
+                0 => false,
+                1 => true,
+                _ => item.multi_select,
+            };
+            if in_range && count_ok {
+                Ok(())
+            } else {
+                Err(invalid("選択肢の指定が正しくない"))
+            }
+        }
+        AttentionAnswer::Text(text) if text.text.trim().is_empty() => Err(invalid("本文が空")),
+        AttentionAnswer::Text(_) | AttentionAnswer::Dismiss(_) => Ok(()),
+    }
+}
+
+/// 1つの先に保存したモデルと推論の強さ。値がない項目は継承する。
+#[derive(Default)]
+pub(crate) struct Chosen {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<Effort>,
+}
+
+impl Chosen {
+    pub(crate) fn saved(settings: &[AgentSettings], target: &SettingsTarget) -> Self {
+        settings
+            .iter()
+            .find(|s| &s.target == target)
+            .map(|s| Self {
+                model: s.model.clone(),
+                effort: s.effort,
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// 紐づけ先の企画。Track は `tracks` から引き、見つからなければ `None`。
+pub(crate) fn project_of<'a>(
+    target: &'a BindingTarget,
+    tracks: &'a [Track],
+) -> Option<&'a ProjectId> {
+    match target {
+        BindingTarget::Project(id) => Some(id),
+        BindingTarget::Work(work) => Some(&work.project),
+        BindingTarget::Track(id) => tracks
+            .iter()
+            .find(|track| &track.id == id)
+            .map(|track| &track.project),
+    }
+}
+
+fn session_of(target: &SettingsTarget) -> Option<&SessionId> {
+    match target {
+        SettingsTarget::Session(id) => Some(id),
+        SettingsTarget::Project(_) => None,
+    }
+}
+
+/// 起動の設定。役割は `work` か `chat`（`coordinator` は呼ぶ前に断る）。
+fn launch_spec(
+    role: SessionRole,
+    cwd: std::path::PathBuf,
+    start: StartFrom,
+    prompt: Option<String>,
+) -> LaunchSpec {
+    let mut spec = if role == SessionRole::Chat {
+        LaunchSpec::chat(cwd)
+    } else {
+        LaunchSpec::work(cwd)
+    };
+    spec.start = start;
+    spec.prompt = prompt;
+    spec
+}

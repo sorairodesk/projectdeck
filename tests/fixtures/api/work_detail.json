@@ -1,0 +1,53 @@
+{
+  "body_markdown": "## 目的\n\n段0の骨組みを作る。",
+  "fetched_at": "2026-12-01T09:28:00Z",
+  "pr": {
+    "body_markdown": "Refs #44",
+    "files": [
+      {
+        "additions": 20,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,2 @@\n+[workspace]\n+resolver = \"3\"",
+        "path": "Cargo.toml"
+      },
+      {
+        "additions": 900,
+        "deletions": 0,
+        "path": "schema/api/StateSnapshot.schema.json",
+        "truncation": {
+          "shown_chars": 0,
+          "total_bytes": 31000
+        }
+      }
+    ],
+    "pr": {
+      "ci": "passed",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "number": 50,
+      "state": "draft",
+      "url": "https://github.com/example/project-deck/pull/50"
+    },
+    "title": "refactor: Cargo workspace と deck-api を用意する"
+  },
+  "summary": {
+    "column": "in_progress",
+    "pr": {
+      "ci": "passed",
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "number": 50,
+      "state": "draft",
+      "url": "https://github.com/example/project-deck/pull/50"
+    },
+    "priority": "p1",
+    "title": "段0：Cargo workspace と deck-api",
+    "updated_at": "2026-12-01T09:20:00Z",
+    "work": {
+      "issue": 44,
+      "project": "project-deck",
+      "repo": {
+        "name": "project-deck",
+        "owner": "example"
+      }
+    }
+  }
+}

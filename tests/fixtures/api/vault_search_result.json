@@ -1,0 +1,17 @@
+{
+  "hits": [
+    {
+      "kind": "markdown",
+      "modified_at": "2026-12-08T09:30:00Z",
+      "path": "notes/merge-queue-plan.md",
+      "snippet": "# マージキューの案"
+    },
+    {
+      "kind": "image",
+      "modified_at": "2026-12-07T12:00:00Z",
+      "path": "figures/merge-queue.png"
+    }
+  ],
+  "project": "project-deck",
+  "query": "マージ キュー"
+}

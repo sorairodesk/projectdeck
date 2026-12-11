@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/projects/{project}/active` の本文。",
+  "properties": {
+    "active": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "active"
+  ],
+  "title": "SetProjectActiveRequest",
+  "type": "object"
+}

@@ -1,0 +1,20 @@
+/* マージキューの帯 */
+.queue-band { background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.queue-band-head {
+  justify-content: flex-start;
+  gap: var(--space-4);
+  width: 100%;
+  min-height: calc(var(--size-control) + var(--space-4));
+  padding: 0 var(--space-5);
+  color: var(--ink-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-card);
+}
+.queue-band-head:hover:not(:disabled) { background: var(--surface-hover); border-color: transparent; }
+.queue-band-head .glyph { color: var(--violet); }
+.queue-band-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-band-head .chip { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-band-open { flex: none; margin-left: auto; white-space: nowrap; font-size: var(--text-sm); color: var(--link); }
+.queue-band .queue-lines { margin: 0; padding: var(--space-2) var(--space-5) var(--space-5); }
+

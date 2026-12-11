@@ -1,0 +1,542 @@
+//! GitHub Projects との同期の試験。GitHub は [`FakeBoard`] に差し替える。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter};
+use deck_api::*;
+use deck_sources::fake::{FakeAgentSource, FakeBoard, FakeWorkSource};
+use deck_sources::{
+    Fetched, GitHubBoard, GitHubIssueWriter, SourceError, SystemRunner, TranscriptReader,
+    WorkSource,
+};
+use deck_store::fake::MemoryStore;
+use deck_store::{BoardMove, BoardRef, IconStore, IdeaStore, OUTBOX_MAX_ATTEMPTS, StoreWrite};
+
+use super::super::{Service, lock};
+use super::SOURCE;
+use crate::{Clock, DefaultModels, Deps, DotSettings};
+
+const T0: i64 = 1_796_117_400;
+
+fn at(unix_secs: i64) -> Timestamp {
+    Timestamp::from_unix_secs(unix_secs).unwrap()
+}
+
+struct TestClock(AtomicI64);
+
+impl Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        at(self.0.load(Ordering::SeqCst))
+    }
+}
+
+struct CountedWorks(FakeWorkSource, Arc<AtomicUsize>);
+
+impl WorkSource for CountedWorks {
+    fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
+        self.0.fetch_projects()
+    }
+
+    fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.fetch_works()
+    }
+
+    fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
+        self.0.fetch_work_detail(work)
+    }
+}
+
+fn repo() -> RepoRef {
+    RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    }
+}
+
+fn item(number: u32) -> GitHubItem {
+    GitHubItem::new(repo(), IssueNumber(number))
+}
+
+fn github_board() -> GitHubBoard {
+    GitHubBoard {
+        owner: "o".into(),
+        number: 1,
+    }
+}
+
+struct Harness {
+    service: Service,
+    board: Arc<FakeBoard>,
+    clock: Arc<TestClock>,
+    work_fetches: Arc<AtomicUsize>,
+    _home: tempfile::TempDir,
+}
+
+fn harness_with(works: Vec<WorkSummary>) -> Harness {
+    build(works, true)
+}
+
+fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
+    let home = tempfile::tempdir().unwrap();
+    let board = Arc::new(FakeBoard::default());
+    let clock = Arc::new(TestClock(AtomicI64::new(T0)));
+    let work_fetches = Arc::new(AtomicUsize::new(0));
+    let work_source = FakeWorkSource {
+        works,
+        fetched_at: Some(at(T0)),
+        ..Default::default()
+    };
+    let service = Service::new(Deps {
+        store: Box::new(MemoryStore::default()),
+        runtime: Box::new(FakeAgentRuntime::default()),
+        drafter: Arc::new(FakeIdeaDrafter::default()),
+        work_source: Arc::new(CountedWorks(work_source, work_fetches.clone())),
+        agent_source: Arc::new(FakeAgentSource::default()),
+        transcripts: Arc::new(TranscriptReader::for_home(home.path())),
+        clock: clock.clone(),
+        workspaces: Arc::new(|_, _, _| Ok(PathBuf::from("/tmp/ws"))),
+        models: DefaultModels::default(),
+        host_names: Vec::new(),
+        dots: DotSettings {
+            dir: home.path().join("coordinators"),
+            ..Default::default()
+        },
+        ideas: IdeaStore::new(home.path().join("ideas")),
+        issues: GitHubIssueWriter::new(Vec::new()),
+        reports_dir: home.path().join("reports"),
+        reports_limit_bytes: 1 << 30,
+        media_runner: Arc::new(SystemRunner::default()),
+        icons: IconStore::new(home.path().join("icons")),
+        boards: [(ProjectId("deck".into()), BoardRef::new("o", 1))].into(),
+        board_writer: board.clone(),
+        board_reader: board.clone(),
+        github_projects_write,
+        vault_exclude_names: Vec::new(),
+        devices: crate::Devices::none(),
+        gh_accounts: Default::default(),
+    })
+    .unwrap();
+    Harness {
+        service,
+        board,
+        clock,
+        work_fetches,
+        _home: home,
+    }
+}
+
+fn harness() -> Harness {
+    harness_with(Vec::new())
+}
+
+impl Harness {
+    fn set_time(&self, unix_secs: i64) {
+        self.clock.0.store(unix_secs, Ordering::SeqCst);
+        self.board.state.lock().unwrap().now = unix_secs;
+    }
+
+    /// `items` をつないだ Todo の Track を、時刻 `T0` で置く。
+    fn add_track(&self, items: &[u32]) {
+        let track = Track {
+            id: TrackId("t1".into()),
+            project: ProjectId("deck".into()),
+            title: "同期".into(),
+            column: Column::Todo,
+            priority: None,
+            tags: Vec::new(),
+            links: items
+                .iter()
+                .map(|&number| TrackLink {
+                    item: TrackItem::Issue(item(number)),
+                    origin: LinkOrigin::Manual,
+                })
+                .collect(),
+            created_at: at(T0),
+            updated_at: at(T0),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+        };
+        let mut inner = lock(&self.service.inner);
+        self.service
+            .record(&mut inner, at(T0), DeckEvent::TrackUpdated(track))
+            .unwrap();
+    }
+
+    fn track(&self) -> Track {
+        lock(&self.service.inner)
+            .store
+            .state()
+            .unwrap()
+            .tracks
+            .remove(0)
+    }
+
+    /// Deck で列を動かす（Track の API がするのと同じ書き込み）。
+    fn move_in_deck(&self, column: Column) {
+        let mut track = self.track();
+        let now = self.clock.now();
+        track.column = column;
+        track.updated_at = now;
+        let moves = track
+            .links
+            .iter()
+            .filter_map(|link| link.item.github())
+            .map(|item| BoardMove {
+                board: BoardRef::new("o", 1),
+                item: item.clone(),
+                column,
+            })
+            .collect();
+        lock(&self.service.inner)
+            .store
+            .write(
+                now,
+                StoreWrite {
+                    events: vec![DeckEvent::TrackUpdated(track)],
+                    moves,
+                    response: None,
+                },
+            )
+            .unwrap();
+    }
+
+    /// GitHub の画面で Status を変える。
+    fn move_on_github(&self, number: u32, column: Column, unix_secs: i64) {
+        self.board.state.lock().unwrap().put(
+            &github_board(),
+            &item(number),
+            Some(column),
+            unix_secs,
+        );
+    }
+
+    fn written(&self) -> Vec<(u32, Column)> {
+        self.board
+            .state
+            .lock()
+            .unwrap()
+            .writes
+            .iter()
+            .map(|(_, item, column)| (item.number().0, *column))
+            .collect()
+    }
+
+    fn pending(&self) -> Vec<(u32, u32)> {
+        lock(&self.service.inner)
+            .store
+            .outbox()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.item.number().0, entry.attempts))
+            .collect()
+    }
+
+    fn source(&self) -> SourceStatus {
+        lock(&self.service.inner).sources[SOURCE].clone()
+    }
+
+    fn sync(&self) {
+        self.service.send_board_moves().unwrap();
+        self.service.fetch_boards().unwrap();
+    }
+}
+
+#[test]
+fn deck_moves_are_sent_to_every_linked_item() {
+    let h = harness();
+    h.add_track(&[1, 2]);
+    h.move_in_deck(Column::Preview);
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Preview), (2, Column::Preview)]);
+    assert!(h.pending().is_empty());
+    assert_eq!(h.source().state, FetchState::Ok);
+}
+
+#[test]
+fn failed_moves_are_retried_later_and_shown() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_in_deck(Column::Preview);
+    h.board.state.lock().unwrap().fail_writes = Some(SourceError::Failed("壊れた".into()));
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.pending(), [(1, 1)]);
+    let source = h.source();
+    assert_eq!(source.state, FetchState::Failed);
+    assert!(source.message.unwrap().contains("壊れた"));
+
+    // 次の時刻の前は送らない。
+    h.board.state.lock().unwrap().fail_writes = None;
+    h.set_time(T0 + 29);
+    h.service.send_board_moves().unwrap();
+    assert!(h.written().is_empty());
+    h.set_time(T0 + 30);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::Preview)]);
+    assert!(h.pending().is_empty());
+    assert_eq!(h.source().message, None);
+}
+
+#[test]
+fn exhausted_quota_waits_without_counting_an_attempt() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_in_deck(Column::Preview);
+    h.board.state.lock().unwrap().fail_quota = Some(SourceError::Failed("利用枠".into()));
+    h.sync();
+    assert_eq!(h.pending(), [(1, 0)]);
+    assert_eq!(h.board.state.lock().unwrap().fetches, 0);
+    assert_eq!(h.source().state, FetchState::Failed);
+}
+
+#[test]
+fn github_changes_are_imported_when_nothing_is_pending() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_on_github(1, Column::Todo, T0 - 100);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    let rev = h.service.rev();
+
+    h.set_time(T0 + 100);
+    h.move_on_github(1, Column::InProgress, T0 + 90);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::InProgress);
+    assert_eq!(h.track().updated_at, at(T0 + 100));
+    assert!(h.service.rev() > rev);
+    assert!(h.written().is_empty());
+    // 同じ値をもう一度取得しても、何も書かない。
+    let rev = h.service.rev();
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.service.rev(), rev);
+}
+
+#[test]
+fn an_item_seen_for_the_first_time_does_not_override_a_newer_track() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_on_github(1, Column::Done, T0 - 1);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+}
+
+#[test]
+fn deck_wins_while_a_move_is_pending() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_on_github(1, Column::Todo, T0 - 100);
+    h.service.fetch_boards().unwrap();
+    h.move_in_deck(Column::Preview);
+    h.set_time(T0 + 10);
+    h.move_on_github(1, Column::Done, T0 + 5);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Preview);
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Preview)]);
+    assert_eq!(h.track().column, Column::Preview);
+}
+
+/// 諦めるまで送って失敗させる。
+fn give_up(h: &Harness) {
+    h.board.state.lock().unwrap().fail_writes = Some(SourceError::Failed("壊れた".into()));
+    for attempt in 1..=i64::from(OUTBOX_MAX_ATTEMPTS) {
+        h.set_time(T0 + attempt * 3_600);
+        h.service.send_board_moves().unwrap();
+    }
+    h.board.state.lock().unwrap().fail_writes = None;
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+}
+
+#[test]
+fn after_giving_up_only_newer_github_changes_are_imported() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_on_github(1, Column::Todo, T0 - 100);
+    h.service.fetch_boards().unwrap();
+    h.move_in_deck(Column::Preview);
+    give_up(&h);
+    h.set_time(T0 + 100_000);
+    h.service.send_board_moves().unwrap();
+    assert!(h.written().is_empty());
+    assert!(h.source().message.unwrap().contains("再試行をやめた"));
+    // Deck の変更より古い GitHub の変更は取り込まない。
+    h.move_on_github(1, Column::Idea, T0 - 1);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Preview);
+    // 同じ秒なら GitHub を採り、諦めた待ちは消す。
+    h.move_on_github(1, Column::Done, T0);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Done);
+    assert!(h.pending().is_empty());
+    assert_eq!(h.source().message, None);
+}
+
+#[test]
+fn the_newest_change_wins_and_the_other_items_are_rewritten() {
+    let h = harness();
+    h.add_track(&[1, 2, 3]);
+    for number in [1, 2] {
+        h.move_on_github(number, Column::Todo, T0 - 100);
+    }
+    h.service.fetch_boards().unwrap();
+    h.set_time(T0 + 100);
+    h.move_on_github(1, Column::InProgress, T0 + 10);
+    h.move_on_github(2, Column::Preview, T0 + 20);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Preview);
+    // Project に入っていない 3 は足さない。
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Preview)]);
+    assert_eq!(h.track().column, Column::Preview);
+}
+
+#[test]
+fn a_changed_pull_request_refetches_works_at_most_once_a_minute() {
+    let work = WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "PR のある作業".into(),
+        column: Column::Preview,
+        priority: None,
+        tags: Vec::new(),
+        pr: Some(PrRef {
+            number: 10,
+            url: "https://github.com/o/r/pull/10".into(),
+            state: PrState::Open,
+            head_sha: Some("abc".into()),
+            ci: None,
+        }),
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    h.service.poll_github_changes().unwrap();
+    assert_eq!(
+        h.board.state.lock().unwrap().heads,
+        [(repo(), "abc".into())]
+    );
+    h.board.state.lock().unwrap().changed = true;
+    h.service.poll_github_changes().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), 1);
+    // 直前の取得から1分がたったら、見つけた変化の分を取り直す。
+    h.set_time(T0 + 60);
+    h.service.poll_github_changes().unwrap();
+    h.service.poll_github_changes().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn retries_slow_down_to_an_hour() {
+    let delays: Vec<i64> = (0..OUTBOX_MAX_ATTEMPTS).map(super::retry_after).collect();
+    assert_eq!(delays[..4], [30, 60, 120, 240]);
+    assert_eq!(delays[7..], [3_600; 5]);
+}
+
+/// 書き込みを止めた設定。
+fn read_only() -> Harness {
+    build(Vec::new(), false)
+}
+
+#[test]
+fn writes_are_held_in_the_outbox_while_disabled() {
+    let mut h = read_only();
+    assert_eq!(h.source().held_writes, Some(0));
+    h.add_track(&[1]);
+    h.move_in_deck(Column::Preview);
+    h.service.send_board_moves().unwrap();
+    assert!(h.written().is_empty());
+    // 試行の回数は数えない。
+    assert_eq!(h.pending(), [(1, 0)]);
+    let source = h.source();
+    assert_eq!(source.held_writes, Some(1));
+    assert_eq!(source.message, None);
+    assert_ne!(source.state, FetchState::Failed);
+    // 有効にして起動し直すと、残っていた待ちを送る。
+    h.service.github_projects_write = true;
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::Preview)]);
+    assert!(h.pending().is_empty());
+}
+
+#[test]
+fn imports_continue_without_rewriting_other_items_while_disabled() {
+    let mut h = read_only();
+    h.add_track(&[1, 2]);
+    for number in [1, 2] {
+        h.move_on_github(number, Column::Todo, T0 - 100);
+    }
+    h.sync();
+    h.set_time(T0 + 100);
+    h.move_on_github(2, Column::Preview, T0 + 20);
+    h.sync();
+    assert_eq!(h.track().column, Column::Preview);
+    assert!(h.pending().is_empty());
+    assert!(h.written().is_empty());
+    assert_eq!(h.source().state, FetchState::Ok);
+    assert_eq!(h.source().held_writes, Some(0));
+    // 有効にしたあとも、止めている間に取得した値は変化とみなさず、書き直さない。
+    h.service.github_projects_write = true;
+    h.sync();
+    h.sync();
+    assert!(h.written().is_empty());
+}
+
+#[test]
+fn read_failures_are_shown_while_writes_are_disabled() {
+    let h = read_only();
+    h.add_track(&[1]);
+    h.board.state.lock().unwrap().fail_quota = Some(SourceError::Failed("利用枠".into()));
+    h.sync();
+    let source = h.source();
+    assert_eq!(source.state, FetchState::Failed);
+    assert_eq!(source.held_writes, Some(0));
+}
+
+/// 閉じた Issue の Track は Done になり、Project でまだ Done でない項目にだけ Done を書く。
+#[test]
+fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet() {
+    let work = |issue: u32, column: Column| WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(issue),
+        },
+        title: format!("#{issue}"),
+        column,
+        priority: None,
+        tags: Vec::new(),
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work(1, Column::Done), work(2, Column::Done)]);
+    h.add_track(&[1, 2]);
+    {
+        let mut inner = lock(&h.service.inner);
+        for issue in [1, 2] {
+            let before = DeckEvent::WorkUpdated(work(issue, Column::InProgress));
+            h.service.record(&mut inner, at(T0), before).unwrap();
+        }
+    }
+    // #2 は GitHub Projects の自動化などで、もう Done になっている。
+    h.move_on_github(2, Column::Done, T0 - 1);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+
+    h.set_time(T0 + 10);
+    h.service.poll_works().unwrap();
+    let track = h.track();
+    assert_eq!(track.column, Column::Done);
+    assert_eq!(track.updated_at, at(T0 + 10));
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Done)]);
+    assert_eq!(h.track().column, Column::Done);
+}

@@ -1,0 +1,95 @@
+{
+  "coordinator": {
+    "context_tokens": 42000,
+    "generation": 3,
+    "handing_off": false,
+    "housekeeping": {
+      "every_secs": 86400,
+      "on_tokens": 150000
+    },
+    "id": "projectdeck-dot",
+    "idle_shutdown_after_secs": 1800,
+    "last_handoff_at": "2026-12-01T06:00:00Z",
+    "name": "Project Deck の dot",
+    "scope": [
+      "project-deck"
+    ],
+    "session": "c0ffee00-1111-4222-8333-444455556666"
+  },
+  "last_handoff": {
+    "at": "2026-12-01T06:00:00Z",
+    "changes": [
+      "docs/architecture.md を足した"
+    ],
+    "decided": [
+      "段0 を先に入れる"
+    ],
+    "done": [
+      "Issue #44 を作った"
+    ],
+    "open": [
+      "段1 の担当を決める"
+    ],
+    "policies": [
+      "develop へは squash merge"
+    ],
+    "purpose": [
+      "段1 を作る"
+    ],
+    "unknowns": [
+      "swift test を CI で回せるか"
+    ],
+    "verification": [
+      "cargo test は通った"
+    ]
+  },
+  "memory": [
+    {
+      "at": "2026-12-01T05:00:00Z",
+      "kind": "decision",
+      "source": "Issue #44",
+      "text": "deck-api の整数は u32 と i64 にそろえる"
+    }
+  ],
+  "sessions": [
+    {
+      "generation": 3,
+      "session": "c0ffee00-1111-4222-8333-444455556666",
+      "started_at": "2026-12-01T06:00:00Z"
+    },
+    {
+      "ended_at": "2026-12-01T06:00:00Z",
+      "generation": 2,
+      "handoff": {
+        "at": "2026-12-01T06:00:00Z",
+        "changes": [
+          "docs/architecture.md を足した"
+        ],
+        "decided": [
+          "段0 を先に入れる"
+        ],
+        "done": [
+          "Issue #44 を作った"
+        ],
+        "open": [
+          "段1 の担当を決める"
+        ],
+        "policies": [
+          "develop へは squash merge"
+        ],
+        "purpose": [
+          "段1 を作る"
+        ],
+        "unknowns": [
+          "swift test を CI で回せるか"
+        ],
+        "verification": [
+          "cargo test は通った"
+        ]
+      },
+      "reason": "daily",
+      "session": "beefbeef-1111-4222-8333-444455556666",
+      "started_at": "2026-11-30T06:00:00Z"
+    }
+  ]
+}

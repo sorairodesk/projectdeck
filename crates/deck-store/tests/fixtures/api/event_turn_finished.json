@@ -1,0 +1,20 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "duration_ms": 18250,
+      "is_error": false,
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "stop_reason": "end_turn",
+      "turn_id": "turn-5",
+      "usage": {
+        "cache_read_tokens": 56000,
+        "cost_usd": 0.0425,
+        "input_tokens": 1200,
+        "output_tokens": 340
+      }
+    },
+    "kind": "turn_finished"
+  },
+  "rev": 1208
+}

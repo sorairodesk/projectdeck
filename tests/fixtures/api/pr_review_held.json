@@ -1,0 +1,21 @@
+{
+  "base": "develop",
+  "head_sha": "7b6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a",
+  "id": "rv6930f1b0-2a3b4c5d6e7f8091",
+  "judgment": "本文に #134 のあとで入れるとあり、#134 がまだ merge されていない。",
+  "message": "bot が今は入れないと判断した。少しして判断し直す",
+  "pr": {
+    "number": 136,
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  },
+  "project": "project-deck",
+  "review": "目的どおりの小さな変更で、テストもある。",
+  "started_at": "2026-12-01T09:12:00Z",
+  "state": "held",
+  "title": "通知をまとめる",
+  "updated_at": "2026-12-01T09:16:00Z",
+  "url": "https://github.com/example/project-deck/pull/136"
+}

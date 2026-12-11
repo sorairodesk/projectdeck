@@ -1,16 +1,65 @@
-//! HTTP API の本体。書き込むのはこの crate だけで、deck-store・deck-sources・deck-agent を束ねる実行の窓口になる。
+//! HTTP API（`deck_api::Route`）。書き込むのはこの crate だけで、deck-store・deck-sources・
+//! deck-agent を束ねる実行の窓口になる。
 //!
-//! 移植中の骨格。実装はモジュール単位で移していく。
+//! - [`Service`]：同期の本体。保存・子プロセス・取得元を trait 越しに使い、出来事を記録して配る。
+//! - [`router`]：HTTP の層（axum）。[`serve`] で待ち受ける。
+//! - [`spawn_background`]：出来事の取り出しと取得元の定期取得。
+//! - [`HostMonitor`]：サービスの PC の稼働状況（`GET /v2/host-status`）を、呼ばれたときに測る。
+//! - [`OrcaService`]：Orca の窓（`/v2/orca/*`、読み取りだけ）。[`router_with_orca`] で足す。
+//! - 本番の起動は `src/bin/deck-service.rs`。設定は [`FileConfig`]、作業フォルダは [`Workspaces`]。
+//! - 統括 dot（`/v2/coordinators`）は [`DotSettings`] で設定する。dot が Deck を読み書きする MCP は
+//!   [`mcp_router`] を loopback で待ち受ける。書き込みの承認は `POST /v2/dot-approvals` で設定する。
+//! - Claude Duet の窓口（[`DuetGateway`]）：`claude remote-control` を起こして保ち、Duet から Deck を
+//!   読んで dot に送れるようにする。設定は [`FileConfig`] の `duet_gateway`。
+//! - クラウド接続：クラウドのエージェントに、印を付けた Track の分だけ Deck の MCP を使わせる。
+//!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
 
-/// 骨格がビルドできることの確認用。
-pub fn placeholder() -> &'static str {
-    "deck-service"
-}
+mod activity;
+mod agents;
+mod attention;
+mod auth;
+mod base;
+mod cloud;
+mod config;
+mod coordinator;
+mod devices;
+mod duet;
+mod host_status;
+mod http;
+mod limits;
+mod mcp;
+mod media;
+mod orca;
+mod progress;
+mod service;
+mod tunnel;
+mod view;
+mod web;
+mod workspace;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder_returns_crate_name() {
-        assert_eq!(super::placeholder(), "deck-service");
-    }
-}
+pub use auth::ApiToken;
+pub use base::*;
+pub use cloud::{CLOUD_MCP_PATH, cloud_router};
+pub use config::{
+    BoardSettings, CloudMcpConfig, CoordinatorSettings, DEFAULT_ORCA_PROGRAM, DeviceConfig,
+    DuetGatewayConfig, FileConfig, MergeQueueSettings, OrcaSettings, ProjectSettings,
+};
+pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
+pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
+pub use duet::{
+    DEFAULT_DUET_NAME, DEFAULT_DUET_PERMISSION_MODE, DUET_PERMISSION_MODES, DuetGateway,
+    DuetGatewaySettings,
+};
+pub use host_status::{HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe};
+pub use http::{router, router_with_orca, router_with_web, serve, spawn_background};
+pub use mcp::{DUET_MCP_PATH, mcp_router};
+pub use orca::OrcaService;
+pub use service::{
+    BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
+    CloudReads, CommandLauncher, Deployer, Deps, MergeQueue, QueueRepo, RunningRelease, Service,
+    SlackAccess, Subscription, SystemDeployer, TokenCheck,
+};
+pub use workspace::{Shell, Workspaces};
+// 判断待ちをスマホに知らせる。
+pub use config::NtfyConfig;
+pub use devices::push::{Ntfy, NtfySettings, spawn_push};

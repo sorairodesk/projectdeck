@@ -1,0 +1,278 @@
+//! チャットの右に置く欄。全体の流れ（新しい出来事）と判断待ちを並べ、判断待ちはその場で答えられる。
+//!
+//! 中身は「全体の流れ」と「判断待ち」のタブと同じ値を使う。判断待ちはスナップショットから、
+//! 全体の流れは最初のページを取ってストリームで届いた行を足す。省通信の間は取り直さない。
+//! 畳んだことはブラウザに覚える。
+
+use std::cmp::Reverse;
+
+use deck_api::{AttentionId, AttentionItem};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::sync::Shared;
+use crate::timeline::Timeline;
+use crate::view::answer::AnswerPanel;
+use crate::view::attention::display;
+use crate::view::parts::ColumnHeading;
+use crate::view::time::now;
+use crate::view::timeline_page::TimelineRow;
+use crate::{browser, cards, client, route};
+
+/// 欄に出す判断待ちの件数。残りは「判断待ち」のタブで読む。
+const RAIL_ASKS: usize = 5;
+/// 欄に出す出来事の件数。
+const RAIL_EVENTS: usize = 12;
+
+/// 畳んでいるかを持つ。画面を移っても同じ値を使う。
+#[derive(Clone, Copy)]
+pub struct RailState {
+    pub hidden: RwSignal<bool>,
+}
+
+impl RailState {
+    pub fn new() -> Self {
+        Self {
+            hidden: RwSignal::new(browser::stored_side_rail_hidden()),
+        }
+    }
+
+    fn set_hidden(self, hidden: bool) {
+        browser::store_side_rail_hidden(hidden);
+        self.hidden.set(hidden);
+    }
+}
+
+/// チャットの画面と右の欄を横に並べる。欄を畳んでいる間は、開くボタンだけを右に置く。
+#[component]
+pub fn WithSideRail(shared: Shared, state: RailState, children: Children) -> impl IntoView {
+    view! {
+        <div class="with-rail" class:rail-hidden=move || state.hidden.get()>
+            <div class="rail-main">{children()}</div>
+            <Show
+                when=move || !state.hidden.get()
+                fallback=move || view! {
+                    <div class="side-rail-closed">
+                        <button
+                            type="button"
+                            class="rail-toggle"
+                            title="全体の流れと判断待ちを右に出す"
+                            data-ui="side-rail-open"
+                            on:click=move |_| state.set_hidden(false)
+                        >
+                            "全体の流れと判断待ち"
+                        </button>
+                    </div>
+                }
+            >
+                <aside class="side-rail" aria-label="全体の流れと判断待ち" data-ui="side-rail">
+                    <div class="rail-head">
+                        <button
+                            type="button"
+                            class="rail-toggle"
+                            title="右の欄を畳む"
+                            data-ui="side-rail-close"
+                            on:click=move |_| state.set_hidden(true)
+                        >
+                            "畳む"
+                        </button>
+                    </div>
+                    <RailAttention shared=shared />
+                    <RailTimeline shared=shared />
+                </aside>
+            </Show>
+        </div>
+    }
+}
+
+/// 判断待ち。新しい順に数件を出し、行を押すと下で答えられる。
+#[component]
+fn RailAttention(shared: Shared) -> impl IntoView {
+    let items = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().map(|s| {
+                let mut items: Vec<(AttentionItem, String)> = s
+                    .attention
+                    .iter()
+                    .map(|item| (item.clone(), cards::attention_origin(s, item)))
+                    .collect();
+                items.sort_by_key(|(item, _)| Reverse(item.created_at));
+                items
+            })
+        })
+    });
+    let count = Signal::derive(move || items.with(|items| items.as_ref().map_or(0, Vec::len)));
+    let open = RwSignal::new(None::<AttentionId>);
+    let shown = move || {
+        items.with(|items| {
+            items
+                .as_ref()
+                .map(|items| items.iter().take(RAIL_ASKS).cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    };
+    let rest = move || count.get().saturating_sub(RAIL_ASKS);
+    view! {
+        <section class="rail-section" aria-label="判断待ち">
+            <ColumnHeading name="判断待ち" class="ses-waiting" count=count />
+            {move || {
+                items.with(|items| match items {
+                    None => Some("読み込み中…"),
+                    Some(items) if items.is_empty() => Some("判断待ちはありません。"),
+                    Some(_) => None,
+                })
+                .map(|text| view! { <p class="weak">{text}</p> })
+            }}
+            <ul class="attention-items">
+                <For
+                    each=shown
+                    key=|(item, _)| item.id.clone()
+                    children=move |(item, origin)| view! { <RailAsk item=item origin=origin open=open /> }
+                />
+            </ul>
+            <span class="rail-more">
+                {move || (rest() > 0).then(|| view! { <span class="weak">{format!("ほか {} 件", rest())}</span> })}
+                <a href=route::ATTENTION_HREF>"判断待ちを開く"</a>
+            </span>
+        </section>
+    }
+}
+
+/// 判断待ち1件。押すと回答の欄を開き、もう一度押すと閉じる。
+#[component]
+fn RailAsk(
+    item: AttentionItem,
+    origin: String,
+    open: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    let shown = display(&item);
+    let meta = format!(
+        "{}{origin}・{}",
+        shown.kind_label,
+        cards::ago(item.created_at, now())
+    );
+    let id = item.id.clone();
+    let key = id.0.clone();
+    let on = {
+        let id = id.clone();
+        move || open.with(|open| open.as_ref() == Some(&id))
+    };
+    let toggle = {
+        let id = id.clone();
+        move |_| {
+            open.update(|open| {
+                *open = if open.as_ref() == Some(&id) {
+                    None
+                } else {
+                    Some(id.clone())
+                }
+            })
+        }
+    };
+    let answer = {
+        let on = on.clone();
+        move || on().then(|| view! { <div class="card"><AnswerPanel item=item.clone() /></div> })
+    };
+    view! {
+        <li>
+            <button
+                type="button"
+                class="plate attention-item ses-waiting"
+                class:on=on.clone()
+                aria-expanded=move || on().to_string()
+                data-ui="side-rail-ask"
+                data-ui-key=key
+                on:click=toggle
+            >
+                <span class="weak">{meta}</span>
+                <span class="attention-ask">{shown.title}</span>
+                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+            </button>
+            {answer}
+        </li>
+    }
+}
+
+/// 全体の流れ。新しい出来事を数件出す。全体を取り直した（途中が抜けた）ときだけ取り直す。
+#[component]
+fn RailTimeline(shared: Shared) -> impl IntoView {
+    let live = shared.timeline;
+    let list = RwSignal::new(None::<Timeline>);
+    let error = RwSignal::new(None::<String>);
+    let loaded = RwSignal::new(0_u32);
+    let generation = Memo::new(move |_| live.with(|live| live.generation));
+    let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+
+    let load_first = move || {
+        let wanted = live.with_untracked(|live| live.generation);
+        spawn_local(async move {
+            let result = client::fetch_timeline(None).await;
+            if list.is_disposed() || live.with_untracked(|live| live.generation) != wanted {
+                return;
+            }
+            match result {
+                Ok(page) => {
+                    let mut timeline = Timeline::new(page);
+                    live.with_untracked(|live| timeline.merge(&live.entries));
+                    list.set(Some(timeline));
+                    loaded.set(wanted);
+                    error.set(None);
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+        });
+    };
+    Effect::new(move |_| {
+        let current = generation.get();
+        if current == 0 || current == loaded.get_untracked() {
+            return;
+        }
+        // 省通信の間は、一度取れていれば取り直さない。
+        if saver.get() && list.with_untracked(Option::is_some) {
+            return;
+        }
+        load_first();
+    });
+    Effect::new(move |_| {
+        live.with(|live| {
+            list.update(|list| {
+                if let Some(list) = list {
+                    list.merge(&live.entries);
+                }
+            });
+        });
+    });
+    let rows = move || {
+        list.with(|list| {
+            list.as_ref()
+                .map(|list| list.latest(RAIL_EVENTS).to_vec())
+                .unwrap_or_default()
+        })
+    };
+    let status = move || {
+        if let Some(error) = error.get() {
+            return Some(format!("取れません：{error}"));
+        }
+        list.with(|list| match list {
+            None => Some("読み込み中…".to_owned()),
+            Some(list) if list.entries().is_empty() => Some("まだ出来事がありません。".to_owned()),
+            Some(_) => None,
+        })
+    };
+    view! {
+        <section class="rail-section" aria-label="全体の流れ">
+            <h2 class="rail-title">"全体の流れ"</h2>
+            {move || status().map(|text| view! { <p class="weak">{text}</p> })}
+            <ul class="rail-events" aria-label="出来事">
+                <For
+                    each=rows
+                    key=|entry| entry.rev.0
+                    children=move |entry| view! { <TimelineRow shared=shared entry=entry /> }
+                />
+            </ul>
+            <span class="rail-more">
+                <a href=route::TIMELINE_HREF>"全体の流れを開く"</a>
+            </span>
+        </section>
+    }
+}

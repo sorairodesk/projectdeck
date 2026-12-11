@@ -1,0 +1,28 @@
+{
+  "$defs": {
+    "BlockId": {
+      "description": "会話の中の省略した本文（ツールの入出力、添付）の ID。本文は別のルートで取る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "省いた本文（`GET /v2/sessions/{session}/blocks/{block}`）。添付の本体はこの JSON ではなく、\n`media_type` の HTTP 応答で別に返す。",
+  "properties": {
+    "block_id": {
+      "$ref": "#/$defs/BlockId"
+    },
+    "media_type": {
+      "type": "string"
+    },
+    "text": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "block_id",
+    "media_type",
+    "text"
+  ],
+  "title": "BlockBody",
+  "type": "object"
+}

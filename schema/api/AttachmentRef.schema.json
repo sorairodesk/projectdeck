@@ -1,0 +1,43 @@
+{
+  "$defs": {
+    "AttachmentId": {
+      "description": "会話に添付する画像の ID。サービスが\n`at{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "上げた画像への参照。",
+  "properties": {
+    "content_type": {
+      "description": "[`ATTACHMENT_CONTENT_TYPES`] のうち heic 以外（heic は上げたときに jpeg へ変換する）。",
+      "type": "string"
+    },
+    "height": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "id": {
+      "$ref": "#/$defs/AttachmentId"
+    },
+    "size_bytes": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "width": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "id",
+    "content_type",
+    "size_bytes",
+    "width",
+    "height"
+  ],
+  "title": "AttachmentRef",
+  "type": "object"
+}

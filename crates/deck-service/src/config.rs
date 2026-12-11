@@ -1,0 +1,1752 @@
+//! 起動の設定ファイル（JSON）。知らない欄は書き間違いとして断る。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use deck_agent::{DotPolicy, PoolLimits, SshKeys};
+use deck_api::{ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, Tag};
+use deck_sources::{Exclusions, GhAccounts, GitHubBoard, OrcaPolicy, ProjectConfig};
+use serde::Deserialize;
+
+use crate::devices::push::NtfySettings;
+use crate::{
+    DefaultModels, DeviceSettings, DotSettings, DuetGatewaySettings, Intervals, QueueRepo,
+    RemoteDevice, ServiceConfig, Shell, WORK_PERMISSION_MODES, Workspaces, check_bind, check_model,
+};
+
+/// `github_accounts` を確かめる。owner は GitHub の login に使える文字（英数字と `-`）だけにし、
+/// 大文字と小文字だけが違う owner の重なりを断る。フォルダは環境変数で渡すので、制御文字のない
+/// UTF-8 の絶対パスに限る。
+fn check_github_accounts(accounts: &BTreeMap<String, PathBuf>) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for (owner, dir) in accounts {
+        if owner.is_empty() || !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!(
+                "github_accounts の owner は英数字と - だけで書く: {owner:?}"
+            ));
+        }
+        if !seen.insert(owner.to_ascii_lowercase()) {
+            return Err(format!(
+                "github_accounts の owner {owner} が2回ある（大文字と小文字は区別しない）"
+            ));
+        }
+        let Some(text) = dir.to_str() else {
+            return Err(format!(
+                "github_accounts の {owner} のフォルダが UTF-8 でない"
+            ));
+        };
+        if !dir.is_absolute() || text.chars().any(char::is_control) {
+            return Err(format!(
+                "github_accounts の {owner} のフォルダは制御文字のない絶対パスで書く: {text:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 作業の列（Status）を読む GitHub Projects。企画の Active はここから決めない。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardSettings {
+    pub owner: String,
+    pub number: u32,
+}
+
+/// 企画1つ。GitHub には企画にあたるものがないので、設定で決める。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectSettings {
+    pub id: ProjectId,
+    pub name: String,
+    /// 画面は使わない（企画の層は API で切り替える Active で分ける）。
+    pub column: Column,
+    #[serde(default)]
+    pub priority: Option<Priority>,
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+    pub repos: Vec<RepoRef>,
+    #[serde(default)]
+    pub board: Option<BoardSettings>,
+}
+
+impl From<ProjectSettings> for ProjectConfig {
+    fn from(project: ProjectSettings) -> Self {
+        Self {
+            id: project.id,
+            name: project.name,
+            column: project.column,
+            priority: project.priority,
+            tags: project.tags,
+            repos: project.repos,
+            board: project.board.map(|board| GitHubBoard {
+                owner: board.owner,
+                number: board.number,
+            }),
+        }
+    }
+}
+
+/// Orca の CLI の既定の場所。PATH の `orca` は GNOME の読み上げソフトのことがある。
+pub const DEFAULT_ORCA_PROGRAM: &str = "/opt/Orca/resources/bin/orca-ide";
+
+/// Orca の窓の設定。書いたときだけ `/v2/orca/*` が有効になる（認証がないので既定は無効）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrcaSettings {
+    /// 省くと [`DEFAULT_ORCA_PROGRAM`]。
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    /// 見せる workspace の親ディレクトリ。省くとホームの下すべて。
+    #[serde(default)]
+    pub allow: Vec<PathBuf>,
+    /// さらに除くディレクトリ。`allow` に書いても除く。
+    #[serde(default)]
+    pub exclude: Vec<PathBuf>,
+    /// 名前で除く bot。
+    #[serde(default)]
+    pub exclude_bots: Vec<String>,
+}
+
+impl OrcaSettings {
+    pub fn program(&self) -> String {
+        self.program.as_ref().map_or_else(
+            || DEFAULT_ORCA_PROGRAM.to_string(),
+            |path| path.display().to_string(),
+        )
+    }
+
+    /// Orca の窓で出さない範囲。設定の `exclude_names`（見せたくないフォルダの名前）も効かせる。
+    pub fn policy(&self, home: &Path, exclude_names: &[String]) -> OrcaPolicy {
+        OrcaPolicy::new(home, self.allow.clone(), self.exclude.clone())
+            .with_excluded_names(exclude_names.iter().cloned())
+            .without_bots(self.exclude_bots.clone())
+    }
+}
+
+/// 開発に使う端末1つ。画面で「開発に使える」の印を切り替えられる。
+///
+/// `ssh` を書いた端末は、印が立っていると、新しい作業用のセッションをその端末で動かす
+/// （サービスの PC から `ssh <ssh>` で入り、端末の `claude` を起動する）。`ssh` がない端末
+/// （iPhone など）は印だけを持つ。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig {
+    /// 端末の ID。英数字と `.` `_` `-`。この端末で動いたセッションのホストになる。
+    pub id: String,
+    /// 画面に出す名前。
+    pub name: String,
+    pub kind: DeviceKind,
+    /// `ssh` に渡す接続先（`user@host` や `~/.ssh/config` の名前）。
+    #[serde(default)]
+    pub ssh: Option<String>,
+    /// 端末の `claude` の絶対パス（SSH の中では PATH が短いことがあるため）。`ssh` を書くときは必須。
+    #[serde(default)]
+    pub claude: Option<PathBuf>,
+    /// 端末の上で worktree を作る場所。`ssh` を書くときは必須。
+    #[serde(default)]
+    pub worktree_root: Option<PathBuf>,
+    /// 端末の上の `owner/name` ごとの clone。ここにないリポジトリの作業は、この端末では起動できない。
+    #[serde(default)]
+    pub repos: BTreeMap<String, PathBuf>,
+    /// この端末から、同じパスで見えるほかの PC（`host_id` か devices の id）のデータ。NFS や SMB で
+    /// その PC の `worktree_root` と `repos` を同じパスにつないだときに書く。企画のデータの PC が
+    /// 別でも、ここにあればこの端末で作業用のセッションを動かせる。
+    #[serde(default)]
+    pub mounts: Vec<String>,
+    /// この端末に入る SSH の秘密鍵の絶対パス（Deck の `data/ssh/` などに置く）。書くと `ssh` に
+    /// `-i <鍵> -o IdentitiesOnly=yes` を渡す。省くと `~/.ssh` の既定の鍵と `~/.ssh/config` に任せる。`ssh` がある端末だけ。
+    #[serde(default)]
+    pub identity_file: Option<PathBuf>,
+    /// この端末の known_hosts のファイルの絶対パス。書くと `ssh` に `-o UserKnownHostsFile=<ファイル>` を渡す。
+    /// `ssh` がある端末だけ。
+    #[serde(default)]
+    pub known_hosts: Option<PathBuf>,
+    /// この端末で同時に動かす作業用のセッションの上限。省くと4。1以上。`ssh` がある端末だけ。
+    #[serde(default)]
+    pub max_work_sessions: Option<u32>,
+    /// 新しい作業の置き方。省くと `auto`。`explicit` の端末には、`host` で選んだときと
+    /// 企画で決めた PC のときだけ作業を置く。`ssh` がある端末だけ。
+    #[serde(default)]
+    pub placement: DevicePlacement,
+}
+
+/// 端末に新しい作業を置く条件。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DevicePlacement {
+    /// `host` を省いた作業も、空きを見て置く。
+    #[default]
+    Auto,
+    /// `host` で選んだとき（と企画で決めた PC）だけ置く。
+    Explicit,
+}
+
+impl DeviceConfig {
+    fn check(&self, host_id: &str) -> Result<(), String> {
+        let id = &self.id;
+        let safe = !id.is_empty()
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !safe {
+            return Err(format!("devices の id「{id}」は英数字と . _ - だけで書く"));
+        }
+        if id == host_id {
+            return Err(format!("devices の id「{id}」は host_id と別の名前にする"));
+        }
+        if self.name.trim().is_empty() {
+            return Err(format!("devices の {id} の name が空"));
+        }
+        if self.max_work_sessions == Some(0) {
+            return Err(format!(
+                "devices の {id} の max_work_sessions は1以上にする"
+            ));
+        }
+        if self.placement == DevicePlacement::Explicit && self.ssh.is_none() {
+            return Err(format!(
+                "devices の {id} は ssh がないので、placement は explicit にできない"
+            ));
+        }
+        let Some(ssh) = &self.ssh else {
+            if self.max_work_sessions.is_some() {
+                return Err(format!(
+                    "devices の {id} は ssh がないので、max_work_sessions は書けない"
+                ));
+            }
+            if self.claude.is_some() || self.worktree_root.is_some() || !self.repos.is_empty() {
+                return Err(format!(
+                    "devices の {id} は ssh がないので、claude と worktree_root と repos は書けない"
+                ));
+            }
+            if self.identity_file.is_some() || self.known_hosts.is_some() {
+                return Err(format!(
+                    "devices の {id} は ssh がないので、identity_file と known_hosts は書けない"
+                ));
+            }
+            return Ok(());
+        };
+        if ssh.trim().is_empty() || ssh.starts_with('-') || ssh.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "devices の {id} の ssh「{ssh}」は接続先の名前だけを書く"
+            ));
+        }
+        let (Some(claude), Some(root)) = (&self.claude, &self.worktree_root) else {
+            return Err(format!(
+                "devices の {id} は ssh を書くなら claude と worktree_root も書く"
+            ));
+        };
+        for path in [claude, root]
+            .into_iter()
+            .chain(self.repos.values())
+            .chain(self.identity_file.iter())
+            .chain(self.known_hosts.iter())
+        {
+            if !path.is_absolute() || path.to_str().is_none() {
+                return Err(format!(
+                    "devices の {id} の {} は絶対パスで書く",
+                    path.display()
+                ));
+            }
+        }
+        // `-o` の値は ssh が設定の1行として読むので、空白や引用符などを含むパスは別の意味になる。
+        for (key, path) in [
+            ("identity_file", &self.identity_file),
+            ("known_hosts", &self.known_hosts),
+        ] {
+            let text = path.as_ref().and_then(|path| path.to_str());
+            if text.is_some_and(|text| {
+                text.chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || "\"'#%\\".contains(c))
+            }) {
+                return Err(format!(
+                    "devices の {id} の {key} は空白・引用符・# % \\ を含まないパスで書く"
+                ));
+            }
+        }
+        for name in self.repos.keys() {
+            if name.split('/').count() != 2 {
+                return Err(format!(
+                    "devices の {id} の repos の {name} は owner/name の形にする"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// 統括 dot の定期整理の条件。省いた欄は既定（15万トークン、1日）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoordinatorSettings {
+    #[serde(default)]
+    pub handoff_tokens: Option<u32>,
+    #[serde(default)]
+    pub handoff_every_secs: Option<u32>,
+}
+
+/// マージキューを使うリポジトリ1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeQueueSettings {
+    /// 企画。`repo` はその企画の `repos` にあるもの。
+    pub project: ProjectId,
+    pub repo: RepoRef,
+    /// merge する先のブランチ。省くと `develop`。
+    #[serde(default)]
+    pub base: Option<String>,
+    /// 前の版の項目（Deck が merge していたころの本番投入）。読んで使わない（[`FileConfig::queue_notes`]）。
+    #[serde(default)]
+    pub deploy: Option<serde_json::Value>,
+    /// 前の版の項目（本番に入ったあと main を進める）。読んで使わない。
+    #[serde(default)]
+    pub promote_branch: Option<serde_json::Value>,
+    /// 前の版の項目（検査のないコミットを通ったとみなす）。読んで使わない。
+    #[serde(default)]
+    pub allow_no_checks: Option<serde_json::Value>,
+    /// 統括 dot が `enqueue_pr` でキューに入れるときの承認。`manual`（省いたとき）は判断待ちで利用者に
+    /// 聞き、`auto` は聞かずにその場で入れる。
+    #[serde(default)]
+    pub dot_enqueue: Option<ApprovalMode>,
+    /// `true` なら、開いていて Draft でなく、merge 先が `base` で、CI が通った同じリポジトリのブランチの
+    /// PR を、利用者が入れなくても自動でキューに入れる（Draft を外すことが merge の承認になる）。
+    /// キューから外れた PR は、新しい push があるまで入れ直さない。省くと `false`。
+    #[serde(default)]
+    pub auto_enqueue: bool,
+    /// `auto_enqueue` で入れる前のレビュー。`agent`（省いたとき。前の名前の `bot` も同じ）は、独立した
+    /// レビュー担当が CI を待たずに本文と差分を読み、通した PR を決まり（順番・二重・`hold` ラベル）で確かめて
+    /// から入れる。`off` は Draft でない PR をそのまま入れる。どちらも CI はキューが待つ。
+    /// `auto_enqueue` が `true` のときだけ書ける。
+    #[serde(default)]
+    pub review: Option<QueueReview>,
+    /// `review` が `agent` のとき、Draft の PR も読むか。省くと `true`（作業セッションが作った Draft を、
+    /// push が30分止まったら読み、入れるときに Ready にする）。`auto_enqueue` が `true` のときだけ書ける。
+    #[serde(default)]
+    pub review_drafts: Option<bool>,
+    /// `review` が `agent` のとき、同時に動かす独立レビューの数（1〜8）。省くと 3。`auto_enqueue` が
+    /// `true` のときだけ書ける。
+    #[serde(default)]
+    pub review_parallel: Option<u32>,
+    /// 前の版の項目（main を進める決め方）。読んで使わない。
+    #[serde(default)]
+    pub promote: Option<serde_json::Value>,
+    /// 前の版の項目（誰が merge するか）。今は対象のリポジトリの GitHub Actions のキューのワークフロー
+    /// だけが merge するので、`deck` と書いてあっても Actions のキューに渡す。
+    #[serde(default)]
+    pub merged_by: Option<QueueMerger>,
+    /// キューに入れるときに PR に付けるラベル。ワークフローの `QUEUE_LABEL` と同じにする。省くと `queue`。
+    #[serde(default)]
+    pub queue_label: Option<String>,
+}
+
+/// `merge_queue` の `merged_by`（前の版の項目）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueMerger {
+    /// 前の版で Deck のキューが merge していた。今は Actions のキューに渡す。
+    Deck,
+    /// GitHub Actions のキューが merge する。
+    Actions,
+}
+
+/// `merge_queue` の `review`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueReview {
+    /// 独立したレビュー担当が読み、決まり（順番・二重・`hold` ラベル）でキューに入れるかを決める。
+    /// `bot` は前の名前。
+    #[serde(alias = "bot")]
+    Agent,
+    /// 読まない。
+    Off,
+}
+
+/// git のブランチの名前として使えるか（URL のパスにも入れるので、おかしな文字を断る）。
+fn valid_branch(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '/'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+}
+
+/// `merge_queue` の `review_parallel` の既定。
+const DEFAULT_REVIEW_PARALLEL: usize = 3;
+/// 省いた `queue_label`。
+const DEFAULT_QUEUE_LABEL: &str = "queue";
+
+/// Claude Duet の窓口（`claude remote-control`）の設定。書けば起こす。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DuetGatewayConfig {
+    /// Remote Control のセッションの名前。省くと [`crate::DEFAULT_DUET_NAME`]。
+    #[serde(default)]
+    pub name: Option<String>,
+    /// `claude` の場所（絶対パス）。省くと PATH の `claude`。
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    /// 窓口のモデル。省くと `claude` の既定。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 窓口の `--permission-mode`（[`crate::DUET_PERMISSION_MODES`] のどれか）。省くと `dontAsk`。
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+}
+
+/// クラウド接続。書いたときだけ、クラウドのエージェントの MCP を待ち受ける。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudMcpConfig {
+    /// 待ち受ける場所。loopback（`127.0.0.1:<ポート>`）だけ。Tailscale Funnel などのトンネルの先にする。
+    pub bind: SocketAddr,
+    /// 掲示板。書いたときだけ、掲示板のトークンと道具を使える。
+    #[serde(default)]
+    pub board: Option<crate::CloudBoardConfig>,
+}
+
+/// 報告のファイルの合計の上限の既定（GiB）。
+const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
+
+/// 設定ファイルの中身。パスはすべて絶対パスで書く。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    /// 待ち受ける場所。127.0.0.1 か 100.64.0.0/10 のアドレス（Tailscale が割り当てたものを書く。
+    /// この範囲は CGNAT と共用で、サービスは Tailscale のアドレスかを確かめない）。
+    pub bind: Vec<SocketAddr>,
+    /// SQLite（`deck.sqlite3`）、バックアップ、会話用の作業フォルダを置く場所。
+    pub data_dir: PathBuf,
+    /// `index.html` などを置いたフォルダ（`crates/deck-ui/web/build.sh` の出力先）。
+    #[serde(default)]
+    pub web_dir: Option<PathBuf>,
+    /// `Host` に IP アドレスと `localhost` のほかに許す名前。
+    #[serde(default)]
+    pub host_names: Vec<String>,
+    /// API のトークンを書いたファイル（本人だけが読める権限にする。中身は32文字以上）。書くと
+    /// `/v2/…` のすべての要求にトークンが要る（`deck_api::AUTH_SESSION_PATH` の説明を見る）。
+    /// 省くと認証はなく、信頼できる経路（loopback と tailnet）だけで使う前提になる（待ち受けの制限は
+    /// 100.64.0.0/10 の範囲までで、tailnet だけには限らない）。
+    #[serde(default)]
+    pub api_token_file: Option<PathBuf>,
+    /// このサービスが動いているホストの名前。
+    pub host_id: String,
+    /// 作業用セッションの worktree を作る場所（`<ここ>/<owner>/<リポジトリ名>/issue-<番号>`。前の版の
+    /// `<ここ>/<リポジトリ名>/issue-<番号>` にあるものも使う）。
+    pub worktree_root: PathBuf,
+    /// PR がマージされたか閉じられた作業の worktree を片付ける。省くと片付けない。動いている
+    /// セッションも、そのフォルダを cwd にしたプロセスもない worktree のうち、何も失わないもの
+    /// （続きを送れるセッションがなく、変更・追跡していないファイル・`target/` 以外の無視する
+    /// ファイルがなく、HEAD が PR の head と同じ）は外し、そうでないものは `target/` だけを消す
+    /// （`Workspaces::clean_merged`）。
+    #[serde(default)]
+    pub cleanup_merged_worktrees: bool,
+    /// `owner/name` ごとの手元の clone。ここにないリポジトリの作業用セッションは起動できない。
+    #[serde(default)]
+    pub repos: BTreeMap<String, PathBuf>,
+    /// 会話用のセッションの既定のモデル。省くと `sonnet`。企画とセッションの設定がこれより優先される。
+    #[serde(default)]
+    pub chat_model: Option<String>,
+    /// 作業用のセッションの既定のモデル。省くと `sonnet`。
+    #[serde(default)]
+    pub work_model: Option<String>,
+    /// 統括（dot）の既定のモデル。省くと `opus`。
+    #[serde(default)]
+    pub coordinator_model: Option<String>,
+    /// 作業用のセッションの権限のモード（`auto`・`default`・`acceptEdits`・`bypassPermissions`）。省くと
+    /// `auto`（Claude Code が危ない操作だけを止める）。`default` は操作ごとに判断待ちを出し、
+    /// `bypassPermissions` は何も聞かない。
+    #[serde(default)]
+    pub work_permission_mode: Option<String>,
+    /// この下を作業フォルダにした外のセッションも出さない。
+    #[serde(default)]
+    pub exclude_dirs: Vec<PathBuf>,
+    /// この名前（または `-<名前>` で終わる名前）のフォルダを含む作業フォルダも出さない。
+    /// Orca の窓と Vault の書類のパスにも同じ名前が効く。見せたくない業務のフォルダ名はここに書く
+    /// （書かなければ除かれない）。
+    #[serde(default)]
+    pub exclude_names: Vec<String>,
+    /// GitHub を自動で取得する間隔（秒）。省くと1800（30分）。60以上。
+    #[serde(default)]
+    pub works_interval_secs: Option<u32>,
+    /// 節目の報告とスレッドの投稿のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
+    #[serde(default)]
+    pub reports_limit_gib: Option<u32>,
+    /// サービスの PC で同時に動かす作業用のセッションの上限。省くと4。1以上。端末の上限は
+    /// devices の `max_work_sessions`。企画の作業の PC とデータの PC をどちらも決めていない作業は、
+    /// 上限に届いたホストを避けて起こす。
+    #[serde(default)]
+    pub max_work_sessions: Option<u32>,
+    /// 列の変更を GitHub Projects へ書くか。省くと `false`。`false` でも Status の取得は行い、
+    /// 送っていない変更は残る。
+    #[serde(default)]
+    pub github_projects_write: bool,
+    /// GitHub の owner（利用者か組織の login。大文字と小文字は区別しない）ごとに、`gh` が使う設定の
+    /// フォルダ（`GH_CONFIG_DIR` に渡す絶対パス）。その owner のリポジトリと GitHub Projects の読み書き、
+    /// その owner の Issue の作業用のセッションで使う。ここにない owner と、省いたときは、サービスの
+    /// 環境の `gh` のまま（今までどおり）。
+    #[serde(default)]
+    pub github_accounts: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    pub orca: Option<OrcaSettings>,
+    /// 統括 dot の定期整理の条件。
+    #[serde(default)]
+    pub coordinator: Option<CoordinatorSettings>,
+    /// Deck が同時に動かす Claude Code のプロセスの上限。省くと上限なし。1以上。
+    #[serde(default)]
+    pub max_live_processes: Option<u32>,
+    /// Claude Duet の窓口。省くと起こさない。
+    #[serde(default)]
+    pub duet_gateway: Option<DuetGatewayConfig>,
+    /// クラウド接続。省くと待ち受けず、トークンも Track の印も使えない。
+    #[serde(default)]
+    pub cloud_mcp: Option<CloudMcpConfig>,
+    /// 無操作の Claude Code のプロセスを止めるまでの秒数（dot も含む）。省くと止めない。1以上。
+    #[serde(default)]
+    pub idle_stop_secs: Option<u32>,
+    /// 開発に使う端末。並びは画面の順で、作業用のセッションは印の立った最初の端末で動く。
+    #[serde(default)]
+    pub devices: Vec<DeviceConfig>,
+    /// サービスの PC から、同じパスで見える端末（devices の id）のデータ。書き方は devices の mounts と同じ。
+    #[serde(default)]
+    pub mounts: Vec<String>,
+    pub projects: Vec<ProjectSettings>,
+    /// マージキュー。省くと使わない。
+    #[serde(default)]
+    pub merge_queue: Vec<MergeQueueSettings>,
+    /// 判断待ちを ntfy でスマホに知らせる。省くと知らせない。
+    #[serde(default)]
+    pub ntfy: Option<NtfyConfig>,
+    /// Slack の読み取り。省くと読まない。
+    #[serde(default)]
+    pub slack: Option<SlackConfig>,
+}
+
+impl MergeQueueSettings {
+    pub fn base(&self) -> &str {
+        self.base.as_deref().unwrap_or("develop")
+    }
+}
+
+/// 判断待ちを ntfy で知らせる。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtfyConfig {
+    /// ntfy のサーバー。省くと `https://ntfy.sh`。
+    #[serde(default)]
+    pub server: Option<String>,
+    /// 送る topic。英数字と `-`・`_` の1〜64文字。ntfy.sh では誰でも読めるので、推測されない名前にする。
+    pub topic: String,
+    /// `Authorization: Bearer <token>` の1行を書いたファイル（絶対パス）。鍵をかけた topic に使う。
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// 判断待ちの中身（問いと作業）も送る。省くと種類だけを送る。
+    #[serde(default)]
+    pub detail: bool,
+    /// Deck の Web 版の URL（`http://…/web/`）。通知を押すと、その判断待ち1件が開く。
+    #[serde(default)]
+    pub click: Option<String>,
+    /// 開いてから送るまで待つ秒数。その間に答えられたものは送らない。省くと10。
+    #[serde(default)]
+    pub delay_secs: Option<u32>,
+}
+
+impl NtfyConfig {
+    fn check(&self) -> Result<(), String> {
+        let topic_ok = (1..=64).contains(&self.topic.len())
+            && self
+                .topic
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !topic_ok {
+            return Err("ntfy の topic は英数字と -・_ の1〜64文字にする".into());
+        }
+        for (name, url) in [("server", &self.server), ("click", &self.click)] {
+            if let Some(url) = url
+                && !(url.starts_with("https://") || url.starts_with("http://"))
+            {
+                return Err(format!("ntfy の {name} は http:// か https:// で始める"));
+            }
+        }
+        if let Some(file) = &self.token_file
+            && !file.is_absolute()
+        {
+            return Err("ntfy の token_file は絶対パスで書く".into());
+        }
+        Ok(())
+    }
+
+    fn settings(&self) -> NtfySettings {
+        NtfySettings {
+            server: self
+                .server
+                .as_deref()
+                .unwrap_or("https://ntfy.sh")
+                .trim_end_matches('/')
+                .to_owned(),
+            topic: self.topic.clone(),
+            token_file: self.token_file.clone(),
+            detail: self.detail,
+            click: self.click.clone(),
+            delay: Duration::from_secs(self.delay_secs.unwrap_or(10).into()),
+        }
+    }
+}
+
+/// Slack の読み取り。読み取りだけのユーザートークンで、決めたチャンネルだけを読む。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfig {
+    /// `Authorization: Bearer xoxp-…` の1行を書いたファイル（絶対パス）。サービスは中身を読まず、
+    /// `curl -H @<ファイル>` に渡す。Git の外に置き、持ち主だけが読めるようにする。
+    pub token_file: PathBuf,
+    /// 読んでよいチャンネル。ここにないチャンネルと DM は読まない。
+    pub channels: Vec<SlackChannelConfig>,
+    /// 決めたチャンネルの新しい発言を見て、あれば統括 bot に知らせる間隔（分）。省くと60。0 で見ない。
+    #[serde(default)]
+    pub check_minutes: Option<u32>,
+}
+
+/// 読んでよいチャンネル1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlackChannelConfig {
+    /// チャンネルの ID（`C…`）。Slack のチャンネルの詳細の一番下に出る。
+    pub id: String,
+    /// 会話で呼ぶ名前（`#` なし）。省くと ID で呼ぶ。
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl SlackConfig {
+    fn check(&self) -> Result<(), String> {
+        if !self.token_file.is_absolute() {
+            return Err("slack の token_file は絶対パスで書く".into());
+        }
+        if self.channels.is_empty() {
+            return Err("slack の channels に、読んでよいチャンネルを1つ以上書く".into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for channel in &self.channels {
+            deck_sources::SlackChannel::check_id(&channel.id)?;
+            if !seen.insert(channel.id.as_str()) {
+                return Err(format!("slack のチャンネル {} が2回ある", channel.id));
+            }
+            if let Some(name) = &channel.name {
+                let ok = !name.is_empty()
+                    && !name.starts_with('#')
+                    && !name.chars().any(char::is_whitespace);
+                if !ok {
+                    return Err(format!(
+                        "slack のチャンネルの name は # と空白なしで書く: {name:?}"
+                    ));
+                }
+                if !seen.insert(name.as_str()) {
+                    return Err(format!("slack のチャンネルの name {name} が2回ある"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 読んでよいチャンネル。
+    pub fn channels(&self) -> Vec<deck_sources::SlackChannel> {
+        self.channels
+            .iter()
+            .map(|channel| deck_sources::SlackChannel {
+                id: channel.id.clone(),
+                name: channel.name.clone(),
+            })
+            .collect()
+    }
+
+    /// 統括 bot に知らせるために見る間隔。`None` は見ない。
+    pub fn check_every(&self) -> Option<Duration> {
+        match self.check_minutes.unwrap_or(60) {
+            0 => None,
+            minutes => Some(Duration::from_secs(u64::from(minutes) * 60)),
+        }
+    }
+}
+
+impl FileConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Self::parse(&text)
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let config: Self = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        if config.bind.is_empty() {
+            return Err("bind に待ち受ける場所を1つ以上書く".into());
+        }
+        for bind in &config.bind {
+            check_bind(*bind)?;
+        }
+        let paths = [&config.data_dir, &config.worktree_root]
+            .into_iter()
+            .chain(config.web_dir.as_ref())
+            .chain(config.repos.values())
+            .chain(&config.exclude_dirs)
+            .chain(
+                config
+                    .orca
+                    .iter()
+                    .flat_map(|orca| orca.program.iter().chain(&orca.allow).chain(&orca.exclude)),
+            )
+            .chain(config.duet_gateway.iter().flat_map(|duet| &duet.program));
+        for path in paths {
+            if !path.is_absolute() {
+                return Err(format!("{} は絶対パスで書く", path.display()));
+            }
+        }
+        let models = [
+            &config.chat_model,
+            &config.work_model,
+            &config.coordinator_model,
+        ];
+        let duet_model = config
+            .duet_gateway
+            .as_ref()
+            .and_then(|duet| duet.model.as_ref());
+        for model in models.into_iter().flatten().chain(duet_model) {
+            check_model(model)?;
+        }
+        if let Some(mode) = &config.work_permission_mode
+            && !WORK_PERMISSION_MODES.contains(&mode.as_str())
+        {
+            return Err(format!(
+                "work_permission_mode は {} のどれかにする: {mode:?}",
+                WORK_PERMISSION_MODES.join("・")
+            ));
+        }
+        // 企画の ID は書類のフォルダの名前と会話の作業フォルダに使うので、そのまま名前にできる形に限る。
+        for project in &config.projects {
+            if !deck_api::is_plain_id(&project.id.0) {
+                return Err(format!(
+                    "projects の id「{}」は英数字と - _ . だけで、先頭を . と - 以外にして書く（128文字まで）",
+                    project.id
+                ));
+            }
+        }
+        // 空の名前は、どのフォルダにも当たるので断る。
+        if config.exclude_names.iter().any(String::is_empty) {
+            return Err("exclude_names に空の名前は書けない".into());
+        }
+        if config.works_interval_secs.is_some_and(|secs| secs < 60) {
+            return Err("works_interval_secs は60以上にする".into());
+        }
+        if config.reports_limit_gib == Some(0) {
+            return Err("reports_limit_gib は1以上にする".into());
+        }
+        if config.max_work_sessions == Some(0) {
+            return Err("max_work_sessions は1以上にする".into());
+        }
+        if let Some(ntfy) = &config.ntfy {
+            ntfy.check()?;
+        }
+        if let Some(slack) = &config.slack {
+            slack.check()?;
+        }
+        let dot = config.coordinator.clone().unwrap_or_default();
+        if [dot.handoff_tokens, dot.handoff_every_secs].contains(&Some(0)) {
+            return Err("coordinator の値は1以上にする".into());
+        }
+        if [config.max_live_processes, config.idle_stop_secs].contains(&Some(0)) {
+            return Err("max_live_processes と idle_stop_secs は1以上にする".into());
+        }
+        if let Some(name) = config
+            .duet_gateway
+            .as_ref()
+            .and_then(|duet| duet.name.as_ref())
+            && (name.trim().is_empty() || name.starts_with('-'))
+        {
+            return Err("duet_gateway の name は空にせず、- で始めない".into());
+        }
+        if let Some(mode) = config
+            .duet_gateway
+            .as_ref()
+            .and_then(|duet| duet.permission_mode.as_ref())
+            && !crate::DUET_PERMISSION_MODES.contains(&mode.as_str())
+        {
+            return Err(format!(
+                "duet_gateway の permission_mode は {} のどれかにする: {mode:?}",
+                crate::DUET_PERMISSION_MODES.join("・")
+            ));
+        }
+        if let Some(cloud) = &config.cloud_mcp {
+            if !cloud.bind.ip().is_loopback() {
+                return Err(format!(
+                    "cloud_mcp の bind は 127.0.0.1 か ::1 にする（外へはトンネルで出す）: {}",
+                    cloud.bind
+                ));
+            }
+            if cloud.bind.port() == 0 || config.bind.iter().any(|b| b.port() == cloud.bind.port()) {
+                return Err("cloud_mcp の bind は、画面の API と別の固定のポートにする".into());
+            }
+            if let Some(board) = &cloud.board {
+                board.check()?;
+            }
+        }
+        for name in config.repos.keys() {
+            if name.split('/').count() != 2 {
+                return Err(format!("repos の {name} は owner/name の形にする"));
+            }
+        }
+        config.check_merge_queue()?;
+        check_github_accounts(&config.github_accounts)?;
+        let mut ids = std::collections::BTreeSet::new();
+        for device in &config.devices {
+            device.check(&config.host_id)?;
+            if !ids.insert(device.id.as_str()) {
+                return Err(format!("devices の id「{}」が重なっている", device.id));
+            }
+        }
+        let known = |id: &str| id == config.host_id || ids.contains(id);
+        let mounts = config
+            .devices
+            .iter()
+            .map(|device| (device.id.as_str(), &device.mounts))
+            .chain([(config.host_id.as_str(), &config.mounts)]);
+        for (owner, list) in mounts {
+            for id in list {
+                if !known(id) || id == owner {
+                    return Err(format!(
+                        "{owner} の mounts の「{id}」は、ほかの PC の id（host_id か devices の id）にする"
+                    ));
+                }
+            }
+        }
+        Ok(config)
+    }
+
+    fn check_merge_queue(&self) -> Result<(), String> {
+        let mut seen = Vec::new();
+        for queue in &self.merge_queue {
+            let name = format!("{}/{}", queue.repo.owner, queue.repo.name);
+            let project = self
+                .projects
+                .iter()
+                .find(|p| p.id == queue.project)
+                .ok_or_else(|| {
+                    format!("merge_queue の企画 {} は projects にない", queue.project)
+                })?;
+            if !project.repos.iter().any(|r| {
+                r.owner.eq_ignore_ascii_case(&queue.repo.owner)
+                    && r.name.eq_ignore_ascii_case(&queue.repo.name)
+            }) {
+                return Err(format!(
+                    "merge_queue の {name} は企画 {} の repos にない",
+                    queue.project
+                ));
+            }
+            if seen.contains(&name.to_lowercase()) {
+                return Err(format!("merge_queue に {name} が2つある"));
+            }
+            seen.push(name.to_lowercase());
+            if queue.base.as_deref().is_some_and(|b| !valid_branch(b)) {
+                return Err(format!(
+                    "merge_queue の {name} のブランチの名前が正しくない"
+                ));
+            }
+            if queue.review_parallel.is_some_and(|n| !(1..=8).contains(&n)) {
+                return Err(format!(
+                    "merge_queue の {name} の review_parallel は1から8にする"
+                ));
+            }
+            if (queue.review.is_some()
+                || queue.review_drafts.is_some()
+                || queue.review_parallel.is_some())
+                && !queue.auto_enqueue
+            {
+                return Err(format!(
+                    "merge_queue の {name} の review と review_drafts と review_parallel は auto_enqueue が true のときだけ書ける"
+                ));
+            }
+            if queue.queue_label.as_deref().is_some_and(|l| {
+                l.is_empty()
+                    || l.len() > 50
+                    || !l
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            }) {
+                return Err(format!(
+                    "merge_queue の {name} の queue_label は英数字と - _ . の50文字までにする"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// owner ごとの `gh` のアカウント（`github_accounts`）。
+    pub fn gh_accounts(&self) -> GhAccounts {
+        GhAccounts::new(
+            self.github_accounts
+                .iter()
+                .map(|(owner, dir)| (owner.clone(), dir.clone())),
+        )
+    }
+
+    /// `github_accounts` のフォルダがないときの注意（起動のときにログに出す）。後から
+    /// `gh auth login` で作ることもあるので、断らずに起動する。そのあいだ、その owner の `gh` は
+    /// ログインのないフォルダで動いて失敗する。作業の取得（`fetch_works`）と GitHub Projects の
+    /// 取得は、初めに企画が使うアカウントごとに利用枠を調べ（`check_rate_limits`）、1つでも失敗すると
+    /// 全体を失敗にするので、その owner だけでなく、ほかの owner の作業も取れなくなる。
+    pub fn account_notes(&self) -> Vec<String> {
+        self.github_accounts
+            .iter()
+            .filter(|(_, dir)| !dir.is_dir())
+            .map(|(owner, dir)| {
+                format!(
+                    "github_accounts の {owner} のフォルダ {} がない。GH_CONFIG_DIR={} gh auth login \
+                     でログインするまで、その owner の gh は失敗し、作業と GitHub Projects の取得も\
+                     （ほかの owner の分を含めて）丸ごと失敗する",
+                    dir.display(),
+                    dir.display()
+                )
+            })
+            .collect()
+    }
+
+    /// マージキューの設定にある、前の版の項目への注意（起動のときにログに出す）。前の版の
+    /// config.json のままでも起動できるように、断らずに読み飛ばす。
+    pub fn queue_notes(&self) -> Vec<String> {
+        self.merge_queue
+            .iter()
+            .filter_map(|queue| {
+                let old: Vec<&str> = [
+                    ("deploy", queue.deploy.is_some()),
+                    ("promote_branch", queue.promote_branch.is_some()),
+                    ("promote", queue.promote.is_some()),
+                    ("allow_no_checks", queue.allow_no_checks.is_some()),
+                    ("merged_by", queue.merged_by == Some(QueueMerger::Deck)),
+                ]
+                .into_iter()
+                .filter_map(|(name, set)| set.then_some(name))
+                .collect();
+                (!old.is_empty()).then(|| {
+                    format!(
+                        "merge_queue の {}/{} の {} は使わない（merge は Actions のキューが行い、本番投入はキューの外で行う）。消してよい",
+                        queue.repo.owner,
+                        queue.repo.name,
+                        old.join("、")
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// 作業用の worktree で新しいブランチの起点にするブランチ（`owner/name` ごと）。マージキューを
+    /// 設定したリポジトリは、その merge 先（`base`）。
+    pub fn worktree_bases(&self) -> BTreeMap<String, String> {
+        self.merge_queue
+            .iter()
+            .map(|queue| {
+                (
+                    format!("{}/{}", queue.repo.owner, queue.repo.name),
+                    queue.base().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    /// マージキューの設定。
+    pub fn queue_repos(&self) -> Vec<QueueRepo> {
+        self.merge_queue
+            .iter()
+            .map(|queue| QueueRepo {
+                project: queue.project.clone(),
+                repo: queue.repo.clone(),
+                base: queue.base().to_owned(),
+                label: queue
+                    .queue_label
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_QUEUE_LABEL.to_owned()),
+                dot_enqueue_auto: queue.dot_enqueue == Some(ApprovalMode::Auto),
+                auto_enqueue: queue.auto_enqueue,
+                agent_review: queue.review != Some(QueueReview::Off),
+                review_drafts: queue.review_drafts.unwrap_or(true),
+                review_parallel: queue
+                    .review_parallel
+                    .map_or(DEFAULT_REVIEW_PARALLEL, |n| n as usize),
+            })
+            .collect()
+    }
+
+    pub fn dot_policy(&self) -> DotPolicy {
+        let settings = self.coordinator.clone().unwrap_or_default();
+        let fallback = DotPolicy::default();
+        DotPolicy {
+            on_tokens: settings.handoff_tokens.unwrap_or(fallback.on_tokens),
+            every_secs: settings.handoff_every_secs.unwrap_or(fallback.every_secs),
+            ..fallback
+        }
+    }
+
+    /// Claude Code のプロセスの制限。
+    pub fn pool_limits(&self) -> PoolLimits {
+        PoolLimits {
+            max_live_processes: self.max_live_processes,
+            idle_stop_secs: self.idle_stop_secs,
+        }
+    }
+
+    /// 統括 dot の設定。`repos` のうち、外のセッションを出さない範囲の clone は読ませない。
+    /// 記憶は `<data_dir>/coordinators` に置く。
+    pub fn dot_settings(&self, home: &Path, mcp_url: Option<String>) -> DotSettings {
+        let exclusions = self.exclusions(home);
+        DotSettings {
+            dir: self.data_dir.join("coordinators"),
+            repos: self
+                .repos
+                .iter()
+                .filter(|(_, path)| !exclusions.excludes(path))
+                .map(|(repo, path)| (repo.clone(), path.clone()))
+                .collect(),
+            mcp_url,
+            policy: self.dot_policy(),
+            idle_stop_secs: self.idle_stop_secs,
+        }
+    }
+
+    /// 報告のファイルの合計の上限（バイト）。
+    pub fn reports_limit_bytes(&self) -> u64 {
+        u64::from(self.reports_limit_gib.unwrap_or(DEFAULT_REPORTS_LIMIT_GIB)) << 30
+    }
+
+    pub fn intervals(&self) -> Intervals {
+        let mut intervals = Intervals::default();
+        if let Some(secs) = self.works_interval_secs {
+            intervals.works = Duration::from_secs(secs.into());
+        }
+        intervals
+    }
+
+    pub fn default_models(&self) -> DefaultModels {
+        let fallback = DefaultModels::default();
+        DefaultModels {
+            chat: self.chat_model.clone().unwrap_or(fallback.chat),
+            work: self.work_model.clone().unwrap_or(fallback.work),
+            coordinator: self
+                .coordinator_model
+                .clone()
+                .unwrap_or(fallback.coordinator),
+            work_permission_mode: Some(
+                self.work_permission_mode
+                    .clone()
+                    .unwrap_or_else(|| crate::DEFAULT_WORK_PERMISSION_MODE.to_string()),
+            ),
+        }
+    }
+
+    /// 外のセッションのうち、出さない範囲。Orca の窓と同じ決まりに、設定の分を足す
+    /// （`orca` の `exclude` と `exclude_bots` もここに効く）。
+    pub fn exclusions(&self, home: &Path) -> Exclusions {
+        let orca = self.orca.clone().unwrap_or_default();
+        Exclusions::for_home(home)
+            .with_dirs(self.exclude_dirs.iter().chain(&orca.exclude).cloned())
+            .with_names(self.exclude_names.clone())
+            .with_bots(orca.exclude_bots)
+    }
+
+    /// 端末の設定。SSH の接続先がある端末は、`ssh_program` で入って作業フォルダを用意する。
+    pub fn device_settings(&self, ssh_program: &Path) -> Vec<DeviceSettings> {
+        self.devices
+            .iter()
+            .map(|device| DeviceSettings {
+                id: HostId(device.id.clone()),
+                name: device.name.clone(),
+                kind: device.kind,
+                mounts: device.mounts.iter().cloned().map(HostId).collect(),
+                remote: device.ssh.as_ref().map(|ssh| {
+                    let keys = SshKeys {
+                        identity_file: device.identity_file.clone(),
+                        known_hosts: device.known_hosts.clone(),
+                    };
+                    let workspaces = Workspaces {
+                        worktree_root: device.worktree_root.clone().unwrap_or_default(),
+                        repos: device.repos.clone(),
+                        // 会話用のセッションは別の端末で動かさないので使わない。
+                        chat_root: PathBuf::new(),
+                        shell: Shell::Ssh {
+                            program: ssh_program.to_path_buf(),
+                            destination: ssh.clone(),
+                            keys: keys.clone(),
+                        },
+                        // 別の端末の git は、その端末のログインのまま使う。
+                        gh_accounts: GhAccounts::default(),
+                        bases: self.worktree_bases(),
+                    };
+                    RemoteDevice {
+                        ssh: ssh.clone(),
+                        keys,
+                        program: device
+                            .claude
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                        workspaces: Arc::new(move |role, target, hint| {
+                            workspaces.resolve(role, target, hint)
+                        }),
+                    }
+                }),
+            })
+            .collect()
+    }
+
+    /// 判断待ちを ntfy で知らせる設定。書いていなければ `None`。
+    pub fn ntfy(&self) -> Option<NtfySettings> {
+        self.ntfy.as_ref().map(NtfyConfig::settings)
+    }
+
+    /// ホストごとの、同時に動かす作業用のセッションの上限（書いたホストだけ）。
+    pub fn work_limits(&self) -> BTreeMap<HostId, u32> {
+        let service = self
+            .max_work_sessions
+            .map(|limit| (HostId(self.host_id.clone()), limit));
+        let devices = self
+            .devices
+            .iter()
+            .filter_map(|device| Some((HostId(device.id.clone()), device.max_work_sessions?)));
+        service.into_iter().chain(devices).collect()
+    }
+
+    /// `host` を省いた作業を置かない端末（`placement` が `explicit`）。
+    pub fn explicit_devices(&self) -> BTreeSet<HostId> {
+        self.devices
+            .iter()
+            .filter(|device| device.placement == DevicePlacement::Explicit)
+            .map(|device| HostId(device.id.clone()))
+            .collect()
+    }
+
+    /// サービスの PC の ID と、そこから同じパスで見える端末のデータ。
+    pub fn service_mounts(&self) -> (HostId, Vec<HostId>) {
+        (
+            HostId(self.host_id.clone()),
+            self.mounts.iter().cloned().map(HostId).collect(),
+        )
+    }
+
+    /// Claude Duet の窓口の設定。書いていなければ `None`。作業フォルダは `<data_dir>/duet-gateway`、
+    /// `--settings` のファイルはその外の `<data_dir>/duet-gateway-settings.json`。
+    pub fn duet_gateway(&self) -> Option<DuetGatewaySettings> {
+        let duet = self.duet_gateway.as_ref()?;
+        Some(DuetGatewaySettings {
+            name: duet
+                .name
+                .clone()
+                .unwrap_or_else(|| crate::DEFAULT_DUET_NAME.to_string()),
+            program: duet
+                .program
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("claude")),
+            dir: self.data_dir.join("duet-gateway"),
+            settings_file: self.data_dir.join("duet-gateway-settings.json"),
+            model: duet.model.clone(),
+            permission_mode: duet
+                .permission_mode
+                .clone()
+                .unwrap_or_else(|| crate::DEFAULT_DUET_PERMISSION_MODE.to_string()),
+        })
+    }
+
+    pub fn service(&self) -> ServiceConfig {
+        ServiceConfig {
+            binds: self.bind.clone(),
+            data_dir: self.data_dir.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"{
+        "bind": ["127.0.0.1:18767", "100.64.1.2:18767"],
+        "data_dir": "/data",
+        "host_id": "h",
+        "worktree_root": "/w",
+        "repos": {"o/r": "/src/r"},
+        "projects": [{"id": "P1", "name": "n", "column": "todo",
+                      "repos": [{"owner": "o", "name": "r"}],
+                      "board": {"owner": "o", "number": 3}}]
+    }"#;
+
+    #[test]
+    fn example_config_in_the_repo_parses() {
+        // 雛形（リポジトリ直下の config.example.json）が実態とずれたら気づけるようにする。
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config.example.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        FileConfig::parse(&text).unwrap();
+    }
+
+    #[test]
+    fn github_accounts_map_owners_to_gh_config_dirs() {
+        // 省くと今までどおり、どの owner もサービスの環境の gh を使う。
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert!(config.github_accounts.is_empty());
+        assert!(config.gh_accounts().is_empty());
+        assert_eq!(config.gh_accounts().config_dir("o"), None);
+
+        let with = |accounts: &str| {
+            SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"github_accounts\": {accounts}, \"host_id\""),
+            )
+        };
+        let good =
+            with(r#"{"SoraIroDesk": "/home/u/.config/project-deck/gh", "my-org-2": "/gh/org"}"#);
+        let accounts = FileConfig::parse(&good).unwrap().gh_accounts();
+        assert_eq!(
+            accounts.config_dir("sorairodesk"),
+            Some(Path::new("/home/u/.config/project-deck/gh"))
+        );
+        assert_eq!(accounts.config_dir("MY-ORG-2"), Some(Path::new("/gh/org")));
+        assert_eq!(accounts.config_dir("somadayon"), None);
+        assert!(
+            FileConfig::parse(&with("{}"))
+                .unwrap()
+                .gh_accounts()
+                .is_empty()
+        );
+
+        // ないフォルダは断らず、起動のときに注意する。
+        let missing = FileConfig::parse(&good).unwrap();
+        let notes = missing.account_notes();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains("my-org-2") && note.contains("/gh/org"))
+        );
+        assert!(notes.iter().any(|note| note.contains("SoraIroDesk")));
+        let dir = tempfile::TempDir::new().unwrap();
+        let present = with(&serde_json::json!({ "o": dir.path() }).to_string());
+        assert!(
+            FileConfig::parse(&present)
+                .unwrap()
+                .account_notes()
+                .is_empty()
+        );
+
+        for broken in [
+            r#"{"": "/gh"}"#,
+            r#"{"owner/name": "/gh"}"#,
+            r#"{"has space": "/gh"}"#,
+            r#"{"under_score": "/gh"}"#,
+            r#"{"o": "relative/gh"}"#,
+            r#"{"o": "~/.config/gh"}"#,
+            r#"{"o": "/gh\nX=1"}"#,
+            r#"{"Owner": "/a", "owner": "/b"}"#,
+            r#"["/gh"]"#,
+        ] {
+            assert!(FileConfig::parse(&with(broken)).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn reads_sample() {
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.service().binds.len(), 2);
+        assert_eq!(config.default_models(), DefaultModels::default());
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"chat_model\": \"haiku\", \"work_model\": \"opus\", \"host_id\"",
+        );
+        let models = FileConfig::parse(&text).unwrap().default_models();
+        assert_eq!(
+            (models.chat.as_str(), models.work.as_str()),
+            ("haiku", "opus")
+        );
+        assert_eq!(
+            config.default_models().work_permission_mode.as_deref(),
+            Some("auto")
+        );
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"work_permission_mode\": \"bypassPermissions\", \"host_id\"",
+        );
+        let models = FileConfig::parse(&text).unwrap().default_models();
+        assert_eq!(
+            models.work_permission_mode.as_deref(),
+            Some("bypassPermissions")
+        );
+        assert_eq!(config.intervals().works, Duration::from_secs(1800));
+        let text = SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 600, \"host_id\"");
+        let intervals = FileConfig::parse(&text).unwrap().intervals();
+        assert_eq!(intervals.works, Duration::from_secs(600));
+        let project = ProjectConfig::from(config.projects[0].clone());
+        assert_eq!(project.board.map(|b| b.number), Some(3));
+    }
+
+    #[test]
+    fn dot_settings_default_and_skip_work_clones() {
+        let home = Path::new("/home/u");
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.dot_policy(), DotPolicy::default());
+        assert_eq!(config.dot_policy().on_tokens, 150_000);
+        assert_eq!(config.dot_policy().every_secs, 86_400);
+        let settings = config.dot_settings(home, None);
+        assert_eq!(settings.dir, Path::new("/data/coordinators"));
+        assert_eq!(settings.repos.len(), 1);
+
+        let text = SAMPLE.replace(
+            "{\"o/r\": \"/src/r\"}",
+            "{\"o/r\": \"/src/r\", \"o/robot\": \"/home/u/company/robot\"}",
+        );
+        let text = text.replace(
+            "\"host_id\"",
+            "\"exclude_names\": [\"company\"], \"coordinator\": {\"handoff_tokens\": 1000}, \"host_id\"",
+        );
+        let config = FileConfig::parse(&text).unwrap();
+        assert_eq!(config.dot_policy().on_tokens, 1000);
+        let repos: Vec<_> = config.dot_settings(home, None).repos.into_keys().collect();
+        assert_eq!(repos, ["o/r"], "除く名前の clone は読ませない");
+        let broken = SAMPLE.replace(
+            "\"host_id\"",
+            "\"coordinator\": {\"handoff_every_secs\": 0}, \"host_id\"",
+        );
+        assert!(FileConfig::parse(&broken).is_err());
+    }
+
+    #[test]
+    fn process_limits_are_off_unless_configured() {
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.pool_limits(), PoolLimits::default());
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"max_live_processes\": 8, \"idle_stop_secs\": 900, \"host_id\"",
+        );
+        let config = FileConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.pool_limits(),
+            PoolLimits {
+                max_live_processes: Some(8),
+                idle_stop_secs: Some(900),
+            }
+        );
+        for broken in ["\"max_live_processes\": 0", "\"idle_stop_secs\": 0"] {
+            let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn orca_window_is_off_unless_configured() {
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().orca, None);
+        let text = SAMPLE.replace("\"host_id\"", "\"orca\": {}, \"host_id\"");
+        let orca = FileConfig::parse(&text).unwrap().orca.unwrap();
+        assert_eq!(orca.program(), DEFAULT_ORCA_PROGRAM);
+        for broken in [
+            "\"orca\": {\"program\": \"orca\"}",
+            "\"orca\": {\"allow\": [\"Projects\"]}",
+            "\"orca\": {\"send\": true}",
+        ] {
+            let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn exclusions_come_from_the_config() {
+        let home = Path::new("/home/u");
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.exclusions(home), Exclusions::for_home(home));
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"exclude_dirs\": [\"/x\"], \"exclude_names\": [\"secret\"], \
+             \"orca\": {\"exclude\": [\"/y\"], \"exclude_bots\": [\"work-bot\"]}, \"host_id\"",
+        );
+        let exclusions = FileConfig::parse(&text).unwrap().exclusions(home);
+        for hidden in [
+            "/x/a",
+            "/y/a",
+            "/w/secret",
+            "/home/u/.orca/bots/work-bot",
+            "/home/u/secret/a",
+        ] {
+            assert!(exclusions.excludes(Path::new(hidden)), "{hidden}");
+        }
+        assert!(!exclusions.excludes(Path::new("/home/u/.orca/bots/other")));
+        for broken in ["\"exclude_dirs\": [\"x\"]", "\"exclude_names\": [\"\"]"] {
+            let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn rejects_public_bind_relative_path_and_unknown_field() {
+        for broken in [
+            SAMPLE.replace("100.64.1.2:18767", "0.0.0.0:18767"),
+            SAMPLE.replace("\"/data\"", "\"data\""),
+            SAMPLE.replace("\"host_id\"", "\"hostid\": \"x\", \"host_id\""),
+            SAMPLE.replace("\"o/r\"", "\"r\""),
+            SAMPLE.replace("\"host_id\"", "\"work_model\": \"-x\", \"host_id\""),
+            SAMPLE.replace(
+                "\"host_id\"",
+                "\"work_permission_mode\": \"yolo\", \"host_id\"",
+            ),
+            SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 5, \"host_id\""),
+            SAMPLE.replace("\"P1\"", "\"..\""),
+            SAMPLE.replace("\"P1\"", "\"a/b\""),
+            SAMPLE.replace("\"P1\"", "\"-rf\""),
+            SAMPLE.replace("\"P1\"", "\"\""),
+        ] {
+            assert!(FileConfig::parse(&broken).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn reads_merge_queue() {
+        let text = SAMPLE.replace(
+            "\"projects\"",
+            r#""merge_queue": [{"project": "P1", "repo": {"owner": "O", "name": "r"},
+                "dot_enqueue": "auto", "auto_enqueue": true}],
+               "projects""#,
+        );
+        let config = FileConfig::parse(&text).unwrap();
+        let repos = config.queue_repos();
+        assert_eq!(repos[0].base, "develop");
+        assert_eq!(repos[0].label, "queue");
+        assert!(repos[0].dot_enqueue_auto && repos[0].auto_enqueue);
+        assert!(config.queue_notes().is_empty());
+        // auto_enqueue の既定は独立レビューが Draft も3件まで並列に読む。
+        assert!(repos[0].agent_review && repos[0].review_drafts);
+        assert_eq!(repos[0].review_parallel, 3);
+
+        // 前の名前の bot も、独立レビューとして読む。
+        let bot = text.replace(
+            "\"auto_enqueue\": true",
+            "\"auto_enqueue\": true, \"review\": \"bot\", \"review_parallel\": 5",
+        );
+        let repos = FileConfig::parse(&bot).unwrap().queue_repos();
+        assert!(repos[0].agent_review);
+        assert_eq!(repos[0].review_parallel, 5);
+
+        let off = text.replace(
+            "\"auto_enqueue\": true",
+            "\"auto_enqueue\": true, \"review\": \"off\", \"review_drafts\": false",
+        );
+        let repos = FileConfig::parse(&off).unwrap().queue_repos();
+        assert!(!repos[0].agent_review && !repos[0].review_drafts);
+
+        let named = text.replace(
+            "\"auto_enqueue\": true",
+            "\"auto_enqueue\": true, \"merged_by\": \"actions\", \"queue_label\": \"ship-it\"",
+        );
+        let config = FileConfig::parse(&named).unwrap();
+        assert_eq!(config.queue_repos()[0].label, "ship-it");
+        assert!(config.queue_notes().is_empty());
+    }
+
+    #[test]
+    fn an_old_merge_queue_config_still_starts() {
+        // Deck が merge していたころの config.json（本番に残っていても起動できる）。
+        let text = SAMPLE.replace(
+            "\"projects\"",
+            r#""merge_queue": [{"project": "P1", "repo": {"owner": "O", "name": "r"},
+                "deploy": {"command": ["systemd-run", "--user", "--collect",
+                    "/src/r/ops/deploy-v2.sh", "{sha}"], "timeout_secs": 900},
+                "promote_branch": "main", "promote": "auto", "allow_no_checks": true,
+                "merged_by": "deck"}],
+               "projects""#,
+        );
+        let config = FileConfig::parse(&text).unwrap();
+        let repos = config.queue_repos();
+        assert_eq!(repos[0].label, "queue");
+        let notes = config.queue_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("deploy、promote_branch、promote、allow_no_checks、merged_by"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_bad_merge_queue() {
+        let queue = |body: &str| {
+            SAMPLE.replace(
+                "\"projects\"",
+                &format!(r#""merge_queue": [{body}], "projects""#),
+            )
+        };
+        let bad = [
+            r#"{"project": "P9", "repo": {"owner": "o", "name": "r"}}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "other"}}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "base": "a b"}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "dot_enqueue": "yes"}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "review": "bot"}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "auto_enqueue": true, "review": "ai"}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "review_parallel": 2}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "auto_enqueue": true, "review_parallel": 0}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "merged_by": "github"}"#,
+            r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}, "queue_label": "a b"}"#,
+        ];
+        for body in bad {
+            assert!(FileConfig::parse(&queue(body)).is_err(), "{body}");
+        }
+        let twice = r#"{"project": "P1", "repo": {"owner": "o", "name": "r"}},
+                       {"project": "P1", "repo": {"owner": "o", "name": "R"}}"#;
+        assert!(FileConfig::parse(&queue(twice)).is_err());
+    }
+
+    #[test]
+    fn reads_devices_and_rejects_broken_ones() {
+        let mac = r#"{"id": "macbook", "name": "MacBook", "kind": "mac", "ssh": "user@macbook",
+                      "claude": "/Users/user/.local/bin/claude", "worktree_root": "/Users/user/wt",
+                      "repos": {"o/r": "/Users/user/src/r"}}"#;
+        let phone = r#"{"id": "iphone", "name": "iPhone", "kind": "phone"}"#;
+        let with = |devices: &str| {
+            SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"devices\": [{devices}], \"host_id\""),
+            )
+        };
+        let config = FileConfig::parse(&with(&format!("{phone}, {mac}"))).unwrap();
+        let settings = config.device_settings(Path::new("ssh"));
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].kind, DeviceKind::Phone);
+        assert!(settings[0].remote.is_none());
+        let remote = settings[1].remote_host().unwrap();
+        assert_eq!(remote.host, HostId("macbook".into()));
+        assert_eq!(remote.ssh, "user@macbook");
+        assert_eq!(remote.program, "/Users/user/.local/bin/claude");
+        // 鍵を書かなければ、ssh の既定のまま。
+        assert_eq!(remote.keys, SshKeys::default());
+        // 会話用の作業フォルダは別の端末に作らない。
+        let target = deck_api::BindingTarget::Project(ProjectId("P1".into()));
+        let chat = (settings[1].remote.as_ref().unwrap().workspaces)(
+            deck_api::SessionRole::Chat,
+            &target,
+            crate::WorkHint::default(),
+        );
+        assert!(chat.is_err());
+
+        for broken in [
+            r#"{"id": "h", "name": "x", "kind": "mac"}"#.to_string(),
+            r#"{"id": "a b", "name": "x", "kind": "mac"}"#.into(),
+            r#"{"id": "a", "name": " ", "kind": "mac"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "tablet"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "claude": "/c"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "-oProxyCommand=x", "claude": "/c", "worktree_root": "/w"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "claude", "worktree_root": "/w"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c", "worktree_root": "/w", "repos": {"r": "/r"}}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c", "worktree_root": "/w", "identity_file": "k"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c", "worktree_root": "/w", "known_hosts": "kh"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c", "worktree_root": "/w", "identity_file": "/my keys/k"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c", "worktree_root": "/w", "known_hosts": "/k/%h"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "phone", "identity_file": "/k"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "phone", "known_hosts": "/kh"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "phone", "placement": "explicit"}"#.into(),
+            r#"{"id": "a", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c", "worktree_root": "/w", "placement": "sometimes"}"#.into(),
+            format!("{phone}, {phone}"),
+        ] {
+            assert!(FileConfig::parse(&with(&broken)).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn device_placement_defaults_to_auto_and_explicit_is_listed() {
+        let device = |id: &str, placement: &str| {
+            format!(
+                r#"{{"id": "{id}", "name": "x", "kind": "mac", "ssh": "m", "claude": "/c",
+                    "worktree_root": "/w" {placement}}}"#
+            )
+        };
+        let devices = [
+            device("a", ""),
+            device("b", r#", "placement": "auto""#),
+            device("c", r#", "placement": "explicit""#),
+        ]
+        .join(",");
+        let json = SAMPLE.replace(
+            "\"host_id\"",
+            &format!("\"devices\": [{devices}], \"host_id\""),
+        );
+        let config = FileConfig::parse(&json).unwrap();
+        assert_eq!(
+            config.explicit_devices(),
+            BTreeSet::from([HostId("c".into())])
+        );
+    }
+
+    #[test]
+    fn device_keys_come_from_identity_file_and_known_hosts() {
+        let mac = r#"{"id": "macbook", "name": "MacBook", "kind": "mac", "ssh": "user@100.64.1.2",
+                      "claude": "/c", "worktree_root": "/w",
+                      "identity_file": "/data/ssh/deck_mac", "known_hosts": "/data/ssh/known_hosts"}"#;
+        let json = SAMPLE.replace("\"host_id\"", &format!("\"devices\": [{mac}], \"host_id\""));
+        let config = FileConfig::parse(&json).unwrap();
+        let settings = config.device_settings(Path::new("ssh"));
+        let remote = settings[0].remote_host().unwrap();
+        assert_eq!(
+            remote.keys.args(),
+            [
+                "-i",
+                "/data/ssh/deck_mac",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "UserKnownHostsFile=/data/ssh/known_hosts"
+            ]
+        );
+        // 空き測定にも同じ鍵を渡す。
+        let probes = crate::Devices::in_memory(settings).probe_targets();
+        assert_eq!(probes[0].keys, remote.keys);
+    }
+
+    #[test]
+    fn cloud_mcp_is_loopback_on_its_own_port() {
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().cloud_mcp, None);
+        let with = |bind: &str| {
+            SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"cloud_mcp\": {{\"bind\": \"{bind}\"}}, \"host_id\""),
+            )
+        };
+        let config = FileConfig::parse(&with("127.0.0.1:18766")).unwrap();
+        assert_eq!(
+            config.cloud_mcp.unwrap().bind,
+            "127.0.0.1:18766".parse().unwrap()
+        );
+        for bad in ["0.0.0.0:18766", "100.64.1.3:18766", "127.0.0.1:0"] {
+            assert!(FileConfig::parse(&with(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_slack_and_rejects_dms_and_unknown_fields() {
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().slack, None);
+        let with = |slack: &str| {
+            SAMPLE.replace("\"host_id\"", &format!("\"slack\": {slack}, \"host_id\""))
+        };
+        let text = with(
+            r#"{"token_file": "/etc/deck/slack", "channels": [{"id": "C0GENERAL1", "name": "general"}, {"id": "G0PRIV0001"}]}"#,
+        );
+        let slack = FileConfig::parse(&text).unwrap().slack.unwrap();
+        assert_eq!(slack.channels().len(), 2);
+        assert_eq!(slack.check_every(), Some(Duration::from_secs(3600)));
+        let off = with(
+            r#"{"token_file": "/etc/deck/slack", "channels": [{"id": "C0GENERAL1"}], "check_minutes": 0}"#,
+        );
+        assert_eq!(
+            FileConfig::parse(&off)
+                .unwrap()
+                .slack
+                .unwrap()
+                .check_every(),
+            None
+        );
+        let bad = [
+            r#"{"token_file": "slack", "channels": [{"id": "C0GENERAL1"}]}"#,
+            r#"{"token_file": "/etc/deck/slack", "channels": []}"#,
+            r#"{"token_file": "/etc/deck/slack", "channels": [{"id": "D0DM000001"}]}"#,
+            r##"{"token_file": "/etc/deck/slack", "channels": [{"id": "C0GENERAL1", "name": "#general"}]}"##,
+            r#"{"token_file": "/etc/deck/slack", "channels": [{"id": "C0GENERAL1"}, {"id": "C0GENERAL1"}]}"#,
+            r#"{"token": "xoxp-1", "token_file": "/etc/deck/slack", "channels": [{"id": "C0GENERAL1"}]}"#,
+        ];
+        for slack in bad {
+            assert!(FileConfig::parse(&with(slack)).is_err(), "{slack}");
+        }
+    }
+
+    #[test]
+    fn ntfy_is_off_unless_written() {
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().ntfy(), None);
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"ntfy\": {\"topic\": \"deck-x1\"}, \"host_id\"",
+        );
+        let ntfy = FileConfig::parse(&text).unwrap().ntfy().unwrap();
+        assert_eq!(ntfy.server, "https://ntfy.sh");
+        assert_eq!(ntfy.topic, "deck-x1");
+        assert!(!ntfy.detail);
+        assert_eq!(ntfy.delay, Duration::from_secs(10));
+
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"ntfy\": {\"topic\": \"t\", \"server\": \"https://ntfy.example/\", \"token_file\": \"/etc/deck/ntfy\", \"detail\": true, \"delay_secs\": 0}, \"host_id\"",
+        );
+        let ntfy = FileConfig::parse(&text).unwrap().ntfy().unwrap();
+        assert_eq!(ntfy.server, "https://ntfy.example");
+        assert_eq!(
+            ntfy.token_file.as_deref(),
+            Some(Path::new("/etc/deck/ntfy"))
+        );
+        assert!(ntfy.detail);
+        assert_eq!(ntfy.delay, Duration::ZERO);
+
+        for broken in [
+            "\"ntfy\": {}",
+            "\"ntfy\": {\"topic\": \"a/b\"}",
+            "\"ntfy\": {\"topic\": \"t\", \"server\": \"ntfy.sh\"}",
+            "\"ntfy\": {\"topic\": \"t\", \"click\": \"javascript:x\"}",
+            "\"ntfy\": {\"topic\": \"t\", \"token_file\": \"token\"}",
+            "\"ntfy\": {\"topic\": \"t\", \"token\": \"secret\"}",
+        ] {
+            let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn duet_gateway_is_off_unless_written() {
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(config.duet_gateway(), None);
+
+        let text = SAMPLE.replace("\"host_id\"", "\"duet_gateway\": {}, \"host_id\"");
+        let duet = FileConfig::parse(&text).unwrap().duet_gateway().unwrap();
+        assert_eq!(duet.name, crate::DEFAULT_DUET_NAME);
+        assert_eq!(duet.program, Path::new("claude"));
+        assert_eq!(duet.dir, Path::new("/data/duet-gateway"));
+        assert_eq!(
+            duet.settings_file,
+            Path::new("/data/duet-gateway-settings.json")
+        );
+        assert_eq!(duet.model, None);
+        assert_eq!(duet.permission_mode, "dontAsk");
+
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"duet_gateway\": {\"name\": \"deck-server-duet\", \"program\": \"/usr/bin/claude\", \"model\": \"opus\"}, \"host_id\"",
+        );
+        let duet = FileConfig::parse(&text).unwrap().duet_gateway().unwrap();
+        assert_eq!(duet.name, "deck-server-duet");
+        assert_eq!(duet.program, Path::new("/usr/bin/claude"));
+        assert_eq!(duet.model.as_deref(), Some("opus"));
+
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"duet_gateway\": {\"permission_mode\": \"auto\"}, \"host_id\"",
+        );
+        let duet = FileConfig::parse(&text).unwrap().duet_gateway().unwrap();
+        assert_eq!(duet.permission_mode, "auto");
+        // 確認を飛ばすモードなど、ほかの値は断る。
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"duet_gateway\": {\"permission_mode\": \"bypassPermissions\"}, \"host_id\"",
+        );
+        assert!(FileConfig::parse(&text).is_err());
+
+        for broken in [
+            "{\"name\": \"\"}",
+            "{\"name\": \"-x\"}",
+            "{\"program\": \"claude\"}",
+            "{\"model\": \"opus --bad\"}",
+            "{\"other\": 1}",
+        ] {
+            let text = SAMPLE.replace(
+                "\"host_id\"",
+                &format!("\"duet_gateway\": {broken}, \"host_id\""),
+            );
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+}

@@ -1,0 +1,63 @@
+{
+  "$defs": {
+    "ApiErrorKind": {
+      "description": "失敗の種類。",
+      "oneOf": [
+        {
+          "enum": [
+            "not_found",
+            "internal"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "not_fetched",
+          "description": "取得元からまだ一度も取れていない。",
+          "type": "string"
+        },
+        {
+          "const": "invalid",
+          "description": "要求の形や値が正しくない。",
+          "type": "string"
+        },
+        {
+          "const": "forbidden",
+          "description": "許されない操作（観測しているだけのセッションへの送信など）。",
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "今の状態と食い違う（閉じた判断待ちへの回答など）。",
+          "type": "string"
+        },
+        {
+          "const": "upstream",
+          "description": "取得元（GitHub、Claude Code）が失敗した。",
+          "type": "string"
+        },
+        {
+          "const": "storage_full",
+          "description": "保存先の上限に達していて、受け付けられない（報告のファイルの合計など）。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "失敗の応答。",
+  "properties": {
+    "kind": {
+      "$ref": "#/$defs/ApiErrorKind"
+    },
+    "message": {
+      "description": "画面に出せる説明。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "message"
+  ],
+  "title": "ApiError",
+  "type": "object"
+}

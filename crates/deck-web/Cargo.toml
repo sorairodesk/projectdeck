@@ -1,9 +1,72 @@
 [package]
 name = "deck-web"
+description = "Project Deck の Web の画面（Leptos の CSR）。deck-service の API を呼ぶだけで、書き込みは持たない"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# 状態の持ち方と画面に出す値の計算は、ブラウザなしで native の試験にかける。
+# 描画と通信は WASM のときだけ組み込む（native には Leptos を入れず、`cargo test` を軽く保つ）。
+[dependencies]
+deck-api.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Markdown の解析。native の試験でも使う。`html` は要らないので外す（HTML は文字として出す）。
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# UI の要素を選んで指示を出す部品。ブラウザでだけ動く。
+deck-pick.workspace = true
+# CSR だけ。`ssr` と `hydrate` は入れない（サーバーは deck-service だけ）。
+leptos = { version = "0.8.23", features = ["csr"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2.130"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortSignal",
+    "Blob",
+    "CanvasRenderingContext2d",
+    "ClipboardEvent",
+    "DataTransfer",
+    "DragEvent",
+    "HtmlCanvasElement",
+    "ImageBitmap",
+    "Url",
+    "BlobPropertyBag",
+    "Clipboard",
+    "console",
+    "Document",
+    "Element",
+    "HtmlDocument",
+    "HtmlElement",
+    "HtmlTextAreaElement",
+    "Node",
+    "KeyboardEvent",
+    "Event",
+    "EventSource",
+    "EventTarget",
+    "File",
+    "FileList",
+    "FilePropertyBag",
+    "Headers",
+    "HtmlIFrameElement",
+    "HtmlInputElement",
+    "Location",
+    "MessageEvent",
+    "Navigator",
+    "Request",
+    "RequestInit",
+    "Response",
+    "Storage",
+    "Touch",
+    "TouchEvent",
+    "TouchList",
+    "Window",
+] }
 
 [lints]
 workspace = true

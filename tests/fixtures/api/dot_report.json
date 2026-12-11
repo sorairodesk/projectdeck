@@ -1,0 +1,54 @@
+{
+  "attention": [
+    {
+      "ask": "Edit を Cargo.toml に使ってよいか",
+      "created_at": "2026-12-01T09:29:50Z",
+      "display": {
+        "can_remember": true,
+        "kind_label": "権限の確認",
+        "permission_input": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",
+        "title": "Edit の実行を許可しますか"
+      },
+      "id": "att-1",
+      "kind": "permission",
+      "multi_select": false,
+      "permission": {
+        "block_id": "blk-12-2",
+        "input_preview": "{\"file_path\":\"Cargo.toml\",\"old_string\":\"[package]\"",
+        "request_id": "req-7",
+        "tool_name": "Edit",
+        "tool_use_id": "toolu_01",
+        "truncation": {
+          "shown_chars": 48,
+          "total_bytes": 912
+        }
+      },
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "status": "open",
+      "work": {
+        "issue": 44,
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      }
+    }
+  ],
+  "attention_total": 4,
+  "generated_at": "2026-12-01T09:30:00Z",
+  "progress": {
+    "at": "2026-12-01T08:00:00Z",
+    "lines": [
+      {
+        "kind": "done",
+        "text": "段0の骨組みを develop に入れた"
+      },
+      {
+        "kind": "open",
+        "text": "deck-store の準拠テストを足す"
+      }
+    ]
+  },
+  "project": "project-deck"
+}

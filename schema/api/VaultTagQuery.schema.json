@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/projects/{project}/vault/tag?name=`。",
+  "properties": {
+    "name": {
+      "description": "`#` を除いた名前（付けてもよい）。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "VaultTagQuery",
+  "type": "object"
+}

@@ -1,16 +1,12 @@
-//! サービスの API を呼ぶ CLI。依存してよい workspace の crate は deck-api だけ。
+//! 取り込みや dot の補助に使う CLI。サービスの API を呼ぶだけで、依存してよい workspace の crate は
+//! deck-api だけ。
 //!
-//! 移植中の骨格。実装はモジュール単位で移していく。
+mod args;
+mod base;
+mod http;
+mod report;
+mod thread;
 
-/// 骨格がビルドできることの確認用。
-pub fn placeholder() -> &'static str {
-    "deck-cli"
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder_returns_crate_name() {
-        assert_eq!(super::placeholder(), "deck-cli");
-    }
-}
+pub use base::*;
+pub use report::*;
+pub use thread::*;

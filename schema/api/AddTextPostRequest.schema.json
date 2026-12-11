@@ -1,0 +1,30 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "投稿を追加するときのリクエスト本文（文字だけ）。",
+  "properties": {
+    "author": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "body": {
+      "default": "",
+      "type": "string"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "AddTextPostRequest",
+  "type": "object"
+}

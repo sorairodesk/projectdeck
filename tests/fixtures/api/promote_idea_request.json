@@ -1,0 +1,11 @@
+{
+  "content": {
+    "body": "## 目的\n思いつきをすぐ Issue にする",
+    "title": "一言の入力から Issue を作れるようにする"
+  },
+  "project": "project-deck",
+  "repo": {
+    "name": "project-deck",
+    "owner": "example"
+  }
+}

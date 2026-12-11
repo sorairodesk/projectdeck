@@ -1,0 +1,28 @@
+/* 会話の吹き出し：自分の発言は右に選択の色、bot やエージェントの発言は左に寄せる。
+   知らせのカード、畳んだツールの行、本文のない system の発言は全幅にして、3つを見分けられるようにする。
+   bot の欄（.bot-body）は 230-bot-panel-dot.css で同じ形にしてある */
+.posts > .post-user, .posts > .post-assistant { max-width: 92%; }
+.posts > .post-user { align-self: flex-end; color: var(--on-accent); background: var(--accent); }
+.posts > .post-user .meta { color: color-mix(in srgb, var(--on-accent) var(--mix-border-soft), transparent); }
+.posts > .post-user a { color: inherit; text-decoration: underline; }
+.posts > .post-assistant { align-self: flex-start; }
+.posts > .post-system, .posts > .post-notice-row, .posts > .quiet { align-self: stretch; max-width: none; }
+/* 畳んだ行の中のツールの結果は利用者の発言ではないので、吹き出しにしない */
+.quiet .posts > .post { align-self: stretch; max-width: none; }
+.quiet .posts > .post-user { color: var(--ink); background: var(--surface-control); }
+.quiet .posts > .post-user .meta { color: var(--ink-muted); }
+.quiet .posts > .post-user a { color: var(--link); text-decoration: none; }
+
+/* 会話に添える写真 */
+.attach-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
+.attach-button { display: inline-flex; align-items: center; padding: var(--space-2) var(--space-4); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-card); cursor: pointer; color: var(--ink); background: transparent; }
+.attach-button:hover { border-color: var(--link); }
+.attach-button.disabled { opacity: 0.5; pointer-events: none; }
+.attach-input { position: absolute; width: var(--border-hair); height: var(--border-hair); opacity: 0; overflow: hidden; }
+.attach-button:focus-within { outline: var(--border-strong) solid var(--link); outline-offset: var(--border-strong); }
+.attach-thumb { position: relative; display: inline-block; }
+.attach-thumb img { display: block; height: var(--size-thumb-h); width: auto; max-width: calc(var(--size-thumb-w) * 2); object-fit: cover; border-radius: var(--radius-card); border: var(--border-hair) solid var(--line-strong); }
+.attach-remove { position: absolute; top: calc(var(--space-3) * -1); right: calc(var(--space-3) * -1); width: var(--size-badge); height: var(--size-badge); padding: 0; line-height: 1; border-radius: var(--radius-round); }
+.attach-thumbs { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-3); }
+.attach-thumbs img { display: block; height: auto; width: auto; max-width: calc(var(--size-thumb-w) * 3); max-height: calc(var(--size-thumb-h) * 3); object-fit: cover; border-radius: var(--radius-card); border: var(--border-hair) solid var(--line-strong); }
+.composer-bot > .attach-bar { grid-column: 1 / -1; }

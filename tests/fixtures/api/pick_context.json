@@ -1,0 +1,21 @@
+{
+  "destinations": [
+    {
+      "channel": {
+        "data": "project-deck",
+        "kind": "project"
+      },
+      "label": "架空の企画の dot"
+    },
+    {
+      "channel": {
+        "data": "tr00000000-0000000000000000",
+        "kind": "track"
+      },
+      "label": "架空の Track",
+      "unavailable": "架空の理由"
+    }
+  ],
+  "project": "project-deck",
+  "project_name": "架空の企画"
+}

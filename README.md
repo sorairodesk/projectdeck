@@ -2,7 +2,7 @@
 
 複数の企画・リポジトリ・コーディングエージェントのセッションを、1つの画面で束ねて回すための開発用ダッシュボードです。
 
-> **開発段階です。** 既存の個人用実装からモジュール単位で移植している最中で、現在このリポジトリにあるのは骨格（Cargo workspace と CI）のみです。機能はまだ移植されていません。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
+> **開発段階です。** API の型（`deck-api`）、CLI（`deck-cli`）、エージェントのセッション管理（`deck-agent`）、画面要素の選択部品（`deck-pick`）、SQLite への保存（`deck-store`）、外部からの取得（`deck-sources`）、egui の閲覧窓口（`deck-ui`）、Web の画面（`deck-web`）、サービス本体（`deck-service`）の全モジュールが揃っています。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
 
 ## 課題と価値
 
@@ -29,24 +29,87 @@ Cargo workspace で、crate ごとに役割を分けています。
 | `deck-ui` | egui の Web 閲覧窓口 |
 | `deck-cli` | サービスの API を呼ぶ CLI |
 | `deck-pick` | 画面の要素を選んで修正の指示を出す部品 |
+| `deck-entry` | 決まったポートで待ち受け、今の版の deck-service へ中継する入口 |
+
+`apps/apple/DeckKit/Sources/DeckKit/Generated/` には、deck-api の型から生成した Swift のルート定義だけがあります。Apple クライアント本体は、このリポジトリにはまだありません。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
 
 ## 設定
 
-起動時の設定は JSON ファイルで渡します。雛形は [config.example.json](config.example.json) で、コピーして `config.json` を作り、自分の環境に合わせて書き換えます。`config.json` と運用データはリポジトリに含めません。
+起動時の設定は JSON ファイルで渡します。雛形は [config.example.json](config.example.json) で、コピーして `config.json` を作り、自分の環境に合わせて書き換えます。必須は `bind`、`data_dir`、`host_id`、`worktree_root`、`projects` で、ほかは省けます（雛形には任意の項目も含めています）。知らない項目は書き間違いとして断ります。`config.json` と運用データはリポジトリに含めません。
+
+GitHub の読み書きはサービスの PC の `gh` で行います。owner（利用者か組織）ごとに別のアカウントを使うときは、`github_accounts` に owner と `gh` の設定のフォルダ（`GH_CONFIG_DIR` に渡す絶対パス）を書きます。その owner のリポジトリと GitHub Projects の読み書き、その owner の Issue の作業用のセッション（サービスの PC で動くもの）がそのアカウントを使います。企画と Track のセッションと dot は、企画のリポジトリと GitHub Projects の owner で決めます。書いていない owner は、サービスの環境の `gh` のままです。フォルダには、`GH_CONFIG_DIR=<フォルダ> gh auth login` でログインしておきます（ないフォルダは起動のときにログで知らせます）。フォルダがないか、ログインが切れていると、その owner の `gh` だけでなく、作業と GitHub Projects の取得が丸ごと失敗します（取得の初めに、企画が使うアカウントごとに利用枠を調べ、1つでも失敗すると全体を失敗にするため）。雛形の `example-org` は、組織 `example-org` のリポジトリをそのフォルダのアカウントで読み書きする例です。
+
+`gh` は `GH_TOKEN`・`GITHUB_TOKEN` があるとフォルダのログインより先にそれを使うため、フォルダを渡すコマンドとセッションでは、サービスの環境のこの2つを外します（フォルダを渡さない owner には、そのまま渡ります）。紐づけ先の owner のアカウントが分かれるセッション（複数の owner の作業や企画に紐づくもの）には、どのフォルダも渡さず、サービスの環境の `gh` のままにします（どの owner がそうなったかはログに出します）。
+
+このため、フォルダを渡したサービスの PC のセッションの中では `GH_TOKEN`・`GITHUB_TOKEN` が見えません。そのセッションで動く MCP サーバーのうち、設定で `${GITHUB_TOKEN}` などを読むものには、トークンが渡らないことに気をつけてください（フォルダを渡さないセッションと、別の端末のセッションは今までどおりです）。
+
+見せたくない作業フォルダは `exclude_dirs`（場所）と `exclude_names`（フォルダの名前）で除きます。`exclude_names` は外のセッションの一覧、Orca の窓、Vault の書類に効きます。書かなければ除かれないので、業務のフォルダなどは必ず書いてください。
+
+## セキュリティの前提と API のトークン
+
+サービスの待ち受け（`bind`）は loopback（`127.0.0.1`）と `100.64.0.0/10` の範囲のアドレスだけに制限しています。tailnet だけに制限しているのではありません。`100.64.0.0/10` は Tailscale がアドレスを割り当てる範囲ですが、CGNAT（RFC 6598）と共用の範囲でもあり、サービスはそのアドレスが Tailscale のものかを確かめません。CGNAT の回線やほかの VPN で同じ範囲のアドレスを持つ機械では、tailnet 以外の相手にも届きます。`bind` には Tailscale が割り当てたアドレス（`tailscale ip -4` で分かります）だけを書き、届く範囲は Tailscale の ACL で絞ってください。トークンを設定しない場合、その経路に届く相手はだれでも API を読み書きできます。
+
+API のトークンを設定すると、`/v2/…` のすべての要求（読み取りも書き込みも）にトークンが要ります。Web の配信物（`/web/…`）とトークンを入れる画面（`/login`）だけは、トークンなしで開けます。例外は下に書く UI pick の4つの書き込みと、1つの読み取りです。
+
+1. トークンを作り、本人だけが読めるファイルに置きます（ほかの利用者が読める権限だと、サービスは起動しません）
+
+   ```bash
+   (umask 077; openssl rand -hex 32 > ~/.config/project-deck/api-token)
+   ```
+
+2. `config.json` に `"api_token_file": "/home/<you>/.config/project-deck/api-token"` を足して、サービスを起動し直します。サービスはトークンのハッシュだけを持ちます
+3. クライアントの接続方法
+   - **ブラウザ（deck-web）**: トークンがないと `/login` に移るので、そこでトークンを1回入れます。HttpOnly・SameSite=Strict の Cookie として保存され、以後の要求（SSE・画像・動画も）はそれで通ります。HTTPS のページから入れた場合だけ Secure を付けます。外すときは `DELETE /v2/auth/session` を送ります
+   - **deck-cli と deck-ui の native の窓**: 環境変数 `PROJECT_DECK_TOKEN_FILE` にトークンのファイルの場所を入れると、`Authorization: Bearer <トークン>` を付けて送ります
+   - **そのほかの HTTP クライアント**: `Authorization: Bearer <トークン>` を付けます
+4. トークンがないか違う要求には HTTP 401 を返します。本文の `kind` は古いアプリが読めるように `forbidden` のままです
+
+別のオリジンの画面（企画の mod）は、トークンを持たせず、SameSite=Strict の Cookie も届きません。そのため、トークンを設定しても、次の4つの UI pick の書き込みだけは、`Origin` がそのルートの企画の有効な mod の画面の指定にあるオリジンと完全に一致するときに限り、トークンなしで受けます（送り直しと Issue は指示メモの企画で見ます。`Origin` のない要求と `null` は受けません）。
+
+- `POST /v2/projects/{project}/ui-pick-images`（画像を上げる）
+- `POST /v2/projects/{project}/ui-notes`（指示メモを作って送る）
+- `POST /v2/ui-notes/{note}/resend`（送り直す）
+- `POST /v2/ui-notes/{note}/issue`（指示メモから Issue を作る）
+
+もう1つ、mod の画面が選ぶボタンを出すために、自分のページの文脈を読む `GET /v2/ui-pick/context?url=<ページの URL>` も、トークンなしで受けます。条件は、`Origin` がどれかの企画の有効な mod の画面の指定にあるオリジンと完全に一致し、かつ `url` のオリジン（`scheme://host[:port]`。mod のオリジンと同じ形にそろえます）がその `Origin` と同じであることです（`Origin` のない要求と `null`、`url` がないか読めない要求は受けません）。返すのは、そのページの持ち主の企画（その `Origin` を mod に持つ企画だけ）の ID と名前、送り先の候補（dot と Track の名前）です。
+
+ほかのメソッド（文脈の HEAD や指示メモの一覧も）とほかのルート（`GET /v2/ui-pick-images/{image}` も）、末尾に `/` を付けたパスや ID を `%` で書いたパスには、mod のオリジンからでもトークンが要ります。トークンなしで受けた応答には版番号（`X-Deck-Rev`）を付けず、取得元と Deck の中の失敗の文（`gh` の標準エラー、企画とリポジトリの設定、エージェントの起動の失敗など）も決まった文に置き換えます。元の文はサービスのログと、トークンのある要求（指示メモの一覧など）で読めます。ただし、`Origin` を偽れないのはブラウザだけで、ブラウザでないクライアント（`curl` など）は好きな値を送れます。mod に書いたオリジンは隠していないので、サービスに届く相手ならだれでも、トークンなしでこの5つを呼べる（指示メモをエージェントに送る・Issue を作る・画像を置く・mod のページの企画の名前と送り先の名前を読む）と考えてください。これを避けたい場合は、企画の mod を無効にしてください。
+
+Apple のクライアントはトークンにまだ対応していないので、使う場合はトークンを設定しないでください。
+
+トークンの有無にかかわらず、ブラウザの別のサイトのページからの書き込みは次の3つで断ります。`Host` は IP アドレス・`localhost`・`host_names` に書いた名前だけを受けます（DNS rebinding 対策）。`Origin` のある書き込みは `Host` と同じオリジンのものだけを受けます（例外は企画の mod に書いたオリジンからの UI pick）。書き込みの本文はフォーム・`text/plain`・種類のない本文を 415 で断り、別のサイトからは事前の確認（CORS preflight）なしに送れないようにしています。
+
+クラウドのエージェント向けの MCP（`cloud_mcp`）は、これとは別のトークン（画面の「クラウド接続」で発行）で守っています。
+
+掲示板（`cloud_mcp.board`）の Issue の題と本文は、クラウドのエージェントが書いたものをそのまま GitHub に書きます。仕事先や取引先の名前などを消したり置き換えたりする仕組みはありません（`exclude_names` も掲示板には効きません）。載せてはいけない名前があるなら、クラウドのエージェントへの指示（routine のプロンプトなど）の側で書かせないようにし、掲示板のリポジトリは非公開にしてください。
+
+掲示板の見直しの命令（`cloud_mcp.board.review.command`）は、`timeout_minutes` の分（1以上）を過ぎても終わらなければ打ち切ります。`timeout_minutes` を省くと 30 分で打ち切ります（以前は省くと打ち切りませんでした）。長くかかる見直しを回すなら、`timeout_minutes` を大きく書いてください。打ち切るときは命令をプロセスグループごと止めるので、包みのスクリプトが起こした `claude -p` なども残りません。
 
 ## 確認済みの範囲
 
-- 現在は骨格のみで、各 crate は最小の `lib.rs` とテスト1件だけです
-- 機能の移植はこれからモジュール単位で行い、移植した範囲をここに追記していきます
+- `deck-api`（API の型、I/O なし）が入っています。型の単体テスト（27件）と準拠テスト（9件。JSON Schema・見本 JSON・Swift ルートの生成物が型と一致すること、見本が Schema に合うことを検査）がローカルで通ることまで確認しています。CI でも同じテストを回します。Swift 側は生成だけで、コンパイルと照合は未確認です
+- `deck-cli`（サービスの API を呼ぶ CLI）が入っています。テストは仮の HTTP サービス相手までで、実サービスとはまだつないでいません。接続先の既定は `http://127.0.0.1:18765` で、`--server` 引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です（LAN や tailnet など信頼できる経路での利用を前提にしています）
+- `deck-agent`（コーディングエージェントのセッション管理）が入っています。単体テストと、偽の `claude` / `ssh` スクリプト相手のテストが通ることまで確認しています。本物の claude を呼ぶテスト（`--ignored`）と、SSH での起動を本物の端末で確かめることは未実施です
+- `deck-pick`（画面の要素を選んで修正の指示を出す部品）が入っています。単体テスト（27件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの動作は未確認です。別のオリジンの画面に付ける単体 bundle（`crates/deck-pick/build.sh`）も入っています
+- `deck-store`（SQLite への保存、バックアップ・復元、旧形式の保存先からの移行、管理コマンド `deck-store-admin`）が入っています。単体テストと、一時フォルダに作った保存先・旧形式の見本相手のテスト（合わせて56件）が通ることまで確認しています。Idea の Markdown 保存、Vault 索引、アイコン・添付・ピック画像のファイル保存も含みます（画像ファイルは SQLite のバックアップには含まれません）。実データの移行と、サービス（deck-service）との組み合わせは未確認です
+- `deck-sources`（GitHub・コーディングエージェント・Orca・Slack からの取得と、Issue 作成などの限られた書き込み）が入っています。単体テストと、偽のコマンド・一時ディレクトリ相手のテストが通ることまで確認しています。本物の `gh` / `claude` / Orca と本物の会話記録を読むテスト（`--ignored`）は未実施です。見せたくない作業フォルダの除外は既定では空で、設定で場所と名前を渡す形にしています。設定しなければ、そのフォルダの会話も画面に出ます（設定は deck-service が読みます）
+- `deck-ui`（egui の閲覧窓口。Web（WASM）と native の窓（`deck-window`、feature `window`）の両方）が入っています。単体テスト（33件）と WASM 向けのビルド確認までで、実画面での表示や実サービスとの接続は未確認です。Web 版は同じオリジンへ接続し、native の窓は接続先の既定が `http://127.0.0.1:18765` で、引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です
+- `deck-web`（Leptos の CSR の Web 画面）が入っています。単体テスト（186件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの表示や実サービスとの接続は未確認です。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
+- `deck-service`（HTTP API の本体）が入っています。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本物の `gh` / `claude` / Orca / Slack への接続と、画面との組み合わせは未確認です。待ち受けは loopback と `100.64.0.0/10`（Tailscale が使う範囲。CGNAT と共用で、tailnet だけには限りません）のアドレスだけに制限しています。API のトークンは任意で、設定方法は「セキュリティの前提と API のトークン」を見てください
+- 本番の版の切り替え（`deck-entry` と `deploy/deckctl`）は、手元の一時フォルダで、偽の systemctl を相手に「待機の起動での確認 → 切り替え → 戻し」と、切り替えの間も入口への要求が失敗しないことまで確認しています。本物の systemd と本番での切り替えは未実施です
+
+## 本番の版の切り替え
+
+本番は、新しい版を別のポートで立てて確かめてから入口だけを向け直す形で、数秒のメンテナンスで入れ替え、だめならすぐ前の版へ戻します。手順は [docs/release-switch.md](docs/release-switch.md)、データの形を変えるときの決まりは [docs/data-compat.md](docs/data-compat.md) です。
 
 ## 開発の進め方
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、Clippy、テストが走り、すべて通らないと develop / main へは入れません
+- CI（GitHub Actions）ではフォーマットチェック、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api・deck-pick・deck-web の WASM ビルド確認が走ります。フォーマットとテストが通らないと develop / main へは入れません
 
 ```bash
 cargo fmt --all
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 ```

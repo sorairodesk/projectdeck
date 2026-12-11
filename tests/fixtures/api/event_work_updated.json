@@ -1,0 +1,28 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "column": "in_progress",
+      "pr": {
+        "ci": "passed",
+        "head_sha": "0123456789abcdef0123456789abcdef01234567",
+        "number": 50,
+        "state": "draft",
+        "url": "https://github.com/example/project-deck/pull/50"
+      },
+      "priority": "p1",
+      "title": "段0：Cargo workspace と deck-api",
+      "updated_at": "2026-12-01T09:20:00Z",
+      "work": {
+        "issue": 44,
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      }
+    },
+    "kind": "work_updated"
+  },
+  "rev": 1202
+}

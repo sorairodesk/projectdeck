@@ -1,0 +1,901 @@
+//! テスト用のメモリ上の保存。deck-service の担当が、SQLite の実装を待たずにテストするために使う。
+//! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
+
+use std::collections::HashMap;
+
+use deck_api::{
+    ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
+    EventEnvelope, GitHubItem, IdempotencyKey, MessagePage, MessagePageQuery, ProgressReport,
+    ProjectId, ProjectMod, QueuedMessageId, ReportId, Rev, SessionId, SessionObservation, ThreadId,
+    ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, TimelineEntry, TimelinePage,
+    TimelineQuery, Timestamp, UiNote, UiNoteId,
+};
+
+use crate::{
+    BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord,
+    CoordinatorStore, DeckStore, EventsSince, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry,
+    QueueTarget, QueuedRecord, SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope,
+    UiPickStore,
+};
+
+#[derive(Debug, Default, Clone)]
+pub struct MemoryStore {
+    state: StoredState,
+    attention: Vec<AttentionItem>,
+    messages: Vec<deck_api::ConversationMessage>,
+    timeline: Vec<TimelineEntry>,
+    events: Vec<EventEnvelope>,
+    responses: HashMap<IdempotencyKey, String>,
+    coordinators: Vec<CoordinatorRecord>,
+    coordinator_sessions: Vec<CoordinatorSessionRecord>,
+    thread_posts: Vec<ThreadPost>,
+    thread_sessions: HashMap<ThreadId, SessionId>,
+    board_items: Vec<BoardItem>,
+    outbox: Vec<OutboxEntry>,
+    /// 最後に積んだ outbox の `seq`。本物の AUTOINCREMENT と同じく使い回さない。
+    last_seq: i64,
+    /// 残っている最も古い出来事の `rev`。これより古い出来事は捨てたことにする（`Gap` を確かめるテスト用）。
+    pub oldest_kept: Rev,
+    project_mods: Vec<ProjectMod>,
+    /// 足した順。
+    ui_notes: Vec<UiNote>,
+    /// 足した順。
+    send_queue: Vec<QueuedRecord>,
+}
+
+impl MemoryStore {
+    fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
+        let state = &mut self.state;
+        match event {
+            // 本物と同じく、企画は最初に登録した順のままにする。
+            DeckEvent::ProjectUpdated(project) => {
+                match state.projects.iter_mut().find(|p| p.id == project.id) {
+                    Some(stored) => *stored = project.clone(),
+                    None => state.projects.push(project.clone()),
+                }
+            }
+            DeckEvent::WorkUpdated(work) => {
+                state.works.retain(|w| w.work != work.work);
+                state.works.push(work.clone());
+            }
+            DeckEvent::SessionUpdated(session) => {
+                state.sessions.retain(|s| s.id != session.id);
+                state.sessions.push(session.clone());
+            }
+            DeckEvent::BindingAdded(binding) => {
+                if !state.bindings.contains(binding) {
+                    state.bindings.push(binding.clone());
+                }
+            }
+            DeckEvent::BindingRemoved(binding) => state.bindings.retain(|b| b != binding),
+            DeckEvent::MessageAppended(message) => {
+                if self
+                    .messages
+                    .iter()
+                    .any(|m| m.session == message.session && m.seq == message.seq)
+                {
+                    return Err(StoreError::Conflict(format!(
+                        "{} の seq {} はもうある",
+                        message.session, message.seq
+                    )));
+                }
+                self.messages.push(message.clone());
+            }
+            // 取得元の状態は deck-service がメモリで持つので、出来事の記録だけを残す。
+            DeckEvent::TurnFinished(_) | DeckEvent::SourceUpdated(_) => {}
+            DeckEvent::AttentionOpened(item) => {
+                if self.attention.iter().any(|a| a.id == item.id) {
+                    return Err(StoreError::Conflict(format!("{} はもうある", item.id)));
+                }
+                self.attention.push(item.clone());
+            }
+            DeckEvent::AttentionResolved(resolved) => {
+                let at = self
+                    .attention
+                    .iter()
+                    .position(|a| a.id == resolved.id)
+                    .ok_or(StoreError::NotFound)?;
+                let item = &mut self.attention[at];
+                if item.status != AttentionStatus::Open {
+                    return Err(StoreError::Conflict(format!(
+                        "{} はもう閉じている",
+                        item.id
+                    )));
+                }
+                item.status = resolved.status;
+                item.answer = resolved.answer.clone();
+                item.resolved_at = Some(resolved.resolved_at);
+                // 後ろへ移し、閉じた順を `closed_attention` で読めるようにする。開いているものの順は変わらない。
+                let item = self.attention.remove(at);
+                self.attention.push(item);
+            }
+            DeckEvent::TimelineAppended(entry) => self.timeline.push(entry.clone()),
+            DeckEvent::AgentSettingsUpdated(settings) => {
+                state.agent_settings.retain(|s| s.target != settings.target);
+                if !settings.is_empty() {
+                    state.agent_settings.push(settings.clone());
+                }
+            }
+            DeckEvent::IdeaIssueSettingUpdated(setting) => {
+                state
+                    .idea_issue_settings
+                    .retain(|s| s.project != setting.project);
+                if setting.mode != ApprovalMode::Manual {
+                    state.idea_issue_settings.push(setting.clone());
+                }
+            }
+            DeckEvent::DotApprovalUpdated(approval) => {
+                state
+                    .dot_approvals
+                    .retain(|a| a.project != approval.project);
+                if !approval.manual.is_empty() {
+                    state.dot_approvals.push(approval.clone());
+                }
+            }
+            DeckEvent::ReportPosted(report) => {
+                if state.reports.iter().any(|r| r.id == report.id) {
+                    return Err(StoreError::Conflict(format!("{} はもうある", report.id)));
+                }
+                state.reports.push(report.clone());
+            }
+            DeckEvent::ThreadCreated(new_thread) => {
+                if state.threads.iter().any(|t| t.id == new_thread.thread) {
+                    return Err(StoreError::Conflict(format!(
+                        "{} はもうある",
+                        new_thread.thread
+                    )));
+                }
+                let p = &new_thread.first_post;
+                let item = ThreadListItem {
+                    id: new_thread.thread.clone(),
+                    project: new_thread.project.clone(),
+                    title: new_thread.title.clone(),
+                    post_count: 1,
+                    created_at: new_thread.created_at,
+                    last_post_at: p.posted_at,
+                    latest_post_id: p.id.clone(),
+                    latest_media: p.media.clone(),
+                    anchor: new_thread.full_anchor(),
+                };
+                self.thread_posts.push(p.clone());
+                state.threads.insert(0, item);
+            }
+            DeckEvent::ThreadPostAdded(post) => {
+                let idx = state
+                    .threads
+                    .iter()
+                    .position(|t| t.id == post.thread)
+                    .ok_or(StoreError::NotFound)?;
+                {
+                    let item = &mut state.threads[idx];
+                    item.post_count += 1;
+                    if post.posted_at >= item.last_post_at {
+                        item.last_post_at = post.posted_at;
+                        item.latest_post_id = post.id.clone();
+                        item.latest_media = post.media.clone();
+                    }
+                }
+                self.thread_posts.push(post.clone());
+                // keep list sorted by last_post_at desc
+                let updated = state.threads.remove(idx);
+                let insert_at = state
+                    .threads
+                    .iter()
+                    .position(|t| t.last_post_at <= updated.last_post_at)
+                    .unwrap_or(state.threads.len());
+                state.threads.insert(insert_at, updated);
+            }
+            DeckEvent::ThreadPostDraftUpdated(post) => {
+                let stored = self
+                    .thread_posts
+                    .iter_mut()
+                    .find(|p| p.id == post.id)
+                    .ok_or(StoreError::NotFound)?;
+                stored.draft = post.draft.clone();
+            }
+            DeckEvent::ThreadSessionStarted(started) => {
+                if !state.threads.iter().any(|t| t.id == started.thread) {
+                    return Err(StoreError::NotFound);
+                }
+                if self.thread_sessions.contains_key(&started.thread) {
+                    return Err(StoreError::Conflict(format!(
+                        "{} のセッションはもうある",
+                        started.thread
+                    )));
+                }
+                self.thread_sessions
+                    .insert(started.thread.clone(), started.session.clone());
+            }
+            // 本物と同じく、Track は最初に作った順のままにする。しまった Track も残し、`state()` で外す。
+            DeckEvent::TrackUpdated(track) => {
+                if track.archived_at.is_none() {
+                    let items: Vec<&GitHubItem> =
+                        track.links.iter().filter_map(|l| l.item.github()).collect();
+                    for (i, item) in items.iter().enumerate() {
+                        if items[..i].contains(item) {
+                            return Err(StoreError::track_item_taken(item, &track.id.0, &track.id));
+                        }
+                        if let Some(other) = state.tracks.iter().find(|t| {
+                            t.id != track.id
+                                && t.archived_at.is_none()
+                                && t.links.iter().any(|l| l.item.github() == Some(*item))
+                        }) {
+                            return Err(StoreError::track_item_taken(item, &other.id.0, &track.id));
+                        }
+                    }
+                }
+                match state.tracks.iter_mut().find(|t| t.id == track.id) {
+                    Some(stored) => *stored = track.clone(),
+                    None => state.tracks.push(track.clone()),
+                }
+            }
+            // 本物と同じく、最初に入れた順のままにする。
+            DeckEvent::MergeQueueUpdated(entry) => {
+                match state.merge_queue.iter_mut().find(|e| e.id == entry.id) {
+                    Some(stored) => *stored = entry.clone(),
+                    None => state.merge_queue.push(entry.clone()),
+                }
+            }
+            DeckEvent::PrReviewUpdated(review) => {
+                match state.pr_reviews.iter_mut().find(|r| r.id == review.id) {
+                    Some(stored) => *stored = review.clone(),
+                    None => state.pr_reviews.push(review.clone()),
+                }
+            }
+            DeckEvent::MessageDelta(_) | DeckEvent::Gap(_) => return Err(StoreError::NotPersisted),
+        }
+        Ok(())
+    }
+}
+
+impl CoordinatorStore for MemoryStore {
+    fn coordinators(&self) -> Result<Vec<CoordinatorRecord>, StoreError> {
+        Ok(self.coordinators.clone())
+    }
+
+    fn put_coordinator(&mut self, record: &CoordinatorRecord) -> Result<(), StoreError> {
+        match self.coordinators.iter_mut().find(|c| c.id == record.id) {
+            Some(stored) => {
+                *stored = CoordinatorRecord {
+                    project: stored.project.clone(),
+                    created_at: stored.created_at,
+                    ..record.clone()
+                }
+            }
+            None => self.coordinators.push(record.clone()),
+        }
+        Ok(())
+    }
+
+    fn coordinator_sessions(
+        &self,
+        id: &CoordinatorId,
+        limit: u32,
+    ) -> Result<Vec<CoordinatorSessionRecord>, StoreError> {
+        let mut sessions: Vec<_> = self
+            .coordinator_sessions
+            .iter()
+            .rev()
+            .filter(|s| &s.coordinator == id)
+            .cloned()
+            .collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.started_at));
+        sessions.truncate(limit as usize);
+        Ok(sessions)
+    }
+
+    fn put_coordinator_session(
+        &mut self,
+        record: &CoordinatorSessionRecord,
+    ) -> Result<(), StoreError> {
+        if !self.coordinators.iter().any(|c| c.id == record.coordinator) {
+            return Err(StoreError::NotFound);
+        }
+        let stored = self
+            .coordinator_sessions
+            .iter_mut()
+            .find(|s| s.coordinator == record.coordinator && s.session == record.session);
+        match stored {
+            Some(stored) => {
+                stored.ended_at = record.ended_at;
+                stored.reason = record.reason;
+                stored.handoff_file = record.handoff_file.clone();
+            }
+            None => self.coordinator_sessions.push(record.clone()),
+        }
+        Ok(())
+    }
+}
+
+impl BoardSyncStore for MemoryStore {
+    fn board_items(&self) -> Result<Vec<BoardItem>, StoreError> {
+        let mut items = self.board_items.clone();
+        items.sort_by(|a, b| (&a.board, &a.item).cmp(&(&b.board, &b.item)));
+        Ok(items)
+    }
+
+    fn put_board_item(&mut self, item: &BoardItem) -> Result<(), StoreError> {
+        match self
+            .board_items
+            .iter_mut()
+            .find(|b| b.board == item.board && b.item == item.item)
+        {
+            Some(stored) => *stored = item.clone(),
+            None => self.board_items.push(item.clone()),
+        }
+        Ok(())
+    }
+
+    fn outbox(&self) -> Result<Vec<OutboxEntry>, StoreError> {
+        let mut entries = self.outbox.clone();
+        entries.sort_by_key(|e| (e.next_at, e.seq));
+        Ok(entries)
+    }
+
+    fn finish_outbox(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError> {
+        let before = self.outbox.len();
+        self.outbox.retain(|e| e.seq != entry.seq);
+        Ok(self.outbox.len() < before)
+    }
+
+    fn retry_outbox(
+        &mut self,
+        entry: &OutboxEntry,
+        next_at: Timestamp,
+        error: &str,
+    ) -> Result<bool, StoreError> {
+        let Some(entry) = self.outbox.iter_mut().find(|e| e.seq == entry.seq) else {
+            return Ok(false);
+        };
+        entry.attempts += 1;
+        entry.next_at = next_at;
+        entry.last_error = Some(error.to_owned());
+        Ok(true)
+    }
+}
+
+impl UiPickStore for MemoryStore {
+    fn project_mods(&self) -> Result<Vec<ProjectMod>, StoreError> {
+        let mut mods = self.project_mods.clone();
+        mods.sort_by(|a, b| a.project.0.cmp(&b.project.0));
+        Ok(mods)
+    }
+
+    fn put_project_mod(&mut self, record: &ProjectMod) -> Result<(), StoreError> {
+        // 今の種類は UI pick だけなので、企画が同じなら同じ設定。
+        self.project_mods.retain(|m| m.project != record.project);
+        self.project_mods.push(record.clone());
+        Ok(())
+    }
+
+    fn ui_note(&self, id: &UiNoteId) -> Result<Option<UiNote>, StoreError> {
+        Ok(self.ui_notes.iter().find(|n| &n.id == id).cloned())
+    }
+
+    fn ui_notes(&self, project: &ProjectId) -> Result<Vec<UiNote>, StoreError> {
+        let mut notes: Vec<_> = self
+            .ui_notes
+            .iter()
+            .rev()
+            .filter(|n| &n.project == project)
+            .cloned()
+            .collect();
+        notes.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+        Ok(notes)
+    }
+
+    fn put_ui_note(&mut self, note: &UiNote) -> Result<(), StoreError> {
+        match self.ui_notes.iter_mut().find(|n| n.id == note.id) {
+            Some(stored) => *stored = note.clone(),
+            None => self.ui_notes.push(note.clone()),
+        }
+        Ok(())
+    }
+}
+
+impl SendQueueStore for MemoryStore {
+    fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError> {
+        Ok(self
+            .send_queue
+            .iter()
+            .filter(|r| &r.target == target)
+            .cloned()
+            .collect())
+    }
+
+    fn queue_targets(&self) -> Result<Vec<QueueTarget>, StoreError> {
+        let mut targets: Vec<QueueTarget> = Vec::new();
+        for record in &self.send_queue {
+            if !targets.contains(&record.target) {
+                targets.push(record.target.clone());
+            }
+        }
+        Ok(targets)
+    }
+
+    fn queued_message(&self, id: &QueuedMessageId) -> Result<Option<QueuedRecord>, StoreError> {
+        Ok(self.send_queue.iter().find(|r| &r.id == id).cloned())
+    }
+
+    fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError> {
+        match self.send_queue.iter_mut().find(|r| r.id == record.id) {
+            Some(stored) => stored.text = record.text.clone(),
+            None => self.send_queue.push(record.clone()),
+        }
+        Ok(())
+    }
+
+    fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError> {
+        let before = self.send_queue.len();
+        self.send_queue.retain(|r| &r.id != id);
+        Ok(self.send_queue.len() != before)
+    }
+}
+
+impl DeckStore for MemoryStore {
+    fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
+        if let Some(IdempotentResponse { key, .. }) = &write.response
+            && self.responses.contains_key(key)
+        {
+            return Err(StoreError::idempotency_known(key));
+        }
+        // 途中で失敗したら何も記録しないように、写しに当てはめてから入れ替える。
+        let mut next = self.clone();
+        for mut event in write.events {
+            let rev = Rev(next.state.rev.0 + 1);
+            if let DeckEvent::TimelineAppended(entry) = &mut event {
+                entry.rev = rev;
+                entry.at = at;
+            }
+            // 判断待ちの表示の文面はサービスが作るので、本物と同じく保存しない。
+            if let DeckEvent::AttentionOpened(item) = &mut event {
+                item.display = None;
+            }
+            next.apply(&event)?;
+            next.state.rev = rev;
+            next.events.push(EventEnvelope {
+                rev: next.state.rev,
+                at,
+                event,
+            });
+        }
+        for BoardMove {
+            board,
+            item,
+            column,
+        } in write.moves
+        {
+            let same = |e: &OutboxEntry| e.board == board && e.item == item;
+            let (attempts, next_at, last_error) = next
+                .outbox
+                .iter()
+                .find(|e| same(e) && e.attempts < OUTBOX_MAX_ATTEMPTS)
+                .map_or((0, at, None), |e| {
+                    (e.attempts, e.next_at, e.last_error.clone())
+                });
+            next.outbox.retain(|e| !same(e));
+            next.last_seq += 1;
+            next.outbox.push(OutboxEntry {
+                seq: next.last_seq,
+                board,
+                item,
+                column,
+                attempts,
+                next_at,
+                last_error,
+                enqueued_at: at,
+            });
+        }
+        if let Some(IdempotentResponse { key, response }) = write.response {
+            next.responses.insert(key, response);
+        }
+        *self = next;
+        Ok(self.state.rev)
+    }
+
+    fn observe(
+        &mut self,
+        session: &SessionId,
+        observation: SessionObservation,
+    ) -> Result<(), StoreError> {
+        let stored = self
+            .state
+            .sessions
+            .iter_mut()
+            .find(|s| &s.id == session)
+            .ok_or(StoreError::NotFound)?;
+        stored.observed = Some(observation);
+        Ok(())
+    }
+
+    fn state(&self) -> Result<StoredState, StoreError> {
+        let mut state = self.state.clone();
+        state.tracks.retain(|t| t.archived_at.is_none());
+        state.open_attention = self
+            .attention
+            .iter()
+            .filter(|a| a.status == AttentionStatus::Open)
+            .cloned()
+            .collect();
+        Ok(state)
+    }
+
+    fn events_since(&self, since: Rev, limit: u32) -> Result<EventsSince, StoreError> {
+        if since > self.state.rev || since.0.saturating_add(1) < self.oldest_kept.0 {
+            return Ok(EventsSince::Gap {
+                oldest_kept: self.oldest_kept,
+            });
+        }
+        Ok(EventsSince::Events(
+            self.events
+                .iter()
+                .filter(|e| e.rev > since)
+                .take(limit as usize)
+                .cloned()
+                .collect(),
+        ))
+    }
+
+    fn messages(
+        &self,
+        session: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<MessagePage, StoreError> {
+        let mut all: Vec<_> = self
+            .messages
+            .iter()
+            .filter(|m| &m.session == session)
+            .filter(|m| query.before.is_none_or(|before| m.seq < before))
+            .filter(|m| query.after.is_none_or(|after| m.seq > after))
+            .cloned()
+            .collect();
+        all.sort_by_key(|m| m.seq);
+        let limit = query.limit as usize;
+        let (messages, has_more) = if query.after.is_some() {
+            // 続きを読む：古いほうから limit 件。
+            let has_more = all.len() > limit;
+            (all.into_iter().take(limit).collect(), has_more)
+        } else {
+            // 最新、またはさかのぼる：新しいほうから limit 件を昇順で。
+            let skip = all.len().saturating_sub(limit);
+            (all[skip..].to_vec(), skip > 0)
+        };
+        Ok(MessagePage {
+            session: session.clone(),
+            messages,
+            has_more,
+        })
+    }
+
+    fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
+        let mut entries: Vec<_> = self
+            .timeline
+            .iter()
+            .filter(|e| query.before.is_none_or(|before| e.rev < before))
+            .cloned()
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.rev));
+        let has_more = entries.len() > query.limit as usize;
+        entries.truncate(query.limit as usize);
+        Ok(TimelinePage { entries, has_more })
+    }
+
+    fn project_timeline(
+        &self,
+        scope: &TimelineScope,
+        query: &TimelineQuery,
+    ) -> Result<TimelinePage, StoreError> {
+        let mut entries: Vec<_> = self
+            .timeline
+            .iter()
+            .filter(|e| query.before.is_none_or(|before| e.rev < before))
+            .filter(|e| {
+                e.work.as_ref().is_some_and(|w| w.project == scope.project)
+                    || e.session
+                        .as_ref()
+                        .is_some_and(|s| scope.sessions.contains(s))
+            })
+            .cloned()
+            .collect();
+        entries.sort_by_key(|e| std::cmp::Reverse(e.rev));
+        let has_more = entries.len() > query.limit as usize;
+        entries.truncate(query.limit as usize);
+        Ok(TimelinePage { entries, has_more })
+    }
+
+    fn attention(&self, id: &AttentionId) -> Result<AttentionItem, StoreError> {
+        self.attention
+            .iter()
+            .find(|a| &a.id == id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    fn closed_attention(&self, limit: u32) -> Result<Vec<AttentionItem>, StoreError> {
+        Ok(self
+            .attention
+            .iter()
+            .rev()
+            .filter(|a| a.status != AttentionStatus::Open)
+            .take(limit as usize)
+            .cloned()
+            .collect())
+    }
+
+    fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError> {
+        self.state
+            .reports
+            .iter()
+            .find(|r| &r.id == id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    fn thread(&self, id: &ThreadId) -> Result<ThreadPage, StoreError> {
+        let item = self
+            .state
+            .threads
+            .iter()
+            .find(|t| &t.id == id)
+            .ok_or(StoreError::NotFound)?;
+        let posts: Vec<ThreadPost> = self
+            .thread_posts
+            .iter()
+            .filter(|p| &p.thread == id)
+            .cloned()
+            .collect();
+        Ok(ThreadPage {
+            id: id.clone(),
+            project: item.project.clone(),
+            title: item.title.clone(),
+            created_at: item.created_at,
+            posts,
+            anchor: item.anchor.clone(),
+            session: self.thread_sessions.get(id).cloned(),
+            origin: None,
+        })
+    }
+
+    fn thread_post(&self, id: &ThreadPostId) -> Result<ThreadPost, StoreError> {
+        self.thread_posts
+            .iter()
+            .find(|p| &p.id == id)
+            .cloned()
+            .ok_or(StoreError::NotFound)
+    }
+
+    fn idempotent_response(&self, key: &IdempotencyKey) -> Result<Option<String>, StoreError> {
+        Ok(self.responses.get(key).cloned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{
+        AttentionKind, AttentionResolved, Gap, MessageDelta, ProjectId, ProjectSummary,
+    };
+
+    use super::*;
+
+    fn at() -> Timestamp {
+        Timestamp::from_unix_secs(1_796_117_400).unwrap()
+    }
+
+    fn project(name: &str) -> DeckEvent {
+        DeckEvent::ProjectUpdated(ProjectSummary {
+            id: ProjectId("p".into()),
+            name: name.into(),
+            column: deck_api::Column::Todo,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            repos: vec![],
+            updated_at: None,
+        })
+    }
+
+    fn attention(id: &str) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId(id.into()),
+            kind: AttentionKind::Question,
+            status: AttentionStatus::Open,
+            ask: "?".into(),
+            options: vec![],
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: at(),
+            resolved_at: None,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn commit_advances_rev_per_event_and_replays() {
+        let mut store = MemoryStore::default();
+        let rev = store
+            .commit(at(), vec![project("a"), project("b")])
+            .unwrap();
+        assert_eq!(rev, Rev(2));
+        let state = store.state().unwrap();
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!(state.projects[0].name, "b");
+        let EventsSince::Events(events) = store.events_since(Rev(1), 10).unwrap() else {
+            panic!("Gap は出ない");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].rev, Rev(2));
+    }
+
+    #[test]
+    fn failed_commit_records_nothing() {
+        let mut store = MemoryStore::default();
+        let delta = DeckEvent::MessageDelta(MessageDelta {
+            session: SessionId("s".into()),
+            turn_id: None,
+            text: "x".into(),
+        });
+        assert_eq!(
+            store.commit(at(), vec![project("a"), delta]),
+            Err(StoreError::NotPersisted)
+        );
+        assert_eq!(store.state().unwrap().rev, Rev(0));
+        assert!(store.state().unwrap().projects.is_empty());
+        let gap = DeckEvent::Gap(Gap {
+            since: Rev(0),
+            reason: String::new(),
+        });
+        assert_eq!(store.commit(at(), vec![gap]), Err(StoreError::NotPersisted));
+    }
+
+    #[test]
+    fn resolving_closed_attention_conflicts() {
+        let mut store = MemoryStore::default();
+        store
+            .commit(at(), vec![DeckEvent::AttentionOpened(attention("a1"))])
+            .unwrap();
+        let resolve = || {
+            DeckEvent::AttentionResolved(AttentionResolved {
+                id: AttentionId("a1".into()),
+                status: AttentionStatus::Dismissed,
+                answer: None,
+                resolved_at: at(),
+            })
+        };
+        store.commit(at(), vec![resolve()]).unwrap();
+        assert!(store.state().unwrap().open_attention.is_empty());
+        assert!(matches!(
+            store.commit(at(), vec![resolve()]),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn events_since_reports_gap() {
+        let mut store = MemoryStore::default();
+        let events: Vec<_> = (0..12).map(|i| project(&i.to_string())).collect();
+        store.commit(at(), events).unwrap();
+        store.oldest_kept = Rev(10);
+        let gap = EventsSince::Gap {
+            oldest_kept: Rev(10),
+        };
+        assert_eq!(store.events_since(Rev(3), 10).unwrap(), gap);
+        assert!(
+            matches!(store.events_since(Rev(9), 10).unwrap(), EventsSince::Events(e) if e.len() == 3),
+            "rev 10 から残っていれば since=9 の続きは送れる"
+        );
+        assert_eq!(
+            store.events_since(Rev(13), 10).unwrap(),
+            gap,
+            "今の rev より先"
+        );
+    }
+
+    #[test]
+    fn commit_overwrites_timeline_rev_and_at() {
+        let mut store = MemoryStore::default();
+        let entry = deck_api::TimelineEntry {
+            rev: Rev(0),
+            at: Timestamp::from_unix_secs(0).unwrap(),
+            kind: deck_api::TimelineKind::PrOpened,
+            summary: "x".into(),
+            work: None,
+            session: None,
+        };
+        store
+            .commit(
+                at(),
+                vec![project("a"), DeckEvent::TimelineAppended(entry.clone())],
+            )
+            .unwrap();
+        let page = store
+            .timeline(&TimelineQuery {
+                before: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(page.entries[0].rev, Rev(2));
+        assert_eq!(page.entries[0].at, at());
+        let EventsSince::Events(events) = store.events_since(Rev(1), 10).unwrap() else {
+            panic!("Gap は出ない");
+        };
+        assert!(matches!(&events[0].event, DeckEvent::TimelineAppended(e) if e.rev == Rev(2)));
+    }
+
+    #[test]
+    fn observe_updates_time_without_rev() {
+        use deck_api::{
+            AgentSession, ExternalSession, ExternalSource, Freshness, HostId, ObservationSource,
+            Ownership, Provider, SessionState,
+        };
+        let mut store = MemoryStore::default();
+        let id = SessionId("s".into());
+        let session = AgentSession {
+            id: id.clone(),
+            provider: Provider::ClaudeCode,
+            role: None,
+            ownership: Ownership::External(ExternalSession {
+                source: ExternalSource::AgentsCli,
+            }),
+            state: SessionState::Idle,
+            observed: None,
+            freshness: Freshness::Unobserved,
+            host: HostId("h".into()),
+            cwd: None,
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+        };
+        store
+            .commit(at(), vec![DeckEvent::SessionUpdated(session)])
+            .unwrap();
+        let observation = SessionObservation {
+            at: at(),
+            source: ObservationSource::AgentsCli,
+        };
+        store.observe(&id, observation.clone()).unwrap();
+        let state = store.state().unwrap();
+        assert_eq!(state.rev, Rev(1), "observe は rev を進めない");
+        assert_eq!(state.sessions[0].observed, Some(observation.clone()));
+        assert_eq!(
+            store.observe(&SessionId("none".into()), observation),
+            Err(StoreError::NotFound)
+        );
+    }
+
+    #[test]
+    fn duplicate_message_seq_conflicts() {
+        let message = deck_api::ConversationMessage {
+            attachments: Vec::new(),
+            session: SessionId("s".into()),
+            seq: 1,
+            role: deck_api::MessageRole::User,
+            blocks: vec![],
+            at: at(),
+            turn_id: None,
+            uuid: None,
+            parent_uuid: None,
+            parent_tool_use_id: None,
+        };
+        let mut store = MemoryStore::default();
+        store
+            .commit(at(), vec![DeckEvent::MessageAppended(message.clone())])
+            .unwrap();
+        assert!(matches!(
+            store.commit(at(), vec![DeckEvent::MessageAppended(message)]),
+            Err(StoreError::Conflict(_))
+        ));
+    }
+}

@@ -1,0 +1,137 @@
+{
+  "notes": [
+    {
+      "created_at": "2026-12-01T09:00:00Z",
+      "delivery": {
+        "data": {
+          "error": "架空の失敗の理由"
+        },
+        "kind": "failed"
+      },
+      "destination": {
+        "data": "project-deck",
+        "kind": "project"
+      },
+      "id": "un00000000-0000000000000000",
+      "pick": {
+        "elements": [
+          {
+            "rect": {
+              "height": 202,
+              "width": 343,
+              "x": 727,
+              "y": 378
+            },
+            "selector": "[data-ui=\"work-card\"][data-ui-key=\"example/project-deck#44\"]",
+            "tag": "div",
+            "text": "#44 架空の作業",
+            "ui_marks": [
+              {
+                "name": "works-board"
+              },
+              {
+                "key": "example/project-deck#44",
+                "name": "work-card"
+              }
+            ]
+          },
+          {
+            "rect": {
+              "height": 24,
+              "width": 24,
+              "x": 0,
+              "y": 0
+            },
+            "selector": "main > button:nth-of-type(1)",
+            "tag": "button",
+            "text": "",
+            "ui_marks": []
+          }
+        ],
+        "page": {
+          "title": "架空の画面",
+          "url": "http://127.0.0.1:18765/web/#/projects/project-deck",
+          "viewport": {
+            "height": 900,
+            "width": 1440
+          }
+        }
+      },
+      "project": "project-deck",
+      "text": "架空の指示"
+    },
+    {
+      "created_at": "2026-12-01T09:00:00Z",
+      "delivery": {
+        "data": {
+          "queued": false,
+          "session": "00000000-0000-4000-8000-000000000001",
+          "turn_id": "turn-0001"
+        },
+        "kind": "sent"
+      },
+      "destination": {
+        "data": "project-deck",
+        "kind": "project"
+      },
+      "id": "un00000000-0000000000000000",
+      "pick": {
+        "elements": [
+          {
+            "rect": {
+              "height": 202,
+              "width": 343,
+              "x": 727,
+              "y": 378
+            },
+            "selector": "[data-ui=\"work-card\"][data-ui-key=\"example/project-deck#44\"]",
+            "tag": "div",
+            "text": "#44 架空の作業",
+            "ui_marks": [
+              {
+                "name": "works-board"
+              },
+              {
+                "key": "example/project-deck#44",
+                "name": "work-card"
+              }
+            ]
+          },
+          {
+            "rect": {
+              "height": 24,
+              "width": 24,
+              "x": 0,
+              "y": 0
+            },
+            "selector": "main > button:nth-of-type(1)",
+            "tag": "button",
+            "text": "",
+            "ui_marks": []
+          }
+        ],
+        "image": {
+          "id": "pi00000000-0000000000000000",
+          "media": {
+            "content_type": "image/png",
+            "height": 900,
+            "kind": "image",
+            "size_bytes": 204800,
+            "width": 1440
+          }
+        },
+        "page": {
+          "title": "架空の画面",
+          "url": "http://127.0.0.1:18765/web/#/projects/project-deck",
+          "viewport": {
+            "height": 900,
+            "width": 1440
+          }
+        }
+      },
+      "project": "project-deck",
+      "text": "架空の指示"
+    }
+  ],
+  "project": "project-deck"
+}

@@ -1,21 +1,106 @@
 {
-    "_comment": "設定ファイルの雛形。コピーして config.json を作り、自分の環境に合わせて書き換える。config.json はリポジトリに含めない。移植中のため項目は今後変わる可能性がある。",
     "bind": [
         "127.0.0.1:18765"
     ],
     "data_dir": "/path/to/projectdeck-data",
+    "web_dir": "/path/to/projectdeck-web",
+    "host_names": [
+        "deck-server"
+    ],
     "host_id": "my-host",
     "worktree_root": "/path/to/worktrees",
+    "cleanup_merged_worktrees": false,
     "repos": {
         "owner/example-repo": "/path/to/example-repo"
     },
+    "chat_model": "sonnet",
+    "work_model": "sonnet",
+    "coordinator_model": "opus",
+    "work_permission_mode": "auto",
+    "exclude_dirs": [
+        "/path/to/private-work"
+    ],
+    "exclude_names": [
+        "company"
+    ],
+    "works_interval_secs": 1800,
+    "reports_limit_gib": 20,
+    "max_work_sessions": 4,
+    "github_projects_write": false,
+    "github_accounts": {
+        "example-org": "/path/to/gh-config/example-org"
+    },
+    "orca": {
+        "program": "/opt/Orca/resources/bin/orca-ide",
+        "allow": [
+            "/path/to/projects"
+        ],
+        "exclude": [
+            "/path/to/private-work"
+        ],
+        "exclude_bots": [
+            "work-bot"
+        ]
+    },
+    "coordinator": {
+        "handoff_tokens": 150000,
+        "handoff_every_secs": 86400
+    },
+    "max_live_processes": 8,
+    "duet_gateway": {
+        "name": "project-deck-duet",
+        "program": "/path/to/claude",
+        "model": "opus",
+        "permission_mode": "dontAsk"
+    },
+    "cloud_mcp": {
+        "bind": "127.0.0.1:18766",
+        "board": {
+            "repo": "owner/board",
+            "labels": [
+                "example",
+                "候補"
+            ],
+            "confirmed_label": "確認済み",
+            "adopted_label": "採用",
+            "candidate_label": "候補",
+            "writes_per_hour": 30,
+            "project": "example-project",
+            "review": {
+                "command": [
+                    "/path/to/review-command"
+                ],
+                "delay_minutes": 10,
+                "max_per_day": 10,
+                "timeout_minutes": 30
+            }
+        }
+    },
+    "idle_stop_secs": 3600,
     "devices": [
         {
-            "id": "my-device",
-            "name": "My Device",
-            "kind": "other"
+            "id": "my-laptop",
+            "name": "My Laptop",
+            "kind": "mac",
+            "ssh": "user@my-laptop",
+            "claude": "/path/to/claude",
+            "worktree_root": "/path/to/worktrees",
+            "repos": {
+                "owner/example-repo": "/path/to/example-repo"
+            },
+            "mounts": [],
+            "identity_file": "/path/to/ssh-key",
+            "known_hosts": "/path/to/known-hosts",
+            "max_work_sessions": 4,
+            "placement": "auto"
+        },
+        {
+            "id": "my-phone",
+            "name": "My Phone",
+            "kind": "phone"
         }
     ],
+    "mounts": [],
     "projects": [
         {
             "id": "example-project",
@@ -26,7 +111,42 @@
                     "owner": "owner",
                     "name": "example-repo"
                 }
-            ]
+            ],
+            "board": {
+                "owner": "owner",
+                "number": 1
+            }
         }
-    ]
+    ],
+    "merge_queue": [
+        {
+            "project": "example-project",
+            "repo": {
+                "owner": "owner",
+                "name": "example-repo"
+            },
+            "base": "develop",
+            "dot_enqueue": "manual",
+            "auto_enqueue": false,
+            "queue_label": "queue"
+        }
+    ],
+    "ntfy": {
+        "server": "https://ntfy.sh",
+        "topic": "change-me-to-a-random-topic",
+        "token_file": "/path/to/ntfy-token",
+        "detail": false,
+        "click": "http://127.0.0.1:18765/web/",
+        "delay_secs": 10
+    },
+    "slack": {
+        "token_file": "/path/to/slack-token",
+        "channels": [
+            {
+                "id": "C0123456789",
+                "name": "general"
+            }
+        ],
+        "check_minutes": 60
+    }
 }

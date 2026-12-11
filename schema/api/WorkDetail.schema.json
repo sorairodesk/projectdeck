@@ -1,0 +1,322 @@
+{
+  "$defs": {
+    "CiState": {
+      "description": "PR の head の CI をまとめた結果。1つでも失敗していれば `failed`、次に実行中があれば `pending`。",
+      "enum": [
+        "pending",
+        "passed",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "Column": {
+      "description": "カンバンの列。",
+      "oneOf": [
+        {
+          "enum": [
+            "idea",
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "preview",
+          "description": "PR と確認の手順がそろい、利用者のレビュー・動作確認を待つ。",
+          "type": "string"
+        }
+      ]
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "PrDetail": {
+      "description": "PR の本文と変わったファイル。",
+      "properties": {
+        "body_markdown": {
+          "type": "string"
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/PrFile"
+          },
+          "type": "array"
+        },
+        "pr": {
+          "$ref": "#/$defs/PrRef"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pr",
+        "title",
+        "body_markdown",
+        "files"
+      ],
+      "type": "object"
+    },
+    "PrFile": {
+      "description": "PR の中で変わったファイル。",
+      "properties": {
+        "additions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "patch": {
+          "description": "差分（unified diff）。`detail=summary` では送らない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "additions",
+        "deletions"
+      ],
+      "type": "object"
+    },
+    "PrRef": {
+      "description": "作業に対応する PR。",
+      "properties": {
+        "ci": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CiState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "開いている PR の CI。検査がないときと、閉じた PR では持たない。"
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/PrState"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "url",
+        "state"
+      ],
+      "type": "object"
+    },
+    "PrState": {
+      "enum": [
+        "draft",
+        "open",
+        "merged",
+        "closed"
+      ],
+      "type": "string"
+    },
+    "Priority": {
+      "description": "優先度（GitHub のタグ `priority:1/2/3`）。",
+      "enum": [
+        "p1",
+        "p2",
+        "p3"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Tag": {
+      "description": "企画と作業に付けるタグ。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "Truncation": {
+      "description": "本文を短くしたときの情報。",
+      "properties": {
+        "shown_chars": {
+          "description": "送った文字数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "元の本文の大きさ（バイト）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shown_chars",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    },
+    "WorkSummary": {
+      "description": "作業（下の層のカード）。判断待ちの有無はここに持たず、[`StateSnapshot::attention`] から出す。",
+      "properties": {
+        "column": {
+          "$ref": "#/$defs/Column"
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "items": {
+            "$ref": "#/$defs/Tag"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "work": {
+          "$ref": "#/$defs/WorkRef"
+        }
+      },
+      "required": [
+        "work",
+        "title",
+        "column"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "作業の詳細（`GET /v2/projects/{project}/works/{owner}/{repo}/{issue}`）。Issue と PR を読む画面に使う。",
+  "properties": {
+    "body_markdown": {
+      "type": "string"
+    },
+    "fetched_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "GitHub から取った時刻。"
+    },
+    "pr": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PrDetail"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "summary": {
+      "$ref": "#/$defs/WorkSummary"
+    }
+  },
+  "required": [
+    "summary",
+    "body_markdown",
+    "fetched_at"
+  ],
+  "title": "WorkDetail",
+  "type": "object"
+}

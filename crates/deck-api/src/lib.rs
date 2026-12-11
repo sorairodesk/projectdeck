@@ -1,16 +1,78 @@
-//! サービス（deck-service）と画面（deck-ui、deck-cli、deck-web）が共有する API の型。I/O を持たない。
+//! Project Deck のサービス（deck-service）と画面（deck-ui、deck-cli、Swift のアプリ）が
+//! 共有する API の型。
 //!
-//! 移植中の骨格。実装はモジュール単位で移していく。
+//! - I/O を持たない。WASM（`wasm32-unknown-unknown`）でもビルドできる。
+//! - 型には JSON Schema（schemars）と Swift の型（typeshare）を書き出すための注釈を付ける。
+//! - サービスの内部だけで使う型（SQLite の行、子プロセスの設定など）は、各 crate の内部に置く。
+//!
+//! # 型の決まり（Swift・JS と共有するため）
+//!
+//! - 値を持つ enum は `#[serde(tag = "kind", content = "data")]`（隣接タグ）にし、
+//!   各 variant は struct を1つ包む形にする。値を持たない enum は snake_case の文字列にする。
+//! - 整数は `u32` を使う。typeshare が `i64`・`u64` を受けず、JS の数は 2^53 までしか正確に
+//!   表せないため。例外は全体の版番号 [`Rev`] とセッションの累計 [`UsageTotal`] のトークン数で、`i64` を 54 ビットの範囲（typeshare の `I54`）
+//!   として書き出す。
+//! - 時刻は [`Timestamp`]（RFC 3339、UTC、秒まで）。
+//! - 値のない `Option` は JSON に書かない（`skip_serializing_if`）。読むときは欠けていれば `None`。
 
-/// 骨格がビルドできることの確認用。
-pub fn placeholder() -> &'static str {
-    "deck-api"
-}
+mod activity;
+mod agent_list;
+mod api;
+mod approval;
+mod attachment;
+mod attention;
+mod auth;
+mod conversation;
+mod coordinator;
+mod deck;
+mod device;
+mod events;
+mod freshness;
+mod host_status;
+mod idea;
+mod ids;
+mod merge_queue;
+mod orca;
+mod percent;
+mod pr_review;
+mod project_kind;
+mod report;
+mod send_queue;
+mod session;
+mod settings;
+mod thread;
+mod time;
+mod track;
+mod ui_pick;
+mod vault;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder_returns_crate_name() {
-        assert_eq!(super::placeholder(), "deck-api");
-    }
-}
+pub use activity::*;
+pub use agent_list::*;
+pub use api::*;
+pub use approval::*;
+pub use attachment::*;
+pub use attention::*;
+pub use auth::*;
+pub use conversation::*;
+pub use coordinator::*;
+pub use deck::*;
+pub use device::*;
+pub use events::*;
+pub use freshness::*;
+pub use host_status::*;
+pub use idea::*;
+pub use ids::*;
+pub use merge_queue::*;
+pub use orca::*;
+pub use percent::*;
+pub use pr_review::*;
+pub use project_kind::*;
+pub use report::*;
+pub use send_queue::*;
+pub use session::*;
+pub use settings::*;
+pub use thread::*;
+pub use time::*;
+pub use track::*;
+pub use ui_pick::*;
+pub use vault::*;

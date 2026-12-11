@@ -1,0 +1,493 @@
+//! テスト用の差し替え。
+//!
+//! - [`FakeCliLauncher`]：本物の `claude` を起動せずに、決めた stream-json の行を返す（deck-agent のテスト用）。
+//! - [`FakeAgentRuntime`]：deck-agent の実装なしで、deck-service をテストする。
+//! - [`FakeIdeaDrafter`]：`claude` を呼ばずに Idea の下書きを返す。
+//! - [`FakePrReviewer`]：`claude` を呼ばずに PR のレビューの判断を返す。
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex};
+
+use deck_api::{DeckEvent, IssueText, SendOutcome, SessionId, TurnId};
+
+use crate::{
+    AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, IdeaDrafter, ImageInput,
+    LaunchSpec, PermissionDecision, PrReviewRequest, PrReviewer, PrVerdict, ProcessExit, StartFrom,
+    StartedSession,
+};
+
+/// 起動ごとに、決めた行を stdout に返す子プロセスを作る。起動の設定と、stdin に書かれた行を記録する。
+#[derive(Debug, Default)]
+pub struct FakeCliLauncher {
+    /// 起動するたびに先頭から1つずつ使う、stdout に出す行の列。
+    pub scripts: Mutex<VecDeque<Vec<String>>>,
+    /// 受け取った起動の設定。
+    pub launched: Mutex<Vec<LaunchSpec>>,
+    /// 起動したプロセスが stdin で受け取った行（プロセスごと）。
+    pub written: Mutex<Vec<Arc<Mutex<Vec<String>>>>>,
+}
+
+impl FakeCliLauncher {
+    pub fn with_scripts(scripts: Vec<Vec<String>>) -> Self {
+        Self {
+            scripts: Mutex::new(scripts.into()),
+            ..Default::default()
+        }
+    }
+}
+
+impl CliLauncher for FakeCliLauncher {
+    type Writer = FakeCliWriter;
+    type Reader = FakeCliReader;
+
+    fn launch(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<FakeCliWriter, FakeCliReader>, AgentError> {
+        let lines = self
+            .scripts
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| AgentError::Spawn("FakeCliLauncher の台本が尽きた".into()))?;
+        let mut launched = self.launched.lock().unwrap();
+        launched.push(spec.clone());
+        let written = Arc::new(Mutex::new(Vec::new()));
+        self.written.lock().unwrap().push(Arc::clone(&written));
+        let exit = Arc::new(Mutex::new(None));
+        Ok(CliChild {
+            pid: 10_000 + launched.len() as u32,
+            stdin: FakeCliWriter {
+                written,
+                stdin_closed: false,
+                exit: Arc::clone(&exit),
+            },
+            stdout: FakeCliReader {
+                lines: lines.into(),
+                exit,
+            },
+        })
+    }
+}
+
+/// stdin を閉じるとすぐ終了コード 0 で、kill するとシグナル（終了コードなし）で終わったことにする。
+#[derive(Debug)]
+pub struct FakeCliWriter {
+    written: Arc<Mutex<Vec<String>>>,
+    stdin_closed: bool,
+    exit: Arc<Mutex<Option<ProcessExit>>>,
+}
+
+impl CliWriter for FakeCliWriter {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        if let Some(exit) = *self.exit.lock().unwrap() {
+            return Err(AgentError::Exited { code: exit.code });
+        }
+        if self.stdin_closed {
+            return Err(AgentError::Io("stdin は閉じている".into()));
+        }
+        self.written.lock().unwrap().push(line.to_string());
+        Ok(())
+    }
+
+    fn close_stdin(&mut self) -> Result<(), AgentError> {
+        self.stdin_closed = true;
+        self.exit
+            .lock()
+            .unwrap()
+            .get_or_insert(ProcessExit { code: Some(0) });
+        Ok(())
+    }
+
+    fn kill(&mut self) -> Result<(), AgentError> {
+        self.exit
+            .lock()
+            .unwrap()
+            .get_or_insert(ProcessExit { code: None });
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
+        Ok(*self.exit.lock().unwrap())
+    }
+
+    fn wait(&mut self) -> Result<ProcessExit, AgentError> {
+        // 偽物は自分では終わらないので、終わらせずに待つとテストが止まる。その使い方は誤りとして断る。
+        self.try_wait()?.ok_or_else(|| {
+            AgentError::Io("FakeCliWriter は close_stdin か kill のあとで待つ".into())
+        })
+    }
+}
+
+/// 台本の行を返し終えるか、プロセスが終わったら `None` を返す。
+#[derive(Debug)]
+pub struct FakeCliReader {
+    lines: VecDeque<String>,
+    exit: Arc<Mutex<Option<ProcessExit>>>,
+}
+
+impl CliReader for FakeCliReader {
+    fn read_line(&mut self) -> Result<Option<String>, AgentError> {
+        if self.exit.lock().unwrap().is_some() {
+            return Ok(None);
+        }
+        Ok(self.lines.pop_front())
+    }
+}
+
+/// [`FakeAgentRuntime`] が受けた呼び出し。
+// テストで記録するだけなので、`LaunchSpec` を箱に入れて大きさをそろえない。
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuntimeCall {
+    Start(LaunchSpec),
+    Send {
+        session: SessionId,
+        text: String,
+    },
+    /// 画像を添えた送信（画像がないときは `Send`）。
+    SendImages {
+        session: SessionId,
+        text: String,
+        images: Vec<ImageInput>,
+    },
+    AnswerPermission {
+        session: SessionId,
+        request_id: String,
+        decision: PermissionDecision,
+    },
+    Interrupt(SessionId),
+    Close(SessionId),
+}
+
+/// 呼び出しを記録し、`pending_events` に積んだ出来事を `drain_events` で返す [`AgentRuntime`]。
+/// 起動したセッションだけを持ち、それ以外への操作は [`AgentError::NotOwned`] にする。
+#[derive(Debug, Default)]
+pub struct FakeAgentRuntime {
+    pub calls: Vec<RuntimeCall>,
+    pub pending_events: VecDeque<DeckEvent>,
+    owned: Vec<SessionId>,
+    started: u32,
+    turns: u32,
+    /// 次の呼び出しを失敗にする（起動できないときの試験用）。
+    pub fail_start: bool,
+    pub fail_close: bool,
+}
+
+impl FakeAgentRuntime {
+    fn check_owned(&self, session: &SessionId) -> Result<(), AgentError> {
+        if self.owned.contains(session) {
+            Ok(())
+        } else {
+            Err(AgentError::NotOwned(session.clone()))
+        }
+    }
+}
+
+impl AgentRuntime for FakeAgentRuntime {
+    fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
+        if self.fail_start {
+            return Err(AgentError::Spawn("台本の失敗".into()));
+        }
+        // 本物と同じく、`Resume` は元の ID を使う。
+        let id = match &spec.start {
+            StartFrom::Resume(id) => id.clone(),
+            StartFrom::New | StartFrom::Fork(_) => match &spec.session_id {
+                Some(id) => id.clone(),
+                None => {
+                    self.started += 1;
+                    SessionId(format!("fake-session-{}", self.started))
+                }
+            },
+        };
+        self.calls.push(RuntimeCall::Start(spec));
+        self.owned.retain(|owned| owned != &id);
+        self.owned.push(id.clone());
+        Ok(StartedSession {
+            id,
+            pid: 20_000 + self.owned.len() as u32,
+        })
+    }
+
+    fn send(&mut self, session: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(session, text, &[])
+    }
+
+    fn send_with_images(
+        &mut self,
+        session: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        self.check_owned(session)?;
+        let (session_id, text) = (session.clone(), text.to_string());
+        self.calls.push(if images.is_empty() {
+            RuntimeCall::Send {
+                session: session_id,
+                text,
+            }
+        } else {
+            RuntimeCall::SendImages {
+                session: session_id,
+                text,
+                images: images.to_vec(),
+            }
+        });
+        self.turns += 1;
+        Ok(SendOutcome {
+            turn_id: Some(TurnId(format!("fake-turn-{}", self.turns))),
+            queued: false,
+            duplicate: false,
+        })
+    }
+
+    fn answer_permission(
+        &mut self,
+        session: &SessionId,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), AgentError> {
+        self.check_owned(session)?;
+        self.calls.push(RuntimeCall::AnswerPermission {
+            session: session.clone(),
+            request_id: request_id.to_string(),
+            decision,
+        });
+        Ok(())
+    }
+
+    fn interrupt(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        self.check_owned(session)?;
+        self.calls.push(RuntimeCall::Interrupt(session.clone()));
+        Ok(())
+    }
+
+    fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
+        self.check_owned(session)?;
+        if self.fail_close {
+            return Err(AgentError::Io("台本の失敗".into()));
+        }
+        self.calls.push(RuntimeCall::Close(session.clone()));
+        self.owned.retain(|s| s != session);
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<DeckEvent> {
+        self.pending_events.drain(..).collect()
+    }
+
+    fn live_sessions(&self) -> Vec<SessionId> {
+        self.owned.clone()
+    }
+}
+
+/// 決めた下書きを返す [`IdeaDrafter`]。複製は同じ状態を共有する。
+#[derive(Debug, Clone, Default)]
+pub struct FakeIdeaDrafter(Arc<(Mutex<FakeDrafts>, Condvar)>);
+
+#[derive(Debug, Default)]
+struct FakeDrafts {
+    ideas: Vec<String>,
+    failure: Option<String>,
+    paused: bool,
+}
+
+impl FakeIdeaDrafter {
+    /// 受け取った一言。
+    pub fn ideas(&self) -> Vec<String> {
+        self.state().ideas.clone()
+    }
+
+    /// これ以降の下書きを失敗にする。`None` で成功に戻す。
+    pub fn fail(&self, reason: Option<&str>) {
+        self.state().failure = reason.map(str::to_string);
+    }
+
+    /// `true` の間は下書きを返さない。
+    pub fn pause(&self, paused: bool) {
+        self.state().paused = paused;
+        self.0.1.notify_all();
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeDrafts> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl IdeaDrafter for FakeIdeaDrafter {
+    /// 題は「下書き: <一言>」、本文は「## 目的」と一言。
+    fn draft(&self, idea: &str) -> Result<IssueText, AgentError> {
+        let mut state = self.state();
+        state.ideas.push(idea.to_string());
+        while state.paused {
+            state = self.0.1.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        match &state.failure {
+            Some(reason) => Err(AgentError::Protocol(reason.clone())),
+            None => Ok(IssueText {
+                title: format!("下書き: {idea}"),
+                body: format!("## 目的\n{idea}"),
+            }),
+        }
+    }
+}
+
+/// 決めた判断を返す [`PrReviewer`]。既定は「通す」。複製は同じ状態を共有する。
+#[derive(Debug, Clone, Default)]
+pub struct FakePrReviewer(Arc<Mutex<FakeReviews>>);
+
+#[derive(Debug, Default)]
+struct FakeReviews {
+    requests: Vec<PrReviewRequest>,
+    /// PR の番号ごとの判断。ない番号は通す。
+    verdicts: std::collections::HashMap<u32, PrVerdict>,
+    failure: Option<String>,
+}
+
+impl FakePrReviewer {
+    /// 受け取った頼み。
+    pub fn requests(&self) -> Vec<PrReviewRequest> {
+        self.state().requests.clone()
+    }
+
+    /// `number` の PR を通さない。
+    pub fn reject(&self, number: u32, reason: &str) {
+        self.state().verdicts.insert(
+            number,
+            PrVerdict {
+                pass: false,
+                reason: reason.to_string(),
+            },
+        );
+    }
+
+    /// `number` の PR を通すように戻す。
+    pub fn accept(&self, number: u32) {
+        self.state().verdicts.remove(&number);
+    }
+
+    /// これ以降のレビューを失敗にする。`None` で戻す。
+    pub fn fail(&self, reason: Option<&str>) {
+        self.state().failure = reason.map(str::to_string);
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, FakeReviews> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl PrReviewer for FakePrReviewer {
+    fn review(&self, request: &PrReviewRequest) -> Result<PrVerdict, AgentError> {
+        let mut state = self.state();
+        state.requests.push(request.clone());
+        if let Some(reason) = &state.failure {
+            return Err(AgentError::Review(reason.clone()));
+        }
+        Ok(state
+            .verdicts
+            .get(&request.number)
+            .cloned()
+            .unwrap_or_else(|| PrVerdict {
+                pass: true,
+                reason: "問題は見当たらない".into(),
+            }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::thread;
+
+    use deck_api::SessionRole;
+
+    use super::*;
+
+    fn spec() -> LaunchSpec {
+        LaunchSpec {
+            role: SessionRole::Chat,
+            cwd: PathBuf::from("/tmp"),
+            start: StartFrom::New,
+            prompt: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            allowed_tools: vec!["Read".into()],
+            system_prompt_files: vec![],
+            session_id: None,
+            first_seq: 1,
+            add_dirs: vec![],
+            mcp_config: None,
+            persist_session: true,
+            prior_usage: None,
+            remote: None,
+            wait_ports: vec![],
+            env: vec![],
+        }
+    }
+
+    #[test]
+    fn cli_reader_and_writer_work_from_different_threads() {
+        let launcher = FakeCliLauncher::with_scripts(vec![vec![
+            r#"{"type":"system","subtype":"init"}"#.into(),
+        ]]);
+        let CliChild {
+            mut stdin,
+            mut stdout,
+            ..
+        } = launcher.launch(&spec()).unwrap();
+        let reader = thread::spawn(move || stdout.read_line().unwrap());
+        stdin.write_line(r#"{"type":"control_request"}"#).unwrap();
+        assert_eq!(
+            reader.join().unwrap().as_deref(),
+            Some(r#"{"type":"system","subtype":"init"}"#)
+        );
+        assert_eq!(launcher.written.lock().unwrap()[0].lock().unwrap().len(), 1);
+        assert_eq!(
+            launcher.launched.lock().unwrap()[0].allowed_tools,
+            vec!["Read"]
+        );
+
+        assert_eq!(stdin.try_wait().unwrap(), None, "まだ動いている");
+        stdin.kill().unwrap();
+        assert_eq!(stdin.wait().unwrap(), ProcessExit { code: None });
+        assert_eq!(
+            stdin.write_line("x"),
+            Err(AgentError::Exited { code: None })
+        );
+        assert!(
+            launcher.launch(&spec()).is_err(),
+            "台本が尽きたら起動に失敗する"
+        );
+    }
+
+    #[test]
+    fn closing_stdin_ends_process_normally() {
+        let launcher = FakeCliLauncher::with_scripts(vec![vec!["line".into()]]);
+        let CliChild {
+            mut stdin,
+            mut stdout,
+            ..
+        } = launcher.launch(&spec()).unwrap();
+        stdin.close_stdin().unwrap();
+        assert_eq!(stdin.wait().unwrap(), ProcessExit { code: Some(0) });
+        assert_eq!(stdout.read_line().unwrap(), None);
+    }
+
+    #[test]
+    fn runtime_rejects_sessions_it_does_not_own() {
+        let mut runtime = FakeAgentRuntime::default();
+        let started = runtime.start(spec()).unwrap();
+        assert!(runtime.send(&started.id, "hi").is_ok());
+        let external = SessionId("external".into());
+        assert_eq!(
+            runtime.send(&external, "hi"),
+            Err(AgentError::NotOwned(external.clone()))
+        );
+        runtime.close(&started.id).unwrap();
+        assert!(
+            runtime.interrupt(&started.id).is_err(),
+            "閉じたセッションは持っていない"
+        );
+    }
+}

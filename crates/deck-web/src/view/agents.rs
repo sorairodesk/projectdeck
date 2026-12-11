@@ -1,0 +1,103 @@
+//! Agent の一覧。区分、並び、状態はサービスが返したものをそのまま出す。
+
+use leptos::prelude::*;
+
+use crate::agent_list::{self, RowView};
+use crate::base::Connection;
+use crate::client;
+use crate::sync::Shared;
+use crate::view::load::load;
+use crate::view::parts::ColumnHeading;
+use crate::view::time::{now, utc_offset_secs};
+
+#[component]
+pub fn AgentsPage(shared: Shared) -> impl IntoView {
+    let Shared {
+        snapshot,
+        connection,
+        ..
+    } = shared;
+    // 一覧の元になる値と接続が変わったら取り直す。値は出来事（SSE）で手元の状態に入る。
+    let inputs = Memo::new(move |_| {
+        let online = connection.with(|c| *c == Connection::Online);
+        snapshot.with(|s| {
+            let values = s.as_ref().map(|s| {
+                (
+                    s.sessions.clone(),
+                    s.bindings.clone(),
+                    s.attention.clone(),
+                    s.projects.clone(),
+                    s.works.clone(),
+                    s.tracks.clone(),
+                )
+            });
+            (online, values)
+        })
+    });
+    let loaded = load(move || {
+        // Memo は読むまで元の値を購読しない。`track` だけでは取り直しが起きない。
+        inputs.with(|_| ());
+        client::fetch_agents()
+    });
+    let offline = Memo::new(move |_| {
+        connection.with(|c| matches!(c, Connection::Offline(_)))
+            || loaded.error.with(Option::is_some)
+    });
+    let sections = Memo::new(move |_| {
+        loaded.data.with(|list| {
+            list.as_ref()
+                .map(|list| agent_list::sections(list, offline.get(), now(), utc_offset_secs()))
+        })
+    });
+    view! {
+        <div class="pick">
+            {move || loaded.error.get().map(|error| view! { <p class="notice notice-error">{error}</p> })}
+            {move || match sections.get() {
+                None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+                Some(sections) if sections.is_empty() => {
+                    view! { <p class="weak">"Agent のセッションはありません。"</p> }.into_any()
+                }
+                Some(sections) => sections
+                    .into_iter()
+                    .map(|section| {
+                        let count = section.rows.len();
+                        view! {
+                            <section class="pick-group">
+                                <ColumnHeading name=section.name class=section.class count=Signal::stored(count) />
+                                <ul class="pick-lines">
+                                    {section.rows.into_iter().map(agent_row).collect_view()}
+                                </ul>
+                            </section>
+                        }
+                    })
+                    .collect_view()
+                    .into_any(),
+            }}
+            <p class="weak">"5分以上観測がなければ「未確認」です。"</p>
+        </div>
+    }
+}
+
+fn agent_row(row: RowView) -> impl IntoView {
+    let RowView {
+        key,
+        href,
+        class,
+        title,
+        badge,
+        preview,
+        meta,
+    } = row;
+    view! {
+        <li>
+            <a class=format!("plate {class}") href=href data-ui="agent-row" data-ui-key=key>
+                <span class="work-row">
+                    <span class="pick-title">{title}</span>
+                    <span class="badge">{badge}</span>
+                </span>
+                {preview.map(|text| view! { <span class="pick-title">{text}</span> })}
+                <span class="meta">{meta}</span>
+            </a>
+        </li>
+    }
+}

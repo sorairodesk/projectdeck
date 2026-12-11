@@ -1,0 +1,26 @@
+/* 作業のカード（deck-ui の work_card）。下地と枠は Claude の状態の色。詰めたカードは余白 space-4 */
+.work-card { --stroke: var(--mix-border-soft); padding: var(--space-4); }
+.work-card:has(.work-body:hover) { border-color: var(--tone); }
+.work-body { display: flex; flex-direction: column; gap: var(--space-4); color: inherit; }
+a.work-body:hover { text-decoration: none; }
+.entry-link { display: inline-flex; flex: none; }
+.work-row { display: flex; align-items: center; gap: var(--space-4); min-height: var(--size-control); }
+.issue { font-size: var(--text-sm); color: var(--tone); }
+.work-title { font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; line-height: var(--leading-tight); }
+.entries {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  padding-top: var(--space-4);
+  border-top: var(--border-hair) solid var(--line);
+}
+.entry { display: inline-flex; flex: none; width: var(--size-entry); height: var(--size-control); color: var(--entry); background: var(--surface-sunken); border-radius: var(--radius-control); }
+.entry svg { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.entry-req { --entry: var(--link); }
+.entry-pr { --entry: var(--violet); }
+.entry-agent { --entry: var(--orange); }
+.entry-chat { --entry: var(--teal); }
+.entry.off { color: color-mix(in srgb, var(--ink-subtle) var(--mix-border-soft), transparent); }
+.pr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--ink-muted); }
+

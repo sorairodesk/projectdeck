@@ -1,0 +1,342 @@
+//! 手元の状態。スナップショットに出来事を当てて、サービスと同じ内容に保つ。
+//!
+//! ブラウザにも通信にも依存しないので、native の試験で確かめる。
+
+use deck_api::{
+    ApprovalMode, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, ProjectSummary,
+    SourceStatus, StateSnapshot, TrackCard,
+};
+
+/// 出来事を当てた結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    /// 手元の状態が進んだ。
+    Changed,
+    /// すでに反映した版以前の出来事。何もしない。
+    Stale,
+    /// 続きを受けられない（`Gap`）。全体を取り直す。
+    Resync,
+}
+
+/// この出来事で、看板のカードの計算した欄（状態、新しさ、判断待ち、PR、並び）が変わりうるか。
+/// 計算した欄は出来事で届かないので、当てたあとに全体を取り直す。
+pub fn changes_cards(event: &DeckEvent) -> bool {
+    matches!(
+        event,
+        DeckEvent::TrackUpdated(_)
+            | DeckEvent::WorkUpdated(_)
+            | DeckEvent::SessionUpdated(_)
+            | DeckEvent::BindingAdded(_)
+            | DeckEvent::BindingRemoved(_)
+            | DeckEvent::SourceUpdated(_)
+            | DeckEvent::AttentionOpened(_)
+            | DeckEvent::AttentionResolved(_)
+    )
+}
+
+/// 同じ識別のものがあれば置き換え、なければ末尾に足す。
+fn upsert<T>(items: &mut Vec<T>, item: T, same: impl Fn(&T, &T) -> bool) {
+    match items.iter_mut().find(|existing| same(existing, &item)) {
+        Some(existing) => *existing = item,
+        None => items.push(item),
+    }
+}
+
+/// 企画を置き換える。操作の応答を、ストリームの出来事を待たずに画面へ出すためにも使う。
+pub fn put_project(snapshot: &mut StateSnapshot, project: ProjectSummary) {
+    upsert(&mut snapshot.projects, project, |a, b| a.id == b.id);
+}
+
+/// 取得元の状態を置き換える。最終取得の時刻だけが変わったときは出来事が来ないので、
+/// 更新の操作の応答も当てる。
+pub fn put_source(snapshot: &mut StateSnapshot, status: SourceStatus) {
+    upsert(&mut snapshot.sources, status, |a, b| a.source == b.source);
+}
+
+/// 開いている判断待ちだけを一覧に残す。
+fn put_attention(snapshot: &mut StateSnapshot, item: AttentionItem) {
+    if item.status == AttentionStatus::Open {
+        upsert(&mut snapshot.attention, item, |a, b| a.id == b.id);
+    } else {
+        snapshot.attention.retain(|a| a.id != item.id);
+    }
+}
+
+/// `snapshot` に出来事を1件当てる。
+pub fn apply(snapshot: &mut StateSnapshot, envelope: EventEnvelope) -> Applied {
+    // キューとレビューの件は看板のバッジにも効き、バッジはサービスが計算するので、取り直す。
+    if matches!(
+        envelope.event,
+        DeckEvent::Gap(_) | DeckEvent::MergeQueueUpdated(_) | DeckEvent::PrReviewUpdated(_)
+    ) {
+        return Applied::Resync;
+    }
+    // 途中経過の文字（`MessageDelta`）は版を進めずに届く。反映済みの版以前は読み飛ばす。
+    if envelope.rev <= snapshot.rev {
+        return Applied::Stale;
+    }
+    snapshot.rev = envelope.rev;
+    snapshot.generated_at = snapshot.generated_at.max(envelope.at);
+    match envelope.event {
+        DeckEvent::ProjectUpdated(project) => put_project(snapshot, project),
+        DeckEvent::WorkUpdated(work) => {
+            upsert(&mut snapshot.works, work, |a, b| a.work == b.work);
+        }
+        DeckEvent::TrackUpdated(track) => TrackCard::apply_update(&mut snapshot.tracks, track),
+        // snapshot には自動の企画だけを置く（手動は既定）。
+        DeckEvent::IdeaIssueSettingUpdated(setting) => {
+            let settings = &mut snapshot.idea_issue_settings;
+            settings.retain(|s| s.project != setting.project);
+            if setting.mode == ApprovalMode::Auto {
+                settings.push(setting);
+            }
+        }
+        DeckEvent::SessionUpdated(session) => {
+            upsert(&mut snapshot.sessions, session, |a, b| a.id == b.id);
+        }
+        DeckEvent::BindingAdded(binding) => upsert(&mut snapshot.bindings, binding, |a, b| a == b),
+        DeckEvent::BindingRemoved(binding) => snapshot.bindings.retain(|b| *b != binding),
+        DeckEvent::SourceUpdated(status) => put_source(snapshot, status),
+        DeckEvent::AttentionOpened(item) => put_attention(snapshot, item),
+        DeckEvent::AttentionResolved(resolved) => {
+            snapshot.attention.retain(|a| a.id != resolved.id);
+        }
+        DeckEvent::DotApprovalUpdated(approval) => {
+            snapshot
+                .dot_approvals
+                .retain(|a| a.project != approval.project);
+            // すべて「自動」に戻した企画は、一覧に持たない。
+            if !approval.manual.is_empty() {
+                snapshot.dot_approvals.push(approval);
+            }
+        }
+        DeckEvent::AgentSettingsUpdated(settings) => {
+            // モデルも推論の強さも指定しない設定は、消したことを表す。
+            if settings.is_empty() {
+                snapshot
+                    .agent_settings
+                    .retain(|s| s.target != settings.target);
+            } else {
+                upsert(&mut snapshot.agent_settings, settings, |a, b| {
+                    a.target == b.target
+                });
+            }
+        }
+        // 版だけ進める。この画面に出ない出来事と、知らない種類（読めなかったもの）は呼び出し側で捨てる。
+        DeckEvent::MessageAppended(_)
+        | DeckEvent::MessageDelta(_)
+        | DeckEvent::TurnFinished(_)
+        | DeckEvent::TimelineAppended(_)
+        | DeckEvent::ReportPosted(_)
+        | DeckEvent::ThreadCreated(_)
+        | DeckEvent::ThreadPostAdded(_)
+        | DeckEvent::ThreadPostDraftUpdated(_)
+        | DeckEvent::ThreadSessionStarted(_)
+        | DeckEvent::MergeQueueUpdated(_)
+        | DeckEvent::PrReviewUpdated(_)
+        | DeckEvent::Gap(_) => {}
+    }
+    Applied::Changed
+}
+
+/// SSE の `data:` を読む。知らない `kind` などで読めないものは `None`（読み飛ばす）。
+pub fn parse_event(data: &str) -> Option<EventEnvelope> {
+    serde_json::from_str(data).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{
+        AgentSettings, AttentionId, AttentionKind, Column, Gap, IssueNumber, ProjectId,
+        ProjectSummary, RepoRef, Rev, SettingsTarget, Timestamp, WorkRef, WorkSummary,
+    };
+
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(secs).unwrap()
+    }
+
+    fn snapshot() -> StateSnapshot {
+        StateSnapshot {
+            rev: Rev(10),
+            generated_at: at(1_000),
+            projects: vec![],
+            works: vec![],
+            sessions: vec![],
+            bindings: vec![],
+            attention: vec![],
+            sources: vec![],
+            agent_settings: vec![],
+            tracks: vec![],
+            dot_approvals: vec![],
+            idea_issue_settings: vec![],
+            merge_queue: vec![],
+            pr_reviews: vec![],
+        }
+    }
+
+    fn project(id: &str, name: &str) -> ProjectSummary {
+        ProjectSummary {
+            id: ProjectId(id.into()),
+            name: name.into(),
+            column: Column::InProgress,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            repos: vec![],
+            updated_at: None,
+        }
+    }
+
+    fn work(project: &str, issue: u32, column: Column) -> WorkSummary {
+        WorkSummary {
+            work: WorkRef {
+                project: ProjectId(project.into()),
+                repo: RepoRef {
+                    owner: "o".into(),
+                    name: "r".into(),
+                },
+                issue: IssueNumber(issue),
+            },
+            title: format!("作業 {issue}"),
+            column,
+            priority: None,
+            tags: vec![],
+            pr: None,
+            updated_at: None,
+        }
+    }
+
+    fn envelope(rev: i64, event: DeckEvent) -> EventEnvelope {
+        EventEnvelope {
+            rev: Rev(rev),
+            at: at(2_000 + rev),
+            event,
+        }
+    }
+
+    fn attention(id: &str, status: AttentionStatus) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId(id.into()),
+            kind: AttentionKind::Decision,
+            status,
+            ask: "どちらにするか".into(),
+            options: vec![],
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: at(1_500),
+            resolved_at: None,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn adds_then_replaces_a_project() {
+        let mut state = snapshot();
+        let first = envelope(11, DeckEvent::ProjectUpdated(project("p1", "旧")));
+        assert_eq!(apply(&mut state, first), Applied::Changed);
+        assert_eq!(state.rev, Rev(11));
+        assert_eq!(state.generated_at, at(2_011));
+
+        let second = envelope(12, DeckEvent::ProjectUpdated(project("p1", "新")));
+        assert_eq!(apply(&mut state, second), Applied::Changed);
+        assert_eq!(state.projects.len(), 1);
+        assert_eq!(state.projects[0].name, "新");
+    }
+
+    #[test]
+    fn moves_a_work_to_another_column() {
+        let mut state = snapshot();
+        state.works.push(work("p1", 1, Column::Todo));
+        let moved = envelope(11, DeckEvent::WorkUpdated(work("p1", 1, Column::Preview)));
+        assert_eq!(apply(&mut state, moved), Applied::Changed);
+        assert_eq!(state.works.len(), 1);
+        assert_eq!(state.works[0].column, Column::Preview);
+    }
+
+    #[test]
+    fn refetches_cards_only_after_events_that_change_computed_fields() {
+        let work = DeckEvent::WorkUpdated(work("p1", 1, Column::Todo));
+        assert!(changes_cards(&work));
+        let opened = DeckEvent::AttentionOpened(attention("a", AttentionStatus::Open));
+        assert!(changes_cards(&opened));
+        let project = DeckEvent::ProjectUpdated(project("p1", "企画"));
+        assert!(!changes_cards(&project));
+    }
+
+    #[test]
+    fn skips_events_at_or_below_the_current_rev() {
+        let mut state = snapshot();
+        let old = envelope(10, DeckEvent::ProjectUpdated(project("p1", "古い")));
+        assert_eq!(apply(&mut state, old), Applied::Stale);
+        assert!(state.projects.is_empty());
+        assert_eq!(state.rev, Rev(10));
+    }
+
+    #[test]
+    fn gap_asks_for_a_full_fetch_without_touching_the_state() {
+        let mut state = snapshot();
+        let gap = envelope(
+            11,
+            DeckEvent::Gap(Gap {
+                since: Rev(3),
+                reason: "古すぎる".into(),
+            }),
+        );
+        assert_eq!(apply(&mut state, gap), Applied::Resync);
+        assert_eq!(state, snapshot());
+    }
+
+    #[test]
+    fn keeps_only_open_attention() {
+        let mut state = snapshot();
+        let open = envelope(
+            11,
+            DeckEvent::AttentionOpened(attention("a1", AttentionStatus::Open)),
+        );
+        assert_eq!(apply(&mut state, open), Applied::Changed);
+        assert_eq!(state.attention.len(), 1);
+
+        let answered = envelope(
+            12,
+            DeckEvent::AttentionOpened(attention("a1", AttentionStatus::Answered)),
+        );
+        assert_eq!(apply(&mut state, answered), Applied::Changed);
+        assert!(state.attention.is_empty());
+    }
+
+    #[test]
+    fn replaces_then_removes_agent_settings() {
+        let mut state = snapshot();
+        let setting = |model: Option<&str>| AgentSettings {
+            target: SettingsTarget::Project(ProjectId("p1".into())),
+            model: model.map(Into::into),
+            effort: None,
+        };
+        let saved = |model| DeckEvent::AgentSettingsUpdated(setting(model));
+
+        apply(&mut state, envelope(11, saved(Some("sonnet"))));
+        apply(&mut state, envelope(12, saved(Some("opus"))));
+        assert_eq!(state.agent_settings, [setting(Some("opus"))]);
+
+        apply(&mut state, envelope(13, saved(None)));
+        assert!(state.agent_settings.is_empty());
+    }
+
+    #[test]
+    fn parses_events_and_skips_unknown_kinds() {
+        let known = r#"{"rev":11,"at":"2026-12-02T00:00:00Z","event":{"kind":"gap","data":{"since":3,"reason":"x"}}}"#;
+        assert!(parse_event(known).is_some());
+        let unknown = r#"{"rev":12,"at":"2026-12-02T00:00:00Z","event":{"kind":"from_the_future","data":{}}}"#;
+        assert!(parse_event(unknown).is_none());
+        assert!(parse_event("not json").is_none());
+    }
+}

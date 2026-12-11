@@ -1,0 +1,539 @@
+{
+  "$defs": {
+    "CpuStatus": {
+      "description": "CPU。",
+      "properties": {
+        "cores": {
+          "description": "論理コアの数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deck_permille": {
+          "description": "そのうち Deck が使った分（千分率。`used_permille` を超えない）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "frequency_mhz": {
+          "description": "クロック（MHz、コアの平均）。分からなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "load_1m_centi": {
+          "description": "1分の平均の負荷（load average）の 100 倍。分からなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "model": {
+          "description": "CPU の型番。分からなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "temperature_c": {
+          "description": "温度（℃）。分からなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "used_permille": {
+          "description": "全体の使用率（千分率。全コアを使い切って 1000）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "cores",
+        "used_permille",
+        "deck_permille"
+      ],
+      "type": "object"
+    },
+    "DiskStatus": {
+      "description": "ディスク1つ。",
+      "properties": {
+        "mount": {
+          "description": "マウント先。",
+          "type": "string"
+        },
+        "total_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "mount",
+        "total_mib",
+        "used_mib"
+      ],
+      "type": "object"
+    },
+    "GpuStatus": {
+      "description": "GPU 1つ（`nvidia-smi` で読む）。",
+      "properties": {
+        "clock_mhz": {
+          "description": "クロック（MHz）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "deck_memory_mib": {
+          "description": "そのうち Deck のプロセスが使っている量。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fan_percent": {
+          "description": "ファン（%）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "index": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_total_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "memory_used_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "power_w": {
+          "description": "電力（W）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "temperature_c": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "utilization_percent": {
+          "description": "稼働率（%）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "index",
+        "name",
+        "memory_total_mib",
+        "memory_used_mib",
+        "deck_memory_mib"
+      ],
+      "type": "object"
+    },
+    "HostId": {
+      "description": "セッションが動くホスト（例: `deck-server`）。",
+      "type": "string"
+    },
+    "HostJob": {
+      "description": "Deck が動かしているもの1つ。",
+      "properties": {
+        "busiest_command": {
+          "description": "子孫のうち CPU をいちばん使っているプロセスの名前（`cargo`、`node` など）。先頭のプロセス\n自身のときは省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "busy": {
+          "description": "処理している（セッションならターンの途中、CI ならジョブを動かしている）。",
+          "type": "boolean"
+        },
+        "cpu_permille": {
+          "description": "CPU（千分率。1 コアを使い切って 1000）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "gpu_memory_mib": {
+          "description": "GPU のメモリ（MiB）。GPU を使っていなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/HostJobKind"
+        },
+        "label": {
+          "description": "画面に出す名前（セッションの名前、コマンドの名前など）。",
+          "type": "string"
+        },
+        "memory_mib": {
+          "description": "メモリ（RSS の合計、MiB）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pid": {
+          "description": "先頭のプロセスの pid。順番待ちのセッションは省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "processes": {
+          "description": "子孫を含めたプロセスの数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "セッションを紐づけた企画。"
+        },
+        "remote_host": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "セッションが動く端末。サービスの PC で動くものは省く。端末で動くセッションの使用量は、\nサービスの PC の SSH の分だけになる。"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRole"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "セッションのとき、その ID。"
+        },
+        "session_state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "セッションの状態。順番待ち（`queued`）のセッションは、プロセスがなく使用量は 0。"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "先頭のプロセスが始まった時刻。"
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "busy",
+        "processes",
+        "cpu_permille",
+        "memory_mib"
+      ],
+      "type": "object"
+    },
+    "HostJobKind": {
+      "description": "Deck が動かしているものの種類。",
+      "oneOf": [
+        {
+          "const": "service",
+          "description": "deck-service そのもの（子プロセスは含めない）。",
+          "type": "string"
+        },
+        {
+          "const": "session",
+          "description": "Deck が動かしている Claude Code のセッション（子孫のプロセスを含む）。",
+          "type": "string"
+        },
+        {
+          "const": "ci",
+          "description": "GitHub Actions の self-hosted runner（子孫のプロセスを含む）。",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "サービスが動かしているほかのもの（`gh`、SSH のトンネル、ほかのエージェントの窓口など）。",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryStatus": {
+      "description": "メモリ。",
+      "properties": {
+        "deck_mib": {
+          "description": "そのうち Deck のプロセスが使っている量（RSS の合計。`used_mib` を超えない）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "swap_total_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "swap_used_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_mib": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "used_mib": {
+          "description": "使っている量（全体から、すぐ使える量を引いたもの）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "total_mib",
+        "used_mib",
+        "deck_mib",
+        "swap_total_mib",
+        "swap_used_mib"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "SessionRole": {
+      "description": "セッションの役割。",
+      "oneOf": [
+        {
+          "const": "work",
+          "description": "作業用。Issue の worktree で実装・調査する。",
+          "type": "string"
+        },
+        {
+          "const": "chat",
+          "description": "普通の会話用。相談・壁打ちに使い、ツールを絞ってリポジトリを書き換えない。",
+          "type": "string"
+        },
+        {
+          "const": "coordinator",
+          "description": "統括 dot。",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionState": {
+      "description": "セッションの状態。`idle` は完了ではない。",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "同時に動かせるプロセスの上限に達していて、起こす順番を待っている。",
+          "type": "string"
+        },
+        {
+          "const": "working",
+          "description": "ターンを処理している（stream-json の `running`）。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_permission",
+          "description": "権限の確認を待っている（`requires_action`）。判断待ちが1つ以上開いている。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_input",
+          "description": "利用者の入力を待っている（質問への回答など）。",
+          "type": "string"
+        },
+        {
+          "const": "idle",
+          "description": "次の送信を待っている（`idle`）。作業の完了を意味しない。",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "中断でターンを止めた。セッションは続けて使える。",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "プロセスが正常に終わった。",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "エラーで終わった。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "観測がない、または解釈できない。",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "サービスの PC の稼働状況。",
+  "properties": {
+    "cpu": {
+      "$ref": "#/$defs/CpuStatus"
+    },
+    "disks": {
+      "description": "中身のあるディスク（同じ装置は1つにまとめる）。並びはマウント先の順。",
+      "items": {
+        "$ref": "#/$defs/DiskStatus"
+      },
+      "type": "array"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "測った時刻。CPU の使用率は、この直前の短い間の平均。"
+    },
+    "gpus": {
+      "description": "NVIDIA の GPU。`nvidia-smi` がない PC では空。",
+      "items": {
+        "$ref": "#/$defs/GpuStatus"
+      },
+      "type": "array"
+    },
+    "host": {
+      "$ref": "#/$defs/HostId",
+      "description": "サービスの PC の ID（設定の `host_id`）。"
+    },
+    "host_name": {
+      "description": "PC の名前（ホスト名）。分からなければ省く。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "jobs": {
+      "description": "Deck が動かしているもの。動いているものを CPU の多い順に並べ、順番待ちのセッションを後ろに置く。",
+      "items": {
+        "$ref": "#/$defs/HostJob"
+      },
+      "type": "array"
+    },
+    "live_processes": {
+      "description": "Deck が持つ `claude` のプロセスのうち、いま動いているものの数。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "max_live_processes": {
+      "description": "同時に動かす `claude` のプロセスの上限（設定の `max_live_processes`）。設定がなければ省く。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "memory": {
+      "$ref": "#/$defs/MemoryStatus"
+    },
+    "note": {
+      "description": "測れなかったものの説明（Linux 以外で動かしたときなど）。なければ省く。",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "generated_at",
+    "host",
+    "cpu",
+    "memory",
+    "gpus",
+    "disks",
+    "jobs",
+    "live_processes"
+  ],
+  "title": "HostStatus",
+  "type": "object"
+}

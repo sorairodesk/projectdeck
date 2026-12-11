@@ -1,0 +1,335 @@
+//! Idea から Issue を作る書き込み（`gh`）。呼んでよいのは deck-service だけで、利用者がボタンを
+//! 押したときだけ呼ぶ。書き込む先は、設定の企画のリポジトリと GitHub Projects に限る。
+//!
+//! 値は引数として渡し、シェルを通さない。利用者の本文は `-f`（そのままの文字列）で渡す。`-F` は
+//! `@` で始まる値をファイル名として読むので使わない。
+
+use deck_api::{IdeaIssue, IdeaTarget, IssueNumber, ProjectId, RepoRef, Timestamp};
+use serde::Deserialize;
+
+use crate::command::SystemRunner;
+use crate::github::gh_json;
+use crate::{CommandRunner, GhAccounts, ProjectConfig, SourceError};
+
+/// ボードの Status で Idea の列にあたる値。
+const STATUS_FIELD: &str = "Status";
+const IDEA_OPTION: &str = "Idea";
+
+#[derive(Debug, Deserialize)]
+struct ApiIssue {
+    number: u32,
+    html_url: String,
+    /// 本文がなければ `null`。
+    body: Option<String>,
+    /// PR も Issue の一覧に出る。
+    pull_request: Option<serde::de::IgnoredAny>,
+}
+
+pub struct GitHubIssueWriter {
+    projects: Vec<ProjectConfig>,
+    runner: Box<dyn CommandRunner>,
+    /// owner ごとの `gh` のアカウント。
+    accounts: GhAccounts,
+}
+
+impl GitHubIssueWriter {
+    pub fn new(projects: Vec<ProjectConfig>) -> Self {
+        Self::with_runner(projects, Box::new(SystemRunner::default()))
+    }
+
+    pub fn with_runner(projects: Vec<ProjectConfig>, runner: Box<dyn CommandRunner>) -> Self {
+        Self {
+            projects,
+            runner,
+            accounts: GhAccounts::default(),
+        }
+    }
+
+    /// `gh` を GitHub の owner ごとのアカウントで動かす。省くと、すべてサービスの環境の `gh`。
+    pub fn with_accounts(mut self, accounts: GhAccounts) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// `owner` のアカウントで `gh` を実行して、応答の JSON を読む。
+    fn gh<T: serde::de::DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<T, SourceError> {
+        gh_json(&self.accounts.runner(&*self.runner, owner), args)
+    }
+
+    /// Issue を作る先を、設定の企画とリポジトリから決める。設定にないものは理由を返して断る。
+    pub fn target(
+        &self,
+        project: &ProjectId,
+        repo: Option<&RepoRef>,
+    ) -> Result<IdeaTarget, String> {
+        let config = self
+            .projects
+            .iter()
+            .find(|config| &config.id == project)
+            .ok_or_else(|| format!("企画 {project} は設定にない"))?;
+        let repo = match (repo, config.repos.as_slice()) {
+            (Some(wanted), repos) => repos
+                .iter()
+                .find(|repo| {
+                    repo.owner.eq_ignore_ascii_case(&wanted.owner)
+                        && repo.name.eq_ignore_ascii_case(&wanted.name)
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "{}/{} は企画 {project} のリポジトリではない",
+                        wanted.owner, wanted.name
+                    )
+                })?,
+            (None, [only]) => only,
+            (None, []) => return Err(format!("企画 {project} にはリポジトリがない")),
+            (None, _) => {
+                return Err(format!(
+                    "企画 {project} はリポジトリが複数あるので、repo を指定する"
+                ));
+            }
+        };
+        Ok(IdeaTarget {
+            project: project.clone(),
+            repo: repo.clone(),
+        })
+    }
+
+    /// `since` 以降に更新された Issue から、本文に `marker` を持つものを探す。検索の索引は遅れる
+    /// ので、一覧を読む。
+    pub fn find_issue(
+        &self,
+        repo: &RepoRef,
+        marker: &str,
+        since: Timestamp,
+    ) -> Result<Option<IdeaIssue>, SourceError> {
+        let path = format!(
+            "repos/{}/{}/issues?state=all&per_page=100&since={since}",
+            repo.owner, repo.name
+        );
+        let pages: Vec<Vec<ApiIssue>> =
+            self.gh(&repo.owner, &["api", &path, "--paginate", "--slurp"])?;
+        Ok(pages
+            .into_iter()
+            .flatten()
+            .filter(|issue| issue.pull_request.is_none())
+            .find(|issue| issue.body.as_deref().is_some_and(|b| b.contains(marker)))
+            .map(|issue| IdeaIssue {
+                number: IssueNumber(issue.number),
+                url: issue.html_url,
+            }))
+    }
+
+    pub fn create_issue(
+        &self,
+        repo: &RepoRef,
+        title: &str,
+        body: &str,
+    ) -> Result<IdeaIssue, SourceError> {
+        let path = format!("repos/{}/{}/issues", repo.owner, repo.name);
+        let title = format!("title={title}");
+        let body = format!("body={body}");
+        let issue: ApiIssue = self.gh(&repo.owner, &["api", &path, "-f", &title, "-f", &body])?;
+        Ok(IdeaIssue {
+            number: IssueNumber(issue.number),
+            url: issue.html_url,
+        })
+    }
+
+    /// 企画のボードがあれば、Issue を加えて Idea の列にする。何度呼んでも項目は増えない。
+    pub fn put_in_idea_column(
+        &self,
+        project: &ProjectId,
+        issue_url: &str,
+    ) -> Result<(), SourceError> {
+        let board = self
+            .projects
+            .iter()
+            .find(|config| &config.id == project)
+            .ok_or_else(|| SourceError::Failed(format!("企画 {project} は設定にない")))?
+            .board
+            .as_ref();
+        let Some(board) = board else {
+            return Ok(());
+        };
+        let number = board.number.to_string();
+        let owner = board.owner.as_str();
+        let _: serde::de::IgnoredAny = self.gh(
+            owner,
+            &[
+                "project", "item-add", &number, "--owner", owner, "--url", issue_url, "--format",
+                "json",
+            ],
+        )?;
+        let _: serde::de::IgnoredAny = self.gh(
+            owner,
+            &[
+                "project",
+                "item-edit",
+                &number,
+                "--owner",
+                owner,
+                "--url",
+                issue_url,
+                "--field",
+                STATUS_FIELD,
+                "--value",
+                IDEA_OPTION,
+                "--format",
+                "json",
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use deck_api::Column;
+
+    use super::*;
+    use crate::testing::FakeRunner;
+    use crate::{CommandOutput, GitHubBoard};
+
+    struct Shared(Arc<FakeRunner>);
+
+    impl CommandRunner for Shared {
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+            self.0.run(program, args)
+        }
+    }
+
+    fn repo(name: &str) -> RepoRef {
+        RepoRef {
+            owner: "Owner".into(),
+            name: name.into(),
+        }
+    }
+
+    fn config(id: &str, repos: &[&str], board: bool) -> ProjectConfig {
+        ProjectConfig {
+            id: ProjectId(id.into()),
+            name: id.into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            repos: repos.iter().map(|name| repo(name)).collect(),
+            board: board.then(|| GitHubBoard {
+                owner: "Owner".into(),
+                number: 3,
+            }),
+        }
+    }
+
+    fn writer(runner: FakeRunner) -> (GitHubIssueWriter, Arc<FakeRunner>) {
+        let runner = Arc::new(runner);
+        let projects = vec![
+            config("one", &["a"], true),
+            config("two", &["a", "b"], false),
+        ];
+        let writer = GitHubIssueWriter::with_runner(projects, Box::new(Shared(runner.clone())));
+        (writer, runner)
+    }
+
+    fn id(text: &str) -> ProjectId {
+        ProjectId(text.into())
+    }
+
+    #[test]
+    fn only_configured_repositories_are_targets() {
+        let (writer, _) = writer(FakeRunner::default());
+        assert_eq!(writer.target(&id("one"), None).unwrap().repo, repo("a"));
+        let wanted = RepoRef {
+            owner: "owner".into(),
+            name: "B".into(),
+        };
+        // 大文字小文字は区別せず、設定の書き方を返す。
+        assert_eq!(
+            writer.target(&id("two"), Some(&wanted)).unwrap().repo,
+            repo("b")
+        );
+        assert!(writer.target(&id("two"), None).is_err());
+        assert!(writer.target(&id("one"), Some(&wanted)).is_err());
+        assert!(writer.target(&id("other"), None).is_err());
+    }
+
+    #[test]
+    fn creates_with_raw_fields_and_finds_by_marker() {
+        let list = "gh api repos/Owner/a/issues?state=all&per_page=100&since=1970-01-01T00:00:00Z \
+                    --paginate --slurp";
+        let pages = serde_json::json!([[
+            {"number": 1, "html_url": "u1", "body": null},
+            {"number": 2, "html_url": "u2", "body": "x <!-- m -->", "pull_request": {}},
+        ], [
+            {"number": 3, "html_url": "u3", "body": "x <!-- m -->"},
+        ]]);
+        let (writer, runner) = writer(FakeRunner::default().ok(list, &pages.to_string()).ok(
+            "gh api repos/Owner/a/issues -f title=@t -f body=@/etc/passwd",
+            r#"{"number": 9, "html_url": "u9", "body": "b"}"#,
+        ));
+        let since = Timestamp::from_unix_secs(0).unwrap();
+        let found = writer.find_issue(&repo("a"), "<!-- m -->", since).unwrap();
+        assert_eq!(found.unwrap().number, IssueNumber(3));
+        assert_eq!(
+            writer
+                .find_issue(&repo("a"), "<!-- none -->", since)
+                .unwrap(),
+            None
+        );
+        let created = writer
+            .create_issue(&repo("a"), "@t", "@/etc/passwd")
+            .unwrap();
+        assert_eq!(created.number, IssueNumber(9));
+        assert_eq!(runner.calls.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn writes_with_the_account_of_the_owner() {
+        let create = "gh api repos/Owner/a/issues -f title=t -f body=b";
+        let add = "gh project item-add 3 --owner Owner --url u --format json";
+        let edit = "gh project item-edit 3 --owner Owner --url u --field Status --value Idea \
+                    --format json";
+        let runner = Arc::new(
+            FakeRunner::default()
+                .ok(create, r#"{"number": 9, "html_url": "u9", "body": "b"}"#)
+                .ok(add, "{}")
+                .ok(edit, "{}"),
+        );
+        let projects = vec![config("one", &["a"], true)];
+        let accounts = GhAccounts::new([("owner".to_string(), "/owner-gh".into())]);
+        let writer = GitHubIssueWriter::with_runner(projects.clone(), Box::new(runner.clone()))
+            .with_accounts(accounts);
+        writer.create_issue(&repo("a"), "t", "b").unwrap();
+        writer.put_in_idea_column(&id("one"), "u").unwrap();
+        let dir = Some("/owner-gh".to_string());
+        assert_eq!(
+            *runner.dirs.lock().unwrap(),
+            [dir.clone(), dir.clone(), dir]
+        );
+
+        // 設定にない owner は、サービスの環境の gh のまま。
+        let runner =
+            Arc::new(FakeRunner::default().ok(create, r#"{"number": 9, "html_url": "u9"}"#));
+        let writer = GitHubIssueWriter::with_runner(projects, Box::new(runner.clone()))
+            .with_accounts(GhAccounts::new([("someone".to_string(), "/x".into())]));
+        writer.create_issue(&repo("a"), "t", "b").unwrap();
+        assert_eq!(*runner.dirs.lock().unwrap(), [None]);
+    }
+
+    #[test]
+    fn idea_column_is_set_only_with_a_board() {
+        let add = "gh project item-add 3 --owner Owner --url u --format json";
+        let edit = "gh project item-edit 3 --owner Owner --url u --field Status --value Idea \
+                    --format json";
+        let (writer, runner) = writer(FakeRunner::default().ok(add, "{}").ok(edit, "{}"));
+        writer.put_in_idea_column(&id("two"), "u").unwrap();
+        assert!(runner.calls.lock().unwrap().is_empty());
+        writer.put_in_idea_column(&id("one"), "u").unwrap();
+        assert_eq!(*runner.calls.lock().unwrap(), [add, edit]);
+    }
+}

@@ -1,0 +1,93 @@
+/* 稼働状況（view/host_load.rs）。資源ごとの行は、名前と数字・帯・右の空きの3列。
+ * 帯は Deck の使用（青）・ほかの使用（斜線）・使用（Deck と分けられないとき）を重ね、
+ * 9割を超えたら帯の枠を赤にする。幅は Rust が style= で割合（%）を入れる。 */
+.load-page { display: flex; flex-direction: column; gap: var(--space-5); }
+.load-updated { display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; font-size: var(--text-sm); color: var(--ink-muted); }
+.load-updated b { font-variant-numeric: tabular-nums; color: var(--ink); }
+.load-host { font-weight: var(--weight-strong); color: var(--ink); }
+.load-panel, .load-jobs, .load-capacity {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  padding: var(--space-5) var(--space-6);
+  background: var(--surface-panel);
+  border-radius: var(--radius-card);
+}
+.load-row {
+  display: grid;
+  grid-template-columns: minmax(12em, 16em) 1fr minmax(7em, auto);
+  align-items: center;
+  gap: var(--space-4) var(--space-6);
+  padding-bottom: var(--space-5);
+  border-bottom: var(--border-hair) solid var(--line);
+}
+.load-meta { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.load-name { display: flex; align-items: baseline; gap: var(--space-4); flex-wrap: wrap; font-size: var(--text-md); }
+.load-facts { display: flex; gap: var(--space-1) var(--space-5); flex-wrap: wrap; font-size: var(--text-sm); color: var(--ink-subtle); }
+.load-value { color: var(--ink); font-variant-numeric: tabular-nums; }
+.load-bars { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.load-bar {
+  display: flex;
+  height: 1.4em;
+  overflow: hidden;
+  background: var(--surface-sunken);
+  border: var(--border-hair) solid var(--line);
+  border-radius: var(--radius-chip);
+}
+.load-bar-sub { height: 0.6em; }
+.load-bar > span { flex: none; height: 100%; }
+.load-bar.load-over { border-color: var(--danger); box-shadow: 0 0 0 var(--border-hair) var(--danger); }
+.load-deck { background: var(--info); }
+.load-used { background: var(--teal); }
+.load-others {
+  background: repeating-linear-gradient(135deg, var(--ink-subtle) 0 0.25em, var(--surface-control) 0.25em 0.5em);
+}
+.load-free { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.load-big { font-size: var(--text-xl); font-weight: var(--weight-strong); color: var(--ink); }
+.load-of { font-size: var(--text-sm); color: var(--ink-subtle); }
+.load-legend { display: flex; gap: var(--space-2) var(--space-6); flex-wrap: wrap; font-size: var(--text-sm); color: var(--ink-subtle); }
+.load-legend > span { display: inline-flex; align-items: center; gap: var(--space-3); }
+.load-swatch { display: inline-block; width: 1em; height: 1em; border-radius: var(--radius-chip); }
+.load-over-swatch { border: var(--border-strong) solid var(--danger); box-sizing: border-box; }
+.load-free-swatch { background: var(--surface-sunken); border: var(--border-hair) solid var(--line); box-sizing: border-box; }
+.load-jobs-head { display: flex; align-items: baseline; gap: var(--space-5); flex-wrap: wrap; }
+.load-table { overflow-x: auto; }
+.load-table table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
+.load-table th {
+  text-align: left;
+  font-weight: var(--weight-normal);
+  color: var(--ink-subtle);
+  white-space: nowrap;
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--border-hair) solid var(--line-strong);
+}
+.load-table td { padding: var(--space-3) var(--space-4); border-bottom: var(--border-hair) solid var(--line); vertical-align: top; }
+.load-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.load-table .badge { margin-left: 0; color: var(--ink-muted); }
+.load-state { color: var(--tone); white-space: nowrap; font-weight: var(--weight-strong); }
+.job-running { --tone: var(--ok); }
+.job-waiting { --tone: var(--warn); }
+.job-queued { --tone: var(--ink-subtle); }
+.job-queued td { color: var(--ink-subtle); }
+.load-job-name { display: flex; flex-direction: column; gap: var(--space-1); min-width: 12em; }
+.load-mono { font-family: var(--font-mono); font-size: var(--text-xs); color: var(--ink-muted); white-space: nowrap; }
+@media (max-width: 759px) {
+  .load-row { grid-template-columns: 1fr auto; }
+  .load-bars { grid-column: 1 / -1; grid-row: 2; }
+}
+
+/*
+ * 決めた画面の形。
+ * 左に企画と入口の欄（view/nav.rs）、真ん中に本文、企画の看板では右に bot の欄（view/bot_pane.rs）。
+ * 幅が狭くなると右の欄から畳み、スマホ幅では左の欄を下のタブにする。
+ */
+.shell { display: grid; grid-template-columns: var(--width-column) minmax(0, 1fr); min-height: 100vh; }
+.shell-main { position: relative; display: flex; flex-direction: column; min-width: 0; }
+.shell-main > main { flex: 1 0 auto; }
+/* ホストごとの空き。つながらないホストは薄くし、ディスクの空きが1割を切ったら赤字にする。 */
+.load-capacity .load-job-name { display: flex; align-items: baseline; gap: var(--space-3); flex-wrap: wrap; }
+.load-capacity td.load-low { color: var(--danger); }
+.load-capacity td .weak { margin-left: var(--space-3); }
+.load-unreachable { color: var(--ink-subtle); }
+.load-stale { font-size: var(--text-sm); color: var(--warn); }
+.load-pools { display: flex; gap: var(--space-2) var(--space-5); flex-wrap: wrap; font-size: var(--text-sm); }

@@ -1,0 +1,44 @@
+{
+  "$defs": {
+    "ProjectKind": {
+      "description": "企画の種類。定義の順が、画面に並べる順になる。",
+      "oneOf": [
+        {
+          "const": "personal",
+          "description": "個人開発",
+          "type": "string"
+        },
+        {
+          "const": "research",
+          "description": "研究",
+          "type": "string"
+        },
+        {
+          "const": "hardware",
+          "description": "ハードを伴う",
+          "type": "string"
+        },
+        {
+          "const": "pcb",
+          "description": "基板実装。付けた企画には [`ProjectKind::Hardware`] も付く。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/projects/{project}/kinds` の本文。いまの種類をこの値に置き換える（空なら全部外す）。",
+  "properties": {
+    "kinds": {
+      "items": {
+        "$ref": "#/$defs/ProjectKind"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "kinds"
+  ],
+  "title": "SetProjectKindsRequest",
+  "type": "object"
+}

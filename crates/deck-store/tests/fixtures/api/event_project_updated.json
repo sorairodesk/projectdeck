@@ -1,0 +1,45 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "active": true,
+      "column": "in_progress",
+      "icon_version": "3f9a1c0b5d2e4f6a8b7c9d0e1f2a3b4c",
+      "id": "project-deck",
+      "kinds": [
+        "personal",
+        "research"
+      ],
+      "name": "Project Deck",
+      "priority": "p1",
+      "repos": [
+        {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      ],
+      "tags": [
+        "rebuild"
+      ],
+      "tone": {
+        "mix": {
+          "dark": "#a9acf8",
+          "light": "#5a58a6"
+        },
+        "parts": [
+          {
+            "dark": "#79b9ff",
+            "light": "#1364b0"
+          },
+          {
+            "dark": "#cf9cee",
+            "light": "#7e479c"
+          }
+        ]
+      },
+      "updated_at": "2026-12-01T09:00:00Z"
+    },
+    "kind": "project_updated"
+  },
+  "rev": 1201
+}

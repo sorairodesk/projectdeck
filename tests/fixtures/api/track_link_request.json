@@ -1,0 +1,9 @@
+{
+  "idempotency_key": "9b2d6c1e-track-0003",
+  "item": {
+    "data": {
+      "path": "dot-track/design.md"
+    },
+    "kind": "doc"
+  }
+}

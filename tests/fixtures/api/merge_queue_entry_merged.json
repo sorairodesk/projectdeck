@@ -1,0 +1,22 @@
+{
+  "base": "develop",
+  "enqueued_at": "2026-12-01T09:00:00Z",
+  "head_sha": "9e8d7c6b5a4f3e2d1c0b9a8f7e6d5c4b3a2f1e0d",
+  "id": "mq6930f0c2-0a1b2c3d4e5f6071",
+  "merge_sha": "5d4c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8e7d6c",
+  "message": "develop に merge した。develop の CI を待っている",
+  "position": 0,
+  "pr": {
+    "number": 131,
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  },
+  "project": "project-deck",
+  "requested_by": "projectdeck-dot",
+  "state": "merged",
+  "title": "dot の承認を企画ごとに分ける",
+  "updated_at": "2026-12-01T09:18:00Z",
+  "url": "https://github.com/example/project-deck/pull/131"
+}

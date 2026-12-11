@@ -5,5 +5,45 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# HTTP サーバー、ルーティング、SSE（keep-alive のコメント行まで持つ）。
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio"] }
+deck-agent = { path = "../deck-agent" }
+deck-api.workspace = true
+deck-sources = { path = "../deck-sources" }
+deck-store = { path = "../deck-store" }
+# Web の配信物（WASM は数 MB）を1回だけ gzip にして使い回す。tower-http の圧縮は要求のたびに走る。
+flate2 = "1"
+serde.workspace = true
+# クラウド接続のトークンと書類の版を、ハッシュで持つ。
+sha2 = "0.10"
+serde_json.workspace = true
+# 稼働状況の画面（`GET /v2/host-status`）：CPU・メモリ・ディスク・温度と、プロセスごとの使用量を読む。
+# Linux の /proc と /sys を自分で読むより、Mac で開発用に動かしたときも同じ値が取れるため。
+sysinfo = { version = "0.40", default-features = false, features = ["component", "disk", "system"] }
+# axum の実行環境。保存と子プロセスの操作は同期の処理なので spawn_blocking に出す。
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+# SSE に流すストリームを、tokio のチャネルから作る。
+tokio-stream = "0.1"
+# Accept-Encoding: gzip への圧縮（SSE は圧縮しない）。
+tower-http = { version = "0.7", default-features = false, features = ["compression-gzip"] }
+# HEIC を変換するときの作業用の一時フォルダ。試験では本物の SqliteStore も一時ディレクトリで動かす。
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+# Vault の書類を、symlink をたどらずにパスの要素ごとに開く（openat と O_NOFOLLOW）。unsafe なしで書ける。
+# 掲示板の review.command を打ち切るとき、包みのスクリプトが起こした孫までプロセスグループごと止める
+# （unsafe_code を禁じているので libc::kill は使えない）。
+# tempfile が同じ版で使っているので、新しく取ってくるものはない。
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+# アイコンの登録の試験で送る PNG を作る（deck-store が使うのと同じ crate）。
+image = { version = "0.25", default-features = false, features = ["png"] }
+# 30秒ごとのコメント行を、時計を進めて確かめる。
+tokio = { version = "1", features = ["test-util"] }
+tower = { version = "0.5", features = ["util"] }
+
 [lints]
 workspace = true

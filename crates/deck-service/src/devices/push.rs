@@ -1,0 +1,343 @@
+//! 判断待ちと権限の確認を、スマホに ntfy で知らせる。
+//!
+//! iPhone のアプリは無料の署名で入れているので APNs を使えない。そこで、判断待ちが開いたら
+//! [ntfy](https://ntfy.sh) の topic に送り、iPhone の ntfy アプリで受ける。送るのはサービスの PC の
+//! `curl` で、HTTP のクライアントを依存に足さない。
+//!
+//! - 開いてすぐ答えられたもの（自動で通る権限の確認など）は知らせない。開いてから `delay` 待ち、
+//!   まだ開いていれば送る。
+//! - 既定では、判断待ちの中身（`ask`）を送らず、種類だけを送る（ntfy.sh は外のサーバーなので）。
+//!   設定の `detail` で中身も送る。
+//! - 本文（JSON）は `curl` の引数に置かず、標準入力から渡す（`--data-binary @-`）。引数は `ps` で
+//!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
+//! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use deck_api::{
+    AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, percent_encode,
+};
+use deck_sources::{CommandRunner, SystemRunner};
+use serde_json::{Value, json};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::task::{JoinHandle, spawn_blocking};
+
+use crate::Service;
+use crate::attention;
+
+/// 知らせる中身に入れる `ask` の長さの上限（文字）。
+const MAX_DETAIL_CHARS: usize = 200;
+
+/// ntfy で知らせる設定（設定ファイルの `ntfy`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NtfySettings {
+    /// ntfy のサーバー（`https://ntfy.sh` など）。末尾の `/` は付けない。
+    pub server: String,
+    pub topic: String,
+    /// `Authorization: Bearer <token>` の1行を書いたファイル（`curl -H @<file>`）。鍵をかけた topic に使う。
+    pub token_file: Option<PathBuf>,
+    /// 判断待ちの中身（`ask` と作業）も送る。
+    pub detail: bool,
+    /// Deck の Web 版の URL（`http://…/web/`）。通知を押すと、その判断待ち1件
+    /// （`<click>#/attention/<id>`）が開く。
+    pub click: Option<String>,
+    /// 開いてから送るまで待つ時間。
+    pub delay: Duration,
+}
+
+/// ntfy へ送るもの。
+pub struct Ntfy {
+    settings: NtfySettings,
+    runner: Arc<dyn CommandRunner>,
+}
+
+impl Ntfy {
+    pub fn new(settings: NtfySettings) -> Self {
+        Self::with_runner(
+            settings,
+            Arc::new(SystemRunner {
+                timeout: Duration::from_secs(20),
+                ..Default::default()
+            }),
+        )
+    }
+
+    pub fn with_runner(settings: NtfySettings, runner: Arc<dyn CommandRunner>) -> Self {
+        Self { settings, runner }
+    }
+
+    pub fn delay(&self) -> Duration {
+        self.settings.delay
+    }
+
+    /// 判断待ち1件の知らせ（ntfy の JSON で送る形）。
+    pub fn message(&self, item: &AttentionItem) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let display = item.display.as_ref();
+        let label = display.map_or("判断待ち", |display| display.kind_label.as_str());
+        let message = if self.settings.detail {
+            let title = display.map_or(item.ask.as_str(), |display| display.title.as_str());
+            let mut text: String = title.chars().take(MAX_DETAIL_CHARS).collect();
+            if title.chars().count() > MAX_DETAIL_CHARS {
+                text.push('…');
+            }
+            if let Some(work) = &item.work {
+                text.push_str(&format!(
+                    "\n{}/{}#{}",
+                    work.repo.owner, work.repo.name, work.issue.0
+                ));
+            }
+            text
+        } else {
+            "Deck を開いて確かめてください".to_owned()
+        };
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": format!("Deck: {label}"),
+            "message": message,
+            "tags": ["bell"],
+            "priority": if item.kind == AttentionKind::Permission { 4 } else { 3 },
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// `curl` に渡す引数。本文は標準入力から読ませる（[`Ntfy::send`]）。
+    pub fn args(&self) -> Vec<String> {
+        let mut args: Vec<String> = [
+            "-fsS",
+            "--max-time",
+            "15",
+            "-H",
+            "Content-Type: application/json",
+        ]
+        .map(String::from)
+        .into();
+        if let Some(file) = &self.settings.token_file {
+            args.push("-H".into());
+            args.push(format!("@{}", file.display()));
+        }
+        args.push("--data-binary".into());
+        args.push("@-".into());
+        args.push(self.settings.server.clone());
+        args
+    }
+
+    /// 送る。失敗したらそのわけ。
+    pub fn send(&self, body: &Value) -> Result<(), String> {
+        let args = self.args();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = self
+            .runner
+            .run_input("curl", &args, body.to_string().as_bytes())
+            .map_err(|error| error.to_string())?;
+        match output.code {
+            Some(0) => Ok(()),
+            Some(code) => Err(format!(
+                "curl が {code} で終わった: {}",
+                output.stderr.trim()
+            )),
+            None => Err("curl がシグナルで終わった".into()),
+        }
+    }
+}
+
+/// Web 版で判断待ち1件を開く URL。Web 版の `#/attention/<id>`（deck-web の `route::attention_href`）。
+pub fn attention_url(web: &str, id: &AttentionId) -> String {
+    let base = web.split('#').next().unwrap_or(web);
+    format!("{base}#/attention/{}", percent_encode(&id.0))
+}
+
+/// 判断待ちが開くのを見張り、`delay` たってもまだ開いていれば ntfy で知らせる。
+pub fn spawn_push(service: Arc<Service>, ntfy: Arc<Ntfy>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let subscribed = {
+            let service = service.clone();
+            spawn_blocking(move || service.subscribe(None)).await
+        };
+        let mut live = match subscribed {
+            Ok(Ok(subscription)) => subscription.live,
+            Ok(Err(error)) => {
+                eprintln!(
+                    "deck-service: ntfy の知らせを始められない: {}",
+                    error.message
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("deck-service: ntfy の知らせを始められない: {error}");
+                return;
+            }
+        };
+        loop {
+            let envelope = match live.recv().await {
+                Ok(envelope) => envelope,
+                // 遅れて取りこぼした分は知らせない（多くはすでに答えたもの）。
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            };
+            let DeckEvent::AttentionOpened(item) = &envelope.event else {
+                continue;
+            };
+            if item.status != AttentionStatus::Open {
+                continue;
+            }
+            let item = item.clone();
+            let service = service.clone();
+            let ntfy = ntfy.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(ntfy.delay()).await;
+                let sent = spawn_blocking(move || {
+                    if !service.attention_is_open(&item.id) {
+                        return Ok(());
+                    }
+                    ntfy.send(&ntfy.message(&item))
+                })
+                .await;
+                match sent {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("deck-service: ntfy に送れなかった: {error}"),
+                    Err(error) => eprintln!("deck-service: ntfy の送信が異常終了した: {error}"),
+                }
+            });
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use deck_api::{IssueNumber, ProjectId, RepoRef, Timestamp, WorkRef};
+    use deck_sources::{CommandOutput, SourceError};
+
+    use super::*;
+
+    /// 送った `curl` の引数と標準入力を覚える。
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(Vec<String>, String)>>);
+
+    impl CommandRunner for Recorder {
+        fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
+            panic!("本文は標準入力で渡す");
+        }
+
+        fn run_input(
+            &self,
+            program: &str,
+            args: &[&str],
+            input: &[u8],
+        ) -> Result<CommandOutput, SourceError> {
+            let mut call = vec![program.to_owned()];
+            call.extend(args.iter().map(|arg| arg.to_string()));
+            let input = String::from_utf8(input.to_vec()).unwrap();
+            self.0.lock().unwrap().push((call, input));
+            Ok(CommandOutput {
+                code: Some(0),
+                ..CommandOutput::default()
+            })
+        }
+    }
+
+    fn settings(detail: bool) -> NtfySettings {
+        NtfySettings {
+            server: "https://ntfy.sh".into(),
+            topic: "deck-abc".into(),
+            token_file: Some(PathBuf::from("/etc/deck/ntfy-token")),
+            detail,
+            click: Some("http://100.64.1.3:18765/web/".into()),
+            delay: Duration::from_secs(10),
+        }
+    }
+
+    fn item() -> AttentionItem {
+        AttentionItem {
+            id: AttentionId("a1".into()),
+            kind: AttentionKind::Decision,
+            status: AttentionStatus::Open,
+            ask: "どちらの案で進めますか".into(),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+            recommended: None,
+            work: Some(WorkRef {
+                project: ProjectId("p".into()),
+                repo: RepoRef {
+                    owner: "o".into(),
+                    name: "r".into(),
+                },
+                issue: IssueNumber(7),
+            }),
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: Timestamp::from_unix_secs(1).unwrap(),
+            resolved_at: None,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn sends_only_the_kind_unless_detail_is_on() {
+        let recorder = Arc::new(Recorder::default());
+        let ntfy = Ntfy::with_runner(settings(false), recorder.clone());
+        let body = ntfy.message(&item());
+        assert_eq!(body["topic"], "deck-abc");
+        assert_eq!(body["title"], "Deck: 決めてほしいこと");
+        assert_eq!(body["message"], "Deck を開いて確かめてください");
+        assert_eq!(body["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        assert_eq!(body["priority"], 3);
+        ntfy.send(&body).unwrap();
+        {
+            let calls = recorder.0.lock().unwrap();
+            let (call, _) = &calls[0];
+            assert_eq!(call[0], "curl");
+            assert!(call.contains(&"@/etc/deck/ntfy-token".to_owned()));
+            assert_eq!(call.last().unwrap(), "https://ntfy.sh");
+            // 鍵は引数に出さず、ファイルから読ませる。
+            assert!(!call.iter().any(|arg| arg.contains("Bearer")));
+        }
+
+        let detailed_ntfy = Ntfy::with_runner(settings(true), recorder.clone());
+        let detailed = detailed_ntfy.message(&item());
+        assert_eq!(detailed["message"], "どちらの案で進めますか\no/r#7");
+        // 中身を送るときも、本文は引数（`ps` で見える）に出さず、標準入力で渡す。
+        detailed_ntfy.send(&detailed).unwrap();
+        let calls = recorder.0.lock().unwrap();
+        let (call, input) = &calls[1];
+        assert!(
+            call.windows(2).any(|pair| pair == ["--data-binary", "@-"]),
+            "{call:?}"
+        );
+        assert!(
+            !call.iter().any(|arg| arg.contains("どちらの案")),
+            "{call:?}"
+        );
+        let sent: Value = serde_json::from_str(input).unwrap();
+        assert_eq!(sent, detailed);
+    }
+
+    #[test]
+    fn the_link_opens_the_one_attention_item() {
+        let id = AttentionId("perm:s 1/2".into());
+        let url = attention_url("http://h/web/#/attention", &id);
+        assert!(url.starts_with("http://h/web/#/attention/"), "{url}");
+        assert!(!url.contains(' '), "{url}");
+        assert_eq!(url.matches('#').count(), 1, "{url}");
+    }
+
+    #[test]
+    fn long_asks_are_cut() {
+        let ntfy = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()));
+        let mut long = item();
+        long.ask = "あ".repeat(300);
+        long.work = None;
+        let message = ntfy.message(&long)["message"].as_str().unwrap().to_owned();
+        assert_eq!(message.chars().count(), MAX_DETAIL_CHARS + 1);
+        assert!(message.ends_with('…'));
+    }
+}

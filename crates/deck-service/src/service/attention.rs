@@ -1,0 +1,93 @@
+//! 判断待ちへの回答と、閉じた判断待ちの一覧。
+
+use deck_agent::PermissionDecision;
+use deck_api::*;
+
+use super::{
+    MAX_PAGE, Service, agent_error, check_answer, conflict, dot_go_ahead, dot_questions, internal,
+    invalid, is_dot_write, lock, merge_queue,
+};
+use crate::attention;
+
+impl Service {
+    pub fn answer_attention(
+        &self,
+        id: &AttentionId,
+        request: AnswerRequest,
+    ) -> Result<AttentionItem, ApiError> {
+        let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
+        if merge_queue::is_promote(id) {
+            let mut item = self.answer_promote(id, &request, print)?;
+            attention::decorate(&mut item);
+            return Ok(item);
+        }
+        let mut runtime = lock(&self.runtime);
+        if is_dot_write(id) {
+            let mut item = self.answer_dot_write(runtime.as_mut(), id, &request, print)?;
+            attention::decorate(&mut item);
+            return Ok(item);
+        }
+        let (item, duplicate) = self.once(&request.idempotency_key, print, || {
+            let mut item = lock(&self.inner).store.attention(id)?;
+            if item.status != AttentionStatus::Open {
+                return Err(conflict("この判断待ちはもう閉じている"));
+            }
+            check_answer(&item, &request.answer)?;
+            if item.kind == AttentionKind::Permission {
+                let (Some(session), Some(permission)) = (&item.session, &item.permission) else {
+                    return Err(internal("権限の確認にセッションがない"));
+                };
+                let decision = match &request.answer {
+                    AttentionAnswer::Allow(allow) => PermissionDecision::Allow {
+                        remember: allow.remember,
+                    },
+                    AttentionAnswer::Deny(deny) => PermissionDecision::Deny {
+                        message: deny.message.clone(),
+                    },
+                    _ => return Err(invalid("権限の確認には allow か deny で答える")),
+                };
+                runtime
+                    .answer_permission(session, &permission.request_id, decision)
+                    .map_err(agent_error)?;
+                // 閉じる出来事は deck-agent が出す。
+                self.pump_locked(runtime.as_mut());
+                let closed = lock(&self.inner).store.attention(id)?;
+                return Ok((closed, Vec::new()));
+            }
+            item.status = match request.answer {
+                AttentionAnswer::Dismiss(_) => AttentionStatus::Dismissed,
+                _ => AttentionStatus::Answered,
+            };
+            item.answer = Some(request.answer.clone());
+            let now = self.clock.now();
+            item.resolved_at = Some(now);
+            let resolved = AttentionResolved {
+                id: id.clone(),
+                status: item.status,
+                answer: item.answer.clone(),
+                resolved_at: now,
+            };
+            Ok((item, vec![DeckEvent::AttentionResolved(resolved)]))
+        })?;
+        // dot の質問の答えは、頼んだ dot に送る（同じ要求の繰り返しでは送り直さない）。
+        if !duplicate && dot_questions::is_dot_ask(id) {
+            self.deliver_dot_answer(runtime.as_mut(), &item);
+        }
+        if !duplicate && dot_go_ahead::is_dot_go(id) {
+            self.deliver_go_ahead_answer(runtime.as_mut(), &item)?;
+        }
+        let mut item = item;
+        attention::decorate(&mut item);
+        Ok(item)
+    }
+
+    /// 閉じた判断待ち。閉じたのが新しいものから [`MAX_PAGE`] 件まで。出さないセッションのものは除く。
+    pub fn resolved_attention(&self) -> Result<ResolvedAttentionList, ApiError> {
+        let inner = lock(&self.inner);
+        let hidden = self.hidden_ids(&inner.store.state()?);
+        let mut items = inner.store.closed_attention(MAX_PAGE)?;
+        items.retain(|a| a.session.as_ref().is_none_or(|id| !hidden.contains(id)));
+        items.iter_mut().for_each(attention::decorate);
+        Ok(ResolvedAttentionList { items })
+    }
+}

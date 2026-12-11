@@ -1,0 +1,362 @@
+{
+  "$defs": {
+    "OrcaAgent": {
+      "properties": {
+        "bot": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "home": {
+          "description": "bot の Home Chat。",
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/OrcaSessionId"
+        },
+        "kind": {
+          "$ref": "#/$defs/OrcaAgentKind"
+        },
+        "last_message_preview": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open": {
+          "description": "開いているエージェントなら `true`。bot の閉じたチャットは `false`。",
+          "type": "boolean"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OrcaSessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/OrcaAgentRole"
+        },
+        "state": {
+          "$ref": "#/$defs/OrcaAgentState"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "workspace": {
+          "$ref": "#/$defs/OrcaWorkspace"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "role",
+        "state",
+        "open",
+        "home",
+        "workspace",
+        "title"
+      ],
+      "type": "object"
+    },
+    "OrcaAgentKind": {
+      "enum": [
+        "chat",
+        "terminal",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "OrcaAgentRole": {
+      "description": "一覧での分け方。",
+      "oneOf": [
+        {
+          "enum": [
+            "other"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "bot_chat",
+          "description": "bot のチャット。",
+          "type": "string"
+        },
+        {
+          "const": "worker",
+          "description": "bot の下の workspace か、ほかのエージェントを親に持つエージェント。",
+          "type": "string"
+        }
+      ]
+    },
+    "OrcaAgentState": {
+      "description": "Orca の状態をそのまま持つ。`done` はターンの終了で、作業の完了ではない（画面では「待機中」）。",
+      "oneOf": [
+        {
+          "enum": [
+            "working",
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "人の対応を待っている。",
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "人の対応を待っている。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "開いていない、または知らない値。",
+          "type": "string"
+        }
+      ]
+    },
+    "OrcaEntry": {
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/OrcaMessage"
+            },
+            "kind": {
+              "const": "message",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/OrcaMail"
+            },
+            "kind": {
+              "const": "mail",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/OrcaTool"
+            },
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/OrcaFailure"
+            },
+            "kind": {
+              "const": "failure",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "OrcaFailure": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "OrcaMail": {
+      "description": "ほかのエージェントや Orca から届いたメール。利用者の発言とは分けて出す。",
+      "properties": {
+        "from": {
+          "description": "送り主の表示名か番号。",
+          "type": "string"
+        },
+        "mail_type": {
+          "description": "`status`、`handoff`、`question` など。",
+          "type": "string"
+        },
+        "shortened": {
+          "type": "boolean"
+        },
+        "subject": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "mail_type",
+        "text",
+        "shortened"
+      ],
+      "type": "object"
+    },
+    "OrcaMessage": {
+      "properties": {
+        "role": {
+          "$ref": "#/$defs/OrcaRole"
+        },
+        "shortened": {
+          "description": "本文が省かれている（Orca か Deck が切り詰めた）。",
+          "type": "boolean"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "role",
+        "text",
+        "shortened"
+      ],
+      "type": "object"
+    },
+    "OrcaRole": {
+      "enum": [
+        "user",
+        "assistant",
+        "system",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "OrcaSessionId": {
+      "description": "Orca のセッション ID（UUID）。Claude Code のセッション ID（[`crate::SessionId`]）とは別の値。",
+      "type": "string"
+    },
+    "OrcaTool": {
+      "description": "ツールの呼び出し。入力と出力は持たない。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/OrcaToolState"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "type": "object"
+    },
+    "OrcaToolState": {
+      "enum": [
+        "running",
+        "completed",
+        "failed",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "OrcaWorkspace": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "description": "このサービスのホストでの場所。ホームフォルダの下は `~/…` の形にし、絶対パスは出さない\n（ホームの外はそのまま）。",
+          "type": "string"
+        },
+        "repo": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "path"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "agent": {
+      "$ref": "#/$defs/OrcaAgent"
+    },
+    "entries": {
+      "description": "古い順。",
+      "items": {
+        "$ref": "#/$defs/OrcaEntry"
+      },
+      "type": "array"
+    },
+    "fetched_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "limited": {
+      "description": "これより前の発言がある（Orca の CLI は最新の100件までしか返さない）。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "generated_at",
+    "fetched_at",
+    "agent",
+    "entries",
+    "limited"
+  ],
+  "title": "OrcaConversation",
+  "type": "object"
+}

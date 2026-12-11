@@ -1,0 +1,89 @@
+/* 判断待ち：左で選び、右で読む（deck-ui の attention）。幅は list と detail */
+.attention {
+  display: grid;
+  grid-template-columns: var(--width-list) minmax(0, var(--width-detail));
+  gap: var(--space-6);
+  align-items: start;
+}
+.attention-list .column-heading { gap: var(--space-6); }  /* deck-ui は2列の間隔を見出しにも使う */
+.attention-list, .attention-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.attention-items { display: flex; flex-direction: column; gap: var(--space-4); }
+.attention-items li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.attention-list .tabs { display: flex; gap: var(--space-4); }
+.attention-item {
+  --stroke: var(--mix-border-faint);
+  width: 100%;
+  min-height: 0;
+  align-items: stretch;
+  gap: var(--space-2);
+  text-align: left;
+  font-size: var(--text-md);
+  line-height: var(--leading-normal);
+  cursor: pointer;
+}
+.attention-item:hover:not(:disabled) { background: var(--tone-fill); border-color: var(--tone); }
+.attention-item.on { --stroke: 100%; border-width: var(--border-strong); }
+.answer { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.answer .check { margin-left: 0; }
+.attention-ask { font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; }
+/* Markdown の問い。長くても枠の中でスクロールし、下の選択肢と回答の欄を押せるままにする */
+.attention-ask-md { max-height: 40vh; overflow-y: auto; min-width: 0; }
+.attention-ask-md .markdown > :first-child { margin-top: 0; }
+.attention-ask-md .markdown > :last-child { margin-bottom: 0; }
+.attention-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  border: var(--border-plate) solid color-mix(in srgb, var(--warn) var(--mix-border), transparent);
+}
+.attention-kind { display: flex; align-items: center; gap: var(--space-4); min-height: var(--size-control); }
+.kind-name { font-size: var(--text-lg); color: var(--warn); }
+.option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  background: var(--surface-page);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-card);
+}
+.option.on { background: var(--ok-fill); border: var(--border-strong) solid var(--ok); }
+button.option { justify-content: flex-start; text-align: left; font-size: var(--text-md); }
+button.option.on:hover:not(:disabled) { background: var(--ok-fill); border-color: var(--ok); }
+button.tab.on, button.tab.on:hover:not(:disabled) { background: var(--accent); color: var(--on-accent); }
+.option-box {
+  flex: none;
+  width: var(--size-dot-lg);
+  height: var(--size-dot-lg);
+  border: var(--border-plate) solid var(--line-strong);
+  border-radius: var(--radius-round);
+}
+.option-box.multi { border-radius: var(--radius-chip); }
+.option.on .option-box { border-color: var(--ink); background: var(--ink); box-shadow: inset 0 0 0 var(--border-strong) var(--ok-fill); }
+
+/* 判断待ちを読む手がかり（会話・作業への行き先と、関係するスレッドの画像） */
+.attention-context { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.attention-links { display: flex; flex-wrap: wrap; gap: var(--space-4); }
+.attention-media { display: flex; flex-direction: column; gap: var(--space-4); }
+.attention-figure { display: flex; flex-direction: column; gap: var(--space-2); margin: 0; }
+/* 通知から開いた1件（#/attention/<id>）：狭い画面では一覧より先に中身を出す */
+@media (max-width: 759px) {
+  .attention { grid-template-columns: minmax(0, 1fr); }
+  .attention.focused .attention-detail { order: -1; }
+}
+
+/* Deck の一番上の判断待ち：開いてすぐ答えられるよう、本文は数行で切り、回答の欄を見せる */
+.decision-band { display: flex; flex-direction: column; gap: var(--space-4); margin-bottom: var(--space-5); }
+.decision-head { display: flex; align-items: center; gap: var(--space-4); margin: 0; font-size: var(--text-lg); }
+.decision-title { color: var(--warn); }
+.decision-items { display: flex; flex-direction: column; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.decision-card { gap: var(--space-3); }
+.decision-ask {
+  margin: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+}
+.decision-ask.attention-ask-md { display: block; max-height: 12lh; overflow-y: auto; }
+.decision-more { align-self: flex-start; font-size: var(--text-sm); color: var(--link); }

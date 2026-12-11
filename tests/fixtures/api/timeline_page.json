@@ -1,0 +1,20 @@
+{
+  "entries": [
+    {
+      "at": "2026-12-01T09:20:00Z",
+      "kind": "pr_opened",
+      "rev": 1203,
+      "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+      "summary": "#44 の Draft PR を開いた",
+      "work": {
+        "issue": 44,
+        "project": "project-deck",
+        "repo": {
+          "name": "project-deck",
+          "owner": "example"
+        }
+      }
+    }
+  ],
+  "has_more": true
+}

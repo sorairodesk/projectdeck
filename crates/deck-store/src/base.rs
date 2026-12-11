@@ -1,0 +1,440 @@
+//! deck-store の trait と値の型。
+
+use std::fmt;
+use std::path::PathBuf;
+
+use deck_api::{
+    AgentSession, AgentSettings, AttentionId, AttentionItem, Column, CoordinatorId, DeckEvent,
+    DotApproval, EventEnvelope, GitHubItem, HandoffReason, IdeaIssueSetting, IdempotencyKey,
+    MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
+    ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SessionId, SessionObservation,
+    ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, TimelinePage, TimelineQuery,
+    Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding, WorkSummary,
+};
+
+/// 流れ（timeline）を企画で絞るときの範囲。
+///
+/// 出来事の作業が `project` のものか、出来事のセッションが `sessions` のどれかなら、範囲に入る。
+/// どのセッションが企画に紐づくかはサービスが決めて渡す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineScope {
+    pub project: ProjectId,
+    pub sessions: Vec<SessionId>,
+}
+
+/// 保存の形式の版。移行のたびに1つ上げる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SchemaVersion(pub u32);
+
+/// 保存先。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreLocation {
+    /// SQLite のファイル。
+    pub database: PathBuf,
+    /// バックアップの置き場所。
+    pub backup_dir: PathBuf,
+}
+
+/// 保存している今の状態。スナップショットの元になる。`sessions` の `freshness` は保存したときの値で、
+/// deck-service が応答を作るときに判定し直す。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoredState {
+    pub rev: Rev,
+    pub projects: Vec<ProjectSummary>,
+    pub works: Vec<WorkSummary>,
+    pub sessions: Vec<AgentSession>,
+    pub bindings: Vec<WorkBinding>,
+    /// 開いている判断待ち。
+    pub open_attention: Vec<AttentionItem>,
+    /// 企画とセッションに保存した、モデルと推論の強さの設定。消した先は入らない。
+    pub agent_settings: Vec<AgentSettings>,
+    /// dot の書き込みを「手動」にした企画の設定。すべて「自動」の企画は入らない。
+    pub dot_approvals: Vec<DotApproval>,
+    /// Idea を Issue にするときの設定が「自動」の企画。
+    pub idea_issue_settings: Vec<IdeaIssueSetting>,
+    /// 節目の報告（投稿した順）。ファイルの本体は deck-service がデータのフォルダに持つ。
+    pub reports: Vec<ProgressReport>,
+    /// 報告のスレッド（最終投稿の新しい順）。ファイルの本体は deck-service が持つ。
+    pub threads: Vec<ThreadListItem>,
+    /// しまっていない Track（最初に作った順）。カードの計算した欄は保存せず、deck-service が
+    /// 応答を作るときに計算する。
+    pub tracks: Vec<Track>,
+    /// マージキューのすべての件（最初に入れた順）。終わった件も残る。どれを画面に出すかは
+    /// deck-service が決める。
+    pub merge_queue: Vec<MergeQueueEntry>,
+    /// マージキューの前のレビューのすべての件（最初に始めた順）。どれを画面に出すかは deck-service が
+    /// 決める。
+    pub pr_reviews: Vec<PrReview>,
+}
+
+/// `since` より後の出来事。
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventsSince {
+    /// `rev` の昇順。最大 `limit` 件。
+    Events(Vec<EventEnvelope>),
+    /// `since` の続きを送れない。`since + 1` より新しい出来事しか残っていないか、`since` が今の
+    /// `rev` より大きい（保存を作り直したあとなど）。サービスは `DeckEvent::Gap` を送る。
+    Gap { oldest_kept: Rev },
+}
+
+/// 保存の失敗。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    /// ファイルの形式の版が、このプログラムより新しい。古いプログラムで開いて壊さないように止める。
+    NewerSchema {
+        found: SchemaVersion,
+        supported: SchemaVersion,
+    },
+    /// 探した行がない。
+    NotFound,
+    /// 今の状態と食い違う（閉じた判断待ちを開き直すなど）。
+    Conflict(String),
+    /// 保存しない出来事を渡した（`MessageDelta`、`Gap`）。
+    NotPersisted,
+    /// SQLite やファイルの失敗。
+    Io(String),
+}
+
+impl StoreError {
+    /// 再送の鍵がもう記録されているときの Conflict。
+    pub(crate) fn idempotency_known(key: &IdempotencyKey) -> Self {
+        StoreError::Conflict(format!("再送の鍵 {key} はもう記録した"))
+    }
+
+    /// `TrackUpdated` で、Issue・PR が `holder` の Track にもう入っているときの Conflict。
+    /// SQLite と MemoryStore で同じ文にする。
+    pub(crate) fn track_item_taken(item: &GitHubItem, holder: &str, track: &TrackId) -> Self {
+        StoreError::Conflict(if holder == track.0 {
+            format!("{item} を {holder} に2回つないだ")
+        } else {
+            format!("{item} はもう {holder} に入っている")
+        })
+    }
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::NewerSchema { found, supported } => write!(
+                f,
+                "保存の形式の版 {} はこのプログラム（{} まで）より新しい",
+                found.0, supported.0
+            ),
+            StoreError::NotFound => f.write_str("見つからない"),
+            StoreError::Conflict(message) => write!(f, "食い違い: {message}"),
+            StoreError::NotPersisted => f.write_str("保存しない出来事を渡した"),
+            StoreError::Io(message) => write!(f, "保存の失敗: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<StoreError> for deck_api::ApiError {
+    fn from(error: StoreError) -> Self {
+        let kind = match error {
+            StoreError::NotFound => deck_api::ApiErrorKind::NotFound,
+            StoreError::Conflict(_) => deck_api::ApiErrorKind::Conflict,
+            StoreError::NewerSchema { .. } | StoreError::NotPersisted | StoreError::Io(_) => {
+                deck_api::ApiErrorKind::Internal
+            }
+        };
+        deck_api::ApiError {
+            kind,
+            message: error.to_string(),
+        }
+    }
+}
+
+/// 統括 dot 1つの索引。記憶と引き継ぎの本文は Markdown のファイルで、ここには持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorRecord {
+    pub id: CoordinatorId,
+    /// 企画の dot ならその企画。全体の dot は `None`。
+    pub project: Option<ProjectId>,
+    pub created_at: Timestamp,
+    /// 引き継いだ回数。
+    pub generation: u32,
+    pub session: Option<SessionId>,
+    pub generation_started_at: Option<Timestamp>,
+    /// 今の世代で利用者の発言があった。
+    pub used: bool,
+    pub context_tokens: Option<u32>,
+    pub last_handoff_at: Option<Timestamp>,
+    pub last_handoff_file: Option<String>,
+    pub last_error: Option<String>,
+}
+
+/// dot の1世代のセッションの記録。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoordinatorSessionRecord {
+    pub coordinator: CoordinatorId,
+    pub session: SessionId,
+    pub generation: u32,
+    pub started_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
+    pub reason: Option<HandoffReason>,
+    pub handoff_file: Option<String>,
+}
+
+/// 統括 dot の保存。画面に出る一覧（`StateSnapshot`）には入らないので、`rev` は進めない。
+pub trait CoordinatorStore {
+    /// 作った順。
+    fn coordinators(&self) -> Result<Vec<CoordinatorRecord>, StoreError>;
+    /// 足すか、同じ ID の行を書き換える（`project` と `created_at` は最初の値のまま）。
+    fn put_coordinator(&mut self, record: &CoordinatorRecord) -> Result<(), StoreError>;
+    /// 新しい順に最大 `limit` 件。
+    fn coordinator_sessions(
+        &self,
+        id: &CoordinatorId,
+        limit: u32,
+    ) -> Result<Vec<CoordinatorSessionRecord>, StoreError>;
+    /// 足すか、同じ dot の同じセッションの終わり（`ended_at`、`reason`、`handoff_file`）を書き換える。
+    fn put_coordinator_session(
+        &mut self,
+        record: &CoordinatorSessionRecord,
+    ) -> Result<(), StoreError>;
+}
+
+/// GitHub Projects の Project 1つ（企画の設定の `board`）。owner は GitHub が大文字・小文字を
+/// 区別しないので、[`BoardRef::new`] で小文字にそろえる。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoardRef {
+    owner: String,
+    number: u32,
+}
+
+impl BoardRef {
+    pub fn new(owner: &str, number: u32) -> Self {
+        Self {
+            owner: owner.to_lowercase(),
+            number,
+        }
+    }
+
+    pub fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    pub fn number(&self) -> u32 {
+        self.number
+    }
+}
+
+/// GitHub Projects の項目1つの対応。GitHub から取ったときに書く。同じ Issue・PR が2つの Project に
+/// 入っていれば、Project ごとに1行ある。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardItem {
+    pub board: BoardRef,
+    pub item: GitHubItem,
+    /// Project の項目の ID（GraphQL の node ID）。
+    pub project_item_id: String,
+    /// GitHub 側の Status。Deck の列に当たらない値と空欄は `None`。
+    pub status: Option<Column>,
+    /// GitHub 側で項目を更新した時刻。GitHub の画面で Status を変えたときに、新しいほうを採るのに使う。
+    pub github_updated_at: Timestamp,
+}
+
+/// GitHub Projects へ書く列の変更1件。[`StoreWrite::moves`] で出来事と一緒に渡す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardMove {
+    pub board: BoardRef,
+    pub item: GitHubItem,
+    pub column: Column,
+}
+
+/// 列の変更を送るのに、この回数まで失敗したら諦める。諦めた待ちは `last_error` を持ったまま残り、
+/// 送り直さない。
+pub const OUTBOX_MAX_ATTEMPTS: u32 = 12;
+
+/// GitHub へ書く列の変更の待ち1件（`board_outbox` の行）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxEntry {
+    /// 積んだ順の番号。同じ項目を積み直すと新しい番号になり、使い回さない。
+    pub seq: i64,
+    pub board: BoardRef,
+    pub item: GitHubItem,
+    pub column: Column,
+    /// 送るのに失敗した回数。
+    pub attempts: u32,
+    /// この時刻より後に送る。
+    pub next_at: Timestamp,
+    pub last_error: Option<String>,
+    pub enqueued_at: Timestamp,
+}
+
+/// GitHub Projects への反映の保存。Track と列の元のデータは deck-store にあり、GitHub はその写しにする。
+///
+/// 列の変更は [`DeckStore::write`] の `moves` で、出来事と同じトランザクションで outbox に積む
+/// （transactional outbox）。送る処理は [`BoardSyncStore::outbox`] で待ちを読み、結果を
+/// [`BoardSyncStore::finish_outbox`] か [`BoardSyncStore::retry_outbox`] で書く。
+pub trait BoardSyncStore {
+    fn board_items(&self) -> Result<Vec<BoardItem>, StoreError>;
+    /// 足すか、同じ（Project、リポジトリ、番号）の行を書き換える。`rev` は進めない。
+    fn put_board_item(&mut self, item: &BoardItem) -> Result<(), StoreError>;
+    /// 待ちのすべて（`next_at`、`seq` の昇順）。期限が来たかは呼ぶ側が `next_at` で見る。
+    fn outbox(&self) -> Result<Vec<OutboxEntry>, StoreError>;
+    /// 送り終えた待ちを消す。送っている間に同じ項目を積み直していたら（`seq` が違えば）消さず、
+    /// `false` を返す。
+    fn finish_outbox(&mut self, entry: &OutboxEntry) -> Result<bool, StoreError>;
+    /// 送るのに失敗した待ちを、`next_at` まで待たせる。失敗の回数を1つ増やし、`error` を残す。
+    /// 積み直していれば（`seq` が違えば）何もせず `false` を返す。
+    fn retry_outbox(
+        &mut self,
+        entry: &OutboxEntry,
+        next_at: Timestamp,
+        error: &str,
+    ) -> Result<bool, StoreError>;
+}
+
+/// 再送の鍵と、その要求に返した応答（JSON）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotentResponse {
+    pub key: IdempotencyKey,
+    pub response: String,
+}
+
+/// 企画ごとの mod の設定と、UI pick の指示メモ。画像の本体は [`crate::PickImageStore`] が持つ。
+/// どの書き込みも出来事を記録せず、`rev` を進めない。
+pub trait UiPickStore {
+    /// 保存したすべての mod の設定。企画の ID の順。
+    fn project_mods(&self) -> Result<Vec<ProjectMod>, StoreError>;
+    /// 足すか、同じ（企画、種類）の設定を置き換える。
+    fn put_project_mod(&mut self, record: &ProjectMod) -> Result<(), StoreError>;
+    fn ui_note(&self, id: &UiNoteId) -> Result<Option<UiNote>, StoreError>;
+    /// 企画の指示メモ。新しい順。
+    fn ui_notes(&self, project: &ProjectId) -> Result<Vec<UiNote>, StoreError>;
+    /// 足すか、同じ ID の指示メモを置き換える。
+    fn put_ui_note(&mut self, note: &UiNote) -> Result<(), StoreError>;
+}
+
+/// 順番待ちの発言の送り先。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum QueueTarget {
+    Session(SessionId),
+    /// 統括 dot。引き継ぎでセッションが替わっても、同じ順番待ちを使う。
+    Coordinator(CoordinatorId),
+}
+
+/// 順番待ちの発言1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedRecord {
+    pub id: QueuedMessageId,
+    pub target: QueueTarget,
+    pub text: String,
+    pub queued_at: Timestamp,
+}
+
+/// 送る欄の順番待ち（すぐには渡せなかった発言）。渡したら消す。どの書き込みも出来事を記録せず、
+/// `rev` を進めない。
+pub trait SendQueueStore {
+    /// 送り先の発言。足した順（渡す順）。
+    fn queued_messages(&self, target: &QueueTarget) -> Result<Vec<QueuedRecord>, StoreError>;
+    /// 発言が残っている送り先。いちばん古い発言を足した順。
+    fn queue_targets(&self) -> Result<Vec<QueueTarget>, StoreError>;
+    fn queued_message(&self, id: &QueuedMessageId) -> Result<Option<QueuedRecord>, StoreError>;
+    /// 足すか、同じ ID の発言の本文を置き換える。置き換えても並びは変えない。
+    fn put_queued_message(&mut self, record: &QueuedRecord) -> Result<(), StoreError>;
+    /// 消す。なければ `false`。
+    fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError>;
+}
+
+/// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StoreWrite {
+    pub events: Vec<DeckEvent>,
+    /// GitHub Projects へ書く列の変更。同じ（Project、項目）の待ちがあれば、新しい列で置き換え、
+    /// `seq` を新しくする。失敗の回数・次に送る時刻・失敗の理由は引き継ぎ、列を動かすたびに再試行の
+    /// 間隔がなくならないようにする。諦めた待ち（[`OUTBOX_MAX_ATTEMPTS`]）は、はじめから数え直す。
+    pub moves: Vec<BoardMove>,
+    /// 再送の鍵を持つ要求なら、鍵と応答。
+    pub response: Option<IdempotentResponse>,
+}
+
+/// deck-service が使う保存の窓口。本物は SQLite で、deck-service のテストは
+/// [`crate::fake::MemoryStore`] に差し替える。
+///
+/// 書き込みは [`DeckStore::write`]（と、その短縮の [`DeckStore::commit`]・
+/// [`DeckStore::commit_with_response`]）と [`DeckStore::observe`]、GitHub への反映の [`BoardSyncStore`]
+/// だけにする。`write` は出来事（[`DeckEvent`]）を状態に当てはめて記録する。出来事ごとに `rev` を
+/// 1つ進めるので、`rev` と出来事の記録と状態がずれない。
+///
+/// 出来事、列の変更の outbox、再送の鍵と応答は、[`DeckStore::write`] で1つのトランザクションに書く。
+/// 別々に書くと、その間でサービスが落ちたときに、鍵だけ残って列の変更が GitHub に届かなかったり、
+/// 同じ鍵の再送をもう一度処理したりする。
+pub trait DeckStore:
+    CoordinatorStore + BoardSyncStore + UiPickStore + SendQueueStore + Send
+{
+    /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
+    /// 応答を記録する。最後の `rev` を返す。途中で失敗したら何も記録しない。
+    ///
+    /// - `TimelineAppended` の `rev` と `at` は、呼ぶ側の値を使わず、この出来事に割り当てた `rev` と
+    ///   引数の `at` で上書きする（呼ぶ側は `Rev(0)` を入れておけばよい）。
+    /// - 同じセッションの同じ `seq` の `MessageAppended` は [`StoreError::Conflict`]（取り込みの重複を断る）。
+    /// - `TrackUpdated` で、ほかの Track に入っている Issue・PR をつなぐと [`StoreError::Conflict`]。
+    ///   Issue・PR を別の Track へ移すときは、元の Track から外す出来事を先に並べる。
+    /// - `MessageDelta` と `Gap` は保存しないので、渡すと [`StoreError::NotPersisted`]。
+    /// - 再送の鍵がもう記録されていれば [`StoreError::Conflict`] で、何も記録しない。
+    /// - 出来事のない書き込みは、空の `events` で呼ぶ（`rev` は進まない）。
+    fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError>;
+    /// 出来事だけを書く [`DeckStore::write`]。
+    fn commit(&mut self, at: Timestamp, events: Vec<DeckEvent>) -> Result<Rev, StoreError> {
+        self.write(
+            at,
+            StoreWrite {
+                events,
+                ..StoreWrite::default()
+            },
+        )
+    }
+    /// セッションの観測の時刻だけを更新する。`rev` は進めず、出来事も記録しない。`state()` の
+    /// `sessions` の `observed` に入る。知らないセッションなら [`StoreError::NotFound`]。
+    fn observe(
+        &mut self,
+        session: &SessionId,
+        observation: SessionObservation,
+    ) -> Result<(), StoreError>;
+    fn state(&self) -> Result<StoredState, StoreError>;
+    fn events_since(&self, since: Rev, limit: u32) -> Result<EventsSince, StoreError>;
+    fn messages(
+        &self,
+        session: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<MessagePage, StoreError>;
+    fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
+    /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
+    fn project_timeline(
+        &self,
+        scope: &TimelineScope,
+        query: &TimelineQuery,
+    ) -> Result<TimelinePage, StoreError>;
+    /// 閉じたものも含めて1件。
+    fn attention(&self, id: &AttentionId) -> Result<AttentionItem, StoreError>;
+    /// 閉じた判断待ち（回答済みと取り下げ）を、閉じたのが新しいものから `limit` 件まで。
+    fn closed_attention(&self, limit: u32) -> Result<Vec<AttentionItem>, StoreError>;
+    /// 節目の報告1件。ない ID は [`StoreError::NotFound`]。メディアの取得のたびに全状態を読まないために使う。
+    fn report(&self, id: &ReportId) -> Result<ProgressReport, StoreError>;
+    /// スレッドと全投稿。ない ID は [`StoreError::NotFound`]。
+    fn thread(&self, id: &ThreadId) -> Result<ThreadPage, StoreError>;
+    /// スレッドの投稿1件。ない ID は [`StoreError::NotFound`]。
+    fn thread_post(&self, id: &ThreadPostId) -> Result<ThreadPost, StoreError>;
+    /// 出来事と再送の鍵・応答（JSON）を書く [`DeckStore::write`]。
+    fn commit_with_response(
+        &mut self,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        key: IdempotencyKey,
+        response: String,
+    ) -> Result<Rev, StoreError> {
+        self.write(
+            at,
+            StoreWrite {
+                events,
+                moves: Vec::new(),
+                response: Some(IdempotentResponse { key, response }),
+            },
+        )
+    }
+    /// 受け付け済みの書き込みの応答（JSON）。再送のときに同じ応答を返すために使う。
+    fn idempotent_response(&self, key: &IdempotencyKey) -> Result<Option<String>, StoreError>;
+}

@@ -1,0 +1,1490 @@
+//! スナップショットから、画面に出す値（企画のプレート、看板のカード、判断待ちの行など）を作る。
+//!
+//! 値だけで、Leptos にもブラウザにも依存しない。値が同じなら画面は作り直さない
+//! （`view` が、値全体をキーにして変わったものだけを描き直す）。
+//! 並べ方と文言は egui の deck-ui（`crates/deck-ui/src/ui/`）の `/` の画面に合わせる。
+
+use deck_api::{
+    AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
+    MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId, PrReviewState,
+    PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, SessionId, SessionRole,
+    SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
+    percent_encode,
+};
+
+use crate::kind::{KindMark, kind_marks, tone_style};
+use crate::route;
+
+/// 企画1つ分のプレート（Deck の上の層）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProjectCard {
+    pub id: String,
+    pub name: String,
+    /// 押したときに開く、作業の看板への `href`。
+    pub href: String,
+    /// アイコンの画像の URL（版つき。アイコンがなければ `None`）。
+    pub icon_url: Option<String>,
+    pub priority: Option<Priority>,
+    /// 種類のタグの名前と色。定義の順に並べる。
+    pub kinds: Vec<KindMark>,
+    /// 枠と下地の色を決める CSS の変数。種類のタグがなければ `None`（中立の色で描く）。
+    pub tone_style: Option<String>,
+    /// Active かどうか。色ではなく、枠と文字で表す。
+    pub active: bool,
+    /// 作業（要件）の数。
+    pub works: u32,
+    /// PR が付いた作業の数。
+    pub prs: u32,
+    /// 開いている判断待ちの数。
+    pub attention: u32,
+    /// 列ごとの Track の数。
+    pub columns: ColumnCounts,
+}
+
+/// 企画の列ごとの Track の数（案C の企画のカードと左の欄の進みの横棒）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ColumnCounts {
+    pub idea: u32,
+    pub todo: u32,
+    pub wip: u32,
+    pub review: u32,
+    pub done: u32,
+}
+
+impl ColumnCounts {
+    /// 全部の Track の数。
+    pub fn total(self) -> u32 {
+        self.idea + self.todo + self.wip + self.review + self.done
+    }
+
+    /// Done になっていない Track の数（看板の見出しの「Track N」）。
+    pub fn open(self) -> u32 {
+        self.total() - self.done
+    }
+
+    /// 進みの横棒の長さ（0〜100）。Done の数を全体で割る。Track がなければ 0。
+    pub fn progress(self) -> u32 {
+        match self.total() {
+            0 => 0,
+            total => self.done * 100 / total,
+        }
+    }
+}
+
+/// 企画の列ごとの Track の数。
+pub fn column_counts(snapshot: &StateSnapshot, project: &ProjectId) -> ColumnCounts {
+    let mut counts = ColumnCounts::default();
+    for card in snapshot
+        .tracks
+        .iter()
+        .filter(|c| c.track.project == *project)
+    {
+        let slot = match card.track.column {
+            Column::Idea => &mut counts.idea,
+            Column::Todo => &mut counts.todo,
+            Column::InProgress => &mut counts.wip,
+            Column::Preview => &mut counts.review,
+            Column::Done => &mut counts.done,
+        };
+        *slot += 1;
+    }
+    counts
+}
+
+/// 企画の一覧。Active と非アクティブに分け、それぞれスナップショットの順に並べる（deck-ui と同じ）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Board {
+    pub active: Vec<ProjectCard>,
+    pub inactive: Vec<ProjectCard>,
+}
+
+/// 看板のカード1枚（Deck の下の層）。1枚が1つの Track を表す。
+///
+/// 状態、新しさ、判断待ち、PR、並びは [`TrackCard`] の計算した欄をそのまま使い、ここでは決め直さない。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BoardCard {
+    /// Track の ID。
+    pub id: String,
+    pub title: String,
+    pub column: Column,
+    pub priority: Option<Priority>,
+    /// 出すタグ（3つまで）。
+    pub tags: Vec<String>,
+    /// つないだ最初の Issue。Issue のない Track は `None`。
+    pub issue: Option<IssueEntry>,
+    /// つないだ PR。なければ `None`。
+    pub pr: Option<PrEntry>,
+    /// エージェントの状態のバッジの文言。
+    pub agent: String,
+    /// バッジとカードの色を選ぶクラス（`ses-*`）。判断待ちのカードは黄色（`ses-waiting`）。
+    pub tone: &'static str,
+    /// エージェントの状態の元にした観測の時刻。セッションか観測がなければ `None`。
+    pub observed_at: Option<Timestamp>,
+    /// Track に開いている判断待ちがあるか。
+    pub waiting: bool,
+    /// 紐づいたセッション。
+    pub sessions: CardSessions,
+    /// マージキューでの状態のバッジの文言。キューで処理中でなければ `None`。
+    pub queue: Option<String>,
+    /// マージキューに入れられる PR。
+    pub enqueue: Option<GitHubItem>,
+    /// 前後の Track とのつながり（サービスの [`deck_api::CardOrder`]）。なければ `None`。
+    pub order: Option<OrderEntry>,
+    /// 前の Track の設定の今の値。設定の欄の初めの値にする。
+    pub order_setting: OrderSetting,
+}
+
+/// カードに出す、前後の Track とのつながり。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrderEntry {
+    /// 待っているか、自動で始めたかの文言と色のクラス。
+    pub badge: Option<(String, &'static str)>,
+    /// 前の Track。
+    pub after: Vec<OrderLine>,
+    /// 後の Track。
+    pub next: Vec<OrderLine>,
+}
+
+/// 前後につながった Track 1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrderLine {
+    pub title: String,
+    /// 終わったか（PR が merge された、PR がなく Done にある）。
+    pub done: bool,
+}
+
+/// 前の Track の設定（`POST /v2/tracks/{track}/after` に送る値）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct OrderSetting {
+    /// 前の Track の ID。
+    pub after: Vec<String>,
+    pub auto_start: bool,
+    /// 自動で始めるセッションへの指示。空ならサービスの既定の文。
+    pub prompt: String,
+}
+
+/// 前の Track に選べる Track 1つ（設定の欄の選択肢）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OrderChoice {
+    pub id: String,
+    /// 列と題名（`WIP・題名`）。
+    pub label: String,
+}
+
+/// カードから Issue を開く先。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IssueEntry {
+    pub number: u32,
+    pub href: String,
+    /// GitHub のページを開くか。取得した作業にない Issue は、画面の中では読めない。
+    pub external: bool,
+}
+
+/// カードから PR を開く先（GitHub のページ）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PrEntry {
+    /// PR の状態と番号（`Draft #12` など）。
+    pub label: String,
+    pub url: String,
+    /// CI の結果の文言と色のクラス。
+    pub ci: Option<(String, &'static str)>,
+}
+
+/// カードの入口から開く会話への `href`。入口の種類ごとに、最後の観測がいちばん新しいものを選ぶ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct CardSessions {
+    /// 実装する作業用のセッション。役割が分からない（取り込んだ）セッションも含める。
+    pub work: Option<String>,
+    /// 相談・壁打ち用の会話のセッション。
+    pub chat: Option<String>,
+}
+
+/// 列の表示名。In progress は「WIP」、Preview は「Review」と出す（API の値は変えない）。
+pub fn column_label(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "Idea",
+        Column::Todo => "Todo",
+        Column::InProgress => "WIP",
+        Column::Preview => "Review",
+        Column::Done => "Done",
+    }
+}
+
+/// 画面の印（`data-ui-key`）に入れる列の名前。API の値と同じにする。
+pub fn column_key(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "idea",
+        Column::Todo => "todo",
+        Column::InProgress => "in_progress",
+        Column::Preview => "preview",
+        Column::Done => "done",
+    }
+}
+
+/// 列の色を選ぶ CSS のクラスの名前。色は deck-ui の列の色（`Tone::column`）と同じにする。
+pub fn column_class(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "col-idea",
+        Column::Todo => "col-todo",
+        Column::InProgress => "col-wip",
+        Column::Preview => "col-preview",
+        Column::Done => "col-done",
+    }
+}
+
+/// タグの色を選ぶ CSS のクラスの名前。API はラベルの色を持たないので、deck-ui と同じく名前から選ぶ
+/// （`needs:` は黄、`priority:` は赤、ほかは文字のバイトの和で4色から）。
+pub fn tag_class(name: &str) -> &'static str {
+    if name.starts_with("needs:") {
+        return "tag tag-needs";
+    }
+    if name.starts_with("priority:") {
+        return "tag tag-priority";
+    }
+    let sum: usize = name.bytes().map(usize::from).sum();
+    ["tag tag-0", "tag tag-1", "tag tag-2", "tag tag-3"][sum % 4]
+}
+
+pub fn priority_label(priority: Priority) -> &'static str {
+    match priority {
+        Priority::P1 => "P1",
+        Priority::P2 => "P2",
+        Priority::P3 => "P3",
+    }
+}
+
+/// 企画のアイコンの画像の URL（版つき）。アイコンがなければ `None`。
+pub fn icon_url(project: &ProjectSummary) -> Option<String> {
+    let version = project.icon_version.as_ref()?;
+    let path = ProjectRoute::GetProjectIcon
+        .path()
+        .replace("{project}", &percent_encode(&project.id.0));
+    Some(format!("{path}?v={}", percent_encode(version)))
+}
+
+fn open_attention<'a>(
+    snapshot: &'a StateSnapshot,
+    matches: impl Fn(&WorkRef) -> bool + 'a,
+) -> impl Iterator<Item = &'a AttentionItem> {
+    snapshot
+        .attention
+        .iter()
+        .filter(move |a| a.work.as_ref().is_some_and(&matches))
+}
+
+fn card(snapshot: &StateSnapshot, project: &ProjectSummary) -> ProjectCard {
+    let (works, prs) = snapshot
+        .works
+        .iter()
+        .filter(|w| w.work.project == project.id)
+        .fold((0, 0), |(count, prs), w| {
+            (count + 1, prs + u32::from(w.pr.is_some()))
+        });
+    let attention = open_attention(snapshot, |w| w.project == project.id).count();
+    ProjectCard {
+        id: project.id.0.clone(),
+        name: project.name.clone(),
+        href: route::works_href(&project.id),
+        icon_url: icon_url(project),
+        priority: project.priority,
+        kinds: kind_marks(project),
+        tone_style: project.tone.as_ref().map(tone_style),
+        active: project.active,
+        works,
+        prs,
+        attention: u32::try_from(attention).unwrap_or(u32::MAX),
+        columns: column_counts(snapshot, &project.id),
+    }
+}
+
+/// 企画1つのプレートの値。看板の見出しと左の欄に使う。企画がなければ `None`。
+pub fn project_card(snapshot: &StateSnapshot, project: &ProjectId) -> Option<ProjectCard> {
+    snapshot
+        .projects
+        .iter()
+        .find(|p| p.id == *project)
+        .map(|p| card(snapshot, p))
+}
+
+/// スナップショットから企画の一覧を作る。並びはスナップショットのまま変えない。
+pub fn board(snapshot: &StateSnapshot) -> Board {
+    let mut board = Board::default();
+    for project in &snapshot.projects {
+        let card = card(snapshot, project);
+        if project.active {
+            board.active.push(card);
+        } else {
+            board.inactive.push(card);
+        }
+    }
+    board
+}
+
+/// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
+pub fn project_attention(
+    snapshot: &StateSnapshot,
+    project: &ProjectId,
+    limit: usize,
+) -> Vec<String> {
+    let mut items: Vec<&AttentionItem> =
+        open_attention(snapshot, |w| &w.project == project).collect();
+    items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    items
+        .into_iter()
+        .take(limit)
+        .map(|a| a.ask.clone())
+        .collect()
+}
+
+/// 企画を受け持つ dot の名前。企画を名指しで受け持つ dot を、全体の dot（`scope` が空）より先に選ぶ。
+pub fn project_dot<'a>(
+    coordinators: &'a [Coordinator],
+    project: &ProjectId,
+) -> Option<&'a Coordinator> {
+    coordinators
+        .iter()
+        .find(|c| c.scope.contains(project))
+        .or_else(|| coordinators.iter().find(|c| c.scope.is_empty()))
+}
+
+/// Track に直接、またはつないだ Issue の作業に紐づくセッション（サービスがカードの状態を選ぶ範囲と同じ）。
+fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard) -> CardSessions {
+    let on_issue = |work: &WorkRef| {
+        let item = GitHubItem::new(work.repo.clone(), work.issue);
+        card.track
+            .links
+            .iter()
+            .any(|link| matches!(&link.item, TrackItem::Issue(issue) if *issue == item))
+    };
+    let mut work = None;
+    let mut chat = None;
+    for binding in &snapshot.bindings {
+        let bound = match &binding.target {
+            BindingTarget::Track(id) => *id == card.track.id,
+            BindingTarget::Work(work) => on_issue(work),
+            BindingTarget::Project(_) => false,
+        };
+        if !bound {
+            continue;
+        }
+        let Some(session) = snapshot
+            .sessions
+            .iter()
+            .find(|session| session.id == binding.session)
+        else {
+            continue;
+        };
+        let latest = match session.role {
+            Some(SessionRole::Chat) => &mut chat,
+            Some(SessionRole::Work) | None => &mut work,
+            Some(SessionRole::Coordinator) => continue,
+        };
+        let observed = session.observed.as_ref().map(|o| o.at);
+        if latest.is_none_or(|(at, _)| at < observed) {
+            *latest = Some((observed, &session.id));
+        }
+    }
+    let href = |found: Option<(_, &SessionId)>| found.map(|(_, id)| route::session_href(id));
+    CardSessions {
+        work: href(work),
+        chat: href(chat),
+    }
+}
+
+/// セッションの状態の色を選ぶクラス（deck-ui の `Tone::session`）。観測がない・古いときは未確認の色。
+pub fn session_class(state: Option<SessionState>) -> &'static str {
+    match state {
+        Some(SessionState::Working) => "ses-working",
+        Some(SessionState::WaitingPermission | SessionState::WaitingInput) => "ses-waiting",
+        Some(SessionState::Done) => "ses-done",
+        Some(SessionState::Failed) => "ses-failed",
+        Some(SessionState::Queued | SessionState::Idle | SessionState::Interrupted) => "ses-idle",
+        Some(SessionState::Unknown) | None => "ses-unknown",
+    }
+}
+
+pub fn pr_state_label(state: PrState) -> &'static str {
+    match state {
+        PrState::Draft => "Draft",
+        PrState::Open => "Open",
+        PrState::Merged => "Merged",
+        PrState::Closed => "Closed",
+    }
+}
+
+/// すべての列の並び。
+pub const ALL_COLUMNS: [Column; 5] = [
+    Column::Idea,
+    Column::Todo,
+    Column::InProgress,
+    Column::Preview,
+    Column::Done,
+];
+
+/// 下の層の列の並び。案C のとおり Todo・WIP・Review を出し、Idea と Done は `show_more` のときだけ足す。
+pub fn board_columns(show_more: bool) -> Vec<Column> {
+    if show_more {
+        ALL_COLUMNS.to_vec()
+    } else {
+        vec![Column::Todo, Column::InProgress, Column::Preview]
+    }
+}
+
+/// カードを移せる左右の列。端の列は片方がない。
+pub fn adjacent_columns(column: Column) -> (Option<Column>, Option<Column>) {
+    let all = ALL_COLUMNS;
+    let at = all.iter().position(|c| *c == column);
+    (
+        at.and_then(|i| i.checked_sub(1)).map(|i| all[i]),
+        at.and_then(|i| all.get(i + 1)).copied(),
+    )
+}
+
+/// バッジの色の種類に対応する CSS のクラス。
+fn card_tone_class(tone: CardTone) -> &'static str {
+    match tone {
+        CardTone::Working => "ses-working",
+        CardTone::Waiting => "ses-waiting",
+        CardTone::Done => "ses-done",
+        CardTone::Failed => "ses-failed",
+        CardTone::Idle => "ses-idle",
+        CardTone::Unknown => "ses-unknown",
+    }
+}
+
+/// サービスが計算した [`deck_api::CardDisplay`] を、画面の値にする。
+fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> BoardCard {
+    let agent = card.agent_badge(snapshot.generated_at, now);
+    BoardCard {
+        id: card.track.id.0.clone(),
+        title: card.track.title.clone(),
+        column: card.track.column,
+        priority: card.track.priority,
+        tags: card.display.tags.clone(),
+        issue: card.display.issue.as_ref().map(|issue| IssueEntry {
+            number: issue.number.0,
+            href: issue
+                .work
+                .as_ref()
+                .map_or_else(|| issue.url.clone(), route::work_href),
+            external: issue.work.is_none(),
+        }),
+        pr: card.display.pr.as_ref().map(|pr| PrEntry {
+            label: pr.label.clone(),
+            url: pr.url.clone(),
+            ci: pr
+                .ci
+                .as_ref()
+                .map(|ci| (ci.label.clone(), card_tone_class(ci.tone))),
+        }),
+        agent: agent.label.clone(),
+        tone: card_tone_class(agent.tone),
+        observed_at: card.activity.and(card.observed_at),
+        waiting: card.open_attention > 0,
+        sessions: card_sessions(snapshot, card),
+        queue: card.display.queue.as_ref().map(|q| q.label.clone()),
+        enqueue: card.display.enqueue.clone(),
+        order: card.display.order.as_ref().map(|order| {
+            let line = |t: &deck_api::CardOrderTrack| OrderLine {
+                title: t.title.clone(),
+                done: t.done,
+            };
+            OrderEntry {
+                badge: order
+                    .badge
+                    .as_ref()
+                    .map(|b| (b.label.clone(), card_tone_class(b.tone))),
+                after: order.after.iter().map(line).collect(),
+                next: order.next.iter().map(line).collect(),
+            }
+        }),
+        order_setting: OrderSetting {
+            after: card.track.after.iter().map(|id| id.0.clone()).collect(),
+            auto_start: card.track.auto_start.is_some(),
+            prompt: card
+                .track
+                .auto_start
+                .as_ref()
+                .and_then(|auto| auto.prompt.clone())
+                .unwrap_or_default(),
+        },
+    }
+}
+
+/// 前の Track に選べる、同じ企画のほかの Track。列の順、列の中は `sort_key` の順に並べる。
+pub fn order_choices(snapshot: &StateSnapshot, project: &str, track: &str) -> Vec<OrderChoice> {
+    let mut cards: Vec<&TrackCard> = snapshot
+        .tracks
+        .iter()
+        .filter(|c| c.track.project.0 == project && c.track.id.0 != track)
+        .collect();
+    let place = |column: Column| ALL_COLUMNS.iter().position(|c| *c == column);
+    cards.sort_by(|a, b| {
+        (place(a.track.column), &a.sort_key).cmp(&(place(b.track.column), &b.sort_key))
+    });
+    cards
+        .into_iter()
+        .map(|c| OrderChoice {
+            id: c.track.id.0.clone(),
+            label: format!("{}・{}", column_label(c.track.column), c.track.title),
+        })
+        .collect()
+}
+
+/// 企画の、ある列のカード。サービスが返す `sort_key` の昇順に並べる。
+pub fn board_cards(
+    snapshot: &StateSnapshot,
+    project: &str,
+    column: Column,
+    now: Timestamp,
+) -> Vec<BoardCard> {
+    let mut cards: Vec<&TrackCard> = snapshot
+        .tracks
+        .iter()
+        .filter(|c| c.track.project.0 == project && c.track.column == column)
+        .collect();
+    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards
+        .into_iter()
+        .map(|c| board_card(snapshot, c, now))
+        .collect()
+}
+
+/// レビュー（独立レビューと bot の判断）の一覧の1行。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReviewLine {
+    pub id: PrReviewId,
+    /// `#12 題`。
+    pub title: String,
+    pub url: String,
+    pub state: &'static str,
+    /// bot の判断の理由、独立レビューの要点、または状態の説明。
+    pub detail: Option<String>,
+    /// 終わった件か（キューに入れた・閉じた）。
+    pub finished: bool,
+}
+
+/// 企画のレビュー。進んでいる件と差し戻しを先に、終わった件を新しい順にあとへ並べる。
+pub fn review_lines(snapshot: &StateSnapshot, project: &str) -> Vec<ReviewLine> {
+    let mut reviews: Vec<&PrReview> = snapshot
+        .pr_reviews
+        .iter()
+        .filter(|r| r.project.0 == project)
+        .collect();
+    let finished =
+        |r: &PrReview| matches!(r.state, PrReviewState::Enqueued | PrReviewState::Closed);
+    reviews.sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
+    reviews
+        .into_iter()
+        .map(|r| ReviewLine {
+            id: r.id.clone(),
+            title: format!("#{} {}", r.pr.number().0, r.title),
+            url: r.url.clone(),
+            state: r.state_label(),
+            detail: r
+                .judgment
+                .clone()
+                .filter(|_| r.state == PrReviewState::Held)
+                .or_else(|| {
+                    r.review
+                        .clone()
+                        .filter(|_| r.state == PrReviewState::Declined)
+                })
+                .or_else(|| r.message.clone()),
+            finished: finished(r),
+        })
+        .collect()
+}
+
+/// マージキューの一覧の1行。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct QueueLine {
+    pub id: MergeQueueEntryId,
+    /// `#12 題`。
+    pub title: String,
+    pub url: String,
+    pub state: &'static str,
+    pub message: Option<String>,
+    /// 待っている件か（外す・並びを変えるが使える）。
+    pub waiting: bool,
+    /// 待っている件の中の何番目か（0 が先頭）。
+    pub index: u32,
+    /// 終わった件か。
+    pub finished: bool,
+}
+
+/// 終わった件を一覧に出す数。
+const QUEUE_FINISHED_LINES: usize = 5;
+
+/// 企画のマージキュー。待っている件を並びの順に、次に merge したあとの件、最後に終わった件を
+/// 新しい順に（いくつかだけ）並べる。
+pub fn queue_lines(snapshot: &StateSnapshot, project: &str) -> Vec<QueueLine> {
+    let entries: Vec<&MergeQueueEntry> = snapshot
+        .merge_queue
+        .iter()
+        .filter(|e| e.project.0 == project)
+        .collect();
+    let mut waiting: Vec<&MergeQueueEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| e.state == MergeQueueState::Waiting)
+        .collect();
+    waiting.sort_by_key(|e| (e.pr.repo().clone(), e.position));
+    let mut going: Vec<&MergeQueueEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| {
+            matches!(
+                e.state,
+                MergeQueueState::Merged | MergeQueueState::Deploying
+            )
+        })
+        .collect();
+    going.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    let mut finished: Vec<&MergeQueueEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| {
+            matches!(
+                e.state,
+                MergeQueueState::Deployed | MergeQueueState::Failed | MergeQueueState::Removed
+            )
+        })
+        .collect();
+    finished.sort_by_key(|e| std::cmp::Reverse(e.updated_at));
+    finished.truncate(QUEUE_FINISHED_LINES);
+    let line = |entry: &MergeQueueEntry, index: u32| QueueLine {
+        id: entry.id.clone(),
+        title: format!("#{} {}", entry.pr.number().0, entry.title),
+        url: entry.url.clone(),
+        state: entry.state_label(),
+        message: entry.message.clone(),
+        waiting: entry.state == MergeQueueState::Waiting,
+        index,
+        finished: !entry.state.is_active(),
+    };
+    let mut lines: Vec<QueueLine> = Vec::new();
+    let mut index = 0;
+    let mut repo = None;
+    for entry in waiting {
+        if repo != Some(entry.pr.repo()) {
+            repo = Some(entry.pr.repo());
+            index = 0;
+        }
+        lines.push(line(entry, index));
+        index += 1;
+    }
+    lines.extend(going.into_iter().map(|e| line(e, 0)));
+    lines.extend(finished.into_iter().map(|e| line(e, 0)));
+    lines
+}
+
+/// 読む作業を選ぶ一覧の1行。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReadingLine {
+    pub href: String,
+    pub issue: u32,
+    pub title: String,
+    pub column: Column,
+}
+
+/// 企画ごとの、読む作業の一覧。作業のない企画は出さない。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReadingGroup {
+    pub name: String,
+    pub lines: Vec<ReadingLine>,
+}
+
+pub fn reading_groups(snapshot: &StateSnapshot) -> Vec<ReadingGroup> {
+    snapshot
+        .projects
+        .iter()
+        .filter_map(|project| {
+            let lines: Vec<ReadingLine> = snapshot
+                .works
+                .iter()
+                .filter(|w| w.work.project == project.id)
+                .map(|w| ReadingLine {
+                    href: route::work_href(&w.work),
+                    issue: w.work.issue.0,
+                    title: w.title.clone(),
+                    column: w.column,
+                })
+                .collect();
+            (!lines.is_empty()).then(|| ReadingGroup {
+                name: project.name.clone(),
+                lines,
+            })
+        })
+        .collect()
+}
+
+/// どの作業の判断待ちか（`・企画名 #番号`）。作業がなければ空。
+pub fn attention_origin(snapshot: &StateSnapshot, item: &AttentionItem) -> String {
+    let Some(work) = &item.work else {
+        return String::new();
+    };
+    let project = snapshot
+        .projects
+        .iter()
+        .find(|project| project.id == work.project)
+        .map_or(work.project.0.as_str(), |project| &project.name);
+    format!("・{project} #{}", work.issue.0)
+}
+
+/// 取得元の失敗の知らせ（deck-ui の本文の上に出す赤い帯）。
+pub fn source_failures(snapshot: &StateSnapshot, now: Timestamp, offset: i64) -> Vec<String> {
+    snapshot
+        .sources
+        .iter()
+        .filter(|s| s.state == FetchState::Failed)
+        .map(|source| {
+            let name = match source.source {
+                SourceKind::GitHub => "GitHub の取得",
+                SourceKind::ClaudeCode => "Claude Code の取得",
+                SourceKind::GitHubProjects => "GitHub Projects との同期",
+            };
+            let last = source.last_success_at.map_or_else(
+                || "まだ取得できていません".to_owned(),
+                |at| format!("{} の内容を表示しています", clock(at, now, offset)),
+            );
+            format!(
+                "{name}に失敗しました。{last}。{}",
+                source.message.as_deref().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+/// GitHub Projects への書き込みを止めていることの知らせ。失敗の帯（赤）とは別に出す。
+pub fn held_writes(snapshot: &StateSnapshot) -> Option<String> {
+    let count = snapshot
+        .sources
+        .iter()
+        .find_map(|source| source.held_writes)?;
+    let unsent = match count {
+        0 => String::new(),
+        count => format!("送っていない変更が {count} 件あります。"),
+    };
+    Some(format!(
+        "GitHub Projects への書き込みは止めてあります。{unsent}"
+    ))
+}
+
+/// GitHub の最終取得の表示（上のバーの右）。
+pub fn github_fetched(snapshot: &StateSnapshot, now: Timestamp, offset: i64) -> String {
+    let github = snapshot
+        .sources
+        .iter()
+        .find(|source| source.source == SourceKind::GitHub);
+    match github.and_then(|s| s.last_success_at) {
+        Some(at) => format!("GitHub {} 取得", clock(at, now, offset)),
+        None => "GitHub 未取得".to_owned(),
+    }
+}
+
+/// 時刻を、今日なら `9:38`、昨日なら `昨日 23:00`、それより前なら `3日前 9:38` にする。
+/// `offset` は UTC からの差（秒）。
+pub fn clock(at: Timestamp, now: Timestamp, offset: i64) -> String {
+    let local = at.unix_secs() + offset;
+    let days = (now.unix_secs() + offset).div_euclid(86_400) - local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let time = format!("{}:{:02}", secs / 3600, secs % 3600 / 60);
+    match days {
+        0 => time,
+        1 => format!("昨日 {time}"),
+        _ => format!("{days}日前 {time}"),
+    }
+}
+
+pub fn ago(at: Timestamp, now: Timestamp) -> String {
+    match at.secs_until(now) {
+        s if s < 60 => "たった今".to_owned(),
+        s if s < 3600 => format!("{}分前", s / 60),
+        s if s < 86_400 => format!("{}時間前", s / 3600),
+        s => format!("{}日前", s / 86_400),
+    }
+}
+
+/// 差分の1行の色を選ぶクラス。
+pub fn diff_class(line: &str) -> &'static str {
+    if line.starts_with('+') {
+        "diff-add"
+    } else if line.starts_with('-') {
+        "diff-del"
+    } else if line.starts_with('@') {
+        "diff-hunk"
+    } else {
+        "diff-ctx"
+    }
+}
+
+/// 1ファイルの差分のうち、画面に出す行の上限（deck-ui と同じ）。
+pub const DIFF_LINE_LIMIT: usize = 1500;
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{
+        AgentSession, AttentionId, AttentionKind, AttentionStatus, AutoStart, CardBadge,
+        CardDisplay, CardIssue, CardOrder, CardOrderTrack, CardPr, Freshness, IssueNumber,
+        LinkOrigin, ObservationSource, PrRef, ProjectId, RepoRef, Rev, SessionId,
+        SessionObservation, SourceStatus, Tag, Track, TrackId, TrackLink, WorkBinding, WorkSummary,
+    };
+
+    use super::*;
+
+    fn at() -> Timestamp {
+        Timestamp::from_unix_secs(1_000).unwrap()
+    }
+
+    fn project(id: &str, name: &str, active: bool, priority: Option<Priority>) -> ProjectSummary {
+        ProjectSummary {
+            id: ProjectId(id.into()),
+            name: name.into(),
+            column: Column::InProgress,
+            active,
+            icon_version: None,
+            priority,
+            tags: vec![
+                Tag("research".into()),
+                Tag("kanban:wip".into()),
+                Tag("priority:1".into()),
+            ],
+            kinds: vec![],
+            tone: None,
+            repos: vec![],
+            updated_at: None,
+        }
+    }
+
+    fn work_ref(project: &str, issue: u32) -> WorkRef {
+        WorkRef {
+            project: ProjectId(project.into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(issue),
+        }
+    }
+
+    fn work(project: &str, issue: u32, title: &str, column: Column) -> WorkSummary {
+        WorkSummary {
+            work: work_ref(project, issue),
+            title: title.into(),
+            column,
+            priority: None,
+            tags: vec![],
+            pr: None,
+            updated_at: None,
+        }
+    }
+
+    fn attention(project: &str, id: &str) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId(id.into()),
+            kind: AttentionKind::Decision,
+            status: AttentionStatus::Open,
+            ask: "どちらにするか".into(),
+            options: vec![],
+            multi_select: false,
+            recommended: None,
+            work: Some(work_ref(project, 1)),
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: at(),
+            resolved_at: None,
+            display: None,
+        }
+    }
+
+    fn track(id: &str, project: &str, column: Column, links: Vec<TrackItem>) -> TrackCard {
+        TrackCard::unobserved(Track {
+            id: TrackId(id.into()),
+            project: ProjectId(project.into()),
+            title: format!("Track {id}"),
+            column,
+            priority: None,
+            tags: vec![],
+            links: links
+                .into_iter()
+                .map(|item| TrackLink {
+                    item,
+                    origin: LinkOrigin::Auto,
+                })
+                .collect(),
+            created_at: at(),
+            updated_at: at(),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+        })
+    }
+
+    fn item(number: u32) -> GitHubItem {
+        GitHubItem::new(work_ref("p", number).repo, IssueNumber(number))
+    }
+
+    fn snapshot(
+        projects: Vec<ProjectSummary>,
+        works: Vec<WorkSummary>,
+        attention: Vec<AttentionItem>,
+    ) -> StateSnapshot {
+        StateSnapshot {
+            rev: Rev(1),
+            generated_at: at(),
+            projects,
+            works,
+            sessions: vec![],
+            bindings: vec![],
+            attention,
+            sources: vec![],
+            agent_settings: vec![],
+            tracks: vec![],
+            dot_approvals: vec![],
+            idea_issue_settings: vec![],
+            merge_queue: vec![],
+            pr_reviews: vec![],
+        }
+    }
+
+    fn pr_review(n: u32, project: &str, state: PrReviewState, secs: i64) -> PrReview {
+        PrReview {
+            id: PrReviewId(format!("rv{n}")),
+            project: ProjectId(project.into()),
+            pr: item(n),
+            title: format!("題{n}"),
+            url: format!("https://github.com/o/r/pull/{n}"),
+            base: "develop".into(),
+            head_sha: "abc".into(),
+            state,
+            review: Some("要点".into()),
+            judgment: Some("CI 待ちの PR と同じファイルを触る".into()),
+            entry: None,
+            message: Some("説明".into()),
+            started_at: at(),
+            updated_at: Timestamp::from_unix_secs(secs).unwrap(),
+        }
+    }
+
+    #[test]
+    fn review_lines_put_the_open_ones_first_and_show_the_reason() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.pr_reviews = vec![
+            pr_review(1, "p", PrReviewState::Enqueued, 3_000),
+            pr_review(2, "p", PrReviewState::Held, 1_000),
+            pr_review(3, "p", PrReviewState::Declined, 2_000),
+            pr_review(4, "q", PrReviewState::Reviewing, 2_000),
+        ];
+        let lines = review_lines(&state, "p");
+        let titles: Vec<_> = lines.iter().map(|l| l.title.as_str()).collect();
+        assert_eq!(titles, ["#3 題3", "#2 題2", "#1 題1"]);
+        assert_eq!(lines[0].detail.as_deref(), Some("要点"));
+        assert_eq!(
+            lines[1].detail.as_deref(),
+            Some("CI 待ちの PR と同じファイルを触る")
+        );
+        assert_eq!(lines[2].detail.as_deref(), Some("説明"));
+        assert!(lines[2].finished && !lines[0].finished);
+    }
+
+    #[test]
+    fn keeps_snapshot_order_and_splits_inactive() {
+        let state = snapshot(
+            vec![
+                project("b", "ばら", true, None),
+                project("a", "あお", true, None),
+                project("c", "かぜ", true, Some(Priority::P2)),
+                project("d", "そら", false, Some(Priority::P1)),
+            ],
+            vec![],
+            vec![],
+        );
+        let board = board(&state);
+        let names: Vec<_> = board.active.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["ばら", "あお", "かぜ"]);
+        assert_eq!(board.inactive.len(), 1);
+        assert_eq!(board.inactive[0].name, "そら");
+        assert_eq!(board.active[0].href, "#/projects/b");
+        // 自由なタグは企画のプレートに出さない。種類のタグがなければ中立の色になる。
+        assert_eq!(board.active[0].kinds, []);
+        assert_eq!(board.active[0].tone_style, None);
+        assert!(board.active[0].active);
+        assert!(!board.inactive[0].active);
+    }
+
+    #[test]
+    fn counts_works_and_prs_per_project() {
+        let mut with_pr = work("p", 2, "WIP", Column::InProgress);
+        with_pr.pr = Some(PrRef {
+            number: 9,
+            url: "u".into(),
+            state: PrState::Draft,
+            head_sha: None,
+            ci: None,
+        });
+        let state = snapshot(
+            vec![project("p", "企画", true, None)],
+            vec![
+                work("p", 1, "着手前", Column::Todo),
+                with_pr,
+                work("p", 4, "終わった", Column::Done),
+                work("other", 5, "別の企画", Column::InProgress),
+            ],
+            vec![],
+        );
+        let card = &board(&state).active[0];
+        assert_eq!((card.works, card.prs), (3, 1));
+    }
+
+    #[test]
+    fn counts_open_attention_per_project() {
+        let state = snapshot(
+            vec![
+                project("p", "企画", true, None),
+                project("q", "別", true, None),
+            ],
+            vec![work("p", 1, "聞きたい", Column::InProgress)],
+            vec![
+                attention("p", "a1"),
+                attention("p", "a2"),
+                attention("q", "a3"),
+            ],
+        );
+        let board = board(&state);
+        assert_eq!(board.active[0].attention, 2);
+        assert_eq!(board.active[1].attention, 1);
+        assert_eq!(attention_origin(&state, &state.attention[0]), "・企画 #1");
+    }
+
+    #[test]
+    fn board_cards_follow_the_column_and_the_sort_key() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let keyed = |id, project, column, key: &str| TrackCard {
+            sort_key: key.into(),
+            ..track(id, project, column, vec![])
+        };
+        state.tracks = vec![
+            keyed("b", "p", Column::Todo, "2"),
+            keyed("a", "p", Column::Todo, "1"),
+            keyed("c", "p", Column::Done, "0"),
+            keyed("d", "other", Column::Todo, "0"),
+        ];
+        let ids: Vec<String> = board_cards(&state, "p", Column::Todo, at())
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(ids, ["a", "b"]);
+    }
+
+    #[test]
+    fn board_card_draws_the_order_and_its_setting() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut waiting = track("b", "p", Column::Todo, vec![]);
+        waiting.track.after = vec![TrackId("a".into())];
+        waiting.track.auto_start = Some(AutoStart {
+            prompt: Some("続きを実装する".into()),
+            started: None,
+        });
+        waiting.display.order = Some(CardOrder {
+            after: vec![CardOrderTrack {
+                track: TrackId("a".into()),
+                title: "Track a".into(),
+                done: false,
+            }],
+            next: vec![],
+            badge: Some(CardBadge {
+                label: "待ち：「Track a」".into(),
+                tone: CardTone::Idle,
+            }),
+        });
+        state.tracks = vec![waiting, track("a", "p", Column::InProgress, vec![])];
+        let cards = board_cards(&state, "p", Column::Todo, at());
+        let card = &cards[0];
+        let order = card.order.as_ref().unwrap();
+        assert_eq!(order.badge, Some(("待ち：「Track a」".into(), "ses-idle")));
+        assert_eq!(
+            order.after,
+            [OrderLine {
+                title: "Track a".into(),
+                done: false
+            }]
+        );
+        assert_eq!(
+            card.order_setting,
+            OrderSetting {
+                after: vec!["a".into()],
+                auto_start: true,
+                prompt: "続きを実装する".into(),
+            }
+        );
+        let plain = &board_cards(&state, "p", Column::InProgress, at())[0];
+        assert_eq!(plain.order, None);
+        assert_eq!(plain.order_setting, OrderSetting::default());
+    }
+
+    #[test]
+    fn order_choices_list_the_other_tracks_of_the_project_by_column() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![
+            track("done", "p", Column::Done, vec![]),
+            track("me", "p", Column::Todo, vec![]),
+            track("wip", "p", Column::InProgress, vec![]),
+            track("idea", "p", Column::Idea, vec![]),
+            track("other", "q", Column::Todo, vec![]),
+        ];
+        let labels: Vec<String> = order_choices(&state, "p", "me")
+            .into_iter()
+            .map(|c| c.label)
+            .collect();
+        assert_eq!(
+            labels,
+            ["Idea・Track idea", "WIP・Track wip", "Done・Track done"]
+        );
+    }
+
+    #[test]
+    fn board_card_draws_the_computed_fields() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let badge = |label: &str, tone| CardBadge {
+            label: label.into(),
+            tone,
+        };
+        let issue = |work| CardIssue {
+            number: IssueNumber(1),
+            work,
+            url: "https://github.com/o/r/issues/1".into(),
+        };
+        state.tracks = vec![TrackCard {
+            activity: Some(SessionState::WaitingInput),
+            freshness: Freshness::Fresh,
+            observed_at: Some(at()),
+            open_attention: 1,
+            display: CardDisplay {
+                tags: vec!["ui".into()],
+                issue: Some(issue(Some(work_ref("p", 1)))),
+                pr: Some(CardPr {
+                    label: "Draft #9".into(),
+                    url: "https://github.com/o/r/pull/9".into(),
+                    ci: Some(badge("CI 失敗", CardTone::Failed)),
+                }),
+                agent: badge("Agent・回答待ち", CardTone::Waiting),
+                stale_agent: badge("Agent・未確認", CardTone::Waiting),
+                queue: None,
+                enqueue: None,
+                order: None,
+            },
+            ..track("t", "p", Column::Todo, vec![])
+        }];
+        let card = &board_cards(&state, "p", Column::Todo, at())[0];
+        assert_eq!(card.tags, ["ui"]);
+        assert_eq!(
+            card.issue,
+            Some(IssueEntry {
+                number: 1,
+                href: "#/reading/p/o/r/1".into(),
+                external: false,
+            })
+        );
+        assert_eq!(card.pr.as_ref().unwrap().label, "Draft #9");
+        assert_eq!(
+            card.pr.as_ref().unwrap().ci,
+            Some(("CI 失敗".into(), "ses-failed"))
+        );
+        assert_eq!(card.agent, "Agent・回答待ち");
+        assert_eq!(card.tone, "ses-waiting");
+        assert_eq!(card.observed_at, Some(at()));
+        assert!(card.waiting);
+        // 応答から5分たつと、古いときのバッジにする。
+        let later = Timestamp::from_unix_secs(1_300).unwrap();
+        let card = &board_cards(&state, "p", Column::Todo, later)[0];
+        assert_eq!(card.agent, "Agent・未確認");
+        // 取得した作業にない Issue は GitHub を開く。
+        state.tracks[0].display.issue = Some(issue(None));
+        let card = &board_cards(&state, "p", Column::Todo, at())[0];
+        let entry = card.issue.as_ref().unwrap();
+        assert_eq!(entry.href, "https://github.com/o/r/issues/1");
+        assert!(entry.external);
+    }
+
+    /// 外部で動いている（Deck が起動していない）セッション。役割のほかは判定に使わない。
+    fn session(id: &str, role: Option<SessionRole>) -> AgentSession {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "provider": "claude_code",
+            "role": role,
+            "ownership": { "kind": "external", "data": { "source": "agents_cli" } },
+            "state": "idle",
+            "freshness": "unobserved",
+            "host": "h",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn board_card_tells_work_and_chat_sessions_apart() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track(
+            "t",
+            "p",
+            Column::Todo,
+            vec![TrackItem::Issue(item(1))],
+        )];
+        let sessions = |state: &StateSnapshot| {
+            board_cards(state, "p", Column::Todo, at())[0]
+                .sessions
+                .clone()
+        };
+        state.sessions = vec![
+            session("chat", Some(SessionRole::Chat)),
+            session("imported", None),
+        ];
+        assert_eq!(sessions(&state), CardSessions::default());
+
+        // Track に直接つないだ会話。
+        state.bindings = vec![WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("chat".into()),
+        }];
+        assert_eq!(
+            sessions(&state),
+            CardSessions {
+                work: None,
+                chat: Some(route::session_href(&SessionId("chat".into())))
+            }
+        );
+
+        // つないだ Issue の作業に紐づくセッションも数える。
+        state.bindings = vec![WorkBinding {
+            target: BindingTarget::Work(work_ref("p", 1)),
+            session: SessionId("imported".into()),
+        }];
+        assert_eq!(
+            sessions(&state),
+            CardSessions {
+                work: Some(route::session_href(&SessionId("imported".into()))),
+                chat: None
+            }
+        );
+
+        // 同じ種類が複数あれば、最後の観測が新しいものを開く。
+        let mut newer = session("newer", None);
+        newer.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::AgentsCli,
+        });
+        state.sessions.push(newer);
+        state.bindings.push(WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("newer".into()),
+        });
+        assert_eq!(
+            sessions(&state).work,
+            Some(route::session_href(&SessionId("newer".into())))
+        );
+    }
+
+    #[test]
+    fn cards_move_only_to_the_next_column() {
+        assert_eq!(adjacent_columns(Column::Idea), (None, Some(Column::Todo)));
+        assert_eq!(
+            adjacent_columns(Column::Preview),
+            (Some(Column::InProgress), Some(Column::Done))
+        );
+        assert_eq!(
+            adjacent_columns(Column::Done),
+            (Some(Column::Preview), None)
+        );
+    }
+
+    #[test]
+    fn reading_groups_skip_projects_without_works() {
+        let state = snapshot(
+            vec![
+                project("p", "企画", true, None),
+                project("q", "空", true, None),
+            ],
+            vec![work("p", 3, "読む", Column::Preview)],
+            vec![],
+        );
+        let groups = reading_groups(&state);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "企画");
+        assert_eq!(groups[0].lines[0].href, "#/reading/p/o/r/3");
+    }
+
+    #[test]
+    fn github_and_failure_texts_match_deck_ui() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        assert_eq!(github_fetched(&state, at(), 0), "GitHub 未取得");
+        state.sources = vec![SourceStatus {
+            source: SourceKind::GitHub,
+            state: FetchState::Failed,
+            last_success_at: Some(at()),
+            message: Some("gh が見つからない".into()),
+            held_writes: None,
+        }];
+        assert_eq!(github_fetched(&state, at(), 0), "GitHub 0:16 取得");
+        assert_eq!(
+            source_failures(&state, at(), 0),
+            ["GitHub の取得に失敗しました。0:16 の内容を表示しています。gh が見つからない"]
+        );
+        assert_eq!(held_writes(&state), None);
+    }
+
+    #[test]
+    fn stopped_writes_are_not_a_failure() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.sources = vec![SourceStatus {
+            source: SourceKind::GitHubProjects,
+            state: FetchState::Ok,
+            last_success_at: Some(at()),
+            message: None,
+            held_writes: Some(0),
+        }];
+        assert!(source_failures(&state, at(), 0).is_empty());
+        assert_eq!(
+            held_writes(&state).as_deref(),
+            Some("GitHub Projects への書き込みは止めてあります。")
+        );
+        state.sources[0].held_writes = Some(3);
+        assert_eq!(
+            held_writes(&state).as_deref(),
+            Some("GitHub Projects への書き込みは止めてあります。送っていない変更が 3 件あります。")
+        );
+    }
+
+    #[test]
+    fn clock_uses_the_local_day() {
+        let at = |s| Timestamp::parse_rfc3339(s).unwrap();
+        let jst = 9 * 3600;
+        assert_eq!(
+            clock(at("2026-12-01T00:38:00Z"), at("2026-12-01T01:00:00Z"), jst),
+            "9:38"
+        );
+        assert_eq!(
+            clock(at("2026-11-30T14:00:00Z"), at("2026-12-01T01:00:00Z"), jst),
+            "昨日 23:00"
+        );
+        assert_eq!(
+            ago(at("2026-12-01T00:00:00Z"), at("2026-12-01T00:02:30Z")),
+            "2分前"
+        );
+    }
+
+    #[test]
+    fn icon_url_is_versioned_and_encoded() {
+        let mut with_icon = project("a b", "企画", true, None);
+        with_icon.icon_version = Some("abc123".into());
+        let state = snapshot(
+            vec![with_icon, project("c", "無し", true, None)],
+            vec![],
+            vec![],
+        );
+        let board = board(&state);
+        assert_eq!(
+            board.active[0].icon_url.as_deref(),
+            Some("/v2/projects/a%20b/icon?v=abc123")
+        );
+        assert_eq!(board.active[1].icon_url, None);
+    }
+
+    #[test]
+    fn counts_tracks_per_column_and_progress() {
+        let mut state = snapshot(vec![project("p", "企画", true, None)], vec![], vec![]);
+        state.tracks = vec![
+            track("1", "p", Column::Todo, vec![]),
+            track("2", "p", Column::InProgress, vec![]),
+            track("3", "p", Column::Preview, vec![]),
+            track("4", "p", Column::Done, vec![]),
+            track("5", "other", Column::Done, vec![]),
+        ];
+        let counts = board(&state).active[0].columns;
+        assert_eq!(
+            (counts.todo, counts.wip, counts.review, counts.done),
+            (1, 1, 1, 1)
+        );
+        assert_eq!(counts.open(), 3);
+        assert_eq!(counts.progress(), 25);
+        assert_eq!(ColumnCounts::default().progress(), 0);
+        let card = project_card(&state, &ProjectId("p".into())).unwrap();
+        assert_eq!(card.columns, counts);
+        assert_eq!(project_card(&state, &ProjectId("none".into())), None);
+    }
+
+    #[test]
+    fn labels_match_deck_ui() {
+        assert_eq!(column_label(Column::InProgress), "WIP");
+        assert_eq!(column_label(Column::Preview), "Review");
+        assert_eq!(column_class(Column::InProgress), "col-wip");
+        assert_eq!(
+            board_columns(false),
+            [Column::Todo, Column::InProgress, Column::Preview]
+        );
+        assert_eq!(board_columns(true).first(), Some(&Column::Idea));
+        assert_eq!(board_columns(true).last(), Some(&Column::Done));
+        assert_eq!(diff_class("+a"), "diff-add");
+        assert_eq!(diff_class("@@ -1"), "diff-hunk");
+    }
+
+    #[test]
+    fn tag_class_matches_the_deck_ui_rule() {
+        assert_eq!(tag_class("needs:decision"), "tag tag-needs");
+        assert_eq!(tag_class("priority:1"), "tag tag-priority");
+        // "Rust" のバイトの和は 82+117+115+116=430、430 % 4 = 2。
+        assert_eq!(tag_class("Rust"), "tag tag-2");
+        assert_eq!(tag_class(""), "tag tag-0");
+    }
+
+    fn coordinator(name: &str, scope: &[&str]) -> Coordinator {
+        Coordinator {
+            id: deck_api::CoordinatorId(name.into()),
+            name: name.into(),
+            scope: scope.iter().map(|p| ProjectId((*p).into())).collect(),
+            session: None,
+            generation: 0,
+            context_tokens: None,
+            handing_off: false,
+            last_error: None,
+            idle_shutdown_after_secs: None,
+            housekeeping: deck_api::Housekeeping {
+                every_secs: 3600,
+                on_tokens: 100_000,
+            },
+            last_handoff_at: None,
+        }
+    }
+
+    #[test]
+    fn project_attention_returns_newest_asks_up_to_limit() {
+        let mut old = attention("p1", "a1");
+        old.ask = "古い".into();
+        let mut new = attention("p1", "a2");
+        new.ask = "新しい".into();
+        new.created_at = Timestamp::from_unix_secs(2_000).unwrap();
+        let other = attention("p2", "a3");
+        let snap = snapshot(vec![], vec![], vec![old, new, other]);
+        let p1 = ProjectId("p1".into());
+        assert_eq!(project_attention(&snap, &p1, 3), vec!["新しい", "古い"]);
+        assert_eq!(project_attention(&snap, &p1, 1), vec!["新しい"]);
+        assert!(project_attention(&snap, &ProjectId("p9".into()), 3).is_empty());
+    }
+
+    #[test]
+    fn project_dot_prefers_named_scope_over_global() {
+        let list = vec![coordinator("全体", &[]), coordinator("deck-dot", &["p1"])];
+        let p1 = ProjectId("p1".into());
+        assert_eq!(
+            project_dot(&list, &p1).map(|c| c.name.as_str()),
+            Some("deck-dot")
+        );
+        let p2 = ProjectId("p2".into());
+        assert_eq!(
+            project_dot(&list, &p2).map(|c| c.name.as_str()),
+            Some("全体")
+        );
+        assert!(project_dot(&list[1..], &p2).is_none());
+    }
+}

@@ -1,0 +1,189 @@
+//! 前の実行が持っていたセッションを、同じ会話のまま起こし直す。
+//!
+//! サービスを再起動すると（本番の入れ替えなど）、Deck が起動したセッションはプロセスを失い、状態を
+//! `Unknown` にする（`Service::forget_owned_processes`）。前は、そこへ送ると「前の実行のもの」で断り、
+//! bot は新しいセッションで最初からやり直していた。ここでは `claude --resume` で同じ会話を起こし直して
+//! から送る。統括 dot は再起動のあと同じ道（`StartFrom::Resume`）で再開しているので、作業用と会話用の
+//! セッションにもそれを通す。
+//!
+//! 再起動でターンの途中に止まった、dot が始めた作業セッションは、起動のあとに続きを頼む
+//! （`Service::resume_interrupted_worker`）。dot には、続きを頼んだことだけを知らせる。
+
+use std::path::Path;
+
+use deck_agent::{AgentRuntime, StartFrom};
+use deck_api::*;
+
+use super::{Chosen, Service, agent_error, api_error, conflict, is_ended, launch_spec};
+use crate::coordinator::resume_info;
+
+/// 再起動でターンの途中に止まったセッションに、続きを頼む文。
+pub(crate) const RESUME_TEXT: &str = "［Deck からの自動の知らせ］Deck のサービスの再起動で、前のターンが途中で止まりました。\
+同じ会話を再開しています。途中までの作業（作業フォルダの変更、コミット、PR）を確かめてから、続きを進めてください。";
+
+/// 前の実行が持っていたプロセスが、まだこのセッションの会話を持って動いているか。
+pub(super) fn previous_process_running(session: &AgentSession) -> bool {
+    match &session.ownership {
+        Ownership::Owned(process) => previous_process_alive(process.pid, &session.id),
+        _ => false,
+    }
+}
+
+/// `pid` のプロセスが、まだこのセッションの会話を持っているか。コマンドラインに会話の ID があるかで見る
+/// （pid が別のプロセスに使い回されていても巻き込まない）。`/proc` がなければ `false`。
+fn previous_process_alive(pid: u32, id: &SessionId) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(id.0.as_str()))
+}
+
+impl Service {
+    /// `id` が前の実行のもの（`Unknown`）で、この実行のプロセスが持っていなければ、`--resume` で
+    /// 起こし直す。それ以外のときは何もしない。`runtime` のロックを持ったまま呼ぶ。
+    pub(crate) fn revive_if_unknown(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+    ) -> Result<(), ApiError> {
+        if runtime.live_sessions().contains(id) || runtime.parked_sessions().contains(id) {
+            return Ok(());
+        }
+        let session = self.owned_session(id)?;
+        // 終わったセッションは起こせない。送っても「Deck が持つセッションでない」と断られるだけなので、
+        // 次にすることが分かる文で断る。
+        if is_ended(session.state) {
+            return Err(conflict(
+                "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
+                 セッションを始める",
+            ));
+        }
+        if session.state != SessionState::Unknown {
+            return Ok(());
+        }
+        if session.provider != Provider::ClaudeCode {
+            return Err(conflict(
+                "このセッションは再開できない。続けるときは fork する",
+            ));
+        }
+        let role = session.role.unwrap_or(SessionRole::Chat);
+        if role == SessionRole::Coordinator {
+            return Err(api_error(
+                ApiErrorKind::Forbidden,
+                "統括 dot のセッションはサービスが再開する",
+            ));
+        }
+        let remote = self.remote_for(&session, role)?;
+        let cwd = session.cwd.clone().ok_or_else(|| {
+            conflict("前の実行のセッションの作業フォルダが分からないので再開できない。続けるときは fork する")
+        })?;
+        // 別の端末のフォルダは、ここからは確かめられない。サービスの PC のフォルダは、片付けで消えて
+        // いることがある（PR が merge された worktree）。
+        if remote.is_none() && !Path::new(&cwd).is_dir() {
+            return Err(conflict(format!(
+                "前の実行のセッションの作業フォルダ {cwd} がもうないので再開できない。新しいセッションで始める"
+            )));
+        }
+        // 前の実行のプロセスが残っていると（`KillMode=mixed` で、止めた直後に SIGKILL が届くまでの間）、
+        // 同じ会話に2つのプロセスが書き込む。ロックを持ったまま待たず、生きていれば起こさずに断る。
+        if remote.is_none() && previous_process_running(&session) {
+            return Err(conflict(
+                "前の実行のプロセスがまだ動いているので、二重に動かさないよう再開しない。少し待ってからもう一度送る",
+            ));
+        }
+        let saved = {
+            let state = super::lock(&self.inner).store.state()?;
+            Chosen::saved(&state.agent_settings, &SettingsTarget::Session(id.clone()))
+        };
+        let mut spec = launch_spec(role, cwd.into(), StartFrom::Resume(id.clone()), None);
+        spec.permission_mode = self.permission_mode_for(role);
+        spec.remote = remote;
+        // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
+        if spec.remote.is_none() {
+            spec.env = self.gh_env_of_session(id);
+        }
+        let model = saved.model.or(session.model);
+        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+        spec.effort = saved.effort.or(session.effort);
+        let info = resume_info(&self.inner, id);
+        spec.first_seq = info.first_seq;
+        spec.prior_usage = info.prior_usage;
+        runtime.start(spec).map_err(agent_error)?;
+        self.pump_locked(runtime);
+        Ok(())
+    }
+
+    /// サービスを止める前に閉じたセッションを、前の実行のもの（`Unknown`）として残す。閉じると終わった
+    /// （`Done`）記録になり、一覧にも `resumable` にも出ず、`send_to_session` にも断られて、続きを頼めなく
+    /// なる。`Unknown` なら、起動のあとに同じ会話を `--resume` で起こし直せる。`shutdown` から、`runtime`
+    /// のロックを持ったまま、閉じて出来事を記録したあとに呼ぶ。
+    pub(super) fn keep_resumable(&self, held: &[SessionId]) {
+        let now = self.clock.now();
+        let mut inner = super::lock(&self.inner);
+        let Ok(state) = inner.store.state() else {
+            return;
+        };
+        for mut session in state.sessions {
+            let owned = matches!(session.ownership, Ownership::Owned(_));
+            if !owned || !held.contains(&session.id) || session.state == SessionState::Unknown {
+                continue;
+            }
+            let id = session.id.clone();
+            session.state = SessionState::Unknown;
+            session.observed = None;
+            if let Err(error) = self.record(&mut inner, now, DeckEvent::SessionUpdated(session)) {
+                eprintln!("deck-service: {id} を再開できる形で残せない: {error}");
+            }
+        }
+    }
+
+    /// 再起動でターンの途中に止まった作業セッションを起こし直し、続きを頼む。頼めたら `true`。
+    /// `runtime` のロックを持ったまま呼ぶ。
+    pub(crate) fn resume_interrupted_worker(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        id: &SessionId,
+    ) -> bool {
+        let work = self
+            .owned_session(id)
+            .is_ok_and(|s| s.role == Some(SessionRole::Work));
+        if !work {
+            return false;
+        }
+        let sent = self
+            .revive_if_unknown(runtime, id)
+            .and_then(|()| runtime.send(id, RESUME_TEXT).map_err(agent_error));
+        self.pump_locked(runtime);
+        match sent {
+            Ok(_) => true,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 再起動で止まった {id} に続きを頼めない: {}",
+                    error.message
+                );
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_previous_process_is_found_only_by_its_session_id() {
+        let me = std::process::id();
+        let own = std::fs::read(format!("/proc/{me}/cmdline")).unwrap();
+        let own = String::from_utf8_lossy(&own).into_owned();
+        // 自分のコマンドラインにある文字列なら「生きている」、ない ID なら別のプロセスとして数えない。
+        let known = SessionId(own.split('\0').next().unwrap().into());
+        assert!(previous_process_alive(me, &known));
+        assert!(!previous_process_alive(
+            me,
+            &SessionId("00000000-0000-0000-0000-00000000dead".into())
+        ));
+        assert!(!previous_process_alive(0, &known));
+    }
+}

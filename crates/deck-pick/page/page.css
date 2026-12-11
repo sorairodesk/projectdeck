@@ -1,0 +1,14 @@
+/*
+ * 別のオリジンの画面の shadow DOM だけに当てる追加。build.sh が、deck-web の tokens.css と
+ * style/*.css の `:root` を `:host` に替えたものの後ろにつなぎ、pick.css にする。
+ * deck-web ではページの <body> が持つ文字の色と形を、ここで host に持たせる。
+ */
+:host {
+  color: var(--ink);
+  caret-color: var(--ink);
+  font: var(--text-md)/var(--leading-normal) var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+/* 右下の「要素を選ぶ」ボタン */
+.up-launch { position: fixed; right: var(--space-6); bottom: var(--space-6); box-shadow: var(--shadow-float); }
+.up-launch[hidden] { display: none !important; }

@@ -1,0 +1,9 @@
+{
+  "answer": {
+    "data": {
+      "message": "Cargo.toml は統括が直す"
+    },
+    "kind": "deny"
+  },
+  "idempotency_key": "9b2d6c1e-answer-0002"
+}

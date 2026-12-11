@@ -1,0 +1,498 @@
+//! 開いている会話の状態と、画面に出す判断。ブラウザに触れないので、そのまま試験できる。
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use deck_api::{
+    AgentSession, AttentionItem, ContentBlock, ConversationMessage, DeckEvent, MessagePage,
+    SessionId, SessionRole, SessionState, StateSnapshot, WorkRef,
+};
+
+/// 一度に取る発言の数。
+pub const PAGE_LIMIT: u32 = 50;
+
+/// 返答の途中経過。届いた分をつないで出し、発言が届いたら消す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Partial {
+    turn: Option<String>,
+    text: String,
+}
+
+/// 開いている1つの会話。画面を開いていないときは、何も持たない。
+#[derive(Debug, Default)]
+pub struct Chat {
+    session: Option<SessionId>,
+    /// `seq` の順の発言。
+    messages: BTreeMap<u32, Arc<ConversationMessage>>,
+    has_older: bool,
+    loaded: bool,
+    partial: Option<Partial>,
+    /// 取り直しが要る回数。増えたら、画面が最新のページを取り直す。
+    stale: u32,
+}
+
+impl Chat {
+    /// この会話を開く。前の会話の中身は捨てる。
+    pub fn open(&mut self, session: SessionId) {
+        *self = Self {
+            session: Some(session),
+            stale: self.stale,
+            ..Self::default()
+        };
+    }
+
+    pub fn is(&self, session: &SessionId) -> bool {
+        self.session.as_ref() == Some(session)
+    }
+
+    pub fn messages(&self) -> impl Iterator<Item = &Arc<ConversationMessage>> {
+        self.messages.values()
+    }
+
+    /// 最初のページを受け取ったか。
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub fn has_older(&self) -> bool {
+        self.has_older
+    }
+
+    /// 前のページを取るときのカーソル。
+    pub fn oldest(&self) -> Option<u32> {
+        self.messages.keys().next().copied()
+    }
+
+    pub fn partial(&self) -> Option<&str> {
+        self.partial.as_ref().map(|p| p.text.as_str())
+    }
+
+    /// 省データへ切り替えると途中経過が届かなくなるので、出している分を消す。
+    pub fn drop_partial(&mut self) {
+        self.partial = None;
+    }
+
+    pub fn stale(&self) -> u32 {
+        self.stale
+    }
+
+    /// 出来事が抜けたかもしれないので、最新のページを取り直す。
+    pub fn mark_stale(&mut self) {
+        self.partial = None;
+        self.stale = self.stale.wrapping_add(1);
+    }
+
+    /// 最新のページを取り込む。持っている発言と重ならないほど増えていたら、
+    /// 間が抜けないように持ち直す。
+    pub fn put_latest(&mut self, page: MessagePage) {
+        if !self.is(&page.session) {
+            return;
+        }
+        let newest = self.messages.keys().next_back().copied();
+        let gap = self.loaded
+            && page.has_more
+            && matches!(
+                (newest, page.messages.first()),
+                (Some(newest), Some(first)) if first.seq > newest
+            );
+        if gap {
+            self.messages.clear();
+        }
+        if gap || !self.loaded {
+            self.has_older = page.has_more;
+            self.loaded = true;
+        }
+        self.insert(page.messages);
+    }
+
+    /// 「これより前」のページを取り込む。
+    pub fn put_older(&mut self, page: MessagePage) {
+        if !self.is(&page.session) {
+            return;
+        }
+        self.has_older = page.has_more;
+        self.insert(page.messages);
+    }
+
+    fn insert(&mut self, messages: Vec<ConversationMessage>) {
+        for message in messages {
+            self.messages.insert(message.seq, Arc::new(message));
+        }
+    }
+
+    /// ストリームの出来事を当てる。この会話が変わったら `true`。
+    /// 途中経過の文字は版を進めずに届くので、版を見る前に呼ぶ。
+    pub fn apply(&mut self, event: &DeckEvent) -> bool {
+        match event {
+            DeckEvent::MessageAppended(message) if self.is(&message.session) => {
+                if message.role == deck_api::MessageRole::Assistant
+                    && message.parent_tool_use_id.is_none()
+                {
+                    self.partial = None;
+                }
+                self.messages.insert(message.seq, Arc::new(message.clone()));
+                true
+            }
+            DeckEvent::MessageDelta(delta) if self.is(&delta.session) => {
+                let turn = delta.turn_id.as_ref().map(|t| t.0.clone());
+                match &mut self.partial {
+                    Some(partial) if partial.turn == turn => partial.text.push_str(&delta.text),
+                    _ => {
+                        self.partial = Some(Partial {
+                            turn,
+                            text: delta.text.clone(),
+                        });
+                    }
+                }
+                true
+            }
+            DeckEvent::TurnFinished(turn) if self.is(&turn.session) => {
+                self.partial = None;
+                true
+            }
+            // 観測しているだけのセッションは発言の出来事が出ないので、状態の変化で取り直す。
+            DeckEvent::SessionUpdated(session)
+                if self.is(&session.id) && !session.ownership.accepts_send() =>
+            {
+                self.stale = self.stale.wrapping_add(1);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// 送信欄と中断の操作を出すか。サービスが断るセッション（観測しているだけのもの、統括 dot）には出さない。
+pub fn can_operate(session: &AgentSession) -> bool {
+    session.ownership.accepts_send() && session.role != Some(SessionRole::Coordinator)
+}
+
+/// 処理の途中か順番待ちで、中断できる状態か。順番待ちの中断は、ためた発言を取り消す。
+pub fn is_busy(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Queued
+            | SessionState::Working
+            | SessionState::WaitingPermission
+            | SessionState::WaitingInput
+    )
+}
+
+/// プロセスが終わっていて、続きを送れない状態か。
+pub fn is_ended(state: SessionState) -> bool {
+    matches!(state, SessionState::Done | SessionState::Failed)
+}
+
+pub fn state_label(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Queued => "順番待ち",
+        SessionState::Working => "作業中",
+        SessionState::WaitingPermission => "許可待ち",
+        SessionState::WaitingInput => "回答待ち",
+        SessionState::Idle => "次の送信待ち",
+        SessionState::Interrupted => "中断",
+        SessionState::Done => "終了",
+        SessionState::Failed => "失敗",
+        _ => "未確認",
+    }
+}
+
+pub fn role_label(role: Option<SessionRole>) -> &'static str {
+    match role {
+        Some(SessionRole::Work) => "作業用",
+        Some(SessionRole::Chat) => "会話用",
+        Some(SessionRole::Coordinator) => "統括 bot",
+        None => "観測",
+    }
+}
+
+/// 作業に紐づくセッション。新しく紐づけたものを先に出す。
+pub fn work_sessions<'a>(snapshot: &'a StateSnapshot, work: &WorkRef) -> Vec<&'a AgentSession> {
+    let mut ids: Vec<&SessionId> = Vec::new();
+    for binding in snapshot.bindings.iter().rev() {
+        let bound = matches!(&binding.target, deck_api::BindingTarget::Work(w) if w == work);
+        if bound && !ids.contains(&&binding.session) {
+            ids.push(&binding.session);
+        }
+    }
+    ids.into_iter()
+        .filter_map(|id| snapshot.sessions.iter().find(|s| &s.id == id))
+        .collect()
+}
+
+/// このセッションが答えを待っているもの。
+pub fn waiting<'a>(snapshot: &'a StateSnapshot, session: &SessionId) -> Vec<&'a AttentionItem> {
+    snapshot
+        .attention
+        .iter()
+        .filter(|item| item.session.as_ref() == Some(session))
+        .collect()
+}
+
+/// 画面に出す発言か。サブエージェントの中のやり取りと、出すものがない発言は省く。
+pub fn is_shown(message: &ConversationMessage) -> bool {
+    message.parent_tool_use_id.is_none()
+        && (!message.attachments.is_empty()
+            || message.blocks.iter().any(|block| match block {
+                ContentBlock::Omitted(omitted) => omitted.reason == deck_api::OmitReason::Detail,
+                ContentBlock::Text(text) => !text.text.trim().is_empty(),
+                _ => true,
+            }))
+}
+
+/// 既定でたたむ発言か。ツールの呼び出しと結果だけの発言と、本文のない system の発言。
+/// 添付（取得していない添付を含む）がある発言は畳まない。
+pub fn is_quiet(message: &ConversationMessage) -> bool {
+    let has_attachment = !message.attachments.is_empty()
+        || message.blocks.iter().any(|b| match b {
+            ContentBlock::Attachment(_) => true,
+            ContentBlock::Omitted(o) => o.reason == deck_api::OmitReason::Detail,
+            _ => false,
+        });
+    if has_attachment {
+        return false;
+    }
+    let tools = message
+        .blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::ToolUse(_) | ContentBlock::ToolResult(_)));
+    let only_tools = tools
+        && message.blocks.iter().all(|b| {
+            matches!(
+                b,
+                ContentBlock::ToolUse(_) | ContentBlock::ToolResult(_) | ContentBlock::Omitted(_)
+            )
+        });
+    only_tools
+        || (message.role == deck_api::MessageRole::System && message.text().trim().is_empty())
+}
+
+/// 並べて出す1行。続けて並んだ畳む発言は、1つの `Quiet` にまとめる。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row<T> {
+    One(T),
+    Quiet(Vec<T>),
+}
+
+/// 続けて並んだ畳む発言を1つにまとめる。
+pub fn group_rows<T>(items: Vec<T>, quiet: impl Fn(&T) -> bool) -> Vec<Row<T>> {
+    let mut rows: Vec<Row<T>> = Vec::new();
+    for item in items {
+        if quiet(&item) {
+            if let Some(Row::Quiet(list)) = rows.last_mut() {
+                list.push(item);
+                continue;
+            }
+            rows.push(Row::Quiet(vec![item]));
+        } else {
+            rows.push(Row::One(item));
+        }
+    }
+    rows
+}
+
+/// まとめた行の見出しに出すツールの件数。呼び出しの数で数え、なければ結果の数。
+pub fn tool_count<'a>(messages: impl Iterator<Item = &'a ConversationMessage> + Clone) -> usize {
+    let count = |want_use: bool| {
+        messages
+            .clone()
+            .flat_map(|m| m.blocks.iter())
+            .filter(|b| match b {
+                ContentBlock::ToolUse(_) => want_use,
+                ContentBlock::ToolResult(_) => !want_use,
+                _ => false,
+            })
+            .count()
+    };
+    match count(true) {
+        0 => count(false),
+        n => n,
+    }
+}
+
+/// 結果がまだ届いていない呼び出しがあるか。
+pub fn has_pending_tool<'a>(
+    messages: impl Iterator<Item = &'a ConversationMessage> + Clone,
+) -> bool {
+    let n = |use_: bool| {
+        messages
+            .clone()
+            .flat_map(|m| m.blocks.iter())
+            .filter(|b| {
+                matches!(
+                    (b, use_),
+                    (ContentBlock::ToolUse(_), true) | (ContentBlock::ToolResult(_), false)
+                )
+            })
+            .count()
+    };
+    n(true) > n(false)
+}
+
+/// ツールの入出力を畳んだ行に出す、先頭の1行。
+pub fn head_line(text: &str) -> String {
+    const HEAD_CHARS: usize = 80;
+    let line = text.lines().next().unwrap_or_default();
+    match line.char_indices().nth(HEAD_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None if line.len() < text.trim_end().len() => format!("{line}…"),
+        None => line.to_string(),
+    }
+}
+
+pub fn size_label(bytes: u32) -> String {
+    match bytes {
+        0..1_024 => format!("{bytes}B"),
+        1_024..1_048_576 => format!("{}KB", bytes / 1_024),
+        _ => format!("{:.1}MB", f64::from(bytes) / 1_048_576.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_api::{MessageDelta, MessageRole, TextBlock, Timestamp, TurnId};
+
+    fn id() -> SessionId {
+        SessionId("s1".into())
+    }
+
+    fn message(seq: u32, role: MessageRole) -> ConversationMessage {
+        ConversationMessage {
+            attachments: Vec::new(),
+            session: id(),
+            seq,
+            role,
+            blocks: vec![ContentBlock::Text(TextBlock {
+                text: format!("発言{seq}"),
+            })],
+            at: Timestamp::from_unix_secs(0).expect("0 は有効な時刻"),
+            turn_id: None,
+            uuid: None,
+            parent_uuid: None,
+            parent_tool_use_id: None,
+        }
+    }
+
+    fn page(seqs: &[u32], has_more: bool) -> MessagePage {
+        MessagePage {
+            session: id(),
+            messages: seqs
+                .iter()
+                .map(|seq| message(*seq, MessageRole::User))
+                .collect(),
+            has_more,
+        }
+    }
+
+    fn seqs(chat: &Chat) -> Vec<u32> {
+        chat.messages().map(|m| m.seq).collect()
+    }
+
+    fn opened() -> Chat {
+        let mut chat = Chat::default();
+        chat.open(id());
+        chat
+    }
+
+    fn delta(turn: &str, text: &str) -> DeckEvent {
+        DeckEvent::MessageDelta(MessageDelta {
+            session: id(),
+            turn_id: Some(TurnId(turn.into())),
+            text: text.into(),
+        })
+    }
+
+    #[test]
+    fn groups_consecutive_quiet_messages() {
+        let rows = group_rows(vec![1, 2, 3, 4, 5, 6], |n| n % 3 != 1 && *n != 6);
+        assert_eq!(
+            rows,
+            vec![
+                Row::One(1),
+                Row::Quiet(vec![2, 3]),
+                Row::One(4),
+                Row::Quiet(vec![5]),
+                Row::One(6)
+            ]
+        );
+    }
+
+    #[test]
+    fn text_messages_are_not_quiet_and_empty_system_is() {
+        assert!(!is_quiet(&message(1, MessageRole::User)));
+        let mut system = message(2, MessageRole::System);
+        system.blocks.clear();
+        assert!(is_quiet(&system));
+    }
+
+    #[test]
+    fn a_queued_session_can_be_interrupted() {
+        assert!(is_busy(SessionState::Queued));
+        assert_eq!(state_label(SessionState::Queued), "順番待ち");
+    }
+
+    #[test]
+    fn merges_pages_in_seq_order() {
+        let mut chat = opened();
+        chat.put_latest(page(&[5, 6], true));
+        chat.put_older(page(&[1, 3], false));
+        chat.put_latest(page(&[6, 7], true));
+        assert_eq!(seqs(&chat), vec![1, 3, 5, 6, 7]);
+        assert!(!chat.has_older());
+        assert_eq!(chat.oldest(), Some(1));
+    }
+
+    #[test]
+    fn starts_over_when_the_latest_page_leaves_a_gap() {
+        let mut chat = opened();
+        chat.put_latest(page(&[1, 2], false));
+        chat.put_latest(page(&[80, 81], true));
+        assert_eq!(seqs(&chat), vec![80, 81]);
+        assert!(chat.has_older());
+    }
+
+    #[test]
+    fn keeps_events_that_arrive_before_the_first_page() {
+        let mut chat = opened();
+        assert!(chat.apply(&DeckEvent::MessageAppended(message(9, MessageRole::User))));
+        chat.put_latest(page(&[7, 8], true));
+        assert_eq!(seqs(&chat), vec![7, 8, 9]);
+        assert!(chat.has_older());
+    }
+
+    #[test]
+    fn joins_deltas_until_the_message_arrives() {
+        let mut chat = opened();
+        chat.apply(&delta("t1", "こん"));
+        chat.apply(&delta("t1", "にちは"));
+        assert_eq!(chat.partial(), Some("こんにちは"));
+        chat.apply(&delta("t2", "次"));
+        assert_eq!(chat.partial(), Some("次"));
+        chat.apply(&DeckEvent::MessageAppended(message(
+            1,
+            MessageRole::Assistant,
+        )));
+        assert_eq!(chat.partial(), None);
+    }
+
+    #[test]
+    fn ignores_other_sessions() {
+        let mut chat = Chat::default();
+        chat.open(SessionId("other".into()));
+        assert!(!chat.apply(&delta("t1", "x")));
+        chat.put_latest(page(&[1], false));
+        assert!(!chat.loaded());
+    }
+
+    #[test]
+    fn shortens_the_head_line() {
+        assert_eq!(head_line("ls -la"), "ls -la");
+        assert_eq!(head_line("a\nb"), "a…");
+        assert_eq!(
+            head_line(&"あ".repeat(100)),
+            format!("{}…", "あ".repeat(80))
+        );
+        assert_eq!(size_label(2048), "2KB");
+    }
+}

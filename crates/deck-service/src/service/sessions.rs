@@ -1,0 +1,567 @@
+//! セッションの読み取りと操作：会話、起動、fork、送信、中断、終了、紐づけ。
+
+use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom};
+use deck_api::*;
+
+use super::{
+    Chosen, MAX_PAGE, Service, agent_error, api_error, check_target, conflict, internal, invalid,
+    is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
+};
+use crate::{DeviceSettings, WorkHint, check_model, view};
+
+/// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
+/// そうでなければ空（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
+/// アカウントがあるのにサービスの環境の `gh` で動く owner をログに出す。
+pub(crate) fn gh_env_for<'a>(
+    accounts: &deck_sources::GhAccounts,
+    owners: impl IntoIterator<Item = &'a str>,
+) -> Vec<(String, String)> {
+    let owners: Vec<&str> = owners.into_iter().collect();
+    // 設定を読むときに UTF-8 のパスに限っている。
+    let env: Vec<(String, String)> = accounts
+        .common_dir(owners.iter().copied())
+        .and_then(|dir| dir.to_str())
+        .map(|dir| vec![(deck_sources::GH_CONFIG_DIR.to_string(), dir.to_string())])
+        .unwrap_or_default();
+    if env.is_empty() {
+        let used = accounts.used(owners.iter().copied());
+        let left: Vec<String> = used
+            .iter()
+            .filter(|(dir, _)| dir.is_some())
+            .flat_map(|(_, owners)| owners.iter().cloned())
+            .collect();
+        // どの owner もアカウントを決めていなければ、今までどおりなので出さない。
+        if !left.is_empty() {
+            let default: Vec<String> = used
+                .iter()
+                .filter(|(dir, _)| dir.is_none())
+                .flat_map(|(_, owners)| owners.iter().cloned())
+                .collect();
+            eprintln!(
+                "deck-service: セッションの紐づけ先の owner の gh のアカウントが分かれるので、GH_CONFIG_DIR を\
+                 渡さず、サービスの環境の gh で動かす（アカウントを決めた owner: {}、決めていない owner: {}）",
+                left.join(", "),
+                if default.is_empty() {
+                    "なし".to_string()
+                } else {
+                    default.join(", ")
+                },
+            );
+        }
+    }
+    env
+}
+
+/// 会話を保存ではなく、Claude Code の会話の記録から読むセッションか。Deck が持たないものは、
+/// 保存に発言がない。
+fn from_transcript(session: &AgentSession) -> bool {
+    session.provider == Provider::ClaudeCode && matches!(session.ownership, Ownership::External(_))
+}
+
+impl Service {
+    pub fn session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        self.refresh_locked(&mut inner, now)?;
+        Ok(SessionResponse {
+            generated_at: now,
+            session: self.find_session(&inner, id)?,
+        })
+    }
+
+    pub fn messages(
+        &self,
+        session: &SessionId,
+        mut query: MessagePageQuery,
+    ) -> Result<MessagePage, ApiError> {
+        query.limit = page_limit(query.limit)?;
+        let recorded = from_transcript(&self.find_session(&lock(&self.inner), session)?);
+        // ファイルを読む間は、ロックを持たない。
+        let transcript = match recorded {
+            true => self.transcripts.page(session, &query).map_err(upstream)?,
+            false => None,
+        };
+        // 記録がないセッション（起動した直後など）は、保存の発言を返す。
+        let mut page = match transcript {
+            Some(page) => page,
+            None => lock(&self.inner).store.messages(session, &query)?,
+        };
+        for message in &mut page.messages {
+            self.restore_attachments(message);
+            view::message(message, query.detail);
+        }
+        Ok(page)
+    }
+
+    /// 省いた本文を、新しい発言からさかのぼって探す。
+    pub fn block(&self, session: &SessionId, block: &BlockId) -> Result<BlockBody, ApiError> {
+        let recorded = from_transcript(&self.find_session(&lock(&self.inner), session)?);
+        // 記録から読んだ本文の ID は「発言の seq-区切りの番号」なので、その1行だけを読む。
+        let seq = block
+            .0
+            .split_once('-')
+            .and_then(|(seq, _)| seq.parse().ok());
+        if let Some(seq) = seq.filter(|_| recorded)
+            && let Some(body) = self
+                .transcripts
+                .message(session, seq)
+                .map_err(upstream)?
+                .and_then(|message| view::block_body(&message, block))
+        {
+            return Ok(body);
+        }
+        let inner = lock(&self.inner);
+        let mut before = None;
+        loop {
+            let query = MessagePageQuery {
+                before,
+                after: None,
+                limit: MAX_PAGE,
+                detail: Detail::Full,
+            };
+            let page = inner.store.messages(session, &query)?;
+            if let Some(body) = page
+                .messages
+                .iter()
+                .rev()
+                .find_map(|message| view::block_body(message, block))
+            {
+                return Ok(body);
+            }
+            before = page.messages.first().map(|message| message.seq);
+            if !page.has_more || before.is_none() {
+                return Err(not_found(format_args!("本文 {block}")));
+            }
+        }
+    }
+
+    /// Deck が持つセッションであることを確かめる。
+    pub(super) fn owned_session(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
+        let session = self.find_session(&lock(&self.inner), id)?;
+        if !session.ownership.accepts_send() {
+            return Err(api_error(
+                ApiErrorKind::Forbidden,
+                "観測しているだけのセッションは操作できない。続けるときは fork する",
+            ));
+        }
+        Ok(session)
+    }
+
+    /// サービスの PC で起こすセッションに渡す環境変数。紐づけ先の GitHub の owner（Issue の作業は
+    /// その repo の owner、企画と Track は企画のリポジトリと GitHub Projects の owner）がすべて同じ
+    /// `gh` のアカウントなら、`GH_CONFIG_DIR` にそのフォルダを入れる（セッションの中の `gh` が、
+    /// その owner のリポジトリを読み書きできるように）。アカウントが分かれるか、決めていない owner が1つでもあれば渡さず、
+    /// サービスの環境の `gh` のまま（どれか1つのアカウントに寄せると、残りの owner を読めないため）。
+    pub(crate) fn gh_env(&self, targets: &[BindingTarget]) -> Vec<(String, String)> {
+        if targets.is_empty() || self.gh_accounts.is_empty() {
+            return Vec::new();
+        }
+        let works: Option<Vec<&str>> = targets
+            .iter()
+            .map(|target| match target {
+                BindingTarget::Work(work) => Some(work.repo.owner.as_str()),
+                _ => None,
+            })
+            .collect();
+        if let Some(owners) = works {
+            return gh_env_for(&self.gh_accounts, owners);
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Vec::new();
+        };
+        let mut owners = Vec::new();
+        for target in targets {
+            if let BindingTarget::Work(work) = target {
+                owners.push(work.repo.owner.as_str());
+                continue;
+            }
+            let project = project_of(target, &state.tracks);
+            let repos = project
+                .and_then(|id| state.projects.iter().find(|p| &p.id == id))
+                .map(|project| project.repos.as_slice())
+                .unwrap_or_default();
+            // リポジトリの分からない企画があれば、どのアカウントか決められない。
+            if repos.is_empty() {
+                return Vec::new();
+            }
+            owners.extend(repos.iter().map(|r| r.owner.as_str()));
+            // 企画の取得（`project_owners`）と同じく、GitHub Projects の owner も数える。
+            // Issue の作業は数えない（Project の Status はサービスが同期するため、作業のセッションは
+            // その repo だけを読み書きする）。
+            if let Some(board) = project.and_then(|id| self.boards.get(id)) {
+                owners.push(board.owner());
+            }
+        }
+        gh_env_for(&self.gh_accounts, owners)
+    }
+
+    /// 保存しているセッションの紐づけ先に合わせた環境変数（[`Service::gh_env`]）。`--resume` で
+    /// 起こし直すときに使う。
+    pub(super) fn gh_env_of_session(&self, id: &SessionId) -> Vec<(String, String)> {
+        if self.gh_accounts.is_empty() {
+            return Vec::new();
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Vec::new();
+        };
+        let targets: Vec<BindingTarget> = state
+            .bindings
+            .into_iter()
+            .filter(|b| &b.session == id)
+            .map(|b| b.target)
+            .collect();
+        self.gh_env(&targets)
+    }
+
+    /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
+    pub(super) fn launch(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        mut spec: LaunchSpec,
+        targets: Vec<BindingTarget>,
+        settings: Chosen,
+    ) -> Result<SessionResponse, ApiError> {
+        // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
+        if spec.remote.is_none() && spec.env.is_empty() {
+            spec.env = self.gh_env(&targets);
+        }
+        let started = runtime.start(spec).map_err(agent_error)?;
+        self.pump_locked(runtime);
+        let response = self.bind_started(&started.id, targets, settings);
+        // 失敗を返すと同じ鍵の再送でもう1つ起動するので、起動したプロセスは止めてから返す。
+        if response.is_err() {
+            if let Err(error) = runtime.close(&started.id) {
+                eprintln!("deck-service: 起動したセッションを止められない: {error}");
+            }
+            self.pump_locked(runtime);
+        }
+        response
+    }
+
+    fn bind_started(
+        &self,
+        id: &SessionId,
+        targets: Vec<BindingTarget>,
+        settings: Chosen,
+    ) -> Result<SessionResponse, ApiError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        for target in targets {
+            let binding = WorkBinding {
+                target,
+                session: id.clone(),
+            };
+            self.record(&mut inner, now, DeckEvent::BindingAdded(binding))?;
+        }
+        let settings = AgentSettings {
+            target: SettingsTarget::Session(id.clone()),
+            model: settings.model,
+            effort: settings.effort,
+        };
+        if !settings.is_empty() {
+            self.record(&mut inner, now, DeckEvent::AgentSettingsUpdated(settings))?;
+        }
+        Ok(SessionResponse {
+            generated_at: now,
+            session: self.find_session(&inner, id)?,
+        })
+    }
+
+    pub fn start_session(&self, request: StartSessionRequest) -> Result<SessionResponse, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let print = Self::fingerprint(SessionRoute::StartSession, "", &request);
+        let key = request.idempotency_key.clone();
+        let (response, _) = self.once(&key, print, || {
+            if request.role == SessionRole::Coordinator {
+                return Err(invalid("coordinator はサービスが起動する"));
+            }
+            if let Some(model) = &request.model {
+                check_model(model).map_err(invalid)?;
+            }
+            let own = Chosen {
+                model: request.model,
+                effort: request.effort,
+            };
+            let response = self.start_new(
+                runtime.as_mut(),
+                request.role,
+                vec![request.target],
+                request.prompt,
+                own,
+            )?;
+            Ok((response, Vec::new()))
+        })?;
+        Ok(response)
+    }
+
+    /// 新しいセッションを起動して `targets` に紐づける。作業フォルダと企画の設定は、最初の紐づけ先から
+    /// 決める。`runtime` のロックを持ったまま呼ぶ。
+    /// 起動に渡す権限のモード。作業用だけ設定の `work_permission_mode` を使う（会話用と統括 dot は
+    /// deck-agent が決める）。
+    pub(super) fn permission_mode_for(&self, role: SessionRole) -> Option<String> {
+        match role {
+            SessionRole::Work => self.models.work_permission_mode.clone(),
+            SessionRole::Chat | SessionRole::Coordinator => None,
+        }
+    }
+
+    pub(super) fn start_new(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        role: SessionRole,
+        targets: Vec<BindingTarget>,
+        prompt: Option<String>,
+        own: Chosen,
+    ) -> Result<SessionResponse, ApiError> {
+        self.start_new_on(runtime, role, targets, prompt, own, None)
+    }
+
+    /// [`Service::start_new`] の、作業用のセッションを起こすホストを選べるもの（`host`、bot が選ぶ）。
+    pub(super) fn start_new_on(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        role: SessionRole,
+        targets: Vec<BindingTarget>,
+        prompt: Option<String>,
+        own: Chosen,
+        host: Option<&WorkHostChoice>,
+    ) -> Result<SessionResponse, ApiError> {
+        let primary = targets.first().ok_or_else(|| internal("紐づけ先がない"))?;
+        {
+            let inner = lock(&self.inner);
+            for target in &targets {
+                check_target(&inner, target)?;
+            }
+        }
+        let summary = match primary {
+            BindingTarget::Work(work) => lock(&self.inner)
+                .store
+                .state()?
+                .works
+                .into_iter()
+                .find(|w| &w.work == work),
+            BindingTarget::Project(_) | BindingTarget::Track(_) => None,
+        };
+        let hint = WorkHint {
+            title: summary.as_ref().map(|w| w.title.as_str()),
+            // 閉じた PR とマージ済みの PR のブランチは使わず、新しいブランチで始める。
+            pr: summary
+                .as_ref()
+                .and_then(|w| w.pr.as_ref())
+                .filter(|pr| matches!(pr.state, PrState::Open | PrState::Draft))
+                .map(|pr| pr.number),
+        };
+        // 作業用のセッションは、企画で決めた PC（決めていなければ、空きを見て選んだホスト）で動かし、
+        // 作業フォルダは企画で決めたデータの PC に置く。
+        let (run, data) = match role {
+            SessionRole::Work => {
+                let state = lock(&self.inner).store.state()?;
+                let project = project_of(primary, &state.tracks).cloned();
+                let plan = self.place_work(&state, project.as_ref(), primary, host)?;
+                let find = |host: Option<HostId>| host.and_then(|host| self.devices.find(&host));
+                (find(plan.run), find(plan.data))
+            }
+            _ => (None, None),
+        };
+        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
+            Some((remote, device)) => {
+                (remote.workspaces)(role, primary, hint).map_err(|reason| {
+                    conflict(format!(
+                        "{} に作業フォルダを用意できない: {reason}",
+                        device.name
+                    ))
+                })?
+            }
+            None => (self.workspaces)(role, primary, hint)
+                .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
+        };
+        let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
+        spec.permission_mode = self.permission_mode_for(role);
+        spec.remote = run.and_then(DeviceSettings::remote_host);
+        let project = {
+            let state = lock(&self.inner).store.state()?;
+            project_of(primary, &state.tracks)
+                .map(|id| {
+                    let target = SettingsTarget::Project(id.clone());
+                    Chosen::saved(&state.agent_settings, &target)
+                })
+                .unwrap_or_default()
+        };
+        let model = own.model.clone().or(project.model);
+        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+        spec.effort = own.effort.or(project.effort);
+        self.launch(runtime, spec, targets, own)
+    }
+
+    pub fn fork_session(
+        &self,
+        id: &SessionId,
+        request: ForkSessionRequest,
+    ) -> Result<SessionResponse, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let print = Self::fingerprint(SessionRoute::ForkSession, &id.0, &request);
+        let key = request.idempotency_key.clone();
+        let (response, _) = self.once(&key, print, || {
+            let (parent, targets, own, project) = {
+                let inner = lock(&self.inner);
+                let parent = self.find_session(&inner, id)?;
+                let state = inner.store.state()?;
+                let targets: Vec<BindingTarget> = state
+                    .bindings
+                    .into_iter()
+                    .filter(|b| &b.session == id)
+                    .map(|b| b.target)
+                    .collect();
+                let target = SettingsTarget::Session(id.clone());
+                let own = Chosen::saved(&state.agent_settings, &target);
+                // 複数の企画に紐づくときは、最初の紐づけの企画の設定を使う。
+                let project = targets
+                    .first()
+                    .and_then(|target| project_of(target, &state.tracks))
+                    .map(|id| {
+                        let target = SettingsTarget::Project(id.clone());
+                        Chosen::saved(&state.agent_settings, &target)
+                    });
+                (parent, targets, own, project.unwrap_or_default())
+            };
+            if parent.provider != Provider::ClaudeCode
+                || parent.role == Some(SessionRole::Coordinator)
+            {
+                return Err(api_error(
+                    ApiErrorKind::Forbidden,
+                    "このセッションは fork できない",
+                ));
+            }
+            let remote = self.remote_for(&parent, parent.role.unwrap_or(SessionRole::Chat))?;
+            let cwd = parent
+                .cwd
+                .ok_or_else(|| conflict("元のセッションの作業フォルダが分からない"))?;
+            // 役割が分からない外部のセッションは、書き換えない会話用にする。
+            let role = parent.role.unwrap_or(SessionRole::Chat);
+            let start = StartFrom::Fork(id.clone());
+            let mut spec = launch_spec(role, cwd.into(), start, request.prompt);
+            spec.permission_mode = self.permission_mode_for(role);
+            spec.remote = remote;
+            // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
+            // 企画の設定、役割の既定の順にする。
+            let model = own.model.clone().or(parent.model).or(project.model);
+            spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+            spec.effort = own.effort.or(project.effort);
+            // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
+            spec.prior_usage = parent.usage;
+            let response = self.launch(runtime.as_mut(), spec, targets, own)?;
+            Ok((response, Vec::new()))
+        })?;
+        Ok(response)
+    }
+
+    pub fn send_message(
+        &self,
+        id: &SessionId,
+        request: SendRequest,
+    ) -> Result<SendOutcome, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let print = Self::fingerprint(SessionRoute::SendMessage, &id.0, &request);
+        let (mut outcome, duplicate) = self.once(&request.idempotency_key, print, || {
+            // dot は定期整理の途中に割り込まないように、dot の窓口で受ける。
+            if self.owned_session(id)?.role == Some(SessionRole::Coordinator) {
+                return Err(api_error(
+                    ApiErrorKind::Forbidden,
+                    "統括 dot への送信は /v2/coordinators/{coordinator}/messages を使う",
+                ));
+            }
+            let prepared = self.prepare_attachments(&request)?;
+            let text = prepared.text(&request.text);
+            // 今の状態で決める。作業中・判断待ちか、ためた発言が残っていれば、後ろに並べる。
+            self.pump_locked(runtime.as_mut());
+            let state = self.owned_session(id)?.state;
+            if is_ended(state) {
+                return Err(conflict(
+                    "このセッションは終わっているので送れない。続けるときは fork する",
+                ));
+            }
+            // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
+            let state = match state {
+                SessionState::Unknown => {
+                    self.revive_if_unknown(runtime.as_mut(), id)?;
+                    self.owned_session(id)?.state
+                }
+                state => state,
+            };
+            let target = deck_store::QueueTarget::Session(id.clone());
+            if super::send_queue::session_busy(state) || self.has_queued(&target)? {
+                let outcome = self.enqueue_message(target, &text, &request.idempotency_key)?;
+                self.mark_attachments_sent(&prepared);
+                return Ok((outcome, Vec::new()));
+            }
+            let outcome = runtime.send(id, &text).map_err(agent_error)?;
+            self.mark_attachments_sent(&prepared);
+            self.pump_locked(runtime.as_mut());
+            Ok((outcome, Vec::new()))
+        })?;
+        outcome.duplicate |= duplicate;
+        Ok(outcome)
+    }
+
+    pub fn interrupt_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let state = self.owned_session(id)?.state;
+        runtime.interrupt(id).map_err(agent_error)?;
+        // 起こす順番を待っているあいだの中断は、ためた発言も取り消す（起動の発言と同じ扱い）。
+        if state == SessionState::Queued {
+            self.drop_queue(&deck_store::QueueTarget::Session(id.clone()))?;
+        }
+        self.pump_locked(runtime.as_mut());
+        self.session(id)
+    }
+
+    /// 持っているプロセスがないセッション（終わったもの、前の実行が持っていた未確認のもの）を
+    /// 閉じる要求は、成功として今の状態を返す。
+    pub fn close_session(&self, id: &SessionId) -> Result<SessionResponse, ApiError> {
+        let mut runtime = lock(&self.runtime);
+        let session = self.owned_session(id)?;
+        let closed = runtime.close(id);
+        self.pump_locked(runtime.as_mut());
+        match closed {
+            Err(AgentError::NotOwned(_))
+                if is_ended(session.state) || session.state == SessionState::Unknown => {}
+            closed => closed.map_err(agent_error)?,
+        }
+        self.session(id)
+    }
+
+    pub fn add_binding(&self, request: BindingRequest) -> Result<WorkBinding, ApiError> {
+        let _writes = lock(&self.runtime);
+        let print = Self::fingerprint(SessionRoute::AddBinding, "", &request);
+        let (binding, _) = self.once(&request.idempotency_key, print, || {
+            let binding = request.binding.clone();
+            let inner = lock(&self.inner);
+            self.find_session(&inner, &binding.session)?;
+            check_target(&inner, &binding.target)?;
+            let events = if inner.store.state()?.bindings.contains(&binding) {
+                Vec::new()
+            } else {
+                vec![DeckEvent::BindingAdded(binding.clone())]
+            };
+            Ok((binding, events))
+        })?;
+        Ok(binding)
+    }
+
+    pub fn remove_binding(&self, request: BindingRequest) -> Result<WorkBinding, ApiError> {
+        let _writes = lock(&self.runtime);
+        let print = Self::fingerprint(SessionRoute::RemoveBinding, "", &request);
+        let (binding, _) = self.once(&request.idempotency_key, print, || {
+            let binding = request.binding.clone();
+            let state = lock(&self.inner).store.state()?;
+            if !state.bindings.contains(&binding)
+                || self.hidden_ids(&state).contains(&binding.session)
+            {
+                return Err(api_error(ApiErrorKind::NotFound, "その紐づけはない"));
+            }
+            let event = DeckEvent::BindingRemoved(binding.clone());
+            Ok((binding, vec![event]))
+        })?;
+        Ok(binding)
+    }
+}

@@ -1,0 +1,9 @@
+/* 企画の看板と、右の bot の欄 */
+.works-split { display: grid; grid-template-columns: minmax(0, 1fr) var(--width-list); gap: var(--space-6); align-items: start; }
+.works-center { display: flex; flex-direction: column; gap: var(--space-5); min-width: 0; }
+.works-center > .works-head { padding-right: var(--width-tools); margin-bottom: 0; }
+.works-center .works-name { font-weight: var(--weight-strong); }
+.works-stats { white-space: nowrap; }
+.works-back, .works-bot, .bot-close, .bot-backdrop, .col-switch { display: none; }
+.board-more { align-self: flex-start; margin-left: 0; font-size: var(--text-sm); color: var(--ink-subtle); }
+

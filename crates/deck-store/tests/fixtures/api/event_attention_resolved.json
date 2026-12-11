@@ -1,0 +1,18 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "answer": {
+        "data": {
+          "remember": false
+        },
+        "kind": "allow"
+      },
+      "id": "att-1",
+      "resolved_at": "2026-12-01T09:30:00Z",
+      "status": "answered"
+    },
+    "kind": "attention_resolved"
+  },
+  "rev": 1210
+}

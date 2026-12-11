@@ -1,0 +1,2441 @@
+{
+  "$defs": {
+    "AgentSession": {
+      "description": "Agent のセッション。",
+      "properties": {
+        "cli_version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "context_tokens": {
+          "description": "今のコンテキストの大きさ（引き継ぎの判定に使う）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "作業フォルダ（サービスの PC か端末の絶対パス）。サービスの中でだけ使い、HTTP の応答（状態・\n出来事・セッション）には入れない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck が起動するときに `claude --effort` に渡した値。省くのは、指定せず Claude Code の既定で\n起動したセッション、観測しているだけのセッション、この欄を保存する前のセッションである。"
+        },
+        "freshness": {
+          "$ref": "#/$defs/Freshness",
+          "description": "サービスが応答を作った時刻（`generated_at`）で判定した新しさ（[`Freshness::classify`]）。\n`stale` と `unobserved` の `state` は、画面で未確認として出す。\n\nクライアントは古い応答を表示し続けることがある（省データのモード、オフライン）。\n表示するときは [`Freshness::for_display`] に応答の `generated_at`（出来事なら\n[`crate::EventEnvelope::at`]）と今の時刻を渡し、応答が古ければ `fresh` を下げる。\nそのため `AgentSession` は単独で返さず、必ず時刻を持つ応答に入れて返す。"
+        },
+        "host": {
+          "$ref": "#/$defs/HostId"
+        },
+        "id": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "last_message_preview": {
+          "description": "最後の発言の先頭。一覧に出すための短い文。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionObservation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後の観測。"
+        },
+        "ownership": {
+          "$ref": "#/$defs/Ownership"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "fork・引き継ぎの元のセッション。"
+        },
+        "permission_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/Provider"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck が起動していない外部のセッションでは分からないことがある。"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "usage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageTotal"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "provider",
+        "ownership",
+        "state",
+        "freshness",
+        "host"
+      ],
+      "type": "object"
+    },
+    "AgentSettings": {
+      "description": "1つの先に保存した設定。`model` も `effort` もない値は、設定を消した（すべて継承に戻した）ことを表し、\nスナップショットの一覧には入らない。",
+      "properties": {
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "省くと継承する。"
+        },
+        "model": {
+          "description": "`claude --model` に渡す別名か ID。省くと継承する。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/SettingsTarget"
+        }
+      },
+      "required": [
+        "target"
+      ],
+      "type": "object"
+    },
+    "AllowAnswer": {
+      "properties": {
+        "remember": {
+          "description": "同じ種類の操作を、このセッションでは以後も許可する。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "remember"
+      ],
+      "type": "object"
+    },
+    "ApprovalMode": {
+      "enum": [
+        "auto",
+        "manual"
+      ],
+      "type": "string"
+    },
+    "AttentionAnswer": {
+      "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ChoiceAnswer"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AllowAnswer"
+            },
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DenyAnswer"
+            },
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DismissAnswer"
+            },
+            "kind": {
+              "const": "dismiss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AttentionDisplay": {
+      "description": "判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。",
+      "properties": {
+        "answer_summary": {
+          "description": "閉じた判断待ちの答えの要約。開いている間は省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "can_remember": {
+          "description": "許可するときに「以後も許可」を選べる。",
+          "type": "boolean"
+        },
+        "kind_label": {
+          "description": "種類の名前（「権限の確認」など）。",
+          "type": "string"
+        },
+        "permission_input": {
+          "description": "権限の確認の入力を読む形にしたもの。省いた入力は、省いたままの文字列。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommendation": {
+          "description": "推す選択肢の1行（「推奨：A（ほか1案）」）。推す選択肢がなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "一覧と詳細の題名。CLI の権限の確認はツール名を入れた問い、ほか（dot の書き込みの承認を含む）は\n`ask`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind_label",
+        "title",
+        "can_remember"
+      ],
+      "type": "object"
+    },
+    "AttentionId": {
+      "description": "判断待ちの ID。",
+      "type": "string"
+    },
+    "AttentionItem": {
+      "description": "判断待ち。",
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ask": {
+          "description": "何を聞いているか（画面にそのまま出す1〜2文）。",
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。"
+        },
+        "id": {
+          "$ref": "#/$defs/AttentionId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttentionKind"
+        },
+        "multi_select": {
+          "default": false,
+          "description": "`options` から複数を選べるか。1つの判断待ちは1つの問いにし、問いが複数あるときは判断待ちを分ける。",
+          "type": "boolean"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recommended": {
+          "description": "推す選択肢の添字。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resolved_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AttentionStatus"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "ask",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "AttentionKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "review_request",
+            "blocked"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "permission",
+          "description": "ツールを使ってよいかの確認（stream-json の `can_use_tool`）。`permission` を持つ。",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "選択肢から決めてほしいこと。",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "自由に答える質問。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionStatus": {
+      "enum": [
+        "open",
+        "answered",
+        "dismissed"
+      ],
+      "type": "string"
+    },
+    "AutoStart": {
+      "description": "前の Track がすべて終わったら、作業のセッションを自動で始める設定（[`Track::auto_start`]）。\n\n始めるのは1回だけで、結果を `started` に残す。もう一度始めるときは、依存を設定し直す\n（`POST /v2/tracks/{track}/after`）。",
+      "properties": {
+        "prompt": {
+          "description": "セッションに最初に送る指示。省くとサービスの既定の文（Issue を実装する）にする。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoStarted"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "始めた結果。まだ始めていなければ省く。"
+        }
+      },
+      "type": "object"
+    },
+    "AutoStarted": {
+      "description": "自動で始めた結果。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "始めようとした時刻。"
+        },
+        "error": {
+          "description": "始められなかった理由。始めたときは省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "始めたセッション。すでに動いているセッションがあって始めなかったときは、そのセッション。\n始められなかったときは省く。"
+        }
+      },
+      "required": [
+        "at"
+      ],
+      "type": "object"
+    },
+    "BindingTarget": {
+      "description": "セッションを紐づける先。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "kind": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorkRef"
+            },
+            "kind": {
+              "const": "work",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TrackId"
+            },
+            "kind": {
+              "const": "track",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BlockId": {
+      "description": "会話の中の省略した本文（ツールの入出力、添付）の ID。本文は別のルートで取る。",
+      "type": "string"
+    },
+    "CardBadge": {
+      "description": "文言と色を持つバッジ。",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "tone": {
+          "$ref": "#/$defs/CardTone"
+        }
+      },
+      "required": [
+        "label",
+        "tone"
+      ],
+      "type": "object"
+    },
+    "CardDisplay": {
+      "description": "カードに描く値。deck-service が計算し、画面は描くだけにする。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/CardBadge",
+          "description": "Agent のバッジ。`tone` はカード全体の色にも使い、判断待ちがあれば待ちの色にする。\n[`TrackCard::freshness`] が表示の時点で `fresh` のときに出す。"
+        },
+        "enqueue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GitHubItem"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "マージキューに入れられる PR（開いていて Draft でなく、キューを設定したリポジトリのもので、\nまだキューにない）。画面はこれがあるときだけ「キューに入れる」を出す。"
+        },
+        "issue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardIssue"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "つないだ最初の Issue。Issue のない Track では省く。"
+        },
+        "order": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardOrder"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "前の Track と後の Track。どちらもなければ省く。"
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardPr"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "つないだ PR。なければ省く。"
+        },
+        "queue": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardBadge"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "つないだ PR がマージキューで処理中なら、その状態（`キュー 2番目`、`本番に投入中` など）。"
+        },
+        "stale_agent": {
+          "$ref": "#/$defs/CardBadge",
+          "description": "観測が古くなったときの Agent のバッジ。"
+        },
+        "tags": {
+          "description": "出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tags",
+        "agent",
+        "stale_agent"
+      ],
+      "type": "object"
+    },
+    "CardIssue": {
+      "description": "カードから Issue を開く先。",
+      "properties": {
+        "number": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "url": {
+          "type": "string"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "取得した作業にある Issue なら、その作業。画面の中の作業の画面を開く。\nなければ `url`（GitHub のページ）を開く。"
+        }
+      },
+      "required": [
+        "number",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CardOrder": {
+      "description": "カードに描く、Track の前後のつながり。",
+      "properties": {
+        "after": {
+          "description": "前の Track（[`Track::after`] の順）。しまった Track と見つからない Track は除く。",
+          "items": {
+            "$ref": "#/$defs/CardOrderTrack"
+          },
+          "type": "array"
+        },
+        "badge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardBadge"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "前の Track を待っているか、自動で始めたかのバッジ。前の Track がなければ省く。"
+        },
+        "next": {
+          "description": "この Track を前に置いた、後の Track。",
+          "items": {
+            "$ref": "#/$defs/CardOrderTrack"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "after",
+        "next"
+      ],
+      "type": "object"
+    },
+    "CardOrderTrack": {
+      "description": "前後につながった Track 1つ。",
+      "properties": {
+        "done": {
+          "description": "終わったか（PR が merge された、PR がなく Done の列にある）。",
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        },
+        "track": {
+          "$ref": "#/$defs/TrackId"
+        }
+      },
+      "required": [
+        "track",
+        "title",
+        "done"
+      ],
+      "type": "object"
+    },
+    "CardPr": {
+      "description": "カードから PR を開く先（GitHub のページ）。",
+      "properties": {
+        "ci": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardBadge"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "CI の結果。検査がないとき、閉じた PR、状態を知らない PR では省く。"
+        },
+        "label": {
+          "description": "PR の状態と番号（`Draft #12` など）。",
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CardTone": {
+      "description": "カードのバッジの色の種類。実際の色は各画面が持つ。",
+      "oneOf": [
+        {
+          "enum": [
+            "idle",
+            "working",
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "観測がないか古い。",
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "人の操作を待っている。",
+          "type": "string"
+        }
+      ]
+    },
+    "ChoiceAnswer": {
+      "properties": {
+        "indexes": {
+          "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "indexes"
+      ],
+      "type": "object"
+    },
+    "CiState": {
+      "description": "PR の head の CI をまとめた結果。1つでも失敗していれば `failed`、次に実行中があれば `pending`。",
+      "enum": [
+        "pending",
+        "passed",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "Column": {
+      "description": "カンバンの列。",
+      "oneOf": [
+        {
+          "enum": [
+            "idea",
+            "todo",
+            "in_progress",
+            "done"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "preview",
+          "description": "PR と確認の手順がそろい、利用者のレビュー・動作確認を待つ。",
+          "type": "string"
+        }
+      ]
+    },
+    "CoordinatorId": {
+      "description": "統括 dot の ID。",
+      "type": "string"
+    },
+    "DenyAnswer": {
+      "properties": {
+        "message": {
+          "description": "Agent に返す理由。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "DismissAnswer": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "DocItem": {
+      "description": "企画の書類（Markdown）1つ。",
+      "properties": {
+        "path": {
+          "description": "企画の書類の置き場所から見た相対パス（`/` 区切り）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "DotApproval": {
+      "description": "1つの企画の設定。`manual` にない種類は「自動」。`manual` が空の値は、すべて「自動」に戻したことを\n表し、スナップショットの一覧には入らない。",
+      "properties": {
+        "manual": {
+          "description": "「手動」にした種類。[`DotWriteKind::ALL`] の順で、同じものは2つ入らない。",
+          "items": {
+            "$ref": "#/$defs/DotWriteKind"
+          },
+          "type": "array"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "project"
+      ],
+      "type": "object"
+    },
+    "DotWriteKind": {
+      "description": "dot の書き込みの種類。",
+      "oneOf": [
+        {
+          "const": "create_track",
+          "description": "Track を作る。",
+          "type": "string"
+        },
+        {
+          "const": "move_track",
+          "description": "Track の列を動かす。",
+          "type": "string"
+        },
+        {
+          "const": "start_session",
+          "description": "作業用のセッションを始める。",
+          "type": "string"
+        },
+        {
+          "const": "send_message",
+          "description": "セッションに送る。",
+          "type": "string"
+        }
+      ]
+    },
+    "Effort": {
+      "description": "推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "ExternalSession": {
+      "description": "Deck が観測しているだけのセッション。",
+      "properties": {
+        "source": {
+          "$ref": "#/$defs/ExternalSource"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    },
+    "ExternalSource": {
+      "description": "観測しているだけのセッションの観測元。",
+      "enum": [
+        "agents_cli",
+        "hook",
+        "transcript"
+      ],
+      "type": "string"
+    },
+    "FetchState": {
+      "oneOf": [
+        {
+          "enum": [
+            "fetching",
+            "ok"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "not_fetched",
+          "description": "まだ一度も取得していない。",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "最後の取得に失敗した。前回の値と `last_success_at` を残して出す。",
+          "type": "string"
+        }
+      ]
+    },
+    "Freshness": {
+      "description": "観測の新しさ。判定は [`Freshness::classify`] だけで行う。",
+      "oneOf": [
+        {
+          "const": "fresh",
+          "description": "観測から [`STALE_AFTER_SECS`] 秒未満。",
+          "type": "string"
+        },
+        {
+          "const": "stale",
+          "description": "観測から [`STALE_AFTER_SECS`] 秒以上たった。画面では未確認として出す。",
+          "type": "string"
+        },
+        {
+          "const": "unobserved",
+          "description": "観測がない、または観測の時刻が `now` より未来（時計のずれか壊れた記録）。",
+          "type": "string"
+        }
+      ]
+    },
+    "GitHubItem": {
+      "description": "GitHub の Issue か PR 1つ。Issue と PR は同じリポジトリの中で同じ番号の空間を使うので、\n（リポジトリ、番号）で1つに決まる。\n\nGitHub は owner とリポジトリの名前の大文字・小文字を区別しないので、作るときに小文字にそろえる\n（[`GitHubItem::new`]、JSON から読むときも同じ）。そろえないと、同じ Issue が別の項目として\nTrack の重なりの検査をすり抜ける。",
+      "properties": {
+        "number": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "repo",
+        "number"
+      ],
+      "type": "object"
+    },
+    "HostId": {
+      "description": "セッションが動くホスト（例: `deck-server`）。",
+      "type": "string"
+    },
+    "IdeaIssueSetting": {
+      "description": "企画の、下書きができたあとの Issue の作り方。[`ApprovalMode::Manual`] は利用者がボタンを押したとき\nだけ GitHub に書き、[`ApprovalMode::Auto`] は確認なしで書く。保存していない企画は手動\n（dot の書き込みの承認 [`crate::DotApproval`] とは別の設定で、既定も違う）。",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/ApprovalMode"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        }
+      },
+      "required": [
+        "project",
+        "mode"
+      ],
+      "type": "object"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "LaneHolder": {
+      "description": "区画と、それを持っている Track。",
+      "properties": {
+        "lane": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "track": {
+          "$ref": "#/$defs/TrackId"
+        }
+      },
+      "required": [
+        "lane",
+        "track",
+        "title"
+      ],
+      "type": "object"
+    },
+    "LaneLock": {
+      "description": "Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。\n\n作業を始めた Track は、選んだ PR が merge か close されるまで（PR がなければ Done の列に入るか\nしまうまで）、自分の区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる\n（共有の区画 `api`・`store.schema`・`docs`・`ci` も同じ）。",
+      "properties": {
+        "held": {
+          "description": "この Track が今持っている区画。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "waiting": {
+          "description": "ほかの Track が持っていて、空くのを待っている区画。",
+          "items": {
+            "$ref": "#/$defs/LaneHolder"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "LinkOrigin": {
+      "description": "つないだ経緯。",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "サービスが自動でつないだ（Issue から作った Track、Issue を閉じる PR など）。",
+          "type": "string"
+        },
+        {
+          "const": "manual",
+          "description": "利用者か dot が手でつないだ。",
+          "type": "string"
+        }
+      ]
+    },
+    "MergeQueueEntry": {
+      "description": "マージキューの1件。",
+      "properties": {
+        "base": {
+          "description": "merge する先のブランチ（設定の `base`。ふつうは `develop`）。",
+          "type": "string"
+        },
+        "enqueued_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "head_sha": {
+          "description": "承認した head。サービスが develop を取り込んだら、その結果の head に進める。",
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/MergeQueueEntryId"
+        },
+        "merge_sha": {
+          "description": "merge してできた develop のコミット。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "最後の動きか、止まった理由。画面にそのまま出す1行。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "position": {
+          "description": "待っている件の中の並び。小さいほど先で、画面はこの値の昇順に並べる。待っていない件では\n最後に待っていたときの値のまま残る。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pr": {
+          "$ref": "#/$defs/GitHubItem"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "requested_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CoordinatorId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "dot が頼んで利用者が許可した件なら、その dot。結果をその dot に知らせる。"
+        },
+        "state": {
+          "$ref": "#/$defs/MergeQueueState"
+        },
+        "title": {
+          "description": "PR の題（入れたときの値）。",
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "updating_from": {
+          "description": "develop を取り込んでいる途中なら、取り込む前の head。新しい head がこの head と develop を\n親に持つときだけ、承認した内容の続きとして受け取る。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "PR のページ。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "project",
+        "pr",
+        "title",
+        "url",
+        "base",
+        "head_sha",
+        "state",
+        "position",
+        "enqueued_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "MergeQueueEntryId": {
+      "description": "マージキューの1件の ID。サービスが `mq{入れた時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "MergeQueueState": {
+      "description": "マージキューの1件の状態。",
+      "oneOf": [
+        {
+          "const": "waiting",
+          "description": "キューで順番と CI を待っている。develop を取り込んでいる途中も含む。",
+          "type": "string"
+        },
+        {
+          "const": "merged",
+          "description": "develop に merge した。merge したあとの develop の CI と、本番投入を待っている。",
+          "type": "string"
+        },
+        {
+          "const": "deploying",
+          "description": "本番に入れている。",
+          "type": "string"
+        },
+        {
+          "const": "deployed",
+          "description": "本番に入った。本番投入を設定していないリポジトリでは、merge したところで終わる。",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "途中で止まった（CI の失敗、develop との衝突、承認のあとの push、本番の確認の失敗など）。\n理由は `message` にある。",
+          "type": "string"
+        },
+        {
+          "const": "removed",
+          "description": "利用者が外した。",
+          "type": "string"
+        }
+      ]
+    },
+    "ObservationSource": {
+      "description": "どこから観測したか。",
+      "oneOf": [
+        {
+          "const": "stream_json",
+          "description": "Deck が持つ `claude -p` の stream-json。",
+          "type": "string"
+        },
+        {
+          "const": "agents_cli",
+          "description": "`claude agents --json` の一覧。",
+          "type": "string"
+        },
+        {
+          "const": "hook",
+          "description": "Claude Code の hooks から届いた通知。",
+          "type": "string"
+        },
+        {
+          "const": "transcript",
+          "description": "会話の記録（JSONL）の取り込み。",
+          "type": "string"
+        },
+        {
+          "const": "github",
+          "description": "GitHub（`gh`）からの取得。",
+          "type": "string"
+        }
+      ]
+    },
+    "OwnedProcess": {
+      "description": "Deck が起動して持っているプロセス。無操作や上限で止めたあとは、止める前の `pid` のまま持つ。\nまだ起こしていない順番待ちでは、`pid` が 0。",
+      "properties": {
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "pid"
+      ],
+      "type": "object"
+    },
+    "Ownership": {
+      "description": "セッションを誰が持っているか。送信できるのは `owned` だけ。\n\n`external`（ターミナルや Remote Control で開いているもの）に送ると会話が枝分かれするので、\nサービスは送信を `forbidden` で断る。続けて送るときは fork した新しいセッションにする。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/OwnedProcess"
+            },
+            "kind": {
+              "const": "owned",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ExternalSession"
+            },
+            "kind": {
+              "const": "external",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PermissionRequest": {
+      "description": "権限の確認の中身。",
+      "properties": {
+        "block_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "入力の全文を `GET /v2/sessions/{session}/blocks/{block}` で取るための ID。"
+        },
+        "blocked_path": {
+          "description": "作業フォルダの外への書き込みなどで止められたパス。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_preview": {
+          "type": "string"
+        },
+        "request_id": {
+          "description": "CLI の `control_request` の ID。答えるときにサービスが使う。",
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_use_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request_id",
+        "tool_name",
+        "input_preview"
+      ],
+      "type": "object"
+    },
+    "PrRef": {
+      "description": "作業に対応する PR。",
+      "properties": {
+        "ci": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CiState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "開いている PR の CI。検査がないときと、閉じた PR では持たない。"
+        },
+        "head_sha": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "number": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "state": {
+          "$ref": "#/$defs/PrState"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "number",
+        "url",
+        "state"
+      ],
+      "type": "object"
+    },
+    "PrReview": {
+      "description": "PR の1つの head のレビューと判断。",
+      "properties": {
+        "base": {
+          "description": "merge する先のブランチ（マージキューの `base`）。",
+          "type": "string"
+        },
+        "entry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MergeQueueEntryId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "入れたマージキューの件。"
+        },
+        "head_sha": {
+          "description": "読んだ head。",
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/PrReviewId"
+        },
+        "judgment": {
+          "description": "キューに入れるかの判断の理由（どの決まりに当たったか、当たらなかったか）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "message": {
+          "description": "最後の動き（読めなかった理由など）。画面にそのまま出す1行。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pr": {
+          "$ref": "#/$defs/GitHubItem"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "review": {
+          "description": "レビュー担当の判断の理由。通さなかったときは直す点。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "state": {
+          "$ref": "#/$defs/PrReviewState"
+        },
+        "title": {
+          "description": "PR の題（読み始めたときの値）。",
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "url": {
+          "description": "PR のページ。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "project",
+        "pr",
+        "title",
+        "url",
+        "base",
+        "head_sha",
+        "state",
+        "started_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "PrReviewId": {
+      "description": "レビューの1件の ID。サービスが `rv{始めた時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "PrReviewState": {
+      "description": "レビューの1件の状態。",
+      "oneOf": [
+        {
+          "const": "reviewing",
+          "description": "独立したレビュー担当が読んでいる（読めなかったときの読み直し待ちも含む）。",
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "レビュー担当が通さなかった。直す点は `review` にある。新しい push で読み直す。",
+          "type": "string"
+        },
+        {
+          "const": "judging",
+          "description": "レビューを通した。決まり（`hold` ラベル、前の Track、本文の `前: #123`、二重）で、今キューに\n入れてよいかを確かめている。",
+          "type": "string"
+        },
+        {
+          "const": "held",
+          "description": "決まりに当たるので今は入れない。理由は `judgment` にあり、外れたら入れる。",
+          "type": "string"
+        },
+        {
+          "const": "enqueued",
+          "description": "マージキューに入れた。ここから先はマージキューの件（`entry`）。",
+          "type": "string"
+        },
+        {
+          "const": "closed",
+          "description": "読み終わる前に PR が閉じられたか、Draft に戻った。",
+          "type": "string"
+        }
+      ]
+    },
+    "PrState": {
+      "enum": [
+        "draft",
+        "open",
+        "merged",
+        "closed"
+      ],
+      "type": "string"
+    },
+    "Priority": {
+      "description": "優先度（GitHub のタグ `priority:1/2/3`）。",
+      "enum": [
+        "p1",
+        "p2",
+        "p3"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "ProjectKind": {
+      "description": "企画の種類。定義の順が、画面に並べる順になる。",
+      "oneOf": [
+        {
+          "const": "personal",
+          "description": "個人開発",
+          "type": "string"
+        },
+        {
+          "const": "research",
+          "description": "研究",
+          "type": "string"
+        },
+        {
+          "const": "hardware",
+          "description": "ハードを伴う",
+          "type": "string"
+        },
+        {
+          "const": "pcb",
+          "description": "基板実装。付けた企画には [`ProjectKind::Hardware`] も付く。",
+          "type": "string"
+        }
+      ]
+    },
+    "ProjectSummary": {
+      "description": "企画（上の層のカード）。",
+      "properties": {
+        "active": {
+          "description": "企画の層の Active か非アクティブか。`POST /v2/projects/{project}/active` で切り替える。\n既定は Active。",
+          "type": "boolean"
+        },
+        "column": {
+          "$ref": "#/$defs/Column",
+          "description": "設定の列。企画の層は [`ProjectSummary::active`] で分けるので、画面はこの値で並べない。\n古いアプリが読めなくならないように残している。"
+        },
+        "icon_version": {
+          "description": "アイコンの版（画像の内容から作る16進の文字列）。アイコンがなければ持たない。\n画像は `GET /v2/projects/{project}/icon?v=<版>` で取る。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "kinds": {
+          "description": "利用者が付けた種類のタグ。定義の順で、重複はない。\n`POST /v2/projects/{project}/kinds` で置き換える。",
+          "items": {
+            "$ref": "#/$defs/ProjectKind"
+          },
+          "type": "array"
+        },
+        "name": {
+          "type": "string"
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "repos": {
+          "items": {
+            "$ref": "#/$defs/RepoRef"
+          },
+          "type": "array"
+        },
+        "tags": {
+          "description": "取得元（設定）の自由なタグ。企画の色には使わない。",
+          "items": {
+            "$ref": "#/$defs/Tag"
+          },
+          "type": "array"
+        },
+        "tone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectTone"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "[`ProjectSummary::kinds`] から決めた色。種類がなければ持たない。"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "column",
+        "active"
+      ],
+      "type": "object"
+    },
+    "ProjectTone": {
+      "description": "企画の種類から決めた色。",
+      "properties": {
+        "mix": {
+          "$ref": "#/$defs/ThemeColor",
+          "description": "タグを混ぜた1色。"
+        },
+        "parts": {
+          "description": "タグごとの色。[`ProjectSummary::kinds`] と同じ順。",
+          "items": {
+            "$ref": "#/$defs/ThemeColor"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "mix",
+        "parts"
+      ],
+      "type": "object"
+    },
+    "Provider": {
+      "description": "セッションの提供元。",
+      "oneOf": [
+        {
+          "enum": [
+            "claude_code"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "codex",
+          "description": "過去に保存した Codex の紐づけを読むためだけに残す。新しくは起動しない。",
+          "type": "string"
+        }
+      ]
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "Rev": {
+      "description": "サービスの全体の版番号。画面に出る値が変わるたびに1つ増える（いつ上げるかは `api.rs` の\n「版番号（rev）を上げるとき」）。\n\nスナップショットの `ETag`、出来事のストリームの `since` と SSE の `id:` に使う。\nAPI の整数で `i64` を使うのは、これと [`crate::UsageTotal`] だけ。typeshare は `i64` をそのままでは受けないので、\nJS で正確に表せる 54 ビットの範囲（`I54`）として書き出す。",
+      "format": "int64",
+      "type": "integer"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "SessionObservation": {
+      "description": "セッションの1回の観測。名前を `Observation` にしないのは、Swift の Observation フレームワーク\n（`@Observable`）と型の名前がぶつかるため。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "source": {
+          "$ref": "#/$defs/ObservationSource"
+        }
+      },
+      "required": [
+        "at",
+        "source"
+      ],
+      "type": "object"
+    },
+    "SessionRole": {
+      "description": "セッションの役割。",
+      "oneOf": [
+        {
+          "const": "work",
+          "description": "作業用。Issue の worktree で実装・調査する。",
+          "type": "string"
+        },
+        {
+          "const": "chat",
+          "description": "普通の会話用。相談・壁打ちに使い、ツールを絞ってリポジトリを書き換えない。",
+          "type": "string"
+        },
+        {
+          "const": "coordinator",
+          "description": "統括 dot。",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionState": {
+      "description": "セッションの状態。`idle` は完了ではない。",
+      "oneOf": [
+        {
+          "const": "queued",
+          "description": "同時に動かせるプロセスの上限に達していて、起こす順番を待っている。",
+          "type": "string"
+        },
+        {
+          "const": "working",
+          "description": "ターンを処理している（stream-json の `running`）。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_permission",
+          "description": "権限の確認を待っている（`requires_action`）。判断待ちが1つ以上開いている。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_input",
+          "description": "利用者の入力を待っている（質問への回答など）。",
+          "type": "string"
+        },
+        {
+          "const": "idle",
+          "description": "次の送信を待っている（`idle`）。作業の完了を意味しない。",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "中断でターンを止めた。セッションは続けて使える。",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "プロセスが正常に終わった。",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "エラーで終わった。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "観測がない、または解釈できない。",
+          "type": "string"
+        }
+      ]
+    },
+    "SettingsTarget": {
+      "description": "設定を持つ先。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "kind": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SessionId"
+            },
+            "kind": {
+              "const": "session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SourceKind": {
+      "description": "取得元。",
+      "oneOf": [
+        {
+          "enum": [
+            "github",
+            "claude_code"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "github_projects",
+          "description": "GitHub Projects の Status の取得と、列の書き込み。",
+          "type": "string"
+        }
+      ]
+    },
+    "SourceStatus": {
+      "description": "取得元ごとの状態。取得中や失敗しても前回の表示を残し、最終取得時刻を出すために使う。",
+      "properties": {
+        "held_writes": {
+          "description": "GitHub Projects への書き込みを止めている間の、送っていない変更の件数。止めていなければ、\nこの欄はない。取得の失敗（`state`）とは別に扱う。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_success_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/SourceKind"
+        },
+        "state": {
+          "$ref": "#/$defs/FetchState"
+        }
+      },
+      "required": [
+        "source",
+        "state"
+      ],
+      "type": "object"
+    },
+    "Tag": {
+      "description": "企画と作業に付けるタグ。",
+      "type": "string"
+    },
+    "TextAnswer": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ThemeColor": {
+      "description": "配色ごとの色。どちらも `#rrggbb`。",
+      "properties": {
+        "dark": {
+          "type": "string"
+        },
+        "light": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "dark",
+        "light"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "Track": {
+      "description": "Track。保存するのはこの値だけで、カードの残りの欄はサービスが読むときに計算する。\n\n消さずに、しまう（`archived_at`）。しまった Track は一覧（`StateSnapshot::tracks`）から外れ、\nつないでいた Issue・PR はほかの Track に入れてよくなる。行と出来事の記録は残る。",
+      "properties": {
+        "after": {
+          "description": "前の Track（この Track より先に終わらせるもの）。指定した順。\n前の Track が終わる（PR が merge される）まで、この Track は待つ（[`TrackCard`] の `display`）。",
+          "items": {
+            "$ref": "#/$defs/TrackId"
+          },
+          "type": "array"
+        },
+        "archived_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "しまった時刻。しまっていなければ省く。"
+        },
+        "auto_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AutoStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "前の Track がすべて終わったら、作業のセッションを自動で始める設定。始めないなら省く。"
+        },
+        "column": {
+          "$ref": "#/$defs/Column"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "id": {
+          "$ref": "#/$defs/TrackId"
+        },
+        "lanes": {
+          "description": "作業で触る区画（企画のリポジトリの区画の表にある名前）。決めていなければ省く。\n同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "links": {
+          "description": "つないだ順。",
+          "items": {
+            "$ref": "#/$defs/TrackLink"
+          },
+          "type": "array"
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "tags": {
+          "items": {
+            "$ref": "#/$defs/Tag"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "id",
+        "project",
+        "title",
+        "column",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "TrackCard": {
+      "description": "看板のカード（`StateSnapshot::tracks`）。保存せず、deck-service が応答を作るときに計算する。\n画面はこの値を描くだけにする。",
+      "properties": {
+        "activity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "紐づいたセッションの状態から選んだ1つ（[`TrackCard::pick_activity`]）。セッションがなければ省く。"
+        },
+        "display": {
+          "$ref": "#/$defs/CardDisplay",
+          "default": {
+            "agent": {
+              "label": "Agent 未着手",
+              "tone": "unknown"
+            },
+            "stale_agent": {
+              "label": "Agent 未着手",
+              "tone": "unknown"
+            },
+            "tags": []
+          },
+          "description": "カードに描く値（タグ、Issue と PR の行き先、Agent の表示）。"
+        },
+        "freshness": {
+          "$ref": "#/$defs/Freshness",
+          "description": "`activity` の元にした観測の新しさ。応答を作った時刻（`generated_at`）で判定した値で、\n古い応答を出すときは [`Freshness::for_display`] で下げる。"
+        },
+        "lane_lock": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneLock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "区画のロックの状態。区画を持っておらず、待ってもいなければ省く。"
+        },
+        "observed_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`freshness` の元にした、いちばん新しい観測の時刻。観測がなければ省く。"
+        },
+        "open_attention": {
+          "description": "Track の Issue・PR・セッションに開いている判断待ちの数。0 より大きければ判断待ちとして出す。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "つないだ PR のうち、開いているものか、いちばん新しいもの。"
+        },
+        "sort_key": {
+          "description": "列の中の並び。画面はこの文字列の昇順（バイト順）に並べるだけにする。",
+          "type": "string"
+        },
+        "track": {
+          "$ref": "#/$defs/Track"
+        }
+      },
+      "required": [
+        "track",
+        "freshness",
+        "open_attention",
+        "sort_key"
+      ],
+      "type": "object"
+    },
+    "TrackId": {
+      "description": "Track（Issue・PR・書類・会話をまとめた単位）の ID。サービスが\n`tr{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    },
+    "TrackItem": {
+      "description": "Track に入れるもの。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GitHubItem"
+            },
+            "kind": {
+              "const": "issue",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/GitHubItem"
+            },
+            "kind": {
+              "const": "pr",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DocItem"
+            },
+            "kind": {
+              "const": "doc",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TrackLink": {
+      "description": "Track につないだもの1つ。",
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/TrackItem"
+        },
+        "origin": {
+          "$ref": "#/$defs/LinkOrigin"
+        }
+      },
+      "required": [
+        "item",
+        "origin"
+      ],
+      "type": "object"
+    },
+    "Truncation": {
+      "description": "本文を短くしたときの情報。",
+      "properties": {
+        "shown_chars": {
+          "description": "送った文字数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "元の本文の大きさ（バイト）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shown_chars",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "UsageTotal": {
+      "description": "セッションの累計のトークンと費用。ターンを重ねると `u32` を超えうるので、[`crate::Rev`] と同じく\n`i64` を 54 ビットの範囲（`I54`）として書き出す。",
+      "properties": {
+        "cache_read_tokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "cost_usd": {
+          "format": "double",
+          "type": "number"
+        },
+        "input_tokens": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "output_tokens": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cost_usd"
+      ],
+      "type": "object"
+    },
+    "WorkBinding": {
+      "description": "企画・作業とセッションの紐づけ。1つのセッションを複数の先に紐づけてよい（統括 dot など）。",
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "target": {
+          "$ref": "#/$defs/BindingTarget"
+        }
+      },
+      "required": [
+        "target",
+        "session"
+      ],
+      "type": "object"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    },
+    "WorkSummary": {
+      "description": "作業（下の層のカード）。判断待ちの有無はここに持たず、[`StateSnapshot::attention`] から出す。",
+      "properties": {
+        "column": {
+          "$ref": "#/$defs/Column"
+        },
+        "pr": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "priority": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Priority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "items": {
+            "$ref": "#/$defs/Tag"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "work": {
+          "$ref": "#/$defs/WorkRef"
+        }
+      },
+      "required": [
+        "work",
+        "title",
+        "column"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "全体のスナップショット（`GET /v2/state`）。\n\nHTTP では `ETag: \"<rev>\"` を付け、`If-None-Match` が同じなら本文なしの 304 を返す。\n続きの変化は `GET /v2/events?since=<rev>` で受ける。",
+  "properties": {
+    "agent_settings": {
+      "description": "企画とセッションに保存した、モデルと推論の強さの設定。設定がない先は入らない。",
+      "items": {
+        "$ref": "#/$defs/AgentSettings"
+      },
+      "type": "array"
+    },
+    "attention": {
+      "description": "開いている判断待ち。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    },
+    "bindings": {
+      "items": {
+        "$ref": "#/$defs/WorkBinding"
+      },
+      "type": "array"
+    },
+    "dot_approvals": {
+      "description": "dot の書き込みを「手動」にした企画の設定。すべて「自動」の企画は入らない。",
+      "items": {
+        "$ref": "#/$defs/DotApproval"
+      },
+      "type": "array"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "idea_issue_settings": {
+      "description": "Idea を Issue にするときの設定が「自動」の企画。ない企画は「手動」。",
+      "items": {
+        "$ref": "#/$defs/IdeaIssueSetting"
+      },
+      "type": "array"
+    },
+    "merge_queue": {
+      "description": "マージキュー。続いている件のすべてと、終わった件の新しいもの（[`MERGE_QUEUE_RECENT`] 件まで）。\n1件もなければ省く。",
+      "items": {
+        "$ref": "#/$defs/MergeQueueEntry"
+      },
+      "type": "array"
+    },
+    "pr_reviews": {
+      "description": "マージキューの前のレビューと判断。PR ごとに一番新しい件のうち、続いている件と差し戻した件の\nすべてと、終わった件の新しいもの（[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。",
+      "items": {
+        "$ref": "#/$defs/PrReview"
+      },
+      "type": "array"
+    },
+    "projects": {
+      "items": {
+        "$ref": "#/$defs/ProjectSummary"
+      },
+      "type": "array"
+    },
+    "rev": {
+      "$ref": "#/$defs/Rev"
+    },
+    "sessions": {
+      "items": {
+        "$ref": "#/$defs/AgentSession"
+      },
+      "type": "array"
+    },
+    "sources": {
+      "items": {
+        "$ref": "#/$defs/SourceStatus"
+      },
+      "type": "array"
+    },
+    "tracks": {
+      "description": "看板のカード。Track が1つもなければ省く。",
+      "items": {
+        "$ref": "#/$defs/TrackCard"
+      },
+      "type": "array"
+    },
+    "works": {
+      "items": {
+        "$ref": "#/$defs/WorkSummary"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "rev",
+    "generated_at",
+    "projects",
+    "works",
+    "sessions",
+    "bindings",
+    "attention",
+    "sources"
+  ],
+  "title": "StateSnapshot",
+  "type": "object"
+}

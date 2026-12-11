@@ -1,0 +1,406 @@
+//! 案C の左の欄（企画の一覧と、判断待ち・Idea などの入口）と、スマホ幅の下のタブ。
+//!
+//! 今までの歯車のメニューの中身は左の欄の「その他」に移す。スマホ幅では左の欄を畳み、
+//! 下のタブ（Deck・判断待ち・Idea・その他）にする。
+
+use leptos::prelude::*;
+
+use crate::base::Connection;
+use crate::browser;
+use crate::cards::{self, ProjectCard};
+use crate::route::{self, Page, Tab};
+use crate::sync::Shared;
+use crate::view::cloud::CloudMenu;
+use crate::view::devices::DeviceMenu;
+use crate::view::icons::{
+    bot_icon, bulb_icon, chevron_icon, grid_icon, inbox_icon, more_icon, pulse_icon, sidebar_icon,
+};
+use crate::view::parts::{IconSize, ProjectIcon};
+use crate::view::saver::SaverSwitch;
+use crate::view::time::{now, utc_offset_secs};
+
+/// 開いている判断待ちの数。
+fn waiting_count(shared: Shared) -> Memo<usize> {
+    Memo::new(move |_| {
+        shared
+            .snapshot
+            .with(|s| s.as_ref().map_or(0, |s| s.attention.len()))
+    })
+}
+
+/// 件数の札。0 なら出さない。
+fn count_badge(count: Memo<usize>, class: &'static str) -> impl IntoView {
+    move || {
+        let n = count.get();
+        (n > 0).then(|| view! { <span class=class>{n}</span> })
+    }
+}
+
+/// 畳み状態1つ。ブラウザに覚え、開き直しても保つ。
+#[derive(Clone, Copy)]
+struct Fold {
+    part: &'static str,
+    on: RwSignal<bool>,
+}
+
+impl Fold {
+    fn new(part: &'static str) -> Self {
+        Self {
+            part,
+            on: RwSignal::new(browser::stored_nav_collapsed(part)),
+        }
+    }
+
+    fn toggle(self) {
+        let next = !self.on.get_untracked();
+        browser::store_nav_collapsed(self.part, next);
+        self.on.set(next);
+    }
+}
+
+/// 節の見出し。押すと、その節の中身を畳む・開く。バー全体を畳んでいる間は出さない。
+#[component]
+fn SectionHead(
+    fold: Fold,
+    name: &'static str,
+    key: &'static str,
+    href: Option<&'static str>,
+) -> impl IntoView {
+    view! {
+        <div class="nav-section-head">
+            {href.map(|href| view! {
+                <a class="nav-heading" href=href title="企画の一覧">{name}</a>
+            })}
+            {href.is_none().then(|| view! { <span class="nav-heading">{name}</span> })}
+            <button
+                type="button"
+                class="nav-fold"
+                class:folded=move || fold.on.get()
+                title=format!("{name}を畳む・開く")
+                aria-label=format!("{name}を畳む・開く")
+                aria-expanded=move || (!fold.on.get()).to_string()
+                data-ui="nav-section-toggle"
+                data-ui-key=key
+                on:click=move |_| fold.toggle()
+            >
+                {chevron_icon()}
+            </button>
+        </div>
+    }
+}
+
+/// 左の欄。広い画面ではどの画面でも左に置く。
+/// 全体を畳むとアイコンだけの細い帯になり、企画の一覧と入口の節は個別にも畳める。
+#[component]
+pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
+    let Shared { snapshot, mode, .. } = shared;
+    let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
+    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(cards::board)));
+    let active = Memo::new(move |_| {
+        board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
+    });
+    let inactive = Memo::new(move |_| board.with(|b| b.as_ref().map_or(0, |b| b.inactive.len())));
+    let current = Memo::new(move |_| page.with(|p| p.project().map(|id| id.0.clone())));
+    let tab = Signal::derive(move || page.with(Page::tab));
+    let waiting = waiting_count(shared);
+    let more = RwSignal::new(false);
+    let bar = Fold::new("bar");
+    let projects_fold = Fold::new("projects");
+    let entries_fold = Fold::new("entries");
+
+    let link = move |target: Tab,
+                     key: &'static str,
+                     href: &'static str,
+                     icon: AnyView,
+                     name: &'static str,
+                     badge: Option<AnyView>| {
+        let on = move || tab.get() == target;
+        view! {
+            <a
+                class="nav-link"
+                class:on=on
+                href=href
+                title=name
+                aria-label=name
+                aria-current=move || on().then_some("page")
+                data-ui="nav-link"
+                data-ui-key=key
+            >
+                {icon}
+                <span class="nav-label">{name}</span>
+                {badge}
+            </a>
+        }
+    };
+
+    view! {
+        <nav
+            class="deck-nav"
+            class:collapsed=move || bar.on.get()
+            aria-label="企画と入口"
+            data-ui="deck-nav"
+        >
+            <button
+                type="button"
+                class="nav-link nav-bar-toggle"
+                title=move || if bar.on.get() { "左のバーを開く" } else { "左のバーを畳む" }
+                aria-label=move || if bar.on.get() { "左のバーを開く" } else { "左のバーを畳む" }
+                aria-expanded=move || (!bar.on.get()).to_string()
+                data-ui="nav-toggle"
+                on:click=move |_| bar.toggle()
+            >
+                {sidebar_icon()}
+                <span class="nav-label">"バーを畳む"</span>
+            </button>
+            <a class="nav-link nav-home" href=route::HOME_HREF title="企画の一覧" aria-label="企画の一覧" data-ui="nav-home">
+                {grid_icon()}
+            </a>
+            <SectionHead fold=projects_fold name="企画" key="projects" href=Some(route::HOME_HREF) />
+            <div class="nav-section" class:folded=move || projects_fold.on.get()>
+            <ul class="nav-projects" aria-label="Active の企画">
+                <For
+                    each=move || active.get()
+                    key=|card| card.clone()
+                    children=move |card| view! { <NavProject card=card current=current show_icon=show_icons /> }
+                />
+            </ul>
+            {move || match board.with(Option::is_some) {
+                false => Some(view! { <p class="weak nav-note">"読み込み中…"</p> }.into_any()),
+                true => (inactive.get() > 0).then(|| view! {
+                    <a class="nav-note nav-inactive" href=route::HOME_HREF>
+                        {format!("Inactive の企画 {} 件", inactive.get())}
+                    </a>
+                }.into_any()),
+            }}
+            </div>
+            <hr class="nav-rule" />
+            <SectionHead fold=entries_fold name="入口" key="entries" href=None />
+            <div class="nav-section" class:folded=move || entries_fold.on.get()>
+            {link(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち",
+                Some(count_badge(waiting, "nav-count").into_any()))}
+            {link(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None)}
+            {link(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None)}
+            {link(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent", None)}
+            <button
+                type="button"
+                class="nav-link nav-more-toggle"
+                class:on=move || more.get()
+                aria-expanded=move || more.get().to_string()
+                data-ui="nav-more"
+                on:click=move |_| more.update(|open| *open = !*open)
+            >
+                {more_icon()}
+                <span class="nav-label">"その他"</span>
+            </button>
+            <Show when=move || more.get()>
+                <div class="nav-more menu-body">
+                    <MoreMenu shared=shared page=page with_main=false on_pick=Callback::new(|()| ()) />
+                </div>
+            </Show>
+            </div>
+        </nav>
+    }
+}
+
+/// 左の欄の企画1つ。名前、判断待ちの数、進みの横棒。
+#[component]
+fn NavProject(
+    card: ProjectCard,
+    current: Memo<Option<String>>,
+    show_icon: Memo<bool>,
+) -> impl IntoView {
+    let ProjectCard {
+        id,
+        name,
+        href,
+        icon_url,
+        attention,
+        columns,
+        ..
+    } = card;
+    let progress = columns.progress();
+    let key = id.clone();
+    let label = name.clone();
+    let hover = format!("{} · Done {} / {}", name, columns.done, columns.total());
+    let on = move || current.with(|c| c.as_deref() == Some(id.as_str()));
+    view! {
+        <li>
+            <a
+                class="nav-project"
+                class:on=on.clone()
+                href=href
+                aria-current=move || on().then_some("page")
+                data-ui="nav-project"
+                data-ui-key=key
+                title=hover
+                aria-label=label
+            >
+                <span class="nav-project-head">
+                    <ProjectIcon name=name.clone() url=icon_url size=IconSize::Small show_image=show_icon />
+                    <span class="nav-project-name">{name}</span>
+                    {(attention > 0).then(|| view! {
+                        <span class="nav-count nav-count-warn" title="判断待ち">{attention}</span>
+                    })}
+                </span>
+                {progress_bar(progress)}
+            </a>
+        </li>
+    }
+}
+
+/// 進みの横棒。`progress` は 0〜100。
+pub fn progress_bar(progress: u32) -> impl IntoView {
+    view! {
+        <span class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=progress.to_string()>
+            <i style=format!("--progress: {progress}%")></i>
+        </span>
+    }
+}
+
+/// 「その他」の中身。今までの歯車のメニューの中身（全体の画面、端末、通信と取得）。
+/// `with_main` のときは、左の欄に並べている全体の流れと Agent も入れる（スマホ幅の下のタブ用）。
+#[component]
+pub fn MoreMenu(
+    shared: Shared,
+    page: Signal<Page>,
+    with_main: bool,
+    /// 行き先を選んだとき。下のタブの欄を閉じるのに使う。
+    on_pick: Callback<()>,
+) -> impl IntoView {
+    let Shared {
+        snapshot,
+        connection,
+        ..
+    } = shared;
+    let tab = Signal::derive(move || page.with(Page::tab));
+    let current = Memo::new(move |_| page.with(|p| p.project().cloned()));
+    let github = Memo::new(move |_| {
+        snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| cards::github_fetched(s, now(), utc_offset_secs()))
+        })
+    });
+    let menu_link =
+        move |target: Tab, key: &'static str, href: &'static str, name: &'static str| {
+            let on = move || tab.get() == target;
+            view! {
+                <a
+                    href=href
+                    class:on=on
+                    aria-current=move || on().then_some("page")
+                    on:click=move |_| on_pick.run(())
+                    data-ui="menu-link"
+                    data-ui-key=key
+                >
+                    {name}
+                </a>
+            }
+        };
+    view! {
+        {move || current.get().map(|project| view! {
+            <section>
+                <h2>"この企画"</h2>
+                <a href=route::settings_href(&project) on:click=move |_| on_pick.run(())>"企画の設定"</a>
+            </section>
+        })}
+        <section>
+            <h2>"全体"</h2>
+            {with_main.then(|| view! {
+                {menu_link(Tab::Timeline, "timeline", route::TIMELINE_HREF, "全体の流れ")}
+                {menu_link(Tab::Agents, "agents", route::AGENTS_HREF, "Agent")}
+            })}
+            {menu_link(Tab::Reading, "reading", route::READING_HREF, "Issue と PR")}
+            {menu_link(Tab::Models, "models", route::MODELS_HREF, "モデルと推論")}
+            {menu_link(Tab::Orca, "orca", route::ORCA_HREF, "Orca")}
+            {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
+        </section>
+        <DeviceMenu />
+        <CloudMenu snapshot=shared.snapshot />
+        <section>
+            <h2>"通信と取得"</h2>
+            <SaverSwitch shared=shared />
+            <p class="menu-line">
+                {move || match connection.get() {
+                    Connection::Connecting => view! { <span class="link-state">"接続中"</span> }.into_any(),
+                    Connection::Online => view! { <span class="link-state online">"接続"</span> }.into_any(),
+                    Connection::Offline(_) => view! {
+                        <span class="link-state offline">
+                            {move || retry_label(shared.retry_in.get())}
+                        </span>
+                    }.into_any(),
+                }}
+                {move || github.get().map(|text| view! { <span class="weak">{text}</span> })}
+            </p>
+        </section>
+    }
+}
+
+/// スマホ幅の下のタブ。Deck・判断待ち・Idea・その他。その他は下から欄を開く。
+#[component]
+pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
+    let tab = Signal::derive(move || page.with(Page::tab));
+    let waiting = waiting_count(shared);
+    let sheet = RwSignal::new(false);
+    Effect::new(move |_| {
+        page.track();
+        sheet.set(false);
+    });
+    let more_on = Memo::new(move |_| {
+        sheet.get() || !matches!(tab.get(), Tab::Deck | Tab::Attention | Tab::Ideas)
+    });
+    let item = move |target: Tab,
+                     key: &'static str,
+                     href: &'static str,
+                     icon: AnyView,
+                     name: &'static str,
+                     badge: Option<AnyView>| {
+        let on = move || !sheet.get() && tab.get() == target;
+        view! {
+            <a
+                class="tab-item"
+                class:on=on
+                href=href
+                aria-current=move || on().then_some("page")
+                data-ui="tab-item"
+                data-ui-key=key
+            >
+                <span class="tab-icon">{icon}{badge}</span>
+                <span class="tab-label">{name}</span>
+            </a>
+        }
+    };
+    view! {
+        <Show when=move || sheet.get()>
+            <div class="sheet-backdrop" on:click=move |_| sheet.set(false)></div>
+            <div class="sheet menu-body" role="dialog" aria-label="その他">
+                <MoreMenu shared=shared page=page with_main=true on_pick=Callback::new(move |()| sheet.set(false)) />
+            </div>
+        </Show>
+        <nav class="tab-bar" aria-label="タブ" data-ui="tab-bar">
+            {item(Tab::Deck, "deck", route::HOME_HREF, grid_icon().into_any(), "Deck", None)}
+            {item(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち",
+                Some(count_badge(waiting, "tab-count").into_any()))}
+            {item(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None)}
+            <button
+                type="button"
+                class="tab-item"
+                class:on=move || more_on.get()
+                aria-expanded=move || sheet.get().to_string()
+                data-ui="tab-item"
+                data-ui-key="more"
+                on:click=move |_| sheet.update(|open| *open = !*open)
+            >
+                <span class="tab-icon">{more_icon()}</span>
+                <span class="tab-label">"その他"</span>
+            </button>
+        </nav>
+    }
+}
+
+/// その他の欄に出す、つながっていないときの状態。待っていれば次に試すまでの秒数を添える。
+fn retry_label(retry_in: Option<u32>) -> String {
+    match retry_in {
+        Some(n) => format!("オフライン（{n}秒後につなぎ直す）"),
+        None => "つなぎ直している".to_owned(),
+    }
+}

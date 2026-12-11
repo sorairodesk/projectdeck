@@ -1,0 +1,1188 @@
+//! 試験の共通部品。サービスを立てる harness と、区画をまたいで使う補助。
+
+pub use axum::Router;
+pub use axum::body::Body;
+pub use axum::http::{Request, StatusCode, header};
+pub use axum::response::Response;
+pub use deck_agent::DotPolicy;
+pub use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, RuntimeCall};
+pub use deck_agent::{
+    AgentError, AgentRuntime, ImageInput, LaunchSpec, PermissionDecision, PoolLimits, ProcessPool,
+    RemoteHost, SshKeys, StartFrom, StartedSession,
+};
+pub use deck_api::*;
+pub use deck_service::{
+    CLOUD_MCP_PATH, Clock, CloudAccess, DUET_MCP_PATH, DefaultModels, Deps, DeviceSettings,
+    Devices, DotSettings, GLOBAL_COORDINATOR, HostMonitor, HostProbe, HostSample, ProcRow,
+    RemoteDevice, Service, cloud_router, mcp_router, router, router_with_web,
+};
+pub use deck_sources::fake::{FakeAgentSource, FakeWorkSource};
+pub use deck_sources::{
+    AgentSource, CommandOutput, CommandRunner, Exclusions, Fetched, GhAccounts, GitHubBoard,
+    GitHubIssueWriter, ProjectConfig, SourceError, TranscriptReader, WorkSource,
+};
+pub use deck_store::fake::MemoryStore;
+pub use deck_store::{
+    BoardRef, BoardSyncStore, DeckStore, IconStore, IdeaStore, SqliteStore, StoreLocation,
+};
+pub use http_body_util::BodyExt;
+pub use serde::Serialize;
+pub use serde::de::DeserializeOwned;
+pub use std::collections::{HashMap, VecDeque};
+pub use std::io::Read;
+pub use std::path::PathBuf;
+pub use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+pub use std::sync::{Arc, Mutex};
+pub use std::time::Duration;
+pub use tower::ServiceExt;
+
+pub const T0: i64 = 1_796_117_400;
+
+pub fn at(unix_secs: i64) -> Timestamp {
+    Timestamp::from_unix_secs(unix_secs).unwrap()
+}
+
+pub struct TestClock(pub AtomicI64);
+
+impl Clock for TestClock {
+    fn now(&self) -> Timestamp {
+        at(self.0.load(Ordering::SeqCst))
+    }
+}
+
+#[derive(Default)]
+pub struct RuntimeState {
+    /// 起動しても出来事を出さない（保存に失敗してセッションが残らない場合の代わり）。
+    pub silent_start: bool,
+    pub fake: FakeAgentRuntime,
+    pub pending: VecDeque<DeckEvent>,
+    pub seq: u32,
+    /// 別の端末で起動したセッションの端末。終えたときの出来事にも付ける。
+    pub hosts: HashMap<SessionId, HostId>,
+}
+
+/// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
+#[derive(Clone, Default)]
+pub struct TestRuntime(pub Arc<Mutex<RuntimeState>>);
+
+impl TestRuntime {
+    pub fn push(&self, event: DeckEvent) {
+        self.0.lock().unwrap().pending.push_back(event);
+    }
+
+    pub fn calls(&self) -> Vec<RuntimeCall> {
+        self.0.lock().unwrap().fake.calls.clone()
+    }
+}
+
+impl AgentRuntime for TestRuntime {
+    fn live_sessions(&self) -> Vec<SessionId> {
+        self.0.lock().unwrap().fake.live_sessions()
+    }
+
+    fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
+        let mut state = self.0.lock().unwrap();
+        let role = spec.role;
+        let cwd = spec.cwd.display().to_string();
+        let effort = spec.effort;
+        let remote = spec.remote.as_ref().map(|remote| remote.host.clone());
+        let started = state.fake.start(spec)?;
+        if state.silent_start {
+            return Ok(started);
+        }
+        let mut session = session(&started.id.0, SessionState::Idle);
+        session.ownership = Ownership::Owned(OwnedProcess { pid: started.pid });
+        session.role = Some(role);
+        session.cwd = Some(cwd);
+        session.effort = effort;
+        if let Some(host) = remote {
+            state.hosts.insert(started.id.clone(), host.clone());
+            session.host = host;
+        }
+        state.pending.push_back(DeckEvent::SessionUpdated(session));
+        Ok(started)
+    }
+
+    fn send(&mut self, id: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {
+        self.send_with_images(id, text, &[])
+    }
+
+    fn send_with_images(
+        &mut self,
+        id: &SessionId,
+        text: &str,
+        images: &[ImageInput],
+    ) -> Result<SendOutcome, AgentError> {
+        let mut state = self.0.lock().unwrap();
+        let outcome = state.fake.send_with_images(id, text, images)?;
+        state.seq += 1;
+        let message = message(&id.0, state.seq, vec![text_block(text)]);
+        state.pending.push_back(DeckEvent::MessageAppended(message));
+        Ok(outcome)
+    }
+
+    fn answer_permission(
+        &mut self,
+        id: &SessionId,
+        request_id: &str,
+        decision: PermissionDecision,
+    ) -> Result<(), AgentError> {
+        let mut state = self.0.lock().unwrap();
+        state.fake.answer_permission(id, request_id, decision)?;
+        state
+            .pending
+            .push_back(DeckEvent::AttentionResolved(AttentionResolved {
+                id: AttentionId(format!("a-{request_id}")),
+                status: AttentionStatus::Answered,
+                answer: None,
+                resolved_at: at(T0),
+            }));
+        Ok(())
+    }
+
+    fn interrupt(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        self.0.lock().unwrap().fake.interrupt(id)
+    }
+
+    fn close(&mut self, id: &SessionId) -> Result<(), AgentError> {
+        let mut state = self.0.lock().unwrap();
+        state.fake.close(id)?;
+        if state.silent_start {
+            return Ok(());
+        }
+        let mut session = session(&id.0, SessionState::Done);
+        session.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        if let Some(host) = state.hosts.get(id) {
+            session.host = host.clone();
+        }
+        state.pending.push_back(DeckEvent::SessionUpdated(session));
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<DeckEvent> {
+        self.0.lock().unwrap().pending.drain(..).collect()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SharedAgents(pub Arc<Mutex<FakeAgentSource>>);
+
+impl AgentSource for SharedAgents {
+    fn fetch_sessions(&self, now: Timestamp) -> Result<Fetched<AgentSession>, SourceError> {
+        self.0.lock().unwrap().fetch_sessions(now)
+    }
+}
+
+pub fn detail() -> WorkDetail {
+    WorkDetail {
+        summary: work_summary(1, Column::Todo),
+        body_markdown: "本文".into(),
+        pr: Some(PrDetail {
+            pr: pr(PrState::Open),
+            title: "t".into(),
+            body_markdown: String::new(),
+            files: vec![PrFile {
+                path: "a.rs".into(),
+                additions: 1,
+                deletions: 0,
+                patch: Some("+x".into()),
+                truncation: None,
+            }],
+        }),
+        fetched_at: at(T0),
+    }
+}
+
+pub fn session(id: &str, state: SessionState) -> AgentSession {
+    // 再開の確認で作業フォルダの実在を見るので、実在する場所を指す。
+    let _ = std::fs::create_dir_all("/tmp/deck-test-x");
+    AgentSession {
+        id: SessionId(id.into()),
+        provider: Provider::ClaudeCode,
+        role: None,
+        ownership: Ownership::External(ExternalSession {
+            source: ExternalSource::AgentsCli,
+        }),
+        state,
+        observed: Some(SessionObservation {
+            at: at(T0),
+            source: ObservationSource::AgentsCli,
+        }),
+        freshness: Freshness::Fresh,
+        host: HostId("h".into()),
+        cwd: Some("/tmp/deck-test-x".into()),
+        name: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        cli_version: None,
+        parent: None,
+        usage: None,
+        context_tokens: None,
+        last_message_preview: None,
+    }
+}
+
+pub fn text_block(text: &str) -> ContentBlock {
+    ContentBlock::Text(TextBlock { text: text.into() })
+}
+
+pub fn message(session: &str, seq: u32, blocks: Vec<ContentBlock>) -> ConversationMessage {
+    ConversationMessage {
+        attachments: Vec::new(),
+        session: SessionId(session.into()),
+        seq,
+        role: MessageRole::Assistant,
+        blocks,
+        at: at(T0),
+        turn_id: None,
+        uuid: None,
+        parent_uuid: None,
+        parent_tool_use_id: None,
+    }
+}
+
+pub fn project() -> ProjectSummary {
+    ProjectSummary {
+        id: ProjectId("p".into()),
+        name: "P".into(),
+        column: Column::Todo,
+        active: true,
+        icon_version: None,
+        priority: None,
+        tags: vec![],
+        kinds: vec![],
+        tone: None,
+        repos: vec![],
+        updated_at: None,
+    }
+}
+
+pub fn work_ref(issue: u32) -> WorkRef {
+    WorkRef {
+        project: ProjectId("p".into()),
+        repo: RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        },
+        issue: IssueNumber(issue),
+    }
+}
+
+pub fn work_summary(issue: u32, column: Column) -> WorkSummary {
+    WorkSummary {
+        work: work_ref(issue),
+        title: "W".into(),
+        column,
+        priority: None,
+        tags: vec![],
+        pr: None,
+        updated_at: None,
+    }
+}
+
+pub fn pr(state: PrState) -> PrRef {
+    PrRef {
+        number: 7,
+        url: "https://example.invalid/7".into(),
+        state,
+        head_sha: None,
+        ci: None,
+    }
+}
+
+pub fn permission(id: &str, session: &str) -> AttentionItem {
+    let mut item = attention(&format!("a-{id}"), AttentionKind::Permission);
+    item.session = Some(SessionId(session.into()));
+    item.permission = Some(PermissionRequest {
+        request_id: id.into(),
+        tool_name: "Bash".into(),
+        tool_use_id: None,
+        block_id: None,
+        input_preview: "{}".into(),
+        truncation: None,
+        blocked_path: None,
+    });
+    item
+}
+
+pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(id.into()),
+        kind,
+        status: AttentionStatus::Open,
+        ask: "どうする".into(),
+        options: vec![],
+        multi_select: false,
+        recommended: None,
+        work: None,
+        session: None,
+        permission: None,
+        answer: None,
+        created_at: at(T0),
+        resolved_at: None,
+        display: None,
+    }
+}
+
+/// 作業の一覧を取得した回数を数える。取得元はテストの途中で変えられるように共有する。
+pub struct CountedWorks(
+    pub Arc<Mutex<FakeWorkSource>>,
+    pub Arc<AtomicUsize>,
+    pub Arc<AtomicUsize>,
+);
+
+impl WorkSource for CountedWorks {
+    fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
+        self.0.lock().unwrap().fetch_projects()
+    }
+
+    fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.lock().unwrap().fetch_works()
+    }
+
+    fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
+        self.2.fetch_add(1, Ordering::SeqCst);
+        self.0.lock().unwrap().fetch_work_detail(work)
+    }
+}
+
+pub struct Harness {
+    pub github: TestGitHub,
+    /// 企画と作業の取得元。失敗させるテストが書き換える。
+    pub works: Arc<Mutex<FakeWorkSource>>,
+    pub work_fetches: Arc<AtomicUsize>,
+    pub detail_fetches: Arc<AtomicUsize>,
+    pub service: Arc<Service>,
+    pub app: Router,
+    pub runtime: TestRuntime,
+    pub agents: SharedAgents,
+    pub clock: Arc<TestClock>,
+    pub home: tempfile::TempDir,
+    pub media: FakeMedia,
+    pub drafter: FakeIdeaDrafter,
+}
+
+/// Idea の書き込み先の偽の GitHub。作った Issue を覚える。
+#[derive(Clone, Default)]
+pub struct TestGitHub(pub Arc<Mutex<GitHubState>>);
+
+#[derive(Default)]
+pub struct GitHubState {
+    /// 実行した `gh` の引数。
+    pub calls: Vec<Vec<String>>,
+    /// 作った Issue の本文。番号は [`FIRST_NUMBER`] から。
+    pub issues: Vec<String>,
+    /// 作成の応答を失敗にする。`created_anyway` なら Issue はできている（応答だけが失われた）。
+    pub fail_create: bool,
+    pub created_anyway: bool,
+    pub fail_column: bool,
+}
+
+impl TestGitHub {
+    pub fn state(&self) -> std::sync::MutexGuard<'_, GitHubState> {
+        self.0.lock().unwrap()
+    }
+
+    pub fn writer(&self) -> GitHubIssueWriter {
+        let config = ProjectConfig {
+            id: ProjectId("p".into()),
+            name: "P".into(),
+            column: Column::Todo,
+            priority: None,
+            tags: vec![],
+            repos: vec![work_ref(1).repo],
+            board: Some(GitHubBoard {
+                owner: "o".into(),
+                number: 3,
+            }),
+        };
+        GitHubIssueWriter::with_runner(vec![config], Box::new(self.clone()))
+    }
+}
+
+/// 偽の GitHub が最初に付ける Issue の番号。ハーネスが最初から持つカードと重ならない値。
+pub const FIRST_NUMBER: usize = 101;
+
+pub fn issue_json(number: usize, body: &str) -> serde_json::Value {
+    serde_json::json!({
+        "number": number,
+        "html_url": format!("https://github.com/o/r/issues/{number}"),
+        "body": body,
+    })
+}
+
+impl CommandRunner for TestGitHub {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        assert_eq!(program, "gh");
+        let mut state = self.state();
+        state
+            .calls
+            .push(args.iter().map(|a| a.to_string()).collect());
+        let failed = || {
+            Ok(CommandOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "boom".into(),
+            })
+        };
+        let ok = |value: serde_json::Value| {
+            Ok(CommandOutput {
+                code: Some(0),
+                stdout: value.to_string(),
+                stderr: String::new(),
+            })
+        };
+        if args[0] == "project" {
+            return if state.fail_column {
+                failed()
+            } else {
+                ok(serde_json::json!({}))
+            };
+        }
+        if args.contains(&"--paginate") {
+            let issues: Vec<_> = (FIRST_NUMBER..)
+                .zip(&state.issues)
+                .map(|(number, body)| issue_json(number, body))
+                .collect();
+            return ok(serde_json::json!([issues]));
+        }
+        let body = args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("body="))
+            .expect("作成の要求には本文がある");
+        if !state.fail_create || state.created_anyway {
+            state.issues.push(body.to_string());
+        }
+        if state.fail_create {
+            return failed();
+        }
+        ok(issue_json(FIRST_NUMBER + state.issues.len() - 1, body))
+    }
+}
+
+pub fn harness_with(store: impl DeckStore + 'static) -> Harness {
+    harness_in(store, None)
+}
+
+/// `dots_dir` は統括 dot の記憶の置き場所。省くとテストごとの一時フォルダ。
+pub fn harness_in(store: impl DeckStore + 'static, dots_dir: Option<PathBuf>) -> Harness {
+    harness_built(store, dots_dir, false, None)
+}
+
+pub fn harness_built(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    idle_stop_secs: Option<u32>,
+) -> Harness {
+    harness_full(
+        store,
+        dots_dir,
+        work_folders,
+        idle_stop_secs,
+        Devices::none(),
+    )
+}
+
+pub fn harness_full(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    idle_stop_secs: Option<u32>,
+    devices: Devices,
+) -> Harness {
+    harness_with_accounts(
+        store,
+        dots_dir,
+        work_folders,
+        idle_stop_secs,
+        devices,
+        GhAccounts::default(),
+    )
+}
+
+/// `gh_accounts`（設定の `github_accounts`）を決めた Harness。
+pub fn harness_with_accounts(
+    store: impl DeckStore + 'static,
+    dots_dir: Option<PathBuf>,
+    work_folders: bool,
+    idle_stop_secs: Option<u32>,
+    devices: Devices,
+    gh_accounts: GhAccounts,
+) -> Harness {
+    let runtime = TestRuntime::default();
+    let agents = SharedAgents::default();
+    let clock = Arc::new(TestClock(AtomicI64::new(T0)));
+    // 会話の記録は、テストごとの空のホームから読む。
+    let home = tempfile::tempdir().unwrap();
+    let media = FakeMedia::default();
+    let works = FakeWorkSource {
+        projects: vec![project()],
+        // #2 は詳細の取得に失敗する作業。
+        works: vec![work_summary(1, Column::Todo), work_summary(2, Column::Todo)],
+        details: vec![detail()],
+        fetched_at: Some(at(T0)),
+        fail_with: None,
+        fail_works: None,
+    };
+    let works_shared = Arc::new(Mutex::new(works));
+    let work_fetches = Arc::new(AtomicUsize::new(0));
+    let detail_fetches = Arc::new(AtomicUsize::new(0));
+    let works = CountedWorks(
+        works_shared.clone(),
+        work_fetches.clone(),
+        detail_fetches.clone(),
+    );
+    let github = TestGitHub::default();
+    let drafter = FakeIdeaDrafter::default();
+    let process: Box<dyn AgentRuntime> = match idle_stop_secs {
+        None => Box::new(runtime.clone()),
+        Some(secs) => {
+            let limits = PoolLimits {
+                max_live_processes: None,
+                idle_stop_secs: Some(secs),
+            };
+            let clock = clock.clone();
+            let host = HostId("deck-server".into());
+            Box::new(
+                ProcessPool::new(runtime.clone(), limits, host).with_clock(move || clock.now()),
+            )
+        }
+    };
+    let service = Arc::new(
+        Service::new(Deps {
+            store: Box::new(store),
+            runtime: process,
+            work_source: Arc::new(works),
+            agent_source: Arc::new(agents.clone()),
+            // 除く名前のフォルダ（company）のセッションと書類は出さない設定で確かめる。
+            transcripts: Arc::new(TranscriptReader::for_home(home.path()).with_exclusions(
+                Exclusions::for_home(home.path()).with_names(["company".to_string()]),
+            )),
+            clock: clock.clone(),
+            workspaces: Arc::new(move |_, target, _| match target {
+                BindingTarget::Project(_) | BindingTarget::Track(_) => Ok(PathBuf::from("/tmp/ws")),
+                BindingTarget::Work(_) if work_folders => Ok(PathBuf::from("/tmp/ws-work")),
+                BindingTarget::Work(_) => Err("見本の作業にはフォルダがない".into()),
+            }),
+            // 作業用のセッションは権限の確認を省く設定にして、会話用には効かないことも確かめる。
+            models: DefaultModels {
+                work_permission_mode: Some("bypassPermissions".into()),
+                ..DefaultModels::default()
+            },
+            host_names: vec!["deck-server".into()],
+            dots: DotSettings {
+                dir: dots_dir.unwrap_or_else(|| home.path().join("coordinators")),
+                repos: Default::default(),
+                mcp_url: Some("http://127.0.0.1:1/mcp".into()),
+                idle_stop_secs,
+                policy: DotPolicy {
+                    on_tokens: 1_000,
+                    ..DotPolicy::default()
+                },
+            },
+            ideas: IdeaStore::new(home.path().join("ideas")),
+            issues: github.writer(),
+            drafter: Arc::new(drafter.clone()),
+            reports_dir: home.path().join("reports"),
+            reports_limit_bytes: 1 << 30,
+            media_runner: Arc::new(media.clone()),
+            icons: IconStore::new(home.path().join("icons")),
+            boards: [(project().id, BoardRef::new("o", 3))].into(),
+            board_writer: Arc::new(deck_sources::fake::FakeBoard::default()),
+            board_reader: Arc::new(deck_sources::fake::FakeBoard::default()),
+            github_projects_write: false,
+            vault_exclude_names: vec!["company".into()],
+            devices,
+            gh_accounts,
+        })
+        .unwrap(),
+    );
+    Harness {
+        github,
+        works: works_shared,
+        work_fetches,
+        detail_fetches,
+        app: router(service.clone()),
+        service,
+        runtime,
+        agents,
+        clock,
+        home,
+        media,
+        drafter,
+    }
+}
+
+/// 企画と作業を取り込んだ状態。
+pub fn harness() -> Harness {
+    let harness = harness_with(MemoryStore::default());
+    harness.service.poll_works().unwrap();
+    harness
+}
+
+impl Harness {
+    pub async fn raw(&self, request: Request<Body>) -> Response {
+        self.app.clone().oneshot(request).await.unwrap()
+    }
+
+    pub async fn get(&self, path: &str) -> Response {
+        self.raw(Request::get(path).body(Body::empty()).unwrap())
+            .await
+    }
+
+    pub async fn post(&self, path: &str, body: &impl Serialize) -> Response {
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        self.raw(request).await
+    }
+
+    pub async fn put(&self, path: &str, body: &impl Serialize) -> Response {
+        let request = Request::put(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap();
+        self.raw(request).await
+    }
+
+    pub async fn state(&self) -> StateSnapshot {
+        read(self.get("/v2/state").await).await
+    }
+
+    pub fn observe_external(&self, sessions: Vec<AgentSession>) {
+        self.agents.0.lock().unwrap().sessions = sessions;
+        self.service.poll_agents().unwrap();
+    }
+
+    /// Deck が持つセッションを起動する。
+    pub async fn start(&self, role: SessionRole, key: &str) -> SessionResponse {
+        let request = start_request(role, key);
+        read(self.post("/v2/sessions", &request).await).await
+    }
+
+    pub fn emit(&self, events: Vec<DeckEvent>) {
+        for event in events {
+            self.runtime.push(event);
+        }
+        self.service.pump_runtime();
+    }
+}
+
+pub fn key(text: &str) -> IdempotencyKey {
+    IdempotencyKey(text.into())
+}
+
+pub fn start_request(role: SessionRole, k: &str) -> StartSessionRequest {
+    StartSessionRequest {
+        role,
+        target: BindingTarget::Project(ProjectId("p".into())),
+        prompt: None,
+        model: None,
+        effort: None,
+        idempotency_key: key(k),
+    }
+}
+
+pub async fn bytes(response: Response) -> Vec<u8> {
+    response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec()
+}
+
+pub async fn read<T: DeserializeOwned>(response: Response) -> T {
+    let status = response.status();
+    let body = bytes(response).await;
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    serde_json::from_slice(&body).unwrap()
+}
+
+pub async fn error(response: Response, kind: ApiErrorKind) {
+    assert_eq!(response.status().as_u16(), kind.http_status());
+    assert!(response.headers().contains_key(REV_HEADER));
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(error.kind, kind, "{}", error.message);
+}
+
+/// 本文の大きさの上限で断った書き込み（413、`kind` は `invalid`）。
+pub async fn too_large(response: Response) {
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(error.kind, ApiErrorKind::Invalid, "{}", error.message);
+}
+
+/// `Content-Length` を付けずに少しずつ送る本文（chunked）。中身は `size` バイトの 0。
+/// 読まれた量を `read` に足すので、上限を超えたところで読むのをやめたかを確かめられる。
+pub fn chunked_body(size: usize, read: Arc<AtomicUsize>) -> Body {
+    const CHUNK: usize = 64 * 1024;
+    let chunks = (0..size.div_ceil(CHUNK)).map(move |index| {
+        let length = CHUNK.min(size - index * CHUNK);
+        read.fetch_add(length, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![0u8; length]))
+    });
+    Body::from_stream(tokio_stream::iter(chunks))
+}
+
+/// 本文の種類で断った書き込み（415、`kind` は `invalid`）。
+pub async fn unsupported(response: Response) {
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(error.kind, ApiErrorKind::Invalid, "{}", error.message);
+}
+
+/// SSE の次のかたまり。
+pub async fn chunk(body: &mut Body) -> String {
+    let frame = tokio::time::timeout(Duration::from_secs(120), body.frame())
+        .await
+        .expect("SSE が届かない")
+        .expect("SSE が閉じた")
+        .unwrap();
+    String::from_utf8(frame.into_data().unwrap().to_vec()).unwrap()
+}
+
+pub fn envelope(chunk: &str) -> EventEnvelope {
+    let data = chunk
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap_or_else(|| panic!("data がない: {chunk}"));
+    serde_json::from_str(data).unwrap()
+}
+
+/// 携帯（印だけ）と、SSH で入れる Mac。
+pub fn devices() -> Devices {
+    let phone = DeviceSettings {
+        id: HostId("iphone".into()),
+        name: "iPhone".into(),
+        kind: DeviceKind::Phone,
+        remote: None,
+        mounts: Vec::new(),
+    };
+    let mac = DeviceSettings {
+        id: HostId("macbook".into()),
+        name: "MacBook".into(),
+        kind: DeviceKind::Mac,
+        remote: Some(RemoteDevice {
+            ssh: "user@macbook".into(),
+            keys: SshKeys::default(),
+            program: "/Users/user/.local/bin/claude".into(),
+            workspaces: Arc::new(|role, target, _| match (role, target) {
+                (SessionRole::Work, BindingTarget::Work(_)) => Ok(PathBuf::from("/Users/user/wt")),
+                _ => Err("Mac では作業用のセッションだけ".into()),
+            }),
+        }),
+        mounts: Vec::new(),
+    };
+    Devices::in_memory(vec![phone, mac]).serving(HostId("server".into()), Vec::new())
+}
+
+pub fn settings_request(
+    target: SettingsTarget,
+    model: Option<&str>,
+    effort: Option<Effort>,
+    k: &str,
+) -> SetAgentSettingsRequest {
+    SetAgentSettingsRequest {
+        target,
+        model: model.map(String::from),
+        effort,
+        idempotency_key: key(k),
+    }
+}
+
+pub fn project_target() -> SettingsTarget {
+    SettingsTarget::Project(ProjectId("p".into()))
+}
+
+/// 最後に起動したときのモデルと推論の強さ。
+pub fn launched(h: &Harness) -> (Option<String>, Option<Effort>) {
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    (spec.model, spec.effort)
+}
+
+pub fn chosen(model: &str, effort: Option<Effort>) -> (Option<String>, Option<Effort>) {
+    (Some(model.into()), effort)
+}
+
+impl Harness {
+    pub async fn set(
+        &self,
+        target: SettingsTarget,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        k: &str,
+    ) -> AgentSettings {
+        let request = settings_request(target, model, effort, k);
+        read(self.post("/v2/agent-settings", &request).await).await
+    }
+
+    pub async fn fork(&self, id: &SessionId, k: &str) -> SessionResponse {
+        let request = ForkSessionRequest {
+            prompt: None,
+            idempotency_key: key(k),
+        };
+        let path = format!("/v2/sessions/{id}/fork");
+        read(self.post(&path, &request).await).await
+    }
+}
+
+pub fn say(text: &str, k: &str) -> SendRequest {
+    SendRequest {
+        text: text.into(),
+        attachments: Vec::new(),
+        idempotency_key: key(k),
+    }
+}
+
+impl Harness {
+    pub async fn dot(&self, id: &str) -> CoordinatorDetail {
+        read(self.get(&format!("/v2/coordinators/{id}")).await).await
+    }
+
+    pub async fn say(&self, path: &str, text: &str, k: &str) -> CoordinatorSendOutcome {
+        read(self.post(path, &say(text, k)).await).await
+    }
+
+    pub fn launched(&self) -> Vec<LaunchSpec> {
+        self.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                RuntimeCall::Start(spec) => Some(spec),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn sent(&self) -> Vec<(SessionId, String)> {
+        self.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                RuntimeCall::Send { session, text } => Some((session, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 本物の deck-agent と同じように、返答とターンの終わりを出す。
+    pub fn dot_turn(&self, sent: &CoordinatorSendOutcome, tokens: u32, reply: &str, seq: u32) {
+        self.dot_turn_on("h", sent, tokens, reply, seq);
+    }
+
+    /// [`Harness::dot_turn`] を、端末 `host` で動くセッションとして出す。
+    pub fn dot_turn_on(
+        &self,
+        host: &str,
+        sent: &CoordinatorSendOutcome,
+        tokens: u32,
+        reply: &str,
+        seq: u32,
+    ) {
+        let turn = sent.outcome.turn_id.clone();
+        let mut working = session(&sent.session.0, SessionState::Working);
+        working.host = HostId(host.into());
+        working.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        working.role = Some(SessionRole::Coordinator);
+        working.context_tokens = Some(tokens);
+        let mut idle = working.clone();
+        idle.state = SessionState::Idle;
+        let mut answer = message(&sent.session.0, seq, vec![text_block(reply)]);
+        answer.turn_id = turn.clone();
+        self.emit(vec![
+            DeckEvent::SessionUpdated(working),
+            DeckEvent::MessageAppended(answer),
+            DeckEvent::TurnFinished(TurnFinished {
+                session: sent.session.clone(),
+                turn_id: turn,
+                is_error: false,
+                stop_reason: None,
+                duration_ms: 1,
+                usage: Usage {
+                    input_tokens: 1,
+                    output_tokens: 1,
+                    cache_read_tokens: 0,
+                    cost_usd: 0.0,
+                },
+            }),
+            DeckEvent::SessionUpdated(idle),
+        ]);
+    }
+
+    pub fn advance(&self, secs: i64) {
+        self.clock.0.fetch_add(secs, Ordering::SeqCst);
+        self.service.tick_coordinators();
+    }
+}
+
+/// MCP の1件の要求。
+pub async fn mcp(
+    app: &Router,
+    dot: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+    let request = Request::post(format!("/mcp/{dot}"))
+        .header(header::HOST, "127.0.0.1:5000")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    read(app.clone().oneshot(request).await.unwrap()).await
+}
+
+pub async fn tool(
+    app: &Router,
+    dot: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> (bool, String) {
+    let params = serde_json::json!({ "name": name, "arguments": arguments });
+    let reply = mcp(app, dot, "tools/call", params).await;
+    let result = &reply["result"];
+    (
+        result["isError"].as_bool().unwrap(),
+        result["content"][0]["text"].as_str().unwrap().to_string(),
+    )
+}
+
+pub async fn set_mode(h: &Harness, kind: DotWriteKind, mode: ApprovalMode, k: &str) -> DotApproval {
+    let request = SetDotApprovalRequest {
+        project: ProjectId("p".into()),
+        kind,
+        mode,
+        idempotency_key: key(k),
+    };
+    read(h.post("/v2/dot-approvals", &request).await).await
+}
+
+pub async fn answer(h: &Harness, id: &AttentionId, answer: AttentionAnswer, k: &str) -> Response {
+    let request = AnswerRequest {
+        answer,
+        idempotency_key: key(k),
+    };
+    h.post(&format!("/v2/attention/{}/answer", id.0), &request)
+        .await
+}
+
+pub fn allow() -> AttentionAnswer {
+    AttentionAnswer::Allow(AllowAnswer { remember: false })
+}
+
+impl Harness {
+    pub async fn create_idea(&self, text: &str, k: &str) -> Response {
+        let request = CreateIdeaRequest {
+            text: text.into(),
+            project: None,
+            repo: None,
+            idempotency_key: key(k),
+        };
+        self.post("/v2/ideas", &request).await
+    }
+
+    /// 作成先に企画 `p` を選んで Idea を残す。
+    pub async fn create_idea_for_project(&self, text: &str, k: &str) -> Idea {
+        let request = CreateIdeaRequest {
+            text: text.into(),
+            project: Some(ProjectId("p".into())),
+            repo: None,
+            idempotency_key: key(k),
+        };
+        read(self.post("/v2/ideas", &request).await).await
+    }
+
+    /// 下書きができるか失敗するまで待つ。
+    pub async fn drafted(&self, id: &IdeaId) -> Idea {
+        for _ in 0..500 {
+            let idea: Idea = read(self.get(&format!("/v2/ideas/{}", id.0)).await).await;
+            if idea.draft != Some(IdeaDraft::Pending) {
+                return idea;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("下書きが終わらない");
+    }
+
+    /// 自動で Issue を作る処理まで終わるのを待つ。
+    pub async fn settled(&self, id: &IdeaId, done: impl Fn(&Idea) -> bool) -> Idea {
+        for _ in 0..500 {
+            let idea: Idea = read(self.get(&format!("/v2/ideas/{}", id.0)).await).await;
+            if done(&idea) {
+                return idea;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("Idea の状態が変わらない");
+    }
+
+    pub async fn set_mode(&self, mode: ApprovalMode, k: &str) {
+        let request = SetIdeaIssueSettingRequest {
+            project: ProjectId("p".into()),
+            mode,
+            idempotency_key: key(k),
+        };
+        let setting: IdeaIssueSetting =
+            read(self.post("/v2/idea-issue-settings", &request).await).await;
+        assert_eq!(setting.mode, mode);
+    }
+
+    pub async fn promote(&self, idea: &Idea) -> Response {
+        let request = PromoteIdeaRequest {
+            project: ProjectId("p".into()),
+            repo: None,
+            content: None,
+        };
+        self.post(&format!("/v2/ideas/{}/issue", idea.id.0), &request)
+            .await
+    }
+
+    pub async fn ideas(&self) -> Vec<Idea> {
+        read::<IdeaList>(self.get("/v2/ideas").await).await.ideas
+    }
+}
+
+/// `ffprobe` と `ffmpeg` の代わり。CI には本物がない前提にする。
+#[derive(Clone)]
+pub struct FakeMedia(pub Arc<Mutex<FakeProbe>>);
+
+pub struct FakeProbe {
+    pub codec: &'static str,
+    pub thumbnail_fails: bool,
+}
+
+impl Default for FakeMedia {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(FakeProbe {
+            codec: "png",
+            thumbnail_fails: false,
+        })))
+    }
+}
+
+impl CommandRunner for FakeMedia {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        let probe = self.0.lock().unwrap();
+        let (code, stdout) = match program {
+            "ffprobe" => (
+                0,
+                format!(
+                    r#"{{"streams":[{{"codec_type":"video","codec_name":"{}","width":800,"height":600}}]}}"#,
+                    probe.codec
+                ),
+            ),
+            "ffmpeg" if probe.thumbnail_fails => (1, String::new()),
+            "ffmpeg" => {
+                std::fs::write(args.last().unwrap(), b"thumbnail").unwrap();
+                (0, String::new())
+            }
+            other => panic!("呼んではいけないコマンド: {other}"),
+        };
+        Ok(CommandOutput {
+            code: Some(code),
+            stdout,
+            stderr: String::new(),
+        })
+    }
+}
+
+pub const PNG: &[u8] = b"\x89PNG\r\n\x1a\n0123456789";
+
+pub fn upload(query: &str, content_type: &str, body: impl Into<Body>) -> Request<Body> {
+    Request::post(format!("/v2/projects/p/reports?{query}"))
+        .header(header::CONTENT_TYPE, content_type)
+        .body(body.into())
+        .unwrap()
+}
+
+pub fn stored_thread_post_files(harness: &Harness) -> Vec<String> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(&path, root, found);
+            } else {
+                found.push(path.strip_prefix(root).unwrap().display().to_string());
+            }
+        }
+    }
+    let root = harness.home.path().join("thread-posts");
+    let mut found = Vec::new();
+    if root.exists() {
+        walk(&root, &root, &mut found);
+    }
+    found.sort();
+    found
+}
+
+/// 一様な色の小さい PNG（16×16）。
+pub fn small_png(shade: u8) -> Vec<u8> {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(16, 16, image::Luma([shade])))
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+
+pub fn item(number: u32) -> GitHubItem {
+    GitHubItem::new(work_ref(1).repo, IssueNumber(number))
+}
+
+pub fn new_track(title: &str, links: Vec<TrackItem>, k: &str) -> CreateTrackRequest {
+    CreateTrackRequest {
+        project: ProjectId("p".into()),
+        title: title.into(),
+        column: Column::Idea,
+        priority: None,
+        tags: vec![],
+        links,
+        idempotency_key: key(k),
+    }
+}
+
+pub fn track_change(k: &str) -> UpdateTrackRequest {
+    UpdateTrackRequest {
+        title: None,
+        column: None,
+        priority: None,
+        clear_priority: false,
+        tags: None,
+        idempotency_key: key(k),
+    }
+}
+
+pub fn link_request(item: TrackItem, k: &str) -> TrackLinkRequest {
+    TrackLinkRequest {
+        item,
+        idempotency_key: key(k),
+    }
+}
+
+pub fn manual(item: TrackItem) -> TrackLink {
+    TrackLink {
+        item,
+        origin: LinkOrigin::Manual,
+    }
+}
+
+/// Issue をつないだ Track のカード。
+pub fn card_of(state: &StateSnapshot, issue: u32) -> TrackCard {
+    let wanted = TrackItem::Issue(item(issue));
+    state
+        .tracks
+        .iter()
+        .find(|card| card.track.links.iter().any(|link| link.item == wanted))
+        .unwrap_or_else(|| panic!("#{issue} の Track がない"))
+        .clone()
+}

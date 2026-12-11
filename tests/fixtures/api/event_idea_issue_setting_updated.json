@@ -1,0 +1,11 @@
+{
+  "at": "2026-12-01T09:30:00Z",
+  "event": {
+    "data": {
+      "mode": "auto",
+      "project": "project-deck"
+    },
+    "kind": "idea_issue_setting_updated"
+  },
+  "rev": 1219
+}

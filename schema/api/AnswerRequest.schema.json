@@ -1,0 +1,173 @@
+{
+  "$defs": {
+    "AllowAnswer": {
+      "properties": {
+        "remember": {
+          "description": "同じ種類の操作を、このセッションでは以後も許可する。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "remember"
+      ],
+      "type": "object"
+    },
+    "AttentionAnswer": {
+      "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ChoiceAnswer"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AllowAnswer"
+            },
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DenyAnswer"
+            },
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DismissAnswer"
+            },
+            "kind": {
+              "const": "dismiss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ChoiceAnswer": {
+      "properties": {
+        "indexes": {
+          "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "indexes"
+      ],
+      "type": "object"
+    },
+    "DenyAnswer": {
+      "properties": {
+        "message": {
+          "description": "Agent に返す理由。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "DismissAnswer": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "TextAnswer": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "判断待ちに答える（`POST /v2/attention/{attention}/answer`）。応答は更新後の [`AttentionItem`]。",
+  "properties": {
+    "answer": {
+      "$ref": "#/$defs/AttentionAnswer"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey",
+      "description": "電車の中などで再送しても、二重に答えないための鍵。"
+    }
+  },
+  "required": [
+    "answer",
+    "idempotency_key"
+  ],
+  "title": "AnswerRequest",
+  "type": "object"
+}

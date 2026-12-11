@@ -1,0 +1,236 @@
+//! 「Issue と PR」のタブ：読む作業を選ぶ一覧と、作業の Issue と PR（deck-ui の `reading`）。
+
+use deck_api::{PrDetail, PrFile, WorkDetail, WorkRef};
+use leptos::prelude::*;
+
+use crate::cards::{self, ReadingGroup, ReadingLine, column_class, column_label};
+use crate::client;
+use crate::markdown::safe_external;
+use crate::route;
+use crate::sync::Shared;
+use crate::view::load::load;
+use crate::view::markdown::markdown_view;
+use crate::view::parts::{
+    BackLink, Chip, Loading, Notice, NoticeKind, PageHead, priority_chip, tag_row,
+};
+use crate::view::session::WorkSessions;
+use crate::view::time::{now, utc_offset_secs};
+
+/// 読む作業を選ぶ一覧。企画ごとに、作業を列の色のプレートで並べる。
+#[component]
+pub fn ReadingPage(shared: Shared) -> impl IntoView {
+    let groups = Memo::new(move |_| {
+        shared
+            .snapshot
+            .with(|s| s.as_ref().map(cards::reading_groups))
+    });
+    view! {
+        <div class="pick">
+            {move || match groups.get() {
+                None => view! { <Loading /> }.into_any(),
+                Some(groups) if groups.is_empty() => {
+                    view! { <p class="weak">"読める作業がありません。"</p> }.into_any()
+                }
+                Some(groups) => view! {
+                    <p class="weak">"読む作業を選んでください。"</p>
+                    {groups.into_iter().map(|group| view! { <PickGroup group=group /> }).collect_view()}
+                }
+                .into_any(),
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn PickGroup(group: ReadingGroup) -> impl IntoView {
+    let ReadingGroup { name, lines } = group;
+    view! {
+        <section class="pick-group">
+            <h2 class="pick-name">{name}</h2>
+            <ul class="pick-lines">
+                {lines.into_iter().map(pick_line).collect_view()}
+            </ul>
+        </section>
+    }
+}
+
+fn pick_line(line: ReadingLine) -> impl IntoView {
+    let ReadingLine {
+        href,
+        issue,
+        title,
+        column,
+    } = line;
+    view! {
+        <li>
+            <a class=format!("plate pick-line {}", column_class(column)) href=href>
+                <span class="dot" aria-hidden="true"></span>
+                <span class="issue">{format!("#{issue}")}</span>
+                <span class="pick-title">{title}</span>
+            </a>
+        </li>
+    }
+}
+
+/// 作業1件の Issue と PR。省通信では差分を取らない。
+#[component]
+pub fn WorkPage(shared: Shared, work: WorkRef) -> impl IntoView {
+    let mode = shared.mode;
+    let sessions_of = work.clone();
+    let loaded = load(move || {
+        let detail = mode.get().mode.detail();
+        let work = work.clone();
+        async move { client::fetch_work_detail(&work, detail).await }
+    });
+    view! {
+        <PageHead>
+            <BackLink href=route::READING_HREF label="作業の一覧へ" />
+        </PageHead>
+        <WorkSessions shared=shared work=sessions_of />
+        {move || {
+            loaded.error.get().map(|error| {
+                view! { <Notice kind=NoticeKind::Error>{format!("詳細を取得できません：{error}")}</Notice> }
+            })
+        }}
+        {move || match loaded.data.get() {
+            None if loaded.error.with(Option::is_none) => view! {
+                <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p>
+            }
+            .into_any(),
+            None => ().into_any(),
+            Some(detail) => view! { <Detail detail=detail /> }.into_any(),
+        }}
+    }
+}
+
+#[component]
+fn Detail(detail: WorkDetail) -> impl IntoView {
+    let WorkDetail {
+        summary,
+        body_markdown,
+        pr,
+        fetched_at,
+    } = detail;
+    let column = summary.column;
+    let fetched = format!(
+        "{}/{}・GitHub から {} 取得",
+        summary.work.repo.owner,
+        summary.work.repo.name,
+        cards::clock(fetched_at, now(), utc_offset_secs())
+    );
+    view! {
+        <div class="reading">
+            <article class=format!("card reading-card {}", column_class(column))>
+                <h2 class="reading-number">{format!("要件 #{}", summary.work.issue.0)}</h2>
+                <p class="reading-title">{summary.title}</p>
+                <div class="reading-row">
+                    <span class="column-mark">
+                        <span class="dot" aria-hidden="true"></span>
+                        {column_label(column)}
+                    </span>
+                    {priority_chip(summary.priority)}
+                    {tag_row(deck_api::visible_tags(&summary.tags).map(str::to_owned).collect())}
+                </div>
+                <p class="weak">{fetched}</p>
+                <hr />
+                {markdown_view(&body_markdown)}
+            </article>
+            {match pr {
+                Some(pr) => view! { <PrCard pr=pr column=column_class(column) /> }.into_any(),
+                None => view! {
+                    <article class=format!("card reading-card {}", column_class(column))>
+                        <p class="weak">"この作業の PR はまだありません。"</p>
+                    </article>
+                }
+                .into_any(),
+            }}
+        </div>
+    }
+}
+
+#[component]
+fn PrCard(pr: PrDetail, column: &'static str) -> impl IntoView {
+    let PrDetail {
+        pr,
+        title,
+        body_markdown,
+        files,
+    } = pr;
+    let additions: u32 = files.iter().map(|f| f.additions).sum();
+    let deletions: u32 = files.iter().map(|f| f.deletions).sum();
+    let head = pr
+        .head_sha
+        .as_deref()
+        .map(|sha| format!("head {}・", &sha[..sha.len().min(7)]))
+        .unwrap_or_default();
+    let meta = format!("{head}{} ファイル　+{additions} −{deletions}", files.len());
+    let selected = RwSignal::new(0_usize);
+    let file_count = files.len();
+    let files = StoredValue::new(files);
+    view! {
+        <article class=format!("card reading-card {column}")>
+            <h2 class="reading-number">{format!("PR #{}", pr.number)}</h2>
+            <p class="reading-title">{title}</p>
+            <div class="reading-row">
+                <Chip>{cards::pr_state_label(pr.state)}</Chip>
+                <span class="weak">{meta}</span>
+                <a href=safe_external(pr.url) target="_blank" rel="noopener noreferrer">"GitHub で開く"</a>
+            </div>
+            <hr />
+            {markdown_view(&body_markdown)}
+            {(file_count > 0).then(|| view! {
+                <ul class="files" aria-label="変わったファイル">
+                    {(0..file_count)
+                        .map(|index| {
+                            let label = files.with_value(|f| {
+                                let f = &f[index];
+                                format!("{}　+{} −{}", f.path, f.additions, f.deletions)
+                            });
+                            view! {
+                                <li>
+                                    <button
+                                        type="button"
+                                        class="file"
+                                        class:on=move || selected.get() == index
+                                        aria-pressed=move || (selected.get() == index).to_string()
+                                        on:click=move |_| selected.set(index)
+                                    >
+                                        {label}
+                                    </button>
+                                </li>
+                            }
+                        })
+                        .collect_view()}
+                </ul>
+                {move || files.with_value(|f| diff_view(&f[selected.get().min(file_count - 1)]))}
+            })}
+        </article>
+    }
+}
+
+/// 1ファイルの差分。行の頭の記号で色を分け、長いものは途中で切る。
+fn diff_view(file: &PrFile) -> AnyView {
+    let Some(patch) = &file.patch else {
+        return view! { <p class="weak">"このファイルの差分はありません。"</p> }.into_any();
+    };
+    let total = patch.lines().count();
+    let lines: Vec<_> = patch
+        .lines()
+        .take(cards::DIFF_LINE_LIMIT)
+        .map(|line| {
+            let class = cards::diff_class(line);
+            let text = format!("{line}\n");
+            view! { <span class=class>{text}</span> }
+        })
+        .collect();
+    view! {
+        {file.truncation.is_some().then(|| view! {
+            <p class="weak">"この差分はサービスが省略しています。GitHub で確かめてください。"</p>
+        })}
+        <pre class="diff">{lines}</pre>
+        {(total > cards::DIFF_LINE_LIMIT).then(|| view! {
+            <p class="weak">"長い差分の残りは省いています。GitHub で確かめてください。"</p>
+        })}
+    }
+    .into_any()
+}

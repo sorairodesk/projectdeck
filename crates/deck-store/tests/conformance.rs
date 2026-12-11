@@ -1,0 +1,1040 @@
+//! 本物（SQLite）とテスト用（メモリ）の保存が、同じ操作に同じ結果を返すことを確かめる。
+
+use std::path::Path;
+
+use deck_api::*;
+use deck_store::fake::MemoryStore;
+use deck_store::{
+    BoardItem, BoardMove, BoardRef, BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord,
+    CoordinatorStore, DeckStore, EventsSince, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, SqliteStore,
+    StoreError, StoreLocation, StoreWrite, TimelineScope,
+};
+
+fn at(offset: i64) -> Timestamp {
+    Timestamp::from_unix_secs(1_796_117_400 + offset).unwrap()
+}
+
+fn location(dir: &Path) -> StoreLocation {
+    StoreLocation {
+        database: dir.join("deck.sqlite3"),
+        backup_dir: dir.join("backups"),
+    }
+}
+
+/// JSON の見本（`tests/fixtures/api/`）にある出来事。全部の種類と、値の入った欄を通すために使う。
+fn fixture(name: &str) -> DeckEvent {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/api")
+        .join(format!("event_{name}.json"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    serde_json::from_str::<EventEnvelope>(&text).unwrap().event
+}
+
+fn work_ref() -> WorkRef {
+    WorkRef {
+        project: ProjectId("p".into()),
+        repo: RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        },
+        issue: IssueNumber(u32::MAX),
+    }
+}
+
+fn session(id: &str, ownership: Ownership) -> AgentSession {
+    AgentSession {
+        id: SessionId(id.into()),
+        provider: Provider::ClaudeCode,
+        role: None,
+        ownership,
+        state: SessionState::Idle,
+        observed: None,
+        freshness: Freshness::Unobserved,
+        host: HostId("h".into()),
+        cwd: None,
+        name: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        cli_version: None,
+        parent: None,
+        usage: None,
+        context_tokens: None,
+        last_message_preview: None,
+    }
+}
+
+fn message(seq: u32, blocks: Vec<ContentBlock>) -> ConversationMessage {
+    ConversationMessage {
+        attachments: Vec::new(),
+        session: SessionId("s".into()),
+        seq,
+        role: MessageRole::Assistant,
+        blocks,
+        at: at(0),
+        turn_id: None,
+        uuid: None,
+        parent_uuid: None,
+        parent_tool_use_id: None,
+    }
+}
+
+fn every_block() -> Vec<ContentBlock> {
+    let truncation = Some(Truncation {
+        shown_chars: 0,
+        total_bytes: u32::MAX,
+    });
+    let mut blocks = vec![
+        ContentBlock::Text(TextBlock {
+            text: String::new(),
+        }),
+        ContentBlock::Attachment(AttachmentBlock {
+            block_id: BlockId("a".into()),
+            media_type: "image/png".into(),
+            total_bytes: 3,
+        }),
+        ContentBlock::Omitted(OmittedBlock {
+            reason: OmitReason::Thinking,
+            block_id: None,
+        }),
+        ContentBlock::Omitted(OmittedBlock {
+            reason: OmitReason::Detail,
+            block_id: Some(BlockId("o".into())),
+        }),
+    ];
+    for truncation in [None, truncation] {
+        blocks.push(ContentBlock::ToolUse(ToolUseBlock {
+            block_id: BlockId("u".into()),
+            tool_use_id: "t".into(),
+            name: "Bash".into(),
+            input_preview: "ls".into(),
+            truncation: truncation.clone(),
+        }));
+        blocks.push(ContentBlock::ToolResult(ToolResultBlock {
+            block_id: BlockId("r".into()),
+            tool_use_id: "t".into(),
+            is_error: truncation.is_some(),
+            preview: "日本語の出力".into(),
+            truncation,
+        }));
+    }
+    blocks
+}
+
+fn attention(id: &str) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(id.into()),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: "どれにするか".into(),
+        options: vec!["A".into(), "B".into()],
+        multi_select: true,
+        recommended: Some(0),
+        work: Some(work_ref()),
+        session: Some(SessionId("s".into())),
+        permission: None,
+        answer: None,
+        created_at: at(0),
+        resolved_at: None,
+        display: None,
+    }
+}
+
+fn resolve(id: &str, answer: Option<AttentionAnswer>) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id: AttentionId(id.into()),
+        status: AttentionStatus::Answered,
+        answer,
+        resolved_at: at(5),
+    })
+}
+
+/// 順に commit するまとまり。
+fn github(number: u32) -> GitHubItem {
+    let repo = RepoRef {
+        owner: "example".into(),
+        name: "project-deck".into(),
+    };
+    GitHubItem::new(repo, IssueNumber(number))
+}
+
+/// 見本の Track（Issue 127、PR 134、書類1つ）。
+fn sample_track() -> Track {
+    match fixture("track_updated") {
+        DeckEvent::TrackUpdated(track) => track,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `id` の Track に `items` の Issue をつないだもの。
+fn track(id: &str, items: &[u32]) -> Track {
+    let mut track = sample_track();
+    track.id = TrackId(id.into());
+    track.links = items
+        .iter()
+        .map(|&n| TrackLink {
+            item: TrackItem::Issue(github(n)),
+            origin: LinkOrigin::Manual,
+        })
+        .collect();
+    track
+}
+
+fn track_with(id: &str, items: &[u32]) -> DeckEvent {
+    DeckEvent::TrackUpdated(track(id, items))
+}
+
+/// しまった Track。
+fn archived_track(id: &str, items: &[u32]) -> DeckEvent {
+    let mut track = track(id, items);
+    track.archived_at = Some(at(20));
+    DeckEvent::TrackUpdated(track)
+}
+
+fn kinds(project: &str) -> Vec<ProjectKind> {
+    match project {
+        "p" => vec![ProjectKind::Hardware, ProjectKind::Pcb],
+        _ => vec![],
+    }
+}
+
+fn batches() -> Vec<Vec<DeckEvent>> {
+    let project = |id: &str, name: &str| {
+        DeckEvent::ProjectUpdated(ProjectSummary {
+            id: ProjectId(id.into()),
+            name: name.into(),
+            column: Column::Idea,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            // 種類のある企画とない企画の両方が往復することを確かめる。
+            kinds: kinds(id),
+            tone: project_tone(&kinds(id)),
+            repos: vec![],
+            updated_at: None,
+        })
+    };
+    let work = |title: &str| {
+        DeckEvent::WorkUpdated(WorkSummary {
+            work: work_ref(),
+            title: title.into(),
+            column: Column::Preview,
+            priority: Some(Priority::P3),
+            tags: vec![Tag("b".into()), Tag("a".into())],
+            pr: Some(PrRef {
+                number: 1,
+                url: "u".into(),
+                state: PrState::Draft,
+                head_sha: None,
+                ci: None,
+            }),
+            updated_at: Some(at(1)),
+        })
+    };
+    let external = Ownership::External(ExternalSession {
+        source: ExternalSource::Hook,
+    });
+    let owned = Ownership::Owned(OwnedProcess { pid: 7 });
+    let mut full = session("full", owned);
+    full.role = Some(SessionRole::Coordinator);
+    full.observed = Some(SessionObservation {
+        at: at(2),
+        source: ObservationSource::GitHub,
+    });
+    full.usage = Some(UsageTotal {
+        // 累計は u32 を超えうるので、超える値が往復することも確かめる。
+        input_tokens: i64::from(u32::MAX) + 1,
+        output_tokens: 2,
+        cache_read_tokens: 3,
+        cost_usd: 0.125,
+    });
+    full.parent = Some(SessionId("s".into()));
+    full.context_tokens = Some(0);
+    let to_project = WorkBinding {
+        target: BindingTarget::Project(ProjectId("p".into())),
+        session: SessionId("s".into()),
+    };
+    let to_work = WorkBinding {
+        target: BindingTarget::Work(work_ref()),
+        session: SessionId("s".into()),
+    };
+    let answers = [
+        None,
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1, 0],
+        })),
+        Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![] })),
+        Some(AttentionAnswer::Text(TextAnswer { text: "x".into() })),
+        Some(AttentionAnswer::Allow(AllowAnswer { remember: true })),
+        Some(AttentionAnswer::Deny(DenyAnswer {
+            message: "no".into(),
+        })),
+        Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None })),
+        Some(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: Some("不要".into()),
+        })),
+    ];
+    let mut resolutions = Vec::new();
+    for (index, answer) in answers.into_iter().enumerate() {
+        let id = format!("answer-{index}");
+        resolutions.push(DeckEvent::AttentionOpened(attention(&id)));
+        resolutions.push(resolve(&id, answer));
+    }
+
+    let names = [
+        "project_updated",
+        "work_updated",
+        "session_updated",
+        "binding_added",
+        "binding_removed",
+        "message_appended",
+        "turn_finished",
+        "attention_opened",
+        "attention_resolved",
+        "timeline_appended",
+        "report_posted",
+    ];
+    let mut batches: Vec<Vec<DeckEvent>> = names.iter().map(|name| vec![fixture(name)]).collect();
+    batches.push(vec![
+        project("p", "一"),
+        project("q", "二"),
+        project("p", "一の更新"),
+        work("a"),
+        work("b"),
+        DeckEvent::SessionUpdated(session("s", external.clone())),
+        DeckEvent::SessionUpdated(full),
+        DeckEvent::SessionUpdated(session("s", external)),
+    ]);
+    batches.push(vec![
+        DeckEvent::BindingAdded(to_project.clone()),
+        DeckEvent::BindingAdded(to_work.clone()),
+        DeckEvent::BindingAdded(to_project.clone()),
+        DeckEvent::BindingRemoved(to_work.clone()),
+        DeckEvent::BindingRemoved(to_work),
+    ]);
+    // seq が小さい発言があとから届いても、ページは seq の順になる。
+    batches.push(vec![
+        DeckEvent::MessageAppended(message(5, every_block())),
+        DeckEvent::MessageAppended(message(2, vec![])),
+        DeckEvent::MessageAppended(message(9, vec![])),
+    ]);
+    // 2件目の報告（説明が空、名乗りなし、リンクが複数）も同じように読める。
+    let DeckEvent::ReportPosted(mut second) = fixture("report_posted") else {
+        panic!("report_posted の見本ではない");
+    };
+    second.id = ReportId("r-second".into());
+    second.summary = String::new();
+    second.author = None;
+    second.media.kind = ReportMediaKind::Image;
+    second.links.push(ReportLink {
+        kind: ReportLinkKind::Issue,
+        repo: work_ref().repo,
+        number: 3,
+    });
+    batches.push(vec![DeckEvent::ReportPosted(second)]);
+    batches.push(resolutions);
+    batches.push(vec![DeckEvent::AttentionOpened(attention("open"))]);
+    batches.push(vec![
+        DeckEvent::SourceUpdated(SourceStatus {
+            source: SourceKind::GitHub,
+            state: FetchState::Failed,
+            last_success_at: Some(at(1)),
+            message: Some("m".into()),
+            held_writes: Some(2),
+        }),
+        DeckEvent::SourceUpdated(SourceStatus {
+            source: SourceKind::ClaudeCode,
+            state: FetchState::Ok,
+            last_success_at: None,
+            message: None,
+            held_writes: None,
+        }),
+    ]);
+    let settings = |target: SettingsTarget, model: Option<&str>, effort: Option<Effort>| {
+        DeckEvent::AgentSettingsUpdated(AgentSettings {
+            target,
+            model: model.map(str::to_string),
+            effort,
+        })
+    };
+    let project = || SettingsTarget::Project(ProjectId("p".into()));
+    // プロジェクトと同じ ID のセッションは別の先になる。置き換えと削除も確かめる。
+    let same_id = || SettingsTarget::Session(SessionId("p".into()));
+    batches.push(vec![
+        settings(project(), Some("opus"), Some(Effort::Xhigh)),
+        settings(same_id(), None, Some(Effort::Low)),
+        settings(project(), Some("fable"), None),
+        settings(
+            SettingsTarget::Session(SessionId("s".into())),
+            Some("haiku"),
+            None,
+        ),
+        settings(SettingsTarget::Session(SessionId("s".into())), None, None),
+    ]);
+    // dot の書き込みの承認。置き換えと、すべて「自動」に戻すことを確かめる。
+    let approval = |project: &str, manual: &[DotWriteKind]| {
+        DeckEvent::DotApprovalUpdated(DotApproval {
+            project: ProjectId(project.into()),
+            manual: manual.to_vec(),
+        })
+    };
+    batches.push(vec![
+        approval("p", &[DotWriteKind::CreateTrack]),
+        approval("q", &[DotWriteKind::StartSession]),
+        approval("p", &[DotWriteKind::MoveTrack, DotWriteKind::SendMessage]),
+        approval("q", &[]),
+    ]);
+    batches.push(vec![]);
+    // 「自動」の設定は一覧に残り、「手動」に戻した企画は消える。
+    let idea_setting = |project: &str, mode: ApprovalMode| {
+        DeckEvent::IdeaIssueSettingUpdated(IdeaIssueSetting {
+            project: ProjectId(project.into()),
+            mode,
+        })
+    };
+    batches.push(vec![
+        idea_setting("p", ApprovalMode::Auto),
+        idea_setting("q", ApprovalMode::Auto),
+        idea_setting("p", ApprovalMode::Manual),
+    ]);
+    // Track を作り、別の Track へ PR を移す。（リポジトリ、番号）の索引も作り直されることを確かめる。
+    let first = sample_track();
+    let mut moved = first.clone();
+    moved.column = Column::Preview;
+    moved.links.retain(|l| !matches!(l.item, TrackItem::Pr(_)));
+    let mut second = sample_track();
+    second.id = TrackId("tr-second".into());
+    second.links = vec![TrackLink {
+        item: TrackItem::Pr(github(134)),
+        origin: LinkOrigin::Manual,
+    }];
+    second.tags = vec![];
+    second.priority = None;
+    batches.push(vec![
+        DeckEvent::TrackUpdated(first.clone()),
+        track_with("tr-empty", &[]),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(first.id.clone()),
+            session: SessionId("s".into()),
+        }),
+    ]);
+    batches.push(vec![
+        DeckEvent::TrackUpdated(moved),
+        DeckEvent::TrackUpdated(second.clone()),
+    ]);
+    // しまった Track は一覧から外れ、つないでいた PR を別の Track に入れられる。
+    let mut archived = second;
+    archived.archived_at = Some(at(20));
+    let mut third = archived.clone();
+    third.id = TrackId("tr-third".into());
+    third.archived_at = None;
+    batches.push(vec![
+        DeckEvent::TrackUpdated(archived),
+        DeckEvent::TrackUpdated(third),
+    ]);
+    batches
+}
+
+fn events(store: &dyn DeckStore, since: i64, limit: u32) -> EventsSince {
+    store.events_since(Rev(since), limit).unwrap()
+}
+
+fn assert_same(sqlite: &SqliteStore, memory: &MemoryStore) {
+    let state = memory.state().unwrap();
+    assert_eq!(sqlite.state().unwrap(), state);
+    let rev = state.rev.0;
+    for since in [0, 1, rev - 1, rev, rev + 1, i64::MAX] {
+        for limit in [0, 1, u32::MAX] {
+            let expected = events(memory, since, limit);
+            let actual = events(sqlite, since, limit);
+            match (&actual, &expected) {
+                // メモリの実装は oldest_kept をテストから設定する値にしているので、種類だけ比べる。
+                (EventsSince::Gap { .. }, EventsSince::Gap { .. }) => {}
+                _ => assert_eq!(actual, expected, "since={since} limit={limit}"),
+            }
+        }
+    }
+    let cursors = [None, Some(0), Some(2), Some(5), Some(9), Some(u32::MAX)];
+    for id in ["s", "none"] {
+        let session = SessionId(id.into());
+        for before in cursors {
+            for after in cursors {
+                for limit in [0, 1, 2, 3, u32::MAX] {
+                    let query = MessagePageQuery {
+                        before,
+                        after,
+                        limit,
+                        detail: Detail::Summary,
+                    };
+                    assert_eq!(
+                        sqlite.messages(&session, &query).unwrap(),
+                        memory.messages(&session, &query).unwrap(),
+                        "{query:?}"
+                    );
+                }
+            }
+        }
+    }
+    for before in [None, Some(Rev(0)), Some(Rev(rev)), Some(Rev(i64::MAX))] {
+        for limit in [0, 1, u32::MAX] {
+            let query = TimelineQuery { before, limit };
+            assert_eq!(
+                sqlite.timeline(&query).unwrap(),
+                memory.timeline(&query).unwrap()
+            );
+        }
+    }
+    for item in state.open_attention.iter().map(|a| &a.id) {
+        assert_eq!(sqlite.attention(item), memory.attention(item));
+    }
+    for id in ["answer-0", "answer-1", "answer-7", "none"] {
+        let id = AttentionId(id.into());
+        assert_eq!(sqlite.attention(&id), memory.attention(&id));
+    }
+    // 報告は1件ずつ読んでも、全状態の中の同じ報告と同じになる。ない ID は NotFound。
+    for report in &state.reports {
+        assert_eq!(sqlite.report(&report.id).as_ref(), Ok(report));
+        assert_eq!(memory.report(&report.id).as_ref(), Ok(report));
+    }
+    let missing = ReportId("none".into());
+    assert_eq!(sqlite.report(&missing), Err(StoreError::NotFound));
+    assert_eq!(memory.report(&missing), Err(StoreError::NotFound));
+}
+
+#[test]
+fn matches_the_memory_store_and_survives_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    assert_eq!(sqlite.state().unwrap(), memory.state().unwrap());
+    assert_eq!(events(&sqlite, 0, 10), events(&memory, 0, 10));
+    for (index, batch) in batches().into_iter().enumerate() {
+        let time = at(index as i64);
+        let expected = memory.commit(time, batch.clone());
+        assert_eq!(
+            sqlite.commit(time, batch),
+            expected,
+            "{index} 番目のまとまり"
+        );
+        assert!(expected.is_ok(), "{index} 番目のまとまり: {expected:?}");
+    }
+    assert_same(&sqlite, &memory);
+    drop(sqlite);
+    assert_same(&SqliteStore::open(location(dir.path())).unwrap(), &memory);
+}
+
+#[test]
+fn closed_attention_is_newest_closed_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let setup = vec![
+        DeckEvent::AttentionOpened(attention("first")),
+        DeckEvent::AttentionOpened(attention("second")),
+        DeckEvent::AttentionOpened(attention("third")),
+        DeckEvent::AttentionOpened(attention("open")),
+        // 開いた順と違う順に閉じる。
+        resolve("second", None),
+        resolve("third", None),
+        resolve(
+            "first",
+            Some(AttentionAnswer::Text(TextAnswer { text: "x".into() })),
+        ),
+    ];
+    memory.commit(at(0), setup.clone()).unwrap();
+    sqlite.commit(at(0), setup).unwrap();
+    for store in [&sqlite as &dyn DeckStore, &memory] {
+        let ids = |limit| -> Vec<String> {
+            let closed = store.closed_attention(limit).unwrap();
+            closed.into_iter().map(|a| a.id.0).collect()
+        };
+        assert_eq!(ids(10), ["first", "third", "second"]);
+        assert_eq!(ids(2), ["first", "third"]);
+        let open = store.state().unwrap().open_attention;
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id.0, "open");
+    }
+    assert_eq!(
+        sqlite.closed_attention(10).unwrap(),
+        memory.closed_attention(10).unwrap()
+    );
+}
+
+#[test]
+fn failures_record_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let setup = vec![
+        DeckEvent::MessageAppended(message(1, vec![])),
+        DeckEvent::AttentionOpened(attention("open")),
+        DeckEvent::AttentionOpened(attention("closed")),
+        resolve("closed", None),
+        track_with("tr-a", &[1, 2]),
+        // しまった Track は重なりを検査しない。
+        archived_track("tr-old", &[2]),
+    ];
+    memory.commit(at(0), setup.clone()).unwrap();
+    sqlite.commit(at(0), setup).unwrap();
+
+    let ok = fixture("project_updated");
+    let bad = [
+        DeckEvent::MessageDelta(MessageDelta {
+            session: SessionId("s".into()),
+            turn_id: None,
+            text: "x".into(),
+        }),
+        DeckEvent::Gap(Gap {
+            since: Rev(0),
+            reason: String::new(),
+        }),
+        DeckEvent::MessageAppended(message(1, every_block())),
+        DeckEvent::AttentionOpened(attention("open")),
+        resolve("closed", None),
+        resolve("none", None),
+        // ほかの Track に入っている Issue と、同じ Issue を2回つなぐもの。
+        track_with("tr-b", &[3, 2]),
+        track_with("tr-b", &[3, 3]),
+        track_with("tr-a", &[1, 1]),
+        // しまった Track を戻すときは、検査し直す。
+        track_with("tr-old", &[2]),
+    ];
+    for event in bad {
+        let batch = vec![ok.clone(), event];
+        let expected = memory.commit(at(1), batch.clone());
+        let actual = sqlite.commit(at(1), batch);
+        let kind = |result: &Result<Rev, StoreError>| {
+            std::mem::discriminant(result.as_ref().expect_err("失敗するはず"))
+        };
+        assert_eq!(kind(&actual), kind(&expected), "{actual:?} {expected:?}");
+        assert_same(&sqlite, &memory);
+    }
+}
+
+#[test]
+fn response_key_is_recorded_with_the_events_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let stores: [&mut dyn DeckStore; 2] = [&mut sqlite, &mut memory];
+    for store in stores {
+        let key = IdempotencyKey("k".into());
+        assert_eq!(store.idempotent_response(&key).unwrap(), None);
+
+        // 出来事で失敗したら、鍵も残らない。
+        let failed =
+            store.commit_with_response(at(0), vec![resolve("none", None)], key.clone(), "x".into());
+        assert_eq!(failed, Err(StoreError::NotFound));
+        assert_eq!(store.idempotent_response(&key).unwrap(), None);
+
+        let events = vec![fixture("project_updated")];
+        let rev = store
+            .commit_with_response(at(0), events.clone(), key.clone(), "first".into())
+            .unwrap();
+        assert_eq!(rev, Rev(1));
+        assert_eq!(
+            store.idempotent_response(&key).unwrap().as_deref(),
+            Some("first")
+        );
+
+        // 同じ鍵の2回目は、出来事も記録しない。
+        let again = store.commit_with_response(at(1), events, key.clone(), "second".into());
+        assert!(matches!(again, Err(StoreError::Conflict(_))));
+        assert_eq!(store.state().unwrap().rev, Rev(1));
+        assert_eq!(
+            store.idempotent_response(&key).unwrap().as_deref(),
+            Some("first")
+        );
+
+        // 出来事のない書き込み。
+        let other = IdempotencyKey("other".into());
+        let rev = store
+            .commit_with_response(at(2), vec![], other.clone(), String::new())
+            .unwrap();
+        assert_eq!(rev, Rev(1));
+        assert_eq!(
+            store.idempotent_response(&other).unwrap().as_deref(),
+            Some("")
+        );
+    }
+}
+
+#[test]
+fn observe_changes_only_the_current_observation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStore::open(location(dir.path())).unwrap();
+    let owned = Ownership::Owned(OwnedProcess { pid: 1 });
+    store
+        .commit(
+            at(0),
+            vec![DeckEvent::SessionUpdated(session("s", owned.clone()))],
+        )
+        .unwrap();
+    let before = events(&store, 0, 10);
+    let observation = SessionObservation {
+        at: at(100),
+        source: ObservationSource::StreamJson,
+    };
+    store
+        .observe(&SessionId("s".into()), observation.clone())
+        .unwrap();
+    let state = store.state().unwrap();
+    assert_eq!(state.rev, Rev(1));
+    let mut expected = session("s", owned.clone());
+    expected.observed = Some(observation.clone());
+    assert_eq!(state.sessions, vec![expected]);
+    assert_eq!(events(&store, 0, 10), before, "出来事の記録は変わらない");
+    assert_eq!(
+        store.observe(&SessionId("none".into()), observation),
+        Err(StoreError::NotFound)
+    );
+    // 次の SessionUpdated の値が、今の観測になる。
+    store
+        .commit(at(1), vec![DeckEvent::SessionUpdated(session("s", owned))])
+        .unwrap();
+    assert_eq!(store.state().unwrap().sessions[0].observed, None);
+}
+
+#[test]
+fn timeline_rev_and_time_come_from_the_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStore::open(location(dir.path())).unwrap();
+    let DeckEvent::TimelineAppended(mut entry) = fixture("timeline_appended") else {
+        panic!("timeline の見本ではない");
+    };
+    entry.rev = Rev(999);
+    entry.at = at(-999);
+    store
+        .commit(at(3), vec![DeckEvent::TimelineAppended(entry)])
+        .unwrap();
+    let page = store
+        .timeline(&TimelineQuery {
+            before: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!((page.entries[0].rev, page.entries[0].at), (Rev(1), at(3)));
+}
+
+#[test]
+fn project_timeline_keeps_the_project_and_its_sessions() {
+    fn entry(project: Option<&str>, session: Option<&str>) -> DeckEvent {
+        DeckEvent::TimelineAppended(TimelineEntry {
+            rev: Rev(0),
+            at: at(0),
+            kind: TimelineKind::SessionStarted,
+            summary: "架空の出来事".into(),
+            work: project.map(|project| WorkRef {
+                project: ProjectId(project.into()),
+                ..work_ref()
+            }),
+            session: session.map(|session| SessionId(session.into())),
+        })
+    }
+    fn revs(page: &TimelinePage) -> Vec<i64> {
+        page.entries.iter().map(|entry| entry.rev.0).collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let stores: [&mut dyn DeckStore; 2] = [&mut sqlite, &mut memory];
+    for store in stores {
+        // rev 1〜6。企画 p の作業、p に紐づくセッション s1、どちらでもないもの、の順に並べる。
+        for (offset, event) in [
+            entry(Some("p"), None),
+            entry(Some("other"), Some("s1")),
+            entry(Some("other"), Some("s2")),
+            entry(None, Some("s1")),
+            entry(None, None),
+            entry(Some("p"), Some("s2")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.commit(at(offset as i64), vec![event]).unwrap();
+        }
+        let scope = TimelineScope {
+            project: ProjectId("p".into()),
+            sessions: vec![SessionId("s1".into()), SessionId("none".into())],
+        };
+        let page = |before, limit| {
+            store
+                .project_timeline(&scope, &TimelineQuery { before, limit })
+                .unwrap()
+        };
+        let all = page(None, 10);
+        assert_eq!((revs(&all), all.has_more), (vec![6, 4, 2, 1], false));
+        let first = page(None, 2);
+        assert_eq!((revs(&first), first.has_more), (vec![6, 4], true));
+        let rest = page(Some(Rev(4)), 2);
+        assert_eq!((revs(&rest), rest.has_more), (vec![2, 1], false));
+        // セッションを渡さなければ、作業が企画のものだけが残る。
+        let works_only = store
+            .project_timeline(
+                &TimelineScope {
+                    project: ProjectId("p".into()),
+                    sessions: vec![],
+                },
+                &TimelineQuery {
+                    before: None,
+                    limit: 10,
+                },
+            )
+            .unwrap();
+        assert_eq!(revs(&works_only), vec![6, 1]);
+    }
+}
+
+#[test]
+fn coordinator_index_matches_and_survives_reopening() {
+    fn scenario(
+        store: &mut dyn DeckStore,
+    ) -> (Vec<CoordinatorRecord>, Vec<CoordinatorSessionRecord>) {
+        let id = CoordinatorId("project-p".into());
+        let mut record = CoordinatorRecord {
+            id: id.clone(),
+            project: Some(ProjectId("p".into())),
+            created_at: at(0),
+            generation: 0,
+            session: Some(SessionId("s1".into())),
+            generation_started_at: Some(at(1)),
+            used: true,
+            context_tokens: Some(u32::MAX),
+            last_handoff_at: None,
+            last_handoff_file: None,
+            last_error: Some("失敗".into()),
+        };
+        store.put_coordinator(&record).unwrap();
+        let global = CoordinatorRecord {
+            id: CoordinatorId("global".into()),
+            project: None,
+            session: None,
+            used: false,
+            context_tokens: None,
+            generation_started_at: None,
+            last_error: None,
+            ..record.clone()
+        };
+        store.put_coordinator(&global).unwrap();
+        let mut first = CoordinatorSessionRecord {
+            coordinator: id.clone(),
+            session: SessionId("s1".into()),
+            generation: 0,
+            started_at: at(1),
+            ended_at: None,
+            reason: None,
+            handoff_file: None,
+        };
+        store.put_coordinator_session(&first).unwrap();
+        // 引き継ぎのあと。作った時刻と企画は変わらない。
+        record.generation = 1;
+        record.session = Some(SessionId("s2".into()));
+        record.last_handoff_at = Some(at(2));
+        record.last_handoff_file = Some("0000-x.md".into());
+        record.last_error = None;
+        record.created_at = at(9);
+        record.project = None;
+        store.put_coordinator(&record).unwrap();
+        first.ended_at = Some(at(2));
+        first.reason = Some(HandoffReason::Tokens);
+        first.handoff_file = Some("0000-x.md".into());
+        store.put_coordinator_session(&first).unwrap();
+        store
+            .put_coordinator_session(&CoordinatorSessionRecord {
+                session: SessionId("s2".into()),
+                generation: 1,
+                started_at: at(3),
+                ended_at: None,
+                reason: None,
+                handoff_file: None,
+                ..first.clone()
+            })
+            .unwrap();
+        assert_eq!(store.coordinator_sessions(&id, 1).unwrap().len(), 1);
+        (
+            store.coordinators().unwrap(),
+            store.coordinator_sessions(&id, 10).unwrap(),
+        )
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let from_sqlite = scenario(&mut sqlite);
+    assert_eq!(from_sqlite, scenario(&mut MemoryStore::default()));
+    let (coordinators, sessions) = from_sqlite;
+    assert_eq!(coordinators.len(), 2);
+    assert_eq!(coordinators[0].created_at, at(0));
+    assert_eq!(coordinators[0].project, Some(ProjectId("p".into())));
+    assert_eq!(sessions[0].session, SessionId("s2".into()));
+    assert_eq!(sessions[1].reason, Some(HandoffReason::Tokens));
+    assert_eq!(sqlite.state().unwrap().rev, Rev(0));
+
+    drop(sqlite);
+    let reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(reopened.coordinators().unwrap(), coordinators);
+}
+
+#[test]
+fn board_outbox_matches_and_drops_stale_results() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<String> {
+        let mut log = Vec::new();
+        let issue = github(127);
+        let pr = github(134);
+        // owner は小文字にそろう。同じ PR が2つの board に入っても別の行になる。
+        let (two, three) = (BoardRef::new("Example", 2), BoardRef::new("example", 3));
+        let item =
+            |board: &BoardRef, item: &GitHubItem, status: Option<Column>, offset: i64| BoardItem {
+                board: board.clone(),
+                item: item.clone(),
+                project_item_id: format!("PVTI_{offset}"),
+                status,
+                github_updated_at: at(offset),
+            };
+        let mv = |board: &BoardRef, item: &GitHubItem, column: Column| BoardMove {
+            board: board.clone(),
+            item: item.clone(),
+            column,
+        };
+        store.put_board_item(&item(&two, &pr, None, 0)).unwrap();
+        store
+            .put_board_item(&item(&two, &issue, Some(Column::Todo), 1))
+            .unwrap();
+        store
+            .put_board_item(&item(&two, &pr, Some(Column::Done), 2))
+            .unwrap();
+        store
+            .put_board_item(&item(&three, &pr, Some(Column::Idea), 3))
+            .unwrap();
+        log.push(format!("{:?}", store.board_items().unwrap()));
+
+        let rev = store
+            .write(
+                at(10),
+                StoreWrite {
+                    events: vec![DeckEvent::TrackUpdated(sample_track())],
+                    moves: vec![
+                        mv(&two, &issue, Column::InProgress),
+                        mv(&two, &pr, Column::InProgress),
+                        mv(&three, &pr, Column::InProgress),
+                    ],
+                    response: None,
+                },
+            )
+            .unwrap();
+        log.push(format!("{rev:?} {:?}", store.outbox().unwrap()));
+        let first = store.outbox().unwrap();
+        let (old_issue, pr_entry) = (first[0].clone(), first[1].clone());
+
+        // 送っている間に同じ項目を積み直すと、古い seq の結果では消えず、書き換わらない。
+        let again = StoreWrite {
+            moves: vec![mv(&two, &issue, Column::Preview)],
+            ..StoreWrite::default()
+        };
+        store.write(at(11), again).unwrap();
+        log.push(format!("{}", store.finish_outbox(&old_issue).unwrap()));
+        log.push(format!(
+            "{}",
+            store.retry_outbox(&old_issue, at(99), "old").unwrap()
+        ));
+        log.push(format!(
+            "{}",
+            store.retry_outbox(&pr_entry, at(100), "boom").unwrap()
+        ));
+        log.push(format!("{:?}", store.outbox().unwrap()));
+        let newest = store.outbox().unwrap();
+        let newest = newest.iter().find(|e| e.item == issue).unwrap();
+        log.push(format!("{}", store.finish_outbox(newest).unwrap()));
+
+        // 再送の鍵と列の移動を一緒に書く。同じ鍵の2回目は、移動も積まない。
+        let key = IdempotencyKey("move".into());
+        let keyed = || StoreWrite {
+            moves: vec![mv(&two, &issue, Column::Done)],
+            response: Some(IdempotentResponse {
+                key: key.clone(),
+                response: "ok".into(),
+            }),
+            ..StoreWrite::default()
+        };
+        log.push(format!("{:?}", store.write(at(12), keyed())));
+        log.push(format!("{:?}", store.idempotent_response(&key).unwrap()));
+        log.push(format!("{:?}", store.write(at(13), keyed())));
+        log.push(format!("{:?}", store.outbox().unwrap()));
+
+        // 出来事が断られたら、outbox にも積まない。
+        let failed = store.write(
+            at(14),
+            StoreWrite {
+                events: vec![track_with("tr-other", &[127])],
+                moves: vec![mv(&two, &issue, Column::Idea)],
+                response: None,
+            },
+        );
+        log.push(format!("{failed:?}"));
+        log.push(format!("{:?}", store.outbox().unwrap()));
+
+        // 失敗している待ちを積み直すと、回数・次に送る時刻・理由を引き継ぐ。諦めた待ちは数え直す。
+        let waiting = |store: &mut dyn DeckStore| {
+            let entries = store.outbox().unwrap();
+            entries
+                .into_iter()
+                .find(|e| e.board == two && e.item == pr)
+                .unwrap()
+        };
+        let move_pr = |column: Column| StoreWrite {
+            moves: vec![mv(&two, &pr, column)],
+            ..StoreWrite::default()
+        };
+        store.write(at(15), move_pr(Column::Preview)).unwrap();
+        let carried = waiting(store);
+        assert_eq!(
+            (carried.attempts, carried.next_at, carried.enqueued_at),
+            (1, at(100), at(15))
+        );
+        assert_eq!(carried.last_error.as_deref(), Some("boom"));
+        for _ in carried.attempts..OUTBOX_MAX_ATTEMPTS {
+            let entry = waiting(store);
+            store.retry_outbox(&entry, at(200), "still").unwrap();
+        }
+        store.write(at(16), move_pr(Column::Done)).unwrap();
+        let fresh = waiting(store);
+        assert_eq!(
+            (fresh.attempts, fresh.next_at, fresh.last_error),
+            (0, at(16), None)
+        );
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let from_sqlite = scenario(&mut sqlite);
+    assert_eq!(from_sqlite, scenario(&mut memory));
+    assert_eq!(from_sqlite[2], "false");
+    assert_eq!(from_sqlite[3], "false");
+    assert_eq!(from_sqlite[4], "true");
+    assert_eq!(from_sqlite[6], "true");
+    assert!(from_sqlite[7].starts_with("Ok("), "{}", from_sqlite[7]);
+    assert_eq!(from_sqlite[8], r#"Some("ok")"#);
+    assert!(from_sqlite[9].contains("Conflict"), "{}", from_sqlite[9]);
+    assert!(from_sqlite[11].contains("Conflict"), "{}", from_sqlite[11]);
+    assert_eq!(from_sqlite[10], from_sqlite[12]);
+    let items = sqlite.board_items().unwrap();
+    assert_eq!(items.len(), 3);
+    assert!(items.iter().all(|i| i.board.owner() == "example"));
+    let outbox = sqlite.outbox().unwrap();
+    assert_eq!(outbox.len(), 3);
+    assert!(
+        outbox
+            .iter()
+            .any(|e| e.item == github(127) && e.column == Column::Done)
+    );
+    assert_same(&sqlite, &memory);
+    drop(sqlite);
+    let reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(reopened.outbox().unwrap(), memory.outbox().unwrap());
+    assert_eq!(
+        reopened.board_items().unwrap(),
+        memory.board_items().unwrap()
+    );
+}

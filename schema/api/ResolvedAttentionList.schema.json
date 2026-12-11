@@ -1,0 +1,496 @@
+{
+  "$defs": {
+    "AllowAnswer": {
+      "properties": {
+        "remember": {
+          "description": "同じ種類の操作を、このセッションでは以後も許可する。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "remember"
+      ],
+      "type": "object"
+    },
+    "AttentionAnswer": {
+      "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ChoiceAnswer"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AllowAnswer"
+            },
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DenyAnswer"
+            },
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DismissAnswer"
+            },
+            "kind": {
+              "const": "dismiss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AttentionDisplay": {
+      "description": "判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。",
+      "properties": {
+        "answer_summary": {
+          "description": "閉じた判断待ちの答えの要約。開いている間は省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "can_remember": {
+          "description": "許可するときに「以後も許可」を選べる。",
+          "type": "boolean"
+        },
+        "kind_label": {
+          "description": "種類の名前（「権限の確認」など）。",
+          "type": "string"
+        },
+        "permission_input": {
+          "description": "権限の確認の入力を読む形にしたもの。省いた入力は、省いたままの文字列。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommendation": {
+          "description": "推す選択肢の1行（「推奨：A（ほか1案）」）。推す選択肢がなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "一覧と詳細の題名。CLI の権限の確認はツール名を入れた問い、ほか（dot の書き込みの承認を含む）は\n`ask`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind_label",
+        "title",
+        "can_remember"
+      ],
+      "type": "object"
+    },
+    "AttentionId": {
+      "description": "判断待ちの ID。",
+      "type": "string"
+    },
+    "AttentionItem": {
+      "description": "判断待ち。",
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ask": {
+          "description": "何を聞いているか（画面にそのまま出す1〜2文）。",
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。"
+        },
+        "id": {
+          "$ref": "#/$defs/AttentionId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttentionKind"
+        },
+        "multi_select": {
+          "default": false,
+          "description": "`options` から複数を選べるか。1つの判断待ちは1つの問いにし、問いが複数あるときは判断待ちを分ける。",
+          "type": "boolean"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recommended": {
+          "description": "推す選択肢の添字。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "resolved_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AttentionStatus"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "ask",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "AttentionKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "review_request",
+            "blocked"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "permission",
+          "description": "ツールを使ってよいかの確認（stream-json の `can_use_tool`）。`permission` を持つ。",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "選択肢から決めてほしいこと。",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "自由に答える質問。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionStatus": {
+      "enum": [
+        "open",
+        "answered",
+        "dismissed"
+      ],
+      "type": "string"
+    },
+    "BlockId": {
+      "description": "会話の中の省略した本文（ツールの入出力、添付）の ID。本文は別のルートで取る。",
+      "type": "string"
+    },
+    "ChoiceAnswer": {
+      "properties": {
+        "indexes": {
+          "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "indexes"
+      ],
+      "type": "object"
+    },
+    "DenyAnswer": {
+      "properties": {
+        "message": {
+          "description": "Agent に返す理由。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "DismissAnswer": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "PermissionRequest": {
+      "description": "権限の確認の中身。",
+      "properties": {
+        "block_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "入力の全文を `GET /v2/sessions/{session}/blocks/{block}` で取るための ID。"
+        },
+        "blocked_path": {
+          "description": "作業フォルダの外への書き込みなどで止められたパス。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_preview": {
+          "type": "string"
+        },
+        "request_id": {
+          "description": "CLI の `control_request` の ID。答えるときにサービスが使う。",
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_use_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request_id",
+        "tool_name",
+        "input_preview"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "TextAnswer": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "Truncation": {
+      "description": "本文を短くしたときの情報。",
+      "properties": {
+        "shown_chars": {
+          "description": "送った文字数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "元の本文の大きさ（バイト）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shown_chars",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "閉じた判断待ち（回答済みと取り下げ）。閉じたのが新しいものから、サービスの上限の件数まで。\n開いている判断待ちは [`crate::StateSnapshot`] の `attention` にある。",
+  "properties": {
+    "items": {
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "items"
+  ],
+  "title": "ResolvedAttentionList",
+  "type": "object"
+}

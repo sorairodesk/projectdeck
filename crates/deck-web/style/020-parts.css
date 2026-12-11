@@ -1,0 +1,114 @@
+/* ボタン（egui の Button）。主ボタンは選択の色。リンクのボタンも同じ形にする */
+button, .button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  font: inherit;
+  font-size: var(--text-md);
+  line-height: var(--leading-tight);
+  color: var(--ink);
+  background: var(--surface-control);
+  border: var(--border-hair) solid transparent;
+  border-radius: var(--radius-control);
+  padding: 0 var(--space-5);
+  min-height: var(--size-control);
+  cursor: pointer;
+}
+.button:hover { text-decoration: none; }
+button:hover:not(:disabled), .button:hover { background: var(--surface-hover); border-color: var(--ink-subtle); }
+button:active:not(:disabled), .button:active { border-color: var(--ink); }
+button.primary { color: var(--on-accent); background: var(--accent); min-width: var(--size-button-min); }
+button.primary:hover:not(:disabled) { background: var(--accent); border-color: var(--on-accent); }
+button:disabled { opacity: 0.45; cursor: default; }
+
+/* 選ぶ欄と書く欄。同じ色と形にする */
+select, .draft-text {
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface-sunken);
+  border: var(--border-hair) solid var(--line);
+  border-radius: var(--radius-control);
+  min-height: var(--size-control);
+}
+
+/* 札（deck-ui の chip）。ok は済んだもの、attention は手当てが要るもの */
+.chip {
+  flex: none;
+  display: inline-block;
+  font-size: var(--text-xs);
+  line-height: var(--leading-normal);
+  color: var(--ink-muted);
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-chip);
+  padding: 0 var(--space-2);
+  white-space: nowrap;
+}
+
+/* バッジ：状態の色の丸と文字 */
+.badge {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  height: var(--size-badge);
+  padding: 0 var(--space-4);
+  font-size: var(--text-xs);
+  color: var(--tone);
+  background: var(--surface-sunken);
+  border-radius: var(--radius-chip);
+  white-space: nowrap;
+}
+.badge::before { content: ""; width: var(--size-dot-sm); height: var(--size-dot-sm); border-radius: var(--radius-round); background: currentColor; }
+
+/* タグ。色の付いた小さい文字。needs: は琥珀、priority: は赤、ほかは名前から4色のどれか */
+.tags { display: flex; gap: var(--space-1) var(--space-4); flex-wrap: wrap; }
+.tag { font-size: var(--text-xs); color: var(--tag); }
+.tag-0 { --tag: var(--info); }
+.tag-1 { --tag: var(--teal); }
+.tag-2 { --tag: var(--violet); }
+.tag-3 { --tag: var(--orange); }
+.tag-needs { --tag: var(--warn); }
+.tag-priority { --tag: var(--danger); }
+
+/* 面（deck-ui の card） */
+.card {
+  background: var(--surface-panel);
+  border-radius: var(--radius-card);
+  padding: var(--space-5);
+}
+
+/* プレート：色の下地と枠（deck-ui の plate）。--stroke で枠の濃さを mix の段から選ぶ */
+:where(.plate) { --tone: var(--info); --tone-fill: var(--info-fill); }
+.plate {
+  --stroke: var(--mix-border);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  color: var(--ink);
+  background: var(--tone-fill);
+  border: var(--border-plate) solid color-mix(in srgb, var(--tone) var(--stroke), transparent);
+  border-radius: var(--radius-card);
+}
+a.plate:hover { text-decoration: none; border-color: var(--tone); }
+
+/* 列の見出し（deck-ui の column_heading）：色の丸、名前、件数、下の線 */
+:where(.column-heading) { --tone: var(--info); }
+.column-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-height: calc(var(--size-control) + var(--space-4) + var(--border-accent));
+  padding-bottom: var(--space-4);
+  margin-bottom: var(--space-2);
+  border-bottom: var(--border-accent) solid color-mix(in srgb, var(--tone) var(--mix-border-soft), transparent);
+}
+.column-heading .dot { width: var(--size-dot-lg); height: var(--size-dot-lg); }
+.column-name { font-size: var(--text-lg); color: var(--tone); }
+.column-count { font-size: var(--text-sm); color: var(--ink-subtle); }
+
+/* 節の見出し（部品は view/parts.rs の SectionTitle） */
+.board-title { font-size: var(--text-lg); line-height: var(--leading-tight); color: var(--ink); margin-bottom: var(--space-2); }
+

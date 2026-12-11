@@ -1,0 +1,27 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v2/merge-queue/{entry}/move` の本文。",
+  "properties": {
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "index": {
+      "description": "同じリポジトリの待っている件の中で、何番目にするか（0 が先頭）。件数より大きければ最後。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "index",
+    "idempotency_key"
+  ],
+  "title": "MoveMergeQueueEntryRequest",
+  "type": "object"
+}

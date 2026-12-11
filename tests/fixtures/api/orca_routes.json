@@ -1,0 +1,22 @@
+[
+  {
+    "method": "GET",
+    "name": "orca_overview",
+    "path": "/v2/orca/overview"
+  },
+  {
+    "method": "GET",
+    "name": "orca_conversation",
+    "path": "/v2/orca/agents/{agent}/conversation"
+  },
+  {
+    "method": "GET",
+    "name": "orca_questions",
+    "path": "/v2/orca/questions"
+  },
+  {
+    "method": "GET",
+    "name": "orca_capabilities",
+    "path": "/v2/orca/capabilities"
+  }
+]

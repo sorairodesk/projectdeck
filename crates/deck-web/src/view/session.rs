@@ -1,0 +1,1034 @@
+//! セッションの会話。発言を時系列で出し、下に答えを待っているものと入力欄を固定する。
+//! 送れるかどうかはサービスが返すセッションの値で決める（[`chat::can_operate`]）。
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use deck_api::{
+    AgentSession, AttentionItem, BindingTarget, BlockId, ChannelRef, ContentBlock,
+    ConversationMessage, Detail, IdempotencyKey, MessageRef, MessageRole, OmitReason, ProjectId,
+    SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp, Truncation,
+    WorkRef,
+};
+use leptos::prelude::*;
+use wasm_bindgen_futures::spawn_local;
+
+use crate::base::DataMode;
+use crate::chat::{self, PAGE_LIMIT};
+use crate::client;
+use crate::route;
+use crate::sync::Shared;
+use crate::threads;
+use crate::view::choices::chat_markdown_view;
+use crate::view::markdown::markdown_view;
+use crate::view::notice_card::NoticeCard;
+use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
+use crate::view::start_thread::StartThreadButton;
+use crate::view::time::{local_time, now};
+
+/// 観測しているだけのセッションの会話を取り直す間隔。発言の出来事が届かないので、自分で取る。
+const OBSERVE_MS: i32 = 10_000;
+/// 一番下からこの距離（px）までなら、新しい発言に合わせて下へ送る。
+const FOLLOW_PX: f64 = 48.0;
+
+/// 会話をページではなく欄の中でスクロールするとき（看板の右の bot の欄）の、欄とその追いかけの状態。
+/// 欄を置く側が `provide_context` で渡し、欄の `scroll` で [`PaneScroll::on_scroll`] を呼ぶ。
+#[derive(Clone, Copy)]
+pub struct PaneScroll {
+    pub node: NodeRef<leptos::html::Div>,
+    following: StoredValue<bool>,
+    last_top: StoredValue<f64>,
+    /// 一番下から離れているか。「最新へ」のボタンを出す目印。
+    pub away: RwSignal<bool>,
+}
+
+impl PaneScroll {
+    pub fn new() -> Self {
+        Self {
+            node: NodeRef::new(),
+            following: StoredValue::new(true),
+            last_top: StoredValue::new(0.0),
+            away: RwSignal::new(false),
+        }
+    }
+
+    /// 欄のスクロールの位置と高さ。
+    fn scroll(self) -> Option<(f64, f64, f64)> {
+        let node = self.node.get_untracked()?;
+        Some((
+            f64::from(node.scroll_top()),
+            f64::from(node.client_height()),
+            f64::from(node.scroll_height()),
+        ))
+    }
+
+    /// 一番下へ送り、追いかけを再開する。
+    pub fn jump_to_latest(self) {
+        self.following.try_set_value(true);
+        self.away.try_set(false);
+        scroll_to_bottom_in(Some(self));
+    }
+
+    /// 欄をスクロールしたとき。一番下の近くなら追いかけ、上へ戻ったらやめる。
+    pub fn on_scroll(self) {
+        let Some((top, view, height)) = self.scroll() else {
+            return;
+        };
+        self.away.try_set(height - top - view > FOLLOW_PX);
+        if height - top - view <= FOLLOW_PX {
+            self.following.try_set_value(true);
+        } else if self.last_top.try_get_value().is_some_and(|last| top < last) {
+            self.following.try_set_value(false);
+        }
+        self.last_top.try_set_value(top);
+    }
+}
+
+/// ページ全体のスクロールの位置と高さ。
+fn page_scroll() -> Option<(f64, f64, f64)> {
+    let window = web_sys::window()?;
+    let height = window.document()?.document_element()?.scroll_height();
+    let view = window.inner_height().ok()?.as_f64()?;
+    Some((window.scroll_y().ok()?, view, f64::from(height)))
+}
+
+fn near_bottom() -> bool {
+    page_scroll().is_some_and(|(top, view, height)| height - top - view <= FOLLOW_PX)
+}
+
+fn scroll_to(top: f64) {
+    if let Some(window) = web_sys::window() {
+        window.scroll_to_with_x_and_y(0.0, top);
+    }
+}
+
+pub(super) fn scroll_to_bottom() {
+    scroll_to_bottom_in(None);
+}
+
+/// 一番下へ送る。`pane` があれば欄の中を、なければページを送る。
+pub(super) fn scroll_to_bottom_in(pane: Option<PaneScroll>) {
+    request_animation_frame(move || match pane {
+        Some(pane) => {
+            if let Some(node) = pane.node.get_untracked() {
+                node.set_scroll_top(node.scroll_height());
+            }
+        }
+        None => {
+            if let Some((_, _, height)) = page_scroll() {
+                scroll_to(height);
+            }
+        }
+    });
+}
+
+/// `tail`（末尾の発言の目印）が変わったら、一番下を見ているときだけ追いかける。
+/// 欄の中に置かれたとき（[`PaneScroll`] が渡されているとき）は、欄の中を追いかける。
+pub(super) fn follow_bottom<T>(tail: Memo<T>)
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+{
+    if let Some(pane) = use_context::<PaneScroll>() {
+        Effect::new(move |previous: Option<()>| {
+            tail.get();
+            if previous.is_none() || pane.following.get_value() {
+                scroll_to_bottom_in(Some(pane));
+            }
+        });
+        return;
+    }
+    // 発言が足されたあとに測ると、大きい発言で「下にいない」と判定してしまうので、
+    // 追いかけるかどうかはスクロールしたときに決めておく。上へ戻ったらやめる。
+    let following = StoredValue::new(true);
+    let last_top = StoredValue::new(0.0);
+    let on_scroll = window_event_listener(leptos::ev::scroll, move |_| {
+        let Some((top, _, _)) = page_scroll() else {
+            return;
+        };
+        if near_bottom() {
+            following.try_set_value(true);
+        } else if last_top.try_get_value().is_some_and(|last| top < last) {
+            following.try_set_value(false);
+        }
+        last_top.try_set_value(top);
+    });
+    on_cleanup(move || on_scroll.remove());
+    Effect::new(move |previous: Option<()>| {
+        tail.get();
+        if previous.is_some() && following.get_value() {
+            scroll_to_bottom();
+        }
+    });
+}
+
+/// 画面に出すセッションと、その値を作った時刻。
+#[derive(Clone, PartialEq)]
+struct Info {
+    session: AgentSession,
+    generated_at: Timestamp,
+}
+
+impl Info {
+    /// 古い値の状態は、事実として出さない。
+    fn state_label(&self) -> &'static str {
+        if self
+            .session
+            .freshness
+            .for_display(self.generated_at, now())
+            .is_fresh()
+        {
+            chat::state_label(self.session.state)
+        } else {
+            "未確認"
+        }
+    }
+}
+
+#[component]
+pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
+    shared.chat.update(|chat| chat.open(session.clone()));
+    let id = StoredValue::new(session);
+    let alive = Arc::new(AtomicBool::new(true));
+    on_cleanup({
+        let alive = Arc::clone(&alive);
+        move || alive.store(false, Ordering::Relaxed)
+    });
+
+    // 一覧にまだないセッション（起動した直後など）は、1件を取る。
+    let fetched = RwSignal::new(None::<Info>);
+    let info = Memo::new(move |_| {
+        let listed = shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            let session = s
+                .sessions
+                .iter()
+                .find(|x| id.with_value(|id| &x.id == id))?;
+            Some(Info {
+                session: session.clone(),
+                generated_at: s.generated_at,
+            })
+        });
+        listed.or_else(|| fetched.get())
+    });
+    let missing = RwSignal::new(None::<String>);
+    spawn_local(async move {
+        match client::fetch_session(&id.get_value()).await {
+            Ok(response) => {
+                fetched.try_set(Some(Info {
+                    session: response.session,
+                    generated_at: response.generated_at,
+                }));
+            }
+            Err(error) => {
+                missing.try_set(Some(error.to_string()));
+            }
+        }
+    });
+
+    // 最新のページを取る。開いたとき、つなぎ直したとき、送ったあとに呼ぶ。
+    // 長いツール出力と添付は、開くまで取らないので、いつも先頭だけを頼む。
+    let error = RwSignal::new(None::<String>);
+    let refresh = Callback::new(move |()| {
+        spawn_local(async move {
+            let session = id.get_value();
+            match client::fetch_messages(&session, None, PAGE_LIMIT, Detail::Summary).await {
+                Ok(page) => {
+                    let first = shared.chat.with_untracked(|c| !c.loaded());
+                    let follow = first || near_bottom();
+                    if error.try_set(None).is_none() {
+                        shared.chat.maybe_update(|chat| {
+                            let ours = chat.is(&page.session);
+                            chat.put_latest(page);
+                            ours
+                        });
+                        if follow {
+                            scroll_to_bottom();
+                        }
+                    }
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+        });
+    });
+    let stale = Memo::new(move |_| shared.chat.with(chat::Chat::stale));
+    // Memo は読むまで計算されず、`track()` だけでは変化が届かないので、値を読む。
+    Effect::new(move |_| {
+        stale.get();
+        refresh.run(());
+    });
+
+    // 省データへ切り替えたら、途中経過は届かなくなる。
+    let saver = Memo::new(move |_| shared.mode.get().mode == DataMode::Saver);
+    Effect::new(move |_| {
+        if saver.get() {
+            shared.chat.update(chat::Chat::drop_partial);
+        }
+    });
+
+    // 観測しているだけのセッションは、出来事が来ないので定期的に取り直す。省データでは取らない。
+    let observed = Memo::new(move |_| {
+        info.with(|i| {
+            i.as_ref()
+                .is_some_and(|i| !i.session.ownership.accepts_send())
+        })
+    });
+    spawn_local(async move {
+        loop {
+            client::sleep(OBSERVE_MS).await;
+            if !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            if observed.try_get_untracked() == Some(true)
+                && saver.try_get_untracked() == Some(false)
+            {
+                refresh.run(());
+            }
+        }
+    });
+
+    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。
+    let tail = Memo::new(move |_| {
+        shared.chat.with(|c| {
+            (
+                c.messages().last().map(|m| m.seq),
+                c.partial().map(str::len),
+            )
+        })
+    });
+    follow_bottom(tail);
+
+    let loading_older = RwSignal::new(false);
+    let load_older = move |_| {
+        let Some(before) = shared.chat.with_untracked(chat::Chat::oldest) else {
+            return;
+        };
+        loading_older.set(true);
+        spawn_local(async move {
+            let session = id.get_value();
+            match client::fetch_messages(&session, Some(before), PAGE_LIMIT, Detail::Summary).await
+            {
+                Ok(page) => {
+                    if error.try_set(None).is_none() {
+                        // 読んでいた発言が動かないように、増えた高さだけ下へ送る。
+                        let before = page_scroll();
+                        shared.chat.update(|chat| chat.put_older(page));
+                        request_animation_frame(move || {
+                            if let (Some((top, _, old)), Some((_, _, new))) =
+                                (before, page_scroll())
+                            {
+                                scroll_to(top + new - old);
+                            }
+                        });
+                    }
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+            loading_older.try_set(false);
+        });
+    };
+
+    // 発言からスレッドを始めるときの、企画とチャンネル。紐づけのない会話からは始められない。
+    let channel = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            let s = s.as_ref()?;
+            id.with_value(|id| threads::session_channel(&s.bindings, &s.tracks, id))
+        })
+    });
+
+    let messages = move || {
+        shared.chat.with(|c| {
+            c.messages()
+                .filter(|m| chat::is_shown(m))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    };
+    let all_rows = Memo::new(move |_| {
+        let session = id.get_value();
+        chat::group_rows(
+            messages()
+                .into_iter()
+                .map(|m| (session.clone(), m))
+                .collect(),
+            |(_, m)| chat::is_quiet(m),
+        )
+    });
+    let session_busy = Signal::derive(move || {
+        info.with(|i| i.as_ref().is_some_and(|i| chat::is_busy(i.session.state)))
+    });
+    // 途中経過は、省データの間は出さない。
+    let partial = move || {
+        (!saver.get())
+            .then(|| shared.chat.with(|c| c.partial().map(str::to_string)))
+            .flatten()
+    };
+
+    view! {
+        <SessionHead shared=shared info=info />
+        {move || {
+            (info.with(Option::is_none))
+                .then(|| missing.get())
+                .flatten()
+                .map(|m| view! { <Notice kind=NoticeKind::Error>{format!("セッションを取得できません：{m}")}</Notice> })
+        }}
+        {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("会話を取得できません：{m}")}</Notice> })}
+        <Show when=move || shared.chat.with(|c| c.has_older())>
+            <div class="actions">
+                <button type="button" disabled=move || loading_older.get() on:click=load_older>
+                    "これより前の発言を読み込む"
+                </button>
+            </div>
+        </Show>
+        {move || {
+            let (loaded, empty) = shared.chat.with(|c| (c.loaded(), c.messages().next().is_none()));
+            if !loaded && error.with(Option::is_none) {
+                view! { <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p> }.into_any()
+            } else if loaded && empty {
+                view! { <p class="weak">"まだ発言はありません。"</p> }.into_any()
+            } else {
+                ().into_any()
+            }
+        }}
+        <ol class="posts" aria-label="会話">
+            <For
+                each=move || all_rows.get()
+                key=row_key
+                children=move |row| match row {
+                    chat::Row::One((session, message)) => view! { <Message shared=shared session=StoredValue::new(session) channel=channel message=message /> }.into_any(),
+                    chat::Row::Quiet(list) => {
+                        let first = (list[0].0.clone(), list[0].1.seq);
+                        view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy /> }.into_any()
+                    }
+                }
+            />
+            {move || {
+                partial().map(|text| view! {
+                    <li class="card post">
+                        <p class="meta">"Claude・返答中"</p>
+                        {markdown_view(&text)}
+                    </li>
+                })
+            }}
+        </ol>
+        <Footer shared=shared info=info id=id refresh=refresh />
+    }
+}
+
+/// 戻る先、名前、役割、状態。作業に紐づくセッションは、その作業の画面へ戻る。
+#[component]
+fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
+    let back = Memo::new(move |_| {
+        let id = info.with(|i| i.as_ref().map(|i| i.session.id.clone()))?;
+        shared.snapshot.with(|s| {
+            s.as_ref()?.bindings.iter().find_map(|binding| {
+                match (&binding.target, binding.session == id) {
+                    (BindingTarget::Work(work), true) => Some(work.clone()),
+                    _ => None,
+                }
+            })
+        })
+    });
+    view! {
+        <PageHead>
+            {move || match back.get() {
+                Some(work) => view! {
+                    <a class="button" href=route::work_href(&work)>{format!("← #{} へ", work.issue.0)}</a>
+                }
+                .into_any(),
+                None => view! { <BackLink href=route::HOME_HREF label="企画へ" /> }.into_any(),
+            }}
+        </PageHead>
+        {move || info.get().map(|info| {
+            let role = chat::role_label(info.session.role);
+            let name = info.session.name.clone().unwrap_or_else(|| format!("{role}の会話"));
+            view! {
+                <div class="reading-row">
+                    <h2>{name}</h2>
+                    <Chip>{role}</Chip>
+                    <Chip>{info.state_label()}</Chip>
+                </div>
+            }
+        })}
+    }
+}
+
+/// 畳んだ行の中身を、行の外の開閉の状態を保ったまま更新できるよう、行は先頭の発言で見分ける。
+pub(super) type RowItem = (SessionId, Arc<ConversationMessage>);
+
+pub(super) fn row_key(row: &chat::Row<RowItem>) -> (SessionId, u32, bool) {
+    match row {
+        chat::Row::One((s, m)) => (s.clone(), m.seq, false),
+        chat::Row::Quiet(list) => (list[0].0.clone(), list[0].1.seq, true),
+    }
+}
+
+/// 続けて並んだツールの発言を畳んだ1行。押すと中身を開く。実行中なら読み込み中の表示を添える。
+/// 行が増えても作り直さず、開いたままにする。
+#[component]
+pub(super) fn QuietGroup(
+    shared: Shared,
+    channel: Memo<Option<(ProjectId, ChannelRef)>>,
+    first: (SessionId, u32),
+    rows: Memo<Vec<chat::Row<RowItem>>>,
+    /// 会話が処理の途中か。止まった会話のツールは、結果が来なくても実行中と見せない。
+    busy: Signal<bool>,
+    #[prop(default = "Claude")] assistant: &'static str,
+) -> impl IntoView {
+    let first = StoredValue::new(first);
+    let items = Memo::new(move |_| {
+        let first = first.get_value();
+        rows.with(|rows| {
+            rows.iter()
+                .find_map(|row| match row {
+                    chat::Row::Quiet(list) if list[0].0 == first.0 && list[0].1.seq == first.1 => {
+                        Some(list.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+        })
+    });
+    let is_last = move || {
+        let first = first.get_value();
+        rows.with(|rows| match rows.last() {
+            Some(chat::Row::Quiet(list)) => list[0].0 == first.0 && list[0].1.seq == first.1,
+            _ => false,
+        })
+    };
+    let label = move || {
+        let count = items.with(|l| chat::tool_count(l.iter().map(|(_, m)| m.as_ref())));
+        if count == 0 {
+            "・・・".to_string()
+        } else {
+            format!("・・・ ツール {count}件")
+        }
+    };
+    let pending = move || {
+        busy.get()
+            && is_last()
+            && items.with(|l| chat::has_pending_tool(l.iter().map(|(_, m)| m.as_ref())))
+    };
+    view! {
+        <li class="quiet">
+            <details class="fold">
+                <summary>
+                    {label}
+                    {move || pending().then(|| view! { <span class="spinner" aria-label="実行中"></span> })}
+                </summary>
+                <ol class="posts">
+                    <For
+                        each=move || items.get()
+                        key=|(s, m)| (s.clone(), m.seq)
+                        children=move |(session, message)| view! { <Message shared=shared session=StoredValue::new(session) channel=channel message=message assistant=assistant /> }
+                    />
+                </ol>
+            </details>
+        </li>
+    }
+}
+
+fn speaker(message: &ConversationMessage, assistant: &'static str) -> &'static str {
+    let only_results = message
+        .blocks
+        .iter()
+        .all(|block| matches!(block, ContentBlock::ToolResult(_)));
+    match message.role {
+        MessageRole::User | MessageRole::System if only_results => "ツールの結果",
+        MessageRole::User => "あなた",
+        MessageRole::Assistant => assistant,
+        MessageRole::System => "システム",
+    }
+}
+
+#[component]
+pub(super) fn Message(
+    shared: Shared,
+    session: StoredValue<SessionId>,
+    channel: Memo<Option<(ProjectId, ChannelRef)>>,
+    message: Arc<ConversationMessage>,
+    /// 返答の発言者の名前。
+    #[prop(default = "Claude")]
+    assistant: &'static str,
+) -> AnyView {
+    let meta = format!(
+        "{}・{}",
+        speaker(&message, assistant),
+        local_time(message.at)
+    );
+    // 起点にできるのは、本文のある自分と返答の発言。サブエージェントの中の発言は除く。
+    let origin = (message.role != MessageRole::System
+        && message.parent_tool_use_id.is_none()
+        && !message.text().is_empty())
+    .then_some(message.seq);
+    let blocks = message
+        .blocks
+        .iter()
+        .map(|block| block_view(shared, session, block))
+        .collect_view();
+    // dot へ届いた Deck やほかのエージェントの知らせは、普通の発言と見分けがつくカードにする。
+    if message.role == MessageRole::User
+        && let Some(notice) = crate::notice::parse(&message.text())
+    {
+        return view! {
+            <li class="post-notice-row">
+                <NoticeCard notice=notice at=local_time(message.at) />
+            </li>
+        }
+        .into_any();
+    }
+    let role = match message.role {
+        MessageRole::User => "card post post-user",
+        MessageRole::Assistant => "card post post-assistant",
+        MessageRole::System => "card post post-system",
+    };
+    view! {
+        <li class=role>
+            <p class="meta">{meta}</p>
+            {blocks}
+            <crate::view::attach::AttachmentThumbs attachments=message.attachments.clone() />
+            {origin.map(|seq| view! { <StartFrom session=session channel=channel seq=seq /> })}
+        </li>
+    }
+    .into_any()
+}
+
+/// この発言を起点にスレッドを始めるボタン。
+#[component]
+fn StartFrom(
+    session: StoredValue<SessionId>,
+    channel: Memo<Option<(ProjectId, ChannelRef)>>,
+    seq: u32,
+) -> impl IntoView {
+    move || {
+        channel.get().map(|(project, channel)| {
+            let anchor = ThreadAnchor {
+                channel,
+                message: Some(MessageRef {
+                    session: session.get_value(),
+                    seq,
+                }),
+            };
+            view! { <StartThreadButton project=project anchor=anchor /> }
+        })
+    }
+}
+
+fn block_view(shared: Shared, session: StoredValue<SessionId>, block: &ContentBlock) -> AnyView {
+    match block {
+        ContentBlock::Text(text) => chat_markdown_view(&text.text),
+        ContentBlock::ToolUse(tool) => view! {
+            <ToolBlock
+                shared=shared
+                session=session
+                label=format!("ツール：{}", tool.name)
+                block_id=tool.block_id.clone()
+                preview=tool.input_preview.clone()
+                truncation=tool.truncation.clone()
+            />
+        }
+        .into_any(),
+        ContentBlock::ToolResult(tool) => view! {
+            <ToolBlock
+                shared=shared
+                session=session
+                label=if tool.is_error { "結果（失敗）".to_string() } else { "結果".to_string() }
+                block_id=tool.block_id.clone()
+                preview=tool.preview.clone()
+                truncation=tool.truncation.clone()
+            />
+        }
+        .into_any(),
+        ContentBlock::Attachment(file) => view! {
+            <p class="weak">
+                {format!("添付（{}、{}）は Web では開けません。", file.media_type, chat::size_label(file.total_bytes))}
+            </p>
+        }
+        .into_any(),
+        ContentBlock::Omitted(omitted) if omitted.reason == OmitReason::Detail => {
+            view! { <p class="weak">"添付があります（本文は取得していません）。"</p> }.into_any()
+        }
+        ContentBlock::Omitted(_) => ().into_any(),
+    }
+}
+
+/// ツールの入力か結果。畳んだ行には先頭の1行だけを出し、開いたときに全文を取る。省データでは取らない。
+#[component]
+fn ToolBlock(
+    shared: Shared,
+    session: StoredValue<SessionId>,
+    label: String,
+    block_id: BlockId,
+    preview: String,
+    truncation: Option<Truncation>,
+) -> impl IntoView {
+    let summary = format!("{label}　{}", chat::head_line(&preview));
+    let total = truncation.map(|t| chat::size_label(t.total_bytes));
+    let truncated = total.is_some();
+    let open = RwSignal::new(false);
+    let full = RwSignal::new(None::<String>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let block_id = StoredValue::new(block_id);
+    let saver = move || shared.mode.get().mode == DataMode::Saver;
+    Effect::new(move |_| {
+        if !truncated || !open.get() || saver() || full.with_untracked(Option::is_some) {
+            return;
+        }
+        if busy.get_untracked() {
+            return;
+        }
+        busy.set(true);
+        spawn_local(async move {
+            match client::fetch_block(&session.get_value(), &block_id.get_value()).await {
+                Ok(body) => {
+                    full.try_set(Some(body.text));
+                    error.try_set(None);
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    });
+    let preview = StoredValue::new(preview);
+    view! {
+        <details
+            class="fold"
+            on:toggle=move |ev| {
+                let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+                open.set(details.has_attribute("open"));
+            }
+        >
+            <summary>{summary}</summary>
+            <Show when=move || open.get()>
+                <pre class="preview">{move || full.get().unwrap_or_else(|| preview.get_value())}</pre>
+                {
+                    let total = total.clone();
+                    move || {
+                        let total = total.clone()?;
+                        if full.with(Option::is_some) {
+                            return None;
+                        }
+                        let note = if saver() {
+                            format!("省データの間は先頭だけを出します（全体は{total}）。")
+                        } else if let Some(error) = error.get() {
+                            format!("全文を取得できません：{error}")
+                        } else {
+                            format!("全文を取得中…（{total}）")
+                        };
+                        Some(view! { <p class="hint">{note}</p> })
+                    }
+                }
+            </Show>
+        </details>
+    }
+}
+
+/// 下に固定する部分。答えを待っているもの、入力欄、中断。
+#[component]
+fn Footer(
+    shared: Shared,
+    info: Memo<Option<Info>>,
+    id: StoredValue<SessionId>,
+    refresh: Callback<()>,
+) -> impl IntoView {
+    let operable =
+        Memo::new(move |_| info.with(|i| i.as_ref().map(|i| chat::can_operate(&i.session))));
+    let waiting = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().map_or_else(Vec::new, |s| {
+                id.with_value(|id| chat::waiting(s, id))
+                    .into_iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    view! {
+        <div class="composer">
+            <Show when=move || !waiting.with(Vec::is_empty)>
+                <section class="composer-waiting" aria-label="答えを待っているもの">
+                    {move || waiting.get().into_iter().map(waiting_view).collect_view()}
+                </section>
+            </Show>
+            {move || match operable.get() {
+                None => ().into_any(),
+                Some(true) => view! { <Composer shared=shared info=info id=id refresh=refresh /> }.into_any(),
+                Some(false) => {
+                    let note = if info.with_untracked(|i| {
+                        i.as_ref().is_some_and(|i| i.session.role == Some(SessionRole::Coordinator))
+                    }) {
+                        "統括 bot との会話は、bot の画面で行います。"
+                    } else {
+                        "観測しているだけのセッションです。読むことだけできます。"
+                    };
+                    view! { <p class="weak">{note}</p> }.into_any()
+                }
+            }}
+        </div>
+    }
+}
+
+/// 答えを待っているもの1件。中身を出し、判断待ちの画面へ案内する。
+fn waiting_view(item: AttentionItem) -> impl IntoView {
+    let kind_label = item.display.map(|display| display.kind_label);
+    let permission = item.permission.map(|request| {
+        view! {
+            <p class="weak">{format!("ツール：{}", request.tool_name)}</p>
+            <pre class="preview">{request.input_preview}</pre>
+            {request.blocked_path.map(|path| view! { <p class="weak">{format!("止められたパス：{path}")}</p> })}
+            {request.truncation.is_some().then(|| view! {
+                <Notice kind=NoticeKind::Warn>"内容が省略されています。"</Notice>
+            })}
+        }
+    });
+    view! {
+        <article class="card attention-card">
+            <div class="attention-kind">
+                <span class="kind-name">{kind_label}</span>
+            </div>
+            <p class="attention-ask">{item.ask}</p>
+            {permission}
+            {(!item.options.is_empty()).then(|| view! {
+                <p class="weak">{format!("選択肢：{}", item.options.join("／"))}</p>
+            })}
+            <p class="weak">
+                "ここからは答えられません。"
+                <a href=route::ATTENTION_HREF>"判断待ちを開く"</a>
+            </p>
+        </article>
+    }
+}
+
+/// 入力欄と送信、中断。送る文字は Markdown のまま渡す。
+///
+/// 送っている途中でも次の文を押せる（押した順に1つずつ送る）。相手が作業中・判断待ちなら、
+/// サービスが順番待ちにため、その一覧を入力欄の上に出す。
+#[component]
+fn Composer(
+    shared: Shared,
+    info: Memo<Option<Info>>,
+    id: StoredValue<SessionId>,
+    refresh: Callback<()>,
+) -> impl IntoView {
+    use crate::outbox::Outbox;
+    use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
+
+    let text = RwSignal::new(String::new());
+    let staged = crate::view::attach::Staged::new();
+    let preview = RwSignal::new(false);
+    let stopping = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let outbox = RwSignal::new(Outbox::default());
+    let running = RwSignal::new(false);
+    // 送れたら増やして、順番待ちを取り直す。
+    let reload = RwSignal::new(0_u32);
+    let state = Memo::new(move |_| info.with(|i| i.as_ref().map(|i| i.session.state)));
+    let busy = move || state.get().is_some_and(chat::is_busy);
+    let ended = move || state.get().is_some_and(chat::is_ended);
+
+    let drain = move || {
+        drain_outbox(
+            outbox,
+            running,
+            move |body: String, attachments, key| async move {
+                client::send_message(&id.get_value(), &body, attachments, key).await
+            },
+            Callback::new(move |_| {
+                reload.update(|n| *n = n.wrapping_add(1));
+                refresh.run(());
+                scroll_to_bottom();
+            }),
+        );
+    };
+    let send = move || {
+        let body = text.get_untracked();
+        let empty = body.trim().is_empty() && !staged.has_ready();
+        if empty || staged.uploading() || ended() {
+            return;
+        }
+        outbox.update(|o| o.push_with(body, staged.take(), client::new_key()));
+        text.set(String::new());
+        preview.set(false);
+        drain();
+    };
+    let interrupt = move |_| {
+        stopping.set(true);
+        error.set(None);
+        spawn_local(async move {
+            if let Err(failure) = client::interrupt_session(&id.get_value()).await {
+                error.try_set(Some(format!("中断できませんでした：{failure}")));
+            }
+            stopping.try_set(false);
+        });
+    };
+
+    view! {
+        <QueuedMessages
+            shared=shared
+            owner=Signal::derive(move || Some(QueueOwner::Session(id.get_value())))
+            reload=reload
+            stuck=Signal::derive(move || ended() || state.get() == Some(SessionState::Unknown))
+        />
+        <OutboxView
+            outbox=outbox
+            on_retry=Callback::new(move |()| {
+                outbox.update(Outbox::retry);
+                drain();
+            })
+            on_discard=Callback::new(move |back: String| {
+                text.update(|t| {
+                    if t.trim().is_empty() {
+                        *t = back;
+                    } else {
+                        *t = format!("{back}\n\n{t}");
+                    }
+                });
+            })
+        />
+        <Show
+            when=move || !preview.get()
+            fallback=move || view! { <div class="card composer-preview">{markdown_view(&text.get())}</div> }
+        >
+            <textarea
+                class="draft-text"
+                rows="4"
+                aria-label="Claude に送る文"
+                placeholder="Claude に送る文（Markdown。Ctrl+Enter で送信）"
+                disabled=ended
+                prop:value=move || text.get()
+                on:input=move |ev| text.set(event_target_value(&ev))
+                on:paste=move |ev| crate::view::attach::on_paste(staged, ev)
+                on:dragover=crate::view::attach::on_dragover
+                on:drop=move |ev| crate::view::attach::on_drop(staged, ev)
+                on:keydown=move |ev| {
+                    if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) && !ev.is_composing() {
+                        ev.prevent_default();
+                        send();
+                    }
+                }
+            ></textarea>
+        </Show>
+        <crate::view::attach::AttachBar staged=staged disabled=Signal::derive(ended) />
+        <div class="actions">
+            <button
+                type="button"
+                class="primary"
+                disabled=move || ended() || staged.uploading() || (text.with(|t| t.trim().is_empty()) && !staged.has_ready())
+                on:click=move |_| send()
+            >
+                {move || if busy() { "順番待ちに入れる" } else { "送る" }}
+            </button>
+            <button type="button" aria-pressed=move || preview.get().to_string() on:click=move |_| preview.update(|p| *p = !*p)>
+                {move || if preview.get() { "編集に戻る" } else { "プレビュー" }}
+            </button>
+            <Show when=busy>
+                <button type="button" disabled=move || stopping.get() on:click=interrupt>
+                    "中断"
+                </button>
+            </Show>
+        </div>
+        {move || ended().then(|| view! { <p class="hint">"このセッションは終わっているので、送れません。続けるときは fork してください。"</p> })}
+        {move || {
+            let when = if state.get() == Some(SessionState::Queued) {
+                "起こす順番を待っています。送った文は順番待ちに入り、起きたら古い順に渡します。"
+            } else {
+                "作業中か判断待ちです。送った文は順番待ちに入り、今のターンのあとに古い順に渡します。"
+            };
+            (busy() && !ended()).then(|| view! { <p class="hint">{when}</p> })
+        }}
+        {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+    }
+}
+
+/// 作業の画面の上に置く、この作業の会話の一覧と、新しい会話の開始。
+#[component]
+pub fn WorkSessions(shared: Shared, work: WorkRef) -> impl IntoView {
+    let work = StoredValue::new(work);
+    let sessions = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().map_or_else(Vec::new, |s| {
+                work.with_value(|work| chat::work_sessions(s, work))
+                    .into_iter()
+                    .map(|session| Info {
+                        session: session.clone(),
+                        generated_at: s.generated_at,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    });
+    let starting = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    // 失敗や時間切れのあとに押し直しても2つ起動しないように、成功するまで役割ごとに同じ鍵を使う。
+    let keys = StoredValue::new(Vec::<(SessionRole, IdempotencyKey)>::new());
+    let start = move |role: SessionRole| {
+        if starting.get_untracked() {
+            return;
+        }
+        let known = keys.with_value(|k| k.iter().find(|(r, _)| *r == role).map(|(_, k)| k.clone()));
+        let key = known.unwrap_or_else(|| {
+            let key = client::new_key();
+            keys.update_value(|k| k.push((role, key.clone())));
+            key
+        });
+        let request = StartSessionRequest {
+            role,
+            target: BindingTarget::Work(work.get_value()),
+            prompt: None,
+            model: None,
+            effort: None,
+            idempotency_key: key,
+        };
+        starting.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match client::start_session(&request).await {
+                Ok(response) => {
+                    keys.try_update_value(|k| k.retain(|(r, _)| *r != role));
+                    if let Some(window) = web_sys::window() {
+                        let _ = window
+                            .location()
+                            .set_hash(&route::session_href(&response.session.id));
+                    }
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!("会話を始められません：{failure}")));
+                }
+            }
+            starting.try_set(false);
+        });
+    };
+    view! {
+        <section class="card reading-card" aria-label="この作業の会話">
+            <div class="reading-row">
+                <h2>"会話"</h2>
+                <button type="button" disabled=move || starting.get() on:click=move |_| start(SessionRole::Work)>
+                    "作業用を始める"
+                </button>
+                <button type="button" disabled=move || starting.get() on:click=move |_| start(SessionRole::Chat)>
+                    "会話用を始める"
+                </button>
+                {move || starting.get().then(|| view! { <span class="weak">"起動中…"</span> })}
+            </div>
+            {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+            <ul class="files">
+                {move || sessions.get().into_iter().map(|info| {
+                    let role = chat::role_label(info.session.role);
+                    let name = info.session.name.clone().unwrap_or_else(|| format!("{role}の会話"));
+                    view! {
+                        <li>
+                            <a href=route::session_href(&info.session.id)>{name}</a>
+                            <span class="weak">{format!("　{role}・{}", info.state_label())}</span>
+                        </li>
+                    }
+                }).collect_view()}
+            </ul>
+        </section>
+    }
+}

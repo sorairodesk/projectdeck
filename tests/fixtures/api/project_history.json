@@ -1,0 +1,83 @@
+{
+  "generated_at": "2026-12-01T09:30:00Z",
+  "has_more": true,
+  "items": [
+    {
+      "at": "2026-12-01T10:00:00Z",
+      "content": {
+        "data": {
+          "author": "example-worker",
+          "body": "架空の説明",
+          "id": "tp-00000000-0001",
+          "media": {
+            "content_type": "image/png",
+            "height": 1080,
+            "kind": "image",
+            "size_bytes": 204800,
+            "width": 1920
+          },
+          "pos": 1,
+          "posted_at": "2026-12-01T10:00:00Z",
+          "thread": "th-00000000-0000"
+        },
+        "kind": "post"
+      }
+    },
+    {
+      "at": "2026-12-01T09:30:00Z",
+      "content": {
+        "data": {
+          "kind": "pr_merged",
+          "text": "「段0の骨組み」の PR #51 が merge された",
+          "url": "https://example.invalid/pull/51",
+          "work": {
+            "issue": 44,
+            "project": "project-deck",
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          }
+        },
+        "kind": "line"
+      }
+    },
+    {
+      "at": "2026-12-01T09:00:00Z",
+      "content": {
+        "data": {
+          "kind": "post",
+          "text": "「架空のスレッド」架空の説明",
+          "thread": "th-00000000-0000"
+        },
+        "kind": "line"
+      }
+    }
+  ],
+  "next_before": "t1190~p1764579600.tp-00000000-0000",
+  "project": "project-deck",
+  "threads": [
+    {
+      "anchor": {
+        "channel": {
+          "data": "project-deck",
+          "kind": "project"
+        }
+      },
+      "created_at": "2026-12-01T09:00:00Z",
+      "id": "th-00000000-0000",
+      "last_post_at": "2026-12-01T10:00:00Z",
+      "latest_media": {
+        "content_type": "image/png",
+        "height": 1080,
+        "kind": "image",
+        "size_bytes": 204800,
+        "width": 1920
+      },
+      "latest_post_id": "tp-00000000-0001",
+      "post_count": 2,
+      "project": "project-deck",
+      "title": "架空のスレッド"
+    }
+  ]
+}

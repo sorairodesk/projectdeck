@@ -1,0 +1,441 @@
+//! テスト用の取得元。deck-service などの担当が、本物の `gh`・`claude` なしでテストするために使う。
+
+use std::sync::Mutex;
+
+use deck_api::{
+    AgentSession, Column, Freshness, GitHubItem, ProjectSummary, RepoRef, Timestamp, WorkDetail,
+    WorkRef, WorkSummary,
+};
+
+use crate::{
+    AgentSource, BoardReader, BoardWriter, Fetched, GitHubBoard, ProjectItem, SourceError,
+    WorkSource,
+};
+
+/// 決めた企画と作業を返す [`WorkSource`]。`fail_with` を入れると失敗を返す。
+#[derive(Debug, Clone, Default)]
+pub struct FakeWorkSource {
+    pub projects: Vec<ProjectSummary>,
+    pub works: Vec<WorkSummary>,
+    /// [`WorkSource::fetch_work_detail`] が `summary.work` の一致するものを返す。
+    pub details: Vec<WorkDetail>,
+    pub fetched_at: Option<Timestamp>,
+    pub fail_with: Option<SourceError>,
+    /// [`WorkSource::fetch_works`] だけを失敗にする（`gh` が応答しないときの形。企画は設定から作れる）。
+    pub fail_works: Option<SourceError>,
+}
+
+impl FakeWorkSource {
+    fn result<T: Clone>(&self, items: &[T]) -> Result<Fetched<T>, SourceError> {
+        if let Some(error) = &self.fail_with {
+            return Err(error.clone());
+        }
+        Ok(Fetched {
+            at: self
+                .fetched_at
+                .unwrap_or_else(|| Timestamp::from_unix_secs(0).expect("0 は範囲内")),
+            items: items.to_vec(),
+        })
+    }
+}
+
+impl WorkSource for FakeWorkSource {
+    fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
+        self.result(&self.projects)
+    }
+
+    fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
+        if let Some(error) = &self.fail_works {
+            return Err(error.clone());
+        }
+        self.result(&self.works)
+    }
+
+    fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
+        if let Some(error) = &self.fail_with {
+            return Err(error.clone());
+        }
+        self.details
+            .iter()
+            .find(|detail| detail.summary.work == *work)
+            .cloned()
+            .ok_or_else(|| SourceError::Failed(format!("作業の詳細がない: #{}", work.issue.0)))
+    }
+}
+
+/// 決めたセッションを返す [`AgentSource`]。`freshness` は呼ばれた `now` で判定し直すので、
+/// 準拠テスト（[`crate::conformance::check_agent_source`]）を通る。
+#[derive(Debug, Default)]
+pub struct FakeAgentSource {
+    pub sessions: Vec<AgentSession>,
+    pub fail_with: Option<SourceError>,
+    /// 呼ばれた `now` の記録。
+    pub calls: Mutex<Vec<Timestamp>>,
+}
+
+impl AgentSource for FakeAgentSource {
+    fn fetch_sessions(&self, now: Timestamp) -> Result<Fetched<AgentSession>, SourceError> {
+        self.calls.lock().unwrap().push(now);
+        if let Some(error) = &self.fail_with {
+            return Err(error.clone());
+        }
+        let items = self
+            .sessions
+            .iter()
+            .cloned()
+            .map(|mut session| {
+                let observed_at = session.observed.as_ref().map(|o| o.at);
+                session.freshness = Freshness::classify(observed_at, now);
+                session
+            })
+            .collect();
+        Ok(Fetched { at: now, items })
+    }
+}
+
+/// [`FakeBoard`] の中身。テストはロックして読み書きする。
+#[derive(Debug, Default)]
+pub struct FakeBoardState {
+    pub items: Vec<(GitHubBoard, ProjectItem)>,
+    /// 成功した書き込み。
+    pub writes: Vec<(GitHubBoard, GitHubItem, Column)>,
+    /// 書き込みの時刻にする unix 秒。
+    pub now: i64,
+    pub fail_writes: Option<SourceError>,
+    pub fail_quota: Option<SourceError>,
+    pub fail_fetch: Option<SourceError>,
+    /// [`BoardReader::fetch_items`] を呼んだ回数。
+    pub fetches: u32,
+    /// 次の [`BoardReader::poll_changes`] が返す値。返したら `false` に戻る。
+    pub changed: bool,
+    /// 最後の [`BoardReader::poll_changes`] に渡した head。
+    pub heads: Vec<(RepoRef, String)>,
+}
+
+impl FakeBoardState {
+    /// 項目の Status を置く（GitHub の画面で変えた場合など）。
+    pub fn put(&mut self, board: &GitHubBoard, item: &GitHubItem, status: Option<Column>, at: i64) {
+        let value = ProjectItem {
+            item: item.clone(),
+            project_item_id: format!("PVTI_{}_{item}", board.number),
+            status,
+            updated_at: Timestamp::from_unix_secs(at).expect("時刻は範囲内"),
+        };
+        match self
+            .items
+            .iter_mut()
+            .find(|(b, existing)| b == board && existing.item == *item)
+        {
+            Some((_, existing)) => *existing = value,
+            None => self.items.push((board.clone(), value)),
+        }
+    }
+}
+
+/// メモリ上の GitHub Projects。[`BoardWriter`] と [`BoardReader`] を差し替える。
+#[derive(Debug, Default)]
+pub struct FakeBoard {
+    pub state: Mutex<FakeBoardState>,
+}
+
+impl BoardWriter for FakeBoard {
+    fn set_column(
+        &self,
+        board: &GitHubBoard,
+        item: &GitHubItem,
+        column: Column,
+    ) -> Result<ProjectItem, SourceError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = &state.fail_writes {
+            return Err(error.clone());
+        }
+        let now = state.now;
+        state.put(board, item, Some(column), now);
+        state.writes.push((board.clone(), item.clone(), column));
+        Ok(state
+            .items
+            .iter()
+            .find(|(b, existing)| b == board && existing.item == *item)
+            .map(|(_, item)| item.clone())
+            .expect("直前に置いた"))
+    }
+}
+
+impl BoardReader for FakeBoard {
+    fn check_quota(&self) -> Result<(), SourceError> {
+        match &self.state.lock().unwrap().fail_quota {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn fetch_items(&self, board: &GitHubBoard) -> Result<Vec<ProjectItem>, SourceError> {
+        let mut state = self.state.lock().unwrap();
+        state.fetches += 1;
+        if let Some(error) = &state.fail_fetch {
+            return Err(error.clone());
+        }
+        Ok(state
+            .items
+            .iter()
+            .filter(|(b, _)| b == board)
+            .map(|(_, item)| item.clone())
+            .collect())
+    }
+
+    fn poll_changes(&self, heads: &[(RepoRef, String)]) -> Result<bool, SourceError> {
+        let mut state = self.state.lock().unwrap();
+        state.heads = heads.to_vec();
+        Ok(std::mem::take(&mut state.changed))
+    }
+}
+
+/// [`FakeMergeQueueGitHub`] の PR 1つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeQueuePr {
+    pub title: String,
+    pub state: deck_api::PrState,
+    pub base: String,
+    pub head_sha: String,
+    pub labels: Vec<String>,
+    /// 前に付いていて、今は外れたラベル。
+    pub labeled_before: Vec<String>,
+    /// 本文。空なら「題 の本文」を返す。
+    pub body: String,
+    /// head のブランチが fork にある。
+    pub from_fork: bool,
+}
+
+fn fake_body(pr: &FakeQueuePr) -> String {
+    if pr.body.is_empty() {
+        format!("{} の本文", pr.title)
+    } else {
+        pr.body.clone()
+    }
+}
+
+/// [`FakeMergeQueueGitHub`] の中身。テストが直接いじる。
+#[derive(Debug, Clone, Default)]
+pub struct FakeQueueRepo {
+    pub prs: std::collections::HashMap<u32, FakeQueuePr>,
+    /// 先にあるコミット（`(祖先, 子孫)`）。同じ sha はいつも含む。
+    pub descendants: std::collections::HashSet<(String, String)>,
+    /// `Some` なら、含むかの判定だけがこの失敗を返す。
+    pub fail_contains: Option<SourceError>,
+    /// PR の差分。ない PR は `+change`。`Some(None)` は GitHub が大きすぎて出さない差分。
+    pub diffs: std::collections::HashMap<u32, Option<String>>,
+    /// PR を1つずつ読んだ回数（開いている PR の一覧は数えない）。
+    pub pr_reads: u32,
+    /// 含むかを聞いた回数。
+    pub contains_calls: u32,
+    /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue` の形）。
+    pub writes: Vec<String>,
+    pub fail_with: Option<SourceError>,
+}
+
+/// 1つのリポジトリをまねる [`crate::MergeQueueGitHub`]。
+#[derive(Debug, Default)]
+pub struct FakeMergeQueueGitHub {
+    pub repo: Mutex<FakeQueueRepo>,
+}
+
+impl FakeMergeQueueGitHub {
+    fn with<T>(
+        &self,
+        run: impl FnOnce(&mut FakeQueueRepo) -> Result<T, SourceError>,
+    ) -> Result<T, SourceError> {
+        let mut repo = self.repo.lock().expect("偽のリポジトリのロック");
+        if let Some(error) = &repo.fail_with {
+            return Err(error.clone());
+        }
+        run(&mut repo)
+    }
+}
+
+fn fake_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<&mut FakeQueuePr, SourceError> {
+    repo.prs
+        .get_mut(&number)
+        .ok_or_else(|| SourceError::Failed(format!("PR #{number} がない")))
+}
+
+fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr, SourceError> {
+    let pr = fake_pr(repo, number)?;
+    Ok(crate::QueuePr {
+        number,
+        title: pr.title.clone(),
+        url: format!("https://github.com/example/project-deck/pull/{number}"),
+        state: pr.state,
+        base: pr.base.clone(),
+        head_sha: pr.head_sha.clone(),
+        labels: pr.labels.clone(),
+        merge_sha: (pr.state == deck_api::PrState::Merged).then(|| format!("m{number}")),
+        body: fake_body(pr),
+        from_fork: pr.from_fork,
+    })
+}
+
+impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
+    fn pr(&self, _: &RepoRef, number: u32) -> Result<crate::QueuePr, SourceError> {
+        self.with(|repo| {
+            repo.pr_reads += 1;
+            fake_queue_pr(repo, number)
+        })
+    }
+
+    fn open_prs(&self, _: &RepoRef, base: &str) -> Result<Vec<crate::QueuePr>, SourceError> {
+        self.with(|repo| {
+            let mut numbers: Vec<u32> = repo
+                .prs
+                .iter()
+                .filter(|(_, pr)| {
+                    pr.base == base
+                        && matches!(pr.state, deck_api::PrState::Open | deck_api::PrState::Draft)
+                })
+                .map(|(number, _)| *number)
+                .collect();
+            numbers.sort_unstable();
+            numbers
+                .into_iter()
+                .map(|number| fake_queue_pr(repo, number))
+                .collect()
+        })
+    }
+
+    fn review_material(
+        &self,
+        _: &RepoRef,
+        number: u32,
+    ) -> Result<crate::ReviewMaterial, SourceError> {
+        self.with(|repo| {
+            let pr = fake_pr(repo, number)?;
+            let body = fake_body(pr);
+            let from_fork = pr.from_fork;
+            Ok(crate::ReviewMaterial {
+                body,
+                from_fork,
+                diff: repo
+                    .diffs
+                    .get(&number)
+                    .cloned()
+                    .unwrap_or_else(|| Some("+change".into())),
+            })
+        })
+    }
+
+    fn mark_ready(&self, _: &RepoRef, number: u32) -> Result<(), SourceError> {
+        self.with(|repo| {
+            repo.writes.push(format!("ready #{number}"));
+            let pr = fake_pr(repo, number)?;
+            if pr.state == deck_api::PrState::Draft {
+                pr.state = deck_api::PrState::Open;
+            }
+            Ok(())
+        })
+    }
+
+    fn contains(&self, _: &RepoRef, ancestor: &str, descendant: &str) -> Result<bool, SourceError> {
+        self.with(|repo| {
+            repo.contains_calls += 1;
+            if let Some(error) = &repo.fail_contains {
+                return Err(error.clone());
+            }
+            Ok(ancestor == descendant
+                || repo
+                    .descendants
+                    .contains(&(ancestor.to_owned(), descendant.to_owned())))
+        })
+    }
+
+    fn add_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
+        self.with(|repo| {
+            repo.writes.push(format!("label #{number} {label}"));
+            let pr = fake_pr(repo, number)?;
+            if !pr.labels.iter().any(|l| l == label) {
+                pr.labels.push(label.to_owned());
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_label(&self, _: &RepoRef, number: u32, label: &str) -> Result<(), SourceError> {
+        self.with(|repo| {
+            repo.writes.push(format!("unlabel #{number} {label}"));
+            fake_pr(repo, number)?.labels.retain(|l| l != label);
+            Ok(())
+        })
+    }
+
+    fn ever_labeled(&self, _: &RepoRef, number: u32, label: &str) -> Result<bool, SourceError> {
+        self.with(|repo| {
+            let pr = fake_pr(repo, number)?;
+            Ok(
+                pr.labels.iter().any(|l| l == label)
+                    || pr.labeled_before.iter().any(|l| l == label),
+            )
+        })
+    }
+}
+
+/// 決めた応答を返す [`crate::SlackApi`]。応答は `method k=v k=v`（引数を渡した順）の行ごとに決める。
+/// 決めていない行は失敗にする。
+#[derive(Debug, Default)]
+pub struct FakeSlack {
+    responses: std::collections::HashMap<String, crate::SlackResponse>,
+    calls: Mutex<Vec<String>>,
+}
+
+impl FakeSlack {
+    /// 権限（scope）の分からない応答を決める。
+    pub fn respond(self, line: &str, body: serde_json::Value) -> Self {
+        self.respond_inner(line, body, None)
+    }
+
+    /// トークンの権限つきの応答を決める。
+    pub fn respond_with_scopes(self, line: &str, body: serde_json::Value, scopes: &[&str]) -> Self {
+        let scopes = scopes.iter().map(|scope| scope.to_string()).collect();
+        self.respond_inner(line, body, Some(scopes))
+    }
+
+    fn respond_inner(
+        mut self,
+        line: &str,
+        body: serde_json::Value,
+        scopes: Option<Vec<String>>,
+    ) -> Self {
+        self.responses
+            .insert(line.to_string(), crate::SlackResponse { body, scopes });
+        self
+    }
+
+    /// 呼ばれた行（古い順）。
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.lock().expect("偽の Slack のロック").clone()
+    }
+}
+
+impl crate::SlackApi for FakeSlack {
+    fn call(
+        &self,
+        method: &str,
+        params: &[(&str, String)],
+    ) -> Result<crate::SlackResponse, SourceError> {
+        let mut line = method.to_string();
+        for (key, value) in params {
+            line.push_str(&format!(" {key}={value}"));
+        }
+        self.calls
+            .lock()
+            .expect("偽の Slack のロック")
+            .push(line.clone());
+        let response = self.responses.get(&line).cloned().ok_or_else(|| {
+            SourceError::Failed(format!("応答を決めていない Slack の呼び出し: {line}"))
+        })?;
+        if response.body["ok"] != serde_json::Value::Bool(true) {
+            let error = response.body["error"].as_str().unwrap_or("unknown");
+            return Err(SourceError::Failed(format!(
+                "Slack がエラーを返した（{error}）"
+            )));
+        }
+        Ok(response)
+    }
+}

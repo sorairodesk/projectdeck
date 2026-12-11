@@ -4,6 +4,7 @@ members = [
     "crates/deck-agent",
     "crates/deck-api",
     "crates/deck-cli",
+    "crates/deck-entry",
     "crates/deck-pick",
     "crates/deck-service",
     "crates/deck-sources",
@@ -18,5 +19,26 @@ edition = "2024"
 license = "UNLICENSED"
 publish = false
 
+# 依存の版はここで一元管理する。各 crate は workspace = true で参照する。
+[workspace.dependencies]
+base64 = "0.22"
+deck-api = { path = "crates/deck-api" }
+deck-pick = { path = "crates/deck-pick" }
+chrono = { version = "0.4.45", default-features = false, features = ["alloc"] }
+schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+typeshare = "1"
+# ファイルを流して投稿する HTTP クライアント。TLS は入れない（信頼できる経路の HTTP でつなぐ前提）。
+ureq = { version = "3.5", default-features = false }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# デバッグ情報は、バックトレースの行番号が出る程度（line-tables-only）にし、依存の crate には付けない。
+# test profile は dev を引き継ぐ。release は変えない。
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

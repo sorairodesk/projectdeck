@@ -1,0 +1,531 @@
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use super::*;
+
+fn now() -> Timestamp {
+    Timestamp::parse_rfc3339("2026-12-01T09:30:00Z").unwrap()
+}
+
+fn machine_for(spec: LaunchSpec) -> Machine {
+    let mut machine = Machine::new(&spec, SessionId("s1".into()), HostId("host".into()), 7);
+    machine.started(now());
+    machine
+}
+
+fn machine() -> Machine {
+    machine_for(LaunchSpec::work(Path::new("/work")))
+}
+
+fn feed(machine: &mut Machine, line: Value) -> Output {
+    machine.line(&line.to_string(), now())
+}
+
+fn state_line(state: &str) -> Value {
+    json!({ "type": "system", "subtype": "session_state_changed", "state": state })
+}
+
+fn result_line(total_cost: f64) -> Value {
+    json!({
+        "type": "result", "subtype": "success", "is_error": false, "stop_reason": "end_turn",
+        "duration_ms": 1500, "total_cost_usd": total_cost,
+        "usage": {
+            "input_tokens": 2, "cache_creation_input_tokens": 100,
+            "cache_read_input_tokens": 1000, "output_tokens": 4,
+        },
+    })
+}
+
+fn can_use_tool(request_id: &str, tool: &str) -> Value {
+    json!({
+        "type": "control_request", "request_id": request_id,
+        "request": {
+            "subtype": "can_use_tool", "tool_name": tool, "tool_use_id": "toolu_1",
+            "input": { "command": "touch a.txt" },
+            "permission_suggestions": [
+                { "type": "addRules", "behavior": "allow", "destination": "localSettings",
+                  "rules": [{ "toolName": "Bash", "ruleContent": "touch *" }] },
+                { "type": "setMode", "mode": "bypassPermissions", "destination": "session" },
+            ],
+        },
+    })
+}
+
+fn send(machine: &mut Machine, text: &str, turn: &str) -> (bool, Output) {
+    machine.send(text, &[], TurnId(turn.into()), now()).unwrap()
+}
+
+fn session_of(out: &Output) -> &AgentSession {
+    out.events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            DeckEvent::SessionUpdated(session) => Some(session),
+            _ => None,
+        })
+        .expect("SessionUpdated がない")
+}
+
+fn turn_finished(out: &Output) -> &TurnFinished {
+    out.events
+        .iter()
+        .find_map(|event| match event {
+            DeckEvent::TurnFinished(finished) => Some(finished),
+            _ => None,
+        })
+        .expect("TurnFinished がない")
+}
+
+fn reply(out: &Output) -> Value {
+    serde_json::from_str(&out.replies[0]).unwrap()
+}
+
+#[test]
+fn send_writes_user_line_and_records_message() {
+    let mut machine = machine();
+    let (queued, out) = send(&mut machine, "こんにちは", "t1");
+    assert!(!queued);
+    assert_eq!(reply(&out)["message"]["content"], "こんにちは");
+    assert_eq!(reply(&out)["uuid"], "t1");
+    let DeckEvent::MessageAppended(message) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!((message.seq, message.role), (1, MessageRole::User));
+    assert_eq!(session_of(&out).state, SessionState::Working);
+    assert!(send(&mut machine, "もう1つ", "t2").0, "作業中は queued");
+}
+
+#[test]
+fn message_with_images_sends_content_blocks() {
+    let mut machine = machine();
+    let images = [ImageInput {
+        media_type: "image/png".into(),
+        bytes: b"\x89PNG".to_vec(),
+    }];
+    let (_, out) = machine
+        .send("直す", &images, TurnId("t1".into()), now())
+        .unwrap();
+    assert_eq!(
+        reply(&out)["message"]["content"],
+        json!([
+            { "type": "text", "text": "直す" },
+            {
+                "type": "image",
+                "source": { "type": "base64", "media_type": "image/png", "data": "iVBORw==" },
+            },
+        ])
+    );
+    let DeckEvent::MessageAppended(message) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    let [ContentBlock::Text(_), ContentBlock::Attachment(attachment)] = &message.blocks[..] else {
+        panic!("{:?}", message.blocks);
+    };
+    assert_eq!(
+        (attachment.media_type.as_str(), attachment.total_bytes),
+        ("image/png", 4)
+    );
+}
+
+#[test]
+fn resumed_session_continues_seq() {
+    let mut spec = LaunchSpec::work(Path::new("/work"));
+    spec.first_seq = 41;
+    let mut machine = machine_for(spec);
+    let (_, out) = send(&mut machine, "続き", "t1");
+    let DeckEvent::MessageAppended(message) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(message.seq, 41);
+}
+
+#[test]
+fn stream_assistant_and_result_become_events() {
+    let mut machine = machine();
+    send(&mut machine, "hi", "t1");
+    let out = feed(
+        &mut machine,
+        json!({ "type": "system", "subtype": "init", "model": "claude-haiku",
+                "permissionMode": "default", "claude_code_version": "2.1.333" }),
+    );
+    assert_eq!(session_of(&out).cli_version.as_deref(), Some("2.1.333"));
+
+    let delta = json!({ "type": "stream_event", "parent_tool_use_id": null,
+        "event": { "type": "content_block_delta", "delta": { "type": "text_delta", "text": "O" } } });
+    let out = feed(&mut machine, delta);
+    assert!(matches!(&out.events[..], [DeckEvent::MessageDelta(d)]
+        if d.text == "O" && d.turn_id == Some(TurnId("t1".into()))));
+
+    let thinking = json!({ "type": "assistant", "uuid": "u0",
+        "message": { "content": [{ "type": "thinking", "thinking": "秘密" }] } });
+    assert!(feed(&mut machine, thinking).events.is_empty());
+
+    let out = feed(
+        &mut machine,
+        json!({ "type": "assistant", "uuid": "u1", "parent_tool_use_id": null,
+            "message": {
+                "content": [
+                    { "type": "text", "text": "OK" },
+                    { "type": "tool_use", "id": "toolu_1", "name": "Bash", "input": { "command": "ls" } },
+                ],
+                "usage": { "input_tokens": 1, "cache_read_input_tokens": 20,
+                           "cache_creation_input_tokens": 300, "output_tokens": 4000 },
+            } }),
+    );
+    let DeckEvent::MessageAppended(message) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(message.seq, 2);
+    assert_eq!(message.blocks.len(), 2);
+    assert_eq!(session_of(&out).context_tokens, Some(4321));
+
+    let out = feed(
+        &mut machine,
+        json!({ "type": "user", "message": { "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1", "is_error": true,
+              "content": [{ "type": "text", "text": "失敗" }] } ] } }),
+    );
+    assert!(matches!(&out.events[0], DeckEvent::MessageAppended(m)
+        if m.role == MessageRole::System
+        && matches!(&m.blocks[0], ContentBlock::ToolResult(r) if r.is_error && r.preview == "失敗")));
+
+    let out = feed(&mut machine, result_line(0.010));
+    let finished = turn_finished(&out);
+    assert_eq!(finished.turn_id, Some(TurnId("t1".into())));
+    assert_eq!(finished.usage.input_tokens, 102);
+    assert_eq!(finished.duration_ms, 1500);
+    let out = feed(&mut machine, state_line("idle"));
+    assert_eq!(session_of(&out).state, SessionState::Idle);
+}
+
+#[test]
+fn usage_accumulates_and_cost_is_difference() {
+    let mut machine = machine();
+    send(&mut machine, "1", "t1");
+    feed(&mut machine, result_line(0.010));
+    feed(&mut machine, state_line("idle"));
+    send(&mut machine, "2", "t2");
+    let out = feed(&mut machine, result_line(0.025));
+    assert!((turn_finished(&out).usage.cost_usd - 0.015).abs() < 1e-9);
+    let total = session_of(&out).usage.clone().unwrap();
+    assert_eq!(total.input_tokens, 204);
+    assert_eq!(total.cache_read_tokens, 2000);
+    assert!((total.cost_usd - 0.025).abs() < 1e-9);
+}
+
+#[test]
+fn resumed_cost_is_difference_from_prior_total() {
+    let old = SessionId("old".into());
+    let mut spec = LaunchSpec::work(Path::new("/work"));
+    spec.start = StartFrom::Resume(old.clone());
+    spec.prior_usage = Some(UsageTotal {
+        input_tokens: 5_000_000_000,
+        output_tokens: 10,
+        cache_read_tokens: 0,
+        cost_usd: 1.0,
+    });
+    let mut machine = machine_for(spec.clone());
+    send(&mut machine, "x", "t1");
+    let out = feed(&mut machine, result_line(1.25));
+    assert!((turn_finished(&out).usage.cost_usd - 0.25).abs() < 1e-9);
+    let total = session_of(&out).usage.clone().unwrap();
+    assert_eq!(total.input_tokens, 5_000_000_102);
+    assert!((total.cost_usd - 1.25).abs() < 1e-9);
+
+    // 元の累計が分からなければ、最初のターンの費用に過去の分を入れない。
+    spec.prior_usage = None;
+    let mut machine = machine_for(spec);
+    send(&mut machine, "x", "t1");
+    let out = feed(&mut machine, result_line(1.25));
+    assert_eq!(turn_finished(&out).usage.cost_usd, 0.0);
+    assert!((session_of(&out).usage.as_ref().unwrap().cost_usd - 1.25).abs() < 1e-9);
+    feed(&mut machine, state_line("idle"));
+    send(&mut machine, "y", "t2");
+    let out = feed(&mut machine, result_line(1.5));
+    assert!((turn_finished(&out).usage.cost_usd - 0.25).abs() < 1e-9);
+}
+
+#[test]
+fn queued_message_runs_after_interrupt() {
+    let mut machine = machine();
+    send(&mut machine, "長い作業", "t1");
+    send(&mut machine, "次", "t2");
+    machine.interrupt("int-1", now()).unwrap();
+    let aborted =
+        json!({ "type": "result", "subtype": "error_during_execution", "is_error": true });
+    feed(&mut machine, aborted);
+    assert_eq!(machine.session.state, SessionState::Working);
+    let out = feed(&mut machine, result_line(0.01));
+    assert_eq!(turn_finished(&out).turn_id, Some(TurnId("t2".into())));
+    feed(&mut machine, state_line("idle"));
+    assert_eq!(machine.session.state, SessionState::Idle);
+}
+
+#[test]
+fn permission_allow_with_remember_stays_in_session() {
+    let mut machine = machine();
+    send(&mut machine, "touch", "t1");
+    let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.kind, AttentionKind::Permission);
+    assert_eq!(item.permission.as_ref().unwrap().request_id, "req-1");
+    assert_eq!(session_of(&out).state, SessionState::WaitingPermission);
+
+    let out = machine
+        .answer_permission("req-1", PermissionDecision::Allow { remember: true }, now())
+        .unwrap();
+    let response = &reply(&out)["response"];
+    assert_eq!(response["request_id"], "req-1");
+    assert_eq!(response["response"]["behavior"], "allow");
+    assert_eq!(
+        response["response"]["updatedInput"]["command"],
+        "touch a.txt"
+    );
+    let rules = response["response"]["updatedPermissions"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rules.len(), 1, "モードの切り替えは返さない");
+    assert_eq!(
+        rules[0]["destination"], "session",
+        "設定ファイルは書き換えない"
+    );
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.status == AttentionStatus::Answered && r.id == item.id));
+    assert_eq!(session_of(&out).state, SessionState::Working);
+
+    assert_eq!(
+        machine
+            .answer_permission(
+                "req-1",
+                PermissionDecision::Allow { remember: false },
+                now()
+            )
+            .unwrap_err(),
+        AgentError::UnknownRequest("req-1".into()),
+        "二重には答えない"
+    );
+}
+
+#[test]
+fn mode_and_directory_suggestions_are_not_remembered() {
+    let mut machine = machine();
+    send(&mut machine, "x", "t1");
+    let mut line = can_use_tool("req-1", "Edit");
+    line["request"]["permission_suggestions"] = json!([
+        { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+        { "type": "addDirectories", "directories": ["/home"], "destination": "session" },
+    ]);
+    line["request"]["input"] = json!({ "content": "あ".repeat(10_000) });
+    let out = feed(&mut machine, line);
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    let shown = &item.permission.as_ref().unwrap().input_preview;
+    assert_eq!(shown.matches('あ').count(), 10_000, "全文を見せる");
+
+    let out = machine
+        .answer_permission("req-1", PermissionDecision::Allow { remember: true }, now())
+        .unwrap();
+    assert!(
+        reply(&out)["response"]["response"]
+            .get("updatedPermissions")
+            .is_none()
+    );
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.answer == Some(AttentionAnswer::Allow(AllowAnswer { remember: false }))));
+}
+
+#[test]
+fn turn_finished_before_interrupt_is_not_marked_interrupted() {
+    let mut machine = machine();
+    send(&mut machine, "A", "t1");
+    send(&mut machine, "B", "t2");
+    machine.interrupt("int-1", now()).unwrap();
+    let out = feed(&mut machine, result_line(0.01));
+    assert_eq!(turn_finished(&out).stop_reason.as_deref(), Some("end_turn"));
+    let out = feed(
+        &mut machine,
+        json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "terminal_reason": "aborted_streaming" }),
+    );
+    assert_eq!(turn_finished(&out).turn_id, Some(TurnId("t2".into())));
+    assert_eq!(
+        turn_finished(&out).stop_reason.as_deref(),
+        Some("interrupted")
+    );
+    assert!(!turn_finished(&out).is_error);
+}
+
+#[test]
+fn remember_is_ignored_when_cli_forbids_it() {
+    let mut machine = machine();
+    send(&mut machine, "x", "t1");
+    let mut line = can_use_tool("req-1", "Bash");
+    line["request"]["suppress_always_allow_rule"] = json!(true);
+    feed(&mut machine, line);
+    let out = machine
+        .answer_permission("req-1", PermissionDecision::Allow { remember: true }, now())
+        .unwrap();
+    assert!(
+        reply(&out)["response"]["response"]
+            .get("updatedPermissions")
+            .is_none()
+    );
+}
+
+#[test]
+fn permission_deny_and_cancel() {
+    let mut machine = machine();
+    send(&mut machine, "touch", "t1");
+    feed(&mut machine, can_use_tool("req-1", "Bash"));
+    let out = machine
+        .answer_permission(
+            "req-1",
+            PermissionDecision::Deny {
+                message: "だめ".into(),
+            },
+            now(),
+        )
+        .unwrap();
+    assert_eq!(reply(&out)["response"]["response"]["behavior"], "deny");
+    assert_eq!(reply(&out)["response"]["response"]["message"], "だめ");
+
+    feed(&mut machine, can_use_tool("req-2", "Bash"));
+    let out = feed(
+        &mut machine,
+        json!({ "type": "control_cancel_request", "request_id": "req-2" }),
+    );
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.status == AttentionStatus::Dismissed));
+}
+
+#[test]
+fn chat_session_and_questions_are_denied_without_asking() {
+    for (mut machine, tool) in [
+        (machine_for(LaunchSpec::chat(Path::new("/work"))), "Write"),
+        (machine(), "AskUserQuestion"),
+        (
+            machine_for(LaunchSpec::coordinator(Path::new("/dot"))),
+            "Bash",
+        ),
+    ] {
+        send(&mut machine, "x", "t1");
+        let out = feed(&mut machine, can_use_tool("req-1", tool));
+        assert_eq!(reply(&out)["response"]["response"]["behavior"], "deny");
+        assert!(
+            !out.events
+                .iter()
+                .any(|e| matches!(e, DeckEvent::AttentionOpened(_)))
+        );
+    }
+}
+
+#[test]
+fn unknown_control_request_gets_error_response() {
+    let mut machine = machine();
+    let out = feed(
+        &mut machine,
+        json!({ "type": "control_request", "request_id": "h1",
+                "request": { "subtype": "hook_callback" } }),
+    );
+    assert_eq!(reply(&out)["response"]["subtype"], "error");
+    assert_eq!(reply(&out)["response"]["request_id"], "h1");
+}
+
+#[test]
+fn interrupt_stops_turn_and_session_continues() {
+    let mut machine = machine();
+    assert!(
+        machine
+            .interrupt("int-0", now())
+            .unwrap()
+            .replies
+            .is_empty(),
+        "止めるものがなければ何も書かない"
+    );
+    send(&mut machine, "sleep", "t1");
+    feed(&mut machine, can_use_tool("req-1", "Bash"));
+    let out = machine.interrupt("int-1", now()).unwrap();
+    assert_eq!(reply(&out)["request"]["subtype"], "interrupt");
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.status == AttentionStatus::Dismissed));
+
+    let out = feed(
+        &mut machine,
+        json!({ "type": "result", "subtype": "error_during_execution", "is_error": true,
+                "terminal_reason": "aborted_tools", "duration_ms": 10 }),
+    );
+    let finished = turn_finished(&out);
+    assert!(!finished.is_error);
+    assert_eq!(finished.stop_reason.as_deref(), Some("interrupted"));
+    // 中断の前に何もキューに入れていないので、中断のまま待つ。
+    feed(&mut machine, state_line("requires_action"));
+    feed(&mut machine, state_line("idle"));
+    assert_eq!(machine.session.state, SessionState::Interrupted);
+
+    let (queued, out) = send(&mut machine, "次", "t2");
+    assert!(!queued);
+    assert_eq!(session_of(&out).state, SessionState::Working);
+    let out = feed(&mut machine, result_line(0.01));
+    assert_eq!(turn_finished(&out).stop_reason.as_deref(), Some("end_turn"));
+}
+
+#[test]
+fn idle_drops_turns_absorbed_into_the_previous_one_only() {
+    let mut machine = machine();
+    send(&mut machine, "1", "t1");
+    send(&mut machine, "2", "t2");
+    feed(&mut machine, result_line(0.01));
+    // result のあとに送った発言は残す。
+    send(&mut machine, "3", "t3");
+    feed(&mut machine, state_line("idle"));
+    assert_eq!(machine.turns, [TurnId("t3".into())]);
+}
+
+#[test]
+fn exit_reports_failure_unless_closing() {
+    for (closing, code, state) in [
+        (false, Some(1), SessionState::Failed),
+        (false, None, SessionState::Failed),
+        (false, Some(0), SessionState::Done),
+        (true, None, SessionState::Done),
+    ] {
+        let mut machine = machine();
+        send(&mut machine, "x", "t1");
+        feed(&mut machine, can_use_tool("req-1", "Bash"));
+        machine.closing = closing;
+        let out = machine.exit(code, now());
+        assert_eq!(session_of(&out).state, state, "{closing} {code:?}");
+        assert_eq!(turn_finished(&out).is_error, !closing);
+        assert!(matches!(out.events[0], DeckEvent::AttentionResolved(_)));
+        assert!(
+            machine.exit(code, now()).events.is_empty(),
+            "2回目は何もしない"
+        );
+        assert_eq!(
+            machine
+                .send("y", &[], TurnId("t2".into()), now())
+                .unwrap_err(),
+            AgentError::Exited { code }
+        );
+    }
+}
+
+#[test]
+fn broken_and_unknown_lines_are_ignored() {
+    let mut machine = machine();
+    for line in ["", "not json", "[1]", r#"{"type":"rate_limit_event"}"#] {
+        let out = machine.line(line, now());
+        assert!(out.events.is_empty() && out.replies.is_empty(), "{line}");
+    }
+}
+
+#[test]
+fn preview_truncates_on_char_boundary() {
+    let (text, truncation) = preview(&"あ".repeat(121), 120);
+    assert_eq!(text.chars().count(), 120);
+    assert_eq!(truncation.unwrap().total_bytes, 363);
+}

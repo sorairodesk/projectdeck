@@ -1,0 +1,833 @@
+//! GitHub の企画と作業の取得（`gh`）。呼ばれたときだけ取得し、保存はしない。
+//!
+//! - 企画は設定（[`ProjectConfig`]）から作る。GitHub には企画にあたるものがないため。
+//! - 作業は企画の repo の Issue。列は GitHub Projects の Status、優先度は `priority:1/2/3` のラベル。
+//! - PR との対応は、PR の「閉じる Issue」と、本文の最初の `Refs #番号`（このプロジェクトの書き方）。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use deck_api::{
+    CiState, Column, IssueNumber, PrDetail, PrFile, PrRef, PrState, Priority, ProjectId,
+    ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
+use crate::command::{SystemRunner, stderr_excerpt};
+use crate::{AccountRunner, CommandRunner, Fetched, GhAccounts, SourceError, WorkSource};
+
+/// 1回の一覧で取る件数の上限。届いたら一部しか取れていないので、失敗にする。
+const LIST_LIMIT: usize = 1000;
+
+/// `gh` が認証を求めるときの終了コード。
+const GH_EXIT_AUTH: i32 = 4;
+
+const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt";
+const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
+/// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
+const CI_FIELDS: &str = "number,statusCheckRollup";
+
+/// GraphQL の利用枠（1時間に5000点。同じアカウントの `gh` と共有する）の残りがこれより少なければ、
+/// 作業の取得を延期する。
+const MIN_REMAINING: u32 = 500;
+
+/// 作業の詳細が、直前に取った board の Status をそのまま使う長さ。続けて別のカードを開いたときに
+/// board（一番時間がかかる取得）を取り直さないためで、一覧の取得（`fetch_works`）は必ず取り直す。
+const BOARD_SHARE: Duration = Duration::from_secs(30);
+
+/// board ごとの、取得した時刻と Status。
+type SharedBoards = Arc<Mutex<HashMap<(String, u32), (Instant, HashMap<String, String>)>>>;
+pub(crate) const RATE_QUERY: &str = "query={rateLimit{remaining resetAt}}";
+
+/// Issue の URL と Status だけを読む。`gh project item-list` はすべての欄を読み、100件で約101点を
+/// 使うが、この問い合わせは100件で1点で済む。
+const BOARD_QUERY: &str = "query=query($owner: String!, $number: Int!, $endCursor: String) { \
+repositoryOwner(login: $owner) { ... on ProjectV2Owner { projectV2(number: $number) { \
+items(first: 100, after: $endCursor) { \
+nodes { fieldValueByName(name: \"Status\") { ... on ProjectV2ItemFieldSingleSelectValue { name } } \
+content { ... on Issue { url } } } \
+pageInfo { hasNextPage endCursor } } } } } }";
+
+/// 企画の列と優先度を読む GitHub Projects。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubBoard {
+    pub owner: String,
+    pub number: u32,
+}
+
+/// 企画1つ分の設定。どこに保存するかは呼ぶ側が決める。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectConfig {
+    pub id: ProjectId,
+    pub name: String,
+    /// 企画のカードの列。
+    pub column: Column,
+    pub priority: Option<Priority>,
+    pub tags: Vec<Tag>,
+    pub repos: Vec<RepoRef>,
+    /// 開いた Issue の列は Project の Status、なければ `Idea` にする。閉じた Issue はいつも `Done`。
+    pub board: Option<GitHubBoard>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Label {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Issue {
+    number: u32,
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    labels: Vec<Label>,
+    /// `OPEN` か `CLOSED`。
+    state: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Owner {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Repository {
+    name: String,
+    owner: Owner,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClosingReference {
+    number: u32,
+    repository: Repository,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrChecks {
+    number: u32,
+    status_check_rollup: Vec<Check>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "__typename")]
+enum Check {
+    CheckRun {
+        status: String,
+        conclusion: Option<String>,
+    },
+    StatusContext {
+        state: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pr {
+    number: u32,
+    url: String,
+    /// `OPEN`、`CLOSED`、`MERGED`。
+    state: String,
+    is_draft: bool,
+    head_ref_oid: Option<String>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    closing_issues_references: Vec<ClosingReference>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrText {
+    title: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default, rename = "statusCheckRollup")]
+    status_check_rollup: Vec<Check>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiFile {
+    filename: String,
+    additions: u32,
+    deletions: u32,
+    /// バイナリや大きすぎるファイルでは、GitHub が差分を返さない。
+    patch: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GraphQl<T> {
+    pub(crate) data: T,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardData {
+    repository_owner: Option<BoardOwner>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardOwner {
+    #[serde(rename = "projectV2")]
+    project_v2: Option<BoardProject>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardProject {
+    items: BoardItems,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardItems {
+    nodes: Vec<BoardItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoardItem {
+    content: Option<BoardContent>,
+    field_value_by_name: Option<BoardStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardStatus {
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BoardContent {
+    /// Issue でない項目（下書き、PR）には URL を問い合わせていない。
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateData {
+    rate_limit: RateLimit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RateLimit {
+    remaining: u32,
+    reset_at: String,
+}
+
+fn issue_url(repo: &RepoRef, number: u32) -> String {
+    format!(
+        "https://github.com/{}/{}/issues/{number}",
+        repo.owner, repo.name
+    )
+    .to_lowercase()
+}
+
+/// Status の名前を列にする。知らない名前は、勝手に列を決めずに失敗にする。
+pub(crate) fn column_from_status(status: &str) -> Result<Column, SourceError> {
+    match status.to_lowercase().as_str() {
+        "idea" => Ok(Column::Idea),
+        "todo" => Ok(Column::Todo),
+        "in progress" | "wip" | "review" => Ok(Column::InProgress),
+        "preview" => Ok(Column::Preview),
+        "done" => Ok(Column::Done),
+        _ => Err(SourceError::Failed(format!(
+            "GitHub Projects の Status「{status}」に対応する列がない"
+        ))),
+    }
+}
+
+/// `priority:1/2/3` を優先度にし、残りのラベルをタグにする。複数あれば高いほうを採る。
+fn priority_and_tags(labels: &[Label]) -> (Option<Priority>, Vec<Tag>) {
+    let mut priority: Option<Priority> = None;
+    let mut tags = Vec::new();
+    for label in labels {
+        let found = match label.name.as_str() {
+            "priority:1" => Priority::P1,
+            "priority:2" => Priority::P2,
+            "priority:3" => Priority::P3,
+            _ => {
+                tags.push(Tag(label.name.clone()));
+                continue;
+            }
+        };
+        priority = Some(priority.map_or(found, |current| current.min(found)));
+    }
+    (priority, tags)
+}
+
+/// 本文の最初の `Refs #番号`。2つ目以降は親の Issue などを指すので使わない。
+fn first_refs(body: &str) -> Option<u32> {
+    let lower = body.to_ascii_lowercase();
+    lower.match_indices("refs #").find_map(|(start, found)| {
+        let rest = &lower[start + found.len()..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    })
+}
+
+fn pr_state(pr: &Pr) -> Result<PrState, SourceError> {
+    match pr.state.as_str() {
+        "OPEN" if pr.is_draft => Ok(PrState::Draft),
+        "OPEN" => Ok(PrState::Open),
+        "MERGED" => Ok(PrState::Merged),
+        "CLOSED" => Ok(PrState::Closed),
+        other => Err(SourceError::Failed(format!(
+            "PR #{} の状態「{other}」を読めない",
+            pr.number
+        ))),
+    }
+}
+
+/// Issue 番号ごとに、カードに出す PR を1つ選ぶ。
+///
+/// 「閉じる Issue」の対応を `Refs` より優先し、次に Open、Draft、Merged、Closed の順、
+/// 最後に番号の新しいもの。
+fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceError> {
+    let mut best: HashMap<u32, ((bool, u8, u32), PrRef)> = HashMap::new();
+    for pr in prs {
+        let state = pr_state(pr)?;
+        let state_rank = match state {
+            PrState::Open => 3,
+            PrState::Draft => 2,
+            PrState::Merged => 1,
+            PrState::Closed => 0,
+        };
+        let closing = pr
+            .closing_issues_references
+            .iter()
+            .filter(|reference| {
+                reference
+                    .repository
+                    .owner
+                    .login
+                    .eq_ignore_ascii_case(&repo.owner)
+                    && reference.repository.name.eq_ignore_ascii_case(&repo.name)
+            })
+            .map(|reference| (reference.number, true));
+        let referred = first_refs(&pr.body).map(|number| (number, false));
+        for (issue, is_closing) in closing.chain(referred) {
+            let key = (is_closing, state_rank, pr.number);
+            if best.get(&issue).is_none_or(|(current, _)| key > *current) {
+                let linked = PrRef {
+                    number: pr.number,
+                    url: pr.url.clone(),
+                    state,
+                    head_sha: pr.head_ref_oid.clone(),
+                    ci: None,
+                };
+                best.insert(issue, (key, linked));
+            }
+        }
+    }
+    Ok(best
+        .into_iter()
+        .map(|(issue, (_, pr))| (issue, pr))
+        .collect())
+}
+
+fn is_open(pr: &PrRef) -> bool {
+    matches!(pr.state, PrState::Open | PrState::Draft)
+}
+
+/// 検査1つの結果。check run（Actions など）と commit status の2つの形がある。
+fn check_state(check: &Check) -> CiState {
+    match check {
+        Check::CheckRun { status, conclusion } => {
+            if status != "COMPLETED" {
+                CiState::Pending
+            } else if matches!(
+                conclusion.as_deref(),
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
+            ) {
+                CiState::Passed
+            } else {
+                CiState::Failed
+            }
+        }
+        Check::StatusContext { state } => match state.as_str() {
+            "SUCCESS" => CiState::Passed,
+            "PENDING" | "EXPECTED" => CiState::Pending,
+            _ => CiState::Failed,
+        },
+    }
+}
+
+fn ci_state(checks: &[Check]) -> Option<CiState> {
+    let states: Vec<CiState> = checks.iter().map(check_state).collect();
+    [CiState::Failed, CiState::Pending, CiState::Passed]
+        .into_iter()
+        .find(|state| states.contains(state))
+}
+
+fn summary(
+    project: &ProjectConfig,
+    repo: &RepoRef,
+    issue: &Issue,
+    statuses: &HashMap<String, String>,
+    prs: &HashMap<u32, PrRef>,
+) -> Result<WorkSummary, SourceError> {
+    // 閉じた Issue は、Project の Status によらず Done にする。Deck はこの変化で Track を Done に
+    // 移す。
+    let column = match statuses.get(&issue_url(repo, issue.number)) {
+        _ if issue.state == "CLOSED" => Column::Done,
+        Some(status) => column_from_status(status)?,
+        None => Column::Idea,
+    };
+    let (priority, tags) = priority_and_tags(&issue.labels);
+    let updated_at = Timestamp::parse_rfc3339(&issue.updated_at).map_err(|error| {
+        SourceError::Failed(format!(
+            "Issue #{} の更新時刻を読めない: {error}",
+            issue.number
+        ))
+    })?;
+    Ok(WorkSummary {
+        work: WorkRef {
+            project: project.id.clone(),
+            repo: repo.clone(),
+            issue: IssueNumber(issue.number),
+        },
+        title: issue.title.clone(),
+        column,
+        priority,
+        tags,
+        pr: prs.get(&issue.number).cloned(),
+        updated_at: Some(updated_at),
+    })
+}
+
+/// 利用枠の残りが少なければ失敗にして、あとに回す。
+pub(crate) fn check_rate_limit(runner: &(impl CommandRunner + ?Sized)) -> Result<(), SourceError> {
+    let rate: GraphQl<RateData> = gh_json(runner, &["api", "graphql", "-f", RATE_QUERY])?;
+    let limit = rate.data.rate_limit;
+    // 残りの点数は毎回変わるので文に入れない（同じ状態で出来事を繰り返さないため）。
+    if limit.remaining < MIN_REMAINING {
+        return Err(SourceError::Failed(format!(
+            "GitHub の利用枠の残りが少ないので、取得を延期した（{} に戻る）",
+            limit.reset_at
+        )));
+    }
+    Ok(())
+}
+
+/// 企画の読み書きに使う GitHub の owner（リポジトリと GitHub Projects の持ち主）。
+pub(crate) fn project_owners(projects: &[ProjectConfig]) -> impl Iterator<Item = &str> {
+    projects.iter().flat_map(|project| {
+        let repos = project.repos.iter().map(|repo| repo.owner.as_str());
+        repos.chain(project.board.iter().map(|board| board.owner.as_str()))
+    })
+}
+
+/// 企画が使うアカウントごとに利用枠を調べる。利用枠はアカウントごとにあるため。設定の企画が
+/// どれも使わないアカウントは調べない。アカウントを設定していれば、失敗の文にどのアカウント
+/// （owner とフォルダ）かを入れる。
+pub(crate) fn check_rate_limits(
+    runner: &(impl CommandRunner + ?Sized),
+    accounts: &GhAccounts,
+    projects: &[ProjectConfig],
+) -> Result<(), SourceError> {
+    for (dir, owners) in accounts.used(project_owners(projects)) {
+        let checked = check_rate_limit(&AccountRunner::new(runner, dir.clone()));
+        // owner がなければ（企画がない）、どのアカウントかを言う意味がない。
+        if accounts.is_empty() || owners.is_empty() {
+            checked?;
+            continue;
+        }
+        checked.map_err(|error| {
+            let account = match &dir {
+                Some(dir) => format!("{} のアカウント（{}）", owners.join(", "), dir.display()),
+                None => format!("{} のアカウント（サービスの環境の gh）", owners.join(", ")),
+            };
+            error.map_message(|message| format!("{account}: {message}"))
+        })?;
+    }
+    Ok(())
+}
+
+fn now() -> Timestamp {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("現在の時刻は UNIX 時刻の起点より後")
+        .as_secs();
+    i64::try_from(secs)
+        .ok()
+        .and_then(Timestamp::from_unix_secs)
+        .expect("現在の時刻は RFC 3339 の範囲内")
+}
+
+/// `gh` を実行して、応答の JSON を読む。書き込み（`issue_writer`）と共有する。
+pub(crate) fn gh_json<T: DeserializeOwned>(
+    runner: &(impl CommandRunner + ?Sized),
+    args: &[&str],
+) -> Result<T, SourceError> {
+    let output = runner.run("gh", args)?;
+    // エラーの文には、どの操作かが分かる先頭の2語だけを入れる。
+    let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
+    if output.code != Some(0) {
+        let message = format!("gh {operation}: {}", stderr_excerpt(&output));
+        let unauthorized = output.code == Some(GH_EXIT_AUTH)
+            || output.stderr.contains("HTTP 401")
+            || output.stderr.contains("gh auth login")
+            // GitHub Projects を読むには `read:project` の権限が要る。
+            || output.stderr.contains("required scopes");
+        return Err(if unauthorized {
+            SourceError::Unauthorized(message)
+        } else {
+            SourceError::Failed(message)
+        });
+    }
+    serde_json::from_str(&output.stdout).map_err(|error| {
+        SourceError::Failed(format!("gh {operation} の応答の形が想定と違う: {error}"))
+    })
+}
+
+/// `gh` を使う [`WorkSource`]。
+#[derive(Debug, Clone)]
+pub struct GitHubSource<R = SystemRunner> {
+    projects: Vec<ProjectConfig>,
+    runner: R,
+    /// owner ごとの `gh` のアカウント。
+    accounts: GhAccounts,
+    boards: SharedBoards,
+}
+
+impl GitHubSource {
+    pub fn new(projects: Vec<ProjectConfig>) -> Self {
+        Self::with_runner(projects, SystemRunner::reads())
+    }
+}
+
+impl<R: CommandRunner> GitHubSource<R> {
+    pub fn with_runner(projects: Vec<ProjectConfig>, runner: R) -> Self {
+        Self {
+            projects,
+            runner,
+            accounts: GhAccounts::default(),
+            boards: SharedBoards::default(),
+        }
+    }
+
+    /// `gh` を GitHub の owner ごとのアカウントで動かす。省くと、すべてサービスの環境の `gh`。
+    pub fn with_accounts(mut self, accounts: GhAccounts) -> Self {
+        self.accounts = accounts;
+        self
+    }
+
+    /// `owner` のアカウントで `gh` を実行する。
+    fn gh<T: DeserializeOwned>(&self, owner: &str, args: &[&str]) -> Result<T, SourceError> {
+        gh_json(&self.accounts.runner(&self.runner, owner), args)
+    }
+
+    fn gh_list<T: DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<Vec<T>, SourceError> {
+        let items: Vec<T> = self.gh(owner, args)?;
+        complete(items.len(), args)?;
+        Ok(items)
+    }
+
+    /// 作業の詳細に使う Status。直前（[`BOARD_SHARE`] 以内）に取った分があればそれを返す。
+    /// 取っている最中は待つので、同時に開いても取得は1回になる。取得に失敗した分は持たない。
+    fn shared_board_statuses(
+        &self,
+        board: Option<&GitHubBoard>,
+    ) -> Result<HashMap<String, String>, SourceError> {
+        let Some(board) = board else {
+            return Ok(HashMap::new());
+        };
+        let key = (board.owner.clone(), board.number);
+        let mut boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, statuses)) = boards.get(&key)
+            && at.elapsed() < BOARD_SHARE
+        {
+            return Ok(statuses.clone());
+        }
+        let statuses = self.board_statuses(Some(board))?;
+        boards.insert(key, (Instant::now(), statuses.clone()));
+        Ok(statuses)
+    }
+
+    /// 一覧の取得で取った Status を、作業の詳細が使えるように持つ。
+    fn share_board(&self, board: Option<&GitHubBoard>, statuses: &HashMap<String, String>) {
+        if let Some(board) = board {
+            let key = (board.owner.clone(), board.number);
+            let mut boards = self.boards.lock().unwrap_or_else(|e| e.into_inner());
+            boards.insert(key, (Instant::now(), statuses.clone()));
+        }
+    }
+
+    /// Issue の URL（小文字）ごとの Status。必ず取り直す。
+    fn board_statuses(
+        &self,
+        board: Option<&GitHubBoard>,
+    ) -> Result<HashMap<String, String>, SourceError> {
+        let Some(board) = board else {
+            return Ok(HashMap::new());
+        };
+        let owner = format!("owner={}", board.owner);
+        let number = format!("number={}", board.number);
+        // --slurp でページごとの応答を1つの配列にまとめる。
+        let pages: Vec<GraphQl<BoardData>> = self.gh(
+            &board.owner,
+            &[
+                "api",
+                "graphql",
+                "--paginate",
+                "--slurp",
+                "-f",
+                BOARD_QUERY,
+                "-f",
+                &owner,
+                "-F",
+                &number,
+            ],
+        )?;
+        let mut statuses = HashMap::new();
+        for page in pages {
+            let project = page
+                .data
+                .repository_owner
+                .and_then(|owner| owner.project_v2)
+                .ok_or_else(|| {
+                    SourceError::Failed(format!(
+                        "GitHub Projects {} の {} 番が読めない",
+                        board.owner, board.number
+                    ))
+                })?;
+            statuses.extend(project.items.nodes.into_iter().filter_map(|item| {
+                let url = item.content?.url?.to_lowercase();
+                Some((url, item.field_value_by_name?.name?))
+            }));
+        }
+        Ok(statuses)
+    }
+
+    fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
+        let name = format!("{}/{}", repo.owner, repo.name);
+        let limit = LIST_LIMIT.to_string();
+        let prs: Vec<Pr> = self.gh_list(
+            &repo.owner,
+            &[
+                "pr", "list", "--repo", &name, "--state", "all", "--limit", &limit, "--json",
+                PR_FIELDS,
+            ],
+        )?;
+        link_prs(repo, &prs)
+    }
+
+    /// 開いている PR に CI の結果を付ける。開いている PR がなければ呼ばない。
+    fn add_ci(&self, repo: &RepoRef, prs: &mut HashMap<u32, PrRef>) -> Result<(), SourceError> {
+        if !prs.values().any(is_open) {
+            return Ok(());
+        }
+        let name = format!("{}/{}", repo.owner, repo.name);
+        let limit = LIST_LIMIT.to_string();
+        let checks: Vec<PrChecks> = self.gh_list(
+            &repo.owner,
+            &[
+                "pr", "list", "--repo", &name, "--state", "open", "--limit", &limit, "--json",
+                CI_FIELDS,
+            ],
+        )?;
+        let states: HashMap<u32, Option<CiState>> = checks
+            .into_iter()
+            .map(|pr| (pr.number, ci_state(&pr.status_check_rollup)))
+            .collect();
+        for pr in prs.values_mut().filter(|pr| is_open(pr)) {
+            pr.ci = states.get(&pr.number).copied().flatten();
+        }
+        Ok(())
+    }
+
+    /// PR の本文と差分。`gh` を2つ並べて呼ぶ。`repo` は `owner/name`。
+    fn pr_detail(&self, owner: &str, repo: &str, pr: &PrRef) -> Result<PrDetail, SourceError> {
+        let number = pr.number.to_string();
+        let path = format!("repos/{repo}/pulls/{number}/files?per_page=100");
+        let (text, pages) = thread::scope(|scope| {
+            let text = scope.spawn(|| {
+                self.gh::<PrText>(
+                    owner,
+                    &[
+                        "pr",
+                        "view",
+                        &number,
+                        "--repo",
+                        repo,
+                        "--json",
+                        "title,body,statusCheckRollup",
+                    ],
+                )
+            });
+            // --slurp でページごとの配列を1つの配列にまとめる。
+            let pages =
+                self.gh::<Vec<Vec<ApiFile>>>(owner, &["api", "--paginate", "--slurp", &path]);
+            (join(text), pages)
+        });
+        let (text, pages) = (text?, pages?);
+        let mut pr = pr.clone();
+        if is_open(&pr) {
+            pr.ci = ci_state(&text.status_check_rollup);
+        }
+        Ok(PrDetail {
+            pr,
+            title: text.title,
+            body_markdown: text.body,
+            files: pages
+                .into_iter()
+                .flatten()
+                .map(|file| PrFile {
+                    path: file.filename,
+                    additions: file.additions,
+                    deletions: file.deletions,
+                    patch: file.patch,
+                    truncation: None,
+                })
+                .collect(),
+        })
+    }
+}
+
+/// スレッドの結果を取り出す。`gh` の呼び出しは panic しない前提なので、panic はそのまま伝える。
+fn join<T>(handle: thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+fn complete(count: usize, args: &[&str]) -> Result<(), SourceError> {
+    if count >= LIST_LIMIT {
+        return Err(SourceError::Failed(format!(
+            "gh {} {} が上限の {LIST_LIMIT} 件に届いた（一部しか取れていない）",
+            args[0], args[1]
+        )));
+    }
+    Ok(())
+}
+
+impl<R: CommandRunner> WorkSource for GitHubSource<R> {
+    fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
+        let items = self
+            .projects
+            .iter()
+            .map(|project| ProjectSummary {
+                id: project.id.clone(),
+                name: project.name.clone(),
+                column: project.column,
+                // Active とアイコンは利用者が決める値で、deck-service が保存の値を引き継ぐ。
+                active: true,
+                icon_version: None,
+                priority: project.priority,
+                tags: project.tags.clone(),
+                kinds: vec![],
+                tone: None,
+                repos: project.repos.clone(),
+                updated_at: None,
+            })
+            .collect();
+        Ok(Fetched { at: now(), items })
+    }
+
+    /// どれか1つの取得に失敗したら全体を失敗にする（一部だけの一覧で前回の値を置き換えないため）。
+    fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
+        check_rate_limits(&self.runner, &self.accounts, &self.projects)?;
+        let limit = LIST_LIMIT.to_string();
+        let mut items = Vec::new();
+        for project in &self.projects {
+            let statuses = self.board_statuses(project.board.as_ref())?;
+            self.share_board(project.board.as_ref(), &statuses);
+            for repo in &project.repos {
+                let name = format!("{}/{}", repo.owner, repo.name);
+                let issues: Vec<Issue> = self.gh_list(
+                    &repo.owner,
+                    &[
+                        "issue",
+                        "list",
+                        "--repo",
+                        &name,
+                        "--state",
+                        "all",
+                        "--limit",
+                        &limit,
+                        "--json",
+                        ISSUE_FIELDS,
+                    ],
+                )?;
+                let mut prs = self.linked_prs(repo)?;
+                self.add_ci(repo, &mut prs)?;
+                for issue in &issues {
+                    items.push(summary(project, repo, issue, &statuses, &prs)?);
+                }
+            }
+        }
+        Ok(Fetched { at: now(), items })
+    }
+
+    /// Issue の本文と、対応する PR の本文と差分。
+    ///
+    /// 差分は GitHub が返す全文を入れる。`detail=summary` で落とすのは呼ぶ側。
+    fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == work.project && project.repos.contains(&work.repo))
+            .ok_or_else(|| {
+                SourceError::Failed(format!("企画 {} の設定にない repo", work.project))
+            })?;
+        let name = format!("{}/{}", work.repo.owner, work.repo.name);
+        let number = work.issue.0.to_string();
+        // Issue、board、PR の一覧は互いに待たないので並べて取る。PR の本文と差分は、一覧から
+        // 対応する PR が分かった時点で取り始める（`gh` の同時の呼び出しは多くて4つ）。
+        let (issue, statuses, linked) = thread::scope(|scope| {
+            let issue = scope.spawn(|| {
+                self.gh::<Issue>(
+                    &work.repo.owner,
+                    &[
+                        "issue",
+                        "view",
+                        &number,
+                        "--repo",
+                        &name,
+                        "--json",
+                        ISSUE_FIELDS,
+                    ],
+                )
+            });
+            let statuses = scope.spawn(|| self.shared_board_statuses(project.board.as_ref()));
+            let linked = self.linked_prs(&work.repo).and_then(|prs| {
+                let pr = prs.get(&work.issue.0).cloned();
+                let detail = pr
+                    .as_ref()
+                    .map(|pr| self.pr_detail(&work.repo.owner, &name, pr))
+                    .transpose()?;
+                Ok((prs, detail))
+            });
+            (join(issue), join(statuses), linked)
+        });
+        // 失敗が複数あるときは、取り始めの順（Issue、board、PR）で最初のものを返す。
+        let (issue, statuses, (prs, pr)) = (issue?, statuses?, linked?);
+        let mut summary = summary(project, &work.repo, &issue, &statuses, &prs)?;
+        // CI は PR の詳細の取得で分かる。
+        if let Some(detail) = &pr {
+            summary.pr = Some(detail.pr.clone());
+        }
+        Ok(WorkDetail {
+            summary,
+            body_markdown: issue.body,
+            pr,
+            fetched_at: now(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

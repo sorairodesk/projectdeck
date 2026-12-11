@@ -1,0 +1,14 @@
+/* bot の返答の中の問いと選択肢。問いは注意の色、Deck の判断待ちは別の色 */
+.ask { margin: var(--space-3) 0; padding: var(--space-3) var(--space-5); border-radius: var(--radius-card); border: var(--border-hair) solid var(--warn-line); border-left: var(--border-plate) solid var(--warn); background: var(--warn-fill); }
+.ask-label { margin: 0 0 var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-strong); color: var(--warn); display: flex; flex-wrap: wrap; gap: var(--space-4); }
+.ask-done { opacity: 0.7; border-left-color: var(--line-strong); background: var(--surface-sunken); }
+.ask-done .ask-label { color: var(--ink-muted); }
+.ask-deck { border-color: var(--info); border-left-color: var(--info); background: var(--info-fill); }
+.ask-deck .ask-label, .ask-deck .ask-label a { color: var(--info); }
+.ask-options { margin: var(--space-2) 0; padding-left: var(--space-6); list-style: none; color: var(--ink-muted); }
+.ask-chosen { color: var(--ink); font-weight: var(--weight-strong); }
+.ask-chosen::before { content: "✓ "; }
+.ask-panel { grid-column: 1 / -1; display: flex; flex-direction: column; gap: var(--space-3); padding: var(--space-4) var(--space-5); border-radius: var(--radius-card); border: var(--border-hair) solid var(--warn-line); border-left: var(--border-plate) solid var(--warn); background: var(--warn-fill); }
+.ask-panel .ask-label { margin: 0; }
+.ask-buttons { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.ask-button { width: 100%; min-height: var(--size-control); text-align: left; font-size: var(--text-md); }

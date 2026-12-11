@@ -1,16 +1,65 @@
-//! Web の画面（Leptos、CSR）。deck-service の API を呼ぶだけで、書き込みは持たない。
+//! Project Deck の Web の画面（Leptos、CSR）。
 //!
-//! 移植中の骨格。実装はモジュール単位で移していく。
+//! 通信の層（`client`、`sync`）と画面の層（`view`）を分け、純粋な状態と値（`deck`、`cards`）は
+//! ブラウザなしで試験できるようにする。書き込むのは deck-service だけで、ここは API を呼ぶだけ。
 
-/// 骨格がビルドできることの確認用。
-pub fn placeholder() -> &'static str {
-    "deck-web"
-}
+pub mod activity;
+pub mod agent_list;
+pub mod answer;
+pub mod attach;
+pub mod attention_context;
+pub mod base;
+pub mod bot_cards;
+pub mod cache;
+pub mod cards;
+pub mod chat;
+pub mod choices;
+pub mod cloud;
+pub mod deck;
+pub mod dot;
+pub mod highlight;
+pub mod host_load;
+pub mod hosts;
+pub mod idea_draft;
+pub mod ideas;
+pub mod kind;
+pub mod markdown;
+pub mod mode;
+pub mod models;
+pub mod mods;
+pub mod notice;
+pub mod orca;
+pub mod outbox;
+pub mod reconnect;
+pub mod reports;
+pub mod route;
+pub mod threads;
+pub mod timeline;
+pub mod vault;
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn placeholder_returns_crate_name() {
-        assert_eq!(super::placeholder(), "deck-web");
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+mod client;
+#[cfg(target_arch = "wasm32")]
+mod share;
+#[cfg(target_arch = "wasm32")]
+mod sync;
+#[cfg(target_arch = "wasm32")]
+mod view;
+
+/// ブラウザの入口。`wasm-bindgen` が、読み込みの最後に呼ぶ。
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    // 会話の右の欄に開かれた画面なら、親の画面へ選んだ要素を送る側として動く。
+    let embedded = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .is_some_and(|search| deck_pick::quote::is_embedded(&search));
+    if embedded && let Err(error) = deck_pick::embed::start() {
+        web_sys::console::error_1(&error);
     }
+    let shared = sync::Shared::new();
+    sync::start(shared);
+    leptos::mount::mount_to_body(move || leptos::view! { <view::Root shared=shared /> });
 }

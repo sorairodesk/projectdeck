@@ -5,6 +5,9 @@ on:
   pull_request:
   push:
     branches: [main, develop]
+  schedule:
+    # 依存の脆弱性チェックを毎日回す（JST 09:00）
+    - cron: "0 0 * * *"
 
 permissions:
   contents: read
@@ -28,6 +31,48 @@ jobs:
         with:
           components: clippy
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: テスト
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 依存の脆弱性チェック
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: cargo-llvm-cov の導入
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - name: カバレッジ計測
+        run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
+      - name: カバレッジレポートを保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: lcov.info
+
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: deck-api の WASM ビルド確認
+        run: cargo check -p deck-api --target wasm32-unknown-unknown --locked
+      - name: deck-pick の WASM ビルド確認
+        run: cargo check -p deck-pick --target wasm32-unknown-unknown --features page --locked
+      - name: deck-ui の WASM ビルド確認
+        run: cargo check -p deck-ui --target wasm32-unknown-unknown --locked
+      - name: deck-web の WASM ビルド確認
+        run: cargo check -p deck-web --target wasm32-unknown-unknown --locked

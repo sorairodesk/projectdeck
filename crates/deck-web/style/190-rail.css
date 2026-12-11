@@ -1,0 +1,143 @@
+/* 右上の道具：照準（UI pick）は記号だけにし、案C の色にする */
+.top .up-pick-label { display: none; }
+.top .up-pick-btn { width: var(--size-control); padding: 0; color: var(--teal); background: transparent; }
+.top .up-pick-btn svg { width: var(--size-glyph); height: var(--size-glyph); }
+.top .up-pick-btn.on { color: var(--on-accent); background: var(--accent); }
+
+/* 左の欄 */
+.deck-nav {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  height: 100vh;
+  overflow-y: auto;
+  padding: var(--space-5) var(--space-4);
+  background: var(--surface-bar);
+  border-right: var(--border-hair) solid var(--line);
+}
+.nav-heading { padding: var(--space-2) var(--space-4) var(--space-3); font-size: var(--text-sm); color: var(--ink-subtle); }
+.nav-heading:hover { color: var(--ink); text-decoration: none; }
+.nav-projects { display: flex; flex-direction: column; gap: var(--space-2); }
+.nav-project {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  color: var(--ink);
+  border-radius: var(--radius-card);
+}
+.nav-project:hover { text-decoration: none; background: var(--surface-hover); }
+.nav-project.on { color: var(--on-accent); background: var(--accent); }
+.nav-project-head { display: flex; align-items: center; gap: var(--space-4); min-width: 0; }
+.nav-project-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-strong); }
+.nav-count {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  min-width: var(--size-badge);
+  height: var(--size-badge);
+  padding: 0 var(--space-2);
+  border-radius: var(--size-badge);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-strong);
+  color: var(--surface-sunken);
+  background: var(--danger);
+}
+.nav-count-warn { color: var(--warn); background: var(--warn-fill); }
+.nav-project.on .nav-count-warn { background: var(--surface-sunken); }
+.nav-link .nav-count { margin-left: auto; }
+.nav-note { padding: var(--space-4); font-size: var(--text-sm); color: var(--ink-subtle); }
+a.nav-note:hover { color: var(--ink); }
+.nav-rule { margin: var(--space-4) var(--space-2); border: 0; border-top: var(--border-hair) solid var(--line); }
+.nav-link {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--space-5);
+  width: 100%;
+  min-height: calc(var(--size-control) + var(--space-4));
+  padding: 0 var(--space-4);
+  font-size: var(--text-md);
+  color: var(--ink-muted);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-control);
+}
+.nav-link:hover, button.nav-link:hover:not(:disabled) { text-decoration: none; color: var(--ink); background: var(--surface-hover); border-color: transparent; }
+.nav-link.on { color: var(--ink); background: var(--surface-control); }
+.nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-more { padding: var(--space-4) var(--space-2); }
+
+/* 進みの横棒。長さは Rust が --progress に入れる */
+.progress { display: block; height: var(--space-2); overflow: hidden; background: var(--surface-control); border-radius: var(--space-2); }
+.progress i { display: block; width: var(--progress, 0%); height: 100%; background: var(--teal); border-radius: inherit; }
+.nav-project .progress { background: var(--line); }
+.nav-project.on .progress { background: color-mix(in srgb, var(--on-accent) var(--mix-tint), transparent); }
+.nav-project.on .progress i { background: var(--on-accent); }
+
+/* 札の色の種類 */
+.chip-info, .chip-violet, .chip-warn, .chip-tone { border-color: transparent; font-weight: var(--weight-strong); }
+.chip-info { color: var(--info); background: var(--info-fill); }
+.chip-violet { color: var(--violet); background: var(--violet-fill); }
+.chip-warn { color: var(--warn); background: var(--warn-fill); }
+.chip-tone { color: var(--tone); background: var(--tone-fill); }
+
+/* 企画のプレートの列ごとの件数（案C の Deck） */
+.plate-counts { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-6); }
+.plate-count { display: inline-flex; align-items: baseline; gap: var(--space-2); font-size: var(--text-sm); color: var(--ink-subtle); }
+.plate-count b { font-size: var(--text-xl); font-weight: var(--weight-strong); color: var(--count); }
+.count-todo { --count: var(--ink-muted); }
+.count-wip { --count: var(--ok); }
+.count-review { --count: var(--info); }
+.count-done { --count: var(--idle); }
+.deck-head { align-items: baseline; }
+.deck-head .crumb { flex: 0 1 auto; font-weight: var(--weight-strong); }
+
+
+/* 左の欄を畳む：全体はアイコンだけの細い帯に、節（企画、入口）は個別に畳める。スマホ幅は下のタブなので触らない */
+.nav-section-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.nav-section-head .nav-heading { flex: 1 1 auto; min-width: 0; }
+.nav-fold {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: var(--size-control);
+  height: var(--size-control);
+  padding: 0;
+  color: var(--ink-subtle);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-control);
+}
+.nav-fold:hover:not(:disabled) { color: var(--ink); background: var(--surface-hover); border-color: transparent; }
+.nav-fold.folded .glyph { transform: rotate(-90deg); }
+.nav-section { display: flex; flex-direction: column; gap: var(--space-2); }
+.nav-section.folded { display: none; }
+.deck-nav .nav-home { display: none; }
+@media (min-width: 760px) {
+  .deck-nav.collapsed .nav-home { display: flex; }
+  .shell:has(.deck-nav.collapsed) { grid-template-columns: calc(var(--size-control) + var(--space-5) * 2 + var(--space-4) * 2) minmax(0, 1fr); }
+  .deck-nav.collapsed { padding-inline: var(--space-4); align-items: center; }
+  .deck-nav.collapsed .nav-section-head,
+  .deck-nav.collapsed .nav-label,
+  .deck-nav.collapsed .nav-project-name,
+  .deck-nav.collapsed .nav-note,
+  .deck-nav.collapsed .nav-more,
+  .deck-nav.collapsed .nav-more-toggle,
+  .deck-nav.collapsed .nav-rule,
+  .deck-nav.collapsed .progress { display: none; }
+  .deck-nav.collapsed .nav-section.folded { display: flex; }
+  .deck-nav.collapsed .nav-link { justify-content: center; width: auto; padding: 0 var(--space-4); }
+  .deck-nav.collapsed .nav-link .nav-count { position: absolute; margin: 0; transform: translate(var(--space-5), calc(var(--space-5) * -1)); }
+  .deck-nav.collapsed .nav-link { position: relative; }
+  .deck-nav.collapsed .nav-project { padding: var(--space-3); }
+  .deck-nav.collapsed .nav-project-head { justify-content: center; }
+  .deck-nav.collapsed .nav-project .nav-count { position: absolute; margin: 0; transform: translate(var(--space-5), calc(var(--space-5) * -1)); }
+  .deck-nav.collapsed .nav-project { position: relative; }
+}
+@media (max-width: 759px) {
+  .nav-bar-toggle { display: none; }
+}

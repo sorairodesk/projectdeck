@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "この窓でできる操作。最初の段はどちらも `false`。",
+  "properties": {
+    "can_answer": {
+      "type": "boolean"
+    },
+    "can_send": {
+      "type": "boolean"
+    },
+    "reason": {
+      "description": "できない理由。画面にそのまま出せる。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "can_send",
+    "can_answer",
+    "reason"
+  ],
+  "title": "OrcaCapabilities",
+  "type": "object"
+}

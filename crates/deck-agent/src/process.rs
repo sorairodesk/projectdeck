@@ -1,0 +1,801 @@
+//! 本物の `claude` を子プロセスとして起動する [`CliLauncher`]。
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+
+use deck_api::SessionRole;
+use serde_json::json;
+
+use crate::{
+    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, CliChild, CliLauncher, CliReader, CliWriter,
+    LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
+};
+
+/// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
+/// 読まないので、ここで渡し直す。
+const CHAT_DENY_RULES: [&str; 9] = [
+    "Read(**/.env)",
+    "Read(**/.env.*)",
+    "Read(~/.ssh/**)",
+    "Read(~/.gnupg/**)",
+    "Read(~/.claude/.credentials.json)",
+    "Read(~/.claude.json)",
+    "Read(~/.codex/**)",
+    "Read(~/.config/**)",
+    "Read(~/.orca/**)",
+];
+
+/// Deck のサービスが別の Claude Code や Orca の中から起動されたときに、親のセッションの情報として
+/// 引き継いではいけない環境変数。`ORCA_` で始まるものも落とす。
+const SESSION_ENV: [&str; 13] = [
+    "CLAUDECODE",
+    "CLAUDE_AGENT_SDK_VERSION",
+    "CLAUDE_CODE_ARTIFACT",
+    "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_CHILD_SESSION",
+    "CLAUDE_CODE_ENTRYPOINT",
+    "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_SESSION_ATTENDED",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_EFFORT",
+    "CLAUDE_PID",
+];
+
+/// `claude -p` の引数。プロンプトは引数でなく stdin に書く。
+pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
+    if let StartFrom::Resume(id) | StartFrom::Fork(id) = &spec.start
+        && !deck_api::is_plain_id(&id.0)
+    {
+        // `-` で始まる値は別の指定として読まれ、空白や記号は SSH の先で別の語になりうる。
+        return Err(AgentError::Spawn(format!("セッション ID が不正: {id:?}")));
+    }
+    let mut args: Vec<String> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+    ]
+    .map(String::from)
+    .into();
+    let mut push = |flag: &str, value: &str| {
+        args.push(flag.to_string());
+        args.push(value.to_string());
+    };
+
+    let new_id = || {
+        spec.session_id
+            .as_ref()
+            .map(|id| id.0.clone())
+            .ok_or_else(|| AgentError::Spawn("セッション ID が決まっていない".into()))
+    };
+    match &spec.start {
+        StartFrom::New => push("--session-id", &new_id()?),
+        StartFrom::Resume(from) => push("--resume", &from.0),
+        StartFrom::Fork(from) => {
+            push("--resume", &from.0);
+            push("--session-id", &new_id()?);
+        }
+    }
+    // 呼ぶ側の値が `-` で始まると、`claude` は別の指定として読む。設定の検証と同じ決まりをここでも守る。
+    for (flag, value) in [
+        ("--model", &spec.model),
+        ("--permission-mode", &spec.permission_mode),
+        ("--mcp-config", &spec.mcp_config),
+    ] {
+        if value
+            .as_deref()
+            .is_some_and(|v| v.trim().is_empty() || v.starts_with('-'))
+        {
+            return Err(AgentError::Spawn(format!("{flag} の値が不正")));
+        }
+    }
+    if let Some(model) = &spec.model {
+        push("--model", model);
+    }
+    if let Some(effort) = spec.effort {
+        push("--effort", effort.as_str());
+    }
+
+    // 会話用と統括 dot は、読み取りのツールだけを持つ。
+    let read_only = matches!(spec.role, SessionRole::Chat | SessionRole::Coordinator);
+    if read_only {
+        let tools: Vec<&str> = CHAT_TOOLS
+            .into_iter()
+            .filter(|tool| spec.allowed_tools.iter().any(|allowed| allowed == tool))
+            .collect();
+        push("--tools", &tools.join(","));
+        // 権限のモードは呼ぶ側の指定を使わない。確認が要る操作はすべて断る。
+        push("--permission-mode", "dontAsk");
+        let settings = json!({ "permissions": { "deny": CHAT_DENY_RULES } });
+        push("--settings", &settings.to_string());
+        if spec.role == SessionRole::Coordinator {
+            // `dontAsk` では、許可した MCP のツールだけが動く。呼ぶ側の指定は使わない。
+            if let Some(config) = &spec.mcp_config {
+                push("--mcp-config", config);
+                push("--allowedTools", &COORDINATOR_MCP_TOOLS.join(","));
+            }
+            for dir in &spec.add_dirs {
+                let dir = dir.to_str().filter(|dir| !dir.starts_with('-'));
+                let dir =
+                    dir.ok_or_else(|| AgentError::Spawn("読むフォルダの指定が不正".into()))?;
+                push("--add-dir", dir);
+            }
+        }
+    } else {
+        push("--permission-prompt-tool", "stdio");
+        if let Some(mode) = &spec.permission_mode {
+            push("--permission-mode", mode);
+        }
+        if !spec.allowed_tools.is_empty() {
+            push("--allowedTools", &spec.allowed_tools.join(","));
+        }
+        // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
+        push("--disallowedTools", "AskUserQuestion");
+    }
+
+    if !spec.system_prompt_files.is_empty() {
+        let mut texts = Vec::new();
+        for path in &spec.system_prompt_files {
+            let text = fs::read_to_string(path)
+                .map_err(|error| AgentError::Spawn(format!("{}: {error}", path.display())))?;
+            texts.push(text);
+        }
+        push("--append-system-prompt", &texts.join("\n\n"));
+    }
+
+    if read_only {
+        // コマンドを実行するツールと利用者の設定・hooks・MCP を外し、ファイルの読み取りを作業フォルダに
+        // 閉じる。
+        args.extend(
+            [
+                "--restricted",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+            ]
+            .map(String::from),
+        );
+    }
+    if matches!(spec.start, StartFrom::Fork(_)) {
+        args.push("--fork-session".to_string());
+    }
+    if !spec.persist_session {
+        args.push("--no-session-persistence".to_string());
+    }
+    Ok(args)
+}
+
+/// Deck が起動する `claude` に渡す環境変数。
+const DECK_ENV: [(&str, &str); 2] = [
+    ("CLAUDE_CODE_ENTRYPOINT", "project-deck"),
+    // `running`・`requires_action`・`idle` の出来事を出させる。
+    ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
+];
+
+/// SSH の接続の設定。パスワードを聞かせず（`BatchMode`）、眠った端末は2分ほどで切れたと分かるようにする。
+pub const SSH_OPTIONS: [&str; 9] = [
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=30",
+    "-o",
+    "ServerAliveCountMax=4",
+];
+
+/// 端末で打つコマンドの先頭に付ける前置き（sh 互換。ログインシェルが bash でも zsh でも効く）。
+///
+/// SSH で `ssh host cmd` と入ると、PATH は `/usr/bin:/bin:/usr/sbin:/sbin` だけで、Homebrew の `gh` や
+/// `claude` が見えない。ここで PATH に足し、`~/.config/deck/env`（`CLAUDE_CODE_OAUTH_TOKEN` や `GH_TOKEN` など、
+/// keychain が SSH で使えない端末の認証）があれば環境変数として読む。ファイルがなければ何もしない。
+/// 権限が 600（か 400）でなければ警告だけ出す。読み込み中の出力は両方とも捨て、書き間違いのときも固定の
+/// 1文だけを出すので、中身（トークンの断片を含む）はログにも警告にもエラー文にも出ない。
+pub const REMOTE_PRELUDE: &str = concat!(
+    "PATH=\"/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin:$PATH\"; export PATH; ",
+    "if [ -f \"$HOME/.config/deck/env\" ]; then ",
+    "case \"$(ls -Lld \"$HOME/.config/deck/env\")\" in -r[w-]-------*) ;; ",
+    "*) echo 'deck: ~/.config/deck/env の権限が 600 でない' >&2 ;; esac; ",
+    "set -a; . \"$HOME/.config/deck/env\" >/dev/null 2>&1 || echo 'deck: ~/.config/deck/env を読めない' >&2; set +a; fi; "
+);
+
+/// sh と zsh で1語として読まれるように、単引用符で囲む。
+pub fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+/// `ssh` に渡す引数。接続先のログインシェルで `command` を1つの文字列として実行させる。
+pub fn ssh_args(destination: &str, command: &str) -> Result<Vec<String>, AgentError> {
+    ssh_args_with(&SshKeys::default(), destination, command)
+}
+
+/// [`ssh_args`] に、端末ごとの鍵と known_hosts（[`SshKeys`]）を足したもの。
+pub fn ssh_args_with(
+    keys: &SshKeys,
+    destination: &str,
+    command: &str,
+) -> Result<Vec<String>, AgentError> {
+    if destination.is_empty() || destination.starts_with('-') {
+        // `-` で始まる値は ssh の指定として読まれる。
+        return Err(AgentError::Spawn(format!(
+            "SSH の接続先が不正: {destination}"
+        )));
+    }
+    keys.check().map_err(AgentError::Spawn)?;
+    let mut args: Vec<String> = SSH_OPTIONS.map(String::from).into();
+    args.extend(keys.args());
+    args.extend([
+        destination.to_string(),
+        "--".to_string(),
+        format!("{REMOTE_PRELUDE}{command}"),
+    ]);
+    Ok(args)
+}
+
+/// 別の端末で `claude` を起動するシェルの文字列。作業フォルダに移り、Deck の環境変数を付けて起動する。
+pub fn remote_command(spec: &LaunchSpec, remote: &RemoteHost) -> Result<String, AgentError> {
+    let cwd = spec
+        .cwd
+        .to_str()
+        .ok_or_else(|| AgentError::Spawn("作業フォルダが UTF-8 でない".into()))?;
+    if remote.program.is_empty() {
+        return Err(AgentError::Spawn("端末の claude のパスがない".into()));
+    }
+    let mut words = vec!["exec".to_string(), "env".to_string()];
+    words.extend(DECK_ENV.map(|(key, value)| format!("{key}={value}")));
+    words.push(shell_quote(&remote.program));
+    words.extend(claude_args(spec)?.iter().map(|arg| shell_quote(arg)));
+    let wait: String = spec
+        .wait_ports
+        .iter()
+        .map(|port| wait_for_port(*port))
+        .collect();
+    Ok(format!(
+        "{wait}cd {} && {}",
+        shell_quote(cwd),
+        words.join(" ")
+    ))
+}
+
+/// 接続先の `127.0.0.1:port` が開くまで、最長で約10秒待つシェルの文字列。`nc` がなければ2秒だけ待つ。
+/// sh と zsh のどちらでも読める書き方にする。
+fn wait_for_port(port: u16) -> String {
+    format!(
+        "if command -v nc >/dev/null 2>&1; then i=0; \
+         while [ $i -lt 50 ] && ! nc -z 127.0.0.1 {port} >/dev/null 2>&1; do sleep 0.2; i=$((i+1)); done; \
+         else sleep 2; fi; "
+    )
+}
+
+/// `gh` が `GH_CONFIG_DIR` のログインより先に使うトークン（`deck_sources::GH_TOKEN_VARS` と同じ）。
+const GH_TOKEN_VARS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
+
+/// `claude` を起動する。stderr はサービスのログにそのまま流す。
+///
+/// [`LaunchSpec::remote`] があれば、`ssh_program` でその端末に入って起動する。
+#[derive(Debug, Clone)]
+pub struct ProcessCliLauncher {
+    pub program: PathBuf,
+    pub ssh_program: PathBuf,
+}
+
+impl Default for ProcessCliLauncher {
+    fn default() -> Self {
+        Self {
+            program: PathBuf::from("claude"),
+            ssh_program: PathBuf::from("ssh"),
+        }
+    }
+}
+
+impl ProcessCliLauncher {
+    fn command(&self, spec: &LaunchSpec) -> Result<Command, AgentError> {
+        let Some(remote) = &spec.remote else {
+            let mut command = Command::new(&self.program);
+            command.args(claude_args(spec)?).current_dir(&spec.cwd);
+            for (key, value) in DECK_ENV {
+                command.env(key, value);
+            }
+            // `gh` のアカウントのフォルダを渡すときは、サービスの環境のトークンを外す。あると、セッションの
+            // 中の `gh` がフォルダのログインでなくトークンのアカウントを使うため。
+            if spec.env.iter().any(|(key, _)| key == "GH_CONFIG_DIR") {
+                for key in GH_TOKEN_VARS {
+                    command.env_remove(key);
+                }
+            }
+            command.envs(spec.env.iter().map(|(key, value)| (key, value)));
+            return Ok(command);
+        };
+        // `spec.env` は別の端末では渡さない。値（`GH_CONFIG_DIR` のフォルダなど）はサービスの PC の
+        // パスで、その端末にはないため。端末の `gh` は、その端末のログインのまま使う。
+        if !matches!(spec.role, SessionRole::Work | SessionRole::Coordinator) {
+            // 会話用は、サービスの PC のファイルを読むので、別の端末では動かさない。dot は、サービスの
+            // PC のフォルダが同じパスで見える端末で、MCP へ戻るトンネルを付けて動かす（呼ぶ側が確かめる）。
+            return Err(AgentError::Spawn(
+                "別の端末で動かせるのは作業用のセッションと統括 dot だけ".into(),
+            ));
+        }
+        let mut command = Command::new(&self.ssh_program);
+        command.args(ssh_args_with(
+            &remote.keys,
+            &remote.ssh,
+            &remote_command(spec, remote)?,
+        )?);
+        Ok(command)
+    }
+}
+
+fn inherited_session_env() -> impl Iterator<Item = OsString> {
+    std::env::vars_os().map(|(key, _)| key).filter(|key| {
+        key.to_str()
+            .is_some_and(|key| SESSION_ENV.contains(&key) || key.starts_with("ORCA_"))
+    })
+}
+
+impl CliLauncher for ProcessCliLauncher {
+    type Writer = ProcessCliWriter;
+    type Reader = ProcessCliReader;
+
+    fn launch(
+        &self,
+        spec: &LaunchSpec,
+    ) -> Result<CliChild<ProcessCliWriter, ProcessCliReader>, AgentError> {
+        let mut command = self.command(spec)?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        for key in inherited_session_env() {
+            command.env_remove(key);
+        }
+        let mut child = command.spawn().map_err(|error| {
+            let program = match &spec.remote {
+                Some(remote) => format!("{} の {}", remote.host, remote.program),
+                None => self.program.display().to_string(),
+            };
+            AgentError::Spawn(format!("{program} を {} で: {error}", spec.cwd.display()))
+        })?;
+        let pid = child.id();
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(AgentError::Spawn("stdin と stdout を開けない".into()));
+        };
+        Ok(CliChild {
+            pid,
+            stdin: ProcessCliWriter {
+                child,
+                stdin: Some(stdin),
+            },
+            stdout: ProcessCliReader {
+                stdout: BufReader::new(stdout),
+            },
+        })
+    }
+}
+
+fn io_error(error: std::io::Error) -> AgentError {
+    AgentError::Io(error.to_string())
+}
+
+fn process_exit(status: ExitStatus) -> ProcessExit {
+    ProcessExit {
+        code: status.code(),
+    }
+}
+
+/// 子プロセスと、その stdin。
+#[derive(Debug)]
+pub struct ProcessCliWriter {
+    child: Child,
+    stdin: Option<ChildStdin>,
+}
+
+impl CliWriter for ProcessCliWriter {
+    fn write_line(&mut self, line: &str) -> Result<(), AgentError> {
+        if let Some(exit) = self.try_wait()? {
+            return Err(AgentError::Exited { code: exit.code });
+        }
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(AgentError::Io("stdin は閉じている".into()));
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(io_error)
+    }
+
+    fn close_stdin(&mut self) -> Result<(), AgentError> {
+        self.stdin = None;
+        Ok(())
+    }
+
+    fn kill(&mut self) -> Result<(), AgentError> {
+        match self.child.kill() {
+            // 終わっているプロセスを止めるのは失敗にしない。
+            Err(error) if error.kind() != ErrorKind::InvalidInput => Err(io_error(error)),
+            _ => Ok(()),
+        }
+    }
+
+    fn try_wait(&mut self) -> Result<Option<ProcessExit>, AgentError> {
+        Ok(self.child.try_wait().map_err(io_error)?.map(process_exit))
+    }
+
+    fn wait(&mut self) -> Result<ProcessExit, AgentError> {
+        self.child.wait().map(process_exit).map_err(io_error)
+    }
+}
+
+/// 子プロセスの stdout。
+#[derive(Debug)]
+pub struct ProcessCliReader {
+    stdout: BufReader<ChildStdout>,
+}
+
+impl CliReader for ProcessCliReader {
+    fn read_line(&mut self) -> Result<Option<String>, AgentError> {
+        let mut bytes = Vec::new();
+        if self
+            .stdout
+            .read_until(b'\n', &mut bytes)
+            .map_err(io_error)?
+            == 0
+        {
+            return Ok(None);
+        }
+        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
+            bytes.pop();
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use deck_api::{HostId, SessionId};
+
+    use super::*;
+    use crate::testing::TempDir;
+
+    /// 試験用のスクリプトを書き、動かせるようになるまで待ってから返す。
+    ///
+    /// 書いている間にほかの試験が子プロセスを作ると、その子が exec するまで書き込みの fd を持ち続け、
+    /// すぐ動かすと `Text file busy`（ETXTBSY）で落ちる。引数 `--probe` で一度動かせたら、その fd は
+    /// もう残っていない（新しくできることもない）。
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        for _ in 0..200 {
+            match std::process::Command::new(&path)
+                .arg("--probe")
+                .stdin(std::process::Stdio::null())
+                .status()
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                result => {
+                    assert!(result.unwrap().success(), "{} を動かせない", path.display());
+                    return path;
+                }
+            }
+        }
+        panic!("{} が動かせるようにならない", path.display());
+    }
+
+    /// 本物の ssh と同じく、指定と接続先を読み飛ばし、`--` のあとの文字列をシェルで実行する。
+    const FAKE_SSH: &str = r#"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    -o) shift 2 ;;
+    *) printf '%s\n' "$1" >> "$(dirname "$0")/ssh-args"; shift ;;
+  esac
+done
+exec sh -c "$1""#;
+
+    /// 作業フォルダ、Deck の環境変数、引数を1行ずつ書き出す。
+    const PRINTER: &str = r#"
+pwd
+printf '%s\n' "$CLAUDE_CODE_ENTRYPOINT" "$CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS"
+for arg in "$@"; do printf '%s\n' "$arg"; done"#;
+
+    fn remote_spec(cwd: &Path, program: &Path) -> LaunchSpec {
+        let mut spec = LaunchSpec::work(cwd);
+        spec.session_id = Some(SessionId("new-id".into()));
+        spec.model = Some("opus".into());
+        spec.allowed_tools = vec!["Bash(git commit -m 'x y')".into(), "Read".into()];
+        spec.remote = Some(RemoteHost {
+            host: HostId("macbook".into()),
+            ssh: "user@laptop".into(),
+            keys: SshKeys::default(),
+            program: program.to_str().unwrap().into(),
+        });
+        spec
+    }
+
+    #[test]
+    fn refuses_values_that_would_be_read_as_flags_and_bad_ssh_paths() {
+        let dir = TempDir::new();
+        for edit in [
+            (|spec: &mut LaunchSpec| spec.model = Some("--dangerously-skip-permissions".into()))
+                as fn(&mut LaunchSpec),
+            |spec| spec.permission_mode = Some("-x".into()),
+            |spec| spec.mcp_config = Some("--help".into()),
+            |spec| spec.model = Some(" ".into()),
+        ] {
+            let mut spec = remote_spec(dir.path(), Path::new("/c"));
+            spec.remote = None;
+            edit(&mut spec);
+            assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
+        }
+        for path in ["/k h", "/k/%h", "~/.ssh/kh", "relative", "/k\"#x"] {
+            let keys = SshKeys {
+                identity_file: None,
+                known_hosts: Some(path.into()),
+            };
+            assert!(keys.check().is_err(), "{path}");
+            assert!(ssh_args_with(&keys, "mac", "true").is_err(), "{path}");
+        }
+        // 途中の `~` は ssh が展開しないので通す（設定の検証と同じ）。
+        let keys = SshKeys {
+            identity_file: Some("/home/u/a~b/key".into()),
+            known_hosts: Some("/data/ssh/known_hosts~".into()),
+        };
+        assert!(keys.check().is_ok());
+    }
+
+    #[test]
+    fn extra_env_goes_only_to_local_sessions() {
+        let dir = TempDir::new();
+        let env_of = |spec: &LaunchSpec| -> Vec<(String, Option<String>)> {
+            let command = ProcessCliLauncher::default().command(spec).unwrap();
+            command
+                .get_envs()
+                .filter(|(key, _)| {
+                    ["GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN"]
+                        .iter()
+                        .any(|name| *key == *name)
+                })
+                .map(|(key, value)| {
+                    let value = value.map(|v| v.to_string_lossy().into_owned());
+                    (key.to_string_lossy().into_owned(), value)
+                })
+                .collect()
+        };
+        let mut spec = remote_spec(dir.path(), Path::new("/c"));
+        spec.env = vec![("GH_CONFIG_DIR".into(), "/deck-gh".into())];
+        // 別の端末には、サービスの PC のパスを渡さない。
+        assert!(env_of(&spec).is_empty());
+        assert!(
+            !remote_command(&spec, spec.remote.as_ref().unwrap())
+                .unwrap()
+                .contains("GH_CONFIG_DIR")
+        );
+        spec.remote = None;
+        // サービスの PC では渡し、トークンは外す（`gh` がフォルダのログインを使うように）。
+        assert_eq!(
+            env_of(&spec),
+            [
+                ("GH_CONFIG_DIR".to_string(), Some("/deck-gh".to_string())),
+                ("GH_TOKEN".to_string(), None),
+                ("GITHUB_TOKEN".to_string(), None),
+            ]
+        );
+        // 渡さないときは、トークンもそのまま。
+        spec.env.clear();
+        assert!(env_of(&spec).is_empty());
+    }
+
+    #[test]
+    fn shell_quote_survives_quotes_and_spaces() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn remote_session_runs_claude_over_ssh_in_the_worktree() {
+        let dir = TempDir::new();
+        let cwd = dir.path().join("work tree's");
+        fs::create_dir(&cwd).unwrap();
+        let printer = script(dir.path(), "claude", PRINTER);
+        let launcher = ProcessCliLauncher {
+            program: PathBuf::from("/nonexistent/claude"),
+            ssh_program: script(dir.path(), "ssh", FAKE_SSH),
+        };
+        let spec = remote_spec(&cwd, &printer);
+        let CliChild {
+            mut stdin,
+            mut stdout,
+            ..
+        } = launcher.launch(&spec).unwrap();
+        let mut lines = Vec::new();
+        while let Some(line) = stdout.read_line().unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(stdin.wait().unwrap().code, Some(0));
+        let mut expected = vec![
+            cwd.canonicalize().unwrap().display().to_string(),
+            "project-deck".into(),
+            "1".into(),
+        ];
+        expected.extend(claude_args(&spec).unwrap());
+        assert_eq!(lines, expected);
+        let ssh_args = fs::read_to_string(dir.path().join("ssh-args")).unwrap();
+        assert_eq!(ssh_args, "-T\nuser@laptop\n");
+    }
+
+    #[test]
+    fn remote_dot_waits_for_its_tunnel_then_runs_claude() {
+        let dir = TempDir::new();
+        let printer = script(dir.path(), "claude", PRINTER);
+        let launcher = ProcessCliLauncher {
+            program: PathBuf::from("/nonexistent/claude"),
+            ssh_program: script(dir.path(), "ssh", FAKE_SSH),
+        };
+        // 開いているポートなら、待たずに起動する。
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = open.local_addr().unwrap().port();
+        let mut spec = remote_spec(dir.path(), &printer);
+        spec.role = SessionRole::Coordinator;
+        spec.wait_ports = vec![port];
+        let command = remote_command(&spec, spec.remote.as_ref().unwrap()).unwrap();
+        assert!(command.starts_with("if command -v nc"), "{command}");
+        assert!(command.contains(&format!("nc -z 127.0.0.1 {port}")));
+        let CliChild {
+            mut stdin,
+            mut stdout,
+            ..
+        } = launcher.launch(&spec).unwrap();
+        let first = stdout.read_line().unwrap();
+        while stdout.read_line().unwrap().is_some() {}
+        assert_eq!(stdin.wait().unwrap().code, Some(0));
+        assert_eq!(
+            first,
+            Some(dir.path().canonicalize().unwrap().display().to_string())
+        );
+    }
+
+    #[test]
+    fn chat_sessions_do_not_run_remotely_and_bad_destinations_are_refused() {
+        let launcher = ProcessCliLauncher::default();
+        let mut spec = remote_spec(Path::new("/w"), Path::new("/c"));
+        spec.role = SessionRole::Chat;
+        assert!(matches!(launcher.command(&spec), Err(AgentError::Spawn(_))));
+        assert!(ssh_args("-oProxyCommand=x", "true").is_err());
+        assert!(ssh_args("", "true").is_err());
+        let args = ssh_args("mac", "cd '/w' && exec x").unwrap();
+        assert_eq!(&args[args.len() - 3..][..2], ["mac", "--"]);
+        assert_eq!(
+            args.last().unwrap(),
+            &format!("{REMOTE_PRELUDE}cd '/w' && exec x")
+        );
+    }
+
+    /// 前置きを `HOME` を替えた sh で動かし、(標準出力, 標準エラー) を返す。
+    fn run_prelude(home: &Path, tail: &str) -> (String, String) {
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{REMOTE_PRELUDE}{tail}"))
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    }
+
+    #[test]
+    fn prelude_extends_path_and_reads_the_env_file_without_leaking_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let home = dir.path();
+        // env がなければ PATH を足すだけで、何も出さない。
+        let (out, err) = run_prelude(home, "echo \"$PATH:${DECK_TEST_TOKEN-unset}\"");
+        assert_eq!(
+            out.trim(),
+            format!(
+                "/opt/homebrew/bin:/usr/local/bin:{}/.local/bin:/usr/bin:/bin:unset",
+                home.display()
+            )
+        );
+        assert_eq!(err, "");
+        // 600 の env は読んで export する（子のプロセスにも渡る）。
+        let config = home.join(".config/deck");
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join("env");
+        fs::write(&file, "DECK_TEST_TOKEN=secret-value-123\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let (out, err) = run_prelude(home, "sh -c 'echo $DECK_TEST_TOKEN'");
+        assert_eq!(out.trim(), "secret-value-123");
+        assert_eq!(err, "");
+        // 600 でなければ警告だけ出し、警告に中身は入れない。
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let (out, err) = run_prelude(home, "sh -c 'echo $DECK_TEST_TOKEN'");
+        assert_eq!(out.trim(), "secret-value-123");
+        assert!(err.contains("600"), "{err}");
+        assert!(!err.contains("secret-value-123"));
+        // 400 と、鍵を symlink で置いた場合は警告しない。
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(run_prelude(home, "true").1, "");
+        let target = home.join("real-env");
+        fs::rename(&file, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        assert_eq!(run_prelude(home, "true").1, "");
+    }
+
+    #[test]
+    fn prelude_keeps_a_broken_env_file_out_of_stdout_and_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new();
+        let config = dir.path().join(".config/deck");
+        fs::create_dir_all(&config).unwrap();
+        let file = config.join("env");
+        // トークンが折り返されて2行になった貼り間違い。2行目はコマンドとして実行される。
+        fs::write(
+            &file,
+            "TOKEN=abc\necho secret-out-xyz\nsecret-tail-xyz --flag\n",
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let (out, err) = run_prelude(dir.path(), "echo after");
+        assert_eq!(out.trim(), "after");
+        assert!(err.contains("読めない"), "{err}");
+        assert!(!err.contains("secret-"), "{err}");
+    }
+
+    #[test]
+    fn ssh_args_add_the_key_files_only_when_given() {
+        let plain = ssh_args("mac", "true").unwrap();
+        assert!(
+            !plain
+                .iter()
+                .any(|arg| arg == "-i" || arg.contains("KnownHosts"))
+        );
+        assert_eq!(
+            plain,
+            ssh_args_with(&SshKeys::default(), "mac", "true").unwrap()
+        );
+        let keys = SshKeys {
+            identity_file: Some("/data/ssh/deck_mac".into()),
+            known_hosts: Some("/data/ssh/known_hosts".into()),
+        };
+        let args = ssh_args_with(&keys, "user@host", "true").unwrap();
+        let tail = args.len() - 3 - 6;
+        assert_eq!(
+            &args[tail..args.len() - 1],
+            [
+                "-i",
+                "/data/ssh/deck_mac",
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "UserKnownHostsFile=/data/ssh/known_hosts",
+                "user@host",
+                "--",
+            ]
+        );
+        // BatchMode などの既定は残る。
+        assert!(args.iter().any(|arg| arg == "BatchMode=yes"));
+    }
+}
