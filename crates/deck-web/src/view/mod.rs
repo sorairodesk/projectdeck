@@ -10,6 +10,7 @@ mod bot_cards;
 mod bot_pane;
 mod choices;
 mod cloud;
+mod composer;
 mod day_break;
 mod devices;
 mod dot;

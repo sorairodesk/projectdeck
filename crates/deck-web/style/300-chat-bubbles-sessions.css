@@ -30,4 +30,3 @@
 .attach-remove { position: absolute; top: calc(var(--space-3) * -1); right: calc(var(--space-3) * -1); width: var(--size-badge); height: var(--size-badge); padding: 0; line-height: 1; border-radius: var(--radius-round); }
 .attach-thumbs { display: flex; flex-wrap: wrap; gap: var(--space-3); margin-top: var(--space-3); }
 .attach-thumbs img { display: block; height: auto; width: auto; max-width: calc(var(--size-thumb-w) * 3); max-height: calc(var(--size-thumb-h) * 3); object-fit: cover; border-radius: var(--radius-card); border: var(--border-hair) solid var(--line-strong); }
-.composer-bot > .attach-bar { grid-column: 1 / -1; }
