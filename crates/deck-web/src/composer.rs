@@ -3,6 +3,8 @@
 //! 部品そのもの（`view::composer`）は、押されたキーで送るか、送るボタンを押せるか、欄をどこまで
 //! 伸ばすかを、ここの関数に聞いて決める。
 
+use std::ops::Range;
+
 use deck_api::{ProjectId, SessionId, ThreadId};
 
 /// 漢字の変換中に押されたキーに、ブラウザが付ける `keyCode`。Safari は変換を確定する Enter で
@@ -134,8 +136,37 @@ pub fn insert(
     }
 }
 
+/// 改行を `\n` にそろえる（`\r\n` も、1つだけの `\r` も）。欄（`textarea`）の `value` は改行を
+/// `\n` にして返すので、欄へ入れる文もそろえておく（欄の文と手元の文が同じなら、選んだ範囲を
+/// そのまま使える）。`caret`（バイト）は、そろえたあとの同じ文字の所へずらす（`\r` と `\n` の
+/// 間なら、その改行の前）。
+pub fn lf_newlines(text: &str, caret: usize) -> Inserted {
+    if !text.contains('\r') {
+        return Inserted {
+            text: text.to_owned(),
+            caret: floor_boundary(text, caret),
+        };
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut moved = None;
+    for (index, ch) in text.char_indices() {
+        if moved.is_none() && index >= caret {
+            moved = Some(out.len());
+        }
+        if ch == '\r' {
+            if !text[index + 1..].starts_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    let caret = moved.unwrap_or(out.len());
+    Inserted { text: out, caret }
+}
+
 /// `index` 以下で一番近い、文字の切れ目。
-fn floor_boundary(text: &str, index: usize) -> usize {
+pub(crate) fn floor_boundary(text: &str, index: usize) -> usize {
     let mut index = index.min(text.len());
     while !text.is_char_boundary(index) {
         index -= 1;
@@ -155,6 +186,13 @@ pub fn byte_index(text: &str, utf16: u32) -> usize {
         units = next;
     }
     text.len()
+}
+
+/// 欄で選んでいる範囲（`selectionStart`・`selectionEnd`、UTF-16 の単位）を、文のバイトの範囲にする。
+/// 両端は [`byte_index`] で直す（前後が入れ替わっていても、前から後ろの範囲にする）。何も選んで
+/// いなければ、カーソルの位置の空の範囲。
+pub fn byte_range(text: &str, start: u32, end: u32) -> Range<usize> {
+    byte_index(text, start.min(end))..byte_index(text, start.max(end))
 }
 
 /// 文のバイトの位置を、欄のカーソルの位置（`setSelectionRange`、UTF-16 の単位）にする。
@@ -439,6 +477,32 @@ mod tests {
             assert_eq!(utf16_index(text, byte), utf16);
         }
         assert_eq!(utf16_index(text, 5), 2);
+    }
+
+    #[test]
+    fn normalizes_line_ends_and_moves_the_caret() {
+        let same = |text: &str, caret: usize| {
+            let done = lf_newlines(text, caret);
+            format!("{}|{}", &done.text[..done.caret], &done.text[done.caret..])
+        };
+        assert_eq!(same("a\r\nb\r\nc", "a\r\nb\r\n".len()), "a\nb\n|c");
+        // \r と \n の間なら、その改行の前。
+        assert_eq!(same("a\r\nb", 2), "a|\nb");
+        // 1つだけの \r も改行にする。
+        assert_eq!(same("a\rb", 3), "a\nb|");
+        assert_eq!(same("あ\nい", 99), "あ\nい|");
+    }
+
+    #[test]
+    fn converts_selections_to_byte_ranges() {
+        let text = "aあ😀b";
+        assert_eq!(byte_range(text, 1, 4), 1..8);
+        // 何も選んでいなければ、カーソルの位置の空の範囲。
+        assert_eq!(byte_range(text, 2, 2), 4..4);
+        // 前後が入れ替わっていても、前から後ろ。
+        assert_eq!(byte_range(text, 4, 1), 1..8);
+        // サロゲートの間は、その文字の前。
+        assert_eq!(byte_range(text, 3, 99), 4..9);
     }
 
     #[test]

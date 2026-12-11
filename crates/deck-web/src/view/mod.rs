@@ -23,6 +23,7 @@ mod icon_panel;
 mod icons;
 mod idea_draft;
 mod ideas;
+mod insert_menu;
 mod kind_panel;
 mod load;
 mod markdown;
