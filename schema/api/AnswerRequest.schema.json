@@ -2,6 +2,24 @@
   "$defs": {
     "AllowAnswer": {
       "properties": {
+        "edited_input": {
+          "description": "「修正して許可」で直した入力（JSON のオブジェクトの文字列）。元の入力の代わりにこれを行う。\n答えの種類は `allow` のまま足した欄で、ない答え（前の版を含む）は見せた入力のとおりに許可した。\n直せる権限の確認（[`AttentionDisplay::can_edit`]）にだけ使え、`remember` とは一緒に使えない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edited_risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "直した入力を Deck が段階分けし直した結果が、見せた入力の段階（[`AttentionItem::risk`]）と\n違うときの、実際に行った入力の段階。Deck が入れる欄で、答えるときには付けない。見せた入力より\n上の段階になる修正は受けないので、入るのは下がったときだけ。"
+        },
         "remember": {
           "description": "同じ種類の操作を、このセッションでは以後も許可する。",
           "type": "boolean"
@@ -99,6 +117,13 @@
     },
     "ChoiceAnswer": {
       "properties": {
+        "edits": {
+          "description": "「修正して選ぶ」で添えた、選んだ案に直してほしいこと（文章）。頼んだエージェントに選んだ案と\n一緒に渡す。答えの種類は `choice` のまま足した欄で、ない答え（前の版を含む）は修正なし。\n頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "indexes": {
           "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
           "items": {
@@ -140,6 +165,26 @@
     "IdempotencyKey": {
       "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
       "type": "string"
+    },
+    "RiskTier": {
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。",
+          "type": "string"
+        },
+        {
+          "const": "reversible_write",
+          "description": "元に戻せる書き込み（作業フォルダの中のファイルの編集、Deck の中の Track の変更など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "元に戻せない、または外へ出る操作（push、GitHub への書き込み、外への送信、作業フォルダの外の\n削除、作業を始める・指示を送るなど）。分からない操作もここに入れる。",
+          "type": "string"
+        }
+      ]
     },
     "TextAnswer": {
       "properties": {

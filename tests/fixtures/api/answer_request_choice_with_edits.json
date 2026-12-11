@@ -1,0 +1,12 @@
+{
+  "answer": {
+    "data": {
+      "edits": "題は「12月の変更」にする",
+      "indexes": [
+        0
+      ]
+    },
+    "kind": "choice"
+  },
+  "idempotency_key": "9b2d6c1e-answer-0005"
+}

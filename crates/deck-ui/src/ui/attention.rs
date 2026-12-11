@@ -230,6 +230,7 @@ fn answer_panel(
                                 actions,
                                 AttentionAnswer::Choice(ChoiceAnswer {
                                     indexes: draft.choices.iter().copied().collect(),
+                                    edits: None,
                                 }),
                             );
                         }
@@ -376,7 +377,11 @@ fn permission(
         {
             actions.push(Action::Answer(
                 item.id.clone(),
-                AttentionAnswer::Allow(AllowAnswer { remember: false }),
+                AttentionAnswer::Allow(AllowAnswer {
+                    remember: false,
+                    edited_input: None,
+                    edited_risk: None,
+                }),
             ));
         }
         if ui

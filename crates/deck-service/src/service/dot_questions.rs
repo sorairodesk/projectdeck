@@ -14,7 +14,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::attention_timeout::{
     ask_timeout, parse_premise, premise_key_value, same_timeout, superseded,
@@ -29,6 +29,12 @@ const QUESTION_MAX_CHARS: usize = 1000;
 const OPTION_MAX_CHARS: usize = 200;
 /// 選択肢の数の上限。
 const OPTIONS_MAX: usize = 6;
+/// 選択肢ごとの影響の、ファイルと送り先の数の上限。
+const IMPACT_ITEMS_MAX: usize = 10;
+/// 選択肢ごとの影響の、1つの値の長さの上限（文字）。
+const IMPACT_VALUE_MAX_CHARS: usize = 200;
+/// 問いの下に足す、選択肢ごとの影響の一覧全体の長さの上限（文字）。
+const IMPACTS_MAX_CHARS: usize = 2000;
 
 pub(crate) fn is_dot_ask(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_ASK_PREFIX)
@@ -54,6 +60,128 @@ struct AskArgs {
     on_timeout: Option<TimeoutDefault>,
     premise: Option<String>,
     replaces: Option<String>,
+    /// 選択肢ごとの影響。`options` と同じ順で、影響を書かない案は `null`。
+    #[serde(default)]
+    impacts: Option<Vec<Option<OptionImpact>>>,
+}
+
+/// 選択肢1つを選んだときの影響。頼んだエージェントが書く。
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct OptionImpact {
+    /// 触るファイル。
+    #[serde(default)]
+    files: Vec<String>,
+    /// 外への送り先。
+    #[serde(default)]
+    destinations: Vec<String>,
+    /// 費用（「約 $2」など）。
+    cost: Option<String>,
+    /// 所要時間（「約10分」など）。
+    time: Option<String>,
+}
+
+/// `ask_user` の `impacts` の引数の説明。dot とクラウドの MCP のツールの説明に足す。
+pub(crate) fn ask_impact_properties() -> Map<String, Value> {
+    let mut properties = Map::new();
+    properties.insert(
+        "impacts".into(),
+        json!({
+            "type": "array",
+            "description": "選択肢ごとの影響（options と同じ数・同じ順。書かない案は null）。利用者が却下して出し直させずに選べるよう、案ごとに触るファイル・外への送り先・費用・所要時間を分かる範囲で書く。問いの下に一覧で出る（一覧全体で2000文字まで）",
+            "items": {
+                "type": ["object", "null"],
+                "properties": {
+                    "files": { "type": "array", "items": { "type": "string" }, "description": "触るファイル（10個まで）" },
+                    "destinations": { "type": "array", "items": { "type": "string" }, "description": "外への送り先（GitHub のリポジトリ、送る相手、外部のサービスなど。10個まで）" },
+                    "cost": { "type": "string", "description": "費用（例 約 $2、なし）" },
+                    "time": { "type": "string", "description": "所要時間（例 約10分）" },
+                },
+            },
+        }),
+    );
+    properties
+}
+
+/// 影響の値を確かめて、前後の空白を落とす。
+fn impact_value(value: &str) -> Result<String, ApiError> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.chars().count() > IMPACT_VALUE_MAX_CHARS
+        || value.chars().any(char::is_control)
+    {
+        return Err(invalid(format!(
+            "impacts の値は 1〜{IMPACT_VALUE_MAX_CHARS} 文字の1行にする"
+        )));
+    }
+    Ok(value.to_owned())
+}
+
+/// 選択肢ごとの影響を、問いの下に足す1行ずつの一覧にする（Web は Markdown、アプリは平文で読める形）。
+/// 影響は問いの文として残すので、保存の形を変えず、前の版も同じ文を出す。影響がなければ `None`。
+fn impacts_section(
+    options: &[String],
+    impacts: &[Option<OptionImpact>],
+) -> Result<Option<String>, ApiError> {
+    if impacts.is_empty() {
+        return Ok(None);
+    }
+    if impacts.len() != options.len() {
+        return Err(invalid(
+            "impacts は options と同じ数にする（影響を書かない案は null）",
+        ));
+    }
+    let mut lines = Vec::new();
+    for (option, impact) in options.iter().zip(impacts) {
+        let Some(impact) = impact else {
+            continue;
+        };
+        if impact.files.len() > IMPACT_ITEMS_MAX || impact.destinations.len() > IMPACT_ITEMS_MAX {
+            return Err(invalid(format!(
+                "impacts の files と destinations は {IMPACT_ITEMS_MAX} 個までにする"
+            )));
+        }
+        let list = |values: &[String], code: bool| -> Result<String, ApiError> {
+            let values = values
+                .iter()
+                .map(|value| {
+                    let value = impact_value(value)?;
+                    Ok(match code {
+                        true => format!("`{}`", value.replace('`', "")),
+                        false => value,
+                    })
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
+            Ok(values.join("、"))
+        };
+        let mut parts = Vec::new();
+        if !impact.files.is_empty() {
+            parts.push(format!("ファイル {}", list(&impact.files, true)?));
+        }
+        if !impact.destinations.is_empty() {
+            parts.push(format!("送り先 {}", list(&impact.destinations, false)?));
+        }
+        if let Some(cost) = &impact.cost {
+            parts.push(format!("費用 {}", impact_value(cost)?));
+        }
+        if let Some(time) = &impact.time {
+            parts.push(format!("時間 {}", impact_value(time)?));
+        }
+        if !parts.is_empty() {
+            lines.push(format!("- 「{option}」 {}", parts.join(" ／ ")));
+        }
+    }
+    let Some(section) =
+        (!lines.is_empty()).then(|| format!("選択肢ごとの影響:\n{}", lines.join("\n")))
+    else {
+        return Ok(None);
+    };
+    if section.chars().count() > IMPACTS_MAX_CHARS {
+        return Err(invalid(format!(
+            "impacts は一覧にして {IMPACTS_MAX_CHARS} 文字までにする（ファイルや送り先を絞る）"
+        )));
+    }
+    Ok(Some(section))
 }
 
 /// 確かめた質問。期限と既定は、省いたところに既定を入れたもの。
@@ -114,6 +242,12 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
     {
         return Err(invalid("recommended は options の添字にする"));
     }
+    // 選択肢ごとの影響は、問いの文の下に足す（同じ質問かどうかも、足した文で比べる）。
+    let impacts = args.impacts.as_deref().unwrap_or_default();
+    let question = match impacts_section(&options, impacts)? {
+        Some(section) => format!("{question}\n\n{section}"),
+        None => question,
+    };
     let kind = match options.is_empty() {
         true => AttentionKind::Question,
         false => AttentionKind::Decision,
@@ -378,13 +512,19 @@ impl Service {
                     .filter_map(|&index| item.options.get(index as usize))
                     .map(String::as_str)
                     .collect();
-                match item.resolution {
-                    Some(AttentionResolution::Expired) => {
+                match (item.resolution, choice.edits.as_deref().map(str::trim)) {
+                    (Some(AttentionResolution::Expired), _) => {
                         format!(
                             "既定の案（recommended）で進めてください: {}",
                             picked.join("、")
                         )
                     }
+                    (_, Some(edits)) if !edits.is_empty() => format!(
+                        "選んだもの: {}\n利用者はこの案に、直してほしいことを添えて選びました（修正して承認）。\
+                         出し直しを待たずに、選んだ案をこのとおり直して進めてください。\n\
+                         選んだ案に添えて直してほしいこと:\n{edits}",
+                        picked.join("、")
+                    ),
                     _ => format!("選んだもの: {}", picked.join("、")),
                 }
             }

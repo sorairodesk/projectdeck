@@ -561,7 +561,10 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         .answer_attention(
             &id,
             AnswerRequest {
-                answer: AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] }),
+                answer: AttentionAnswer::Choice(ChoiceAnswer {
+                    indexes: vec![0],
+                    edits: None,
+                }),
                 idempotency_key: h.key(),
             },
         )

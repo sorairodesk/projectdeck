@@ -406,7 +406,7 @@ fn request_go_ahead_tool() -> Value {
 fn ask_user_tool() -> Value {
     let mut tool = json!({
         "name": "ask_user",
-        "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えはあとでこの会話に「Deck からの答えの知らせ」として届く。会話の中で聞けば済むことには使わず、利用者がいないあいだに判断が要るときに使う。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。問いが前提にしているもの（コミットや書類の版）があれば premise に key=value の形（例 pr/123=abc123）で入れる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）。前提が変わったら supersede_asks で失効させるか、replaces を付けて出し直す。失効させた問いは応答の superseded に返る。",
+        "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えはあとでこの会話に「Deck からの答えの知らせ」として届く。会話の中で聞けば済むことには使わず、利用者がいないあいだに判断が要るときに使う。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。問いが前提にしているもの（コミットや書類の版）があれば premise に key=value の形（例 pr/123=abc123）で入れる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）。前提が変わったら supersede_asks で失効させるか、replaces を付けて出し直す。失効させた問いは応答の superseded に返る。選択肢には impacts で案ごとの影響（触るファイル・外への送り先・費用・所要時間）を添えられる。利用者は案を選ぶときに直してほしいことを添えられ（修正して承認）、そのときは答えの知らせに直してほしいことが届くので、出し直さずにそのとおり直して進める。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -420,6 +420,7 @@ fn ask_user_tool() -> Value {
     });
     if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
         properties.extend(crate::service::ask_timeout_properties());
+        properties.extend(crate::service::ask_impact_properties());
     }
     tool
 }

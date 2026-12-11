@@ -271,16 +271,40 @@ fn batches() -> Vec<Vec<DeckEvent>> {
         None,
         Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![1, 0],
+            edits: None,
         })),
-        Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![] })),
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![],
+            edits: None,
+        })),
         Some(AttentionAnswer::Text(TextAnswer { text: "x".into() })),
-        Some(AttentionAnswer::Allow(AllowAnswer { remember: true })),
+        Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: true,
+            edited_input: None,
+            edited_risk: None,
+        })),
+        // 修正して選んだ・許可した中身も残る。
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: Some("題を短くして".into()),
+        })),
+        Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(r#"{"command":"ls"}"#.into()),
+            edited_risk: None,
+        })),
         Some(AttentionAnswer::Deny(DenyAnswer {
             message: "no".into(),
         })),
         Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None })),
         Some(AttentionAnswer::Dismiss(DismissAnswer {
             reason: Some("不要".into()),
+        })),
+        // 直した入力の段階が見せた入力と違えば、それも残る。
+        Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(r#"{"command":"ls"}"#.into()),
+            edited_risk: Some(deck_api::RiskTier::Read),
         })),
     ];
     let mut resolutions = Vec::new();
@@ -301,7 +325,10 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     resolutions.push(DeckEvent::AttentionResolved(AttentionResolved {
         id: AttentionId("timed".into()),
         status: AttentionStatus::Answered,
-        answer: Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] })),
+        answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        })),
         resolved_at: at(5),
         resolution: Some(deck_api::AttentionResolution::Expired),
     }));
@@ -512,7 +539,16 @@ fn assert_same(sqlite: &SqliteStore, memory: &MemoryStore) {
     for item in state.open_attention.iter().map(|a| &a.id) {
         assert_eq!(sqlite.attention(item), memory.attention(item));
     }
-    for id in ["answer-0", "answer-1", "answer-7", "timed", "none"] {
+    for id in [
+        "answer-0",
+        "answer-1",
+        "answer-5",
+        "answer-6",
+        "answer-9",
+        "answer-10",
+        "timed",
+        "none",
+    ] {
         let id = AttentionId(id.into());
         assert_eq!(sqlite.attention(&id), memory.attention(&id));
     }
@@ -550,6 +586,38 @@ fn matches_the_memory_store_and_survives_reopening() {
     let reopened = SqliteStore::open(location(dir.path())).unwrap();
     assert_same(&reopened, &memory);
     assert_timed(&reopened);
+    assert_edits(&reopened);
+}
+
+/// `batches` の修正して選んだ答え（`answer-5`）と修正して許可した答え（`answer-6`、段階が下がった
+/// `answer-10`）の中身が残っている。
+fn assert_edits(store: &dyn DeckStore) {
+    let choice = store.attention(&AttentionId("answer-5".into())).unwrap();
+    assert_eq!(
+        choice.answer,
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: Some("題を短くして".into()),
+        }))
+    );
+    let allow = store.attention(&AttentionId("answer-6".into())).unwrap();
+    assert_eq!(
+        allow.answer,
+        Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(r#"{"command":"ls"}"#.into()),
+            edited_risk: None,
+        }))
+    );
+    let lowered = store.attention(&AttentionId("answer-10".into())).unwrap();
+    assert_eq!(
+        lowered.answer,
+        Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(r#"{"command":"ls"}"#.into()),
+            edited_risk: Some(deck_api::RiskTier::Read),
+        }))
+    );
 }
 
 /// `batches` の判断待ち `timed` の、期限・期限切れの既定・前提の印・出し直す前の判断待ちと、期限切れで

@@ -275,7 +275,14 @@ fn permission_allow_with_remember_stays_in_session() {
     assert_eq!(session_of(&out).state, SessionState::WaitingPermission);
 
     let out = machine
-        .answer_permission("req-1", PermissionDecision::Allow { remember: true }, now())
+        .answer_permission(
+            "req-1",
+            PermissionDecision::Allow {
+                remember: true,
+                updated_input: None,
+            },
+            now(),
+        )
         .unwrap();
     let response = &reply(&out)["response"];
     assert_eq!(response["request_id"], "req-1");
@@ -300,13 +307,51 @@ fn permission_allow_with_remember_stays_in_session() {
         machine
             .answer_permission(
                 "req-1",
-                PermissionDecision::Allow { remember: false },
+                PermissionDecision::Allow {
+                    remember: false,
+                    updated_input: None
+                },
                 now()
             )
             .unwrap_err(),
         AgentError::UnknownRequest("req-1".into()),
         "二重には答えない"
     );
+}
+
+#[test]
+fn permission_allowed_with_edits_runs_the_edited_input_and_is_not_remembered() {
+    let mut machine = machine();
+    send(&mut machine, "touch", "t1");
+    let out = feed(&mut machine, can_use_tool("req-1", "Bash"));
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    let edited = json!({ "command": "touch b.txt" });
+    let out = machine
+        .answer_permission(
+            "req-1",
+            PermissionDecision::Allow {
+                remember: true,
+                updated_input: Some(edited.clone()),
+            },
+            now(),
+        )
+        .unwrap();
+    let response = &reply(&out)["response"]["response"];
+    assert_eq!(response["behavior"], "allow");
+    assert_eq!(response["updatedInput"], edited, "直した入力で行わせる");
+    assert!(
+        response.get("updatedPermissions").is_none(),
+        "直した入力は以後の許しにしない"
+    );
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+    if r.id == item.id
+        && r.answer == Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(edited.to_string()),
+            edited_risk: None,
+        }))));
 }
 
 #[test]
@@ -327,7 +372,14 @@ fn mode_and_directory_suggestions_are_not_remembered() {
     assert_eq!(shown.matches('あ').count(), 10_000, "全文を見せる");
 
     let out = machine
-        .answer_permission("req-1", PermissionDecision::Allow { remember: true }, now())
+        .answer_permission(
+            "req-1",
+            PermissionDecision::Allow {
+                remember: true,
+                updated_input: None,
+            },
+            now(),
+        )
         .unwrap();
     assert!(
         reply(&out)["response"]["response"]
@@ -335,7 +387,7 @@ fn mode_and_directory_suggestions_are_not_remembered() {
             .is_none()
     );
     assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
-        if r.answer == Some(AttentionAnswer::Allow(AllowAnswer { remember: false }))));
+        if r.answer == Some(AttentionAnswer::Allow(AllowAnswer { remember: false, edited_input: None, edited_risk: None }))));
 }
 
 #[test]
@@ -367,7 +419,14 @@ fn remember_is_ignored_when_cli_forbids_it() {
     line["request"]["suppress_always_allow_rule"] = json!(true);
     feed(&mut machine, line);
     let out = machine
-        .answer_permission("req-1", PermissionDecision::Allow { remember: true }, now())
+        .answer_permission(
+            "req-1",
+            PermissionDecision::Allow {
+                remember: true,
+                updated_input: None,
+            },
+            now(),
+        )
         .unwrap();
     assert!(
         reply(&out)["response"]["response"]
@@ -632,14 +691,17 @@ fn auto_tier_is_answered_at_once_and_recorded() {
     assert!(matches!(&out.events[1], DeckEvent::AttentionResolved(r)
         if r.id == item.id
             && r.status == AttentionStatus::Answered
-            && r.answer == Some(AttentionAnswer::Allow(AllowAnswer { remember: false }))));
+            && r.answer == Some(AttentionAnswer::Allow(AllowAnswer { remember: false, edited_input: None, edited_risk: None }))));
     assert_ne!(machine.session.state, SessionState::WaitingPermission);
     // 答えたので、あとから答えることはできない。
     assert!(
         machine
             .answer_permission(
                 "req-1",
-                PermissionDecision::Allow { remember: false },
+                PermissionDecision::Allow {
+                    remember: false,
+                    updated_input: None
+                },
                 now()
             )
             .is_err()
@@ -779,4 +841,127 @@ fn remote_sessions_never_auto_approve_paths() {
         panic!("{:?}", out.events);
     };
     assert_eq!(item.risk, Some(deck_api::RiskTier::Irreversible));
+}
+
+fn allow_edited(
+    machine: &mut Machine,
+    request_id: &str,
+    input: Value,
+) -> Result<Output, AgentError> {
+    machine.answer_permission(
+        request_id,
+        PermissionDecision::Allow {
+            remember: false,
+            updated_input: Some(input),
+        },
+        now(),
+    )
+}
+
+#[test]
+fn edits_that_raise_the_tier_are_refused_and_the_question_stays_open() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = machine_with_policy(&dir, crate::RiskPolicy::default());
+    send(&mut machine, "edit", "t1");
+    let file = dir.path().join("src.rs").display().to_string();
+    let edit = |path: &str| json!({ "file_path": path, "old_string": "a", "new_string": "b" });
+    let out = feed(&mut machine, can_use("req-1", "Edit", edit(&file)));
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::ReversibleWrite));
+
+    // 作業フォルダの中の編集を、`.git/hooks` の下や作業フォルダの外へ向ける修正は段階が上がる。
+    let hook = dir
+        .path()
+        .join(".git/hooks/pre-commit")
+        .display()
+        .to_string();
+    for path in [hook.as_str(), "/etc/passwd"] {
+        let error = allow_edited(&mut machine, "req-1", edit(path)).unwrap_err();
+        assert!(
+            matches!(&error, AgentError::EditRefused(m) if m.contains("段階が上がる修正はできません")),
+            "{path}: {error:?}"
+        );
+    }
+    assert!(
+        machine.permissions.contains_key("req-1"),
+        "断っても開いたまま"
+    );
+    assert_eq!(machine.session.state, SessionState::WaitingPermission);
+
+    // 同じ段階の修正は受けて、段階は記録しない（見せた入力と同じ）。
+    let other = dir.path().join("lib.rs").display().to_string();
+    let out = allow_edited(&mut machine, "req-1", edit(&other)).unwrap();
+    assert_eq!(
+        reply(&out)["response"]["response"]["updatedInput"],
+        edit(&other)
+    );
+    assert!(matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.id == item.id
+            && matches!(&r.answer, Some(AttentionAnswer::Allow(a)) if a.edited_risk.is_none())));
+}
+
+#[test]
+fn editing_a_read_command_into_a_destructive_one_is_refused() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = machine_with_policy(&dir, crate::RiskPolicy::default());
+    send(&mut machine, "ls", "t1");
+    let out = feed(
+        &mut machine,
+        can_use("req-1", "Bash", json!({ "command": "ls" })),
+    );
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Read));
+    let error = allow_edited(&mut machine, "req-1", json!({ "command": "rm -rf x" })).unwrap_err();
+    assert!(matches!(error, AgentError::EditRefused(_)), "{error:?}");
+    assert!(machine.permissions.contains_key("req-1"));
+    // 同じ段階（読み取り）への修正は受ける。
+    allow_edited(&mut machine, "req-1", json!({ "command": "pwd" })).unwrap();
+    assert!(machine.permissions.is_empty());
+}
+
+#[test]
+fn edits_that_lower_the_tier_record_it_and_denied_tiers_are_refused() {
+    let dir = crate::testing::TempDir::new();
+    let mut machine = machine_with_policy(&dir, crate::RiskPolicy::default());
+    send(&mut machine, "x", "t1");
+    let out = feed(
+        &mut machine,
+        can_use("req-1", "Bash", json!({ "command": "touch a.txt" })),
+    );
+    let DeckEvent::AttentionOpened(item) = &out.events[0] else {
+        panic!("{:?}", out.events);
+    };
+    assert_eq!(item.risk, Some(deck_api::RiskTier::Irreversible));
+    let out = allow_edited(&mut machine, "req-1", json!({ "command": "ls" })).unwrap();
+    assert!(
+        matches!(&out.events[0], DeckEvent::AttentionResolved(r)
+        if r.answer == Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: Some(json!({ "command": "ls" }).to_string()),
+            edited_risk: Some(deck_api::RiskTier::Read),
+        }))),
+        "実際に行った入力の段階を残す"
+    );
+
+    // 設定で断る段階になる修正は、段階が下がっても受けない。
+    let policy = crate::RiskPolicy {
+        read: crate::TierAction::Deny,
+        ..crate::RiskPolicy::default()
+    };
+    let mut machine = machine_with_policy(&dir, policy);
+    send(&mut machine, "x", "t1");
+    feed(
+        &mut machine,
+        can_use("req-1", "Bash", json!({ "command": "touch a.txt" })),
+    );
+    let error = allow_edited(&mut machine, "req-1", json!({ "command": "ls" })).unwrap_err();
+    assert!(
+        matches!(&error, AgentError::EditRefused(m) if m.contains("risk_policy")),
+        "{error:?}"
+    );
+    assert!(machine.permissions.contains_key("req-1"));
 }

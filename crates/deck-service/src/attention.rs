@@ -2,11 +2,23 @@
 //! 保存はしないので、応答と出来事を返すところで [`decorate`] を通す。
 
 use deck_api::{
-    AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind, AttentionResolution,
-    AttentionStatus, PermissionRequest,
+    ActionImpact, AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind,
+    AttentionResolution, AttentionStatus, DiffPreview, PermissionRequest,
+};
+use serde_json::{Map, Value};
+
+use crate::service::{
+    dot_write_editable, is_cloud_ask, is_dot_ask, is_dot_go, is_dot_write, is_promote,
 };
 
-use crate::service::{is_dot_go, is_dot_write, is_promote};
+/// 差分の見本の片側の上限（行）。
+const DIFF_MAX_LINES: usize = 40;
+/// 差分の見本の片側の上限（文字）。
+const DIFF_MAX_CHARS: usize = 2000;
+/// 1件の権限の確認に添える差分の見本の数の上限（MultiEdit の編集の数）。
+const DIFF_MAX_COUNT: usize = 3;
+/// 修正した選択の要約に出す、直してほしいことの長さの上限（文字）。
+const EDITS_SUMMARY_CHARS: usize = 60;
 
 pub(crate) fn decorate(item: &mut AttentionItem) {
     item.display = Some(AttentionDisplay {
@@ -18,7 +30,334 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
         // dot の書き込みの承認は、「以後も許可」を受け付けない。
         can_remember: item.kind == AttentionKind::Permission && !is_dot_write(&item.id),
         one_tap: one_tap(item),
+        // 直して答える・起きることを見て決めるのは、まだ開いている判断待ちだけ。
+        can_edit: item.status == AttentionStatus::Open && can_edit(item),
+        impact: (item.status == AttentionStatus::Open)
+            .then(|| impact(item))
+            .flatten(),
     });
+}
+
+/// 「修正して承認」できるか。直した答えを頼んだ相手が受け取って使えるものだけ。
+///
+/// - dot とクラウドのエージェントが `ask_user` で出した選択肢の問い：案を選び、直してほしいことを添える
+///   （答えの知らせと `get_answers` で渡す）。
+/// - 作業セッション（CLI）の権限の確認：入力を直して許可する（CLI に `updatedInput` で返す）。
+/// - dot の書き込みの承認：文の欄（題・本文・指示・理由）を直して許可する（Deck が直した内容で行う）。
+///
+/// 「使っていいよ」の頼み、前の版の main へ進めるかの問い、Deck が聞かずに答えたものは直せない。
+pub(crate) fn can_edit(item: &AttentionItem) -> bool {
+    match (item.kind, &item.permission) {
+        (AttentionKind::Permission, Some(permission)) if is_dot_write(&item.id) => {
+            dot_write_editable(&permission.input_preview)
+        }
+        (AttentionKind::Permission, Some(permission)) => {
+            item.session.is_some()
+                && !item.is_by_policy()
+                && permission.truncation.is_none()
+                && matches!(
+                    serde_json::from_str::<Value>(&permission.input_preview),
+                    Ok(Value::Object(_))
+                )
+        }
+        (AttentionKind::Decision | AttentionKind::Question, None) => {
+            !item.options.is_empty() && (is_dot_ask(&item.id) || is_cloud_ask(&item.id))
+        }
+        _ => false,
+    }
+}
+
+/// 許可すると起きること。権限の確認の入力から読み取れた分だけ。読み取れなければ `None`。
+fn impact(item: &AttentionItem) -> Option<ActionImpact> {
+    let permission = item.permission.as_ref()?;
+    if item.kind != AttentionKind::Permission || permission.truncation.is_some() {
+        return None;
+    }
+    let Ok(Value::Object(input)) = serde_json::from_str::<Value>(&permission.input_preview) else {
+        return None;
+    };
+    let impact = if is_dot_write(&item.id) {
+        dot_write_impact(&input)
+    } else {
+        tool_impact(&permission.tool_name, &input)
+    };
+    (!impact.is_empty()).then_some(impact)
+}
+
+fn text<'a>(input: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str)
+}
+
+/// CLI のツールの入力から読み取る。
+fn tool_impact(tool: &str, input: &Map<String, Value>) -> ActionImpact {
+    let mut impact = ActionImpact::default();
+    match tool {
+        "Bash" => {
+            if let Some(command) = text(input, "command") {
+                impact.commands.push(command.to_owned());
+                impact.destinations = command_destinations(command);
+            }
+        }
+        "Edit" => {
+            if let Some(path) = text(input, "file_path") {
+                impact.files.push(path.to_owned());
+                if let Some(diff) = edit_diff(path, input) {
+                    impact.diffs.push(diff);
+                }
+            }
+        }
+        "MultiEdit" => {
+            if let Some(path) = text(input, "file_path") {
+                impact.files.push(path.to_owned());
+                let edits: Vec<_> = input
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_object)
+                    .filter_map(|edit| edit_diff(path, edit))
+                    .collect();
+                let more = edits.len().saturating_sub(DIFF_MAX_COUNT);
+                impact.diffs = edits.into_iter().take(DIFF_MAX_COUNT).collect();
+                impact.more_diffs = (more > 0).then(|| u32::try_from(more).unwrap_or(u32::MAX));
+            }
+        }
+        "Write" => {
+            if let Some(path) = text(input, "file_path") {
+                impact.files.push(path.to_owned());
+                if let Some(content) = text(input, "content") {
+                    impact.diffs.push(diff(path, "", content));
+                }
+            }
+        }
+        "NotebookEdit" => {
+            if let Some(path) = text(input, "notebook_path") {
+                impact.files.push(path.to_owned());
+                if let Some(source) = text(input, "new_source") {
+                    impact.diffs.push(diff(path, "", source));
+                }
+            }
+        }
+        "WebFetch" => {
+            if let Some(host) = text(input, "url").and_then(url_host) {
+                impact.destinations.push(host);
+            }
+        }
+        "WebSearch" => impact.destinations.push("Web 検索".into()),
+        _ => {
+            // MCP のツール（`mcp__<サーバー>__<ツール>`）は、そのサーバーへ送る。
+            if let Some(server) = tool
+                .strip_prefix("mcp__")
+                .and_then(|rest| rest.split_once("__"))
+                .map(|(server, _)| server)
+            {
+                impact.destinations.push(format!("MCP: {server}"));
+            }
+        }
+    }
+    impact
+}
+
+/// コマンドから読み取れる外への送り先（URL のホスト、`git push`、`gh`、`ssh`・`scp`・`rsync` の
+/// ホスト、パッケージの公開）。字面から読める分だけで、すべてを読み取れるとは限らない。
+fn command_destinations(command: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut add = |destination: String| {
+        if !found.contains(&destination) {
+            found.push(destination);
+        }
+    };
+    for word in command.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')')) {
+        if let Some(host) = url_host(word) {
+            add(host);
+        }
+    }
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    for (index, &word) in words.iter().enumerate() {
+        let rest = &words[index + 1..];
+        match word {
+            "git" if git_subcommand(rest) == Some("push") => {
+                add("git push（リモートのリポジトリ）".into());
+            }
+            "gh" => add("GitHub（gh）".into()),
+            "ssh" => {
+                if let Some(host) = ssh_host(rest) {
+                    add(format!("ssh: {host}"));
+                }
+            }
+            "scp" | "rsync" => {
+                for host in rest
+                    .iter()
+                    .take_while(|w| !is_separator(w))
+                    .filter_map(|w| remote_host(w))
+                {
+                    add(format!("{word}: {host}"));
+                }
+            }
+            "npm" | "pnpm" | "yarn" if rest.first() == Some(&"publish") => {
+                add(format!("npm のレジストリ（{word} publish）"));
+            }
+            "cargo" if rest.first() == Some(&"publish") => add("crates.io（cargo publish）".into()),
+            _ => {}
+        }
+    }
+    found
+}
+
+/// シェルのコマンドの区切り。
+fn is_separator(word: &str) -> bool {
+    matches!(word, "&&" | "||" | ";" | "|" | "&")
+}
+
+/// `git` に続く語のサブコマンド。`-C <dir>`・`-c <k=v>` などの前置きの指定は飛ばす。
+fn git_subcommand<'a>(rest: &[&'a str]) -> Option<&'a str> {
+    let mut words = rest.iter();
+    while let Some(&word) = words.next() {
+        match word {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                words.next();
+            }
+            _ if word.starts_with('-') => {}
+            _ => return Some(word),
+        }
+    }
+    None
+}
+
+/// `ssh` の接続先のホスト（`user@host` の `host`）。値を取る指定（`-p 22` など）は飛ばす。
+fn ssh_host(rest: &[&str]) -> Option<String> {
+    let mut words = rest.iter();
+    while let Some(&word) = words.next() {
+        if is_separator(word) {
+            return None;
+        }
+        if word.starts_with('-') {
+            let takes_value = word.len() == 2
+                && "bcDEeFIiJLlmOoPpQRSWw".contains(word.chars().nth(1).unwrap_or(' '));
+            if takes_value {
+                words.next();
+            }
+            continue;
+        }
+        let host = word.rsplit('@').next().unwrap_or(word);
+        return (!host.is_empty()).then(|| host.to_owned());
+    }
+    None
+}
+
+/// `scp`・`rsync` の `[user@]host:path` の `host`。ローカルのパスと URL は `None`。
+fn remote_host(word: &str) -> Option<String> {
+    if word.starts_with('-') || word.contains("://") {
+        return None;
+    }
+    let (before, _) = word.split_once(':')?;
+    let host = before.rsplit('@').next()?;
+    (!host.is_empty() && !host.contains('/')).then(|| host.to_owned())
+}
+
+/// `http://`・`https://` で始まる語のホスト。
+fn url_host(word: &str) -> Option<String> {
+    let rest = word
+        .strip_prefix("https://")
+        .or_else(|| word.strip_prefix("http://"))?;
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()?
+        .rsplit('@')
+        .next()?
+        .trim();
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+/// Edit と MultiEdit の1件（`old_string`・`new_string`・`replace_all`）の見本。
+fn edit_diff(path: &str, edit: &Map<String, Value>) -> Option<DiffPreview> {
+    let mut preview = diff(path, text(edit, "old_string")?, text(edit, "new_string")?);
+    preview.replace_all = edit.get("replace_all").and_then(Value::as_bool) == Some(true);
+    Some(preview)
+}
+
+/// 片側を上限で切った差分の見本。
+fn diff(path: &str, before: &str, after: &str) -> DiffPreview {
+    let (before, cut_before) = clip(before);
+    let (after, cut_after) = clip(after);
+    DiffPreview {
+        path: path.to_owned(),
+        before,
+        after,
+        cut: cut_before || cut_after,
+        replace_all: false,
+    }
+}
+
+/// [`DIFF_MAX_LINES`] 行・[`DIFF_MAX_CHARS`] 文字までにする。切ったら `true`。
+fn clip(text: &str) -> (String, bool) {
+    let mut out = String::new();
+    let mut cut = false;
+    for (index, line) in text.split_inclusive('\n').enumerate() {
+        if index >= DIFF_MAX_LINES {
+            cut = true;
+            break;
+        }
+        let room = DIFF_MAX_CHARS - out.chars().count();
+        if line.chars().count() > room {
+            out.extend(line.chars().take(room));
+            cut = true;
+            break;
+        }
+        out.push_str(line);
+    }
+    (out, cut)
+}
+
+/// dot の書き込みの内容（`op` を持つ JSON）から読み取る。Track を作る・動かすのは Deck の中だけ。
+fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
+    let repo = |value: Option<&Value>| {
+        let repo = value?;
+        Some(format!(
+            "{}/{}",
+            repo.get("owner")?.as_str()?,
+            repo.get("name")?.as_str()?
+        ))
+    };
+    let mut impact = ActionImpact::default();
+    match text(input, "op") {
+        Some("start_session") => {
+            let work = input.get("work");
+            let target = repo(work.and_then(|w| w.get("repo")))
+                .zip(work.and_then(|w| w.get("issue")).and_then(Value::as_u64))
+                .map_or_else(String::new, |(repo, issue)| format!("（{repo}#{issue}）"));
+            impact
+                .destinations
+                .push(format!("新しい作業セッションを起こす{target}"));
+        }
+        Some("send_message") => {
+            if let Some(session) = text(input, "session") {
+                impact
+                    .destinations
+                    .push(format!("作業セッション {session} に送る"));
+            }
+        }
+        Some("create_issue") => {
+            let target = repo(input.get("repo")).unwrap_or_else(|| "企画のリポジトリ".into());
+            impact
+                .destinations
+                .push(format!("GitHub の {target} に Issue を作る"));
+        }
+        Some("enqueue_pr") => {
+            let pr = input.get("pr");
+            let target = repo(pr.and_then(|p| p.get("repo")))
+                .zip(pr.and_then(|p| p.get("number")).and_then(Value::as_u64))
+                .map_or_else(|| "PR".into(), |(repo, number)| format!("{repo}#{number}"));
+            impact
+                .destinations
+                .push(format!("GitHub の {target} をマージして本番に入れる"));
+        }
+        _ => {}
+    }
+    impact
 }
 
 /// 選択肢を1つ押すだけで答えてよいか（画面は数秒持ってから送り、そのあいだだけ取り消せる）。
@@ -101,14 +440,35 @@ fn answer_summary(item: &AttentionItem) -> String {
 
 fn answered(item: &AttentionItem) -> String {
     match &item.answer {
-        Some(AttentionAnswer::Choice(choice)) => choice
-            .indexes
-            .iter()
-            .filter_map(|&index| item.options.get(index as usize))
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("、"),
+        Some(AttentionAnswer::Choice(choice)) => {
+            let picked = choice
+                .indexes
+                .iter()
+                .filter_map(|&index| item.options.get(index as usize))
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("、");
+            match choice.edits.as_deref().map(str::trim) {
+                Some(edits) if !edits.is_empty() => {
+                    let line = edits.lines().next().unwrap_or("").trim();
+                    let mut short: String = line.chars().take(EDITS_SUMMARY_CHARS).collect();
+                    if line.chars().count() > EDITS_SUMMARY_CHARS || edits.lines().nth(1).is_some()
+                    {
+                        short.push('…');
+                    }
+                    format!("{picked}（修正：{short}）")
+                }
+                _ => picked,
+            }
+        }
         Some(AttentionAnswer::Text(text)) => text.text.clone(),
+        Some(AttentionAnswer::Allow(allow)) if allow.edited_input.is_some() => {
+            match allow.edited_risk {
+                // 直して段階が下がったときは、実際に行った段階を添える。
+                Some(risk) => format!("許可（修正して・{}）", risk.label()),
+                None => "許可（修正して）".into(),
+            }
+        }
         Some(AttentionAnswer::Allow(allow)) if allow.remember => "許可（以後も）".into(),
         Some(AttentionAnswer::Allow(_)) => "許可".into(),
         Some(AttentionAnswer::Deny(deny)) if deny.message.is_empty() => "拒否".into(),
@@ -197,6 +557,154 @@ mod tests {
         );
     }
 
+    fn impact_of(tool: &str, input: &str) -> Option<ActionImpact> {
+        let mut item = permission(input, None);
+        item.session = Some(deck_api::SessionId("s".into()));
+        item.permission.as_mut().unwrap().tool_name = tool.into();
+        display(item).impact
+    }
+
+    #[test]
+    fn permission_impact_reads_files_commands_destinations_and_diffs() {
+        let edit = impact_of(
+            "Edit",
+            r#"{"file_path":"src/a.rs","old_string":"a","new_string":"b"}"#,
+        )
+        .unwrap();
+        assert_eq!(edit.files, ["src/a.rs"]);
+        assert_eq!(
+            edit.diffs,
+            [DiffPreview {
+                path: "src/a.rs".into(),
+                before: "a".into(),
+                after: "b".into(),
+                cut: false,
+                replace_all: false,
+            }]
+        );
+        let write = impact_of("Write", r#"{"file_path":"n.md","content":"x"}"#).unwrap();
+        assert_eq!(write.diffs[0].before, "", "新しく書くファイルは前がない");
+        let bash = impact_of(
+            "Bash",
+            r#"{"command":"curl -s https://api.example.com/v1 && gh pr create"}"#,
+        )
+        .unwrap();
+        assert_eq!(bash.destinations, ["api.example.com", "GitHub（gh）"]);
+        let fetch = impact_of("WebFetch", r#"{"url":"https://docs.rs/x"}"#).unwrap();
+        assert_eq!(fetch.destinations, ["docs.rs"]);
+        let mcp = impact_of("mcp__slack__post", r#"{"text":"x"}"#).unwrap();
+        assert_eq!(mcp.destinations, ["MCP: slack"]);
+        assert_eq!(impact_of("Read", r#"{"file_path":"a"}"#), None);
+        assert_eq!(impact_of("Bash", "ls"), None, "JSON でない入力は読まない");
+    }
+
+    #[test]
+    fn command_destinations_read_remote_hosts_and_publishing() {
+        let cases = [
+            (
+                "git -C ../x push origin main",
+                vec!["git push（リモートのリポジトリ）"],
+            ),
+            ("git status", vec![]),
+            (
+                "ssh -p 2222 deploy@prod.example.com uptime",
+                vec!["ssh: prod.example.com"],
+            ),
+            (
+                "scp a.txt me@host1:/tmp/ && rsync -av ./dist/ host2:www/",
+                vec!["scp: host1", "rsync: host2"],
+            ),
+            ("rsync -av ./a ./b", vec![]),
+            (
+                "npm publish --access public",
+                vec!["npm のレジストリ（npm publish）"],
+            ),
+            (
+                "cargo publish -p deck-api",
+                vec!["crates.io（cargo publish）"],
+            ),
+            ("npm install", vec![]),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(command_destinations(command), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn multi_edit_counts_the_edits_it_leaves_out_and_shows_replace_all() {
+        let edits: Vec<_> = (0..DIFF_MAX_COUNT + 2)
+            .map(|n| serde_json::json!({ "old_string": format!("a{n}"), "new_string": "b", "replace_all": n == 0 }))
+            .collect();
+        let input = serde_json::json!({ "file_path": "a.rs", "edits": edits }).to_string();
+        let shown = impact_of("MultiEdit", &input).unwrap();
+        assert_eq!(shown.diffs.len(), DIFF_MAX_COUNT);
+        assert_eq!(shown.more_diffs, Some(2));
+        assert!(shown.diffs[0].replace_all);
+        assert!(!shown.diffs[1].replace_all);
+        let few = serde_json::json!({ "file_path": "a.rs", "edits": [edits[1]] }).to_string();
+        assert_eq!(impact_of("MultiEdit", &few).unwrap().more_diffs, None);
+        let all = r#"{"file_path":"a","old_string":"x","new_string":"y","replace_all":true}"#;
+        assert!(impact_of("Edit", all).unwrap().diffs[0].replace_all);
+    }
+
+    #[test]
+    fn closed_items_are_not_offered_for_editing_or_impact() {
+        let mut item = permission(r#"{"command":"git push"}"#, None);
+        item.session = Some(deck_api::SessionId("s".into()));
+        assert!(display(item.clone()).can_edit);
+        assert!(display(item.clone()).impact.is_some());
+        item.status = AttentionStatus::Answered;
+        let shown = display(item);
+        assert!(!shown.can_edit);
+        assert_eq!(shown.impact, None);
+    }
+
+    #[test]
+    fn diff_previews_are_bounded() {
+        let long = "行\n".repeat(100);
+        let input = serde_json::json!({ "file_path": "a", "content": long }).to_string();
+        let shown = impact_of("Write", &input).unwrap();
+        assert!(shown.diffs[0].cut);
+        assert_eq!(shown.diffs[0].after.lines().count(), DIFF_MAX_LINES);
+        let wide = "あ".repeat(DIFF_MAX_CHARS + 10);
+        let input = serde_json::json!({ "file_path": "a", "content": wide }).to_string();
+        let shown = impact_of("Write", &input).unwrap();
+        assert!(shown.diffs[0].cut);
+        assert_eq!(shown.diffs[0].after.chars().count(), DIFF_MAX_CHARS);
+    }
+
+    #[test]
+    fn only_asks_the_asker_can_take_and_cli_permissions_can_be_edited() {
+        let mut cli = permission(r#"{"command":"ls"}"#, None);
+        assert!(
+            !display(cli.clone()).can_edit,
+            "セッションのないものは直せない"
+        );
+        cli.session = Some(deck_api::SessionId("s".into()));
+        assert!(display(cli.clone()).can_edit);
+        cli.permission.as_mut().unwrap().truncation = Some(Truncation {
+            shown_chars: 1,
+            total_bytes: 9,
+        });
+        assert!(!display(cli).can_edit, "省いた入力は直せない");
+
+        let mut ask = item(AttentionKind::Decision);
+        assert!(!display(ask.clone()).can_edit);
+        for id in ["dot-ask:c:1", "cloud-ask:t:1"] {
+            ask.id = AttentionId(id.into());
+            assert!(display(ask.clone()).can_edit, "{id}");
+        }
+        for id in ["dot-go:c1:1-2", "merge-queue-promote:p"] {
+            ask.id = AttentionId(id.into());
+            assert!(!display(ask.clone()).can_edit, "{id}");
+        }
+        let mut write = permission(r#"{"op":"create_issue","title":"t","body":"b"}"#, None);
+        write.id = AttentionId("dot-write:1".into());
+        assert!(display(write.clone()).can_edit);
+        write.permission.as_mut().unwrap().input_preview = r#"{"op":"enqueue_pr","pr":{}}"#.into();
+        assert!(!display(write).can_edit, "直せる文のない書き込み");
+    }
+
     #[test]
     fn dot_write_approval_is_titled_by_its_ask_and_is_never_remembered() {
         let mut item = permission("{}", None);
@@ -269,7 +777,8 @@ mod tests {
         let answered = |answer| summary(AttentionStatus::Answered, Some(answer));
         assert_eq!(
             answered(AttentionAnswer::Choice(ChoiceAnswer {
-                indexes: vec![0, 1]
+                indexes: vec![0, 1],
+                edits: None
             })),
             "A、B"
         );
@@ -278,12 +787,43 @@ mod tests {
             "x"
         );
         assert_eq!(
-            answered(AttentionAnswer::Allow(AllowAnswer { remember: true })),
+            answered(AttentionAnswer::Allow(AllowAnswer {
+                remember: true,
+                edited_input: None,
+                edited_risk: None,
+            })),
             "許可（以後も）"
         );
         assert_eq!(
-            answered(AttentionAnswer::Allow(AllowAnswer { remember: false })),
+            answered(AttentionAnswer::Allow(AllowAnswer {
+                remember: false,
+                edited_input: None,
+                edited_risk: None,
+            })),
             "許可"
+        );
+        assert_eq!(
+            answered(AttentionAnswer::Allow(AllowAnswer {
+                remember: false,
+                edited_input: Some("{}".into()),
+                edited_risk: None,
+            })),
+            "許可（修正して）"
+        );
+        assert_eq!(
+            answered(AttentionAnswer::Allow(AllowAnswer {
+                remember: false,
+                edited_input: Some("{}".into()),
+                edited_risk: Some(deck_api::RiskTier::Read),
+            })),
+            "許可（修正して・読み取り）"
+        );
+        assert_eq!(
+            answered(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![0],
+                edits: Some(format!("{}\n2行目", "直".repeat(70)))
+            })),
+            format!("A（修正：{}…）", "直".repeat(60))
         );
         assert_eq!(
             answered(AttentionAnswer::Deny(DenyAnswer {
@@ -312,7 +852,10 @@ mod tests {
     fn answer_summary_tells_expired_and_superseded_apart() {
         let mut item = item(AttentionKind::Decision);
         item.status = AttentionStatus::Answered;
-        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] }));
+        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None,
+        }));
         item.resolution = Some(AttentionResolution::Expired);
         assert_eq!(
             display(item.clone()).answer_summary.as_deref(),
@@ -331,7 +874,11 @@ mod tests {
     fn answer_summary_tells_policy_answers_apart() {
         let mut item = permission("{}", None);
         item.status = AttentionStatus::Answered;
-        item.answer = Some(AttentionAnswer::Allow(AllowAnswer { remember: false }));
+        item.answer = Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        }));
         item.risk = Some(deck_api::RiskTier::Read);
         item.by_policy = Some(true);
         assert_eq!(

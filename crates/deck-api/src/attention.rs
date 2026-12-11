@@ -110,6 +110,11 @@ impl PermissionRequest {
 pub struct ChoiceAnswer {
     /// 選んだ `options` の添字。`multi_select` でなければ1つだけ。
     pub indexes: Vec<u32>,
+    /// 「修正して選ぶ」で添えた、選んだ案に直してほしいこと（文章）。頼んだエージェントに選んだ案と
+    /// 一緒に渡す。答えの種類は `choice` のまま足した欄で、ない答え（前の版を含む）は修正なし。
+    /// 頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edits: Option<String>,
 }
 
 #[typeshare]
@@ -123,6 +128,16 @@ pub struct TextAnswer {
 pub struct AllowAnswer {
     /// 同じ種類の操作を、このセッションでは以後も許可する。
     pub remember: bool,
+    /// 「修正して許可」で直した入力（JSON のオブジェクトの文字列）。元の入力の代わりにこれを行う。
+    /// 答えの種類は `allow` のまま足した欄で、ない答え（前の版を含む）は見せた入力のとおりに許可した。
+    /// 直せる権限の確認（[`AttentionDisplay::can_edit`]）にだけ使え、`remember` とは一緒に使えない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_input: Option<String>,
+    /// 直した入力を Deck が段階分けし直した結果が、見せた入力の段階（[`AttentionItem::risk`]）と
+    /// 違うときの、実際に行った入力の段階。Deck が入れる欄で、答えるときには付けない。見せた入力より
+    /// 上の段階になる修正は受けないので、入るのは下がったときだけ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edited_risk: Option<RiskTier>,
 }
 
 #[typeshare]
@@ -268,6 +283,61 @@ pub struct AttentionDisplay {
     /// 欄がない前の版は `false`（確かめてから送る）として読む。
     #[serde(default)]
     pub one_tap: bool,
+    /// 「修正して承認」できる。選択肢の判断待ちは案を選んで直してほしいことを添え（`choice` の
+    /// `edits`）、権限の確認は入力を直して許可する（`allow` の `edited_input`）。修正した答えは1タップに
+    /// せず、確かめてから送る。答えを頼んだエージェントに渡せるものだけ `true`。欄がない前の版は `false`。
+    #[serde(default)]
+    pub can_edit: bool,
+    /// 許可すると起きること（触るファイル、実行するコマンド、外への送り先、変更の差分）。権限の確認の
+    /// 入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impact: Option<ActionImpact>,
+}
+
+/// 許可すると起きること。権限の確認の入力からサービスが読み取る。どの欄も、分からなければ空。
+#[typeshare]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionImpact {
+    /// 書き換える・作るファイル。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// 実行するコマンド。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commands: Vec<String>,
+    /// 外への送り先（URL のホスト、GitHub のリポジトリ、送る先のセッションなど）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub destinations: Vec<String>,
+    /// 変更の差分の見本（ファイルの書き換え）。大きさは上限で切る。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diffs: Vec<DiffPreview>,
+    /// 見本の数の上限で `diffs` に入れなかった書き換えの件数（MultiEdit の残りなど）。なければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub more_diffs: Option<u32>,
+}
+
+impl ActionImpact {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && self.commands.is_empty()
+            && self.destinations.is_empty()
+            && self.diffs.is_empty()
+            && self.more_diffs.is_none()
+    }
+}
+
+/// ファイル1つの書き換えの見本。新しく書くファイルは `before` が空。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiffPreview {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+    /// 上限で切ったか（全文は権限の確認の入力にある）。
+    #[serde(default)]
+    pub cut: bool,
+    /// ファイルの中の一致をすべて置き換える（Edit・MultiEdit の `replace_all`）。欄がなければ `false`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace_all: bool,
 }
 
 /// 閉じた判断待ち（回答済みと取り下げ）。閉じたのが新しいものから、サービスの上限の件数まで。

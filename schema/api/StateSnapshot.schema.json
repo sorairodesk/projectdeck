@@ -1,5 +1,48 @@
 {
   "$defs": {
+    "ActionImpact": {
+      "description": "許可すると起きること。権限の確認の入力からサービスが読み取る。どの欄も、分からなければ空。",
+      "properties": {
+        "commands": {
+          "description": "実行するコマンド。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "destinations": {
+          "description": "外への送り先（URL のホスト、GitHub のリポジトリ、送る先のセッションなど）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "diffs": {
+          "description": "変更の差分の見本（ファイルの書き換え）。大きさは上限で切る。",
+          "items": {
+            "$ref": "#/$defs/DiffPreview"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "書き換える・作るファイル。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "more_diffs": {
+          "description": "見本の数の上限で `diffs` に入れなかった書き換えの件数（MultiEdit の残りなど）。なければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AgentSession": {
       "description": "Agent のセッション。",
       "properties": {
@@ -166,6 +209,24 @@
     },
     "AllowAnswer": {
       "properties": {
+        "edited_input": {
+          "description": "「修正して許可」で直した入力（JSON のオブジェクトの文字列）。元の入力の代わりにこれを行う。\n答えの種類は `allow` のまま足した欄で、ない答え（前の版を含む）は見せた入力のとおりに許可した。\n直せる権限の確認（[`AttentionDisplay::can_edit`]）にだけ使え、`remember` とは一緒に使えない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edited_risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "直した入力を Deck が段階分けし直した結果が、見せた入力の段階（[`AttentionItem::risk`]）と\n違うときの、実際に行った入力の段階。Deck が入れる欄で、答えるときには付けない。見せた入力より\n上の段階になる修正は受けないので、入るのは下がったときだけ。"
+        },
         "remember": {
           "description": "同じ種類の操作を、このセッションでは以後も許可する。",
           "type": "boolean"
@@ -278,9 +339,25 @@
             "null"
           ]
         },
+        "can_edit": {
+          "default": false,
+          "description": "「修正して承認」できる。選択肢の判断待ちは案を選んで直してほしいことを添え（`choice` の\n`edits`）、権限の確認は入力を直して許可する（`allow` の `edited_input`）。修正した答えは1タップに\nせず、確かめてから送る。答えを頼んだエージェントに渡せるものだけ `true`。欄がない前の版は `false`。",
+          "type": "boolean"
+        },
         "can_remember": {
           "description": "許可するときに「以後も許可」を選べる。",
           "type": "boolean"
+        },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionImpact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "許可すると起きること（触るファイル、実行するコマンド、外への送り先、変更の差分）。権限の確認の\n入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。"
         },
         "kind_label": {
           "description": "種類の名前（「権限の確認」など）。",
@@ -889,6 +966,13 @@
     },
     "ChoiceAnswer": {
       "properties": {
+        "edits": {
+          "description": "「修正して選ぶ」で添えた、選んだ案に直してほしいこと（文章）。頼んだエージェントに選んだ案と\n一緒に渡す。答えの種類は `choice` のまま足した欄で、ない答え（前の版を含む）は修正なし。\n頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "indexes": {
           "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
           "items": {
@@ -945,6 +1029,35 @@
       },
       "required": [
         "message"
+      ],
+      "type": "object"
+    },
+    "DiffPreview": {
+      "description": "ファイル1つの書き換えの見本。新しく書くファイルは `before` が空。",
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        },
+        "cut": {
+          "default": false,
+          "description": "上限で切ったか（全文は権限の確認の入力にある）。",
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "ファイルの中の一致をすべて置き換える（Edit・MultiEdit の `replace_all`）。欄がなければ `false`。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "before",
+        "after"
       ],
       "type": "object"
     },

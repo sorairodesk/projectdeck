@@ -167,6 +167,9 @@ pub struct StartedSession {
 pub enum PermissionDecision {
     Allow {
         remember: bool,
+        /// 「修正して許可」で利用者が直した入力（JSON のオブジェクト）。CLI には元の入力の代わりに
+        /// これを `updatedInput` で返す。`None` は見せた入力のとおり。
+        updated_input: Option<serde_json::Value>,
     },
     Deny {
         message: String,
@@ -197,6 +200,8 @@ pub enum AgentError {
     Draft(String),
     /// PR のレビューができなかった。理由だけを持つ。
     Review(String),
+    /// 修正して許可した入力を受けられない（断る段階か、見せた入力より上の段階）。権限の確認は開いたまま。
+    EditRefused(String),
 }
 
 impl fmt::Display for AgentError {
@@ -211,7 +216,9 @@ impl fmt::Display for AgentError {
             AgentError::Exited { code: None } => f.write_str("子プロセスがシグナルで終わった"),
             AgentError::NotOwned(session) => write!(f, "{session} は Deck が持つセッションでない"),
             AgentError::UnknownRequest(id) => write!(f, "権限の確認 {id} は答えられない"),
-            AgentError::Draft(reason) | AgentError::Review(reason) => f.write_str(reason),
+            AgentError::Draft(reason)
+            | AgentError::Review(reason)
+            | AgentError::EditRefused(reason) => f.write_str(reason),
         }
     }
 }

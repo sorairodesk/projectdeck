@@ -68,6 +68,11 @@ const TRACK_TOOLS: [&str; 9] = [
 
 /// クラウドのエージェントの質問の判断待ちの ID の頭。`cloud-ask:<Track の ID>:...`。
 const CLOUD_ASK_PREFIX: &str = "cloud-ask:";
+
+/// クラウドのエージェントの質問か。
+pub(crate) fn is_cloud_ask(id: &AttentionId) -> bool {
+    id.0.starts_with(CLOUD_ASK_PREFIX)
+}
 /// 報告の長さの上限（文字数）。
 const REPORT_MAX_CHARS: usize = 4000;
 /// 読む書類の上限（バイト）。
@@ -1158,13 +1163,20 @@ impl Service {
             .filter_map(|id| inner.store.attention(id).ok())
             .map(|item| {
                 let answer = match &item.answer {
-                    Some(AttentionAnswer::Choice(choice)) => json!({
-                        "chosen": choice
-                            .indexes
-                            .iter()
-                            .filter_map(|&index| item.options.get(index as usize))
-                            .collect::<Vec<_>>(),
-                    }),
+                    Some(AttentionAnswer::Choice(choice)) => {
+                        let mut answer = json!({
+                            "chosen": choice
+                                .indexes
+                                .iter()
+                                .filter_map(|&index| item.options.get(index as usize))
+                                .collect::<Vec<_>>(),
+                        });
+                        // 修正して選んだときは、直してほしいことを添える。
+                        if let Some(edits) = &choice.edits {
+                            answer["edits"] = edits.trim().into();
+                        }
+                        answer
+                    }
                     Some(AttentionAnswer::Text(text)) => json!({ "text": text.text }),
                     Some(AttentionAnswer::Dismiss(_)) => json!({ "dismissed": true }),
                     _ => Value::Null,
@@ -1188,7 +1200,7 @@ impl Service {
             .collect();
         Ok(json!({
             "answers": answers,
-            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。",
+            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。",
         }))
     }
 }

@@ -86,7 +86,10 @@ fn permission_interrupt_resume_and_fork() {
     start.prompt =
         Some("Use the Bash tool to run exactly: touch a.txt . Then reply with exactly: ok".into());
     let session = runtime.start(start.clone()).unwrap().id;
-    let allow = PermissionDecision::Allow { remember: false };
+    let allow = PermissionDecision::Allow {
+        remember: false,
+        updated_input: None,
+    };
     let events = drive(&mut runtime, &session, &allow, idle_after_turn());
     assert!(
         events
@@ -172,7 +175,10 @@ fn remembered_permission_is_accepted() {
     start.prompt =
         Some("Use the Bash tool to run exactly: python3 -c 'open(\"a.txt\",\"w\")'".into());
     let session = runtime.start(start).unwrap().id;
-    let allow = PermissionDecision::Allow { remember: true };
+    let allow = PermissionDecision::Allow {
+        remember: true,
+        updated_input: None,
+    };
     drive(&mut runtime, &session, &allow, idle_after_turn());
     assert!(exists(&dir, "a.txt"));
     runtime

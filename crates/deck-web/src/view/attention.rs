@@ -64,6 +64,8 @@ pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
         answer_summary: None,
         can_remember: false,
         one_tap: false,
+        can_edit: false,
+        impact: None,
     })
 }
 
