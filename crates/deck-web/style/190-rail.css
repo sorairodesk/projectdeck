@@ -69,6 +69,8 @@ a.nav-note:hover { color: var(--ink); }
 .nav-link:hover, button.nav-link:hover:not(:disabled) { text-decoration: none; color: var(--ink); background: var(--surface-hover); border-color: transparent; }
 .nav-link.on { color: var(--ink); background: var(--surface-control); }
 .nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 指で触る画面（タブレットの左の欄）では、行の高さを --size-touch にする（行の間が狭く、押せる範囲を広げると重なる） */
+@media (pointer: coarse), (max-width: 759px) { .nav-link { min-height: var(--size-touch); } }
 .nav-more { padding: var(--space-4) var(--space-2); }
 
 /* 進みの横棒。長さは Rust が --progress に入れる */

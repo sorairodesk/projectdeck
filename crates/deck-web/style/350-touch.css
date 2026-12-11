@@ -1,0 +1,51 @@
+/*
+ * 指で触る画面（タッチの端末とスマホ幅）の押す場所と入力欄の文字。共通の部品の分をここに置き、
+ * 画面ごとの部品の分はその区画のファイルの同じ @media に置く。
+ *
+ * 押す場所は --size-touch（44px）を取る。見た目の大きさ（--size-control）は変えず、透明な ::after を
+ * ボタンの外へ広げて押せる範囲だけを足す（看板や一覧の詰まり具合を保つ）。広げる幅は
+ * 「足りない分の半分」で、44px 以上のものは広げない。上下は全部のボタン、左右は記号だけの小さな
+ * ボタン（下の2つ目の規則）だけ。並んだ文字のボタンは幅が足りていて、横の間隔も狭いため。
+ * 上下や左右の間隔が広げる幅より狭く、隣の部品に重なるところ（縦に詰めた一覧、タブ、選択肢）は、
+ * 広げる代わりに見た目の高さを --size-touch にする（各区画のファイル）。
+ * overflow を隠す部品と、スクロールする欄の端では、広げた分が切れて見た目の大きさのままになる。
+ */
+@media (pointer: coarse), (max-width: 759px) {
+  /* 詳細度は 0 にし、position を absolute・sticky などに決めている部品はそのままにする。
+     書類のエディタ（Monaco）の中の部品は、エディタが形を決めるので触らない */
+  :where(button, .button, .icon-button, .entry-link, summary):where(:not(.vault-monaco *)) { position: relative; }
+  :where(button, .button, .icon-button, .entry-link, summary):where(:not(.vault-monaco *))::after {
+    content: "";
+    position: absolute;
+    top: min(0%, calc((100% - var(--size-touch)) / 2));
+    bottom: min(0%, calc((100% - var(--size-touch)) / 2));
+    left: 0;
+    right: 0;
+  }
+  /* 記号だけの小さなボタンは左右にも広げる。隣の押せる部品とは、広げる幅（44px から見た目の大きさを引いた半分。
+     30px のボタンなら 7px、20px の印なら 12px）以上空けるか、重なっても隣の余白か押せない絵の上だけにしてある。
+     写真を外す × は入力欄のすぐ下にあるので、ここには入れず、区画のファイルで内側（下と左）にだけ広げる */
+  :where(.icon-button, .nav-fold, .entry-link, .send-button, .up-icon-btn, .up-pick-btn):where(:not(.vault-monaco *))::after {
+    left: min(0%, calc((100% - var(--size-touch)) / 2));
+    right: min(0%, calc((100% - var(--size-touch)) / 2));
+  }
+  /* 押せないボタンは広げない（押せる範囲が隣の部品の上に残らないように） */
+  :where(button, .button, .icon-button, .entry-link, summary):disabled::after { content: none; }
+
+  /* その他の欄の、ボタンを並べた行。行の間と前後を、ボタンを広げる幅（7px）より空ける */
+  .menu-line { row-gap: var(--space-4); margin: var(--space-2) 0; }
+
+  /* 見た目の高さを指の大きさにする共通の部品：チェックの行、その他の欄の行、選ぶ欄と1行の入力欄。
+     書類のエディタ（Monaco）の中の欄は、エディタが大きさを決めるので触らない */
+  .check, .menu-body a { min-height: var(--size-touch); }
+  :is(select, input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"])):not(.vault-monaco *) { min-height: var(--size-touch); }
+
+  /* 入力欄の文字は --text-input 以上にする（iOS の Safari が焦点を置いたときに拡大しないように）。
+     欄ごとの文字の大きさの指定（クラス1つ）より強くするため、:is() で詳細度を input:not() にそろえる。
+     --text-input より大きい文字を自分で持つ欄（探す欄）と、Monaco の中の欄は除く */
+  :is(
+    input:not([type="checkbox"], [type="radio"], [type="range"], [type="file"], [type="color"], [type="hidden"], [type="button"], [type="submit"], [type="reset"], [type="image"]),
+    textarea,
+    select
+  ):not(.search-input, .vault-monaco *) { font-size: var(--text-input); }
+}

@@ -20,7 +20,7 @@
 .notice-icon { display: inline-grid; place-items: center; width: var(--size-icon-sm); height: var(--size-icon-sm); color: var(--surface-page); background: var(--tone); border-radius: var(--radius-round); }
 .notice-icon .glyph { width: var(--size-glyph); height: var(--size-glyph); stroke-width: var(--border-accent); }
 .notice-main { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
-.notice-source { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); font-size: var(--text-xs); color: var(--tone); font-weight: var(--weight-strong); }
+.notice-source { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); font-size: var(--text-note); color: var(--tone); font-weight: var(--weight-strong); }
 .notice-headline { overflow-wrap: anywhere; white-space: pre-line; }
 .notice-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-5); font-size: var(--text-sm); }
 .notice-badge { display: inline-flex; align-items: center; gap: var(--space-2); padding: 0 var(--space-4); font-size: var(--text-xs); font-weight: var(--weight-strong); color: var(--tone); border: var(--border-hair) solid var(--tone); border-radius: var(--radius-chip); }

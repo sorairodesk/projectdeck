@@ -60,9 +60,9 @@
 .vault-folder:hover { background: var(--surface-control); }
 .vault-doc.on { background: var(--surface-sunken); color: var(--link); }
 .vault-folder { color: var(--ink-muted); }
-.vault-missing { font-size: var(--text-xs); padding: var(--space-1) var(--space-2); }
+.vault-missing { font-size: var(--text-note); padding: var(--space-1) var(--space-2); }
 .vault-hit-path { display: block; }
-.vault-snippet { display: block; font-size: var(--text-xs); }
+.vault-snippet { display: block; font-size: var(--text-note); }
 .vault-new { font-size: var(--text-sm); }
 .vault-new-form { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .vault-new-form input { flex: 1 1 10rem; min-width: 0; }
@@ -106,8 +106,8 @@
   gap: var(--space-3);
   min-height: var(--size-control);
 }
-.vault-path { font-size: var(--text-xs); overflow-wrap: anywhere; }
-.vault-message { flex: 1; font-size: var(--text-xs); }
+.vault-path { font-size: var(--text-note); overflow-wrap: anywhere; }
+.vault-message { flex: 1; font-size: var(--text-note); }
 .vault-editor {
   height: min(70vh, 48rem);
   min-height: 18rem;
@@ -149,10 +149,22 @@
 }
 .vault-related h3 { margin: 0 0 var(--space-1); font-size: var(--text-sm); color: var(--ink-muted); }
 .vault-tags { display: flex; flex-wrap: wrap; gap: var(--space-1); }
-.vault-kind { font-size: var(--text-xs); }
-.vault-prefer { font-size: var(--text-xs); }
-.entry-docs { font-size: var(--text-xs); padding: 0 var(--space-1); }
+.vault-kind { font-size: var(--text-note); }
+.vault-prefer { font-size: var(--text-note); }
+.entry-docs { font-size: var(--text-note); padding: 0 var(--space-1); }
 
+/* 指で触る画面では、詰めて並べた書類の行・並べ方の切り替え・タブの高さを --size-touch にする
+   （行の間がなく、押せる範囲を広げると隣に重なる。タブの列は横にスクロールし、広げた分が切れる） */
+@media (pointer: coarse), (max-width: 759px) {
+  .vault-switch button, .vault-doc, .vault-folder, .vault-tab-name, .vault-tab-close { min-height: var(--size-touch); }
+  .vault-doc, .vault-folder { display: flex; flex-direction: column; justify-content: center; align-items: stretch; }
+  .vault-tab-close { min-width: var(--size-touch); justify-content: center; }
+  /* 新しい書類の欄のボタンは、欄と同じ --size-touch の高さにする（間が --space-1 で、折り返すと広げた分が欄に重なる） */
+  .vault-new-form button { min-height: var(--size-touch); }
+  /* 作業のカードの「書類」の文字のリンクは、ほかの入口と同じ --size-control の高さにする（文字の高さのままだと、
+     広げる幅が 12px になり、上の作業の本文のリンクに重なる） */
+  .entry-docs { min-height: var(--size-control); align-items: center; }
+}
 @media (max-width: 759px) {
   .vault { grid-template-columns: minmax(0, 1fr); }
   .vault-editor { height: 60vh; }

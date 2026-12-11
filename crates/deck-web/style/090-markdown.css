@@ -33,9 +33,15 @@ ol.md-list { list-style: decimal outside; }
 .markdown pre.md-code code { overflow-wrap: normal; }
 .md-code-box { position: relative; min-width: 0; }
 .md-code-box > pre.md-code { padding-right: calc(var(--space-6) * 3); }
-.md-copy { position: absolute; top: var(--space-2); right: var(--space-2); min-height: 0; padding: var(--space-1) var(--space-3); font-size: var(--text-xs); color: var(--ink-muted); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-control); opacity: 0; }
+.md-copy { position: absolute; top: var(--space-2); right: var(--space-2); min-height: 0; padding: var(--space-1) var(--space-3); font-size: var(--text-note); color: var(--ink-muted); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-control); opacity: 0; }
 .md-code-box:hover .md-copy, .md-copy:focus-visible { opacity: 1; }
 @media (hover: none) { .md-copy { opacity: 1; } }
+/* 指で触る画面では、コピーのボタンの押せる範囲をコードの枠の中（枠の上端から --size-touch）にとどめる。
+   上下へ広げると枠の上の段落（リンク）に重なる。1行だけのコードでも収まるよう、枠の高さを --size-touch 以上にする */
+@media (pointer: coarse), (max-width: 759px) {
+  .md-code-box > pre.md-code { min-height: var(--size-touch); }
+  .md-copy::after { top: calc(-1 * var(--space-2)); bottom: auto; height: var(--size-touch); }
+}
 .markdown pre.md-code code { padding: 0; background: none; font: inherit; }
 .tok-comment { color: var(--ink-subtle); font-style: italic; }
 .tok-str { color: var(--ok); }
@@ -57,6 +63,8 @@ ol.md-list { list-style: decimal outside; }
   overflow-wrap: anywhere;
 }
 .file.on { color: var(--on-accent); background: var(--accent); }
+/* 指で触る画面では、詰めて並べたファイルの行の高さを --size-touch にする（押せる範囲を広げると隣の行に重なる） */
+@media (pointer: coarse), (max-width: 759px) { .file { min-height: var(--size-touch); } }
 .diff, .preview {
   margin: 0;
   padding: var(--space-4);

@@ -12,5 +12,20 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* 指で触る画面では、戻るボタンの高さを --size-touch にする（長い名前を切るため overflow を隠しており、
+   押せる範囲を ::after で外へ広げられない）。見出しの行も --size-touch の高さにそろえ、右上の道具
+   （010-base.css の .top、記号のボタンは --size-control）をその行の真ん中に下ろす。.top の上は本文の上の余白
+   （広い画面は --space-5、スマホ幅は --space-4。240-responsive.css の main）に合わせる */
+@media (pointer: coarse), (max-width: 759px) {
+  .page-head > a.button:first-child, .works-head > a.button:first-child {
+    height: var(--size-touch);
+    line-height: calc(var(--size-touch) - 2 * var(--border-hair));
+  }
+  .page-head, .works-head { min-height: var(--size-touch); }
+  .top { top: calc(var(--space-5) + (var(--size-touch) - var(--size-control)) / 2); }
+}
+@media (max-width: 759px) {
+  .top { top: calc(var(--space-4) + (var(--size-touch) - var(--size-control)) / 2); }
+}
 .page-head h1 { font-size: var(--text-lg); font-weight: var(--weight-strong); }
 

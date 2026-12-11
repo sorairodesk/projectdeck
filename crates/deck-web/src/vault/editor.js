@@ -121,7 +121,9 @@ function monacoEditor(monaco, host, onChange, onSave) {
     theme: theme(),
     wordWrap: "on",
     minimap: { enabled: false },
-    fontSize: 14,
+    // 指で触る広い画面（iPad など）では、入力欄の文字（tokens.css の --text-input）と同じ 16px にする。
+    // 16px より小さいと、iOS の Safari が焦点を置いたときに画面を拡大する
+    fontSize: window.matchMedia("(pointer: coarse)").matches ? 16 : 14,
     unicodeHighlight: { ambiguousCharacters: false },
     scrollBeyondLastLine: false,
   });
