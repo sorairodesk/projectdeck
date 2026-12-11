@@ -23,6 +23,9 @@ pub struct FakeWorkSource {
     pub fail_with: Option<SourceError>,
     /// [`WorkSource::fetch_works`] だけを失敗にする（`gh` が応答しないときの形。企画は設定から作れる）。
     pub fail_works: Option<SourceError>,
+    /// [`WorkSource::fetch_works`] が `works` と一緒に返す、一部だけ取れなかった失敗
+    /// （[`Fetched::problem`]）。
+    pub works_problem: Option<SourceError>,
 }
 
 impl FakeWorkSource {
@@ -35,6 +38,7 @@ impl FakeWorkSource {
                 .fetched_at
                 .unwrap_or_else(|| Timestamp::from_unix_secs(0).expect("0 は範囲内")),
             items: items.to_vec(),
+            problem: None,
         })
     }
 }
@@ -48,7 +52,9 @@ impl WorkSource for FakeWorkSource {
         if let Some(error) = &self.fail_works {
             return Err(error.clone());
         }
-        self.result(&self.works)
+        let mut fetched = self.result(&self.works)?;
+        fetched.problem = self.works_problem.clone();
+        Ok(fetched)
     }
 
     fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError> {
@@ -89,7 +95,11 @@ impl AgentSource for FakeAgentSource {
                 session
             })
             .collect();
-        Ok(Fetched { at: now, items })
+        Ok(Fetched {
+            at: now,
+            items,
+            problem: None,
+        })
     }
 }
 

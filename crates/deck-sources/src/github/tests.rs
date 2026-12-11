@@ -91,6 +91,14 @@ fn source(runner: FakeRunner) -> GitHubSource<FakeRunner> {
     GitHubSource::with_runner(vec![config()], runner)
 }
 
+fn ok_output(stdout: &str) -> CommandOutput {
+    CommandOutput {
+        code: Some(0),
+        stdout: stdout.into(),
+        stderr: String::new(),
+    }
+}
+
 fn failing(code: i32, stderr: &str) -> Result<CommandOutput, SourceError> {
     Ok(CommandOutput {
         code: Some(code),
@@ -286,8 +294,12 @@ fn auth_errors_are_unauthorized() {
 #[test]
 fn runner_errors_are_passed_through() {
     let timeout = SourceError::Failed("時間切れ".into());
-    let runner = runner().respond(&board_line(), Err(timeout.clone()));
-    assert_eq!(source(runner).fetch_works(), Err(timeout));
+    let runner = runner().respond(&board_line(), Err(timeout));
+    // 種類はそのままで、どの企画の GitHub Projects かを文に足す。
+    assert!(matches!(
+        source(runner).fetch_works(),
+        Err(SourceError::Failed(message)) if message == "企画「Deck」: 時間切れ"
+    ));
 }
 
 #[test]
@@ -602,4 +614,151 @@ fn low_rate_limit_names_the_account() {
             if message.contains("延期") && !message.contains("のアカウント")),
         "{error}"
     );
+}
+
+#[test]
+fn japanese_statuses_are_read() {
+    for (status, column) in [
+        ("候補", Column::Idea),
+        ("採用・未着手", Column::Todo),
+        ("未着手", Column::Todo),
+        ("作業中", Column::InProgress),
+        ("レビュー待ち", Column::Preview),
+        ("完了", Column::Done),
+        // Deck に「見送り」の列はないので、未決の候補と同じ列にする。
+        ("見送り", Column::Idea),
+        (" 作業中 ", Column::InProgress),
+        ("Todo", Column::Todo),
+    ] {
+        assert_eq!(column_from_status(status), Ok(column), "{status}");
+    }
+    assert!(column_from_status("保留").is_err());
+}
+
+#[test]
+fn an_unknown_status_drops_only_that_issue() {
+    let runner = runner()
+        .ok(
+            &board_line(),
+            &board(&[(1, Some("採用・未着手")), (2, Some("Blocked"))]),
+        )
+        .ok(
+            ISSUES,
+            &json(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
+        )
+        .ok(PRS, "[]");
+    let fetched = source(runner).fetch_works().unwrap();
+    let numbers: Vec<_> = fetched.items.iter().map(|w| w.work.issue.0).collect();
+    assert_eq!(numbers, [1]);
+    assert_eq!(fetched.items[0].column, Column::Todo);
+    assert!(matches!(
+        fetched.problem,
+        Some(SourceError::Failed(message)) if message.contains("o/r#2") && message.contains("Blocked")
+    ));
+}
+
+/// 別の owner `x` の企画（GitHub Projects なし、リポジトリ `x/y`）を並べる。
+fn two_projects(runner: FakeRunner) -> GitHubSource<FakeRunner> {
+    let other = ProjectConfig {
+        id: ProjectId("side".into()),
+        name: "Side".into(),
+        repos: vec![RepoRef {
+            owner: "x".into(),
+            name: "y".into(),
+        }],
+        board: None,
+        ..config()
+    };
+    GitHubSource::with_runner(vec![config(), other], runner)
+}
+
+#[test]
+fn a_failing_board_does_not_stop_other_projects() {
+    let runner = runner()
+        .respond(&board_line(), failing(1, "HTTP 502"))
+        .ok(
+            &ISSUES.replace("o/r", "x/y"),
+            &json(vec![issue(5, "OPEN", &[])]),
+        )
+        .ok(&PRS.replace("o/r", "x/y"), "[]");
+    let source = two_projects(runner);
+    let fetched = source.fetch_works().unwrap();
+    let works: Vec<_> = fetched
+        .items
+        .iter()
+        .map(|w| (w.work.project.0.as_str(), w.work.issue.0))
+        .collect();
+    assert_eq!(works, [("side", 5)]);
+    assert!(matches!(
+        fetched.problem,
+        Some(SourceError::Failed(message)) if message.contains("企画「Deck」") && message.contains("HTTP 502")
+    ));
+    // 読めない企画のリポジトリは取らない（列が決まらないため）。
+    assert!(
+        !source
+            .runner
+            .calls
+            .lock()
+            .unwrap()
+            .contains(&ISSUES.to_string())
+    );
+}
+
+#[test]
+fn a_failing_repo_does_not_stop_other_repos() {
+    let runner = runner()
+        .ok(&board_line(), &board(&[(1, Some("作業中"))]))
+        .respond(ISSUES, failing(1, "HTTP 404"))
+        .ok(
+            &ISSUES.replace("o/r", "x/y"),
+            &json(vec![issue(5, "OPEN", &[])]),
+        )
+        .ok(&PRS.replace("o/r", "x/y"), "[]");
+    let fetched = two_projects(runner).fetch_works().unwrap();
+    assert_eq!(fetched.items.len(), 1);
+    assert!(matches!(
+        fetched.problem,
+        Some(SourceError::Failed(message)) if message.starts_with("o/r: ") && message.contains("HTTP 404")
+    ));
+}
+
+#[test]
+fn every_failure_fails_the_whole_fetch() {
+    let runner = runner()
+        .respond(&board_line(), failing(1, "HTTP 502"))
+        .respond(&ISSUES.replace("o/r", "x/y"), failing(4, "gh auth login"));
+    let error = two_projects(runner).fetch_works().unwrap_err();
+    // 種類は最初の失敗のもの。文には両方を並べる。
+    assert!(
+        matches!(&error, SourceError::Failed(message)
+            if message.contains("HTTP 502") && message.contains("x/y: ") && message.contains(" ／ ")),
+        "{error}"
+    );
+}
+
+#[test]
+fn low_rate_limit_of_one_account_does_not_stop_the_other() {
+    let o = std::path::PathBuf::from("/o-gh");
+    let runner = FakeRunner::default()
+        .respond_in(&rate_line(), None, Ok(ok_output(&rate(5000))))
+        .respond_in(
+            &rate_line(),
+            Some("/o-gh"),
+            Ok(ok_output(&rate(MIN_REMAINING - 1))),
+        )
+        .ok(
+            &ISSUES.replace("o/r", "x/y"),
+            &json(vec![issue(5, "OPEN", &[])]),
+        )
+        .ok(&PRS.replace("o/r", "x/y"), "[]");
+    let accounts = GhAccounts::new([("O".to_string(), o)]);
+    let source = two_projects(runner).with_accounts(accounts);
+    let fetched = source.fetch_works().unwrap();
+    assert_eq!(fetched.items.len(), 1);
+    assert!(matches!(
+        fetched.problem,
+        Some(SourceError::Failed(message)) if message.contains("o のアカウント（/o-gh）") && message.contains("延期")
+    ));
+    // 枠の足りないアカウントの企画は、GitHub Projects も読まない。
+    assert!(!source.runner.calls.lock().unwrap().contains(&board_line()));
 }

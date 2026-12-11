@@ -37,7 +37,9 @@ Cargo workspace で、crate ごとに役割を分けています。
 
 起動時の設定は JSON ファイルで渡します。雛形は [config.example.json](config.example.json) で、コピーして `config.json` を作り、自分の環境に合わせて書き換えます。必須は `bind`、`data_dir`、`host_id`、`worktree_root`、`projects` で、ほかは省けます（雛形には任意の項目も含めています）。知らない項目は書き間違いとして断ります。`config.json` と運用データはリポジトリに含めません。
 
-GitHub の読み書きはサービスの PC の `gh` で行います。owner（利用者か組織）ごとに別のアカウントを使うときは、`github_accounts` に owner と `gh` の設定のフォルダ（`GH_CONFIG_DIR` に渡す絶対パス）を書きます。その owner のリポジトリと GitHub Projects の読み書き、その owner の Issue の作業用のセッション（サービスの PC で動くもの）がそのアカウントを使います。企画と Track のセッションと dot は、企画のリポジトリと GitHub Projects の owner で決めます。書いていない owner は、サービスの環境の `gh` のままです。フォルダには、`GH_CONFIG_DIR=<フォルダ> gh auth login` でログインしておきます（ないフォルダは起動のときにログで知らせます）。フォルダがないか、ログインが切れていると、その owner の `gh` だけでなく、作業と GitHub Projects の取得が丸ごと失敗します（取得の初めに、企画が使うアカウントごとに利用枠を調べ、1つでも失敗すると全体を失敗にするため）。雛形の `example-org` は、組織 `example-org` のリポジトリをそのフォルダのアカウントで読み書きする例です。
+GitHub の読み書きはサービスの PC の `gh` で行います。owner（利用者か組織）ごとに別のアカウントを使うときは、`github_accounts` に owner と `gh` の設定のフォルダ（`GH_CONFIG_DIR` に渡す絶対パス）を書きます。その owner のリポジトリと GitHub Projects の読み書き、その owner の Issue の作業用のセッション（サービスの PC で動くもの）がそのアカウントを使います。企画と Track のセッションと dot は、企画のリポジトリと GitHub Projects の owner で決めます。書いていない owner は、サービスの環境の `gh` のままです。フォルダには、`GH_CONFIG_DIR=<フォルダ> gh auth login` でログインしておきます（ないフォルダは起動のときにログで知らせます）。フォルダがないか、ログインが切れていると、そのアカウントを使う企画の作業は取れません（ほかの企画の作業は取れて、失敗は取得元の状態に出ます）。GitHub Projects との同期は、企画が使うアカウントの1つでも利用枠を調べられないと丸ごと止まります。
+
+看板（GitHub Projects）の Status は、英語の名前（Idea、Todo、In progress・WIP・Review、Preview、Done）と日本語の名前（候補、採用・未着手、作業中、レビュー待ち、完了）を列として読みます。Deck に列のない「見送り」は、候補と同じ Idea にします（Deck から Idea に動かすときは「候補」を書くので、「見送り」は書き換えません）。1つの企画の看板やリポジトリ、Issue が読めなくても、ほかの取り込みは続きます。読めなかった分は前の値のまま残り、取得元の状態に失敗として出ます。雛形の `example-org` は、組織 `example-org` のリポジトリをそのフォルダのアカウントで読み書きする例です。
 
 `gh` は `GH_TOKEN`・`GITHUB_TOKEN` があるとフォルダのログインより先にそれを使うため、フォルダを渡すコマンドとセッションでは、サービスの環境のこの2つを外します（フォルダを渡さない owner には、そのまま渡ります）。紐づけ先の owner のアカウントが分かれるセッション（複数の owner の作業や企画に紐づくもの）には、どのフォルダも渡さず、サービスの環境の `gh` のままにします（どの owner がそうなったかはログに出します）。
 

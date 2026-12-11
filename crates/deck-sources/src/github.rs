@@ -230,13 +230,17 @@ fn issue_url(repo: &RepoRef, number: u32) -> String {
 }
 
 /// Status の名前を列にする。知らない名前は、勝手に列を決めずに失敗にする。
+///
+/// 英語の名前（Idea、Todo など）と、sorairodesk の看板の日本語の名前（候補、採用・未着手、作業中、
+/// レビュー待ち、完了、見送り）を読む。Deck には「見送り」の列がないので、未決の候補と同じ Idea に
+/// する（Deck が Idea に動かすときは、先に並ぶ「候補」を書くので、「見送り」を書き換えない）。
 pub(crate) fn column_from_status(status: &str) -> Result<Column, SourceError> {
-    match status.to_lowercase().as_str() {
-        "idea" => Ok(Column::Idea),
-        "todo" => Ok(Column::Todo),
-        "in progress" | "wip" | "review" => Ok(Column::InProgress),
-        "preview" => Ok(Column::Preview),
-        "done" => Ok(Column::Done),
+    match status.trim().to_lowercase().as_str() {
+        "idea" | "候補" | "見送り" => Ok(Column::Idea),
+        "todo" | "採用・未着手" | "未着手" => Ok(Column::Todo),
+        "in progress" | "wip" | "review" | "作業中" => Ok(Column::InProgress),
+        "preview" | "レビュー待ち" => Ok(Column::Preview),
+        "done" | "完了" => Ok(Column::Done),
         _ => Err(SourceError::Failed(format!(
             "GitHub Projects の Status「{status}」に対応する列がない"
         ))),
@@ -428,28 +432,80 @@ pub(crate) fn project_owners(projects: &[ProjectConfig]) -> impl Iterator<Item =
 
 /// 企画が使うアカウントごとに利用枠を調べる。利用枠はアカウントごとにあるため。設定の企画が
 /// どれも使わないアカウントは調べない。アカウントを設定していれば、失敗の文にどのアカウント
-/// （owner とフォルダ）かを入れる。
+/// （owner とフォルダ）かを入れる。最初の失敗を返す。
 pub(crate) fn check_rate_limits(
     runner: &(impl CommandRunner + ?Sized),
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
 ) -> Result<(), SourceError> {
+    match rate_limit_failures(runner, accounts, projects)
+        .into_iter()
+        .next()
+    {
+        Some((_, error)) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// 利用枠を調べられなかったか残りの少ないアカウントごとに、それを使う owner（小文字）と失敗。
+/// すべてのアカウントを調べる（1つのアカウントの失敗で、ほかのアカウントの取得を止めないため）。
+fn rate_limit_failures(
+    runner: &(impl CommandRunner + ?Sized),
+    accounts: &GhAccounts,
+    projects: &[ProjectConfig],
+) -> Vec<(Vec<String>, SourceError)> {
+    let mut failures = Vec::new();
     for (dir, owners) in accounts.used(project_owners(projects)) {
-        let checked = check_rate_limit(&AccountRunner::new(runner, dir.clone()));
-        // owner がなければ（企画がない）、どのアカウントかを言う意味がない。
-        if accounts.is_empty() || owners.is_empty() {
-            checked?;
+        let Err(error) = check_rate_limit(&AccountRunner::new(runner, dir.clone())) else {
             continue;
-        }
-        checked.map_err(|error| {
+        };
+        // owner がなければ（企画がない）、どのアカウントかを言う意味がない。
+        let error = if accounts.is_empty() || owners.is_empty() {
+            error
+        } else {
             let account = match &dir {
                 Some(dir) => format!("{} のアカウント（{}）", owners.join(", "), dir.display()),
                 None => format!("{} のアカウント（サービスの環境の gh）", owners.join(", ")),
             };
             error.map_message(|message| format!("{account}: {message}"))
-        })?;
+        };
+        failures.push((owners, error));
     }
-    Ok(())
+    failures
+}
+
+/// 一部の取得の失敗を集める。1つの企画やリポジトリの失敗で、ほかの取得を止めないため。
+#[derive(Debug, Default)]
+struct Problems(Vec<SourceError>);
+
+/// 失敗の文に並べる数。残りは件数だけにする。
+const PROBLEMS_SHOWN: usize = 3;
+
+impl Problems {
+    fn push(&mut self, error: SourceError) {
+        if !self.0.contains(&error) {
+            self.0.push(error);
+        }
+    }
+
+    /// 1つにまとめる。種類は最初の失敗のものにする。1つだけならそのまま返す。
+    fn combined(mut self) -> Option<SourceError> {
+        if self.0.len() <= 1 {
+            return self.0.pop();
+        }
+        let mut messages: Vec<String> = self
+            .0
+            .iter()
+            .take(PROBLEMS_SHOWN)
+            .map(|error| error.message().to_string())
+            .collect();
+        let rest = self.0.len().saturating_sub(PROBLEMS_SHOWN);
+        if rest > 0 {
+            messages.push(format!("ほか {rest} 件"));
+        }
+        let first = self.0.swap_remove(0);
+        Some(first.map_message(|_| messages.join(" ／ ")))
+    }
 }
 
 fn now() -> Timestamp {
@@ -612,6 +668,46 @@ impl<R: CommandRunner> GitHubSource<R> {
         Ok(statuses)
     }
 
+    /// リポジトリ1つの作業。Issue と PR の一覧が取れなければ失敗にする。列などが読めない Issue は
+    /// 除いて、その失敗を `problems` に入れる。
+    fn repo_works(
+        &self,
+        project: &ProjectConfig,
+        repo: &RepoRef,
+        statuses: &HashMap<String, String>,
+        problems: &mut Problems,
+    ) -> Result<Vec<WorkSummary>, SourceError> {
+        let name = format!("{}/{}", repo.owner, repo.name);
+        let limit = LIST_LIMIT.to_string();
+        let issues: Vec<Issue> = self.gh_list(
+            &repo.owner,
+            &[
+                "issue",
+                "list",
+                "--repo",
+                &name,
+                "--state",
+                "all",
+                "--limit",
+                &limit,
+                "--json",
+                ISSUE_FIELDS,
+            ],
+        )?;
+        let mut prs = self.linked_prs(repo)?;
+        self.add_ci(repo, &mut prs)?;
+        let mut works = Vec::new();
+        for issue in &issues {
+            match summary(project, repo, issue, statuses, &prs) {
+                Ok(work) => works.push(work),
+                Err(error) => problems.push(
+                    error.map_message(|message| format!("{name}#{}: {message}", issue.number)),
+                ),
+            }
+        }
+        Ok(works)
+    }
+
     fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
         let name = format!("{}/{}", repo.owner, repo.name);
         let limit = LIST_LIMIT.to_string();
@@ -734,42 +830,70 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
                 updated_at: None,
             })
             .collect();
-        Ok(Fetched { at: now(), items })
+        Ok(Fetched {
+            at: now(),
+            items,
+            problem: None,
+        })
     }
 
-    /// どれか1つの取得に失敗したら全体を失敗にする（一部だけの一覧で前回の値を置き換えないため）。
+    /// 企画ごと、リポジトリごとに取る。1つの取得の失敗はほかを止めず、取れた分を返して、失敗を
+    /// [`Fetched::problem`] に入れる。失敗した企画やリポジトリの作業は返さないので、受け取る側は
+    /// 前回の値を残す（一部だけの一覧で前回の値を置き換えないため）。何も取れずに失敗したときは、
+    /// 失敗を返す。
+    ///
+    /// - 利用枠が足りないアカウントの owner を使う企画は、取らない。
+    /// - GitHub Projects が読めない企画は、列が決まらないので取らない。
+    /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
+    /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        check_rate_limits(&self.runner, &self.accounts, &self.projects)?;
-        let limit = LIST_LIMIT.to_string();
+        let limited = rate_limit_failures(&self.runner, &self.accounts, &self.projects);
+        let mut problems = Problems::default();
+        for (_, error) in &limited {
+            problems.push(error.clone());
+        }
         let mut items = Vec::new();
         for project in &self.projects {
-            let statuses = self.board_statuses(project.board.as_ref())?;
+            let skipped = project_owners(std::slice::from_ref(project)).any(|owner| {
+                limited
+                    .iter()
+                    .any(|(owners, _)| owners.iter().any(|o| o.eq_ignore_ascii_case(owner)))
+            });
+            if skipped {
+                continue;
+            }
+            let statuses = match self.board_statuses(project.board.as_ref()) {
+                Ok(statuses) => statuses,
+                Err(error) => {
+                    problems.push(
+                        error.map_message(|message| format!("企画「{}」: {message}", project.name)),
+                    );
+                    continue;
+                }
+            };
             self.share_board(project.board.as_ref(), &statuses);
             for repo in &project.repos {
-                let name = format!("{}/{}", repo.owner, repo.name);
-                let issues: Vec<Issue> = self.gh_list(
-                    &repo.owner,
-                    &[
-                        "issue",
-                        "list",
-                        "--repo",
-                        &name,
-                        "--state",
-                        "all",
-                        "--limit",
-                        &limit,
-                        "--json",
-                        ISSUE_FIELDS,
-                    ],
-                )?;
-                let mut prs = self.linked_prs(repo)?;
-                self.add_ci(repo, &mut prs)?;
-                for issue in &issues {
-                    items.push(summary(project, repo, issue, &statuses, &prs)?);
+                match self.repo_works(project, repo, &statuses, &mut problems) {
+                    Ok(works) => items.extend(works),
+                    Err(error) => {
+                        problems.push(error.map_message(|message| {
+                            format!("{}/{}: {message}", repo.owner, repo.name)
+                        }))
+                    }
                 }
             }
         }
-        Ok(Fetched { at: now(), items })
+        let problem = problems.combined();
+        if items.is_empty()
+            && let Some(problem) = problem
+        {
+            return Err(problem);
+        }
+        Ok(Fetched {
+            at: now(),
+            items,
+            problem,
+        })
     }
 
     /// Issue の本文と、対応する PR の本文と差分。
