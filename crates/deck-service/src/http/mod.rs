@@ -526,11 +526,12 @@ fn origin_allowed(headers: &HeaderMap) -> bool {
 
 /// すべての応答に版番号を付ける。本文の版番号を持つ応答は、自分で付けた値を残す。
 /// トークンを設定したサービスでは、トークンのない要求（Web の配信物、ログイン、断った応答）には
-/// 付けない。版番号の進み方から、使われている様子が外から分からないようにする。
+/// 付けない（Tailscale Serve の利用者の見出しで通した要求には付ける）。版番号の進み方から、使われて
+/// いる様子が外から分からないようにする。
 async fn add_rev(State(service): State<Arc<Service>>, request: Request, next: Next) -> Response {
-    let authorized = service
-        .api_token()
-        .is_none_or(|token| token.allows(request.headers()));
+    let authorized = service.api_token().is_none_or(|token| {
+        token.allows(request.headers()) || auth::tailscale_allows(&service, &request)
+    });
     let mut response = next.run(request).await;
     if authorized && !response.headers().contains_key(REV_HEADER) {
         let rev = HeaderValue::from(service.rev().0);

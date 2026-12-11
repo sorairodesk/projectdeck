@@ -184,6 +184,7 @@ pub struct Service {
     host_names: Vec<String>,
     /// API のトークン。設定したときだけ `/v2/…` にトークンを求める。
     api_token: std::sync::OnceLock<crate::auth::ApiToken>,
+    tailscale_identity: std::sync::OnceLock<crate::auth::TailscaleIdentity>,
     /// 画像と版の食い違いを防ぐため、書き込みと削除は `inner` のロックを持ったまま行う。
     icons: IconStore,
     /// 企画の GitHub Projects。dot の `gh` のアカウントを決めるのにも使う。
@@ -586,6 +587,7 @@ impl Service {
             models: deps.models,
             host_names: deps.host_names,
             api_token: std::sync::OnceLock::new(),
+            tailscale_identity: std::sync::OnceLock::new(),
             icons: deps.icons,
             boards: deps.boards,
             live: broadcast::channel(LIVE_BUFFER).0,
@@ -676,6 +678,23 @@ impl Service {
     /// 設定したトークン。`None` なら認証はない。
     pub(crate) fn api_token(&self) -> Option<&crate::auth::ApiToken> {
         self.api_token.get()
+    }
+
+    /// Tailscale Serve の利用者の見出しでも API を通す（#148）。トークンを設定したときだけ意味があり、
+    /// 見出しを信じるのは相手が確かに loopback のときだけ（[`crate::auth::TailscaleIdentity::allows`]）。
+    /// 1回だけ設定できる。
+    pub fn enable_tailscale_identity(
+        &self,
+        identity: crate::auth::TailscaleIdentity,
+    ) -> Result<(), String> {
+        self.tailscale_identity
+            .set(identity)
+            .map_err(|_| "Tailscale の利用者の見出しの設定はもうしてある".to_string())
+    }
+
+    /// 見出しで通す利用者。`None` なら見出しは見ない。
+    pub(crate) fn tailscale_identity(&self) -> Option<&crate::auth::TailscaleIdentity> {
+        self.tailscale_identity.get()
     }
 
     /// 出さないセッションか。観測しているだけのもののうち、除く範囲の作業フォルダのもの。

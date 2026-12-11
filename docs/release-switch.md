@@ -39,7 +39,7 @@
 ## 初めての準備（1回だけ）
 
 1. `DECK_HOME` を作り、本番の設定を `config.json` として置く（`bind` などは deckctl が上書きするので、そのままでよい）。
-2. 入口の設定 `entry.json` を作る。今までの待ち受け（`config.json` の `bind` と `cloud_mcp.bind`）と同じ場所を `listen` に書き、`active_file` に `DECK_HOME/active.json` を書く。
+2. 入口の設定 `entry.json` を作る。今までの待ち受け（`config.json` の `bind` と `cloud_mcp.bind`）と同じ場所を `listen` に書き、`active_file` に `DECK_HOME/active.json` を書く。Tailscale Serve の利用者の見出しで入る設定（`tailscale_identity`）を使うなら、Serve は `api` の loopback の待ち受けへ HTTP の形で向ける。見出しを使う版へは、入口が中継の初めに PROXY の行で本当の相手を伝える（`deckctl switch` が `active.json` の `proxy_targets` に書く。古い入口はその版へ中継しないので、`bin/deck-entry` を新しくして入口を起こし直す。README の「Tailscale Serve の利用者で認証する」）。
 3. [`deploy/systemd/`](../deploy/systemd/) の2つのユニットを `~/.config/systemd/user/` に置き、`systemctl --user daemon-reload`。`deck-service@.service` の `Environment` は今の本番のユニットに合わせる。ログアウト中も動かすには `loginctl enable-linger`。
 4. 最初の版を `deckctl install` で作り、その `bin/deck-entry` を `DECK_HOME/bin/` に置く。
 5. 定期のバックアップを有効にする（[定期のバックアップ](#定期のバックアップ)）。

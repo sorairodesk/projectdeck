@@ -44,7 +44,7 @@ http-body-util = "0.1"
 # アイコンの登録の試験で送る PNG を作る（deck-store が使うのと同じ crate）。
 image = { version = "0.25", default-features = false, features = ["png"] }
 # 30秒ごとのコメント行を、時計を進めて確かめる。
-tokio = { version = "1", features = ["test-util"] }
+tokio = { version = "1", features = ["io-util", "test-util"] }
 tower = { version = "0.5", features = ["util"] }
 
 [lints]

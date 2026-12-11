@@ -89,6 +89,13 @@ if config.get("cloud_mcp"):
     config["cloud_mcp"]["bind"] = f"127.0.0.1:{cloud}"
 if rest and rest[0]:
     config["data_dir"] = rest[0]
+# 版は入口（deck-entry）の後ろで動くので、Tailscale Serve の見出しは入口の PROXY の行がある接続だけで
+# 信じる（serve_direct を外す。#148）。入口か版が行を扱えないまま戻すときは、見出しを使わない。
+identity = config.get("tailscale_identity")
+if isinstance(identity, dict):
+    identity.pop("serve_direct", None)
+    if os.environ.get("TAILSCALE_OFF"):
+        identity["allowed_logins"] = []
 # 設定には ntfy の topic などの秘密が入ることがあるので、持ち主だけが読めるように作る
 # （0600。元の設定がそれより狭ければ、元の設定に合わせる）。
 mode = (0o600 & os.stat(base).st_mode) | 0o400  # 持ち主が読めない設定は作らない
@@ -152,6 +159,58 @@ PY
     die "${message}止めた。$1 に api_token_file を書いてから、やり直す（README の「セキュリティの前提と API のトークン」）"
 }
 
+# Tailscale Serve の利用者の見出しで入る設定（tailscale_identity、#148）。
+# 入口は TCP のまま中継するので、deck-service からは入口を通った接続がどれも 127.0.0.1 から来たように見える。
+# そこで、見出しを使う版へは、入口が中継の初めに PROXY protocol（v1）の1行で本当の相手を伝える。どの版へ
+# 送るかは active.json に書く（api の中継先を targets ではなく proxy_targets に書く。write_active）。
+# deck-service は、入口の後ろでは行が伝えた相手が loopback（Serve → 入口の loopback の待ち受け）のときだけ
+# 見出しを信じ、行のない接続の見出しは信じない（版の設定から serve_direct を外す。make_config）。
+# proxy_targets を知らない古い入口は、その版の api を見つけられずに接続を断るので、行なしで中継して見出しを
+# 偽れる形にはならない。ここでは、見出しを使う設定なのに入口か版が行を扱えなければ止める（そのまま進めると
+# API が使えなくなるため）。戻すとき（rollback）は急ぎなので止めず、見出しを使わない設定にして戻す
+# （TAILSCALE_OFF。トークンでは今までどおり入れる）。
+
+# 入口（DECK_HOME/bin/deck-entry）と版が PROXY の行を扱えるか。古い入口と版は --features を設定のファイルの
+# 名前として読み、読めずに 0 以外で終わる。
+has_proxy_v1() { # <deck-entry か deck-service>
+    local out
+    [ -x "$1" ] || return 1
+    out="$("$1" --features 2>/dev/null)" || return 1
+    grep -qx 'proxy-v1' <<<"$out"
+}
+
+tailscale_enabled() { # <設定>  見出しで通す利用者を書いていれば 1
+    python3 -I - "$1" <<'PY'
+import json, sys
+identity = json.load(open(sys.argv[1])).get("tailscale_identity")
+print(1 if isinstance(identity, dict) and identity.get("allowed_logins") else "")
+PY
+}
+
+TAILSCALE_OFF=""
+check_entry_tailscale() { # <版の設定か、その元の設定> <版のフォルダ> [warn]
+    local enabled problem="" message
+    TAILSCALE_OFF=""
+    enabled="$(tailscale_enabled "$1")" || die "設定を読めない: $1"
+    [ -n "$enabled" ] || return 0
+    if [ ! -f "$DECK_HOME/entry.json" ]; then
+        problem="入口の設定 $DECK_HOME/entry.json がない。見出しは入口の後ろでだけ使える。"
+    elif ! has_proxy_v1 "$DECK_HOME/bin/deck-entry"; then
+        problem="入口 $DECK_HOME/bin/deck-entry が PROXY の行を送れない（古い）。"
+        problem+="新しい版の bin/deck-entry を置いて systemctl --user restart deck-entry する。"
+    elif ! has_proxy_v1 "$2/bin/deck-service"; then
+        problem="版 $2 の deck-service が PROXY の行を読めない。"
+    fi
+    [ -n "$problem" ] || return 0
+    message="設定 $1 は tailscale_identity で見出しを使うが、$problem"
+    if [ "${3:-}" = warn ]; then
+        say "注意: ${message}この版は見出しを使わない設定で戻す（トークンでは入れる。README の「Tailscale Serve の利用者で認証する」）"
+        TAILSCALE_OFF=1
+        return 0
+    fi
+    die "${message}止めた（README の「Tailscale Serve の利用者で認証する」）"
+}
+
 # 保存先の形の版と、読める最も古い版（docs/data-compat.md）。読むだけで開く。
 schema_of() {
     python3 -I - "$1" <<'PY'
@@ -170,22 +229,29 @@ active_field() {
     python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]) or "")' "$file" "$1"
 }
 
-active_target() { # <名前>  今の版の中継先（host:port）
-    python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["targets"].get(sys.argv[2], ""))' \
+active_target() { # <名前>  今の版の中継先（host:port）。PROXY の行を送る中継先（proxy_targets）も見る
+    python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); n=sys.argv[2]; print((a.get("targets") or {}).get(n) or (a.get("proxy_targets") or {}).get(n) or "")' \
         "$DECK_HOME/active.json" "$1"
 }
 
-write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版>
+# <PROXY の行: 1 か 0> が 1 なら、api の中継先を proxy_targets に書き、入口に中継の初めに PROXY の行を
+# 送らせる（#148。check_entry_tailscale）。cloud へは送らない。
+write_active() { # <版> <枠> <API のポート> <クラウドのポート> <前の版> <PROXY の行: 1 か 0>
     python3 -I - "$DECK_HOME/active.json" "$@" <<'PY'
 import datetime, json, os, sys
-out, version, slot, api, cloud, previous = sys.argv[1:]
+out, version, slot, api, cloud, previous, proxy = sys.argv[1:]
+targets = {"api": f"127.0.0.1:{api}", "cloud": f"127.0.0.1:{cloud}"}
 active = {
     "version": version,
     "slot": slot,
-    "targets": {"api": f"127.0.0.1:{api}", "cloud": f"127.0.0.1:{cloud}"},
+    "targets": targets,
     "previous": previous or None,
     "switched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
 }
+if proxy == "1":
+    # targets に api を残さない。proxy_targets を知らない古い入口は api を見つけられずに断り、
+    # 行なしで中継しない。
+    active["proxy_targets"] = {"api": targets.pop("api")}
 tmp = out + ".tmp"
 with open(tmp, "w") as f:
     json.dump(active, f, ensure_ascii=False, indent=2)
@@ -318,6 +384,7 @@ cmd_preflight() {
     db="$data/deck.sqlite3"
     mkdir -p "$DECK_HOME/preflight"
     check_entry_token "$(base_config)"
+    check_entry_tailscale "$(base_config)" "$rel"
     snap="$(mktemp -d "$DECK_HOME/preflight/$version.XXXXXX")"
     # data_dir になるので、本番と同じく持ち主だけが入れるように作る（起動前の検査が注意を出さないように）。
     mkdir -p -m 700 "$snap/data"
@@ -431,10 +498,15 @@ cmd_switch() {
     # 本番に手を入れる前に、入口の待ち受けとトークンを確かめる。戻すときは止めずに注意だけ出す。
     if [ "$keep_config" = 1 ]; then
         check_entry_token "$source" warn
+        check_entry_tailscale "$source" "$rel" warn
     else
         check_entry_token "$source"
+        check_entry_tailscale "$source" "$rel"
     fi
-    make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
+    TAILSCALE_OFF="$TAILSCALE_OFF" make_config "$source" "$rel/config.json" "$api" "$cloud" "$rel/site"
+    # 見出しを使う版へは、入口に PROXY の行を送らせる（入口と版が扱えることは上で確かめた）。
+    local proxy=0
+    if [ -n "$(tailscale_enabled "$rel/config.json")" ]; then proxy=1; fi
     data="$(config_field "$rel/config.json" data_dir)"
     db="$data/deck.sqlite3"
     if [ -f "$db" ]; then
@@ -457,7 +529,7 @@ cmd_switch() {
         say "$version が起動確認を通らない。記録: journalctl --user -u deck-service@$version"
         exit 1
     fi
-    write_active "$version" "$slot" "$api" "$cloud" "$current"
+    write_active "$version" "$slot" "$api" "$cloud" "$current" "$proxy"
     SWITCH_NEW=""
     trap - EXIT INT TERM HUP
     ctl enable "deck-service@$version.service" >/dev/null 2>&1 || true

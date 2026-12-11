@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method as HttpMethod, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -16,8 +16,8 @@ use deck_api::{
 use serde::Deserialize;
 
 use super::{body, body_error_response, error_response, pick_context_allowed, pick_write_allowed};
-use crate::Service;
 use crate::limits::{LOGIN_BODY_MAX, read_limited, shown_limit};
+use crate::{ClientAddr, Service};
 
 /// Cookie を持たせておく秒数（400日。ブラウザが受け付ける上限）。
 const COOKIE_MAX_AGE: u32 = 400 * 24 * 60 * 60;
@@ -29,6 +29,9 @@ const COOKIE_MAX_AGE: u32 = 400 * 24 * 60 * 60;
 pub(super) struct ModOriginOnly;
 
 /// トークンを設定したときに、トークンのない要求を断る。
+///
+/// `tailscale_identity` を設定したときは、Tailscale Serve から届いたと確かめられる要求で、利用者の見出し
+/// （`Tailscale-User-Login`）が一覧の利用者のものも、トークンのある要求と同じに通す（[`tailscale_allows`]）。
 ///
 /// トークンなしで通すのは、`/v2` の外の GET と HEAD（Web の配信物と [`LOGIN_PATH`]）、
 /// [`AUTH_SESSION_PATH`]、CORS の事前の確認（OPTIONS。資格情報を付けずに来る）と、
@@ -58,7 +61,7 @@ pub(super) async fn check_token(
     let open = (!api && (method == HttpMethod::GET || method == HttpMethod::HEAD))
         || path == AUTH_SESSION_PATH
         || method == HttpMethod::OPTIONS;
-    if open || token.allows(request.headers()) {
+    if open || token.allows(request.headers()) || tailscale_allows(&service, &request) {
         return next.run(request).await;
     }
     // `%` で書いたパスは、トークンなしでは通さない。mod の画面が使う ID（企画の ID と指示メモの
@@ -79,6 +82,49 @@ pub(super) async fn check_token(
         // 調べられなかったときも、トークンのない相手には理由を見せずに断る。
         Ok(false) | Err(_) => unauthorized(),
     }
+}
+
+/// Tailscale Serve の利用者の見出しで通すか（#148）。設定していなければ見出しは見ない。
+///
+/// 相手のアドレスは待ち受けが付ける `ConnectInfo<ClientAddr>`（deck-entry の後ろでは入口が伝えた本当の
+/// 相手）で、信じてよいかは [`crate::TailscaleIdentity::allows`] が決める。付いていない要求は通さない。
+///
+/// 見出しは Serve が tailnet の相手のすべての要求に付けるので、ブラウザから見れば Cookie と同じ、勝手に
+/// 付く資格情報になる。別のサイトのページがその利用者のブラウザから送らせた要求を通さないように、
+/// `Sec-Fetch-Site` が `same-origin`・`none`（アドレス欄や栞から開いた）以外のものと、`Origin` が `Host`
+/// と違うもの（企画の mod の画面のオリジンも含む）は、見出しでは通さない（トークンか、mod の決まりで
+/// 確かめる）。
+pub(super) fn tailscale_allows(service: &Service, request: &Request) -> bool {
+    let Some(identity) = service.tailscale_identity() else {
+        return false;
+    };
+    let headers = request.headers();
+    if !same_site_request(headers) {
+        return false;
+    }
+    let client = request
+        .extensions()
+        .get::<ConnectInfo<ClientAddr>>()
+        .map(|ConnectInfo(client)| client);
+    identity.allows(headers, client)
+}
+
+/// ブラウザが同じオリジンのページか、利用者自身の操作で送った要求か。`Sec-Fetch-Site` と `Origin` の
+/// どちらもない要求（古いブラウザの同じオリジンの GET や、ブラウザでないクライアント）は通す。
+fn same_site_request(headers: &HeaderMap) -> bool {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    let site_ok = match (sites.next(), sites.next()) {
+        (None, _) => true,
+        (Some(site), None) => matches!(site.to_str(), Ok("same-origin" | "none")),
+        (Some(_), Some(_)) => false,
+    };
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let origin_ok = match (origins.next(), origins.next()) {
+        (None, _) => true,
+        (Some(_), None) => super::origin_allowed(headers),
+        (Some(_), Some(_)) => false,
+    };
+    site_ok && origin_ok
 }
 
 /// 401。古いアプリが読めるように、本文の `kind` は `forbidden` にする（`ApiErrorKind` に値を足さない）。
