@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
-use crate::{cache, draft_store, mode, snooze, unread};
+use crate::{cache, draft_store, mode, quick_reply, snooze, unread};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -171,7 +171,31 @@ pub fn store_read_marks(marks: &unread::ReadMarks) -> bool {
     store_small(unread::STORAGE_KEY, marks.encode().as_deref())
 }
 
-/// 端末の小さな表（スヌーズ、既読の位置）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
+/// この端末の定型文。保存が無いもの、形が読めないものは既定の定型文。保存先が使えない、読めない
+/// ときは `None`（画面の中の値をそのまま使う）。
+pub fn stored_quick_replies() -> Option<quick_reply::QuickReplies> {
+    let raw = storage()?.get_item(quick_reply::STORAGE_KEY).ok()?;
+    Some(quick_reply::QuickReplies::decode(raw.as_deref()))
+}
+
+/// 定型文を保存する。既定の定型文なら保存を消す。書けたら `true`（[`store_small`] の決まり）。
+/// 保存先に新しい版の deck-web が書いたものがあれば、上書きも消しもせず `false`。
+pub fn store_quick_replies(replies: &quick_reply::QuickReplies) -> bool {
+    if replies.is_newer() || stored_quick_replies().is_some_and(|now| now.is_newer()) {
+        return false;
+    }
+    store_small(quick_reply::STORAGE_KEY, replies.encode().as_deref())
+}
+
+/// ブラウザの履歴を1つ戻る。戻る先が無い（このタブで開いた最初の画面）ときは何もせず `false`。
+pub fn go_back() -> bool {
+    let Some(history) = web_sys::window().and_then(|window| window.history().ok()) else {
+        return false;
+    };
+    history.length().is_ok_and(|length| length > 1) && history.back().is_ok()
+}
+
+/// 端末の小さな表（スヌーズ、既読の位置、定型文）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
 ///
 /// 書けないとき（容量切れ）は、下書きは消さない。前と比べて増える分を、前回保存した状態
 /// （[`cache::STORAGE_KEY`]、サービスから取り直せる）を消して空けられるときだけ、それを消して書き直す。
