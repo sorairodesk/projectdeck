@@ -15,7 +15,7 @@ use deck_api::{
 };
 use serde::Deserialize;
 
-use super::{body, body_error_response, error_response, pick_write_allowed};
+use super::{body, body_error_response, error_response, pick_context_allowed, pick_write_allowed};
 use crate::Service;
 use crate::limits::{LOGIN_BODY_MAX, read_limited, shown_limit};
 
@@ -32,13 +32,15 @@ pub(super) struct ModOriginOnly;
 ///
 /// トークンなしで通すのは、`/v2` の外の GET と HEAD（Web の配信物と [`LOGIN_PATH`]）、
 /// [`AUTH_SESSION_PATH`]、CORS の事前の確認（OPTIONS。資格情報を付けずに来る）と、
-/// 企画の mod の画面からの UI pick の4つの POST（[`pick_write_allowed`] で決める。#108）だけ。
-/// 知らないパスも断る側に倒す。
+/// 企画の mod の画面からの UI pick の4つの POST（[`pick_write_allowed`] で決める）と、
+/// mod の画面が自分のページの文脈を読む `GET /v2/ui-pick/context`（[`pick_context_allowed`] で
+/// 決める）だけ（#108）。知らないパスも断る側に倒す。
 ///
 /// mod の画面は別のオリジンにあり、SameSite=Strict の Cookie は送られない。画面にトークンを
 /// 持たせたくないので、`Origin` がそのルートの企画の mod にあるオリジンと完全に一致するときだけ、
-/// トークンなしで通す。`Origin` はブラウザでないクライアントなら偽れるので、この4つはサービスに
-/// 届く相手ならだれでも呼べる（README に書いた）。決めるのは本文を読む前で、本文の上限と
+/// トークンなしで通す。文脈の GET は、`Origin` がどれかの企画の有効な mod にあり、問い合わせの
+/// `url` のオリジンがその `Origin` と同じときだけ通す。`Origin` はブラウザでないクライアントなら
+/// 偽れるので、この5つはサービスに届く相手ならだれでも呼べる（README に書いた）。決めるのは本文を読む前で、本文の上限と
 /// `Content-Type` の検査はこれまでどおり内側で動く。通した応答には版番号（`X-Deck-Rev`）を付けない
 /// （[`super::add_rev`] はトークンのある要求にだけ付ける）。こうして通した要求には [`ModOriginOnly`]
 /// を付け、応答で内部の文を見せない。
@@ -65,7 +67,11 @@ pub(super) async fn check_token(
         return unauthorized();
     }
     let (mut parts, body) = request.into_parts();
-    match pick_write_allowed(service, &mut parts).await {
+    let allowed = match pick_write_allowed(service.clone(), &mut parts).await {
+        Ok(false) => pick_context_allowed(service, &parts).await,
+        other => other,
+    };
+    match allowed {
         Ok(true) => {
             parts.extensions.insert(ModOriginOnly);
             next.run(Request::from_parts(parts, body)).await

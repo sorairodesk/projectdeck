@@ -48,6 +48,15 @@ struct PageUrl {
     path: String,
 }
 
+/// 持ち主のない画面の文脈。画面は選ぶボタンを出さない。
+fn no_owner() -> PickContext {
+    PickContext {
+        project: None,
+        project_name: None,
+        destinations: Vec::new(),
+    }
+}
+
 /// `http`・`https` の URL を読む。オリジンは、ブラウザの `Origin` と同じ形（小文字、既定の
 /// ポートは省く）にする。
 fn parse_url(url: &str) -> Option<PageUrl> {
@@ -300,13 +309,29 @@ impl Service {
 
     /// `GET /v2/ui-pick/context`。
     pub fn pick_context(&self, url: &str) -> Result<PickContext, ApiError> {
-        let Some(owner) = self.pick_owner(url)? else {
-            return Ok(PickContext {
-                project: None,
-                project_name: None,
-                destinations: Vec::new(),
-            });
-        };
+        match self.pick_owner(url)? {
+            Some(owner) => self.owner_context(owner),
+            None => Ok(no_owner()),
+        }
+    }
+
+    /// トークンなしで mod の画面から聞かれた `GET /v2/ui-pick/context`（#108）。持ち主の企画の
+    /// 有効な mod が `origin` を画面の指定に持つときだけ答え、ほかは持ち主なしにする（Deck の Web の
+    /// 指定だけで当てはまった別の企画の名前を見せない）。返すのは、もとから画面が使う企画、その名前、
+    /// 送り先だけ。
+    pub(crate) fn pick_context_for_origin(
+        &self,
+        url: &str,
+        origin: &str,
+    ) -> Result<PickContext, ApiError> {
+        match self.pick_owner(url)? {
+            Some(owner) if self.pick_origin_allowed(&owner, origin)? => self.owner_context(owner),
+            _ => Ok(no_owner()),
+        }
+    }
+
+    /// 持ち主の企画の名前と送り先。
+    fn owner_context(&self, owner: ProjectId) -> Result<PickContext, ApiError> {
         let held = self.held_session_set();
         let inner = lock(&self.inner);
         let summary = stored_project(&inner, &owner)?;
