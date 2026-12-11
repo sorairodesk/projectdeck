@@ -10,6 +10,7 @@ mod dot;
 mod duet;
 mod ideas;
 mod limits;
+mod mcp_usage;
 mod projects;
 mod reports;
 mod send_queue;

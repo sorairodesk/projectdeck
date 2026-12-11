@@ -950,6 +950,49 @@ async fn board_and_track_tokens_do_not_cross() {
 }
 
 #[tokio::test]
+async fn board_calls_are_counted_apart_from_track() {
+    let h = harness();
+    let b = board(&h, 30, 10).await;
+    let (failed, listed) =
+        cloud_tool(&b.app, &b.board, "board_list_issues", serde_json::json!({})).await;
+    assert!(!failed, "{listed}");
+
+    // 掲示板のトークンの呼び出しは cloud_board で数え、Track の cloud には入らない。
+    let report: serde_json::Value = read(h.get(MCP_USAGE_PATH).await).await;
+    let server = |name: &str| {
+        report["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["server"] == name)
+            .unwrap()
+            .clone()
+    };
+    let board = server("cloud_board");
+    assert_eq!(board["calls"], 1);
+    let list = board["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "board_list_issues")
+        .unwrap()
+        .clone();
+    assert_eq!(list["calls"], 1);
+    assert_eq!(list["errors"], 0);
+    assert!(list["definition_tokens"].as_u64().unwrap() > 0);
+    let cloud = server("cloud");
+    assert_eq!(cloud["calls"], 0);
+    assert!(
+        cloud["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "board_list_issues"),
+        "{cloud}"
+    );
+}
+
+#[tokio::test]
 async fn board_writes_stay_in_the_repo_and_limits() {
     let h = harness();
     let b = board(&h, 4, 10).await;
