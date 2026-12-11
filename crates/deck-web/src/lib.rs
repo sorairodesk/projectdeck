@@ -15,6 +15,7 @@ pub mod cards;
 pub mod chat;
 pub mod choices;
 pub mod cloud;
+pub mod composer;
 pub mod day_break;
 pub mod deck;
 pub mod dot;

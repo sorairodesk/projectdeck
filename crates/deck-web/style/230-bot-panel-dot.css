@@ -35,11 +35,6 @@
 .attention-permission { border-color: color-mix(in srgb, var(--danger) var(--mix-border), transparent); }
 .attention-permission .kind-name { color: var(--danger); }
 
-/* bot に書く欄。欄の一番下に貼り付け、送るボタンは丸い記号 */
-.composer-bot { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
-.composer-bot > .notice, .composer-bot > .hint, .composer-bot > p { grid-column: 1 / -1; }
-.composer.composer-bot textarea.draft-text { font-family: var(--font-sans); resize: none; border-radius: var(--radius-card); }
-.send-button { width: var(--size-icon-lg); height: var(--size-icon-lg); padding: 0; color: var(--on-accent); background: var(--accent); border-radius: var(--radius-round); }
-.send-button:hover:not(:disabled) { background: var(--accent); border-color: var(--on-accent); }
+/* bot に書く欄。欄の一番下に貼り付ける（入力欄と送るボタンの形は 320-composer.css） */
 .bot-body .composer { margin: auto calc(var(--space-5) * -1) 0; padding: var(--space-4) var(--space-5); max-width: none; background: var(--surface-panel); border-top: var(--border-hair) solid var(--line); }
 

@@ -74,7 +74,8 @@ impl Staged {
             .collect()
     }
 
-    /// 送れた写真だけを欄から外す。
+    /// 送れた写真だけを欄から外す。送れたと分かるのは待ったあとなので、その間に画面を移って
+    /// 欄が片付いていたら何もしない。
     pub fn remove_ids(&self, ids: &[AttachmentId]) {
         for id in ids {
             self.remove(id);
@@ -82,7 +83,7 @@ impl Staged {
     }
 
     fn remove(&self, id: &AttachmentId) {
-        self.items.update(|items| {
+        self.items.try_update(|items| {
             items.retain(|image| {
                 let keep = image.reference.id != *id;
                 if !keep {

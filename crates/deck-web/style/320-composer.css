@@ -1,0 +1,38 @@
+/*
+ * 会話の入力欄（view/composer.rs）。セッション・dot・スレッドの3つの会話で同じ形にする。
+ * 入力欄の右下に丸い送るボタンを置き、その下に写真を添えるボタンと会話ごとの道具を並べる。
+ */
+.composer-field { display: grid; gap: var(--space-3); min-width: 0; }
+.composer-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: var(--space-3); }
+/* 欄は書いた量に合わせて伸ばし（高さは CSS か部品が決める）、上限を超えたら中をスクロールする。
+   手で高さを変える取っ手は、次に書いたときに伸ばした高さで上書きしてしまうので出さない */
+.composer-input {
+  display: block;
+  width: 100%;
+  max-height: var(--size-composer-max);
+  overflow-y: hidden;
+  resize: none;
+  font-family: var(--font-sans);
+  line-height: var(--leading-normal);
+  border-radius: var(--radius-card);
+}
+/* 内容に合わせて伸ばすのを CSS に任せられるブラウザでは任せる（部品は測らない）。何も書いて
+   いないときの高さは、部品が渡す行数（--composer-rows）ぶんにする */
+@supports (field-sizing: content) {
+  .composer-input {
+    field-sizing: content;
+    min-height: calc(var(--composer-rows, 2) * 1lh + 2 * var(--space-4) + 2 * var(--border-hair));
+    overflow-y: auto;
+  }
+}
+.composer-row > .composer-preview { min-width: 0; max-height: var(--size-composer-max); }
+/* 送るボタンは丸い記号。指で押しやすい大きさ（--size-icon-lg）にする */
+.send-button { flex: none; width: var(--size-icon-lg); height: var(--size-icon-lg); min-height: var(--size-icon-lg); padding: 0; color: var(--on-accent); background: var(--accent); border-radius: var(--radius-round); }
+.send-button:hover:not(:disabled) { background: var(--accent); border-color: var(--on-accent); }
+.composer-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); min-width: 0; }
+/* スレッドの送る欄。送れなかった知らせを入力欄の下に出す */
+.composer-stack { display: grid; gap: var(--space-4); max-width: var(--width-read); }
+/* スマホ幅では、キーボードが出ても会話が見えるよう、伸ばす上限を低くする */
+@media (max-width: 759px) {
+  .composer-input, .composer-row > .composer-preview { max-height: var(--size-composer-max-narrow); }
+}

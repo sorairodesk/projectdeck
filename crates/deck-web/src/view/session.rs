@@ -71,6 +71,17 @@ impl PaneScroll {
         scroll_to_bottom_in(Some(self));
     }
 
+    /// 一番下を追いかけているなら、すぐ一番下へ送る。欄の下の入力欄が伸びて、会話の見える
+    /// 高さが変わったときに呼ぶ（次の描画を待つと、一度ずれた位置が見えてしまう）。
+    pub fn keep_bottom(self) {
+        if self.following.try_get_value() != Some(true) {
+            return;
+        }
+        if let Some(node) = self.node.try_get_untracked().flatten() {
+            node.set_scroll_top(node.scroll_height());
+        }
+    }
+
     /// 欄をスクロールしたとき。一番下の近くなら追いかけ、上へ戻ったらやめる。
     pub fn on_scroll(self) {
         let Some((top, view, height)) = self.scroll() else {
@@ -762,7 +773,7 @@ fn Footer(
             </Show>
             {move || match operable.get() {
                 None => ().into_any(),
-                Some(true) => view! { <Composer shared=shared info=info id=id refresh=refresh /> }.into_any(),
+                Some(true) => view! { <SessionComposer shared=shared info=info id=id refresh=refresh /> }.into_any(),
                 Some(false) => {
                     let note = if info.with_untracked(|i| {
                         i.as_ref().is_some_and(|i| i.session.role == Some(SessionRole::Coordinator))
@@ -814,17 +825,18 @@ fn waiting_view(item: AttentionItem) -> impl IntoView {
 /// 送っている途中でも次の文を押せる（押した順に1つずつ送る）。相手が作業中・判断待ちなら、
 /// サービスが順番待ちにため、その一覧を入力欄の上に出す。
 #[component]
-fn Composer(
+fn SessionComposer(
     shared: Shared,
     info: Memo<Option<Info>>,
     id: StoredValue<SessionId>,
     refresh: Callback<()>,
 ) -> impl IntoView {
+    use crate::composer::DraftKey;
     use crate::outbox::Outbox;
+    use crate::view::composer::{Composer, Draft};
     use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
 
-    let text = RwSignal::new(String::new());
-    let staged = crate::view::attach::Staged::new();
+    let draft = Draft::new(Some(id.with_value(|id| DraftKey::Session(id).key())));
     let preview = RwSignal::new(false);
     let stopping = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
@@ -850,17 +862,13 @@ fn Composer(
             }),
         );
     };
-    let send = move || {
-        let body = text.get_untracked();
-        let empty = body.trim().is_empty() && !staged.has_ready();
-        if empty || staged.uploading() || ended() {
-            return;
-        }
-        outbox.update(|o| o.push_with(body, staged.take(), client::new_key()));
-        text.set(String::new());
+    // 押せるかどうか（空でない、写真を上げ終えた、終わっていない）は入力欄の部品が確かめてから呼ぶ。
+    let send = Callback::new(move |()| {
+        outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));
+        draft.clear();
         preview.set(false);
         drain();
-    };
+    });
     let interrupt = move |_| {
         stopping.set(true);
         error.set(None);
@@ -885,49 +893,18 @@ fn Composer(
                 outbox.update(Outbox::retry);
                 drain();
             })
-            on_discard=Callback::new(move |back: String| {
-                text.update(|t| {
-                    if t.trim().is_empty() {
-                        *t = back;
-                    } else {
-                        *t = format!("{back}\n\n{t}");
-                    }
-                });
-            })
+            on_discard=Callback::new(move |back: String| draft.put_back(&back))
         />
-        <Show
-            when=move || !preview.get()
-            fallback=move || view! { <div class="card composer-preview">{markdown_view(&text.get())}</div> }
+        <Composer
+            draft=draft
+            on_send=send
+            label="Claude に送る文"
+            rows=4
+            placeholder="Claude に送る文（Markdown。Ctrl+Enter で送信）"
+            disabled=Signal::derive(ended)
+            send_label=Signal::derive(move || if busy() { "順番待ちに入れる" } else { "送る" })
+            preview=preview
         >
-            <textarea
-                class="draft-text"
-                rows="4"
-                aria-label="Claude に送る文"
-                placeholder="Claude に送る文（Markdown。Ctrl+Enter で送信）"
-                disabled=ended
-                prop:value=move || text.get()
-                on:input=move |ev| text.set(event_target_value(&ev))
-                on:paste=move |ev| crate::view::attach::on_paste(staged, ev)
-                on:dragover=crate::view::attach::on_dragover
-                on:drop=move |ev| crate::view::attach::on_drop(staged, ev)
-                on:keydown=move |ev| {
-                    if ev.key() == "Enter" && (ev.ctrl_key() || ev.meta_key()) && !ev.is_composing() {
-                        ev.prevent_default();
-                        send();
-                    }
-                }
-            ></textarea>
-        </Show>
-        <crate::view::attach::AttachBar staged=staged disabled=Signal::derive(ended) />
-        <div class="actions">
-            <button
-                type="button"
-                class="primary"
-                disabled=move || ended() || staged.uploading() || (text.with(|t| t.trim().is_empty()) && !staged.has_ready())
-                on:click=move |_| send()
-            >
-                {move || if busy() { "順番待ちに入れる" } else { "送る" }}
-            </button>
             <button type="button" aria-pressed=move || preview.get().to_string() on:click=move |_| preview.update(|p| *p = !*p)>
                 {move || if preview.get() { "編集に戻る" } else { "プレビュー" }}
             </button>
@@ -936,7 +913,7 @@ fn Composer(
                     "中断"
                 </button>
             </Show>
-        </div>
+        </Composer>
         {move || ended().then(|| view! { <p class="hint">"このセッションは終わっているので、送れません。続けるときは fork してください。"</p> })}
         {move || {
             let when = if state.get() == Some(SessionState::Queued) {

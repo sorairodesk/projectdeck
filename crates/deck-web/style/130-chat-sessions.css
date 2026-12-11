@@ -1,10 +1,8 @@
 /* 会話：入力欄は下に固定し、答えを待っているものをその上に出す */
 .composer { position: sticky; bottom: 0; display: grid; gap: var(--space-4); max-width: var(--width-read); padding: var(--space-4) 0; background: var(--surface-page); }
-.composer textarea.draft-text { font-family: var(--font-mono); }
 .composer-preview, .composer-waiting { max-height: var(--size-scroll-max); overflow-y: auto; }
 /* 送る欄の順番待ち。まだ渡していない文は破線の枠で、送った発言と見分ける */
 .queued { display: grid; gap: var(--space-4); max-height: var(--size-scroll-max); overflow-y: auto; }
-.composer-bot > .queued { grid-column: 1 / -1; }
 .queued-post { border-style: dashed; }
 .queued-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 
