@@ -28,3 +28,8 @@
   .works-center .work-card:not(:hover):not(:focus-within) .entries { display: none; }
 }
 
+
+/* 候補の列：チェックを付けたカードを、まとめて採用する */
+.adopt-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); padding: 0 var(--space-2); }
+.adopt-bar .weak { flex: 1 1 auto; font-size: var(--text-sm); }
+.works-center .work-pick { margin-left: 0; font-size: var(--text-sm); }

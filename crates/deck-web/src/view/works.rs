@@ -217,6 +217,15 @@ fn WorkColumn(
                 .unwrap_or_default()
         })
     });
+    // 候補の列だけ、採用するカードを選べる。
+    let selected = (column == Column::Idea).then(|| RwSignal::new(Vec::<String>::new()));
+    if let Some(selected) = selected {
+        // 列から消えたカード（採用して Todo に移ったものなど）は、選んだものから外す。
+        Effect::new(move |_| {
+            let ids: Vec<String> = tracks.with(|t| t.iter().map(|c| c.id.clone()).collect());
+            selected.update(|s| s.retain(|id| ids.contains(id)));
+        });
+    }
     view! {
         <section
             class="column"
@@ -231,13 +240,14 @@ fn WorkColumn(
                 class=column_class(column)
                 count=Signal::derive(move || tracks.with(Vec::len))
             />
+            {selected.map(|selected| view! { <AdoptBar selected=selected /> })}
             <ul class="work-cards">
                 <For
                     each=move || tracks.get()
                     key=|card| card.clone()
                     children={
                         let project = project.clone();
-                        move |card| view! { <TrackCardView shared=shared project=project.clone() card=card /> }
+                        move |card| view! { <TrackCardView shared=shared project=project.clone() card=card selected=selected /> }
                     }
                 />
             </ul>
@@ -263,6 +273,99 @@ fn entry_link(href: String, external: bool, class: &'static str, children: AnyVi
         .into_any()
     } else {
         view! { <a class=class href=href>{children}</a> }.into_any()
+    }
+}
+
+/// 候補の列の上の欄。チェックを付けたカードを、まとめて採用（Todo に移す）する。
+/// 候補から採用・未着手へ上げるのは利用者だけで、bot は動かさない。
+#[component]
+fn AdoptBar(selected: RwSignal<Vec<String>>) -> impl IntoView {
+    let sending = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let count = move || selected.with(Vec::len);
+    let adopt = move |_| {
+        let ids = selected.get_untracked();
+        if ids.is_empty() {
+            return;
+        }
+        sending.set(true);
+        error.set(None);
+        spawn_local(async move {
+            let mut failed = Vec::new();
+            for id in ids {
+                // 移せたカードは列から消え、選んだものからも外れる。
+                if let Err(e) = client::move_track(&TrackId(id), Column::Todo).await {
+                    failed.push(e.to_string());
+                }
+            }
+            if !failed.is_empty() {
+                error.try_set(Some(format!(
+                    "{} 件を採用できません：{}",
+                    failed.len(),
+                    failed.join("、")
+                )));
+            }
+            sending.try_set(false);
+        });
+    };
+    view! {
+        <div class="adopt-bar" data-ui="adopt-bar">
+            <span class="weak">
+                {move || match count() {
+                    0 => "採用するカードにチェックを付ける".to_owned(),
+                    n => format!("{n} 件を選んでいる"),
+                }}
+            </span>
+            <button
+                type="button"
+                class="primary"
+                data-ui="adopt"
+                disabled=move || sending.get() || count() == 0
+                on:click=adopt
+            >
+                {move || match count() {
+                    0 => "採用".to_owned(),
+                    n => format!("{n} 件を採用"),
+                }}
+            </button>
+            <Show when=move || count() > 0>
+                <button
+                    type="button"
+                    data-ui="adopt-clear"
+                    disabled=move || sending.get()
+                    on:click=move |_| selected.set(Vec::new())
+                >
+                    "選び直す"
+                </button>
+            </Show>
+        </div>
+        {move || error.get().map(|e| view! { <Notice kind=NoticeKind::Error>{e}</Notice> })}
+    }
+}
+
+/// 候補のカードの、採用するかのチェック。
+fn pick_check(id: String, selected: RwSignal<Vec<String>>) -> impl IntoView {
+    let checked = {
+        let id = id.clone();
+        move || selected.with(|s| s.contains(&id))
+    };
+    view! {
+        <label class="check work-pick" data-ui="adopt-pick">
+            <input
+                type="checkbox"
+                prop:checked=checked
+                on:change=move |ev| {
+                    let on = event_target_checked(&ev);
+                    selected.update(|s| {
+                        s.retain(|x| x != &id);
+                        if on {
+                            s.push(id.clone());
+                        }
+                    });
+                }
+            />
+            "採用する"
+        </label>
     }
 }
 
@@ -312,7 +415,13 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
 /// 看板のカード（deck-ui の `work_card`）。下地と枠はエージェントの状態の色にする。
 /// 本体は Issue を開き、下の入口は Issue、PR、エージェントと会話のセッションの会話を開く。
 #[component]
-fn TrackCardView(shared: Shared, project: String, card: BoardCard) -> impl IntoView {
+fn TrackCardView(
+    shared: Shared,
+    project: String,
+    card: BoardCard,
+    /// 候補の列の、採用するカードの選択。ほかの列では `None`。
+    selected: Option<RwSignal<Vec<String>>>,
+) -> impl IntoView {
     let BoardCard {
         id,
         title,
@@ -413,6 +522,7 @@ fn TrackCardView(shared: Shared, project: String, card: BoardCard) -> impl IntoV
     view! {
         <li>
             <div class=format!("plate work-card {tone}") data-ui="work-card" data-ui-key=key>
+                {selected.map(|selected| pick_check(id.clone(), selected))}
                 {body}
                 <span class="entries">
                     {issue_entry}
