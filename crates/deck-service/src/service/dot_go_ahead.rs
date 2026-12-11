@@ -179,7 +179,10 @@ impl Service {
         except: Option<&AttentionId>,
     ) -> Result<(), ApiError> {
         let now = self.clock.now();
-        let answer = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] });
+        let answer = AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        });
         let closed: Vec<CoordinatorId> = {
             let mut inner = lock(&self.inner);
             let open: Vec<AttentionItem> = inner
@@ -234,7 +237,12 @@ mod tests {
 
     #[test]
     fn only_the_first_option_allows() {
-        let choice = |indexes: Vec<u32>| AttentionAnswer::Choice(ChoiceAnswer { indexes });
+        let choice = |indexes: Vec<u32>| {
+            AttentionAnswer::Choice(ChoiceAnswer {
+                indexes,
+                edits: None,
+            })
+        };
         assert!(allowed(Some(&choice(vec![0]))));
         assert!(!allowed(Some(&choice(vec![1]))));
         assert!(!allowed(None));

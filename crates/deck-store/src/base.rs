@@ -1,5 +1,6 @@
 //! deck-store の trait と値の型。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -7,10 +8,27 @@ use deck_api::{
     AgentSession, AgentSettings, AttentionId, AttentionItem, Column, CoordinatorId, DeckEvent,
     DotApproval, EventEnvelope, GitHubItem, HandoffReason, IdeaIssueSetting, IdempotencyKey,
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
-    ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SessionId, SessionObservation,
-    ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, TimelinePage, TimelineQuery,
-    Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding, WorkSummary,
+    ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
+    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
+    TimelinePage, TimelineQuery, Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding,
+    WorkSummary,
 };
+
+/// 未読の数え方（[`SaidKind`]）に要るだけの、発言の要約（[`DeckStore::said_gists`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SaidGist {
+    pub seq: u32,
+    pub at: Timestamp,
+    pub kind: SaidKind,
+}
+
+/// [`DeckStore::said_gists`] の1ページ。並びは `seq` の昇順。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaidGistPage {
+    pub gists: Vec<SaidGist>,
+    /// 読んだ向きの先に、まだ発言があるか（[`MessagePage::has_more`] と同じ）。
+    pub has_more: bool,
+}
 
 /// [`DeckStore::session_moved_at`] がさかのぼる版の数。動きに数えない版（観測の時刻と新しさだけ、
 /// 名前などの設定だけが変わった版、再起動で状態を `unknown` にした版）がこれより続けば、調べたうち
@@ -460,6 +478,18 @@ pub trait DeckStore:
         session: &SessionId,
         query: &MessagePageQuery,
     ) -> Result<MessagePage, StoreError>;
+    /// [`DeckStore::messages`] と同じ引き方（`detail` は見ない）で、発言の未読の数え方の種類だけを
+    /// 読む。区切りの中身（本文の全体、ツールの入力と結果）は読まず、本文は先頭だけを見る。
+    fn said_gists(
+        &self,
+        session: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<SaidGistPage, StoreError>;
+    /// `sessions` のそれぞれの、最新の発言の `seq`。発言のないセッションは入れない。
+    fn latest_message_seqs(
+        &self,
+        sessions: &[SessionId],
+    ) -> Result<HashMap<SessionId, u32>, StoreError>;
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
     /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
     fn project_timeline(

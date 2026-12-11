@@ -25,6 +25,7 @@ pub mod host_load;
 pub mod hosts;
 pub mod idea_draft;
 pub mod ideas;
+pub mod insert_menu;
 pub mod kind;
 pub mod markdown;
 pub mod mode;
@@ -42,6 +43,7 @@ pub mod search;
 pub mod snooze;
 pub mod threads;
 pub mod timeline;
+pub mod unread;
 pub mod vault;
 
 #[cfg(target_arch = "wasm32")]

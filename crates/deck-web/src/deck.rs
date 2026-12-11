@@ -4,7 +4,7 @@
 
 use deck_api::{
     ApprovalMode, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, ProjectSummary,
-    SourceStatus, StateSnapshot, TrackCard,
+    SaidKind, SourceStatus, StateSnapshot, TrackCard,
 };
 
 /// 出来事を当てた結果。
@@ -31,6 +31,17 @@ pub fn changes_cards(event: &DeckEvent) -> bool {
             | DeckEvent::SourceUpdated(_)
             | DeckEvent::AttentionOpened(_)
             | DeckEvent::AttentionResolved(_)
+    )
+}
+
+/// この出来事で、人に向けた最新の発言（[`StateSnapshot::said`]、未読の印）が変わりうるか。サービスが
+/// 計算する欄なので、当てたあとに全体を取り直す。数えうる発言（節目の知らせと bot の本文だけの発言）の
+/// ときだけにし、ツールの呼び出しや結果のたびには取り直さない。
+pub fn changes_said(event: &DeckEvent) -> bool {
+    matches!(
+        event,
+        DeckEvent::MessageAppended(message)
+            if matches!(message.said_kind(), SaidKind::Notice | SaidKind::Text)
     )
 }
 
@@ -173,6 +184,7 @@ mod tests {
             idea_issue_settings: vec![],
             merge_queue: vec![],
             pr_reviews: vec![],
+            said: vec![],
         }
     }
 
@@ -277,6 +289,37 @@ mod tests {
         assert!(changes_cards(&opened));
         let project = DeckEvent::ProjectUpdated(project("p1", "企画"));
         assert!(!changes_cards(&project));
+    }
+
+    #[test]
+    fn refetches_said_only_after_messages_that_may_count() {
+        let message = |role: deck_api::MessageRole, text: &str| {
+            DeckEvent::MessageAppended(deck_api::ConversationMessage {
+                session: deck_api::SessionId("s".into()),
+                seq: 1,
+                role,
+                blocks: vec![deck_api::ContentBlock::Text(deck_api::TextBlock {
+                    text: text.into(),
+                })],
+                at: at(0),
+                turn_id: None,
+                uuid: None,
+                parent_uuid: None,
+                parent_tool_use_id: None,
+                attachments: Vec::new(),
+            })
+        };
+        use deck_api::MessageRole::{Assistant, User};
+        assert!(changes_said(&message(Assistant, "直しました")));
+        assert!(changes_said(&message(
+            User,
+            "［Deck からの作業の知らせ］終わりました"
+        )));
+        assert!(!changes_said(&message(User, "直して")));
+        assert!(!changes_said(&message(Assistant, "")));
+        assert!(!changes_said(&DeckEvent::ProjectUpdated(project(
+            "p1", "企画"
+        ))));
     }
 
     #[test]

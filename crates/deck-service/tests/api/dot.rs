@@ -731,7 +731,10 @@ async fn dot_asks_the_user_and_hears_the_answer() {
         "dot 自身の質問は worker の知らせにしない"
     );
 
-    let pick = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] });
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
     let closed: AttentionItem = read(answer(&h, &id, pick.clone(), "c").await).await;
     assert_eq!(closed.status, AttentionStatus::Answered);
     let told = answer_notices(&h);
@@ -829,7 +832,10 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
     assert_eq!(closed.status, AttentionStatus::Answered);
     assert_eq!(
         closed.answer,
-        Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] }))
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![1],
+            edits: None
+        }))
     );
     assert_eq!(closed.resolution, Some(AttentionResolution::Expired));
     assert_eq!(
@@ -848,7 +854,10 @@ async fn an_unanswered_ask_proceeds_with_the_recommended_option_once() {
     );
 
     // 後から来た利用者の答えは断り、整理をくり返しても二重に答えない。
-    let pick = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] });
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
     error(answer(&h, &id, pick, "late").await, ApiErrorKind::Conflict).await;
     h.advance(600);
     assert_eq!(answer_notices(&h).len(), 1);
@@ -881,13 +890,19 @@ async fn a_human_answer_before_the_deadline_wins() {
         "deadline_minutes": 1, "on_timeout": "proceed",
     });
     let id = asked_id(&written(&app, "ask_user", arguments).await);
-    let pick = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] });
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
     let _: AttentionItem = read(answer(&h, &id, pick.clone(), "human").await).await;
     h.advance(120);
     let closed = closed_item(&h, &id).await;
     assert_eq!(
         closed.answer,
-        Some(AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] }))
+        Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None
+        }))
     );
     assert_eq!(closed.resolution, None);
     let told = answer_notices(&h);
@@ -1201,7 +1216,10 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     );
 
     // 断ると、印は下りたまま。
-    let no = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![1] });
+    let no = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
     let _: AttentionItem = read(answer(&h, &id, no, "no").await).await;
     assert!(answer_notices(&h)[0].contains("今はやめておく"));
     let list: DeviceList = read(h.get("/v2/devices").await).await;
@@ -1250,7 +1268,10 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
         })
         .unwrap();
     h.owned_state(&dot, SessionState::Working, SessionRole::Coordinator);
-    let yes = AttentionAnswer::Choice(ChoiceAnswer { indexes: vec![0] });
+    let yes = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
     let _: AttentionItem = read(answer(&h, &id, yes, "yes").await).await;
     assert_eq!(go_ahead().await, true);
     assert_eq!(answer_notices(&h).len(), 2, "ターンの途中には送らない");
@@ -1464,7 +1485,11 @@ async fn manual_dot_writes_do_nothing_without_permission() {
         ApiErrorKind::Invalid,
     )
     .await;
-    let remember = AttentionAnswer::Allow(AllowAnswer { remember: true });
+    let remember = AttentionAnswer::Allow(AllowAnswer {
+        remember: true,
+        edited_input: None,
+        edited_risk: None,
+    });
     error(
         answer(&h, &asked[0], remember, "remember").await,
         ApiErrorKind::Invalid,
@@ -2400,4 +2425,141 @@ async fn read_slack_new_says_plainly_when_it_skipped_older_messages() {
     assert!(!note.contains("続きを読める"), "{note}");
     let saved = std::fs::read_to_string(dir.path().join("slack-seen.json")).unwrap();
     assert!(saved.contains(&newest), "{saved}");
+}
+
+#[tokio::test]
+async fn dot_ask_shows_impacts_and_hears_an_answer_approved_with_edits() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    // 影響の数が選択肢と合わない問いは断る。
+    let bad = serde_json::json!({
+        "question": "出しますか", "options": ["承認", "却下"],
+        "impacts": [{ "files": ["a.rs"] }],
+    });
+    let (is_error, _) = tool(&app, "project-p", "ask_user", bad).await;
+    assert!(is_error);
+    // 一覧が長すぎる影響は断る（値ごとの上限の内でも、全体の上限を超える）。
+    let long: Vec<String> = (0..10).map(|n| format!("{n}{}", "x".repeat(150))).collect();
+    let bad = serde_json::json!({
+        "question": "出しますか", "options": ["承認", "却下"],
+        "impacts": [{ "files": long }, { "destinations": long }],
+    });
+    let (is_error, _) = tool(&app, "project-p", "ask_user", bad).await;
+    assert!(is_error);
+    // `impacts: null` は影響なしとして受ける。
+    let plain = serde_json::json!({
+        "question": "影響なしで出しますか", "options": ["承認", "却下"], "impacts": null,
+    });
+    let plain = written(&app, "ask_user", plain).await;
+    let plain_id = asked_id(&plain);
+    let state = h.state().await;
+    let plain_item = state.attention.iter().find(|a| a.id == plain_id).unwrap();
+    assert_eq!(plain_item.ask, "影響なしで出しますか");
+
+    let arguments = serde_json::json!({
+        "question": "リリースノートを出しますか", "options": ["承認", "却下"], "recommended": 0,
+        "impacts": [
+            { "files": ["docs/release.md"], "destinations": ["Slack #release"], "cost": "なし", "time": "約5分" },
+            null,
+        ],
+    });
+    let id = asked_id(&written(&app, "ask_user", arguments.clone()).await);
+    let again = written(&app, "ask_user", arguments).await;
+    assert_eq!(asked_id(&again), id, "影響を添えた同じ質問も増やさない");
+    let state = h.state().await;
+    let item = state.attention.iter().find(|a| a.id == id).unwrap();
+    assert!(
+        item.ask.contains(
+            "- 「承認」 ファイル `docs/release.md` ／ 送り先 Slack #release ／ 費用 なし ／ 時間 約5分"
+        ),
+        "{}",
+        item.ask
+    );
+    assert!(!item.ask.contains("「却下」"), "{}", item.ask);
+    let display = item.display.as_ref().unwrap();
+    assert!(display.can_edit, "bot の質問は修正して答えられる");
+    assert!(display.one_tap, "そのまま選ぶのは1タップのまま");
+
+    // 直してほしいことが空なら断る。
+    let empty = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: Some("  ".into()),
+    });
+    error(answer(&h, &id, empty, "e").await, ApiErrorKind::Invalid).await;
+
+    let edited = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: Some("題を「12月の変更」にして".into()),
+    });
+    let closed: AttentionItem = read(answer(&h, &id, edited, "c").await).await;
+    assert_eq!(closed.status, AttentionStatus::Answered);
+    assert_eq!(
+        closed.display.unwrap().answer_summary.as_deref(),
+        Some("承認（修正：題を「12月の変更」にして）")
+    );
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("選んだもの: 承認"), "{told:?}");
+    assert!(told[0].contains("修正して承認"), "{told:?}");
+    assert!(
+        told[0].contains("選んだ案に添えて直してほしいこと:\n題を「12月の変更」にして"),
+        "{told:?}"
+    );
+}
+
+#[tokio::test]
+async fn dot_write_approved_with_edits_runs_the_edited_text_only() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let arguments = serde_json::json!({ "title": "設定の画面を作る", "body": "詳しく" });
+    let reply = written(&app, "create_issue", arguments).await;
+    assert_eq!(reply["status"], "awaiting_approval");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let item = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    let display = item.display.as_ref().unwrap();
+    assert!(display.can_edit);
+    let impact = display.impact.as_ref().unwrap();
+    assert_eq!(impact.destinations, ["GitHub の o/r に Issue を作る"]);
+    let preview = &item.permission.as_ref().unwrap().input_preview;
+    let mut input: serde_json::Value = serde_json::from_str(preview).unwrap();
+
+    // 文の欄のほか（作成先など）は直せない。以後も許可とも一緒に使えない。
+    let mut moved = input.clone();
+    moved["repo"] = serde_json::json!({ "owner": "x", "name": "y" });
+    let edit = |input: &serde_json::Value, remember| {
+        AttentionAnswer::Allow(AllowAnswer {
+            remember,
+            edited_input: Some(input.to_string()),
+            edited_risk: None,
+        })
+    };
+    error(
+        answer(&h, &id, edit(&moved, false), "m").await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    input["body"] = "直した本文".into();
+    error(
+        answer(&h, &id, edit(&input, true), "r").await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    assert!(h.github.state().issues.is_empty());
+
+    let closed: AttentionItem = read(answer(&h, &id, edit(&input, false), "a").await).await;
+    assert_eq!(closed.status, AttentionStatus::Answered);
+    assert_eq!(
+        closed.display.unwrap().answer_summary.as_deref(),
+        Some("許可（修正して）")
+    );
+    let issues = h.github.state().issues.clone();
+    assert_eq!(issues.len(), 1);
+    assert!(issues[0].starts_with("直した本文"), "{issues:?}");
+    let told = notices(&h);
+    assert!(told[0].1.contains("修正して承認"), "{told:?}");
+    assert!(told[0].1.contains("直した本文"), "{told:?}");
 }

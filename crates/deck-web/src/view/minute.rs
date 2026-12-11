@@ -49,5 +49,5 @@ pub fn current(skew: RwSignal<i64>) -> Signal<Timestamp> {
 
 /// 今の時刻（秒まで）を、サービスの時計に寄せたもの。反応しないので、読む所で [`current`] を追う。
 pub fn server_now(skew: RwSignal<i64>) -> Timestamp {
-    pulse::shift(now(), skew.get_untracked())
+    pulse::shift(now(), skew.try_get_untracked().unwrap_or(0))
 }

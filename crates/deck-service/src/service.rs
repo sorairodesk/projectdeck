@@ -40,6 +40,7 @@ mod attention_timeout;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod cloud;
+pub(crate) use cloud::is_cloud_ask;
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, TokenCheck,
@@ -49,11 +50,12 @@ mod doc_files;
 mod dot_go_ahead;
 pub(crate) use dot_go_ahead::is_dot_go;
 mod dot_questions;
+pub(crate) use dot_questions::{ask_impact_properties, is_dot_ask};
 mod dot_slack;
 pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
-pub(crate) use dot_writes::is_dot_write;
+pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use sessions::gh_env_for;
 mod ideas;
 mod merge_queue;
@@ -65,6 +67,7 @@ mod lane_lock;
 mod projects;
 mod reports;
 mod revive;
+mod said;
 mod send_queue;
 mod sessions;
 mod settings;
@@ -144,6 +147,8 @@ pub(crate) struct Inner {
     performed_dot_writes: HashSet<AttentionId>,
     /// 看板のカードに出す、セッションが最後に動いた時刻の覚え。
     moved: moved::MovedMemo,
+    /// スナップショットに出す、セッションごとの人に向けた最新の発言の覚え。
+    said: said::SaidMemo,
 }
 
 /// 出来事の購読。`backlog` を送ってから `live` を送る。重なりも抜けもない。
@@ -289,6 +294,7 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::Protocol(_)
         | AgentError::Draft(_)
         | AgentError::Review(_) => ApiErrorKind::Upstream,
+        AgentError::EditRefused(_) => ApiErrorKind::Invalid,
     };
     api_error(kind, error.to_string())
 }
@@ -566,6 +572,7 @@ impl Service {
                 handing_off: HashSet::new(),
                 performed_dot_writes: HashSet::new(),
                 moved: moved::MovedMemo::default(),
+                said: said::SaidMemo::default(),
             }),
             work_source: deps.work_source,
             works_fetched_at: Mutex::new(None),
@@ -1248,8 +1255,12 @@ impl Service {
     }
 }
 
+/// 「修正して承認」で添える直してほしいことの長さの上限（文字）。
+const EDITS_MAX_CHARS: usize = 4000;
+
 /// 答えの形が判断待ちの種類に合うかを確かめる。
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
+    check_edits(item, answer)?;
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),
@@ -1276,6 +1287,102 @@ fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), Ap
         }
         AttentionAnswer::Text(text) if text.text.trim().is_empty() => Err(invalid("本文が空")),
         AttentionAnswer::Text(_) | AttentionAnswer::Dismiss(_) => Ok(()),
+    }
+}
+
+/// 「修正して承認」の答え（`choice` の `edits`、`allow` の `edited_input`）を確かめる。直した答えを
+/// 頼んだ相手に渡せない判断待ち（[`crate::attention::can_edit`] が `false`）には使わせない。
+fn check_edits(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
+    let editable = || {
+        if crate::attention::can_edit(item) {
+            Ok(())
+        } else {
+            Err(invalid("この判断待ちは修正して答えられない"))
+        }
+    };
+    match answer {
+        AttentionAnswer::Choice(ChoiceAnswer {
+            edits: Some(edits), ..
+        }) => {
+            editable()?;
+            let edits = edits.trim();
+            if edits.is_empty() || edits.chars().count() > EDITS_MAX_CHARS {
+                return Err(invalid(format!(
+                    "edits（直してほしいこと）は 1〜{EDITS_MAX_CHARS} 文字にする"
+                )));
+            }
+            Ok(())
+        }
+        // 直した入力の段階は Deck が決めて記録する。答える側が付けるものではない。
+        AttentionAnswer::Allow(AllowAnswer {
+            edited_risk: Some(_),
+            ..
+        }) => Err(invalid(
+            "edited_risk は Deck が入れる欄で、答えるときには付けない",
+        )),
+        AttentionAnswer::Allow(AllowAnswer {
+            remember,
+            edited_input: Some(edited),
+            edited_risk: None,
+        }) => {
+            editable()?;
+            if *remember {
+                return Err(invalid("修正して許可するときは「以後も許可」を使えない"));
+            }
+            let Ok(serde_json::Value::Object(edited)) =
+                serde_json::from_str::<serde_json::Value>(edited)
+            else {
+                return Err(invalid("edited_input は JSON のオブジェクトにする"));
+            };
+            // 直せるのは見せた入力の値だけ。欄を足す・消す・型を変える修正は、見せていない操作
+            // （たとえば `dangerouslyDisableSandbox` を足す）になりうるので受けない。
+            let original = item
+                .permission
+                .as_ref()
+                .and_then(|p| serde_json::from_str::<serde_json::Value>(&p.input_preview).ok());
+            let Some(serde_json::Value::Object(original)) = original else {
+                return Err(invalid("この判断待ちは修正して答えられない"));
+            };
+            if same_shape_object(&original, &edited) {
+                Ok(())
+            } else {
+                Err(invalid(
+                    "直せるのは見せた入力の値だけ（欄を足す・消す・型を変えることはできない）。ほかを変えるときは拒否して出し直してもらってください",
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// 2つの JSON のオブジェクトが同じ欄を持ち、欄ごとの値の型が同じか。入れ子のオブジェクトは中まで、
+/// 配列は要素ごとに（要素の数は変えてよい）元のどれかの要素と同じ形かを見る。
+fn same_shape_object(
+    original: &serde_json::Map<String, serde_json::Value>,
+    edited: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    original.len() == edited.len()
+        && original.iter().all(|(key, before)| {
+            edited
+                .get(key)
+                .is_some_and(|after| same_shape(before, after))
+        })
+}
+
+fn same_shape(before: &serde_json::Value, after: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (before, after) {
+        (Value::Null, Value::Null)
+        | (Value::Bool(_), Value::Bool(_))
+        | (Value::Number(_), Value::Number(_))
+        | (Value::String(_), Value::String(_)) => true,
+        (Value::Object(before), Value::Object(after)) => same_shape_object(before, after),
+        // 要素の数は変えてよい（MultiEdit の edits を減らすなど）。直した要素はどれも、元のどれかの
+        // 要素と同じ形にする。
+        (Value::Array(before), Value::Array(after)) => after
+            .iter()
+            .all(|item| before.iter().any(|shown| same_shape(shown, item))),
+        _ => false,
     }
 }
 

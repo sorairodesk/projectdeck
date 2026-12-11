@@ -259,7 +259,11 @@ mod tests {
     }
 
     fn allow() -> Option<AttentionAnswer> {
-        Some(AttentionAnswer::Allow(AllowAnswer { remember: false }))
+        Some(AttentionAnswer::Allow(AllowAnswer {
+            remember: false,
+            edited_input: None,
+            edited_risk: None,
+        }))
     }
 
     fn deny() -> Option<AttentionAnswer> {

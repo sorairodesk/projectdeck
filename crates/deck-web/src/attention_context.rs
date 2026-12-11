@@ -178,6 +178,7 @@ mod tests {
                     seq: 1,
                 }),
             },
+            session: None,
         }
     }
 

@@ -52,8 +52,16 @@ impl Service {
                     return Err(internal("権限の確認にセッションがない"));
                 };
                 let decision = match &request.answer {
+                    // 修正して許可したときは、直した入力を CLI に返して行わせる（`check_answer` で
+                    // JSON のオブジェクトだと確かめてある）。
                     AttentionAnswer::Allow(allow) => PermissionDecision::Allow {
                         remember: allow.remember,
+                        updated_input: allow
+                            .edited_input
+                            .as_deref()
+                            .map(serde_json::from_str)
+                            .transpose()
+                            .map_err(|_| invalid("edited_input は JSON のオブジェクトにする"))?,
                     },
                     AttentionAnswer::Deny(deny) => PermissionDecision::Deny {
                         message: deny.message.clone(),

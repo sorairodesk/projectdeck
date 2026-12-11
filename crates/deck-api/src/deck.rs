@@ -6,8 +6,8 @@ use typeshare::typeshare;
 
 use crate::{
     AgentSession, AgentSettings, AttentionItem, Column, Detail, DotApproval, IdeaIssueSetting,
-    MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef, Rev, Tag,
-    Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
+    MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef, Rev,
+    SessionSaid, Tag, Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
 };
 
 /// 企画（上の層のカード）。
@@ -194,6 +194,12 @@ pub struct StateSnapshot {
     /// すべてと、終わった件の新しいもの（[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_reviews: Vec<PrReview>,
+    /// セッションごとの、人に向けた最新の発言（bot の返答と節目の知らせ、[`crate::said_seqs`] の決まり）。
+    /// 画面はこれと端末に覚えた既読の位置を比べて、未読の印を出す。Deck が持つセッションのうち、
+    /// 数える発言が1つでもあるものだけを入れる（観測しているだけのセッションは入れない）。
+    /// 出来事では届かないので、[`crate::DeckEvent::SessionUpdated`] などで全体を取り直したときに変わる。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub said: Vec<SessionSaid>,
 }
 
 /// [`StateSnapshot::merge_queue`] に入れる、終わった件の数。

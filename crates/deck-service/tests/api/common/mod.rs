@@ -1012,7 +1012,11 @@ pub async fn answer(h: &Harness, id: &AttentionId, answer: AttentionAnswer, k: &
 }
 
 pub fn allow() -> AttentionAnswer {
-    AttentionAnswer::Allow(AllowAnswer { remember: false })
+    AttentionAnswer::Allow(AllowAnswer {
+        remember: false,
+        edited_input: None,
+        edited_risk: None,
+    })
 }
 
 impl Harness {

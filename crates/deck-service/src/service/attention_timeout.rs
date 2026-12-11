@@ -240,7 +240,10 @@ impl Service {
                     self.answer_on_timeout(
                         runtime,
                         &item,
-                        AttentionAnswer::Choice(ChoiceAnswer { indexes }),
+                        AttentionAnswer::Choice(ChoiceAnswer {
+                            indexes,
+                            edits: None,
+                        }),
                     );
                 }
             }

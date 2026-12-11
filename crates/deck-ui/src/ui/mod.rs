@@ -562,7 +562,9 @@ mod tests {
         assert_eq!(
             press_allow(false),
             vec![AttentionAnswer::Allow(deck_api::AllowAnswer {
-                remember: false
+                remember: false,
+                edited_input: None,
+                edited_risk: None,
             })]
         );
         assert_eq!(press_allow(true), vec![]);
@@ -692,7 +694,10 @@ mod tests {
         app.model.answer(
             &mut app.client,
             &AttentionId("att-decision".into()),
-            AttentionAnswer::Choice(deck_api::ChoiceAnswer { indexes: vec![0] }),
+            AttentionAnswer::Choice(deck_api::ChoiceAnswer {
+                indexes: vec![0],
+                edits: None,
+            }),
             || IdempotencyKey("k".into()),
         );
         assert_shows(

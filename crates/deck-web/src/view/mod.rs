@@ -23,6 +23,7 @@ mod icon_panel;
 mod icons;
 mod idea_draft;
 mod ideas;
+mod insert_menu;
 mod kind_panel;
 mod load;
 mod markdown;
@@ -59,6 +60,7 @@ mod timeline_page;
 mod top;
 mod track_order;
 mod ui_pick;
+mod unread;
 mod vault;
 mod works;
 

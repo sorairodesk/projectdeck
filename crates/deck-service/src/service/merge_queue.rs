@@ -823,7 +823,7 @@ impl From<SourceError> for QueueError {
     }
 }
 
-mod notices;
+pub(super) mod notices;
 pub(crate) use notices::{NoticeMemory, WORK_GUIDE};
 mod prechecks;
 mod review;

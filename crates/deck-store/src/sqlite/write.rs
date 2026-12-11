@@ -677,10 +677,21 @@ fn insert_answer(
     let Some(answer) = answer else {
         return Ok(());
     };
+    let edited_allow;
     let (kind, body, remember, indexes) = match answer {
-        AttentionAnswer::Choice(a) => ("choice", None, None, a.indexes.as_slice()),
+        // 修正して選んだ・許可したときの中身は、種類と列を増やさずに `text` に入れる（前の版は
+        // `choice`・`allow` の `text` を読まないので、修正のない答えとして読める）。
+        AttentionAnswer::Choice(a) => ("choice", a.edits.as_deref(), None, a.indexes.as_slice()),
         AttentionAnswer::Text(a) => ("text", Some(a.text.as_str()), None, &[][..]),
-        AttentionAnswer::Allow(a) => ("allow", None, Some(a.remember), &[][..]),
+        AttentionAnswer::Allow(a) => {
+            // 直した入力の段階が見せた入力と違えば、段階を1行目に置く（直した入力は JSON のオブジェクトで
+            // `{` から始まるので、読むときに見分けられる）。
+            edited_allow = match (&a.edited_input, a.edited_risk) {
+                (Some(input), Some(risk)) => Some(format!("{}\n{input}", text(&risk)?)),
+                (input, _) => input.clone(),
+            };
+            ("allow", edited_allow.as_deref(), Some(a.remember), &[][..])
+        }
         AttentionAnswer::Deny(a) => ("deny", Some(a.message.as_str()), None, &[][..]),
         AttentionAnswer::Dismiss(a) => ("dismiss", a.reason.as_deref(), None, &[][..]),
     };

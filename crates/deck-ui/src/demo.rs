@@ -233,6 +233,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
             last_success_at: Some(before(now, 60)),
             message: None,
         }],
+        said: vec![],
     }
 }
 

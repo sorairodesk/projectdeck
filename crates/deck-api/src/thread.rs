@@ -162,6 +162,10 @@ pub struct ThreadListItem {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_media: Option<ReportMedia>,
     pub anchor: ThreadAnchor,
+    /// スレッドの会話のセッション（[`ThreadPage::session`]）。まだ会話していなければ省く。
+    /// 画面は [`crate::StateSnapshot::said`] と合わせて、会話の未読の印に使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
 }
 
 /// `GET /v2/projects/{project}/threads` の応答。新しい順。

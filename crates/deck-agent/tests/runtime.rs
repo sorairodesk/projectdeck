@@ -170,7 +170,10 @@ fn start_send_answer_interrupt_close() {
         .answer_permission(
             &started.id,
             "req-1",
-            PermissionDecision::Allow { remember: false },
+            PermissionDecision::Allow {
+                remember: false,
+                updated_input: None,
+            },
         )
         .unwrap();
     assert_eq!(
@@ -447,7 +450,10 @@ fn pool_keeps_a_permission_wait_and_queues_until_a_slot_opens() {
     pool.answer_permission(
         &first,
         "req-1",
-        PermissionDecision::Allow { remember: false },
+        PermissionDecision::Allow {
+            remember: false,
+            updated_input: None,
+        },
     )
     .unwrap();
     // first が待機になった回の drain で second も起きるので、second の出来事を直接待つ。

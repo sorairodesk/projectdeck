@@ -12,6 +12,7 @@ use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
 use crate::view::time::local_time;
+use crate::view::unread::{self as reads, NewMark};
 
 #[component]
 pub fn ThreadListPage(shared: Shared, project: ProjectId) -> impl IntoView {
@@ -75,6 +76,15 @@ fn ThreadRow(shared: Shared, thread: ThreadListItem) -> impl IntoView {
         })
     };
     let href = route::thread_href(&thread.id);
+    // まだ読んでいない投稿か、会話の bot の返答があれば、印を添える。
+    let fresh = {
+        let thread = thread.clone();
+        move || {
+            shared
+                .snapshot
+                .with(|s| reads::thread_is_new(s.as_ref(), &thread))
+        }
+    };
     let thumbnail = thread.latest_media.is_some().then(|| {
         route::api_path(
             ThreadRoute::GetThreadPostThumbnail,
@@ -89,7 +99,10 @@ fn ThreadRow(shared: Shared, thread: ThreadListItem) -> impl IntoView {
                     None => view! { <span class="thumb thumb-none" aria-hidden="true"></span> }.into_any(),
                 }}
                 <span class="thread-text">
-                    <span class="thread-name">{thread.title}</span>
+                    <span class="thread-name">
+                        {thread.title}
+                        {move || fresh().then(|| view! { " " <NewMark /> })}
+                    </span>
                     <span class="weak">
                         {channel}
                         {format!("{} 件 · {}", thread.post_count, local_time(thread.last_post_at))}

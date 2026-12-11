@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
-use crate::{cache, draft_store, mode, snooze};
+use crate::{cache, draft_store, mode, snooze, unread};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -152,31 +152,49 @@ pub fn stored_snoozes() -> Option<snooze::Snoozes> {
     }))
 }
 
-/// スヌーズ中の判断待ちを保存する。空なら消す。書けたら `true`。
+/// スヌーズ中の判断待ちを保存する。空なら消す。書けたら `true`（[`store_small`] の決まり）。
+pub fn store_snoozes(snoozes: &snooze::Snoozes) -> bool {
+    store_small(snooze::STORAGE_KEY, snoozes.encode().as_deref())
+}
+
+/// この端末の既読の位置。保存が無いもの、形が読めないものは空。保存先が使えない、読めないときは
+/// `None`（画面の中の表をそのまま使う）。
+pub fn stored_read_marks() -> Option<unread::ReadMarks> {
+    let raw = storage()?.get_item(unread::STORAGE_KEY).ok()?;
+    Some(raw.map_or_else(unread::ReadMarks::default, |raw| {
+        unread::ReadMarks::decode(&raw)
+    }))
+}
+
+/// 既読の位置を保存する。書けたら `true`（[`store_small`] の決まり）。
+pub fn store_read_marks(marks: &unread::ReadMarks) -> bool {
+    store_small(unread::STORAGE_KEY, marks.encode().as_deref())
+}
+
+/// 端末の小さな表（スヌーズ、既読の位置）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
 ///
 /// 書けないとき（容量切れ）は、下書きは消さない。前と比べて増える分を、前回保存した状態
 /// （[`cache::STORAGE_KEY`]、サービスから取り直せる）を消して空けられるときだけ、それを消して書き直す。
-/// それでも書けなければ諦める（画面の中のスヌーズは続け、開き直すと戻る）。
-pub fn store_snoozes(snoozes: &snooze::Snoozes) -> bool {
+/// それでも書けなければ諦める（画面の中の表は続け、開き直すと戻る）。
+fn store_small(key: &str, raw: Option<&str>) -> bool {
     let Some(storage) = storage() else {
         return false;
     };
-    let Some(raw) = snoozes.encode() else {
-        return storage.remove_item(snooze::STORAGE_KEY).is_ok();
+    let Some(raw) = raw else {
+        return storage.remove_item(key).is_ok();
     };
-    let write = || storage.set_item(snooze::STORAGE_KEY, &raw).is_ok();
+    let write = || storage.set_item(key, raw).is_ok();
     if write() {
         return true;
     }
     let old = storage
-        .get_item(snooze::STORAGE_KEY)
+        .get_item(key)
         .ok()
         .flatten()
-        .map_or(draft_store::units(snooze::STORAGE_KEY), |old| {
-            draft_store::units(snooze::STORAGE_KEY) + draft_store::units(&old)
+        .map_or(draft_store::units(key), |old| {
+            draft_store::units(key) + draft_store::units(&old)
         });
-    let need =
-        (draft_store::units(snooze::STORAGE_KEY) + draft_store::units(&raw)).saturating_sub(old);
+    let need = (draft_store::units(key) + draft_store::units(raw)).saturating_sub(old);
     let cached = storage
         .get_item(cache::STORAGE_KEY)
         .ok()

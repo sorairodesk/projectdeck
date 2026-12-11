@@ -12,6 +12,7 @@
   "deadline": "2026-12-02T08:00:00Z",
   "display": {
     "answer_summary": "提供元の ID のまま",
+    "can_edit": false,
     "can_remember": false,
     "kind_label": "決めてほしいこと",
     "one_tap": true,

@@ -38,3 +38,13 @@
 @media (max-width: 759px) {
   .composer-input, .composer-row > .composer-preview { max-height: var(--size-composer-max-narrow); }
 }
+/* 「挿入」メニュー（view/insert_menu.rs）。画面を狭めないよう既定は「挿入」だけを出して畳み、
+   開くとコードの囲み・引用のボタンを1行に並べる（折り返さない） */
+.insert-menu { display: flex; flex-wrap: nowrap; align-items: center; gap: var(--space-2); min-width: 0; }
+.insert-items { display: flex; flex-wrap: nowrap; gap: var(--space-2); }
+.insert-items[hidden] { display: none; }
+.insert-toggle[aria-expanded="true"] { border-color: var(--ink-subtle); }
+/* 指で触る画面では、押せる大きさ（--size-touch）を取る */
+@media (pointer: coarse), (max-width: 759px) {
+  .insert-menu button { min-height: var(--size-touch); min-width: var(--size-touch); }
+}

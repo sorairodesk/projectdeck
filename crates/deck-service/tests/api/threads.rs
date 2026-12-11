@@ -529,6 +529,17 @@ async fn a_thread_starts_from_a_message_and_talks_in_a_forked_session() {
     assert!(text.ends_with("続きを調べて"), "{text}");
     let page: ThreadPage = read(h.get(&path).await).await;
     assert_eq!(page.session, Some(first.session.clone()));
+    let list: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    let item = list
+        .threads
+        .iter()
+        .find(|t| t.id == created.thread)
+        .unwrap();
+    assert_eq!(
+        item.session,
+        Some(first.session.clone()),
+        "一覧でも会話が分かる"
+    );
 
     // 2回目は同じセッションに、本文だけを送る。同じ鍵の再送は送らない。
     for duplicate in [false, true] {

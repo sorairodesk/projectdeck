@@ -46,7 +46,11 @@ fn resolved(id: &str, answer: AttentionAnswer, wait: i64) -> DeckEvent {
 }
 
 fn allow() -> AttentionAnswer {
-    AttentionAnswer::Allow(AllowAnswer { remember: false })
+    AttentionAnswer::Allow(AllowAnswer {
+        remember: false,
+        edited_input: None,
+        edited_risk: None,
+    })
 }
 
 fn deny() -> AttentionAnswer {

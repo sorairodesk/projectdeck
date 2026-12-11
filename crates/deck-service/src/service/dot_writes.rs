@@ -15,7 +15,7 @@
 use std::hash::{BuildHasher, RandomState};
 
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::*;
 
@@ -368,8 +368,10 @@ fn dot_requester(
 fn dot_write_report(
     item: &AttentionItem,
     answer: &AttentionAnswer,
+    write: Option<&DotWrite>,
     closed: &Result<(AttentionItem, Option<Value>), ApiError>,
 ) -> String {
+    let edited = matches!(answer, AttentionAnswer::Allow(allow) if allow.edited_input.is_some());
     let outcome = match (answer, closed) {
         (_, Err(error)) => format!(
             "行えませんでした。理由: {}\n承認待ちは開いたままです。同じ操作を呼び直さないでください。",
@@ -382,15 +384,28 @@ fn dot_write_report(
             };
             format!("断られました。何も行っていません。理由: {reason}")
         }
-        (_, Ok((_, result))) => match result {
-            Some(result) => format!("許可され、行いました。{result}"),
-            None => "許可され、行いました。".into(),
-        },
+        (_, Ok((_, result))) => {
+            let verb = match edited {
+                true => "利用者が内容を直して許可し（修正して承認）、直した内容で行いました。",
+                false => "許可され、行いました。",
+            };
+            match result {
+                Some(result) => format!("{verb}{result}"),
+                None => verb.into(),
+            }
+        }
     };
-    let content = item
+    let shown = item
         .permission
         .as_ref()
         .map_or("", |p| p.input_preview.as_str());
+    // 直して許可したときは、行った（直した）内容を渡す。行えなかったときは、出した内容のまま。
+    let content = match (edited, write, closed) {
+        (true, Some(write), Ok(_)) => {
+            serde_json::to_string_pretty(write).unwrap_or_else(|_| shown.to_owned())
+        }
+        _ => shown.to_owned(),
+    };
     format!(
         "［Deck からの自動の知らせ］承認を頼んだ操作の結果です。\n頼んだこと: {}\n結果: {outcome}\n内容:\n{content}",
         item.ask
@@ -427,6 +442,82 @@ fn approval_id(now: Timestamp, preview: &str) -> AttentionId {
 
 /// `move_track` の理由の長さの上限（文字）。
 const MAX_REASON_CHARS: usize = 300;
+
+/// 「修正して許可」で利用者が直せる欄（操作ごと）。文の欄だけにし、行う先（企画・Track・セッション・
+/// リポジトリ）や種類は変えさせない。変えたいときは断って、bot に出し直してもらう。
+fn editable_fields(op: &str) -> &'static [&'static str] {
+    match op {
+        "create_track" => &["title"],
+        "move_track" => &["reason"],
+        "start_session" => &["prompt"],
+        "send_message" => &["text"],
+        "create_issue" => &["title", "body"],
+        _ => &[],
+    }
+}
+
+/// 承認待ちの内容（`input_preview`）に、利用者が直せる欄があるか。
+pub(crate) fn dot_write_editable(preview: &str) -> bool {
+    serde_json::from_str::<Value>(preview).is_ok_and(|value| {
+        value["op"].as_str().is_some_and(|op| {
+            editable_fields(op)
+                .iter()
+                .any(|field| value.get(*field).is_some_and(Value::is_string))
+        })
+    })
+}
+
+/// 利用者が直した内容（`edited_input`）を確かめて、行う書き込みにする。見せた内容（`preview`）と比べ、
+/// 直してよい欄（[`editable_fields`]）の文だけが違うことを確かめる。直した文は前後の空白を落とす。
+fn edited_write(preview: &str, edited: &str) -> Result<DotWrite, ApiError> {
+    let original: Map<String, Value> = serde_json::from_str(preview).map_err(internal)?;
+    let edited: Map<String, Value> = serde_json::from_str(edited)
+        .map_err(|_| invalid("edited_input は JSON のオブジェクトにする"))?;
+    let op = original.get("op").and_then(Value::as_str).unwrap_or("");
+    let fields = editable_fields(op);
+    if fields.is_empty() {
+        return Err(invalid("この bot の書き込みは直して許可できない"));
+    }
+    let allowed = || {
+        invalid(format!(
+            "直せるのは {} の文だけ。ほかを変えるときは拒否して bot に出し直してもらう",
+            fields.join("・")
+        ))
+    };
+    if edited.len() != original.len() || edited.keys().any(|key| !original.contains_key(key)) {
+        return Err(allowed());
+    }
+    let mut write = original.clone();
+    for (key, value) in edited {
+        if original.get(&key) == Some(&value) {
+            continue;
+        }
+        if !fields.contains(&key.as_str()) {
+            return Err(allowed());
+        }
+        let Some(text) = value.as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            return Err(invalid(format!("{key} は空でない文にする")));
+        };
+        // 理由は出したときと同じく、空白と改行を1つの空白にまとめる。
+        let normalized;
+        let text = if key == "reason" {
+            normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            normalized.as_str()
+        } else {
+            text
+        };
+        if key == "title" && text.contains('\n') {
+            return Err(invalid(format!("{key} は1行にする")));
+        }
+        if key == "reason" && text.chars().count() > MAX_REASON_CHARS {
+            return Err(invalid(format!(
+                "reason は {MAX_REASON_CHARS} 文字までにする"
+            )));
+        }
+        write.insert(key, Value::String(text.to_owned()));
+    }
+    serde_json::from_value(Value::Object(write)).map_err(internal)
+}
 
 fn done(mut value: Value) -> Value {
     value["status"] = "done".into();
@@ -967,13 +1058,17 @@ impl Service {
                     "bot の書き込みの承認は「以後も許可」に対応していない。以後も許可するときは、企画の承認の設定を「自動」にする",
                 ));
             }
-            AttentionAnswer::Allow(_) => {
+            AttentionAnswer::Allow(allow) => {
                 let preview = item
                     .permission
                     .as_ref()
                     .map(|p| p.input_preview.as_str())
                     .ok_or_else(|| internal("承認待ちに内容がない"))?;
-                Some(serde_json::from_str(preview).map_err(internal)?)
+                // 修正して許可したときは、直した文で行う（見せた内容のほかは変えさせない）。
+                Some(match &allow.edited_input {
+                    Some(edited) => edited_write(preview, edited)?,
+                    None => serde_json::from_str(preview).map_err(internal)?,
+                })
             }
             _ => None,
         };
@@ -981,7 +1076,7 @@ impl Service {
         drop(inner);
         let closed = self.close_dot_write(runtime, item.clone(), write.as_ref(), request, print);
         if let Some(coordinator) = requester {
-            let report = dot_write_report(&item, &request.answer, &closed);
+            let report = dot_write_report(&item, &request.answer, write.as_ref(), &closed);
             self.queue_dot_result(runtime, &coordinator, report);
         }
         closed.map(|(item, _)| item)
@@ -1264,5 +1359,46 @@ impl Service {
                 Err(internal("子プロセスを操作する書き込みではない"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edited_reason_is_folded_into_one_line_like_when_proposed() {
+        let preview = serde_json::to_string(&DotWrite::MoveTrack {
+            project: ProjectId("p".into()),
+            track: TrackId("t".into()),
+            title: "題".into(),
+            from: Column::Idea,
+            to: Column::Todo,
+            reason: Some("前の理由".into()),
+        })
+        .unwrap();
+        let mut edited: Value = serde_json::from_str(&preview).unwrap();
+        edited["reason"] = "  直した\n  理由 です  ".into();
+        let DotWrite::MoveTrack { reason, .. } =
+            edited_write(&preview, &edited.to_string()).unwrap()
+        else {
+            panic!("MoveTrack でない");
+        };
+        assert_eq!(reason.as_deref(), Some("直した 理由 です"));
+
+        // 題は1行のまま直す。
+        let preview = serde_json::to_string(&DotWrite::CreateTrack {
+            project: ProjectId("p".into()),
+            title: "題".into(),
+            column: Column::Idea,
+            priority: None,
+            tags: Vec::new(),
+            links: Vec::new(),
+            lanes: Vec::new(),
+        })
+        .unwrap();
+        let mut edited: Value = serde_json::from_str(&preview).unwrap();
+        edited["title"] = "2行の\n題".into();
+        assert!(edited_write(&preview, &edited.to_string()).is_err());
     }
 }

@@ -380,7 +380,7 @@ pub(crate) fn tools() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えは届かないので、しばらくしてから get_answers で確かめる。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。同じ問いでも premise が違えば別の問いとして開く（前の問いは残る）。前提が変わった問いは、replaces に前の問いの attention を付けて出し直すと前の問いを失効させ、応答の superseded に返す。",
+            "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えは届かないので、しばらくしてから get_answers で確かめる。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。同じ問いでも premise が違えば別の問いとして開く（前の問いは残る）。前提が変わった問いは、replaces に前の問いの attention を付けて出し直すと前の問いを失効させ、応答の superseded に返す。選択肢には impacts で案ごとの影響（触るファイル・外への送り先・費用・所要時間）を添えられる。利用者は案を選ぶときに直してほしいことを添えられ（修正して承認）、そのときは get_answers の answer.edits に入るので、出し直さずにそのとおり直して進める。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -405,6 +405,7 @@ pub(crate) fn tools() -> Value {
         for tool in items.iter_mut().filter(|t| t["name"] == "ask_user") {
             if let Some(properties) = tool["inputSchema"]["properties"].as_object_mut() {
                 properties.extend(crate::service::ask_timeout_properties());
+                properties.extend(crate::service::ask_impact_properties());
             }
         }
     }
