@@ -7,6 +7,9 @@
     "host_names": [
         "deck-server"
     ],
+    "tailscale_identity": {
+        "allowed_logins": []
+    },
     "host_id": "my-host",
     "worktree_root": "/path/to/worktrees",
     "cleanup_merged_worktrees": false,

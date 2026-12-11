@@ -11,9 +11,12 @@
 //!
 //! 調べないもの（このサービスでは起こらないため）:
 //!
-//! - 本人を示すヘッダー（`X-Forwarded-For`・`Tailscale-User-Login` など）を信じる組み合わせ。HTTP の層は
-//!   そうしたヘッダーを読まず、認証は API のトークン（[`crate::ApiToken`]）で行う。決めてある例外は
-//!   UI pick の5つのルート（4つの POST と `GET /v2/ui-pick/context`）で、`Origin` が企画の有効な mod に
+//! - 本人を示すヘッダー（`X-Forwarded-For` など）を信じる組み合わせ。HTTP の層はそうしたヘッダーを
+//!   読まず、認証は API のトークン（[`crate::ApiToken`]）で行う。例外の `Tailscale-User-Login` は、
+//!   `tailscale_identity` を書いたときだけ、確かに loopback の相手からの要求に限って読む
+//!   （[`crate::TailscaleIdentity::allows`]。入口の後ろでは入口の PROXY の行が要り、どの設定でも
+//!   loopback の外の相手は見出しで通らない。組み合わせの注意は [`check_tailscale_identity`] が出す）。
+//!   もう1つ決めてある例外は UI pick の5つのルート（4つの POST と `GET /v2/ui-pick/context`）で、`Origin` が企画の有効な mod に
 //!   あるオリジンと一致すればトークンなしで通す（`http/auth.rs` の `check_token`、README の
 //!   「セキュリティの前提と API のトークン」）。`Origin` はブラウザでないクライアントなら偽れるので、
 //!   この5つはサービスに届く相手ならだれでも呼べる。本人を示すヘッダーとは別の、README に書いた取り決め。
@@ -163,7 +166,44 @@ pub fn examine_with(config: &FileConfig, config_path: &Path, fs: &dyn Inspect) -
     check_paths(config, config_path, fs, &mut findings);
     check_permission_modes(config, &mut findings);
     check_host_names(config, &mut findings);
+    check_tailscale_identity(config, &mut findings);
     findings
+}
+
+/// Tailscale Serve の利用者の見出しで通す設定（#148）の組み合わせ。見出しを信じるのは確かに loopback の
+/// 相手からの要求だけ（[`crate::TailscaleIdentity::allows`]）なので断りはしないが、効かない・届き方が
+/// 想定と違う組み合わせには注意を出す。deckctl の本番は版の設定の `bind` を loopback にするので、入口の
+/// 待ち受けはここでは見ない（入口は loopback の外の待ち受けで受けた相手を PROXY の行で伝え、その要求の
+/// 見出しは信じない）。
+fn check_tailscale_identity(config: &FileConfig, findings: &mut Vec<Finding>) {
+    let Some(identity) = &config.tailscale_identity else {
+        return;
+    };
+    if !identity.enabled() {
+        return;
+    }
+    if config.api_token_file.is_none() {
+        findings.push(Finding::warn(
+            "tailscale_identity を書いたが api_token_file がない。トークンがなければ API に認証は\
+             かからないので、見出しで通す設定は何も変えない"
+                .into(),
+        ));
+    }
+    let open: Vec<String> = config
+        .bind
+        .iter()
+        .filter(|bind| !bind.ip().is_loopback())
+        .map(ToString::to_string)
+        .collect();
+    if !open.is_empty() {
+        findings.push(Finding::warn(format!(
+            "tailscale_identity を書いたのに {} でも待ち受ける。そこへ直接届いた要求の\
+             Tailscale-User-Login は信じず、トークンで確かめる。Tailscale Serve を使うなら bind は\
+             127.0.0.1 だけにし、tailnet へは tailscale serve で出す（README の「Tailscale Serve の利用者で\
+             認証する」）",
+            open.join("・")
+        )));
+    }
 }
 
 /// loopback の外で待ち受けるのに、API のトークンがない。100.64.0.0/10 は CGNAT と共用で、
@@ -462,6 +502,52 @@ mod tests {
 
     fn levels(findings: &[Finding]) -> Vec<Level> {
         findings.iter().map(|finding| finding.level).collect()
+    }
+
+    #[test]
+    fn tailscale_identity_warns_about_open_binds_and_a_missing_token() {
+        let with = |extra: serde_json::Value| {
+            let findings = examine_with(&config(extra), Path::new("/etc/deck.json"), &none());
+            levels(&findings)
+        };
+        let logins = serde_json::json!({"allowed_logins": ["alice@example.com"]});
+        // 書かない・空の一覧は何も言わない。
+        assert_eq!(with(serde_json::json!({})), []);
+        assert_eq!(
+            with(serde_json::json!({"tailscale_identity": {"allowed_logins": []}})),
+            []
+        );
+        // トークンがなければ効かない。
+        assert_eq!(
+            with(serde_json::json!({"tailscale_identity": logins})),
+            [Level::Warn]
+        );
+        assert_eq!(
+            with(serde_json::json!({
+                "tailscale_identity": logins, "api_token_file": "/etc/deck/token"
+            })),
+            []
+        );
+        // loopback の外でも待ち受けるなら注意する。
+        let findings = examine_with(
+            &config(serde_json::json!({
+                "tailscale_identity": logins, "api_token_file": "/etc/deck/token",
+                "bind": ["127.0.0.1:1", "100.64.1.2:18767"]
+            })),
+            Path::new("/etc/deck.json"),
+            &none(),
+        );
+        assert_eq!(levels(&findings), [Level::Warn]);
+        assert!(findings[0].message.contains("100.64.1.2:18767"));
+        // 文の途中に、行の続きの書き方を間違えた空白が入っていない。
+        let no_token = examine_with(
+            &config(serde_json::json!({"tailscale_identity": logins})),
+            Path::new("/etc/deck.json"),
+            &none(),
+        );
+        for finding in findings.iter().chain(&no_token) {
+            assert!(!finding.message.contains("  "), "{:?}", finding.message);
+        }
     }
 
     #[test]
