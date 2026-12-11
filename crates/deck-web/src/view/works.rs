@@ -4,14 +4,17 @@ use deck_api::{Column, ProjectId, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::base::Connection;
 use crate::cards::{self, BoardCard, column_class, column_key, column_label};
 use crate::client;
 use crate::markdown::safe_external;
+use crate::pulse::{PulseKind, PulseLine};
 use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
+use crate::view::minute;
 use crate::view::parts::{
     ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
     priority_chip, tag_row,
@@ -210,10 +213,18 @@ fn WorkColumn(
     picked: RwSignal<Column>,
 ) -> impl IntoView {
     let board = project.clone();
+    let minute = minute::current(shared.clock_skew);
     let tracks = Memo::new(move |_| {
+        // つながっている間は、観測の新しさはサービスの値を信じる（古くなれば出来事が来て取り直す）。
+        // 切れている間は、応答が古くなったら出来事が来なくても1分のうちに「観測できていない」に下げる。
+        let live = shared.connection.with(|c| matches!(c, Connection::Online));
+        minute.track();
         shared.snapshot.with(|s| {
             s.as_ref()
-                .map(|s| cards::board_cards(s, &board, column, now()))
+                .map(|s| {
+                    let now = minute::server_now(shared.clock_skew);
+                    cards::board_cards(s, &board, column, now, live)
+                })
                 .unwrap_or_default()
         })
     });
@@ -252,6 +263,18 @@ fn WorkColumn(
                 />
             </ul>
         </section>
+    }
+}
+
+/// 動きの様子の行の色を選ぶクラス。
+fn pulse_class(line: &PulseLine) -> &'static str {
+    match (line.kind, line.warn) {
+        (_, true) => "pulse-warn",
+        (PulseKind::Moving, false) => "pulse-moving",
+        (PulseKind::Waiting, false) => "pulse-waiting",
+        (PulseKind::Idle, false) => "pulse-idle",
+        (PulseKind::Unobserved, false) => "pulse-unobserved",
+        (PulseKind::Ended, false) => "pulse-ended",
     }
 }
 
@@ -434,6 +457,7 @@ fn TrackCardView(
         agent,
         tone,
         observed_at,
+        pulse,
         waiting,
         sessions,
         queue,
@@ -449,6 +473,10 @@ fn TrackCardView(
     };
     let observed =
         observed_at.map(|at| format!("観測 {}", cards::clock(at, now(), utc_offset_secs())));
+    // 最後の動きからの経過。文言は画面全体の「今」（1分ごと）で作り直す。
+    let minute = minute::current(shared.clock_skew);
+    let pulse = pulse.map(|pulse| Memo::new(move |_| pulse.line(column, waiting, minute.get())));
+    let stalled = move || pulse.is_some_and(|line| line.with(|l| l.warn));
     let key = id.clone();
     let key_docs = id.clone();
     // 案C の作業のカード：番号と題、札（Issue か PR、CI、判断待ち、キュー）、bot の今の様子を1行。
@@ -471,6 +499,15 @@ fn TrackCardView(
             <i class="dot"></i>
             {agent}
         </span>
+        {pulse.map(|line| view! {
+            <span
+                class=move || line.with(|l| format!("work-pulse {}", pulse_class(l)))
+                title=move || line.with(|l| l.note)
+                data-ui="work-pulse"
+            >
+                {move || line.with(|l| l.text.clone())}
+            </span>
+        })}
         {order_rows(order)}
     }
     .into_any();
@@ -522,7 +559,12 @@ fn TrackCardView(
     );
     view! {
         <li>
-            <div class=format!("plate work-card {tone}") data-ui="work-card" data-ui-key=key>
+            <div
+                class=format!("plate work-card {tone}")
+                class:stalled=stalled
+                data-ui="work-card"
+                data-ui-key=key
+            >
                 {selected.map(|selected| pick_check(id.clone(), selected))}
                 {body}
                 <span class="entries">

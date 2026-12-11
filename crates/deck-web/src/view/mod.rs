@@ -27,6 +27,7 @@ mod kind_panel;
 mod load;
 mod markdown;
 mod merge_queue;
+mod minute;
 mod mod_settings;
 mod models;
 mod nav;

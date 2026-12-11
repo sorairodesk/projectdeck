@@ -15,6 +15,7 @@ use crate::view::attention::AttentionPage;
 use crate::view::dot::DotPage;
 use crate::view::host_load::LoadPage;
 use crate::view::ideas::{IdeasPage, IdeasState};
+use crate::view::minute;
 use crate::view::models::ModelsPage;
 use crate::view::nav::{DeckNav, TabBar};
 use crate::view::orca::OrcaPage;
@@ -67,6 +68,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     let rail = RailState::new();
     // 1タップの答えの送る待ちの見張り。画面ごとの Owner の外（ここ）に付け、どの画面でも動かす。
     answer::install(shared.snapshot);
+    // 相対時刻のための、1分ごとに進む今。画面の外に1つだけ置き、どの画面からも読む。
+    minute::install();
     // 探す語。画面の外に持ち、開いた先から戻っても残す。
     let search_query = RwSignal::new(String::new());
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、
