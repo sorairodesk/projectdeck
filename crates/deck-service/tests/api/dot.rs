@@ -1433,8 +1433,11 @@ async fn manual_dot_writes_do_nothing_without_permission() {
     unchanged().await;
     let state = h.state().await;
     assert_eq!(state.attention.len(), 4);
-    for (item, (name, _)) in state.attention.iter().zip(&requests) {
+    for ((item, (name, _)), kind) in state.attention.iter().zip(&requests).zip(DotWriteKind::ALL) {
         assert_eq!(item.kind, AttentionKind::Permission);
+        // リスクの段階を添えるが、dot の書き込みは段階の設定で自動に答えない。
+        assert_eq!(item.risk, Some(kind.risk()), "{name}");
+        assert_eq!(item.by_policy, None, "{name}");
         let permission = item.permission.as_ref().unwrap();
         assert_eq!(permission.tool_name, format!("mcp__deck__{name}"));
         assert_eq!(permission.truncation, None, "全文を見せる");

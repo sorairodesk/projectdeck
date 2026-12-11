@@ -35,6 +35,7 @@ use crate::{Clock, DefaultModels, Devices, DotSettings, WorkspaceResolver};
 mod activity;
 mod attachments;
 mod attention;
+mod attention_stats;
 mod attention_timeout;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
@@ -477,7 +478,8 @@ fn timeline_of(
                 Some(_) => {}
             }
         }
-        DeckEvent::AttentionOpened(item) => lines.push(line(
+        // リスクの段階の設定で Deck が答えるものは、開いた行を出さず、答えた行に段階と道具を書く。
+        DeckEvent::AttentionOpened(item) if !item.is_by_policy() => lines.push(line(
             TimelineKind::AttentionOpened,
             format!("判断待ち: {}", item.ask),
             item.work.clone(),
@@ -485,9 +487,14 @@ fn timeline_of(
         )),
         DeckEvent::AttentionResolved(resolved) if resolved.status == AttentionStatus::Answered => {
             let item = inner.store.attention(&resolved.id)?;
+            let summary = if item.is_by_policy() {
+                policy_summary(&item, resolved.answer.as_ref())
+            } else {
+                format!("回答した: {}", item.ask)
+            };
             lines.push(line(
                 TimelineKind::AttentionAnswered,
-                format!("回答した: {}", item.ask),
+                summary,
                 item.work,
                 item.session,
             ));
@@ -495,6 +502,20 @@ fn timeline_of(
         _ => {}
     }
     Ok(lines)
+}
+
+/// リスクの段階の設定で Deck が答えた権限の確認の、全体の流れの1行（監査のため、段階と道具を書く）。
+fn policy_summary(item: &AttentionItem, answer: Option<&AttentionAnswer>) -> String {
+    let verb = match answer {
+        Some(AttentionAnswer::Deny(_)) => "自動で拒否した",
+        _ => "自動で許可した",
+    };
+    let tool = item
+        .permission
+        .as_ref()
+        .map_or("?", |permission| permission.tool_name.as_str());
+    let tier = item.risk.map_or("段階なし", RiskTier::label);
+    format!("{verb}: {tool}（{tier}、risk_policy）")
 }
 
 impl Service {
@@ -819,8 +840,32 @@ impl Service {
             self.queue_dirty.store(true, Ordering::SeqCst);
         }
         let now = self.clock.now();
+        // リスクの段階の設定で Deck が聞かずに答えた判断待ち。開いた出来事と閉じた出来事は続けて届く。
+        let by_policy: HashSet<&AttentionId> = events
+            .iter()
+            .filter_map(|event| match event {
+                DeckEvent::AttentionOpened(item) if item.is_by_policy() => Some(&item.id),
+                _ => None,
+            })
+            .collect();
         let mut inner = lock(&self.inner);
         for event in events.iter().cloned() {
+            let audited = match &event {
+                DeckEvent::AttentionOpened(item) => Some(&item.id),
+                DeckEvent::AttentionResolved(resolved) => Some(&resolved.id),
+                _ => None,
+            }
+            .filter(|id| by_policy.contains(id))
+            .map(|id| id.0.clone());
+            if let Some(id) = audited {
+                // CLI にはもう答えてあるので、記録できないと監査から抜ける。順は変えずに、目立つように残す。
+                if let Err(error) = self.record(&mut inner, now, event) {
+                    eprintln!(
+                        "deck-service: [!!! risk_policy 監査] Deck が自動で答えた権限の確認を記録できない（{id}、答えは CLI に送り済み）: {error}"
+                    );
+                }
+                continue;
+            }
             if matches!(event, DeckEvent::MessageDelta(_)) {
                 let envelope = EventEnvelope {
                     rev: self.rev(),

@@ -291,6 +291,8 @@ fn permission_attention() -> AttentionItem {
         premise: None,
         replaces: None,
         resolution: None,
+        risk: Some(RiskTier::ReversibleWrite),
+        by_policy: None,
         display: Some(AttentionDisplay {
             kind_label: "権限の確認".into(),
             title: "Edit の実行を許可しますか".into(),
@@ -324,6 +326,8 @@ fn decision_attention() -> AttentionItem {
         premise: Some("a1b2c3d".into()),
         replaces: None,
         resolution: None,
+        risk: None,
+        by_policy: None,
         display: Some(AttentionDisplay {
             kind_label: "決めてほしいこと".into(),
             title: "SessionId を提供元の ID のままにするか".into(),

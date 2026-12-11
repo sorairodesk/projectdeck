@@ -97,6 +97,7 @@ impl LaunchSpec {
             model: None,
             effort: None,
             permission_mode: None,
+            risk_policy: crate::RiskPolicy::default(),
             allowed_tools: Vec::new(),
             system_prompt_files: Vec::new(),
             session_id: None,

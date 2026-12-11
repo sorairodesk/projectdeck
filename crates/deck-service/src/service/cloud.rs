@@ -1116,6 +1116,8 @@ impl Service {
                         premise,
                         replaces,
                         resolution: None,
+                        risk: None,
+                        by_policy: None,
                         display: None,
                     };
                     events.push(DeckEvent::AttentionOpened(item));

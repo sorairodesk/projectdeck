@@ -96,6 +96,20 @@ pub(super) enum DotWrite {
 }
 
 impl DotWrite {
+    /// 承認待ちに添えるリスクの段階。Track を作る・動かすのは Deck の中の変更で戻せる
+    /// （[`DotWriteKind::risk`] と同じ）。作業を始める・送る・Issue を作る（GitHub に出る）・
+    /// マージキューに入れる（merge と本番投入）は戻せない。段階は添えるだけで、dot の書き込みは
+    /// `risk_policy` にかかわらず、企画の承認の設定と利用者の答えで決める。
+    fn risk(&self) -> RiskTier {
+        match self {
+            DotWrite::CreateTrack { .. } => DotWriteKind::CreateTrack.risk(),
+            DotWrite::MoveTrack { .. } => DotWriteKind::MoveTrack.risk(),
+            DotWrite::StartSession { .. } => DotWriteKind::StartSession.risk(),
+            DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
+            DotWrite::EnqueuePr { .. } | DotWrite::CreateIssue { .. } => RiskTier::Irreversible,
+        }
+    }
+
     /// Deck の保存だけを変える。残りは子プロセスを操作する。
     fn changes_track(&self) -> bool {
         matches!(
@@ -910,6 +924,8 @@ impl Service {
                     premise: None,
                     replaces: None,
                     resolution: None,
+                    risk: Some(write.risk()),
+                    by_policy: None,
                     display: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;

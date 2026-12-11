@@ -4,7 +4,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{AttentionId, BlockId, IdempotencyKey, SessionId, Timestamp, Truncation, WorkRef};
+use crate::{
+    AttentionId, BlockId, IdempotencyKey, RiskTier, SessionId, Timestamp, Truncation, WorkRef,
+};
 
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -195,12 +197,26 @@ pub struct AttentionItem {
     /// エージェントが閉じたときは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<AttentionResolution>,
+    /// 操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。
+    /// ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<RiskTier>,
+    /// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
+    /// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
+    /// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_policy: Option<bool>,
     /// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<AttentionDisplay>,
 }
 
 impl AttentionItem {
+    /// リスクの段階の設定で Deck が聞かずに答えたか。
+    pub fn is_by_policy(&self) -> bool {
+        self.by_policy == Some(true)
+    }
+
     /// 期限を過ぎたときに実際に行うこと。`proceed` は、推す選択肢が `options` の中にある `decision`
     /// のときだけで、ほか（権限の確認を含む）は `hold` にする。
     pub fn timeout_action(&self) -> TimeoutDefault {
@@ -303,6 +319,8 @@ mod tests {
             premise: None,
             replaces: None,
             resolution: None,
+            risk: None,
+            by_policy: None,
             display: None,
         }
     }
@@ -316,6 +334,8 @@ mod tests {
         assert_eq!(item.premise, None);
         assert_eq!(item.replaces, None);
         assert_eq!(item.resolution, None);
+        assert_eq!(item.risk, None);
+        assert_eq!(item.by_policy, None);
         let old = r#"{"id":"a","status":"answered","resolved_at":"2026-12-01T00:00:00Z"}"#;
         let resolved: AttentionResolved = serde_json::from_str(old).unwrap();
         assert_eq!(resolved.resolution, None);

@@ -546,6 +546,8 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         premise: None,
         replaces: None,
         resolution: None,
+        risk: None,
+        by_policy: None,
         display: None,
     };
     {

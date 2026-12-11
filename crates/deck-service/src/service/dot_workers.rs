@@ -647,8 +647,10 @@ impl Service {
                     },
                 ),
                 // dot の書き込みの承認待ちと、dot が開いた質問・頼みは、答えの知らせで伝わる。
+                // リスクの段階の設定で Deck がその場で答えた権限の確認は、止まっていないので知らせない。
                 DeckEvent::AttentionOpened(item)
-                    if !is_dot_write(&item.id)
+                    if !item.is_by_policy()
+                        && !is_dot_write(&item.id)
                         && !super::dot_questions::is_dot_ask(&item.id)
                         && !super::dot_go_ahead::is_dot_go(&item.id) =>
                 {

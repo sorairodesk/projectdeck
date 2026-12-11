@@ -1,0 +1,239 @@
+{
+  "$defs": {
+    "AttentionCounts": {
+      "description": "判断待ちの答え方の件数と、利用者が判断するまでの時間。\n\n「判断」（`decisions`）は利用者が答えたもの（`approved` + `denied`）だけで、期限切れ・失効・\nDeck が閉じたもの・自動で答えたものは入れない。",
+      "properties": {
+        "approval_percent": {
+          "description": "判断のうち許可した割合（%、切り捨て）。判断がなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "approved": {
+          "description": "利用者が許可したか、選んだか、答えたもの（allow・choice・text）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_approved": {
+          "description": "リスクの段階の設定で、Deck が聞かずに許可したもの。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "auto_denied": {
+          "description": "リスクの段階の設定で、Deck が聞かずに断ったもの。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "decisions": {
+          "description": "利用者の判断の数（`approved` + `denied`）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "denied": {
+          "description": "利用者が断ったか、取り下げたもの（deny・dismiss）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expired": {
+          "description": "期限が来て Deck が閉じたもの（`resolution` が `expired`）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "median_secs": {
+          "description": "開いてから利用者が判断するまでの秒数の中央値。判断がなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "open": {
+          "description": "まだ開いているもの。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "opened": {
+          "description": "数えた判断待ちの数（開いているものと、数えた範囲の閉じたもの）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "p90_secs": {
+          "description": "開いてから利用者が判断するまでの秒数の90パーセンタイル。判断がなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "superseded": {
+          "description": "前提が変わって失効させたもの（`resolution` が `superseded`）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "withdrawn": {
+          "description": "セッションが終わったなどで、答えずに Deck が閉じたもの。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "opened",
+        "open",
+        "approved",
+        "denied",
+        "expired",
+        "superseded",
+        "withdrawn",
+        "auto_approved",
+        "auto_denied",
+        "decisions"
+      ],
+      "type": "object"
+    },
+    "AttentionKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "review_request",
+            "blocked"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "permission",
+          "description": "ツールを使ってよいかの確認（stream-json の `can_use_tool`）。`permission` を持つ。",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "選択肢から決めてほしいこと。",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "自由に答える質問。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionKindStats": {
+      "description": "判断待ちの種類ごとの集計。",
+      "properties": {
+        "counts": {
+          "$ref": "#/$defs/AttentionCounts"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttentionKind"
+        }
+      },
+      "required": [
+        "kind",
+        "counts"
+      ],
+      "type": "object"
+    },
+    "RiskTier": {
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。",
+          "type": "string"
+        },
+        {
+          "const": "reversible_write",
+          "description": "元に戻せる書き込み（作業フォルダの中のファイルの編集、Deck の中の Track の変更など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "元に戻せない、または外へ出る操作（push、GitHub への書き込み、外への送信、作業フォルダの外の\n削除、作業を始める・指示を送るなど）。分からない操作もここに入れる。",
+          "type": "string"
+        }
+      ]
+    },
+    "RiskTierStats": {
+      "description": "リスクの段階ごとの集計。",
+      "properties": {
+        "counts": {
+          "$ref": "#/$defs/AttentionCounts"
+        },
+        "suggest_auto": {
+          "description": "形骸化した承認の合図。判断が [`SUGGEST_AUTO_MIN_DECISIONS`] 件以上で、許可が\n[`SUGGEST_AUTO_PERCENT`]% 以上のとき `true`。`irreversible` はいつも `false`。設定は変えない\n（変えるかは利用者が決める）。",
+          "type": "boolean"
+        },
+        "tier": {
+          "$ref": "#/$defs/RiskTier"
+        }
+      },
+      "required": [
+        "tier",
+        "counts",
+        "suggest_auto"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/attention-stats` の応答。保存した判断待ちから、そのたびに数える。",
+  "properties": {
+    "closed_counted": {
+      "description": "数えた閉じた判断待ちの数。閉じたのが新しいものから、Deck が設定で聞かずに答えたものと、\nそれ以外（利用者の判断など）を、それぞれ `closed_limit` 件までを数える（自動の答えが多くても、\n利用者の判断が数える範囲から押し出されない）。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "closed_limit": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "kinds": {
+      "description": "すべての判断待ちを種類ごとに。",
+      "items": {
+        "$ref": "#/$defs/AttentionKindStats"
+      },
+      "type": "array"
+    },
+    "tiers": {
+      "description": "[`RiskTier::ALL`] の順。`risk_policy` が効く判断待ち（作業用のセッションの権限の確認）だけを\n数える。段階を持たない判断待ちと、bot の書き込みの承認は入らない（`kinds` にだけ入る）。",
+      "items": {
+        "$ref": "#/$defs/RiskTierStats"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "generated_at",
+    "closed_counted",
+    "closed_limit",
+    "tiers",
+    "kinds"
+  ],
+  "title": "AttentionStats",
+  "type": "object"
+}

@@ -715,12 +715,12 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
              permission_tool_name, permission_tool_use_id, permission_input_preview,
              permission_shown_chars, permission_total_bytes, permission_blocked_path,
              permission_block_id, created_at, resolved_at, deadline, on_timeout, premise,
-             replaces)
+             replaces, risk, by_policy)
          VALUES (:id, :rev, :kind, :status, :ask, :multi_select, :recommended,
              :work_project, :work_owner, :work_repo, :work_issue, :session, :request_id,
              :tool_name, :tool_use_id, :input_preview, :shown_chars, :total_bytes,
              :blocked_path, :block_id, :created_at, :resolved_at, :deadline, :on_timeout,
-             :premise, :replaces)",
+             :premise, :replaces, :risk, :by_policy)",
         named_params! {
             ":id": item.id.0,
             ":rev": rev.0,
@@ -748,6 +748,8 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
             ":on_timeout": text(&item.on_timeout)?,
             ":premise": item.premise,
             ":replaces": item.replaces.as_ref().map(|r| r.0.as_str()),
+            ":risk": text_opt(item.risk.as_ref())?,
+            ":by_policy": item.by_policy,
         },
     )?;
     for (pos, label) in item.options.iter().enumerate() {

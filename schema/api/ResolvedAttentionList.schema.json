@@ -162,6 +162,13 @@
           "description": "何を聞いているか（画面にそのまま出す1〜2文）。",
           "type": "string"
         },
+        "by_policy": {
+          "description": "リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。\n開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。\n記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "created_at": {
           "$ref": "#/$defs/Timestamp"
         },
@@ -266,6 +273,17 @@
               "type": "null"
             }
           ]
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\nほかの判断待ちと、欄がない前の版の判断待ちは省く。"
         },
         "session": {
           "anyOf": [
@@ -473,6 +491,26 @@
         "name"
       ],
       "type": "object"
+    },
+    "RiskTier": {
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。",
+          "type": "string"
+        },
+        {
+          "const": "reversible_write",
+          "description": "元に戻せる書き込み（作業フォルダの中のファイルの編集、Deck の中の Track の変更など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "元に戻せない、または外へ出る操作（push、GitHub への書き込み、外への送信、作業フォルダの外の\n削除、作業を始める・指示を送るなど）。分からない操作もここに入れる。",
+          "type": "string"
+        }
+      ]
     },
     "SessionId": {
       "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",

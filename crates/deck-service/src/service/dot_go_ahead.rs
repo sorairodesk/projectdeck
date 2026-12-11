@@ -126,6 +126,8 @@ impl Service {
                     premise: None,
                     replaces: None,
                     resolution: None,
+                    risk: None,
+                    by_policy: None,
                     display: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;

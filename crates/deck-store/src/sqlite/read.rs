@@ -674,6 +674,9 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                 premise: row.get("premise")?,
                 replaces: row.get::<_, Option<String>>("replaces")?.map(AttentionId),
                 resolution: None,
+                // 知らない段階（後の版が足したもの）は、状態全体を読めなくせず、段階なしとして読む。
+                risk: parse_known(row.get("risk")?),
+                by_policy: row.get("by_policy")?,
                 display: None,
             })
         },
