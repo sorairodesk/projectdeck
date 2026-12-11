@@ -557,7 +557,11 @@ async fn dot_writes_run_directly_by_default() {
     let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
     assert!(text.contains(&track), "dot は作った Track を読める: {text}");
 
-    let to_todo = serde_json::json!({ "track": track, "column": "todo" });
+    // Idea から Todo に上げる（採用する）には、理由が要る。
+    let bare = serde_json::json!({ "track": track, "column": "todo" });
+    let (is_error, text) = tool(&app, "project-p", "move_track", bare).await;
+    assert!(is_error, "{text}");
+    let to_todo = serde_json::json!({ "track": track, "column": "todo", "reason": "優先度が高く、前の Track もない" });
     assert_eq!(
         written(&app, "move_track", to_todo.clone()).await["status"],
         "done"
@@ -1121,7 +1125,7 @@ async fn dot_approval_is_chosen_per_write_and_can_return_to_auto() {
     let created = written(&app, "create_track", serde_json::json!({ "title": "T" })).await;
     assert_eq!(created["status"], "done");
     let track = created["track"]["id"].clone();
-    let to_todo = serde_json::json!({ "track": track, "column": "todo" });
+    let to_todo = serde_json::json!({ "track": track, "column": "in_progress" });
     let reply = written(&app, "move_track", to_todo.clone()).await;
     assert_eq!(reply["status"], "awaiting_approval");
 
@@ -1142,6 +1146,55 @@ async fn dot_approval_is_chosen_per_write_and_can_return_to_auto() {
         ApiErrorKind::NotFound,
     )
     .await;
+}
+
+#[tokio::test]
+async fn the_dot_adopts_an_idea_without_asking_and_leaves_the_reason_in_the_thread() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    // 列の移動を「手動」にしていても、Idea から Todo への採用は承認を挟まない。
+    set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "採用候補" }),
+    )
+    .await;
+    let track = created["track"]["id"].as_str().unwrap().to_string();
+    let adopt = serde_json::json!({
+        "track": track,
+        "column": "todo",
+        "reason": "  利用者の目標に\n直結する  ",
+    });
+    assert_eq!(written(&app, "move_track", adopt).await["status"], "done");
+    let state = h.state().await;
+    assert!(state.attention.is_empty());
+    assert_eq!(card_by_id(&state, &track).track.column, Column::Todo);
+
+    let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    let thread = threads
+        .threads
+        .iter()
+        .find(|t| t.anchor.channel == ChannelRef::Track(TrackId(track.clone())))
+        .expect("Track のスレッドができる");
+    let page: ThreadPage = read(h.get(&format!("/v2/threads/{}", thread.id.0)).await).await;
+    let [post] = page.posts.as_slice() else {
+        panic!("理由は1件: {:?}", page.posts);
+    };
+    assert_eq!(
+        post.body,
+        "bot が採用と判断して、列を「Todo」に動かした：利用者の目標に 直結する\n違えば列を Idea に戻す（bot は上げ直さない）"
+    );
+
+    // ほかの列への移動は、これまでどおり承認を挟む。
+    let back = serde_json::json!({ "track": track, "column": "idea", "reason": "x" });
+    assert_eq!(
+        written(&app, "move_track", back).await["status"],
+        "awaiting_approval"
+    );
+    // 長すぎる理由は断る。
+    let long = serde_json::json!({ "track": track, "column": "done", "reason": "あ".repeat(301) });
+    let (is_error, text) = tool(&app, "project-p", "move_track", long).await;
+    assert!(is_error, "{text}");
 }
 
 #[tokio::test]
