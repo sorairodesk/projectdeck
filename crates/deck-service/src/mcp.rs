@@ -258,12 +258,13 @@ fn tools() -> Value {
         },
         {
             "name": "move_track",
-            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。{APPROVAL_NOTE}"),
+            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。Idea から Todo に上げる（採用する）のは利用者が決めるので、bot からは動かせない（断られる）。ほかの列の移動は{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "track": { "type": "string", "description": "Track の ID" },
                     "column": column_schema(),
+                    "reason": { "type": "string", "description": "動かした理由の1行（300文字まで）。渡すと Track のスレッドに書かれ、利用者が後から読める" },
                 },
                 "required": ["track", "column"],
             },

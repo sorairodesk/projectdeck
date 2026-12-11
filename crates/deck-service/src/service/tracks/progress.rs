@@ -88,7 +88,7 @@ fn rank(column: Column) -> u8 {
     }
 }
 
-fn column_name(column: Column) -> &'static str {
+pub(in crate::service) fn column_name(column: Column) -> &'static str {
     match column {
         Column::Idea => "Idea",
         Column::Todo => "Todo",
@@ -348,7 +348,7 @@ impl Service {
     }
 
     /// Track のスレッドに節目を書く。スレッドがなければ作る。
-    fn post_milestone(
+    pub(in crate::service) fn post_milestone(
         &self,
         state: &StoredState,
         track: &Track,

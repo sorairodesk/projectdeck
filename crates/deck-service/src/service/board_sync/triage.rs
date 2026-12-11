@@ -1,0 +1,119 @@
+//! 看板の整理。看板にない開いた Issue を看板に足す。利用者に聞かずに行う。
+//!
+//! 候補（Idea）から採用・未着手（Todo）へ上げるのは利用者の判断なので、ここでは列を前へ進めない。
+//!
+//! - 看板にない開いた Issue は看板に足す。Track につないでいれば Track の列、ほかは Idea（候補）。
+//!   「見送り」ラベルの Issue は足さない（Deck には「見送り」の列がない）。
+//! - 看板にある項目の列は変えない。列を書く待ちが残っている項目にも触らない。
+//! - GitHub Projects の取得が成功したあとだけ行う（看板にあるかを古い値で決めない）。
+//!   `github_projects_write` が `false` なら何もしない。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use deck_api::*;
+use deck_store::{BoardMove, BoardRef, StoreError, StoreWrite, StoredState};
+
+use super::super::{Service, lock};
+
+/// 見送りの判断を表す Issue のラベル。
+pub(crate) const DECLINED_LABEL: &str = "見送り";
+
+fn has_label(work: &WorkSummary, name: &str) -> bool {
+    work.tags.iter().any(|tag| tag.0 == name)
+}
+
+/// 今の記録から、看板に足す項目と列を決める。
+///
+/// `on_board` は看板にある項目と Status（空か読めない名前は `None`）、`pending` は列を書く待ちが
+/// 残っている項目。
+pub(super) fn plan(
+    state: &StoredState,
+    boards: &HashMap<ProjectId, BoardRef>,
+    on_board: &HashMap<(BoardRef, GitHubItem), Option<Column>>,
+    pending: &HashSet<(BoardRef, GitHubItem)>,
+) -> Vec<BoardMove> {
+    let mut moves = Vec::new();
+    let projects: BTreeMap<&ProjectId, &BoardRef> = boards.iter().collect();
+    for (project, board) in projects {
+        let tracks: Vec<&Track> = state
+            .tracks
+            .iter()
+            .filter(|t| &t.project == project && t.archived_at.is_none())
+            .collect();
+        let mut works: Vec<&WorkSummary> = state
+            .works
+            .iter()
+            .filter(|w| &w.work.project == project && w.column != Column::Done)
+            .filter(|w| !has_label(w, DECLINED_LABEL))
+            .collect();
+        works.sort_by_key(|w| {
+            (
+                w.work.repo.owner.clone(),
+                w.work.repo.name.clone(),
+                w.work.issue.0,
+            )
+        });
+        for work in works {
+            let item = GitHubItem::new(work.work.repo.clone(), work.work.issue);
+            let key = (board.clone(), item.clone());
+            if on_board.contains_key(&key) || pending.contains(&key) {
+                continue;
+            }
+            let column = tracks
+                .iter()
+                .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item)))
+                .map_or(Column::Idea, |t| t.column);
+            moves.push(BoardMove {
+                board: board.clone(),
+                item,
+                column,
+            });
+        }
+    }
+    moves
+}
+
+impl Service {
+    /// 看板の整理（[`plan`]）を行う。GitHub Projects の取得のあとに、定期の処理から呼ぶ。
+    pub fn triage_board(&self) -> Result<(), StoreError> {
+        if !self.github_projects_write || self.boards.is_empty() {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        let _sync = lock(&self.board_sync);
+        let mut inner = lock(&self.inner);
+        if inner.board_fetch.at.is_none() || inner.board_fetch.error.is_some() {
+            return Ok(());
+        }
+        let state = inner.store.state()?;
+        let on_board: HashMap<(BoardRef, GitHubItem), Option<Column>> = inner
+            .store
+            .board_items()?
+            .into_iter()
+            .map(|row| ((row.board, row.item), row.status))
+            .collect();
+        let pending: HashSet<(BoardRef, GitHubItem)> = inner
+            .store
+            .outbox()?
+            .into_iter()
+            .map(|entry| (entry.board, entry.item))
+            .collect();
+        let moves = plan(&state, &self.boards, &on_board, &pending);
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let rev = inner.store.write(
+            now,
+            StoreWrite {
+                events: Vec::new(),
+                moves,
+                response: None,
+            },
+        )?;
+        self.publish(&inner, rev, 0)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;
