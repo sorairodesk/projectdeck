@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use deck_api::*;
 use deck_store::{
-    DeckStore, EventsSince, LegacyClaudeLink, LegacyTarget, SqliteStore, StoreError, StoreLocation,
-    backup_database, import_legacy, restore_database,
+    DeckStore, EventsSince, LegacyClaudeLink, LegacyTarget, SchemaVersion, SqliteStore, StoreError,
+    StoreLocation, backup_database, drill_backup, import_legacy, place_backup, restore_database,
 };
 use rusqlite::Connection;
 
@@ -146,6 +146,129 @@ fn broken_or_foreign_backups_are_refused_without_creating_the_destination() {
         assert!(backup_database(source, &dir.path().join("backups")).is_err());
         assert!(!destination.exists());
     }
+}
+
+#[test]
+fn drill_restores_into_a_temporary_folder_and_leaves_the_backup_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let live = location(dir.path(), "live.sqlite3");
+    let mut store = SqliteStore::open(live.clone()).unwrap();
+    store.commit(at(), vec![project("前")]).unwrap();
+    let older = store.backup(at()).unwrap();
+    store.commit(at(), vec![project("後")]).unwrap();
+    let newer = store
+        .backup(Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap())
+        .unwrap();
+    let issued = store.state().unwrap().rev;
+    drop(store);
+    let before = std::fs::read(&older).unwrap();
+    let listed = files(&live.backup_dir);
+
+    let report = drill_backup(&older).unwrap();
+    assert_eq!(report.backup, older);
+    assert_eq!(report.projects, 1);
+    assert_eq!(report.works, 0);
+    assert_eq!(report.events, 1);
+    assert_eq!(report.backup_version, report.schema_version);
+    // 復元したあとの rev は、バックアップのあとに配ったものより大きい。
+    assert!(report.rev > issued);
+    // 写しは書き換えず、横にファイルも作らない。
+    assert_eq!(std::fs::read(&older).unwrap(), before);
+    assert_eq!(files(&live.backup_dir), listed);
+
+    // フォルダを渡すと、いちばん新しい写しを確かめる。
+    let report = drill_backup(&live.backup_dir).unwrap();
+    assert_eq!(report.backup, newer);
+    assert_eq!(report.events, 2);
+    assert_eq!(files(&live.backup_dir), listed);
+}
+
+#[test]
+fn drill_applies_the_migrations_like_the_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = location(dir.path(), "old.sqlite3");
+    drop(SqliteStore::create_up_to_version(old.clone(), 8).unwrap());
+    let backup = backup_database(&old.database, &old.backup_dir).unwrap();
+    let report = drill_backup(&backup).unwrap();
+    assert_eq!(report.backup_version, SchemaVersion(8));
+    assert!(report.schema_version > SchemaVersion(8));
+    assert_eq!(report.projects, 0);
+}
+
+#[test]
+fn place_copies_a_backup_under_the_same_name_without_overwriting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let live = location(dir.path(), "live.sqlite3");
+    let mut store = SqliteStore::open(live.clone()).unwrap();
+    store.commit(at(), vec![project("写す")]).unwrap();
+    drop(store);
+    let staging = dir.path().join("staging");
+    let staged = backup_database(&live.database, &staging).unwrap();
+    // 新しく作った写しの置き場所は持ち主だけが読める。
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&staging), 0o700);
+
+    let far = dir.path().join("nas/daily");
+    let placed = place_backup(&staged, &far).unwrap();
+    assert_eq!(placed.file_name(), staged.file_name());
+    assert_eq!(placed.parent(), Some(far.as_path()));
+    assert_eq!(mode(&far), 0o700);
+    assert_eq!(files(&far), std::slice::from_ref(&placed));
+    let report = drill_backup(&placed).unwrap();
+    assert_eq!(report.projects, 1);
+
+    // 同じ名前がもうあれば上書きしない。
+    let before = std::fs::read(&placed).unwrap();
+    assert!(matches!(
+        place_backup(&staged, &far),
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(std::fs::read(&placed).unwrap(), before);
+    // 写しの名前でないもの、Deck の保存先でないものは置かない。
+    let renamed = dir.path().join("copy.sqlite3");
+    std::fs::copy(&staged, &renamed).unwrap();
+    assert!(matches!(
+        place_backup(&renamed, &far),
+        Err(StoreError::Conflict(_))
+    ));
+    let foreign = dir.path().join("deck-20261201T000000Z.sqlite3");
+    Connection::open(&foreign)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(x)")
+        .unwrap();
+    assert!(place_backup(&foreign, &far).is_err());
+    assert_eq!(files(&far), [placed]);
+}
+
+#[test]
+fn drill_fails_on_a_broken_or_foreign_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let broken = dir.path().join("deck-20261201T000000Z.sqlite3");
+    std::fs::write(&broken, b"not a database").unwrap();
+    let foreign = dir.path().join("foreign.sqlite3");
+    Connection::open(&foreign)
+        .unwrap()
+        .execute_batch("CREATE TABLE t(x)")
+        .unwrap();
+    let old = dir.path().join("catalog.sqlite3");
+    write_old_catalog(&old, 2);
+    let empty = tempfile::tempdir().unwrap();
+    for source in [
+        &broken,
+        &foreign,
+        &old,
+        &dir.path().join("none.sqlite3"),
+        // 写しのないフォルダ。
+        &empty.path().to_path_buf(),
+    ] {
+        let before = std::fs::read(source).ok();
+        assert!(drill_backup(source).is_err(), "{source:?}");
+        assert_eq!(std::fs::read(source).ok(), before, "{source:?}");
+    }
+    // 壊れた写しがいちばん新しいフォルダも、確かめに失敗する。
+    assert!(drill_backup(dir.path()).is_err());
 }
 
 const OLD_PROJECT: &str = r#"{

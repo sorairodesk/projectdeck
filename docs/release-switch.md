@@ -30,8 +30,11 @@
 | `active.json` | 今の版と中継先。deckctl が書き、入口が読む |
 | `previous` | 1つ前の版の名前 |
 | `bin/deck-entry` | 入口のプログラム（入口を更新するときだけ置き換える） |
+| `bin/deckctl` | 定期のバックアップのユニットが呼ぶ deckctl（`deploy/deckctl` の写し） |
 | `releases/<版>/` | `bin/`（deck-service・deck-store-admin・deck-entry）、`site/web/`（画面）、`config.json`、`release.json`（版・`commit`・`repo`（`owner/name`）・作った時刻。マージキューは `repo` が同じリポジトリの件だけ、本番に入ったかを `commit` で見る。`repo` は `DECK_SOURCE_REPO` か origin の URL から読む） |
 | `backups/` | 切り替えの直前に取った保存先の写し |
+| `backups/daily/` | 定期のバックアップ（`deckctl backup`）の写し。`DECK_BACKUP_DIR` で別の場所にできる |
+| `backups/.staging/` | 定期のバックアップが、保存先を `DECK_BACKUP_DIR` へ写す前に置く一時の置き場所 |
 
 ## 初めての準備（1回だけ）
 
@@ -39,6 +42,7 @@
 2. 入口の設定 `entry.json` を作る。今までの待ち受け（`config.json` の `bind` と `cloud_mcp.bind`）と同じ場所を `listen` に書き、`active_file` に `DECK_HOME/active.json` を書く。
 3. [`deploy/systemd/`](../deploy/systemd/) の2つのユニットを `~/.config/systemd/user/` に置き、`systemctl --user daemon-reload`。`deck-service@.service` の `Environment` は今の本番のユニットに合わせる。ログアウト中も動かすには `loginctl enable-linger`。
 4. 最初の版を `deckctl install` で作り、その `bin/deck-entry` を `DECK_HOME/bin/` に置く。
+5. 定期のバックアップを有効にする（[定期のバックアップ](#定期のバックアップ)）。
 
 ## 毎回の手順
 
@@ -73,7 +77,93 @@ releases/<前の版>/bin/deck-store-admin restore <data_dir>/backups/deck-v<n>-<
 deploy/deckctl rollback
 ```
 
-写しから戻すと、写しのあとの書き込みは失われます。
+写しから戻すと、写しのあとの書き込みは失われます。定期のバックアップ（`DECK_BACKUP_DIR`、既定 `DECK_HOME/backups/daily/`）の `deck-<時刻>.sqlite3` からも同じ手順で戻せます。
+
+## 定期のバックアップ
+
+切り替えの前と移行の前の写しだけでは、ディスクの故障や誤操作に備えられません。1日1回、サービスを止めずに次を行います（`deckctl backup`）。
+
+1. 保存先 `<data_dir>/deck.sqlite3` を SQLite の Online Backup API で、一時の置き場所 `DECK_HOME/backups/.staging/` に写す（`deck-store-admin backup`）。動いている保存先のファイルを `cp` すると WAL を取りこぼすので、ファイルのコピーでは写しません。写す間は保存先の読むロックを持ち、サービスの書き込みを待たせるので、まず `data_dir` と同じディスク（の速い置き場所）に写して早く放します。`DECK_HOME` は `data_dir` と同じ、速いディスクに置きます。
+2. 一時の置き場所の写しを、同じ名前 `deck-<時刻>.sqlite3` で `DECK_BACKUP_DIR` に写す（`deck-store-admin place`）。置き場所が遅くても（NAS や外付けのディスク）、サービスは待たされません。
+3. SQLite の外にあるデータを `deck-files-<時刻>/` に写す（`deck-store-admin backup-files`）。写すものと写さないものは下の表のとおりです。
+4. 今作った写しを一時フォルダに復元し、サービスと同じように開けて（古い形なら移行も当てて）読めるかを確かめる（`deck-store-admin drill`）。
+5. 確かめに通ったら、古い写しを種類ごとに新しい `DECK_BACKUP_KEEP` 個（既定 14）だけ残して消す（`deck-store-admin prune`）。確かめに通らなければ消さずに失敗で終わるので、`systemctl --user list-units --failed` や `journalctl --user -u deck-backup` で気づけます。
+
+切り替えのロック（`DECK_HOME/.lock`）は、今の版を読んで 1 を終えるまでだけ持ちます。2 から先は、ロックの間に選んだ版の `deck-store-admin` で、ロックを放してから行うので、`deckctl switch` を長く待たせません（重なったときは、switch は「ほかの deckctl が切り替えかバックアップをしている」で断り、backup は switch が終わるのを最長10分待ちます）。
+
+写しはどれも新しい名前で置き、既存のファイルは上書きしません。写しと、新しく作る置き場所のフォルダは、持ち主だけが読めるように作ります（`umask 077`、フォルダは 0700。トークンなどが入ることがあるため）。写しの置き場所は、`data_dir` と別のディスク（外付けや NAS）にするのを勧めます。置き場所は、ハードリンク・symlink・unix の権限が使えるファイルシステム（ext4・btrfs・NFS など）にします。exFAT や FAT では、写しを置けない（ハードリンクで上書きせずに置くため）か、symlink や権限を写せません。
+
+残すのは数で決めるので、写せなかった日があっても古い写しは消えませんが、日付でそろうわけではありません。手で何度も走らせると、その分だけ残る日数が短くなります（14 個なら、1日に2回走らせた日が続くと 7 日分）。
+
+| `<data_dir>` の下 | 写すか | 理由 |
+|---|---|---|
+| `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置。ほかから作り直せない |
+| `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
+| `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
+| `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
+| `ssh/` | 写さない | 端末に入る SSH の鍵。鍵は写しに入れない。なくしたら作り直して端末に登録し直す |
+| `backups/` | 写さない | 移行の前の写しの置き場所 |
+
+表にない名前が `data_dir` にあると、`backup-files` が「知らない名前なので写していない」と出します。サービスに新しいデータの置き場所を足したら、`crates/deck-store/src/data_files.rs` の表にも足します。写すもの（`attachments/` など）が `data_dir` の直下で symlink（別のディスクを指す、など）なら、写さずに「symlink なので写していない」と出すので、指す先は別に守ります。その下の symlink は、指す先をたどらず symlink のまま写します。
+
+### 有効にする（1回だけ）
+
+```bash
+install -m 755 deploy/deckctl ~/.local/share/projectdeck-deploy/bin/deckctl
+cp deploy/systemd/deck-backup.service deploy/systemd/deck-backup.timer ~/.config/systemd/user/
+# 写しを別のディスクに置くなら、deck-backup.service の DECK_BACKUP_DIR を書く（DECK_HOME を変えたなら DECK_HOME も）
+systemctl --user daemon-reload
+systemctl --user enable --now deck-backup.timer
+systemctl --user start deck-backup.service      # 1回走らせて確かめる
+journalctl --user -u deck-backup -n 20
+```
+
+`deckctl backup` は今の版（`active.json`）の `deck-store-admin` を使い、切り替えの途中なら終わるまで待ちます（最長10分）。`deckctl` を更新したら、`DECK_HOME/bin/deckctl` も写し直します。
+
+途中で止まる（電源が落ちる、kill される）と、置き場所と `backups/.staging/` に書きかけ `.deck-partial-*` が残ります。次の `prune`（定期のバックアップの最後）が、1時間より前のものを消します。
+
+### 復元の確かめ（ドリル）
+
+定期のバックアップは毎回、今作った写しを確かめますが、手でも確かめられます。写しは読むだけで、一時フォルダ（`TMPDIR` の下の `.deck-partial-drill-*`）に戻して開き、終わったら消します。定期のバックアップは `TMPDIR` を `backups/.staging/` にします。
+
+```bash
+B=~/.local/share/projectdeck-deploy
+$B/releases/<今の版>/bin/deck-store-admin drill $B/backups/daily                       # いちばん新しい写し
+$B/releases/<今の版>/bin/deck-store-admin drill $B/backups/daily/deck-<時刻>.sqlite3   # 決めた写し
+# 復元を確かめた: …/deck-<時刻>.sqlite3 を一時フォルダに戻して開けた（形 v22 → v22、rev …、企画 5、作業 40、…）
+```
+
+形の版が「v21 → v22」のように変わるのは、古い写しをこの版が移行して開けたということです。開けなければ失敗で終わり（終了コードが 0 でない）、理由を出します。
+
+ときどき（月に1回ほど）は、写しを別の `data_dir` に戻して、待機の起動で画面まで確かめます。本番には触りません。
+
+```bash
+T=$(mktemp -d)
+$B/releases/<今の版>/bin/deck-store-admin restore $B/backups/daily/deck-<時刻>.sqlite3 $T/deck.sqlite3
+cp -a $B/backups/daily/deck-files-<時刻>/. $T/
+# 本番の設定を写し、data_dir を $T、bind と cloud_mcp.bind を空いたポート（例 127.0.0.1:18799）にして待機の起動
+$B/releases/<今の版>/bin/deck-service --standby <写した設定.json>
+```
+
+### DB の外のファイルを戻す
+
+保存先と同じく、サービスを止めてから戻します。今のファイルは消さずに脇へ動かしておきます。
+
+```bash
+systemctl --user stop deck-service@<今の版>
+mv <data_dir>/ideas <data_dir>/ideas.broken                      # 戻すものだけ
+cp -a $B/backups/daily/deck-files-<時刻>/ideas <data_dir>/
+systemctl --user start deck-service@<今の版>                     # 同じ版をまた起こす（入口はそのまま）
+```
+
+### 古い写しの片付け
+
+`prune` は、フォルダの直下の `deck-*.sqlite3`（名前の最後が時刻のもの）と `deck-files-<時刻>/` だけを、種類ごとに新しい順に数えて残し、それより古いものを消します。あわせて、途中で止まって残った書きかけ `.deck-partial-*` のうち1時間より前のものを消します。ほかのファイルとサブフォルダには触らず、残す数 0 は断ります。切り替えの直前の写し（`DECK_HOME/backups/`）は自動では片付けないので、たまったら手で片付けます。
+
+```bash
+$B/releases/<今の版>/bin/deck-store-admin prune $B/backups 10
+```
 
 ## 本番の設定で明示しておく欄
 
