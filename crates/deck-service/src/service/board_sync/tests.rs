@@ -566,7 +566,7 @@ fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet()
 
 /// 「採用」ラベルの Issue は Todo になり、看板にない Issue は看板に足す。書き込みを止めていれば何もしない。
 #[test]
-fn triage_moves_adopted_issues_to_todo_and_adds_missing_ones() {
+fn triage_adds_missing_issues_without_promoting_them() {
     let work = |issue: u32, labels: &[&str]| WorkSummary {
         work: WorkRef {
             project: ProjectId("deck".into()),
@@ -602,7 +602,8 @@ fn triage_moves_adopted_issues_to_todo_and_adds_missing_ones() {
     h.set_time(T0 + 10);
     h.service.triage_board().unwrap();
     h.service.send_board_moves().unwrap();
-    assert_eq!(h.written(), [(1, Column::Todo), (2, Column::Idea)]);
+    // 「採用」ラベルの #1 は看板の候補のまま。看板にない #2 だけ候補に足す。
+    assert_eq!(h.written(), [(2, Column::Idea)]);
     let state = lock(&h.service.inner).store.state().unwrap();
     let column_of = |n: u32| {
         state
@@ -611,12 +612,12 @@ fn triage_moves_adopted_issues_to_todo_and_adds_missing_ones() {
             .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item(n))))
             .map(|t| t.column)
     };
-    assert_eq!(column_of(1), Some(Column::Todo));
+    assert_eq!(column_of(1), Some(Column::Idea), "候補から上げるのは利用者");
     assert_eq!(column_of(3), Some(Column::Idea), "見送りは看板に足さない");
 
     // 同じ状態では、次の回に何もしない。
     h.sync();
     h.service.triage_board().unwrap();
     h.service.send_board_moves().unwrap();
-    assert_eq!(h.written().len(), 2);
+    assert_eq!(h.written().len(), 1);
 }
