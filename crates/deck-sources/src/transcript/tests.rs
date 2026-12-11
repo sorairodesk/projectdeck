@@ -2,7 +2,9 @@ use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
-use deck_api::{ContentBlock, Detail, MessagePageQuery, MessageRole, SessionId, Timestamp};
+use deck_api::{
+    BlockId, ContentBlock, Detail, MessagePageQuery, MessageRole, SessionId, Timestamp,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -203,6 +205,227 @@ fn reads_one_message_by_seq_only_at_a_line_start() {
     );
     assert_eq!(reader.message(&id(), second.seq + 1).unwrap(), None);
     assert_eq!(reader.message(&id(), u32::MAX).unwrap(), None);
+}
+
+fn image(data: &str) -> Value {
+    json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}})
+}
+
+#[test]
+fn serves_attachments_shown_in_the_conversation_by_their_block_id() {
+    let home = Home::new();
+    home.write(
+        ID,
+        &[
+            line(
+                "user",
+                json!([{"type":"text","text":"見て"}, image("QUJD")]),
+            ),
+            line(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_1",
+                        "content":[{"type":"text","text":"撮った"}, image("REVG"),
+                                   {"type":"image"}]}]),
+            ),
+            json!({"type":"user","isSidechain":true,"timestamp":"2026-12-01T09:30:00Z",
+                   "message":{"content":[image("SElK")]}})
+            .to_string(),
+        ],
+    );
+    let reader = home.reader();
+    let page = page(&reader, query(None, None, 10));
+    let ids: Vec<BlockId> = page
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ContentBlock::Attachment(a) => Some(a.block_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let second = page.messages[1].seq;
+    // ツールの結果の中の画像は、結果のあとに出す。本体のない画像は出さない。
+    assert_eq!(
+        ids,
+        [BlockId("0-1".into()), BlockId(format!("{second}-0-1"))]
+    );
+    assert!(matches!(
+        &page.messages[1].blocks[..],
+        [ContentBlock::ToolResult(_), ContentBlock::Attachment(_)]
+    ));
+    let got = |block: &str| reader.attachment(&id(), &BlockId(block.into())).unwrap();
+    assert_eq!(
+        got("0-1"),
+        Some(EncodedAttachment {
+            media_type: "image/png".into(),
+            data: "QUJD".into()
+        })
+    );
+    assert_eq!(got(&format!("{second}-0-1")).unwrap().data, "REVG");
+    // 出していない区切り、本体のない画像、文字の区切り、行の途中、サブエージェントの中は返さない。
+    let sidechain = page.messages.last().unwrap().seq + 1;
+    let line_end = second - 1;
+    for bad in [
+        "0-0".to_string(),
+        "0-2".into(),
+        format!("{second}-0-2"),
+        format!("{second}-0-0"),
+        format!("{second}-0"),
+        format!("{line_end}-1"),
+        format!("{sidechain}-0"),
+        "0-1-0".into(),
+        "0-1-x".into(),
+        "-1".into(),
+        "0--1".into(),
+        "../0-1".into(),
+        "0-1-0-0".into(),
+        String::new(),
+    ] {
+        assert_eq!(got(&bad), None, "{bad}");
+    }
+    // 記録の外のセッションや、壊れたセッションの ID も返さない。
+    let bad = SessionId("../11111111-1111-4111-8111-111111111111".into());
+    assert_eq!(
+        reader.attachment(&bad, &BlockId("0-1".into())).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn finds_attachments_of_owned_sessions_by_tool_call_or_message() {
+    let home = Home::new();
+    home.write(
+        ID,
+        &[
+            json!({"type":"user","uuid":"turn-1","timestamp":"2026-12-01T09:30:00Z",
+                   "message":{"content":[{"type":"text","text":"見て"}, image("QUJD"), image("REVG")]}})
+            .to_string(),
+            line(
+                "user",
+                json!([{"type":"tool_result","tool_use_id":"toolu_1",
+                        "content":[{"type":"text","text":"撮った"}, image("SElK")]}]),
+            ),
+        ],
+    );
+    let reader = home.reader();
+    let got = |block: &str| {
+        reader
+            .keyed_attachment(&id(), &BlockId(block.into()))
+            .unwrap()
+            .map(|a| a.data)
+    };
+    assert_eq!(got("turn-1:0").as_deref(), Some("QUJD"));
+    assert_eq!(got("turn-1:1").as_deref(), Some("REVG"));
+    assert_eq!(got("toolu_1:1").as_deref(), Some("SElK"));
+    for bad in [
+        "turn-1:2",
+        "toolu_1:0",
+        "toolu_1:9",
+        "toolu_2:1",
+        "toolu_1",
+        ":1",
+        "toolu_1:-1",
+        "\"toolu_1:1",
+        "u-1:0",
+    ] {
+        assert_eq!(got(bad), None, "{bad}");
+    }
+    let other = SessionId(OTHER.into());
+    assert_eq!(
+        reader
+            .keyed_attachment(&other, &BlockId("toolu_1:1".into()))
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn block_reads_the_line_once_and_branches_on_the_kind() {
+    let home = Home::new();
+    home.write(
+        ID,
+        &[
+            line(
+                "user",
+                json!([{"type":"text","text":"見て"}, image("QUJD"), image(""), {"type":"image"}]),
+            ),
+            line(
+                "assistant",
+                json!([{"type":"tool_use","id":"toolu_1","name":"Read","input":{"p":1}}]),
+            ),
+        ],
+    );
+    let reader = home.reader();
+    let page = page(&reader, query(None, None, 10));
+    // 本体のない画像は、発言の中でもツールの結果の中と同じく出さない。
+    assert!(matches!(
+        &page.messages[0].blocks[..],
+        [ContentBlock::Text(_), ContentBlock::Attachment(_)]
+    ));
+    let block = |block: String| reader.block(&id(), &BlockId(block)).unwrap();
+    assert_eq!(
+        block("0-1".into()),
+        Some(TranscriptBlock::Attachment(EncodedAttachment {
+            media_type: "image/png".into(),
+            data: "QUJD".into(),
+        }))
+    );
+    assert_eq!(
+        block("0-2".into()),
+        Some(TranscriptBlock::Message(page.messages[0].clone()))
+    );
+    let second = page.messages[1].clone();
+    assert_eq!(
+        block(format!("{}-0", second.seq)),
+        Some(TranscriptBlock::Message(second))
+    );
+    for bad in ["+0-1", "x-1", "", "5-0"] {
+        assert_eq!(block(bad.into()), None, "{bad}");
+    }
+}
+
+#[test]
+fn keyed_attachments_skip_sidechains_and_generic_words_and_remember_misses() {
+    let home = Home::new();
+    let turn = |uuid: &str, sidechain: bool, data: &str| {
+        json!({"type":"user","uuid":uuid,"isSidechain":sidechain,
+               "timestamp":"2026-12-01T09:30:00Z","message":{"content":[image(data)]}})
+        .to_string()
+    };
+    let thinking = json!({"type":"assistant","uuid":"a-1","timestamp":"2026-12-01T09:30:00Z",
+        "message":{"content":[{"type":"thinking","thinking":"…"}]}})
+    .to_string();
+    home.write(
+        ID,
+        &[
+            turn("turn-1", false, "QUJD"),
+            turn("turn-1", true, "REVG"),
+            thinking,
+        ],
+    );
+    let reader = home.reader();
+    let got = |block: &str| {
+        reader
+            .keyed_attachment(&id(), &BlockId(block.into()))
+            .unwrap()
+            .map(|a| a.data)
+    };
+    // サブエージェントの中の行は、鍵が同じでも見ない（その前の会話の行を返す）。
+    assert_eq!(got("turn-1:0").as_deref(), Some("QUJD"));
+    // `"type":"thinking"` のような一般の語は、鍵の行として扱わない。
+    assert_eq!(got("thinking:0"), None);
+    // 見つからなかった ID は、記録が伸びるまで探し直さない。伸びたら探し直す。
+    assert_eq!(got("turn-2:0"), None);
+    let missed = (
+        home.dir().join(format!("{ID}.jsonl")),
+        "turn-2:0".to_string(),
+    );
+    assert!(reader.misses.lock().unwrap().contains_key(&missed));
+    home.write(
+        ID,
+        &[turn("turn-1", false, "QUJD"), turn("turn-2", false, "SElK")],
+    );
+    assert_eq!(got("turn-2:0").as_deref(), Some("SElK"));
 }
 
 #[test]

@@ -122,8 +122,19 @@ pub fn router_with_orca(
                     return body_error_response(error, || too_large_message(route, limit));
                 }
             };
+            // 会話の記録から添付を読む要求は、同時に読む数を抑える（空くまで待つ）。
+            let slot = match route {
+                Route::Sessions(SessionRoute::GetBlock) => {
+                    match service.block_read_slots().acquire_owned().await {
+                        Ok(slot) => Some(slot),
+                        Err(error) => return error_response(internal(error.to_string())),
+                    }
+                }
+                _ => None,
+            };
             // 保存と子プロセスの操作は同期の処理なので、実行環境のスレッドを塞がないようにする。
             spawn_blocking(move || {
+                let _slot = slot;
                 let req = Req {
                     params: &params,
                     uri: &uri,

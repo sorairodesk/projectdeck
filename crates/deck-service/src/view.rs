@@ -96,7 +96,8 @@ pub(crate) fn work_detail(work: &mut WorkDetail, detail: Detail) {
     }
 }
 
-/// 発言の中から、省いた本文を探す。添付と思考の本文は保存していないので返せない。
+/// 発言の中から、省いた本文を探す。添付と思考の本文は保存していないので返せない（添付の本体は
+/// `Service::block_reply` が会話の記録から読む）。
 pub(crate) fn block_body(message: &ConversationMessage, id: &BlockId) -> Option<BlockBody> {
     message.blocks.iter().find_map(|block| {
         let (block_id, media_type, text) = match block {

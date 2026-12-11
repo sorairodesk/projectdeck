@@ -1,5 +1,7 @@
 //! セッションの読み取りと操作：会話、起動、fork、送信、中断、終了、紐づけ。
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use deck_agent::{AgentError, AgentRuntime, LaunchSpec, StartFrom};
 use deck_api::*;
 
@@ -8,6 +10,7 @@ use super::{
     is_ended, launch_spec, lock, not_found, page_limit, project_of, upstream,
 };
 use crate::{DeviceSettings, WorkHint, check_model, view};
+use deck_sources::TranscriptBlock;
 
 /// `owners` がすべて同じ設定のアカウントなら、そのフォルダを `GH_CONFIG_DIR` で渡す環境変数。
 /// そうでなければ空（サービスの環境の `gh` のまま）。アカウントが分かれて渡さないときは、設定した
@@ -52,6 +55,68 @@ pub(crate) fn gh_env_for<'a>(
     env
 }
 
+/// 会話の記録から添付の本体を同時に読む数。記録は数百 MB になり、本体は1つで十数 MB の base64 に
+/// なるので、画面が一度に多く求めても読む量とメモリを抑える。
+pub(crate) const CONCURRENT_BLOCK_READS: usize = 3;
+
+/// その種類のまま返す添付。ブラウザが画像として出せるものに限る（SVG は返さない）。それ以外は
+/// `application/octet-stream` で返す。
+const SHOWN_AS_IS: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// 会話に出した添付の本体（[`Service::block_reply`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlockAttachment {
+    /// 応答の `Content-Type`。
+    pub(crate) content_type: &'static str,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// `GET /v2/sessions/{session}/blocks/{block}` の答え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlockReply {
+    /// 添付の本体（JSON にせず、そのまま返す）。
+    Attachment(BlockAttachment),
+    /// 省いた本文。
+    Body(BlockBody),
+}
+
+/// 記録から読んだ base64 の本体を、元のバイト列にする。読めなければ 404。
+fn decode_attachment(
+    encoded: deck_sources::EncodedAttachment,
+    block: &BlockId,
+) -> Result<BlockAttachment, ApiError> {
+    let bytes = BASE64
+        .decode(encoded.data.trim())
+        .map_err(|_| not_found(format_args!("添付 {block}")))?;
+    Ok(BlockAttachment {
+        content_type: block_content_type(&encoded.media_type),
+        bytes,
+    })
+}
+
+/// 発言が `block` の ID の区切りを持つか。
+fn has_block(message: &ConversationMessage, block: &BlockId) -> bool {
+    message.blocks.iter().any(|shown| {
+        let id = match shown {
+            ContentBlock::ToolUse(tool) => Some(&tool.block_id),
+            ContentBlock::ToolResult(result) => Some(&result.block_id),
+            ContentBlock::Attachment(attachment) => Some(&attachment.block_id),
+            ContentBlock::Omitted(omitted) => omitted.block_id.as_ref(),
+            ContentBlock::Text(_) => None,
+        };
+        id == Some(block)
+    })
+}
+
+/// 記録に書かれた種類から、応答の `Content-Type` を決める。
+fn block_content_type(media_type: &str) -> &'static str {
+    let media_type = media_type.trim().to_ascii_lowercase();
+    SHOWN_AS_IS
+        .into_iter()
+        .find(|shown| *shown == media_type)
+        .unwrap_or("application/octet-stream")
+}
+
 /// 会話を保存ではなく、Claude Code の会話の記録から読むセッションか。Deck が持たないものは、
 /// 保存に発言がない。
 fn from_transcript(session: &AgentSession) -> bool {
@@ -93,23 +158,70 @@ impl Service {
         Ok(page)
     }
 
-    /// 省いた本文を、新しい発言からさかのぼって探す。
-    pub fn block(&self, session: &SessionId, block: &BlockId) -> Result<BlockBody, ApiError> {
-        let recorded = from_transcript(&self.find_session(&lock(&self.inner), session)?);
-        // 記録から読んだ本文の ID は「発言の seq-区切りの番号」なので、その1行だけを読む。
-        let seq = block
-            .0
-            .split_once('-')
-            .and_then(|(seq, _)| seq.parse().ok());
-        if let Some(seq) = seq.filter(|_| recorded)
-            && let Some(body) = self
-                .transcripts
-                .message(session, seq)
-                .map_err(upstream)?
-                .and_then(|message| view::block_body(&message, block))
-        {
-            return Ok(body);
+    /// 区切りを読む枠（[`CONCURRENT_BLOCK_READS`]）。HTTP の層が、読み始める前に空くまで待って取る。
+    pub(crate) fn block_read_slots(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        self.block_reads.clone()
+    }
+
+    /// 区切り1つ。添付（[`ContentBlock::Attachment`]）なら本体を、それ以外は省いた本文を返す。
+    ///
+    /// Deck は添付の本体を保存しない（出来事にも保存にも種類と大きさだけを持つ）。本体は Claude Code が
+    /// 書いた会話の記録（JSONL）に base64 で残っているので、そこから読む。観測しているだけのセッションは
+    /// 記録の行の位置から、Deck が持つセッションは deck-agent が付けた ID（ツールの呼び出しか発言の
+    /// UUID と番号）で記録を探す。ID はファイルの場所に使わない。
+    ///
+    /// 記録の1行が [`deck_sources::MAX_TRANSCRIPT_LINE`]（16 MiB）を超えると、その行は読み飛ばすので、
+    /// それより大きな添付（元の大きさで約 12 MiB を超える画像）は返せず 404 になる。
+    pub(crate) fn block_reply(
+        &self,
+        session: &SessionId,
+        block: &BlockId,
+    ) -> Result<BlockReply, ApiError> {
+        let found = self.find_session(&lock(&self.inner), session)?;
+        // 記録から読んだ区切りの ID は「発言の seq-区切りの番号」なので、その1行だけを1度読む。
+        // ファイルを読む間は、ロックを持たない。
+        if from_transcript(&found) {
+            match self.transcripts.block(session, block).map_err(upstream)? {
+                Some(TranscriptBlock::Attachment(encoded)) => {
+                    return Ok(BlockReply::Attachment(decode_attachment(encoded, block)?));
+                }
+                Some(TranscriptBlock::Message(message)) => {
+                    if let Some(body) = view::block_body(&message, block) {
+                        return Ok(BlockReply::Body(body));
+                    }
+                }
+                None => {}
+            }
         }
+        let Some(message) = self.stored_message_with(session, block)? else {
+            return Err(not_found(format_args!("本文 {block}")));
+        };
+        if let Some(body) = view::block_body(&message, block) {
+            return Ok(BlockReply::Body(body));
+        }
+        let attachment = message
+            .blocks
+            .iter()
+            .any(|shown| matches!(shown, ContentBlock::Attachment(a) if a.block_id == *block));
+        if attachment && found.provider == Provider::ClaudeCode && !from_transcript(&found) {
+            if let Some(encoded) = self
+                .transcripts
+                .keyed_attachment(session, block)
+                .map_err(upstream)?
+            {
+                return Ok(BlockReply::Attachment(decode_attachment(encoded, block)?));
+            }
+            return Err(not_found(format_args!("添付 {block}")));
+        }
+        Err(not_found(format_args!("本文 {block}")))
+    }
+
+    /// 保存の発言のうち、`block` の区切りを持つもの。新しい発言からさかのぼって探す。
+    fn stored_message_with(
+        &self,
+        session: &SessionId,
+        block: &BlockId,
+    ) -> Result<Option<ConversationMessage>, ApiError> {
         let inner = lock(&self.inner);
         let mut before = None;
         loop {
@@ -119,18 +231,17 @@ impl Service {
                 limit: MAX_PAGE,
                 detail: Detail::Full,
             };
-            let page = inner.store.messages(session, &query)?;
-            if let Some(body) = page
+            let mut page = inner.store.messages(session, &query)?;
+            before = page.messages.first().map(|message| message.seq);
+            if let Some(at) = page
                 .messages
                 .iter()
-                .rev()
-                .find_map(|message| view::block_body(message, block))
+                .rposition(|message| has_block(message, block))
             {
-                return Ok(body);
+                return Ok(Some(page.messages.swap_remove(at)));
             }
-            before = page.messages.first().map(|message| message.seq);
             if !page.has_more || before.is_none() {
-                return Err(not_found(format_args!("本文 {block}")));
+                return Ok(None);
             }
         }
     }

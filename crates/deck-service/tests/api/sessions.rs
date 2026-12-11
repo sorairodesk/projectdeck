@@ -564,6 +564,212 @@ async fn external_sessions_serve_messages_from_the_transcript() {
     .await;
 }
 
+/// 会話に出した添付の画像は、会話の記録から本体を読んで、その種類のまま返す（#80）。
+#[tokio::test]
+async fn attachment_blocks_serve_the_image_from_the_transcript() {
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    let h = harness();
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&"0123456789abcdef".repeat(4)).unwrap())
+        .unwrap();
+    let cookie = format!("{TOKEN_COOKIE}={}", "0123456789abcdef".repeat(4));
+    let get = |path: String| {
+        let cookie = cookie.clone();
+        let h = &h;
+        async move {
+            h.raw(
+                Request::get(path)
+                    .header(header::COOKIE, cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        }
+    };
+    let observed = session(ID, SessionState::Idle);
+    h.observe_external(vec![observed]);
+    // PNG の先頭と、SVG（画像として返さない）。
+    let png = b"\x89PNG\r\n\x1a\nfake".to_vec();
+    let encode = |bytes: &[u8]| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    let image = |media_type: &str, bytes: &[u8]| {
+        serde_json::json!({"type":"image","source":{"type":"base64","media_type":media_type,
+            "data":encode(bytes)}})
+    };
+    let first = serde_json::json!({"type":"user","timestamp":"2026-12-01T09:00:00Z",
+        "message":{"content":[{"type":"text","text":"見て"}, image("image/png", &png)]}})
+    .to_string();
+    let second = serde_json::json!({"type":"user","timestamp":"2026-12-01T09:00:01Z",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+            {"type":"text","text":"撮った"}, image("image/svg+xml", b"<svg/>")]}]}})
+    .to_string();
+    let dir = h.home.path().join(".claude/projects/-w");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("{ID}.jsonl")),
+        format!("{first}\n{second}\n"),
+    )
+    .unwrap();
+    let block = |id: &str| format!("/v2/sessions/{ID}/blocks/{id}");
+
+    // トークンがなければ断る（`<img>` は Cookie で読む）。
+    let refused = h.get(&block("0-1")).await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let page: MessagePage =
+        read(get(format!("/v2/sessions/{ID}/messages?limit=10&detail=full")).await).await;
+    let ids: Vec<String> = page
+        .messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ContentBlock::Attachment(a) => Some(a.block_id.0.clone()),
+            _ => None,
+        })
+        .collect();
+    let inner = format!("{}-0-1", first.len() + 1);
+    assert_eq!(ids, ["0-1".to_string(), inner.clone()]);
+
+    let ok = get(block("0-1")).await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let headers = ok.headers().clone();
+    assert_eq!(headers[header::CONTENT_TYPE], "image/png");
+    // 観測しているだけのセッションの ID は記録の中の位置で、書き直されると別の添付を指しうるので、
+    // immutable にせず、中身の ETag で確かめ直させる。
+    assert_eq!(headers[header::CACHE_CONTROL], "private, max-age=300");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert!(headers.get(header::CONTENT_DISPOSITION).is_none());
+    let etag = headers[header::ETAG].to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    assert_eq!(bytes(ok).await, png);
+    // 中身が同じなら、本体を送らずに 304。
+    let again = h
+        .raw(
+            Request::get(block("0-1"))
+                .header(header::COOKIE, cookie.clone())
+                .header(header::IF_NONE_MATCH, etag.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+    assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(again.headers()[header::ETAG], etag.as_str());
+    assert!(bytes(again).await.is_empty());
+
+    // 画像として出せない種類は、開かずに保存させる。
+    let svg = get(block(&inner)).await;
+    assert_eq!(svg.status(), StatusCode::OK);
+    assert_eq!(
+        svg.headers()[header::CONTENT_TYPE],
+        "application/octet-stream"
+    );
+    assert_eq!(svg.headers()[header::CONTENT_DISPOSITION], "attachment");
+    assert_eq!(bytes(svg).await, b"<svg/>");
+
+    // 添付でない区切りは、これまでどおり本文を JSON で返す。
+    let text: BlockBody = read(get(block(&format!("{}-0", first.len() + 1))).await).await;
+    assert_eq!(text.text, "撮った\n（画像）");
+
+    // 知らない ID、場所を指すような ID、知らないセッションは 404。
+    for path in [
+        block("0-2"),
+        block("0-9"),
+        block("999999-1"),
+        block("toolu_1:1"),
+        block("..%2F..%2F.credentials.json"),
+        block("%2Fetc%2Fpasswd"),
+        block("0-1-..%2F..%2Fx"),
+        format!("/v2/sessions/..%2F{ID}/blocks/0-1"),
+        "/v2/sessions/22222222-2222-4222-8222-222222222222/blocks/0-1".to_string(),
+    ] {
+        let response = get(path.clone()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+/// Deck が持つセッションの添付は、保存の発言で添付と分かったものだけ、記録の末尾から本体を探す。
+/// 添付でない区切りは、これまでどおり本文を返す（#80）。
+#[tokio::test]
+async fn owned_attachment_blocks_are_read_from_the_transcript() {
+    // 記録の名前にできるよう、ID は UUID の形にする。
+    let h = harness();
+    let mut started = session("33333333-3333-4333-8333-333333333333", SessionState::Idle);
+    started.ownership = Ownership::Owned(OwnedProcess { pid: 20_001 });
+    let owned = started.id.clone();
+    h.emit(vec![DeckEvent::SessionUpdated(started)]);
+    h.emit(vec![DeckEvent::MessageAppended(message(
+        &owned.0,
+        1,
+        vec![
+            ContentBlock::ToolResult(ToolResultBlock {
+                block_id: BlockId("toolu_1:result".into()),
+                tool_use_id: "toolu_1".into(),
+                is_error: false,
+                preview: "撮った".into(),
+                truncation: None,
+            }),
+            ContentBlock::Attachment(AttachmentBlock {
+                block_id: BlockId("toolu_1:1".into()),
+                media_type: "image/png".into(),
+                total_bytes: 3,
+            }),
+        ],
+    ))]);
+    let line = serde_json::json!({"type":"user","timestamp":"2026-12-01T09:00:00Z",
+        "message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+            {"type":"text","text":"撮った"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"QUJD"}}]}]}})
+    .to_string();
+    let dir = h.home.path().join(".claude/projects/-w");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{owned}.jsonl")), format!("{line}\n")).unwrap();
+
+    let ok = h
+        .get(&format!("/v2/sessions/{owned}/blocks/toolu_1:1"))
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(bytes(ok).await, b"ABC");
+    let body: BlockBody = read(
+        h.get(&format!("/v2/sessions/{owned}/blocks/toolu_1:result"))
+            .await,
+    )
+    .await;
+    assert_eq!(body.text, "撮った");
+    // 保存の発言にない ID は、記録を探さずに 404。
+    error(
+        h.get(&format!("/v2/sessions/{owned}/blocks/toolu_1:0"))
+            .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
+
+/// Deck が持つセッションの添付は、記録が見つからなければ 404（本体は保存していない）。
+#[tokio::test]
+async fn owned_attachment_blocks_without_a_transcript_are_not_found() {
+    let h = harness();
+    let owned = h.start(SessionRole::Work, "k").await.session.id;
+    h.emit(vec![DeckEvent::MessageAppended(message(
+        &owned.0,
+        1,
+        vec![ContentBlock::Attachment(AttachmentBlock {
+            block_id: BlockId("toolu_1:0".into()),
+            media_type: "image/png".into(),
+            total_bytes: 10,
+        })],
+    ))]);
+    for id in ["toolu_1:0", "toolu_1%3A0", "..%2Ftoolu_1:0"] {
+        error(
+            h.get(&format!("/v2/sessions/{owned}/blocks/{id}")).await,
+            ApiErrorKind::NotFound,
+        )
+        .await;
+    }
+}
+
 /// 除く名前の作業フォルダの外のセッションは、一覧にも出来事にも出さず、会話は 404 にする。
 /// 前の版が保存したものも隠す。
 #[tokio::test]

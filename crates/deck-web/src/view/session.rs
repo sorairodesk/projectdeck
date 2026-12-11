@@ -13,6 +13,7 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::attach;
 use crate::base::DataMode;
 use crate::chat::{self, PAGE_LIMIT};
 use crate::client;
@@ -21,12 +22,14 @@ use crate::route;
 use crate::sync::Shared;
 use crate::threads;
 use crate::unread;
+use crate::view::attach::ConversationImage;
 use crate::view::choices::chat_markdown_view;
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::markdown::markdown_view;
 use crate::view::notice_card::NoticeCard;
 use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::quote_reply::quote_button;
+use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_time, now};
 use crate::view::unread as reads;
@@ -595,10 +598,17 @@ pub(super) fn QuietGroup(
 }
 
 fn speaker(message: &ConversationMessage, assistant: &'static str) -> &'static str {
-    let only_results = message
+    // ツールの結果と、その中の画像（スクリーンショットなど）だけの発言は、利用者の発言ではない
+    // （deck-sources の記録の読み取りと同じ決まり）。
+    let only_results = message.blocks.iter().all(|block| {
+        matches!(
+            block,
+            ContentBlock::ToolResult(_) | ContentBlock::Attachment(_)
+        )
+    }) && message
         .blocks
         .iter()
-        .all(|block| matches!(block, ContentBlock::ToolResult(_)));
+        .any(|block| matches!(block, ContentBlock::ToolResult(_)));
     match message.role {
         MessageRole::User | MessageRole::System if only_results => "ツールの結果",
         MessageRole::User => "あなた",
@@ -651,7 +661,7 @@ pub(super) fn Message(
         <li class=role>
             <p class="meta">{meta}</p>
             {blocks}
-            <crate::view::attach::AttachmentThumbs attachments=message.attachments.clone() />
+            <crate::view::attach::AttachmentThumbs attachments=message.attachments.clone() saver=saver_signal(shared) />
             {origin.map(|seq| {
                 let mine = message.role == MessageRole::User;
                 view! {
@@ -720,14 +730,52 @@ fn block_view(shared: Shared, session: StoredValue<SessionId>, block: &ContentBl
             />
         }
         .into_any(),
-        ContentBlock::Attachment(file) => view! {
-            <p class="weak">
-                {format!("添付（{}、{}）は Web では開けません。", file.media_type, chat::size_label(file.total_bytes))}
-            </p>
+        ContentBlock::Attachment(file) => {
+            if !attach::shows_inline(&file.media_type) {
+                let note = attach::unavailable_note(&file.media_type, file.total_bytes);
+                return view! { <p class="weak">{note}</p> }.into_any();
+            }
+            let Some(session) = session.try_get_value() else {
+                return ().into_any();
+            };
+            // 読み込んでも高さが変わらない箱に出す（下へ送った会話が、画像の読み込みで押し上がらない）。
+            view! {
+                <div class="attach-thumbs attach-session">
+                    <ConversationImage
+                        src=attach::block_path(&session, &file.block_id)
+                        alt=attach::image_alt("会話の画像", &file.media_type, Some(file.total_bytes))
+                        load_label=attach::load_label("画像", Some(file.total_bytes))
+                        failed_note="画像を読み込めませんでした。".to_string()
+                        saver=saver_signal(shared)
+                    />
+                </div>
+            }
+            .into_any()
         }
-        .into_any(),
+        // 省データで省いた添付。種類が分からないので、押してから取り、画像でなければ案内にする。
         ContentBlock::Omitted(omitted) if omitted.reason == OmitReason::Detail => {
-            view! { <p class="weak">"添付があります（本文は取得していません）。"</p> }.into_any()
+            match &omitted.block_id {
+                Some(block_id) => {
+                    let Some(session) = session.try_get_value() else {
+                        return ().into_any();
+                    };
+                    view! {
+                        <div class="attach-thumbs attach-session">
+                            <ConversationImage
+                                src=attach::block_path(&session, block_id)
+                                alt="会話の添付".to_string()
+                                load_label=attach::load_label("添付", None)
+                                failed_note="読み込めませんでした（画像でない添付は Web では開けません）。"
+                                    .to_string()
+                                saver=saver_signal(shared)
+                            />
+                        </div>
+                    }
+                    .into_any()
+                }
+                None => view! { <p class="weak">"添付があります（本文は取得していません）。"</p> }
+                    .into_any(),
+            }
         }
         ContentBlock::Omitted(_) => ().into_any(),
     }

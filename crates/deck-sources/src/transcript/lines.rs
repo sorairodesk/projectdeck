@@ -17,6 +17,9 @@ pub(super) struct Line {
 /// `[0, end)` の行を、後ろから順に返す。`end` が行の途中なら、その切れ端も1行として返す。
 pub(super) struct ReverseLines<R> {
     reader: R,
+    /// ここより前は読まない（[`ReverseLines::between`]）。ここが行の途中なら、そこからの切れ端を
+    /// 最後の1行として返す。
+    floor: u64,
     /// `buf` の先頭のファイル内の位置。
     start: u64,
     /// まだ返していない `[start, …)`。
@@ -29,9 +32,17 @@ impl<R: Read + Seek> ReverseLines<R> {
         Self::with_max(reader, end, MAX_LINE)
     }
 
+    /// `[floor, end)` の行を、後ろから順に返す。読む量を `end - floor` までに抑える。
+    pub fn between(reader: R, floor: u64, end: u64) -> Self {
+        let mut lines = Self::new(reader, end);
+        lines.floor = floor.min(end);
+        lines
+    }
+
     fn with_max(reader: R, end: u64, max_line: usize) -> Self {
         Self {
             reader,
+            floor: 0,
             start: end,
             buf: Vec::new(),
             max_line,
@@ -40,7 +51,7 @@ impl<R: Read + Seek> ReverseLines<R> {
 
     /// `size` バイト前まで読んで返す。
     fn read_before(&mut self, size: usize) -> io::Result<Vec<u8>> {
-        let size = (size as u64).min(self.start);
+        let size = (size as u64).min(self.start - self.floor);
         self.start -= size;
         self.reader.seek(SeekFrom::Start(self.start))?;
         let mut chunk = vec![0; size as usize];
@@ -51,7 +62,7 @@ impl<R: Read + Seek> ReverseLines<R> {
     /// 長すぎる行の先頭まで、中身を持たずに戻る。改行より前は `buf` に残す。
     fn skip_long_line(&mut self) -> io::Result<()> {
         self.buf.clear();
-        while self.start > 0 {
+        while self.start > self.floor {
             let mut chunk = self.read_before(CHUNK)?;
             if let Some(newline) = chunk.iter().rposition(|&b| b == b'\n') {
                 chunk.truncate(newline + 1);
@@ -65,7 +76,7 @@ impl<R: Read + Seek> ReverseLines<R> {
     fn next_line(&mut self) -> io::Result<Option<Line>> {
         loop {
             if self.buf.is_empty() {
-                if self.start == 0 {
+                if self.start == self.floor {
                     return Ok(None);
                 }
                 self.buf = self.read_before(CHUNK)?;
@@ -74,7 +85,7 @@ impl<R: Read + Seek> ReverseLines<R> {
             let newline = self.buf[..end].iter().rposition(|&b| b == b'\n');
             let from = match newline {
                 Some(newline) => newline + 1,
-                None if self.start == 0 => 0,
+                None if self.start == self.floor => 0,
                 None if end > self.max_line => {
                     self.skip_long_line()?;
                     continue;
@@ -219,6 +230,20 @@ mod tests {
         let back = reverse(data.as_bytes(), data.len() as u64, MAX_LINE);
         assert_eq!(back.len(), 3);
         assert_eq!(back[1], (2, long));
+    }
+
+    #[test]
+    fn between_stops_at_the_floor() {
+        let data = b"aa\nbb\ncc\n";
+        let lines: Vec<_> = ReverseLines::between(Cursor::new(&data[..]), 4, data.len() as u64)
+            .map(|line| text(&line.unwrap()))
+            .collect();
+        // 床が行の途中なら、そこからの切れ端を返す。
+        assert_eq!(lines, expect(&[(6, "cc"), (4, "b")]));
+        let lines: Vec<_> = ReverseLines::between(Cursor::new(&data[..]), 3, data.len() as u64)
+            .map(|line| text(&line.unwrap()))
+            .collect();
+        assert_eq!(lines, expect(&[(6, "cc"), (3, "bb")]));
     }
 
     #[test]

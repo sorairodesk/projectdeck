@@ -56,7 +56,7 @@ pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
-pub(crate) use sessions::gh_env_for;
+pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
 mod ideas;
 mod merge_queue;
 mod moved;
@@ -240,6 +240,8 @@ pub struct Service {
     pub(crate) stopping: AtomicBool,
     /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
+    /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
+    block_reads: Arc<tokio::sync::Semaphore>,
 }
 
 /// 要求による取得で、前回の取得からこの秒数がたつまでは取り直さない。
@@ -621,6 +623,9 @@ impl Service {
             queue_retry: Mutex::default(),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
+            block_reads: Arc::new(tokio::sync::Semaphore::new(
+                sessions::CONCURRENT_BLOCK_READS,
+            )),
         };
         service.forget_owned_processes()?;
         service.open_coordinators()?;
