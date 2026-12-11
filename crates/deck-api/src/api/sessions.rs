@@ -34,6 +34,11 @@ lane_routes! {
         /// 本文なし → [`crate::SessionResponse`]。Deck が持つプロセスを終わらせる（会話の記録は残る）。
         /// 観測しているだけのセッションには `forbidden`。
         CloseSession = (Post, "/v2/sessions/{session}/close", "close_session"),
+        /// → [`crate::SessionDiff`]。Deck が持つ作業用のセッションの worktree の、起点のブランチとの
+        /// 分かれ目からの変更（コミット済み・未コミット・追跡していないテキストのファイル）。読むだけで、
+        /// 上限で切ったところは `truncated` で示す。サービスの PC の worktree だけを読み、ほかの端末で
+        /// 動くセッション、会話用・統括のセッション、観測しているだけのセッションには `forbidden`。
+        GetSessionDiff = (Get, "/v2/sessions/{session}/diff", "get_session_diff"),
         /// [`crate::BindingRequest`] → [`crate::WorkBinding`]。既存のセッション（観測しているだけのものも）を
         /// 企画・作業に紐づける。
         AddBinding = (Post, "/v2/bindings", "add_binding"),

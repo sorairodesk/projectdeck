@@ -46,6 +46,8 @@ pub use cloud::{
     CloudReads, CommandLauncher, TokenCheck,
 };
 mod devices;
+mod diff;
+pub use diff::DiffPlaces;
 mod doc_files;
 mod dot_go_ahead;
 pub(crate) use dot_go_ahead::is_dot_go;
@@ -210,6 +212,8 @@ pub struct Service {
     board_sync: Mutex<()>,
     /// マージキュー。設定がなければ空のまま。
     merge_queue: std::sync::OnceLock<merge_queue::MergeQueue>,
+    /// 変更（diff）を読んでよい場所と、リポジトリごとの起点。設定しなければ変更は読まない。
+    diff_places: std::sync::OnceLock<diff::DiffPlaces>,
     /// クラウド接続。config.json の `cloud_mcp` がなければ空のまま。
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
@@ -243,7 +247,12 @@ pub struct Service {
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
+    /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
+    diff_reads: Arc<tokio::sync::Semaphore>,
 }
+
+/// worktree の変更（`git diff`）を同時に読む数。
+const CONCURRENT_DIFF_READS: usize = 2;
 
 /// 要求による取得で、前回の取得からこの秒数がたつまでは取り直さない。
 const REFRESH_MIN_SECS: i64 = 60;
@@ -610,6 +619,7 @@ impl Service {
             board_reader: deps.board_reader,
             board_sync: Mutex::default(),
             merge_queue: std::sync::OnceLock::new(),
+            diff_places: std::sync::OnceLock::new(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             host_monitor: std::sync::OnceLock::new(),
@@ -625,6 +635,7 @@ impl Service {
             queue_retry: Mutex::default(),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
+            diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
             )),

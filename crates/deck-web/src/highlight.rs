@@ -228,6 +228,14 @@ fn spec(lang: &str) -> Option<Spec> {
     })
 }
 
+/// ファイルのパスから、色付けに使う言語の名前（拡張子）。拡張子がなければ `None`。
+/// 知らない拡張子は [`highlight`] が色を付けない。
+pub fn lang_for_path(path: &str) -> Option<&str> {
+    let name = path.rsplit('/').next()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty() && !ext.is_empty()).then_some(ext)
+}
+
 /// コードを、色の種類ごとの区間に分ける。つなげると元のコードに戻る。
 pub fn highlight(lang: Option<&str>, code: &str) -> Vec<(Tok, String)> {
     let Some(lang) = lang else {
@@ -384,6 +392,14 @@ mod tests {
         assert_eq!(parts[1], (Tok::Del, "-old\n".into()));
         assert_eq!(parts[2], (Tok::Add, "+new\n".into()));
         assert_eq!(parts[3].0, Tok::Plain);
+    }
+
+    #[test]
+    fn language_comes_from_the_extension() {
+        assert_eq!(lang_for_path("crates/a/src/lib.rs"), Some("rs"));
+        assert_eq!(lang_for_path("a.b/Makefile"), None);
+        assert_eq!(lang_for_path(".gitignore"), None);
+        assert_eq!(lang_for_path("x.toml"), Some("toml"));
     }
 
     #[test]

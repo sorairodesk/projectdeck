@@ -24,9 +24,9 @@ use deck_agent::{
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DuetGateway, FileConfig, HostMonitor, MergeQueue, OrcaService, PROXY_V1_FEATURE, Service,
-    Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces, cloud_router,
-    examine_config, has_refusal, mcp_router, router_with_orca, spawn_background,
+    DiffPlaces, DuetGateway, FileConfig, HostMonitor, MergeQueue, OrcaService, PROXY_V1_FEATURE,
+    Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces,
+    cloud_router, examine_config, has_refusal, mcp_router, router_with_orca, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -286,6 +286,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    // 作業の変更（diff）は、Deck が作る worktree と手元の clone の中だけを読む。
+    service.enable_session_diff(DiffPlaces {
+        roots: std::iter::once(config.worktree_root.clone())
+            .chain(config.repos.values().cloned())
+            .collect(),
+        bases: config.worktree_bases(),
+    })?;
     for note in config.queue_notes() {
         eprintln!("deck-service: {note}");
     }

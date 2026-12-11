@@ -13,6 +13,7 @@ mod cloud;
 mod composer;
 mod day_break;
 mod devices;
+mod diff;
 mod dot;
 mod dot_approval;
 mod dot_channel;

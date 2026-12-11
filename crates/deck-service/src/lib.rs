@@ -43,6 +43,7 @@ mod tunnel;
 mod view;
 mod web;
 mod workspace;
+mod worktree_diff;
 
 pub use auth::{ApiToken, TailscaleIdentity};
 pub use base::*;
@@ -68,8 +69,8 @@ pub use mcp_usage::MCP_USAGE_PATH;
 pub use orca::OrcaService;
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
-    CloudReads, CommandLauncher, Deployer, Deps, MergeQueue, QueueRepo, RunningRelease, Service,
-    SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
+    Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
