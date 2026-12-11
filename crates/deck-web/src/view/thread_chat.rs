@@ -141,7 +141,8 @@ fn ThreadComposer(
 
     // 押せるかどうか（空でない、写真を上げ終えた、送っている途中でない）は入力欄の部品が確かめる。
     let send = Callback::new(move |()| {
-        let (thread, body) = (thread.clone(), draft.text());
+        let (thread, sending) = (thread.clone(), draft.sending());
+        let body = sending.body().to_owned();
         let staged = draft.staged();
         // 送れなかったときに同じ写真で送り直せるよう、写真は送れるまで欄に残す。
         let images = staged.ids();
@@ -158,8 +159,8 @@ fn ThreadComposer(
                     attempt.try_update_value(RetryKey::clear);
                     // 送った写真だけを外す（送っている間に足した写真は残す）。
                     staged.remove_ids(&images);
-                    // 送っている間に書き足した文は残す。
-                    draft.clear_if_unchanged(&body);
+                    // 欄と残した下書きを空にする。送っている間に書き足した文は残す。
+                    sending.done();
                     // 最初の発言ではセッションができたばかりなので、出来事を待たずに入れる。
                     data.try_update(|page| {
                         if let Some(page) = page {
