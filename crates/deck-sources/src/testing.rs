@@ -10,6 +10,8 @@ use crate::{CommandOutput, CommandRunner, GH_CONFIG_DIR, SourceError};
 #[derive(Default)]
 pub(crate) struct FakeRunner {
     responses: HashMap<String, Result<CommandOutput, SourceError>>,
+    /// `GH_CONFIG_DIR` ごとの応答。決めてあれば `responses` より先に使う。
+    responses_in: HashMap<(String, Option<String>), Result<CommandOutput, SourceError>>,
     pub calls: Mutex<Vec<String>>,
     /// 呼び出しごとに渡された `GH_CONFIG_DIR`（`calls` と同じ順）。渡されなければ `None`。
     pub dirs: Mutex<Vec<Option<String>>>,
@@ -18,6 +20,18 @@ pub(crate) struct FakeRunner {
 impl FakeRunner {
     pub fn respond(mut self, line: &str, response: Result<CommandOutput, SourceError>) -> Self {
         self.responses.insert(line.to_string(), response);
+        self
+    }
+
+    /// `GH_CONFIG_DIR` が `dir`（`None` は渡さない）の呼び出しだけの応答。
+    pub fn respond_in(
+        mut self,
+        line: &str,
+        dir: Option<&str>,
+        response: Result<CommandOutput, SourceError>,
+    ) -> Self {
+        self.responses_in
+            .insert((line.to_string(), dir.map(str::to_string)), response);
         self
     }
 
@@ -53,12 +67,14 @@ impl CommandRunner for FakeRunner {
         let mut calls = self.calls.lock().unwrap();
         let mut dirs = self.dirs.lock().unwrap();
         calls.push(line.clone());
-        dirs.push(dir);
+        dirs.push(dir.clone());
         drop((calls, dirs));
-        self.responses
-            .get(&line)
+        let key = (line, dir);
+        self.responses_in
+            .get(&key)
+            .or_else(|| self.responses.get(&key.0))
             .cloned()
-            .unwrap_or_else(|| panic!("応答を決めていないコマンド: {line}"))
+            .unwrap_or_else(|| panic!("応答を決めていないコマンド: {}", key.0))
     }
 }
 

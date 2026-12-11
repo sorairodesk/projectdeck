@@ -318,3 +318,29 @@ fn without_accounts_the_quota_is_checked_once_with_the_default() {
     assert_eq!(*boards.runner.calls.lock().unwrap(), [rate]);
     assert_eq!(*boards.runner.dirs.lock().unwrap(), [None]);
 }
+
+#[test]
+fn japanese_board_options_are_written_for_each_column() {
+    // sorairodesk の看板の選択肢の並び。
+    let options: Vec<StatusOption> = [
+        "候補",
+        "採用・未着手",
+        "作業中",
+        "レビュー待ち",
+        "完了",
+        "見送り",
+    ]
+    .iter()
+    .map(|name| StatusOption {
+        id: format!("o-{name}"),
+        name: (*name).into(),
+    })
+    .collect();
+    let written = |column| option_for(&options, column).map(|option| option.name.as_str());
+    // Idea には先に並ぶ「候補」を書き、「見送り」は書かない。
+    assert_eq!(written(Column::Idea), Some("候補"));
+    assert_eq!(written(Column::Todo), Some("採用・未着手"));
+    assert_eq!(written(Column::InProgress), Some("作業中"));
+    assert_eq!(written(Column::Preview), Some("レビュー待ち"));
+    assert_eq!(written(Column::Done), Some("完了"));
+}

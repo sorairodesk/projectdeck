@@ -16,6 +16,9 @@ pub struct Fetched<T> {
     /// 取得を終えた時刻。
     pub at: Timestamp,
     pub items: Vec<T>,
+    /// 一部だけ取れなかったときの失敗。`items` は取れた分だけで、取れなかった分は含まない
+    /// （受け取る側は、取れなかった分の前回の値を消さずに残す）。
+    pub problem: Option<SourceError>,
 }
 
 /// 取得の失敗。
@@ -42,6 +45,15 @@ impl fmt::Display for SourceError {
 impl std::error::Error for SourceError {}
 
 impl SourceError {
+    /// 種類の前置きのない文。
+    pub fn message(&self) -> &str {
+        match self {
+            SourceError::Unavailable(message)
+            | SourceError::Failed(message)
+            | SourceError::Unauthorized(message) => message,
+        }
+    }
+
     /// 種類はそのままで、文だけを変える（どのアカウントかを足すなど）。
     pub fn map_message(self, f: impl FnOnce(String) -> String) -> Self {
         match self {

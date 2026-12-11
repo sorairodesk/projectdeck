@@ -526,6 +526,7 @@ pub fn harness_with_accounts(
         fetched_at: Some(at(T0)),
         fail_with: None,
         fail_works: None,
+        works_problem: None,
     };
     let works_shared = Arc::new(Mutex::new(works));
     let work_fetches = Arc::new(AtomicUsize::new(0));
