@@ -42,6 +42,7 @@ mod reading;
 mod reports;
 mod root;
 mod saver;
+mod search;
 mod send_queue;
 mod session;
 mod share_panel;
