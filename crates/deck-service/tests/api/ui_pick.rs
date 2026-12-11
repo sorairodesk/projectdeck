@@ -969,3 +969,528 @@ async fn ui_pick_bundle_is_shared_only_with_the_mod_origins() {
     assert_eq!(allowed_origin(&evil), None);
     assert_eq!(allowed_origin(&call("/web/index.html", app).await), None);
 }
+
+fn api_token() -> String {
+    "0123456789abcdef".repeat(4)
+}
+
+/// トークンを設定しても、UI pick の4つの POST だけは、そのルートの企画の mod にあるオリジンから
+/// なら、トークンなしで受ける（#108）。ほかはこれまでどおりトークンが要る。
+#[tokio::test]
+async fn ui_pick_writes_from_a_mod_origin_need_no_token() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let q_origin = "http://q.example";
+    let p_pages = vec![PageMatch::DeckWeb, url_page(app, "/works")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, p_pages)).await).await;
+    let q_pages = pick_mod(true, vec![url_page(q_origin, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("q", &q_pages).await).await;
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let bearer = format!("Bearer {}", api_token());
+
+    let upload = |origin: Option<&str>| {
+        let path = "/v2/projects/p/ui-pick-images?idempotency_key=i";
+        pick_post(path, origin, "image/png", small_png(0))
+    };
+    let create = |k: &str, origin: Option<&str>| {
+        let mut note = note_request(k);
+        note.pick.page.url = format!("{app}/works/1");
+        let body = serde_json::to_vec(&note).unwrap();
+        pick_post("/v2/projects/p/ui-notes", origin, "application/json", body)
+    };
+    let resend_from = |note: &UiNoteId, k: &str, origin: Option<&str>| {
+        let path = format!("/v2/ui-notes/{}/resend", note.0);
+        let body = serde_json::to_vec(&resend(k)).unwrap();
+        pick_post(&path, origin, "application/json", body)
+    };
+    let issue_from = |note: &UiNoteId, k: &str, origin: Option<&str>| {
+        let path = format!("/v2/ui-notes/{}/issue", note.0);
+        let body = serde_json::to_vec(&make_issue(k)).unwrap();
+        pick_post(&path, origin, "application/json", body)
+    };
+    let unauthorized = |response: Response| {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+        assert!(!response.headers().contains_key(REV_HEADER));
+    };
+
+    // 事前の確認は、トークンなしで mod のオリジンに開ける。
+    let preflight = cross("OPTIONS", "/v2/projects/p/ui-notes", app)
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+        .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+        .body(Body::empty())
+        .unwrap();
+    let preflight = h.raw(preflight).await;
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+    assert_eq!(allowed_origin(&preflight), Some(app));
+    assert!(!preflight.headers().contains_key(REV_HEADER));
+
+    // mod のオリジンからは、4つともトークンなしで通る。応答に版番号は付けない。
+    let response = h.raw(upload(Some(app))).await;
+    assert_eq!(allowed_origin(&response), Some(app));
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let _: PickImageRef = read(response).await;
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let response = h.raw(create("a", Some(app))).await;
+    assert_eq!(allowed_origin(&response), Some(app));
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let note: UiNote = read(response).await;
+    assert!(matches!(note.delivery, NoteDelivery::Failed(_)));
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+    let response = h.raw(resend_from(&note.id, "r1", Some(app))).await;
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let sent: UiNote = read(response).await;
+    assert!(
+        matches!(sent.delivery, NoteDelivery::Sent(_)),
+        "{:?}",
+        sent.delivery
+    );
+    let response = h.raw(issue_from(&note.id, "i1", Some(app))).await;
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let with_issue: UiNote = read(response).await;
+    assert!(with_issue.issue.is_some());
+
+    // ほかのオリジン（別の企画の mod、前や後ろだけ合うもの、`null`、同じオリジン）と、
+    // `Origin` のない要求は、トークンがなければ 401。
+    let refused: [Option<&str>; 8] = [
+        None,
+        Some("null"),
+        Some("http://evil.example"),
+        Some(q_origin),
+        Some("http://app.example"),
+        Some("http://app.example:30000"),
+        Some("https://app.example:3000"),
+        Some("http://127.0.0.1:18765"),
+    ];
+    for origin in refused {
+        unauthorized(h.raw(upload(origin)).await);
+        unauthorized(h.raw(create("b", origin)).await);
+        unauthorized(h.raw(resend_from(&note.id, "r2", origin)).await);
+        unauthorized(h.raw(issue_from(&note.id, "i2", origin)).await);
+    }
+    // 知らない指示メモは、mod のオリジンからでも 401（あるかどうかを見せない）。
+    let missing = UiNoteId("un-none".into());
+    unauthorized(h.raw(resend_from(&missing, "r3", Some(app))).await);
+    unauthorized(h.raw(issue_from(&missing, "i3", Some(app))).await);
+
+    // 断るのは本文を読む前。
+    let read_bytes = Arc::new(AtomicUsize::new(0));
+    let request = Request::post("/v2/projects/p/ui-pick-images?idempotency_key=c")
+        .header(header::HOST, "127.0.0.1:18765")
+        .header(header::ORIGIN, "http://evil.example")
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::TRANSFER_ENCODING, "chunked")
+        .body(chunked_body(1024 * 1024, read_bytes.clone()))
+        .unwrap();
+    unauthorized(h.raw(request).await);
+    assert_eq!(read_bytes.load(Ordering::SeqCst), 0);
+
+    // 通したあとも、本文の種類と上限はこれまでどおり確かめる。
+    let plain = pick_post(
+        "/v2/projects/p/ui-notes",
+        Some(app),
+        "text/plain",
+        Vec::new(),
+    );
+    unsupported(h.raw(plain).await).await;
+    let huge = pick_post(
+        "/v2/projects/p/ui-pick-images?idempotency_key=h",
+        Some(app),
+        "image/png",
+        vec![0; MAX_IMAGE_BYTES as usize + 1],
+    );
+    too_large(h.raw(huge).await).await;
+
+    // ほかのルートとメソッドは、mod のオリジンからでもトークンが要る。
+    for (method, path) in [
+        (
+            "GET",
+            "/v2/ui-pick/context?url=http://app.example:3000/works/1",
+        ),
+        ("GET", "/v2/projects/p/ui-notes"),
+        ("GET", "/v2/state"),
+        ("GET", "/v2/ui-pick-images/pi-none"),
+    ] {
+        let request = cross(method, path, app).body(Body::empty()).unwrap();
+        unauthorized(h.raw(request).await);
+    }
+    for (path, body) in [
+        (
+            "/v2/projects/p/mods".to_string(),
+            serde_json::to_vec(&pick_mod(false, vec![PageMatch::DeckWeb])).unwrap(),
+        ),
+        (
+            "/v2/projects/q/ui-notes".to_string(),
+            serde_json::to_vec(&note_request("q")).unwrap(),
+        ),
+        ("/v2/ideas".to_string(), br#"{"text":"x"}"#.to_vec()),
+    ] {
+        unauthorized(
+            h.raw(pick_post(&path, Some(app), "application/json", body))
+                .await,
+        );
+    }
+    assert_eq!(h.github.state().issues.len(), 1);
+    assert_eq!(h.delivered().len(), 1);
+
+    // トークンを付ければ、これまでどおり通り、版番号も付く。
+    let mut request = create("c", Some(app));
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, bearer.parse().unwrap());
+    let response = h.raw(request).await;
+    assert!(response.headers().contains_key(REV_HEADER));
+    let _: UiNote = read(response).await;
+    let mut request = create("d", Some("http://evil.example"));
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, bearer.parse().unwrap());
+    // トークンがあっても、別のサイトのページからの書き込みは `check_origin` が断る。
+    error(h.raw(request).await, ApiErrorKind::Forbidden).await;
+    let state = Request::get("/v2/state")
+        .header(header::AUTHORIZATION, bearer)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(h.raw(state).await.status(), StatusCode::OK);
+}
+
+/// トークンのない要求への 401（版番号を付けない）。
+fn assert_unauthorized(response: Response) {
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(response.headers().contains_key(header::WWW_AUTHENTICATE));
+    assert!(!response.headers().contains_key(REV_HEADER));
+}
+
+/// 要求にトークンを付ける。
+fn with_token(mut request: Request<Body>) -> Request<Body> {
+    let bearer = format!("Bearer {}", api_token());
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, bearer.parse().unwrap());
+    request
+}
+
+/// 失敗の応答の本文を読む。
+async fn failure(response: Response, kind: ApiErrorKind) -> ApiError {
+    assert_eq!(response.status().as_u16(), kind.http_status());
+    let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+    assert_eq!(error.kind, kind, "{}", error.message);
+    error
+}
+
+/// UI pick の4つの POST を、トークンを付けずに組み立てる。
+struct PickCalls {
+    app: String,
+}
+
+impl PickCalls {
+    fn upload(&self, project: &str, k: &str, origin: &str) -> Request<Body> {
+        let path = format!("/v2/projects/{project}/ui-pick-images?idempotency_key={k}");
+        pick_post(&path, Some(origin), "image/png", small_png(0))
+    }
+
+    fn create(&self, project: &str, k: &str, origin: &str, page: &str) -> Request<Body> {
+        let mut note = note_request(k);
+        note.pick.page.url = page.into();
+        note.destination = ChannelRef::Project(ProjectId(project.into()));
+        let body = serde_json::to_vec(&note).unwrap();
+        let path = format!("/v2/projects/{project}/ui-notes");
+        pick_post(&path, Some(origin), "application/json", body)
+    }
+
+    fn create_on_app(&self, k: &str) -> Request<Body> {
+        self.create("p", k, &self.app, &format!("{}/works/1", self.app))
+    }
+
+    fn resend(&self, note: &str, k: &str, origin: &str) -> Request<Body> {
+        let path = format!("/v2/ui-notes/{note}/resend");
+        let body = serde_json::to_vec(&resend(k)).unwrap();
+        pick_post(&path, Some(origin), "application/json", body)
+    }
+
+    fn issue(&self, note: &str, k: &str, origin: &str) -> Request<Body> {
+        let path = format!("/v2/ui-notes/{note}/issue");
+        let body = serde_json::to_vec(&make_issue(k)).unwrap();
+        pick_post(&path, Some(origin), "application/json", body)
+    }
+}
+
+/// トークンを付けて、企画の mod を書き換える。
+async fn set_mod_with_token(h: &Harness, project: &str, request: &SetProjectModRequest) {
+    let path = format!("/v2/projects/{project}/mods");
+    let body = serde_json::to_vec(request).unwrap();
+    let request = with_token(pick_post(&path, None, "application/json", body));
+    let _: ProjectMod = read(h.raw(request).await).await;
+}
+
+/// トークンなしで通すのは、指示メモを作った画面のオリジンが、今も企画の有効な mod にあるときだけ
+/// （#108）。同じ企画の mod にある別のオリジンからの送り直しと Issue、無効にした mod、mod から
+/// 外したオリジンは 401。
+#[tokio::test]
+async fn ui_pick_without_a_token_needs_the_creating_origin_in_an_enabled_mod() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let two = "http://two.example:4000";
+    let both = vec![
+        PageMatch::DeckWeb,
+        url_page(app, "/works"),
+        url_page(two, "/"),
+    ];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, both.clone())).await).await;
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let calls = PickCalls { app: app.into() };
+
+    // 送れなかった指示メモを、2つのオリジンから1つずつ作る。
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let on_app: UiNote = read(h.raw(calls.create_on_app("a")).await).await;
+    let on_two: UiNote = read(
+        h.raw(calls.create("p", "b", two, &format!("{two}/x")))
+            .await,
+    )
+    .await;
+    assert!(matches!(on_app.delivery, NoteDelivery::Failed(_)));
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+
+    // 同じ企画の mod にあっても、作った画面と別のオリジンからは、送り直しも Issue も 401。
+    assert_unauthorized(h.raw(calls.resend(&on_app.id.0, "r1", two)).await);
+    assert_unauthorized(h.raw(calls.issue(&on_app.id.0, "i1", two)).await);
+    assert_unauthorized(h.raw(calls.resend(&on_two.id.0, "r2", app)).await);
+    assert_unauthorized(h.raw(calls.issue(&on_two.id.0, "i2", app)).await);
+    assert_eq!(h.delivered().len(), 0);
+    assert_eq!(h.github.state().issues.len(), 0);
+
+    // mod を無効にすると、どのオリジンからも4つとも 401。
+    set_mod_with_token(&h, "p", &pick_mod(false, both)).await;
+    for origin in [app, two] {
+        assert_unauthorized(h.raw(calls.upload("p", "u1", origin)).await);
+        let page = format!("{origin}/works/1");
+        assert_unauthorized(h.raw(calls.create("p", "c1", origin, &page)).await);
+    }
+    assert_unauthorized(h.raw(calls.resend(&on_app.id.0, "r3", app)).await);
+    assert_unauthorized(h.raw(calls.issue(&on_app.id.0, "i3", app)).await);
+    assert_unauthorized(h.raw(calls.resend(&on_two.id.0, "r4", two)).await);
+    assert_unauthorized(h.raw(calls.issue(&on_two.id.0, "i4", two)).await);
+
+    // 有効に戻しても、mod から外したオリジンは 401。残したオリジンは通る。
+    let only_two = vec![PageMatch::DeckWeb, url_page(two, "/")];
+    set_mod_with_token(&h, "p", &pick_mod(true, only_two)).await;
+    assert_unauthorized(h.raw(calls.upload("p", "u2", app)).await);
+    assert_unauthorized(h.raw(calls.create_on_app("c2")).await);
+    assert_unauthorized(h.raw(calls.resend(&on_app.id.0, "r5", app)).await);
+    assert_unauthorized(h.raw(calls.issue(&on_app.id.0, "i5", app)).await);
+    assert_eq!(h.delivered().len(), 0);
+    assert_eq!(h.github.state().issues.len(), 0);
+    let sent: UiNote = read(h.raw(calls.resend(&on_two.id.0, "r6", two)).await).await;
+    assert!(matches!(sent.delivery, NoteDelivery::Sent(_)));
+    let _: PickImageRef = read(h.raw(calls.upload("p", "u3", two)).await).await;
+}
+
+/// トークンなしで通すのは、4つのルートを書いたとおりのパスに POST したときだけ。HEAD、末尾の `/`、
+/// `%` で書いた ID は、mod のオリジンからでも 401（#108）。
+#[tokio::test]
+async fn ui_pick_without_a_token_takes_only_the_exact_paths() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let pages = vec![PageMatch::DeckWeb, url_page(app, "/works")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, pages)).await).await;
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let calls = PickCalls { app: app.into() };
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let note: UiNote = read(h.raw(calls.create_on_app("a")).await).await;
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+    let id = &note.id.0;
+
+    // HEAD。
+    for path in [
+        "/v2/projects/p/ui-pick-images?idempotency_key=h".to_string(),
+        "/v2/projects/p/ui-notes".to_string(),
+        format!("/v2/ui-notes/{id}/resend"),
+        format!("/v2/ui-notes/{id}/issue"),
+    ] {
+        let request = cross("HEAD", &path, app).body(Body::empty()).unwrap();
+        assert_unauthorized(h.raw(request).await);
+    }
+
+    let note_body = || {
+        let mut request = note_request("t");
+        request.pick.page.url = format!("{app}/works/1");
+        serde_json::to_vec(&request).unwrap()
+    };
+    let resend_body = || serde_json::to_vec(&resend("t")).unwrap();
+    let issue_body = || serde_json::to_vec(&make_issue("t")).unwrap();
+    // `p` は `%70`、指示メモの ID の頭の `u` は `%75`。
+    let encoded_id = format!("%75{}", &id[1..]);
+    let refused = [
+        // 末尾の `/`。
+        (
+            "/v2/projects/p/ui-pick-images/?idempotency_key=s".to_string(),
+            "image/png",
+            small_png(0),
+        ),
+        (
+            "/v2/projects/p/ui-notes/".to_string(),
+            "application/json",
+            note_body(),
+        ),
+        (
+            format!("/v2/ui-notes/{id}/resend/"),
+            "application/json",
+            resend_body(),
+        ),
+        (
+            format!("/v2/ui-notes/{id}/issue/"),
+            "application/json",
+            issue_body(),
+        ),
+        // `%` で書いた ID。
+        (
+            "/v2/projects/%70/ui-pick-images?idempotency_key=e".to_string(),
+            "image/png",
+            small_png(0),
+        ),
+        (
+            "/v2/projects/%70/ui-notes".to_string(),
+            "application/json",
+            note_body(),
+        ),
+        (
+            format!("/v2/ui-notes/{encoded_id}/resend"),
+            "application/json",
+            resend_body(),
+        ),
+        (
+            format!("/v2/ui-notes/{encoded_id}/issue"),
+            "application/json",
+            issue_body(),
+        ),
+    ];
+    for (path, content_type, body) in refused {
+        let response = h.raw(pick_post(&path, Some(app), content_type, body)).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        assert_unauthorized(response);
+    }
+    assert_eq!(h.delivered().len(), 0);
+    assert_eq!(h.github.state().issues.len(), 0);
+    assert_eq!(
+        h.service
+            .ui_notes(&ProjectId("p".into()))
+            .unwrap()
+            .notes
+            .len(),
+        1
+    );
+
+    // 書いたとおりのパスなら通る。
+    let sent: UiNote = read(h.raw(calls.resend(id, "r", app)).await).await;
+    assert!(matches!(sent.delivery, NoteDelivery::Sent(_)));
+}
+
+/// トークンなしで通した要求には、取得元と内部の失敗の文（`gh` の標準エラー、企画とリポジトリの
+/// 設定、エージェントの起動の失敗の文）を見せず、決まった文を返す。トークンのある要求には、
+/// これまでどおり元の文を返す（#108）。
+#[tokio::test]
+async fn ui_pick_without_a_token_gets_no_internal_error_text() {
+    let h = two_project_harness().await;
+    let app = "http://app.example:3000";
+    let q_origin = "http://q.example";
+    let p_pages = vec![PageMatch::DeckWeb, url_page(app, "/works")];
+    let _: ProjectMod = read(h.set_pick_mod("p", &pick_mod(true, p_pages)).await).await;
+    let q_pages = pick_mod(true, vec![url_page(q_origin, "/")]);
+    let _: ProjectMod = read(h.set_pick_mod("q", &q_pages).await).await;
+    h.service
+        .enable_api_token(deck_service::ApiToken::new(&api_token()).unwrap())
+        .unwrap();
+    let calls = PickCalls { app: app.into() };
+    let failed_text = |note: &UiNote| match &note.delivery {
+        NoteDelivery::Failed(failed) => failed.error.clone(),
+        other => panic!("送れなかったはず: {other:?}"),
+    };
+
+    // エージェントを起動できなかった理由（偽の runtime の「台本の失敗」）は、トークンのない
+    // 応答では決まった文にする。
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    let response = h.raw(calls.create_on_app("a")).await;
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let note: UiNote = read(response).await;
+    let hidden = failed_text(&note);
+    assert!(!hidden.contains("台本の失敗"), "{hidden}");
+    let resent: UiNote = read(h.raw(calls.resend(&note.id.0, "r1", app)).await).await;
+    assert_eq!(failed_text(&resent), hidden);
+    // 同じ鍵で送り直した応答（記録した応答の再送）も伏せる。
+    let again: UiNote = read(h.raw(calls.create_on_app("a")).await).await;
+    assert_eq!(failed_text(&again), hidden);
+
+    // トークンのある要求には、元の理由を返す。保存した指示メモも元の理由のまま。
+    let resent: UiNote = read(h.raw(with_token(calls.resend(&note.id.0, "r2", app))).await).await;
+    assert!(failed_text(&resent).contains("台本の失敗"), "{resent:?}");
+    let list = with_token(
+        Request::get("/v2/projects/p/ui-notes")
+            .body(Body::empty())
+            .unwrap(),
+    );
+    let page: UiNotePage = read(h.raw(list).await).await;
+    assert!(failed_text(&page.notes[0]).contains("台本の失敗"));
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+
+    // Issue の作成で `gh` が失敗した（取得元の失敗）ときは、標準エラーを見せない。
+    h.github.state().fail_create = true;
+    let response = h.raw(calls.issue(&note.id.0, "i1", app)).await;
+    assert!(!response.headers().contains_key(REV_HEADER));
+    let error = failure(response, ApiErrorKind::Upstream).await;
+    assert!(!error.message.contains("boom"), "{}", error.message);
+    assert!(!error.message.contains("o/r"), "{}", error.message);
+    let error = failure(
+        h.raw(with_token(calls.issue(&note.id.0, "i2", app))).await,
+        ApiErrorKind::Upstream,
+    )
+    .await;
+    assert!(error.message.contains("boom"), "{}", error.message);
+    h.github.state().fail_create = false;
+    assert_eq!(h.github.state().issues.len(), 0);
+
+    // 企画 q はリポジトリの設定にないので、Issue を作る先が決まらない。トークンのない応答には
+    // 理由（企画とリポジトリの設定）を見せない。
+    let q_page = format!("{q_origin}/x");
+    let q_note: UiNote = read(h.raw(calls.create("q", "q1", q_origin, &q_page)).await).await;
+    let error = failure(
+        h.raw(calls.issue(&q_note.id.0, "i3", q_origin)).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    assert_eq!(error.message, "Issue を作る先のリポジトリが決まらない");
+    let error = failure(
+        h.raw(with_token(calls.issue(&q_note.id.0, "i4", q_origin)))
+            .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    assert!(
+        error.message.contains("企画 q は設定にない"),
+        "{}",
+        error.message
+    );
+
+    // 要求の誤り（呼んだ側の値）は、トークンがなくてもそのまま返す。
+    let mut empty = note_request("e");
+    empty.text = " ".into();
+    empty.pick.page.url = format!("{app}/works/1");
+    let body = serde_json::to_vec(&empty).unwrap();
+    let response = h
+        .raw(pick_post(
+            "/v2/projects/p/ui-notes",
+            Some(app),
+            "application/json",
+            body,
+        ))
+        .await;
+    assert_eq!(
+        failure(response, ApiErrorKind::Invalid).await.message,
+        "指示が空"
+    );
+}

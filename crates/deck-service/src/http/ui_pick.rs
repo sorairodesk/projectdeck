@@ -20,8 +20,16 @@ pub(super) fn dispatch(
         uri,
         headers,
         payload,
-        ..
+        mod_origin_only,
     } = *req;
+    // トークンなしで通した要求には、送れなかった理由を決まった文にして返す（#108）。
+    let note = |note: UiNote| {
+        json(if mod_origin_only {
+            hide_delivery_error(note)
+        } else {
+            note
+        })
+    };
     // `Content-Type` は本文を読む前に `unsupported_pick_content_type` で確かめた。
     // ひな形の `{…}` の数だけ値がある。
     let param = |index: usize| params[index].clone();
@@ -41,15 +49,18 @@ pub(super) fn dispatch(
         UiPickRoute::CreateUiNote => {
             let request: CreateUiNoteRequest = body(headers, payload)?;
             check_page_origin(headers, &request.pick.page.url)?;
-            json(service.create_ui_note(&ProjectId(param(0)), request)?)
+            note(service.create_ui_note(&ProjectId(param(0)), request)?)
         }
         UiPickRoute::ResendUiNote => {
             let id = UiNoteId(param(0));
-            json(service.resend_ui_note(&id, body(headers, payload)?)?)
+            note(service.resend_ui_note(&id, body(headers, payload)?)?)
         }
         UiPickRoute::CreateUiNoteIssue => {
             let id = UiNoteId(param(0));
-            json(service.create_ui_note_issue(&id, body(headers, payload)?)?)
+            let created = service
+                .create_ui_note_issue(&id, body(headers, payload)?)
+                .map_err(|error| hide_issue_target(error, mod_origin_only))?;
+            note(created)
         }
         UiPickRoute::ListProjectMods => json(service.project_mods(&ProjectId(param(0)))?),
         UiPickRoute::SetProjectMod => {
@@ -57,6 +68,22 @@ pub(super) fn dispatch(
             json(service.set_project_mod(&ProjectId(param(0)), request)?)
         }
     }
+}
+
+/// Issue を作る先が決まらない理由（企画とリポジトリの設定）は、トークンなしで通した要求には
+/// 見せず、決まった始めの文だけにする（#108）。元の文はログに残す。
+fn hide_issue_target(error: ApiError, mod_origin_only: bool) -> ApiError {
+    if !mod_origin_only
+        || error.kind != ApiErrorKind::Invalid
+        || !error.message.starts_with(NOTE_ISSUE_NO_TARGET)
+    {
+        return error;
+    }
+    eprintln!(
+        "deck-service: トークンのない UI pick の要求で Issue を作れない（応答では伏せた）: {}",
+        error.message
+    );
+    invalid(NOTE_ISSUE_NO_TARGET.into())
 }
 
 /// 別のオリジンのページが作る指示メモは、そのページと同じオリジンの画面のものに限る。本文を読んで
@@ -161,7 +188,11 @@ pub(super) async fn pick_cors(
     };
     match lookup {
         Ok(Ok(true)) => {}
-        Ok(Err(error)) => return error_response(error),
+        // 事前の確認はトークンなしで来るので、内部の文は見せない。元の文はログに残す。
+        Ok(Err(error)) => {
+            eprintln!("deck-service: UI pick の CORS のオリジンを確かめられない: {error:?}");
+            return error_response(internal(ORIGIN_CHECK_FAILED.into()));
+        }
         _ => return next.run(request).await,
     }
     let Ok(allow_origin) = HeaderValue::from_str(&origin) else {
