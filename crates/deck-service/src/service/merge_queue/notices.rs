@@ -23,7 +23,7 @@ use super::super::{Service, is_ended, lock};
 use crate::coordinator::coordinator_id;
 
 /// 作業セッションに送る知らせの頭。
-const PR_NOTICE: &str = "［Deck からの PR の知らせ］";
+pub(in crate::service) const PR_NOTICE: &str = "［Deck からの PR の知らせ］";
 
 /// 知らせに添えるレビューやキューの理由の上限（文字数）。
 const REASON_CHARS: usize = 1500;

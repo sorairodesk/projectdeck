@@ -67,6 +67,7 @@ mod lane_lock;
 mod projects;
 mod reports;
 mod revive;
+mod said;
 mod send_queue;
 mod sessions;
 mod settings;
@@ -146,6 +147,8 @@ pub(crate) struct Inner {
     performed_dot_writes: HashSet<AttentionId>,
     /// 看板のカードに出す、セッションが最後に動いた時刻の覚え。
     moved: moved::MovedMemo,
+    /// スナップショットに出す、セッションごとの人に向けた最新の発言の覚え。
+    said: said::SaidMemo,
 }
 
 /// 出来事の購読。`backlog` を送ってから `live` を送る。重なりも抜けもない。
@@ -569,6 +572,7 @@ impl Service {
                 handing_off: HashSet::new(),
                 performed_dot_writes: HashSet::new(),
                 moved: moved::MovedMemo::default(),
+                said: said::SaidMemo::default(),
             }),
             work_source: deps.work_source,
             works_fetched_at: Mutex::new(None),

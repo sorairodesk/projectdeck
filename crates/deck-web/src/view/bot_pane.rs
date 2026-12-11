@@ -16,6 +16,7 @@ use crate::view::load::{Loaded, load};
 use crate::view::session::PaneScroll;
 use crate::view::thread_list::ThreadList;
 use crate::view::ui_pick::OpenPaneButton;
+use crate::view::unread::{self as reads, NewDot};
 
 /// 欄の上のタブ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,18 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
     let tab = RwSignal::new(BotTab::Chat);
     let pane = PaneScroll::new();
     provide_context(pane);
+    // 狭い画面では、閉じると欄ごと見えなくなる。開け閉めで、会話が見えているかを確かめ直す（未読）。
+    provide_context(reads::PaneShown(Signal::derive(move || {
+        open.try_get().unwrap_or(false)
+    })));
+    let bot_new = Memo::new({
+        let project = project.clone();
+        move |_| {
+            shared
+                .snapshot
+                .with(|s| s.as_ref().is_some_and(|s| reads::bot_has_new(s, &project)))
+        }
+    });
     let name = Memo::new({
         let project = project.clone();
         move |_| {
@@ -44,6 +57,8 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
     let dot = route::dot_href(&project);
     let tab_button = move |target: BotTab, key: &'static str, label: &'static str| {
         let on = move || tab.get() == target;
+        // 会話のタブには、bot の新着の印を添える（会話を見ているあいだは出ない）。
+        let mark = move || (target == BotTab::Chat && bot_new.get()).then(|| view! { <NewDot /> });
         view! {
             <button
                 type="button"
@@ -56,6 +71,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
                 on:click=move |_| tab.set(target)
             >
                 {label}
+                {mark}
             </button>
         }
     };

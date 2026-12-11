@@ -20,6 +20,7 @@ use crate::day_break::Dated;
 use crate::route;
 use crate::sync::Shared;
 use crate::threads;
+use crate::unread;
 use crate::view::choices::chat_markdown_view;
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::markdown::markdown_view;
@@ -28,6 +29,7 @@ use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::quote_reply::quote_button;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_time, now};
+use crate::view::unread as reads;
 
 /// 観測しているだけのセッションの会話を取り直す間隔。発言の出来事が届かないので、自分で取る。
 const OBSERVE_MS: i32 = 10_000;
@@ -374,6 +376,41 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             |(_, m)| chat::is_quiet(m),
         )
     });
+    // 未読：見えているあいだ既読に保ち、開く前の位置から「ここから新着」の区切りを一度だけ置く。
+    // 数えるのは人に向けた発言（bot の返答と節目の知らせ）だけで、自分の発言とツールの行は数えない。
+    let said_here = Memo::new(move |_| {
+        let busy = info.with(|i| i.as_ref().is_some_and(|i| i.session.state.in_turn()));
+        shared.chat.with(|c| {
+            if !id.with_value(|id| c.is(id)) {
+                return Vec::new();
+            }
+            let list: Vec<_> = c.messages().map(|m| (m.seq, m.said_kind(), m.at)).collect();
+            unread::said_in(&list, busy)
+        })
+    });
+    let reading = Memo::new(move |_| {
+        let session = id.get_value();
+        let loaded = said_here.with(|list| list.last().map(|(seq, _)| *seq));
+        // 既読の位置は Deck が持つセッションだけ覚える。
+        let seq = shared.snapshot.with(|s| {
+            reads::owned(s.as_ref(), &session)
+                .then(|| reads::latest_seq(s.as_ref(), &session, loaded))
+        })?;
+        Some(reads::Reading {
+            key: unread::Key::Session(session),
+            seq,
+            posts: 0,
+        })
+    });
+    let before = reads::keep_read(reading);
+    let new_at = Memo::new(move |_| {
+        before.with(|before| {
+            let (_, before) = before.as_ref()?;
+            let has_older = shared.chat.with(|c| c.has_older());
+            said_here.with(|list| unread::new_at(before, list, has_older))
+        })
+    });
+
     let session_busy = Signal::derive(move || {
         info.with(|i| i.as_ref().is_some_and(|i| chat::is_busy(i.session.state)))
     });
@@ -411,12 +448,20 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             }
         }}
         <ol class="posts" aria-label="会話">
+            {reads::earlier_if(move || new_at.get())}
             <For
                 each=move || all_rows.with(|rows| dated_rows(rows))
                 key=|(key, _)| key.clone()
                 children=move |(_, entry)| match entry {
                     Dated::Day(date) => view! { <DayBreak date=date /> }.into_any(),
-                    Dated::Item(chat::Row::One((session, message))) => view! { <Message shared=shared session=StoredValue::new(session) channel=channel message=message /> }.into_any(),
+                    Dated::Item(chat::Row::One((session, message))) => {
+                        let seq = message.seq;
+                        view! {
+                            {reads::break_before(move || new_at.get(), seq)}
+                            <Message shared=shared session=StoredValue::new(session) channel=channel message=message />
+                        }
+                        .into_any()
+                    }
                     Dated::Item(chat::Row::Quiet(list)) => {
                         let first = (list[0].0.clone(), list[0].1.seq);
                         view! { <QuietGroup shared=shared channel=channel first=first rows=all_rows busy=session_busy /> }.into_any()

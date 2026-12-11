@@ -7,11 +7,13 @@ use crate::client;
 use crate::route;
 use crate::sync::Shared;
 use crate::threads;
+use crate::unread;
 use crate::view::load::load;
 use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle};
 use crate::view::post::PostView;
 use crate::view::thread_chat::ThreadChat;
 use crate::view::time::local_time;
+use crate::view::unread as reads;
 
 #[component]
 pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
@@ -63,6 +65,64 @@ pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
     });
     let loaded_page = Memo::new(move |_| data.with(Option::is_some));
 
+    // 未読：見えているあいだ投稿と会話を既読に保ち、開く前の位置から「ここから新着」の区切りを一度だけ
+    // 置く。新しい投稿があれば最初の新しい投稿の前に、なければ会話の中に置く。
+    let said_seq = Memo::new(move |_| {
+        let session = data.with(|page| page.as_ref()?.session.clone())?;
+        shared.snapshot.with(|s| {
+            reads::owned(s.as_ref(), &session).then(|| {
+                (
+                    session.clone(),
+                    reads::latest_seq(s.as_ref(), &session, None),
+                )
+            })
+        })
+    });
+    let reading = Memo::new({
+        let id = id.clone();
+        move |_| {
+            let posts = data.with(|page| page.as_ref().map(|page| page.posts.len() as u32))?;
+            Some(reads::Reading {
+                key: unread::Key::Thread(id.clone()),
+                seq: said_seq.with(|said| said.as_ref().and_then(|(_, seq)| *seq)),
+                posts,
+            })
+        }
+    });
+    let before = reads::keep_read(reading);
+    // スレッドの会話のセッションは Agent の一覧にも出るので、セッションとしても既読にする（一覧の印が
+    // 残らないように）。区切りはスレッドの位置で置くので、こちらの開く前の位置は使わない。
+    let session_reading = Memo::new(move |_| {
+        said_seq.with(|said| {
+            let (session, seq) = said.as_ref()?;
+            Some(reads::Reading {
+                key: unread::Key::Session(session.clone()),
+                seq: *seq,
+                posts: 0,
+            })
+        })
+    });
+    reads::keep_read(session_reading);
+    let first_new_post = Memo::new(move |_| {
+        let (_, before) = before.get()?;
+        data.with(|page| {
+            page.as_ref()?
+                .posts
+                .iter()
+                .find(|post| {
+                    before.post_is_new(post.pos, post.posted_at, threads::has_content(post))
+                })
+                .map(|post| post.id.clone())
+        })
+    });
+    // 会話の中の区切りに使う、開く前の位置。新しい投稿の前に区切りを置いたら、会話には置かない。
+    let chat_before = Memo::new(move |_| {
+        if first_new_post.with(Option::is_some) {
+            return None;
+        }
+        before.get().map(|(_, before)| before)
+    });
+
     view! {
         <PageHead>
             <BackLink href=back label="スレッドの一覧へ" />
@@ -93,13 +153,19 @@ pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
                     <For
                         each=posts
                         key=|post| post.id.clone()
-                        children=move |post| view! { <PostView post=post data=data saver=saver /> }
+                        children=move |post| {
+                            let here = post.id.clone();
+                            view! {
+                                {reads::break_if(move || first_new_post.with(|first| first.as_ref() == Some(&here)))}
+                                <PostView post=post data=data saver=saver />
+                            }
+                        }
                     />
                 </ol>
                 {move || {
                     loaded_page
                         .get()
-                        .then(|| view! { <ThreadChat shared=shared thread=id.clone() data=data /> })
+                        .then(|| view! { <ThreadChat shared=shared thread=id.clone() data=data before=chat_before /> })
                 }}
             </div>
     }

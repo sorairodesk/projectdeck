@@ -380,6 +380,27 @@ impl DeckStore for SqliteStore {
         })
     }
 
+    fn said_gists(
+        &self,
+        session: &SessionId,
+        query: &MessagePageQuery,
+    ) -> Result<crate::SaidGistPage, StoreError> {
+        read::said_gists(
+            &self.connection,
+            session,
+            query.before,
+            query.after,
+            query.limit,
+        )
+    }
+
+    fn latest_message_seqs(
+        &self,
+        sessions: &[SessionId],
+    ) -> Result<std::collections::HashMap<SessionId, u32>, StoreError> {
+        read::latest_message_seqs(&self.connection, sessions)
+    }
+
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
         let tx = self.connection.unchecked_transaction()?;
         let mut revs = read::many(

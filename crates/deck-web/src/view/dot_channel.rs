@@ -14,6 +14,7 @@ use crate::client;
 use crate::day_break::Dated;
 use crate::dot;
 use crate::sync::Shared;
+use crate::unread;
 use crate::view::attention::AttentionCard;
 use crate::view::bot_cards::{BotCards, QuietBotCards};
 use crate::view::choices::{BodyView, ChoiceAnswer};
@@ -22,6 +23,7 @@ use crate::view::dot::ask::{ChoicePanel, body_view};
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::session::{Message, PaneScroll, QuietGroup, follow_bottom, scroll_to_bottom_in};
+use crate::view::unread::{self as reads, EarlierNew, NewBreak};
 
 #[component]
 pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
@@ -257,6 +259,57 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
             })
         })
     });
+    // 未読：今のセッションを、見えているあいだ既読に保つ。区切りは今のセッションの発言の中にだけ置く
+    // （前のセッションの発言は増えないので、既読の位置を持たない）。
+    let said_here = Memo::new(move |_| {
+        let current = current.get();
+        let busy = linked.with(|linked| {
+            linked.iter().any(|(id, state)| {
+                Some(id) == current.as_ref() && state.is_some_and(|s| s.in_turn())
+            })
+        });
+        shared.chat.with(|c| {
+            if !ours(c) {
+                return Vec::new();
+            }
+            let list: Vec<_> = c.messages().map(|m| (m.seq, m.said_kind(), m.at)).collect();
+            unread::said_in(&list, busy)
+        })
+    });
+    let reading = Memo::new(move |_| {
+        let session = current.get()?;
+        let loaded = said_here.with(|list| list.last().map(|(seq, _)| *seq));
+        // 既読の位置は Deck が持つセッションだけ覚える。
+        let seq = shared.snapshot.with(|s| {
+            reads::owned(s.as_ref(), &session)
+                .then(|| reads::latest_seq(s.as_ref(), &session, loaded))
+        })?;
+        Some(reads::Reading {
+            key: unread::Key::Session(session),
+            seq,
+            posts: 0,
+        })
+    });
+    let before = reads::keep_read(reading);
+    // 新着の印を置く今のセッションの発言と、その印が「これより前にも新着があります」か。今のセッションの
+    // 読み込んだ最初の人に向けた発言から新着で、その前の発言を読み込んでいなければ、区切りの代わりに
+    // 断りをその発言の前に置く（上には前のセッションの発言が並ぶので、一覧の先頭ではなく）。
+    let new_at = Memo::new(move |_| {
+        before.with(|before| {
+            let (key, before) = before.as_ref()?;
+            let unread::Key::Session(session) = key else {
+                return None;
+            };
+            let has_older = shared.chat.with(|c| c.has_older());
+            said_here.with(|list| match unread::new_at(before, list, has_older)? {
+                unread::NewAt::Before(seq) => Some((session.clone(), seq, false)),
+                unread::NewAt::Earlier => {
+                    list.first().map(|(seq, _)| (session.clone(), *seq, true))
+                }
+            })
+        })
+    });
+
     let all_rows = Memo::new(move |_| chat::group_rows(messages(), |(_, m)| chat::is_quiet(m)));
     let handing_off =
         Memo::new(move |_| coordinator.with(|c| c.as_ref().is_some_and(|c| c.handing_off)));
@@ -416,7 +469,20 @@ pub fn DotChannel(shared: Shared, project: ProjectId) -> AnyView {
                         });
                     }
                         let cards = message.clone();
+                        let here = (session.clone(), message.seq);
+                        let mark = move || {
+                            new_at.with(|d| {
+                                d.as_ref()
+                                    .filter(|(session, seq, _)| (session, *seq) == (&here.0, here.1))
+                                    .map(|(_, _, earlier)| *earlier)
+                            })
+                        };
                         view! {
+                            {move || match mark() {
+                                Some(false) => Some(view! { <NewBreak /> }.into_any()),
+                                Some(true) => Some(view! { <EarlierNew /> }.into_any()),
+                                None => None,
+                            }}
                             <Message shared=shared session=StoredValue::new(session) channel=channel message=message assistant="bot" />
                             <BotCards shared=shared message=cards results=tool_results />
                         }.into_any()

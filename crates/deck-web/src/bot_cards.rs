@@ -646,6 +646,7 @@ mod tests {
             idea_issue_settings: Vec::new(),
             merge_queue: Vec::new(),
             pr_reviews: Vec::new(),
+            said: vec![],
         }
     }
 

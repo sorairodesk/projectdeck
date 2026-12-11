@@ -33,6 +33,7 @@ use crate::view::thread_list::ThreadListPage;
 use crate::view::thread_page::ThreadPageView;
 use crate::view::timeline_page::TimelinePageView;
 use crate::view::top::{Notices, Refresh, TopBar};
+use crate::view::unread;
 use crate::view::vault::DocsPage;
 use crate::view::works::WorksPage;
 
@@ -73,6 +74,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     minute::install();
     // 判断待ちのスヌーズの時計と片付け。同じく画面の外に付ける。
     snooze::install(shared);
+    // 未読の印の既読の位置の読み直しと片付け。同じく画面の外に付ける。
+    unread::install(shared);
     // 探す語。画面の外に持ち、開いた先から戻っても残す。
     let search_query = RwSignal::new(String::new());
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、

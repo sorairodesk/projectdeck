@@ -7,8 +7,8 @@ use deck_api::*;
 use deck_store::EventsSince;
 
 use super::{
-    HeldDetail, MAX_REPLAY, REPLAY_PAGE, Service, Subscription, api_error, lock, merge_queue,
-    page_limit, session_of, tracks, upstream,
+    HeldDetail, Inner, MAX_REPLAY, REPLAY_PAGE, Service, Subscription, api_error, lock,
+    merge_queue, page_limit, session_of, tracks, upstream,
 };
 use crate::{attention, view};
 
@@ -53,6 +53,8 @@ impl Service {
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
         let pr_reviews = merge_queue::visible_reviews(std::mem::take(&mut state.pr_reviews));
+        let Inner { store, said, .. } = &mut *inner;
+        let said = said.said(&**store, &state.sessions);
         Ok(StateSnapshot {
             rev: state.rev,
             generated_at: now,
@@ -68,6 +70,7 @@ impl Service {
             idea_issue_settings: state.idea_issue_settings,
             merge_queue,
             pr_reviews,
+            said,
         })
     }
 

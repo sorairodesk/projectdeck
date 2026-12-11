@@ -653,6 +653,7 @@ fn thread_list_item() -> ThreadListItem {
             channel: ChannelRef::Project(ProjectId("project-deck".into())),
             message: None,
         },
+        session: Some(SessionId("th-session-00000000-0001".into())),
     }
 }
 

@@ -171,6 +171,17 @@
         "project": {
           "$ref": "#/$defs/ProjectId"
         },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "スレッドの会話のセッション（[`ThreadPage::session`]）。まだ会話していなければ省く。\n画面は [`crate::StateSnapshot::said`] と合わせて、会話の未読の印に使う。"
+        },
         "title": {
           "type": "string"
         }

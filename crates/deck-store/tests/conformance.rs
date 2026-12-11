@@ -813,6 +813,113 @@ fn failures_record_nothing() {
 }
 
 #[test]
+fn said_gists_match_the_kinds_of_the_full_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let text = |text: &str| ContentBlock::Text(TextBlock { text: text.into() });
+    let tool = ContentBlock::ToolUse(ToolUseBlock {
+        block_id: BlockId("u".into()),
+        tool_use_id: "t".into(),
+        name: "Bash".into(),
+        input_preview: "ls".into(),
+        truncation: None,
+    });
+    let user = |seq: u32, blocks: Vec<ContentBlock>| ConversationMessage {
+        role: MessageRole::User,
+        ..message(seq, blocks)
+    };
+    let mut inner = message(9, vec![text("内側")]);
+    inner.parent_tool_use_id = Some("t".into());
+    let long_blank = " ".repeat(200);
+    let messages = vec![
+        user(1, vec![text("直して")]),
+        message(2, vec![text("見ます"), tool.clone()]),
+        message(3, vec![text("直しました")]),
+        user(4, vec![text("［Deck からの作業の知らせ］終わりました")]),
+        // 空白だけの長い区切りのあとの知らせの印も見る。
+        user(
+            5,
+            vec![
+                text(&long_blank),
+                text("\u{3000}［Deck からの PR の知らせ］CI"),
+            ],
+        ),
+        user(6, vec![text("［Deck からの Slack の知らせ］新しい発言")]),
+        user(7, vec![text("［Deck からの答えの知らせ］A")]),
+        message(8, vec![]),
+        inner,
+        message(10, every_block()),
+        message(11, vec![text(&long_blank), text("返事")]),
+    ];
+    let events: Vec<DeckEvent> = messages
+        .into_iter()
+        .map(DeckEvent::MessageAppended)
+        .collect();
+    memory.commit(at(0), events.clone()).unwrap();
+    sqlite.commit(at(0), events).unwrap();
+    let s = SessionId("s".into());
+    for store in [&sqlite as &dyn DeckStore, &memory] {
+        for (before, after, limit) in [(None, None, 20), (Some(9), None, 3), (None, Some(2), 4)] {
+            let query = MessagePageQuery {
+                before,
+                after,
+                limit,
+                detail: Detail::Summary,
+            };
+            let full = store.messages(&s, &query).unwrap();
+            let gists = store.said_gists(&s, &query).unwrap();
+            let expected: Vec<_> = full
+                .messages
+                .iter()
+                .map(|m| (m.seq, m.at, m.said_kind()))
+                .collect();
+            let actual: Vec<_> = gists.gists.iter().map(|g| (g.seq, g.at, g.kind)).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(gists.has_more, full.has_more);
+        }
+        let kinds: Vec<_> = store
+            .said_gists(
+                &s,
+                &MessagePageQuery {
+                    before: None,
+                    after: None,
+                    limit: 20,
+                    detail: Detail::Summary,
+                },
+            )
+            .unwrap()
+            .gists
+            .iter()
+            .map(|g| g.kind)
+            .collect();
+        use SaidKind::*;
+        assert_eq!(
+            kinds,
+            [
+                Prompt,
+                Tool,
+                Text,
+                Notice,
+                Notice,
+                QuietPrompt,
+                Prompt,
+                Other,
+                Other,
+                Tool,
+                Text
+            ]
+        );
+        let latest = store
+            .latest_message_seqs(&[s.clone(), SessionId("none".into())])
+            .unwrap();
+        assert_eq!(latest.len(), 1);
+        assert_eq!(latest.get(&s), Some(&11));
+        assert!(store.latest_message_seqs(&[]).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn response_key_is_recorded_with_the_events_once() {
     let dir = tempfile::tempdir().unwrap();
     let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
