@@ -23,8 +23,9 @@ use deck_agent::{
 };
 use deck_api::HostId;
 use deck_service::{
-    ApiToken, CloudAccess, CommandLauncher, Deps, Devices, DuetGateway, FileConfig, HostMonitor,
-    MergeQueue, OrcaService, Service, Shell, SlackAccess, SystemClock, SystemDeployer, Workspaces,
+    ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
+    DiffPlaces, DuetGateway, FileConfig, HostMonitor, MergeQueue, OrcaService, PROXY_V1_FEATURE,
+    Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces,
     cloud_router, examine_config, has_refusal, mcp_router, router_with_orca, spawn_background,
 };
 use deck_sources::{
@@ -36,11 +37,17 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
-const USAGE: &str = "使い方: deck-service [--standby] <設定.json>（起動）、deck-service --check <設定.json>（危ない設定を調べるだけ）";
+const USAGE: &str = "使い方: deck-service [--standby] <設定.json>（起動）、deck-service --check <設定.json>（危ない設定を調べるだけ）、deck-service --features（この版が読める形の名前を出す）";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
+    // この版が読める形。deckctl が、入口に PROXY の行を送らせてよい版かを見る（#148）。古い版はこの
+    // 引数を設定のファイルの名前として読み、読めずに 0 以外で終わる（送らせない側に倒れる）。
+    if args.len() == 1 && args[0] == "--features" {
+        println!("{PROXY_V1_FEATURE}");
+        return Ok(());
+    }
     let standby = args.first().is_some_and(|arg| arg == "--standby");
     let check = !standby && args.first().is_some_and(|arg| arg == "--check");
     if standby || check {
@@ -257,7 +264,35 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "deck-service: api_token_file がないので、API に認証をかけない（信頼できる経路だけで使う）"
         ),
     }
+    // Tailscale Serve の利用者の見出しでも通す（#148）。危ない組み合わせ（loopback の外の待ち受けなど）の
+    // 注意は、起動前の検査（examine_config）が出す。
+    if let Some(identity) = config
+        .tailscale_identity
+        .as_ref()
+        .filter(|identity| identity.enabled())
+    {
+        service.enable_tailscale_identity(TailscaleIdentity::new(
+            &identity.allowed_logins,
+            identity.serve_direct,
+        ))?;
+        let from = if identity.serve_direct {
+            "Serve が直接つなぐ loopback の相手"
+        } else {
+            "入口（deck-entry）が PROXY の行で loopback の待ち受けから来たと伝えた相手"
+        };
+        println!(
+            "deck-service: Tailscale Serve の利用者の見出しで通す（{from}の要求だけ。{}人）",
+            identity.allowed_logins.len()
+        );
+    }
     service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    // 作業の変更（diff）は、Deck が作る worktree と手元の clone の中だけを読む。
+    service.enable_session_diff(DiffPlaces {
+        roots: std::iter::once(config.worktree_root.clone())
+            .chain(config.repos.values().cloned())
+            .collect(),
+        bases: config.worktree_bases(),
+    })?;
     for note in config.queue_notes() {
         eprintln!("deck-service: {note}");
     }
@@ -355,7 +390,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     for (bind, listener) in listeners {
         println!("deck-service: http://{bind}/");
         let app = app.clone();
-        servers.spawn(async move { axum::serve(listener, app).await });
+        // 見出しを信じてよいかを相手のアドレスで決めるので、相手（deck-entry の後ろでは入口が PROXY の
+        // 行で伝える本当の相手）を要求に付ける。見出しを使わなくても、入口がいつ行を送ってきてもよいように、
+        // loopback の相手からの行はいつも読んで除く（#148）。
+        servers.spawn(async move {
+            axum::serve(
+                ClientAddressListener::new(listener),
+                app.into_make_service_with_connect_info::<ClientAddr>(),
+            )
+            .await
+        });
     }
 
     let mut terminate = signal(SignalKind::terminate())?;

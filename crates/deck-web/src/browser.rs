@@ -12,7 +12,8 @@ use std::cell::{Cell, RefCell};
 
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
-use crate::{cache, draft_store, mode, quick_reply, snooze, unread};
+use crate::theme::{self, ThemeChoice};
+use crate::{cache, draft_store, mode, quick_reply, review, snooze, unread};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -94,6 +95,30 @@ pub fn store_snapshot(snapshot: &StateSnapshot) {
 
 /// 状態を書けなかったときに、下書きから空けるゆとり（UTF-16 の単位の数）。
 const SNAPSHOT_SLACK_UNITS: usize = 64 * 1024;
+
+/// この端末の配色の選び方。保存が無ければ既定（ダーク）。
+pub fn stored_theme() -> ThemeChoice {
+    let value = storage().and_then(|storage| storage.get_item(theme::STORAGE_KEY).ok().flatten());
+    theme::from_storage(value.as_deref())
+}
+
+#[wasm_bindgen]
+extern "C" {
+    /// index.html の先頭のスクリプトが置く、保存した選択から配色を付け直す関数。
+    #[wasm_bindgen(js_name = deckApplyTheme, catch)]
+    fn deck_apply_theme() -> Result<(), JsValue>;
+}
+
+/// 配色の選び方を保存し、画面に当てる。書けなくても画面は動く（当てるのは保存できたときだけ）。
+pub fn store_theme(choice: ThemeChoice) {
+    if let Some(storage) = storage()
+        && storage
+            .set_item(theme::STORAGE_KEY, choice.to_stored())
+            .is_ok()
+    {
+        let _ = deck_apply_theme();
+    }
+}
 
 /// チャットの右の欄を畳んだことを覚えるキー。
 const SIDE_RAIL_KEY: &str = "deck-web.side-rail-hidden";
@@ -185,6 +210,42 @@ pub fn store_quick_replies(replies: &quick_reply::QuickReplies) -> bool {
         return false;
     }
     store_small(quick_reply::STORAGE_KEY, replies.encode().as_deref())
+}
+
+/// この端末に溜めた、セッションの送る前のレビュー。保存が無いもの、読めないものは空。
+pub fn stored_review(session: &str) -> review::Review {
+    storage()
+        .and_then(|storage| {
+            storage
+                .get_item(&review::storage_key(session))
+                .ok()
+                .flatten()
+        })
+        .map_or_else(review::Review::default, |raw| review::Review::decode(&raw))
+}
+
+/// セッションの送る前のレビューを保存する。空なら消す。書けたら `true`（[`store_small`] の決まり）。
+pub fn store_review(session: &str, value: &review::Review) -> bool {
+    store_small(&review::storage_key(session), value.encode().as_deref())
+}
+
+/// 同じタブの中で、レビューの保存を直接書き換えたことを知らせる出来事の名前。`storage` の出来事は
+/// ほかのタブにしか届かないので、こちらで知らせる。
+pub const REVIEW_CHANGED_EVENT: &str = "deck-web.review-changed";
+
+/// 送れたコメント（`ids`）を、保存から直接外す。送っている間に画面を移り、そのセッションの画面が
+/// 片付いたあとでも外せるように、画面の信号を通さない。開いている画面へは [`REVIEW_CHANGED_EVENT`] で
+/// 知らせ、読み直させる。
+pub fn remove_sent_review(session: &str, ids: &[u32]) {
+    let mut stored = stored_review(session);
+    if stored.remove_all(ids) {
+        store_review(session, &stored);
+    }
+    if let Some(window) = web_sys::window()
+        && let Ok(event) = web_sys::Event::new(REVIEW_CHANGED_EVENT)
+    {
+        let _ = window.dispatch_event(&event);
+    }
 }
 
 /// ブラウザの履歴を1つ戻る。戻る先が無い（このタブで開いた最初の画面）ときは何もせず `false`。

@@ -23,6 +23,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case interruptSession
     case forkSession
     case closeSession
+    case getSessionDiff
     case addBinding
     case removeBinding
 
@@ -139,6 +140,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .interruptSession: return "interrupt_session"
         case .forkSession: return "fork_session"
         case .closeSession: return "close_session"
+        case .getSessionDiff: return "get_session_diff"
         case .addBinding: return "add_binding"
         case .removeBinding: return "remove_binding"
 
@@ -257,6 +259,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .interruptSession: return "POST"
         case .forkSession: return "POST"
         case .closeSession: return "POST"
+        case .getSessionDiff: return "GET"
         case .addBinding: return "POST"
         case .removeBinding: return "POST"
 
@@ -376,6 +379,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .interruptSession: return "/v2/sessions/{session}/interrupt"
         case .forkSession: return "/v2/sessions/{session}/fork"
         case .closeSession: return "/v2/sessions/{session}/close"
+        case .getSessionDiff: return "/v2/sessions/{session}/diff"
         case .addBinding: return "/v2/bindings"
         case .removeBinding: return "/v2/bindings/remove"
 

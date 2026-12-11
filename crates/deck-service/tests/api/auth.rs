@@ -184,3 +184,196 @@ fn the_token_is_set_once() {
             .is_err()
     );
 }
+
+// ---- Tailscale Serve の利用者の見出し（#148） ----
+
+/// 見出しで通す利用者。
+const ALICE: &str = "alice@example.com";
+
+/// `serve_direct` は Serve が deck-service へ直接つなぐ形。`false` は deck-entry の後ろ（本番）。
+fn with_tailscale(guard: bool, serve_direct: bool) -> Harness {
+    let h = if guard { guarded() } else { harness() };
+    h.service
+        .enable_tailscale_identity(deck_service::TailscaleIdentity::new(
+            &[ALICE.into()],
+            serve_direct,
+        ))
+        .unwrap();
+    h
+}
+
+/// 要求の相手。`Direct` は PROXY の行のない接続の TCP の相手、`Relayed` は TCP の相手と、行が伝えた相手。
+#[derive(Clone, Copy)]
+enum Peer {
+    Unknown,
+    Direct(&'static str),
+    Relayed(&'static str, &'static str),
+}
+
+fn attach(request: &mut Request<Body>, peer: Peer) {
+    let client = match peer {
+        Peer::Unknown => return,
+        Peer::Direct(peer) => deck_service::ClientAddr::new(peer.parse().unwrap()),
+        Peer::Relayed(peer, source) => {
+            deck_service::ClientAddr::relayed(peer.parse().unwrap(), source.parse().unwrap())
+        }
+    };
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(client));
+}
+
+/// `peer` から来た、`login` の見出しを付けた要求。
+fn from_tailscale(path: &str, login: &str, peer: Peer) -> Request<Body> {
+    let mut request = Request::get(path)
+        .header("Tailscale-User-Login", login)
+        .header("Tailscale-User-Name", "Alice")
+        .body(Body::empty())
+        .unwrap();
+    attach(&mut request, peer);
+    request
+}
+
+/// Serve → 入口の loopback の待ち受け → deck-service。
+const VIA_ENTRY: Peer = Peer::Relayed("127.0.0.1:40000", "127.0.0.1:50000");
+
+#[tokio::test]
+async fn tailscale_login_via_the_entry_is_let_in() {
+    let h = with_tailscale(true, false);
+    for peer in [
+        VIA_ENTRY,
+        Peer::Relayed("[::1]:40000", "[::1]:50000"),
+        Peer::Relayed("127.0.0.1:40000", "[::ffff:127.0.0.1]:50000"),
+    ] {
+        let response = h.raw(from_tailscale("/v2/state", ALICE, peer)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        // トークンのある要求と同じに、版番号も付ける。
+        assert!(response.headers().contains_key("x-deck-rev"));
+    }
+    // 書き込みも通る。
+    let mut post = post_idea("ts", None);
+    post.headers_mut()
+        .insert("tailscale-user-login", ALICE.parse().unwrap());
+    attach(&mut post, VIA_ENTRY);
+    assert_eq!(h.raw(post).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn behind_the_entry_the_header_fails_closed() {
+    let h = with_tailscale(true, false);
+    for peer in [
+        // 入口が行を送らない（古い入口、印のない版、ほかの TCP の中継）。tailnet の相手かもしれない。
+        Peer::Direct("127.0.0.1:40000"),
+        Peer::Direct("[::1]:40000"),
+        // 入口が loopback の外の待ち受け（tailnet）で受けた相手。
+        Peer::Relayed("127.0.0.1:40000", "100.64.1.2:50000"),
+        // loopback を名乗る行でも、loopback の外から届いたもの。
+        Peer::Relayed("100.64.1.2:40000", "127.0.0.1:50000"),
+        // tailnet や LAN から直接。
+        Peer::Direct("100.64.1.2:50000"),
+        Peer::Unknown,
+    ] {
+        let response = h.raw(from_tailscale("/v2/state", ALICE, peer)).await;
+        assert_unauthorized(response).await;
+    }
+}
+
+#[tokio::test]
+async fn serve_direct_trusts_only_loopback_peers() {
+    let h = with_tailscale(true, true);
+    for peer in [Peer::Direct("127.0.0.1:50000"), Peer::Direct("[::1]:50000")] {
+        let response = h.raw(from_tailscale("/v2/state", ALICE, peer)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    for peer in [
+        Peer::Direct("100.64.1.2:50000"),
+        Peer::Direct("192.168.1.2:50000"),
+        Peer::Relayed("127.0.0.1:40000", "100.64.1.2:50000"),
+        Peer::Unknown,
+    ] {
+        let response = h.raw(from_tailscale("/v2/state", ALICE, peer)).await;
+        assert_unauthorized(response).await;
+    }
+}
+
+#[tokio::test]
+async fn the_header_is_not_a_credential_for_other_sites() {
+    let h = with_tailscale(true, false);
+    // 同じオリジンのページと、利用者自身が開いたものは通す。
+    for (name, value) in [
+        ("sec-fetch-site", "same-origin"),
+        ("sec-fetch-site", "none"),
+        ("origin", "https://127.0.0.1:18765"),
+    ] {
+        let mut request = from_tailscale("/v2/state", ALICE, VIA_ENTRY);
+        request
+            .headers_mut()
+            .insert(header::HOST, "127.0.0.1:18765".parse().unwrap());
+        request.headers_mut().insert(name, value.parse().unwrap());
+        assert_eq!(
+            h.raw(request).await.status(),
+            StatusCode::OK,
+            "{name}: {value}"
+        );
+    }
+    // 別のサイトのページがブラウザに送らせた要求は、見出しでは通さない。
+    for (name, value) in [
+        ("sec-fetch-site", "cross-site"),
+        ("sec-fetch-site", "same-site"),
+        ("origin", "https://evil.example"),
+        ("origin", "null"),
+    ] {
+        let mut request = from_tailscale("/v2/state", ALICE, VIA_ENTRY);
+        request
+            .headers_mut()
+            .insert(header::HOST, "127.0.0.1:18765".parse().unwrap());
+        request.headers_mut().insert(name, value.parse().unwrap());
+        assert_unauthorized(h.raw(request).await).await;
+    }
+    // 書き込みも同じ（Origin の検査より先に、認証で断る）。
+    let mut post = post_idea("x", None);
+    post.headers_mut()
+        .insert("tailscale-user-login", ALICE.parse().unwrap());
+    post.headers_mut()
+        .insert("sec-fetch-site", "cross-site".parse().unwrap());
+    attach(&mut post, VIA_ENTRY);
+    assert_unauthorized(h.raw(post).await).await;
+}
+
+#[tokio::test]
+async fn unknown_tailscale_login_falls_back_to_the_token() {
+    let h = with_tailscale(true, false);
+    assert_unauthorized(
+        h.raw(from_tailscale("/v2/state", "bob@example.com", VIA_ENTRY))
+            .await,
+    )
+    .await;
+    // 一覧にない利用者でも、トークンがあれば今までどおり通る（CLI・MCP の経路）。
+    let mut request = from_tailscale("/v2/state", "bob@example.com", VIA_ENTRY);
+    request.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {}", token()).parse().unwrap(),
+    );
+    assert_eq!(h.raw(request).await.status(), StatusCode::OK);
+    // 見出しのない要求も同じ。
+    let bearer = Some((header::AUTHORIZATION, format!("Bearer {}", token())));
+    assert_eq!(h.raw(post_idea("b", bearer)).await.status(), StatusCode::OK);
+    assert_unauthorized(h.get("/v2/state").await).await;
+}
+
+#[tokio::test]
+async fn tailscale_header_is_ignored_unless_configured() {
+    let h = guarded();
+    let response = h.raw(from_tailscale("/v2/state", ALICE, VIA_ENTRY)).await;
+    assert_unauthorized(response).await;
+    // トークンを設定していなければ、今までどおり認証はない。
+    let open = with_tailscale(false, false);
+    let response = open
+        .raw(from_tailscale(
+            "/v2/state",
+            "bob@example.com",
+            Peer::Direct("100.64.1.2:1"),
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}

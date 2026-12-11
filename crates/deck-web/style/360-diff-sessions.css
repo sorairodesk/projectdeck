@@ -1,0 +1,71 @@
+/*
+ * 作業の変更（diff）と、行へのコメント（#101）。セッションの画面の「変更」と、入力欄の上の送る前のレビュー。
+ * 行の塊（.diff-scroll）だけを横にスクロールし、ページの幅は広げない。行番号は塊の左に貼り付ける。
+ * 行の下に開くコメントの欄（.diff-below）は、塊の幅（100cqi）で左に貼り付け、横に送っても見える所に置く。
+ */
+.session-tabs { display: flex; flex-wrap: wrap; gap: var(--space-4); margin: var(--space-4) 0; }
+/* 「会話」と「変更」は両方とも描いたまま、見ていない方を隠す（開いたファイルや書きかけのコメントを残す）。
+   包みの箱は並べ方に関わらないよう display: contents にする */
+.session-pane { display: contents; }
+.session-pane[hidden] { display: none; }
+
+.diff-view { display: grid; gap: var(--space-4); max-width: var(--width-read); min-width: 0; }
+.diff-view > .hint { margin: 0; }
+/* 押したときに iOS のキーボードを出すための、見えない入力欄（16px 未満だと iOS が拡大する） */
+.diff-focus-proxy { position: fixed; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; resize: none; font-size: 16px; pointer-events: none; }
+.diff-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); min-width: 0; }
+.diff-summary { margin: 0; min-width: 0; font-size: var(--text-note); color: var(--ink-muted); overflow-wrap: anywhere; }
+
+.diff-file { min-width: 0; background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); overflow: hidden; }
+.diff-file-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3) var(--space-4); padding: var(--space-3) var(--space-4); cursor: pointer; }
+.diff-path { flex: 1 1 auto; min-width: 0; font-family: var(--font-mono); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.diff-stat { font-family: var(--font-mono); font-size: var(--text-note); color: var(--ink-subtle); }
+.diff-empty { margin: 0; padding: 0 var(--space-4) var(--space-4); }
+.diff-file > .hint { margin: 0; padding: var(--space-3) var(--space-4); }
+
+.diff-hunk { border-top: var(--border-hair) solid var(--line); }
+.diff-hunk-head { margin: 0; padding: var(--space-2) var(--space-4); font-family: var(--font-mono); font-size: var(--text-note); color: var(--ink-subtle); background: var(--surface-sunken); overflow-wrap: anywhere; }
+.diff-scroll { overflow-x: auto; container-type: inline-size; }
+.diff-table { display: grid; width: max-content; min-width: 100%; font-family: var(--font-mono); font-size: var(--text-sm); line-height: var(--leading-normal); }
+.diff-row { display: flex; align-items: stretch; cursor: pointer; }
+.diff-row:hover, .diff-row:focus-visible { background: var(--surface-hover); }
+.diff-row[aria-expanded="true"] { outline: var(--border-hair) solid var(--accent); outline-offset: calc(var(--border-hair) * -1); }
+.diff-add { background: var(--ok-fill); }
+.diff-del { background: var(--danger-fill); }
+.diff-gutter { position: sticky; left: 0; display: flex; flex: none; align-items: baseline; font-size: var(--text-note); color: var(--ink-subtle); background: var(--surface-panel); user-select: none; }
+.diff-add .diff-gutter { background: var(--ok-fill); }
+.diff-del .diff-gutter { background: var(--danger-fill); }
+.diff-num { min-width: 5ch; padding: 0 var(--space-2); text-align: right; }
+.diff-mark { width: 2ch; text-align: center; }
+.diff-add .diff-mark { color: var(--ok); }
+.diff-del .diff-mark { color: var(--danger); }
+.diff-code { padding: 0 var(--space-5) 0 var(--space-2); white-space: pre; font: inherit; background: none; }
+.diff-eol { flex: none; align-self: center; margin-right: var(--space-4); padding: 0 var(--space-2); font-family: var(--font-sans); font-size: var(--text-note); color: var(--ink-subtle); border: var(--border-hair) solid var(--line); border-radius: var(--radius-control); }
+.diff-drifted { display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); background: var(--surface-sunken); border-top: var(--border-hair) solid var(--line); }
+.diff-drifted > .hint { margin: 0; }
+.diff-note-main { display: grid; flex: 1; gap: var(--space-1); min-width: 0; }
+
+.diff-below { position: sticky; left: 0; box-sizing: border-box; width: 100cqi; display: grid; gap: var(--space-3); padding: var(--space-3) var(--space-4); font-family: var(--font-sans); font-size: var(--text-md); background: var(--surface-sunken); border-block: var(--border-hair) solid var(--line); }
+.diff-note { display: flex; align-items: flex-start; gap: var(--space-4); padding: var(--space-3) var(--space-4); background: var(--surface-panel); border-left: var(--border-accent) solid var(--accent); border-radius: var(--radius-control); }
+.diff-note-body { flex: 1; min-width: 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-comment { display: grid; gap: var(--space-3); }
+.diff-comment-input { box-sizing: border-box; width: 100%; resize: vertical; font: inherit; }
+.diff-comment .hint { margin: 0; }
+
+.review-pending { display: grid; gap: var(--space-3); max-height: var(--size-scroll-max); overflow-y: auto; padding: var(--space-3) var(--space-4); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.review-list { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.review-item { display: flex; align-items: flex-start; gap: var(--space-4); }
+.review-item-main { display: grid; flex: 1; gap: var(--space-1); min-width: 0; }
+.review-place { margin: 0; font-family: var(--font-mono); font-size: var(--text-note); color: var(--ink-subtle); overflow-wrap: anywhere; }
+.review-line { display: block; overflow-x: auto; white-space: pre; font-family: var(--font-mono); font-size: var(--text-note); }
+.review-body { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.review-pending .actions { align-items: center; }
+
+/* 指で触る画面。行は全幅を押せるので、高さは押せるボタンの大きさ（--size-control）にそろえる（44px にすると
+   変更が読みにくくなる）。タブとファイルの見出しは --size-touch にする */
+@media (pointer: coarse), (max-width: 759px) {
+  .diff-row { min-height: var(--size-control); align-items: center; }
+  .diff-gutter { align-self: stretch; align-items: center; }
+  .diff-file-head { min-height: var(--size-touch); }
+  .session-tabs button { min-height: var(--size-touch); }
+}

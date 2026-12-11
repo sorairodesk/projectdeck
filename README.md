@@ -182,7 +182,7 @@ curl -s http://127.0.0.1:18765/v2/mcp-usage | jq '.servers[] | {server, definiti
 
 サービスの待ち受け（`bind`）は loopback（`127.0.0.1`）と `100.64.0.0/10` の範囲のアドレスだけに制限しています。tailnet だけに制限しているのではありません。`100.64.0.0/10` は Tailscale がアドレスを割り当てる範囲ですが、CGNAT（RFC 6598）と共用の範囲でもあり、サービスはそのアドレスが Tailscale のものかを確かめません。CGNAT の回線やほかの VPN で同じ範囲のアドレスを持つ機械では、tailnet 以外の相手にも届きます。`bind` には Tailscale が割り当てたアドレス（`tailscale ip -4` で分かります）だけを書き、届く範囲は Tailscale の ACL で絞ってください。トークンを設定しない場合、その経路に届く相手はだれでも API を読み書きできます。
 
-`deck-service` は設定を読んだら、待ち受けを始める前に危ない組み合わせを調べます。断るのは、loopback の外（`100.64.0.0/10`）で待ち受けるのに `api_token_file` がない設定と、設定ファイル・そのフォルダ・`data_dir`・`api_token_file` のフォルダがだれでも書ける（`o+w`）権限で、全部を出して何も始めずに止まります（`--standby` でも同じ）。`data_dir` に本人以外も入れる権限、鍵のない ntfy の topic を書いた設定ファイルをだれでも読める権限、`work_permission_mode` の `bypassPermissions`、ワイルドカードのつもりの `host_names`（`*` などは効きません）には `deck-service: 注意: …` を出して起動します。`deck-service --check <設定.json>` は何も起こさずに結果だけを出し、断るものがあれば 0 以外で終わります。loopback だけならトークンなしでも起動します（開発用）。
+`deck-service` は設定を読んだら、待ち受けを始める前に危ない組み合わせを調べます。断るのは、loopback の外（`100.64.0.0/10`）で待ち受けるのに `api_token_file` がない設定と、設定ファイル・そのフォルダ・`data_dir`・`api_token_file` のフォルダがだれでも書ける（`o+w`）権限で、全部を出して何も始めずに止まります（`--standby` でも同じ）。`data_dir` に本人以外も入れる権限、鍵のない ntfy の topic を書いた設定ファイルをだれでも読める権限、`work_permission_mode` の `bypassPermissions`、ワイルドカードのつもりの `host_names`（`*` などは効きません）、トークンのない設定や loopback の外の待ち受けと組み合わせた `tailscale_identity`（下の「Tailscale Serve の利用者で認証する」）には `deck-service: 注意: …` を出して起動します。`deck-service --check <設定.json>` は何も起こさずに結果だけを出し、断るものがあれば 0 以外で終わります。loopback だけならトークンなしでも起動します（開発用）。
 
 API のトークンを設定すると、`/v2/…` のすべての要求（読み取りも書き込みも）にトークンが要ります。Web の配信物（`/web/…`）とトークンを入れる画面（`/login`）だけは、トークンなしで開けます。例外は下に書く UI pick の4つの書き込みと、1つの読み取りです。
 
@@ -213,6 +213,38 @@ API のトークンを設定すると、`/v2/…` のすべての要求（読み
 Apple のクライアントはトークンにまだ対応していないので、使う場合はトークンを設定しないでください。
 
 トークンの有無にかかわらず、ブラウザの別のサイトのページからの書き込みは次の3つで断ります。`Host` は IP アドレス・`localhost`・`host_names` に書いた名前だけを受けます（DNS rebinding 対策）。`Origin` のある書き込みは `Host` と同じオリジンのものだけを受けます（例外は企画の mod に書いたオリジンからの UI pick）。書き込みの本文はフォーム・`text/plain`・種類のない本文を 415 で断り、別のサイトからは事前の確認（CORS preflight）なしに送れないようにしています。
+
+### Tailscale Serve の利用者で認証する（任意。既定は使わない）
+
+tailnet の中のブラウザからは、トークンを入れずに Tailscale の利用者として入る形も選べます（#148）。Deck は loopback だけで待ち受け、tailnet へは `tailscale serve` で出します。Serve は tailnet の相手の要求に、その利用者の login（`Tailscale-User-Login`）と名前（`Tailscale-User-Name`）の見出しを付けて Deck へ中継します（相手が付けてきた同じ名前の見出しは Serve が消します）。HTTPS の証明書も Serve が持つので、Deck 自身は HTTP のままで、ブラウザからは `https://<機械の名前>.<tailnet の名前>.ts.net/` で開けます（#103 の HTTPS はこれで足ります）。
+
+1. 「API のトークン」の手順でトークンを設定します。見出しで入れるのはトークンを設定したときだけで、トークンがなければ API にはもともと認証がかかりません
+2. `config.json` に、通す利用者の login を書きます。login は `tailscale status --json` の `User` の `LoginName` や、管理画面の Users で分かります（GitHub で入る tailnet なら `alice@github` の形です）。`@` の前は大文字と小文字を区別し、後ろは区別しません。一覧を空にするか、この欄を省くと使いません
+
+   ```json
+   "bind": ["127.0.0.1:18765"],
+   "host_names": ["deck-server.example-tailnet.ts.net"],
+   "tailscale_identity": { "allowed_logins": ["alice@example.com"] }
+   ```
+
+   Serve が中継する `Host` は `ts.net` の名前なので、`host_names` にその名前を足します（足さないと `Host` の確かめで断ります）。`deckctl` を使わず、Serve を deck-service の待ち受けへ直接向ける形（下の「直接つなぐ形」）では、`"serve_direct": true` も書きます
+3. Serve を立てます。向ける先は、deckctl の本番では入口（deck-entry）の **loopback の** `api` の待ち受け、直接つなぐ形では deck-service の `bind` の `127.0.0.1` です
+
+   ```bash
+   tailscale serve --bg --https=443 http://127.0.0.1:18765
+   tailscale serve status
+   ```
+
+   Serve は **HTTP の形（`--https=443 http://127.0.0.1:…`）だけ**で使います。見出しを付け、相手が付けてきた同じ名前の見出しを消すのは、Serve が HTTP を解くこの形だけです。Deck のポート（入口・deck-service のどれも）へ、`tailscale serve --tcp`・`--tls-terminated-tcp`、socat、ほかの人と共用の `ssh -L`、見出しをそのまま通すこのPCの中のプロキシを向けないでください。そうした中継は相手の見出しをそのまま届けるので、届いた先によっては利用者を偽れます（下の決まりで多くは断りますが、それに頼らないでください）。`tailscale funnel` でも出さないでください（インターネットからの要求には見出しが付かないので、トークンが要るだけですが、Deck を外に出す理由はありません）
+
+**見出しを信じる決まり**: 見出しを信じるのは、相手が loopback（`127.0.0.1`・`::1`。Serve はここから中継します）で、そのことを確かな出どころから知った要求だけです。どの設定の組み合わせでも、loopback の外の相手を見出しで通すことはありません（間違えたときは、見出しを使わずにトークンで確かめる側に倒れます）。
+
+- deck-entry の後ろ（既定。deckctl の本番）: 入口は TCP のまま中継するので、deck-service からは入口を通ったどの接続も `127.0.0.1` から来たように見えます。そこで、見出しを使う版へは、入口が中継の初めに PROXY protocol（v1）の1行で本当の相手を伝えます。deck-service は、その行が伝えた相手が loopback のとき（Serve → 入口の loopback の待ち受け → deck-service）だけ見出しを信じます。入口の loopback の外の待ち受け（tailnet の `100.64.0.1` など）へ直接届いた要求は、行が tailnet の相手を伝えるので見出しを見ません。行のない接続（古い入口や、ほかの TCP の中継を通ったもの）の見出しも信じません。行を読むのは、TCP の相手が loopback の接続だけです
+- 直接つなぐ形（`"serve_direct": true`）: Serve が deck-service の `bind` の `127.0.0.1` へ直接つなぎ、間に TCP の中継を置かない形です。TCP の相手が loopback の要求の見出しを信じます。`bind` に loopback の外のアドレスもあると、`deck-service` は起動のときに注意を出します（その待ち受けへ直接届いた要求は見出しでは通しません）。deck-entry などの TCP の中継の後ろでは書かないでください（deckctl は版の設定から外します）
+
+見出しは Serve が tailnet の相手のすべての要求に付けるので、ブラウザから見れば Cookie と同じく勝手に付く資格情報です。別のサイトのページがブラウザに送らせた要求（`Sec-Fetch-Site` が `same-origin`・`none` 以外のもの、`Origin` が `Host` と違うもの。企画の mod の画面からの要求も含む）は、見出しでは通さず、トークンか mod の決まりで確かめます。見出しがない要求と、一覧にない利用者の要求もトークンで確かめるので、`deck-cli`・native の窓・MCP など、トークンで呼ぶ経路は変わりません。このPCのほかの利用者も loopback から見出しを付けて送れるので、ほかの人が入れる PC では使わないでください。
+
+**deckctl の本番で使うとき**: 入口がどの版へ行を送るかは、`deckctl switch` が版ごとに `active.json` に書きます（見出しを使う版は、`api` の中継先を `targets` ではなく `proxy_targets` に書きます）。入口は接続ごとにこのファイルを読むので、見出しを使う版と使わない版の間で切り替えても戻しても、それぞれの版が読める形で届きます。`cloud` へは送りません。この欄を知らない古い入口は、見出しを使う版の `api` を見つけられずに接続を断ります（行を送らずに中継することはありません）。そのため、見出しを使う前に、新しい版の `bin/deck-entry` を `DECK_HOME/bin/` に置き直し、`systemctl --user restart deck-entry` で入口を起こし直してください。`deckctl preflight` と `deckctl switch` は、本番の設定で `tailscale_identity` を使うのに、`entry.json` がないとき、`DECK_HOME/bin/deck-entry` か版の `deck-service` が行を扱えないとき（`--features` に `proxy-v1` を出さない）に止めます。`rollback` は止めずに、見出しを使わない設定で戻します（トークンでは入れます）。`entry.json` の待ち受けは今までどおり loopback と tailnet のアドレスのどちらでもよく、行を送るかを待ち受けごとに書く欄はありません。
 
 クラウドのエージェント向けの MCP（`cloud_mcp`）は、これとは別のトークン（画面の「クラウド接続」で発行）で守っています。
 

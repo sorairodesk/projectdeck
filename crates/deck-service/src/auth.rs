@@ -4,11 +4,14 @@
 //! 時間が一定の方法で比べる。
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 
 use axum::http::{HeaderMap, header};
 use deck_api::{TOKEN_COOKIE, token_from_file_text};
 use sha2::{Digest, Sha256};
+
+use crate::ClientAddr;
 
 /// 設定したトークン（のハッシュ）。
 pub struct ApiToken {
@@ -64,6 +67,90 @@ impl ApiToken {
     pub fn allows(&self, headers: &HeaderMap) -> bool {
         presented_tokens(headers).any(|token| self.matches(token))
     }
+}
+
+/// Tailscale Serve が付ける、利用者の login の見出し。
+pub const TAILSCALE_USER_LOGIN: &str = "tailscale-user-login";
+
+/// Tailscale Serve の利用者の見出しで通す利用者（#148。設定は [`crate::TailscaleIdentityConfig`]）。
+///
+/// 見出しを信じるのは、相手が loopback で、そのことを確かな出どころから知った要求だけ（[`Self::allows`]）。
+/// 設定を間違えても、loopback の外の相手を見出しで通すことはない側に倒す。
+#[derive(Debug, Clone)]
+pub struct TailscaleIdentity {
+    /// `@` の前と、小文字にした `@` の後ろ。
+    allowed: Vec<(String, String)>,
+    /// Tailscale Serve がこの deck-service の待ち受けへ直接つなぐ（間に deck-entry などの TCP の中継が
+    /// ない）。そのときだけ、PROXY の行のない loopback の接続を Serve からのものとして扱う。
+    serve_direct: bool,
+}
+
+impl TailscaleIdentity {
+    /// 通す login の一覧から作る。形は設定を読むときに確かめてあるので、`@` のないものは使わない。
+    /// `serve_direct` は [`crate::TailscaleIdentityConfig::serve_direct`]。
+    pub fn new(logins: &[String], serve_direct: bool) -> Self {
+        Self {
+            allowed: logins
+                .iter()
+                .filter_map(|login| split_login(login))
+                .collect(),
+            serve_direct,
+        }
+    }
+
+    /// 通す利用者がいるか。空なら見出しでは何も通さない。
+    pub fn enabled(&self) -> bool {
+        !self.allowed.is_empty()
+    }
+
+    /// 見出しの login が一覧にあり、相手が確かに loopback か。
+    ///
+    /// - TCP の相手が loopback でなければ通さない（tailnet や LAN から直接届いた要求の見出しは、相手が
+    ///   好きに書ける）。相手が分からない要求も通さない。
+    /// - 接続の初めに PROXY の行があれば（入口が送る。loopback の相手からの行だけを読む）、行が伝えた
+    ///   相手が loopback のとき（Tailscale Serve → 入口の loopback の待ち受け → deck-service）だけ通す。
+    /// - 行がなければ、`serve_direct` のときだけ通す。入口の後ろで行が来ないのは、入口が古いか、この版へ
+    ///   行を送る印がないか、ほかの TCP の中継が前にあるときで、TCP の相手の `127.0.0.1` は本当の相手では
+    ///   ないかもしれないので信じない。
+    ///
+    /// 見出しが2つ以上あるもの、文字として読めないものも通さない。
+    pub fn allows(&self, headers: &HeaderMap, client: Option<&ClientAddr>) -> bool {
+        if !self.enabled() {
+            return false;
+        }
+        let Some(client) = client else {
+            return false;
+        };
+        if !is_loopback(client.peer()) {
+            return false;
+        }
+        let trusted = match client.relayed_from() {
+            Some(source) => is_loopback(source),
+            None => self.serve_direct,
+        };
+        if !trusted {
+            return false;
+        }
+        let mut values = headers.get_all(TAILSCALE_USER_LOGIN).iter();
+        let (Some(value), None) = (values.next(), values.next()) else {
+            return false;
+        };
+        let Some((user, domain)) = value.to_str().ok().and_then(split_login) else {
+            return false;
+        };
+        self.allowed.iter().any(|(u, d)| *u == user && *d == domain)
+    }
+}
+
+fn is_loopback(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_loopback()
+}
+
+/// `名前@ドメイン` を分け、ドメインを小文字にする。前後の空白は除く。
+fn split_login(login: &str) -> Option<(String, String)> {
+    let (user, domain) = login.trim().rsplit_once('@')?;
+    (!user.is_empty() && !domain.is_empty())
+        .then(|| (user.to_string(), domain.to_ascii_lowercase()))
 }
 
 /// 要求が出しているトークン。`Authorization: Bearer <トークン>` と、Cookie の [`TOKEN_COOKIE`]。
@@ -135,6 +222,81 @@ mod tests {
         assert!(ApiToken::new("short").is_err());
         let api = ApiToken::new(&token()).unwrap();
         assert!(!format!("{api:?}").contains("0123"));
+    }
+
+    fn login(value: &str) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        map.append(TAILSCALE_USER_LOGIN, HeaderValue::from_str(value).unwrap());
+        map
+    }
+
+    fn direct(peer: &str) -> ClientAddr {
+        ClientAddr::new(peer.parse().unwrap())
+    }
+
+    fn relayed(peer: &str, source: &str) -> ClientAddr {
+        ClientAddr::relayed(peer.parse().unwrap(), source.parse().unwrap())
+    }
+
+    #[test]
+    fn tailscale_login_is_trusted_only_from_loopback_and_the_list() {
+        let identity = TailscaleIdentity::new(&["alice@Example.com".into()], true);
+        let alice = login("alice@example.com");
+        let allows =
+            |headers: &HeaderMap, client: ClientAddr| identity.allows(headers, Some(&client));
+        assert!(allows(&alice, direct("127.0.0.1:50000")));
+        assert!(allows(&alice, direct("[::1]:50000")));
+        assert!(allows(&alice, direct("[::ffff:127.0.0.1]:50000")));
+        // ドメインは大文字と小文字を区別しない。名前は区別する。
+        assert!(allows(&login("alice@EXAMPLE.COM"), direct("127.0.0.1:1")));
+        assert!(!allows(&login("Alice@example.com"), direct("127.0.0.1:1")));
+        // loopback の外（tailnet・LAN から直接）や、相手の分からない要求の見出しは信じない。
+        assert!(!allows(&alice, direct("100.64.1.2:50000")));
+        assert!(!allows(&alice, direct("192.168.1.2:50000")));
+        assert!(!identity.allows(&alice, None));
+        // 一覧にない、空、2つある、見出しがない。
+        assert!(!allows(&login("bob@example.com"), direct("127.0.0.1:1")));
+        assert!(!allows(&login(""), direct("127.0.0.1:1")));
+        let mut twice = login("alice@example.com");
+        twice.append(
+            TAILSCALE_USER_LOGIN,
+            HeaderValue::from_static("bob@example.com"),
+        );
+        assert!(!allows(&twice, direct("127.0.0.1:1")));
+        assert!(!allows(&HeaderMap::new(), direct("127.0.0.1:1")));
+    }
+
+    #[test]
+    fn behind_the_entry_only_a_line_naming_loopback_is_trusted() {
+        // 既定（serve_direct なし）は、入口の後ろにいるものとして扱う。
+        let identity = TailscaleIdentity::new(&["alice@example.com".into()], false);
+        let alice = login("alice@example.com");
+        let allows = |client: ClientAddr| identity.allows(&alice, Some(&client));
+        // 行のない loopback の接続は、入口が古いか行を送らない設定のとき、tailnet の相手かもしれない。
+        assert!(!allows(direct("127.0.0.1:50000")));
+        assert!(!allows(direct("[::1]:50000")));
+        // 入口が loopback の待ち受け（Tailscale Serve が中継する先）で受けたものは通す。
+        assert!(allows(relayed("127.0.0.1:40000", "127.0.0.1:50000")));
+        assert!(allows(relayed(
+            "127.0.0.1:40000",
+            "[::ffff:127.0.0.1]:50000"
+        )));
+        // 入口が loopback の外の待ち受けで受けたものは通さない。
+        assert!(!allows(relayed("127.0.0.1:40000", "100.64.1.2:50000")));
+        // loopback を名乗る行でも、loopback の外の相手から届いたものは通さない（待ち受けはそもそも
+        // 読まないが、ここでも断る）。
+        assert!(!allows(relayed("100.64.1.2:40000", "127.0.0.1:50000")));
+        // serve_direct でも、行があれば行の相手で決める。
+        let direct_serve = TailscaleIdentity::new(&["alice@example.com".into()], true);
+        let client = relayed("127.0.0.1:40000", "100.64.1.2:50000");
+        assert!(!direct_serve.allows(&alice, Some(&client)));
+    }
+
+    #[test]
+    fn empty_tailscale_list_lets_nobody_in() {
+        let identity = TailscaleIdentity::new(&[], true);
+        assert!(!identity.enabled());
+        assert!(!identity.allows(&login("alice@example.com"), Some(&direct("127.0.0.1:1"))));
     }
 
     #[cfg(unix)]

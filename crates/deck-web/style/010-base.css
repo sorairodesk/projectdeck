@@ -19,7 +19,7 @@ body {
   font: var(--text-md)/var(--leading-normal) var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
-::selection { background: var(--accent); color: var(--on-accent); }
+::selection { background: var(--accent-line); color: var(--ink); }
 :focus-visible { outline: var(--border-strong) solid var(--link); outline-offset: var(--space-1); }
 a { color: var(--link); text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -65,7 +65,7 @@ main > .notice { margin-right: var(--width-tools); }
 /* 記号だけのボタン（更新、設定） */
 .icon-button { width: var(--size-control); padding: 0; color: var(--ink-muted); background: transparent; }
 .icon-button:hover:not(:disabled) { color: var(--ink); }
-.icon-button.on { color: var(--on-accent); background: var(--accent); }
+.icon-button.on { color: var(--accent-ink); background: var(--accent-fill); }
 .glyph { width: var(--size-glyph); height: var(--size-glyph); fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
 /* 「その他」の中身（view/nav.rs の MoreMenu）。左の欄の下と、スマホ幅の下からの欄に置く */
@@ -82,7 +82,7 @@ main > .notice { margin-right: var(--width-tools); }
   color: var(--ink-muted);
 }
 .menu-body a:hover { text-decoration: none; background: var(--surface-hover); color: var(--ink); }
-.menu-body a.on { background: var(--accent); color: var(--on-accent); }
+.menu-body a.on, .menu-body a.on:hover { background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-hover); color: var(--accent-ink); box-shadow: inset 0 0 0 var(--border-hair) var(--accent-line); }
 .menu-line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-5); margin: var(--space-2) 0 0; }
 
 .top-end { display: flex; align-items: center; gap: var(--space-4); min-width: 0; margin-left: auto; }

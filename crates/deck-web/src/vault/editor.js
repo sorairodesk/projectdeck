@@ -59,8 +59,63 @@ function isPhone() {
   return window.matchMedia("(pointer: coarse)").matches && !window.matchMedia("(min-width: 900px)").matches;
 }
 
-function theme() {
-  return document.documentElement.dataset.theme === "light" ? "vs" : "vs-dark";
+// 書類のエディタの配色（#168）。色は書かず、tokens.css の値を読んで Monaco の配色にする。
+// Monaco は `#rrggbb`（`#rrggbbaa`）しか読まないので、`rgb(r g b / a)` は直す。
+function cssColor(name) {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  if (/^#([0-9a-f]{6}|[0-9a-f]{8})$/i.test(value)) {
+    return value;
+  }
+  const rgb = value.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)(?:\s*[,/]\s*([\d.]+)(%?))?\s*\)$/);
+  if (!rgb) {
+    return null;
+  }
+  const byte = (n) => Math.round(Math.min(255, Math.max(0, n))).toString(16).padStart(2, "0");
+  const alpha = rgb[4] === undefined ? 1 : parseFloat(rgb[4]) / (rgb[5] === "%" ? 100 : 1);
+  return "#" + byte(+rgb[1]) + byte(+rgb[2]) + byte(+rgb[3]) + (alpha < 1 ? byte(alpha * 255) : "");
+}
+
+// 今の配色（<html data-theme>）の Monaco の配色を作り、その名前を返す。
+function deckTheme(monaco) {
+  const light = document.documentElement.dataset.theme === "light";
+  const name = light ? "deck-light" : "deck-dark";
+  const colors = {};
+  const put = (key, token) => {
+    const color = cssColor(token);
+    if (color) {
+      colors[key] = color;
+    }
+  };
+  // 簡易の編集欄（.vault-plain）と同じく、カードの面に書く。
+  put("editor.background", "--surface-card");
+  put("editor.foreground", "--ink");
+  put("editorCursor.foreground", "--ink");
+  put("editorLineNumber.foreground", "--ink-subtle");
+  put("editorLineNumber.activeForeground", "--ink-muted");
+  put("editor.lineHighlightBackground", "--surface-control");
+  put("editor.lineHighlightBorder", "--surface-control");
+  put("editor.selectionBackground", "--accent-line");
+  put("editor.inactiveSelectionBackground", "--accent-fill");
+  put("editorIndentGuide.background1", "--line");
+  put("editorWidget.background", "--surface-side");
+  put("editorWidget.border", "--line-strong");
+  put("focusBorder", "--accent-line");
+  monaco.editor.defineTheme(name, { base: light ? "vs" : "vs-dark", inherit: true, rules: [], colors });
+  return name;
+}
+
+// 配色を切り替えたら（その他 › この端末の設定 › 配色）、開いているエディタにも当てる。Monaco の配色は
+// ページ全体で1つなので、見張りも1つにする。
+let themeWatched = false;
+function watchTheme(monaco) {
+  if (themeWatched) {
+    return;
+  }
+  themeWatched = true;
+  new MutationObserver(() => monaco.editor.setTheme(deckTheme(monaco))).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"],
+  });
 }
 
 // textarea の編集欄。Monaco と同じ口を持つ。
@@ -118,7 +173,7 @@ function plainEditor(host, onChange, onSave) {
 function monacoEditor(monaco, host, onChange, onSave) {
   const editor = monaco.editor.create(host, {
     automaticLayout: true,
-    theme: theme(),
+    theme: deckTheme(monaco),
     wordWrap: "on",
     minimap: { enabled: false },
     // 指で触る広い画面（iPad など）では、入力欄の文字（tokens.css の --text-input）と同じ 16px にする。
@@ -127,6 +182,7 @@ function monacoEditor(monaco, host, onChange, onSave) {
     unicodeHighlight: { ambiguousCharacters: false },
     scrollBeyondLastLine: false,
   });
+  watchTheme(monaco);
   editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => onSave());
   const models = new Map();
   const views = new Map();

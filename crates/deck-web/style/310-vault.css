@@ -32,7 +32,7 @@
   border: var(--border-hair) solid var(--line);
   font-size: var(--text-sm);
 }
-.vault-switch button.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+.vault-switch button.on { background: var(--accent-fill); color: var(--accent-ink); border-color: var(--accent-line); }
 .vault-group h2 {
   margin: var(--space-2) 0 var(--space-1);
   font-size: var(--text-sm);

@@ -276,6 +276,7 @@ pub fn cases() -> Vec<Case> {
                 idempotency_key: IdempotencyKey("9b2d6c1e-fork-0001".into()),
             },
         ),
+        case("session_diff", session_diff()),
         case(
             "binding_request",
             BindingRequest {
@@ -309,7 +310,99 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<AttachmentUploadQuery>(),
         schema::<StartSessionRequest>(),
         schema::<ForkSessionRequest>(),
+        schema::<SessionDiff>(),
         schema::<BindingRequest>(),
         schema::<WorkBinding>(),
     ]
+}
+
+/// 作業の変更。コミットした変更と、追跡していない新しいファイル、バイナリ。
+fn session_diff() -> SessionDiff {
+    SessionDiff {
+        generated_at: at(NOW),
+        session: session_owned().id,
+        base: Some("origin/develop".into()),
+        merge_base: Some("7eccc75".into()),
+        branch: Some("feature/review-comments".into()),
+        files: vec![
+            DiffFile {
+                path: "crates/deck-web/src/review.rs".into(),
+                old_path: None,
+                status: DiffFileStatus::Modified,
+                binary: false,
+                additions: 1,
+                deletions: 1,
+                hunks: vec![DiffHunk {
+                    header: "@@ -40,3 +40,3 @@ pub fn format".into(),
+                    old_start: 40,
+                    old_lines: 3,
+                    new_start: 40,
+                    new_lines: 3,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineKind::Context,
+                            old_line: Some(40),
+                            new_line: Some(40),
+                            text: "    let mut out = String::new();".into(),
+                            cut: false,
+                            cr: false,
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Removed,
+                            old_line: Some(41),
+                            new_line: None,
+                            text: "    out.push_str(\"レビュー\");".into(),
+                            cut: false,
+                            cr: false,
+                        },
+                        DiffLine {
+                            kind: DiffLineKind::Added,
+                            old_line: None,
+                            new_line: Some(41),
+                            text: "    out.push_str(\"レビューのコメント\");".into(),
+                            cut: false,
+                            cr: false,
+                        },
+                    ],
+                }],
+                truncated: false,
+            },
+            DiffFile {
+                path: "notes/todo.md".into(),
+                old_path: None,
+                status: DiffFileStatus::Untracked,
+                binary: false,
+                additions: 1,
+                deletions: 0,
+                hunks: vec![DiffHunk {
+                    header: "@@ -0,0 +1,1 @@".into(),
+                    old_start: 0,
+                    old_lines: 0,
+                    new_start: 1,
+                    new_lines: 1,
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Added,
+                        old_line: None,
+                        new_line: Some(1),
+                        text: "- 行へのコメントを試す".into(),
+                        cut: false,
+                        cr: false,
+                    }],
+                }],
+                truncated: false,
+            },
+            DiffFile {
+                path: "docs/screen.png".into(),
+                old_path: Some("docs/old-screen.png".into()),
+                status: DiffFileStatus::Renamed,
+                binary: true,
+                additions: 0,
+                deletions: 0,
+                hunks: Vec::new(),
+                truncated: false,
+            },
+        ],
+        omitted_files: 0,
+        truncated: false,
+    }
 }

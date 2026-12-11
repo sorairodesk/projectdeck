@@ -499,6 +499,50 @@ pub struct CloudMcpConfig {
     pub board: Option<crate::CloudBoardConfig>,
 }
 
+/// Tailscale Serve の利用者の見出しで認証する（#148）。
+///
+/// 見出しを信じるのは、相手が loopback で、そのことを確かな出どころから知った要求だけ
+/// （[`crate::TailscaleIdentity::allows`]）。deck-entry の後ろ（deckctl の本番）では、入口が中継の初めに
+/// 送る PROXY の行（[`crate::ClientAddressListener`]）が伝える相手が loopback のとき（Serve → 入口の
+/// loopback の待ち受け → deck-service）だけ。Serve がこの deck-service へ直接つなぐ形では
+/// `serve_direct` を書き、TCP の相手が loopback のときに通す。tailnet や LAN から直接届いた要求の見出しは、
+/// 相手が好きに書けるので見ない。見出しがないか、一覧にない利用者の要求は、今までどおりトークン
+/// （Bearer か Cookie）で確かめる。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TailscaleIdentityConfig {
+    /// 通す利用者の login（`Tailscale-User-Login` の値。例: `alice@example.com`、`alice@github`）。
+    /// `@` の前は大文字と小文字を区別し、後ろは区別しない。空なら見出しでは通さない（使わないのと同じ）。
+    pub allowed_logins: Vec<String>,
+    /// Tailscale Serve がこの deck-service の待ち受けへ直接つなぎ、間に deck-entry などの TCP の中継を
+    /// 置かない。そのときだけ、PROXY の行のない loopback の接続を Serve からのものとして信じる。省くと
+    /// `false`（入口の後ろにいるものとして、入口の行が要る）。deckctl は版の設定を作るときに外す。
+    #[serde(default)]
+    pub serve_direct: bool,
+}
+
+impl TailscaleIdentityConfig {
+    fn check(&self) -> Result<(), String> {
+        for login in &self.allowed_logins {
+            let well_formed = login
+                .rsplit_once('@')
+                .is_some_and(|(user, domain)| !user.is_empty() && !domain.is_empty())
+                && login.chars().all(|c| c.is_ascii_graphic());
+            if !well_formed {
+                return Err(format!(
+                    "tailscale_identity の allowed_logins は「名前@ドメイン」の形で、空白などを含めずに書く: {login:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// 見出しで通すか（一覧が空でない）。
+    pub fn enabled(&self) -> bool {
+        !self.allowed_logins.is_empty()
+    }
+}
+
 /// 報告のファイルの合計の上限の既定（GiB）。
 const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
 
@@ -523,6 +567,10 @@ pub struct FileConfig {
     /// 100.64.0.0/10 の範囲までで、tailnet だけには限らない）。
     #[serde(default)]
     pub api_token_file: Option<PathBuf>,
+    /// Tailscale Serve が付ける利用者の見出し（`Tailscale-User-Login`）でも認証する（#148）。省くと
+    /// 使わない（今までどおり）。`api_token_file` を書いたときだけ意味がある。
+    #[serde(default)]
+    pub tailscale_identity: Option<TailscaleIdentityConfig>,
     /// このサービスが動いているホストの名前。
     pub host_id: String,
     /// 作業用セッションの worktree を作る場所（`<ここ>/<owner>/<リポジトリ名>/issue-<番号>`。前の版の
@@ -854,6 +902,9 @@ impl FileConfig {
         }
         if let Some(slack) = &config.slack {
             slack.check()?;
+        }
+        if let Some(identity) = &config.tailscale_identity {
+            identity.check()?;
         }
         let dot = config.coordinator.clone().unwrap_or_default();
         if [dot.handoff_tokens, dot.handoff_every_secs].contains(&Some(0)) {
@@ -1317,6 +1368,7 @@ mod tests {
             "/ntfy",
             "/slack",
             "/slack/channels/0",
+            "/tailscale_identity",
         ] {
             let mut config = example.clone();
             config
@@ -1326,6 +1378,39 @@ mod tests {
                 .insert("typo_field".into(), serde_json::json!(1));
             let error = FileConfig::parse(&config.to_string()).unwrap_err();
             assert!(error.contains("typo_field"), "{at}: {error}");
+        }
+    }
+
+    #[test]
+    fn tailscale_identity_is_optional_and_checked() {
+        let with = |field: &str| {
+            FileConfig::parse(&SAMPLE.replacen("\"host_id\"", &format!("{field}, \"host_id\""), 1))
+        };
+        // 省くと使わない（今までどおり）。
+        assert_eq!(FileConfig::parse(SAMPLE).unwrap().tailscale_identity, None);
+        let config = with(
+            r#""tailscale_identity": {"allowed_logins": ["alice@example.com", "bob@github"]}"#,
+        )
+        .unwrap();
+        assert!(config.tailscale_identity.unwrap().enabled());
+        let empty = with(r#""tailscale_identity": {"allowed_logins": []}"#).unwrap();
+        assert!(!empty.tailscale_identity.unwrap().enabled());
+        // 既定は入口の後ろ（行が要る）。直接つなぐ形は書いたときだけ。
+        let config = with(r#""tailscale_identity": {"allowed_logins": ["a@b"]}"#).unwrap();
+        assert!(!config.tailscale_identity.unwrap().serve_direct);
+        let config =
+            with(r#""tailscale_identity": {"allowed_logins": ["a@b"], "serve_direct": true}"#)
+                .unwrap();
+        assert!(config.tailscale_identity.unwrap().serve_direct);
+        for bad in [
+            r#""tailscale_identity": {"allowed_logins": ["alice"]}"#,
+            r#""tailscale_identity": {"allowed_logins": ["@example.com"]}"#,
+            r#""tailscale_identity": {"allowed_logins": ["alice@"]}"#,
+            r#""tailscale_identity": {"allowed_logins": ["alice @example.com"]}"#,
+            r#""tailscale_identity": {}"#,
+            r#""tailscale_identity": {"allowed_logins": ["a@b"], "serve_direct": "yes"}"#,
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
         }
     }
 

@@ -1,6 +1,6 @@
 use deck_api::{
     AgentList, AttachmentId, AttachmentRef, BlockBody, BlockId, ChatPage, Detail, IdempotencyKey,
-    MessagePage, SendOutcome, SendRequest, SessionId, SessionResponse, SessionRoute,
+    MessagePage, SendOutcome, SendRequest, SessionDiff, SessionId, SessionResponse, SessionRoute,
     StartSessionRequest,
 };
 
@@ -104,6 +104,20 @@ pub async fn interrupt_session(session: &SessionId) -> Result<SessionResponse, C
         "POST",
         &route::api_path(SessionRoute::InterruptSession, &[&session.0]),
         None,
+    )
+    .await
+}
+
+/// worktree の変更は git を何度か動かすので、ふつうの要求より長く待つ。
+const DIFF_TIMEOUT_MS: u32 = 60_000;
+
+/// 作業用のセッションの worktree の変更（`GET /v2/sessions/{session}/diff`）。
+pub async fn fetch_session_diff(session: &SessionId) -> Result<SessionDiff, ClientError> {
+    json_call_within(
+        "GET",
+        &route::api_path(SessionRoute::GetSessionDiff, &[&session.0]),
+        None,
+        DIFF_TIMEOUT_MS,
     )
     .await
 }

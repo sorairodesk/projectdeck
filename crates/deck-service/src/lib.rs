@@ -23,6 +23,7 @@ mod agents;
 mod attention;
 mod auth;
 mod base;
+mod client_addr;
 mod cloud;
 mod config;
 mod coordinator;
@@ -42,13 +43,16 @@ mod tunnel;
 mod view;
 mod web;
 mod workspace;
+mod worktree_diff;
 
-pub use auth::ApiToken;
+pub use auth::{ApiToken, TailscaleIdentity};
 pub use base::*;
+pub use client_addr::{ClientAddr, ClientAddressListener, LINE_TIMEOUT, PROXY_V1_FEATURE};
 pub use cloud::{CLOUD_MCP_PATH, cloud_router};
 pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DEFAULT_ORCA_PROGRAM, DeviceConfig,
     DuetGatewayConfig, FileConfig, MergeQueueSettings, OrcaSettings, ProjectSettings,
+    TailscaleIdentityConfig,
 };
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
@@ -65,8 +69,8 @@ pub use mcp_usage::MCP_USAGE_PATH;
 pub use orca::OrcaService;
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
-    CloudReads, CommandLauncher, Deployer, Deps, MergeQueue, QueueRepo, RunningRelease, Service,
-    SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
+    Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
