@@ -1,0 +1,124 @@
+//! 作業セッションに渡す AI の構成のプラグイン（設定の `agent_repos`、docs/agent-config.md）。
+
+use std::path::Path;
+
+use crate::common::*;
+use deck_service::{AgentPlugins, AgentRepoConfig};
+
+const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn last_start(h: &Harness) -> LaunchSpec {
+    match h
+        .runtime
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|call| matches!(call, RuntimeCall::Start(_)))
+    {
+        Some(RuntimeCall::Start(spec)) => spec,
+        other => panic!("起動していない: {other:?}"),
+    }
+}
+
+/// `<dir>/skills/<commit>/plugins/dev` を作り、`current` をその commit に向ける。
+fn point(dir: &Path, commit: &str) -> PathBuf {
+    let plugin = dir.join("skills").join(commit).join("plugins/dev");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let link = dir.join("skills/current");
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(commit, link).unwrap();
+    plugin
+}
+
+fn enable(h: &Harness, dir: &Path) {
+    let repos: Vec<AgentRepoConfig> = serde_json::from_str(
+        r#"[{"name": "skills", "path": "/srv/skills", "plugins": {"p": ["plugins/dev"]}}]"#,
+    )
+    .unwrap();
+    h.service
+        .enable_agent_plugins(AgentPlugins::new(Some(dir.to_path_buf()), &repos))
+        .unwrap();
+}
+
+/// 作業用のセッションにだけ、起動の時点の `current` の commit のフォルダを渡す。会話用と、別の端末で
+/// 動くものには渡さない。
+#[tokio::test]
+async fn work_sessions_get_the_plugins_of_their_project_at_launch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let plugin_a = point(&dir, A);
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    enable(&h, &dir);
+
+    h.start(SessionRole::Work, "w1").await;
+    assert_eq!(last_start(&h).plugin_dirs, std::slice::from_ref(&plugin_a));
+    // Issue の作業も、その企画のもの。
+    let mut work = start_request(SessionRole::Work, "w2");
+    work.target = BindingTarget::Work(work_ref(1));
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    assert_eq!(last_start(&h).plugin_dirs, [plugin_a]);
+
+    // 更新が来たら、次の起動から新しい commit。
+    let plugin_b = point(&dir, B);
+    h.start(SessionRole::Work, "w3").await;
+    assert_eq!(last_start(&h).plugin_dirs, [plugin_b]);
+
+    h.start(SessionRole::Chat, "c1").await;
+    assert!(last_start(&h).plugin_dirs.is_empty());
+
+    let on = SetDeviceAvailableRequest { available: true };
+    read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
+    work.idempotency_key = key("w4");
+    read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
+    let spec = last_start(&h);
+    assert!(spec.remote.is_some());
+    assert!(spec.plugin_dirs.is_empty());
+}
+
+/// 用意がない（`current` がない）ときと、設定しないときは、渡さずに起動する。
+#[tokio::test]
+async fn work_sessions_start_without_plugins_when_none_are_ready() {
+    let tmp = tempfile::tempdir().unwrap();
+    let h = harness();
+    enable(&h, tmp.path());
+    h.start(SessionRole::Work, "w1").await;
+    assert!(last_start(&h).plugin_dirs.is_empty());
+
+    let h = harness();
+    point(tmp.path(), A);
+    h.start(SessionRole::Work, "w1").await;
+    assert!(last_start(&h).plugin_dirs.is_empty());
+}
+
+/// 前の実行のセッションを起こし直すときも、その時点の `current` を渡す。
+#[tokio::test]
+async fn resumed_work_sessions_get_the_current_plugins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    point(&dir, A);
+    let h = harness();
+    enable(&h, &dir);
+    let work = tempfile::tempdir().unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut idle = session(&id.0, SessionState::Idle);
+    idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    idle.role = Some(SessionRole::Work);
+    idle.cwd = Some(work.path().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(idle)]);
+    h.service.shutdown();
+    // 前の実行の作業セッションとして残った記録（本物の実行と同じく、役割と作業フォルダを持つ）。
+    let mut kept = session(&id.0, SessionState::Unknown);
+    kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    kept.role = Some(SessionRole::Work);
+    kept.cwd = Some(work.path().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(kept)]);
+
+    let plugin_b = point(&dir, B);
+    let path = format!("/v2/sessions/{id}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("続きをお願い", "r1")).await).await;
+    let spec = last_start(&h);
+    assert_eq!(spec.start, StartFrom::Resume(id));
+    assert_eq!(spec.plugin_dirs, [plugin_b]);
+}
