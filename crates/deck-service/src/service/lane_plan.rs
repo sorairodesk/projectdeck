@@ -14,13 +14,10 @@ use std::collections::HashMap;
 use deck_api::{CardLaneOverlap, Column, GitHubItem, Track, TrackCard, TrackId, TrackItem};
 use deck_store::StoredState;
 
+use super::merge_queue::adopted_column;
+
 /// 見込みの区画を書く Issue のラベルの頭。
 pub(super) const AREA_LABEL_PREFIX: &str = "area:";
-
-/// 利用者が採用した Track の列（Todo・作業中・Preview）。
-fn adopted_column(column: Column) -> bool {
-    matches!(column, Column::Todo | Column::InProgress | Column::Preview)
-}
 
 /// 区画の名前として読める値（`lane_lock::checked_lanes` と同じ形）。
 fn lane_name(label: &str) -> Option<String> {
