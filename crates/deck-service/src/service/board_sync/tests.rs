@@ -1033,10 +1033,11 @@ fn an_idea_track_keeps_a_label_put_on_github() {
     assert_eq!(h.board.state.lock().unwrap().labels.len(), 1);
 }
 
-/// ラベルを書けなければ列も書かずに待ち、あとで両方を書く。PR には付けない。
+/// ラベルを書けなくても列は写し、ラベルだけを再試行する。PR には付けない。
 #[test]
-fn a_failed_label_write_holds_the_column_and_prs_get_none() {
+fn a_failed_label_write_still_moves_the_column_and_prs_get_none() {
     let h = harness_with(vec![issue_work(1, &[])]);
+    h.board.state.lock().unwrap().pull_requests.push(item(9));
     h.service.poll_works().unwrap();
     h.sync();
     let track = h.track().id;
@@ -1049,23 +1050,42 @@ fn a_failed_label_write_holds_the_column_and_prs_get_none() {
             },
         )
         .unwrap();
-    h.board.state.lock().unwrap().fail_writes = Some(SourceError::Failed("壊れた".into()));
+    h.board.state.lock().unwrap().fail_labels = Some(SourceError::Failed("権限がない".into()));
     h.move_track(Column::Todo, "adopt");
     h.service.send_board_moves().unwrap();
-    assert!(
-        h.written()
-            .iter()
-            .all(|(_, column)| *column != Column::Todo)
-    );
+    assert!(h.written().contains(&(1, Column::Todo)));
+    assert!(h.written().contains(&(9, Column::Todo)));
     assert_eq!(h.pending().len(), 2);
+    let message = h.source().message.unwrap();
+    assert!(message.contains("採用のラベル"), "{message}");
 
-    h.board.state.lock().unwrap().fail_writes = None;
+    h.board.state.lock().unwrap().fail_labels = None;
     h.set_time(T0 + 30);
     h.service.send_board_moves().unwrap();
     assert_eq!(h.label_writes(), [(1, true)]);
-    assert!(h.written().contains(&(1, Column::Todo)));
-    assert!(h.written().contains(&(9, Column::Todo)));
     assert!(h.pending().is_empty());
+}
+
+/// 採用中の Track に足した Issue にも、採用のラベルを付ける（Deck の承認の写し）。
+#[test]
+fn an_issue_added_to_an_adopted_track_gets_the_label() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    let track = h.track().id;
+    h.service
+        .add_track_link(
+            &track,
+            TrackLinkRequest {
+                item: TrackItem::Issue(item(5)),
+                idempotency_key: IdempotencyKey("link".into()),
+            },
+        )
+        .unwrap();
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true), (5, true)]);
 }
 
 #[test]

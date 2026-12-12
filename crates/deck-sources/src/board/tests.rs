@@ -457,4 +457,10 @@ fn a_label_is_written_only_when_it_differs() {
     let writer = boards(FakeRunner::default().ok(read, &has(&[])));
     writer.set_label(&item(1), "採用", false).unwrap();
     assert_eq!(writer.runner.calls.lock().unwrap().len(), 1);
+
+    // PR には付けない。
+    let pr = json!({"labels": [], "pull_request": {"url": "x"}}).to_string();
+    let writer = boards(FakeRunner::default().ok(read, &pr));
+    writer.set_label(&item(1), "採用", true).unwrap();
+    assert_eq!(writer.runner.calls.lock().unwrap().len(), 1);
 }

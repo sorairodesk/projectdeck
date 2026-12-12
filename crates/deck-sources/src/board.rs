@@ -290,6 +290,8 @@ impl<R: CommandRunner> GitHubBoards<R> {
 #[derive(Debug, Deserialize)]
 struct LabeledIssue {
     labels: Vec<IssueLabel>,
+    /// PR も Issue の URL で読める。PR なら値がある。
+    pull_request: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -421,6 +423,10 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
             item.number().0
         );
         let issue: LabeledIssue = self.gh(&repo.owner, &["api", &path])?;
+        // 採用のラベルは Issue にだけ付ける。PR は Track につないでいても触らない。
+        if issue.pull_request.is_some() {
+            return Ok(());
+        }
         if issue.labels.iter().any(|l| l.name == label) == present {
             return Ok(());
         }

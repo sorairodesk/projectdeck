@@ -133,6 +133,10 @@ pub struct FakeBoardState {
     /// 書き込みの時刻にする unix 秒。
     pub now: i64,
     pub fail_writes: Option<SourceError>,
+    /// ラベルの書き込みだけを失敗にする。
+    pub fail_labels: Option<SourceError>,
+    /// PR の項目。[`BoardWriter::set_label`] は PR に触らない。
+    pub pull_requests: Vec<GitHubItem>,
     pub fail_quota: Option<SourceError>,
     pub fail_fetch: Option<SourceError>,
     /// [`BoardReader::fetch_items`] を呼んだ回数。
@@ -193,8 +197,11 @@ impl BoardWriter for FakeBoard {
 
     fn set_label(&self, item: &GitHubItem, label: &str, present: bool) -> Result<(), SourceError> {
         let mut state = self.state.lock().unwrap();
-        if let Some(error) = &state.fail_writes {
+        if let Some(error) = state.fail_writes.as_ref().or(state.fail_labels.as_ref()) {
             return Err(error.clone());
+        }
+        if state.pull_requests.contains(item) {
+            return Ok(());
         }
         let has = state
             .labels

@@ -16,7 +16,7 @@
 //! - `github_projects_write` が `false` なら送らず、書き直しも積まない。送っていない件数は取得元の
 //!   `held_writes` に出す。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use deck_api::{Column, DeckEvent, FetchState, GitHubItem, PrState, SourceStatus, Timestamp};
@@ -126,53 +126,41 @@ impl Service {
             inner.board_fetch.error = Some(error.to_string());
             return self.report_boards(&mut inner);
         }
-        let (issues, label) = {
-            let inner = lock(&self.inner);
-            let state = inner.store.state()?;
-            let issues: HashSet<GitHubItem> = state
-                .works
-                .iter()
-                .map(|w| GitHubItem::new(w.work.repo.clone(), w.work.issue))
-                .collect();
-            (issues, self.pickup_label())
-        };
+        let label = self.pickup_label();
         for entry in due {
-            let sent = self.send_label(&entry, &issues, &label).and_then(|()| {
-                self.board_writer
-                    .set_column(&github_board(&entry.board), &entry.item, entry.column)
-            });
+            let sent = self.board_writer.set_column(
+                &github_board(&entry.board),
+                &entry.item,
+                entry.column,
+            );
+            // ラベルは列を書けたあとに書く。ラベルを書けなくても列は写し、ラベルだけを再試行する。
+            let labeled = match (&sent, entry.label) {
+                (Ok(_), Some(present)) => self
+                    .board_writer
+                    .set_label(&entry.item, &label, present)
+                    .map_err(|error| format!("採用のラベルを書けない: {error}")),
+                _ => Ok(()),
+            };
             let now = self.clock.now();
+            let next = now.unix_secs() + retry_after(entry.attempts);
+            let next = Timestamp::from_unix_secs(next).unwrap_or(now);
             let mut inner = lock(&self.inner);
-            match sent {
-                Ok(written) => {
-                    inner.store.finish_outbox(&entry)?;
+            match (sent, labeled) {
+                (Ok(written), labeled) => {
                     inner
                         .store
-                        .put_board_item(&board_item(entry.board, written))?;
+                        .put_board_item(&board_item(entry.board.clone(), written))?;
+                    match labeled {
+                        Ok(()) => inner.store.finish_outbox(&entry)?,
+                        Err(error) => inner.store.retry_outbox(&entry, next, &error)?,
+                    };
                 }
-                Err(error) => {
-                    let next = now.unix_secs() + retry_after(entry.attempts);
-                    let next = Timestamp::from_unix_secs(next).unwrap_or(now);
+                (Err(error), _) => {
                     inner.store.retry_outbox(&entry, next, &error.to_string())?;
                 }
             }
         }
         self.report_boards(&mut lock(&self.inner))
-    }
-
-    /// 待ちが採用のラベルを書くなら、列より先に書く。ラベルは Issue にだけ付ける（PR には付けない）。
-    fn send_label(
-        &self,
-        entry: &OutboxEntry,
-        issues: &HashSet<GitHubItem>,
-        label: &str,
-    ) -> Result<(), deck_sources::SourceError> {
-        match entry.label {
-            Some(present) if issues.contains(&entry.item) => {
-                self.board_writer.set_label(&entry.item, label, present)
-            }
-            _ => Ok(()),
-        }
     }
 
     /// 企画の GitHub Projects の Status を取得して覚え、Track の列と違う項目を Deck の値で書き直す。
@@ -335,7 +323,7 @@ impl Service {
                 count => format!("。ほか {count} 件"),
             };
             format!(
-                "{} の列を書けない（{}回失敗{end}{others}）: {}",
+                "{} へ書けない（{}回失敗{end}{others}）: {}",
                 entry.item,
                 entry.attempts,
                 entry.last_error.as_deref().unwrap_or_default()
