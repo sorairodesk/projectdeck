@@ -1399,6 +1399,20 @@ public struct CardOrder: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
+public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let title: String
+	/// 重なる区画の名前。
+	public let lanes: [String]
+
+	public init(track: TrackId, title: String, lanes: [String]) {
+		self.track = track
+		self.title = title
+		self.lanes = lanes
+	}
+}
+
 /// カードに描く値。deck-service が計算し、画面は描くだけにする。
 public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
@@ -1438,20 +1452,6 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.order = order
 		self.planned_lanes = planned_lanes
 		self.lane_overlaps = lane_overlaps
-	}
-}
-
-/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
-public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
-	public let track: TrackId
-	public let title: String
-	/// 重なる区画の名前。
-	public let lanes: [String]
-
-	public init(track: TrackId, title: String, lanes: [String]) {
-		self.track = track
-		self.title = title
-		self.lanes = lanes
 	}
 }
 
