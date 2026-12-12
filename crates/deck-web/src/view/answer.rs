@@ -54,6 +54,62 @@ thread_local! {
     static SNAPSHOT: Cell<Option<RwSignal<Option<StateSnapshot>>>> = const { Cell::new(None) };
     /// [`install`] を済ませたか。
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// 最後に答え終えた判断待ちの知らせ（[`HeldNotices`] が描く）。答えた判断待ちは一覧から消え、
+    /// 回答の欄も一緒に消えるので、欄の外に持つ。
+    static RECEIPT: ArcRwSignal<Option<Receipt>> = ArcRwSignal::new(None);
+    /// 知らせの通し番号。あとから出した知らせを、前の知らせの片付けで消さないために使う。
+    static RECEIPT_SERIAL: Cell<u64> = const { Cell::new(0) };
+}
+
+/// 答え終えた知らせを出しておく時間（ミリ秒）。「閉じる」でも消せる。
+const RECEIPT_MS: i32 = 15_000;
+
+/// 答え終えた（または届かなかった）知らせ。
+#[derive(Clone, PartialEq)]
+struct Receipt {
+    id: AttentionId,
+    text: String,
+    ok: bool,
+    serial: u64,
+}
+
+fn receipt() -> ArcRwSignal<Option<Receipt>> {
+    RECEIPT.with(Clone::clone)
+}
+
+/// 知らせを出し、[`RECEIPT_MS`] たったら消す（そのあいだに次の知らせが出ていれば、そちらは残す）。
+fn show_receipt(id: AttentionId, text: String, ok: bool) {
+    let serial = RECEIPT_SERIAL.get() + 1;
+    RECEIPT_SERIAL.set(serial);
+    receipt().set(Some(Receipt {
+        id,
+        text,
+        ok,
+        serial,
+    }));
+    spawn_local(async move {
+        client::sleep(RECEIPT_MS).await;
+        receipt().maybe_update(|r| {
+            let expired = r.as_ref().is_some_and(|r| r.serial == serial);
+            if expired {
+                *r = None;
+            }
+            expired
+        });
+    });
+}
+
+/// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。
+fn receipt_for(item: &AttentionItem) {
+    let summary = item
+        .display
+        .as_ref()
+        .and_then(|d| d.answer_summary.as_deref());
+    show_receipt(
+        item.id.clone(),
+        answer::receipt_text(&short_ask(item), summary),
+        true,
+    );
 }
 
 /// 送る待ちの答え。
@@ -226,6 +282,9 @@ fn start(id: AttentionId, now: bool) {
     persist();
     spawn_local(async move {
         let result = client::answer_attention(&id, &request).await;
+        if let Ok(item) = &result {
+            receipt_for(item);
+        }
         let open = open_ids();
         holds.update(|h| {
             h.finish(&id, Outcome::of(&result));
@@ -244,16 +303,7 @@ fn short_ask(item: &AttentionItem) -> String {
         .display
         .as_ref()
         .map_or(item.ask.as_str(), |d| d.title.as_str());
-    let line = title
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    let mut short: String = line.chars().take(ASK_CHARS).collect();
-    if line.chars().count() > ASK_CHARS {
-        short.push('…');
-    }
-    short
+    answer::one_line(title, ASK_CHARS)
 }
 
 /// 知らせの文。
@@ -274,12 +324,13 @@ fn notice_text(notice: &Notice) -> String {
     }
 }
 
-/// 送る前に判断待ちが閉じて、送らなかった答え（と、届いたか分からない答え）の知らせ。
-/// 判断待ちの画面、一番上の帯、右の欄に置く。片付けの見張りは [`install`] が持ち、ここは描くだけ。
-/// 開いたままの判断待ちの分は、その回答の欄が出すので、ここでは出さない。
+/// 答えの知らせ：答え終えたこと（[`Receipt`]）と、送る前に判断待ちが閉じて送らなかった答え（と、
+/// 届いたか分からない答え）。判断待ちの画面、一番上の帯、右の欄に置く。片付けの見張りは [`install`] が
+/// 持ち、ここは描くだけ。開いたままの判断待ちの分は、その回答の欄が出すので、ここでは出さない。
 #[component]
 pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
     let holds = holds();
+    let last = receipt();
     let open = Memo::new(move |_| {
         snapshot.with(|s| {
             s.as_ref()
@@ -292,7 +343,27 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                 .unwrap_or_default()
         })
     });
-    move || {
+    let receipt_view = move || {
+        let shown = last.get()?;
+        if open.with(|open| open.contains(&shown.id)) {
+            return None;
+        }
+        let last = last.clone();
+        let (class, role) = if shown.ok {
+            ("notice answer-receipt answer-receipt-ok", "status")
+        } else {
+            ("notice notice-error answer-receipt", "alert")
+        };
+        Some(view! {
+            <div class=class role=role data-ui="answer-receipt">
+                <span>{shown.text}</span>
+                <button type="button" class="notice-action" on:click=move |_| last.set(None)>
+                    "閉じる"
+                </button>
+            </div>
+        })
+    };
+    let held_view = move || {
         let notices = holds.with(Holds::notices);
         open.with(|open| {
             notices
@@ -317,6 +388,10 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                 })
                 .collect_view()
         })
+    };
+    view! {
+        {receipt_view}
+        {held_view}
     }
 }
 
@@ -324,6 +399,8 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
 #[derive(Clone, Copy)]
 struct Sending {
     id: StoredValue<AttentionId>,
+    /// 知らせに出す問い（[`short_ask`]）。
+    ask: StoredValue<String>,
     sent: StoredValue<SentAnswer>,
     busy: RwSignal<bool>,
     done: RwSignal<bool>,
@@ -347,17 +424,30 @@ impl Sending {
             idempotency_key,
         };
         let id = self.id.get_value();
+        let ask = self.ask.get_value();
         self.busy.set(true);
         self.error.set(None);
         spawn_local(async move {
             // 送っている間に画面から消えることがある（出来事が先に届いた場合）。
             match client::answer_attention(&id, &request).await {
-                Ok(_) => {
+                Ok(item) => {
                     // 文章・取り下げで答えたら、送れなかった1タップの答えは使われていないので忘れる。
                     holds().maybe_update(|h| h.forget(&id));
+                    receipt_for(&item);
                     self.done.try_set(true);
                 }
-                Err(failure) => drop(self.error.try_set(Some(failure.to_string()))),
+                Err(failure) => {
+                    // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
+                    // そのときは欄の外の知らせで、届かなかったことを伝える。
+                    if is_open(&id) == Some(false) {
+                        show_receipt(
+                            id.clone(),
+                            answer::receipt_failed_text(&ask, &failure.to_string()),
+                            false,
+                        );
+                    }
+                    drop(self.error.try_set(Some(failure.to_string())));
+                }
             }
             self.busy.try_set(false);
         });
@@ -368,6 +458,7 @@ impl Sending {
 pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
     let sending = Sending {
         id: StoredValue::new(item.id.clone()),
+        ask: StoredValue::new(short_ask(&item)),
         sent: StoredValue::new(SentAnswer::default()),
         busy: RwSignal::new(false),
         done: RwSignal::new(false),
