@@ -125,7 +125,7 @@ pub fn ThreadChat(
                 />
             </ol>
             {move || working().then(|| view! { <p class="weak" role="status">"返答を待っています…"</p> })}
-            <ThreadComposer thread=thread data=data sent=sent />
+            <ThreadWrite thread=thread data=data sent=sent />
         </section>
     }
 }
@@ -173,6 +173,111 @@ fn LineView(
             {tools}
             {actions}
         </li>
+    }
+}
+
+/// 下の欄の書き方。Claude に相談するか、Claude を動かさずに返信だけを残すか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Ask,
+    Reply,
+}
+
+/// 下の欄。書き方を切り替える札と、選んだ書き方の欄。取り違えないよう、札で今の書き方をいつも見せる。
+#[component]
+fn ThreadWrite(
+    thread: ThreadId,
+    data: RwSignal<Option<ThreadPage>>,
+    sent: RwSignal<u32>,
+) -> impl IntoView {
+    let mode = RwSignal::new(WriteMode::Ask);
+    let tab = move |which: WriteMode, name: &'static str, title: &'static str| {
+        view! {
+            <button
+                type="button"
+                class="tab"
+                class:on=move || mode.get() == which
+                aria-pressed=move || (mode.get() == which).to_string()
+                title=title
+                on:click=move |_| mode.set(which)
+            >
+                {name}
+            </button>
+        }
+    };
+    let reply_thread = thread.clone();
+    view! {
+        <div class="tabs thread-modes" role="group" aria-label="書き方">
+            {tab(WriteMode::Ask, "Claude に相談", "Claude が読んで返事をする")}
+            {tab(WriteMode::Reply, "返信だけ残す", "スレッドに投稿として残す。Claude は動かない")}
+        </div>
+        <Show
+            when=move || mode.get() == WriteMode::Ask
+            fallback=move || view! { <ThreadReply thread=reply_thread.clone() data=data /> }
+        >
+            <ThreadComposer thread=thread.clone() data=data sent=sent />
+        </Show>
+    }
+}
+
+/// 返信だけを残す欄。スレッドの投稿として足し、Claude は起こさない。失敗したら本文を残し、同じ鍵で送り直す。
+#[component]
+fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl IntoView {
+    let text = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let attempt = StoredValue::new(RetryKey::<String>::default());
+    let can_post = move || !busy.get() && !text.with(|t| t.trim().is_empty());
+
+    let post = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if !untrack(can_post) {
+            return;
+        }
+        let thread = thread.clone();
+        let body = text.get_untracked().trim().to_owned();
+        let Some(key) = attempt.try_update_value(|a| a.key_for(&body, client::new_key)) else {
+            return;
+        };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match client::add_text_post(&thread, &body, key).await {
+                Ok(post) => {
+                    attempt.try_update_value(RetryKey::clear);
+                    text.try_set(String::new());
+                    // 出来事を待たずに投稿の列へ入れる（出来事で取り直したときと同じ並び）。
+                    data.try_update(|page| {
+                        if let Some(page) = page
+                            && !page.posts.iter().any(|p| p.id == post.id)
+                        {
+                            page.posts.push(post);
+                        }
+                    });
+                }
+                Err(failure) => {
+                    error.try_set(Some(failure.to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+
+    view! {
+        <form class="composer-stack thread-reply" aria-label="返信" on:submit=post>
+            <textarea
+                class="draft-text"
+                rows="4"
+                placeholder="スレッドに返信を残す（Claude は動かない）"
+                aria-label="スレッドへの返信"
+                prop:value=move || text.get()
+                on:input=move |ev| text.set(event_target_value(&ev))
+            ></textarea>
+            <div class="actions">
+                <button type="submit" class="primary" disabled=move || !can_post()>"返信する"</button>
+            </div>
+            {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
+        </form>
     }
 }
 
