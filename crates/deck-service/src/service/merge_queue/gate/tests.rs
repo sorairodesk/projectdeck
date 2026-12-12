@@ -1,0 +1,188 @@
+use deck_api::*;
+
+use super::*;
+
+fn repo() -> RepoRef {
+    RepoRef {
+        owner: "o".into(),
+        name: "r".into(),
+    }
+}
+
+fn work_ref(issue: u32) -> WorkRef {
+    WorkRef {
+        project: ProjectId("p".into()),
+        repo: repo(),
+        issue: IssueNumber(issue),
+    }
+}
+
+/// Issue `issue` の作業。PR は `pr`。
+fn work(issue: u32, pr: u32) -> WorkSummary {
+    WorkSummary {
+        work: work_ref(issue),
+        title: format!("作業{issue}"),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        pr: Some(PrRef {
+            number: pr,
+            url: String::new(),
+            state: PrState::Open,
+            head_sha: None,
+            ci: None,
+            origin: None,
+        }),
+        updated_at: None,
+    }
+}
+
+/// 作業フォルダ `cwd` のセッション。
+fn session(id: &str, cwd: &str, owned: bool, role: SessionRole) -> AgentSession {
+    AgentSession {
+        id: SessionId(id.into()),
+        provider: Provider::ClaudeCode,
+        role: Some(role),
+        ownership: match owned {
+            true => Ownership::Owned(OwnedProcess { pid: 1 }),
+            false => Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        },
+        state: SessionState::Done,
+        observed: None,
+        freshness: Freshness::Fresh,
+        host: HostId("host".into()),
+        cwd: Some(cwd.into()),
+        name: None,
+        model: None,
+        effort: None,
+        permission_mode: None,
+        cli_version: None,
+        parent: None,
+        usage: None,
+        context_tokens: None,
+        last_message_preview: None,
+    }
+}
+
+fn bind(session: &str, issue: u32) -> WorkBinding {
+    WorkBinding {
+        target: BindingTarget::Work(work_ref(issue)),
+        session: SessionId(session.into()),
+    }
+}
+
+fn pr(number: u32, branch: &str, from_fork: bool) -> QueuePr {
+    QueuePr {
+        number,
+        title: format!("PR {number}"),
+        url: String::new(),
+        state: PrState::Open,
+        base: "develop".into(),
+        head_sha: format!("h{number}"),
+        labels: vec![],
+        merge_sha: None,
+        body: String::new(),
+        from_fork,
+        head_branch: branch.into(),
+        author: "sorairodesk".into(),
+    }
+}
+
+/// 作業フォルダ `/ws/<名前>` の push してよいブランチを `feature/<名前>` とみなす。
+fn branch_of(session: &AgentSession) -> Option<String> {
+    let name = session.cwd.as_deref()?.strip_prefix("/ws/")?;
+    Some(format!("feature/{name}"))
+}
+
+/// Issue 1 の作業（PR #10）に、`sessions` を紐づけた状態。
+fn state(sessions: Vec<AgentSession>) -> StoredState {
+    StoredState {
+        works: vec![work(1, 10)],
+        bindings: sessions.iter().map(|s| bind(&s.id.0, 1)).collect(),
+        sessions,
+        ..StoredState::default()
+    }
+}
+
+fn check(state: &StoredState, pr: &QueuePr) -> Result<(), String> {
+    deck_pr(state, &repo(), pr, &branch_of)
+}
+
+#[test]
+fn a_pr_from_the_branch_of_a_deck_work_session_passes() {
+    let state = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
+    assert_eq!(check(&state, &pr(10, "feature/a", false)), Ok(()));
+}
+
+/// 外の人が fork から同じ名前のブランチで出した PR は、ブランチが合っても通さない。
+#[test]
+fn a_pr_from_a_fork_never_passes() {
+    let state = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
+    let error = check(&state, &pr(10, "feature/a", true)).unwrap_err();
+    assert!(error.contains("fork"), "{error}");
+}
+
+/// 同じリポジトリでも、作業セッションのブランチと違うブランチの PR（手で出した PR など）は通さない。
+#[test]
+fn a_pr_from_another_branch_does_not_pass() {
+    let state = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
+    let error = check(&state, &pr(10, "feature/other", false)).unwrap_err();
+    assert!(error.contains("feature/other"), "{error}");
+}
+
+/// 作業セッションがつながっていない PR、Deck が持たないセッションや会話のセッションだけがつながった
+/// PR、push してよいブランチを読めない（別の端末の）セッションは通さない。
+#[test]
+fn a_pr_without_a_readable_deck_work_session_does_not_pass() {
+    let none = StoredState {
+        works: vec![work(1, 10)],
+        ..StoredState::default()
+    };
+    assert!(check(&none, &pr(10, "feature/a", false)).is_err());
+    let external = state(vec![session("s", "/ws/a", false, SessionRole::Work)]);
+    assert!(check(&external, &pr(10, "feature/a", false)).is_err());
+    let chat = state(vec![session("s", "/ws/a", true, SessionRole::Chat)]);
+    assert!(check(&chat, &pr(10, "feature/a", false)).is_err());
+    let remote = state(vec![session("s", "/remote/a", true, SessionRole::Work)]);
+    assert!(check(&remote, &pr(10, "feature/a", false)).is_err());
+}
+
+/// 別の作業の PR は、その作業のセッションのブランチでなければ通さない。
+#[test]
+fn only_the_sessions_of_the_pr_s_own_work_count() {
+    let mut state = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
+    state.works.push(work(2, 20));
+    assert!(check(&state, &pr(20, "feature/a", false)).is_err());
+}
+
+/// Track に紐づいた作業セッションも数える（Issue の作業ではなく Track に紐づけて始めたとき）。
+#[test]
+fn a_session_bound_to_the_track_counts() {
+    let at = Timestamp::from_unix_secs(1_796_117_400).unwrap();
+    let mut state = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
+    state.bindings = vec![WorkBinding {
+        target: BindingTarget::Track(TrackId("t".into())),
+        session: SessionId("s".into()),
+    }];
+    state.tracks = vec![Track {
+        id: TrackId("t".into()),
+        project: ProjectId("p".into()),
+        title: "Track".into(),
+        column: Column::InProgress,
+        priority: None,
+        tags: vec![],
+        links: vec![TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(1))),
+            origin: LinkOrigin::Auto,
+        }],
+        created_at: at,
+        updated_at: at,
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+    }];
+    assert_eq!(check(&state, &pr(10, "feature/a", false)), Ok(()));
+}
