@@ -346,6 +346,7 @@ fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceErr
                     state,
                     head_sha: pr.head_ref_oid.clone(),
                     ci: None,
+                    origin: None,
                 };
                 best.insert(issue, (key, linked));
             }
@@ -1008,6 +1009,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             state: state_of(number, &view.state, view.is_draft)?,
             head_sha: view.head_ref_oid,
             ci: None,
+            origin: None,
         };
         if is_open(&pr) {
             pr.ci = ci_state(&view.status_check_rollup);
