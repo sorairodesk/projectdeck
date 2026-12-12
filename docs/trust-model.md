@@ -36,13 +36,24 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 
 方針（実装は #319）。マージキュー（独立レビュー・自動の投入 `auto_enqueue`・auto-merge の有効化）を回すのは、次をすべて満たす PR だけです。
 
-1. 利用者本人か、トークンで認証された MCP 経由で作られた Track に紐づく
+1. 利用者本人か、トークンで認証された MCP 経由で作られた Track に紐づく。GitHub の Issue から自動で作られた Track は、利用者が Deck で採用した時点で「利用者が作った Track」とみなす
 2. その Track が Deck の承認で採用されている
 3. head が同じリポジトリで、その Track の作業セッションのブランチから出ている
+
+作者の許可リストは補助で、許される名義は `sorairodesk` だけです。
 
 それ以外の PR は、作者に関わらず「外部 PR」として扱います。レビュー担当に読ませず、キューに入れず、Track につながず、列を動かさず、bot や作業セッションに知らせません。取り込むかは利用者が Deck の承認で決めます。
 
 今の版で守れているのは、fork からの PR をマージキューと独立レビューに入れないところまでです。
+
+## Issue の取り込み
+
+方針（実装は #319）。公開リポジトリでは、外の人に Issue を書かせない設定をずっと続けることはできません（書き込み権のない人を止める制限は最長6か月。[GitHub Docs](https://docs.github.com/en/communities/moderating-comments-and-conversations/limiting-interactions-in-your-repository)）。そこで、取り込みを作者で分けます。
+
+- `sorairodesk` が立てた Issue と、窓口（認証された MCP）経由で立てた Issue だけを Idea に取り込みます。
+- それ以外の作者の Issue は「外部 Issue」として別に見せ、Idea に混ぜません。取り込むかは利用者が Deck で決めます。
+- 実装の許可は Deck の承認（採用）だけです。作者で分けるのは、知らない人の Issue を候補に混ぜないための追加の守りです。
+- 荒らされたときは、GitHub の「やり取りの制限」を手でかけます。
 
 ## GitHub Actions
 
