@@ -1,10 +1,12 @@
-/* bot の欄 */
+/* bot の欄。画面の上に貼り付く。貼り付くまでは看板の見出しの下から始まるので、高さは
+   上の端の位置（--pane-top、bot_pane.rs が測って入れる）から画面の下までにし、書く欄と
+   送るボタンが画面の外に出ないようにする。測る前は画面の高さから上下の間を引いた高さ */
 .bot-pane {
   position: sticky;
   top: var(--space-5);
   display: flex;
   flex-direction: column;
-  height: calc(100vh - var(--space-5) * 2);
+  height: calc(100dvh - max(var(--pane-top, var(--space-5)), var(--space-5)) - var(--space-5));
   overflow: hidden;
   background: var(--surface-side);
   border: var(--border-hair) solid var(--line);
@@ -43,6 +45,7 @@
 .attention-permission { border-color: color-mix(in srgb, var(--danger) var(--mix-border), transparent); }
 .attention-permission .kind-name { color: var(--danger); }
 
-/* bot に書く欄。欄の一番下に貼り付ける（入力欄と送るボタンの形は 320-composer.css） */
-.bot-body .composer { margin: auto calc(var(--space-5) * -1) 0; padding: var(--space-4) var(--space-5); max-width: none; background: var(--surface-footer); border-top: var(--border-hair) solid var(--line); }
+/* bot に書く欄。欄の一番下に貼り付ける（入力欄と送るボタンの形は 320-composer.css）。
+   会話が長くても、欄の中を下まで送らずに書けるよう、見えている範囲の下に貼り付ける */
+.bot-body .composer { position: sticky; bottom: 0; z-index: 1; margin: auto calc(var(--space-5) * -1) 0; padding: var(--space-4) var(--space-5); max-width: none; background: var(--surface-footer); border-top: var(--border-hair) solid var(--line); }
 
