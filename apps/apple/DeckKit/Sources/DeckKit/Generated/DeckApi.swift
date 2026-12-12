@@ -5313,6 +5313,16 @@ public struct UpdateDraftRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// `PUT /v2/ideas/{idea}/text`。Issue の作成を始める前の Idea の本文を書き直す。
+public struct UpdateIdeaRequest: Codable, Sendable, Equatable, Hashable {
+	/// [`CreateIdeaRequest::text`] と同じ決まり。
+	public let text: String
+
+	public init(text: String) {
+		self.text = text
+	}
+}
+
 /// `POST /v2/tracks/{track}` の本文。ある欄だけを変える。省いた欄は今の値のままにするので、
 /// 古い画面が題名を直しても、ほかで動かした列は戻らない。
 public struct UpdateTrackRequest: Codable, Sendable, Equatable, Hashable {

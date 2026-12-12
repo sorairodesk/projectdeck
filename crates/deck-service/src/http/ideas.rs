@@ -24,6 +24,11 @@ pub(super) fn dispatch(
         }
         IdeaRoute::GetIdea => json(service.get_idea(&IdeaId(param(0)))?),
         IdeaRoute::CreateIdeaDraft => json(service.create_idea_draft(&IdeaId(param(0)))?),
+        IdeaRoute::UpdateIdea => {
+            let id = IdeaId(param(0));
+            json(service.update_idea(&id, body(headers, payload)?)?)
+        }
+        IdeaRoute::DeleteIdea => json(service.delete_idea(&IdeaId(param(0)))?),
         IdeaRoute::SetIdeaIssueSetting => {
             json(service.set_idea_issue_setting(body(headers, payload)?)?)
         }
