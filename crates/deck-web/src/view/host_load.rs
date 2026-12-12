@@ -120,7 +120,7 @@ fn HostCapacityPanel(saver: Memo<bool>, names: Memo<HashMap<ProjectId, String>>)
             Some(view! {
                 <section class="load-capacity" data-ui="load-capacity">
                     <SectionTitle>"ホストごとの空き"</SectionTitle>
-                    <div class="load-table">
+                    <div class="load-table scroll-x">
                         <table>
                             <thead>
                                 <tr>
@@ -256,7 +256,7 @@ fn JobTable(rows: Vec<JobRow>) -> impl IntoView {
         return view! { <p class="weak">"Deck が動かしているものはありません。"</p> }.into_any();
     }
     view! {
-        <div class="load-table">
+        <div class="load-table scroll-x">
             <table>
                 <thead>
                     <tr>

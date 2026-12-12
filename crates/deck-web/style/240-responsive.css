@@ -104,5 +104,8 @@
   .works-center .column-heading { display: none; }
   .works-split.bot-open .bot-pane { width: 100vw; }
   .plates { grid-template-columns: minmax(0, 1fr); }
+  /* 名前の横に選ぶ欄を置いた入力は、縦に並べて名前を1行で読めるようにする（#366） */
+  main label:has(> select) { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); }
+  main label:has(> select) > select { width: 100%; }
 }
 

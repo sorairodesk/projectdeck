@@ -43,7 +43,7 @@ a.map-item:hover { text-decoration: none; border-color: var(--tone); background:
 .map-time { flex: none; min-width: var(--size-time); color: var(--ink-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .map-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 /* 進捗（履歴をチャットの形で出す）。古いものを上、新しいものを下に並べる。 */
-.history { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
+.history { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
 .history-older { justify-content: center; }
 .history-line {
   display: flex;
@@ -62,3 +62,8 @@ a.history-line:hover { text-decoration: none; background: var(--surface-hover); 
 .history-post { display: grid; gap: var(--space-4); }
 .history-post .meta { margin: 0; }
 .history-post .body { margin: 0; white-space: pre-wrap; }
+/* スマホ幅：進捗の行は折り返して全文を読めるようにし、ページを横に動かさない（#337） */
+@media (max-width: 759px) {
+  .history-line { flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); white-space: normal; }
+  .history-text { flex: 1 1 100%; overflow: visible; overflow-wrap: anywhere; }
+}

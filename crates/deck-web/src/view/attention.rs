@@ -194,16 +194,17 @@ pub fn AttentionPage(
                         !show_resolved.get() && (count.get() != 0 || current.with(Option::is_some))
                     }>
                         {move || match current.get() {
+                            // 会話の続きの注記は、選んだ判断待ちに添える。空の欄に注記だけが浮かないようにする（#328）。
                             Some(item) => view! {
                                 <AttentionCard item=item.clone() />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
+                                <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
                             }
                             .into_any(),
                             None => view! { <p class="weak">"次の判断待ちを一覧から選んでください。"</p> }.into_any(),
                         }}
                     </Show>
-                    <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
                 </div>
             </div>
         </Show>
