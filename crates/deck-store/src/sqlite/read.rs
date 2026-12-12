@@ -175,6 +175,7 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
                     state: parse(row.get("pr_state")?)?,
                     head_sha: row.get("pr_head_sha")?,
                     ci: parse_opt(row.get("pr_ci")?)?,
+                    origin: None,
                 }),
                 None => None,
             };
