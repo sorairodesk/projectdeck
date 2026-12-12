@@ -112,6 +112,14 @@ pub struct CreateIdeaRequest {
     pub repo: Option<RepoRef>,
 }
 
+/// `PUT /v2/ideas/{idea}/text`。Issue の作成を始める前の Idea の本文を書き直す。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UpdateIdeaRequest {
+    /// [`CreateIdeaRequest::text`] と同じ決まり。
+    pub text: String,
+}
+
 /// Idea を Issue にする。同じ Idea から Issue は1つしか作らないので、鍵は持たない
 /// （作成済みなら、その Idea をそのまま返す）。
 #[typeshare]

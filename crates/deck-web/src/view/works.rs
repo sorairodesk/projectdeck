@@ -177,6 +177,20 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     }
                 />
             </div>
+            // 看板全体の列の出し方。列の下に浮かせると列の操作に見えるので、看板の上に置く（#371）。
+            <div class="board-view" data-ui="board-view">
+                <label class="check board-more">
+                    <input type="checkbox" bind:checked=show_more />
+                    "看板に Idea と Done の列も出す"
+                </label>
+                <span class="hint">
+                    {move || if show_more.get() {
+                        "5列（Idea・Todo・WIP・Review・Done）を出しています"
+                    } else {
+                        "いまは Todo・WIP・Review の3列です"
+                    }}
+                </span>
+            </div>
             <PrReviewBand shared=shared project=dot_project.clone() />
             <MergeQueueBand shared=shared project=dot_project.clone() />
             <div
@@ -208,10 +222,6 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     }
                 />
             </div>
-            <label class="check board-more">
-                <input type="checkbox" bind:checked=show_more />
-                "Idea と Done も出す"
-            </label>
         </Show>
         </section>
         <Show when=move || summary.with(Option::is_some)>

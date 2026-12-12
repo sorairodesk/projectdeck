@@ -5,5 +5,8 @@
 .works-center .works-name { font-weight: var(--weight-strong); }
 .works-stats { white-space: nowrap; }
 .works-back, .works-bot, .bot-close, .bot-backdrop, .col-switch { display: none; }
-.board-more { align-self: flex-start; margin-left: 0; font-size: var(--text-sm); color: var(--ink-subtle); }
+/* 看板全体の列の出し方（#371）。看板の上に、切り替えと今の列の数を並べる */
+.board-view { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); }
+.board-view .hint { margin: 0; }
+.board-more { margin-left: 0; font-size: var(--text-sm); color: var(--ink-muted); }
 
