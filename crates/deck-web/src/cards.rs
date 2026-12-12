@@ -934,6 +934,7 @@ mod tests {
 
     fn work(project: &str, issue: u32, title: &str, column: Column) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
             work: work_ref(project, issue),
             title: title.into(),
             column,

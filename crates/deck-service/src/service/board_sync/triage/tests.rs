@@ -32,6 +32,7 @@ fn at() -> Timestamp {
 
 fn work(number: u32, column: Column, labels: &[&str]) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
         work: WorkRef {
             project: project(),
             repo: repo(),

@@ -1156,6 +1156,7 @@ mod tests {
             unreachable!()
         };
         WorkSummary {
+            outside_author: None,
             work,
             title: "t".into(),
             column: Column::Done,

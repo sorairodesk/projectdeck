@@ -20,6 +20,7 @@ fn work_ref(issue: u32) -> WorkRef {
 /// Issue `issue` の作業。PR は `pr`。
 fn work(issue: u32, pr: u32) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
         work: work_ref(issue),
         title: format!("作業{issue}"),
         column: Column::InProgress,

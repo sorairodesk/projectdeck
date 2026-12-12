@@ -277,7 +277,7 @@ fn open_track<'a>(state: &'a StoredState, id: &TrackId) -> Result<&'a Track, Api
 }
 
 /// 書類のパスが企画の中を指し、Issue・PR が企画のリポジトリのもので、まだどの Track にも入っていない
-/// ことを確かめる。承認を頼む前に断れるように、ここでも調べる。
+/// こと、Issue が外の人の書いたものでないことを確かめる。承認を頼む前に断れるように、ここでも調べる。
 fn check_links(
     state: &StoredState,
     project: &ProjectId,
@@ -310,6 +310,22 @@ fn check_links(
             return Err(api_error(
                 ApiErrorKind::Forbidden,
                 format!("{item} は企画 {project} のリポジトリではない"),
+            ));
+        }
+        // 外の人が書いた Issue を Track に入れるのは、利用者の取り込み（#319）。
+        let outside = state.works.iter().find_map(|w| {
+            let same = matches!(link, TrackItem::Issue(_))
+                && w.work.project == *project
+                && w.work.issue == item.number()
+                && same_repo(&w.work.repo, item.repo());
+            same.then_some(w.outside_author.as_deref()).flatten()
+        });
+        if let Some(author) = outside {
+            return Err(api_error(
+                ApiErrorKind::Forbidden,
+                format!(
+                    "{item} は外の人（{author}）が書いた Issue なので、Track に入れるのは利用者が決める"
+                ),
             ));
         }
         let taken = state.tracks.iter().any(|t| {

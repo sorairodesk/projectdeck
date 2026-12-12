@@ -855,6 +855,7 @@ mod tests {
 
     fn work(issue: u32, pr: Option<(u32, PrState, Option<CiState>, &str)>) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
             work: WorkRef {
                 project: project(),
                 repo: repo(),

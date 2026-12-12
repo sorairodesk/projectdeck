@@ -26,7 +26,7 @@ const LIST_LIMIT: usize = 1000;
 /// `gh` が認証を求めるときの終了コード。
 const GH_EXIT_AUTH: i32 = 4;
 
-const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt";
+const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt,author";
 const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,\
 headRefName,isCrossRepository,headRepositoryOwner";
 /// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
@@ -44,7 +44,8 @@ const BOARD_SHARE: Duration = Duration::from_secs(30);
 
 /// board ごとの、取得した時刻と Status。
 type SharedBoards = Arc<Mutex<HashMap<(String, u32), (Instant, HashMap<String, String>)>>>;
-pub(crate) const RATE_QUERY: &str = "query={rateLimit{remaining resetAt}}";
+/// 利用枠と一緒に、そのアカウントの名義（login）を読む。外の人が書いた Issue を見分けるため（#319）。
+pub(crate) const RATE_QUERY: &str = "query={viewer{login} rateLimit{remaining resetAt}}";
 
 /// Issue の URL と Status だけを読む。`gh project item-list` はすべての欄を読み、100件で約101点を
 /// 使うが、この問い合わせは100件で1点で済む。
@@ -93,6 +94,9 @@ struct Issue {
     /// `OPEN` か `CLOSED`。
     state: String,
     updated_at: String,
+    /// 書いたアカウント。消えたアカウントや、欄を返さない古い応答では `None`。
+    #[serde(default)]
+    author: Option<Login>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,6 +248,9 @@ struct BoardContent {
 #[serde(rename_all = "camelCase")]
 struct RateData {
     rate_limit: RateLimit,
+    /// 古い応答や偽の `gh` では無い。
+    #[serde(default)]
+    viewer: Option<Login>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -433,12 +440,21 @@ fn ci_state(checks: &[Check]) -> Option<CiState> {
         .find(|state| states.contains(state))
 }
 
+/// Issue を書いたのが `viewer`（その owner を読む Deck の名義）でなければ、書いたアカウント。
+/// どちらかが読めなければ `None`（見分けられないので、今までどおり Deck の Issue として扱う）。
+fn outside_author(issue: &Issue, viewer: Option<&str>) -> Option<String> {
+    let author = issue.author.as_ref()?;
+    let viewer = viewer?;
+    (!author.login.eq_ignore_ascii_case(viewer)).then(|| author.login.clone())
+}
+
 fn summary(
     project: &ProjectConfig,
     repo: &RepoRef,
     issue: &Issue,
     statuses: &HashMap<String, String>,
     prs: &HashMap<u32, PrRef>,
+    viewer: Option<&str>,
 ) -> Result<WorkSummary, SourceError> {
     // 閉じた Issue は、Project の Status によらず Done にする。Deck はこの変化で Track を Done に
     // 移す。開いた Issue は、Status が Done でも Done にしない。Done は close の事実からだけ来るように
@@ -460,6 +476,7 @@ fn summary(
         ))
     })?;
     Ok(WorkSummary {
+        outside_author: outside_author(issue, viewer),
         work: WorkRef {
             project: project.id.clone(),
             repo: repo.clone(),
@@ -475,8 +492,12 @@ fn summary(
 }
 
 /// 利用枠の残りが少なければ失敗にして、あとに回す。
-pub(crate) fn check_rate_limit(runner: &(impl CommandRunner + ?Sized)) -> Result<(), SourceError> {
+/// 残りが足りれば、そのアカウントの名義（読めなければ `None`）を返す。
+pub(crate) fn check_rate_limit(
+    runner: &(impl CommandRunner + ?Sized),
+) -> Result<Option<String>, SourceError> {
     let rate: GraphQl<RateData> = gh_json(runner, &["api", "graphql", "-f", RATE_QUERY])?;
+    let viewer = rate.data.viewer.map(|viewer| viewer.login);
     let limit = rate.data.rate_limit;
     // 残りの点数は毎回変わるので文に入れない（同じ状態で出来事を繰り返さないため）。
     if limit.remaining < MIN_REMAINING {
@@ -485,7 +506,7 @@ pub(crate) fn check_rate_limit(runner: &(impl CommandRunner + ?Sized)) -> Result
             limit.reset_at
         )));
     }
-    Ok(())
+    Ok(viewer)
 }
 
 /// 企画の読み書きに使う GitHub の owner（リポジトリと GitHub Projects の持ち主）。
@@ -504,13 +525,24 @@ pub(crate) fn check_rate_limits(
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
 ) -> Result<(), SourceError> {
-    match rate_limit_failures(runner, accounts, projects, true).pop() {
+    match rate_limit_failures(runner, accounts, projects, true)
+        .failures
+        .pop()
+    {
         Some((_, error)) => Err(error),
         None => Ok(()),
     }
 }
 
-/// 利用枠を調べられなかったか残りの少ないアカウントごとに、それを使う owner（小文字）と失敗。
+/// アカウントごとに利用枠を調べた結果。
+#[derive(Debug, Default)]
+struct RateChecks {
+    /// 利用枠を調べられなかったか残りの少ないアカウントごとに、それを使う owner（小文字）と失敗。
+    failures: Vec<(Vec<String>, SourceError)>,
+    /// 調べられたアカウントの owner（小文字）ごとの、そのアカウントの名義。
+    viewers: HashMap<String, String>,
+}
+
 /// `first_only` でなければすべてのアカウントを調べる（1つのアカウントの失敗で、ほかのアカウントの
 /// 取得を止めないため）。
 fn rate_limit_failures(
@@ -518,11 +550,18 @@ fn rate_limit_failures(
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
     first_only: bool,
-) -> Vec<(Vec<String>, SourceError)> {
-    let mut failures = Vec::new();
+) -> RateChecks {
+    let mut checks = RateChecks::default();
     for (dir, owners) in accounts.used(project_owners(projects)) {
-        let Err(error) = check_rate_limit(&AccountRunner::new(runner, dir.clone())) else {
-            continue;
+        let error = match check_rate_limit(&AccountRunner::new(runner, dir.clone())) {
+            Ok(Some(viewer)) => {
+                for owner in &owners {
+                    checks.viewers.insert(owner.clone(), viewer.clone());
+                }
+                continue;
+            }
+            Ok(None) => continue,
+            Err(error) => error,
         };
         // owner がなければ（企画がない）、どのアカウントかを言う意味がない。
         let error = if accounts.is_empty() || owners.is_empty() {
@@ -534,12 +573,12 @@ fn rate_limit_failures(
             };
             error.map_message(|message| format!("{account}: {message}"))
         };
-        failures.push((owners, error));
+        checks.failures.push((owners, error));
         if first_only {
             break;
         }
     }
-    failures
+    checks
 }
 
 /// 一部の取得の失敗を集める。1つの企画やリポジトリの失敗で、ほかの取得を止めないため。
@@ -627,6 +666,8 @@ pub struct GitHubSource<R = SystemRunner> {
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
     boards: SharedBoards,
+    /// owner（小文字）ごとの、そのアカウントの名義。一覧の取得で覚え、作業の詳細で使う。
+    viewers: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GitHubSource {
@@ -642,6 +683,7 @@ impl<R: CommandRunner> GitHubSource<R> {
             runner,
             accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
+            viewers: Arc::default(),
         }
     }
 
@@ -749,6 +791,7 @@ impl<R: CommandRunner> GitHubSource<R> {
         project: &ProjectConfig,
         repo: &RepoRef,
         statuses: &HashMap<String, String>,
+        viewer: Option<&str>,
         problems: &mut Problems,
     ) -> Result<Vec<WorkSummary>, SourceError> {
         let name = format!("{}/{}", repo.owner, repo.name);
@@ -772,7 +815,7 @@ impl<R: CommandRunner> GitHubSource<R> {
         self.add_ci(repo, &mut prs)?;
         let mut works = Vec::new();
         for issue in &issues {
-            match summary(project, repo, issue, statuses, &prs) {
+            match summary(project, repo, issue, statuses, &prs, viewer) {
                 Ok(work) => works.push(work),
                 Err(error) => problems.push(
                     error.map_message(|message| format!("{name}#{}: {message}", issue.number)),
@@ -922,7 +965,12 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        let limited = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let checks = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let limited = checks.failures;
+        let viewers = checks.viewers;
+        if let Ok(mut known) = self.viewers.lock() {
+            known.extend(viewers.iter().map(|(o, v)| (o.clone(), v.clone())));
+        }
         let mut problems = Problems::default();
         for (_, error) in &limited {
             problems.push(error.clone());
@@ -948,7 +996,10 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             };
             self.share_board(project.board.as_ref(), &statuses);
             for repo in &project.repos {
-                match self.repo_works(project, repo, &statuses, &mut problems) {
+                let viewer = viewers
+                    .get(&repo.owner.to_ascii_lowercase())
+                    .map(String::as_str);
+                match self.repo_works(project, repo, &statuses, viewer, &mut problems) {
                     Ok(works) => items.extend(works),
                     Err(error) => {
                         problems.push(error.map_message(|message| {
@@ -1014,7 +1065,19 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
         });
         // 失敗が複数あるときは、取り始めの順（Issue、board、PR）で最初のものを返す。
         let (issue, statuses, (prs, pr)) = (issue?, statuses?, linked?);
-        let mut summary = summary(project, &work.repo, &issue, &statuses, &prs)?;
+        let viewer = self
+            .viewers
+            .lock()
+            .ok()
+            .and_then(|known| known.get(&work.repo.owner.to_ascii_lowercase()).cloned());
+        let mut summary = summary(
+            project,
+            &work.repo,
+            &issue,
+            &statuses,
+            &prs,
+            viewer.as_deref(),
+        )?;
         // CI は PR の詳細の取得で分かる。
         if let Some(detail) = &pr {
             summary.pr = Some(detail.pr.clone());

@@ -1844,6 +1844,27 @@ async fn dot_writes_stay_inside_the_project() {
 }
 
 #[tokio::test]
+async fn only_the_user_takes_in_an_issue_written_by_someone_outside() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(9, Column::Idea);
+    work.outside_author = Some("someone".into());
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let before = h.state().await;
+
+    let (is_error, text) = tool(&app, "project-p", "create_track", dot_new_track("T", 9)).await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("外の人"), "{text}");
+    assert_eq!(h.state().await.tracks, before.tracks);
+
+    // 利用者は画面の Track API で取り込める。
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(9).repo, IssueNumber(9)));
+    let taken = new_track("外の人の Issue", vec![issue.clone()], "take-in");
+    let created: Track = read(h.post("/v2/tracks", &taken).await).await;
+    assert_eq!(created.column, Column::Idea);
+    assert!(created.links.iter().any(|link| link.item == issue));
+}
+
+#[tokio::test]
 async fn dot_approvals_and_waiting_writes_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let location = StoreLocation {

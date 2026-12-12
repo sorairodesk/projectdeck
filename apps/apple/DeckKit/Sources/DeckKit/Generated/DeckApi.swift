@@ -1399,6 +1399,20 @@ public struct CardOrder: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
+public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let title: String
+	/// 重なる区画の名前。
+	public let lanes: [String]
+
+	public init(track: TrackId, title: String, lanes: [String]) {
+		self.track = track
+		self.title = title
+		self.lanes = lanes
+	}
+}
+
 /// カードに描く値。deck-service が計算し、画面は描くだけにする。
 public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
@@ -1438,20 +1452,6 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.order = order
 		self.planned_lanes = planned_lanes
 		self.lane_overlaps = lane_overlaps
-	}
-}
-
-/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
-public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
-	public let track: TrackId
-	public let title: String
-	/// 重なる区画の名前。
-	public let lanes: [String]
-
-	public init(track: TrackId, title: String, lanes: [String]) {
-		self.track = track
-		self.title = title
-		self.lanes = lanes
 	}
 }
 
@@ -4929,8 +4929,12 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 	public let tags: [Tag]?
 	public let pr: PrRef?
 	public let updated_at: Date?
+	/// Issue を書いたのが Deck の GitHub の名義（その owner を読むアカウント）でないとき、書いた
+	/// アカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。
+	/// 名義か書いた人が読めなければ持たない。
+	public let outside_author: String?
 
-	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?) {
+	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?, outside_author: String?) {
 		self.work = work
 		self.title = title
 		self.column = column
@@ -4938,6 +4942,7 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 		self.tags = tags
 		self.pr = pr
 		self.updated_at = updated_at
+		self.outside_author = outside_author
 	}
 }
 
