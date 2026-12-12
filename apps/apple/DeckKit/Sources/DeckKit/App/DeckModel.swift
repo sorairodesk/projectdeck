@@ -1,0 +1,747 @@
+import Foundation
+import Observation
+
+/// サービスとの接続の状態。
+public enum ConnectionStatus: Sendable, Equatable {
+    case connecting
+    case online
+    /// 届かない。前回の表示を残す。
+    case offline(reason: String)
+}
+
+/// 画面が持つ状態と操作。iPhone と Mac で共通。
+@MainActor
+@Observable
+public final class DeckModel {
+    public private(set) var state: DeckState?
+    public private(set) var connection: ConnectionStatus = .connecting
+    /// 状態を最後にサービスから受けた時刻。
+    public private(set) var lastFetched: Date?
+    /// 全体の流れ。新しい順。
+    public private(set) var timeline: [TimelineEntry] = []
+    public private(set) var conversations: [SessionId: Conversation] = [:]
+    /// 作業の詳細のキャッシュ。起動直後や接続待ちでも前回の内容を出す。
+    public private(set) var workDetailCache: [WorkRef: WorkDetail] = [:]
+    /// 保存した Idea の一覧。新しい順。
+    public private(set) var ideas: [Idea] = []
+    /// 企画の進捗のページ。企画ごとにキャッシュ。
+    public private(set) var progressPages: [ProjectId: ProgressPage] = [:]
+    /// スレッドの一覧。企画ごとにキャッシュ。
+    public private(set) var threadListPages: [ProjectId: ThreadListPage] = [:]
+    /// スレッドの詳細（投稿一覧）。スレッドごとにキャッシュ。
+    public private(set) var threadPages: [ThreadId: ThreadPage] = [:]
+    @ObservationIgnored private var thumbnailCache: [ReportId: Data] = [:]
+    @ObservationIgnored private var threadPostThumbnailCache: [ThreadPostId: Data] = [:]
+    /// 役割ごとの既定。サービスの起動中は変わらない。
+    public private(set) var agentDefaults: AgentDefaults?
+    /// 開発に使う端末と、その「開発に使える」の印。設定画面を開いたときに読む。
+    public private(set) var devices: DeviceList?
+    /// 会話の最新のページの `ETag`。変わっていなければ本文を受け取らない。
+    @ObservationIgnored private var messageTags: [SessionId: String] = [:]
+    /// dot のセッション ID から coordinator ID への対応。ConversationView が送信経路を選ぶために使う。
+    public private(set) var coordinatorSessions: [SessionId: CoordinatorId] = [:]
+    /// このアプリを開いてから閉じた判断待ち。新しい順。
+    public private(set) var resolved: [AttentionItem] = []
+    /// 企画のアイコン画像のキャッシュ。
+    public private(set) var projectIcons: [ProjectId: Data] = [:]
+    /// 直前の操作の失敗。画面に出したら `nil` にする。
+    public var notice: String?
+    /// 省データモードで動いている。途中経過の文字・画像・長いツール出力をサービスから受け取らない（#47）。
+    public var saver = false
+    /// 省データに切り替えた理由。自動検出時は理由の説明、手動でオフにした場合は `nil`。
+    public var saverReason: String? = nil
+    @ObservationIgnored private var iconETags: [ProjectId: String] = [:]
+
+    public let isSample: Bool
+    @ObservationIgnored private let client: DeckAPIClient
+    @ObservationIgnored private let cache: SnapshotCache?
+    @ObservationIgnored private let messageTagsCache: MessageTagsCache?
+    @ObservationIgnored private let retry: RetryPolicy
+    /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
+    @ObservationIgnored private var pendingKeys: [String: IdempotencyKey] = [:]
+    /// 保存のデバウンス用 Task。最後の変更から2秒後に1回だけ書き込む。
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+
+    public init(
+        client: DeckAPIClient, cache: SnapshotCache? = nil, messageTagsCache: MessageTagsCache? = nil,
+        isSample: Bool = false, retry: RetryPolicy = RetryPolicy()
+    ) {
+        self.client = client
+        self.cache = cache
+        self.messageTagsCache = messageTagsCache
+        self.isSample = isSample
+        self.retry = retry
+        if let snapshot = cache?.load() {
+            state = DeckState(snapshot)
+            lastFetched = snapshot.generated_at
+        }
+        if let saved = messageTagsCache?.load() {
+            messageTags = saved
+        }
+    }
+
+    public var isOnline: Bool { connection == .online }
+
+    /// 画面に出すセッションの状態。届かないとき、観測が古いときは「未確認」にし、最後の状態を添える。
+    public func status(of session: AgentSession, now: Date) -> (badge: StatusBadge, last: String?) {
+        var freshness = state?.displayFreshness(of: session, now: now) ?? .unobserved
+        if case .offline = connection, freshness == .fresh {
+            freshness = .stale
+        }
+        if freshness.isFresh {
+            return (Presentation.badge(for: session.state), nil)
+        }
+        let last = session.state == .unknown ? nil : "最後は \(Presentation.badge(for: session.state).label)"
+        return (Presentation.unconfirmed, last)
+    }
+
+    // MARK: 受信
+
+    /// 取り消されるまで、状態の取得と出来事の受信を続ける。
+    public func run() async {
+        var needsFullFetch = state == nil
+        var delay = retry.initial
+        while !Task.isCancelled {
+            if await refresh(full: needsFullFetch) {
+                delay = retry.initial
+                // 先読みは follow() の SSE が追いつくまでの間に並行して動かす。
+                async let prefetch: Void = prefetchWorkDetails()
+                needsFullFetch = await follow()
+                await prefetch
+            }
+            if Task.isCancelled { return }
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+            // 届かない間は、間隔を広げて通信を減らす。
+            delay = min(delay * 2, retry.maximum)
+        }
+    }
+
+    /// 全体を取り直す。成功したら `true`。
+    @discardableResult
+    public func refresh(full: Bool = false) async -> Bool {
+        let before = state?.rev
+        do {
+            let fetched = try await client.state(ifNoneMatch: full ? nil : before)
+            let now = Date()
+            switch fetched {
+            case .changed(let snapshot):
+                // 応答を待つ間に出来事で先へ進んでいたら、それより古いスナップショットは使わない。
+                if !full, let current = state?.rev, current != before, snapshot.rev < current {
+                    break
+                }
+                state = DeckState(snapshot)
+                saveNow()
+                await reloadAfterGap()
+            case .notModified:
+                state?.confirm(at: now)
+            }
+            lastFetched = now
+            connection = .online
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            connection = .offline(reason: Self.describe(error))
+            return false
+        }
+    }
+
+    /// サービスに GitHub を取り直させてから、全体を取り直す。
+    public func refreshSources() async {
+        // 失敗（古いサービス、オフライン）は、全体の取り直しの結果で画面に出る。
+        _ = try? await client.refreshSources()
+        // 最終取得の時刻だけが変わると版が進まないので、版を指定しない。
+        await refresh(full: true)
+    }
+
+    /// 出来事を受け続ける。全体の取り直しが要るときは `true` を返す。
+    private func follow() async -> Bool {
+        guard let rev = state?.rev else { return true }
+        for await item in client.events(since: rev, detail: saver ? .summary : .full, retry: retry) {
+            switch item {
+            case .connected:
+                connection = .online
+            case .keepAlive(let time):
+                state?.confirm(at: time)
+                lastFetched = time
+                connection = .online
+            case .event(let envelope):
+                apply(envelope)
+            case .disconnected(let error):
+                connection = .offline(reason: Self.describe(error))
+            case .resync:
+                return true
+            case .failed(let error):
+                connection = .offline(reason: Self.describe(error))
+                return false
+            }
+        }
+        return false
+    }
+
+    func apply(_ envelope: IncomingEnvelope) {
+        guard case .known(let event) = envelope.event else {
+            state?.apply(envelope)
+            return
+        }
+        if case .attentionResolved(let closed) = event,
+            let item = state?.attention.first(where: { $0.id == closed.id })
+        {
+            remember(
+                AttentionItem(
+                    id: item.id, kind: item.kind, status: closed.status, ask: item.ask, options: item.options,
+                    multi_select: item.multi_select, recommended: item.recommended, work: item.work,
+                    session: item.session, permission: item.permission, answer: closed.answer,
+                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: item.display))
+        }
+        state?.apply(envelope)
+        lastFetched = Date()
+
+        switch event {
+        case .messageAppended(let message):
+            conversations[message.session]?.insert(message)
+        case .messageDelta(let delta):
+            conversations[delta.session]?.append(delta)
+            return
+        case .turnFinished(let turn):
+            conversations[turn.session]?.finish(turn.turn_id)
+        case .timelineAppended(let entry):
+            if !timeline.contains(entry) {
+                timeline.insert(entry, at: 0)
+            }
+        default:
+            break
+        }
+        save()
+    }
+
+    /// 全体を取り直したときは、開いた会話と全体の流れも取り直す（その間の出来事は届かないため）。
+    private func reloadAfterGap() async {
+        await withTaskGroup(of: Void.self) { group in
+            for id in conversations.keys {
+                group.addTask { await self.loadConversation(id) }
+            }
+            if !timeline.isEmpty {
+                group.addTask { await self.loadTimeline() }
+            }
+        }
+    }
+
+    /// 即座に端末へ書き込む（スナップショット取得後など1回の操作に使う）。
+    private func saveNow() {
+        saveTask?.cancel()
+        guard let cache, let snapshot = state?.snapshot else { return }
+        do {
+            try cache.save(snapshot)
+        } catch {
+            notice = "端末への保存に失敗しました：\(error.localizedDescription)"
+        }
+    }
+
+    /// 2秒後に1回だけ端末へ書き込む。SSE 出来事が連続するときのディスク負荷を抑える。
+    private func save() {
+        guard let cache, let snapshot = state?.snapshot else { return }
+        saveTask?.cancel()
+        let tagsToSave = messageTags
+        saveTask = Task.detached(priority: .background) { [cache, messageTagsCache] in
+            do {
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+            } catch {
+                return
+            }
+            try? cache.save(snapshot)
+            try? messageTagsCache?.save(tagsToSave)
+        }
+    }
+
+    /// In Progress / Preview の作業の詳細を先読みする。
+    private func prefetchWorkDetails() async {
+        guard let state else { return }
+        let refs = state.projects.flatMap { project in
+            [DeckKit.Column.inProgress, .preview].flatMap { col in
+                state.works(of: project.id, in: col).map(\.work)
+            }
+        }.filter { workDetailCache[$0] == nil }.prefix(8)
+        guard !refs.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for ref in refs {
+                group.addTask { await self.workDetail(ref) }
+            }
+        }
+    }
+
+    // MARK: 読み取り
+
+    public func loadTimeline() async {
+        await perform { self.timeline = try await self.client.timeline(limit: 50).entries }
+    }
+
+    public func loadConversation(_ id: SessionId) async {
+        await perform {
+            let tag = self.conversations[id] == nil ? nil : self.messageTags[id]
+            // 省データでは1度に受け取る件数も減らす。
+            let fetched = try await self.client.latestMessages(
+                id, limit: self.saver ? 20 : 50, ifNoneMatch: tag)
+            guard case .changed(let page, let etag) = fetched else { return }
+            var conversation = self.conversations[id] ?? Conversation()
+            // 取り直した最新のページが手元とつながらないときは、作り直す。
+            if let last = conversation.messages.last?.seq, let first = page.messages.first?.seq,
+                first > last + 1
+            {
+                conversation = Conversation()
+            }
+            conversation.merge(page, earlier: false)
+            self.conversations[id] = conversation
+            self.messageTags[id] = etag
+            // ETag を端末に残して次回起動時の取得を省く。
+            let tags = self.messageTags
+            Task.detached(priority: .background) { [messageTagsCache = self.messageTagsCache] in
+                try? messageTagsCache?.save(tags)
+            }
+        }
+    }
+
+    public func loadEarlier(_ id: SessionId) async {
+        guard let first = conversations[id]?.firstSeq else { return }
+        await perform {
+            let page = try await self.client.messages(id, before: first, limit: 50)
+            self.conversations[id]?.merge(page, earlier: true)
+        }
+    }
+
+    @discardableResult
+    public func workDetail(_ work: WorkRef) async -> WorkDetail? {
+        var detail: WorkDetail?
+        await perform {
+            let fetched = try await self.client.workDetail(work, detail: self.saver ? .summary : .full)
+            self.workDetailCache[work] = fetched
+            detail = fetched
+        }
+        return detail ?? workDetailCache[work]
+    }
+
+    public func fetchCoordinatorList() async -> [Coordinator]? {
+        var result: [Coordinator]?
+        await perform {
+            result = try await self.client.coordinators().coordinators
+            // 一覧の取得時に dot のセッション ID と coordinator ID の対応を作る。
+            // sendToCoordinator の前にセッションを開いても coordinator 経由で送れるようにする。
+            if let list = result {
+                for c in list {
+                    if let s = c.session { self.coordinatorSessions[s] = c.id }
+                }
+            }
+        }
+        return result
+    }
+
+    public func coordinatorDetail(_ id: CoordinatorId) async -> CoordinatorDetail? {
+        var detail: CoordinatorDetail?
+        await perform {
+            detail = try await self.client.coordinator(id)
+            if let s = detail?.coordinator.session {
+                self.coordinatorSessions[s] = id
+            }
+        }
+        return detail
+    }
+
+    public func loadIdeas() async {
+        await perform { self.ideas = try await self.client.ideas().ideas }
+    }
+
+    public func loadProgress(_ project: ProjectId) async {
+        await perform { self.progressPages[project] = try await self.client.listProgress(project) }
+    }
+
+    public func loadThreadList(_ project: ProjectId) async {
+        await perform { self.threadListPages[project] = try await self.client.listThreads(project) }
+    }
+
+    public func loadThread(_ id: ThreadId) async {
+        await perform { self.threadPages[id] = try await self.client.getThread(id) }
+    }
+
+    public func threadPostThumbnail(_ post: ThreadPostId) async -> Data? {
+        if let cached = threadPostThumbnailCache[post] { return cached }
+        var data: Data?
+        await perform { data = try await self.client.threadPostThumbnail(post) }
+        if let data { threadPostThumbnailCache[post] = data }
+        return data
+    }
+
+    /// 動画を `AVPlayer` で直接開くときに付ける見出し（トークン）。
+    public var mediaHeaders: [String: String] { client.mediaHeaders }
+
+    public func threadPostMediaURL(_ post: ThreadPostId) -> URL? {
+        try? client.threadPostMediaURL(post)
+    }
+
+    public func threadPostMedia(_ post: ThreadPostId) async -> Data? {
+        var data: Data?
+        await perform { data = try await self.client.threadPostMedia(post) }
+        return data
+    }
+
+    public func addTextPost(_ thread: ThreadId, body: String, author: String?) async -> ThreadPost? {
+        let operation = "addTextPost \(thread) \(body)"
+        var created: ThreadPost?
+        await perform {
+            created = try await self.client.addTextPost(
+                thread, AddTextPostRequest(
+                    idempotency_key: self.key(for: operation), body: body, author: author))
+            if created != nil {
+                await self.loadThread(thread)
+            }
+        }
+        if created != nil { pendingKeys[operation] = nil }
+        return created
+    }
+
+    @discardableResult
+    public func updateDraft(_ post: ThreadPostId, text: String, threadId: ThreadId) async -> ThreadPost? {
+        var updated: ThreadPost?
+        await perform {
+            updated = try await self.client.updateDraft(post, UpdateDraftRequest(text: text))
+            if updated != nil { await self.loadThread(threadId) }
+        }
+        return updated
+    }
+
+    @discardableResult
+    public func confirmDraft(_ post: ThreadPostId, text: String, threadId: ThreadId) async -> ThreadPost? {
+        var confirmed: ThreadPost?
+        await perform {
+            confirmed = try await self.client.confirmDraft(post, ConfirmDraftRequest(text: text))
+            if confirmed != nil { await self.loadThread(threadId) }
+        }
+        return confirmed
+    }
+
+    public func reportThumbnail(_ report: ReportId) async -> Data? {
+        if let cached = thumbnailCache[report] { return cached }
+        var data: Data?
+        await perform { data = try await self.client.reportThumbnail(report) }
+        if let data { thumbnailCache[report] = data }
+        return data
+    }
+
+    public func reportMediaURL(_ report: ReportId) -> URL? {
+        try? client.reportMediaURL(report)
+    }
+
+    public func reportMedia(_ report: ReportId) async -> Data? {
+        var data: Data?
+        await perform { data = try await self.client.reportMedia(report) }
+        return data
+    }
+
+    public func loadAgentDefaults() async {
+        await perform { self.agentDefaults = try await self.client.agentDefaults() }
+    }
+
+    /// 企画またはセッションの設定を保存する。値が `nil` のときは継承に戻る。
+    public func setAgentSettings(_ target: SettingsTarget, model: String?, effort: Effort?) async {
+        await perform {
+            let req = SetAgentSettingsRequest(
+                target: target, model: model, effort: effort,
+                idempotency_key: DeckAPIClient.newIdempotencyKey())
+            _ = try await self.client.setAgentSettings(req)
+        }
+    }
+
+    // MARK: Idea の操作
+
+    /// 一言の Idea を保存する。成功したら保存した Idea を返す。
+    public func createIdea(text: String) async -> Idea? {
+        let operation = "createIdea \(text)"
+        var created: Idea?
+        await perform {
+            created = try await self.client.createIdea(
+                CreateIdeaRequest(
+                    text: text, idempotency_key: self.key(for: operation), project: nil, repo: nil))
+            if let idea = created {
+                self.ideas.insert(idea, at: 0)
+            }
+        }
+        if created != nil { pendingKeys[operation] = nil }
+        return created
+    }
+
+    /// Idea を Issue にする。成功したら更新した Idea を返す。
+    public func promoteIdea(_ id: IdeaId, project: ProjectId, repo: RepoRef?) async -> Idea? {
+        var updated: Idea?
+        await perform {
+            updated = try await self.client.promoteIdea(
+                id, PromoteIdeaRequest(project: project, repo: repo, content: nil))
+            if let idea = updated {
+                self.ideas = self.ideas.map { $0.id == idea.id ? idea : $0 }
+            }
+        }
+        return updated
+    }
+
+    // MARK: Coordinator の操作
+
+    /// 企画の dot を作る（またはすでに存在すれば取得する）。
+    public func createCoordinator(project: ProjectId) async -> Coordinator? {
+        var result: Coordinator?
+        await perform {
+            result = try await self.client.createCoordinator(CreateCoordinatorRequest(project: project))
+        }
+        return result
+    }
+
+    /// dot に発言を送る。成功したら dot のセッション ID を返す。
+    public func sendToCoordinator(_ id: CoordinatorId, text: String) async -> SessionId? {
+        let operation = "sendCoord \(id) \(text)"
+        var sessionId: SessionId?
+        await perform {
+            let outcome = try await self.client.sendCoordinatorMessage(
+                id, SendRequest(text: text, attachments: nil, idempotency_key: self.key(for: operation)))
+            sessionId = outcome.session
+            self.coordinatorSessions[outcome.session] = id
+        }
+        if sessionId != nil { pendingKeys[operation] = nil }
+        return sessionId
+    }
+
+    /// 省かれた本文を取る。
+    public func blockText(_ session: SessionId, _ block: BlockId) async -> String? {
+        var text: String?
+        await perform { text = try await self.client.block(session, block: block).text }
+        return text
+    }
+
+    /// 権限の確認で省かれた入力の全文を取る。`block_id` がないとき、取れないとき、
+    /// 取れた文が確認の入力と合わないときは `nil`（許可できないままにする）。
+    public func fullInput(of item: AttentionItem) async -> String? {
+        guard let session = item.session, let request = item.permission, request.truncation != nil,
+            let block = request.block_id, let text = await blockText(session, block)
+        else { return nil }
+        return PermissionPreview.verifiedFullText(text, for: request)
+    }
+
+    // MARK: 操作
+
+    /// 判断待ちに答える。成功したら `true`。
+    @discardableResult
+    public func answer(_ item: AttentionItem, with answer: AttentionAnswer) async -> Bool {
+        let operation = "answer \(item.id) \(String(describing: answer))"
+        let succeeded = await perform {
+            let updated = try await self.client.answer(
+                item.id, AnswerRequest(answer: answer, idempotency_key: self.key(for: operation)))
+            self.state?.removeAttention(item.id)
+            self.remember(updated)
+        }
+        if succeeded {
+            pendingKeys[operation] = nil
+        }
+        return succeeded
+    }
+
+    @discardableResult
+    public func send(_ text: String, to session: SessionId) async -> Bool {
+        let operation = "send \(session) \(text)"
+        let succeeded = await perform {
+            _ = try await self.client.sendMessage(
+                session, SendRequest(text: text, attachments: nil, idempotency_key: self.key(for: operation)))
+        }
+        if succeeded {
+            pendingKeys[operation] = nil
+        }
+        return succeeded
+    }
+
+    public func interrupt(_ session: SessionId) async {
+        await perform { _ = try await self.client.interrupt(session) }
+    }
+
+    /// 観測しているだけのセッションを、新しいセッションに分岐して続ける。新しいセッションの ID を返す。
+    public func fork(_ session: SessionId) async -> SessionId? {
+        let operation = "fork \(session)"
+        var forked: SessionId?
+        await perform {
+            let response = try await self.client.fork(
+                session, ForkSessionRequest(prompt: nil, idempotency_key: self.key(for: operation)))
+            forked = response.session.id
+        }
+        if forked != nil {
+            pendingKeys[operation] = nil
+            await refresh()
+        }
+        return forked
+    }
+
+    public func loadDevices() async {
+        await perform { self.devices = try await self.client.devices() }
+    }
+
+    /// 端末の「開発に使える」の印を切り替える。Mac の印を立てると、新しい作業用のセッションはその Mac で動く。
+    /// 携帯の印は「使っていいよ」で、立っている間、統括 dot は承認を待たずに作業を始めてよい。
+    public func setDeviceAvailable(_ id: HostId, available: Bool) async {
+        let ok = await perform {
+            let updated = try await self.client.setDeviceAvailable(id, available: available)
+            if let list = self.devices {
+                let devices = list.devices.map { $0.id == updated.id ? updated : $0 }
+                self.devices = DeviceList(
+                    generated_at: list.generated_at, devices: devices,
+                    work_host: devices.first { $0.available && $0.runs_sessions }?.id,
+                    go_ahead: devices.contains { $0.kind == .phone && $0.available },
+                    project_hosts: list.project_hosts, service_host: list.service_host,
+                    service_mounts: list.service_mounts)
+            }
+        }
+        // 失敗したら、サービスの今の値に戻す。
+        if !ok { await loadDevices() }
+    }
+
+    /// PR をマージキューに入れる。入れると merge と本番投入まで進むので、画面で確かめてから呼ぶ。
+    @discardableResult
+    public func enqueue(project: ProjectId, pr: GitHubItem) async -> Bool {
+        await perform {
+            let entry = try await self.client.enqueuePr(project: project, pr: pr)
+            self.state?.upsertMergeQueueEntry(entry)
+        }
+    }
+
+    /// 待っている件をマージキューから外す。
+    @discardableResult
+    public func removeFromQueue(_ id: MergeQueueEntryId) async -> Bool {
+        await perform {
+            let entry = try await self.client.removeMergeQueueEntry(id)
+            self.state?.upsertMergeQueueEntry(entry)
+        }
+    }
+
+    /// 待っている件の並びを変える。ほかの件の並びも変わるので、状態を取り直す。
+    @discardableResult
+    public func moveInQueue(_ id: MergeQueueEntryId, to index: UInt32) async -> Bool {
+        let ok = await perform {
+            let entry = try await self.client.moveMergeQueueEntry(id, to: index)
+            self.state?.upsertMergeQueueEntry(entry)
+        }
+        if ok { await refresh() }
+        return ok
+    }
+
+    /// 企画の Active を切り替える。
+    public func setProjectActive(_ id: ProjectId, active: Bool) async {
+        await perform {
+            let updated = try await self.client.setProjectActive(id, active: active)
+            self.state?.upsertProject(updated)
+        }
+    }
+
+    /// 企画のアイコンを読み込む。ETag で変化がなければキャッシュを使う。
+    public func loadProjectIcon(_ id: ProjectId) async {
+        guard let project = state?.project(id), let version = project.icon_version else { return }
+        let etag = iconETags[id]
+        await perform {
+            let result = try await self.client.projectIcon(id, version: version, ifNoneMatch: etag)
+            if case .changed(let data, _, let newEtag) = result {
+                self.projectIcons[id] = data
+                self.iconETags[id] = newEtag
+            }
+        }
+    }
+
+    /// 企画のアイコンを PNG 画像で登録する。
+    public func setProjectIcon(_ id: ProjectId, pngData: Data) async {
+        await perform {
+            let updated = try await self.client.setProjectIcon(id, pngData: pngData)
+            self.state?.upsertProject(updated)
+            self.projectIcons.removeValue(forKey: id)
+            self.iconETags.removeValue(forKey: id)
+            await self.loadProjectIcon(id)
+        }
+    }
+
+    /// 企画のアイコンを外す。
+    public func removeProjectIcon(_ id: ProjectId) async {
+        await perform {
+            let updated = try await self.client.removeProjectIcon(id)
+            self.state?.upsertProject(updated)
+            self.projectIcons.removeValue(forKey: id)
+            self.iconETags.removeValue(forKey: id)
+        }
+    }
+
+    /// 企画の会話用のセッションを始める。
+    public func startChat(project: ProjectId) async -> SessionId? {
+        let operation = "start \(project)"
+        var started: SessionId?
+        await perform {
+            let response = try await self.client.startSession(
+                StartSessionRequest(
+                    role: .chat, target: .project(project), prompt: nil, model: nil,
+                    effort: nil, idempotency_key: self.key(for: operation)))
+            started = response.session.id
+        }
+        if started != nil {
+            pendingKeys[operation] = nil
+            await refresh()
+        }
+        return started
+    }
+
+    /// Issue の作業用または会話用のセッションを始める。
+    public func startSession(role: SessionRole, work: WorkRef) async -> SessionId? {
+        let operation = "start \(role) \(work.project)/\(work.repo.owner)/\(work.repo.name)#\(work.issue)"
+        var started: SessionId?
+        await perform {
+            let response = try await self.client.startSession(
+                StartSessionRequest(
+                    role: role, target: .work(work), prompt: nil, model: nil,
+                    effort: nil, idempotency_key: self.key(for: operation)))
+            started = response.session.id
+        }
+        if started != nil {
+            pendingKeys[operation] = nil
+            await refresh()
+        }
+        return started
+    }
+
+    private func key(for operation: String) -> IdempotencyKey {
+        if let key = pendingKeys[operation] {
+            return key
+        }
+        let key = DeckAPIClient.newIdempotencyKey()
+        pendingKeys[operation] = key
+        return key
+    }
+
+    private func remember(_ item: AttentionItem) {
+        resolved.removeAll { $0.id == item.id }
+        resolved.insert(item, at: 0)
+    }
+
+    @discardableResult
+    private func perform(_ body: () async throws -> Void) async -> Bool {
+        do {
+            try await body()
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            notice = Self.describe(error)
+            return false
+        }
+    }
+
+    static func describe(_ error: Error) -> String {
+        guard let error = error as? DeckClientError else { return error.localizedDescription }
+        switch error {
+        case .offline(let reason): return "サービスに届きません：\(reason)"
+        case .api(let api): return api.message
+        case .http(let status): return "サービスが失敗を返しました（HTTP \(status)）"
+        case .decode(let detail): return "応答を読めません。アプリが古い可能性があります：\(detail)"
+        case .unauthorized: return "サービスに入れません。設定でトークンを入れてください"
+        }
+    }
+}

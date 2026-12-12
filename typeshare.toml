@@ -1,0 +1,9 @@
+# deck-api の型から Swift の型を生成する設定（just swift-types）。
+[swift]
+prefix = ""
+default_decorators = ["Sendable", "Equatable", "Hashable"]
+default_generic_constraints = ["Sendable"]
+
+[swift.type_mappings]
+# Timestamp は RFC 3339 の UTC の文字列（秒まで）。JSONDecoder の .iso8601 でそのまま Date に読める。
+Timestamp = "Date"
