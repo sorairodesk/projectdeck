@@ -1565,6 +1565,29 @@
       ],
       "type": "object"
     },
+    "PrOrigin": {
+      "description": "PR の出どころ（[`PrRef::origin`]）。公開のリポジトリでは誰でも fork から PR を出せるので、\n自動の流れ（Track のつなぎ・レビュー・キュー）に入れてよいかをこれで分ける。",
+      "properties": {
+        "author": {
+          "description": "PR を出した GitHub のアカウント（login）。アカウントが消えていれば空。",
+          "type": "string"
+        },
+        "cross_repository": {
+          "description": "head のブランチがこのリポジトリの外（fork、または消えた fork）にある。",
+          "type": "boolean"
+        },
+        "head_branch": {
+          "description": "head のブランチの名前。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "head_branch",
+        "cross_repository"
+      ],
+      "type": "object"
+    },
     "PrRef": {
       "description": "作業に対応する PR。",
       "properties": {
@@ -1589,6 +1612,17 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの\nブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。"
         },
         "state": {
           "$ref": "#/$defs/PrState"
