@@ -5,6 +5,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::base::Connection;
+use crate::browser;
 use crate::cards::{self, BoardCard, column_class, column_key, column_label};
 use crate::client;
 use crate::markdown::safe_external;
@@ -31,8 +32,15 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let show_more = RwSignal::new(false);
     // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
     let picked = RwSignal::new(Column::InProgress);
-    // 広くない画面で bot の欄を開いているか。
-    let bot_open = RwSignal::new(false);
+    // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
+    // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
+    let bot_open = RwSignal::new(browser::wide_screen() && browser::stored_bot_pane_open());
+    Effect::new(move |previous: Option<()>| {
+        let open = bot_open.get();
+        if previous.is_some() && browser::wide_screen() {
+            browser::store_bot_pane_open(open);
+        }
+    });
     let summary = Memo::new({
         let project = project.clone();
         move |_| {
@@ -133,16 +141,18 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     <button
                         type="button"
                         class="icon-button works-bot"
-                        title="bot の欄を開く"
+                        class:on=move || bot_open.get()
+                        title=move || if bot_open.get() { "bot の欄を閉じる" } else { "bot の欄を開く" }
+                        aria-expanded=move || bot_open.get().to_string()
                         aria-label=move || {
-                            if bot_new.get() {
-                                "bot の欄を開く（新着あり）"
-                            } else {
-                                "bot の欄を開く"
+                            match (bot_open.get(), bot_new.get()) {
+                                (true, _) => "bot の欄を閉じる",
+                                (false, true) => "bot の欄を開く（新着あり）",
+                                (false, false) => "bot の欄を開く",
                             }
                         }
                         data-ui="works-bot"
-                        on:click=move |_| bot_open.set(true)
+                        on:click=move |_| bot_open.update(|open| *open = !*open)
                     >
                         {bot_icon()}
                         {move || bot_new.get().then(|| view! { <NewDot /> })}

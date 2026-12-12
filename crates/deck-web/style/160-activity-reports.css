@@ -42,8 +42,23 @@ a.map-item:hover { text-decoration: none; border-color: var(--tone); background:
 }
 .map-time { flex: none; min-width: var(--size-time); color: var(--ink-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .map-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* スマホ幅では地図をやめ、企画 → 枝 → 項目 → 出来事の縦の一覧にする（#336）。節は入れ子のリストなので、
+   位置を外して流れに並べ、線（SVG）は隠して、入れ子は左の細い線と字下げで見せる。位置と大きさは
+   activity::layout が style に直に書くので、大きさの打ち消しだけ !important にする */
+@media (max-width: 759px) {
+  .map-scroll { overflow-x: visible; padding: 0; }
+  .map { display: flex; flex-direction: column; gap: var(--space-3); width: auto !important; height: auto !important; }
+  .map-links { display: none; }
+  .map ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-3); }
+  .map li { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+  .map li > ul { margin-left: var(--space-4); padding-left: var(--space-5); border-left: var(--border-hair) solid var(--line-strong); }
+  .map-node, .map-entry { position: static; width: auto !important; height: auto !important; }
+  .map-node { min-height: var(--size-touch); }
+  .map-entry { align-items: baseline; padding: 0; white-space: normal; }
+  .map-text { overflow: visible; overflow-wrap: anywhere; }
+}
 /* 進捗（履歴をチャットの形で出す）。古いものを上、新しいものを下に並べる。 */
-.history { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
+.history { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-3); }
 .history-older { justify-content: center; }
 .history-line {
   display: flex;
@@ -62,9 +77,14 @@ a.history-line:hover { text-decoration: none; background: var(--surface-hover); 
 .history-post { display: grid; gap: var(--space-4); }
 .history-post .meta { margin: 0; }
 .history-post .body { margin: 0; white-space: pre-wrap; }
-
 /* 全体の流れ・進捗・動きの、何の一覧かの1行 */
 .flow-about { max-width: var(--width-read); margin: 0 0 var(--space-4); }
 /* 全体の流れの本文は、関連する作業か会話へのリンク */
 a.flow-link { color: var(--ink); }
 a.flow-link:hover { color: var(--link); }
+
+/* スマホ幅：進捗の行は折り返して全文を読めるようにし、ページを横に動かさない（#337） */
+@media (max-width: 759px) {
+  .history-line { flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); white-space: normal; }
+  .history-text { flex: 1 1 100%; overflow: visible; overflow-wrap: anywhere; }
+}

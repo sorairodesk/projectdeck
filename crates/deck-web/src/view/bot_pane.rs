@@ -4,7 +4,11 @@
 //! スレッドはスレッドの一覧。幅が狭いときは CSS で畳み、看板の見出しの bot のボタンで右から開く。
 
 use deck_api::{CoordinatorList, ProjectId};
+use leptos::html::Aside;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
+use wasm_bindgen::closure::Closure;
+use web_sys::{HtmlElement, ResizeObserver};
 
 use crate::client;
 use crate::route;
@@ -29,6 +33,8 @@ enum BotTab {
 #[component]
 pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl IntoView {
     let tab = RwSignal::new(BotTab::Chat);
+    let aside = NodeRef::<Aside>::new();
+    fit_to_view(aside);
     let pane = PaneScroll::new();
     provide_context(pane);
     // 狭い画面では、閉じると欄ごと見えなくなる。開け閉めで、会話が見えているかを確かめ直す（未読）。
@@ -93,7 +99,7 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
         }
     };
     view! {
-        <aside class="bot-pane" class:open=move || open.get() aria-label="企画の bot" data-ui="bot-pane">
+        <aside class="bot-pane" node_ref=aside class:open=move || open.get() aria-label="企画の bot" data-ui="bot-pane">
             <div class="bot-head">
                 <h2 class="bot-title">{move || format!("{} の bot", name.get())}</h2>
                 <OpenPaneButton href=dot.clone() />
@@ -120,6 +126,72 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
             </div>
         </aside>
     }
+}
+
+/// 欄の下の端（書く欄と送るボタン）を、いつも画面の中に収める。
+///
+/// 欄は画面の上に貼り付く（sticky）が、ページを下へ送るまでは看板の見出しや知らせの下から始まる。
+/// 高さを画面の高さで決めると、その分だけ下が画面の外に出て、送るボタンが切れる（#372）。
+/// そこで欄の上の端の位置を測って `--pane-top` に入れ、高さは CSS でその残りにする。
+/// ページを送ったとき、画面の大きさが変わったとき、上の知らせが出入りしてページの高さが
+/// 変わったときに測り直す。値が変わらないときは書かない（貼り付いたあとは測るだけで済む）。
+fn fit_to_view(aside: NodeRef<Aside>) {
+    let last = StoredValue::new(None::<i32>);
+    let measure = move || {
+        let Some(node) = aside.try_get().flatten() else {
+            return;
+        };
+        let Some(top) = view_top(&node) else {
+            return;
+        };
+        let top = top.round() as i32;
+        if last.try_get_value().flatten() == Some(top) {
+            return;
+        }
+        last.try_set_value(Some(top));
+        let _ = node.style().set_property("--pane-top", &format!("{top}px"));
+    };
+    Effect::new(move |_| {
+        if aside.get().is_some() {
+            request_animation_frame(measure);
+        }
+    });
+    let on_scroll = window_event_listener(leptos::ev::scroll, move |_| measure());
+    let on_resize = window_event_listener(leptos::ev::resize, move |_| measure());
+    // ページの高さが変わったとき（上の知らせが出入りした）。見張りの中で測ると次の知らせが
+    // 回ってきて警告が出るので、測るのは次の描画の前にする。
+    let on_change = Closure::<dyn FnMut()>::new(move || request_animation_frame(measure));
+    let observer = ResizeObserver::new(on_change.as_ref().unchecked_ref()).ok();
+    if let (Some(observer), Some(body)) = (
+        observer.as_ref(),
+        web_sys::window()
+            .and_then(|w| w.document())
+            .and_then(|d| d.body()),
+    ) {
+        observer.observe(&body);
+    }
+    let watch = StoredValue::new_local(observer.map(|observer| (observer, on_change)));
+    on_cleanup(move || {
+        on_scroll.remove();
+        on_resize.remove();
+        watch.try_update_value(|watch| {
+            if let Some((observer, _)) = watch.take() {
+                observer.disconnect();
+            }
+        });
+    });
+}
+
+/// 要素の上の端の、画面（ウィンドウの見えている範囲）の上からの位置。
+fn view_top(node: &HtmlElement) -> Option<f64> {
+    let mut top = f64::from(node.offset_top());
+    let mut parent = node.offset_parent();
+    while let Some(element) = parent {
+        let element = element.dyn_into::<HtmlElement>().ok()?;
+        top += f64::from(element.offset_top());
+        parent = element.offset_parent();
+    }
+    Some(top - web_sys::window()?.scroll_y().ok()?)
 }
 
 /// 会話のタブ。企画の bot がもういれば会話を出す。まだいなければ、押したときに作る
