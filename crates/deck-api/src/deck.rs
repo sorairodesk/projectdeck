@@ -196,7 +196,8 @@ pub struct StateSnapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merge_queue: Vec<MergeQueueEntry>,
     /// マージキューの前のレビューと判断。PR ごとに一番新しい件のうち、続いている件と差し戻した件の
-    /// すべてと、終わった件の新しいもの（[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。
+    /// すべてと、開いている PR の件のすべてと、merge・close 済みの PR の終わった件の企画ごとに新しいもの
+    /// （[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pr_reviews: Vec<PrReview>,
     /// セッションごとの、人に向けた最新の発言（bot の返答と節目の知らせ、[`crate::said_seqs`] の決まり）。

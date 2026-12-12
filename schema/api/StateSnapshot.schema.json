@@ -2654,7 +2654,7 @@
       "type": "array"
     },
     "pr_reviews": {
-      "description": "マージキューの前のレビューと判断。PR ごとに一番新しい件のうち、続いている件と差し戻した件の\nすべてと、終わった件の新しいもの（[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。",
+      "description": "マージキューの前のレビューと判断。PR ごとに一番新しい件のうち、続いている件と差し戻した件の\nすべてと、開いている PR の件のすべてと、merge・close 済みの PR の終わった件の企画ごとに新しいもの\n（[`crate::PR_REVIEW_RECENT`] 件まで）。1件もなければ省く。",
       "items": {
         "$ref": "#/$defs/PrReview"
       },

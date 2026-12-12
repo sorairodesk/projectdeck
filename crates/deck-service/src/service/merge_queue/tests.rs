@@ -945,6 +945,28 @@ fn a_review_of_a_closed_pr_or_an_old_head_is_closed() {
 }
 
 #[test]
+fn open_prs_keep_their_review_in_the_snapshot_beyond_the_closed_cap() {
+    let h = reviewing(false);
+    let total = deck_api::PR_REVIEW_RECENT as u32 + 3;
+    for n in 1..=total {
+        h.open_pr(n);
+    }
+    h.tick();
+    // 開いているあいだは、件数が上限を超えても全部返す。
+    let shown = h.service.snapshot().unwrap().pr_reviews;
+    assert_eq!(shown.len(), total as usize);
+
+    // 古い #1 だけ開いたままにして、ほかを閉じる。閉じた分は上限までに絞る。
+    for n in 2..=total {
+        set_pr(&h, n, |pr| pr.state = PrState::Closed);
+    }
+    h.tick();
+    let shown = h.service.snapshot().unwrap().pr_reviews;
+    assert_eq!(shown.len(), deck_api::PR_REVIEW_RECENT + 1);
+    assert!(shown.iter().any(|r| r.pr.number().0 == 1));
+}
+
+#[test]
 fn reads_a_quiet_draft_and_marks_it_ready_when_enqueued() {
     let h = reviewing(true);
     h.open_pr(1);
