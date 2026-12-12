@@ -12,10 +12,10 @@ use deck_api::{
 };
 
 use crate::{
-    BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord,
-    CoordinatorStore, DeckStore, EventsSince, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry,
-    QueueTarget, QueuedRecord, SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope,
-    UiPickStore,
+    AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
+    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, IdempotentResponse,
+    OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord, SendQueueStore, StoreError,
+    StoreWrite, StoredState, TimelineScope, UiPickStore,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -41,6 +41,7 @@ pub struct MemoryStore {
     ui_notes: Vec<UiNote>,
     /// 足した順。
     send_queue: Vec<QueuedRecord>,
+    agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
 }
 
 impl MemoryStore {
@@ -434,6 +435,30 @@ impl SendQueueStore for MemoryStore {
         let before = self.send_queue.len();
         self.send_queue.retain(|r| &r.id != id);
         Ok(self.send_queue.len() != before)
+    }
+}
+
+impl AgentConfigStore for MemoryStore {
+    fn agent_config_uses(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<deck_api::AgentConfigUse>, StoreError> {
+        Ok(self
+            .agent_config_uses
+            .iter()
+            .filter(|(id, _)| id == session)
+            .map(|(_, used)| used.clone())
+            .collect())
+    }
+
+    fn add_agent_config_uses(
+        &mut self,
+        session: &SessionId,
+        uses: &[deck_api::AgentConfigUse],
+    ) -> Result<(), StoreError> {
+        self.agent_config_uses
+            .extend(uses.iter().map(|used| (session.clone(), used.clone())));
+        Ok(())
     }
 }
 

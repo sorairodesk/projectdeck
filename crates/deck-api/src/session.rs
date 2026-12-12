@@ -183,6 +183,24 @@ pub struct SessionResponse {
     /// この応答を作った時刻。`session.freshness` はこの時刻で判定した。
     pub generated_at: Timestamp,
     pub session: AgentSession,
+    /// 作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を
+    /// 足す前の版で起動したセッションでは空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_configs: Vec<AgentConfigUse>,
+}
+
+/// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の
+/// `agent_repos`）の commit。起動・fork・前の実行から起こし直すたびに1つずつ足す。中身・URL・パスは
+/// 持たない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConfigUse {
+    /// 設定の `agent_repos` の名前。
+    pub name: String,
+    /// 使った commit の ID（16進）。
+    pub commit: String,
+    /// その commit で起動した時刻。
+    pub at: Timestamp,
 }
 
 /// セッションを紐づける先。
