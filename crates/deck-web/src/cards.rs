@@ -138,6 +138,8 @@ pub struct BoardCard {
     pub order: Option<OrderEntry>,
     /// 前の Track の設定の今の値。設定の欄の初めの値にする。
     pub order_setting: OrderSetting,
+    /// この Track の作業に使うモデル（[`deck_api::Track::model`]）。継承なら `None`。
+    pub model: Option<String>,
 }
 
 /// カードに出す、前後の Track とのつながり。
@@ -568,6 +570,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .and_then(|auto| auto.prompt.clone())
                 .unwrap_or_default(),
         },
+        model: card.track.model.clone(),
     }
 }
 
@@ -1273,6 +1276,7 @@ mod tests {
             prompt: Some("続きを実装する".into()),
             started: None,
         });
+        waiting.track.model = Some("opus".into());
         waiting.display.order = Some(CardOrder {
             after: vec![CardOrderTrack {
                 track: TrackId("a".into()),
@@ -1305,9 +1309,12 @@ mod tests {
                 prompt: "続きを実装する".into(),
             }
         );
+        // 作業のモデル（#308）。選んでいなければ継承。
+        assert_eq!(card.model.as_deref(), Some("opus"));
         let plain = &board_cards(&state, "p", Column::InProgress, at(), true)[0];
         assert_eq!(plain.order, None);
         assert_eq!(plain.order_setting, OrderSetting::default());
+        assert_eq!(plain.model, None);
     }
 
     #[test]

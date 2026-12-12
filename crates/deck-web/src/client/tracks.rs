@@ -44,3 +44,25 @@ pub async fn set_track_after(
     )
     .await
 }
+
+/// Track の作業のモデルを変える（`POST /v2/tracks/{track}`）。`None` で外して継承に戻す。
+/// 画面には `TrackUpdated` の出来事で反映する。
+pub async fn set_track_model(track: &TrackId, model: Option<String>) -> Result<Track, ClientError> {
+    let clear_model = model.is_none();
+    let body = json_text(&UpdateTrackRequest {
+        title: None,
+        column: None,
+        priority: None,
+        clear_priority: false,
+        tags: None,
+        model,
+        clear_model,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::UpdateTrack, &[&track.0]),
+        Some(body),
+    )
+    .await
+}

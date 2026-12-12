@@ -1,12 +1,14 @@
 //! 看板のカードの、前後の Track とのつながり。カードに待ちの行を出し、畳んだ欄で前の Track と
-//! 自動で始める設定を変える。保存した値は `TrackUpdated` の出来事で画面に届く。
+//! 自動で始める設定を変える。同じ並びの畳んだ欄で、Track の作業のモデル（#308）も選ぶ。保存した値は
+//! `TrackUpdated` の出来事で画面に届く。
 
-use deck_api::TrackId;
+use deck_api::{AgentDefaults, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, OrderEntry, OrderLine, OrderSetting};
 use crate::client;
+use crate::models;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
 
@@ -165,6 +167,97 @@ pub fn OrderPanel(
             <p class="hint">"保存すると、前に自動で始めた結果は消え、条件がそろえばもう一度始める"</p>
             {move || error.get().map(|e| view! {
                 <Notice kind=NoticeKind::Error>{format!("保存できません：{e}")}</Notice>
+            })}
+        </details>
+    }
+}
+
+/// Track の作業に使うモデルを選ぶ欄。選べるモデルはサービスの応答（`GET /v2/agent-defaults`）から作り、
+/// カードごとに読まないよう、欄を開いたときに初めて読む。選ぶとすぐ保存する。
+#[component]
+pub fn TrackModelPanel(track: String, model: Option<String>) -> impl IntoView {
+    let summary = match &model {
+        Some(model) => format!("モデル（{model}）"),
+        None => "モデル".to_owned(),
+    };
+    let current = StoredValue::new(model);
+    let defaults = RwSignal::new(None::<AgentDefaults>);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || defaults.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            match client::fetch_agent_defaults().await {
+                Ok(values) => {
+                    defaults.try_set(Some(values));
+                }
+                Err(failed) => {
+                    error.try_set(Some(format!("選べるモデルを取得できません：{failed}")));
+                }
+            }
+        });
+    };
+    let choose = move |ev: leptos::ev::Event| {
+        let value = event_target_value(&ev);
+        let model = (!value.is_empty()).then_some(value);
+        if model == current.get_value() {
+            return;
+        }
+        let track = track.get_value();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            // 保存できるとカードが作り直され、この欄の信号はなくなる。
+            if let Err(failed) = client::set_track_model(&track, model).await {
+                error.try_set(Some(format!("保存できません：{failed}")));
+            }
+            busy.try_set(false);
+        });
+    };
+
+    view! {
+        <details class="fold" data-ui="track-model" data-ui-key=key on:toggle=open>
+            <summary>{summary}</summary>
+            <p class="hint">"この Track の作業に使うモデル。始めるときに選んだモデルが先"</p>
+            {move || match defaults.get() {
+                None => error
+                    .with(Option::is_none)
+                    .then(|| view! { <p class="weak">"読み込み中…"</p> })
+                    .into_any(),
+                Some(values) => {
+                    let selected = current.get_value();
+                    let options = models::model_options(&values, selected.as_deref());
+                    view! {
+                        <select
+                            aria-label="この Track の作業のモデル"
+                            data-ui="track-model-select"
+                            disabled=move || busy.get()
+                            on:change=choose
+                        >
+                            <option value="" selected=selected.is_none()>
+                                "継承（企画の設定か既定）"
+                            </option>
+                            {options
+                                .into_iter()
+                                .map(|model| {
+                                    let on = selected.as_deref() == Some(model.as_str());
+                                    let label = model.clone();
+                                    view! { <option value=model selected=on>{label}</option> }
+                                })
+                                .collect_view()}
+                        </select>
+                    }
+                    .into_any()
+                }
+            }}
+            {move || error.get().map(|e| view! {
+                <Notice kind=NoticeKind::Error>{e}</Notice>
             })}
         </details>
     }
