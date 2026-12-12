@@ -68,6 +68,7 @@ pub(super) fn plan(
                 board: board.clone(),
                 item,
                 column,
+                label: None,
             });
         }
     }

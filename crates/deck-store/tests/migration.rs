@@ -1,7 +1,9 @@
 //! V8 から最新の版への移行と、下書き操作の確かめ。
 
 use deck_api::*;
-use deck_store::{DeckStore, EventsSince, SchemaVersion, SqliteStore, StoreError, StoreLocation};
+use deck_store::{
+    BoardSyncStore, DeckStore, EventsSince, SchemaVersion, SqliteStore, StoreError, StoreLocation,
+};
 
 fn at() -> Timestamp {
     Timestamp::from_unix_secs(1_796_117_400).unwrap()
@@ -108,8 +110,8 @@ fn v8_reports_are_migrated_to_v9_threads() {
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        SchemaVersion(27),
-        "user_version が 27 になる"
+        SchemaVersion(28),
+        "user_version が 28 になる"
     );
 
     let state = store.state().unwrap();
@@ -174,7 +176,7 @@ fn thread_created_and_post_added_events_are_in_events_since() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(27));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(28));
 
     // 企画とスレッドを作る。
     store.commit(at(), vec![project()]).unwrap();
@@ -258,7 +260,7 @@ fn v9_to_v10_adds_thread_post_drafts_table() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(27));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(28));
 
     // 投稿を作り、下書きを保存・確認できる。
     let thread_id = ThreadId("th-draft-test".into());
@@ -362,7 +364,7 @@ fn v10_to_v11_keeps_old_data_and_adds_tracks() {
         store.commit(at(), vec![project()]).unwrap();
     }
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(27));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(28));
     let before = store.state().unwrap();
     assert_eq!(before.rev, Rev(1));
     assert_eq!(before.projects.len(), 1);
@@ -434,7 +436,7 @@ fn v15_to_v16_keeps_threads_and_drafts_in_the_project_channel() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(27));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(28));
     let id = ThreadId("th-old".into());
     let anchor = ThreadAnchor::project(ProjectId("p".into()));
 
@@ -546,7 +548,7 @@ fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(27));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(28));
     assert_eq!(store.state().unwrap().tracks, vec![plain("a")]);
 
     let waiting = Track {
@@ -598,4 +600,31 @@ fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
     let tracks = store.state().unwrap().tracks;
     assert!(tracks.contains(&started));
     assert!(!tracks.contains(&waiting));
+}
+
+#[test]
+fn v27_to_v28_reads_old_waits_without_a_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    // V27 までのサービスが積んだ待ちは、ラベルの列を持たない。
+    {
+        SqliteStore::create_up_to_version(location.clone(), 27).unwrap();
+        let c = rusqlite::Connection::open(&location.database).unwrap();
+        c.execute_batch(
+            "INSERT INTO board_outbox(board_owner, board_number, owner, repo, number, board_column,
+                 attempts, next_at, last_error, enqueued_at)
+             VALUES ('example', 2, 'example', 'deck', 7, 'todo', 0, 0, NULL, 0);",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(location).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(28));
+    let outbox = store.outbox().unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].column, Column::Todo);
+    assert_eq!(outbox[0].label, None);
 }

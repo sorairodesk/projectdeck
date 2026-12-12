@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27,
+    V22, V23, V24, V25, V26, V27, V28,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -761,6 +761,12 @@ CREATE TABLE project_harness (
     name TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+";
+
+/// GitHub へ書く待ちに、採用のラベルを付ける・外すを足す（`docs/github.md`）。NULL を許す列を足す
+/// だけなので、前の版でも読める。前の版が積み直した待ちは NULL（ラベルに触らない）になる。
+const V28: &str = "
+ALTER TABLE board_outbox ADD COLUMN adopted_label INTEGER;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

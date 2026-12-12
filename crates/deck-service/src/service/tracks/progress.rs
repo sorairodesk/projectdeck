@@ -328,6 +328,7 @@ impl Service {
                         board: board.clone(),
                         item,
                         column: track.column,
+                        label: None,
                     });
                 }
             }

@@ -16,7 +16,7 @@
 //! - `github_projects_write` が `false` なら送らず、書き直しも積まない。送っていない件数は取得元の
 //!   `held_writes` に出す。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use deck_api::{Column, DeckEvent, FetchState, GitHubItem, PrState, SourceStatus, Timestamp};
@@ -82,6 +82,21 @@ struct Seen {
     entries: HashMap<GitHubItem, OutboxEntry>,
 }
 
+/// Deck で Track の列を変えたときに、つないだ Issue の採用のラベルをどうするか（[`BoardMove::label`]）。
+/// `before` は変える前の列で、新しい Track なら `None`。
+///
+/// - 採用・未着手から先（Todo、作業中、Preview）なら付ける。Deck で上げたことが承認なので。
+/// - 採用から Idea へ戻したときだけ外す。もとから Idea の Track（GitHub で人が付けたラベルが残る、
+///   復旧の手がかり）には触らない。
+/// - Done では触らない。
+pub(super) fn adopted_label(before: Option<Column>, after: Column) -> Option<bool> {
+    match after {
+        Column::Todo | Column::InProgress | Column::Preview => Some(true),
+        Column::Idea => before.filter(|c| *c != Column::Idea).map(|_| false),
+        Column::Done => None,
+    }
+}
+
 /// 諦めた待ちを、もう一度積んでよいか。諦めてから [`GIVEN_UP_RETRY_SECS`] たったら積み直す。
 /// 諦めたままにすると、看板に足す項目（`triage`）は利用者が手を出せないので、ずっと足されないため。
 pub(super) fn retry_given_up(entry: &OutboxEntry, now: Timestamp) -> bool {
@@ -111,12 +126,21 @@ impl Service {
             inner.board_fetch.error = Some(error.to_string());
             return self.report_boards(&mut inner);
         }
+        let (issues, label) = {
+            let inner = lock(&self.inner);
+            let state = inner.store.state()?;
+            let issues: HashSet<GitHubItem> = state
+                .works
+                .iter()
+                .map(|w| GitHubItem::new(w.work.repo.clone(), w.work.issue))
+                .collect();
+            (issues, self.pickup_label())
+        };
         for entry in due {
-            let sent = self.board_writer.set_column(
-                &github_board(&entry.board),
-                &entry.item,
-                entry.column,
-            );
+            let sent = self.send_label(&entry, &issues, &label).and_then(|()| {
+                self.board_writer
+                    .set_column(&github_board(&entry.board), &entry.item, entry.column)
+            });
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
             match sent {
@@ -134,6 +158,21 @@ impl Service {
             }
         }
         self.report_boards(&mut lock(&self.inner))
+    }
+
+    /// 待ちが採用のラベルを書くなら、列より先に書く。ラベルは Issue にだけ付ける（PR には付けない）。
+    fn send_label(
+        &self,
+        entry: &OutboxEntry,
+        issues: &HashSet<GitHubItem>,
+        label: &str,
+    ) -> Result<(), deck_sources::SourceError> {
+        match entry.label {
+            Some(present) if issues.contains(&entry.item) => {
+                self.board_writer.set_label(&entry.item, label, present)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// 企画の GitHub Projects の Status を取得して覚え、Track の列と違う項目を Deck の値で書き直す。
@@ -230,16 +269,21 @@ impl Service {
                     .get(item)
                     .is_some_and(|before| before.status != found.status),
             };
+            // 諦めた待ちがラベルを書くなら、列が同じでも積み直す（ラベルは積み直しで引き継ぐ）。
+            let label = entry.is_some_and(|entry| entry.label.is_some());
             match (target, entry) {
-                (Some(column), _) if self.github_projects_write && differs && !done && due => {
+                (Some(column), _)
+                    if self.github_projects_write && (differs || label) && !done && due =>
+                {
                     moves.push(BoardMove {
                         board: board.clone(),
                         item: item.clone(),
                         column,
+                        label: None,
                     });
                 }
-                // 諦めた待ちで、もう書くことがない（同じ列、Done、書き直す先がない）なら消す。
-                (_, Some(entry)) if !differs || done => {
+                // 諦めた待ちで、もう書くことがない（同じ列でラベルもない、Done、書き直す先がない）なら消す。
+                (_, Some(entry)) if done || target.is_none() || (!differs && !label) => {
                     inner.store.finish_outbox(entry)?;
                 }
                 _ => {}

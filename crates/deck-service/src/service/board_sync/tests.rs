@@ -195,6 +195,7 @@ impl Harness {
                 board: BoardRef::new("o", 1),
                 item: item.clone(),
                 column,
+                label: None,
             })
             .collect();
         lock(&self.service.inner)
@@ -920,4 +921,186 @@ fn the_drift_leaves_out_archived_tracks() {
         .unwrap();
     drop(inner);
     assert!(drift(&h).is_empty());
+}
+
+fn issue_work(number: u32, tags: &[&str]) -> WorkSummary {
+    WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(number),
+        },
+        title: format!("Issue {number}"),
+        column: Column::Idea,
+        priority: None,
+        tags: tags.iter().map(|t| Tag((*t).into())).collect(),
+        pr: None,
+        updated_at: Some(at(T0)),
+    }
+}
+
+impl Harness {
+    fn move_track(&self, column: Column, key: &str) {
+        let track = self.track().id;
+        self.service
+            .update_track(
+                &track,
+                UpdateTrackRequest {
+                    title: None,
+                    column: Some(column),
+                    priority: None,
+                    clear_priority: false,
+                    tags: None,
+                    idempotency_key: IdempotencyKey(key.into()),
+                },
+            )
+            .unwrap();
+    }
+
+    fn label_writes(&self) -> Vec<(u32, bool)> {
+        self.board
+            .state
+            .lock()
+            .unwrap()
+            .label_writes
+            .iter()
+            .map(|(item, label, present)| {
+                assert_eq!(label, "採用");
+                (item.number().0, *present)
+            })
+            .collect()
+    }
+}
+
+/// Deck で採用すると Issue に「採用」を付け、Idea へ戻すと外す。先へ進めても付け直さない。
+#[test]
+fn adopting_in_deck_puts_the_label_and_moving_back_takes_it_off() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    assert!(h.label_writes().is_empty());
+
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.written().contains(&(1, Column::Todo)));
+
+    h.move_track(Column::InProgress, "start");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true)]);
+
+    h.move_track(Column::Idea, "back");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true), (1, false)]);
+    assert!(h.pending().is_empty());
+}
+
+/// もとから Idea の Track には触らない。GitHub で人が付けたラベルは、復旧の手がかりとして残る。
+#[test]
+fn an_idea_track_keeps_a_label_put_on_github() {
+    let h = harness_with(vec![issue_work(1, &["採用"])]);
+    h.board
+        .state
+        .lock()
+        .unwrap()
+        .labels
+        .push((item(1), "採用".into()));
+    h.service.poll_works().unwrap();
+    h.move_on_github(1, Column::Todo, T0);
+    h.sync();
+    // Status の書き直しも、題名の変更も、ラベルには触らない。
+    h.move_on_github(1, Column::InProgress, T0 + 1);
+    h.sync();
+    let track = h.track().id;
+    h.service
+        .update_track(
+            &track,
+            UpdateTrackRequest {
+                title: Some("新しい題名".into()),
+                column: None,
+                priority: None,
+                clear_priority: false,
+                tags: None,
+                idempotency_key: IdempotencyKey("title".into()),
+            },
+        )
+        .unwrap();
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    assert!(h.written().contains(&(1, Column::Idea)));
+    assert!(h.label_writes().is_empty());
+    assert_eq!(h.board.state.lock().unwrap().labels.len(), 1);
+}
+
+/// ラベルを書けなければ列も書かずに待ち、あとで両方を書く。PR には付けない。
+#[test]
+fn a_failed_label_write_holds_the_column_and_prs_get_none() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    let track = h.track().id;
+    h.service
+        .add_track_link(
+            &track,
+            TrackLinkRequest {
+                item: TrackItem::Pr(item(9)),
+                idempotency_key: IdempotencyKey("pr".into()),
+            },
+        )
+        .unwrap();
+    h.board.state.lock().unwrap().fail_writes = Some(SourceError::Failed("壊れた".into()));
+    h.move_track(Column::Todo, "adopt");
+    h.service.send_board_moves().unwrap();
+    assert!(
+        h.written()
+            .iter()
+            .all(|(_, column)| *column != Column::Todo)
+    );
+    assert_eq!(h.pending().len(), 2);
+
+    h.board.state.lock().unwrap().fail_writes = None;
+    h.set_time(T0 + 30);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.written().contains(&(1, Column::Todo)));
+    assert!(h.written().contains(&(9, Column::Todo)));
+    assert!(h.pending().is_empty());
+}
+
+#[test]
+fn the_label_follows_only_a_column_change_made_in_deck() {
+    use super::adopted_label;
+    assert_eq!(adopted_label(None, Column::Idea), None);
+    assert_eq!(adopted_label(Some(Column::Idea), Column::Idea), None);
+    assert_eq!(adopted_label(Some(Column::Todo), Column::Idea), Some(false));
+    assert_eq!(adopted_label(Some(Column::Done), Column::Idea), Some(false));
+    assert_eq!(adopted_label(Some(Column::Idea), Column::Todo), Some(true));
+    assert_eq!(
+        adopted_label(Some(Column::Todo), Column::Preview),
+        Some(true)
+    );
+    assert_eq!(adopted_label(Some(Column::Preview), Column::Done), None);
+}
+
+/// 採用のラベルを書く諦めた待ちは、GitHub がもう同じ列でも消さず、1日おいて積み直す。
+#[test]
+fn a_given_up_label_is_queued_again_even_when_the_column_matches() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    h.move_track(Column::Todo, "adopt");
+    give_up(&h);
+    // 人が GitHub で同じ列にしても、ラベルはまだ書いていない。
+    h.move_on_github(1, Column::Todo, T0);
+    let given_up = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600 + 3_600;
+    h.set_time(given_up);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+    h.set_time(given_up + 82_800);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.pending().is_empty());
 }

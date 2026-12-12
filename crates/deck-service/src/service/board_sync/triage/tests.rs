@@ -75,6 +75,7 @@ fn mv(number: u32, column: Column) -> BoardMove {
         board: board(),
         item: item(number),
         column,
+        label: None,
     }
 }
 

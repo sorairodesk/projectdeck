@@ -10,7 +10,7 @@ Issue が立っただけ、ラベルや Status を変えただけで、実装の
 |---|---|---|
 | GitHub → Deck（事実） | 取り込む | Issue の close・PR のマージで Done、新しい Issue は Idea、題名・本文・ラベルの更新 |
 | GitHub → Deck（許可を生む変化） | 取り込まない | Status を Todo にした、「採用」ラベルを付けた |
-| Deck → GitHub | 写す | Track の列を Status に |
+| Deck → GitHub | 写す | Track の列を Status に、採用を「採用」ラベルに |
 | 復旧 | 管理者が手で取り込む | GitHub の状態を見て、Deck の記録を直す（自動では戻さない） |
 
 ## Track の列を動かすもの
@@ -29,6 +29,7 @@ GitHub Projects の Status は、Track の列を動かしません。
 - **開いた Issue の Status が Done：** 作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
 - **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
 - **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
+- **採用のラベル：** Deck で Track を Todo・作業中・Preview に動かすと、つないだ Issue に「採用」ラベル（看板の `adopted_label`）を付けます。Todo から先の Track を Idea へ戻すと外します。もとから Idea の Track、Status の書き直し、看板への追加、Done への移動ではラベルに触りません。GitHub で人が付けたラベル（復旧の手がかり）を消さないためです。PR には付けません。ラベルは列と同じ待ちで送り、ラベルを書けなければ列も書かずに再試行します。待ちを積み直すときもラベルの指示は引き継ぎ、諦めた待ちは GitHub が同じ列でも 1 日おいて積み直します。
 - **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
 
 ## 復旧（GitHub から手で取り込む）
@@ -54,5 +55,4 @@ Deck の記録を作り直したときなど、GitHub の看板のほうが正�
 ## 今の例外と残り
 
 - **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
-- **bot が自分で拾う条件：** 今は「採用」ラベルの Issue です。Deck の Todo 列の Track に変えます（#376）。それまでは、ラベルを付けた人が許可を出せます。
-- **採用ラベルの写し：** 採用したときに「採用」ラベルを付ける写しは、まだありません（#299 の残り）。
+- **bot が自分で拾う条件：** Deck の Todo 列の Track で、つないだ Issue に「採用」ラベルがあるものです（#376、`service/todo_notice.rs`）。ラベルは Deck が採用したときに付けるので、GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。

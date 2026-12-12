@@ -10,8 +10,8 @@ use deck_api::*;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
 
 use super::{
-    Inner, Service, batch, check_doc_path, internal, invalid, lane_lock, lock, not_found,
-    stored_project, track_order,
+    Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lock,
+    not_found, stored_project, track_order,
 };
 
 mod done;
@@ -32,6 +32,8 @@ pub(super) struct Change {
     changed: bool,
     /// GitHub Projects へ列を書く項目。
     moved: Vec<GitHubItem>,
+    /// 変える前の列（新しい Track なら `None`）。採用のラベルを決める（[`board_sync::adopted_label`]）。
+    before: Option<Column>,
 }
 
 impl Change {
@@ -43,6 +45,7 @@ impl Change {
 
     fn none(track: Track) -> Self {
         Change {
+            before: Some(track.column),
             track,
             changed: false,
             moved: Vec::new(),
@@ -108,6 +111,7 @@ impl Service {
             }
             track.updated_at = now;
             Ok(Change {
+                before: Some(track.column),
                 track,
                 changed: true,
                 moved,
@@ -130,6 +134,7 @@ impl Service {
             }
             track.updated_at = now;
             Ok(Change {
+                before: Some(track.column),
                 track,
                 changed: true,
                 moved: Vec::new(),
@@ -152,6 +157,7 @@ impl Service {
             }
             track.updated_at = now;
             Ok(Change {
+                before: Some(track.column),
                 track,
                 changed: true,
                 moved: Vec::new(),
@@ -210,7 +216,9 @@ impl Service {
             track,
             changed,
             moved,
+            before,
         } = change;
+        let label = board_sync::adopted_label(before, track.column);
         let moves = match self.boards.get(&track.project) {
             Some(board) => moved
                 .into_iter()
@@ -218,6 +226,7 @@ impl Service {
                     board: board.clone(),
                     item,
                     column: track.column,
+                    label,
                 })
                 .collect(),
             None => Vec::new(),
@@ -267,6 +276,7 @@ pub(super) fn new_track(
     };
     Ok(Change {
         moved: github_items(&track),
+        before: None,
         track,
         changed: true,
     })
@@ -306,6 +316,7 @@ pub(super) fn updated_track(
     };
     track.updated_at = now;
     Ok(Change {
+        before: Some(before.column),
         track,
         changed: true,
         moved,

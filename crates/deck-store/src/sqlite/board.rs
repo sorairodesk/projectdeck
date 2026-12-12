@@ -27,6 +27,7 @@ pub(super) fn enqueue(
         board,
         item,
         column,
+        label,
     } in moves
     {
         let key = params![
@@ -36,9 +37,9 @@ pub(super) fn enqueue(
             item.repo().name,
             item.number().0,
         ];
-        let (attempts, next_at, last_error) = tx
+        let before = tx
             .query_row(
-                "SELECT attempts, next_at, last_error FROM board_outbox
+                "SELECT attempts, next_at, last_error, adopted_label FROM board_outbox
                  WHERE board_owner = ?1 AND board_number = ?2 AND owner = ?3 AND repo = ?4 AND number = ?5",
                 key,
                 |row| {
@@ -46,10 +47,15 @@ pub(super) fn enqueue(
                         row.get::<_, u32>(0)?,
                         row.get::<_, i64>(1)?,
                         row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<bool>>(3)?,
                     ))
                 },
             )
-            .optional()?
+            .optional()?;
+        // ラベルを書く待ちは、諦めた待ちからも引き継ぐ（Deck の操作は変わっていない）。
+        let label = label.or(before.as_ref().and_then(|row| row.3));
+        let (attempts, next_at, last_error) = before
+            .map(|(attempts, next_at, last_error, _)| (attempts, next_at, last_error))
             .filter(|(attempts, ..)| *attempts < OUTBOX_MAX_ATTEMPTS)
             .unwrap_or((0, at.unix_secs(), None));
         tx.execute(
@@ -59,8 +65,8 @@ pub(super) fn enqueue(
         )?;
         tx.execute(
             "INSERT INTO board_outbox(board_owner, board_number, owner, repo, number, board_column,
-                 attempts, next_at, last_error, enqueued_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 attempts, next_at, last_error, enqueued_at, adopted_label)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 board.owner(),
                 board.number(),
@@ -72,6 +78,7 @@ pub(super) fn enqueue(
                 next_at,
                 last_error,
                 at.unix_secs(),
+                label,
             ],
         )?;
     }
@@ -130,6 +137,7 @@ impl BoardSyncStore for SqliteStore {
                     board: board(row)?,
                     item: read_github(row)?,
                     column: parse(row.get("board_column")?)?,
+                    label: row.get("adopted_label")?,
                     attempts: row.get("attempts")?,
                     next_at: time(row.get("next_at")?)?,
                     last_error: row.get("last_error")?,

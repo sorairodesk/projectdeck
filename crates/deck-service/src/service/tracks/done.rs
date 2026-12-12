@@ -237,6 +237,7 @@ impl Service {
                         board: board.clone(),
                         item,
                         column: Column::Done,
+                        label: None,
                     });
                 }
             }

@@ -1424,6 +1424,7 @@ fn board_outbox_matches_and_drops_stale_results() {
             board: board.clone(),
             item: item.clone(),
             column,
+            label: None,
         };
         store.put_board_item(&item(&two, &pr, None, 0)).unwrap();
         store
@@ -1566,4 +1567,57 @@ fn board_outbox_matches_and_drops_stale_results() {
         reopened.board_items().unwrap(),
         memory.board_items().unwrap()
     );
+}
+
+#[test]
+fn board_outbox_keeps_the_label_until_a_move_says_otherwise() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<bool>> {
+        let board = BoardRef::new("example", 2);
+        let issue = github(127);
+        let write =
+            |store: &mut dyn DeckStore, offset: i64, column: Column, label: Option<bool>| {
+                let moves = vec![BoardMove {
+                    board: board.clone(),
+                    item: issue.clone(),
+                    column,
+                    label,
+                }];
+                let write = StoreWrite {
+                    moves,
+                    ..StoreWrite::default()
+                };
+                store.write(at(offset), write).unwrap();
+                store.outbox().unwrap()[0].label
+            };
+        let mut log = Vec::new();
+        // 付ける待ちを、ラベルに触らない書き直しで積み直しても、付けるまま。
+        log.push(write(store, 1, Column::Todo, Some(true)));
+        log.push(write(store, 2, Column::Todo, None));
+        // 諦めた待ちからも引き継ぐ。
+        for _ in 0..OUTBOX_MAX_ATTEMPTS {
+            let entry = store.outbox().unwrap()[0].clone();
+            store.retry_outbox(&entry, at(3), "boom").unwrap();
+        }
+        log.push(write(store, 4, Column::Todo, None));
+        // 外す操作が来れば、外すに変わる。
+        log.push(write(store, 5, Column::Idea, Some(false)));
+        let entry = store.outbox().unwrap()[0].clone();
+        store.finish_outbox(&entry).unwrap();
+        // 送り終えたあとの待ちは引き継がない。
+        log.push(write(store, 6, Column::Idea, None));
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let from_sqlite = scenario(&mut sqlite);
+    assert_eq!(from_sqlite, scenario(&mut memory));
+    assert_eq!(
+        from_sqlite,
+        vec![Some(true), Some(true), Some(true), Some(false), None]
+    );
+    drop(sqlite);
+    let reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(reopened.outbox().unwrap(), memory.outbox().unwrap());
 }
