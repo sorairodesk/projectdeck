@@ -77,11 +77,6 @@ pub fn refresh(shown: Option<ProjectHistory>, fresh: ProjectHistory) -> ProjectH
     history
 }
 
-/// チャットの向きに並べる（古いものを上、新しいものを下）。
-pub fn chat_order(history: &ProjectHistory) -> Vec<HistoryItem> {
-    history.items.iter().rev().cloned().collect()
-}
-
 /// スレッドの題。履歴が持っていなければ `None`。
 pub fn thread_title<'a>(history: &'a ProjectHistory, thread: &ThreadId) -> Option<&'a str> {
     history
@@ -167,19 +162,11 @@ mod tests {
     }
 
     #[test]
-    fn older_pages_append_and_chat_order_puts_the_newest_last() {
+    fn older_pages_append_below_and_keep_the_newest_first() {
         let mut history = page(vec![line(9, "c"), line(8, "b")], Some("n1"));
         append_older(&mut history, page(vec![line(8, "b"), line(7, "a")], None));
         assert_eq!(texts(&history), ["c", "b", "a"]);
         assert!(!history.has_more);
-        let order: Vec<_> = chat_order(&history)
-            .into_iter()
-            .map(|item| match item.content {
-                HistoryContent::Line(line) => line.text,
-                HistoryContent::Post(_) => unreachable!(),
-            })
-            .collect();
-        assert_eq!(order, ["a", "b", "c"]);
     }
 
     #[test]
