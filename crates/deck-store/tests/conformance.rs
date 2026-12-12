@@ -238,7 +238,11 @@ fn batches() -> Vec<Vec<DeckEvent>> {
                 state: PrState::Draft,
                 head_sha: None,
                 ci: None,
-                origin: None,
+                origin: Some(PrOrigin {
+                    author: "sorairodesk".into(),
+                    head_branch: "feature/b".into(),
+                    cross_repository: false,
+                }),
             }),
             updated_at: Some(at(1)),
         })
