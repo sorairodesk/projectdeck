@@ -1,11 +1,17 @@
 //! 企画のプレート1枚。押すと企画の作業の看板を開く。
 //! 決めた画面の形のとおり、列ごとの件数と進みの横棒、判断待ちの札を出す。
+//!
+//! 色は企画の色相（#172）だけを使う：左端の太い棒、アイコンの線画（名前の1文字目）、アイコンの下地と
+//! 種類のタグの淡い色。枠は無彩色の細線で、進みの横棒・件数・背景は無彩色のまま。
+//! ピン留めのボタンはプレート（リンク）の中に入れられないので、プレートの右上に重ねて置く。
 
 use leptos::prelude::*;
 
 use crate::cards::ProjectCard;
+use crate::view::icons::pin_icon;
 use crate::view::nav::progress_bar;
-use crate::view::parts::{IconSize, ProjectIcon, kind_row, priority_chip};
+use crate::view::parts::{IconSize, ProjectIcon, priority_chip};
+use crate::view::pins;
 
 #[component]
 pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoView {
@@ -16,7 +22,8 @@ pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoVie
         icon_url,
         priority,
         kinds,
-        tone_style,
+        hue,
+        pinned,
         active,
         attention,
         columns,
@@ -30,15 +37,18 @@ pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoVie
             </span>
         }
     };
-    let has_kinds = tone_style.is_some();
+    // 名前は状態で変えない（状態は aria-pressed で伝える）。title は状態ごとに変える。
+    let pin_label = format!("{name} をピン留め");
+    let pin_name = name.clone();
+    let pin_id = id.clone();
+    let pin_key = id.clone();
     view! {
-        <li class="plate-item" data-project=id.clone()>
+        <li class="plate-item has-hue" class:is-pinned=pinned data-project=id.clone() style=format!("--hue: {hue}")>
             <a
                 class="plate project-plate"
-                class:has-kinds=has_kinds
+                class:is-pinned=pinned
                 class:is-inactive=!active
                 href=href
-                style=tone_style.unwrap_or_default()
                 data-ui="project-plate"
                 data-ui-key=id.clone()
             >
@@ -57,8 +67,24 @@ pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoVie
                     {count(columns.done, "Done", "count-done")}
                 </span>
                 {progress_bar(columns.progress())}
-                {kind_row(kinds)}
+                {(!kinds.is_empty()).then(|| view! {
+                    <span class="kinds">
+                        {kinds.into_iter().map(|label| view! { <span class="kind">{label}</span> }).collect_view()}
+                    </span>
+                })}
             </a>
+            <button
+                type="button"
+                class="icon-button plate-pin"
+                aria-pressed=pinned.to_string()
+                aria-label=pin_label
+                title=if pinned { "ピン留めを外す" } else { "ピン留めする（一覧の最上部に固定）" }
+                data-ui="project-pin"
+                data-ui-key=pin_key
+                on:click=move |_| pins::toggle_from_button(&pin_id, &pin_name, !pinned)
+            >
+                {pin_icon()}
+            </button>
         </li>
     }
 }

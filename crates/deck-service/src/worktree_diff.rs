@@ -41,6 +41,10 @@
 //! する。
 //!
 //! 返す量は deck-api の上限（[`deck_api::MAX_DIFF_FILES`] など）で切って `truncated` で示す。
+//!
+//! 守りの設定を置いた `git`（[`prepare`] と [`Git`]）は、チェックポイント（[`crate::worktree_checkpoint`]）
+//! も使う。チェックポイントは利用者の索引に触らないよう一時の索引で動かすので、[`Git::with_index`] だけが
+//! `GIT_INDEX_FILE` を置ける（ほかの `GIT_*` は今までどおり全部消す）。
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -127,7 +131,7 @@ pub(crate) struct ReadError {
 }
 
 impl ReadError {
-    fn git(detail: impl Into<String>) -> Self {
+    pub(crate) fn git(detail: impl Into<String>) -> Self {
         Self {
             shown: "git で変更を読めなかった",
             detail: detail.into(),
@@ -164,67 +168,7 @@ pub(crate) fn read(
     bases: &[String],
     limits: Limits,
 ) -> Result<WorktreeDiff, ReadError> {
-    let version = git_version();
-    let attr_source = version.is_some_and(|version| version >= (2, 40));
-    let mut git = Git {
-        dir,
-        deadline: Instant::now() + REQUEST_TIMEOUT,
-        extra: Vec::new(),
-    };
-    let mut ask = vec!["rev-parse", "--show-toplevel", "--git-common-dir"];
-    if attr_source {
-        ask.push("--show-object-format");
-    }
-    let found = git.text(&ask)?;
-    let mut found = found.lines();
-    let top = found.next().unwrap_or_default();
-    let common_dir = dir.join(found.next().unwrap_or_default());
-    let object_format = found.next().unwrap_or("sha1");
-    let same = match (fs::canonicalize(top), fs::canonicalize(dir)) {
-        (Ok(top), Ok(dir)) => top == dir,
-        _ => false,
-    };
-    if !same {
-        return Err(ReadError {
-            shown: "作業フォルダが worktree の一番上ではない",
-            detail: format!("{} の一番上は {top}", dir.display()),
-        });
-    }
-    let canonical_dir = fs::canonicalize(dir).map_err(|error| ReadError::git(error.to_string()))?;
-    let root = Root::at(&canonical_dir).map_err(|error| ReadError::git(error.to_string()))?;
-
-    // フィルターを空にする。ここから先の `git` は、全部この設定で動かす。
-    let mut names = configured_filters(&git)?;
-    if let Ok(common) = Root::at(&common_dir) {
-        names.extend(attribute_filters(&common, &["info", "attributes"]));
-    }
-    names.extend(attribute_filters(&root, &[".gitattributes"]));
-    names.sort();
-    names.dedup();
-    for name in &names {
-        if name.contains(['=', '\n', '\0']) {
-            return Err(ReadError {
-                shown: "扱えない名前のフィルターが設定にあるので、変更を読まない",
-                detail: format!("filter.{name:?}"),
-            });
-        }
-        for (key, value) in [
-            ("clean", ""),
-            ("smudge", ""),
-            ("process", ""),
-            ("required", "false"),
-        ] {
-            git.extra.push("-c".into());
-            git.extra.push(format!("filter.{name}.{key}={value}"));
-        }
-    }
-    if attr_source {
-        let empty = match object_format {
-            "sha256" => EMPTY_TREE_SHA256,
-            _ => EMPTY_TREE_SHA1,
-        };
-        git.extra.push(format!("--attr-source={empty}"));
-    }
+    let Prepared { git, root } = prepare(dir, Instant::now() + REQUEST_TIMEOUT)?;
 
     let branch = git
         .text(&["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -297,6 +241,82 @@ pub(crate) fn read(
     out.omitted_files = budget.omitted_files;
     out.truncated = budget.truncated;
     Ok(out)
+}
+
+/// 守りの設定を置いた、1つの要求の `git` と、worktree の一番上のハンドル。
+pub(crate) struct Prepared<'a> {
+    pub git: Git<'a>,
+    pub root: Root,
+}
+
+/// `dir` が worktree の一番上であることを確かめ、フィルターを空にする設定（[`Git::extra`]）を置いた `git`
+/// を作る。どの `git` も `deadline` までに終わらせる。
+pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, ReadError> {
+    let version = git_version();
+    let attr_source = version.is_some_and(|version| version >= (2, 40));
+    let mut git = Git {
+        dir,
+        deadline,
+        step: None,
+        extra: Vec::new(),
+        index: None,
+    };
+    let mut ask = vec!["rev-parse", "--show-toplevel", "--git-common-dir"];
+    if attr_source {
+        ask.push("--show-object-format");
+    }
+    let found = git.text(&ask)?;
+    let mut found = found.lines();
+    let top = found.next().unwrap_or_default();
+    let common_dir = dir.join(found.next().unwrap_or_default());
+    let object_format = found.next().unwrap_or("sha1");
+    let same = match (fs::canonicalize(top), fs::canonicalize(dir)) {
+        (Ok(top), Ok(dir)) => top == dir,
+        _ => false,
+    };
+    if !same {
+        return Err(ReadError {
+            shown: "作業フォルダが worktree の一番上ではない",
+            detail: format!("{} の一番上は {top}", dir.display()),
+        });
+    }
+    let canonical_dir = fs::canonicalize(dir).map_err(|error| ReadError::git(error.to_string()))?;
+    let root = Root::at(&canonical_dir).map_err(|error| ReadError::git(error.to_string()))?;
+
+    // フィルターを空にする。ここから先の `git` は、全部この設定で動かす。
+    let mut names = configured_filters(&git)?;
+    if let Ok(common) = Root::at(&common_dir) {
+        names.extend(attribute_filters(&common, &["info", "attributes"]));
+    }
+    names.extend(attribute_filters(&root, &[".gitattributes"]));
+    names.sort();
+    names.dedup();
+    for name in &names {
+        if name.contains(['=', '\n', '\0']) {
+            return Err(ReadError {
+                shown: "扱えない名前のフィルターが設定にあるので、変更を読まない",
+                detail: format!("filter.{name:?}"),
+            });
+        }
+        for (key, value) in [
+            ("clean", ""),
+            ("smudge", ""),
+            ("process", ""),
+            ("required", "false"),
+        ] {
+            git.extra.push("-c".into());
+            git.extra.push(format!("filter.{name}.{key}={value}"));
+        }
+    }
+    if attr_source {
+        let empty = match object_format {
+            "sha256" => EMPTY_TREE_SHA256,
+            _ => EMPTY_TREE_SHA1,
+        };
+        git.extra.push(format!("--attr-source={empty}"));
+    }
+
+    Ok(Prepared { git, root })
 }
 
 /// 選んだ起点。
@@ -430,7 +450,7 @@ fn safe_ref(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.'))
 }
 
-fn is_sha(text: &str) -> bool {
+pub(crate) fn is_sha(text: &str) -> bool {
     (7..=64).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -864,7 +884,7 @@ enum Opened {
 
 /// 読む場所の一番上。中のファイルは、ここから要素ごとに開く。
 #[cfg(unix)]
-struct Root(rustix::fd::OwnedFd);
+pub(crate) struct Root(rustix::fd::OwnedFd);
 
 #[cfg(unix)]
 const DIR_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
@@ -922,7 +942,7 @@ impl Root {
 
 /// Unix のほかでは、途中の symlink を実体のパスで確かめてから開く。
 #[cfg(not(unix))]
-struct Root(std::path::PathBuf);
+pub(crate) struct Root(std::path::PathBuf);
 
 #[cfg(not(unix))]
 impl Root {
@@ -955,45 +975,82 @@ impl Root {
 }
 
 /// `git` 1回の結果。
-struct Output {
+pub(crate) struct Output {
     status: Option<ExitStatus>,
-    stdout: Vec<u8>,
+    pub stdout: Vec<u8>,
     /// 出力が [`MAX_OUTPUT_BYTES`] を超えて、読むのをやめた。
-    cut: bool,
-    stderr: String,
+    pub cut: bool,
+    pub stderr: String,
 }
 
 impl Output {
-    fn ok(&self) -> bool {
+    pub(crate) fn ok(&self) -> bool {
         self.status.is_some_and(|status| status.success())
     }
 
-    fn code(&self) -> Option<i32> {
+    pub(crate) fn code(&self) -> Option<i32> {
         self.status.and_then(|status| status.code())
     }
 }
 
 /// 1つの要求の `git`。どれも同じ締め切りの中で、同じ守りの設定で動かす。
-struct Git<'a> {
+pub(crate) struct Git<'a> {
     dir: &'a Path,
     deadline: Instant,
+    /// 置いてあれば、締め切りは `git` を1回動かすごとに、動かし始めてからこの時間（[`Git::per_step`]）。
+    step: Option<Duration>,
     /// 要求ごとに足す引数（フィルターを空にする `-c` と `--attr-source`）。
     extra: Vec<String>,
+    /// 利用者の索引の代わりに使う一時の索引（`GIT_INDEX_FILE`）。呼んだ側の `GIT_*` は全部消すので、
+    /// 索引を替えるのは [`Git::with_index`] で作ったものだけ（チェックポイントが、利用者の索引に触らずに
+    /// tree を作るため）。
+    index: Option<&'a Path>,
 }
 
-impl Git<'_> {
+impl<'a> Git<'a> {
+    /// 同じ締め切りと設定で、索引だけを `index`（一時のファイル）に替えたもの。
+    pub(crate) fn with_index(&self, index: &'a Path) -> Git<'a> {
+        Git {
+            dir: self.dir,
+            deadline: self.deadline,
+            step: self.step,
+            extra: self.extra.clone(),
+            index: Some(index),
+        }
+    }
+
+    /// 締め切りを、全部の `git` で1つの時刻ではなく、1回ごとに動かし始めてから `timeout` にする
+    /// （チェックポイント：前の手順が時間を使っても、worktree を書き換える手順が途中で止められない
+    /// ように）。
+    pub(crate) fn per_step(mut self, timeout: Duration) -> Self {
+        self.step = Some(timeout);
+        self
+    }
+
+    /// 設定（`-c <鍵>=<値>`）を足す。呼んだ側が形を確かめた値だけを渡す。
+    pub(crate) fn add_config(&mut self, key_value: String) {
+        self.extra.push("-c".into());
+        self.extra.push(key_value);
+    }
+
     /// `dir` で `git` を決まった引数で動かす（シェルを通さない）。
-    fn run(&self, args: &[&str]) -> Result<Output, ReadError> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Output, ReadError> {
         let mut command = command();
         command.arg("-C").arg(self.dir).args(&self.extra).args(args);
-        execute(command, self.deadline).map_err(|error| ReadError {
+        if let Some(index) = self.index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        let deadline = self
+            .step
+            .map_or(self.deadline, |step| Instant::now() + step);
+        execute(command, deadline).map_err(|error| ReadError {
             shown: error.shown,
             detail: format!("git {}: {}", args.first().unwrap_or(&""), error.detail),
         })
     }
 
     /// 成功した出力の文字列。
-    fn text(&self, args: &[&str]) -> Result<String, ReadError> {
+    pub(crate) fn text(&self, args: &[&str]) -> Result<String, ReadError> {
         let out = self.run(args)?;
         if !out.ok() || out.cut {
             return Err(ReadError::git(format!(

@@ -4,3 +4,7 @@
 .idea-head .notice { flex-basis: 100%; }
 .idea-chat { color: var(--ink-muted); }
 
+
+/* 一言の入力欄の下の、音声入力の案内（#73）。指で触る端末（キーボードにマイクのある端末）だけに出す */
+.idea-voice-hint { display: none; margin: 0; }
+@media (pointer: coarse) { .idea-voice-hint { display: block; } }

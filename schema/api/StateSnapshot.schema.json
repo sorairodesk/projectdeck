@@ -1785,6 +1785,15 @@
           "$ref": "#/$defs/Column",
           "description": "設定の列。企画の層は [`ProjectSummary::active`] で分けるので、画面はこの値で並べない。\n古いアプリが読めなくならないように残している。"
         },
+        "hue": {
+          "description": "色相環の角度（0〜359 度、#172）。カードの左端の棒などの色と、一覧の並び（色相の順）に使う。\n今は保存せず、サービスが企画の ID から決める（[`crate::derived_hue`]）。古いサービスは返さないので、\n読む側は [`crate::project_hue`] を通す。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "icon_version": {
           "description": "アイコンの版（画像の内容から作る16進の文字列）。アイコンがなければ持たない。\n画像は `GET /v2/projects/{project}/icon?v=<版>` で取る。",
           "type": [

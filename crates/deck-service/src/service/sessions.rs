@@ -336,6 +336,10 @@ impl Service {
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
         }
+        // チェックポイントへ戻している worktree では起こさない（fork は元と同じフォルダで動く）。
+        if spec.remote.is_none() {
+            self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
+        }
         let started = runtime.start(spec).map_err(agent_error)?;
         self.pump_locked(runtime);
         let response = self.bind_started(&started.id, targets, settings);
@@ -602,6 +606,8 @@ impl Service {
                     "このセッションは終わっているので送れない。続けるときは fork する",
                 ));
             }
+            // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
+            self.ensure_not_restoring(id)?;
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
                 SessionState::Unknown => {

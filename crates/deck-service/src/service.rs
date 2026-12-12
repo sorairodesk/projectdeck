@@ -45,6 +45,7 @@ pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, TokenCheck,
 };
+mod checkpoints;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
@@ -59,11 +60,16 @@ mod dot_workers;
 mod dot_writes;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
+mod fix_loop;
 mod ideas;
 mod merge_queue;
 mod moved;
 pub(crate) use merge_queue::is_promote;
 
+pub use fix_loop::{
+    CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
+    MAX_ROUNDS_RANGE,
+};
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod lane_lock;
 mod projects;
@@ -80,6 +86,7 @@ mod track_order;
 mod tracks;
 mod ui_pick;
 mod vault;
+mod work_prs;
 
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
@@ -214,6 +221,14 @@ pub struct Service {
     merge_queue: std::sync::OnceLock<merge_queue::MergeQueue>,
     /// 変更（diff）を読んでよい場所と、リポジトリごとの起点。設定しなければ変更は読まない。
     diff_places: std::sync::OnceLock<diff::DiffPlaces>,
+    /// チェックポイントを残す・戻す操作を、worktree（実体のパス）ごとに1つずつにする鍵（番号を順に付け、
+    /// 戻している間に残さない。ほかの worktree の操作は待たせない）。誰も持っていない鍵は、次に取るときに
+    /// 片付ける。ほかのロックを持たずに取る。
+    checkpoint_writes: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// ファイルを戻している worktree（実体のパス）。この中を作業フォルダにするセッションには、戻し
+    /// 終わるまでターンを始めさせない（`service/checkpoints.rs`）。`runtime` を持ったまま入れ、
+    /// `runtime` を持ったまま見る。ほかのロックを持ったまま取ってよい。
+    restoring: Mutex<HashSet<PathBuf>>,
     /// クラウド接続。config.json の `cloud_mcp` がなければ空のまま。
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
@@ -227,6 +242,10 @@ pub struct Service {
     queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
+    /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
+    work_prs: Mutex<work_prs::WorkPrWatch>,
+    /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
+    fix_loop: std::sync::OnceLock<fix_loop::FixLoop>,
     /// 書いた作業の節目（`tracks/progress.rs`）。
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
@@ -620,12 +639,19 @@ impl Service {
             board_sync: Mutex::default(),
             merge_queue: std::sync::OnceLock::new(),
             diff_places: std::sync::OnceLock::new(),
+            checkpoint_writes: Mutex::default(),
+            restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
-            pr_notices: Mutex::default(),
+            work_prs: Mutex::default(),
+            pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
+                data_dir.join(merge_queue::NOTICES_FILE),
+                started.unix_secs(),
+            )),
+            fix_loop: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             gh_accounts: deps.gh_accounts,
@@ -1070,10 +1096,12 @@ impl Service {
         projects: Vec<ProjectSummary>,
     ) -> Result<(), StoreError> {
         for mut project in projects {
-            // Active・種類・アイコンは利用者が決める値なので、取得した値で上書きしない。
+            // Active・種類・アイコン・色相は利用者が決める値なので、取得した値で上書きしない
+            // （色相は今は保存の側が ID から決める。取得した値と比べて、毎回書き直さないように引き継ぐ）。
             if let Some(stored) = state.projects.iter().find(|p| p.id == project.id) {
                 project.active = stored.active;
                 project.icon_version = stored.icon_version.clone();
+                project.hue = stored.hue;
                 project.set_kinds(&stored.kinds);
             }
             if !state.projects.contains(&project) {
@@ -1473,9 +1501,63 @@ fn launch_spec(
     let mut spec = if role == SessionRole::Chat {
         LaunchSpec::chat(cwd)
     } else {
-        LaunchSpec::work(cwd)
+        // 新しく始めるときも、fork・再開のときも、Deck が worktree を用意したときに記録したブランチを
+        // 渡す（今 checkout されているブランチからは決めない）。別の端末で動くセッションでは
+        // deck-agent が使わない。
+        let push_branch = crate::workspace::push_branch_of(&cwd);
+        let mut spec = LaunchSpec::work(cwd);
+        spec.push_branch = push_branch;
+        spec
     };
     spec.start = start;
     spec.prompt = prompt;
     spec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 作業用のセッションは、新しく始めるときも再開・fork のときも、今 checkout されているブランチ
+    /// ではなく、Deck が worktree を用意したときに記録したブランチを push してよいブランチとして渡す。
+    #[test]
+    fn work_launches_carry_the_branch_deck_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "--quiet", "-b", "feature/x"]);
+        let id = SessionId("s".into());
+        let starts = [
+            StartFrom::New,
+            StartFrom::Resume(id.clone()),
+            StartFrom::Fork(id),
+        ];
+        // 記録がなければ渡さない。
+        for start in starts.clone() {
+            let spec = launch_spec(SessionRole::Work, cwd.clone(), start, None);
+            assert_eq!(spec.push_branch, None);
+        }
+        std::fs::write(
+            cwd.join(".git").join(crate::workspace::PUSH_BRANCH_FILE),
+            "feature/x\n",
+        )
+        .unwrap();
+        // セッションがほかのブランチに移っていても、記録のブランチを渡す（使うかは deck-agent が今の
+        // ブランチと比べて決める）。
+        git(&["checkout", "--quiet", "-b", "anything"]);
+        for start in starts {
+            let spec = launch_spec(SessionRole::Work, cwd.clone(), start, None);
+            assert_eq!(spec.push_branch.as_deref(), Some("feature/x"));
+        }
+        let chat = launch_spec(SessionRole::Chat, cwd.clone(), StartFrom::New, None);
+        assert_eq!(chat.push_branch, None);
+    }
 }

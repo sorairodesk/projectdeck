@@ -546,6 +546,9 @@ impl TailscaleIdentityConfig {
 /// 報告のファイルの合計の上限の既定（GiB）。
 const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
 
+/// `work_pr_interval_secs` の下限（0 を除く）。PR ごとに `gh pr view`（GraphQL で約1点）を呼ぶので詰めすぎない。
+const MIN_WORK_PR_INTERVAL_SECS: u32 = 15;
+
 /// 設定ファイルの中身。パスはすべて絶対パスで書く。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -620,6 +623,10 @@ pub struct FileConfig {
     /// GitHub を自動で取得する間隔（秒）。省くと1800（30分）。60以上。
     #[serde(default)]
     pub works_interval_secs: Option<u32>,
+    /// 作業セッションが書いている開いた PR の CI を、PR ごとに読み直す間隔（秒）。省くと60。0 にすると
+    /// 読み直さない（CI は `works_interval_secs` の取得と、GitHub の変化の調べで知る）。0 以外は15以上。
+    #[serde(default)]
+    pub work_pr_interval_secs: Option<u32>,
     /// 節目の報告とスレッドの投稿のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
@@ -671,6 +678,16 @@ pub struct FileConfig {
     /// Slack の読み取り。省くと読まない。
     #[serde(default)]
     pub slack: Option<SlackConfig>,
+
+    // ---- CI の直しの止めどころ（`service/fix_loop.rs`） ----
+    /// 作業セッションの PR の CI の失敗を、1つの PR に何回まで知らせるか。上限まで知らせたあとにまた
+    /// 落ちたら、知らせずに利用者の判断待ちを開く。省くと5。1〜50。
+    #[serde(default)]
+    pub fix_loop_max_rounds: Option<u32>,
+    /// 最初の CI の失敗の知らせから、何分まで直しを待つか。過ぎてからまた落ちたら、知らせずに利用者の
+    /// 判断待ちを開く。省くと120。5〜10080（7日）。
+    #[serde(default)]
+    pub fix_loop_max_minutes: Option<u32>,
 }
 
 impl MergeQueueSettings {
@@ -891,6 +908,14 @@ impl FileConfig {
         if config.works_interval_secs.is_some_and(|secs| secs < 60) {
             return Err("works_interval_secs は60以上にする".into());
         }
+        if config
+            .work_pr_interval_secs
+            .is_some_and(|secs| secs != 0 && secs < MIN_WORK_PR_INTERVAL_SECS)
+        {
+            return Err(format!(
+                "work_pr_interval_secs は0（読み直さない）か{MIN_WORK_PR_INTERVAL_SECS}以上にする"
+            ));
+        }
         if config.reports_limit_gib == Some(0) {
             return Err("reports_limit_gib は1以上にする".into());
         }
@@ -952,6 +977,7 @@ impl FileConfig {
             }
         }
         config.check_merge_queue()?;
+        config.check_fix_loop()?;
         check_github_accounts(&config.github_accounts)?;
         let mut ids = std::collections::BTreeSet::new();
         for device in &config.devices {
@@ -976,6 +1002,38 @@ impl FileConfig {
             }
         }
         Ok(config)
+    }
+
+    fn check_fix_loop(&self) -> Result<(), String> {
+        use crate::service::{MAX_MINUTES_RANGE, MAX_ROUNDS_RANGE};
+        if let Some(rounds) = self.fix_loop_max_rounds
+            && !MAX_ROUNDS_RANGE.contains(&rounds)
+        {
+            return Err(format!(
+                "fix_loop_max_rounds は {}〜{} にする",
+                MAX_ROUNDS_RANGE.start(),
+                MAX_ROUNDS_RANGE.end()
+            ));
+        }
+        if let Some(minutes) = self.fix_loop_max_minutes
+            && !MAX_MINUTES_RANGE.contains(&minutes)
+        {
+            return Err(format!(
+                "fix_loop_max_minutes は {}〜{} にする",
+                MAX_MINUTES_RANGE.start(),
+                MAX_MINUTES_RANGE.end()
+            ));
+        }
+        Ok(())
+    }
+
+    /// CI の直しの止めどころ。省いた値は既定。
+    pub fn fix_loop_settings(&self) -> crate::FixLoopSettings {
+        let fallback = crate::FixLoopSettings::default();
+        crate::FixLoopSettings {
+            max_rounds: self.fix_loop_max_rounds.unwrap_or(fallback.max_rounds),
+            max_minutes: self.fix_loop_max_minutes.unwrap_or(fallback.max_minutes),
+        }
     }
 
     fn check_merge_queue(&self) -> Result<(), String> {
@@ -1176,6 +1234,9 @@ impl FileConfig {
         let mut intervals = Intervals::default();
         if let Some(secs) = self.works_interval_secs {
             intervals.works = Duration::from_secs(secs.into());
+        }
+        if let Some(secs) = self.work_pr_interval_secs {
+            intervals.work_prs = (secs > 0).then(|| Duration::from_secs(secs.into()));
         }
         intervals
     }
@@ -1509,6 +1570,14 @@ mod tests {
         let text = SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 600, \"host_id\"");
         let intervals = FileConfig::parse(&text).unwrap().intervals();
         assert_eq!(intervals.works, Duration::from_secs(600));
+        // 作業の PR の読み直しは、省くと60秒。0 で止める。全件の取得の間隔は変えない。
+        assert_eq!(config.intervals().work_prs, Some(Duration::from_secs(60)));
+        let text = SAMPLE.replace("\"host_id\"", "\"work_pr_interval_secs\": 20, \"host_id\"");
+        let intervals = FileConfig::parse(&text).unwrap().intervals();
+        assert_eq!(intervals.work_prs, Some(Duration::from_secs(20)));
+        assert_eq!(intervals.works, Duration::from_secs(1800));
+        let text = SAMPLE.replace("\"host_id\"", "\"work_pr_interval_secs\": 0, \"host_id\"");
+        assert_eq!(FileConfig::parse(&text).unwrap().intervals().work_prs, None);
         let project = ProjectConfig::from(config.projects[0].clone());
         assert_eq!(project.board.map(|b| b.number), Some(3));
     }
@@ -1621,6 +1690,7 @@ mod tests {
                 "\"work_permission_mode\": \"yolo\", \"host_id\"",
             ),
             SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 5, \"host_id\""),
+            SAMPLE.replace("\"host_id\"", "\"work_pr_interval_secs\": 5, \"host_id\""),
             SAMPLE.replace("\"P1\"", "\"..\""),
             SAMPLE.replace("\"P1\"", "\"a/b\""),
             SAMPLE.replace("\"P1\"", "\"-rf\""),
@@ -2026,6 +2096,32 @@ mod tests {
                 "\"host_id\"",
                 &format!("\"duet_gateway\": {broken}, \"host_id\""),
             );
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn fix_loop_limits_default_and_are_checked() {
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(
+            config.fix_loop_settings(),
+            crate::FixLoopSettings::default()
+        );
+        assert_eq!(config.fix_loop_settings().max_rounds, 5);
+        assert_eq!(config.fix_loop_settings().max_minutes, 120);
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"fix_loop_max_rounds\": 3, \"fix_loop_max_minutes\": 30, \"host_id\"",
+        );
+        let settings = FileConfig::parse(&text).unwrap().fix_loop_settings();
+        assert_eq!((settings.max_rounds, settings.max_minutes), (3, 30));
+        for broken in [
+            "\"fix_loop_max_rounds\": 0",
+            "\"fix_loop_max_rounds\": 51",
+            "\"fix_loop_max_minutes\": 4",
+            "\"fix_loop_max_minutes\": 10081",
+        ] {
+            let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
             assert!(FileConfig::parse(&text).is_err(), "{broken}");
         }
     }

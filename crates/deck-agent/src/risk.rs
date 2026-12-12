@@ -7,7 +7,8 @@
 //! - `read`：作業フォルダの中を読む `Read`・`Glob`・`Grep`・`LS`・`NotebookRead`、`BashOutput`、
 //!   ごく狭い読み取りだけの Bash（[`classify_bash`]）。
 //! - `reversible_write`：作業フォルダの中の `Edit`・`MultiEdit`・`Write`・`NotebookEdit`（あとで勝手に
-//!   動くものや権限を変えるもの（[`is_protected`]）は除く）と `TodoWrite`。
+//!   動くものや権限を変えるもの（[`is_protected`]）は除く）と `TodoWrite`、セッションの自分のブランチ
+//!   だけを origin へ push する決まった形の `git push`（[`classify_bash`]）。
 //! - `irreversible`：ほかのすべて。Bash の大半、`WebFetch`・`WebSearch`（URL や検索語に中身を載せて
 //!   外へ送れる）、MCP の道具、`ExitPlanMode`、作業フォルダの外のパス、絶対パスでないパス（`~` で
 //!   始まるもの・相対パス）、CLI が作業フォルダの外として止めた操作（`blocked_path`）、別の端末で動く
@@ -85,6 +86,11 @@ pub struct Worktree {
     root: PathBuf,
     /// シンボリックリンクをたどって、実際の場所も中にあるかを確かめる（サービスの PC のフォルダ）。
     follow_links: bool,
+    /// セッションの自分のブランチ（Deck が作業のために用意して記録したブランチで、起動したときにも
+    /// 作業フォルダで checkout されていたもの。[`launch_push_branch`]）。このブランチだけを push する
+    /// 決まった形の `git push` を `reversible_write` にする。ないときは `None`（push はいつも
+    /// `irreversible`）。
+    branch: Option<String>,
 }
 
 /// 作業フォルダの中を指すパスの、作業フォルダからの相対パス。
@@ -96,19 +102,56 @@ struct Inside {
 }
 
 impl Worktree {
-    /// サービスの PC の作業フォルダ。リンクの先も確かめる。
+    /// サービスの PC の作業フォルダ。リンクの先も確かめる。自分のブランチはない。
     pub fn local(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             follow_links: true,
+            branch: None,
         }
     }
 
-    /// パスの字面だけで確かめる（テスト用）。
+    /// 起動するセッションのサービスの PC の作業フォルダ。自分のブランチは、Deck が記録して起動の設定で
+    /// 渡したブランチ `push_branch` が、今 checkout されているものと同じときだけ持つ
+    /// （[`launch_push_branch`]。作業フォルダの今のブランチを読み直して決めることはしない）。
+    pub fn launched(root: impl Into<PathBuf>, push_branch: Option<&str>) -> Self {
+        let root = root.into();
+        let branch = launch_push_branch(push_branch, &root);
+        Self {
+            root,
+            follow_links: true,
+            branch,
+        }
+    }
+
+    /// パスの字面だけで確かめる（テスト用）。自分のブランチはない。
     pub fn lexical(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
             follow_links: false,
+            branch: None,
+        }
+    }
+
+    /// 自分のブランチを `branch` にする（テスト用）。[`is_own_branch_name`] に通らない名前なら
+    /// 自分のブランチはない。字面だけで確かめる作業フォルダでは、今のブランチもこれとみなす。
+    pub fn with_branch(mut self, branch: &str) -> Self {
+        self.branch = is_own_branch_name(branch).then(|| branch.to_string());
+        self
+    }
+
+    /// セッションの自分のブランチ。
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    /// 今 checkout されているブランチ。セッションは `git checkout`・`git switch` でブランチを移れるので、
+    /// `HEAD` を push する形はそのたびに読み直す。字面だけで確かめるときは自分のブランチとみなす。
+    fn current_branch(&self) -> Option<String> {
+        if self.follow_links {
+            head_branch(&self.root)
+        } else {
+            self.branch.clone()
         }
     }
 
@@ -159,6 +202,99 @@ impl Worktree {
             real: Some(real),
         })
     }
+}
+
+/// 自分のブランチにしない名前（大文字と小文字を区別しない）。統合ブランチ（develop・main など）は、
+/// PR のブランチとして作業フォルダに checkout されていても（develop から main への PR など）、聞かずに
+/// push させない。
+pub const PROTECTED_BRANCHES: [&str; 5] = ["develop", "main", "master", "trunk", "head"];
+
+/// 自分のブランチの名前の長さの上限。
+const MAX_BRANCH: usize = 100;
+
+/// 最初の `/` までがこれなら自分のブランチにしない（大文字と小文字を区別しない）。git は push の
+/// refspec の `heads/develop`・`refs/heads/main` を、origin の develop・main と読む（`refs/<名前>`、
+/// `refs/heads/<名前>` などの順に探す）ので、名前を書いた push の許可が統合ブランチに届いてしまう。
+const REF_NAMESPACES: [&str; 4] = ["refs", "heads", "tags", "remotes"];
+
+/// 自分のブランチにしてよい名前か。ASCII の英数字と `-` `_` `.` `/` だけで、`-` `/` `.` で始まらず、
+/// `/` `.` で終わらず、`..`・`//` を含まず、`.lock` で終わらず、[`PROTECTED_BRANCHES`] でなく、最初の
+/// `/` までが [`REF_NAMESPACES`] でないもの。
+pub fn is_own_branch_name(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= MAX_BRANCH
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c))
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && !branch.ends_with(".lock")
+        && !PROTECTED_BRANCHES
+            .iter()
+            .any(|protected| branch.eq_ignore_ascii_case(protected))
+        && !branch.split('/').next().is_some_and(|first| {
+            REF_NAMESPACES
+                .iter()
+                .any(|namespace| first.eq_ignore_ascii_case(namespace))
+        })
+}
+
+/// 作業フォルダ `root` の git のフォルダ。`.git` がフォルダ（clone そのもの）ならそれ、`gitdir:` を
+/// 書いたファイル（`git worktree add` で作ったもの）ならその先。`.git` がリンクのとき、読めないときは
+/// `None`。
+pub fn git_dir(root: &Path) -> Option<PathBuf> {
+    let dot_git = root.join(".git");
+    let metadata = std::fs::symlink_metadata(&dot_git).ok()?;
+    if metadata.is_dir() {
+        Some(dot_git)
+    } else if metadata.is_file() {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let dir = Path::new(text.strip_prefix("gitdir:")?.trim());
+        Some(if dir.is_absolute() {
+            dir.to_path_buf()
+        } else {
+            root.join(dir)
+        })
+    } else {
+        None
+    }
+}
+
+/// 作業フォルダ `root` で今 checkout されているブランチの名前（`HEAD` が `refs/heads/` を指すとき）。
+/// git のフォルダは [`git_dir`] で探す。detached HEAD のとき、読めないときは `None`。
+fn head_branch(root: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir(root)?.join("HEAD")).ok()?;
+    let branch = head
+        .trim_end_matches('\n')
+        .strip_prefix("ref: refs/heads/")?;
+    Some(branch.to_string())
+}
+
+/// 起動するセッションの自分のブランチ。Deck が作業のために用意して記録したブランチ `push_branch`
+/// （起動の設定の [`crate::LaunchSpec::push_branch`]）が、自分のブランチにしてよい名前
+/// （[`is_own_branch_name`]）で、作業フォルダ `root` で今 checkout されているブランチと同じときだけ。
+/// セッションが `git checkout -b` で作ったブランチは記録にないので、再開しても自分のブランチにならない。
+/// 記録のブランチから移ったまま再開したセッションも、自分のブランチを持たない。
+pub fn launch_push_branch(push_branch: Option<&str>, root: &Path) -> Option<String> {
+    let branch = push_branch.filter(|branch| is_own_branch_name(branch))?;
+    (head_branch(root).as_deref() == Some(branch)).then(|| branch.to_string())
+}
+
+/// 作業用のセッションに確認なしで許す、自分のブランチ `branch` を origin へ push するコマンド（CLI の
+/// 許可の規則。完全一致で、ほかの引数を足したものには効かない）。どれも元のブランチの名前を書くので、
+/// 今どのブランチを checkout しているかによらず、`branch` だけを同じ名前で push する。force の push は
+/// 先頭の `+` か旗が要るので入らない。`HEAD` を push する形は checkout しだいで別のブランチになるので
+/// 入れない（Deck に届いた確認で [`classify_bash`] が今のブランチを読んで分ける）。
+pub fn own_push_rules(branch: &str) -> Vec<String> {
+    if !is_own_branch_name(branch) {
+        return Vec::new();
+    }
+    ["", "-u ", "--set-upstream "]
+        .iter()
+        .map(|flag| format!("Bash(git push {flag}origin {branch})"))
+        .collect()
 }
 
 /// `.` を除き、`..` があれば `None` にする。
@@ -359,8 +495,9 @@ pub fn classify_tool(
 }
 
 /// Bash のコマンドの段階。ごく狭い読み取りだけの形（`pwd`、作業フォルダの中の `ls`、決まった引数の
-/// `git status`・`git diff`・`git log`・`git show`・`git branch`）だけを `read` にし、ほかはすべて
-/// `irreversible`。
+/// `git status`・`git diff`・`git log`・`git show`・`git branch`）だけを `read` にし、セッションの
+/// 自分のブランチだけを origin へ push する決まった形（[`is_own_branch_push`]）を `reversible_write` に
+/// し、ほかはすべて `irreversible`。
 ///
 /// シェルが特別に読む文字（`;` `&` `|` `<` `>` `$` `` ` `` `(` `)` `{` `}` `*` `?` `[` `]` `~` `!` `#`
 /// `=` 引用符・`\`・改行・タブ・ASCII でない文字）を1つでも含むものは、形を見る前に断る。`ls` のパスは
@@ -369,8 +506,49 @@ pub fn classify_tool(
 pub fn classify_bash(command: &str, worktree: &Worktree) -> RiskTier {
     if is_read_only_command(command, worktree) {
         RiskTier::Read
+    } else if is_own_branch_push(command, worktree) {
+        RiskTier::ReversibleWrite
     } else {
         RiskTier::Irreversible
+    }
+}
+
+/// セッションの自分のブランチ（[`Worktree::branch`]）だけを origin の同じ名前のブランチへ push する
+/// コマンドか。受けるのは次の形だけ（`-u` は `--set-upstream` でもよく、省いてもよい）。
+///
+/// - `git push -u origin <自分のブランチ>`
+/// - `git push -u origin HEAD`（今 checkout しているのが自分のブランチのときだけ）
+///
+/// `<送るもの>:<送り先>` の形は受けない。送り先の名前は git が `refs/<名前>`・`refs/heads/<名前>` などの
+/// 順に読むので（`HEAD:heads/develop` は origin の develop になる）、字面で同じ名前かを比べても安全に
+/// ならない。
+///
+/// 引数のない `git push` は送り先が `push.default` と上流の設定しだい（develop から作ったブランチの上流が
+/// origin/develop のこともある）なので受けない。force（`-f`・`--force`・`--force-with-lease`・`+` の
+/// refspec）、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗、origin
+/// 以外の送り先、ほかのブランチ、複数の refspec、シェルが特別に読む文字（`;` `&` `|` `$` `` ` `` など）を
+/// 含むものはすべて受けない。
+fn is_own_branch_push(command: &str, worktree: &Worktree) -> bool {
+    let Some(own) = worktree.branch() else {
+        return false;
+    };
+    if command.len() > MAX_READ_COMMAND
+        || !command
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || " -_./".contains(c))
+    {
+        return false;
+    }
+    let words: Vec<&str> = command.split(' ').filter(|word| !word.is_empty()).collect();
+    let refspec = match words.as_slice() {
+        ["git", "push", "origin", refspec]
+        | ["git", "push", "-u" | "--set-upstream", "origin", refspec] => *refspec,
+        _ => return false,
+    };
+    if refspec == "HEAD" {
+        worktree.current_branch().as_deref() == Some(own)
+    } else {
+        refspec == own
     }
 }
 
@@ -1104,5 +1282,314 @@ mod tests {
         for command in ["ls out", "ls -la out", "ls src out", "ls -l out/x"] {
             assert_eq!(bash(command), RiskTier::Irreversible, "{command}");
         }
+    }
+
+    fn push_tree() -> Worktree {
+        Worktree::lexical("/work/repo").with_branch("feature/wire-up")
+    }
+
+    fn push(tree: &Worktree, command: &str) -> RiskTier {
+        classify_tool("Bash", &json!({ "command": command }), None, Some(tree))
+    }
+
+    #[test]
+    fn pushing_only_the_own_branch_is_reversible() {
+        let tree = push_tree();
+        for command in [
+            "git push origin feature/wire-up",
+            "git push -u origin feature/wire-up",
+            "git push --set-upstream origin feature/wire-up",
+            "git push -u origin HEAD",
+            "git push origin HEAD",
+            "git push --set-upstream origin HEAD",
+            "  git  push  -u  origin  feature/wire-up ",
+        ] {
+            assert_eq!(push(&tree, command), RiskTier::ReversibleWrite, "{command}");
+        }
+    }
+
+    #[test]
+    fn other_pushes_need_a_person() {
+        let tree = push_tree();
+        for command in [
+            // 送り先が設定しだいのもの。
+            "git push",
+            "git push origin",
+            "git push -u",
+            // force と削除。
+            "git push -f origin feature/wire-up",
+            "git push --force origin feature/wire-up",
+            "git push origin feature/wire-up --force",
+            "git push --force-with-lease origin feature/wire-up",
+            "git push --force-with-lease=feature/wire-up origin feature/wire-up",
+            "git push origin +feature/wire-up",
+            "git push origin +HEAD:feature/wire-up",
+            "git push --delete origin feature/wire-up",
+            "git push -d origin feature/wire-up",
+            "git push origin :feature/wire-up",
+            "git push origin --delete feature/wire-up",
+            // 全部・鏡・タグ。
+            "git push --all origin",
+            "git push --mirror origin",
+            "git push --tags origin",
+            "git push origin --tags",
+            "git push --follow-tags origin feature/wire-up",
+            "git push origin v1.0",
+            // 統合ブランチとほかのブランチ。
+            "git push origin develop",
+            "git push origin main",
+            "git push origin master",
+            "git push -u origin HEAD:develop",
+            "git push origin HEAD:main",
+            "git push origin feature/wire-up:main",
+            "git push origin feature/wire-up:refs/heads/main",
+            "git push origin develop:feature/wire-up",
+            // `<送るもの>:<送り先>` の形はどれも受けない（送り先は git が refs/heads/ などを補って読む）。
+            "git push origin feature/wire-up:feature/wire-up",
+            "git push -u origin HEAD:feature/wire-up",
+            "git push origin HEAD:heads/develop",
+            "git push -u origin HEAD:heads/develop",
+            "git push origin HEAD:refs/heads/main",
+            "git push origin feature/wire-up:heads/main",
+            "git push origin HEAD:tags/v1",
+            "git push origin feature/other",
+            "git push origin feature/wire-up-2",
+            "git push origin feature/wire",
+            "git push origin feature/wire-up feature/other",
+            "git push origin feature/wire-up develop",
+            // origin 以外の送り先と、ほかの旗。
+            "git push upstream feature/wire-up",
+            "git push https://example.com/x.git feature/wire-up",
+            "git push --repo=origin feature/wire-up",
+            "git push --no-verify origin feature/wire-up",
+            "git push -o ci.skip origin feature/wire-up",
+            "git push --receive-pack=sh origin feature/wire-up",
+            "git -c remote.origin.url=x push origin feature/wire-up",
+            "git -C /other push origin feature/wire-up",
+            // つないだコマンドとシェルが特別に読む文字。
+            "git push origin feature/wire-up && git push origin develop",
+            "git push origin feature/wire-up; rm -rf /",
+            "git push origin feature/wire-up | cat",
+            "git push origin feature/wire-up & git push origin main",
+            "git push origin $(git branch --show-current)",
+            "git push origin `echo main`",
+            "git push origin \"feature/wire-up\"",
+            "git push origin 'feature/wire-up'",
+            "git push origin feature/wire-up\ngit push origin main",
+            "git push origin\tfeature/wire-up",
+            "git push origin feature/wire-up > /tmp/x",
+            "git push origin ${BRANCH}",
+        ] {
+            assert_eq!(push(&tree, command), RiskTier::Irreversible, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn pushes_without_an_own_branch_need_a_person() {
+        // 自分のブランチが分からない作業フォルダと、統合ブランチを checkout している作業フォルダ。
+        for tree in [
+            tree(),
+            Worktree::lexical("/work/repo").with_branch("develop"),
+            Worktree::lexical("/work/repo").with_branch("Main"),
+            Worktree::lexical("/work/repo").with_branch("master"),
+            Worktree::lexical("/work/repo").with_branch("HEAD"),
+            Worktree::lexical("/work/repo").with_branch("-f"),
+            Worktree::lexical("/work/repo").with_branch("a..b"),
+            Worktree::lexical("/work/repo").with_branch("feature/x;rm"),
+            Worktree::lexical("/work/repo").with_branch(""),
+            // git が refspec の名前を refs/ の下で探す（`heads/develop` は origin の develop になる）。
+            Worktree::lexical("/work/repo").with_branch("heads/develop"),
+            Worktree::lexical("/work/repo").with_branch("refs/heads/main"),
+            Worktree::lexical("/work/repo").with_branch("tags/v1"),
+            Worktree::lexical("/work/repo").with_branch("remotes/origin/develop"),
+            Worktree::lexical("/work/repo").with_branch("Heads/feature/x"),
+            Worktree::lexical("/work/repo").with_branch("REFS/x"),
+        ] {
+            assert_eq!(tree.branch(), None);
+            for command in [
+                "git push -u origin HEAD",
+                "git push origin develop",
+                "git push origin main",
+                "git push origin master",
+                "git push origin HEAD",
+            ] {
+                assert_eq!(push(&tree, command), RiskTier::Irreversible, "{command}");
+            }
+        }
+        // 別の端末で動くセッション（作業フォルダを確かめられない）。
+        assert_eq!(
+            classify_tool(
+                "Bash",
+                &json!({ "command": "git push -u origin HEAD" }),
+                None,
+                None
+            ),
+            RiskTier::Irreversible
+        );
+    }
+
+    #[test]
+    fn own_push_rules_name_the_branch_exactly() {
+        assert_eq!(
+            own_push_rules("feature/wire-up"),
+            [
+                "Bash(git push origin feature/wire-up)",
+                "Bash(git push -u origin feature/wire-up)",
+                "Bash(git push --set-upstream origin feature/wire-up)",
+            ]
+        );
+        for branch in [
+            "develop",
+            "main",
+            "MASTER",
+            "",
+            "-f",
+            "a b",
+            "x)",
+            "x:y",
+            "+x",
+            "heads/develop",
+            "refs/heads/main",
+            "tags/v1",
+            "remotes/origin/develop",
+        ] {
+            assert!(own_push_rules(branch).is_empty(), "{branch:?}");
+        }
+        // 最初の `/` までだけを見るので、途中に heads などがある名前はよい。
+        for branch in ["feature/heads/x", "fix/refs", "headsup", "tagsx/y"] {
+            assert_eq!(own_push_rules(branch).len(), 3, "{branch:?}");
+        }
+        // 許可の規則のコマンドは、そのまま自分のブランチの push に分けられる。
+        let tree = push_tree();
+        for rule in own_push_rules("feature/wire-up") {
+            let command = rule
+                .strip_prefix("Bash(")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .unwrap();
+            assert_eq!(push(&tree, command), RiskTier::ReversibleWrite, "{command}");
+        }
+    }
+
+    /// `git worktree add` で作った形（`.git` が `gitdir:` を書いたファイル）の作業フォルダ。
+    fn git_worktree(dir: &Path, head: &str) -> (PathBuf, PathBuf) {
+        let root = dir.join("repo");
+        let git_dir = dir.join("clone/.git/worktrees/repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::write(
+            root.join(".git"),
+            format!("gitdir: {}\n", git_dir.display()),
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("HEAD"), head).unwrap();
+        (root, git_dir)
+    }
+
+    #[test]
+    fn the_own_branch_is_the_recorded_branch_checked_out_at_launch() {
+        let dir = crate::testing::TempDir::new();
+        let (root, git_dir) = git_worktree(dir.path(), "ref: refs/heads/feature/wire-up\n");
+        // 記録がなければ、今 checkout されているブランチでも自分のブランチにしない。
+        assert_eq!(Worktree::local(&root).branch(), None);
+        assert_eq!(Worktree::launched(&root, None).branch(), None);
+        assert_eq!(launch_push_branch(None, &root), None);
+        // 記録と今のブランチが違えば（セッションが `git checkout -b` で移ったまま再開したなど）持たない。
+        assert_eq!(
+            Worktree::launched(&root, Some("feature/other")).branch(),
+            None
+        );
+        let tree = Worktree::launched(&root, Some("feature/wire-up"));
+        assert_eq!(tree.branch(), Some("feature/wire-up"));
+        assert_eq!(
+            launch_push_branch(Some("feature/wire-up"), &root).as_deref(),
+            Some("feature/wire-up")
+        );
+        assert_eq!(
+            push(&tree, "git push -u origin HEAD"),
+            RiskTier::ReversibleWrite
+        );
+
+        // セッションが develop に移ると、`HEAD` の push は聞く。名前を書いた自分のブランチの push は、
+        // checkout によらず自分のブランチだけを送るので、そのまま。
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/develop\n").unwrap();
+        assert_eq!(
+            push(&tree, "git push -u origin HEAD"),
+            RiskTier::Irreversible
+        );
+        assert_eq!(push(&tree, "git push origin HEAD"), RiskTier::Irreversible);
+        assert_eq!(
+            push(&tree, "git push -u origin feature/wire-up"),
+            RiskTier::ReversibleWrite
+        );
+        assert_eq!(
+            push(&tree, "git push origin develop"),
+            RiskTier::Irreversible
+        );
+        // 起動したあとに移った先は、自分のブランチにならない。
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feature/other\n").unwrap();
+        assert_eq!(push(&tree, "git push origin HEAD"), RiskTier::Irreversible);
+        assert_eq!(
+            push(&tree, "git push origin feature/other"),
+            RiskTier::Irreversible
+        );
+        // detached HEAD。
+        std::fs::write(
+            git_dir.join("HEAD"),
+            "0123456789abcdef0123456789abcdef01234567\n",
+        )
+        .unwrap();
+        assert_eq!(push(&tree, "git push origin HEAD"), RiskTier::Irreversible);
+    }
+
+    #[test]
+    fn integration_branches_and_odd_heads_are_never_the_own_branch() {
+        let dir = crate::testing::TempDir::new();
+        for head in [
+            "ref: refs/heads/develop\n",
+            "ref: refs/heads/main\n",
+            "ref: refs/heads/master\n",
+            "ref: refs/tags/v1\n",
+            "0123456789abcdef0123456789abcdef01234567\n",
+            "",
+        ] {
+            let (root, _) = git_worktree(dir.path(), head);
+            let checked_out = head.trim_end().strip_prefix("ref: refs/heads/");
+            assert_eq!(
+                Worktree::launched(&root, checked_out).branch(),
+                None,
+                "{head:?}"
+            );
+        }
+        // 記録が統合ブランチを refs/ の下の名前で書いたもの。
+        for name in ["heads/develop", "refs/heads/main", "remotes/origin/develop"] {
+            let (root, _) = git_worktree(dir.path(), &format!("ref: refs/heads/{name}\n"));
+            assert_eq!(launch_push_branch(Some(name), &root), None, "{name}");
+        }
+        // `.git` のないフォルダと、clone そのもの（`.git` がフォルダ）。
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(launch_push_branch(Some("fix/a"), &plain), None);
+        let clone = dir.path().join("clone2");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        std::fs::write(clone.join(".git/HEAD"), "ref: refs/heads/fix/a\n").unwrap();
+        assert_eq!(
+            launch_push_branch(Some("fix/a"), &clone).as_deref(),
+            Some("fix/a")
+        );
+        assert_eq!(git_dir(&clone), Some(clone.join(".git")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_dot_git_is_not_read() {
+        let dir = crate::testing::TempDir::new();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(real.join(".git")).unwrap();
+        std::fs::write(real.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        symlink(real.join(".git"), root.join(".git"));
+        assert_eq!(launch_push_branch(Some("feature/x"), &root), None);
+        assert_eq!(git_dir(&root), None);
     }
 }

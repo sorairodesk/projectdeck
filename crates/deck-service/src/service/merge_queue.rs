@@ -824,7 +824,7 @@ impl From<SourceError> for QueueError {
 }
 
 pub(super) mod notices;
-pub(crate) use notices::{NoticeMemory, WORK_GUIDE};
+pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
 mod prechecks;
 mod review;
 mod rules;

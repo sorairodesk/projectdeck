@@ -174,3 +174,13 @@ pub fn chevron_icon() -> impl IntoView {
         </svg>
     }
 }
+
+/// 押しピン（企画のピン留め、#172）。ピン留めしている企画（`.is-pinned` の中）では塗る。
+pub fn pin_icon() -> impl IntoView {
+    view! {
+        <svg class="glyph glyph-pin" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M9 3h6l-1 6 3 3v2H7v-2l3-3z" />
+            <path d="M12 14v7" />
+        </svg>
+    }
+}

@@ -130,8 +130,10 @@ pub fn router_with_orca(
                         Err(error) => return error_response(internal(error.to_string())),
                     }
                 }
-                // worktree の変更を読む要求も、同時に動かす git の数を抑える。
-                Route::Sessions(SessionRoute::GetSessionDiff) => {
+                // worktree の変更を読む要求とチェックポイントの一覧も、同時に動かす git の数を抑える。
+                // チェックポイントを残す・戻す要求は、ここでは枠を取らない（worktree ごとの鍵で1つずつ
+                // 動くので、待っている間に枠を持ったままにして変更を読む要求を止めないように）。
+                Route::Sessions(SessionRoute::GetSessionDiff | SessionRoute::ListCheckpoints) => {
                     match service.diff_read_slots().acquire_owned().await {
                         Ok(slot) => Some(slot),
                         Err(error) => return error_response(internal(error.to_string())),
@@ -256,7 +258,7 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             }
         })
     }
-    vec![
+    let mut tasks = vec![
         repeat(service.clone(), every.runtime, |s| {
             s.pump_runtime();
             Ok(())
@@ -291,11 +293,16 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         ),
         repeat(service.clone(), every.works, Service::poll_works),
         // ホストごとの空き。端末は SSH で読むので、1分ごとにとどめる。
-        repeat(service, HOST_CAPACITY_EVERY, |s| {
+        repeat(service.clone(), HOST_CAPACITY_EVERY, |s| {
             s.refresh_host_capacity();
             Ok(())
         }),
-    ]
+    ];
+    // 作業セッションが書いている PR の CI。全件の取得より短い間隔で、その PR だけを読む。
+    if let Some(period) = every.work_prs {
+        tasks.push(repeat(service, period, Service::poll_work_prs));
+    }
+    tasks
 }
 
 /// `Host` が IP アドレス、`localhost`、設定した名前のどれかであることを確かめる。

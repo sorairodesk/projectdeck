@@ -17,6 +17,11 @@
 //!
 //! [`Shell::Ssh`] の作業フォルダは、別の端末（開発に使う Mac）に SSH で入って同じ手順で作る。
 //! 会話用のフォルダは別の端末には作らない。
+//!
+//! サービスの PC に新しく作った作業用の worktree には、Deck が作業のために用意したブランチ
+//! （`feature/<slug>` か PR のブランチ）を、git のフォルダ（`.git/worktrees/<名前>`）の
+//! [`PUSH_BRANCH_FILE`] に書き残す。作業用のセッションを起動・再開するたびに [`push_branch_of`] で読み、
+//! 確認なしに push してよいブランチとして渡す（[`deck_agent::LaunchSpec::push_branch`]）。
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -27,7 +32,8 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{SshKeys, shell_quote, ssh_args_with};
 use deck_api::{
-    AgentSession, BindingTarget, PrState, SessionRole, SessionState, WorkRef, WorkSummary,
+    AgentSession, BindingTarget, PrState, SessionId, SessionRole, SessionState, WorkRef,
+    WorkSummary, is_plain_id,
 };
 use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, SystemRunner};
 
@@ -35,6 +41,23 @@ use crate::WorkHint;
 
 /// `git fetch` を待つ時間。起動の要求はこのあいだ待たされる。
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Deck が作業のために用意したブランチを書き残す、worktree の git のフォルダの中のファイル。git の
+/// フォルダは作業フォルダの外（clone の `.git/worktrees/<名前>`）にあり、作業フォルダの `.git` は
+/// セッションが確認なしには書けない名前なので、セッションは確認なしには書き換えられない。worktree を
+/// 外すと git のフォルダと一緒に消える。
+pub const PUSH_BRANCH_FILE: &str = "deck-push-branch";
+
+/// origin への push の送り先を変えうる git の設定（`git config --get-regexp` の正規表現。名前は git が
+/// 小文字にそろえて比べる）。`remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf`
+/// はあるだけで、`push.default` は [`REDIRECTING_PUSH_DEFAULTS`] のときだけ、名前を書いた push の行き先を
+/// 変える。
+const PUSH_CONFIG: &str =
+    r"^remote\.origin\.(push|pushurl)$|^url\..*\.pushinsteadof$|^push\.default$";
+
+/// `git push origin <ブランチ>` を、同じ名前ではなくそのブランチの上流（`branch.<名前>.merge`）へ送る
+/// `push.default`。上流はセッションが `git branch -u origin/develop` で確認なしに変えられる。
+const REDIRECTING_PUSH_DEFAULTS: [&str; 2] = ["upstream", "tracking"];
 
 /// フォルダを作り、`git` を動かす場所。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -315,6 +338,8 @@ impl Workspaces {
                             ],
                         )?;
                     }
+                    let default = default_branch(shell, repo, &env);
+                    self.record_push_branch(&name, &path, &branch, default.as_deref());
                     return Ok(path);
                 }
                 None => eprintln!(
@@ -329,7 +354,10 @@ impl Workspaces {
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(&name))
             .map(|(_, base)| format!("origin/{base}"));
-        let default = default_branch(shell, repo, &env).map(|branch| format!("origin/{branch}"));
+        let default_name = default_branch(shell, repo, &env);
+        let default = default_name
+            .as_ref()
+            .map(|branch| format!("origin/{branch}"));
         let base = configured
             .into_iter()
             .chain(default)
@@ -366,8 +394,90 @@ impl Workspaces {
                 &base,
             ],
         )?;
+        self.record_push_branch(&name, &path, &branch, default_name.as_deref());
         Ok(path)
     }
+
+    /// Deck が作業 `name`（`owner/name`）のために用意したブランチ `branch` を、作業用のセッションが
+    /// 確認なしに push してよいブランチとして、worktree `path` の git のフォルダに書き残す
+    /// （[`PUSH_BRANCH_FILE`]。起動のたびに [`push_branch_of`] が読む）。設定の merge 先（`bases`）と
+    /// origin の既定のブランチ（`default`）、[`deck_agent::is_own_branch_name`] に通らない名前（develop・main
+    /// など、`heads/` などで始まるもの）は、開いている PR のブランチ（develop から main への PR など）でも
+    /// 書かない。サービスの PC の作業フォルダだけに書く（別の端末で動くセッションには push の規則を
+    /// 足さない）。書けなくても作業フォルダは使う（push はいつも確認する）。
+    fn record_push_branch(&self, name: &str, path: &Path, branch: &str, default: Option<&str>) {
+        if self.shell != Shell::Local {
+            return;
+        }
+        let base = self
+            .bases
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, base)| base.as_str());
+        let protected = [base, default]
+            .into_iter()
+            .flatten()
+            .any(|protected| protected.eq_ignore_ascii_case(branch));
+        if protected || !deck_agent::is_own_branch_name(branch) {
+            eprintln!(
+                "deck-service: {name} の {branch} は統合ブランチか使えない名前なので、push の許可を記録しない"
+            );
+            return;
+        }
+        let Some(git_dir) = deck_agent::git_dir(path) else {
+            eprintln!(
+                "deck-service: {} の git のフォルダが分からないので、push の許可を記録しない",
+                path.display()
+            );
+            return;
+        };
+        if let Err(error) = fs::write(git_dir.join(PUSH_BRANCH_FILE), format!("{branch}\n")) {
+            eprintln!(
+                "deck-service: {} に push の許可を記録できない: {error}",
+                git_dir.display()
+            );
+        }
+    }
+}
+
+/// サービスの PC の作業フォルダ `cwd` で、作業用のセッションが確認なしに push してよいブランチ。Deck が
+/// worktree を用意したときに書き残したもの（[`PUSH_BRANCH_FILE`]）だけを返し、今 checkout されている
+/// ブランチからは決めない（セッションが `git checkout -b` で作ったブランチに許可を広げない）。記録が
+/// ないとき（この記録を始める前に作った worktree など）は `None`。origin の push の送り先を変える git の
+/// 設定（[`PUSH_CONFIG`]）があるとき、設定を読めないときも `None`（push はいつも確認する）。
+pub fn push_branch_of(cwd: &Path) -> Option<String> {
+    let git_dir = deck_agent::git_dir(cwd)?;
+    let text = fs::read_to_string(git_dir.join(PUSH_BRANCH_FILE)).ok()?;
+    let branch = text.strip_suffix('\n').unwrap_or(&text);
+    if !deck_agent::is_own_branch_name(branch) {
+        return None;
+    }
+    let cwd_text = cwd.to_str()?;
+    let output = runner()
+        .run(
+            "git",
+            &["-C", cwd_text, "config", "--get-regexp", PUSH_CONFIG],
+        )
+        .ok()?;
+    // 合うものがなければ 1 で終わる。1行は `<名前> <値>`。
+    let redirected = match output.code {
+        Some(1) if output.stdout.trim().is_empty() => false,
+        Some(0) => output.stdout.lines().any(|line| {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            key != "push.default"
+                || REDIRECTING_PUSH_DEFAULTS
+                    .iter()
+                    .any(|redirecting| value.trim().eq_ignore_ascii_case(redirecting))
+        }),
+        _ => return None,
+    };
+    if redirected {
+        eprintln!(
+            "deck-service: {cwd_text} は git の設定で origin の push の送り先を変えうるので、{branch} の push も確認する"
+        );
+        return None;
+    }
+    Some(branch.to_string())
 }
 
 impl Workspaces {
@@ -500,7 +610,14 @@ impl Workspaces {
                     if used == Use::Active || self.shell.in_use(&path) {
                         continue;
                     }
-                    self.tidy(work, &path, pr.head_sha.as_deref(), used == Use::Free)
+                    let owners = users(&sessions, &path);
+                    self.tidy(
+                        work,
+                        &path,
+                        pr.head_sha.as_deref(),
+                        used == Use::Free,
+                        &owners,
+                    )
                 };
                 match result {
                     Ok(Tidied::Removed) => sweep.removed.push(path),
@@ -516,12 +633,15 @@ impl Workspaces {
         sweep
     }
 
+    /// `owners` はこの worktree を作業フォルダにしていたセッション。外したら、そのチェックポイント
+    /// （`refs/deck/checkpoints/<セッション>/`。clone の中で全部の worktree が共有する）も消す。
     fn tidy(
         &self,
         work: &WorkRef,
         path: &Path,
         head: Option<&str>,
         may_remove: bool,
+        owners: &[SessionId],
     ) -> Result<Tidied, String> {
         let name = format!("{}/{}", work.repo.owner, work.repo.name);
         let Some((_, repo)) = self
@@ -545,6 +665,7 @@ impl Workspaces {
                     if let Err(error) = shell.git(repo, &["worktree", "prune"]) {
                         eprintln!("deck-service: {name} の worktree prune に失敗: {error}");
                     }
+                    self.drop_checkpoints(repo, owners);
                     return Ok(Tidied::Removed);
                 }
                 // 鍵が掛かっているときなど。worktree は残す（target/ はもう移してある）。
@@ -559,6 +680,34 @@ impl Workspaces {
         } else {
             Tidied::Nothing
         })
+    }
+
+    /// セッションのチェックポイントの ref を消す（worktree を外したあと。戻す先のフォルダがもうない
+    /// ので使えず、追跡していないファイルのオブジェクトを指したまま残るため）。消せなくても片付けは
+    /// 続ける。
+    fn drop_checkpoints(&self, repo: &Path, owners: &[SessionId]) {
+        for owner in owners {
+            // ref の名前に使える形の ID だけ（チェックポイントもこの形のものにしか作らない）。
+            if !is_plain_id(&owner.0) || owner.0.contains("..") || owner.0.ends_with('.') {
+                continue;
+            }
+            let prefix = format!("refs/deck/checkpoints/{}/", owner.0);
+            let listed = match self
+                .shell
+                .git(repo, &["for-each-ref", "--format=%(refname)", &prefix])
+            {
+                Ok(listed) => listed,
+                Err(error) => {
+                    eprintln!("deck-service: {prefix} を読めない: {error}");
+                    continue;
+                }
+            };
+            for name in listed.lines().filter(|name| name.starts_with(&prefix)) {
+                if let Err(error) = self.shell.git(repo, &["update-ref", "-d", name]) {
+                    eprintln!("deck-service: {name} を消せない: {error}");
+                }
+            }
+        }
     }
 
     /// worktree を外しても何も失わないか。変更も追跡していないファイルもなく、git が無視する
@@ -663,6 +812,24 @@ impl Workspaces {
             }
         }
     }
+}
+
+/// `path` の中を作業フォルダにしているセッション。パスはそのままでも、実体のパス（symlink を
+/// たどったもの。たどれなければそのまま）でも比べる（記録した作業フォルダが symlink を通ったパスでも、
+/// その worktree のチェックポイントを残さないように）。
+fn users(sessions: &[AgentSession], path: &Path) -> Vec<SessionId> {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real_path = real(path);
+    sessions
+        .iter()
+        .filter(|session| {
+            session.cwd.as_deref().is_some_and(|cwd| {
+                let cwd = Path::new(cwd);
+                cwd.starts_with(path) || real(cwd).starts_with(&real_path)
+            })
+        })
+        .map(|session| session.id.clone())
+        .collect()
 }
 
 /// `path` の中を作業フォルダにしたセッションのうち、一番強い使い方。
@@ -938,8 +1105,42 @@ mod tests {
             git(&path, &["branch", "--show-current"]).unwrap(),
             "feature/wire-up-the-service"
         );
+        assert_eq!(
+            push_branch_of(&path).as_deref(),
+            Some("feature/wire-up-the-service")
+        );
         let again = workspaces.resolve(SessionRole::Work, &work(65), WorkHint::default());
-        assert_eq!(again, Ok(path));
+        assert_eq!(again, Ok(path.clone()));
+        // セッションが checkout で移っても、記録は Deck が用意したブランチのまま。
+        git(&path, &["checkout", "--quiet", "-b", "anything"]).unwrap();
+        assert_eq!(
+            push_branch_of(&path).as_deref(),
+            Some("feature/wire-up-the-service")
+        );
+        // origin の push の送り先を変える設定があれば、記録があっても渡さない。
+        for (key, value) in [
+            ("remote.origin.pushurl", "/elsewhere.git"),
+            ("remote.origin.push", "HEAD:refs/heads/develop"),
+            ("url./elsewhere/.pushInsteadOf", "/"),
+            // 上流へ送る push.default（上流はセッションが `git branch -u` で変えられる）。
+            ("push.default", "upstream"),
+            ("push.default", "Tracking"),
+        ] {
+            git(&path, &["config", key, value]).unwrap();
+            assert_eq!(push_branch_of(&path), None, "{key} {value}");
+            git(&path, &["config", "--unset", key]).unwrap();
+        }
+        // 同じ名前へ送る push.default はよい。
+        for value in ["simple", "current", "matching", "nothing"] {
+            git(&path, &["config", "push.default", value]).unwrap();
+            assert!(push_branch_of(&path).is_some(), "{value}");
+        }
+        git(&path, &["config", "--unset", "push.default"]).unwrap();
+        assert!(push_branch_of(&path).is_some());
+        // 記録のない worktree（記録を始める前に作ったものなど）と、git のフォルダでないフォルダ。
+        fs::remove_file(deck_agent::git_dir(&path).unwrap().join(PUSH_BRANCH_FILE)).unwrap();
+        assert_eq!(push_branch_of(&path), None);
+        assert_eq!(push_branch_of(dir.path()), None);
         // 同じ名前のブランチがあれば、番号を足す。
         let other = workspaces
             .resolve(SessionRole::Work, &work(66), title)
@@ -1043,6 +1244,15 @@ mod tests {
             assert_eq!(sweep, Sweep::default(), "{state:?}");
             assert!(path.join("target/debug/big").exists(), "{state:?}");
         }
+        // セッションのチェックポイント（clone の中で共有の ref）と、別のセッションのもの。
+        let repo = &workspaces.repos["O/R"];
+        for name in [
+            "refs/deck/checkpoints/s/1",
+            "refs/deck/checkpoints/s/2",
+            "refs/deck/checkpoints/other/1",
+        ] {
+            git(repo, &["update-ref", name, &head]).unwrap();
+        }
         // セッションが終わったら、次の片付けで worktree ごと外れる。
         let sweep = workspaces.clean(
             &works,
@@ -1050,6 +1260,9 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(sweep.removed, vec![path.clone()]);
+        // そのセッションのチェックポイントも消える。
+        let refs = git(repo, &["for-each-ref", "--format=%(refname)", "refs/deck/"]).unwrap();
+        assert_eq!(refs.trim(), "refs/deck/checkpoints/other/1");
         assert!(sweep.cleared.is_empty());
         assert!(!path.exists());
         // 移した target/ は、鍵を外したあとで消える。
@@ -1285,6 +1498,10 @@ mod tests {
             git(&path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).unwrap(),
             "origin/fix/started-elsewhere"
         );
+        assert_eq!(
+            push_branch_of(&path).as_deref(),
+            Some("fix/started-elsewhere")
+        );
         // origin に PR のブランチが見つからなければ、これまでどおり新しいブランチで始める。
         let missing = WorkHint {
             title: Some("Fix the thing"),
@@ -1297,6 +1514,55 @@ mod tests {
             git(&other, &["branch", "--show-current"]).unwrap(),
             "feature/fix-the-thing"
         );
+    }
+
+    #[test]
+    fn a_pr_branch_that_is_an_integration_branch_is_not_recorded_for_push() {
+        let dir = tempfile::tempdir().unwrap();
+        // PR #3 は release（設定の merge 先）からの PR、PR #4 は stable（origin の既定のブランチ）からの
+        // PR、PR #5 は heads/main という名前のブランチからの PR。
+        let origin = dir.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        git(&origin, &["init", "--quiet", "-b", "stable"]).unwrap();
+        commit(&origin, "init");
+        for (branch, pr) in [("release", 3), ("stable", 4), ("heads/main", 5)] {
+            if branch != "stable" {
+                git(&origin, &["checkout", "--quiet", "-b", branch]).unwrap();
+            }
+            commit(&origin, branch);
+            let head = git(&origin, &["rev-parse", "HEAD"]).unwrap();
+            git(
+                &origin,
+                &["update-ref", &format!("refs/pull/{pr}/head"), &head],
+            )
+            .unwrap();
+            git(&origin, &["checkout", "--quiet", "stable"]).unwrap();
+        }
+        let repo = dir.path().join("repo");
+        let origin_text = origin.to_str().unwrap();
+        let repo_text = repo.to_str().unwrap();
+        git(dir.path(), &["clone", "--quiet", origin_text, repo_text]).unwrap();
+        // stable を worktree で checkout できるよう、clone の HEAD を外しておく。
+        git(&repo, &["checkout", "--quiet", "--detach"]).unwrap();
+        let workspaces = Workspaces {
+            worktree_root: dir.path().join("worktrees"),
+            repos: BTreeMap::from([("o/r".to_string(), repo.clone())]),
+            chat_root: dir.path().join("chat"),
+            shell: Shell::Local,
+            gh_accounts: GhAccounts::default(),
+            bases: BTreeMap::from([("O/R".to_string(), "release".to_string())]),
+        };
+        for (issue, pr, branch) in [(1, 3, "release"), (2, 4, "stable"), (3, 5, "heads/main")] {
+            let hint = WorkHint {
+                title: Some("Ship it"),
+                pr: Some(pr),
+            };
+            let path = workspaces
+                .resolve(SessionRole::Work, &work(issue), hint)
+                .unwrap();
+            assert_eq!(git(&path, &["branch", "--show-current"]).unwrap(), branch);
+            assert_eq!(push_branch_of(&path), None, "{branch}");
+        }
     }
 
     #[test]

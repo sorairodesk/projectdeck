@@ -21,6 +21,7 @@ use crate::view::nav::{DeckNav, TabBar};
 use crate::view::orca::OrcaPage;
 use crate::view::orca_chat::OrcaChatPage;
 use crate::view::pick::{Pick, PickHost};
+use crate::view::pins;
 use crate::view::project_settings::ProjectSettingsPage;
 use crate::view::quick_reply::QuickRepliesPage;
 use crate::view::reading::{ReadingPage, WorkPage};
@@ -77,6 +78,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     snooze::install(shared);
     // 未読の印の既読の位置の読み直しと片付け。同じく画面の外に付ける。
     unread::install(shared);
+    // 企画のピン留めの、ほかのタブの変更の見張り。同じく画面の外に付ける。
+    pins::install();
     // 探す語。画面の外に持ち、開いた先から戻っても残す。
     let search_query = RwSignal::new(String::new());
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、
@@ -112,6 +115,9 @@ pub fn Root(shared: Shared) -> impl IntoView {
                         Page::Agents => view! { <AgentsPage shared=shared /> }.into_any(),
                         Page::Ideas(project) => {
                             view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any()
+                        }
+                        Page::NewIdea => {
+                            view! { <IdeasPage shared=shared state=ideas project=None compose=true /> }.into_any()
                         }
                         Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
                         Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),

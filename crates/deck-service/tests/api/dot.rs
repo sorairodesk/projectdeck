@@ -2033,6 +2033,769 @@ async fn pr_milestones_go_to_the_session_writing_the_pr() {
     assert!(got[0].contains("［Deck での進め方］"), "{}", got[0]);
 }
 
+/// 読み直した作業の PR（偽の GitHub の `gh pr view`）。
+fn pr_reads(h: &Harness) -> Vec<(RepoRef, u32)> {
+    h.works.lock().unwrap().pr_reads.lock().unwrap().clone()
+}
+
+/// GitHub 側（偽の取得元）の作業 #1 の PR を変える。
+fn set_github_pr(h: &Harness, edit: impl FnOnce(&mut PrRef)) {
+    set_github_pr_of(&h.works, 1, edit);
+}
+
+/// GitHub 側（偽の取得元）の作業 #`issue` の PR を変える。
+fn set_github_pr_of(works: &Mutex<FakeWorkSource>, issue: u32, edit: impl FnOnce(&mut PrRef)) {
+    let mut works = works.lock().unwrap();
+    let work = works
+        .works
+        .iter_mut()
+        .find(|w| w.work == work_ref(issue))
+        .unwrap();
+    edit(work.pr.as_mut().unwrap());
+}
+
+fn stored_pr(h: &Harness) -> PrRef {
+    stored_pr_of(h, 1)
+}
+
+fn stored_pr_of(h: &Harness, issue: u32) -> PrRef {
+    h.service
+        .snapshot()
+        .unwrap()
+        .works
+        .into_iter()
+        .find(|w| w.work == work_ref(issue))
+        .and_then(|w| w.pr)
+        .unwrap()
+}
+
+/// 作業セッションに届いた CI の失敗の知らせ。
+fn ci_failures_told(h: &Harness, session: &SessionId) -> usize {
+    h.sent_to(session)
+        .iter()
+        .filter(|t| t.contains("CI が落ちました"))
+        .count()
+}
+
+/// 作業 #1・#2 に開いた PR（#7・#8、head は `head1`・`head2`、検査の途中）を置いて取り込み、
+/// それぞれを書いている作業セッションを始める。
+async fn prs_being_written() -> (Harness, Vec<SessionId>) {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    for (index, issue) in [1_u32, 2].into_iter().enumerate() {
+        let mut work = work_summary(issue, Column::InProgress);
+        let mut open = pr(PrState::Open);
+        open.number = 6 + issue;
+        open.url = format!("https://example.invalid/{}", open.number);
+        open.head_sha = Some(format!("head{issue}"));
+        open.ci = Some(CiState::Pending);
+        work.pr = Some(open);
+        h.works.lock().unwrap().works[index] = work;
+    }
+    h.service.poll_works().unwrap();
+    let mut sessions = Vec::new();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let started = written(&app, "start_track_session", start).await;
+        let session = SessionId(started["session"].as_str().unwrap().into());
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        sessions.push(session);
+    }
+    // 知らせの最初の回（前からある節目を覚えるだけ）。
+    h.service.advance_merge_queue().unwrap();
+    (h, sessions)
+}
+
+fn reads_of(h: &Harness, number: u32) -> usize {
+    pr_reads(h).iter().filter(|(_, n)| *n == number).count()
+}
+
+/// 1つの PR が読めなくても、ほかの PR は読んで記録する。読めなかった PR は次の回も読む。
+#[tokio::test]
+async fn a_pr_that_cannot_be_read_does_not_stop_the_others() {
+    let (h, sessions) = prs_being_written().await;
+    // GitHub 側で #7 が読めない（偽の取得元から外す）。#8 は CI が落ちた。
+    h.works.lock().unwrap().works[0].pr = None;
+    set_github_pr_of(&h.works, 2, |pr| {
+        pr.head_sha = Some("head2b".into());
+        pr.ci = Some(CiState::Failed);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!((reads_of(&h, 7), reads_of(&h, 8)), (1, 1));
+    let stored = stored_pr_of(&h, 2);
+    assert_eq!(
+        (stored.head_sha.as_deref(), stored.ci),
+        (Some("head2b"), Some(CiState::Failed))
+    );
+    assert_eq!(ci_failures_told(&h, &sessions[1]), 1);
+    // 読めなかった PR は保存のまま。
+    let stored = stored_pr_of(&h, 1);
+    assert_eq!(
+        (stored.head_sha.as_deref(), stored.ci),
+        (Some("head1"), Some(CiState::Pending))
+    );
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 2);
+}
+
+/// 読んでいる間に全件の取得があったら、読んだ値は記録も覚えもしない（全件の取得の値を、それより
+/// 前に読み始めた値で上書きしないため）。次の回に読み直して記録する。
+#[tokio::test]
+async fn reads_are_dropped_when_a_full_fetch_ran_meanwhile() {
+    let (h, sessions) = prs_being_written().await;
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    let service = Arc::downgrade(&h.service);
+    let (clock, works) = (h.clock.clone(), h.works.clone());
+    *h.before_pr_read.lock().unwrap() = Some(Box::new(move || {
+        // 全件の取得（`gh` を呼ぶ間は読み直しがロックを持たないので、待たされない）。
+        clock.0.fetch_add(61, Ordering::SeqCst);
+        service.upgrade().unwrap().poll_works().unwrap();
+        // その後で CI が落ちた。
+        set_github_pr_of(&works, 1, |pr| pr.ci = Some(CiState::Failed));
+    }));
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(reads_of(&h, 7), 1);
+    assert_eq!(stored_pr(&h).ci, Some(CiState::Pending), "読んだ値を捨てる");
+    assert_eq!(ci_failures_told(&h, &sessions[0]), 0);
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(stored_pr(&h).ci, Some(CiState::Failed));
+    assert_eq!(ci_failures_told(&h, &sessions[0]), 1);
+}
+
+/// GitHub で merge されていても、前の全件の取得から60秒たっていなければ取り直さない（記録もしない）。
+/// 取り直しは頼んでおき、GitHub の変化の調べが60秒あとに取り直す。
+#[tokio::test]
+async fn a_merge_found_too_soon_after_a_full_fetch_is_left_to_the_change_check() {
+    let (h, _sessions) = prs_being_written().await;
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    set_github_pr(&h, |pr| {
+        pr.state = PrState::Merged;
+        pr.ci = None;
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches);
+    assert_eq!(stored_pr(&h).state, PrState::Open);
+    // merge した PR は、保存が変わるまで読まない。
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 1);
+    h.advance(61);
+    h.service.poll_github_changes().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(stored_pr(&h).state, PrState::Merged);
+}
+
+/// push の直後は GitHub が古い head を返すことがある。セッションが動いたあとの最初の読みで古い head
+/// の終わった検査を見ても読むのをやめず、次の回に新しい head を読んで記録する。
+#[tokio::test]
+async fn the_new_head_is_read_even_when_the_first_read_after_a_push_sees_the_old_one() {
+    let (h, sessions) = prs_being_written().await;
+    set_github_pr(&h, |pr| pr.ci = Some(CiState::Failed));
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(
+        reads_of(&h, 7),
+        2,
+        "続けて2回終わっていれば、読むのをやめる"
+    );
+    // セッションが直して push した。GitHub はまだ古い head を返す。
+    h.owned_state(&sessions[0], SessionState::Working, SessionRole::Work);
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 3);
+    set_github_pr(&h, |pr| {
+        pr.head_sha = Some("head1b".into());
+        pr.ci = Some(CiState::Pending);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 4);
+    let stored = stored_pr(&h);
+    assert_eq!(
+        (stored.head_sha.as_deref(), stored.ci),
+        (Some("head1b"), Some(CiState::Pending))
+    );
+}
+
+/// 作業セッションが書いている PR の CI は、全件の取得（`poll_works`）を待たずに、その PR だけを
+/// 読み直して記録し、CI の失敗を書いているセッションに知らせる。書いているセッションのない PR と、
+/// 検査の終わった head は読まない。merge は全件の取得に任せる。
+#[tokio::test]
+async fn the_ci_of_a_pr_being_written_is_read_on_its_own_and_its_failure_is_told() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(1, Column::InProgress);
+    let mut open = pr(PrState::Draft);
+    open.head_sha = Some("aaaaaaa111".into());
+    open.ci = Some(CiState::Pending);
+    work.pr = Some(open);
+    h.works.lock().unwrap().works[0] = work;
+    h.service.poll_works().unwrap();
+
+    // 書いている作業セッションがいなければ、`gh` を呼ばない。
+    h.service.poll_work_prs().unwrap();
+    assert!(pr_reads(&h).is_empty());
+
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let session = SessionId(started["session"].as_str().unwrap().into());
+    h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+    // 知らせの最初の回（前からある節目を覚えるだけ）。
+    h.service.advance_merge_queue().unwrap();
+
+    // 検査の途中は、回ごとに読む。
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), 2);
+
+    // GitHub で CI が落ちると、全件の取得なしに記録して、書いているセッションに知らせる。
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    set_github_pr(&h, |pr| {
+        pr.state = PrState::Open;
+        pr.head_sha = Some("bbbbbbb222".into());
+        pr.ci = Some(CiState::Failed);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches);
+    let stored = stored_pr(&h);
+    assert_eq!(
+        (stored.state, stored.head_sha.as_deref(), stored.ci),
+        (PrState::Open, Some("bbbbbbb222"), Some(CiState::Failed))
+    );
+    let told: Vec<String> = h
+        .sent_to(&session)
+        .into_iter()
+        .filter(|t| t.contains("CI が落ちました"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("PR #7（head bbbbbbb）"), "{}", told[0]);
+
+    // 検査の終わった head は、続けて2回そう読めたら、head かセッションが変わるまで読まない。
+    h.service.poll_work_prs().unwrap();
+    let settled = pr_reads(&h).len();
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), settled);
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(
+        h.sent_to(&session)
+            .iter()
+            .filter(|t| t.contains("CI が落ちました"))
+            .count(),
+        1,
+        "同じ失敗は2回知らせない"
+    );
+
+    // 新しい head は読む。GitHub で merge されていたら記録せず、全件の取得に任せる。
+    set_github_pr(&h, |pr| {
+        pr.state = PrState::Merged;
+        pr.ci = None;
+    });
+    h.emit(vec![DeckEvent::WorkUpdated({
+        let mut work = work_summary(1, Column::InProgress);
+        let mut moved = pr(PrState::Open);
+        moved.head_sha = Some("ccccccc333".into());
+        moved.ci = Some(CiState::Pending);
+        work.pr = Some(moved);
+        work
+    })]);
+    h.advance(61);
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), settled + 1);
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(stored_pr(&h).state, PrState::Merged);
+    // merge した PR はもう読まない。
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), settled + 1);
+}
+
+/// CI の直しの止めどころ（service/fix_loop.rs）を試す、PR を書いている作業セッションのある dot。
+async fn fix_loop_harness(
+    settings: deck_service::FixLoopSettings,
+    checks: Option<Arc<dyn deck_service::FailedChecks>>,
+) -> (Harness, SessionId, WorkSummary) {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    h.service
+        .enable_fix_loop(deck_service::FixLoop { settings, checks })
+        .unwrap();
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let session = SessionId(started["session"].as_str().unwrap().into());
+    h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Draft));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    // 最初の回は今ある節目を覚えるだけ。
+    h.service.advance_merge_queue().unwrap();
+    (h, session, work)
+}
+
+/// 作業の PR の head と CI を変えて、定期の処理を1回回す。
+fn ci_round(h: &Harness, work: &mut WorkSummary, head: &str, ci: CiState) {
+    let pr = work.pr.as_mut().unwrap();
+    pr.head_sha = Some(head.into());
+    pr.ci = Some(ci);
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.service.advance_merge_queue().unwrap();
+}
+
+fn ci_texts(h: &Harness, session: &SessionId, what: &str) -> Vec<String> {
+    h.sent_to(session)
+        .into_iter()
+        .filter(|t| t.contains(what))
+        .collect()
+}
+
+fn fix_stops(state: &StateSnapshot) -> Vec<AttentionItem> {
+    state
+        .attention
+        .iter()
+        .filter(|a| a.id.0.starts_with("fix-loop:"))
+        .cloned()
+        .collect()
+}
+
+fn choose(index: u32, k: &str) -> AnswerRequest {
+    AnswerRequest {
+        answer: AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![index],
+            edits: None,
+        }),
+        idempotency_key: key(k),
+    }
+}
+
+/// 落ちた検査がいつも同じで、いつも出そろっている偽物。
+struct SameChecks;
+
+impl deck_service::FailedChecks for SameChecks {
+    fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
+        Ok(deck_service::CheckResults {
+            failed: vec!["test".into(), "clippy".into()],
+            pending: false,
+        })
+    }
+}
+
+/// 落ちた検査は `test` で、出そろっているかを試験が切り替えられる偽物（`true` なら出そろっていない）。
+/// 読んだ回数も数える。
+#[derive(Clone, Default)]
+struct ToggleChecks {
+    pending: Arc<std::sync::atomic::AtomicBool>,
+    reads: Arc<AtomicUsize>,
+}
+
+impl deck_service::FailedChecks for ToggleChecks {
+    fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(deck_service::CheckResults {
+            failed: vec!["test".into()],
+            pending: self.pending.load(Ordering::SeqCst),
+        })
+    }
+}
+
+/// 検査が読めない偽物（gh が失敗したとき）。
+struct BrokenChecks;
+
+impl deck_service::FailedChecks for BrokenChecks {
+    fn failed_checks(&self, _: &RepoRef, _: &str) -> Result<deck_service::CheckResults, String> {
+        Err("gh: boom".into())
+    }
+}
+
+/// 直しの知らせを上限の回数まで送ったら、次の失敗は知らせずに利用者の判断待ちにする。CI が通ったら
+/// 失敗を知らせていたセッションに1回だけ知らせ、判断待ちを失効させて数え直す。
+#[tokio::test]
+async fn ci_fix_notices_stop_at_the_round_limit_and_green_resets_them() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 2,
+        max_minutes: 120,
+    };
+    let (h, session, mut work) = fix_loop_harness(settings, None).await;
+
+    // 失敗を知らせる前の成功は知らせない。
+    ci_round(&h, &mut work, "0000000aaa", CiState::Passed);
+    assert!(ci_texts(&h, &session, "CI が通りました").is_empty());
+
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].contains("直しの知らせは2回中1回目です"),
+        "{}",
+        told[0]
+    );
+    assert!(
+        told[1].contains("直しの知らせは2回中2回目です"),
+        "{}",
+        told[1]
+    );
+    assert!(told[0].contains("cargo clippy"), "{}", told[0]);
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    // 上限に達したあとの失敗は知らせず、判断待ちを1つだけ開く。
+    ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+    ci_round(&h, &mut work, "4444444aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 2);
+    let stops = fix_stops(&h.state().await);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].id.0, "fix-loop:o:r:7:3333333aaa");
+    let ask = &stops[0].ask;
+    assert!(ask.contains("PR o/r#7（head 3333333）"), "{ask}");
+    assert!(
+        ask.contains("は2回知らせても CI が通らなかったため"),
+        "{ask}"
+    );
+    assert!(ask.contains("落ちた検査: （分からない）"), "{ask}");
+    assert_eq!(stops[0].session.as_ref(), Some(&session));
+    assert_eq!(stops[0].work, Some(work.work.clone()));
+
+    // CI が通ったら1回だけ知らせ、判断待ちを失効させる。
+    ci_round(&h, &mut work, "5555555aaa", CiState::Passed);
+    ci_round(&h, &mut work, "5555555aaa", CiState::Passed);
+    let green = ci_texts(&h, &session, "CI が通りました");
+    assert_eq!(green.len(), 1, "{green:?}");
+    assert!(green[0].contains("PR #7（head 5555555）"), "{}", green[0]);
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    // 数え直したので、次の失敗はまた知らせる。
+    ci_round(&h, &mut work, "6666666aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[2].contains("2回中1回目"), "{}", told[2]);
+}
+
+/// 続けて2つの head で同じ検査が落ちたら止める。利用者が「続けさせる」を選んだら数え直し、今の失敗を
+/// もう一度知らせる。
+#[tokio::test]
+async fn the_same_failing_checks_twice_stop_until_the_user_continues() {
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(SameChecks))).await;
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 1);
+    assert!(
+        told[0].contains("<failed_checks>clippy\ntest</failed_checks>"),
+        "{}",
+        told[0]
+    );
+
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+    let stops = fix_stops(&h.state().await);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert!(
+        stops[0]
+            .ask
+            .contains("は続けて2つの head で同じ検査が落ちたため"),
+        "{}",
+        stops[0].ask
+    );
+    assert!(
+        stops[0].ask.contains("落ちた検査: clippy、test"),
+        "{}",
+        stops[0].ask
+    );
+
+    // 「続けさせる」を選ぶと、次の回に今の失敗をもう一度知らせる。
+    let id = stops[0].id.clone();
+    h.service
+        .answer_attention(&id, choose(0, "continue"))
+        .unwrap();
+    h.service.advance_merge_queue().unwrap();
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("PR #7（head 2222222）"), "{}", told[1]);
+    assert!(told[1].contains("5回中1回目"), "{}", told[1]);
+}
+
+/// 「止めたままにする」を選ぶか、判断待ちを閉じる（dismiss）と、head が変わっても知らせず、判断待ちも
+/// 増やさない。CI が通るまで止めたまま。
+#[tokio::test]
+async fn a_kept_or_dismissed_stop_stays_stopped_on_new_heads() {
+    let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+    for (name, answer) in [("keep", choose(1, "keep").answer), ("dismiss", dismiss)] {
+        let (h, session, mut work) =
+            fix_loop_harness(Default::default(), Some(Arc::new(SameChecks))).await;
+        ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+        ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+        let id = fix_stops(&h.state().await)[0].id.clone();
+        let request = AnswerRequest {
+            answer,
+            idempotency_key: key(name),
+        };
+        h.service.answer_attention(&id, request).unwrap();
+        ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+        ci_round(&h, &mut work, "4444444aaa", CiState::Failed);
+        assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1, "{name}");
+        assert!(
+            fix_stops(&h.state().await).is_empty(),
+            "{name}: 判断待ちは増やさない"
+        );
+
+        // CI が通ったら数え直す。
+        ci_round(&h, &mut work, "5555555aaa", CiState::Passed);
+        ci_round(&h, &mut work, "6666666aaa", CiState::Failed);
+        let told = ci_texts(&h, &session, "CI が落ちました");
+        assert_eq!(told.len(), 2, "{name}: {told:?}");
+        assert!(told[1].contains("5回中1回目"), "{name}: {}", told[1]);
+    }
+}
+
+/// 最初の知らせから上限の時間を過ぎてから落ちたら止める（サービスの時計で測る）。
+#[tokio::test]
+async fn ci_fix_notices_stop_after_the_time_limit() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 5,
+        max_minutes: 30,
+    };
+    let (h, session, mut work) = fix_loop_harness(settings, None).await;
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    h.clock.0.fetch_add(20 * 60, Ordering::SeqCst);
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 2);
+    h.clock.0.fetch_add(11 * 60, Ordering::SeqCst);
+    ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 2);
+    let stops = fix_stops(&h.state().await);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert!(
+        stops[0].ask.contains("最初の知らせから30分を過ぎても"),
+        "{}",
+        stops[0].ask
+    );
+    // 記録はデータの置き場のファイルに残る。
+    let file = h.home.path().join("pr-notices.json");
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.contains("\"o/r#7\""), "{saved}");
+    assert!(saved.contains("\"time\""), "{saved}");
+    assert!(saved.contains("\"saved_at\""), "{saved}");
+
+    // PR が閉じたら記録を捨て、判断待ちを失効させる。
+    let pr = work.pr.as_mut().unwrap();
+    pr.state = PrState::Closed;
+    pr.ci = None;
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.service.advance_merge_queue().unwrap();
+    assert!(fix_stops(&h.state().await).is_empty());
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("\"o/r#7\""), "{saved}");
+}
+
+/// 落ちた検査を読めなくても（gh の失敗）、直しの知らせは送る。同じ検査の条件は見ない。
+#[tokio::test]
+async fn ci_fix_notices_go_out_when_the_checks_cannot_be_read() {
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(BrokenChecks))).await;
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told.iter().all(|t| !t.contains("<failed_checks>")),
+        "{told:?}"
+    );
+    assert!(told[1].contains("5回中2回目"), "{}", told[1]);
+    assert!(fix_stops(&h.state().await).is_empty());
+}
+
+/// 検査が出そろっていない head では、同じ検査の条件を見ない。出そろったら読み直して、前の head と
+/// 比べる。
+#[tokio::test]
+async fn unfinished_checks_are_compared_once_they_finish() {
+    let checks = ToggleChecks::default();
+    checks.pending.store(true, Ordering::SeqCst);
+    let (h, session, mut work) =
+        fix_loop_harness(Default::default(), Some(Arc::new(checks.clone()))).await;
+
+    // 出そろわないうちは、同じ検査が落ちていても止めない。
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(
+        told.iter().all(|t| !t.contains("<failed_checks>")),
+        "{told:?}"
+    );
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    // 知らせた head の検査は次の回に読み直し、まだ出そろっていなければ間を空けてから読む。
+    let reads = checks.reads.load(Ordering::SeqCst);
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(checks.reads.load(Ordering::SeqCst), reads + 1);
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(checks.reads.load(Ordering::SeqCst), reads + 1);
+
+    // 今の head の検査が出そろったら読み直す。前の head は出そろわないまま変わったので比べない。
+    checks.pending.store(false, Ordering::SeqCst);
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+    h.service.advance_merge_queue().unwrap();
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    // 次の head が、知らせたときは出そろっていなくても、出そろってから同じなら止める。
+    checks.pending.store(true, Ordering::SeqCst);
+    ci_round(&h, &mut work, "4444444aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 4);
+    assert!(fix_stops(&h.state().await).is_empty());
+    checks.pending.store(false, Ordering::SeqCst);
+    h.clock.0.fetch_add(60, Ordering::SeqCst);
+    h.service.advance_merge_queue().unwrap();
+    let stops = fix_stops(&h.state().await);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].id.0, "fix-loop:o:r:7:4444444aaa");
+    assert!(
+        stops[0].ask.contains("同じ検査が落ちたため"),
+        "{}",
+        stops[0].ask
+    );
+    assert!(
+        stops[0].ask.contains("落ちた検査: test"),
+        "{}",
+        stops[0].ask
+    );
+    // 止めたあとは読みに行かない。
+    let reads = checks.reads.load(Ordering::SeqCst);
+    ci_round(&h, &mut work, "5555555aaa", CiState::Failed);
+    assert_eq!(checks.reads.load(Ordering::SeqCst), reads);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 4);
+}
+
+/// 判断待ちを開けなかった止めは、次の回に開き直す。
+#[tokio::test]
+async fn a_fix_stop_that_could_not_be_opened_is_opened_on_the_next_round() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 1,
+        max_minutes: 120,
+    };
+    let (h, session, mut work) = fix_loop_harness(settings, None).await;
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+
+    // 同じ head の閉じた判断待ちと、その代わりに使う ID がもうあって、開くのに失敗する。
+    let now = h.clock.0.load(Ordering::SeqCst);
+    let base = "fix-loop:o:r:7:2222222aaa".to_string();
+    let taken = format!("{base}:{now:x}");
+    for id in [&base, &taken] {
+        let mut closed = attention(id, AttentionKind::Decision);
+        closed.status = AttentionStatus::Dismissed;
+        closed.resolved_at = Some(at(now));
+        h.emit(vec![DeckEvent::AttentionOpened(closed)]);
+    }
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+    assert!(fix_stops(&h.state().await).is_empty());
+
+    // 次の回に開き直す。開いたあとは増やさない。
+    h.clock.0.fetch_add(1, Ordering::SeqCst);
+    h.service.advance_merge_queue().unwrap();
+    h.service.advance_merge_queue().unwrap();
+    let stops = fix_stops(&h.state().await);
+    assert_eq!(stops.len(), 1, "{stops:?}");
+    assert_eq!(stops[0].id.0, format!("{base}:{:x}", now + 1));
+    assert!(
+        stops[0].ask.contains("PR o/r#7（head 2222222）"),
+        "{}",
+        stops[0].ask
+    );
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+}
+
+/// 直しを止めた PR には、マージキューの失敗も知らせない。
+#[tokio::test]
+async fn queue_failures_are_not_sent_after_a_fix_stop() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 1,
+        max_minutes: 120,
+    };
+    let (h, session, mut work) = fix_loop_harness(settings, None).await;
+    let failed_entry = |id: &str, head: &str| MergeQueueEntry {
+        id: MergeQueueEntryId(id.into()),
+        project: ProjectId("p".into()),
+        pr: GitHubItem::new(work_ref(1).repo, IssueNumber(7)),
+        title: "W".into(),
+        url: String::new(),
+        base: "develop".into(),
+        head_sha: head.into(),
+        state: MergeQueueState::Failed,
+        position: 0,
+        enqueued_at: at(T0),
+        updated_at: at(T0),
+        requested_by: None,
+        updating_from: None,
+        merge_sha: None,
+        message: Some("CI が落ちた".into()),
+    };
+    // 止める前は届く。
+    h.emit(vec![DeckEvent::MergeQueueUpdated(failed_entry(
+        "q1",
+        "0000000aaa",
+    ))]);
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(
+        ci_texts(&h, &session, "マージキューで止まりました").len(),
+        1
+    );
+
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    assert_eq!(fix_stops(&h.state().await).len(), 1);
+    h.emit(vec![DeckEvent::MergeQueueUpdated(failed_entry(
+        "q2",
+        "2222222aaa",
+    ))]);
+    h.service.advance_merge_queue().unwrap();
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(
+        ci_texts(&h, &session, "マージキューで止まりました").len(),
+        1
+    );
+}
+
+/// 同じ head の再実行で CI が通ったら（「CI が通りました」の節目はもう扱った）、知らせずに数え直し、
+/// 判断待ちを失効させる。
+#[tokio::test]
+async fn a_rerun_that_passes_on_the_same_head_resets_the_count() {
+    let settings = deck_service::FixLoopSettings {
+        max_rounds: 1,
+        max_minutes: 120,
+    };
+    let (h, session, mut work) = fix_loop_harness(settings, None).await;
+    ci_round(&h, &mut work, "1111111aaa", CiState::Passed);
+    ci_round(&h, &mut work, "1111111aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 1);
+    // 再実行で同じ head が通った。
+    ci_round(&h, &mut work, "1111111aaa", CiState::Passed);
+    assert!(ci_texts(&h, &session, "CI が通りました").is_empty());
+
+    // 数え直したので、上限1回でも次の head の失敗は知らせる。
+    ci_round(&h, &mut work, "2222222aaa", CiState::Failed);
+    let told = ci_texts(&h, &session, "CI が落ちました");
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[1].contains("1回中1回目"), "{}", told[1]);
+
+    // 止めたあとに、もう通ったことのある head に戻って通っても、判断待ちを失効させて数え直す。
+    ci_round(&h, &mut work, "3333333aaa", CiState::Failed);
+    assert_eq!(fix_stops(&h.state().await).len(), 1);
+    ci_round(&h, &mut work, "1111111aaa", CiState::Passed);
+    assert!(fix_stops(&h.state().await).is_empty());
+    ci_round(&h, &mut work, "4444444aaa", CiState::Failed);
+    assert_eq!(ci_texts(&h, &session, "CI が落ちました").len(), 3);
+}
+
+/// どの記録からも指されていない、開いている止めの判断待ち（記録が古くて捨てたときなど）は失効させる。
+#[tokio::test]
+async fn fix_stops_without_a_record_are_superseded() {
+    let (h, _session, _work) = fix_loop_harness(Default::default(), None).await;
+    let mut left = attention("fix-loop:o:r:7:1111111aaa", AttentionKind::Decision);
+    left.options = vec!["続ける".into(), "止める".into()];
+    h.emit(vec![DeckEvent::AttentionOpened(left)]);
+    assert_eq!(fix_stops(&h.state().await).len(), 1);
+    h.service.advance_merge_queue().unwrap();
+    assert!(fix_stops(&h.state().await).is_empty());
+}
+
 #[tokio::test]
 async fn dot_can_choose_the_host_that_starts_the_work() {
     let (h, app) = dot_harness(MemoryStore::default()).await;

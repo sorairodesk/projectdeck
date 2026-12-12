@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::{
     AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, CliChild, CliLauncher, CliReader, CliWriter,
-    LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
+    LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom, launch_push_branch, own_push_rules,
 };
 
 /// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
@@ -134,8 +134,19 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         if let Some(mode) = &spec.permission_mode {
             push("--permission-mode", mode);
         }
-        if !spec.allowed_tools.is_empty() {
-            push("--allowedTools", &spec.allowed_tools.join(","));
+        let mut allowed = spec.allowed_tools.clone();
+        // 作業用のセッションは、自分のブランチ（Deck が作業のために用意して記録したもので、今も
+        // checkout されているもの。[`launch_push_branch`]）だけを、名前を書いた決まった形で確認なしに
+        // push できる（[`own_push_rules`]）。記録がないとき、再開のときに記録と違うブランチにいるときは
+        // 足さない。別の端末で動くセッションの作業フォルダはここからは読めないので足さない。
+        if spec.role == SessionRole::Work
+            && spec.remote.is_none()
+            && let Some(branch) = launch_push_branch(spec.push_branch.as_deref(), &spec.cwd)
+        {
+            allowed.extend(own_push_rules(&branch));
+        }
+        if !allowed.is_empty() {
+            push("--allowedTools", &allowed.join(","));
         }
         // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
         push("--disallowedTools", "AskUserQuestion");
@@ -468,6 +479,7 @@ mod tests {
     use deck_api::{HostId, SessionId};
 
     use super::*;
+    use crate::WORK_TOOLS;
     use crate::testing::TempDir;
 
     /// 試験用のスクリプトを書き、動かせるようになるまで待ってから返す。
@@ -530,6 +542,114 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             program: program.to_str().unwrap().into(),
         });
         spec
+    }
+
+    fn allowed_tools(spec: &LaunchSpec) -> Vec<String> {
+        let args = claude_args(spec).unwrap();
+        let at = args.iter().position(|arg| arg == "--allowedTools");
+        at.map(|at| args[at + 1].split(',').map(String::from).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn work_session_may_push_only_its_own_branch_without_asking() {
+        let dir = TempDir::new();
+        let cwd = dir.path().join("issue-7");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/feature/wire-up\n").unwrap();
+        let mut spec = LaunchSpec::work(&cwd);
+        spec.session_id = Some(SessionId("new-id".into()));
+        // Deck が記録したブランチがなければ、checkout されているブランチでも足さない。
+        assert!(
+            !allowed_tools(&spec)
+                .iter()
+                .any(|tool| tool.contains("git push"))
+        );
+        spec.push_branch = Some("feature/wire-up".into());
+        let allowed = allowed_tools(&spec);
+        for rule in [
+            "Bash(git push origin feature/wire-up)",
+            "Bash(git push -u origin feature/wire-up)",
+            "Bash(git push --set-upstream origin feature/wire-up)",
+        ] {
+            assert!(allowed.iter().any(|tool| tool == rule), "{rule}");
+        }
+        assert_eq!(
+            allowed
+                .iter()
+                .filter(|tool| tool.contains("git push"))
+                .count(),
+            3,
+            "{allowed:?}"
+        );
+        assert!(!allowed.iter().any(|tool| tool.contains("HEAD")));
+
+        // 統合ブランチを checkout している作業フォルダ、別の端末で動くセッション、会話用には足さない。
+        std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/develop\n").unwrap();
+        assert!(
+            !allowed_tools(&spec)
+                .iter()
+                .any(|tool| tool.contains("git push"))
+        );
+        std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/feature/wire-up\n").unwrap();
+        let mut remote = remote_spec(&cwd, Path::new("/c"));
+        remote.allowed_tools = WORK_TOOLS.iter().map(|tool| tool.to_string()).collect();
+        remote.push_branch = Some("feature/wire-up".into());
+        assert!(
+            !allowed_tools(&remote)
+                .iter()
+                .any(|tool| tool.contains("git push"))
+        );
+        let mut chat = LaunchSpec::chat(&cwd);
+        chat.session_id = Some(SessionId("new-id".into()));
+        chat.push_branch = Some("feature/wire-up".into());
+        assert!(
+            !claude_args(&chat)
+                .unwrap()
+                .iter()
+                .any(|arg| arg.contains("git push"))
+        );
+    }
+
+    #[test]
+    fn resumed_work_session_on_another_branch_gets_no_push_rules() {
+        let dir = TempDir::new();
+        let cwd = dir.path().join("issue-8");
+        std::fs::create_dir_all(cwd.join(".git")).unwrap();
+        let mut spec = LaunchSpec::work(&cwd);
+        spec.start = StartFrom::Resume(SessionId("old-id".into()));
+        spec.push_branch = Some("feature/wire-up".into());
+        let pushes = |spec: &LaunchSpec| {
+            allowed_tools(spec)
+                .into_iter()
+                .filter(|tool| tool.contains("git push"))
+                .collect::<Vec<_>>()
+        };
+        // 前の実行でセッションが `git checkout -b` で移ったブランチのまま再開しても、そのブランチにも
+        // Deck が記録したブランチにも規則を足さない。
+        for head in [
+            "ref: refs/heads/anything\n",
+            "ref: refs/heads/feature/wire-up-2\n",
+            "ref: refs/heads/develop\n",
+            "0123456789abcdef0123456789abcdef01234567\n",
+        ] {
+            std::fs::write(cwd.join(".git/HEAD"), head).unwrap();
+            assert!(pushes(&spec).is_empty(), "{head:?}");
+        }
+        // 記録のブランチに戻っていれば足す。
+        std::fs::write(cwd.join(".git/HEAD"), "ref: refs/heads/feature/wire-up\n").unwrap();
+        assert_eq!(pushes(&spec).len(), 3);
+        // 記録が refs/ の下の名前で統合ブランチを指すものなら、checkout されていても足さない。
+        for name in [
+            "heads/develop",
+            "refs/heads/main",
+            "tags/v1",
+            "remotes/origin/develop",
+        ] {
+            std::fs::write(cwd.join(".git/HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+            spec.push_branch = Some(name.into());
+            assert!(pushes(&spec).is_empty(), "{name}");
+        }
     }
 
     #[test]

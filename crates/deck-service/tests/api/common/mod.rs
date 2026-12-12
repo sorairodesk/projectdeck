@@ -257,6 +257,7 @@ pub fn project() -> ProjectSummary {
         tags: vec![],
         kinds: vec![],
         tone: None,
+        hue: None,
         repos: vec![],
         updated_at: None,
     }
@@ -341,7 +342,11 @@ pub struct CountedWorks(
     pub Arc<Mutex<FakeWorkSource>>,
     pub Arc<AtomicUsize>,
     pub Arc<AtomicUsize>,
+    pub PrReadHook,
 );
+
+/// 次の [`WorkSource::fetch_pr`] が読む前に1回だけ呼ぶ（読んでいる間に起きることを試すため）。
+pub type PrReadHook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
 
 impl WorkSource for CountedWorks {
     fn fetch_projects(&self) -> Result<Fetched<ProjectSummary>, SourceError> {
@@ -357,6 +362,14 @@ impl WorkSource for CountedWorks {
         self.2.fetch_add(1, Ordering::SeqCst);
         self.0.lock().unwrap().fetch_work_detail(work)
     }
+
+    fn fetch_pr(&self, repo: &RepoRef, number: u32) -> Result<PrRef, SourceError> {
+        let hook = self.3.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.0.lock().unwrap().fetch_pr(repo, number)
+    }
 }
 
 pub struct Harness {
@@ -365,6 +378,8 @@ pub struct Harness {
     pub works: Arc<Mutex<FakeWorkSource>>,
     pub work_fetches: Arc<AtomicUsize>,
     pub detail_fetches: Arc<AtomicUsize>,
+    /// 次に作業の PR を1つ読む前に1回だけ呼ぶ。
+    pub before_pr_read: PrReadHook,
     pub service: Arc<Service>,
     pub app: Router,
     pub runtime: TestRuntime,
@@ -564,14 +579,17 @@ pub fn harness_with_models(
         fail_with: None,
         fail_works: None,
         works_problem: None,
+        pr_reads: Default::default(),
     };
     let works_shared = Arc::new(Mutex::new(works));
     let work_fetches = Arc::new(AtomicUsize::new(0));
     let detail_fetches = Arc::new(AtomicUsize::new(0));
+    let before_pr_read = PrReadHook::default();
     let works = CountedWorks(
         works_shared.clone(),
         work_fetches.clone(),
         detail_fetches.clone(),
+        before_pr_read.clone(),
     );
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
@@ -639,6 +657,7 @@ pub fn harness_with_models(
         works: works_shared,
         work_fetches,
         detail_fetches,
+        before_pr_read,
         app: router(service.clone()),
         service,
         runtime,

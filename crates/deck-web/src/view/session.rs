@@ -23,6 +23,7 @@ use crate::sync::Shared;
 use crate::threads;
 use crate::unread;
 use crate::view::attach::ConversationImage;
+use crate::view::checkpoint::SessionCheckpointsView;
 use crate::view::choices::chat_markdown_view;
 use crate::view::day_break::{DayBreak, dated_rows};
 use crate::view::diff::{ReviewDraft, ReviewPending, SessionDiffView};
@@ -182,11 +183,13 @@ where
     });
 }
 
-/// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）を出せる。
+/// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）とチェックポイントを
+/// 出せる。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionTab {
     Chat = 0,
     Diff = 1,
+    Checkpoints = 2,
 }
 
 /// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
@@ -276,6 +279,9 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         })
     });
     let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
+    let showing_checkpoints =
+        Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
+    let away_from_chat = Memo::new(move |_| showing_diff.get() || showing_checkpoints.get());
     // 変更は初めて開いたときに読み、そのあとはタブを替えても描いたまま隠すだけにする（開いたファイル、
     // 横のスクロール、書きかけのコメントが残る）。
     let diff_mounted = RwSignal::new(false);
@@ -284,9 +290,24 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             diff_mounted.try_set(true);
         }
     });
+    // チェックポイントも、初めて開いたときに読む。
+    let checkpoints_mounted = RwSignal::new(false);
+    Effect::new(move |_| {
+        if showing_checkpoints.get() {
+            checkpoints_mounted.try_set(true);
+        }
+    });
+    // ファイルを戻したら、描いてある変更は古いので片付け、次に開いたときに読み直させる。
+    let on_restored = Callback::new(move |()| {
+        diff_mounted.try_set(false);
+    });
+    let session_state = Signal::derive(move || {
+        info.try_with(|i| i.as_ref().map(|i| i.session.state))
+            .flatten()
+    });
     // タブごとの縦のスクロールの位置。替えたら、そのタブで見ていた所へ戻す。
     let pane = use_context::<PaneScroll>();
-    let tab_tops = StoredValue::new([None::<f64>; 2]);
+    let tab_tops = StoredValue::new([None::<f64>; 3]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
             return;
@@ -379,10 +400,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         }
     });
 
-    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更を見ている間は追わず
-    // （読んでいる変更が下へ送られないように）、会話へ戻ったときに追いつく。
+    // 新しい発言や途中経過が来たら、一番下を見ているときだけ追いかける。変更やチェックポイントを見ている
+    // 間は追わず（読んでいるものが下へ送られないように）、会話へ戻ったときに追いつく。
     let tail = Memo::new(move |previous: Option<&(Option<u32>, Option<usize>)>| {
-        if showing_diff.get()
+        if away_from_chat.get()
             && let Some(previous) = previous
         {
             return *previous;
@@ -524,6 +545,15 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                         count => format!("変更・コメント {count}"),
                     }}
                 </button>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Checkpoints
+                    aria-pressed=move || (tab.get() == SessionTab::Checkpoints).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Checkpoints)
+                >
+                    "チェックポイント"
+                </button>
             </div>
         </Show>
         {move || {
@@ -537,7 +567,17 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 <SessionDiffView session=id review=review />
             </div>
         </Show>
-        <div class="session-pane" hidden=move || showing_diff.get()>
+        <Show when=move || checkpoints_mounted.get() && can_diff.get()>
+            <div class="session-pane" hidden=move || !showing_checkpoints.get()>
+                <SessionCheckpointsView
+                    session=id
+                    state=session_state
+                    shown=Signal::derive(move || showing_checkpoints.get())
+                    on_restored=on_restored
+                />
+            </div>
+        </Show>
+        <div class="session-pane" hidden=move || away_from_chat.get()>
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("会話を取得できません：{m}")}</Notice> })}
             <Show when=move || shared.chat.with(|c| c.has_older())>
                 <div class="actions">

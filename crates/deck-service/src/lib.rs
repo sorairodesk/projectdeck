@@ -43,6 +43,7 @@ mod tunnel;
 mod view;
 mod web;
 mod workspace;
+mod worktree_checkpoint;
 mod worktree_diff;
 
 pub use auth::{ApiToken, TailscaleIdentity};
@@ -72,6 +73,8 @@ pub use service::{
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
     Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
+// CI の直しの止めどころ（service/fix_loop.rs）。
+pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;

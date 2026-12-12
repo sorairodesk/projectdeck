@@ -30,6 +30,8 @@ const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt";
 const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
 /// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
 const CI_FIELDS: &str = "number,statusCheckRollup";
+/// 作業セッションの PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
+const PR_VIEW_FIELDS: &str = "number,url,state,isDraft,headRefOid,statusCheckRollup";
 
 /// GraphQL の利用枠（1時間に5000点。同じアカウントの `gh` と共有する）の残りがこれより少なければ、
 /// 作業の取得を延期する。
@@ -141,6 +143,20 @@ struct Pr {
     body: String,
     #[serde(default)]
     closing_issues_references: Vec<ClosingReference>,
+}
+
+/// `gh pr view` で読む PR 1つの状態・head・CI。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrView {
+    number: u32,
+    url: String,
+    /// `OPEN`、`CLOSED`、`MERGED`。
+    state: String,
+    is_draft: bool,
+    head_ref_oid: Option<String>,
+    #[serde(default)]
+    status_check_rollup: Vec<Check>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,14 +295,17 @@ fn first_refs(body: &str) -> Option<u32> {
 }
 
 fn pr_state(pr: &Pr) -> Result<PrState, SourceError> {
-    match pr.state.as_str() {
-        "OPEN" if pr.is_draft => Ok(PrState::Draft),
+    state_of(pr.number, &pr.state, pr.is_draft)
+}
+
+fn state_of(number: u32, state: &str, is_draft: bool) -> Result<PrState, SourceError> {
+    match state {
+        "OPEN" if is_draft => Ok(PrState::Draft),
         "OPEN" => Ok(PrState::Open),
         "MERGED" => Ok(PrState::Merged),
         "CLOSED" => Ok(PrState::Closed),
         other => Err(SourceError::Failed(format!(
-            "PR #{} の状態「{other}」を読めない",
-            pr.number
+            "PR #{number} の状態「{other}」を読めない"
         ))),
     }
 }
@@ -834,6 +853,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
                 tags: project.tags.clone(),
                 kinds: vec![],
                 tone: None,
+                hue: None,
                 repos: project.repos.clone(),
                 updated_at: None,
             })
@@ -958,6 +978,41 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             pr,
             fetched_at: now(),
         })
+    }
+
+    /// `gh pr view` を1回だけ呼ぶ（GraphQL で約1点）。repo の owner のアカウントで読む。
+    fn fetch_pr(&self, repo: &RepoRef, number: u32) -> Result<PrRef, SourceError> {
+        let name = format!("{}/{}", repo.owner, repo.name);
+        let shown = number.to_string();
+        let view: PrView = self.gh(
+            &repo.owner,
+            &[
+                "pr",
+                "view",
+                &shown,
+                "--repo",
+                &name,
+                "--json",
+                PR_VIEW_FIELDS,
+            ],
+        )?;
+        if view.number != number {
+            return Err(SourceError::Failed(format!(
+                "{name}#{number} を読んだのに #{} が返った",
+                view.number
+            )));
+        }
+        let mut pr = PrRef {
+            number,
+            url: view.url,
+            state: state_of(number, &view.state, view.is_draft)?,
+            head_sha: view.head_ref_oid,
+            ci: None,
+        };
+        if is_open(&pr) {
+            pr.ci = ci_state(&view.status_check_rollup);
+        }
+        Ok(pr)
     }
 }
 

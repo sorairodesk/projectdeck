@@ -24,6 +24,9 @@ public enum DeckRoute: CaseIterable, Sendable {
     case forkSession
     case closeSession
     case getSessionDiff
+    case listCheckpoints
+    case createCheckpoint
+    case restoreCheckpoint
     case addBinding
     case removeBinding
 
@@ -141,6 +144,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .forkSession: return "fork_session"
         case .closeSession: return "close_session"
         case .getSessionDiff: return "get_session_diff"
+        case .listCheckpoints: return "list_checkpoints"
+        case .createCheckpoint: return "create_checkpoint"
+        case .restoreCheckpoint: return "restore_checkpoint"
         case .addBinding: return "add_binding"
         case .removeBinding: return "remove_binding"
 
@@ -260,6 +266,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .forkSession: return "POST"
         case .closeSession: return "POST"
         case .getSessionDiff: return "GET"
+        case .listCheckpoints: return "GET"
+        case .createCheckpoint: return "POST"
+        case .restoreCheckpoint: return "POST"
         case .addBinding: return "POST"
         case .removeBinding: return "POST"
 
@@ -380,6 +389,9 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .forkSession: return "/v2/sessions/{session}/fork"
         case .closeSession: return "/v2/sessions/{session}/close"
         case .getSessionDiff: return "/v2/sessions/{session}/diff"
+        case .listCheckpoints: return "/v2/sessions/{session}/checkpoints"
+        case .createCheckpoint: return "/v2/sessions/{session}/checkpoints"
+        case .restoreCheckpoint: return "/v2/sessions/{session}/checkpoints/{checkpoint}/restore"
         case .addBinding: return "/v2/bindings"
         case .removeBinding: return "/v2/bindings/remove"
 

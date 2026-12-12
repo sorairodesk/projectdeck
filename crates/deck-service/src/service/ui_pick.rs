@@ -687,6 +687,8 @@ impl Service {
                     track_work_session(&state, track, &held)
                         .ok_or_else(|| conflict(NO_WORK_SESSION))?
                 };
+                // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
+                self.ensure_not_restoring(&session)?;
                 let sent = runtime.send_with_images(&session, &message(note), &images);
                 // 失敗しても、起こした分の出来事と状態を保存する。
                 self.pump_locked(runtime);

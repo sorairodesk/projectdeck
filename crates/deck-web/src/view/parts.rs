@@ -6,7 +6,6 @@ use leptos::prelude::*;
 use deck_api::Priority;
 
 use crate::cards::{priority_label, tag_class};
-use crate::kind::KindMark;
 
 /// 列の見出し。色の丸と名前と件数、その下に色の線（deck-ui の `column_heading`）。
 /// 色は `class`（`col-todo` など）で選ぶ。
@@ -105,27 +104,6 @@ pub fn tag_row(tags: Vec<String>) -> Option<impl IntoView> {
                     })
                     .collect_view()}
             </p>
-        }
-    })
-}
-
-/// 企画の種類のタグの並び。色の付いた印と、タグの名前。
-pub fn kind_row(kinds: Vec<KindMark>) -> Option<impl IntoView> {
-    (!kinds.is_empty()).then(|| {
-        view! {
-            <span class="kinds">
-                {kinds
-                    .into_iter()
-                    .map(|kind| {
-                        view! {
-                            <span class="kind">
-                                <i style=format!("--kind-color: {}", kind.color) aria-hidden="true"></i>
-                                {kind.label}
-                            </span>
-                        }
-                    })
-                    .collect_view()}
-            </span>
         }
     })
 }
