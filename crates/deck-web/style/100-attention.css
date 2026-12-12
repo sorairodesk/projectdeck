@@ -5,7 +5,9 @@
   gap: var(--space-6);
   align-items: start;
 }
-.attention-list .column-heading { gap: var(--space-6); }  /* deck-ui は2列の間隔を見出しにも使う */
+/* deck-ui は2列の間隔を見出しにも使う。下の線は左の列の幅だけ引かれ、進み具合や区切りに見えて
+   0件でも出ていて意味が読めなかったので消す（#311）。見出しの下はすぐタブと一覧が続く */
+.attention-list .column-heading { gap: var(--space-6); border-bottom: 0; }
 .attention-list, .attention-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .attention-items { display: flex; flex-direction: column; gap: var(--space-4); }
 .attention-items li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
