@@ -3445,3 +3445,66 @@ async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
     assert_eq!(h.runtime.calls().len(), calls);
     assert_eq!(todo_notices(&h).len(), 2);
 }
+
+#[tokio::test]
+async fn a_todo_track_the_dot_never_starts_is_noticed_again_then_reported_and_closed() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    // 取り込んだ Track は Idea で始まるので、利用者が Todo に上げる（#299）。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1);
+    let stalls = |state: &StateSnapshot| -> Vec<AttentionItem> {
+        state
+            .attention
+            .iter()
+            .filter(|a| a.id.0.starts_with("stall:todo:"))
+            .cloned()
+            .collect()
+    };
+
+    // 30分たっても始まらなければ、見張りが1回だけ知らせ直させる。
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 2);
+    assert!(stalls(&h.state().await).is_empty());
+
+    // 知らせ直して30分たっても始まらなければ、利用者に1つの判断待ちで知らせる。
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    let open = stalls(&h.state().await);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, AttentionKind::Blocked);
+    assert!(
+        open[0].ask.contains("Todo の Track が始まっていません"),
+        "{}",
+        open[0].ask
+    );
+    // 5分より詰めては見張らず、開いている間は重ねて開かない。
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert_eq!(stalls(&h.state().await).len(), 1);
+
+    // Todo から出れば、止まりが解けたので判断待ちは失効する。
+    for (issue, k) in [(1, "i1"), (2, "i2")] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let idea = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(k)
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    }
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(stalls(&h.state().await).is_empty());
+}

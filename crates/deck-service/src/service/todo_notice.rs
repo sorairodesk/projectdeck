@@ -90,6 +90,22 @@ impl TodoNotices {
         }
     }
 
+    /// 知らせた Track と、その時刻。
+    pub(super) fn noticed(&self) -> &BTreeMap<TrackId, Timestamp> {
+        &self.file.tracks
+    }
+
+    /// 知らせた印を消す。次の回に、間隔を待たずにまた知らせる（止まりの見張りの知らせ直し）。
+    pub(super) fn forget(&mut self, ids: &[TrackId]) {
+        let before = self.file.tracks.len();
+        for id in ids {
+            self.file.tracks.remove(id);
+        }
+        if self.file.tracks.len() != before {
+            self.save();
+        }
+    }
+
     fn save(&self) {
         let Some(path) = &self.path else {
             return;
@@ -210,13 +226,8 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
+        let waiting = self.waiting_todo(&state);
         let label = self.pickup_label();
-        let cloud = |id: &TrackId| self.cloud_thread(id).is_some();
-        let outside = Outside {
-            label: &label,
-            cloud: &cloud,
-        };
-        let waiting = waiting_tracks(&state, &outside);
         let busy = self.busy_workers(&state);
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
@@ -293,8 +304,22 @@ impl Service {
         Ok(())
     }
 
+    /// 企画ごとの、作業の始まっていない Todo の Track（知らせる順）。
+    pub(super) fn waiting_todo<'s>(
+        &self,
+        state: &'s StoredState,
+    ) -> BTreeMap<&'s ProjectId, Vec<&'s Track>> {
+        let label = self.pickup_label();
+        let cloud = |id: &TrackId| self.cloud_thread(id).is_some();
+        let outside = Outside {
+            label: &label,
+            cloud: &cloud,
+        };
+        waiting_tracks(state, &outside)
+    }
+
     /// dot ごとの、動いている（ターンの途中か起こす順番待ちの）作業セッションの数。
-    fn busy_workers(&self, state: &StoredState) -> BTreeMap<CoordinatorId, usize> {
+    pub(super) fn busy_workers(&self, state: &StoredState) -> BTreeMap<CoordinatorId, usize> {
         let workers = lock(&self.dot_workers);
         let mut busy = BTreeMap::new();
         for session in state.sessions.iter().filter(|s| {
