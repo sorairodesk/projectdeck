@@ -3910,6 +3910,23 @@ public enum CiState: String, Codable, Sendable, Equatable, Hashable {
 	case failed
 }
 
+/// PR の出どころ（[`PrRef::origin`]）。公開のリポジトリでは誰でも fork から PR を出せるので、
+/// 自動の流れ（Track のつなぎ・レビュー・キュー）に入れてよいかをこれで分ける。
+public struct PrOrigin: Codable, Sendable, Equatable, Hashable {
+	/// PR を出した GitHub のアカウント（login）。アカウントが消えていれば空。
+	public let author: String
+	/// head のブランチの名前。
+	public let head_branch: String
+	/// head のブランチがこのリポジトリの外（fork、または消えた fork）にある。
+	public let cross_repository: Bool
+
+	public init(author: String, head_branch: String, cross_repository: Bool) {
+		self.author = author
+		self.head_branch = head_branch
+		self.cross_repository = cross_repository
+	}
+}
+
 /// 作業に対応する PR。
 public struct PrRef: Codable, Sendable, Equatable, Hashable {
 	public let number: UInt32
@@ -3918,13 +3935,17 @@ public struct PrRef: Codable, Sendable, Equatable, Hashable {
 	public let head_sha: String?
 	/// 開いている PR の CI。検査がないときと、閉じた PR では持たない。
 	public let ci: CiState?
+	/// PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの
+	/// ブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。
+	public let origin: PrOrigin?
 
-	public init(number: UInt32, url: String, state: PrState, head_sha: String?, ci: CiState?) {
+	public init(number: UInt32, url: String, state: PrState, head_sha: String?, ci: CiState?, origin: PrOrigin?) {
 		self.number = number
 		self.url = url
 		self.state = state
 		self.head_sha = head_sha
 		self.ci = ci
+		self.origin = origin
 	}
 }
 

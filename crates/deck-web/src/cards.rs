@@ -1148,6 +1148,7 @@ mod tests {
             state: PrState::Draft,
             head_sha: None,
             ci: None,
+            origin: None,
         });
         let state = snapshot(
             vec![project("p", "企画", true, None)],
