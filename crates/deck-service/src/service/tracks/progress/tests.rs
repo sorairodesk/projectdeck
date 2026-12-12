@@ -36,6 +36,7 @@ fn work(issue: u32, pr: Option<(u32, PrState)>) -> WorkSummary {
             state,
             head_sha: None,
             ci: None,
+            origin: None,
         }),
         updated_at: None,
     }
