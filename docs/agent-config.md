@@ -30,6 +30,7 @@ DECK_HOME/agent-config/<名前>/current  ─→ 今使う <commit>（同じフ�
    - リポジトリの外を指すリンク（絶対パスや、`..` でリポジトリの外へ出る行き先）がないこと。中にとどまる `..` のリンク（共通の skill を複数のプラグインから指すなど）は使えます。
    - 設定の `plugins` に書いたフォルダがあり、それぞれ `claude plugin validate` が通ること。リポジトリの直下に `.claude-plugin/marketplace.json` があれば、それも確かめます。
    - 設定の `skills` の `review` に書いたファイルがあり（リンクでない普通のファイル）、64 KiB 以下であること。
+   - `harnesses/` があれば、今の版の `deck-service --harness-check` に通ること（[harness.md](harness.md)）。
 4. 通れば、フォルダを `<commit>/` に移して書き込めないようにし、`current` のリンクを一時の名前で作ってから `mv -T` で置き換えます（リンクがない・書きかけを指す、という途中の状態は見えません）。
 5. 古い commit のフォルダは、今の commit を含めて `keep`（既定10）だけ残して消します。固定した commit は数に関係なく残します。
 
