@@ -279,6 +279,8 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             every.coordinators,
             Service::notify_todo_tracks,
         ),
+        // 開発の止まりを見張る（5分おき。中で間隔を数える）。
+        repeat(service.clone(), every.coordinators, Service::watch_stalls),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
         repeat(service.clone(), every.boards, Service::triage_board),
