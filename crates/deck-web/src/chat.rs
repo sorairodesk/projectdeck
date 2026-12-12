@@ -348,9 +348,28 @@ pub fn size_label(bytes: u32) -> String {
     }
 }
 
+/// 発言の履歴が空のときの文。サービスが最後の発言の先頭（`last_message_preview`、Agent の一覧に出すもの）を
+/// 持っていれば、発言はあるのに履歴を読めていないので、そう言って最後の発言を添える。
+pub fn empty_history_text(preview: Option<&str>) -> String {
+    match preview.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(preview) => format!("発言の履歴を読み込めていません。最後の発言：「{preview}」"),
+        None => "まだ発言はありません。".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_history_with_a_preview_does_not_say_there_is_nothing() {
+        assert_eq!(empty_history_text(None), "まだ発言はありません。");
+        assert_eq!(empty_history_text(Some("  ")), "まだ発言はありません。");
+        assert_eq!(
+            empty_history_text(Some("Cargo.toml を書き換えてよいか確認します")),
+            "発言の履歴を読み込めていません。最後の発言：「Cargo.toml を書き換えてよいか確認します」"
+        );
+    }
     use deck_api::{MessageDelta, MessageRole, TextBlock, Timestamp, TurnId};
 
     fn id() -> SessionId {
