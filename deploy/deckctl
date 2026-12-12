@@ -3,7 +3,8 @@
 #
 #   deckctl install <版> <ソースのフォルダ>  ソースから版を作って releases/<版>/ に置く
 #   deckctl preflight <版>                   本番の保存先の写しで、待機の起動を確かめる（本番は触らない）
-#   deckctl switch <版>                      前の版を止め、新しい版を空いた枠で立て、確かめてから入口を向け直す
+#   deckctl switch [--no-drain] [--force] <版>  前の版を止め、新しい版を空いた枠で立て、確かめてから入口を向け直す。
+#                                            作業中のセッションがあれば、先にドレインでターンが終わるのを待つ
 #   deckctl rollback                         1つ前の版へ同じ手順で戻す
 #   deckctl status                           今の版・前の版・動いているかを出す
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
@@ -37,7 +38,12 @@
 #   DECK_AUTO_REMOTE   その clone 元（既定 https://github.com/sorairodesk/projectdeck.git）
 #   DECK_AUTO_BRANCH   見る branch（既定 main）
 #   DECK_AUTO_SETTLE   切り替えたあと、入口で確かめ直すまで待つ秒数（既定 30）
-#   DECK_AUTO_BUSY_HOURS  作業中のセッションがある間は待ち、この時間を超えたら1度だけ知らせる（既定 6）
+#   DECK_AUTO_BUSY_HOURS  作業中のセッションがある間は待ち、この時間を超えたら1度だけ知らせる（既定 6）。
+#                         ドレインを使える版では、この時間まで切り替えを見送り、超えたら割り込んで切り替える
+#   DECK_AUTO_DRAIN_MINUTES  auto が切り替えの前にドレインで待つ上限の分（既定 30、0 で使わない）
+#   DECK_AUTO_DRAIN_ON_TIMEOUT  その上限を過ぎても作業中のときにすること。postpone（既定）は切り替えを見送り、
+#                         DECK_AUTO_DRAIN_COOLDOWN_MINUTES（既定 30）分あとにまたドレインする。interrupt は割り込む
+#   DECK_SWITCH_DRAIN_MINUTES  手の switch がドレインで待つ上限の分（既定 30）。過ぎたら切り替えをやめる（--force で割り込む）
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
@@ -449,8 +455,13 @@ detach_if_inside_service() { # <コマンド> <引数…>
     local unit="deck-switch-$(date +%Y%m%d%H%M%S)"
     systemd-run --user --collect --unit="$unit" --setenv=DECK_HOME="$DECK_HOME" \
         --setenv=DECK_DETACHED=1 ${DECK_TOKEN_FILE:+--setenv=DECK_TOKEN_FILE="$DECK_TOKEN_FILE"} \
+        ${DECK_SWITCH_DRAIN_MINUTES:+--setenv=DECK_SWITCH_DRAIN_MINUTES="$DECK_SWITCH_DRAIN_MINUTES"} \
+        ${DECK_AUTO_DRAIN_POLL:+--setenv=DECK_AUTO_DRAIN_POLL="$DECK_AUTO_DRAIN_POLL"} \
         -- "$(readlink -f "$0")" "$@" >/dev/null
     say "Deck の中から呼ばれたので、別のユニット $unit で動かした。進み具合: journalctl --user -u $unit -f"
+    if [ "$1" = switch ]; then
+        say "切り替えは作業中のターンが終わるのを待つ（このセッションのターンも数える）。このターンを終えると進む"
+    fi
     exit 0
 }
 
@@ -481,18 +492,66 @@ recover() {
             say "前の版は入口の外にあるので、手で起こし直す（docs/release-switch.md の最初の移行）"
         fi
     fi
+    # 前の版を止められずに残ったときも、入ったドレインを解く（起こし直した版には何もしない）。
+    if [ -n "$DRAIN_STARTED" ]; then auto_drain stop || true; fi
     exit "$((status == 0 ? 1 : status))"
 }
 
 cmd_switch() {
-    local keep_config=0
-    if [ "${1:-}" = --keep-config ]; then keep_config=1; shift; fi
-    [ $# -eq 1 ] || die "使い方: deckctl switch <版>"
+    local keep_config=0 drain=1 force=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --keep-config) keep_config=1 ;;
+            --no-drain) drain=0 ;;
+            --force) force=1 ;;
+            --) shift; break ;;
+            -*) die "使い方: deckctl switch [--no-drain] [--force] <版>" ;;
+            *) break ;;
+        esac
+        shift
+    done
+    [ $# -eq 1 ] || die "使い方: deckctl switch [--no-drain] [--force] <版>"
     local version="$1" rel current slot ports api cloud data db before="" started snapshot
     check_version_name "$version"
     rel="$(release_dir "$version")"
     [ -x "$rel/bin/deck-service" ] || die "版がない: $rel"
-    take_lock
+    # 作業中のターンを切らないよう、今の版をドレインに入れて待つ（docs/release-switch.md の「ターンの切れ目で
+    # 切り替える」）。待つ間はロックを取らない（定期のバックアップを止めない）。
+    local running
+    running="$(active_field version)"
+    local drained=0
+    if [ "$drain" = 1 ] && [ -n "$running" ] && [ "$running" != "$version" ] && auto_drain_supported; then
+        local minutes="${DECK_SWITCH_DRAIN_MINUTES:-30}" status=0
+        [[ "$minutes" =~ ^[0-9]+$ ]] && ((minutes >= 1 && minutes <= 300)) ||
+            die "DECK_SWITCH_DRAIN_MINUTES は 1 から 300 までの整数にする: $minutes"
+        # deckctl auto と同じドレインを取り合わないよう、auto のロックを持つ（auto は次の回に回る）。
+        mkdir -p -m 700 "$DECK_HOME/auto"
+        exec 8>"$DECK_HOME/auto/.lock"
+        flock -n 8 || die "deckctl auto が動いているので切り替えない（終わってからやり直す）"
+        # 待ったあとで断らないよう、ほかの deckctl が切り替えかバックアップをしていないかを先に見る。
+        flock -n "$DECK_HOME/.lock" true 9>&- 8>&- || die "ほかの deckctl が切り替えかバックアップをしている"
+        drained=1
+        drain_until_quiet "$minutes" || status=$?
+        case "$status" in
+            0) ;;
+            1) die "今の版をドレインに入れられないので切り替えない（割り込んでよければ --no-drain）" ;;
+            *)
+                if [ "$force" = 1 ]; then
+                    say "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。--force なので割り込んで切り替える（次の版が同じ会話を続ける）"
+                else
+                    drain_release
+                    die "上限の $minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）ので、切り替えをやめた。あとでやり直すか、割り込んでよければ --force"
+                fi
+                ;;
+        esac
+    fi
+    if [ "$drained" = 1 ]; then
+        # 待っている間に定期のバックアップが始まっていれば、終わるのを待つ。
+        exec 9>"$DECK_HOME/.lock"
+        flock -w 900 9 || die "ほかの deckctl が切り替えかバックアップをしているので切り替えない"
+    else
+        take_lock
+    fi
     current="$(active_field version)"
     [ "$current" = "$version" ] && { say "もう $version で動いている"; return 0; }
     # 今の版がいない枠を使う。
@@ -560,7 +619,8 @@ cmd_rollback() {
     [ -f "$DECK_HOME/previous" ] || die "前の版の記録がない"
     previous="$(cat "$DECK_HOME/previous")"
     say "$previous へ戻す"
-    cmd_switch --keep-config "$previous"
+    # 戻すのは急ぐので、ドレインで待たない。
+    cmd_switch --keep-config --no-drain "$previous"
 }
 
 cmd_status() {
@@ -757,6 +817,41 @@ auto_drain_supported() {
     [ -n "$api" ] && curl_api -fsS -m 10 -o /dev/null "http://$api/v2/drain" 2>/dev/null
 }
 
+# 今の版をドレインに入れ、作業中のターンが終わるのを待つ。作業中がなければ入らない。
+#   0: 作業中のターンがない（終わった）。1: ドレインに入れない。2: 上限を過ぎても作業中がある。
+# 入ったドレインは、このスクリプトを抜けるとき（EXIT）に解く。2 のときはドレインに入ったまま返すので、
+# 呼んだ側が切り替える（前の版と一緒にドレインも終わる）か、drain_release で解く。
+# 最後に見た作業中の数を DRAIN_BUSY に残す。
+DRAIN_BUSY=""
+DRAIN_STARTED=""
+drain_until_quiet() { # <上限の分>
+    local minutes="$1" poll="${DECK_AUTO_DRAIN_POLL:-10}" waited_from=$SECONDS until
+    [[ "$poll" =~ ^[1-9][0-9]*$ ]] || die "DECK_AUTO_DRAIN_POLL は 1 以上の整数にする: $poll"
+    DRAIN_BUSY="$(auto_busy_sessions)"
+    [ "$DRAIN_BUSY" = 0 ] && return 0
+    auto_drain start $((minutes * 60 + 600)) || return 1
+    DRAIN_STARTED=1
+    trap 'auto_drain stop || true' EXIT
+    say "ドレインに入った: 作業中のセッション $DRAIN_BUSY 個のターンが終わるのを待つ（上限 $minutes 分。新しいターンはためて、切り替えのあとに渡す）"
+    until=$((SECONDS + minutes * 60))
+    while ((SECONDS < until)); do
+        sleep "$poll"
+        DRAIN_BUSY="$(auto_busy_sessions)"
+        if [ "$DRAIN_BUSY" = 0 ]; then
+            say "作業中のターンが終わった（$((SECONDS - waited_from)) 秒待った）"
+            return 0
+        fi
+    done
+    return 2
+}
+
+# drain_until_quiet で入ったドレインを解く（切り替えをやめたとき）。ためた発言は今の版が渡し始める。
+drain_release() {
+    auto_drain stop || say "ドレインを解けなかった（期限が来れば自然に解ける）"
+    DRAIN_STARTED=""
+    trap - EXIT
+}
+
 # その版のハーネスで小さなエージェントを1つ起こし、1ターンを終えられるかを見る（deck-service
 # --agent-check。docs/release-switch.md の「エージェントで確かめる」）。版のサービスと同じ環境（unit の
 # Environment）で動かす。DECK_AGENT_CHECK=0 で飛ばす。
@@ -825,6 +920,13 @@ cmd_auto() {
     local drain_minutes="${DECK_AUTO_DRAIN_MINUTES:-30}"
     [[ "$drain_minutes" =~ ^[0-9]+$ ]] && ((drain_minutes <= 300)) ||
         die "DECK_AUTO_DRAIN_MINUTES は 0 から 300 までの整数にする: $drain_minutes"
+    local on_timeout="${DECK_AUTO_DRAIN_ON_TIMEOUT:-postpone}"
+    case "$on_timeout" in postpone | interrupt) ;; *)
+        die "DECK_AUTO_DRAIN_ON_TIMEOUT は postpone か interrupt にする: $on_timeout" ;;
+    esac
+    local cooldown="${DECK_AUTO_DRAIN_COOLDOWN_MINUTES:-30}"
+    [[ "$cooldown" =~ ^[0-9]+$ ]] ||
+        die "DECK_AUTO_DRAIN_COOLDOWN_MINUTES は 0 以上の整数にする: $cooldown"
 
     current="$(active_field version)"
     [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）。最初の版は手で入れる"
@@ -866,6 +968,14 @@ cmd_auto() {
     fi
     local short="${commit:0:7}"
 
+    # 前の回で、ドレインの上限を過ぎても作業中だったので見送ったなら、間を置いてからまたドレインする
+    # （ドレインの間は新しいターンを始めないので、続けて入ると作業が止まったままになる）。
+    if [ "$retry" = 0 ] && [ "$last_result" = busy ]; then
+        local postponed
+        postponed="$(auto_state postponed_at)"
+        if [ -n "$postponed" ] && (($(date +%s) - postponed < cooldown * 60)); then return 0; fi
+    fi
+
     # 今の版がドレインを使えるなら、作業中のセッションがあっても版を作って確かめ、切り替えの直前に
     # ドレインで新しいターンをためて、作業中のターンが終わるのを待つ（auto_drain_until_quiet）。
     # DECK_AUTO_DRAIN_MINUTES=0 なら使わない。
@@ -900,28 +1010,44 @@ cmd_auto() {
     # ドレインに入り、作業中のターンが終わるのを待つ。上限を過ぎたら、いままでどおり割り込んで切り替える
     # （次の版が同じ会話を --resume で続ける）。ドレインはこの関数を抜けるとき（切り替えに失敗したときも）
     # 解く。切り替えに成功すれば、前の版と一緒に終わる。
+    # 上限を過ぎても作業中のときは、既定では切り替えを見送り（postpone）、間を置いて次の回にまたドレインする。
+    # 待ち始めから DECK_AUTO_BUSY_HOURS 時間を過ぎたら、割り込んで切り替える。
     auto_drain_until_quiet() {
-        local busy waited_from=$SECONDS until
-        busy="$(auto_busy_sessions)"
-        [ "$busy" = 0 ] && return 0
-        if ! auto_drain start $((drain_minutes * 60 + 600)); then
-            auto_record "$commit" busy "ドレインに入れない" "tries=$((tries - 1))"
-            say "今の版をドレインに入れられないので、$short への切り替えを次の回に回す"
-            return 1
+        local status=0 started now since=""
+        started="$(date +%s)"
+        # 前の回に見送ったときからの待ちを引き継ぐ。古い記録（手で切り替えたあとに残ったものなど）は
+        # 引き継がない（すぐ割り込まないように）。
+        local postponed=""
+        if [ "$last_result" = busy ]; then postponed="$(auto_state postponed_at)"; fi
+        if [ -n "$postponed" ] && ((started - postponed <= (cooldown + drain_minutes) * 60 + 1800)); then
+            since="$(auto_state busy_since)"
         fi
-        trap 'auto_drain stop || true' EXIT
-        say "ドレインに入った: 作業中のセッション $busy 個のターンが終わるのを待つ（上限 $drain_minutes 分。新しいターンはためて、切り替えのあとに渡す）"
-        until=$((SECONDS + drain_minutes * 60))
-        while ((SECONDS < until)); do
-            sleep "${DECK_AUTO_DRAIN_POLL:-10}"
-            busy="$(auto_busy_sessions)"
-            if [ "$busy" = 0 ]; then
-                say "作業中のターンが終わった（$((SECONDS - waited_from)) 秒待った）"
-                return 0
-            fi
-        done
-        say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$busy）。割り込んで切り替える（次の版が同じ会話を続ける）"
-        return 0
+        [ -n "$since" ] || since="$started"
+        drain_until_quiet "$drain_minutes" || status=$?
+        case "$status" in
+            0) return 0 ;;
+            1)
+                auto_record "$commit" busy "ドレインに入れない" "tries=$((tries - 1))" \
+                    "busy_since=$since" "postponed_at=${postponed:-}"
+                say "今の版をドレインに入れられないので、$short への切り替えを次の回に回す"
+                return 1
+                ;;
+        esac
+        now="$(date +%s)"
+        if [ "$on_timeout" = interrupt ]; then
+            say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。割り込んで切り替える（次の版が同じ会話を続ける）"
+            return 0
+        fi
+        if ((now - since >= hours * 3600)); then
+            say "作業中のセッション（$DRAIN_BUSY）が $hours 時間を過ぎても終わらない。割り込んで切り替える（次の版が同じ会話を続ける）"
+            auto_notify "作業を割り込んで切り替えます" "main の $short へ、$hours 時間待っても作業中のセッションがあるので割り込んで切り替える。次の版が同じ会話を続ける。"
+            return 0
+        fi
+        drain_release
+        auto_record "$commit" busy "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）" \
+            "busy_since=$since" "postponed_at=$now" "tries=$((tries - 1))"
+        say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$DRAIN_BUSY）。$short への切り替えを見送り、$cooldown 分あとにまたドレインする（待ち始めから $hours 時間を過ぎたら割り込む）"
+        return 1
     }
 
     git -C "$source" checkout -q --detach "$commit" 9>&- 8>&-
@@ -976,7 +1102,8 @@ cmd_auto() {
         # ドレインで待っている間に、バックアップがロックを取っていれば待つ。
         flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
     fi
-    if ! DECK_DETACHED=1 "$0" switch "$version" >>"$log" 2>&1 9>&- 8>&-; then
+    # ドレインはここまでに済ませた（switch で二度待たない）。
+    if ! DECK_DETACHED=1 "$0" switch --no-drain "$version" >>"$log" 2>&1 9>&- 8>&-; then
         if ! auto_entry_answers "$(active_field version)" 60 >>"$log" 2>&1; then
             auto_record "$commit" failed "切り替えに失敗し、本番が答えない" "version=$version" "tries=$tries"
             auto_notify "本番が答えていません" "$version への切り替えに失敗し、入口が答えない。手で見てください（deckctl status、記録: $log）"
@@ -1003,6 +1130,8 @@ cmd_auto() {
         auto_notify "本番が答えていません" "$version に切り替えたあと${broken}ので $current へ戻したが、入口が答えない。手で見てください（deckctl status、記録: $log）"
         exit 1
     fi
+    # 確かめが通ったことも記録に残す（通らなかったときだけ書くと、確かめたかが分からない）。
+    say "切り替えたあとの確かめが通った（入口が答え、$version の環境で小さなエージェントが1ターンを終えた）" | tee -a "$log"
     auto_record "$commit" ok "$version" "version=$version"
     # deckctl 自身も新しい版にそろえる（読めない形なら置き換えない）。
     local self
@@ -1026,7 +1155,7 @@ main() {
         health) cmd_health "$@" ;;
         backup) cmd_backup "$@" ;;
         auto) cmd_auto "$@" ;;
-        *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+        *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
     esac
 }
 
