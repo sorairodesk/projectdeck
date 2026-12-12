@@ -144,6 +144,21 @@
         ],
         "check_minutes": 60
     },
+    "agent_repos": [
+        {
+            "name": "skills",
+            "path": "/path/to/agent-config-clone",
+            "remote": "git@github.com:owner/agent-config.git",
+            "branch": "main",
+            "plugins": {
+                "example-project": [
+                    "plugins/example"
+                ]
+            },
+            "interval_secs": 300,
+            "keep": 10
+        }
+    ],
     "fix_loop_max_rounds": 5,
     "fix_loop_max_minutes": 120
 }

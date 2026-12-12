@@ -18,6 +18,7 @@
 //!   書ける設定やデータなど）を調べる。`deck-service --check <設定.json>` でも出せる。
 
 mod activity;
+mod agent_config;
 mod agents;
 mod attention;
 mod auth;
