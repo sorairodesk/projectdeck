@@ -3,8 +3,9 @@
 //! # クラウドのエージェントの MCP（[`cloud_router`]）
 //!
 //! config.json の `cloud_mcp.bind`（loopback）で、画面の API とは別に待ち受ける。Tailscale Funnel などの
-//! トンネルの先にするのはこの待ち受けだけで、答えるのは `POST` [`CLOUD_MCP_PATH`] だけ。ほかのパスは
-//! 404 を返すので、画面の API と dot・Duet の MCP は外から届かない。
+//! トンネルの先にするのはこの待ち受けだけで、答えるのは `POST` [`CLOUD_MCP_PATH`] と、窓口の OAuth の道
+//! （`oauth` の module：案内・登録・許可・トークン）だけ。ほかのパスは 404 を返すので、画面の API と
+//! dot・Duet の MCP は外から届かない。
 //!
 //! - `Authorization: Bearer <トークン>` がないか違えば 401。違うトークンが続けば 429。失敗した応答は遅らせる。
 //! - ブラウザのページからの要求（`Origin` のあるもの）は断る。
@@ -48,6 +49,8 @@ use crate::limits::{BodyError, JSON_BODY_MAX, MCP_BODY_MAX, read_limited, shown_
 use crate::mcp_usage::McpServer;
 use crate::service::TokenCheck;
 
+mod oauth;
+
 /// クラウドのエージェントの MCP の入口。
 pub const CLOUD_MCP_PATH: &str = "/mcp-cloud";
 /// クライアントが版を指定しないときに返す、MCP の版。
@@ -58,6 +61,7 @@ const DENY_DELAY: Duration = Duration::from_millis(500);
 pub fn cloud_router(service: Arc<Service>) -> Router {
     Router::new()
         .route(CLOUD_MCP_PATH, post(handle))
+        .merge(oauth::routes())
         .fallback(|| async { StatusCode::NOT_FOUND })
         // 本文は `handle` がトークンを確かめてから読む。extractor で読むルートを足したときの受け皿。
         .layer(axum::extract::DefaultBodyLimit::max(MCP_BODY_MAX))
@@ -78,6 +82,24 @@ async fn handle(State(service): State<Arc<Service>>, headers: HeaderMap, body: B
         .and_then(|value| value.to_str().ok());
     // 窓口のトークン（送り手の名前つき）を先に見る。違えば Track・掲示板のトークンとして確かめる。
     let agent = service.cloud_agent(authorization);
+    // 窓口のトークン（`pda_`）の形で、知らないか期限を過ぎたもの。OAuth のトークンは1時間で切れて
+    // 更新されるので、Track・掲示板のトークンの失敗として数えず（締め出さず）、invalid_token を返す。
+    let stale_agent = agent.is_none()
+        && authorization
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .is_some_and(|token| token.trim().starts_with(crate::service::AGENT_TOKEN_PREFIX));
+    if stale_agent {
+        tokio::time::sleep(DENY_DELAY).await;
+        let challenge = match oauth::resource_metadata(&headers) {
+            Some(url) => format!("Bearer error=\"invalid_token\", resource_metadata=\"{url}\""),
+            None => "Bearer error=\"invalid_token\"".to_owned(),
+        };
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, challenge)],
+        )
+            .into_response();
+    }
     let check = match agent {
         Some(_) => TokenCheck::Ok,
         None => access.check_token(authorization),
@@ -93,7 +115,12 @@ async fn handle(State(service): State<Arc<Service>>, headers: HeaderMap, body: B
                 TokenCheck::Throttled => StatusCode::TOO_MANY_REQUESTS,
                 _ => StatusCode::UNAUTHORIZED,
             };
-            return (status, [(header::WWW_AUTHENTICATE, "Bearer")]).into_response();
+            // OAuth の案内の場所を添える（コネクタはここから Connect の流れを始める）。
+            let challenge = match oauth::resource_metadata(&headers) {
+                Some(url) => format!("Bearer resource_metadata=\"{url}\""),
+                None => "Bearer".to_owned(),
+            };
+            return (status, [(header::WWW_AUTHENTICATE, challenge)]).into_response();
         }
     };
     let body = match read_limited(body, &headers, MCP_BODY_MAX).await {

@@ -18,7 +18,7 @@ use super::*;
 use crate::service::dot_writes::picked_up;
 
 /// 窓口のトークンの頭。
-pub(super) const AGENT_TOKEN_PREFIX: &str = "pda_";
+pub(crate) const AGENT_TOKEN_PREFIX: &str = "pda_";
 /// 残す便りの数。
 pub(super) const MAIL_KEPT: usize = 200;
 /// 便り1通の本文の上限（文字数）。
@@ -70,12 +70,20 @@ pub(super) struct GatewayState {
     /// 送り手ごとに、読んだ便りの番号。
     #[serde(default)]
     pub read_upto: BTreeMap<String, u64>,
+    /// OAuth で登録したクライアント（Claude のコネクタなど）。
+    #[serde(default)]
+    pub clients: Vec<super::oauth::OAuthClient>,
+    /// OAuth で渡したトークン（利用者が Deck で許可したつなぎ）。
+    #[serde(default)]
+    pub grants: Vec<super::oauth::OAuthGrant>,
 }
 
 /// 窓口の状態。
 pub(super) struct Gateway {
     file: PathBuf,
     pub(super) state: Mutex<GatewayState>,
+    /// OAuth の、覚えておくだけで書かないもの（許可を待つ要求と、渡したばかりの code）。
+    pub(super) oauth: Mutex<super::oauth::OAuthMemory>,
 }
 
 /// 送り手の名前が使えるか。英小文字・数字・`-`・`_` の 1〜32 文字。
@@ -117,12 +125,13 @@ impl Gateway {
         Ok(Self {
             file,
             state: Mutex::new(state),
+            oauth: Mutex::default(),
         })
     }
 
     /// 写しを変えて書き、書けたときだけ覚えている状態を置き換える。書くのは錠を持ったままなので、
     /// 書き込みどうしが重ならず、古い写しが新しい中身を上書きすることもない。
-    fn change<T>(
+    pub(super) fn change<T>(
         &self,
         apply: impl FnOnce(&mut GatewayState) -> Result<T, ApiError>,
     ) -> Result<T, ApiError> {
@@ -155,6 +164,13 @@ impl Gateway {
                 found = Some(entry.agent.clone());
             }
         }
+        // OAuth で渡したトークン（期限の内のもの）。
+        for grant in &state.grants {
+            if same(&hashed, &grant.access_sha256) && now < grant.access_expires && found.is_none()
+            {
+                found = Some(grant.agent.clone());
+            }
+        }
         let agent = found?;
         // 最後に使った時刻は覚えておくだけで、ここではファイルに書かない（要求のたびに書かず、
         // 錠の外で古い写しを書き戻すこともない）。ほかの変更を書くときに一緒に残る。
@@ -182,13 +198,19 @@ impl Gateway {
         Ok(token)
     }
 
-    /// 送り手のトークンを取り消す。なかったら `false`。
+    /// 送り手のトークンを取り消す（OAuth でつないだものも）。なかったら `false`。
     pub(super) fn revoke(&self, agent: &str) -> Result<bool, ApiError> {
-        if !lock(&self.state).tokens.iter().any(|t| t.agent == agent) {
-            return Ok(false);
+        {
+            let state = lock(&self.state);
+            if !state.tokens.iter().any(|t| t.agent == agent)
+                && !state.grants.iter().any(|g| g.agent == agent)
+            {
+                return Ok(false);
+            }
         }
         self.change(|state| {
             state.tokens.retain(|t| t.agent != agent);
+            state.grants.retain(|g| g.agent != agent);
             Ok(true)
         })
     }
@@ -276,17 +298,32 @@ impl Gateway {
     /// 設定の API に出す、送り手の一覧（トークンの値は出さない）。
     pub(super) fn agents(&self) -> Value {
         let state = lock(&self.state);
-        let list: Vec<Value> = state
+        let mut list: Vec<Value> = state
             .tokens
             .iter()
             .map(|t| {
                 json!({
                     "agent": t.agent,
+                    "via": "token",
                     "created_at": t.created_at,
                     "last_seen": t.last_seen,
                 })
             })
             .collect();
+        list.extend(state.grants.iter().map(|g| {
+            let client = state
+                .clients
+                .iter()
+                .find(|c| c.client_id == g.client_id)
+                .map(|c| c.name.as_str());
+            json!({
+                "agent": g.agent,
+                "via": "oauth",
+                "client": client,
+                "created_at": g.created_at,
+                "refresh_expires": g.refresh_expires,
+            })
+        }));
         json!(list)
     }
 }
