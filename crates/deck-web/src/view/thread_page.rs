@@ -9,7 +9,7 @@ use crate::sync::Shared;
 use crate::threads;
 use crate::unread;
 use crate::view::load::load;
-use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead, PageTitle};
+use crate::view::parts::{BackLink, Loading, Notice, NoticeKind, PageHead};
 use crate::view::post::PostView;
 use crate::view::thread_chat::ThreadChat;
 use crate::view::time::local_time;
@@ -125,8 +125,10 @@ pub fn ThreadPageView(shared: Shared, thread: ThreadId) -> impl IntoView {
 
     view! {
         <PageHead>
-            <BackLink href=back label="スレッドの一覧へ" />
-            <PageTitle>{move || title.get().unwrap_or_default()}</PageTitle>
+            // 戻るボタンは幅が決まっている（040-page-head.css の --size-back）ので、切れない短い名前にする。
+            <BackLink href=back label="スレッド一覧" />
+            // 題名は長いことが多いので、1行で切らずに2行まで出す（120-threads.css の .thread-title）。
+            <h1 class="crumb thread-title">{move || title.get().unwrap_or_default()}</h1>
         </PageHead>
             {move || loaded.error.get().map(|error| view! { <Notice kind=NoticeKind::Error>{error}</Notice> })}
             {move || {

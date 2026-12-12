@@ -1,7 +1,7 @@
 use deck_api::{
-    AttachmentId, ConfirmDraftRequest, CreateTextThreadRequest, IdempotencyKey, NewThread,
-    ProjectId, SendRequest, ThreadAnchor, ThreadId, ThreadListPage, ThreadPage, ThreadPost,
-    ThreadPostId, ThreadRoute, ThreadSendOutcome, UpdateDraftRequest,
+    AddTextPostRequest, AttachmentId, ConfirmDraftRequest, CreateTextThreadRequest, IdempotencyKey,
+    NewThread, ProjectId, SendRequest, ThreadAnchor, ThreadId, ThreadListPage, ThreadPage,
+    ThreadPost, ThreadPostId, ThreadRoute, ThreadSendOutcome, UpdateDraftRequest,
 };
 use wasm_bindgen::JsCast as _;
 use wasm_bindgen_futures::JsFuture;
@@ -69,6 +69,48 @@ pub async fn create_thread(
     json_call(
         "POST",
         &route::api_path(ThreadRoute::CreateThread, &[&project.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// 起点の発言なしで、企画のチャンネルに題名と最初の投稿だけのスレッドを作る
+/// （`POST /v2/projects/{project}/threads`）。`body` は空でもよい。
+pub async fn create_plain_thread(
+    project: &ProjectId,
+    title: &str,
+    body: &str,
+    key: IdempotencyKey,
+) -> Result<NewThread, ClientError> {
+    let body = json_text(&CreateTextThreadRequest {
+        idempotency_key: key,
+        title: title.into(),
+        body: body.into(),
+        author: None,
+        anchor: None,
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(ThreadRoute::CreateThread, &[&project.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// スレッドに文だけの投稿を足す。Claude は動かさない（`POST /v2/threads/{thread}/posts`）。
+pub async fn add_text_post(
+    thread: &ThreadId,
+    text: &str,
+    key: IdempotencyKey,
+) -> Result<ThreadPost, ClientError> {
+    let body = json_text(&AddTextPostRequest {
+        idempotency_key: key,
+        body: text.into(),
+        author: None,
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(ThreadRoute::AddThreadPost, &[&thread.0]),
         Some(body),
     )
     .await
