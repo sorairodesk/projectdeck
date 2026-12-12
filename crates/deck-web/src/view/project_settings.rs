@@ -72,6 +72,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <HostPanel project=project.get_value() />
                 <DotApprovalPanel shared=shared project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
+                <AddProjectHint />
                 <p class="weak">
                     "Agent のモデルと推論の強さは "
                     <a href=route::MODELS_HREF>"モデルと推論"</a>
@@ -83,6 +84,32 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
         }}
     }
 }
+
+/// 企画の増やし方（#345）。企画はサービスの設定ファイルからしか生まれないので、Web では作れないことと、
+/// 設定ファイルへの足し方を出す。Web から作れるようにするのは別の Issue で扱う。
+#[component]
+fn AddProjectHint() -> impl IntoView {
+    view! {
+        <details class="fold" data-ui="add-project">
+            <summary>"企画を増やすには"</summary>
+            <p class="hint">
+                "企画は、Web からは作れません。サービスの設定ファイル（config.json）の projects に1件足して、サービスを起動し直すと、企画の一覧に出ます。"
+            </p>
+            <pre class="add-project-sample"><code>{ADD_PROJECT_SAMPLE}</code></pre>
+            <p class="hint">
+                "id は英数字と - _ . で書きます。GitHub Project の看板を使う企画は、board（owner と number）も足します。ほかの項目は、リポジトリ直下の config.example.json が見本です。"
+            </p>
+        </details>
+    }
+}
+
+/// [`AddProjectHint`] に出す、projects に足す1件の見本。
+const ADD_PROJECT_SAMPLE: &str = r#"{
+  "id": "my-project",
+  "name": "企画の名前",
+  "column": "todo",
+  "repos": [{ "owner": "リポジトリの持ち主", "name": "リポジトリの名前" }]
+}"#;
 
 /// 企画の Active を切り替える。非アクティブの企画は上のバーの帯から外れ、一覧の後ろに並ぶ。
 #[component]
