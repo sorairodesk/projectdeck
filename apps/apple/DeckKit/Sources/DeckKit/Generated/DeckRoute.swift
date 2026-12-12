@@ -70,6 +70,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getProjectIcon
     case setProjectIcon
     case removeProjectIcon
+    case getBoardDrift
 
     // MARK: - threads
     case listThreads
@@ -192,6 +193,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "get_project_icon"
         case .setProjectIcon: return "set_project_icon"
         case .removeProjectIcon: return "remove_project_icon"
+        case .getBoardDrift: return "get_board_drift"
 
         // MARK: - threads
         case .listThreads: return "list_threads"
@@ -316,6 +318,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "GET"
         case .setProjectIcon: return "POST"
         case .removeProjectIcon: return "POST"
+        case .getBoardDrift: return "GET"
 
         // MARK: - threads
         case .listThreads: return "GET"
@@ -441,6 +444,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "/v2/projects/{project}/icon"
         case .setProjectIcon: return "/v2/projects/{project}/icon"
         case .removeProjectIcon: return "/v2/projects/{project}/icon/remove"
+        case .getBoardDrift: return "/v2/board/drift"
 
         // MARK: - threads
         case .listThreads: return "/v2/projects/{project}/threads"

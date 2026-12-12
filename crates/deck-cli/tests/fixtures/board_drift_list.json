@@ -1,0 +1,53 @@
+{
+  "checked_at": "2026-12-12T19:30:00Z",
+  "drifts": [
+    {
+      "column": "idea",
+      "github": "in_progress",
+      "items": [
+        {
+          "item": {
+            "number": 127,
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          },
+          "source": "status"
+        }
+      ],
+      "project": "project-deck",
+      "title": "dot と Track の型と保存",
+      "track": "tr6a1f0000-0123456789abcdef"
+    },
+    {
+      "column": "idea",
+      "github": "todo",
+      "items": [
+        {
+          "item": {
+            "number": 140,
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          },
+          "source": "status"
+        },
+        {
+          "item": {
+            "number": 140,
+            "repo": {
+              "name": "project-deck",
+              "owner": "example"
+            }
+          },
+          "source": "adopted_label"
+        }
+      ],
+      "project": "project-deck",
+      "title": "看板の復旧",
+      "track": "tr6a1f0001-0123456789abcdef"
+    }
+  ]
+}
