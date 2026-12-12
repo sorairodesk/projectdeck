@@ -11,7 +11,7 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deck_api::{
-    CiState, Column, IssueNumber, PrDetail, PrFile, PrRef, PrState, Priority, ProjectId,
+    CiState, Column, IssueNumber, PrDetail, PrFile, PrOrigin, PrRef, PrState, Priority, ProjectId,
     ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
 };
 use serde::Deserialize;
@@ -27,7 +27,8 @@ const LIST_LIMIT: usize = 1000;
 const GH_EXIT_AUTH: i32 = 4;
 
 const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt";
-const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
+const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,\
+headRefName,isCrossRepository,headRepositoryOwner";
 /// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
 const CI_FIELDS: &str = "number,statusCheckRollup";
 /// 作業セッションの PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
@@ -143,6 +144,21 @@ struct Pr {
     body: String,
     #[serde(default)]
     closing_issues_references: Vec<ClosingReference>,
+    /// 消えたアカウントでは `null`。
+    #[serde(default)]
+    author: Option<Login>,
+    #[serde(default)]
+    head_ref_name: String,
+    #[serde(default)]
+    is_cross_repository: bool,
+    /// head のリポジトリの持ち主。fork が消えていれば `null`。
+    #[serde(default)]
+    head_repository_owner: Option<Login>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Login {
+    login: String,
 }
 
 /// `gh pr view` で読む PR 1つの状態・head・CI。
@@ -310,13 +326,38 @@ fn state_of(number: u32, state: &str, is_draft: bool) -> Result<PrState, SourceE
     }
 }
 
+/// PR の出どころ。head のリポジトリが `repo` と違うか、消えた fork（持ち主が読めない）なら外とみなす。
+fn pr_origin(repo: &RepoRef, pr: &Pr) -> PrOrigin {
+    let same_owner = pr
+        .head_repository_owner
+        .as_ref()
+        .is_some_and(|owner| owner.login.eq_ignore_ascii_case(&repo.owner));
+    PrOrigin {
+        author: pr
+            .author
+            .as_ref()
+            .map(|author| author.login.clone())
+            .unwrap_or_default(),
+        head_branch: pr.head_ref_name.clone(),
+        cross_repository: pr.is_cross_repository || !same_owner,
+    }
+}
+
 /// Issue 番号ごとに、カードに出す PR を1つ選ぶ。
 ///
 /// 「閉じる Issue」の対応を `Refs` より優先し、次に Open、Draft、Merged、Closed の順、
 /// 最後に番号の新しいもの。
+///
+/// fork から出た PR は選ばない。公開のリポジトリでは誰でも fork から `Closes #N` の PR を出せるので、
+/// 選ぶと作業セッションの PR に代わって Track につながり、列も動いてしまう（#319）。Deck の作業
+/// セッションはこのリポジトリのブランチにしか push しないので、作業の PR が fork にあることはない。
 fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceError> {
     let mut best: HashMap<u32, ((bool, u8, u32), PrRef)> = HashMap::new();
     for pr in prs {
+        let origin = pr_origin(repo, pr);
+        if origin.cross_repository {
+            continue;
+        }
         let state = pr_state(pr)?;
         let state_rank = match state {
             PrState::Open => 3,
@@ -346,7 +387,7 @@ fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceErr
                     state,
                     head_sha: pr.head_ref_oid.clone(),
                     ci: None,
-                    origin: None,
+                    origin: Some(origin.clone()),
                 };
                 best.insert(issue, (key, linked));
             }
