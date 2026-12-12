@@ -1477,9 +1477,63 @@ fn launch_spec(
     let mut spec = if role == SessionRole::Chat {
         LaunchSpec::chat(cwd)
     } else {
-        LaunchSpec::work(cwd)
+        // 新しく始めるときも、fork・再開のときも、Deck が worktree を用意したときに記録したブランチを
+        // 渡す（今 checkout されているブランチからは決めない）。別の端末で動くセッションでは
+        // deck-agent が使わない。
+        let push_branch = crate::workspace::push_branch_of(&cwd);
+        let mut spec = LaunchSpec::work(cwd);
+        spec.push_branch = push_branch;
+        spec
     };
     spec.start = start;
     spec.prompt = prompt;
     spec
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 作業用のセッションは、新しく始めるときも再開・fork のときも、今 checkout されているブランチ
+    /// ではなく、Deck が worktree を用意したときに記録したブランチを push してよいブランチとして渡す。
+    #[test]
+    fn work_launches_carry_the_branch_deck_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_path_buf();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        git(&["init", "--quiet", "-b", "feature/x"]);
+        let id = SessionId("s".into());
+        let starts = [
+            StartFrom::New,
+            StartFrom::Resume(id.clone()),
+            StartFrom::Fork(id),
+        ];
+        // 記録がなければ渡さない。
+        for start in starts.clone() {
+            let spec = launch_spec(SessionRole::Work, cwd.clone(), start, None);
+            assert_eq!(spec.push_branch, None);
+        }
+        std::fs::write(
+            cwd.join(".git").join(crate::workspace::PUSH_BRANCH_FILE),
+            "feature/x\n",
+        )
+        .unwrap();
+        // セッションがほかのブランチに移っていても、記録のブランチを渡す（使うかは deck-agent が今の
+        // ブランチと比べて決める）。
+        git(&["checkout", "--quiet", "-b", "anything"]);
+        for start in starts {
+            let spec = launch_spec(SessionRole::Work, cwd.clone(), start, None);
+            assert_eq!(spec.push_branch.as_deref(), Some("feature/x"));
+        }
+        let chat = launch_spec(SessionRole::Chat, cwd.clone(), StartFrom::New, None);
+        assert_eq!(chat.push_branch, None);
+    }
 }

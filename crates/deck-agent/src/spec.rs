@@ -43,6 +43,11 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 13] = [
 /// `sh`）、作業フォルダの外を消せるもの（`rm`、`find`）は入れない。ビルドや試験のコマンド（`cargo`、
 /// `just`）は作業フォルダの中身を実行しうるが、作業用セッションの前提として許す。それ以外は分類器に任せ、通らなければ
 /// 判断待ちになる（待つ上限を過ぎたら Deck が断って先へ進ませる）。
+///
+/// `git push` だけは、Deck が作業のために用意して記録したブランチ（[`LaunchSpec::push_branch`]）を、
+/// 起動のときにも checkout しているときに限り、名前で書いた決まった形を起動のときに足す
+/// （[`crate::own_push_rules`]。サービスの PC で動くセッションだけ）。force の push、ほかのブランチ、
+/// develop・main などの統合ブランチへの push は入らない。
 pub const WORK_TOOLS: [&str; 38] = [
     "Bash(cargo:*)",
     "Bash(just:*)",
@@ -109,6 +114,7 @@ impl LaunchSpec {
             remote: None,
             wait_ports: Vec::new(),
             env: Vec::new(),
+            push_branch: None,
         }
     }
 

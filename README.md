@@ -106,8 +106,8 @@ GitHub の Issue・PR・CI の全件の取得は `works_interval_secs`（秒。�
 | 段階 | 入る操作 |
 |---|---|
 | `read`（読み取り） | 作業フォルダの中の `Read`・`Glob`・`Grep`・`LS`・`NotebookRead`、`BashOutput`、ごく狭い読み取りだけの Bash（`pwd`、作業フォルダの中の `ls`、決まった引数の `git status`・`git diff`・`git log`・`git show`・`git branch`） |
-| `reversible_write`（元に戻せる書き込み） | 作業フォルダの中の `Edit`・`MultiEdit`・`Write`・`NotebookEdit`（下の守る名前を除く）、`TodoWrite`。bot の書き込みでは Track を作る・動かす |
-| `irreversible`（元に戻せない・外へ出る操作） | ほかのすべて。上にない Bash（`;` `&&` `|` `>` `$(` `` ` `` 引用符などシェルが特別に読む文字を1つでも含むものを含む）、`git push`・`gh` の書き込み、`WebFetch`・`WebSearch`（URL や検索語に中身を載せて外へ送れる）、MCP の道具、`ExitPlanMode`、作業フォルダの外のパス、絶対パスでないパス（`~` で始まるもの・相対パス）、`/`・`~` で始まるか `..` を含む `Glob` の `pattern`・`Grep` の `glob`、作業フォルダより下に ASCII でない文字・`~`・`:`・`\` を含む名前か `.`・空白で終わる名前があるパス、守る名前への書き込み、別の端末で動くセッションのパスを持つ操作（リンクの先を確かめられないため）。bot の書き込みでは作業を始める・送る・Issue を作る・マージキューに入れる |
+| `reversible_write`（元に戻せる書き込み） | 作業フォルダの中の `Edit`・`MultiEdit`・`Write`・`NotebookEdit`（下の守る名前を除く）、`TodoWrite`、セッションの自分のブランチだけを origin へ送る決まった形の `git push`（下の「自分のブランチの push」）。bot の書き込みでは Track を作る・動かす |
+| `irreversible`（元に戻せない・外へ出る操作） | ほかのすべて。上にない Bash（`;` `&&` `|` `>` `$(` `` ` `` 引用符などシェルが特別に読む文字を1つでも含むものを含む）、上にない `git push`（引数のない `git push`、force、削除、ほかのブランチ・統合ブランチへの push など）・`gh` の書き込み、`WebFetch`・`WebSearch`（URL や検索語に中身を載せて外へ送れる）、MCP の道具、`ExitPlanMode`、作業フォルダの外のパス、絶対パスでないパス（`~` で始まるもの・相対パス）、`/`・`~` で始まるか `..` を含む `Glob` の `pattern`・`Grep` の `glob`、作業フォルダより下に ASCII でない文字・`~`・`:`・`\` を含む名前か `.`・空白で終わる名前があるパス、守る名前への書き込み、別の端末で動くセッションのパスを持つ操作（リンクの先を確かめられないため）。bot の書き込みでは作業を始める・送る・Issue を作る・マージキューに入れる |
 
 作業フォルダは他人の PR のブランチから作ることもあるので、中のファイルとシンボリックリンクは悪意のある人が置いたものとして扱います。
 
@@ -139,6 +139,18 @@ GitHub の Issue・PR・CI の全件の取得は `works_interval_secs`（秒。�
 `work_permission_mode` との関係：先に Claude Code が `work_permission_mode` と許可の規則（「以後も許可」で覚えたものを含む）で聞くかを決め、Deck に聞いてきた確認にだけ `risk_policy` が効きます。`bypassPermissions` では何も聞いてこず、`auto`（既定）では Claude Code が危ないと見たものだけが届くので、どちらでも `auto` は効かせません。毎回聞く `default` と組み合わせると、読み取りを `auto` にして確認の数を減らせます。会話用のセッションと統括 dot の確認は今までどおりすべて断ります。
 
 bot の書き込みの承認（企画の承認の設定が「手動」のもの）は利用者が決めるもので、段階を添えるだけにし、`risk_policy` にかかわらず自動では答えません。
+
+#### 自分のブランチの push
+
+作業用のセッションは、利用者がいなくても自分の feature ブランチを push して PR へ進めます。自分のブランチは、Deck が作業フォルダ（worktree）を用意したときに作るか選んで記録したブランチです（新しく作る `feature/<slug>`、開いている PR の続きならその PR のブランチ）。記録は worktree の git のフォルダ（clone の `.git/worktrees/<名前>/deck-push-branch`。作業フォルダの外）に置き、セッションを起動・再開・fork するたびに読みます。今 checkout されているブランチからは決めないので、セッションが `git checkout -b` で作ったブランチは自分のブランチになりません。起動・再開のときに記録のブランチを checkout していなければ（別のブランチに移ったまま再開したときなど）、そのセッションには自分のブランチがありません。記録を始める前に作った worktree と、別の端末に作った worktree には記録がなく、push はいつも確認します。
+
+次の名前は記録せず、自分のブランチにもしません：`develop`・`main`・`master`・`trunk`・`HEAD`（大文字と小文字は区別しない）、そのリポジトリの設定の merge 先（`base`）と origin の既定のブランチ（develop から main への PR のように、PR のブランチがこれらのときも）、最初の `/` までが `refs`・`heads`・`tags`・`remotes` の名前（git は push の `heads/develop`・`refs/heads/main` を origin の develop・main と読むため）、ASCII の英数字と `-` `_` `.` `/` 以外を含む名前など。
+
+- サービスの PC で動く作業用のセッションには、起動のときに `git push origin <自分のブランチ>`・`git push -u origin <自分のブランチ>`・`git push --set-upstream origin <自分のブランチ>` を完全一致の許可の規則（`--allowedTools`）として足します。どの `work_permission_mode` でも聞かずに通ります（Deck の判断待ちにはならず、`risk_policy` も効かず、判断待ちの記録も残りません）。元のブランチを名前で書く形だけなので、途中で `git checkout` で別のブランチに移っていても、送るのは自分のブランチだけです
+- Deck に届いた `git push` の確認は、自分のブランチだけを origin の同じ名前へ送る形（`-u`・`--set-upstream` はあってもなくてもよい `git push origin <自分のブランチ>`、今 checkout しているのが自分のブランチのときの `git push origin HEAD`）を `reversible_write` にします。`HEAD` の形は確認のたびに作業フォルダの今のブランチを読み直します
+- 次はいつも `irreversible`（利用者が決める）です：引数のない `git push`（送り先が `push.default` と上流の設定しだい）、`<送るもの>:<送り先>` の形（`HEAD:heads/develop` は origin の develop になるなど、送り先の名前は git が補って読む）、`-f`・`--force`・`--force-with-lease`・`+` で始まる refspec、`--delete`・`-d`・`:` で始まる refspec、`--all`・`--mirror`・`--tags`、ほかの旗（`--no-verify`・`-o` など）、origin 以外の送り先、統合ブランチやほかのブランチ、複数の refspec、`&&`・`;`・`|`・`$(`・`` ` `` などでつないだコマンド
+- 別の端末で動くセッションには規則を足さず、`git push` はいつも `irreversible` です
+- 「origin の同じ名前のブランチにだけ送る」は、git の設定が origin の push の送り先を変えていないあいだだけ成り立ちます。起動のときに `remote.origin.push`・`remote.origin.pushurl`・`url.<base>.pushInsteadOf` のどれかがあるか、`push.default` が `upstream`・`tracking`（`git push origin <ブランチ>` をブランチの上流へ送り、上流は `git branch -u` で確認なしに変えられる）なら（`git config --get-regexp` で、リポジトリ・利用者・システムの設定を見る）、記録があっても自分のブランチを渡さず、push はいつも確認します。設定を読めないときも同じです。`remote.origin.url` と pre-push フックは git の設定に従います。`git config`・`git remote` は確認なしで使えるコマンドに入れておらず、Deck に届けば `irreversible` ですが、起動のあとで設定が変わっても、そのセッションの許可の規則は変わりません
 
 ## 判断待ちの答え方の集計（`GET /v2/attention-stats`）
 
