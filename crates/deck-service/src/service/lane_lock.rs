@@ -310,6 +310,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: lanes.iter().map(|l| (*l).to_string()).collect(),
+            model: None,
         }
     }
 

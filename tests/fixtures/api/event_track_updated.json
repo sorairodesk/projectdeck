@@ -56,6 +56,7 @@
           "origin": "manual"
         }
       ],
+      "model": "opus",
       "priority": "p1",
       "project": "project-deck",
       "tags": [

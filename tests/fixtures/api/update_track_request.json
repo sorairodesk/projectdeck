@@ -1,5 +1,7 @@
 {
+  "clear_model": false,
   "clear_priority": false,
   "column": "in_progress",
-  "idempotency_key": "9b2d6c1e-track-0002"
+  "idempotency_key": "9b2d6c1e-track-0002",
+  "model": "sonnet"
 }

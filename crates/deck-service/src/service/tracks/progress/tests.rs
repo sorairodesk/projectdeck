@@ -61,6 +61,7 @@ fn track(id: &str, column: Column, issue: u32) -> Track {
         after: vec![],
         auto_start: None,
         lanes: vec![],
+        model: None,
     }
 }
 

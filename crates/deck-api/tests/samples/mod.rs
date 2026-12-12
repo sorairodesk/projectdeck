@@ -392,6 +392,7 @@ fn track_card() -> TrackCard {
                 }),
             }),
             lanes: vec!["tracks".into(), "api".into()],
+            model: Some("opus".into()),
         },
         activity: Some(SessionState::WaitingPermission),
         freshness: Freshness::Fresh,

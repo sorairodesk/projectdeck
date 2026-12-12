@@ -14,6 +14,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 
+use crate::check_model;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite};
 use serde_json::{Map, Value, json};
 
@@ -41,6 +42,9 @@ pub(super) enum DotWrite {
         /// 作業で触る区画（`lane_lock.rs`）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lanes: Vec<String>,
+        /// 作業のモデル（`Track::model`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     MoveTrack {
         project: ProjectId,
@@ -165,6 +169,7 @@ struct CreateTrackArgs {
     links: Vec<LinkArg>,
     #[serde(default)]
     lanes: Vec<String>,
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -778,6 +783,9 @@ impl Service {
                 check_links(&state, &project, &links)?;
                 self.check_dot_pr_origins(&state, &project, &links)?;
                 let lanes = lane_lock::checked_lanes(&args.lanes)?;
+                if let Some(model) = &args.model {
+                    check_model(model).map_err(invalid)?;
+                }
                 let column = args.column.unwrap_or(Column::Idea);
                 // Todo・作業中・Preview に作るのは、Idea から上げる（採用する）のと同じ。採用は
                 // 利用者が決めるので、bot からは作れない（`move_track` と同じ。#319 のマージキューの
@@ -803,6 +811,7 @@ impl Service {
                         tags,
                         links,
                         lanes,
+                        model: args.model,
                     }),
                 })
             }
@@ -1328,6 +1337,7 @@ impl Service {
                 tags,
                 links,
                 lanes,
+                model,
             } => {
                 check_links(&state, project, links)?;
                 // この版より前に頼まれ、承認を待っていた書き込みも、採用の列には作らない。
@@ -1343,6 +1353,7 @@ impl Service {
                     priority: *priority,
                     tags: tags.clone(),
                     links: links.clone(),
+                    model: model.clone(),
                     // `once` を通さないので、鍵は使わない。
                     idempotency_key: IdempotencyKey(String::new()),
                 };
@@ -1373,6 +1384,8 @@ impl Service {
                     clear_priority: false,
                     tags: None,
                     idempotency_key: IdempotencyKey(String::new()),
+                    clear_model: false,
+                    model: None,
                 };
                 tracks::updated_track(&state, track, &request, now)?
             }
@@ -1550,6 +1563,7 @@ mod tests {
             tags: Vec::new(),
             links: Vec::new(),
             lanes: Vec::new(),
+            model: None,
         })
         .unwrap();
         let mut edited: Value = serde_json::from_str(&preview).unwrap();

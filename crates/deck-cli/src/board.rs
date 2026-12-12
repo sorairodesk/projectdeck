@@ -260,6 +260,8 @@ pub fn run_take(
             clear_priority: false,
             tags: None,
             idempotency_key: IdempotencyKey(format!("{}-{}", command.key, track.0)),
+            clear_model: false,
+            model: None,
         };
         let moved: Track = post_json(&command.server, &path, &request)?;
         done(&track, Some(&moved));

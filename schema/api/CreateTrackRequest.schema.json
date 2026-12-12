@@ -161,6 +161,13 @@
       },
       "type": "array"
     },
+    "model": {
+      "description": "作業セッションに使うモデル（[`Track::model`]）。省けば継承。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "priority": {
       "anyOf": [
         {

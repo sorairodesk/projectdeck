@@ -170,6 +170,10 @@ pub struct Track {
     /// 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lanes: Vec<String>,
+    /// この Track の作業セッションに使うモデル（`claude --model`、[`crate::AgentDefaults::models`] の
+    /// どれか）。省けば継承（企画の設定、役割の既定の順）。作業を始める要求に書いたモデルが先。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。
@@ -258,6 +262,9 @@ pub struct CreateTrackRequest {
     /// 手で付けたもの（[`LinkOrigin::Manual`]）になる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<TrackItem>,
+    /// 作業セッションに使うモデル（[`Track::model`]）。省けば継承。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub idempotency_key: IdempotencyKey,
 }
 
@@ -278,6 +285,12 @@ pub struct UpdateTrackRequest {
     /// あれば、タグ全体を置き換える。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<Tag>>,
+    /// 作業セッションに使うモデル（[`Track::model`]）を変える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// モデルを外して継承に戻す。`model` と一緒には指定できない。
+    #[serde(default)]
+    pub clear_model: bool,
     pub idempotency_key: IdempotencyKey,
 }
 
@@ -603,6 +616,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         };
         let mut cards = vec![TrackCard {
             open_attention: 2,

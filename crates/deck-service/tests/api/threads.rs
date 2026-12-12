@@ -580,6 +580,7 @@ async fn a_track_channel_thread_starts_a_session_and_resumes_it() {
         after: vec![],
         auto_start: None,
         lanes: vec![],
+        model: None,
     };
     store
         .commit(at(T0), vec![DeckEvent::TrackUpdated(track)])

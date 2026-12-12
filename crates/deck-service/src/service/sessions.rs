@@ -627,21 +627,52 @@ impl Service {
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = run.and_then(DeviceSettings::remote_host);
-        let project = {
+        let (project, track_model) = {
             let state = lock(&self.inner).store.state()?;
-            project_of(primary, &state.tracks)
+            let project = project_of(primary, &state.tracks)
                 .map(|id| {
                     let target = SettingsTarget::Project(id.clone());
                     Chosen::saved(&state.agent_settings, &target)
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // 作業用のセッションは、紐づけた Track が選んだモデル（#308）。手で始めても、自動で始めても
+            // 同じ。作業だけに紐づけて始めたときは、その作業の Issue をつないだ Track のモデルを使う。会話用は
+            // Track のモデルを使わない。
+            let track_of = |target: &BindingTarget| match target {
+                BindingTarget::Track(id) => state.tracks.iter().find(|t| &t.id == id),
+                BindingTarget::Work(work) => state.tracks.iter().find(|t| {
+                    t.archived_at.is_none()
+                        && t.project == work.project
+                        && t.links.iter().any(|link| match &link.item {
+                            TrackItem::Issue(item) => {
+                                item.number() == work.issue
+                                    && super::dot_writes::same_repo(item.repo(), &work.repo)
+                            }
+                            _ => false,
+                        })
+                }),
+                BindingTarget::Project(_) => None,
+            };
+            let tracks = targets
+                .iter()
+                .filter(|t| matches!(t, BindingTarget::Track(_)));
+            let works = targets
+                .iter()
+                .filter(|t| matches!(t, BindingTarget::Work(_)));
+            let track_model = match role {
+                SessionRole::Work => tracks.chain(works).find_map(track_of),
+                _ => None,
+            }
+            .and_then(|track| track.model.clone());
+            (project, track_model)
         };
-        // 企画が選んだハーネスの既定は、起動の要求・企画の設定より後、役割の既定より先。
+        // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
         let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
         let defaults = harness.as_ref().map(|h| &h.harness);
         let model = own
             .model
             .clone()
+            .or(track_model)
             .or(project.model)
             .or_else(|| defaults.and_then(|h| h.work_model.clone()));
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));

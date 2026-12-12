@@ -313,6 +313,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         })];
         // 作業と Track の両方に紐づいていれば、Track のチャンネルにする。
         let both = [to_work[0].clone(), to_track[0].clone()];

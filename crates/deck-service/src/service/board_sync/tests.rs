@@ -165,6 +165,7 @@ impl Harness {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         };
         let mut inner = lock(&self.service.inner);
         self.service
@@ -839,6 +840,8 @@ fn the_drift_lists_the_status_and_the_adopted_label_until_taken() {
                 clear_priority: false,
                 tags: None,
                 idempotency_key: IdempotencyKey("take".into()),
+                clear_model: false,
+                model: None,
             },
         )
         .unwrap();
@@ -960,6 +963,8 @@ impl Harness {
                     clear_priority: false,
                     tags: None,
                     idempotency_key: IdempotencyKey(key.into()),
+                    clear_model: false,
+                    model: None,
                 },
             )
             .unwrap();
@@ -1031,6 +1036,8 @@ fn an_idea_track_keeps_a_label_put_on_github() {
                 clear_priority: false,
                 tags: None,
                 idempotency_key: IdempotencyKey("title".into()),
+                clear_model: false,
+                model: None,
             },
         )
         .unwrap();
