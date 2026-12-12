@@ -65,8 +65,24 @@ pub fn DeviceMenu() -> impl IntoView {
             }
         });
     };
+    // 端末が1台もないときも見出しを出し、足す方法を書く（#356）。
+    let none = move || {
+        devices
+            .data
+            .with(|list| list.as_ref().is_some_and(|l| l.devices.is_empty()))
+            .then(|| {
+                view! {
+                    <section aria-label="開発に使う端末" data-ui="devices-none">
+                        <h2>"開発に使う端末"</h2>
+                        <p class="hint">
+                            "まだありません。サービスの設定（config.json）の devices に端末を足すと、ここで開発に使うかを切り替えられます。それまで作業はサービスの PC で動きます。"
+                        </p>
+                    </section>
+                }
+            })
+    };
     view! {
-        <Show when=move || devices.data.with(|list| list.as_ref().is_some_and(|l| !l.devices.is_empty()))>
+        <Show when=move || devices.data.with(|list| list.as_ref().is_some_and(|l| !l.devices.is_empty())) fallback=none>
             <section aria-label="開発に使う端末">
                 <h2>"開発に使う端末"</h2>
                 <For

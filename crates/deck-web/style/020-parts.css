@@ -98,6 +98,19 @@ select, .draft-text {
 }
 a.plate:hover { text-decoration: none; border-color: var(--tone); }
 
+/* 横に送れる欄（.scroll-x）：送れる側の端に薄い影を出し、はみ出しに気づけるようにする（#336・#367）。
+   影は欄の下地（--scroll-cover）で覆って、端まで送ると消える。欄の下地が違うときは --scroll-cover を変える */
+.scroll-x {
+  --scroll-cover: var(--surface-page);
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--scroll-cover) 30%, transparent) left center / calc(var(--space-6) * 2) 100% no-repeat local,
+    linear-gradient(to left, var(--scroll-cover) 30%, transparent) right center / calc(var(--space-6) * 2) 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--line-strong), transparent) left center / var(--space-5) 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--line-strong), transparent) right center / var(--space-5) 100% no-repeat scroll;
+  background-color: var(--scroll-cover);
+}
+
 /* 列の見出し（deck-ui の column_heading）：色の丸、名前、件数、下の線 */
 :where(.column-heading) { --tone: var(--info); }
 .column-heading {
