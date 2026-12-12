@@ -19,7 +19,7 @@
 //! 待たない。別のスレッドの結果を [`Jobs`] に残し、次の回の定期の処理が受け取って記録する。記録は
 //! 保存するので、サービスを入れ替えても同じ head を読み直さない（途中だった件だけやり直す）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_agent::{
     MAX_REVIEW_DIFF_CHARS, PrReviewRequest, PrReviewer, PrVerdict, escaped_review_len,
@@ -65,6 +65,10 @@ pub(crate) struct Jobs {
     /// PR ごとの、最後に通した head の変更の指紋（[`super::prechecks::change_print`]）。メモリだけに持つ
     /// ので、サービスを入れ替えたあとの最初の新しい head は読み直す。
     passed: HashMap<(String, u32), u64>,
+    /// リポジトリごとの、GitHub から読んだ開いている PR（Draft を含む）の番号。定期の処理が読むたびに
+    /// 置き換える。応答に出す終わったレビューを、PR が開いているかで分けるのに使う。まだ読んでいない
+    /// リポジトリは、開いている PR がないものとして扱う。
+    open_prs: HashMap<String, HashSet<u32>>,
 }
 
 /// 仕事を受け取った結果。
@@ -274,6 +278,24 @@ impl MergeQueue {
     }
 
     /// 開いている PR の今の head でなくなった結果と Draft の記録を捨てる（動いているものは残す）。
+    /// 開いている PR の番号を覚え直す（Merged と Closed は含めない）。
+    fn remember_open(&self, repo: &RepoRef, open: &[QueuePr]) {
+        let numbers = open
+            .iter()
+            .filter(|pr| matches!(pr.state, PrState::Open | PrState::Draft))
+            .map(|pr| pr.number)
+            .collect();
+        self.jobs().open_prs.insert(repo_key(repo), numbers);
+    }
+
+    /// 覚えている開いている PR に `pr` があるか。
+    pub(in crate::service) fn is_open_pr(&self, pr: &GitHubItem) -> bool {
+        let jobs = self.jobs();
+        jobs.open_prs
+            .get(&repo_key(pr.repo()))
+            .is_some_and(|open| open.contains(&pr.number().0))
+    }
+
     fn forget_stale_jobs(&self, repo: &RepoRef, open: &[QueuePr]) {
         let name = repo_key(repo);
         let current = |number: u32, sha: &str| {
@@ -291,9 +313,8 @@ impl MergeQueue {
     }
 }
 
-/// 応答に出すレビュー：PR ごとに一番新しい件のうち、続いている件と差し戻した件のすべてと、終わった件の
-/// 新しいもの（[`deck_api::PR_REVIEW_RECENT`] 件まで）。
-pub(in crate::service) fn visible_reviews(reviews: Vec<PrReview>) -> Vec<PrReview> {
+/// PR ごとに一番新しい件だけにする。
+fn latest_reviews(reviews: Vec<PrReview>) -> Vec<PrReview> {
     let mut latest: Vec<PrReview> = Vec::new();
     for review in reviews {
         match latest
@@ -304,12 +325,28 @@ pub(in crate::service) fn visible_reviews(reviews: Vec<PrReview>) -> Vec<PrRevie
             None => latest.push(review),
         }
     }
-    let (open, mut finished): (Vec<_>, Vec<_>) = latest
+    latest
+}
+
+/// 応答に出すレビュー：PR ごとに一番新しい件のうち、続いている件と差し戻した件のすべてと、開いている PR
+/// （`is_open`）の件のすべて、それ以外（merge・close 済み）の終わった件の企画ごとに新しいもの
+/// （[`deck_api::PR_REVIEW_RECENT`] 件まで）。長く待つ PR の件が、ほかの PR の件に押し出されて消えない。
+pub(in crate::service) fn visible_reviews(
+    reviews: Vec<PrReview>,
+    is_open: impl Fn(&GitHubItem) -> bool,
+) -> Vec<PrReview> {
+    let (mut shown, mut finished): (Vec<_>, Vec<_>) = latest_reviews(reviews)
         .into_iter()
-        .partition(|r| r.state.is_active() || r.state == PrReviewState::Declined);
+        .partition(|r| r.state.is_active() || r.state == PrReviewState::Declined || is_open(&r.pr));
     finished.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
-    finished.truncate(deck_api::PR_REVIEW_RECENT);
-    open.into_iter().chain(finished).collect()
+    let mut per_project: HashMap<ProjectId, usize> = HashMap::new();
+    finished.retain(|r| {
+        let count = per_project.entry(r.project.clone()).or_default();
+        *count += 1;
+        *count <= deck_api::PR_REVIEW_RECENT
+    });
+    shown.extend(finished);
+    shown
 }
 
 /// 看板のカードに出すバッジ。キューに入る前の、続いている件と差し戻した件だけ。
@@ -358,6 +395,7 @@ impl Service {
         open: Vec<QueuePr>,
     ) -> Result<(), QueueError> {
         queue.forget_stale_jobs(&config.repo, &open);
+        queue.remember_open(&config.repo, &open);
         let now = self.clock.now();
         if config.agent_review {
             self.close_stale_reviews(config, &open, now)?;
@@ -536,7 +574,8 @@ impl Service {
         now: Timestamp,
     ) -> Result<(), StoreError> {
         let reviews = self.review_records()?;
-        let latest = visible_reviews(reviews);
+        // 閉じる対象は続いている件と差し戻しだけなので、終わった件の絞り込みは要らない。
+        let latest = latest_reviews(reviews);
         for mut review in latest {
             if !same_repo(review.pr.repo(), &config.repo) || review.base != config.base {
                 continue;
@@ -557,5 +596,90 @@ impl Service {
             self.save_review(&review)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn review(project: &str, number: u32, state: PrReviewState, at: i64) -> PrReview {
+        let time = Timestamp::from_unix_secs(at).unwrap();
+        PrReview {
+            id: PrReviewId(format!("rv-{project}-{number}")),
+            project: ProjectId(project.into()),
+            pr: GitHubItem::new(
+                RepoRef {
+                    owner: "o".into(),
+                    name: project.into(),
+                },
+                IssueNumber(number),
+            ),
+            title: String::new(),
+            url: String::new(),
+            base: "develop".into(),
+            head_sha: "h".into(),
+            state,
+            review: None,
+            judgment: None,
+            entry: None,
+            message: None,
+            started_at: time,
+            updated_at: time,
+        }
+    }
+
+    fn numbers(reviews: &[PrReview], project: &str) -> Vec<u32> {
+        let mut found: Vec<u32> = reviews
+            .iter()
+            .filter(|r| r.project.0 == project)
+            .map(|r| r.pr.number().0)
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn open_prs_are_always_shown_and_closed_ones_are_capped_per_project() {
+        let limit = deck_api::PR_REVIEW_RECENT as u32;
+        let mut reviews = Vec::new();
+        // 企画 a：#1 は古いが開いている。#2〜 は終わって閉じた PR。
+        reviews.push(review("a", 1, PrReviewState::Enqueued, 0));
+        for n in 2..(limit + 4) {
+            reviews.push(review("a", n, PrReviewState::Enqueued, i64::from(n)));
+        }
+        // 企画 b：閉じた PR が少しだけ。企画 a が多くても押し出されない。
+        reviews.push(review("b", 1, PrReviewState::Closed, 1));
+        reviews.push(review("b", 2, PrReviewState::Enqueued, 2));
+        let shown = visible_reviews(reviews, |pr| pr.number().0 == 1 && pr.repo().name == "a");
+        let a = numbers(&shown, "a");
+        // 開いている #1 と、閉じた PR の新しい `limit` 件。
+        assert_eq!(a.len(), limit as usize + 1);
+        assert!(a.contains(&1));
+        assert!(!a.contains(&2), "古い閉じた件は切る: {a:?}");
+        assert!(a.contains(&(limit + 3)));
+        assert_eq!(numbers(&shown, "b"), [1, 2]);
+    }
+
+    #[test]
+    fn active_and_declined_reviews_are_never_cut() {
+        let limit = deck_api::PR_REVIEW_RECENT as u32;
+        let mut reviews: Vec<PrReview> = (1..=limit * 2)
+            .map(|n| review("a", n, PrReviewState::Declined, 0))
+            .collect();
+        reviews.extend((1..=3).map(|n| review("a", 100 + n, PrReviewState::Held, 0)));
+        let shown = visible_reviews(reviews, |_| false);
+        assert_eq!(shown.len(), limit as usize * 2 + 3);
+    }
+
+    #[test]
+    fn only_the_latest_review_of_a_pr_is_kept() {
+        let reviews = vec![
+            review("a", 1, PrReviewState::Closed, 1),
+            review("a", 1, PrReviewState::Reviewing, 2),
+        ];
+        let shown = visible_reviews(reviews, |_| false);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].state, PrReviewState::Reviewing);
     }
 }

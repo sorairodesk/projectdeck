@@ -105,5 +105,5 @@ impl PrReview {
     }
 }
 
-/// [`crate::StateSnapshot::pr_reviews`] に入れる、終わった件の数。
+/// [`crate::StateSnapshot::pr_reviews`] に入れる、merge・close 済みの PR の終わった件の数（企画ごと）。
 pub const PR_REVIEW_RECENT: usize = 10;
