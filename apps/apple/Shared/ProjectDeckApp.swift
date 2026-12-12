@@ -12,12 +12,6 @@ struct ProjectDeckApp: App {
         WindowGroup {
             RootView()
         }
-        #if os(macOS)
-            // Orca の窓は Deck 本体と別のウィンドウにする。
-            Window("Orca", id: OrcaWindowRoot.windowID) {
-                OrcaWindowRoot()
-            }
-        #endif
     }
 }
 
@@ -44,16 +38,12 @@ enum SettingsKey {
 /// モデルを持ち、前面にある間だけサービスから受け続ける。
 struct ModelHost: View {
     @State var model: DeckModel
-    /// Orca の窓の状態。Deck の一覧の案内と、iPhone の Orca タブで使う。
-    @State var orca: OrcaModel
     @State var network = NetworkWatcher()
     @State var attempt = 0
     @Environment(\.scenePhase) var scenePhase
 
     init(settings: ServerSettings) {
-        let (model, orcaCache) = Self.makeModel(settings)
-        _model = State(initialValue: model)
-        _orca = State(initialValue: OrcaModel(client: settings.orcaClient(), cache: orcaCache))
+        _model = State(initialValue: Self.makeModel(settings))
     }
 
     private struct RunKey: Equatable {
@@ -67,7 +57,6 @@ struct ModelHost: View {
             content.environment(\.deckNow, context.date)
         }
         .environment(model)
-        .environment(orca)
         .task(id: RunKey(active: scenePhase != .background, saver: model.saver, attempt: attempt)) {
             if scenePhase != .background {
                 await model.run()
@@ -107,26 +96,23 @@ struct ModelHost: View {
         Binding(get: { model.notice != nil }, set: { if !$0 { model.notice = nil } })
     }
 
-    private static func makeModel(_ settings: ServerSettings) -> (DeckModel, OrcaOverviewCache?) {
+    private static func makeModel(_ settings: ServerSettings) -> DeckModel {
         if settings.usesSample {
-            return (DeckModel(client: SampleTransport.client(), isSample: true), nil)
+            return DeckModel(client: SampleTransport.client(), isSample: true)
         }
         // 設定の画面は読める接続先だけを保存する。まだ入れていなければ届かない場所につなぎ、オフラインと出す。
         let url = ServerSettings.url(from: settings.address) ?? ServerSettings.fallbackURL
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         var snapshotCache: SnapshotCache?
         var tagsCache: MessageTagsCache?
-        var orcaCache: OrcaOverviewCache?
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             snapshotCache = SnapshotCache(directory: directory, server: url)
             tagsCache = MessageTagsCache(directory: directory, server: url)
-            orcaCache = OrcaOverviewCache(directory: directory, server: url)
         } catch {}
-        let model = DeckModel(
+        return DeckModel(
             client: settings.client(),
             cache: snapshotCache,
             messageTagsCache: tagsCache)
-        return (model, orcaCache)
     }
 }

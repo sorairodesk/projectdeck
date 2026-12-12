@@ -5,7 +5,6 @@ mod devices;
 mod dot;
 mod ideas;
 mod merge_queue;
-mod orca;
 mod projects;
 mod reports;
 mod sessions;
@@ -37,7 +36,6 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     schemas.extend(tracks::root_schemas());
     schemas.extend(devices::root_schemas());
     schemas.extend(merge_queue::root_schemas());
-    schemas.extend(orca::root_schemas());
     schemas.extend(ui_pick::root_schemas());
     schemas.extend(vault::root_schemas());
     schemas
@@ -167,16 +165,6 @@ fn lower_camel(snake: &str) -> String {
         }
     }
     out
-}
-
-/// `orca_routes.json`。Orca の窓のルート。
-pub fn orca_routes() -> Value {
-    Value::Array(
-        OrcaRoute::ALL
-            .iter()
-            .map(|route| json!({ "name": route.name(), "method": route.method(), "path": route.path() }))
-            .collect(),
-    )
 }
 
 fn at(text: &str) -> Timestamp {
@@ -672,7 +660,6 @@ pub fn cases() -> Vec<Case> {
     cases.extend(tracks::cases());
     cases.extend(devices::cases());
     cases.extend(merge_queue::cases());
-    cases.extend(orca::cases());
     cases.extend(ui_pick::cases());
     cases.extend(vault::cases());
     cases

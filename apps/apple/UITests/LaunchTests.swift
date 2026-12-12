@@ -15,7 +15,7 @@ final class LaunchTests: XCTestCase {
         let tabs = app.tabBars.firstMatch
         XCTAssertTrue(tabs.waitForExistence(timeout: 15), "下のタブが出ない")
 
-        // タブが6つあるので、iPhone では後ろのタブが「その他」にまとまる。前の2つだけ確かめる。
+        // 前の2つのタブだけ確かめる。
         for name in ["Deck", "Agent"] {
             let button = tabs.buttons[name]
             XCTAssertTrue(button.waitForExistence(timeout: 5), "\(name) のタブがない")

@@ -167,7 +167,19 @@ pub fn examine_with(config: &FileConfig, config_path: &Path, fs: &dyn Inspect) -
     check_permission_modes(config, &mut findings);
     check_host_names(config, &mut findings);
     check_tailscale_identity(config, &mut findings);
+    check_old_orca(config, &mut findings);
     findings
+}
+
+/// 古い Orca の窓の設定。窓はなくなったので、`program` と `allow` は何も変えない。
+fn check_old_orca(config: &FileConfig, findings: &mut Vec<Finding>) {
+    if config.orca.as_ref().is_some_and(|orca| orca.has_unused()) {
+        findings.push(Finding::warn(
+            "orca の program と allow はもう使わない（Orca の窓はなくなった）。除く範囲は \
+             exclude_dirs と exclude_bots に書く"
+                .into(),
+        ));
+    }
 }
 
 /// Tailscale Serve の利用者の見出しで通す設定（#148）の組み合わせ。見出しを信じるのは確かに loopback の
@@ -548,6 +560,25 @@ mod tests {
         for finding in findings.iter().chain(&no_token) {
             assert!(!finding.message.contains("  "), "{:?}", finding.message);
         }
+    }
+
+    #[test]
+    fn old_orca_window_settings_warn() {
+        let with = |extra: serde_json::Value| {
+            levels(&examine_with(
+                &config(extra),
+                Path::new("/etc/deck.json"),
+                &none(),
+            ))
+        };
+        assert_eq!(
+            with(serde_json::json!({"orca": {"exclude": ["/x"], "exclude_bots": ["b"]}})),
+            []
+        );
+        assert_eq!(
+            with(serde_json::json!({"orca": {"program": "/opt/orca"}})),
+            [Level::Warn]
+        );
     }
 
     #[test]
