@@ -60,3 +60,7 @@
 .up-host { display: contents; }
 .up-band[hidden], .up-panel[hidden], .up-panel [hidden] { display: none !important; }
 
+
+/* セッションの見出しの下：モデル・端末・使用量などと、紐づく企画と作業へのリンク */
+.session-facts { margin: 0; overflow-wrap: anywhere; }
+.session-place { margin: 0; display: flex; flex-wrap: wrap; gap: var(--space-4); font-size: var(--text-sm); }

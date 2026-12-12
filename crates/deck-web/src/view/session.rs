@@ -13,6 +13,7 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::agent_list;
 use crate::attach;
 use crate::base::DataMode;
 use crate::chat::{self, PAGE_LIMIT};
@@ -33,7 +34,7 @@ use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
-use crate::view::time::{local_time, now};
+use crate::view::time::{local_time, now, utc_offset_secs};
 use crate::view::unread as reads;
 
 /// 観測しているだけのセッションの会話を取り直す間隔。発言の出来事が届かないので、自分で取る。
@@ -631,24 +632,21 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     }
 }
 
-/// 戻る先、名前、役割、状態。作業に紐づくセッションは、その作業の画面へ戻る。
+/// 戻る先、名前、役割、状態と、モデル・推論の強さ・端末・最後の観測・使用量・紐づく作業。
+/// 作業に紐づくセッション（Track につながった Issue を含む）は、その作業の画面へ戻る。
 #[component]
 fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
-    let back = Memo::new(move |_| {
+    let place = Memo::new(move |_| {
         let id = info.with(|i| i.as_ref().map(|i| i.session.id.clone()))?;
-        shared.snapshot.with(|s| {
-            s.as_ref()?.bindings.iter().find_map(|binding| {
-                match (&binding.target, binding.session == id) {
-                    (BindingTarget::Work(work), true) => Some(work.clone()),
-                    _ => None,
-                }
-            })
-        })
+        shared
+            .snapshot
+            .with(|s| s.as_ref().map(|s| agent_list::place_of(s, &id)))
     });
+    let back = Memo::new(move |_| place.with(|p| p.as_ref().and_then(|p| p.work.clone())));
     view! {
         <PageHead>
             {move || match back.get() {
-                Some(work) => view! {
+                Some((work, _)) => view! {
                     <a class="button" href=route::work_href(&work)>{format!("← #{} へ", work.issue.0)}</a>
                 }
                 .into_any(),
@@ -658,13 +656,30 @@ fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
         {move || info.get().map(|info| {
             let role = chat::role_label(info.session.role);
             let name = info.session.name.clone().unwrap_or_else(|| format!("{role}の会話"));
+            let facts = agent_list::session_facts(&info.session, now(), utc_offset_secs()).join("・");
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
                     <Chip>{role}</Chip>
                     <Chip>{info.state_label()}</Chip>
                 </div>
+                <p class="meta session-facts" data-ui="session-facts">{facts}</p>
             }
+        })}
+        {move || place.get().and_then(|p| {
+            (p.project.is_some() || p.work.is_some()).then_some((p.project, p.work))
+        }).map(|(project, work)| view! {
+            <p class="session-place" data-ui="session-place">
+                {project.map(|(id, name)| view! { <a href=route::works_href(&id)>{name}</a> })}
+                {work.map(|(work, title)| {
+                    let label = if title.is_empty() {
+                        format!("#{}", work.issue.0)
+                    } else {
+                        format!("#{} {title}", work.issue.0)
+                    };
+                    view! { <a href=route::work_href(&work)>{label}</a> }
+                })}
+            </p>
         })}
     }
 }
