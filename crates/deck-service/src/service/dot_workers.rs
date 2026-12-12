@@ -367,6 +367,11 @@ impl DotWorkers {
         }
     }
 
+    /// 止まったことを、まだ dot に知らせていないセッションか。
+    pub(crate) fn is_recorded(&self, session: &SessionId) -> bool {
+        self.interrupted.contains(session) || self.stopped_idle.contains(session)
+    }
+
     pub(crate) fn has_interrupted(&self) -> bool {
         !self.interrupted.is_empty() || !self.stopped_idle.is_empty()
     }
@@ -600,7 +605,11 @@ impl Service {
             let (milestone, open_pr) = if idle {
                 // ターンの途中ではないので続きは頼まない。PR が merge・close で済んでいれば作業は終わっている
                 // ので知らせない。開いた PR の結果を待っているなら数えるだけにし、PR がなければ知らせる。
-                if state.as_ref().is_some_and(|s| pr_finished(s, &session)) {
+                // Track が Done かしまわれた作業も、続きを頼まれることはなく、あとで終わった扱いにする
+                // （`settle.rs`）ので知らせない。
+                if state.as_ref().is_some_and(|s| {
+                    pr_finished(s, &session) || super::settle::work_finished(s, &session)
+                }) {
                     continue;
                 }
                 let open_pr = state.as_ref().is_some_and(|s| has_open_pr(s, &session));

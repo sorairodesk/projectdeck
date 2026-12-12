@@ -1,0 +1,330 @@
+//! 前の実行のもの（`Unknown`）のまま残った作業セッションのうち、もう終わった作業のものを終わった
+//! （`Done`）扱いにする（#378）。
+//!
+//! サービスを再起動すると、Deck が持っていたセッションは `Unknown` になる
+//! （`Service::forget_owned_processes`、`Service::keep_resumable`）。送れば `--resume` で同じ会話を
+//! 起こし直せる（`revive.rs`）ので、続きのある作業はそのまま `Unknown` に残す。`Unknown` は
+//! 「前の実行で止まり、送れば再開する」の意味でコード全体に使われている（`resumable`、送り先の
+//! 起こし直し、順番待ちの発言）。`Interrupted` は「プロセスが生きていてターンを止めた」の意味で
+//! 数えられている（ホストごとの作業の数、worktree を戻せるか）ので、プロセスのないセッションには使わない。
+//!
+//! 前は、作業が終わったあとも `Unknown` が「その他」に溜まり続け（本番で23件）、どれが続きのある作業か
+//! 分からなかった。ここでは、作業が終わったと確かに言えるセッションだけを `Done` にする。`Done` は
+//! 戻せない（再開できず、PR の知らせも届かず、worktree も片付けの対象になる）ので、迷うものは残す。
+//!
+//! - 終わった：開いた PR がなく、紐づいた Track がすべて Done の列にあるかしまわれている。Track に
+//!   紐づかず作業（Issue）にだけ紐づくものは、その PR がすべて merge 済み。
+//! - close された PR は、作り直しのことがあるので終わりと見なさない。
+//! - ランタイムが持つもの、前の実行のプロセスがまだ残るもの、順番待ちの発言があるもの、止まったことを
+//!   dot にまだ知らせていないもの（`report_interrupted_workers` が続きを頼むか知らせる）は触らない。
+
+use deck_agent::AgentRuntime;
+use deck_api::*;
+use deck_store::{QueueTarget, StoredState};
+
+use super::revive::previous_process_running;
+use super::{Service, lock};
+
+/// 前の実行のもののまま残った作業セッションのうち、終わった作業のもの。`skip` が true のものは除く。
+pub(super) fn settle(state: &StoredState, skip: &dyn Fn(&AgentSession) -> bool) -> Vec<SessionId> {
+    state
+        .sessions
+        .iter()
+        .filter(|session| {
+            session.state == SessionState::Unknown
+                && session.role == Some(SessionRole::Work)
+                && matches!(session.ownership, Ownership::Owned(_))
+        })
+        .filter(|session| !skip(session) && work_finished(state, &session.id))
+        .map(|session| session.id.clone())
+        .collect()
+}
+
+/// セッションの作業が終わっているか。止まった作業を dot に知らせるかの判断にも使う（`dot_workers.rs`）。
+pub(super) fn work_finished(state: &StoredState, session: &SessionId) -> bool {
+    if super::dot_workers::has_open_pr(state, session) {
+        return false;
+    }
+    let tracks: Vec<&Track> = state
+        .tracks
+        .iter()
+        .filter(|track| super::tracks::track_session_ids(track, &state.bindings).contains(session))
+        .collect();
+    if !tracks.is_empty() {
+        return tracks
+            .iter()
+            .all(|track| track.column == Column::Done || track.archived_at.is_some());
+    }
+    let prs: Vec<&PrRef> = state
+        .bindings
+        .iter()
+        .filter(|b| &b.session == session)
+        .filter_map(|b| match &b.target {
+            BindingTarget::Work(work) => Some(work),
+            BindingTarget::Track(_) | BindingTarget::Project(_) => None,
+        })
+        .filter_map(|work| state.works.iter().find(|w| &w.work == work))
+        .filter_map(|w| w.pr.as_ref())
+        .collect();
+    !prs.is_empty() && prs.iter().all(|pr| pr.state == PrState::Merged)
+}
+
+impl Service {
+    /// 前の実行のもののまま残った、終わった作業のセッションを終わった扱いにする。定期整理から、
+    /// `runtime` のロックを持ったまま、`report_interrupted_workers` のあとに呼ぶ。
+    pub(crate) fn settle_stale_sessions(&self, runtime: &mut dyn AgentRuntime) {
+        let held: Vec<SessionId> = runtime
+            .live_sessions()
+            .into_iter()
+            .chain(runtime.parked_sessions())
+            .collect();
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let Ok(state) = inner.store.state() else {
+            return;
+        };
+        let pending = |id: &SessionId| lock(&self.dot_workers).is_recorded(id);
+        let queued = |id: &SessionId| {
+            inner
+                .store
+                .queued_messages(&QueueTarget::Session(id.clone()))
+                .map_or(true, |queued| !queued.is_empty())
+        };
+        let done = settle(&state, &|session| {
+            held.contains(&session.id)
+                || pending(&session.id)
+                || queued(&session.id)
+                || previous_process_running(session)
+        });
+        for id in done {
+            let Some(mut session) = state.sessions.iter().find(|s| s.id == id).cloned() else {
+                continue;
+            };
+            session.state = SessionState::Done;
+            session.observed = None;
+            if let Err(error) = self.record(&mut inner, now, DeckEvent::SessionUpdated(session)) {
+                eprintln!(
+                    "deck-service: 終わった作業のセッション {id} を終わった扱いにできない: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(1_796_117_400 + secs).unwrap()
+    }
+
+    fn repo() -> RepoRef {
+        RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        }
+    }
+
+    fn track(id: &str, issue: u32, column: Column) -> Track {
+        Track {
+            id: TrackId(id.into()),
+            project: ProjectId("p".into()),
+            title: "T".into(),
+            column,
+            priority: None,
+            tags: vec![],
+            links: vec![TrackLink {
+                item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(issue))),
+                origin: LinkOrigin::Auto,
+            }],
+            created_at: at(0),
+            updated_at: at(0),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+        }
+    }
+
+    fn work(issue: u32, pr: Option<PrState>) -> WorkSummary {
+        WorkSummary {
+            work: WorkRef {
+                project: ProjectId("p".into()),
+                repo: repo(),
+                issue: IssueNumber(issue),
+            },
+            title: "W".into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            pr: pr.map(|state| PrRef {
+                number: issue * 10,
+                url: String::new(),
+                state,
+                head_sha: None,
+                ci: None,
+            }),
+            updated_at: None,
+        }
+    }
+
+    fn session(id: &str, state: SessionState, role: SessionRole) -> AgentSession {
+        AgentSession {
+            id: SessionId(id.into()),
+            provider: Provider::ClaudeCode,
+            role: Some(role),
+            ownership: Ownership::Owned(OwnedProcess { pid: 0 }),
+            state,
+            observed: None,
+            freshness: Freshness::Stale,
+            host: HostId("h".into()),
+            cwd: Some("/tmp".into()),
+            name: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+        }
+    }
+
+    fn to_track(track: &str, session: &str) -> WorkBinding {
+        WorkBinding {
+            target: BindingTarget::Track(TrackId(track.into())),
+            session: SessionId(session.into()),
+        }
+    }
+
+    fn to_work(issue: u32, session: &str) -> WorkBinding {
+        WorkBinding {
+            target: BindingTarget::Work(work(issue, None).work),
+            session: SessionId(session.into()),
+        }
+    }
+
+    fn ids(names: &[&str]) -> Vec<SessionId> {
+        names.iter().map(|n| SessionId((*n).into())).collect()
+    }
+
+    fn none(_: &AgentSession) -> bool {
+        false
+    }
+
+    fn unknown(id: &str) -> AgentSession {
+        session(id, SessionState::Unknown, SessionRole::Work)
+    }
+
+    #[test]
+    fn only_work_on_done_or_archived_tracks_without_an_open_pr_is_ended() {
+        let mut archived = track("archived", 4, Column::InProgress);
+        archived.archived_at = Some(at(1));
+        let state = StoredState {
+            tracks: vec![
+                track("done", 1, Column::Done),
+                // PR が merge されても、Track が Done でなければ続きがあるかもしれない（Issue が複数など）。
+                track("merged", 2, Column::InProgress),
+                // Done に動かしたが PR がまだ開いている。PR の知らせを受けるので残す。
+                track("done-open", 3, Column::Done),
+                archived,
+                track("going", 5, Column::InProgress),
+            ],
+            works: vec![
+                work(1, Some(PrState::Merged)),
+                work(2, Some(PrState::Merged)),
+                work(3, Some(PrState::Open)),
+                work(4, None),
+                work(5, None),
+                work(6, Some(PrState::Merged)),
+                // close された PR は作り直すことがあるので、終わりと見なさない。
+                work(7, Some(PrState::Closed)),
+            ],
+            sessions: [
+                "s-done",
+                "s-merged",
+                "s-done-open",
+                "s-archived",
+                "s-going",
+                "s-work-merged",
+                "s-work-closed",
+                "s-unbound",
+            ]
+            .iter()
+            .map(|id| unknown(id))
+            .collect(),
+            bindings: vec![
+                to_track("done", "s-done"),
+                to_track("merged", "s-merged"),
+                to_track("done-open", "s-done-open"),
+                to_track("archived", "s-archived"),
+                to_track("going", "s-going"),
+                to_work(6, "s-work-merged"),
+                to_work(7, "s-work-closed"),
+            ],
+            ..StoredState::default()
+        };
+        assert_eq!(
+            settle(&state, &none),
+            ids(&["s-done", "s-archived", "s-work-merged"])
+        );
+    }
+
+    #[test]
+    fn a_session_reached_through_a_tracks_issue_follows_that_track() {
+        let state = StoredState {
+            tracks: vec![
+                track("done", 1, Column::Done),
+                track("going", 2, Column::InProgress),
+            ],
+            works: vec![work(1, None), work(2, Some(PrState::Merged))],
+            sessions: vec![unknown("a"), unknown("b")],
+            bindings: vec![to_work(1, "a"), to_work(2, "b")],
+            ..StoredState::default()
+        };
+        assert_eq!(settle(&state, &none), ids(&["a"]));
+    }
+
+    #[test]
+    fn only_owned_unknown_work_sessions_not_skipped_are_ended() {
+        let mut external = unknown("external");
+        external.ownership = Ownership::External(ExternalSession {
+            source: ExternalSource::AgentsCli,
+        });
+        let sessions = vec![
+            session("working", SessionState::Working, SessionRole::Work),
+            session("interrupted", SessionState::Interrupted, SessionRole::Work),
+            session("chat", SessionState::Unknown, SessionRole::Chat),
+            unknown("skipped"),
+            external,
+            unknown("ended"),
+        ];
+        let bindings = sessions.iter().map(|s| to_track("done", &s.id.0)).collect();
+        let state = StoredState {
+            tracks: vec![track("done", 1, Column::Done)],
+            works: vec![work(1, None)],
+            sessions,
+            bindings,
+            ..StoredState::default()
+        };
+        let skip = |s: &AgentSession| s.id.0 == "skipped";
+        assert_eq!(settle(&state, &skip), ids(&["ended"]));
+    }
+
+    #[test]
+    fn a_session_on_two_tracks_is_ended_only_when_both_are_done() {
+        let state = StoredState {
+            tracks: vec![
+                track("a", 1, Column::Done),
+                track("b", 2, Column::InProgress),
+            ],
+            works: vec![work(1, None), work(2, None)],
+            sessions: vec![unknown("s")],
+            bindings: vec![to_track("a", "s"), to_track("b", "s")],
+            ..StoredState::default()
+        };
+        assert!(settle(&state, &none).is_empty());
+    }
+}

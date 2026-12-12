@@ -82,6 +82,7 @@ mod said;
 mod send_queue;
 mod sessions;
 mod settings;
+mod settle;
 mod state;
 mod thread_chat;
 mod threads;

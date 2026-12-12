@@ -1117,3 +1117,77 @@ async fn work_session_checkpoints_keep_list_and_restore_files() {
     )
     .await;
 }
+
+/// 再起動で前の実行のもの（未確認）になった作業セッションは、定期整理で、紐づいた Track が Done なら
+/// 終わった扱いにし、続きのある作業はそのまま（送れば再開する）残す（#378）。
+#[tokio::test]
+async fn sessions_of_finished_work_are_ended_after_a_restart() {
+    let mut store = MemoryStore::default();
+    let track = |id: &str, column: Column| Track {
+        id: TrackId(id.into()),
+        project: ProjectId("p".into()),
+        title: id.into(),
+        column,
+        priority: None,
+        tags: vec![],
+        links: vec![],
+        created_at: at(T0),
+        updated_at: at(T0),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+    };
+    let work = |id: &str| {
+        let mut s = session(id, SessionState::Idle);
+        s.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        s.role = Some(SessionRole::Work);
+        s
+    };
+    let bind = |track: &str, session: &str| {
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(TrackId(track.into())),
+            session: SessionId(session.into()),
+        })
+    };
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::TrackUpdated(track("finished", Column::Done)),
+                DeckEvent::TrackUpdated(track("going", Column::InProgress)),
+                DeckEvent::SessionUpdated(work("old-done")),
+                DeckEvent::SessionUpdated(work("old-going")),
+                DeckEvent::SessionUpdated(work("old-queued")),
+                bind("finished", "old-done"),
+                bind("going", "old-going"),
+                bind("finished", "old-queued"),
+            ],
+        )
+        .unwrap();
+    // 順番待ちの発言が残っているセッションは、渡す前に終わらせない（渡せずに残り続けるので）。
+    deck_store::SendQueueStore::put_queued_message(
+        &mut store,
+        &deck_store::QueuedRecord {
+            id: QueuedMessageId("q1".into()),
+            target: deck_store::QueueTarget::Session(SessionId("old-queued".into())),
+            text: "続き".into(),
+            queued_at: at(T0),
+        },
+    )
+    .unwrap();
+    let h = harness_with(store);
+    h.service.tick_coordinators();
+
+    let state = h.state().await;
+    let state_of = |id: &str| {
+        state
+            .sessions
+            .iter()
+            .find(|s| s.id.0 == id)
+            .map(|s| s.state)
+    };
+    assert_eq!(state_of("old-done"), Some(SessionState::Done));
+    assert_eq!(state_of("old-going"), Some(SessionState::Unknown));
+    assert_ne!(state_of("old-queued"), Some(SessionState::Done));
+}
