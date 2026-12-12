@@ -32,6 +32,15 @@ pub fn is_send_key(stroke: &Keystroke<'_>) -> bool {
     stroke.key == "Enter" && (stroke.ctrl || stroke.meta) && !composing
 }
 
+/// 入力欄の案内の文。指で触る端末には Ctrl キーがないので、送るキーの案内を送るボタンの案内に替える。
+pub fn placeholder_for(placeholder: &str, touch: bool) -> String {
+    if touch {
+        placeholder.replace("Ctrl+Enter で送信", "送るボタンで送信")
+    } else {
+        placeholder.to_owned()
+    }
+}
+
 /// 送るボタンに付ける、送るキーの名前（`aria-keyshortcuts`）。[`is_send_key`] と同じキー。
 pub const SEND_SHORTCUTS: &str = "Control+Enter Meta+Enter";
 
@@ -289,6 +298,20 @@ impl DraftKey<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_devices_get_the_button_hint_instead_of_the_key() {
+        let text = "Claude に送る文（Markdown。Ctrl+Enter で送信）";
+        assert_eq!(placeholder_for(text, false), text);
+        assert_eq!(
+            placeholder_for(text, true),
+            "Claude に送る文（Markdown。送るボタンで送信）"
+        );
+        assert_eq!(
+            placeholder_for("bot に書く…（Ctrl+Enter で送信）", true),
+            "bot に書く…（送るボタンで送信）"
+        );
+    }
 
     fn stroke(key: &str) -> Keystroke<'_> {
         Keystroke {

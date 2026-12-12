@@ -160,3 +160,11 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .answer-receipt-ok { color: var(--ok); background: var(--ok-fill); }
 .attention-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
 .attention-next > p { margin: 0; }
+
+/* 回答済みの一覧。済んだことは暗さではなく札と左の線で出し、文字は未回答と同じ濃さで読めるようにする */
+.attention-resolved { border-left: var(--border-strong) solid var(--line-strong); }
+.attention-resolved:has(.attention-done-ok) { border-left-color: var(--ok); }
+.attention-resolved-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.attention-done-ok { color: var(--ok); background: var(--ok-fill); border-color: transparent; }
+.attention-answer { margin: 0; display: flex; gap: var(--space-3); font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; }
+.attention-answer-label { flex: none; color: var(--ink-muted); }
