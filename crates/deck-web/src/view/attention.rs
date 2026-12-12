@@ -401,11 +401,26 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
         shown.kind_label,
         cards::ago(item.resolved_at.unwrap_or(item.created_at), now())
     );
+    // 済んだことは暗くせず、札で出す。文字は未回答と同じ濃さのまま読めるようにする。
+    let (label, ok) = crate::answer::resolved_label(&item);
+    let chip = if ok {
+        "chip attention-done attention-done-ok"
+    } else {
+        "chip attention-done"
+    };
     view! {
-        <li class="card">
-            <span class="weak">{meta}</span>
+        <li class="card attention-resolved" data-ui="attention-resolved">
+            <div class="attention-resolved-head">
+                <span class=chip>{label}</span>
+                <span class="weak">{meta}</span>
+            </div>
             <span class="attention-ask">{shown.title}</span>
-            {shown.answer_summary.map(|text| view! { <span>{text}</span> })}
+            {shown.answer_summary.map(|text| view! {
+                <p class="attention-answer">
+                    <span class="attention-answer-label">"答え"</span>
+                    <span>{text}</span>
+                </p>
+            })}
         </li>
     }
 }
