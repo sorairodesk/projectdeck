@@ -76,7 +76,14 @@ a.nav-note:hover { color: var(--ink); }
 .nav-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 指で触る画面（タブレットの左の欄）では、行の高さを --size-touch にする（行の間が狭く、押せる範囲を広げると重なる） */
 @media (pointer: coarse), (max-width: 759px) { .nav-link { min-height: var(--size-touch); } }
-.nav-more { padding: var(--space-4) var(--space-2); }
+.nav-more { padding: var(--space-2) 0 var(--space-4) var(--space-6); }
+/* その他は節を開く・畳むだけ（本文は変えない）。開いているかは右の矢印で示し、選択の印は
+   中の行き先を畳んで隠している間だけ付ける（view/nav.rs。#314） */
+.nav-more-chevron { display: inline-flex; margin-left: auto; color: var(--ink-subtle); }
+.nav-more-chevron.folded .glyph { transform: rotate(-90deg); }
+/* その他の中の行き先は、左の欄の入口と同じ大きさの文字と行の高さにそろえる */
+.nav-more.menu-body a { min-height: calc(var(--size-control) + var(--space-4)); font-size: var(--text-md); border-radius: var(--radius-control); }
+@media (pointer: coarse), (max-width: 759px) { .nav-more.menu-body a { min-height: var(--size-touch); } }
 
 /* 進みの横棒。長さは Rust が --progress に入れる */
 .progress { display: block; height: var(--space-2); overflow: hidden; background: var(--surface-control); border-radius: var(--space-2); }

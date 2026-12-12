@@ -6,11 +6,11 @@ use deck_api::{
     ChoiceAnswer, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer, DismissAnswer, DocItem,
     DotApproval, ExternalSession, HostId, IdeaIssueSetting, IssueNumber, MergeQueueEntry,
     MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership, PermissionRequest, PostDraft,
-    PrRef, PrReview, ProgressReport, ProjectId, ProjectKind, ProjectSummary, RepoRef, ReportId,
-    ReportLink, ReportMedia, Rev, SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag,
-    TextAnswer, TextBlock, ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
-    ThreadPostId, ThreadSession, TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId,
-    TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
+    PrOrigin, PrRef, PrReview, ProgressReport, ProjectId, ProjectKind, ProjectSummary, RepoRef,
+    ReportId, ReportLink, ReportMedia, Rev, SessionId, SessionObservation, SettingsTarget,
+    SourceStatus, Tag, TextAnswer, TextBlock, ThreadAnchor, ThreadId, ThreadListItem, ThreadPage,
+    ThreadPost, ThreadPostId, ThreadSession, TimelineEntry, ToolResultBlock, ToolUseBlock, Track,
+    TrackId, TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
     WorkSummary, derived_hue, project_tone,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
@@ -157,6 +157,21 @@ pub(super) fn project(c: &Connection, rev: Rev) -> Result<ProjectSummary, StoreE
     )
 }
 
+/// 作業の PR の出どころ。3つの列がそろっているときだけ持つ（前の版が書いた行は NULL）。
+fn pr_origin(row: &Row<'_>) -> rusqlite::Result<Option<PrOrigin>> {
+    let author: Option<String> = row.get("pr_author")?;
+    let head_branch: Option<String> = row.get("pr_head_branch")?;
+    let cross_repository: Option<bool> = row.get("pr_cross_repo")?;
+    Ok(match (author, head_branch, cross_repository) {
+        (Some(author), Some(head_branch), Some(cross_repository)) => Some(PrOrigin {
+            author,
+            head_branch,
+            cross_repository,
+        }),
+        _ => None,
+    })
+}
+
 pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> {
     let tags = tags(
         c,
@@ -175,6 +190,7 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
                     state: parse(row.get("pr_state")?)?,
                     head_sha: row.get("pr_head_sha")?,
                     ci: parse_opt(row.get("pr_ci")?)?,
+                    origin: pr_origin(row)?,
                 }),
                 None => None,
             };
