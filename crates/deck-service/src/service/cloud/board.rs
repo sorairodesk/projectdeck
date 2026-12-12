@@ -407,6 +407,13 @@ impl CloudAccess {
         self
     }
 
+    /// 掲示板の「採用」ラベルの名前。掲示板を設定していなければ `None`。
+    pub(crate) fn adopted_label(&self) -> Option<&str> {
+        self.board
+            .as_ref()
+            .map(|b| b.settings.adopted_label.as_str())
+    }
+
     fn board(&self) -> Result<&BoardRuntime, ApiError> {
         self.board
             .as_ref()

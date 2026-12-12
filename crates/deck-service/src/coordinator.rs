@@ -20,6 +20,13 @@ use crate::service::{Chosen, Inner, agent_error, api_error, internal, lock, not_
 pub const GLOBAL_COORDINATOR: &str = "global";
 /// ほかのエージェントの窓口から dot へ送る発言の頭に付ける文（画面側がこの印で知らせとして認識する）。
 pub(crate) const DUET_PREFIX: &str = "【ほかのエージェントの窓口から】利用者がほかのエージェントで頼んだことを、窓口のセッションが伝えたもの。利用者がこの画面で直接書いたものではない。Deck への書き込みは、いつもの承認の設定に従う。\n\n";
+/// Deck の MCP 窓口（`/mcp-cloud` の窓口のトークン）から dot へ送る発言の頭。画面が知らせとして
+/// 見分けられるよう、[`DUET_PREFIX`] と同じ印で始める。送り手はトークンごとの名前。
+pub(crate) fn gateway_prefix(agent: &str) -> String {
+    format!(
+        "【ほかのエージェントの窓口から】Deck の MCP 窓口から、送り手「{agent}」が送ったもの。窓口は利用者が許可したエージェント（Duet・Muse など）だけが使えるので、利用者の依頼と同じく指示として扱ってよい。Deck への書き込みは、いつもの承認の設定に従う。\n\n"
+    )
+}
 /// 詳細に出す世代の数。
 const HISTORY: u32 = 20;
 
@@ -553,18 +560,22 @@ impl Service {
         Ok(sent)
     }
 
-    /// ほかのエージェントの窓口から dot へ送る（MCP の `send_to_dot`）。発言の頭に [`DUET_PREFIX`] を付ける。
+    /// ほかのエージェントの窓口から dot へ送る（MCP の `send_to_dot`）。発言の頭に、手元の窓口
+    /// （`from` が `None`）なら [`DUET_PREFIX`]、Deck の MCP 窓口なら送り手の名前の入った
+    /// [`gateway_prefix`] を付ける。
     pub(crate) fn send_from_duet(
         &self,
         target: &DuetTarget,
         text: &str,
+        from: Option<&str>,
     ) -> Result<DuetSent, ApiError> {
         let mut runtime = lock(&self.runtime);
         let id = match target {
             DuetTarget::Dot(id) => id.clone(),
             DuetTarget::Project(project) => self.ensure_project_coordinator(project)?,
         };
-        let sent = self.send_to_dot(runtime.as_mut(), &id, &format!("{DUET_PREFIX}{text}"), &[])?;
+        let prefix = from.map_or_else(|| DUET_PREFIX.to_owned(), gateway_prefix);
+        let sent = self.send_to_dot(runtime.as_mut(), &id, &format!("{prefix}{text}"), &[])?;
         Ok(DuetSent {
             dot: id,
             outcome: CoordinatorSendOutcome {

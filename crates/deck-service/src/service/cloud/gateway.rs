@@ -1,0 +1,548 @@
+//! 窓口（Duet・Muse など、利用者が使うエージェントが bot とやり取りする口）。
+//!
+//! # 何をするか
+//!
+//! - クラウドの MCP（`/mcp-cloud`）に、窓口のトークン（`pda_`）を足す。トークンは送り手の名前（`duet`・
+//!   `muse` など）ごとに作り、要求ごとにだれが送ったかが分かる。bot への発言の頭にも送り手を書く。
+//! - bot から窓口への質問と報告を「便り」として残す（新しいものから [`MAIL_KEPT`] 件）。送り手は
+//!   `read_mailbox` で読み、どこまで読んだかを送り手ごとに覚える。
+//!
+//! # 保存
+//!
+//! `<data_dir>/gateway.json`（本人だけが読める）。トークンは SHA-256 だけを残す。古い版はこのファイルを
+//! 読まないので、戻したあとは窓口が使えないだけで、ほかは変わらない。
+
+use std::collections::BTreeMap;
+
+use super::*;
+use crate::service::dot_writes::picked_up;
+
+/// 窓口のトークンの頭。
+pub(super) const AGENT_TOKEN_PREFIX: &str = "pda_";
+/// 残す便りの数。
+pub(super) const MAIL_KEPT: usize = 200;
+/// 便り1通の本文の上限（文字数）。
+pub(super) const MAIL_MAX_CHARS: usize = 4000;
+/// 1回の `read_mailbox` で返す上限。
+const READ_MAX: usize = 50;
+/// 窓口から bot や作業セッションへ送る文の上限（文字数）。外から文脈を埋めさせない。
+pub(crate) const SEND_MAX_CHARS: usize = 16_000;
+/// 送り手の名前の長さの上限。
+const AGENT_NAME_MAX: usize = 32;
+
+/// 窓口のトークン1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct AgentToken {
+    /// 送り手の名前。
+    pub agent: String,
+    pub token_sha256: String,
+    pub created_at: Timestamp,
+    /// 最後に使った時刻。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<Timestamp>,
+}
+
+/// bot から窓口への便り。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct MailItem {
+    pub id: u64,
+    pub at: Timestamp,
+    /// 書いた bot（dot の ID）。
+    pub dot: String,
+    /// `question` か `report`。
+    pub kind: String,
+    pub text: String,
+    /// かかわる Issue（`owner/repo#12`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue: Option<String>,
+}
+
+/// `gateway.json` の中身。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(super) struct GatewayState {
+    #[serde(default)]
+    pub tokens: Vec<AgentToken>,
+    #[serde(default)]
+    pub mailbox: Vec<MailItem>,
+    /// 次の便りの番号。
+    #[serde(default)]
+    pub next_mail: u64,
+    /// 送り手ごとに、読んだ便りの番号。
+    #[serde(default)]
+    pub read_upto: BTreeMap<String, u64>,
+}
+
+/// 窓口の状態。
+pub(super) struct Gateway {
+    file: PathBuf,
+    pub(super) state: Mutex<GatewayState>,
+}
+
+/// 送り手の名前が使えるか。英小文字・数字・`-`・`_` の 1〜32 文字。
+pub(super) fn check_agent_name(name: &str) -> Result<(), ApiError> {
+    let valid = !name.is_empty()
+        && name.len() <= AGENT_NAME_MAX
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    match valid {
+        true => Ok(()),
+        false => Err(invalid(
+            "送り手の名前は英小文字・数字・- ・_ の 1〜32 文字にする（例：duet、muse）",
+        )),
+    }
+}
+
+impl Gateway {
+    pub(super) fn open(file: PathBuf) -> io::Result<Self> {
+        let state = match fs::read(&file) {
+            // 読めないファイルで Deck ごと起動しないことはしない。脇へ寄せて空から始める
+            // （トークンは作り直す）。
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(state) => state,
+                Err(error) => {
+                    let aside = file.with_extension("json.bad");
+                    eprintln!(
+                        "deck-service: 窓口: {} が読めないので {} へ寄せ、空から始める: {error}",
+                        file.display(),
+                        aside.display()
+                    );
+                    fs::rename(&file, &aside)?;
+                    GatewayState::default()
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => GatewayState::default(),
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            file,
+            state: Mutex::new(state),
+        })
+    }
+
+    /// 写しを変えて書き、書けたときだけ覚えている状態を置き換える。書くのは錠を持ったままなので、
+    /// 書き込みどうしが重ならず、古い写しが新しい中身を上書きすることもない。
+    fn change<T>(
+        &self,
+        apply: impl FnOnce(&mut GatewayState) -> Result<T, ApiError>,
+    ) -> Result<T, ApiError> {
+        let mut state = lock(&self.state);
+        let mut next = state.clone();
+        let out = apply(&mut next)?;
+        self.save(&next)?;
+        *state = next;
+        Ok(out)
+    }
+
+    fn save(&self, state: &GatewayState) -> Result<(), ApiError> {
+        let mut text = serde_json::to_string_pretty(state).map_err(internal)?;
+        text.push('\n');
+        if let Some(parent) = self.file.parent() {
+            fs::create_dir_all(parent).map_err(internal)?;
+        }
+        let tmp = self.file.with_extension("json.tmp");
+        write_private(&tmp, text.as_bytes()).map_err(internal)?;
+        fs::rename(&tmp, &self.file).map_err(internal)
+    }
+
+    /// トークンが窓口のものなら、送り手の名前を返す。比べるのは SHA-256 どうしで、時間は一定にする。
+    pub(super) fn agent_of(&self, token: &str, now: Timestamp) -> Option<String> {
+        let hashed = sha256_hex(token.as_bytes());
+        let mut state = lock(&self.state);
+        let mut found = None;
+        for entry in &state.tokens {
+            if same(&hashed, &entry.token_sha256) && found.is_none() {
+                found = Some(entry.agent.clone());
+            }
+        }
+        let agent = found?;
+        // 最後に使った時刻は覚えておくだけで、ここではファイルに書かない（要求のたびに書かず、
+        // 錠の外で古い写しを書き戻すこともない）。ほかの変更を書くときに一緒に残る。
+        for entry in state.tokens.iter_mut().filter(|t| t.agent == agent) {
+            entry.last_seen = Some(now);
+        }
+        Some(agent)
+    }
+
+    /// 送り手のトークンを作り直す（前のものは使えなくなる）。値はこのときだけ返す。
+    pub(super) fn new_token(&self, agent: &str, now: Timestamp) -> Result<String, ApiError> {
+        check_agent_name(agent)?;
+        let token = new_token(AGENT_TOKEN_PREFIX).map_err(internal)?;
+        let hashed = sha256_hex(token.as_bytes());
+        self.change(|state| {
+            state.tokens.retain(|t| t.agent != agent);
+            state.tokens.push(AgentToken {
+                agent: agent.to_owned(),
+                token_sha256: hashed,
+                created_at: now,
+                last_seen: None,
+            });
+            Ok(())
+        })?;
+        Ok(token)
+    }
+
+    /// 送り手のトークンを取り消す。なかったら `false`。
+    pub(super) fn revoke(&self, agent: &str) -> Result<bool, ApiError> {
+        if !lock(&self.state).tokens.iter().any(|t| t.agent == agent) {
+            return Ok(false);
+        }
+        self.change(|state| {
+            state.tokens.retain(|t| t.agent != agent);
+            Ok(true)
+        })
+    }
+
+    /// bot の便りを残す。番号を返す。
+    pub(super) fn post(
+        &self,
+        dot: &str,
+        kind: &str,
+        text: &str,
+        issue: Option<String>,
+        now: Timestamp,
+    ) -> Result<u64, ApiError> {
+        self.change(|state| {
+            state.next_mail += 1;
+            let id = state.next_mail;
+            state.mailbox.push(MailItem {
+                id,
+                at: now,
+                dot: dot.to_owned(),
+                kind: kind.to_owned(),
+                text: text.to_owned(),
+                issue,
+            });
+            let over = state.mailbox.len().saturating_sub(MAIL_KEPT);
+            state.mailbox.drain(..over);
+            Ok(id)
+        })
+    }
+
+    /// 送り手が便りを読む。`after` を省くと、その送り手がまだ読んでいないものから。読んだ分を覚える。
+    pub(super) fn read(
+        &self,
+        agent: &str,
+        after: Option<u64>,
+        limit: Option<usize>,
+    ) -> Result<Value, ApiError> {
+        let limit = limit.unwrap_or(20).clamp(1, READ_MAX);
+        let state = lock(&self.state).clone();
+        let saved = state.read_upto.get(agent).copied().unwrap_or(0);
+        let from = after.unwrap_or(saved);
+        let newer: Vec<&MailItem> = state.mailbox.iter().filter(|m| m.id > from).collect();
+        let items: Vec<Value> = newer
+            .iter()
+            .take(limit)
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "at": m.at,
+                    "dot": m.dot,
+                    "kind": m.kind,
+                    "issue": m.issue,
+                    "text": m.text,
+                })
+            })
+            .collect();
+        let has_more = newer.len() > items.len();
+        let latest = state.next_mail;
+        let oldest = state.mailbox.first().map(|m| m.id);
+        // 読む前に古いものから消えた便りがあったか（受け箱は新しい MAIL_KEPT 件だけ残す）。
+        let missed = oldest.is_some_and(|oldest| oldest > from + 1);
+        // 読んだ位置は、after を省いて続きを読んだときだけ進める（読み直しで飛ばさない）。
+        let last = items.last().and_then(|m| m["id"].as_u64());
+        if after.is_none()
+            && let Some(last) = last
+            && last > saved
+        {
+            let agent = agent.to_owned();
+            self.change(move |state| {
+                let seen = state.read_upto.entry(agent).or_insert(0);
+                *seen = (*seen).max(last);
+                Ok(())
+            })?;
+        }
+        Ok(json!({
+            "items": items,
+            "has_more": has_more,
+            "latest": latest,
+            "oldest": oldest,
+            "missed": missed,
+            "note": "bot からの質問（question）と報告（report）。古い順。bot は返事を待たずに自分で決めて進むので、答えるときは send_to_dot で、便りの id を添えて送る。",
+        }))
+    }
+
+    /// 設定の API に出す、送り手の一覧（トークンの値は出さない）。
+    pub(super) fn agents(&self) -> Value {
+        let state = lock(&self.state);
+        let list: Vec<Value> = state
+            .tokens
+            .iter()
+            .map(|t| {
+                json!({
+                    "agent": t.agent,
+                    "created_at": t.created_at,
+                    "last_seen": t.last_seen,
+                })
+            })
+            .collect();
+        json!(list)
+    }
+}
+
+/// 窓口から作業セッションへ送る発言の頭。
+fn session_prefix(agent: &str) -> String {
+    format!(
+        "［Deck の窓口から：{agent}］利用者が許可したエージェントが、Deck の MCP 窓口から送った依頼です。\n\n"
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostArgs {
+    kind: String,
+    text: String,
+    #[serde(default)]
+    issue: Option<String>,
+}
+
+impl Service {
+    /// `Authorization` が窓口のトークンなら、送り手の名前。
+    pub(crate) fn cloud_agent(&self, authorization: Option<&str>) -> Option<String> {
+        self.cloud
+            .get()?
+            .agent_token(authorization, self.clock.now())
+    }
+
+    /// `POST /v2/cloud/agents/{agent}/token`：送り手のトークンを作り直す。値はこの応答でだけ返す。
+    pub(crate) fn cloud_new_agent_token(&self, agent: &str) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let token = access.gateway.new_token(agent, self.clock.now())?;
+        Ok(json!({
+            "agent": agent,
+            "token": token,
+            "note": "値はこの応答でだけ返す。コネクタの Authorization: Bearer に入れる。",
+        }))
+    }
+
+    /// `DELETE /v2/cloud/agents/{agent}/token`。
+    pub(crate) fn cloud_revoke_agent_token(&self, agent: &str) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let revoked = access.gateway.revoke(agent)?;
+        Ok(json!({ "agent": agent, "revoked": revoked }))
+    }
+
+    /// 設定の API に出す、窓口の送り手。
+    pub(super) fn cloud_agents_status(&self, access: &CloudAccess) -> Value {
+        access.gateway.agents()
+    }
+
+    /// 窓口の `read_mailbox`。
+    pub(crate) fn cloud_agent_read_mailbox(
+        &self,
+        agent: &str,
+        arguments: &Value,
+    ) -> Result<Value, ApiError> {
+        let access = self.cloud_access()?;
+        let after = arguments["after"].as_u64();
+        let limit = arguments["limit"]
+            .as_u64()
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+        access.gateway.read(agent, after, limit)
+    }
+
+    /// 窓口の `read_session`：作業セッション（統括 bot でないもの）の最近の発言。
+    pub(crate) fn cloud_agent_read_session(&self, arguments: &Value) -> Result<Value, ApiError> {
+        let session = session_argument(arguments)?;
+        let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
+        // Deck が起こした作業セッションだけ（統括 bot と、PC で手で開いたセッションは読ませない）。
+        self.dot_send_target(&session)?;
+        self.read_session_messages(&session, number("limit"), number("before"))
+    }
+
+    /// 窓口の `send_to_session`：Deck が持つ作業セッションに、送り手の名前を付けて送る。
+    pub(crate) fn cloud_agent_send_to_session(
+        &self,
+        agent: &str,
+        arguments: &Value,
+    ) -> Result<Value, ApiError> {
+        let session = session_argument(arguments)?;
+        let text = gateway_text(arguments)?;
+        let mut runtime = lock(&self.runtime);
+        self.dot_send_target(&session)?;
+        // 送ってよいのは、拾ってよい印のラベルが付いた Issue の作業セッションだけ。ほかのセッションへ
+        // 窓口から仕事を足させない（拾う Issue の決まりを、送るだけで越えないように）。
+        let label = self.pickup_label();
+        let state = lock(&self.inner).store.state()?;
+        if !state.bindings.iter().any(|b| {
+            b.session == session
+                && matches!(&b.target, BindingTarget::Work(work) if picked_up(&state, work, &label))
+        }) {
+            return Err(api_error(
+                ApiErrorKind::Forbidden,
+                format!(
+                    "「{label}」ラベルの Issue の作業セッションにだけ送れる。ほかは send_to_dot で bot に頼む"
+                ),
+            ));
+        }
+        // 作業フォルダをチェックポイントへ戻している間は送らない。
+        self.ensure_not_restoring(&session)?;
+        // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
+        self.revive_if_unknown(runtime.as_mut(), &session)?;
+        let text = format!("{}{text}", session_prefix(agent));
+        runtime.send(&session, &text).map_err(agent_error)?;
+        self.pump_locked(runtime.as_mut());
+        Ok(json!({
+            "session": session,
+            "note": "送っただけで、返事はまだ。少し待ってから read_session で読む。",
+        }))
+    }
+
+    /// dot の MCP の `post_to_gateway`：窓口への質問か報告を残す。
+    pub(crate) fn dot_post_to_gateway(
+        &self,
+        coordinator: &CoordinatorId,
+        input: &Value,
+    ) -> Result<Value, ApiError> {
+        let args = PostArgs::deserialize(input)
+            .map_err(|error| invalid(format!("引数が正しくない: {error}")))?;
+        if !matches!(args.kind.as_str(), "question" | "report") {
+            return Err(invalid("kind は question か report"));
+        }
+        let text = args.text.trim();
+        if text.is_empty() || text.chars().count() > MAIL_MAX_CHARS {
+            return Err(invalid(format!("text は 1〜{MAIL_MAX_CHARS} 文字にする")));
+        }
+        let issue = args
+            .issue
+            .map(|issue| issue.trim().to_owned())
+            .filter(|issue| !issue.is_empty());
+        if issue
+            .as_ref()
+            .is_some_and(|issue| issue.chars().count() > 200)
+        {
+            return Err(invalid("issue は owner/repo#12 の形で書く"));
+        }
+        // dot があるかを確かめる（ない dot の名前で残さない）。
+        self.coordinator_scope(coordinator)?;
+        let Some(access) = self.cloud.get() else {
+            return Err(invalid(
+                "窓口がない（config.json の cloud_mcp を設定していない）。返事を待たずに、自分で決めて進める",
+            ));
+        };
+        let id = access
+            .gateway
+            .post(&coordinator.0, &args.kind, text, issue, self.clock.now())?;
+        Ok(json!({
+            "status": "posted",
+            "id": id,
+            "note": "窓口に残した。返事を待たずに自分で決めて進め、決めたことは作業の PR の説明に書かせる。返事は「【ほかのエージェントの窓口から】」の発言で届くことがある。",
+        }))
+    }
+}
+
+fn session_argument(arguments: &Value) -> Result<SessionId, ApiError> {
+    arguments["session"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| SessionId(s.into()))
+        .ok_or_else(|| invalid("session を指定する"))
+}
+
+/// 窓口から送る文（`text`）。空と長すぎるものは断る。
+pub(crate) fn gateway_text(arguments: &Value) -> Result<&str, ApiError> {
+    let text = arguments["text"].as_str().unwrap_or_default();
+    if text.trim().is_empty() {
+        return Err(invalid("text が空"));
+    }
+    if text.chars().count() > SEND_MAX_CHARS {
+        return Err(invalid(format!(
+            "text は {SEND_MAX_CHARS} 文字まで。長い資料は Issue や文書に置いて、場所を送る"
+        )));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(secs).unwrap()
+    }
+
+    fn gateway() -> (tempfile::TempDir, Gateway) {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = Gateway::open(dir.path().join("gateway.json")).unwrap();
+        (dir, gateway)
+    }
+
+    #[test]
+    fn tokens_name_the_sender_and_can_be_replaced_or_revoked() {
+        let (dir, gateway) = gateway();
+        let duet = gateway.new_token("duet", at(100)).unwrap();
+        let muse = gateway.new_token("muse", at(100)).unwrap();
+        assert!(duet.starts_with(AGENT_TOKEN_PREFIX));
+        assert_eq!(gateway.agent_of(&duet, at(200)).as_deref(), Some("duet"));
+        assert_eq!(gateway.agent_of(&muse, at(200)).as_deref(), Some("muse"));
+        assert_eq!(gateway.agent_of("pda_wrong", at(200)), None);
+        // 作り直すと前のものは通らない。
+        let again = gateway.new_token("duet", at(300)).unwrap();
+        assert_eq!(gateway.agent_of(&duet, at(400)), None);
+        assert_eq!(gateway.agent_of(&again, at(400)).as_deref(), Some("duet"));
+        // 保存したものを読み直しても同じ。値は残さない。
+        let text = fs::read_to_string(dir.path().join("gateway.json")).unwrap();
+        assert!(!text.contains(&again));
+        let reopened = Gateway::open(dir.path().join("gateway.json")).unwrap();
+        assert_eq!(reopened.agent_of(&again, at(500)).as_deref(), Some("duet"));
+        assert!(gateway.revoke("duet").unwrap());
+        assert!(!gateway.revoke("duet").unwrap());
+        assert_eq!(gateway.agent_of(&again, at(600)), None);
+        assert!(gateway.new_token("Duet", at(700)).is_err());
+        assert!(gateway.new_token("", at(700)).is_err());
+    }
+
+    #[test]
+    fn each_sender_reads_the_mail_it_has_not_read() {
+        let (_dir, gateway) = gateway();
+        for n in 0..3 {
+            gateway
+                .post("global", "question", &format!("問い{n}"), None, at(n))
+                .unwrap();
+        }
+        let first = gateway.read("duet", None, Some(2)).unwrap();
+        assert_eq!(first["items"].as_array().unwrap().len(), 2);
+        assert_eq!(first["has_more"], true);
+        let rest = gateway.read("duet", None, None).unwrap();
+        assert_eq!(rest["items"][0]["text"], "問い2");
+        assert_eq!(
+            gateway.read("duet", None, None).unwrap()["items"],
+            json!([])
+        );
+        // ほかの送り手は、自分の読んだところから。
+        assert_eq!(
+            gateway.read("muse", None, None).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        // after を渡せば読み直せる。
+        assert_eq!(
+            gateway.read("duet", Some(0), Some(1)).unwrap()["items"][0]["id"],
+            1
+        );
+    }
+
+    #[test]
+    fn old_mail_is_dropped() {
+        let (_dir, gateway) = gateway();
+        for n in 0..(MAIL_KEPT as i64 + 5) {
+            gateway.post("global", "report", "r", None, at(n)).unwrap();
+        }
+        let state = lock(&gateway.state);
+        assert_eq!(state.mailbox.len(), MAIL_KEPT);
+        assert_eq!(state.mailbox[0].id, 6);
+    }
+}

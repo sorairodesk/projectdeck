@@ -9,6 +9,7 @@ mod devices;
 mod dot;
 mod drain;
 mod duet;
+mod gateway;
 mod ideas;
 mod limits;
 mod mcp_usage;

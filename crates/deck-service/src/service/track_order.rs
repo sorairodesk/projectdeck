@@ -273,7 +273,7 @@ fn start_prompt(track: &Track, state: &StoredState, issue: &GitHubItem) -> Strin
         .and_then(|auto| auto.prompt.clone())
         .unwrap_or_else(|| {
             format!(
-                "{issue}（{}）を実装し、ブランチを push して Draft PR を作り、仕上がったら `gh pr ready` で Ready にしてください。",
+                "{issue}（{}）を実装し、ブランチを push して Draft PR を作ってください。",
                 track.title
             )
         });
