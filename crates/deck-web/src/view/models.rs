@@ -9,7 +9,7 @@ use crate::client;
 use crate::models::{self, Choice};
 use crate::sync::Shared;
 use crate::view::load::load;
-use crate::view::parts::{Loading, Notice, NoticeKind, SectionTitle};
+use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 
 #[component]
 pub fn ModelsPage(shared: Shared) -> impl IntoView {
@@ -31,6 +31,9 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
     });
 
     view! {
+        <PageHead>
+            <PageTitle>"モデルと推論"</PageTitle>
+        </PageHead>
         {move || {
             defaults.error.get().map(|error| {
                 view! { <Notice kind=NoticeKind::Error>{format!("選べる値を取得できません：{error}")}</Notice> }
@@ -40,6 +43,12 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
             None => view! { <Loading /> }.into_any(),
             Some(values) => {
                 let roles = models::role_rows(&values);
+                // 選べるモデルのうち、説明のあるもの（#359）。
+                let notes: Vec<(String, &'static str)> = values
+                    .models
+                    .iter()
+                    .filter_map(|m| models::model_note(&m.model).map(|note| (m.model.clone(), note)))
+                    .collect();
                 let values = StoredValue::new(values);
                 view! {
                     <div class="cards">
@@ -58,6 +67,30 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
                                     }
                                 })
                                 .collect_view()}
+                            // 役割の既定は設定ファイルで決まり、画面からは変えられない（#358）。
+                            <p class="hint">
+                                "役割ごとの既定は、サービスの設定ファイル（config.json の chat_model・work_model・coordinator_model）で決まり、この画面からは変えられません。設定ファイルを直したら、サービスを起動し直すと効きます。企画ごとに変えたいときは、下の「企画の設定」で選びます。"
+                            </p>
+                        </section>
+                        <section class="card" aria-label="選択肢の意味">
+                            <SectionTitle>"選択肢の意味"</SectionTitle>
+                            {notes
+                                .into_iter()
+                                .map(|(model, note)| view! {
+                                    <p class="reading-row">
+                                        <span>{model}</span>
+                                        <span class="meta">{note}</span>
+                                    </p>
+                                })
+                                .collect_view()}
+                            <p class="reading-row">
+                                <span>{models::INHERIT}</span>
+                                <span class="meta">"企画では指定せず、上の役割ごとの既定を使う"</span>
+                            </p>
+                            <p class="reading-row">
+                                <span>{models::EFFORT_UNSET}</span>
+                                <span class="meta">"推論の強さを指定せず、Claude Code が決める強さで動かす"</span>
+                            </p>
                         </section>
                         <section class="card" aria-label="企画の設定">
                             <SectionTitle>"企画の設定"</SectionTitle>
@@ -134,17 +167,21 @@ fn ProjectRow(
     let shown = Memo::new(move |_| edit.get().unwrap_or_else(|| saved.get()));
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    // 保存できたら手応えを出す。もう一度選び直すまで出しておく（#357）。
+    let saved_note = RwSignal::new(false);
 
     let save = move |_| {
         let target = SettingsTarget::Project(id.clone());
         let Choice { model, effort } = shown.get_untracked();
         busy.set(true);
         error.set(None);
+        saved_note.set(false);
         spawn_local(async move {
             // 保存した値は、出来事のストリームでスナップショットに届く。
             let result = client::set_agent_settings(target, model, effort).await;
-            error.set(result.err().map(|e| e.to_string()));
-            busy.set(false);
+            saved_note.try_set(result.is_ok());
+            error.try_set(result.err().map(|e| e.to_string()));
+            busy.try_set(false);
         });
     };
 
@@ -162,6 +199,7 @@ fn ProjectRow(
                             let next = values
                                 .with_value(|v| models::with_model(v, &shown.get_untracked(), model));
                             edit.set(Some(next));
+                            saved_note.set(false);
                         }
                     >
                         {move || {
@@ -169,7 +207,7 @@ fn ProjectRow(
                             let options = values
                                 .with_value(|v| models::model_options(v, current.as_deref()));
                             view! {
-                                <option value="" prop:selected=current.is_none()>"既定のまま"</option>
+                                <option value="" prop:selected=current.is_none()>{models::INHERIT}</option>
                                 {options
                                     .into_iter()
                                     .map(|model| {
@@ -190,13 +228,14 @@ fn ProjectRow(
                         on:change=move |ev| {
                             let effort = models::parse_effort(&event_target_value(&ev));
                             edit.set(Some(Choice { effort, ..shown.get_untracked() }));
+                            saved_note.set(false);
                         }
                     >
                         {move || {
                             let current = shown.get();
                             let options = values.with_value(|v| models::effort_options(v, &current));
                             view! {
-                                <option value="" prop:selected=current.effort.is_none()>"既定のまま"</option>
+                                <option value="" prop:selected=current.effort.is_none()>{models::INHERIT}</option>
                                 {options
                                     .into_iter()
                                     .map(|effort| {
@@ -215,8 +254,9 @@ fn ProjectRow(
                     disabled=move || busy.get() || shown.get() == saved.get()
                     on:click=save
                 >
-                    "保存"
+                    {move || if busy.get() { "保存中…" } else { "保存" }}
                 </button>
+                {move || saved_note.get().then(|| view! { <span class="hint" role="status">"保存しました"</span> })}
             </div>
             {move || {
                 error.get().map(|error| {
