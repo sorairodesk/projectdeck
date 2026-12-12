@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use crate::base::{DataMode, NetworkHint};
 use crate::reconnect::Wake;
 use crate::theme::{self, ThemeChoice};
-use crate::{cache, draft_store, mode, quick_reply, review, snooze, unread};
+use crate::{cache, draft_store, mode, pin, quick_reply, review, snooze, unread};
 
 fn storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
@@ -182,6 +182,18 @@ pub fn store_snoozes(snoozes: &snooze::Snoozes) -> bool {
     store_small(snooze::STORAGE_KEY, snoozes.encode().as_deref())
 }
 
+/// この端末でピン留めした企画（#172）。保存が無いもの、形が読めないものは空。保存先が使えない、
+/// 読めないときは `None`（画面の中の表をそのまま使う）。
+pub fn stored_pins() -> Option<pin::Pins> {
+    let raw = storage()?.get_item(pin::STORAGE_KEY).ok()?;
+    Some(raw.map_or_else(pin::Pins::default, |raw| pin::Pins::decode(&raw)))
+}
+
+/// ピン留めした企画を保存する。空なら消す。書けたら `true`（[`store_small`] の決まり）。
+pub fn store_pins(pins: &pin::Pins) -> bool {
+    store_small(pin::STORAGE_KEY, pins.encode().as_deref())
+}
+
 /// この端末の既読の位置。保存が無いもの、形が読めないものは空。保存先が使えない、読めないときは
 /// `None`（画面の中の表をそのまま使う）。
 pub fn stored_read_marks() -> Option<unread::ReadMarks> {
@@ -256,7 +268,7 @@ pub fn go_back() -> bool {
     history.length().is_ok_and(|length| length > 1) && history.back().is_ok()
 }
 
-/// 端末の小さな表（スヌーズ、既読の位置、定型文）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
+/// 端末の小さな表（スヌーズ、既読の位置、定型文、ピン留め）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
 ///
 /// 書けないとき（容量切れ）は、下書きは消さない。前と比べて増える分を、前回保存した状態
 /// （[`cache::STORAGE_KEY`]、サービスから取り直せる）を消して空けられるときだけ、それを消して書き直す。

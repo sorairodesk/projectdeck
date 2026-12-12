@@ -853,6 +853,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
                 tags: project.tags.clone(),
                 kinds: vec![],
                 tone: None,
+                hue: None,
                 repos: project.repos.clone(),
                 updated_at: None,
             })

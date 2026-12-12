@@ -74,6 +74,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         tags: vec![],
         kinds: vec![],
         tone: None,
+        hue: None,
         repos: vec![],
         updated_at: Some(before(now, 600)),
     };

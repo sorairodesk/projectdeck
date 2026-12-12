@@ -520,6 +520,7 @@ mod tests {
             tags: vec![],
             kinds: vec![],
             tone: None,
+            hue: None,
             repos: vec![],
             updated_at: None,
         }

@@ -42,6 +42,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tags: vec![],
             kinds: vec![],
             tone: None,
+            hue: None,
             repos: vec![],
             updated_at: None,
         }],

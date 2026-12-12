@@ -14,9 +14,11 @@ use crate::sync::Shared;
 use crate::view::cloud::CloudMenu;
 use crate::view::devices::DeviceMenu;
 use crate::view::icons::{
-    bot_icon, bulb_icon, chevron_icon, grid_icon, inbox_icon, more_icon, pulse_icon, sidebar_icon,
+    bot_icon, bulb_icon, chevron_icon, grid_icon, inbox_icon, more_icon, pin_icon, pulse_icon,
+    sidebar_icon,
 };
 use crate::view::parts::{IconSize, ProjectIcon};
+use crate::view::pins;
 use crate::view::saver::SaverSwitch;
 use crate::view::snooze as snoozing;
 use crate::view::theme::ThemeSwitch;
@@ -108,7 +110,7 @@ fn SectionHead(
 pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
     let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
-    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(snoozing::board)));
+    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(pins::board)));
     let active = Memo::new(move |_| {
         board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
     });
@@ -229,7 +231,8 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
     }
 }
 
-/// 左の欄の企画1つ。名前、判断待ちの数、進みの横棒。
+/// 左の欄の企画1つ。名前、判断待ちの数、進みの横棒。アイコンは企画の色相（#172）で描き、
+/// ピン留めした企画には押しピンの印を付ける（付け外しは Deck の企画のプレートで行う）。
 #[component]
 fn NavProject(
     card: ProjectCard,
@@ -245,6 +248,8 @@ fn NavProject(
         icon_url,
         attention,
         columns,
+        hue,
+        pinned,
         ..
     } = card;
     let progress = columns.progress();
@@ -253,9 +258,10 @@ fn NavProject(
     let hover = format!("{} · Done {} / {}", name, columns.done, columns.total());
     let on = move || current.with(|c| c.as_deref() == Some(id.as_str()));
     view! {
-        <li>
+        <li class="has-hue" style=format!("--hue: {hue}")>
             <a
                 class="nav-project"
+                class:is-pinned=pinned
                 class:on=on.clone()
                 href=href
                 aria-current=move || on().then_some("page")
@@ -273,6 +279,7 @@ fn NavProject(
                 <span class="nav-project-head">
                     <ProjectIcon name=name.clone() url=icon_url size=IconSize::Small show_image=show_icon />
                     <span class="nav-project-name">{name}</span>
+                    {pinned.then(|| view! { <span class="nav-pin" role="img" aria-label="ピン留め" title="ピン留め">{pin_icon()}</span> })}
                     {move || bot_new.get().then(|| view! { <NewDot /> })}
                     {(attention > 0).then(|| view! {
                         <span class="nav-count nav-count-warn" title="判断待ち">{attention}</span>

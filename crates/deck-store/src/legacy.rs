@@ -391,6 +391,7 @@ fn events(imported: &[Imported]) -> Result<Vec<DeckEvent>, StoreError> {
             tags: tags(&project.tags),
             kinds: vec![],
             tone: None,
+            hue: None,
             repos,
             updated_at: Timestamp::from_unix_secs(project.updated_at),
         }));

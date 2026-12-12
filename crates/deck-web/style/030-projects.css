@@ -5,28 +5,73 @@
   gap: var(--space-5);
   align-items: start;
 }
-.plate-item { min-width: 0; }
-/* 企画のプレート。枠と下地は種類のタグの色で、Active かどうかでは色を変えない */
-.project-plate { --tone: var(--ink-subtle); --tone-fill: var(--neutral-fill); }
-.project-plate.has-kinds {
-  border-color: transparent;
-  background:
-    linear-gradient(90deg, var(--kind-fill)) padding-box,
-    linear-gradient(90deg, var(--kind-line)) border-box;
+.plate-item { position: relative; min-width: 0; }
+/* 企画の色相（#172）。--hue（度）は企画ごとに要素の style に置く。明るさと彩度は tokens.css の --hue-* で、
+   配色ごとに決まる。色は左端の棒・アイコンの線画・アイコンの下地と種類のタグの淡い色だけに使う */
+.has-hue {
+  --hue-bar: oklch(var(--hue-bar-l) var(--hue-bar-c) var(--hue));
+  --hue-ink: oklch(var(--hue-ink-l) var(--hue-ink-c) var(--hue));
+  --hue-tint: oklch(var(--hue-bar-l) var(--hue-bar-c) var(--hue) / var(--hue-tint-alpha));
 }
-a.project-plate.has-kinds:hover { border-color: transparent; box-shadow: 0 0 0 var(--border-hair) var(--line-strong); }
-/* 非アクティブは下地を塗らず、枠を細く薄くする */
-.project-plate.is-inactive { --tone-fill: transparent; --stroke: var(--mix-border-faint); border-width: var(--border-hair); }
-.project-plate.has-kinds.is-inactive {
-  background:
-    linear-gradient(var(--surface-page), var(--surface-page)) padding-box,
-    linear-gradient(90deg, var(--kind-weak)) border-box;
+.has-hue .icon { background: var(--hue-tint); }
+.has-hue .icon-letter { color: var(--hue-ink); }
+/* OKLCH を読めないブラウザ：色相は付けず、棒は無彩色の線、線画は副の文字、下地は操作面にする */
+@supports not (color: oklch(0 0 0)) {
+  .has-hue {
+    --hue-bar: var(--line-strong);
+    --hue-ink: var(--ink-muted);
+    --hue-tint: var(--surface-control);
+  }
 }
+
+/* 企画のプレート。枠は無彩色の細線、左端に色相の太い棒（ピン留めは少し太く、枠も少し強く）。
+   進みの横棒・件数・下地は無彩色のまま。Active かどうかでは色を変えない */
+.project-plate {
+  /* 触れたときの枠（020-parts.css の a.plate:hover）も無彩色にする */
+  --tone: var(--line-strong);
+  --hue-bar-width: var(--size-hue-bar);
+  padding-left: calc(var(--space-5) + var(--hue-bar-width));
+  background: var(--surface-card);
+  border: var(--border-hair) solid var(--line);
+  box-shadow: inset var(--hue-bar-width) 0 0 var(--hue-bar);
+}
+.project-plate.is-pinned { --hue-bar-width: var(--size-hue-bar-pinned); border-color: var(--line-strong); }
+/* 非アクティブは下地を塗らず、棒を淡くする */
+.project-plate.is-inactive { background: transparent; box-shadow: inset var(--hue-bar-width) 0 0 var(--hue-tint); }
 .project-plate.is-inactive .name { color: var(--ink-muted); }
+/* ピン留めのボタンはプレートの右上に重ねる。見出しの行は、その分だけ右を空ける */
+.project-plate .plate-head { padding-right: calc(var(--size-control) + var(--space-2)); }
+.plate-pin {
+  position: absolute;
+  top: var(--space-4);
+  right: var(--space-4);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: var(--size-control);
+  color: var(--ink-subtle);
+}
+.plate-pin .glyph { width: var(--size-glyph); height: var(--size-glyph); }
+/* 指で触る画面：押しピンの押せる範囲（--size-touch 四方）は、プレートの右上の角から内側にだけ取る
+   （350-touch.css の左右への広げ方だと、プレートの外へはみ出す）。見出しの行は、その範囲に文字が
+   かからないよう右を空ける（プレートの内側の余白 --space-5 を引き、--space-2 の間を足す） */
+@media (pointer: coarse), (max-width: 759px) {
+  .plate-pin::after {
+    top: calc(-1 * var(--space-4));
+    right: calc(-1 * var(--space-4));
+    bottom: auto;
+    left: auto;
+    width: var(--size-touch);
+    height: var(--size-touch);
+  }
+  .project-plate .plate-head { padding-right: calc(var(--size-touch) - var(--space-5) + var(--space-2)); }
+}
+.plate-item.is-pinned .plate-pin { color: var(--ink-muted); }
+.is-pinned .glyph-pin { fill: currentColor; }
 .plate-state { margin-left: auto; flex: none; }
-.kinds { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); min-height: var(--size-control); align-items: center; }
-.kind { display: inline-flex; align-items: center; gap: var(--space-3); font-size: var(--text-sm); color: var(--ink-muted); white-space: nowrap; }
-.kind i { width: var(--size-dot-sm); height: var(--size-dot-sm); border-radius: var(--space-1); background: var(--kind-color); flex: none; }
+/* 種類のタグ。企画の色相の淡い下地に、無彩色の文字 */
+.kinds { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); min-height: var(--size-control); align-items: center; }
+.kind { display: inline-flex; align-items: center; padding: var(--space-1) var(--space-3); border-radius: var(--radius-chip); font-size: var(--text-sm); color: var(--ink-muted); background: var(--hue-tint, var(--surface-control)); white-space: nowrap; }
 .plate-head { display: flex; align-items: center; gap: var(--space-4); }
 .name { font-size: var(--text-lg); color: var(--ink); min-width: 0; overflow-wrap: anywhere; line-height: var(--leading-tight); }
 .plate-meta { font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-muted); }

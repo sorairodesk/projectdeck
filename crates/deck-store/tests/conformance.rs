@@ -219,6 +219,8 @@ fn batches() -> Vec<Vec<DeckEvent>> {
             // 種類のある企画とない企画の両方が往復することを確かめる。
             kinds: kinds(id),
             tone: project_tone(&kinds(id)),
+            // 色相は保存せず、読むときに ID から決める。
+            hue: Some(derived_hue(&ProjectId(id.into()))),
             repos: vec![],
             updated_at: None,
         })

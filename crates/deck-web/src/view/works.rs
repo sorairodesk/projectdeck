@@ -52,6 +52,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                             card.priority,
                             card.columns,
                             card.attention,
+                            card.hue,
                         )
                     })
             })
@@ -77,7 +78,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     let counts = move |column: Column| {
         summary.with(|s| {
-            s.as_ref().map_or(0, |(_, _, _, c, _)| match column {
+            s.as_ref().map_or(0, |(_, _, _, c, _, _)| match column {
                 Column::Idea => c.idea,
                 Column::Todo => c.todo,
                 Column::InProgress => c.wip,
@@ -112,8 +113,8 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                 <p class="weak">"この企画は見つかりません。"</p>
             }
             .into_any(),
-            (true, Some((name, icon, priority, columns, attention))) => view! {
-                <div class="works-head" data-ui="works-head" data-ui-key=head_key.clone()>
+            (true, Some((name, icon, priority, columns, attention, hue))) => view! {
+                <div class="works-head has-hue" style=format!("--hue: {hue}") data-ui="works-head" data-ui-key=head_key.clone()>
                     <a class="icon-button works-back" href=route::HOME_HREF title="Deck へ" aria-label="Deck へ">{back_icon()}</a>
                     <ProjectIcon name=name.clone() url=icon size=IconSize::Small show_image=show_icon />
                     <h1 class="works-name">{name}</h1>

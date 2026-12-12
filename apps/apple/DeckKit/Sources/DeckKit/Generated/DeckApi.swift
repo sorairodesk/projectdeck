@@ -4651,10 +4651,14 @@ public struct ProjectSummary: Codable, Sendable, Equatable, Hashable {
 	public let kinds: [ProjectKind]?
 	/// [`ProjectSummary::kinds`] から決めた色。種類がなければ持たない。
 	public let tone: ProjectTone?
+	/// 色相環の角度（0〜359 度、#172）。カードの左端の棒などの色と、一覧の並び（色相の順）に使う。
+	/// 今は保存せず、サービスが企画の ID から決める（[`crate::derived_hue`]）。古いサービスは返さないので、
+	/// 読む側は [`crate::project_hue`] を通す。
+	public let hue: UInt32?
 	public let repos: [RepoRef]?
 	public let updated_at: Date?
 
-	public init(id: ProjectId, name: String, column: Column, active: Bool, icon_version: String?, priority: Priority?, tags: [Tag]?, kinds: [ProjectKind]?, tone: ProjectTone?, repos: [RepoRef]?, updated_at: Date?) {
+	public init(id: ProjectId, name: String, column: Column, active: Bool, icon_version: String?, priority: Priority?, tags: [Tag]?, kinds: [ProjectKind]?, tone: ProjectTone?, hue: UInt32?, repos: [RepoRef]?, updated_at: Date?) {
 		self.id = id
 		self.name = name
 		self.column = column
@@ -4664,6 +4668,7 @@ public struct ProjectSummary: Codable, Sendable, Equatable, Hashable {
 		self.tags = tags
 		self.kinds = kinds
 		self.tone = tone
+		self.hue = hue
 		self.repos = repos
 		self.updated_at = updated_at
 	}

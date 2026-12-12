@@ -38,6 +38,11 @@ pub struct ProjectSummary {
     /// [`ProjectSummary::kinds`] から決めた色。種類がなければ持たない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tone: Option<ProjectTone>,
+    /// 色相環の角度（0〜359 度、#172）。カードの左端の棒などの色と、一覧の並び（色相の順）に使う。
+    /// 今は保存せず、サービスが企画の ID から決める（[`crate::derived_hue`]）。古いサービスは返さないので、
+    /// 読む側は [`crate::project_hue`] を通す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hue: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<RepoRef>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -196,7 +196,7 @@ public enum Sample {
     ) -> ProjectSummary {
         ProjectSummary(
             id: id, name: name, column: .inProgress, active: true, icon_version: nil, priority: priority, tags: nil,
-            kinds: nil, tone: nil, repos: [RepoRef(owner: "sample", name: repo)], updated_at: updated)
+            kinds: nil, tone: nil, hue: nil, repos: [RepoRef(owner: "sample", name: repo)], updated_at: updated)
     }
 
     private static func work(
