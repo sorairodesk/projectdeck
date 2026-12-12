@@ -1,9 +1,9 @@
 /* 下のタブと、その他の欄。スマホ幅だけ出す */
 .tab-bar, .sheet, .sheet-backdrop { display: none; }
 
-/* 広い画面では、右上の道具を bot の欄の左（看板の右上）に置く */
+/* 広い画面で bot の欄を開いているときは、右上の道具を bot の欄の左（看板の右上）に置く */
 @media (min-width: 1280px) {
-  .shell-main:has(.works-split) .top { right: calc(var(--width-list) + var(--space-6) * 2); }
+  .shell-main:has(.works-split.bot-open) .top { right: calc(var(--width-list) + var(--space-6) * 2); }
 }
 
 /* 右の欄から畳む：bot の欄は看板の見出しの bot のボタンで右から開く */
