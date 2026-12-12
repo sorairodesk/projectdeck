@@ -62,6 +62,10 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                     <BackLink href=href label=name />
                     <PageTitle>"企画の設定"</PageTitle>
                 </PageHead>
+                // 保存の作法を先に書く（#360）。選ぶ欄はすぐ保存し、mod の設定だけはボタンで保存する。
+                <p class="hint">
+                    "この画面の項目は、選ぶとすぐ保存され「保存しました」と出ます。mod の設定だけは、書き終えてから「mod の設定を保存」で保存します。"
+                </p>
                 <ActivePanel shared=shared project=project.get_value() />
                 <IconPanel project=project.get_value() has_icon=has_icon />
                 <KindPanel shared=shared project=project.get_value() kinds=kinds />
@@ -96,9 +100,11 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
     });
     let switching = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let toggle = move |_| {
+    // 非アクティブにする前に、もう一度押してもらう（#365）。誤って押しても企画が帯から消えない。
+    let confirming = RwSignal::new(false);
+    let toggle = move |next: bool| {
         let project = project.clone();
-        let next = !active.get_untracked();
+        confirming.set(false);
         switching.set(true);
         error.set(None);
         spawn_local(async move {
@@ -114,12 +120,35 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
             switching.set(false);
         });
     };
+    let toggle = StoredValue::new(toggle);
+    let press = move |_| {
+        if active.get_untracked() {
+            confirming.set(true);
+        } else {
+            toggle.with_value(|toggle| toggle(true));
+        }
+    };
     view! {
         <div class="actions">
             <span>{move || if active.get() { "Active" } else { "非アクティブ" }}</span>
-            <button type="button" disabled=move || switching.get() on:click=toggle>
-                {move || if active.get() { "非アクティブにする" } else { "アクティブにする" }}
-            </button>
+            <Show
+                when=move || confirming.get()
+                fallback=move || view! {
+                    <button type="button" disabled=move || switching.get() on:click=press>
+                        {move || if active.get() { "非アクティブにする" } else { "アクティブにする" }}
+                    </button>
+                }
+            >
+                <span class="hint">"上のバーの帯から外れ、企画の一覧では後ろに並びます。"</span>
+                <button
+                    type="button"
+                    disabled=move || switching.get()
+                    on:click=move |_| toggle.with_value(|toggle| toggle(false))
+                >
+                    "非アクティブにする"
+                </button>
+                <button type="button" on:click=move |_| confirming.set(false)>"やめる"</button>
+            </Show>
         </div>
         {move || error.get().map(|message| view! {
             <Notice kind=NoticeKind::Error>{format!("切り替えに失敗しました：{message}")}</Notice>

@@ -163,14 +163,15 @@ fn UiPickPanel(project: ProjectId, pick: Pick) -> impl IntoView {
                         disabled=move || busy.get()
                         on:click=save.clone()
                     >
-                        "保存"
+                        // 画面全体ではなく、この欄だけを保存することが分かる名前にする（#360）。
+                        "mod の設定を保存"
                     </button>
                 </div>
             </Show>
             <Show when=move || form.with(Option::is_none) && error.with(Option::is_none)>
                 <Loading />
             </Show>
-            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存した"</p> })}
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
             {move || {
                 error
                     .get()
