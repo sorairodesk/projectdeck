@@ -1,4 +1,4 @@
-//! どの画面にも出す右上の道具（要素を選ぶ部品と更新）と、本文の上の知らせ。
+//! どの画面にも出す右上の道具（要素を選ぶ部品、企画の設定の歯車、取り直す）と、本文の上の知らせ。
 //! 企画へは左の欄（スマホ幅では下のタブの Deck）から移る。全体の画面と通信の設定は、
 //! 決めた画面の形のとおり左の欄の「その他」に置く（view/nav.rs）。
 
@@ -10,7 +10,9 @@ use crate::base::Connection;
 use crate::cards;
 use crate::client;
 use crate::deck;
+use crate::route::{self, Page};
 use crate::sync::Shared;
+use crate::view::icons::settings_icon;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::pick::{Pick, PickButton};
 use crate::view::time::{now, utc_offset_secs};
@@ -73,15 +75,19 @@ fn refresh_icon() -> impl IntoView {
     }
 }
 
-/// 右上の道具。案C のとおり、照準（UI pick）と更新だけを置く。歯車のメニューの中身は左の欄の「その他」へ移した。
+/// 右上の道具。照準（UI pick）と取り直す。歯車のメニューの中身は左の欄の「その他」へ移した。
+/// 企画の画面では、その企画の設定への歯車も置く（どの画面からも企画の設定へ2回で行ける。#350）。
+/// 取り直すは記号だけだと何のボタンか分からないので、名前を添える（#311）。
 #[component]
-pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick) -> impl IntoView {
+pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick, page: Signal<Page>) -> impl IntoView {
     let Shared {
         snapshot,
         connection,
         ..
     } = shared;
     let fetching = move || refresh.running.get() || connection.get() == Connection::Connecting;
+    let project = Memo::new(move |_| page.with(|p| p.project().cloned()));
+    let on_settings = move || page.with(|p| matches!(p, Page::ProjectSettings(_)));
     view! {
         <header class="top" data-ui="top-bar">
             <div class="top-end">
@@ -101,15 +107,29 @@ pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick) -> impl IntoView {
                     <span class="spinner" role="progressbar" aria-label="取得中"></span>
                 </Show>
                 <PickButton pick=pick />
+                {move || project.get().map(|project| view! {
+                    <a
+                        class="button icon-button top-settings"
+                        class:on=on_settings
+                        href=route::settings_href(&project)
+                        title="企画の設定"
+                        aria-label="企画の設定"
+                        aria-current=move || on_settings().then_some("page")
+                        data-ui="top-settings"
+                    >
+                        {settings_icon()}
+                    </a>
+                })}
                 <button
                     type="button"
-                    class="icon-button"
-                    title="更新"
-                    aria-label="更新"
+                    class="top-refresh"
+                    title="GitHub から企画・Issue・PR を取り直す"
                     on:click=move |_| refresh.start(snapshot)
                     disabled=move || refresh.running.get()
+                    data-ui="top-refresh"
                 >
                     {refresh_icon()}
+                    <span class="top-refresh-label">"取り直す"</span>
                 </button>
             </div>
         </header>

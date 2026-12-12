@@ -8,3 +8,22 @@
 /* 一言の入力欄の下の、音声入力の案内（#73）。指で触る端末（キーボードにマイクのある端末）だけに出す */
 .idea-voice-hint { display: none; margin: 0; }
 @media (pointer: coarse) { .idea-voice-hint { display: block; } }
+
+/* Idea の一覧の探し方の欄（#353）。語の欄を広く取り、絞り込みは右に並べる。狭い画面では折り返す */
+.idea-filter { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: center; }
+.idea-filter-query { flex: 1 1 16rem; min-width: 0; padding: 0 var(--space-3); }
+.idea-filter-count { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-3); margin: 0; }
+.idea-filter-clear { padding: 0; min-height: 0; border: 0; background: transparent; color: var(--link); text-decoration: underline; }
+
+/* 保存直後の下書き作成中の知らせ（#318）と、ボタンが押せない理由（#349） */
+.idea-drafting, .idea-blocked, .idea-auto-note { margin: 0; }
+
+/* Idea のカードの押せないボタン。薄くするだけでは押せるように見えるので、枠を点線にして色を抜く（#349） */
+[data-idea] button:disabled, [data-idea] button.primary:disabled {
+  opacity: 1;
+  color: var(--ink-subtle);
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--ink-subtle);
+  cursor: not-allowed;
+}
