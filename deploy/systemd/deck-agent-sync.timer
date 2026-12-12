@@ -1,0 +1,14 @@
+# deck-agent-sync.service を2分おきに起こす。リポジトリごとの間隔（agent_repos の interval_secs、既定300秒）より
+# 前なら取りにいかない。前の回が終わっていなければ重ならない（oneshot と agent-sync のロック）。
+# 置き場所: ~/.config/systemd/user/deck-agent-sync.timer
+# 有効にする: systemctl --user enable --now deck-agent-sync.timer、止める: systemctl --user disable --now deck-agent-sync.timer
+[Unit]
+Description=ProjectDeck の AI の構成の更新（2分おき）
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
