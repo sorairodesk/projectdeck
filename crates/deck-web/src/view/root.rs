@@ -113,6 +113,9 @@ pub fn Root(shared: Shared) -> impl IntoView {
                         Page::Ideas(project) => {
                             view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any()
                         }
+                        Page::NewIdea => {
+                            view! { <IdeasPage shared=shared state=ideas project=None compose=true /> }.into_any()
+                        }
                         Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
                         Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),
                         Page::Orca => view! { <OrcaPage shared=shared /> }.into_any(),

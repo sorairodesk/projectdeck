@@ -163,6 +163,9 @@ pub fn IdeasPage(
     state: IdeasState,
     /// 画面を開いた企画。
     project: Option<ProjectId>,
+    /// 一言の入力欄に焦点を置いて開く（`#/ideas/new`。ホーム画面のショートカットから開く）。
+    #[prop(optional)]
+    compose: bool,
 ) -> impl IntoView {
     let loaded = load(move || {
         state.reload.track();
@@ -219,7 +222,7 @@ pub fn IdeasPage(
     let hidden = Memo::new(move |_| shown.with(|s| s.as_ref().map_or(0, |(_, hidden)| *hidden)));
     view! {
         {head}
-        <IdeaInput shared=shared choices=choices_or_empty state=state page_project=project />
+        <IdeaInput shared=shared choices=choices_or_empty state=state page_project=project compose=compose />
         <ColumnHeading
             name="Idea"
             class="col-idea"
@@ -282,13 +285,32 @@ fn poll_while_in_progress(loaded: Loaded<IdeaList>, state: IdeasState) {
 }
 
 /// 一言の入力欄。作成先の企画は、選ばなくても保存できる。
+///
+/// `compose` のとき（ホーム画面のショートカットから開いたとき）は、欄を広めにして焦点を置く。
+/// iOS は利用者が触れずに置いた焦点ではキーボードを出さないが、欄は画面のいちばん上にあるので、
+/// 触れればすぐ書ける。音声入力は端末のキーボードのマイクに任せ（Deck では文字起こしをしない）、
+/// 入った文は欄の中で直してから「保存」で残す（誤認識をそのまま残さない）。
 #[component]
 fn IdeaInput(
     shared: Shared,
     choices: Memo<Vec<ProjectChoice>>,
     state: IdeasState,
     page_project: Option<ProjectId>,
+    compose: bool,
 ) -> impl IntoView {
+    let area = NodeRef::<leptos::html::Textarea>::new();
+    if compose {
+        // 焦点は autofocus ではなくここで置く（autofocus は文書の最初の1回しか効かないため）。
+        Effect::new(move |_| {
+            let Some(area) = area.try_get().flatten() else {
+                return;
+            };
+            let _ = area.focus();
+            // 書きかけの文が残っていれば、続きから書けるようにカーソルを末尾に置く。
+            let end = u32::try_from(area.value().encode_utf16().count()).unwrap_or(u32::MAX);
+            let _ = area.set_selection_range(end, end);
+        });
+    }
     let length = move || state.text.with(|raw| ideas::normalize(raw).chars().count());
     let page_key = page_project
         .as_ref()
@@ -317,9 +339,11 @@ fn IdeaInput(
             <section class="card post" aria-label="Idea を残す">
                 <textarea
                     class="draft-text"
-                    rows="3"
+                    node_ref=area
+                    rows=if compose { "5" } else { "3" }
                     aria-label="一言"
                     placeholder="思いついたことを一言で"
+                    autofocus=compose
                     prop:value=move || state.text.get()
                     prop:readOnly=move || state.saving.get()
                     on:input=move |ev| {
@@ -327,6 +351,8 @@ fn IdeaInput(
                         state.save_error.set(None);
                     }
                 ></textarea>
+                // 指で触る端末だけに出す（幅では切り替えない。350-touch.css の (pointer: coarse) の側だけを使う）。
+                <p class="hint idea-voice-hint">"キーボードのマイクで話して入れられます（保存する前に直せます）"</p>
                 <div class="actions">
                     <DestinationSelect
                         choices=choices
