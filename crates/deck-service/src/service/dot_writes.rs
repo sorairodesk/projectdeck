@@ -131,6 +131,9 @@ enum Gate {
     Enqueue {
         auto: bool,
     },
+    /// 設定にかかわらず、利用者の承認を必ず挟む。採用した Track に bot が新しい Issue を足すのは、
+    /// その Issue の作業を採用することになる（#319 のマージキューの判定は Track の列を見る）。
+    Always,
 }
 
 /// ツールの入力を確かめた結果。
@@ -437,8 +440,10 @@ pub(super) fn starts_without_approval(state: &StoredState, project: &ProjectId) 
 
 /// 承認の設定を見る企画の中に、`gate` が「手動」のものがあるか。
 fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]>) -> bool {
-    if let Gate::Enqueue { auto } = gate {
-        return !auto;
+    match gate {
+        Gate::Enqueue { auto } => return !auto,
+        Gate::Always => return true,
+        Gate::Kind(_) | Gate::IdeaIssue => {}
     }
     let Some(projects) = projects else {
         return true;
@@ -452,6 +457,7 @@ fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]
             ideas::mode_of(&state.idea_issue_settings, project) == ApprovalMode::Manual
         }
         Gate::Enqueue { auto } => !auto,
+        Gate::Always => true,
     })
 }
 
@@ -694,6 +700,14 @@ impl Service {
                 check_links(&state, &project, &links)?;
                 let lanes = lane_lock::checked_lanes(&args.lanes)?;
                 let column = args.column.unwrap_or(Column::Idea);
+                // Todo・作業中・Preview に作るのは、Idea から上げる（採用する）のと同じ。採用は
+                // 利用者が決めるので、bot からは作れない（`move_track` と同じ。#319 のマージキューの
+                // 判定は、この列を利用者が採用した印として見る）。
+                if merge_queue::adopted_column(column) {
+                    return Err(invalid(
+                        "Todo・作業中・Preview に Track を作るのは採用と同じで、利用者が決める。bot は Idea か Done に作る",
+                    ));
+                }
                 Ok(Resolved::Write {
                     ask: format!(
                         "bot が {} に Track「{title}」を作ろうとしています",
@@ -735,9 +749,14 @@ impl Service {
                         "reason は {MAX_REASON_CHARS} 文字までの1行にする"
                     )));
                 }
-                if track.column == Column::Idea && args.column == Column::Todo {
+                // Idea（か Done）から Todo・作業中・Preview に上げるのは採用で、利用者が決める。
+                // 作業中や Preview へ飛ばしても同じ（#319 のマージキューの判定が、この列を利用者が
+                // 採用した印として見る）。
+                if !merge_queue::adopted_column(track.column)
+                    && merge_queue::adopted_column(args.column)
+                {
                     return Err(invalid(
-                        "Idea から Todo に上げる（採用する）のは利用者が決める。bot は動かさない",
+                        "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める。bot は動かさない",
                     ));
                 }
                 Ok(Resolved::Write {
@@ -932,9 +951,14 @@ impl Service {
                         text.title
                     ),
                 };
+                // 採用した Track に足す Issue は、その作業の採用でもあるので、利用者が決める。
+                let adopted = track.is_some_and(|t| merge_queue::adopted_column(t.column));
                 Ok(Resolved::Write {
                     ask,
-                    gate: Gate::IdeaIssue,
+                    gate: match adopted {
+                        true => Gate::Always,
+                        false => Gate::IdeaIssue,
+                    },
                     projects: Some(vec![project.clone()]),
                     work: None,
                     write: Box::new(DotWrite::CreateIssue {
@@ -1227,6 +1251,12 @@ impl Service {
                 lanes,
             } => {
                 check_links(&state, project, links)?;
+                // この版より前に頼まれ、承認を待っていた書き込みも、採用の列には作らない。
+                if merge_queue::adopted_column(*column) {
+                    return Err(invalid(
+                        "Todo・作業中・Preview に Track を作るのは採用と同じで、利用者が決める",
+                    ));
+                }
                 let request = CreateTrackRequest {
                     project: project.clone(),
                     title: title.clone(),
@@ -1250,6 +1280,12 @@ impl Service {
                         column_label(*from),
                         column_label(current)
                     )));
+                }
+                // この版より前に頼まれ、承認を待っていた書き込みも、採用の列へは上げない。
+                if !merge_queue::adopted_column(*from) && merge_queue::adopted_column(*to) {
+                    return Err(invalid(
+                        "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める",
+                    ));
                 }
                 let request = UpdateTrackRequest {
                     title: None,

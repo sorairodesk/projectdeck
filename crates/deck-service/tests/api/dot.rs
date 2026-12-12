@@ -483,6 +483,15 @@ async fn written(app: &Router, name: &str, arguments: serde_json::Value) -> serd
     serde_json::from_str(&text).unwrap()
 }
 
+/// 利用者が画面で Track を Todo に上げる（採用する）。bot は Idea から上げられない。
+async fn adopt(h: &Harness, track: &str, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change(k)
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
+}
+
 fn deny() -> AttentionAnswer {
     AttentionAnswer::Deny(DenyAnswer {
         message: "今はしない".into(),
@@ -567,11 +576,38 @@ async fn dot_writes_run_directly_by_default() {
         let (is_error, text) = tool(&app, "project-p", "move_track", adopt).await;
         assert!(is_error, "{text}");
     }
+    // 作業中や Preview へ飛ばしても採用と同じなので、動かせない。Todo・作業中・Preview に作ることもできない。
+    let to_wip = serde_json::json!({ "track": track, "column": "in_progress" });
+    for column in ["in_progress", "preview"] {
+        let skip = serde_json::json!({ "track": track, "column": column });
+        let (is_error, text) = tool(&app, "project-p", "move_track", skip).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    for column in ["todo", "in_progress", "preview"] {
+        let new = serde_json::json!({ "title": "採用済みにしたい", "column": column });
+        let (is_error, text) = tool(&app, "project-p", "create_track", new).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    // Done から開き直すのも採用と同じ。
+    let done = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "済み", "column": "done" }),
+    )
+    .await;
+    let done = done["track"]["id"].as_str().unwrap().to_string();
+    for column in ["todo", "in_progress", "preview"] {
+        let reopen = serde_json::json!({ "track": done, "column": column });
+        let (is_error, text) = tool(&app, "project-p", "move_track", reopen).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    assert_eq!(h.state().await.tracks.len(), count + 2);
     assert_eq!(
         card_by_id(&h.state().await, &track).track.column,
         Column::Idea
     );
-    let to_wip = serde_json::json!({ "track": track, "column": "in_progress" });
+    // 利用者が採用したあとの列の移動は、bot ができる。
+    adopt(&h, &track, "adopt").await;
     assert_eq!(
         written(&app, "move_track", to_wip.clone()).await["status"],
         "done"
@@ -708,6 +744,13 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
     assert_eq!(again["status"], "done");
     assert_eq!(again["issue"]["number"], number.0);
     assert_eq!(h.github.state().issues.len(), 1);
+
+    // 利用者が採用した Track に足す Issue は、その作業の採用でもあるので、設定が自動でも承認を挟む。
+    adopt(&h, &track, "adopt").await;
+    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let reply = written(&app, "create_issue", more).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    assert_eq!(h.github.state().issues.len(), 1, "承認までは作らない");
 }
 
 /// dot の質問の答えの知らせ。
@@ -1589,6 +1632,7 @@ async fn dot_approval_is_chosen_per_write_and_can_return_to_auto() {
     let created = written(&app, "create_track", serde_json::json!({ "title": "T" })).await;
     assert_eq!(created["status"], "done");
     let track = created["track"]["id"].clone();
+    adopt(&h, track.as_str().unwrap(), "adopt").await;
     let to_todo = serde_json::json!({ "track": track, "column": "in_progress" });
     let reply = written(&app, "move_track", to_todo.clone()).await;
     assert_eq!(reply["status"], "awaiting_approval");
@@ -1631,14 +1675,14 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
     assert!(state.attention.is_empty());
     assert_eq!(card_by_id(&state, &track).track.column, Column::Idea);
 
-    // ほかの列への移動は、理由を Track のスレッドに書く。
+    // ほかの列への移動（ここでは Done へ）は、理由を Track のスレッドに書く。
     set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Auto, "a").await;
-    let wip = serde_json::json!({
+    let done = serde_json::json!({
         "track": track,
-        "column": "in_progress",
+        "column": "done",
         "reason": "  利用者に\n頼まれた  ",
     });
-    assert_eq!(written(&app, "move_track", wip).await["status"], "done");
+    assert_eq!(written(&app, "move_track", done).await["status"], "done");
     let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
     let thread = threads
         .threads
@@ -1661,7 +1705,7 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
     );
 
     // 長すぎる理由は断る。
-    let long = serde_json::json!({ "track": track, "column": "done", "reason": "あ".repeat(301) });
+    let long = serde_json::json!({ "track": track, "column": "idea", "reason": "あ".repeat(301) });
     let (is_error, text) = tool(&app, "project-p", "move_track", long).await;
     assert!(is_error, "{text}");
 }
@@ -1670,6 +1714,7 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
 async fn a_track_moved_while_waiting_is_not_moved_back_by_permission() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let track = card_of(&h.state().await, 1).track.id.0;
+    adopt(&h, &track, "adopt").await;
     set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
     let arguments = serde_json::json!({ "track": track, "column": "in_progress" });
     let reply = written(&app, "move_track", arguments).await;
@@ -1808,19 +1853,19 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
     let asked = {
         let (h, app) = dot_harness(SqliteStore::open(location.clone()).unwrap()).await;
         let track = card_of(&h.state().await, 1).track.id.0;
+        adopt(&h, &track, "adopt").await;
         set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
         let arguments = serde_json::json!({ "track": track, "column": "preview" });
         let reply = written(&app, "move_track", arguments).await;
         AttentionId(reply["attention"].as_str().unwrap().into())
     };
-    assert!(
-        SqliteStore::open(location.clone())
-            .unwrap()
-            .outbox()
-            .unwrap()
-            .is_empty(),
-        "許可の前は GitHub へ書くものを積まない"
-    );
+    // 許可の前は、bot の移動を GitHub へ書く待ちに積まない（積んであるのは利用者の採用だけ）。
+    let waiting = SqliteStore::open(location.clone())
+        .unwrap()
+        .outbox()
+        .unwrap();
+    let columns: Vec<Column> = waiting.iter().map(|e| e.column).collect();
+    assert_eq!(columns, [Column::Todo], "許可の前は bot の移動を積まない");
 
     let h = harness_with(SqliteStore::open(location.clone()).unwrap());
     let state = h.state().await;
