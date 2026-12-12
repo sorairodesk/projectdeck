@@ -18,6 +18,7 @@ mod done;
 mod progress;
 
 pub(super) use done::finish_tracks;
+pub(in crate::service) use done::mark_manual_move;
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
 
@@ -294,6 +295,7 @@ pub(super) fn updated_track(
     if let Some(tags) = &request.tags {
         track.tags = tags.clone();
     }
+    mark_manual_move(before.column, &mut track);
     if &track == before {
         return Ok(Change::none(track));
     }
