@@ -11,6 +11,8 @@ pub async fn move_track(track: &TrackId, column: Column) -> Result<Track, Client
         priority: None,
         clear_priority: false,
         tags: None,
+        model: None,
+        clear_model: false,
         idempotency_key: new_key(),
     })?;
     json_call(
