@@ -261,6 +261,24 @@ public struct AddThreadPostQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の
+/// `agent_repos`）の commit。起動・fork・前の実行から起こし直すたびに1つずつ足す。中身・URL・パスは
+/// 持たない。
+public struct AgentConfigUse: Codable, Sendable, Equatable, Hashable {
+	/// 設定の `agent_repos` の名前。
+	public let name: String
+	/// 使った commit の ID（16進）。
+	public let commit: String
+	/// その commit で起動した時刻。
+	public let at: Date
+
+	public init(name: String, commit: String, at: Date) {
+		self.name = name
+		self.commit = commit
+		self.at = at
+	}
+}
+
 /// 推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。
 public enum Effort: String, Codable, Sendable, Equatable, Hashable {
 	case low
@@ -4608,10 +4626,14 @@ public struct SessionResponse: Codable, Sendable, Equatable, Hashable {
 	/// この応答を作った時刻。`session.freshness` はこの時刻で判定した。
 	public let generated_at: Date
 	public let session: AgentSession
+	/// 作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を
+	/// 足す前の版で起動したセッションでは空（省く）。
+	public let agent_configs: [AgentConfigUse]?
 
-	public init(generated_at: Date, session: AgentSession) {
+	public init(generated_at: Date, session: AgentSession, agent_configs: [AgentConfigUse]?) {
 		self.generated_at = generated_at
 		self.session = session
+		self.agent_configs = agent_configs
 	}
 }
 
