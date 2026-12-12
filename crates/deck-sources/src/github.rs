@@ -31,8 +31,10 @@ const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesR
 headRefName,isCrossRepository,headRepositoryOwner";
 /// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
 const CI_FIELDS: &str = "number,statusCheckRollup";
-/// 作業セッションの PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
-const PR_VIEW_FIELDS: &str = "number,url,state,isDraft,headRefOid,statusCheckRollup";
+/// 作業セッションの PR や bot が Track に付ける PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
+/// 出どころ（fork か）も読む。
+const PR_VIEW_FIELDS: &str = "number,url,state,isDraft,headRefOid,statusCheckRollup,author,\
+headRefName,isCrossRepository,headRepositoryOwner";
 
 /// GraphQL の利用枠（1時間に5000点。同じアカウントの `gh` と共有する）の残りがこれより少なければ、
 /// 作業の取得を延期する。
@@ -148,6 +150,15 @@ struct Pr {
     body: String,
     #[serde(default)]
     closing_issues_references: Vec<ClosingReference>,
+    #[serde(flatten)]
+    head: PrHead,
+}
+
+/// PR を誰が、どのリポジトリのどのブランチから出したか。一覧（[`Pr`]）でも1つ読み（[`PrView`]）でも
+/// 同じ欄を読む。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrHead {
     /// 消えたアカウントでは `null`。
     #[serde(default)]
     author: Option<Login>,
@@ -165,7 +176,7 @@ struct Login {
     login: String,
 }
 
-/// `gh pr view` で読む PR 1つの状態・head・CI。
+/// `gh pr view` で読む PR 1つの状態・head・CI と、出どころ。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrView {
@@ -177,6 +188,8 @@ struct PrView {
     head_ref_oid: Option<String>,
     #[serde(default)]
     status_check_rollup: Vec<Check>,
+    #[serde(flatten)]
+    head: PrHead,
 }
 
 #[derive(Debug, Deserialize)]
@@ -334,7 +347,7 @@ fn state_of(number: u32, state: &str, is_draft: bool) -> Result<PrState, SourceE
 }
 
 /// PR の出どころ。head のリポジトリが `repo` と違うか、消えた fork（持ち主が読めない）なら外とみなす。
-fn pr_origin(repo: &RepoRef, pr: &Pr) -> PrOrigin {
+fn pr_origin(repo: &RepoRef, pr: &PrHead) -> PrOrigin {
     let same_owner = pr
         .head_repository_owner
         .as_ref()
@@ -361,7 +374,7 @@ fn pr_origin(repo: &RepoRef, pr: &Pr) -> PrOrigin {
 fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceError> {
     let mut best: HashMap<u32, ((bool, u8, u32), PrRef)> = HashMap::new();
     for pr in prs {
-        let origin = pr_origin(repo, pr);
+        let origin = pr_origin(repo, &pr.head);
         if origin.cross_repository {
             continue;
         }
@@ -1118,7 +1131,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             state: state_of(number, &view.state, view.is_draft)?,
             head_sha: view.head_ref_oid,
             ci: None,
-            origin: None,
+            origin: Some(pr_origin(repo, &view.head)),
         };
         if is_open(&pr) {
             pr.ci = ci_state(&view.status_check_rollup);

@@ -673,6 +673,63 @@ impl Service {
         }
     }
 
+    /// bot が Track に付ける PR が、企画のリポジトリのブランチから出たものかを確かめる。公開の
+    /// リポジトリでは誰でも fork から PR を出せるので、fork の PR を付けると、作業の PR と同じように
+    /// Track に並び、マージキューの判断の材料にもなってしまう（#319）。取り込んだ作業の PR で出どころが
+    /// 分かっていれば読み直さず、ほかは GitHub で1つずつ読む。読めない PR も付けない（分からないものは
+    /// つながない）。出どころは PR を出したあとで変わらないので、承認を待ったあとには読み直さない。
+    /// `gh` を呼ぶので、ロックを持たずに呼ぶ。利用者が画面で付ける PR（Track の API）は調べない。
+    fn check_dot_pr_origins(
+        &self,
+        state: &StoredState,
+        project: &ProjectId,
+        links: &[TrackItem],
+    ) -> Result<(), ApiError> {
+        for link in links {
+            let TrackItem::Pr(item) = link else {
+                continue;
+            };
+            let known = state
+                .works
+                .iter()
+                .filter(|w| &w.work.project == project && same_repo(&w.work.repo, item.repo()))
+                .filter_map(|w| w.pr.as_ref())
+                .filter(|pr| pr.number == item.number().0)
+                .any(|pr| pr.origin.as_ref().is_some_and(|o| !o.cross_repository));
+            if known {
+                continue;
+            }
+            let pr = self
+                .work_source
+                .fetch_pr(item.repo(), item.number().0)
+                .map_err(|error| {
+                    api_error(
+                        ApiErrorKind::Upstream,
+                        format!("{item} を GitHub で確かめられないので付けない: {error}"),
+                    )
+                })?;
+            match pr.origin {
+                Some(origin) if !origin.cross_repository => {}
+                Some(origin) => {
+                    return Err(api_error(
+                        ApiErrorKind::Forbidden,
+                        format!(
+                            "{item} は fork から出た PR（{}）なので、Track に付けるのは利用者が決める",
+                            origin.author
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(api_error(
+                        ApiErrorKind::Upstream,
+                        format!("{item} がどこから出た PR か分からないので付けない"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_dot_write(
         &self,
         coordinator: &CoordinatorId,
@@ -719,6 +776,7 @@ impl Service {
                         })
                         .collect::<Result<Vec<_>, ApiError>>()?;
                 check_links(&state, &project, &links)?;
+                self.check_dot_pr_origins(&state, &project, &links)?;
                 let lanes = lane_lock::checked_lanes(&args.lanes)?;
                 let column = args.column.unwrap_or(Column::Idea);
                 // Todo・作業中・Preview に作るのは、Idea から上げる（採用する）のと同じ。採用は

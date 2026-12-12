@@ -1891,6 +1891,60 @@ async fn only_the_user_takes_in_an_issue_written_by_someone_outside() {
     assert!(!text.contains("外の人"), "{text}");
 }
 
+/// 公開のリポジトリでは誰でも fork から PR を出せる。bot は fork の PR や、出どころを確かめられない PR を
+/// Track に付けられない（#319）。このリポジトリのブランチの PR は付けられ、取り込んだ作業の PR は
+/// 読み直さない。
+#[tokio::test]
+async fn the_bot_links_no_pr_from_a_fork() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let repo = work_ref(1).repo;
+    let origin = |author: &str, cross: bool| PrOrigin {
+        author: author.into(),
+        head_branch: "main".into(),
+        cross_repository: cross,
+    };
+    let pr_numbered = |number: u32, origin: Option<PrOrigin>| PrRef {
+        number,
+        origin,
+        ..pr(PrState::Open)
+    };
+    {
+        let mut works = h.works.lock().unwrap();
+        works.prs = vec![
+            (repo.clone(), pr_numbered(30, Some(origin("someone", true)))),
+            (
+                repo.clone(),
+                pr_numbered(31, Some(origin("sorairodesk", false))),
+            ),
+            (repo.clone(), pr_numbered(32, None)),
+        ];
+    }
+    let with_pr = |number: u32| {
+        serde_json::json!({
+            "title": format!("PR {number}"),
+            "links": [{ "kind": "pr", "repo": "o/r", "number": number }],
+        })
+    };
+    let before = h.state().await;
+    for (number, expected) in [(30, "fork"), (32, "分からない"), (33, "確かめられない")]
+    {
+        let (is_error, text) = tool(&app, "project-p", "create_track", with_pr(number)).await;
+        assert!(is_error && text.contains(expected), "#{number}: {text}");
+    }
+    assert_eq!(h.state().await.tracks, before.tracks);
+
+    let created = written(&app, "create_track", with_pr(31)).await;
+    assert_eq!(created["track"]["links"].as_array().unwrap().len(), 1);
+
+    // 取り込んだ作業の PR で、このリポジトリから出たと分かっているものは読み直さない。
+    let mut work = work_summary(5, Column::Idea);
+    work.pr = Some(pr_numbered(40, Some(origin("sorairodesk", false))));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let reads = pr_reads(&h).len();
+    written(&app, "create_track", with_pr(40)).await;
+    assert_eq!(pr_reads(&h).len(), reads);
+}
+
 #[tokio::test]
 async fn dot_approvals_and_waiting_writes_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();

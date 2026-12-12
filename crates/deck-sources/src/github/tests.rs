@@ -268,7 +268,7 @@ fn a_pr_whose_head_repository_is_gone_counts_as_a_fork() {
     gone["author"] = serde_json::Value::Null;
     let prs: Vec<Pr> = serde_json::from_str(&json(vec![gone.clone()])).unwrap();
     assert!(link_prs(&repo(), &prs).unwrap().is_empty());
-    let origin = pr_origin(&repo(), &prs[0]);
+    let origin = pr_origin(&repo(), &prs[0].head);
     assert!(origin.cross_repository);
     assert_eq!(origin.author, "");
 }
@@ -843,13 +843,14 @@ fn a_project_is_skipped_when_the_account_of_its_board_is_low() {
     assert_eq!(source.runner.calls.lock().unwrap().len(), 2);
 }
 
-const PR_VIEW: &str =
-    "gh pr view 9 --repo o/r --json number,url,state,isDraft,headRefOid,statusCheckRollup";
+const PR_VIEW: &str = "gh pr view 9 --repo o/r --json number,url,state,isDraft,headRefOid,\
+statusCheckRollup,author,headRefName,isCrossRepository,headRepositoryOwner";
 
 fn pr_view(state: &str, draft: bool, checks: Vec<serde_json::Value>) -> String {
     serde_json::json!({
         "number": 9, "url": "https://github.com/o/r/pull/9", "state": state, "isDraft": draft,
-        "headRefOid": "def", "statusCheckRollup": checks,
+        "headRefOid": "def", "statusCheckRollup": checks, "author": {"login": "sorairodesk"},
+        "headRefName": "deck/9", "isCrossRepository": false, "headRepositoryOwner": {"login": "o"},
     })
     .to_string()
 }
@@ -871,7 +872,11 @@ fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
             state: PrState::Draft,
             head_sha: Some("def".into()),
             ci: Some(CiState::Failed),
-            origin: None,
+            origin: Some(PrOrigin {
+                author: "sorairodesk".into(),
+                head_branch: "deck/9".into(),
+                cross_repository: false,
+            }),
         }
     );
     // 利用枠も一覧も読まない。
@@ -880,6 +885,30 @@ fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
         *source.runner.dirs.lock().unwrap(),
         [Some("/o-gh".to_string())]
     );
+}
+
+/// 1つ読んだ PR も、fork から出たものや head のリポジトリが分からないもの（消えた fork）は外から
+/// 出たものとして返す（#319。bot が Track に付ける PR の確かめに使う）。
+#[test]
+fn a_pr_read_alone_tells_a_fork_and_a_vanished_head() {
+    let read = |cross: bool, owner: serde_json::Value| {
+        let view = serde_json::json!({
+            "number": 9, "url": "https://github.com/o/r/pull/9", "state": "OPEN",
+            "isDraft": false, "headRefOid": "def", "statusCheckRollup": [],
+            "author": {"login": "someone"}, "headRefName": "main",
+            "isCrossRepository": cross, "headRepositoryOwner": owner,
+        })
+        .to_string();
+        let source =
+            GitHubSource::with_runner(vec![config()], FakeRunner::default().ok(PR_VIEW, &view));
+        source.fetch_pr(&repo(), 9).unwrap().origin.unwrap()
+    };
+    let fork = read(true, serde_json::json!({"login": "someone"}));
+    assert_eq!(fork.author, "someone");
+    assert!(fork.cross_repository);
+    assert!(read(false, serde_json::Value::Null).cross_repository);
+    assert!(read(false, serde_json::json!({"login": "other"})).cross_repository);
+    assert!(!read(false, serde_json::json!({"login": "O"})).cross_repository);
 }
 
 #[test]

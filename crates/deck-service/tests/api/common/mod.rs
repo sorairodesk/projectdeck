@@ -583,6 +583,7 @@ pub fn harness_with_models(
         fail_works: None,
         works_problem: None,
         pr_reads: Default::default(),
+        prs: Vec::new(),
     };
     let works_shared = Arc::new(Mutex::new(works));
     let work_fetches = Arc::new(AtomicUsize::new(0));

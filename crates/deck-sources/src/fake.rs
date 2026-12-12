@@ -26,8 +26,11 @@ pub struct FakeWorkSource {
     /// [`WorkSource::fetch_works`] が `works` と一緒に返す、一部だけ取れなかった失敗
     /// （[`Fetched::problem`]）。
     pub works_problem: Option<SourceError>,
-    /// [`WorkSource::fetch_pr`] で読んだ PR（呼ばれた順）。PR は `works` の同じ repo と番号の PR を返す。
+    /// [`WorkSource::fetch_pr`] で読んだ PR（呼ばれた順）。PR は `prs`、なければ `works` の同じ repo と
+    /// 番号の PR を返す。
     pub pr_reads: Arc<Mutex<Vec<(RepoRef, u32)>>>,
+    /// どの作業にも付いていない PR（fork から出た PR など）。[`WorkSource::fetch_pr`] だけが返す。
+    pub prs: Vec<(RepoRef, PrRef)>,
 }
 
 impl FakeWorkSource {
@@ -78,10 +81,16 @@ impl WorkSource for FakeWorkSource {
         if let Some(error) = &self.fail_with {
             return Err(error.clone());
         }
-        self.works
+        self.prs
             .iter()
-            .filter(|work| work.work.repo == *repo)
-            .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
+            .find(|(owner, pr)| owner == repo && pr.number == number)
+            .map(|(_, pr)| pr.clone())
+            .or_else(|| {
+                self.works
+                    .iter()
+                    .filter(|work| work.work.repo == *repo)
+                    .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
+            })
             .ok_or_else(|| SourceError::Failed(format!("PR がない: #{number}")))
     }
 }
