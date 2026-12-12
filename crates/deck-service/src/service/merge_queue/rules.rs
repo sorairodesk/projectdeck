@@ -200,6 +200,8 @@ mod tests {
             merge_sha: None,
             body: body.into(),
             from_fork: false,
+            head_branch: format!("feature/pr-{number}"),
+            author: "sorairodesk".into(),
         }
     }
 
