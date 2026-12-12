@@ -678,6 +678,16 @@ pub struct FileConfig {
     /// Slack の読み取り。省くと読まない。
     #[serde(default)]
     pub slack: Option<SlackConfig>,
+
+    // ---- CI の直しの止めどころ（`service/fix_loop.rs`） ----
+    /// 作業セッションの PR の CI の失敗を、1つの PR に何回まで知らせるか。上限まで知らせたあとにまた
+    /// 落ちたら、知らせずに利用者の判断待ちを開く。省くと5。1〜50。
+    #[serde(default)]
+    pub fix_loop_max_rounds: Option<u32>,
+    /// 最初の CI の失敗の知らせから、何分まで直しを待つか。過ぎてからまた落ちたら、知らせずに利用者の
+    /// 判断待ちを開く。省くと120。5〜10080（7日）。
+    #[serde(default)]
+    pub fix_loop_max_minutes: Option<u32>,
 }
 
 impl MergeQueueSettings {
@@ -967,6 +977,7 @@ impl FileConfig {
             }
         }
         config.check_merge_queue()?;
+        config.check_fix_loop()?;
         check_github_accounts(&config.github_accounts)?;
         let mut ids = std::collections::BTreeSet::new();
         for device in &config.devices {
@@ -991,6 +1002,38 @@ impl FileConfig {
             }
         }
         Ok(config)
+    }
+
+    fn check_fix_loop(&self) -> Result<(), String> {
+        use crate::service::{MAX_MINUTES_RANGE, MAX_ROUNDS_RANGE};
+        if let Some(rounds) = self.fix_loop_max_rounds
+            && !MAX_ROUNDS_RANGE.contains(&rounds)
+        {
+            return Err(format!(
+                "fix_loop_max_rounds は {}〜{} にする",
+                MAX_ROUNDS_RANGE.start(),
+                MAX_ROUNDS_RANGE.end()
+            ));
+        }
+        if let Some(minutes) = self.fix_loop_max_minutes
+            && !MAX_MINUTES_RANGE.contains(&minutes)
+        {
+            return Err(format!(
+                "fix_loop_max_minutes は {}〜{} にする",
+                MAX_MINUTES_RANGE.start(),
+                MAX_MINUTES_RANGE.end()
+            ));
+        }
+        Ok(())
+    }
+
+    /// CI の直しの止めどころ。省いた値は既定。
+    pub fn fix_loop_settings(&self) -> crate::FixLoopSettings {
+        let fallback = crate::FixLoopSettings::default();
+        crate::FixLoopSettings {
+            max_rounds: self.fix_loop_max_rounds.unwrap_or(fallback.max_rounds),
+            max_minutes: self.fix_loop_max_minutes.unwrap_or(fallback.max_minutes),
+        }
     }
 
     fn check_merge_queue(&self) -> Result<(), String> {
@@ -2053,6 +2096,32 @@ mod tests {
                 "\"host_id\"",
                 &format!("\"duet_gateway\": {broken}, \"host_id\""),
             );
+            assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn fix_loop_limits_default_and_are_checked() {
+        let config = FileConfig::parse(SAMPLE).unwrap();
+        assert_eq!(
+            config.fix_loop_settings(),
+            crate::FixLoopSettings::default()
+        );
+        assert_eq!(config.fix_loop_settings().max_rounds, 5);
+        assert_eq!(config.fix_loop_settings().max_minutes, 120);
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"fix_loop_max_rounds\": 3, \"fix_loop_max_minutes\": 30, \"host_id\"",
+        );
+        let settings = FileConfig::parse(&text).unwrap().fix_loop_settings();
+        assert_eq!((settings.max_rounds, settings.max_minutes), (3, 30));
+        for broken in [
+            "\"fix_loop_max_rounds\": 0",
+            "\"fix_loop_max_rounds\": 51",
+            "\"fix_loop_max_minutes\": 4",
+            "\"fix_loop_max_minutes\": 10081",
+        ] {
+            let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
             assert!(FileConfig::parse(&text).is_err(), "{broken}");
         }
     }

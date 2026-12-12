@@ -286,6 +286,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
+    service.enable_fix_loop(deck_service::FixLoop {
+        settings: config.fix_loop_settings(),
+        checks: Some(Arc::new(deck_service::GhFailedChecks::new(
+            gh_accounts.clone(),
+        ))),
+    })?;
     // 作業の変更（diff）は、Deck が作る worktree と手元の clone の中だけを読む。
     service.enable_session_diff(DiffPlaces {
         roots: std::iter::once(config.worktree_root.clone())
