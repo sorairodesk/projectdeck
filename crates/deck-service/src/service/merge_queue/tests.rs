@@ -1165,3 +1165,36 @@ fn the_review_and_the_judgment_run_outside_the_queue_tick() {
     assert_eq!(h.writes(), ["label #1 queue"]);
     assert_eq!(h.reviewer.requests().len(), 1);
 }
+
+/// 企画の AI の構成に `skills` の `review` があれば、その時点の `current` のファイルをレビューに渡す。
+/// 用意がない（`current` がない）ときは何も足さずに、組み込みの指示だけで読む（#292）。
+#[test]
+fn the_project_review_guide_is_passed_to_the_reviewer() {
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let h = reviewing(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let repos: Vec<crate::AgentRepoConfig> = serde_json::from_value(serde_json::json!([{
+        "name": "skills",
+        "path": "/srv/skills",
+        "skills": {(project().0): {"review": ["review/SKILL.md"]}},
+    }]))
+    .unwrap();
+    h.service
+        .enable_agent_plugins(crate::AgentPlugins::new(Some(dir.clone()), &repos))
+        .unwrap();
+
+    h.open_pr(1);
+    h.tick();
+    assert_eq!(h.reviewer.requests()[0].guide_files, Vec::<PathBuf>::new());
+
+    let file = dir.join("skills").join(A).join("review/SKILL.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "決まり").unwrap();
+    std::os::unix::fs::symlink(A, dir.join("skills/current")).unwrap();
+    h.open_pr(2);
+    h.tick();
+    let requests = h.reviewer.requests();
+    let second = requests.iter().find(|r| r.number == 2).unwrap();
+    assert_eq!(second.guide_files, [file]);
+}

@@ -289,3 +289,22 @@ fn bad_plugin_dirs_are_refused() {
         );
     }
 }
+
+/// Deck が組み立てた案内の文は、ファイルの中身の後ろに `--append-system-prompt` で足す（#292）。
+#[test]
+fn system_prompt_texts_follow_the_files() {
+    let mut spec = with_id(LaunchSpec::work("/work"));
+    spec.system_prompt_texts = vec!["案内".to_string()];
+    let args = claude_args(&spec).unwrap();
+    assert_eq!(all_values(&args, "--append-system-prompt"), ["案内"]);
+
+    let file = std::env::temp_dir().join(format!("deck-args-{}.md", std::process::id()));
+    std::fs::write(&file, "記憶").unwrap();
+    spec.system_prompt_files = vec![file.clone()];
+    let args = claude_args(&spec).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(
+        all_values(&args, "--append-system-prompt"),
+        ["記憶\n\n案内"]
+    );
+}
