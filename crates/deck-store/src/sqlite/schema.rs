@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25,
+    V22, V23, V24, V25, V26,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -739,6 +739,18 @@ const V25: &str = "
 ALTER TABLE work_versions ADD COLUMN pr_author TEXT;
 ALTER TABLE work_versions ADD COLUMN pr_head_branch TEXT;
 ALTER TABLE work_versions ADD COLUMN pr_cross_repo INTEGER;
+";
+
+/// 作業セッションの起動に使った AI の構成（別リポジトリの名前と commit、起動の時刻）。表を足すだけで、
+/// 既存の表へは外部キーを張らない。前の版は知らずに無視し、前の版で起動したセッションは行を持たない。
+const V26: &str = "
+CREATE TABLE session_agent_configs (
+    session TEXT NOT NULL,
+    name TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX session_agent_configs_by_session ON session_agent_configs(session);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

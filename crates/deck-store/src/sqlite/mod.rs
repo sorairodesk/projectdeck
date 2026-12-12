@@ -1,5 +1,6 @@
 //! SQLite の [`DeckStore`]。
 
+mod agent_config;
 mod board;
 mod coordinator;
 mod read;

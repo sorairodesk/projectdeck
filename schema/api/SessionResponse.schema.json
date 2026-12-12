@@ -1,5 +1,28 @@
 {
   "$defs": {
+    "AgentConfigUse": {
+      "description": "作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の\n`agent_repos`）の commit。起動・fork・前の実行から起こし直すたびに1つずつ足す。中身・URL・パスは\n持たない。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "その commit で起動した時刻。"
+        },
+        "commit": {
+          "description": "使った commit の ID（16進）。",
+          "type": "string"
+        },
+        "name": {
+          "description": "設定の `agent_repos` の名前。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "commit",
+        "at"
+      ],
+      "type": "object"
+    },
     "AgentSession": {
       "description": "Agent のセッション。",
       "properties": {
@@ -415,6 +438,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "セッション1つの応答（`GET /v2/sessions/{session}`、起動・中断・fork の応答）。",
   "properties": {
+    "agent_configs": {
+      "description": "作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を\n足す前の版で起動したセッションでは空（省く）。",
+      "items": {
+        "$ref": "#/$defs/AgentConfigUse"
+      },
+      "type": "array"
+    },
     "generated_at": {
       "$ref": "#/$defs/Timestamp",
       "description": "この応答を作った時刻。`session.freshness` はこの時刻で判定した。"
