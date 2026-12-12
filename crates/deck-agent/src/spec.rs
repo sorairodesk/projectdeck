@@ -15,9 +15,10 @@ pub const CHAT_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// 統括 dot が使える MCP のツール。サービスの MCP サーバーの名前は [`DECK_MCP_SERVER`] にする。
 ///
 /// `deck_state`・`deck_work`・`read_session`・`read_slack` は読むだけ（`read_slack` はサービスが Slack を
-/// 設定しているときだけ出す）。残りは Deck への書き込みで、利用者の承認を挟むかは
+/// 設定しているときだけ出す）。`post_to_gateway` は窓口（Duet・Muse など）への質問と報告を残すだけで、
+/// Deck の状態は変えない。残りは Deck への書き込みで、利用者の承認を挟むかは
 /// サービスが企画の設定で決める（CLI の権限の確認では止めない）。
-pub const COORDINATOR_MCP_TOOLS: [&str; 13] = [
+pub const COORDINATOR_MCP_TOOLS: [&str; 14] = [
     "mcp__deck__deck_state",
     "mcp__deck__deck_work",
     "mcp__deck__read_session",
@@ -31,6 +32,7 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 13] = [
     "mcp__deck__supersede_asks",
     "mcp__deck__request_go_ahead",
     "mcp__deck__enqueue_pr",
+    "mcp__deck__post_to_gateway",
 ];
 
 /// 作業用のセッションで、権限の確認（分類器と Deck の判断待ち）を通さずに使ってよい開発のコマンド。
@@ -48,7 +50,7 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 13] = [
 /// 起動のときにも checkout しているときに限り、名前で書いた決まった形を起動のときに足す
 /// （[`crate::own_push_rules`]。サービスの PC で動くセッションだけ）。force の push、ほかのブランチ、
 /// develop・main などの統合ブランチへの push は入らない。
-pub const WORK_TOOLS: [&str; 38] = [
+pub const WORK_TOOLS: [&str; 37] = [
     "Bash(cargo:*)",
     "Bash(just:*)",
     "Bash(rustup show:*)",
@@ -78,7 +80,6 @@ pub const WORK_TOOLS: [&str; 38] = [
     "Bash(gh pr checks:*)",
     "Bash(gh pr create:*)",
     "Bash(gh pr edit:*)",
-    "Bash(gh pr ready:*)",
     "Bash(gh pr comment:*)",
     "Bash(gh issue view:*)",
     "Bash(gh issue list:*)",
