@@ -27,3 +27,11 @@
   border-color: var(--ink-subtle);
   cursor: not-allowed;
 }
+
+/* Idea のカードの見出しの右に並べるボタン（相談・直す・消す）と、直す欄・消す前の確かめ（#348） */
+.idea-tools { display: flex; flex-wrap: wrap; gap: var(--space-3); align-items: center; }
+.idea-edit, .idea-delete { color: var(--ink-muted); }
+.idea-rewrite, .idea-delete-confirm { display: grid; gap: var(--space-3); }
+.idea-rewrite textarea { min-height: 5rem; }
+.idea-delete-confirm .hint { margin: 0; }
+.idea-tools .notice { flex-basis: 100%; }

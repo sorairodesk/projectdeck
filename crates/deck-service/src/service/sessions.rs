@@ -324,6 +324,85 @@ impl Service {
         self.gh_env(&targets)
     }
 
+    /// 作業セッションに渡す AI の構成（設定の `agent_repos` と `agent_config_dir`）。起動のときに1度だけ
+    /// 渡す。渡さなければ、作業セッションにプラグインを渡さない。
+    pub fn enable_agent_plugins(&self, plugins: crate::AgentPlugins) -> Result<(), String> {
+        if plugins.is_empty() {
+            return Ok(());
+        }
+        self.agent_plugins
+            .set(plugins)
+            .map_err(|_| "AI の構成はもう決めてある".to_string())
+    }
+
+    /// 紐づけ先の企画（最初の紐づけ先のもの。企画の設定と同じ）のプラグインを、今の `current` で解く。
+    pub(super) fn agent_plugins_for(&self, targets: &[BindingTarget]) -> crate::ResolvedPlugins {
+        let Some(plugins) = self.agent_plugins.get() else {
+            return Default::default();
+        };
+        let Some(target) = targets.first() else {
+            return Default::default();
+        };
+        let project = match target {
+            BindingTarget::Project(id) => Some(id.clone()),
+            BindingTarget::Work(work) => Some(work.project.clone()),
+            BindingTarget::Track(_) => lock(&self.inner)
+                .store
+                .state()
+                .ok()
+                .and_then(|state| project_of(target, &state.tracks).cloned()),
+        };
+        project
+            .map(|project| plugins.resolve(&project.0))
+            .unwrap_or_default()
+    }
+
+    /// 保存しているセッションの紐づけ先の企画のプラグイン（[`Service::agent_plugins_for`]）。
+    /// `--resume` で起こし直すときに使う。
+    pub(super) fn agent_plugins_of_session(&self, id: &SessionId) -> crate::ResolvedPlugins {
+        if self.agent_plugins.get().is_none() {
+            return Default::default();
+        }
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Default::default();
+        };
+        let targets: Vec<BindingTarget> = state
+            .bindings
+            .into_iter()
+            .filter(|b| &b.session == id)
+            .map(|b| b.target)
+            .collect();
+        self.agent_plugins_for(&targets)
+    }
+
+    /// 作業セッションに渡すプラグインを `spec` に入れ、使った commit を返す。作業用で、サービスの PC で
+    /// 動くものだけ（会話用と統括 dot は skill を読まず、別の端末にはこのフォルダがない）。
+    pub(super) fn add_agent_plugins(
+        &self,
+        spec: &mut LaunchSpec,
+        resolve: impl FnOnce() -> crate::ResolvedPlugins,
+    ) -> Vec<crate::UsedAgentConfig> {
+        if spec.role != SessionRole::Work || spec.remote.is_some() || !spec.plugin_dirs.is_empty() {
+            return Vec::new();
+        }
+        let resolved = resolve();
+        spec.plugin_dirs = resolved.dirs;
+        resolved.used
+    }
+
+    /// 起動したセッションが使った AI の構成をログに残す（名前と commit の短い ID だけ）。
+    pub(super) fn note_agent_config(&self, id: &SessionId, used: &[crate::UsedAgentConfig]) {
+        if used.is_empty() {
+            return;
+        }
+        let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
+        eprintln!(
+            "deck-service: セッション {} は AI の構成 {} で起動した",
+            id.0,
+            names.join(", ")
+        );
+    }
+
     /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
     pub(super) fn launch(
         &self,
@@ -344,7 +423,9 @@ impl Service {
         if spec.remote.is_none() {
             self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
         }
+        let used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
         let started = runtime.start(spec).map_err(agent_error)?;
+        self.note_agent_config(&started.id, &used);
         self.pump_locked(runtime);
         let response = self.bind_started(&started.id, targets, settings);
         // 失敗を返すと同じ鍵の再送でもう1つ起動するので、起動したプロセスは止めてから返す。
