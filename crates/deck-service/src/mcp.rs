@@ -823,8 +823,36 @@ fn work_tool(
         },
         issue: IssueNumber(issue),
     };
+    let snapshot = service.snapshot()?;
+    if let Some(stored) = snapshot.works.iter().find(|w| w.work == work)
+        && untaken_outside(&snapshot, stored)
+    {
+        return Err(ApiError {
+            kind: ApiErrorKind::Forbidden,
+            message: "外の人が書いた Issue で、利用者がまだ Track に取り込んでいないので読めない"
+                .into(),
+        });
+    }
     let detail = service.work_detail(&work, Detail::Full)?;
     Ok(work_summary_of(detail))
+}
+
+/// 外の人が書いた Issue（[`WorkSummary::outside_author`]）で、まだどの Track にも入っていない作業。
+/// 利用者が取り込むまで、題名も本文もエージェントに見せない（#319）。
+fn untaken_outside(state: &StateSnapshot, work: &WorkSummary) -> bool {
+    work.outside_author.is_some()
+        && !state.tracks.iter().any(|card| {
+            card.track.links.iter().any(|link| {
+                link.item.github().is_some_and(|item| {
+                    item.number() == work.work.issue
+                        && item
+                            .repo()
+                            .owner
+                            .eq_ignore_ascii_case(&work.work.repo.owner)
+                        && item.repo().name.eq_ignore_ascii_case(&work.work.repo.name)
+                })
+            })
+        })
 }
 
 fn issue_url(work: &WorkRef) -> String {
@@ -970,10 +998,17 @@ fn state_summary(
             .any(|card| &card.track.id == id && in_scope(&card.track.project)),
     };
     let projects: Vec<_> = state.projects.iter().filter(|p| in_scope(&p.id)).collect();
+    // 利用者がまだ取り込んでいない外の人の Issue は、数だけを出す（題名は見せない）。
+    let outside = state
+        .works
+        .iter()
+        .filter(|w| in_scope(&w.work.project) && untaken_outside(&state, w))
+        .count();
     let works: Vec<_> = state
         .works
         .iter()
         .filter(|w| in_scope(&w.work.project) && (include_done || w.column != Column::Done))
+        .filter(|w| !untaken_outside(&state, w))
         .map(|w| {
             let mut value = json!(w);
             value["issue_url"] = json!(issue_url(&w.work));
@@ -1112,6 +1147,9 @@ fn state_summary(
     }
     if omitted_sessions > 0 && options.wants("sessions") {
         summary["sessions_omitted"] = json!(omitted_sessions);
+    }
+    if outside > 0 && options.wants("works") {
+        summary["outside_issues_untaken"] = json!(outside);
     }
     summary
 }

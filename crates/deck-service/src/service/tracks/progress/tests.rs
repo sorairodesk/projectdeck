@@ -25,6 +25,7 @@ fn work_ref(issue: u32) -> WorkRef {
 
 fn work(issue: u32, pr: Option<(u32, PrState)>) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
         work: work_ref(issue),
         title: format!("#{issue}"),
         column: Column::Todo,

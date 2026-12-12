@@ -372,6 +372,7 @@ mod tests {
 
     fn adopted(issue: u32, label: &str) -> deck_api::WorkSummary {
         deck_api::WorkSummary {
+            outside_author: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: RepoRef {

@@ -2,7 +2,7 @@ use super::*;
 use crate::CommandOutput;
 use crate::testing::FakeRunner;
 
-const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt";
+const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt,author";
 const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,headRefName,isCrossRepository,headRepositoryOwner";
 const CHECKS: &str =
     "gh pr list --repo o/r --state open --limit 1000 --json number,statusCheckRollup";
@@ -360,7 +360,7 @@ fn runner_errors_are_passed_through() {
 fn work_detail_includes_pr_body_and_files_from_all_pages() {
     let runner = runner()
         .ok(
-            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt",
+            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt,author",
             &issue(1, "OPEN", &[]).to_string(),
         )
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
@@ -415,7 +415,7 @@ fn detail_runner(pr_for_issue: bool) -> FakeRunner {
     let body = if pr_for_issue { "Refs #1" } else { "Refs #2" };
     runner()
         .ok(
-            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt",
+            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt,author",
             &issue(1, "OPEN", &[]).to_string(),
         )
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
@@ -935,4 +935,56 @@ fn a_pr_read_alone_reads_status_contexts_of_an_open_pr() {
     assert_eq!(read(&["SUCCESS", "EXPECTED"]), Some(CiState::Pending));
     assert_eq!(read(&["SUCCESS", "ERROR"]), Some(CiState::Failed));
     assert_eq!(read(&["EXPECTED", "ERROR"]), Some(CiState::Failed));
+}
+
+/// 書いた人を付けた Issue。
+fn issue_by(number: u32, author: Option<&str>) -> serde_json::Value {
+    let mut value = issue(number, "OPEN", &[]);
+    value["author"] = match author {
+        Some(login) => serde_json::json!({"login": login, "is_bot": false}),
+        None => serde_json::Value::Null,
+    };
+    value
+}
+
+#[test]
+fn issues_by_someone_other_than_the_deck_account_carry_their_author() {
+    let issues = || {
+        json(vec![
+            issue_by(1, Some("Deck-Owner")),
+            issue_by(2, Some("someone")),
+            // 消えたアカウントは見分けられないので、今までどおり扱う。
+            issue_by(3, None),
+            issue(4, "OPEN", &[]),
+        ])
+    };
+    let fetch = |rate: serde_json::Value| {
+        let runner = FakeRunner::default()
+            .ok(&rate_line(), &rate.to_string())
+            .ok(&board_line(), &board(&[]))
+            .ok(ISSUES, &issues())
+            .ok(PRS, &json(vec![]));
+        let works = source(runner).fetch_works().unwrap().items;
+        works
+            .into_iter()
+            .map(|work| (work.work.issue.0, work.outside_author))
+            .collect::<Vec<_>>()
+    };
+    let limit = serde_json::json!({"remaining": 5000, "resetAt": "2026-12-01T10:00:00Z"});
+    assert_eq!(
+        fetch(serde_json::json!({"data": {"viewer": {"login": "deck-owner"}, "rateLimit": limit}})),
+        [
+            (1, None),
+            (2, Some("someone".to_string())),
+            (3, None),
+            (4, None)
+        ],
+        "名義は大文字と小文字を区別せずに比べる"
+    );
+    // 名義が読めなければ見分けない。
+    assert!(
+        fetch(serde_json::json!({"data": {"rateLimit": limit}}))
+            .iter()
+            .all(|(_, author)| author.is_none())
+    );
 }

@@ -559,7 +559,7 @@ async fn dot_writes_run_directly_by_default() {
 
     // 取り込んだ作業は、もう Track になっている。
     let count = h.state().await.tracks.len();
-    let created = written(&app, "create_track", dot_new_track("見本", 11)).await;
+    let created = written(&app, "create_track", serde_json::json!({ "title": "見本" })).await;
     assert_eq!(created["status"], "done");
     let track = created["track"]["id"].as_str().unwrap().to_string();
     let state = h.state().await;
@@ -1504,7 +1504,7 @@ async fn manual_dot_writes_do_nothing_without_permission() {
     assert_eq!(h.state().await.dot_approvals[0].manual, DotWriteKind::ALL);
 
     let requests = [
-        ("create_track", dot_new_track("2つ目", 12)),
+        ("create_track", serde_json::json!({ "title": "2つ目" })),
         (
             "move_track",
             serde_json::json!({ "track": track, "column": "done" }),
@@ -1841,6 +1841,54 @@ async fn dot_writes_stay_inside_the_project() {
     )
     .await;
     assert!(is_error, "{text}");
+}
+
+#[tokio::test]
+async fn only_the_user_takes_in_an_issue_written_by_someone_outside() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(9, Column::Idea);
+    work.title = "外の人の題名".into();
+    work.outside_author = Some("someone".into());
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let before = h.state().await;
+
+    // Issue としても、同じ番号の PR としても付けられない。まだ取り込んでいない Issue も付けられない。
+    let as_pr = serde_json::json!({
+        "title": "T",
+        "links": [{ "kind": "pr", "repo": "o/r", "number": 9 }],
+    });
+    for (arguments, expected) in [
+        (dot_new_track("T", 9), "外の人"),
+        (as_pr, "外の人"),
+        (dot_new_track("T", 99), "取り込んでいない"),
+    ] {
+        let (is_error, text) = tool(&app, "project-p", "create_track", arguments).await;
+        assert!(is_error && text.contains(expected), "{text}");
+    }
+    assert_eq!(h.state().await.tracks, before.tracks);
+
+    // 取り込むまでは、bot に題名も本文も見せない（数だけ）。
+    let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(!text.contains("外の人の題名"), "{text}");
+    assert!(text.contains("outside_issues_untaken"), "{text}");
+    let open = serde_json::json!({ "project": "p", "repo": "o/r", "issue": 9 });
+    let (is_error, text) = tool(&app, "project-p", "deck_work", open.clone()).await;
+    assert!(is_error && text.contains("外の人"), "{text}");
+
+    // 利用者は画面の Track API で取り込める。
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(9).repo, IssueNumber(9)));
+    let taken = new_track("外の人の Issue", vec![issue.clone()], "take-in");
+    let created: Track = read(h.post("/v2/tracks", &taken).await).await;
+    assert_eq!(created.column, Column::Idea);
+    assert!(created.links.iter().any(|link| link.item == issue));
+    let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(
+        text.contains("外の人の題名"),
+        "取り込んだあとは見える: {text}"
+    );
+    // 偽の取得元に詳細はないので取得では失敗するが、外の人の Issue としては断らない。
+    let (_, text) = tool(&app, "project-p", "deck_work", open).await;
+    assert!(!text.contains("外の人"), "{text}");
 }
 
 #[tokio::test]

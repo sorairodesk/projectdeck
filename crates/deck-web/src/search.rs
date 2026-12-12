@@ -528,6 +528,7 @@ mod tests {
 
     fn work(issue: u32, title: &str) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),

@@ -467,6 +467,7 @@ fn track_card() -> TrackCard {
 
 fn work() -> WorkSummary {
     WorkSummary {
+        outside_author: None,
         work: work_ref(),
         title: "段0：Cargo workspace と deck-api".into(),
         column: Column::InProgress,

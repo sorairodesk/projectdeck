@@ -80,6 +80,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         updated_at: Some(before(now, 600)),
     };
     let card = |issue, title: &str, column, priority, pr| WorkSummary {
+        outside_author: None,
         work: work("plant-log", "plant-log", issue),
         title: title.into(),
         column,

@@ -409,6 +409,7 @@ impl Service {
         issue: IssueNumber,
     ) -> Result<(), ApiError> {
         let work = WorkSummary {
+            outside_author: None,
             work: WorkRef {
                 project: target.project,
                 repo: target.repo,

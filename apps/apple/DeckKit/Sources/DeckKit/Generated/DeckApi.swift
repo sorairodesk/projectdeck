@@ -4929,8 +4929,12 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 	public let tags: [Tag]?
 	public let pr: PrRef?
 	public let updated_at: Date?
+	/// Issue を書いたのが Deck の GitHub の名義（その owner を読むアカウント）でないとき、書いた
+	/// アカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。
+	/// 名義か書いた人が読めなければ持たない。
+	public let outside_author: String?
 
-	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?) {
+	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?, outside_author: String?) {
 		self.work = work
 		self.title = title
 		self.column = column
@@ -4938,6 +4942,7 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 		self.tags = tags
 		self.pr = pr
 		self.updated_at = updated_at
+		self.outside_author = outside_author
 	}
 }
 

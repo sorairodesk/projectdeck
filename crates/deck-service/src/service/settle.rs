@@ -153,6 +153,7 @@ mod tests {
 
     fn work(issue: u32, pr: Option<PrState>) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),

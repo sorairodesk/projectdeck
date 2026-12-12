@@ -202,6 +202,7 @@ async fn agents_reach_only_the_work_sessions_of_adopted_issues() {
     let muse = agent_token(&h, "muse").await;
     // 「採用」の Issue（#1）の作業セッションと、ラベルのない Issue（#2）の作業セッション。
     h.works.lock().unwrap().works.push(WorkSummary {
+        outside_author: None,
         tags: Vec::new(),
         ..work_summary(2, Column::Todo)
     });
