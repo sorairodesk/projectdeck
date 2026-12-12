@@ -107,7 +107,7 @@ impl Machine {
             worktree: spec
                 .remote
                 .is_none()
-                .then(|| Worktree::local(spec.cwd.clone())),
+                .then(|| Worktree::launched(spec.cwd.clone(), spec.push_branch.as_deref())),
             launch_permission_mode: spec.permission_mode.clone(),
             next_seq: spec.first_seq,
             interrupting: false,

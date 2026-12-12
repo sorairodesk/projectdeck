@@ -85,6 +85,11 @@ pub struct LaunchSpec {
     /// `claude` に足す環境変数（セッションの中の `gh` のアカウントを選ぶ `GH_CONFIG_DIR` など）。
     /// サービスの PC で動かすときだけ渡し、別の端末（`remote`）では渡さない。
     pub env: Vec<(String, String)>,
+    /// 作業用のセッションが確認なしに origin へ push してよいブランチ。Deck が作業フォルダを用意した
+    /// ときに作るか選んで記録したもの（`feature/<slug>` か、開いている PR のブランチ）。セッションが
+    /// 起動のときに checkout しているのがこのブランチのときだけ使う（[`crate::launch_push_branch`]）。
+    /// `None` なら push はいつも確認する。別の端末で動くセッションでは使わない。
+    pub push_branch: Option<String>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は

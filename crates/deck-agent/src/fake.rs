@@ -424,6 +424,7 @@ mod tests {
             remote: None,
             wait_ports: vec![],
             env: vec![],
+            push_branch: None,
         }
     }
 
