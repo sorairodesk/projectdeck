@@ -180,6 +180,16 @@
     "path": "/v2/ideas/{idea}/draft"
   },
   {
+    "method": "PUT",
+    "name": "update_idea",
+    "path": "/v2/ideas/{idea}/text"
+  },
+  {
+    "method": "POST",
+    "name": "delete_idea",
+    "path": "/v2/ideas/{idea}/delete"
+  },
+  {
     "method": "POST",
     "name": "set_idea_issue_setting",
     "path": "/v2/idea-issue-settings"

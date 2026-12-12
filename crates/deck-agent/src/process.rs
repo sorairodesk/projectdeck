@@ -150,6 +150,18 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         }
         // 選択式の質問は PermissionDecision で答えを返せないので、本文で質問させる。
         push("--disallowedTools", "AskUserQuestion");
+        // AI の構成のプラグイン（skill など）は作業用のセッションにだけ渡す。パスはサービスの PC のものなので、
+        // 別の端末で動くセッションには渡さない。
+        if spec.role == SessionRole::Work && spec.remote.is_none() {
+            for dir in &spec.plugin_dirs {
+                let text = dir
+                    .to_str()
+                    .filter(|text| dir.is_absolute() && !text.chars().any(char::is_control));
+                let text = text
+                    .ok_or_else(|| AgentError::Spawn("プラグインのフォルダの指定が不正".into()))?;
+                push("--plugin-dir", text);
+            }
+        }
     }
 
     if !spec.system_prompt_files.is_empty() {
@@ -542,6 +554,18 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             program: program.to_str().unwrap().into(),
         });
         spec
+    }
+
+    /// 別の端末で動く作業用のセッションには、サービスの PC のプラグインのフォルダを渡さない（#292）。
+    #[test]
+    fn remote_work_session_gets_no_plugin_dirs() {
+        let mut spec = remote_spec(Path::new("/remote/work"), Path::new("/c"));
+        spec.plugin_dirs = vec![PathBuf::from("/deck/agent-config/s/abc/plugins/dev")];
+        let args = claude_args(&spec).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--plugin-dir"), "{args:?}");
+        spec.remote = None;
+        let args = claude_args(&spec).unwrap();
+        assert!(args.iter().any(|arg| arg == "--plugin-dir"));
     }
 
     fn allowed_tools(spec: &LaunchSpec) -> Vec<String> {

@@ -253,6 +253,8 @@ pub struct Service {
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
     fix_loop: std::sync::OnceLock<fix_loop::FixLoop>,
+    /// 作業セッションに渡す AI の構成のプラグイン（`sessions.rs`）。設定しなければ渡さない。
+    agent_plugins: std::sync::OnceLock<crate::AgentPlugins>,
     /// 書いた作業の節目（`tracks/progress.rs`）。
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
@@ -664,6 +666,7 @@ impl Service {
                 started.unix_secs(),
             )),
             fix_loop: std::sync::OnceLock::new(),
+            agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             gh_accounts: deps.gh_accounts,
