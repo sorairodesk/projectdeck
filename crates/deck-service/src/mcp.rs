@@ -273,7 +273,7 @@ fn tools() -> Value {
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "links": {
                         "type": "array",
-                        "description": "つなぐ Issue・PR（企画のリポジトリのもの）と書類",
+                        "description": "つなぐ Issue・PR（企画のリポジトリのもの。fork から出た PR はつなげない）と書類",
                         "items": {
                             "type": "object",
                             "properties": {
