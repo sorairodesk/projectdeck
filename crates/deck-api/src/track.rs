@@ -408,6 +408,25 @@ pub struct CardDisplay {
     /// 前の Track と後の Track。どちらもなければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<CardOrder>,
+    /// 区画の見込み（#309）。つないだ Issue の `area:<区画>` ラベルから読んだ区画の名前。見込みは
+    /// ロックに使わない（ロックは作業を始めるときに確定した [`Track::lanes`] だけ）。なければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_lanes: Vec<String>,
+    /// 区画が重なる、採用した（Todo・作業中・Preview の）ほかの Track。区画は確定したもの
+    /// （[`Track::lanes`]）を、なければ見込みを比べる。空なら、採用しても並列に走れる見込み。
+    /// Done の Track と、区画が確定も見込みもない Track では省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_overlaps: Vec<CardLaneOverlap>,
+}
+
+/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardLaneOverlap {
+    pub track: TrackId,
+    pub title: String,
+    /// 重なる区画の名前。
+    pub lanes: Vec<String>,
 }
 
 /// カードに描く、Track の前後のつながり。
@@ -449,6 +468,8 @@ impl Default for CardDisplay {
             queue: None,
             enqueue: None,
             order: None,
+            planned_lanes: Vec::new(),
+            lane_overlaps: Vec::new(),
         }
     }
 }

@@ -1308,6 +1308,8 @@ mod tests {
                 queue: None,
                 enqueue: None,
                 order: None,
+                planned_lanes: vec![],
+                lane_overlaps: vec![],
             },
             ..track("t", "p", Column::Todo, vec![])
         }];

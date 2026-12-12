@@ -447,6 +447,12 @@ fn track_card() -> TrackCard {
                     tone: CardTone::Working,
                 }),
             }),
+            planned_lanes: vec!["tracks".into(), "api".into()],
+            lane_overlaps: vec![CardLaneOverlap {
+                track: TrackId("tr6a1d0000-0011223344556677".into()),
+                title: "契約 PR：Track に区画を足す".into(),
+                lanes: vec!["api".into()],
+            }],
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],
