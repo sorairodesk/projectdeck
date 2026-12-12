@@ -352,6 +352,7 @@ impl Service {
     }
 }
 
+mod drift;
 mod triage;
 
 #[cfg(test)]

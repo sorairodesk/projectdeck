@@ -261,6 +261,11 @@
   },
   {
     "method": "GET",
+    "name": "get_board_drift",
+    "path": "/v2/board/drift"
+  },
+  {
+    "method": "GET",
     "name": "list_threads",
     "path": "/v2/projects/{project}/threads"
   },

@@ -31,6 +31,20 @@ GitHub Projects の Status は、Track の列を動かしません。
 - **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
 - **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
 
+## 復旧（GitHub から手で取り込む）
+
+Deck の記録を作り直したときなど、GitHub の看板のほうが正しいときは、管理者がずれを見て、選んだ Track だけを取り込みます。続けて同期はしません。
+
+1. `deck-cli board drift [--project <企画のID>]` で、ずれの一覧を見ます（`GET /v2/board/drift`、`board_sync/drift.rs`）。
+   - Status は、Deck が最後に取得した値です。GitHub を新しく読みには行きません。最後に取得した時刻も出ます。
+   - GitHub の Done は出しません。Done は Issue の close・PR のマージを取得して Deck が動かします。
+   - Deck の書き込みを送り終えていない項目は出しません（GitHub がまだ古い値のため）。
+   - 採用のラベルは、Track が Idea のときだけ Todo のずれとして出します。
+   - 1つの Track の項目が別々の列を示すときは、列ごとに1行です。
+2. 取り込む Track を選び、`deck-cli board take --track <Track の ID> [--column <列>]` で動かします。一覧を取り直してから、Track の列を変える API（`POST /v2/tracks/{track}`）を呼びます。一覧にない列には動かしません。`--column` を省けるのは、その Track のずれが1つのときだけです。
+
+取り込みは Deck の操作として記録され、Track の列は GitHub にも書かれます。Todo に取り込むと、その Track は採用したことになります。
+
 ## 決まり
 
 - **Issue を触る GitHub Actions の workflow を足しません。** 列の移動、採用、ラベルの付け外し、並べ替え、看板への追加は deck-service の処理で行います。CI、PR のラベル（`labeler.yml`）、develop 向け PR の自動マージ（`auto-merge.yml`）は Actions のままでかまいません。
@@ -41,5 +55,4 @@ GitHub Projects の Status は、Track の列を動かしません。
 
 - **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
 - **bot が自分で拾う条件：** 今は「採用」ラベルの Issue です。Deck の Todo 列の Track に変えます（#376）。それまでは、ラベルを付けた人が許可を出せます。
-- **復旧の手取り込み：** GitHub の Status・ラベルを読んで Deck との違いを出し、管理者が選んで取り込む手順は、まだありません（#299 の残り）。
 - **採用ラベルの写し：** 採用したときに「採用」ラベルを付ける写しは、まだありません（#299 の残り）。
