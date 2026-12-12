@@ -10,8 +10,8 @@ use deck_api::*;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
 
 use super::{
-    Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lock,
-    not_found, stored_project, track_order,
+    Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
+    lock, not_found, stored_project, track_order,
 };
 
 mod done;
@@ -504,11 +504,13 @@ pub(super) fn track_cards(
     moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
 ) -> Vec<TrackCard> {
     let holders = lane_lock::holders(state);
-    state
+    let mut cards: Vec<TrackCard> = state
         .tracks
         .iter()
         .map(|track| track_card(track, state, &holders, now, queueable, cloud, moved))
-        .collect()
+        .collect();
+    lane_plan::fill_cards(state, &mut cards);
+    cards
 }
 
 fn track_card(
@@ -604,6 +606,9 @@ fn track_card(
         queue,
         enqueue,
         order: track_order::card_order(track, state, holders),
+        // 区画の見込みと重なりは、全部の Track を見るので [`lane_plan::fill_cards`] で埋める。
+        planned_lanes: Vec::new(),
+        lane_overlaps: Vec::new(),
     };
 
     TrackCard {

@@ -1419,8 +1419,15 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	public let enqueue: GitHubItem?
 	/// 前の Track と後の Track。どちらもなければ省く。
 	public let order: CardOrder?
+	/// 区画の見込み（#309）。つないだ Issue の `area:<区画>` ラベルから読んだ区画の名前。見込みは
+	/// ロックに使わない（ロックは作業を始めるときに確定した [`Track::lanes`] だけ）。なければ省く。
+	public let planned_lanes: [String]?
+	/// 区画が重なる、採用した（Todo・作業中・Preview の）ほかの Track。区画は確定したもの
+	/// （[`Track::lanes`]）を、なければ見込みを比べる。空なら、採用しても並列に走れる見込み。
+	/// Done の Track と、区画が確定も見込みもない Track では省く。
+	public let lane_overlaps: [CardLaneOverlap]?
 
-	public init(tags: [String], issue: CardIssue?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?) {
+	public init(tags: [String], issue: CardIssue?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?) {
 		self.tags = tags
 		self.issue = issue
 		self.pr = pr
@@ -1429,6 +1436,22 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.queue = queue
 		self.enqueue = enqueue
 		self.order = order
+		self.planned_lanes = planned_lanes
+		self.lane_overlaps = lane_overlaps
+	}
+}
+
+/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
+public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let title: String
+	/// 重なる区画の名前。
+	public let lanes: [String]
+
+	public init(track: TrackId, title: String, lanes: [String]) {
+		self.track = track
+		self.title = title
+		self.lanes = lanes
 	}
 }
 

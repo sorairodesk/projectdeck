@@ -347,6 +347,15 @@
             }
           }
         },
+        "lane_overlaps": [
+          {
+            "lanes": [
+              "api"
+            ],
+            "title": "契約 PR：Track に区画を足す",
+            "track": "tr6a1d0000-0011223344556677"
+          }
+        ],
         "order": {
           "after": [
             {
@@ -361,6 +370,10 @@
           },
           "next": []
         },
+        "planned_lanes": [
+          "tracks",
+          "api"
+        ],
         "pr": {
           "ci": {
             "label": "CI 成功",
