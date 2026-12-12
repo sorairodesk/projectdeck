@@ -131,9 +131,19 @@ c7="$(commit link)"
 if sync --now; then fail "外を指すリンクがある commit で成功にした"; fi
 check "外を指すリンクがあれば前のまま" [ "$(current)" = "$c6" ]
 git -C "$upstream" rm -q plugins/dev/outside
+ln -s ../../../../etc/passwd "$upstream/plugins/dev/up"
+c7b="$(commit uplink)"
+if sync --now; then fail ".. で外へ出るリンクがある commit で成功にした"; fi
+check ".. で外へ出るリンクがあれば前のまま" [ "$(current)" = "$c6" ]
+git -C "$upstream" rm -q plugins/dev/up
+# リポジトリの中にとどまる .. のリンクは使える（共通の skill を複数のプラグインから指すなど）。
+mkdir -p "$upstream/shared/b"
+printf 'shared\n' >"$upstream/shared/b/SKILL.md"
+ln -s ../../../shared/b "$upstream/plugins/dev/skills/b"
 c8="$(commit unlink)"
 check "リンクを外した commit に進む" sync --now
 check "current が c8" [ "$(current)" = "$c8" ]
+check "中を指す .. のリンクをたどれる" [ -f "$DECK_AGENT_DIR/skills/$c8/plugins/dev/skills/b/SKILL.md" ]
 
 # 7. 設定のプラグインのフォルダがなければ切り替えない。
 write_config 3 '{"projectdeck": ["plugins/missing"]}'

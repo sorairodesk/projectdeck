@@ -1326,11 +1326,12 @@ PY
     return 0
 }
 
-# commit の中のリンクを、書き出す前に git から読んで確かめる。絶対パスと .. を含む行き先は断る
-# （書き出したあとにも agent_check が実際の行き先を確かめる）。tar の実装によらずに断るため。
+# commit の中のリンクを、書き出す前に git から読んで確かめる。絶対パスと、リンクの置き場所から
+# たどるとリポジトリの外に出る行き先は断る（書き出したあとにも agent_check が、リンクをたどった
+# 実際の行き先を確かめる）。tar の実装によらずに断るため。
 agent_links_ok() { # <clone> <commit>
     python3 -I - "$1" "$2" 2>/dev/null 7>&- 8>&- 9>&- <<'PY'
-import subprocess, sys
+import posixpath, subprocess, sys
 clone, sha = sys.argv[1:]
 def git(*args):
     return subprocess.run(["git", "-C", clone, *args], check=True, capture_output=True).stdout
@@ -1342,7 +1343,10 @@ for entry in git("ls-tree", "-r", "-z", "--full-tree", sha).split(b"\0"):
     if mode != b"120000":
         continue
     target = git("cat-file", "blob", obj.decode())
-    if target.startswith(b"/") or b".." in target.split(b"/"):
+    if target.startswith(b"/"):
+        sys.exit(1)
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+    if resolved == b".." or resolved.startswith(b"../"):
         sys.exit(1)
 PY
 }
