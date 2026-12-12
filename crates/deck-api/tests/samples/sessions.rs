@@ -182,6 +182,11 @@ pub fn cases() -> Vec<Case> {
             SessionResponse {
                 generated_at: at(NOW),
                 session: session_owned(),
+                agent_configs: vec![AgentConfigUse {
+                    name: "skills".into(),
+                    commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                    at: at("2026-12-01T09:29:00Z"),
+                }],
             },
         ),
         case(
@@ -189,6 +194,7 @@ pub fn cases() -> Vec<Case> {
             SessionResponse {
                 generated_at: at(NOW),
                 session: session_external(),
+                agent_configs: Vec::new(),
             },
         ),
         case(

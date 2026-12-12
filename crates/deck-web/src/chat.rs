@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deck_api::{
-    AgentSession, AttentionItem, ContentBlock, ConversationMessage, DeckEvent, MessagePage,
-    SessionId, SessionRole, SessionState, StateSnapshot, WorkRef,
+    AgentConfigUse, AgentSession, AttentionItem, ContentBlock, ConversationMessage, DeckEvent,
+    MessagePage, SessionId, SessionRole, SessionState, StateSnapshot, WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -206,6 +206,38 @@ pub fn role_label(role: Option<SessionRole>) -> &'static str {
     }
 }
 
+/// セッションの起動に使った AI の構成の一行（名前ごとに最後の起動の commit の先頭12文字）。起動のたびに
+/// commit が変わったものは、何回の起動で何種類の commit を使ったかを添える。使っていなければ `None`。
+pub fn agent_config_label(uses: &[AgentConfigUse]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for used in uses {
+        if !names.contains(&used.name.as_str()) {
+            names.push(&used.name);
+        }
+    }
+    let parts: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let mine: Vec<&AgentConfigUse> = uses.iter().filter(|u| u.name == *name).collect();
+            let last = mine.last()?;
+            let short: String = last.commit.chars().take(12).collect();
+            let mut kinds: Vec<&str> = mine.iter().map(|u| u.commit.as_str()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            Some(if kinds.len() > 1 {
+                format!(
+                    "{name}@{short}（{}回の起動で{}種類）",
+                    mine.len(),
+                    kinds.len()
+                )
+            } else {
+                format!("{name}@{short}")
+            })
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("AI の構成 {}", parts.join("、")))
+}
+
 /// 作業に紐づくセッション。新しく紐づけたものを先に出す。
 pub fn work_sessions<'a>(snapshot: &'a StateSnapshot, work: &WorkRef) -> Vec<&'a AgentSession> {
     let mut ids: Vec<&SessionId> = Vec::new();
@@ -360,6 +392,31 @@ pub fn empty_history_text(preview: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_config_label_names_the_last_commit_of_each_repo() {
+        let used = |name: &str, commit: &str| AgentConfigUse {
+            name: name.into(),
+            commit: commit.into(),
+            at: Timestamp::from_unix_secs(1).unwrap(),
+        };
+        assert_eq!(agent_config_label(&[]), None);
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            agent_config_label(&[used("skills", a)]).as_deref(),
+            Some("AI の構成 skills@aaaaaaaaaaaa")
+        );
+        assert_eq!(
+            agent_config_label(&[used("skills", a), used("rules", b), used("skills", b)])
+                .as_deref(),
+            Some("AI の構成 skills@bbbbbbbbbbbb（2回の起動で2種類）、rules@bbbbbbbbbbbb")
+        );
+        assert_eq!(
+            agent_config_label(&[used("skills", a), used("skills", a)]).as_deref(),
+            Some("AI の構成 skills@aaaaaaaaaaaa")
+        );
+    }
 
     #[test]
     fn an_empty_history_with_a_preview_does_not_say_there_is_nothing() {
