@@ -143,3 +143,34 @@ async fn resumed_work_sessions_get_the_current_plugins() {
         .collect();
     assert_eq!(commits, [A, B]);
 }
+
+/// 設定の `skills` の名前は、プラグインを渡した作業セッションのシステムプロンプトにだけ書く（#292）。
+#[tokio::test]
+async fn work_sessions_are_told_which_skills_to_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let repos: Vec<AgentRepoConfig> = serde_json::from_str(
+        r#"[{"name": "skills", "path": "/srv/skills", "plugins": {"p": ["plugins/dev"]},
+             "skills": {"p": {"before_push": ["dev:check"], "cross_lane": ["dev:lanes"]}}}]"#,
+    )
+    .unwrap();
+    h.service
+        .enable_agent_plugins(AgentPlugins::new(Some(dir.clone()), &repos))
+        .unwrap();
+
+    // 用意がないうちは、プラグインも skill の名前も渡さない。
+    h.start(SessionRole::Work, "w0").await;
+    assert!(last_start(&h).system_prompt_texts.is_empty());
+
+    point(&dir, A);
+    h.start(SessionRole::Work, "w1").await;
+    let texts = last_start(&h).system_prompt_texts;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("`dev:check`"), "{}", texts[0]);
+    assert!(texts[0].contains("`dev:lanes`"), "{}", texts[0]);
+
+    h.start(SessionRole::Chat, "c1").await;
+    assert!(last_start(&h).system_prompt_texts.is_empty());
+}
