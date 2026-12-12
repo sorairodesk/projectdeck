@@ -30,6 +30,10 @@ pub struct QueuePr {
     /// head のブランチがこのリポジトリの外（fork、または消えた fork）にある。公開のリポジトリでは誰でも
     /// fork から PR を出せるので、自動のレビューとキューには入れない。
     pub from_fork: bool,
+    /// head のブランチの名前。
+    pub head_branch: String,
+    /// PR を出した GitHub のアカウント（login）。
+    pub author: String,
 }
 
 /// bot が PR をレビューするときに読むもの。
@@ -90,6 +94,14 @@ struct ApiPr {
     labels: Vec<ApiLabel>,
     base: ApiRef,
     head: ApiHead,
+    /// 消えたアカウントでは `null`。
+    #[serde(default)]
+    user: Option<ApiUser>,
+}
+
+#[derive(Deserialize)]
+struct ApiUser {
+    login: String,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +118,8 @@ struct ApiRef {
 #[derive(Deserialize)]
 struct ApiHead {
     sha: String,
+    #[serde(rename = "ref", default)]
+    name: String,
     /// head のブランチがあるリポジトリ。fork が消えていると `null`。
     #[serde(default)]
     repo: Option<ApiRepo>,
@@ -250,6 +264,8 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
         url: pr.html_url,
         base: pr.base.name,
         head_sha: pr.head.sha,
+        head_branch: pr.head.name,
+        author: pr.user.map(|u| u.login).unwrap_or_default(),
         labels: pr.labels.into_iter().map(|l| l.name).collect(),
         merge_sha: pr.merge_commit_sha.filter(|_| state == PrState::Merged),
         body: pr.body.unwrap_or_default(),
@@ -441,12 +457,15 @@ mod tests {
     fn reads_a_draft_pr() {
         let (github, script) = queue(vec![ok(
             r#"{"number":7,"title":"t","html_url":"u","state":"open","draft":true,"merged":false,
-                "base":{"ref":"develop"},"head":{"sha":"abc"}}"#,
+                "base":{"ref":"develop"},"head":{"sha":"abc","ref":"feature/x"},
+                "user":{"login":"sorairodesk"}}"#,
         )]);
         let pr = github.pr(&repo(), 7).unwrap();
         assert_eq!(pr.state, PrState::Draft);
         assert_eq!(pr.base, "develop");
         assert_eq!(pr.head_sha, "abc");
+        assert_eq!(pr.head_branch, "feature/x");
+        assert_eq!(pr.author, "sorairodesk");
         assert_eq!(
             script.calls.lock().unwrap()[0],
             ["api", "repos/example/project-deck/pulls/7"]

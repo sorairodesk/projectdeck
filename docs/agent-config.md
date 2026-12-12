@@ -3,7 +3,7 @@
 skill のプラグインなど、AI の構成を置いた別リポジトリを、サービスの PC で追いかけて置く仕組みです。Deck の版（[release-switch.md](release-switch.md)）とは別に動き、壊れたときは前の commit にすぐ戻せます。
 道具は [`deploy/deckctl`](../deploy/deckctl) の `agent-sync`・`agent-pin`・`agent-unpin`・`agent-status`、設定の形は [`crates/deck-service/src/agent_config.rs`](../crates/deck-service/src/agent_config.rs) です。
 
-作業セッションに渡す仕組み（`--plugin-dir` と、使った commit の記録）は #292 で足します。この文書の仕組みは、その手前の「置いておく」ところまでです。
+置いたプラグインは、作業セッションを起動するたびに deck-service が `--plugin-dir` で渡します（下の「作業セッションに渡す」）。使った commit をセッションの記録に残す仕組みは、#292 の続きで足します。
 
 ## 決まり
 
@@ -51,7 +51,8 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
         "interval_secs": 300,
         "keep": 10
     }
-]
+],
+"agent_config_dir": "/home/me/.local/share/projectdeck-deploy/agent-config"
 ```
 
 | 欄 | 意味 |
@@ -64,10 +65,12 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
 | `interval_secs` | 先頭を取りにいく間隔（秒）。省くと300。60以上 |
 | `keep` | 残す commit のフォルダの数（今の commit を含む）。省くと10。2〜100 |
 
+`agent_config_dir` は置き場所（`DECK_HOME/agent-config` の絶対パス）です。deck-service は DECK_HOME を知らないので、`plugins` を書くときはこれも書きます（書かないと起動を止めます）。deckctl もここに置きます（`DECK_AGENT_DIR` を渡したときはそちら）。
+
 ## 初めての準備（サービスの PC で1回だけ）
 
 1. 別リポジトリを読めるように、このPCの git の資格情報を用意します（clone できることを手で確かめる）。
-2. 本番の設定に `agent_repos` を足します。**今の版（main）が `agent_repos` を読めるようになってから足します。** 本番の設定は知らない欄を断るので、読めない版の起動や、自動の切り替えが作る版の確かめが止まります。それより前に試すときは、`agent_repos` だけを書いた設定を別の `DECK_HOME` に置き、`DECK_HOME=<試しの場所> deploy/deckctl agent-sync --now` のように動かします。
+2. 本番の設定に `agent_repos` と `agent_config_dir` を足します。**今の版（main）がこの2つを読めるようになってから足します。** 本番の設定は知らない欄を断るので、読めない版の起動や、自動の切り替えが作る版の確かめが止まります。それより前に試すときは、`agent_repos` だけを書いた設定を別の `DECK_HOME` に置き、`DECK_HOME=<試しの場所> deploy/deckctl agent-sync --now` のように動かします。
 3. 1回手で走らせ、通ることを確かめます。
 
    ```sh
@@ -85,6 +88,24 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
 
 `DECK_HOME/bin/deckctl` は、自動の切り替え（`deckctl auto`）が版を切り替えるたびに新しくします。
 
+## 作業セッションに渡す
+
+deck-service は作業セッションを起動するたび（新しく始める・fork・前の実行のセッションを起こし直す）に、紐づけ先の企画（最初の紐づけ先のもの）の `plugins` を、次のように渡します。
+
+1. `<agent_config_dir>/<名前>/current` を、その時点の commit のフォルダ（`<名前>/<commit>/`）に解きます。
+2. 設定の順に、そのフォルダの中のプラグインのフォルダを `claude --plugin-dir` で渡します。
+3. ログに、セッションの ID と、名前と commit の短い ID を出します。
+
+渡すのは commit のフォルダの実際のパスなので、起動のあとで `current` が付け替わっても、動いているセッションの skill は変わりません。次の起動（起こし直しを含む）から新しい commit になります。
+
+次のときは渡さずに起動します（ログに名前と理由だけを出します）。
+
+- 会話用のセッションと統括 dot（`--disable-slash-commands` と `--restricted` で skill を読まない）
+- 別の端末で動く作業セッション（このフォルダがその端末にない）
+- `current` がない、commit のフォルダを指していない、設定のプラグインのフォルダがない
+
+渡す・渡さないの決まりは `crates/deck-agent/tests/args.rs`（引数）、`crates/deck-service/src/agent_config.rs` と `crates/deck-service/tests/api/agent_config.rs`（解き方と起動）で確かめます。
+
 ## 戻し方
 
 | したいこと | コマンド |
@@ -99,7 +120,7 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
 
 ## 置き場所
 
-`DECK_HOME/agent-config/`（`DECK_AGENT_DIR` で変えられる）の下に置きます。持ち主だけが読めます。
+`agent_config_dir`（省くと `DECK_HOME/agent-config/`。`DECK_AGENT_DIR` でも変えられる）の下に置きます。持ち主だけが読めます。
 
 | 場所 | 中身 |
 |---|---|
@@ -111,4 +132,4 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
 
 ## 試験
 
-`deploy/tests/agent-sync.sh`（`cargo test -p deck-service --test deploy` が呼ぶ）が、偽物の `claude` で、取得・切り替え・検証に通らないとき・固定と再開・古い commit の片付け・外を指すリンク・手元の clone に触らないこと・出力に URL を出さないことを確かめます。
+`deploy/tests/agent-sync.sh`（`cargo test -p deck-service --test deploy` が呼ぶ）が、偽物の `claude` で、取得・切り替え・検証に通らないとき・固定と再開・古い commit の片付け・外を指すリンク・手元の clone に触らないこと・出力に URL を出さないこと・設定の `agent_config_dir` に置くことを確かめます。

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`PUT /v2/ideas/{idea}/text`。Issue の作成を始める前の Idea の本文を書き直す。",
+  "properties": {
+    "text": {
+      "description": "[`CreateIdeaRequest::text`] と同じ決まり。",
+      "type": "string"
+    }
+  },
+  "required": [
+    "text"
+  ],
+  "title": "UpdateIdeaRequest",
+  "type": "object"
+}

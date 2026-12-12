@@ -6,8 +6,8 @@
 use std::cmp::Reverse;
 
 use deck_api::{
-    AttentionItem, BindingTarget, ChannelRef, GitHubItem, ProjectId, StateSnapshot, ThreadId,
-    ThreadListItem, Track, TrackId, WorkBinding,
+    AttentionItem, BindingTarget, ChannelRef, GitHubItem, ProjectId, SessionId, StateSnapshot,
+    ThreadId, ThreadListItem, Track, TrackId, WorkBinding,
 };
 
 /// 手がかりを探すのに使う、状態の一部（紐づけと Track）。
@@ -47,6 +47,28 @@ pub fn project_of(links: &Links, item: &AttentionItem) -> Option<ProjectId> {
                 .find(|track| &track.id == id)
                 .map(|track| track.project.clone()),
         })
+}
+
+/// 判断待ちの元になった会話。判断待ちの画面から、続きを読んで書ける場所へ行く。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Conversation {
+    /// セッションの画面（読めて、Deck が持つセッションなら続きを送れる）。
+    Session(SessionId),
+    /// 企画の bot の画面。統括の bot のセッションと、セッションを持たない bot の頼みはここで続ける。
+    Bot(ProjectId),
+    /// つながる会話がない。
+    None,
+}
+
+/// 判断待ちの元の会話。`coordinator` は、判断待ちのセッションが統括の bot のものか
+/// （統括の bot との会話はセッションの画面では送れず、bot の画面で行う）。
+pub fn conversation_of(links: &Links, item: &AttentionItem, coordinator: bool) -> Conversation {
+    match (&item.session, project_of(links, item)) {
+        (Some(_), Some(project)) if coordinator => Conversation::Bot(project),
+        (Some(session), _) => Conversation::Session(session.clone()),
+        (None, Some(project)) => Conversation::Bot(project),
+        (None, None) => Conversation::None,
+    }
 }
 
 /// 判断待ちの作業かセッションが入っている Track。
@@ -180,6 +202,49 @@ mod tests {
             },
             session: None,
         }
+    }
+
+    #[test]
+    fn the_conversation_is_the_session_or_the_bot() {
+        let bindings = vec![WorkBinding {
+            target: BindingTarget::Project(ProjectId("p".into())),
+            session: SessionId("s1".into()),
+        }];
+        let links = Links {
+            bindings: &bindings,
+            tracks: vec![],
+        };
+        assert_eq!(
+            conversation_of(&links, &item(Some("s1"), None), false),
+            Conversation::Session(SessionId("s1".into()))
+        );
+        // 統括の bot のセッションは、bot の画面で続ける。
+        assert_eq!(
+            conversation_of(&links, &item(Some("s1"), None), true),
+            Conversation::Bot(ProjectId("p".into()))
+        );
+        // 企画が分からない bot のセッションは、セッションの画面へ（そこで bot の画面へ案内する）。
+        assert_eq!(
+            conversation_of(&links, &item(Some("s9"), None), true),
+            Conversation::Session(SessionId("s9".into()))
+        );
+        // セッションを持たない頼みは、作業の企画の bot の画面へ。
+        let work = WorkRef {
+            project: ProjectId("q".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(1),
+        };
+        assert_eq!(
+            conversation_of(&links, &item(None, Some(work)), false),
+            Conversation::Bot(ProjectId("q".into()))
+        );
+        assert_eq!(
+            conversation_of(&links, &item(None, None), false),
+            Conversation::None
+        );
     }
 
     #[test]

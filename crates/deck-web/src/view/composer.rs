@@ -444,6 +444,23 @@ impl ComposerSlot {
     }
 }
 
+/// 指で触る端末か（`(pointer: coarse)`。幅では決めない。350-touch.css と同じ見方）。
+fn is_touch() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(match_media) = js_sys::Reflect::get(&window, &"matchMedia".into()) else {
+        return false;
+    };
+    let Ok(match_media) = match_media.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    match_media
+        .call1(&window, &"(pointer: coarse)".into())
+        .and_then(|list| js_sys::Reflect::get(&list, &"matches".into()))
+        .is_ok_and(|matches| matches.as_bool() == Some(true))
+}
+
 /// 入力欄と丸い送るボタン、写真を添えるボタン。`children` は写真のボタンの横に並べる道具。
 #[component]
 pub fn Composer(
@@ -585,7 +602,7 @@ pub fn Composer(
                 // CSS で伸ばすときの、何も書いていないときの行数。
                 style=format!("--composer-rows: {rows}")
                 aria-label=label
-                placeholder=placeholder
+                placeholder=crate::composer::placeholder_for(placeholder, is_touch())
                 // プレビューの間も欄は残し、隠すだけにする（引用を入れるとき、押した操作の中で
                 // 焦点を移せるように）。
                 hidden=previewing

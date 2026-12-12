@@ -28,6 +28,9 @@ pub struct IdeaRecord {
     pub issue_title: Option<String>,
 }
 
+/// 消した Idea を移すフォルダ（Idea のフォルダの中）。名前が `.md` で終わらないので一覧に出ない。
+const DELETED_DIR: &str = ".deleted";
+
 /// Idea のフォルダ。書き手は1つ（呼び出し側が排他する）。
 #[derive(Debug, Clone)]
 pub struct IdeaStore {
@@ -153,6 +156,18 @@ impl IdeaStore {
         file.persist(self.path(&record.idea.id))
             .map_err(|error| io(error.error))?;
         // 名前の変更まで残す。Issue を作る前に書く「作成中」の印は、停電でも失わないようにする。
+        fs::File::open(&self.dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io)
+    }
+
+    /// 一覧から消す。ファイルは `.deleted/` に移すだけで、手で戻せる（同じ ID の古いものは置き換える）。
+    pub fn delete(&self, id: &IdeaId) -> Result<(), StoreError> {
+        // ない ID や形の違う ID は、ここで NotFound にする。
+        self.get(id)?;
+        let trash = self.dir.join(DELETED_DIR);
+        fs::create_dir_all(&trash).map_err(io)?;
+        fs::rename(self.path(id), trash.join(format!("{id}.md"))).map_err(io)?;
         fs::File::open(&self.dir)
             .and_then(|dir| dir.sync_all())
             .map_err(io)
@@ -340,6 +355,32 @@ mod tests {
         assert!(content.ends_with(&format!("---\n\n{text}\n")), "{content}");
         assert_eq!(store.get(&record.idea.id).unwrap(), record);
         assert_eq!(store.list().unwrap().0, vec![record]);
+    }
+
+    #[test]
+    fn a_deleted_idea_leaves_the_list_but_its_file_is_kept() {
+        let (_temp, store) = store();
+        let (old, _) = store.create("残す", None, &key("a"), at(0)).unwrap();
+        let (gone, _) = store.create("消す", None, &key("b"), at(1)).unwrap();
+        store.delete(&gone.idea.id).unwrap();
+        assert_eq!(store.list().unwrap(), (vec![old], Vec::new()));
+        assert!(matches!(
+            store.get(&gone.idea.id),
+            Err(StoreError::NotFound)
+        ));
+        let moved = store
+            .dir()
+            .join(DELETED_DIR)
+            .join(format!("{}.md", gone.idea.id));
+        assert!(fs::read_to_string(moved).unwrap().ends_with("消す\n"));
+        // もう一度消す・ない ID・形の違う ID は NotFound。
+        for id in [
+            gone.idea.id,
+            IdeaId("19990101-000000-1".into()),
+            IdeaId("../x".into()),
+        ] {
+            assert!(matches!(store.delete(&id), Err(StoreError::NotFound)));
+        }
     }
 
     #[test]

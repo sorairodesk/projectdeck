@@ -677,6 +677,11 @@ pub struct FileConfig {
     /// このPCに置く（docs/agent-config.md）。省くと使わない。
     #[serde(default)]
     pub agent_repos: Vec<crate::agent_config::AgentRepoConfig>,
+    /// `agent_repos` を置くフォルダ（deckctl の `DECK_HOME/agent-config`）の絶対パス。作業セッションを
+    /// 起動するたびに、ここの `<name>/current` の行き先を企画のプラグインとして渡す。`agent_repos` の
+    /// `plugins` を書くときは書く。
+    #[serde(default)]
+    pub agent_config_dir: Option<PathBuf>,
 
     // ---- CI の直しの止めどころ（`service/fix_loop.rs`） ----
     /// 作業セッションの PR の CI の失敗を、1つの PR に何回まで知らせるか。上限まで知らせたあとにまた
@@ -923,6 +928,10 @@ impl FileConfig {
             slack.check()?;
         }
         crate::agent_config::check_agent_repos(&config.agent_repos)?;
+        crate::agent_config::check_agent_config_dir(
+            config.agent_config_dir.as_deref(),
+            &config.agent_repos,
+        )?;
         if let Some(identity) = &config.tailscale_identity {
             identity.check()?;
         }
@@ -1090,6 +1099,11 @@ impl FileConfig {
     }
 
     /// owner ごとの `gh` のアカウント（`github_accounts`）。
+    /// 作業セッションに渡す AI の構成（`agent_repos` と `agent_config_dir`）。
+    pub fn agent_plugins(&self) -> crate::agent_config::AgentPlugins {
+        crate::agent_config::AgentPlugins::new(self.agent_config_dir.clone(), &self.agent_repos)
+    }
+
     pub fn gh_accounts(&self) -> GhAccounts {
         GhAccounts::new(
             self.github_accounts
