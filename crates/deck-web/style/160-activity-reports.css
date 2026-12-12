@@ -62,3 +62,9 @@ a.history-line:hover { text-decoration: none; background: var(--surface-hover); 
 .history-post { display: grid; gap: var(--space-4); }
 .history-post .meta { margin: 0; }
 .history-post .body { margin: 0; white-space: pre-wrap; }
+
+/* 全体の流れ・進捗・動きの、何の一覧かの1行 */
+.flow-about { max-width: var(--width-read); margin: 0 0 var(--space-4); }
+/* 全体の流れの本文は、関連する作業か会話へのリンク */
+a.flow-link { color: var(--ink); }
+a.flow-link:hover { color: var(--link); }
