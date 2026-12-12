@@ -223,6 +223,9 @@ pub struct DotLaunch {
     pub effort: Option<Effort>,
     /// システムプロンプトの本文（[`dot_instructions`]）。
     pub instructions: String,
+    /// 本文と引き継ぎのあとに `--append-system-prompt` で足すファイル（企画のハーネスの統括 bot への
+    /// 追記）。芯の指示を置き換えず、後ろに足すだけ。
+    pub append_files: Vec<PathBuf>,
     /// `--mcp-config` に渡す JSON。
     pub mcp_config: Option<String>,
     pub add_dirs: Vec<PathBuf>,
@@ -244,6 +247,7 @@ impl DotLaunch {
             model: String::new(),
             effort: None,
             instructions: String::new(),
+            append_files: Vec::new(),
             mcp_config: None,
             add_dirs: Vec::new(),
             host: None,
@@ -642,6 +646,8 @@ impl Dot {
         spec.wait_ports = self.launch.wait_ports.clone();
         spec.env = self.launch.env.clone();
         spec.system_prompt_files = vec![prompt];
+        spec.system_prompt_files
+            .extend(self.launch.append_files.iter().cloned());
         let resumed = self.state.session.is_some();
         if let Some(session) = &self.state.session {
             let info = resume(session);
