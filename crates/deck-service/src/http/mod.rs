@@ -274,7 +274,7 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             Service::advance_track_progress,
         ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
-        // 看板の振り分け（採用ラベルを Todo にし、看板にない Issue を足す）。取得のあとの値で決める。
+        // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
         repeat(service.clone(), every.boards, Service::triage_board),
         repeat(service.clone(), every.boards, Service::poll_github_changes),
         repeat(
