@@ -137,11 +137,17 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         {move || {
             history.with(|h| {
                 h.as_ref().filter(|h| !h.items.is_empty()).map(|h| {
+                    // 直前の行と同じスレッドへの報告なら、題をくり返さない。
+                    let mut previous: Option<deck_api::ThreadId> = None;
                     let rows = h
                         .items
                         .iter()
-                        .cloned()
-                        .map(|item| item_view(h, item, saver))
+                        .map(|item| {
+                            let thread = reports::post_thread(item).cloned();
+                            let repeated = thread.is_some() && thread == previous;
+                            previous = thread;
+                            item_view(h, item.clone(), saver, repeated)
+                        })
                         .collect_view();
                     view! { <ol class="history" aria-label="進捗" data-ui="history">{rows}</ol> }
                 })
@@ -167,16 +173,28 @@ fn line_label(kind: HistoryLineKind) -> &'static str {
     }
 }
 
-fn item_view(history: &ProjectHistory, item: HistoryItem, saver: Memo<bool>) -> AnyView {
+/// `repeated` は、直前の行と同じスレッドへの報告。題をくり返さない。
+fn item_view(
+    history: &ProjectHistory,
+    item: HistoryItem,
+    saver: Memo<bool>,
+    repeated: bool,
+) -> AnyView {
     let time = local_time(item.at);
     let target = reports::target(&item);
     match item.content {
         HistoryContent::Line(line) => {
             let label = line_label(line.kind);
+            let title = line
+                .thread
+                .as_ref()
+                .filter(|_| repeated)
+                .and_then(|thread| reports::thread_title(history, thread));
+            let text = reports::without_repeated_title(&line.text, title).to_owned();
             let body = view! {
                 <span class="history-time">{time}</span>
                 <span class="chip">{label}</span>
-                <span class="history-text">{line.text.clone()}</span>
+                <span class="history-text">{text}</span>
             };
             let row = match target {
                 Some(Target::External(url)) => view! {
@@ -209,8 +227,7 @@ fn item_view(history: &ProjectHistory, item: HistoryItem, saver: Memo<bool>) -> 
                 <li class="history-item">
                     <article class="card history-post" data-ui="history-post" data-ui-key=post.id.0.clone()>
                         <p class="meta">
-                            <a href=href>{title}</a>
-                            " "
+                            {(!repeated).then(|| view! { <a href=href>{title}</a> " " })}
                             <span class="weak">{meta}</span>
                         </p>
                         {media_view(&post, saver)}
