@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
-    CliError, SERVER_ENV, THREAD_USAGE, ThreadCommand, USAGE, new_key, parse, parse_thread, post,
+    BOARD_USAGE, BoardCommand, CliError, SERVER_ENV, THREAD_USAGE, ThreadCommand, USAGE,
+    drift_lines, fetch_drift, new_key, parse, parse_board, parse_thread, post, run_take,
     run_thread_draft, run_thread_new, run_thread_post,
 };
 
@@ -13,12 +14,15 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
     let server = std::env::var(SERVER_ENV).ok().filter(|s| !s.is_empty());
     let first = args.first().map(String::as_str);
+    if first == Some("board") {
+        return run_board(&args, server);
+    }
     if first == Some("thread") {
         return match parse_thread(&args, server, new_key) {
             Ok(ThreadCommand::New(cmd)) => match run_thread_new(&cmd) {
@@ -68,6 +72,29 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Err(error) => {
+            eprintln!("deck-cli: {error}");
+            ExitCode::from(exit_code(&error))
+        }
+    }
+}
+
+fn run_board(args: &[String], server: Option<String>) -> ExitCode {
+    let result = parse_board(args, server, new_key).and_then(|command| match command {
+        BoardCommand::Drift(cmd) => {
+            let list = fetch_drift(&cmd.server)?;
+            for line in drift_lines(&list, cmd.project.as_deref()) {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        BoardCommand::Take(cmd) => run_take(&cmd, |id, moved| match moved {
+            Some(track) => println!("取り込んだ: {}「{}」", track.id.0, track.title),
+            None => println!("ずれはない（もう取り込んだか、ID が違う）: {}", id.0),
+        }),
+    });
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("deck-cli: {error}");
             ExitCode::from(exit_code(&error))

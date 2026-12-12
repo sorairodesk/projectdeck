@@ -762,3 +762,162 @@ fn triage_drops_a_given_up_add_that_is_no_longer_wanted() {
     h.service.triage_board().unwrap();
     assert!(h.pending().is_empty());
 }
+
+/// Track の列、GitHub の列、項目の番号と見た所。
+type Drift = (Column, Column, Vec<(u32, BoardDriftSource)>);
+
+fn drift(h: &Harness) -> Vec<Drift> {
+    h.service
+        .board_drift()
+        .unwrap()
+        .drifts
+        .into_iter()
+        .map(|d| {
+            let items = d
+                .items
+                .iter()
+                .map(|i| (i.item.number().0, i.source))
+                .collect();
+            (d.column, d.github, items)
+        })
+        .collect()
+}
+
+/// 復旧の一覧には、Status と採用のラベルのずれが出る。選んで Track を動かすと消える（#299）。
+#[test]
+fn the_drift_lists_the_status_and_the_adopted_label_until_taken() {
+    let work = WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "作り直す前に採用した Issue".into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![Tag("採用".into())],
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    assert_eq!(h.service.board_drift().unwrap().checked_at, None);
+    h.move_on_github(1, Column::Todo, T0);
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    let list = h.service.board_drift().unwrap();
+    assert_eq!(list.checked_at, Some(at(T0)));
+    assert_eq!(list.drifts[0].title, "作り直す前に採用した Issue");
+    assert_eq!(
+        drift(&h),
+        [(
+            Column::Idea,
+            Column::Todo,
+            vec![
+                (1, BoardDriftSource::Status),
+                (1, BoardDriftSource::AdoptedLabel)
+            ]
+        )]
+    );
+
+    let track = h.track().id;
+    h.service
+        .update_track(
+            &track,
+            UpdateTrackRequest {
+                title: None,
+                column: Some(Column::Todo),
+                priority: None,
+                clear_priority: false,
+                tags: None,
+                idempotency_key: IdempotencyKey("take".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    assert!(drift(&h).is_empty());
+}
+
+/// 項目ごとに違う列を示せば列ごとに分けて出す。GitHub の Done は出さない。
+#[test]
+fn the_drift_splits_columns_and_leaves_out_done() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1, 2, 3, 4]);
+    h.move_on_github(1, Column::Done, T0);
+    h.move_on_github(2, Column::Preview, T0);
+    h.move_on_github(3, Column::Todo, T0);
+    h.move_on_github(4, Column::Idea, T0);
+    h.sync();
+    assert_eq!(
+        drift(&h),
+        [
+            (
+                Column::Idea,
+                Column::Todo,
+                vec![(3, BoardDriftSource::Status)]
+            ),
+            (
+                Column::Idea,
+                Column::Preview,
+                vec![(2, BoardDriftSource::Status)]
+            ),
+        ]
+    );
+}
+
+/// Deck の書き込みを送り終えていない項目は、GitHub がまだ古い値なので出さない。
+#[test]
+fn the_drift_leaves_out_items_with_a_pending_write() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    assert_eq!(drift(&h).len(), 1);
+    h.move_in_deck(Column::Todo);
+    assert_eq!(h.pending(), [(1, 0)]);
+    assert!(drift(&h).is_empty());
+    h.service.send_board_moves().unwrap();
+    h.service.fetch_boards().unwrap();
+    assert!(drift(&h).is_empty());
+}
+
+/// 送るのを諦めた待ちがある項目も出さない。GitHub に残るのは、Deck が書けなかった古い値のため。
+#[test]
+fn the_drift_leaves_out_items_with_a_given_up_write() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    h.move_in_deck(Column::Todo);
+    give_up(&h);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    assert!(drift(&h).is_empty());
+}
+
+/// Done の Track は出さない。古い Status で、閉じた作業の Track を開き直さないため。
+#[test]
+fn the_drift_leaves_out_done_tracks() {
+    let h = harness();
+    h.add_track_in(Column::Done, &[1]);
+    h.move_on_github(1, Column::InProgress, T0);
+    h.sync();
+    assert!(drift(&h).is_empty());
+}
+
+/// しまった Track は出さない。
+#[test]
+fn the_drift_leaves_out_archived_tracks() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    let mut track = h.track();
+    track.archived_at = Some(at(T0 + 1));
+    let mut inner = lock(&h.service.inner);
+    h.service
+        .record(&mut inner, at(T0 + 1), DeckEvent::TrackUpdated(track))
+        .unwrap();
+    drop(inner);
+    assert!(drift(&h).is_empty());
+}
