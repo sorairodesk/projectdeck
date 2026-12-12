@@ -166,7 +166,13 @@ pub struct Intervals {
     pub boards: Duration,
     /// マージキューを進める間隔。キューが空なら GitHub を呼ばない。
     pub merge_queue: Duration,
+    /// 作業セッションが書いている開いた PR の CI を読み直す間隔。`None` なら読み直さない
+    /// （CI は `works` の全件の取得と、`boards` の変化の調べで知る）。
+    pub work_prs: Option<Duration>,
 }
+
+/// [`Intervals::work_prs`] の既定（秒）。
+pub const DEFAULT_WORK_PR_INTERVAL_SECS: u64 = 60;
 
 impl Default for Intervals {
     fn default() -> Self {
@@ -183,6 +189,9 @@ impl Default for Intervals {
             merge_queue: Duration::from_secs(30),
             // Status の取得は項目 100 件につき GraphQL の 1 点。
             boards: Duration::from_secs(90),
+            // 書いている作業セッションがいる開いた PR だけを、1件ずつ読む。CI の失敗を作業セッションへ
+            // 早く知らせるため。そういう PR がなければ `gh` を呼ばない。
+            work_prs: Some(Duration::from_secs(DEFAULT_WORK_PR_INTERVAL_SECS)),
         }
     }
 }

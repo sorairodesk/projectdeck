@@ -2033,6 +2033,281 @@ async fn pr_milestones_go_to_the_session_writing_the_pr() {
     assert!(got[0].contains("［Deck での進め方］"), "{}", got[0]);
 }
 
+/// 読み直した作業の PR（偽の GitHub の `gh pr view`）。
+fn pr_reads(h: &Harness) -> Vec<(RepoRef, u32)> {
+    h.works.lock().unwrap().pr_reads.lock().unwrap().clone()
+}
+
+/// GitHub 側（偽の取得元）の作業 #1 の PR を変える。
+fn set_github_pr(h: &Harness, edit: impl FnOnce(&mut PrRef)) {
+    set_github_pr_of(&h.works, 1, edit);
+}
+
+/// GitHub 側（偽の取得元）の作業 #`issue` の PR を変える。
+fn set_github_pr_of(works: &Mutex<FakeWorkSource>, issue: u32, edit: impl FnOnce(&mut PrRef)) {
+    let mut works = works.lock().unwrap();
+    let work = works
+        .works
+        .iter_mut()
+        .find(|w| w.work == work_ref(issue))
+        .unwrap();
+    edit(work.pr.as_mut().unwrap());
+}
+
+fn stored_pr(h: &Harness) -> PrRef {
+    stored_pr_of(h, 1)
+}
+
+fn stored_pr_of(h: &Harness, issue: u32) -> PrRef {
+    h.service
+        .snapshot()
+        .unwrap()
+        .works
+        .into_iter()
+        .find(|w| w.work == work_ref(issue))
+        .and_then(|w| w.pr)
+        .unwrap()
+}
+
+/// 作業セッションに届いた CI の失敗の知らせ。
+fn ci_failures_told(h: &Harness, session: &SessionId) -> usize {
+    h.sent_to(session)
+        .iter()
+        .filter(|t| t.contains("CI が落ちました"))
+        .count()
+}
+
+/// 作業 #1・#2 に開いた PR（#7・#8、head は `head1`・`head2`、検査の途中）を置いて取り込み、
+/// それぞれを書いている作業セッションを始める。
+async fn prs_being_written() -> (Harness, Vec<SessionId>) {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    for (index, issue) in [1_u32, 2].into_iter().enumerate() {
+        let mut work = work_summary(issue, Column::InProgress);
+        let mut open = pr(PrState::Open);
+        open.number = 6 + issue;
+        open.url = format!("https://example.invalid/{}", open.number);
+        open.head_sha = Some(format!("head{issue}"));
+        open.ci = Some(CiState::Pending);
+        work.pr = Some(open);
+        h.works.lock().unwrap().works[index] = work;
+    }
+    h.service.poll_works().unwrap();
+    let mut sessions = Vec::new();
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+        let started = written(&app, "start_track_session", start).await;
+        let session = SessionId(started["session"].as_str().unwrap().into());
+        h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+        sessions.push(session);
+    }
+    // 知らせの最初の回（前からある節目を覚えるだけ）。
+    h.service.advance_merge_queue().unwrap();
+    (h, sessions)
+}
+
+fn reads_of(h: &Harness, number: u32) -> usize {
+    pr_reads(h).iter().filter(|(_, n)| *n == number).count()
+}
+
+/// 1つの PR が読めなくても、ほかの PR は読んで記録する。読めなかった PR は次の回も読む。
+#[tokio::test]
+async fn a_pr_that_cannot_be_read_does_not_stop_the_others() {
+    let (h, sessions) = prs_being_written().await;
+    // GitHub 側で #7 が読めない（偽の取得元から外す）。#8 は CI が落ちた。
+    h.works.lock().unwrap().works[0].pr = None;
+    set_github_pr_of(&h.works, 2, |pr| {
+        pr.head_sha = Some("head2b".into());
+        pr.ci = Some(CiState::Failed);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!((reads_of(&h, 7), reads_of(&h, 8)), (1, 1));
+    let stored = stored_pr_of(&h, 2);
+    assert_eq!(
+        (stored.head_sha.as_deref(), stored.ci),
+        (Some("head2b"), Some(CiState::Failed))
+    );
+    assert_eq!(ci_failures_told(&h, &sessions[1]), 1);
+    // 読めなかった PR は保存のまま。
+    let stored = stored_pr_of(&h, 1);
+    assert_eq!(
+        (stored.head_sha.as_deref(), stored.ci),
+        (Some("head1"), Some(CiState::Pending))
+    );
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 2);
+}
+
+/// 読んでいる間に全件の取得があったら、読んだ値は記録も覚えもしない（全件の取得の値を、それより
+/// 前に読み始めた値で上書きしないため）。次の回に読み直して記録する。
+#[tokio::test]
+async fn reads_are_dropped_when_a_full_fetch_ran_meanwhile() {
+    let (h, sessions) = prs_being_written().await;
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    let service = Arc::downgrade(&h.service);
+    let (clock, works) = (h.clock.clone(), h.works.clone());
+    *h.before_pr_read.lock().unwrap() = Some(Box::new(move || {
+        // 全件の取得（`gh` を呼ぶ間は読み直しがロックを持たないので、待たされない）。
+        clock.0.fetch_add(61, Ordering::SeqCst);
+        service.upgrade().unwrap().poll_works().unwrap();
+        // その後で CI が落ちた。
+        set_github_pr_of(&works, 1, |pr| pr.ci = Some(CiState::Failed));
+    }));
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(reads_of(&h, 7), 1);
+    assert_eq!(stored_pr(&h).ci, Some(CiState::Pending), "読んだ値を捨てる");
+    assert_eq!(ci_failures_told(&h, &sessions[0]), 0);
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(stored_pr(&h).ci, Some(CiState::Failed));
+    assert_eq!(ci_failures_told(&h, &sessions[0]), 1);
+}
+
+/// GitHub で merge されていても、前の全件の取得から60秒たっていなければ取り直さない（記録もしない）。
+/// 取り直しは頼んでおき、GitHub の変化の調べが60秒あとに取り直す。
+#[tokio::test]
+async fn a_merge_found_too_soon_after_a_full_fetch_is_left_to_the_change_check() {
+    let (h, _sessions) = prs_being_written().await;
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    set_github_pr(&h, |pr| {
+        pr.state = PrState::Merged;
+        pr.ci = None;
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches);
+    assert_eq!(stored_pr(&h).state, PrState::Open);
+    // merge した PR は、保存が変わるまで読まない。
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 1);
+    h.advance(61);
+    h.service.poll_github_changes().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(stored_pr(&h).state, PrState::Merged);
+}
+
+/// push の直後は GitHub が古い head を返すことがある。セッションが動いたあとの最初の読みで古い head
+/// の終わった検査を見ても読むのをやめず、次の回に新しい head を読んで記録する。
+#[tokio::test]
+async fn the_new_head_is_read_even_when_the_first_read_after_a_push_sees_the_old_one() {
+    let (h, sessions) = prs_being_written().await;
+    set_github_pr(&h, |pr| pr.ci = Some(CiState::Failed));
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(
+        reads_of(&h, 7),
+        2,
+        "続けて2回終わっていれば、読むのをやめる"
+    );
+    // セッションが直して push した。GitHub はまだ古い head を返す。
+    h.owned_state(&sessions[0], SessionState::Working, SessionRole::Work);
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 3);
+    set_github_pr(&h, |pr| {
+        pr.head_sha = Some("head1b".into());
+        pr.ci = Some(CiState::Pending);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(reads_of(&h, 7), 4);
+    let stored = stored_pr(&h);
+    assert_eq!(
+        (stored.head_sha.as_deref(), stored.ci),
+        (Some("head1b"), Some(CiState::Pending))
+    );
+}
+
+/// 作業セッションが書いている PR の CI は、全件の取得（`poll_works`）を待たずに、その PR だけを
+/// 読み直して記録し、CI の失敗を書いているセッションに知らせる。書いているセッションのない PR と、
+/// 検査の終わった head は読まない。merge は全件の取得に任せる。
+#[tokio::test]
+async fn the_ci_of_a_pr_being_written_is_read_on_its_own_and_its_failure_is_told() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(1, Column::InProgress);
+    let mut open = pr(PrState::Draft);
+    open.head_sha = Some("aaaaaaa111".into());
+    open.ci = Some(CiState::Pending);
+    work.pr = Some(open);
+    h.works.lock().unwrap().works[0] = work;
+    h.service.poll_works().unwrap();
+
+    // 書いている作業セッションがいなければ、`gh` を呼ばない。
+    h.service.poll_work_prs().unwrap();
+    assert!(pr_reads(&h).is_empty());
+
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let started = written(&app, "start_track_session", start).await;
+    let session = SessionId(started["session"].as_str().unwrap().into());
+    h.owned_state(&session, SessionState::Idle, SessionRole::Work);
+    // 知らせの最初の回（前からある節目を覚えるだけ）。
+    h.service.advance_merge_queue().unwrap();
+
+    // 検査の途中は、回ごとに読む。
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), 2);
+
+    // GitHub で CI が落ちると、全件の取得なしに記録して、書いているセッションに知らせる。
+    let fetches = h.work_fetches.load(Ordering::SeqCst);
+    set_github_pr(&h, |pr| {
+        pr.state = PrState::Open;
+        pr.head_sha = Some("bbbbbbb222".into());
+        pr.ci = Some(CiState::Failed);
+    });
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches);
+    let stored = stored_pr(&h);
+    assert_eq!(
+        (stored.state, stored.head_sha.as_deref(), stored.ci),
+        (PrState::Open, Some("bbbbbbb222"), Some(CiState::Failed))
+    );
+    let told: Vec<String> = h
+        .sent_to(&session)
+        .into_iter()
+        .filter(|t| t.contains("CI が落ちました"))
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("PR #7（head bbbbbbb）"), "{}", told[0]);
+
+    // 検査の終わった head は、続けて2回そう読めたら、head かセッションが変わるまで読まない。
+    h.service.poll_work_prs().unwrap();
+    let settled = pr_reads(&h).len();
+    h.service.poll_work_prs().unwrap();
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), settled);
+    h.service.advance_merge_queue().unwrap();
+    assert_eq!(
+        h.sent_to(&session)
+            .iter()
+            .filter(|t| t.contains("CI が落ちました"))
+            .count(),
+        1,
+        "同じ失敗は2回知らせない"
+    );
+
+    // 新しい head は読む。GitHub で merge されていたら記録せず、全件の取得に任せる。
+    set_github_pr(&h, |pr| {
+        pr.state = PrState::Merged;
+        pr.ci = None;
+    });
+    h.emit(vec![DeckEvent::WorkUpdated({
+        let mut work = work_summary(1, Column::InProgress);
+        let mut moved = pr(PrState::Open);
+        moved.head_sha = Some("ccccccc333".into());
+        moved.ci = Some(CiState::Pending);
+        work.pr = Some(moved);
+        work
+    })]);
+    h.advance(61);
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), settled + 1);
+    assert_eq!(h.work_fetches.load(Ordering::SeqCst), fetches + 1);
+    assert_eq!(stored_pr(&h).state, PrState::Merged);
+    // merge した PR はもう読まない。
+    h.service.poll_work_prs().unwrap();
+    assert_eq!(pr_reads(&h).len(), settled + 1);
+}
+
 #[tokio::test]
 async fn dot_can_choose_the_host_that_starts_the_work() {
     let (h, app) = dot_harness(MemoryStore::default()).await;

@@ -27,6 +27,7 @@
         "company"
     ],
     "works_interval_secs": 1800,
+    "work_pr_interval_secs": 60,
     "reports_limit_gib": 20,
     "max_work_sessions": 4,
     "github_projects_write": false,

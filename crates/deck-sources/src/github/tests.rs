@@ -788,3 +788,96 @@ fn a_project_is_skipped_when_the_account_of_its_board_is_low() {
     ));
     assert_eq!(source.runner.calls.lock().unwrap().len(), 2);
 }
+
+const PR_VIEW: &str =
+    "gh pr view 9 --repo o/r --json number,url,state,isDraft,headRefOid,statusCheckRollup";
+
+fn pr_view(state: &str, draft: bool, checks: Vec<serde_json::Value>) -> String {
+    serde_json::json!({
+        "number": 9, "url": "https://github.com/o/r/pull/9", "state": state, "isDraft": draft,
+        "headRefOid": "def", "statusCheckRollup": checks,
+    })
+    .to_string()
+}
+
+/// 作業セッションの PR は、`gh pr view` を1回だけ呼んで読む。repo の owner のアカウントを使う。
+#[test]
+fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
+    let failed = vec![
+        serde_json::json!({"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}),
+        serde_json::json!({"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "FAILURE"}),
+    ];
+    let source = accounts_source(FakeRunner::default().ok(PR_VIEW, &pr_view("OPEN", true, failed)));
+    let pr = source.fetch_pr(&repo(), 9).unwrap();
+    assert_eq!(
+        pr,
+        PrRef {
+            number: 9,
+            url: "https://github.com/o/r/pull/9".into(),
+            state: PrState::Draft,
+            head_sha: Some("def".into()),
+            ci: Some(CiState::Failed),
+        }
+    );
+    // 利用枠も一覧も読まない。
+    assert_eq!(*source.runner.calls.lock().unwrap(), [PR_VIEW]);
+    assert_eq!(
+        *source.runner.dirs.lock().unwrap(),
+        [Some("/o-gh".to_string())]
+    );
+}
+
+#[test]
+fn a_pr_read_alone_has_no_ci_once_merged_or_without_checks() {
+    let passed = vec![serde_json::json!({"__typename": "StatusContext", "state": "SUCCESS"})];
+    let merged = GitHubSource::with_runner(
+        vec![config()],
+        FakeRunner::default().ok(PR_VIEW, &pr_view("MERGED", false, passed)),
+    );
+    let pr = merged.fetch_pr(&repo(), 9).unwrap();
+    assert_eq!((pr.state, pr.ci), (PrState::Merged, None));
+    let quiet = GitHubSource::with_runner(
+        vec![config()],
+        FakeRunner::default().ok(PR_VIEW, &pr_view("OPEN", false, vec![])),
+    );
+    let pr = quiet.fetch_pr(&repo(), 9).unwrap();
+    assert_eq!((pr.state, pr.ci), (PrState::Open, None));
+}
+
+#[test]
+fn a_pr_read_alone_reports_gh_failures() {
+    let source = GitHubSource::with_runner(
+        vec![config()],
+        FakeRunner::default().respond(
+            PR_VIEW,
+            Ok(CommandOutput {
+                code: Some(4),
+                stdout: String::new(),
+                stderr: "gh auth login".into(),
+            }),
+        ),
+    );
+    assert!(matches!(
+        source.fetch_pr(&repo(), 9),
+        Err(SourceError::Unauthorized(_))
+    ));
+}
+
+/// 開いた PR の StatusContext は、`EXPECTED` を検査の途中、`ERROR` を失敗として読む。
+#[test]
+fn a_pr_read_alone_reads_status_contexts_of_an_open_pr() {
+    let read = |states: &[&str]| {
+        let checks = states
+            .iter()
+            .map(|state| serde_json::json!({"__typename": "StatusContext", "state": state}))
+            .collect();
+        let source = GitHubSource::with_runner(
+            vec![config()],
+            FakeRunner::default().ok(PR_VIEW, &pr_view("OPEN", false, checks)),
+        );
+        source.fetch_pr(&repo(), 9).unwrap().ci
+    };
+    assert_eq!(read(&["SUCCESS", "EXPECTED"]), Some(CiState::Pending));
+    assert_eq!(read(&["SUCCESS", "ERROR"]), Some(CiState::Failed));
+    assert_eq!(read(&["EXPECTED", "ERROR"]), Some(CiState::Failed));
+}

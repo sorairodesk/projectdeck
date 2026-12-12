@@ -474,11 +474,28 @@ impl<R: CommandRunner> BoardReader for GitHubBoards<R> {
         paths.dedup_by(|a, b| a.0 == b.0);
         // 閉じた PR の head は、もう調べない。
         etags.retain(|path, _| paths.iter().any(|(p, _)| p == path));
+        // 1つの URL の失敗で止めない（前の URL が覚えた新しい ETag の変化を失わず、ずっと失敗する URL の
+        // 後ろの URL も調べるため）。失敗した URL は ETag を変えない（`changed` は失敗では書かない）ので、
+        // 次の回に調べ直す。
         let mut changed = false;
+        let mut errors = Vec::new();
         for (path, owner) in &paths {
-            changed |= self.changed(&mut etags, owner, path, initial)?;
+            match self.changed(&mut etags, owner, path, initial) {
+                Ok(this) => changed |= this,
+                Err(error) => errors.push(error),
+            }
         }
-        Ok(changed)
+        let mut errors = errors.into_iter();
+        // 変化が見つかれば取り直すので、失敗はログに残すだけにする。何も変わらず失敗があれば、
+        // 最初の失敗を返す。
+        let first = if changed { None } else { errors.next() };
+        for error in errors {
+            eprintln!("deck-sources: GitHub の変化を調べられない URL がある: {error}");
+        }
+        match first {
+            Some(error) => Err(error),
+            None => Ok(changed),
+        }
     }
 }
 
