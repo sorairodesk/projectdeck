@@ -1,5 +1,6 @@
 use deck_api::{
-    AgentDefaults, AgentSettings, Effort, SetAgentSettingsRequest, SettingsRoute, SettingsTarget,
+    AgentDefaults, AgentSettings, Effort, HarnessRef, HarnessesResponse, ProjectId,
+    SetAgentSettingsRequest, SetProjectHarnessRequest, SettingsRoute, SettingsTarget,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -22,4 +23,22 @@ pub async fn set_agent_settings(
         idempotency_key: new_key(),
     })?;
     json_call("POST", SettingsRoute::SetAgentSettings.path(), Some(body)).await
+}
+
+/// 選べるハーネスと、企画ごとの選択（`GET /v2/harnesses`）。
+pub async fn fetch_harnesses() -> Result<HarnessesResponse, ClientError> {
+    json_call("GET", SettingsRoute::GetHarnesses.path(), None).await
+}
+
+/// 企画のハーネスを選ぶ。`None` なら組み込みに戻す（`POST /v2/project-harness`）。
+pub async fn set_project_harness(
+    project: ProjectId,
+    harness: Option<HarnessRef>,
+) -> Result<HarnessesResponse, ClientError> {
+    let body = json_text(&SetProjectHarnessRequest {
+        project,
+        harness,
+        idempotency_key: new_key(),
+    })?;
+    json_call("POST", SettingsRoute::SetProjectHarness.path(), Some(body)).await
 }
