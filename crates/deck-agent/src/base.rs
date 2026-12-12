@@ -60,6 +60,9 @@ pub struct LaunchSpec {
     /// 起動時にシステムプロンプトの末尾に足すファイル（dot の記憶など）。中身を読んで
     /// `--append-system-prompt` で渡す。
     pub system_prompt_files: Vec<PathBuf>,
+    /// [`LaunchSpec::system_prompt_files`] の後ろに足す文（Deck が組み立てた短い案内。作業セッションに
+    /// 渡す AI の構成の skill の名前など）。
+    pub system_prompt_texts: Vec<String>,
     /// 新しいセッションと fork で使うセッション ID。`claude -p` は最初の入力まで ID を出さないので、
     /// Deck が決めて `--session-id` で渡す。呼ぶ側は `None` にし、[`AgentRuntime::start`] が埋める。
     /// [`crate::ProcessPool`] だけは、順番待ちの前に決めた ID を入れて中の runtime に渡す。

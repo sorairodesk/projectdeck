@@ -415,6 +415,7 @@ mod tests {
             risk_policy: crate::RiskPolicy::default(),
             allowed_tools: vec!["Read".into()],
             system_prompt_files: vec![],
+            system_prompt_texts: vec![],
             session_id: None,
             first_seq: 1,
             add_dirs: vec![],

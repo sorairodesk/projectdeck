@@ -388,6 +388,9 @@ impl Service {
         }
         let resolved = resolve();
         spec.plugin_dirs = resolved.dirs;
+        if let Some(guide) = resolved.guide {
+            spec.system_prompt_texts.push(guide);
+        }
         resolved.used
     }
 

@@ -164,13 +164,14 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         }
     }
 
-    if !spec.system_prompt_files.is_empty() {
+    if !spec.system_prompt_files.is_empty() || !spec.system_prompt_texts.is_empty() {
         let mut texts = Vec::new();
         for path in &spec.system_prompt_files {
             let text = fs::read_to_string(path)
                 .map_err(|error| AgentError::Spawn(format!("{}: {error}", path.display())))?;
             texts.push(text);
         }
+        texts.extend(spec.system_prompt_texts.iter().cloned());
         push("--append-system-prompt", &texts.join("\n\n"));
     }
 
