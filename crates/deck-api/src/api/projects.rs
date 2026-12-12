@@ -17,5 +17,8 @@ lane_routes! {
         SetProjectIcon = (Post, "/v2/projects/{project}/icon", "set_project_icon"),
         /// 本文なし → [`crate::ProjectSummary`]。アイコンを消す。
         RemoveProjectIcon = (Post, "/v2/projects/{project}/icon/remove", "remove_project_icon"),
+        /// → [`crate::BoardDriftList`]。GitHub の看板（Projects の Status と採用のラベル）と Track の
+        /// 列のずれ。復旧で管理者が選んで取り込むための一覧で、取り込みは `POST /v2/tracks/{track}`。
+        GetBoardDrift = (Get, "/v2/board/drift", "get_board_drift"),
     }
 }
