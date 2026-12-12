@@ -4,8 +4,8 @@
 //! 戻るボタンとホーム画面からの再起動でも、同じ画面に戻れる。
 
 use deck_api::{
-    AttentionId, IssueNumber, OrcaSessionId, ProjectId, RepoRef, Route, SessionId, ThreadId,
-    TrackId, WorkRef, percent_encode,
+    AttentionId, IssueNumber, ProjectId, RepoRef, Route, SessionId, ThreadId, TrackId, WorkRef,
+    percent_encode,
 };
 
 /// 画面。上のタブ（Deck・Issue と PR・判断待ち）は deck-ui の `/` と同じ分け方にする。
@@ -40,10 +40,6 @@ pub enum Page {
     NewIdea,
     /// 全体の流れ（企画をまたぐ出来事の時系列）。
     Timeline,
-    /// Orca の bot、チャット、Needs you（読み取りだけ）。
-    Orca,
-    /// Orca のエージェント1件の会話（読み取りだけ）。
-    OrcaChat(OrcaSessionId),
     /// 企画の設定（アイコンの変更など）。上の帯の歯車から開く。
     ProjectSettings(ProjectId),
     /// 企画の dot との会話。
@@ -72,7 +68,6 @@ pub enum Tab {
     Ideas,
     Timeline,
     Models,
-    Orca,
     Load,
     Search,
     QuickReplies,
@@ -98,7 +93,6 @@ impl Page {
             Page::Ideas(_) | Page::NewIdea => Tab::Ideas,
             Page::Timeline => Tab::Timeline,
             Page::Models => Tab::Models,
-            Page::Orca | Page::OrcaChat(_) => Tab::Orca,
             Page::Load => Tab::Load,
             Page::Search => Tab::Search,
             Page::QuickReplies => Tab::QuickReplies,
@@ -126,8 +120,6 @@ impl Page {
             | Page::Thread(_)
             | Page::Session(_)
             | Page::Timeline
-            | Page::Orca
-            | Page::OrcaChat(_)
             | Page::Load
             | Page::Search
             | Page::NewIdea
@@ -186,11 +178,9 @@ pub fn parse(hash: &str) -> Page {
         }
         ["timeline"] => Some(Page::Timeline),
         ["models"] => Some(Page::Models),
-        ["orca"] => Some(Page::Orca),
         ["load"] => Some(Page::Load),
         ["search"] => Some(Page::Search),
         ["quick-replies"] => Some(Page::QuickReplies),
-        ["orca", "agents", agent] => OrcaSessionId::parse(agent).map(Page::OrcaChat),
         _ => None,
     };
     page.unwrap_or(Page::Home)
@@ -232,15 +222,9 @@ pub const IDEAS_HREF: &str = "#/ideas";
 pub const NEW_IDEA_HREF: &str = "#/ideas/new";
 pub const TIMELINE_HREF: &str = "#/timeline";
 pub const MODELS_HREF: &str = "#/models";
-pub const ORCA_HREF: &str = "#/orca";
 pub const LOAD_HREF: &str = "#/load";
 pub const SEARCH_HREF: &str = "#/search";
 pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
-
-/// Orca の会話への `href`。
-pub fn orca_chat_href(agent: &OrcaSessionId) -> String {
-    format!("#/orca/agents/{}", percent_encode(&agent.0))
-}
 
 /// 企画から開く Idea の画面への `href`。
 pub fn project_ideas_href(project: &ProjectId) -> String {
@@ -448,15 +432,12 @@ mod tests {
     }
 
     #[test]
-    fn orca_pages_accept_only_uuid_agents() {
-        let agent = OrcaSessionId("00000000-0000-4000-8000-00000000abcd".into());
-        assert_eq!(parse(ORCA_HREF), Page::Orca);
+    fn old_orca_links_open_home() {
+        assert_eq!(parse("#/orca"), Page::Home);
         assert_eq!(
-            parse(&orca_chat_href(&agent)),
-            Page::OrcaChat(agent.clone())
+            parse("#/orca/agents/00000000-0000-4000-8000-00000000abcd"),
+            Page::Home
         );
-        assert_eq!(Page::OrcaChat(agent).tab(), Tab::Orca);
-        assert_eq!(parse("#/orca/agents/--from"), Page::Home);
     }
 
     #[test]
@@ -469,8 +450,6 @@ mod tests {
         assert!(!Page::Works(project).shows_side_rail());
         assert!(!Page::Attention.shows_side_rail());
         assert!(!Page::Timeline.shows_side_rail());
-        let agent = OrcaSessionId("00000000-0000-4000-8000-00000000abcd".into());
-        assert!(!Page::OrcaChat(agent).shows_side_rail());
     }
 
     #[test]

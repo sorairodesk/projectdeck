@@ -1,4 +1,4 @@
-//! 取得の adapter（GitHub、Claude Code、Orca、Slack）。外へ書き込むのは [`GitHubIssueWriter`]（Idea の Issue 化）
+//! 取得の adapter（GitHub、Claude Code、Slack。Orca は引き継ぎ用）。外へ書き込むのは [`GitHubIssueWriter`]（Idea の Issue 化）
 //! と [`BoardWriter`]（Track の列を GitHub Projects の Status へ）と [`MergeQueueGitHub`]（マージキュー）
 //! だけで、呼ぶのは deck-service だけ。
 //!
@@ -6,7 +6,7 @@
 //!   GitHub の owner ごとに [`GhAccounts`] で選ぶ。
 //! - Claude Code: [`ClaudeAgentsSource`]（`claude agents --json`）と、会話の記録を読む
 //!   [`TranscriptReader`]。[`ClaudeSessions`] が2つを合わせる。
-//! - Orca: [`OrcaCli`]（Orca の窓の読み取りだけ）。
+//! - Orca: `OrcaCli`（Orca から Deck への引き継ぎの読み取りだけ。feature `orca-import` のときだけ入る）。
 //! - Slack: [`SlackReader`]（設定で決めたチャンネルの読み取りだけ）。
 
 mod accounts;
@@ -19,7 +19,9 @@ pub mod fake;
 mod github;
 mod issue_writer;
 mod merge_queue;
-mod orca;
+#[cfg(feature = "orca-import")]
+pub mod orca;
+mod path_policy;
 mod sessions;
 mod slack;
 #[cfg(test)]
@@ -34,7 +36,9 @@ pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
 pub use issue_writer::GitHubIssueWriter;
 pub use merge_queue::{GitHubMergeQueue, MergeQueueGitHub, QueuePr, ReviewMaterial};
-pub use orca::{OrcaCli, OrcaInventory, OrcaItemQuestion, OrcaPolicy, OrcaTranscript};
+#[cfg(feature = "orca-import")]
+pub use orca::{OrcaCli, OrcaInventory, OrcaItemQuestion, OrcaTranscript};
+pub use path_policy::PathPolicy;
 pub use sessions::ClaudeSessions;
 pub use slack::{
     SLACK_API, SLACK_MAX_MESSAGES, SlackApi, SlackChannel, SlackMe, SlackMessage, SlackPage,

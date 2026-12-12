@@ -341,7 +341,6 @@ async fn requests_without_the_token_learn_nothing_about_the_host() {
         "/v2/cloud",
         "/v2/mcp-usage",
         "/v2/attention-stats",
-        "/v2/orca/overview",
         "/v2/agent-defaults",
     ] {
         let response = h.get(path).await;

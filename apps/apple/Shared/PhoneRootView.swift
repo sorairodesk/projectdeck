@@ -2,7 +2,7 @@ import DeckKit
 import SwiftUI
 
 #if !os(macOS)
-    /// iPhone：下のタブは Deck・Idea・bot・Agent・判断待ち・Orca。
+    /// iPhone：下のタブは Deck・Idea・bot・Agent・判断待ち。
     struct PhoneRootView: View {
         private enum DeckTab: Hashable {
             case deck
@@ -10,7 +10,6 @@ import SwiftUI
             case dot
             case agent
             case attention
-            case orca
         }
 
         @Environment(DeckModel.self) var model
@@ -39,9 +38,6 @@ import SwiftUI
                     .tabItem { Label("判断待ち", systemImage: "tray") }
                     .badge(model.state?.attention.count ?? 0)
                     .tag(DeckTab.attention)
-                OrcaTabView()
-                    .tabItem { Label("Orca", systemImage: "square.stack.3d.up") }
-                    .tag(DeckTab.orca)
             }
             .onOpenURL { url in
                 switch url.host {

@@ -294,11 +294,6 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         let encoder = DeckJSON.encoder()
         let isGet = request.httpMethod == "GET"
 
-        if isGet, parts.count > 2, parts[1] == "orca",
-            let body = try OrcaSample.response(parts: parts, now: now)
-        {
-            return (200, body)
-        }
         if isGet, parts == ["v2", "state"] {
             if request.value(forHTTPHeaderField: "If-None-Match") == "\"\(snapshot.rev)\"" {
                 return (304, Data())

@@ -9,8 +9,8 @@ use leptos::prelude::*;
 use crate::client;
 use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
 use crate::sync::Shared;
-use crate::view::orca::{Polled, poll};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
+use crate::view::poll::{Polled, poll};
 use crate::view::time::utc_offset_secs;
 
 /// 取り直す間隔（秒）。

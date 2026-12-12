@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use deck_api::{Freshness, STALE_AFTER_SECS, Timestamp};
 use serde_json::{Value, json};
 
-use samples::{Case, cases, constants, orca_routes, root_schemas, routes, swift_routes};
+use samples::{Case, cases, constants, root_schemas, routes, swift_routes};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -127,7 +127,6 @@ fn fixture_files_match_types() {
         .map(|case| (format!("{}.json", case.fixture), pretty(&case.value)))
         .collect();
     expected.push(("routes.json".to_string(), pretty(&routes())));
-    expected.push(("orca_routes.json".to_string(), pretty(&orca_routes())));
     expected.push(("constants.json".to_string(), pretty(&constants())));
     sync_dir(&fixture_dir(), ".json", &expected);
 }

@@ -412,6 +412,20 @@ fn dot_write_report(
     )
 }
 
+/// bot が承認なしに作業を始めてよい Issue のラベル（掲示板の `adopted_label` を省いたときの名前）。
+/// 書き込み権限のある人しか付けられない。
+pub(crate) const PICKUP_LABEL: &str = "採用";
+
+/// 作業の Issue に拾ってよい印のラベル（`label`）が付いているか。
+pub(super) fn picked_up(state: &StoredState, work: &WorkRef, label: &str) -> bool {
+    state.works.iter().any(|w| {
+        w.work.project == work.project
+            && w.work.issue == work.issue
+            && same_repo(&w.work.repo, &work.repo)
+            && w.tags.iter().any(|tag| tag.0 == label)
+    })
+}
+
 /// 承認の設定を見る企画の中に、`gate` が「手動」のものがあるか。
 fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]>) -> bool {
     if let Gate::Enqueue { auto } = gate {
@@ -551,6 +565,15 @@ impl Service {
         let go_ahead = matches!(gate, Gate::Kind(DotWriteKind::StartSession))
             && projects.is_some()
             && self.devices.go_ahead();
+        // bot が自分で拾ってよいのは「採用」ラベルの Issue だけ。ラベルは書き込み権限のある人しか
+        // 付けられないので、公開のリポジトリでだれでも立てられる Issue を、bot が承認なしに始めない。
+        let label = self.pickup_label();
+        if let DotWrite::StartSession { work: started, .. } = write.as_ref()
+            && !picked_up(&state, started, &label)
+        {
+            let ask = format!("{ask}（「{label}」ラベルのない Issue なので、承認を待ちます）");
+            return self.ask_dot_write(coordinator, tool, &write, ask, work);
+        }
         if !go_ahead && needs_approval(&state, gate, projects.as_deref()) {
             return self.ask_dot_write(coordinator, tool, &write, ask, work);
         }
@@ -944,7 +967,7 @@ impl Service {
     }
 
     /// dot が送れるセッション。Deck が持つ、統括 dot でないもの。
-    fn dot_send_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
+    pub(super) fn dot_send_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
         let session = self.owned_session(id)?;
         if session.role == Some(SessionRole::Coordinator) {
             return Err(api_error(
@@ -1299,6 +1322,12 @@ impl Service {
                 }
                 // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
                 self.ensure_not_restoring(session)?;
+                // ドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
+                if self.draining() {
+                    let target = deck_store::QueueTarget::Session(session.clone());
+                    self.hold_while_draining(target, text)?;
+                    return Ok(done(json!({ "session": session, "queued": true })));
+                }
                 // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
                 self.revive_if_unknown(runtime, session)?;
                 runtime.send(session, text).map_err(agent_error)?;
