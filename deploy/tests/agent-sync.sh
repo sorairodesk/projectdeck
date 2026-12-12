@@ -158,6 +158,33 @@ if sync --now; then fail "リポジトリの外を指すプラグインの設定
 check "形の違う設定では動かさない" [ "$(current)" = "$c8" ]
 write_config 3
 
+# 8b. 設定のレビューの決まりのファイル（skills の review）がない commit には切り替えない。
+with_review() { # <review の道のり>
+    python3 -I - "$DECK_HOME/config.json" "$upstream" "$work/clone" "$1" <<'PY'
+import json, sys
+out, upstream, clone, review = sys.argv[1:]
+json.dump({"agent_repos": [{
+    "name": "skills", "path": clone, "remote": upstream, "branch": "main",
+    "interval_secs": 3600, "keep": 3, "plugins": {"projectdeck": ["plugins/dev"]},
+    "skills": {"projectdeck": {"before_push": ["dev:a"], "review": [review]}},
+}]}, open(out, "w"))
+PY
+}
+with_review review/SKILL.md
+c9r="$(commit review-missing)"
+if sync --now; then fail "レビューの決まりがないのに成功にした"; fi
+check "レビューの決まりがなければ前のまま" [ "$(current)" = "$c8" ]
+mkdir -p "$upstream/review"
+printf 'rules\n' >"$upstream/review/SKILL.md"
+c9s="$(commit review-added)"
+check "レビューの決まりを足した commit に進む" sync --now
+check "current が c9s" [ "$(current)" = "$c9s" ]
+with_review ../outside.md
+if sync --now; then fail "リポジトリの外を指すレビューの決まりの設定で成功にした"; fi
+check "形の違うレビューの決まりでは動かさない" [ "$(current)" = "$c9s" ]
+c8="$c9s"
+write_config 3
+
 # 9. 手元の作業用の clone を path にしても、origin の追跡と作業ツリーには触らない。
 git clone -q "$upstream" "$work/working"
 before="$(git -C "$work/working" rev-parse refs/remotes/origin/main)"

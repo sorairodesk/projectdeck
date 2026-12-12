@@ -156,6 +156,19 @@
                     "plugins/example"
                 ]
             },
+            "skills": {
+                "example-project": {
+                    "before_push": [
+                        "example:before-push"
+                    ],
+                    "cross_lane": [
+                        "example:cross-lane"
+                    ],
+                    "review": [
+                        "review/SKILL.md"
+                    ]
+                }
+            },
             "interval_secs": 300,
             "keep": 10
         }
