@@ -332,6 +332,10 @@ impl Service {
         targets: Vec<BindingTarget>,
         settings: Chosen,
     ) -> Result<SessionResponse, ApiError> {
+        // ドレインの間は新しいプロセスを起こさない（スレッドの会話は止めない。`service/drain.rs`）。
+        if spec.role != SessionRole::Chat {
+            self.refuse_while_draining()?;
+        }
         // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
@@ -608,6 +612,13 @@ impl Service {
             }
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;
+            // ドレインの間は起こさずにためる。切り替えたあとの版が、起こし直して渡す。
+            if self.draining() {
+                let target = deck_store::QueueTarget::Session(id.clone());
+                let outcome = self.hold_while_draining(target, &text)?;
+                self.mark_attachments_sent(&prepared);
+                return Ok((outcome, Vec::new()));
+            }
             // 前の実行が持っていたセッションは、同じ会話を `--resume` で起こし直してから送る。
             let state = match state {
                 SessionState::Unknown => {
