@@ -2,6 +2,10 @@ name: auto-merge
 
 # develop 向けの PR は、必須チェックが全部通ったら自動で squash merge する。
 # main 向けは対象にしない（昇格は確認してから）。
+#
+# 公開のリポジトリなので、だれでも fork から PR を出せる。自動で merge するのは、head がこのリポジトリに
+# あり（fork でない）、作者が下の許可リストにいる PR だけにする（#319）。ほかの PR は人が確かめて
+# GitHub で merge する。許可リストは下の if の JSON の配列で、変えるときはそこを直す。
 on:
   pull_request:
     branches: [develop]
@@ -13,7 +17,10 @@ permissions:
 
 jobs:
   enable:
-    if: github.event.pull_request.draft == false
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["sorairodesk"]'), github.event.pull_request.user.login)
     runs-on: ubuntu-latest
     steps:
       - name: 自動マージを有効にする
