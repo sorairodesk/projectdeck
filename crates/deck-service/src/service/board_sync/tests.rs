@@ -315,6 +315,30 @@ fn github_changes_are_imported_when_nothing_is_pending() {
     assert_eq!(h.service.rev(), rev);
 }
 
+/// GitHub Projects で Done から出した Track にも、手で出した印が付く（見直しで戻さない、#379）。
+#[test]
+fn a_move_out_of_done_on_github_marks_the_track() {
+    let h = harness();
+    h.add_track(&[1]);
+    let manual = |track: &Track| track.tags.iter().any(|t| t.0 == "done:manual");
+    h.set_time(T0 + 100);
+    h.move_on_github(1, Column::Done, T0 + 90);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Done);
+    assert!(!manual(&h.track()));
+
+    h.set_time(T0 + 200);
+    h.move_on_github(1, Column::InProgress, T0 + 190);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::InProgress);
+    assert!(manual(&h.track()));
+
+    h.set_time(T0 + 300);
+    h.move_on_github(1, Column::Done, T0 + 290);
+    h.service.fetch_boards().unwrap();
+    assert!(!manual(&h.track()));
+}
+
 #[test]
 fn an_item_seen_for_the_first_time_does_not_override_a_newer_track() {
     let h = harness();
