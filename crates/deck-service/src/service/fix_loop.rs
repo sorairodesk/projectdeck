@@ -1,0 +1,1081 @@
+//! CI の直しの繰り返し（fix loop）の止めどころ。
+//!
+//! 作業セッションの PR の CI が落ちると、`merge_queue/notices.rs` が書いているセッションに head ごとに
+//! 1回知らせ、セッションは直して push し直す。これだけでは止まる条件がなく、直しても落ちる PR では
+//! いつまでも回り続ける。ここでは PR（`owner/repo#番号`）ごとに CI の失敗の知らせを数え、次のどれかに
+//! 当たったら、作業セッションへの直しの知らせをやめて、利用者の判断待ち（選択肢つきの判断待ち。期限なし、
+//! `hold`）を開く：
+//!
+//! - 知らせた回数が上限（設定の `fix_loop_max_rounds`、既定 [`DEFAULT_MAX_ROUNDS`]）に達したあとに、
+//!   また新しい head が落ちた。直しの知らせは1つの PR に上限の回数まで送る。
+//! - 続けて2つの head で、同じ検査（落ちた検査の名前の集まりが同じ）が落ちた。検査の名前は
+//!   [`FailedChecks`] で読み、読めないか、その head の検査がまだ出そろっていない（終わっていない check
+//!   run か pending の commit status がある）ときは分からないとして扱う。CI の失敗は、ほかの検査が
+//!   まだ動いているうちに分かることが多いので、分からないまま知らせた head は、そのあとの回に（head が
+//!   同じで CI が落ちたままなら）検査を読み直し、出そろったところで前の head と比べる。同じならその
+//!   ときに止める。検査は名前でしか比べないので、1つの job で lint とテストをまとめて走らせる
+//!   リポジトリでは、別の理由で落ちても同じ検査に見える。
+//! - 最初の失敗の知らせから、上限（設定の `fix_loop_max_minutes`、既定 [`DEFAULT_MAX_MINUTES`]）分を
+//!   過ぎてから、また新しい head が落ちた。時刻はサービスの時計（[`crate::Clock`]）で測る。
+//!
+//! 止めたあとは、その PR の CI がまた落ちても（head が変わっても、セッションを再開しても）知らせない。
+//! マージキューの失敗の知らせ（CI の失敗のこともある）も、その PR には送らない。数え直すのは次のときだけ
+//! にする：
+//!
+//! - CI が通った（その head の CI が `passed`）。前に失敗を知らせていたセッションには、新しく通った
+//!   head なら1回だけ「CI が通りました」と知らせる。同じ head の再実行で通ったときは、知らせずに
+//!   数え直す。開いている判断待ちは失効させる。
+//! - PR が merge されたか閉じた（開いている作業の PR でなくなった）。開いている判断待ちは失効させる。
+//! - 利用者が判断待ちで「直しを続けさせる」を選んだ。回数と時間を数え直し、今の head の失敗を
+//!   もう一度知らせる。「止めたままにする」か、答えずに閉じたときは止めたままにする。
+//!
+//! 判断待ちの ID は PR と head から決める（`fix-loop:{owner}:{repo}:{番号}:{head の先頭12文字}`）。
+//! 開けなかったときは、次の回にもう一度開く。どの記録からも指されていない、開いている止めの判断待ちは
+//! 失効させる。
+//!
+//! 記録（回数・最初の知らせの時刻・前の head と落ちた検査・止めたか）は、知らせ済みの節目と一緒に
+//! `<data_dir>/pr-notices.json` に残す（`merge_queue/notices.rs` の [`super::merge_queue::NoticeMemory`]）。
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use deck_sources::SystemRunner;
+
+use super::merge_queue::notices::{
+    self, NoticeTarget, ci_passed_key, pick_writer, repo_key, works_of_pr, writers,
+};
+use super::*;
+
+/// 直しの知らせを送る回数の既定（1つの PR あたり）。
+pub const DEFAULT_MAX_ROUNDS: u32 = 5;
+/// 最初の失敗の知らせから、直しを待つ長さの既定（分）。
+pub const DEFAULT_MAX_MINUTES: u32 = 120;
+/// `fix_loop_max_rounds` の範囲。
+pub const MAX_ROUNDS_RANGE: std::ops::RangeInclusive<u32> = 1..=50;
+/// `fix_loop_max_minutes` の範囲（5分から7日）。
+pub const MAX_MINUTES_RANGE: std::ops::RangeInclusive<u32> = 5..=7 * 24 * 60;
+
+/// 判断待ちの ID の頭。
+const FIX_STOP_PREFIX: &str = "fix-loop:";
+
+/// 判断待ちの選択肢。先頭が「続けさせる」。
+const STOP_OPTIONS: [&str; 2] = [
+    "直しを続けさせる（回数と時間を数え直す）",
+    "止めたままにする",
+];
+
+/// 判断待ちに出す落ちた検査の名前の上限（件数）。
+const CHECKS_SHOWN: usize = 10;
+
+/// 検査がまだ出そろっていない head の検査を、読み直すまでに空ける長さ（秒）。
+const CHECKS_REREAD_SECS: i64 = 60;
+
+/// 止めどころの設定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FixLoopSettings {
+    /// 直しの知らせを送る回数（1つの PR あたり）。
+    pub max_rounds: u32,
+    /// 最初の失敗の知らせから、直しを待つ長さ（分）。
+    pub max_minutes: u32,
+}
+
+impl Default for FixLoopSettings {
+    fn default() -> Self {
+        Self {
+            max_rounds: DEFAULT_MAX_ROUNDS,
+            max_minutes: DEFAULT_MAX_MINUTES,
+        }
+    }
+}
+
+/// head の検査の結果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckResults {
+    /// 落ちた検査（check run の名前と commit status の context）。
+    pub failed: Vec<String>,
+    /// まだ終わっていない検査がある（`completed` でない check run か、`pending` の commit status）。
+    pub pending: bool,
+}
+
+/// head の検査の結果を読む。本物は [`GhFailedChecks`]。
+pub trait FailedChecks: Send + Sync {
+    /// `head` の検査の結果。
+    fn failed_checks(&self, repo: &RepoRef, head: &str) -> Result<CheckResults, String>;
+}
+
+/// `gh api` で、head の check run と commit status から落ちた検査を読む。owner ごとのアカウントを使う。
+pub struct GhFailedChecks<R = SystemRunner> {
+    accounts: GhAccounts,
+    runner: R,
+}
+
+impl GhFailedChecks {
+    pub fn new(accounts: GhAccounts) -> Self {
+        Self::with_runner(
+            accounts,
+            SystemRunner {
+                timeout: Duration::from_secs(30),
+                // 読むだけなので、止めるときに途中で切ってよい。
+                stop_running: true,
+            },
+        )
+    }
+}
+
+impl<R> GhFailedChecks<R> {
+    pub fn with_runner(accounts: GhAccounts, runner: R) -> Self {
+        Self { accounts, runner }
+    }
+}
+
+/// check run を1行ずつ「pending<TAB>名前」（終わっていない）か「failed<TAB>名前」（終わっていて、成功・
+/// 中立・飛ばしたでない）にする。通ったものは出さない。
+const RUNS_JQ: &str = ".check_runs[] | if .status != \"completed\" then \"pending\\t\" + .name \
+                       elif .conclusion == \"success\" or .conclusion == \"neutral\" \
+                       or .conclusion == \"skipped\" then empty else \"failed\\t\" + .name end";
+/// commit status を1行ずつ「pending<TAB>context」か「failed<TAB>context」（failure・error）にする。
+const STATUSES_JQ: &str = ".statuses[] | if .state == \"pending\" then \"pending\\t\" + .context \
+                           elif .state == \"failure\" or .state == \"error\" \
+                           then \"failed\\t\" + .context else empty end";
+
+impl<R: CommandRunner + Clone> FailedChecks for GhFailedChecks<R> {
+    fn failed_checks(&self, repo: &RepoRef, head: &str) -> Result<CheckResults, String> {
+        // head はパスに入れるので、16進の sha だけにする。
+        if head.is_empty() || !head.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!("head が sha の形でない: {head:?}"));
+        }
+        let runner = self.accounts.runner(self.runner.clone(), &repo.owner);
+        let base = format!("repos/{}/{}/commits/{head}", repo.owner, repo.name);
+        let mut results = CheckResults::default();
+        // 1ページは100件まで。--paginate で次のページも読み、100件を超える検査も落とさない。
+        for (path, jq) in [
+            (format!("{base}/check-runs?per_page=100"), RUNS_JQ),
+            (format!("{base}/status?per_page=100"), STATUSES_JQ),
+        ] {
+            let output = runner
+                .run("gh", &["api", &path, "--paginate", "--jq", jq])
+                .map_err(|error| error.to_string())?;
+            if output.code != Some(0) {
+                return Err(output.stderr.trim().chars().take(300).collect());
+            }
+            for line in output.stdout.lines() {
+                match line.split_once('\t') {
+                    Some(("pending", _)) => results.pending = true,
+                    Some(("failed", name)) if !name.trim().is_empty() => {
+                        results.failed.push(name.trim().to_string());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(results)
+    }
+}
+
+/// 止めどころの設定と、落ちた検査を読むもの。[`Service::enable_fix_loop`] で渡す。渡さなければ既定の
+/// 設定で、検査の名前は読まない（同じ検査が続けて落ちたかは見ない）。
+pub struct FixLoop {
+    pub settings: FixLoopSettings,
+    pub checks: Option<Arc<dyn FailedChecks>>,
+}
+
+/// 止めた理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StopReason {
+    /// 知らせた回数が上限に達した。
+    Rounds,
+    /// 続けて2つの head で同じ検査が落ちた。
+    SameFailure,
+    /// 最初の知らせから上限の時間を過ぎた。
+    Time,
+}
+
+/// 止めたこと。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LoopStop {
+    pub reasons: Vec<StopReason>,
+    /// 止めた時刻（Unix 秒）。
+    pub at: i64,
+    /// 開いた判断待ち。開けなかったときは `None`（次の回にもう一度開く）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<String>,
+    /// 判断待ちが「続けさせる」以外で閉じたのを確かめた（もう読み直さない）。
+    #[serde(default)]
+    pub settled: bool,
+}
+
+/// 1つの PR の直しの繰り返しの記録。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PrLoop {
+    /// 送った（送ることにした）直しの知らせの回数。
+    #[serde(default)]
+    pub rounds: u32,
+    /// 最初の失敗の知らせの時刻（Unix 秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_at: Option<i64>,
+    /// 最後に扱った落ちた head。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_head: Option<String>,
+    /// 最後に扱った head で落ちた検査（並べて重なりを除いたもの）。読めないか、検査が出そろって
+    /// いなければ `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed: Option<Vec<String>>,
+    /// 1つ前の head で落ちた検査。最後の head の検査が出そろっていないあいだだけ持ち、出そろったら比べる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_with: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<LoopStop>,
+    /// 最後の head の検査を最後に読みに行った時刻（Unix 秒）。ファイルには残さない。
+    #[serde(skip)]
+    pub checks_read_at: Option<i64>,
+}
+
+/// 新しく落ちた head をどうするか。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// 作業セッションに知らせる（何回目か）。
+    Tell(u32),
+    /// 止める（理由）。止めたことは記録してある。
+    Stop(Vec<StopReason>),
+    /// もう止めてあるので、何もしない。
+    Quiet,
+}
+
+/// 落ちた検査の名前を並べ、重なりを除く。
+fn normalize(mut names: Vec<String>) -> Vec<String> {
+    names.sort();
+    names.dedup();
+    names
+}
+
+impl PrLoop {
+    /// もう止めてあるか、`head` はもう数えた（検査を読みに行かなくてよい）。
+    pub(crate) fn counted(&self, head: &str) -> bool {
+        self.stop.is_some() || (self.last_head.as_deref() == Some(head) && self.rounds > 0)
+    }
+
+    /// 新しく落ちた head を数える。`failed` は落ちた検査（読めないか出そろっていなければ `None`）、
+    /// `now` は Unix 秒。
+    pub(crate) fn on_failure(
+        &mut self,
+        head: &str,
+        failed: Option<Vec<String>>,
+        now: i64,
+        settings: &FixLoopSettings,
+    ) -> Step {
+        if self.stop.is_some() {
+            return Step::Quiet;
+        }
+        // 同じ head をもう一度（送れずに送り直すときなど）。数えずに同じ回として知らせる。
+        if self.last_head.as_deref() == Some(head) && self.rounds > 0 {
+            return Step::Tell(self.rounds);
+        }
+        let failed = failed.map(normalize);
+        let mut reasons = Vec::new();
+        if self.rounds >= settings.max_rounds {
+            reasons.push(StopReason::Rounds);
+        }
+        if let (Some(before), Some(now_failed)) = (&self.last_failed, &failed)
+            && !now_failed.is_empty()
+            && before == now_failed
+        {
+            reasons.push(StopReason::SameFailure);
+        }
+        if let Some(first) = self.first_at
+            && now.saturating_sub(first) > i64::from(settings.max_minutes) * 60
+        {
+            reasons.push(StopReason::Time);
+        }
+        // 今の head の検査が分からなければ、前の head の検査を残して、出そろったときに比べる。
+        self.compare_with = if failed.is_none() {
+            self.last_failed.take()
+        } else {
+            None
+        };
+        self.last_head = Some(head.to_string());
+        self.last_failed = failed;
+        self.checks_read_at = None;
+        if !reasons.is_empty() {
+            self.stop = Some(LoopStop {
+                reasons: reasons.clone(),
+                at: now,
+                attention: None,
+                settled: false,
+            });
+            return Step::Stop(reasons);
+        }
+        self.rounds += 1;
+        self.first_at.get_or_insert(now);
+        Step::Tell(self.rounds)
+    }
+
+    /// 知らせた head の検査を、出そろうまで読み直すか（`now` は Unix 秒。読み直しの間を空ける）。
+    pub(crate) fn wants_checks(&self, head: &str, now: i64) -> bool {
+        self.stop.is_none()
+            && self.rounds > 0
+            && self.last_head.as_deref() == Some(head)
+            && self.last_failed.is_none()
+            && self
+                .checks_read_at
+                .is_none_or(|at| now.saturating_sub(at) >= CHECKS_REREAD_SECS)
+    }
+
+    /// 知らせた head の検査が出そろった。落ちた検査を入れ、1つ前の head と同じなら止める（理由を返す）。
+    pub(crate) fn on_checks_finished(
+        &mut self,
+        head: &str,
+        failed: Vec<String>,
+        now: i64,
+    ) -> Option<Vec<StopReason>> {
+        if self.stop.is_some()
+            || self.last_head.as_deref() != Some(head)
+            || self.last_failed.is_some()
+        {
+            return None;
+        }
+        let failed = normalize(failed);
+        let same = self
+            .compare_with
+            .take()
+            .is_some_and(|before| !failed.is_empty() && before == failed);
+        self.last_failed = Some(failed);
+        if !same {
+            return None;
+        }
+        let reasons = vec![StopReason::SameFailure];
+        self.stop = Some(LoopStop {
+            reasons: reasons.clone(),
+            at: now,
+            attention: None,
+            settled: false,
+        });
+        Some(reasons)
+    }
+}
+
+/// 止めた理由の文（「〜ため」の前に入る形）。
+fn reason_text(reason: StopReason, settings: &FixLoopSettings) -> String {
+    match reason {
+        StopReason::Rounds => format!("{}回知らせても CI が通らなかった", settings.max_rounds),
+        StopReason::SameFailure => "続けて2つの head で同じ検査が落ちた".to_string(),
+        StopReason::Time => format!(
+            "最初の知らせから{}分を過ぎても CI が通らなかった",
+            settings.max_minutes
+        ),
+    }
+}
+
+fn checks_text(failed: Option<&[String]>) -> String {
+    match failed {
+        Some([]) | None => "（分からない）".to_string(),
+        Some(names) => {
+            let mut text = names
+                .iter()
+                .take(CHECKS_SHOWN)
+                .map(|n| n.chars().take(100).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("、");
+            if names.len() > CHECKS_SHOWN {
+                text.push_str(&format!(" ほか {} 件", names.len() - CHECKS_SHOWN));
+            }
+            text
+        }
+    }
+}
+
+/// 止めたときに開く判断待ちの問い（2文）。
+pub(crate) fn stop_ask(
+    pr: &GitHubItem,
+    head: &str,
+    failed: Option<&[String]>,
+    reasons: &[StopReason],
+    settings: &FixLoopSettings,
+) -> String {
+    let reasons: Vec<String> = reasons.iter().map(|r| reason_text(*r, settings)).collect();
+    format!(
+        "PR {}/{}#{}（head {}）は{}ため、作業セッションへの CI の直しの知らせを止めました\
+         （落ちた検査: {}）。直しを続けさせますか？",
+        pr.repo().owner,
+        pr.repo().name,
+        pr.number().0,
+        head.get(..7).unwrap_or(head),
+        reasons.join("、また"),
+        checks_text(failed),
+    )
+}
+
+/// 止めたときに開く判断待ちの ID。PR と head から決める（同じ止めを2つ開かないため）。
+pub(crate) fn fix_stop_id(pr: &GitHubItem, head: &str) -> AttentionId {
+    let clean = |text: &str| text.to_lowercase().replace(['/', '#'], "_");
+    let head: String = head.chars().take(12).collect();
+    AttentionId(format!(
+        "{FIX_STOP_PREFIX}{}:{}:{}:{}",
+        clean(&pr.repo().owner),
+        clean(&pr.repo().name),
+        pr.number().0,
+        clean(&head)
+    ))
+}
+
+/// 「続けさせる」を選んだ答えか。
+fn continues(item: &AttentionItem) -> bool {
+    item.status == AttentionStatus::Answered
+        && matches!(&item.answer, Some(AttentionAnswer::Choice(choice)) if choice.indexes == [0])
+}
+
+/// 開いている作業の PR。
+struct OpenPr {
+    item: GitHubItem,
+    head: Option<String>,
+    ci: Option<CiState>,
+}
+
+/// 開いている作業の PR（鍵は [`repo_key`]）。
+fn open_work_prs(state: &StoredState) -> HashMap<String, OpenPr> {
+    state
+        .works
+        .iter()
+        .filter_map(|w| {
+            let pr = w.pr.as_ref()?;
+            if !matches!(pr.state, PrState::Open | PrState::Draft) {
+                return None;
+            }
+            let item = GitHubItem::new(w.work.repo.clone(), IssueNumber(pr.number));
+            Some((
+                repo_key(&item),
+                OpenPr {
+                    item,
+                    head: pr.head_sha.clone(),
+                    ci: pr.ci,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// 直しの知らせをどうするか。
+pub(crate) enum FixGo {
+    /// 送る。本文に足す文と、何回目の知らせか（送信の再送の鍵に入れる）。
+    Tell { extra: String, round: u32 },
+    /// 送らない。
+    Skip,
+}
+
+impl Service {
+    /// CI の直しの止めどころを設定する。1回だけ呼べる。呼ばなければ既定の設定で、検査の名前は読まない。
+    pub fn enable_fix_loop(&self, fix_loop: FixLoop) -> Result<(), String> {
+        self.fix_loop
+            .set(fix_loop)
+            .map_err(|_| "CI の直しの止めどころはもう設定してある".to_string())
+    }
+
+    fn fix_settings(&self) -> FixLoopSettings {
+        self.fix_loop.get().map(|f| f.settings).unwrap_or_default()
+    }
+
+    fn reads_checks(&self) -> bool {
+        self.fix_loop.get().is_some_and(|f| f.checks.is_some())
+    }
+
+    /// 落ちた検査の名前。読むものがないか、読めないか、検査がまだ出そろっていなければ `None`。
+    /// ロックを持たずに呼ぶ。
+    fn failed_check_names(&self, pr: &GitHubItem, head: &str) -> Option<Vec<String>> {
+        let checks = self.fix_loop.get()?.checks.as_ref()?;
+        match checks.failed_checks(pr.repo(), head) {
+            Ok(results) if results.pending => None,
+            Ok(results) => Some(normalize(results.failed)),
+            Err(error) => {
+                eprintln!("deck-service: {pr} の落ちた検査を読めない: {error}");
+                None
+            }
+        }
+    }
+
+    /// その PR の直しを止めてあるか。ロックを持たずに呼ぶ。
+    pub(super) fn fix_stopped(&self, pr: &GitHubItem) -> bool {
+        lock(&self.pr_notices)
+            .loops()
+            .get(&repo_key(pr))
+            .is_some_and(|r| r.stop.is_some())
+    }
+
+    /// 定期の回の初めに、直しの繰り返しの記録を今の状態に合わせる。
+    ///
+    /// - 開いている作業の PR でなくなった（merge されたか閉じた）PR と、今の head の CI が通っていて
+    ///   その「CI が通りました」の節目はもう扱った（同じ head の再実行で通ったなど）PR の記録は捨て、
+    ///   判断待ちを失効させる。新しく通った head は、知らせの側（[`Service::fix_passed`]）で数え直す。
+    /// - 止めた PR の判断待ちで利用者が「続けさせる」を選んでいれば、数え直して今の失敗をもう一度
+    ///   知らせるようにする。判断待ちを開けなかった止めは、開き直す。
+    /// - 検査が出そろわないうちに知らせた head は、検査を読み直し、出そろったら前の head と比べる。
+    /// - どの記録からも指されていない、開いている止めの判断待ちは失効させる。
+    ///
+    /// ロックを持たずに呼ぶ。
+    pub(super) fn sweep_fix_loops(&self, state: &StoredState, now: Timestamp) {
+        let prs = open_work_prs(state);
+        let reads_checks = self.reads_checks();
+        let secs = now.unix_secs();
+        let mut close: Vec<String> = Vec::new();
+        let mut reopen: Vec<GitHubItem> = Vec::new();
+        let mut answered: Vec<(String, String)> = Vec::new();
+        let mut reread: Vec<(GitHubItem, String)> = Vec::new();
+        {
+            let mut memory = lock(&self.pr_notices);
+            let keys: Vec<String> = memory.loops().keys().cloned().collect();
+            for key in keys {
+                let pr = prs.get(&key);
+                let reset = match pr {
+                    None => true,
+                    Some(pr) => {
+                        pr.ci == Some(CiState::Passed)
+                            && pr
+                                .head
+                                .as_deref()
+                                .is_some_and(|head| memory.is_seen(&ci_passed_key(&pr.item, head)))
+                    }
+                };
+                if reset {
+                    if let Some(record) = memory.loops_mut().remove(&key) {
+                        close.extend(record.stop.and_then(|s| s.attention));
+                    }
+                    continue;
+                }
+                let (Some(pr), Some(record)) = (pr, memory.loops_mut().get_mut(&key)) else {
+                    continue;
+                };
+                match &record.stop {
+                    Some(stop) => match &stop.attention {
+                        None => reopen.push(pr.item.clone()),
+                        Some(attention) if !stop.settled => {
+                            answered.push((key.clone(), attention.clone()));
+                        }
+                        Some(_) => {}
+                    },
+                    None => {
+                        if reads_checks
+                            && pr.ci == Some(CiState::Failed)
+                            && let Some(head) = &pr.head
+                            && record.wants_checks(head, secs)
+                        {
+                            record.checks_read_at = Some(secs);
+                            reread.push((pr.item.clone(), head.clone()));
+                        }
+                    }
+                }
+            }
+            let referenced: HashSet<&str> = memory
+                .loops()
+                .values()
+                .filter_map(|r| r.stop.as_ref()?.attention.as_deref())
+                .collect();
+            for item in &state.open_attention {
+                if item.status == AttentionStatus::Open
+                    && item.id.0.starts_with(FIX_STOP_PREFIX)
+                    && !referenced.contains(item.id.0.as_str())
+                    && !close.contains(&item.id.0)
+                {
+                    close.push(item.id.0.clone());
+                }
+            }
+        }
+        for attention in close {
+            self.close_fix_stop(&attention, now);
+        }
+        for (key, attention) in answered {
+            let item = match lock(&self.inner).store.attention(&AttentionId(attention)) {
+                Ok(item) => item,
+                // 判断待ちがなくなっていれば、次の回に開き直す。
+                Err(StoreError::NotFound) => {
+                    if let Some(stop) = lock(&self.pr_notices)
+                        .loops_mut()
+                        .get_mut(&key)
+                        .and_then(|r| r.stop.as_mut())
+                    {
+                        stop.attention = None;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    eprintln!("deck-service: 直しを止めた判断待ちを読めない: {error}");
+                    continue;
+                }
+            };
+            if item.status == AttentionStatus::Open {
+                continue;
+            }
+            let mut memory = lock(&self.pr_notices);
+            if continues(&item) {
+                memory.loops_mut().remove(&key);
+                memory.forget_prefix(&format!("ci-failed:{key}:"));
+            } else if let Some(stop) = memory
+                .loops_mut()
+                .get_mut(&key)
+                .and_then(|r| r.stop.as_mut())
+            {
+                // 「止めたままにする」か、答えずに閉じた。CI が通るか PR が閉じるまで止めたまま。
+                stop.settled = true;
+            }
+        }
+        for pr in reopen {
+            self.raise_fix_stop(state, &pr, now);
+        }
+        for (pr, head) in reread {
+            let Some(names) = self.failed_check_names(&pr, &head) else {
+                continue;
+            };
+            let stopped = lock(&self.pr_notices)
+                .loops_mut()
+                .get_mut(&repo_key(&pr))
+                .and_then(|r| r.on_checks_finished(&head, names, secs))
+                .is_some();
+            if stopped {
+                eprintln!("deck-service: {pr} の CI の直しを止めて、利用者の判断を待つ");
+                self.raise_fix_stop(state, &pr, now);
+            }
+        }
+    }
+
+    /// 新しく落ちた head を数え、直しの知らせを送るか決める。止めどころに当たったら判断待ちを開く。
+    /// ロックを持たずに呼ぶ。
+    pub(super) fn fix_failure(
+        &self,
+        state: &StoredState,
+        pr: &GitHubItem,
+        head: &str,
+        now: Timestamp,
+    ) -> FixGo {
+        let settings = self.fix_settings();
+        let key = repo_key(pr);
+        // 止めてある PR と、もう数えた head では、検査を読みに行かない。
+        let counted = lock(&self.pr_notices)
+            .loops()
+            .get(&key)
+            .is_some_and(|r| r.counted(head));
+        let failed = if counted {
+            None
+        } else {
+            self.failed_check_names(pr, head)
+        };
+        let (step, shown) = {
+            let mut memory = lock(&self.pr_notices);
+            let record = memory.loops_mut().entry(key).or_default();
+            let step = record.on_failure(head, failed, now.unix_secs(), &settings);
+            (step, record.last_failed.clone())
+        };
+        match step {
+            Step::Tell(round) => {
+                let mut extra = format!(
+                    "\n（この PR の CI の直しの知らせは{}回中{round}回目です。続けて落ちると、Deck は\
+                     知らせるのをやめて利用者の判断を待ちます。）",
+                    settings.max_rounds
+                );
+                if let Some(names) = shown.as_deref().filter(|n| !n.is_empty()) {
+                    let list = names.join("\n");
+                    extra.push_str(&format!(
+                        "\n\n{}",
+                        notices::data_block(&[("failed_checks", &notices::clip(&list, 1500))])
+                    ));
+                }
+                FixGo::Tell { extra, round }
+            }
+            Step::Quiet => FixGo::Skip,
+            Step::Stop(_) => {
+                eprintln!("deck-service: {pr} の CI の直しを止めて、利用者の判断を待つ");
+                self.raise_fix_stop(state, pr, now);
+                FixGo::Skip
+            }
+        }
+    }
+
+    /// CI が通った head。前に失敗を知らせていれば記録を捨てて `true`（「CI が通りました」を送る）。
+    /// 止めていたなら判断待ちを失効させる。ロックを持たずに呼ぶ。
+    pub(super) fn fix_passed(&self, pr: &GitHubItem, now: Timestamp) -> bool {
+        let Some(record) = lock(&self.pr_notices).loops_mut().remove(&repo_key(pr)) else {
+            return false;
+        };
+        if let Some(attention) = record.stop.as_ref().and_then(|s| s.attention.as_ref()) {
+            self.close_fix_stop(attention, now);
+        }
+        record.rounds > 0
+    }
+
+    /// 止めた記録（判断待ちをまだ開いていないもの）の判断待ちを開き、記録に書く。開けなければ記録は
+    /// そのままにし、次の回（[`Service::sweep_fix_loops`]）にもう一度開く。ロックを持たずに呼ぶ。
+    fn raise_fix_stop(&self, state: &StoredState, pr: &GitHubItem, now: Timestamp) {
+        let settings = self.fix_settings();
+        let key = repo_key(pr);
+        let found = lock(&self.pr_notices).loops().get(&key).and_then(|r| {
+            let stop = r.stop.as_ref().filter(|s| s.attention.is_none())?;
+            Some((
+                r.last_head.clone()?,
+                r.last_failed.clone(),
+                stop.reasons.clone(),
+            ))
+        });
+        let Some((head, failed, reasons)) = found else {
+            return;
+        };
+        let ask = stop_ask(pr, &head, failed.as_deref(), &reasons, &settings);
+        match self.open_fix_stop(state, pr, &head, ask, now) {
+            Ok(id) => {
+                if let Some(stop) = lock(&self.pr_notices)
+                    .loops_mut()
+                    .get_mut(&key)
+                    .and_then(|r| r.stop.as_mut())
+                {
+                    stop.attention = Some(id.0);
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "deck-service: {pr} の直しの判断待ちを開けない（次の回に開き直す）: {error}"
+                );
+            }
+        }
+    }
+
+    /// 止めたことを、利用者の判断待ちとして開く。同じ ID の判断待ちが開いていれば、それを使う。
+    fn open_fix_stop(
+        &self,
+        state: &StoredState,
+        pr: &GitHubItem,
+        head: &str,
+        ask: String,
+        now: Timestamp,
+    ) -> Result<AttentionId, StoreError> {
+        let target = NoticeTarget::Pr(pr.clone());
+        let writers = writers(state, &target);
+        let session = pick_writer(&writers).map(|s| s.id.clone());
+        let work = works_of_pr(state, pr).next().cloned();
+        let base = fix_stop_id(pr, head);
+        let mut inner = lock(&self.inner);
+        let id = match inner.store.attention(&base) {
+            // 前に開いて、記録に書く前に止まったもの。
+            Ok(item) if item.status == AttentionStatus::Open => return Ok(base),
+            // 同じ head で前に閉じた判断待ちがある（ID は使い回せない）。時刻を足して別にする。
+            Ok(_) => AttentionId(format!("{}:{:x}", base.0, now.unix_secs())),
+            Err(_) => base,
+        };
+        let item = AttentionItem {
+            id: id.clone(),
+            kind: AttentionKind::Decision,
+            status: AttentionStatus::Open,
+            ask,
+            options: STOP_OPTIONS.iter().map(|o| (*o).to_owned()).collect(),
+            multi_select: false,
+            recommended: None,
+            work,
+            session,
+            permission: None,
+            answer: None,
+            created_at: now,
+            resolved_at: None,
+            // 続けるかは利用者だけが決めるので、期限なしで待つ。
+            deadline: None,
+            on_timeout: TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            by_policy: None,
+            display: None,
+        };
+        self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
+        Ok(id)
+    }
+
+    /// 止めたときの判断待ちが開いていれば、失効させる（CI が通ったか PR が閉じたか、記録がない）。
+    fn close_fix_stop(&self, attention: &str, now: Timestamp) {
+        let id = AttentionId(attention.to_string());
+        let mut inner = lock(&self.inner);
+        let open = match inner.store.attention(&id) {
+            Ok(item) => item.status == AttentionStatus::Open,
+            Err(_) => false,
+        };
+        if !open {
+            return;
+        }
+        let resolved = AttentionResolved {
+            id,
+            status: AttentionStatus::Dismissed,
+            answer: None,
+            resolved_at: now,
+            resolution: Some(AttentionResolution::Superseded),
+        };
+        if let Err(error) = self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved)) {
+            eprintln!("deck-service: 直しを止めた判断待ちを閉じられない: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const T: i64 = 1_796_117_400;
+
+    fn settings() -> FixLoopSettings {
+        FixLoopSettings {
+            max_rounds: 3,
+            max_minutes: 60,
+        }
+    }
+
+    fn names(list: &[&str]) -> Option<Vec<String>> {
+        Some(list.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    #[test]
+    fn the_rounds_limit_stops_the_next_failure() {
+        let mut record = PrLoop::default();
+        for (i, head) in ["a1", "b2", "c3"].into_iter().enumerate() {
+            let step = record.on_failure(head, names(&[head]), T + i as i64, &settings());
+            assert_eq!(step, Step::Tell(i as u32 + 1));
+        }
+        let step = record.on_failure("d4", names(&["d4"]), T + 10, &settings());
+        assert_eq!(step, Step::Stop(vec![StopReason::Rounds]));
+        // 止めたあとは、head が変わっても知らせない。
+        assert_eq!(
+            record.on_failure("e5", names(&["e5"]), T + 20, &settings()),
+            Step::Quiet
+        );
+        assert!(record.counted("e5"));
+    }
+
+    #[test]
+    fn the_same_failing_checks_on_two_heads_stop() {
+        let mut record = PrLoop::default();
+        assert_eq!(
+            record.on_failure("a1", names(&["test", "clippy"]), T, &settings()),
+            Step::Tell(1)
+        );
+        // 違う検査なら続ける。
+        assert_eq!(
+            record.on_failure("b2", names(&["test"]), T + 1, &settings()),
+            Step::Tell(2)
+        );
+        // 並びと重なりは問わない。
+        let mut record = PrLoop::default();
+        record.on_failure("a1", names(&["test", "clippy"]), T, &settings());
+        assert_eq!(
+            record.on_failure("b2", names(&["clippy", "test", "test"]), T + 1, &settings()),
+            Step::Stop(vec![StopReason::SameFailure])
+        );
+        // 検査が読めなければ、この条件は見ない。
+        let mut record = PrLoop::default();
+        record.on_failure("a1", None, T, &settings());
+        assert_eq!(
+            record.on_failure("b2", None, T + 1, &settings()),
+            Step::Tell(2)
+        );
+    }
+
+    /// 検査が出そろわないうちに知らせた head は、出そろってから前の head と比べる。
+    #[test]
+    fn checks_that_finish_later_are_compared_then() {
+        let mut record = PrLoop::default();
+        assert_eq!(record.on_failure("a1", None, T, &settings()), Step::Tell(1));
+        assert!(record.wants_checks("a1", T));
+        // 前の head がないので、出そろっても比べない。
+        assert_eq!(
+            record.on_checks_finished("a1", vec!["test".into()], T),
+            None
+        );
+        assert!(!record.wants_checks("a1", T + 100));
+        // 次の head も出そろわないうちは比べずに知らせ、前の head の検査を持っておく。
+        assert_eq!(
+            record.on_failure("b2", None, T + 1, &settings()),
+            Step::Tell(2)
+        );
+        assert_eq!(record.compare_with, names(&["test"]));
+        // 違う head の結果は入れない。
+        assert_eq!(
+            record.on_checks_finished("a1", vec!["test".into()], T),
+            None
+        );
+        assert_eq!(record.last_failed, None);
+        assert_eq!(
+            record.on_checks_finished("b2", vec!["test".into(), "test".into()], T + 2),
+            Some(vec![StopReason::SameFailure])
+        );
+        assert!(record.stop.is_some());
+        assert_eq!(
+            record.on_failure("c3", names(&["x"]), T + 3, &settings()),
+            Step::Quiet
+        );
+
+        // 出そろった検査が違えば続ける。
+        let mut record = PrLoop::default();
+        record.on_failure("a1", names(&["test"]), T, &settings());
+        record.on_failure("b2", None, T + 1, &settings());
+        assert_eq!(
+            record.on_checks_finished("b2", vec!["fmt".into()], T + 2),
+            None
+        );
+        assert!(record.stop.is_none());
+        assert_eq!(record.compare_with, None);
+    }
+
+    #[test]
+    fn checks_are_read_again_after_a_pause() {
+        let mut record = PrLoop::default();
+        record.on_failure("a1", None, T, &settings());
+        record.checks_read_at = Some(T);
+        assert!(!record.wants_checks("a1", T + CHECKS_REREAD_SECS - 1));
+        assert!(record.wants_checks("a1", T + CHECKS_REREAD_SECS));
+        assert!(!record.wants_checks("b2", T + CHECKS_REREAD_SECS));
+        // 出そろった head は読み直さない。
+        record.on_failure("b2", names(&["test"]), T + 1, &settings());
+        assert!(!record.wants_checks("b2", T + 1000));
+        assert!(record.counted("b2"));
+        assert!(!record.counted("c3"));
+    }
+
+    #[test]
+    fn the_time_limit_counts_from_the_first_notice() {
+        let mut record = PrLoop::default();
+        assert_eq!(record.on_failure("a1", None, T, &settings()), Step::Tell(1));
+        assert_eq!(
+            record.on_failure("b2", None, T + 60 * 60, &settings()),
+            Step::Tell(2)
+        );
+        assert_eq!(
+            record.on_failure("c3", None, T + 60 * 60 + 1, &settings()),
+            Step::Stop(vec![StopReason::Time])
+        );
+    }
+
+    #[test]
+    fn the_same_head_again_is_the_same_round() {
+        let mut record = PrLoop::default();
+        assert_eq!(record.on_failure("a1", None, T, &settings()), Step::Tell(1));
+        assert_eq!(
+            record.on_failure("a1", None, T + 5, &settings()),
+            Step::Tell(1)
+        );
+        assert_eq!(record.rounds, 1);
+    }
+
+    fn pr7() -> GitHubItem {
+        GitHubItem::new(
+            RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            IssueNumber(7),
+        )
+    }
+
+    #[test]
+    fn the_ask_names_the_reason_the_pr_and_the_checks() {
+        let failed = ["clippy".to_string(), "test".to_string()];
+        let ask = stop_ask(
+            &pr7(),
+            "abcdef1234",
+            Some(&failed),
+            &[StopReason::Rounds, StopReason::Time],
+            &settings(),
+        );
+        assert_eq!(
+            ask,
+            "PR o/r#7（head abcdef1）は3回知らせても CI が通らなかった、また最初の知らせから60分を\
+             過ぎても CI が通らなかったため、作業セッションへの CI の直しの知らせを止めました\
+             （落ちた検査: clippy、test）。直しを続けさせますか？"
+        );
+        let unknown = stop_ask(&pr7(), "ab", None, &[StopReason::SameFailure], &settings());
+        assert!(unknown.contains("落ちた検査: （分からない）"), "{unknown}");
+        assert!(
+            unknown.contains("は続けて2つの head で同じ検査が落ちたため、"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn the_stop_id_comes_from_the_pr_and_the_head() {
+        assert_eq!(
+            fix_stop_id(&pr7(), "abcdef1234567890").0,
+            "fix-loop:o:r:7:abcdef123456"
+        );
+        let odd = GitHubItem::new(
+            RepoRef {
+                owner: "O/x".into(),
+                name: "R#y".into(),
+            },
+            IssueNumber(8),
+        );
+        assert_eq!(fix_stop_id(&odd, "ab/c#d").0, "fix-loop:o_x:r_y:8:ab_c_d");
+    }
+
+    #[derive(Clone, Default)]
+    struct Runner {
+        calls: Arc<Mutex<Vec<String>>>,
+        pending: bool,
+    }
+
+    impl CommandRunner for Runner {
+        fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+        ) -> Result<deck_sources::CommandOutput, SourceError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("{program} {}", args.join(" ")));
+            let stdout = if args[1].ends_with("/check-runs?per_page=100") {
+                if self.pending {
+                    "failed\tbuild\npending\tlint\n"
+                } else {
+                    "failed\tbuild\nfailed\ttest\nnoise\n"
+                }
+            } else {
+                "failed\tci/legacy\n"
+            };
+            Ok(deck_sources::CommandOutput {
+                code: Some(0),
+                stdout: stdout.into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn gh_reads_failed_check_runs_and_statuses() {
+        let runner = Runner::default();
+        let checks = GhFailedChecks::with_runner(GhAccounts::default(), runner.clone());
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        assert_eq!(
+            checks.failed_checks(&repo, "abc123").unwrap(),
+            CheckResults {
+                failed: vec!["build".into(), "test".into(), "ci/legacy".into()],
+                pending: false,
+            }
+        );
+        let calls = runner.calls.lock().unwrap().clone();
+        assert!(calls[0].starts_with("gh api repos/o/r/commits/abc123/check-runs"));
+        assert!(calls[1].starts_with("gh api repos/o/r/commits/abc123/status"));
+        // 100件を超えても読めるよう、次のページも読む。
+        assert!(
+            calls.iter().all(|c| c.contains(" --paginate ")),
+            "{calls:?}"
+        );
+        // sha でない head はパスに入れない。
+        assert!(checks.failed_checks(&repo, "../x").is_err());
+        assert_eq!(runner.calls.lock().unwrap().len(), 2);
+
+        // 終わっていない検査があれば、出そろっていないと分かる。
+        let pending = GhFailedChecks::with_runner(
+            GhAccounts::default(),
+            Runner {
+                pending: true,
+                ..Runner::default()
+            },
+        );
+        let results = pending.failed_checks(&repo, "abc123").unwrap();
+        assert!(results.pending);
+        assert_eq!(results.failed, ["build", "ci/legacy"]);
+    }
+}

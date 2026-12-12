@@ -152,5 +152,7 @@
             }
         ],
         "check_minutes": 60
-    }
+    },
+    "fix_loop_max_rounds": 5,
+    "fix_loop_max_minutes": 120
 }

@@ -59,11 +59,16 @@ mod dot_workers;
 mod dot_writes;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
+mod fix_loop;
 mod ideas;
 mod merge_queue;
 mod moved;
 pub(crate) use merge_queue::is_promote;
 
+pub use fix_loop::{
+    CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
+    MAX_ROUNDS_RANGE,
+};
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod lane_lock;
 mod projects;
@@ -230,6 +235,8 @@ pub struct Service {
     pr_notices: Mutex<merge_queue::NoticeMemory>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
+    /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
+    fix_loop: std::sync::OnceLock<fix_loop::FixLoop>,
     /// 書いた作業の節目（`tracks/progress.rs`）。
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
@@ -628,8 +635,12 @@ impl Service {
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
-            pr_notices: Mutex::default(),
             work_prs: Mutex::default(),
+            pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
+                data_dir.join(merge_queue::NOTICES_FILE),
+                started.unix_secs(),
+            )),
+            fix_loop: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             gh_accounts: deps.gh_accounts,
