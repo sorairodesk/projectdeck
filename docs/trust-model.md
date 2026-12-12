@@ -60,12 +60,14 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 
 - 信じるのは、Deck がそのリポジトリの owner を読むときに使う GitHub の名義です（`gh` のアカウント。今は `sorairodesk`）。名義は利用枠を調べる問い合わせ（`viewer { login }`）で一緒に読むので、取得の回数は増えません。窓口（認証された MCP）経由で立てた Issue も、Deck がこの名義で書くので同じ扱いになります。
 - 別の名義が書いた Issue は「外の人の Issue」です。作業（`WorkSummary::outside_author` に書いた人）としては取り込みますが、Deck は Track を自動では作らず、Idea に混ぜません。Idea に入ると bot が読むためです。
-- 取り込むのは利用者です。画面の Track API（`POST /v2/tracks` に Issue の link を付ける）で Track を作ると、ふつうの Track になります。bot の `create_track` は外の人の Issue を link に付けられません。
+- 取り込むのは利用者です。画面の Track API（`POST /v2/tracks` に Issue の link を付ける）で Track を作ると、ふつうの Track になります。bot の `create_track` は外の人の Issue を、Issue としても同じ番号の PR としても link に付けられず、Deck がまだ取り込んでいない Issue も付けられません（書いた人が分からないため）。
+- 取り込むまでは、エージェントに題名も本文も見せません。MCP の `deck_state` は数（`outside_issues_untaken`）だけを出し、`deck_work` は断ります。GitHub の看板にも Idea として載せません。
 - 名義か書いた人が読めないとき（古い `gh`、消えたアカウント）は見分けず、今までどおり Deck の Issue として扱います。
 - この仕組みを入れる前に作られた Track は、そのままです。
 - 実装の許可は Deck の承認（採用）だけです。作者で分けるのは、知らない人の Issue を候補に混ぜないための追加の守りです。
 - 荒らされたときは、GitHub の「やり取りの制限」を手でかけます。
-- 外すときは、`deck-service` の `tracks_from_works` で `outside_author` を見ている分岐と、`dot_writes::check_links` の確かめを消せば、今までどおりすべての Issue から Track を作ります（保存の欄は残っていても前の版は読めます）。
+- 外すときは、`outside_author` を見ている分岐（`tracks_from_works`、`dot_writes::check_links`、`board_sync::triage::plan`、`mcp.rs` の `untaken_outside`）を消せば、今までどおりすべての Issue から Track を作ります（保存の欄は残っていても前の版は読めます）。
+- 残っていること: 外の人の fork から出た PR が `Fixes #12` で Deck の Issue を指すと、その Track に自動でつながります（外部 PR の扱いは別に決める）。今はリポジトリが公開か非公開かを見ず、どちらにも効かせています。
 
 ## GitHub Actions
 

@@ -312,21 +312,26 @@ fn check_links(
                 format!("{item} は企画 {project} のリポジトリではない"),
             ));
         }
-        // 外の人が書いた Issue を Track に入れるのは、利用者の取り込み（#319）。
-        let outside = state.works.iter().find_map(|w| {
-            let same = matches!(link, TrackItem::Issue(_))
-                && w.work.project == *project
+        // 外の人が書いた Issue を Track に入れるのは、利用者の取り込み（#319）。PR の link でも同じ番号の
+        // Issue は同じ作業を指すので、種類によらず調べる。まだ取り込んでいない Issue は、書いた人が
+        // 分からないので断る。
+        let work = state.works.iter().find(|w| {
+            w.work.project == *project
                 && w.work.issue == item.number()
-                && same_repo(&w.work.repo, item.repo());
-            same.then_some(w.outside_author.as_deref()).flatten()
+                && same_repo(&w.work.repo, item.repo())
         });
-        if let Some(author) = outside {
+        if let Some(author) = work.and_then(|w| w.outside_author.as_deref()) {
             return Err(api_error(
                 ApiErrorKind::Forbidden,
                 format!(
                     "{item} は外の人（{author}）が書いた Issue なので、Track に入れるのは利用者が決める"
                 ),
             ));
+        }
+        if work.is_none() && matches!(link, TrackItem::Issue(_)) {
+            return Err(conflict(format!(
+                "{item} はまだ Deck が取り込んでいない Issue なので、次の取得のあとで付ける"
+            )));
         }
         let taken = state.tracks.iter().any(|t| {
             t.archived_at.is_none() && t.links.iter().any(|l| l.item.github() == Some(item))

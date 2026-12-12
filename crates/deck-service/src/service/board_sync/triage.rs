@@ -60,10 +60,14 @@ pub(super) fn plan(
             if on_board.contains_key(&key) || pending.contains(&key) {
                 continue;
             }
-            let column = tracks
+            let track = tracks
                 .iter()
-                .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item)))
-                .map_or(Column::Idea, |t| t.column);
+                .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item)));
+            // 外の人が書いた Issue は、利用者が取り込むまで看板の Idea に載せない（#319）。
+            if track.is_none() && work.outside_author.is_some() {
+                continue;
+            }
+            let column = track.map_or(Column::Idea, |t| t.column);
             moves.push(BoardMove {
                 board: board.clone(),
                 item,

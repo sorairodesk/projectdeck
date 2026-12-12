@@ -171,3 +171,17 @@ fn other_projects_are_left_alone() {
     let case = Case::new(vec![other], vec![]);
     assert!(case.plan().is_empty());
 }
+
+#[test]
+fn issues_by_someone_outside_wait_off_the_board_until_taken_in() {
+    let outside = |number: u32| WorkSummary {
+        outside_author: Some("someone".into()),
+        ..work(number, Column::Idea, &[])
+    };
+    // 取り込んだ（Track に入った）あとは、Track の列で載せる。
+    let case = Case::new(
+        vec![outside(1), outside(2)],
+        vec![track("t", Column::Idea, &[2])],
+    );
+    assert_eq!(case.plan(), vec![mv(2, Column::Idea)]);
+}
