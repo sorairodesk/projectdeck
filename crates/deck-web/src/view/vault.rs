@@ -533,9 +533,14 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     if let Some(result) = found.get() {
                         return match result {
                             Ok(result) if result.hits.is_empty() => {
-                                view! { <p class="weak">"見つかりません。"</p> }.into_any()
+                                let count = list.with(|l| match l {
+                                    Some(Ok(l)) => Some(vault::DocCount::of(l)),
+                                    _ => None,
+                                });
+                                view! { <p class="weak">{vault::no_hits_text(&result.query, count)}</p> }.into_any()
                             }
                             Ok(result) => view! {
+                                <p class="weak vault-hit-count" role="status">{vault::hits_text(result.hits.len(), result.truncated)}</p>
                                 <ul class="vault-hits" data-ui="vault-hits">
                                     {result.hits.into_iter().map(|hit| {
                                         let path = hit.path.clone();
@@ -725,7 +730,12 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     }
                 })}
                 <Show when=move || active.with(Option::is_none)>
-                    <p class="weak vault-empty">"左から書類を選ぶか、書類を作ってください。"</p>
+                    <p class="weak vault-empty">
+                        {move || vault::idle_text(list.with(|l| match l {
+                            Some(Ok(l)) => Some(vault::DocCount::of(l)),
+                            _ => None,
+                        }))}
+                    </p>
                 </Show>
                 {move || active_path.get().map(|path| {
                     let tracks: Vec<TrackId> = list.with(|l| match l {
