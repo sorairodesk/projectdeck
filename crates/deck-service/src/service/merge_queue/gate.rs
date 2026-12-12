@@ -5,6 +5,12 @@
 //! セッションのブランチから出た PR だけにする：
 //!
 //! - head が同じリポジトリにある（fork でない）。
+//! - PR がつながる Track を、利用者が Deck で採用している（列が Todo・作業中・Preview）。Idea の Track、
+//!   しまった Track、Track のない PR は通さない。Idea から上げられるのは利用者だけ（画面・HTTP の
+//!   Track の更新）で、bot は Idea から上げることも Idea 以外に作ることもできず（`dot_writes.rs`）、
+//!   GitHub の Status も Track の列を動かさない（`board_sync.rs`）。なので列が、利用者が採用した印になる。
+//!   Deck の外で作られた Track（GitHub から取り込んだもの）も、利用者が採用した時点で通る（#319 の
+//!   決定）。
 //! - PR の作業（Issue）か Track に、Deck が持つ作業セッションがつながっている（終わったものも含む）。
 //! - head のブランチが、そのセッションの作業フォルダに Deck が記録した push してよいブランチ
 //!   （[`crate::workspace::push_branch_of`]）と同じ。
@@ -13,12 +19,13 @@
 //! として、レビュー担当に読ませず、自動ではキューに入れない。利用者がカードからキューに入れるのは
 //! 今までどおりで、それが取り込む承認になる。
 //!
-//! Track を作った人と Deck の承認での採用（#319 の条件1・2）は、Track にその記録ができたらここに足す。
+//! #319 の条件1（Track を作ったのが利用者か MCP トークン）は、採用が利用者だけの操作なので、条件2
+//! （採用済み）に含まれる。Track の作った人の記録は、見せるための記録で、この判定には使わない。
 
 use std::path::Path;
 use std::sync::Arc;
 
-use deck_api::{AgentSession, BindingTarget, GitHubItem, IssueNumber, Ownership, RepoRef};
+use deck_api::{AgentSession, BindingTarget, Column, GitHubItem, IssueNumber, Ownership, RepoRef};
 use deck_api::{SessionRole, WorkRef};
 use deck_sources::QueuePr;
 use deck_store::StoredState;
@@ -54,7 +61,19 @@ pub(crate) fn deck_pr(
     }
     let item = GitHubItem::new(repo.clone(), IssueNumber(pr.number));
     let works: Vec<&WorkRef> = works_of_pr(state, &item).collect();
-    let track = track_of(state, &item).map(|t| &t.id);
+    let track = track_of(state, &item);
+    match track {
+        None => return Err("Track につながっていない PR".into()),
+        Some(t) if t.archived_at.is_some() => return Err("しまった Track の PR".into()),
+        Some(t) if !adopted(t.column) => {
+            return Err(format!(
+                "Track「{}」が採用の列（Todo・作業中・Preview）にない PR",
+                t.title
+            ));
+        }
+        Some(_) => {}
+    }
+    let track = track.map(|t| &t.id);
     let bound: Vec<&AgentSession> = state
         .bindings
         .iter()
@@ -80,6 +99,11 @@ pub(crate) fn deck_pr(
         "head のブランチ {} が、つながっている Deck の作業セッションのブランチではない PR",
         pr.head_branch
     ))
+}
+
+/// 利用者が Deck で採用した Track の列。Done は終わった Track で、自動の流れには入れない。
+pub(crate) fn adopted(column: Column) -> bool {
+    matches!(column, Column::Todo | Column::InProgress | Column::Preview)
 }
 
 #[cfg(test)]

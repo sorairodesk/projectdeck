@@ -843,6 +843,7 @@ impl From<SourceError> for QueueError {
 pub(super) mod notices;
 pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
 mod gate;
+pub(super) use gate::adopted as adopted_column;
 mod prechecks;
 mod review;
 mod rules;

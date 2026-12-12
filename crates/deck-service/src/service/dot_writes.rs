@@ -694,6 +694,14 @@ impl Service {
                 check_links(&state, &project, &links)?;
                 let lanes = lane_lock::checked_lanes(&args.lanes)?;
                 let column = args.column.unwrap_or(Column::Idea);
+                // Todo・作業中・Preview に作るのは、Idea から上げる（採用する）のと同じ。採用は
+                // 利用者が決めるので、bot からは作れない（`move_track` と同じ。#319 のマージキューの
+                // 判定は、この列を利用者が採用した印として見る）。
+                if merge_queue::adopted_column(column) {
+                    return Err(invalid(
+                        "Todo・作業中・Preview に Track を作るのは採用と同じで、利用者が決める。bot は Idea か Done に作る",
+                    ));
+                }
                 Ok(Resolved::Write {
                     ask: format!(
                         "bot が {} に Track「{title}」を作ろうとしています",
@@ -735,9 +743,14 @@ impl Service {
                         "reason は {MAX_REASON_CHARS} 文字までの1行にする"
                     )));
                 }
-                if track.column == Column::Idea && args.column == Column::Todo {
+                // Idea（か Done）から Todo・作業中・Preview に上げるのは採用で、利用者が決める。
+                // 作業中や Preview へ飛ばしても同じ（#319 のマージキューの判定が、この列を利用者が
+                // 採用した印として見る）。
+                if !merge_queue::adopted_column(track.column)
+                    && merge_queue::adopted_column(args.column)
+                {
                     return Err(invalid(
-                        "Idea から Todo に上げる（採用する）のは利用者が決める。bot は動かさない",
+                        "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める。bot は動かさない",
                     ));
                 }
                 Ok(Resolved::Write {

@@ -262,7 +262,7 @@ fn tools() -> Value {
         },
         {
             "name": "create_track",
-            "description": format!("看板に Track（カード）を作る。取り込んだ Issue はもう Track に入っていて、別の Track にはつなげない（deck_state の tracks を move_track で動かす）。{APPROVAL_NOTE}"),
+            "description": format!("看板に Track（カード）を作る。column は Idea（省いたとき）か Done だけ（Todo・作業中・Preview に作るのは採用で、利用者が決めるので断られる）。取り込んだ Issue はもう Track に入っていて、別の Track にはつなげない（deck_state の tracks を move_track で動かす）。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -292,7 +292,7 @@ fn tools() -> Value {
         },
         {
             "name": "move_track",
-            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。Idea から Todo に上げる（採用する）のは利用者が決めるので、bot からは動かせない（断られる）。ほかの列の移動は{APPROVAL_NOTE}"),
+            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決めるので、bot からは動かせない（断られる）。ほかの列の移動は{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {

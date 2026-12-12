@@ -96,12 +96,36 @@ fn branch_of(session: &AgentSession) -> Option<String> {
     Some(format!("feature/{name}"))
 }
 
-/// Issue 1 の作業（PR #10）に、`sessions` を紐づけた状態。
+/// Issue 1 をつないだ、列 `column` の Track。
+fn track(column: Column) -> Track {
+    let at = Timestamp::from_unix_secs(1_796_117_400).unwrap();
+    Track {
+        id: TrackId("t".into()),
+        project: ProjectId("p".into()),
+        title: "Track".into(),
+        column,
+        priority: None,
+        tags: vec![],
+        links: vec![TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(1))),
+            origin: LinkOrigin::Auto,
+        }],
+        created_at: at,
+        updated_at: at,
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+    }
+}
+
+/// Issue 1 の作業（PR #10）に、`sessions` を紐づけた状態。Issue 1 は採用した（Todo の）Track にある。
 fn state(sessions: Vec<AgentSession>) -> StoredState {
     StoredState {
         works: vec![work(1, 10)],
         bindings: sessions.iter().map(|s| bind(&s.id.0, 1)).collect(),
         sessions,
+        tracks: vec![track(Column::Todo)],
         ..StoredState::default()
     }
 }
@@ -160,29 +184,36 @@ fn only_the_sessions_of_the_pr_s_own_work_count() {
 /// Track に紐づいた作業セッションも数える（Issue の作業ではなく Track に紐づけて始めたとき）。
 #[test]
 fn a_session_bound_to_the_track_counts() {
-    let at = Timestamp::from_unix_secs(1_796_117_400).unwrap();
     let mut state = state(vec![session("s", "/ws/a", true, SessionRole::Work)]);
     state.bindings = vec![WorkBinding {
         target: BindingTarget::Track(TrackId("t".into())),
         session: SessionId("s".into()),
     }];
-    state.tracks = vec![Track {
-        id: TrackId("t".into()),
-        project: ProjectId("p".into()),
-        title: "Track".into(),
-        column: Column::InProgress,
-        priority: None,
-        tags: vec![],
-        links: vec![TrackLink {
-            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(1))),
-            origin: LinkOrigin::Auto,
-        }],
-        created_at: at,
-        updated_at: at,
-        archived_at: None,
-        after: vec![],
-        auto_start: None,
-        lanes: vec![],
-    }];
+    state.tracks = vec![track(Column::InProgress)];
     assert_eq!(check(&state, &pr(10, "feature/a", false)), Ok(()));
+}
+
+/// 利用者が採用した Track（Todo・作業中・Preview）の PR だけを通す。Idea のまま（採用されていない）、
+/// もう Done、しまった Track、Track のない PR は、作業セッションのブランチでも通さない。
+#[test]
+fn only_a_pr_of_an_adopted_track_passes() {
+    let session = || session("s", "/ws/a", true, SessionRole::Work);
+    let pr = pr(10, "feature/a", false);
+    for column in [Column::Todo, Column::InProgress, Column::Preview] {
+        let mut state = state(vec![session()]);
+        state.tracks = vec![track(column)];
+        assert_eq!(check(&state, &pr), Ok(()), "{column:?}");
+    }
+    for column in [Column::Idea, Column::Done] {
+        let mut state = state(vec![session()]);
+        state.tracks = vec![track(column)];
+        let error = check(&state, &pr).unwrap_err();
+        assert!(error.contains("採用"), "{column:?}: {error}");
+    }
+    let mut archived = state(vec![session()]);
+    archived.tracks[0].archived_at = Some(archived.tracks[0].updated_at);
+    assert!(check(&archived, &pr).unwrap_err().contains("しまった"));
+    let mut none = state(vec![session()]);
+    none.tracks.clear();
+    assert!(check(&none, &pr).unwrap_err().contains("Track"));
 }
