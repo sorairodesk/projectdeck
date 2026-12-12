@@ -310,6 +310,91 @@ async fn an_in_progress_track_without_a_live_session_is_flagged() {
     assert_eq!(todo.label, "Agent 未着手");
 }
 
+/// Track ごとに作業のモデルを選べる（#308）。始める要求のモデル、Track のモデル、企画の設定、役割の既定の
+/// 順に決め、作業だけに紐づけて始めても、その Issue の Track のモデルを使う。
+#[tokio::test]
+async fn a_track_chooses_the_model_of_its_work() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let track = card_of(&h.state().await, 1).track.id;
+    let path = format!("/v2/tracks/{track}");
+    let start = |model: Option<&str>, k: &str| StartSessionRequest {
+        role: SessionRole::Work,
+        target: BindingTarget::Work(work_ref(1)),
+        model: model.map(str::to_owned),
+        ..start_request(SessionRole::Work, k)
+    };
+    let started = |request: StartSessionRequest| {
+        let h = &h;
+        async move {
+            read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
+            launched(h).0
+        }
+    };
+
+    // 省けば今までどおり（企画の設定、なければ既定）。作業用のセッションは同時に4件までなので、
+    // 起動は4回にする。
+    h.set(project_target(), Some("opus"), None, "p1").await;
+    assert_eq!(started(start(None, "s1")).await.as_deref(), Some("opus"));
+
+    // Track のモデルは企画の設定より先。始める要求のモデルが一番先。
+    let choose = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m1")
+    };
+    let choose_again = || UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m5")
+    };
+    let chosen: Track = read(h.post(&path, &choose).await).await;
+    assert_eq!(chosen.model.as_deref(), Some("haiku"));
+    assert_eq!(started(start(None, "s2")).await.as_deref(), Some("haiku"));
+    assert_eq!(
+        started(start(Some("fable"), "s3")).await.as_deref(),
+        Some("fable")
+    );
+
+    // 外すと継承に戻る。両方の指定と、渡せない値は断る。
+    let clear = UpdateTrackRequest {
+        clear_model: true,
+        ..track_change("m2")
+    };
+    let cleared: Track = read(h.post(&path, &clear).await).await;
+    assert_eq!(cleared.model, None);
+    assert_eq!(started(start(None, "s4")).await.as_deref(), Some("opus"));
+    // 会話用のセッションは Track のモデルを使わない。
+    let _: Track = read(h.post(&path, &choose_again()).await).await;
+    let chat = StartSessionRequest {
+        role: SessionRole::Chat,
+        ..start(None, "s5")
+    };
+    assert_eq!(started(chat).await.as_deref(), Some("opus"));
+    let both = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        clear_model: true,
+        ..track_change("m3")
+    };
+    error(h.post(&path, &both).await, ApiErrorKind::Invalid).await;
+    let flag = UpdateTrackRequest {
+        model: Some("--help".into()),
+        ..track_change("m4")
+    };
+    error(h.post(&path, &flag).await, ApiErrorKind::Invalid).await;
+
+    // 作るときにも選べる。
+    let made = CreateTrackRequest {
+        model: Some("sonnet".into()),
+        ..new_track("調べもの", vec![], "c1")
+    };
+    let created: Track = read(h.post("/v2/tracks", &made).await).await;
+    assert_eq!(created.model.as_deref(), Some("sonnet"));
+    let bad = CreateTrackRequest {
+        model: Some("".into()),
+        ..new_track("調べもの", vec![], "c2")
+    };
+    error(h.post("/v2/tracks", &bad).await, ApiErrorKind::Invalid).await;
+}
+
 fn set_after(
     after: Vec<TrackId>,
     auto_start: bool,
@@ -379,6 +464,13 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
     h.service.start_ready_tracks().unwrap();
     assert_eq!(h.runtime.calls().len(), calls);
 
+    // 自動で始める作業も、Track のモデルを使う（#308）。
+    let model = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}"), &model).await).await;
+
     work.pr = Some(pr(PrState::Merged));
     h.emit(vec![DeckEvent::WorkUpdated(work)]);
     let state = h.state().await;
@@ -388,6 +480,7 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
     let [RuntimeCall::Start(spec)] = started.as_slice() else {
         panic!("1回だけ始める: {started:?}");
     };
+    assert_eq!(spec.model.as_deref(), Some("haiku"));
     let prompt = spec.prompt.clone().unwrap();
     assert!(prompt.contains("merge"), "{prompt}");
     assert!(

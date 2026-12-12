@@ -2151,15 +2151,18 @@ public struct CreateTrackRequest: Codable, Sendable, Equatable, Hashable {
 	public let tags: [Tag]?
 	/// 手で付けたもの（[`LinkOrigin::Manual`]）になる。
 	public let links: [TrackItem]?
+	/// 作業セッションに使うモデル（[`Track::model`]）。省けば継承。
+	public let model: String?
 	public let idempotency_key: IdempotencyKey
 
-	public init(project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackItem]?, idempotency_key: IdempotencyKey) {
+	public init(project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackItem]?, model: String?, idempotency_key: IdempotencyKey) {
 		self.project = project
 		self.title = title
 		self.column = column
 		self.priority = priority
 		self.tags = tags
 		self.links = links
+		self.model = model
 		self.idempotency_key = idempotency_key
 	}
 }
@@ -4990,8 +4993,11 @@ public struct Track: Codable, Sendable, Equatable, Hashable {
 	/// 作業で触る区画（企画のリポジトリの区画の表にある名前）。決めていなければ省く。
 	/// 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。
 	public let lanes: [String]?
+	/// この Track の作業セッションに使うモデル（`claude --model`、[`crate::AgentDefaults::models`] の
+	/// どれか）。省けば継承（企画の設定、役割の既定の順）。作業を始める要求に書いたモデルが先。
+	public let model: String?
 
-	public init(id: TrackId, project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackLink]?, created_at: Date, updated_at: Date, archived_at: Date?, after: [TrackId]?, auto_start: AutoStart?, lanes: [String]?) {
+	public init(id: TrackId, project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackLink]?, created_at: Date, updated_at: Date, archived_at: Date?, after: [TrackId]?, auto_start: AutoStart?, lanes: [String]?, model: String?) {
 		self.id = id
 		self.project = project
 		self.title = title
@@ -5005,6 +5011,7 @@ public struct Track: Codable, Sendable, Equatable, Hashable {
 		self.after = after
 		self.auto_start = auto_start
 		self.lanes = lanes
+		self.model = model
 	}
 }
 
@@ -5450,14 +5457,20 @@ public struct UpdateTrackRequest: Codable, Sendable, Equatable, Hashable {
 	public let clear_priority: Bool?
 	/// あれば、タグ全体を置き換える。
 	public let tags: [Tag]?
+	/// 作業セッションに使うモデル（[`Track::model`]）を変える。
+	public let model: String?
+	/// モデルを外して継承に戻す。`model` と一緒には指定できない。
+	public let clear_model: Bool?
 	public let idempotency_key: IdempotencyKey
 
-	public init(title: String?, column: Column?, priority: Priority?, clear_priority: Bool?, tags: [Tag]?, idempotency_key: IdempotencyKey) {
+	public init(title: String?, column: Column?, priority: Priority?, clear_priority: Bool?, tags: [Tag]?, model: String?, clear_model: Bool?, idempotency_key: IdempotencyKey) {
 		self.title = title
 		self.column = column
 		self.priority = priority
 		self.clear_priority = clear_priority
 		self.tags = tags
+		self.model = model
+		self.clear_model = clear_model
 		self.idempotency_key = idempotency_key
 	}
 }

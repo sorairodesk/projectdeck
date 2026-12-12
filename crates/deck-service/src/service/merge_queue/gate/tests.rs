@@ -117,6 +117,7 @@ fn track(column: Column) -> Track {
         after: vec![],
         auto_start: None,
         lanes: vec![],
+        model: None,
     }
 }
 

@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 
+use crate::check_model;
 use deck_api::*;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
 
@@ -247,6 +248,9 @@ pub(super) fn new_track(
 ) -> Result<Change, ApiError> {
     let title = track_title(&request.title)?;
     stored_project(inner, &request.project)?;
+    if let Some(model) = &request.model {
+        check_model(model).map_err(invalid)?;
+    }
     let mut links: Vec<TrackLink> = Vec::new();
     for item in &request.links {
         if let TrackItem::Doc(doc) = item {
@@ -273,6 +277,7 @@ pub(super) fn new_track(
         after: Vec::new(),
         auto_start: None,
         lanes: vec![],
+        model: request.model.clone(),
     };
     Ok(Change {
         moved: github_items(&track),
@@ -291,6 +296,12 @@ pub(super) fn updated_track(
     if request.clear_priority && request.priority.is_some() {
         return Err(invalid("priority と clear_priority は一緒に指定できない"));
     }
+    if request.clear_model && request.model.is_some() {
+        return Err(invalid("model と clear_model は一緒に指定できない"));
+    }
+    if let Some(model) = &request.model {
+        check_model(model).map_err(invalid)?;
+    }
     let before = stored_track(state, id)?;
     let mut track = before.clone();
     if let Some(title) = &request.title {
@@ -304,6 +315,9 @@ pub(super) fn updated_track(
     }
     if let Some(tags) = &request.tags {
         track.tags = tags.clone();
+    }
+    if request.model.is_some() || request.clear_model {
+        track.model = request.model.clone();
     }
     mark_manual_move(before.column, &mut track);
     if &track == before {
@@ -460,6 +474,7 @@ pub(super) fn tracks_from_works(
             after: Vec::new(),
             auto_start,
             lanes,
+            model: None,
         });
         changed.push(index);
     }
@@ -974,6 +989,7 @@ mod tests {
             after: Vec::new(),
             auto_start: None,
             lanes: vec![],
+            model: None,
         };
         let issue = card_issue(&track, &[work(1, None)]).unwrap();
         assert_eq!(issue.work, Some(work(1, None).work));

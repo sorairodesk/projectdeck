@@ -55,7 +55,7 @@ public enum Sample {
                 TrackLink(item: .issue(GitHubItem(repo: repo, number: 6)), origin: .auto),
                 TrackLink(item: .pr(GitHubItem(repo: repo, number: 22)), origin: .auto),
             ],
-            created_at: now.ago(86400), updated_at: now.ago(3600), archived_at: nil, after: nil, auto_start: nil, lanes: nil)
+            created_at: now.ago(86400), updated_at: now.ago(3600), archived_at: nil, after: nil, auto_start: nil, lanes: nil, model: nil)
         let badge = CardBadge(label: "止まっている", tone: .idle)
         let display = CardDisplay(
             tags: [], issue: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,

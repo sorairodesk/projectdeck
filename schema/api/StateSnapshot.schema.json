@@ -2327,6 +2327,13 @@
           },
           "type": "array"
         },
+        "model": {
+          "description": "この Track の作業セッションに使うモデル（`claude --model`、[`crate::AgentDefaults::models`] の\nどれか）。省けば継承（企画の設定、役割の既定の順）。作業を始める要求に書いたモデルが先。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "priority": {
           "anyOf": [
             {

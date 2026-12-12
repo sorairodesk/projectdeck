@@ -290,6 +290,7 @@ pub(super) fn track(c: &Connection, rev: Rev) -> Result<Track, StoreError> {
                 after,
                 auto_start,
                 lanes,
+                model: row.get("model")?,
             })
         },
     )

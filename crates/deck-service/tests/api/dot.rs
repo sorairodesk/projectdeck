@@ -1891,6 +1891,30 @@ async fn only_the_user_takes_in_an_issue_written_by_someone_outside() {
     assert!(!text.contains("外の人"), "{text}");
 }
 
+/// bot も Track を作るときに作業のモデルを選べる（#308）。渡せない値は断る。
+#[tokio::test]
+async fn the_bot_chooses_the_model_of_a_new_track() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "重い作業", "model": "opus" }),
+    )
+    .await;
+    let id = TrackId(created["track"]["id"].as_str().unwrap().into());
+    let state = h.state().await;
+    let track = state.tracks.iter().find(|c| c.track.id == id).unwrap();
+    assert_eq!(track.track.model.as_deref(), Some("opus"));
+    let (is_error, text) = tool(
+        &app,
+        "project-p",
+        "create_track",
+        serde_json::json!({ "title": "T", "model": "-x" }),
+    )
+    .await;
+    assert!(is_error && text.contains("モデル"), "{text}");
+}
+
 /// 公開のリポジトリでは誰でも fork から PR を出せる。bot は fork の PR や、出どころを確かめられない PR を
 /// Track に付けられない（#319）。このリポジトリのブランチの PR は付けられ、取り込んだ作業の PR は
 /// 読み直さない。

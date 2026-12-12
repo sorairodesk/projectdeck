@@ -148,6 +148,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         }
     }
 

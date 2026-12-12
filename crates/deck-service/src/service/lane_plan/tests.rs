@@ -32,6 +32,7 @@ fn track(id: &str, issue: u32, column: Column, lanes: &[&str]) -> Track {
         after: vec![],
         auto_start: None,
         lanes: lanes.iter().map(|l| (*l).to_string()).collect(),
+        model: None,
     }
 }
 

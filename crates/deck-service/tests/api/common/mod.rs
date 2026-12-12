@@ -1209,6 +1209,7 @@ pub fn new_track(title: &str, links: Vec<TrackItem>, k: &str) -> CreateTrackRequ
         tags: vec![],
         links,
         idempotency_key: key(k),
+        model: None,
     }
 }
 
@@ -1220,6 +1221,8 @@ pub fn track_change(k: &str) -> UpdateTrackRequest {
         clear_priority: false,
         tags: None,
         idempotency_key: key(k),
+        clear_model: false,
+        model: None,
     }
 }
 

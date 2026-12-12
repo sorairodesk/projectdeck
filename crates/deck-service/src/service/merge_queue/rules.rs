@@ -259,6 +259,7 @@ mod tests {
             after: after.iter().map(|a| TrackId((*a).into())).collect(),
             auto_start: None,
             lanes: vec![],
+            model: None,
         }
     }
 

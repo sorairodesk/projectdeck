@@ -175,8 +175,8 @@ fn insert_track(c: &Connection, rev: Rev, track: &Track) -> Result<(), StoreErro
     c.execute(
         "INSERT INTO track_versions(rev, id, project, title, board_column, priority, created_at,
              updated_at, archived_at, auto_start, auto_start_prompt, auto_started_at,
-             auto_started_session, auto_start_error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             auto_started_session, auto_start_error, model)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             rev.0,
             track.id.0,
@@ -194,6 +194,7 @@ fn insert_track(c: &Connection, rev: Rev, track: &Track) -> Result<(), StoreErro
                 .and_then(|s| s.session.as_ref())
                 .map(|id| id.0.as_str()),
             started.and_then(|s| s.error.as_deref()),
+            track.model.as_deref(),
         ],
     )?;
     for (pos, tag) in track.tags.iter().enumerate() {

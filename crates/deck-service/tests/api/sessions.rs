@@ -1247,6 +1247,7 @@ async fn sessions_of_finished_work_are_ended_after_a_restart() {
         after: vec![],
         auto_start: None,
         lanes: vec![],
+        model: None,
     };
     let work = |id: &str| {
         let mut s = session(id, SessionState::Idle);

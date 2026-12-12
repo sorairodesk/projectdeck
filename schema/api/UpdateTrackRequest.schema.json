@@ -40,6 +40,11 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "`POST /v2/tracks/{track}` の本文。ある欄だけを変える。省いた欄は今の値のままにするので、\n古い画面が題名を直しても、ほかで動かした列は戻らない。",
   "properties": {
+    "clear_model": {
+      "default": false,
+      "description": "モデルを外して継承に戻す。`model` と一緒には指定できない。",
+      "type": "boolean"
+    },
     "clear_priority": {
       "default": false,
       "description": "優先度を外す。`priority` と一緒には指定できない。",
@@ -57,6 +62,13 @@
     },
     "idempotency_key": {
       "$ref": "#/$defs/IdempotencyKey"
+    },
+    "model": {
+      "description": "作業セッションに使うモデル（[`Track::model`]）を変える。",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "priority": {
       "anyOf": [
