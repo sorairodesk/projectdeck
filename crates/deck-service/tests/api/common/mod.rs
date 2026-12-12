@@ -294,6 +294,7 @@ pub fn pr(state: PrState) -> PrRef {
         state,
         head_sha: None,
         ci: None,
+        origin: None,
     }
 }
 
