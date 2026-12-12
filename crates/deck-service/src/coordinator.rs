@@ -279,6 +279,13 @@ impl Service {
                 crate::service::gh_env_for(&self.gh_accounts, owners)
             }
         };
+        let (append_files, harness_note) = self.coordinator_harness(project, remote.is_some());
+        let mut instructions = dot_instructions(&name, &scope, &add_dirs);
+        if let Some(note) = harness_note {
+            instructions.push_str("\n\n## 企画のハーネス\n\n");
+            instructions.push_str(&note);
+            instructions.push('\n');
+        }
         let service = self.devices.service_host();
         let host = match &remote {
             Some(remote) => Some(remote.host.clone()),
@@ -290,7 +297,8 @@ impl Service {
                 .or(inherited.model)
                 .unwrap_or_else(|| self.models.for_role(SessionRole::Coordinator).into()),
             effort: own.effort.or(inherited.effort),
-            instructions: dot_instructions(&name, &scope, &add_dirs),
+            instructions,
+            append_files,
             mcp_config,
             add_dirs,
             host,

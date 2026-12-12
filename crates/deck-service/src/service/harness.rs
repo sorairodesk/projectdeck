@@ -147,6 +147,41 @@ impl Service {
         }
     }
 
+    /// 企画の統括 bot に重ねるハーネスの追記（`coordinator.append`）と、組み込みの指示に書き添える文。
+    /// 全体の bot と、別の端末で動く bot には重ねない（ハーネスのフォルダはサービスの PC にある）。
+    /// 選んだハーネスが読めないときも bot は止めず（利用者が bot と話して直せるように）、追記なしで
+    /// 起動して、そのことを書き添える。書き添える文には別リポジトリの中身とパスを入れない。
+    pub(crate) fn coordinator_harness(
+        &self,
+        project: Option<&ProjectId>,
+        remote: bool,
+    ) -> (Vec<std::path::PathBuf>, Option<String>) {
+        let Some(project) = project else {
+            return (Vec::new(), None);
+        };
+        match self.project_harness(project) {
+            Ok(None) => (Vec::new(), None),
+            Ok(Some(_)) if remote => (
+                Vec::new(),
+                Some(
+                    "この bot は別の端末で動いているので、企画で選んだハーネスの統括 bot への追記は\
+                     重ねていません。"
+                        .into(),
+                ),
+            ),
+            Ok(Some(harness)) => (harness.harness.coordinator_append.into_iter().collect(), None),
+            Err(_) => (
+                Vec::new(),
+                Some(
+                    "この企画で選んだハーネスが今は読めないので、その追記なしで動いています。\
+                     この企画の作業セッションは始まりません。利用者に、画面の「モデルと推論」の\
+                     「企画のハーネス」で選び直すか、別リポジトリのハーネスを直すよう伝えてください。"
+                        .into(),
+                ),
+            ),
+        }
+    }
+
     /// 紐づけ先（最初のもの）の企画のハーネス。作業用で、サービスの PC で動くものだけ（ハーネスの
     /// フォルダはサービスの PC にある）。
     pub(super) fn work_harness(
