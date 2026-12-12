@@ -76,26 +76,6 @@ public struct SnapshotCache: Sendable {
     }
 }
 
-/// Orca の概要を端末に残す。起動してすぐに表示できるようにする。
-public struct OrcaOverviewCache: Sendable {
-    public let file: URL
-
-    public init(directory: URL, server: URL) {
-        let name = server.absoluteString.map { $0.isLetter || $0.isNumber ? String($0) : "-" }.joined()
-        file = directory.appendingPathComponent("orca-overview-\(name).json")
-    }
-
-    public func load() -> OrcaOverview? {
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        return try? DeckJSON.decoder().decode(OrcaOverview.self, from: data)
-    }
-
-    public func save(_ overview: OrcaOverview) throws {
-        let data = try DeckJSON.encoder().encode(overview)
-        try data.write(to: file, options: .atomic)
-    }
-}
-
 /// セッションごとの会話の ETag を端末に残す。再起動後に 304 で確認できる。
 public struct MessageTagsCache: Sendable {
     public let file: URL

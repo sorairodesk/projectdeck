@@ -202,7 +202,7 @@ systemctl --user list-timers deck-auto-switch.timer
 
 省いたときの既定が「何もしない・何も除かない」になる欄があります。本番の設定（`DECK_HOME/config.json`）では次を明示します。
 
-- `exclude_names`: 見せたくない作業フォルダの名前。書かなければ何も除かれず、業務のフォルダも外のセッションの一覧・Orca の窓・Vault の書類に出ます。
+- `exclude_names`: 見せたくない作業フォルダの名前。書かなければ何も除かれず、業務のフォルダも外のセッションの一覧・Vault の書類に出ます。
 - `cloud_mcp.board.labels`: 掲示板のトークンで付けてよいラベル。省くと何も付けられません。
 - `cloud_mcp.board.confirmed_label`: 確認済みのラベル。省くと `確認済み` になります。掲示板のリポジトリで使っている名前と違うなら明示し、リポジトリにそのラベルがなければ作ります。
 - `cloud_mcp.board.repo`: 掲示板の対象。公開リポジトリへ移す場合はここを切り替えます。`projects` の `repos` と `merge_queue` の対象も同じリポジトリへ向けます。

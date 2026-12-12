@@ -2,10 +2,7 @@
 //!
 //! 状態の持ち方は知らない。取って返す、または出来事を渡すだけ。
 
-use deck_api::{
-    ApiError, Detail, EventEnvelope, IdempotencyKey, OrcaConversation, OrcaOverview,
-    OrcaQuestionList, OrcaRoute, OrcaSessionId, Rev, StateRoute,
-};
+use deck_api::{ApiError, Detail, EventEnvelope, IdempotencyKey, Rev, StateRoute};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::JsCast as _;
@@ -15,7 +12,6 @@ use web_sys::{AbortSignal, EventSource, Headers, MessageEvent, Request, RequestI
 
 use crate::base::ClientError;
 use crate::deck;
-use crate::orca;
 
 mod attention;
 mod cloud;
@@ -171,27 +167,6 @@ async fn json_call_keepalive<T: DeserializeOwned>(
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {
     let text = response_text(response).await?;
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
-}
-
-/// Orca の bot とエージェントの一覧（`GET /v2/orca/overview`）。直近の発言は短くてよい。
-pub async fn fetch_orca_overview() -> Result<OrcaOverview, ClientError> {
-    let path = orca::api_path(OrcaRoute::Overview, None, Detail::Summary);
-    json_call("GET", &path, None).await
-}
-
-/// Orca の Needs you（`GET /v2/orca/questions`）。
-pub async fn fetch_orca_questions(detail: Detail) -> Result<OrcaQuestionList, ClientError> {
-    let path = orca::api_path(OrcaRoute::Questions, None, detail);
-    json_call("GET", &path, None).await
-}
-
-/// Orca の会話（`GET /v2/orca/agents/{agent}/conversation`）。
-pub async fn fetch_orca_conversation(
-    agent: &OrcaSessionId,
-    detail: Detail,
-) -> Result<OrcaConversation, ClientError> {
-    let path = orca::api_path(OrcaRoute::Conversation, Some(agent), detail);
-    json_call("GET", &path, None).await
 }
 
 fn json_text<T: Serialize>(value: &T) -> Result<String, ClientError> {

@@ -34,18 +34,9 @@
     "github_accounts": {
         "example-org": "/path/to/gh-config/example-org"
     },
-    "orca": {
-        "program": "/opt/Orca/resources/bin/orca-ide",
-        "allow": [
-            "/path/to/projects"
-        ],
-        "exclude": [
-            "/path/to/private-work"
-        ],
-        "exclude_bots": [
-            "work-bot"
-        ]
-    },
+    "exclude_bots": [
+        "work-bot"
+    ],
     "coordinator": {
         "handoff_tokens": 150000,
         "handoff_every_secs": 86400

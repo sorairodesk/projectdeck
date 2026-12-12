@@ -33,7 +33,6 @@ pub mod mode;
 pub mod models;
 pub mod mods;
 pub mod notice;
-pub mod orca;
 pub mod outbox;
 pub mod pin;
 pub mod pulse;

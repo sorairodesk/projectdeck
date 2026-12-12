@@ -59,10 +59,6 @@ final class ConformanceTests: XCTestCase {
         case "promote_idea_request": try roundTrip(PromoteIdeaRequest.self, name)
         case "idea_issue_setting": try roundTrip(IdeaIssueSetting.self, name)
         case "set_idea_issue_setting_request": try roundTrip(SetIdeaIssueSettingRequest.self, name)
-        case "orca_overview": try roundTrip(OrcaOverview.self, name)
-        case "orca_conversation": try roundTrip(OrcaConversation.self, name)
-        case "orca_question_list": try roundTrip(OrcaQuestionList.self, name)
-        case "orca_capabilities": try roundTrip(OrcaCapabilities.self, name)
         case "add_text_post_request": try roundTrip(AddTextPostRequest.self, name)
         case "create_text_thread_request": try roundTrip(CreateTextThreadRequest.self, name)
         case "new_thread": try roundTrip(NewThread.self, name)
@@ -140,7 +136,7 @@ final class ConformanceTests: XCTestCase {
     func testEveryFixtureRoundTrips() throws {
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
         // 一つの式にまとめると、macOS の型の確かめが時間切れになる。型を書いて分ける。
-        let skipped: Set<String> = ["routes", "constants", "orca_routes"]
+        let skipped: Set<String> = ["routes", "constants"]
         var names: [String] = []
         for file in files where file.hasSuffix(".json") {
             let name = String(file.dropLast(5))

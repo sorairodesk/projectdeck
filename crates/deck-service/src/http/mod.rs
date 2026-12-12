@@ -38,7 +38,7 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 use crate::limits::{BodyError, JSON_BODY_MAX, announced_length, read_limited, shown_limit};
 use crate::media::{Format, too_large};
 use crate::service::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, media_error, url_origin};
-use crate::{Intervals, OrcaService, Service, Subscription, orca, view, web};
+use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
 mod auth;
@@ -71,15 +71,6 @@ pub fn router(service: Arc<Service>) -> Router {
 /// [`router`] に、`web_dir` の中のファイル（deck-ui の Web）を同じオリジンで配る分を足す。
 /// `/v2` から始まるパスは API だけが答える。
 pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Router {
-    router_with_orca(service, web_dir, None)
-}
-
-/// [`router_with_web`] に、Orca の窓（`/v2/orca/*`）を足す。`None` なら窓は無効で `not_found` を返す。
-pub fn router_with_orca(
-    service: Arc<Service>,
-    web_dir: Option<PathBuf>,
-    orca: Option<Arc<OrcaService>>,
-) -> Router {
     let web_dir = web_dir.map(|dir| Arc::new(web::WebFiles::new(dir)));
     let mut router = Router::new();
     for route in Route::all() {
@@ -165,7 +156,6 @@ pub fn router_with_orca(
         router = router.route(route.path(), on(filter, handler));
     }
     router
-        .merge(orca::routes(orca))
         .merge(crate::cloud::admin_routes())
         .merge(send_queue_routes())
         .merge(mcp_usage_routes())
