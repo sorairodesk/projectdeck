@@ -90,6 +90,21 @@
     "path": "/v2/sessions/{session}/diff"
   },
   {
+    "method": "GET",
+    "name": "list_checkpoints",
+    "path": "/v2/sessions/{session}/checkpoints"
+  },
+  {
+    "method": "POST",
+    "name": "create_checkpoint",
+    "path": "/v2/sessions/{session}/checkpoints"
+  },
+  {
+    "method": "POST",
+    "name": "restore_checkpoint",
+    "path": "/v2/sessions/{session}/checkpoints/{checkpoint}/restore"
+  },
+  {
     "method": "POST",
     "name": "add_binding",
     "path": "/v2/bindings"

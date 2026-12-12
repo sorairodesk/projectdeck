@@ -130,8 +130,10 @@ pub fn router_with_orca(
                         Err(error) => return error_response(internal(error.to_string())),
                     }
                 }
-                // worktree の変更を読む要求も、同時に動かす git の数を抑える。
-                Route::Sessions(SessionRoute::GetSessionDiff) => {
+                // worktree の変更を読む要求とチェックポイントの一覧も、同時に動かす git の数を抑える。
+                // チェックポイントを残す・戻す要求は、ここでは枠を取らない（worktree ごとの鍵で1つずつ
+                // 動くので、待っている間に枠を持ったままにして変更を読む要求を止めないように）。
+                Route::Sessions(SessionRoute::GetSessionDiff | SessionRoute::ListCheckpoints) => {
                     match service.diff_read_slots().acquire_owned().await {
                         Ok(slot) => Some(slot),
                         Err(error) => return error_response(internal(error.to_string())),

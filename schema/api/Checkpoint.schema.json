@@ -1,0 +1,118 @@
+{
+  "$defs": {
+    "CheckpointChanges": {
+      "description": "チェックポイントと今の worktree の違いの数（`git diff --numstat` の形。バイナリは行を数えない）。",
+      "properties": {
+        "additions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "files": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "files",
+        "additions",
+        "deletions"
+      ],
+      "type": "object"
+    },
+    "CheckpointKind": {
+      "description": "チェックポイントの種類。",
+      "oneOf": [
+        {
+          "const": "manual",
+          "description": "利用者が「いまを残す」で残した。",
+          "type": "string"
+        },
+        {
+          "const": "before_restore",
+          "description": "戻す前に、サービスが今の状態を自動で残した（「戻す前」）。",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "チェックポイント1つ。",
+  "properties": {
+    "changes": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CheckpointChanges"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "今の worktree との違い。今のサービスは付けない（一覧で worktree のファイルを全部読み直すのを\n避けるため）。省いてあれば数えていない。"
+    },
+    "commit": {
+      "description": "残したコミット（短い形）。",
+      "type": "string"
+    },
+    "created_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "head": {
+      "description": "残したときの `HEAD`（短い形）。",
+      "type": "string"
+    },
+    "kind": {
+      "$ref": "#/$defs/CheckpointKind"
+    },
+    "label": {
+      "description": "利用者が付けた名前。「戻す前」には付けない。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "message_seq": {
+      "description": "残したときの、会話の最新の発言の `seq`。発言がまだなければ省く。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "message_uuid": {
+      "description": "残したときの、Claude の最新の返答（サブエージェントの中のものを除く）の、CLI が付けた UUID\n（会話の記録の行の `uuid`）。分からなければ省く。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "number": {
+      "description": "セッションの中の番号（1から、残すたびに増える）。戻すときのパスの `{checkpoint}`。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "number",
+    "commit",
+    "head",
+    "kind",
+    "created_at"
+  ],
+  "title": "Checkpoint",
+  "type": "object"
+}

@@ -91,6 +91,7 @@ impl Service {
             self.pump_locked(runtime.as_mut());
             let (session, text) = match &page.session {
                 Some(session) => {
+                    self.ensure_not_restoring(session)?;
                     self.wake(runtime.as_mut(), session)?;
                     (session.clone(), body.clone())
                 }
@@ -122,6 +123,7 @@ impl Service {
             let state = lock(&self.inner).store.state()?;
             Chosen::saved(&state.agent_settings, &SettingsTarget::Session(id.clone()))
         };
+        self.ensure_dir_not_restoring(&cwd)?;
         let start = StartFrom::Resume(id.clone());
         let mut spec = launch_spec(SessionRole::Chat, cwd.into(), start, None);
         spec.env = self.gh_env_of_session(id);

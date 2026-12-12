@@ -1,0 +1,27 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "今の状態を残す（`POST /v2/sessions/{session}/checkpoints`）。",
+  "properties": {
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "label": {
+      "description": "名前。前後の空白を落とし、改行などの制御文字は空白にし、[`MAX_CHECKPOINT_LABEL_CHARS`] 文字で\n切る。空なら名前なし。",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "idempotency_key"
+  ],
+  "title": "CreateCheckpointRequest",
+  "type": "object"
+}

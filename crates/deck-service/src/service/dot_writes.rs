@@ -1297,6 +1297,8 @@ impl Service {
                 if let Some(dot) = requester {
                     self.assign_worker(session, dot);
                 }
+                // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
+                self.ensure_not_restoring(session)?;
                 // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
                 self.revive_if_unknown(runtime, session)?;
                 runtime.send(session, text).map_err(agent_error)?;

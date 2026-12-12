@@ -1454,6 +1454,78 @@ public struct ChatPage: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// チェックポイントの種類。
+public enum CheckpointKind: String, Codable, Sendable, Equatable, Hashable {
+	/// 利用者が「いまを残す」で残した。
+	case manual
+	/// 戻す前に、サービスが今の状態を自動で残した（「戻す前」）。
+	case beforeRestore = "before_restore"
+}
+
+/// チェックポイントと今の worktree の違いの数（`git diff --numstat` の形。バイナリは行を数えない）。
+public struct CheckpointChanges: Codable, Sendable, Equatable, Hashable {
+	public let files: UInt32
+	public let additions: UInt32
+	public let deletions: UInt32
+
+	public init(files: UInt32, additions: UInt32, deletions: UInt32) {
+		self.files = files
+		self.additions = additions
+		self.deletions = deletions
+	}
+}
+
+/// チェックポイント1つ。
+public struct Checkpoint: Codable, Sendable, Equatable, Hashable {
+	/// セッションの中の番号（1から、残すたびに増える）。戻すときのパスの `{checkpoint}`。
+	public let number: UInt32
+	/// 残したコミット（短い形）。
+	public let commit: String
+	/// 残したときの `HEAD`（短い形）。
+	public let head: String
+	/// 利用者が付けた名前。「戻す前」には付けない。
+	public let label: String?
+	public let kind: CheckpointKind
+	public let created_at: Date
+	/// 残したときの、会話の最新の発言の `seq`。発言がまだなければ省く。
+	public let message_seq: UInt32?
+	/// 残したときの、Claude の最新の返答（サブエージェントの中のものを除く）の、CLI が付けた UUID
+	/// （会話の記録の行の `uuid`）。分からなければ省く。
+	public let message_uuid: String?
+	/// 今の worktree との違い。今のサービスは付けない（一覧で worktree のファイルを全部読み直すのを
+	/// 避けるため）。省いてあれば数えていない。
+	public let changes: CheckpointChanges?
+
+	public init(number: UInt32, commit: String, head: String, label: String?, kind: CheckpointKind, created_at: Date, message_seq: UInt32?, message_uuid: String?, changes: CheckpointChanges?) {
+		self.number = number
+		self.commit = commit
+		self.head = head
+		self.label = label
+		self.kind = kind
+		self.created_at = created_at
+		self.message_seq = message_seq
+		self.message_uuid = message_uuid
+		self.changes = changes
+	}
+}
+
+/// チェックポイントの一覧（`GET /v2/sessions/{session}/checkpoints`）。
+public struct CheckpointList: Codable, Sendable, Equatable, Hashable {
+	public let generated_at: Date
+	public let session: SessionId
+	/// 新しい順（番号の大きい順）。
+	public let checkpoints: [Checkpoint]
+	/// 持てる数の上限（[`MAX_CHECKPOINTS_PER_SESSION`]）。
+	public let max_checkpoints: UInt32
+
+	public init(generated_at: Date, session: SessionId, checkpoints: [Checkpoint], max_checkpoints: UInt32) {
+		self.generated_at = generated_at
+		self.session = session
+		self.checkpoints = checkpoints
+		self.max_checkpoints = max_checkpoints
+	}
+}
+
 public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	/// 選んだ `options` の添字。`multi_select` でなければ1つだけ。
 	public let indexes: [UInt32]
@@ -1810,6 +1882,19 @@ public struct CpuStatus: Codable, Sendable, Equatable, Hashable {
 		self.temperature_c = temperature_c
 		self.frequency_mhz = frequency_mhz
 		self.model = model
+	}
+}
+
+/// 今の状態を残す（`POST /v2/sessions/{session}/checkpoints`）。
+public struct CreateCheckpointRequest: Codable, Sendable, Equatable, Hashable {
+	/// 名前。前後の空白を落とし、改行などの制御文字は空白にし、[`MAX_CHECKPOINT_LABEL_CHARS`] 文字で
+	/// 切る。空なら名前なし。
+	public let label: String?
+	public let idempotency_key: IdempotencyKey
+
+	public init(label: String?, idempotency_key: IdempotencyKey) {
+		self.label = label
+		self.idempotency_key = idempotency_key
 	}
 }
 
@@ -4729,6 +4814,34 @@ public struct ResolvedAttentionList: Codable, Sendable, Equatable, Hashable {
 
 	public init(items: [AttentionItem]) {
 		self.items = items
+	}
+}
+
+/// 戻した結果。
+public struct RestoreCheckpointOutcome: Codable, Sendable, Equatable, Hashable {
+	public let session: SessionId
+	/// 戻した先。
+	public let restored: Checkpoint
+	/// 戻す前に残した、今の状態（「戻す前」）。これへ戻せば、戻したことを取り消せる。
+	public let kept: Checkpoint
+
+	public init(session: SessionId, restored: Checkpoint, kept: Checkpoint) {
+		self.session = session
+		self.restored = restored
+		self.kept = kept
+	}
+}
+
+/// ファイルをチェックポイントへ戻す（`POST /v2/sessions/{session}/checkpoints/{checkpoint}/restore`）。
+public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
+	/// 利用者が戻すことを確かめた（画面の確かめる窓で「戻す」を押した）。`true` でなければ `invalid`
+	/// （うっかり送った要求で worktree を書き換えないため）。
+	public let confirm: Bool
+	public let idempotency_key: IdempotencyKey
+
+	public init(confirm: Bool, idempotency_key: IdempotencyKey) {
+		self.confirm = confirm
+		self.idempotency_key = idempotency_key
 	}
 }
 

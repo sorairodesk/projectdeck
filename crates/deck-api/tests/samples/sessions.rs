@@ -277,6 +277,30 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case("session_diff", session_diff()),
+        case("checkpoint_list", checkpoint_list()),
+        case("checkpoint", manual_checkpoint()),
+        case(
+            "create_checkpoint_request",
+            CreateCheckpointRequest {
+                label: Some("テストが通った".into()),
+                idempotency_key: IdempotencyKey("9b2d6c1e-cp-0001".into()),
+            },
+        ),
+        case(
+            "restore_checkpoint_request",
+            RestoreCheckpointRequest {
+                confirm: true,
+                idempotency_key: IdempotencyKey("9b2d6c1e-restore-0001".into()),
+            },
+        ),
+        case(
+            "restore_checkpoint_outcome",
+            RestoreCheckpointOutcome {
+                session: session_owned().id,
+                restored: manual_checkpoint(),
+                kept: before_restore_checkpoint(),
+            },
+        ),
         case(
             "binding_request",
             BindingRequest {
@@ -311,6 +335,11 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<StartSessionRequest>(),
         schema::<ForkSessionRequest>(),
         schema::<SessionDiff>(),
+        schema::<CheckpointList>(),
+        schema::<Checkpoint>(),
+        schema::<CreateCheckpointRequest>(),
+        schema::<RestoreCheckpointRequest>(),
+        schema::<RestoreCheckpointOutcome>(),
         schema::<BindingRequest>(),
         schema::<WorkBinding>(),
     ]
@@ -404,5 +433,57 @@ fn session_diff() -> SessionDiff {
         ],
         omitted_files: 0,
         truncated: false,
+    }
+}
+
+/// 利用者が残したチェックポイント。
+fn manual_checkpoint() -> Checkpoint {
+    Checkpoint {
+        number: 3,
+        commit: "5d41402abc4b".into(),
+        head: "7eccc75a1b2c".into(),
+        label: Some("テストが通った".into()),
+        kind: CheckpointKind::Manual,
+        created_at: at("2026-12-01T09:00:00Z"),
+        message_seq: Some(42),
+        message_uuid: Some("2f0c6a1e-8d4b-4c3a-9f1e-0a1b2c3d4e5f".into()),
+        changes: None,
+    }
+}
+
+/// 戻す前に残したチェックポイント（名前なし）。
+fn before_restore_checkpoint() -> Checkpoint {
+    Checkpoint {
+        number: 4,
+        commit: "9e107d9d372b".into(),
+        head: "7eccc75a1b2c".into(),
+        label: None,
+        kind: CheckpointKind::BeforeRestore,
+        created_at: at(NOW),
+        message_seq: Some(57),
+        message_uuid: None,
+        changes: None,
+    }
+}
+
+/// チェックポイントの一覧。新しい順で、今の worktree との違いを付ける。
+fn checkpoint_list() -> CheckpointList {
+    let mut before = before_restore_checkpoint();
+    before.changes = Some(CheckpointChanges {
+        files: 0,
+        additions: 0,
+        deletions: 0,
+    });
+    let mut manual = manual_checkpoint();
+    manual.changes = Some(CheckpointChanges {
+        files: 2,
+        additions: 14,
+        deletions: 3,
+    });
+    CheckpointList {
+        generated_at: at(NOW),
+        session: session_owned().id,
+        checkpoints: vec![before, manual],
+        max_checkpoints: MAX_CHECKPOINTS_PER_SESSION,
     }
 }

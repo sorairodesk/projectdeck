@@ -1,0 +1,25 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "ファイルをチェックポイントへ戻す（`POST /v2/sessions/{session}/checkpoints/{checkpoint}/restore`）。",
+  "properties": {
+    "confirm": {
+      "description": "利用者が戻すことを確かめた（画面の確かめる窓で「戻す」を押した）。`true` でなければ `invalid`\n（うっかり送った要求で worktree を書き換えないため）。",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    }
+  },
+  "required": [
+    "confirm",
+    "idempotency_key"
+  ],
+  "title": "RestoreCheckpointRequest",
+  "type": "object"
+}

@@ -1,0 +1,23 @@
+/*
+ * 作業のチェックポイント（#100）。セッションの画面の「チェックポイント」。上に「いまを残す」の欄、下に
+ * 新しい順の一覧と、それぞれの「ここへ戻す」。
+ */
+.checkpoint-view { display: grid; gap: var(--space-4); max-width: var(--width-read); min-width: 0; }
+.checkpoint-view > .hint, .checkpoint-view > .notice { margin: 0; }
+.checkpoint-new { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-3) var(--space-4); padding: var(--space-3) var(--space-4); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.checkpoint-label { display: grid; flex: 1 1 16rem; gap: var(--space-1); min-width: 0; }
+.checkpoint-label input { box-sizing: border-box; width: 100%; }
+.checkpoint-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-4); }
+.checkpoint-head > p { margin: 0; }
+.checkpoint-list { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.checkpoint-item { display: flex; align-items: center; gap: var(--space-4); padding: var(--space-3) var(--space-4); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); }
+.checkpoint-main { display: grid; flex: 1; gap: var(--space-1); min-width: 0; }
+.checkpoint-title { margin: 0; overflow-wrap: anywhere; }
+.checkpoint-meta { margin: 0; font-size: var(--text-note); color: var(--ink-subtle); overflow-wrap: anywhere; }
+.checkpoint-item > button { flex: none; }
+
+/* 指で触る画面。押す場所は --size-touch を取る */
+@media (pointer: coarse), (max-width: 759px) {
+  .checkpoint-new button, .checkpoint-item > button, .checkpoint-head button { min-height: var(--size-touch); }
+  .checkpoint-label input { min-height: var(--size-touch); }
+}

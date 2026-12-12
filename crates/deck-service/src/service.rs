@@ -45,6 +45,7 @@ pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, TokenCheck,
 };
+mod checkpoints;
 mod devices;
 mod diff;
 pub use diff::DiffPlaces;
@@ -220,6 +221,14 @@ pub struct Service {
     merge_queue: std::sync::OnceLock<merge_queue::MergeQueue>,
     /// 変更（diff）を読んでよい場所と、リポジトリごとの起点。設定しなければ変更は読まない。
     diff_places: std::sync::OnceLock<diff::DiffPlaces>,
+    /// チェックポイントを残す・戻す操作を、worktree（実体のパス）ごとに1つずつにする鍵（番号を順に付け、
+    /// 戻している間に残さない。ほかの worktree の操作は待たせない）。誰も持っていない鍵は、次に取るときに
+    /// 片付ける。ほかのロックを持たずに取る。
+    checkpoint_writes: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
+    /// ファイルを戻している worktree（実体のパス）。この中を作業フォルダにするセッションには、戻し
+    /// 終わるまでターンを始めさせない（`service/checkpoints.rs`）。`runtime` を持ったまま入れ、
+    /// `runtime` を持ったまま見る。ほかのロックを持ったまま取ってよい。
+    restoring: Mutex<HashSet<PathBuf>>,
     /// クラウド接続。config.json の `cloud_mcp` がなければ空のまま。
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
@@ -630,6 +639,8 @@ impl Service {
             board_sync: Mutex::default(),
             merge_queue: std::sync::OnceLock::new(),
             diff_places: std::sync::OnceLock::new(),
+            checkpoint_writes: Mutex::default(),
+            restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             host_monitor: std::sync::OnceLock::new(),

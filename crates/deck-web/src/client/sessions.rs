@@ -1,7 +1,8 @@
 use deck_api::{
-    AgentList, AttachmentId, AttachmentRef, BlockBody, BlockId, ChatPage, Detail, IdempotencyKey,
-    MessagePage, SendOutcome, SendRequest, SessionDiff, SessionId, SessionResponse, SessionRoute,
-    StartSessionRequest,
+    AgentList, AttachmentId, AttachmentRef, BlockBody, BlockId, ChatPage, Checkpoint,
+    CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey, MessagePage,
+    RestoreCheckpointOutcome, RestoreCheckpointRequest, SendOutcome, SendRequest, SessionDiff,
+    SessionId, SessionResponse, SessionRoute, StartSessionRequest,
 };
 
 use super::{
@@ -118,6 +119,66 @@ pub async fn fetch_session_diff(session: &SessionId) -> Result<SessionDiff, Clie
         &route::api_path(SessionRoute::GetSessionDiff, &[&session.0]),
         None,
         DIFF_TIMEOUT_MS,
+    )
+    .await
+}
+
+/// チェックポイントは git で worktree の全部を見る（戻すときは書き換えもする）ので、ふつうの要求より
+/// 長く待つ。サービスの締め切りは git を1回動かすごとに 60 秒で、手順がいくつもあり、同じ worktree の
+/// 別の操作の後ろで待つこともあるので、全体ではこれより長くかかりうる。時間切れでもサービスでは
+/// 続いていて済むことがあるので、同じ操作をやり直すときは同じ再送の鍵で送る（画面が覚えておく。
+/// [`crate::checkpoint::key_for`]）。サービスは同じ鍵の要求を、先のものが終わってから記録した結果で返す。
+const CHECKPOINT_TIMEOUT_MS: u32 = 90_000;
+
+/// 作業のチェックポイントの一覧（`GET /v2/sessions/{session}/checkpoints`）。
+pub async fn fetch_checkpoints(session: &SessionId) -> Result<CheckpointList, ClientError> {
+    json_call_within(
+        "GET",
+        &route::api_path(SessionRoute::ListCheckpoints, &[&session.0]),
+        None,
+        CHECKPOINT_TIMEOUT_MS,
+    )
+    .await
+}
+
+/// 今の worktree を残す（`POST /v2/sessions/{session}/checkpoints`）。
+pub async fn create_checkpoint(
+    session: &SessionId,
+    label: Option<String>,
+    key: IdempotencyKey,
+) -> Result<Checkpoint, ClientError> {
+    let body = json_text(&CreateCheckpointRequest {
+        label,
+        idempotency_key: key,
+    })?;
+    json_call_within(
+        "POST",
+        &route::api_path(SessionRoute::CreateCheckpoint, &[&session.0]),
+        Some(body),
+        CHECKPOINT_TIMEOUT_MS,
+    )
+    .await
+}
+
+/// worktree のファイルをチェックポイントへ戻す（`POST /v2/sessions/{session}/checkpoints/{n}/restore`）。
+/// 利用者が確かめる窓で「戻す」を押したあとにだけ呼ぶ。
+pub async fn restore_checkpoint(
+    session: &SessionId,
+    number: u32,
+    key: IdempotencyKey,
+) -> Result<RestoreCheckpointOutcome, ClientError> {
+    let body = json_text(&RestoreCheckpointRequest {
+        confirm: true,
+        idempotency_key: key,
+    })?;
+    json_call_within(
+        "POST",
+        &route::api_path(
+            SessionRoute::RestoreCheckpoint,
+            &[&session.0, &number.to_string()],
+        ),
+        Some(body),
+        CHECKPOINT_TIMEOUT_MS,
     )
     .await
 }

@@ -43,6 +43,7 @@ mod tunnel;
 mod view;
 mod web;
 mod workspace;
+mod worktree_checkpoint;
 mod worktree_diff;
 
 pub use auth::{ApiToken, TailscaleIdentity};

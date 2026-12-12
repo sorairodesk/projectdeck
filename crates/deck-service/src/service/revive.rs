@@ -85,6 +85,10 @@ impl Service {
                 "前の実行のセッションの作業フォルダ {cwd} がもうないので再開できない。新しいセッションで始める"
             )));
         }
+        // チェックポイントへ戻している worktree では起こさない。
+        if remote.is_none() {
+            self.ensure_dir_not_restoring(&cwd)?;
+        }
         // 前の実行のプロセスが残っていると（`KillMode=mixed` で、止めた直後に SIGKILL が届くまでの間）、
         // 同じ会話に2つのプロセスが書き込む。ロックを持ったまま待たず、生きていれば起こさずに断る。
         if remote.is_none() && previous_process_running(&session) {
@@ -154,6 +158,7 @@ impl Service {
         }
         let sent = self
             .revive_if_unknown(runtime, id)
+            .and_then(|()| self.ensure_not_restoring(id))
             .and_then(|()| runtime.send(id, RESUME_TEXT).map_err(agent_error));
         self.pump_locked(runtime);
         match sent {

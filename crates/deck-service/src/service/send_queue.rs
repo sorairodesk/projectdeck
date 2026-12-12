@@ -183,6 +183,12 @@ impl Service {
         {
             return;
         }
+        // 作業フォルダの worktree をチェックポイントへ戻している間は渡さない（戻し終わったら渡し直す）。
+        if let QueueTarget::Session(id) = target
+            && self.ensure_not_restoring(id).is_err()
+        {
+            return;
+        }
         // 前の実行のものになったセッションにためた発言は、同じ会話を起こし直してから渡す。
         if let QueueTarget::Session(id) = target
             && self
