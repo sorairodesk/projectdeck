@@ -1,5 +1,6 @@
 //! HTTP 越しの確認。保存・子プロセス・取得元は各 crate の fake にする。
 
+mod agent_config;
 mod attachments;
 mod attention;
 mod auth;
