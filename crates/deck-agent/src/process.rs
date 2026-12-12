@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 use deck_api::SessionRole;
@@ -385,7 +385,12 @@ impl CliLauncher for ProcessCliLauncher {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
                 None => self.program.display().to_string(),
             };
-            AgentError::Spawn(format!("{program} を {} で: {error}", spec.cwd.display()))
+            // 画面に出る文にはパスと OS の生のエラーを入れず、詳しくはログに残す（#375）。
+            eprintln!(
+                "deck-agent: {program} を {} で起動できない: {error}",
+                spec.cwd.display()
+            );
+            AgentError::Spawn(spawn_failure(spec, &self.program, &error))
         })?;
         let pid = child.id();
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -403,6 +408,27 @@ impl CliLauncher for ProcessCliLauncher {
                 stdout: BufReader::new(stdout),
             },
         })
+    }
+}
+
+/// 起動できなかった理由を、パスを出さずに言う。
+fn spawn_failure(spec: &LaunchSpec, program: &Path, error: &std::io::Error) -> String {
+    if let Some(remote) = &spec.remote {
+        return format!("{} につないで claude を動かせなかった", remote.host);
+    }
+    let name = program.file_name().map_or_else(
+        || "claude".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    if !spec.cwd.is_dir() {
+        return "作業フォルダがもうない".to_string();
+    }
+    match error.kind() {
+        std::io::ErrorKind::NotFound => {
+            format!("{name} が見つからない。サービスの PC に claude を入れるか、設定のパスを直す")
+        }
+        std::io::ErrorKind::PermissionDenied => format!("{name} を実行する権限がない"),
+        _ => format!("{name} を起動できなかった"),
     }
 }
 
@@ -555,6 +581,39 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             program: program.to_str().unwrap().into(),
         });
         spec
+    }
+
+    /// 起動できないときの文に、サーバのパスと OS の生のエラーを入れない（#375）。
+    #[test]
+    fn a_failed_launch_names_no_server_path() {
+        let dir = TempDir::new();
+        let missing = dir.path().join("bin").join("claude");
+        let launcher = ProcessCliLauncher {
+            program: missing.clone(),
+            ssh_program: PathBuf::from("ssh"),
+        };
+        let shown = |spec: &LaunchSpec| match launcher.launch(&LaunchSpec {
+            session_id: Some(SessionId("new-id".into())),
+            ..spec.clone()
+        }) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("起動できてしまった"),
+        };
+        let message = shown(&LaunchSpec::work(dir.path()));
+        assert!(message.contains("claude が見つからない"), "{message}");
+        let gone = dir.path().join("gone");
+        let message = shown(&LaunchSpec::work(&gone));
+        assert!(message.contains("作業フォルダがもうない"), "{message}");
+        for message in [
+            shown(&LaunchSpec::work(dir.path())),
+            shown(&LaunchSpec::work(&gone)),
+        ] {
+            let root = dir.path().to_str().unwrap();
+            assert!(
+                !message.contains(root) && !message.contains("os error"),
+                "{message}"
+            );
+        }
     }
 
     /// 別の端末で動く作業用のセッションには、サービスの PC のプラグインのフォルダを渡さない（#292）。

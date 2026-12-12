@@ -1044,7 +1044,10 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             .iter()
             .find(|project| project.id == work.project && project.repos.contains(&work.repo))
             .ok_or_else(|| {
-                SourceError::Failed(format!("企画 {} の設定にない repo", work.project))
+                SourceError::Failed(format!(
+                    "{}/{} はこの企画で読む repo に入っていない。企画の設定で repo を足すと読める",
+                    work.repo.owner, work.repo.name
+                ))
             })?;
         let name = format!("{}/{}", work.repo.owner, work.repo.name);
         let number = work.issue.0.to_string();
