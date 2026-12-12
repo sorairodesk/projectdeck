@@ -3,10 +3,12 @@
 //!
 mod args;
 mod base;
+mod board;
 mod http;
 mod report;
 mod thread;
 
 pub use base::*;
+pub use board::*;
 pub use report::*;
 pub use thread::*;
