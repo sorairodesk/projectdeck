@@ -116,6 +116,7 @@ impl LaunchSpec {
             wait_ports: Vec::new(),
             env: Vec::new(),
             push_branch: None,
+            plugin_dirs: Vec::new(),
         }
     }
 
