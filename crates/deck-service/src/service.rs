@@ -1066,8 +1066,20 @@ impl Service {
         };
         let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
         // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
-        let done = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
-        let moves = self.done_moves(&inner, &tracks, &done)?;
+        let finished = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
+        if !finished.swept.is_empty() {
+            let names: Vec<String> = finished
+                .swept
+                .iter()
+                .map(|(id, title)| format!("{id}「{title}」"))
+                .collect();
+            eprintln!(
+                "deck-service: 見直しで Track を {} 件 Done にした（きっかけを取りこぼしたもの）: {}",
+                names.len(),
+                names.join("、")
+            );
+        }
+        let moves = self.done_moves(&inner, &tracks, &finished.done)?;
         // PR の結びつきと Issue が閉じたことは前回の作業との違いで見るので、作業と Track は一緒に記録する。
         let events: Vec<DeckEvent> = works
             .items
