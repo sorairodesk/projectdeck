@@ -44,19 +44,21 @@ const NOTICE_NAME_CHARS: usize = 16;
 pub const OWN_NOTICE_NAME: &str = "答え";
 
 /// 数えず、続く返答も数えない知らせの名前。決まった間隔で届く見張りの知らせ。
-pub const QUIET_NOTICE_NAMES: [&str; 1] = ["Slack"];
+pub const QUIET_NOTICE_NAMES: [&str; 2] = ["Slack", "Todo"];
 
 /// ほかのエージェントの窓口から届く発言の先頭。いつも節目の知らせとして数える。
 pub const EXTERNAL_NOTICE_PREFIX: &str = "【ほかのエージェントの窓口から】";
 
 /// 数え方を決めてある知らせの先頭と、その種類。試験と、画面の知らせのカードとの突き合わせに使う。
 /// ここにない「［Deck からの…の知らせ］」も、節目の知らせとして数える。
-pub const KNOWN_NOTICE_PREFIXES: [(&str, SaidKind); 6] = [
+pub const KNOWN_NOTICE_PREFIXES: [(&str, SaidKind); 7] = [
     ("［Deck からの自動の知らせ］", SaidKind::Notice),
     ("［Deck からの作業の知らせ］", SaidKind::Notice),
     ("［Deck からの PR の知らせ］", SaidKind::Notice),
     ("［Deck からの答えの知らせ］", SaidKind::Prompt),
     ("［Deck からの Slack の知らせ］", SaidKind::QuietPrompt),
+    // 定期の処理が送る。dot を起こすたびに未読を増やさない。
+    ("［Deck からの Todo の知らせ］", SaidKind::QuietPrompt),
     (EXTERNAL_NOTICE_PREFIX, SaidKind::Notice),
 ];
 

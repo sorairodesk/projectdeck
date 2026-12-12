@@ -479,6 +479,13 @@ impl Service {
         }
     }
 
+    /// `head` で始まる知らせが、まだ送れずにたまっているか。
+    pub(crate) fn has_pending_result(&self, id: &CoordinatorId, head: &str) -> bool {
+        lock(&self.dots)
+            .get(id)
+            .is_some_and(|entry| entry.results.iter().any(|text| text.starts_with(head)))
+    }
+
     /// 待っている知らせを、古い順に1通にまとめて送る。止まっている会話は再開する。
     ///
     /// dot がターンの途中か引き継ぎの途中なら送らずにため、ターンが終わってからの定期整理でまとめて
