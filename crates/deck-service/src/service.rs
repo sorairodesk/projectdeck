@@ -310,11 +310,84 @@ struct Remembered {
     response: serde_json::Value,
 }
 
+/// `message` は画面にそのまま出る。サーバのフォルダのパスや OS の生のエラー（`os error 2` など）は
+/// 入れない（#375）。作る側で外すのが原則で、漏れたものはここで落とし、元の文はログに残す。
 pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiError {
+    let message = message.into();
+    let shown = shown_message(&message);
+    if shown != message {
+        eprintln!("deck-service: 画面に出す前に詳細を落とした: {message}");
+    }
     ApiError {
         kind,
-        message: message.into(),
+        message: shown,
     }
+}
+
+/// パスの代わりに出す語。
+const PATH_SHOWN: &str = "（サービスの PC のフォルダ）";
+
+/// 画面に出す文から、サーバのパスと OS の生のエラーを落とす。
+pub(crate) fn shown_message(message: &str) -> String {
+    without_paths(&without_os_errors(message))
+}
+
+/// ` (os error 2)` のような OS のエラー番号を落とす。
+fn without_os_errors(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find("(os error ") {
+        let after = &rest[start + "(os error ".len()..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !after[digits..].starts_with(')') {
+            out.push_str(&rest[..start + 1]);
+            rest = &rest[start + 1..];
+            continue;
+        }
+        out.push_str(rest[..start].trim_end_matches(' '));
+        rest = &after[digits + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `/home/…` や `~/…` のような、フォルダを2段以上たどる絶対パスを [`PATH_SHOWN`] に替える。
+/// URL（`https://…`）や `owner/name` は残す。
+fn without_paths(message: &str) -> String {
+    fn ends(c: char) -> bool {
+        c.is_whitespace() || !c.is_ascii() || "\"'(),:;<>[]{}`".contains(c)
+    }
+    let chars: Vec<(usize, char)> = message.char_indices().collect();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        let before = i.checked_sub(1).map(|j| chars[j].1);
+        let starts = match c {
+            '/' => true,
+            '~' => chars.get(i + 1).is_some_and(|&(_, next)| next == '/'),
+            _ => false,
+        };
+        let opens =
+            before.is_none_or(|b| b.is_whitespace() || !b.is_ascii() || "\"'([{<=".contains(b));
+        if starts && opens {
+            let end = chars[i..]
+                .iter()
+                .position(|&(_, c)| ends(c))
+                .map_or(chars.len(), |n| i + n);
+            let token = &message[at..chars.get(end).map_or(message.len(), |&(e, _)| e)];
+            let slashes = token.matches('/').count();
+            let named = !token.trim_matches(|c| c == '/' || c == '~').is_empty();
+            if slashes >= 2 && named && !token.starts_with("//") {
+                out.push_str(PATH_SHOWN);
+                i = end;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 pub(crate) fn not_found(what: impl std::fmt::Display) -> ApiError {
@@ -1580,6 +1653,38 @@ fn launch_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 画面に出す文には、サーバのパスと OS の生のエラーを入れない（#375）。
+    #[test]
+    fn shown_messages_carry_no_server_path_or_os_error() {
+        assert_eq!(
+            shown_message(
+                "claude を /home/u/data/chat/project-deck で: No such file or directory (os error 2)"
+            ),
+            "claude を （サービスの PC のフォルダ） で: No such file or directory"
+        );
+        assert_eq!(
+            shown_message("作業フォルダ /home/u/worktrees/a/b がもうない"),
+            "作業フォルダ （サービスの PC のフォルダ） がもうない"
+        );
+        assert_eq!(
+            shown_message("~/deck/x を読めない"),
+            "（サービスの PC のフォルダ） を読めない"
+        );
+        for kept in [
+            "https://github.com/sorairodesk/projectdeck/pull/1 を見る",
+            "sorairodesk/projectdeck の #12",
+            "Status/Priority を読む",
+            "/ だけ",
+            "(os error) は番号がない",
+        ] {
+            assert_eq!(shown_message(kept), kept);
+        }
+        assert_eq!(
+            api_error(ApiErrorKind::Upstream, "x (os error 13)").message,
+            "x"
+        );
+    }
 
     /// 作業用のセッションは、新しく始めるときも再開・fork のときも、今 checkout されているブランチ
     /// ではなく、Deck が worktree を用意したときに記録したブランチを push してよいブランチとして渡す。

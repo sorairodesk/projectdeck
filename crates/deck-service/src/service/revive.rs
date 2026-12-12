@@ -81,9 +81,10 @@ impl Service {
         // 別の端末のフォルダは、ここからは確かめられない。サービスの PC のフォルダは、片付けで消えて
         // いることがある（PR が merge された worktree）。
         if remote.is_none() && !Path::new(&cwd).is_dir() {
-            return Err(conflict(format!(
-                "前の実行のセッションの作業フォルダ {cwd} がもうないので再開できない。新しいセッションで始める"
-            )));
+            eprintln!("deck-service: {id} の作業フォルダ {cwd} がない");
+            return Err(conflict(
+                "前の実行のセッションの作業フォルダがもうないので再開できない。新しいセッションで始める",
+            ));
         }
         // チェックポイントへ戻している worktree では起こさない。
         if remote.is_none() {
