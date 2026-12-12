@@ -148,18 +148,7 @@ fn waiting(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     {
         return false;
     }
-    let adopted = track.links.iter().any(|link| match &link.item {
-        TrackItem::Issue(item) => {
-            let work = WorkRef {
-                project: track.project.clone(),
-                repo: item.repo().clone(),
-                issue: item.number(),
-            };
-            picked_up(state, &work, outside.label)
-        }
-        TrackItem::Pr(_) | TrackItem::Doc(_) => false,
-    });
-    if !adopted {
+    if adopted_issues(track, state, outside.label).is_empty() {
         return false;
     }
     let sessions = tracks::track_session_ids(track, &state.bindings);
@@ -168,21 +157,34 @@ fn waiting(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     })
 }
 
-/// 送る知らせの本文。
-fn notice_text(tracks: &[&Track], more: usize) -> String {
+/// Track の Issue のうち、承認のラベルが付いているものの番号。
+fn adopted_issues(track: &Track, state: &StoredState, label: &str) -> Vec<u32> {
+    track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => {
+                let work = WorkRef {
+                    project: track.project.clone(),
+                    repo: item.repo().clone(),
+                    issue: item.number(),
+                };
+                picked_up(state, &work, label).then_some(item.number().0)
+            }
+            TrackItem::Pr(_) | TrackItem::Doc(_) => None,
+        })
+        .collect()
+}
+
+/// 送る知らせの本文。Track ごとに、承認のラベルが付いた Issue の番号を添える（付いていない Issue で
+/// 始めると、また承認待ちになるため）。
+fn notice_text(tracks: &[(&Track, Vec<u32>)], more: usize) -> String {
     let mut lines = vec![format!(
         "{TODO_NOTICE}作業の始まっていない Todo の Track が {} 件あります。",
         tracks.len() + more
     )];
-    for track in tracks {
-        let issues: Vec<String> = track
-            .links
-            .iter()
-            .filter_map(|link| match &link.item {
-                TrackItem::Issue(item) => Some(format!("#{}", item.number().0)),
-                _ => None,
-            })
-            .collect();
+    for (track, numbers) in tracks {
+        let issues: Vec<String> = numbers.iter().map(|n| format!("#{n}")).collect();
         let issues = if issues.is_empty() {
             String::new()
         } else {
@@ -227,9 +229,16 @@ impl Service {
         {
             let mut notices = lock(&self.todo_notices);
             let before = (notices.file.tracks.len(), notices.file.sent.len());
-            // Todo から出た Track の印は消す（また Todo に入れば知らせる）。
-            let all: HashSet<&TrackId> = waiting.values().flatten().map(|t| &t.id).collect();
-            notices.file.tracks.retain(|id, _| all.contains(id));
+            // Todo から出た Track の印は消す（また Todo に入れば知らせる）。知らせる条件から一時的に
+            // 外れただけ（ラベルが読めない間や、作業が始まってすぐ止まった間）の Track は、印を残して
+            // 6時間の間隔を守る。
+            let in_todo: HashSet<&TrackId> = state
+                .tracks
+                .iter()
+                .filter(|t| t.column == Column::Todo && t.archived_at.is_none())
+                .map(|t| &t.id)
+                .collect();
+            notices.file.tracks.retain(|id, _| in_todo.contains(id));
             let mut changed = before != (notices.file.tracks.len(), notices.file.sent.len());
             for (project, list) in &waiting {
                 let dot = coordinator_id(project);
@@ -244,7 +253,7 @@ impl Service {
                     .file
                     .sent
                     .get(&dot)
-                    .is_some_and(|at| at.secs_until(now) < EVERY_SECS);
+                    .is_some_and(|at| (0..EVERY_SECS).contains(&at.secs_until(now)));
                 if recent {
                     continue;
                 }
@@ -256,7 +265,7 @@ impl Service {
                             .file
                             .tracks
                             .get(&t.id)
-                            .is_none_or(|at| at.secs_until(now) >= REMIND_SECS)
+                            .is_none_or(|at| !(0..REMIND_SECS).contains(&at.secs_until(now)))
                     })
                     .collect();
                 if due.is_empty() {
@@ -268,7 +277,11 @@ impl Service {
                 }
                 notices.file.sent.insert(dot.clone(), now);
                 changed = true;
-                sent.push((dot, notice_text(now_tracks, rest.len())));
+                let listed: Vec<(&Track, Vec<u32>)> = now_tracks
+                    .iter()
+                    .map(|t| (*t, adopted_issues(t, &state, &label)))
+                    .collect();
+                sent.push((dot, notice_text(&listed, rest.len())));
             }
             if changed {
                 notices.save();
@@ -391,8 +404,20 @@ mod tests {
 
     #[test]
     fn the_notice_names_each_track_and_the_rest() {
-        let a = track("a", Column::Todo, None, 12);
-        let text = notice_text(&[&a], 2);
+        let mut a = track("a", Column::Todo, None, 12);
+        // ラベルのない Issue（#13）は知らせに載せない。
+        let mut extra = a.links[0].clone();
+        if let TrackItem::Issue(item) = &mut extra.item {
+            *item = GitHubItem::new(item.repo().clone(), IssueNumber(13));
+        }
+        a.links.push(extra);
+        let state = StoredState {
+            works: vec![adopted(12, "採用"), adopted(13, "Idea")],
+            ..StoredState::default()
+        };
+        let issues = adopted_issues(&a, &state, "採用");
+        assert_eq!(issues, [12]);
+        let text = notice_text(&[(&a, issues)], 2);
         assert!(text.starts_with(TODO_NOTICE), "{text}");
         assert!(text.contains("3 件"), "{text}");
         assert!(text.contains("「a」（#12） Track a"), "{text}");
