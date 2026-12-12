@@ -8,6 +8,7 @@
 #   deckctl status                           今の版・前の版・動いているかを出す
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
 #   deckctl backup                           定期のバックアップ（保存先と DB の外のファイルの写し、復元の確かめ、古い写しの片付け）
+#   deckctl auto                             main に新しい commit があれば、作る・確かめる・切り替える（timer から呼ぶ）
 #
 # 仕組みと決まりは docs/release-switch.md と docs/data-compat.md。
 #
@@ -32,6 +33,11 @@
 #   DECK_BACKUP_DIR  backup の写しの置き場所（既定 DECK_HOME/backups/daily）。別のディスクを勧める。
 #                    ハードリンク・symlink・unix の権限が使えるファイルシステムにする（exFAT や FAT は不可）
 #   DECK_BACKUP_KEEP backup で、種類ごとに残す写しの数（既定 14）
+#   DECK_AUTO_SOURCE   auto が版を作るソースの置き場所（既定 DECK_HOME/auto/src。なければ DECK_AUTO_REMOTE から clone）
+#   DECK_AUTO_REMOTE   その clone 元（既定 https://github.com/sorairodesk/projectdeck.git）
+#   DECK_AUTO_BRANCH   見る branch（既定 main）
+#   DECK_AUTO_SETTLE   切り替えたあと、入口で確かめ直すまで待つ秒数（既定 30）
+#   DECK_AUTO_BUSY_HOURS  作業中のセッションがある間は待ち、この時間を超えたら1度だけ知らせる（既定 6）
 set -euo pipefail
 
 DECK_HOME="${DECK_HOME:-$HOME/.local/share/projectdeck-deploy}"
@@ -420,6 +426,11 @@ cmd_preflight() {
     if [ "$ok" = 1 ]; then
         if [ -f "$db" ]; then
             say "保存先の形: 本番 $(schema_of "$db") → この版で開いたあと $(schema_of "$snap/data/deck.sqlite3")"
+            # 自動の切り替え（deckctl auto）が、この版で開いたあとの写しを今の版で読めるかを確かめる。
+            if [ -n "${DECK_PREFLIGHT_KEEP:-}" ]; then
+                "$rel/bin/deck-store-admin" backup "$snap/data/deck.sqlite3" "$DECK_PREFLIGHT_KEEP" >/dev/null ||
+                    die "この版で開いたあとの写しを残せなかった"
+            fi
         fi
         rm -rf "$snap"
         say "通った: $version は本番の写しで起動し、API・画面・MCP が答えた"
@@ -633,6 +644,281 @@ cmd_backup() {
     "$admin" prune "$staging" "$keep" | sed -n 's/^途中で止まって/一時の置き場所の、途中で止まって/p'
 }
 
+# ---- 自動の切り替え（deckctl auto）----------------------------------------------------------------------
+# deck-auto-switch.timer が数分おきに呼ぶ。main（DECK_AUTO_BRANCH）の先頭が今の版の commit と違えば、
+#   1. 作業中のセッション（working・queued・waiting_permission）があれば待つ。状態を読めなくても待つ
+#   2. 版を作る（install。同じ commit の版があれば使い回す。DECK_HOME/auto/target を使い回す）
+#   3. 本番の写しで確かめる（preflight）
+#   4. その版で開いたあとの写しを、今の版で開けるか確かめる（開けなければ戻せないので、切り替えずに止めて知らせる）
+#   5. 切り替える（switch。起動確認を通らなければ switch が前の版に戻す）
+#   6. 少し待ってから入口で確かめ直し、答えなければ前の版へ戻す（rollback）
+# 結果は ntfy（本番の設定の ntfy）と journal に出す。止めた commit は auto.json に残し、同じ commit では
+# 試し直さない（新しい commit が main に入るか、`deckctl auto --retry` で試し直す）。ビルド・確かめ・切り替えの
+# 失敗は、同じ commit で AUTO_TRIES 回まで試す（一時の失敗のため）。切り替えたあと入口が答えずに戻したときと、
+# 古い版で読めない形の変更は、試し直さない。手で rollback したら、main に次の commit が入るまで入れ直さない。
+AUTO_STATE=""
+AUTO_TRIES=3
+
+auto_state() { # <欄>
+    [ -f "$AUTO_STATE" ] || return 0
+    # 壊れていたら空として読む（次に書くときに直る）。
+    python3 -I -c '
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2])
+except Exception:
+    v = None
+print("" if v is None else v)' "$AUTO_STATE" "$1"
+}
+
+# auto.json を書き直す。<欄>=<値> を並べる（値が空の欄は書かない）。
+auto_record() { # <commit> <結果: ok・failed・blocked・busy・retry> <説明> [<欄>=<値> …]
+    python3 -I - "$AUTO_STATE" "$@" <<'PY'
+import datetime, json, os, sys
+out, commit, result, detail, *rest = sys.argv[1:]
+state = {
+    "commit": commit,
+    "result": result,
+    "detail": detail,
+    "at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+}
+for pair in rest:
+    key, _, value = pair.partition("=")
+    if value:
+        state[key] = int(value) if value.isdigit() else value
+tmp = out + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(state, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.replace(tmp, out)
+PY
+}
+
+# 本番の設定の ntfy で知らせる。設定がなければ journal にだけ出す。
+# token_file には `Authorization: Bearer <token>` の1行がそのまま入っている（config.rs の NtfyConfig）。
+auto_notify() { # <題> <本文>
+    say "$1: $2"
+    local config="$DECK_HOME/config.json" target
+    [ -f "$config" ] || return 0
+    target="$(python3 -I - "$config" <<'PY'
+import json, sys
+ntfy = json.load(open(sys.argv[1])).get("ntfy") or {}
+topic = ntfy.get("topic")
+if topic:
+    server = (ntfy.get("server") or "https://ntfy.sh").rstrip("/")
+    print(f"{server}/{topic}\t{ntfy.get('token_file') or ''}")
+PY
+)" || return 0
+    [ -n "$target" ] || return 0
+    local url="${target%%$'\t'*}" token="${target#*$'\t'}"
+    local args=(-fsS -m 10 -H "Title: Deck: $1" -H "Tags: rocket")
+    if [ -n "$token" ] && [ -r "$token" ]; then args+=(-H "@$token"); fi
+    curl "${args[@]}" -d "$2" "$url" >/dev/null 2>&1 || say "ntfy に送れなかった"
+}
+
+# 切り替えで止まるセッションの数（Deck が持っていて、観測が新しく、ターンの途中のもの）。
+# 状態を読めなければ unknown。
+auto_busy_sessions() {
+    local api body
+    api="$(active_target api)"
+    [ -n "$api" ] || { echo unknown; return 0; }
+    body="$(curl_api -fsS -m 10 "http://$api/v2/state" 2>/dev/null)" || { echo unknown; return 0; }
+    python3 -I -c '
+import json, sys
+try:
+    state = json.loads(sys.stdin.read())
+    sessions = state["sessions"]
+except Exception:
+    print("unknown")
+    raise SystemExit
+print(sum(1 for s in sessions
+          if s.get("state") in ("working", "queued", "waiting_permission")
+          and (s.get("ownership") or {}).get("kind") == "owned"
+          and s.get("freshness") != "stale"))
+' <<<"$body" 2>/dev/null || echo unknown
+}
+
+# releases/ から、その commit で作った版の名前を探す。
+auto_release_of() { # <commit>
+    python3 -I - "$DECK_HOME/releases" "$1" <<'PY'
+import json, pathlib, sys
+root, commit = pathlib.Path(sys.argv[1]), sys.argv[2]
+found = []
+for meta in root.glob("*/release.json"):
+    try:
+        if json.load(open(meta)).get("commit") == commit and (meta.parent / "bin" / "deck-service").exists():
+            found.append(meta.parent.name)
+    except Exception:
+        pass
+print(sorted(found)[-1] if found else "")
+PY
+}
+
+# 入口で、何度か試して確かめる。
+auto_entry_answers() { # <版> [<秒>]
+    local entry_api="" until=$((SECONDS + ${2:-60}))
+    [ -f "$DECK_HOME/entry.json" ] || return 0
+    entry_api="$(python3 -I -c 'import json,sys; print(next((l["bind"] for l in json.load(open(sys.argv[1]))["listen"] if l["target"]=="api"), ""))' "$DECK_HOME/entry.json")"
+    [ -n "$entry_api" ] || return 0
+    while ((SECONDS < until)); do
+        if probe "$entry_api" "" "$(has_web "$1")"; then return 0; fi
+        sleep 3
+    done
+    probe "$entry_api" "" "$(has_web "$1")" verbose
+}
+
+cmd_auto() {
+    local retry=0
+    if [ "${1:-}" = --retry ]; then retry=1; shift; fi
+    [ $# -eq 0 ] || die "使い方: deckctl auto [--retry]"
+    local auto="$DECK_HOME/auto" source remote branch commit current current_commit version rel hours
+    mkdir -p -m 700 "$auto"
+    AUTO_STATE="$auto/auto.json"
+    exec 8>"$auto/.lock"
+    flock -n 8 || { say "ほかの deckctl auto が動いている"; return 0; }
+    source="${DECK_AUTO_SOURCE:-$auto/src}"
+    remote="${DECK_AUTO_REMOTE:-https://github.com/sorairodesk/projectdeck.git}"
+    branch="${DECK_AUTO_BRANCH:-main}"
+    hours="${DECK_AUTO_BUSY_HOURS:-6}"
+    [[ "$hours" =~ ^[0-9]+$ ]] || die "DECK_AUTO_BUSY_HOURS は 0 以上の整数にする: $hours"
+
+    current="$(active_field version)"
+    [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）。最初の版は手で入れる"
+    current_commit="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit") or "")' \
+        "$(release_dir "$current")/release.json" 2>/dev/null || true)"
+
+    if [ ! -d "$source/.git" ]; then
+        say "ソースを clone する: $remote → $source"
+        git clone -q --branch "$branch" "$remote" "$source" 9>&- 8>&-
+    fi
+    git -C "$source" fetch -q origin "$branch" 9>&- 8>&- || die "origin/$branch を取れない"
+    commit="$(git -C "$source" rev-parse "origin/$branch")"
+    [ "$commit" = "$current_commit" ] && return 0
+    if [ -n "$current_commit" ]; then
+        # 今の版の commit を知らない（手で入れた、push していない版）なら、上書きしない。
+        if ! git -C "$source" cat-file -e "$current_commit^{commit}" 2>/dev/null; then
+            say "今の版 $current の commit ${current_commit:0:7} が $remote にないので、自動では切り替えない"
+            return 0
+        fi
+        # 今の版が main の先にある（手で新しい版を入れた）なら、古い main へは戻さない。
+        if git -C "$source" merge-base --is-ancestor "$commit" "$current_commit"; then return 0; fi
+    fi
+    local last_commit last_result last_version tries=0
+    last_commit="$(auto_state commit)"
+    last_result="$(auto_state result)"
+    last_version="$(auto_state version)"
+    if [ "$last_commit" = "$commit" ]; then
+        tries="$(auto_state tries)"
+        tries="${tries:-0}"
+        if [ "$retry" = 0 ]; then
+            case "$last_result" in
+                failed | blocked) return 0 ;; # 止めた commit は試し直さない
+                # 自動で入れたあと手で戻した（今の版が違う）なら、次の commit まで入れ直さない。
+                ok) [ "$last_version" != "$current" ] && return 0 ;;
+            esac
+        else
+            tries=0
+        fi
+    fi
+    local short="${commit:0:7}"
+
+    # 切り替えで止めないように、作業中のセッションがある間（と、状態を読めない間）は待つ。待っている間に
+    # main が進めば、新しい commit で作る。
+    auto_wait_if_busy() {
+        local busy since="" told="" what
+        busy="$(auto_busy_sessions)"
+        [ "$busy" = 0 ] && return 1
+        # main が進んでも、待ち続けている間は待ち始めの時刻を引き継ぐ。
+        if [ "$last_result" = busy ]; then
+            since="$(auto_state busy_since)"
+            told="$(auto_state busy_told)"
+        fi
+        [ -n "$since" ] || since="$(date +%s)"
+        if [ "$busy" = unknown ]; then what="今の版の状態を読めない"; else what="作業中のセッションが $busy 個ある"; fi
+        if [ -z "$told" ] && (($(date +%s) - since >= hours * 3600)); then
+            auto_notify "切り替えを待っています" "main の $short に切り替えたいが、${what}ので $hours 時間以上待っている。終われば自動で切り替える。"
+            told=1
+        fi
+        auto_record "$commit" busy "$what" "busy_since=$since" "busy_told=$told" "tries=$tries"
+        say "${what}ので、$short への切り替えを待つ"
+        return 0
+    }
+    auto_wait_if_busy && return 0
+    tries=$((tries + 1))
+
+    git -C "$source" checkout -q --detach "$commit" 9>&- 8>&-
+    git -C "$source" clean -qfdx -e target 9>&- 8>&- || true
+    version="$(auto_release_of "$commit")"
+    if [ -z "$version" ]; then
+        version="$(date +%Y%m%d)-$short"
+        [ -e "$(release_dir "$version")" ] && version="$version-$(date +%H%M%S)"
+    fi
+    rel="$(release_dir "$version")"
+
+    local log="$auto/$version.log"
+    auto_fail() { # <段> <説明> <結果: failed・blocked> [final]
+        if [ "$3" = failed ] && [ -z "${4:-}" ] && ((tries < AUTO_TRIES)); then
+            auto_record "$commit" retry "$1: $2（$tries 回目）" "version=$version" "tries=$tries"
+            say "$short を「$1」で止めた: $2（$tries 回目）。$current のまま。次の回にまた試す。記録: $log"
+            exit 0
+        fi
+        auto_record "$commit" "$3" "$1: $2" "version=$version" "tries=$tries"
+        auto_notify "自動の切り替えを止めました" "$current のまま。main の $short を「$1」で止めた: $2。記録: $log。直した commit が main に入れば、また自動で試す（同じ commit は deckctl auto --retry）。"
+        exit 1
+    }
+    say "main の $short を版 $version にする（今は $current）"
+    if [ ! -e "$rel" ]; then
+        CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$auto/target}" DECK_SOURCE_REPO="${DECK_SOURCE_REPO:-sorairodesk/projectdeck}" \
+            "$0" install "$version" "$source" >"$log" 2>&1 9>&- 8>&- || auto_fail "版を作る" "ビルドが通らない" failed
+    fi
+    local kept="$auto/preflight-$version"
+    rm -rf "$kept"
+    mkdir -p -m 700 "$kept"
+    DECK_PREFLIGHT_KEEP="$kept" "$0" preflight "$version" >>"$log" 2>&1 9>&- 8>&- ||
+        { rm -rf "$kept"; auto_fail "本番の写しで確かめる" "待機の起動が通らない" failed; }
+    # その版で開いたあとの保存先を、今の版で開けるか。開けなければ切り替えたあと戻せない。
+    if compgen -G "$kept/deck-*.sqlite3" >/dev/null; then
+        TMPDIR="$auto" "$(release_dir "$current")/bin/deck-store-admin" drill "$kept" >>"$log" 2>&1 9>&- 8>&- ||
+            { rm -rf "$kept"; auto_fail "戻せるかを確かめる" "この版で開いた保存先を今の版 $current で開けない（古い版で読めない形の変更）。手で切り替える" blocked; }
+    fi
+    rm -rf "$kept"
+
+    # 確かめている間に作業が始まっていたら、次の回に回す（次の回は作った版を使い回し、確かめ直す）。
+    auto_wait_if_busy && return 0
+
+    # 切り替えのロックが空くのを待つ（定期のバックアップと重ならないように）。待っている間に作業が始まって
+    # いれば、次の回に回す。
+    flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
+    auto_wait_if_busy && return 0
+    if ! DECK_DETACHED=1 "$0" switch "$version" >>"$log" 2>&1 9>&- 8>&-; then
+        if ! auto_entry_answers "$(active_field version)" 60 >>"$log" 2>&1; then
+            auto_record "$commit" failed "切り替えに失敗し、本番が答えない" "version=$version" "tries=$tries"
+            auto_notify "本番が答えていません" "$version への切り替えに失敗し、入口が答えない。手で見てください（deckctl status、記録: $log）"
+            exit 1
+        fi
+        auto_fail "切り替える" "切り替えられなかった（$(active_field version) で動いている）" failed
+    fi
+    sleep "${DECK_AUTO_SETTLE:-30}"
+    if ! auto_entry_answers "$version" 60 >>"$log" 2>&1; then
+        flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || true
+        if DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- && auto_entry_answers "$current" 60 >>"$log" 2>&1; then
+            auto_fail "切り替えたあとに確かめる" "入口が答えないので $current に戻した" failed final
+        fi
+        auto_record "$commit" failed "戻せなかった" "version=$version" "tries=$tries"
+        auto_notify "本番が答えていません" "$version に切り替えたあと入口が答えず、$current へ戻しても答えない。手で見てください（deckctl status、記録: $log）"
+        exit 1
+    fi
+    auto_record "$commit" ok "$version" "version=$version"
+    # deckctl 自身も新しい版にそろえる（読めない形なら置き換えない）。
+    local self
+    self="$(readlink -f "$0")"
+    if [ "$self" = "$(readlink -f "$DECK_HOME/bin/deckctl")" ] && bash -n "$source/deploy/deckctl" 2>/dev/null &&
+        ! cmp -s "$source/deploy/deckctl" "$self"; then
+        install -m 755 "$source/deploy/deckctl" "$self.new" && mv "$self.new" "$self" && say "deckctl を新しくした"
+    fi
+    auto_notify "本番を切り替えました" "$current → $version（main の $short）。戻すとき: deckctl rollback"
+}
+
 main() {
     local command="${1:-}"
     shift || true
@@ -644,7 +930,8 @@ main() {
         status) cmd_status "$@" ;;
         health) cmd_health "$@" ;;
         backup) cmd_backup "$@" ;;
-        *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+        auto) cmd_auto "$@" ;;
+        *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
     esac
 }
 

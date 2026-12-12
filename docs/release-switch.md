@@ -166,6 +166,38 @@ systemctl --user start deck-service@<今の版>                     # 同じ版�
 $B/releases/<今の版>/bin/deck-store-admin prune $B/backups 10
 ```
 
+## 自動の切り替え（deckctl auto）
+
+`deck-auto-switch.timer` が5分おきに `deckctl auto` を起こし、main に新しい commit があれば、だれも頼まなくても本番をその版にします。手順は「毎回の手順」と同じで、止めどころを足しています。
+
+1. `origin/main` の先頭が今の版の `release.json` の commit と同じなら、何もしない。今の版が main より先（手で新しい版を入れた）なら、古い main へは戻さない。
+2. Deck が持っているセッションがターンの途中（`working`・`queued`・`waiting_permission`。観測が古いものは除く）なら、切り替えで止めないように待つ（次の回にまた見る）。今の版の状態を読めないときも待つ。`DECK_AUTO_BUSY_HOURS`（既定 6、整数）時間を超えたら1度だけ知らせる。今の版の commit が clone にない（手で入れた、push していない版）ときは何もしない。
+3. `DECK_HOME/auto/src`（なければ clone する）をその commit にして `install`（ビルドは `DECK_HOME/auto/target` を使い回す）。同じ commit で作った版が `releases/` にあれば使い回す。新しい版の名前は `<日付>-<commit の7文字>`。
+4. `preflight`。そのうえで、新しい版で開いたあとの保存先の写しを、今の版の `deck-store-admin drill` で開けるかを確かめる。開けなければ「古い版で読めない形の変更」なので、切り替えずに止めて知らせる（手で切り替える。docs/data-compat.md）。
+5. 確かめている間に作業が始まっていれば、次の回に回す。
+6. 切り替えのロックが空くのを待ってから `switch`。新しい版が起動確認を通らなければ、`switch` が前の版に戻す。ビルド・確かめ・切り替えの失敗は、同じ commit で3回まで試し（一時の失敗のため）、そのあとは止めて知らせる。失敗のあと入口が答えなければ「本番が答えていません」と知らせる。
+7. `DECK_AUTO_SETTLE`（既定 30）秒待ってから、入口で60秒まで確かめ直し、答えなければ `rollback`。
+8. 成功したら、`DECK_HOME/bin/deckctl` を新しい版の `deploy/deckctl` にそろえる。
+
+結果は本番の設定の `ntfy` で知らせ、journal にも出します。版ごとの記録は `DECK_HOME/auto/<版>.log`、最後の結果は `DECK_HOME/auto/auto.json` です。失敗した commit（`failed`）と、形の変更で止めた commit（`blocked`）は試し直しません。直した commit が main に入れば、その commit で試します。同じ commit を試し直すときは `deckctl auto --retry` です。
+
+main に入ったものは、人が見る前に本番に出ます。止めたいときは timer を止めます（`systemctl --user disable --now deck-auto-switch.timer`）。手の `deckctl switch`・`rollback` はそのまま使えます（同じロックで重なりません）。自動で入れた版を手で `rollback` したら、main に次の commit が入るまで入れ直しません。
+
+### 有効にする（1回だけ）
+
+```bash
+install -m 755 deploy/deckctl ~/.local/share/projectdeck-deploy/bin/deckctl
+cp deploy/systemd/deck-auto-switch.service deploy/systemd/deck-auto-switch.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user start deck-auto-switch.service   # 1回走らせる（main が今の版と同じなら何もしない）
+journalctl --user -u deck-auto-switch -n 30
+cat ~/.local/share/projectdeck-deploy/auto/auto.json 2>/dev/null
+systemctl --user enable --now deck-auto-switch.timer
+systemctl --user list-timers deck-auto-switch.timer
+```
+
+`DECK_AUTO_SOURCE` は auto 専用の置き場所にします（毎回 `git clean -fdx` するので、普段の作業用の checkout を指すと手元のファイルが消えます）。ソースは公開のリポジトリから https で取るので、鍵は要りません（`DECK_AUTO_REMOTE` で変えられます）。ビルドには手の `install` と同じ道具（cargo と deck-web の `build.sh` が使うもの）が要ります。PATH は service の `Environment=PATH=` で合わせます。
+
 ## 本番の設定で明示しておく欄
 
 省いたときの既定が「何もしない・何も除かない」になる欄があります。本番の設定（`DECK_HOME/config.json`）では次を明示します。

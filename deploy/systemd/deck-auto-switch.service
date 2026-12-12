@@ -1,0 +1,25 @@
+# main に新しい commit があれば、版を作り、本番の写しで確かめ、作業中のセッションがなければ切り替える
+# （deckctl auto）。deck-auto-switch.timer が数分おきに起こす。結果は ntfy と journal に出す。
+# 置き場所: ~/.config/systemd/user/deck-auto-switch.service（DECK_HOME を変えたらパスも変える）
+# deckctl は DECK_HOME/bin/deckctl に置く（deploy/deckctl を写す。切り替えに成功すると auto が新しくする）。
+# 手で走らせるとき: systemctl --user start deck-auto-switch.service、記録は journalctl --user -u deck-auto-switch
+# 版ごとの記録は DECK_HOME/auto/<版>.log、最後の結果は DECK_HOME/auto/auto.json。
+[Unit]
+Description=ProjectDeck の自動の切り替え（main の新しい版を作って確かめ、切り替える）
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/projectdeck-deploy/bin/deckctl auto
+# DECK_HOME を既定の場所から変えたときは、ExecStart のパスと一緒に書く。
+#Environment=DECK_HOME=/srv/projectdeck-deploy
+# ビルドに cargo と deck-web の build.sh が使う道具が要る。ログインのシェルと同じ PATH にする。
+Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# 見る branch（既定 main）と、切り替えたあと入口で確かめ直すまでの秒数（既定 30）。
+#Environment=DECK_AUTO_BRANCH=main
+#Environment=DECK_AUTO_SETTLE=30
+# ビルドは長いことがある。
+TimeoutStartSec=2h
+UMask=0077
+Nice=10
