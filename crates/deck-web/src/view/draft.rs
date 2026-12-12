@@ -107,8 +107,9 @@ pub fn DraftPanel(
     };
 
     view! {
-        <section class="draft" aria-label="報告文の下書き">
-            <div class="draft-head">
+        // 読むだけのときに投稿ごとの大きな欄が並ばないよう、最初は畳んでおく。状態の札は畳んでいても見える。
+        <details class="draft" aria-label="報告文の下書き">
+            <summary class="draft-head">
                 <h3>"報告文"</h3>
                 <span
                     class="chip"
@@ -117,7 +118,7 @@ pub fn DraftPanel(
                 >
                     {move || status_label(form.get().status)}
                 </span>
-            </div>
+            </summary>
             <textarea
                 class="draft-text"
                 rows="6"
@@ -153,6 +154,6 @@ pub fn DraftPanel(
                     .then(|| view! { <p class="hint">"保存してから確認する"</p> })
             }}
             {move || error.get().map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })}
-        </section>
+        </details>
     }
 }

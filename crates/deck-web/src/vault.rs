@@ -404,11 +404,104 @@ impl DocTabs {
     }
 }
 
+/// 書類の一覧の数。`truncated` は上限で切ったとき。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocCount {
+    pub docs: usize,
+    pub truncated: bool,
+}
+
+impl DocCount {
+    pub fn of(list: &VaultList) -> Self {
+        Self {
+            docs: list.entries.len(),
+            truncated: list.truncated,
+        }
+    }
+
+    fn label(self) -> String {
+        if self.truncated {
+            format!("{} 件以上", self.docs)
+        } else {
+            format!("{} 件", self.docs)
+        }
+    }
+}
+
+/// 検索で何も当たらなかったときの文。書類がないのか、語に当たらなかったのかを分ける（#352）。
+/// 一覧をまだ読めていなければ `count` は `None`。
+pub fn no_hits_text(query: &str, count: Option<DocCount>) -> String {
+    match count {
+        Some(count) if count.docs == 0 => {
+            "書類がまだないので、検索しても見つかりません。".to_owned()
+        }
+        Some(count) => format!(
+            "「{query}」に当たる書類はありません（{}の書類を探しました）。",
+            count.label()
+        ),
+        None => format!("「{query}」に当たる書類はありません。"),
+    }
+}
+
+/// 検索で当たった数の見出し。
+pub fn hits_text(hits: usize, truncated: bool) -> String {
+    if truncated {
+        format!("{hits} 件以上が当たりました")
+    } else {
+        format!("{hits} 件が当たりました")
+    }
+}
+
+/// 書類を開いていないときに、右（スマホでは下）に出す文。画面の向きに関わらず読めるよう、
+/// 「左から」とは書かない。書類がなければ作る道だけを出す（#344）。
+pub fn idle_text(count: Option<DocCount>) -> &'static str {
+    match count {
+        Some(count) if count.docs == 0 => {
+            "書類はまだありません。「＋ 書類を作る」から最初の書類を作れます。"
+        }
+        _ => "一覧から書類を選ぶか、「＋ 書類を作る」から作ってください。",
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
     use deck_api::{ProjectId, Timestamp, VaultEntry, VaultMissingLink};
 
     use super::*;
+
+    #[test]
+    fn empty_texts_tell_no_docs_from_no_hits() {
+        let none = DocCount {
+            docs: 0,
+            truncated: false,
+        };
+        let some = DocCount {
+            docs: 12,
+            truncated: false,
+        };
+        let many = DocCount {
+            docs: 500,
+            truncated: true,
+        };
+        assert_eq!(
+            no_hits_text("Cargo", Some(none)),
+            "書類がまだないので、検索しても見つかりません。"
+        );
+        assert_eq!(
+            no_hits_text("Cargo", Some(some)),
+            "「Cargo」に当たる書類はありません（12 件の書類を探しました）。"
+        );
+        assert!(no_hits_text("Cargo", Some(many)).contains("500 件以上"));
+        assert_eq!(
+            no_hits_text("Cargo", None),
+            "「Cargo」に当たる書類はありません。"
+        );
+        assert_eq!(hits_text(3, false), "3 件が当たりました");
+        assert!(!idle_text(Some(none)).contains("左"));
+        assert!(!idle_text(Some(some)).contains("左"));
+        assert!(idle_text(Some(none)).starts_with("書類はまだありません"));
+    }
 
     fn entry(path: &str, tracks: &[&str]) -> VaultEntry {
         VaultEntry {
