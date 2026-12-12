@@ -212,8 +212,51 @@ fn only_a_pr_of_an_adopted_track_passes() {
     }
     let mut archived = state(vec![session()]);
     archived.tracks[0].archived_at = Some(archived.tracks[0].updated_at);
-    assert!(check(&archived, &pr).unwrap_err().contains("しまった"));
+    let error = check(&archived, &pr).unwrap_err();
+    assert!(error.contains("Track につながっていない"), "{error}");
     let mut none = state(vec![session()]);
     none.tracks.clear();
-    assert!(check(&none, &pr).unwrap_err().contains("Track"));
+    let error = check(&none, &pr).unwrap_err();
+    assert!(error.contains("Track につながっていない"), "{error}");
+}
+
+/// PR を手でつないだ Track と、作業の Issue の Track が別なら、どちらも採用済みのときだけ通す。
+#[test]
+fn every_track_of_the_pr_must_be_adopted() {
+    let session = || session("s", "/ws/a", true, SessionRole::Work);
+    let pr = pr(10, "feature/a", false);
+    let mut other = track(Column::Idea);
+    other.id = TrackId("u".into());
+    other.title = "PR を手でつないだ".into();
+    other.links = vec![TrackLink {
+        item: TrackItem::Pr(GitHubItem::new(repo(), IssueNumber(10))),
+        origin: LinkOrigin::Manual,
+    }];
+    let mut state = state(vec![session()]);
+    state.tracks.push(other.clone());
+    let error = check(&state, &pr).unwrap_err();
+    assert!(error.contains("PR を手でつないだ"), "{error}");
+    state.tracks[1].column = Column::InProgress;
+    assert_eq!(check(&state, &pr), Ok(()));
+}
+
+/// リポジトリの名前の大文字小文字が違っても、つないだ PR の Track を見落とさない。
+#[test]
+fn the_repo_name_is_compared_without_case() {
+    let session = || session("s", "/ws/a", true, SessionRole::Work);
+    let mut state = state(vec![session()]);
+    let mut upper = track(Column::Idea);
+    upper.id = TrackId("u".into());
+    upper.links = vec![TrackLink {
+        item: TrackItem::Pr(GitHubItem::new(
+            RepoRef {
+                owner: "O".into(),
+                name: "R".into(),
+            },
+            IssueNumber(10),
+        )),
+        origin: LinkOrigin::Manual,
+    }];
+    state.tracks.push(upper);
+    assert!(check(&state, &pr(10, "feature/a", false)).is_err());
 }

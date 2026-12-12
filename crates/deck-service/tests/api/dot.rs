@@ -581,14 +581,27 @@ async fn dot_writes_run_directly_by_default() {
     for column in ["in_progress", "preview"] {
         let skip = serde_json::json!({ "track": track, "column": column });
         let (is_error, text) = tool(&app, "project-p", "move_track", skip).await;
-        assert!(is_error, "{column}: {text}");
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
     }
     for column in ["todo", "in_progress", "preview"] {
         let new = serde_json::json!({ "title": "採用済みにしたい", "column": column });
         let (is_error, text) = tool(&app, "project-p", "create_track", new).await;
-        assert!(is_error, "{column}: {text}");
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
     }
-    assert_eq!(h.state().await.tracks.len(), count + 1);
+    // Done から開き直すのも採用と同じ。
+    let done = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "済み", "column": "done" }),
+    )
+    .await;
+    let done = done["track"]["id"].as_str().unwrap().to_string();
+    for column in ["todo", "in_progress", "preview"] {
+        let reopen = serde_json::json!({ "track": done, "column": column });
+        let (is_error, text) = tool(&app, "project-p", "move_track", reopen).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    assert_eq!(h.state().await.tracks.len(), count + 2);
     assert_eq!(
         card_by_id(&h.state().await, &track).track.column,
         Column::Idea
@@ -731,6 +744,13 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
     assert_eq!(again["status"], "done");
     assert_eq!(again["issue"]["number"], number.0);
     assert_eq!(h.github.state().issues.len(), 1);
+
+    // 利用者が採用した Track に足す Issue は、その作業の採用でもあるので、設定が自動でも承認を挟む。
+    adopt(&h, &track, "adopt").await;
+    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let reply = written(&app, "create_issue", more).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    assert_eq!(h.github.state().issues.len(), 1, "承認までは作らない");
 }
 
 /// dot の質問の答えの知らせ。

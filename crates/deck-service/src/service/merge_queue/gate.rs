@@ -5,8 +5,8 @@
 //! セッションのブランチから出た PR だけにする：
 //!
 //! - head が同じリポジトリにある（fork でない）。
-//! - PR がつながる Track を、利用者が Deck で採用している（列が Todo・作業中・Preview）。Idea の Track、
-//!   しまった Track、Track のない PR は通さない。Idea から上げられるのは利用者だけ（画面・HTTP の
+//! - PR がつながる Track を、利用者が Deck で採用している（列が Todo・作業中・Preview）。Idea・Done の
+//!   Track、Track のない PR は通さない（しまった Track は数えない）。つながる Track が複数なら全部を見る。Idea から上げられるのは利用者だけ（画面・HTTP の
 //!   Track の更新）で、bot は Idea から上げることも Idea 以外に作ることもできず（`dot_writes.rs`）、
 //!   GitHub の Status も Track の列を動かさない（`board_sync.rs`）。なので列が、利用者が採用した印になる。
 //!   Deck の外で作られた Track（GitHub から取り込んだもの）も、利用者が採用した時点で通る（#319 の
@@ -27,10 +27,12 @@ use std::sync::Arc;
 
 use deck_api::{AgentSession, BindingTarget, Column, GitHubItem, IssueNumber, Ownership, RepoRef};
 use deck_api::{SessionRole, WorkRef};
+use deck_api::{Track, TrackItem};
 use deck_sources::QueuePr;
 use deck_store::StoredState;
 
-use super::notices::{track_of, works_of_pr};
+use super::notices::works_of_pr;
+use crate::service::dot_writes::same_repo;
 
 /// 自動の流れに入れてよい PR かを決める。だめなら理由を返す。本物は [`deck_pr`] を
 /// [`session_branch`] で呼ぶ（[`default_gate`]）。テストは差し替える。
@@ -61,25 +63,23 @@ pub(crate) fn deck_pr(
     }
     let item = GitHubItem::new(repo.clone(), IssueNumber(pr.number));
     let works: Vec<&WorkRef> = works_of_pr(state, &item).collect();
-    let track = track_of(state, &item);
-    match track {
-        None => return Err("Track につながっていない PR".into()),
-        Some(t) if t.archived_at.is_some() => return Err("しまった Track の PR".into()),
-        Some(t) if !adopted(t.column) => {
-            return Err(format!(
-                "Track「{}」が採用の列（Todo・作業中・Preview）にない PR",
-                t.title
-            ));
-        }
-        Some(_) => {}
+    let tracks = tracks_of_pr(state, &item, &works);
+    if tracks.is_empty() {
+        return Err("Track につながっていない PR".into());
     }
-    let track = track.map(|t| &t.id);
+    // PR を手でつないだ Track と、作業の Issue の Track が別のときは、どれも採用済みのときだけ通す。
+    if let Some(t) = tracks.iter().find(|t| !adopted(t.column)) {
+        return Err(format!(
+            "Track「{}」が採用の列（Todo・作業中・Preview）にない PR",
+            t.title
+        ));
+    }
     let bound: Vec<&AgentSession> = state
         .bindings
         .iter()
         .filter(|b| match &b.target {
             BindingTarget::Work(work) => works.contains(&work),
-            BindingTarget::Track(id) => Some(id) == track,
+            BindingTarget::Track(id) => tracks.iter().any(|t| &t.id == id),
             BindingTarget::Project(_) => false,
         })
         .filter_map(|b| state.sessions.iter().find(|s| s.id == b.session))
@@ -99,6 +99,30 @@ pub(crate) fn deck_pr(
         "head のブランチ {} が、つながっている Deck の作業セッションのブランチではない PR",
         pr.head_branch
     ))
+}
+
+/// PR がつながる Track（PR をつないだもの、PR の作業の Issue をつないだもの）。しまった Track は
+/// 保存の状態に入らないので数えない。リポジトリの名前は大文字小文字を区別しない。
+fn tracks_of_pr<'a>(state: &'a StoredState, pr: &GitHubItem, works: &[&WorkRef]) -> Vec<&'a Track> {
+    let linked =
+        |item: &GitHubItem| same_repo(item.repo(), pr.repo()) && item.number() == pr.number();
+    let of_work = |item: &GitHubItem| {
+        works
+            .iter()
+            .any(|w| same_repo(item.repo(), &w.repo) && item.number() == w.issue)
+    };
+    state
+        .tracks
+        .iter()
+        .filter(|t| t.archived_at.is_none())
+        .filter(|t| {
+            t.links.iter().any(|link| match &link.item {
+                TrackItem::Pr(item) => linked(item),
+                TrackItem::Issue(item) => of_work(item),
+                TrackItem::Doc(_) => false,
+            })
+        })
+        .collect()
 }
 
 /// 利用者が Deck で採用した Track の列。Done は終わった Track で、自動の流れには入れない。
