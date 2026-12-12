@@ -1,7 +1,9 @@
 //! 「モデルと推論」のタブ。役割ごとの既定を読み、企画ごとの指定を保存し、セッションが実際に使っている
-//! 値を出す。選択肢はサービスの応答（`GET /v2/agent-defaults`）から作る。
+//! 値を出す。選択肢はサービスの応答（`GET /v2/agent-defaults`）から作る。企画ごとのハーネス（#296、
+//! `GET /v2/harnesses`）もここで選ぶ。
 
-use deck_api::{AgentDefaults, ProjectId, SettingsTarget};
+use crate::view::load::Loaded;
+use deck_api::{AgentDefaults, HarnessesResponse, ProjectId, SettingsTarget};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -14,6 +16,7 @@ use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, Secti
 #[component]
 pub fn ModelsPage(shared: Shared) -> impl IntoView {
     let defaults = load(client::fetch_agent_defaults);
+    let harnesses = load(client::fetch_harnesses);
     let projects = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref().map_or_else(Vec::new, |s| {
@@ -103,6 +106,29 @@ pub fn ModelsPage(shared: Shared) -> impl IntoView {
                                     key=|project| project.clone()
                                     children=move |(id, name)| {
                                         view! { <ProjectRow shared=shared values=values id=id name=name /> }
+                                    }
+                                />
+                            </ul>
+                        </section>
+                        <section class="card" aria-label="企画のハーネス">
+                            <SectionTitle>"企画のハーネス"</SectionTitle>
+                            <p class="hint">
+                                "作業セッションと独立レビューの指示に足すもの・プラグイン・既定のモデルなどを、AI の構成の別リポジトリに置いたハーネスに付け替えます。安全の決まりは変わりません。保存しても動いているセッションは変わらず、このあと起動する作業セッションから効きます。"
+                            </p>
+                            {move || {
+                                harnesses.error.get().map(|error| {
+                                    view! { <Notice kind=NoticeKind::Error>{format!("ハーネスを取得できません：{error}")}</Notice> }
+                                })
+                            }}
+                            <Show when=move || harnesses.data.with(|h| h.as_ref().is_some_and(|h| h.choices.is_empty() && h.selected.is_empty()))>
+                                <p class="weak">"選べるハーネスはありません。すべての企画が組み込みのハーネスで動きます。"</p>
+                            </Show>
+                            <ul class="cards">
+                                <For
+                                    each=move || projects.get()
+                                    key=|project| project.clone()
+                                    children=move |(id, name)| {
+                                        view! { <HarnessRow harnesses=harnesses id=id name=name /> }
                                     }
                                 />
                             </ul>
@@ -242,6 +268,103 @@ fn ProjectRow(
                                         let on = current.effort == Some(effort);
                                         view! {
                                             <option value=effort.as_str() prop:selected=on>{effort.as_str()}</option>
+                                        }
+                                    })
+                                    .collect_view()}
+                            }
+                        }}
+                    </select>
+                </label>
+                <button
+                    type="button"
+                    disabled=move || busy.get() || shown.get() == saved.get()
+                    on:click=save
+                >
+                    {move || if busy.get() { "保存中…" } else { "保存" }}
+                </button>
+                {move || saved_note.get().then(|| view! { <span class="hint" role="status">"保存しました"</span> })}
+            </div>
+            {move || {
+                error.get().map(|error| {
+                    view! { <Notice kind=NoticeKind::Error>{format!("保存できません：{error}")}</Notice> }
+                })
+            }}
+        </li>
+    }
+}
+
+/// 企画1件のハーネス。直していない間は、保存してある値を追いかける。
+#[component]
+fn HarnessRow(harnesses: Loaded<HarnessesResponse>, id: ProjectId, name: String) -> impl IntoView {
+    let saved = Memo::new({
+        let id = id.clone();
+        move |_| {
+            harnesses
+                .data
+                .with(|h| h.as_ref().and_then(|h| models::selected_harness(h, &id)))
+        }
+    });
+    let edit = RwSignal::new(None::<Option<deck_api::HarnessRef>>);
+    let shown = Memo::new(move |_| edit.get().unwrap_or_else(|| saved.get()));
+    let options = Memo::new(move |_| {
+        let current = shown.get();
+        harnesses.data.with(|h| {
+            h.as_ref()
+                .map(|h| models::harness_options(h, current.as_ref()))
+                .unwrap_or_default()
+        })
+    });
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved_note = RwSignal::new(false);
+
+    let save = move |_| {
+        let project = id.clone();
+        let harness = shown.get_untracked();
+        busy.set(true);
+        error.set(None);
+        saved_note.set(false);
+        spawn_local(async move {
+            match client::set_project_harness(project, harness).await {
+                Ok(response) => {
+                    harnesses.data.try_set(Some(response));
+                    edit.try_set(None);
+                    saved_note.try_set(true);
+                }
+                Err(e) => {
+                    error.try_set(Some(e.to_string()));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+
+    view! {
+        <li>
+            <p>{name.clone()}</p>
+            <div class="reading-row">
+                <label class="meta">
+                    "ハーネス "
+                    <select
+                        aria-label=format!("{name} のハーネス")
+                        on:change=move |ev| {
+                            let value = event_target_value(&ev);
+                            let next = options.with_untracked(|o| models::parse_harness(o, &value));
+                            edit.set(Some(next));
+                            saved_note.set(false);
+                        }
+                    >
+                        {move || {
+                            let current = shown.get();
+                            view! {
+                                <option value="" prop:selected=current.is_none()>{models::BUILT_IN_HARNESS}</option>
+                                {options
+                                    .get()
+                                    .into_iter()
+                                    .map(|option| {
+                                        let on = current.as_ref() == Some(&option.harness);
+                                        view! {
+                                            <option value=option.value prop:selected=on>{option.label}</option>
                                         }
                                     })
                                     .collect_view()}
