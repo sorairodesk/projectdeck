@@ -86,6 +86,7 @@ mod settle;
 mod state;
 mod thread_chat;
 mod threads;
+mod todo_notice;
 mod track_order;
 mod tracks;
 mod ui_pick;
@@ -184,6 +185,8 @@ pub struct Service {
     pub(crate) dot_settings: DotSettings,
     /// dot が始めた・送った作業のセッション。ほかのロックを持ったまま取ってよい。
     pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
+    /// Todo の Track を dot に知らせた印（`todo_notice.rs`）。ほかのロックを持ったまま取ってよい。
+    todo_notices: Mutex<todo_notice::TodoNotices>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -603,6 +606,7 @@ impl Service {
             runtime: Mutex::new(deps.runtime),
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
+            todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,

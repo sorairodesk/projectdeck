@@ -3372,3 +3372,61 @@ async fn dot_write_approved_with_edits_runs_the_edited_text_only() {
     assert!(told[0].1.contains("修正して承認"), "{told:?}");
     assert!(told[0].1.contains("直した本文"), "{told:?}");
 }
+
+/// dot に送った Todo の知らせ（起こしたときの最初の指示も含む）。
+fn todo_notices(h: &Harness) -> Vec<String> {
+    const HEAD: &str = "［Deck からの Todo の知らせ］";
+    h.runtime
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCall::Send { text, .. } if text.contains(HEAD) => Some(text),
+            RuntimeCall::Start(spec)
+                if spec.prompt.as_deref().is_some_and(|p| p.contains(HEAD)) =>
+            {
+                spec.prompt
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 1).track.column, Column::Todo);
+
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("2 件"), "{}", sent[0]);
+
+    // 同じ Track は、間隔をあけても知らせ直さない。
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1);
+
+    // 6時間たっても始まっていなければ、もう一度知らせる。
+    h.advance(6 * 60 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 2);
+
+    // Todo が空なら起こさない。
+    for (issue, k) in [(1, "i1"), (2, "i2")] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let idea = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(k)
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    }
+    h.advance(7 * 60 * 60);
+    let calls = h.runtime.calls().len();
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+    assert_eq!(todo_notices(&h).len(), 2);
+}
