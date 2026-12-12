@@ -738,6 +738,47 @@ print(sum(1 for s in sessions
 ' <<<"$body" 2>/dev/null || echo unknown
 }
 
+# 版の切り替えの前のドレイン（docs/release-switch.md の「ターンの切れ目で切り替える」）。今の版の
+# /v2/drain を使う。この API を持たない古い版では使えない（使えるかは auto_drain_supported で見る）。
+auto_drain() { # start <秒> | stop
+    local api
+    api="$(active_target api)"
+    [ -n "$api" ] || return 1
+    case "$1" in
+        start) curl_api -fsS -m 10 -o /dev/null -X POST -H 'Content-Type: application/json' \
+            -d "{\"secs\":$2}" "http://$api/v2/drain" ;;
+        stop) curl_api -fsS -m 10 -o /dev/null -X DELETE "http://$api/v2/drain" ;;
+    esac
+}
+
+auto_drain_supported() {
+    local api
+    api="$(active_target api)"
+    [ -n "$api" ] && curl_api -fsS -m 10 -o /dev/null "http://$api/v2/drain" 2>/dev/null
+}
+
+# その版のハーネスで小さなエージェントを1つ起こし、1ターンを終えられるかを見る（deck-service
+# --agent-check。docs/release-switch.md の「エージェントで確かめる」）。版のサービスと同じ環境（unit の
+# Environment）で動かす。DECK_AGENT_CHECK=0 で飛ばす。
+auto_agent_check() { # <版> <設定>
+    if [ "${DECK_AGENT_CHECK:-1}" = 0 ]; then
+        say "エージェントの確かめを飛ばす（DECK_AGENT_CHECK=0）"
+        return 0
+    fi
+    local rel line env_of_unit=()
+    rel="$(release_dir "$1")"
+    while IFS= read -r line; do
+        [ -n "$line" ] && env_of_unit+=("$line")
+    done < <(systemctl --user show -p Environment --value "deck-service@$1.service" 2>/dev/null | tr ' ' '\n')
+    ((${#env_of_unit[@]})) || env_of_unit=("PATH=$PATH")
+    local pass=(HOME="$HOME" LANG="${LANG:-C.UTF-8}")
+    [ -n "${USER:-}" ] && pass+=(USER="$USER")
+    [ -n "${XDG_RUNTIME_DIR:-}" ] && pass+=(XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR")
+    [ -n "${DECK_AGENT_CHECK_MODEL+x}" ] && pass+=(DECK_AGENT_CHECK_MODEL="$DECK_AGENT_CHECK_MODEL")
+    [ -n "${DECK_AGENT_CHECK_TIMEOUT:-}" ] && pass+=(DECK_AGENT_CHECK_TIMEOUT="$DECK_AGENT_CHECK_TIMEOUT")
+    env -i "${pass[@]}" "${env_of_unit[@]}" "$rel/bin/deck-service" --agent-check "$2"
+}
+
 # releases/ から、その commit で作った版の名前を探す。
 auto_release_of() { # <commit>
     python3 -I - "$DECK_HOME/releases" "$1" <<'PY'
@@ -781,6 +822,9 @@ cmd_auto() {
     branch="${DECK_AUTO_BRANCH:-main}"
     hours="${DECK_AUTO_BUSY_HOURS:-6}"
     [[ "$hours" =~ ^[0-9]+$ ]] || die "DECK_AUTO_BUSY_HOURS は 0 以上の整数にする: $hours"
+    local drain_minutes="${DECK_AUTO_DRAIN_MINUTES:-30}"
+    [[ "$drain_minutes" =~ ^[0-9]+$ ]] && ((drain_minutes <= 300)) ||
+        die "DECK_AUTO_DRAIN_MINUTES は 0 から 300 までの整数にする: $drain_minutes"
 
     current="$(active_field version)"
     [ -n "$current" ] || die "今の版がない（$DECK_HOME/active.json）。最初の版は手で入れる"
@@ -822,10 +866,17 @@ cmd_auto() {
     fi
     local short="${commit:0:7}"
 
-    # 切り替えで止めないように、作業中のセッションがある間（と、状態を読めない間）は待つ。待っている間に
-    # main が進めば、新しい commit で作る。
+    # 今の版がドレインを使えるなら、作業中のセッションがあっても版を作って確かめ、切り替えの直前に
+    # ドレインで新しいターンをためて、作業中のターンが終わるのを待つ（auto_drain_until_quiet）。
+    # DECK_AUTO_DRAIN_MINUTES=0 なら使わない。
+    local drain=0
+    if ((drain_minutes > 0)) && auto_drain_supported; then drain=1; fi
+
+    # ドレインを使えない版では、切り替えで止めないように、作業中のセッションがある間（と、状態を読めない
+    # 間）は待つ。待っている間に main が進めば、新しい commit で作る。
     auto_wait_if_busy() {
         local busy since="" told="" what
+        [ "$drain" = 1 ] && return 1
         busy="$(auto_busy_sessions)"
         [ "$busy" = 0 ] && return 1
         # main が進んでも、待ち続けている間は待ち始めの時刻を引き継ぐ。
@@ -845,6 +896,33 @@ cmd_auto() {
     }
     auto_wait_if_busy && return 0
     tries=$((tries + 1))
+
+    # ドレインに入り、作業中のターンが終わるのを待つ。上限を過ぎたら、いままでどおり割り込んで切り替える
+    # （次の版が同じ会話を --resume で続ける）。ドレインはこの関数を抜けるとき（切り替えに失敗したときも）
+    # 解く。切り替えに成功すれば、前の版と一緒に終わる。
+    auto_drain_until_quiet() {
+        local busy waited_from=$SECONDS until
+        busy="$(auto_busy_sessions)"
+        [ "$busy" = 0 ] && return 0
+        if ! auto_drain start $((drain_minutes * 60 + 600)); then
+            auto_record "$commit" busy "ドレインに入れない" "tries=$((tries - 1))"
+            say "今の版をドレインに入れられないので、$short への切り替えを次の回に回す"
+            return 1
+        fi
+        trap 'auto_drain stop || true' EXIT
+        say "ドレインに入った: 作業中のセッション $busy 個のターンが終わるのを待つ（上限 $drain_minutes 分。新しいターンはためて、切り替えのあとに渡す）"
+        until=$((SECONDS + drain_minutes * 60))
+        while ((SECONDS < until)); do
+            sleep "${DECK_AUTO_DRAIN_POLL:-10}"
+            busy="$(auto_busy_sessions)"
+            if [ "$busy" = 0 ]; then
+                say "作業中のターンが終わった（$((SECONDS - waited_from)) 秒待った）"
+                return 0
+            fi
+        done
+        say "上限の $drain_minutes 分を過ぎても作業中のセッションがある（$busy）。割り込んで切り替える（次の版が同じ会話を続ける）"
+        return 0
+    }
 
     git -C "$source" checkout -q --detach "$commit" 9>&- 8>&-
     git -C "$source" clean -qfdx -e target 9>&- 8>&- || true
@@ -882,6 +960,9 @@ cmd_auto() {
             { rm -rf "$kept"; auto_fail "戻せるかを確かめる" "この版で開いた保存先を今の版 $current で開けない（古い版で読めない形の変更）。手で切り替える" blocked; }
     fi
     rm -rf "$kept"
+    # その版のハーネスでエージェントを起こせるか（切り替える前に。起こせない版には切り替えない）。
+    auto_agent_check "$version" "$(base_config)" >>"$log" 2>&1 9>&- 8>&- ||
+        auto_fail "エージェントで確かめる" "小さなエージェントが1ターンを終えられない" failed
 
     # 確かめている間に作業が始まっていたら、次の回に回す（次の回は作った版を使い回し、確かめ直す）。
     auto_wait_if_busy && return 0
@@ -890,6 +971,11 @@ cmd_auto() {
     # いれば、次の回に回す。
     flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
     auto_wait_if_busy && return 0
+    if [ "$drain" = 1 ]; then
+        auto_drain_until_quiet || return 0
+        # ドレインで待っている間に、バックアップがロックを取っていれば待つ。
+        flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || { say "切り替えのロックが空かないので次に回す"; return 0; }
+    fi
     if ! DECK_DETACHED=1 "$0" switch "$version" >>"$log" 2>&1 9>&- 8>&-; then
         if ! auto_entry_answers "$(active_field version)" 60 >>"$log" 2>&1; then
             auto_record "$commit" failed "切り替えに失敗し、本番が答えない" "version=$version" "tries=$tries"
@@ -898,14 +984,23 @@ cmd_auto() {
         fi
         auto_fail "切り替える" "切り替えられなかった（$(active_field version) で動いている）" failed
     fi
+    # 前の版は止まり、ドレインも一緒に終わった。
+    trap - EXIT
     sleep "${DECK_AUTO_SETTLE:-30}"
+    # 入口が答え、切り替えた版の環境で小さなエージェントが1ターンを終えられるか。どちらかが駄目なら戻す。
+    local broken=""
     if ! auto_entry_answers "$version" 60 >>"$log" 2>&1; then
+        broken="入口が答えない"
+    elif ! auto_agent_check "$version" "$rel/config.json" >>"$log" 2>&1 9>&- 8>&-; then
+        broken="小さなエージェントが1ターンを終えられない"
+    fi
+    if [ -n "$broken" ]; then
         flock -w 900 "$DECK_HOME/.lock" true 9>&- 8>&- || true
         if DECK_DETACHED=1 "$0" rollback >>"$log" 2>&1 9>&- 8>&- && auto_entry_answers "$current" 60 >>"$log" 2>&1; then
-            auto_fail "切り替えたあとに確かめる" "入口が答えないので $current に戻した" failed final
+            auto_fail "切り替えたあとに確かめる" "${broken}ので $current に戻した" failed final
         fi
         auto_record "$commit" failed "戻せなかった" "version=$version" "tries=$tries"
-        auto_notify "本番が答えていません" "$version に切り替えたあと入口が答えず、$current へ戻しても答えない。手で見てください（deckctl status、記録: $log）"
+        auto_notify "本番が答えていません" "$version に切り替えたあと${broken}ので $current へ戻したが、入口が答えない。手で見てください（deckctl status、記録: $log）"
         exit 1
     fi
     auto_record "$commit" ok "$version" "version=$version"

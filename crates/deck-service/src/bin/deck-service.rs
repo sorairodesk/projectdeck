@@ -12,6 +12,11 @@
 //! 注意は `deck-service: 注意: …` として標準エラーに出して起動し、断るものが1つでもあれば全部を出して
 //! 何も始めずに止まる（`--standby` でも同じ）。`deck-service --check <設定.json>` は調べた結果だけを出し、
 //! 断るものがあれば 0 以外で終わる（何も起こさない）。
+//!
+//! `deck-service --agent-check <設定.json>` は、この版のハーネスで小さなエージェントを1つ起こし、1ターンを
+//! 終えられるかだけを見る（`deck_agent::run_agent_check`。待ち受けも保存もしない）。通らなければ 0 以外で
+//! 終わる。`deploy/deckctl` が切り替えの前とあとに呼び、あとで通らなければ前の版へ戻す。モデルは
+//! `DECK_AGENT_CHECK_MODEL`（既定 haiku）、待つ長さは `DECK_AGENT_CHECK_TIMEOUT`（秒、既定 180）。
 
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -19,7 +24,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deck_agent::{
-    ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, ProcessCliLauncher, ProcessPool,
+    AgentCheck, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, DEFAULT_AGENT_CHECK_TIMEOUT,
+    ProcessCliLauncher, ProcessPool, run_agent_check,
 };
 use deck_api::HostId;
 use deck_service::{
@@ -37,7 +43,39 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::task::JoinSet;
 
-const USAGE: &str = "使い方: deck-service [--standby] <設定.json>（起動）、deck-service --check <設定.json>（危ない設定を調べるだけ）、deck-service --features（この版が読める形の名前を出す）";
+const USAGE: &str = "使い方: deck-service [--standby] <設定.json>（起動）、deck-service --check <設定.json>（危ない設定を調べるだけ）、deck-service --agent-check <設定.json>（小さなエージェントで版を確かめる）、deck-service --features（この版が読める形の名前を出す）";
+
+/// `--agent-check` の作業フォルダ（data_dir の下）。外のセッションの一覧にも出さない。
+const AGENT_CHECK_DIR: &str = "agent-check";
+
+/// 小さなエージェントで、この版がエージェントを起こして1ターンを終えられるかを見る。
+fn agent_check(path: &Path) -> Result<(), Box<dyn Error>> {
+    let config = FileConfig::load(path)?;
+    let model = std::env::var("DECK_AGENT_CHECK_MODEL").unwrap_or_else(|_| "haiku".into());
+    let timeout = match std::env::var("DECK_AGENT_CHECK_TIMEOUT") {
+        Ok(secs) => Duration::from_secs(
+            secs.parse()
+                .map_err(|_| format!("DECK_AGENT_CHECK_TIMEOUT は秒の数: {secs}"))?,
+        ),
+        Err(_) => DEFAULT_AGENT_CHECK_TIMEOUT,
+    };
+    let check = AgentCheck {
+        cwd: config.service().data_dir.join(AGENT_CHECK_DIR),
+        model: (!model.is_empty()).then_some(model),
+        timeout,
+    };
+    let report = run_agent_check(
+        ProcessCliLauncher::default(),
+        HostId(config.host_id.clone()),
+        &check,
+    )?;
+    println!(
+        "エージェントの確かめが通った（{:.1}秒）: {}",
+        report.elapsed.as_secs_f64(),
+        report.reply
+    );
+    Ok(())
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -47,6 +85,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if args.len() == 1 && args[0] == "--features" {
         println!("{PROXY_V1_FEATURE}");
         return Ok(());
+    }
+    if args.len() == 2 && args[0] == "--agent-check" {
+        return agent_check(Path::new(&args[1]));
     }
     let standby = args.first().is_some_and(|arg| arg == "--standby");
     let check = !standby && args.first().is_some_and(|arg| arg == "--check");
@@ -144,9 +185,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // Claude Duet の窓口の会話も、外のセッションの一覧に出さない。
     let duet = config.duet_gateway();
     let exclusions = config.exclusions(Path::new(&home)).with_dirs(
-        [draft_dir.clone(), review_dir.clone(), judge_dir]
-            .into_iter()
-            .chain(duet.iter().map(|d| d.dir.clone())),
+        [
+            draft_dir.clone(),
+            review_dir.clone(),
+            judge_dir,
+            settings.data_dir.join(AGENT_CHECK_DIR),
+        ]
+        .into_iter()
+        .chain(duet.iter().map(|d| d.dir.clone())),
     );
     let transcripts = Arc::new(TranscriptReader::for_home(&home).with_exclusions(exclusions));
     let projects: Vec<_> = config

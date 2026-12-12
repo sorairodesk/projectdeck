@@ -71,6 +71,7 @@ pub use service::{
 };
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
+pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
