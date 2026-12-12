@@ -348,11 +348,121 @@ async fn restart_forgets_processes_of_the_previous_run() {
     let state = h.state().await;
     assert_eq!(state.sessions[0].state, SessionState::Unknown);
     assert_eq!(state.sessions[0].freshness, Freshness::Unobserved);
-    assert!(state.attention.is_empty());
+    // 答えられなくなった権限の確認の代わりに、再開の判断待ちだけが残る（#331）。
+    let ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(ids, ["restart-perm:a-1"]);
     let close = Request::post("/v2/sessions/old/close")
         .body(Body::empty())
         .unwrap();
     read::<SessionResponse>(h.raw(close).await).await;
+    // セッションを閉じたら、再開の判断待ちも閉じる。
+    assert!(h.state().await.attention.is_empty());
+}
+
+/// 再起動で答えられなくなった権限の確認は、失効で閉じ、代わりに再開の判断待ちを出す（#331）。再開を選ぶと
+/// 同じ会話を起こし直して知らせる。別の道で起き直したら、再開の判断待ちは失効で閉じる。
+#[tokio::test]
+async fn a_permission_lost_by_a_restart_is_offered_again_as_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = MemoryStore::default();
+    let mut events = Vec::new();
+    for id in ["asked", "other"] {
+        let mut owned = session(id, SessionState::WaitingPermission);
+        owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        owned.role = Some(SessionRole::Work);
+        owned.cwd = Some(dir.path().display().to_string());
+        events.push(DeckEvent::SessionUpdated(owned));
+    }
+    events.push(DeckEvent::AttentionOpened(permission("p1", "asked")));
+    events.push(DeckEvent::AttentionOpened(permission("p2", "other")));
+    store.commit(at(T0), events).unwrap();
+    let h = harness_with(store);
+
+    let state = h.state().await;
+    let ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let ask = state
+        .attention
+        .iter()
+        .find(|a| a.id.0 == "restart-perm:a-p1")
+        .expect("再開の判断待ちを出す");
+    assert_eq!(ask.replaces, Some(AttentionId("a-p1".into())));
+    assert_eq!(ask.session, Some(SessionId("asked".into())));
+    assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let old = closed.items.iter().find(|a| a.id.0 == "a-p1").unwrap();
+    assert_eq!(old.status, AttentionStatus::Dismissed);
+    assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
+
+    // 再開を選ぶと、同じ会話を起こし直して、止まったことを知らせる。
+    let choice = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    let answered: AttentionItem = read(answer(&h, &ask.id, choice, "k1").await).await;
+    assert_eq!(answered.status, AttentionStatus::Answered);
+    let asked = SessionId("asked".into());
+    assert!(h.runtime.calls().iter().any(|c| matches!(
+        c,
+        RuntimeCall::Start(spec) if spec.start == StartFrom::Resume(asked.clone())
+    )));
+    let sent = h.sent_to(&asked);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("権限の確認"), "{}", sent[0]);
+
+    // もう1つのセッションは、利用者が送って起き直したので、再開の判断待ちは失効で閉じる。
+    let path = "/v2/sessions/other/messages";
+    let _: SendOutcome = read(h.post(path, &say("続きをお願い", "r1")).await).await;
+    let state = h.state().await;
+    assert!(state.attention.is_empty(), "{:?}", state.attention);
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let gone = closed
+        .items
+        .iter()
+        .find(|a| a.id.0 == "restart-perm:a-p2")
+        .unwrap();
+    assert_eq!(gone.resolution, Some(AttentionResolution::Superseded));
+}
+
+/// 再開を選んでも起こし直せなかったら、理由を添えて同じ判断待ちを出し直す（選び直せるように）。
+#[tokio::test]
+async fn a_resume_that_fails_is_offered_again_with_the_reason() {
+    let mut store = MemoryStore::default();
+    let mut owned = session("gone", SessionState::WaitingPermission);
+    owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+    owned.role = Some(SessionRole::Work);
+    owned.cwd = Some("/nonexistent/deck-test-gone".into());
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(owned),
+                DeckEvent::AttentionOpened(permission("p1", "gone")),
+            ],
+        )
+        .unwrap();
+    let h = harness_with(store);
+    let ask = h.state().await.attention.remove(0);
+    let choice = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    error(
+        answer(&h, &ask.id, choice, "k1").await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    let state = h.state().await;
+    assert_eq!(state.attention.len(), 1, "{:?}", state.attention);
+    let again = &state.attention[0];
+    assert!(
+        again.id.0.starts_with("restart-perm:a-p1~"),
+        "{}",
+        again.id.0
+    );
+    assert_eq!(again.replaces, Some(ask.id.clone()));
+    assert!(again.ask.contains("再開できませんでした"), "{}", again.ask);
+    assert_eq!(again.ask.matches("止まった確認").count(), 1);
 }
 
 /// 本番の入れ替え（サービスを止める）で閉じたセッションは、終わりではなく前の実行のもの（未確認）として

@@ -78,12 +78,14 @@ mod harness;
 mod lane_lock;
 mod projects;
 mod reports;
+mod restart_permission;
 mod revive;
 mod said;
 mod send_queue;
 mod sessions;
 mod settings;
 mod settle;
+mod stall_watch;
 mod state;
 mod thread_chat;
 mod threads;
@@ -188,6 +190,8 @@ pub struct Service {
     pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
     /// Todo の Track を dot に知らせた印（`todo_notice.rs`）。ほかのロックを持ったまま取ってよい。
     todo_notices: Mutex<todo_notice::TodoNotices>,
+    /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
+    stall_watch: Mutex<stall_watch::StallWatch>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -610,6 +614,7 @@ impl Service {
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
+            stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,
@@ -692,19 +697,46 @@ impl Service {
 
     fn forget_owned_processes(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
+        // 止める前に、統括 dot が続きを頼むと記録した作業は、dot が続きを頼むので、権限の確認を出し直さない
+        // （`restart_permission.rs`）。落ちたときなど記録のない作業は出し直す。`dot_workers` は `inner` を
+        // 持つ前に読む。
+        let watched: HashSet<SessionId> = {
+            let state = lock(&self.inner).store.state()?;
+            let workers = lock(&self.dot_workers);
+            state
+                .sessions
+                .iter()
+                .filter(|s| workers.is_recorded(&s.id))
+                .map(|s| s.id.clone())
+                .collect()
+        };
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         for item in state.open_attention {
             // dot の書き込みの承認待ちは CLI のプロセスを待たないので、再起動しても残す。
             if item.kind == AttentionKind::Permission && !is_dot_write(&item.id) {
+                // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す。
                 let resolved = AttentionResolved {
-                    id: item.id,
+                    id: item.id.clone(),
                     status: AttentionStatus::Dismissed,
                     answer: None,
                     resolved_at: now,
-                    resolution: None,
+                    resolution: Some(AttentionResolution::Superseded),
                 };
-                self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved))?;
+                let mut events = vec![DeckEvent::AttentionResolved(resolved)];
+                let reissue = item.session.as_ref().is_some_and(|id| {
+                    !watched.contains(id)
+                        && state
+                            .sessions
+                            .iter()
+                            .any(|s| &s.id == id && !is_ended(s.state))
+                });
+                if reissue {
+                    let ask = restart_permission::reissued(&item, now);
+                    events.push(DeckEvent::AttentionOpened(ask));
+                }
+                // 閉じるのと出し直すのは1つにまとめて記録する（間で落ちて判断待ちが消えないように）。
+                self.record_all(&mut inner, now, events)?;
             }
         }
         for mut session in state.sessions {
