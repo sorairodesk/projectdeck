@@ -40,11 +40,11 @@ mod attention_timeout;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod cloud;
+pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, TokenCheck,
 };
-pub(crate) use cloud::{gateway_text, is_cloud_ask};
 mod checkpoints;
 mod devices;
 mod diff;

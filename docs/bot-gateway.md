@@ -51,6 +51,22 @@ curl -sf -X DELETE -H "Authorization: Bearer $(cat ~/.config/project-deck/api-to
 
 `GET /v2/cloud` の `agents` に、送り手の名前・作った時刻・最後に使った時刻が出ます（値は出ません）。
 
-## コネクタとして足す
+## コネクタとして足す（OAuth）
 
-コネクタの URL はクラウドの MCP と同じ `https://<Funnel の名前>/mcp-cloud` です。トークンは `Authorization: Bearer <窓口のトークン>` で送ります。Bearer を手で貼らずに済む OAuth（コネクタの Connect を押すだけでつながる形）は、別の変更で足します。
+コネクタの URL はクラウドの MCP と同じ `https://<Funnel の名前>/mcp-cloud` です。トークンを手で貼らずに、Connect を押すだけでつながります。
+
+1. Claude の設定でカスタムコネクタを足し、URL に `https://<Funnel の名前>/mcp-cloud` を書いて Connect を押す
+2. ブラウザに Deck のページが開き、6桁の照合の番号が出る
+3. Deck の判断待ちに「照合の番号 …：Deck の MCP 窓口へのつなぎの許可です…」が出るので、番号が同じなら「Duet として許可」か「Muse として許可」を選ぶ（心当たりがなければ「断る」）
+4. ページが自動で Claude へ戻り、つながる。送り手は選んだ名前になる
+
+窓口はインターネットに出ているので、だれでも Connect を押せます。許可するのは、たった今自分で Connect を押して開いたページと同じ番号のときだけにしてください。人から届いたリンクで開いたページなら断ります。待たせるページは、Connect を押したブラウザ（そのとき渡す Cookie）にだけ答えるので、リンクを別のブラウザで開いても code は出ません。許可を待つのは10分で、過ぎると判断待ちは Deck が閉じます。同時に待てるのは3つ、`authorize` と `register` はそれぞれ1時間に20回までです。この数はだれでも使えるので、使い切られたら1時間待ってから Connect を押し直します。
+
+- 戻り先（`redirect_uri`）は `https://claude.ai/api/mcp/auth_callback` と `https://claude.com/api/mcp/auth_callback` だけ受けます（ほかのパスや query は受けない）。PKCE（S256）が要ります
+- 窓口のトークンは1時間、更新のトークンは60日で、更新のたびに換えます。期限を過ぎた窓口のトークンには `invalid_token` と答え、Track・掲示板のトークンの失敗としては数えません。同じクライアントでつなぎ直すと、同じ送り手の前のつなぎは使えなくなります。`DELETE /v2/cloud/agents/{agent}/token` で、その送り手の OAuth のつなぎもまとめて取り消せます
+- 許可を待つ要求と code は覚えておくだけで書かないので、Deck を起こし直したら Connect を押し直します
+- 案内（metadata）は `/.well-known/...` と `/mcp-cloud/.well-known/...` の両方で返すので、トンネル（Tailscale Funnel）は `/mcp-cloud` の頭だけを通す形でも全部を通す形でも動きます。発行者は `https://<Funnel の名前>/mcp-cloud` で、URL は要求の `Host` から作ります。別の名前で出すときは、環境変数 `DECK_CLOUD_PUBLIC_URL` に公開の URL（https だけ）を書きます
+
+### Bearer で足す
+
+Bearer のヘッダーを書けるクライアントなら、上の「トークン」で作った窓口のトークンを `Authorization: Bearer <窓口のトークン>` で送ってもつながります。
