@@ -22,7 +22,7 @@ use crate::view::parts::{
 };
 use crate::view::snooze as snoozing;
 use crate::view::time::{now, utc_offset_secs};
-use crate::view::track_order::{OrderPanel, order_rows};
+use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows};
 use crate::view::unread::{self, NewDot};
 
 #[component]
@@ -505,6 +505,7 @@ fn TrackCardView(
         enqueue,
         order,
         order_setting,
+        model,
     } = card;
     let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
     let kind = match &pr {
@@ -627,6 +628,7 @@ fn TrackCardView(
                 {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
+                    <TrackModelPanel track=id.clone() model=model />
                     <MoveButtons id=id column=column />
                 </div>
             </div>
