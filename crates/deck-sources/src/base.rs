@@ -4,8 +4,8 @@ use std::ffi::OsStr;
 use std::fmt;
 
 use deck_api::{
-    AgentSession, Column, GitHubItem, ProjectSummary, RepoRef, Timestamp, WorkDetail, WorkRef,
-    WorkSummary,
+    AgentSession, Column, GitHubItem, PrRef, ProjectSummary, RepoRef, Timestamp, WorkDetail,
+    WorkRef, WorkSummary,
 };
 
 use crate::GitHubBoard;
@@ -70,6 +70,17 @@ pub trait WorkSource: Send + Sync {
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError>;
     /// 作業1つの詳細。取得した時刻は `WorkDetail::fetched_at` に入れる。
     fn fetch_work_detail(&self, work: &WorkRef) -> Result<WorkDetail, SourceError>;
+
+    /// PR 1つの今の状態・head・CI。作業セッションが書いている PR の CI を、全件の取得
+    /// （[`WorkSource::fetch_works`]）より短い間隔で見るために使う。CI は開いている PR にだけ入れる。
+    ///
+    /// 既定は読めないことを返す（PR を1つずつ読めない取得元。呼ぶ側はログに残すだけにする）。
+    fn fetch_pr(&self, repo: &RepoRef, number: u32) -> Result<PrRef, SourceError> {
+        Err(SourceError::Unavailable(format!(
+            "この取得元は {}/{}#{number} の PR を1つずつ読めない",
+            repo.owner, repo.name
+        )))
+    }
 }
 
 /// Agent のセッションを観測する取得元。`claude agents --json`、hooks、会話の記録（JSONL）と
@@ -183,6 +194,7 @@ pub trait BoardReader: Send + Sync {
     /// Project に入っている Issue と PR の全部。
     fn fetch_items(&self, board: &GitHubBoard) -> Result<Vec<ProjectItem>, SourceError>;
     /// 前に呼んだときから、設定のリポジトリの Issue・PR か、`heads`（開いている PR の head）の
-    /// CI が変わったか。最初の呼び出しは `false`。
+    /// CI が変わったか。最初の呼び出しは `false`。一部の URL を調べられなくても、ほかの URL で変化が
+    /// 見つかれば `true` を返す。何も変わらず調べられない URL があったときだけ失敗にする。
     fn poll_changes(&self, heads: &[(RepoRef, String)]) -> Result<bool, SourceError>;
 }

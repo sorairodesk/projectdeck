@@ -256,7 +256,7 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             }
         })
     }
-    vec![
+    let mut tasks = vec![
         repeat(service.clone(), every.runtime, |s| {
             s.pump_runtime();
             Ok(())
@@ -291,11 +291,16 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         ),
         repeat(service.clone(), every.works, Service::poll_works),
         // ホストごとの空き。端末は SSH で読むので、1分ごとにとどめる。
-        repeat(service, HOST_CAPACITY_EVERY, |s| {
+        repeat(service.clone(), HOST_CAPACITY_EVERY, |s| {
             s.refresh_host_capacity();
             Ok(())
         }),
-    ]
+    ];
+    // 作業セッションが書いている PR の CI。全件の取得より短い間隔で、その PR だけを読む。
+    if let Some(period) = every.work_prs {
+        tasks.push(repeat(service, period, Service::poll_work_prs));
+    }
+    tasks
 }
 
 /// `Host` が IP アドレス、`localhost`、設定した名前のどれかであることを確かめる。
