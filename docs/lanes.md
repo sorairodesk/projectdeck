@@ -45,7 +45,7 @@
 | `tracks` | Track と順番：Track の作成・移動、前後関係、区画のロック、自動で始める判断 | `src/service/tracks.rs`、`src/service/track_order.rs`、`src/service/lane_lock.rs`、`src/service/moved.rs`、`src/http/tracks.rs` |
 | `sessions` | エージェントのセッション：作業と会話の起動・送信・再開・添付 | `src/service/sessions.rs`、`src/service/send_queue.rs`、`src/service/revive.rs`、`src/service/said.rs`、`src/service/attachments.rs`、`src/agents.rs`、`src/http/sessions.rs`、`tests/api/risk.rs` |
 | `workspace` | 作業場所：worktree の用意、守りを置いた git、変更の表示、チェックポイント | `src/workspace.rs`、`src/worktree_diff.rs`、`src/worktree_checkpoint.rs`、`src/service/diff.rs`、`src/service/checkpoints.rs` |
-| `attention` | 判断待ち：開く・答える・期限、使っていいよの印、集計 | `src/attention.rs`、`src/service/attention.rs`、`src/service/attention_timeout.rs`、`src/service/attention_stats.rs`、`src/service/dot_go_ahead.rs`、`src/service/dot_questions.rs`、`src/http/attention.rs` |
+| `attention` | 判断待ち：開く・答える・期限、使っていいよの印、集計 | `src/attention.rs`、`src/service/attention.rs`、`src/service/attention_timeout.rs`、`src/service/attention_stats.rs`、`src/service/dot_go_ahead.rs`、`src/service/dot_questions.rs`、`src/service/restart_permission.rs`、`src/http/attention.rs` |
 | `merge` | マージキューと CI：キューの順番、レビュー、CI の直しの繰り返し、PR の知らせ | `src/service/merge_queue.rs`、`src/service/fix_loop.rs`、`src/http/merge_queue.rs` |
 | `records` | 書類と報告：Vault、書類の読み書き、進捗の報告、スレッドの投稿 | `src/service/vault.rs`、`src/service/doc_files.rs`、`src/service/reports.rs`、`src/service/threads.rs`、`src/service/thread_chat.rs`、`src/http/vault.rs`、`src/http/reports.rs`、`src/http/threads.rs` |
 | `hosts` | 端末：端末の登録、SSH、置き場所の判断、ホストの空き | `src/devices.rs`、`src/service/devices.rs`、`src/host_status.rs`、`src/tunnel.rs`、`src/http/devices.rs` |

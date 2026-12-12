@@ -1,0 +1,266 @@
+//! 再起動で答えられなくなった権限の確認を、出し直す（#331）。
+//!
+//! 作業や会話のセッションの権限の確認（CLI の `can_use_tool`）は、確認を出した CLI のプロセスに答えを
+//! 返す。サービスを再起動するとプロセスがなくなるので、開いていた確認には答えられない。前は黙って
+//! 取り下げていたので、判断待ちが理由もなく消えたように見えた。
+//!
+//! 起動のときに（`Service::forget_owned_processes`）、開いていた確認を失効（`superseded`）で閉じ、
+//! 代わりに「作業を再開するか」の判断待ちを出す（`replaces` が前の確認を指す）。再開を選ぶと、同じ
+//! 会話を `--resume` で起こし直し、止まったことを知らせる。続きに同じ操作が要れば、CLI がもう一度
+//! 確認を出す。セッションがほかの道（利用者が送った、dot が続きを頼んだ）で起き直したら、この判断待ちは
+//! 失効で閉じる。
+//!
+//! 統括 dot が見ている作業は、dot が続きを頼む（`report_interrupted_workers`）ので出し直さない。
+//!
+//! 判断待ちの ID は `restart-perm:<前の確認の ID>` にする。
+
+use super::*;
+
+const PREFIX: &str = "restart-perm:";
+
+/// 入力の見本を問いに載せる長さの上限。
+const PREVIEW_MAX_CHARS: usize = 200;
+
+/// 判断待ちの選択肢。先頭が再開。
+pub(super) const OPTIONS: [&str; 2] = [
+    "作業を再開する（必要ならもう一度確認が出ます）",
+    "このままにする",
+];
+
+pub(crate) fn is_restart_ask(id: &AttentionId) -> bool {
+    id.0.starts_with(PREFIX)
+}
+
+/// 再開を選んだ答え。
+fn resume_chosen(answer: Option<&AttentionAnswer>) -> bool {
+    matches!(answer, Some(AttentionAnswer::Choice(choice)) if choice.indexes == [0])
+}
+
+/// 確認の対象（ツールの名前と、短くした入力）。
+fn what(old: &AttentionItem) -> String {
+    let Some(permission) = &old.permission else {
+        return "ツールの使用".into();
+    };
+    let preview: String = permission
+        .input_preview
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(PREVIEW_MAX_CHARS)
+        .collect();
+    let preview = preview.trim();
+    if preview.is_empty() {
+        permission.tool_name.clone()
+    } else {
+        format!("{}：{preview}", permission.tool_name)
+    }
+}
+
+/// 再起動で答えられなくなった `old` の代わりに出す判断待ち。
+pub(super) fn reissued(old: &AttentionItem, now: Timestamp) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(format!("{PREFIX}{}", old.id.0)),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: format!(
+            "Deck の再起動で、作業の権限の確認に答えられなくなりました（確認を出したプロセスが止まったため）。\n\
+             止まった確認: {}\n\
+             作業を再開すると同じ会話の続きから動き、同じ操作が要ればもう一度確認が出ます。",
+            what(old)
+        ),
+        options: OPTIONS.iter().map(|o| (*o).to_owned()).collect(),
+        multi_select: false,
+        recommended: Some(0),
+        work: old.work.clone(),
+        session: old.session.clone(),
+        permission: None,
+        answer: None,
+        created_at: now,
+        resolved_at: None,
+        // 作業を進めるかは利用者が決めるので、期限で進めない。
+        deadline: None,
+        on_timeout: TimeoutDefault::Hold,
+        premise: None,
+        replaces: Some(old.id.clone()),
+        resolution: None,
+        risk: None,
+        by_policy: None,
+        display: None,
+    }
+}
+
+/// 再開を選んだときに、起こし直したセッションへ送る文。
+fn resume_text(item: &AttentionItem) -> String {
+    let stopped = item
+        .ask
+        .lines()
+        .find_map(|line| line.strip_prefix("止まった確認: "))
+        .unwrap_or("ツールの使用");
+    format!(
+        "［Deck からの自動の知らせ］Deck のサービスの再起動で、権限の確認（{stopped}）に答えられないまま\
+         前のターンが止まりました。利用者が再開を選んだので、同じ会話を再開しています。途中までの作業を\
+         確かめてから続けてください。同じ操作が要るなら、もう一度行えば確認が出ます。"
+    )
+}
+
+impl Service {
+    /// 再開の判断待ちの答えを返す。再開を選んでいれば、セッションを起こし直して知らせる。
+    /// `runtime` のロックを持ったまま呼ぶ。
+    pub(super) fn deliver_restart_answer(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        item: &AttentionItem,
+    ) -> Result<(), ApiError> {
+        if !resume_chosen(item.answer.as_ref()) {
+            return Ok(());
+        }
+        let Some(session) = &item.session else {
+            return Ok(());
+        };
+        let resumed = self.resume_after_restart(runtime, session, item);
+        self.pump_locked(runtime);
+        if let Err(error) = &resumed {
+            // 答えはもう閉じたので、選び直せるように同じ判断待ちを出し直す。
+            if let Err(store) = self.reopen_restart_ask(item, &error.message) {
+                eprintln!("deck-service: {session} の再開の判断待ちを出し直せない: {store}");
+            }
+        }
+        resumed
+    }
+
+    /// 再起動で止まったセッションを起こし直し、止まったことを知らせる。
+    fn resume_after_restart(
+        &self,
+        runtime: &mut dyn AgentRuntime,
+        session: &SessionId,
+        item: &AttentionItem,
+    ) -> Result<(), ApiError> {
+        if self.draining() {
+            return Err(conflict(
+                "サービスの入れ替え中なので、いまは再開しない。入れ替えのあとでもう一度選ぶ",
+            ));
+        }
+        self.revive_if_unknown(runtime, session)?;
+        self.ensure_not_restoring(session)?;
+        runtime
+            .send(session, &resume_text(item))
+            .map_err(agent_error)?;
+        Ok(())
+    }
+
+    /// 再開できなかった判断待ちを、理由を添えて出し直す。
+    fn reopen_restart_ask(&self, item: &AttentionItem, reason: &str) -> Result<(), StoreError> {
+        let now = self.clock.now();
+        let mut again = item.clone();
+        again.id = AttentionId(format!("{}~{:x}", item.id.0, now.unix_secs()));
+        again.status = AttentionStatus::Open;
+        again.answer = None;
+        again.resolved_at = None;
+        again.resolution = None;
+        again.display = None;
+        again.created_at = now;
+        again.replaces = Some(item.id.clone());
+        let base = item
+            .ask
+            .split_once("\n\n再開できませんでした")
+            .map_or(item.ask.as_str(), |(base, _)| base);
+        again.ask = format!("{base}\n\n再開できませんでした: {reason}");
+        let mut inner = lock(&self.inner);
+        self.record(&mut inner, now, DeckEvent::AttentionOpened(again))
+    }
+
+    /// `session` の開いている再開の判断待ちを、失効で閉じる。セッションが起き直したときと、終わったときに
+    /// 呼ぶ。
+    pub(super) fn close_restart_asks(&self, session: &SessionId) -> Result<(), StoreError> {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        self.close_restart_asks_locked(&mut inner, now, session)
+    }
+
+    /// [`Self::close_restart_asks`] の、`inner` を持っているときの形。
+    pub(super) fn close_restart_asks_locked(
+        &self,
+        inner: &mut Inner,
+        now: Timestamp,
+        session: &SessionId,
+    ) -> Result<(), StoreError> {
+        let open: Vec<AttentionId> = inner
+            .store
+            .state()?
+            .open_attention
+            .into_iter()
+            .filter(|a| is_restart_ask(&a.id) && a.session.as_ref() == Some(session))
+            .map(|a| a.id)
+            .collect();
+        for id in open {
+            let resolved = AttentionResolved {
+                id,
+                status: AttentionStatus::Dismissed,
+                answer: None,
+                resolved_at: now,
+                resolution: Some(AttentionResolution::Superseded),
+            };
+            self.record(inner, now, DeckEvent::AttentionResolved(resolved))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reissued_ask() -> AttentionItem {
+        reissued(
+            &AttentionItem {
+                id: AttentionId("p1".into()),
+                kind: AttentionKind::Permission,
+                status: AttentionStatus::Open,
+                ask: String::new(),
+                options: vec![],
+                multi_select: false,
+                recommended: None,
+                work: None,
+                session: Some(SessionId("s".into())),
+                permission: None,
+                answer: None,
+                created_at: Timestamp::from_unix_secs(0).unwrap(),
+                resolved_at: None,
+                deadline: None,
+                on_timeout: TimeoutDefault::Hold,
+                premise: None,
+                replaces: None,
+                resolution: None,
+                risk: None,
+                by_policy: None,
+                display: None,
+            },
+            Timestamp::from_unix_secs(10).unwrap(),
+        )
+    }
+
+    #[test]
+    fn the_reissued_ask_points_at_the_old_one_and_waits() {
+        let item = reissued_ask();
+        assert!(is_restart_ask(&item.id));
+        assert_eq!(item.id.0, "restart-perm:p1");
+        assert_eq!(item.replaces, Some(AttentionId("p1".into())));
+        assert_eq!(item.session, Some(SessionId("s".into())));
+        assert_eq!(item.kind, AttentionKind::Decision);
+        assert_eq!(item.on_timeout, TimeoutDefault::Hold);
+        assert!(item.deadline.is_none());
+        assert!(resume_text(&item).contains("権限の確認（ツールの使用）"));
+    }
+
+    #[test]
+    fn only_the_first_option_resumes() {
+        let choice = |indexes: Vec<u32>| {
+            Some(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes,
+                edits: None,
+            }))
+        };
+        assert!(resume_chosen(choice(vec![0]).as_ref()));
+        assert!(!resume_chosen(choice(vec![1]).as_ref()));
+        assert!(!resume_chosen(None));
+    }
+}

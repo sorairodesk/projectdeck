@@ -125,6 +125,10 @@ impl Service {
         runtime.start(spec).map_err(agent_error)?;
         self.note_agent_config(id, &used);
         self.pump_locked(runtime);
+        // 再起動で答えられなくなった権限の確認の代わりに出した、再開の判断待ちは、もう要らない。
+        if let Err(error) = self.close_restart_asks(id) {
+            eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+        }
         Ok(())
     }
 

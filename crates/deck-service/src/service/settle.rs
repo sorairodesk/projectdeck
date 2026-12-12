@@ -107,6 +107,10 @@ impl Service {
                     "deck-service: 終わった作業のセッション {id} を終わった扱いにできない: {error}"
                 );
             }
+            // 再起動で出し直した、再開の判断待ちはもう要らない。
+            if let Err(error) = self.close_restart_asks_locked(&mut inner, now, &id) {
+                eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+            }
         }
     }
 }
