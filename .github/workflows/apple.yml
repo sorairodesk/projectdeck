@@ -1,0 +1,96 @@
+name: Apple
+
+# iPhone と Mac のアプリ（apps/apple）の検査。アプリか、型の元の deck-api が変わったときだけ流す。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "apps/apple/**"
+      - "crates/deck-api/**"
+      - "tests/fixtures/api/**"
+      - "typeshare.toml"
+      - ".github/workflows/apple.yml"
+  push:
+    branches: [main, develop]
+    paths:
+      - "apps/apple/**"
+      - "crates/deck-api/**"
+      - "tests/fixtures/api/**"
+      - "typeshare.toml"
+      - ".github/workflows/apple.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  swift-types:
+    name: Swift の型が deck-api と同じか
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/typeshare
+          key: typeshare-cli-1.13.4-${{ runner.os }}
+      - name: typeshare-cli を入れる
+        run: command -v typeshare || cargo install typeshare-cli --version 1.13.4 --locked
+      - name: 生成し直して比べる
+        run: |
+          tmp="$(mktemp -d)"
+          typeshare crates/deck-api --lang=swift --output-file="$tmp/DeckApi.swift" 2>"$tmp/log" || { cat "$tmp/log"; exit 1; }
+          if ! diff -u apps/apple/DeckKit/Sources/DeckKit/Generated/DeckApi.swift "$tmp/DeckApi.swift"; then
+            echo "::error::Swift の型が deck-api と食い違う。typeshare crates/deck-api --lang=swift --output-file=apps/apple/DeckKit/Sources/DeckKit/Generated/DeckApi.swift で生成し直す。"
+            exit 1
+          fi
+
+  deckkit-linux:
+    name: DeckKit のテスト（Linux）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift の版
+        run: swift --version
+      - name: テスト
+        run: swift test --package-path apps/apple/DeckKit
+
+  app-macos:
+    name: アプリのビルドとテスト（macOS）
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode の版
+        run: xcodebuild -version
+      - name: DeckKit のテスト（Apple の Foundation）
+        run: swift test --package-path apps/apple/DeckKit
+      - name: XcodeGen を入れる
+        run: brew install xcodegen
+      - name: プロジェクトを生成する
+        working-directory: apps/apple
+        run: xcodegen generate
+      - name: iPhone 向けにビルドする（署名なし）
+        working-directory: apps/apple
+        run: |
+          set -o pipefail
+          xcodebuild build -project ProjectDeck.xcodeproj -scheme ProjectDeck \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/ios.log" | grep -E 'error:|warning: .*deprecated|BUILD (SUCCEEDED|FAILED)' || true
+          grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/ios.log"
+      - name: Mac 向けにビルドする（署名なし）
+        working-directory: apps/apple
+        run: |
+          set -o pipefail
+          xcodebuild build -project ProjectDeck.xcodeproj -scheme ProjectDeck \
+            -destination 'platform=macOS' \
+            CODE_SIGNING_ALLOWED=NO 2>&1 | tee "$RUNNER_TEMP/mac.log" | grep -E 'error:|BUILD (SUCCEEDED|FAILED)' || true
+          grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/mac.log"
+      - name: ビルドの記録を残す
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-logs
+          path: ${{ runner.temp }}/*.log

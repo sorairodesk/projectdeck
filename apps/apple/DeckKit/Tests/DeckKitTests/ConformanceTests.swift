@@ -1,0 +1,194 @@
+import Foundation
+import XCTest
+
+@testable import DeckKit
+
+/// deck-api の見本（`tests/fixtures/api/`）との準拠テスト。
+final class ConformanceTests: XCTestCase {
+    /// 見本を型に読み、書き直したものが同じ JSON かを確かめる。
+    private func roundTrip<T: Codable>(_ type: T.Type, _ name: String) throws {
+        let data = try fixture(name)
+        let value = try DeckJSON.decoder().decode(T.self, from: data)
+        let written = try DeckJSON.encoder().encode(value)
+        XCTAssertEqual(try JSONValue.parse(written), try JSONValue.parse(data), name)
+    }
+
+    /// 見本のファイル名から、読む型を決める。新しい見本が増えたら、ここに足すまでテストが落ちる。
+    private func check(_ name: String) throws {
+        switch name {
+        case "state_snapshot": try roundTrip(StateSnapshot.self, name)
+        case "agent_list": try roundTrip(AgentList.self, name)
+        case "timeline_page": try roundTrip(TimelinePage.self, name)
+        case "work_detail": try roundTrip(WorkDetail.self, name)
+        case "message_page": try roundTrip(MessagePage.self, name)
+        case "block_body": try roundTrip(BlockBody.self, name)
+        case "send_request": try roundTrip(SendRequest.self, name)
+        case "send_outcome": try roundTrip(SendOutcome.self, name)
+        case "start_session_request": try roundTrip(StartSessionRequest.self, name)
+        case "set_agent_settings_request": try roundTrip(SetAgentSettingsRequest.self, name)
+        case "agent_settings": try roundTrip(AgentSettings.self, name)
+        case "agent_defaults": try roundTrip(AgentDefaults.self, name)
+        case "set_dot_approval_request": try roundTrip(SetDotApprovalRequest.self, name)
+        case "dot_approval": try roundTrip(DotApproval.self, name)
+        case "fork_session_request": try roundTrip(ForkSessionRequest.self, name)
+        case "binding_request": try roundTrip(BindingRequest.self, name)
+        case "set_project_active_request": try roundTrip(SetProjectActiveRequest.self, name)
+        case "set_project_kinds_request": try roundTrip(SetProjectKindsRequest.self, name)
+        case "device": try roundTrip(Device.self, name)
+        case "device_list": try roundTrip(DeviceList.self, name)
+        case "host_status": try roundTrip(HostStatus.self, name)
+        case "set_device_available_request": try roundTrip(SetDeviceAvailableRequest.self, name)
+        case "project_hosts": try roundTrip(ProjectHosts.self, name)
+        case "set_project_hosts_request": try roundTrip(SetProjectHostsRequest.self, name)
+        case "work_binding": try roundTrip(WorkBinding.self, name)
+        case "progress_report": try roundTrip(ProgressReport.self, name)
+        case "report_upload_query": try roundTrip(ReportUploadQuery.self, name)
+        case "progress_page": try roundTrip(ProgressPage.self, name)
+        case "project_activity_query": try roundTrip(ProjectActivityQuery.self, name)
+        case "project_activity": try roundTrip(ProjectActivity.self, name)
+        case "dot_report": try roundTrip(DotReport.self, name)
+        case "dot_report_empty": try roundTrip(DotReport.self, name)
+        case "coordinator_list": try roundTrip(CoordinatorList.self, name)
+        case "coordinator_detail": try roundTrip(CoordinatorDetail.self, name)
+        case "coordinator": try roundTrip(Coordinator.self, name)
+        case "create_coordinator_request": try roundTrip(CreateCoordinatorRequest.self, name)
+        case "coordinator_send_outcome": try roundTrip(CoordinatorSendOutcome.self, name)
+        case "idea": try roundTrip(Idea.self, name)
+        case "idea_list": try roundTrip(IdeaList.self, name)
+        case "create_idea_request": try roundTrip(CreateIdeaRequest.self, name)
+        case "promote_idea_request": try roundTrip(PromoteIdeaRequest.self, name)
+        case "idea_issue_setting": try roundTrip(IdeaIssueSetting.self, name)
+        case "set_idea_issue_setting_request": try roundTrip(SetIdeaIssueSettingRequest.self, name)
+        case "orca_overview": try roundTrip(OrcaOverview.self, name)
+        case "orca_conversation": try roundTrip(OrcaConversation.self, name)
+        case "orca_question_list": try roundTrip(OrcaQuestionList.self, name)
+        case "orca_capabilities": try roundTrip(OrcaCapabilities.self, name)
+        case "add_text_post_request": try roundTrip(AddTextPostRequest.self, name)
+        case "create_text_thread_request": try roundTrip(CreateTextThreadRequest.self, name)
+        case "new_thread": try roundTrip(NewThread.self, name)
+        case "thread_list_item": try roundTrip(ThreadListItem.self, name)
+        case "thread_list_page": try roundTrip(ThreadListPage.self, name)
+        case "resolved_attention_list": try roundTrip(ResolvedAttentionList.self, name)
+        case "thread_page": try roundTrip(ThreadPage.self, name)
+        case "thread_send_outcome": try roundTrip(ThreadSendOutcome.self, name)
+        case "thread_post": try roundTrip(ThreadPost.self, name)
+        case "chat_page": try roundTrip(ChatPage.self, name)
+        case "track": try roundTrip(Track.self, name)
+        case "create_track_request": try roundTrip(CreateTrackRequest.self, name)
+        case "update_track_request": try roundTrip(UpdateTrackRequest.self, name)
+        case "track_link_request": try roundTrip(TrackLinkRequest.self, name)
+        case "set_track_after_request": try roundTrip(SetTrackAfterRequest.self, name)
+        case "ui_note_page": try roundTrip(UiNotePage.self, name)
+        case "create_ui_note_request": try roundTrip(CreateUiNoteRequest.self, name)
+        case "resend_ui_note_request": try roundTrip(ResendUiNoteRequest.self, name)
+        case "pick_image_ref": try roundTrip(PickImageRef.self, name)
+        case "pick_image_upload_query": try roundTrip(PickImageUploadQuery.self, name)
+        case "pick_context_query": try roundTrip(PickContextQuery.self, name)
+        case "project_mod": try roundTrip(ProjectMod.self, name)
+        case "project_mod_list": try roundTrip(ProjectModList.self, name)
+        case "set_project_mod_request": try roundTrip(SetProjectModRequest.self, name)
+        case "ui_note_sent": try roundTrip(UiNote.self, name)
+        case "ui_note_failed": try roundTrip(UiNote.self, name)
+        case "pick_context": try roundTrip(PickContext.self, name)
+        case "pick_context_without_owner": try roundTrip(PickContext.self, name)
+        case "enqueue_pr_request": try roundTrip(EnqueuePrRequest.self, name)
+        case "merge_queue_entry_request": try roundTrip(MergeQueueEntryRequest.self, name)
+        case "move_merge_queue_entry_request": try roundTrip(MoveMergeQueueEntryRequest.self, name)
+        case "attachment_ref": try roundTrip(AttachmentRef.self, name)
+        case "attachment_upload_query": try roundTrip(AttachmentUploadQuery.self, name)
+        case "attention_stats": try roundTrip(AttentionStats.self, name)
+        case "create_ui_note_issue_request": try roundTrip(CreateUiNoteIssueRequest.self, name)
+        case "ui_note_with_issue": try roundTrip(UiNote.self, name)
+        case "host_capacity_list": try roundTrip(HostCapacityList.self, name)
+        case "project_history": try roundTrip(ProjectHistory.self, name)
+        case "project_history_query": try roundTrip(ProjectHistoryQuery.self, name)
+        case "send_request_with_attachments": try roundTrip(SendRequest.self, name)
+        case "session_diff": try roundTrip(SessionDiff.self, name)
+        case "create_vault_doc_request": try roundTrip(CreateVaultDocRequest.self, name)
+        case "save_vault_doc_request": try roundTrip(SaveVaultDocRequest.self, name)
+        case "vault_doc", "vault_doc_image": try roundTrip(VaultDoc.self, name)
+        case "vault_doc_links": try roundTrip(VaultDocLinks.self, name)
+        case "vault_list": try roundTrip(VaultList.self, name)
+        case "vault_path_query": try roundTrip(VaultPathQuery.self, name)
+        case "vault_search_query": try roundTrip(VaultSearchQuery.self, name)
+        case "vault_search_result": try roundTrip(VaultSearchResult.self, name)
+        case "vault_tag_docs": try roundTrip(VaultTagDocs.self, name)
+        case "vault_tag_query": try roundTrip(VaultTagQuery.self, name)
+        case "vault_tags": try roundTrip(VaultTags.self, name)
+        case _ where name.hasPrefix("merge_queue_entry"): try roundTrip(MergeQueueEntry.self, name)
+        case _ where name.hasPrefix("pr_review_"): try roundTrip(PrReview.self, name)
+        case _ where name.hasPrefix("answer_request_"): try roundTrip(AnswerRequest.self, name)
+        case _ where name.hasPrefix("api_error_"): try roundTrip(ApiError.self, name)
+        case _ where name.hasPrefix("attention_item_"): try roundTrip(AttentionItem.self, name)
+        case _ where name.hasPrefix("session_response_"): try roundTrip(SessionResponse.self, name)
+        case _ where name.hasPrefix("event_"):
+            try roundTrip(EventEnvelope.self, name)
+            // 知らない kind を受ける包みでも、同じ値として読める。
+            let incoming = try DeckJSON.decoder().decode(IncomingEnvelope.self, from: fixture(name))
+            let generated = try DeckJSON.decoder().decode(EventEnvelope.self, from: fixture(name))
+            XCTAssertEqual(incoming.event, .known(generated.event), name)
+            XCTAssertEqual(incoming.rev, generated.rev, name)
+        default: XCTFail("\(name).json を読む型が決まっていない")
+        }
+    }
+
+    func testEveryFixtureRoundTrips() throws {
+        let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
+        let names = files.filter { $0.hasSuffix(".json") }
+            .map { String($0.dropLast(".json".count)) }
+            .filter { $0 != "routes" && $0 != "constants" && $0 != "orca_routes" }
+        XCTAssertFalse(names.isEmpty)
+        for name in names.sorted() {
+            do {
+                try check(name)
+            } catch {
+                XCTFail("\(name).json: \(error)")
+            }
+        }
+    }
+
+    func testRoutesMatch() throws {
+        struct Entry: Decodable, Equatable {
+            let name: String
+            let method: String
+            let path: String
+        }
+        let expected = try JSONDecoder().decode([Entry].self, from: fixture("routes"))
+        let actual = DeckRoute.allCases.map { Entry(name: $0.name, method: $0.method, path: $0.template) }
+        XCTAssertEqual(actual, expected)
+    }
+
+    func testConstantsMatch() throws {
+        let expected = try JSONValue.parse(fixture("constants"))
+        XCTAssertEqual(
+            expected,
+            .object([
+                "stale_after_secs": .number(Double(DeckConstants.staleAfterSecs)),
+                "rev_header": .string(DeckConstants.revHeader),
+                "api_prefix": .string(DeckConstants.apiPrefix),
+            ]))
+    }
+
+    func testUnknownEventKindIsKeptAsUnknown() throws {
+        let json = #"{"rev":7,"at":"2026-12-01T09:30:00Z","event":{"kind":"something_new","data":{"x":1}}}"#
+        let envelope = try DeckJSON.decoder().decode(IncomingEnvelope.self, from: Data(json.utf8))
+        XCTAssertEqual(envelope.event, .unknown(kind: "something_new"))
+        XCTAssertEqual(envelope.rev, 7)
+    }
+
+    /// deck-api が足す予定の `source_updated` は、生成した型にまだなくても、足されたあとでも読める。
+    func testSourceUpdatedDoesNotBreakDecoding() throws {
+        let json = #"""
+            {"rev":8,"at":"2026-12-01T09:30:00Z",
+             "event":{"kind":"source_updated","data":{"source":"github","state":"failed","message":"x"}}}
+            """#
+        let envelope = try DeckJSON.decoder().decode(IncomingEnvelope.self, from: Data(json.utf8))
+        XCTAssertEqual(envelope.rev, 8)
+    }
+
+    func testBrokenKnownEventFails() {
+        let json = #"{"rev":7,"at":"2026-12-01T09:30:00Z","event":{"kind":"gap","data":{"since":"x"}}}"#
+        XCTAssertThrowsError(
+            try DeckJSON.decoder().decode(IncomingEnvelope.self, from: Data(json.utf8)))
+    }
+}

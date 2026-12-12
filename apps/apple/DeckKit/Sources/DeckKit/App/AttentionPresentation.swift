@@ -1,0 +1,88 @@
+import Foundation
+
+/// 権限の確認で、許可するかを決めるために読む内容。
+public struct PermissionPreview: Sendable, Equatable {
+    public let toolName: String
+    public let text: String
+    /// 内容を全部表示できているか。できていないときは、許可のボタンを出さない。
+    public let isComplete: Bool
+    public let blockedPath: String?
+
+    public init(_ request: PermissionRequest) {
+        toolName = request.tool_name
+        isComplete = request.truncation == nil
+        blockedPath = request.blocked_path
+        text = Self.readable(request.input_preview)
+    }
+
+    /// 取り直した全文が、この確認で省かれた入力と同じものなら、表示する文字を返す。
+    ///
+    /// 全文は `block_id` のブロックから別に取るので、確認を求められた入力の先頭と全体の大きさが
+    /// 合わないときは使わない（表示と違う内容を許可しないため）。
+    public static func verifiedFullText(_ full: String, for request: PermissionRequest) -> String? {
+        guard let truncation = request.truncation, full.hasPrefix(request.input_preview),
+            full.utf8.count == Int(truncation.total_bytes)
+        else { return nil }
+        return readable(full)
+    }
+
+    /// ツールの入力（JSON）が1欄だけなら、その値を読む。ほかは受け取ったまま出す（欄を隠さないため）。
+    public static func readable(_ input: String) -> String {
+        guard let data = input.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            object.count == 1,
+            let value = object.values.first as? String
+        else { return input }
+        return value
+    }
+}
+
+extension Presentation {
+    public static func attentionKindLabel(_ kind: AttentionKind) -> String {
+        switch kind {
+        case .permission: return "権限の確認"
+        case .decision: return "決めてほしいこと"
+        case .question: return "質問"
+        case .reviewRequest: return "レビューの依頼"
+        case .blocked: return "止まっている"
+        }
+    }
+
+    public static func attentionSymbol(_ kind: AttentionKind) -> String {
+        switch kind {
+        case .permission: return "lock"
+        case .decision, .question: return "questionmark.circle"
+        case .reviewRequest: return "arrow.triangle.pull"
+        case .blocked: return "exclamationmark.triangle"
+        }
+    }
+
+    public static func attentionTitle(_ item: AttentionItem) -> String {
+        if item.kind == .permission, let permission = item.permission {
+            return "\(permission.tool_name) の実行を許可しますか"
+        }
+        return item.ask
+    }
+
+    /// 一覧に出す推奨の1行。
+    public static func recommendation(_ item: AttentionItem) -> String? {
+        guard let options = item.options, let index = item.recommended, Int(index) < options.count
+        else { return nil }
+        let others = options.count - 1
+        return "推奨：\(options[Int(index)])" + (others > 0 ? "（ほか\(others)案）" : "")
+    }
+
+    public static func answerSummary(_ item: AttentionItem) -> String {
+        switch item.answer {
+        case .choice(let choice):
+            let options = item.options ?? []
+            return choice.indexes.compactMap { Int($0) < options.count ? options[Int($0)] : nil }
+                .joined(separator: "、")
+        case .text(let text): return text.text
+        case .allow(let allow): return allow.remember ? "許可（以後も）" : "許可"
+        case .deny(let deny): return deny.message.isEmpty ? "拒否" : "拒否：\(deny.message)"
+        case .dismiss: return "取り下げ"
+        case nil: return item.status == .dismissed ? "取り下げ" : "回答済み"
+        }
+    }
+}
