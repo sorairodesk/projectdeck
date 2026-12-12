@@ -1163,6 +1163,7 @@ cmd_auto() {
 #   DECK_AGENT_DIR    置き場所。省くと本番の設定の agent_config_dir（deck-service が作業セッションに渡す
 #                     ときに読む場所）、それもなければ DECK_HOME/agent-config
 #   DECK_AGENT_CLAUDE 検証に使う claude（既定 claude）
+#   DECK_AGENT_SERVICE ハーネスの確かめに使う deck-service（既定は今の版のもの）
 AGENT_DIR="${DECK_AGENT_DIR:-}"
 AGENT_CLAUDE="${DECK_AGENT_CLAUDE:-claude}"
 AGENT_FAIL=""
@@ -1361,6 +1362,18 @@ PY
             return 1
         fi
     done
+    if [ -e "$dir/harnesses" ]; then
+        local checker
+        if ! checker="$(agent_harness_checker)"; then
+            AGENT_FAIL="ハーネス（harnesses/）を確かめられる deck-service の版がない"
+            return 1
+        fi
+        printf '== deck-service --harness-check\n' >>"$log"
+        if ! "$checker" --harness-check "$dir" >>"$log" 2>&1 </dev/null 7>&- 8>&- 9>&-; then
+            AGENT_FAIL="ハーネスの確かめに通らない（記録: $log）"
+            return 1
+        fi
+    fi
     if [ "$reviews" != - ]; then
         local IFS=:
         # shellcheck disable=SC2206 # : で分ける（形は agent_repos で確かめた）
@@ -1375,6 +1388,20 @@ PY
         done
     fi
     return 0
+}
+
+# ハーネスを確かめる deck-service（DECK_AGENT_SERVICE か、今の版のもの）。ハーネスを読めない（--features に
+# harness-v1 がない）版しかなければ失敗にする。
+agent_harness_checker() {
+    local service="${DECK_AGENT_SERVICE:-}" version
+    if [ -z "$service" ]; then
+        version="$(active_field version)"
+        [ -n "$version" ] || return 1
+        service="$(release_dir "$version")/bin/deck-service"
+    fi
+    [ -x "$service" ] || return 1
+    "$service" --features 2>/dev/null 7>&- 8>&- 9>&- | grep -qx 'harness-v1' || return 1
+    printf '%s\n' "$service"
 }
 
 # commit の中のリンクを、書き出す前に git から読んで確かめる。絶対パスと、リンクの置き場所から

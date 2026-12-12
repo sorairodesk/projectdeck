@@ -364,16 +364,20 @@ impl Service {
         if self.agent_plugins.get().is_none() {
             return Default::default();
         }
+        self.agent_plugins_for(&self.targets_of_session(id))
+    }
+
+    /// 保存しているセッションの紐づけ先。読めなければ空。
+    pub(super) fn targets_of_session(&self, id: &SessionId) -> Vec<BindingTarget> {
         let Ok(state) = lock(&self.inner).store.state() else {
-            return Default::default();
+            return Vec::new();
         };
-        let targets: Vec<BindingTarget> = state
+        state
             .bindings
             .into_iter()
             .filter(|b| &b.session == id)
             .map(|b| b.target)
-            .collect();
-        self.agent_plugins_for(&targets)
+            .collect()
     }
 
     /// 作業セッションに渡すプラグインを `spec` に入れ、使った commit を返す。作業用で、サービスの PC で
@@ -439,6 +443,7 @@ impl Service {
         mut spec: LaunchSpec,
         targets: Vec<BindingTarget>,
         settings: Chosen,
+        harness: Option<super::harness::HarnessUse>,
     ) -> Result<SessionResponse, ApiError> {
         // ドレインの間は新しいプロセスを起こさない（スレッドの会話は止めない。`service/drain.rs`）。
         if spec.role != SessionRole::Chat {
@@ -452,7 +457,11 @@ impl Service {
         if spec.remote.is_none() {
             self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
         }
-        let used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
+        let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
+        if let Some(harness) = harness {
+            super::harness::apply_harness(&mut spec, &harness);
+            used.push(harness.used);
+        }
         let started = runtime.start(spec).map_err(agent_error)?;
         self.note_agent_config(&started.id, &used);
         self.pump_locked(runtime);
@@ -627,10 +636,20 @@ impl Service {
                 })
                 .unwrap_or_default()
         };
-        let model = own.model.clone().or(project.model);
+        // 企画が選んだハーネスの既定は、起動の要求・企画の設定より後、役割の既定より先。
+        let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+        let defaults = harness.as_ref().map(|h| &h.harness);
+        let model = own
+            .model
+            .clone()
+            .or(project.model)
+            .or_else(|| defaults.and_then(|h| h.work_model.clone()));
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
-        spec.effort = own.effort.or(project.effort);
-        self.launch(runtime, spec, targets, own)
+        spec.effort = own
+            .effort
+            .or(project.effort)
+            .or_else(|| defaults.and_then(|h| h.work_effort));
+        self.launch(runtime, spec, targets, own, harness)
     }
 
     pub fn fork_session(
@@ -685,12 +704,22 @@ impl Service {
             spec.remote = remote;
             // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
             // 企画の設定、役割の既定の順にする。
-            let model = own.model.clone().or(parent.model).or(project.model);
+            let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+            let defaults = harness.as_ref().map(|h| &h.harness);
+            let model = own
+                .model
+                .clone()
+                .or(parent.model)
+                .or(project.model)
+                .or_else(|| defaults.and_then(|h| h.work_model.clone()));
             spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
-            spec.effort = own.effort.or(project.effort);
+            spec.effort = own
+                .effort
+                .or(project.effort)
+                .or_else(|| defaults.and_then(|h| h.work_effort));
             // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
             spec.prior_usage = parent.usage;
-            let response = self.launch(runtime.as_mut(), spec, targets, own)?;
+            let response = self.launch(runtime.as_mut(), spec, targets, own, harness)?;
             Ok((response, Vec::new()))
         })?;
         Ok(response)

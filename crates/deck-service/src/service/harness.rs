@@ -1,0 +1,209 @@
+//! 企画ごとに選ぶハーネス（#296、docs/harness.md）。
+
+use deck_api::*;
+
+use super::{Service, check_target, conflict, invalid, lock, project_of};
+
+impl Service {
+    /// 今選べるハーネスと、企画ごとの選択。AI の構成を渡していなければ、選べるものはない。
+    pub fn harnesses(&self) -> Result<HarnessesResponse, ApiError> {
+        let choices = self.harness_choices();
+        let selected = lock(&self.inner).store.project_harnesses()?;
+        Ok(HarnessesResponse { choices, selected })
+    }
+
+    /// 企画のハーネスを選ぶか、組み込みに戻す。保存するだけで、動いているセッションは変えない（次に
+    /// 起動するセッションから効く）。選べるのは今の [`HarnessesResponse::choices`] にあるものだけ。
+    pub fn set_project_harness(
+        &self,
+        request: SetProjectHarnessRequest,
+    ) -> Result<HarnessesResponse, ApiError> {
+        let _writes = lock(&self.runtime);
+        let print = Self::fingerprint(SettingsRoute::SetProjectHarness, "", &request);
+        let key = request.idempotency_key.clone();
+        let choices = self.harness_choices();
+        let (response, _) = self.once(&key, print, || {
+            if let Some(harness) = &request.harness
+                && !choices.iter().any(|choice| &choice.harness == harness)
+            {
+                return Err(invalid(format!(
+                    "選べるハーネスにない: {}/{}",
+                    harness.repo, harness.name
+                )));
+            }
+            let mut inner = lock(&self.inner);
+            check_target(&inner, &BindingTarget::Project(request.project.clone()))?;
+            let now = self.clock.now();
+            inner
+                .store
+                .set_project_harness(&request.project, request.harness.as_ref(), now)?;
+            let selected = inner.store.project_harnesses()?;
+            Ok((
+                HarnessesResponse {
+                    choices: choices.clone(),
+                    selected,
+                },
+                Vec::new(),
+            ))
+        })?;
+        Ok(response)
+    }
+
+    fn harness_choices(&self) -> Vec<HarnessChoice> {
+        self.agent_plugins
+            .get()
+            .map(|plugins| plugins.harness_choices())
+            .unwrap_or_default()
+    }
+}
+
+/// 起動に重ねる、企画が選んだハーネス（今の `current` で読んだもの）。
+pub(super) struct HarnessUse {
+    /// セッションの記録に残す名前（`<別リポジトリ>/harnesses/<ハーネス>`）と commit。
+    pub(super) used: crate::UsedAgentConfig,
+    pub(super) harness: crate::LoadedHarness,
+}
+
+/// 権限の確認を省く広さの順（狭い順）。知らない値は最も広いとみなす。
+fn permission_breadth(mode: &str) -> usize {
+    match mode {
+        "default" => 0,
+        "acceptEdits" => 1,
+        "auto" => 2,
+        _ => 3,
+    }
+}
+
+/// 作業の権限のモード。ハーネスは本番の設定（`work_permission_mode`）より緩められず、狭めるときだけ
+/// 効く。本番の設定がない（`claude` の既定に任せる）ときは、ハーネスでも変えない。
+pub(crate) fn narrower_permission_mode(
+    configured: Option<String>,
+    harness: Option<&str>,
+) -> Option<String> {
+    match (configured, harness) {
+        (Some(configured), Some(harness))
+            if permission_breadth(harness) < permission_breadth(&configured) =>
+        {
+            Some(harness.to_string())
+        }
+        (configured, _) => configured,
+    }
+}
+
+/// ハーネスの作業の追記・プラグイン・権限のモードを `spec` に重ねる。組み込みの指示と、AI の構成の
+/// プラグインのあとに足すだけで、何も消さない。モデルと推論の強さは、企画・セッションの設定を先に
+/// するので、起動の前に呼ぶ側で決める。
+pub(super) fn apply_harness(spec: &mut deck_agent::LaunchSpec, harness: &HarnessUse) {
+    let loaded = &harness.harness;
+    if let Some(append) = &loaded.work_append {
+        spec.system_prompt_files.push(append.clone());
+    }
+    spec.plugin_dirs.extend(loaded.work_plugins.iter().cloned());
+    spec.permission_mode = narrower_permission_mode(
+        spec.permission_mode.take(),
+        loaded.work_permission_mode.as_deref(),
+    );
+}
+
+impl Service {
+    /// 企画が選んだハーネスを、今の `current` で読む。選んでいなければ `None`（組み込みで動く）。選んだ
+    /// ものが読めなければ `conflict` で、その企画の作業は始めない（組み込みで黙って動かさない）。
+    pub(super) fn project_harness(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<HarnessUse>, ApiError> {
+        let selected = lock(&self.inner)
+            .store
+            .project_harnesses()?
+            .into_iter()
+            .find(|selected| &selected.project == project);
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let pick = &selected.harness;
+        let loaded = self
+            .agent_plugins
+            .get()
+            .ok_or_else(|| "AI の構成を渡していない".to_string())
+            .and_then(|plugins| plugins.load_harness(pick));
+        match loaded {
+            Ok((used, harness)) => Ok(Some(HarnessUse {
+                used: crate::UsedAgentConfig {
+                    name: format!(
+                        "{}/{}/{}",
+                        used.name,
+                        crate::harness::HARNESS_DIR,
+                        harness.name
+                    ),
+                    commit: used.commit,
+                },
+                harness,
+            })),
+            Err(reason) => Err(conflict(format!(
+                "企画 {} が選んだハーネス {}/{} を読めないので、作業を始めない（{reason}）。\
+                 ハーネスを直すか、企画のハーネスを組み込みに戻す",
+                project.0, pick.repo, pick.name
+            ))),
+        }
+    }
+
+    /// 紐づけ先（最初のもの）の企画のハーネス。作業用で、サービスの PC で動くものだけ（ハーネスの
+    /// フォルダはサービスの PC にある）。
+    pub(super) fn work_harness(
+        &self,
+        role: SessionRole,
+        remote: bool,
+        targets: &[BindingTarget],
+    ) -> Result<Option<HarnessUse>, ApiError> {
+        if role != SessionRole::Work {
+            return Ok(None);
+        }
+        let Some(target) = targets.first() else {
+            return Ok(None);
+        };
+        let project = {
+            let state = lock(&self.inner).store.state()?;
+            project_of(target, &state.tracks).cloned()
+        };
+        let Some(project) = project else {
+            return Ok(None);
+        };
+        let harness = self.project_harness(&project)?;
+        if remote && let Some(harness) = harness {
+            eprintln!(
+                "deck-service: 別の端末で動く作業セッションには、企画 {} のハーネス {} を重ねない",
+                project.0,
+                harness.used.short()
+            );
+            return Ok(None);
+        }
+        Ok(harness)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::narrower_permission_mode as narrower;
+
+    #[test]
+    fn a_harness_only_narrows_the_configured_permission_mode() {
+        let some = |mode: &str| Some(mode.to_string());
+        assert_eq!(
+            narrower(some("auto"), Some("acceptEdits")),
+            some("acceptEdits")
+        );
+        assert_eq!(narrower(some("auto"), Some("default")), some("default"));
+        assert_eq!(
+            narrower(some("bypassPermissions"), Some("auto")),
+            some("auto")
+        );
+        assert_eq!(narrower(some("default"), Some("auto")), some("default"));
+        assert_eq!(
+            narrower(some("acceptEdits"), Some("auto")),
+            some("acceptEdits")
+        );
+        assert_eq!(narrower(some("auto"), Some("auto")), some("auto"));
+        assert_eq!(narrower(some("auto"), None), some("auto"));
+        assert_eq!(narrower(None, Some("default")), None);
+    }
+}
