@@ -11,7 +11,7 @@ use deck_api::{
     TextAnswer, TextBlock, ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
     ThreadPostId, ThreadSession, TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId,
     TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
-    WorkSummary, project_tone,
+    WorkSummary, derived_hue, project_tone,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
@@ -137,8 +137,11 @@ pub(super) fn project(c: &Connection, rev: Rev) -> Result<ProjectSummary, StoreE
         "SELECT * FROM project_versions WHERE rev = ?1",
         [rev.0],
         |row| {
+            let id = ProjectId(row.get("id")?);
             Ok(ProjectSummary {
-                id: ProjectId(row.get("id")?),
+                // 色相は保存しない（#172）。種類の色と同じく、読むときに決める。
+                hue: Some(derived_hue(&id)),
+                id,
                 name: row.get("name")?,
                 column: parse(row.get("board_column")?)?,
                 active: row.get("active")?,

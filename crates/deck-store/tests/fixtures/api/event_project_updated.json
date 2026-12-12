@@ -4,6 +4,7 @@
     "data": {
       "active": true,
       "column": "in_progress",
+      "hue": 172,
       "icon_version": "3f9a1c0b5d2e4f6a8b7c9d0e1f2a3b4c",
       "id": "project-deck",
       "kinds": [

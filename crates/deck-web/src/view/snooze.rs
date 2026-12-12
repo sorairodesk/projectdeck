@@ -16,7 +16,6 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::prelude::Closure;
 
 use crate::browser;
-use crate::cards::{self, Board};
 use crate::snooze::{self, Later, Snoozes};
 use crate::sync::Shared;
 use crate::view::answer;
@@ -65,11 +64,6 @@ pub fn count(snapshot: &StateSnapshot) -> usize {
 /// 一覧に出す判断待ち（スヌーズ中を除く、並びは [`snooze::sort`]）。
 pub fn shown(snapshot: &StateSnapshot) -> Vec<&AttentionItem> {
     with(|snoozes, now| snooze::shown(&snapshot.attention, snoozes, now))
-}
-
-/// 企画の一覧。判断待ちの数からスヌーズ中を除く。
-pub fn board(snapshot: &StateSnapshot) -> Board {
-    with(|snoozes, now| cards::board_except(snapshot, &|item| snoozes.is_snoozed(&item.id, now)))
 }
 
 /// 画面の中の表を `table` にする（違うときだけ描き直す）。

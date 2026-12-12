@@ -6,8 +6,8 @@ use crate::cards::Board;
 use crate::sync::Shared;
 use crate::view::attention::DecisionBand;
 use crate::view::parts::Loading;
+use crate::view::pins::{self, PinStatus};
 use crate::view::project_card::ProjectCardView;
-use crate::view::snooze as snoozing;
 
 #[component]
 pub fn App(shared: Shared) -> impl IntoView {
@@ -16,7 +16,7 @@ pub fn App(shared: Shared) -> impl IntoView {
     let show_icons = Memo::new(move |_| !mode.get().mode.is_saver());
     // 値が変わったプレートだけ描き直すよう、スナップショットからプレートの値を作って比べる。
     // 判断待ちの数は、スヌーズ中のものを除く。
-    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(snoozing::board)));
+    let board = Memo::new(move |_| snapshot.with(|s| s.as_ref().map(pins::board)));
     let active = Memo::new(move |_| {
         board.with(|b| b.as_ref().map(|b| b.active.clone()).unwrap_or_default())
     });
@@ -39,6 +39,8 @@ pub fn App(shared: Shared) -> impl IntoView {
                 <span class="weak">{move || format!("企画 {} · Active", active.with(Vec::len))}</span>
             </div>
         </Show>
+        // ピンの付け外しの読み上げ。プレートの一覧の外に置き、並びが変わっても消えないようにする。
+        <PinStatus />
         <ul class="plates" aria-label="企画">
             <For
                 each=move || active.get()

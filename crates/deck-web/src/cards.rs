@@ -9,10 +9,10 @@ use deck_api::{
     MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId, PrReviewState,
     PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, SessionId, SessionRole,
     SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
-    percent_encode,
+    percent_encode, project_hue,
 };
 
-use crate::kind::{KindMark, kind_marks, tone_style};
+use crate::kind::kind_labels;
 use crate::pulse::Pulse;
 use crate::route;
 
@@ -26,10 +26,12 @@ pub struct ProjectCard {
     /// アイコンの画像の URL（版つき。アイコンがなければ `None`）。
     pub icon_url: Option<String>,
     pub priority: Option<Priority>,
-    /// 種類のタグの名前と色。定義の順に並べる。
-    pub kinds: Vec<KindMark>,
-    /// 枠と下地の色を決める CSS の変数。種類のタグがなければ `None`（中立の色で描く）。
-    pub tone_style: Option<String>,
+    /// 種類のタグの名前。定義の順に並べる。色は企画の色相の淡い色で描く。
+    pub kinds: Vec<&'static str>,
+    /// 企画の色相（0〜359 度、#172）。左端の棒・アイコン・種類のタグの色と、一覧の並びに使う。
+    pub hue: u32,
+    /// この端末でピン留めしているか（[`crate::pin`]）。ピンした企画は一覧の最上部に置く。
+    pub pinned: bool,
     /// Active かどうか。色ではなく、枠と文字で表す。
     pub active: bool,
     /// 作業（要件）の数。
@@ -92,7 +94,8 @@ pub fn column_counts(snapshot: &StateSnapshot, project: &ProjectId) -> ColumnCou
     counts
 }
 
-/// 企画の一覧。Active と非アクティブに分け、それぞれスナップショットの順に並べる（deck-ui と同じ）。
+/// 企画の一覧。Active と非アクティブに分け、それぞれ [`sort_projects`] の順（ピン留めを最上部に、
+/// ほかは色相環の順）に並べる。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Board {
     pub active: Vec<ProjectCard>,
@@ -278,7 +281,15 @@ fn open_attention<'a>(
 /// 判断待ちの数から除くもの（この端末でスヌーズ中のもの、[`crate::snooze`]）を選ぶ関数。
 pub type Hidden<'a> = &'a dyn Fn(&AttentionItem) -> bool;
 
-fn card(snapshot: &StateSnapshot, project: &ProjectSummary, hidden: Hidden) -> ProjectCard {
+/// この端末でピン留めした企画を選ぶ関数（[`crate::pin`]）。
+pub type Pinned<'a> = &'a dyn Fn(&ProjectId) -> bool;
+
+fn card(
+    snapshot: &StateSnapshot,
+    project: &ProjectSummary,
+    hidden: Hidden,
+    pinned: Pinned,
+) -> ProjectCard {
     let (works, prs) = snapshot
         .works
         .iter()
@@ -295,8 +306,9 @@ fn card(snapshot: &StateSnapshot, project: &ProjectSummary, hidden: Hidden) -> P
         href: route::works_href(&project.id),
         icon_url: icon_url(project),
         priority: project.priority,
-        kinds: kind_marks(project),
-        tone_style: project.tone.as_ref().map(tone_style),
+        kinds: kind_labels(project),
+        hue: project_hue(project),
+        pinned: pinned(&project.id),
         active: project.active,
         works,
         prs,
@@ -320,26 +332,36 @@ pub fn project_card_except(
         .projects
         .iter()
         .find(|p| p.id == *project)
-        .map(|p| card(snapshot, p, hidden))
+        .map(|p| card(snapshot, p, hidden, &|_| false))
 }
 
-/// スナップショットから企画の一覧を作る。並びはスナップショットのまま変えない。
+/// スナップショットから企画の一覧を作る（ピン留めなし）。
 pub fn board(snapshot: &StateSnapshot) -> Board {
-    board_except(snapshot, &|_| false)
+    board_except(snapshot, &|_| false, &|_| false)
 }
 
-/// [`board`] の、判断待ちの数から `hidden` を除くもの。
-pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden) -> Board {
+/// [`board`] の、判断待ちの数から `hidden` を除き、`pinned` の企画をピン留めとして扱うもの。
+pub fn board_except(snapshot: &StateSnapshot, hidden: Hidden, pinned: Pinned) -> Board {
     let mut board = Board::default();
     for project in &snapshot.projects {
-        let card = card(snapshot, project, hidden);
+        let card = card(snapshot, project, hidden, pinned);
         if project.active {
             board.active.push(card);
         } else {
             board.inactive.push(card);
         }
     }
+    sort_projects(&mut board.active);
+    sort_projects(&mut board.inactive);
     board
+}
+
+/// 企画の並び（#172）。ピン留めした企画を最上部に置き、そのあと（ピン留めした企画どうしも）色相環の順
+/// （色相の小さい順）に並べる。スマホの縦の並びで、上から下へ色相が滑らかに移る。色相が同じなら名前、ID の順。
+pub fn sort_projects(cards: &mut [ProjectCard]) {
+    cards.sort_by(|a, b| {
+        (!a.pinned, a.hue, &a.name, &a.id).cmp(&(!b.pinned, b.hue, &b.name, &b.id))
+    });
 }
 
 /// 企画の画面の dot の欄に出す、注意が要るもの（開いている判断待ちの問い）。新しい順に `limit` 件まで。
@@ -893,6 +915,7 @@ mod tests {
             ],
             kinds: vec![],
             tone: None,
+            hue: None,
             repos: vec![],
             updated_at: None,
         }
@@ -1039,29 +1062,81 @@ mod tests {
         assert!(lines[2].finished && !lines[0].finished);
     }
 
+    fn hued(mut project: ProjectSummary, hue: u32) -> ProjectSummary {
+        project.hue = Some(hue);
+        project
+    }
+
     #[test]
-    fn keeps_snapshot_order_and_splits_inactive() {
+    fn sorts_by_hue_and_splits_inactive() {
         let state = snapshot(
             vec![
-                project("b", "ばら", true, None),
-                project("a", "あお", true, None),
-                project("c", "かぜ", true, Some(Priority::P2)),
-                project("d", "そら", false, Some(Priority::P1)),
+                hued(project("b", "ばら", true, None), 300),
+                hued(project("a", "あお", true, None), 20),
+                hued(project("c", "かぜ", true, Some(Priority::P2)), 140),
+                hued(project("d", "そら", false, Some(Priority::P1)), 0),
+                hued(project("e", "あめ", true, None), 140),
             ],
             vec![],
             vec![],
         );
         let board = board(&state);
         let names: Vec<_> = board.active.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["ばら", "あお", "かぜ"]);
+        // 色相環の順。色相が同じなら名前の順。
+        assert_eq!(names, ["あお", "あめ", "かぜ", "ばら"]);
+        let hues: Vec<_> = board.active.iter().map(|c| c.hue).collect();
+        assert_eq!(hues, [20, 140, 140, 300]);
         assert_eq!(board.inactive.len(), 1);
         assert_eq!(board.inactive[0].name, "そら");
-        assert_eq!(board.active[0].href, "#/projects/b");
-        // 自由なタグは企画のプレートに出さない。種類のタグがなければ中立の色になる。
-        assert_eq!(board.active[0].kinds, []);
-        assert_eq!(board.active[0].tone_style, None);
+        assert_eq!(board.active[0].href, "#/projects/a");
+        // 自由なタグは企画のプレートに出さない。
+        assert!(board.active[0].kinds.is_empty());
         assert!(board.active[0].active);
         assert!(!board.inactive[0].active);
+        assert!(board.active.iter().all(|c| !c.pinned));
+    }
+
+    #[test]
+    fn pinned_projects_come_first_in_hue_order() {
+        let state = snapshot(
+            vec![
+                hued(project("b", "ばら", true, None), 300),
+                hued(project("a", "あお", true, None), 20),
+                hued(project("c", "かぜ", true, None), 140),
+                hued(project("z", "ゆき", true, None), 200),
+                hued(project("d", "そら", false, None), 90),
+                hued(project("f", "つき", false, None), 10),
+            ],
+            vec![],
+            vec![],
+        );
+        let pinned = |id: &ProjectId| matches!(id.0.as_str(), "b" | "z" | "d");
+        let board = board_except(&state, &|_| false, &pinned);
+        let names: Vec<_> = board
+            .active
+            .iter()
+            .map(|c| (c.name.as_str(), c.pinned))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("ゆき", true),
+                ("ばら", true),
+                ("あお", false),
+                ("かぜ", false)
+            ]
+        );
+        let inactive: Vec<_> = board.inactive.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(inactive, ["そら", "つき"]);
+    }
+
+    #[test]
+    fn hue_falls_back_to_the_id() {
+        let state = snapshot(vec![project("p", "企画", true, None)], vec![], vec![]);
+        assert_eq!(
+            board(&state).active[0].hue,
+            deck_api::derived_hue(&ProjectId("p".into()))
+        );
     }
 
     #[test]
@@ -1092,8 +1167,8 @@ mod tests {
     fn counts_open_attention_per_project() {
         let state = snapshot(
             vec![
-                project("p", "企画", true, None),
-                project("q", "別", true, None),
+                hued(project("p", "企画", true, None), 10),
+                hued(project("q", "別", true, None), 20),
             ],
             vec![work("p", 1, "聞きたい", Column::InProgress)],
             vec![
@@ -1107,7 +1182,7 @@ mod tests {
         assert_eq!(board.active[1].attention, 1);
         // スヌーズ中のものは数えない。
         let hidden = |a: &AttentionItem| a.id.0 == "a1";
-        let shown = board_except(&state, &hidden);
+        let shown = board_except(&state, &hidden, &|_| false);
         assert_eq!(shown.active[0].attention, 1);
         assert_eq!(
             project_card_except(&state, &ProjectId("p".into()), &hidden).map(|c| c.attention),
@@ -1461,10 +1536,10 @@ mod tests {
 
     #[test]
     fn icon_url_is_versioned_and_encoded() {
-        let mut with_icon = project("a b", "企画", true, None);
+        let mut with_icon = hued(project("a b", "企画", true, None), 1);
         with_icon.icon_version = Some("abc123".into());
         let state = snapshot(
-            vec![with_icon, project("c", "無し", true, None)],
+            vec![with_icon, hued(project("c", "無し", true, None), 2)],
             vec![],
             vec![],
         );

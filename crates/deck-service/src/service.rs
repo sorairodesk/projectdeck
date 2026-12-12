@@ -1085,10 +1085,12 @@ impl Service {
         projects: Vec<ProjectSummary>,
     ) -> Result<(), StoreError> {
         for mut project in projects {
-            // Active・種類・アイコンは利用者が決める値なので、取得した値で上書きしない。
+            // Active・種類・アイコン・色相は利用者が決める値なので、取得した値で上書きしない
+            // （色相は今は保存の側が ID から決める。取得した値と比べて、毎回書き直さないように引き継ぐ）。
             if let Some(stored) = state.projects.iter().find(|p| p.id == project.id) {
                 project.active = stored.active;
                 project.icon_version = stored.icon_version.clone();
+                project.hue = stored.hue;
                 project.set_kinds(&stored.kinds);
             }
             if !state.projects.contains(&project) {

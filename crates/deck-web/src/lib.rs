@@ -34,6 +34,7 @@ pub mod mods;
 pub mod notice;
 pub mod orca;
 pub mod outbox;
+pub mod pin;
 pub mod pulse;
 pub mod quick_reply;
 pub mod quote_reply;

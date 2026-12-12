@@ -359,6 +359,7 @@ fn project() -> ProjectSummary {
         tags: vec![Tag("rebuild".into())],
         kinds: vec![ProjectKind::Personal, ProjectKind::Research],
         tone: project_tone(&[ProjectKind::Personal, ProjectKind::Research]),
+        hue: Some(derived_hue(&ProjectId("project-deck".into()))),
         repos: vec![work_ref().repo],
         updated_at: Some(at("2026-12-01T09:00:00Z")),
     }
