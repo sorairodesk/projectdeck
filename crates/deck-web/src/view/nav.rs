@@ -1,7 +1,8 @@
 //! 案C の左の欄（企画の一覧と、判断待ち・Idea などの入口）と、スマホ幅の下のタブ。
 //!
-//! 今までの歯車のメニューの中身は左の欄の「その他」に移す。スマホ幅では左の欄を畳み、
-//! 下のタブ（Deck・判断待ち・Idea・その他）にする。
+//! 今までの歯車のメニューの中身は左の欄の「その他」に移す。「その他」は畳める節で、押しても本文は
+//! 変えない（既定は開いておき、通信量を抑える切り替えなどがすぐ見えるようにする。#314・#369）。
+//! スマホ幅では左の欄を畳み、下のタブ（Deck・判断待ち・Idea・全体の流れ・Agent・その他）にする（#330）。
 
 use deck_api::ProjectId;
 use leptos::prelude::*;
@@ -14,8 +15,8 @@ use crate::sync::Shared;
 use crate::view::cloud::CloudMenu;
 use crate::view::devices::DeviceMenu;
 use crate::view::icons::{
-    bot_icon, bulb_icon, chevron_icon, grid_icon, inbox_icon, more_icon, pin_icon, pulse_icon,
-    sidebar_icon,
+    bot_icon, bulb_icon, chevron_icon, close_icon, grid_icon, inbox_icon, more_icon, pin_icon,
+    pulse_icon, sidebar_icon,
 };
 use crate::view::parts::{IconSize, ProjectIcon};
 use crate::view::pins;
@@ -23,7 +24,7 @@ use crate::view::saver::SaverSwitch;
 use crate::view::snooze as snoozing;
 use crate::view::theme::ThemeSwitch;
 use crate::view::time::{now, utc_offset_secs};
-use crate::view::unread::{self, NewDot, NewMark};
+use crate::view::unread::{self, NewDot};
 
 /// 開いている判断待ちの数（スヌーズ中を除く）。
 fn waiting_count(shared: Shared) -> Memo<usize> {
@@ -41,6 +42,22 @@ fn agents_new(shared: Shared) -> Memo<bool> {
             .snapshot
             .with(|s| s.as_ref().is_some_and(unread::agents_have_new))
     })
+}
+
+/// 「その他」の中にある行き先のタブか。左の欄では、その他を畳んでいる間はその他の行に選択の印を付ける。
+fn in_more(tab: Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Search | Tab::Reading | Tab::Models | Tab::Load | Tab::QuickReplies
+    )
+}
+
+/// 下のタブに並べる行き先か。それ以外の画面にいるときは、下のタブの「その他」に選択の印を付ける。
+fn in_tab_bar(tab: Tab) -> bool {
+    matches!(
+        tab,
+        Tab::Deck | Tab::Attention | Tab::Ideas | Tab::Timeline | Tab::Agents
+    )
 }
 
 /// 件数の札。0 なら出さない。
@@ -119,7 +136,9 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let tab = Signal::derive(move || page.with(Page::tab));
     let waiting = waiting_count(shared);
     let agents_fresh = agents_new(shared);
-    let more = RwSignal::new(false);
+    // その他の節。畳んだ状態をブラウザに覚え、既定は開いておく。
+    let more_fold = Fold::new("more");
+    let more_open = move || !more_fold.on.get();
     let bar = Fold::new("bar");
     let projects_fold = Fold::new("projects");
     let entries_fold = Fold::new("entries");
@@ -210,20 +229,24 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
             {link(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None)}
             {link(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",
                 Some((move || agents_fresh.get().then(|| view! { <NewDot /> })).into_any()))}
+            // その他は節を開く・畳むだけで、本文は変えない。選択の印は1か所だけにするので、ここに付けるのは
+            // 中の行き先にいて、その他を畳んでいる間だけ（開いていれば中の行き先に印が付く）。
             <button
                 type="button"
                 class="nav-link nav-more-toggle"
-                class:on=move || more.get()
-                aria-expanded=move || more.get().to_string()
+                class:on=move || !more_open() && in_more(tab.get())
+                title=move || if more_open() { "その他を畳む" } else { "その他を開く" }
+                aria-expanded=move || more_open().to_string()
                 data-ui="nav-more"
-                on:click=move |_| more.update(|open| *open = !*open)
+                on:click=move |_| more_fold.toggle()
             >
                 {more_icon()}
                 <span class="nav-label">"その他"</span>
+                <span class="nav-more-chevron" class:folded=move || !more_open()>{chevron_icon()}</span>
             </button>
-            <Show when=move || more.get()>
+            <Show when=more_open>
                 <div class="nav-more menu-body">
-                    <MoreMenu shared=shared page=page with_main=false on_pick=Callback::new(|()| ()) />
+                    <MoreMenu shared=shared page=page on_pick=Callback::new(|()| ()) />
                 </div>
             </Show>
             </div>
@@ -301,12 +324,11 @@ pub fn progress_bar(progress: u32) -> impl IntoView {
 }
 
 /// 「その他」の中身。今までの歯車のメニューの中身（全体の画面、端末、通信と取得）。
-/// `with_main` のときは、左の欄に並べている全体の流れと Agent も入れる（スマホ幅の下のタブ用）。
+/// 全体の流れと Agent は、左の欄でも下のタブでも外に並べるので、ここには入れない。
 #[component]
 pub fn MoreMenu(
     shared: Shared,
     page: Signal<Page>,
-    with_main: bool,
     /// 行き先を選んだとき。下のタブの欄を閉じるのに使う。
     on_pick: Callback<()>,
 ) -> impl IntoView {
@@ -323,14 +345,9 @@ pub fn MoreMenu(
                 .map(|s| cards::github_fetched(s, now(), utc_offset_secs()))
         })
     });
-    let agents_fresh = agents_new(shared);
     let menu_link =
         move |target: Tab, key: &'static str, href: &'static str, name: &'static str| {
             let on = move || tab.get() == target;
-            // Agent には、まだ読んでいない返答や知らせがあれば印を添える。
-            let mark = move || {
-                (target == Tab::Agents && agents_fresh.get()).then(|| view! { " " <NewMark /> })
-            };
             view! {
                 <a
                     href=href
@@ -341,7 +358,6 @@ pub fn MoreMenu(
                     data-ui-key=key
                 >
                     {name}
-                    {mark}
                 </a>
             }
         };
@@ -355,10 +371,6 @@ pub fn MoreMenu(
         <section>
             <h2>"全体"</h2>
             {menu_link(Tab::Search, "search", route::SEARCH_HREF, "探す")}
-            {with_main.then(|| view! {
-                {menu_link(Tab::Timeline, "timeline", route::TIMELINE_HREF, "全体の流れ")}
-                {menu_link(Tab::Agents, "agents", route::AGENTS_HREF, "Agent")}
-            })}
             {menu_link(Tab::Reading, "reading", route::READING_HREF, "Issue と PR")}
             {menu_link(Tab::Models, "models", route::MODELS_HREF, "モデルと推論")}
             {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
@@ -389,12 +401,12 @@ pub fn MoreMenu(
     }
 }
 
-/// スマホ幅の下のタブ。Deck・判断待ち・Idea・その他。その他は下から欄を開く。
+/// スマホ幅の下のタブ。Deck・判断待ち・Idea・全体の流れ・Agent・その他。その他は下から欄を開く。
 #[component]
 pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
     let tab = Signal::derive(move || page.with(Page::tab));
     let waiting = waiting_count(shared);
-    // 未読の印。Deck は企画の bot、その他は Agent の一覧（その他の中にある）。
+    // 未読の印。Deck は企画の bot、Agent は Agent の一覧。
     let bots_fresh = Memo::new(move |_| {
         shared
             .snapshot
@@ -406,9 +418,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
         page.track();
         sheet.set(false);
     });
-    let more_on = Memo::new(move |_| {
-        sheet.get() || !matches!(tab.get(), Tab::Deck | Tab::Attention | Tab::Ideas)
-    });
+    let more_on = Memo::new(move |_| sheet.get() || !in_tab_bar(tab.get()));
     let item = move |target: Tab,
                      key: &'static str,
                      href: &'static str,
@@ -434,7 +444,21 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
         <Show when=move || sheet.get()>
             <div class="sheet-backdrop" on:click=move |_| sheet.set(false)></div>
             <div class="sheet menu-body" role="dialog" aria-label="その他">
-                <MoreMenu shared=shared page=page with_main=true on_pick=Callback::new(move |()| sheet.set(false)) />
+                // 閉じる手がかりを画面に出す（#368）。背景を押しても閉じる。
+                <div class="sheet-head">
+                    <h2 class="sheet-title">"その他"</h2>
+                    <button
+                        type="button"
+                        class="icon-button sheet-close"
+                        title="閉じる"
+                        aria-label="その他を閉じる"
+                        data-ui="sheet-close"
+                        on:click=move |_| sheet.set(false)
+                    >
+                        {close_icon()}
+                    </button>
+                </div>
+                <MoreMenu shared=shared page=page on_pick=Callback::new(move |()| sheet.set(false)) />
             </div>
         </Show>
         <nav class="tab-bar" aria-label="タブ" data-ui="tab-bar">
@@ -443,6 +467,9 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
             {item(Tab::Attention, "attention", route::ATTENTION_HREF, inbox_icon().into_any(), "判断待ち",
                 Some(count_badge(waiting, "tab-count").into_any()))}
             {item(Tab::Ideas, "ideas", route::IDEAS_HREF, bulb_icon().into_any(), "Idea", None)}
+            {item(Tab::Timeline, "timeline", route::TIMELINE_HREF, pulse_icon().into_any(), "全体の流れ", None)}
+            {item(Tab::Agents, "agents", route::AGENTS_HREF, bot_icon().into_any(), "Agent",
+                Some((move || agents_fresh.get().then(|| view! { <NewDot /> })).into_any()))}
             <button
                 type="button"
                 class="tab-item"
@@ -452,10 +479,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 data-ui-key="more"
                 on:click=move |_| sheet.update(|open| *open = !*open)
             >
-                <span class="tab-icon">
-                    {more_icon()}
-                    {move || agents_fresh.get().then(|| view! { <NewDot /> })}
-                </span>
+                <span class="tab-icon">{more_icon()}</span>
                 <span class="tab-label">"その他"</span>
             </button>
         </nav>

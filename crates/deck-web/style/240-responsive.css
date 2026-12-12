@@ -35,7 +35,7 @@
   main { padding: var(--space-4) var(--space-5); }
   .tab-bar {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     position: fixed;
     left: 0;
     right: 0;
@@ -92,6 +92,11 @@
     border-radius: var(--radius-card) var(--radius-card) 0 0;
     box-shadow: var(--shadow-pop);
   }
+  /* その他の欄の見出しと閉じるボタン（#368）。背景を押しても閉じるが、画面の手がかりとして×を置く */
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); margin-top: calc(var(--space-4) * -1); }
+  .sheet-title { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-strong); color: var(--ink); }
+  .sheet-close { display: inline-flex; align-items: center; justify-content: center; width: var(--size-touch); height: var(--size-touch); }
+  .top-refresh { min-height: var(--size-touch); }
   .works-back { display: inline-flex; align-items: center; justify-content: center; }
   .works-center > .works-head { flex-wrap: wrap; }
   .works-stats { order: 9; flex-basis: 100%; padding-left: calc(var(--size-control) + var(--space-4)); }
