@@ -16,6 +16,13 @@
 }
 .saver-text { display: grid; gap: var(--space-1); min-width: 0; }
 .saver-text strong { font-weight: var(--weight-strong); }
+/* スマホ幅では帯を1行にする。説明は帯を指したときの title に出す（view/saver.rs。#370） */
+@media (max-width: 759px) {
+  .saver-band { gap: var(--space-4); padding: var(--space-2) var(--space-5); }
+  .saver-text strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .saver-detail { display: none; }
+  .saver-band .saver-button { min-height: var(--size-touch); padding: 0 var(--space-4); }
+}
 .saver-band .saver-button { color: var(--warn); background: transparent; border-color: var(--warn-line); }
 .saver-band .saver-button:hover { background: color-mix(in srgb, var(--warn) var(--mix-tint), transparent); border-color: var(--warn); }
 

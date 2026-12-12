@@ -23,19 +23,25 @@ pub fn saver_signal(shared: Shared) -> Signal<bool> {
     })
 }
 
-/// 画面の最上部の帯。通常のときは何も出さない。
+/// 帯の説明の文。スマホ幅では帯を1行にするので、説明は指したとき（`title`）に回す。
+fn detail_text(reason: Option<SaverReason>) -> String {
+    format!(
+        "{}。途中の文字・長いツール出力・画像は送らない。",
+        reason_text(reason)
+    )
+}
+
+/// 画面の最上部の帯。通常のときは何も出さない。スマホ幅では見出しと「通常に戻す」だけの1行にし、
+/// 本文の場所を取りすぎないようにする（#370）。
 #[component]
 pub fn SaverBand(shared: Shared) -> impl IntoView {
     let mode: RwSignal<ModeState> = shared.mode;
     view! {
         <Show when=move || mode.get().mode.is_saver()>
             <div class="saver-band" role="status">
-                <div class="saver-text">
+                <div class="saver-text" title=move || detail_text(mode.get().reason)>
                     <strong>"通信量を抑えて表示中"</strong>
-                    <span>
-                        {move || reason_text(mode.get().reason)}
-                        "。途中の文字・長いツール出力・画像は送らない。"
-                    </span>
+                    <span class="saver-detail">{move || detail_text(mode.get().reason)}</span>
                 </div>
                 <button
                     type="button"
