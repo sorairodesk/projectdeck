@@ -34,6 +34,7 @@ fn pr(number: u32, state: PrState) -> PrRef {
         state,
         head_sha: Some("3fa9c21d0000000000000000000000000000abcd".into()),
         ci: None,
+        origin: None,
     }
 }
 
