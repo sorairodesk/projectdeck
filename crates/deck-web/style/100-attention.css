@@ -155,3 +155,8 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .answer-impact { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .answer-impact-list { margin: 0; padding-left: var(--space-5); color: var(--ink-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .answer-diff { max-height: var(--size-scroll-max); overflow-y: auto; }
+
+/* 答え終えた知らせ（view/answer.rs の HeldNotices）。答えた判断待ちは一覧から消えるので、何に何と答えたかを残す */
+.answer-receipt-ok { color: var(--ok); background: var(--ok-fill); }
+.attention-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
+.attention-next > p { margin: 0; }

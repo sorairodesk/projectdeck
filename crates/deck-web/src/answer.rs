@@ -686,6 +686,39 @@ impl Holds {
     }
 }
 
+/// 文を、知らせに出せる長さの1行にする。最初の空でない行を `max` 文字までにし、切ったら「…」を付ける。
+pub fn one_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut short: String = line.chars().take(max).collect();
+    if line.chars().count() > max {
+        short.push('…');
+    }
+    short
+}
+
+/// 答えを送り終えたことを伝える知らせの文。答えた判断待ちは一覧から消えるので、何に何と答えたかを残す。
+/// `summary` はサービスが閉じた判断待ちに付ける答えの要約（[`deck_api::AttentionDisplay::answer_summary`]）。
+pub fn receipt_text(ask: &str, summary: Option<&str>) -> String {
+    match summary.map(|s| one_line(s, RECEIPT_SUMMARY_CHARS)) {
+        Some(summary) if !summary.is_empty() => {
+            format!("「{ask}」に回答しました（{summary}）。")
+        }
+        _ => format!("「{ask}」に回答しました。"),
+    }
+}
+
+/// 答えを送れなかった（送っている間に判断待ちが閉じた）ことを伝える知らせの文。
+pub fn receipt_failed_text(ask: &str, message: &str) -> String {
+    format!("「{ask}」への答えは届いていません：{message}")
+}
+
+/// 回答の知らせに出す、答えの要約の長さの上限（文字）。
+const RECEIPT_SUMMARY_CHARS: usize = 40;
+
 #[cfg(test)]
 mod tests {
     use deck_api::Truncation;
@@ -737,6 +770,40 @@ mod tests {
 
     fn conflict() -> ClientError {
         api_error(ApiErrorKind::Conflict)
+    }
+
+    #[test]
+    fn receipt_says_what_was_answered() {
+        assert_eq!(
+            receipt_text("どれにしますか", Some("A、B")),
+            "「どれにしますか」に回答しました（A、B）。"
+        );
+        // 要約がない（古いサービス）・空のときは、答えたことだけを言う。
+        assert_eq!(
+            receipt_text("どれにしますか", None),
+            "「どれにしますか」に回答しました。"
+        );
+        assert_eq!(
+            receipt_text("どれにしますか", Some("  \n")),
+            "「どれにしますか」に回答しました。"
+        );
+        // 文章の答えは長いので、最初の行を切って出す。
+        let long = format!("{}\n2行目", "あ".repeat(50));
+        assert_eq!(
+            receipt_text("問い", Some(&long)),
+            format!("「問い」に回答しました（{}…）。", "あ".repeat(40))
+        );
+        assert_eq!(
+            receipt_failed_text("問い", "もう閉じています"),
+            "「問い」への答えは届いていません：もう閉じています"
+        );
+    }
+
+    #[test]
+    fn one_line_takes_the_first_non_empty_line() {
+        assert_eq!(one_line("\n  一行目 \n二行目", 10), "一行目");
+        assert_eq!(one_line("abcdef", 3), "abc…");
+        assert_eq!(one_line("", 3), "");
     }
 
     #[test]
