@@ -103,6 +103,23 @@ pub struct PrRef {
     /// 開いている PR の CI。検査がないときと、閉じた PR では持たない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ci: Option<CiState>,
+    /// PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの
+    /// ブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PrOrigin>,
+}
+
+/// PR の出どころ（[`PrRef::origin`]）。公開のリポジトリでは誰でも fork から PR を出せるので、
+/// 自動の流れ（Track のつなぎ・レビュー・キュー）に入れてよいかをこれで分ける。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PrOrigin {
+    /// PR を出した GitHub のアカウント（login）。アカウントが消えていれば空。
+    pub author: String,
+    /// head のブランチの名前。
+    pub head_branch: String,
+    /// head のブランチがこのリポジトリの外（fork、または消えた fork）にある。
+    pub cross_repository: bool,
 }
 
 /// 作業（下の層のカード）。判断待ちの有無はここに持たず、[`StateSnapshot::attention`] から出す。

@@ -365,6 +365,7 @@ mod tests {
             state,
             head_sha: Some(head.into()),
             ci,
+            origin: None,
         }
     }
 
