@@ -11,6 +11,7 @@ mod dot;
 mod drain;
 mod duet;
 mod gateway;
+mod harness;
 mod ideas;
 mod limits;
 mod mcp_usage;

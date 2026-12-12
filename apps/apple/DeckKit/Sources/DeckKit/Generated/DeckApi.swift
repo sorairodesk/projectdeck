@@ -3124,6 +3124,59 @@ public struct GpuStatus: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 選んだハーネス：別リポジトリの名前（設定の `agent_repos` の `name`）と、ハーネスの名前（フォルダの名前）。
+public struct HarnessRef: Codable, Sendable, Equatable, Hashable {
+	public let repo: String
+	public let name: String
+
+	public init(repo: String, name: String) {
+		self.repo = repo
+		self.name = name
+	}
+}
+
+/// 今選べるハーネス1つ（別リポジトリの今の `current` の commit で確かめたもの）。
+public struct HarnessChoice: Codable, Sendable, Equatable, Hashable {
+	public let harness: HarnessRef
+	/// 確かめた commit の ID（16進）。
+	public let commit: String
+	/// ハーネスに書いた短い説明。
+	public let description: String?
+
+	public init(harness: HarnessRef, commit: String, description: String?) {
+		self.harness = harness
+		self.commit = commit
+		self.description = description
+	}
+}
+
+/// 企画が選んでいるハーネス。選んでいない企画は、組み込みのハーネスで動く。
+public struct ProjectHarness: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let harness: HarnessRef
+	public let updated_at: Date
+
+	public init(project: ProjectId, harness: HarnessRef, updated_at: Date) {
+		self.project = project
+		self.harness = harness
+		self.updated_at = updated_at
+	}
+}
+
+/// 選べるハーネスと、企画ごとの選択（`GET /v2/harnesses`、`POST /v2/project-harness` の応答）。
+public struct HarnessesResponse: Codable, Sendable, Equatable, Hashable {
+	/// 今選べるもの（別リポジトリの設定の順、その中は名前の順）。
+	public let choices: [HarnessChoice]
+	/// 企画ごとの選択（企画の ID の順）。選んだハーネスが今読めなくても残す（その企画の作業は始めずに
+	/// 判断待ちにする）。
+	public let selected: [ProjectHarness]
+
+	public init(choices: [HarnessChoice], selected: [ProjectHarness]) {
+		self.choices = choices
+		self.selected = selected
+	}
+}
+
 /// 履歴の1件の中身。
 public enum HistoryContent: Codable, Sendable, Equatable, Hashable {
 	/// 文字だけの項目（Issue の列の移動、PR の作成と merge、文字だけの報告）。
@@ -4713,6 +4766,20 @@ public struct SetProjectActiveRequest: Codable, Sendable, Equatable, Hashable {
 
 	public init(active: Bool) {
 		self.active = active
+	}
+}
+
+/// 企画のハーネスを選ぶ・既定に戻す（`POST /v2/project-harness`）。選べるのは `choices` にあるものだけ。
+public struct SetProjectHarnessRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 省くと組み込みのハーネスに戻す。
+	public let harness: HarnessRef?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, harness: HarnessRef?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.harness = harness
+		self.idempotency_key = idempotency_key
 	}
 }
 

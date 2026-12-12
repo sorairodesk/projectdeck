@@ -1196,5 +1196,28 @@ fn the_project_review_guide_is_passed_to_the_reviewer() {
     h.tick();
     let requests = h.reviewer.requests();
     let second = requests.iter().find(|r| r.number == 2).unwrap();
-    assert_eq!(second.guide_files, [file]);
+    assert_eq!(second.guide_files, std::slice::from_ref(&file));
+
+    // 企画が選んだハーネスの `review.append` は、そのあとに足す。
+    let root = dir.join("skills").join(A).join("harnesses/loop");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("harness.json"),
+        r#"{"version": 1, "review": {"append": "review.md"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("review.md"), "ハーネスの決まり").unwrap();
+    let pick = HarnessRef {
+        repo: "skills".into(),
+        name: "loop".into(),
+    };
+    crate::service::lock(&h.service.inner)
+        .store
+        .set_project_harness(&project(), Some(&pick), at(0))
+        .unwrap();
+    h.open_pr(3);
+    h.tick();
+    let requests = h.reviewer.requests();
+    let third = requests.iter().find(|r| r.number == 3).unwrap();
+    assert_eq!(third.guide_files, [file, root.join("review.md")]);
 }

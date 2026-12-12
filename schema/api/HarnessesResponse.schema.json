@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "HarnessChoice": {
+      "description": "今選べるハーネス1つ（別リポジトリの今の `current` の commit で確かめたもの）。",
+      "properties": {
+        "commit": {
+          "description": "確かめた commit の ID（16進）。",
+          "type": "string"
+        },
+        "description": {
+          "description": "ハーネスに書いた短い説明。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "harness": {
+          "$ref": "#/$defs/HarnessRef"
+        }
+      },
+      "required": [
+        "harness",
+        "commit"
+      ],
+      "type": "object"
+    },
+    "HarnessRef": {
+      "description": "選んだハーネス：別リポジトリの名前（設定の `agent_repos` の `name`）と、ハーネスの名前（フォルダの名前）。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProjectHarness": {
+      "description": "企画が選んでいるハーネス。選んでいない企画は、組み込みのハーネスで動く。",
+      "properties": {
+        "harness": {
+          "$ref": "#/$defs/HarnessRef"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/Timestamp"
+        }
+      },
+      "required": [
+        "project",
+        "harness",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "選べるハーネスと、企画ごとの選択（`GET /v2/harnesses`、`POST /v2/project-harness` の応答）。",
+  "properties": {
+    "choices": {
+      "description": "今選べるもの（別リポジトリの設定の順、その中は名前の順）。",
+      "items": {
+        "$ref": "#/$defs/HarnessChoice"
+      },
+      "type": "array"
+    },
+    "selected": {
+      "description": "企画ごとの選択（企画の ID の順）。選んだハーネスが今読めなくても残す（その企画の作業は始めずに\n判断待ちにする）。",
+      "items": {
+        "$ref": "#/$defs/ProjectHarness"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "choices",
+    "selected"
+  ],
+  "title": "HarnessesResponse",
+  "type": "object"
+}

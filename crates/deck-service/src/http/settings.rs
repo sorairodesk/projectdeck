@@ -15,5 +15,9 @@ pub(super) fn dispatch(
             json(service.set_agent_settings(body(headers, payload)?)?)
         }
         SettingsRoute::GetAgentDefaults => with_etag(headers, &service.agent_defaults()),
+        SettingsRoute::GetHarnesses => with_etag(headers, &service.harnesses()?),
+        SettingsRoute::SetProjectHarness => {
+            json(service.set_project_harness(body(headers, payload)?)?)
+        }
     }
 }
