@@ -1,5 +1,6 @@
 //! マージキューの試験。GitHub は [`FakeMergeQueueGitHub`]、動いている版は [`FakeDeployer`] に差し替える。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -77,6 +78,9 @@ struct Harness {
     reviewer: FakePrReviewer,
     clock: Arc<TestClock>,
     keys: Mutex<u32>,
+    /// 外部 PR（[`super::gate`] が通さない PR）とみなす番号。ほかの PR は通す（fork でも。fork の守りは
+    /// レビューとキューの手前でも確かめる）。
+    external: Arc<Mutex<HashSet<u32>>>,
     _home: tempfile::TempDir,
 }
 
@@ -146,6 +150,14 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         Arc::new(reviewer.clone()),
     );
     queue.review_inline = inline;
+    let external: Arc<Mutex<HashSet<u32>>> = Arc::default();
+    let marked = external.clone();
+    queue.pr_gate = Arc::new(
+        move |_, _, pr| match marked.lock().unwrap().contains(&pr.number) {
+            true => Err("Deck の作業セッションのブランチから出ていない PR".into()),
+            false => Ok(()),
+        },
+    );
     service.enable_merge_queue(queue).unwrap();
     Harness {
         service,
@@ -154,6 +166,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         reviewer,
         clock,
         keys: Mutex::new(0),
+        external,
         _home: home,
     }
 }
@@ -177,6 +190,7 @@ impl Harness {
                 labeled_before: vec![],
                 body: String::new(),
                 from_fork: false,
+                head_branch: String::new(),
             },
         );
     }
@@ -257,7 +271,7 @@ fn reviewing(drafts: bool) -> Harness {
 fn old_entry(h: &Harness, number: u32, state: MergeQueueState) -> MergeQueueEntry {
     let mut entry = h
         .service
-        .new_entry(&project(), &item(number), None)
+        .new_entry(&project(), &item(number), None, false)
         .unwrap();
     entry.state = state;
     entry.message = Some("CI を待っている".into());
@@ -707,6 +721,45 @@ fn auto_enqueue_does_not_bring_back_a_removed_pr_until_a_new_push() {
     assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
 }
 
+/// 外部 PR（Deck の作業セッションのブランチから出ていない PR）は、自動ではキューに入れず、レビュー
+/// 担当にも読ませない。利用者がカードから入れるのはよい（#319）。
+#[test]
+fn an_external_pr_is_neither_reviewed_nor_enqueued_automatically() {
+    for review in [false, true] {
+        let h = harness_with(|c| {
+            c.auto_enqueue = true;
+            c.agent_review = review;
+        });
+        h.open_pr(1);
+        h.open_pr(2);
+        h.external.lock().unwrap().insert(2);
+        h.tick();
+        assert_eq!(h.writes(), ["label #1 queue"], "review: {review}");
+        assert!(h.reviewer.requests().iter().all(|r| r.number != 2));
+        let reviews = h.service.review_records().unwrap();
+        assert!(reviews.iter().all(|r| r.pr.number().0 != 2), "{reviews:?}");
+        h.enqueue(2);
+        assert_eq!(h.entry(2).state, MergeQueueState::Waiting);
+    }
+}
+
+/// 利用者の許可を挟まない dot の `enqueue_pr`（`dot_enqueue` が `auto`）は、外部 PR を入れない。
+#[test]
+fn an_unapproved_dot_enqueue_refuses_an_external_pr() {
+    let h = harness_with(|c| c.dot_enqueue_auto = true);
+    h.open_pr(1);
+    h.external.lock().unwrap().insert(1);
+    let dot = CoordinatorId(crate::GLOBAL_COORDINATOR.into());
+    let input = serde_json::json!({
+        "project": "project-deck", "repo": "example/project-deck", "number": 1,
+    });
+    let error = h.service.dot_write(&dot, "enqueue_pr", &input).unwrap_err();
+    assert_eq!(error.kind, ApiErrorKind::Conflict);
+    assert!(error.message.contains("承認なしには"), "{}", error.message);
+    assert!(h.service.queue_entries().unwrap().is_empty());
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+}
+
 #[test]
 fn dot_enqueue_asks_unless_set_to_auto() {
     for auto in [false, true] {
@@ -1080,7 +1133,10 @@ fn a_review_left_unfinished_by_a_restart_is_read_again() {
 fn an_old_bot_decline_in_the_queue_does_not_block_the_new_review() {
     let h = reviewing(false);
     h.open_pr(1);
-    let mut old = h.service.new_entry(&project(), &item(1), None).unwrap();
+    let mut old = h
+        .service
+        .new_entry(&project(), &item(1), None, false)
+        .unwrap();
     old.state = MergeQueueState::Failed;
     old.message = Some("bot がレビューで通さなかった（新しい push で読み直す）: 古い".into());
     h.service.save_entry(&old).unwrap();
