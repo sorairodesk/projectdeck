@@ -48,6 +48,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case promoteIdea
     case getIdea
     case createIdeaDraft
+    case updateIdea
+    case deleteIdea
     case setIdeaIssueSetting
 
     // MARK: - settings
@@ -168,6 +170,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .promoteIdea: return "promote_idea"
         case .getIdea: return "get_idea"
         case .createIdeaDraft: return "create_idea_draft"
+        case .updateIdea: return "update_idea"
+        case .deleteIdea: return "delete_idea"
         case .setIdeaIssueSetting: return "set_idea_issue_setting"
 
         // MARK: - settings
@@ -290,6 +294,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .promoteIdea: return "POST"
         case .getIdea: return "GET"
         case .createIdeaDraft: return "POST"
+        case .updateIdea: return "PUT"
+        case .deleteIdea: return "POST"
         case .setIdeaIssueSetting: return "POST"
 
         // MARK: - settings
@@ -413,6 +419,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .promoteIdea: return "/v2/ideas/{idea}/issue"
         case .getIdea: return "/v2/ideas/{idea}"
         case .createIdeaDraft: return "/v2/ideas/{idea}/draft"
+        case .updateIdea: return "/v2/ideas/{idea}/text"
+        case .deleteIdea: return "/v2/ideas/{idea}/delete"
         case .setIdeaIssueSetting: return "/v2/idea-issue-settings"
 
         // MARK: - settings

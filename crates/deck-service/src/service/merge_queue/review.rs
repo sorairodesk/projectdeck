@@ -400,7 +400,15 @@ impl Service {
         if config.agent_review {
             self.close_stale_reviews(config, &open, now)?;
         }
-        for pr in &open {
+        // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に
+        // 読ませず、自動でも入れない。取り込むかは利用者がカードから決める。
+        let state = lock(&self.inner).store.state()?;
+        let ours: Vec<&QueuePr> = open
+            .iter()
+            .filter(|pr| (queue.pr_gate)(&state, &config.repo, pr).is_ok())
+            .collect();
+        drop(state);
+        for pr in ours {
             let draft = pr.state == PrState::Draft;
             let readable =
                 pr.state == PrState::Open || (draft && config.agent_review && config.review_drafts);
