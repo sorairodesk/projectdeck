@@ -80,6 +80,7 @@ mod track_order;
 mod tracks;
 mod ui_pick;
 mod vault;
+mod work_prs;
 
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
@@ -227,6 +228,8 @@ pub struct Service {
     queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
+    /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
+    work_prs: Mutex<work_prs::WorkPrWatch>,
     /// 書いた作業の節目（`tracks/progress.rs`）。
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
@@ -626,6 +629,7 @@ impl Service {
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
             pr_notices: Mutex::default(),
+            work_prs: Mutex::default(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             gh_accounts: deps.gh_accounts,

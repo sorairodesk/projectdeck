@@ -194,6 +194,86 @@ fn poll_failure_is_reported() {
     assert!(boards(runner).poll_changes(&[]).is_err());
 }
 
+/// 1つの URL を調べられなくても、ほかの URL の変化は見つける。失敗した URL は ETag を変えず、
+/// 次の回に調べ直す。
+#[test]
+fn a_failing_url_does_not_hide_the_changes_of_the_others() {
+    let issues = "repos/me/app/issues?state=all&sort=updated&direction=desc&per_page=1";
+    // 並べ替えると、check-runs が issues より前になる。
+    let checks = "repos/me/app/commits/abc/check-runs";
+    let fresh = |etag: &str| {
+        format!("HTTP/2.0 200 OK\nContent-Type: application/json\nEtag: W/\"{etag}\"\n\n[]")
+    };
+    let broken = Ok(CommandOutput {
+        code: Some(1),
+        stdout: "HTTP/2.0 502 Bad Gateway\n\n".into(),
+        stderr: "gh: HTTP 502".into(),
+    });
+    let same = Ok(CommandOutput {
+        code: Some(1),
+        stdout: "HTTP/2.0 304 Not Modified\nEtag: W/\"x\"\n\n".into(),
+        stderr: "gh: HTTP 304".into(),
+    });
+    let with = |etag: &str, path: &str| format!("gh api -i -H If-None-Match: W/\"{etag}\" {path}");
+    let runner = FakeRunner::default()
+        .ok(&format!("gh api -i {issues}"), &fresh("1"))
+        .ok(&format!("gh api -i {checks}"), &fresh("c1"))
+        .ok(&with("1", issues), &fresh("2"))
+        .respond(&with("2", issues), same.clone())
+        .respond(&with("c1", checks), broken.clone());
+    let boards = boards(runner);
+    let heads = [(repo(), "abc".to_owned())];
+    assert!(!boards.poll_changes(&heads).unwrap());
+
+    // 前の URL（check-runs）が失敗しても、後ろの URL（Issue）の変化を見つける。
+    assert!(boards.poll_changes(&heads).unwrap());
+    // 失敗した URL は前の ETag のまま調べ直す。変化がなく失敗だけなら失敗を返す。
+    assert!(boards.poll_changes(&heads).is_err());
+    let calls = boards.runner.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls.iter().filter(|c| **c == with("c1", checks)).count(),
+        2,
+        "{calls:?}"
+    );
+}
+
+/// 変化を見つけたあとの URL が失敗しても、見つけた変化は失わない（覚えた新しい ETag の変化が、
+/// 次の全件の取得まで埋もれないため）。
+#[test]
+fn a_change_found_before_a_later_failure_is_not_lost() {
+    let issues = "repos/me/app/issues?state=all&sort=updated&direction=desc&per_page=1";
+    // 並べ替えると、`zz` の check-runs が issues より後になる。
+    let checks = "repos/me/zz/commits/abc/check-runs";
+    let fresh = |etag: &str| {
+        format!("HTTP/2.0 200 OK\nContent-Type: application/json\nEtag: W/\"{etag}\"\n\n[]")
+    };
+    let broken = Ok(CommandOutput {
+        code: Some(1),
+        stdout: "HTTP/2.0 502 Bad Gateway\n\n".into(),
+        stderr: "gh: HTTP 502".into(),
+    });
+    let with = |etag: &str, path: &str| format!("gh api -i -H If-None-Match: W/\"{etag}\" {path}");
+    let runner = FakeRunner::default()
+        .ok(&format!("gh api -i {issues}"), &fresh("1"))
+        .ok(&format!("gh api -i {checks}"), &fresh("c1"))
+        .ok(&with("1", issues), &fresh("2"))
+        .respond(&with("c1", checks), broken);
+    let boards = boards(runner);
+    let zz = RepoRef {
+        owner: "me".into(),
+        name: "zz".into(),
+    };
+    let heads = [(zz, "abc".to_owned())];
+    assert!(!boards.poll_changes(&heads).unwrap());
+    assert!(boards.poll_changes(&heads).unwrap());
+    let calls = boards.runner.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls[2..],
+        [with("1", issues), with("c1", checks)],
+        "Issue を先に調べ、そのあと check-runs が失敗した"
+    );
+}
+
 /// `deck` の Project と repo は `Example-Org` の持ち物で、`side` の repo は設定にない owner のもの。
 fn accounts_boards(runner: FakeRunner) -> GitHubBoards<FakeRunner> {
     let deck_repo = RepoRef {

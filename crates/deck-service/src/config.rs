@@ -546,6 +546,9 @@ impl TailscaleIdentityConfig {
 /// 報告のファイルの合計の上限の既定（GiB）。
 const DEFAULT_REPORTS_LIMIT_GIB: u32 = 20;
 
+/// `work_pr_interval_secs` の下限（0 を除く）。PR ごとに `gh pr view`（GraphQL で約1点）を呼ぶので詰めすぎない。
+const MIN_WORK_PR_INTERVAL_SECS: u32 = 15;
+
 /// 設定ファイルの中身。パスはすべて絶対パスで書く。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -620,6 +623,10 @@ pub struct FileConfig {
     /// GitHub を自動で取得する間隔（秒）。省くと1800（30分）。60以上。
     #[serde(default)]
     pub works_interval_secs: Option<u32>,
+    /// 作業セッションが書いている開いた PR の CI を、PR ごとに読み直す間隔（秒）。省くと60。0 にすると
+    /// 読み直さない（CI は `works_interval_secs` の取得と、GitHub の変化の調べで知る）。0 以外は15以上。
+    #[serde(default)]
+    pub work_pr_interval_secs: Option<u32>,
     /// 節目の報告とスレッドの投稿のファイルの合計の上限（GiB）。省くと20。超える投稿は 507 で断る。1以上。
     #[serde(default)]
     pub reports_limit_gib: Option<u32>,
@@ -890,6 +897,14 @@ impl FileConfig {
         }
         if config.works_interval_secs.is_some_and(|secs| secs < 60) {
             return Err("works_interval_secs は60以上にする".into());
+        }
+        if config
+            .work_pr_interval_secs
+            .is_some_and(|secs| secs != 0 && secs < MIN_WORK_PR_INTERVAL_SECS)
+        {
+            return Err(format!(
+                "work_pr_interval_secs は0（読み直さない）か{MIN_WORK_PR_INTERVAL_SECS}以上にする"
+            ));
         }
         if config.reports_limit_gib == Some(0) {
             return Err("reports_limit_gib は1以上にする".into());
@@ -1176,6 +1191,9 @@ impl FileConfig {
         let mut intervals = Intervals::default();
         if let Some(secs) = self.works_interval_secs {
             intervals.works = Duration::from_secs(secs.into());
+        }
+        if let Some(secs) = self.work_pr_interval_secs {
+            intervals.work_prs = (secs > 0).then(|| Duration::from_secs(secs.into()));
         }
         intervals
     }
@@ -1509,6 +1527,14 @@ mod tests {
         let text = SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 600, \"host_id\"");
         let intervals = FileConfig::parse(&text).unwrap().intervals();
         assert_eq!(intervals.works, Duration::from_secs(600));
+        // 作業の PR の読み直しは、省くと60秒。0 で止める。全件の取得の間隔は変えない。
+        assert_eq!(config.intervals().work_prs, Some(Duration::from_secs(60)));
+        let text = SAMPLE.replace("\"host_id\"", "\"work_pr_interval_secs\": 20, \"host_id\"");
+        let intervals = FileConfig::parse(&text).unwrap().intervals();
+        assert_eq!(intervals.work_prs, Some(Duration::from_secs(20)));
+        assert_eq!(intervals.works, Duration::from_secs(1800));
+        let text = SAMPLE.replace("\"host_id\"", "\"work_pr_interval_secs\": 0, \"host_id\"");
+        assert_eq!(FileConfig::parse(&text).unwrap().intervals().work_prs, None);
         let project = ProjectConfig::from(config.projects[0].clone());
         assert_eq!(project.board.map(|b| b.number), Some(3));
     }
@@ -1621,6 +1647,7 @@ mod tests {
                 "\"work_permission_mode\": \"yolo\", \"host_id\"",
             ),
             SAMPLE.replace("\"host_id\"", "\"works_interval_secs\": 5, \"host_id\""),
+            SAMPLE.replace("\"host_id\"", "\"work_pr_interval_secs\": 5, \"host_id\""),
             SAMPLE.replace("\"P1\"", "\"..\""),
             SAMPLE.replace("\"P1\"", "\"a/b\""),
             SAMPLE.replace("\"P1\"", "\"-rf\""),

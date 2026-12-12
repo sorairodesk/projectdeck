@@ -1,10 +1,10 @@
 //! テスト用の取得元。deck-service などの担当が、本物の `gh`・`claude` なしでテストするために使う。
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use deck_api::{
-    AgentSession, Column, Freshness, GitHubItem, ProjectSummary, RepoRef, Timestamp, WorkDetail,
-    WorkRef, WorkSummary,
+    AgentSession, Column, Freshness, GitHubItem, PrRef, ProjectSummary, RepoRef, Timestamp,
+    WorkDetail, WorkRef, WorkSummary,
 };
 
 use crate::{
@@ -26,6 +26,8 @@ pub struct FakeWorkSource {
     /// [`WorkSource::fetch_works`] が `works` と一緒に返す、一部だけ取れなかった失敗
     /// （[`Fetched::problem`]）。
     pub works_problem: Option<SourceError>,
+    /// [`WorkSource::fetch_pr`] で読んだ PR（呼ばれた順）。PR は `works` の同じ repo と番号の PR を返す。
+    pub pr_reads: Arc<Mutex<Vec<(RepoRef, u32)>>>,
 }
 
 impl FakeWorkSource {
@@ -66,6 +68,21 @@ impl WorkSource for FakeWorkSource {
             .find(|detail| detail.summary.work == *work)
             .cloned()
             .ok_or_else(|| SourceError::Failed(format!("作業の詳細がない: #{}", work.issue.0)))
+    }
+
+    fn fetch_pr(&self, repo: &RepoRef, number: u32) -> Result<PrRef, SourceError> {
+        self.pr_reads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((repo.clone(), number));
+        if let Some(error) = &self.fail_with {
+            return Err(error.clone());
+        }
+        self.works
+            .iter()
+            .filter(|work| work.work.repo == *repo)
+            .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
+            .ok_or_else(|| SourceError::Failed(format!("PR がない: #{number}")))
     }
 }
 
