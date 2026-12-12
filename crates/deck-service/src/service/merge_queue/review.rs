@@ -277,7 +277,6 @@ impl MergeQueue {
         self.jobs().passed.insert((repo_key(repo), number), print);
     }
 
-    /// 開いている PR の今の head でなくなった結果と Draft の記録を捨てる（動いているものは残す）。
     /// 開いている PR の番号を覚え直す（Merged と Closed は含めない）。
     fn remember_open(&self, repo: &RepoRef, open: &[QueuePr]) {
         let numbers = open
@@ -296,6 +295,7 @@ impl MergeQueue {
             .is_some_and(|open| open.contains(&pr.number().0))
     }
 
+    /// 開いている PR の今の head でなくなった結果と Draft の記録を捨てる（動いているものは残す）。
     fn forget_stale_jobs(&self, repo: &RepoRef, open: &[QueuePr]) {
         let name = repo_key(repo);
         let current = |number: u32, sha: &str| {
