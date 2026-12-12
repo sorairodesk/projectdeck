@@ -806,6 +806,8 @@ impl Service {
                 if is_ended(session.state) || session.state == SessionState::Unknown => {}
             closed => closed.map_err(agent_error)?,
         }
+        // 再起動で出し直した、再開の判断待ちはもう要らない。
+        self.close_restart_asks(id)?;
         self.session(id)
     }
 

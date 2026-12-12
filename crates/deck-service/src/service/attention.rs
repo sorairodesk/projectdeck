@@ -100,6 +100,9 @@ impl Service {
         if !duplicate && dot_go_ahead::is_dot_go(id) {
             self.deliver_go_ahead_answer(runtime, &item)?;
         }
+        if !duplicate && super::restart_permission::is_restart_ask(id) {
+            self.deliver_restart_answer(runtime, &item)?;
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)
