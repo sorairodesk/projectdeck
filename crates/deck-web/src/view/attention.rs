@@ -200,13 +200,42 @@ pub fn AttentionPage(
                                 <AttentionContext shared=shared item=item />
                             }
                             .into_any(),
-                            None => view! { <p class="weak">"次の判断待ちを一覧から選んでください。"</p> }.into_any(),
+                            None => view! { <NextPrompt entries=entries selected=selected /> }.into_any(),
                         }}
                     </Show>
                     <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
                 </div>
             </div>
         </Show>
+    }
+}
+
+/// 選んだ判断待ちが閉じた（答えた）あとの右の欄。次の1件をすぐ開けるようにする。
+#[component]
+fn NextPrompt(
+    entries: Memo<Option<Vec<Entry>>>,
+    selected: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    let first = Memo::new(move |_| {
+        entries.with(|e| {
+            e.as_ref()
+                .and_then(|e| e.first().map(|e| e.item.id.clone()))
+        })
+    });
+    view! {
+        <div class="attention-next">
+            <p class="weak">"次の判断待ちを一覧から選んでください。"</p>
+            {move || first.get().map(|id| view! {
+                <button
+                    type="button"
+                    class="button"
+                    data-ui="attention-next"
+                    on:click=move |_| selected.set(Some(id.clone()))
+                >
+                    "次の判断待ちを開く"
+                </button>
+            })}
+        </div>
     }
 }
 
