@@ -3394,6 +3394,15 @@ fn todo_notices(h: &Harness) -> Vec<String> {
 #[tokio::test]
 async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    // 取り込んだ Track は Idea で始まるので、利用者が Todo に上げる（#299）。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
     let state = h.state().await;
     assert_eq!(card_of(&state, 1).track.column, Column::Todo);
 
