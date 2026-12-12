@@ -4,7 +4,8 @@
 //!
 //! - 看板にない開いた Issue は看板に足す。Track につないでいれば Track の列、ほかは Idea（候補）。
 //!   「見送り」ラベルの Issue は足さない（Deck には「見送り」の列がない）。
-//! - 看板にある項目の列は変えない。列を書く待ちが残っている項目にも触らない。
+//! - 看板にある項目の列は変えない（違えば `fetch_boards` が Deck の値で書き直す）。列を書く待ちが
+//!   残っている項目にも触らない。ただし諦めた待ちは、[`super::retry_given_up`] で積み直す。
 //! - GitHub Projects の取得が成功したあとだけ行う（看板にあるかを古い値で決めない）。
 //!   `github_projects_write` が `false` なら何もしない。
 
@@ -25,7 +26,7 @@ fn has_label(work: &WorkSummary, name: &str) -> bool {
 /// 今の記録から、看板に足す項目と列を決める。
 ///
 /// `on_board` は看板にある項目と Status（空か読めない名前は `None`）、`pending` は列を書く待ちが
-/// 残っている項目。
+/// 残っている項目（積み直す時期の来た、諦めた待ちを除く）。
 pub(super) fn plan(
     state: &StoredState,
     boards: &HashMap<ProjectId, BoardRef>,
@@ -96,6 +97,7 @@ impl Service {
             .store
             .outbox()?
             .into_iter()
+            .filter(|entry| !super::retry_given_up(entry, now))
             .map(|entry| (entry.board, entry.item))
             .collect();
         let moves = plan(&state, &self.boards, &on_board, &pending);

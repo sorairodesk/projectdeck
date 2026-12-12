@@ -1,0 +1,43 @@
+# GitHub との分担
+
+作業の列（Idea・Todo・作業中・Preview・Done）と採用は Deck が決め、GitHub Projects の Status とラベルはその写しです。Issue の本文、PR、CI、マージは GitHub のものです（#299、#307）。
+
+Issue が立っただけ、ラベルや Status を変えただけで、実装の許可にならないようにするためです。GitHub に書ける人と、Deck で採用を決める人を分けておけます。同じ考え方は Linear や Plane にもあり、状態を動かすのは自分の処理で、外の自動化には任せていません（[Linear](https://linear.app/docs/github)、[Plane](https://docs.plane.so/integrations/github)）。
+
+## 流れの向き
+
+| 向き | 扱い | 例 |
+|---|---|---|
+| GitHub → Deck（事実） | 取り込む | Issue の close・PR のマージで Done、新しい Issue は Idea、題名・本文・ラベルの更新 |
+| GitHub → Deck（許可を生む変化） | 取り込まない | Status を Todo にした、「採用」ラベルを付けた |
+| Deck → GitHub | 写す | Track の列を Status に |
+| 復旧 | 管理者が手で取り込む | GitHub の状態を見て、Deck の記録を直す（自動では戻さない） |
+
+## Track の列を動かすもの
+
+- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のはこれだけです。
+- bot（dot）の `move_track`。Idea から Todo には動かせず、断られます。
+- Deck の処理が作業と PR の状態から動かすもの：Todo から作業中、作業中から Preview、Issue の close・PR のマージで Done（`service/tracks/`）。
+
+GitHub Projects の Status は、Track の列を動かしません。
+
+## GitHub Projects との同期（`service/board_sync.rs`）
+
+- **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
+- **Status が Track の列と違うとき：** Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
+- **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
+- **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、1 日たったら積み直します。GitHub がもう同じ列なら消します。
+- **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
+
+## 決まり
+
+- **Issue を触る GitHub Actions の workflow を足しません。** 列の移動、採用、ラベルの付け外し、並べ替え、看板への追加は deck-service の処理で行います。CI、PR のラベル（`labeler.yml`）、develop 向け PR の自動マージ（`auto-merge.yml`）は Actions のままでかまいません。
+- GitHub Projects の組み込みの自動化（Workflows）で、Deck と重なるもの（看板に自動で足す、列を動かす）は切ります。「閉じたら Done」は Deck と同じ向きなので、残してもかまいません。
+
+## 今の例外と残り
+
+- **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
+- **bot が自分で拾う条件：** 今は「採用」ラベルの Issue です。Deck の Todo 列の Track に変えます（#376）。それまでは、ラベルを付けた人が許可を出せます。
+- **開いた Issue の Status が Done のとき：** 作業の取得が Status から列を読むため、Track が Done になります。止める向きの変化ですが、事実ではありません。直すかは別に決めます。
+- **復旧の手取り込み：** GitHub の Status・ラベルを読んで Deck との違いを出し、管理者が選んで取り込む手順は、まだありません（#299 の残り）。
+- **採用ラベルの写し：** 採用したときに「採用」ラベルを付ける写しは、まだありません（#299 の残り）。

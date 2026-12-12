@@ -361,7 +361,8 @@ fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
 /// - 作業の PR が今回の取得で新しく結びついたら、Issue の Track に自動の link を足す。
 ///
 /// 今ある link は外しも変えもしないので、手で付けた link は残る。手で外した自動の link は、PR の
-/// 結びつきが変わらない限り付け直さない。どの変更も列を GitHub へ書き戻さない（列は GitHub から来た）。
+/// 結びつきが変わらない限り付け直さない。新しい Track は Idea（閉じた Issue は Done）で始め、GitHub の
+/// Status は使わない。違う Status は `board_sync` が Deck の値で書き直す。
 pub(super) fn tracks_from_works(
     state: &StoredState,
     works: &[WorkSummary],
@@ -424,7 +425,12 @@ pub(super) fn tracks_from_works(
             id: new_track_id(now),
             project: work.work.project.clone(),
             title: work.title.clone(),
-            column: work.column,
+            // GitHub の Status（Todo など）は採用の許可にしない（#299）。閉じた Issue だけ Done で始める。
+            column: if work.column == Column::Done {
+                Column::Done
+            } else {
+                Column::Idea
+            },
             priority: work.priority,
             tags: work.tags.clone(),
             links,
@@ -984,6 +990,18 @@ mod tests {
             agent_badge(None, false, false, false),
             badge("Agent 未着手", CardTone::Unknown)
         );
+    }
+
+    /// GitHub の Status が Todo などでも、新しい Track は Idea で始まる。閉じた Issue だけ Done（#299）。
+    #[test]
+    fn a_new_track_ignores_the_github_status_unless_the_issue_is_closed() {
+        let mut done = work(3, None);
+        done.column = Column::Done;
+        let mut in_progress = work(2, None);
+        in_progress.column = Column::InProgress;
+        let state = fetched(vec![work(1, None), in_progress, done]);
+        let columns: Vec<Column> = state.tracks.iter().map(|t| t.column).collect();
+        assert_eq!(columns, [Column::Idea, Column::Idea, Column::Done]);
     }
 
     #[test]

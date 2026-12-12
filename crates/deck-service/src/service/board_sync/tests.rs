@@ -140,11 +140,16 @@ impl Harness {
 
     /// `items` をつないだ Todo の Track を、時刻 `T0` で置く。
     fn add_track(&self, items: &[u32]) {
+        self.add_track_in(Column::Todo, items);
+    }
+
+    /// `items` をつないだ `column` の Track を、時刻 `T0` で置く。
+    fn add_track_in(&self, column: Column, items: &[u32]) {
         let track = Track {
             id: TrackId("t1".into()),
             project: ProjectId("deck".into()),
             title: "同期".into(),
-            column: Column::Todo,
+            column,
             priority: None,
             tags: Vec::new(),
             links: items
@@ -293,58 +298,53 @@ fn exhausted_quota_waits_without_counting_an_attempt() {
     assert_eq!(h.source().state, FetchState::Failed);
 }
 
+/// GitHub で Status を進めても Track は動かず、Deck の値で書き直す（#299）。
 #[test]
-fn github_changes_are_imported_when_nothing_is_pending() {
-    let h = harness();
-    h.add_track(&[1]);
-    h.move_on_github(1, Column::Todo, T0 - 100);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Todo);
-    let rev = h.service.rev();
-
-    h.set_time(T0 + 100);
-    h.move_on_github(1, Column::InProgress, T0 + 90);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::InProgress);
-    assert_eq!(h.track().updated_at, at(T0 + 100));
-    assert!(h.service.rev() > rev);
-    assert!(h.written().is_empty());
-    // 同じ値をもう一度取得しても、何も書かない。
-    let rev = h.service.rev();
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.service.rev(), rev);
+fn a_github_status_never_moves_the_track_and_is_rewritten() {
+    for column in [Column::Todo, Column::InProgress, Column::Preview] {
+        let h = harness();
+        h.add_track_in(Column::Idea, &[1]);
+        h.set_time(T0 + 100);
+        h.move_on_github(1, column, T0 + 90);
+        h.service.fetch_boards().unwrap();
+        assert_eq!(h.track().column, Column::Idea, "{column:?}");
+        assert_eq!(h.track().updated_at, at(T0));
+        assert_eq!(h.pending(), [(1, 0)]);
+        h.sync();
+        assert_eq!(h.written(), [(1, Column::Idea)]);
+        assert_eq!(h.track().column, Column::Idea);
+        // 書き直したあとは、同じ値をもう一度取得しても何も書かない。
+        let rev = h.service.rev();
+        h.sync();
+        assert_eq!(h.service.rev(), rev);
+        assert_eq!(h.written().len(), 1);
+    }
 }
 
+/// GitHub の Done は書き直さない。Done にするのは Issue の close などの事実で、作業の取得から来る。
 #[test]
-fn an_item_seen_for_the_first_time_does_not_override_a_newer_track() {
+fn a_github_done_is_left_for_the_close_to_decide() {
     let h = harness();
     h.add_track(&[1]);
-    h.move_on_github(1, Column::Done, T0 - 1);
+    h.move_on_github(1, Column::Done, T0 + 1);
     h.service.fetch_boards().unwrap();
     assert_eq!(h.track().column, Column::Todo);
+    assert!(h.pending().is_empty());
 }
 
+/// Status が空か読めない名前の項目は、Track の列を書く。
 #[test]
-fn a_status_that_becomes_readable_is_imported_only_when_newer_than_the_track() {
+fn an_empty_status_gets_the_track_column() {
     let h = harness();
     h.add_track(&[1]);
-    // 前は読めなかった Status（日本語の名前を知らなかったときなど）。
     h.board
         .state
         .lock()
         .unwrap()
-        .put(&github_board(), &item(1), None, T0 - 50);
-    h.service.fetch_boards().unwrap();
-    // 同じ Status が読めるようになっても、Track より古い変化なら取り込まない。
-    h.move_on_github(1, Column::Idea, T0 - 50);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Todo);
-    assert!(h.written().is_empty());
-    // その後 GitHub で変えれば取り込む。
-    h.set_time(T0 + 100);
-    h.move_on_github(1, Column::InProgress, T0 + 90);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::InProgress);
+        .put(&github_board(), &item(1), None, T0);
+    h.sync();
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Todo)]);
 }
 
 #[test]
@@ -355,7 +355,7 @@ fn deck_wins_while_a_move_is_pending() {
     h.service.fetch_boards().unwrap();
     h.move_in_deck(Column::Preview);
     h.set_time(T0 + 10);
-    h.move_on_github(1, Column::Done, T0 + 5);
+    h.move_on_github(1, Column::Idea, T0 + 5);
     h.service.fetch_boards().unwrap();
     assert_eq!(h.track().column, Column::Preview);
     h.sync();
@@ -374,48 +374,83 @@ fn give_up(h: &Harness) {
     assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
 }
 
+/// 諦めた待ちは、GitHub がもう同じ列なら消し、違えば1日おいて積み直す。
 #[test]
-fn after_giving_up_only_newer_github_changes_are_imported() {
+fn a_given_up_move_is_queued_again_a_day_later() {
     let h = harness();
     h.add_track(&[1]);
     h.move_on_github(1, Column::Todo, T0 - 100);
     h.service.fetch_boards().unwrap();
     h.move_in_deck(Column::Preview);
     give_up(&h);
-    h.set_time(T0 + 100_000);
+    let given_up = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600 + 3_600;
+    h.set_time(given_up);
+    h.service.fetch_boards().unwrap();
     h.service.send_board_moves().unwrap();
     assert!(h.written().is_empty());
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
     assert!(h.source().message.unwrap().contains("再試行をやめた"));
-    // Deck の変更より古い GitHub の変更は取り込まない。
-    h.move_on_github(1, Column::Idea, T0 - 1);
-    h.service.fetch_boards().unwrap();
+    // GitHub の値は取り込まない。
     assert_eq!(h.track().column, Column::Preview);
-    // 同じ秒なら GitHub を採り、諦めた待ちは消す。
-    h.move_on_github(1, Column::Done, T0);
+
+    h.set_time(given_up + 86_400);
     h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Done);
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::Preview)]);
     assert!(h.pending().is_empty());
     assert_eq!(h.source().message, None);
 }
 
 #[test]
-fn the_newest_change_wins_and_the_other_items_are_rewritten() {
+fn a_given_up_move_is_dropped_when_github_already_matches() {
+    let h = harness();
+    h.add_track(&[1]);
+    h.move_in_deck(Column::Preview);
+    give_up(&h);
+    h.move_on_github(1, Column::Preview, T0);
+    h.service.fetch_boards().unwrap();
+    assert!(h.pending().is_empty());
+    assert_eq!(h.source().message, None);
+}
+
+#[test]
+fn every_linked_item_on_the_board_is_rewritten_to_the_track_column() {
     let h = harness();
     h.add_track(&[1, 2, 3]);
-    for number in [1, 2] {
-        h.move_on_github(number, Column::Todo, T0 - 100);
-    }
-    h.service.fetch_boards().unwrap();
-    h.set_time(T0 + 100);
     h.move_on_github(1, Column::InProgress, T0 + 10);
-    h.move_on_github(2, Column::Preview, T0 + 20);
+    h.move_on_github(2, Column::Todo, T0 + 20);
     h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Preview);
-    // Project に入っていない 3 は足さない。
+    assert_eq!(h.track().column, Column::Todo);
+    // Project に入っていない 3 は足さない（足すのは看板の整理）。同じ列の 2 は書かない。
     assert_eq!(h.pending(), [(1, 0)]);
     h.sync();
-    assert_eq!(h.written(), [(1, Column::Preview)]);
-    assert_eq!(h.track().column, Column::Preview);
+    assert_eq!(h.written(), [(1, Column::Todo)]);
+}
+
+/// GitHub で Status を Todo にしてから見つけた Issue も、Deck では Idea で始まる（#299）。
+#[test]
+fn a_new_issue_already_in_todo_on_github_starts_as_an_idea() {
+    let work = WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "外で Todo にされた Issue".into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![Tag("採用".into())],
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    h.move_on_github(1, Column::Todo, T0);
+    h.sync();
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    assert_eq!(h.written(), [(1, Column::Idea)]);
 }
 
 #[test]
@@ -490,26 +525,22 @@ fn writes_are_held_in_the_outbox_while_disabled() {
 }
 
 #[test]
-fn imports_continue_without_rewriting_other_items_while_disabled() {
+fn nothing_is_imported_or_rewritten_while_disabled() {
     let mut h = read_only();
     h.add_track(&[1, 2]);
-    for number in [1, 2] {
-        h.move_on_github(number, Column::Todo, T0 - 100);
-    }
-    h.sync();
     h.set_time(T0 + 100);
     h.move_on_github(2, Column::Preview, T0 + 20);
     h.sync();
-    assert_eq!(h.track().column, Column::Preview);
+    assert_eq!(h.track().column, Column::Todo);
     assert!(h.pending().is_empty());
     assert!(h.written().is_empty());
     assert_eq!(h.source().state, FetchState::Ok);
     assert_eq!(h.source().held_writes, Some(0));
-    // 有効にしたあとも、止めている間に取得した値は変化とみなさず、書き直さない。
+    // 有効にしたあとは、違う項目を Deck の値で書き直す。
     h.service.github_projects_write = true;
     h.sync();
     h.sync();
-    assert!(h.written().is_empty());
+    assert_eq!(h.written(), [(2, Column::Todo)]);
 }
 
 #[test]
@@ -564,7 +595,7 @@ fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet()
     assert_eq!(h.track().column, Column::Done);
 }
 
-/// 「採用」ラベルの Issue は Todo になり、看板にない Issue は看板に足す。書き込みを止めていれば何もしない。
+/// 「採用」ラベルの Issue も Todo にはせず、看板にない Issue は看板に足す。書き込みを止めていれば何もしない。
 #[test]
 fn triage_adds_missing_issues_without_promoting_them() {
     let work = |issue: u32, labels: &[&str]| WorkSummary {
@@ -620,4 +651,41 @@ fn triage_adds_missing_issues_without_promoting_them() {
     h.service.triage_board().unwrap();
     h.service.send_board_moves().unwrap();
     assert_eq!(h.written().len(), 1);
+}
+
+/// 看板に足す書き込みを諦めても、1日おいて足し直す（#299 で見つけた穴）。
+#[test]
+fn triage_tries_again_a_day_after_giving_up() {
+    let work = WorkSummary {
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "#1".into(),
+        column: Column::Idea,
+        priority: None,
+        tags: Vec::new(),
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    // 看板の取得を成功させるため、ほかの項目を1つ置く。
+    h.move_on_github(9, Column::Idea, T0);
+    h.sync();
+    h.service.triage_board().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    give_up(&h);
+    let given_up = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600 + 3_600;
+    h.set_time(given_up);
+    h.service.fetch_boards().unwrap();
+    h.service.triage_board().unwrap();
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+    h.set_time(given_up + 86_400);
+    h.service.fetch_boards().unwrap();
+    h.service.triage_board().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::Idea)]);
 }

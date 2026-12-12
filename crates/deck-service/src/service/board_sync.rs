@@ -1,17 +1,18 @@
-//! GitHub Projects との同期。Deck の列の変更（outbox）を送り、Project の Status の変化を Track に
-//! 取り込む。元のデータは deck-store の Track で、GitHub Projects はその写し。
+//! GitHub Projects との同期。Deck の列の変更（outbox）を送り、Project の Status を読んで Deck の写しに
+//! そろえる。元のデータは deck-store の Track で、GitHub Projects はその写し（`docs/github.md`）。
 //!
-//! - 送信と取り込みは `board_sync` のロックで1つずつにする。Status を取得している間に待ちを送り
-//!   終え、古い値を取り込むことがないようにするため。GitHub を呼ぶ間は `inner` を取らない。
+//! - GitHub の Status は Track の列を動かさない。Status を Todo にしただけで実装の許可にならない
+//!   ようにするため（#299）。列が変わるのは Deck の操作と、Issue の close・PR のマージなどの事実
+//!   （作業の取得から `tracks/done.rs` が動かす）だけ。
+//! - Status が Track の列と違えば、Deck の値で書き直す。ただし GitHub が Done のときは書き直さない。
+//!   GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で揺れないため。
+//! - 送信と読み取りは `board_sync` のロックで1つずつにする。Status を取得している間に待ちを送り
+//!   終え、古い値と比べることがないようにするため。GitHub を呼ぶ間は `inner` を取らない。
 //! - 送れなければ間隔を倍に延ばして再試行し、[`OUTBOX_MAX_ATTEMPTS`] 回で諦める。諦めた待ちは
-//!   `last_error` を持ったまま残る。
-//! - 送り終えていない（諦めていない）待ちがある項目は Deck の値を優先し、取り込まない。その間は
-//!   `board_items` も書き換えず、諦めたあとで GitHub の値と比べられるようにする。
-//! - 前に見た値から変わった Status だけを変化とする。まだ届いていない Deck の変更（待ちの
-//!   `enqueued_at`）より古い変化は取り込まない。同じ秒なら GitHub を採る。
-//! - Track の項目の Status がばらばらなら、いちばん新しい変化を採り、ほかを outbox で書き直す。
-//! - `github_projects_write` が `false` なら送らず、書き直しも積まない。取り込みと、待ちがある
-//!   項目の扱いは変えない。送っていない件数は取得元の `held_writes` に出す。
+//!   `last_error` を持ったまま残り、[`GIVEN_UP_RETRY_SECS`] たったら積み直す。
+//! - 送り終えていない（諦めていない）待ちがある項目には触らない。その間は `board_items` も書き換えない。
+//! - `github_projects_write` が `false` なら送らず、書き直しも積まない。送っていない件数は取得元の
+//!   `held_writes` に出す。
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -24,11 +25,13 @@ use deck_store::{
     BoardItem, BoardMove, BoardRef, OUTBOX_MAX_ATTEMPTS, OutboxEntry, StoreError, StoreWrite,
 };
 
-use super::{Inner, REFRESH_MIN_SECS, Service, batch, lock};
+use super::{Inner, REFRESH_MIN_SECS, Service, lock};
 
 /// 1回目の再試行までの秒数。失敗のたびに倍にし、[`RETRY_MAX_SECS`] で止める。
 const RETRY_FIRST_SECS: i64 = 30;
 const RETRY_MAX_SECS: i64 = 3_600;
+/// 諦めた待ちを積み直すまでの秒数。
+const GIVEN_UP_RETRY_SECS: i64 = 86_400;
 /// `Inner::sources` の中の GitHub Projects の位置。Project の設定がなければ、この要素はない。
 pub(super) const SOURCE: usize = 2;
 
@@ -46,7 +49,7 @@ fn retry_after(attempts: u32) -> i64 {
     (RETRY_FIRST_SECS << attempts.min(7)).min(RETRY_MAX_SECS)
 }
 
-fn live(entry: &OutboxEntry) -> bool {
+pub(super) fn live(entry: &OutboxEntry) -> bool {
     entry.attempts < OUTBOX_MAX_ATTEMPTS
 }
 
@@ -79,43 +82,10 @@ struct Seen<'a> {
     now: HashMap<&'a GitHubItem, &'a ProjectItem>,
 }
 
-impl Seen<'_> {
-    /// Track に取り込む列。`items` は Track がつないでいる Issue・PR（つないだ順）。
-    fn newest_change(&self, track: &Track, items: &[&GitHubItem]) -> Option<Column> {
-        // この Track で Deck が列を変え、まだ GitHub に届いていない変更の時刻。
-        let moved_at = items
-            .iter()
-            .filter_map(|item| self.entries.get(item))
-            .map(|entry| entry.enqueued_at.unix_secs())
-            .max();
-        let mut newest: Option<(i64, Column)> = None;
-        for item in items {
-            let Some(found) = self.now.get(item) else {
-                continue;
-            };
-            let Some(column) = found.status else {
-                continue;
-            };
-            if self.entries.get(item).is_some_and(live) {
-                continue;
-            }
-            let at = found.updated_at.unix_secs();
-            let changed = match self.before.get(item).and_then(|before| before.status) {
-                Some(before) => before != column,
-                // 初めて見る項目と、前は Status を列として読めなかった項目（空、知らない名前）は、
-                // Track より新しいときだけ変化とする。読める名前が増えた（日本語の名前など）だけで、
-                // GitHub で変わっていない古い Status を取り込まないため。
-                None => column != track.column && at >= track.updated_at.unix_secs(),
-            };
-            if changed
-                && moved_at.is_none_or(|moved| at >= moved)
-                && newest.is_none_or(|(newer, _)| at > newer)
-            {
-                newest = Some((at, column));
-            }
-        }
-        newest.map(|(_, column)| column)
-    }
+/// 諦めた待ちを、もう一度積んでよいか。諦めてから [`GIVEN_UP_RETRY_SECS`] たったら積み直す。
+/// 諦めたままにすると、看板に足す項目（`triage`）は利用者が手を出せないので、ずっと足されないため。
+pub(super) fn retry_given_up(entry: &OutboxEntry, now: Timestamp) -> bool {
+    !live(entry) && now.unix_secs() >= entry.next_at.unix_secs() + GIVEN_UP_RETRY_SECS
 }
 
 impl Service {
@@ -166,7 +136,7 @@ impl Service {
         self.report_boards(&mut lock(&self.inner))
     }
 
-    /// 企画の GitHub Projects の Status を取得し、変わったものを Track に取り込む。
+    /// 企画の GitHub Projects の Status を取得して覚え、Track の列と違う項目を Deck の値で書き直す。
     pub fn fetch_boards(&self) -> Result<(), StoreError> {
         if self.boards.is_empty() {
             return Ok(());
@@ -222,11 +192,11 @@ impl Service {
             now: items.iter().map(|item| (&item.item, item)).collect(),
         };
         for track in inner.store.state()?.tracks {
-            if self.boards.get(&track.project) == Some(board) {
-                self.import_track(inner, at, board, &seen, track)?;
+            if self.boards.get(&track.project) == Some(board) && track.archived_at.is_none() {
+                self.import_track(inner, at, board, &seen, &track)?;
             }
         }
-        // 取り込みを書いたあとで、見た値を覚える。途中で失敗したら、次の回にもう一度比べる。
+        // 書き直しを積んだあとで、見た値を覚える。
         for item in items {
             if seen.entries.get(&item.item).is_some_and(live) {
                 continue;
@@ -239,34 +209,36 @@ impl Service {
         Ok(())
     }
 
+    /// Track につないだ項目の Status を Track の列と比べ、違えば Deck の値で書き直す。Track は変えない。
     fn import_track(
         &self,
         inner: &mut Inner,
         at: Timestamp,
         board: &BoardRef,
         seen: &Seen<'_>,
-        mut track: Track,
+        track: &Track,
     ) -> Result<(), StoreError> {
-        let items: Vec<&GitHubItem> = track.links.iter().filter_map(|l| l.item.github()).collect();
-        let Some(column) = seen.newest_change(&track, &items) else {
-            return Ok(());
-        };
+        let column = track.column;
         let mut moves = Vec::new();
-        for item in items {
-            let on_board = seen.now.get(item).map(|found| found.status);
-            let rewrite = match seen.entries.get(item) {
-                Some(entry) if live(entry) => entry.column != column,
-                // 諦めた待ち。GitHub がもう同じ列なら消し、違えば送り直す。
-                Some(entry) if on_board == Some(Some(column)) => {
-                    inner.store.finish_outbox(entry)?;
-                    false
-                }
-                // 書き込みを止めている間は、取り込みから新しい書き直しを積まない。
-                _ if !self.github_projects_write => false,
-                Some(_) => true,
-                // Project に入っていない項目は足さない。
-                None => on_board.is_some_and(|status| status != Some(column)),
+        for item in track.links.iter().filter_map(|l| l.item.github()) {
+            // Project に入っていない項目は足さない（足すのは `triage`）。
+            let Some(found) = seen.now.get(item) else {
+                continue;
             };
+            let entry = seen.entries.get(item);
+            if entry.is_some_and(live) {
+                continue;
+            }
+            if found.status == Some(column) {
+                // 諦めた待ち。GitHub がもう同じ列なら消す。
+                if let Some(entry) = entry {
+                    inner.store.finish_outbox(entry)?;
+                }
+                continue;
+            }
+            let rewrite = self.github_projects_write
+                && found.status != Some(Column::Done)
+                && entry.is_none_or(|entry| retry_given_up(entry, at));
             if rewrite {
                 moves.push(BoardMove {
                     board: board.clone(),
@@ -275,25 +247,18 @@ impl Service {
                 });
             }
         }
-        let mut events = Vec::new();
-        if track.column != column {
-            track.column = column;
-            track.updated_at = at;
-            events = batch(inner, at, vec![DeckEvent::TrackUpdated(track)])?;
-        }
-        if events.is_empty() && moves.is_empty() {
+        if moves.is_empty() {
             return Ok(());
         }
-        let count = events.len();
         let rev = inner.store.write(
             at,
             StoreWrite {
-                events,
+                events: Vec::new(),
                 moves,
                 response: None,
             },
         )?;
-        self.publish(inner, rev, count)
+        self.publish(inner, rev, 0)
     }
 
     /// 取得と書き込みの失敗を、取得元の状態にして配る。
