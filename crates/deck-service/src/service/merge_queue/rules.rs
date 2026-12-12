@@ -9,7 +9,9 @@
 //!    `前: #123`（`前：` も同じ）が指す PR が、まだ開いている。
 //! 2. **待ち**：PR に `hold` ラベルが付いている。
 //! 3. **二重**：同じ Issue を閉じるか同じ Track の PR が、キューにあるか、先に（小さい番号で）開いている。
-//!    開いている PR どうしで互いに見送らないように、先に開いた方を入れる。
+//!    開いている PR どうしで互いに見送らないように、先に開いた方を入れる。fork から出た PR は数えない
+//!    （公開のリポジトリでは誰でも `Closes #N` の PR を先に出せるので、数えると Deck の作業の PR を
+//!    いつまでも見送らせられる。#319）。
 //!
 //! 入力は開いている PR の一覧（本文とラベルを含む）と保存の状態だけで、GitHub を読み直さない。定期の
 //! 処理のたびに決め直し、理由が変わったときだけ記録を書く。
@@ -147,7 +149,9 @@ pub(crate) fn hold_reason(
         .chain(
             open.iter()
                 .filter(|o| {
-                    o.number < pr.number && !waiting.iter().any(|w| w.number().0 == o.number)
+                    !o.from_fork
+                        && o.number < pr.number
+                        && !waiting.iter().any(|w| w.number().0 == o.number)
                 })
                 .map(|o| {
                     let other = GitHubItem::new(repo.clone(), IssueNumber(o.number));
@@ -355,6 +359,15 @@ mod tests {
         // 先に開いた #10 は、あとの #11 があっても入れる（互いに見送らない）。
         assert_eq!(
             hold_reason(&state, &repo(), &ten, &[ten.clone(), eleven.clone()], &[]),
+            None
+        );
+        // 先に開いた fork の PR が同じ Issue を閉じると書いても、見送らない。
+        let fork = QueuePr {
+            from_fork: true,
+            ..pr(9, "Fixes #1", &[])
+        };
+        assert_eq!(
+            hold_reason(&state, &repo(), &ten, &[fork, ten.clone()], &[]),
             None
         );
         // 違う Issue なら入れる。
