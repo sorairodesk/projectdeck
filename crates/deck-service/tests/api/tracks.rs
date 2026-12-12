@@ -8,7 +8,8 @@ async fn every_fetched_issue_gets_a_track_in_the_snapshot_and_events() {
     for issue in [1, 2] {
         let card = card_of(&state, issue);
         assert_eq!(card.track.title, "W");
-        assert_eq!(card.track.column, Column::Todo);
+        // GitHub の Status（ここでは Todo）は使わず、候補で始まる（#299）。
+        assert_eq!(card.track.column, Column::Idea);
         let auto = TrackLink {
             item: TrackItem::Issue(item(issue)),
             origin: LinkOrigin::Auto,
@@ -543,6 +544,15 @@ async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread
     h.service.advance_track_progress().unwrap();
     let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
     assert!(threads.threads.is_empty());
+    // 取り込んだ Track は候補で始まるので、利用者が採用してから進む（#299）。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
 
     let mut work = work_summary(1, Column::Todo);
     work.updated_at = Some(at(T0));
@@ -607,6 +617,13 @@ async fn the_sweep_finishes_a_track_whose_change_was_missed_but_not_one_moved_ou
         origin: LinkOrigin::Auto,
     };
     assert!(card_of(&h.state().await, 1).track.links.contains(&auto));
+    // 新しい Track は Idea で始まる（#299）。見直しは Todo から先の Track だけを見るので、#1 を採用する。
+    let adopted = card_of(&h.state().await, 1).track.id;
+    let adopt = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change("m0")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{adopted}"), &adopt).await).await;
 
     // #2 の Track は、利用者が Done に入れてから手で出した。
     let path = format!("/v2/tracks/{reopened}");
