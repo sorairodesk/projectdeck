@@ -8,13 +8,13 @@ mod decision_band;
 use std::cmp::Reverse;
 
 use deck_api::{
-    AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, StateSnapshot,
-    ThreadPost, ThreadRoute, Timestamp,
+    AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, SessionRole,
+    StateSnapshot, ThreadPost, ThreadRoute, Timestamp,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::attention_context::{Links, project_of, related_threads};
+use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::markdown::markdown_view;
@@ -203,7 +203,6 @@ pub fn AttentionPage(
                             None => view! { <NextPrompt entries=entries selected=selected /> }.into_any(),
                         }}
                     </Show>
-                    <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
                 </div>
             </div>
         </Show>
@@ -452,9 +451,29 @@ pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
 #[component]
 fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
     let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
-    let session = item.session.as_ref().map(
-        |session| view! { <a class="button" href=route::session_href(session)>"会話を開く"</a> },
-    );
+    // 元の会話へ。続きを読んで書けるところ（セッションの画面か bot の画面）へ行く。
+    let conversation = shared.snapshot.with_untracked(|s| {
+        let s = s.as_ref()?;
+        let coordinator = item.session.as_ref().is_some_and(|id| {
+            s.sessions
+                .iter()
+                .any(|x| &x.id == id && x.role == Some(SessionRole::Coordinator))
+        });
+        Some(conversation_of(&Links::of(s), &item, coordinator))
+    });
+    let session = match conversation {
+        Some(Conversation::Session(session)) => view! {
+            <a class="button" href=route::session_href(&session)>"会話を開く（続きを書けます）"</a>
+        }
+        .into_any(),
+        Some(Conversation::Bot(project)) => view! {
+            <a class="button" href=route::dot_href(&project)>"bot との会話を開く"</a>
+        }
+        .into_any(),
+        Some(Conversation::None) | None => {
+            view! { <p class="weak">"この判断待ちには、つながる会話がありません。"</p> }.into_any()
+        }
+    };
     let work = item.work.as_ref().map(
         |work| view! { <a class="button" href=route::work_href(work)>"Issue と PR を開く"</a> },
     );
