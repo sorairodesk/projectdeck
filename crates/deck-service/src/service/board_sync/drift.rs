@@ -3,7 +3,9 @@
 //!
 //! - Status は、最後に取得した値（`board_items`）を使う。GitHub を呼ばない。
 //! - Status が Done の項目は出さない。Done は Issue の close・PR のマージを取得して Deck が動かす。
-//! - 送り終えていない（諦めていない）書き込みの待ちがある項目は出さない。GitHub がまだ古い値のため。
+//! - Deck の書き込みの待ちがある項目は出さない。送り終えていなければ GitHub はまだ古い値で、送るのを
+//!   諦めた待ちでも、GitHub に残るのは Deck が書けなかった古い値のため。
+//! - Done の Track は出さない。Done は close・merge の事実から来るので、古い Status で開き直さない。
 //! - 採用のラベルは、Track が Idea のときだけ Todo のずれとして出す。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -14,7 +16,7 @@ use deck_api::{
 };
 use deck_store::StoredState;
 
-use super::{Service, live, lock};
+use super::{Service, lock};
 use crate::service::dot_writes::picked_up;
 use crate::service::internal;
 
@@ -28,7 +30,6 @@ impl Service {
             .outbox()
             .map_err(internal)?
             .into_iter()
-            .filter(live)
             .map(|entry| (entry.board, entry.item))
             .collect();
         let statuses: HashMap<_, _> = inner
@@ -40,7 +41,11 @@ impl Service {
             .filter_map(|row| Some(((row.board, row.item), row.status?)))
             .collect();
         let mut drifts = Vec::new();
-        for track in state.tracks.iter().filter(|t| t.archived_at.is_none()) {
+        for track in state
+            .tracks
+            .iter()
+            .filter(|t| t.archived_at.is_none() && t.column != Column::Done)
+        {
             let board = self.boards.get(&track.project);
             // 列の並び（Idea から Done）で持つ。
             let mut found: BTreeMap<u8, (Column, Vec<BoardDriftItem>)> = BTreeMap::new();

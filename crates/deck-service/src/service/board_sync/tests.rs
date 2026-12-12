@@ -881,6 +881,30 @@ fn the_drift_leaves_out_items_with_a_pending_write() {
     assert!(drift(&h).is_empty());
 }
 
+/// 送るのを諦めた待ちがある項目も出さない。GitHub に残るのは、Deck が書けなかった古い値のため。
+#[test]
+fn the_drift_leaves_out_items_with_a_given_up_write() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    h.move_in_deck(Column::Todo);
+    give_up(&h);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    assert!(drift(&h).is_empty());
+}
+
+/// Done の Track は出さない。古い Status で、閉じた作業の Track を開き直さないため。
+#[test]
+fn the_drift_leaves_out_done_tracks() {
+    let h = harness();
+    h.add_track_in(Column::Done, &[1]);
+    h.move_on_github(1, Column::InProgress, T0);
+    h.sync();
+    assert!(drift(&h).is_empty());
+}
+
 /// しまった Track は出さない。
 #[test]
 fn the_drift_leaves_out_archived_tracks() {

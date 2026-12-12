@@ -29,7 +29,8 @@ pub struct TakeCommand {
     pub server: Endpoint,
     pub tracks: Vec<TrackId>,
     pub column: Option<Column>,
-    /// Track ごとの鍵は `<key>-<Track の ID>`。同じ鍵で送り直しても、二重には動かない。
+    /// Track ごとの鍵は `<key>-<Track の ID>`。途中で止まったら、同じ指定でもう一度送ればよい
+    /// （取り込み済みの Track はずれがなくなっているので飛ばす）。
     pub key: String,
 }
 
@@ -166,30 +167,45 @@ pub fn drift_lines(list: &BoardDriftList, project: Option<&str>) -> Vec<String> 
     }
     lines.push(match list.checked_at {
         Some(at) => format!("GitHub の Status を最後に取得した時刻: {at}"),
-        None => "GitHub の Status はまだ取得できていない（採用のラベルだけを見た）".into(),
+        None => {
+            "サービスの起動のあと、GitHub の Status をまだ取得できていない（前に保存した Status を見た）"
+                .into()
+        }
     });
     lines
 }
 
-/// 取り込む Track と列を決める。一覧にないずれは取り込まない（GitHub が示していない列に動かさない）。
+/// `board take` の Track 1つ分の手順。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeStep {
+    /// Track をこの列に動かす。
+    Take(TrackId, Column),
+    /// 一覧にずれがない。もう取り込んだか、ID が違う。同じ鍵で送り直したときに、取り込み済みの
+    /// Track で止まらないよう、飛ばして続ける。
+    NoDrift(TrackId),
+}
+
+/// 取り込む Track と列を決める。一覧にない列には動かさない（GitHub が示していない列に動かさない）。
+/// 列を選べない Track があれば、どれも動かす前に断る。同じ Track は1回だけにする。
 pub fn take_plan(
     list: &BoardDriftList,
     tracks: &[TrackId],
     column: Option<Column>,
-) -> Result<Vec<(TrackId, Column)>, CliError> {
+) -> Result<Vec<TakeStep>, CliError> {
     let mut plan = Vec::new();
-    for track in tracks {
+    for (index, track) in tracks.iter().enumerate() {
+        if tracks[..index].contains(track) {
+            continue;
+        }
         let found: Vec<Column> = list
             .drifts
             .iter()
             .filter(|d| &d.track == track)
             .map(|d| d.github)
             .collect();
-        let chosen = match (column, found.as_slice()) {
-            (_, []) => {
-                return Err(CliError::Usage(format!("{track} にずれはない")));
-            }
-            (Some(c), _) if found.contains(&c) => c,
+        let step = match (column, found.as_slice()) {
+            (_, []) => TakeStep::NoDrift(track.clone()),
+            (Some(c), _) if found.contains(&c) => TakeStep::Take(track.clone(), c),
             (Some(c), _) => {
                 return Err(CliError::Usage(format!(
                     "{track} の GitHub の列は {} で、{} ではない",
@@ -197,7 +213,7 @@ pub fn take_plan(
                     column_name(c)
                 )));
             }
-            (None, [only]) => *only,
+            (None, [only]) => TakeStep::Take(track.clone(), *only),
             (None, _) => {
                 return Err(CliError::Usage(format!(
                     "{track} は GitHub の列が {} に分かれている。--column で選ぶ",
@@ -205,7 +221,7 @@ pub fn take_plan(
                 )));
             }
         };
-        plan.push((track.clone(), chosen));
+        plan.push(step);
     }
     Ok(plan)
 }
@@ -218,26 +234,37 @@ fn names(columns: &[Column]) -> String {
         .join("・")
 }
 
-/// 一覧を取り直してから、選んだ Track を GitHub の列に動かす。動かした Track を返す。
-pub fn run_take(command: &TakeCommand) -> Result<Vec<Track>, CliError> {
+/// 一覧を取り直してから、選んだ Track を GitHub の列に動かす。済んだ Track ごとに `done` を呼ぶ
+/// （途中で失敗しても、それまでに動かした Track が分かるように）。ずれのない Track は
+/// `Ok(None)` で知らせる。
+pub fn run_take(
+    command: &TakeCommand,
+    mut done: impl FnMut(&TrackId, Option<&Track>),
+) -> Result<(), CliError> {
     let list = fetch_drift(&command.server)?;
-    let plan = take_plan(&list, &command.tracks, command.column)?;
-    plan.into_iter()
-        .map(|(track, column)| {
-            let path = TrackRoute::UpdateTrack
-                .path()
-                .replace("{track}", &percent_encode(&track.0));
-            let request = UpdateTrackRequest {
-                title: None,
-                column: Some(column),
-                priority: None,
-                clear_priority: false,
-                tags: None,
-                idempotency_key: IdempotencyKey(format!("{}-{}", command.key, track.0)),
-            };
-            post_json(&command.server, &path, &request)
-        })
-        .collect()
+    for step in take_plan(&list, &command.tracks, command.column)? {
+        let (track, column) = match step {
+            TakeStep::Take(track, column) => (track, column),
+            TakeStep::NoDrift(track) => {
+                done(&track, None);
+                continue;
+            }
+        };
+        let path = TrackRoute::UpdateTrack
+            .path()
+            .replace("{track}", &percent_encode(&track.0));
+        let request = UpdateTrackRequest {
+            title: None,
+            column: Some(column),
+            priority: None,
+            clear_priority: false,
+            tags: None,
+            idempotency_key: IdempotencyKey(format!("{}-{}", command.key, track.0)),
+        };
+        let moved: Track = post_json(&command.server, &path, &request)?;
+        done(&track, Some(&moved));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -329,21 +356,23 @@ mod tests {
         let one = TrackId("tr6a1f0000-0123456789abcdef".into());
         let none = TrackId("tr-none".into());
         assert_eq!(
-            take_plan(&list, std::slice::from_ref(&one), None).unwrap(),
-            [(one.clone(), Column::InProgress)]
+            take_plan(&list, &[one.clone(), none.clone(), one.clone()], None).unwrap(),
+            [
+                TakeStep::Take(one.clone(), Column::InProgress),
+                TakeStep::NoDrift(none)
+            ]
         );
         assert!(take_plan(&list, std::slice::from_ref(&one), Some(Column::Done)).is_err());
-        assert!(take_plan(&list, &[one, none], None).is_err());
 
         let mut split = list.clone();
         let mut other = split.drifts[0].clone();
         other.github = Column::Preview;
         split.drifts.push(other);
         let track = split.drifts[0].track.clone();
-        assert!(take_plan(&split, std::slice::from_ref(&track), None).is_err());
+        assert!(take_plan(&split, &[TrackId("tr-none".into()), track.clone()], None).is_err());
         assert_eq!(
             take_plan(&split, std::slice::from_ref(&track), Some(Column::Preview)).unwrap(),
-            [(track, Column::Preview)]
+            [TakeStep::Take(track, Column::Preview)]
         );
     }
 }

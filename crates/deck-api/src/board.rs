@@ -2,8 +2,8 @@
 //! 取り込むための一覧（#299、`docs/github.md`）。
 //!
 //! 管理者の道具（`deck-cli board`）だけが使うので、Swift の型（typeshare）と、Swift の準拠テストが読む
-//! Schema・見本（`schema/api/`、`tests/fixtures/api/`）は作らない（`send_queue.rs` と同じ）。見本は
-//! `crates/deck-cli/tests/fixtures/board_drift_list.json`。
+//! Schema・見本（`schema/api/`、`tests/fixtures/api/`）は作らない（`send_queue.rs` の型と同じ）。見本は
+//! `crates/deck-cli/tests/fixtures/board_drift_list.json`。ルートは [`crate::ProjectRoute`] に入れる。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -42,13 +42,15 @@ pub struct BoardDrift {
 }
 
 /// ずれの一覧。Deck は GitHub の値で Track を動かさないので、ここに出たものは管理者が選んで
-/// 取り込む。GitHub の Done は出さない（Issue の close・PR のマージを取得して Deck が動かす）。
+/// 取り込む。GitHub の Done と Done の Track は出さない（Done は Issue の close・PR のマージを
+/// 取得して Deck が動かす）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BoardDriftList {
     /// 企画の ID、Track の ID、GitHub の列の順。
     pub drifts: Vec<BoardDrift>,
-    /// 最後にすべての Project の Status を取得できた時刻。まだ取得できていなければ省く。
-    /// この時刻より後に GitHub で変えた Status は、一覧に入っていない。
+    /// サービスが起動してから、最後にすべての Project の Status を取得できた時刻。まだなら省く。
+    /// 省いていても、前に保存した Status は一覧に使う。この時刻より後に GitHub で変えた Status は
+    /// 入っていない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<Timestamp>,
 }

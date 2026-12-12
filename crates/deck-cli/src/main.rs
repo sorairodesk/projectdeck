@@ -88,12 +88,10 @@ fn run_board(args: &[String], server: Option<String>) -> ExitCode {
             }
             Ok(())
         }
-        BoardCommand::Take(cmd) => {
-            for track in run_take(&cmd)? {
-                println!("取り込んだ: {}「{}」", track.id.0, track.title);
-            }
-            Ok(())
-        }
+        BoardCommand::Take(cmd) => run_take(&cmd, |id, moved| match moved {
+            Some(track) => println!("取り込んだ: {}「{}」", track.id.0, track.title),
+            None => println!("ずれはない（もう取り込んだか、ID が違う）: {}", id.0),
+        }),
     });
     match result {
         Ok(()) => ExitCode::SUCCESS,

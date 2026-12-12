@@ -36,12 +36,12 @@ GitHub Projects の Status は、Track の列を動かしません。
 Deck の記録を作り直したときなど、GitHub の看板のほうが正しいときは、管理者がずれを見て、選んだ Track だけを取り込みます。続けて同期はしません。
 
 1. `deck-cli board drift [--project <企画のID>]` で、ずれの一覧を見ます（`GET /v2/board/drift`、`board_sync/drift.rs`）。
-   - Status は、Deck が最後に取得した値です。GitHub を新しく読みには行きません。最後に取得した時刻も出ます。
-   - GitHub の Done は出しません。Done は Issue の close・PR のマージを取得して Deck が動かします。
-   - Deck の書き込みを送り終えていない項目は出しません（GitHub がまだ古い値のため）。
+   - Status は、Deck が最後に取得して保存した値です。GitHub を新しく読みには行きません。サービスの起動のあと、すべての看板を最後に読めた時刻も出ます。
+   - GitHub の Done と、Done の Track は出しません。Done は Issue の close・PR のマージを取得して Deck が動かします。
+   - Deck の書き込みの待ちがある項目は出しません。送り終えていなければ GitHub はまだ古い値で、送るのを諦めた待ちでも、GitHub に残るのは Deck が書けなかった古い値のためです。
    - 採用のラベルは、Track が Idea のときだけ Todo のずれとして出します。
    - 1つの Track の項目が別々の列を示すときは、列ごとに1行です。
-2. 取り込む Track を選び、`deck-cli board take --track <Track の ID> [--column <列>]` で動かします。一覧を取り直してから、Track の列を変える API（`POST /v2/tracks/{track}`）を呼びます。一覧にない列には動かしません。`--column` を省けるのは、その Track のずれが1つのときだけです。
+2. 取り込む Track を選び、`deck-cli board take --track <Track の ID> [--column <列>]` で動かします。一覧を取り直してから、Track の列を変える API（`POST /v2/tracks/{track}`）を呼びます。一覧にない列には動かしません。`--column` を省けるのは、その Track のずれが1つのときだけです。途中で止まったら、同じ指定でもう一度送ります。取り込み済みの Track は、ずれがなくなっているので飛ばします。
 
 取り込みは Deck の操作として記録され、Track の列は GitHub にも書かれます。Todo に取り込むと、その Track は採用したことになります。
 
