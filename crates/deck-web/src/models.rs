@@ -72,12 +72,30 @@ pub fn parse_effort(value: &str) -> Option<Effort> {
     Effort::ALL.into_iter().find(|e| e.as_str() == value)
 }
 
+/// 推論の強さを指定しないときの表示。Claude Code の既定の強さになる（#359）。
+pub const EFFORT_UNSET: &str = "Claude Code の既定";
+
+/// 企画の指定で「指定しない」の選択肢。役割ごとの既定を使う。役割の既定の「指定しない」
+/// （[`EFFORT_UNSET`]）と言い分ける（#359）。
+pub const INHERIT: &str = "役割の既定のまま";
+
+/// よく使うモデルの別名の短い説明。サービスが返す選択肢の名前から引き、知らない名前は `None`（#359）。
+pub fn model_note(model: &str) -> Option<&'static str> {
+    match model {
+        "fable" => Some("opus より上のモデル。いちばん賢いが、使用量の減りが opus よりずっと速い"),
+        "opus" => Some("大きく賢いモデル。込み入った作業や統括に向く"),
+        "sonnet" => Some("速さと賢さの釣り合いがよいモデル。普段の作業に向く"),
+        "haiku" => Some("速く軽いモデル。簡単な作業に向く"),
+        _ => None,
+    }
+}
+
 /// 役割ごとの既定の1行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleRow {
     pub role: &'static str,
     pub model: String,
-    /// 指定しないとき（Claude Code の既定になる）は「指定なし」。
+    /// 指定しないとき（Claude Code の既定になる）は [`EFFORT_UNSET`]。
     pub effort: &'static str,
 }
 
@@ -90,7 +108,7 @@ pub fn role_rows(defaults: &AgentDefaults) -> Vec<RoleRow> {
     .map(|(role, value)| RoleRow {
         role: role_label(Some(role)),
         model: value.model.clone(),
-        effort: value.effort.map_or("指定なし", Effort::as_str),
+        effort: value.effort.map_or(EFFORT_UNSET, Effort::as_str),
     })
     .into()
 }
@@ -240,5 +258,20 @@ mod tests {
         }];
         assert_eq!(saved(&snapshot, &project), choice(Some("a"), None));
         assert_eq!(saved(&snapshot, &ProjectId("q".into())), Choice::default());
+    }
+
+    #[test]
+    fn an_unset_role_effort_names_what_is_used() {
+        let rows = role_rows(&defaults());
+        assert!(rows.iter().all(|row| row.effort == EFFORT_UNSET));
+        assert_ne!(EFFORT_UNSET, INHERIT);
+    }
+
+    #[test]
+    fn known_models_have_a_note() {
+        for model in ["fable", "opus", "sonnet", "haiku"] {
+            assert!(model_note(model).is_some(), "{model}");
+        }
+        assert_eq!(model_note("claude-x"), None);
     }
 }
