@@ -4,7 +4,6 @@ import SwiftUI
 /// Agent ダッシュボード。
 struct AgentView: View {
     @Environment(DeckModel.self) var model
-    @Environment(OrcaModel.self) var orca: OrcaModel?
 
     var body: some View {
         List {
@@ -34,12 +33,6 @@ struct AgentView: View {
         .deckScreen()
         .navigationTitle("Agent")
         .refreshable { await model.refresh() }
-        // Orca の窓への案内に使う。省データでは取りに行かない。
-        .task {
-            if !model.saver {
-                await orca?.refreshOverview()
-            }
-        }
     }
 }
 
@@ -78,9 +71,6 @@ struct SessionRow: View {
             }
             .font(.caption)
             .foregroundStyle(Theme.ink2)
-            if case .external = session.ownership {
-                OrcaHint(cwd: session.cwd)
-            }
         }
     }
 

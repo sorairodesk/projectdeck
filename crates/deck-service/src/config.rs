@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use deck_agent::{DotPolicy, PoolLimits, RiskPolicy, SshKeys, TierAction};
 use deck_api::{ApprovalMode, Column, DeviceKind, HostId, Priority, ProjectId, RepoRef, Tag};
-use deck_sources::{Exclusions, GhAccounts, GitHubBoard, OrcaPolicy, ProjectConfig};
+use deck_sources::{Exclusions, GhAccounts, GitHubBoard, ProjectConfig};
 use serde::{Deserialize, Deserializer};
 
 use crate::devices::push::NtfySettings;
@@ -119,40 +119,31 @@ impl From<ProjectSettings> for ProjectConfig {
     }
 }
 
-/// Orca の CLI の既定の場所。PATH の `orca` は GNOME の読み上げソフトのことがある。
-pub const DEFAULT_ORCA_PROGRAM: &str = "/opt/Orca/resources/bin/orca-ide";
-
-/// Orca の窓の設定。書いたときだけ `/v2/orca/*` が有効になる（認証がないので既定は無効）。
+/// 古い Orca の窓の設定（`orca`）。窓はなくなったが、書いたままの設定でも起動できるよう読むだけ読む。
+/// `exclude` と `exclude_bots` は外のセッションの除外（[`FileConfig::exclusions`]）に足す。
+/// `program` と `allow` は使わない（doctor が注意を出す）。新しく書くなら `exclude_dirs` と
+/// `exclude_bots` へ。Orca からの引き継ぎは `deck-orca-export`（deck-sources の `orca-import`）で行う。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct OrcaSettings {
-    /// 省くと [`DEFAULT_ORCA_PROGRAM`]。
+pub struct LegacyOrcaSettings {
+    /// 使わない。
     #[serde(default)]
     pub program: Option<PathBuf>,
-    /// 見せる workspace の親ディレクトリ。省くとホームの下すべて。
+    /// 使わない。
     #[serde(default)]
     pub allow: Vec<PathBuf>,
-    /// さらに除くディレクトリ。`allow` に書いても除く。
+    /// `exclude_dirs` と同じ。
     #[serde(default)]
     pub exclude: Vec<PathBuf>,
-    /// 名前で除く bot。
+    /// `exclude_bots` と同じ。
     #[serde(default)]
     pub exclude_bots: Vec<String>,
 }
 
-impl OrcaSettings {
-    pub fn program(&self) -> String {
-        self.program.as_ref().map_or_else(
-            || DEFAULT_ORCA_PROGRAM.to_string(),
-            |path| path.display().to_string(),
-        )
-    }
-
-    /// Orca の窓で出さない範囲。設定の `exclude_names`（見せたくないフォルダの名前）も効かせる。
-    pub fn policy(&self, home: &Path, exclude_names: &[String]) -> OrcaPolicy {
-        OrcaPolicy::new(home, self.allow.clone(), self.exclude.clone())
-            .with_excluded_names(exclude_names.iter().cloned())
-            .without_bots(self.exclude_bots.clone())
+impl LegacyOrcaSettings {
+    /// もう効かない項目を書いているか。
+    pub fn has_unused(&self) -> bool {
+        self.program.is_some() || !self.allow.is_empty()
     }
 }
 
@@ -615,7 +606,7 @@ pub struct FileConfig {
     #[serde(default)]
     pub exclude_dirs: Vec<PathBuf>,
     /// この名前（または `-<名前>` で終わる名前）のフォルダを含む作業フォルダも出さない。
-    /// Orca の窓と Vault の書類のパス（画面の一覧・検索・読み書きと、クラウドの MCP の書類）にも
+    /// Vault の書類のパス（画面の一覧・検索・読み書きと、クラウドの MCP の書類）にも
     /// 同じ名前が効く。見せたくない業務のフォルダ名はここに書く
     /// （書かなければ除かれない。コードに決め打ちの名前はない）。
     #[serde(default)]
@@ -645,8 +636,12 @@ pub struct FileConfig {
     /// 環境の `gh` のまま（今までどおり）。
     #[serde(default)]
     pub github_accounts: BTreeMap<String, PathBuf>,
+    /// この名前の bot（`~/.orca/bots/<名前>` などを作業フォルダにした外のセッション）も出さない。
     #[serde(default)]
-    pub orca: Option<OrcaSettings>,
+    pub exclude_bots: Vec<String>,
+    /// 古い書き方（[`LegacyOrcaSettings`]）。読むだけ。
+    #[serde(default)]
+    pub orca: Option<LegacyOrcaSettings>,
     /// 統括 dot の定期整理の条件。
     #[serde(default)]
     pub coordinator: Option<CoordinatorSettings>,
@@ -857,12 +852,7 @@ impl FileConfig {
             .chain(config.web_dir.as_ref())
             .chain(config.repos.values())
             .chain(&config.exclude_dirs)
-            .chain(
-                config
-                    .orca
-                    .iter()
-                    .flat_map(|orca| orca.program.iter().chain(&orca.allow).chain(&orca.exclude)),
-            )
+            .chain(config.orca.iter().flat_map(|orca| &orca.exclude))
             .chain(config.duet_gateway.iter().flat_map(|duet| &duet.program));
         for path in paths {
             if !path.is_absolute() {
@@ -1263,14 +1253,14 @@ impl FileConfig {
         }
     }
 
-    /// 外のセッションのうち、出さない範囲。Orca の窓と同じ決まりに、設定の分を足す
-    /// （`orca` の `exclude` と `exclude_bots` もここに効く）。
+    /// 外のセッションのうち、出さない範囲。決まった範囲に、設定の分を足す
+    /// （古い `orca` の `exclude` と `exclude_bots` もここに効く）。
     pub fn exclusions(&self, home: &Path) -> Exclusions {
         let orca = self.orca.clone().unwrap_or_default();
         Exclusions::for_home(home)
             .with_dirs(self.exclude_dirs.iter().chain(&orca.exclude).cloned())
             .with_names(self.exclude_names.clone())
-            .with_bots(orca.exclude_bots)
+            .with_bots(self.exclude_bots.iter().chain(&orca.exclude_bots).cloned())
     }
 
     /// 端末の設定。SSH の接続先がある端末は、`ssh_program` で入って作業フォルダを用意する。
@@ -1414,7 +1404,6 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for at in [
             "",
-            "/orca",
             "/coordinator",
             "/duet_gateway",
             "/cloud_mcp",
@@ -1635,14 +1624,16 @@ mod tests {
     }
 
     #[test]
-    fn orca_window_is_off_unless_configured() {
+    fn old_orca_settings_are_still_read() {
         assert_eq!(FileConfig::parse(SAMPLE).unwrap().orca, None);
-        let text = SAMPLE.replace("\"host_id\"", "\"orca\": {}, \"host_id\"");
+        let text = SAMPLE.replace(
+            "\"host_id\"",
+            "\"orca\": {\"program\": \"/opt/orca\", \"allow\": [\"/p\"]}, \"host_id\"",
+        );
         let orca = FileConfig::parse(&text).unwrap().orca.unwrap();
-        assert_eq!(orca.program(), DEFAULT_ORCA_PROGRAM);
+        assert!(orca.has_unused());
         for broken in [
-            "\"orca\": {\"program\": \"orca\"}",
-            "\"orca\": {\"allow\": [\"Projects\"]}",
+            "\"orca\": {\"exclude\": [\"x\"]}",
             "\"orca\": {\"send\": true}",
         ] {
             let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
@@ -1658,7 +1649,8 @@ mod tests {
         let text = SAMPLE.replace(
             "\"host_id\"",
             "\"exclude_dirs\": [\"/x\"], \"exclude_names\": [\"secret\"], \
-             \"orca\": {\"exclude\": [\"/y\"], \"exclude_bots\": [\"work-bot\"]}, \"host_id\"",
+             \"exclude_bots\": [\"work-bot\"], \
+             \"orca\": {\"exclude\": [\"/y\"], \"exclude_bots\": [\"old-bot\"]}, \"host_id\"",
         );
         let exclusions = FileConfig::parse(&text).unwrap().exclusions(home);
         for hidden in [
@@ -1666,6 +1658,7 @@ mod tests {
             "/y/a",
             "/w/secret",
             "/home/u/.orca/bots/work-bot",
+            "/home/u/.orca/bots/old-bot",
             "/home/u/secret/a",
         ] {
             assert!(exclusions.excludes(Path::new(hidden)), "{hidden}");

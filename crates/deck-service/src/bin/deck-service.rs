@@ -30,13 +30,13 @@ use deck_agent::{
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DiffPlaces, DuetGateway, FileConfig, HostMonitor, MergeQueue, OrcaService, PROXY_V1_FEATURE,
-    Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces,
-    cloud_router, examine_config, has_refusal, mcp_router, router_with_orca, spawn_background,
+    DiffPlaces, DuetGateway, FileConfig, HostMonitor, MergeQueue, PROXY_V1_FEATURE, Service, Shell,
+    SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces, cloud_router,
+    examine_config, has_refusal, mcp_router, router_with_web, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
-    GitHubSource, OrcaCli, ProjectConfig, SlackReader, SlackWeb, SystemRunner, TranscriptReader,
+    GitHubSource, ProjectConfig, SlackReader, SlackWeb, SystemRunner, TranscriptReader,
 };
 use deck_store::{BoardRef, IconStore, IdeaStore, SqliteStore, StoreLocation};
 use tokio::net::TcpListener;
@@ -397,26 +397,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    let orca = match &config.orca {
-        Some(settings) => {
-            let home = std::env::var_os("HOME")
-                .ok_or("Orca の窓には、除外する場所を決めるための HOME が要る")?;
-            let runner = SystemRunner {
-                timeout: Duration::from_secs(20),
-                ..Default::default()
-            };
-            let cli = OrcaCli::new(
-                settings.program(),
-                Arc::new(runner),
-                settings.policy(Path::new(&home), &config.exclude_names),
-            );
-            let orca = Arc::new(OrcaService::new(cli, Arc::new(SystemClock)));
-            orca.prefetch();
-            Some(orca)
-        }
-        None => None,
-    };
-    let mut app = router_with_orca(service.clone(), config.web_dir.clone(), orca);
+    let mut app = router_with_web(service.clone(), config.web_dir.clone());
     if standby {
         app = app.layer(axum::middleware::from_fn(read_only));
     }

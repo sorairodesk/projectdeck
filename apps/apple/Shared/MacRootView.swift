@@ -11,8 +11,6 @@ import SwiftUI
 
         @Environment(DeckModel.self) var model
         @Environment(\.deckNow) var now
-        @Environment(\.openWindow) var openWindow
-        @Environment(OrcaModel.self) var orca: OrcaModel?
         @State private var pane = Pane.agent
         @State var selection: SessionId?
         @State var deckPath: [AppRoute] = []
@@ -31,20 +29,11 @@ import SwiftUI
                             .help("Idea の一覧")
                         Button("bot", systemImage: "dot.radiowaves.right") { open(.coordinatorList) }
                             .help("統括 bot の一覧")
-                        Button("Orca", systemImage: "square.stack.3d.up") {
-                            openWindow(id: OrcaWindowRoot.windowID)
-                        }
                         Button("判断待ちと全体の流れ", systemImage: "sidebar.right") { showsInspector.toggle() }
                     }
             }
             .deckToolbar()
             .frame(minWidth: 900, minHeight: 600)
-            // Orca の窓への案内に使う。
-            .task {
-                if !model.saver {
-                    await orca?.refreshOverview()
-                }
-            }
         }
 
         private var sidebar: some View {
@@ -88,9 +77,6 @@ import SwiftUI
                     StatusBadgeView(badge: status.badge)
                     Spacer()
                     Text(Presentation.roleLabel(session)).font(.caption).foregroundStyle(Theme.ink2)
-                }
-                if case .external = session.ownership {
-                    OrcaHint(cwd: session.cwd)
                 }
             }
             .padding(.vertical, 2)

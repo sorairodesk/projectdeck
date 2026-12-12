@@ -1,6 +1,6 @@
 [package]
 name = "deck-sources"
-description = "外部（GitHub、コーディングエージェント、Orca、Slack）からの取得と、限られた書き込み"
+description = "外部（GitHub、コーディングエージェント、Slack）からの取得と、限られた書き込み。Orca は引き継ぎの読み取りだけ"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,6 +10,15 @@ publish.workspace = true
 deck-api.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[features]
+# Orca から Deck への引き継ぎ用の読み取りと、書き出しの道具（deck-orca-export）。普段のビルドには入れない。
+orca-import = []
+
+[[bin]]
+name = "deck-orca-export"
+path = "src/bin/deck-orca-export.rs"
+required-features = ["orca-import"]
 
 [lints]
 workspace = true

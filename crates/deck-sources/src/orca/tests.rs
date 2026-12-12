@@ -1,5 +1,6 @@
 //! 値はすべて架空。
 
+use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -7,6 +8,7 @@ use serde_json::json;
 
 use super::*;
 use crate::CommandOutput;
+use crate::path_policy::has_excluded_component;
 
 const BOT_CHAT: &str = "00000000-0000-4000-8000-000000000001";
 const WORKER: &str = "00000000-0000-4000-8000-000000000002";
@@ -148,7 +150,7 @@ fn fixture() -> Orca {
 }
 
 fn cli(runner: Arc<Orca>) -> OrcaCli {
-    let policy = OrcaPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new())
+    let policy = PathPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new())
         .with_excluded_names(["company".to_string()]);
     OrcaCli::new("/opt/orca-ide", runner, policy)
 }
@@ -230,7 +232,7 @@ fn policy_excludes_business_paths_however_they_are_written() {
     .unwrap();
 
     // allow に company を書いても、除外名に指定していれば出さない。
-    let policy = OrcaPolicy::new(&home, vec![home.clone(), home.join("company")], Vec::new())
+    let policy = PathPolicy::new(&home, vec![home.clone(), home.join("company")], Vec::new())
         .with_excluded_names(["company".to_string()]);
     for excluded in [
         home.join("company"),
@@ -261,7 +263,7 @@ fn policy_excludes_business_paths_however_they_are_written() {
     // 除外する場所を中に含む workspace は出さない。
     assert_eq!(policy.verdict(&home), Verdict::Outside);
 
-    let narrowed = OrcaPolicy::new(
+    let narrowed = PathPolicy::new(
         &home,
         vec![home.join("Projects")],
         vec![home.join("Projects/mine")],
@@ -460,7 +462,7 @@ fn failures_do_not_carry_command_output() {
         let orca = OrcaCli::new(
             "orca",
             Arc::new(Broken(stdout)),
-            OrcaPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new()),
+            PathPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new()),
         );
         let message = orca.inventory(now()).unwrap_err().to_string();
         assert!(!message.contains("会話の本文"), "{message}");
@@ -477,7 +479,7 @@ fn real_orca_reads_without_business_workspaces() {
     let orca = OrcaCli::new(
         "/opt/Orca/resources/bin/orca-ide",
         runner,
-        OrcaPolicy::new(&home, Vec::new(), Vec::new()).with_excluded_names(["company".to_string()]),
+        PathPolicy::new(&home, Vec::new(), Vec::new()).with_excluded_names(["company".to_string()]),
     );
     let inventory = orca.inventory(now()).unwrap();
     let open = inventory.agents.iter().filter(|a| a.open).count();
@@ -548,7 +550,7 @@ fn hides_parents_and_children_of_hidden_agents() {
 #[test]
 fn excluded_bot_names_and_truncated_lists() {
     let runner = Arc::new(fixture());
-    let policy = OrcaPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new())
+    let policy = PathPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new())
         .with_excluded_names(["company".to_string()])
         .without_bots(["dot".to_string()]);
     let inventory = OrcaCli::new("orca", runner, policy)
@@ -586,7 +588,7 @@ fn revalidate_applies_the_current_rules_without_calling_the_cli() {
     let strict = OrcaCli::new(
         "/opt/orca-ide",
         runner.clone(),
-        OrcaPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new()).without_bots([bot.clone()]),
+        PathPolicy::new(Path::new("/home/u"), Vec::new(), Vec::new()).without_bots([bot.clone()]),
     );
     let narrowed = strict.revalidate(&inventory);
     assert!(narrowed.bots.iter().all(|b| b.name != bot));

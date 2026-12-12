@@ -18,8 +18,6 @@ use crate::view::ideas::{IdeasPage, IdeasState};
 use crate::view::minute;
 use crate::view::models::ModelsPage;
 use crate::view::nav::{DeckNav, TabBar};
-use crate::view::orca::OrcaPage;
-use crate::view::orca_chat::OrcaChatPage;
 use crate::view::pick::{Pick, PickHost};
 use crate::view::pins;
 use crate::view::project_settings::ProjectSettingsPage;
@@ -121,8 +119,6 @@ pub fn Root(shared: Shared) -> impl IntoView {
                         }
                         Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
                         Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),
-                        Page::Orca => view! { <OrcaPage shared=shared /> }.into_any(),
-                        Page::OrcaChat(agent) => view! { <OrcaChatPage shared=shared agent=agent /> }.into_any(),
                         Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
                         Page::QuickReplies => view! { <QuickRepliesPage /> }.into_any(),
                         Page::Search => {
