@@ -666,21 +666,36 @@ fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
                 <p class="meta session-facts" data-ui="session-facts">{facts}</p>
             }
         })}
-        {move || place.get().and_then(|p| {
-            (p.project.is_some() || p.work.is_some()).then_some((p.project, p.work))
-        }).map(|(project, work)| view! {
-            <p class="session-place" data-ui="session-place">
-                {project.map(|(id, name)| view! { <a href=route::works_href(&id)>{name}</a> })}
-                {work.map(|(work, title)| {
-                    let label = if title.is_empty() {
-                        format!("#{}", work.issue.0)
-                    } else {
-                        format!("#{} {title}", work.issue.0)
-                    };
-                    view! { <a href=route::work_href(&work)>{label}</a> }
-                })}
-            </p>
-        })}
+        // 右の欄（判断待ち）が畳まれている幅でも、このセッションの判断待ちへ行けるようにする。
+        // 広い画面では右の欄が同じことを出すので、CSS で隠す（130-chat-sessions.css）。
+        {move || {
+            let (project, work) = place.get().map(|p| (p.project, p.work)).unwrap_or_default();
+            let waiting = info.with(|i| i.as_ref().map(|i| i.session.id.clone())).map(|id| {
+                shared.snapshot.with(|s| {
+                    s.as_ref().map_or_else(Vec::new, |s| {
+                        chat::waiting(s, &id).into_iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+                    })
+                })
+            }).unwrap_or_default();
+            let (attention_href, attention_label) = match waiting.as_slice() {
+                [] => (route::ATTENTION_HREF.to_owned(), "このセッションの判断待ちはありません".to_owned()),
+                [first, ..] => (route::attention_href(first), format!("このセッションの判断待ち {} 件", waiting.len())),
+            };
+            view! {
+                <p class="session-place" data-ui="session-place">
+                    {project.map(|(id, name)| view! { <a href=route::works_href(&id)>{name}</a> })}
+                    {work.map(|(work, title)| {
+                        let label = if title.is_empty() {
+                            format!("#{}", work.issue.0)
+                        } else {
+                            format!("#{} {title}", work.issue.0)
+                        };
+                        view! { <a href=route::work_href(&work)>{label}</a> }
+                    })}
+                    <a class="session-attention" href=attention_href data-ui="session-attention">{attention_label}</a>
+                </p>
+            }
+        }}
     }
 }
 
@@ -1066,6 +1081,7 @@ fn Footer(
 
 /// 答えを待っているもの1件。中身を出し、判断待ちの画面へ案内する。
 fn waiting_view(item: AttentionItem) -> impl IntoView {
+    let attention_href = route::attention_href(&item.id);
     let kind_label = item.display.map(|display| display.kind_label);
     let permission = item.permission.map(|request| {
         view! {
@@ -1089,7 +1105,7 @@ fn waiting_view(item: AttentionItem) -> impl IntoView {
             })}
             <p class="weak">
                 "ここからは答えられません。"
-                <a href=route::ATTENTION_HREF>"判断待ちを開く"</a>
+                <a href=attention_href>"判断待ちを開く"</a>
             </p>
         </article>
     }
