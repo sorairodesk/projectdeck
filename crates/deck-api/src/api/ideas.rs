@@ -16,6 +16,14 @@ lane_routes! {
         /// 本文なし → [`crate::Idea`]。下書きを作り直す。作成中ならそのまま返す。Issue の作成を
         /// 始めた Idea では `conflict`。
         CreateIdeaDraft = (Post, "/v2/ideas/{idea}/draft", "create_idea_draft"),
+        /// [`crate::UpdateIdeaRequest`] → [`crate::Idea`]。本文を書き直し、下書きを作り直す（作り直した
+        /// 下書きは、自動の設定の企画でも Issue にしない）。同じ本文ならそのまま返す。Issue の作成を
+        /// 始めた Idea では `conflict`（Issue の方を直す）。
+        UpdateIdea = (Put, "/v2/ideas/{idea}/text", "update_idea"),
+        /// 本文なし → [`crate::Idea`]（消す前の Idea）。一覧から消す。保存先のファイルは
+        /// `.deleted/` に移すだけで、手で戻せる。作った Issue は GitHub に残る。Issue の作成の
+        /// 途中（`creating`・`column_pending`）では `conflict`。
+        DeleteIdea = (Post, "/v2/ideas/{idea}/delete", "delete_idea"),
         /// [`crate::SetIdeaIssueSettingRequest`] → [`crate::IdeaIssueSetting`]
         SetIdeaIssueSetting = (Post, "/v2/idea-issue-settings", "set_idea_issue_setting"),
     }
