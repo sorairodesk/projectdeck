@@ -3,7 +3,7 @@ use crate::CommandOutput;
 use crate::testing::FakeRunner;
 
 const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt";
-const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
+const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,headRefName,isCrossRepository,headRepositoryOwner";
 const CHECKS: &str =
     "gh pr list --repo o/r --state open --limit 1000 --json number,statusCheckRollup";
 
@@ -62,7 +62,20 @@ fn pr(number: u32, state: &str, draft: bool, body: &str, closes: &[u32]) -> serd
         "closingIssuesReferences": closes.iter().map(|n| serde_json::json!(
             {"number": n, "repository": {"name": "R", "owner": {"login": "O"}}}
         )).collect::<Vec<_>>(),
+        "author": {"login": "sorairodesk", "is_bot": false},
+        "headRefName": format!("feature/pr-{number}"), "isCrossRepository": false,
+        "headRepositoryOwner": {"login": "O"},
     })
+}
+
+/// fork から出した PR（[`pr`] と同じ形で、head のリポジトリが外にある）。
+fn fork_pr(number: u32, state: &str, draft: bool, body: &str, closes: &[u32]) -> serde_json::Value {
+    let mut value = pr(number, state, draft, body, closes);
+    value["author"] = serde_json::json!({"login": "someone", "is_bot": false});
+    value["headRefName"] = serde_json::json!("main");
+    value["isCrossRepository"] = serde_json::json!(true);
+    value["headRepositoryOwner"] = serde_json::json!({"login": "someone"});
+    value
 }
 
 fn board(items: &[(u32, Option<&str>)]) -> String {
@@ -217,6 +230,43 @@ fn pr_choice_prefers_closing_then_open_then_newest() {
     let linked = link_prs(&repo(), &prs).unwrap();
     assert_eq!(linked[&1].number, 10);
     assert_eq!(linked[&2].number, 15);
+}
+
+/// fork から `Closes #N` の Ready の PR を出しても、作業セッションの Draft の PR に代わってつながらない
+/// （#319）。fork の PR しかない Issue には PR を付けない。
+#[test]
+fn a_pr_from_a_fork_is_never_linked() {
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![
+        pr(10, "OPEN", true, "Refs #1", &[]),
+        fork_pr(11, "OPEN", false, "", &[1]),
+        fork_pr(12, "OPEN", false, "Refs #2", &[2]),
+    ]))
+    .unwrap();
+    let linked = link_prs(&repo(), &prs).unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[&1].number, 10);
+    assert_eq!(
+        linked[&1].origin,
+        Some(PrOrigin {
+            author: "sorairodesk".into(),
+            head_branch: "feature/pr-10".into(),
+            cross_repository: false,
+        })
+    );
+}
+
+/// fork が消えて head のリポジトリの持ち主が読めない PR も、外から来たものとみなす。作者が消えた
+/// PR は作者を空にする。
+#[test]
+fn a_pr_whose_head_repository_is_gone_counts_as_a_fork() {
+    let mut gone = pr(10, "MERGED", false, "", &[1]);
+    gone["headRepositoryOwner"] = serde_json::Value::Null;
+    gone["author"] = serde_json::Value::Null;
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![gone.clone()])).unwrap();
+    assert!(link_prs(&repo(), &prs).unwrap().is_empty());
+    let origin = pr_origin(&repo(), &prs[0]);
+    assert!(origin.cross_repository);
+    assert_eq!(origin.author, "");
 }
 
 #[test]

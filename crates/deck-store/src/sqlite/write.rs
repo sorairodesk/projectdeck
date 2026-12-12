@@ -121,11 +121,13 @@ fn insert_project(c: &Connection, rev: Rev, project: &ProjectSummary) -> Result<
 
 fn insert_work(c: &Connection, rev: Rev, work: &WorkSummary) -> Result<(), StoreError> {
     let pr = work.pr.as_ref();
+    let origin = pr.and_then(|p| p.origin.as_ref());
     let key = &work.work;
     c.execute(
         "INSERT INTO work_versions(rev, project, owner, repo, issue, title, board_column,
-             priority, pr_number, pr_url, pr_state, pr_head_sha, updated_at, pr_ci)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             priority, pr_number, pr_url, pr_state, pr_head_sha, updated_at, pr_ci,
+             pr_author, pr_head_branch, pr_cross_repo)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         params![
             rev.0,
             key.project.0,
@@ -141,6 +143,9 @@ fn insert_work(c: &Connection, rev: Rev, work: &WorkSummary) -> Result<(), Store
             pr.and_then(|p| p.head_sha.as_deref()),
             work.updated_at.map(Timestamp::unix_secs),
             text_opt(pr.and_then(|p| p.ci.as_ref()))?,
+            origin.map(|o| o.author.as_str()),
+            origin.map(|o| o.head_branch.as_str()),
+            origin.map(|o| o.cross_repository),
         ],
     )?;
     for (pos, tag) in work.tags.iter().enumerate() {
