@@ -426,7 +426,7 @@ pub(super) fn tracks_from_works(
             project: work.work.project.clone(),
             title: work.title.clone(),
             // GitHub の Status（Todo など）は採用の許可にしない（#299）。Done の作業（閉じた Issue）だけ
-            // Done で始める。開いた Issue の Status が Done でも Done になるのは、docs/github.md の残り。
+            // Done で始める。
             column: if work.column == Column::Done {
                 Column::Done
             } else {
