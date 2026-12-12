@@ -88,7 +88,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
         <div class="shell">
         <DeckNav shared=shared page=Signal::from(page) />
         <div class="shell-main">
-        <TopBar shared=shared refresh=refresh pick=pick />
+        <TopBar shared=shared refresh=refresh pick=pick page=Signal::from(page) />
         <main>
             <Notices shared=shared refresh=refresh />
             {move || {
