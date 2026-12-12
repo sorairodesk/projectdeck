@@ -1,7 +1,7 @@
 //! 上のメニューの「クラウド接続」。クラウドのエージェント（claude.ai/code）が Deck の MCP
 //! （`/mcp-cloud`）を使うためのトークンと、「クラウドで動かす」の印を付けた Track を扱う。
 //!
-//! サービスの設定に `cloud_mcp` がなければ出さない。トークンの値は作り直した直後に一度だけ出す。
+//! サービスの設定に `cloud_mcp` がなければ、見出しとつなぐ方法だけを出す。トークンの値は作り直した直後に一度だけ出す。
 //! `cloud_mcp.board` があれば、Muse の掲示板のトークンも扱う。
 
 use deck_api::{StateSnapshot, TrackId};
@@ -115,8 +115,22 @@ pub fn CloudMenu(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
         })
     };
 
+    // 切ってあるときも見出しを出し、つなぐ方法を書く。機能がないように見えないようにする（#356）。
+    let off = move || {
+        cloud.data.with(|s| s.as_ref().is_some_and(|s| !s.enabled)).then(|| {
+            view! {
+                <section aria-label="クラウド接続" data-ui="cloud-off">
+                    <h2>"クラウド接続"</h2>
+                    <p class="hint">
+                        "切ってあります。サービスの設定（config.json）に cloud_mcp を書くと、クラウドのエージェントが Deck を使えるようになります。"
+                    </p>
+                </section>
+            }
+        })
+    };
+
     view! {
-        <Show when=move || cloud.data.with(|s| s.as_ref().is_some_and(|s| s.enabled))>
+        <Show when=move || cloud.data.with(|s| s.as_ref().is_some_and(|s| s.enabled)) fallback=off>
             <section aria-label="クラウド接続">
                 <h2>"クラウド接続"</h2>
                 <p class="weak">{move || cloud.data.with(|s| s.as_ref().map(|s| token_line(s, now(), utc_offset_secs())))}</p>
