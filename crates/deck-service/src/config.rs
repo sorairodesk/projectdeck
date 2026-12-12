@@ -386,7 +386,7 @@ pub enum QueueReview {
 }
 
 /// git のブランチの名前として使えるか（URL のパスにも入れるので、おかしな文字を断る）。
-fn valid_branch(name: &str) -> bool {
+pub(crate) fn valid_branch(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(['-', '/'])
         && !name.ends_with(['/', '.'])
@@ -673,6 +673,10 @@ pub struct FileConfig {
     /// Slack の読み取り。省くと読まない。
     #[serde(default)]
     pub slack: Option<SlackConfig>,
+    /// AI の構成（skill のプラグインなど）を置いた別リポジトリ。`deploy/deckctl agent-sync` が追いかけて
+    /// このPCに置く（docs/agent-config.md）。省くと使わない。
+    #[serde(default)]
+    pub agent_repos: Vec<crate::agent_config::AgentRepoConfig>,
 
     // ---- CI の直しの止めどころ（`service/fix_loop.rs`） ----
     /// 作業セッションの PR の CI の失敗を、1つの PR に何回まで知らせるか。上限まで知らせたあとにまた
@@ -918,6 +922,7 @@ impl FileConfig {
         if let Some(slack) = &config.slack {
             slack.check()?;
         }
+        crate::agent_config::check_agent_repos(&config.agent_repos)?;
         if let Some(identity) = &config.tailscale_identity {
             identity.check()?;
         }
@@ -1418,6 +1423,7 @@ mod tests {
             "/ntfy",
             "/slack",
             "/slack/channels/0",
+            "/agent_repos/0",
             "/tailscale_identity",
         ] {
             let mut config = example.clone();
