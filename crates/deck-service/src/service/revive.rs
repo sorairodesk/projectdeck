@@ -108,6 +108,8 @@ impl Service {
         if spec.remote.is_none() {
             spec.env = self.gh_env_of_session(id);
         }
+        // 起こし直すときも、その時点の current を渡す（前の起動と commit が変わることがある）。
+        let used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);
@@ -115,6 +117,7 @@ impl Service {
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
         runtime.start(spec).map_err(agent_error)?;
+        self.note_agent_config(id, &used);
         self.pump_locked(runtime);
         Ok(())
     }
