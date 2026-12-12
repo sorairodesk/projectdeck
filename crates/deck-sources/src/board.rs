@@ -286,6 +286,32 @@ impl<R: CommandRunner> GitHubBoards<R> {
     }
 }
 
+/// Issue のラベルだけを読む（`GET repos/{owner}/{repo}/issues/{number}`）。
+#[derive(Debug, Deserialize)]
+struct LabeledIssue {
+    labels: Vec<IssueLabel>,
+    /// PR も Issue の URL で読める。PR なら値がある。
+    pull_request: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IssueLabel {
+    name: String,
+}
+
+/// URL の道の1区切りに入れる値を、英数字と `-._~` 以外を `%XX` にして渡す（「採用」などのラベル名）。
+fn path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
     fn set_column(
         &self,
@@ -386,6 +412,33 @@ impl<R: CommandRunner> BoardWriter for GitHubBoards<R> {
             status: Some(column),
             updated_at: time(&updated)?,
         })
+    }
+
+    fn set_label(&self, item: &GitHubItem, label: &str, present: bool) -> Result<(), SourceError> {
+        let repo = item.repo();
+        let path = format!(
+            "repos/{}/{}/issues/{}",
+            repo.owner,
+            repo.name,
+            item.number().0
+        );
+        let issue: LabeledIssue = self.gh(&repo.owner, &["api", &path])?;
+        // 採用のラベルは Issue にだけ付ける。PR は Track につないでいても触らない。
+        if issue.pull_request.is_some() {
+            return Ok(());
+        }
+        if issue.labels.iter().any(|l| l.name == label) == present {
+            return Ok(());
+        }
+        let _: serde_json::Value = if present {
+            let labels = format!("{path}/labels");
+            let value = format!("labels[]={label}");
+            self.gh(&repo.owner, &["api", "-X", "POST", &labels, "-f", &value])?
+        } else {
+            let one = format!("{path}/labels/{}", path_segment(label));
+            self.gh(&repo.owner, &["api", "-X", "DELETE", &one])?
+        };
+        Ok(())
     }
 }
 

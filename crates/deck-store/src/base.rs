@@ -307,6 +307,9 @@ pub struct BoardMove {
     pub board: BoardRef,
     pub item: GitHubItem,
     pub column: Column,
+    /// 採用のラベルを付ける（`true`）か外す（`false`）。`None` はラベルに触らない。同じ項目の待ちを
+    /// 積み直すときに `None` なら、前の待ちの値を引き継ぐ。
+    pub label: Option<bool>,
 }
 
 /// 列の変更を送るのに、この回数まで失敗したら諦める。諦めた待ちは `last_error` を持ったまま残り、
@@ -321,6 +324,8 @@ pub struct OutboxEntry {
     pub board: BoardRef,
     pub item: GitHubItem,
     pub column: Column,
+    /// 採用のラベルを付ける（`true`）か外す（`false`）。[`BoardMove::label`]。
+    pub label: Option<bool>,
     /// 送るのに失敗した回数。
     pub attempts: u32,
     /// この時刻より後に送る。

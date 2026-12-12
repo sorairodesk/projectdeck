@@ -126,9 +126,17 @@ pub struct FakeBoardState {
     pub items: Vec<(GitHubBoard, ProjectItem)>,
     /// 成功した書き込み。
     pub writes: Vec<(GitHubBoard, GitHubItem, Column)>,
+    /// Issue に付いているラベル。
+    pub labels: Vec<(GitHubItem, String)>,
+    /// 成功したラベルの書き込み（付けたら `true`）。今の状態と同じで書かなかったものは入らない。
+    pub label_writes: Vec<(GitHubItem, String, bool)>,
     /// 書き込みの時刻にする unix 秒。
     pub now: i64,
     pub fail_writes: Option<SourceError>,
+    /// ラベルの書き込みだけを失敗にする。
+    pub fail_labels: Option<SourceError>,
+    /// PR の項目。[`BoardWriter::set_label`] は PR に触らない。
+    pub pull_requests: Vec<GitHubItem>,
     pub fail_quota: Option<SourceError>,
     pub fail_fetch: Option<SourceError>,
     /// [`BoardReader::fetch_items`] を呼んだ回数。
@@ -185,6 +193,34 @@ impl BoardWriter for FakeBoard {
             .find(|(b, existing)| b == board && existing.item == *item)
             .map(|(_, item)| item.clone())
             .expect("直前に置いた"))
+    }
+
+    fn set_label(&self, item: &GitHubItem, label: &str, present: bool) -> Result<(), SourceError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = state.fail_writes.as_ref().or(state.fail_labels.as_ref()) {
+            return Err(error.clone());
+        }
+        if state.pull_requests.contains(item) {
+            return Ok(());
+        }
+        let has = state
+            .labels
+            .iter()
+            .any(|(i, name)| i == item && name == label);
+        if has == present {
+            return Ok(());
+        }
+        if present {
+            state.labels.push((item.clone(), label.to_owned()));
+        } else {
+            state
+                .labels
+                .retain(|(i, name)| !(i == item && name == label));
+        }
+        state
+            .label_writes
+            .push((item.clone(), label.to_owned(), present));
+        Ok(())
     }
 }
 

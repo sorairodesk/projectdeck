@@ -524,9 +524,11 @@ impl DeckStore for MemoryStore {
             board,
             item,
             column,
+            label,
         } in write.moves
         {
             let same = |e: &OutboxEntry| e.board == board && e.item == item;
+            let label = label.or(next.outbox.iter().find(|e| same(e)).and_then(|e| e.label));
             let (attempts, next_at, last_error) = next
                 .outbox
                 .iter()
@@ -541,6 +543,7 @@ impl DeckStore for MemoryStore {
                 board,
                 item,
                 column,
+                label,
                 attempts,
                 next_at,
                 last_error,

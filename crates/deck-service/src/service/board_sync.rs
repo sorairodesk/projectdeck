@@ -82,6 +82,21 @@ struct Seen {
     entries: HashMap<GitHubItem, OutboxEntry>,
 }
 
+/// Deck で Track の列を変えたときに、つないだ Issue の採用のラベルをどうするか（[`BoardMove::label`]）。
+/// `before` は変える前の列で、新しい Track なら `None`。
+///
+/// - 採用・未着手から先（Todo、作業中、Preview）なら付ける。Deck で上げたことが承認なので。
+/// - 採用から Idea へ戻したときだけ外す。もとから Idea の Track（GitHub で人が付けたラベルが残る、
+///   復旧の手がかり）には触らない。
+/// - Done では触らない。
+pub(super) fn adopted_label(before: Option<Column>, after: Column) -> Option<bool> {
+    match after {
+        Column::Todo | Column::InProgress | Column::Preview => Some(true),
+        Column::Idea => before.filter(|c| *c != Column::Idea).map(|_| false),
+        Column::Done => None,
+    }
+}
+
 /// 諦めた待ちを、もう一度積んでよいか。諦めてから [`GIVEN_UP_RETRY_SECS`] たったら積み直す。
 /// 諦めたままにすると、看板に足す項目（`triage`）は利用者が手を出せないので、ずっと足されないため。
 pub(super) fn retry_given_up(entry: &OutboxEntry, now: Timestamp) -> bool {
@@ -111,24 +126,36 @@ impl Service {
             inner.board_fetch.error = Some(error.to_string());
             return self.report_boards(&mut inner);
         }
+        let label = self.pickup_label();
         for entry in due {
             let sent = self.board_writer.set_column(
                 &github_board(&entry.board),
                 &entry.item,
                 entry.column,
             );
+            // ラベルは列を書けたあとに書く。ラベルを書けなくても列は写し、ラベルだけを再試行する。
+            let labeled = match (&sent, entry.label) {
+                (Ok(_), Some(present)) => self
+                    .board_writer
+                    .set_label(&entry.item, &label, present)
+                    .map_err(|error| format!("採用のラベルを書けない: {error}")),
+                _ => Ok(()),
+            };
             let now = self.clock.now();
+            let next = now.unix_secs() + retry_after(entry.attempts);
+            let next = Timestamp::from_unix_secs(next).unwrap_or(now);
             let mut inner = lock(&self.inner);
-            match sent {
-                Ok(written) => {
-                    inner.store.finish_outbox(&entry)?;
+            match (sent, labeled) {
+                (Ok(written), labeled) => {
                     inner
                         .store
-                        .put_board_item(&board_item(entry.board, written))?;
+                        .put_board_item(&board_item(entry.board.clone(), written))?;
+                    match labeled {
+                        Ok(()) => inner.store.finish_outbox(&entry)?,
+                        Err(error) => inner.store.retry_outbox(&entry, next, &error)?,
+                    };
                 }
-                Err(error) => {
-                    let next = now.unix_secs() + retry_after(entry.attempts);
-                    let next = Timestamp::from_unix_secs(next).unwrap_or(now);
+                (Err(error), _) => {
                     inner.store.retry_outbox(&entry, next, &error.to_string())?;
                 }
             }
@@ -230,16 +257,21 @@ impl Service {
                     .get(item)
                     .is_some_and(|before| before.status != found.status),
             };
+            // 諦めた待ちがラベルを書くなら、列が同じでも積み直す（ラベルは積み直しで引き継ぐ）。
+            let label = entry.is_some_and(|entry| entry.label.is_some());
             match (target, entry) {
-                (Some(column), _) if self.github_projects_write && differs && !done && due => {
+                (Some(column), _)
+                    if self.github_projects_write && (differs || label) && !done && due =>
+                {
                     moves.push(BoardMove {
                         board: board.clone(),
                         item: item.clone(),
                         column,
+                        label: None,
                     });
                 }
-                // 諦めた待ちで、もう書くことがない（同じ列、Done、書き直す先がない）なら消す。
-                (_, Some(entry)) if !differs || done => {
+                // 諦めた待ちで、もう書くことがない（同じ列でラベルもない、Done、書き直す先がない）なら消す。
+                (_, Some(entry)) if done || target.is_none() || (!differs && !label) => {
                     inner.store.finish_outbox(entry)?;
                 }
                 _ => {}
@@ -291,7 +323,7 @@ impl Service {
                 count => format!("。ほか {count} 件"),
             };
             format!(
-                "{} の列を書けない（{}回失敗{end}{others}）: {}",
+                "{} へ書けない（{}回失敗{end}{others}）: {}",
                 entry.item,
                 entry.attempts,
                 entry.last_error.as_deref().unwrap_or_default()
