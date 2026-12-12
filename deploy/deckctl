@@ -1160,12 +1160,31 @@ cmd_auto() {
 # 別リポジトリの中身・URL・パスは journal と知らせに出さない（名前と commit の短い ID だけ）。
 #
 # 環境変数:
-#   DECK_AGENT_DIR    置き場所（既定 DECK_HOME/agent-config）
+#   DECK_AGENT_DIR    置き場所。省くと本番の設定の agent_config_dir（deck-service が作業セッションに渡す
+#                     ときに読む場所）、それもなければ DECK_HOME/agent-config
 #   DECK_AGENT_CLAUDE 検証に使う claude（既定 claude）
-AGENT_DIR="${DECK_AGENT_DIR:-$DECK_HOME/agent-config}"
+AGENT_DIR="${DECK_AGENT_DIR:-}"
 AGENT_CLAUDE="${DECK_AGENT_CLAUDE:-claude}"
 AGENT_FAIL=""
 AGENT_HEAD=""
+
+# 置き場所を決める（DECK_AGENT_DIR、本番の設定の agent_config_dir、DECK_HOME/agent-config の順）。
+agent_dir_init() {
+    [ -n "$AGENT_DIR" ] && return 0
+    local config="$DECK_HOME/config.json" dir=""
+    if [ -f "$config" ]; then
+        dir="$(python3 -I -c '
+import json, os, sys
+value = json.load(open(sys.argv[1])).get("agent_config_dir")
+if value is None:
+    sys.exit(0)
+if not isinstance(value, str) or not os.path.isabs(value) or any(ord(c) < 32 for c in value):
+    sys.exit("deckctl: agent_config_dir は制御文字のない絶対パスで書く")
+print(value)
+' "$config")" || exit 1
+    fi
+    AGENT_DIR="${dir:-$DECK_HOME/agent-config}"
+}
 
 # 本番の設定の agent_repos を、1行に1つ、タブ区切りで出す:
 #   名前  clone のパス  clone 元（なければ -）  ブランチ  間隔の秒  残す数  プラグイン（: 区切り、なければ -）
@@ -1479,6 +1498,7 @@ agent_find() { # <名前>  その行（agent_repos の形）を出す
 
 cmd_agent_sync() {
     local now=0 only="" lines failed=0
+    agent_dir_init
     while [ $# -gt 0 ]; do
         case "$1" in
             --now) now=1 ;;
@@ -1502,6 +1522,7 @@ cmd_agent_sync() {
 cmd_agent_pin() {
     [ $# -eq 2 ] || die "使い方: deckctl agent-pin <名前> <commit>"
     [[ "$2" =~ ^[0-9a-f]{4,64}$ ]] || die "commit は16進の ID で書く: $2"
+    agent_dir_init
     umask 077
     local line name clone remote branch interval keep plugins sha current
     line="$(agent_find "$1")" || exit 1
@@ -1521,6 +1542,7 @@ cmd_agent_pin() {
 
 cmd_agent_unpin() {
     [ $# -eq 1 ] || die "使い方: deckctl agent-unpin <名前>"
+    agent_dir_init
     umask 077
     local line name clone remote branch interval keep plugins
     line="$(agent_find "$1")" || exit 1
@@ -1535,6 +1557,7 @@ cmd_agent_unpin() {
 
 cmd_agent_status() {
     [ $# -le 1 ] || die "使い方: deckctl agent-status [<名前>]"
+    agent_dir_init
     local lines name clone remote branch interval keep plugins current pinned count
     lines="$(agent_repos)" || exit 1
     [ -n "$lines" ] || { say "agent_repos がない"; return 0; }

@@ -175,4 +175,15 @@ check "作業ツリーは変えない" [ -z "$(git -C "$work/working" status --p
 # 10. 別リポジトリの URL とパスを出力に出さない。
 check "出力に clone 元を出さない" bash -c '! grep -qF "$1" "$2"' _ "$upstream" "$work/out.log"
 
+# 11. DECK_AGENT_DIR を省くと、本番の設定の agent_config_dir（deck-service が読む場所）に置く。
+python3 -I - "$DECK_HOME/config.json" "$work/working" "$work/elsewhere" <<'PY'
+import json, sys
+out, clone, where = sys.argv[1:]
+json.dump({"agent_config_dir": where,
+           "agent_repos": [{"name": "mine", "path": clone, "branch": "main"}]}, open(out, "w"))
+PY
+check "設定の置き場所で同期が通る" env -u DECK_AGENT_DIR "$deckctl" agent-sync --now mine >>"$work/out.log" 2>&1
+check "設定の置き場所に書き出す" [ "$(readlink "$work/elsewhere/mine/current")" = "$c10" ]
+check "設定の置き場所の状態を出す" bash -c 'env -u DECK_AGENT_DIR "$1" agent-status mine | grep -qF "${2:0:12}"' _ "$deckctl" "$c10"
+
 printf 'agent-sync の試験: 通った\n'

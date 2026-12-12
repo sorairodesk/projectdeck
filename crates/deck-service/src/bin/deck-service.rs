@@ -332,6 +332,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
     service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    // 作業セッションに渡す AI の構成（docs/agent-config.md）。
+    service.enable_agent_plugins(config.agent_plugins())?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),
