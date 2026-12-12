@@ -261,8 +261,14 @@ fn order_badge(
     })
 }
 
-/// 自動で始めるセッションに送る指示。
-fn start_prompt(track: &Track, state: &StoredState, issue: &GitHubItem) -> String {
+/// 自動で始めるセッションに送る指示。本文は Track に書いた指示、企画が選んだハーネスの雛形
+/// （`harness_start`）、Deck の既定の順に使う。Deck の進め方（`WORK_GUIDE`）は、どれでも後ろに足す。
+fn start_prompt(
+    track: &Track,
+    state: &StoredState,
+    issue: &GitHubItem,
+    harness_start: Option<String>,
+) -> String {
     let before: String = open_after(track, state)
         .iter()
         .map(|t| format!("「{}」", t.title))
@@ -271,6 +277,7 @@ fn start_prompt(track: &Track, state: &StoredState, issue: &GitHubItem) -> Strin
         .auto_start
         .as_ref()
         .and_then(|auto| auto.prompt.clone())
+        .or(harness_start)
         .unwrap_or_else(|| {
             format!(
                 "{issue}（{}）を実装し、ブランチを push して Draft PR を作ってください。",
@@ -362,7 +369,14 @@ impl Service {
             Plan::Start { work, issue } => (work, issue),
             Plan::Fail(error) => return failed(error),
         };
-        let prompt = start_prompt(track, state, &issue);
+        // 企画が選んだハーネスを読めなければ始めない（理由を Track に残す）。
+        let harness_start = match self.project_harness(&track.project) {
+            Ok(harness) => {
+                harness.and_then(|h| h.harness.start_body(&issue.to_string(), &track.title))
+            }
+            Err(error) => return failed(error.message),
+        };
+        let prompt = start_prompt(track, state, &issue, harness_start);
         // Deck がもう持っている、この Track の作業のセッションがあれば、そこへ送る。
         let bound: HashSet<&SessionId> = state
             .bindings
@@ -703,16 +717,23 @@ mod tests {
         });
         let s = state(vec![a, b.clone()], vec![]);
         let issue = GitHubItem::new(repo(), IssueNumber(2));
-        let text = start_prompt(&b, &s, &issue);
+        let text = start_prompt(&b, &s, &issue, None);
         assert!(
             text.starts_with("前の Track 「Track a」が終わった（PR が merge された"),
             "{text}"
         );
         assert!(text.contains("o/r#2（Track b）を実装し"), "{text}");
+        // 企画が選んだハーネスの雛形は、Deck の既定の本文の代わりに入る。進め方は後ろに残る。
+        let text = start_prompt(&b, &s, &issue, Some("o/r#2 を回す".into()));
+        assert!(text.contains("\n\no/r#2 を回す\n\n"), "{text}");
+        assert!(!text.contains("を実装し"), "{text}");
+        assert!(text.ends_with(super::super::merge_queue::WORK_GUIDE));
 
+        // Track に書いた指示は、ハーネスの雛形より先。
         b.auto_start.as_mut().unwrap().prompt = Some("テストを足す".into());
-        let text = start_prompt(&b, &s, &issue);
+        let text = start_prompt(&b, &s, &issue, Some("o/r#2 を回す".into()));
         assert!(text.contains("\n\nテストを足す\n\n"), "{text}");
+        assert!(!text.contains("を回す"), "{text}");
         assert!(
             text.ends_with(super::super::merge_queue::WORK_GUIDE),
             "{text}"
@@ -761,7 +782,7 @@ mod tests {
         );
         assert_eq!(ids(&free), ["r"]);
         let issue = GitHubItem::new(repo(), IssueNumber(2));
-        let text = start_prompt(&r, &free, &issue);
+        let text = start_prompt(&r, &free, &issue, None);
         assert!(
             text.starts_with("区画が空いたので、Track「Track r」"),
             "{text}"

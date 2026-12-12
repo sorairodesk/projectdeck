@@ -1,6 +1,6 @@
 //! 企画ごとに選ぶハーネス（#296、docs/harness.md）の選択と保存。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::common::*;
 use deck_service::{AgentPlugins, AgentRepoConfig};
@@ -181,4 +181,172 @@ async fn without_agent_config_only_the_built_in_harness_is_there() {
     )
     .await;
     read::<HarnessesResponse>(h.post("/v2/project-harness", &set("p", None, "h2")).await).await;
+}
+
+fn last_start(h: &Harness) -> LaunchSpec {
+    match h
+        .runtime
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|call| matches!(call, RuntimeCall::Start(_)))
+    {
+        Some(RuntimeCall::Start(spec)) => spec,
+        other => panic!("起動していない: {other:?}"),
+    }
+}
+
+fn starts(h: &Harness) -> usize {
+    h.runtime
+        .calls()
+        .iter()
+        .filter(|call| matches!(call, RuntimeCall::Start(_)))
+        .count()
+}
+
+/// ハーネスで足せる引数を除いた、芯の引数（フラグと値の組）。
+fn core_args(spec: &LaunchSpec) -> Vec<(String, Option<String>)> {
+    const LAYERED: [&str; 6] = [
+        "--append-system-prompt",
+        "--plugin-dir",
+        "--model",
+        "--effort",
+        "--permission-mode",
+        "--session-id",
+    ];
+    let mut spec = spec.clone();
+    spec.session_id = Some(SessionId("same".into()));
+    let args = deck_agent::claude_args(&spec).unwrap();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].clone();
+        let value = args
+            .get(i + 1)
+            .filter(|next| !next.starts_with("--"))
+            .cloned();
+        i += 1 + usize::from(value.is_some());
+        if !LAYERED.contains(&flag.as_str()) {
+            out.push((flag, value));
+        }
+    }
+    out
+}
+
+const LOOP: &str = r#"{
+    "version": 1,
+    "work": {"append": "work.md", "start": "start.md", "plugins": ["plugins/loop"],
+             "model": "haiku", "effort": "high", "permission_mode": "acceptEdits"},
+    "review": {"append": "review.md"}
+}"#;
+
+/// `loop` のハーネスと、そのファイル・プラグインを A の commit に置く。
+fn loop_harness(dir: &Path) -> (PathBuf, PathBuf) {
+    harnesses(dir, &[("loop", LOOP)]);
+    let commit = dir.join("skills").join(A);
+    let root = commit.join("harnesses/loop");
+    std::fs::write(root.join("work.md"), "追記").unwrap();
+    std::fs::write(root.join("start.md"), "{issue} を回す").unwrap();
+    std::fs::write(root.join("review.md"), "決まり").unwrap();
+    let plugin = commit.join("plugins/loop");
+    std::fs::create_dir_all(plugin.join(".claude-plugin")).unwrap();
+    std::fs::write(
+        plugin.join(".claude-plugin/plugin.json"),
+        r#"{"name": "loop"}"#,
+    )
+    .unwrap();
+    (root.join("work.md"), plugin)
+}
+
+/// 既定（選んでいない）・別リポジトリのハーネス・読めないハーネスの3通りで作業を始め、起動の設定と
+/// `claude` の引数を比べる。ハーネスは追記とプラグインを足し、既定のモデルなどを重ねるだけで、芯の
+/// 引数は変わらない。
+#[tokio::test]
+async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let (append, plugin) = loop_harness(&dir);
+    let h = harness();
+    enable(&h, &dir);
+
+    // 既定：選んでいない企画は、今までどおり。
+    let plain = h.start(SessionRole::Work, "w0").await;
+    let default = last_start(&h);
+    assert!(plain.agent_configs.is_empty());
+    assert!(default.system_prompt_files.is_empty());
+    assert!(default.plugin_dirs.is_empty());
+    assert_eq!(default.model.as_deref(), Some("sonnet"));
+    assert_eq!(default.effort, None);
+    assert_eq!(
+        default.permission_mode.as_deref(),
+        Some("bypassPermissions")
+    );
+
+    // 別リポジトリのハーネス。
+    read::<HarnessesResponse>(
+        h.post("/v2/project-harness", &set("p", Some(pick("loop")), "h1"))
+            .await,
+    )
+    .await;
+    let started = h.start(SessionRole::Work, "w1").await;
+    let layered = last_start(&h);
+    assert_eq!(layered.system_prompt_files, std::slice::from_ref(&append));
+    assert_eq!(layered.plugin_dirs, std::slice::from_ref(&plugin));
+    assert_eq!(layered.model.as_deref(), Some("haiku"));
+    assert_eq!(layered.effort, Some(Effort::High));
+    // 本番の設定より狭めるときだけ効く。
+    assert_eq!(layered.permission_mode.as_deref(), Some("acceptEdits"));
+    let core = core_args(&default);
+    for flag in [
+        "--permission-prompt-tool",
+        "--disallowedTools",
+        "--input-format",
+    ] {
+        assert!(core.iter().any(|(f, _)| f == flag), "{flag} を比べている");
+    }
+    assert_eq!(core_args(&layered), core, "芯の引数は同じ");
+    assert_eq!(layered.allowed_tools, default.allowed_tools);
+    assert_eq!(layered.risk_policy, default.risk_policy);
+    // どのハーネスの、どの commit で動いたかが、セッションの記録に残る。
+    assert_eq!(
+        started.agent_configs,
+        [AgentConfigUse {
+            name: "skills/harnesses/loop".into(),
+            commit: A.into(),
+            at: at(T0),
+        }]
+    );
+
+    // 企画の設定はハーネスの既定より先。
+    h.set(project_target(), Some("opus"), Some(Effort::Low), "s1")
+        .await;
+    h.start(SessionRole::Work, "w2").await;
+    let set_by_project = last_start(&h);
+    assert_eq!(set_by_project.model.as_deref(), Some("opus"));
+    assert_eq!(set_by_project.effort, Some(Effort::Low));
+
+    // 会話用には重ねない。
+    h.start(SessionRole::Chat, "c1").await;
+    let chat = last_start(&h);
+    assert!(chat.system_prompt_files.is_empty());
+    assert!(chat.plugin_dirs.is_empty());
+
+    // 読めないハーネス：黙って既定に戻さず、始めない。
+    std::fs::remove_file(append).unwrap();
+    let before = starts(&h);
+    error(
+        h.post("/v2/sessions", &start_request(SessionRole::Work, "w3"))
+            .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert_eq!(starts(&h), before, "起動しない");
+
+    // 組み込みに戻すと、また始められる。
+    read::<HarnessesResponse>(h.post("/v2/project-harness", &set("p", None, "h2")).await).await;
+    h.start(SessionRole::Work, "w4").await;
+    let back = last_start(&h);
+    assert!(back.system_prompt_files.is_empty());
+    assert!(back.plugin_dirs.is_empty());
+    assert_eq!(back.permission_mode.as_deref(), Some("bypassPermissions"));
 }
