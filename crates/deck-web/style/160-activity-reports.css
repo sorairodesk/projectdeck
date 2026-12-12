@@ -42,6 +42,21 @@ a.map-item:hover { text-decoration: none; border-color: var(--tone); background:
 }
 .map-time { flex: none; min-width: var(--size-time); color: var(--ink-subtle); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .map-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* スマホ幅では地図をやめ、企画 → 枝 → 項目 → 出来事の縦の一覧にする（#336）。節は入れ子のリストなので、
+   位置を外して流れに並べ、線（SVG）は隠して、入れ子は左の細い線と字下げで見せる。位置と大きさは
+   activity::layout が style に直に書くので、大きさの打ち消しだけ !important にする */
+@media (max-width: 759px) {
+  .map-scroll { overflow-x: visible; padding: 0; }
+  .map { display: flex; flex-direction: column; gap: var(--space-3); width: auto !important; height: auto !important; }
+  .map-links { display: none; }
+  .map ul { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-3); }
+  .map li { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+  .map li > ul { margin-left: var(--space-4); padding-left: var(--space-5); border-left: var(--border-hair) solid var(--line-strong); }
+  .map-node, .map-entry { position: static; width: auto !important; height: auto !important; }
+  .map-node { min-height: var(--size-touch); }
+  .map-entry { align-items: baseline; padding: 0; white-space: normal; }
+  .map-text { overflow: visible; overflow-wrap: anywhere; }
+}
 /* 進捗（履歴をチャットの形で出す）。古いものを上、新しいものを下に並べる。 */
 .history { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
 .history-older { justify-content: center; }
