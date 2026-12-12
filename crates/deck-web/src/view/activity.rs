@@ -111,6 +111,9 @@ pub fn ActivityPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <h1>"動き"</h1>
             <a class="button" href=history>"進捗（履歴）"</a>
         </div>
+        <p class="weak flow-about">
+            "この企画の出来事を、Track・Issue・PR・会話ごとにまとめた図です。時刻の順に読むなら「進捗（履歴）」を開きます。"
+        </p>
         {move || error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
         <Show when=move || saver.get() || error.with(Option::is_some)>
             <div class="actions">
