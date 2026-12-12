@@ -592,7 +592,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 if !loaded && error.with(Option::is_none) {
                     view! { <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p> }.into_any()
                 } else if loaded && empty {
-                    view! { <p class="weak">"まだ発言はありません。"</p> }.into_any()
+                    // 一覧に出す「最後の発言」（`last_message_preview`）はあるのに履歴が空のときは、
+                    // 「発言はない」と言わずに、読み込めていないことと最後の発言を出す（一覧と食い違わない）。
+                    let preview = info.with(|i| i.as_ref().and_then(|i| i.session.last_message_preview.clone()));
+                    view! { <p class="weak" data-ui="session-empty">{chat::empty_history_text(preview.as_deref())}</p> }.into_any()
                 } else {
                     ().into_any()
                 }
