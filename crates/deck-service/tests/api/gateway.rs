@@ -223,6 +223,15 @@ async fn agents_reach_only_the_work_sessions_of_adopted_issues() {
     assert!(!is_error, "{sent}");
     let (_, said) = h.sent().pop().unwrap();
     assert!(said.starts_with("［Deck の窓口から：muse］"), "{said}");
+    // 版の切り替えの前のドレインの間は、渡さずに順番待ちにためる。
+    h.service.start_drain(600).unwrap();
+    let before = h.sent().len();
+    let (is_error, held) =
+        gateway_tool(&app, &muse, "send_to_session", send(&adopted, "あとで")).await;
+    assert!(!is_error && held.to_string().contains("queued"), "{held}");
+    assert_eq!(h.sent().len(), before);
+    assert_eq!(h.session_queue(&adopted).await.len(), 1);
+    h.service.stop_drain().unwrap();
     let (is_error, refused) =
         gateway_tool(&app, &muse, "send_to_session", send(&plain, "#9 もやって")).await;
     assert!(

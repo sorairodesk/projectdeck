@@ -7,6 +7,7 @@ mod cloud;
 mod common;
 mod devices;
 mod dot;
+mod drain;
 mod duet;
 mod gateway;
 mod ideas;

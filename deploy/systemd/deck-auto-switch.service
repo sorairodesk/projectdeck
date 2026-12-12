@@ -19,7 +19,7 @@ Environment=PATH=%h/.cargo/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 # 見る branch（既定 main）と、切り替えたあと入口で確かめ直すまでの秒数（既定 30）。
 #Environment=DECK_AUTO_BRANCH=main
 #Environment=DECK_AUTO_SETTLE=30
-# ビルドは長いことがある。
-TimeoutStartSec=2h
+# ビルドは長いことがある。作業中のターンを待つドレイン（DECK_AUTO_DRAIN_MINUTES、既定 30 分）の分も足す。
+TimeoutStartSec=3h
 UMask=0077
 Nice=10

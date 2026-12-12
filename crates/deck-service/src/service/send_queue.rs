@@ -151,6 +151,10 @@ impl Service {
     /// ターンが終わった相手に、ためた発言を1つずつ渡す。`runtime` のロックを持ったまま呼ぶ。
     /// 渡す途中の `pump_locked` からは呼ばない（dot のロックを持ったまま呼ばれる経路があるため）。
     pub(crate) fn deliver_queued(&self, runtime: &mut dyn AgentRuntime) {
+        // ドレインの間は渡さない（渡すと新しいターンが始まる）。解けたら、切り替えたあとの版が渡す。
+        if self.draining() {
+            return;
+        }
         // 渡すと出来事を取り出すので、その中から入り直さない。
         if self.delivering.swap(true, Ordering::SeqCst) {
             return;

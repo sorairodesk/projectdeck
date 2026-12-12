@@ -425,9 +425,18 @@ impl Service {
         }
         // 作業フォルダをチェックポイントへ戻している間は送らない。
         self.ensure_not_restoring(&session)?;
+        let text = format!("{}{text}", session_prefix(agent));
+        // 版の切り替えの前のドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
+        if self.draining() {
+            self.hold_while_draining(deck_store::QueueTarget::Session(session.clone()), &text)?;
+            return Ok(json!({
+                "session": session,
+                "queued": true,
+                "note": "版の切り替えの準備中なので、順番待ちにためた。切り替えのあとに渡る。少し待ってから read_session で読む。",
+            }));
+        }
         // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
         self.revive_if_unknown(runtime.as_mut(), &session)?;
-        let text = format!("{}{text}", session_prefix(agent));
         runtime.send(&session, &text).map_err(agent_error)?;
         self.pump_locked(runtime.as_mut());
         Ok(json!({

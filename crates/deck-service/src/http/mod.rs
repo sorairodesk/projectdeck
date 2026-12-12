@@ -170,6 +170,7 @@ pub fn router_with_orca(
         .merge(send_queue_routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
+        .merge(drain_routes())
         .merge(auth::routes())
         .fallback(move |method: HttpMethod, uri: Uri, headers: HeaderMap| {
             let web_dir = web_dir.clone();
@@ -694,6 +695,46 @@ fn attention_stats_routes() -> Router<Arc<Service>> {
     }
 
     Router::new().route(deck_api::ATTENTION_STATS_PATH, axum::routing::get(stats))
+}
+
+/// 版の切り替えの前のドレイン（`service/drain.rs`）。`deckctl` が使い、画面は使わないので
+/// [`Route`] に入れない。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+fn drain_routes() -> Router<Arc<Service>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct DrainRequest {
+        secs: u32,
+    }
+    async fn status(State(service): State<Arc<Service>>) -> Response {
+        blocking(service, |s| json(s.drain_status()?)).await
+    }
+    async fn start(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        blocking(service, move |s| {
+            let request: DrainRequest = body(&headers, &payload)?;
+            json(s.start_drain(request.secs)?)
+        })
+        .await
+    }
+    async fn stop(State(service): State<Arc<Service>>) -> Response {
+        blocking(service, |s| json(s.stop_drain()?)).await
+    }
+
+    Router::new().route(
+        crate::DRAIN_PATH,
+        axum::routing::get(status).post(start).delete(stop),
+    )
 }
 
 /// 保存と子プロセスの操作は同期の処理なので、実行環境のスレッドを塞がないようにする。
