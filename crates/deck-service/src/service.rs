@@ -250,6 +250,8 @@ pub struct Service {
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
     fix_loop: std::sync::OnceLock<fix_loop::FixLoop>,
+    /// 作業セッションに渡す AI の構成のプラグイン（`sessions.rs`）。設定しなければ渡さない。
+    agent_plugins: std::sync::OnceLock<crate::AgentPlugins>,
     /// 書いた作業の節目（`tracks/progress.rs`）。
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
@@ -660,6 +662,7 @@ impl Service {
                 started.unix_secs(),
             )),
             fix_loop: std::sync::OnceLock::new(),
+            agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             gh_accounts: deps.gh_accounts,
@@ -1066,8 +1069,20 @@ impl Service {
         };
         let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
         // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
-        let done = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
-        let moves = self.done_moves(&inner, &tracks, &done)?;
+        let finished = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
+        if !finished.swept.is_empty() {
+            let names: Vec<String> = finished
+                .swept
+                .iter()
+                .map(|(id, title)| format!("{id}「{title}」"))
+                .collect();
+            eprintln!(
+                "deck-service: 見直しで Track を {} 件 Done にした（きっかけを取りこぼしたもの）: {}",
+                names.len(),
+                names.join("、")
+            );
+        }
+        let moves = self.done_moves(&inner, &tracks, &finished.done)?;
         // PR の結びつきと Issue が閉じたことは前回の作業との違いで見るので、作業と Track は一緒に記録する。
         let events: Vec<DeckEvent> = works
             .items

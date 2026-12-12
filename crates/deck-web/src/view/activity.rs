@@ -191,7 +191,7 @@ fn map_view(tree: &ProjectActivity, name: String, key: String) -> impl IntoView 
         })
         .collect_view();
     view! {
-        <div class="map-scroll">
+        <div class="map-scroll scroll-x">
             <div class="map" style=size data-ui="activity-map" data-ui-key=key>
                 <svg class="map-links" width=placed.width height=placed.height viewBox=view_box aria-hidden="true">
                     {links}

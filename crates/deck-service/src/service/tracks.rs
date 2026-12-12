@@ -18,6 +18,7 @@ mod done;
 mod progress;
 
 pub(super) use done::finish_tracks;
+pub(in crate::service) use done::mark_manual_move;
 pub(super) use progress::ProgressMemory;
 pub(in crate::service) use progress::column_name;
 
@@ -294,6 +295,7 @@ pub(super) fn updated_track(
     if let Some(tags) = &request.tags {
         track.tags = tags.clone();
     }
+    mark_manual_move(before.column, &mut track);
     if &track == before {
         return Ok(Change::none(track));
     }
@@ -361,7 +363,8 @@ fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
 /// - 作業の PR が今回の取得で新しく結びついたら、Issue の Track に自動の link を足す。
 ///
 /// 今ある link は外しも変えもしないので、手で付けた link は残る。手で外した自動の link は、PR の
-/// 結びつきが変わらない限り付け直さない。どの変更も列を GitHub へ書き戻さない（列は GitHub から来た）。
+/// 結びつきが変わらない限り付け直さない。新しい Track は Idea（Done の作業は Done）で始め、GitHub の
+/// Status は使わない。
 pub(super) fn tracks_from_works(
     state: &StoredState,
     works: &[WorkSummary],
@@ -424,7 +427,13 @@ pub(super) fn tracks_from_works(
             id: new_track_id(now),
             project: work.work.project.clone(),
             title: work.title.clone(),
-            column: work.column,
+            // GitHub の Status（Todo など）は採用の許可にしない（#299）。Done の作業（閉じた Issue）だけ
+            // Done で始める。
+            column: if work.column == Column::Done {
+                Column::Done
+            } else {
+                Column::Idea
+            },
             priority: work.priority,
             tags: work.tags.clone(),
             links,
@@ -986,6 +995,18 @@ mod tests {
             agent_badge(None, false, false, false),
             badge("Agent 未着手", CardTone::Unknown)
         );
+    }
+
+    /// GitHub の Status が Todo などでも、新しい Track は Idea で始まる。Done の作業だけ Done（#299）。
+    #[test]
+    fn a_new_track_starts_as_an_idea_unless_the_work_is_done() {
+        let mut done = work(3, None);
+        done.column = Column::Done;
+        let mut in_progress = work(2, None);
+        in_progress.column = Column::InProgress;
+        let state = fetched(vec![work(1, None), in_progress, done]);
+        let columns: Vec<Column> = state.tracks.iter().map(|t| t.column).collect();
+        assert_eq!(columns, [Column::Idea, Column::Idea, Column::Done]);
     }
 
     #[test]

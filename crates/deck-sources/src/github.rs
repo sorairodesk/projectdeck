@@ -441,10 +441,15 @@ fn summary(
     prs: &HashMap<u32, PrRef>,
 ) -> Result<WorkSummary, SourceError> {
     // 閉じた Issue は、Project の Status によらず Done にする。Deck はこの変化で Track を Done に
-    // 移す。
+    // 移す。開いた Issue は、Status が Done でも Done にしない。Done は close の事実からだけ来るように
+    // し、Status だけで後ろに並んだ Track が始まらないようにするため（#299）。閉じる前の待ちとして
+    // Preview にする。
     let column = match statuses.get(&issue_url(repo, issue.number)) {
         _ if issue.state == "CLOSED" => Column::Done,
-        Some(status) => column_from_status(status)?,
+        Some(status) => match column_from_status(status)? {
+            Column::Done => Column::Preview,
+            column => column,
+        },
         None => Column::Idea,
     };
     let (priority, tags) = priority_and_tags(&issue.labels);

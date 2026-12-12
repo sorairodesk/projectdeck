@@ -1,11 +1,12 @@
-//! Agent の一覧に出す文字と色。ブラウザなしで試験できる。
+//! Agent の一覧と、セッションの画面の見出しに出す文字と色。ブラウザなしで試験できる。
 //!
 //! 区分、並び、状態はサービス（`GET /v2/agents`）が決めた値をそのまま描く。ここでは並べ替えも、
 //! 観測の時刻から鮮度を判定することもしない。
 
 use deck_api::{
-    AgentList, AgentRow, AgentSectionKind, Effort, ExternalSource, SessionRole, SessionState,
-    Timestamp,
+    AgentList, AgentRow, AgentSectionKind, AgentSession, BindingTarget, Effort, ExternalSource,
+    ProjectId, SessionId, SessionRole, SessionState, StateSnapshot, Timestamp, Track, TrackItem,
+    UsageTotal, WorkRef, WorkSummary,
 };
 
 use crate::cards::{clock, session_class};
@@ -119,9 +120,138 @@ fn meta(row: &AgentRow, now: Timestamp, offset: i64) -> String {
     .join("・")
 }
 
+/// セッションの紐づけ先。セッションの画面の見出しに出し、作業へ1回で行けるようにする。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Place {
+    /// 企画の ID と名前。
+    pub project: Option<(ProjectId, String)>,
+    /// 作業（Issue）と、その題名。作業に紐づくか、紐づいた Track に Issue がつながっているとき。
+    pub work: Option<(WorkRef, String)>,
+}
+
+/// セッションの紐づけ先を、全体の状態から読む。作業への紐づけを優先し、なければ Track、企画の順。
+/// サービスの Agent の一覧（`GET /v2/agents`）と同じ選び方にする。
+pub fn place_of(state: &StateSnapshot, session: &SessionId) -> Place {
+    let targets: Vec<&BindingTarget> = state
+        .bindings
+        .iter()
+        .filter(|b| &b.session == session)
+        .map(|b| &b.target)
+        .collect();
+    let target = targets
+        .iter()
+        .find(|t| matches!(t, BindingTarget::Work(_)))
+        .or_else(|| {
+            targets
+                .iter()
+                .find(|t| matches!(t, BindingTarget::Track(_)))
+        })
+        .or_else(|| targets.first());
+    let (project, work) = match target {
+        Some(BindingTarget::Work(work)) => {
+            let title = state
+                .works
+                .iter()
+                .find(|w| &w.work == work)
+                .map_or_else(String::new, |w| w.title.clone());
+            (Some(work.project.clone()), Some((work.clone(), title)))
+        }
+        Some(BindingTarget::Track(id)) => {
+            match state.tracks.iter().find(|card| &card.track.id == id) {
+                Some(card) => (
+                    Some(card.track.project.clone()),
+                    work_of_track(&card.track, &state.works),
+                ),
+                None => (None, None),
+            }
+        }
+        Some(BindingTarget::Project(id)) => (Some(id.clone()), None),
+        None => (None, None),
+    };
+    let project = project.map(|id| {
+        let name = state
+            .projects
+            .iter()
+            .find(|p| p.id == id)
+            .map_or_else(|| id.0.clone(), |p| p.name.clone());
+        (id, name)
+    });
+    Place { project, work }
+}
+
+/// Track につながった最初の Issue を作業として読む。題名は作業の一覧にあればそれ、なければ Track の題名。
+pub fn work_of_track(track: &Track, works: &[WorkSummary]) -> Option<(WorkRef, String)> {
+    let issue = track.links.iter().find_map(|link| match &link.item {
+        TrackItem::Issue(item) => Some(item),
+        _ => None,
+    })?;
+    let same_repo = |work: &WorkRef| {
+        work.repo.owner.eq_ignore_ascii_case(&issue.repo().owner)
+            && work.repo.name.eq_ignore_ascii_case(&issue.repo().name)
+    };
+    let found = works.iter().find(|w| {
+        w.work.project == track.project && w.work.issue == issue.number() && same_repo(&w.work)
+    });
+    Some(match found {
+        Some(w) => (w.work.clone(), w.title.clone()),
+        None => (
+            WorkRef {
+                project: track.project.clone(),
+                repo: issue.repo().clone(),
+                issue: issue.number(),
+            },
+            track.title.clone(),
+        ),
+    })
+}
+
+/// セッションの画面の見出しの下に並べる事柄：モデル、推論の強さ、端末、最後の観測、使用量。
+/// 分からないものは出さない。開始時刻はサービスが持っていないので出さない。
+pub fn session_facts(session: &AgentSession, now: Timestamp, offset: i64) -> Vec<String> {
+    let observed = match &session.observed {
+        Some(observed) => format!("最後の観測 {}", clock(observed.at, now, offset)),
+        None => "観測なし".to_owned(),
+    };
+    [
+        session.model.clone(),
+        session.effort.map(|e| format!("推論 {}", e.as_str())),
+        Some(format!("端末 {}", session.host.0)),
+        Some(observed),
+        session.usage.as_ref().map(usage_label),
+        session
+            .context_tokens
+            .map(|t| format!("コンテキスト {}", tokens(i64::from(t)))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// 使用量の1行。費用と、入力・出力のトークン数。
+pub fn usage_label(usage: &UsageTotal) -> String {
+    format!(
+        "使用量 ${:.2}（入力 {}・出力 {}）",
+        usage.cost_usd,
+        tokens(usage.input_tokens),
+        tokens(usage.output_tokens)
+    )
+}
+
+/// トークン数を短く書く（1,234 → 1.2k、1,234,567 → 1.2M）。
+fn tokens(count: i64) -> String {
+    let n = count.max(0) as f64;
+    if n >= 1_000_000.0 {
+        format!("{:.1}M", n / 1_000_000.0)
+    } else if n >= 1_000.0 {
+        format!("{:.1}k", n / 1_000.0)
+    } else {
+        count.max(0).to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use deck_api::{AgentSection, IssueNumber, ProjectId, RepoRef, SessionId, WorkRef};
+    use deck_api::{AgentSection, IssueNumber, RepoRef, WorkBinding};
 
     use super::*;
 
@@ -224,6 +354,137 @@ mod tests {
                 "#139・作業用・sonnet・high・Deck の外（hooks）・最後の観測 {}",
                 clock(at(NOW), at(NOW), 0)
             )
+        );
+    }
+
+    fn snapshot() -> StateSnapshot {
+        serde_json::from_value(serde_json::json!({
+            "rev": 1,
+            "generated_at": "2001-09-09T01:46:40Z",
+            "projects": [],
+            "works": [],
+            "sessions": [],
+            "bindings": [],
+            "attention": [],
+            "sources": [],
+        }))
+        .unwrap()
+    }
+
+    fn work(issue: u64, title: &str) -> WorkSummary {
+        serde_json::from_value(serde_json::json!({
+            "work": {"project": "p", "repo": {"owner": "Org", "name": "Deck"}, "issue": issue},
+            "title": title,
+            "column": "in_progress",
+        }))
+        .unwrap()
+    }
+
+    fn track(links: serde_json::Value) -> Track {
+        serde_json::from_value(serde_json::json!({
+            "id": "t1",
+            "project": "p",
+            "title": "Track の題名",
+            "column": "in_progress",
+            "links": links,
+            "created_at": "2001-09-09T01:46:40Z",
+            "updated_at": "2001-09-09T01:46:40Z",
+        }))
+        .unwrap()
+    }
+
+    fn bind(target: BindingTarget) -> WorkBinding {
+        WorkBinding {
+            target,
+            session: SessionId("s".into()),
+        }
+    }
+
+    #[test]
+    fn place_prefers_the_work_and_names_the_project() {
+        let mut state = snapshot();
+        let w = work(44, "段0 の実装");
+        state.works.push(w.clone());
+        state.projects = serde_json::from_value(serde_json::json!([{
+            "id": "p", "name": "ProjectDeck", "column": "in_progress", "active": true,
+        }]))
+        .unwrap();
+        state.bindings = vec![
+            bind(BindingTarget::Project(ProjectId("p".into()))),
+            bind(BindingTarget::Work(w.work.clone())),
+        ];
+        let place = place_of(&state, &SessionId("s".into()));
+        assert_eq!(
+            place.project,
+            Some((ProjectId("p".into()), "ProjectDeck".to_owned()))
+        );
+        assert_eq!(place.work, Some((w.work, "段0 の実装".to_owned())));
+        // 紐づけのないセッションは、どちらもない。
+        assert_eq!(
+            place_of(&state, &SessionId("other".into())),
+            Place::default()
+        );
+    }
+
+    #[test]
+    fn a_track_leads_to_its_first_issue() {
+        let links = serde_json::json!([
+            {"item": {"kind": "pr", "data": {"repo": {"owner": "org", "name": "deck"}, "number": 9}}, "origin": "auto"},
+            {"item": {"kind": "issue", "data": {"repo": {"owner": "org", "name": "deck"}, "number": 44}}, "origin": "auto"},
+        ]);
+        let t = track(links);
+        // 作業の一覧にあれば、その題名（リポジトリ名の大小は問わない）。
+        let (found, title) = work_of_track(&t, &[work(44, "段0 の実装")]).unwrap();
+        assert_eq!(found.issue, IssueNumber(44));
+        assert_eq!(title, "段0 の実装");
+        // なければ Track の題名で、Issue へは行ける。
+        let (found, title) = work_of_track(&t, &[]).unwrap();
+        assert_eq!(found.issue, IssueNumber(44));
+        assert_eq!(
+            found.repo,
+            RepoRef {
+                owner: "org".into(),
+                name: "deck".into()
+            }
+        );
+        assert_eq!(title, "Track の題名");
+        assert_eq!(work_of_track(&track(serde_json::json!([])), &[]), None);
+    }
+
+    #[test]
+    fn facts_show_what_is_known() {
+        let mut session: AgentSession = serde_json::from_value(serde_json::json!({
+            "id": "s",
+            "provider": "claude_code",
+            "ownership": {"kind": "owned", "data": {"pid": 1}},
+            "state": "working",
+            "freshness": "fresh",
+            "host": "thinkpad",
+        }))
+        .unwrap();
+        assert_eq!(
+            session_facts(&session, at(NOW), 0),
+            ["端末 thinkpad", "観測なし"]
+        );
+        session.model = Some("claude-opus-5-5".into());
+        session.effort = Some(Effort::High);
+        session.usage = Some(UsageTotal {
+            input_tokens: 1_234_567,
+            output_tokens: 4_321,
+            cache_read_tokens: 0,
+            cost_usd: 1.5,
+        });
+        session.context_tokens = Some(800);
+        assert_eq!(
+            session_facts(&session, at(NOW), 0),
+            [
+                "claude-opus-5-5",
+                "推論 high",
+                "端末 thinkpad",
+                "観測なし",
+                "使用量 $1.50（入力 1.2M・出力 4.3k）",
+                "コンテキスト 800",
+            ]
         );
     }
 }

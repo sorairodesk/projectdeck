@@ -51,7 +51,7 @@
 .load-over-swatch { border: var(--border-strong) solid var(--danger); box-sizing: border-box; }
 .load-free-swatch { background: var(--surface-sunken); border: var(--border-hair) solid var(--line); box-sizing: border-box; }
 .load-jobs-head { display: flex; align-items: baseline; gap: var(--space-5); flex-wrap: wrap; }
-.load-table { overflow-x: auto; }
+.load-table { overflow-x: auto; --scroll-cover: var(--surface-panel); }
 .load-table table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
 .load-table th {
   text-align: left;
@@ -74,6 +74,8 @@
 @media (max-width: 759px) {
   .load-row { grid-template-columns: 1fr auto; }
   .load-bars { grid-column: 1 / -1; grid-row: 2; }
+  /* 更新の行の間を詰め、折り返しても窮屈にしない（#367） */
+  .load-updated { gap: var(--space-2) var(--space-4); }
 }
 
 /*

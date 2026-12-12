@@ -8,13 +8,13 @@ mod decision_band;
 use std::cmp::Reverse;
 
 use deck_api::{
-    AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, StateSnapshot,
-    ThreadPost, ThreadRoute, Timestamp,
+    AttentionDisplay, AttentionId, AttentionItem, AttentionKind, ReportMediaKind, SessionRole,
+    StateSnapshot, ThreadPost, ThreadRoute, Timestamp,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::attention_context::{Links, project_of, related_threads};
+use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::markdown::markdown_view;
@@ -194,16 +194,17 @@ pub fn AttentionPage(
                         !show_resolved.get() && (count.get() != 0 || current.with(Option::is_some))
                     }>
                         {move || match current.get() {
+                            // 会話の続きの注記は、選んだ判断待ちに添える。空の欄に注記だけが浮かないようにする（#328）。
                             Some(item) => view! {
                                 <AttentionCard item=item.clone() />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
+                                <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
                             }
                             .into_any(),
                             None => view! { <NextPrompt entries=entries selected=selected /> }.into_any(),
                         }}
                     </Show>
-                    <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
                 </div>
             </div>
         </Show>
@@ -401,11 +402,26 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
         shown.kind_label,
         cards::ago(item.resolved_at.unwrap_or(item.created_at), now())
     );
+    // 済んだことは暗くせず、札で出す。文字は未回答と同じ濃さのまま読めるようにする。
+    let (label, ok) = crate::answer::resolved_label(&item);
+    let chip = if ok {
+        "chip attention-done attention-done-ok"
+    } else {
+        "chip attention-done"
+    };
     view! {
-        <li class="card">
-            <span class="weak">{meta}</span>
+        <li class="card attention-resolved" data-ui="attention-resolved">
+            <div class="attention-resolved-head">
+                <span class=chip>{label}</span>
+                <span class="weak">{meta}</span>
+            </div>
             <span class="attention-ask">{shown.title}</span>
-            {shown.answer_summary.map(|text| view! { <span>{text}</span> })}
+            {shown.answer_summary.map(|text| view! {
+                <p class="attention-answer">
+                    <span class="attention-answer-label">"答え"</span>
+                    <span>{text}</span>
+                </p>
+            })}
         </li>
     }
 }
@@ -437,9 +453,29 @@ pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
 #[component]
 fn AttentionContext(shared: Shared, item: AttentionItem) -> impl IntoView {
     let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
-    let session = item.session.as_ref().map(
-        |session| view! { <a class="button" href=route::session_href(session)>"会話を開く"</a> },
-    );
+    // 元の会話へ。続きを読んで書けるところ（セッションの画面か bot の画面）へ行く。
+    let conversation = shared.snapshot.with_untracked(|s| {
+        let s = s.as_ref()?;
+        let coordinator = item.session.as_ref().is_some_and(|id| {
+            s.sessions
+                .iter()
+                .any(|x| &x.id == id && x.role == Some(SessionRole::Coordinator))
+        });
+        Some(conversation_of(&Links::of(s), &item, coordinator))
+    });
+    let session = match conversation {
+        Some(Conversation::Session(session)) => view! {
+            <a class="button" href=route::session_href(&session)>"会話を開く（続きを書けます）"</a>
+        }
+        .into_any(),
+        Some(Conversation::Bot(project)) => view! {
+            <a class="button" href=route::dot_href(&project)>"bot との会話を開く"</a>
+        }
+        .into_any(),
+        Some(Conversation::None) | None => {
+            view! { <p class="weak">"この判断待ちには、つながる会話がありません。"</p> }.into_any()
+        }
+    };
     let work = item.work.as_ref().map(
         |work| view! { <a class="button" href=route::work_href(work)>"Issue と PR を開く"</a> },
     );
