@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24,
+    V22, V23, V24, V25,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -731,6 +731,14 @@ ALTER TABLE attention_resolutions ADD COLUMN resolution TEXT;
 const V24: &str = "
 ALTER TABLE attention ADD COLUMN risk TEXT;
 ALTER TABLE attention ADD COLUMN by_policy INTEGER;
+";
+
+/// 作業の PR の出どころ（`deck_api::PrRef::origin`）。NULL を許す列を足すだけで、既存の行と前の版が
+/// 書いた行は出どころなし（3つの列のどれかが NULL なら持たない）になり、次の取得で埋まる。
+const V25: &str = "
+ALTER TABLE work_versions ADD COLUMN pr_author TEXT;
+ALTER TABLE work_versions ADD COLUMN pr_head_branch TEXT;
+ALTER TABLE work_versions ADD COLUMN pr_cross_repo INTEGER;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。
