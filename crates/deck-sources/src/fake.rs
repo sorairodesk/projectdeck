@@ -231,6 +231,8 @@ pub struct FakeQueuePr {
     pub body: String,
     /// head のブランチが fork にある。
     pub from_fork: bool,
+    /// head のブランチ。空なら `feature/pr-<番号>` を返す。
+    pub head_branch: String,
 }
 
 fn fake_body(pr: &FakeQueuePr) -> String {
@@ -298,6 +300,12 @@ fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr
         merge_sha: (pr.state == deck_api::PrState::Merged).then(|| format!("m{number}")),
         body: fake_body(pr),
         from_fork: pr.from_fork,
+        head_branch: if pr.head_branch.is_empty() {
+            format!("feature/pr-{number}")
+        } else {
+            pr.head_branch.clone()
+        },
+        author: "sorairodesk".into(),
     })
 }
 
