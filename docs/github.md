@@ -23,21 +23,23 @@ GitHub Projects の Status は、Track の列を動かしません。
 
 ## GitHub Projects との同期（`service/board_sync.rs`）
 
-- **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
-- **Status が Track の列と違うとき：** Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
+- **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue は Done で始まります（Status が Done の開いた Issue も、今は Done。下の「今の例外と残り」）。
+- **GitHub で Status が変わったとき：** Track の列と違えば、Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
+- **初めて見た項目：** Status を覚えるだけで、書き直しません。Deck の記録を作り直したときに、GitHub に残る列（復旧の手がかり）を上書きしないためです。書き込みを止めている間に見た値も同じです。そのため、Deck の Track と GitHub の Status が違ったまま残ることがあります。Deck が判断に使うのは Track の列です。
 - **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
-- **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、1 日たったら積み直します。GitHub がもう同じ列なら消します。
+- **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
 - **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
 
 ## 決まり
 
 - **Issue を触る GitHub Actions の workflow を足しません。** 列の移動、採用、ラベルの付け外し、並べ替え、看板への追加は deck-service の処理で行います。CI、PR のラベル（`labeler.yml`）、develop 向け PR の自動マージ（`auto-merge.yml`）は Actions のままでかまいません。
 - GitHub Projects の組み込みの自動化（Workflows）で、Deck と重なるもの（看板に自動で足す、列を動かす）は切ります。「閉じたら Done」は Deck と同じ向きなので、残してもかまいません。
+- 1つの看板に書く Deck は1つだけにします。2つの Deck が同じ看板を書くと、互いの値を書き直し続けます。
 
 ## 今の例外と残り
 
 - **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
 - **bot が自分で拾う条件：** 今は「採用」ラベルの Issue です。Deck の Todo 列の Track に変えます（#376）。それまでは、ラベルを付けた人が許可を出せます。
-- **開いた Issue の Status が Done のとき：** 作業の取得が Status から列を読むため、Track が Done になります。止める向きの変化ですが、事実ではありません。直すかは別に決めます。
+- **開いた Issue の Status が Done のとき：** 作業の取得が Status から列を読むため、Track が Done になります。事実ではなく、後ろに並んだ Track や区画を待つリファクタの Track が自動で始まることもあります。作業の列を Status から読まないように直します（#299 の残り）。
 - **復旧の手取り込み：** GitHub の Status・ラベルを読んで Deck との違いを出し、管理者が選んで取り込む手順は、まだありません（#299 の残り）。
 - **採用ラベルの写し：** 採用したときに「採用」ラベルを付ける写しは、まだありません（#299 の残り）。

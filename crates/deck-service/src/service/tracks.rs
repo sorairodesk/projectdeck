@@ -361,8 +361,8 @@ fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
 /// - 作業の PR が今回の取得で新しく結びついたら、Issue の Track に自動の link を足す。
 ///
 /// 今ある link は外しも変えもしないので、手で付けた link は残る。手で外した自動の link は、PR の
-/// 結びつきが変わらない限り付け直さない。新しい Track は Idea（閉じた Issue は Done）で始め、GitHub の
-/// Status は使わない。違う Status は `board_sync` が Deck の値で書き直す。
+/// 結びつきが変わらない限り付け直さない。新しい Track は Idea（Done の作業は Done）で始め、GitHub の
+/// Status は使わない。
 pub(super) fn tracks_from_works(
     state: &StoredState,
     works: &[WorkSummary],
@@ -425,7 +425,8 @@ pub(super) fn tracks_from_works(
             id: new_track_id(now),
             project: work.work.project.clone(),
             title: work.title.clone(),
-            // GitHub の Status（Todo など）は採用の許可にしない（#299）。閉じた Issue だけ Done で始める。
+            // GitHub の Status（Todo など）は採用の許可にしない（#299）。Done の作業（閉じた Issue）だけ
+            // Done で始める。開いた Issue の Status が Done でも Done になるのは、docs/github.md の残り。
             column: if work.column == Column::Done {
                 Column::Done
             } else {
@@ -992,9 +993,9 @@ mod tests {
         );
     }
 
-    /// GitHub の Status が Todo などでも、新しい Track は Idea で始まる。閉じた Issue だけ Done（#299）。
+    /// GitHub の Status が Todo などでも、新しい Track は Idea で始まる。Done の作業だけ Done（#299）。
     #[test]
-    fn a_new_track_ignores_the_github_status_unless_the_issue_is_closed() {
+    fn a_new_track_starts_as_an_idea_unless_the_work_is_done() {
         let mut done = work(3, None);
         done.column = Column::Done;
         let mut in_progress = work(2, None);

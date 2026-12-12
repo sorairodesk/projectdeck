@@ -93,14 +93,26 @@ impl Service {
             .into_iter()
             .map(|row| ((row.board, row.item), row.status))
             .collect();
-        let pending: HashSet<(BoardRef, GitHubItem)> = inner
-            .store
-            .outbox()?
+        let outbox = inner.store.outbox()?;
+        let (due, waiting): (Vec<_>, Vec<_>) = outbox
             .into_iter()
-            .filter(|entry| !super::retry_given_up(entry, now))
+            .partition(|entry| super::retry_given_up(entry, now));
+        let pending: HashSet<(BoardRef, GitHubItem)> = waiting
+            .into_iter()
             .map(|entry| (entry.board, entry.item))
             .collect();
         let moves = plan(&state, &self.boards, &on_board, &pending);
+        // 看板にない項目の諦めた待ちで、もう足さないもの（閉じた、見送りにした）は消す。看板にある
+        // 項目の諦めた待ちは、`fetch_boards` が扱う。
+        for entry in due {
+            let key = (entry.board.clone(), entry.item.clone());
+            let planned = moves
+                .iter()
+                .any(|m| m.board == entry.board && m.item == entry.item);
+            if !on_board.contains_key(&key) && !planned {
+                inner.store.finish_outbox(&entry)?;
+            }
+        }
         if moves.is_empty() {
             return Ok(());
         }
