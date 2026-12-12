@@ -981,6 +981,7 @@ fn state_summary(
         })
         .collect();
     // 区画のロックの状態（持っている区画、待っている区画と持ち主）は、Track に `lane_lock` で添える。
+    // 区画の見込みと重なる Track は `planned_lanes`・`lane_overlaps` で添える。
     let tracks: Vec<_> = state
         .tracks
         .iter()
@@ -990,6 +991,13 @@ fn state_summary(
             let mut value = json!(card.track);
             if let Some(lock) = &card.lane_lock {
                 value["lane_lock"] = json!(lock);
+            }
+            // 区画の見込み（Issue の area: ラベル）と、区画が重なる採用済みの Track（#309）。
+            if !card.display.planned_lanes.is_empty() {
+                value["planned_lanes"] = json!(card.display.planned_lanes);
+            }
+            if !card.display.lane_overlaps.is_empty() {
+                value["lane_overlaps"] = json!(card.display.lane_overlaps);
             }
             value
         })

@@ -151,3 +151,34 @@ fn a_track_without_lanes_has_no_overlaps() {
     assert!(cards[0].display.planned_lanes.is_empty());
     assert!(overlaps(&cards[0]).is_empty());
 }
+
+/// 採用済みの Track どうしの重なりも出す（Preview も採用済み）。Issue を2つつないだ Track は、両方の
+/// ラベルを重ねずに読む。見込みは区画の数の上限で切る。
+#[test]
+fn adopted_tracks_overlap_each_other_and_labels_of_two_issues_merge() {
+    let mut two = track("two", 1, Column::Preview, &[]);
+    two.links.push(TrackLink {
+        item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(2))),
+        origin: LinkOrigin::Manual,
+    });
+    let many: Vec<String> = (0..12).map(|i| format!("area:l{i}")).collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    let state = StoredState {
+        tracks: vec![
+            two,
+            track("todo", 3, Column::Todo, &["web"]),
+            track("many", 4, Column::Idea, &[]),
+        ],
+        works: vec![
+            work(1, &["area:tracks", "area:web"]),
+            work(2, &["area:web", "area:api"]),
+            work(4, &many),
+        ],
+        ..StoredState::default()
+    };
+    let cards = cards(&state);
+    assert_eq!(cards[0].display.planned_lanes, ["tracks", "web", "api"]);
+    assert_eq!(overlaps(&cards[0]), [("todo", vec!["web"])]);
+    assert_eq!(overlaps(&cards[1]), [("two", vec!["web"])]);
+    assert_eq!(cards[2].display.planned_lanes.len(), super::MAX_LANES);
+}

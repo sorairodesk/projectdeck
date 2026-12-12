@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use deck_api::{CardLaneOverlap, Column, GitHubItem, Track, TrackCard, TrackId, TrackItem};
 use deck_store::StoredState;
 
+use super::lane_lock::MAX_LANES;
 use super::merge_queue::adopted_column;
 
 /// 見込みの区画を書く Issue のラベルの頭。
@@ -29,7 +30,8 @@ fn lane_name(label: &str) -> Option<String> {
     (!lane.is_empty() && lane.chars().count() <= 40 && lane.chars().all(allowed)).then_some(lane)
 }
 
-/// Track の見込みの区画。つないだ Issue の `area:` ラベルを、つないだ順・ラベルの順に重ねずに並べる。
+/// Track の見込みの区画。つないだ Issue の `area:` ラベルを、つないだ順・ラベルの順に重ねずに並べる
+/// （確定の区画と同じく [`MAX_LANES`] 個まで）。
 fn planned(track: &Track, labels: &HashMap<GitHubItem, &[deck_api::Tag]>) -> Vec<String> {
     let mut lanes: Vec<String> = Vec::new();
     for link in &track.links {
@@ -39,6 +41,7 @@ fn planned(track: &Track, labels: &HashMap<GitHubItem, &[deck_api::Tag]>) -> Vec
         for tag in labels.get(item).copied().unwrap_or_default() {
             if let Some(lane) = lane_name(&tag.0)
                 && !lanes.contains(&lane)
+                && lanes.len() < MAX_LANES
             {
                 lanes.push(lane);
             }
