@@ -1,0 +1,13 @@
+# deck-auto-switch.service を5分おきに起こす。前の回が終わっていなければ重ならない（oneshot と deckctl のロック）。
+# 置き場所: ~/.config/systemd/user/deck-auto-switch.timer
+# 有効にする: systemctl --user enable --now deck-auto-switch.timer、止める: systemctl --user disable --now deck-auto-switch.timer
+[Unit]
+Description=ProjectDeck の自動の切り替え（5分おき）
+
+[Timer]
+OnBootSec=5min
+OnUnitInactiveSec=5min
+Persistent=false
+
+[Install]
+WantedBy=timers.target
