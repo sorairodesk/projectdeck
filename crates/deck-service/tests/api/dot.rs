@@ -362,6 +362,7 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
             "ask_user",
             "supersede_asks",
             "request_go_ahead",
+            "post_to_gateway",
         ]
     );
     let read_only: Vec<_> = tools
@@ -677,9 +678,29 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
     let told = notices(&h);
     assert!(told[0].1.contains("許可"), "{told:?}");
 
-    // 付けた Issue で作業を始められる。
+    // 付けた Issue で作業を始められる。bot が作った Issue にはまだ「採用」ラベルがないので、
+    // 始めるのは承認のあと。
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
-    assert!(written(&app, "start_track_session", start).await["session"].is_string());
+    let waiting = written(&app, "start_track_session", start).await;
+    assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+    let id = AttentionId(waiting["attention"].as_str().unwrap().into());
+    let ask = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap()
+        .ask;
+    assert!(ask.contains("「採用」ラベルのない Issue"), "{ask}");
+    let _: AttentionItem = read(answer(&h, &id, allow(), "b").await).await;
+    assert!(
+        h.runtime
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RuntimeCall::Start(_))),
+        "許可したら始まる"
+    );
 
     // 設定が自動なら、その場で作る。同じ内容は2つ作らない。
     h.set_mode(ApprovalMode::Auto, "auto").await;
@@ -1153,6 +1174,31 @@ async fn a_dot_cannot_replace_or_supersede_what_is_not_its_own_ask() {
     for id in &ids {
         assert!(open.contains(id), "{id} が閉じた");
     }
+}
+
+/// bot が承認なしに始めるのは「採用」ラベルの Issue だけ。公開のリポジトリでは、だれでも Issue を
+/// 立てられるため。企画の設定が自動でも、ラベルがなければ承認を挟む。
+#[tokio::test]
+async fn the_dot_starts_unadopted_issues_only_after_approval() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    h.works.lock().unwrap().works[0].tags.clear();
+    h.service.poll_works().unwrap();
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let waiting = written(&app, "start_track_session", start.clone()).await;
+    assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+    assert!(
+        !h.runtime
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RuntimeCall::Start(_))),
+        "承認までは始めない"
+    );
+    // ラベルが付けば、その場で始まる。
+    h.works.lock().unwrap().works[0].tags = vec![Tag("採用".into())];
+    h.service.poll_works().unwrap();
+    let started = written(&app, "start_track_session", start).await;
+    assert!(started["session"].is_string(), "{started}");
 }
 
 #[tokio::test]

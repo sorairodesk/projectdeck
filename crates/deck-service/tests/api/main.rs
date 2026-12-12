@@ -8,6 +8,7 @@ mod common;
 mod devices;
 mod dot;
 mod duet;
+mod gateway;
 mod ideas;
 mod limits;
 mod mcp_usage;
