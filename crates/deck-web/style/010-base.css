@@ -129,6 +129,7 @@ main { padding: var(--space-5) var(--space-6); display: flex; flex-direction: co
 }
 .notice-amber { color: var(--warn); background: var(--warn-fill); }
 .notice-error { color: var(--danger); background: var(--danger-fill); }
+.notice-stack { display: flex; flex-direction: column; gap: var(--space-2); }
 .notice-action { margin-left: var(--space-4); min-height: 0; padding: var(--space-1) var(--space-4); font-size: var(--text-sm); }
 
 

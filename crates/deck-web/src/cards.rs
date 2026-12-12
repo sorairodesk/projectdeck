@@ -795,26 +795,76 @@ pub fn attention_origin(snapshot: &StateSnapshot, item: &AttentionItem) -> Strin
     format!("・{project} #{}", work.issue.0)
 }
 
-/// 取得元の失敗の知らせ（deck-ui の本文の上に出す赤い帯）。
-pub fn source_failures(snapshot: &StateSnapshot, now: Timestamp, offset: i64) -> Vec<String> {
+/// 作業の Issue の GitHub の URL（作業の詳細を取れなかったときの「GitHub で開く」）。
+pub fn issue_url(work: &WorkRef) -> String {
+    format!(
+        "https://github.com/{}/{}/issues/{}",
+        work.repo.owner, work.repo.name, work.issue.0
+    )
+}
+
+/// 取得元の失敗の知らせ（本文の上に出す赤い帯）の中身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFailure {
+    /// 閉じた帯を覚える鍵。取得元の種類ごとに1つ。失敗の回数や時刻が変わっても同じにして、閉じたままにする。
+    pub key: &'static str,
+    /// 閉じたあとに1行で残す名前（「Claude Code の取得」など）。
+    pub name: &'static str,
+    /// 何が起きて、何が見えているか。
+    pub text: String,
+    /// 何をすればよいか。
+    pub remedy: &'static str,
+    /// サービスが返した失敗の説明。「詳しく」に畳む。
+    pub detail: Option<String>,
+}
+
+/// 取得元の失敗の知らせ。サービスの説明は `detail` に分け、本文は人が読める文にする（#310）。
+pub fn source_failures(
+    snapshot: &StateSnapshot,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<SourceFailure> {
     snapshot
         .sources
         .iter()
         .filter(|s| s.state == FetchState::Failed)
         .map(|source| {
-            let name = match source.source {
-                SourceKind::GitHub => "GitHub の取得",
-                SourceKind::ClaudeCode => "Claude Code の取得",
-                SourceKind::GitHubProjects => "GitHub Projects との同期",
+            let (key, name, remedy) = match source.source {
+                SourceKind::GitHub => (
+                    "github",
+                    "GitHub の取得",
+                    "Deck のサービスを動かしている PC で gh が使えるか（ログインしているか）を確かめてから、右上の「取り直す」を押してください。",
+                ),
+                SourceKind::ClaudeCode => (
+                    "claude-code",
+                    "Claude Code の取得",
+                    "Deck のサービスを動かしている PC で claude コマンドが動くかを確かめてください。動くようになれば、しばらくして自動で読み直します。",
+                ),
+                SourceKind::GitHubProjects => (
+                    "github-projects",
+                    "GitHub Projects との同期",
+                    "サービスの設定ファイル（config.json）の企画の board（owner と number）と、gh の権限（project）を確かめてください。GitHub の利用の上限に達しているときは、しばらく待つと戻ります。",
+                ),
             };
             let last = source.last_success_at.map_or_else(
-                || "まだ取得できていません".to_owned(),
-                |at| format!("{} の内容を表示しています", clock(at, now, offset)),
+                || "まだ一度も取得できていません".to_owned(),
+                |at| format!("{} に取得した内容を表示しています", clock(at, now, offset)),
             );
-            format!(
-                "{name}に失敗しました。{last}。{}",
-                source.message.as_deref().unwrap_or_default()
-            )
+            let detail = source
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            SourceFailure {
+                key,
+                name,
+                text: format!(
+                    "{name}に失敗しています。{last}。企画・判断待ち・Idea の画面はこのまま使えます。"
+                ),
+                remedy,
+                detail,
+            }
         })
         .collect()
 }
@@ -1492,11 +1542,46 @@ mod tests {
             held_writes: None,
         }];
         assert_eq!(github_fetched(&state, at(), 0), "GitHub 0:16 取得");
+        let failures = source_failures(&state, at(), 0);
+        assert_eq!(failures.len(), 1);
         assert_eq!(
-            source_failures(&state, at(), 0),
-            ["GitHub の取得に失敗しました。0:16 の内容を表示しています。gh が見つからない"]
+            failures[0].text,
+            "GitHub の取得に失敗しています。0:16 に取得した内容を表示しています。企画・判断待ち・Idea の画面はこのまま使えます。"
         );
+        assert_eq!(failures[0].detail.as_deref(), Some("gh が見つからない"));
         assert_eq!(held_writes(&state), None);
+    }
+
+    #[test]
+    fn a_failed_detail_links_to_the_issue_on_github() {
+        let work = WorkRef {
+            project: ProjectId("p".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(44),
+        };
+        assert_eq!(issue_url(&work), "https://github.com/o/r/issues/44");
+    }
+
+    #[test]
+    fn a_source_failure_keeps_its_key_while_the_count_and_time_change() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let failed = |message: &str, last: Option<Timestamp>| SourceStatus {
+            source: SourceKind::GitHubProjects,
+            state: FetchState::Failed,
+            last_success_at: last,
+            message: Some(message.into()),
+            held_writes: None,
+        };
+        state.sources = vec![failed("書き込めない（1回失敗）", None)];
+        let first = source_failures(&state, at(), 0).remove(0);
+        assert!(!first.text.contains("書き込めない"));
+        assert!(first.text.contains("まだ一度も取得できていません"));
+        assert_eq!(first.detail.as_deref(), Some("書き込めない（1回失敗）"));
+        state.sources = vec![failed("書き込めない（2回失敗）", Some(at()))];
+        assert_eq!(source_failures(&state, at(), 0)[0].key, first.key);
     }
 
     #[test]
