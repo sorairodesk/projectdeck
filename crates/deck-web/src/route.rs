@@ -35,6 +35,9 @@ pub enum Page {
     Session(SessionId),
     /// Idea を残し、Issue にする。企画から開いたときは、その企画を作成先の既定にする。
     Ideas(Option<ProjectId>),
+    /// Idea の画面を、一言の入力欄に焦点を置いて開く（#73）。ホーム画面のショートカットと、
+    /// ホーム画面に置いたこの URL のアイコンから開く。中身は全体の Idea の画面と同じ。
+    NewIdea,
     /// 全体の流れ（企画をまたぐ出来事の時系列）。
     Timeline,
     /// Orca の bot、チャット、Needs you（読み取りだけ）。
@@ -92,7 +95,7 @@ impl Page {
             Page::Reading | Page::Work(_) => Tab::Reading,
             Page::Attention | Page::AttentionItem(_) => Tab::Attention,
             Page::Agents => Tab::Agents,
-            Page::Ideas(_) => Tab::Ideas,
+            Page::Ideas(_) | Page::NewIdea => Tab::Ideas,
             Page::Timeline => Tab::Timeline,
             Page::Models => Tab::Models,
             Page::Orca | Page::OrcaChat(_) => Tab::Orca,
@@ -127,6 +130,7 @@ impl Page {
             | Page::OrcaChat(_)
             | Page::Load
             | Page::Search
+            | Page::NewIdea
             | Page::QuickReplies => None,
         }
     }
@@ -176,6 +180,7 @@ pub fn parse(hash: &str) -> Page {
         ["attention", item] => decode(item).map(|id| Page::AttentionItem(AttentionId(id))),
         ["agents"] => Some(Page::Agents),
         ["ideas"] => Some(Page::Ideas(None)),
+        ["ideas", "new"] => Some(Page::NewIdea),
         ["projects", project, "ideas"] => {
             decode(project).map(|id| Page::Ideas(Some(ProjectId(id))))
         }
@@ -222,6 +227,9 @@ pub const READING_HREF: &str = "#/reading";
 pub const ATTENTION_HREF: &str = "#/attention";
 pub const AGENTS_HREF: &str = "#/agents";
 pub const IDEAS_HREF: &str = "#/ideas";
+/// 一言の入力欄に焦点を置いて開く Idea の画面。manifest.webmanifest の shortcuts と README の
+/// ホーム画面の手順にも同じ値を書いている（変えるときは一緒に変える）。
+pub const NEW_IDEA_HREF: &str = "#/ideas/new";
 pub const TIMELINE_HREF: &str = "#/timeline";
 pub const MODELS_HREF: &str = "#/models";
 pub const ORCA_HREF: &str = "#/orca";
@@ -387,6 +395,9 @@ mod tests {
         assert_eq!(Page::AttentionItem(item).tab(), Tab::Attention);
         assert_eq!(parse(READING_HREF), Page::Reading);
         assert_eq!(parse(IDEAS_HREF), Page::Ideas(None));
+        assert_eq!(parse(NEW_IDEA_HREF), Page::NewIdea);
+        assert_eq!(Page::NewIdea.tab(), Tab::Ideas);
+        assert_eq!(Page::NewIdea.project(), None);
         let project = ProjectId("a/b".into());
         let page = parse(&project_ideas_href(&project));
         assert_eq!(page, Page::Ideas(Some(project.clone())));
@@ -422,6 +433,18 @@ mod tests {
             parse(&docs_href(&project, Some(&track))),
             Page::Docs(project.clone(), Some(track))
         );
+    }
+
+    #[test]
+    fn the_home_screen_shortcut_opens_the_idea_input() {
+        // manifest の URL は manifest（`/web/manifest.webmanifest`）からの相対で、`/web/` の下を指す。
+        let manifest: serde_json::Value =
+            serde_json::from_str(include_str!("../manifest.webmanifest")).unwrap();
+        assert_eq!(manifest["scope"], "./");
+        let shortcut = &manifest["shortcuts"][0];
+        assert_eq!(shortcut["url"], format!("./{NEW_IDEA_HREF}"));
+        assert_eq!(shortcut["name"], "Idea を残す");
+        assert_eq!(parse(NEW_IDEA_HREF), Page::NewIdea);
     }
 
     #[test]
