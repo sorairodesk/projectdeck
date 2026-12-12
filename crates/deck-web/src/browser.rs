@@ -141,6 +141,35 @@ pub fn store_side_rail_hidden(hidden: bool) {
     }
 }
 
+/// 広い画面で、企画の看板の右に bot の欄を開いておくかを覚えるキー（#351）。
+const BOT_PANE_KEY: &str = "deck-web.bot-pane-open";
+
+/// 看板の右に bot の欄を並べて出せる広さの画面か（CSS の `min-width: 1280px` と同じ境）。
+pub fn wide_screen() -> bool {
+    web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+        .is_some_and(|width| width >= 1280.0)
+}
+
+/// 広い画面で bot の欄を開いておくか。保存がなければ閉じておき、看板を広く使う。
+pub fn stored_bot_pane_open() -> bool {
+    storage()
+        .and_then(|storage| storage.get_item(BOT_PANE_KEY).ok().flatten())
+        .is_some_and(|value| value == "1")
+}
+
+/// 広い画面で bot の欄を開いておくかを保存する。書けなくても画面は動く。
+pub fn store_bot_pane_open(open: bool) {
+    if let Some(storage) = storage() {
+        let _ = if open {
+            storage.set_item(BOT_PANE_KEY, "1")
+        } else {
+            storage.remove_item(BOT_PANE_KEY)
+        };
+    }
+}
+
 /// 左のバーの畳み状態を覚えるキーの前に付ける名前。
 const NAV_KEY_PREFIX: &str = "deck-web.nav.";
 
