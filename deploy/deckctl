@@ -10,8 +10,11 @@
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
 #   deckctl backup                           定期のバックアップ（保存先と DB の外のファイルの写し、復元の確かめ、古い写しの片付け）
 #   deckctl auto                             main に新しい commit があれば、作る・確かめる・切り替える（timer から呼ぶ）
+#   deckctl agent-sync [--now] [<名前>]      AI の構成の別リポジトリを追い、確かめてから current を向け直す（timer から呼ぶ）
+#   deckctl agent-pin <名前> <commit>        AI の構成をその commit に戻して固定する（agent-unpin <名前> で再開）
+#   deckctl agent-status [<名前>]            AI の構成の今の commit・固定・最後の結果を出す
 #
-# 仕組みと決まりは docs/release-switch.md と docs/data-compat.md。
+# 仕組みと決まりは docs/release-switch.md と docs/data-compat.md、AI の構成は docs/agent-config.md。
 #
 # 置き場所（DECK_HOME、既定 ~/.local/share/projectdeck-deploy）:
 #   config.json             本番の設定（bind・web_dir・cloud_mcp.bind は版ごとに上書きする）
@@ -1143,6 +1146,410 @@ cmd_auto() {
     auto_notify "本番を切り替えました" "$current → $version（main の $short）。戻すとき: deckctl rollback"
 }
 
+# ---- AI の構成（deckctl agent-sync・agent-pin・agent-unpin・agent-status）---------------------------------
+# skill のプラグインなどを置いた別リポジトリを、このPCで追いかけて置く（docs/agent-config.md）。Deck の版とは
+# 別に動き、版の切り替えのロック（DECK_HOME/.lock）は使わない。
+#
+#   DECK_AGENT_DIR/<名前>/<commit>/   commit ごとに git archive で書き出したもの（書いたあとは変えない）
+#   DECK_AGENT_DIR/<名前>/current     今使う commit のフォルダを指すリンク（同じフォルダの中の相対の名前）
+#   DECK_AGENT_DIR/<名前>/state.json  今の commit・固定・最後の結果
+#   DECK_AGENT_DIR/<名前>/logs/       検証（claude plugin validate）の出力。別リポジトリの中身が出ることが
+#                                     あるので journal には出さず、ここに持ち主だけが読める形で残す
+#
+# 設定は本番の設定（DECK_HOME/config.json）の agent_repos（形は crates/deck-service/src/agent_config.rs）。
+# 別リポジトリの中身・URL・パスは journal と知らせに出さない（名前と commit の短い ID だけ）。
+#
+# 環境変数:
+#   DECK_AGENT_DIR    置き場所（既定 DECK_HOME/agent-config）
+#   DECK_AGENT_CLAUDE 検証に使う claude（既定 claude）
+AGENT_DIR="${DECK_AGENT_DIR:-$DECK_HOME/agent-config}"
+AGENT_CLAUDE="${DECK_AGENT_CLAUDE:-claude}"
+AGENT_FAIL=""
+AGENT_HEAD=""
+
+# 本番の設定の agent_repos を、1行に1つ、タブ区切りで出す:
+#   名前  clone のパス  clone 元（なければ -）  ブランチ  間隔の秒  残す数  プラグイン（: 区切り、なければ -）
+# 形が違えば、どこが違うかを出して止める（deck-service の確かめと同じ決まり）。
+agent_repos() {
+    local config="$DECK_HOME/config.json"
+    [ -f "$config" ] || die "本番の設定がない: $config"
+    python3 -I - "$config" <<'PY'
+import json, os, re, sys
+NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+PLAIN = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
+PART = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+def bad(message):
+    sys.exit(f"deckctl: agent_repos: {message}")
+def branch_ok(name):
+    return (bool(name) and not name.startswith(("-", "/")) and not name.endswith(("/", "."))
+            and ".." not in name and re.fullmatch(r"[A-Za-z0-9._/-]+", name) is not None)
+def number(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+repos = json.load(open(sys.argv[1])).get("agent_repos") or []
+if not isinstance(repos, list):
+    bad("一覧（[…]）で書く")
+seen = set()
+for repo in repos:
+    if not isinstance(repo, dict):
+        bad("1つずつ {…} で書く")
+    name = repo.get("name")
+    if not isinstance(name, str) or not NAME.match(name):
+        bad(f"name は英数字と . _ - で書く（64文字まで）: {name!r}")
+    if name in seen:
+        bad(f"name「{name}」が重なっている")
+    seen.add(name)
+    path = repo.get("path")
+    if not isinstance(path, str) or not os.path.isabs(path) or any(ord(c) < 32 for c in path):
+        bad(f"{name} の path は制御文字のない絶対パスで書く")
+    remote = repo.get("remote")
+    if remote is not None and (not isinstance(remote, str) or not remote or remote.startswith("-")
+                               or any(ord(c) < 33 for c in remote)):
+        bad(f"{name} の remote の形が違う")
+    branch = repo.get("branch", "main")
+    if not isinstance(branch, str) or not branch_ok(branch):
+        bad(f"{name} の branch の形が違う")
+    interval = repo.get("interval_secs", 300)
+    if not number(interval) or interval < 60:
+        bad(f"{name} の interval_secs は60以上にする")
+    keep = repo.get("keep", 10)
+    if not number(keep) or not 2 <= keep <= 100:
+        bad(f"{name} の keep は2〜100にする")
+    plugins = repo.get("plugins", {})
+    if not isinstance(plugins, dict):
+        bad(f"{name} の plugins は企画の id ごとの一覧で書く")
+    dirs = []
+    for project, items in plugins.items():
+        if not PLAIN.match(project) or not isinstance(items, list):
+            bad(f"{name} の plugins の企画の id か一覧の形が違う")
+        for item in items:
+            parts = item.split("/") if isinstance(item, str) else []
+            if not parts or not all(PART.match(p) and p not in (".", "..") for p in parts):
+                bad(f"{name} の plugins のフォルダは、リポジトリの中の相対の道のりで書く（英数字と . _ - /）")
+            if item not in dirs:
+                dirs.append(item)
+    print("\t".join([name, path, remote or "-", branch, str(interval), str(keep), ":".join(dirs) or "-"]))
+PY
+}
+
+agent_state() { # <名前> <欄>
+    local file="$AGENT_DIR/$1/state.json"
+    [ -f "$file" ] || return 0
+    python3 -I -c '
+import json, sys
+try:
+    v = json.load(open(sys.argv[1])).get(sys.argv[2])
+except Exception:
+    v = None
+print("" if v is None else v)' "$file" "$2"
+}
+
+# state.json の欄を書き換える。<欄>=<値>（値が空なら欄を消す）。result を書くときは at も新しくする。
+# 確かめた時刻（checked_at）は毎回新しくする。
+agent_record() { # <名前> [<欄>=<値> …]
+    local file="$AGENT_DIR/$1/state.json"
+    shift
+    python3 -I - "$file" "$@" <<'PY'
+import datetime, json, os, sys
+out, *pairs = sys.argv[1:]
+try:
+    state = json.load(open(out))
+except Exception:
+    state = {}
+now = datetime.datetime.now(datetime.timezone.utc)
+for pair in pairs:
+    key, _, value = pair.partition("=")
+    if value:
+        state[key] = value
+    else:
+        state.pop(key, None)
+    if key == "result":
+        state["at"] = now.isoformat(timespec="seconds")
+state["checked_at"] = int(now.timestamp())
+tmp = out + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(state, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.replace(tmp, out)
+PY
+}
+
+agent_current() { # <名前>  今の commit（なければ空）
+    local link="$AGENT_DIR/$1/current"
+    if [ -L "$link" ]; then readlink "$link"; fi
+}
+
+agent_git() { # <clone> <git の引数…>  git の出力は別リポジトリの URL やパスを含むので出さない
+    git -C "$1" "${@:2}" 2>/dev/null 7>&- 8>&- 9>&-
+}
+
+# 書き出した commit のフォルダを確かめる。リンクがフォルダの外を指していないこと、設定のプラグインの
+# フォルダがあること、claude plugin validate が通ること（プラグインごと。リポジトリの直下に
+# .claude-plugin/marketplace.json があればそれも）。出力は logs/<commit>.log に残す。
+agent_check() { # <名前> <書き出したフォルダ> <commit> <プラグイン（: 区切りか ->
+    local name="$1" dir="$2" sha="$3" plugins="$4" log plugin
+    local targets=()
+    mkdir -p "$AGENT_DIR/$name/logs"
+    log="$AGENT_DIR/$name/logs/$sha.log"
+    : >"$log"
+    if ! python3 -I - "$dir" >>"$log" 2>&1 <<'PY'; then
+import os, sys
+root = os.path.realpath(sys.argv[1])
+for here, dirs, files in os.walk(root):
+    for entry in dirs + files:
+        path = os.path.join(here, entry)
+        if os.path.islink(path):
+            target = os.path.realpath(path)
+            if target != root and not target.startswith(root + os.sep):
+                sys.exit(f"フォルダの外を指すリンクがある: {os.path.relpath(path, root)}")
+PY
+        AGENT_FAIL="フォルダの外を指すリンクがある"
+        return 1
+    fi
+    if [ -f "$dir/.claude-plugin/marketplace.json" ]; then targets+=("."); fi
+    if [ "$plugins" != - ]; then
+        local IFS=:
+        # shellcheck disable=SC2206 # : で分ける（形は agent_repos で確かめた）
+        targets+=($plugins)
+        unset IFS
+    fi
+    for plugin in "${targets[@]}"; do
+        if [ ! -d "$dir/$plugin" ] || [ -L "$dir/$plugin" ]; then
+            AGENT_FAIL="設定のプラグインのフォルダがない: $plugin"
+            return 1
+        fi
+        printf '== claude plugin validate %s\n' "$plugin" >>"$log"
+        if ! (cd "$dir" && timeout 300 "$AGENT_CLAUDE" plugin validate "$plugin") >>"$log" 2>&1 </dev/null 7>&- 8>&- 9>&-; then
+            AGENT_FAIL="検証に通らない: $plugin（記録: $log）"
+            return 1
+        fi
+    done
+    return 0
+}
+
+# commit の中のリンクを、書き出す前に git から読んで確かめる。絶対パスと、リンクの置き場所から
+# たどるとリポジトリの外に出る行き先は断る（書き出したあとにも agent_check が、リンクをたどった
+# 実際の行き先を確かめる）。tar の実装によらずに断るため。
+agent_links_ok() { # <clone> <commit>
+    python3 -I - "$1" "$2" 2>/dev/null 7>&- 8>&- 9>&- <<'PY'
+import posixpath, subprocess, sys
+clone, sha = sys.argv[1:]
+def git(*args):
+    return subprocess.run(["git", "-C", clone, *args], check=True, capture_output=True).stdout
+for entry in git("ls-tree", "-r", "-z", "--full-tree", sha).split(b"\0"):
+    if not entry:
+        continue
+    meta, _, path = entry.partition(b"\t")
+    mode, kind, obj = meta.split()
+    if mode != b"120000":
+        continue
+    target = git("cat-file", "blob", obj.decode())
+    if target.startswith(b"/"):
+        sys.exit(1)
+    resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+    if resolved == b".." or resolved.startswith(b"../"):
+        sys.exit(1)
+PY
+}
+
+# commit を <名前>/<commit>/ に書き出して確かめる。もうあれば何もしない（書いたあとは変えない）。
+agent_prepare() { # <名前> <clone> <commit> <プラグイン>
+    local name="$1" clone="$2" sha="$3" plugins="$4" dest tmp
+    dest="$AGENT_DIR/$name/$sha"
+    [ -d "$dest" ] && return 0
+    if ! agent_links_ok "$clone" "$sha"; then
+        AGENT_FAIL="フォルダの外を指しうるリンクがある"
+        return 1
+    fi
+    tmp="$(mktemp -d "$AGENT_DIR/$name/.partial-$sha.XXXXXX")"
+    if ! agent_git "$clone" archive --format=tar "$sha" | tar -x -C "$tmp" 2>/dev/null; then
+        rm -rf -- "${tmp:?}"
+        AGENT_FAIL="commit を書き出せない"
+        return 1
+    fi
+    if ! agent_check "$name" "$tmp" "$sha" "$plugins"; then
+        rm -rf -- "${tmp:?}"
+        return 1
+    fi
+    chmod -R a-w "$tmp"
+    chmod u+w "$tmp"  # フォルダ自体は動かせるように（中身は変えない）
+    mv -T "$tmp" "$dest"
+}
+
+# current をその commit に向け直す。一時の名前でリンクを作ってから mv -T で置き換えるので、途中の状態
+# （リンクがない・半分だけ書いたフォルダを指す）は見えない。
+agent_point() { # <名前> <commit>
+    local tmp="$AGENT_DIR/$1/.current.$$"
+    ln -sfn "$2" "$tmp"
+    mv -T "$tmp" "$AGENT_DIR/$1/current"
+}
+
+# 古い commit のフォルダを、新しいものから <残す数> だけ残して消す（今の commit を1つに数える）。
+# 今の commit と固定の commit は消さない。
+agent_prune() { # <名前> <残す数>
+    local name="$1" keep="$2" current pinned dir sha kept=1
+    local base="${AGENT_DIR:?}/${name:?}"
+    current="$(agent_current "$name")"
+    pinned="$(agent_state "$name" pinned)"
+    while IFS= read -r dir; do
+        sha="$(basename "$dir")"
+        if [ "$sha" = "$current" ] || [ "$sha" = "$pinned" ]; then continue; fi
+        kept=$((kept + 1))
+        if [ "$kept" -gt "$keep" ]; then
+            chmod -R u+w "$base/${sha:?}" && rm -rf -- "$base/${sha:?}" "$base/logs/${sha:?}.log"
+        fi
+    done < <(find "$base" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+        -regex '.*/[0-9a-f]{40,64}' -printf '%T@ %p\n' | sort -rn | cut -d' ' -f2-)
+    # 途中で止まって残った書きかけ（1時間より前のもの）も片付ける。
+    find "$base" -mindepth 1 -maxdepth 1 -name '.partial-*' -mmin +60 \
+        -exec chmod -R u+w {} + -exec rm -rf -- {} + 2>/dev/null || true
+}
+
+agent_fetch() { # <clone> <clone 元> <ブランチ>  先頭の commit を AGENT_HEAD に入れる
+    local clone="$1" remote="$2" branch="$3"
+    if [ ! -d "$clone" ]; then
+        [ "$remote" != - ] || { AGENT_FAIL="clone がなく、remote も書いていない"; return 1; }
+        mkdir -p "$(dirname "$clone")"
+        git clone -q --bare --single-branch --branch "$branch" -- "$remote" "$clone" >/dev/null 2>&1 7>&- 8>&- 9>&- ||
+            { AGENT_FAIL="clone できない"; return 1; }
+    fi
+    # 手元の clone の origin の追跡や作業ツリーには触らず、Deck だけの名前（refs/deck-agent/）に取る。
+    agent_git "$clone" fetch -q --no-tags --refmap= origin "+refs/heads/$branch:refs/deck-agent/$branch" ||
+        { AGENT_FAIL="fetch できない（資格情報かネットワーク）"; return 1; }
+    AGENT_HEAD="$(agent_git "$clone" rev-parse --verify -q "refs/deck-agent/$branch^{commit}")" ||
+        { AGENT_FAIL="ブランチの先頭を読めない"; return 1; }
+}
+
+# 1つのリポジトリを追う。固定中なら何もしない。間隔より前に確かめたばかりなら何もしない（--now で無視）。
+agent_sync_one() { # <now: 1 か 0> <名前> <clone> <clone 元> <ブランチ> <間隔> <残す数> <プラグイン>
+    local now="$1" name="$2" clone="$3" remote="$4" branch="$5" interval="$6" keep="$7" plugins="$8"
+    local tip current checked pinned
+    mkdir -p -m 700 "$AGENT_DIR/$name"
+    pinned="$(agent_state "$name" pinned)"
+    if [ -n "$pinned" ]; then
+        if [ "$now" = 1 ]; then say "$name: ${pinned:0:12} に固定しているので追わない（再開: deckctl agent-unpin $name）"; fi
+        return 0
+    fi
+    checked="$(agent_state "$name" checked_at)"
+    if [ "$now" = 0 ] && [ -n "$checked" ] && [ "$(($(date +%s) - checked))" -lt "$interval" ]; then
+        return 0
+    fi
+    AGENT_FAIL=""
+    if ! agent_fetch "$clone" "$remote" "$branch"; then
+        agent_record "$name" result=failed "detail=$AGENT_FAIL"
+        say "$name: $AGENT_FAIL"
+        return 1
+    fi
+    tip="$AGENT_HEAD"
+    current="$(agent_current "$name")"
+    if [ "$tip" = "$current" ]; then
+        agent_record "$name" result=ok "detail=変わりなし" failed_commit=
+        return 0
+    fi
+    if [ "$tip" = "$(agent_state "$name" failed_commit)" ]; then
+        # 同じ commit で何度も知らせない。新しい commit が来るか、agent-pin で別の commit にするまで待つ。
+        agent_record "$name"
+        return 1
+    fi
+    if ! agent_prepare "$name" "$clone" "$tip" "$plugins"; then
+        agent_record "$name" result=failed "detail=${tip:0:12}: $AGENT_FAIL" "failed_commit=$tip"
+        say "$name: ${tip:0:12} に切り替えなかった: $AGENT_FAIL"
+        auto_notify "AI の構成を切り替えませんでした" \
+            "$name の ${tip:0:12} は ${AGENT_FAIL%%（*}。${current:+今の ${current:0:12} のまま動いています。}"
+        return 1
+    fi
+    agent_point "$name" "$tip"
+    agent_record "$name" result=ok "detail=${current:+${current:0:12} → }${tip:0:12}" "current=$tip" failed_commit=
+    agent_prune "$name" "$keep"
+    say "$name: ${current:+${current:0:12} → }${tip:0:12} に切り替えた"
+}
+
+agent_lock() { # <待つ秒: 0 なら待たない>
+    mkdir -p -m 700 "$AGENT_DIR"
+    exec 7>"$AGENT_DIR/.lock"
+    if [ "$1" = 0 ]; then flock -n 7; else flock -w "$1" 7; fi
+}
+
+agent_find() { # <名前>  その行（agent_repos の形）を出す
+    local lines line
+    lines="$(agent_repos)" || exit 1
+    line="$(awk -F'\t' -v n="$1" '$1 == n' <<<"$lines")"
+    [ -n "$line" ] || die "agent_repos に $1 がない"
+    printf '%s\n' "$line"
+}
+
+cmd_agent_sync() {
+    local now=0 only="" lines failed=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --now) now=1 ;;
+            -*) die "使い方: deckctl agent-sync [--now] [<名前>]" ;;
+            *) only="$1" ;;
+        esac
+        shift
+    done
+    umask 077
+    lines="$(agent_repos)" || exit 1
+    [ -n "$lines" ] || { say "agent_repos がないので何もしない"; return 0; }
+    agent_lock 0 || { say "ほかの agent-sync が動いているので、次に回す"; return 0; }
+    local name clone remote branch interval keep plugins
+    while IFS=$'\t' read -r name clone remote branch interval keep plugins; do
+        if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
+        agent_sync_one "$now" "$name" "$clone" "$remote" "$branch" "$interval" "$keep" "$plugins" || failed=1
+    done <<<"$lines"
+    return "$failed"
+}
+
+cmd_agent_pin() {
+    [ $# -eq 2 ] || die "使い方: deckctl agent-pin <名前> <commit>"
+    [[ "$2" =~ ^[0-9a-f]{4,64}$ ]] || die "commit は16進の ID で書く: $2"
+    umask 077
+    local line name clone remote branch interval keep plugins sha current
+    line="$(agent_find "$1")" || exit 1
+    IFS=$'\t' read -r name clone remote branch interval keep plugins <<<"$line"
+    agent_lock 120 || die "ほかの agent-sync が終わらない"
+    mkdir -p -m 700 "$AGENT_DIR/$name"
+    [ -d "$clone" ] || die "$name の clone がない（先に deckctl agent-sync --now $name）"
+    sha="$(agent_git "$clone" rev-parse --verify -q "$2^{commit}")" || die "$name に commit $2 がない"
+    AGENT_FAIL=""
+    agent_prepare "$name" "$clone" "$sha" "$plugins" || die "$name の ${sha:0:12} は使えない: $AGENT_FAIL"
+    current="$(agent_current "$name")"
+    agent_point "$name" "$sha"
+    agent_record "$name" result=pinned "detail=${sha:0:12} に固定" "current=$sha" "pinned=$sha" failed_commit=
+    say "$name: ${current:+${current:0:12} → }${sha:0:12} に固定した。自動の更新は止めた（再開: deckctl agent-unpin $name）"
+    say "新しく始めるセッションから効く。動いているセッションは始めたときの commit のまま"
+}
+
+cmd_agent_unpin() {
+    [ $# -eq 1 ] || die "使い方: deckctl agent-unpin <名前>"
+    umask 077
+    local line name clone remote branch interval keep plugins
+    line="$(agent_find "$1")" || exit 1
+    IFS=$'\t' read -r name clone remote branch interval keep plugins <<<"$line"
+    agent_lock 120 || die "ほかの agent-sync が終わらない"
+    mkdir -p -m 700 "$AGENT_DIR/$name"
+    [ -n "$(agent_state "$name" pinned)" ] || say "$name は固定していない"
+    agent_record "$name" pinned= failed_commit=
+    say "$name: 固定を外した。先頭を取りにいく"
+    agent_sync_one 1 "$name" "$clone" "$remote" "$branch" "$interval" "$keep" "$plugins"
+}
+
+cmd_agent_status() {
+    [ $# -le 1 ] || die "使い方: deckctl agent-status [<名前>]"
+    local lines name clone remote branch interval keep plugins current pinned count
+    lines="$(agent_repos)" || exit 1
+    [ -n "$lines" ] || { say "agent_repos がない"; return 0; }
+    while IFS=$'\t' read -r name clone remote branch interval keep plugins; do
+        if [ $# -eq 1 ] && [ "$name" != "$1" ]; then continue; fi
+        current="$(agent_current "$name")"
+        pinned="$(agent_state "$name" pinned)"
+        count="$(find "$AGENT_DIR/$name" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+            -regex '.*/[0-9a-f]{40,64}' 2>/dev/null | wc -l)"
+        say "$name: 今の commit ${current:-（なし）}${pinned:+（固定）}"
+        say "  最後の結果: $(agent_state "$name" result) $(agent_state "$name" at) $(agent_state "$name" detail)"
+        say "  残している commit: $count"
+    done <<<"$lines"
+}
+
 main() {
     local command="${1:-}"
     shift || true
@@ -1155,7 +1562,11 @@ main() {
         health) cmd_health "$@" ;;
         backup) cmd_backup "$@" ;;
         auto) cmd_auto "$@" ;;
-        *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+        agent-sync) cmd_agent_sync "$@" ;;
+        agent-pin) cmd_agent_pin "$@" ;;
+        agent-unpin) cmd_agent_unpin "$@" ;;
+        agent-status) cmd_agent_status "$@" ;;
+        *) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
     esac
 }
 
