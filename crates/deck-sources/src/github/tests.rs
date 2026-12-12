@@ -821,6 +821,7 @@ fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
             state: PrState::Draft,
             head_sha: Some("def".into()),
             ci: Some(CiState::Failed),
+            origin: None,
         }
     );
     // 利用枠も一覧も読まない。

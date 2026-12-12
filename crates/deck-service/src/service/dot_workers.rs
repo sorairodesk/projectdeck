@@ -995,6 +995,7 @@ mod tests {
                 state,
                 head_sha: None,
                 ci: None,
+                origin: None,
             }),
             updated_at: None,
         }

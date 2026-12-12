@@ -795,6 +795,7 @@ mod tests {
                 state: PrState::Open,
                 head_sha: None,
                 ci: None,
+                origin: None,
             }),
             updated_at: None,
         }
@@ -931,6 +932,7 @@ mod tests {
             state: PrState::Merged,
             head_sha: None,
             ci: Some(CiState::Failed),
+            origin: None,
         };
         let known = card_pr(&track, Some(&merged)).unwrap();
         assert_eq!(known.label, "PR #9 マージ済み");
