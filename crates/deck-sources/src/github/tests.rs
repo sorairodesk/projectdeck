@@ -172,12 +172,14 @@ fn works_get_column_priority_tags_and_pr() {
     let runner = runner()
         .ok(
             &board_line(),
-            // 閉じた #3 は Project で In Progress のままでも Done になる。
+            // 閉じた #3 は Project で In Progress のままでも Done になる。開いた #5 は Project で
+            // Done でも Done にしない（#299）。
             &board(&[
                 (1, Some("In Progress")),
                 (2, Some("Preview")),
                 (3, Some("In Progress")),
                 (4, None),
+                (5, Some("Done")),
             ]),
         )
         .ok(
@@ -187,6 +189,7 @@ fn works_get_column_priority_tags_and_pr() {
                 issue(2, "OPEN", &["priority:9"]),
                 issue(3, "CLOSED", &[]),
                 issue(4, "OPEN", &[]),
+                issue(5, "OPEN", &[]),
             ]),
         )
         .ok(
@@ -202,7 +205,8 @@ fn works_get_column_priority_tags_and_pr() {
             Column::InProgress,
             Column::Preview,
             Column::Done,
-            Column::Idea
+            Column::Idea,
+            Column::Preview
         ]
     );
     assert_eq!(works[0].priority, Some(Priority::P2));
