@@ -350,3 +350,73 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     assert!(back.plugin_dirs.is_empty());
     assert_eq!(back.permission_mode.as_deref(), Some("bypassPermissions"));
 }
+
+/// 企画の統括 bot には、選んだハーネスの `coordinator.append` を芯の指示のあとに足す。全体の bot には
+/// 足さない。読めないときも bot は止めず、追記なしで起動して、そのことを指示に書き添える。
+#[tokio::test]
+async fn a_picked_harness_appends_to_the_project_bot_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    harnesses(
+        &dir,
+        &[(
+            "bot",
+            r#"{"version": 1, "coordinator": {"append": "bot.md"}}"#,
+        )],
+    );
+    let append = dir.join("skills").join(A).join("harnesses/bot/bot.md");
+    std::fs::write(&append, "追記").unwrap();
+    let h = harness();
+    enable(&h, &dir);
+    read::<HarnessesResponse>(
+        h.post("/v2/project-harness", &set("p", Some(pick("bot")), "h1"))
+            .await,
+    )
+    .await;
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let prompt_of =
+        |spec: &LaunchSpec| std::fs::read_to_string(&spec.system_prompt_files[0]).unwrap();
+
+    // 全体の bot：足さない。
+    h.say("/v2/coordinators/global/messages", "相談", "d1")
+        .await;
+    let global = h.launched().pop().unwrap();
+    assert_eq!(global.system_prompt_files.len(), 1);
+    // `--mcp-config` は bot ごとの窓口の URL なので比べない。
+    let without_mcp = |spec: &LaunchSpec| {
+        let mut args = core_args(spec);
+        args.retain(|(flag, _)| flag != "--mcp-config");
+        args
+    };
+    let core = without_mcp(&global);
+    assert!(core.iter().any(|(flag, _)| flag == "--tools"));
+
+    // 企画の bot：芯の指示（本文）のあとに足す。芯の引数は全体の bot と同じ。
+    let path = "/v2/coordinators/project-p/messages";
+    h.say(path, "相談", "d2").await;
+    let own = h.launched().pop().unwrap();
+    assert_eq!(own.system_prompt_files.len(), 2);
+    assert!(own.system_prompt_files[0].ends_with("system-prompt.md"));
+    assert_eq!(own.system_prompt_files[1], append);
+    assert!(!prompt_of(&own).contains("企画のハーネス"));
+    assert_eq!(without_mcp(&own), core, "芯の引数は同じ");
+    assert_eq!(own.allowed_tools, global.allowed_tools);
+
+    // 読めないハーネス：bot は起動し、追記は足さずに、そのことを書き添える。
+    let h = harness();
+    enable(&h, &dir);
+    read::<HarnessesResponse>(
+        h.post("/v2/project-harness", &set("p", Some(pick("bot")), "h1"))
+            .await,
+    )
+    .await;
+    std::fs::remove_file(&append).unwrap();
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    h.say(path, "相談", "d3").await;
+    let broken = h.launched().pop().unwrap();
+    assert_eq!(broken.system_prompt_files.len(), 1);
+    assert!(prompt_of(&broken).contains("今は読めない"));
+}
