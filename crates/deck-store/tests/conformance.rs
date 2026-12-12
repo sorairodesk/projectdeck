@@ -238,6 +238,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
                 state: PrState::Draft,
                 head_sha: None,
                 ci: None,
+                origin: None,
             }),
             updated_at: Some(at(1)),
         })

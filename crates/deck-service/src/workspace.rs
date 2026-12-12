@@ -1167,6 +1167,7 @@ mod tests {
                 state: PrState::Merged,
                 head_sha: Some(head.into()),
                 ci: None,
+                origin: None,
             }),
             updated_at: None,
         }
