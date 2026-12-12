@@ -1299,6 +1299,12 @@ impl Service {
                 }
                 // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
                 self.ensure_not_restoring(session)?;
+                // ドレインの間は渡さずにためる（切り替えたあとの版が渡す）。
+                if self.draining() {
+                    let target = deck_store::QueueTarget::Session(session.clone());
+                    self.hold_while_draining(target, text)?;
+                    return Ok(done(json!({ "session": session, "queued": true })));
+                }
                 // サービスの再起動で前の実行のものになったセッションは、同じ会話を起こし直して送る。
                 self.revive_if_unknown(runtime, session)?;
                 runtime.send(session, text).map_err(agent_error)?;

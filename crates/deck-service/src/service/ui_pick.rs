@@ -689,6 +689,19 @@ impl Service {
                 };
                 // 作業フォルダの worktree をチェックポイントへ戻している間は送らない。
                 self.ensure_not_restoring(&session)?;
+                // ドレインの間は渡さずにためる。画像は順番待ちに入らないので断る。
+                if self.draining() {
+                    if !images.is_empty() {
+                        return Err(super::draining_refusal());
+                    }
+                    let target = deck_store::QueueTarget::Session(session.clone());
+                    let outcome = self.hold_while_draining(target, &message(note))?;
+                    return Ok(NoteSent {
+                        session,
+                        turn_id: outcome.turn_id,
+                        queued: outcome.queued,
+                    });
+                }
                 let sent = runtime.send_with_images(&session, &message(note), &images);
                 // 失敗しても、起こした分の出来事と状態を保存する。
                 self.pump_locked(runtime);

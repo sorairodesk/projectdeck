@@ -436,7 +436,13 @@ impl Service {
         self.expire_attention(runtime.as_mut());
         self.report_interrupted_workers(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
+        // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。知らせは順番待ちにためる。
+        let draining = self.draining();
         for id in ids {
+            if draining {
+                self.send_dot_results(runtime.as_mut(), &id);
+                continue;
+            }
             if let Err(error) = self.tick_one(runtime.as_mut(), &id) {
                 eprintln!("deck-service: {id} の定期整理に失敗した: {}", error.message);
             }
@@ -473,7 +479,10 @@ impl Service {
     pub(crate) fn send_dot_results(&self, runtime: &mut dyn AgentRuntime, id: &CoordinatorId) {
         self.pump_locked(runtime);
         let pending: Vec<String> = match lock(&self.dots).get(id) {
-            Some(entry) if entry.ready_for_queue() => entry.results.iter().cloned().collect(),
+            // ドレインの間は、dot がターンの途中でも順番待ちにためる（メモリに残すと切り替えで消える）。
+            Some(entry) if entry.ready_for_queue() || self.draining() => {
+                entry.results.iter().cloned().collect()
+            }
             _ => return,
         };
         if pending.is_empty() {
@@ -601,6 +610,24 @@ impl Service {
         text: &str,
         images: &[ImageInput],
     ) -> Result<DotSent, ApiError> {
+        // ドレインの間は dot を起こさず、会話があれば順番待ちにためる（切り替えたあとの版が渡す）。
+        if self.draining() {
+            let session = lock(&self.dots)
+                .get(id)
+                .ok_or_else(|| not_found(id))?
+                .dot
+                .state()
+                .session
+                .clone();
+            return match session {
+                Some(session) if images.is_empty() => {
+                    let target = deck_store::QueueTarget::Coordinator(id.clone());
+                    let outcome = self.hold_while_draining(target, text)?;
+                    Ok(DotSent { session, outcome })
+                }
+                _ => Err(crate::service::draining_refusal()),
+            };
+        }
         // 終わったプロセスや引き継ぎの完了を、送る前に反映する。
         self.pump_locked(runtime);
         let sent = {

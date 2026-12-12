@@ -328,6 +328,10 @@ fn plan(track: &Track, state: &StoredState) -> Option<Plan> {
 impl Service {
     /// 前の Track がすべて終わった Track の作業のセッションを、自動で始める。定期の処理から呼ぶ。
     pub fn start_ready_tracks(&self) -> Result<(), StoreError> {
+        // ドレインの間は始めない（切り替えたあとの版が始める）。
+        if self.draining() {
+            return Ok(());
+        }
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
         for track in ready_to_start(&state) {
