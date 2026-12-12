@@ -1,6 +1,6 @@
 use deck_api::{
     ApprovalMode, CreateIdeaRequest, Idea, IdeaId, IdeaIssueSetting, IdeaList, IdeaRoute,
-    IdempotencyKey, ProjectId, PromoteIdeaRequest, SetIdeaIssueSettingRequest,
+    IdempotencyKey, ProjectId, PromoteIdeaRequest, SetIdeaIssueSettingRequest, UpdateIdeaRequest,
 };
 
 use super::{ClientError, json_call, json_text};
@@ -33,6 +33,29 @@ pub async fn create_idea_draft(id: &IdeaId) -> Result<Idea, ClientError> {
     json_call(
         "POST",
         &route::api_path(IdeaRoute::CreateIdeaDraft, &[&id.0]),
+        None,
+    )
+    .await
+}
+
+/// Idea の本文を書き直す（`PUT /v2/ideas/{idea}/text`）。下書きは作り直しになる。Issue の作成を
+/// 始めた Idea では失敗する。
+pub async fn update_idea(id: &IdeaId, text: String) -> Result<Idea, ClientError> {
+    let body = json_text(&UpdateIdeaRequest { text })?;
+    json_call(
+        "PUT",
+        &route::api_path(IdeaRoute::UpdateIdea, &[&id.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// Idea を一覧から消す（`POST /v2/ideas/{idea}/delete`）。サービスの保存先の `.deleted/` に移るだけで、
+/// 手で戻せる。作った Issue は GitHub に残る。
+pub async fn delete_idea(id: &IdeaId) -> Result<Idea, ClientError> {
+    json_call(
+        "POST",
+        &route::api_path(IdeaRoute::DeleteIdea, &[&id.0]),
         None,
     )
     .await
