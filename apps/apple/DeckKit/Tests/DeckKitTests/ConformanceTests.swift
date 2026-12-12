@@ -134,9 +134,15 @@ final class ConformanceTests: XCTestCase {
 
     func testEveryFixtureRoundTrips() throws {
         let files = try FileManager.default.contentsOfDirectory(atPath: fixtureDirectory.path)
-        let names = files.filter { $0.hasSuffix(".json") }
-            .map { String($0.dropLast(".json".count)) }
-            .filter { $0 != "routes" && $0 != "constants" && $0 != "orca_routes" }
+        // 一つの式にまとめると、macOS の型の確かめが時間切れになる。型を書いて分ける。
+        let skipped: Set<String> = ["routes", "constants", "orca_routes"]
+        var names: [String] = []
+        for file in files where file.hasSuffix(".json") {
+            let name = String(file.dropLast(5))
+            if !skipped.contains(name) {
+                names.append(name)
+            }
+        }
         XCTAssertFalse(names.isEmpty)
         for name in names.sorted() {
             do {
