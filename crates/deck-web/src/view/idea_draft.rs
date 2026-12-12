@@ -69,10 +69,15 @@ pub fn DraftEditor(
 }
 
 /// 企画ごとの「下書きができたら確認せずに Issue を作る」の切り替え。値はスナップショットから読む。
+///
+/// 選ぶとすぐ保存する。オンにすると以後は確認なしで GitHub に Issue ができる強い設定なので、
+/// 何が起きるかと戻し方を欄の下に書き、保存できたことを文字で返す（#354）。
 #[component]
 pub fn AutoSetting(shared: Shared, project: ProjectId) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    // 直前に保存できた値。保存の手応えとして出す。
+    let saved = RwSignal::new(None::<ApprovalMode>);
     let auto = Memo::new({
         let project = project.clone();
         move |_| {
@@ -97,15 +102,19 @@ pub fn AutoSetting(shared: Shared, project: ProjectId) -> impl IntoView {
         let project = project.clone();
         busy.set(true);
         error.set(None);
+        saved.set(None);
         spawn_local(async move {
-            if let Err(failure) =
-                client::set_idea_issue_setting(project, mode, client::new_key()).await
-            {
-                // 変えられなかったので、欄を元に戻す。
-                input.set_checked(mode == ApprovalMode::Manual);
-                error.set(Some(format!("設定を変えられませんでした：{failure}")));
+            match client::set_idea_issue_setting(project, mode, client::new_key()).await {
+                Ok(_) => {
+                    saved.try_set(Some(mode));
+                }
+                Err(failure) => {
+                    // 変えられなかったので、欄を元に戻す。
+                    input.set_checked(mode == ApprovalMode::Manual);
+                    error.try_set(Some(format!("設定を変えられませんでした：{failure}")));
+                }
             }
-            busy.set(false);
+            busy.try_set(false);
         });
     };
     view! {
@@ -119,7 +128,21 @@ pub fn AutoSetting(shared: Shared, project: ProjectId) -> impl IntoView {
                 />
                 "この企画は、下書きができたら確認せずに Issue を作る"
             </label>
+            {move || saved.get().map(|mode| {
+                let text = match mode {
+                    ApprovalMode::Auto => "保存しました（オン）",
+                    ApprovalMode::Manual => "保存しました（オフ）",
+                };
+                view! { <span class="hint" role="status">{text}</span> }
+            })}
         </div>
+        <p class="hint idea-auto-note">
+            {move || if auto.get() {
+                "オンです。この企画の Idea は、AI の下書きができしだい確認なしで GitHub に Issue として作られます（いま作成中の下書きにも効きます）。チェックを外せば、以後は下書きを確かめてから作ります。"
+            } else {
+                "オンにすると、この企画の Idea は AI の下書きができしだい確認なしで GitHub に Issue として作られます。チェックを外せばいつでも戻せます。"
+            }}
+        </p>
         {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
     }
 }
