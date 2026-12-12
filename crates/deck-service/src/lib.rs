@@ -45,6 +45,7 @@ mod workspace;
 mod worktree_checkpoint;
 mod worktree_diff;
 
+pub use agent_config::{AgentPlugins, AgentRepoConfig, ResolvedPlugins, UsedAgentConfig};
 pub use auth::{ApiToken, TailscaleIdentity};
 pub use base::*;
 pub use client_addr::{ClientAddr, ClientAddressListener, LINE_TIMEOUT, PROXY_V1_FEATURE};

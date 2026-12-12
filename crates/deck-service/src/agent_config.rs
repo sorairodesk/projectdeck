@@ -5,7 +5,7 @@
 //! deckctl の `agent_repos` も合わせる。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -129,6 +129,147 @@ pub fn check_agent_repos(repos: &[AgentRepoConfig]) -> Result<(), String> {
     Ok(())
 }
 
+/// `agent_config_dir` の形。`agent_repos` に `plugins` を書いたときは要る（deck-service はどこに置いたかを
+/// ほかに知らない）。
+pub fn check_agent_config_dir(dir: Option<&Path>, repos: &[AgentRepoConfig]) -> Result<(), String> {
+    match dir {
+        Some(dir) => {
+            let ok = dir.is_absolute()
+                && dir
+                    .to_str()
+                    .is_some_and(|text| !text.chars().any(char::is_control));
+            if !ok {
+                return Err("agent_config_dir は制御文字のない絶対パスで書く".into());
+            }
+        }
+        None if repos.iter().any(|repo| !repo.plugins.is_empty()) => {
+            return Err(
+                "agent_repos の plugins を書くときは、置き場所の agent_config_dir（deckctl の DECK_HOME/agent-config）も書く"
+                    .into(),
+            );
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// 作業セッションに渡すプラグイン。起動のたびに [`AgentPlugins::resolve`] で、その時点の `current` を
+/// commit のフォルダに解いて渡す（あとで `current` が付け替わっても、動いているセッションは変わらない）。
+#[derive(Debug, Clone, Default)]
+pub struct AgentPlugins {
+    dir: Option<PathBuf>,
+    /// 設定の順の、名前と企画ごとのフォルダ。
+    repos: Vec<(String, BTreeMap<String, Vec<String>>)>,
+}
+
+/// 1つの起動に渡すもの。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedPlugins {
+    /// `--plugin-dir` に渡すフォルダ（commit のフォルダの中の実際のパス）。
+    pub dirs: Vec<PathBuf>,
+    /// 使った別リポジトリの名前と commit。
+    pub used: Vec<UsedAgentConfig>,
+}
+
+/// 使った AI の構成の commit。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsedAgentConfig {
+    pub name: String,
+    pub commit: String,
+}
+
+impl UsedAgentConfig {
+    /// ログに出す形（名前と commit の短い ID）。
+    pub fn short(&self) -> String {
+        format!(
+            "{}@{}",
+            self.name,
+            &self.commit[..self.commit.len().min(12)]
+        )
+    }
+}
+
+impl AgentPlugins {
+    pub fn new(dir: Option<PathBuf>, repos: &[AgentRepoConfig]) -> Self {
+        let repos = repos
+            .iter()
+            .filter(|repo| !repo.plugins.is_empty())
+            .map(|repo| (repo.name.clone(), repo.plugins.clone()))
+            .collect();
+        Self { dir, repos }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dir.is_none() || self.repos.is_empty()
+    }
+
+    /// 企画 `project` のプラグインを、今の `current` で解く。用意がない別リポジトリ（`current` がない、
+    /// 決まりの外を指す、書いたフォルダがない）は渡さず、ログに名前だけを出す。
+    pub fn resolve(&self, project: &str) -> ResolvedPlugins {
+        let mut resolved = ResolvedPlugins::default();
+        let Some(dir) = &self.dir else {
+            return resolved;
+        };
+        for (name, plugins) in &self.repos {
+            let Some(wanted) = plugins.get(project).filter(|dirs| !dirs.is_empty()) else {
+                continue;
+            };
+            match resolve_repo(&dir.join(name), wanted) {
+                Ok((commit, dirs)) => {
+                    resolved.dirs.extend(dirs);
+                    resolved.used.push(UsedAgentConfig {
+                        name: name.clone(),
+                        commit,
+                    });
+                }
+                Err(reason) => eprintln!(
+                    "deck-service: AI の構成 {name} を作業セッションに渡さない（{reason}）"
+                ),
+            }
+        }
+        resolved
+    }
+}
+
+/// `<base>/current` を commit のフォルダに解き、`wanted` のフォルダの実際のパスを返す。
+fn resolve_repo(base: &Path, wanted: &[String]) -> Result<(String, Vec<PathBuf>), &'static str> {
+    let base = base.canonicalize().map_err(|_| "置き場所がない")?;
+    let commit_dir = base
+        .join("current")
+        .canonicalize()
+        .map_err(|_| "current がない")?;
+    let commit = commit_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_commit(name))
+        .filter(|_| commit_dir.parent() == Some(base.as_path()) && commit_dir.is_dir())
+        .ok_or("current が commit のフォルダを指していない")?
+        .to_string();
+    let mut dirs = Vec::with_capacity(wanted.len());
+    for plugin in wanted {
+        if !plugin_dir_ok(plugin) {
+            return Err("プラグインのフォルダの形が違う");
+        }
+        let path = commit_dir
+            .join(plugin)
+            .canonicalize()
+            .map_err(|_| "設定のプラグインのフォルダがない")?;
+        if !path.starts_with(&commit_dir) || !path.is_dir() {
+            return Err("設定のプラグインのフォルダが commit のフォルダの外を指す");
+        }
+        dirs.push(path);
+    }
+    Ok((commit, dirs))
+}
+
+/// git の commit の ID（SHA-1 か SHA-256 の16進、小文字）。
+fn is_commit(name: &str) -> bool {
+    matches!(name.len(), 40 | 64)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +317,107 @@ mod tests {
         ] {
             assert!(repo(bad).is_err(), "{bad}");
         }
+    }
+
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// `<dir>/skills/<commit>/plugins/{dev,common}` と、`current` のリンク。
+    fn layout(dir: &Path, commit: &str) {
+        for plugin in ["plugins/dev", "plugins/common"] {
+            std::fs::create_dir_all(dir.join("skills").join(commit).join(plugin)).unwrap();
+        }
+    }
+
+    fn point(dir: &Path, target: &str) {
+        let link = dir.join("skills").join("current");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    fn plugins(dir: &Path) -> AgentPlugins {
+        let repos = repo(
+            r#"[{"name": "skills", "path": "/srv/skills",
+                 "plugins": {"p": ["plugins/dev", "plugins/common"], "empty": []}},
+                {"name": "none", "path": "/srv/none"}]"#,
+        )
+        .unwrap();
+        AgentPlugins::new(Some(dir.to_path_buf()), &repos)
+    }
+
+    #[test]
+    fn resolve_follows_current_to_the_commit_folder_at_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        layout(&dir, A);
+        layout(&dir, B);
+        point(&dir, A);
+        let plugins = plugins(&dir);
+        let first = plugins.resolve("p");
+        let commit_a = dir.join("skills").join(A);
+        assert_eq!(
+            first.dirs,
+            [
+                commit_a.join("plugins/dev"),
+                commit_a.join("plugins/common")
+            ]
+        );
+        assert_eq!(
+            first.used,
+            [UsedAgentConfig {
+                name: "skills".into(),
+                commit: A.into()
+            }]
+        );
+        assert_eq!(first.used[0].short(), "skills@aaaaaaaaaaaa");
+        // 起動のあとに current が付け替わっても、渡したパスは前の commit のまま。次の起動は新しい commit。
+        point(&dir, B);
+        assert!(first.dirs[0].starts_with(&commit_a));
+        assert_eq!(plugins.resolve("p").used[0].commit, B);
+        // プラグインを決めていない企画・空の企画には渡さない。
+        assert_eq!(plugins.resolve("other"), ResolvedPlugins::default());
+        assert_eq!(plugins.resolve("empty"), ResolvedPlugins::default());
+    }
+
+    #[test]
+    fn nothing_is_passed_when_the_folder_is_not_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let plugins = plugins(&dir);
+        // 置き場所も current もない。
+        assert_eq!(plugins.resolve("p"), ResolvedPlugins::default());
+        layout(&dir, A);
+        assert_eq!(plugins.resolve("p"), ResolvedPlugins::default());
+        // current が commit の名前でないフォルダ・ほかの場所・書きかけを指す。
+        std::fs::create_dir_all(dir.join("skills/.partial-x/plugins/dev")).unwrap();
+        point(&dir, ".partial-x");
+        assert_eq!(plugins.resolve("p"), ResolvedPlugins::default());
+        std::fs::create_dir_all(dir.join("elsewhere").join(A).join("plugins/dev")).unwrap();
+        point(&dir, &dir.join("elsewhere").join(A).display().to_string());
+        assert_eq!(plugins.resolve("p"), ResolvedPlugins::default());
+        // 設定のプラグインのフォルダが commit にない。
+        std::fs::create_dir_all(dir.join("skills").join(B).join("plugins/dev")).unwrap();
+        point(&dir, B);
+        assert_eq!(plugins.resolve("p"), ResolvedPlugins::default());
+        // 置き場所を決めていなければ、何も渡さない。
+        point(&dir, A);
+        assert!(!plugins.resolve("p").dirs.is_empty());
+        let repos =
+            repo(r#"[{"name": "skills", "path": "/s", "plugins": {"p": ["plugins/dev"]}}]"#)
+                .unwrap();
+        let unset = AgentPlugins::new(None, &repos);
+        assert!(unset.is_empty());
+        assert_eq!(unset.resolve("p"), ResolvedPlugins::default());
+    }
+
+    #[test]
+    fn the_folder_must_be_set_when_plugins_are_written() {
+        let with = repo(r#"[{"name": "s", "path": "/s", "plugins": {"p": ["a"]}}]"#).unwrap();
+        let without = repo(r#"[{"name": "s", "path": "/s"}]"#).unwrap();
+        assert!(check_agent_config_dir(None, &with).is_err());
+        assert!(check_agent_config_dir(None, &without).is_ok());
+        assert!(check_agent_config_dir(Some(Path::new("/deck/agent-config")), &with).is_ok());
+        assert!(check_agent_config_dir(Some(Path::new("agent-config")), &with).is_err());
+        assert!(check_agent_config_dir(Some(Path::new("/a\nb")), &without).is_err());
     }
 }

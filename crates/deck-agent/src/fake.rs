@@ -425,6 +425,7 @@ mod tests {
             wait_ports: vec![],
             env: vec![],
             push_branch: None,
+            plugin_dirs: vec![],
         }
     }
 
