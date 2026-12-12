@@ -12,6 +12,13 @@ on:
 permissions:
   contents: read
 
+# 同じ PR の古い実行は、新しい push が来たら止める（develop を取り込むたびに古い実行が残って
+# CI が詰まるため）。develop・main への push と定期・手動の実行は、実行ごとに別の組にして止めない
+# （組が同じだと、待っている実行が新しい実行に置き換わって消える）。
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   format:
     runs-on: ubuntu-latest

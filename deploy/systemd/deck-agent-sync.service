@@ -1,0 +1,21 @@
+# AI の構成（skill のプラグインなど）の別リポジトリを追い、確かめてから current を向け直す（deckctl agent-sync）。
+# deck-agent-sync.timer が数分おきに起こす。仕組みは docs/agent-config.md。
+# 置き場所: ~/.config/systemd/user/deck-agent-sync.service（DECK_HOME を変えたらパスも変える）
+# 手で走らせるとき: systemctl --user start deck-agent-sync.service、記録は journalctl --user -u deck-agent-sync
+# 今の commit と最後の結果: deckctl agent-status
+[Unit]
+Description=ProjectDeck の AI の構成の更新（別リポジトリを追う）
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/share/projectdeck-deploy/bin/deckctl agent-sync
+# DECK_HOME を既定の場所から変えたときは、ExecStart のパスと一緒に書く。
+#Environment=DECK_HOME=/srv/projectdeck-deploy
+# 検証に使う claude と git をログインのシェルと同じ PATH から探す。
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+#Environment=DECK_AGENT_CLAUDE=/path/to/claude
+TimeoutStartSec=30min
+UMask=0077
+Nice=10

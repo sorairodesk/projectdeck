@@ -1,0 +1,114 @@
+# AI の構成の置き場所と戻し方
+
+skill のプラグインなど、AI の構成を置いた別リポジトリを、サービスの PC で追いかけて置く仕組みです。Deck の版（[release-switch.md](release-switch.md)）とは別に動き、壊れたときは前の commit にすぐ戻せます。
+道具は [`deploy/deckctl`](../deploy/deckctl) の `agent-sync`・`agent-pin`・`agent-unpin`・`agent-status`、設定の形は [`crates/deck-service/src/agent_config.rs`](../crates/deck-service/src/agent_config.rs) です。
+
+作業セッションに渡す仕組み（`--plugin-dir` と、使った commit の記録）は #292 で足します。この文書の仕組みは、その手前の「置いておく」ところまでです。
+
+## 決まり
+
+- 別リポジトリの中身・URL・パス・資格情報は、このリポジトリ・Issue・PR に書きません。書くのは本番の設定（`DECK_HOME/config.json`、リポジトリには置かない）だけです。
+- deckctl は journal と知らせ（ntfy）に、名前と commit の短い ID だけを出します。git の出力（URL やパスを含む）は出さず、検証の出力（中身が出ることがある）はファイルに残します。
+- private のリポジトリを読む資格情報は、サービスの PC の git の設定（`gh auth setup-git` など）だけを使います。クラウドのエージェントには渡しません。
+- この仕組みはサービスの PC（thinkpad）だけです。Mac で動くセッション向けは別に用意します。
+
+## 仕組み
+
+```text
+別リポジトリ ──fetch──→ clone（refs/deck-agent/<branch> にだけ取る）
+                          │ git archive <commit>
+                          ↓
+DECK_HOME/agent-config/<名前>/<commit>/   書き出して確かめたもの（書いたあとは変えない）
+DECK_HOME/agent-config/<名前>/current  ─→ 今使う <commit>（同じフォルダの中の相対の名前）
+```
+
+`deck-agent-sync.timer` が2分おきに `deckctl agent-sync` を起こし、リポジトリごとの間隔（`interval_secs`、既定300秒）を過ぎていれば次の順で進めます。
+
+1. clone で `git fetch`。clone がなければ `remote` から bare で clone します。手元の作業用の clone を `path` にしてもよく、そのときも作業ツリーと origin の追跡には触りません。
+2. 先頭が `current` と同じなら何もしません。
+3. 新しい commit を一時のフォルダに `git archive` で書き出し、確かめます。
+   - リポジトリの外を指すリンク（絶対パスや、`..` でリポジトリの外へ出る行き先）がないこと。中にとどまる `..` のリンク（共通の skill を複数のプラグインから指すなど）は使えます。
+   - 設定の `plugins` に書いたフォルダがあり、それぞれ `claude plugin validate` が通ること。リポジトリの直下に `.claude-plugin/marketplace.json` があれば、それも確かめます。
+4. 通れば、フォルダを `<commit>/` に移して書き込めないようにし、`current` のリンクを一時の名前で作ってから `mv -T` で置き換えます（リンクがない・書きかけを指す、という途中の状態は見えません）。
+5. 古い commit のフォルダは、今の commit を含めて `keep`（既定10）だけ残して消します。固定した commit は数に関係なく残します。
+
+確かめに通らなければ切り替えず、今の commit のまま動きます。ntfy で1度だけ知らせ、同じ commit では試し直しません。新しい commit が来れば、また確かめます。
+
+Claude Code はローカルのフォルダから読むプラグインを起動のたびに読み直します（[Host a marketplace](https://code.claude.com/docs/en/plugins/host-marketplace)）。そのため `current` が指すフォルダは書いたあとに変えず、#292 では起動の時点の `current` を実際のフォルダに解いて渡します。動いている途中に更新が来ても、そのセッションの skill は変わりません。「版ごとのフォルダとリンクの付け替え、前のフォルダを残して戻す」は Capistrano などの定番のやり方です（[Capistrano の構成](https://capistranorb.com/documentation/getting-started/structure)）。
+
+## 設定
+
+本番の設定（`DECK_HOME/config.json`）に `agent_repos` を足します。deck-service も起動のときに同じ形を確かめます（知らない欄や違う形は起動を止めます）。
+
+```json
+"agent_repos": [
+    {
+        "name": "skills",
+        "path": "/home/me/agent-config/skills",
+        "remote": "git@github.com:owner/agent-config.git",
+        "branch": "main",
+        "plugins": { "projectdeck": ["plugins/project-dev"] },
+        "interval_secs": 300,
+        "keep": 10
+    }
+]
+```
+
+| 欄 | 意味 |
+|---|---|
+| `name` | 置き場所（`agent-config/<name>/`）とコマンドに使う名前。英数字と `.` `_` `-`、64文字まで |
+| `path` | このPCの clone の絶対パス |
+| `remote` | `path` がないときに clone する元。省くと、clone がないときは失敗にする |
+| `branch` | 追うブランチ。省くと `main` |
+| `plugins` | 企画の ID ごとに、作業セッションへ渡すプラグインのフォルダ（リポジトリの中の相対の道のり）。agent-sync はここに書いたフォルダを確かめる |
+| `interval_secs` | 先頭を取りにいく間隔（秒）。省くと300。60以上 |
+| `keep` | 残す commit のフォルダの数（今の commit を含む）。省くと10。2〜100 |
+
+## 初めての準備（サービスの PC で1回だけ）
+
+1. 別リポジトリを読めるように、このPCの git の資格情報を用意します（clone できることを手で確かめる）。
+2. 本番の設定に `agent_repos` を足します。**今の版（main）が `agent_repos` を読めるようになってから足します。** 本番の設定は知らない欄を断るので、読めない版の起動や、自動の切り替えが作る版の確かめが止まります。それより前に試すときは、`agent_repos` だけを書いた設定を別の `DECK_HOME` に置き、`DECK_HOME=<試しの場所> deploy/deckctl agent-sync --now` のように動かします。
+3. 1回手で走らせ、通ることを確かめます。
+
+   ```sh
+   ~/.local/share/projectdeck-deploy/bin/deckctl agent-sync --now
+   ~/.local/share/projectdeck-deploy/bin/deckctl agent-status
+   ```
+
+4. タイマーを置いて有効にします。
+
+   ```sh
+   cp deploy/systemd/deck-agent-sync.{service,timer} ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now deck-agent-sync.timer
+   ```
+
+`DECK_HOME/bin/deckctl` は、自動の切り替え（`deckctl auto`）が版を切り替えるたびに新しくします。
+
+## 戻し方
+
+| したいこと | コマンド |
+|---|---|
+| 今の commit・固定しているか・最後の結果を見る | `deckctl agent-status [<名前>]` |
+| 前の commit に戻して、自動の更新を止める | `deckctl agent-pin <名前> <commit>`（短い ID でよい。消した commit は書き出し直して確かめる） |
+| 自動の更新を再開する（すぐ先頭を取りにいく） | `deckctl agent-unpin <名前>` |
+| 間隔を待たずに取りにいく | `deckctl agent-sync --now [<名前>]` |
+| タイマーを止める | `systemctl --user disable --now deck-agent-sync.timer` |
+
+戻した commit は新しく始めるセッションから効きます。動いているセッションは始めたときの commit のままです。
+
+## 置き場所
+
+`DECK_HOME/agent-config/`（`DECK_AGENT_DIR` で変えられる）の下に置きます。持ち主だけが読めます。
+
+| 場所 | 中身 |
+|---|---|
+| `<名前>/<commit>/` | commit ごとに書き出して確かめたもの。書き込めない |
+| `<名前>/current` | 今使う commit を指すリンク |
+| `<名前>/state.json` | 今の commit・固定（`pinned`）・最後の結果（`result`・`detail`・`at`）・確かめた時刻・通らなかった commit |
+| `<名前>/logs/<commit>.log` | 検証（`claude plugin validate`）の出力 |
+| `.lock` | agent-sync・agent-pin・agent-unpin を重ねないためのロック。版の切り替えのロックとは別 |
+
+## 試験
+
+`deploy/tests/agent-sync.sh`（`cargo test -p deck-service --test deploy` が呼ぶ）が、偽物の `claude` で、取得・切り替え・検証に通らないとき・固定と再開・古い commit の片付け・外を指すリンク・手元の clone に触らないこと・出力に URL を出さないことを確かめます。
