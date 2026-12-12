@@ -137,6 +137,11 @@ pub struct WorkSummary {
     pub pr: Option<PrRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<Timestamp>,
+    /// Issue を書いたのが Deck の GitHub の名義（その owner を読むアカウント）でないとき、書いた
+    /// アカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。
+    /// 名義か書いた人が読めなければ持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_author: Option<String>,
 }
 
 /// 取得元。

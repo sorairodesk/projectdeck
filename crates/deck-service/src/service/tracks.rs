@@ -375,7 +375,7 @@ fn pr_of(work: &WorkSummary) -> Option<GitHubItem> {
 ///
 /// 今ある link は外しも変えもしないので、手で付けた link は残る。手で外した自動の link は、PR の
 /// 結びつきが変わらない限り付け直さない。新しい Track は Idea（Done の作業は Done）で始め、GitHub の
-/// Status は使わない。
+/// Status は使わない。外の人が書いた Issue（[`WorkSummary::outside_author`]）からは Track を作らない。
 pub(super) fn tracks_from_works(
     state: &StoredState,
     works: &[WorkSummary],
@@ -417,6 +417,11 @@ pub(super) fn tracks_from_works(
         let issue = issue_of(work);
         // 2つの企画が同じリポジトリを持つときは、先の企画の Track だけを作る。
         if holders.contains_key(&issue) {
+            continue;
+        }
+        // 外の人が書いた Issue からは作らない。Idea に入れば bot が読むので、利用者が取り込むまで
+        // 作業のままにする（#319、`docs/trust-model.md`）。
+        if work.outside_author.is_some() {
             continue;
         }
         let index = tracks.len();
@@ -798,6 +803,7 @@ mod tests {
 
     fn work(issue: u32, pr: Option<u32>) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),
@@ -832,6 +838,40 @@ mod tests {
         state.tracks = tracks_from_works(&state, &works, at());
         state.works = works;
         state
+    }
+
+    #[test]
+    fn an_issue_by_someone_outside_gets_no_track_until_one_takes_it_in() {
+        let outside = |issue: u32, pr: Option<u32>| WorkSummary {
+            outside_author: Some("someone".into()),
+            ..work(issue, pr)
+        };
+        let state = fetched(vec![work(1, None), outside(2, Some(7))]);
+        let issues: Vec<_> = state
+            .tracks
+            .iter()
+            .flat_map(|track| track.links.iter().map(|link| link.item.clone()))
+            .collect();
+        assert_eq!(
+            issues,
+            [TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(1)))],
+            "外の人の Issue とその PR には Track を作らない（保存に残っても同じ）"
+        );
+        assert!(tracks_from_works(&state, &state.works, at()).is_empty());
+
+        // 利用者が取り込んだ（Track に Issue を手で付けた）あとは、PR の自動の link が付く。
+        let mut taken = state.clone();
+        let mut track = taken.tracks[0].clone();
+        track.id = TrackId("taken".into());
+        track.links = vec![TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(2))),
+            origin: LinkOrigin::Manual,
+        }];
+        taken.tracks.push(track);
+        taken.works = vec![work(1, None), outside(2, None)];
+        let changed = tracks_from_works(&taken, &[work(1, None), outside(2, Some(7))], at());
+        assert_eq!(changed.len(), 1);
+        assert!(changed[0].links.contains(&pr_link(7, LinkOrigin::Auto)));
     }
 
     #[test]

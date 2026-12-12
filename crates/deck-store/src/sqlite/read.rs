@@ -195,6 +195,7 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
                 None => None,
             };
             Ok(WorkSummary {
+                outside_author: row.get("outside_author")?,
                 work: WorkRef {
                     project: ProjectId(row.get("project")?),
                     repo: RepoRef {

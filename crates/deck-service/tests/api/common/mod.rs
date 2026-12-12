@@ -277,6 +277,7 @@ pub fn work_ref(issue: u32) -> WorkRef {
 /// 作業の要約。bot が承認なしに始められるよう、「採用」ラベルを付けておく（外す試験は自分で外す）。
 pub fn work_summary(issue: u32, column: Column) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
         work: work_ref(issue),
         title: "W".into(),
         column,

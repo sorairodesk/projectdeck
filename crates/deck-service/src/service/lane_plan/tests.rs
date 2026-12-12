@@ -38,6 +38,7 @@ fn track(id: &str, issue: u32, column: Column, lanes: &[&str]) -> Track {
 /// ラベル `labels` の Issue `issue` の作業。
 fn work(issue: u32, labels: &[&str]) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
         work: WorkRef {
             project: ProjectId("p".into()),
             repo: repo(),

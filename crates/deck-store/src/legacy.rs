@@ -367,6 +367,7 @@ fn events(imported: &[Imported]) -> Result<Vec<DeckEvent>, StoreError> {
             }
             add_repo(&mut repos, repo.clone());
             works.push(DeckEvent::WorkUpdated(WorkSummary {
+                outside_author: None,
                 work: WorkRef {
                     project: id.clone(),
                     repo,

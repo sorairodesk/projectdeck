@@ -2627,6 +2627,13 @@
         "column": {
           "$ref": "#/$defs/Column"
         },
+        "outside_author": {
+          "description": "Issue を書いたのが Deck の GitHub の名義（その owner を読むアカウント）でないとき、書いた\nアカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。\n名義か書いた人が読めなければ持たない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "pr": {
           "anyOf": [
             {
