@@ -1,5 +1,5 @@
 //! 企画の「進捗」。企画の履歴（Issue の列の移動、PR の作成と merge、報告の投稿）を、期間で切らずに
-//! チャットの形で出す。古いものを上、新しいものを下に並べ、上の「古い履歴を読み込む」で読み足す。
+//! 出す。全体の流れと同じく新しいものを上に並べ、下の「古い履歴を読み込む」で読み足す（#338）。
 //!
 //! 動画か画像を持つ報告は発言の形で中に出し、文字だけの項目は1行にする。行を押すと元
 //! （GitHub の Issue・PR か、Deck のスレッド）を開く。
@@ -16,7 +16,6 @@ use crate::markdown::safe_external;
 use crate::reports::{self, Target};
 use crate::route;
 use crate::sync::Shared;
-use crate::view::session::scroll_to_bottom;
 use crate::view::time::local_time;
 
 #[component]
@@ -62,13 +61,8 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
             loading_first.set(false);
             match result {
                 Ok(fresh) => {
-                    let first = history.with_untracked(Option::is_none);
                     history.update(|shown| *shown = Some(reports::refresh(shown.take(), fresh)));
                     error.set(None);
-                    // 初めて出したときは、いちばん新しい項目（下）を見せる。
-                    if first {
-                        scroll_to_bottom();
-                    }
                 }
                 Err(failure) => error.set(Some(failure.to_string())),
             }
@@ -121,18 +115,14 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <h1>"進捗"</h1>
             <a class="button" href=activity>"動きのマップ"</a>
         </div>
+        <p class="weak flow-about">
+            "この企画の Issue の移動、PR、報告を、新しい順に並べます。同じ出来事を Track ごとにまとめた図は「動きのマップ」、全企画をまたぐ一覧は「全体の流れ」です。"
+        </p>
         {move || error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
         <Show when=move || saver.get() || error.with(Option::is_some)>
             <div class="actions">
                 <button type="button" on:click=move |_| load_first() disabled=move || loading_first.get()>
                     "読み直す"
-                </button>
-            </div>
-        </Show>
-        <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| h.has_more))>
-            <div class="actions history-older">
-                <button type="button" on:click=move |_| load_older() disabled=move || loading_older.get()>
-                    {move || if loading_older.get() { "読み込み中…" } else { "↑ 古い履歴を読み込む" }}
                 </button>
             </div>
         </Show>
@@ -147,14 +137,29 @@ pub fn HistoryPage(shared: Shared, project: ProjectId) -> impl IntoView {
         {move || {
             history.with(|h| {
                 h.as_ref().filter(|h| !h.items.is_empty()).map(|h| {
-                    let rows = reports::chat_order(h)
-                        .into_iter()
-                        .map(|item| item_view(h, item, saver))
+                    // 直前の行と同じスレッドへの報告なら、題をくり返さない。
+                    let mut previous: Option<deck_api::ThreadId> = None;
+                    let rows = h
+                        .items
+                        .iter()
+                        .map(|item| {
+                            let thread = reports::post_thread(item).cloned();
+                            let repeated = thread.is_some() && thread == previous;
+                            previous = thread;
+                            item_view(h, item.clone(), saver, repeated)
+                        })
                         .collect_view();
                     view! { <ol class="history" aria-label="進捗" data-ui="history">{rows}</ol> }
                 })
             })
         }}
+        <Show when=move || history.with(|h| h.as_ref().is_some_and(|h| h.has_more))>
+            <div class="actions history-older">
+                <button type="button" on:click=move |_| load_older() disabled=move || loading_older.get()>
+                    {move || if loading_older.get() { "読み込み中…" } else { "↓ 古い履歴を読み込む" }}
+                </button>
+            </div>
+        </Show>
     }
 }
 
@@ -168,16 +173,28 @@ fn line_label(kind: HistoryLineKind) -> &'static str {
     }
 }
 
-fn item_view(history: &ProjectHistory, item: HistoryItem, saver: Memo<bool>) -> AnyView {
+/// `repeated` は、直前の行と同じスレッドへの報告。題をくり返さない。
+fn item_view(
+    history: &ProjectHistory,
+    item: HistoryItem,
+    saver: Memo<bool>,
+    repeated: bool,
+) -> AnyView {
     let time = local_time(item.at);
     let target = reports::target(&item);
     match item.content {
         HistoryContent::Line(line) => {
             let label = line_label(line.kind);
+            let title = line
+                .thread
+                .as_ref()
+                .filter(|_| repeated)
+                .and_then(|thread| reports::thread_title(history, thread));
+            let text = reports::without_repeated_title(&line.text, title).to_owned();
             let body = view! {
                 <span class="history-time">{time}</span>
                 <span class="chip">{label}</span>
-                <span class="history-text">{line.text.clone()}</span>
+                <span class="history-text">{text}</span>
             };
             let row = match target {
                 Some(Target::External(url)) => view! {
@@ -210,8 +227,7 @@ fn item_view(history: &ProjectHistory, item: HistoryItem, saver: Memo<bool>) -> 
                 <li class="history-item">
                     <article class="card history-post" data-ui="history-post" data-ui-key=post.id.0.clone()>
                         <p class="meta">
-                            <a href=href>{title}</a>
-                            " "
+                            {(!repeated).then(|| view! { <a href=href>{title}</a> " " })}
                             <span class="weak">{meta}</span>
                         </p>
                         {media_view(&post, saver)}
