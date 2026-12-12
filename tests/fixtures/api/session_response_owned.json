@@ -1,4 +1,11 @@
 {
+  "agent_configs": [
+    {
+      "at": "2026-12-01T09:29:00Z",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "name": "skills"
+    }
+  ],
   "generated_at": "2026-12-01T09:30:00Z",
   "session": {
     "cli_version": "2.1.333",

@@ -55,6 +55,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     // MARK: - settings
     case getAgentDefaults
     case setAgentSettings
+    case getHarnesses
+    case setProjectHarness
 
     // MARK: - reports
     case listProgress
@@ -70,6 +72,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getProjectIcon
     case setProjectIcon
     case removeProjectIcon
+    case getBoardDrift
 
     // MARK: - threads
     case listThreads
@@ -177,6 +180,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - settings
         case .getAgentDefaults: return "get_agent_defaults"
         case .setAgentSettings: return "set_agent_settings"
+        case .getHarnesses: return "get_harnesses"
+        case .setProjectHarness: return "set_project_harness"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
@@ -192,6 +197,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "get_project_icon"
         case .setProjectIcon: return "set_project_icon"
         case .removeProjectIcon: return "remove_project_icon"
+        case .getBoardDrift: return "get_board_drift"
 
         // MARK: - threads
         case .listThreads: return "list_threads"
@@ -301,6 +307,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - settings
         case .getAgentDefaults: return "GET"
         case .setAgentSettings: return "POST"
+        case .getHarnesses: return "GET"
+        case .setProjectHarness: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
@@ -316,6 +324,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "GET"
         case .setProjectIcon: return "POST"
         case .removeProjectIcon: return "POST"
+        case .getBoardDrift: return "GET"
 
         // MARK: - threads
         case .listThreads: return "GET"
@@ -426,6 +435,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - settings
         case .getAgentDefaults: return "/v2/agent-defaults"
         case .setAgentSettings: return "/v2/agent-settings"
+        case .getHarnesses: return "/v2/harnesses"
+        case .setProjectHarness: return "/v2/project-harness"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"
@@ -441,6 +452,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "/v2/projects/{project}/icon"
         case .setProjectIcon: return "/v2/projects/{project}/icon"
         case .removeProjectIcon: return "/v2/projects/{project}/icon/remove"
+        case .getBoardDrift: return "/v2/board/drift"
 
         // MARK: - threads
         case .listThreads: return "/v2/projects/{project}/threads"

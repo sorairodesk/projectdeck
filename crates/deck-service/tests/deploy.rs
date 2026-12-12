@@ -22,7 +22,12 @@ fn deckctl_agent_sync() {
         return;
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/tests/agent-sync.sh");
-    let output = Command::new("bash").arg(&script).output().unwrap();
+    // ハーネスの確かめ（`--harness-check`）には、この試験で作った deck-service を使う。
+    let output = Command::new("bash")
+        .arg(&script)
+        .env("DECK_AGENT_SERVICE", env!("CARGO_BIN_EXE_deck-service"))
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",

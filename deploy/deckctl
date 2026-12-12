@@ -1163,6 +1163,7 @@ cmd_auto() {
 #   DECK_AGENT_DIR    置き場所。省くと本番の設定の agent_config_dir（deck-service が作業セッションに渡す
 #                     ときに読む場所）、それもなければ DECK_HOME/agent-config
 #   DECK_AGENT_CLAUDE 検証に使う claude（既定 claude）
+#   DECK_AGENT_SERVICE ハーネスの確かめに使う deck-service（既定は今の版のもの）
 AGENT_DIR="${DECK_AGENT_DIR:-}"
 AGENT_CLAUDE="${DECK_AGENT_CLAUDE:-claude}"
 AGENT_FAIL=""
@@ -1246,7 +1247,25 @@ for repo in repos:
                 bad(f"{name} の plugins のフォルダは、リポジトリの中の相対の道のりで書く（英数字と . _ - /）")
             if item not in dirs:
                 dirs.append(item)
-    print("\t".join([name, path, remote or "-", branch, str(interval), str(keep), ":".join(dirs) or "-"]))
+    skills = repo.get("skills", {})
+    if not isinstance(skills, dict):
+        bad(f"{name} の skills は企画の id ごとに書く")
+    reviews = []
+    for project, entry in skills.items():
+        if not PLAIN.match(project) or not isinstance(entry, dict):
+            bad(f"{name} の skills の企画の id か形が違う")
+        items = entry.get("review", [])
+        if not isinstance(items, list):
+            bad(f"{name} の skills の review は一覧で書く")
+        for item in items:
+            parts = item.split("/") if isinstance(item, str) else []
+            if (not parts or not all(PART.match(p) and p not in (".", "..") for p in parts)
+                    or not item.endswith(".md")):
+                bad(f"{name} の skills の review は、リポジトリの中の .md のファイルの相対の道のりで書く")
+            if item not in reviews:
+                reviews.append(item)
+    print("\t".join([name, path, remote or "-", branch, str(interval), str(keep), ":".join(dirs) or "-",
+                     ":".join(reviews) or "-"]))
 PY
 }
 
@@ -1303,9 +1322,10 @@ agent_git() { # <clone> <git の引数…>  git の出力は別リポジトリ�
 
 # 書き出した commit のフォルダを確かめる。リンクがフォルダの外を指していないこと、設定のプラグインの
 # フォルダがあること、claude plugin validate が通ること（プラグインごと。リポジトリの直下に
-# .claude-plugin/marketplace.json があればそれも）。出力は logs/<commit>.log に残す。
-agent_check() { # <名前> <書き出したフォルダ> <commit> <プラグイン（: 区切りか ->
-    local name="$1" dir="$2" sha="$3" plugins="$4" log plugin
+# .claude-plugin/marketplace.json があればそれも）、設定のレビューの決まりのファイルがあり大きすぎない
+# こと。出力は logs/<commit>.log に残す。
+agent_check() { # <名前> <書き出したフォルダ> <commit> <プラグイン（: 区切りか -> <レビューの決まり（同じ）>
+    local name="$1" dir="$2" sha="$3" plugins="$4" reviews="${5:--}" log plugin review
     local targets=()
     mkdir -p "$AGENT_DIR/$name/logs"
     log="$AGENT_DIR/$name/logs/$sha.log"
@@ -1342,7 +1362,46 @@ PY
             return 1
         fi
     done
+    if [ -e "$dir/harnesses" ]; then
+        local checker
+        if ! checker="$(agent_harness_checker)"; then
+            AGENT_FAIL="ハーネス（harnesses/）を確かめられる deck-service の版がない"
+            return 1
+        fi
+        printf '== deck-service --harness-check\n' >>"$log"
+        if ! "$checker" --harness-check "$dir" >>"$log" 2>&1 </dev/null 7>&- 8>&- 9>&-; then
+            AGENT_FAIL="ハーネスの確かめに通らない（記録: $log）"
+            return 1
+        fi
+    fi
+    if [ "$reviews" != - ]; then
+        local IFS=:
+        # shellcheck disable=SC2206 # : で分ける（形は agent_repos で確かめた）
+        local files=($reviews)
+        unset IFS
+        for review in "${files[@]}"; do
+            # deck-service が足す大きさの上限（agent_config.rs の MAX_REVIEW_GUIDE_BYTES）と同じ。
+            if [ ! -f "$dir/$review" ] || [ -L "$dir/$review" ] || [ "$(stat -c %s "$dir/$review")" -gt 65536 ]; then
+                AGENT_FAIL="設定のレビューの決まりのファイルがないか大きすぎる: $review"
+                return 1
+            fi
+        done
+    fi
     return 0
+}
+
+# ハーネスを確かめる deck-service（DECK_AGENT_SERVICE か、今の版のもの）。ハーネスを読めない（--features に
+# harness-v1 がない）版しかなければ失敗にする。
+agent_harness_checker() {
+    local service="${DECK_AGENT_SERVICE:-}" version
+    if [ -z "$service" ]; then
+        version="$(active_field version)"
+        [ -n "$version" ] || return 1
+        service="$(release_dir "$version")/bin/deck-service"
+    fi
+    [ -x "$service" ] || return 1
+    "$service" --features 2>/dev/null 7>&- 8>&- 9>&- | grep -qx 'harness-v1' || return 1
+    printf '%s\n' "$service"
 }
 
 # commit の中のリンクを、書き出す前に git から読んで確かめる。絶対パスと、リンクの置き場所から
@@ -1371,8 +1430,8 @@ PY
 }
 
 # commit を <名前>/<commit>/ に書き出して確かめる。もうあれば何もしない（書いたあとは変えない）。
-agent_prepare() { # <名前> <clone> <commit> <プラグイン>
-    local name="$1" clone="$2" sha="$3" plugins="$4" dest tmp
+agent_prepare() { # <名前> <clone> <commit> <プラグイン> <レビューの決まり>
+    local name="$1" clone="$2" sha="$3" plugins="$4" reviews="$5" dest tmp
     dest="$AGENT_DIR/$name/$sha"
     [ -d "$dest" ] && return 0
     if ! agent_links_ok "$clone" "$sha"; then
@@ -1385,7 +1444,7 @@ agent_prepare() { # <名前> <clone> <commit> <プラグイン>
         AGENT_FAIL="commit を書き出せない"
         return 1
     fi
-    if ! agent_check "$name" "$tmp" "$sha" "$plugins"; then
+    if ! agent_check "$name" "$tmp" "$sha" "$plugins" "$reviews"; then
         rm -rf -- "${tmp:?}"
         return 1
     fi
@@ -1439,8 +1498,8 @@ agent_fetch() { # <clone> <clone 元> <ブランチ>  先頭の commit を AGENT
 }
 
 # 1つのリポジトリを追う。固定中なら何もしない。間隔より前に確かめたばかりなら何もしない（--now で無視）。
-agent_sync_one() { # <now: 1 か 0> <名前> <clone> <clone 元> <ブランチ> <間隔> <残す数> <プラグイン>
-    local now="$1" name="$2" clone="$3" remote="$4" branch="$5" interval="$6" keep="$7" plugins="$8"
+agent_sync_one() { # <now: 1 か 0> <名前> <clone> <clone 元> <ブランチ> <間隔> <残す数> <プラグイン> <レビューの決まり>
+    local now="$1" name="$2" clone="$3" remote="$4" branch="$5" interval="$6" keep="$7" plugins="$8" reviews="$9"
     local tip current checked pinned
     mkdir -p -m 700 "$AGENT_DIR/$name"
     pinned="$(agent_state "$name" pinned)"
@@ -1469,7 +1528,7 @@ agent_sync_one() { # <now: 1 か 0> <名前> <clone> <clone 元> <ブランチ> 
         agent_record "$name"
         return 1
     fi
-    if ! agent_prepare "$name" "$clone" "$tip" "$plugins"; then
+    if ! agent_prepare "$name" "$clone" "$tip" "$plugins" "$reviews"; then
         agent_record "$name" result=failed "detail=${tip:0:12}: $AGENT_FAIL" "failed_commit=$tip"
         say "$name: ${tip:0:12} に切り替えなかった: $AGENT_FAIL"
         auto_notify "AI の構成を切り替えませんでした" \
@@ -1511,10 +1570,10 @@ cmd_agent_sync() {
     lines="$(agent_repos)" || exit 1
     [ -n "$lines" ] || { say "agent_repos がないので何もしない"; return 0; }
     agent_lock 0 || { say "ほかの agent-sync が動いているので、次に回す"; return 0; }
-    local name clone remote branch interval keep plugins
-    while IFS=$'\t' read -r name clone remote branch interval keep plugins; do
+    local name clone remote branch interval keep plugins reviews
+    while IFS=$'\t' read -r name clone remote branch interval keep plugins reviews; do
         if [ -n "$only" ] && [ "$name" != "$only" ]; then continue; fi
-        agent_sync_one "$now" "$name" "$clone" "$remote" "$branch" "$interval" "$keep" "$plugins" || failed=1
+        agent_sync_one "$now" "$name" "$clone" "$remote" "$branch" "$interval" "$keep" "$plugins" "$reviews" || failed=1
     done <<<"$lines"
     return "$failed"
 }
@@ -1524,15 +1583,15 @@ cmd_agent_pin() {
     [[ "$2" =~ ^[0-9a-f]{4,64}$ ]] || die "commit は16進の ID で書く: $2"
     agent_dir_init
     umask 077
-    local line name clone remote branch interval keep plugins sha current
+    local line name clone remote branch interval keep plugins reviews sha current
     line="$(agent_find "$1")" || exit 1
-    IFS=$'\t' read -r name clone remote branch interval keep plugins <<<"$line"
+    IFS=$'\t' read -r name clone remote branch interval keep plugins reviews <<<"$line"
     agent_lock 120 || die "ほかの agent-sync が終わらない"
     mkdir -p -m 700 "$AGENT_DIR/$name"
     [ -d "$clone" ] || die "$name の clone がない（先に deckctl agent-sync --now $name）"
     sha="$(agent_git "$clone" rev-parse --verify -q "$2^{commit}")" || die "$name に commit $2 がない"
     AGENT_FAIL=""
-    agent_prepare "$name" "$clone" "$sha" "$plugins" || die "$name の ${sha:0:12} は使えない: $AGENT_FAIL"
+    agent_prepare "$name" "$clone" "$sha" "$plugins" "$reviews" || die "$name の ${sha:0:12} は使えない: $AGENT_FAIL"
     current="$(agent_current "$name")"
     agent_point "$name" "$sha"
     agent_record "$name" result=pinned "detail=${sha:0:12} に固定" "current=$sha" "pinned=$sha" failed_commit=
@@ -1544,24 +1603,24 @@ cmd_agent_unpin() {
     [ $# -eq 1 ] || die "使い方: deckctl agent-unpin <名前>"
     agent_dir_init
     umask 077
-    local line name clone remote branch interval keep plugins
+    local line name clone remote branch interval keep plugins reviews
     line="$(agent_find "$1")" || exit 1
-    IFS=$'\t' read -r name clone remote branch interval keep plugins <<<"$line"
+    IFS=$'\t' read -r name clone remote branch interval keep plugins reviews <<<"$line"
     agent_lock 120 || die "ほかの agent-sync が終わらない"
     mkdir -p -m 700 "$AGENT_DIR/$name"
     [ -n "$(agent_state "$name" pinned)" ] || say "$name は固定していない"
     agent_record "$name" pinned= failed_commit=
     say "$name: 固定を外した。先頭を取りにいく"
-    agent_sync_one 1 "$name" "$clone" "$remote" "$branch" "$interval" "$keep" "$plugins"
+    agent_sync_one 1 "$name" "$clone" "$remote" "$branch" "$interval" "$keep" "$plugins" "$reviews"
 }
 
 cmd_agent_status() {
     [ $# -le 1 ] || die "使い方: deckctl agent-status [<名前>]"
     agent_dir_init
-    local lines name clone remote branch interval keep plugins current pinned count
+    local lines name clone remote branch interval keep plugins reviews current pinned count
     lines="$(agent_repos)" || exit 1
     [ -n "$lines" ] || { say "agent_repos がない"; return 0; }
-    while IFS=$'\t' read -r name clone remote branch interval keep plugins; do
+    while IFS=$'\t' read -r name clone remote branch interval keep plugins reviews; do
         if [ $# -eq 1 ] && [ "$name" != "$1" ]; then continue; fi
         current="$(agent_current "$name")"
         pinned="$(agent_state "$name" pinned)"

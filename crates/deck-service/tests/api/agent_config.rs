@@ -52,8 +52,20 @@ async fn work_sessions_get_the_plugins_of_their_project_at_launch() {
     h.service.poll_works().unwrap();
     enable(&h, &dir);
 
-    h.start(SessionRole::Work, "w1").await;
+    let started = h.start(SessionRole::Work, "w1").await;
     assert_eq!(last_start(&h).plugin_dirs, std::slice::from_ref(&plugin_a));
+    // 使った commit はセッションの記録に残り、起動の応答とセッションの応答に出る。
+    let used = |commit: &str| {
+        vec![AgentConfigUse {
+            name: "skills".into(),
+            commit: commit.into(),
+            at: at(T0),
+        }]
+    };
+    assert_eq!(started.agent_configs, used(A));
+    let id = started.session.id;
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{id}")).await).await;
+    assert_eq!(shown.agent_configs, used(A));
     // Issue の作業も、その企画のもの。
     let mut work = start_request(SessionRole::Work, "w2");
     work.target = BindingTarget::Work(work_ref(1));
@@ -65,8 +77,9 @@ async fn work_sessions_get_the_plugins_of_their_project_at_launch() {
     h.start(SessionRole::Work, "w3").await;
     assert_eq!(last_start(&h).plugin_dirs, [plugin_b]);
 
-    h.start(SessionRole::Chat, "c1").await;
+    let chat = h.start(SessionRole::Chat, "c1").await;
     assert!(last_start(&h).plugin_dirs.is_empty());
+    assert!(chat.agent_configs.is_empty());
 
     let on = SetDeviceAvailableRequest { available: true };
     read::<Device>(h.post("/v2/devices/macbook/available", &on).await).await;
@@ -119,6 +132,45 @@ async fn resumed_work_sessions_get_the_current_plugins() {
     let path = format!("/v2/sessions/{id}/messages");
     let _: SendOutcome = read(h.post(&path, &say("続きをお願い", "r1")).await).await;
     let spec = last_start(&h);
-    assert_eq!(spec.start, StartFrom::Resume(id));
+    assert_eq!(spec.start, StartFrom::Resume(id.clone()));
     assert_eq!(spec.plugin_dirs, [plugin_b]);
+    // 起こし直した起動の commit も足す（起動の古い順）。
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{id}")).await).await;
+    let commits: Vec<&str> = shown
+        .agent_configs
+        .iter()
+        .map(|used| used.commit.as_str())
+        .collect();
+    assert_eq!(commits, [A, B]);
+}
+
+/// 設定の `skills` の名前は、プラグインを渡した作業セッションのシステムプロンプトにだけ書く（#292）。
+#[tokio::test]
+async fn work_sessions_are_told_which_skills_to_use() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let h = harness_full(MemoryStore::default(), None, true, None, devices());
+    h.service.poll_works().unwrap();
+    let repos: Vec<AgentRepoConfig> = serde_json::from_str(
+        r#"[{"name": "skills", "path": "/srv/skills", "plugins": {"p": ["plugins/dev"]},
+             "skills": {"p": {"before_push": ["dev:check"], "cross_lane": ["dev:lanes"]}}}]"#,
+    )
+    .unwrap();
+    h.service
+        .enable_agent_plugins(AgentPlugins::new(Some(dir.clone()), &repos))
+        .unwrap();
+
+    // 用意がないうちは、プラグインも skill の名前も渡さない。
+    h.start(SessionRole::Work, "w0").await;
+    assert!(last_start(&h).system_prompt_texts.is_empty());
+
+    point(&dir, A);
+    h.start(SessionRole::Work, "w1").await;
+    let texts = last_start(&h).system_prompt_texts;
+    assert_eq!(texts.len(), 1, "{texts:?}");
+    assert!(texts[0].contains("`dev:check`"), "{}", texts[0]);
+    assert!(texts[0].contains("`dev:lanes`"), "{}", texts[0]);
+
+    h.start(SessionRole::Chat, "c1").await;
+    assert!(last_start(&h).system_prompt_texts.is_empty());
 }

@@ -107,6 +107,7 @@ fn run_review(
     repo: &RepoRef,
     pr: &QueuePr,
     passed: Option<u64>,
+    guide_files: Vec<std::path::PathBuf>,
 ) -> Result<Outcome, String> {
     if pr.from_fork {
         // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
@@ -167,6 +168,7 @@ fn run_review(
         body: material.body,
         draft: pr.state == PrState::Draft,
         diff,
+        guide_files,
     };
     let verdict = reviewer
         .review(&request)
@@ -261,15 +263,28 @@ impl MergeQueue {
         true
     }
 
-    fn start_review(&self, config: &QueueRepo, pr: &QueuePr) -> bool {
+    /// `guide` は企画のレビューの決まり（[`Service::review_guide`]）。始めたときだけ、使った AI の構成の
+    /// commit をログに残す。
+    fn start_review(&self, config: &QueueRepo, pr: &QueuePr, guide: crate::ResolvedReview) -> bool {
         let name = repo_key(&config.repo);
         let passed = self.jobs().passed.get(&(name.clone(), pr.number)).copied();
         let key = (name, pr.number, pr.head_sha.clone());
         let (github, reviewer) = (self.github.clone(), self.reviewer.clone());
         let (repo, pr) = (config.repo.clone(), pr.clone());
-        self.spawn(key, config.review_parallel.max(1), move || {
-            run_review(&*github, &*reviewer, &repo, &pr, passed)
-        })
+        let crate::ResolvedReview { files, used } = guide;
+        let number = pr.number;
+        let started = self.spawn(key, config.review_parallel.max(1), move || {
+            run_review(&*github, &*reviewer, &repo, &pr, passed, files)
+        });
+        if started && !used.is_empty() {
+            let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
+            eprintln!(
+                "deck-service: {} の #{number} のレビューに AI の構成 {} の決まりを足す",
+                repo_key(&config.repo),
+                names.join(", ")
+            );
+        }
+        started
     }
 
     /// 通した head の変更の指紋を覚える。
@@ -448,7 +463,7 @@ impl Service {
                     if draft && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle) {
                         continue;
                     }
-                    if queue.start_review(config, pr) {
+                    if queue.start_review(config, pr, self.review_guide(&config.project)) {
                         let review = PrReview {
                             id: review_id(now, &item, &pr.head_sha),
                             project: config.project.clone(),
@@ -478,6 +493,33 @@ impl Service {
         Ok(())
     }
 
+    /// 企画のレビューの決まり：AI の構成（`agent_repos` の `skills` の `review`）の今の `current` の、
+    /// skill の本文のファイル。用意がなければ空（組み込みの指示だけで読む）。
+    /// 独立レビューの指示の後ろに足すもの：AI の構成の決まり（設定の `skills` の `review`）と、企画が
+    /// 選んだハーネスの `review.append`。ハーネスを読めないときは、組み込みと設定の決まりだけで
+    /// レビューを続ける（マージキューを止めない。作業セッションはその企画では始まらない）。
+    fn review_guide(&self, project: &ProjectId) -> crate::ResolvedReview {
+        let mut guide = self
+            .agent_plugins
+            .get()
+            .map(|plugins| plugins.resolve_review(&project.0))
+            .unwrap_or_default();
+        match self.project_harness(project) {
+            Ok(Some(harness)) => {
+                if let Some(append) = harness.harness.review_append {
+                    guide.files.push(append);
+                    guide.used.push(harness.used);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "deck-service: レビューにハーネスの決まりを足さない: {}",
+                error.message
+            ),
+        }
+        guide
+    }
+
     /// 記録が途中の件を1つ進める。
     fn step_review(
         &self,
@@ -494,7 +536,9 @@ impl Service {
             match queue.take(&key, now) {
                 Taken::Busy => return Ok(()),
                 Taken::Idle => {
-                    if queue.start_review(config, pr) && queue.review_inline {
+                    if queue.start_review(config, pr, self.review_guide(&config.project))
+                        && queue.review_inline
+                    {
                         return self.step_review(queue, config, open, pr, review, now);
                     }
                     return Ok(());

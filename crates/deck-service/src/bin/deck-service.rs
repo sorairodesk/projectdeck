@@ -30,9 +30,10 @@ use deck_agent::{
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DiffPlaces, DuetGateway, FileConfig, HostMonitor, MergeQueue, PROXY_V1_FEATURE, Service, Shell,
-    SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces, cloud_router,
-    examine_config, has_refusal, mcp_router, router_with_web, spawn_background,
+    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue,
+    PROXY_V1_FEATURE, Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity,
+    Workspaces, check_harnesses, cloud_router, examine_config, has_refusal, mcp_router,
+    router_with_web, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -84,6 +85,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // 引数を設定のファイルの名前として読み、読めずに 0 以外で終わる（送らせない側に倒れる）。
     if args.len() == 1 && args[0] == "--features" {
         println!("{PROXY_V1_FEATURE}");
+        println!("{HARNESS_FEATURE}");
+        return Ok(());
+    }
+    // deckctl agent-sync が、書き出した commit のハーネス（`harnesses/*/harness.json`）を確かめる（#296）。
+    // 名前だけを出し、中身とパスは出さない。
+    if args.len() == 2 && args[0] == "--harness-check" {
+        let names = check_harnesses(Path::new(&args[1]))?;
+        println!("{}", names.join(" "));
         return Ok(());
     }
     if args.len() == 2 && args[0] == "--agent-check" {

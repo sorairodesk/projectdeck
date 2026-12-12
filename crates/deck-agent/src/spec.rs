@@ -106,6 +106,7 @@ impl LaunchSpec {
             risk_policy: crate::RiskPolicy::default(),
             allowed_tools: Vec::new(),
             system_prompt_files: Vec::new(),
+            system_prompt_texts: Vec::new(),
             session_id: None,
             first_seq: 1,
             add_dirs: Vec::new(),

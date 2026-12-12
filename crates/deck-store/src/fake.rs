@@ -1,7 +1,7 @@
 //! テスト用のメモリ上の保存。deck-service の担当が、SQLite の実装を待たずにテストするために使う。
 //! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use deck_api::{
     ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
@@ -12,10 +12,10 @@ use deck_api::{
 };
 
 use crate::{
-    BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord,
-    CoordinatorStore, DeckStore, EventsSince, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry,
-    QueueTarget, QueuedRecord, SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope,
-    UiPickStore,
+    AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
+    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
+    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
+    SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope, UiPickStore,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -41,6 +41,8 @@ pub struct MemoryStore {
     ui_notes: Vec<UiNote>,
     /// 足した順。
     send_queue: Vec<QueuedRecord>,
+    agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
+    project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
 }
 
 impl MemoryStore {
@@ -434,6 +436,60 @@ impl SendQueueStore for MemoryStore {
         let before = self.send_queue.len();
         self.send_queue.retain(|r| &r.id != id);
         Ok(self.send_queue.len() != before)
+    }
+}
+
+impl AgentConfigStore for MemoryStore {
+    fn agent_config_uses(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<deck_api::AgentConfigUse>, StoreError> {
+        Ok(self
+            .agent_config_uses
+            .iter()
+            .filter(|(id, _)| id == session)
+            .map(|(_, used)| used.clone())
+            .collect())
+    }
+
+    fn add_agent_config_uses(
+        &mut self,
+        session: &SessionId,
+        uses: &[deck_api::AgentConfigUse],
+    ) -> Result<(), StoreError> {
+        self.agent_config_uses
+            .extend(uses.iter().map(|used| (session.clone(), used.clone())));
+        Ok(())
+    }
+}
+
+impl HarnessStore for MemoryStore {
+    fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
+        Ok(self.project_harnesses.values().cloned().collect())
+    }
+
+    fn set_project_harness(
+        &mut self,
+        project: &ProjectId,
+        harness: Option<&deck_api::HarnessRef>,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        match harness {
+            Some(harness) => {
+                self.project_harnesses.insert(
+                    project.clone(),
+                    deck_api::ProjectHarness {
+                        project: project.clone(),
+                        harness: harness.clone(),
+                        updated_at: at,
+                    },
+                );
+            }
+            None => {
+                self.project_harnesses.remove(project);
+            }
+        }
+        Ok(())
     }
 }
 

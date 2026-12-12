@@ -158,6 +158,55 @@ if sync --now; then fail "リポジトリの外を指すプラグインの設定
 check "形の違う設定では動かさない" [ "$(current)" = "$c8" ]
 write_config 3
 
+# 8b. 設定のレビューの決まりのファイル（skills の review）がない commit には切り替えない。
+with_review() { # <review の道のり>
+    python3 -I - "$DECK_HOME/config.json" "$upstream" "$work/clone" "$1" <<'PY'
+import json, sys
+out, upstream, clone, review = sys.argv[1:]
+json.dump({"agent_repos": [{
+    "name": "skills", "path": clone, "remote": upstream, "branch": "main",
+    "interval_secs": 3600, "keep": 3, "plugins": {"projectdeck": ["plugins/dev"]},
+    "skills": {"projectdeck": {"before_push": ["dev:a"], "review": [review]}},
+}]}, open(out, "w"))
+PY
+}
+with_review review/SKILL.md
+c9r="$(commit review-missing)"
+if sync --now; then fail "レビューの決まりがないのに成功にした"; fi
+check "レビューの決まりがなければ前のまま" [ "$(current)" = "$c8" ]
+mkdir -p "$upstream/review"
+printf 'rules\n' >"$upstream/review/SKILL.md"
+c9s="$(commit review-added)"
+check "レビューの決まりを足した commit に進む" sync --now
+check "current が c9s" [ "$(current)" = "$c9s" ]
+with_review ../outside.md
+if sync --now; then fail "リポジトリの外を指すレビューの決まりの設定で成功にした"; fi
+check "形の違うレビューの決まりでは動かさない" [ "$(current)" = "$c9s" ]
+c8="$c9s"
+write_config 3
+
+# 8c. ハーネス（harnesses/）は deck-service --harness-check に通る commit にだけ切り替える。
+if [ -n "${DECK_AGENT_SERVICE:-}" ]; then
+    mkdir -p "$upstream/harnesses/hack"
+    printf '{"version": 1, "work": {"permission_mode": "bypassPermissions"}}\n' >"$upstream/harnesses/hack/harness.json"
+    c9h="$(commit harness-bad)"
+    if sync --now; then fail "芯を弱めるハーネスで成功にした"; fi
+    check "通らないハーネスでは前のまま" [ "$(current)" = "$c8" ]
+    printf '{"version": 1, "work": {"append": "work.md"}}\n' >"$upstream/harnesses/hack/harness.json"
+    printf 'extra\n' >"$upstream/harnesses/hack/work.md"
+    c9i="$(commit harness-good)"
+    check "通るハーネスの commit に進む" sync --now
+    check "current が c9i" [ "$(current)" = "$c9i" ]
+    printf 'more\n' >>"$upstream/harnesses/hack/work.md"
+    c9j="$(commit harness-no-checker)"
+    if DECK_AGENT_SERVICE="$work/none" sync --now; then fail "確かめる版がないのに成功にした"; fi
+    check "確かめる版がなければ前のまま" [ "$(current)" = "$c9i" ]
+    git -C "$upstream" rm -q -r harnesses
+    c8="$(commit harness-removed)"
+    check "ハーネスを消した commit に進む" sync --now
+    check "current が新しい先頭" [ "$(current)" = "$c8" ]
+fi
+
 # 9. 手元の作業用の clone を path にしても、origin の追跡と作業ツリーには触らない。
 git clone -q "$upstream" "$work/working"
 before="$(git -C "$work/working" rev-parse refs/remotes/origin/main)"

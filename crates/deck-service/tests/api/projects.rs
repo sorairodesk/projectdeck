@@ -170,3 +170,17 @@ async fn bad_icons_and_uploads_from_other_sites_are_refused() {
     assert_eq!(h.state().await.projects[0].icon_version, None);
     assert!(!h.home.path().join("icons").exists());
 }
+
+/// 看板のずれの一覧（細かい場合は `board_sync` の試験で見る）。試験の作業には採用のラベルが
+/// 付いているので、Idea で始まった Track がずれとして出る。
+#[tokio::test]
+async fn board_drift_is_listed() {
+    let h = harness();
+    let list: BoardDriftList = read(h.get("/v2/board/drift").await).await;
+    assert_eq!(list.drifts.len(), 2);
+    for drift in &list.drifts {
+        assert_eq!((drift.column, drift.github), (Column::Idea, Column::Todo));
+        assert_eq!(drift.items[0].source, BoardDriftSource::AdoptedLabel);
+    }
+    assert_eq!(list.checked_at, None);
+}

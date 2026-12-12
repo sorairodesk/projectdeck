@@ -12,6 +12,87 @@ use serde::Deserialize;
 /// `name` の長さの上限。
 const MAX_NAME_LEN: usize = 64;
 
+/// skill の名前の長さの上限。
+const MAX_SKILL_NAME_LEN: usize = 128;
+
+/// 1つの企画の `before_push`・`cross_lane`・`review` それぞれに書ける数の上限。
+const MAX_SKILLS: usize = 8;
+
+/// 独立レビューに足す決まりのファイル1つの大きさの上限（バイト）。超えたものは足さない。
+pub const MAX_REVIEW_GUIDE_BYTES: u64 = 64 * 1024;
+
+/// 企画ごとに、作業セッションとレビューに知らせる skill。中身はこのリポジトリに書かず、名前とファイルの
+/// 道のりだけを設定に書く。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentSkills {
+    /// push の前に使う skill の名前（`plugin:skill` の形）。作業セッションのシステムプロンプトに名前を書く。
+    #[serde(default)]
+    pub before_push: Vec<String>,
+    /// 区画をまたぐ変更の前に使う skill の名前。
+    #[serde(default)]
+    pub cross_lane: Vec<String>,
+    /// 独立レビューの指示の後ろに足す skill の本文のファイル（リポジトリの中の相対の道のりで、`.md`）。
+    #[serde(default)]
+    pub review: Vec<String>,
+}
+
+impl AgentSkills {
+    fn check(&self, name: &str, project: &str, has_plugins: bool) -> Result<(), String> {
+        for (key, list) in [
+            ("before_push", &self.before_push),
+            ("cross_lane", &self.cross_lane),
+            ("review", &self.review),
+        ] {
+            if list.len() > MAX_SKILLS {
+                return Err(format!(
+                    "agent_repos の {name} の skills の {project} の {key} は{MAX_SKILLS}個までにする"
+                ));
+            }
+        }
+        if let Some(bad) = self
+            .before_push
+            .iter()
+            .chain(&self.cross_lane)
+            .find(|skill| !skill_name_ok(skill))
+        {
+            return Err(format!(
+                "agent_repos の {name} の skills の名前は英数字と . _ - :（plugin:skill の形）で書く: {bad:?}"
+            ));
+        }
+        if !(self.before_push.is_empty() && self.cross_lane.is_empty()) && !has_plugins {
+            return Err(format!(
+                "agent_repos の {name} の skills の {project} に before_push か cross_lane を書くときは、同じ企画の plugins も書く"
+            ));
+        }
+        if let Some(bad) = self
+            .review
+            .iter()
+            .find(|file| !plugin_dir_ok(file) || !file.ends_with(".md"))
+        {
+            return Err(format!(
+                "agent_repos の {name} の skills の review は、リポジトリの中の .md のファイルの相対の道のりで書く: {bad:?}"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// skill の名前。`plugin:skill` か `skill` で、各部分は英数字で始まり、英数字と `.` `_` `-` だけ。
+fn skill_name_ok(name: &str) -> bool {
+    let part_ok = |part: &str| {
+        part.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    name.len() <= MAX_SKILL_NAME_LEN
+        && match name.split_once(':') {
+            Some((plugin, skill)) => part_ok(plugin) && part_ok(skill),
+            None => part_ok(name),
+        }
+}
+
 /// 別リポジトリ1つ。中身・URL・パスはこのリポジトリに書かず、本番の設定にだけ書く。
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +113,9 @@ pub struct AgentRepoConfig {
     /// agent-sync はここに書いたフォルダがあり、`claude plugin validate` が通る commit にだけ切り替える。
     #[serde(default)]
     pub plugins: BTreeMap<String, Vec<String>>,
+    /// 企画の ID ごとに、作業セッションとレビューに知らせる skill（[`AgentSkills`]）。
+    #[serde(default)]
+    pub skills: BTreeMap<String, AgentSkills>,
     /// 先頭を取りにいく間隔（秒）。省くと300。60以上（タイマーはもっと短い間隔で起こす）。
     #[serde(default)]
     pub interval_secs: Option<u32>,
@@ -98,6 +182,18 @@ impl AgentRepoConfig {
                 ));
             }
         }
+        for (project, skills) in &self.skills {
+            if !deck_api::is_plain_id(project) {
+                return Err(format!(
+                    "agent_repos の {name} の skills の企画の ID の形が違う: {project:?}"
+                ));
+            }
+            let has_plugins = self
+                .plugins
+                .get(project)
+                .is_some_and(|dirs| !dirs.is_empty());
+            skills.check(name, project, has_plugins)?;
+        }
         Ok(())
     }
 }
@@ -142,9 +238,12 @@ pub fn check_agent_config_dir(dir: Option<&Path>, repos: &[AgentRepoConfig]) -> 
                 return Err("agent_config_dir は制御文字のない絶対パスで書く".into());
             }
         }
-        None if repos.iter().any(|repo| !repo.plugins.is_empty()) => {
+        None if repos
+            .iter()
+            .any(|repo| !repo.plugins.is_empty() || !repo.skills.is_empty()) =>
+        {
             return Err(
-                "agent_repos の plugins を書くときは、置き場所の agent_config_dir（deckctl の DECK_HOME/agent-config）も書く"
+                "agent_repos の plugins か skills を書くときは、置き場所の agent_config_dir（deckctl の DECK_HOME/agent-config）も書く"
                     .into(),
             );
         }
@@ -158,8 +257,17 @@ pub fn check_agent_config_dir(dir: Option<&Path>, repos: &[AgentRepoConfig]) -> 
 #[derive(Debug, Clone, Default)]
 pub struct AgentPlugins {
     dir: Option<PathBuf>,
-    /// 設定の順の、名前と企画ごとのフォルダ。
-    repos: Vec<(String, BTreeMap<String, Vec<String>>)>,
+    /// 設定の順の別リポジトリ（プラグインか skill を書いたものだけ）。
+    repos: Vec<RepoUse>,
+    /// 設定の順の、すべての別リポジトリの名前（ハーネスを探す先。docs/harness.md）。
+    names: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct RepoUse {
+    name: String,
+    plugins: BTreeMap<String, Vec<String>>,
+    skills: BTreeMap<String, AgentSkills>,
 }
 
 /// 1つの起動に渡すもの。
@@ -167,6 +275,18 @@ pub struct AgentPlugins {
 pub struct ResolvedPlugins {
     /// `--plugin-dir` に渡すフォルダ（commit のフォルダの中の実際のパス）。
     pub dirs: Vec<PathBuf>,
+    /// 使った別リポジトリの名前と commit。
+    pub used: Vec<UsedAgentConfig>,
+    /// システムプロンプトに足す、使う skill の名前の案内（[`AgentSkills`] の `before_push`・`cross_lane`）。
+    /// 渡せたプラグインの別リポジトリの分だけ書く（渡せなかった skill の名前は書かない）。
+    pub guide: Option<String>,
+}
+
+/// 独立レビュー1回に足すもの。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedReview {
+    /// 指示の後ろに足す skill の本文のファイル（commit のフォルダの中の実際のパス）。
+    pub files: Vec<PathBuf>,
     /// 使った別リポジトリの名前と commit。
     pub used: Vec<UsedAgentConfig>,
 }
@@ -191,16 +311,84 @@ impl UsedAgentConfig {
 
 impl AgentPlugins {
     pub fn new(dir: Option<PathBuf>, repos: &[AgentRepoConfig]) -> Self {
+        let names = repos.iter().map(|repo| repo.name.clone()).collect();
         let repos = repos
             .iter()
-            .filter(|repo| !repo.plugins.is_empty())
-            .map(|repo| (repo.name.clone(), repo.plugins.clone()))
+            .filter(|repo| !repo.plugins.is_empty() || !repo.skills.is_empty())
+            .map(|repo| RepoUse {
+                name: repo.name.clone(),
+                plugins: repo.plugins.clone(),
+                skills: repo.skills.clone(),
+            })
             .collect();
-        Self { dir, repos }
+        Self { dir, repos, names }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.dir.is_none() || self.repos.is_empty()
+        self.dir.is_none() || self.names.is_empty()
+    }
+
+    /// 今選べるハーネス：各別リポジトリの今の `current` の `harnesses/` にあって、読めて決まりを守るもの
+    /// （設定の順、その中は名前の順）。`current` がない・`harnesses/` が決まりを守らない別リポジトリは
+    /// 出さず、ログに名前だけを出す。
+    pub fn harness_choices(&self) -> Vec<deck_api::HarnessChoice> {
+        let Some(dir) = &self.dir else {
+            return Vec::new();
+        };
+        let mut choices = Vec::new();
+        for repo in &self.names {
+            let found = current_commit(&dir.join(repo))
+                .map_err(str::to_string)
+                .and_then(|(commit, commit_dir)| {
+                    let names = crate::harness::check_harnesses(&commit_dir)?;
+                    names
+                        .iter()
+                        .map(|name| crate::harness::load_harness(&commit_dir, name))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|loaded| (commit, loaded))
+                });
+            match found {
+                Ok((commit, loaded)) => {
+                    choices.extend(loaded.into_iter().map(|harness| deck_api::HarnessChoice {
+                        harness: deck_api::HarnessRef {
+                            repo: repo.clone(),
+                            name: harness.name,
+                        },
+                        commit: commit.clone(),
+                        description: harness.description,
+                    }))
+                }
+                Err(reason) if reason == "current がない" || reason == "置き場所がない" =>
+                    {}
+                Err(reason) => {
+                    eprintln!(
+                        "deck-service: AI の構成 {repo} のハーネスを選べるものに出さない（{reason}）"
+                    )
+                }
+            }
+        }
+        choices
+    }
+
+    /// 選んだハーネスを、今の `current` で読む。読めなければ理由を返す（その企画の作業は始めない）。
+    pub fn load_harness(
+        &self,
+        harness: &deck_api::HarnessRef,
+    ) -> Result<(UsedAgentConfig, crate::LoadedHarness), String> {
+        let dir = self.dir.as_ref().ok_or("AI の構成の置き場所がない")?;
+        if !self.names.contains(&harness.repo) {
+            return Err(format!("設定にない別リポジトリ: {}", harness.repo));
+        }
+        let (commit, commit_dir) =
+            current_commit(&dir.join(&harness.repo)).map_err(str::to_string)?;
+        let loaded = crate::harness::load_harness(&commit_dir, &harness.name)?;
+        Ok((
+            UsedAgentConfig {
+                name: harness.repo.clone(),
+                commit,
+            },
+            loaded,
+        ))
     }
 
     /// 企画 `project` のプラグインを、今の `current` で解く。用意がない別リポジトリ（`current` がない、
@@ -210,8 +398,10 @@ impl AgentPlugins {
         let Some(dir) = &self.dir else {
             return resolved;
         };
-        for (name, plugins) in &self.repos {
-            let Some(wanted) = plugins.get(project).filter(|dirs| !dirs.is_empty()) else {
+        let (mut before_push, mut cross_lane) = (Vec::new(), Vec::new());
+        for repo in &self.repos {
+            let name = &repo.name;
+            let Some(wanted) = repo.plugins.get(project).filter(|dirs| !dirs.is_empty()) else {
                 continue;
             };
             match resolve_repo(&dir.join(name), wanted) {
@@ -221,18 +411,89 @@ impl AgentPlugins {
                         name: name.clone(),
                         commit,
                     });
+                    if let Some(skills) = repo.skills.get(project) {
+                        before_push.extend(skills.before_push.iter().cloned());
+                        cross_lane.extend(skills.cross_lane.iter().cloned());
+                    }
                 }
                 Err(reason) => eprintln!(
                     "deck-service: AI の構成 {name} を作業セッションに渡さない（{reason}）"
                 ),
             }
         }
+        resolved.guide = skill_guide(&before_push, &cross_lane);
+        resolved
+    }
+
+    /// 企画 `project` の独立レビューに足す skill の本文のファイルを、今の `current` で解く。用意がない
+    /// 別リポジトリ（`current` がない、ファイルがない・大きすぎる・commit のフォルダの外を指す）は足さず、
+    /// ログに名前だけを出す（レビューは組み込みの指示だけで続ける）。
+    pub fn resolve_review(&self, project: &str) -> ResolvedReview {
+        let mut resolved = ResolvedReview::default();
+        let Some(dir) = &self.dir else {
+            return resolved;
+        };
+        for repo in &self.repos {
+            let name = &repo.name;
+            let Some(wanted) = repo
+                .skills
+                .get(project)
+                .map(|skills| &skills.review)
+                .filter(|files| !files.is_empty())
+            else {
+                continue;
+            };
+            match resolve_review_files(&dir.join(name), wanted) {
+                Ok((commit, files)) => {
+                    resolved.files.extend(files);
+                    resolved.used.push(UsedAgentConfig {
+                        name: name.clone(),
+                        commit,
+                    });
+                }
+                Err(reason) => {
+                    eprintln!("deck-service: AI の構成 {name} をレビューに足さない（{reason}）")
+                }
+            }
+        }
         resolved
     }
 }
 
-/// `<base>/current` を commit のフォルダに解き、`wanted` のフォルダの実際のパスを返す。
-fn resolve_repo(base: &Path, wanted: &[String]) -> Result<(String, Vec<PathBuf>), &'static str> {
+/// 作業セッションのシステムプロンプトに足す、skill の名前の案内。名前は設定で形を確かめたもので、
+/// skill の中身は書かない。
+fn skill_guide(before_push: &[String], cross_lane: &[String]) -> Option<String> {
+    let list = |names: &[String]| {
+        names
+            .iter()
+            .map(|name| format!("`{name}`"))
+            .collect::<Vec<_>>()
+            .join("・")
+    };
+    let mut lines = Vec::new();
+    if !before_push.is_empty() {
+        lines.push(format!(
+            "- push の前に、{} を使って確かめてください。",
+            list(before_push)
+        ));
+    }
+    if !cross_lane.is_empty() {
+        lines.push(format!(
+            "- ほかの区画（docs/lanes.md）のファイルも変える前に、{} を使ってください。",
+            list(cross_lane)
+        ));
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "［AI の構成］この企画では、読み込んだプラグインの次の skill を使ってください。\n{}",
+        lines.join("\n")
+    ))
+}
+
+/// `<base>/current` を commit のフォルダに解く。
+fn current_commit(base: &Path) -> Result<(String, PathBuf), &'static str> {
     let base = base.canonicalize().map_err(|_| "置き場所がない")?;
     let commit_dir = base
         .join("current")
@@ -245,6 +506,43 @@ fn resolve_repo(base: &Path, wanted: &[String]) -> Result<(String, Vec<PathBuf>)
         .filter(|_| commit_dir.parent() == Some(base.as_path()) && commit_dir.is_dir())
         .ok_or("current が commit のフォルダを指していない")?
         .to_string();
+    Ok((commit, commit_dir))
+}
+
+/// `<base>/current` を commit のフォルダに解き、`wanted` のレビューの決まりのファイルの実際のパスを返す。
+fn resolve_review_files(
+    base: &Path,
+    wanted: &[String],
+) -> Result<(String, Vec<PathBuf>), &'static str> {
+    let (commit, commit_dir) = current_commit(base)?;
+    let mut files = Vec::with_capacity(wanted.len());
+    for file in wanted {
+        if !plugin_dir_ok(file) || !file.ends_with(".md") {
+            return Err("レビューの決まりのファイルの形が違う");
+        }
+        let path = commit_dir
+            .join(file)
+            .canonicalize()
+            .map_err(|_| "設定のレビューの決まりのファイルがない")?;
+        if !path.starts_with(&commit_dir) {
+            return Err("設定のレビューの決まりのファイルが commit のフォルダの外を指す");
+        }
+        let meta =
+            std::fs::metadata(&path).map_err(|_| "設定のレビューの決まりのファイルがない")?;
+        if !meta.is_file() {
+            return Err("設定のレビューの決まりがファイルでない");
+        }
+        if meta.len() > MAX_REVIEW_GUIDE_BYTES {
+            return Err("設定のレビューの決まりのファイルが大きすぎる");
+        }
+        files.push(path);
+    }
+    Ok((commit, files))
+}
+
+/// `<base>/current` を commit のフォルダに解き、`wanted` のフォルダの実際のパスを返す。
+fn resolve_repo(base: &Path, wanted: &[String]) -> Result<(String, Vec<PathBuf>), &'static str> {
+    let (commit, commit_dir) = current_commit(base)?;
     let mut dirs = Vec::with_capacity(wanted.len());
     for plugin in wanted {
         if !plugin_dir_ok(plugin) {
@@ -314,6 +612,14 @@ mod tests {
             r#"[{"name": "s", "path": "/s", "plugins": {"-p": ["a"]}}]"#,
             r#"[{"name": "s", "path": "/s"}, {"name": "s", "path": "/t"}]"#,
             r#"[{"name": "s", "path": "/s", "token": "x"}]"#,
+            r#"[{"name": "s", "path": "/s", "skills": {"p": {"before_push": ["a:b"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "plugins": {"p": ["a"]}, "skills": {"p": {"before_push": ["a b"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "plugins": {"p": ["a"]}, "skills": {"p": {"cross_lane": ["a:b:c"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "plugins": {"p": ["a"]}, "skills": {"p": {"cross_lane": ["`x`"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "skills": {"p": {"review": ["../x.md"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "skills": {"p": {"review": ["review/SKILL.txt"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "skills": {"-p": {"review": ["a.md"]}}}]"#,
+            r#"[{"name": "s", "path": "/s", "skills": {"p": {"prompt": "x"}}}]"#,
         ] {
             assert!(repo(bad).is_err(), "{bad}");
         }
@@ -411,6 +717,98 @@ mod tests {
     }
 
     #[test]
+    fn skills_parse_and_name_only_what_was_given() {
+        let repos = repo(
+            r#"[{"name": "skills", "path": "/srv/skills",
+                 "plugins": {"p": ["plugins/dev"]},
+                 "skills": {"p": {"before_push": ["dev:check", "lint"], "cross_lane": ["dev:lanes"],
+                                  "review": ["review/SKILL.md"]},
+                            "q": {"review": ["review/SKILL.md"]}}}]"#,
+        )
+        .unwrap();
+        assert_eq!(repos[0].skills["p"].before_push, ["dev:check", "lint"]);
+        let guide = skill_guide(
+            &repos[0].skills["p"].before_push,
+            &repos[0].skills["p"].cross_lane,
+        )
+        .unwrap();
+        assert!(
+            guide.contains("push の前に、`dev:check`・`lint` を使って"),
+            "{guide}"
+        );
+        assert!(guide.contains("区画（docs/lanes.md）のファイルも変える前に、`dev:lanes`"));
+        assert_eq!(skill_guide(&[], &[]), None);
+        let only_push = skill_guide(&["a".into()], &[]).unwrap();
+        assert!(!only_push.contains("区画"));
+    }
+
+    /// `<dir>/skills/<commit>/` に `plugins/dev` と `review/SKILL.md` を置く。
+    fn layout_with_review(dir: &Path, commit: &str, review: &[u8]) -> PathBuf {
+        layout(dir, commit);
+        let file = dir.join("skills").join(commit).join("review/SKILL.md");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, review).unwrap();
+        file
+    }
+
+    fn with_skills(dir: &Path) -> AgentPlugins {
+        let repos = repo(
+            r#"[{"name": "skills", "path": "/srv/skills",
+                 "plugins": {"p": ["plugins/dev"]},
+                 "skills": {"p": {"before_push": ["dev:check"], "review": ["review/SKILL.md"]}}}]"#,
+        )
+        .unwrap();
+        AgentPlugins::new(Some(dir.to_path_buf()), &repos)
+    }
+
+    #[test]
+    fn the_guide_comes_only_with_the_plugins_it_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let plugins = with_skills(&dir);
+        // 用意がなければ、プラグインも skill の名前も渡さない。
+        assert_eq!(plugins.resolve("p"), ResolvedPlugins::default());
+        layout(&dir, A);
+        point(&dir, A);
+        let resolved = plugins.resolve("p");
+        assert_eq!(resolved.dirs.len(), 1);
+        assert!(resolved.guide.unwrap().contains("`dev:check`"));
+        // ほかの企画には何もない。
+        assert_eq!(plugins.resolve("other"), ResolvedPlugins::default());
+    }
+
+    #[test]
+    fn review_files_come_from_current_and_are_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let plugins = with_skills(&dir);
+        assert_eq!(plugins.resolve_review("p"), ResolvedReview::default());
+        let file = layout_with_review(&dir, A, b"rules");
+        point(&dir, A);
+        let resolved = plugins.resolve_review("p");
+        assert_eq!(resolved.files, [file]);
+        assert_eq!(resolved.used[0].commit, A);
+        assert_eq!(plugins.resolve_review("other"), ResolvedReview::default());
+
+        // 大きすぎるファイルは足さない。
+        let big = vec![b'x'; MAX_REVIEW_GUIDE_BYTES as usize + 1];
+        layout_with_review(&dir, B, &big);
+        point(&dir, B);
+        assert_eq!(plugins.resolve_review("p"), ResolvedReview::default());
+        // commit のフォルダの外を指すリンクは足さない。
+        let outside = dir.join("outside.md");
+        std::fs::write(&outside, "x").unwrap();
+        let inside = dir.join("skills").join(B).join("review/SKILL.md");
+        std::fs::remove_file(&inside).unwrap();
+        std::os::unix::fs::symlink(&outside, &inside).unwrap();
+        assert_eq!(plugins.resolve_review("p"), ResolvedReview::default());
+        // ファイルでなくフォルダなら足さない。
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::create_dir(&inside).unwrap();
+        assert_eq!(plugins.resolve_review("p"), ResolvedReview::default());
+    }
+
+    #[test]
     fn the_folder_must_be_set_when_plugins_are_written() {
         let with = repo(r#"[{"name": "s", "path": "/s", "plugins": {"p": ["a"]}}]"#).unwrap();
         let without = repo(r#"[{"name": "s", "path": "/s"}]"#).unwrap();
@@ -419,5 +817,9 @@ mod tests {
         assert!(check_agent_config_dir(Some(Path::new("/deck/agent-config")), &with).is_ok());
         assert!(check_agent_config_dir(Some(Path::new("agent-config")), &with).is_err());
         assert!(check_agent_config_dir(Some(Path::new("/a\nb")), &without).is_err());
+        let review =
+            repo(r#"[{"name": "s", "path": "/s", "skills": {"p": {"review": ["a.md"]}}}]"#)
+                .unwrap();
+        assert!(check_agent_config_dir(None, &review).is_err());
     }
 }

@@ -3,7 +3,7 @@
 skill のプラグインなど、AI の構成を置いた別リポジトリを、サービスの PC で追いかけて置く仕組みです。Deck の版（[release-switch.md](release-switch.md)）とは別に動き、壊れたときは前の commit にすぐ戻せます。
 道具は [`deploy/deckctl`](../deploy/deckctl) の `agent-sync`・`agent-pin`・`agent-unpin`・`agent-status`、設定の形は [`crates/deck-service/src/agent_config.rs`](../crates/deck-service/src/agent_config.rs) です。
 
-置いたプラグインは、作業セッションを起動するたびに deck-service が `--plugin-dir` で渡します（下の「作業セッションに渡す」）。使った commit をセッションの記録に残す仕組みは、#292 の続きで足します。
+置いたプラグインは、作業セッションを起動するたびに deck-service が `--plugin-dir` で渡し、使った commit をセッションの記録に残します（下の「作業セッションに渡す」）。企画ごとに、作業セッションに使ってほしい skill の名前と、独立レビューに足す決まりも決められます（下の「skill の名前とレビューの決まり」）。
 
 ## 決まり
 
@@ -29,6 +29,8 @@ DECK_HOME/agent-config/<名前>/current  ─→ 今使う <commit>（同じフ�
 3. 新しい commit を一時のフォルダに `git archive` で書き出し、確かめます。
    - リポジトリの外を指すリンク（絶対パスや、`..` でリポジトリの外へ出る行き先）がないこと。中にとどまる `..` のリンク（共通の skill を複数のプラグインから指すなど）は使えます。
    - 設定の `plugins` に書いたフォルダがあり、それぞれ `claude plugin validate` が通ること。リポジトリの直下に `.claude-plugin/marketplace.json` があれば、それも確かめます。
+   - 設定の `skills` の `review` に書いたファイルがあり（リンクでない普通のファイル）、64 KiB 以下であること。
+   - `harnesses/` があれば、今の版の `deck-service --harness-check` に通ること（[harness.md](harness.md)）。
 4. 通れば、フォルダを `<commit>/` に移して書き込めないようにし、`current` のリンクを一時の名前で作ってから `mv -T` で置き換えます（リンクがない・書きかけを指す、という途中の状態は見えません）。
 5. 古い commit のフォルダは、今の commit を含めて `keep`（既定10）だけ残して消します。固定した commit は数に関係なく残します。
 
@@ -48,6 +50,13 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
         "remote": "git@github.com:owner/agent-config.git",
         "branch": "main",
         "plugins": { "projectdeck": ["plugins/project-dev"] },
+        "skills": {
+            "projectdeck": {
+                "before_push": ["project-dev:before-push"],
+                "cross_lane": ["project-dev:cross-lane"],
+                "review": ["review/SKILL.md"]
+            }
+        },
         "interval_secs": 300,
         "keep": 10
     }
@@ -62,10 +71,11 @@ Claude Code はローカルのフォルダから読むプラグインを起動�
 | `remote` | `path` がないときに clone する元。省くと、clone がないときは失敗にする |
 | `branch` | 追うブランチ。省くと `main` |
 | `plugins` | 企画の ID ごとに、作業セッションへ渡すプラグインのフォルダ（リポジトリの中の相対の道のり）。agent-sync はここに書いたフォルダを確かめる |
+| `skills` | 企画の ID ごとに、`before_push`・`cross_lane`（作業セッションに使ってほしい skill の名前。`plugin:skill` の形で、英数字と `.` `_` `-`）と `review`（独立レビューに足す skill の本文のファイル。リポジトリの中の `.md` の相対の道のり）。それぞれ8個まで。`before_push`・`cross_lane` を書くときは、同じ企画の `plugins` も書く |
 | `interval_secs` | 先頭を取りにいく間隔（秒）。省くと300。60以上 |
 | `keep` | 残す commit のフォルダの数（今の commit を含む）。省くと10。2〜100 |
 
-`agent_config_dir` は置き場所（`DECK_HOME/agent-config` の絶対パス）です。deck-service は DECK_HOME を知らないので、`plugins` を書くときはこれも書きます（書かないと起動を止めます）。deckctl もここに置きます（`DECK_AGENT_DIR` を渡したときはそちら）。
+`agent_config_dir` は置き場所（`DECK_HOME/agent-config` の絶対パス）です。deck-service は DECK_HOME を知らないので、`plugins` か `skills` を書くときはこれも書きます（書かないと起動を止めます）。deckctl もここに置きます（`DECK_AGENT_DIR` を渡したときはそちら）。
 
 ## 初めての準備（サービスの PC で1回だけ）
 
@@ -94,7 +104,7 @@ deck-service は作業セッションを起動するたび（新しく始める�
 
 1. `<agent_config_dir>/<名前>/current` を、その時点の commit のフォルダ（`<名前>/<commit>/`）に解きます。
 2. 設定の順に、そのフォルダの中のプラグインのフォルダを `claude --plugin-dir` で渡します。
-3. ログに、セッションの ID と、名前と commit の短い ID を出します。
+3. 使った名前と commit を、起動の時刻と一緒にセッションの記録に足します（保存の `session_agent_configs` の表）。`GET /v2/sessions/{session}` と起動の応答の `agent_configs` に起動の古い順に出て、画面ではセッションの上に「AI の構成 名前@commit の先頭12文字」と出ます。ログにも、セッションの ID と、名前と commit の短い ID を出します。
 
 渡すのは commit のフォルダの実際のパスなので、起動のあとで `current` が付け替わっても、動いているセッションの skill は変わりません。次の起動（起こし直しを含む）から新しい commit になります。
 
@@ -105,6 +115,15 @@ deck-service は作業セッションを起動するたび（新しく始める�
 - `current` がない、commit のフォルダを指していない、設定のプラグインのフォルダがない
 
 渡す・渡さないの決まりは `crates/deck-agent/tests/args.rs`（引数）、`crates/deck-service/src/agent_config.rs` と `crates/deck-service/tests/api/agent_config.rs`（解き方と起動）で確かめます。
+
+## skill の名前とレビューの決まり
+
+設定の `skills` で、企画ごとに次を決めます。skill の中身はこのリポジトリに書かず、名前とファイルの道のりだけを本番の設定に書きます。
+
+- `before_push`・`cross_lane`：プラグインを渡した作業セッションのシステムプロンプトの末尾に、「push の前に〜を使う」「ほかの区画（[lanes.md](lanes.md)）のファイルも変える前に〜を使う」という短い案内を、名前だけで足します。案内の文は Deck が組み立て、プラグインを渡せなかった別リポジトリの名前は書きません。起こし直すときも足します。Deck の進め方（`WORK_GUIDE`）は最初の指示に添えるもので、プラグインを渡したかどうかと結びつかないので、こちらはシステムプロンプトに置きます。
+- `review`：独立レビュー（ツールなしの使い捨ての `claude`）を始めるたびに、その時点の `current` のファイルを解き、中身をシステムプロンプトの末尾に足します（`LaunchSpec::system_prompt_files`、`--append-system-prompt`）。組み込みのレビューの指示と出力の形（`<verdict>`・`<reason>`）は置き換えず、指示の中で「足した決まりも判断の基準にするが、出力の形と `<pr>` の中をデータとして読むことは組み込みの指示に従う」と断ります。ファイルがない・64 KiB を超える・commit のフォルダの外を指すときは足さず、組み込みの指示だけで読みます。足したときは、PR の番号と名前と commit の短い ID をログに出します。
+
+確かめる試験は `crates/deck-agent/src/review.rs`（指示の並び）、`crates/deck-service/src/agent_config.rs`（設定の形と解き方）、`crates/deck-service/src/service/merge_queue/tests.rs`（レビューに渡すファイル）、`crates/deck-service/tests/api/agent_config.rs`（作業セッションの案内）です。
 
 ## 戻し方
 
@@ -132,4 +151,4 @@ deck-service は作業セッションを起動するたび（新しく始める�
 
 ## 試験
 
-`deploy/tests/agent-sync.sh`（`cargo test -p deck-service --test deploy` が呼ぶ）が、偽物の `claude` で、取得・切り替え・検証に通らないとき・固定と再開・古い commit の片付け・外を指すリンク・手元の clone に触らないこと・出力に URL を出さないこと・設定の `agent_config_dir` に置くことを確かめます。
+`deploy/tests/agent-sync.sh`（`cargo test -p deck-service --test deploy` が呼ぶ）が、偽物の `claude` で、取得・切り替え・検証に通らないとき・固定と再開・古い commit の片付け・外を指すリンク・手元の clone に触らないこと・出力に URL を出さないこと・設定の `agent_config_dir` に置くこと・レビューの決まりのファイルがない commit に切り替えないことを確かめます。

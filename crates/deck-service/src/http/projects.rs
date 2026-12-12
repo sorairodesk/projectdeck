@@ -43,6 +43,7 @@ pub(super) fn dispatch(
             json(service.set_project_icon(&ProjectId(param(0)), content_type, payload)?)
         }
         ProjectRoute::RemoveProjectIcon => json(service.remove_project_icon(&ProjectId(param(0)))?),
+        ProjectRoute::GetBoardDrift => json(service.board_drift()?),
     }
 }
 

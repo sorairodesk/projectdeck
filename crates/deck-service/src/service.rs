@@ -74,6 +74,7 @@ pub use fix_loop::{
     MAX_ROUNDS_RANGE,
 };
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
+mod harness;
 mod lane_lock;
 mod projects;
 mod reports;

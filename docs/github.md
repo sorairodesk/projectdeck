@@ -1,0 +1,58 @@
+# GitHub との分担
+
+作業の列（Idea・Todo・作業中・Preview・Done）と採用は Deck が決め、GitHub Projects の Status とラベルはその写しです。Issue の本文、PR、CI、マージは GitHub のものです（#299、#307）。
+
+Issue が立っただけ、ラベルや Status を変えただけで、実装の許可にならないようにするためです。GitHub に書ける人と、Deck で採用を決める人を分けておけます。同じ考え方は Linear や Plane にもあり、状態を動かすのは自分の処理で、外の自動化には任せていません（[Linear](https://linear.app/docs/github)、[Plane](https://docs.plane.so/integrations/github)）。
+
+## 流れの向き
+
+| 向き | 扱い | 例 |
+|---|---|---|
+| GitHub → Deck（事実） | 取り込む | Issue の close・PR のマージで Done、新しい Issue は Idea、題名・本文・ラベルの更新 |
+| GitHub → Deck（許可を生む変化） | 取り込まない | Status を Todo にした、「採用」ラベルを付けた |
+| Deck → GitHub | 写す | Track の列を Status に |
+| 復旧 | 管理者が手で取り込む | GitHub の状態を見て、Deck の記録を直す（自動では戻さない） |
+
+## Track の列を動かすもの
+
+- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のはこれだけです。
+- bot（dot）の `move_track`。Idea から Todo には動かせず、断られます。
+- Deck の処理が作業と PR の状態から動かすもの：Todo から作業中、作業中から Preview、Issue の close・PR のマージで Done（`service/tracks/`）。
+
+GitHub Projects の Status は、Track の列を動かしません。
+
+## GitHub Projects との同期（`service/board_sync.rs`）
+
+- **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。
+- **GitHub で Status が変わったとき：** Track の列と違えば、Deck の値で Status を書き直します。ただし GitHub が Done のときは書き直しません。GitHub の「閉じたら Done」の自動化と、Deck が close を取得するまでの間で行き来しないためです。
+- **初めて見た項目：** Status を覚えるだけで、書き直しません。Deck の記録を作り直したときに、GitHub に残る列（復旧の手がかり）を上書きしないためです。書き込みを止めている間に見た値も同じです。そのため、Deck の Track と GitHub の Status が違ったまま残ることがあります。Deck が判断に使うのは Track の列です。
+- **開いた Issue の Status が Done：** 作業の列は Preview として読み、Done にしません（`deck-sources/src/github.rs`）。Done は close の事実からだけ来ます。Status だけで、後ろに並んだ Track が始まらないようにするためです。
+- **看板にない Issue：** 看板に足します。Track の列で足し、「見送り」ラベルの Issue は足しません（`board_sync/triage.rs`）。
+- **送れないとき：** 間隔を倍に延ばして再試行し、12 回で諦めます。諦めた待ちは取得元の状態に「再試行をやめた」と出し、最後の失敗から 1 日たったら積み直します。もう書くことがなければ（GitHub が同じ列か Done、Track をアーカイブした、看板に足す必要がなくなった）消します。
+- **書き込みを止めているとき**（`github_projects_write` が `false`）：何も書かず、書き直しも積みません。Status を読むだけです。
+
+## 復旧（GitHub から手で取り込む）
+
+Deck の記録を作り直したときなど、GitHub の看板のほうが正しいときは、管理者がずれを見て、選んだ Track だけを取り込みます。続けて同期はしません。
+
+1. `deck-cli board drift [--project <企画のID>]` で、ずれの一覧を見ます（`GET /v2/board/drift`、`board_sync/drift.rs`）。
+   - Status は、Deck が最後に取得して保存した値です。GitHub を新しく読みには行きません。サービスの起動のあと、すべての看板を最後に読めた時刻も出ます。
+   - GitHub の Done と、Done の Track は出しません。Done は Issue の close・PR のマージを取得して Deck が動かします。
+   - Deck の書き込みの待ちがある項目は出しません。送り終えていなければ GitHub はまだ古い値で、送るのを諦めた待ちでも、GitHub に残るのは Deck が書けなかった古い値のためです。
+   - 採用のラベルは、Track が Idea のときだけ Todo のずれとして出します。
+   - 1つの Track の項目が別々の列を示すときは、列ごとに1行です。
+2. 取り込む Track を選び、`deck-cli board take --track <Track の ID> [--column <列>]` で動かします。一覧を取り直してから、Track の列を変える API（`POST /v2/tracks/{track}`）を呼びます。一覧にない列には動かしません。`--column` を省けるのは、その Track のずれが1つのときだけです。途中で止まったら、同じ指定でもう一度送ります。取り込み済みの Track は、ずれがなくなっているので飛ばします。
+
+取り込みは Deck の操作として記録され、Track の列は GitHub にも書かれます。Todo に取り込むと、その Track は採用したことになります。
+
+## 決まり
+
+- **Issue を触る GitHub Actions の workflow を足しません。** 列の移動、採用、ラベルの付け外し、並べ替え、看板への追加は deck-service の処理で行います。CI、PR のラベル（`labeler.yml`）、develop 向け PR の自動マージ（`auto-merge.yml`）は Actions のままでかまいません。
+- GitHub Projects の組み込みの自動化（Workflows）で、Deck と重なるもの（看板に自動で足す、列を動かす）は切ります。「閉じたら Done」は Deck と同じ向きなので、残してもかまいません。
+- 1つの看板に書く Deck は1つだけにします。2つの Deck が同じ看板を書くと、互いの値を書き直し続けます。
+
+## 今の例外と残り
+
+- **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
+- **bot が自分で拾う条件：** 今は「採用」ラベルの Issue です。Deck の Todo 列の Track に変えます（#376）。それまでは、ラベルを付けた人が許可を出せます。
+- **採用ラベルの写し：** 採用したときに「採用」ラベルを付ける写しは、まだありません（#299 の残り）。
