@@ -197,7 +197,7 @@ fn answer(
             let arguments = &params["arguments"];
             let result = match caller {
                 Caller::Dot(coordinator) => call(service, coordinator, name, arguments),
-                Caller::Duet => duet_call(service, name, arguments),
+                Caller::Duet => duet_call(service, name, arguments, None),
             };
             let (text, is_error) = match result {
                 Ok(value) => (value.to_string(), false),
@@ -222,7 +222,7 @@ static LANES_SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     json!({
         "type": "array",
         "items": { "type": "string" },
-        "description": "作業で触る区画（企画のリポジトリの区画の表にある名前。例：tracks、api）。同じ区画の作業は同時に1つだけ走る。省くと Track の今の区画のまま",
+        "description": "作業で触る区画（企画のリポジトリの区画の表 docs/lanes.md にある名前。例：tracks、api）。同じ区画の作業は同時に1つだけ走る。省くと Track の今の区画のまま",
     })
 });
 
@@ -351,6 +351,7 @@ fn tools() -> Value {
         ask_user_tool(),
         supersede_asks_tool(),
         request_go_ahead_tool(),
+        post_to_gateway_tool(),
     ])
 }
 
@@ -398,6 +399,23 @@ fn request_go_ahead_tool() -> Value {
                 "reason": { "type": "string", "description": "進めたい作業と理由（利用者が読む）" },
             },
             "required": ["reason"],
+        },
+    })
+}
+
+/// `post_to_gateway` の説明。
+fn post_to_gateway_tool() -> Value {
+    json!({
+        "name": "post_to_gateway",
+        "description": "窓口（利用者が使うエージェント。Duet・Muse など）へ、質問（question）か報告（report）を残す。窓口は Deck の MCP 窓口の read_mailbox で読み、答えは「【ほかのエージェントの窓口から】」の発言で届く。迷ったときは質問を残し、返事を待たずに自分で決めて進める（決めたことは作業の PR の説明に書かせる）。Deck の状態は変えない。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": { "type": "string", "enum": ["question", "report"] },
+                "text": { "type": "string", "description": "本文（4000 文字まで）。質問なら、迷っている点と、返事がなければどう決めて進めるかを書く" },
+                "issue": { "type": "string", "description": "かかわる Issue（owner/repo#12）" },
+            },
+            "required": ["kind", "text"],
         },
     })
 }
@@ -559,7 +577,13 @@ fn invalid_argument(message: &str) -> ApiError {
     }
 }
 
-fn duet_call(service: &Arc<Service>, name: &str, arguments: &Value) -> Result<Value, ApiError> {
+/// 窓口のツールを呼ぶ。`from` は Deck の MCP 窓口の送り手の名前（手元の窓口なら `None`）。
+pub(crate) fn duet_call(
+    service: &Arc<Service>,
+    name: &str,
+    arguments: &Value,
+    from: Option<&str>,
+) -> Result<Value, ApiError> {
     let all = |_: &ProjectId| true;
     match name {
         "deck_state" => {
@@ -591,7 +615,7 @@ fn duet_call(service: &Arc<Service>, name: &str, arguments: &Value) -> Result<Va
                 (None, Some(project)) => DuetTarget::Project(ProjectId(project.into())),
                 _ => return Err(invalid_argument("dot か project のどちらか1つを指定する")),
             };
-            let sent = service.send_from_duet(&target, text)?;
+            let sent = service.send_from_duet(&target, text, from)?;
             Ok(json!({
                 "dot": sent.dot,
                 "session": sent.outcome.session,
@@ -740,6 +764,7 @@ fn call(
         "ask_user" => service.dot_ask(coordinator, arguments),
         "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
+        "post_to_gateway" => service.dot_post_to_gateway(coordinator, arguments),
         "create_track"
         | "move_track"
         | "start_track_session"

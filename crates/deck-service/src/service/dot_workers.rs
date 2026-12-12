@@ -806,7 +806,8 @@ impl Service {
         before: Option<u32>,
     ) -> Result<serde_json::Value, ApiError> {
         let scope = self.coordinator_scope(coordinator)?;
-        let found = self.session(session)?.session;
+        // ないセッションは、範囲を確かめる前に見つからないと返す。
+        self.session(session)?;
         if let Some(own) = &scope {
             let state = lock(&self.inner).store.state()?;
             let projects: Vec<Option<&ProjectId>> = state
@@ -820,6 +821,18 @@ impl Service {
                 return Err(not_found(session));
             }
         }
+        self.read_session_messages(session, limit, before)
+    }
+
+    /// セッションの最近の発言を、古い順に返す（dot の `read_session` と、窓口の `read_session`）。
+    /// 範囲は呼ぶ側が確かめる。
+    pub(crate) fn read_session_messages(
+        &self,
+        session: &SessionId,
+        limit: Option<u32>,
+        before: Option<u32>,
+    ) -> Result<serde_json::Value, ApiError> {
+        let found = self.session(session)?.session;
         let query = MessagePageQuery {
             before,
             after: None,

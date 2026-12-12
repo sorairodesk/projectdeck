@@ -40,7 +40,7 @@ mod attention_timeout;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod cloud;
-pub(crate) use cloud::is_cloud_ask;
+pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, TokenCheck,
@@ -58,7 +58,10 @@ mod dot_slack;
 pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
+mod drain;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
+pub(crate) use drain::draining_refusal;
+pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
 mod fix_loop;
 mod ideas;
@@ -260,6 +263,10 @@ pub struct Service {
     queue_dirty: AtomicBool,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
     queue_retry: Mutex<send_queue::QueueRetry>,
+    /// ドレインの期限（unix 秒）。0 はドレインしていない（`service/drain.rs`）。
+    drain_until: std::sync::atomic::AtomicI64,
+    /// ドレインの間にためた発言の数（順番待ちの ID を分ける）。
+    drain_held: std::sync::atomic::AtomicU64,
     /// `shutdown` の最中。止める途中の出来事は dot に知らせない（再起動後に失敗として知らせる）。
     pub(crate) stopping: AtomicBool,
     /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
@@ -659,6 +666,8 @@ impl Service {
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),
             queue_retry: Mutex::default(),
+            drain_until: std::sync::atomic::AtomicI64::new(0),
+            drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),

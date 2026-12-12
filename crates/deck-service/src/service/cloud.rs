@@ -49,9 +49,13 @@ use super::dot_writes::same_repo;
 use super::*;
 
 mod board;
+mod gateway;
+mod oauth;
 pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
+pub(crate) use gateway::{AGENT_TOKEN_PREFIX, gateway_text};
+pub(crate) use oauth::{OAuthError, OAuthWait};
 
 /// Track のトークンで使うツール。掲示板のトークンでは断る。
 const TRACK_TOOLS: [&str; 9] = [
@@ -174,6 +178,8 @@ pub struct CloudAccess {
     failures: Mutex<VecDeque<Instant>>,
     /// 掲示板（config.json の `cloud_mcp.board`）。
     board: Option<board::BoardRuntime>,
+    /// 窓口（`<data_dir>/gateway.json`）。
+    gateway: gateway::Gateway,
 }
 
 impl CloudAccess {
@@ -189,12 +195,14 @@ impl CloudAccess {
             Err(error) if error.kind() == io::ErrorKind::NotFound => CloudState::default(),
             Err(error) => return Err(error),
         };
+        let gateway = gateway::Gateway::open(state_file.with_file_name("gateway.json"))?;
         Ok(Self {
             state_file,
             docs_root,
             state: Mutex::new(state),
             failures: Mutex::new(VecDeque::new()),
             board: None,
+            gateway,
         })
     }
 
@@ -207,6 +215,16 @@ impl CloudAccess {
         let tmp = self.state_file.with_extension("json.tmp");
         write_private(&tmp, text.as_bytes()).map_err(internal)?;
         fs::rename(&tmp, &self.state_file).map_err(internal)
+    }
+
+    /// `Authorization` の値が窓口のトークンなら、送り手の名前を返す。違えば `None`（そのあと
+    /// [`Self::check_token`] で、Track・掲示板のトークンとして確かめ、失敗を数える）。
+    pub fn agent_token(&self, authorization: Option<&str>, now: Timestamp) -> Option<String> {
+        let token = authorization
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .map(str::trim)
+            .filter(|token| token.starts_with(gateway::AGENT_TOKEN_PREFIX))?;
+        self.gateway.agent_of(token, now)
     }
 
     /// `Authorization` の値を確かめる。
@@ -434,6 +452,15 @@ impl Service {
             .map_err(|_| "クラウド接続はもう設定してある".to_string())
     }
 
+    /// bot が承認なしに拾ってよい Issue の印のラベル。掲示板の `adopted_label`（省くと「採用」）。
+    pub(crate) fn pickup_label(&self) -> String {
+        self.cloud
+            .get()
+            .and_then(CloudAccess::adopted_label)
+            .unwrap_or(super::dot_writes::PICKUP_LABEL)
+            .to_owned()
+    }
+
     pub(crate) fn cloud_access(&self) -> Result<&CloudAccess, ApiError> {
         self.cloud
             .get()
@@ -473,6 +500,7 @@ impl Service {
             },
             "tracks": list,
             "board": self.cloud_board_status(access),
+            "agents": self.cloud_agents_status(access),
         }))
     }
 

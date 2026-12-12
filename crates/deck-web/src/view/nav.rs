@@ -361,7 +361,6 @@ pub fn MoreMenu(
             })}
             {menu_link(Tab::Reading, "reading", route::READING_HREF, "Issue と PR")}
             {menu_link(Tab::Models, "models", route::MODELS_HREF, "モデルと推論")}
-            {menu_link(Tab::Orca, "orca", route::ORCA_HREF, "Orca")}
             {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
         </section>
         <section>

@@ -15,6 +15,7 @@
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod base;
+mod check;
 mod dot;
 mod draft;
 pub mod fake;
@@ -30,6 +31,7 @@ mod spec;
 mod testing;
 
 pub use base::*;
+pub use check::*;
 pub use dot::*;
 pub use draft::*;
 pub use memory::{DotFiles, dot_dir_name};

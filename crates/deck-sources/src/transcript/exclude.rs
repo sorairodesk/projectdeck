@@ -1,14 +1,14 @@
 //! 表示から除く作業フォルダの範囲。見せたくない作業（業務用フォルダなど）の会話を出さないために、
 //! 設定で除く場所と名前を渡す。既定では何も除かない。
 //!
-//! 決まりは Orca の窓（[`OrcaPolicy`]）と同じにする。除くフォルダ、パスの要素に除く名前がある
+//! 決まりは [`PathPolicy`] を使う。除くフォルダ、パスの要素に除く名前がある
 //! フォルダ、元のリポジトリか remote が除く名前のもの、除くフォルダを中に含むフォルダ（ホーム
 //! そのものなど）を除く。判定で読むのは、作業フォルダの `.git` が指す場所と remote の設定だけである。
 //! 消えたフォルダは読めないので、リポジトリ名でも除けるようにしてある。
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::OrcaPolicy;
+use crate::PathPolicy;
 
 /// 除く範囲。`with_dirs` / `with_names` / `with_bots` で足していく。
 #[derive(Debug, Clone)]
@@ -17,7 +17,7 @@ pub struct Exclusions {
     dirs: Vec<PathBuf>,
     names: Vec<String>,
     bots: Vec<String>,
-    policy: OrcaPolicy,
+    policy: PathPolicy,
 }
 
 impl PartialEq for Exclusions {
@@ -31,14 +31,14 @@ impl Eq for Exclusions {}
 
 /// 許可の範囲は絞らず、除く決まりだけを使う。除くフォルダの名前も、パスの要素と
 /// remote の判定に使う。
-fn policy(home: &Path, dirs: &[PathBuf], names: &[String]) -> OrcaPolicy {
+fn policy(home: &Path, dirs: &[PathBuf], names: &[String]) -> PathPolicy {
     let mut excluded_names: Vec<String> = names.to_vec();
     for dir in dirs {
         if let Some(name) = dir.file_name().and_then(|name| name.to_str()) {
             excluded_names.push(name.to_owned());
         }
     }
-    OrcaPolicy::new(home, vec![PathBuf::from("/")], dirs.to_vec())
+    PathPolicy::new(home, vec![PathBuf::from("/")], dirs.to_vec())
         .with_excluded_names(excluded_names)
 }
 

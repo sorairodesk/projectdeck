@@ -5,7 +5,6 @@
 //! - [`router`]：HTTP の層（axum）。[`serve`] で待ち受ける。
 //! - [`spawn_background`]：出来事の取り出しと取得元の定期取得。
 //! - [`HostMonitor`]：サービスの PC の稼働状況（`GET /v2/host-status`）を、呼ばれたときに測る。
-//! - [`OrcaService`]：Orca の窓（`/v2/orca/*`、読み取りだけ）。[`router_with_orca`] で足す。
 //! - 本番の起動は `src/bin/deck-service.rs`。設定は [`FileConfig`]、作業フォルダは [`Workspaces`]。
 //! - 統括 dot（`/v2/coordinators`）は [`DotSettings`] で設定する。dot が Deck を読み書きする MCP は
 //!   [`mcp_router`] を loopback で待ち受ける。書き込みの承認は `POST /v2/dot-approvals` で設定する。
@@ -36,7 +35,6 @@ mod limits;
 mod mcp;
 mod mcp_usage;
 mod media;
-mod orca;
 mod progress;
 mod service;
 mod tunnel;
@@ -51,9 +49,8 @@ pub use base::*;
 pub use client_addr::{ClientAddr, ClientAddressListener, LINE_TIMEOUT, PROXY_V1_FEATURE};
 pub use cloud::{CLOUD_MCP_PATH, cloud_router};
 pub use config::{
-    BoardSettings, CloudMcpConfig, CoordinatorSettings, DEFAULT_ORCA_PROGRAM, DeviceConfig,
-    DuetGatewayConfig, FileConfig, MergeQueueSettings, OrcaSettings, ProjectSettings,
-    TailscaleIdentityConfig,
+    BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
+    FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
 };
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
@@ -64,10 +61,9 @@ pub use duet::{
     DuetGatewaySettings,
 };
 pub use host_status::{HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe};
-pub use http::{router, router_with_orca, router_with_web, serve, spawn_background};
+pub use http::{router, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
 pub use mcp_usage::MCP_USAGE_PATH;
-pub use orca::OrcaService;
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
@@ -75,6 +71,7 @@ pub use service::{
 };
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
+pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
