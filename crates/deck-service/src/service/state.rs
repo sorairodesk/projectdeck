@@ -52,7 +52,12 @@ impl Service {
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);
         merge_queue.extend(finished);
-        let pr_reviews = merge_queue::visible_reviews(std::mem::take(&mut state.pr_reviews));
+        let pr_reviews =
+            merge_queue::visible_reviews(std::mem::take(&mut state.pr_reviews), |pr| {
+                self.merge_queue
+                    .get()
+                    .is_some_and(|queue| queue.is_open_pr(pr))
+            });
         let Inner { store, said, .. } = &mut *inner;
         let said = said.said(&**store, &state.sessions);
         Ok(StateSnapshot {

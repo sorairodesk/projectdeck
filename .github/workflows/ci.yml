@@ -41,6 +41,11 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
+    # 警告（使われなくなったクレートなど）があると、結果を check run として書く。書く権限がないと
+    # 脆弱性がなくても落ちる。
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - name: 依存の脆弱性チェック

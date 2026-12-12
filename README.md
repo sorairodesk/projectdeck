@@ -288,7 +288,7 @@ tailnet の中のブラウザからは、トークンを入れずに Tailscale �
 
 クラウドのエージェント向けの MCP（`cloud_mcp`）は、これとは別のトークン（画面の「クラウド接続」で発行）で守っています。
 
-Duet・Muse など利用者が許可したエージェントが bot と話す窓口も `/mcp-cloud` にあり、送り手ごとのトークンで入ります。bot が指示として扱うものと拾う Issue の決まりも含めて、[docs/bot-gateway.md](docs/bot-gateway.md) にあります。
+Duet・Muse など利用者が許可したエージェントが bot と話す窓口も `/mcp-cloud` にあり、送り手ごとのトークンで入ります。bot が指示として扱うものと拾う Issue の決まりも含めて、[docs/bot-gateway.md](docs/bot-gateway.md) にあります。GitHub とどちらが何を決めるかと、何が実装の許可になるかは [docs/trust-model.md](docs/trust-model.md) にあります。
 
 掲示板（`cloud_mcp.board`）の対象は `repo`（`owner/name`）の1リポジトリだけで、コードに決め打ちのリポジトリはありません。クラウドのエージェントが Issue を作るときに付けてよいラベルは `labels` の許可リストだけ（省くと付けられない）で、見直しと利用者だけが付けるラベルの名前は `confirmed_label`・`adopted_label`（省くと `確認済み`・`採用`）、見直しで外す候補のラベルは `candidate_label`（省くと `候補`）で変えられます。
 

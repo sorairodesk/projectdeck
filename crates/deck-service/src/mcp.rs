@@ -222,7 +222,7 @@ static LANES_SCHEMA: std::sync::LazyLock<Value> = std::sync::LazyLock::new(|| {
     json!({
         "type": "array",
         "items": { "type": "string" },
-        "description": "作業で触る区画（企画のリポジトリの区画の表にある名前。例：tracks、api）。同じ区画の作業は同時に1つだけ走る。省くと Track の今の区画のまま",
+        "description": "作業で触る区画（企画のリポジトリの区画の表 docs/lanes.md にある名前。例：tracks、api）。同じ区画の作業は同時に1つだけ走る。省くと Track の今の区画のまま",
     })
 });
 
