@@ -3,6 +3,7 @@
 mod agent_config;
 mod board;
 mod coordinator;
+mod harness;
 mod read;
 mod schema;
 mod send_queue;

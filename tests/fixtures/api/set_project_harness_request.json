@@ -1,0 +1,8 @@
+{
+  "harness": {
+    "name": "hackathon",
+    "repo": "skills"
+  },
+  "idempotency_key": "9b2d6c1e-harness-0001",
+  "project": "project-deck"
+}

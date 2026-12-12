@@ -421,6 +421,20 @@ pub trait AgentConfigStore {
     ) -> Result<(), StoreError>;
 }
 
+/// 企画ごとに選んだハーネス（#296、`docs/harness.md`）。選んでいない企画は記録しない（組み込みで動く）。
+/// 画面に出る一覧（`StateSnapshot`）には入らないので、`rev` を進めない。
+pub trait HarnessStore {
+    /// 企画ごとの選択（企画の ID の順）。
+    fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError>;
+    /// 企画のハーネスを選ぶ。`None` は選択を消す（組み込みに戻す）。
+    fn set_project_harness(
+        &mut self,
+        project: &deck_api::ProjectId,
+        harness: Option<&deck_api::HarnessRef>,
+        at: Timestamp,
+    ) -> Result<(), StoreError>;
+}
+
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreWrite {
@@ -445,7 +459,13 @@ pub struct StoreWrite {
 /// 別々に書くと、その間でサービスが落ちたときに、鍵だけ残って列の変更が GitHub に届かなかったり、
 /// 同じ鍵の再送をもう一度処理したりする。
 pub trait DeckStore:
-    CoordinatorStore + BoardSyncStore + UiPickStore + SendQueueStore + AgentConfigStore + Send
+    CoordinatorStore
+    + BoardSyncStore
+    + UiPickStore
+    + SendQueueStore
+    + AgentConfigStore
+    + HarnessStore
+    + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
     /// 応答を記録する。最後の `rev` を返す。途中で失敗したら何も記録しない。

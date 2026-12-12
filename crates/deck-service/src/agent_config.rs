@@ -259,6 +259,8 @@ pub struct AgentPlugins {
     dir: Option<PathBuf>,
     /// 設定の順の別リポジトリ（プラグインか skill を書いたものだけ）。
     repos: Vec<RepoUse>,
+    /// 設定の順の、すべての別リポジトリの名前（ハーネスを探す先。docs/harness.md）。
+    names: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +311,7 @@ impl UsedAgentConfig {
 
 impl AgentPlugins {
     pub fn new(dir: Option<PathBuf>, repos: &[AgentRepoConfig]) -> Self {
+        let names = repos.iter().map(|repo| repo.name.clone()).collect();
         let repos = repos
             .iter()
             .filter(|repo| !repo.plugins.is_empty() || !repo.skills.is_empty())
@@ -318,11 +321,74 @@ impl AgentPlugins {
                 skills: repo.skills.clone(),
             })
             .collect();
-        Self { dir, repos }
+        Self { dir, repos, names }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.dir.is_none() || self.repos.is_empty()
+        self.dir.is_none() || self.names.is_empty()
+    }
+
+    /// 今選べるハーネス：各別リポジトリの今の `current` の `harnesses/` にあって、読めて決まりを守るもの
+    /// （設定の順、その中は名前の順）。`current` がない・`harnesses/` が決まりを守らない別リポジトリは
+    /// 出さず、ログに名前だけを出す。
+    pub fn harness_choices(&self) -> Vec<deck_api::HarnessChoice> {
+        let Some(dir) = &self.dir else {
+            return Vec::new();
+        };
+        let mut choices = Vec::new();
+        for repo in &self.names {
+            let found = current_commit(&dir.join(repo))
+                .map_err(str::to_string)
+                .and_then(|(commit, commit_dir)| {
+                    let names = crate::harness::check_harnesses(&commit_dir)?;
+                    names
+                        .iter()
+                        .map(|name| crate::harness::load_harness(&commit_dir, name))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(|loaded| (commit, loaded))
+                });
+            match found {
+                Ok((commit, loaded)) => {
+                    choices.extend(loaded.into_iter().map(|harness| deck_api::HarnessChoice {
+                        harness: deck_api::HarnessRef {
+                            repo: repo.clone(),
+                            name: harness.name,
+                        },
+                        commit: commit.clone(),
+                        description: harness.description,
+                    }))
+                }
+                Err(reason) if reason == "current がない" || reason == "置き場所がない" =>
+                    {}
+                Err(reason) => {
+                    eprintln!(
+                        "deck-service: AI の構成 {repo} のハーネスを選べるものに出さない（{reason}）"
+                    )
+                }
+            }
+        }
+        choices
+    }
+
+    /// 選んだハーネスを、今の `current` で読む。読めなければ理由を返す（その企画の作業は始めない）。
+    pub fn load_harness(
+        &self,
+        harness: &deck_api::HarnessRef,
+    ) -> Result<(UsedAgentConfig, crate::LoadedHarness), String> {
+        let dir = self.dir.as_ref().ok_or("AI の構成の置き場所がない")?;
+        if !self.names.contains(&harness.repo) {
+            return Err(format!("設定にない別リポジトリ: {}", harness.repo));
+        }
+        let (commit, commit_dir) =
+            current_commit(&dir.join(&harness.repo)).map_err(str::to_string)?;
+        let loaded = crate::harness::load_harness(&commit_dir, &harness.name)?;
+        Ok((
+            UsedAgentConfig {
+                name: harness.repo.clone(),
+                commit,
+            },
+            loaded,
+        ))
     }
 
     /// 企画 `project` のプラグインを、今の `current` で解く。用意がない別リポジトリ（`current` がない、
