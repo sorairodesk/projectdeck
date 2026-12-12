@@ -50,16 +50,8 @@ impl Service {
         if key.0.is_empty() || key.0.chars().count() > KEY_MAX_CHARS {
             return Err(invalid("idempotency_key は 1〜200 文字にする"));
         }
-        let text = request.text.replace("\r\n", "\n");
-        let text = text.trim();
-        if text.is_empty() || text.chars().count() > IDEA_TEXT_MAX_CHARS {
-            return Err(invalid(format!(
-                "Idea の本文は 1〜{IDEA_TEXT_MAX_CHARS} 文字にする"
-            )));
-        }
-        if has_control(text) {
-            return Err(invalid("Idea の本文に制御文字は入れられない"));
-        }
+        let text = check_idea_text(&request.text)?;
+        let text = text.as_str();
         let target = match (&request.project, &request.repo) {
             (Some(project), repo) => Some(
                 self.issues
@@ -75,6 +67,52 @@ impl Service {
         if created {
             self.draft_later(record.idea.id.clone(), record.idea.text.clone(), true);
         }
+        Ok(record.idea)
+    }
+
+    /// Issue の作成を始める前の Idea の本文を書き直し、下書きを作り直す。作り直した下書きは、
+    /// 自動の設定の企画でも Issue にしない（画面で確かめてから作る）。
+    pub fn update_idea(
+        self: &Arc<Self>,
+        id: &IdeaId,
+        request: UpdateIdeaRequest,
+    ) -> Result<Idea, ApiError> {
+        let text = check_idea_text(&request.text)?;
+        let _one_at_a_time = lock(&self.promotion);
+        let mut record = self.idea_record(id)?;
+        if record.idea.state != IdeaState::Saved {
+            return Err(conflict(
+                "Issue の作成を始めた Idea の本文は直せない（Issue の方を直す）",
+            ));
+        }
+        if record.idea.text == text {
+            return Ok(record.idea);
+        }
+        record.idea.text = text.clone();
+        record.idea.draft = Some(IdeaDraft::Pending);
+        record.idea.error = None;
+        self.save_idea(&record)?;
+        self.draft_later(id.clone(), text, false);
+        Ok(record.idea)
+    }
+
+    /// 一覧から消す（ファイルは `.deleted/` に移す）。作った Issue は GitHub に残す。Issue の作成の
+    /// 途中で消すと、作れたか分からない Issue を引き取れなくなるので断る。
+    pub fn delete_idea(&self, id: &IdeaId) -> Result<Idea, ApiError> {
+        let _one_at_a_time = lock(&self.promotion);
+        let record = self.idea_record(id)?;
+        if matches!(
+            record.idea.state,
+            IdeaState::Creating | IdeaState::ColumnPending
+        ) {
+            return Err(conflict(
+                "Issue の作成の途中の Idea は消せない（Issue にし終えてから消す）",
+            ));
+        }
+        lock(&self.ideas).delete(id).map_err(|error| match error {
+            StoreError::NotFound => not_found(format!("Idea {id}")),
+            other => idea_error(other),
+        })?;
         Ok(record.idea)
     }
 
@@ -154,7 +192,7 @@ impl Service {
                 let _one_at_a_time = lock(&service.drafting);
                 service.drafter.draft(&text)
             };
-            if let Err(error) = service.finish_draft(&id, drafted, auto) {
+            if let Err(error) = service.finish_draft(&id, &text, drafted, auto) {
                 eprintln!(
                     "deck-service: Idea {id} の下書きを反映できない: {}",
                     error.message
@@ -163,9 +201,12 @@ impl Service {
         });
     }
 
+    /// `text` は下書きのもとにした本文。そのあと本文が直されたか Idea が消されたら、何もしない
+    /// （直したときに作り始めた下書きが反映する）。
     fn finish_draft(
         &self,
         id: &IdeaId,
+        text: &str,
         drafted: Result<IssueText, AgentError>,
         auto: bool,
     ) -> Result<(), ApiError> {
@@ -173,7 +214,11 @@ impl Service {
             .map_err(|error| error.to_string())
             .and_then(|text| check_issue_text(text).map_err(|error| error.message));
         let _one_at_a_time = lock(&self.promotion);
-        let mut record = self.idea_record(id)?;
+        let mut record = match lock(&self.ideas).get(id) {
+            Ok(record) if record.idea.text == text => record,
+            Ok(_) | Err(StoreError::NotFound) => return Ok(()),
+            Err(error) => return Err(idea_error(error)),
+        };
         // 自動で作るかは、下書きを見せる前に決める。見せたあとに読むと、下書きができてから変えた
         // 設定で Issue を作ってしまう。
         let auto = match (auto, &record.idea.target) {
@@ -427,6 +472,21 @@ fn stable_hash(parts: &[&str]) -> u64 {
 }
 
 /// 改行とタブのほかの制御文字があるか。
+/// Idea の本文の形を整えて確かめる（改行を `\n` にそろえ、前後の空白を除く）。
+fn check_idea_text(text: &str) -> Result<String, ApiError> {
+    let text = text.replace("\r\n", "\n");
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > IDEA_TEXT_MAX_CHARS {
+        return Err(invalid(format!(
+            "Idea の本文は 1〜{IDEA_TEXT_MAX_CHARS} 文字にする"
+        )));
+    }
+    if has_control(text) {
+        return Err(invalid("Idea の本文に制御文字は入れられない"));
+    }
+    Ok(text.into())
+}
+
 fn has_control(text: &str) -> bool {
     text.chars()
         .any(|c| c.is_control() && c != '\n' && c != '\t')

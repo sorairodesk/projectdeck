@@ -68,6 +68,34 @@ pub fn state_label(state: IdeaState) -> &'static str {
     }
 }
 
+/// 本文を直せるか（#348）。Issue の作成を始めたあとは、Issue の方を直す。
+pub fn can_edit(state: IdeaState) -> bool {
+    state == IdeaState::Saved
+}
+
+/// 一覧から消せるか（#348）。Issue の作成の途中は、作った Issue と食い違わないように消せない。
+pub fn can_delete(state: IdeaState) -> bool {
+    !matches!(state, IdeaState::Creating | IdeaState::ColumnPending)
+}
+
+/// 直した本文。前と同じなら `None`（送らずに閉じる）。送れないときは、画面に出す理由を返す。
+pub fn edited_text(raw: &str, current: &str) -> Result<Option<String>, String> {
+    let text = input_text(raw)?;
+    Ok((text != normalize(current)).then_some(text))
+}
+
+/// 消す前の確かめの文。消したあとどうなるかを、Issue の有無で言い分ける。
+pub fn delete_note(state: IdeaState) -> &'static str {
+    match state {
+        IdeaState::Promoted => {
+            "一覧から消します。作った Issue は GitHub に残ります。消した Idea はサービスの保存先に残り、手で戻せます。"
+        }
+        _ => {
+            "一覧から消します。作りかけの下書きも消えます。消した Idea はサービスの保存先に残り、手で戻せます。"
+        }
+    }
+}
+
 /// Idea 1件で次にできること。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NextStep {
@@ -719,5 +747,27 @@ mod tests {
         );
         assert_eq!(blocked_reason(&choices, "one", ""), None);
         assert_eq!(blocked_reason(&choices, "two", "o/b"), None);
+    }
+
+    #[test]
+    fn edit_and_delete_follow_the_state() {
+        assert!(can_edit(IdeaState::Saved));
+        assert!(!can_edit(IdeaState::Creating));
+        assert!(!can_edit(IdeaState::Promoted));
+        assert!(can_delete(IdeaState::Saved));
+        assert!(can_delete(IdeaState::Promoted));
+        assert!(!can_delete(IdeaState::Creating));
+        assert!(!can_delete(IdeaState::ColumnPending));
+        assert!(delete_note(IdeaState::Promoted).contains("GitHub に残ります"));
+        assert!(delete_note(IdeaState::Saved).contains("下書き"));
+    }
+
+    #[test]
+    fn edited_text_skips_unchanged_and_checks_the_input() {
+        assert_eq!(edited_text("  同じ\r\n", "同じ"), Ok(None));
+        assert_eq!(edited_text("新しい", "古い"), Ok(Some("新しい".to_owned())));
+        assert!(edited_text("   ", "古い").is_err());
+        let long = "あ".repeat(IDEA_TEXT_MAX_CHARS + 1);
+        assert!(edited_text(&long, "古い").is_err());
     }
 }

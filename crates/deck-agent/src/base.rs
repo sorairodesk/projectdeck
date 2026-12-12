@@ -90,6 +90,12 @@ pub struct LaunchSpec {
     /// 起動のときに checkout しているのがこのブランチのときだけ使う（[`crate::launch_push_branch`]）。
     /// `None` なら push はいつも確認する。別の端末で動くセッションでは使わない。
     pub push_branch: Option<String>,
+    /// 作業用のセッションにだけ `--plugin-dir` で渡すプラグインのフォルダ（絶対パス）。AI の構成
+    /// （docs/agent-config.md）の commit ごとのフォルダの中を指す。呼ぶ側が起動の時点の `current` を
+    /// 実際のフォルダに解いて渡すので、起動のあとに `current` が変わっても、このセッションの skill は
+    /// 変わらない。会話用と統括 dot（skill を読まない）と、別の端末で動くセッション（パスがその端末にない）
+    /// には渡さない。
+    pub plugin_dirs: Vec<PathBuf>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は

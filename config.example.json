@@ -144,6 +144,7 @@
         ],
         "check_minutes": 60
     },
+    "agent_config_dir": "/home/me/.local/share/projectdeck-deploy/agent-config",
     "agent_repos": [
         {
             "name": "skills",

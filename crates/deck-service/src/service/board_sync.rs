@@ -277,7 +277,10 @@ impl Service {
         }
         let mut events = Vec::new();
         if track.column != column {
+            let before = track.column;
             track.column = column;
+            // GitHub Projects で Done から出したのも、手の判断として見直しで戻さない。
+            super::tracks::mark_manual_move(before, &mut track);
             track.updated_at = at;
             events = batch(inner, at, vec![DeckEvent::TrackUpdated(track)])?;
         }

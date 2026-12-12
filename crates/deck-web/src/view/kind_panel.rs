@@ -22,6 +22,8 @@ pub fn KindPanel(
     let snapshot = shared.snapshot;
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    // 選ぶたびに保存するので、保存できたことを文字で返す（#360）。
+    let saved = RwSignal::new(false);
     let key = project.0.clone();
     let project = StoredValue::new(project);
 
@@ -41,14 +43,18 @@ pub fn KindPanel(
                 let project = project.get_value();
                 busy.set(true);
                 error.set(None);
+                saved.set(false);
                 spawn_local(async move {
                     match client::set_project_kinds(&project, next).await {
                         // 出来事のストリームを待たずに、応答を画面に当てる。
-                        Ok(updated) => snapshot.update(|s| {
-                            if let Some(s) = s {
-                                deck::put_project(s, updated);
-                            }
-                        }),
+                        Ok(updated) => {
+                            snapshot.update(|s| {
+                                if let Some(s) = s {
+                                    deck::put_project(s, updated);
+                                }
+                            });
+                            saved.set(true);
+                        }
                         Err(failure) => error.set(Some(failure.to_string())),
                     }
                     busy.set(false);
@@ -73,6 +79,7 @@ pub fn KindPanel(
             <summary>"種類のタグ"</summary>
             <div class="actions">{choices}</div>
             <p class="hint">"企画の色が決まる。基板実装を付けると、ハードを伴うも付く"</p>
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
             {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </details>
     }

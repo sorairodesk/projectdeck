@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use deck_api::{
     AnswerRequest, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    IdempotencyKey, PermissionRequest,
+    AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -716,6 +716,17 @@ pub fn receipt_failed_text(ask: &str, message: &str) -> String {
     format!("「{ask}」への答えは届いていません：{message}")
 }
 
+/// 閉じた判断待ちの札。済んだことを、暗くする代わりに言葉で出す。`ok` は利用者（か設定）が答えたもの。
+pub fn resolved_label(item: &AttentionItem) -> (&'static str, bool) {
+    match (item.resolution, item.status) {
+        (Some(AttentionResolution::Superseded), _) => ("失効", false),
+        (Some(AttentionResolution::Expired), _) => ("期限切れ", false),
+        _ if item.is_by_policy() => ("自動で回答", true),
+        (None, AttentionStatus::Dismissed) => ("取り下げ", false),
+        _ => ("回答済み", true),
+    }
+}
+
 /// 回答の知らせに出す、答えの要約の長さの上限（文字）。
 const RECEIPT_SUMMARY_CHARS: usize = 40;
 
@@ -797,6 +808,23 @@ mod tests {
             receipt_failed_text("問い", "もう閉じています"),
             "「問い」への答えは届いていません：もう閉じています"
         );
+    }
+
+    #[test]
+    fn resolved_label_says_how_it_closed() {
+        let mut closed = item(&["A"], false, None);
+        closed.status = AttentionStatus::Answered;
+        assert_eq!(resolved_label(&closed), ("回答済み", true));
+        closed.by_policy = Some(true);
+        assert_eq!(resolved_label(&closed), ("自動で回答", true));
+        closed.by_policy = None;
+        closed.resolution = Some(AttentionResolution::Expired);
+        assert_eq!(resolved_label(&closed), ("期限切れ", false));
+        closed.status = AttentionStatus::Dismissed;
+        closed.resolution = Some(AttentionResolution::Superseded);
+        assert_eq!(resolved_label(&closed), ("失効", false));
+        closed.resolution = None;
+        assert_eq!(resolved_label(&closed), ("取り下げ", false));
     }
 
     #[test]
