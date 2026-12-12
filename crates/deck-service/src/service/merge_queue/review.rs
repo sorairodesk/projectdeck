@@ -495,11 +495,29 @@ impl Service {
 
     /// 企画のレビューの決まり：AI の構成（`agent_repos` の `skills` の `review`）の今の `current` の、
     /// skill の本文のファイル。用意がなければ空（組み込みの指示だけで読む）。
+    /// 独立レビューの指示の後ろに足すもの：AI の構成の決まり（設定の `skills` の `review`）と、企画が
+    /// 選んだハーネスの `review.append`。ハーネスを読めないときは、組み込みと設定の決まりだけで
+    /// レビューを続ける（マージキューを止めない。作業セッションはその企画では始まらない）。
     fn review_guide(&self, project: &ProjectId) -> crate::ResolvedReview {
-        self.agent_plugins
+        let mut guide = self
+            .agent_plugins
             .get()
             .map(|plugins| plugins.resolve_review(&project.0))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        match self.project_harness(project) {
+            Ok(Some(harness)) => {
+                if let Some(append) = harness.harness.review_append {
+                    guide.files.push(append);
+                    guide.used.push(harness.used);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "deck-service: レビューにハーネスの決まりを足さない: {}",
+                error.message
+            ),
+        }
+        guide
     }
 
     /// 記録が途中の件を1つ進める。

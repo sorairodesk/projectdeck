@@ -188,7 +188,10 @@ impl Service {
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
         spec.effort = own.effort.or(project.effort);
         spec.prior_usage = prior_usage;
-        let session = self.launch(runtime, spec, vec![target], own)?.session.id;
+        let session = self
+            .launch(runtime, spec, vec![target], own, None)?
+            .session
+            .id;
         let event = DeckEvent::ThreadSessionStarted(ThreadSession {
             thread: page.id.clone(),
             session: session.clone(),

@@ -30,6 +30,7 @@ mod coordinator;
 mod devices;
 mod doctor;
 mod duet;
+mod harness;
 mod host_status;
 mod http;
 mod limits;
@@ -58,6 +59,9 @@ pub use config::{
 };
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
+pub use harness::{
+    HARNESS_FEATURE, HarnessFile, LoadedHarness, check_harnesses, harness_schema, load_harness,
+};
 // 起動の前に、危ない設定の組み合わせを調べる。
 pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{

@@ -1,7 +1,7 @@
 //! テスト用のメモリ上の保存。deck-service の担当が、SQLite の実装を待たずにテストするために使う。
 //! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use deck_api::{
     ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
@@ -13,9 +13,9 @@ use deck_api::{
 
 use crate::{
     AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
-    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, IdempotentResponse,
-    OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord, SendQueueStore, StoreError,
-    StoreWrite, StoredState, TimelineScope, UiPickStore,
+    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
+    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
+    SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope, UiPickStore,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -42,6 +42,7 @@ pub struct MemoryStore {
     /// 足した順。
     send_queue: Vec<QueuedRecord>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
+    project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
 }
 
 impl MemoryStore {
@@ -458,6 +459,36 @@ impl AgentConfigStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.agent_config_uses
             .extend(uses.iter().map(|used| (session.clone(), used.clone())));
+        Ok(())
+    }
+}
+
+impl HarnessStore for MemoryStore {
+    fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
+        Ok(self.project_harnesses.values().cloned().collect())
+    }
+
+    fn set_project_harness(
+        &mut self,
+        project: &ProjectId,
+        harness: Option<&deck_api::HarnessRef>,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        match harness {
+            Some(harness) => {
+                self.project_harnesses.insert(
+                    project.clone(),
+                    deck_api::ProjectHarness {
+                        project: project.clone(),
+                        harness: harness.clone(),
+                        updated_at: at,
+                    },
+                );
+            }
+            None => {
+                self.project_harnesses.remove(project);
+            }
+        }
         Ok(())
     }
 }

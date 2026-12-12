@@ -20,6 +20,7 @@ serde.workspace = true
 # クラウド接続のトークンと書類の版を、ハッシュで持つ。
 sha2 = "0.10"
 serde_json.workspace = true
+schemars.workspace = true
 # 稼働状況の画面（`GET /v2/host-status`）：CPU・メモリ・ディスク・温度と、プロセスごとの使用量を読む。
 # Linux の /proc と /sys を自分で読むより、Mac で開発用に動かしたときも同じ値が取れるため。
 sysinfo = { version = "0.40", default-features = false, features = ["component", "disk", "system"] }

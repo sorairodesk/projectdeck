@@ -55,6 +55,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     // MARK: - settings
     case getAgentDefaults
     case setAgentSettings
+    case getHarnesses
+    case setProjectHarness
 
     // MARK: - reports
     case listProgress
@@ -178,6 +180,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - settings
         case .getAgentDefaults: return "get_agent_defaults"
         case .setAgentSettings: return "set_agent_settings"
+        case .getHarnesses: return "get_harnesses"
+        case .setProjectHarness: return "set_project_harness"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
@@ -303,6 +307,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - settings
         case .getAgentDefaults: return "GET"
         case .setAgentSettings: return "POST"
+        case .getHarnesses: return "GET"
+        case .setProjectHarness: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
@@ -429,6 +435,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - settings
         case .getAgentDefaults: return "/v2/agent-defaults"
         case .setAgentSettings: return "/v2/agent-settings"
+        case .getHarnesses: return "/v2/harnesses"
+        case .setProjectHarness: return "/v2/project-harness"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"

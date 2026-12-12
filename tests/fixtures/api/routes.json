@@ -206,6 +206,16 @@
   },
   {
     "method": "GET",
+    "name": "get_harnesses",
+    "path": "/v2/harnesses"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_harness",
+    "path": "/v2/project-harness"
+  },
+  {
+    "method": "GET",
     "name": "list_progress",
     "path": "/v2/projects/{project}/progress"
   },

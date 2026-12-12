@@ -1,0 +1,22 @@
+{
+  "choices": [
+    {
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "description": "ハッカソン用",
+      "harness": {
+        "name": "hackathon",
+        "repo": "skills"
+      }
+    }
+  ],
+  "selected": [
+    {
+      "harness": {
+        "name": "hackathon",
+        "repo": "skills"
+      },
+      "project": "project-deck",
+      "updated_at": "2026-12-01T09:30:00Z"
+    }
+  ]
+}

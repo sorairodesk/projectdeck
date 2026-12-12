@@ -109,7 +109,13 @@ impl Service {
             spec.env = self.gh_env_of_session(id);
         }
         // 起こし直すときも、その時点の current を渡す（前の起動と commit が変わることがある）。
-        let used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
+        let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
+        // 企画が選んだハーネスも、その時点の current で重ねる。読めなければ起こし直さない。
+        let targets = self.targets_of_session(id);
+        if let Some(harness) = self.work_harness(role, spec.remote.is_some(), &targets)? {
+            super::harness::apply_harness(&mut spec, &harness);
+            used.push(harness.used);
+        }
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);

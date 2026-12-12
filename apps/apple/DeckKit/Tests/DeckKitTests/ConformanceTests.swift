@@ -28,6 +28,8 @@ final class ConformanceTests: XCTestCase {
         case "set_agent_settings_request": try roundTrip(SetAgentSettingsRequest.self, name)
         case "agent_settings": try roundTrip(AgentSettings.self, name)
         case "agent_defaults": try roundTrip(AgentDefaults.self, name)
+        case "harnesses_response": try roundTrip(HarnessesResponse.self, name)
+        case "set_project_harness_request": try roundTrip(SetProjectHarnessRequest.self, name)
         case "set_dot_approval_request": try roundTrip(SetDotApprovalRequest.self, name)
         case "dot_approval": try roundTrip(DotApproval.self, name)
         case "fork_session_request": try roundTrip(ForkSessionRequest.self, name)
