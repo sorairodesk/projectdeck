@@ -39,6 +39,18 @@ lane_routes! {
         /// 上限で切ったところは `truncated` で示す。サービスの PC の worktree だけを読み、ほかの端末で
         /// 動くセッション、会話用・統括のセッション、観測しているだけのセッションには `forbidden`。
         GetSessionDiff = (Get, "/v2/sessions/{session}/diff", "get_session_diff"),
+        /// → [`crate::CheckpointList`]。作業のチェックポイント（`checkpoint.rs` の先頭の説明）の一覧。
+        /// 新しい順で、ref と残したときの記録だけを読む（worktree は読まない）。使えるセッションは
+        /// [`SessionRoute::GetSessionDiff`] と同じ（ほかは `forbidden`）。
+        ListCheckpoints = (Get, "/v2/sessions/{session}/checkpoints", "list_checkpoints"),
+        /// [`crate::CreateCheckpointRequest`] → [`crate::Checkpoint`]。今の worktree のファイルを残す。
+        /// 利用者の索引・`HEAD`・ブランチには触らない。
+        CreateCheckpoint = (Post, "/v2/sessions/{session}/checkpoints", "create_checkpoint"),
+        /// [`crate::RestoreCheckpointRequest`] → [`crate::RestoreCheckpointOutcome`]。worktree のファイルを
+        /// チェックポイントの時点へ戻す（先に今の状態を「戻す前」として残す）。会話・`HEAD`・ブランチは
+        /// 戻さない。作業中のセッションには `conflict`、`confirm` が `true` でなければ `invalid`、git が
+        /// 無視するファイルとぶつかるときも `conflict`（何も書き換えない）。
+        RestoreCheckpoint = (Post, "/v2/sessions/{session}/checkpoints/{checkpoint}/restore", "restore_checkpoint"),
         /// [`crate::BindingRequest`] → [`crate::WorkBinding`]。既存のセッション（観測しているだけのものも）を
         /// 企画・作業に紐づける。
         AddBinding = (Post, "/v2/bindings", "add_binding"),

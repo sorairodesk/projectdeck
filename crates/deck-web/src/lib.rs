@@ -13,6 +13,7 @@ pub mod bot_cards;
 pub mod cache;
 pub mod cards;
 pub mod chat;
+pub mod checkpoint;
 pub mod choices;
 pub mod cloud;
 pub mod composer;

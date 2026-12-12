@@ -378,6 +378,9 @@ impl Service {
                 && !is_ended(s.state)
         });
         if let Some(session) = running {
+            if let Err(error) = self.ensure_not_restoring(&session.id) {
+                return failed(error.message);
+            }
             return match runtime.send(&session.id, &prompt) {
                 Ok(_) => {
                     self.assign_project_dot(&session.id, &track.project);

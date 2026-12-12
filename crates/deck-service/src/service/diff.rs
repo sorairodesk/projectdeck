@@ -44,13 +44,20 @@ impl Service {
         self.diff_reads.clone()
     }
 
-    /// Deck が持つ作業用のセッションの worktree の変更。サービスの PC の worktree だけを読む。
-    pub fn session_diff(&self, id: &SessionId) -> Result<SessionDiff, ApiError> {
+    /// Deck が持つ作業用のセッションの worktree の一番上（実体のパス）と、読んでよい場所。変更（diff）と
+    /// チェックポイントが使う。`what` は断るときの文に入れる、できること（「変更を見られる」など）。
+    pub(super) fn work_dir(
+        &self,
+        id: &SessionId,
+        what: &str,
+    ) -> Result<(PathBuf, &DiffPlaces), ApiError> {
         let session = self.owned_session(id)?;
         if session.role != Some(SessionRole::Work) {
             return Err(api_error(
                 ApiErrorKind::Forbidden,
-                "変更を見られるのは作業用のセッションだけ（会話用・統括のセッションには worktree がない）",
+                format!(
+                    "{what}のは作業用のセッションだけ（会話用・統括のセッションには worktree がない）"
+                ),
             ));
         }
         let remote = self
@@ -61,7 +68,7 @@ impl Service {
             return Err(api_error(
                 ApiErrorKind::Forbidden,
                 format!(
-                    "別の端末（{}）で動く作業の変更は、まだ見られない",
+                    "別の端末（{}）で動く作業は、まだ{what}ようになっていない",
                     session.host.0
                 ),
             ));
@@ -91,6 +98,12 @@ impl Service {
                 "このセッションの作業フォルダは、Deck の worktree の置き場所の外にある",
             ));
         };
+        Ok((dir, places))
+    }
+
+    /// Deck が持つ作業用のセッションの worktree の変更。サービスの PC の worktree だけを読む。
+    pub fn session_diff(&self, id: &SessionId) -> Result<SessionDiff, ApiError> {
+        let (dir, places) = self.work_dir(id, "変更を見られる")?;
         let bases = self.diff_bases(id, places);
         let found = worktree_diff::read(&dir, &bases, Limits::default()).map_err(|error| {
             eprintln!(

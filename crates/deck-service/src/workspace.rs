@@ -32,7 +32,8 @@ use std::time::{Duration, Instant};
 
 use deck_agent::{SshKeys, shell_quote, ssh_args_with};
 use deck_api::{
-    AgentSession, BindingTarget, PrState, SessionRole, SessionState, WorkRef, WorkSummary,
+    AgentSession, BindingTarget, PrState, SessionId, SessionRole, SessionState, WorkRef,
+    WorkSummary, is_plain_id,
 };
 use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, SystemRunner};
 
@@ -609,7 +610,14 @@ impl Workspaces {
                     if used == Use::Active || self.shell.in_use(&path) {
                         continue;
                     }
-                    self.tidy(work, &path, pr.head_sha.as_deref(), used == Use::Free)
+                    let owners = users(&sessions, &path);
+                    self.tidy(
+                        work,
+                        &path,
+                        pr.head_sha.as_deref(),
+                        used == Use::Free,
+                        &owners,
+                    )
                 };
                 match result {
                     Ok(Tidied::Removed) => sweep.removed.push(path),
@@ -625,12 +633,15 @@ impl Workspaces {
         sweep
     }
 
+    /// `owners` はこの worktree を作業フォルダにしていたセッション。外したら、そのチェックポイント
+    /// （`refs/deck/checkpoints/<セッション>/`。clone の中で全部の worktree が共有する）も消す。
     fn tidy(
         &self,
         work: &WorkRef,
         path: &Path,
         head: Option<&str>,
         may_remove: bool,
+        owners: &[SessionId],
     ) -> Result<Tidied, String> {
         let name = format!("{}/{}", work.repo.owner, work.repo.name);
         let Some((_, repo)) = self
@@ -654,6 +665,7 @@ impl Workspaces {
                     if let Err(error) = shell.git(repo, &["worktree", "prune"]) {
                         eprintln!("deck-service: {name} の worktree prune に失敗: {error}");
                     }
+                    self.drop_checkpoints(repo, owners);
                     return Ok(Tidied::Removed);
                 }
                 // 鍵が掛かっているときなど。worktree は残す（target/ はもう移してある）。
@@ -668,6 +680,34 @@ impl Workspaces {
         } else {
             Tidied::Nothing
         })
+    }
+
+    /// セッションのチェックポイントの ref を消す（worktree を外したあと。戻す先のフォルダがもうない
+    /// ので使えず、追跡していないファイルのオブジェクトを指したまま残るため）。消せなくても片付けは
+    /// 続ける。
+    fn drop_checkpoints(&self, repo: &Path, owners: &[SessionId]) {
+        for owner in owners {
+            // ref の名前に使える形の ID だけ（チェックポイントもこの形のものにしか作らない）。
+            if !is_plain_id(&owner.0) || owner.0.contains("..") || owner.0.ends_with('.') {
+                continue;
+            }
+            let prefix = format!("refs/deck/checkpoints/{}/", owner.0);
+            let listed = match self
+                .shell
+                .git(repo, &["for-each-ref", "--format=%(refname)", &prefix])
+            {
+                Ok(listed) => listed,
+                Err(error) => {
+                    eprintln!("deck-service: {prefix} を読めない: {error}");
+                    continue;
+                }
+            };
+            for name in listed.lines().filter(|name| name.starts_with(&prefix)) {
+                if let Err(error) = self.shell.git(repo, &["update-ref", "-d", name]) {
+                    eprintln!("deck-service: {name} を消せない: {error}");
+                }
+            }
+        }
     }
 
     /// worktree を外しても何も失わないか。変更も追跡していないファイルもなく、git が無視する
@@ -772,6 +812,24 @@ impl Workspaces {
             }
         }
     }
+}
+
+/// `path` の中を作業フォルダにしているセッション。パスはそのままでも、実体のパス（symlink を
+/// たどったもの。たどれなければそのまま）でも比べる（記録した作業フォルダが symlink を通ったパスでも、
+/// その worktree のチェックポイントを残さないように）。
+fn users(sessions: &[AgentSession], path: &Path) -> Vec<SessionId> {
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let real_path = real(path);
+    sessions
+        .iter()
+        .filter(|session| {
+            session.cwd.as_deref().is_some_and(|cwd| {
+                let cwd = Path::new(cwd);
+                cwd.starts_with(path) || real(cwd).starts_with(&real_path)
+            })
+        })
+        .map(|session| session.id.clone())
+        .collect()
 }
 
 /// `path` の中を作業フォルダにしたセッションのうち、一番強い使い方。
@@ -1186,6 +1244,15 @@ mod tests {
             assert_eq!(sweep, Sweep::default(), "{state:?}");
             assert!(path.join("target/debug/big").exists(), "{state:?}");
         }
+        // セッションのチェックポイント（clone の中で共有の ref）と、別のセッションのもの。
+        let repo = &workspaces.repos["O/R"];
+        for name in [
+            "refs/deck/checkpoints/s/1",
+            "refs/deck/checkpoints/s/2",
+            "refs/deck/checkpoints/other/1",
+        ] {
+            git(repo, &["update-ref", name, &head]).unwrap();
+        }
         // セッションが終わったら、次の片付けで worktree ごと外れる。
         let sweep = workspaces.clean(
             &works,
@@ -1193,6 +1260,9 @@ mod tests {
             Duration::ZERO,
         );
         assert_eq!(sweep.removed, vec![path.clone()]);
+        // そのセッションのチェックポイントも消える。
+        let refs = git(repo, &["for-each-ref", "--format=%(refname)", "refs/deck/"]).unwrap();
+        assert_eq!(refs.trim(), "refs/deck/checkpoints/other/1");
         assert!(sweep.cleared.is_empty());
         assert!(!path.exists());
         // 移した target/ は、鍵を外したあとで消える。

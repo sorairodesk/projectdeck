@@ -8,6 +8,7 @@ mod attach;
 mod attention;
 mod bot_cards;
 mod bot_pane;
+mod checkpoint;
 mod choices;
 mod cloud;
 mod composer;

@@ -96,6 +96,13 @@ pub(super) fn dispatch(
             json(view::session_response(service.close_session(&session())?))
         }
         SessionRoute::GetSessionDiff => json(service.session_diff(&session())?),
+        SessionRoute::ListCheckpoints => json(service.checkpoints(&session())?),
+        SessionRoute::CreateCheckpoint => {
+            json(service.create_checkpoint(&session(), body(headers, payload)?)?)
+        }
+        SessionRoute::RestoreCheckpoint => {
+            json(service.restore_checkpoint(&session(), &param(1), body(headers, payload)?)?)
+        }
         SessionRoute::AddBinding => json(service.add_binding(body(headers, payload)?)?),
         SessionRoute::RemoveBinding => json(service.remove_binding(body(headers, payload)?)?),
     }

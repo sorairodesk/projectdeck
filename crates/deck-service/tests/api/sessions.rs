@@ -947,3 +947,173 @@ async fn work_session_diff_reads_its_own_worktree() {
     )
     .await;
 }
+
+/// 作業のチェックポイント。残す・並べる・戻す。使えるセッションは変更（diff）と同じで、戻すのは作業中で
+/// ないときに、確かめた（`confirm`）要求だけ。
+#[tokio::test]
+async fn work_session_checkpoints_keep_list_and_restore_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
+    std::fs::write(repo.join("a.rs"), "fn a() {}\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "base"]);
+
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut idle = session(&id.0, SessionState::Idle);
+    idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    idle.role = Some(SessionRole::Work);
+    idle.cwd = Some(repo.display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(idle.clone())]);
+    let list_path = format!("/v2/sessions/{id}/checkpoints");
+    // 読む場所を設定するまでは使えない。
+    error(h.get(&list_path).await, ApiErrorKind::Forbidden).await;
+    h.service
+        .enable_session_diff(deck_service::DiffPlaces {
+            roots: vec![dir.path().to_path_buf()],
+            bases: Default::default(),
+        })
+        .unwrap();
+
+    let empty: CheckpointList = read(h.get(&list_path).await).await;
+    assert!(empty.checkpoints.is_empty());
+    assert_eq!(empty.max_checkpoints, MAX_CHECKPOINTS_PER_SESSION);
+
+    std::fs::write(repo.join("a.rs"), "fn a() { b(); }\n").unwrap();
+    std::fs::write(repo.join("new.rs"), "fn n() {}\n").unwrap();
+    std::fs::create_dir_all(repo.join("target")).unwrap();
+    std::fs::write(repo.join("target/out"), "build\n").unwrap();
+    let head = git(&["rev-parse", "HEAD"]);
+    let request = CreateCheckpointRequest {
+        label: Some("  テストが通った\n".into()),
+        idempotency_key: IdempotencyKey("cp-1".into()),
+    };
+    let first: Checkpoint = read(h.post(&list_path, &request).await).await;
+    assert_eq!(first.number, 1);
+    assert_eq!(first.label.as_deref(), Some("テストが通った"));
+    assert_eq!(first.kind, CheckpointKind::Manual);
+    assert_eq!(first.head, head.trim()[..12]);
+    // 同じ鍵の再送は、同じものを返して2つ目を残さない。
+    let again: Checkpoint = read(h.post(&list_path, &request).await).await;
+    assert_eq!(again, first);
+
+    std::fs::write(repo.join("a.rs"), "fn a() { c(); }\n").unwrap();
+    std::fs::remove_file(repo.join("new.rs")).unwrap();
+    std::fs::write(repo.join("later.rs"), "fn l() {}\n").unwrap();
+    let listed: CheckpointList = read(h.get(&list_path).await).await;
+    assert_eq!(listed.checkpoints.len(), 1);
+    assert_eq!(listed.checkpoints[0].number, 1);
+    // 一覧は worktree を読まないので、今との違いは数えない。
+    assert_eq!(listed.checkpoints[0].changes, None);
+    // 作業フォルダは応答に出さない。
+    let text = serde_json::to_string(&listed).unwrap();
+    assert!(!text.contains(&repo.display().to_string()));
+
+    let restore_path = format!("/v2/sessions/{id}/checkpoints/1/restore");
+    let restore = |key: &str, confirm: bool| RestoreCheckpointRequest {
+        confirm,
+        idempotency_key: IdempotencyKey(key.into()),
+    };
+    // 確かめていない要求は断る。
+    error(
+        h.post(&restore_path, &restore("r-0", false)).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    // 作業中は戻さない。
+    let mut working = idle.clone();
+    working.state = SessionState::Working;
+    h.emit(vec![DeckEvent::SessionUpdated(working)]);
+    error(
+        h.post(&restore_path, &restore("r-1", true)).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(repo.join("later.rs").exists());
+    h.emit(vec![DeckEvent::SessionUpdated(idle.clone())]);
+    // 同じ worktree を使う別のセッション（fork など）が作業中でも戻さない。
+    let mut sibling = session("sibling", SessionState::Working);
+    sibling.ownership = Ownership::Owned(OwnedProcess { pid: 2 });
+    sibling.role = Some(SessionRole::Work);
+    sibling.cwd = Some(repo.join("src").display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(sibling.clone())]);
+    error(
+        h.post(&restore_path, &restore("r-1b", true)).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(repo.join("later.rs").exists());
+    sibling.state = SessionState::Idle;
+    h.emit(vec![DeckEvent::SessionUpdated(sibling)]);
+    // 無い番号、番号でないもの。
+    error(
+        h.post(
+            &format!("/v2/sessions/{id}/checkpoints/9/restore"),
+            &restore("r-2", true),
+        )
+        .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    error(
+        h.post(
+            &format!("/v2/sessions/{id}/checkpoints/x1/restore"),
+            &restore("r-3", true),
+        )
+        .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+
+    let outcome: RestoreCheckpointOutcome =
+        read(h.post(&restore_path, &restore("r-4", true)).await).await;
+    assert_eq!(outcome.restored.number, 1);
+    assert_eq!(outcome.kept.number, 2);
+    assert_eq!(outcome.kept.kind, CheckpointKind::BeforeRestore);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("a.rs")).unwrap(),
+        "fn a() { b(); }\n"
+    );
+    assert!(repo.join("new.rs").exists());
+    assert!(!repo.join("later.rs").exists());
+    assert!(repo.join("target/out").exists());
+    // HEAD は動かさない。
+    assert_eq!(git(&["rev-parse", "HEAD"]), head);
+
+    // worktree のないセッションには使えない。
+    let chat = h.start(SessionRole::Chat, "k2").await.session.id;
+    error(
+        h.get(&format!("/v2/sessions/{chat}/checkpoints")).await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    h.observe_external(vec![session("ext", SessionState::Idle)]);
+    let other = CreateCheckpointRequest {
+        label: None,
+        idempotency_key: IdempotencyKey("cp-ext".into()),
+    };
+    error(
+        h.post("/v2/sessions/ext/checkpoints", &other).await,
+        ApiErrorKind::Forbidden,
+    )
+    .await;
+    error(
+        h.get("/v2/sessions/none/checkpoints").await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
