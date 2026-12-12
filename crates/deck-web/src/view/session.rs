@@ -257,6 +257,8 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
 
     // 一覧にまだないセッション（起動した直後など）は、1件を取る。
     let fetched = RwSignal::new(None::<Info>);
+    // 起動に使った AI の構成（一覧の状態には入らないので、1件を取ったときの値）。
+    let agent_configs = RwSignal::new(None::<String>);
     let info = Memo::new(move |_| {
         let listed = shared.snapshot.with(|s| {
             let s = s.as_ref()?;
@@ -327,6 +329,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     spawn_local(async move {
         match client::fetch_session(&id.get_value()).await {
             Ok(response) => {
+                agent_configs.try_set(chat::agent_config_label(&response.agent_configs));
                 fetched.try_set(Some(Info {
                     session: response.session,
                     generated_at: response.generated_at,
@@ -522,7 +525,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     };
 
     view! {
-        <SessionHead shared=shared info=info />
+        <SessionHead shared=shared info=info agent_configs=agent_configs />
         <Show when=move || can_diff.get()>
             <div class="tabs session-tabs" role="group" aria-label="出すもの">
                 <button
@@ -638,7 +641,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
 /// 戻る先、名前、役割、状態と、モデル・推論の強さ・端末・最後の観測・使用量・紐づく作業。
 /// 作業に紐づくセッション（Track につながった Issue を含む）は、その作業の画面へ戻る。
 #[component]
-fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
+fn SessionHead(
+    shared: Shared,
+    info: Memo<Option<Info>>,
+    agent_configs: RwSignal<Option<String>>,
+) -> impl IntoView {
     let place = Memo::new(move |_| {
         let id = info.with(|i| i.as_ref().map(|i| i.session.id.clone()))?;
         shared
@@ -668,6 +675,9 @@ fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
                 </div>
                 <p class="meta session-facts" data-ui="session-facts">{facts}</p>
             }
+        })}
+        {move || agent_configs.get().map(|label| view! {
+            <p class="meta session-facts" data-ui="session-agent-config">{label}</p>
         })}
         // 右の欄（判断待ち）が畳まれている幅でも、このセッションの判断待ちへ行けるようにする。
         // 広い画面では右の欄が同じことを出すので、CSS で隠す（130-chat-sessions.css）。

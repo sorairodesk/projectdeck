@@ -131,6 +131,7 @@ impl Service {
         Ok(SessionResponse {
             generated_at: now,
             session: self.find_session(&inner, id)?,
+            agent_configs: self.agent_configs_of(&inner, id)?,
         })
     }
 
@@ -390,7 +391,8 @@ impl Service {
         resolved.used
     }
 
-    /// 起動したセッションが使った AI の構成をログに残す（名前と commit の短い ID だけ）。
+    /// 起動したセッションが使った AI の構成を、セッションの記録（`SessionResponse::agent_configs`）に
+    /// 足し、ログにも残す（名前と commit の短い ID だけ）。記録に失敗しても、起動したセッションは止めない。
     pub(super) fn note_agent_config(&self, id: &SessionId, used: &[crate::UsedAgentConfig]) {
         if used.is_empty() {
             return;
@@ -401,6 +403,30 @@ impl Service {
             id.0,
             names.join(", ")
         );
+        let at = self.clock.now();
+        let uses: Vec<AgentConfigUse> = used
+            .iter()
+            .map(|used| AgentConfigUse {
+                name: used.name.clone(),
+                commit: used.commit.clone(),
+                at,
+            })
+            .collect();
+        if let Err(error) = lock(&self.inner).store.add_agent_config_uses(id, &uses) {
+            eprintln!(
+                "deck-service: セッション {} の AI の構成を記録できない: {error}",
+                id.0
+            );
+        }
+    }
+
+    /// セッションの起動に使った AI の構成（起動の古い順）。
+    fn agent_configs_of(
+        &self,
+        inner: &super::Inner,
+        id: &SessionId,
+    ) -> Result<Vec<AgentConfigUse>, ApiError> {
+        Ok(inner.store.agent_config_uses(id)?)
     }
 
     /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
@@ -464,6 +490,7 @@ impl Service {
         Ok(SessionResponse {
             generated_at: now,
             session: self.find_session(&inner, id)?,
+            agent_configs: self.agent_configs_of(&inner, id)?,
         })
     }
 

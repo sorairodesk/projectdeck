@@ -3,7 +3,7 @@
 skill のプラグインなど、AI の構成を置いた別リポジトリを、サービスの PC で追いかけて置く仕組みです。Deck の版（[release-switch.md](release-switch.md)）とは別に動き、壊れたときは前の commit にすぐ戻せます。
 道具は [`deploy/deckctl`](../deploy/deckctl) の `agent-sync`・`agent-pin`・`agent-unpin`・`agent-status`、設定の形は [`crates/deck-service/src/agent_config.rs`](../crates/deck-service/src/agent_config.rs) です。
 
-置いたプラグインは、作業セッションを起動するたびに deck-service が `--plugin-dir` で渡します（下の「作業セッションに渡す」）。使った commit をセッションの記録に残す仕組みは、#292 の続きで足します。
+置いたプラグインは、作業セッションを起動するたびに deck-service が `--plugin-dir` で渡し、使った commit をセッションの記録に残します（下の「作業セッションに渡す」）。
 
 ## 決まり
 
@@ -94,7 +94,7 @@ deck-service は作業セッションを起動するたび（新しく始める�
 
 1. `<agent_config_dir>/<名前>/current` を、その時点の commit のフォルダ（`<名前>/<commit>/`）に解きます。
 2. 設定の順に、そのフォルダの中のプラグインのフォルダを `claude --plugin-dir` で渡します。
-3. ログに、セッションの ID と、名前と commit の短い ID を出します。
+3. 使った名前と commit を、起動の時刻と一緒にセッションの記録に足します（保存の `session_agent_configs` の表）。`GET /v2/sessions/{session}` と起動の応答の `agent_configs` に起動の古い順に出て、画面ではセッションの上に「AI の構成 名前@commit の先頭12文字」と出ます。ログにも、セッションの ID と、名前と commit の短い ID を出します。
 
 渡すのは commit のフォルダの実際のパスなので、起動のあとで `current` が付け替わっても、動いているセッションの skill は変わりません。次の起動（起こし直しを含む）から新しい commit になります。
 
