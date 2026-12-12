@@ -10,9 +10,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::load::load;
 use crate::view::markdown::markdown_view;
-use crate::view::parts::{
-    BackLink, Chip, Loading, Notice, NoticeKind, PageHead, priority_chip, tag_row,
-};
+use crate::view::parts::{BackLink, Chip, Loading, PageHead, priority_chip, tag_row};
 use crate::view::session::WorkSessions;
 use crate::view::time::{now, utc_offset_secs};
 
@@ -77,7 +75,11 @@ fn pick_line(line: ReadingLine) -> impl IntoView {
 pub fn WorkPage(shared: Shared, work: WorkRef) -> impl IntoView {
     let mode = shared.mode;
     let sessions_of = work.clone();
+    let failed_of = work.clone();
+    // 押すたびに増やして、取り直すきっかけにする。
+    let retries = RwSignal::new(0_u32);
     let loaded = load(move || {
+        retries.track();
         let detail = mode.get().mode.detail();
         let work = work.clone();
         async move { client::fetch_work_detail(&work, detail).await }
@@ -89,7 +91,12 @@ pub fn WorkPage(shared: Shared, work: WorkRef) -> impl IntoView {
         <WorkSessions shared=shared work=sessions_of />
         {move || {
             loaded.error.get().map(|error| {
-                view! { <Notice kind=NoticeKind::Error>{format!("詳細を取得できません：{error}")}</Notice> }
+                let retry = Callback::new(move |()| {
+                    // 取り直している間は「取得中…」を出す。
+                    loaded.error.set(None);
+                    retries.update(|n| *n = n.wrapping_add(1));
+                });
+                view! { <DetailFailed work=failed_of.clone() error=error retry=retry /> }
             })
         }}
         {move || match loaded.data.get() {
@@ -100,6 +107,28 @@ pub fn WorkPage(shared: Shared, work: WorkRef) -> impl IntoView {
             None => ().into_any(),
             Some(detail) => view! { <Detail detail=detail /> }.into_any(),
         }}
+    }
+}
+
+/// 作業の詳細を取れなかったとき。行き止まりにせず、取り直す・企画の設定を見る・GitHub で開くのどれかに進めるようにする。
+/// 失敗の中身はサービスの言葉なので、「詳しく」に畳む。
+#[component]
+fn DetailFailed(work: WorkRef, error: String, retry: Callback<()>) -> impl IntoView {
+    let settings = route::settings_href(&work.project);
+    let github = cards::issue_url(&work);
+    view! {
+        <div class="notice notice-error notice-stack" role="alert" data-ui="work-detail-failed">
+            <p>"この作業の詳細を GitHub から取得できませんでした。少し待って取り直すか、サービスの設定ファイル（config.json）のこの企画の repos にこのリポジトリが入っているかを確かめてください（企画の設定の「企画を増やすには」に書き方があります）。GitHub で直接開くこともできます。"</p>
+            <details>
+                <summary>"詳しく"</summary>
+                <p>{error}</p>
+            </details>
+        </div>
+        <div class="actions">
+            <button type="button" on:click=move |_| retry.run(())>"取り直す"</button>
+            <a class="button" href=settings>"企画の設定"</a>
+            <a class="button" href=safe_external(github) target="_blank" rel="noopener noreferrer">"GitHub で開く"</a>
+        </div>
     }
 }
 

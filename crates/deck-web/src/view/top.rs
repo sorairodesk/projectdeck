@@ -2,6 +2,8 @@
 //! 企画へは左の欄（スマホ幅では下のタブの Deck）から移る。全体の画面と通信の設定は、
 //! 決めた画面の形のとおり左の欄の「その他」に置く（view/nav.rs）。
 
+use std::collections::HashSet;
+
 use deck_api::{FetchState, StateSnapshot};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -197,6 +199,15 @@ pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
         })
     });
     let held = Memo::new(move |_| snapshot.with(|s| s.as_ref().and_then(cards::held_writes)));
+    // 閉じた取得元の失敗の鍵。ページを開き直すと、まだ失敗していれば帯をもう一度出す。
+    let closed = RwSignal::new(HashSet::<&'static str>::new());
+    // 失敗でなくなった取得元は忘れる。いったん直ってまた失敗したら、帯をもう一度出す。
+    Effect::new(move |_| {
+        let failing: HashSet<&'static str> = failures.with(|f| f.iter().map(|f| f.key).collect());
+        if closed.with_untracked(|c| c.iter().any(|k| !failing.contains(k))) {
+            closed.update(|c| c.retain(|k| failing.contains(k)));
+        }
+    });
     view! {
         {from_cache}
         {offline}
@@ -211,15 +222,80 @@ pub fn Notices(shared: Shared, refresh: Refresh) -> impl IntoView {
         }}
         {move || {
             refresh.error.get().map(|error| {
-                view! { <Notice kind=NoticeKind::Error>{format!("取得に失敗しました：{error}")}</Notice> }
+                view! {
+                    <div class="notice notice-error notice-stack" role="alert">
+                        <p>"取り直しを頼めませんでした。少し待ってからもう一度押してください。"</p>
+                        <details>
+                            <summary>"詳しく"</summary>
+                            <p>{error}</p>
+                        </details>
+                    </div>
+                }
             })
         }}
-        {move || {
-            failures
-                .get()
-                .into_iter()
-                .map(|text| view! { <Notice kind=NoticeKind::Error>{text}</Notice> })
-                .collect_view()
-        }}
+        <For
+            each=move || failures.get()
+            key=|failure| (failure.key, failure.text.clone(), failure.detail.clone())
+            let:failure
+        >
+            <SourceFailureNotice failure=failure closed=closed />
+        </For>
+    }
+}
+
+/// 取得元の失敗の帯。閉じると、どの取得元が失敗しているかだけを1行で残す（どの画面でも上を占めないように）。
+/// 失敗が続くあいだは閉じたままにし、いったん直ってまた失敗したら開き直す（#310）。
+#[component]
+fn SourceFailureNotice(
+    failure: cards::SourceFailure,
+    closed: RwSignal<HashSet<&'static str>>,
+) -> impl IntoView {
+    let cards::SourceFailure {
+        key,
+        name,
+        text,
+        remedy,
+        detail,
+    } = failure;
+    let is_closed = move || closed.with(|c| c.contains(key));
+    view! {
+        <Show
+            when=is_closed
+            fallback=move || {
+                let detail = detail.clone();
+                view! {
+                    <div class="notice notice-error notice-stack" role="alert" data-ui="source-failure">
+                        <p>
+                            {text.clone()}
+                            <button
+                                type="button"
+                                class="notice-action"
+                                on:click=move |_| closed.update(|c| { c.insert(key); })
+                            >
+                                "閉じる"
+                            </button>
+                        </p>
+                        <p>{remedy}</p>
+                        {detail.map(|detail| view! {
+                            <details>
+                                <summary>"詳しく"</summary>
+                                <p>{detail}</p>
+                            </details>
+                        })}
+                    </div>
+                }
+            }
+        >
+            <p class="notice notice-error" data-ui="source-failure-closed">
+                {format!("{name}に失敗しています。")}
+                <button
+                    type="button"
+                    class="notice-action"
+                    on:click=move |_| closed.update(|c| { c.remove(key); })
+                >
+                    "開く"
+                </button>
+            </p>
+        </Show>
     }
 }
