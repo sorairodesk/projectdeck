@@ -595,6 +595,7 @@ mod tests {
             super::super::dot_workers::WORKER_NOTICE,
             super::super::merge_queue::notices::PR_NOTICE,
             super::super::dot_slack::SLACK_NOTICE,
+            super::super::todo_notice::TODO_NOTICE,
         ] {
             assert!(known.contains(&prefix), "{prefix}");
         }

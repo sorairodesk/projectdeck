@@ -3397,6 +3397,12 @@ async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
     let state = h.state().await;
     assert_eq!(card_of(&state, 1).track.column, Column::Todo);
 
+    // 作業の開始に承認が要るあいだは、起こしても判断待ちを開くだけなので知らせない。
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert!(todo_notices(&h).is_empty());
+
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
     h.service.notify_todo_tracks().unwrap();
     h.service.tick_coordinators();
     let sent = todo_notices(&h);

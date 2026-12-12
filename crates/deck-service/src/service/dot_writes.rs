@@ -426,6 +426,15 @@ pub(super) fn picked_up(state: &StoredState, work: &WorkRef, label: &str) -> boo
     })
 }
 
+/// 企画の dot が、承認を待たずに作業を始められる（作業の開始の承認が「自動」）。
+pub(super) fn starts_without_approval(state: &StoredState, project: &ProjectId) -> bool {
+    !needs_approval(
+        state,
+        Gate::Kind(DotWriteKind::StartSession),
+        Some(std::slice::from_ref(project)),
+    )
+}
+
 /// 承認の設定を見る企画の中に、`gate` が「手動」のものがあるか。
 fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]>) -> bool {
     if let Gate::Enqueue { auto } = gate {

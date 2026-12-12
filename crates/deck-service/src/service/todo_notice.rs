@@ -4,8 +4,13 @@
 //! ためた知らせ（`push_dot_result`）と同じ道で送り、止まっている dot は起こす。
 //!
 //! - 対象：しまっていない Todo の Track で、自動で始める設定（`auto_start`）も前の Track（`after`）も
-//!   なく、終わっていない作業のセッションがないもの。自動で始める Track と順番を待つ Track は、Deck が
-//!   始める（`track_order.rs`）。Idea のまま、ラベルだけ付いた Issue は対象にしない。
+//!   なく、終わっていない作業のセッションがなく、クラウドで作業する印もないもの。自動で始める Track と
+//!   順番を待つ Track は、Deck が始める（`track_order.rs`）。Idea のまま、ラベルだけ付いた Issue は
+//!   対象にしない。
+//! - dot が承認なしで始められるものだけを知らせる。つないだ Issue に「採用」ラベル（`pickup_label`）が
+//!   あり、企画の作業の開始の承認が「自動」か、「使っていいよ」が ON のとき。承認が要るなら知らせない
+//!   （起こすたびに判断待ちを開かない）。
+//! - 前の知らせがまだ dot に届かずにたまっていれば、新しい知らせを積まない。
 //! - 同じ Track は、知らせてから [`REMIND_SECS`] 秒たつまで知らせ直さない。Todo から出た Track の印は
 //!   消すので、また Todo に入れば知らせる。知らせた印は `todo_notices.json` に残し、版の切り替えでは
 //!   知らせ直さない。
@@ -22,10 +27,12 @@ use std::path::{Path, PathBuf};
 
 use deck_api::{
     Column, CoordinatorId, ProjectId, SessionRole, SessionState, Timestamp, Track, TrackId,
+    TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
+use super::dot_writes::{picked_up, starts_without_approval};
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 
@@ -107,10 +114,21 @@ impl TodoNotices {
     }
 }
 
+/// Track から見た、Deck の外の条件。
+struct Outside<'a> {
+    /// bot が拾ってよい Issue の印のラベル。
+    label: &'a str,
+    /// クラウドで作業する印のある Track。
+    cloud: &'a dyn Fn(&TrackId) -> bool,
+}
+
 /// 企画ごとの、知らせる Track（優先度の高い順、同じなら古い順）。
-fn waiting_tracks(state: &StoredState) -> BTreeMap<&ProjectId, Vec<&Track>> {
+fn waiting_tracks<'s>(
+    state: &'s StoredState,
+    outside: &Outside<'_>,
+) -> BTreeMap<&'s ProjectId, Vec<&'s Track>> {
     let mut by_project: BTreeMap<&ProjectId, Vec<&Track>> = BTreeMap::new();
-    for track in state.tracks.iter().filter(|t| waiting(t, state)) {
+    for track in state.tracks.iter().filter(|t| waiting(t, state, outside)) {
         by_project.entry(&track.project).or_default().push(track);
     }
     for list in by_project.values_mut() {
@@ -120,13 +138,28 @@ fn waiting_tracks(state: &StoredState) -> BTreeMap<&ProjectId, Vec<&Track>> {
     by_project
 }
 
-/// 作業の始まっていない Todo の Track か。
-fn waiting(track: &Track, state: &StoredState) -> bool {
+/// 作業の始まっていない Todo の Track で、dot がラベルの承認なしに始められるものか。
+fn waiting(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     if track.column != Column::Todo
         || track.archived_at.is_some()
         || track.auto_start.is_some()
         || !track.after.is_empty()
+        || (outside.cloud)(&track.id)
     {
+        return false;
+    }
+    let adopted = track.links.iter().any(|link| match &link.item {
+        TrackItem::Issue(item) => {
+            let work = WorkRef {
+                project: track.project.clone(),
+                repo: item.repo().clone(),
+                issue: item.number(),
+            };
+            picked_up(state, &work, outside.label)
+        }
+        TrackItem::Pr(_) | TrackItem::Doc(_) => false,
+    });
+    if !adopted {
         return false;
     }
     let sessions = tracks::track_session_ids(track, &state.bindings);
@@ -146,7 +179,7 @@ fn notice_text(tracks: &[&Track], more: usize) -> String {
             .links
             .iter()
             .filter_map(|link| match &link.item {
-                deck_api::TrackItem::Issue(item) => Some(format!("#{}", item.number().0)),
+                TrackItem::Issue(item) => Some(format!("#{}", item.number().0)),
                 _ => None,
             })
             .collect();
@@ -175,9 +208,21 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
-        let waiting = waiting_tracks(&state);
+        let label = self.pickup_label();
+        let cloud = |id: &TrackId| self.cloud_thread(id).is_some();
+        let outside = Outside {
+            label: &label,
+            cloud: &cloud,
+        };
+        let waiting = waiting_tracks(&state, &outside);
         let busy = self.busy_workers(&state);
+        let go_ahead = self.devices.go_ahead();
         let dots: HashSet<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
+        // 前の知らせがまだたまっている dot（`todo_notices` を持つ前に読む）。
+        let pending: HashSet<&CoordinatorId> = dots
+            .iter()
+            .filter(|dot| self.has_pending_result(dot, TODO_NOTICE))
+            .collect();
         let mut sent = Vec::new();
         {
             let mut notices = lock(&self.todo_notices);
@@ -188,7 +233,11 @@ impl Service {
             let mut changed = before != (notices.file.tracks.len(), notices.file.sent.len());
             for (project, list) in &waiting {
                 let dot = coordinator_id(project);
-                if !dots.contains(&dot) || busy.get(&dot).copied().unwrap_or(0) >= BUSY_LIMIT {
+                if !dots.contains(&dot)
+                    || busy.get(&dot).copied().unwrap_or(0) >= BUSY_LIMIT
+                    || !(go_ahead || starts_without_approval(&state, project))
+                    || pending.contains(&dot)
+                {
                     continue;
                 }
                 let recent = notices
@@ -283,6 +332,25 @@ mod tests {
         }
     }
 
+    fn adopted(issue: u32, label: &str) -> deck_api::WorkSummary {
+        deck_api::WorkSummary {
+            work: WorkRef {
+                project: ProjectId("p".into()),
+                repo: RepoRef {
+                    owner: "o".into(),
+                    name: "r".into(),
+                },
+                issue: IssueNumber(issue),
+            },
+            title: format!("#{issue}"),
+            column: Column::Todo,
+            priority: None,
+            tags: vec![deck_api::Tag(label.into())],
+            pr: None,
+            updated_at: None,
+        }
+    }
+
     #[test]
     fn only_todo_tracks_without_automatic_starts_are_listed_by_priority() {
         let mut archived = track("archived", Column::Todo, None, 1);
@@ -298,10 +366,22 @@ mod tests {
                 track("wip", Column::InProgress, None, 8),
                 archived,
                 ordered,
+                track("unlabelled", Column::Todo, None, 9),
+                track("cloud", Column::Todo, None, 10),
             ],
+            works: [1, 2, 3, 4, 6, 7, 8, 10]
+                .into_iter()
+                .map(|issue| adopted(issue, "採用"))
+                .chain([adopted(9, "Idea")])
+                .collect(),
             ..StoredState::default()
         };
-        let waiting = waiting_tracks(&state);
+        let cloud = |id: &TrackId| id.0 == "cloud";
+        let outside = Outside {
+            label: "採用",
+            cloud: &cloud,
+        };
+        let waiting = waiting_tracks(&state, &outside);
         let ids: Vec<&str> = waiting[&ProjectId("p".into())]
             .iter()
             .map(|t| t.id.0.as_str())
