@@ -582,3 +582,72 @@ async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread
             .all(|p| p.author.as_deref() == Some("Deck"))
     );
 }
+
+#[tokio::test]
+async fn the_sweep_finishes_a_track_whose_change_was_missed_but_not_one_moved_out_by_hand() {
+    let h = harness();
+    let state = h.state().await;
+    let reopened = card_of(&state, 2).track.id;
+    // 作業の PR を開き、取得で Track に自動でつなぐ。
+    let with_pr = |issue: u32, column: Column, number: u32, state: PrState| {
+        let mut work = work_summary(issue, column);
+        work.pr = Some(PrRef {
+            number,
+            ..pr(state)
+        });
+        work
+    };
+    h.works.lock().unwrap().works = vec![
+        with_pr(1, Column::Todo, 7, PrState::Open),
+        with_pr(2, Column::Todo, 8, PrState::Open),
+    ];
+    h.service.poll_works().unwrap();
+    let auto = TrackLink {
+        item: TrackItem::Pr(item(7)),
+        origin: LinkOrigin::Auto,
+    };
+    assert!(card_of(&h.state().await, 1).track.links.contains(&auto));
+
+    // #2 の Track は、利用者が Done に入れてから手で出した。
+    let path = format!("/v2/tracks/{reopened}");
+    let to_done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("m1")
+    };
+    let manual = Tag("done:manual".into());
+    let moved: Track = read(h.post(&path, &to_done).await).await;
+    assert!(!moved.tags.contains(&manual));
+    let back = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("m2")
+    };
+    let moved: Track = read(h.post(&path, &back).await).await;
+    assert!(moved.tags.contains(&manual));
+
+    // Issue のクローズと PR の merge はもう記録されている（Track を動かすきっかけを取りこぼした）。
+    let works = vec![
+        with_pr(1, Column::Done, 7, PrState::Merged),
+        with_pr(2, Column::Done, 8, PrState::Merged),
+    ];
+    h.emit(works.iter().cloned().map(DeckEvent::WorkUpdated).collect());
+    h.works.lock().unwrap().works = works;
+
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 1).track.column, Column::Done);
+    // もう一度取得しても、何も書かない。
+    h.service.poll_works().unwrap();
+    assert_eq!(h.state().await.rev, state.rev);
+    let kept = card_of(&state, 2).track;
+    assert_eq!(kept.column, Column::InProgress);
+    assert!(kept.tags.contains(&manual));
+
+    // 印を外せば、次の見直しで Done になる。
+    let clear = UpdateTrackRequest {
+        tags: Some(kept.tags.into_iter().filter(|t| *t != manual).collect()),
+        ..track_change("m3")
+    };
+    let _: Track = read(h.post(&path, &clear).await).await;
+    h.service.poll_works().unwrap();
+    assert_eq!(card_of(&h.state().await, 2).track.column, Column::Done);
+}

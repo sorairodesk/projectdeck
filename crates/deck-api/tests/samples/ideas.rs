@@ -75,6 +75,12 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "update_idea_request",
+            UpdateIdeaRequest {
+                text: "思いつきを一言で残す（誤字を直した）".into(),
+            },
+        ),
+        case(
             "promote_idea_request",
             PromoteIdeaRequest {
                 project: ProjectId("project-deck".into()),
@@ -109,6 +115,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<Idea>(),
         schema::<IdeaList>(),
         schema::<CreateIdeaRequest>(),
+        schema::<UpdateIdeaRequest>(),
         schema::<PromoteIdeaRequest>(),
         schema::<SetIdeaIssueSettingRequest>(),
         schema::<IdeaIssueSetting>(),
