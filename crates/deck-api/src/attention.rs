@@ -39,7 +39,7 @@ pub const PERMISSION_WAIT_SECS: i64 = 600;
 ///
 /// - `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。
 ///   期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は
-///   まだ出さない。
+///   一覧の期限の札で「期限切れ」と出す。
 /// - `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ
 ///   使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う
 ///   （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。
@@ -250,7 +250,7 @@ impl AttentionItem {
     }
 
     /// 開いたまま期限を過ぎているか（`hold` の判断待ちは、期限を過ぎても閉じずにこうなる）。API の
-    /// 受け手が `deadline` から計算するためのもので、画面（deck-web）はまだ出さない。
+    /// 受け手が `deadline` から計算する（画面（deck-web）は一覧の期限の札で「期限切れ」と出す）。
     pub fn is_overdue(&self, now: Timestamp) -> bool {
         self.status == AttentionStatus::Open
             && self.deadline.is_some_and(|deadline| deadline <= now)
