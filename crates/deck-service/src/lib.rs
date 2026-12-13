@@ -38,6 +38,7 @@ mod http;
 mod limits;
 mod mcp;
 mod mcp_calls;
+mod mcp_servers;
 mod mcp_usage;
 mod media;
 mod otel;

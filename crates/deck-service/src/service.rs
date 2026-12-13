@@ -66,6 +66,7 @@ pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
 mod fix_loop;
 mod ideas;
+mod mcp_servers;
 mod merge_queue;
 mod moved;
 mod notifications;
@@ -312,6 +313,8 @@ pub struct Service {
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
     /// MCP の窓口で呼ばれた道具の履歴（`crate::mcp_calls`、#244）。ほかのロックを持ったまま取ってよい。
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
+    /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
+    pub(crate) mcp_servers: crate::mcp_servers::McpServers,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -802,6 +805,9 @@ impl Service {
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
             mcp_calls: crate::mcp_calls::McpCalls::open(
                 data_dir.join(crate::mcp_calls::MCP_CALLS_FILE),
+            ),
+            mcp_servers: crate::mcp_servers::McpServers::open(
+                data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(

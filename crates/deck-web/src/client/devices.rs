@@ -1,7 +1,8 @@
 use deck_api::{
     DataHostChoice, Device, DeviceList, DeviceRoute, HostCapacityList, HostId, HostStatus,
-    McpCallPage, McpCallQuery, ProjectHosts, ProjectId, SetDeviceAvailableRequest,
-    SetProjectHostsRequest, WorkHostChoice,
+    McpCallPage, McpCallQuery, McpServerList, McpServerNameRequest, McpServerTest, ProjectHosts,
+    ProjectId, SetDeviceAvailableRequest, SetMcpServerRequest, SetProjectHostsRequest,
+    SettingsRoute, WorkHostChoice,
 };
 
 use super::{ClientError, json_call, json_text};
@@ -43,4 +44,27 @@ pub async fn set_project_hosts(
 /// MCP の窓口で呼ばれた道具の履歴の1ページ（`GET /v2/mcp-calls`）。
 pub async fn fetch_mcp_calls(query: &McpCallQuery) -> Result<McpCallPage, ClientError> {
     json_call("GET", &crate::mcp_calls::api_path(query), None).await
+}
+
+/// Deck の側が使う MCP サーバーの一覧（`GET /v2/mcp-servers`、#88）。値は返らない。
+pub async fn fetch_mcp_servers() -> Result<McpServerList, ClientError> {
+    json_call("GET", SettingsRoute::ListMcpServers.path(), None).await
+}
+
+/// MCP サーバーを足すか直す（`POST /v2/mcp-servers`）。
+pub async fn set_mcp_server(request: &SetMcpServerRequest) -> Result<McpServerList, ClientError> {
+    let body = json_text(request)?;
+    json_call("POST", SettingsRoute::SetMcpServer.path(), Some(body)).await
+}
+
+/// MCP サーバーを消す（`POST /v2/mcp-servers/delete`）。
+pub async fn delete_mcp_server(name: &str) -> Result<McpServerList, ClientError> {
+    let body = json_text(&McpServerNameRequest { name: name.into() })?;
+    json_call("POST", SettingsRoute::DeleteMcpServer.path(), Some(body)).await
+}
+
+/// MCP サーバーにつながるか試す（`POST /v2/mcp-servers/test`）。
+pub async fn test_mcp_server(name: &str) -> Result<McpServerTest, ClientError> {
+    let body = json_text(&McpServerNameRequest { name: name.into() })?;
+    json_call("POST", SettingsRoute::TestMcpServer.path(), Some(body)).await
 }
