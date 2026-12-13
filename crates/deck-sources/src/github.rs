@@ -11,8 +11,8 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deck_api::{
-    CiState, Column, IssueNumber, PrDetail, PrFile, PrOrigin, PrRef, PrState, Priority, ProjectId,
-    ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
+    CiState, Column, IdeaTriage, IssueNumber, PrDetail, PrFile, PrOrigin, PrRef, PrState, Priority,
+    ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -46,6 +46,9 @@ const BOARD_SHARE: Duration = Duration::from_secs(30);
 
 /// board ごとの、取得した時刻と Status。
 type SharedBoards = Arc<Mutex<HashMap<(String, u32), (Instant, HashMap<String, String>)>>>;
+/// Idea の Issue ごとの、読んだときの更新時刻と、コメントから読んだ精査と保留（#163）。鍵は
+/// `owner/name`（小文字）と Issue の番号。
+type SharedTriage = Arc<Mutex<HashMap<(String, u32), (String, Option<IdeaTriage>)>>>;
 /// 利用枠と一緒に、そのアカウントの名義（login）を読む。外の人が書いた Issue を見分けるため（#319）。
 pub(crate) const RATE_QUERY: &str = "query={viewer{login} rateLimit{remaining resetAt}}";
 
@@ -490,7 +493,7 @@ fn summary(
     })?;
     Ok(WorkSummary {
         outside_author: outside_author(issue, viewer),
-        // Issue のコメントの精査と保留を読むのは #163 の実装の PR。
+        // 精査と保留は、Idea の Issue だけ一覧の取得のあとにコメントから読む（`fill_triage`）。
         triage: None,
         work: WorkRef {
             project: project.id.clone(),
@@ -683,6 +686,7 @@ pub struct GitHubSource<R = SystemRunner> {
     boards: SharedBoards,
     /// owner（小文字）ごとの、そのアカウントの名義。一覧の取得で覚え、作業の詳細で使う。
     viewers: Arc<Mutex<HashMap<String, String>>>,
+    triage: SharedTriage,
 }
 
 impl GitHubSource {
@@ -699,6 +703,7 @@ impl<R: CommandRunner> GitHubSource<R> {
             accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
             viewers: Arc::default(),
+            triage: SharedTriage::default(),
         }
     }
 
@@ -837,7 +842,93 @@ impl<R: CommandRunner> GitHubSource<R> {
                 ),
             }
         }
+        if let Some(viewer) = viewer {
+            self.fill_triage(repo, &issues, &mut works, viewer, problems);
+        }
         Ok(works)
+    }
+
+    /// 開いた Idea の作業に、Issue のコメントから読んだ精査と保留を入れる（#163）。Issue の更新時刻が
+    /// 前に読んだときと同じなら、覚えておいた結果を使う。読めなかった Issue は前の結果を使い、失敗を
+    /// `problems` に入れる。
+    fn fill_triage(
+        &self,
+        repo: &RepoRef,
+        issues: &[Issue],
+        works: &mut [WorkSummary],
+        viewer: &str,
+        problems: &mut Problems,
+    ) {
+        let name = format!("{}/{}", repo.owner, repo.name);
+        let key = name.to_ascii_lowercase();
+        let updated: HashMap<u32, &str> = issues
+            .iter()
+            .map(|issue| (issue.number, issue.updated_at.as_str()))
+            .collect();
+        let ideas: Vec<u32> = works
+            .iter()
+            .filter(|work| work.column == Column::Idea)
+            .map(|work| work.work.issue.0)
+            .collect();
+        let mut known = self
+            .triage
+            .lock()
+            .map(|known| known.clone())
+            .unwrap_or_default();
+        let stale: Vec<u32> = ideas
+            .iter()
+            .copied()
+            .filter(|number| {
+                known
+                    .get(&(key.clone(), *number))
+                    .map(|(at, _)| at.as_str())
+                    != updated.get(number).copied()
+            })
+            .collect();
+        let owner = format!("owner={}", repo.owner);
+        let repo_name = format!("name={}", repo.name);
+        for batch in stale.chunks(triage::BATCH) {
+            let query = triage::query(batch);
+            let response: Result<GraphQl<triage::Data>, _> = self.gh(
+                &repo.owner,
+                &[
+                    "api", "graphql", "-f", &query, "-f", &owner, "-f", &repo_name,
+                ],
+            );
+            match response {
+                Ok(response) => {
+                    let mut comments = triage::comments(response);
+                    for number in batch {
+                        let read = comments
+                            .remove(number)
+                            .and_then(|comments| triage::read(&comments, viewer));
+                        let at = updated.get(number).copied().unwrap_or_default().to_string();
+                        known.insert((key.clone(), *number), (at, read));
+                    }
+                }
+                Err(error) => problems.push(error.map_message(|message| {
+                    format!("{name}: Idea のコメントを読めない: {message}")
+                })),
+            }
+        }
+        for work in works.iter_mut().filter(|work| work.column == Column::Idea) {
+            work.triage = known
+                .get(&(key.clone(), work.work.issue.0))
+                .and_then(|(_, triage)| triage.clone());
+        }
+        if let Ok(mut shared) = self.triage.lock() {
+            shared.extend(known.into_iter().filter(|((repo, _), _)| repo == &key));
+        }
+    }
+
+    /// 一覧の取得で読んでおいた、作業1つの精査と保留。
+    fn known_triage(&self, work: &WorkRef) -> Option<IdeaTriage> {
+        let key = format!("{}/{}", work.repo.owner, work.repo.name).to_ascii_lowercase();
+        self.triage
+            .lock()
+            .ok()?
+            .get(&(key, work.issue.0))
+            .and_then(|(_, triage)| triage.clone())
     }
 
     fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
@@ -1096,6 +1187,9 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             &prs,
             viewer.as_deref(),
         )?;
+        if summary.column == Column::Idea {
+            summary.triage = self.known_triage(work);
+        }
         // CI は PR の詳細の取得で分かる。
         if let Some(detail) = &pr {
             summary.pr = Some(detail.pr.clone());
@@ -1144,6 +1238,8 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
         Ok(pr)
     }
 }
+
+mod triage;
 
 #[cfg(test)]
 mod tests;

@@ -664,8 +664,7 @@ fn track_card(
         planned_lanes: Vec::new(),
         lane_overlaps: Vec::new(),
         proposed_by,
-        // 精査と保留を出すのは #163 の実装の PR。
-        idea: None,
+        idea: card_idea(track, &state.works, now),
     };
 
     TrackCard {
@@ -744,6 +743,43 @@ fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
             .flat_map(|w| w.tags.iter())
             .find_map(|tag| proposer_of_label(&tag.0))
             .map(str::to_owned)
+    })
+}
+
+/// Idea の Track のカードに出す精査と保留（#163）。つないだ Issue のうち、いちばん新しい精査と、
+/// `now` の時点で続いている、いちばん新しい保留。Idea の列でない Track と、どちらもない Track では `None`。
+fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
+    if track.column != Column::Idea {
+        return None;
+    }
+    let triages: Vec<&IdeaTriage> = track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => Some(item),
+            _ => None,
+        })
+        .flat_map(|item| {
+            works
+                .iter()
+                .filter(move |w| w.work.project == track.project && issue_of(w) == *item)
+        })
+        .filter_map(|w| w.triage.as_ref())
+        .collect();
+    let recommend = triages
+        .iter()
+        .filter_map(|triage| triage.review.as_ref())
+        .max_by_key(|review| review.at)
+        .map(|review| review.recommend);
+    let held_until = triages
+        .iter()
+        .filter_map(|triage| triage.hold.as_ref())
+        .max_by_key(|hold| hold.at)
+        .filter(|hold| hold.is_active(now))
+        .map(|hold| hold.until);
+    (recommend.is_some() || held_until.is_some()).then_some(CardIdea {
+        recommend,
+        held_until,
     })
 }
 
@@ -1252,6 +1288,92 @@ mod tests {
         assert_eq!(duet.proposed_by, None);
         assert_eq!(duet.tags, ["AIagent: Duet", "ui"]);
         assert_eq!(card(3).proposed_by, None);
+    }
+
+    #[test]
+    fn an_idea_card_shows_the_newest_review_and_a_standing_hold() {
+        let secs = |offset: i64| Timestamp::from_unix_secs(at().unix_secs() + offset).unwrap();
+        let review = |recommend, offset| IdeaReview {
+            recommend,
+            text_markdown: String::new(),
+            by: None,
+            at: secs(offset),
+            url: String::new(),
+        };
+        let hold = |until, offset| IdeaHold {
+            until: secs(until),
+            reason: None,
+            at: secs(offset),
+            url: String::new(),
+        };
+        let idea = |n, triage| WorkSummary {
+            column: Column::Idea,
+            triage: Some(triage),
+            ..work(n, None)
+        };
+        let works = vec![
+            idea(
+                1,
+                IdeaTriage {
+                    review: Some(review(IdeaRecommendation::Adopt, -100)),
+                    hold: Some(hold(3600, -50)),
+                },
+            ),
+            // 日付が過ぎた保留は出さない。精査だけ出す。
+            idea(
+                2,
+                IdeaTriage {
+                    review: Some(review(IdeaRecommendation::Decline, -100)),
+                    hold: Some(hold(-1, -50)),
+                },
+            ),
+            // 精査も保留もなければ出さない。
+            WorkSummary {
+                column: Column::Idea,
+                ..work(3, None)
+            },
+        ];
+        let state = fetched(works);
+        let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
+            false
+        });
+        let card = |n: u32| {
+            cards
+                .iter()
+                .find(|c| {
+                    c.track.links.iter().any(|l| {
+                        l.item == TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(n)))
+                    })
+                })
+                .unwrap()
+                .display
+                .idea
+                .clone()
+        };
+        assert_eq!(
+            card(1),
+            Some(CardIdea {
+                recommend: Some(IdeaRecommendation::Adopt),
+                held_until: Some(secs(3600)),
+            })
+        );
+        assert_eq!(
+            card(2),
+            Some(CardIdea {
+                recommend: Some(IdeaRecommendation::Decline),
+                held_until: None,
+            })
+        );
+        assert_eq!(card(3), None);
+        // Idea の列でない Track には出さない。
+        let mut todo = cards
+            .iter()
+            .find(|c| c.display.idea.is_some())
+            .unwrap()
+            .track
+            .clone();
+        todo.column = Column::Todo;
+        assert_eq!(card_idea(&todo, &state.works, at()), None);
     }
 
     #[test]

@@ -4,14 +4,14 @@ use deck_api::{
     AgentSession, AgentSettings, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId,
     AttentionItem, AttentionResolved, AutoStart, AutoStarted, BindingTarget, BlockId, ChannelRef,
     ChoiceAnswer, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer, DismissAnswer, DocItem,
-    DotApproval, ExternalSession, HostId, IdeaIssueSetting, IssueNumber, MergeQueueEntry,
-    MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership, PermissionRequest, PostDraft,
-    PrOrigin, PrRef, PrReview, ProgressReport, ProjectId, ProjectKind, ProjectSummary, RepoRef,
-    ReportId, ReportLink, ReportMedia, Rev, SessionId, SessionObservation, SettingsTarget,
-    SourceStatus, Tag, TextAnswer, TextBlock, ThreadAnchor, ThreadId, ThreadListItem, ThreadPage,
-    ThreadPost, ThreadPostId, ThreadSession, TimelineEntry, ToolResultBlock, ToolUseBlock, Track,
-    TrackId, TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
-    WorkSummary, derived_hue, project_tone,
+    DotApproval, ExternalSession, HostId, IdeaIssueSetting, IdeaTriage, IssueNumber,
+    MergeQueueEntry, MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership,
+    PermissionRequest, PostDraft, PrOrigin, PrRef, PrReview, ProgressReport, ProjectId,
+    ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, Rev, SessionId,
+    SessionObservation, SettingsTarget, SourceStatus, Tag, TextAnswer, TextBlock, ThreadAnchor,
+    ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, ThreadSession, TimelineEntry,
+    ToolResultBlock, ToolUseBlock, Track, TrackId, TrackItem, TrackLink, Truncation, TurnFinished,
+    TurnId, Usage, WorkBinding, WorkRef, WorkSummary, derived_hue, project_tone,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
@@ -172,6 +172,12 @@ fn pr_origin(row: &Row<'_>) -> rusqlite::Result<Option<PrOrigin>> {
     })
 }
 
+/// 作業の精査と保留（JSON）。読めない形（あとの版が形を変えたなど）は、次の取得で埋まるので無しにする。
+fn triage(row: &Row<'_>) -> rusqlite::Result<Option<IdeaTriage>> {
+    let text: Option<String> = row.get("triage")?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
 pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> {
     let tags = tags(
         c,
@@ -196,8 +202,7 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
             };
             Ok(WorkSummary {
                 outside_author: row.get("outside_author")?,
-                // Idea の精査と保留を保存するのは #163 の実装の PR。
-                triage: None,
+                triage: triage(row)?,
                 work: WorkRef {
                     project: ProjectId(row.get("project")?),
                     repo: RepoRef {
