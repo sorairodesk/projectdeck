@@ -54,7 +54,7 @@ pub fn cases() -> Vec<Case> {
             TriageTrackRequest {
                 decision: TriageDecision::Hold(TriageHold {
                     until: at("2027-01-15T00:00:00Z"),
-                    reason: "看板の同期が落ち着いてから考える".into(),
+                    reason: Some("看板の同期が落ち着いてから考える".into()),
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-track-0005".into()),
             },
@@ -63,7 +63,7 @@ pub fn cases() -> Vec<Case> {
             "triage_track_request_decline",
             TriageTrackRequest {
                 decision: TriageDecision::Decline(TriageDecline {
-                    reason: "今の方針（bot は列を動かさない）と合わない".into(),
+                    reason: Some("今の方針（bot は列を動かさない）と合わない".into()),
                 }),
                 idempotency_key: IdempotencyKey("9b2d6c1e-track-0006".into()),
             },
@@ -84,12 +84,19 @@ pub fn cases() -> Vec<Case> {
         }),
         hold: Some(IdeaHold {
             until: at("2027-01-15T00:00:00Z"),
-            reason: "看板の同期が落ち着いてから考える".into(),
+            reason: Some("看板の同期が落ち着いてから考える".into()),
             at: at("2026-12-01T09:00:00Z"),
             url: "https://github.com/example/project-deck/issues/44#issuecomment-1002".into(),
         }),
     });
     cases.push(case("work_summary_idea_triage", idea));
+    cases.push(case(
+        "card_idea",
+        CardIdea {
+            recommend: Some(IdeaRecommendation::Hold),
+            held_until: Some(at("2027-01-15T00:00:00Z")),
+        },
+    ));
     cases.push(case(
         "event_track_updated",
         envelope(1218, DeckEvent::TrackUpdated(track_card().track)),
@@ -112,6 +119,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<SetTrackAfterRequest>(),
         schema::<TriageTrackRequest>(),
         schema::<WorkSummary>(),
+        schema::<CardIdea>(),
         schema::<Track>(),
     ]
 }

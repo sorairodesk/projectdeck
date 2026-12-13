@@ -664,6 +664,8 @@ fn track_card(
         planned_lanes: Vec::new(),
         lane_overlaps: Vec::new(),
         proposed_by,
+        // 精査と保留を出すのは #163 の実装の PR。
+        idea: None,
     };
 
     TrackCard {

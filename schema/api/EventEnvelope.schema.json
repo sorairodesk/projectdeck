@@ -1740,8 +1740,11 @@
           "description": "保留を書いた時刻。"
         },
         "reason": {
-          "description": "保留の理由。",
-          "type": "string"
+          "description": "保留の理由。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "until": {
           "$ref": "#/$defs/Timestamp",
@@ -1754,7 +1757,6 @@
       },
       "required": [
         "until",
-        "reason",
         "at",
         "url"
       ],
@@ -1832,7 +1834,7 @@
               "type": "null"
             }
           ],
-          "description": "続いている保留。最後の保留のあとに新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかは読む側が [`IdeaHold::is_active`] で見る。"
+          "description": "最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。\n画面はこの欄で保留中かを決め直さない。"
         },
         "review": {
           "anyOf": [

@@ -16,8 +16,8 @@ use deck_store::{BoardMove, BoardRef, StoreError, StoreWrite, StoredState};
 
 use super::super::{Service, lock};
 
-/// 見送りの判断を表す Issue のラベル。
-pub(crate) const DECLINED_LABEL: &str = "見送り";
+/// 見送りの判断を表す Issue のラベル（deck-api と共有する）。
+pub(crate) use deck_api::IDEA_DECLINED_LABEL as DECLINED_LABEL;
 
 fn has_label(work: &WorkSummary, name: &str) -> bool {
     work.tags.iter().any(|tag| tag.0 == name)

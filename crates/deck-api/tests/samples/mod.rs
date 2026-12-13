@@ -462,6 +462,7 @@ fn track_card() -> TrackCard {
                 lanes: vec!["api".into()],
             }],
             proposed_by: Some("Muse".into()),
+            idea: None,
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],

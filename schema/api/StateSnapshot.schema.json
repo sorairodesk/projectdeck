@@ -777,6 +777,17 @@
           ],
           "description": "マージキューに入れられる PR（開いていて Draft でなく、キューを設定したリポジトリのもので、\nまだキューにない）。画面はこれがあるときだけ「キューに入れる」を出す。"
         },
+        "idea": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardIdea"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが\n表示の時点で決めたもので、画面は描くだけにする。なければ省く。"
+        },
         "issue": {
           "anyOf": [
             {
@@ -866,6 +877,34 @@
         "agent",
         "stale_agent"
       ],
+      "type": "object"
+    },
+    "CardIdea": {
+      "description": "看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。",
+      "properties": {
+        "held_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。"
+        },
+        "recommend": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaRecommendation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いちばん新しい精査の勧め。精査がなければ省く。"
+        }
+      },
       "type": "object"
     },
     "CardIssue": {
@@ -1327,8 +1366,11 @@
           "description": "保留を書いた時刻。"
         },
         "reason": {
-          "description": "保留の理由。",
-          "type": "string"
+          "description": "保留の理由。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "until": {
           "$ref": "#/$defs/Timestamp",
@@ -1341,7 +1383,6 @@
       },
       "required": [
         "until",
-        "reason",
         "at",
         "url"
       ],
@@ -1419,7 +1460,7 @@
               "type": "null"
             }
           ],
-          "description": "続いている保留。最後の保留のあとに新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかは読む側が [`IdeaHold::is_active`] で見る。"
+          "description": "最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。\n画面はこの欄で保留中かを決め直さない。"
         },
         "review": {
           "anyOf": [

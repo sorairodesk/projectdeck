@@ -53,9 +53,11 @@
       "description": "[`TriageDecision::Decline`] の値。",
       "properties": {
         "reason": {
-          "default": "",
-          "description": "理由（1〜2行）。空でもよい。",
-          "type": "string"
+          "description": "理由（1〜2行）。なければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -64,13 +66,15 @@
       "description": "[`TriageDecision::Hold`] の値。",
       "properties": {
         "reason": {
-          "default": "",
-          "description": "理由（1〜2行）。空でもよい。",
-          "type": "string"
+          "description": "理由（1〜2行）。なければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "until": {
           "$ref": "#/$defs/Timestamp",
-          "description": "この時刻まで寝かせる。今より後にする。"
+          "description": "この時刻まで寝かせる。画面は日付を選ばせ、利用者の地域でのその日の 0 時を UTC にして送る。\n今より前なら `Invalid` を返す。"
         }
       },
       "required": [
@@ -80,7 +84,7 @@
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "description": "`POST /v2/tracks/{track}/triage` の本文。Idea の列の Track を保留か見送りにする。",
+  "description": "`POST /v2/tracks/{track}/triage` の本文。Idea の列の Track を保留か見送りにする。\n\n応答は更新した [`crate::Track`]。サービスはコメントを書いたあと、つないだ作業の\n[`crate::WorkSummary::triage`] を次の取得を待たずに書き換え、`WorkUpdated` を出す。Idea の列に\nない Track には `Conflict` を返す。",
   "properties": {
     "decision": {
       "$ref": "#/$defs/TriageDecision"
