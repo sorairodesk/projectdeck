@@ -1,0 +1,30 @@
+/* おやすみモード（view/overnight.rs、#412）：上のバーの月のボタンと欄、ON の間の帯 */
+.overnight-host { position: relative; display: inline-flex; }
+.overnight-panel {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + var(--space-3));
+  right: 0;
+  width: min(22rem, calc(100vw - 2 * var(--space-5)));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  text-align: left;
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-glass);
+}
+.overnight-title { margin: 0; font-size: inherit; color: var(--ink); }
+.overnight-about, .overnight-when, .overnight-state { margin: 0; font-size: var(--text-sm); }
+.overnight-state { color: var(--accent-ink); }
+.overnight-clock { display: flex; align-items: center; gap: var(--space-4); }
+.overnight-clock input { min-height: var(--size-control); }
+.overnight-panel .actions { display: flex; flex-wrap: wrap; gap: var(--space-3); }
+.overnight-band { display: flex; align-items: center; gap: var(--space-4); color: var(--accent-ink); background: var(--accent-fill); }
+.overnight-band-icon { flex: none; display: inline-flex; }
+@media (pointer: coarse), (max-width: 759px) {
+  .overnight-panel { position: fixed; top: var(--space-6); right: var(--space-5); left: var(--space-5); width: auto; }
+  .overnight-clock input, .overnight-panel .actions button { min-height: var(--size-touch); }
+}

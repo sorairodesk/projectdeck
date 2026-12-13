@@ -15,6 +15,7 @@ use crate::deck;
 use crate::route::{self, Page};
 use crate::sync::Shared;
 use crate::view::icons::settings_icon;
+use crate::view::overnight::OvernightButton;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::pick::{Pick, PickButton};
 use crate::view::time::{now, utc_offset_secs};
@@ -108,6 +109,7 @@ pub fn TopBar(shared: Shared, refresh: Refresh, pick: Pick, page: Signal<Page>) 
                 <Show when=fetching>
                     <span class="spinner" role="progressbar" aria-label="取得中"></span>
                 </Show>
+                <OvernightButton />
                 <PickButton pick=pick />
                 {move || project.get().map(|project| view! {
                     <a
