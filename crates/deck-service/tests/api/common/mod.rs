@@ -765,11 +765,13 @@ pub async fn read<T: DeserializeOwned>(response: Response) -> T {
     serde_json::from_slice(&body).unwrap()
 }
 
-pub async fn error(response: Response, kind: ApiErrorKind) {
+/// 失敗の応答で、種類が `kind` であることを確かめて返す。
+pub async fn error(response: Response, kind: ApiErrorKind) -> ApiError {
     assert_eq!(response.status().as_u16(), kind.http_status());
     assert!(response.headers().contains_key(REV_HEADER));
     let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
     assert_eq!(error.kind, kind, "{}", error.message);
+    error
 }
 
 /// 本文の大きさの上限で断った書き込み（413、`kind` は `invalid`）。

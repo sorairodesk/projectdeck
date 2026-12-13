@@ -319,6 +319,7 @@ pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiEr
         eprintln!("deck-service: 画面に出す前に詳細を落とした: {message}");
     }
     ApiError {
+        hint: None,
         kind,
         message: shown,
     }

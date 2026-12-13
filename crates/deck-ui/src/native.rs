@@ -179,6 +179,7 @@ fn stream(
             }
             Ok(response) => {
                 reply(Err(ClientError::Api(ApiError {
+                    hint: None,
                     kind: ApiErrorKind::Upstream,
                     message: format!("HTTP {}", response.status().as_u16()),
                 })));

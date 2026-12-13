@@ -340,7 +340,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         if !isGet, let entry = try mergeQueueWrite(parts: parts, body: request.httpBody, now: now) {
             return (200, try encoder.encode(entry))
         }
-        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です")
+        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です", hint: nil)
         return (403, try encoder.encode(error))
     }
 

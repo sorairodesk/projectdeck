@@ -82,6 +82,7 @@ pub fn parse(
     if !(200..300).contains(&status) {
         return Err(ClientError::Api(
             serde_json::from_slice(body).unwrap_or_else(|_| ApiError {
+                hint: None,
                 kind: ApiErrorKind::Upstream,
                 message: format!("HTTP {status}"),
             }),

@@ -46,6 +46,7 @@ impl FetchClient {
             self.inbox.borrow_mut().push_back((
                 id,
                 Err(ClientError::Api(ApiError {
+                    hint: None,
                     kind: ApiErrorKind::Internal,
                     message: "出来事のストリームを開けません".to_owned(),
                 })),
@@ -74,6 +75,7 @@ impl FetchClient {
             // CLOSED はブラウザがつなぎ直さない失敗。それ以外は自動でつなぎ直す。
             let error = if handle.ready_state() == EventSource::CLOSED {
                 ClientError::Api(ApiError {
+                    hint: None,
                     kind: ApiErrorKind::Upstream,
                     message: "出来事のストリームが終了しました".to_owned(),
                 })

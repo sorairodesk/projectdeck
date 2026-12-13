@@ -147,6 +147,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
             .await
             .unwrap_or_else(|error| {
                 Err(ApiError {
+                    hint: None,
                     kind: ApiErrorKind::Internal,
                     message: error.to_string(),
                 })
@@ -180,6 +181,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                 };
                 file.unwrap_or_else(|| {
                     error_response(ApiError {
+                        hint: None,
                         kind: ApiErrorKind::NotFound,
                         message: "そのパスはない".into(),
                     })
@@ -310,6 +312,7 @@ async fn check_host(State(service): State<Arc<Service>>, request: Request, next:
     // `Host` のない要求はブラウザからは来ない。
     match request.headers().get(header::HOST) {
         Some(host) if !host_allowed(host, service.host_names()) => error_response(ApiError {
+            hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "この Host では受けない".into(),
         }),
@@ -385,6 +388,7 @@ fn shown_error(error: ApiError, mod_origin_only: bool) -> ApiError {
         error.kind, error.message
     );
     ApiError {
+        hint: None,
         kind: error.kind,
         message: message.into(),
     }
@@ -473,6 +477,7 @@ async fn pick_context_allowed(service: Arc<Service>, parts: &Parts) -> Result<bo
 
 fn other_site() -> ApiError {
     ApiError {
+        hint: None,
         kind: ApiErrorKind::Forbidden,
         message: "別のサイトからの書き込みは受けない".into(),
     }
@@ -555,6 +560,7 @@ async fn add_rev(State(service): State<Arc<Service>>, request: Request, next: Ne
 
 fn invalid(message: String) -> ApiError {
     ApiError {
+        hint: None,
         kind: ApiErrorKind::Invalid,
         message,
     }
@@ -562,6 +568,7 @@ fn invalid(message: String) -> ApiError {
 
 fn internal(message: String) -> ApiError {
     ApiError {
+        hint: None,
         kind: ApiErrorKind::Internal,
         message,
     }
@@ -744,6 +751,7 @@ async fn blocking(
         .await
         .unwrap_or_else(|error| {
             Err(ApiError {
+                hint: None,
                 kind: ApiErrorKind::Internal,
                 message: error.to_string(),
             })
@@ -1016,6 +1024,7 @@ fn file_response(
 ) -> Result<Response, ApiError> {
     let file = File::open(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: "報告のファイルがない".into(),
         },

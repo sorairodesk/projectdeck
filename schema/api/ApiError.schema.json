@@ -1,5 +1,20 @@
 {
   "$defs": {
+    "ApiErrorHint": {
+      "description": "失敗のあとにできること（[`ApiError::hint`]）。\n\n前の版のクライアント（Swift のアプリ）が読めなくなるので、値は減らさず、足すときはクライアントを先に\n合わせる。",
+      "oneOf": [
+        {
+          "const": "new_session",
+          "description": "このセッションはもう再開できない（作業フォルダが消えた、終わった など）。続けるなら新しい\nセッションで始める。",
+          "type": "string"
+        },
+        {
+          "const": "retry_later",
+          "description": "今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、\nチェックポイントへ戻している途中 など）。",
+          "type": "string"
+        }
+      ]
+    },
     "ApiErrorKind": {
       "description": "失敗の種類。",
       "oneOf": [
@@ -46,6 +61,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "失敗の応答。",
   "properties": {
+    "hint": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ApiErrorHint"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "断られたあとに利用者ができること。画面はこれでボタンを出し分ける（文の中身で見分けない）。\n分からないとき・特にないときは省く。前の版のサービスの応答にもない。"
+    },
     "kind": {
       "$ref": "#/$defs/ApiErrorKind"
     },

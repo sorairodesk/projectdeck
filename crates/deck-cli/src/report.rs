@@ -229,6 +229,7 @@ mod tests {
         assert_eq!(body, b"image");
 
         let failure = ApiError {
+            hint: None,
             kind: ApiErrorKind::Invalid,
             message: "だめ".into(),
         };

@@ -206,7 +206,7 @@ impl Service {
     pub(super) fn ensure_dir_not_restoring(&self, cwd: &str) -> Result<(), ApiError> {
         let restoring: Vec<PathBuf> = lock(&self.restoring).iter().cloned().collect();
         if restoring.iter().any(|dir| uses_dir(cwd, dir)) {
-            return Err(conflict(RESTORING));
+            return Err(conflict(RESTORING).with_hint(ApiErrorHint::RetryLater));
         }
         Ok(())
     }
@@ -432,6 +432,7 @@ mod tests {
             let refused = send(&service, target, &format!("k-{}", target.0)).unwrap_err();
             assert_eq!(refused.kind, ApiErrorKind::Conflict);
             assert_eq!(refused.message, RESTORING);
+            assert_eq!(refused.hint, Some(ApiErrorHint::RetryLater));
         }
         send(&service, &other, "k-other").unwrap();
         drop(mark);

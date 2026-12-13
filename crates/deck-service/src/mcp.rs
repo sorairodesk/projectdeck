@@ -573,6 +573,7 @@ pub(crate) fn duet_tools() -> Value {
 
 fn invalid_argument(message: &str) -> ApiError {
     ApiError {
+        hint: None,
         kind: ApiErrorKind::Invalid,
         message: message.into(),
     }
@@ -625,6 +626,7 @@ pub(crate) fn duet_call(
             }))
         }
         _ => Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
         }),
@@ -750,6 +752,7 @@ fn call(
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| ApiError {
+                    hint: None,
                     kind: ApiErrorKind::Invalid,
                     message: "session を指定する".into(),
                 })?;
@@ -773,6 +776,7 @@ fn call(
         | "create_issue"
         | "enqueue_pr" => service.dot_write(coordinator, name, arguments),
         _ => Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
         }),
@@ -786,6 +790,7 @@ fn hosts_summary(service: &Arc<Service>, options: &StateOptions) -> Result<Value
         .projects
         .retain(|pool| options.project_matches(&pool.project));
     serde_json::to_value(capacity).map_err(|error| ApiError {
+        hint: None,
         kind: ApiErrorKind::Internal,
         message: error.to_string(),
     })
@@ -798,6 +803,7 @@ fn work_tool(
     arguments: &Value,
 ) -> Result<Value, ApiError> {
     let invalid = || ApiError {
+        hint: None,
         kind: ApiErrorKind::Invalid,
         message: "project、repo（owner/name）、issue を指定する".into(),
     };
@@ -812,6 +818,7 @@ fn work_tool(
         .ok_or_else(invalid)?;
     if !in_scope(&project) {
         return Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "受け持ちの企画ではない".into(),
         });
@@ -829,6 +836,7 @@ fn work_tool(
         && untaken_outside(&snapshot, stored)
     {
         return Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "外の人が書いた Issue で、利用者がまだ Track に取り込んでいないので読めない"
                 .into(),

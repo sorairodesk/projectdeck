@@ -295,6 +295,7 @@ impl DemoClient {
 
     fn not_found() -> ClientError {
         ClientError::Api(ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: "見本にありません".into(),
         })
