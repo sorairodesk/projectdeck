@@ -292,6 +292,11 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     );
     let item = open.iter().find(|a| a.id == attention).unwrap();
     assert_eq!(item.work, Some(work_ref(1)));
+    // 推しも前提も付けなかったので、材料不足の印が付く（#226）。
+    assert_eq!(
+        item.display.as_ref().unwrap().missing,
+        vec![PacketGap::Recommendation, PacketGap::Premise]
+    );
     // 問いの後ろが同じでも、別の問いは重ねない（「］」を含む問いで、頭を切り違えない）。
     let ask = async |question: &str| {
         let (failed, asked) = cloud_tool(

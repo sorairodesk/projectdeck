@@ -2,16 +2,22 @@
 //! 一覧は `snapshot.attention` をそのまま読むので、出来事が届けば、全体の取り直しを待たずに出る。
 //! 一覧の画面（判断待ち）と同じ並び（急ぐもの、新しいものの順）と回答の欄（`AnswerPanel`）を使う。
 //! スヌーズ中のものは出さず、数えない。
+//!
+//! 看板の上の注意の予算（#272）の1行（[`AttentionBudgetLine`]）もここに置く。こちらはスヌーズ中も含めて
+//! 開いている数を数える（溜まっている量を見るため）。
 
 use deck_api::{AttentionId, AttentionItem, AttentionKind};
 use leptos::prelude::*;
 
+use crate::answer::budget_line;
 use crate::cards;
+use crate::client;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::snooze::{self as snoozing, SnoozeControl};
-use crate::view::time::now;
+use crate::view::time::{now, utc_offset_secs};
+use wasm_bindgen_futures::spawn_local;
 
 use super::display;
 
@@ -69,6 +75,52 @@ pub fn DecisionBand(shared: Shared) -> impl IntoView {
     }
 }
 
+/// 注意の予算の1行：いま開いている判断待ちの数、いちばん古い待ち、今日答えた数。開いている数と古さは
+/// スナップショットから（出来事が届けばすぐ変わる）、今日答えた数はサービスの集計から読む。集計は
+/// 開いている判断待ちの顔ぶれが変わるたびに取り直す（答えれば閉じて、顔ぶれが変わる）。集計が読めない
+/// ときは、今日答えた数だけ省く。
+#[component]
+pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
+    let open = Memo::new(move |_| {
+        shared.snapshot.with(|s| {
+            s.as_ref().map(|s| {
+                let mut ids: Vec<AttentionId> = s.attention.iter().map(|a| a.id.clone()).collect();
+                ids.sort();
+                let oldest = s.attention.iter().map(|a| a.created_at).min();
+                (ids, oldest)
+            })
+        })
+    });
+    let answered = RwSignal::new(None::<u32>);
+    Effect::new(move |_| {
+        // 顔ぶれが変わったときだけ取り直す（`open` は値が同じなら知らせない）。
+        if open.with(Option::is_none) {
+            return;
+        }
+        open.track();
+        spawn_local(async move {
+            if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
+                answered.set(stats.budget.map(|budget| budget.answered_today));
+            }
+        });
+    });
+    let line = move || {
+        open.with(|open| {
+            open.as_ref().map(|(ids, oldest)| {
+                let oldest = oldest.map(|at| cards::ago(at, now()));
+                budget_line(ids.len(), oldest.as_deref(), answered.get())
+            })
+        })
+    };
+    view! {
+        <Show when=move || open.with(Option::is_some)>
+            <span class="weak attention-budget" data-ui="attention-budget" aria-label="注意の予算">
+                {line}
+            </span>
+        </Show>
+    }
+}
+
 #[component]
 fn DecisionRow(row: Row) -> impl IntoView {
     let Row { item, origin } = row;
@@ -78,6 +130,7 @@ fn DecisionRow(row: Row) -> impl IntoView {
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
+    let missing = super::missing_chip(&shown);
     let id: AttentionId = item.id.clone();
     let class = if item.kind == AttentionKind::Permission {
         "card attention-card attention-permission decision-card"
@@ -88,6 +141,7 @@ fn DecisionRow(row: Row) -> impl IntoView {
         <li>
             <article class=class data-ui="decision-card" data-ui-key=id.0>
                 <span class="weak">{meta}</span>
+                {missing}
                 {super::ask_view(item.kind, shown.title, "attention-ask decision-ask")}
                 <AnswerPanel item=item.clone() />
                 <SnoozeControl item=item />
