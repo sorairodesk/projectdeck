@@ -106,6 +106,16 @@ pub(super) fn is_done(track: &Track, works: &[WorkSummary]) -> bool {
     }
 }
 
+/// `track` から見て、前の Track `before` が終わったか。同じ区画を持つ前の Track は、区画を手放した
+/// とき（Done の列に入るかしまったとき）に終わる。契約 PR のように途中で PR を merge しても、区画を
+/// 持っているあいだは終わっていない（#50）。ほかの前の Track は [`is_done`]。
+fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
+    match before.lanes.iter().any(|lane| track.lanes.contains(lane)) {
+        true => lane_lock::frees(before, track),
+        false => is_done(before, works),
+    }
+}
+
 /// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track は除く。
 fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
     track
@@ -116,9 +126,9 @@ fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
         .collect()
 }
 
-/// 自動で始める条件がそろった Track。まだ始めておらず、前の Track がすべて終わり、区画が空いている
-/// もの（`lane_lock.rs`）。区画を待つ前の Track は、Done の列に入れば終わったものとする。同じ区画を
-/// 待つ Track が2つ以上あれば、先に並ぶ1つだけを返す（残りは、その Track が終わるまで待つ）。
+/// 自動で始める条件がそろった Track。まだ始めておらず、前の Track がすべて終わり（[`before_done`]）、
+/// 区画が空いているもの（`lane_lock.rs`）。同じ区画を待つ Track が2つ以上あれば、先に並ぶ1つだけを
+/// 返す（残りは、その Track が終わるまで待つ）。
 pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
     let holders = lane_lock::holders(state);
     let mut taken: HashSet<(&ProjectId, &str)> = HashSet::new();
@@ -135,7 +145,7 @@ pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
         }
         let after_done = open_after(track, state)
             .iter()
-            .all(|before| is_done(before, &state.works) || lane_lock::frees(before, track));
+            .all(|before| before_done(before, track, &state.works));
         if !after_done {
             continue;
         }
@@ -175,8 +185,7 @@ pub(super) fn card_order(
         .into_iter()
         .map(|before| {
             let mut order = order_track(before, &state.works);
-            // 区画を待つ前の Track は、Done の列に入れば終わったものとする。
-            order.done |= lane_lock::frees(before, track);
+            order.done = before_done(before, track, &state.works);
             order
         })
         .collect();
@@ -743,10 +752,10 @@ mod tests {
         );
     }
 
-    /// 区画を待って前の Track にした Track は、前の Track の PR が close されただけでは始めない。前の Track
-    /// が Done に入ると始める（#50）。
+    /// 区画を待って前の Track にした Track は、前の Track の PR が merge か close されただけでは始めない。
+    /// 前の Track が Done に入ると始める（#50）。
     #[test]
-    fn a_track_waiting_for_a_lane_starts_when_the_holder_enters_done_not_when_its_pr_closes() {
+    fn a_track_waiting_for_a_lane_starts_when_the_holder_enters_done_not_when_its_pr_ends() {
         let mut a = track("a", 1, Some(10));
         a.lanes = vec!["tracks".into()];
         a.auto_start = Some(AutoStart {
@@ -767,11 +776,16 @@ mod tests {
         let ids = |s: &StoredState| -> Vec<String> {
             ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
         };
+        for pr in [PrState::Merged, PrState::Closed] {
+            let s = state(vec![a.clone(), b.clone()], vec![work(1, Some((10, pr)))]);
+            assert!(ids(&s).is_empty(), "PR の {pr:?} では始めない");
+            let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
+            assert!(
+                !order.after[0].done,
+                "区画を持つ前の Track はまだ終わっていない: {pr:?}"
+            );
+        }
         let closed = vec![work(1, Some((10, PrState::Closed)))];
-        let s = state(vec![a.clone(), b.clone()], closed.clone());
-        assert!(ids(&s).is_empty(), "PR の close では始めない");
-        let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
-        assert!(!order.after[0].done, "前の Track はまだ終わっていない");
 
         a.column = Column::Done;
         let s = state(vec![a, b.clone()], closed);

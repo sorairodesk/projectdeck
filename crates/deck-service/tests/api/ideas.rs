@@ -112,7 +112,7 @@ async fn promoting_puts_the_issue_on_a_track_at_once() {
     assert_eq!(holders.len(), 1, "Issue の Track は1つ");
     assert_eq!(holders[0].track.column, Column::Idea);
     assert_eq!(holders[0].track.title, "思いつき");
-    // 2度目の Issue 化も、次の取得も、Track を増やさない。
+    // 2度目の Issue 化は、Track を増やさない。
     let _: Idea = read(h.promote(&idea).await).await;
     assert_eq!(h.state().await.tracks.len(), state.tracks.len());
 }

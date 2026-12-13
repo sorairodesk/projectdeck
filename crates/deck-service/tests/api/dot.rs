@@ -795,6 +795,30 @@ async fn dot_issue_without_a_track_gets_one_at_once() {
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     let waiting = written(&app, "start_track_session", start).await;
     assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+
+    // 同じ内容を、別の Track を渡して頼んでも、Issue をその Track に2つ目として付けない。
+    let other = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "別の作業" }),
+    )
+    .await;
+    let other = other["track"]["id"].as_str().unwrap().to_string();
+    let with_track =
+        serde_json::json!({ "title": "通知を減らす", "body": "詳しく", "track": other });
+    let reply = written(&app, "create_issue", with_track).await;
+    assert_eq!(reply["track"].as_str(), Some(track.as_str()), "{reply}");
+    assert!(
+        reply["warning"].as_str().unwrap().contains(&track),
+        "{reply}"
+    );
+    let state = h.state().await;
+    let holders = state
+        .tracks
+        .iter()
+        .filter(|c| c.track.links.iter().any(|l| l.item == item))
+        .count();
+    assert_eq!(holders, 1, "Issue の Track は1つ");
 }
 
 /// dot の質問の答えの知らせ。

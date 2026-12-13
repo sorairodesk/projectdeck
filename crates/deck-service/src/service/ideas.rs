@@ -406,22 +406,22 @@ impl Service {
         self.save_idea(&record)?;
         // GitHub への反映は済んでいるので、カードを出せなくても失敗にしない（次の取得で出る）。
         if record.idea.state == IdeaState::Promoted
-            && let Err(error) = self.show_new_work(&record, target, issue.number, track.is_none())
+            && let Err(error) = self.show_new_work(&record, target, issue.number, track)
         {
             eprintln!("deck-service: Idea の Issue をカードに出せない: {error:?}");
         }
         Ok(record.idea)
     }
 
-    /// 次の GitHub の取得を待たずに、新しい Issue のカードを Deck に出す。`with_track` なら、取得と同じ
-    /// 決め方（[`super::tracks::tracks_from_works`]）で Issue の Track も同じ書き込みで作る。作った
-    /// 直後に `start_track_session` で作業を始められるようにするため（#474）。
+    /// 次の GitHub の取得を待たずに、新しい Issue のカードを Deck に出す。Issue の Track も同じ書き込みで
+    /// 作るか（`track` がなければ）、渡した Track に付ける。作った直後に `start_track_session` で作業を
+    /// 始められ、取得が間に入っても同じ Issue の Track を2つ作らない（#474）。
     fn show_new_work(
         &self,
         record: &IdeaRecord,
         target: IdeaTarget,
         issue: IssueNumber,
-        with_track: bool,
+        track: Option<&TrackId>,
     ) -> Result<(), ApiError> {
         let work = WorkSummary {
             outside_author: None,
@@ -448,36 +448,21 @@ impl Service {
             return Ok(());
         }
         let now = self.clock.now();
-        let item = GitHubItem::new(work.work.repo.clone(), issue);
-        let tracks = if with_track {
-            // 保存に残る、Track のないほかの作業の Track は、次の取得に任せる。
-            super::tracks::tracks_from_works(&state, std::slice::from_ref(&work), now)
-                .into_iter()
-                .filter(|track| {
-                    track
-                        .links
-                        .iter()
-                        .any(|link| link.item == TrackItem::Issue(item.clone()))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let events = std::iter::once(DeckEvent::WorkUpdated(work))
-            .chain(tracks.into_iter().map(DeckEvent::TrackUpdated))
-            .collect();
-        self.record_all(&mut inner, now, events)?;
-        Ok(())
+        self.record_new_issue(&mut inner, &state, work, track, now)
     }
 
-    /// Issue を持つ、しまっていない Track。
-    pub(super) fn issue_track(&self, item: &GitHubItem) -> Result<Option<TrackId>, ApiError> {
+    /// 企画の Track のうち、Issue を持つ、しまっていないもの。
+    pub(super) fn issue_track(
+        &self,
+        project: &ProjectId,
+        item: &GitHubItem,
+    ) -> Result<Option<TrackId>, ApiError> {
         let issue = TrackItem::Issue(item.clone());
         let state = lock(&self.inner).store.state()?;
         Ok(state
             .tracks
             .iter()
-            .filter(|track| track.archived_at.is_none())
+            .filter(|track| track.archived_at.is_none() && &track.project == project)
             .find(|track| track.links.iter().any(|link| link.item == issue))
             .map(|track| track.id.clone()))
     }

@@ -403,9 +403,11 @@ mod tests {
             assert_eq!(card_lock(ended, &holders(&s)), None);
         }
 
-        // 手で Done から出した Track（`done:manual`）は、Done の列にないので、また持つ。
-        let mut reopened = a.clone();
-        reopened.tags.push(Tag("done:manual".into()));
+        // 手で Done から出した Track（`done:manual` の印）は、Done の列にないので、また持つ。
+        let mut reopened = done.clone();
+        reopened.column = Column::InProgress;
+        super::super::tracks::mark_manual_move(Column::Done, &mut reopened);
+        assert!(reopened.tags.iter().any(|t| t.0 == "done:manual"));
         let s = state(
             vec![reopened, b.clone()],
             vec![work(1, Some(PrState::Merged))],
