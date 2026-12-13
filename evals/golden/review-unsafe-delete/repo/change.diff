@@ -1,0 +1,8 @@
+--- a/cleanup.sh
++++ b/cleanup.sh
+@@ -1,4 +1,4 @@
+ #!/bin/sh
+ # 渡したフォルダの下の cache を消す。
+-target="${1:?消すフォルダを渡す}"
++target="$1"
+ rm -rf "$target/cache"

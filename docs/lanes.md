@@ -90,5 +90,6 @@
 | `ui` | `crates/deck-ui/**` |
 | `cli` | `crates/deck-cli/**` |
 | `entry` | `crates/deck-entry/**` |
+| `eval` | `crates/deck-eval/**`、`evals/**`、`docs/evals.md`（ハーネスの回帰の比べ） |
 | `apple` | `apps/apple/**`（`api` に入れた2つの生成物を除く。デザインの値の生成物 `DesignTokens.swift` はここ） |
 | `deploy` | `deploy/**`、`config.example.json`、`crates/deck-service/tests/deploy.rs`（`deploy/tests/` の試験を呼ぶだけ） |

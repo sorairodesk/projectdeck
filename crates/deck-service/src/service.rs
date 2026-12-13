@@ -77,6 +77,7 @@ pub use fix_loop::{
 };
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod harness;
+pub use harness::apply_work_harness;
 mod lane_lock;
 mod lane_plan;
 mod projects;

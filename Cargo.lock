@@ -745,6 +745,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "deck-eval"
+version = "0.1.0"
+dependencies = [
+ "deck-agent",
+ "deck-api",
+ "deck-service",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "deck-pick"
 version = "0.1.0"
 dependencies = [
