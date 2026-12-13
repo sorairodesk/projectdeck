@@ -13,10 +13,14 @@ cd "$(dirname "$0")/../.."
 
 # WASM の予算。wasm-bindgen を通す前の deck_web.wasm を gzip -9 にした大きさで見る（配る本文は
 # wasm-bindgen が飾りの節を落とすので、これより少し小さい）。増えたら、何が増やしたかを確かめてから上げる。
-wasm_budget=2000000
+wasm_budget=1800000
 
 build_wasm() {
     # profile は workspace の Cargo.toml にしか置けないので、ここだけ環境変数で小さくする。
+    # `erase_components` は Leptos の画面の型を消して1つの型にまとめる（#149）。画面ごとに型が展開されなく
+    # なり、WASM が gzip で15%ほど小さくなる。動きは変わらない。この cfg は wasm32 のビルドにだけ付く
+    # （--target を付けたビルドでは、RUSTFLAGS は build script や proc macro に掛からない）。
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg erase_components" \
     CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
     CARGO_PROFILE_RELEASE_LTO=true \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
