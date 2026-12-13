@@ -39,6 +39,10 @@ use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, Syst
 
 use crate::WorkHint;
 
+mod slots;
+
+pub use slots::slot_of;
+
 /// `git fetch` を待つ時間。起動の要求はこのあいだ待たされる。
 const GIT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -260,8 +264,32 @@ impl Workspaces {
     fn work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
         let mut handed_out = handed_out();
         let path = self.prepare_work(work, hint)?;
+        self.record_slot(work, &path);
         handed_out.insert(path.clone(), Instant::now());
         Ok(path)
+    }
+
+    /// サービスの PC の worktree `path` に、ポートの帯と DB 名を記録する（[`slots`]。記録があれば
+    /// 変えない）。鍵のブランチは、今 checkout されているブランチ（detached HEAD なら `HEAD`）。
+    /// 書けなくても作業フォルダは使う。[`HANDED_OUT`] の鍵を持って呼ぶので、同時に用意している
+    /// ほかの worktree と同じ帯を選ばない。
+    fn record_slot(&self, work: &WorkRef, path: &Path) {
+        if self.shell != Shell::Local {
+            return;
+        }
+        let branch = self
+            .shell
+            .git(path, &["symbolic-ref", "--short", "-q", "HEAD"])
+            .ok()
+            .filter(|branch| !branch.is_empty())
+            .unwrap_or_else(|| "HEAD".into());
+        let key = slots::slot_key(&work.repo.owner, &work.repo.name, &branch);
+        slots::ensure_slot(
+            path,
+            &key,
+            &branch,
+            self.repos.values().map(PathBuf::as_path),
+        );
     }
 
     fn prepare_work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {
@@ -1456,6 +1484,56 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn each_worktree_gets_its_own_port_slot_and_keeps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspaces = fixture(dir.path());
+        let hint = |title| WorkHint {
+            title: Some(title),
+            pr: None,
+        };
+        let a = workspaces
+            .resolve(SessionRole::Work, &work(1), hint("port slots"))
+            .unwrap();
+        let slot_a = slot_of(&a).unwrap();
+        let key = slots::slot_key("o", "r", "feature/port-slots");
+        assert_eq!(
+            Some(slot_a.port),
+            slots::pick_port(&key, &Default::default())
+        );
+        assert_eq!(slot_a.db_name, slots::db_name(&key, "feature/port-slots"));
+
+        // 同じ鍵がほかの worktree の帯とぶつかれば、次の帯へずらす。
+        let git_dir_a = deck_agent::git_dir(&a).unwrap();
+        fs::write(git_dir_a.join(slots::SLOT_FILE), "port=10000\ndb=taken\n").unwrap();
+        let b = workspaces
+            .resolve(SessionRole::Work, &work(2), hint("other work"))
+            .unwrap();
+        let slot_b = slot_of(&b).unwrap();
+        assert_ne!(slot_b.port, 10_000);
+        // 記録があれば、ブランチを変えても、使い直しても変えない。
+        git(&b, &["checkout", "--quiet", "-b", "moved"]).unwrap();
+        let again = workspaces
+            .resolve(SessionRole::Work, &work(2), WorkHint::default())
+            .unwrap();
+        assert_eq!(slot_of(&again), Some(slot_b.clone()));
+
+        // 記録のない worktree（記録を始める前に作ったもの）には、次に使うときに書く。
+        let git_dir_b = deck_agent::git_dir(&b).unwrap();
+        fs::remove_file(git_dir_b.join(slots::SLOT_FILE)).unwrap();
+        assert_eq!(slot_of(&b), None);
+        workspaces
+            .resolve(SessionRole::Work, &work(2), WorkHint::default())
+            .unwrap();
+        let rewritten = slot_of(&b).unwrap();
+        assert_ne!(rewritten.port, 10_000);
+        assert_eq!(
+            rewritten.db_name,
+            slots::db_name(&slots::slot_key("o", "r", "moved"), "moved")
+        );
+        assert_eq!(slot_of(dir.path()), None);
     }
 
     #[test]
