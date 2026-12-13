@@ -3689,6 +3689,8 @@ async fn a_wip_track_without_a_moving_session_is_told_to_the_dot_then_reported_a
         ..track_change("wip1")
     };
     let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &wip).await).await;
+    // dot が承認なしで始められる企画（始められなければ、セッションのない Track は見ない）。
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
     let left_notices = |h: &Harness| -> Vec<String> {
         h.runtime
             .calls()

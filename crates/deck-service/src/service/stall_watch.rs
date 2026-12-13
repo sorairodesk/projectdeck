@@ -27,15 +27,23 @@
 //!    [`DRAFT_STALL_SECS`] 秒たったもの。merge は利用者か自動マージかキューの判断なので、Deck は書き込ま
 //!    ずに利用者に知らせる。
 //! 4. **作業中の Track の取り残し**（#49）：しまっていない作業中の列の Track で、次のどれにも当たらない
-//!    もの。動いている作業セッション（ターンの途中、起こす順番待ち、権限や入力の待ち）がある。開いた PR が
-//!    あり、CI・レビュー・キューのどれかを待っている（CI が落ちた PR は待っていない。状態の読めない PR は
-//!    待っているものとする）。前の Track か区画の順番を待っている（`auto_start` を始める前、前の Track が
-//!    終わっていない）。クラウドで作業している。本番の入れ替えなどで作業セッションが止まっても、Track は
-//!    作業中のまま残り、だれも知らせないため。[`LEFT_NOTICE_SECS`] 秒続いたら dot に1回知らせ（再開できる
-//!    セッションがあれば `send_to_session`、なければ `start_track_session`、PR が merge 済みなら Done の
-//!    候補として確かめるよう書く）、知らせてから [`LEFT_STALL_SECS`] 秒たっても動かなければ、利用者に
-//!    知らせる。dot のいない企画は、[`LEFT_NOTICE_SECS`] 秒で利用者に知らせる。dot の作業が多い間は
-//!    数えない。失敗で終わったセッションの止まり（上の 2）で見ている Track は、ここでは見ない。
+//!    もの。紐づいたセッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か、Deck の外で
+//!    使われていて終わっていない。開いた PR があり、CI・レビュー・キューのどれかを待っている（CI が落ちた
+//!    PR は待っていない。状態の読めない PR は待っているものとする）。前の Track か区画の順番を待っている
+//!    （`auto_start` を始める前、前の Track が終わっていない）。Track の作業かセッションについて、利用者の
+//!    答えを待つ判断待ちが開いている。クラウドで作業している。失敗で終わったセッションの止まり（上の 2）で
+//!    見ている。本番の入れ替えなどで作業セッションが止まっても、Track は作業中のまま残り、だれも知らせない
+//!    ため。
+//!    - [`LEFT_NOTICE_SECS`] 秒続いたら dot に1回知らせる。再開できるセッションがあれば
+//!      `send_to_session`、なければ `start_track_session`、PR が merge 済み（close だけの PR は作り直す
+//!      ことがあるので数えない）なら Done の候補として確かめるよう書く。知らせてから [`LEFT_STALL_SECS`]
+//!      秒たっても動かなければ、利用者に知らせる。dot が再開して動いたあと、また止まったときも、知らせ直さ
+//!      ずに利用者に知らせる（知らせた印は、Track が待つものを持つか、作業中の列を出るまで残す）。
+//!    - dot がいないか、作業の開始に承認が要り「使っていいよ」も OFF の企画は、[`LEFT_NOTICE_SECS`] 秒で
+//!      利用者に知らせる。ただし Deck のセッションが1つも紐づいていない Track は、人が Deck の外で作業して
+//!      いるものとして見ない。
+//!    - dot の作業が多い間は数えない（時計も止める）。サービスを起動した最初の回は、利用者に知らせない
+//!      （再起動で止まったことを、dot がまだ知らないため）。
 //!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
@@ -227,6 +235,8 @@ pub(crate) struct StallWatch {
     last_run: Option<Timestamp>,
     /// セッションの動いた時刻の覚え（メモリだけ）。
     moved: MovedMemo,
+    /// 起動してから見張った回数（メモリだけ）。
+    rounds: u32,
 }
 
 impl StallWatch {
@@ -302,6 +312,7 @@ impl StallWatch {
         let taken = self.session_stalls(state, now, inputs, &mut plan);
         self.pr_stalls(state, now, &mut plan);
         self.left_stalls(state, now, inputs, &taken, &mut plan);
+        self.rounds = self.rounds.saturating_add(1);
         if self.file != before {
             self.save();
         }
@@ -542,7 +553,11 @@ impl StallWatch {
         plan: &mut Plan,
     ) {
         let prs = pr_refs(state);
-        let mut seen: HashSet<TrackId> = HashSet::new();
+        let first_round = self.rounds == 0;
+        // 時計を続ける Track と、dot に知らせた印を残す Track。動いている間は時計だけ止め、知らせた印は
+        // 残す（dot が再開してもまた止まるのを繰り返すとき、知らせ直さずに利用者へ知らせるため）。
+        let mut counting: HashSet<TrackId> = HashSet::new();
+        let mut told: HashSet<TrackId> = HashSet::new();
         for track in state
             .tracks
             .iter()
@@ -551,29 +566,48 @@ impl StallWatch {
             if taken.contains(&track.id)
                 || (inputs.cloud)(&track.id)
                 || waits_in_order(track, state)
+                || asks_user(track, state)
             {
                 continue;
             }
+            let Some(pr) = pr_look(track, state, &prs) else {
+                continue;
+            };
             let ids = tracks::track_session_ids(track, &state.bindings);
-            let work: Vec<&AgentSession> = state
+            let bound: Vec<&AgentSession> = state
                 .sessions
                 .iter()
-                .filter(|s| ids.contains(&s.id) && s.role == Some(SessionRole::Work))
+                .filter(|s| ids.contains(&s.id) && s.role != Some(SessionRole::Coordinator))
                 .collect();
-            if work.iter().any(|s| is_moving(s.state)) {
+            told.insert(track.id.clone());
+            // 動いているセッションか、外で（人が）使っている終わっていないセッションがあれば、待つ。
+            if bound.iter().any(|s| {
+                is_moving(s.state)
+                    || (!matches!(s.ownership, Ownership::Owned(_)) && !is_ended(s.state))
+            }) {
                 continue;
             }
-            let pr = match pr_look(track, state, &prs) {
-                Some(pr) => pr,
-                None => continue,
-            };
-            seen.insert(track.id.clone());
             if (inputs.busy)(&track.project) {
-                // 待っているだけなので数えないが、前の止まりは解けたことにしない。
+                // 待っているだけなので数えない（時計も止める）が、前の止まりは解けたことにしない。
                 plan.held
                     .push((track.project.clone(), StallKind::Left, left_key(track)));
                 continue;
             }
+            let work: Vec<&AgentSession> = bound
+                .iter()
+                .filter(|s| s.role == Some(SessionRole::Work))
+                .copied()
+                .collect();
+            let owned = work
+                .iter()
+                .any(|s| matches!(s.ownership, Ownership::Owned(_)));
+            let starter = (inputs.has_dot)(&track.project) && (inputs.startable)(&track.project);
+            // 続ける人のいない企画で、Deck のセッションが1つもない Track は、人が Deck の外で作業して
+            // いるものとして見ない。
+            if !starter && !owned {
+                continue;
+            }
+            counting.insert(track.id.clone());
             let first = *self.file.left.entry(track.id.clone()).or_insert(now);
             if first.secs_until(now) < LEFT_NOTICE_SECS {
                 continue;
@@ -586,8 +620,9 @@ impl StallWatch {
                 .copied();
             let last = resumable.or_else(|| work.last().copied());
             let detail = left_detail(last, resumable.is_some(), &pr);
+            let key = left_key(track);
             let stall = |reason: &str| Stall {
-                key: left_key(track),
+                key: key.clone(),
                 project: track.project.clone(),
                 kind: StallKind::Left,
                 line: format!(
@@ -598,33 +633,48 @@ impl StallWatch {
                 work: first_work(track, state),
                 session: last.map(|s| s.id.clone()),
             };
-            if !(inputs.has_dot)(&track.project) {
-                plan.stalls
-                    .push(stall("企画に dot がいないので、続ける人がいない"));
-                continue;
-            }
-            match self.file.left_told.get(&track.id) {
-                Some(at) if at.secs_until(now) >= LEFT_STALL_SECS => {
-                    plan.stalls.push(stall("dot に知らせても動かない"));
+            let told_at = self.file.left_told.get(&track.id).copied();
+            let report = if !starter {
+                Some(if (inputs.has_dot)(&track.project) {
+                    "作業の開始に承認が要り、「使っていいよ」も OFF なので、dot が続けられない"
+                } else {
+                    "企画に dot がいないので、続ける人がいない"
+                })
+            } else {
+                match told_at {
+                    Some(at) if at.secs_until(now) >= LEFT_STALL_SECS => {
+                        Some("dot に知らせても動かない")
+                    }
+                    Some(_) => None,
+                    None => {
+                        self.file.left_told.insert(track.id.clone(), now);
+                        plan.dot_notices.push((
+                            track.project.clone(),
+                            format!(
+                                "{WORKER_NOTICE}Track「{}」（Track {}）は作業中の列にありますが、作業が\
+                                 動いていません（{detail}）。{}進められない理由があれば、ask_user で\
+                                 利用者に伝えてください。",
+                                track.title,
+                                track.id,
+                                left_hint(resumable, &pr)
+                            ),
+                        ));
+                        None
+                    }
                 }
-                Some(_) => {}
-                None => {
-                    self.file.left_told.insert(track.id.clone(), now);
-                    plan.dot_notices.push((
-                        track.project.clone(),
-                        format!(
-                            "{WORKER_NOTICE}Track「{}」（Track {}）は作業中の列にありますが、{detail}。{}\
-                             進められない理由があれば、ask_user で利用者に伝えてください。",
-                            track.title,
-                            track.id,
-                            left_hint(resumable, &pr)
-                        ),
-                    ));
+            };
+            if let Some(reason) = report {
+                if first_round {
+                    // 起動の直後は、止まっていたことを dot がまだ知らないので、利用者には次の回から知らせる。
+                    plan.held
+                        .push((track.project.clone(), StallKind::Left, key.clone()));
+                } else {
+                    plan.stalls.push(stall(reason));
                 }
             }
         }
-        self.file.left.retain(|id, _| seen.contains(id));
-        self.file.left_told.retain(|id, _| seen.contains(id));
+        self.file.left.retain(|id, _| counting.contains(id));
+        self.file.left_told.retain(|id, _| told.contains(id));
     }
 }
 
@@ -748,14 +798,25 @@ fn waits_in_order(track: &Track, state: &StoredState) -> bool {
         .any(|t| t.archived_at.is_none() && !track_order::is_done(t, &state.works))
 }
 
+/// Track の作業かセッションについて、利用者の答えを待つ判断待ちが開いているか（止まりの知らせは除く）。
+fn asks_user(track: &Track, state: &StoredState) -> bool {
+    let sessions = tracks::track_session_ids(track, &state.bindings);
+    let works: Vec<&WorkRef> = linked_works(track, state).iter().map(|w| &w.work).collect();
+    state.open_attention.iter().any(|a| {
+        !a.id.0.starts_with(STALL_PREFIX)
+            && (a.work.as_ref().is_some_and(|w| works.contains(&w))
+                || a.session.as_ref().is_some_and(|s| sessions.contains(s)))
+    })
+}
+
 /// 取り残された Track の PR の様子。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum LeftPr {
-    /// PR がない。
+    /// PR がない（close されただけの PR は作り直すことがあるので、ないのと同じに扱う）。
     Nothing,
     /// 開いた PR の CI が落ちている（`owner/repo#番号`）。
     Failed(String),
-    /// PR はみな merge か close された（Done の候補）。
+    /// 開いた PR がなく、merge された PR がある（Done の候補）。
     Finished,
 }
 
@@ -770,6 +831,7 @@ fn pr_look(
         return Some(LeftPr::Nothing);
     }
     let mut failed = None;
+    let mut merged = false;
     for item in &items {
         // 状態の読めない PR は、待っているものとする。
         let (pr, _) = prs.get(item)?;
@@ -787,10 +849,15 @@ fn pr_look(
                     )
                 });
             }
-            PrState::Merged | PrState::Closed => {}
+            PrState::Merged => merged = true,
+            PrState::Closed => {}
         }
     }
-    Some(failed.map_or(LeftPr::Finished, LeftPr::Failed))
+    Some(match failed {
+        Some(name) => LeftPr::Failed(name),
+        None if merged => LeftPr::Finished,
+        None => LeftPr::Nothing,
+    })
 }
 
 fn state_text(state: SessionState) -> &'static str {
@@ -820,7 +887,7 @@ fn left_detail(last: Option<&AgentSession>, resumable: bool, pr: &LeftPr) -> Str
     let pr = match pr {
         LeftPr::Nothing => "PR もない".to_owned(),
         LeftPr::Failed(name) => format!("PR {name} は CI が落ちたまま"),
-        LeftPr::Finished => "PR は merge か close 済み（Done の候補）".to_owned(),
+        LeftPr::Finished => "PR は merge 済み（Done の候補）".to_owned(),
     };
     format!("{session}、{pr}")
 }
@@ -828,7 +895,7 @@ fn left_detail(last: Option<&AgentSession>, resumable: bool, pr: &LeftPr) -> Str
 /// dot への知らせの、続け方。
 fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
     if *pr == LeftPr::Finished {
-        return "作業が終わったか確かめ、終わっていれば move_track で Done に移してください\
+        return "PR が merge 済みです。作業が終わったか確かめ、終わっていれば move_track で Done に移してください\
                 （Issue を閉じるかは利用者が決めます）。続きがあれば start_track_session で始めてください。"
             .to_owned();
     }
@@ -839,7 +906,7 @@ fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
             s.name.as_deref().unwrap_or("作業"),
             s.id
         ),
-        None => "start_track_session でこの Track の作業を始め直してください。".to_owned(),
+        None => "start_track_session でこの Track の作業を始めてください。".to_owned(),
     }
 }
 
@@ -1492,9 +1559,26 @@ mod tests {
         assert_eq!(keys(&plan), ["left:a"]);
         assert_eq!(plan.stalls[0].session, Some(SessionId("s1".into())));
         assert!(plan.stalls[0].line.contains("dot に知らせても動かない"));
-        // 動き出したら止まりではなく、覚えも消える。
+        // 動き出したら止まりではない。時計は止まるが、知らせた印は残す。
         state.sessions[1].state = SessionState::Working;
         assert_eq!(world.plan(&mut watch, &state, at(65 * 60)), Plan::default());
+        assert!(watch.file.left.is_empty());
+        assert_eq!(watch.file.left_told.len(), 1);
+        // また止まれば、dot に知らせ直さず、30分で利用者に知らせる。
+        state.sessions[1].state = SessionState::Idle;
+        assert_eq!(world.plan(&mut watch, &state, at(70 * 60)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(100 * 60));
+        assert!(plan.dot_notices.is_empty(), "{plan:?}");
+        assert_eq!(keys(&plan), ["left:a"]);
+        // 待つ PR ができれば、覚えも消える。
+        state.works.push(work(
+            1,
+            Some((11, PrState::Open, Some(CiState::Pending), "aaaaaaaa1")),
+        ));
+        assert_eq!(
+            world.plan(&mut watch, &state, at(105 * 60)),
+            Plan::default()
+        );
         assert!(watch.file.left.is_empty() && watch.file.left_told.is_empty());
     }
 
@@ -1584,7 +1668,13 @@ mod tests {
     #[test]
     fn a_left_track_without_a_dot_is_reported_and_a_busy_dot_holds_it() {
         let state = StoredState {
-            tracks: vec![track("a", Column::InProgress, 1)],
+            tracks: vec![
+                track("a", Column::InProgress, 1),
+                // Deck のセッションが1つもない Track は、人が外で作業しているものとして見ない。
+                track("by-hand", Column::InProgress, 2),
+            ],
+            sessions: vec![session("s1", SessionState::Done)],
+            bindings: vec![bind("s1", "a")],
             ..StoredState::default()
         };
         let mut world = World::new();
@@ -1596,14 +1686,105 @@ mod tests {
         assert_eq!(keys(&plan), ["left:a"]);
         assert!(plan.stalls[0].line.contains("dot がいない"), "{plan:?}");
         world.has_dot = true;
+        world.startable = false;
+        let plan = world.plan(&mut watch, &state, at(35 * 60));
+        assert!(plan.dot_notices.is_empty());
+        assert!(plan.stalls[0].line.contains("承認が要り"), "{plan:?}");
+        world.startable = true;
         world.busy = true;
         let plan = world.plan(&mut watch, &state, at(40 * 60));
         assert!(plan.stalls.is_empty() && plan.dot_notices.is_empty());
+        // dot が始められる企画では、セッションのない Track も見る。
+        assert_eq!(
+            plan.held,
+            [
+                (project(), StallKind::Left, "left:a".to_owned()),
+                (project(), StallKind::Left, "left:by-hand".to_owned())
+            ]
+        );
+        // 作業が多い間は時計も止める。
+        assert!(watch.file.left.is_empty());
+    }
+
+    #[test]
+    fn the_first_round_after_a_start_does_not_report_a_left_track() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Unknown)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = StallWatch::open(dir.path());
+        watch.file.left.insert(TrackId("a".into()), at(0));
+        watch.file.left_told.insert(TrackId("a".into()), at(0));
+        watch.save();
+        let mut watch = StallWatch::open(dir.path());
+        let plan = world.plan(&mut watch, &state, at(3600));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
         assert_eq!(
             plan.held,
             [(project(), StallKind::Left, "left:a".to_owned())]
         );
-        assert_eq!(watch.file.left.len(), 1);
+        let plan = world.plan(&mut watch, &state, at(3600 + 300));
+        assert_eq!(keys(&plan), ["left:a"]);
+    }
+
+    #[test]
+    fn a_wip_track_worked_outside_or_waiting_on_the_user_is_not_left_behind() {
+        let mut outside = session("outside", SessionState::Idle);
+        outside.ownership = Ownership::External(deck_api::ExternalSession {
+            source: deck_api::ExternalSource::Hook,
+        });
+        outside.role = None;
+        let state = StoredState {
+            tracks: vec![
+                track("outside", Column::InProgress, 1),
+                track("asking", Column::InProgress, 2),
+                track("closed", Column::InProgress, 3),
+            ],
+            works: vec![work(3, Some((13, PrState::Closed, None, "cccccccc1")))],
+            sessions: vec![outside, session("s2", SessionState::Idle)],
+            bindings: vec![bind("outside", "outside"), bind("s2", "asking")],
+            open_attention: vec![AttentionItem {
+                id: AttentionId("ask:1".into()),
+                kind: AttentionKind::Blocked,
+                status: AttentionStatus::Open,
+                ask: "どちらにしますか".into(),
+                options: Vec::new(),
+                multi_select: false,
+                recommended: None,
+                work: None,
+                session: Some(SessionId("s2".into())),
+                permission: None,
+                answer: None,
+                created_at: at(0),
+                resolved_at: None,
+                deadline: None,
+                on_timeout: TimeoutDefault::Hold,
+                premise: None,
+                replaces: None,
+                resolution: None,
+                risk: None,
+                by_policy: None,
+                display: None,
+            }],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        // close されただけの PR は、ないのと同じ（始めるよう知らせる）。
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let text = &plan.dot_notices[0].1;
+        assert!(
+            text.contains("Track closed")
+                && text.contains("PR もない")
+                && !text.contains("Done の候補"),
+            "{text}"
+        );
     }
 
     #[test]
