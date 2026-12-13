@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::Timestamp;
+use crate::{AttentionItem, Timestamp};
 
 /// 終わる時刻の上限（時間）。終わる時刻は、ON にする（または送り直す）その時から、この長さまで。
 /// 送り直して延ばすのは利用者の操作なので、延ばした分の長さは問わない。
@@ -54,4 +54,23 @@ pub struct SetOvernightRequest {
     /// 送ると、始めた時刻はそのままで終わる時刻だけを変える。OFF にするときは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
+}
+
+/// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
+/// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OvernightSummary {
+    /// まとめた夜。
+    pub night: OvernightSpan,
+    /// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
+    /// `notices` に分ける。
+    pub waiting: Vec<AttentionItem>,
+    /// 夜のあいだに、答えがないまま期限が来て断った権限の確認。
+    pub declined: Vec<AttentionItem>,
+    /// 夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた
+    /// 判断待ち（推す案で進めたものと、取り消したもの）。権限の確認は `declined` に分ける。
+    pub timed_out: Vec<AttentionItem>,
+    /// 夜のあいだに出た、開発の止まりと作業のぶつかりの知らせ（今も開いているものも閉じたものも）。
+    pub notices: Vec<AttentionItem>,
 }

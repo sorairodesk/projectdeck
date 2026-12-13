@@ -26,5 +26,6 @@ pub(super) fn dispatch(
         SettingsRoute::TestNotification => json(service.test_notification()?),
         SettingsRoute::GetOvernight => json(service.overnight()),
         SettingsRoute::SetOvernight => json(service.set_overnight(body(headers, payload)?)?),
+        SettingsRoute::GetOvernightSummary => json(service.overnight_summary()?),
     }
 }

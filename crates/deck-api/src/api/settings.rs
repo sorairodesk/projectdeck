@@ -24,5 +24,8 @@ lane_routes! {
         /// おやすみモードを ON・OFF にする。利用者の操作だけで、bot の道具には出さない。
         /// [`crate::SetOvernightRequest`] → [`crate::OvernightMode`]
         SetOvernight = (Post, "/v2/overnight", "set_overnight"),
+        /// 最後に終わった夜のまとめ。まだ一度も終わっていなければ `not_found`。
+        /// → [`crate::OvernightSummary`]
+        GetOvernightSummary = (Get, "/v2/overnight/summary", "get_overnight_summary"),
     }
 }

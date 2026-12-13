@@ -4199,6 +4199,31 @@ public struct OvernightMode: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
+/// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
+public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
+	/// まとめた夜。
+	public let night: OvernightSpan
+	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
+	/// `notices` に分ける。
+	public let waiting: [AttentionItem]
+	/// 夜のあいだに、答えがないまま期限が来て断った権限の確認。
+	public let declined: [AttentionItem]
+	/// 夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた
+	/// 判断待ち（推す案で進めたものと、取り消したもの）。権限の確認は `declined` に分ける。
+	public let timed_out: [AttentionItem]
+	/// 夜のあいだに出た、開発の止まりと作業のぶつかりの知らせ（今も開いているものも閉じたものも）。
+	public let notices: [AttentionItem]
+
+	public init(night: OvernightSpan, waiting: [AttentionItem], declined: [AttentionItem], timed_out: [AttentionItem], notices: [AttentionItem]) {
+		self.night = night
+		self.waiting = waiting
+		self.declined = declined
+		self.timed_out = timed_out
+		self.notices = notices
+	}
+}
+
 /// Deck が起動して持っているプロセス。無操作や上限で止めたあとは、止める前の `pid` のまま持つ。
 /// まだ起こしていない順番待ちでは、`pid` が 0。
 public struct OwnedProcess: Codable, Sendable, Equatable, Hashable {

@@ -408,6 +408,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             background.push(spawn_cleanup(service.clone(), workspaces));
         }
         background.push(deck_service::spawn_push(service.clone(), notifications));
+        background.push(spawn_overnight_tick(service.clone()));
         if config.slack.is_some() {
             background.push(spawn_slack_tick(service.clone()));
         }
@@ -508,6 +509,24 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
                 tokio::task::spawn_blocking(move || service.cloud_board_tick()).await
             {
                 eprintln!("deck-service: 掲示板の見回りが止まった: {error}");
+            }
+        }
+    })
+}
+
+/// おやすみモード（#412）の夜が終わったかを見る間隔。
+const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
+
+/// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。
+fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OVERNIGHT_TICK);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || service.overnight_tick()).await
+            {
+                eprintln!("deck-service: おやすみモードの見回りが止まった: {error}");
             }
         }
     })
