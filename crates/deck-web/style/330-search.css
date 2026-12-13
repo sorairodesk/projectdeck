@@ -63,3 +63,11 @@
 .palette-empty, .palette-keys { margin: 0; }
 @media (hover: none) { .palette-keys { display: none; } }
 @media (pointer: coarse), (max-width: 759px) { .palette { top: var(--space-5); max-height: calc(100dvh - 2 * var(--space-5)); } .palette-entry { min-height: var(--size-touch); align-items: center; } }
+/* パレットの中で済ませる操作（#501）：答える・移す先、さばく判断待ち、済ませたことの知らせ */
+.palette-more { flex: none; padding: 0 var(--space-3); color: var(--ink-subtle); border-radius: var(--radius-control); }
+.palette-more:hover, .palette-entry.on .palette-more { color: var(--ink); background: var(--surface-hover); }
+.palette-choice { width: 100%; text-align: left; font: inherit; background: none; border: 0; cursor: pointer; }
+.palette-key { flex: none; display: inline-grid; place-items: center; min-width: 1.6em; padding: 0 var(--space-2); font: inherit; font-size: var(--text-sm); color: var(--ink-subtle); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-control); }
+.palette-ask { margin: 0; font-size: inherit; line-height: var(--leading-tight); color: var(--ink); }
+.palette-choose-note, .palette-count { margin: 0; font-size: var(--text-sm); color: var(--ink-subtle); }
+.palette-note { margin: 0; }
