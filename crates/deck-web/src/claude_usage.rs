@@ -497,7 +497,7 @@ fn window(block: &ClaudeUsageBlock, offset_secs: i64) -> String {
 }
 
 /// 「12/13」。
-fn month_day(at: Timestamp, offset_secs: i64) -> String {
+pub fn month_day(at: Timestamp, offset_secs: i64) -> String {
     // 1970-01-01 からの日数を暦の月日にする（Howard Hinnant の civil_from_days）。
     let days = (at.unix_secs() + offset_secs).div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);

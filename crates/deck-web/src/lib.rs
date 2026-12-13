@@ -32,6 +32,7 @@ pub mod ideas;
 pub mod insert_menu;
 pub mod kind;
 pub mod markdown;
+pub mod mcp_calls;
 pub mod mode;
 pub mod models;
 pub mod mods;

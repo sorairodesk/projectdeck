@@ -103,7 +103,7 @@ iPhone・Mac のアプリは `apps/apple` にあります（[apps/apple/README.m
 - [セキュリティの前提と API のトークン](#セキュリティの前提と-api-のトークン)
 - [スマホのホーム画面から Idea を残す](#スマホのホーム画面から-idea-を残す)
 - [確認済みの範囲](#確認済みの範囲)、[本番の版の切り替え](#本番の版の切り替え)、[開発の進め方](#開発の進め方)
-- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[ハーネスの回帰の比べ](docs/evals.md)
+- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[ハーネスの回帰の比べ](docs/evals.md)、[見張りと記録](docs/observability.md)
 
 ## 設定
 

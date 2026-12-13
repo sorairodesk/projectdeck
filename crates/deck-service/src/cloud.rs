@@ -200,6 +200,7 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let arguments = &params["arguments"];
+            let started = std::time::Instant::now();
             let (result, scope) = match kind {
                 Kind::Track => (
                     service.cloud_call(name, arguments),
@@ -234,6 +235,27 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (error.message, true),
             };
+            // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
+            let (server, who) = match kind {
+                Kind::Track => (
+                    McpCallServer::CloudTrack,
+                    arguments["track"].as_str().map(str::to_string),
+                ),
+                Kind::Board => (McpCallServer::CloudBoard, None),
+                Kind::Agent(agent) => (McpCallServer::CloudAgent, Some(agent.clone())),
+            };
+            service.mcp_calls.record(
+                service.clock.now(),
+                crate::mcp_calls::CallRecord {
+                    server,
+                    caller: who,
+                    tool: name,
+                    arguments,
+                    error: is_error.then_some(text.as_str()),
+                    result: &text,
+                    started,
+                },
+            );
             // 返却の大きさを数えてログに足す。成功の返却の中身は残さない（失敗の文は今までどおり残す）。
             let tokens =
                 service

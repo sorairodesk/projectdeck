@@ -112,13 +112,22 @@ impl Service {
             );
             api_error(ApiErrorKind::Upstream, error.shown)
         })?;
+        let mut files = found.files;
+        // 鍵らしい文字列は、画面に返す前に伏せる（#228）。値は journal にも出さない。
+        let hidden = crate::redact::redact_diff(&mut files);
+        if !hidden.is_empty() {
+            eprintln!(
+                "deck-service: セッション {} の変更に秘密の形の文字列があったので伏せた（{hidden}）",
+                id.0
+            );
+        }
         Ok(SessionDiff {
             generated_at: self.clock.now(),
             session: id.clone(),
             base: found.base,
             merge_base: found.merge_base,
             branch: found.branch,
-            files: found.files,
+            files,
             omitted_files: found.omitted_files,
             truncated: found.truncated,
         })
