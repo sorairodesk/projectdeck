@@ -174,3 +174,18 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .attention-done-ok { color: var(--ok); background: var(--ok-fill); border-color: transparent; }
 .attention-answer { margin: 0; display: flex; gap: var(--space-3); font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; }
 .attention-answer-label { flex: none; color: var(--ink-muted); }
+
+/* 似た判断待ち（合流の候補、#270）。一覧の上と、選んだ判断待ちの下に出す */
+.merge-candidates, .merge-note { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--warn-fill); border: var(--border-hair) solid var(--warn); border-radius: var(--radius-card); min-width: 0; }
+.merge-candidates > p, .merge-note > p, .merge-group > p { margin: 0; }
+.merge-title { font-weight: 600; color: var(--ink); }
+.merge-group { display: grid; gap: var(--space-1); min-width: 0; }
+.merge-members { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.merge-member { display: grid; gap: 2px; width: 100%; padding: var(--space-2) var(--space-3); text-align: left; background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); color: var(--ink); cursor: pointer; min-width: 0; }
+.merge-member.on { border-color: var(--line-strong); box-shadow: inset 3px 0 0 var(--warn); }
+.merge-member-ask { overflow-wrap: anywhere; }
+.merge-member .weak { font-size: var(--text-note); }
+
+@media (pointer: coarse), (max-width: 759px) {
+  .merge-member { min-height: var(--size-touch); }
+}
