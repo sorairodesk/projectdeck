@@ -649,11 +649,11 @@ fn track_card(
     // キューに入る前なら、独立レビューと bot の判断のようすを出す（キューに入れるボタンは残す）。
     let queue = queue.or_else(|| super::merge_queue::review_badge(&state.pr_reviews, linked));
     let proposed_by = proposer(track, &state.works);
+    let issues = card_issues(track, &state.works);
     let display = CardDisplay {
         tags: card_tags(&track.tags, track.column, proposed_by.is_some()),
-        issue: card_issue(track, &state.works),
-        // つないだ Issue すべてと、作業セッションの履歴は #44 で計算する。
-        issues: Vec::new(),
+        issue: issues.first().cloned(),
+        issues,
         pr: card_pr(track, pr.as_ref()),
         agent: agent_badge(activity, freshness.is_fresh(), waiting, stalled),
         stale_agent: agent_badge(activity, false, waiting, stalled),
@@ -676,7 +676,7 @@ fn track_card(
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
         lane_lock: lane_lock::card_lock(track, state, holders),
-        sessions: Vec::new(),
+        sessions: card_sessions(track, state),
         track: track.clone(),
     }
 }
@@ -767,19 +767,79 @@ fn github_url(item: &GitHubItem, kind: &str) -> String {
 }
 
 /// つないだ最初の Issue と、開く先。
-fn card_issue(track: &Track, works: &[WorkSummary]) -> Option<CardIssue> {
-    let item = track.links.iter().find_map(|link| match &link.item {
-        TrackItem::Issue(item) => Some(item),
-        TrackItem::Pr(_) | TrackItem::Doc(_) => None,
-    })?;
-    let work = works
+/// つないだ Issue すべて（つないだ順）。
+fn card_issues(track: &Track, works: &[WorkSummary]) -> Vec<CardIssue> {
+    track
+        .links
         .iter()
-        .find(|w| w.work.project == track.project && issue_of(w) == *item);
-    Some(CardIssue {
-        number: item.number(),
-        work: work.map(|w| w.work.clone()),
-        url: github_url(item, "issues"),
-    })
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => Some(item),
+            TrackItem::Pr(_) | TrackItem::Doc(_) => None,
+        })
+        .map(|item| {
+            let work = works
+                .iter()
+                .find(|w| w.work.project == track.project && issue_of(w) == *item);
+            CardIssue {
+                number: item.number(),
+                work: work.map(|w| w.work.clone()),
+                url: github_url(item, "issues"),
+            }
+        })
+        .collect()
+}
+
+/// Track の作業セッションの履歴（[`TrackCard::sessions`]）。Track かつないだ Issue に紐づいた
+/// セッションのうち、会話用と dot を除いたもの。始めた時刻は、そのセッションを Track か Issue に
+/// 紐づけた出来事のうち最初の時刻。始めた時刻の新しい順に並べ、時刻が読めないものは後ろに置く。
+fn card_sessions(track: &Track, state: &StoredState) -> Vec<CardSession> {
+    let issues = linked_issues(track);
+    let mut started: HashMap<&SessionId, Option<Timestamp>> = HashMap::new();
+    for binding in &state.bindings {
+        let ours = match &binding.target {
+            BindingTarget::Track(id) => id == &track.id,
+            BindingTarget::Work(work) => {
+                issues.contains(&GitHubItem::new(work.repo.clone(), work.issue))
+            }
+            BindingTarget::Project(_) => false,
+        };
+        if !ours {
+            continue;
+        }
+        let at = state.bound_at.get(binding).copied();
+        let first = started.entry(&binding.session).or_insert(at);
+        *first = match (*first, at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+    }
+    let mut sessions: Vec<CardSession> = state
+        .sessions
+        .iter()
+        .filter(|session| {
+            !matches!(
+                session.role,
+                Some(SessionRole::Chat | SessionRole::Coordinator)
+            )
+        })
+        .filter_map(|session| {
+            let started_at = *started.get(&session.id)?;
+            Some(CardSession {
+                session: session.id.clone(),
+                name: session.name.clone(),
+                state: session.state,
+                started_at,
+            })
+        })
+        .collect();
+    // 新しい順。時刻が読めないものは後ろ、同じ時刻は ID の順にして、毎回同じ並びにする。
+    sessions.sort_by(|a, b| {
+        // `None` は `Some` より小さいので、新しい順にすれば後ろに来る。
+        b.started_at
+            .cmp(&a.started_at)
+            .then(a.session.0.cmp(&b.session.0))
+    });
+    sessions
 }
 
 /// 選んだ PR の表示。つないだ PR の状態を知らないときは、番号だけを出す。
@@ -926,6 +986,104 @@ mod tests {
             item: TrackItem::Pr(GitHubItem::new(repo(), IssueNumber(number))),
             origin,
         }
+    }
+
+    fn agent(id: &str, state: SessionState, role: Option<SessionRole>) -> AgentSession {
+        AgentSession {
+            id: SessionId(id.into()),
+            provider: Provider::ClaudeCode,
+            role,
+            ownership: Ownership::Owned(OwnedProcess { pid: 0 }),
+            state,
+            observed: None,
+            freshness: Freshness::Stale,
+            host: HostId("h".into()),
+            cwd: None,
+            name: Some(format!("名前 {id}")),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+        }
+    }
+
+    #[test]
+    fn the_card_lists_every_issue_and_the_work_sessions_newest_first() {
+        let mut state = fetched(vec![work(1, None)]);
+        let track = state.tracks[0].clone();
+        let mut second = track.clone();
+        second.links.push(TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(2))),
+            origin: LinkOrigin::Manual,
+        });
+        state.tracks[0] = second.clone();
+        let later = |secs: i64| Timestamp::from_unix_secs(1_796_117_400 + secs).unwrap();
+        let to_track = |session: &str| WorkBinding {
+            target: BindingTarget::Track(track.id.clone()),
+            session: SessionId(session.into()),
+        };
+        let to_issue = |issue: u32, session: &str| WorkBinding {
+            target: BindingTarget::Work(WorkRef {
+                issue: IssueNumber(issue),
+                ..work(1, None).work
+            }),
+            session: SessionId(session.into()),
+        };
+        let mut bind = |binding: WorkBinding, at: Option<Timestamp>| {
+            if let Some(at) = at {
+                state.bound_at.insert(binding.clone(), at);
+            }
+            state.bindings.push(binding);
+        };
+        // old は Issue に先に、Track にあとで紐づけた（始めたのは先の方）。
+        bind(to_issue(1, "old"), Some(later(10)));
+        bind(to_track("old"), Some(later(300)));
+        bind(to_issue(2, "new"), Some(later(200)));
+        bind(to_track("same"), Some(later(200)));
+        bind(to_track("untimed"), None);
+        // 会話用と dot は出さない。ほかの Issue に紐づいたセッションも出さない。
+        bind(to_track("chat"), Some(later(500)));
+        bind(to_track("dot"), Some(later(500)));
+        bind(to_issue(3, "elsewhere"), Some(later(500)));
+        state.sessions = vec![
+            agent("old", SessionState::Done, Some(SessionRole::Work)),
+            agent("new", SessionState::Working, Some(SessionRole::Work)),
+            agent("same", SessionState::Idle, None),
+            agent("untimed", SessionState::Failed, Some(SessionRole::Work)),
+            agent("chat", SessionState::Working, Some(SessionRole::Chat)),
+            agent("dot", SessionState::Working, Some(SessionRole::Coordinator)),
+            agent("elsewhere", SessionState::Working, Some(SessionRole::Work)),
+        ];
+
+        let card = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
+            false
+        })
+        .remove(0);
+        let shown: Vec<(&str, Option<Timestamp>)> = card
+            .sessions
+            .iter()
+            .map(|s| (s.session.0.as_str(), s.started_at))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("new", Some(later(200))),
+                ("same", Some(later(200))),
+                ("old", Some(later(10))),
+                ("untimed", None),
+            ]
+        );
+        assert_eq!(card.sessions[0].state, SessionState::Working);
+        assert_eq!(card.sessions[0].name.as_deref(), Some("名前 new"));
+        let numbers: Vec<u32> = card.display.issues.iter().map(|i| i.number.0).collect();
+        assert_eq!(numbers, [1, 2]);
+        assert_eq!(card.display.issue.as_ref(), card.display.issues.first());
+        assert_eq!(card.display.issues[0].work, Some(work(1, None).work));
+        assert_eq!(card.display.issues[1].work, None);
     }
 
     /// 作業を1回取り込んだあとの保存。
@@ -1122,9 +1280,9 @@ mod tests {
             lanes: vec![],
             model: None,
         };
-        let issue = card_issue(&track, &[work(1, None)]).unwrap();
+        let issue = card_issues(&track, &[work(1, None)]).remove(0);
         assert_eq!(issue.work, Some(work(1, None).work));
-        let issue = card_issue(&track, &[]).unwrap();
+        let issue = card_issues(&track, &[]).remove(0);
         assert_eq!(issue.work, None);
         assert_eq!(issue.url, "https://github.com/o/r/issues/1");
 
@@ -1144,7 +1302,7 @@ mod tests {
         assert_eq!(known.ci, Some(badge("CI 失敗", CardTone::Failed)));
 
         track.links.clear();
-        assert_eq!(card_issue(&track, &[]), None);
+        assert!(card_issues(&track, &[]).is_empty());
         assert_eq!(card_pr(&track, None), None);
     }
 
