@@ -3,3 +3,7 @@
 .queue-line { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
 .queue-line > a { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
+/* 独立レビューの記録（理由とテストの対応表）。行の下に畳んで置き、開くと全幅で読む */
+.queue-line > .review-record { flex-basis: 100%; min-width: 0; font-size: var(--text-note); }
+.review-record > summary { cursor: pointer; color: var(--ink-subtle); }
+.review-record > .markdown { margin-top: var(--space-2); overflow-x: auto; }
