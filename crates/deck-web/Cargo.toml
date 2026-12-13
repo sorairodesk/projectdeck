@@ -77,6 +77,8 @@ web-sys = { version = "0.3", features = [
     "Touch",
     "TouchEvent",
     "TouchList",
+    # 画面の表示時間を測る（#243）。
+    "Performance",
     "Window",
 ] }
 

@@ -16,6 +16,7 @@ mod ideas;
 mod limits;
 mod mcp_usage;
 mod overnight;
+mod perf;
 mod projects;
 mod reports;
 mod risk;

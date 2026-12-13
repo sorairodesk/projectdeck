@@ -38,6 +38,7 @@ mod mcp;
 mod mcp_usage;
 mod media;
 mod otel;
+mod perf;
 mod progress;
 mod service;
 mod tunnel;

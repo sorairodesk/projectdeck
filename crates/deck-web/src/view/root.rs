@@ -21,6 +21,7 @@ use crate::view::nav::{DeckNav, TabBar};
 use crate::view::notifications::NotificationsPage;
 use crate::view::overnight::{self, OvernightBand};
 use crate::view::palette::CommandPalette;
+use crate::view::perf;
 use crate::view::pick::{Pick, PickHost};
 use crate::view::pins;
 use crate::view::project_settings::ProjectSettingsPage;
@@ -50,7 +51,9 @@ fn current_page() -> RwSignal<Page> {
     };
     let page = RwSignal::new(read());
     let on_change = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-        page.set(read());
+        let next = read();
+        perf::page_opened(crate::perf::op_of(&next));
+        page.set(next);
         if let Some(window) = web_sys::window() {
             window.scroll_to_with_x_and_y(0.0, 0.0);
         }
@@ -83,6 +86,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     unread::install(shared);
     // 企画のピン留めの、ほかのタブの変更の見張り。同じく画面の外に付ける。
     pins::install();
+    // 画面の表示時間の測り（#243）。起動の分を測り始め、画面が隠れるときに送る。
+    perf::install();
     // 探す語。画面の外に持ち、開いた先から戻っても残す。
     let search_query = RwSignal::new(String::new());
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、

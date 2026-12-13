@@ -50,6 +50,8 @@ pub fn Notice(
 /// まだ値がないときの「読み込み中…」。
 #[component]
 pub fn Loading() -> impl IntoView {
+    // 出ている間は、画面の表示時間の測り（#243）が「まだそろっていない」とみなす。
+    crate::view::perf::loading_shown();
     view! { <p class="weak">"読み込み中…"</p> }
 }
 

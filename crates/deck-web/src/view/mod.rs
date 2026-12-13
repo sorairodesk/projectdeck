@@ -42,6 +42,7 @@ mod outside_issues;
 mod overnight;
 mod palette;
 mod parts;
+mod perf;
 mod pick;
 mod pins;
 mod poll;
