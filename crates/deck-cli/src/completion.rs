@@ -175,7 +175,7 @@ const COMMANDS: &[Command] = &[
 /// 決まった値を取る指定と、その値。
 const VALUES: &[(&str, &str)] = &[
     ("--column", "idea todo in_progress preview done all"),
-    ("--surface", "find vault"),
+    ("--surface", "find vault palette terminal"),
     ("--allow", "once always"),
     ("--choice", "recommended"),
     ("--state", "saved creating column_pending promoted"),
