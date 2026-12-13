@@ -17,10 +17,10 @@ use deck_api::{
     SendOutcome, SessionId, SessionObservation, SessionState, Timestamp,
 };
 
-use crate::machine::Machine;
 use crate::runtime::{new_uuid, now};
 use crate::{
-    AgentError, AgentRuntime, ImageInput, LaunchSpec, PermissionDecision, StartFrom, StartedSession,
+    AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec,
+    PermissionDecision, StartFrom, StartedSession,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -247,7 +247,11 @@ impl<R: AgentRuntime> ProcessPool<R> {
 
     /// 起こした（か順番待ちにした）セッションを持つ。
     fn track(&mut self, id: SessionId, pid: u32, spec: LaunchSpec, slot: Slot) {
-        let mut record = Machine::new(&spec, id.clone(), spec.host_or(&self.host), pid).snapshot();
+        // 包む runtime の実行役は分からないので、今は Claude Code の記録の形で作る（実行役は Claude Code
+        // だけ、#90）。
+        let mut record = ClaudeCodeExecutor
+            .session(&spec, id.clone(), spec.host_or(&self.host), pid)
+            .snapshot();
         let previous = self.sessions.get(&id);
         if record.parent.is_none() {
             record.parent = previous.and_then(|tracked| tracked.record.parent.clone());

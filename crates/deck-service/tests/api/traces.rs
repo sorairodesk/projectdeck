@@ -262,11 +262,9 @@ async fn a_fake_claude_started_by_deck_sends_its_traces_to_the_receiver() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let launcher = ProcessCliLauncher {
-        program: script,
-        ..ProcessCliLauncher::default()
-    }
-    .with_trace_export(export);
+    let launcher = ProcessCliLauncher::default()
+        .with_program(script)
+        .with_trace_export(export);
     let mut spec = deck_agent::LaunchSpec::work(dir.path());
     spec.session_id = Some(id.clone());
     let child = launcher.launch(&spec).unwrap();

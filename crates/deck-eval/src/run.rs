@@ -289,10 +289,7 @@ fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> (Trial, Vec<S
     let mut lines = Vec::new();
     let mut trial = Trial::default();
     let mut runtime = ClaudeRuntime::new(
-        ProcessCliLauncher {
-            program,
-            ..ProcessCliLauncher::default()
-        },
+        ProcessCliLauncher::default().with_program(program),
         HostId("deck-eval".into()),
     );
     let begin = Instant::now();

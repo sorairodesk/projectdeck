@@ -5,13 +5,15 @@ use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 
 use deck_api::SessionRole;
 use serde_json::json;
 
 use crate::{
-    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, CliChild, CliLauncher, CliReader, CliWriter,
-    LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom, launch_push_branch, own_push_rules,
+    AgentError, CHAT_TOOLS, COORDINATOR_MCP_TOOLS, ClaudeCodeExecutor, CliChild, CliLauncher,
+    CliReader, CliWriter, Executor, LaunchSpec, ProcessExit, RemoteHost, SshKeys, StartFrom,
+    launch_push_branch, own_push_rules,
 };
 
 /// 普通の会話用のセッションでも読ませないファイル。`--restricted` は利用者の設定の deny を
@@ -196,13 +198,6 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
     Ok(args)
 }
 
-/// Deck が起動する `claude` に渡す環境変数。
-const DECK_ENV: [(&str, &str); 2] = [
-    ("CLAUDE_CODE_ENTRYPOINT", "project-deck"),
-    // `running`・`requires_action`・`idle` の出来事を出させる。
-    ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
-];
-
 /// SSH の接続の設定。パスワードを聞かせず（`BatchMode`）、眠った端末は2分ほどで切れたと分かるようにする。
 pub const SSH_OPTIONS: [&str; 9] = [
     "-T",
@@ -266,17 +261,32 @@ pub fn ssh_args_with(
 
 /// 別の端末で `claude` を起動するシェルの文字列。作業フォルダに移り、Deck の環境変数を付けて起動する。
 pub fn remote_command(spec: &LaunchSpec, remote: &RemoteHost) -> Result<String, AgentError> {
+    remote_command_for(&ClaudeCodeExecutor, spec, remote)
+}
+
+/// [`remote_command`] の実行役を選べるもの。
+pub fn remote_command_for(
+    executor: &dyn Executor,
+    spec: &LaunchSpec,
+    remote: &RemoteHost,
+) -> Result<String, AgentError> {
     let cwd = spec
         .cwd
         .to_str()
         .ok_or_else(|| AgentError::Spawn("作業フォルダが UTF-8 でない".into()))?;
+    // 文の `claude` は、実行役を足すときに実行役の名前にする（#90）。
     if remote.program.is_empty() {
         return Err(AgentError::Spawn("端末の claude のパスがない".into()));
     }
     let mut words = vec!["exec".to_string(), "env".to_string()];
-    words.extend(DECK_ENV.map(|(key, value)| format!("{key}={value}")));
+    words.extend(
+        executor
+            .launch_env()
+            .iter()
+            .map(|(key, value)| format!("{key}={value}")),
+    );
     words.push(shell_quote(&remote.program));
-    words.extend(claude_args(spec)?.iter().map(|arg| shell_quote(arg)));
+    words.extend(executor.args(spec)?.iter().map(|arg| shell_quote(arg)));
     let wait: String = spec
         .wait_ports
         .iter()
@@ -302,29 +312,44 @@ fn wait_for_port(port: u16) -> String {
 /// `gh` が `GH_CONFIG_DIR` のログインより先に使うトークン（`deck_sources::GH_TOKEN_VARS` と同じ）。
 const GH_TOKEN_VARS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
 
-/// `claude` を起動する。stderr はサービスのログにそのまま流す。
+/// 実行役の CLI（既定は `claude`）を起動する。stderr はサービスのログにそのまま流す。
 ///
 /// [`LaunchSpec::remote`] があれば、`ssh_program` でその端末に入って起動する。
 #[derive(Debug, Clone)]
 pub struct ProcessCliLauncher {
     pub program: PathBuf,
     pub ssh_program: PathBuf,
-    /// Claude Code 自身のトレースの送り先（#524）。サービスの PC で動かすセッションにだけ渡す。
+    /// 実行役自身のトレースの送り先（#524）。サービスの PC で動かすセッションにだけ渡す。
     pub trace_export: Option<crate::otel::TraceExport>,
+    /// 起動する実行役（#90）。既定は [`ClaudeCodeExecutor`]。`program` と食い違わないよう、
+    /// [`ProcessCliLauncher::with_executor`] でだけ決める。
+    executor: Arc<dyn Executor>,
 }
 
 impl Default for ProcessCliLauncher {
     fn default() -> Self {
-        Self {
-            program: PathBuf::from("claude"),
-            ssh_program: PathBuf::from("ssh"),
-            trace_export: None,
-        }
+        Self::with_executor(Arc::new(ClaudeCodeExecutor))
     }
 }
 
 impl ProcessCliLauncher {
-    /// Claude Code 自身のトレースを `export` へ送らせる（#524）。
+    /// `executor` を、その既定のプログラム名で起動する。
+    pub fn with_executor(executor: Arc<dyn Executor>) -> Self {
+        Self {
+            program: PathBuf::from(executor.default_program()),
+            ssh_program: PathBuf::from("ssh"),
+            trace_export: None,
+            executor,
+        }
+    }
+
+    /// 実行役のプログラムのパスを変える（既定は実行役の名前を PATH から探す）。
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// 実行役自身のトレースを `export` へ送らせる（#524）。送らせられる実行役（Claude Code）だけに効く。
     pub fn with_trace_export(mut self, export: crate::otel::TraceExport) -> Self {
         self.trace_export = Some(export);
         self
@@ -333,8 +358,10 @@ impl ProcessCliLauncher {
     fn command(&self, spec: &LaunchSpec) -> Result<Command, AgentError> {
         let Some(remote) = &spec.remote else {
             let mut command = Command::new(&self.program);
-            command.args(claude_args(spec)?).current_dir(&spec.cwd);
-            for (key, value) in DECK_ENV {
+            command
+                .args(self.executor.args(spec)?)
+                .current_dir(&spec.cwd);
+            for (key, value) in self.executor.launch_env() {
                 command.env(key, value);
             }
             // 記録のセッションは、新しく付ける ID か、続けるセッションの ID。
@@ -342,13 +369,15 @@ impl ProcessCliLauncher {
                 StartFrom::Resume(id) => Some(id),
                 StartFrom::New | StartFrom::Fork(_) => spec.session_id.as_ref(),
             };
-            if let (Some(export), Some(session)) = (&self.trace_export, session) {
+            if let (Some(export), Some(session)) = (&self.trace_export, session)
+                && let Some(env) = self.executor.trace_env(export, session)
+            {
                 // サービスの環境にある見出しは、Claude Code が traces の見出しに足して送るので外す
                 // （利用者のコレクターの鍵を Deck へ送らせない）。
                 for key in crate::otel::INHERITED_HEADERS {
                     command.env_remove(key);
                 }
-                command.envs(crate::otel::trace_env(export, session));
+                command.envs(env);
             }
             // `gh` のアカウントのフォルダを渡すときは、サービスの環境のトークンを外す。あると、セッションの
             // 中の `gh` がフォルダのログインでなくトークンのアカウントを使うため。
@@ -373,7 +402,7 @@ impl ProcessCliLauncher {
         command.args(ssh_args_with(
             &remote.keys,
             &remote.ssh,
-            &remote_command(spec, remote)?,
+            &remote_command_for(self.executor.as_ref(), spec, remote)?,
         )?);
         Ok(command)
     }
@@ -389,6 +418,10 @@ fn inherited_session_env() -> impl Iterator<Item = OsString> {
 impl CliLauncher for ProcessCliLauncher {
     type Writer = ProcessCliWriter;
     type Reader = ProcessCliReader;
+
+    fn executor(&self) -> &dyn Executor {
+        self.executor.as_ref()
+    }
 
     fn launch(
         &self,
@@ -412,7 +445,12 @@ impl CliLauncher for ProcessCliLauncher {
                 "deck-agent: {program} を {} で起動できない: {error}",
                 spec.cwd.display()
             );
-            AgentError::Spawn(spawn_failure(spec, &self.program, &error))
+            AgentError::Spawn(spawn_failure(
+                spec,
+                &self.program,
+                self.executor.default_program(),
+                &error,
+            ))
         })?;
         let pid = child.id();
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -434,12 +472,20 @@ impl CliLauncher for ProcessCliLauncher {
 }
 
 /// 起動できなかった理由を、パスを出さずに言う。
-fn spawn_failure(spec: &LaunchSpec, program: &Path, error: &std::io::Error) -> String {
+fn spawn_failure(
+    spec: &LaunchSpec,
+    program: &Path,
+    default_program: &str,
+    error: &std::io::Error,
+) -> String {
     if let Some(remote) = &spec.remote {
-        return format!("{} につないで claude を動かせなかった", remote.host);
+        return format!(
+            "{} につないで {default_program} を動かせなかった",
+            remote.host
+        );
     }
     let name = program.file_name().map_or_else(
-        || "claude".to_string(),
+        || default_program.to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
     if !spec.cwd.is_dir() {
@@ -447,7 +493,9 @@ fn spawn_failure(spec: &LaunchSpec, program: &Path, error: &std::io::Error) -> S
     }
     match error.kind() {
         std::io::ErrorKind::NotFound => {
-            format!("{name} が見つからない。サービスの PC に claude を入れるか、設定のパスを直す")
+            format!(
+                "{name} が見つからない。サービスの PC に {default_program} を入れるか、設定のパスを直す"
+            )
         }
         std::io::ErrorKind::PermissionDenied => format!("{name} を実行する権限がない"),
         _ => format!("{name} を起動できなかった"),
@@ -612,8 +660,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let missing = dir.path().join("bin").join("claude");
         let launcher = ProcessCliLauncher {
             program: missing.clone(),
-            ssh_program: PathBuf::from("ssh"),
-            trace_export: None,
+            ..ProcessCliLauncher::default()
         };
         let shown = |spec: &LaunchSpec| match launcher.launch(&LaunchSpec {
             session_id: Some(SessionId("new-id".into())),
@@ -832,6 +879,92 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         assert!(env_of(&spec).is_empty());
     }
 
+    /// 引数と環境変数が Claude Code と違う実行役（#90）。
+    #[derive(Debug)]
+    struct OtherAgent;
+
+    impl Executor for OtherAgent {
+        fn default_program(&self) -> &'static str {
+            "other-agent"
+        }
+
+        fn args(&self, _spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
+            Ok(vec!["--json".into()])
+        }
+
+        fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
+            &[("OTHER_AGENT_CLIENT", "deck")]
+        }
+
+        fn session(
+            &self,
+            spec: &LaunchSpec,
+            id: deck_api::SessionId,
+            host: deck_api::HostId,
+            pid: u32,
+        ) -> Box<dyn crate::ExecutorSession> {
+            ClaudeCodeExecutor.session(spec, id, host, pid)
+        }
+    }
+
+    #[test]
+    fn the_executor_decides_program_args_and_env() {
+        let dir = TempDir::new();
+        let export = crate::otel::TraceExport {
+            endpoint: "http://127.0.0.1:40123/v1/traces".into(),
+            secret: b"secret".to_vec(),
+        };
+        let launcher =
+            ProcessCliLauncher::with_executor(Arc::new(OtherAgent)).with_trace_export(export);
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.session_id = Some(SessionId("new-id".into()));
+        let command = launcher.command(&spec).unwrap();
+        assert_eq!(command.get_program(), "other-agent");
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--json"]);
+        let env: Vec<_> = command
+            .get_envs()
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        assert!(env.contains(&"OTHER_AGENT_CLIENT".to_string()));
+        // Claude Code の環境変数とトレースの設定は、ほかの実行役には付けない。
+        assert!(!env.iter().any(|key| key.starts_with("CLAUDE_CODE_")));
+        assert!(!env.iter().any(|key| key.starts_with("OTEL_")));
+        // 別の端末でも、実行役の環境変数と引数で起動する。
+        let remote = RemoteHost {
+            program: "/opt/other-agent".into(),
+            ..remote_spec(dir.path(), Path::new("/c")).remote.unwrap()
+        };
+        let mut remote_spec = spec.clone();
+        remote_spec.remote = Some(remote);
+        let ssh = launcher.command(&remote_spec).unwrap();
+        let line = ssh
+            .get_args()
+            .last()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            line.ends_with("exec env OTHER_AGENT_CLIENT=deck '/opt/other-agent' '--json'"),
+            "{line}"
+        );
+        // セッションの出力も、起動したのと同じ実行役で読む。
+        assert_eq!(
+            CliLauncher::executor(&launcher).default_program(),
+            "other-agent"
+        );
+        // 既定の実行役は Claude Code。
+        let default = ProcessCliLauncher::default();
+        assert_eq!(default.program, PathBuf::from("claude"));
+        assert_eq!(CliLauncher::executor(&default).default_program(), "claude");
+        let claude = remote_command(&remote_spec, remote_spec.remote.as_ref().unwrap()).unwrap();
+        assert!(
+            claude.contains(
+                "exec env CLAUDE_CODE_ENTRYPOINT=project-deck CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 '/opt/other-agent' '-p'"
+            ),
+            "{claude}"
+        );
+    }
+
     #[test]
     fn trace_export_goes_only_to_local_sessions_with_their_own_key() {
         let dir = TempDir::new();
@@ -900,7 +1033,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let launcher = ProcessCliLauncher {
             program: PathBuf::from("/nonexistent/claude"),
             ssh_program: script(dir.path(), "ssh", FAKE_SSH),
-            trace_export: None,
+            ..ProcessCliLauncher::default()
         };
         let spec = remote_spec(&cwd, &printer);
         let CliChild {
@@ -931,7 +1064,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let launcher = ProcessCliLauncher {
             program: PathBuf::from("/nonexistent/claude"),
             ssh_program: script(dir.path(), "ssh", FAKE_SSH),
-            trace_export: None,
+            ..ProcessCliLauncher::default()
         };
         // 開いているポートなら、待たずに起動する。
         let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
