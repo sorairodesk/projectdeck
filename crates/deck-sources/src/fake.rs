@@ -278,6 +278,31 @@ pub struct FakeQueuePr {
     pub from_fork: bool,
     /// head のブランチ。空なら `feature/pr-<番号>` を返す。
     pub head_branch: String,
+    /// GitHub の自動マージが有効。
+    pub auto_merge: bool,
+    /// merge 先に対する様子。
+    pub branch_state: crate::BranchState,
+    /// head のチェックの様子。
+    pub checks: crate::ChecksSummary,
+}
+
+impl Default for FakeQueuePr {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            state: deck_api::PrState::Open,
+            base: "develop".into(),
+            head_sha: String::new(),
+            labels: vec![],
+            labeled_before: vec![],
+            body: String::new(),
+            from_fork: false,
+            head_branch: String::new(),
+            auto_merge: false,
+            branch_state: crate::BranchState::Unknown,
+            checks: crate::ChecksSummary::default(),
+        }
+    }
 }
 
 fn fake_body(pr: &FakeQueuePr) -> String {
@@ -302,8 +327,10 @@ pub struct FakeQueueRepo {
     pub pr_reads: u32,
     /// 含むかを聞いた回数。
     pub contains_calls: u32,
-    /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue` の形）。
+    /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue`、`update #7 abc` の形）。
     pub writes: Vec<String>,
+    /// `Some` なら、追いつかせ（`update_branch`）だけがこの失敗を返す。
+    pub fail_update: Option<SourceError>,
     pub fail_with: Option<SourceError>,
 }
 
@@ -351,6 +378,7 @@ fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr
             pr.head_branch.clone()
         },
         author: "sorairodesk".into(),
+        auto_merge: pr.auto_merge,
     })
 }
 
@@ -452,6 +480,55 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
                 pr.labels.iter().any(|l| l == label)
                     || pr.labeled_before.iter().any(|l| l == label),
             )
+        })
+    }
+
+    fn branch(&self, _: &RepoRef, number: u32) -> Result<crate::PrBranch, SourceError> {
+        self.with(|repo| {
+            repo.pr_reads += 1;
+            let pr = fake_pr(repo, number)?;
+            Ok(crate::PrBranch {
+                state: pr.branch_state,
+                head_sha: pr.head_sha.clone(),
+            })
+        })
+    }
+
+    fn checks(&self, _: &RepoRef, sha: &str) -> Result<crate::ChecksSummary, SourceError> {
+        self.with(|repo| {
+            Ok(repo
+                .prs
+                .values()
+                .find(|pr| pr.head_sha == sha)
+                .map(|pr| pr.checks)
+                .unwrap_or_default())
+        })
+    }
+
+    fn update_branch(
+        &self,
+        _: &RepoRef,
+        number: u32,
+        expected_head_sha: &str,
+    ) -> Result<(), SourceError> {
+        self.with(|repo| {
+            repo.writes
+                .push(format!("update #{number} {expected_head_sha}"));
+            if let Some(error) = &repo.fail_update {
+                return Err(error.clone());
+            }
+            let pr = fake_pr(repo, number)?;
+            if pr.head_sha != expected_head_sha {
+                return Err(SourceError::Failed("head が動いた".into()));
+            }
+            // GitHub と同じく、merge 先を取り込んだ新しい head になり、チェックが走り直す。
+            pr.head_sha = format!("{expected_head_sha}+");
+            pr.branch_state = crate::BranchState::Blocked;
+            pr.checks = crate::ChecksSummary {
+                running: true,
+                failed: false,
+            };
+            Ok(())
         })
     }
 }

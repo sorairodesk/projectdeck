@@ -90,6 +90,7 @@ fn pr(number: u32, branch: &str, from_fork: bool) -> QueuePr {
         from_fork,
         head_branch: branch.into(),
         author: "sorairodesk".into(),
+        auto_merge: false,
     }
 }
 

@@ -9,7 +9,7 @@ use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, FakePrReviewer};
 use deck_sources::fake::{
     FakeAgentSource, FakeBoard, FakeMergeQueueGitHub, FakeQueuePr, FakeWorkSource,
 };
-use deck_sources::{GitHubIssueWriter, SystemRunner, TranscriptReader};
+use deck_sources::{BranchState, ChecksSummary, GitHubIssueWriter, SystemRunner, TranscriptReader};
 use deck_store::fake::MemoryStore;
 use deck_store::{IconStore, IdeaStore};
 
@@ -140,6 +140,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         agent_review: false,
         review_drafts: false,
         review_parallel: 3,
+        catch_up: false,
     };
     edit(&mut config);
     let reviewer = FakePrReviewer::default();
@@ -191,6 +192,7 @@ impl Harness {
                 body: String::new(),
                 from_fork: false,
                 head_branch: String::new(),
+                ..FakeQueuePr::default()
             },
         );
     }
@@ -1220,4 +1222,150 @@ fn the_project_review_guide_is_passed_to_the_reviewer() {
     let requests = h.reviewer.requests();
     let third = requests.iter().find(|r| r.number == 3).unwrap();
     assert_eq!(third.guide_files, [file, root.join("review.md")]);
+}
+
+const GRACE: i64 = super::catch_up::GRACE_SECS;
+
+/// 追いつかせを動かし、`numbers` の PR を自動マージ待ちで古くなった（`behind`）状態で開く。
+fn catching_up(numbers: &[u32]) -> Harness {
+    let h = harness_with(|config| config.catch_up = true);
+    for &number in numbers {
+        h.open_pr(number);
+        set_pr(&h, number, |pr| {
+            pr.auto_merge = true;
+            pr.branch_state = BranchState::Behind;
+        });
+    }
+    h
+}
+
+fn updates(h: &Harness) -> Vec<String> {
+    h.writes()
+        .into_iter()
+        .filter(|w| w.starts_with("update "))
+        .collect()
+}
+
+#[test]
+fn catch_up_brings_one_waiting_pr_up_to_date_at_a_time() {
+    let h = catching_up(&[1, 2, 3]);
+    // 自動マージを待っていない PR は触らない。
+    h.open_pr(4);
+    set_pr(&h, 4, |pr| pr.branch_state = BranchState::Behind);
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"]);
+    // #1 のチェックが走るあいだは、ほかを追いつかせない。
+    h.tick();
+    h.wait(GRACE);
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"]);
+    // #1 が merge されたら、次の古い番号を追いつかせる。
+    set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1", "update #2 h2"]);
+    // 追いつかせた直後は、チェックが見えなくても待つ。
+    set_pr(&h, 2, |pr| pr.checks = ChecksSummary::default());
+    h.tick();
+    assert_eq!(updates(&h).len(), 2);
+    // チェックが落ちて止まった PR は待たず、次へ進む。
+    set_pr(&h, 2, |pr| {
+        pr.checks = ChecksSummary {
+            running: false,
+            failed: true,
+        }
+    });
+    h.wait(GRACE);
+    h.tick();
+    assert_eq!(
+        updates(&h),
+        ["update #1 h1", "update #2 h2", "update #3 h3"]
+    );
+}
+
+#[test]
+fn catch_up_waits_for_a_mergeable_pr_and_skips_the_ones_it_cannot_help() {
+    let h = catching_up(&[1, 2, 3, 4]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.tick();
+    assert!(updates(&h).is_empty(), "merge されるのを待つ");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    set_pr(&h, 2, |pr| {
+        pr.checks = ChecksSummary {
+            running: false,
+            failed: true,
+        }
+    });
+    h.label(3, &["hold"]);
+    h.tick();
+    assert_eq!(updates(&h), ["update #4 h4"]);
+}
+
+#[test]
+fn a_failed_catch_up_waits_for_a_new_push_and_can_be_turned_off() {
+    let h = catching_up(&[1]);
+    h.github.repo.lock().unwrap().fail_update = Some(SourceError::Failed("衝突".into()));
+    h.tick();
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"], "同じ head では試し直さない");
+    h.github.repo.lock().unwrap().fail_update = None;
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1", "update #1 h1b"]);
+
+    let off = harness();
+    off.open_pr(1);
+    set_pr(&off, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Behind;
+    });
+    off.tick();
+    assert!(updates(&off).is_empty());
+}
+
+#[test]
+fn catch_up_gives_up_waiting_on_a_pr_that_does_not_move() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Unknown);
+    h.tick();
+    h.tick();
+    assert!(updates(&h).is_empty(), "GitHub が計算し終えるのを待つ");
+    h.wait(super::catch_up::STUCK_SECS);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn catch_up_skips_a_blocked_pr_without_running_checks() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn catch_up_leaves_drafts_forks_and_other_bases_alone() {
+    let h = catching_up(&[1, 2, 3]);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    set_pr(&h, 2, |pr| pr.from_fork = true);
+    set_pr(&h, 3, |pr| pr.base = "main".into());
+    h.tick();
+    assert!(updates(&h).is_empty());
+}
+
+#[test]
+fn catch_up_reads_github_again_only_when_the_prs_change_or_after_a_while() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    let reads = || h.github.repo.lock().unwrap().pr_reads;
+    h.tick();
+    assert_eq!(reads(), 1);
+    h.tick();
+    assert_eq!(reads(), 1, "候補が同じなら読み直さない");
+    h.wait(super::catch_up::RESCAN_SECS);
+    h.tick();
+    assert_eq!(reads(), 2);
+    // merge されれば候補が変わるので、すぐ読み直して次を追いつかせる。
+    set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
 }
