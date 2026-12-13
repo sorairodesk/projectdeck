@@ -146,7 +146,7 @@ async function main() {
         page.on("pageerror", (error) => errors.push(String(error)));
         await page.goto(`${base}/web/?theme=${view.theme}${step.route}`, { waitUntil: "load" });
         // 画面の部品が出て、読み込みが落ち着くまで待つ（SSE がつながったままなので networkidle は使えない）。
-        await page.waitForSelector("[data-ui]", { timeout: 60_000 });
+        await page.waitForSelector("[data-ui]", { state: "attached", timeout: 60_000 });
         await page.waitForTimeout(1500);
         if (step.after) {
           await page.click(step.after);
