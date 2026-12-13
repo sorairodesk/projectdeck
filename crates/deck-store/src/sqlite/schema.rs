@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -780,6 +780,13 @@ ALTER TABLE work_versions ADD COLUMN outside_author TEXT;
 /// 読める。既存の行と前の版が書いた行はモデルなし（継承）になる。
 const V30: &str = "
 ALTER TABLE track_versions ADD COLUMN model TEXT;
+";
+
+/// Idea の作業の精査と保留（`deck_api::WorkSummary::triage`、#163）。Issue のコメントから読んだ写しを
+/// JSON で持つ。NULL を許す列を足すだけなので、前の版でも読める。既存の行と前の版が書いた行は精査なしに
+/// なり、次の取得で埋まる。
+const V31: &str = "
+ALTER TABLE work_versions ADD COLUMN triage TEXT;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

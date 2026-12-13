@@ -66,7 +66,8 @@ impl Kind {
 
 fn kind_of(tool: &str) -> Option<Kind> {
     Some(match tool {
-        "create_track" | "move_track" => Kind::Track,
+        // Idea の精査（#163）は、精査を書いた Track のカードで出す。
+        "create_track" | "move_track" | "review_idea" => Kind::Track,
         "create_issue" => Kind::Issue,
         "start_track_session" | "send_to_session" => Kind::Session,
         "enqueue_pr" => Kind::Queue,
@@ -190,7 +191,7 @@ fn done(name: &str, input: &Value, result: &Value, ask: Option<&str>) -> Option<
     };
     let text = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
     match name {
-        "create_track" | "move_track" => {
+        "create_track" | "move_track" | "review_idea" => {
             // Track は ID だけの値か、Track の値で返る。
             let track = result.get("track")?;
             let id = track

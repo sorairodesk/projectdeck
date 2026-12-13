@@ -18,7 +18,7 @@ pub const CHAT_TOOLS: [&str; 3] = ["Read", "Glob", "Grep"];
 /// 設定しているときだけ出す）。`post_to_gateway` は窓口（Duet・Muse など）への質問と報告を残すだけで、
 /// Deck の状態は変えない。残りは Deck への書き込みで、利用者の承認を挟むかは
 /// サービスが企画の設定で決める（CLI の権限の確認では止めない）。
-pub const COORDINATOR_MCP_TOOLS: [&str; 14] = [
+pub const COORDINATOR_MCP_TOOLS: [&str; 15] = [
     "mcp__deck__deck_state",
     "mcp__deck__deck_work",
     "mcp__deck__read_session",
@@ -28,6 +28,7 @@ pub const COORDINATOR_MCP_TOOLS: [&str; 14] = [
     "mcp__deck__start_track_session",
     "mcp__deck__send_to_session",
     "mcp__deck__create_issue",
+    "mcp__deck__review_idea",
     "mcp__deck__ask_user",
     "mcp__deck__supersede_asks",
     "mcp__deck__request_go_ahead",

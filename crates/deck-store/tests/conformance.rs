@@ -229,7 +229,22 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     let work = |title: &str| {
         DeckEvent::WorkUpdated(WorkSummary {
             outside_author: Some("someone".into()),
-            triage: None,
+            // 精査と保留も往復する（#163）。
+            triage: Some(IdeaTriage {
+                review: Some(IdeaReview {
+                    recommend: IdeaRecommendation::Hold,
+                    text_markdown: "良い点：速い。".into(),
+                    by: Some("muse".into()),
+                    at: at(5),
+                    url: "c1".into(),
+                }),
+                hold: Some(IdeaHold {
+                    until: at(500),
+                    reason: None,
+                    at: at(6),
+                    url: "c2".into(),
+                }),
+            }),
             work: work_ref(),
             title: title.into(),
             column: Column::Preview,

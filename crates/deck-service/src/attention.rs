@@ -346,6 +346,15 @@ fn dot_write_impact(input: &Map<String, Value>) -> ActionImpact {
                 .destinations
                 .push(format!("GitHub の {target} に Issue を作る"));
         }
+        Some("review_idea") => {
+            let count = input
+                .get("issues")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            impact
+                .destinations
+                .push(format!("GitHub の Issue {count} 件に精査のコメントを書く"));
+        }
         Some("enqueue_pr") => {
             let pr = input.get("pr");
             let target = repo(pr.and_then(|p| p.get("repo")))

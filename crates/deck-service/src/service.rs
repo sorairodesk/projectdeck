@@ -182,6 +182,9 @@ pub struct Service {
     issues: GitHubIssueWriter,
     /// Issue 化と下書きの反映は1件ずつにする（同じ Idea から2つ作らない）。
     promotion: Mutex<()>,
+    /// Idea の保留と見送りは1件ずつ書く（同じ要求の二度押しで、Issue に同じコメントを2つ書かない）。
+    /// `runtime` のロックより前に取る。
+    triage: Mutex<()>,
     drafter: Arc<dyn IdeaDrafter>,
     /// 下書きは1件ずつ作る（`claude` を同時に何個も起動しない）。
     drafting: Mutex<()>,
@@ -692,6 +695,7 @@ impl Service {
             ideas: Mutex::new(deps.ideas),
             issues: deps.issues,
             promotion: Mutex::default(),
+            triage: Mutex::default(),
             drafter: deps.drafter,
             drafting: Mutex::default(),
             runtime: Mutex::new(deps.runtime),
@@ -1187,10 +1191,11 @@ impl Service {
         // 作業と Track も、企画を記録する前に読んだ state との違いで決める。
         let state = inner.store.state()?;
         self.record_projects(&mut inner, &state, now, projects.items)?;
-        let works = match works {
+        let mut works = match works {
             Ok(works) => works,
             Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
         };
+        tracks::keep_known_triage(&state.works, &mut works.items);
         let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
         // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
         let finished = tracks::finish_tracks(&state, &works.items, &mut tracks, now);

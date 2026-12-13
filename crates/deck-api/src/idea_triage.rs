@@ -6,8 +6,9 @@
 //! このモジュールの定数と関数で書き手と読み手が共有する。
 //!
 //! - 採用（Idea → Todo）は今までどおり Track の更新（`POST /v2/tracks/{track}`）で、利用者だけが行う。
-//! - 保留は日付まで寝かせる。日付が来るか、保留のあとに Deck の名義の新しいコメント（AI の精査の
-//!   書き直しを含み、保留の目印は除く）が付けば戻る。外の人のコメントでは戻らない。
+//! - 保留は日付まで寝かせる。日付が来るか、保留のあとに Deck の名義の目印のないコメントか見送りが
+//!   付けば戻る。AI の精査の書き直しでは戻らない（保留を決めるのは利用者だけ。精査は新しいものに
+//!   変わる）。外の人のコメントでも戻らない。
 //! - 見送りは Issue を閉じず、[`IDEA_DECLINED_LABEL`] を付けて Track をしまう。
 //! - Track に Issue が複数つながっているときは、保留と見送りのコメントをつないだ Issue すべてに書き、
 //!   精査と保留はつないだ Issue のうちいちばん新しいものを読む。
@@ -25,7 +26,8 @@ pub struct IdeaTriage {
     /// いちばん新しい精査。なければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<IdeaReview>,
-    /// 最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。
+    /// 最後の保留。保留のあとに Deck の名義の目印のないコメントか見送りが付いていれば、もう続いていない
+    /// ので省く（AI の精査では省かない）。
     /// 日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。
     /// 画面はこの欄で保留中かを決め直さない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +140,9 @@ pub struct CardIdea {
     pub held_until: Option<Timestamp>,
 }
 
+/// 保留と見送りの理由の長さの上限（文字数）。サービスはこれを超える理由を `Invalid` で断る。
+pub const TRIAGE_REASON_MAX_CHARS: usize = 2000;
+
 /// 見送った Idea の Issue に付けるラベル。このラベルの Issue は看板に足さない。
 pub const IDEA_DECLINED_LABEL: &str = "見送り";
 
@@ -196,11 +201,7 @@ impl IdeaMarker {
 
     /// コメントの最初の行から目印を読む。目印でなければ `None`。
     pub fn parse(comment: &str) -> Option<Self> {
-        let line = comment.lines().next()?.trim();
-        let body = line
-            .strip_prefix(MARK_OPEN)?
-            .strip_suffix(MARK_CLOSE)?
-            .trim();
+        let body = marker_body(comment.lines().next()?)?;
         if body == DECLINE_TAG {
             return Some(Self::Decline);
         }
@@ -222,6 +223,48 @@ impl IdeaMarker {
         }
         Some(Self::Review { recommend, by })
     }
+}
+
+/// 目印の行の中身（`<!--` と `-->` の間を、空白と幅のない文字を落としたもの）。HTML のコメントの形で
+/// なければ `None`。書き手と読み手は、どちらもこれで目印を見分ける。
+fn marker_body(line: &str) -> Option<&str> {
+    let invisible = |c: char| {
+        c.is_whitespace() || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200d}' | '\u{2060}')
+    };
+    let line = line.trim_matches(invisible);
+    let body = line
+        .strip_prefix(MARK_OPEN.trim_end())?
+        .strip_suffix(MARK_CLOSE.trim_start())?;
+    Some(body.trim_matches(invisible))
+}
+
+/// コメントが、Deck の Idea の目印（`deck-idea…`）を持っていそうか。読めない形でも、空でない最初の行が
+/// 目印に似ているか、本文のどこかに保留・見送りの目印の名前があれば `true`。AI のふつうのコメントの
+/// 道具は、これに当たる本文を断る（保留や見送りを AI が書けないように。精査は専用の道具で書き、目印は
+/// Deck が作る）。
+pub fn looks_like_idea_marker(comment: &str) -> bool {
+    let lower = comment.to_lowercase();
+    if lower.contains(HOLD_TAG.trim_end_matches(':')) || lower.contains(DECLINE_TAG) {
+        return true;
+    }
+    lower
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .and_then(|line| {
+            let line = line.trim();
+            line.strip_prefix("<!--")
+                .map(|rest| rest.trim_start().to_string())
+        })
+        .is_some_and(|body| body.starts_with("deck-idea"))
+}
+
+/// AI の精査のコメントの本文。1行目に Deck が作った目印、空行のあとに精査の本文。
+pub fn idea_review_comment(recommend: IdeaRecommendation, by: &str, text: &str) -> String {
+    let marker = IdeaMarker::Review {
+        recommend,
+        by: Some(by.to_string()),
+    };
+    format!("{}\n\n{}", marker.to_line(), text.trim())
 }
 
 /// 目印の行を除いた本文。
@@ -296,5 +339,43 @@ mod tests {
         };
         assert!(hold.is_active(at("2027-01-14T23:59:59Z")));
         assert!(!hold.is_active(at("2027-01-15T00:00:00Z")));
+    }
+
+    #[test]
+    fn a_review_comment_reads_back_and_lookalikes_are_caught() {
+        let body = idea_review_comment(IdeaRecommendation::Hold, "muse", " 良い点\n悪い点 ");
+        assert_eq!(
+            IdeaMarker::parse(&body),
+            Some(IdeaMarker::Review {
+                recommend: IdeaRecommendation::Hold,
+                by: Some("muse".into()),
+            })
+        );
+        assert_eq!(idea_comment_text(&body), "良い点\n悪い点");
+        assert!(looks_like_idea_marker(
+            "  <!-- deck-idea-hold: until=x -->\n理由"
+        ));
+        assert!(looks_like_idea_marker("<!-- deck-idea-decline -->"));
+        assert!(looks_like_idea_marker(
+            "ふつうのコメント\n<!-- deck-idea-decline -->"
+        ));
+        assert!(!looks_like_idea_marker("ふつうのコメント"));
+        // 読み手が目印として読む形は、どれも断る。
+        for lookalike in [
+            "<!--  deck-idea-hold: until=2099-01-01T00:00:00Z -->",
+            "<!-- \tdeck-idea-decline -->",
+            "<!-- \u{3000}deck-idea-hold: until=2099-01-01T00:00:00Z -->",
+            "\u{feff}<!-- deck-idea-hold: until=2099-01-01T00:00:00Z -->",
+            "\n\n<!-- DECK-IDEA-review: adopt -->",
+            "<!--deck-idea-review: adopt-->",
+        ] {
+            assert!(looks_like_idea_marker(lookalike), "{lookalike:?}");
+        }
+        assert_eq!(
+            IdeaMarker::parse("<!--  deck-idea-hold: until=2099-01-01T00:00:00Z -->"),
+            Some(IdeaMarker::Hold {
+                until: at("2099-01-01T00:00:00Z")
+            })
+        );
     }
 }

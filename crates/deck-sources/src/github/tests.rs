@@ -992,7 +992,8 @@ fn issues_by_someone_other_than_the_deck_account_carry_their_author() {
             .ok(&rate_line(), &rate.to_string())
             .ok(&board_line(), &board(&[]))
             .ok(ISSUES, &issues())
-            .ok(PRS, &json(vec![]));
+            .ok(PRS, &json(vec![]))
+            .ok(&triage_line(&[1, 3, 4]), &no_comments());
         let works = source(runner).fetch_works().unwrap().items;
         works
             .into_iter()
@@ -1015,5 +1016,191 @@ fn issues_by_someone_other_than_the_deck_account_carry_their_author() {
         fetch(serde_json::json!({"data": {"rateLimit": limit}}))
             .iter()
             .all(|(_, author)| author.is_none())
+    );
+}
+
+/// Idea の Issue のコメントを読む問い合わせ（#163）。
+fn triage_line(numbers: &[u32]) -> String {
+    format!(
+        "gh api graphql -f {} -f owner=o -f name=r",
+        triage::query(numbers)
+    )
+}
+
+fn no_comments() -> String {
+    serde_json::json!({"data": {"repository": {}}}).to_string()
+}
+
+fn viewer_rate() -> String {
+    serde_json::json!({"data": {"viewer": {"login": "deck"},
+        "rateLimit": {"remaining": 5000, "resetAt": "2026-12-01T10:00:00Z"}}})
+    .to_string()
+}
+
+#[test]
+fn idea_issues_carry_the_review_and_hold_read_from_deck_comments() {
+    let comments = serde_json::json!({"data": {"repository": {
+        "i1": {"comments": {"nodes": [
+            {"author": {"login": "deck"}, "createdAt": "2026-12-02T00:00:00Z", "url": "u1",
+             "body": "<!-- deck-idea-review: adopt by=muse -->\n良い点：速い。"},
+            {"author": {"login": "deck"}, "createdAt": "2026-12-03T00:00:00Z", "url": "u2",
+             "body": "<!-- deck-idea-hold: until=2027-01-15T00:00:00Z -->\n同期のあとで"},
+            {"author": {"login": "someone"}, "createdAt": "2026-12-04T00:00:00Z", "url": "u3",
+             "body": "まだ？"},
+        ]}},
+        "i2": {"comments": {"nodes": []}},
+    }}})
+    .to_string();
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        // 3 は Todo なので読まない。4 は閉じているので Done。
+        .ok(&board_line(), &board(&[(3, Some("Todo"))]))
+        .ok(
+            ISSUES,
+            &json(vec![
+                issue(1, "OPEN", &[]),
+                issue(2, "OPEN", &[]),
+                issue(3, "OPEN", &[]),
+                issue(4, "CLOSED", &[]),
+            ]),
+        )
+        .ok(PRS, &json(vec![]))
+        .ok(&triage_line(&[1, 2]), &comments);
+    let source = source(runner);
+    let works = source.fetch_works().unwrap();
+    assert_eq!(works.problem, None);
+    let triage = |number: u32| {
+        works
+            .items
+            .iter()
+            .find(|work| work.work.issue.0 == number)
+            .unwrap()
+            .triage
+            .clone()
+    };
+    let first = triage(1).unwrap();
+    assert_eq!(first.review.unwrap().text_markdown, "良い点：速い。");
+    assert_eq!(first.hold.unwrap().reason.as_deref(), Some("同期のあとで"));
+    assert_eq!(triage(2), None);
+    assert_eq!(triage(3), None);
+    assert_eq!(triage(4), None);
+
+    // Issue の更新時刻が変わらなければ、コメントを読み直さない。
+    source.fetch_works().unwrap();
+    let calls = source.runner.calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|line| line.contains("comments(last"))
+        .count();
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn a_failed_comment_read_is_a_problem_but_the_works_still_come() {
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        .ok(&board_line(), &board(&[]))
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(PRS, &json(vec![]))
+        .respond(
+            &triage_line(&[1]),
+            Ok(CommandOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "HTTP 502".into(),
+            }),
+        );
+    let works = source(runner).fetch_works().unwrap();
+    assert_eq!(works.items.len(), 1);
+    assert_eq!(works.items[0].triage, None);
+    assert!(
+        works
+            .problem
+            .unwrap()
+            .to_string()
+            .contains("Idea のコメントを読めない")
+    );
+}
+
+#[test]
+fn a_partly_failed_comment_read_keeps_what_came_and_asks_again_for_the_rest() {
+    // GraphQL は一部の要素だけ失敗すると、data に読めた分を入れて失敗で終わる。
+    let partial = serde_json::json!({
+        "data": {"repository": {
+            "i1": {"comments": {"nodes": [
+                {"author": {"login": "deck"}, "createdAt": "2026-12-02T00:00:00Z", "url": "u1",
+                 "body": "<!-- deck-idea-review: adopt -->\nよい"},
+            ]}},
+            "i2": null,
+        }},
+        "errors": [{"message": "Could not resolve to an Issue with the number of 2."}],
+    })
+    .to_string();
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        .ok(&board_line(), &board(&[]))
+        .ok(
+            ISSUES,
+            &json(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
+        )
+        .ok(PRS, &json(vec![]))
+        .respond(
+            &triage_line(&[1, 2]),
+            Ok(CommandOutput {
+                code: Some(1),
+                stdout: partial,
+                stderr: "GraphQL: Could not resolve".into(),
+            }),
+        )
+        .ok(&triage_line(&[2]), &no_comments());
+    let source = source(runner);
+    let works = source.fetch_works().unwrap();
+    assert_eq!(works.problem, None);
+    let first = works.items.iter().find(|w| w.work.issue.0 == 1).unwrap();
+    assert!(first.triage.is_some());
+    // 読めなかった 2 は覚えず、次の取得で読み直す。読めた 1 は読み直さない。
+    source.fetch_works().unwrap();
+    let calls = source.runner.calls.lock().unwrap();
+    assert!(calls.contains(&triage_line(&[2])));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|line| line.contains("i1: issue"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_work_detail_carries_the_triage_read_by_the_list() {
+    let comments = serde_json::json!({"data": {"repository": {
+        "i1": {"comments": {"nodes": [
+            {"author": {"login": "deck"}, "createdAt": "2026-12-02T00:00:00Z", "url": "u1",
+             "body": "<!-- deck-idea-review: decline by=dot -->\n重い"},
+        ]}},
+    }}})
+    .to_string();
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        .ok(&board_line(), &board(&[]))
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(PRS, &json(vec![]))
+        .ok(&triage_line(&[1]), &comments);
+    let source = source(runner);
+    source.fetch_works().unwrap();
+    let work = WorkRef {
+        project: ProjectId("deck".into()),
+        repo: repo(),
+        issue: IssueNumber(1),
+    };
+    assert_eq!(
+        source
+            .known_triage(&work)
+            .unwrap()
+            .review
+            .unwrap()
+            .by
+            .as_deref(),
+        Some("dot")
     );
 }

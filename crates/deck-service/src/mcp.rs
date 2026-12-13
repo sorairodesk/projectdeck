@@ -349,6 +349,7 @@ fn tools() -> Value {
         },
         read_session_tool(),
         create_issue_tool(),
+        review_idea_tool(),
         ask_user_tool(),
         supersede_asks_tool(),
         request_go_ahead_tool(),
@@ -479,6 +480,23 @@ fn create_issue_tool() -> Value {
                 "track": { "type": "string", "description": "できた Issue を付ける Track の ID" },
             },
             "required": ["title"],
+        },
+    })
+}
+
+/// `review_idea` の説明。
+fn review_idea_tool() -> Value {
+    json!({
+        "name": "review_idea",
+        "description": format!("Idea の列の Track のつないだ Issue に、精査を目印つきのコメントで書く。利用者の判断の画面に勧めとして出る。採用・保留・見送りを決めるのは利用者で、bot は勧めを書くだけ。見送った Issue と外の人の Issue には書かない。承認は企画の「Idea から Issue を作るときの設定」に従う。{APPROVAL_NOTE}"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "track": { "type": "string", "description": "Idea の列の Track の ID" },
+                "recommend": { "type": "string", "enum": ["adopt", "hold", "decline"], "description": "勧め（採用・保留・見送り）" },
+                "text": { "type": "string", "description": "精査の本文（Markdown）。良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由（1〜2行）" },
+            },
+            "required": ["track", "recommend", "text"],
         },
     })
 }
@@ -778,6 +796,7 @@ fn call(
         | "start_track_session"
         | "send_to_session"
         | "create_issue"
+        | "review_idea"
         | "enqueue_pr" => service.dot_write(coordinator, name, arguments),
         _ => Err(ApiError {
             hint: None,
