@@ -5,18 +5,19 @@ use std::process::ExitCode;
 use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
-    ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, CliError, SERVER_ENV,
-    THREAD_USAGE, TRACK_USAGE, ThreadCommand, TrackCommand, USAGE, attention_lines, drift_lines,
-    fetch_drift, fetch_state, find_track, listed_tracks, new_key, open_attention, parse,
-    parse_attention, parse_board, parse_thread, parse_track, post, run_answer, run_take,
-    run_thread_draft, run_thread_new, run_thread_post, track_detail, track_lines,
+    ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, CliError, REVIEW_SCORES_USAGE,
+    SERVER_ENV, THREAD_USAGE, TRACK_USAGE, ThreadCommand, TrackCommand, USAGE, attention_lines,
+    drift_lines, fetch_drift, fetch_review_scores, fetch_state, find_track, listed_tracks, new_key,
+    open_attention, parse, parse_attention, parse_board, parse_review_scores, parse_thread,
+    parse_track, post, review_score_lines, run_answer, run_take, run_thread_draft, run_thread_new,
+    run_thread_post, track_detail, track_lines,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -30,6 +31,20 @@ fn main() -> ExitCode {
     }
     if first == Some("track") {
         return finish(run_track(&args, server));
+    }
+    if first == Some("review-scores") {
+        return match parse_review_scores(&args, server).and_then(|cmd| fetch_review_scores(&cmd)) {
+            Ok(scores) => {
+                for line in review_score_lines(&scores) {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("deck-cli: {error}");
+                ExitCode::from(exit_code(&error))
+            }
+        };
     }
     if first == Some("thread") {
         return match parse_thread(&args, server, new_key) {
