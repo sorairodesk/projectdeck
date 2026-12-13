@@ -3787,7 +3787,8 @@ public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
 public struct IdeaTriage: Codable, Sendable, Equatable, Hashable {
 	/// いちばん新しい精査。なければ省く。
 	public let review: IdeaReview?
-	/// 最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。
+	/// 最後の保留。保留のあとに Deck の名義の目印のないコメントか見送りが付いていれば、もう続いていない
+	/// ので省く（AI の精査では省かない）。
 	/// 日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。
 	/// 画面はこの欄で保留中かを決め直さない。
 	public let hold: IdeaHold?

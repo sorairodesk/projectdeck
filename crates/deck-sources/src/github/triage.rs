@@ -76,8 +76,9 @@ pub(super) fn comments(response: GraphQl<Data>) -> HashMap<u32, Vec<Comment>> {
 
 /// コメント（古い順）から、いちばん新しい精査と、続いている保留を読む。
 ///
-/// 保留は、そのあとに `viewer` の別のコメント（精査の書き直しや見送り、ふつうのコメントも）が
-/// 付けば続いていないとみなす。保留をもう一度書いたときは、新しい保留に置き換える。
+/// 保留は、そのあとに `viewer` の見送りか目印のないコメントが付けば続いていないとみなす。AI の精査
+/// （書き直しも）では解かない（保留を決めるのは利用者だけ）。保留をもう一度書いたときは、新しい保留に
+/// 置き換える。
 ///
 /// 読んだ範囲が外の人のコメントだけで埋まっているときは、Deck のコメントが範囲の外に押し出された
 /// だけなので、前に読んだ結果（`previous`）を使う。外の人のコメントでは保留を解かないため。
@@ -111,7 +112,6 @@ pub(super) fn read(
                     at,
                     url: comment.url.clone(),
                 });
-                hold = None;
             }
             Some(IdeaMarker::Hold { until }) => {
                 hold = Some(IdeaHold {
@@ -221,6 +221,23 @@ mod tests {
         );
         let moved = comment("deck", "やっぱり今やる", "2026-12-04T00:00:00Z");
         assert_eq!(read(&[hold, moved], "deck", None), None);
+    }
+
+    #[test]
+    fn a_new_review_does_not_end_the_hold() {
+        let hold = comment(
+            "deck",
+            "<!-- deck-idea-hold: until=2027-01-15T00:00:00Z -->",
+            "2026-12-03T00:00:00Z",
+        );
+        let review = comment(
+            "deck",
+            "<!-- deck-idea-review: adopt by=muse -->\n\n今なら小さい",
+            "2026-12-04T00:00:00Z",
+        );
+        let triage = read(&[hold, review], "deck", None).unwrap();
+        assert_eq!(triage.review.unwrap().recommend, IdeaRecommendation::Adopt);
+        assert_eq!(triage.hold.unwrap().until, at("2027-01-15T00:00:00Z"));
     }
 
     #[test]
