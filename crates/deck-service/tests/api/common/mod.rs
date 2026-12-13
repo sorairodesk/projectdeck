@@ -59,6 +59,8 @@ pub struct RuntimeState {
     pub seq: u32,
     /// 別の端末で起動したセッションの端末。終えたときの出来事にも付ける。
     pub hosts: HashMap<SessionId, HostId>,
+    /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
+    pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -151,6 +153,8 @@ impl AgentRuntime for TestRuntime {
     fn close(&mut self, id: &SessionId) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
         state.fake.close(id)?;
+        let closing = state.on_close.remove(id).unwrap_or_default();
+        state.pending.extend(closing);
         if state.silent_start {
             return Ok(());
         }

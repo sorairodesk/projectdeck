@@ -53,7 +53,7 @@ Claude Code の設定と同じく、上の層は下の層で上書きできず�
 | `version` | 定義の版。今は 1 |
 | `description` | 画面に出す短い説明（500文字まで） |
 | `work.append`・`review.append`・`coordinator.append` | 芯の指示の後ろに足す文のファイル。ハーネスのフォルダからの相対の道のりで `.md`、64 KiB まで |
-| `work.start` | Track の作業を始めるときの本文の雛形（`.md`）。`{issue}` と `{title}` を置き換える |
+| `work.start` | Track の自動開始（前の Track や区画を待って Deck が始めるとき）の本文の雛形（`.md`）。`{issue}` と `{title}` を置き換える。利用者や統括 bot が始める作業では使わない（本文は始める側が書く） |
 | `work.plugins` | `--plugin-dir` で渡すプラグインのフォルダ。リポジトリの直下からの相対の道のり。16個まで |
 | `work.model`・`work.effort` | 作業の既定のモデルと推論の強さ |
 | `work.permission_mode` | 作業の権限のモード（`auto`・`default`・`acceptEdits`） |
@@ -76,10 +76,10 @@ Claude Code の設定と同じく、上の層は下の層で上書きできず�
 | 欄 | 重ね方 |
 |---|---|
 | `work.append` | 組み込みの指示と AI の構成の skill の案内のあとに、`--append-system-prompt` で足す |
-| `work.plugins` | AI の構成のプラグインのあとに、`--plugin-dir` で足す |
+| `work.plugins` | AI の構成のプラグインのあとに、`--plugin-dir` で足す。AI の構成ですでに渡すフォルダは重ねて渡さない |
 | `work.model`・`work.effort` | 起動の要求・セッションと企画の設定（`/v2/agent-settings`）がないときに使う。役割の既定より先 |
 | `work.permission_mode` | 本番の設定の `work_permission_mode` より狭めるときだけ効く（`default` が最も狭く、`acceptEdits`・`auto`・`bypassPermissions` の順に広い）。本番の設定より広げることはできない |
-| `work.start` | Track の自動開始の本文。Track に書いた指示（`auto_start.prompt`）があればそちらが先。Deck の進め方（`WORK_GUIDE`）はどちらでも後ろに足す |
+| `work.start` | Track の自動開始の本文（自動開始のときだけ）。Track に書いた指示（`auto_start.prompt`）があればそちらが先。Deck の進め方（`WORK_GUIDE`）はどちらでも後ろに足す |
 | `review.append` | 独立レビューの指示の後ろに足す（AI の構成の `skills` の `review` のあと）。組み込みの指示と出力の形は変えない |
 | `coordinator.append` | 企画の統括 bot の指示（組み込みの本文と前の世代の引き継ぎ）のあとに、`--append-system-prompt` で足す。全体の bot には足さない。bot のツールと Deck の窓口は変えない |
 

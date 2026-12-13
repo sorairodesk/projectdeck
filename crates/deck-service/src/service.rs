@@ -788,47 +788,22 @@ impl Service {
 
     fn forget_owned_processes(&self) -> Result<(), StoreError> {
         let now = self.clock.now();
-        // 止める前に、統括 dot が続きを頼むと記録した作業は、dot が続きを頼むので、権限の確認を出し直さない
-        // （`restart_permission.rs`）。落ちたときなど記録のない作業は出し直す。`dot_workers` は `inner` を
-        // 持つ前に読む。
-        let watched: HashSet<SessionId> = {
-            let state = lock(&self.inner).store.state()?;
-            let workers = lock(&self.dot_workers);
-            state
-                .sessions
-                .iter()
-                .filter(|s| workers.is_recorded(&s.id))
-                .map(|s| s.id.clone())
-                .collect()
-        };
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
         for item in state.open_attention {
-            // dot の書き込みの承認待ちは CLI のプロセスを待たないので、再起動しても残す。
-            if item.kind == AttentionKind::Permission && !is_dot_write(&item.id) {
-                // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す。
-                let resolved = AttentionResolved {
-                    id: item.id.clone(),
-                    status: AttentionStatus::Dismissed,
-                    answer: None,
-                    resolved_at: now,
-                    resolution: Some(AttentionResolution::Superseded),
-                };
-                let mut events = vec![DeckEvent::AttentionResolved(resolved)];
-                let reissue = item.session.as_ref().is_some_and(|id| {
-                    !watched.contains(id)
-                        && state
-                            .sessions
-                            .iter()
-                            .any(|s| &s.id == id && !is_ended(s.state))
-                });
-                if reissue {
-                    let ask = restart_permission::reissued(&item, now);
-                    events.push(DeckEvent::AttentionOpened(ask));
-                }
-                // 閉じるのと出し直すのは1つにまとめて記録する（間で落ちて判断待ちが消えないように）。
-                self.record_all(&mut inner, now, events)?;
+            // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す
+            // （`restart_permission.rs`）。ふつうの停止では `shutdown` が先に済ませているので、ここに
+            // 残るのは落ちたときのもの。
+            if !restart_permission::lost_on_restart(&item) {
+                continue;
             }
+            let reissue = item.session.as_ref().is_some_and(|id| {
+                state
+                    .sessions
+                    .iter()
+                    .any(|s| &s.id == id && !is_ended(s.state))
+            });
+            self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
         }
         for mut session in state.sessions {
             let owned = matches!(session.ownership, Ownership::Owned(_));
@@ -1064,7 +1039,18 @@ impl Service {
             })
             .collect();
         let mut inner = lock(&self.inner);
+        let stopping = self.stopping.load(Ordering::SeqCst);
         for event in events.iter().cloned() {
+            // 止めるときに先に閉じた権限の確認を、閉じた CLI がもう一度取り下げる。もう閉じているので記録しない。
+            if let DeckEvent::AttentionResolved(resolved) = &event
+                && stopping
+                && inner
+                    .store
+                    .attention(&resolved.id)
+                    .is_ok_and(|a| a.status != AttentionStatus::Open)
+            {
+                continue;
+            }
             let audited = match &event {
                 DeckEvent::AttentionOpened(item) => Some(&item.id),
                 DeckEvent::AttentionResolved(resolved) => Some(&resolved.id),
@@ -1341,6 +1327,9 @@ impl Service {
         // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で dot に知らせる）。
         self.record_interrupted_workers(&held_sessions(runtime.as_ref()));
         let held = held_sessions(runtime.as_ref());
+        // 閉じると権限の確認が理由なしで取り下がるので、その前に「再起動で答えられなくなった」として閉じ、
+        // 再開の判断待ちを出す（#331）。
+        self.supersede_permissions_on_stop(&held);
         // まだ起動していない順番待ち（`Queued`）のセッションは、再開する会話がまだないので、終わった記録のままにする。
         let queued: Vec<SessionId> = lock(&self.inner)
             .store

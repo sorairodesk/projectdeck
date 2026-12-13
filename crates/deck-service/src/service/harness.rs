@@ -98,7 +98,12 @@ pub(super) fn apply_harness(spec: &mut deck_agent::LaunchSpec, harness: &Harness
     if let Some(append) = &loaded.work_append {
         spec.system_prompt_files.push(append.clone());
     }
-    spec.plugin_dirs.extend(loaded.work_plugins.iter().cloned());
+    // AI の構成ですでに渡すフォルダ（同じ別リポジトリの同じプラグイン）は重ねない。
+    for dir in &loaded.work_plugins {
+        if !spec.plugin_dirs.contains(dir) {
+            spec.plugin_dirs.push(dir.clone());
+        }
+    }
     spec.permission_mode = narrower_permission_mode(
         spec.permission_mode.take(),
         loaded.work_permission_mode.as_deref(),
@@ -219,6 +224,34 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::narrower_permission_mode as narrower;
+    use super::{HarnessUse, apply_harness};
+    use std::path::PathBuf;
+
+    /// AI の構成ですでに渡すプラグインのフォルダは、ハーネスに書いてあっても重ねて渡さない。
+    #[test]
+    fn a_harness_does_not_pass_a_plugin_dir_twice() {
+        let shared = PathBuf::from("/deck/agent-config/s/abc/plugins/dev");
+        let extra = PathBuf::from("/deck/agent-config/s/abc/plugins/hackathon");
+        let mut spec = super::super::launch_spec(
+            deck_api::SessionRole::Work,
+            PathBuf::from("/w"),
+            deck_agent::StartFrom::New,
+            None,
+        );
+        spec.plugin_dirs = vec![shared.clone()];
+        let harness = HarnessUse {
+            used: crate::UsedAgentConfig {
+                name: "s".into(),
+                commit: "abc".into(),
+            },
+            harness: crate::LoadedHarness {
+                work_plugins: vec![shared.clone(), extra.clone(), extra.clone()],
+                ..Default::default()
+            },
+        };
+        apply_harness(&mut spec, &harness);
+        assert_eq!(spec.plugin_dirs, [shared, extra]);
+    }
 
     #[test]
     fn a_harness_only_narrows_the_configured_permission_mode() {
