@@ -3,7 +3,7 @@
 use std::cell::Cell;
 use std::path::Path;
 
-use deck_api::SpanKind;
+use deck_api::{SpanKind, TraceSpan};
 use serde_json::{Value, json};
 
 use super::*;
