@@ -666,8 +666,10 @@ fn entry_line(
                 {more
                     .then(|| {
                         view! {
+                            // 押して開く近道。キーでは → で同じことをするので、読み上げには出さない（#220）。
                             <span
                                 class="palette-more"
+                                aria-hidden="true"
                                 title="答える・移す（→）"
                                 on:click=move |ev| {
                                     ev.prevent_default();
