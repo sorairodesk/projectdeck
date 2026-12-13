@@ -164,7 +164,7 @@ pub struct SessionTraceQuery {
     pub turns: Option<u32>,
 }
 
-/// [`trace_paths::spans`] の問い合わせ。遅い呼び出しや失敗した呼び出しを、企画をまたいで探す。
+/// [`trace_paths::SPANS`] の問い合わせ。遅い呼び出しや失敗した呼び出しを、企画をまたいで探す。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SpanQuery {
     /// この企画のセッションだけ。
