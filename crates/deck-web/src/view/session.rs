@@ -612,7 +612,13 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
         </Show>
         <Show when=move || trace_mounted.get() && can_trace.get()>
             <div class="session-pane" hidden=move || !showing_trace.get()>
-                <SessionTraceView session=id shown=Signal::derive(move || showing_trace.get()) />
+                <SessionTraceView
+                    session=id
+                    shown=Signal::derive(move || showing_trace.get())
+                    labels=Signal::derive(move || {
+                        shared.chat.with(|c| crate::subagents::labels(c.messages().map(|m| &**m)))
+                    })
+                />
             </div>
         </Show>
         <div class="session-pane" hidden=move || away_from_chat.get()>
