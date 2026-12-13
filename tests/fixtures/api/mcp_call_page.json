@@ -1,0 +1,39 @@
+{
+  "callers": [
+    "example-dot",
+    "muse"
+  ],
+  "calls": [
+    {
+      "arguments": "{\"session\":\"s-00000000-0000\",\"text\":\"架空の指示…（全 820 文字）\"}",
+      "at": "2026-12-01T09:00:00Z",
+      "caller": "example-dot",
+      "duration_ms": 12,
+      "error": "架空の失敗の文",
+      "failed": true,
+      "id": "mc-1764579600000-0003",
+      "result_chars": 7,
+      "server": "dot",
+      "tool": "send_to_session"
+    },
+    {
+      "arguments": "{\"sections\":[\"tracks\"],\"token\":\"（伏せた）\"}",
+      "at": "2026-12-01T09:00:00Z",
+      "caller": "muse",
+      "duration_ms": 35,
+      "failed": false,
+      "id": "mc-1764579600000-0002",
+      "result_chars": 2048,
+      "server": "cloud_agent",
+      "tool": "deck_state"
+    }
+  ],
+  "generated_at": "2026-12-01T09:30:00Z",
+  "has_more": true,
+  "kept_since": "2026-11-30T09:00:00Z",
+  "next_before": "mc-1764579600000-0002",
+  "tools": [
+    "deck_state",
+    "send_to_session"
+  ]
+}

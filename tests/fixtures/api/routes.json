@@ -266,6 +266,11 @@
   },
   {
     "method": "GET",
+    "name": "list_mcp_calls",
+    "path": "/v2/mcp-calls"
+  },
+  {
+    "method": "GET",
     "name": "get_report_media",
     "path": "/v2/reports/{report}/media"
   },

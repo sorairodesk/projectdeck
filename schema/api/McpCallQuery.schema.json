@@ -1,0 +1,95 @@
+{
+  "$defs": {
+    "McpCallId": {
+      "description": "呼び出し1件の ID。新しいものほど後ろに並ぶ。`before` に入れて、より古いものを取る。",
+      "type": "string"
+    },
+    "McpCallServer": {
+      "description": "呼ばれた入口。",
+      "oneOf": [
+        {
+          "const": "dot",
+          "description": "統括 bot の MCP（`/mcp/{coordinator}`）。`caller` は bot（統括）の ID。",
+          "type": "string"
+        },
+        {
+          "const": "duet",
+          "description": "Claude Duet の窓口の MCP（サービスの PC の `claude` から）。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_track",
+          "description": "クラウドのエージェントの MCP の、Track のトークン。`caller` は引数の Track（あれば）。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_board",
+          "description": "クラウドのエージェントの MCP の、掲示板のトークン。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_agent",
+          "description": "クラウドのエージェントの MCP の、窓口のエージェント（Duet・Muse など）。`caller` はその名前。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/mcp-calls` の問い合わせ。`before` より古いものを、新しい順に返す。絞り込みは全部 AND。",
+  "properties": {
+    "before": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpCallId"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "caller": {
+      "description": "呼んだもので絞る（一致）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "failed": {
+      "description": "真なら失敗だけ。",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "limit": {
+      "description": "1回に返す件数。省くと [`MCP_CALL_DEFAULT_LIMIT`]、上限は [`MCP_CALL_MAX_LIMIT`]。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "server": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpCallServer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "入口で絞る。"
+    },
+    "tool": {
+      "description": "道具の名前で絞る（一致）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "McpCallQuery",
+  "type": "object"
+}
