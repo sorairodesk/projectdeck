@@ -21,7 +21,10 @@ use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
 use crate::view::time::{now, utc_offset_secs};
-use crate::{cards, client, route, snooze};
+use crate::{answer, cards, client, route, snooze};
+
+/// 一覧の行に出す問いの長さの上限。行はボタンなので Markdown を描かず、記号を外した1行にする。
+const ROW_ASK_CHARS: usize = 120;
 
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
@@ -286,7 +289,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                     <span class="weak">{meta}</span>
                     {deadline}
                 </span>
-                <span class="attention-ask">{shown.title}</span>
+                <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
                 {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
             </button>
             {inline}
@@ -357,7 +360,7 @@ fn SnoozedRow(
                 on:click=pick
             >
                 <span class="weak">{meta}</span>
-                <span class="attention-ask">{shown.title}</span>
+                <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
             </button>
             <WakeButton item=item />
         </li>
@@ -427,7 +430,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
                 <span class=chip>{label}</span>
                 <span class="weak">{meta}</span>
             </div>
-            <span class="attention-ask">{shown.title}</span>
+            {ask_view(item.kind, shown.title, "attention-ask")}
             {shown.answer_summary.map(|text| view! {
                 <p class="attention-answer">
                     <span class="attention-answer-label">"答え"</span>

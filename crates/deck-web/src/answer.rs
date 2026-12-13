@@ -686,6 +686,55 @@ impl Holds {
     }
 }
 
+/// Markdown の問いを、記号（``` や `、箇条書きの印、強調の * など）を外した1行の文にする。
+/// 一覧の行や知らせのように、Markdown を描かない狭い所に出す。コードの囲みは中身を空白でつなぐ。
+/// `max` 文字を超えたら切って「…」を付ける。
+pub fn plain_line(markdown: &str, max: usize) -> String {
+    let mut text = String::new();
+    for block in crate::markdown::parse(markdown) {
+        push_block(&mut text, &block);
+    }
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = joined.chars().take(max).collect();
+    if joined.chars().count() > max {
+        short.push('…');
+    }
+    short
+}
+
+fn push_block(out: &mut String, block: &crate::markdown::Block) {
+    use crate::markdown::Block;
+    match block {
+        Block::Paragraph(inlines) | Block::Heading(_, inlines) => push_inlines(out, inlines),
+        Block::Quote(blocks) => blocks.iter().for_each(|b| push_block(out, b)),
+        Block::List { items, .. } => items
+            .iter()
+            .flat_map(|item| &item.blocks)
+            .for_each(|b| push_block(out, b)),
+        Block::Code { body, .. } => out.push_str(body),
+        Block::Table { head, rows, .. } => head
+            .iter()
+            .chain(rows.iter().flatten())
+            .for_each(|cell| push_inlines(out, cell)),
+        Block::Rule => {}
+    }
+    out.push(' ');
+}
+
+fn push_inlines(out: &mut String, inlines: &[crate::markdown::Inline]) {
+    use crate::markdown::Inline;
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) | Inline::Code(text) => out.push_str(text),
+            Inline::Break => out.push(' '),
+            Inline::Emphasis(children)
+            | Inline::Strong(children)
+            | Inline::Strike(children)
+            | Inline::Link { children, .. } => push_inlines(out, children),
+        }
+    }
+}
+
 /// 文を、知らせに出せる長さの1行にする。最初の空でない行を `max` 文字までにし、切ったら「…」を付ける。
 pub fn one_line(text: &str, max: usize) -> String {
     let line = text
@@ -826,6 +875,19 @@ mod tests {
         assert_eq!(resolved_label(&closed), ("失効", false));
         closed.resolution = None;
         assert_eq!(resolved_label(&closed), ("取り下げ", false));
+    }
+
+    #[test]
+    fn plain_line_drops_the_markdown_marks() {
+        let ask = "次を実行してよいですか？\n\n```bash\ngit pull\ncargo test\n```\n\n- **速い**方\n- `--release` で";
+        assert_eq!(
+            plain_line(ask, 100),
+            "次を実行してよいですか？ git pull cargo test 速い方 --release で"
+        );
+        assert_eq!(plain_line(ask, 5), "次を実行し…");
+        // HTML は文字のまま（描かないので害はない）。空の問いは空。
+        assert_eq!(plain_line("<b>x</b>", 20), "<b>x</b>");
+        assert_eq!(plain_line("", 20), "");
     }
 
     #[test]

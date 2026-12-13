@@ -297,13 +297,13 @@ fn start(id: AttentionId, now: bool) {
     });
 }
 
-/// 問いを、知らせに出せる長さの1行にする。
+/// 問いを、知らせに出せる長さの1行にする。Markdown の記号は外す。
 fn short_ask(item: &AttentionItem) -> String {
     let title = item
         .display
         .as_ref()
         .map_or(item.ask.as_str(), |d| d.title.as_str());
-    answer::one_line(title, ASK_CHARS)
+    answer::plain_line(title, ASK_CHARS)
 }
 
 /// 知らせの文。
