@@ -40,6 +40,11 @@ pub(crate) fn is_dot_ask(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_ASK_PREFIX)
 }
 
+/// dot の開いた質問の ID の頭（このあとに時刻が付く）。
+pub(crate) fn ask_id_head(coordinator: &CoordinatorId) -> String {
+    format!("{DOT_ASK_PREFIX}{}:", coordinator.0)
+}
+
 /// 質問を開いた dot。
 fn asker(id: &AttentionId) -> Option<CoordinatorId> {
     let rest = id.0.strip_prefix(DOT_ASK_PREFIX)?;
