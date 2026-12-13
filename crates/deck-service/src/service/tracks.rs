@@ -12,7 +12,7 @@ use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
-    lock, not_found, stored_project, track_order,
+    lock, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
 };
 
 mod done;
@@ -531,7 +531,13 @@ pub(super) fn track_cards(
         .iter()
         .map(|track| {
             let card = track_card(track, state, &holders, now, queueable, cloud, moved);
-            mark_left(card, track, left(&track.id))
+            // 一覧は見張りの回ごとにしか変わらないので、その後に動いたセッションがあれば赤くしない。
+            let moved_lately = track_session_ids(track, &state.bindings)
+                .into_iter()
+                .filter_map(moved)
+                .max()
+                .is_some_and(|at| at.secs_until(now) < LEFT_NOTICE_SECS);
+            mark_left(card, track, left(&track.id) && !moved_lately)
         })
         .collect();
     lane_plan::fill_cards(state, &mut cards);
@@ -539,15 +545,18 @@ pub(super) fn track_cards(
 }
 
 /// 見張りが取り残しと見た、作業中の列の Track のカードは、Agent の札を赤くする（ほかの理由で赤い
-/// とき、判断待ちがあるときはそのまま）。
+/// とき、判断待ちがあるとき、作業中と見えているときはそのまま）。観測が古いときの札
+/// （`stale_agent`）は、古い観測で言い切らない決まりなので変えない。
 fn mark_left(mut card: TrackCard, track: &Track, left: bool) -> TrackCard {
     if !left || track.column != Column::InProgress {
         return card;
     }
-    for agent in [&mut card.display.agent, &mut card.display.stale_agent] {
-        if !matches!(agent.tone, CardTone::Failed | CardTone::Waiting) {
-            *agent = badge(LEFT_BADGE, CardTone::Failed);
-        }
+    let agent = &mut card.display.agent;
+    if !matches!(
+        agent.tone,
+        CardTone::Failed | CardTone::Waiting | CardTone::Working
+    ) {
+        *agent = badge(LEFT_BADGE, CardTone::Failed);
     }
     card
 }
@@ -1196,9 +1205,14 @@ mod tests {
         shown.display.stale_agent = idle.clone();
         let marked = mark_left(shown.clone(), &track, true);
         assert_eq!(marked.display.agent, badge(LEFT_BADGE, CardTone::Failed));
+        // 観測が古いときの札は、古い観測で言い切らないので変えない。
+        assert_eq!(marked.display.stale_agent, idle);
+        // 作業中と見えているなら、そのまま（一覧は見張りの回ごとにしか変わらない）。
+        let mut working = shown.clone();
+        working.display.agent = badge("Agent・作業中", CardTone::Working);
         assert_eq!(
-            marked.display.stale_agent,
-            badge(LEFT_BADGE, CardTone::Failed)
+            mark_left(working.clone(), &track, true).display.agent,
+            working.display.agent
         );
         // 判断待ちがある（黄色）なら、そのまま。見張りが取り残しと見ていない、作業中の列でないときも。
         let mut waiting = shown.clone();

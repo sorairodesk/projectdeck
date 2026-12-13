@@ -1098,10 +1098,12 @@ impl Service {
         // 前の版の判断待ちは、今の名前の頭を付けた文とそのまま比べる（名前の中の「］」で切り違えない
         // よう、後ろが合うかでは比べない）。
         let question = ask.question.clone();
-        let shown = format!("［クラウド：{}］{question}", track.title);
+        // 問いはコードの囲みや見出しで始まることがあるので、頭は別の行にして Markdown を崩さない。
+        let shown = format!("［クラウド：{}］\n\n{question}", track.title);
+        let shown_before = format!("［クラウド：{}］{question}", track.title);
         let same_question = |item: &AttentionItem| match scoped.cloud.questions.get(&item.id.0) {
             Some(asked) => *asked == question,
-            None => item.ask == shown,
+            None => item.ask == shown || item.ask == shown_before,
         };
         let (id, superseded) = {
             let mut inner = lock(&self.inner);
