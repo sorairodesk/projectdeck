@@ -232,8 +232,9 @@ fn check_unknown() {
     });
 }
 
-/// 肢を押した。持ち始めたら、期限に送る待ちを始める。
-fn hold_choice(id: AttentionId, index: u32, label: String, ask: String) {
+/// 肢を押した。持ち始めたら、期限に送る待ちを始める。コマンドパレット（`view::palette`）からも
+/// 答えるので、同じ持ち方（取り消せる間）を使えるよう crate の中に開く。
+pub(crate) fn hold_choice(id: AttentionId, index: u32, label: String, ask: String) {
     let tapped = holds()
         .try_update(|h| h.tap(&id, index, label, ask, browser::now_ms()))
         .unwrap_or(false);
@@ -254,6 +255,11 @@ fn hold_choice(id: AttentionId, index: u32, label: String, ask: String) {
             client::sleep(wait.ceil() as i32).await;
         }
     });
+}
+
+/// 持っている答えを取り消す（コマンドパレットから）。持っている間だけ取り消せ、取り消したら `true`。
+pub(crate) fn undo_choice(id: &AttentionId) -> bool {
+    holds().try_update(|h| h.undo(id)).unwrap_or(false)
 }
 
 /// 持っている答えを送る。`now` なら期限を待たない。閉じていると分かっていれば送らずに閉じた扱いにする。
@@ -298,7 +304,7 @@ fn start(id: AttentionId, now: bool) {
 }
 
 /// 問いを、知らせに出せる長さの1行にする。Markdown の記号は外す。
-fn short_ask(item: &AttentionItem) -> String {
+pub(crate) fn short_ask(item: &AttentionItem) -> String {
     let title = item
         .display
         .as_ref()

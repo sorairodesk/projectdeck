@@ -7,7 +7,7 @@
 //!
 //! 1. **順番**：PR の Track に、まだ終わっていない前の Track（[`Track::after`]）がある。本文の行頭の
 //!    `前: #123`（`前：` も同じ）が指す PR が、まだ開いている。
-//! 2. **待ち**：PR に `hold` ラベルが付いている。
+//! 2. **待ち**：PR に `hold` ラベルが付いているか、題が `WIP:` などで始まる（#93）。
 //! 3. **二重**：同じ Issue を閉じるか同じ Track の PR が、キューにあるか、先に（小さい番号で）開いている。
 //!    開いている PR どうしで互いに見送らないように、先に開いた方を入れる。fork から出た PR は数えない
 //!    （公開のリポジトリでは誰でも `Closes #N` の PR を先に出せるので、数えると Deck の作業の PR を
@@ -27,6 +27,47 @@ use super::notices::{track_of, works_of_pr};
 
 /// 付いていると見送るラベル。作業セッションと bot は「まだ入れない」をこのラベル（か Draft）で表す。
 pub(crate) const HOLD_LABEL: &str = "hold";
+
+/// 付いていると、自動マージを待つ PR の中で先に追いつかせ、独立レビューも先に読むラベル（#93）。
+pub(crate) const PRIORITY_LABEL: &str = "merge:priority";
+
+/// 題の頭がこれなら、まだ入れない PR とみなす（大文字小文字は区別しない）。`.github/workflows/auto-merge.yml`
+/// も同じ頭を見て自動マージを止める。
+pub(crate) const WIP_PREFIXES: [&str; 5] = ["wip:", "wip：", "wip ", "[wip]", "【wip】"];
+
+/// 題が `WIP:` などで始まるか。題が `WIP` だけのものも含める。
+pub(crate) fn is_wip_title(title: &str) -> bool {
+    let title = title.trim_start().to_lowercase();
+    title == "wip" || WIP_PREFIXES.iter().any(|prefix| title.starts_with(prefix))
+}
+
+fn has_label(pr: &QueuePr, name: &str) -> bool {
+    pr.labels.iter().any(|l| l.eq_ignore_ascii_case(name))
+}
+
+/// 作者が「まだ入れない」と宣言している理由（`hold` ラベルか、`WIP:` の題）。なければ `None`。
+/// 自動のキュー入れと、自動マージ待ちの追いつかせ（[`super::catch_up`]）の両方で見る。
+pub(crate) fn declared_hold(pr: &QueuePr) -> Option<String> {
+    if has_label(pr, HOLD_LABEL) {
+        return Some(format!(
+            "`{HOLD_LABEL}` ラベルが付いているので見送った。外せば入れる"
+        ));
+    }
+    if is_wip_title(&pr.title) {
+        return Some("題が `WIP` で始まるので見送った。題から外せば入れる".into());
+    }
+    None
+}
+
+/// 先に扱う PR か（`merge:priority` ラベル）。
+pub(crate) fn is_priority(pr: &QueuePr) -> bool {
+    has_label(pr, PRIORITY_LABEL)
+}
+
+/// 扱う順の鍵：優先の PR を先に、その中は古い番号から。
+pub(crate) fn queue_order(pr: &QueuePr) -> (bool, u32) {
+    (!is_priority(pr), pr.number)
+}
 
 /// 本文で順番を書くときの行頭の印。
 const AFTER_MARKS: [&str; 2] = ["前:", "前："];
@@ -106,10 +147,8 @@ pub(crate) fn hold_reason(
 ) -> Option<String> {
     let item = GitHubItem::new(repo.clone(), IssueNumber(pr.number));
     // 2. 待ち
-    if pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL)) {
-        return Some(format!(
-            "`{HOLD_LABEL}` ラベルが付いているので見送った。外せば入れる"
-        ));
+    if let Some(reason) = declared_hold(pr) {
+        return Some(reason);
     }
     // 1. 順番：Track の前の Track
     if let Some(track) = track_of(state, &item) {
@@ -292,6 +331,38 @@ mod tests {
         let held = pr(1, "本文", &["Hold"]);
         let reason = hold_reason(&state, &repo(), &held, std::slice::from_ref(&held), &[]).unwrap();
         assert!(reason.contains("hold"), "{reason}");
+    }
+
+    #[test]
+    fn a_wip_title_holds_and_a_priority_label_comes_first() {
+        for title in [
+            "WIP: 途中",
+            "wip：途中",
+            "[WIP] 途中",
+            "【WIP】途中",
+            " WIP",
+            "Wip 途中",
+        ] {
+            assert!(is_wip_title(title), "{title}");
+        }
+        for title in ["Wipe the cache", "直す WIP:", "WIPの表示を直す", ""] {
+            assert!(!is_wip_title(title), "{title}");
+        }
+        let state = StoredState::default();
+        let mut wip = pr(1, "本文", &[]);
+        wip.title = "WIP: 途中".into();
+        let reason = hold_reason(&state, &repo(), &wip, std::slice::from_ref(&wip), &[]).unwrap();
+        assert!(reason.contains("WIP"), "{reason}");
+
+        let mut prs = [
+            pr(3, "", &[]),
+            pr(9, "", &["Merge:Priority"]),
+            pr(1, "", &[]),
+            pr(5, "", &["merge:priority"]),
+        ];
+        prs.sort_by_key(queue_order);
+        let order: Vec<u32> = prs.iter().map(|p| p.number).collect();
+        assert_eq!(order, [5, 9, 1, 3]);
     }
 
     #[test]
