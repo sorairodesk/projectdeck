@@ -766,6 +766,7 @@ mod tests {
 
     fn api_error(kind: ApiErrorKind) -> ClientError {
         ClientError::Api(deck_api::ApiError {
+            hint: None,
             kind,
             message: "失敗".into(),
         })

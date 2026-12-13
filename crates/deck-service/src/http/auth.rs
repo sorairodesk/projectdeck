@@ -130,6 +130,7 @@ fn same_site_request(headers: &HeaderMap) -> bool {
 /// 401。古いアプリが読めるように、本文の `kind` は `forbidden` にする（`ApiErrorKind` に値を足さない）。
 fn unauthorized() -> Response {
     let error = ApiError {
+        hint: None,
         kind: ApiErrorKind::Forbidden,
         message: format!("トークンが要る（ブラウザは {LOGIN_PATH} で入れる）"),
     };
@@ -156,6 +157,7 @@ pub(super) fn routes() -> Router<Arc<Service>> {
     ) -> Response {
         let Some(token) = service.api_token() else {
             return error_response(ApiError {
+                hint: None,
                 kind: ApiErrorKind::NotFound,
                 message: "トークン認証は設定していない".into(),
             });

@@ -57,15 +57,17 @@ impl Service {
             return Err(conflict(
                 "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
                  セッションを始める",
-            ));
+            )
+            .with_hint(ApiErrorHint::NewSession));
         }
         if session.state != SessionState::Unknown {
             return Ok(());
         }
         if session.provider != Provider::ClaudeCode {
-            return Err(conflict(
-                "このセッションは再開できない。続けるときは fork する",
-            ));
+            return Err(
+                conflict("このセッションは再開できない。続けるときは fork する")
+                    .with_hint(ApiErrorHint::NewSession),
+            );
         }
         let role = session.role.unwrap_or(SessionRole::Chat);
         if role == SessionRole::Coordinator {
@@ -77,6 +79,7 @@ impl Service {
         let remote = self.remote_for(&session, role)?;
         let cwd = session.cwd.clone().ok_or_else(|| {
             conflict("前の実行のセッションの作業フォルダが分からないので再開できない。続けるときは fork する")
+                .with_hint(ApiErrorHint::NewSession)
         })?;
         // 別の端末のフォルダは、ここからは確かめられない。サービスの PC のフォルダは、片付けで消えて
         // いることがある（PR が merge された worktree）。
@@ -84,7 +87,8 @@ impl Service {
             eprintln!("deck-service: {id} の作業フォルダ {cwd} がない");
             return Err(conflict(
                 "前の実行のセッションの作業フォルダがもうないので再開できない。新しいセッションで始める",
-            ));
+            )
+            .with_hint(ApiErrorHint::NewSession));
         }
         // チェックポイントへ戻している worktree では起こさない。
         if remote.is_none() {
@@ -95,7 +99,8 @@ impl Service {
         if remote.is_none() && previous_process_running(&session) {
             return Err(conflict(
                 "前の実行のプロセスがまだ動いているので、二重に動かさないよう再開しない。少し待ってからもう一度送る",
-            ));
+            )
+            .with_hint(ApiErrorHint::RetryLater));
         }
         let saved = {
             let state = super::lock(&self.inner).store.state()?;

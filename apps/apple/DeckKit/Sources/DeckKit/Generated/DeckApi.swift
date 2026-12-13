@@ -814,15 +814,32 @@ public enum ApiErrorKind: String, Codable, Sendable, Equatable, Hashable {
 	case `internal`
 }
 
+/// 失敗のあとにできること（[`ApiError::hint`]）。
+/// 
+/// 前の版のクライアント（Swift のアプリ）が読めなくなるので、値は減らさず、足すときはクライアントを先に
+/// 合わせる。
+public enum ApiErrorHint: String, Codable, Sendable, Equatable, Hashable {
+	/// このセッションはもう再開できない（作業フォルダが消えた、終わった など）。続けるなら新しい
+	/// セッションで始める。
+	case newSession = "new_session"
+	/// 今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、
+	/// チェックポイントへ戻している途中 など）。
+	case retryLater = "retry_later"
+}
+
 /// 失敗の応答。
 public struct ApiError: Codable, Sendable, Equatable, Hashable {
 	public let kind: ApiErrorKind
 	/// 画面に出せる説明。
 	public let message: String
+	/// 断られたあとに利用者ができること。画面はこれでボタンを出し分ける（文の中身で見分けない）。
+	/// 分からないとき・特にないときは省く。前の版のサービスの応答にもない。
+	public let hint: ApiErrorHint?
 
-	public init(kind: ApiErrorKind, message: String) {
+	public init(kind: ApiErrorKind, message: String, hint: ApiErrorHint?) {
 		self.kind = kind
 		self.message = message
+		self.hint = hint
 	}
 }
 

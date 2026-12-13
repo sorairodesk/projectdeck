@@ -201,6 +201,35 @@ async fn sessions_from_the_previous_run_resume_the_same_conversation() {
     assert_eq!(h.sent_to(&id), ["続きをお願い"]);
 }
 
+/// 作業フォルダが消えた前の実行のセッションは、もう再開できないと分かる種類で断る（#449）。
+/// 画面はこれで「新しいセッションで始める」を出す。少し待てば送れる失敗とは分ける。
+#[tokio::test]
+async fn a_session_whose_folder_is_gone_says_to_start_a_new_one() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.runtime.0.lock().unwrap().fake.close(&id).unwrap();
+    let mut old = session(&id.0, SessionState::Unknown);
+    old.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    old.role = Some(SessionRole::Work);
+    old.cwd = Some(dir.path().join("gone").display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(old)]);
+
+    let path = format!("/v2/sessions/{id}/messages");
+    let refused = error(
+        h.post(&path, &say("続きをお願い", "g1")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert_eq!(
+        refused.hint,
+        Some(ApiErrorHint::NewSession),
+        "{}",
+        refused.message
+    );
+    assert!(h.sent_to(&id).is_empty());
+}
+
 #[tokio::test]
 async fn interrupting_a_session_waiting_to_start_drops_its_queue() {
     let h = harness();
