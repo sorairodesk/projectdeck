@@ -527,6 +527,17 @@ async fn a_leftover_process_blocks_resuming_the_same_conversation() {
         .args(["-c", "sleep 30; true", &id.0])
         .spawn()
         .unwrap();
+    // spawn から exec までの間は、子のコマンドラインがまだテスト自身のもの。会話の ID が見えるまで待つ
+    // （待たないと、重いときに前の実行のプロセスを見落とす）。
+    let cmdline = format!("/proc/{}/cmdline", left_over.id());
+    for _ in 0..200 {
+        if std::fs::read(&cmdline)
+            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(&id.0))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let mut idle = session(&id.0, SessionState::Idle);
     idle.ownership = Ownership::Owned(OwnedProcess {
         pid: left_over.id(),
