@@ -282,7 +282,6 @@ fn NavProject(
     } = card;
     let progress = columns.progress();
     let key = id.clone();
-    let label = name.clone();
     let hover = format!("{} · Done {} / {}", name, columns.done, columns.total());
     let on = move || current.with(|c| c.as_deref() == Some(id.as_str()));
     view! {
@@ -296,13 +295,6 @@ fn NavProject(
                 data-ui="nav-project"
                 data-ui-key=key
                 title=hover
-                aria-label=move || {
-                    if bot_new.get() {
-                        format!("{label}（新着あり）")
-                    } else {
-                        label.clone()
-                    }
-                }
             >
                 <span class="nav-project-head">
                     <ProjectIcon name=name.clone() url=icon_url size=IconSize::Small show_image=show_icon />
@@ -310,7 +302,10 @@ fn NavProject(
                     {pinned.then(|| view! { <span class="nav-pin" role="img" aria-label="ピン留め" title="ピン留め">{pin_icon()}</span> })}
                     {move || bot_new.get().then(|| view! { <NewDot /> })}
                     {(attention > 0).then(|| view! {
-                        <span class="nav-count nav-count-warn" title="判断待ち">{attention}</span>
+                        <span class="nav-count nav-count-warn" title="判断待ち">
+                            <span class="visually-hidden">"判断待ち "</span>
+                            {attention}
+                        </span>
                     })}
                 </span>
                 {progress_bar(progress)}
@@ -319,10 +314,18 @@ fn NavProject(
     }
 }
 
-/// 進みの横棒。`progress` は 0〜100。
+/// 進みの横棒。`progress` は 0〜100（Done の割合）。
 pub fn progress_bar(progress: u32) -> impl IntoView {
     view! {
-        <span class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow=progress.to_string()>
+        <span
+            class="progress"
+            role="progressbar"
+            aria-label="Done の割合"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow=progress.to_string()
+            aria-valuetext=format!("{progress}%")
+        >
             <i style=format!("--progress: {progress}%")></i>
         </span>
     }

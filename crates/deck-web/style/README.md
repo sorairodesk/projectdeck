@@ -100,6 +100,15 @@
 
 前からある欠けは `a11y-baseline.txt` に並べ、増えたら落とす。直した欠けが残っていても落とす（書き直しは `DECK_A11Y_UPDATE=1 cargo test -p deck-web --test a11y`）。いまの一覧は空。新しい欠けは一覧に足さずに直す。
 
+ブラウザでの検査（`a11y-browser/run.mjs`）は、`build.sh --dev` で作った画面を見本のサーバー（`deck-service` の `dev_server`）につないで Chrome で開き、axe-core（WCAG 2.2 の A と AA）で主な画面を回す。画面はダークとライトの机の幅、ダークのスマホの幅（「その他」の欄を開いた状態も）で見る。CI では `.github/workflows/a11y-browser.yml` が develop に入ったあとに回す（必須のチェックではない）。前からある違反は `a11y-browser-baseline.txt` に「規則・見え方・道のり」で並べ、表にない違反が出たら落ちる。手元では次のように回す（Chrome の場所を `CHROME_PATH` に渡す）。
+
+```sh
+cargo build -p deck-service --example dev_server && target/debug/examples/dev_server &
+crates/deck-web/build.sh --dev target/a11y-web
+(cd crates/deck-web/a11y-browser && npm ci)
+CHROME_PATH=/usr/bin/google-chrome node crates/deck-web/a11y-browser/run.mjs target/a11y-web http://127.0.0.1:18767
+```
+
 ### 切り替え
 
 - 既定はダーク。その他 › この端末の設定 › 配色 で「ダーク」「ライト」「端末に合わせる」（`prefers-color-scheme`）を選べる。選択はこの端末の localStorage（`deck-web.theme`）にだけ残る（`src/theme.rs`）。
