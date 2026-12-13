@@ -382,6 +382,7 @@
           "label": "Draft #134",
           "url": "https://github.com/example/project-deck/pull/134"
         },
+        "proposed_by": "Muse",
         "queue": {
           "label": "キュー 2番目",
           "tone": "working"

@@ -59,7 +59,7 @@ public enum Sample {
         let badge = CardBadge(label: "止まっている", tone: .idle)
         let display = CardDisplay(
             tags: [], issue: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
-            enqueue: GitHubItem(repo: repo, number: 22), order: nil, planned_lanes: nil, lane_overlaps: nil)
+            enqueue: GitHubItem(repo: repo, number: 22), order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil)
         return [
             TrackCard(
                 track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
