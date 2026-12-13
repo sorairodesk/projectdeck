@@ -565,7 +565,7 @@ async fn dot_start(app: &Router, track: &TrackId, lanes: &[&str]) -> serde_json:
 }
 
 #[tokio::test]
-async fn a_track_waits_for_its_lane_and_starts_once_the_holder_closes_its_pr() {
+async fn a_track_waits_for_its_lane_and_starts_once_the_holder_enters_done() {
     let h = harness_built(MemoryStore::default(), None, true, None);
     let app = lane_dot(&h).await;
     let state = h.state().await;
@@ -617,9 +617,20 @@ async fn a_track_waits_for_its_lane_and_starts_once_the_holder_closes_its_pr() {
     h.service.start_ready_tracks().unwrap();
     assert_eq!(h.runtime.calls().len(), calls);
 
-    // PR が close されるとロックが外れ、2つ目を1回だけ始める。
-    work.pr = Some(pr(PrState::Closed));
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    // 契約 PR のように PR が merge か close されても、Track が Done に入るまでは区画を持つ（#50）。
+    for state in [PrState::Merged, PrState::Closed] {
+        work.pr = Some(pr(state));
+        h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(h.runtime.calls().len(), calls, "{state:?}");
+        let held = card_of(&h.state().await, 1).lane_lock.unwrap().held;
+        assert_eq!(held, ["api", "tracks"], "{state:?}");
+    }
+
+    // Done に入るとロックが外れ、2つ目を1回だけ始める。
+    let mut done = card_of(&h.state().await, 1).track;
+    done.column = Column::Done;
+    h.emit(vec![DeckEvent::TrackUpdated(done)]);
     let state = h.state().await;
     assert_eq!(card_of(&state, 1).lane_lock, None);
     h.service.start_ready_tracks().unwrap();

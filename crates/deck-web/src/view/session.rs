@@ -667,6 +667,12 @@ fn SessionHead(
             let role = chat::role_label(info.session.role);
             let name = info.session.name.clone().unwrap_or_else(|| format!("{role}の会話"));
             let facts = agent_list::session_facts(&info.session, now(), utc_offset_secs()).join("・");
+            // 再起動のあと Deck がこのセッションをどう扱ったか。記録がなければ出さない。
+            let restart = info
+                .session
+                .restart_handling
+                .as_ref()
+                .map(|h| agent_list::restart_label(h, now(), utc_offset_secs()));
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
@@ -674,6 +680,9 @@ fn SessionHead(
                     <Chip>{info.state_label()}</Chip>
                 </div>
                 <p class="meta session-facts" data-ui="session-facts">{facts}</p>
+                {restart.map(|text| view! {
+                    <p class="meta session-facts session-restart" data-ui="session-restart">{text}</p>
+                })}
             }
         })}
         {move || agent_configs.get().map(|label| view! {

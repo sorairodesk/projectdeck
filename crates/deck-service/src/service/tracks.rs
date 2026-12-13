@@ -242,6 +242,71 @@ impl Service {
     }
 }
 
+impl Service {
+    /// 新しい Issue の作業と、その Issue の Track の変更を1つの書き込みで記録する。`link_to` を渡すと、
+    /// Issue をその Track に付け（手で付けた扱い）、Track の今の列を GitHub Projects にも書く。
+    /// 渡さなければ、取得と同じ決め方（[`tracks_from_works`]）で Issue の Track を作る。`link_to` が
+    /// 使えない（ない、しまった、別の企画）ときは作業だけを記録し、付けるのは呼ぶ側に任せる。
+    /// 呼ぶ側が `inner` を持つ。
+    pub(super) fn record_new_issue(
+        &self,
+        inner: &mut Inner,
+        state: &StoredState,
+        work: WorkSummary,
+        link_to: Option<&TrackId>,
+        now: Timestamp,
+    ) -> Result<(), ApiError> {
+        let item = GitHubItem::new(work.work.repo.clone(), work.work.issue);
+        let issue = TrackItem::Issue(item.clone());
+        let (events, moves) =
+            match link_to {
+                None => {
+                    // 保存に残る、Track のないほかの作業の Track は、次の取得に任せる。
+                    let created = tracks_from_works(state, std::slice::from_ref(&work), now)
+                        .into_iter()
+                        .filter(|track| track.links.iter().any(|link| link.item == issue))
+                        .map(DeckEvent::TrackUpdated);
+                    (created.collect::<Vec<_>>(), Vec::new())
+                }
+                Some(id) => match state.tracks.iter().find(|t| {
+                    &t.id == id && t.archived_at.is_none() && t.project == work.work.project
+                }) {
+                    Some(track) if !track.links.iter().any(|link| link.item == issue) => {
+                        let mut track = track.clone();
+                        track.links.push(TrackLink {
+                            item: issue,
+                            origin: LinkOrigin::Manual,
+                        });
+                        track.updated_at = now;
+                        let (_, events, moves) = self.track_records(Change {
+                            before: Some(track.column),
+                            track,
+                            changed: true,
+                            moved: vec![item],
+                        });
+                        (events, moves)
+                    }
+                    _ => (Vec::new(), Vec::new()),
+                },
+            };
+        let events: Vec<DeckEvent> = std::iter::once(DeckEvent::WorkUpdated(work))
+            .chain(events)
+            .collect();
+        let events = batch(inner, now, events)?;
+        let count = events.len();
+        let rev = inner.store.write(
+            now,
+            StoreWrite {
+                events,
+                moves,
+                response: None,
+            },
+        )?;
+        self.publish(inner, rev, count)?;
+        Ok(())
+    }
+}
+
 pub(super) fn new_track(
     inner: &Inner,
     request: &CreateTrackRequest,
@@ -700,7 +765,7 @@ fn track_card(
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
-        lane_lock: lane_lock::card_lock(track, state, holders),
+        lane_lock: lane_lock::card_lock(track, holders),
         sessions: card_sessions(track, state),
         track: track.clone(),
     }

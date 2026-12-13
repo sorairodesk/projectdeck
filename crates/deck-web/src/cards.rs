@@ -167,6 +167,101 @@ pub fn recommend_chip(recommend: IdeaRecommendation) -> (&'static str, &'static 
     }
 }
 
+/// 1枚ずつ捌く画面（#163）に出す Idea 1件。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdeaSlide {
+    /// Track の ID。
+    pub id: String,
+    pub title: String,
+    /// つないだ最初の Issue の番号と、開く先。
+    pub number: u32,
+    pub href: String,
+    /// 開く先が GitHub のページ（作業がまだ取れていない）か。
+    pub external: bool,
+    /// AI の精査の勧めの札（文言と色のクラス）。精査がなければ `None`。
+    pub review: Option<(&'static str, &'static str)>,
+    /// 精査の本文（Markdown）と、書いたエージェント。作業が取れていて精査があるときだけ。
+    pub review_text: Option<String>,
+    pub review_by: Option<String>,
+    /// 提案したエージェント（#289）。
+    pub proposed_by: Option<String>,
+}
+
+/// 企画の Idea の列のうち、1枚ずつ捌く Track。看板と同じ順で、Issue のない Track と、保留中の
+/// Track（サービスが [`deck_api::CardDisplay::idea`] に期限を出したもの）は除く。
+pub fn idea_slides(snapshot: &StateSnapshot, project: &str) -> Vec<IdeaSlide> {
+    let mut cards: Vec<&TrackCard> = snapshot
+        .tracks
+        .iter()
+        .filter(|c| c.track.project.0 == project && c.track.column == Column::Idea)
+        .filter(|c| {
+            !c.display
+                .idea
+                .as_ref()
+                .is_some_and(|i| i.held_until.is_some())
+        })
+        .collect();
+    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards
+        .into_iter()
+        .filter_map(|card| {
+            let issue = card.display.issue.as_ref()?;
+            let review = card
+                .display
+                .idea
+                .as_ref()
+                .and_then(|i| i.recommend)
+                .map(recommend_chip);
+            let written = issue.work.as_ref().and_then(|work| {
+                snapshot
+                    .works
+                    .iter()
+                    .find(|w| &w.work == work)
+                    .and_then(|w| w.triage.as_ref())
+                    .and_then(|t| t.review.as_ref())
+            });
+            Some(IdeaSlide {
+                id: card.track.id.0.clone(),
+                title: card.track.title.clone(),
+                number: issue.number.0,
+                href: issue
+                    .work
+                    .as_ref()
+                    .map_or_else(|| issue.url.clone(), route::work_href),
+                external: issue.work.is_none(),
+                review,
+                review_text: written.map(|r| r.text_markdown.clone()),
+                review_by: written.and_then(|r| r.by.clone()),
+                proposed_by: card.display.proposed_by.clone(),
+            })
+        })
+        .collect()
+}
+
+/// スワイプの向き（Idea を1枚ずつ捌く画面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swipe {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// 押した所から離した所までの動き（px、右と下が正）を向きにする。どちらの向きも `threshold` に
+/// 届かなければタップなので `None`。大きく動いた軸で決める。
+pub fn swipe_direction(dx: f64, dy: f64, threshold: f64) -> Option<Swipe> {
+    if dx.abs() < threshold && dy.abs() < threshold {
+        return None;
+    }
+    Some(if dx.abs() >= dy.abs() {
+        if dx > 0.0 { Swipe::Right } else { Swipe::Left }
+    } else if dy < 0.0 {
+        Swipe::Up
+    } else {
+        Swipe::Down
+    })
+}
+
 /// 日付の入力の値（`YYYY-MM-DD`）を年・月・日に読む。ない日付や読めない値は `None`。
 /// その日の地域の 0 時は画面がブラウザの暦で作る（夏時間のある地域でも、その日の時差で決まる）。
 pub fn parse_day(date: &str) -> Option<(u32, u32, u32)> {
@@ -1692,6 +1787,71 @@ mod tests {
             board_cards(&state, "p", Column::Todo, at(), true)[0].idea,
             None
         );
+    }
+
+    #[test]
+    fn idea_slides_skip_held_tracks_and_tracks_without_issues() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let issue = |n: u32| deck_api::CardIssue {
+            number: IssueNumber(n),
+            work: None,
+            url: format!("https://github.com/o/r/issues/{n}"),
+        };
+        let mut plain = track("a", "p", Column::Idea, vec![]);
+        plain.display.issue = Some(issue(1));
+        plain.display.idea = Some(deck_api::CardIdea {
+            recommend: Some(IdeaRecommendation::Adopt),
+            held_until: None,
+        });
+        let mut held = track("b", "p", Column::Idea, vec![]);
+        held.display.issue = Some(issue(2));
+        held.display.idea = Some(deck_api::CardIdea {
+            recommend: None,
+            held_until: Some(Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap()),
+        });
+        let memo = track("c", "p", Column::Idea, vec![]);
+        let mut todo = track("d", "p", Column::Todo, vec![]);
+        todo.display.issue = Some(issue(4));
+        state.tracks = vec![plain, held, memo, todo];
+        let slides = idea_slides(&state, "p");
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].id, "a");
+        assert_eq!(slides[0].number, 1);
+        assert!(slides[0].external);
+        assert_eq!(
+            slides[0].review,
+            Some(("精査：採用を勧める", "chip chip-info"))
+        );
+        // 作業が取れていなければ、精査の本文はない。
+        assert_eq!(slides[0].review_text, None);
+        // 作業が取れていれば、その精査の本文を出し、画面の中の作業の画面を開く。
+        let mut summary = work("p", 1, "案", Column::Idea);
+        summary.triage = Some(deck_api::IdeaTriage {
+            review: Some(deck_api::IdeaReview {
+                recommend: IdeaRecommendation::Adopt,
+                text_markdown: "良い点：速い".into(),
+                by: Some("muse".into()),
+                at: at(),
+                url: "https://github.com/o/r/issues/1#c".into(),
+            }),
+            hold: None,
+        });
+        state.tracks[0].display.issue.as_mut().unwrap().work = Some(summary.work.clone());
+        state.works = vec![summary];
+        let slides = idea_slides(&state, "p");
+        assert!(!slides[0].external);
+        assert_eq!(slides[0].review_text.as_deref(), Some("良い点：速い"));
+        assert_eq!(slides[0].review_by.as_deref(), Some("muse"));
+        assert!(idea_slides(&state, "q").is_empty());
+    }
+
+    #[test]
+    fn small_moves_are_taps_and_the_larger_axis_decides_the_swipe() {
+        assert_eq!(swipe_direction(10.0, -20.0, 60.0), None);
+        assert_eq!(swipe_direction(80.0, 10.0, 60.0), Some(Swipe::Right));
+        assert_eq!(swipe_direction(-80.0, 30.0, 60.0), Some(Swipe::Left));
+        assert_eq!(swipe_direction(20.0, -90.0, 60.0), Some(Swipe::Up));
+        assert_eq!(swipe_direction(-20.0, 90.0, 60.0), Some(Swipe::Down));
     }
 
     #[test]
