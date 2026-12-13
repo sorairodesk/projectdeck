@@ -5,11 +5,14 @@
 //! [`RETENTION_DAYS`] 日を過ぎたものは、書くついでに消す。
 //!
 //! 読むのは Web 版の API（[`deck_api::trace_paths`]）だけ。出さないセッションのスパンは返さない。
+//!
+//! Claude Code 自身のトレース（#524、`crate::otel`）から分かった細かいことは、別の表に書き、読むときに
+//! スパンへ結ぶ（[`Service::record_span_details`]）。
 
 use std::collections::HashSet;
 
 use deck_api::*;
-use deck_store::SpanFilter;
+use deck_store::{SpanDetailRecord, SpanFilter};
 
 use super::{Service, invalid, lock};
 use crate::activity::project_sessions;
@@ -52,6 +55,56 @@ impl Service {
         if let Err(error) = inner.store.prune_spans(cutoff) {
             eprintln!("deck-service: 古い実行の記録を消せない: {error}");
         }
+    }
+
+    /// Claude Code 自身のトレースから分かった細かいことを書き、古いものを消す（#524）。
+    pub(crate) fn record_span_details(&self, records: &[SpanDetailRecord]) {
+        if records.is_empty() {
+            return;
+        }
+        let cutoff = self.now_ms() - RETENTION_DAYS * DAY_MS;
+        let mut inner = lock(&self.inner);
+        if let Err(error) = inner.store.put_span_details(records) {
+            eprintln!("deck-service: Claude Code のトレースを書けない: {error}");
+            return;
+        }
+        if let Err(error) = inner.store.prune_span_details(cutoff) {
+            eprintln!("deck-service: 古い Claude Code のトレースを消せない: {error}");
+        }
+    }
+
+    /// セッションの LLM の呼び出しのうち、`from_ms`〜`to_ms` に始まったもの（#524 の突き合わせ用）。
+    pub(crate) fn llm_spans_between(
+        &self,
+        session: &SessionId,
+        from_ms: i64,
+        to_ms: i64,
+    ) -> Vec<TraceSpan> {
+        let filter = SpanFilter {
+            sessions: Some(vec![session.clone()]),
+            kind: Some(SpanKind::Llm),
+            status: None,
+            min_ms: 0,
+            since_ms: from_ms,
+            now_ms: self.now_ms(),
+            limit: MAX_LIMIT,
+        };
+        let inner = lock(&self.inner);
+        match inner.store.find_spans(&filter) {
+            Ok(spans) => spans
+                .into_iter()
+                .filter(|span| span.started_ms <= to_ms)
+                .collect(),
+            Err(error) => {
+                eprintln!("deck-service: 実行の記録を読めない: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    /// 今の時刻（UNIX 時刻のミリ秒、秒の単位）。
+    pub(crate) fn now_ms(&self) -> i64 {
+        self.clock.now().unix_secs() * 1000
     }
 
     /// `GET /v2/sessions/{session}/traces`。

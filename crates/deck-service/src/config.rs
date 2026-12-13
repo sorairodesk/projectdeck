@@ -639,6 +639,11 @@ pub struct FileConfig {
     /// 送っていない変更は残る。
     #[serde(default)]
     pub github_projects_write: bool,
+    /// サービスの PC で起動する `claude` に、自身のトレース（OpenTelemetry、お試し版）を Deck へ送らせ、
+    /// 実行の記録に最初の応答までの時間・試した回数・ツールが動いた時間などを足すか（#524）。
+    /// 省くと `true`。別の端末で動かすセッションには、どちらでも渡さない。
+    #[serde(default)]
+    pub agent_traces: Option<bool>,
     /// GitHub の owner（利用者か組織の login。大文字と小文字は区別しない）ごとに、`gh` が使う設定の
     /// フォルダ（`GH_CONFIG_DIR` に渡す絶対パス）。その owner のリポジトリと GitHub Projects の読み書き、
     /// その owner の Issue の作業用のセッションで使う。ここにない owner と、省いたときは、サービスの
@@ -1243,6 +1248,11 @@ impl FileConfig {
             policy: self.dot_policy(),
             idle_stop_secs: self.idle_stop_secs,
         }
+    }
+
+    /// Claude Code 自身のトレースを受けるか（#524）。
+    pub fn agent_traces(&self) -> bool {
+        self.agent_traces.unwrap_or(true)
     }
 
     /// 報告のファイルの合計の上限（バイト）。

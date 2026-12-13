@@ -15,8 +15,9 @@ use crate::{
     AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
     IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanFilter, StoreError, StoreWrite, StoredState, TimelineScope, TraceStore,
-    UiPickStore, span_elapsed_ms, span_replaces,
+    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
+    TimelineScope, TraceStore, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -50,6 +51,7 @@ pub struct MemoryStore {
     restart_handlings: HashMap<SessionId, deck_api::RestartHandling>,
     /// 足した順。同じ（セッション、`span_id`）は置き換える。
     spans: Vec<deck_api::TraceSpan>,
+    span_details: Vec<SpanDetailRecord>,
 }
 
 impl MemoryStore {
@@ -368,6 +370,21 @@ impl BoardSyncStore for MemoryStore {
     }
 }
 
+impl MemoryStore {
+    /// スパンに、届いている細かいことをつないだもの。
+    fn with_detail(&self, span: &deck_api::TraceSpan) -> deck_api::TraceSpan {
+        let mut span = span.clone();
+        if let Some(detail) = self
+            .span_details
+            .iter()
+            .find(|d| d.session == span.session && d.span_id == span.span_id)
+        {
+            attach_span_detail(&mut span, detail);
+        }
+        span
+    }
+}
+
 impl TraceStore for MemoryStore {
     fn put_spans(&mut self, spans: &[deck_api::TraceSpan]) -> Result<(), StoreError> {
         for span in spans {
@@ -397,7 +414,7 @@ impl TraceStore for MemoryStore {
             .spans
             .iter()
             .filter(|s| &s.session == session)
-            .cloned()
+            .map(|s| self.with_detail(s))
             .collect();
         spans.sort_by_key(|s| s.started_ms);
         if let Some(turn) = turn {
@@ -432,7 +449,7 @@ impl TraceStore for MemoryStore {
                     .as_ref()
                     .is_none_or(|sessions| sessions.contains(&s.session))
             })
-            .cloned()
+            .map(|s| self.with_detail(s))
             .collect();
         spans.sort_by(|a, b| {
             span_elapsed_ms(b, filter.now_ms)
@@ -447,6 +464,26 @@ impl TraceStore for MemoryStore {
         let before = self.spans.len();
         self.spans.retain(|s| s.started_ms >= before_ms);
         Ok(before - self.spans.len())
+    }
+
+    fn put_span_details(&mut self, details: &[SpanDetailRecord]) -> Result<(), StoreError> {
+        for record in details {
+            match self
+                .span_details
+                .iter_mut()
+                .find(|d| d.session == record.session && d.span_id == record.span_id)
+            {
+                Some(kept) => merge_span_detail(kept, record),
+                None => self.span_details.push(record.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_span_details(&mut self, before_ms: i64) -> Result<usize, StoreError> {
+        let before = self.span_details.len();
+        self.span_details.retain(|d| d.received_ms >= before_ms);
+        Ok(before - self.span_details.len())
     }
 
     fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError> {

@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -826,6 +826,23 @@ CREATE TABLE trace_spans (
 );
 CREATE INDEX trace_spans_by_start ON trace_spans(started_ms);
 CREATE INDEX trace_spans_by_session ON trace_spans(session, started_ms);
+";
+
+/// #524: Claude Code 自身のトレースから分かった細かいこと。`trace_spans` の行に読むときにつなぐ。
+/// 別の表にするのは、届く順番がスパンの記録と前後してもよいように（先に届けば、あとから行ができる）。
+const V34: &str = "
+CREATE TABLE trace_span_details (
+    session TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    ttft_ms INTEGER,
+    attempts INTEGER,
+    error_class TEXT,
+    run_ms INTEGER,
+    waited_ms INTEGER,
+    received_ms INTEGER NOT NULL,
+    PRIMARY KEY (session, span_id)
+);
+CREATE INDEX trace_span_details_by_received ON trace_span_details(received_ms);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

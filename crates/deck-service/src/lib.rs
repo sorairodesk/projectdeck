@@ -37,6 +37,7 @@ mod limits;
 mod mcp;
 mod mcp_usage;
 mod media;
+mod otel;
 mod progress;
 mod service;
 mod tunnel;
@@ -73,6 +74,7 @@ pub use host_status::{HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe};
 pub use http::{router, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
 pub use mcp_usage::MCP_USAGE_PATH;
+pub use otel::{TraceReceiver, new_trace_secret, trace_router};
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,

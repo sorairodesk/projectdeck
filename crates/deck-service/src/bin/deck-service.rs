@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use deck_agent::otel::TraceExport;
 use deck_agent::{
     AgentCheck, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, DEFAULT_AGENT_CHECK_TIMEOUT,
     ProcessCliLauncher, ProcessPool, run_agent_check,
@@ -235,6 +236,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mcp_base = format!("http://{}", mcp.local_addr()?);
     let mcp_url = format!("{mcp_base}/mcp");
     let dots = config.dot_settings(Path::new(&home), Some(mcp_url));
+    // Claude Code 自身のトレース（#524）も、このPCの中だけで受ける。鍵の秘密は起動ごとに作る。
+    let traces = if config.agent_traces() {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let export = TraceExport {
+            endpoint: format!(
+                "http://{}{}",
+                listener.local_addr()?,
+                deck_agent::otel::TRACES_PATH
+            ),
+            secret: deck_service::new_trace_secret()?,
+        };
+        Some((listener, export))
+    } else {
+        None
+    };
+    let mut launcher = ProcessCliLauncher::default();
+    if let Some((_, export)) = &traces {
+        launcher = launcher.with_trace_export(export.clone());
+    }
 
     let boards = projects
         .iter()
@@ -250,7 +270,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
-            ClaudeRuntime::new(ProcessCliLauncher::default(), host.clone()),
+            ClaudeRuntime::new(launcher, host.clone()),
             config.pool_limits(),
             host.clone(),
         )),
@@ -421,6 +441,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut servers = JoinSet::new();
     let mcp_app = mcp_router(service.clone());
     servers.spawn(async move { axum::serve(mcp, mcp_app).await });
+    if let Some((listener, export)) = traces {
+        let receiver = deck_service::TraceReceiver::new(service.clone(), export.secret);
+        let trace_app = deck_service::trace_router(receiver);
+        servers.spawn(async move { axum::serve(listener, trace_app).await });
+    }
     if let Some(cloud) = cloud {
         println!(
             "deck-service: クラウドの MCP: http://{}{}",
