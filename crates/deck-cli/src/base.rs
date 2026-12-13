@@ -29,6 +29,8 @@ pub enum CliError {
     Unreachable(String),
     /// サービスが失敗を返した。
     Api(ApiError),
+    /// 送る前に、サービスの今の状態を見て止めた（判断待ちがもう閉じている、Track がないなど）。
+    Rejected(String),
 }
 
 impl fmt::Display for CliError {
@@ -37,6 +39,7 @@ impl fmt::Display for CliError {
             CliError::Usage(message) => write!(f, "使い方: {message}"),
             CliError::Unreachable(message) => write!(f, "サービスに届かない: {message}"),
             CliError::Api(error) => write!(f, "{:?}: {}", error.kind, error.message),
+            CliError::Rejected(message) => f.write_str(message),
         }
     }
 }
