@@ -58,12 +58,12 @@ public enum Sample {
             created_at: now.ago(86400), updated_at: now.ago(3600), archived_at: nil, after: nil, auto_start: nil, lanes: nil, model: nil)
         let badge = CardBadge(label: "止まっている", tone: .idle)
         let display = CardDisplay(
-            tags: [], issue: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
+            tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
             enqueue: GitHubItem(repo: repo, number: 22), order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil)
         return [
             TrackCard(
                 track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
-                pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil)
+                pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil)
         ]
     }
 

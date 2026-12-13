@@ -1467,6 +1467,7 @@ mod tests {
             display: CardDisplay {
                 tags: vec!["ui".into()],
                 issue: Some(issue(Some(work_ref("p", 1)))),
+                issues: vec![],
                 pr: Some(CardPr {
                     label: "Draft #9".into(),
                     url: "https://github.com/o/r/pull/9".into(),

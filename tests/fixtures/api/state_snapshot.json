@@ -347,6 +347,20 @@
             }
           }
         },
+        "issues": [
+          {
+            "number": 127,
+            "url": "https://github.com/example/project-deck/issues/127",
+            "work": {
+              "issue": 44,
+              "project": "project-deck",
+              "repo": {
+                "name": "project-deck",
+                "owner": "example"
+              }
+            }
+          }
+        ],
         "lane_overlaps": [
           {
             "lanes": [
@@ -416,6 +430,19 @@
         "state": "draft",
         "url": "https://github.com/example/project-deck/pull/134"
       },
+      "sessions": [
+        {
+          "name": "Track の型",
+          "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+          "started_at": "2026-12-01T09:10:00Z",
+          "state": "waiting_permission"
+        },
+        {
+          "session": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+          "started_at": "2026-12-01T08:30:00Z",
+          "state": "done"
+        }
+      ],
       "sort_key": "0-1-8000000000",
       "track": {
         "after": [

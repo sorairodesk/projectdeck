@@ -652,6 +652,8 @@ fn track_card(
     let display = CardDisplay {
         tags: card_tags(&track.tags, track.column, proposed_by.is_some()),
         issue: card_issue(track, &state.works),
+        // つないだ Issue すべてと、作業セッションの履歴は #44 で計算する。
+        issues: Vec::new(),
         pr: card_pr(track, pr.as_ref()),
         agent: agent_badge(activity, freshness.is_fresh(), waiting, stalled),
         stale_agent: agent_badge(activity, false, waiting, stalled),
@@ -674,6 +676,7 @@ fn track_card(
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
         lane_lock: lane_lock::card_lock(track, state, holders),
+        sessions: Vec::new(),
         track: track.clone(),
     }
 }

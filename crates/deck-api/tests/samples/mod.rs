@@ -415,6 +415,11 @@ fn track_card() -> TrackCard {
                 work: Some(work_ref()),
                 url: "https://github.com/example/project-deck/issues/127".into(),
             }),
+            issues: vec![CardIssue {
+                number: IssueNumber(127),
+                work: Some(work_ref()),
+                url: "https://github.com/example/project-deck/issues/127".into(),
+            }],
             pr: Some(CardPr {
                 label: "Draft #134".into(),
                 url: "https://github.com/example/project-deck/pull/134".into(),
@@ -464,6 +469,20 @@ fn track_card() -> TrackCard {
                 title: "契約 PR：Track に区画を足す".into(),
             }],
         }),
+        sessions: vec![
+            CardSession {
+                session: SessionId("0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01".into()),
+                name: Some("Track の型".into()),
+                state: SessionState::WaitingPermission,
+                started_at: Some(at("2026-12-01T09:10:00Z")),
+            },
+            CardSession {
+                session: SessionId("7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into()),
+                name: None,
+                state: SessionState::Done,
+                started_at: Some(at("2026-12-01T08:30:00Z")),
+            },
+        ],
     }
 }
 
