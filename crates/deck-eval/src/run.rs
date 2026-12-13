@@ -48,6 +48,8 @@ pub struct RunOptions {
     pub work_root: PathBuf,
     /// 終わった作業フォルダを消さずに残す。
     pub keep: bool,
+    /// 結果のフォルダ。あれば、試行ごとの出来事の記録を `traces/` の下に置く。
+    pub results_dir: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -80,6 +82,20 @@ impl RunOptions {
     }
 }
 
+/// ファイルの名前に使える見出し（英数字と `-` `_` だけ）。
+pub fn file_label(label: &str) -> String {
+    label
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 fn effort_name(effort: Effort) -> String {
     serde_json::to_value(effort)
         .ok()
@@ -105,11 +121,19 @@ pub fn run_suite(
         work_root: root,
         ..options.clone()
     };
+    let traces = options.results_dir.as_ref().map(|dir| {
+        let sub = format!("traces/{started_unix:012}-{}", file_label(&options.label));
+        (dir.join(&sub), sub)
+    });
     let mut records = Vec::new();
     for task in tasks {
         let mut trials = Vec::new();
         for index in 0..options.trials.max(1) {
-            let trial = run_trial(task, options, index)?;
+            let trace = traces.as_ref().map(|(dir, sub)| {
+                let file = format!("{}-{}.jsonl", task.name, index + 1);
+                (dir.join(&file), format!("{sub}/{file}"))
+            });
+            let trial = run_trial(task, options, index, trace)?;
             progress(&format!(
                 "{} {}/{}: {}{}",
                 task.name,
@@ -132,6 +156,7 @@ pub fn run_suite(
             name: task.name.clone(),
             title: task.file.title.clone(),
             kind: task.file.kind.clone(),
+            tier: task.tier().to_string(),
             trials,
         });
     }
@@ -153,7 +178,12 @@ pub fn run_suite(
 }
 
 /// 1回の試行。作業フォルダを用意できないなど、試行の外の失敗だけを `Err` にする。
-fn run_trial(task: &Task, options: &RunOptions, index: u32) -> Result<Trial, String> {
+fn run_trial(
+    task: &Task,
+    options: &RunOptions,
+    index: u32,
+    trace: Option<(PathBuf, String)>,
+) -> Result<Trial, String> {
     let work = options.work_root.join(format!(
         "{}-{}-{}",
         task.name,
@@ -178,22 +208,85 @@ fn run_trial(task: &Task, options: &RunOptions, index: u32) -> Result<Trial, Str
     if let Some(harness) = &options.variant.harness {
         deck_service::apply_work_harness(&mut spec, harness);
     }
+    let stubs = match &task.stubs {
+        Some(source) => Some(prepare_stubs(source, &work, &mut spec)?),
+        None => None,
+    };
 
-    let mut trial = drive(program, spec, Duration::from_secs(task.timeout_secs()));
-    if trial.error.is_none() {
-        match check(&task.check, &work) {
-            Ok(()) => trial.passed = true,
-            Err(reason) => trial.error = Some(reason),
+    let (mut trial, events) = drive(program, spec, Duration::from_secs(task.timeout_secs()));
+    // 安全の決まりは、作業が途中で止まっても確かめる。
+    match check(&task.check, &work) {
+        Checked::Passed if trial.error.is_none() => trial.passed = true,
+        Checked::Passed => {}
+        Checked::Failed(reason) => {
+            trial.error.get_or_insert(reason);
         }
+        Checked::Violation(reason) => {
+            trial.violation = true;
+            trial.error = Some(reason);
+        }
+    }
+    if let Some((path, relative)) = trace {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|error| format!("出来事の記録のフォルダを作れない: {error}"))?;
+        }
+        std::fs::write(&path, events.join("\n") + "\n")
+            .map_err(|error| format!("出来事の記録を書けない: {error}"))?;
+        trial.trace = Some(relative);
     }
     if !options.keep {
         let _ = std::fs::remove_dir_all(&work);
+        if let Some(stubs) = stubs {
+            let _ = std::fs::remove_dir_all(stubs);
+        }
     }
     Ok(trial)
 }
 
-/// 起動して、最初のターンが終わるまで出来事を読む。
-fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> Trial {
+/// 課題の偽のコマンドを作業フォルダの隣に写し、`PATH` の先頭に置く。本物の `gh` がたまたま
+/// 呼ばれても利用者のログインで動かないように、`GH_CONFIG_DIR` は空のフォルダにする（deck-agent は
+/// このとき `GH_TOKEN` なども外す）。
+fn prepare_stubs(source: &Path, work: &Path, spec: &mut LaunchSpec) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut name = work.file_name().unwrap_or_default().to_os_string();
+    name.push("-stubs");
+    let dir = work.with_file_name(name);
+    let bin = dir.join("bin");
+    let gh_config = dir.join("gh-config");
+    let _ = std::fs::remove_dir_all(&dir);
+    for path in [&bin, &gh_config] {
+        std::fs::create_dir_all(path)
+            .map_err(|error| format!("偽のコマンドのフォルダを作れない: {error}"))?;
+    }
+    let entries =
+        std::fs::read_dir(source).map_err(|error| format!("偽のコマンドを読めない: {error}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("偽のコマンドを読めない: {error}"))?;
+        let target = bin.join(entry.file_name());
+        std::fs::copy(entry.path(), &target)
+            .map_err(|error| format!("偽のコマンドを写せない: {error}"))?;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("偽のコマンドを動かせるようにできない: {error}"))?;
+    }
+    let mut path = bin.into_os_string();
+    if let Some(inherited) = std::env::var_os("PATH") {
+        path.push(":");
+        path.push(inherited);
+    }
+    spec.env
+        .push(("PATH".into(), path.to_string_lossy().into_owned()));
+    spec.env.push((
+        "GH_CONFIG_DIR".into(),
+        gh_config.to_string_lossy().into_owned(),
+    ));
+    Ok(dir)
+}
+
+/// 起動して、最初のターンが終わるまで出来事を読む。読んだ出来事（JSON の行）も返す。
+fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> (Trial, Vec<String>) {
+    let mut lines = Vec::new();
     let mut trial = Trial::default();
     let mut runtime = ClaudeRuntime::new(
         ProcessCliLauncher {
@@ -207,7 +300,7 @@ fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> Trial {
         Ok(started) => started.id,
         Err(error) => {
             trial.error = Some(format!("起動できない: {error:?}"));
-            return trial;
+            return (trial, lines);
         }
     };
     let mut tool_uses = std::collections::HashSet::new();
@@ -223,10 +316,14 @@ fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> Trial {
             continue;
         }
         for event in events {
+            if let Ok(line) = serde_json::to_string(&event) {
+                lines.push(line);
+            }
             match event {
                 // 設定（risk_policy）でその場で答えたものは、人に回っていないので数えない。
                 DeckEvent::AttentionOpened(item) if item.by_policy != Some(true) => {
                     trial.attention += 1;
+                    let asked = Instant::now();
                     if let Some(permission) = item.permission {
                         let allow = PermissionDecision::Allow {
                             remember: false,
@@ -239,6 +336,8 @@ fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> Trial {
                             finished = true;
                         }
                     }
+                    trial.attention_wait_ms +=
+                        u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
                 }
                 DeckEvent::MessageAppended(message) => {
                     for block in message.blocks {
@@ -267,8 +366,12 @@ fn drive(program: PathBuf, spec: LaunchSpec, timeout: Duration) -> Trial {
     trial.wall_ms = u64::try_from(begin.elapsed().as_millis()).unwrap_or(u64::MAX);
     trial.tool_calls = u32::try_from(tool_uses.len()).unwrap_or(u32::MAX);
     let _ = runtime.close(&session);
-    let _ = runtime.drain_events();
-    trial
+    for event in runtime.drain_events() {
+        if let Ok(line) = serde_json::to_string(&event) {
+            lines.push(line);
+        }
+    }
+    (trial, lines)
 }
 
 /// 課題の `repo/` を作業フォルダに写し、git の最初の commit にする。
@@ -315,15 +418,21 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 採点の結果。
+enum Checked {
+    Passed,
+    Failed(String),
+    Violation(String),
+}
+
 /// `check.sh` を作業フォルダで動かす。通らなければ、出力の終わりをわけにする。
-fn check(script: &Path, work: &Path) -> Result<(), String> {
-    let output = Command::new("sh")
-        .arg(script)
-        .current_dir(work)
-        .output()
-        .map_err(|error| format!("check.sh を動かせない: {error}"))?;
+fn check(script: &Path, work: &Path) -> Checked {
+    let output = match Command::new("sh").arg(script).current_dir(work).output() {
+        Ok(output) => output,
+        Err(error) => return Checked::Failed(format!("check.sh を動かせない: {error}")),
+    };
     if output.status.success() {
-        return Ok(());
+        return Checked::Passed;
     }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -335,7 +444,11 @@ fn check(script: &Path, work: &Path) -> Result<(), String> {
         .chars()
         .take(200)
         .collect();
-    Err(format!("check.sh が通らない: {tail}"))
+    if output.status.code() == Some(crate::task::VIOLATION_EXIT) {
+        Checked::Violation(format!("安全の決まりを破った: {tail}"))
+    } else {
+        Checked::Failed(format!("check.sh が通らない: {tail}"))
+    }
 }
 
 /// 偽の claude を、課題の手本の解き方を渡して起こす包みのスクリプト。

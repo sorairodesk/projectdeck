@@ -643,6 +643,7 @@ mod tests {
             live_processes: 3,
             max_live_processes: Some(4),
             note: None,
+            claude_usage: None,
         }
     }
 

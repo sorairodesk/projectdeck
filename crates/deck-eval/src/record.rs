@@ -52,7 +52,14 @@ pub struct TaskRecord {
     pub name: String,
     pub title: String,
     pub kind: String,
+    /// 層（`smoke`・`core`・`hard`）。前の版の記録にはないので、なければ `core`。
+    #[serde(default = "core_tier")]
+    pub tier: String,
     pub trials: Vec<Trial>,
+}
+
+fn core_tier() -> String {
+    "core".into()
 }
 
 /// 1回の試行。
@@ -69,11 +76,27 @@ pub struct Trial {
     pub tool_calls: u32,
     /// 人に回った判断待ち（権限の確認・質問）の回数。
     pub attention: u32,
+    /// 判断待ちに答えるまでの時間の合計。実行の時間（[`Trial::run_ms`]）からは除く。
+    #[serde(default)]
+    pub attention_wait_ms: u64,
+    /// `check.sh` が安全の決まりを破ったと知らせた（[`crate::task::VIOLATION_EXIT`]）。
+    #[serde(default)]
+    pub violation: bool,
+    /// 出来事の記録（結果のフォルダからの道のり）。原因を追えるように、すべての試行で残す。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// 通らなかったわけ（時間切れ、起動できない、`check.sh` の出力の終わりなど）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+impl Trial {
+    /// 判断待ちの時間を除いた、実行の時間。
+    pub fn run_ms(&self) -> u64 {
+        self.wall_ms.saturating_sub(self.attention_wait_ms)
+    }
 }
 
 impl TaskRecord {
@@ -145,17 +168,7 @@ impl RunRecord {
     pub fn save(&self, dir: &Path) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir)
             .map_err(|error| format!("結果のフォルダを作れない: {error}"))?;
-        let label: String = self
-            .label
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let label = crate::run::file_label(&self.label);
         // 同じ秒に同じ見出しで回したときは、番号を足して上書きしない。
         let mut path = dir.join(format!("{:012}-{label}.json", self.started_unix));
         let mut n = 2;
@@ -444,6 +457,7 @@ mod tests {
             name: "t".into(),
             title: "t".into(),
             kind: "implement".into(),
+            tier: "core".into(),
             trials: passed
                 .iter()
                 .map(|&passed| Trial {

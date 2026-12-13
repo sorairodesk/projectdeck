@@ -70,6 +70,7 @@ mod moved;
 mod notifications;
 mod overlap_watch;
 mod overnight;
+mod overnight_decide;
 pub(crate) use merge_queue::is_promote;
 
 pub use fix_loop::{
