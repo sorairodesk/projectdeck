@@ -4,6 +4,8 @@
 //!   長さで確かめる。正規表現は使わない。新しい形は [`SECRETS`] に足す。
 //! - 見つけた値はまるごと `[伏字: <種類>]` に置き換える。原本はどこにも残さない。
 //! - 何を伏せたかは [`Found`] で種類と件数だけを返す（値は返さない）。呼んだ側が journal に出す。
+//! - セッションの出力は、保存して配る前（[`redact_events`]）と、画面に返す前（[`redact_message`]。
+//!   Claude Code の会話の記録から読んだ発言もここを通る）の2か所で伏せる。
 //!
 //! 秘密鍵は、頭の行（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）から終わりの行までを伏せる。
 //! 終わりの行がなければ、文の終わりまでを伏せる。
@@ -11,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use deck_api::{DiffFile, DiffLineKind};
+use deck_api::{ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind};
 
 /// 秘密の形の1つ。
 struct Secret {
@@ -269,9 +271,54 @@ pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
     found
 }
 
+/// 発言の本文（文・ツールの入力・ツールの結果）を伏字にする。添付と省いた区切りには文がない。
+pub(crate) fn redact_message(message: &mut ConversationMessage) -> Found {
+    let mut found = Found::default();
+    for block in &mut message.blocks {
+        match block {
+            ContentBlock::Text(text) => redact_in_place(&mut text.text, &mut found),
+            ContentBlock::ToolUse(tool) => redact_in_place(&mut tool.input_preview, &mut found),
+            ContentBlock::ToolResult(result) => redact_in_place(&mut result.preview, &mut found),
+            ContentBlock::Attachment(_) | ContentBlock::Omitted(_) => {}
+        }
+    }
+    found
+}
+
+/// エージェントの出来事（発言と途中経過）を、保存して配る前に伏字にする。伏せたら、セッションと
+/// 種類と件数だけを journal に出す（値は出さない）。
+///
+/// 途中経過（`MessageDelta`）は届いた分ずつ見るので、値が2つの途中経過にまたがると見逃す。そのターンの
+/// 発言が届けば、画面は途中経過を発言（伏せたもの）に置き換える。
+pub(crate) fn redact_events(events: &mut [DeckEvent]) {
+    for event in events {
+        let (session, found, what) = match event {
+            DeckEvent::MessageAppended(message) => {
+                let found = redact_message(message);
+                (&message.session, found, "発言")
+            }
+            DeckEvent::MessageDelta(delta) => {
+                let mut found = Found::default();
+                redact_in_place(&mut delta.text, &mut found);
+                (&delta.session, found, "途中経過")
+            }
+            _ => continue,
+        };
+        if !found.is_empty() {
+            eprintln!(
+                "deck-service: セッション {} の{what}に秘密の形の文字列があったので、保存する前に伏せた（{found}）",
+                session.0
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use deck_api::{DiffFileStatus, DiffHunk, DiffLine};
+    use deck_api::{
+        DiffFileStatus, DiffHunk, DiffLine, MessageDelta, MessageRole, SessionId, TextBlock,
+        Timestamp, ToolResultBlock,
+    };
 
     use super::*;
 
@@ -389,5 +436,46 @@ mod tests {
             ]
         );
         assert_eq!(found.to_string(), "GitHub のトークン 1 件、秘密鍵 1 件");
+    }
+
+    #[test]
+    fn message_blocks_and_deltas_are_hidden_before_they_are_kept() {
+        let token = github_token();
+        let session = SessionId("s1".into());
+        let message = ConversationMessage {
+            session: session.clone(),
+            seq: 1,
+            role: MessageRole::Assistant,
+            blocks: vec![
+                ContentBlock::Text(TextBlock {
+                    text: format!("鍵は {token} です"),
+                }),
+                ContentBlock::ToolResult(ToolResultBlock {
+                    block_id: deck_api::BlockId("b1".into()),
+                    tool_use_id: "t1".into(),
+                    is_error: false,
+                    preview: format!("GH_TOKEN={token}"),
+                    truncation: None,
+                }),
+            ],
+            at: Timestamp::from_unix_secs(1_800_000_000).unwrap(),
+            turn_id: None,
+            uuid: None,
+            parent_uuid: None,
+            parent_tool_use_id: None,
+            attachments: Vec::new(),
+        };
+        let mut events = vec![
+            DeckEvent::MessageAppended(message),
+            DeckEvent::MessageDelta(MessageDelta {
+                session,
+                turn_id: None,
+                text: format!("{token} を使う"),
+            }),
+        ];
+        redact_events(&mut events);
+        let text = serde_json::to_string(&events).unwrap();
+        assert!(!text.contains(&token), "値は残らない: {text}");
+        assert_eq!(text.matches("[伏字: GitHub のトークン]").count(), 3);
     }
 }
