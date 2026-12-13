@@ -9,3 +9,4 @@ data/
 *.db
 *-wal
 *-shm
+__pycache__/
