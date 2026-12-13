@@ -188,6 +188,8 @@ async function main() {
     }
   } finally {
     await browser.close();
+    // 中継した SSE のつながりが残ると、node が終わらない。
+    server.closeAllConnections();
     server.close();
   }
 
@@ -224,8 +226,11 @@ async function main() {
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
-  main().catch((error) => {
-    console.error(error);
-    process.exit(1);
-  });
+  main().then(
+    () => process.exit(process.exitCode ?? 0),
+    (error) => {
+      console.error(error);
+      process.exit(1);
+    },
+  );
 }

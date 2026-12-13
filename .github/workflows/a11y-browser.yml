@@ -56,6 +56,8 @@ jobs:
       - name: ブラウザで検査する
         run: |
           target/debug/examples/dev_server 127.0.0.1:18767 &
+          server=$!
+          trap 'kill "$server"' EXIT
           for _ in $(seq 1 60); do
             curl -fsS -o /dev/null http://127.0.0.1:18767/v2/state && break
             sleep 1
