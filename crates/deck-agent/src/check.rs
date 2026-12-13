@@ -159,6 +159,10 @@ mod tests {
         ) -> Result<CliChild<FakeCliWriter, FakeCliReader>, AgentError> {
             self.0.launch(spec)
         }
+
+        fn executor(&self) -> &dyn crate::Executor {
+            self.0.executor()
+        }
     }
 
     fn shared(scripts: Vec<Vec<String>>) -> Arc<FakeCliLauncher> {

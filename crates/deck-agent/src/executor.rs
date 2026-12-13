@@ -4,8 +4,11 @@
 //! 行の書き方。子プロセスの起動・回収（[`crate::ProcessCliLauncher`]）と、読むスレッドや出来事の受け渡し
 //! （[`crate::ClaudeRuntime`]）はどの実行役でも同じものを使う。
 //!
-//! 今ある実行役は [`ClaudeCodeExecutor`] だけ。Codex などを足すときは、この2つの型を実装し、
-//! [`crate::ProcessCliLauncher::with_executor`] で渡す。
+//! 今ある実行役は [`ClaudeCodeExecutor`] だけ。Codex などを足すときは、[`Executor`] と
+//! [`ExecutorSession`] を実装し、[`crate::ProcessCliLauncher::with_executor`] で渡す。
+//!
+//! [`crate::ClaudeIdeaDrafter`] と [`crate::ClaudePrReviewer`] は出力を自分で Claude Code の形として
+//! 読むので、Claude Code を起動する起動役でだけ使う。
 
 use std::fmt;
 
@@ -62,6 +65,7 @@ pub trait ExecutorSession: Send {
         turn: TurnId,
         now: Timestamp,
     ) -> Result<(bool, SessionOutput), AgentError>;
+    /// 権限の確認（`request_id`）に答える。
     fn answer_permission(
         &mut self,
         request_id: &str,

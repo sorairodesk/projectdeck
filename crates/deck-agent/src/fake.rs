@@ -40,6 +40,11 @@ impl CliLauncher for FakeCliLauncher {
     type Writer = FakeCliWriter;
     type Reader = FakeCliReader;
 
+    /// 台本は Claude Code の stream-json で書く。
+    fn executor(&self) -> &dyn crate::Executor {
+        &crate::ClaudeCodeExecutor
+    }
+
     fn launch(
         &self,
         spec: &LaunchSpec,

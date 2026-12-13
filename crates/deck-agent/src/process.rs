@@ -274,6 +274,7 @@ pub fn remote_command_for(
         .cwd
         .to_str()
         .ok_or_else(|| AgentError::Spawn("作業フォルダが UTF-8 でない".into()))?;
+    // 文の `claude` は、実行役を足すときに実行役の名前にする（#90）。
     if remote.program.is_empty() {
         return Err(AgentError::Spawn("端末の claude のパスがない".into()));
     }
@@ -320,8 +321,9 @@ pub struct ProcessCliLauncher {
     pub ssh_program: PathBuf,
     /// 実行役自身のトレースの送り先（#524）。サービスの PC で動かすセッションにだけ渡す。
     pub trace_export: Option<crate::otel::TraceExport>,
-    /// 起動する実行役（#90）。既定は [`ClaudeCodeExecutor`]。
-    pub executor: Arc<dyn Executor>,
+    /// 起動する実行役（#90）。既定は [`ClaudeCodeExecutor`]。`program` と食い違わないよう、
+    /// [`ProcessCliLauncher::with_executor`] でだけ決める。
+    executor: Arc<dyn Executor>,
 }
 
 impl Default for ProcessCliLauncher {
@@ -341,7 +343,13 @@ impl ProcessCliLauncher {
         }
     }
 
-    /// Claude Code 自身のトレースを `export` へ送らせる（#524）。
+    /// 実行役のプログラムのパスを変える（既定は実行役の名前を PATH から探す）。
+    pub fn with_program(mut self, program: impl Into<PathBuf>) -> Self {
+        self.program = program.into();
+        self
+    }
+
+    /// 実行役自身のトレースを `export` へ送らせる（#524）。送らせられる実行役（Claude Code）だけに効く。
     pub fn with_trace_export(mut self, export: crate::otel::TraceExport) -> Self {
         self.trace_export = Some(export);
         self
@@ -926,17 +934,34 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             program: "/opt/other-agent".into(),
             ..remote_spec(dir.path(), Path::new("/c")).remote.unwrap()
         };
-        let line = remote_command_for(&OtherAgent, &spec, &remote).unwrap();
+        let mut remote_spec = spec.clone();
+        remote_spec.remote = Some(remote);
+        let ssh = launcher.command(&remote_spec).unwrap();
+        let line = ssh
+            .get_args()
+            .last()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         assert!(
             line.ends_with("exec env OTHER_AGENT_CLIENT=deck '/opt/other-agent' '--json'"),
             "{line}"
         );
+        // セッションの出力も、起動したのと同じ実行役で読む。
+        assert_eq!(
+            CliLauncher::executor(&launcher).default_program(),
+            "other-agent"
+        );
         // 既定の実行役は Claude Code。
         let default = ProcessCliLauncher::default();
         assert_eq!(default.program, PathBuf::from("claude"));
-        assert_eq!(
-            remote_command(&spec, &remote).unwrap(),
-            remote_command_for(&ClaudeCodeExecutor, &spec, &remote).unwrap()
+        assert_eq!(CliLauncher::executor(&default).default_program(), "claude");
+        let claude = remote_command(&remote_spec, remote_spec.remote.as_ref().unwrap()).unwrap();
+        assert!(
+            claude.contains(
+                "exec env CLAUDE_CODE_ENTRYPOINT=project-deck CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1 '/opt/other-agent' '-p'"
+            ),
+            "{claude}"
         );
     }
 

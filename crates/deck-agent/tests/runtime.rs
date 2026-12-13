@@ -23,12 +23,7 @@ struct Process {
 }
 
 impl Process {
-    fn print(&self, line: Value) {
-        let stdout = self.stdout.lock().unwrap();
-        stdout.as_ref().unwrap().send(line.to_string()).unwrap();
-    }
-
-    fn print_raw(&self, line: &str) {
+    fn print(&self, line: impl ToString) {
         let stdout = self.stdout.lock().unwrap();
         stdout.as_ref().unwrap().send(line.to_string()).unwrap();
     }
@@ -97,6 +92,10 @@ impl CliReader for Reader {
 impl CliLauncher for Launcher {
     type Writer = Writer;
     type Reader = Reader;
+
+    fn executor(&self) -> &dyn deck_agent::Executor {
+        &deck_agent::ClaudeCodeExecutor
+    }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
         let (sender, receiver) = mpsc::channel();
@@ -655,7 +654,7 @@ fn the_launchers_executor_reads_the_sessions_output() {
     let started = runtime.start(LaunchSpec::work("/work")).unwrap();
     assert_eq!(toy.sessions.load(Ordering::SeqCst), 1);
     // 実行役が読める形の行だけが、状態の変化になる。
-    launcher.process(0).print_raw("toy:running");
+    launcher.process(0).print("toy:running");
     events_until(&mut runtime, state_is(SessionState::Working));
     runtime.close(&started.id).unwrap();
     events_until(&mut runtime, state_is(SessionState::Done));

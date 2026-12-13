@@ -334,10 +334,10 @@ pub trait CliReader: Send {
 pub trait CliLauncher: Send + Sync {
     type Writer: CliWriter;
     type Reader: CliReader;
-    /// 起動する実行役（[`crate::Executor`]）。セッションの出力の読み方もこれで決まる。
-    fn executor(&self) -> &dyn crate::Executor {
-        &crate::ClaudeCodeExecutor
-    }
+    /// [`CliLauncher::launch`] が起動する実行役（[`crate::Executor`]）。[`crate::ClaudeRuntime`] は
+    /// これでセッションの状態（出力の読み方）を作るので、`launch` と同じ実行役を返すこと。
+    /// 別の起動役を包むものは、中身の `executor()` をそのまま返す。
+    fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
 }

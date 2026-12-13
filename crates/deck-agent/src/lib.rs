@@ -2,7 +2,7 @@
 //! の子プロセスとして起動・送信・中断する。呼ぶのは deck-service だけ。
 //!
 //! - [`ClaudeRuntime`]：[`AgentRuntime`] の実装。子プロセスごとに stdout を読むスレッドを1つ持つ。
-//! - [`ProcessCliLauncher`]：本物の `claude` を起動する [`CliLauncher`]。
+//! - [`ProcessCliLauncher`]：本物の実行役（既定は `claude`）を起動する [`CliLauncher`]。
 //! - [`Executor`]・[`ExecutorSession`]：実行役（コーディングエージェントの CLI）ごとの違い。今は
 //!   [`ClaudeCodeExecutor`] だけ（#90）。
 //! - [`LaunchSpec::work`]・[`LaunchSpec::chat`]・[`LaunchSpec::coordinator`]：作業用、普通の会話用、

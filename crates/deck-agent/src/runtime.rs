@@ -28,7 +28,8 @@ struct Handle<W> {
 }
 
 /// 実行役の CLI（既定は `claude`）の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを
-/// 止める。どの実行役を起動するかは `launcher` の [`CliLauncher::executor`] で決まる（#90）。
+/// 止める。起動は `launcher` の [`CliLauncher::launch`] で行い、セッションの状態（出力の読み方）は
+/// 同じ `launcher` の [`CliLauncher::executor`] で作る（#90）。
 pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     launcher: L,
     host: HostId,
