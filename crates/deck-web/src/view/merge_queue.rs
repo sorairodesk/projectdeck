@@ -1,13 +1,14 @@
 //! 企画のマージキュー。待っている件を外せ、merge したあとと終わった件も出す。並びは Actions のキューが
 //! ラベルを付けた順に決めるので、ここでは変えない。カードの「キューに入れる」も置く。表示はサービスの出来事（状態の取り直し）で変わる。
 
-use deck_api::{GitHubItem, ProjectId};
+use deck_api::{GitHubItem, ProjectId, REVIEW_SCORES_DAYS};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::cards::{self, QueueLine, ReviewLine};
 use crate::client;
 use crate::markdown::safe_external;
+use crate::review_scores::{self, ScoreRow};
 use crate::sync::Shared;
 use crate::view::icons::{bot_icon, merge_icon};
 use crate::view::markdown::markdown_view;
@@ -75,6 +76,7 @@ pub fn MergeQueueBand(shared: Shared, project: ProjectId) -> impl IntoView {
 /// たたんで置き、「開く」で中身を出す。件がなければ出さない。
 #[component]
 pub fn PrReviewBand(shared: Shared, project: ProjectId) -> impl IntoView {
+    let scores_project = StoredValue::new(project.clone());
     let lines = Memo::new(move |_| {
         shared.snapshot.with(|s| {
             s.as_ref()
@@ -120,9 +122,99 @@ pub fn PrReviewBand(shared: Shared, project: ProjectId) -> impl IntoView {
                             children=move |line| view! { <ReviewRow line=line /> }
                         />
                     </ol>
+                    <ReviewScoresFold project=scores_project.get_value() />
                 </Show>
             </section>
         </Show>
+    }
+}
+
+/// レビュー担当ごとの採点表（#565）。たたんで置き、初めて開いたときに直近
+/// [`REVIEW_SCORES_DAYS`] 日の分を読む。開き直すたびに読み直す。
+#[component]
+fn ReviewScoresFold(project: ProjectId) -> impl IntoView {
+    let rows = RwSignal::new(None::<Vec<ScoreRow>>);
+    let error = RwSignal::new(None::<String>);
+    let loading = RwSignal::new(false);
+    let path = review_scores::api_path(Some(&project), REVIEW_SCORES_DAYS);
+    let load = move |path: String| {
+        if loading.get_untracked() {
+            return;
+        }
+        loading.set(true);
+        spawn_local(async move {
+            match client::fetch_review_scores(&path).await {
+                Ok(scores) => {
+                    rows.try_set(Some(review_scores::rows(&scores)));
+                    error.try_set(scores.error.map(|e| format!("記録を読めません：{e}")));
+                }
+                Err(e) => {
+                    error.try_set(Some(format!("採点表を取得できません：{e}")));
+                }
+            }
+            loading.try_set(false);
+        });
+    };
+    let toggle = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if details.has_attribute("open") {
+            load(path.clone());
+        }
+    };
+    view! {
+        <details class="review-scores" data-ui="review-scores" on:toggle=toggle>
+            <summary>{format!("レビュー担当の採点表（直近 {REVIEW_SCORES_DAYS} 日）")}</summary>
+            {move || match rows.get() {
+                None if loading.get() => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+                None => ().into_any(),
+                Some(rows) if rows.is_empty() => {
+                    view! { <p class="weak">"この期間のレビューの記録はまだない"</p> }.into_any()
+                }
+                Some(rows) => view! {
+                    <p class="weak">
+                        "的中率は差し戻しのあと差分が直された割合、見落とし率は通したあとで戻された PR の割合。件数が少ないうちは割合がぶれる"
+                    </p>
+                    <div class="review-scores-table scroll-x" tabindex="0" role="region" aria-label="レビュー担当ごとの採点表">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>"担当"</th>
+                                    <th class="num">"的中率"</th>
+                                    <th class="num">"見落とし率"</th>
+                                    <th>"件数"</th>
+                                </tr>
+                            </thead>
+                            <tbody>{rows.into_iter().map(score_row).collect_view()}</tbody>
+                        </table>
+                    </div>
+                }
+                .into_any(),
+            }}
+            {move || error.get().map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })}
+        </details>
+    }
+}
+
+fn score_row(row: ScoreRow) -> impl IntoView {
+    let ScoreRow {
+        reviewer,
+        hit,
+        miss,
+        counts,
+        declined,
+        kinds,
+    } = row;
+    view! {
+        <tr data-ui="review-score">
+            <td class="review-scores-who">{reviewer}</td>
+            <td class="num">{hit}</td>
+            <td class="num">{miss}</td>
+            <td>
+                <span>{counts}</span>
+                {declined.map(|text| view! { <span class="weak">{text}</span> })}
+                {kinds.map(|text| view! { <span class="weak">{text}</span> })}
+            </td>
+        </tr>
     }
 }
 
