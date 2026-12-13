@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{HostId, ProjectId, SessionId, SessionRole, SessionState, Timestamp};
+use crate::{HostId, ProjectId, SessionId, SessionRole, SessionState, Timestamp, TrackId};
 
 /// サービスの PC の稼働状況。
 #[typeshare]
@@ -74,6 +74,9 @@ pub struct ClaudeUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[typeshare(serialized_as = "Option<I54>")]
     pub largest_finished_tokens: Option<i64>,
+    /// 数えた範囲（`counted_since` から今まで）の合計と内訳。
+    #[serde(default)]
+    pub range: ClaudeUsageBreakdown,
 }
 
 /// 5時間のブロック1つ。
@@ -103,6 +106,77 @@ pub struct ClaudeUsageBlock {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[typeshare(serialized_as = "Option<I54>")]
     pub projected_tokens: Option<i64>,
+    /// 金額の目安（100万分の1ドル）。API の単価に直した額で、サブスクリプションで払う額ではない。
+    /// 記録に金額があればそれを、なければトークン数と単価表から出す。単価の分からない応答は入らない。
+    #[serde(default)]
+    #[typeshare(serialized_as = "I54")]
+    pub cost_micro_usd: i64,
+    /// 今の速さが続いたら、ブロックの終わりまでにかかる金額の目安（100万分の1ドル）。
+    /// `projected_tokens` があるときだけ入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub projected_cost_micro_usd: Option<i64>,
+    /// 単価が分からず、金額に入れられなかった応答の数。
+    #[serde(default)]
+    pub unpriced_requests: u32,
+    /// 内訳。いまのブロックだけに入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<ClaudeUsageBreakdown>,
+}
+
+/// 使った量の合計と、モデルごと・セッションごとの内訳。
+#[typeshare]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsageBreakdown {
+    pub tokens: ClaudeTokens,
+    /// 金額の目安（100万分の1ドル）。単価の分からない応答は入らない。
+    #[typeshare(serialized_as = "I54")]
+    pub cost_micro_usd: i64,
+    pub requests: u32,
+    /// 単価が分からず、金額に入れられなかった応答の数。
+    pub unpriced_requests: u32,
+    /// モデルごと（金額の多い順）。
+    pub by_model: Vec<ClaudeUsageShare>,
+    /// セッションごと（金額の多い順）。Deck の外のセッションは1行にまとめ、多すぎる分は「ほか」にまとめる。
+    pub by_session: Vec<ClaudeUsageShare>,
+}
+
+/// 内訳の1行の種類。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeUsageShareKind {
+    /// モデル1つ（`label` がモデルの名前）。
+    Model,
+    /// Deck のセッション1つ。
+    Session,
+    /// Deck の外のセッションをまとめたもの（記録はあるが、Deck が持っていないもの）。
+    Outside,
+    /// 行が多すぎて、まとめた残り。
+    Rest,
+}
+
+/// 内訳の1行。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsageShare {
+    pub kind: ClaudeUsageShareKind,
+    /// 画面に出す名前（モデルの名前、セッションの名前など）。
+    pub label: String,
+    /// Deck のセッションのとき、その ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// セッションを紐づけた企画。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// セッションを紐づけた Track。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<TrackId>,
+    pub tokens: ClaudeTokens,
+    #[typeshare(serialized_as = "I54")]
+    pub cost_micro_usd: i64,
+    pub requests: u32,
+    pub unpriced_requests: u32,
 }
 
 /// トークンの内訳。
@@ -485,6 +559,10 @@ mod tests {
             models: vec![],
             tokens_per_minute: None,
             projected_tokens: None,
+            cost_micro_usd: 0,
+            projected_cost_micro_usd: None,
+            unpriced_requests: 0,
+            breakdown: None,
         };
         assert_eq!(block.secs_left(at(17_000)), 1_000);
         assert_eq!(block.secs_left(at(20_000)), 0);
