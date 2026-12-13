@@ -179,7 +179,7 @@ pub enum PlanError {
     DataUnreachable { work: Option<HostId>, data: HostId },
 }
 
-/// 企画の新しい作業用のセッションが、今どこで動くか（[`DeviceList::work_host_for`]）。
+/// 企画の新しい作業用のセッションが、今どこで動くか（[`DeviceList::pick_work_host_for`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkHostPick {
     /// この端末で動く。

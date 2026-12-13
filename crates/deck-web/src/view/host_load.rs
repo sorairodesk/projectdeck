@@ -220,8 +220,9 @@ fn resource_row(row: ResourceRow) -> impl IntoView {
 
 fn bar_view(bar: Bar, class: &'static str) -> impl IntoView {
     let over = bar.over;
+    let label = bar.describe();
     view! {
-        <div class=class class:load-over=over role="img">
+        <div class=class class:load-over=over role="img" aria-label=label.clone() title=label>
             {bar
                 .segments
                 .into_iter()
@@ -234,6 +235,7 @@ fn bar_view(bar: Bar, class: &'static str) -> impl IntoView {
     }
 }
 
+/// 棒の色の見方（#316）。色ごとに何を指すかを書き、空きと9割以上は色ではなく文で言う。
 #[component]
 fn Legend() -> impl IntoView {
     let item = |segment: Segment, text: &'static str| {
@@ -241,12 +243,13 @@ fn Legend() -> impl IntoView {
     };
     view! {
         <div class="load-legend">
-            {item(Segment::Deck, "Deck の使用")}
-            {item(Segment::Others, "ほかの使用")}
-            {item(Segment::Used, "使用")}
-            <span><i class="load-swatch load-over-swatch"></i>"9割以上"</span>
-            <span><i class="load-swatch load-free-swatch"></i>"空き"</span>
+            {item(Segment::Deck, "Deck が使っている分")}
+            {item(Segment::Others, "ほかのプログラムが使っている分")}
+            {item(Segment::Used, "使っている分（内訳を分けないディスク・GPU の稼働率・プロセスの数）")}
         </div>
+        <p class="hint load-legend-note">
+            "棒の色のない残りが空きです。9割以上を使うと、棒の枠が赤くなります。棒にかざすと割合が出ます。"
+        </p>
     }
 }
 
