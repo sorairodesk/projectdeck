@@ -100,6 +100,7 @@ mod tracks;
 mod ui_pick;
 mod vault;
 mod work_prs;
+mod worktree_hooks;
 
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 

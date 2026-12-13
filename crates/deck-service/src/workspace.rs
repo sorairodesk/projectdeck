@@ -39,7 +39,7 @@ use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, Syst
 
 use crate::WorkHint;
 
-mod hooks;
+pub(crate) mod hooks;
 mod slots;
 
 pub use slots::slot_of;

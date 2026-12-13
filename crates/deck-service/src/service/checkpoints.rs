@@ -298,7 +298,7 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::process::{Command, Stdio};
 
     use deck_agent::StartFrom;
@@ -311,7 +311,7 @@ mod tests {
     use super::*;
     use crate::{DefaultModels, Deps, DotSettings, SystemClock};
 
-    fn service(home: &Path) -> Service {
+    pub(in crate::service) fn service(home: &Path) -> Service {
         let board = Arc::new(FakeBoard::default());
         Service::new(Deps {
             store: Box::new(MemoryStore::default()),
@@ -346,7 +346,7 @@ mod tests {
     }
 
     /// 作業用のセッションを起こし（偽の実行環境が持つ）、作業フォルダを `cwd` にして記録する。
-    fn work_session(service: &Service, cwd: &Path) -> SessionId {
+    pub(in crate::service) fn work_session(service: &Service, cwd: &Path) -> SessionId {
         let spec =
             crate::service::launch_spec(SessionRole::Work, cwd.to_path_buf(), StartFrom::New, None);
         let started = lock(&service.runtime).start(spec).unwrap();
