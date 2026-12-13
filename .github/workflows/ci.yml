@@ -61,12 +61,20 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # テストは cargo-nextest で回す（テストのバイナリをまたいで並べて動かす）。nextest は doctest を
+      # 回さないので、doctest だけ cargo test で回す。
+      - name: cargo-nextest の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-nextest
       - name: テスト
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked --no-fail-fast
+      - name: テスト（doctest）
+        run: cargo test --workspace --doc --locked
       - name: Orca の引き継ぎ道具（普段のビルドの外）
         run: |
           cargo clippy -p deck-sources --features orca-import --all-targets --locked -- -D warnings
-          cargo test -p deck-sources --features orca-import --locked
+          cargo nextest run -p deck-sources --features orca-import --locked
 
   audit:
     runs-on: ubuntu-latest
