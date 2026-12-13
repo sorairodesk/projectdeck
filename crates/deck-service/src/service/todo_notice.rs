@@ -406,6 +406,8 @@ mod tests {
                 ordered,
                 unlinked,
                 track("unlabelled", Column::Todo, None, 11),
+                // 取り込む前の Issue（#12）は始められないので知らせない。
+                track("unimported", Column::Todo, None, 12),
                 track("cloud", Column::Todo, None, 10),
             ],
             // 拾う条件は Track の列で、GitHub のラベルは見ない。

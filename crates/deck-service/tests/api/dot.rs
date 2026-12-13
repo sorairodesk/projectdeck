@@ -664,6 +664,51 @@ async fn dot_writes_run_directly_by_default() {
     assert!(h.state().await.attention.is_empty());
 }
 
+/// Idea の Track に足す Issue を頼んだあとで、利用者がその Track を採用したら、頼みを許可しても Issue を
+/// 作らない（#299）。許可したのは採用した Track に足すことではなく、足すと bot が承認なしに始められる
+/// ようになるため。
+#[tokio::test]
+async fn an_issue_asked_for_an_idea_track_is_not_added_once_the_track_is_adopted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "Issue のない作業" }),
+    )
+    .await;
+    let track = created["track"]["id"].as_str().unwrap().to_string();
+    let arguments = serde_json::json!({
+        "title": "設定の画面を作る", "body": "詳しく", "track": track,
+    });
+    let reply = written(&app, "create_issue", arguments).await;
+    assert_eq!(reply["status"], "awaiting_approval");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    adopt(&h, &track, "adopt").await;
+    let _ = answer(&h, &id, allow(), "a").await;
+    assert!(h.github.state().issues.is_empty(), "採用したあとは作らない");
+    let told = notices(&h);
+    assert!(
+        told.iter().any(|(_, text)| text.contains("採用の列")),
+        "{told:?}"
+    );
+
+    // 採用した Track に足すと頼み直せば、承認の問いに、bot が始められるようになることを書く。
+    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let reply = written(&app, "create_issue", more).await;
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let ask = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap()
+        .ask;
+    assert!(ask.contains("承認なしに始められる"), "{ask}");
+    let _: AttentionItem = read(answer(&h, &id, allow(), "b").await).await;
+    assert_eq!(h.github.state().issues.len(), 1, "頼み直したものは作る");
+}
+
 #[tokio::test]
 async fn dot_creates_an_issue_for_a_track_after_approval() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
