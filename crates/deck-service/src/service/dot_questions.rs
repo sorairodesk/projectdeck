@@ -46,7 +46,7 @@ pub(crate) fn ask_id_head(coordinator: &CoordinatorId) -> String {
 }
 
 /// 質問を開いた dot。
-fn asker(id: &AttentionId) -> Option<CoordinatorId> {
+pub(crate) fn asker(id: &AttentionId) -> Option<CoordinatorId> {
     let rest = id.0.strip_prefix(DOT_ASK_PREFIX)?;
     let (coordinator, _) = rest.split_once(':')?;
     Some(CoordinatorId(coordinator.into()))
