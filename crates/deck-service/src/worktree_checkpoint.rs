@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use deck_api::{Checkpoint, CheckpointKind, MAX_CHECKPOINT_LABEL_CHARS, Timestamp, is_plain_id};
 
-use crate::worktree_diff::{Git, Prepared, ReadError, is_sha, prepare};
+use crate::worktree_diff::{Git, ObjectDirs, Prepared, ReadError, is_sha, prepare};
 
 /// `git` を1回動かしてよい時間（手順ごと。[`Git::per_step`]）。
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -834,9 +834,10 @@ pub(crate) fn create_with(
 
 /// 今の worktree の状態（まだコミットしていない変更と、git が無視しない追跡していないファイルを含む）を、
 /// `HEAD` を親にしたコミットにする。ref には置かない（オブジェクトだけを積み、利用者の索引・`HEAD`・
-/// ブランチに触らない）。並列の作業がぶつかるかを確かめるため（`worktree_overlap.rs`）。
-pub(crate) fn state_commit(dir: &Path) -> Result<String, CheckpointError> {
-    let git = checkpoint_git(dir, &UserExcludes::from_env())?;
+/// ブランチに触らない）。並列の作業がぶつかるかを確かめるため（`worktree_overlap.rs`）。書くオブジェクトは
+/// `objects.write`（使い捨ての場所）に置き、元のリポジトリの `.git` には積まない。
+pub(crate) fn state_commit(dir: &Path, objects: ObjectDirs) -> Result<String, CheckpointError> {
+    let git = checkpoint_git(dir, &UserExcludes::from_env())?.with_objects(objects);
     let head = head(&git)?;
     let (_temp, index) = temp_index()?;
     let tree = snapshot(&git, dir, &index)?;

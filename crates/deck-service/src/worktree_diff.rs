@@ -48,7 +48,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{OnceLock, mpsc};
 use std::thread;
@@ -260,6 +260,7 @@ pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, Rea
         step: None,
         extra: Vec::new(),
         index: None,
+        objects: None,
     };
     let mut ask = vec!["rev-parse", "--show-toplevel", "--git-common-dir"];
     if attr_source {
@@ -1005,6 +1006,53 @@ pub(crate) struct Git<'a> {
     /// 索引を替えるのは [`Git::with_index`] で作ったものだけ（チェックポイントが、利用者の索引に触らずに
     /// tree を作るため）。
     index: Option<&'a Path>,
+    /// 置いてあれば、オブジェクトをここへ書き、読むのはここと元のリポジトリから（[`Git::with_objects`]）。
+    objects: Option<ObjectDirs>,
+}
+
+/// 書くオブジェクトを使い捨ての場所へ逃がす設定（`GIT_OBJECT_DIRECTORY` と
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES`）。並列の作業のぶつかりを確かめるときに、元のリポジトリの `.git` に
+/// オブジェクトを積まないため（`worktree_overlap.rs`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectDirs {
+    /// 新しいオブジェクトを書く場所（使い捨て）。
+    pub write: PathBuf,
+    /// 読むだけの、元のリポジトリの `objects`。
+    pub read: PathBuf,
+}
+
+impl ObjectDirs {
+    /// 環境変数に渡せるパスか（`GIT_ALTERNATE_OBJECT_DIRECTORIES` は `:` で区切り、`"` で始まると
+    /// 引用として読むため、それらを含むパスは使わない）。
+    pub(crate) fn usable(path: &Path) -> bool {
+        path.is_absolute()
+            && path
+                .to_str()
+                .is_some_and(|text| !text.contains([':', ';', '"', '\n', '\0']))
+    }
+}
+
+/// 使い捨ての bare リポジトリ（空の設定。`info/attributes` もフックもない）の `git`。元のリポジトリの設定・
+/// 属性を読まずに merge を試すため（リポジトリの設定の merge の道具を起こさない）。読み書きするオブジェクトは
+/// `objects`。属性は空の tree から読ませる（`--attr-source`。git 2.40 から）。
+pub(crate) fn scratch_git<'a>(
+    git_dir: &'a Path,
+    objects: ObjectDirs,
+    object_format: &str,
+    deadline: Instant,
+) -> Git<'a> {
+    let empty = match object_format {
+        "sha256" => EMPTY_TREE_SHA256,
+        _ => EMPTY_TREE_SHA1,
+    };
+    Git {
+        dir: git_dir,
+        deadline,
+        step: None,
+        extra: vec![format!("--attr-source={empty}")],
+        index: None,
+        objects: Some(objects),
+    }
 }
 
 impl<'a> Git<'a> {
@@ -1016,7 +1064,14 @@ impl<'a> Git<'a> {
             step: self.step,
             extra: self.extra.clone(),
             index: Some(index),
+            objects: self.objects.clone(),
         }
+    }
+
+    /// 書くオブジェクトを `objects.write` に逃がしたもの。
+    pub(crate) fn with_objects(mut self, objects: ObjectDirs) -> Self {
+        self.objects = Some(objects);
+        self
     }
 
     /// 締め切りを、全部の `git` で1つの時刻ではなく、1回ごとに動かし始めてから `timeout` にする
@@ -1039,6 +1094,10 @@ impl<'a> Git<'a> {
         command.arg("-C").arg(self.dir).args(&self.extra).args(args);
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
+        }
+        if let Some(objects) = &self.objects {
+            command.env("GIT_OBJECT_DIRECTORY", &objects.write);
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects.read);
         }
         let deadline = self
             .step

@@ -7,51 +7,143 @@
 //! - 変えたファイル：起点（`origin/develop` など。変更の画面と同じ選び方 [`pick_base`]）との分かれ目から、
 //!   今の状態までに変えたファイルの名前。
 //! - ぶつかる場所：2つの今の状態を `git merge-tree --write-tree` で merge してみて、ぶつかるファイル。
-//!   worktree にも ref にも触らない（merge の結果のオブジェクトだけを積む）。同じファイルを変えていても、
-//!   git がそのまま合わせられるものは数えない。
-//! - git は変更を読むとき（[`crate::worktree_diff`]）と同じ守りの設定で動かす。属性を空の tree から
-//!   読ませる（`--attr-source`。リポジトリの `.gitattributes` が merge の道具を起こさないように）ため、
-//!   git 2.40 より前では確かめない（[`supported`]）。
+//!   同じファイルを変えていても、git がそのまま合わせられるものは数えない。
+//! - 書くオブジェクト（今の状態のコミットと、merge の結果）は、1回の見張りの間だけの使い捨ての場所
+//!   （[`Scratch`]）に置き、元のリポジトリの `.git` には積まない。元のオブジェクトは読むだけ
+//!   （`GIT_ALTERNATE_OBJECT_DIRECTORIES`）。
+//! - merge は、元のリポジトリではなく、使い捨ての bare リポジトリで試す（空の設定で、`info/attributes`
+//!   もない。属性は空の tree から読ませる）。元のリポジトリの設定や属性に書かれた merge の道具
+//!   （`merge.<名前>.driver`）を起こさないため。git 2.40 より前では確かめない（[`supported`]）。
+//! - そのほかの git は、変更を読むとき（[`crate::worktree_diff`]）と同じ守りの設定で動かす。
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::worktree_checkpoint::state_commit;
-use crate::worktree_diff::{Prepared, REQUEST_TIMEOUT, git_version, is_sha, pick_base, prepare};
-
-/// 1つの worktree の今の状態。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Look {
-    /// リポジトリの共有の `.git`（実体のパス）。同じものどうしの worktree だけを比べられる。
-    pub common_dir: PathBuf,
-    /// 今の状態のコミット（ref に置かない）。
-    pub commit: String,
-    /// 起点との分かれ目から今の状態までに変えたファイル（新しい側の名前と、消したファイルの名前）。
-    pub changed: BTreeSet<String>,
-}
+use crate::worktree_diff::{
+    ObjectDirs, Prepared, REQUEST_TIMEOUT, git_version, is_sha, pick_base, prepare, scratch_git,
+};
 
 /// この PC の git で確かめられるか（`merge-tree --write-tree` と `--attr-source` が使えるか）。
 pub(crate) fn supported() -> bool {
     git_version().is_some_and(|version| version >= (2, 40))
 }
 
+/// 1回の見張りの間だけ使う場所。リポジトリ（共有の `.git`）ごとに、使い捨ての bare リポジトリを作る。
+/// 落とすと全部消える。
+pub(crate) struct Scratch {
+    dir: tempfile::TempDir,
+    repos: RefCell<Vec<(PathBuf, ScratchRepo)>>,
+}
+
+/// 使い捨ての bare リポジトリ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScratchRepo {
+    git_dir: PathBuf,
+    objects: ObjectDirs,
+    format: String,
+}
+
+impl Scratch {
+    pub(crate) fn new() -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("deck-overlap-")
+            .tempdir()
+            .map_err(|error| format!("一時のフォルダを作れない: {error}"))?;
+        Ok(Self {
+            dir,
+            repos: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// `common`（元のリポジトリの共有の `.git`）の使い捨てのリポジトリ。なければ作る。
+    fn repo(&self, common: &Path, format: &str) -> Result<ScratchRepo, String> {
+        if let Some((_, repo)) = self.repos.borrow().iter().find(|(c, _)| c == common) {
+            if repo.format != format {
+                return Err("同じリポジトリの形が読むたびに違う".into());
+            }
+            return Ok(repo.clone());
+        }
+        let n = self.repos.borrow().len();
+        let git_dir = self.dir.path().join(format!("{n}.git"));
+        let read = common.join("objects");
+        let write = git_dir.join("objects");
+        if !ObjectDirs::usable(&read) || !ObjectDirs::usable(&write) {
+            return Err(format!(
+                "git に渡せない文字を含むパス（{} か {}）",
+                read.display(),
+                write.display()
+            ));
+        }
+        let config = match format {
+            "sha1" => "[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+            "sha256" => {
+                "[core]\n\trepositoryformatversion = 1\n\tbare = true\n[extensions]\n\tobjectformat = sha256\n"
+            }
+            other => return Err(format!("扱えないオブジェクトの形: {other}")),
+        };
+        let made = (|| -> std::io::Result<()> {
+            fs::create_dir_all(git_dir.join("refs").join("heads"))?;
+            fs::create_dir_all(&write)?;
+            fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
+            fs::write(git_dir.join("config"), config)
+        })();
+        made.map_err(|error| format!("使い捨てのリポジトリを作れない: {error}"))?;
+        let repo = ScratchRepo {
+            git_dir,
+            objects: ObjectDirs { write, read },
+            format: format.to_owned(),
+        };
+        self.repos
+            .borrow_mut()
+            .push((common.to_path_buf(), repo.clone()));
+        Ok(repo)
+    }
+
+    fn find(&self, common: &Path) -> Option<ScratchRepo> {
+        self.repos
+            .borrow()
+            .iter()
+            .find(|(c, _)| c == common)
+            .map(|(_, repo)| repo.clone())
+    }
+}
+
+/// 1つの worktree の今の状態。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Look {
+    /// リポジトリの共有の `.git`（実体のパス）。同じものどうしの worktree だけを比べられる。
+    pub common_dir: PathBuf,
+    /// 今の状態のコミット（ref に置かない。[`Scratch`] にだけある）。
+    pub commit: String,
+    /// 起点との分かれ目から今の状態までに変えたファイル（新しい側の名前と、消したファイルの名前）。
+    pub changed: BTreeSet<String>,
+}
+
 /// `dir`（worktree の一番上）の今の状態。`bases` は起点の候補（変更の画面と同じ）。起点が見つからなければ
 /// 断る（何を変えた作業か分からないため）。
-pub(crate) fn look(dir: &Path, bases: &[String]) -> Result<Look, String> {
-    let commit = state_commit(dir).map_err(|error| format!("{}: {}", error.shown, error.detail))?;
+pub(crate) fn look(dir: &Path, bases: &[String], scratch: &Scratch) -> Result<Look, String> {
     let Prepared { git, .. } =
         prepare(dir, Instant::now() + REQUEST_TIMEOUT).map_err(|error| error.detail)?;
-    let common = git
-        .text(&["rev-parse", "--git-common-dir"])
+    let found = git
+        .text(&["rev-parse", "--git-common-dir", "--show-object-format"])
         .map_err(|error| error.detail)?;
-    let common = dir.join(common.trim_end_matches(['\n', '\r']));
+    let mut found = found.lines();
+    let common = dir.join(found.next().unwrap_or_default());
+    let format = found.next().unwrap_or("sha1");
     let common_dir =
-        std::fs::canonicalize(&common).map_err(|error| format!("{}: {error}", common.display()))?;
+        fs::canonicalize(&common).map_err(|error| format!("{}: {error}", common.display()))?;
+    let repo = scratch.repo(&common_dir, format)?;
+    let commit = state_commit(dir, repo.objects.clone())
+        .map_err(|error| format!("{}: {}", error.shown, error.detail))?;
     let Some(picked) = pick_base(&git, bases).map_err(|error| error.detail)? else {
         return Err("起点（origin/develop など）が見つからない".into());
     };
     let out = git
+        .with_objects(repo.objects)
         .run(&[
             "diff",
             "--name-only",
@@ -80,14 +172,26 @@ pub(crate) fn look(dir: &Path, bases: &[String]) -> Result<Look, String> {
     })
 }
 
-/// `ours` と `theirs`（同じリポジトリのコミット）を merge したときにぶつかるファイル。ぶつからなければ空。
-/// `dir` はそのリポジトリの worktree のどれか。
-pub(crate) fn conflicts(dir: &Path, ours: &str, theirs: &str) -> Result<BTreeSet<String>, String> {
+/// 同じリポジトリ（`common`）の2つの今の状態 `ours` と `theirs` を merge したときにぶつかるファイル。
+/// ぶつからなければ空。どちらも [`look`] で同じ `scratch` に作ったもの。
+pub(crate) fn conflicts(
+    scratch: &Scratch,
+    common: &Path,
+    ours: &str,
+    theirs: &str,
+) -> Result<BTreeSet<String>, String> {
     if !is_sha(ours) || !is_sha(theirs) {
         return Err("コミットの形でない".into());
     }
-    let Prepared { git, .. } =
-        prepare(dir, Instant::now() + REQUEST_TIMEOUT).map_err(|error| error.detail)?;
+    let Some(repo) = scratch.find(common) else {
+        return Err("このリポジトリの今の状態を読んでいない".into());
+    };
+    let git = scratch_git(
+        &repo.git_dir,
+        repo.objects,
+        &repo.format,
+        Instant::now() + REQUEST_TIMEOUT,
+    );
     let out = git
         .run(&[
             "merge-tree",
@@ -188,6 +292,17 @@ mod tests {
         fs::write(&path, lines.join("\n") + "\n").unwrap();
     }
 
+    /// `.git` のオブジェクトの数（ばらのものと pack の中のもの）。
+    fn object_count(repo: &Path) -> u64 {
+        git(repo, &["count-objects", "-v"])
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(": ")?;
+                matches!(key, "count" | "in-pack").then(|| value.trim().parse::<u64>().ok())?
+            })
+            .sum()
+    }
+
     fn status(dir: &Path) -> String {
         git(dir, &["status", "--porcelain"])
     }
@@ -198,22 +313,25 @@ mod tests {
             return;
         }
         let r = repos();
+        let scratch = Scratch::new().unwrap();
+        let objects = object_count(&r.one);
         edit_line(&r.one, 3, "one");
         git(&r.one, &["commit", "-q", "-am", "one"]);
+        let objects = object_count(&r.one).max(objects);
         // two はコミットしていない。
         edit_line(&r.two, 3, "two");
         fs::write(r.two.join("new.rs"), "new\n").unwrap();
         let before = status(&r.two);
 
-        let one = look(&r.one, &r.bases).unwrap();
-        let two = look(&r.two, &r.bases).unwrap();
+        let one = look(&r.one, &r.bases, &scratch).unwrap();
+        let two = look(&r.two, &r.bases, &scratch).unwrap();
         assert_eq!(one.common_dir, two.common_dir);
         assert_eq!(one.changed, BTreeSet::from(["shared.rs".to_string()]));
         assert_eq!(
             two.changed,
             BTreeSet::from(["new.rs".to_string(), "shared.rs".to_string()])
         );
-        let found = conflicts(&r.one, &one.commit, &two.commit).unwrap();
+        let found = conflicts(&scratch, &one.common_dir, &one.commit, &two.commit).unwrap();
         assert_eq!(found, BTreeSet::from(["shared.rs".to_string()]));
         // 利用者の索引・作業フォルダ・ブランチはそのまま。
         assert_eq!(status(&r.two), before);
@@ -222,6 +340,38 @@ mod tests {
             "two"
         );
         assert!(git(&r.two, &["diff", "--cached", "--name-only"]).is_empty());
+        // 元のリポジトリにはオブジェクトを積まない。
+        assert_eq!(object_count(&r.one), objects);
+    }
+
+    /// リポジトリの設定と属性に merge の道具が書いてあっても、起こさない。
+    #[test]
+    fn a_merge_driver_in_the_repository_is_not_run() {
+        if !supported() {
+            return;
+        }
+        let r = repos();
+        let scratch = Scratch::new().unwrap();
+        let marker = r._dir.path().join("ran");
+        let common = PathBuf::from(git(&r.one, &["rev-parse", "--absolute-git-dir"]).trim());
+        fs::create_dir_all(common.join("info")).unwrap();
+        fs::write(common.join("info").join("attributes"), "* merge=evil\n").unwrap();
+        fs::write(r.one.join(".gitattributes"), "* merge=evil\n").unwrap();
+        git(
+            &r.one,
+            &[
+                "config",
+                "merge.evil.driver",
+                &format!("touch {} %A", marker.display()),
+            ],
+        );
+        edit_line(&r.one, 3, "one");
+        edit_line(&r.two, 3, "two");
+        let one = look(&r.one, &r.bases, &scratch).unwrap();
+        let two = look(&r.two, &r.bases, &scratch).unwrap();
+        let found = conflicts(&scratch, &one.common_dir, &one.commit, &two.commit).unwrap();
+        assert!(found.contains("shared.rs"), "{found:?}");
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -230,21 +380,22 @@ mod tests {
             return;
         }
         let r = repos();
+        let scratch = Scratch::new().unwrap();
         edit_line(&r.one, 2, "one");
         edit_line(&r.two, 18, "two");
-        let one = look(&r.one, &r.bases).unwrap();
-        let two = look(&r.two, &r.bases).unwrap();
+        let one = look(&r.one, &r.bases, &scratch).unwrap();
+        let two = look(&r.two, &r.bases, &scratch).unwrap();
         assert!(
-            conflicts(&r.one, &one.commit, &two.commit)
+            conflicts(&scratch, &one.common_dir, &one.commit, &two.commit)
                 .unwrap()
                 .is_empty()
         );
 
         fs::write(r.two.join("other.rs"), "two\n").unwrap();
-        let two = look(&r.two, &r.bases).unwrap();
+        let two = look(&r.two, &r.bases, &scratch).unwrap();
         assert!(two.changed.contains("other.rs"));
         assert!(
-            conflicts(&r.two, &one.commit, &two.commit)
+            conflicts(&scratch, &one.common_dir, &one.commit, &two.commit)
                 .unwrap()
                 .is_empty()
         );
@@ -256,7 +407,11 @@ mod tests {
             return;
         }
         let r = repos();
-        assert!(look(&r.one, &["origin/nothing".into()]).is_err());
-        assert!(conflicts(&r.one, "nope", "nope").is_err());
+        let scratch = Scratch::new().unwrap();
+        assert!(look(&r.one, &["origin/nothing".into()], &scratch).is_err());
+        assert!(conflicts(&scratch, &r.one, "nope", "nope").is_err());
+        let sha = "0".repeat(40);
+        // 読んでいないリポジトリでは試さない。
+        assert!(conflicts(&scratch, &r.one, &sha, &sha).is_err());
     }
 }

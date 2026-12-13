@@ -7,20 +7,24 @@
 //! ここでは [`EVERY_SECS`] 秒おきに、作業中と Preview の列の Track の、この PC の worktree を比べる。
 //!
 //! - 比べる作業：しまっていない、クラウドで動かさない Track に紐づいた、Deck が持つ作業用のセッションで、
-//!   終わっていないもの（変更の画面が読める worktree だけ。別の端末のもの、戻している最中のものは見ない）。
+//!   終わっていないもの（変更の画面が読める worktree だけ。別の端末のものは見ない）。
 //! - 比べ方（`worktree_overlap.rs`）：worktree の今の状態（まだコミットしていない変更を含む）を、利用者の
 //!   索引に触らずにコミットにし、同じリポジトリの2つの今の状態を `git merge-tree` で merge してみる。
 //!   ぶつかるファイルのうち、両方の作業が起点から変えたものだけを数える（片方が起点を取り込んだことで
 //!   入った、ほかの人の変更とのぶつかりは数えない）。同じファイルを変えていても、git がそのまま
 //!   合わせられるものは知らせない（知らせが多すぎると読まれなくなるため）。
-//! - 知らせ方：ぶつかる組を見つけたら、その Track の企画の dot に1回知らせ、どちらを先に終えるかを決めて
-//!   もらう。[`REPORT_SECS`] 秒たってもぶつかったままなら、利用者に判断待ち（`overlap:<企画>:<時刻>`）で
-//!   知らせる。dot のいない企画は、すぐに判断待ちにする。ぶつかりがなくなった組は忘れ、企画にぶつかる組が
-//!   なくなれば判断待ちを失効させる。
+//! - 知らせ方：ぶつかる組を見つけたら、1つの dot（組の先の Track の企画の。いなければもう一方の企画の）に
+//!   1回知らせ、どちらを先に終えるかを決めてもらう。[`REPORT_SECS`] 秒たってもぶつかったままなら、
+//!   企画ごとの判断待ち（`overlap:<企画>:<時刻>`。知らせるだけ）で利用者に知らせる。dot のいない企画には
+//!   すぐに知らせる。判断待ちを出し直すのは、まだ知らせていない組が加わったときだけ（利用者が閉じた
+//!   判断待ちを、同じ組で開き直さない）。出し直すときは、前の判断待ちを失効させる。
+//! - 読めなかった作業（git が失敗した、チェックポイントを戻している、数の上限で比べなかった）の組は、
+//!   ぶつかりがなくなったとは見なさず、覚えをそのまま残す。両方を読めて、ぶつからないと分かった組だけを
+//!   忘れる。企画にぶつかる組がなくなれば、判断待ちを失効させる。
 //! - 覚えは保存しない。サービスを起こし直すと、ぶつかったままの組をもう一度 dot に知らせる。開いている
 //!   判断待ちは、ぶつかりが残る間はそのまま置く。
-//! - 比べるたびに今の状態のコミットと merge の結果のオブジェクトを `.git` に積む（ref には置かないので、
-//!   git の掃除で消える）。変わっていないファイルは読み直さない。
+//! - 書くオブジェクト（今の状態のコミットと merge の結果）は、1回の見張りの間だけの使い捨ての場所に置き、
+//!   元のリポジトリの `.git` には積まない。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -28,10 +32,11 @@ use std::path::PathBuf;
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
+use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
-use crate::worktree_overlap::{self, Look};
+use crate::worktree_overlap::{self, Look, Scratch};
 
 /// 比べる間隔（秒）。
 pub(crate) const EVERY_SECS: i64 = 15 * 60;
@@ -50,10 +55,20 @@ pub(crate) const OVERLAP_PREFIX: &str = "overlap:";
 #[derive(Debug, Default)]
 pub(crate) struct OverlapWatch {
     last: Option<Timestamp>,
-    /// dot に知らせた組（[`Clash::key`]）と、知らせた時刻。
-    told: BTreeMap<String, Timestamp>,
+    /// dot に知らせた（か、dot がいないので利用者に回した）組（[`Clash::key`]）。
+    told: BTreeMap<String, Told>,
+    /// 企画ごとの、利用者の判断待ちに出した組。
+    reported: BTreeMap<ProjectId, BTreeSet<String>>,
     /// この PC の git が古くて比べられないことを、記録に1回だけ書いた。
     warned: bool,
+}
+
+/// 知らせた組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Told {
+    at: Timestamp,
+    tracks: [TrackId; 2],
+    projects: BTreeSet<ProjectId>,
 }
 
 impl OverlapWatch {
@@ -73,8 +88,18 @@ struct Worker {
     project: ProjectId,
     track: TrackId,
     title: String,
+    session: SessionId,
     dir: PathBuf,
     bases: Vec<String>,
+}
+
+/// 組の片方。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Side {
+    pub project: ProjectId,
+    pub track: TrackId,
+    pub title: String,
+    pub session: SessionId,
 }
 
 /// merge でぶつかりそうな2つの Track。
@@ -82,13 +107,13 @@ struct Worker {
 pub(crate) struct Clash {
     /// 組の名前（Track の ID を並べたもの）。
     pub key: String,
-    pub tracks: [(ProjectId, TrackId, String); 2],
+    pub sides: [Side; 2],
     pub files: BTreeSet<String>,
 }
 
 impl Clash {
-    fn projects(&self) -> BTreeSet<&ProjectId> {
-        self.tracks.iter().map(|(project, _, _)| project).collect()
+    fn projects(&self) -> BTreeSet<ProjectId> {
+        self.sides.iter().map(|side| side.project.clone()).collect()
     }
 
     fn files_text(&self) -> String {
@@ -107,19 +132,33 @@ impl Clash {
     }
 
     fn dot_text(&self) -> String {
-        let [(_, a, a_title), (_, b, b_title)] = &self.tracks;
+        let [a, b] = &self.sides;
         format!(
-            "{WORKER_NOTICE}Track「{a_title}」（{}）と Track「{b_title}」（{}）の作業は同じところを変えていて、このままでは片方が merge されたあと、もう片方の PR がぶつかります（{}）。先に終える方を決め、もう一方の作業セッションには、先の PR が入ってから起点を取り込んで直すよう send_to_session で伝えてください。担当を分け直せるなら、それでもかまいません。どちらを先にするか決められなければ、ask_user で利用者に聞いてください。",
-            a.0,
-            b.0,
+            "{WORKER_NOTICE}Track「{}」（{}、作業セッション ID {}）と Track「{}」（{}、作業セッション ID {}）の作業は同じところを変えていて、このままでは片方が merge されたあと、もう片方の PR がぶつかります（{}）。先に終える方を決め、もう一方の作業セッションには、先の PR が入ってから起点を取り込んで直すよう send_to_session で伝えてください。担当を分け直せるなら、それでもかまいません。どちらを先にするか決められなければ、ask_user で利用者に聞いてください。",
+            a.title,
+            a.track.0,
+            a.session.0,
+            b.title,
+            b.track.0,
+            b.session.0,
             self.files_text()
         )
     }
 
     fn line(&self) -> String {
-        let [(_, _, a), (_, _, b)] = &self.tracks;
-        format!("「{a}」と「{b}」：{}", self.files_text())
+        let [a, b] = &self.sides;
+        format!("「{}」と「{}」：{}", a.title, b.title, self.files_text())
     }
+}
+
+/// 比べた結果。
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    pub clashes: Vec<Clash>,
+    /// 今の状態を読めなかった（か、比べなかった）作業の Track。
+    pub unread: BTreeSet<TrackId>,
+    /// merge を試せなかった組。
+    pub untried: BTreeSet<String>,
 }
 
 /// 見張り1回で決めたこと。
@@ -127,9 +166,9 @@ impl Clash {
 pub(crate) struct Plan {
     /// dot に送る知らせ（企画、文）。
     pub dot_notices: Vec<(ProjectId, String)>,
-    /// 利用者に知らせる組（企画ごと）。
-    pub due: BTreeMap<ProjectId, Vec<String>>,
-    /// ぶつかる組のある企画。
+    /// 判断待ちを（出し直して）出す企画と、並べる組（組の名前、行）。
+    pub open: BTreeMap<ProjectId, Vec<(String, String)>>,
+    /// ぶつかる組（か、読めずに分からない組）の残る企画。
     pub current: BTreeSet<ProjectId>,
 }
 
@@ -137,49 +176,90 @@ impl OverlapWatch {
     /// 見つけたぶつかりから、知らせることを決める。
     pub(crate) fn plan(
         &mut self,
-        clashes: &[Clash],
+        found: &Found,
         now: Timestamp,
         has_dot: &dyn Fn(&ProjectId) -> bool,
     ) -> Plan {
         let mut plan = Plan::default();
-        for clash in clashes {
+        let mut due: BTreeMap<ProjectId, Vec<(String, String)>> = BTreeMap::new();
+        for clash in &found.clashes {
             let projects = clash.projects();
-            plan.current.extend(projects.iter().map(|p| (*p).clone()));
-            let with_dot: Vec<&ProjectId> = projects
+            plan.current.extend(projects.iter().cloned());
+            let dot = clash
+                .sides
                 .iter()
-                .copied()
-                .filter(|project| has_dot(project))
-                .collect();
+                .map(|side| &side.project)
+                .find(|project| has_dot(project));
+            // dot のいない企画には、すぐに知らせる。
             for project in projects.iter().filter(|project| !has_dot(project)) {
-                plan.due
-                    .entry((*project).clone())
+                due.entry(project.clone())
                     .or_default()
-                    .push(clash.line());
+                    .push((clash.key.clone(), clash.line()));
             }
-            if with_dot.is_empty() {
+            let Some(dot) = dot else {
                 continue;
-            }
+            };
             match self.told.get(&clash.key) {
                 None => {
-                    self.told.insert(clash.key.clone(), now);
-                    for project in with_dot {
-                        plan.dot_notices.push((project.clone(), clash.dot_text()));
-                    }
+                    self.told.insert(
+                        clash.key.clone(),
+                        Told {
+                            at: now,
+                            tracks: [clash.sides[0].track.clone(), clash.sides[1].track.clone()],
+                            projects: projects.clone(),
+                        },
+                    );
+                    plan.dot_notices.push((dot.clone(), clash.dot_text()));
                 }
-                Some(at) if at.secs_until(now) >= REPORT_SECS => {
-                    for project in with_dot {
-                        plan.due
-                            .entry(project.clone())
+                Some(told) if told.at.secs_until(now) >= REPORT_SECS => {
+                    for project in projects.iter().filter(|project| has_dot(project)) {
+                        due.entry(project.clone())
                             .or_default()
-                            .push(clash.line());
+                            .push((clash.key.clone(), clash.line()));
                     }
                 }
                 Some(_) => {}
             }
         }
-        let keys: HashSet<&str> = clashes.iter().map(|c| c.key.as_str()).collect();
-        self.told.retain(|key, _| keys.contains(key.as_str()));
+        // 読めずに分からない組は忘れない。
+        let clashing: HashSet<&str> = found.clashes.iter().map(|c| c.key.as_str()).collect();
+        let unsure = |key: &str, told: &Told| {
+            found.untried.contains(key) || told.tracks.iter().any(|t| found.unread.contains(t))
+        };
+        self.told
+            .retain(|key, told| clashing.contains(key.as_str()) || unsure(key, told));
+        for told in self.told.values() {
+            plan.current.extend(told.projects.iter().cloned());
+        }
+        let kept: HashSet<String> = self
+            .told
+            .keys()
+            .cloned()
+            .chain(clashing.iter().map(|key| (*key).to_owned()))
+            .collect();
+        for keys in self.reported.values_mut() {
+            keys.retain(|key| kept.contains(key));
+        }
+        self.reported.retain(|_, keys| !keys.is_empty());
+        // まだ知らせていない組が加わった企画だけ、判断待ちを出し直す。
+        for (project, lines) in due {
+            let reported = self.reported.get(&project);
+            if lines
+                .iter()
+                .any(|(key, _)| reported.is_none_or(|keys| !keys.contains(key)))
+            {
+                plan.open.insert(project, lines);
+            }
+        }
         plan
+    }
+
+    /// 判断待ちに出した組を覚える。
+    fn mark_reported(&mut self, project: &ProjectId, keys: impl IntoIterator<Item = String>) {
+        self.reported
+            .entry(project.clone())
+            .or_default()
+            .extend(keys);
     }
 }
 
@@ -194,20 +274,26 @@ fn clash_key(a: &TrackId, b: &TrackId) -> String {
     format!("{}|{}", a.0, b.0)
 }
 
-/// 2つのコミットを `Worker` の worktree で merge してみて、ぶつかるファイルを返す（試せなければ `None`）。
-type TryMerge<'a> = dyn Fn(&Worker, &str, &str) -> Option<BTreeSet<String>> + 'a;
+/// 2つの今の状態を merge してみて、ぶつかるファイルを返す（試せなければ `None`）。
+type TryMerge<'a> = dyn Fn(&Look, &Look) -> Option<BTreeSet<String>> + 'a;
 
-/// 作業どうしを比べて、ぶつかる組を見つける。`look` と `conflicts` は `worktree_overlap` の同じ名前の
-/// もの（試験では差し替える）。
+/// 作業どうしを比べて、ぶつかる組を見つける。`look` と `merge` は `worktree_overlap` の `look` と
+/// `conflicts`（試験では差し替える）。
 fn find_clashes(
     workers: &[Worker],
     look: &dyn Fn(&Worker) -> Option<Look>,
-    conflicts: &TryMerge<'_>,
-) -> Vec<Clash> {
-    let looks: Vec<(&Worker, Look)> = workers
-        .iter()
-        .filter_map(|worker| look(worker).map(|found| (worker, found)))
-        .collect();
+    merge: &TryMerge<'_>,
+) -> Found {
+    let mut found = Found::default();
+    let mut looks: Vec<(&Worker, Look)> = Vec::new();
+    for worker in workers {
+        match look(worker) {
+            Some(seen) => looks.push((worker, seen)),
+            None => {
+                found.unread.insert(worker.track.clone());
+            }
+        }
+    }
     let mut clashes: BTreeMap<String, Clash> = BTreeMap::new();
     for (i, (a, a_look)) in looks.iter().enumerate() {
         for (b, b_look) in &looks[i + 1..] {
@@ -218,33 +304,38 @@ fn find_clashes(
             if both.is_empty() {
                 continue;
             }
-            let Some(found) = conflicts(a, &a_look.commit, &b_look.commit) else {
+            let key = clash_key(&a.track, &b.track);
+            let Some(conflicting) = merge(a_look, b_look) else {
+                found.untried.insert(key);
                 continue;
             };
-            let files: BTreeSet<String> = found
+            let files: BTreeSet<String> = conflicting
                 .into_iter()
                 .filter(|file| both.contains(file))
                 .collect();
             if files.is_empty() {
                 continue;
             }
-            let key = clash_key(&a.track, &b.track);
             let entry = clashes.entry(key.clone()).or_insert_with(|| {
-                let mut pair = [
-                    (a.project.clone(), a.track.clone(), a.title.clone()),
-                    (b.project.clone(), b.track.clone(), b.title.clone()),
-                ];
-                pair.sort_by(|x, y| x.1.0.cmp(&y.1.0));
+                let side = |w: &Worker| Side {
+                    project: w.project.clone(),
+                    track: w.track.clone(),
+                    title: w.title.clone(),
+                    session: w.session.clone(),
+                };
+                let mut sides = [side(a), side(b)];
+                sides.sort_by(|x, y| x.track.0.cmp(&y.track.0));
                 Clash {
                     key,
-                    tracks: pair,
+                    sides,
                     files: BTreeSet::new(),
                 }
             });
             entry.files.extend(files);
         }
     }
-    clashes.into_values().collect()
+    found.clashes = clashes.into_values().collect();
+    found
 }
 
 /// 判断待ちの ID から企画を読む（`overlap:<企画>:<時刻>`）。
@@ -258,12 +349,12 @@ fn id_head(project: &ProjectId) -> String {
     format!("{OVERLAP_PREFIX}{}:", project.0)
 }
 
-fn ask_text(lines: &[String]) -> String {
+fn ask_text(lines: &[(String, String)]) -> String {
     let mut out = vec![
-        "並列の作業が、merge でぶつかりそうです。どちらを先に終えるか決めてください（もう一方は、先の PR が入ってから追いつかせます）。"
+        "並列の作業が、merge でぶつかりそうです。先に終える方を決め、もう一方の作業は、先の PR が入ってから追いつかせてください（bot に伝えれば、bot が作業に伝えます）。"
             .to_owned(),
     ];
-    for line in lines.iter().take(MAX_LINES) {
+    for (_, line) in lines.iter().take(MAX_LINES) {
         out.push(format!("- {line}"));
     }
     if lines.len() > MAX_LINES {
@@ -293,35 +384,50 @@ impl Service {
             return Ok(());
         }
         let state = lock(&self.inner).store.state()?;
-        let workers = self.overlap_workers(&state);
-        let clashes = if workers.len() < 2 {
-            Vec::new()
+        let (workers, skipped) = self.overlap_workers(&state);
+        let mut found = if workers.len() < 2 {
+            Found::default()
         } else {
-            let look = |worker: &Worker| match worktree_overlap::look(&worker.dir, &worker.bases) {
-                Ok(found) => Some(found),
-                Err(error) => {
-                    eprintln!(
-                        "deck-service: ぶつかりの見張り: {} の今の状態を読めない: {error}",
-                        worker.dir.display()
-                    );
-                    None
+            match Scratch::new() {
+                Ok(scratch) => {
+                    let look = |worker: &Worker| match worktree_overlap::look(
+                        &worker.dir,
+                        &worker.bases,
+                        &scratch,
+                    ) {
+                        Ok(seen) => Some(seen),
+                        Err(error) => {
+                            eprintln!(
+                                "deck-service: ぶつかりの見張り: {} の今の状態を読めない: {error}",
+                                worker.dir.display()
+                            );
+                            None
+                        }
+                    };
+                    let merge = |a: &Look, b: &Look| {
+                        worktree_overlap::conflicts(&scratch, &a.common_dir, &a.commit, &b.commit)
+                            .map_err(|error| {
+                                eprintln!(
+                                    "deck-service: ぶつかりの見張り: merge を試せない: {error}"
+                                );
+                            })
+                            .ok()
+                    };
+                    find_clashes(&workers, &look, &merge)
                 }
-            };
-            let conflicts = |worker: &Worker, ours: &str, theirs: &str| {
-                worktree_overlap::conflicts(&worker.dir, ours, theirs)
-                    .map_err(|error| {
-                        eprintln!(
-                            "deck-service: ぶつかりの見張り: {} で merge を試せない: {error}",
-                            worker.dir.display()
-                        );
-                    })
-                    .ok()
-            };
-            find_clashes(&workers, &look, &conflicts)
+                Err(error) => {
+                    eprintln!("deck-service: ぶつかりの見張り: {error}");
+                    Found {
+                        unread: workers.iter().map(|w| w.track.clone()).collect(),
+                        ..Found::default()
+                    }
+                }
+            }
         };
+        found.unread.extend(skipped);
         let dots: HashSet<_> = lock(&self.dots).keys().cloned().collect();
         let has_dot = |project: &ProjectId| dots.contains(&coordinator_id(project));
-        let plan = lock(&self.overlap_watch).plan(&clashes, now, &has_dot);
+        let plan = lock(&self.overlap_watch).plan(&found, now, &has_dot);
         if !plan.dot_notices.is_empty() {
             let mut runtime = lock(&self.runtime);
             for (project, text) in &plan.dot_notices {
@@ -333,10 +439,12 @@ impl Service {
         Ok(())
     }
 
-    /// 比べる作業。変更を読む場所が設定されていなければ、ない。
-    fn overlap_workers(&self, state: &StoredState) -> Vec<Worker> {
+    /// 比べる作業と、比べなかった作業の Track（チェックポイントを戻している、数の上限を超えた）。
+    /// 変更を読む場所が設定されていなければ、ない。
+    fn overlap_workers(&self, state: &StoredState) -> (Vec<Worker>, BTreeSet<TrackId>) {
+        let mut skipped = BTreeSet::new();
         let Some(places) = self.diff_places.get() else {
-            return Vec::new();
+            return (Vec::new(), skipped);
         };
         let mut workers = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -353,7 +461,11 @@ impl Service {
                 let working = session.role == Some(SessionRole::Work)
                     && matches!(session.ownership, Ownership::Owned(_))
                     && !is_ended(session.state);
-                if !working || self.ensure_not_restoring(id).is_err() {
+                if !working {
+                    continue;
+                }
+                if self.ensure_not_restoring(id).is_err() {
+                    skipped.insert(track.id.clone());
                     continue;
                 }
                 let Ok((dir, _)) = self.work_dir(id, "ぶつかりを確かめられる") else {
@@ -366,8 +478,9 @@ impl Service {
                     project: track.project.clone(),
                     track: track.id.clone(),
                     title: track.title.clone(),
+                    session: id.clone(),
                     dir,
-                    bases: self.diff_bases(id, places),
+                    bases: self.diff_bases_for(&session_repos(state, id), places),
                 });
             }
         }
@@ -376,9 +489,9 @@ impl Service {
                 "deck-service: ぶつかりの見張り: 作業が {} あるので、先の {MAX_WORKERS} だけを比べる",
                 workers.len()
             );
-            workers.truncate(MAX_WORKERS);
+            skipped.extend(workers.drain(MAX_WORKERS..).map(|w| w.track));
         }
-        workers
+        (workers, skipped)
     }
 
     /// 長く続くぶつかりを企画ごとの判断待ちで知らせ、ぶつかりがなくなった企画の判断待ちを失効させる。
@@ -388,22 +501,21 @@ impl Service {
             .iter()
             .filter(|a| a.id.0.starts_with(OVERLAP_PREFIX))
         {
-            let still = parse_id(&open.id).is_some_and(|project| plan.current.contains(&project));
-            if !still {
+            let project = parse_id(&open.id);
+            let still = project
+                .as_ref()
+                .is_some_and(|project| plan.current.contains(project));
+            // 出し直す企画の前の判断待ちも失効させる。
+            let replaced = project
+                .as_ref()
+                .is_some_and(|project| plan.open.contains_key(project));
+            if !still || replaced {
                 self.close_stall(&open.id, now);
             }
         }
-        for (project, lines) in &plan.due {
-            let head = id_head(project);
-            if state
-                .open_attention
-                .iter()
-                .any(|a| a.id.0.starts_with(&head))
-            {
-                continue;
-            }
+        for (project, lines) in &plan.open {
             let item = AttentionItem {
-                id: AttentionId(format!("{head}{:x}", now.unix_secs())),
+                id: AttentionId(format!("{}{:x}", id_head(project), now.unix_secs())),
                 kind: AttentionKind::Blocked,
                 status: AttentionStatus::Open,
                 ask: ask_text(lines),
@@ -426,12 +538,19 @@ impl Service {
                 by_policy: None,
                 display: None,
             };
-            let mut inner = lock(&self.inner);
-            match self.record(&mut inner, now, DeckEvent::AttentionOpened(item)) {
-                Ok(()) => eprintln!(
-                    "deck-service: ぶつかりの見張り: {project} のぶつかりを {} 組知らせた",
-                    lines.len()
-                ),
+            let opened = {
+                let mut inner = lock(&self.inner);
+                self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
+            };
+            match opened {
+                Ok(()) => {
+                    eprintln!(
+                        "deck-service: ぶつかりの見張り: {project} のぶつかりを {} 組知らせた",
+                        lines.len()
+                    );
+                    lock(&self.overlap_watch)
+                        .mark_reported(project, lines.iter().map(|(key, _)| key.clone()));
+                }
                 Err(error) => eprintln!(
                     "deck-service: ぶつかりの判断待ちを開けない（次の回に開き直す）: {error}"
                 ),
@@ -450,11 +569,16 @@ mod tests {
         Timestamp::from_unix_secs(T + offset).unwrap()
     }
 
+    fn p(name: &str) -> ProjectId {
+        ProjectId(name.into())
+    }
+
     fn worker(track: &str, dir: &str) -> Worker {
         Worker {
-            project: ProjectId("p".into()),
+            project: p("p"),
             track: TrackId(track.into()),
             title: format!("題 {track}"),
+            session: SessionId(format!("s-{track}")),
             dir: PathBuf::from(dir),
             bases: Vec::new(),
         }
@@ -468,14 +592,27 @@ mod tests {
         }
     }
 
+    fn side(project: &str, track: &str) -> Side {
+        Side {
+            project: p(project),
+            track: TrackId(track.into()),
+            title: track.into(),
+            session: SessionId(format!("s-{track}")),
+        }
+    }
+
     fn clash(a: &str, b: &str, project: &str) -> Clash {
         Clash {
             key: clash_key(&TrackId(a.into()), &TrackId(b.into())),
-            tracks: [
-                (ProjectId(project.into()), TrackId(a.into()), a.into()),
-                (ProjectId(project.into()), TrackId(b.into()), b.into()),
-            ],
+            sides: [side(project, a), side(project, b)],
             files: BTreeSet::from(["x.rs".to_string()]),
+        }
+    }
+
+    fn found(clashes: Vec<Clash>) -> Found {
+        Found {
+            clashes,
+            ..Found::default()
         }
     }
 
@@ -488,6 +625,8 @@ mod tests {
             worker("d", "/w/d"),
             // 同じ Track の2つ目の worktree とは比べない。
             worker("a", "/w/a2"),
+            // 読めない作業。
+            worker("e", "/w/e"),
         ];
         let look = |w: &Worker| {
             Some(match w.dir.to_str().unwrap() {
@@ -496,68 +635,129 @@ mod tests {
                 "/w/b" => looked("/r", "2", &["x.rs", "y.rs"]),
                 // 別のリポジトリとは比べない。
                 "/w/c" => looked("/other", "3", &["x.rs"]),
+                "/w/e" => return None,
                 // 重なるファイルがなければ merge を試さない。
                 _ => looked("/r", "4", &["z.rs"]),
             })
         };
         let tried = std::cell::RefCell::new(Vec::new());
-        let conflicts = |_: &Worker, ours: &str, theirs: &str| {
-            tried.borrow_mut().push(format!("{ours}-{theirs}"));
+        let merge = |a: &Look, b: &Look| {
+            tried
+                .borrow_mut()
+                .push(format!("{}-{}", a.commit, b.commit));
             // base.rs は片方しか変えていない（起点を取り込んだことで入ったぶつかり）。y.rs は git が合わせる。
             Some(BTreeSet::from(["x.rs".to_string(), "base.rs".to_string()]))
         };
-        let found = find_clashes(&workers, &look, &conflicts);
+        let found = find_clashes(&workers, &look, &merge);
         // a と b、a2 と b は同じ組（a|b）にまとめる。
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].key, "a|b");
-        assert_eq!(found[0].files, BTreeSet::from(["x.rs".to_string()]));
+        assert_eq!(found.clashes.len(), 1, "{found:?}");
+        let clash = &found.clashes[0];
+        assert_eq!(clash.key, "a|b");
+        assert_eq!(clash.files, BTreeSet::from(["x.rs".to_string()]));
         assert_eq!(*tried.borrow(), vec!["1-2", "2-5"]);
+        assert_eq!(found.unread, BTreeSet::from([TrackId("e".into())]));
+        let text = clash.dot_text();
+        assert!(
+            text.contains("Track「題 a」（a、作業セッション ID s-a）"),
+            "{text}"
+        );
+        assert!(text.contains("send_to_session"), "{text}");
+
+        // merge を試せなかった組は、分からない組として返す。
+        let found = find_clashes(&workers[..2], &look, &|_: &Look, _: &Look| None);
+        assert!(found.clashes.is_empty());
+        assert_eq!(found.untried, BTreeSet::from(["a|b".to_string()]));
     }
 
     #[test]
-    fn a_clash_is_told_to_the_dot_once_and_reported_after_an_hour() {
+    fn a_clash_is_told_to_the_dot_once_and_reported_after_an_hour_without_reopening() {
         let mut watch = OverlapWatch::default();
-        let clashes = vec![clash("a", "b", "p")];
+        let one = found(vec![clash("a", "b", "p")]);
         let has_dot = |_: &ProjectId| true;
 
-        let plan = watch.plan(&clashes, at(0), &has_dot);
+        let plan = watch.plan(&one, at(0), &has_dot);
         assert_eq!(plan.dot_notices.len(), 1);
-        assert!(
-            plan.dot_notices[0]
-                .1
-                .contains("Track「a」（a）と Track「b」（b）")
-        );
         assert!(plan.dot_notices[0].1.contains("x.rs"));
-        assert!(plan.due.is_empty());
-        assert!(plan.current.contains(&ProjectId("p".into())));
+        assert!(plan.open.is_empty());
+        assert!(plan.current.contains(&p("p")));
 
-        let plan = watch.plan(&clashes, at(REPORT_SECS - 1), &has_dot);
-        assert!(plan.dot_notices.is_empty() && plan.due.is_empty());
+        let plan = watch.plan(&one, at(REPORT_SECS - 1), &has_dot);
+        assert!(plan.dot_notices.is_empty() && plan.open.is_empty());
 
-        let plan = watch.plan(&clashes, at(REPORT_SECS), &has_dot);
+        let plan = watch.plan(&one, at(REPORT_SECS), &has_dot);
         assert!(plan.dot_notices.is_empty());
-        assert_eq!(plan.due[&ProjectId("p".into())], vec!["「a」と「b」：x.rs"]);
+        assert_eq!(plan.open[&p("p")][0].1, "「a」と「b」：x.rs");
+        watch.mark_reported(&p("p"), ["a|b".to_string()]);
 
-        // ぶつかりがなくなれば忘れ、また起きれば dot に知らせ直す。
-        let plan = watch.plan(&[], at(REPORT_SECS + 1), &has_dot);
+        // 利用者が閉じても、同じ組では開き直さない。新しい組が加われば出し直す。
+        let plan = watch.plan(&one, at(REPORT_SECS + 900), &has_dot);
+        assert!(plan.open.is_empty());
+        let two = found(vec![clash("a", "b", "p"), clash("c", "d", "p")]);
+        let plan = watch.plan(&two, at(REPORT_SECS + 1800), &has_dot);
+        assert_eq!(plan.dot_notices.len(), 1);
+        assert!(plan.open.is_empty());
+        let plan = watch.plan(&two, at(2 * REPORT_SECS + 1800), &has_dot);
+        assert_eq!(plan.open[&p("p")].len(), 2);
+    }
+
+    #[test]
+    fn a_pair_that_could_not_be_read_is_not_forgotten() {
+        let mut watch = OverlapWatch::default();
+        let has_dot = |_: &ProjectId| true;
+        watch.plan(&found(vec![clash("a", "b", "p")]), at(0), &has_dot);
+
+        // b が読めなかった回は、ぶつかりが残っているものとして扱う。
+        let unread = Found {
+            unread: BTreeSet::from([TrackId("b".into())]),
+            ..Found::default()
+        };
+        let plan = watch.plan(&unread, at(900), &has_dot);
+        assert!(plan.current.contains(&p("p")));
+        let untried = Found {
+            untried: BTreeSet::from(["a|b".to_string()]),
+            ..Found::default()
+        };
+        assert!(
+            watch
+                .plan(&untried, at(1800), &has_dot)
+                .current
+                .contains(&p("p"))
+        );
+        // 知らせ直さず、1時間で利用者に知らせる。
+        let plan = watch.plan(
+            &found(vec![clash("a", "b", "p")]),
+            at(REPORT_SECS),
+            &has_dot,
+        );
+        assert!(plan.dot_notices.is_empty());
+        assert_eq!(plan.open.len(), 1);
+
+        // 両方を読めて、ぶつからなければ忘れる。また起きれば dot に知らせ直す。
+        let plan = watch.plan(&Found::default(), at(REPORT_SECS + 900), &has_dot);
         assert!(plan.current.is_empty());
-        let plan = watch.plan(&clashes, at(REPORT_SECS + 2), &has_dot);
+        let plan = watch.plan(
+            &found(vec![clash("a", "b", "p")]),
+            at(REPORT_SECS + 1800),
+            &has_dot,
+        );
         assert_eq!(plan.dot_notices.len(), 1);
     }
 
     #[test]
-    fn a_project_without_a_dot_is_reported_at_once() {
+    fn one_dot_is_told_and_a_project_without_a_dot_is_reported_at_once() {
         let mut watch = OverlapWatch::default();
         let mut mixed = clash("a", "b", "p");
-        mixed.tracks[1].0 = ProjectId("q".into());
+        mixed.sides[1].project = p("q");
         let has_dot = |project: &ProjectId| project.0 == "p";
-        let plan = watch.plan(&[mixed], at(0), &has_dot);
+        let plan = watch.plan(&found(vec![mixed.clone()]), at(0), &has_dot);
         assert_eq!(plan.dot_notices.len(), 1);
-        assert_eq!(plan.dot_notices[0].0, ProjectId("p".into()));
-        assert_eq!(
-            plan.due.keys().collect::<Vec<_>>(),
-            vec![&ProjectId("q".into())]
-        );
+        assert_eq!(plan.dot_notices[0].0, p("p"));
+        assert_eq!(plan.open.keys().collect::<Vec<_>>(), vec![&p("q")]);
+
+        // 両方の企画に dot がいても、知らせるのは1つだけ。
+        let mut watch = OverlapWatch::default();
+        let plan = watch.plan(&found(vec![mixed]), at(0), &|_: &ProjectId| true);
+        assert_eq!(plan.dot_notices.len(), 1);
     }
 
     #[test]
@@ -568,15 +768,17 @@ mod tests {
             big.files_text(),
             "f0.rs、f1.rs、f2.rs、f3.rs、f4.rs ほか 3 ファイル"
         );
-        let lines: Vec<String> = (0..12).map(|n| format!("組 {n}")).collect();
+        let lines: Vec<(String, String)> = (0..12)
+            .map(|n| (format!("k{n}"), format!("組 {n}")))
+            .collect();
         let ask = ask_text(&lines);
         assert!(ask.ends_with("- ほか 2 組"));
     }
 
     #[test]
     fn an_attention_id_names_its_project() {
-        let id = AttentionId(format!("{}{:x}", id_head(&ProjectId("deck".into())), 99));
-        assert_eq!(parse_id(&id), Some(ProjectId("deck".into())));
+        let id = AttentionId(format!("{}{:x}", id_head(&p("deck")), 99));
+        assert_eq!(parse_id(&id), Some(p("deck")));
         assert_eq!(parse_id(&AttentionId("stall:todo:deck:1".into())), None);
     }
 
@@ -584,7 +786,7 @@ mod tests {
     fn only_wip_and_preview_tracks_are_watched() {
         let mut track = Track {
             id: TrackId("t".into()),
-            project: ProjectId("p".into()),
+            project: p("p"),
             title: "t".into(),
             column: Column::Todo,
             priority: None,
