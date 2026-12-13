@@ -5,17 +5,18 @@ use std::process::ExitCode;
 use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
-    BOARD_USAGE, BoardCommand, CliError, REVIEW_SCORES_USAGE, SERVER_ENV, THREAD_USAGE,
-    ThreadCommand, USAGE, drift_lines, fetch_drift, fetch_review_scores, new_key, parse,
-    parse_board, parse_review_scores, parse_thread, post, review_score_lines, run_take,
-    run_thread_draft, run_thread_new, run_thread_post,
+    BOARD_USAGE, BoardCommand, CliError, REVIEW_SCORES_USAGE, SEARCH_STATS_USAGE, SERVER_ENV,
+    THREAD_USAGE, ThreadCommand, USAGE, drift_lines, fetch_drift, fetch_review_scores,
+    fetch_search_stats, new_key, parse, parse_board, parse_review_scores, parse_search_stats,
+    parse_thread, post, review_score_lines, run_take, run_thread_draft, run_thread_new,
+    run_thread_post, search_stats_lines,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -28,6 +29,20 @@ fn main() -> ExitCode {
         return match parse_review_scores(&args, server).and_then(|cmd| fetch_review_scores(&cmd)) {
             Ok(scores) => {
                 for line in review_score_lines(&scores) {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("deck-cli: {error}");
+                ExitCode::from(exit_code(&error))
+            }
+        };
+    }
+    if first == Some("search-stats") {
+        return match parse_search_stats(&args, server).and_then(|cmd| fetch_search_stats(&cmd)) {
+            Ok(stats) => {
+                for line in search_stats_lines(&stats) {
                     println!("{line}");
                 }
                 ExitCode::SUCCESS

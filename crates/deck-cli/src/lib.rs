@@ -7,10 +7,12 @@ mod board;
 mod http;
 mod report;
 mod review_scores;
+mod search_stats;
 mod thread;
 
 pub use base::*;
 pub use board::*;
 pub use report::*;
 pub use review_scores::*;
+pub use search_stats::*;
 pub use thread::*;

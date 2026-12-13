@@ -48,6 +48,7 @@ mod ideas;
 mod merge_queue;
 mod projects;
 mod reports;
+mod search_log;
 mod sessions;
 mod settings;
 mod state;
@@ -162,6 +163,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(trace_routes())
         .merge(weekly_review_routes())
         .merge(merge_queue::review_score_routes())
+        .merge(search_log::routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(drain_routes())
