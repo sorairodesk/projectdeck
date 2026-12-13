@@ -48,6 +48,7 @@ pub mod quote_reply;
 pub mod reconnect;
 pub mod reports;
 pub mod review;
+pub mod review_scores;
 pub mod route;
 pub mod search;
 pub mod snooze;
