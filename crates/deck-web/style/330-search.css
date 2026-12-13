@@ -30,3 +30,36 @@
 .search-meta { padding-left: calc(var(--size-dot-md) + var(--space-4)); font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-subtle); overflow-wrap: anywhere; }
 /* スマホ幅とタッチでは、入力欄と結果の押せる高さを指の大きさにそろえる */
 @media (pointer: coarse), (max-width: 759px) { .search-input, .search-hit { min-height: var(--size-touch); } }
+
+/* コマンドパレット（view/palette.rs、#162）。どの画面の上にも出す。照合は探すと同じ */
+.palette-backdrop { position: fixed; inset: 0; z-index: 20; background: color-mix(in srgb, var(--surface-sunken) var(--mix-border-soft), transparent); }
+.palette {
+  position: fixed;
+  z-index: 21;
+  top: 12vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(40rem, calc(100vw - 2 * var(--space-5)));
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5);
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-glass);
+}
+.palette-list { display: flex; flex-direction: column; gap: var(--space-4); min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.palette-group { display: flex; flex-direction: column; gap: var(--space-2); }
+.palette-kind { font-size: var(--text-sm); line-height: var(--leading-tight); color: var(--ink-subtle); }
+.palette-entries { display: flex; flex-direction: column; }
+.palette-entry { display: flex; align-items: baseline; gap: var(--space-4); min-width: 0; padding: var(--space-3) var(--space-4); color: var(--ink); border-radius: var(--radius-control); }
+.palette-entry:hover { text-decoration: none; }
+.palette-entry.on { background: var(--surface-hover); box-shadow: inset 3px 0 0 var(--tone, var(--link)); }
+.palette-entry .issue { flex: none; }
+.palette-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-detail { flex: none; margin-left: auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--ink-subtle); }
+.palette-empty, .palette-keys { margin: 0; }
+@media (hover: none) { .palette-keys { display: none; } }
+@media (pointer: coarse), (max-width: 759px) { .palette { top: var(--space-5); max-height: calc(100dvh - 2 * var(--space-5)); } .palette-entry { min-height: var(--size-touch); align-items: center; } }
