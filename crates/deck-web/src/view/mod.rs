@@ -68,6 +68,7 @@ mod thread_page;
 mod time;
 mod timeline_page;
 mod top;
+mod trace;
 mod track_order;
 mod ui_pick;
 mod unread;
