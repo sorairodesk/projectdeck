@@ -9,6 +9,7 @@ pub mod annotate;
 pub mod answer;
 pub mod attach;
 pub mod attention_context;
+pub mod attention_merge;
 pub mod base;
 pub mod bot_cards;
 pub mod cache;
