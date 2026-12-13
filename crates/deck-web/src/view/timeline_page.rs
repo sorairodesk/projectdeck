@@ -13,6 +13,7 @@ use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::time::local_time;
+use crate::view::weekly_review::WeeklyReviewView;
 
 #[component]
 pub fn TimelinePageView(shared: Shared) -> impl IntoView {
@@ -25,6 +26,8 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
     let loading_older = RwSignal::new(false);
     let generation = Memo::new(move |_| live.with(|live| live.generation));
     let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    // 「週の振り返り」を見ているか（#230）。出来事の並びは見えない間も最新に保つ。
+    let weekly = RwSignal::new(false);
 
     let load_first = move || {
         let wanted = live.with_untracked(|live| live.generation);
@@ -109,6 +112,30 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
 
     view! {
         <h1 class="board-title">"全体の流れ"</h1>
+        <div class="tabs flow-tabs" role="group" aria-label="見せ方">
+            <button
+                type="button"
+                class="tab"
+                class:on=move || !weekly.get()
+                aria-pressed=move || (!weekly.get()).to_string()
+                on:click=move |_| weekly.set(false)
+            >
+                "出来事"
+            </button>
+            <button
+                type="button"
+                class="tab"
+                class:on=move || weekly.get()
+                aria-pressed=move || weekly.get().to_string()
+                on:click=move |_| weekly.set(true)
+            >
+                "週の振り返り"
+            </button>
+        </div>
+        <Show when=move || weekly.get()>
+            <WeeklyReviewView shared=shared />
+        </Show>
+        <div class="flow-events" hidden=move || weekly.get()>
         <p class="weak flow-about">
             "すべての企画の出来事を、新しい順に並べます。企画1つの出来事は、看板の「進捗」（時系列の一覧）と「動き」（Track ごとのマップ）で見られます。"
         </p>
@@ -146,6 +173,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
                 </button>
             </div>
         </Show>
+        </div>
     }
 }
 
