@@ -344,6 +344,25 @@ pub struct TrackCard {
     /// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_lock: Option<LaneLock>,
+    /// Track の作業セッションの履歴（#44）。今のセッションも終わったセッションも、作業を始めた時刻
+    /// （[`CardSession::started_at`]）の新しい順に並べ、時刻が読めないものは後ろに置く。作業用の
+    /// セッションだけで、会話用と dot は含めない。なければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<CardSession>,
+}
+
+/// カードに出す、Track の作業セッション1つ（[`TrackCard::sessions`]）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardSession {
+    pub session: SessionId,
+    /// セッションの名前。なければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub state: SessionState,
+    /// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事の時刻で、読めなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
 }
 
 /// カードのバッジの色の種類。実際の色は各画面が持つ。
@@ -403,6 +422,10 @@ pub struct CardDisplay {
     /// つないだ最初の Issue。Issue のない Track では省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<CardIssue>,
+    /// つないだ Issue すべて（つないだ順。最初の1つは `issue` と同じ）（#44）。Issue のない Track と、
+    /// この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<CardIssue>,
     /// つないだ PR。なければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<CardPr>,
@@ -480,6 +503,7 @@ impl Default for CardDisplay {
         Self {
             tags: Vec::new(),
             issue: None,
+            issues: Vec::new(),
             pr: None,
             stale_agent: agent.clone(),
             agent,
@@ -508,6 +532,7 @@ impl TrackCard {
             sort_key: String::new(),
             display: CardDisplay::default(),
             lane_lock: None,
+            sessions: Vec::new(),
         }
     }
 

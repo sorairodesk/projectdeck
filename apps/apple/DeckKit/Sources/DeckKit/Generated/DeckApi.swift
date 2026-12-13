@@ -1436,6 +1436,9 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	public let tags: [String]
 	/// つないだ最初の Issue。Issue のない Track では省く。
 	public let issue: CardIssue?
+	/// つないだ Issue すべて（つないだ順。最初の1つは `issue` と同じ）（#44）。Issue のない Track と、
+	/// この欄を返す前のサービスでは省く。
+	public let issues: [CardIssue]?
 	/// つないだ PR。なければ省く。
 	public let pr: CardPr?
 	/// Agent のバッジ。`tone` はカード全体の色にも使い、判断待ちがあれば待ちの色にする。
@@ -1462,9 +1465,10 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// エージェントの提案を看板の候補で見分けるために出す。なければ省く。
 	public let proposed_by: String?
 
-	public init(tags: [String], issue: CardIssue?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?) {
+	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?) {
 		self.tags = tags
 		self.issue = issue
+		self.issues = issues
 		self.pr = pr
 		self.agent = agent
 		self.stale_agent = stale_agent
@@ -1474,6 +1478,23 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.planned_lanes = planned_lanes
 		self.lane_overlaps = lane_overlaps
 		self.proposed_by = proposed_by
+	}
+}
+
+/// カードに出す、Track の作業セッション1つ（[`TrackCard::sessions`]）。
+public struct CardSession: Codable, Sendable, Equatable, Hashable {
+	public let session: SessionId
+	/// セッションの名前。なければ省く。
+	public let name: String?
+	public let state: SessionState
+	/// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事の時刻で、読めなければ省く。
+	public let started_at: Date?
+
+	public init(session: SessionId, name: String?, state: SessionState, started_at: Date?) {
+		self.session = session
+		self.name = name
+		self.state = state
+		self.started_at = started_at
 	}
 }
 
@@ -5148,8 +5169,12 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	public let display: CardDisplay?
 	/// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
 	public let lane_lock: LaneLock?
+	/// Track の作業セッションの履歴（#44）。今のセッションも終わったセッションも、作業を始めた時刻
+	/// （[`CardSession::started_at`]）の新しい順に並べ、時刻が読めないものは後ろに置く。作業用の
+	/// セッションだけで、会話用と dot は含めない。なければ省く。
+	public let sessions: [CardSession]?
 
-	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?) {
+	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
 		self.track = track
 		self.activity = activity
 		self.freshness = freshness
@@ -5160,6 +5185,7 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 		self.sort_key = sort_key
 		self.display = display
 		self.lane_lock = lane_lock
+		self.sessions = sessions
 	}
 }
 
