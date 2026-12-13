@@ -1,0 +1,33 @@
+{
+  "ask": "SessionId を提供元の ID のままにするか",
+  "created_at": "2026-12-01T08:00:00Z",
+  "deadline": "2026-12-02T08:00:00Z",
+  "display": {
+    "can_edit": false,
+    "can_remember": false,
+    "kind_label": "決めてほしいこと",
+    "missing": [
+      "recommendation",
+      "premise"
+    ],
+    "one_tap": true,
+    "title": "SessionId を提供元の ID のままにするか"
+  },
+  "id": "dot-ask:project-deck:20261201T092000Z",
+  "kind": "decision",
+  "multi_select": false,
+  "on_timeout": "proceed",
+  "options": [
+    "提供元の ID のまま",
+    "Deck が別に振る"
+  ],
+  "status": "open",
+  "work": {
+    "issue": 44,
+    "project": "project-deck",
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  }
+}

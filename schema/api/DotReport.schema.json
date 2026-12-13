@@ -192,6 +192,13 @@
           "description": "種類の名前（「権限の確認」など）。",
           "type": "string"
         },
+        "missing": {
+          "description": "判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、\n開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。",
+          "items": {
+            "$ref": "#/$defs/PacketGap"
+          },
+          "type": "array"
+        },
         "one_tap": {
           "default": false,
           "description": "選択肢を1つ押すだけで答えてよい（画面は押した肢を数秒持ってから送り、そのあいだだけ取り消せる）。\n1つ選択の `decision`・`question` のうち、押した答えで権限や以後の許しを与えないものだけ `true`。\n権限の確認、dot の書き込みの承認、「使っていいよ」の頼みなどは `false` で、画面は確かめてから送る。\n欄がない前の版は `false`（確かめてから送る）として読む。",
@@ -585,6 +592,31 @@
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
+    },
+    "PacketGap": {
+      "description": "判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。",
+      "oneOf": [
+        {
+          "const": "options",
+          "description": "選ぶ判断なのに、選択肢が2つ未満。",
+          "type": "string"
+        },
+        {
+          "const": "recommendation",
+          "description": "選択肢はあるが、推す選択肢がない。",
+          "type": "string"
+        },
+        {
+          "const": "premise",
+          "description": "前提（決める根拠になる事実や状態）がない。",
+          "type": "string"
+        },
+        {
+          "const": "deadline",
+          "description": "やり直せない判断なのに、期限がない。",
+          "type": "string"
+        }
+      ]
     },
     "PermissionRequest": {
       "description": "権限の確認の中身。",
