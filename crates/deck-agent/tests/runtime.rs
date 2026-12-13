@@ -543,6 +543,10 @@ struct Toy {
 }
 
 impl deck_agent::Executor for Toy {
+    fn name(&self) -> &'static str {
+        "toy"
+    }
+
     fn default_program(&self) -> &'static str {
         "toy"
     }
@@ -651,6 +655,8 @@ fn the_launchers_executor_reads_the_sessions_output() {
         HostId("host".into()),
     )
     .with_close_grace(Duration::from_millis(100));
+    // 起動の記録に残す名前は、起動役の実行役のもの（#225）。
+    assert_eq!(runtime.executor_name(), "toy");
     let started = runtime.start(LaunchSpec::work("/work")).unwrap();
     assert_eq!(toy.sessions.load(Ordering::SeqCst), 1);
     // 実行役が読める形の行だけが、状態の変化になる。

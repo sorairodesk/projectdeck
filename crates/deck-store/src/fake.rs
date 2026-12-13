@@ -44,6 +44,7 @@ pub struct MemoryStore {
     /// 足した順。
     send_queue: Vec<QueuedRecord>,
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
+    launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
@@ -617,6 +618,24 @@ impl AgentConfigStore for MemoryStore {
     ) -> Result<(), StoreError> {
         self.agent_config_uses
             .extend(uses.iter().map(|used| (session.clone(), used.clone())));
+        Ok(())
+    }
+
+    fn launch_stamps(&self, session: &SessionId) -> Result<Vec<deck_api::LaunchStamp>, StoreError> {
+        Ok(self
+            .launch_stamps
+            .iter()
+            .filter(|(id, _)| id == session)
+            .map(|(_, stamp)| stamp.clone())
+            .collect())
+    }
+
+    fn add_launch_stamp(
+        &mut self,
+        session: &SessionId,
+        stamp: &deck_api::LaunchStamp,
+    ) -> Result<(), StoreError> {
+        self.launch_stamps.push((session.clone(), stamp.clone()));
         Ok(())
     }
 }

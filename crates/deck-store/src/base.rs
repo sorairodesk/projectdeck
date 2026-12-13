@@ -524,6 +524,14 @@ pub trait AgentConfigStore {
         session: &SessionId,
         uses: &[deck_api::AgentConfigUse],
     ) -> Result<(), StoreError>;
+    /// セッションを起動したときの記録（#225）。足した順（起動の古い順）。
+    fn launch_stamps(&self, session: &SessionId) -> Result<Vec<deck_api::LaunchStamp>, StoreError>;
+    /// 起動の記録を1つ足す。前と同じかを見るのは呼ぶ側。
+    fn add_launch_stamp(
+        &mut self,
+        session: &SessionId,
+        stamp: &deck_api::LaunchStamp,
+    ) -> Result<(), StoreError>;
 }
 
 /// 企画ごとに選んだハーネス（#296、`docs/harness.md`）。選んでいない企画は記録しない（組み込みで動く）。
