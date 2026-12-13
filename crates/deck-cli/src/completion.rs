@@ -1,0 +1,280 @@
+//! シェルの補完（`completion bash|zsh`、#267）。コマンド・指定・決まった値を補い、`--id` は
+//! サービスに聞いて今ある ID を補う（隠しコマンド `__ids`。届かなければ何も出さない）。
+//!
+//! 使い方: `source <(deck-cli completion bash)`（zsh は `source <(deck-cli completion zsh)`）。
+
+pub const COMPLETION_USAGE: &str = "deck-cli completion bash|zsh
+    補完のスクリプトを出す。~/.bashrc か ~/.zshrc に source <(deck-cli completion bash) のように書く。";
+
+/// サブコマンドと、受ける指定。
+struct Action {
+    name: &'static str,
+    options: &'static [&'static str],
+}
+
+struct Command {
+    name: &'static str,
+    actions: &'static [Action],
+    /// サブコマンドのないコマンド（`search`）の指定。
+    options: &'static [&'static str],
+}
+
+const COMMANDS: &[Command] = &[
+    Command {
+        name: "report",
+        actions: &[Action {
+            name: "post",
+            options: &[
+                "--project",
+                "--title",
+                "--summary",
+                "--author",
+                "--issue",
+                "--pr",
+                "--server",
+                "--key",
+            ],
+        }],
+        options: &[],
+    },
+    Command {
+        name: "thread",
+        actions: &[
+            Action {
+                name: "new",
+                options: &[
+                    "--project",
+                    "--title",
+                    "--body",
+                    "--author",
+                    "--server",
+                    "--key",
+                ],
+            },
+            Action {
+                name: "post",
+                options: &["--thread", "--body", "--author", "--server", "--key"],
+            },
+            Action {
+                name: "draft",
+                options: &["--post", "--text", "--file", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "board",
+        actions: &[
+            Action {
+                name: "drift",
+                options: &["--project", "--server"],
+            },
+            Action {
+                name: "take",
+                options: &["--track", "--column", "--server", "--key"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "attention",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--project", "--json", "--server"],
+            },
+            Action {
+                name: "answer",
+                options: &[
+                    "--id",
+                    "--choice",
+                    "--edits",
+                    "--text",
+                    "--allow",
+                    "--deny",
+                    "--dismiss",
+                    "--key",
+                    "--json",
+                    "--server",
+                ],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "track",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--project", "--column", "--json", "--server"],
+            },
+            Action {
+                name: "show",
+                options: &["--id", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "idea",
+        actions: &[
+            Action {
+                name: "add",
+                options: &[
+                    "--text",
+                    "--file",
+                    "--project",
+                    "--repo",
+                    "--key",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
+                name: "list",
+                options: &["--state", "--project", "--json", "--server"],
+            },
+            Action {
+                name: "show",
+                options: &["--id", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "review-scores",
+        actions: &[],
+        options: &["--project", "--days", "--server"],
+    },
+    Command {
+        name: "search",
+        actions: &[],
+        options: &["--project", "--json", "--server"],
+    },
+    Command {
+        name: "completion",
+        actions: &[
+            Action {
+                name: "bash",
+                options: &[],
+            },
+            Action {
+                name: "zsh",
+                options: &[],
+            },
+        ],
+        options: &[],
+    },
+];
+
+/// 決まった値を取る指定と、その値。
+const VALUES: &[(&str, &str)] = &[
+    ("--column", "idea todo in_progress preview done all"),
+    ("--allow", "once always"),
+    ("--choice", "recommended"),
+    ("--state", "saved creating column_pending promoted"),
+];
+
+/// bash の補完のスクリプト。
+pub fn bash_script() -> String {
+    let names: Vec<&str> = COMMANDS.iter().map(|c| c.name).collect();
+    let mut s = String::from(
+        "# deck-cli の補完（deck-cli completion bash が出したもの）\n_deck_cli() {\n    local cur prev cmd act opts\n    cur=\"${COMP_WORDS[COMP_CWORD]}\"\n    prev=\"${COMP_WORDS[COMP_CWORD-1]}\"\n    cmd=\"${COMP_WORDS[1]}\"\n    act=\"${COMP_WORDS[2]}\"\n",
+    );
+    s.push_str(&format!(
+        "    if [[ $COMP_CWORD -eq 1 ]]; then\n        COMPREPLY=($(compgen -W \"{} --help\" -- \"$cur\"))\n        return\n    fi\n",
+        names.join(" ")
+    ));
+    s.push_str("    case \"$prev\" in\n");
+    for (option, values) in VALUES {
+        s.push_str(&format!(
+            "        {option}) COMPREPLY=($(compgen -W \"{values}\" -- \"$cur\")); return ;;\n"
+        ));
+    }
+    s.push_str("        --file) COMPREPLY=($(compgen -f -- \"$cur\")); return ;;\n");
+    s.push_str(
+        "        --id)\n            case \"$cmd\" in\n                attention|track|idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids \"$cmd\" 2>/dev/null)\" -- \"$cur\")) ;;\n            esac\n            return ;;\n",
+    );
+    s.push_str("    esac\n");
+    s.push_str("    if [[ $COMP_CWORD -eq 2 ]]; then\n        case \"$cmd\" in\n");
+    for command in COMMANDS.iter().filter(|c| !c.actions.is_empty()) {
+        let actions: Vec<&str> = command.actions.iter().map(|a| a.name).collect();
+        s.push_str(&format!(
+            "            {}) COMPREPLY=($(compgen -W \"{}\" -- \"$cur\")); return ;;\n",
+            command.name,
+            actions.join(" ")
+        ));
+    }
+    s.push_str("        esac\n    fi\n    case \"$cmd $act\" in\n");
+    for command in COMMANDS {
+        for action in command.actions.iter().filter(|a| !a.options.is_empty()) {
+            s.push_str(&format!(
+                "        \"{} {}\") opts=\"{}\" ;;\n",
+                command.name,
+                action.name,
+                action.options.join(" ")
+            ));
+        }
+        if !command.options.is_empty() {
+            s.push_str(&format!(
+                "        \"{} \"*) opts=\"{}\" ;;\n",
+                command.name,
+                command.options.join(" ")
+            ));
+        }
+    }
+    s.push_str("        *) opts=\"\" ;;\n    esac\n");
+    s.push_str(
+        "    if [[ $cur == -* ]]; then\n        COMPREPLY=($(compgen -W \"$opts\" -- \"$cur\"))\n    else\n        COMPREPLY=($(compgen -f -- \"$cur\"))\n    fi\n}\ncomplete -F _deck_cli deck-cli\n",
+    );
+    s
+}
+
+/// zsh の補完のスクリプト。zsh の bash 互換の補完で、bash と同じものを使う。
+pub fn zsh_script() -> String {
+    format!(
+        "# deck-cli の補完（deck-cli completion zsh が出したもの）\nautoload -U +X compinit && compinit\nautoload -U +X bashcompinit && bashcompinit\n{}",
+        bash_script()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_command_and_option_is_in_the_script() {
+        let script = bash_script();
+        for command in COMMANDS {
+            assert!(script.contains(command.name));
+            for action in command.actions {
+                for option in action.options {
+                    assert!(script.contains(option), "{option} がない");
+                }
+            }
+        }
+        assert!(script.contains("deck-cli __ids \"$cmd\""));
+        assert!(script.ends_with("complete -F _deck_cli deck-cli\n"));
+        assert!(zsh_script().contains("bashcompinit"));
+    }
+
+    /// bash があれば、スクリプトが bash の文として読めるかを確かめる。
+    #[test]
+    fn bash_can_read_the_script() {
+        let Ok(mut child) = std::process::Command::new("bash")
+            .arg("-n")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(bash_script().as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}

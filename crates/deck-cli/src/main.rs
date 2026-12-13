@@ -5,19 +5,22 @@ use std::process::ExitCode;
 use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
-    ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, CliError, REVIEW_SCORES_USAGE,
+    ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, COMPLETION_USAGE, CliError,
+    DEFAULT_SERVER, Endpoint, IDEA_USAGE, IdeaCommand, REVIEW_SCORES_USAGE, SEARCH_USAGE,
     SERVER_ENV, THREAD_USAGE, TRACK_USAGE, ThreadCommand, TrackCommand, USAGE, attention_lines,
-    drift_lines, fetch_drift, fetch_review_scores, fetch_state, find_track, listed_tracks, new_key,
-    open_attention, parse, parse_attention, parse_board, parse_review_scores, parse_thread,
-    parse_track, post, review_score_lines, run_answer, run_take, run_thread_draft, run_thread_new,
-    run_thread_post, track_detail, track_lines,
+    bash_script, drift_lines, fetch_drift, fetch_idea, fetch_ideas, fetch_review_scores,
+    fetch_state, find_track, idea_detail, idea_lines, listed_ideas, listed_tracks, new_key,
+    open_attention, parse, parse_attention, parse_board, parse_idea, parse_review_scores,
+    parse_search, parse_thread, parse_track, post, review_score_lines, run_answer, run_idea_add,
+    run_take, run_thread_draft, run_thread_new, run_thread_post, search, search_lines,
+    track_detail, track_lines, zsh_script,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -45,6 +48,19 @@ fn main() -> ExitCode {
                 ExitCode::from(exit_code(&error))
             }
         };
+    }
+    if first == Some("idea") {
+        return finish(run_idea(&args, server));
+    }
+    if first == Some("search") {
+        return finish(run_search(&args, server));
+    }
+    if first == Some("completion") {
+        return finish(run_completion(&args));
+    }
+    if first == Some("__ids") {
+        print_ids(&args, server);
+        return ExitCode::SUCCESS;
     }
     if first == Some("thread") {
         return match parse_thread(&args, server, new_key) {
@@ -177,6 +193,89 @@ fn run_track(args: &[String], server: Option<String>) -> Result<(), CliError> {
                 Ok(())
             }
         }
+    }
+}
+
+fn run_idea(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    match parse_idea(args, server, new_key)? {
+        IdeaCommand::Add(cmd) => {
+            let idea = run_idea_add(&cmd)?;
+            if cmd.json {
+                return print_json(&idea);
+            }
+            println!("Idea を保存した: {}", idea.id.0);
+            Ok(())
+        }
+        IdeaCommand::List(cmd) => {
+            let list = fetch_ideas(&cmd.server)?;
+            let ideas = listed_ideas(&list, cmd.state, cmd.project.as_deref());
+            if cmd.json {
+                print_json(&ideas)
+            } else {
+                print_lines(idea_lines(&ideas));
+                Ok(())
+            }
+        }
+        IdeaCommand::Show(cmd) => {
+            let idea = fetch_idea(&cmd.server, &cmd.id)?;
+            if cmd.json {
+                print_json(&idea)
+            } else {
+                print_lines(idea_detail(&idea));
+                Ok(())
+            }
+        }
+    }
+}
+
+fn run_search(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_search(args, server)?;
+    let state = fetch_state(&cmd.server)?;
+    let ideas = fetch_ideas(&cmd.server)?;
+    let result = search(&state, &ideas, &cmd.words, cmd.project.as_deref());
+    if cmd.json {
+        print_json(&result)
+    } else {
+        print_lines(search_lines(&result));
+        Ok(())
+    }
+}
+
+fn run_completion(args: &[String]) -> Result<(), CliError> {
+    match args.get(1).map(String::as_str) {
+        Some("bash") if args.len() == 2 => print!("{}", bash_script()),
+        Some("zsh") if args.len() == 2 => print!("{}", zsh_script()),
+        _ => return Err(CliError::Usage(COMPLETION_USAGE.into())),
+    }
+    Ok(())
+}
+
+/// 補完のための隠しコマンド（`__ids attention|track|idea`）。今ある ID を1行ずつ出す。補完の
+/// 途中で失敗を見せないよう、届かないときも何も出さずに終わる。
+fn print_ids(args: &[String], server: Option<String>) {
+    let server = Endpoint {
+        base_url: server.unwrap_or_else(|| DEFAULT_SERVER.into()),
+    };
+    let ids: Vec<String> = match args.get(1).map(String::as_str) {
+        Some("attention") => fetch_state(&server)
+            .map(|s| s.attention.into_iter().map(|a| a.id.0).collect())
+            .unwrap_or_default(),
+        Some("track") => fetch_state(&server)
+            .map(|s| {
+                s.tracks
+                    .into_iter()
+                    .filter(|c| c.track.archived_at.is_none())
+                    .map(|c| c.track.id.0)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Some("idea") => fetch_ideas(&server)
+            .map(|l| l.ideas.into_iter().map(|i| i.id.0).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    for id in ids {
+        println!("{id}");
     }
 }
 
