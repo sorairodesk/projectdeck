@@ -1,0 +1,7 @@
+{
+    "version": 1,
+    "title": "設定のキーの名前を、いくつものファイルにまたがって変える",
+    "kind": "implement",
+    "prompt": "設定のキー `wait_secs` を `timeout_secs` に名前を変えてください。bin/ の2つのコマンド、例の設定ファイル（deck.conf.example）、docs/config.md をそろえて変えます。今ある設定ファイルに `wait_secs` だけが書いてあっても、同じ値で動き続けるようにしてください。両方が書いてあるときは `timeout_secs` を使います。値がないときの既定（fetch は 30、sync は 60）は変えないでください。commit は要りません。",
+    "timeout_secs": 900
+}
