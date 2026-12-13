@@ -85,6 +85,15 @@
 
 `--surface-hover` は、補助の文字を 4.5:1 より下げない明るさにしてある（ダークでこれより明るくすると割る）。
 
+### 機械の検査（#220）
+
+`tests/a11y.rs` が `cargo test` の中で（CI でも）次を見る。ブラウザは使わず、ソースと CSS を読むだけ。
+
+- 文字の色の差：上の表のトークンの組（文字のトークン × すべての面、アクセント、状態の色 × 面とその淡い下地）と、`style/*.css` で文字の色と背景を同じ規則に書いたものを、ダークとライトの両方で 4.5:1（WCAG 1.4.3）に照らす。`--tone` などの区画の変数は、それを置く規則ごとに入れて測る。
+- 名前の付け忘れ：`src/**/*.rs` の `<button>`（中身の文字、`aria-label`、`aria-labelledby`、`title`）、`<input>`・`<textarea>`・`<select>`（`<label>` の中、`for` の付いた `<label>`、`aria-label` など）、`<img>` の `alt`。アイコンだけのボタンは名前がないと数える。
+
+前からある欠けは `a11y-baseline.txt` に並べ、増えたら落とす。直した欠けが残っていても落とす（書き直しは `DECK_A11Y_UPDATE=1 cargo test -p deck-web --test a11y`）。いまの一覧は空。新しい欠けは一覧に足さずに直す。
+
 ### 切り替え
 
 - 既定はダーク。その他 › この端末の設定 › 配色 で「ダーク」「ライト」「端末に合わせる」（`prefers-color-scheme`）を選べる。選択はこの端末の localStorage（`deck-web.theme`）にだけ残る（`src/theme.rs`）。
