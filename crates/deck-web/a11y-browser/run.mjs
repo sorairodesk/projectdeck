@@ -112,6 +112,15 @@ const BASELINE_HEAD = `# ブラウザで見つけた、前からあるアクセ�
 # 直したら、その行を消す（DECK_A11Y_UPDATE=1 で書き直せる）。新しい違反は、ここに足さずに直す。
 `;
 
+/// 約束が ms のうちに済まなければ、何をしていたかを添えて失敗にする。
+function within(ms, what, promise) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} が ${ms / 1000} 秒で終わらなかった`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function main() {
   const [webDir, api] = process.argv.slice(2);
   if (!webDir || !api) {
@@ -141,7 +150,9 @@ async function main() {
       for (const step of ROUTES) {
         if (step.mobileOnly && !view.mobile) continue;
         const label = step.label ?? step.route;
+        const started = Date.now();
         const page = await context.newPage();
+        page.setDefaultTimeout(60_000);
         const errors = [];
         page.on("pageerror", (error) => errors.push(String(error)));
         await page.goto(`${base}/web/?theme=${view.theme}${step.route}`, { waitUntil: "load" });
@@ -153,9 +164,13 @@ async function main() {
           await page.waitForTimeout(500);
         }
         await page.addScriptTag({ content: axeSource });
-        const result = await page.evaluate(
-          (tags) => window.axe.run(document, { runOnly: { type: "tag", values: tags }, resultTypes: ["violations"] }),
-          TAGS,
+        const result = await within(
+          120_000,
+          `${view.name} ${label} の検査`,
+          page.evaluate(
+            (tags) => window.axe.run(document, { runOnly: { type: "tag", values: tags }, resultTypes: ["violations"] }),
+            TAGS,
+          ),
         );
         checked += 1;
         for (const violation of result.violations) {
@@ -165,6 +180,7 @@ async function main() {
             .map((node) => `      ${node.target.join(" ")}\n        ${(node.failureSummary ?? "").split("\n").join("\n        ")}`);
           found.set(key, `  ${violation.id}（${violation.impact}）${view.name} ${label}: ${violation.help}（${violation.nodes.length} か所）\n${nodes.join("\n")}`);
         }
+        console.log(`${view.name} ${label}: 違反 ${result.violations.length} 種類（${Date.now() - started} ms）`);
         if (errors.length) report.push(`  ${view.name} ${label} でページのエラー: ${errors.join(" / ")}`);
         await page.close();
       }
