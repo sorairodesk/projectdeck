@@ -140,6 +140,61 @@ pub struct BoardCard {
     pub order_setting: OrderSetting,
     /// この Track の作業に使うモデル（[`deck_api::Track::model`]）。継承なら `None`。
     pub model: Option<String>,
+    /// 区画の見込みと重なり（#309）。見込みも重なりもなければ `None`（カードは今のまま）。
+    pub lanes: Option<LaneEntry>,
+}
+
+/// カードに出す区画（#309）。見込みはロックに使わないので、確定の区画と見分けて出す。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LaneEntry {
+    /// 確定した区画（[`deck_api::Track::lanes`]）。ロックに使う。
+    pub fixed: Vec<String>,
+    /// 区画の見込み（つないだ Issue の `area:` ラベル）。確定にある名前は除く。
+    pub planned: Vec<String>,
+    /// 区画が重なる採用済みの Track。
+    pub overlaps: Vec<LaneOverlap>,
+    /// 重なりがなく、採用しても並列に走れる見込みか。見込みのある Idea・Todo のカードだけ。
+    pub parallel: bool,
+}
+
+/// 区画が重なる Track 1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LaneOverlap {
+    pub title: String,
+    /// 重なる区画の名前。
+    pub lanes: Vec<String>,
+}
+
+/// カードの区画の欄。見込みも重なりもなければ `None`。
+fn lane_entry(card: &TrackCard) -> Option<LaneEntry> {
+    let display = &card.display;
+    if display.planned_lanes.is_empty() && display.lane_overlaps.is_empty() {
+        return None;
+    }
+    let fixed = card.track.lanes.clone();
+    let planned = display
+        .planned_lanes
+        .iter()
+        .filter(|lane| !fixed.contains(lane))
+        .cloned()
+        .collect::<Vec<_>>();
+    let overlaps = display
+        .lane_overlaps
+        .iter()
+        .map(|o| LaneOverlap {
+            title: o.title.clone(),
+            lanes: o.lanes.clone(),
+        })
+        .collect::<Vec<_>>();
+    let parallel = overlaps.is_empty()
+        && !display.planned_lanes.is_empty()
+        && matches!(card.track.column, Column::Idea | Column::Todo);
+    Some(LaneEntry {
+        fixed,
+        planned,
+        overlaps,
+        parallel,
+    })
 }
 
 /// カードに出す、前後の Track とのつながり。
@@ -571,6 +626,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .unwrap_or_default(),
         },
         model: card.track.model.clone(),
+        lanes: lane_entry(card),
     }
 }
 
@@ -1429,6 +1485,56 @@ mod tests {
         let entry = card.issue.as_ref().unwrap();
         assert_eq!(entry.href, "https://github.com/o/r/issues/1");
         assert!(entry.external);
+    }
+
+    #[test]
+    fn board_card_tells_planned_lanes_from_fixed_ones() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::Idea, vec![])];
+        // 見込みも重なりもないカードは今のまま。
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].lanes,
+            None
+        );
+        // 見込みだけで重なりがなければ、並列に走れる見込み。
+        state.tracks[0].display.planned_lanes = vec!["web.board".into()];
+        let lanes = board_cards(&state, "p", Column::Idea, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        assert_eq!(lanes.planned, ["web.board"]);
+        assert!(lanes.fixed.is_empty() && lanes.overlaps.is_empty());
+        assert!(lanes.parallel);
+        // 重なりがあれば、並列とは言わない。確定にある名前は見込みに出さない。
+        state.tracks[0].track.lanes = vec!["web.board".into()];
+        state.tracks[0].display.planned_lanes = vec!["web.board".into(), "api".into()];
+        state.tracks[0].display.lane_overlaps = vec![deck_api::CardLaneOverlap {
+            track: TrackId("u".into()),
+            title: "別の作業".into(),
+            lanes: vec!["api".into()],
+        }];
+        let lanes = board_cards(&state, "p", Column::Idea, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        assert_eq!(lanes.fixed, ["web.board"]);
+        assert_eq!(lanes.planned, ["api"]);
+        assert_eq!(
+            lanes.overlaps,
+            [LaneOverlap {
+                title: "別の作業".into(),
+                lanes: vec!["api".into()],
+            }]
+        );
+        assert!(!lanes.parallel);
+        // 作業中のカードは重なりがなくても「並列に走れる見込み」は出さない。
+        state.tracks[0].display.lane_overlaps = vec![];
+        state.tracks[0].track.column = Column::InProgress;
+        let lanes = board_cards(&state, "p", Column::InProgress, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        assert!(!lanes.parallel);
     }
 
     /// 外部で動いている（Deck が起動していない）セッション。役割のほかは判定に使わない。
