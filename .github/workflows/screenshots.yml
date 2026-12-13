@@ -1,0 +1,68 @@
+name: Screenshots
+
+# README に載せる画面のスクリーンショットを撮る（#21）。見本のサーバーを作りもののデータ
+# （dev_server --sample）で動かし、画面の debug のビルドを Chrome で開いて撮る。撮った画像は
+# 成果物（screenshots）に置くだけで、リポジトリには書き込まない。画面が大きく変わったら手で回し、
+# 画像を docs/images/ に入れ直す。台本は crates/deck-web/a11y-browser/shots.mjs にある。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/deck-web/a11y-browser/shots.mjs
+      - crates/deck-service/examples/support/**
+      - .github/workflows/screenshots.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('screenshots-pr-{0}', github.event.pull_request.number) || format('screenshots-{0}', github.ref) }}
+  cancel-in-progress: true
+
+jobs:
+  shots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen の版（Cargo.lock と同じもの）
+        id: wasm-bindgen
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: wasm-bindgen-cli の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - name: 見本のサーバーのビルド
+        run: cargo build -p deck-service --example dev_server --locked
+      - name: 画面の debug のビルド
+        run: crates/deck-web/build.sh --dev target/a11y-web
+      - name: ブラウザを動かす道具の導入
+        working-directory: crates/deck-web/a11y-browser
+        run: npm ci --no-audit --no-fund
+      - name: 日本語の字体の導入
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends fonts-noto-cjk
+      - name: 画面を撮る
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18767 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18767/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/shots.mjs target/a11y-web http://127.0.0.1:18767 target/screenshots
+      - name: 画像を保存
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: screenshots
+          path: target/screenshots/
+          if-no-files-found: error
