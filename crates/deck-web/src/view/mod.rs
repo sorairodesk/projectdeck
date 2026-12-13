@@ -2,6 +2,7 @@
 
 mod activity;
 mod agents;
+mod annotate;
 mod answer;
 mod app;
 mod attach;
@@ -31,6 +32,7 @@ mod insert_menu;
 mod kind_panel;
 mod load;
 mod markdown;
+mod mcp_calls;
 mod merge_queue;
 mod minute;
 mod mod_settings;
@@ -40,8 +42,10 @@ mod notice_card;
 mod notifications;
 mod outside_issues;
 mod overnight;
+mod pages;
 mod palette;
 mod parts;
+mod perf;
 mod pick;
 mod pins;
 mod poll;
@@ -73,6 +77,7 @@ mod track_order;
 mod ui_pick;
 mod unread;
 mod vault;
+mod weekly_review;
 mod works;
 
 pub use root::Root;

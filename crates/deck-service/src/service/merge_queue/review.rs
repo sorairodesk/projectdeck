@@ -49,6 +49,10 @@ struct Outcome {
     print: Option<u64>,
     /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
     tests: Option<String>,
+    /// レビュー担当（モデルと指示の版、足した AI の構成）。担当を呼んだときだけ（#249）。
+    reviewer: Option<String>,
+    /// 差分の変えた行だけの指紋（[`super::prechecks::diff_print`]）。差分を読めたときだけ（#249）。
+    diff: Option<String>,
 }
 
 enum Slot {
@@ -109,7 +113,7 @@ fn run_review(
     repo: &RepoRef,
     pr: &QueuePr,
     passed: Option<u64>,
-    guide_files: Vec<std::path::PathBuf>,
+    (guide_files, who): (Vec<std::path::PathBuf>, String),
     issues: Vec<u32>,
 ) -> Result<Outcome, String> {
     if pr.from_fork {
@@ -120,9 +124,12 @@ fn run_review(
                 pass: false,
                 reason: FORK_REASON.into(),
                 test_ideas: None,
+                kind: None,
             },
             print: None,
             tests: None,
+            reviewer: None,
+            diff: None,
         });
     }
     let material = github
@@ -134,9 +141,12 @@ fn run_review(
                 pass: false,
                 reason: FORK_REASON.into(),
                 test_ideas: None,
+                kind: None,
             },
             print: None,
             tests: None,
+            reviewer: None,
+            diff: None,
         });
     }
     // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
@@ -144,15 +154,19 @@ fn run_review(
         .diff
         .as_deref()
         .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
+    let diff_print = material.diff.as_deref().map(super::prechecks::diff_print);
     let done = |pass: bool, reason: String, print: Option<u64>| {
         Ok(Outcome {
             verdict: PrVerdict {
                 pass,
                 reason,
                 test_ideas: None,
+                kind: None,
             },
             print,
             tests: tests.clone(),
+            reviewer: None,
+            diff: diff_print.clone(),
         })
     };
     let too_large =
@@ -206,6 +220,8 @@ fn run_review(
         verdict,
         print: Some(print),
         tests,
+        reviewer: Some(who),
+        diff: diff_print,
     })
 }
 
@@ -309,11 +325,23 @@ impl MergeQueue {
         let (repo, pr) = (config.repo.clone(), pr.clone());
         let crate::ResolvedReview { files, used } = guide;
         let number = pr.number;
+        let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
+        let who = match names.is_empty() {
+            true => reviewer.name(),
+            false => format!("{}・構成 {}", reviewer.name(), names.join(", ")),
+        };
         let started = self.spawn(key, config.review_parallel.max(1), move || {
-            run_review(&*github, &*reviewer, &repo, &pr, passed, files, issues)
+            run_review(
+                &*github,
+                &*reviewer,
+                &repo,
+                &pr,
+                passed,
+                (files, who),
+                issues,
+            )
         });
-        if started && !used.is_empty() {
-            let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
+        if started && !names.is_empty() {
             eprintln!(
                 "deck-service: {} の #{number} のレビューに AI の構成 {} の決まりを足す",
                 repo_key(&config.repo),
@@ -471,6 +499,7 @@ impl Service {
         let now = self.clock.now();
         if config.agent_review {
             self.close_stale_reviews(config, &open, now)?;
+            self.close_findings(config, &open, now);
         }
         // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に
         // 読ませず、自動でも入れない。取り込むかは利用者がカードから決める。
@@ -622,8 +651,20 @@ impl Service {
                     verdict,
                     print,
                     tests,
+                    reviewer,
+                    diff,
                 })) => {
                     review.updated_at = now;
+                    // 指摘ごとの当たり外れを残す（#249）。
+                    self.note_review_finding(
+                        super::review_findings::Judged {
+                            review: &review,
+                            reviewer: reviewer.as_deref(),
+                            verdict: &verdict,
+                            diff: diff.as_deref(),
+                        },
+                        now,
+                    );
                     // テストの案は、対応が見つからない本体のファイルがあるときだけ使う（#251）。
                     let ideas = verdict
                         .test_ideas

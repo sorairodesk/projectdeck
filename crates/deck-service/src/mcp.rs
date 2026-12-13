@@ -195,6 +195,7 @@ fn answer(
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let arguments = &params["arguments"];
+            let started = std::time::Instant::now();
             let result = match caller {
                 Caller::Dot(coordinator) => call(service, coordinator, name, arguments),
                 Caller::Duet => duet_call(service, name, arguments, None),
@@ -203,6 +204,23 @@ fn answer(
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (error.message, true),
             };
+            // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
+            let (server, who) = match caller {
+                Caller::Dot(coordinator) => (McpCallServer::Dot, Some(coordinator.0.clone())),
+                Caller::Duet => (McpCallServer::Duet, None),
+            };
+            service.mcp_calls.record(
+                service.clock.now(),
+                crate::mcp_calls::CallRecord {
+                    server,
+                    caller: who,
+                    tool: name,
+                    arguments,
+                    error: is_error.then_some(text.as_str()),
+                    result: &text,
+                    started,
+                },
+            );
             // 返却の大きさだけを数える（中身は残さない）。定義にある名前は自分の名前で数える。
             service.mcp_usage.called(
                 caller.server(),
@@ -318,6 +336,15 @@ fn tools() -> Value {
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "推論の強さ。省くと企画の設定か既定" },
                     "lanes": LANES_SCHEMA.clone(),
                     "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、CPU）を見て Deck が選ぶ。空きのないホストは断る" },
+                    "clarify": {
+                        "type": "object",
+                        "description": "作業の前に曖昧な点を確かめた結果。asked か none のどちらか1つを渡す。asked の問いと答えは、Deck が「作業の前に決めたこと」として prompt の後ろに足す",
+                        "properties": {
+                            "asked": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "作業の前に ask_user で聞いて答えの出た問いの ID（5つまで）。答えのない問いがあると断られる" },
+                            "none": { "type": "string", "description": "確かめて、聞くことがなかった理由の1行（300文字まで）" },
+                        },
+                        "additionalProperties": false,
+                    },
                 },
                 "required": ["track", "prompt"],
             },

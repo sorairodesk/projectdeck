@@ -10,6 +10,15 @@
 
 > **開発段階です。** 作者の環境で本番として毎日使いながら作っています。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
 
+![企画の看板。Todo・WIP・Review の列に作業のカードが並び、PR と CI の状態、優先度、エージェントの様子が出ている](docs/images/board-dark.png)
+
+<p>
+<img src="docs/images/mobile-dark.png" width="260" alt="スマホの幅の看板。列を切り替えるタブと、作業のカード、下のタブバー">
+<img src="docs/images/reading-dark.png" width="520" alt="Issue と PR のタブ。企画ごとに作業が並び、行の右に列の名前が出ている">
+</p>
+
+画面は、作りもののデータで動かした見本のサーバーのものです（撮り方は「[画面のスクリーンショット](#画面のスクリーンショット)」）。
+
 ## 何ができるか
 
 - **企画で束ねる**：企画ごとに複数のリポジトリの Issue・PR・CI を集め、列（カンバン）で進み具合を見ます。GitHub Projects の看板とは同期し、採用（Idea から Todo）を決めるのは利用者だけです（[docs/github.md](docs/github.md)）。
@@ -24,7 +33,7 @@
 - サービス・Web の画面・統括 bot・本番の版の切り替えは、作者の環境の本番で使っています。
 - iPhone・Mac のアプリ（`apps/apple`）は、CI でビルドとテストまで確かめています。実機での確認はこれからです。
 - egui の閲覧窓口（`deck-ui`）と画面の要素を選ぶ部品（`deck-pick`）は、テストと WASM のビルドまでで、実際の画面での確認はこれからです。
-- 画面のスクリーンショットは、見本のデータで撮れるようにしてから載せます。
+- 画面のスクリーンショットは、作りもののデータの見本のサーバーで CI が撮ったものです。本番のデータではありません。
 
 crate ごとの詳しい範囲は、下の「[確認済みの範囲](#確認済みの範囲)」にあります。
 
@@ -94,7 +103,7 @@ iPhone・Mac のアプリは `apps/apple` にあります（[apps/apple/README.m
 - [セキュリティの前提と API のトークン](#セキュリティの前提と-api-のトークン)
 - [スマホのホーム画面から Idea を残す](#スマホのホーム画面から-idea-を残す)
 - [確認済みの範囲](#確認済みの範囲)、[本番の版の切り替え](#本番の版の切り替え)、[開発の進め方](#開発の進め方)
-- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[ハーネスの回帰の比べ](docs/evals.md)
+- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[ハーネスの回帰の比べ](docs/evals.md)、[見張りと記録](docs/observability.md)
 
 ## 設定
 
@@ -379,6 +388,12 @@ Web の画面（`/web/`）の `#/ideas/new` を開くと、Idea の画面が一�
 - `deck-web`（Leptos の CSR の Web 画面）が入っています。単体テストと WASM ビルドを CI で確かめ、本番でサービスにつないで使っています。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
 - `deck-service`（HTTP API の本体）が入っています。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本番で本物の `gh`・`claude` と画面につないで使っています。待ち受けは loopback と `100.64.0.0/10`（Tailscale が使う範囲。CGNAT と共用で、tailnet だけには限りません）のアドレスだけに制限しています。API のトークンは任意で、設定方法は「セキュリティの前提と API のトークン」を見てください
 - 本番の版の切り替え（`deck-entry` と `deploy/deckctl`）は、手元の一時フォルダで、偽の systemctl を相手に「待機の起動での確認 → 切り替え → 戻し」と、切り替えの間も入口への要求が失敗しないことまで確認しています。本番でも systemd のもとで切り替えと戻しに使っています
+
+## 画面のスクリーンショット
+
+上の画像は、見本のサーバーを作りもののデータで動かし（`cargo run -p deck-service --example dev_server -- --sample`）、画面の debug のビルドを Chrome で開いて撮ったものです。企画・リポジトリ（`example/…`）・Issue の番号はすべて作りものです。
+
+撮り直すときは、GitHub Actions の「Screenshots」（`.github/workflows/screenshots.yml`）を手で回し、成果物の画像を `docs/images/` に入れ直します。撮る画面は `crates/deck-web/a11y-browser/shots.mjs` で決めています。
 
 ## 本番の版の切り替え
 

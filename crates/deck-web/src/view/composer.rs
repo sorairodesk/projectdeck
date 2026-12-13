@@ -27,6 +27,7 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use web_sys::{HtmlTextAreaElement, ResizeObserver};
 
+use crate::annotate;
 use crate::browser;
 use crate::composer::{
     self, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
@@ -160,6 +161,15 @@ impl Draft {
     pub fn quick_reply(self, item: &str, at_cursor: bool) -> bool {
         self.edit(at_cursor, true, |current, selection| {
             quick_reply::put(current, selection, item)
+        })
+    }
+
+    /// 写真への注釈の段落（#263）を置く。前に入れた段落 `old` が欄にそのまま残っていれば置き換え、
+    /// なければ末尾に足す。`new` が `None` なら前の段落を消すだけ。決め方は [`annotate::place`]。
+    /// 焦点は移さない（注釈の欄から戻ったところなので、キーボードを勝手に出さない）。
+    pub fn put_annotation(self, old: Option<&str>, new: Option<&str>) -> bool {
+        self.edit(false, false, |current, _| {
+            annotate::place(current, old, new)
         })
     }
 
@@ -678,7 +688,13 @@ pub fn Composer(
                     disabled=disabled
                     off=Signal::derive(move || disabled.get() || sending.get() || previewing())
                 />
-                <AttachBar staged=staged disabled=disabled />
+                <AttachBar
+                    staged=staged
+                    disabled=disabled
+                    on_annotated=Callback::new(move |(old, new): (Option<String>, Option<String>)| {
+                        draft.put_annotation(old.as_deref(), new.as_deref());
+                    })
+                />
                 {children.map(|children| children())}
             </div>
         </div>

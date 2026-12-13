@@ -5,9 +5,11 @@
 
 pub mod activity;
 pub mod agent_list;
+pub mod annotate;
 pub mod answer;
 pub mod attach;
 pub mod attention_context;
+pub mod attention_merge;
 pub mod base;
 pub mod bot_cards;
 pub mod cache;
@@ -30,6 +32,7 @@ pub mod ideas;
 pub mod insert_menu;
 pub mod kind;
 pub mod markdown;
+pub mod mcp_calls;
 pub mod mode;
 pub mod models;
 pub mod mods;
@@ -38,6 +41,7 @@ pub mod notifications;
 pub mod outbox;
 pub mod overnight;
 pub mod palette;
+pub mod perf;
 pub mod pin;
 pub mod pulse;
 pub mod quick_reply;
@@ -45,6 +49,7 @@ pub mod quote_reply;
 pub mod reconnect;
 pub mod reports;
 pub mod review;
+pub mod review_scores;
 pub mod route;
 pub mod search;
 pub mod snooze;
@@ -55,6 +60,7 @@ pub mod timeline;
 pub mod trace;
 pub mod unread;
 pub mod vault;
+pub mod weekly_review;
 
 #[cfg(target_arch = "wasm32")]
 mod browser;

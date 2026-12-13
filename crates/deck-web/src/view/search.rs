@@ -116,6 +116,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
                 autofocus=focus_on_open
                 prop:value=move || query.get()
                 on:input=move |event| {
+                    crate::view::perf::search_typed();
                     query.try_set(event_target_value(&event));
                 }
                 on:keydown=on_key

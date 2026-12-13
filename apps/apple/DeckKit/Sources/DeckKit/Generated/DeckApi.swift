@@ -33,6 +33,9 @@ public typealias IdempotencyKey = String
 /// Issue の番号。
 public typealias IssueNumber = UInt32
 
+/// 呼び出し1件の ID。新しいものほど後ろに並ぶ。`before` に入れて、より古いものを取る。
+public typealias McpCallId = String
+
 /// マージキューの1件の ID。サービスが `mq{入れた時刻の秒の16進}-{乱数16桁の16進}` の形で作る。
 public typealias MergeQueueEntryId = String
 
@@ -4140,6 +4143,106 @@ public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	public init(held: [String]?, waiting: [LaneHolder]?) {
 		self.held = held
 		self.waiting = waiting
+	}
+}
+
+/// 呼ばれた入口。
+public enum McpCallServer: String, Codable, Sendable, Equatable, Hashable {
+	/// 統括 bot の MCP（`/mcp/{coordinator}`）。`caller` は bot（統括）の ID。
+	case dot
+	/// Claude Duet の窓口の MCP（サービスの PC の `claude` から）。
+	case duet
+	/// クラウドのエージェントの MCP の、Track のトークン。`caller` は引数の Track（あれば）。
+	case cloudTrack = "cloud_track"
+	/// クラウドのエージェントの MCP の、掲示板のトークン。
+	case cloudBoard = "cloud_board"
+	/// クラウドのエージェントの MCP の、窓口のエージェント（Duet・Muse など）。`caller` はその名前。
+	case cloudAgent = "cloud_agent"
+}
+
+/// 呼び出し1件の記録。
+public struct McpCall: Codable, Sendable, Equatable, Hashable {
+	public let id: McpCallId
+	/// 呼ばれた時刻。
+	public let at: Date
+	public let server: McpCallServer
+	/// 呼んだもの（bot の ID、エージェントの名前、Track）。分からなければ持たない。
+	public let caller: String?
+	/// 道具の名前。
+	public let tool: String
+	/// 引数の要約（JSON の形の文字。伏せた値と切った文字を含む）。引数がなければ空。
+	public let arguments: String
+	/// 道具が失敗を返したか。
+	public let failed: Bool
+	/// 失敗の文の先頭。成功なら持たない。
+	public let error: String?
+	/// 返却の本文の文字数（中身は残さない）。
+	public let result_chars: UInt32
+	/// 呼ばれてから返すまでの時間（ミリ秒）。
+	public let duration_ms: UInt32
+
+	public init(id: McpCallId, at: Date, server: McpCallServer, caller: String?, tool: String, arguments: String, failed: Bool, error: String?, result_chars: UInt32, duration_ms: UInt32) {
+		self.id = id
+		self.at = at
+		self.server = server
+		self.caller = caller
+		self.tool = tool
+		self.arguments = arguments
+		self.failed = failed
+		self.error = error
+		self.result_chars = result_chars
+		self.duration_ms = duration_ms
+	}
+}
+
+/// `GET /v2/mcp-calls` の応答。
+public struct McpCallPage: Codable, Sendable, Equatable, Hashable {
+	public let generated_at: Date
+	/// 新しい順。
+	public let calls: [McpCall]
+	/// もっと古いもの（絞り込みに合うもの）があるか。
+	public let has_more: Bool
+	/// もっと古いものを取るときに `before` に入れる値。`has_more` が偽なら持たない。
+	public let next_before: McpCallId?
+	/// 残っている記録のうち最も古いものの時刻。記録は大きさの上限を超えると古い方から消える。
+	/// まだ記録がなければ持たない。
+	public let kept_since: Date?
+	/// 絞り込みの選択肢に使う、残っている記録の呼んだものと道具の名前（重なりなし、名前の順）。
+	public let callers: [String]
+	public let tools: [String]
+
+	public init(generated_at: Date, calls: [McpCall], has_more: Bool, next_before: McpCallId?, kept_since: Date?, callers: [String], tools: [String]) {
+		self.generated_at = generated_at
+		self.calls = calls
+		self.has_more = has_more
+		self.next_before = next_before
+		self.kept_since = kept_since
+		self.callers = callers
+		self.tools = tools
+	}
+}
+
+/// `GET /v2/mcp-calls` の問い合わせ。`before` より古いものを、新しい順に返す。絞り込みは全部 AND。
+public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
+	public let before: McpCallId?
+	/// 1回に返す件数。省くと [`MCP_CALL_DEFAULT_LIMIT`]、上限は [`MCP_CALL_MAX_LIMIT`]。
+	public let limit: UInt32?
+	/// 入口で絞る。
+	public let server: McpCallServer?
+	/// 呼んだもので絞る（一致）。
+	public let caller: String?
+	/// 道具の名前で絞る（一致）。
+	public let tool: String?
+	/// 真なら失敗だけ。
+	public let failed: Bool?
+
+	public init(before: McpCallId?, limit: UInt32?, server: McpCallServer?, caller: String?, tool: String?, failed: Bool?) {
+		self.before = before
+		self.limit = limit
+		self.server = server
+		self.caller = caller
+		self.tool = tool
+		self.failed = failed
 	}
 }
 

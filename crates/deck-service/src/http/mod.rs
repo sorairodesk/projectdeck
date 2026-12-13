@@ -160,8 +160,11 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(crate::cloud::admin_routes())
         .merge(send_queue_routes())
         .merge(trace_routes())
+        .merge(weekly_review_routes())
+        .merge(merge_queue::review_score_routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
+        .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
         .fallback(move |method: HttpMethod, uri: Uri, headers: HeaderMap| {
@@ -716,6 +719,23 @@ fn trace_routes() -> Router<Arc<Service>> {
         .route(trace_paths::SPANS, get(spans))
 }
 
+/// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）。読み取りだけ。今は Web 版だけが使い、
+/// [`Route`] に入れないので、ここで足す。
+fn weekly_review_routes() -> Router<Arc<Service>> {
+    use axum::routing::get;
+    use deck_api::{WeeklyReviewQuery, weekly_review_paths};
+
+    async fn review(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        blocking(service, move |s| {
+            let query: WeeklyReviewQuery = query(&uri)?;
+            json(s.weekly_review(&query)?)
+        })
+        .await
+    }
+
+    Router::new().route(weekly_review_paths::WEEKLY_REVIEW, get(review))
+}
+
 /// MCP の道具の定義と返却の見積もり（`crate::mcp_usage`）。読み取りだけ。画面は使わないので
 /// [`Route`] に入れない。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
 fn mcp_usage_routes() -> Router<Arc<Service>> {
@@ -734,6 +754,42 @@ fn attention_stats_routes() -> Router<Arc<Service>> {
     }
 
     Router::new().route(deck_api::ATTENTION_STATS_PATH, axum::routing::get(stats))
+}
+
+/// 画面の表示時間の記録（`crate::perf`、#243）。今は Web 版だけが使い、[`Route`] に入れないので、
+/// ここで足す。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+fn perf_routes() -> Router<Arc<Service>> {
+    use deck_api::{PERF_PATH, PerfBatch, PerfQuery};
+
+    async fn report(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        blocking(service, move |s| {
+            let query: PerfQuery = query(&uri)?;
+            json(s.perf_report(&query))
+        })
+        .await
+    }
+    async fn record(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        blocking(service, move |s| {
+            let batch: PerfBatch = body(&headers, &payload)?;
+            s.record_perf(&batch)?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        })
+        .await
+    }
+
+    Router::new().route(PERF_PATH, axum::routing::get(report).post(record))
 }
 
 /// 版の切り替えの前のドレイン（`service/drain.rs`）。`deckctl` が使い、画面は使わないので

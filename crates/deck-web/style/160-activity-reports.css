@@ -85,6 +85,26 @@ a.history-line:hover { text-decoration: none; background: var(--surface-hover); 
 a.flow-link { color: var(--ink); }
 a.flow-link:hover { color: var(--link); }
 
+/* 週ごとの振り返り（#230）。全体の流れのもう1つの見せ方 */
+.flow-tabs { display: flex; gap: var(--space-4); margin: 0 0 var(--space-6); }
+.weekly-review { display: grid; gap: var(--space-6); max-width: var(--width-read); }
+.weekly-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
+.weekly-filters .tabs { display: flex; gap: var(--space-4); margin: 0; }
+.weekly-period { margin: 0; }
+.weekly-counts { display: flex; flex-wrap: wrap; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.weekly-counts li { display: grid; gap: var(--space-2); min-width: 7em; padding: var(--space-4) var(--space-5); border: var(--border-hair) solid var(--line); border-radius: var(--radius-frame); }
+.weekly-counts li.warn { color: var(--warn); background: var(--warn-fill); }
+.weekly-count { font-size: 1.5em; font-weight: var(--weight-strong); font-variant-numeric: tabular-nums; }
+.weekly-count-label { color: var(--ink-subtle); }
+.weekly-section h2 { margin: 0 0 var(--space-4); font-size: 1em; }
+.weekly-section > p { margin: 0; }
+.weekly-lines { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.weekly-line { display: grid; gap: var(--space-2); }
+.weekly-line .meta { color: var(--ink-subtle); }
+.weekly-reason { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 行が1つでもあれば「ありません」の文は出さない */
+.weekly-lines > :not(.weekly-empty) ~ .weekly-empty { display: none; }
+
 /* スマホ幅：進捗の行は折り返して全文を読めるようにし、ページを横に動かさない（#337） */
 @media (max-width: 759px) {
   .history-line { flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); white-space: normal; }

@@ -411,6 +411,7 @@ impl Service {
             return match runtime.send(&session.id, &prompt) {
                 Ok(_) => {
                     self.assign_project_dot(&session.id, &track.project);
+                    self.remember_decided(&session.id, &prompt, state, &work);
                     self.pump_locked(runtime);
                     AutoStarted {
                         at,
@@ -422,18 +423,19 @@ impl Service {
             };
         }
         let targets = vec![
-            BindingTarget::Work(work),
+            BindingTarget::Work(work.clone()),
             BindingTarget::Track(track.id.clone()),
         ];
         match self.start_new(
             runtime,
             SessionRole::Work,
             targets,
-            Some(prompt),
+            Some(prompt.clone()),
             Chosen::default(),
         ) {
             Ok(response) => {
                 self.assign_project_dot(&response.session.id, &track.project);
+                self.remember_decided(&response.session.id, &prompt, state, &work);
                 AutoStarted {
                     at,
                     session: Some(response.session.id),

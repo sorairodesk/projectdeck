@@ -61,6 +61,11 @@ web-sys = { version = "0.3", features = [
     "FilePropertyBag",
     "Headers",
     "HtmlIFrameElement",
+    # 添える画像への注釈（#263）：描く面の位置、指とマウスの操作、描き込む前の画像の読み込み。
+    "DomRect",
+    "HtmlImageElement",
+    "MouseEvent",
+    "PointerEvent",
     "HtmlInputElement",
     "Location",
     "MessageEvent",
@@ -77,8 +82,15 @@ web-sys = { version = "0.3", features = [
     "Touch",
     "TouchEvent",
     "TouchList",
+    # 画面の表示時間を測る（#243）。
+    "Performance",
     "Window",
 ] }
 
 [lints]
 workspace = true
+
+[features]
+# 画面ごとに WASM を分ける（#520）。`build.sh` が wasm-split-cli のあるときにだけ付ける。
+# 付けたビルドは wasm-split-cli を通さないと動かない（分けた画面を外から読む形になる）。
+split = []

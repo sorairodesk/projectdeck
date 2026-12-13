@@ -39,6 +39,7 @@ mod attention_stats;
 mod attention_timeout;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod clarify;
 mod cloud;
 mod costs;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
@@ -95,6 +96,7 @@ mod settings;
 mod settle;
 mod stall_watch;
 mod state;
+mod subagent_watch;
 mod thread_chat;
 mod threads;
 mod todo_notice;
@@ -103,6 +105,7 @@ mod track_order;
 mod tracks;
 mod ui_pick;
 mod vault;
+mod weekly_review;
 mod work_prs;
 mod worktree_hooks;
 
@@ -217,6 +220,8 @@ pub struct Service {
     agent_source: Arc<dyn AgentSource>,
     transcripts: Arc<TranscriptReader>,
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
+    /// 画面の表示時間の記録（`crate::perf`、#243）。
+    pub(crate) perf: Mutex<crate::perf::PerfLog>,
     workspaces: WorkspaceResolver,
     pub(crate) devices: Devices,
     pub(crate) models: DefaultModels,
@@ -278,6 +283,8 @@ pub struct Service {
     pr_notices: Mutex<merge_queue::NoticeMemory>,
     /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
     incidents: Mutex<merge_queue::Incidents>,
+    /// レビューの当たり外れの記録（`merge_queue/review_findings.rs`、#249）。
+    review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -306,6 +313,8 @@ pub struct Service {
     pub(crate) stopping: AtomicBool,
     /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
+    /// MCP の窓口で呼ばれた道具の履歴（`crate::mcp_calls`、#244）。ほかのロックを持ったまま取ってよい。
+    pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -778,6 +787,13 @@ impl Service {
             incidents: Mutex::new(merge_queue::Incidents::open(
                 data_dir.join(merge_queue::INCIDENTS_FILE),
             )),
+            perf: Mutex::new(crate::perf::PerfLog::open(
+                data_dir.join(crate::perf::PERF_FILE),
+                started,
+            )),
+            review_findings: Mutex::new(merge_queue::ReviewFindings::open(
+                data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
+            )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
@@ -791,6 +807,9 @@ impl Service {
             drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
+            mcp_calls: crate::mcp_calls::McpCalls::open(
+                data_dir.join(crate::mcp_calls::MCP_CALLS_FILE),
+            ),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
