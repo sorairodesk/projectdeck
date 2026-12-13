@@ -1613,9 +1613,11 @@ impl Service {
                     .ok_or_else(|| conflict("Track からその Issue が外れている"))?;
                 let work = work_of(&state, track, item)?.work.clone();
                 let targets = vec![
-                    BindingTarget::Work(work),
+                    BindingTarget::Work(work.clone()),
                     BindingTarget::Track(track.id.clone()),
                 ];
+                // 作業の前に決めたことは、PR が merge されたときの確かめに使う。
+                let decided_from = prompt.clone();
                 // Deck での進め方（Ready にする、待つあいだはターンを終えてよい）を添える。
                 let prompt = format!("{prompt}\n\n{}", super::merge_queue::WORK_GUIDE);
                 let response = self.start_new_on(
@@ -1632,6 +1634,7 @@ impl Service {
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);
                 }
+                self.remember_decided(&response.session.id, &decided_from, &state, &work);
                 Ok(done(json!({ "session": response.session.id })))
             }
             DotWrite::SendMessage { session, text } => {
