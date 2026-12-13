@@ -132,6 +132,14 @@ pub trait MergeQueueGitHub: Send + Sync {
     /// GitHub の自動マージを付ける（squash。`.github/workflows/auto-merge.yml` と同じ）か外す。衝突した
     /// PR を止めて、直ったら戻すときだけ使う。
     fn set_auto_merge(&self, repo: &RepoRef, number: u32, on: bool) -> Result<(), SourceError>;
+    /// Issue の本文（なければ空）。PR の作業の Issue に書いた完了の条件を読むときだけ使う。
+    fn issue_body(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError>;
+}
+
+#[derive(Deserialize)]
+struct ApiIssueBody {
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -354,6 +362,12 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
 }
 
 impl MergeQueueGitHub for GitHubMergeQueue {
+    fn issue_body(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError> {
+        let issue: ApiIssueBody =
+            self.read(repo, &format!("{}/issues/{number}", repo_path(repo)))?;
+        Ok(issue.body.unwrap_or_default())
+    }
+
     fn pr(&self, repo: &RepoRef, number: u32) -> Result<QueuePr, SourceError> {
         let pr: ApiPr = self.read(repo, &format!("{}/pulls/{number}", repo_path(repo)))?;
         Ok(queue_pr(pr, repo))

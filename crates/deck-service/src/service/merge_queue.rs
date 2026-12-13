@@ -862,6 +862,7 @@ pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
 mod catch_up;
 mod conflicts;
 mod deps;
+mod done_checks;
 mod gate;
 pub(super) use gate::adopted as adopted_column;
 mod prechecks;
