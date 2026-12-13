@@ -137,6 +137,29 @@ pub struct TraceSpan {
     /// 失敗の短い説明（ターンの終わり方など）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Claude Code 自身のトレース（OpenTelemetry）から分かった細かいこと（#524）。届いていなければない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<SpanDetail>,
+}
+
+/// Claude Code 自身のトレースから分かった、1つの呼び出しの細かいこと（#524）。
+///
+/// Claude Code がお試し版のトレース（`claude_code.llm_request`・`claude_code.tool` など）を Deck へ
+/// 送ったときだけある。権限の確認で待った長さは、届けば [`TraceSpan::waited_ms`] をこちらの値にする。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SpanDetail {
+    /// LLM の呼び出しで、要求を出してから最初の応答が届くまで（ミリ秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u32>,
+    /// LLM の呼び出しで、再試行を含めて要求を出した回数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    /// 失敗の種類（`server_overload`・`api_timeout`・`ShellError` など）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_class: Option<String>,
+    /// ツールが実際に動いた長さ（権限の確認の待ちを除く、ミリ秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ms: Option<u32>,
 }
 
 impl TraceSpan {
@@ -241,12 +264,19 @@ mod tests {
             tokens: None,
             waited_ms: Some(5_100),
             error: Some("ツールが失敗を返した".into()),
+            detail: Some(SpanDetail {
+                run_ms: Some(1_200),
+                error_class: Some("ShellError".into()),
+                ..SpanDetail::default()
+            }),
         };
         let value = serde_json::to_value(&span).unwrap();
         assert_eq!(value["kind"], "tool");
         assert_eq!(value["status"], "error");
         assert_eq!(value["waited_ms"], 5_100);
         assert!(value.get("tokens").is_none());
+        assert_eq!(value["detail"]["run_ms"], 1_200);
+        assert!(value["detail"].get("ttft_ms").is_none());
         assert_eq!(serde_json::from_value::<TraceSpan>(value).unwrap(), span);
 
         let query: SpanQuery =

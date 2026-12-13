@@ -309,6 +309,8 @@ const GH_TOKEN_VARS: [&str; 2] = ["GH_TOKEN", "GITHUB_TOKEN"];
 pub struct ProcessCliLauncher {
     pub program: PathBuf,
     pub ssh_program: PathBuf,
+    /// Claude Code 自身のトレースの送り先（#524）。サービスの PC で動かすセッションにだけ渡す。
+    pub trace_export: Option<crate::otel::TraceExport>,
 }
 
 impl Default for ProcessCliLauncher {
@@ -316,17 +318,37 @@ impl Default for ProcessCliLauncher {
         Self {
             program: PathBuf::from("claude"),
             ssh_program: PathBuf::from("ssh"),
+            trace_export: None,
         }
     }
 }
 
 impl ProcessCliLauncher {
+    /// Claude Code 自身のトレースを `export` へ送らせる（#524）。
+    pub fn with_trace_export(mut self, export: crate::otel::TraceExport) -> Self {
+        self.trace_export = Some(export);
+        self
+    }
+
     fn command(&self, spec: &LaunchSpec) -> Result<Command, AgentError> {
         let Some(remote) = &spec.remote else {
             let mut command = Command::new(&self.program);
             command.args(claude_args(spec)?).current_dir(&spec.cwd);
             for (key, value) in DECK_ENV {
                 command.env(key, value);
+            }
+            // 記録のセッションは、新しく付ける ID か、続けるセッションの ID。
+            let session = match &spec.start {
+                StartFrom::Resume(id) => Some(id),
+                StartFrom::New | StartFrom::Fork(_) => spec.session_id.as_ref(),
+            };
+            if let (Some(export), Some(session)) = (&self.trace_export, session) {
+                // サービスの環境にある見出しは、Claude Code が traces の見出しに足して送るので外す
+                // （利用者のコレクターの鍵を Deck へ送らせない）。
+                for key in crate::otel::INHERITED_HEADERS {
+                    command.env_remove(key);
+                }
+                command.envs(crate::otel::trace_env(export, session));
             }
             // `gh` のアカウントのフォルダを渡すときは、サービスの環境のトークンを外す。あると、セッションの
             // 中の `gh` がフォルダのログインでなくトークンのアカウントを使うため。
@@ -591,6 +613,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let launcher = ProcessCliLauncher {
             program: missing.clone(),
             ssh_program: PathBuf::from("ssh"),
+            trace_export: None,
         };
         let shown = |spec: &LaunchSpec| match launcher.launch(&LaunchSpec {
             session_id: Some(SessionId("new-id".into())),
@@ -810,6 +833,59 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
     }
 
     #[test]
+    fn trace_export_goes_only_to_local_sessions_with_their_own_key() {
+        let dir = TempDir::new();
+        let export = crate::otel::TraceExport {
+            endpoint: "http://127.0.0.1:40123/v1/traces".into(),
+            secret: b"secret".to_vec(),
+        };
+        let launcher = ProcessCliLauncher::default().with_trace_export(export.clone());
+        let header_of = |spec: &LaunchSpec| -> Option<String> {
+            let command = launcher.command(spec).unwrap();
+            command
+                .get_envs()
+                .find(|(key, _)| *key == "OTEL_EXPORTER_OTLP_TRACES_HEADERS")
+                .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()))
+        };
+        let mut spec = remote_spec(dir.path(), Path::new("/c"));
+        spec.session_id = Some(SessionId("new-id".into()));
+        // 別の端末の `claude` からは、サービスの PC の中だけのポートに届かない。
+        assert_eq!(header_of(&spec), None);
+        spec.remote = None;
+        let token = |id: &str| crate::otel::trace_token(b"secret", &SessionId(id.into()));
+        assert_eq!(
+            header_of(&spec),
+            Some(format!("x-deck-trace=new-id.{}", token("new-id")))
+        );
+        // 続けるときは続けるセッションの鍵、fork は新しいセッションの鍵。
+        spec.start = StartFrom::Resume(SessionId("old-id".into()));
+        assert_eq!(
+            header_of(&spec),
+            Some(format!("x-deck-trace=old-id.{}", token("old-id")))
+        );
+        spec.start = StartFrom::Fork(SessionId("old-id".into()));
+        assert_eq!(
+            header_of(&spec),
+            Some(format!("x-deck-trace=new-id.{}", token("new-id")))
+        );
+        // サービスの環境の共通の見出しは外す。
+        assert!(
+            launcher
+                .command(&spec)
+                .unwrap()
+                .get_envs()
+                .any(|(key, value)| key == "OTEL_EXPORTER_OTLP_HEADERS" && value.is_none())
+        );
+        // 送り先がなければ何も足さない。
+        let plain = ProcessCliLauncher::default().command(&spec).unwrap();
+        assert!(
+            plain
+                .get_envs()
+                .all(|(key, _)| !key.to_string_lossy().starts_with("OTEL_"))
+        );
+    }
+
+    #[test]
     fn shell_quote_survives_quotes_and_spaces() {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
@@ -824,6 +900,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let launcher = ProcessCliLauncher {
             program: PathBuf::from("/nonexistent/claude"),
             ssh_program: script(dir.path(), "ssh", FAKE_SSH),
+            trace_export: None,
         };
         let spec = remote_spec(&cwd, &printer);
         let CliChild {
@@ -854,6 +931,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         let launcher = ProcessCliLauncher {
             program: PathBuf::from("/nonexistent/claude"),
             ssh_program: script(dir.path(), "ssh", FAKE_SSH),
+            trace_export: None,
         };
         // 開いているポートなら、待たずに起動する。
         let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

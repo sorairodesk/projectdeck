@@ -148,6 +148,7 @@ impl Tracer {
             tokens: None,
             waited_ms: None,
             error: None,
+            detail: None,
         }
     }
 

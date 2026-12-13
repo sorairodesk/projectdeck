@@ -387,6 +387,7 @@ mod tests {
             tokens: None,
             waited_ms: None,
             error: None,
+            detail: None,
         }
     }
 
