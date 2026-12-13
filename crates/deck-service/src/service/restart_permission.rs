@@ -4,13 +4,18 @@
 //! 返す。サービスを再起動するとプロセスがなくなるので、開いていた確認には答えられない。前は黙って
 //! 取り下げていたので、判断待ちが理由もなく消えたように見えた。
 //!
-//! 起動のときに（`Service::forget_owned_processes`）、開いていた確認を失効（`superseded`）で閉じ、
-//! 代わりに「作業を再開するか」の判断待ちを出す（`replaces` が前の確認を指す）。再開を選ぶと、同じ
+//! サービスを止めるとき（`Service::shutdown`、プロセスを閉じる前）に、開いていた確認を失効
+//! （`superseded`）で閉じ、代わりに「作業を再開するか」の判断待ちを出す（`replaces` が前の確認を指す）。
+//! 落ちたとき（SIGKILL など）は止めるときの処理が走らないので、次の起動のとき
+//! （`Service::forget_owned_processes`）に同じことをする。再開を選ぶと、同じ
 //! 会話を `--resume` で起こし直し、止まったことを知らせる。続きに同じ操作が要れば、CLI がもう一度
 //! 確認を出す。セッションがほかの道（利用者が送った、dot が続きを頼んだ）で起き直したら、この判断待ちは
 //! 失効で閉じる。
 //!
-//! 統括 dot が見ている作業は、dot が続きを頼む（`report_interrupted_workers`）ので出し直さない。
+//! 統括 dot が見ている作業でも出し直す。dot には止まったことだけを知らせ（`record_interrupted_workers`
+//! が手すきの作業と同じに数える）、続きは頼まない。前は dot に任せて出し直さなかったが、dot が起きて
+//! いないと判断待ちが出ないまま止まっていた。dot がその作業に送って起き直したら、上のとおり判断待ちは
+//! 失効で閉じる。
 //!
 //! 判断待ちの ID は `restart-perm:<前の確認の ID>` にする。
 
@@ -26,6 +31,14 @@ pub(super) const OPTIONS: [&str; 2] = [
     "作業を再開する（必要ならもう一度確認が出ます）",
     "このままにする",
 ];
+
+/// 確認を出したプロセスが止まると答えられなくなる、開いている権限の確認か。dot の書き込みの承認待ちは
+/// CLI のプロセスを待たないので、再起動しても残す。
+pub(super) fn lost_on_restart(item: &AttentionItem) -> bool {
+    item.kind == AttentionKind::Permission
+        && item.status == AttentionStatus::Open
+        && !is_dot_write(&item.id)
+}
 
 pub(crate) fn is_restart_ask(id: &AttentionId) -> bool {
     id.0.starts_with(PREFIX)
@@ -103,6 +116,55 @@ fn resume_text(item: &AttentionItem) -> String {
 }
 
 impl Service {
+    /// 答えられなくなった権限の確認 `item` を失効で閉じ、`reissue` なら代わりに再開の判断待ちを出す。
+    /// 閉じるのと出し直すのは1つにまとめて記録する（間で落ちて判断待ちが消えないように）。
+    pub(super) fn supersede_lost_permission(
+        &self,
+        inner: &mut Inner,
+        now: Timestamp,
+        item: &AttentionItem,
+        reissue: bool,
+    ) -> Result<(), StoreError> {
+        let resolved = AttentionResolved {
+            id: item.id.clone(),
+            status: AttentionStatus::Dismissed,
+            answer: None,
+            resolved_at: now,
+            resolution: Some(AttentionResolution::Superseded),
+        };
+        let mut events = vec![DeckEvent::AttentionResolved(resolved)];
+        if reissue {
+            events.push(DeckEvent::AttentionOpened(reissued(item, now)));
+        }
+        self.record_all(inner, now, events)
+    }
+
+    /// サービスを止める前に、持っているセッションの開いている権限の確認を閉じ、再開の判断待ちを出す。
+    /// プロセスを閉じると確認は理由なしで取り下がり、次の起動で出し直せなくなるので、閉じる前に呼ぶ。
+    pub(super) fn supersede_permissions_on_stop(&self, held: &[SessionId]) {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let Ok(state) = inner.store.state() else {
+            return;
+        };
+        for item in state.open_attention {
+            let mine = item.session.as_ref().is_some_and(|id| held.contains(id));
+            if !mine || !lost_on_restart(&item) {
+                continue;
+            }
+            let live = state
+                .sessions
+                .iter()
+                .any(|s| item.session.as_ref() == Some(&s.id) && !is_ended(s.state));
+            if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {
+                eprintln!(
+                    "deck-service: {} を再起動で答えられなくなった確認として閉じられない: {error}",
+                    item.id
+                );
+            }
+        }
+    }
+
     /// 再開の判断待ちの答えを返す。再開を選んでいれば、セッションを起こし直して知らせる。
     /// `runtime` のロックを持ったまま呼ぶ。
     pub(super) fn deliver_restart_answer(
