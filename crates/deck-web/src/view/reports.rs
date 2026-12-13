@@ -191,9 +191,15 @@ fn item_view(
                 .filter(|_| repeated)
                 .and_then(|thread| reports::thread_title(history, thread));
             let text = reports::without_repeated_title(&line.text, title).to_owned();
+            // 報告の行には、書いた人（名乗り）を出す。名乗りのない投稿はそう書く（#373）。
+            let author = (line.kind == HistoryLineKind::Post).then(|| {
+                let name = line.author.clone().unwrap_or_else(|| "名乗りなし".to_owned());
+                view! { <span class="history-author" class:weak=line.author.is_none()>{name}</span> }
+            });
             let body = view! {
                 <span class="history-time">{time}</span>
                 <span class="chip">{label}</span>
+                {author}
                 <span class="history-text">{text}</span>
             };
             let row = match target {
