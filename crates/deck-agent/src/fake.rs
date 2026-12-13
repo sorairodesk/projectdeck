@@ -357,6 +357,19 @@ impl FakePrReviewer {
             PrVerdict {
                 pass: false,
                 reason: reason.to_string(),
+                test_ideas: None,
+            },
+        );
+    }
+
+    /// `number` の PR を通し、テストの案を返す。
+    pub fn suggest_tests(&self, number: u32, ideas: &str) {
+        self.state().verdicts.insert(
+            number,
+            PrVerdict {
+                pass: true,
+                reason: "問題は見当たらない".into(),
+                test_ideas: Some(ideas.to_string()),
             },
         );
     }
@@ -390,6 +403,7 @@ impl PrReviewer for FakePrReviewer {
             .unwrap_or_else(|| PrVerdict {
                 pass: true,
                 reason: "問題は見当たらない".into(),
+                test_ideas: None,
             }))
     }
 }
