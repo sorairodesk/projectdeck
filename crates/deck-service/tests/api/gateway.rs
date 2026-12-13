@@ -200,18 +200,21 @@ async fn agents_reach_only_the_work_sessions_of_adopted_issues() {
     let _dir = enable_cloud(&h);
     let app = cloud_router(h.service.clone());
     let muse = agent_token(&h, "muse").await;
-    // 「採用」の Issue（#1）の作業セッションと、ラベルのない Issue（#2）の作業セッション。
-    h.works.lock().unwrap().works.push(WorkSummary {
-        outside_author: None,
-        triage: None,
-        tags: Vec::new(),
-        ..work_summary(2, Column::Todo)
-    });
+    // 利用者が採用した（Todo に上げた）Track の Issue（#1）の作業セッションと、Idea の Track の Issue
+    // （#2）の作業セッション。拾う条件は Track の列で、GitHub のラベルは見ない（#1 にはなく、#2 にはある）。
+    h.works.lock().unwrap().works[0].tags.clear();
+    h.works
+        .lock()
+        .unwrap()
+        .works
+        .push(work_summary(2, Column::Todo));
     let adopted = h.start(SessionRole::Work, "w1").await.session.id;
     bind_work(&h, &adopted, 1, "b1").await;
     let plain = h.start(SessionRole::Work, "w2").await.session.id;
     bind_work(&h, &plain, 2, "b2").await;
     h.service.poll_works().unwrap();
+    let track = card_of(&h.state().await, 1).track.id.0;
+    adopt(&h, &track, "adopt").await;
 
     let send =
         |session: &SessionId, text: &str| serde_json::json!({ "session": session.0, "text": text });

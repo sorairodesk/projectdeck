@@ -7,8 +7,8 @@
 //!   なく、終わっていない作業のセッションがなく、クラウドで作業する印もないもの。自動で始める Track と
 //!   順番を待つ Track は、Deck が始める（`track_order.rs`）。Idea のまま、ラベルだけ付いた Issue は
 //!   対象にしない。
-//! - dot が承認なしで始められるものだけを知らせる。つないだ Issue に「採用」ラベル（`pickup_label`）が
-//!   あり、企画の作業の開始の承認が「自動」か、「使っていいよ」が ON のとき。承認が要るなら知らせない
+//! - dot が承認なしで始められるものだけを知らせる。Issue をつないでいて（採用した Track の Issue は
+//!   承認なしに始められる。`adopted_work`）、企画の作業の開始の承認が「自動」か、「使っていいよ」が ON のとき。承認が要るなら知らせない
 //!   （起こすたびに判断待ちを開かない）。
 //! - 前の知らせがまだ dot に届かずにたまっていれば、新しい知らせを積まない。
 //! - 同じ Track は、知らせてから [`REMIND_SECS`] 秒たつまで知らせ直さない。Todo から出た Track の印は
@@ -32,7 +32,7 @@ use deck_api::{
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
-use super::dot_writes::{picked_up, starts_without_approval};
+use super::dot_writes::{adopted_work, starts_without_approval};
 use super::{Service, is_ended, lock, tracks};
 use crate::coordinator::coordinator_id;
 
@@ -132,8 +132,6 @@ impl TodoNotices {
 
 /// Track から見た、Deck の外の条件。
 struct Outside<'a> {
-    /// bot が拾ってよい Issue の印のラベル。
-    label: &'a str,
     /// クラウドで作業する印のある Track。
     cloud: &'a dyn Fn(&TrackId) -> bool,
 }
@@ -154,7 +152,7 @@ fn waiting_tracks<'s>(
     by_project
 }
 
-/// 作業の始まっていない Todo の Track で、dot がラベルの承認なしに始められるものか。
+/// 作業の始まっていない Todo の Track で、dot が承認なしに始められる Issue をつないでいるものか。
 fn waiting(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     if track.column != Column::Todo
         || track.archived_at.is_some()
@@ -164,7 +162,7 @@ fn waiting(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     {
         return false;
     }
-    if adopted_issues(track, state, outside.label).is_empty() {
+    if adopted_issues(track, state).is_empty() {
         return false;
     }
     let sessions = tracks::track_session_ids(track, &state.bindings);
@@ -173,8 +171,9 @@ fn waiting(track: &Track, state: &StoredState, outside: &Outside<'_>) -> bool {
     })
 }
 
-/// Track の Issue のうち、承認のラベルが付いているものの番号。
-fn adopted_issues(track: &Track, state: &StoredState, label: &str) -> Vec<u32> {
+/// Track の Issue のうち、採用しているもの（[`adopted_work`]）の番号。同じ Issue を Idea の Track にも
+/// つないでいれば載せない。
+fn adopted_issues(track: &Track, state: &StoredState) -> Vec<u32> {
     track
         .links
         .iter()
@@ -185,15 +184,15 @@ fn adopted_issues(track: &Track, state: &StoredState, label: &str) -> Vec<u32> {
                     repo: item.repo().clone(),
                     issue: item.number(),
                 };
-                picked_up(state, &work, label).then_some(item.number().0)
+                adopted_work(state, &work).then_some(item.number().0)
             }
             TrackItem::Pr(_) | TrackItem::Doc(_) => None,
         })
         .collect()
 }
 
-/// 送る知らせの本文。Track ごとに、承認のラベルが付いた Issue の番号を添える（付いていない Issue で
-/// 始めると、また承認待ちになるため）。
+/// 送る知らせの本文。Track ごとに、採用している Issue の番号を添える（ほかの Issue で始めると、また
+/// 承認待ちになるため）。
 fn notice_text(tracks: &[(&Track, Vec<u32>)], more: usize) -> String {
     let mut lines = vec![format!(
         "{TODO_NOTICE}作業の始まっていない Todo の Track が {} 件あります。",
@@ -227,7 +226,6 @@ impl Service {
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
         let waiting = self.waiting_todo(&state);
-        let label = self.pickup_label();
         let busy = self.busy_workers(&state);
         let go_ahead = self.devices.go_ahead();
         let dots: HashSet<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
@@ -241,7 +239,7 @@ impl Service {
             let mut notices = lock(&self.todo_notices);
             let before = (notices.file.tracks.len(), notices.file.sent.len());
             // Todo から出た Track の印は消す（また Todo に入れば知らせる）。知らせる条件から一時的に
-            // 外れただけ（ラベルが読めない間や、作業が始まってすぐ止まった間）の Track は、印を残して
+            // 外れただけ（Issue を付け替えている間や、作業が始まってすぐ止まった間）の Track は、印を残して
             // 6時間の間隔を守る。
             let in_todo: HashSet<&TrackId> = state
                 .tracks
@@ -290,7 +288,7 @@ impl Service {
                 changed = true;
                 let listed: Vec<(&Track, Vec<u32>)> = now_tracks
                     .iter()
-                    .map(|t| (*t, adopted_issues(t, &state, &label)))
+                    .map(|t| (*t, adopted_issues(t, &state)))
                     .collect();
                 sent.push((dot, notice_text(&listed, rest.len())));
             }
@@ -309,12 +307,8 @@ impl Service {
         &self,
         state: &'s StoredState,
     ) -> BTreeMap<&'s ProjectId, Vec<&'s Track>> {
-        let label = self.pickup_label();
         let cloud = |id: &TrackId| self.cloud_thread(id).is_some();
-        let outside = Outside {
-            label: &label,
-            cloud: &cloud,
-        };
+        let outside = Outside { cloud: &cloud };
         waiting_tracks(state, &outside)
     }
 
@@ -371,7 +365,7 @@ mod tests {
         }
     }
 
-    fn adopted(issue: u32, label: &str) -> deck_api::WorkSummary {
+    fn work(issue: u32, label: &str) -> deck_api::WorkSummary {
         deck_api::WorkSummary {
             outside_author: None,
             triage: None,
@@ -398,6 +392,9 @@ mod tests {
         archived.archived_at = Some(at(5));
         let mut ordered = track("ordered", Column::Todo, None, 2);
         ordered.after = vec![TrackId("x".into())];
+        // Issue をつないでいない Track は、始める作業がない。
+        let mut unlinked = track("unlinked", Column::Todo, None, 9);
+        unlinked.links.clear();
         let state = StoredState {
             tracks: vec![
                 track("idea", Column::Idea, None, 3),
@@ -407,43 +404,45 @@ mod tests {
                 track("wip", Column::InProgress, None, 8),
                 archived,
                 ordered,
-                track("unlabelled", Column::Todo, None, 9),
+                unlinked,
+                track("unlabelled", Column::Todo, None, 11),
                 track("cloud", Column::Todo, None, 10),
             ],
+            // 拾う条件は Track の列で、GitHub のラベルは見ない。
             works: [1, 2, 3, 4, 6, 7, 8, 10]
                 .into_iter()
-                .map(|issue| adopted(issue, "採用"))
-                .chain([adopted(9, "Idea")])
+                .map(|issue| work(issue, "採用"))
+                .chain([work(11, "Idea")])
                 .collect(),
             ..StoredState::default()
         };
         let cloud = |id: &TrackId| id.0 == "cloud";
-        let outside = Outside {
-            label: "採用",
-            cloud: &cloud,
-        };
+        let outside = Outside { cloud: &cloud };
         let waiting = waiting_tracks(&state, &outside);
         let ids: Vec<&str> = waiting[&ProjectId("p".into())]
             .iter()
             .map(|t| t.id.0.as_str())
             .collect();
-        assert_eq!(ids, ["p1", "p2", "old"]);
+        assert_eq!(ids, ["p1", "p2", "old", "unlabelled"]);
     }
 
     #[test]
     fn the_notice_names_each_track_and_the_rest() {
         let mut a = track("a", Column::Todo, None, 12);
-        // ラベルのない Issue（#13）は知らせに載せない。
+        // Idea の Track にもつないだ Issue（#13）は知らせに載せない（そこから始めると承認待ちになる）。
         let mut extra = a.links[0].clone();
         if let TrackItem::Issue(item) = &mut extra.item {
             *item = GitHubItem::new(item.repo().clone(), IssueNumber(13));
         }
-        a.links.push(extra);
+        a.links.push(extra.clone());
+        let mut idea = track("idea", Column::Idea, None, 14);
+        idea.links = vec![extra];
         let state = StoredState {
-            works: vec![adopted(12, "採用"), adopted(13, "Idea")],
+            tracks: vec![a.clone(), idea],
+            works: vec![work(12, "Idea"), work(13, "採用")],
             ..StoredState::default()
         };
-        let issues = adopted_issues(&a, &state, "採用");
+        let issues = adopted_issues(&a, &state);
         assert_eq!(issues, [12]);
         let text = notice_text(&[(&a, issues)], 2);
         assert!(text.starts_with(TODO_NOTICE), "{text}");
