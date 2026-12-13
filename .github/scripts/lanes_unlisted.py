@@ -13,7 +13,8 @@
   `crates/x/` を、その表の範囲の頭に付ける。「（リポジトリの直下の）」が続くものと `crates/` で
   始まるものは、リポジトリの直下からの道のりのまま読む。
 - `**` で終わる範囲は、そのフォルダの中をすべて含む。
-- `x.rs` は、同じ名前のフォルダ `x/` の中も含む。
+- `x.rs` は、同じ名前のフォルダ `x/` の中も含む。ただし `x/` の中のほかのファイルを表が書いているとき
+  （`src/service.rs` と `src/service/`）は含めない。
 - deck-web では、`src/x.rs` を書くと対の `src/view/x.rs` も含む。
 - deck-service の `tests/api/<名前>.rs` は、`src` の中に同じ名前のファイルが表にあれば含む。
 
@@ -98,9 +99,29 @@ def expand(entries: list[str]) -> list[str]:
     return out
 
 
+def shared_folders(entries: list[str]) -> set[str]:
+    """表がほかのファイルを書いているフォルダ。`x.rs` の決まりでは、このフォルダは `x.rs` に含めない。
+
+    例：`src/service.rs` を書いても、`src/service/` にはほかの区画のファイルが並ぶので、
+    `src/service/` の中の表にないファイルは「載っていない」とする。
+    """
+    folders = {e[:-3] + "/" for e in entries if e.endswith(".rs")}
+    return {d for d in folders if any(e.startswith(d) for e in entries)}
+
+
 def unlisted(files: list[str], entries: list[str]) -> list[str]:
     entries = expand(entries)
-    return [f for f in files if not any(covered_by(f, e) for e in entries)]
+    shared = shared_folders(entries)
+
+    def covered(path: str) -> bool:
+        for entry in entries:
+            if entry.endswith(".rs") and entry[:-3] + "/" in shared and path != entry:
+                continue
+            if covered_by(path, entry):
+                return True
+        return False
+
+    return [f for f in files if not covered(f)]
 
 
 def tracked() -> list[str]:
