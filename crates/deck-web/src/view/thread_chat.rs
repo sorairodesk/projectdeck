@@ -256,7 +256,9 @@ fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl Int
                     });
                 }
                 Err(failure) => {
-                    error.try_set(Some(failure.to_string()));
+                    error.try_set(Some(format!(
+                        "返信を残せませんでした：{failure}。書いた文は欄に残っています。"
+                    )));
                 }
             }
             busy.try_set(false);
@@ -326,7 +328,9 @@ fn ThreadComposer(
                     sent.try_update(|n| *n = n.wrapping_add(1));
                 }
                 Err(failure) => {
-                    error.try_set(Some(failure.to_string()));
+                    error.try_set(Some(format!(
+                        "送れませんでした：{failure}。書いた文は欄に残っています。"
+                    )));
                 }
             }
             busy.try_set(false);
