@@ -20,7 +20,8 @@ cd "$(dirname "$0")/../.."
 
 # WASM の予算。wasm-bindgen を通す前の deck_web.wasm を gzip -9 にした大きさで見る（配る本文は
 # wasm-bindgen が飾りの節を落とすので、これより少し小さい）。増えたら、何が増やしたかを確かめてから上げる。
-wasm_budget=1800000
+# 1800000 → 1810000：検索の質の記録（#218）で約 3 KB 増えた（打った語を1回の検索にまとめる処理と送信）。
+wasm_budget=1810000
 
 build_wasm() {
     # 引数は cargo build に足すもの（分ける時の --features split）。
