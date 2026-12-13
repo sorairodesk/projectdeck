@@ -48,7 +48,7 @@ async fn searches_are_recorded_and_counted() {
     assert_eq!(vault.surfaces.len(), 1);
     assert!(vault.zero_hit_queries.is_empty());
 
-    for bad in ["days=0", "days=91", "surface=palette"] {
+    for bad in ["days=0", "days=91", "surface=web"] {
         let path = format!("{}?{bad}", search_log_paths::SEARCH_STATS);
         assert_eq!(
             h.get(&path).await.status(),
