@@ -710,7 +710,11 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
     fn a_service_started_inside_claude_code_still_marks_its_child() {
         let dir = TempDir::new();
         let launcher =
-            ProcessCliLauncher::default().with_program(script(dir.path(), "claude", PRINTER));
+            ProcessCliLauncher::default().with_program(script(
+            dir.path(),
+            "claude",
+            r#"printf '%s\n' "$CLAUDE_CODE_ENTRYPOINT" "${CLAUDECODE-unset}" "${ORCA_TOKEN-unset}""#,
+        ));
         let spec = LaunchSpec {
             session_id: Some(SessionId("new-id".into())),
             ..LaunchSpec::work(dir.path())
@@ -748,7 +752,7 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             .lines()
             .map(String::from)
             .collect();
-        assert_eq!(lines[1], "project-deck", "{lines:?}");
+        assert_eq!(lines, ["project-deck", "unset", "unset"]);
     }
 
     /// 別の端末で動く作業用のセッションには、サービスの PC のプラグインのフォルダを渡さない（#292）。

@@ -387,20 +387,27 @@ fn a_queued_turn_that_ends_with_only_a_result_still_gets_a_span() {
 
 #[test]
 fn a_turn_without_a_result_closes_its_open_calls_when_the_next_turn_starts() {
+    let state = |state: &str| json!({ "type": "system", "subtype": "session_state_changed", "state": state });
     let mut machine = machine();
     let mut spans = machine
-        .send("調べて", &[], TurnId("turn-1".into()), at(0))
+        .send("1つ目", &[], TurnId("turn-1".into()), at(0))
         .unwrap()
         .1
         .spans;
+    let (queued, _) = machine
+        .send("2つ目", &[], TurnId("turn-2".into()), at(500))
+        .unwrap();
+    assert!(queued);
+    spans.extend(feed(&mut machine, 1_000, result_line()));
+    // 次の発言のターンが始まり、サブエージェントの中でコマンドが動く。
     spans.extend(feed(
         &mut machine,
-        1_000,
+        2_000,
         assistant("msg_A", None, tool_use("toolu_task", "Task"), 5),
     ));
     spans.extend(feed(
         &mut machine,
-        2_000,
+        3_000,
         assistant(
             "msg_S",
             Some("toolu_task"),
@@ -408,30 +415,53 @@ fn a_turn_without_a_result_closes_its_open_calls_when_the_next_turn_starts() {
             5,
         ),
     ));
-    // 結果が届かないまま、CLI が次の発言を受け付けるようになった（#562）。
-    machine.turns.clear();
-    machine.session.state = SessionState::Idle;
+    // CLI は 2つ目を1つ目の結果に含めて待機に戻り、2つ目の結果は届かない（#562）。
+    spans.extend(feed(&mut machine, 4_000, state("idle")));
     let (queued, out) = machine
-        .send("続けて", &[], TurnId("turn-2".into()), at(9_000))
+        .send("3つ目", &[], TurnId("turn-3".into()), at(9_000))
         .unwrap();
     assert!(!queued);
     spans.extend(out.spans);
 
     let error = Some("ターンの結果が届かなかった");
-    for id in ["toolu_task", "toolu_bash", "turn-1"] {
+    for id in ["toolu_task", "toolu_bash", "turn-2"] {
         let span = last(&spans, id);
         assert_eq!(span.status, SpanStatus::Error, "{id}");
         assert_eq!(span.error.as_deref(), error, "{id}");
-        assert_eq!(
-            span.started_ms + i64::from(span.duration_ms.unwrap()) - T0,
-            9_000,
-            "{id}"
-        );
+        let end = span.started_ms + i64::from(span.duration_ms.unwrap()) - T0;
+        assert_eq!(end, 9_000, "{id}");
     }
     assert_eq!(last(&spans, "llm:msg_S").status, SpanStatus::Ok);
-    let next = last(&spans, "turn-2");
-    assert_eq!(next.status, SpanStatus::Running);
+    assert_eq!(last(&spans, "turn-3").status, SpanStatus::Running);
+
+    // 前のターンの行が遅れて届いても、新しいターンの下に開き直さない。
+    let late = feed(
+        &mut machine,
+        9_500,
+        assistant(
+            "msg_S",
+            Some("toolu_task"),
+            tool_use("toolu_bash", "Bash"),
+            5,
+        ),
+    );
+    assert!(
+        late.iter()
+            .all(|s| s.status != SpanStatus::Running && s.turn_id != Some(TurnId("turn-3".into()))),
+        "{late:?}"
+    );
+    let late = feed(
+        &mut machine,
+        9_600,
+        tool_result("toolu_bash", Some("toolu_task"), false),
+    );
+    assert!(late.iter().all(|s| s.span_id != "toolu_bash"), "{late:?}");
     // 次のターンでは、前のターンのツールを開いたまま持ち越さない。
     let spans = machine.exit(Some(0), at(10_000)).spans;
-    assert!(spans.iter().all(|s| s.span_id != "toolu_task"), "{spans:?}");
+    assert!(
+        spans
+            .iter()
+            .all(|s| s.span_id != "toolu_task" && s.span_id != "toolu_bash"),
+        "{spans:?}"
+    );
 }
