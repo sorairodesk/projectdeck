@@ -274,6 +274,10 @@ pub trait AgentRuntime: Send {
     /// 前に呼んでから届いた出来事を、届いた順に取り出す。呼ぶ間隔は deck-service が決める
     /// （途中経過をまとめる間隔もこれで決まる）。記録の時刻は deck-service が `commit` に渡す時刻になる。
     fn drain_events(&mut self) -> Vec<DeckEvent>;
+    /// 前に呼んでから届いた実行の記録（スパン、#160）。出来事とは別に保存する。記録を作らない実装は空。
+    fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        Vec::new()
+    }
     /// 子プロセスが動いているセッションと、起こす順番を待っているセッション（終わったものは含まない）。
     /// 待機中のセッションは出来事を出さないので、deck-service はこの一覧と
     /// [`AgentRuntime::parked_sessions`] を定期的に観測して `freshness` を保つ。

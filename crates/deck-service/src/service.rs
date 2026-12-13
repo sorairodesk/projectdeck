@@ -97,6 +97,7 @@ mod state;
 mod thread_chat;
 mod threads;
 mod todo_notice;
+mod traces;
 mod track_order;
 mod tracks;
 mod ui_pick;
@@ -675,7 +676,8 @@ fn policy_summary(item: &AttentionItem, answer: Option<&AttentionAnswer>) -> Str
 impl Service {
     /// 起動する。前の実行が持っていた子プロセスはもうないので、そのセッションは未確認に戻し、
     /// 答えられなくなった権限の確認は閉じる。
-    pub fn new(deps: Deps) -> Result<Self, StoreError> {
+    pub fn new(mut deps: Deps) -> Result<Self, StoreError> {
+        traces::interrupt_leftover_spans(deps.store.as_mut());
         let data_dir = deps
             .reports_dir
             .parent()
@@ -1038,6 +1040,7 @@ impl Service {
             }
         }
         self.record_events(&events);
+        self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // dot が始めた作業の節目を、その dot に知らせる。

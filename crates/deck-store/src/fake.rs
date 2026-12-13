@@ -15,7 +15,8 @@ use crate::{
     AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
     IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
-    SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope, UiPickStore,
+    SendQueueStore, SpanFilter, StoreError, StoreWrite, StoredState, TimelineScope, TraceStore,
+    UiPickStore, span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -47,6 +48,8 @@ pub struct MemoryStore {
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
     restart_handlings: HashMap<SessionId, deck_api::RestartHandling>,
+    /// 足した順。同じ（セッション、`span_id`）は置き換える。
+    spans: Vec<deck_api::TraceSpan>,
 }
 
 impl MemoryStore {
@@ -362,6 +365,109 @@ impl BoardSyncStore for MemoryStore {
         entry.next_at = next_at;
         entry.last_error = Some(error.to_owned());
         Ok(true)
+    }
+}
+
+impl TraceStore for MemoryStore {
+    fn put_spans(&mut self, spans: &[deck_api::TraceSpan]) -> Result<(), StoreError> {
+        for span in spans {
+            match self
+                .spans
+                .iter_mut()
+                .find(|s| s.session == span.session && s.span_id == span.span_id)
+            {
+                Some(kept) => {
+                    if span_replaces(kept, span) {
+                        *kept = span.clone();
+                    }
+                }
+                None => self.spans.push(span.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    fn session_spans(
+        &self,
+        session: &SessionId,
+        turn: Option<&deck_api::TurnId>,
+        turns: u32,
+    ) -> Result<Vec<deck_api::TraceSpan>, StoreError> {
+        let mut spans: Vec<_> = self
+            .spans
+            .iter()
+            .filter(|s| &s.session == session)
+            .cloned()
+            .collect();
+        spans.sort_by_key(|s| s.started_ms);
+        if let Some(turn) = turn {
+            spans.retain(|s| s.turn_id.as_ref() == Some(turn) || s.span_id == turn.0);
+            return Ok(spans);
+        }
+        let mut starts: Vec<i64> = spans
+            .iter()
+            .filter(|s| s.kind == deck_api::SpanKind::Turn)
+            .map(|s| s.started_ms)
+            .collect();
+        starts.sort_unstable_by(|a, b| b.cmp(a));
+        let since = starts
+            .get(turns.max(1) as usize - 1)
+            .copied()
+            .unwrap_or(i64::MIN);
+        spans.retain(|s| s.started_ms >= since);
+        Ok(spans)
+    }
+
+    fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<deck_api::TraceSpan>, StoreError> {
+        let mut spans: Vec<_> = self
+            .spans
+            .iter()
+            .filter(|s| s.started_ms >= filter.since_ms)
+            .filter(|s| span_elapsed_ms(s, filter.now_ms) >= i64::from(filter.min_ms))
+            .filter(|s| filter.kind.is_none_or(|k| s.kind == k))
+            .filter(|s| filter.status.is_none_or(|k| s.status == k))
+            .filter(|s| {
+                filter
+                    .sessions
+                    .as_ref()
+                    .is_none_or(|sessions| sessions.contains(&s.session))
+            })
+            .cloned()
+            .collect();
+        spans.sort_by(|a, b| {
+            span_elapsed_ms(b, filter.now_ms)
+                .cmp(&span_elapsed_ms(a, filter.now_ms))
+                .then(b.started_ms.cmp(&a.started_ms))
+        });
+        spans.truncate(filter.limit as usize);
+        Ok(spans)
+    }
+
+    fn prune_spans(&mut self, before_ms: i64) -> Result<usize, StoreError> {
+        let before = self.spans.len();
+        self.spans.retain(|s| s.started_ms >= before_ms);
+        Ok(before - self.spans.len())
+    }
+
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError> {
+        let mut last: HashMap<SessionId, i64> = HashMap::new();
+        for span in &self.spans {
+            let end = span.ended_ms().unwrap_or(span.started_ms);
+            let entry = last.entry(span.session.clone()).or_insert(end);
+            *entry = (*entry).max(end);
+        }
+        let mut count = 0;
+        for span in self.spans.iter_mut() {
+            if span.status != deck_api::SpanStatus::Running {
+                continue;
+            }
+            let end = last.get(&span.session).copied().unwrap_or(span.started_ms);
+            span.status = deck_api::SpanStatus::Interrupted;
+            span.duration_ms = Some((end - span.started_ms).clamp(0, i64::from(u32::MAX)) as u32);
+            span.error.get_or_insert_with(|| error.to_owned());
+            count += 1;
+        }
+        Ok(count)
     }
 }
 

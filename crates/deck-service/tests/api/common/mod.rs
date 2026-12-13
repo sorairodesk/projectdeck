@@ -61,6 +61,8 @@ pub struct RuntimeState {
     pub hosts: HashMap<SessionId, HostId>,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 次の取り出しで渡す実行の記録（#160）。
+    pub spans: Vec<TraceSpan>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -169,6 +171,10 @@ impl AgentRuntime for TestRuntime {
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.0.lock().unwrap().pending.drain(..).collect()
+    }
+
+    fn drain_spans(&mut self) -> Vec<TraceSpan> {
+        std::mem::take(&mut self.0.lock().unwrap().spans)
     }
 }
 
@@ -758,6 +764,12 @@ impl Harness {
     pub async fn start(&self, role: SessionRole, key: &str) -> SessionResponse {
         let request = start_request(role, key);
         read(self.post("/v2/sessions", &request).await).await
+    }
+
+    /// deck-agent が CLI の出力から作った実行の記録を渡し、取り出させる。
+    pub fn emit_spans(&self, spans: Vec<TraceSpan>) {
+        self.runtime.0.lock().unwrap().spans.extend(spans);
+        self.service.pump_runtime();
     }
 
     pub fn emit(&self, events: Vec<DeckEvent>) {

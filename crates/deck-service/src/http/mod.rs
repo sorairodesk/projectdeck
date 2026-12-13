@@ -159,6 +159,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
     router
         .merge(crate::cloud::admin_routes())
         .merge(send_queue_routes())
+        .merge(trace_routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(drain_routes())
@@ -682,6 +683,37 @@ fn send_queue_routes() -> Router<Arc<Service>> {
             queue_paths::MESSAGE_TEMPLATE,
             axum::routing::put(update).delete(cancel),
         )
+}
+
+/// エージェントの実行の記録（[`deck_api::trace_paths`]、#160）。読み取りだけ。今は Web 版だけが使い、
+/// [`Route`] に入れないので、ここで足す。
+fn trace_routes() -> Router<Arc<Service>> {
+    use axum::extract::Path as UrlPath;
+    use axum::routing::get;
+    use deck_api::{SessionTraceQuery, SpanQuery, trace_paths};
+
+    async fn session(
+        State(service): State<Arc<Service>>,
+        UrlPath(id): UrlPath<String>,
+        uri: Uri,
+    ) -> Response {
+        blocking(service, move |s| {
+            let query: SessionTraceQuery = query(&uri)?;
+            json(s.session_traces(&SessionId(id), &query)?)
+        })
+        .await
+    }
+    async fn spans(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        blocking(service, move |s| {
+            let query: SpanQuery = query(&uri)?;
+            json(s.find_trace_spans(&query)?)
+        })
+        .await
+    }
+
+    Router::new()
+        .route(trace_paths::SESSION_TEMPLATE, get(session))
+        .route(trace_paths::SPANS, get(spans))
 }
 
 /// MCP の道具の定義と返却の見積もり（`crate::mcp_usage`）。読み取りだけ。画面は使わないので

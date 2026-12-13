@@ -495,6 +495,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         std::mem::take(&mut self.events)
     }
 
+    fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        self.inner.drain_spans()
+    }
+
     /// 動いているセッションと、順番を待っているセッション。
     fn live_sessions(&self) -> Vec<SessionId> {
         let mut live = self.inner.live_sessions();
