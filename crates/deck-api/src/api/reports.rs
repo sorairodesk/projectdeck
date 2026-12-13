@@ -12,6 +12,9 @@ lane_routes! {
         /// 本文はファイル、`?idempotency_key=&title=…`（[`crate::ReportUploadQuery`]）→
         /// [`crate::ProgressReport`]
         PostReport = (Post, "/v2/projects/{project}/reports", "post_report"),
+        /// `?before=&limit=&server=&caller=&tool=&failed=`（[`crate::McpCallQuery`]）→
+        /// [`crate::McpCallPage`]。Deck の MCP の窓口で呼ばれた道具の履歴を、新しい順に返す。
+        ListMcpCalls = (Get, "/v2/mcp-calls", "list_mcp_calls"),
         /// → 報告の動画か画像の本体
         GetReportMedia = (Get, "/v2/reports/{report}/media", "get_report_media"),
         /// → 報告の縮小版（JPEG）
