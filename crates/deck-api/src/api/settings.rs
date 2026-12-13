@@ -19,5 +19,13 @@ lane_routes! {
         SetNotificationSettings = (Post, "/v2/notification-settings", "set_notification_settings"),
         /// 今の設定でテストの通知を1通送る。→ [`crate::NotificationAttempt`]
         TestNotification = (Post, "/v2/notification-settings/test", "test_notification"),
+        /// おやすみモード（#412）の今の状態と、最後に終わった夜。→ [`crate::OvernightMode`]
+        GetOvernight = (Get, "/v2/overnight", "get_overnight"),
+        /// おやすみモードを ON・OFF にする。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetOvernightRequest`] → [`crate::OvernightMode`]
+        SetOvernight = (Post, "/v2/overnight", "set_overnight"),
+        /// 最後に終わった夜のまとめ。まだ一度も終わっていなければ `not_found`。
+        /// → [`crate::OvernightSummary`]
+        GetOvernightSummary = (Get, "/v2/overnight/summary", "get_overnight_summary"),
     }
 }

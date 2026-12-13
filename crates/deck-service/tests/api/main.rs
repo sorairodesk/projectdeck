@@ -15,6 +15,7 @@ mod harness;
 mod ideas;
 mod limits;
 mod mcp_usage;
+mod overnight;
 mod projects;
 mod reports;
 mod risk;

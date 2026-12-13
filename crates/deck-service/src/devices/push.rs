@@ -17,7 +17,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use deck_api::{
-    AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, percent_encode,
+    AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, OvernightSummary,
+    percent_encode,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde_json::{Value, json};
@@ -104,6 +105,38 @@ impl Ntfy {
         });
         if let Some(click) = &self.settings.click {
             body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// おやすみモードの夜が終わったときの、朝のまとめの1通。件数だけを送り、判断待ちの中身は送らない
+    /// （`detail` でも送らない。中身は Deck の画面で読む）。
+    pub fn overnight_message(&self, summary: &OvernightSummary) -> Value {
+        let counts = [
+            ("答えを待つ判断", summary.waiting.len()),
+            ("断った権限の確認", summary.declined.len()),
+            ("期限で閉じた判断", summary.timed_out.len()),
+            ("止まりとぶつかりの知らせ", summary.notices.len()),
+        ];
+        let message = if counts.iter().all(|(_, count)| *count == 0) {
+            "夜のあいだに、待たせた判断はありません".to_owned()
+        } else {
+            counts
+                .iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(label, count)| format!("{label} {count} 件"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": "Deck: おやすみモードのまとめ",
+            "message": message,
+            "tags": ["sunrise"],
+            "priority": 3,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(click);
         }
         body
     }

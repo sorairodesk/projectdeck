@@ -69,6 +69,7 @@ mod merge_queue;
 mod moved;
 mod notifications;
 mod overlap_watch;
+mod overnight;
 pub(crate) use merge_queue::is_promote;
 
 pub use fix_loop::{
@@ -261,6 +262,8 @@ pub struct Service {
     slack: std::sync::OnceLock<SlackAccess>,
     /// 判断待ちの通知の設定（#355）。
     notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
+    /// おやすみモード（#412）の ON・OFF と終わる時刻。
+    overnight: Mutex<overnight::Overnight>,
     /// 稼働状況を測るもの。設定しなければ、初めて要求されたときに本番のもので作る。
     host_monitor: std::sync::OnceLock<HostMonitor>,
     /// キューの書き込みと定期の処理を1つずつにする。`runtime` のあと、`inner` の前に取る（定期の
@@ -757,6 +760,7 @@ impl Service {
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
             notifications: std::sync::OnceLock::new(),
+            overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),

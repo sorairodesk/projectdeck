@@ -1,0 +1,56 @@
+{
+  "$defs": {
+    "OvernightSpan": {
+      "description": "おやすみモードの1晩の範囲。",
+      "properties": {
+        "since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ON にした時刻。"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "終わる時刻（ON の間は予定、終わった夜は実際の時刻）。"
+        }
+      },
+      "required": [
+        "since",
+        "until"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "おやすみモードの今の状態（`GET /v2/overnight`、`POST /v2/overnight` の応答）。",
+  "properties": {
+    "active": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OvernightSpan"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "ON の間の夜。`until` は終わる予定の時刻。OFF なら省く。"
+    },
+    "last": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/OvernightSpan"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "最後に終わった夜。`until` は実際に終わった時刻（予定より早く OFF にしたらその時刻）。朝のまとめは\nこの範囲の判断待ちから作る。まだ一度も終わっていなければ省く。"
+    }
+  },
+  "title": "OvernightMode",
+  "type": "object"
+}
