@@ -250,6 +250,10 @@ where
             .map(|(id, _)| id.clone())
             .collect()
     }
+
+    fn executor_name(&self) -> &'static str {
+        self.launcher.executor().name()
+    }
 }
 
 impl<L: CliLauncher> Drop for ClaudeRuntime<L> {

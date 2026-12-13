@@ -32,6 +32,7 @@ mod review;
 mod risk;
 mod runtime;
 mod spec;
+mod stamp;
 #[cfg(test)]
 mod testing;
 mod trace;
@@ -48,3 +49,4 @@ pub use review::*;
 pub use risk::*;
 pub use runtime::*;
 pub use spec::*;
+pub use stamp::*;

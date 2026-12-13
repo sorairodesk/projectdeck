@@ -183,6 +183,11 @@ async fn sending_to_a_dot_wakes_an_opus_session_with_read_only_tools() {
         Some(sent.session.clone())
     );
     assert_eq!(h.dot("global").await.sessions[0].session, sent.session);
+    // 統括 dot の起動も記録に残る（#225）。
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{}", sent.session)).await).await;
+    assert_eq!(shown.launches.len(), 1, "{:?}", shown.launches);
+    assert_eq!(shown.launches[0].executor, "claude_code");
+    assert_eq!(shown.launches[0].model.as_deref(), Some("opus"));
 
     // セッションの窓口からは、定期整理に割り込めないので送れない。
     let direct = format!("/v2/sessions/{}/messages", sent.session);
