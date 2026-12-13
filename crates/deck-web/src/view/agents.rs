@@ -51,9 +51,26 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     let minute = minute::current(clock_skew);
     let sections = Memo::new(move |_| {
         let now = minute.get();
+        // 開始の時刻は一覧の応答にないので、手元のセッションから引く。
+        let started = snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| {
+                    s.sessions
+                        .iter()
+                        .filter_map(|x| x.started_at.map(|at| (x.id.clone(), at)))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        let started_of = |id: &SessionId| {
+            started
+                .iter()
+                .find_map(|(sid, at)| (sid == id).then_some(*at))
+        };
         loaded.data.with(|list| {
-            list.as_ref()
-                .map(|list| agent_list::sections(list, offline.get(), now, utc_offset_secs()))
+            list.as_ref().map(|list| {
+                agent_list::sections(list, &started_of, offline.get(), now, utc_offset_secs())
+            })
         })
     });
     // どれかに新着があれば、まとめて既読にする操作を出す。
