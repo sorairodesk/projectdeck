@@ -1,11 +1,13 @@
 //! 「稼働状況」の画面。ホストごとの空き（サービスの PC と SSH で入れる端末。30秒ごと）と、サービスの PC の
-//! CPU・メモリ・GPU・ディスク、Deck が動かしているもの（セッション・CI・そのほか）の使用量（5秒ごと）を出す。
+//! CPU・メモリ・GPU・ディスク、Claude の5時間の利用枠、Deck が動かしているもの（セッション・CI・そのほか）の
+//! 使用量（5秒ごと）を出す。
 
 use std::collections::HashMap;
 
-use deck_api::{HostCapacityList, HostStatus, ProjectId};
+use deck_api::{ClaudeUsage, HostCapacityList, HostStatus, ProjectId, Timestamp};
 use leptos::prelude::*;
 
+use crate::claude_usage::{self, CurrentBlock, FinishedRow};
 use crate::client;
 use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
 use crate::sync::Shared;
@@ -83,11 +85,14 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                     let rows = host_load::resource_rows(&status);
                     let (running, queued) = status.job_counts();
                     let jobs = names.with(|names| host_load::job_rows(&status, names, clock.get()));
+                    let usage = status.claude_usage.clone();
+                    let now = status.generated_at;
                     view! {
                         <section class="load-panel" data-ui="load-resources">
                             {rows.into_iter().map(resource_row).collect_view()}
                             <Legend />
                         </section>
+                        {usage.map(|usage| view! { <ClaudeUsagePanel usage now /> })}
                         <section class="load-jobs" data-ui="load-jobs">
                             <div class="load-jobs-head">
                                 <SectionTitle>"Deck が動かしているもの"</SectionTitle>
@@ -250,6 +255,109 @@ fn Legend() -> impl IntoView {
         <p class="hint load-legend-note">
             "棒の色のない残りが空きです。9割以上を使うと、棒の枠が赤くなります。棒にかざすと割合が出ます。"
         </p>
+    }
+}
+
+/// Claude の5時間の利用枠（#99）。サービスの PC の Claude Code の記録から数えた分。
+#[component]
+fn ClaudeUsagePanel(usage: ClaudeUsage, now: Timestamp) -> impl IntoView {
+    let panel = claude_usage::usage_panel(&usage, now, utc_offset_secs());
+    view! {
+        <section class="load-panel load-usage" data-ui="load-claude-usage">
+            <div class="load-jobs-head">
+                <SectionTitle>"Claude の利用枠（5時間）"</SectionTitle>
+                <span class="weak">"この PC で使った分"</span>
+            </div>
+            {panel.current.map(current_usage)}
+            {panel.idle.map(|line| view! { <p class="weak">{line}</p> })}
+            {(!panel.finished.is_empty()).then(|| finished_usage(panel.finished))}
+            <p class="hint load-legend-note">
+                "5時間の区切りは ccusage と同じ数え方です（最初に使った時刻の「時」から5時間）。"
+                "数えるのはこの PC の Claude Code の分だけで、ほかの PC や claude.ai の分は入りません。"
+                "上限の数は公開されていないので、直近3日の終わったブロックで最も多く使った量を目安にしています。"
+                "見込みは、今の速さがブロックの終わりまで続いたときの量です。"
+            </p>
+        </section>
+    }
+}
+
+fn current_usage(current: CurrentBlock) -> impl IntoView {
+    let CurrentBlock {
+        total,
+        of,
+        bar,
+        facts,
+        breakdown,
+        warn,
+    } = current;
+    let width = |permille: u32| format!("width: {}.{}%", permille / 10, permille % 10);
+    view! {
+        <div class="load-row" data-ui="load-usage-current">
+            <div class="load-meta">
+                <div class="load-name"><b>"いまのブロック"</b></div>
+                <div class="load-facts">
+                    {facts
+                        .into_iter()
+                        .map(|(label, value)| view! {
+                            <span>{label}" "<b class="load-value">{value}</b></span>
+                        })
+                        .collect_view()}
+                </div>
+            </div>
+            <div class="load-bars">
+                <div class="load-bar" class:load-over=warn role="img" aria-label=bar.label.clone() title=bar.label>
+                    <span class="load-deck" style=width(bar.used)></span>
+                    <span class="load-usage-ahead" style=width(bar.projected)></span>
+                </div>
+                <div class="load-facts">
+                    {breakdown
+                        .into_iter()
+                        .map(|(label, value)| view! {
+                            <span>{label}" "<b class="load-value">{value}</b></span>
+                        })
+                        .collect_view()}
+                </div>
+            </div>
+            <div class="load-free">
+                <div><b class="load-big">{total}</b></div>
+                <div class="load-of">{of}</div>
+            </div>
+        </div>
+        <div class="load-legend">
+            <span><i class="load-swatch load-deck"></i>"使った分"</span>
+            <span><i class="load-swatch load-usage-ahead"></i>"今の速さで終わりまでに増える分"</span>
+        </div>
+    }
+}
+
+fn finished_usage(rows: Vec<FinishedRow>) -> impl IntoView {
+    view! {
+        <div class="load-table scroll-x">
+            <table>
+                <thead>
+                    <tr>
+                        <th>"終わったブロック"</th>
+                        <th class="num">"合計"</th>
+                        <th class="num">"応答"</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {rows
+                        .into_iter()
+                        .map(|row| view! {
+                            <tr data-ui="load-usage-finished" data-ui-key=row.key>
+                                <td>
+                                    {row.window}
+                                    {row.largest.then(|| view! { <span class="badge">"目安"</span> })}
+                                </td>
+                                <td class="num">{row.total}</td>
+                                <td class="num">{row.requests}</td>
+                            </tr>
+                        })
+                        .collect_view()}
+                </tbody>
+            </table>
+        </div>
     }
 }
 
