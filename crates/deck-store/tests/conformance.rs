@@ -62,6 +62,7 @@ fn session(id: &str, ownership: Ownership) -> AgentSession {
         context_tokens: None,
         last_message_preview: None,
         started_at: None,
+        restart_handling: None,
     }
 }
 
@@ -1789,4 +1790,83 @@ fn board_outbox_keeps_the_label_until_a_move_says_otherwise() {
     drop(sqlite);
     let reopened = SqliteStore::open(location(dir.path())).unwrap();
     assert_eq!(reopened.outbox().unwrap(), memory.outbox().unwrap());
+}
+
+fn handling(action: deck_api::RestartAction, reason: &str, time: i64) -> deck_api::RestartHandling {
+    deck_api::RestartHandling {
+        at: at(time),
+        action,
+        reason: reason.into(),
+    }
+}
+
+#[test]
+fn a_restart_handling_stays_until_a_newer_one_is_recorded() {
+    use deck_api::RestartAction;
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<deck_api::RestartHandling>> {
+        let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.restart_handling = Some(handling(RestartAction::DotNotified, "dot に知らせた", 20));
+        store
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        // 扱いを渡さない版（ふつうの状態の変化）でも、前の扱いを持つ。
+        a.restart_handling = None;
+        a.state = SessionState::Working;
+        store
+            .commit(at(30), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.restart_handling = Some(handling(RestartAction::Resumed, "続きを頼んだ", 40));
+        store
+            .commit(at(40), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        let mut log = vec![store.state().unwrap().sessions[0].restart_handling.clone()];
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        log.extend(events.into_iter().filter_map(|e| match e.event {
+            DeckEvent::SessionUpdated(s) => Some(s.restart_handling),
+            _ => None,
+        }));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    let notified = Some(handling(RestartAction::DotNotified, "dot に知らせた", 20));
+    let resumed = Some(handling(RestartAction::Resumed, "続きを頼んだ", 40));
+    assert_eq!(
+        log,
+        vec![resumed.clone(), None, notified.clone(), notified, resumed]
+    );
+}
+
+#[test]
+fn an_unknown_restart_action_reads_as_no_handling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStore::open(location(dir.path())).unwrap();
+    let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+    a.restart_handling = Some(handling(
+        deck_api::RestartAction::Left,
+        "何もしなかった",
+        10,
+    ));
+    store
+        .commit(at(10), vec![DeckEvent::SessionUpdated(a)])
+        .unwrap();
+    drop(store);
+    // 後の版が足した扱いを書いたものとして、知らない値に書き換える。
+    let c = rusqlite::Connection::open(dir.path().join("deck.sqlite3")).unwrap();
+    c.execute(
+        "UPDATE session_restart_handlings SET action = 'later_action'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let store = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(store.state().unwrap().sessions[0].restart_handling, None);
 }

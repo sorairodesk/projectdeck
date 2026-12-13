@@ -1,0 +1,84 @@
+//! 再起動のあと、Deck がセッションをどう扱ったかを記録する（#491）。
+//!
+//! 起動のあと（`report_interrupted_workers`）に、前のサービスが止まったときに残したセッションを、
+//! 続きを頼む・dot に知らせる・PR の知らせを待つ・利用者の判断待ちにする・何もしない、のどれかで扱う。
+//! 落ちたとき（止めるときの記録がない）は、次の起動（`forget_owned_processes`）で扱いを決める。
+//! どの扱いも、理由と時刻をつけてセッションの版に載せる（`AgentSession::restart_handling`）。保存先が
+//! 次の扱いまで持つので、画面のセッション・Track と統括 dot の `deck_state` から読める。
+
+use deck_api::{RestartAction, RestartHandling};
+
+use super::*;
+
+/// 扱いの理由。画面と dot にそのまま出す。
+pub(super) mod reason {
+    pub(crate) const RESUMED: &str = "ターンの途中で止まったので、同じ会話の続きを頼んだ";
+    pub(crate) const RESUMED_AUTO: &str =
+        "ターンの途中で止まった、Deck が自動で始めた作業なので、同じ会話の続きを頼んだ";
+    pub(crate) const RESUME_FAILED_DOT: &str =
+        "ターンの途中で止まり、続きを頼めなかったので、dot に知らせた";
+    pub(crate) const RESUME_FAILED_ALONE: &str = "ターンの途中で止まり、続きを頼めなかった。知らせる dot がいないので、止まったままなら取り残しの見張りが知らせる";
+    pub(crate) const BUSY_ALONE: &str = "ターンの途中で止まったが、知らせる dot がいない。止まったままなら取り残しの見張りが知らせる";
+    pub(crate) const IDLE_DOT: &str = "手すきで止まったので、dot に知らせた";
+    pub(crate) const IDLE_ALONE: &str =
+        "手すきで止まった。知らせる dot がいないので、そのままにした";
+    pub(crate) const AWAITING_PR: &str =
+        "手すきで止まった。開いた PR の結果を待っているので、PR の知らせで起き直す";
+    pub(crate) const PR_FINISHED: &str = "PR が merge か close で済んでいるので、そのままにした";
+    pub(crate) const WORK_FINISHED: &str = "Track が Done かしまわれているので、そのままにした";
+    pub(crate) const ASKED: &str =
+        "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";
+    pub(crate) const ASKED_DOT: &str = "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。dot には止まったことだけ知らせた";
+    pub(crate) const CRASHED_ASKED: &str = "前のサービスが落ちた。権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした";
+    pub(crate) const CRASHED: &str = "前のサービスが落ちたので、止まる前の様子が分からない。止まったままなら取り残しの見張りが知らせる";
+}
+
+/// `session` に再起動のあとの扱いを載せる。
+pub(super) fn handled(
+    session: &mut AgentSession,
+    now: Timestamp,
+    action: RestartAction,
+    reason: &str,
+) {
+    session.restart_handling = Some(RestartHandling {
+        at: now,
+        action,
+        reason: reason.into(),
+    });
+}
+
+/// `session` に、開いている「作業を再開するか」の判断待ちがあるか。
+pub(super) fn asked_to_restart(state: &StoredState, session: &SessionId) -> bool {
+    state.open_attention.iter().any(|a| {
+        a.session.as_ref() == Some(session) && super::restart_permission::is_restart_ask(&a.id)
+    })
+}
+
+impl Service {
+    /// 再起動のあとの扱いを、`session` の今の版に載せて記録する。セッションが見つからない・記録できない
+    /// ときはログに残すだけにする（扱い自体はもう済んでいる）。
+    pub(super) fn record_restart_handling(
+        &self,
+        session: &SessionId,
+        action: RestartAction,
+        reason: &str,
+    ) {
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let current = inner
+            .store
+            .state()
+            .ok()
+            .and_then(|state| state.sessions.into_iter().find(|s| &s.id == session));
+        let Some(mut current) = current else {
+            return;
+        };
+        handled(&mut current, now, action, reason);
+        if let Err(error) = self.record(&mut inner, now, DeckEvent::SessionUpdated(current)) {
+            eprintln!(
+                "deck-service: {} の再起動のあとの扱いを記録できない: {error}",
+                session.0
+            );
+        }
+    }
+}

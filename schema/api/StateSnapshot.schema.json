@@ -142,6 +142,17 @@
         "provider": {
           "$ref": "#/$defs/Provider"
         },
+        "restart_handling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartHandling"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（いちばん新しい\n再起動の分）。保存先が記録から埋めるので、記録するときは扱いを決めたときだけ渡し、ほかのときに\n渡した値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。"
+        },
         "role": {
           "anyOf": [
             {
@@ -2189,6 +2200,58 @@
       "required": [
         "owner",
         "name"
+      ],
+      "type": "object"
+    },
+    "RestartAction": {
+      "description": "再起動のあとの扱い。",
+      "oneOf": [
+        {
+          "const": "resumed",
+          "description": "同じ会話を起こし直して、続きを頼んだ。",
+          "type": "string"
+        },
+        {
+          "const": "dot_notified",
+          "description": "統括 dot に止まったことを知らせ、続きは dot に任せた。",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_pr",
+          "description": "開いた PR の結果を待っている。PR の知らせで起き直す。",
+          "type": "string"
+        },
+        {
+          "const": "asked_user",
+          "description": "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。",
+          "type": "string"
+        },
+        {
+          "const": "left",
+          "description": "何もしなかった（作業が済んでいる、知らせる先がない、など）。",
+          "type": "string"
+        }
+      ]
+    },
+    "RestartHandling": {
+      "description": "サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RestartAction"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "扱いを決めた時刻（再起動のあと）。"
+        },
+        "reason": {
+          "description": "扱いの理由。画面と統括 dot にそのまま出す1行。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "action",
+        "reason"
       ],
       "type": "object"
     },

@@ -82,6 +82,7 @@ mod lane_plan;
 mod projects;
 mod reports;
 mod restart_permission;
+mod restart_record;
 mod revive;
 mod said;
 mod send_queue;
@@ -790,6 +791,7 @@ impl Service {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
+        let mut asked: Vec<SessionId> = Vec::new();
         for item in state.open_attention {
             // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す
             // （`restart_permission.rs`）。ふつうの停止では `shutdown` が先に済ませているので、ここに
@@ -804,10 +806,26 @@ impl Service {
                     .any(|s| &s.id == id && !is_ended(s.state))
             });
             self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
+            if reissue && let Some(session) = item.session {
+                asked.push(session);
+            }
         }
         for mut session in state.sessions {
             let owned = matches!(session.ownership, Ownership::Owned(_));
             if owned && !is_ended(session.state) && session.state != SessionState::Unknown {
+                // ふつうの停止なら止めるときに「不明」にしてあるので、ここに来るのは落ちたとき。止める
+                // ときの記録がないので、作業セッションの再起動のあとの扱いはここで決める（#491）。
+                if session.role == Some(SessionRole::Work) {
+                    let (action, why) = if asked.contains(&session.id) {
+                        (
+                            RestartAction::AskedUser,
+                            restart_record::reason::CRASHED_ASKED,
+                        )
+                    } else {
+                        (RestartAction::Left, restart_record::reason::CRASHED)
+                    };
+                    restart_record::handled(&mut session, now, action, why);
+                }
                 session.state = SessionState::Unknown;
                 session.observed = None;
                 self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;

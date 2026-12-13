@@ -45,6 +45,8 @@ pub struct MemoryStore {
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
+    /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
+    restart_handlings: HashMap<SessionId, deck_api::RestartHandling>,
 }
 
 impl MemoryStore {
@@ -517,6 +519,12 @@ impl DeckStore for MemoryStore {
             // 開始時刻は、本物と同じく最初の版の時刻。
             if let DeckEvent::SessionUpdated(session) = &mut event {
                 session.started_at = Some(*next.started.entry(session.id.clone()).or_insert(at));
+                // 再起動のあとの扱いも、本物と同じく渡したときだけ変わり、ほかの版は前の扱いを持つ。
+                if let Some(handling) = &session.restart_handling {
+                    next.restart_handlings
+                        .insert(session.id.clone(), handling.clone());
+                }
+                session.restart_handling = next.restart_handlings.get(&session.id).cloned();
             }
             next.apply(&event)?;
             // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
@@ -1020,6 +1028,7 @@ mod tests {
             context_tokens: None,
             last_message_preview: None,
             started_at: None,
+            restart_handling: None,
         };
         store
             .commit(at(), vec![DeckEvent::SessionUpdated(session)])

@@ -7,11 +7,11 @@ use deck_api::{
     DotApproval, ExternalSession, HostId, IdeaIssueSetting, IdeaTriage, IssueNumber,
     MergeQueueEntry, MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership,
     PermissionRequest, PostDraft, PrOrigin, PrRef, PrReview, ProgressReport, ProjectId,
-    ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, Rev, SessionId,
-    SessionObservation, SettingsTarget, SourceStatus, Tag, TextAnswer, TextBlock, ThreadAnchor,
-    ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, ThreadSession, TimelineEntry,
-    ToolResultBlock, ToolUseBlock, Track, TrackId, TrackItem, TrackLink, Truncation, TurnFinished,
-    TurnId, Usage, WorkBinding, WorkRef, WorkSummary, derived_hue, project_tone,
+    ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, RestartHandling, Rev,
+    SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag, TextAnswer, TextBlock,
+    ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, ThreadSession,
+    TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId, TrackItem, TrackLink, Truncation,
+    TurnFinished, TurnId, Usage, WorkBinding, WorkRef, WorkSummary, derived_hue, project_tone,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
@@ -346,9 +346,47 @@ pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreErr
                 context_tokens: row.get("context_tokens")?,
                 last_message_preview: row.get("last_message_preview")?,
                 started_at: None,
+                restart_handling: None,
             })
         },
     )
+    .and_then(|mut session| {
+        session.restart_handling = restart_handling(c, &session.id, rev)?;
+        Ok(session)
+    })
+}
+
+/// `session` の版 `rev` の時点で、いちばん新しい再起動のあとの扱い（#491）。知らない扱い（後の版が
+/// 足したもの）は、状態全体を読めなくせず、扱いなしとして読む。
+pub(super) fn restart_handling(
+    c: &Connection,
+    session: &SessionId,
+    rev: Rev,
+) -> Result<Option<RestartHandling>, StoreError> {
+    let row = c
+        .prepare_cached(
+            "SELECT at, action, reason FROM session_restart_handlings
+             WHERE session = ?1 AND rev <= ?2 ORDER BY rev DESC LIMIT 1",
+        )?
+        .query_row((session.0.as_str(), rev.0), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    let Some((at, action, reason)) = row else {
+        return Ok(None);
+    };
+    let Some(action) = parse_known(Some(action)) else {
+        return Ok(None);
+    };
+    Ok(Some(RestartHandling {
+        at: time(at)?,
+        action,
+        reason,
+    }))
 }
 
 /// 今のセッション。観測の時刻は `observe` で書き換えた値にする。

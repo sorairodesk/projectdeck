@@ -555,6 +555,35 @@ public struct UsageTotal: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 再起動のあとの扱い。
+public enum RestartAction: String, Codable, Sendable, Equatable, Hashable {
+	/// 同じ会話を起こし直して、続きを頼んだ。
+	case resumed
+	/// 統括 dot に止まったことを知らせ、続きは dot に任せた。
+	case dotNotified = "dot_notified"
+	/// 開いた PR の結果を待っている。PR の知らせで起き直す。
+	case awaitingPr = "awaiting_pr"
+	/// 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。
+	case askedUser = "asked_user"
+	/// 何もしなかった（作業が済んでいる、知らせる先がない、など）。
+	case left
+}
+
+/// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。
+public struct RestartHandling: Codable, Sendable, Equatable, Hashable {
+	/// 扱いを決めた時刻（再起動のあと）。
+	public let at: Date
+	public let action: RestartAction
+	/// 扱いの理由。画面と統括 dot にそのまま出す1行。
+	public let reason: String
+
+	public init(at: Date, action: RestartAction, reason: String) {
+		self.at = at
+		self.action = action
+		self.reason = reason
+	}
+}
+
 /// Agent のセッション。
 public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	public let id: SessionId
@@ -596,8 +625,12 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	/// 再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の
 	/// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
 	public let started_at: Date?
+	/// サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（いちばん新しい
+	/// 再起動の分）。保存先が記録から埋めるので、記録するときは扱いを決めたときだけ渡し、ほかのときに
+	/// 渡した値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
+	public let restart_handling: RestartHandling?
 
-	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?) {
+	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?) {
 		self.id = id
 		self.provider = provider
 		self.role = role
@@ -617,6 +650,7 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 		self.context_tokens = context_tokens
 		self.last_message_preview = last_message_preview
 		self.started_at = started_at
+		self.restart_handling = restart_handling
 	}
 }
 

@@ -217,6 +217,11 @@ fn session_owned() -> AgentSession {
         context_tokens: Some(48000),
         last_message_preview: Some("Cargo.toml を書き換えてよいか確認します".into()),
         started_at: Some(at("2026-12-01T09:02:13Z")),
+        restart_handling: Some(RestartHandling {
+            at: at("2026-12-01T09:40:00Z"),
+            action: RestartAction::Resumed,
+            reason: "ターンの途中で止まったので、同じ会話の続きを頼んだ".into(),
+        }),
     }
 }
 
@@ -247,6 +252,7 @@ fn session_external() -> AgentSession {
         context_tokens: None,
         last_message_preview: None,
         started_at: None,
+        restart_handling: None,
     }
 }
 
