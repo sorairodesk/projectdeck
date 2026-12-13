@@ -1,4 +1,4 @@
-use deck_api::{HistoryCursor, ProjectActivity, ProjectHistory, ProjectId, Rev};
+use deck_api::{HistoryCursor, ProjectActivity, ProjectHistory, ProjectId, Rev, WeeklyReview};
 
 use super::{ClientError, json_call};
 use crate::{activity, reports};
@@ -17,4 +17,10 @@ pub async fn fetch_project_history(
     before: Option<&HistoryCursor>,
 ) -> Result<ProjectHistory, ClientError> {
     json_call("GET", &reports::api_path(project, before), None).await
+}
+
+/// 週ごとの振り返り（`GET /v2/weekly-review?days=…&project=…`、#230）。`path` は
+/// [`crate::weekly_review::api_path`] で作る。
+pub async fn fetch_weekly_review(path: &str) -> Result<WeeklyReview, ClientError> {
+    json_call("GET", path, None).await
 }

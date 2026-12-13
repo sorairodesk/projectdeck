@@ -103,6 +103,7 @@ mod track_order;
 mod tracks;
 mod ui_pick;
 mod vault;
+mod weekly_review;
 mod work_prs;
 mod worktree_hooks;
 
