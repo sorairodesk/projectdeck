@@ -89,6 +89,30 @@ pub fn edited_choice(index: u32, edits: &str) -> Option<AttentionAnswer> {
     })
 }
 
+/// 判断パケットの材料不足の印（#226）の文言。「材料不足：推しなし・前提なし」。欠けがなければ `None`。
+pub fn missing_label(missing: &[deck_api::PacketGap]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = missing.iter().map(|gap| gap.label()).collect();
+    Some(format!("材料不足：{}", names.join("・")))
+}
+
+/// 看板の上に出す注意の予算（#272）の1行。「判断待ち 3 件（いちばん古いのは 2時間前）・今日答えた 7 件」。
+/// `oldest` はいちばん古い待ちを「2時間前」の形にしたもの。`answered_today` が読めなければ、その分を省く。
+pub fn budget_line(open: usize, oldest: Option<&str>, answered_today: Option<u32>) -> String {
+    let mut line = format!("判断待ち {open} 件");
+    if open > 0
+        && let Some(oldest) = oldest
+    {
+        line.push_str(&format!("（いちばん古いのは {oldest}）"));
+    }
+    if let Some(answered) = answered_today {
+        line.push_str(&format!("・今日答えた {answered} 件"));
+    }
+    line
+}
+
 /// bot の書き込みの承認か。ツールの名前ではなく、Deck が付ける判断待ちの ID で見分ける。
 pub fn is_bot_write(id: &deck_api::AttentionId) -> bool {
     id.0.starts_with("dot-write:")
@@ -822,6 +846,32 @@ const RECEIPT_SUMMARY_CHARS: usize = 40;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn budget_line_reads_naturally() {
+        assert_eq!(
+            super::budget_line(3, Some("2時間前"), Some(7)),
+            "判断待ち 3 件（いちばん古いのは 2時間前）・今日答えた 7 件"
+        );
+        assert_eq!(
+            super::budget_line(0, None, Some(4)),
+            "判断待ち 0 件・今日答えた 4 件"
+        );
+        assert_eq!(
+            super::budget_line(1, Some("たった今"), None),
+            "判断待ち 1 件（いちばん古いのは たった今）"
+        );
+    }
+
+    #[test]
+    fn missing_label_lists_each_gap() {
+        use deck_api::PacketGap;
+        assert_eq!(super::missing_label(&[]), None);
+        assert_eq!(
+            super::missing_label(&[PacketGap::Recommendation, PacketGap::Premise]).as_deref(),
+            Some("材料不足：推しなし・前提なし")
+        );
+    }
+
     use deck_api::Truncation;
 
     use super::*;

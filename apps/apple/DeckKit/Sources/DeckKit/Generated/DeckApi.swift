@@ -928,6 +928,29 @@ public struct AttachmentUploadQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 注意の予算（#272）。判断待ちがどれだけ溜まり、どれだけ捌いているか。
+public struct AttentionBudget: Codable, Sendable, Equatable, Hashable {
+	/// いま開いている判断待ちの数（すべての種類）。
+	public let open: UInt32
+	/// 開いているうち、いちばん古いものを開いた時刻。開いているものがなければ省く。
+	public let oldest_open_at: Date?
+	/// いちばん古いものを待っている秒数（`generated_at` まで）。開いているものがなければ省く。
+	public let oldest_wait_secs: UInt32?
+	/// `day_start` 以降に利用者が答えた数（許可・選択・回答・断り・取り下げ）。期限切れ・自動の答え・
+	/// Deck が閉じたものは入れない。
+	public let answered_today: UInt32
+	/// 「今日」の始まり。`?utc_offset_secs=` の時間帯の0時（省けば UTC の0時）。
+	public let day_start: Date
+
+	public init(open: UInt32, oldest_open_at: Date?, oldest_wait_secs: UInt32?, answered_today: UInt32, day_start: Date) {
+		self.open = open
+		self.oldest_open_at = oldest_open_at
+		self.oldest_wait_secs = oldest_wait_secs
+		self.answered_today = answered_today
+		self.day_start = day_start
+	}
+}
+
 /// 判断待ちの答え方の件数と、利用者が判断するまでの時間。
 /// 
 /// 「判断」（`decisions`）は利用者が答えたもの（`approved` + `denied`）だけで、期限切れ・失効・
@@ -977,6 +1000,18 @@ public struct AttentionCounts: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。
+public enum PacketGap: String, Codable, Sendable, Equatable, Hashable {
+	/// 選ぶ判断なのに、選択肢が2つ未満。
+	case options
+	/// 選択肢はあるが、推す選択肢がない。
+	case recommendation
+	/// 前提（決める根拠になる事実や状態）がない。
+	case premise
+	/// やり直せない判断なのに、期限がない。
+	case deadline
+}
+
 /// 判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。
 public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 種類の名前（「権限の確認」など）。
@@ -1004,8 +1039,11 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 許可すると起きること（触るファイル、実行するコマンド、外への送り先、変更の差分）。権限の確認の
 	/// 入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。
 	public let impact: ActionImpact?
+	/// 判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、
+	/// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
+	public let missing: [PacketGap]?
 
-	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?) {
+	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?, missing: [PacketGap]?) {
 		self.kind_label = kind_label
 		self.title = title
 		self.recommendation = recommendation
@@ -1015,6 +1053,7 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 		self.one_tap = one_tap
 		self.can_edit = can_edit
 		self.impact = impact
+		self.missing = missing
 	}
 }
 
@@ -1216,6 +1255,40 @@ public struct RiskTierStats: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 欠けていたもの1つの数。
+public struct PacketGapCount: Codable, Sendable, Equatable, Hashable {
+	public let gap: PacketGap
+	public let count: UInt32
+
+	public init(gap: PacketGap, count: UInt32) {
+		self.gap = gap
+		self.count = count
+	}
+}
+
+/// 判断パケットの機械チェックの集計（#226）。数えた範囲（開いているものと、数えた閉じたもの）のうち、
+/// エージェントが `ask_user` で出した判断待ちだけを数える。
+/// 
+/// 今はまだ頼んだ側へ差し戻さず、印を付けて利用者に出す。`incomplete_percent` は「差し戻すべきだった
+/// 割合」として読む。
+public struct PacketStats: Codable, Sendable, Equatable, Hashable {
+	/// 調べた判断待ちの数。
+	public let checked: UInt32
+	/// どれか1つでも欠けていたもの。
+	public let incomplete: UInt32
+	/// 欠けていた割合（%、切り捨て）。調べたものがなければ省く。
+	public let incomplete_percent: UInt32?
+	/// 欠けていたものごとの数（[`crate::PacketGap::ALL`] の順）。1件で2つ欠けていれば両方に数える。
+	public let gaps: [PacketGapCount]
+
+	public init(checked: UInt32, incomplete: UInt32, incomplete_percent: UInt32?, gaps: [PacketGapCount]) {
+		self.checked = checked
+		self.incomplete = incomplete
+		self.incomplete_percent = incomplete_percent
+		self.gaps = gaps
+	}
+}
+
 /// `GET /v2/attention-stats` の応答。保存した判断待ちから、そのたびに数える。
 public struct AttentionStats: Codable, Sendable, Equatable, Hashable {
 	public let generated_at: Date
@@ -1229,13 +1302,19 @@ public struct AttentionStats: Codable, Sendable, Equatable, Hashable {
 	public let tiers: [RiskTierStats]
 	/// すべての判断待ちを種類ごとに。
 	public let kinds: [AttentionKindStats]
+	/// 判断パケットの機械チェックの集計（#226）。欄がない前の版は空として読む。
+	public let packets: PacketStats?
+	/// 注意の予算（#272）：いま開いている数、いちばん古い待ち、今日答えた数。欄がない前の版は省く。
+	public let budget: AttentionBudget?
 
-	public init(generated_at: Date, closed_counted: UInt32, closed_limit: UInt32, tiers: [RiskTierStats], kinds: [AttentionKindStats]) {
+	public init(generated_at: Date, closed_counted: UInt32, closed_limit: UInt32, tiers: [RiskTierStats], kinds: [AttentionKindStats], packets: PacketStats?, budget: AttentionBudget?) {
 		self.generated_at = generated_at
 		self.closed_counted = closed_counted
 		self.closed_limit = closed_limit
 		self.tiers = tiers
 		self.kinds = kinds
+		self.packets = packets
+		self.budget = budget
 	}
 }
 
