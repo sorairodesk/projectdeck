@@ -25,6 +25,15 @@ pub enum Segment {
 }
 
 impl Segment {
+    /// 読み上げと、棒にかざしたときに出す短い名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Segment::Deck => "Deck",
+            Segment::Others => "ほか",
+            Segment::Used => "使用",
+        }
+    }
+
     pub fn class(self) -> &'static str {
         match self {
             Segment::Deck => "load-deck",
@@ -60,6 +69,30 @@ impl Bar {
             over: used >= OVER_PERMILLE,
         }
     }
+
+    /// 使っている分の千分率。
+    pub fn used(&self) -> u32 {
+        self.segments.iter().map(|(_, value)| value).sum()
+    }
+
+    /// 棒の中身を言葉にしたもの（「Deck 6%・ほか 19%・空き 75%」）。読み上げと、かざしたときに出す（#316）。
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = self
+            .segments
+            .iter()
+            .map(|(segment, permille)| format!("{} {}%", segment.label(), percent(*permille)))
+            .collect();
+        parts.push(format!("空き {}%", percent(1000 - self.used())));
+        if self.over {
+            parts.push("9割以上を使用".to_owned());
+        }
+        parts.join("・")
+    }
+}
+
+/// 千分率を四捨五入した百分率にする。
+fn percent(permille: u32) -> u32 {
+    (permille + 5) / 10
 }
 
 /// 資源の1行（GPU・CPU・メモリ・ディスク・Claude のプロセス）。
@@ -188,7 +221,7 @@ pub fn resource_rows(status: &HostStatus) -> Vec<ResourceRow> {
             format!("空き {:.1}", free_cores as f64 / 1000.0),
             format!("/ {} コア", cpu.cores),
         ),
-        side: Some(format!("使用 {}%", (cpu.used_permille + 5) / 10)),
+        side: Some(format!("使用 {}%", percent(cpu.used_permille.min(1000)))),
     });
 
     let memory = &status.memory;
@@ -230,7 +263,15 @@ pub fn resource_rows(status: &HostStatus) -> Vec<ResourceRow> {
             ),
             format!("/ {} GB", gb(memory.total_mib)),
         ),
-        side: Some(format!("Deck {} GB", gb(deck))),
+        // 棒と同じ割合を数字でも出す（#316）。
+        side: Some(format!(
+            "使用 {}%・Deck {} GB",
+            percent(ratio(
+                u64::from(memory.used_mib),
+                u64::from(memory.total_mib)
+            )),
+            gb(deck)
+        )),
     });
 
     let (_, queued) = status.job_counts();
@@ -255,7 +296,8 @@ pub fn resource_rows(status: &HostStatus) -> Vec<ResourceRow> {
             format!("動作 {}", status.live_processes),
             match status.max_live_processes {
                 Some(max) => format!("/ 上限 {max}"),
-                None => "/ 上限なし".into(),
+                // 「上限なし」だけでは何の上限か読めない（#316）。数で止めないことを言う。
+                None => "/ 上限なし（数では止めません）".into(),
             },
         ),
         side: None,
@@ -276,7 +318,10 @@ pub fn resource_rows(status: &HostStatus) -> Vec<ResourceRow> {
                 format!("空き {}", gb(disk.total_mib.saturating_sub(disk.used_mib))),
                 format!("/ {} GB", gb(disk.total_mib)),
             ),
-            side: None,
+            side: Some(format!(
+                "使用 {}%",
+                percent(ratio(u64::from(disk.used_mib), u64::from(disk.total_mib)))
+            )),
         });
     }
     rows
@@ -644,6 +689,8 @@ mod tests {
             [(Segment::Deck, 125), (Segment::Others, 125)]
         );
         assert_eq!(memory.free.0, "空き 48.0");
+        assert_eq!(memory.side.as_deref(), Some("使用 25%・Deck 8.0 GB"));
+        assert_eq!(memory.bar.describe(), "Deck 13%・ほか 13%・空き 75%");
 
         let claude = &rows[3];
         assert_eq!(claude.bar.segments, [(Segment::Used, 750)]);
@@ -656,6 +703,8 @@ mod tests {
         assert_eq!(bar.segments, [(Segment::Deck, 700), (Segment::Others, 300)]);
         assert!(bar.over);
         assert_eq!(ratio(5, 0), 0);
+        assert_eq!(bar.describe(), "Deck 70%・ほか 30%・空き 0%・9割以上を使用");
+        assert_eq!(Bar::new(Vec::new()).describe(), "空き 100%");
     }
 
     #[test]
