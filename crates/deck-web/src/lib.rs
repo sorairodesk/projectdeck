@@ -48,12 +48,14 @@ pub mod review;
 pub mod route;
 pub mod search;
 pub mod snooze;
+pub mod subagents;
 pub mod theme;
 pub mod threads;
 pub mod timeline;
 pub mod trace;
 pub mod unread;
 pub mod vault;
+pub mod weekly_review;
 
 #[cfg(target_arch = "wasm32")]
 mod browser;
