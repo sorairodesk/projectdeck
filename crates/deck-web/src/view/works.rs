@@ -4,6 +4,7 @@ use deck_api::{Column, ProjectId, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::agent_list;
 use crate::base::Connection;
 use crate::browser;
 use crate::cards::{self, BoardCard, column_class, column_key, column_label};
@@ -584,6 +585,11 @@ fn TrackCardView(
     let stalled = move || pulse.is_some_and(|line| line.with(|l| l.warn));
     let key = id.clone();
     let key_docs = id.clone();
+    // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
+    // 話すまで出す。日付の添え方が変わるので、文言は画面全体の「今」（1分ごと）で作り直す。
+    let restart = sessions.restart.clone().map(|handling| {
+        Memo::new(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
+    });
     // 案C の作業のカード：番号と題、札（Issue か PR、CI、判断待ち、キュー）、bot の今の様子を1行。
     let body = view! {
         <span class="work-title-row">
@@ -634,6 +640,7 @@ fn TrackCardView(
                 {move || line.with(|l| l.text.clone())}
             </span>
         })}
+        {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
         {lanes.map(lane_rows)}
         {order_rows(order)}
     }

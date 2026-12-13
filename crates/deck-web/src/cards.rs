@@ -7,9 +7,9 @@
 use deck_api::{
     AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
-    PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef, SessionId,
-    SessionRole, SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
-    percent_encode, project_hue,
+    PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
+    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Timestamp,
+    TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -406,6 +406,10 @@ pub struct CardSessions {
     pub work: Option<String>,
     /// 相談・壁打ち用の会話のセッション。
     pub chat: Option<String>,
+    /// 作業のセッションを、再起動のあと Deck がどう扱ったか（#491）。扱いの記録がないとき、扱いが
+    /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
+    /// （[`crate::agent_list::shown_restart`]）。
+    pub restart: Option<RestartHandling>,
 }
 
 /// 列の表示名。In progress は「WIP」、Preview は「Review」と出す（API の値は変えない）。
@@ -598,7 +602,8 @@ pub fn project_dot<'a>(
 }
 
 /// Track に直接、またはつないだ Issue の作業に紐づくセッション（サービスがカードの状態を選ぶ範囲と同じ）。
-fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard) -> CardSessions {
+/// 作業のセッションに、出す再起動のあとの扱い（[`crate::agent_list::shown_restart`]）があれば、それも返す。
+fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> CardSessions {
     let on_issue = |work: &WorkRef| {
         let item = GitHubItem::new(work.repo.clone(), work.issue);
         card.track
@@ -630,14 +635,18 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard) -> CardSessions {
             Some(SessionRole::Coordinator) => continue,
         };
         let observed = session.observed.as_ref().map(|o| o.at);
-        if latest.is_none_or(|(at, _)| at < observed) {
-            *latest = Some((observed, &session.id));
+        if latest.is_none_or(|(at, _, _)| at < observed) {
+            *latest = Some((observed, &session.id, session));
         }
     }
-    let href = |found: Option<(_, &SessionId)>| found.map(|(_, id)| route::session_href(id));
+    let restart = work.and_then(|(_, _, session)| {
+        crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
+    });
+    let href = |found: Option<(_, &SessionId, _)>| found.map(|(_, id, _)| route::session_href(id));
     CardSessions {
         work: href(work),
         chat: href(chat),
+        restart,
     }
 }
 
@@ -744,7 +753,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
             moved_at: card.moved_at,
         }),
         waiting: card.open_attention > 0,
-        sessions: card_sessions(snapshot, card),
+        sessions: card_sessions(snapshot, card, now),
         queue: card.display.queue.as_ref().map(|q| q.label.clone()),
         enqueue: card.display.enqueue.clone(),
         order: card.display.order.as_ref().map(|order| {
@@ -1232,8 +1241,9 @@ mod tests {
     use deck_api::{
         AgentSession, AttentionId, AttentionKind, AttentionStatus, AutoStart, CardBadge,
         CardDisplay, CardIssue, CardOrder, CardOrderTrack, CardPr, Freshness, IssueNumber,
-        LinkOrigin, ObservationSource, PrRef, ProjectId, RepoRef, Rev, SessionId,
-        SessionObservation, SourceStatus, Tag, Track, TrackId, TrackLink, WorkBinding, WorkSummary,
+        LinkOrigin, ObservationSource, PrRef, ProjectId, RepoRef, RestartAction, Rev, SessionId,
+        SessionObservation, SessionSaid, SourceStatus, Tag, Track, TrackId, TrackLink, WorkBinding,
+        WorkSummary,
     };
 
     use super::*;
@@ -2019,7 +2029,8 @@ mod tests {
             sessions(&state),
             CardSessions {
                 work: None,
-                chat: Some(route::session_href(&SessionId("chat".into())))
+                chat: Some(route::session_href(&SessionId("chat".into()))),
+                restart: None,
             }
         );
 
@@ -2032,7 +2043,8 @@ mod tests {
             sessions(&state),
             CardSessions {
                 work: Some(route::session_href(&SessionId("imported".into()))),
-                chat: None
+                chat: None,
+                restart: None,
             }
         );
 
@@ -2051,6 +2063,75 @@ mod tests {
             sessions(&state).work,
             Some(route::session_href(&SessionId("newer".into())))
         );
+    }
+
+    /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと
+    /// そのセッションが発言していないときだけ出す。
+    #[test]
+    fn a_card_shows_how_deck_handled_its_work_after_a_restart() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::InProgress, vec![])];
+        let before = |secs: i64| Timestamp::from_unix_secs(at().unix_secs() - secs).unwrap();
+        let handled = |secs_before: i64, action: RestartAction| RestartHandling {
+            at: before(secs_before),
+            action,
+            reason: "理由".into(),
+        };
+        let mut work = session("w", Some(SessionRole::Work));
+        work.restart_handling = Some(handled(120, RestartAction::AwaitingPr));
+        let mut chat = session("c", Some(SessionRole::Chat));
+        chat.restart_handling = Some(handled(60, RestartAction::Resumed));
+        state.sessions = vec![work, chat];
+        state.bindings = ["w", "c"]
+            .into_iter()
+            .map(|id| WorkBinding {
+                target: BindingTarget::Track(TrackId("t".into())),
+                session: SessionId(id.into()),
+            })
+            .collect();
+        let restart = |state: &StateSnapshot| {
+            board_cards(state, "p", Column::InProgress, at(), true)[0]
+                .sessions
+                .restart
+                .clone()
+        };
+        // 相談のセッションの扱いではなく、作業のセッションの扱いを出す。
+        let shown = restart(&state).unwrap();
+        assert_eq!(shown.action, RestartAction::AwaitingPr);
+        assert!(
+            crate::agent_list::restart_label(&shown, at(), 0)
+                .starts_with("再起動のあと：PR の結果を待っている（")
+        );
+
+        // 相談のセッションが話しても消えない。作業のセッションが扱いのあとに話したら消える。
+        let said = |id: &str, secs_before: i64| SessionSaid {
+            session: SessionId(id.into()),
+            seq: 1,
+            at: before(secs_before),
+        };
+        state.said = vec![said("c", 10)];
+        assert!(restart(&state).is_some());
+        state.said.push(said("w", 10));
+        assert_eq!(restart(&state), None);
+        state.said.clear();
+
+        // 作業のセッションが2つあれば、カードが開く（観測の新しい）ほうの扱いを出す。
+        let mut newer = session("n", Some(SessionRole::Work));
+        newer.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::AgentsCli,
+        });
+        newer.restart_handling = Some(handled(7_200, RestartAction::Left));
+        state.sessions.push(newer);
+        state.bindings.push(WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("n".into()),
+        });
+        assert_eq!(restart(&state).unwrap().action, RestartAction::Left);
+
+        // 1日より前の扱いは出さない。
+        state.sessions[2].restart_handling = Some(handled(86_401, RestartAction::Left));
+        assert_eq!(restart(&state), None);
     }
 
     #[test]
