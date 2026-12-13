@@ -1,4 +1,5 @@
 //! スレッドの会話。スレッドのセッションの発言を古い順に並べ、日付が変わる所に区切りを入れ、送る欄を置く。
+//! 会話の代わりに、同じセッションのステップ（LLM の呼び出しとツールの実行）を時間の流れで見ることもできる（#486）。
 
 use deck_api::{
     ChatLine, MessageRef, ProjectId, SessionId, SessionState, ThreadAnchor, ThreadId, ThreadPage,
@@ -20,6 +21,7 @@ use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_date, local_time};
+use crate::view::trace::SessionTraceView;
 use crate::view::unread::{break_before, earlier_if};
 
 /// 読む発言の数。
@@ -100,10 +102,44 @@ pub fn ThreadChat(
         })
     };
 
+    let shown = RwSignal::new(Shown::Chat);
+    // ステップを見ている間は、セッションの状態が変わるたびに取り直す（進んでいるターンを映す）。
+    let steps_shown = Signal::derive(move || {
+        observed.track();
+        shown.get() == Shown::Steps
+    });
+    let shown_tab = move |which: Shown, name: &'static str, title: &'static str| {
+        view! {
+            <button
+                type="button"
+                class="tab"
+                class:on=move || shown.get() == which
+                aria-pressed=move || (shown.get() == which).to_string()
+                title=title
+                on:click=move |_| shown.set(which)
+            >
+                {name}
+            </button>
+        }
+    };
+
     view! {
         <section class="posts" aria-label="スレッドの会話">
             {move || loaded.error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
-            <ol class="posts">
+            // Claude がまだ動いていないスレッドには、見るステップがないので札を出さない。
+            <Show when=move || session.with(Option::is_some)>
+                <div class="tabs thread-views" role="group" aria-label="見せ方">
+                    {shown_tab(Shown::Chat, "会話", "Claude とのやりとりを発言の順に見る")}
+                    {shown_tab(Shown::Steps, "ステップ", "LLM の呼び出しとツールの実行を、かかった時間と成否で見る")}
+                </div>
+            </Show>
+            {move || {
+                (shown.get() == Shown::Steps)
+                    .then(|| session.get())
+                    .flatten()
+                    .map(|id| view! { <SessionTraceView session=StoredValue::new(id) shown=steps_shown /> })
+            }}
+            <ol class="posts" hidden=move || shown.get() == Shown::Steps && session.with(Option::is_some)>
                 {earlier_if(move || new_at.get())}
                 <For
                     each=move || keyed(with_day_breaks(lines(), |line| Some(local_date(line.at))), |line| line.seq)
@@ -174,6 +210,13 @@ fn LineView(
             {actions}
         </li>
     }
+}
+
+/// 会話の見せ方。発言の並びか、ステップの時間の流れか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Chat,
+    Steps,
 }
 
 /// 下の欄の書き方。Claude に相談するか、Claude を動かさずに返信だけを残すか。
