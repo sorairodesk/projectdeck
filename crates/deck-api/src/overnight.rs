@@ -66,6 +66,10 @@ pub struct OvernightSummary {
     /// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
     /// `notices` に分ける。
     pub waiting: Vec<AttentionItem>,
+    /// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」
+    /// もの）。`answer` が何を選んだか。
+    #[serde(default)]
+    pub decided: Vec<AttentionItem>,
     /// 夜のあいだに、答えがないまま期限が来て断った権限の確認。
     pub declined: Vec<AttentionItem>,
     /// 夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた

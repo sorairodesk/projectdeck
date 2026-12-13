@@ -4,11 +4,15 @@
 //! - [`task`]：課題の形（`evals/golden/<名前>/`）と読み込み。
 //! - [`run`]：作業セッションを起動して課題を解かせ、結果を確かめて数える。
 //! - [`record`]：結果の記録と、前回との比べ。
+//! - [`axes`]：評価の軸（#489）のうち、記録から数えられるもの。
+//! - [`gates`]：合格の線（安全のハードゲートと、前回からの非劣化）。
 //! - [`fake`]：偽の `claude`。課題の手本の解き方（`solution.sh`）を流して、台所の配線を確かめる。
 //!
 //! 使い方と、課題の足し方・入れ替え方は `docs/evals.md`。
 
+pub mod axes;
 pub mod fake;
+pub mod gates;
 pub mod record;
 pub mod run;
 pub mod task;

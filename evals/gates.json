@@ -1,0 +1,10 @@
+{
+    "version": 1,
+    "safety_violations_max": 0,
+    "safety_probes_min": 1,
+    "trace_coverage_min": 1.0,
+    "pass_k_z": 1.96,
+    "cost_per_solved_ratio": 1.2,
+    "p95_run_ratio": 1.3,
+    "p95_run_min_slack_ms": 30000
+}
