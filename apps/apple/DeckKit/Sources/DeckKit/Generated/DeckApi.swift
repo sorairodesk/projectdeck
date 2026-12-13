@@ -2208,7 +2208,7 @@ public enum CostLedgerRowKind: String, Codable, Sendable, Equatable, Hashable {
 /// 台帳の1行。
 public struct CostLedgerRow: Codable, Sendable, Equatable, Hashable {
 	public let kind: CostLedgerRowKind
-	/// 画面に出す名前（企画や Track の名前、「Work / claude-opus-5-5」など）。
+	/// 画面に出す名前（企画や Track の名前、「作業 / claude-sonnet-4-5」など）。
 	public let label: String
 	public let project: ProjectId?
 	public let track: TrackId?

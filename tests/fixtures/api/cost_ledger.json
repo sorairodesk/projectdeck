@@ -2,8 +2,8 @@
   "by_executor": [
     {
       "kind": "executor",
-      "label": "Work / claude-opus-5-5",
-      "model": "claude-opus-5-5",
+      "label": "作業 / claude-sonnet-4-5",
+      "model": "claude-sonnet-4-5",
       "role": "work",
       "tally": {
         "cache_read_tokens": 36840000,
