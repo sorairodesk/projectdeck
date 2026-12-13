@@ -2,8 +2,8 @@
 //! 画面の確かめに使う。名前・リポジトリ・番号はすべて作りもので、実在の企画とは関係ない。
 
 use deck_api::{
-    CiState, Column, IssueNumber, PrRef, PrState, Priority, ProjectId, ProjectSummary, RepoRef,
-    Tag, Timestamp, WorkRef, WorkSummary,
+    CiState, Column, IdempotencyKey, IssueNumber, PrRef, PrState, Priority, ProjectId,
+    ProjectSummary, RepoRef, Tag, Timestamp, UpdateTrackRequest, WorkRef, WorkSummary,
 };
 
 /// 見本の企画の名前と、その作業（列・題・優先度・PR）。
@@ -166,4 +166,41 @@ pub fn sample(now: Timestamp) -> (Vec<ProjectSummary>, Vec<WorkSummary>) {
         }
     }
     (projects, works)
+}
+
+/// 取り込んだ Track を、見本の作業の列に並べる。Deck は GitHub の列を採用の許可にしないので（#299）、
+/// 取り込んだばかりの Track は Idea（閉じた Issue は Done）に並ぶ。見本では、看板に列が並んだ姿を
+/// 見せるために、作業の列へ動かす。
+pub fn arrange(service: &deck_service::Service) -> Result<(), Box<dyn std::error::Error>> {
+    service.refresh_works()?;
+    let snapshot = service
+        .snapshot()
+        .map_err(|e| format!("状態を読めない: {e:?}"))?;
+    for card in &snapshot.tracks {
+        let track = &card.track;
+        let wanted = PROJECTS
+            .iter()
+            .flat_map(|p| p.works.iter())
+            .find(|w| w.title == track.title)
+            .map(|w| w.column);
+        let Some(column) = wanted.filter(|c| *c != track.column) else {
+            continue;
+        };
+        service
+            .update_track(
+                &track.id,
+                UpdateTrackRequest {
+                    title: None,
+                    column: Some(column),
+                    priority: None,
+                    clear_priority: false,
+                    tags: None,
+                    model: None,
+                    clear_model: false,
+                    idempotency_key: IdempotencyKey(format!("sample-{}", track.id.0)),
+                },
+            )
+            .map_err(|e| format!("Track を動かせない: {e:?}"))?;
+    }
+    Ok(())
 }

@@ -92,6 +92,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
     })?);
+    if with_sample {
+        sample::arrange(&service)?;
+    }
     spawn_background(service.clone(), Intervals::default());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("http://{bind}/v2/state");
