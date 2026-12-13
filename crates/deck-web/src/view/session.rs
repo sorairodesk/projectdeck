@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
-    AgentSession, AttentionItem, BindingTarget, BlockId, ChannelRef, ContentBlock,
+    AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
     ConversationMessage, Detail, IdempotencyKey, MessageRef, MessageRole, OmitReason, ProjectId,
     SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp, Truncation,
-    WorkRef,
+    WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -1247,6 +1247,78 @@ fn SessionComposer(
             None
         }
     });
+    // 再開できないセッションの代わりに始める先（#342）。
+    let restart_to = Memo::new(move |_| {
+        let session = info.with(|i| i.as_ref().map(|i| i.session.clone()))?;
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .and_then(|s| chat::restart_target(&session, &s.bindings))
+        })
+    });
+    let restarting = RwSignal::new(false);
+    // 失敗や時間切れのあとに押し直しても2つ起動しないように、始められるまで同じ鍵を使う。
+    let restart_key = StoredValue::new(None::<IdempotencyKey>);
+    // 断られた文を最初の文にして、同じ役割・同じ紐づけで新しいセッションを始め、その画面へ移る。
+    // 文は始められてから順番待ちから外す（始める途中で画面を移っても、文は下書きとして残る）。
+    let restart = Callback::new(move |()| {
+        let Some(chat::Restart { role, target, also }) = restart_to.get_untracked() else {
+            return;
+        };
+        let text = outbox
+            .with_untracked(|o| o.unsent(false))
+            .unwrap_or_default();
+        let key = restart_key
+            .try_update_value(|key| key.get_or_insert_with(client::new_key).clone())
+            .unwrap_or_else(client::new_key);
+        let request = StartSessionRequest {
+            role,
+            target,
+            prompt: (!text.trim().is_empty()).then_some(text),
+            model: None,
+            effort: None,
+            idempotency_key: key,
+        };
+        let from = id.get_value();
+        restarting.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match client::start_session(&request).await {
+                Ok(response) => {
+                    restart_key.try_set_value(None);
+                    outbox.try_update(Outbox::discard);
+                    let session = response.session.id;
+                    // Track の画面や bot からも同じように見えるよう、元のほかの紐づけを足す。足せなくても
+                    // 新しいセッションは使える。
+                    for target in also {
+                        let request = BindingRequest {
+                            binding: WorkBinding {
+                                target,
+                                session: session.clone(),
+                            },
+                            idempotency_key: client::new_key(),
+                        };
+                        let _ = client::add_binding(&request).await;
+                    }
+                    // まだこの会話を開いているときだけ、新しい会話へ移る。
+                    if let Some(window) = web_sys::window() {
+                        let location = window.location();
+                        if location
+                            .hash()
+                            .is_ok_and(|hash| hash == route::session_href(&from))
+                        {
+                            let _ = location.set_hash(&route::session_href(&session));
+                        }
+                    }
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!(
+                        "新しいセッションを始められませんでした：{failure}"
+                    )));
+                }
+            }
+            restarting.try_set(false);
+        });
+    });
     let interrupt = move |_| {
         stopping.set(true);
         error.set(None);
@@ -1283,6 +1355,10 @@ fn SessionComposer(
                 if !back.is_empty() {
                     draft.put_back(&back);
                 }
+            })
+            on_restart=restart
+            can_restart=Signal::derive(move || {
+                restart_to.with(Option::is_some) && !restarting.get() && outbox.with(Outbox::text_only)
             })
         />
         <Composer

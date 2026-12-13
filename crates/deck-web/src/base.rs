@@ -30,7 +30,9 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::Offline(reason) => write!(f, "サービスに届かない（{reason}）"),
-            ClientError::Api(error) => write!(f, "サービスが失敗を返した（{}）", error.message),
+            // サービスは `message` を画面に出せる文で返す（パスや OS の生のエラーは入れない。#375）。
+            // 前置きを付けると、読む文が長くなるだけなので、そのまま出す（#342、#324）。
+            ClientError::Api(error) => f.write_str(&error.message),
             ClientError::Decode(reason) => write!(f, "応答を読めない（{reason}）"),
         }
     }
