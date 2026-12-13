@@ -55,6 +55,7 @@ pub mod timeline;
 pub mod trace;
 pub mod unread;
 pub mod vault;
+pub mod weekly_review;
 
 #[cfg(target_arch = "wasm32")]
 mod browser;

@@ -1,0 +1,177 @@
+//! 週ごとの振り返り（#230 の最初の段）。
+//!
+//! 1週間の判断（閉じた判断待ち）、終わった Track と止まった Track、作業の PR の失敗（#150 の記録）、
+//! Claude の使った量（#526 の金額の目安）、まだ答えていない判断待ちを、1つの応答にまとめる。
+//! サービスが呼ばれたときに今の記録から集める。来週に効く点を AI で選ぶ段と、振り返りを記録として
+//! 残して前の週と照らす段は、この後に足す。
+//!
+//! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
+//! 入れない。パスは [`weekly_review_paths`] に置く。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AttentionId, ClaudeUsageBreakdown, Column, IssueNumber, ProjectId, RepoRef, SessionId,
+    Timestamp, TrackId,
+};
+
+/// 振り返る日数の既定。
+pub const WEEKLY_REVIEW_DAYS: u32 = 7;
+/// 振り返る日数の上限。
+pub const WEEKLY_REVIEW_MAX_DAYS: u32 = 31;
+/// 作業中・Preview のまま、この日数より長く動いていない Track を「止まった」とする。
+pub const WEEKLY_REVIEW_STALL_DAYS: u32 = 2;
+
+/// [`weekly_review_paths::WEEKLY_REVIEW`] の問い合わせ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyReviewQuery {
+    /// この企画だけ。ないときは全部の企画。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// 今からさかのぼる日数（既定 [`WEEKLY_REVIEW_DAYS`]、上限 [`WEEKLY_REVIEW_MAX_DAYS`]）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+}
+
+/// 週ごとの振り返り（`GET /v2/weekly-review`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyReview {
+    /// 振り返った期間の始まり。
+    pub since: Timestamp,
+    /// 振り返った期間の終わり（集めた時刻）。
+    pub until: Timestamp,
+    /// 絞った企画。全部の企画なら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// 期間の中で閉じた判断待ち（権限の確認を除く）。新しい順。
+    pub decisions: Vec<WeeklyDecision>,
+    /// まだ答えていない判断待ち（権限の確認を除く）。古い順。
+    pub pending: Vec<WeeklyDecision>,
+    /// 期間の中で Done の列に入った Track。新しい順。
+    pub tracks_done: Vec<WeeklyTrack>,
+    /// 作業中・Preview のまま [`WEEKLY_REVIEW_STALL_DAYS`] 日より長く動いていない Track。古い順。
+    pub tracks_stalled: Vec<WeeklyTrack>,
+    /// 期間の中で記録した、作業の PR の失敗。新しい順。
+    pub incidents: Vec<WeeklyIncident>,
+    /// 失敗の記録を読めなかったときの理由。記録がまだないだけなら省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incidents_error: Option<String>,
+    /// Claude の使った量（金額の目安）。数えられなかったときは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<WeeklyCost>,
+}
+
+/// 判断待ち1件（閉じたものと、まだ開いているもの）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyDecision {
+    pub id: AttentionId,
+    /// 判断待ちの企画（作業か、セッションの紐づけから）。分からなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// 種類の名前（「判断」など）。
+    pub kind_label: String,
+    /// 問い。
+    pub title: String,
+    /// 答えの要約。開いているものは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Deck が利用者に聞かずに答えたか（期限で推す案に決めたものを含む）。
+    #[serde(default)]
+    pub by_deck: bool,
+    pub created_at: Timestamp,
+    /// 閉じた時刻。開いているものは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+}
+
+/// Track 1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyTrack {
+    pub id: TrackId,
+    pub project: ProjectId,
+    pub title: String,
+    pub column: Column,
+    /// 最後に動いた時刻。
+    pub updated_at: Timestamp,
+}
+
+/// 作業の PR の失敗の種類（#150 の記録の `kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WeeklyIncidentKind {
+    /// CI が落ちた。
+    CiFailed,
+    /// 独立レビューが差し戻した。
+    ReviewDeclined,
+    /// マージキューで止まった。
+    QueueFailed,
+    /// merge 先と衝突した。
+    MergeConflict,
+    /// この版が知らない種類。
+    #[serde(other)]
+    Other,
+}
+
+impl WeeklyIncidentKind {
+    /// 画面に出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CiFailed => "CI の失敗",
+            Self::ReviewDeclined => "レビューの差し戻し",
+            Self::QueueFailed => "キューで停止",
+            Self::MergeConflict => "衝突",
+            Self::Other => "そのほか",
+        }
+    }
+}
+
+/// 作業の PR の失敗1件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyIncident {
+    pub at: Timestamp,
+    pub kind: WeeklyIncidentKind,
+    pub project: ProjectId,
+    pub repo: RepoRef,
+    pub pr: IssueNumber,
+    pub title: String,
+    /// レビュー・キューの理由（外から来た文）。長いものは切ってある。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 落ちた検査の名前。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<String>,
+    /// PR の作業の Issue の番号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<IssueNumber>,
+}
+
+/// Claude の使った量。今は稼働状況と同じ範囲（[`crate::ClaudeUsage::counted_since`] から）で数える。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyCost {
+    /// 数えた範囲の始まり。振り返りの期間より短いことがある。
+    pub counted_since: Timestamp,
+    /// 合計と内訳。企画で絞ったときは、その企画のセッションの行だけを残し、合計もその行の和にする。
+    pub usage: ClaudeUsageBreakdown,
+}
+
+/// 週ごとの振り返りのパス。
+pub mod weekly_review_paths {
+    /// サービスの router に書くひな形。問い合わせは [`super::WeeklyReviewQuery`]。
+    pub const WEEKLY_REVIEW: &str = "/v2/weekly-review";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_incident_kind_still_reads() {
+        let kind: WeeklyIncidentKind = serde_json::from_str("\"later_kind\"").unwrap();
+        assert_eq!(kind, WeeklyIncidentKind::Other);
+        let kind: WeeklyIncidentKind = serde_json::from_str("\"review_declined\"").unwrap();
+        assert_eq!(kind.label(), "レビューの差し戻し");
+    }
+}
