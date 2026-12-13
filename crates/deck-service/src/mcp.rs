@@ -195,6 +195,7 @@ fn answer(
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let arguments = &params["arguments"];
+            let started = std::time::Instant::now();
             let result = match caller {
                 Caller::Dot(coordinator) => call(service, coordinator, name, arguments),
                 Caller::Duet => duet_call(service, name, arguments, None),
@@ -203,6 +204,23 @@ fn answer(
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (error.message, true),
             };
+            // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
+            let (server, who) = match caller {
+                Caller::Dot(coordinator) => (McpCallServer::Dot, Some(coordinator.0.clone())),
+                Caller::Duet => (McpCallServer::Duet, None),
+            };
+            service.mcp_calls.record(
+                service.clock.now(),
+                crate::mcp_calls::CallRecord {
+                    server,
+                    caller: who,
+                    tool: name,
+                    arguments,
+                    error: is_error.then_some(text.as_str()),
+                    result: &text,
+                    started,
+                },
+            );
             // 返却の大きさだけを数える（中身は残さない）。定義にある名前は自分の名前で数える。
             service.mcp_usage.called(
                 caller.server(),
