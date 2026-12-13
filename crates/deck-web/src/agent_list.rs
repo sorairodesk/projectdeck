@@ -5,8 +5,8 @@
 
 use deck_api::{
     AgentList, AgentRow, AgentSectionKind, AgentSession, BindingTarget, Effort, ExternalSource,
-    ProjectId, SessionId, SessionRole, SessionState, StateSnapshot, Timestamp, Track, TrackItem,
-    UsageTotal, WorkRef, WorkSummary,
+    ProjectId, RestartAction, RestartHandling, SessionId, SessionRole, SessionState, StateSnapshot,
+    Timestamp, Track, TrackItem, UsageTotal, WorkRef, WorkSummary,
 };
 
 use crate::cards::{ago, clock, session_class};
@@ -265,6 +265,25 @@ pub fn session_facts(session: &AgentSession, now: Timestamp, offset: i64) -> Vec
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// サービスの再起動や版の切り替えのあと、Deck がこのセッションをどう扱ったかの1行（#491）。
+/// 扱い・時刻・理由。扱いの記録がないセッションでは出さない。
+pub fn restart_label(handling: &RestartHandling, now: Timestamp, offset: i64) -> String {
+    let action = match handling.action {
+        RestartAction::Resumed => "続きを頼んだ",
+        RestartAction::DotNotified => "bot に知らせた",
+        RestartAction::AwaitingPr => "PR の結果を待っている",
+        RestartAction::AskedUser => "利用者に聞いた",
+        RestartAction::Left => "何もしなかった",
+    };
+    let time = clock(handling.at, now, offset);
+    let reason = handling.reason.trim();
+    if reason.is_empty() {
+        format!("再起動のあと：{action}（{time}）")
+    } else {
+        format!("再起動のあと：{action}（{time}）。{reason}")
+    }
 }
 
 /// 使用量の1行。費用と、入力・出力のトークン数。
@@ -530,6 +549,29 @@ mod tests {
         );
         assert_eq!(title, "Track の題名");
         assert_eq!(work_of_track(&track(serde_json::json!([])), &[]), None);
+    }
+
+    #[test]
+    fn restart_handling_says_what_deck_did_when_and_why() {
+        let handling = RestartHandling {
+            at: at(NOW - 600),
+            action: RestartAction::DotNotified,
+            reason: "止まった作業を bot に知らせた".into(),
+        };
+        assert_eq!(
+            restart_label(&handling, at(NOW), 0),
+            format!(
+                "再起動のあと：bot に知らせた（{}）。止まった作業を bot に知らせた",
+                clock(at(NOW - 600), at(NOW), 0)
+            )
+        );
+        let quiet = RestartHandling {
+            action: RestartAction::Left,
+            reason: "  ".into(),
+            ..handling
+        };
+        assert!(restart_label(&quiet, at(NOW), 0).starts_with("再起動のあと：何もしなかった（"));
+        assert!(restart_label(&quiet, at(NOW), 0).ends_with('）'));
     }
 
     #[test]
