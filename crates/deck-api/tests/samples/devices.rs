@@ -89,11 +89,11 @@ pub fn cases() -> Vec<Case> {
                 }],
                 by_executor: vec![CostLedgerRow {
                     kind: CostLedgerRowKind::Executor,
-                    label: "Work / claude-opus-5-5".into(),
+                    label: "作業 / claude-sonnet-4-5".into(),
                     project: None,
                     track: None,
                     role: Some(SessionRole::Work),
-                    model: Some("claude-opus-5-5".into()),
+                    model: Some("claude-sonnet-4-5".into()),
                     tally: tally(18_420_000, 3, 7),
                 }],
             },

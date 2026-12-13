@@ -7,7 +7,7 @@
           "$ref": "#/$defs/CostLedgerRowKind"
         },
         "label": {
-          "description": "画面に出す名前（企画や Track の名前、「Work / claude-opus-5-5」など）。",
+          "description": "画面に出す名前（企画や Track の名前、「作業 / claude-sonnet-4-5」など）。",
           "type": "string"
         },
         "model": {

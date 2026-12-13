@@ -73,7 +73,7 @@ pub enum CostLedgerRowKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CostLedgerRow {
     pub kind: CostLedgerRowKind,
-    /// 画面に出す名前（企画や Track の名前、「Work / claude-opus-5-5」など）。
+    /// 画面に出す名前（企画や Track の名前、「作業 / claude-sonnet-4-5」など）。
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectId>,
