@@ -889,8 +889,28 @@ pub struct ReviewLine {
     pub state: &'static str,
     /// bot の判断の理由、独立レビューの要点、または状態の説明。
     pub detail: Option<String>,
+    /// 畳んで出す独立レビューの記録（理由とテストの対応表）。差し戻しのときは理由を `detail` に
+    /// 出すので、ここには残り（テストの対応表）だけを入れる。
+    pub record: Option<String>,
     /// 終わった件か（キューに入れた・閉じた）。
     pub finished: bool,
+}
+
+/// 独立レビューの記録の末尾に付くテストの対応表の見出し（deck-service の `test_map::SECTION`）。
+const TEST_MAP_SECTION: &str = "［テストの対応］";
+
+/// 独立レビューの記録を、理由とテストの対応表に分ける。どちらも空なら `None`。
+fn split_review(text: &str) -> (Option<&str>, Option<&str>) {
+    let (reason, table) = match text.find(TEST_MAP_SECTION) {
+        Some(at) => (&text[..at], Some(&text[at..])),
+        None => (text, None),
+    };
+    (present(reason), table.and_then(present))
+}
+
+/// 前後の空白を除いて、空でなければ返す。
+fn present(text: &str) -> Option<&str> {
+    Some(text.trim()).filter(|s| !s.is_empty())
 }
 
 /// 企画のレビュー。進んでいる件と差し戻しを先に、終わった件を新しい順にあとへ並べる。
@@ -905,22 +925,28 @@ pub fn review_lines(snapshot: &StateSnapshot, project: &str) -> Vec<ReviewLine> 
     reviews.sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
     reviews
         .into_iter()
-        .map(|r| ReviewLine {
-            id: r.id.clone(),
-            title: format!("#{} {}", r.pr.number().0, r.title),
-            url: r.url.clone(),
-            state: r.state_label(),
-            detail: r
-                .judgment
-                .clone()
-                .filter(|_| r.state == PrReviewState::Held)
-                .or_else(|| {
-                    r.review
-                        .clone()
-                        .filter(|_| r.state == PrReviewState::Declined)
-                })
-                .or_else(|| r.message.clone()),
-            finished: finished(r),
+        .map(|r| {
+            let declined = r.state == PrReviewState::Declined;
+            let (reason, table) = r.review.as_deref().map_or((None, None), split_review);
+            let record = if declined {
+                table.map(str::to_owned)
+            } else {
+                r.review.as_deref().and_then(present).map(str::to_owned)
+            };
+            ReviewLine {
+                id: r.id.clone(),
+                title: format!("#{} {}", r.pr.number().0, r.title),
+                url: r.url.clone(),
+                state: r.state_label(),
+                detail: r
+                    .judgment
+                    .clone()
+                    .filter(|_| r.state == PrReviewState::Held)
+                    .or_else(|| reason.filter(|_| declined).map(str::to_owned))
+                    .or_else(|| r.message.clone()),
+                record,
+                finished: finished(r),
+            }
         })
         .collect()
 }
@@ -1379,6 +1405,30 @@ mod tests {
         );
         assert_eq!(lines[2].detail.as_deref(), Some("説明"));
         assert!(lines[2].finished && !lines[0].finished);
+        // 通った件も、独立レビューの記録を畳んで見られる。
+        assert_eq!(lines[1].record.as_deref(), Some("要点"));
+        assert_eq!(lines[2].record.as_deref(), Some("要点"));
+        // 差し戻しは理由を1行に出すので、記録の側には重ねない。
+        assert_eq!(lines[0].record, None);
+    }
+
+    #[test]
+    fn review_lines_keep_the_test_map_out_of_the_declined_reason() {
+        let table = "［テストの対応］変えた本体のファイル 1 件\nテストも変えた:\n- `a.rs`（同じファイルの中）";
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut declined = pr_review(1, "p", PrReviewState::Declined, 2_000);
+        declined.review = Some(format!("直す点\n\n{table}"));
+        let mut passed = pr_review(2, "p", PrReviewState::Enqueued, 1_000);
+        passed.review = Some(format!("問題なし\n\n{table}"));
+        state.pr_reviews = vec![declined, passed];
+        let lines = review_lines(&state, "p");
+        assert_eq!(lines[0].detail.as_deref(), Some("直す点"));
+        assert_eq!(lines[0].record.as_deref(), Some(table));
+        assert_eq!(lines[1].detail.as_deref(), Some("説明"));
+        assert_eq!(
+            lines[1].record.as_deref(),
+            Some(format!("問題なし\n\n{table}").as_str())
+        );
     }
 
     fn hued(mut project: ProjectSummary, hue: u32) -> ProjectSummary {
