@@ -329,11 +329,15 @@ pub trait CliReader: Send {
     fn read_line(&mut self) -> Result<Option<String>, AgentError>;
 }
 
-/// 子プロセスを起動する。本物は `claude` を起動し、deck-agent のテストでは
+/// 子プロセスを起動する。本物は実行役（既定は `claude`）を起動し、deck-agent のテストでは
 /// [`crate::fake::FakeCliLauncher`] に差し替える。
 pub trait CliLauncher: Send + Sync {
     type Writer: CliWriter;
     type Reader: CliReader;
+    /// [`CliLauncher::launch`] が起動する実行役（[`crate::Executor`]）。[`crate::ClaudeRuntime`] は
+    /// これでセッションの状態（出力の読み方）を作るので、`launch` と同じ実行役を返すこと。
+    /// 別の起動役を包むものは、中身の `executor()` をそのまま返す。
+    fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
 }
