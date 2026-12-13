@@ -900,6 +900,433 @@ fn name_gaps() -> Vec<Gap> {
 // ---------------------------------------------------------------------------------------------
 // 前からある欠けの表
 
+// ---------------------------------------------------------------------------------------------
+// キーボード：押せる要素に Tab で届き、キーで動かせるか（axe-core の scrollable-region-focusable や
+// eslint-plugin-jsx-a11y の click-events-have-key-events・no-static-element-interactions・
+// no-positive-tabindex に合わせた）。
+
+/// 生まれつき Tab で届き、キーで押せる札。
+const NATIVE_INTERACTIVE: &[&str] = &[
+    "a", "button", "input", "select", "textarea", "summary", "option", "label", "details", "form",
+];
+
+/// 押すと動く出来事。キーで同じことができないと、マウスや指だけの操作になる。
+const POINTER_EVENTS: &[&str] = &["on:click", "on:dblclick", "on:mousedown", "on:mouseup"];
+
+/// 部品の役割。付けたら Tab で届き（tabindex）、キーで動く（on:keydown など）ことが要る。
+const WIDGET_ROLES: &[&str] = &[
+    "button",
+    "link",
+    "checkbox",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "option",
+    "radio",
+    "switch",
+    "tab",
+    "treeitem",
+    "gridcell",
+    "slider",
+    "spinbutton",
+    "combobox",
+    "textbox",
+    "searchbox",
+];
+
+/// 開きの札から、それに対応する閉じの札の前までの中身。自分で閉じる札は空。
+fn element_body<'a>(src: &'a str, tag: &Tag) -> &'a str {
+    if tag.self_closing {
+        return "";
+    }
+    let close = format!("</{}>", tag.name);
+    let bytes = src.as_bytes();
+    let mut depth = 1;
+    let mut i = tag.end;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = skip_string(bytes, i);
+            continue;
+        }
+        if src[i..].starts_with(&close) {
+            depth -= 1;
+            if depth == 0 {
+                return &src[tag.end..i];
+            }
+            i += close.len();
+            continue;
+        }
+        if bytes[i] == b'<'
+            && let Some(inner) = read_tag(src, i)
+        {
+            if inner.name == tag.name && !inner.self_closing {
+                depth += 1;
+            }
+            i = inner.end;
+            continue;
+        }
+        i += 1;
+    }
+    &src[tag.end..]
+}
+
+fn attr_is(tag: &Tag, name: &str, values: &[&str]) -> bool {
+    matches!(tag.attr(name), Some(Some(v)) if values.contains(&v.as_str()))
+}
+
+fn has_event(tag: &Tag, names: &[&str]) -> bool {
+    tag.attrs
+        .iter()
+        .any(|(attr, _)| names.contains(&attr.as_str()))
+}
+
+fn keyboard_gaps_in(file: &str, raw: &str) -> Vec<Gap> {
+    let src = blank_comments(raw);
+    let mut gaps = Vec::new();
+    let mut push = |tag: &Tag, kind: &'static str, what: &str| {
+        gaps.push(Gap {
+            kind,
+            file: file.to_string(),
+            key: tag.key(),
+            detail: format!("{}行目: {what}", line_of(&src, tag.start)),
+        });
+    };
+    let handles_escape = src.contains("\"Escape\"");
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = skip_string(bytes, i);
+                continue;
+            }
+            b'<' => {}
+            _ => {
+                i += 1;
+                continue;
+            }
+        }
+        let Some(tag) = read_tag(&src, i) else {
+            i += 1;
+            continue;
+        };
+        // 部品（大文字で始まる名前）は中で札を書くので、ここでは見ない。
+        let element = tag.name.starts_with(|c: char| c.is_ascii_lowercase());
+        let hidden = attr_is(&tag, "aria-hidden", &["true"]);
+        if let Some(Some(value)) = tag.attr("tabindex")
+            && value.trim().parse::<i32>().is_ok_and(|n| n > 0)
+        {
+            push(
+                &tag,
+                "keyboard",
+                "tabindex が正の数（焦点の順が画面の順とずれる。0 か -1 にする）",
+            );
+        }
+        if element
+            && !hidden
+            && !NATIVE_INTERACTIVE.contains(&tag.name.as_str())
+            && has_event(&tag, POINTER_EVENTS)
+        {
+            let widget = matches!(tag.attr("role"), Some(Some(role)) if WIDGET_ROLES.contains(&role.as_str()));
+            if widget {
+                if !tag.attrs.iter().any(|(attr, _)| attr == "tabindex")
+                    || !has_event(&tag, &["on:keydown", "on:keyup", "on:keypress"])
+                {
+                    push(
+                        &tag,
+                        "keyboard",
+                        "役割は部品だが、Tab で届かないかキーで動かない（tabindex と on:keydown を付ける）",
+                    );
+                }
+            } else {
+                // 中身のない幕（背景を押して閉じる）と、中に押せる部品がある囲みは、キーで同じことが
+                // できる（閉じるボタン・中の部品）。それ以外はマウスや指だけになる。
+                let body = element_body(&src, &tag);
+                let reachable = body.trim().is_empty()
+                    || body.contains("<button")
+                    || body.contains("<a ")
+                    || body.contains("<a\n");
+                if !reachable {
+                    push(
+                        &tag,
+                        "keyboard",
+                        "押せるが、キーボードでは届かない（<button> にするか、role・tabindex・on:keydown を付ける）",
+                    );
+                }
+            }
+        }
+        if element && attr_is(&tag, "role", &["dialog", "alertdialog"]) {
+            if !(tag.has("aria-label") || tag.has("aria-labelledby")) {
+                push(
+                    &tag,
+                    "dialog",
+                    "対話の窓に名前がない（aria-label か aria-labelledby を付ける）",
+                );
+            }
+            if !handles_escape {
+                push(
+                    &tag,
+                    "dialog",
+                    "対話の窓を Esc で閉じられない（同じファイルで \"Escape\" のキーを受ける）",
+                );
+            }
+        }
+        i = tag.end;
+    }
+    gaps
+}
+
+fn source_files() -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    rust_files(&crate_dir().join("src"), &mut files);
+    files
+        .iter()
+        .map(|path| (relative(path), std::fs::read_to_string(path).unwrap()))
+        .collect()
+}
+
+fn keyboard_gaps() -> Vec<Gap> {
+    source_files()
+        .iter()
+        .flat_map(|(file, raw)| keyboard_gaps_in(file, raw))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 焦点の枠：消したら、代わりの見た目を付ける（WCAG 2.4.7）。
+
+/// 焦点の枠の代わりになる見た目。
+const FOCUS_REPLACEMENTS: &[&str] = &[
+    "border",
+    "border-color",
+    "border-bottom",
+    "border-bottom-color",
+    "box-shadow",
+    "background",
+    "background-color",
+    "text-decoration",
+];
+
+/// 焦点の枠を消す宣言か。
+fn removes_outline(name: &str, value: &str) -> bool {
+    let value = value.trim_end_matches("!important").trim();
+    match name {
+        "outline" => matches!(value, "none" | "0" | "0px") || value.starts_with("none "),
+        "outline-style" => value == "none",
+        "outline-width" => matches!(value, "0" | "0px"),
+        _ => false,
+    }
+}
+
+/// 選び方の最後の組の、いちばん後ろの class（`.a .b:focus` なら `b`）。
+fn last_class(selector: &str) -> Option<&str> {
+    let last = selector.split_whitespace().last()?;
+    let dot = last.rfind('.')?;
+    let rest = &last[dot + 1..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// `tabindex="-1"` を付けた札の class。プログラムで焦点を移す囲み（対話の窓など）で、
+/// 枠を出さないのが普通なもの。
+fn programmatic_focus_classes(sources: &[(String, String)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (_, raw) in sources {
+        let src = blank_comments(raw);
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i = skip_string(bytes, i);
+                continue;
+            }
+            if bytes[i] == b'<'
+                && let Some(tag) = read_tag(&src, i)
+            {
+                if attr_is(&tag, "tabindex", &["-1"])
+                    && let Some(Some(class)) = tag.attr("class")
+                {
+                    out.extend(class.split_whitespace().map(str::to_string));
+                }
+                i = tag.end;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+fn focus_gaps_in(css: &[(String, String)], sources: &[(String, String)]) -> Vec<Gap> {
+    let quiet = programmatic_focus_classes(sources);
+    let mut gaps = Vec::new();
+    for (file, text) in css {
+        for (selector, decls) in rules(text) {
+            if !decls
+                .iter()
+                .any(|(name, value)| removes_outline(name, value))
+            {
+                continue;
+            }
+            if decls
+                .iter()
+                .any(|(name, _)| FOCUS_REPLACEMENTS.contains(&name.as_str()))
+            {
+                continue;
+            }
+            let all_quiet = split_top_level(&selector, ',')
+                .iter()
+                .all(|part| last_class(part).is_some_and(|class| quiet.iter().any(|q| q == class)));
+            if all_quiet {
+                continue;
+            }
+            gaps.push(Gap {
+                kind: "focus",
+                file: file.clone(),
+                key: one_line(&selector),
+                detail: "焦点の枠を消したが、代わりの見た目がない（border・box-shadow・background のどれかを変える）"
+                    .to_string(),
+            });
+        }
+    }
+    gaps
+}
+
+fn css_texts() -> Vec<(String, String)> {
+    css_files()
+        .iter()
+        .map(|path| (relative(path), std::fs::read_to_string(path).unwrap()))
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// 動き：動きを減らす設定（prefers-reduced-motion: reduce）で止まるか（WCAG 2.3.3）。
+
+/// `prefers-reduced-motion: reduce` の中の規則。
+fn reduced_motion_rules(css: &str) -> Vec<Rule> {
+    let css = strip_css_comments(css);
+    let bytes = css.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(at) = css[from..].find("@media") {
+        let start = from + at;
+        let Some(open) = css[start..].find('{').map(|o| start + o) else {
+            break;
+        };
+        let head: String = css[start..open].split_whitespace().collect();
+        let mut depth = 0;
+        let mut close = open;
+        for (k, b) in bytes.iter().enumerate().skip(open) {
+            match b {
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = k;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if head.contains("prefers-reduced-motion:reduce") {
+            out.extend(rules(&css[open + 1..close]));
+        }
+        from = close.max(open) + 1;
+    }
+    out
+}
+
+fn moves(name: &str, value: &str) -> bool {
+    let value = value.trim_end_matches("!important").trim();
+    match name {
+        "animation" | "animation-name" => value != "none",
+        "transition" => !matches!(value, "none" | "0s" | "0" | "none 0s"),
+        "transition-property" => value != "none",
+        _ => false,
+    }
+}
+
+fn stops(name: &str, value: &str) -> bool {
+    let value = value.trim_end_matches("!important").trim();
+    match name {
+        "animation" | "animation-name" | "transition" | "transition-property" => {
+            value == "none" || value.starts_with("none ")
+        }
+        "animation-duration" | "transition-duration" => value
+            .trim_end_matches('s')
+            .trim_end_matches('m')
+            .parse::<f64>()
+            .is_ok_and(|n| n <= 0.01),
+        "display" => value == "none",
+        _ => false,
+    }
+}
+
+fn motion_gaps_in(css: &[(String, String)], sources: &[(String, String)]) -> Vec<Gap> {
+    let mut reduced: Vec<Rule> = Vec::new();
+    for (_, text) in css {
+        reduced.extend(reduced_motion_rules(text));
+    }
+    let stopped = |selector: &str| {
+        reduced.iter().any(|(sel, decls)| {
+            let covers = split_top_level(sel, ',')
+                .iter()
+                .any(|part| one_line(part) == "*" || one_line(part) == selector);
+            covers && decls.iter().any(|(name, value)| stops(name, value))
+        })
+    };
+    let mut gaps = Vec::new();
+    for (file, text) in css {
+        let inside: Vec<String> = reduced_motion_rules(text)
+            .iter()
+            .map(|(sel, _)| one_line(sel))
+            .collect();
+        for (selector, decls) in rules(text) {
+            let flat = one_line(&selector);
+            if inside.contains(&flat) || !decls.iter().any(|(name, value)| moves(name, value)) {
+                continue;
+            }
+            for part in split_top_level(&selector, ',') {
+                let part = one_line(&part);
+                if !stopped(&part) {
+                    gaps.push(Gap {
+                        kind: "motion",
+                        file: file.clone(),
+                        key: part,
+                        detail: "動きを減らす設定で止まらない（@media (prefers-reduced-motion: reduce) で animation: none などを付ける）"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+        if text.contains("scroll-behavior: smooth") && !text.contains("prefers-reduced-motion") {
+            gaps.push(Gap {
+                kind: "motion",
+                file: file.clone(),
+                key: "scroll-behavior: smooth".to_string(),
+                detail: "滑らかなスクロールが、動きを減らす設定でも止まらない".to_string(),
+            });
+        }
+    }
+    for (file, raw) in sources {
+        let src = blank_comments(raw);
+        if src.contains("ScrollBehavior::Smooth") && !src.contains("prefers-reduced-motion") {
+            gaps.push(Gap {
+                kind: "motion",
+                file: file.clone(),
+                key: "ScrollBehavior::Smooth".to_string(),
+                detail:
+                    "滑らかなスクロールが、動きを減らす設定でも止まらない（matchMedia で確かめる）"
+                        .to_string(),
+            });
+        }
+    }
+    gaps
+}
+
 #[derive(Debug, Clone)]
 struct Gap {
     kind: &'static str,
@@ -940,6 +1367,10 @@ fn accessibility_gaps_do_not_grow() {
         "CSS の文字と背景の組を {rule_pairs} 組しか測れていない"
     );
     gaps.extend(name_gaps());
+    gaps.extend(keyboard_gaps());
+    let (css, sources) = (css_texts(), source_files());
+    gaps.extend(focus_gaps_in(&css, &sources));
+    gaps.extend(motion_gaps_in(&css, &sources));
     let ids: Vec<String> = gaps.iter().map(Gap::id).collect();
 
     let path = crate_dir().join(BASELINE);
@@ -1077,4 +1508,85 @@ fn reads_innermost_css_rules_inside_media() {
     assert_eq!(rules[0].0, ".a");
     assert_eq!(rules[1].0, ".b .c");
     assert_eq!(rules[1].1.len(), 2);
+}
+
+#[test]
+fn finds_click_only_elements_and_dialogs_without_escape() {
+    let src = r#"
+view! {
+    <div class="row" on:click=open>"本文"</div>
+    <div class="backdrop" on:click=close></div>
+    <div class="wrap" on:click=close><button>"閉じる"</button></div>
+    <div class="widget" role="button" tabindex="0" on:click=go on:keydown=key>"行く"</div>
+    <div class="half" role="button" on:click=go>"行く"</div>
+    <span class="shortcut" aria-hidden="true" on:click=go>"→"</span>
+    <a class="jump" tabindex="3" href="/x">"跳ぶ"</a>
+    <Item on:click=go />
+    <section class="box" role="dialog">"中身"</section>
+}
+"#;
+    let gaps = keyboard_gaps_in("x.rs", src);
+    let keys: Vec<(&str, &str)> = gaps.iter().map(|g| (g.kind, g.key.as_str())).collect();
+    assert_eq!(
+        keys,
+        [
+            ("keyboard", "<div class=\"row\">"),
+            ("keyboard", "<div class=\"half\">"),
+            ("keyboard", "<a class=\"jump\">"),
+            ("dialog", "<section class=\"box\">"),
+            ("dialog", "<section class=\"box\">"),
+        ]
+    );
+    // Esc を受けるファイルなら、対話の窓の欠けは名前だけ。
+    let with_escape = format!("{src}\nif key == \"Escape\" {{}}");
+    let dialogs = keyboard_gaps_in("x.rs", &with_escape)
+        .into_iter()
+        .filter(|g| g.kind == "dialog")
+        .count();
+    assert_eq!(dialogs, 1);
+}
+
+#[test]
+fn finds_removed_focus_outlines_without_a_replacement() {
+    let css = vec![(
+        "a.css".to_string(),
+        ".bare:focus { outline: none; }\n\
+         .ring:focus-visible { outline: 0; box-shadow: 0 0 0 2px var(--link); }\n\
+         .panel:focus { outline: none; }"
+            .to_string(),
+    )];
+    let sources = vec![(
+        "p.rs".to_string(),
+        r#"view! { <div class="panel" tabindex="-1">"x"</div> }"#.to_string(),
+    )];
+    let gaps = focus_gaps_in(&css, &sources);
+    let keys: Vec<&str> = gaps.iter().map(|g| g.key.as_str()).collect();
+    assert_eq!(keys, [".bare:focus"]);
+}
+
+#[test]
+fn finds_motion_that_reduced_motion_does_not_stop() {
+    let css = |text: &str| vec![("m.css".to_string(), text.to_string())];
+    let moving =
+        ".spin { animation: spin 1s linear infinite; }\n.fade { transition: opacity 0.2s; }";
+    let keys = |text: &str| -> Vec<String> {
+        motion_gaps_in(&css(text), &[])
+            .into_iter()
+            .map(|g| g.key)
+            .collect()
+    };
+    assert_eq!(keys(moving), [".spin", ".fade"]);
+    let one_stopped = format!(
+        "{moving}\n@media (prefers-reduced-motion: reduce) {{ .spin {{ animation: none; }} }}"
+    );
+    assert_eq!(keys(&one_stopped), [".fade"]);
+    let all_stopped = format!(
+        "{moving}\n@media (prefers-reduced-motion: reduce) {{ * {{ animation-duration: 0.01ms !important; transition: none !important; }} }}"
+    );
+    assert!(keys(&all_stopped).is_empty());
+    let smooth = vec![(
+        "s.rs".to_string(),
+        "options.set_behavior(web_sys::ScrollBehavior::Smooth);".to_string(),
+    )];
+    assert_eq!(motion_gaps_in(&[], &smooth).len(), 1);
 }

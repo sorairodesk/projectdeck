@@ -424,6 +424,18 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
         page.track();
         sheet.set(false);
     });
+    // Esc で閉じ、焦点を「その他」のボタンへ戻す（#220）。
+    let more_button = NodeRef::<leptos::html::Button>::new();
+    let esc = window_event_listener(leptos::ev::keydown, move |event: web_sys::KeyboardEvent| {
+        if event.key() == "Escape" && !event.is_composing() && sheet.get_untracked() {
+            event.prevent_default();
+            sheet.set(false);
+            if let Some(button) = more_button.get_untracked() {
+                let _ = button.focus();
+            }
+        }
+    });
+    on_cleanup(move || esc.remove());
     let more_on = Memo::new(move |_| sheet.get() || !in_tab_bar(tab.get()));
     let item = move |target: Tab,
                      key: &'static str,
@@ -450,7 +462,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
         <Show when=move || sheet.get()>
             <div class="sheet-backdrop" on:click=move |_| sheet.set(false)></div>
             <div class="sheet menu-body" role="dialog" aria-label="その他">
-                // 閉じる手がかりを画面に出す（#368）。背景を押しても閉じる。
+                // 閉じる手がかりを画面に出す（#368）。背景を押しても、Esc でも閉じる。
                 <div class="sheet-head">
                     <h2 class="sheet-title">"その他"</h2>
                     <button
@@ -483,6 +495,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                 aria-expanded=move || sheet.get().to_string()
                 data-ui="tab-item"
                 data-ui-key="more"
+                node_ref=more_button
                 on:click=move |_| sheet.update(|open| *open = !*open)
             >
                 <span class="tab-icon">{more_icon()}</span>
