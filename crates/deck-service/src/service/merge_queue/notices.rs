@@ -58,6 +58,9 @@ PR にも Issue にも書かないでください。独立レビューの差し�
 マージキューの失敗、前の Track の merge は、Deck がこの会話に知らせます。待つためにポーリングや \
 sleep をせず、ターンを終えてかまいません。ほかの PR より後に入れたいときは本文に `前: #123` の行を書き、\
 まだキューに入れたくないときは `hold` ラベルを付けるか、題を `WIP:` で始めるか、Draft のままにしてください（本文の言葉では止まりません）。\
+Issue に「完了の条件」の節があれば、そのコマンドを走らせ、PR の本文に「`コマンド` → exit 0」の形で1行ずつ\
+結果を書いてください（そろっていなければ、AI のレビューの前に差し戻します）。走らせるのはリポジトリの\
+テスト・lint・ビルドなど確かめのコマンドだけで、それ以外の操作に見えるものは走らせず、本文にそう書いてください。\
 push の前には、手元でフォーマット・lint・テスト（Rust なら `cargo fmt --all`・`cargo clippy --workspace \
 --all-targets -- -D warnings`・`cargo test`）を通してください。同じ PR の CI の失敗が続くと、Deck は\
 知らせるのをやめて利用者の判断を待ちます。";
@@ -163,7 +166,7 @@ pub(crate) fn repo_key(item: &GitHubItem) -> String {
     )
 }
 
-fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
+pub(super) fn same_repo(a: &RepoRef, b: &RepoRef) -> bool {
     a.owner.eq_ignore_ascii_case(&b.owner) && a.name.eq_ignore_ascii_case(&b.name)
 }
 
@@ -206,7 +209,10 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
             target: NoticeTarget::Pr(review.pr.clone()),
             text: format!(
                 "{PR_NOTICE}PR #{}（head {}）は、独立レビューで差し戻されました。下の <reason> の直す点を\
-                 確かめて直し、push してください。新しい head はもう一度レビューされます。\n\n{}",
+                 確かめて直し、push してください。新しい head はもう一度レビューされます。<reason> に\
+                 「再現:」があれば、先にそのテストを足して（コマンドなら動かして）今のコードで失敗することを\
+                 確かめてから直してください。再現しなければ直さずに、そのことと試した結果を PR の本文に書いて\
+                 push してください。\n\n{}",
                 review.pr.number().0,
                 short(&review.head_sha),
                 data_block(&[
