@@ -39,17 +39,15 @@
 .load-bar.load-over { border-color: var(--danger); box-shadow: 0 0 0 var(--border-hair) var(--danger); }
 .load-deck { background: var(--info); }
 .load-used { background: var(--teal); }
-.load-others {
-  background: repeating-linear-gradient(135deg, var(--ink-subtle) 0 0.25em, var(--surface-control) 0.25em 0.5em);
-}
+/* ほかの使用は単色にする。斜線だと、値なのか未確定なのか読めない（#316） */
+.load-others { background: color-mix(in srgb, var(--ink-subtle) 70%, transparent); }
 .load-free { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .load-big { font-size: var(--text-xl); font-weight: var(--weight-strong); color: var(--ink); }
 .load-of { font-size: var(--text-sm); color: var(--ink-subtle); }
 .load-legend { display: flex; gap: var(--space-2) var(--space-6); flex-wrap: wrap; font-size: var(--text-sm); color: var(--ink-subtle); }
 .load-legend > span { display: inline-flex; align-items: center; gap: var(--space-3); }
 .load-swatch { display: inline-block; width: 1em; height: 1em; border-radius: var(--radius-chip); }
-.load-over-swatch { border: var(--border-strong) solid var(--danger); box-sizing: border-box; }
-.load-free-swatch { background: var(--surface-sunken); border: var(--border-hair) solid var(--line); box-sizing: border-box; }
+.load-legend-note { margin: 0; }
 .load-jobs-head { display: flex; align-items: baseline; gap: var(--space-5); flex-wrap: wrap; }
 .load-table { overflow-x: auto; --scroll-cover: var(--surface-panel); }
 .load-table table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }

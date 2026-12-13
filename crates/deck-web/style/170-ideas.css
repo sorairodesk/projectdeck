@@ -35,3 +35,11 @@
 .idea-rewrite textarea { min-height: 5rem; }
 .idea-delete-confirm .hint { margin: 0; }
 .idea-tools .notice { flex-basis: 100%; }
+
+/* Idea の本文を Markdown で描く（#288）。カードの中なので見出しは本文に近い大きさにし、
+   長いものは先頭だけを出して下を薄く消す。「全文を見る」で広げる */
+.idea-body > .markdown > :first-child { margin-top: 0; }
+.idea-body > .markdown > :last-child { margin-bottom: 0; }
+.idea-body h1, .idea-body h2, .idea-body h3, .idea-body h4 { font-size: var(--text-md); margin: var(--space-3) 0 var(--space-2); }
+.idea-body-folded { max-height: 9em; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, black 65%, transparent); mask-image: linear-gradient(to bottom, black 65%, transparent); }
+.idea-body-toggle { align-self: flex-start; padding: 0; min-height: 0; border: 0; background: transparent; color: var(--link); text-decoration: underline; }
