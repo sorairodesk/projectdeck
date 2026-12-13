@@ -240,7 +240,6 @@ fn dot_project(item: &AttentionItem, dots: &[CoordinatorRecord]) -> Option<Proje
 
 #[cfg(test)]
 mod tests {
-    use deck_api::*;
     use serde_json::json;
 
     use super::*;
