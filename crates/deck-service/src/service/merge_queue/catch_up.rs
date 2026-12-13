@@ -12,6 +12,8 @@
 //!   衝突している PR と、作者が「まだ入れない」と宣言した PR（`hold` ラベル・`WIP:` の題、#93）は飛ばす。
 //! - `merge:priority` ラベルの PR は、番号に関わらず先に見る（#93）。今 merge できる PR やチェックの
 //!   走っている PR を追い越して止めることはせず、次に追いつかせる1本になる。
+//! - 衝突している PR は、自動マージを外して書いているセッションに知らせ、解けたら付け直す
+//!   （[`super::conflicts`]）。
 //!
 //! 追いつかせた直後はチェックがまだ登録されていないことがあるので、[`GRACE_SECS`] のあいだはその PR を
 //! 待つ。待つ PR が [`STUCK_SECS`] たっても同じ head のまま動かなければ（自動マージが動かない、チェックが
@@ -176,6 +178,10 @@ impl Service {
                         && wait(pr.number, &head) =>
                 {
                     return Ok(Scan::Wait { fresh: false });
+                }
+                // 衝突は直すまで追いつかせられない。自動マージを外して知らせる（#93）。
+                BranchState::Conflicted => {
+                    self.withdraw_conflicted(queue, config, pr, &head)?;
                 }
                 BranchState::Behind if next.is_none() => {
                     let tried = lock(&queue.catch_up).tried.contains(&(

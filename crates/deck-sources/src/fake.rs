@@ -490,6 +490,15 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
         })
     }
 
+    fn set_auto_merge(&self, _: &RepoRef, number: u32, on: bool) -> Result<(), SourceError> {
+        self.with(|repo| {
+            let word = if on { "on" } else { "off" };
+            repo.writes.push(format!("auto-merge #{number} {word}"));
+            fake_pr(repo, number)?.auto_merge = on;
+            Ok(())
+        })
+    }
+
     fn branch(&self, _: &RepoRef, number: u32) -> Result<crate::PrBranch, SourceError> {
         self.with(|repo| {
             repo.pr_reads += 1;

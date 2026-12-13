@@ -129,6 +129,9 @@ pub trait MergeQueueGitHub: Send + Sync {
         number: u32,
         expected_head_sha: &str,
     ) -> Result<(), SourceError>;
+    /// GitHub の自動マージを付ける（squash。`.github/workflows/auto-merge.yml` と同じ）か外す。衝突した
+    /// PR を止めて、直ったら戻すときだけ使う。
+    fn set_auto_merge(&self, repo: &RepoRef, number: u32, on: bool) -> Result<(), SourceError>;
 }
 
 #[derive(Deserialize)]
@@ -518,6 +521,48 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             .map(|_| ())
             .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
     }
+
+    fn set_auto_merge(&self, repo: &RepoRef, number: u32, on: bool) -> Result<(), SourceError> {
+        let path = format!("{}/pulls/{number}", repo_path(repo));
+        let pr: ApiPr = self.read(repo, &path)?;
+        if pr.node_id.is_empty() {
+            return Err(SourceError::Failed(format!(
+                "gh api {path}: node_id がない"
+            )));
+        }
+        let (mutation, query) = match on {
+            true => (
+                "enablePullRequestAutoMerge",
+                "query=mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { pullRequest { number } } }",
+            ),
+            false => (
+                "disablePullRequestAutoMerge",
+                "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { number } } }",
+            ),
+        };
+        let id = format!("id={}", pr.node_id);
+        let what = if on {
+            "付けられない"
+        } else {
+            "外せない"
+        };
+        let reply: serde_json::Value = self
+            .call(repo, &["graphql", "-f", query, "-f", &id])?
+            .map_err(|failure| {
+                SourceError::Failed(format!(
+                    "#{number} の自動マージを{what}: {}",
+                    failure.message
+                ))
+            })?;
+        if reply["data"][mutation]["pullRequest"]["number"] == number {
+            Ok(())
+        } else {
+            Err(SourceError::Failed(format!(
+                "#{number} の自動マージを{what}: {}",
+                reply["errors"]
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -763,6 +808,26 @@ mod tests {
         assert_eq!(calls[1][1], "graphql");
         assert!(calls[1].contains(&"id=PR_x".to_string()));
         assert!(github.mark_ready(&repo(), 7).is_err());
+    }
+
+    #[test]
+    fn turns_auto_merge_on_and_off_with_graphql() {
+        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
+            "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let (github, script) = queue(vec![
+            ok(pr),
+            ok(r#"{"data":{"disablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
+            ok(pr),
+            ok(r#"{"data":{"enablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
+            ok(pr),
+            ok(r#"{"data":null,"errors":[{"message":"no"}]}"#),
+        ]);
+        github.set_auto_merge(&repo(), 7, false).unwrap();
+        github.set_auto_merge(&repo(), 7, true).unwrap();
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls[1].join(" ").contains("disablePullRequestAutoMerge"));
+        assert!(calls[3].join(" ").contains("mergeMethod: SQUASH"));
+        assert!(github.set_auto_merge(&repo(), 7, true).is_err());
     }
 
     #[test]
