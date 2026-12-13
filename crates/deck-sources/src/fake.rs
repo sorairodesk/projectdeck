@@ -335,6 +335,8 @@ pub struct FakeQueueRepo {
     /// `Some` なら、追いつかせ（`update_branch`）だけがこの失敗を返す。
     pub fail_update: Option<SourceError>,
     pub fail_with: Option<SourceError>,
+    /// Issue の本文。ない Issue は空。
+    pub issue_bodies: std::collections::HashMap<u32, String>,
 }
 
 /// 1つのリポジトリをまねる [`crate::MergeQueueGitHub`]。
@@ -488,6 +490,10 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
                     || pr.labeled_before.iter().any(|l| l == label),
             )
         })
+    }
+
+    fn issue_body(&self, _: &RepoRef, number: u32) -> Result<String, SourceError> {
+        self.with(|repo| Ok(repo.issue_bodies.get(&number).cloned().unwrap_or_default()))
     }
 
     fn set_auto_merge(&self, _: &RepoRef, number: u32, on: bool) -> Result<(), SourceError> {

@@ -108,6 +108,7 @@ fn run_review(
     pr: &QueuePr,
     passed: Option<u64>,
     guide_files: Vec<std::path::PathBuf>,
+    issues: Vec<u32>,
 ) -> Result<Outcome, String> {
     if pr.from_fork {
         // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
@@ -153,6 +154,11 @@ fn run_review(
         Some(diff) => diff,
     };
     if let Some(reason) = super::prechecks::decline_reason(&pr.title, &material.body, &diff) {
+        return done(false, reason, None);
+    }
+    // 作業の Issue に書いた完了の条件の結果が本文にそろっていなければ、AI を呼ばずに差し戻す（#146）。
+    let checks = super::done_checks::of_issues(github, repo, &issues);
+    if let Some(reason) = super::done_checks::decline_reason(&checks, &material.body) {
         return done(false, reason, None);
     }
     let print = super::prechecks::change_print(&pr.title, &material.body, &diff);
@@ -265,7 +271,13 @@ impl MergeQueue {
 
     /// `guide` は企画のレビューの決まり（[`Service::review_guide`]）。始めたときだけ、使った AI の構成の
     /// commit をログに残す。
-    fn start_review(&self, config: &QueueRepo, pr: &QueuePr, guide: crate::ResolvedReview) -> bool {
+    fn start_review(
+        &self,
+        config: &QueueRepo,
+        pr: &QueuePr,
+        guide: crate::ResolvedReview,
+        issues: Vec<u32>,
+    ) -> bool {
         let name = repo_key(&config.repo);
         let passed = self.jobs().passed.get(&(name.clone(), pr.number)).copied();
         let key = (name, pr.number, pr.head_sha.clone());
@@ -274,7 +286,7 @@ impl MergeQueue {
         let crate::ResolvedReview { files, used } = guide;
         let number = pr.number;
         let started = self.spawn(key, config.review_parallel.max(1), move || {
-            run_review(&*github, &*reviewer, &repo, &pr, passed, files)
+            run_review(&*github, &*reviewer, &repo, &pr, passed, files, issues)
         });
         if started && !used.is_empty() {
             let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
@@ -403,6 +415,27 @@ impl Service {
     ///
     /// 同じ PR を同じ head でキューに入れたことがあれば（利用者が外した件、CI が落ちた件も）入れないので、
     /// 新しい push があるまで戻らない。
+    /// PR の作業の Issue（同じリポジトリのもの）。作業の Issue と、PR が入っている Track につないだ Issue。
+    fn pr_issues(&self, config: &QueueRepo, pr: &QueuePr) -> Result<Vec<u32>, QueueError> {
+        let state = lock(&self.inner).store.state()?;
+        let item = GitHubItem::new(config.repo.clone(), IssueNumber(pr.number));
+        let mut issues: Vec<u32> = super::notices::works_of_pr(&state, &item)
+            .map(|w| w.issue.0)
+            .collect();
+        if let Some(track) = super::notices::track_of(&state, &item) {
+            for link in &track.links {
+                if let deck_api::TrackItem::Issue(issue) = &link.item
+                    && super::notices::same_repo(issue.repo(), &config.repo)
+                {
+                    issues.push(issue.number().0);
+                }
+            }
+        }
+        issues.sort_unstable();
+        issues.dedup();
+        Ok(issues)
+    }
+
     pub(super) fn advance_reviews(
         &self,
         queue: &MergeQueue,
@@ -466,7 +499,8 @@ impl Service {
                     if draft && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle) {
                         continue;
                     }
-                    if queue.start_review(config, pr, self.review_guide(&config.project)) {
+                    let issues = self.pr_issues(config, pr)?;
+                    if queue.start_review(config, pr, self.review_guide(&config.project), issues) {
                         let review = PrReview {
                             id: review_id(now, &item, &pr.head_sha),
                             project: config.project.clone(),
@@ -539,7 +573,8 @@ impl Service {
             match queue.take(&key, now) {
                 Taken::Busy => return Ok(()),
                 Taken::Idle => {
-                    if queue.start_review(config, pr, self.review_guide(&config.project))
+                    let issues = self.pr_issues(config, pr)?;
+                    if queue.start_review(config, pr, self.review_guide(&config.project), issues)
                         && queue.review_inline
                     {
                         return self.step_review(queue, config, open, pr, review, now);

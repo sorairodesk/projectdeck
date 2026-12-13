@@ -102,7 +102,24 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         store: Box::new(MemoryStore::default()),
         runtime: Box::new(FakeAgentRuntime::default()),
         drafter: Arc::new(FakeIdeaDrafter::default()),
-        work_source: Arc::new(FakeWorkSource::default()),
+        // 企画を1つ置く（Track を作るテストが `poll_works` で読む。読まなければ何も変わらない）。
+        work_source: Arc::new(FakeWorkSource {
+            projects: vec![deck_api::ProjectSummary {
+                id: project(),
+                name: "ProjectDeck".into(),
+                column: deck_api::Column::InProgress,
+                active: true,
+                icon_version: None,
+                priority: None,
+                tags: vec![],
+                kinds: vec![],
+                tone: None,
+                hue: None,
+                repos: vec![repo()],
+                updated_at: None,
+            }],
+            ..FakeWorkSource::default()
+        }),
         agent_source: Arc::new(FakeAgentSource::default()),
         transcripts: Arc::new(TranscriptReader::for_home(home.path())),
         clock: clock.clone(),
@@ -1508,4 +1525,52 @@ fn catch_up_reads_github_again_only_when_the_prs_change_or_after_a_while() {
     set_pr(&h, 1, |pr| pr.state = PrState::Merged);
     h.tick();
     assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn a_pr_without_the_issue_done_checks_in_its_body_is_declined_without_calling_the_reviewer() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.service.poll_works().unwrap();
+    h.service
+        .create_track(deck_api::CreateTrackRequest {
+            project: project(),
+            title: "完了の条件".into(),
+            column: deck_api::Column::InProgress,
+            priority: None,
+            tags: vec![],
+            links: vec![
+                deck_api::TrackItem::Pr(item(1)),
+                deck_api::TrackItem::Issue(item(12)),
+            ],
+            model: None,
+            idempotency_key: h.key(),
+        })
+        .unwrap();
+    h.github.repo.lock().unwrap().issue_bodies.insert(
+        12,
+        "## 完了の条件\n- `cargo test -p deck-agent`\n- `./repro.sh`（exit 1）\n".into(),
+    );
+    h.body(1, "- `cargo test -p deck-agent` → exit 0\n");
+    h.tick();
+    assert!(h.reviewer.requests().is_empty());
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Declined);
+    let text = review.review.as_deref().unwrap();
+    assert!(text.contains("Issue #12"), "{text}");
+    assert!(
+        text.contains("`./repro.sh`（exit 1 を期待。本文に書いていない）"),
+        "{text}"
+    );
+    assert!(!text.contains("`cargo test -p deck-agent`（"), "{text}");
+
+    // 結果をそろえて push し直せば、AI のレビューに進む。
+    h.body(
+        1,
+        "- `cargo test -p deck-agent` → exit 0\n- `./repro.sh` → exit 1\n",
+    );
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
 }

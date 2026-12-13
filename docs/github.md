@@ -72,6 +72,23 @@ develop のブランチ保護は「merge の前に最新に追いつく」を求
 - 再現は差し戻しの理由に添えて作業セッションに届きます。作業セッションは、先にその再現で失敗を確かめてから直します。再現しなければ、直さずに試した結果を PR の本文に書きます。
 - ほかの項目（秘密・テストの弱化など）は、差分を読めば分かるので、今までどおり再現なしで差し戻します。
 
+### 完了の条件（`service/merge_queue/done_checks.rs`、#146）
+
+PR の作業の Issue（作業の Issue と、PR が入っている Track につないだ Issue）に「完了の条件」を書いておくと、その結果が PR の本文にそろうまで、AI のレビューの前に差し戻します。
+
+- Issue の本文に見出し「完了の条件」（か `Done checks`）を置き、その下の箇条書きに `` `コマンド` `` を1行に1つ書きます。終わりのコードが 0 以外を期待するときは、同じ行に `exit 1` の形で書きます（書かなければ 0）。1つの Issue から読むのは 20 まで、コマンドは 300 文字までです。
+
+  ```markdown
+  ## 完了の条件
+  - `cargo test -p deck-agent review`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  ```
+
+- 作業セッションは各コマンドを走らせ、PR の本文に「`` `コマンド` `` → exit 0」の形で1行ずつ結果を書きます（Deck の進め方の文にも書いてあります）。
+- Deck はコマンドを走らせません。本文に同じコマンドの結果が書いてあり、期待と同じ終わりのコードかだけを見ます。足りなければ、足りないコマンドと期待を差し戻しの理由に書いて、作業セッションに知らせます。実際に走らせて確かめるのは CI で、本文の結果が違えば CI と AI のレビューが止めます。
+- 終わったと言う前に決まった関門をすべて通す作り（[Multivac](https://multivac-labs.com/blog/a-software-factory-that-closes-every-loop/)）と、テストのコマンドの終わりのコードで判断する作り（[aider の `--test-cmd`](https://aider.chat/docs/usage/lint-test.html)）にそろえています。
+- Issue を読めないときは、この確かめを飛ばします（キューは止めません）。レビューを挟まない設定（`agent_review: false`）では確かめません。
+
 ### 衝突した PR（`service/merge_queue/conflicts.rs`、#93）
 
 - 追いつかせが自動マージを待つ PR を読んで、merge 先と衝突している（`dirty`）と分かったら、Deck がその PR の自動マージを外し、`merge:conflict` ラベルを付けます。Kodiak の `notify_on_conflict` と同じ考え方です。
