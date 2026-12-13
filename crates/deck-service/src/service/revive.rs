@@ -128,8 +128,10 @@ impl Service {
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
+        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         runtime.start(spec).map_err(agent_error)?;
         self.note_agent_config(id, &used);
+        self.note_launch(id, stamp);
         self.pump_locked(runtime);
         // 再起動で答えられなくなった権限の確認の代わりに出した、再開の判断待ちは、もう要らない。
         if let Err(error) = self.close_restart_asks(id) {

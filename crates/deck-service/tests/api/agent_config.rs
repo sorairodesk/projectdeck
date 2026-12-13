@@ -174,3 +174,55 @@ async fn work_sessions_are_told_which_skills_to_use() {
     h.start(SessionRole::Chat, "c1").await;
     assert!(last_start(&h).system_prompt_texts.is_empty());
 }
+
+/// 起動の記録（#225）：実行役と主な設定のハッシュを、起動の応答とセッションの応答に出す。同じ設定で
+/// 起こし直しても増やさず、設定（ここではプラグインの commit）が変わったら追記する。
+#[tokio::test]
+async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    point(&dir, A);
+    let h = harness();
+    enable(&h, &dir);
+    let work = tempfile::tempdir().unwrap();
+    let started = h.start(SessionRole::Work, "k").await;
+    let id = started.session.id;
+    assert_eq!(started.launches.len(), 1, "{:?}", started.launches);
+    let first = started.launches[0].clone();
+    assert_eq!(first.executor, "claude_code");
+    assert_eq!(first.model, last_start(&h).model);
+    assert_eq!(first.settings_hash.len(), 16);
+    assert_eq!(first.at, at(T0));
+
+    let mut round = 0;
+    let mut revive = async || {
+        round += 1;
+        let mut idle = session(&id.0, SessionState::Idle);
+        idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        idle.role = Some(SessionRole::Work);
+        idle.cwd = Some(work.path().display().to_string());
+        h.emit(vec![DeckEvent::SessionUpdated(idle)]);
+        h.service.shutdown();
+        let mut kept = session(&id.0, SessionState::Unknown);
+        kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        kept.role = Some(SessionRole::Work);
+        kept.cwd = Some(work.path().display().to_string());
+        h.emit(vec![DeckEvent::SessionUpdated(kept)]);
+        let path = format!("/v2/sessions/{id}/messages");
+        let _: SendOutcome = read(h.post(&path, &say("続き", &format!("r{round}"))).await).await;
+        assert_eq!(last_start(&h).start, StartFrom::Resume(id.clone()));
+        let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{id}")).await).await;
+        shown.launches
+    };
+
+    // 同じ設定で起こし直しても、記録は増えない。
+    let same = revive().await;
+    assert_eq!(same, std::slice::from_ref(&first));
+    // プラグインの commit が変わると、設定のハッシュが変わって追記になる（上書きしない）。
+    point(&dir, B);
+    let changed = revive().await;
+    assert_eq!(changed.len(), 2, "{changed:?}");
+    assert_eq!(changed[0], first);
+    assert_eq!(changed[1].executor, "claude_code");
+    assert_ne!(changed[1].settings_hash, first.settings_hash);
+}

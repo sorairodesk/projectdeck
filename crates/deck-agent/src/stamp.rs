@@ -1,0 +1,230 @@
+//! 起動の出所の記録（#225）：セッションをどの実行役と、どの設定で起動したか。
+//!
+//! 設定は [`LaunchSpec`] の中から、起動のたびに変わらないもの（役割・モデル・推論の強さ・権限・使える
+//! ツール・システムプロンプトに足す文とファイル・プラグイン・追加のフォルダ・MCP を渡したか・端末・
+//! 足す環境変数の名前）をまとめてハッシュにする。秘密が入りうる値（環境変数の値・MCP の設定の中身）と、
+//! セッションごとに違う値（セッション ID・作業フォルダ・最初の発言・再開元）は入れない。システム
+//! プロンプトに足すファイルは中身でなくパスを入れる（dot の記憶のように、ターンごとに書き変わるため）。
+
+use deck_api::{LaunchStamp, SessionRole, Timestamp};
+use sha2::{Digest, Sha256};
+
+use crate::{LaunchSpec, TierAction};
+
+/// `spec` を `executor` で起動したときの記録。
+pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchStamp {
+    LaunchStamp {
+        executor: executor.to_string(),
+        model: spec.model.clone(),
+        effort: spec.effort,
+        permission_mode: spec.permission_mode.clone(),
+        settings_hash: settings_hash(executor, spec),
+        at,
+    }
+}
+
+/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。
+pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
+    a.executor == b.executor
+        && a.model == b.model
+        && a.effort == b.effort
+        && a.permission_mode == b.permission_mode
+        && a.settings_hash == b.settings_hash
+}
+
+/// 設定のハッシュ（SHA-256 の先頭16桁）。
+fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
+    let mut h = Fields(Sha256::new());
+    h.field("executor", executor);
+    h.field("role", role(spec.role));
+    h.opt("model", spec.model.as_deref());
+    h.opt("effort", spec.effort.map(|e| e.as_str()));
+    h.opt("permission_mode", spec.permission_mode.as_deref());
+    let risk = &spec.risk_policy;
+    h.field("risk.read", tier(risk.read));
+    h.field("risk.reversible_write", tier(risk.reversible_write));
+    h.field("risk.irreversible", tier(risk.irreversible));
+    let mut tools: Vec<&str> = spec.allowed_tools.iter().map(String::as_str).collect();
+    tools.sort_unstable();
+    tools.dedup();
+    h.list("allowed_tools", tools);
+    h.list(
+        "system_prompt_files",
+        spec.system_prompt_files.iter().map(|p| p.to_string_lossy()),
+    );
+    h.list("system_prompt_texts", spec.system_prompt_texts.iter());
+    h.list(
+        "plugin_dirs",
+        spec.plugin_dirs.iter().map(|p| p.to_string_lossy()),
+    );
+    h.list(
+        "add_dirs",
+        spec.add_dirs.iter().map(|p| p.to_string_lossy()),
+    );
+    h.field(
+        "mcp_config",
+        if spec.mcp_config.is_some() {
+            "yes"
+        } else {
+            "no"
+        },
+    );
+    h.field(
+        "persist_session",
+        if spec.persist_session { "yes" } else { "no" },
+    );
+    h.opt("remote", spec.remote.as_ref().map(|r| r.host.0.as_str()));
+    let mut env: Vec<&str> = spec.env.iter().map(|(k, _)| k.as_str()).collect();
+    env.sort_unstable();
+    env.dedup();
+    h.list("env_keys", env);
+    let digest = h.0.finalize();
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn role(role: SessionRole) -> &'static str {
+    match role {
+        SessionRole::Work => "work",
+        SessionRole::Chat => "chat",
+        SessionRole::Coordinator => "coordinator",
+    }
+}
+
+fn tier(action: TierAction) -> &'static str {
+    match action {
+        TierAction::Auto => "auto",
+        TierAction::Ask => "ask",
+        TierAction::Deny => "deny",
+    }
+}
+
+/// 名前と値を長さ付きで書く（区切りの文字が値に入っていても、別の組み合わせと同じにならない）。
+struct Fields(Sha256);
+
+impl Fields {
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.update((b.len() as u64).to_le_bytes());
+        self.0.update(b);
+    }
+
+    fn field(&mut self, name: &str, value: &str) {
+        self.bytes(name.as_bytes());
+        self.0.update([1]);
+        self.bytes(value.as_bytes());
+    }
+
+    fn opt(&mut self, name: &str, value: Option<&str>) {
+        match value {
+            Some(v) => self.field(name, v),
+            None => {
+                self.bytes(name.as_bytes());
+                self.0.update([0]);
+            }
+        }
+    }
+
+    fn list<I, S>(&mut self, name: &str, items: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let items: Vec<S> = items.into_iter().collect();
+        self.bytes(name.as_bytes());
+        self.0.update((items.len() as u64).to_le_bytes());
+        for item in &items {
+            self.bytes(item.as_ref().as_bytes());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use deck_api::Effort;
+
+    use super::*;
+    use crate::StartFrom;
+
+    fn at(s: &str) -> Timestamp {
+        Timestamp::parse_rfc3339(s).unwrap()
+    }
+
+    fn spec() -> LaunchSpec {
+        let mut spec = LaunchSpec::coordinator("/repo");
+        spec.role = SessionRole::Work;
+        spec.model = Some("opus".into());
+        spec.effort = Some(Effort::High);
+        spec.permission_mode = Some("acceptEdits".into());
+        spec.allowed_tools = vec!["Read".into(), "Bash".into()];
+        spec.env = vec![("GH_CONFIG_DIR".into(), "/secret/gh".into())];
+        spec.mcp_config = Some(r#"{"token":"abc"}"#.into());
+        spec
+    }
+
+    #[test]
+    fn the_stamp_names_the_executor_and_the_main_settings() {
+        let stamp = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        assert_eq!(stamp.executor, "claude_code");
+        assert_eq!(stamp.model.as_deref(), Some("opus"));
+        assert_eq!(stamp.effort, Some(Effort::High));
+        assert_eq!(stamp.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(stamp.settings_hash.len(), 16);
+        assert!(stamp.settings_hash.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn the_hash_ignores_what_changes_per_session_and_secret_values() {
+        let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        let mut other = spec();
+        other.cwd = PathBuf::from("/elsewhere");
+        other.prompt = Some("別の発言".into());
+        other.start = StartFrom::Resume(deck_api::SessionId("s-1".into()));
+        other.first_seq = 9;
+        other.env = vec![("GH_CONFIG_DIR".into(), "/other/gh".into())];
+        other.mcp_config = Some(r#"{"token":"xyz"}"#.into());
+        other.allowed_tools = vec!["Bash".into(), "Read".into()];
+        let later = launch_stamp("claude_code", &other, at("2026-12-14T01:00:00Z"));
+        assert_eq!(base.settings_hash, later.settings_hash);
+        assert!(same_launch(&base, &later));
+        assert!(!base.settings_hash.contains("abc"));
+    }
+
+    #[test]
+    fn the_hash_changes_with_the_settings_and_the_executor() {
+        let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        let changes: [fn(&mut LaunchSpec); 10] = [
+            |s| s.model = Some("sonnet".into()),
+            |s| s.effort = Some(Effort::Max),
+            |s| s.permission_mode = None,
+            |s| s.risk_policy.read = TierAction::Auto,
+            |s| s.allowed_tools.push("Edit".into()),
+            |s| s.system_prompt_texts.push("案内".into()),
+            |s| s.plugin_dirs.push("/cfg/abc123".into()),
+            |s| s.env.push(("OTHER".into(), "1".into())),
+            |s| s.mcp_config = None,
+            |s| s.persist_session = !s.persist_session,
+        ];
+        for change in changes {
+            let mut s = spec();
+            change(&mut s);
+            let stamp = launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z"));
+            assert_ne!(base.settings_hash, stamp.settings_hash);
+            assert!(!same_launch(&base, &stamp));
+        }
+        let codex = launch_stamp("codex", &spec(), at("2026-12-14T00:00:00Z"));
+        assert_ne!(base.settings_hash, codex.settings_hash);
+    }
+
+    #[test]
+    fn values_that_move_between_fields_do_not_collide() {
+        let mut a = spec();
+        a.system_prompt_texts = vec!["ab".into(), "c".into()];
+        let mut b = spec();
+        b.system_prompt_texts = vec!["a".into(), "bc".into()];
+        assert_ne!(
+            launch_stamp("claude_code", &a, at("2026-12-14T00:00:00Z")).settings_hash,
+            launch_stamp("claude_code", &b, at("2026-12-14T00:00:00Z")).settings_hash,
+        );
+    }
+}

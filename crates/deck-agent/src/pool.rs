@@ -515,6 +515,10 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
         live
     }
 
+    fn executor_name(&self) -> &'static str {
+        self.inner.executor_name()
+    }
+
     fn parked_sessions(&self) -> Vec<SessionId> {
         self.sessions
             .iter()

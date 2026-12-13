@@ -132,6 +132,7 @@ impl Service {
             generated_at: now,
             session: self.find_session(&inner, id)?,
             agent_configs: self.agent_configs_of(&inner, id)?,
+            launches: inner.store.launch_stamps(id)?,
         })
     }
 
@@ -427,6 +428,31 @@ impl Service {
         }
     }
 
+    /// 起動の記録（実行役と主な設定、#225）を、そのセッションのいちばん新しい記録と違うときだけ足す
+    /// （同じ設定で起こし直すたびには増やさない）。記録に失敗しても、起動したセッションは止めない。
+    pub(super) fn note_launch(&self, id: &SessionId, stamp: LaunchStamp) {
+        let mut inner = lock(&self.inner);
+        let last = match inner.store.launch_stamps(id) {
+            Ok(stamps) => stamps.into_iter().last(),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: セッション {} の起動の記録を読めない: {error}",
+                    id.0
+                );
+                return;
+            }
+        };
+        if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
+            return;
+        }
+        if let Err(error) = inner.store.add_launch_stamp(id, &stamp) {
+            eprintln!(
+                "deck-service: セッション {} の起動を記録できない: {error}",
+                id.0
+            );
+        }
+    }
+
     /// セッションの起動に使った AI の構成（起動の古い順）。
     fn agent_configs_of(
         &self,
@@ -472,8 +498,10 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         let started = runtime.start(spec).map_err(agent_error)?;
         self.note_agent_config(&started.id, &used);
+        self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);
         let response = self.bind_started(&started.id, targets, settings);
         if response.is_ok()
@@ -518,6 +546,7 @@ impl Service {
             generated_at: now,
             session: self.find_session(&inner, id)?,
             agent_configs: self.agent_configs_of(&inner, id)?,
+            launches: inner.store.launch_stamps(id)?,
         })
     }
 
