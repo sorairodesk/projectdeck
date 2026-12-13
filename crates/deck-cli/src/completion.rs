@@ -152,6 +152,11 @@ const COMMANDS: &[Command] = &[
         options: &["--project", "--json", "--server"],
     },
     Command {
+        name: "search-stats",
+        actions: &[],
+        options: &["--surface", "--days", "--server"],
+    },
+    Command {
         name: "completion",
         actions: &[
             Action {
@@ -170,6 +175,7 @@ const COMMANDS: &[Command] = &[
 /// 決まった値を取る指定と、その値。
 const VALUES: &[(&str, &str)] = &[
     ("--column", "idea todo in_progress preview done all"),
+    ("--surface", "find vault"),
     ("--allow", "once always"),
     ("--choice", "recommended"),
     ("--state", "saved creating column_pending promoted"),
