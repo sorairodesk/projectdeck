@@ -14,7 +14,7 @@ use crate::view::parts::{BackLink, Chip, Loading, PageHead, priority_chip, tag_r
 use crate::view::session::WorkSessions;
 use crate::view::time::{local_date, local_time, now, utc_offset_secs};
 
-/// 読む作業を選ぶ一覧。企画ごとに、作業を列の色のプレートで並べる。
+/// 読む作業を選ぶ一覧。企画ごとに、作業を列の色のプレートで並べ、列の名前も添える。
 #[component]
 pub fn ReadingPage(shared: Shared) -> impl IntoView {
     let groups = Memo::new(move |_| {
@@ -62,9 +62,13 @@ fn pick_line(line: ReadingLine) -> impl IntoView {
     view! {
         <li>
             <a class=format!("plate pick-line {}", column_class(column)) href=href>
-                <span class="dot" aria-hidden="true"></span>
                 <span class="issue">{format!("#{issue}")}</span>
                 <span class="pick-title">{title}</span>
+                // 列は色だけで示さず、名前も書く（WCAG 1.4.1。#220）。
+                <span class="column-mark pick-column">
+                    <span class="dot" aria-hidden="true"></span>
+                    {column_label(column)}
+                </span>
             </a>
         </li>
     }
