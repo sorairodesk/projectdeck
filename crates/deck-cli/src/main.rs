@@ -5,8 +5,9 @@ use std::process::ExitCode;
 use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
-    BOARD_USAGE, BoardCommand, CliError, SERVER_ENV, THREAD_USAGE, ThreadCommand, USAGE,
-    drift_lines, fetch_drift, new_key, parse, parse_board, parse_thread, post, run_take,
+    BOARD_USAGE, BoardCommand, CliError, REVIEW_SCORES_USAGE, SERVER_ENV, THREAD_USAGE,
+    ThreadCommand, USAGE, drift_lines, fetch_drift, fetch_review_scores, new_key, parse,
+    parse_board, parse_review_scores, parse_thread, post, review_score_lines, run_take,
     run_thread_draft, run_thread_new, run_thread_post,
 };
 
@@ -14,7 +15,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -22,6 +23,20 @@ fn main() -> ExitCode {
     let first = args.first().map(String::as_str);
     if first == Some("board") {
         return run_board(&args, server);
+    }
+    if first == Some("review-scores") {
+        return match parse_review_scores(&args, server).and_then(|cmd| fetch_review_scores(&cmd)) {
+            Ok(scores) => {
+                for line in review_score_lines(&scores) {
+                    println!("{line}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("deck-cli: {error}");
+                ExitCode::from(exit_code(&error))
+            }
+        };
     }
     if first == Some("thread") {
         return match parse_thread(&args, server, new_key) {
