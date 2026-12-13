@@ -552,12 +552,19 @@ impl Service {
         let has_dot = |id: &SessionId| lock(&self.dot_workers).dot_of(id).is_some();
         let busy = pick(&|s| match s.state {
             SessionState::Working => true,
-            SessionState::WaitingPermission | SessionState::WaitingInput => has_dot(&s.id),
+            SessionState::WaitingInput => has_dot(&s.id),
             _ => false,
         });
+        // 権限の確認を待っていた作業は、利用者が再開の判断待ちで決める（`restart_permission.rs`）。dot には
+        // 止まったことだけ知らせ、続きは頼まない（利用者が「このままにする」を選んでも動かさないように）。
         let idle = pick(&|s| {
             s.role == Some(SessionRole::Work)
-                && matches!(s.state, SessionState::Idle | SessionState::Interrupted)
+                && matches!(
+                    s.state,
+                    SessionState::Idle
+                        | SessionState::Interrupted
+                        | SessionState::WaitingPermission
+                )
         });
         lock(&self.dot_workers).record_interrupted(busy, idle);
     }

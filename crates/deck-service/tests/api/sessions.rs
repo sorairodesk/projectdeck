@@ -436,9 +436,13 @@ async fn a_shutdown_offers_an_open_permission_again_as_a_resume() {
     waiting.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
     waiting.role = Some(SessionRole::Work);
     waiting.cwd = Some(dir.path().display().to_string());
+    // dot の書き込みの承認待ちは CLI のプロセスを待たないので、止めても開いたまま残す。
+    let mut dot_write = attention("dot-write:1-2", AttentionKind::Permission);
+    dot_write.session = Some(id.clone());
     h.emit(vec![
         DeckEvent::SessionUpdated(waiting),
         DeckEvent::AttentionOpened(permission("p1", &id.0)),
+        DeckEvent::AttentionOpened(dot_write.clone()),
     ]);
     // 本物の CLI は、閉じると開いていた確認を理由なしで取り下げる。
     h.runtime.0.lock().unwrap().on_close.insert(
@@ -455,14 +459,55 @@ async fn a_shutdown_offers_an_open_permission_again_as_a_resume() {
     h.service.shutdown();
 
     let state = h.state().await;
-    let ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
-    assert_eq!(ids, ["restart-perm:a-p1"]);
-    assert_eq!(state.attention[0].session, Some(id.clone()));
+    let mut ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["dot-write:1-2", "restart-perm:a-p1"]);
+    let ask = state
+        .attention
+        .iter()
+        .find(|a| a.id.0 == "restart-perm:a-p1")
+        .unwrap()
+        .clone();
+    assert_eq!(ask.session, Some(id.clone()));
     let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
-    let old = closed.items.iter().find(|a| a.id.0 == "a-p1").unwrap();
+    let old = closed
+        .items
+        .iter()
+        .find(|a| a.id.0 == "a-p1")
+        .unwrap()
+        .clone();
     assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
-    let kept = state.sessions.iter().find(|s| s.id == id).unwrap();
+    let kept = state.sessions.iter().find(|s| s.id == id).unwrap().clone();
     assert_eq!(kept.state, SessionState::Unknown);
+
+    // 次の起動では、閉じた確認も再開の判断待ちも出し直さない（判断待ちは1つのまま残る）。
+    let mut store = MemoryStore::default();
+    let mut first = permission("p1", &id.0);
+    first.created_at = at(T0);
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(kept),
+                DeckEvent::AttentionOpened(first),
+                DeckEvent::AttentionResolved(AttentionResolved {
+                    id: old.id.clone(),
+                    status: AttentionStatus::Dismissed,
+                    answer: None,
+                    resolved_at: at(T0),
+                    resolution: Some(AttentionResolution::Superseded),
+                }),
+                DeckEvent::AttentionOpened(ask),
+                DeckEvent::AttentionOpened(dot_write),
+            ],
+        )
+        .unwrap();
+    let next = harness_with(store);
+    let state = next.state().await;
+    let mut ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["dot-write:1-2", "restart-perm:a-p1"]);
+    assert_eq!(state.sessions[0].state, SessionState::Unknown);
 }
 
 /// 再開を選んでも起こし直せなかったら、理由を添えて同じ判断待ちを出し直す（選び直せるように）。

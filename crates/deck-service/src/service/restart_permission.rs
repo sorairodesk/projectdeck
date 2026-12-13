@@ -12,9 +12,10 @@
 //! 確認を出す。セッションがほかの道（利用者が送った、dot が続きを頼んだ）で起き直したら、この判断待ちは
 //! 失効で閉じる。
 //!
-//! 統括 dot が見ている作業でも出し直す。dot が続きを頼んで（`report_interrupted_workers`）起き直したら、
-//! 上のとおり判断待ちは失効で閉じる。前は dot に任せて出し直さなかったが、dot が起きていないと
-//! 判断待ちが出ないまま止まっていた。
+//! 統括 dot が見ている作業でも出し直す。dot には止まったことだけを知らせ（`record_interrupted_workers`
+//! が手すきの作業と同じに数える）、続きは頼まない。前は dot に任せて出し直さなかったが、dot が起きて
+//! いないと判断待ちが出ないまま止まっていた。dot がその作業に送って起き直したら、上のとおり判断待ちは
+//! 失効で閉じる。
 //!
 //! 判断待ちの ID は `restart-perm:<前の確認の ID>` にする。
 
@@ -151,7 +152,11 @@ impl Service {
             if !mine || !lost_on_restart(&item) {
                 continue;
             }
-            if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, true) {
+            let live = state
+                .sessions
+                .iter()
+                .any(|s| item.session.as_ref() == Some(&s.id) && !is_ended(s.state));
+            if let Err(error) = self.supersede_lost_permission(&mut inner, now, &item, live) {
                 eprintln!(
                     "deck-service: {} を再起動で答えられなくなった確認として閉じられない: {error}",
                     item.id
