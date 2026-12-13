@@ -1832,3 +1832,36 @@ fn test_ideas_are_not_asked_when_every_changed_file_has_a_test() {
     assert!(!h.review(1).review.unwrap().contains("［テストの案］"));
     assert!(test_ideas_attention(&h, 1).is_none());
 }
+
+#[test]
+fn a_declined_review_is_written_once_to_the_failure_record() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject(1, "境界の値で落ちる");
+    // 最初の回は記録を始めるだけで、この回の差し戻しは次の回に書く。
+    h.tick();
+    h.tick();
+    h.tick();
+    let file = h._home.path().join(super::INCIDENTS_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let line = &lines[0];
+    assert_eq!(line["kind"], "review_declined");
+    assert_eq!(line["key"], "review-declined:example/project-deck#1:h1");
+    assert_eq!(line["repo"], "example/project-deck");
+    assert_eq!(line["pr"], 1);
+    assert_eq!(line["head"], "h1");
+    assert_eq!(line["title"], "PR 1");
+    assert!(
+        line["reason"]
+            .as_str()
+            .unwrap()
+            .contains("境界の値で落ちる"),
+        "{line}"
+    );
+    assert!(line.get("before_start").is_none(), "{line}");
+}
