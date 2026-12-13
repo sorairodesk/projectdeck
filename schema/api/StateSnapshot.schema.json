@@ -777,6 +777,17 @@
           ],
           "description": "マージキューに入れられる PR（開いていて Draft でなく、キューを設定したリポジトリのもので、\nまだキューにない）。画面はこれがあるときだけ「キューに入れる」を出す。"
         },
+        "idea": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardIdea"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが\n表示の時点で決めたもので、画面は描くだけにする。なければ省く。"
+        },
         "issue": {
           "anyOf": [
             {
@@ -866,6 +877,34 @@
         "agent",
         "stale_agent"
       ],
+      "type": "object"
+    },
+    "CardIdea": {
+      "description": "看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。",
+      "properties": {
+        "held_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。"
+        },
+        "recommend": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaRecommendation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いちばん新しい精査の勧め。精査がなければ省く。"
+        }
+      },
       "type": "object"
     },
     "CardIssue": {
@@ -1319,6 +1358,36 @@
       "description": "セッションが動くホスト（例: `deck-server`）。",
       "type": "string"
     },
+    "IdeaHold": {
+      "description": "利用者が決めた保留1つ。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "保留を書いた時刻。"
+        },
+        "reason": {
+          "description": "保留の理由。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "この時刻まで寝かせる。"
+        },
+        "url": {
+          "description": "コメントの URL。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "until",
+        "at",
+        "url"
+      ],
+      "type": "object"
+    },
     "IdeaIssueSetting": {
       "description": "企画の、下書きができたあとの Issue の作り方。[`ApprovalMode::Manual`] は利用者がボタンを押したとき\nだけ GitHub に書き、[`ApprovalMode::Auto`] は確認なしで書く。保存していない企画は手動\n（dot の書き込みの承認 [`crate::DotApproval`] とは別の設定で、既定も違う）。",
       "properties": {
@@ -1333,6 +1402,78 @@
         "project",
         "mode"
       ],
+      "type": "object"
+    },
+    "IdeaRecommendation": {
+      "description": "精査の勧め。",
+      "enum": [
+        "adopt",
+        "hold",
+        "decline"
+      ],
+      "type": "string"
+    },
+    "IdeaReview": {
+      "description": "AI が書いた精査1つ。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "コメントを書いた時刻。"
+        },
+        "by": {
+          "description": "書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommend": {
+          "$ref": "#/$defs/IdeaRecommendation",
+          "description": "勧め。"
+        },
+        "text_markdown": {
+          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。",
+          "type": "string"
+        },
+        "url": {
+          "description": "コメントの URL。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "recommend",
+        "text_markdown",
+        "at",
+        "url"
+      ],
+      "type": "object"
+    },
+    "IdeaTriage": {
+      "description": "Idea の作業（Issue）の精査と判断の写し（[`crate::WorkSummary::triage`]）。",
+      "properties": {
+        "hold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaHold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。\n画面はこの欄で保留中かを決め直さない。"
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いちばん新しい精査。なければ省く。"
+        }
+      },
       "type": "object"
     },
     "IssueNumber": {
@@ -2735,6 +2876,17 @@
         },
         "title": {
           "type": "string"
+        },
+        "triage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaTriage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の精査と利用者の保留の写し（#163）。正本は Issue のコメントで、Deck の名義が書いた目印つきの\nコメントだけを読む。どちらもなければ省く。"
         },
         "updated_at": {
           "anyOf": [

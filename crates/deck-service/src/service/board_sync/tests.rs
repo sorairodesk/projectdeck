@@ -469,6 +469,7 @@ fn every_linked_item_on_the_board_is_rewritten_to_the_track_column() {
 fn a_new_issue_already_in_todo_on_github_starts_as_an_idea() {
     let work = WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -495,6 +496,7 @@ fn a_new_issue_already_in_todo_on_github_starts_as_an_idea() {
 fn a_changed_pull_request_refetches_works_at_most_once_a_minute() {
     let work = WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -603,6 +605,7 @@ fn read_failures_are_shown_while_writes_are_disabled() {
 fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet() {
     let work = |issue: u32, column: Column| WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -645,6 +648,7 @@ fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet()
 fn triage_adds_missing_issues_without_promoting_them() {
     let work = |issue: u32, labels: &[&str]| WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -704,6 +708,7 @@ fn triage_adds_missing_issues_without_promoting_them() {
 fn triage_tries_again_a_day_after_giving_up() {
     let work = WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -742,6 +747,7 @@ fn triage_tries_again_a_day_after_giving_up() {
 fn triage_drops_a_given_up_add_that_is_no_longer_wanted() {
     let work = |tags: Vec<Tag>| WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -796,6 +802,7 @@ fn drift(h: &Harness) -> Vec<Drift> {
 fn the_drift_lists_the_status_and_the_adopted_label_until_taken() {
     let work = WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -936,6 +943,7 @@ fn the_drift_leaves_out_archived_tracks() {
 fn issue_work(number: u32, tags: &[&str]) -> WorkSummary {
     WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),

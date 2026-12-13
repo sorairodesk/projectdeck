@@ -1031,6 +1031,7 @@ mod tests {
     fn a_merged_or_closed_work_pr_goes_to_the_dot_of_its_writer() {
         let work = |issue: u32, state: PrState| WorkSummary {
             outside_author: None,
+            triage: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: RepoRef {

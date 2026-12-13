@@ -33,6 +33,7 @@ fn at() -> Timestamp {
 fn work(number: u32, column: Column, labels: &[&str]) -> WorkSummary {
     WorkSummary {
         outside_author: None,
+        triage: None,
         work: WorkRef {
             project: project(),
             repo: repo(),
@@ -177,6 +178,7 @@ fn other_projects_are_left_alone() {
 fn issues_by_someone_outside_wait_off_the_board_until_taken_in() {
     let outside = |number: u32| WorkSummary {
         outside_author: Some("someone".into()),
+        triage: None,
         ..work(number, Column::Idea, &[])
     };
     // 取り込んだ（Track に入った）あとは、Track の列で載せる。

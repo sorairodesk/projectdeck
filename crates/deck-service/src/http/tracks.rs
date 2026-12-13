@@ -33,5 +33,11 @@ pub(super) fn dispatch(
             let track = TrackId(param(0));
             json(service.set_track_after(&track, body(headers, payload)?)?)
         }
+        // 保留と見送りの書き込みは #163 の実装の PR で入れる。それまでは受け付けない。
+        TrackRoute::TriageTrack => Err(ApiError {
+            kind: ApiErrorKind::Invalid,
+            message: "Idea の保留と見送りは、まだこの版の Deck では使えない（#163）".into(),
+            hint: None,
+        }),
     }
 }

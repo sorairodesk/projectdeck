@@ -1436,6 +1436,26 @@ public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 精査の勧め。
+public enum IdeaRecommendation: String, Codable, Sendable, Equatable, Hashable {
+	case adopt
+	case hold
+	case decline
+}
+
+/// 看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。
+public struct CardIdea: Codable, Sendable, Equatable, Hashable {
+	/// いちばん新しい精査の勧め。精査がなければ省く。
+	public let recommend: IdeaRecommendation?
+	/// 保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。
+	public let held_until: Date?
+
+	public init(recommend: IdeaRecommendation?, held_until: Date?) {
+		self.recommend = recommend
+		self.held_until = held_until
+	}
+}
+
 /// カードに描く値。deck-service が計算し、画面は描くだけにする。
 public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
@@ -1470,8 +1490,11 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 提案を立てるエージェント（今は Muse だけ）のときに入る。利用者と bot のメモ（Idea の画面）と、
 	/// エージェントの提案を看板の候補で見分けるために出す。なければ省く。
 	public let proposed_by: String?
+	/// Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが
+	/// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
+	public let idea: CardIdea?
 
-	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?) {
+	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?, idea: CardIdea?) {
 		self.tags = tags
 		self.issue = issue
 		self.issues = issues
@@ -1484,6 +1507,7 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.planned_lanes = planned_lanes
 		self.lane_overlaps = lane_overlaps
 		self.proposed_by = proposed_by
+		self.idea = idea
 	}
 }
 
@@ -3691,6 +3715,25 @@ public struct Idea: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 利用者が決めた保留1つ。
+public struct IdeaHold: Codable, Sendable, Equatable, Hashable {
+	/// この時刻まで寝かせる。
+	public let until: Date
+	/// 保留の理由。書いていなければ省く。
+	public let reason: String?
+	/// 保留を書いた時刻。
+	public let at: Date
+	/// コメントの URL。
+	public let url: String
+
+	public init(until: Date, reason: String?, at: Date, url: String) {
+		self.until = until
+		self.reason = reason
+		self.at = at
+		self.url = url
+	}
+}
+
 public enum ApprovalMode: String, Codable, Sendable, Equatable, Hashable {
 	case auto
 	case manual
@@ -3715,6 +3758,43 @@ public struct IdeaList: Codable, Sendable, Equatable, Hashable {
 
 	public init(ideas: [Idea]) {
 		self.ideas = ideas
+	}
+}
+
+/// AI が書いた精査1つ。
+public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
+	/// 勧め。
+	public let recommend: IdeaRecommendation
+	/// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。
+	public let text_markdown: String
+	/// 書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。
+	public let by: String?
+	/// コメントを書いた時刻。
+	public let at: Date
+	/// コメントの URL。
+	public let url: String
+
+	public init(recommend: IdeaRecommendation, text_markdown: String, by: String?, at: Date, url: String) {
+		self.recommend = recommend
+		self.text_markdown = text_markdown
+		self.by = by
+		self.at = at
+		self.url = url
+	}
+}
+
+/// Idea の作業（Issue）の精査と判断の写し（[`crate::WorkSummary::triage`]）。
+public struct IdeaTriage: Codable, Sendable, Equatable, Hashable {
+	/// いちばん新しい精査。なければ省く。
+	public let review: IdeaReview?
+	/// 最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。
+	/// 日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。
+	/// 画面はこの欄で保留中かを決め直さない。
+	public let hold: IdeaHold?
+
+	public init(review: IdeaReview?, hold: IdeaHold?) {
+		self.review = review
+		self.hold = hold
 	}
 }
 
@@ -5070,8 +5150,11 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 	/// アカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。
 	/// 名義か書いた人が読めなければ持たない。
 	public let outside_author: String?
+	/// Idea の精査と利用者の保留の写し（#163）。正本は Issue のコメントで、Deck の名義が書いた目印つきの
+	/// コメントだけを読む。どちらもなければ省く。
+	public let triage: IdeaTriage?
 
-	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?, outside_author: String?) {
+	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?, outside_author: String?, triage: IdeaTriage?) {
 		self.work = work
 		self.title = title
 		self.column = column
@@ -5080,6 +5163,7 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 		self.pr = pr
 		self.updated_at = updated_at
 		self.outside_author = outside_author
+		self.triage = triage
 	}
 }
 
@@ -5389,6 +5473,94 @@ public struct TrackLinkRequest: Codable, Sendable, Equatable, Hashable {
 
 	public init(item: TrackItem, idempotency_key: IdempotencyKey) {
 		self.item = item
+		self.idempotency_key = idempotency_key
+	}
+}
+
+/// [`TriageDecision::Decline`] の値。
+public struct TriageDecline: Codable, Sendable, Equatable, Hashable {
+	/// 理由（1〜2行）。なければ省く。
+	public let reason: String?
+
+	public init(reason: String?) {
+		self.reason = reason
+	}
+}
+
+/// [`TriageDecision::Hold`] の値。
+public struct TriageHold: Codable, Sendable, Equatable, Hashable {
+	/// この時刻まで寝かせる。画面は日付を選ばせ、利用者の地域でのその日の 0 時を UTC にして送る。
+	/// 今より前なら `Invalid` を返す。
+	public let until: Date
+	/// 理由（1〜2行）。なければ省く。
+	public let reason: String?
+
+	public init(until: Date, reason: String?) {
+		self.until = until
+		self.reason = reason
+	}
+}
+
+/// 利用者の判断。採用は Track の更新で行うので、ここには入れない。
+public enum TriageDecision: Codable, Sendable, Equatable, Hashable {
+	/// 日付まで寝かせる。つないだ Issue に、日付と理由を書いた保留のコメントを書く。
+	case hold(TriageHold)
+	/// 見送る。つないだ Issue に理由のコメントを書き、「見送り」ラベルを付けて、Track をしまう。
+	/// Issue は閉じない。
+	case decline(TriageDecline)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case hold,
+			decline
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case kind, data
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .kind) {
+			switch type {
+			case .hold:
+				if let content = try? container.decode(TriageHold.self, forKey: .data) {
+					self = .hold(content)
+					return
+				}
+			case .decline:
+				if let content = try? container.decode(TriageDecline.self, forKey: .data) {
+					self = .decline(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(TriageDecision.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for TriageDecision"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .hold(let content):
+			try container.encode(CodingKeys.hold, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .decline(let content):
+			try container.encode(CodingKeys.decline, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		}
+	}
+}
+
+/// `POST /v2/tracks/{track}/triage` の本文。Idea の列の Track を保留か見送りにする。
+/// 
+/// 応答は更新した [`crate::Track`]。サービスはコメントを書いたあと、つないだ作業の
+/// [`crate::WorkSummary::triage`] を次の取得を待たずに書き換え、`WorkUpdated` を出す。Idea の列に
+/// ない Track には `Conflict` を返す。
+public struct TriageTrackRequest: Codable, Sendable, Equatable, Hashable {
+	public let decision: TriageDecision
+	public let idempotency_key: IdempotencyKey
+
+	public init(decision: TriageDecision, idempotency_key: IdempotencyKey) {
+		self.decision = decision
 		self.idempotency_key = idempotency_key
 	}
 }
