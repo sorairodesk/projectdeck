@@ -207,7 +207,7 @@ impl HostMonitor {
         self
     }
 
-    /// Claude の利用枠の金額に、設定の単価（`claude_prices`）を重ねる。組み込みの単価表にないモデルを
+    /// Claude の利用枠の金額に、設定の隣の `claude-prices.json` の単価を重ねる。組み込みの単価表にないモデルを
     /// 足したり、単価を変えたりする。
     pub fn with_claude_prices(mut self, prices: Vec<(String, ClaudePrice)>) -> Self {
         if let Some(reader) = self.claude_usage.take() {
