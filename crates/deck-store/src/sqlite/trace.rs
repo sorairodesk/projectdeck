@@ -1,16 +1,22 @@
 //! エージェントの実行の記録（トレース、#160）の表。
 
-use deck_api::{SessionId, SpanKind, SpanStatus, SpanTokens, TraceSpan, TurnId};
+use deck_api::{SessionId, SpanDetail, SpanKind, SpanStatus, SpanTokens, TraceSpan, TurnId};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use super::SqliteStore;
 use super::read::many;
 use super::value::time;
-use crate::{SpanFilter, StoreError, TraceStore};
+use crate::{SpanDetailRecord, SpanFilter, StoreError, TraceStore};
 
 /// [`TraceStore::session_spans`] が1回に返す上限。長い会話で一度に返しすぎない。
 const SESSION_SPANS_MAX: u32 = 5_000;
+
+/// スパンに、Claude Code 自身のトレースから分かった細かいこと（#524）をつないで読む。
+const SELECT: &str = "SELECT t.*, d.ttft_ms AS d_ttft_ms, d.attempts AS d_attempts,
+        d.error_class AS d_error_class, d.run_ms AS d_run_ms, d.waited_ms AS d_waited_ms
+    FROM trace_spans AS t
+    LEFT JOIN trace_span_details AS d ON d.session = t.session AND d.span_id = t.span_id";
 
 fn span(row: &Row<'_>) -> Result<TraceSpan, StoreError> {
     let kind: String = row.get("kind")?;
@@ -47,6 +53,29 @@ fn span(row: &Row<'_>) -> Result<TraceSpan, StoreError> {
             .get::<_, Option<i64>>("waited_ms")?
             .map(|v| to_u32(Some(v))),
         error: row.get("error")?,
+        detail: None,
+    })
+    .and_then(|mut span| {
+        let detail = SpanDetail {
+            ttft_ms: row
+                .get::<_, Option<i64>>("d_ttft_ms")?
+                .map(|v| to_u32(Some(v))),
+            attempts: row
+                .get::<_, Option<i64>>("d_attempts")?
+                .map(|v| to_u32(Some(v))),
+            error_class: row.get("d_error_class")?,
+            run_ms: row
+                .get::<_, Option<i64>>("d_run_ms")?
+                .map(|v| to_u32(Some(v))),
+        };
+        let waited: Option<i64> = row.get("d_waited_ms")?;
+        if detail != SpanDetail::default() {
+            span.detail = Some(detail);
+        }
+        if let Some(waited) = waited {
+            span.waited_ms = Some(to_u32(Some(waited)));
+        }
+        Ok(span)
     })
 }
 
@@ -105,8 +134,10 @@ impl TraceStore for SqliteStore {
         if let Some(turn) = turn {
             return many(
                 &self.connection,
-                "SELECT * FROM trace_spans WHERE session = ?1 AND (turn_id = ?2 OR span_id = ?2)
-                 ORDER BY started_ms, rowid LIMIT ?3",
+                &format!(
+                    "{SELECT} WHERE t.session = ?1 AND (t.turn_id = ?2 OR t.span_id = ?2)
+                     ORDER BY t.started_ms, t.rowid LIMIT ?3"
+                ),
                 params![session.0, turn.0, SESSION_SPANS_MAX],
                 span,
             );
@@ -125,8 +156,10 @@ impl TraceStore for SqliteStore {
         // 新しい側から上限まで取り、始まった順に並べ直す。
         let mut spans = many(
             &self.connection,
-            "SELECT * FROM trace_spans WHERE session = ?1 AND started_ms >= ?2
-             ORDER BY started_ms DESC, rowid DESC LIMIT ?3",
+            &format!(
+                "{SELECT} WHERE t.session = ?1 AND t.started_ms >= ?2
+                 ORDER BY t.started_ms DESC, t.rowid DESC LIMIT ?3"
+            ),
             params![session.0, since, SESSION_SPANS_MAX],
             span,
         )?;
@@ -135,9 +168,9 @@ impl TraceStore for SqliteStore {
     }
 
     fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<TraceSpan>, StoreError> {
-        let mut sql = String::from(
-            "SELECT * FROM trace_spans WHERE started_ms >= ?1
-             AND COALESCE(duration_ms, MAX(?2 - started_ms, 0)) >= ?3",
+        let mut sql = format!(
+            "{SELECT} WHERE t.started_ms >= ?1
+             AND COALESCE(t.duration_ms, MAX(?2 - t.started_ms, 0)) >= ?3"
         );
         let mut values: Vec<SqlValue> = vec![
             filter.since_ms.into(),
@@ -146,11 +179,11 @@ impl TraceStore for SqliteStore {
         ];
         if let Some(kind) = filter.kind {
             values.push(kind.as_str().to_string().into());
-            sql.push_str(&format!(" AND kind = ?{}", values.len()));
+            sql.push_str(&format!(" AND t.kind = ?{}", values.len()));
         }
         if let Some(status) = filter.status {
             values.push(status.as_str().to_string().into());
-            sql.push_str(&format!(" AND status = ?{}", values.len()));
+            sql.push_str(&format!(" AND t.status = ?{}", values.len()));
         }
         if let Some(sessions) = &filter.sessions {
             if sessions.is_empty() {
@@ -162,13 +195,13 @@ impl TraceStore for SqliteStore {
                 .map_err(|error| StoreError::Io(format!("セッションの一覧を作れない: {error}")))?;
             values.push(ids.into());
             sql.push_str(&format!(
-                " AND session IN (SELECT value FROM json_each(?{}))",
+                " AND t.session IN (SELECT value FROM json_each(?{}))",
                 values.len()
             ));
         }
         values.push(i64::from(filter.limit).into());
         sql.push_str(&format!(
-            " ORDER BY COALESCE(duration_ms, MAX(?2 - started_ms, 0)) DESC, started_ms DESC
+            " ORDER BY COALESCE(t.duration_ms, MAX(?2 - t.started_ms, 0)) DESC, t.started_ms DESC
              LIMIT ?{}",
             values.len()
         ));
@@ -185,6 +218,54 @@ impl TraceStore for SqliteStore {
         Ok(self
             .connection
             .execute("DELETE FROM trace_spans WHERE started_ms < ?1", [before_ms])?)
+    }
+
+    fn put_span_details(&mut self, details: &[SpanDetailRecord]) -> Result<(), StoreError> {
+        if details.is_empty() {
+            return Ok(());
+        }
+        let tx = self.write_transaction()?;
+        {
+            let mut statement = tx.prepare_cached(
+                "INSERT INTO trace_span_details(session, span_id, ttft_ms, attempts, error_class,
+                     run_ms, waited_ms, received_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(session, span_id) DO UPDATE SET
+                     ttft_ms = COALESCE(?3, ttft_ms), attempts = COALESCE(?4, attempts),
+                     error_class = COALESCE(?5, error_class), run_ms = COALESCE(?6, run_ms),
+                     waited_ms = COALESCE(?7, waited_ms), received_ms = MAX(?8, received_ms)",
+            )?;
+            for record in details {
+                let detail = &record.detail;
+                statement.execute(params![
+                    record.session.0,
+                    record.span_id,
+                    detail.ttft_ms,
+                    detail.attempts,
+                    detail.error_class,
+                    detail.run_ms,
+                    record.waited_ms,
+                    record.received_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError> {
+        Ok(self.connection.execute(
+            "DELETE FROM trace_span_details WHERE received_ms < ?1
+                OR (received_ms < ?2 AND NOT EXISTS (
+                    SELECT 1 FROM trace_spans t
+                    WHERE t.session = trace_span_details.session
+                      AND t.span_id = trace_span_details.span_id))",
+            [before_ms, orphan_before_ms],
+        )?)
     }
 
     fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError> {
@@ -229,6 +310,7 @@ mod tests {
             tokens: None,
             waited_ms: None,
             error: None,
+            detail: None,
         }
     }
 
@@ -347,5 +429,119 @@ mod tests {
             .session_spans(&SessionId("s2".into()), None, 20)
             .unwrap();
         assert_eq!(other[0].duration_ms, Some(0));
+    }
+
+    #[test]
+    fn details_join_their_span_whichever_arrives_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let record = |span_id: &str, detail: SpanDetail, waited_ms, received_ms| SpanDetailRecord {
+            session: SessionId("s1".into()),
+            span_id: span_id.into(),
+            detail,
+            waited_ms,
+            received_ms,
+        };
+        // 細かいことが先に届き、あとからスパンが記録される。
+        store
+            .put_span_details(&[record(
+                "toolu_1",
+                SpanDetail {
+                    run_ms: Some(900),
+                    ..SpanDetail::default()
+                },
+                None,
+                10,
+            )])
+            .unwrap();
+        let mut tool = span_at("s1", "toolu_1", SpanKind::Tool, 3_000_000);
+        tool.status = SpanStatus::Ok;
+        tool.duration_ms = Some(6_000);
+        tool.waited_ms = Some(4_000);
+        let llm = span_at("s1", "llm:msg_A", SpanKind::Llm, 2_990_000);
+        store.put_spans(&[tool, llm]).unwrap();
+        // 権限の待ちと失敗の種類が別に届く。前の欄は残る。
+        store
+            .put_span_details(&[
+                record(
+                    "toolu_1",
+                    SpanDetail {
+                        error_class: Some("ShellError".into()),
+                        ..SpanDetail::default()
+                    },
+                    Some(4_800),
+                    20,
+                ),
+                record(
+                    "llm:msg_A",
+                    SpanDetail {
+                        ttft_ms: Some(700),
+                        attempts: Some(2),
+                        ..SpanDetail::default()
+                    },
+                    None,
+                    20,
+                ),
+            ])
+            .unwrap();
+
+        let spans = store
+            .session_spans(&SessionId("s1".into()), None, 20)
+            .unwrap();
+        let llm = &spans[0];
+        assert_eq!(
+            llm.detail,
+            Some(SpanDetail {
+                ttft_ms: Some(700),
+                attempts: Some(2),
+                ..SpanDetail::default()
+            })
+        );
+        let tool = &spans[1];
+        assert_eq!(tool.waited_ms, Some(4_800), "届いた待ちの長さにする");
+        assert_eq!(
+            tool.detail,
+            Some(SpanDetail {
+                run_ms: Some(900),
+                error_class: Some("ShellError".into()),
+                ..SpanDetail::default()
+            })
+        );
+        let filter = SpanFilter {
+            sessions: Some(vec![SessionId("s1".into())]),
+            kind: Some(SpanKind::Tool),
+            status: None,
+            min_ms: 0,
+            since_ms: 0,
+            now_ms: 4_000_000,
+            limit: 10,
+        };
+        assert_eq!(store.find_spans(&filter).unwrap()[0].waited_ms, Some(4_800));
+
+        assert_eq!(
+            store.prune_span_details(15, 15).unwrap(),
+            0,
+            "受け取りは 20 に進んでいる"
+        );
+        // 結ぶ先のない送りは、早めに消す。
+        store
+            .put_span_details(&[SpanDetailRecord {
+                session: SessionId("s1".into()),
+                span_id: "toolu_nowhere".into(),
+                detail: SpanDetail {
+                    run_ms: Some(1),
+                    ..SpanDetail::default()
+                },
+                waited_ms: None,
+                received_ms: 20,
+            }])
+            .unwrap();
+        assert_eq!(store.prune_span_details(15, 21).unwrap(), 1);
+        assert_eq!(store.prune_span_details(21, 21).unwrap(), 2);
+        let spans = store
+            .session_spans(&SessionId("s1".into()), None, 20)
+            .unwrap();
+        assert_eq!(spans[1].detail, None);
+        assert_eq!(spans[1].waited_ms, Some(4_000));
     }
 }

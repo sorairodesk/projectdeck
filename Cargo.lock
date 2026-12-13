@@ -746,6 +746,7 @@ dependencies = [
  "base64 0.22.1",
  "deck-api",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
