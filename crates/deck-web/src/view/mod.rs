@@ -73,6 +73,7 @@ mod track_order;
 mod ui_pick;
 mod unread;
 mod vault;
+mod weekly_review;
 mod works;
 
 pub use root::Root;
