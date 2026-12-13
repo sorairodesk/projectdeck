@@ -771,6 +771,8 @@ impl Service {
             }
         }
         lock(&self.pr_notices).save(now.unix_secs());
+        // 失敗の節目は、知らせたかにかかわらず失敗の記録に残す（#150）。
+        self.record_incidents(&state, now);
     }
 }
 

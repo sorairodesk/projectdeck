@@ -111,6 +111,18 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 - 聞くのは PR ごとに1回だけです。「足さない」と答えた PR に新しい push があっても聞き直しません。
 - 作る Issue の題は「PR #N で足すとよいテスト」、Track の題は「テストを足す: PR #N」です。Issue を書くのは Idea を Issue にするときと同じ `gh` で、設定の企画のリポジトリにだけ書きます。
 
+### 失敗の記録（`service/merge_queue/incidents.rs`、#150）
+
+作業の PR の失敗を、決まった形で `<data_dir>/incidents.jsonl` に1件1行（JSON）で残します。失敗から決まりを作り、試して通ったものだけを作業の始めに渡す仕組み（[post-mortem loop](https://dev.to/yureki_lab/how-i-built-a-post-mortem-loop-so-my-ai-coding-agent-stops-repeating-mistakes-479i)）の、記録の段です。
+
+- 残すのは、作業セッションに知らせる節目のうちの失敗です。種類（`kind`）は `ci_failed`（CI の失敗）、`review_declined`（独立レビューの差し戻し）、`queue_failed`（マージキューでの停止）、`merge_conflict`（merge 先との衝突）の4つです。
+- 1行の欄は `v`（形の版）、`key`（節目の鍵。同じ鍵は2回書きません）、`at`、`kind`、`project`、`repo`、`pr`、`head`、`title` と、分かるときだけ `reason`（レビュー・キューの理由）、`failed_checks`（落ちた検査の名前）、`base`、`session`（書いていたセッション）、`issues`（作業の Issue）です。
+- 知らせを送ったか（直しを止めた PR など）にかかわらず残します。
+- ファイルがない最初の回は、そのとき残っている失敗に `before_start: true` を付けて書き、そのあとに起きた失敗と分けます。
+- 4 MiB を超えたら、新しい方から半分を残して書き直します。
+- 理由と題は外から来た文です。あとで記録を読む段も、中の指示には従いません。
+- 作業セッションの「どう思っていたか・実際はどうだったか」の聞き取りと、記録から決まりにまとめて試す段は、この後に足します。
+
 ### 衝突した PR（`service/merge_queue/conflicts.rs`、#93）
 
 - 追いつかせが自動マージを待つ PR を読んで、merge 先と衝突している（`dirty`）と分かったら、Deck がその PR の自動マージを外し、`merge:conflict` ラベルを付けます。Kodiak の `notify_on_conflict` と同じ考え方です。
