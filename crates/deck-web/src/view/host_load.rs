@@ -11,6 +11,7 @@ use crate::claude_usage::{self, CurrentBlock, FinishedRow, ShareRow, ShareScope,
 use crate::client;
 use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
 use crate::sync::Shared;
+use crate::view::mcp_calls::McpCallsPanel;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 use crate::view::poll::{Polled, poll};
 use crate::view::time::utc_offset_secs;
@@ -121,6 +122,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                     .into_any()
                 }
             }}
+            <McpCallsPanel />
         </div>
     }
 }

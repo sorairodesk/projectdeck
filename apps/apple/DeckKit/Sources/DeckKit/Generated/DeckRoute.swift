@@ -69,6 +69,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getProjectActivity
     case getProjectHistory
     case postReport
+    case listMcpCalls
     case getReportMedia
     case getReportThumbnail
 
@@ -202,6 +203,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectActivity: return "get_project_activity"
         case .getProjectHistory: return "get_project_history"
         case .postReport: return "post_report"
+        case .listMcpCalls: return "list_mcp_calls"
         case .getReportMedia: return "get_report_media"
         case .getReportThumbnail: return "get_report_thumbnail"
 
@@ -337,6 +339,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectActivity: return "GET"
         case .getProjectHistory: return "GET"
         case .postReport: return "POST"
+        case .listMcpCalls: return "GET"
         case .getReportMedia: return "GET"
         case .getReportThumbnail: return "GET"
 
@@ -473,6 +476,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectActivity: return "/v2/projects/{project}/activity"
         case .getProjectHistory: return "/v2/projects/{project}/history"
         case .postReport: return "/v2/projects/{project}/reports"
+        case .listMcpCalls: return "/v2/mcp-calls"
         case .getReportMedia: return "/v2/reports/{report}/media"
         case .getReportThumbnail: return "/v2/reports/{report}/thumbnail"
 

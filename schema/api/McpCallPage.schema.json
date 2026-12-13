@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "McpCall": {
+      "description": "呼び出し1件の記録。",
+      "properties": {
+        "arguments": {
+          "description": "引数の要約（JSON の形の文字。伏せた値と切った文字を含む）。引数がなければ空。",
+          "type": "string"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "呼ばれた時刻。"
+        },
+        "caller": {
+          "description": "呼んだもの（bot の ID、エージェントの名前、Track）。分からなければ持たない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "description": "呼ばれてから返すまでの時間（ミリ秒）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "description": "失敗の文の先頭。成功なら持たない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed": {
+          "description": "道具が失敗を返したか。",
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/McpCallId"
+        },
+        "result_chars": {
+          "description": "返却の本文の文字数（中身は残さない）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "server": {
+          "$ref": "#/$defs/McpCallServer"
+        },
+        "tool": {
+          "description": "道具の名前。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "at",
+        "server",
+        "tool",
+        "arguments",
+        "failed",
+        "result_chars",
+        "duration_ms"
+      ],
+      "type": "object"
+    },
+    "McpCallId": {
+      "description": "呼び出し1件の ID。新しいものほど後ろに並ぶ。`before` に入れて、より古いものを取る。",
+      "type": "string"
+    },
+    "McpCallServer": {
+      "description": "呼ばれた入口。",
+      "oneOf": [
+        {
+          "const": "dot",
+          "description": "統括 bot の MCP（`/mcp/{coordinator}`）。`caller` は bot（統括）の ID。",
+          "type": "string"
+        },
+        {
+          "const": "duet",
+          "description": "Claude Duet の窓口の MCP（サービスの PC の `claude` から）。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_track",
+          "description": "クラウドのエージェントの MCP の、Track のトークン。`caller` は引数の Track（あれば）。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_board",
+          "description": "クラウドのエージェントの MCP の、掲示板のトークン。",
+          "type": "string"
+        },
+        {
+          "const": "cloud_agent",
+          "description": "クラウドのエージェントの MCP の、窓口のエージェント（Duet・Muse など）。`caller` はその名前。",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v2/mcp-calls` の応答。",
+  "properties": {
+    "callers": {
+      "description": "絞り込みの選択肢に使う、残っている記録の呼んだものと道具の名前（重なりなし、名前の順）。",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "calls": {
+      "description": "新しい順。",
+      "items": {
+        "$ref": "#/$defs/McpCall"
+      },
+      "type": "array"
+    },
+    "generated_at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "has_more": {
+      "description": "もっと古いもの（絞り込みに合うもの）があるか。",
+      "type": "boolean"
+    },
+    "kept_since": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "残っている記録のうち最も古いものの時刻。記録は大きさの上限を超えると古い方から消える。\nまだ記録がなければ持たない。"
+    },
+    "next_before": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/McpCallId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "もっと古いものを取るときに `before` に入れる値。`has_more` が偽なら持たない。"
+    },
+    "tools": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "generated_at",
+    "calls",
+    "has_more",
+    "callers",
+    "tools"
+  ],
+  "title": "McpCallPage",
+  "type": "object"
+}

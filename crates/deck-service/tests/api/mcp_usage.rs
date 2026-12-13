@@ -234,3 +234,69 @@ async fn mcp_usage_reports_cloud_instructions() {
         estimate(instructions)
     );
 }
+
+/// MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）。
+#[tokio::test]
+async fn mcp_calls_keep_who_called_what_without_the_result() {
+    let h = harness();
+    let app = mcp_router(h.service.clone());
+    let (is_error, state) = tool(
+        &app,
+        "global",
+        "deck_state",
+        serde_json::json!({ "sections": ["projects"], "api_token": "s3cret-value" }),
+    )
+    .await;
+    assert!(!is_error, "{state}");
+    let (is_error, _) = tool(&app, "global", "no_such_tool", serde_json::json!({})).await;
+    assert!(is_error);
+
+    let dir = tempfile::tempdir().unwrap();
+    let access = CloudAccess::open(dir.path().join("cloud.json"), dir.path().join("docs")).unwrap();
+    h.service.enable_cloud(access).unwrap();
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap();
+    let cloud = cloud_router(h.service.clone());
+    cloud_tool(&cloud, token, "deck_state").await;
+
+    let page: McpCallPage = read(h.get("/v2/mcp-calls").await).await;
+    let seen: Vec<_> = page
+        .calls
+        .iter()
+        .map(|c| (c.server, c.caller.as_deref(), c.tool.as_str(), c.failed))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (McpCallServer::CloudTrack, None, "deck_state", false),
+            (McpCallServer::Dot, Some("global"), "no_such_tool", true),
+            (McpCallServer::Dot, Some("global"), "deck_state", false),
+        ]
+    );
+    let first = &page.calls[2];
+    assert_eq!(first.result_chars as usize, state.chars().count());
+    assert!(first.arguments.contains("projects"), "{}", first.arguments);
+    assert!(!first.arguments.contains("s3cret"), "{}", first.arguments);
+    assert!(page.calls[1].error.is_some());
+    // 返却の中身は残さない。
+    let text = serde_json::to_string(&page).unwrap();
+    assert!(!text.contains(&state));
+
+    // 絞り込み。
+    let failed: McpCallPage = read(h.get("/v2/mcp-calls?failed=true").await).await;
+    assert_eq!(failed.calls.len(), 1);
+    let dots: McpCallPage = read(h.get("/v2/mcp-calls?server=dot&limit=1").await).await;
+    assert_eq!(dots.calls.len(), 1);
+    assert!(dots.has_more);
+    let older: McpCallPage = read(
+        h.get(&format!(
+            "/v2/mcp-calls?server=dot&before={}",
+            dots.next_before.unwrap().0
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(older.calls.len(), 1);
+    assert_eq!(older.calls[0].tool, "deck_state");
+}

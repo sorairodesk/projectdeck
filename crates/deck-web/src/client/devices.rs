@@ -1,6 +1,7 @@
 use deck_api::{
     DataHostChoice, Device, DeviceList, DeviceRoute, HostCapacityList, HostId, HostStatus,
-    ProjectHosts, ProjectId, SetDeviceAvailableRequest, SetProjectHostsRequest, WorkHostChoice,
+    McpCallPage, McpCallQuery, ProjectHosts, ProjectId, SetDeviceAvailableRequest,
+    SetProjectHostsRequest, WorkHostChoice,
 };
 
 use super::{ClientError, json_call, json_text};
@@ -37,4 +38,9 @@ pub async fn set_project_hosts(
     let body = json_text(&SetProjectHostsRequest { work, data })?;
     let path = route::api_path(DeviceRoute::SetProjectHosts, &[&project.0]);
     json_call("POST", &path, Some(body)).await
+}
+
+/// MCP の窓口で呼ばれた道具の履歴の1ページ（`GET /v2/mcp-calls`）。
+pub async fn fetch_mcp_calls(query: &McpCallQuery) -> Result<McpCallPage, ClientError> {
+    json_call("GET", &crate::mcp_calls::api_path(query), None).await
 }

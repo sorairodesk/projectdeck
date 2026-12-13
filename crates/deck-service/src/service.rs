@@ -310,6 +310,8 @@ pub struct Service {
     pub(crate) stopping: AtomicBool,
     /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
+    /// MCP の窓口で呼ばれた道具の履歴（`crate::mcp_calls`、#244）。ほかのロックを持ったまま取ってよい。
+    pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -798,6 +800,9 @@ impl Service {
             drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
+            mcp_calls: crate::mcp_calls::McpCalls::open(
+                data_dir.join(crate::mcp_calls::MCP_CALLS_FILE),
+            ),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
