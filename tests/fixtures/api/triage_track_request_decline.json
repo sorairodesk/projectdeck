@@ -1,0 +1,9 @@
+{
+  "decision": {
+    "data": {
+      "reason": "今の方針（bot は列を動かさない）と合わない"
+    },
+    "kind": "decline"
+  },
+  "idempotency_key": "9b2d6c1e-track-0006"
+}

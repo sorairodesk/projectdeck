@@ -3,7 +3,7 @@
 use deck_api::*;
 use serde_json::Value;
 
-use super::{Case, at, case, envelope, schema, track_card};
+use super::{Case, at, case, envelope, schema, track_card, work};
 
 pub fn cases() -> Vec<Case> {
     let mut cases = vec![
@@ -49,8 +49,54 @@ pub fn cases() -> Vec<Case> {
                 idempotency_key: IdempotencyKey("9b2d6c1e-track-0004".into()),
             },
         ),
+        case(
+            "triage_track_request_hold",
+            TriageTrackRequest {
+                decision: TriageDecision::Hold(TriageHold {
+                    until: at("2027-01-15T00:00:00Z"),
+                    reason: Some("看板の同期が落ち着いてから考える".into()),
+                }),
+                idempotency_key: IdempotencyKey("9b2d6c1e-track-0005".into()),
+            },
+        ),
+        case(
+            "triage_track_request_decline",
+            TriageTrackRequest {
+                decision: TriageDecision::Decline(TriageDecline {
+                    reason: Some("今の方針（bot は列を動かさない）と合わない".into()),
+                }),
+                idempotency_key: IdempotencyKey("9b2d6c1e-track-0006".into()),
+            },
+        ),
         case("track", track_card().track),
     ];
+    let mut idea = work();
+    idea.column = Column::Idea;
+    idea.pr = None;
+    idea.triage = Some(IdeaTriage {
+        review: Some(IdeaReview {
+            recommend: IdeaRecommendation::Hold,
+            text_markdown:
+                "良い点：朝の確認が短くなる。\n手間：中。\n勧め：看板の同期のあとに回す。".into(),
+            by: Some("muse".into()),
+            at: at("2026-12-01T08:00:00Z"),
+            url: "https://github.com/example/project-deck/issues/44#issuecomment-1001".into(),
+        }),
+        hold: Some(IdeaHold {
+            until: at("2027-01-15T00:00:00Z"),
+            reason: Some("看板の同期が落ち着いてから考える".into()),
+            at: at("2026-12-01T09:00:00Z"),
+            url: "https://github.com/example/project-deck/issues/44#issuecomment-1002".into(),
+        }),
+    });
+    cases.push(case("work_summary_idea_triage", idea));
+    cases.push(case(
+        "card_idea",
+        CardIdea {
+            recommend: Some(IdeaRecommendation::Hold),
+            held_until: Some(at("2027-01-15T00:00:00Z")),
+        },
+    ));
     cases.push(case(
         "event_track_updated",
         envelope(1218, DeckEvent::TrackUpdated(track_card().track)),
@@ -71,6 +117,9 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<UpdateTrackRequest>(),
         schema::<TrackLinkRequest>(),
         schema::<SetTrackAfterRequest>(),
+        schema::<TriageTrackRequest>(),
+        schema::<WorkSummary>(),
+        schema::<CardIdea>(),
         schema::<Track>(),
     ]
 }

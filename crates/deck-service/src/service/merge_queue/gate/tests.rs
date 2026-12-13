@@ -21,6 +21,7 @@ fn work_ref(issue: u32) -> WorkRef {
 fn work(issue: u32, pr: u32) -> WorkSummary {
     WorkSummary {
         outside_author: None,
+        triage: None,
         work: work_ref(issue),
         title: format!("作業{issue}"),
         column: Column::InProgress,

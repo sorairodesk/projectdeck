@@ -360,6 +360,11 @@
     "path": "/v2/tracks/{track}/after"
   },
   {
+    "method": "POST",
+    "name": "triage_track",
+    "path": "/v2/tracks/{track}/triage"
+  },
+  {
     "method": "GET",
     "name": "get_pick_context",
     "path": "/v2/ui-pick/context"

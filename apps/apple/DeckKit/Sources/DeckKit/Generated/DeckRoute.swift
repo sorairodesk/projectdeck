@@ -94,6 +94,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case addTrackLink
     case removeTrackLink
     case setTrackAfter
+    case triageTrack
 
     // MARK: - ui_pick
     case getPickContext
@@ -222,6 +223,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .addTrackLink: return "add_track_link"
         case .removeTrackLink: return "remove_track_link"
         case .setTrackAfter: return "set_track_after"
+        case .triageTrack: return "triage_track"
 
         // MARK: - ui_pick
         case .getPickContext: return "get_pick_context"
@@ -352,6 +354,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .addTrackLink: return "POST"
         case .removeTrackLink: return "POST"
         case .setTrackAfter: return "POST"
+        case .triageTrack: return "POST"
 
         // MARK: - ui_pick
         case .getPickContext: return "GET"
@@ -483,6 +486,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .addTrackLink: return "/v2/tracks/{track}/links"
         case .removeTrackLink: return "/v2/tracks/{track}/links/remove"
         case .setTrackAfter: return "/v2/tracks/{track}/after"
+        case .triageTrack: return "/v2/tracks/{track}/triage"
 
         // MARK: - ui_pick
         case .getPickContext: return "/v2/ui-pick/context"

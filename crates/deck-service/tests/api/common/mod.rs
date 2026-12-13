@@ -279,6 +279,7 @@ pub fn work_ref(issue: u32) -> WorkRef {
 pub fn work_summary(issue: u32, column: Column) -> WorkSummary {
     WorkSummary {
         outside_author: None,
+        triage: None,
         work: work_ref(issue),
         title: "W".into(),
         column,

@@ -490,6 +490,8 @@ fn summary(
     })?;
     Ok(WorkSummary {
         outside_author: outside_author(issue, viewer),
+        // Issue のコメントの精査と保留を読むのは #163 の実装の PR。
+        triage: None,
         work: WorkRef {
             project: project.id.clone(),
             repo: repo.clone(),

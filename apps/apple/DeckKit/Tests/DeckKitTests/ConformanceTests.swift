@@ -122,10 +122,13 @@ final class ConformanceTests: XCTestCase {
         case "vault_tag_docs": try roundTrip(VaultTagDocs.self, name)
         case "vault_tag_query": try roundTrip(VaultTagQuery.self, name)
         case "vault_tags": try roundTrip(VaultTags.self, name)
+        case "work_summary_idea_triage": try roundTrip(WorkSummary.self, name)
+        case "card_idea": try roundTrip(CardIdea.self, name)
         case _ where name.hasPrefix("merge_queue_entry"): try roundTrip(MergeQueueEntry.self, name)
         case _ where name.hasPrefix("pr_review_"): try roundTrip(PrReview.self, name)
         case _ where name.hasPrefix("answer_request_"): try roundTrip(AnswerRequest.self, name)
         case _ where name.hasPrefix("api_error_"): try roundTrip(ApiError.self, name)
+        case _ where name.hasPrefix("triage_track_request_"): try roundTrip(TriageTrackRequest.self, name)
         case _ where name.hasPrefix("attention_item_"): try roundTrip(AttentionItem.self, name)
         case _ where name.hasPrefix("session_response_"): try roundTrip(SessionResponse.self, name)
         case _ where name.hasPrefix("event_"):

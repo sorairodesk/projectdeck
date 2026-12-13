@@ -462,6 +462,7 @@ fn track_card() -> TrackCard {
                 lanes: vec!["api".into()],
             }],
             proposed_by: Some("Muse".into()),
+            idea: None,
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],
@@ -491,6 +492,7 @@ fn track_card() -> TrackCard {
 fn work() -> WorkSummary {
     WorkSummary {
         outside_author: None,
+        triage: None,
         work: work_ref(),
         title: "段0：Cargo workspace と deck-api".into(),
         column: Column::InProgress,

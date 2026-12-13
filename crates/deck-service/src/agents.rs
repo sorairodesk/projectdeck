@@ -430,6 +430,7 @@ mod tests {
         }];
         state.works = vec![WorkSummary {
             outside_author: None,
+            triage: None,
             work: work.clone(),
             title: "作業名".into(),
             column: Column::InProgress,

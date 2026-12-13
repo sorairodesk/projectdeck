@@ -12,5 +12,8 @@ lane_routes! {
         RemoveTrackLink = (Post, "/v2/tracks/{track}/links/remove", "remove_track_link"),
         /// [`crate::SetTrackAfterRequest`] → [`crate::Track`]。前の Track と自動で始める設定を置き換える。
         SetTrackAfter = (Post, "/v2/tracks/{track}/after", "set_track_after"),
+        /// [`crate::TriageTrackRequest`] → [`crate::Track`]。Idea の列の Track を保留か見送りにする
+        /// （#163）。採用は [`TrackRoute::UpdateTrack`] で行う。
+        TriageTrack = (Post, "/v2/tracks/{track}/triage", "triage_track"),
     }
 }

@@ -410,6 +410,7 @@ impl Service {
     ) -> Result<(), ApiError> {
         let work = WorkSummary {
             outside_author: None,
+            triage: None,
             work: WorkRef {
                 project: target.project,
                 repo: target.repo,

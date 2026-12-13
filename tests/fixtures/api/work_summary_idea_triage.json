@@ -1,0 +1,29 @@
+{
+  "column": "idea",
+  "priority": "p1",
+  "title": "段0：Cargo workspace と deck-api",
+  "triage": {
+    "hold": {
+      "at": "2026-12-01T09:00:00Z",
+      "reason": "看板の同期が落ち着いてから考える",
+      "until": "2027-01-15T00:00:00Z",
+      "url": "https://github.com/example/project-deck/issues/44#issuecomment-1002"
+    },
+    "review": {
+      "at": "2026-12-01T08:00:00Z",
+      "by": "muse",
+      "recommend": "hold",
+      "text_markdown": "良い点：朝の確認が短くなる。\n手間：中。\n勧め：看板の同期のあとに回す。",
+      "url": "https://github.com/example/project-deck/issues/44#issuecomment-1001"
+    }
+  },
+  "updated_at": "2026-12-01T09:20:00Z",
+  "work": {
+    "issue": 44,
+    "project": "project-deck",
+    "repo": {
+      "name": "project-deck",
+      "owner": "example"
+    }
+  }
+}
