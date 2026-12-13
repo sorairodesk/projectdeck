@@ -167,6 +167,8 @@ pub struct MergeQueue {
     catch_up: Mutex<catch_up::CatchUp>,
     /// 衝突で自動マージを外した PR の覚え（[`conflicts`]）。
     conflicts: Mutex<conflicts::Conflicts>,
+    /// テストの案の判断待ちの覚え（[`test_ideas`]）。
+    test_ideas: Mutex<test_ideas::Pending>,
 }
 
 impl MergeQueue {
@@ -188,6 +190,7 @@ impl MergeQueue {
             pr_gate: gate::default_gate(),
             catch_up: Default::default(),
             conflicts: Default::default(),
+            test_ideas: Default::default(),
         }
     }
 }
@@ -492,6 +495,7 @@ impl Service {
                     }
                 })
         };
+        self.settle_test_ideas(queue);
         self.send_queue_notes();
         result
     }
@@ -868,6 +872,7 @@ pub(super) use gate::adopted as adopted_column;
 mod prechecks;
 mod review;
 mod rules;
+mod test_ideas;
 mod test_map;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
 #[cfg(test)]

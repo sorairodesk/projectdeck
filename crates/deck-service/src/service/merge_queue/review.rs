@@ -119,6 +119,7 @@ fn run_review(
             verdict: PrVerdict {
                 pass: false,
                 reason: FORK_REASON.into(),
+                test_ideas: None,
             },
             print: None,
             tests: None,
@@ -132,6 +133,7 @@ fn run_review(
             verdict: PrVerdict {
                 pass: false,
                 reason: FORK_REASON.into(),
+                test_ideas: None,
             },
             print: None,
             tests: None,
@@ -144,7 +146,11 @@ fn run_review(
         .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
     let done = |pass: bool, reason: String, print: Option<u64>| {
         Ok(Outcome {
-            verdict: PrVerdict { pass, reason },
+            verdict: PrVerdict {
+                pass,
+                reason,
+                test_ideas: None,
+            },
             print,
             tests: tests.clone(),
         })
@@ -191,6 +197,7 @@ fn run_review(
         draft: pr.state == PrState::Draft,
         diff,
         guide_files,
+        tests: tests.clone(),
     };
     let verdict = reviewer
         .review(&request)
@@ -617,9 +624,18 @@ impl Service {
                     tests,
                 })) => {
                     review.updated_at = now;
-                    review.review = Some(match tests {
-                        Some(table) => format!("{}\n\n{table}", verdict.reason),
-                        None => verdict.reason,
+                    // テストの案は、対応が見つからない本体のファイルがあるときだけ使う（#251）。
+                    let ideas = verdict
+                        .test_ideas
+                        .filter(|_| tests.as_deref().is_some_and(super::test_map::has_missing));
+                    review.review = Some(match (&tests, &ideas) {
+                        (Some(table), Some(ideas)) => format!(
+                            "{}\n\n{table}\n\n{}\n{ideas}",
+                            verdict.reason,
+                            super::test_ideas::SECTION
+                        ),
+                        (Some(table), None) => format!("{}\n\n{table}", verdict.reason),
+                        (None, _) => verdict.reason,
                     });
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
@@ -634,6 +650,9 @@ impl Service {
                     review.message =
                         Some("レビューを通した。決まりでキューに入れるかを確かめている".into());
                     self.save_review(&review)?;
+                    if let Some(ideas) = ideas {
+                        self.ask_test_ideas(queue, config, pr, &ideas, now);
+                    }
                 }
             }
         }

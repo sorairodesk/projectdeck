@@ -36,6 +36,9 @@ develop へ squash で merge され、develop の CI が通れば本番へも入
 そのまま足せるコード）か、実行するコマンドと、期待する結果と実際の結果の違い。テストを差し替えて呼ばれた
 ことだけを確かめるテストは再現にならない。再現を示せない疑いは fail にせず、pass にして <reason> に疑いと
 して書く（再現のない【誤り】は、Deck が差し戻しに数えない）。
+<pr> の中に <tests> があれば、それは Deck が名前と置き場所で作った、変えたファイルとテストの対応表だ。
+「テストが見つからない」ファイルがあれば、そのファイルに足すとよいテストの案を3つまで <test_ideas> に書く。
+案は判断（pass・fail）には使わない。
 ";
 
 /// 企画のレビューの決まり（AI の構成の skill）をシステムプロンプトの末尾に足したときに、[`PROMPT`] の後ろに
@@ -52,7 +55,13 @@ const OUTPUT: &str = "\
 <kind>fail のときだけ、当たった項目の名前を1つ（書きかけ・目的違い・誤り・テストの弱化・秘密・戻せない変更）。</kind>
 <reason>判断の理由を日本語で1〜3文。fail なら、何を直せば通るかも書く。</reason>
 <repro>kind が「誤り」のときだけ、その再現（失敗するテストか、コマンドと期待・実際の違い）。</repro>
+<test_ideas><tests> に「テストが見つからない」ファイルがあるときだけ、足すとよいテストを3つまで。1行に1つ、
+「- `ファイル`: 何を確かめるか（境界の値・失敗のときの動きなど）」の形。なければ空。</test_ideas>
 ";
+
+/// テストの案の数と、1つの長さ（文字数）の上限。
+const TEST_IDEAS: usize = 3;
+const TEST_IDEA_CHARS: usize = 300;
 
 /// 再現が要る差し戻しの種類（[`PROMPT`] の【誤り】）。
 pub const KIND_NEEDS_REPRO: &str = "誤り";
@@ -75,6 +84,8 @@ pub struct PrReviewRequest {
     /// 企画のレビューの決まり（AI の構成の skill の本文のファイル）。組み込みの指示はそのままに、
     /// システムプロンプトの末尾に足す。呼ぶ側が中身の大きさと置き場所を確かめてから渡す。
     pub guide_files: Vec<PathBuf>,
+    /// 変えたファイルとテストの対応表（deck-service の `test_map`）。あれば、テストの案を出させる。
+    pub tests: Option<String>,
 }
 
 /// レビューの判断。
@@ -84,6 +95,9 @@ pub struct PrVerdict {
     pub pass: bool,
     /// 画面に出す理由。
     pub reason: String,
+    /// テストが見つからないファイルに足すとよいテストの案（`- ` で始まる行、[`TEST_IDEAS`] まで）。
+    /// 判断には使わない。なければ `None`。
+    pub test_ideas: Option<String>,
 }
 
 /// 独立したレビュー担当として PR を読み、merge してよい内容かを判断する。deck-service のテストは差し替えた実装を使う。
@@ -152,8 +166,12 @@ fn message(request: &PrReviewRequest) -> String {
     } else {
         GUIDE_NOTE
     };
+    let tests = match &request.tests {
+        Some(table) => format!("<tests>\n{}\n</tests>\n", escape_data(table)),
+        None => String::new(),
+    };
     format!(
-        "{PROMPT}{note}{OUTPUT}\n<pr>\nリポジトリ: {}\n番号: #{}\nDraft: {}\n<title>{}</title>\n<body>\n{}\n</body>\n<diff>\n{}\n</diff>\n</pr>",
+        "{PROMPT}{note}{OUTPUT}\n<pr>\nリポジトリ: {}\n番号: #{}\nDraft: {}\n<title>{}</title>\n<body>\n{}\n</body>\n<diff>\n{}\n</diff>\n{tests}</pr>",
         escape_data(&request.repo),
         request.number,
         if request.draft { "はい" } else { "いいえ" },
@@ -208,25 +226,39 @@ fn parse_verdict(text: &str) -> Option<PrVerdict> {
     if reason.is_empty() {
         return None;
     }
-    if pass {
-        return Some(PrVerdict { pass, reason });
-    }
-    if tag(rest, "kind") != Some(KIND_NEEDS_REPRO) {
-        return Some(PrVerdict { pass, reason });
+    let test_ideas = tag(rest, "test_ideas").and_then(test_ideas);
+    let verdict = |pass: bool, reason: String| {
+        Some(PrVerdict {
+            pass,
+            reason,
+            test_ideas: test_ideas.clone(),
+        })
+    };
+    if pass || tag(rest, "kind") != Some(KIND_NEEDS_REPRO) {
+        return verdict(pass, reason);
     }
     match tag(rest, "repro").filter(|r| !r.is_empty()) {
         Some(repro) => {
             let repro: String = repro.chars().take(REPRO_CHARS).collect();
-            Some(PrVerdict {
-                pass: false,
-                reason: format!("{reason}\n\n再現:\n{repro}"),
-            })
+            verdict(false, format!("{reason}\n\n再現:\n{repro}"))
         }
-        None => Some(PrVerdict {
-            pass: true,
-            reason: format!("再現のない誤りの疑いは差し戻さずに通した。疑い: {reason}"),
-        }),
+        None => verdict(
+            true,
+            format!("再現のない誤りの疑いは差し戻さずに通した。疑い: {reason}"),
+        ),
     }
+}
+
+/// `<test_ideas>` の中の `- ` で始まる行（[`TEST_IDEAS`] まで、1行は [`TEST_IDEA_CHARS`] まで）。
+fn test_ideas(text: &str) -> Option<String> {
+    let lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("- ") && line.len() > 2)
+        .take(TEST_IDEAS)
+        .map(|line| line.chars().take(TEST_IDEA_CHARS).collect())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 #[cfg(test)]
@@ -258,6 +290,7 @@ mod tests {
             draft: true,
             diff: "+fn notify() {}".into(),
             guide_files: Vec::new(),
+            tests: None,
         }
     }
 
@@ -272,7 +305,8 @@ mod tests {
             verdict,
             PrVerdict {
                 pass: true,
-                reason: "目的どおりの小さな変更。".into()
+                reason: "目的どおりの小さな変更。".into(),
+                test_ideas: None,
             }
         );
         let spec = reviewer.launcher.launched.lock().unwrap()[0].clone();
@@ -407,5 +441,39 @@ mod tests {
                 Err(AgentError::Review(_))
             ));
         }
+    }
+
+    #[test]
+    fn passes_the_test_table_and_reads_up_to_three_test_ideas() {
+        let text = "<verdict>pass</verdict><reason>目的どおり。</reason>\n<test_ideas>\n前置き\n\
+                    - `a.rs`: 空の入力で None\n- `a.rs`: 上限ちょうど\n- `b.rs`: 失敗のとき\n- `c.rs`: 4つ目\n\
+                    </test_ideas>";
+        let (_dir, reviewer) = reviewer(vec![result("success", text)]);
+        let mut asked = request();
+        asked.tests = Some("［テストの対応］テストが見つからない:\n- `a.rs` <x>".into());
+
+        let verdict = reviewer.review(&asked).unwrap();
+
+        assert!(verdict.pass);
+        assert_eq!(
+            verdict.test_ideas.as_deref(),
+            Some("- `a.rs`: 空の入力で None\n- `a.rs`: 上限ちょうど\n- `b.rs`: 失敗のとき")
+        );
+        let written = reviewer.launcher.written.lock().unwrap()[0]
+            .lock()
+            .unwrap()
+            .clone();
+        // 書いたものは JSON なので、改行は `\\n` になっている。
+        assert!(
+            written[0].contains(r"<tests>\n［テストの対応］テストが見つからない:\n- `a.rs` &lt;x&gt;\n</tests>\n</pr>"),
+            "{}",
+            written[0]
+        );
+        assert_eq!(
+            parse_verdict("<verdict>pass</verdict><reason>ok</reason><test_ideas></test_ideas>")
+                .unwrap()
+                .test_ideas,
+            None
+        );
     }
 }
