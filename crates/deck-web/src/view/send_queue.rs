@@ -329,7 +329,7 @@ pub fn OutboxView(
                         })}
                         <button
                             type="button"
-                            class=move || if restart().is_some() { "" } else { "primary" }
+                            class:primary=move || restart().is_none()
                             on:click=move |_| on_retry.run(())
                         >
                             "送り直す"

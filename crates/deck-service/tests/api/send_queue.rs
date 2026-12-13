@@ -230,6 +230,31 @@ async fn a_session_whose_folder_is_gone_says_to_start_a_new_one() {
     assert!(h.sent_to(&id).is_empty());
 }
 
+/// 終わったセッションへの送信も、新しいセッションで始めると分かる種類で断る（#449）。
+#[tokio::test]
+async fn an_ended_session_says_to_start_a_new_one() {
+    let h = harness();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.runtime.0.lock().unwrap().fake.close(&id).unwrap();
+    let mut done = session(&id.0, SessionState::Done);
+    done.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    done.role = Some(SessionRole::Work);
+    h.emit(vec![DeckEvent::SessionUpdated(done)]);
+
+    let path = format!("/v2/sessions/{id}/messages");
+    let refused = error(
+        h.post(&path, &say("続きをお願い", "e1")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert_eq!(
+        refused.hint,
+        Some(ApiErrorHint::NewSession),
+        "{}",
+        refused.message
+    );
+}
+
 #[tokio::test]
 async fn interrupting_a_session_waiting_to_start_drops_its_queue() {
     let h = harness();
