@@ -301,6 +301,7 @@ fn permission_attention() -> AttentionItem {
             one_tap: false,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         }),
     }
 }
@@ -340,6 +341,7 @@ fn decision_attention() -> AttentionItem {
             one_tap: true,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         }),
     }
 }

@@ -260,7 +260,9 @@ bot の書き込みの承認（企画の承認の設定が「手動」のもの�
 - `median_secs`・`p90_secs`：開いてから利用者が判断するまでの秒数の中央値と90パーセンタイル
 - `suggest_auto`：判断が20件以上で、許可が95%以上の段階で `true` になります（承認率95%超は形骸化の合図）。`irreversible` ではいつも `false` です。設定は変えないので、`risk_policy` を変えるかは自分で決めます
 - `tiers` は `risk_policy` が効く判断待ち（作業用のセッションの権限の確認）だけを数えます。段階を持たない判断待ち（権限の確認でないものと、前の版で開いたもの）と、bot の書き込みの承認（段階は持つが `risk_policy` が効かない）は `kinds` にだけ入ります
-- 読み取りだけで、ほかの `/v2/…` と同じく Host・API のトークン・`Origin` の確かめを通ります。画面には出しません
+- `packets`：判断パケットの機械チェック（#226）。bot とクラウドのエージェントが `ask_user` で出した判断待ちを、選択肢が2つ以上あるか（選ぶ判断のとき）・推しがあるか・前提があるか・やり直せない判断なら期限があるかで調べ、どれかが欠けていた割合を `incomplete_percent`、欠けごとの数を `gaps` に出します。開いている判断待ちには画面で「材料不足：推しなし・前提なし」の札が付きます。今はまだ頼んだ側へ差し戻さず、印を付けるだけです
+- `budget`：注意の予算（#272）。いま開いている数（`open`）、いちばん古い待ち（`oldest_open_at`・`oldest_wait_secs`）、今日利用者が答えた数（`answered_today`）。「今日」は `?utc_offset_secs=32400` のように時間帯を渡すとその0時から、省くと UTC の0時からです（`day_start` に出ます）。Web の Deck の看板の上にも1行で出します
+- 読み取りだけで、ほかの `/v2/…` と同じく Host・API のトークン・`Origin` の確かめを通ります。画面は注意の予算の「今日答えた数」だけを読みます
 
 ```bash
 curl -s http://127.0.0.1:18765/v2/attention-stats | jq '.tiers[] | {tier, suggest_auto, decisions: .counts.decisions, approval_percent: .counts.approval_percent, median_secs: .counts.median_secs, auto_approved: .counts.auto_approved}'

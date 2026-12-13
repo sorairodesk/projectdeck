@@ -21,3 +21,19 @@ pub async fn answer_attention(
 pub async fn fetch_resolved_attention() -> Result<ResolvedAttentionList, ClientError> {
     json_call("GET", AttentionRoute::ListResolvedAttention.path(), None).await
 }
+
+/// 判断待ちの集計（`GET /v2/attention-stats`）。看板の上の注意の予算（#272）で「今日答えた数」を読む。
+/// `utc_offset_secs` はブラウザの時間帯で、「今日」の区切りに使う。
+pub async fn fetch_attention_stats(
+    utc_offset_secs: i64,
+) -> Result<deck_api::AttentionStats, ClientError> {
+    json_call(
+        "GET",
+        &format!(
+            "{}?utc_offset_secs={utc_offset_secs}",
+            deck_api::ATTENTION_STATS_PATH
+        ),
+        None,
+    )
+    .await
+}

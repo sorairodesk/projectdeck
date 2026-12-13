@@ -294,6 +294,44 @@ pub struct AttentionDisplay {
     /// 入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<ActionImpact>,
+    /// 判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、
+    /// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<PacketGap>,
+}
+
+/// 判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketGap {
+    /// 選ぶ判断なのに、選択肢が2つ未満。
+    Options,
+    /// 選択肢はあるが、推す選択肢がない。
+    Recommendation,
+    /// 前提（決める根拠になる事実や状態）がない。
+    Premise,
+    /// やり直せない判断なのに、期限がない。
+    Deadline,
+}
+
+impl PacketGap {
+    pub const ALL: [PacketGap; 4] = [
+        PacketGap::Options,
+        PacketGap::Recommendation,
+        PacketGap::Premise,
+        PacketGap::Deadline,
+    ];
+
+    /// 画面とログに出す名前（「推しなし」など）。
+    pub fn label(self) -> &'static str {
+        match self {
+            PacketGap::Options => "選択肢が2つ未満",
+            PacketGap::Recommendation => "推しなし",
+            PacketGap::Premise => "前提なし",
+            PacketGap::Deadline => "期限なし",
+        }
+    }
 }
 
 /// 許可すると起きること。権限の確認の入力からサービスが読み取る。どの欄も、分からなければ空。
