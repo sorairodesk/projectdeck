@@ -13,9 +13,9 @@ use deck_cli::{
     fetch_search_stats, fetch_state, find_track, idea_detail, idea_lines, listed_ideas,
     listed_tracks, local_utc_offset, new_key, open_attention, parse, parse_attention, parse_board,
     parse_idea, parse_perf, parse_review_scores, parse_search, parse_search_stats, parse_thread,
-    parse_track, perf_lines, post, review_score_lines, run_answer, run_idea_add, run_take,
-    run_thread_draft, run_thread_new, run_thread_post, search, search_lines, search_stats_lines,
-    track_detail, track_lines, zsh_script,
+    parse_track, perf_lines, post, record_search, review_score_lines, run_answer, run_idea_add,
+    run_take, run_thread_draft, run_thread_new, run_thread_post, search, search_lines,
+    search_stats_lines, terminal_search_event, track_detail, track_lines, zsh_script,
 };
 
 fn main() -> ExitCode {
@@ -251,6 +251,11 @@ fn run_search(args: &[String], server: Option<String>) -> Result<(), CliError> {
     let state = fetch_state(&cmd.server)?;
     let ideas = fetch_ideas(&cmd.server)?;
     let result = search(&state, &ideas, &cmd.words, cmd.project.as_deref());
+    // 人が打った検索だけを記録する（#218）。--json は道具や bot が読むことが多いので数えない。
+    if !cmd.json {
+        let hits = result.tracks.len() + result.ideas.len() + result.attention.len();
+        record_search(&cmd.server, terminal_search_event(&cmd.words, hits));
+    }
     if cmd.json {
         print_json(&result)
     } else {
