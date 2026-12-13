@@ -418,11 +418,13 @@ impl Service {
         // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に
         // 読ませず、自動でも入れない。取り込むかは利用者がカードから決める。
         let state = lock(&self.inner).store.state()?;
-        let ours: Vec<&QueuePr> = open
+        let mut ours: Vec<&QueuePr> = open
             .iter()
             .filter(|pr| (queue.pr_gate)(&state, &config.repo, pr).is_ok())
             .collect();
         drop(state);
+        // `merge:priority` の PR を先に読み、先に入れる（#93）。
+        ours.sort_by_key(|pr| super::rules::queue_order(pr));
         for pr in ours {
             let draft = pr.state == PrState::Draft;
             let readable =
@@ -439,7 +441,8 @@ impl Service {
                 .iter()
                 .any(|e| e.pr == item && e.head_sha == pr.head_sha && !legacy_declined(e));
             if !config.agent_review {
-                if !queued_before {
+                // レビューを挟まないときも、作者の「まだ入れない」（`hold`・`WIP:`）は守る（#93）。
+                if !queued_before && super::rules::declared_hold(pr).is_none() {
                     let message =
                         "Draft でない PR なので、自動でキューに入れた（CI はキューが待つ）";
                     self.auto_add(config, &item, pr, message.into())?;
