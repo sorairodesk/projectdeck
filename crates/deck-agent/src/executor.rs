@@ -20,6 +20,8 @@ use crate::{AgentError, ImageInput, LaunchSpec, PermissionDecision};
 
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
+    /// 実行役の名前（`claude_code` など）。起動の記録（[`crate::launch_stamp`]）に残す。
+    fn name(&self) -> &'static str;
     /// [`crate::ProcessCliLauncher`] の既定のプログラム（PATH から探す名前）。
     fn default_program(&self) -> &'static str;
     /// 起動の引数。プロンプトは引数でなく stdin に書く。
@@ -100,7 +102,16 @@ const CLAUDE_LAUNCH_ENV: [(&str, &str); 2] = [
     ("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS", "1"),
 ];
 
+impl ClaudeCodeExecutor {
+    /// [`Executor::name`] の値。
+    pub const NAME: &'static str = "claude_code";
+}
+
 impl Executor for ClaudeCodeExecutor {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
     fn default_program(&self) -> &'static str {
         "claude"
     }

@@ -4146,6 +4146,32 @@ public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
+/// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
+/// 中身は持たない。
+public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
+	/// 実行役の名前（`claude_code` など）。
+	public let executor: String
+	/// 起動に渡したモデル（別名のこともある。実際に解いたモデルは `AgentSession::model`）。
+	public let model: String?
+	public let effort: Effort?
+	public let permission_mode: String?
+	/// 起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ
+	/// （SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。
+	public let settings_hash: String
+	/// この設定で起動した時刻。
+	public let at: Date
+
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date) {
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.permission_mode = permission_mode
+		self.settings_hash = settings_hash
+		self.at = at
+	}
+}
+
 /// 呼ばれた入口。
 public enum McpCallServer: String, Codable, Sendable, Equatable, Hashable {
 	/// 統括 bot の MCP（`/mcp/{coordinator}`）。`caller` は bot（統括）の ID。
@@ -5373,11 +5399,15 @@ public struct SessionResponse: Codable, Sendable, Equatable, Hashable {
 	/// 作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を
 	/// 足す前の版で起動したセッションでは空（省く）。
 	public let agent_configs: [AgentConfigUse]?
+	/// 起動したときの実行役と主な設定（出所の記録、#225）。起動の古い順で、前と変わったときだけ
+	/// 足す。この記録を足す前の版で起動したセッションでは空（省く）。
+	public let launches: [LaunchStamp]?
 
-	public init(generated_at: Date, session: AgentSession, agent_configs: [AgentConfigUse]?) {
+	public init(generated_at: Date, session: AgentSession, agent_configs: [AgentConfigUse]?, launches: [LaunchStamp]?) {
 		self.generated_at = generated_at
 		self.session = session
 		self.agent_configs = agent_configs
+		self.launches = launches
 	}
 }
 

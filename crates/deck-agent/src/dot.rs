@@ -378,6 +378,8 @@ pub struct Dot {
     /// 続けて失敗した再開の回数。
     resume_failures: u32,
     notes: Vec<DotNote>,
+    /// 起動の記録（#225）。サービスが [`Dot::take_launches`] で受け取って保存する。
+    launches: Vec<(SessionId, deck_api::LaunchStamp)>,
 }
 
 impl Dot {
@@ -392,6 +394,7 @@ impl Dot {
             retry_after: None,
             resume_failures: 0,
             notes: Vec::new(),
+            launches: Vec::new(),
         }
     }
 
@@ -428,6 +431,11 @@ impl Dot {
 
     pub fn take_notes(&mut self) -> Vec<DotNote> {
         std::mem::take(&mut self.notes)
+    }
+
+    /// 前に受け取ってから起動したセッションと、その起動の記録（[`crate::launch_stamp`]）。
+    pub fn take_launches(&mut self) -> Vec<(SessionId, deck_api::LaunchStamp)> {
+        std::mem::take(&mut self.launches)
     }
 
     /// 利用者の発言を送る。`resume` は、再開するときだけ呼ぶ。
@@ -668,7 +676,9 @@ impl Dot {
             spec.first_seq = info.first_seq;
             spec.prior_usage = info.prior_usage;
         }
+        let stamp = crate::launch_stamp(runtime.executor_name(), &spec, now);
         let started = runtime.start(spec)?;
+        self.launches.push((started.id.clone(), stamp));
         self.process = Some(Process {
             busy: false,
             resumed,

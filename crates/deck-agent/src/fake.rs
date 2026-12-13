@@ -192,6 +192,10 @@ impl FakeAgentRuntime {
 }
 
 impl AgentRuntime for FakeAgentRuntime {
+    fn executor_name(&self) -> &'static str {
+        crate::ClaudeCodeExecutor::NAME
+    }
+
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         if self.fail_start {
             return Err(AgentError::Spawn("台本の失敗".into()));
