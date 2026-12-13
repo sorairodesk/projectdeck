@@ -67,6 +67,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 - 実装の許可は Deck の承認（採用）だけです。作者で分けるのは、知らない人の Issue を候補に混ぜないための追加の守りです。
 - 荒らされたときは、GitHub の「やり取りの制限」を手でかけます。
 - 外すときは、`outside_author` を見ている分岐（`tracks_from_works`、`dot_writes::check_links`、`board_sync::triage::plan`、`mcp.rs` の `untaken_outside`）を消せば、今までどおりすべての Issue から Track を作ります（保存の欄は残っていても前の版は読めます）。
+- Idea の精査と保留（#163）も同じ名義のコメントだけを読みます。目印（`<!-- deck-idea-review: … -->` など）を外の人のコメントに書かれても読みません。保留はそのあとに同じ名義のコメントが付けば解けますが、外の人のコメントでは解けません。
 - 残っていること: 外の人の fork から出た PR が `Fixes #12` で Deck の Issue を指すと、その Track に自動でつながります（外部 PR の扱いは別に決める）。今はリポジトリが公開か非公開かを見ず、どちらにも効かせています。
 
 ## GitHub Actions

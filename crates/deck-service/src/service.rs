@@ -1187,10 +1187,11 @@ impl Service {
         // 作業と Track も、企画を記録する前に読んだ state との違いで決める。
         let state = inner.store.state()?;
         self.record_projects(&mut inner, &state, now, projects.items)?;
-        let works = match works {
+        let mut works = match works {
             Ok(works) => works,
             Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
         };
+        tracks::keep_known_triage(&state.works, &mut works.items);
         let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
         // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
         let finished = tracks::finish_tracks(&state, &works.items, &mut tracks, now);

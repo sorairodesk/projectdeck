@@ -126,8 +126,9 @@ fn insert_work(c: &Connection, rev: Rev, work: &WorkSummary) -> Result<(), Store
     c.execute(
         "INSERT INTO work_versions(rev, project, owner, repo, issue, title, board_column,
              priority, pr_number, pr_url, pr_state, pr_head_sha, updated_at, pr_ci,
-             pr_author, pr_head_branch, pr_cross_repo, outside_author)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             pr_author, pr_head_branch, pr_cross_repo, outside_author, triage)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+             ?19)",
         params![
             rev.0,
             key.project.0,
@@ -147,6 +148,11 @@ fn insert_work(c: &Connection, rev: Rev, work: &WorkSummary) -> Result<(), Store
             origin.map(|o| o.head_branch.as_str()),
             origin.map(|o| o.cross_repository),
             work.outside_author.as_deref(),
+            work.triage
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| StoreError::Io(error.to_string()))?,
         ],
     )?;
     for (pos, tag) in work.tags.iter().enumerate() {
