@@ -178,9 +178,9 @@ pub struct Track {
 
 /// Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。
 ///
-/// 作業を始めた Track は、選んだ PR が merge か close されるまで（PR がなければ Done の列に入るか
-/// しまうまで）、自分の区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる
-/// （共有の区画 `api`・`store.schema`・`docs`・`ci` も同じ）。
+/// 作業を始めた Track は、Done の列に入るかしまうまで（PR の merge・close では外れない）、自分の
+/// 区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる（共有の区画
+/// `api`・`store.schema`・`docs`・`ci` も同じ）。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LaneLock {

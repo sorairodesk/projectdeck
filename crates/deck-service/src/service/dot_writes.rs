@@ -1644,7 +1644,13 @@ impl Service {
                     title: title.clone(),
                     body: body.clone(),
                 };
-                let created = self.dot_create_issue(project, repo.as_ref(), text, idea.as_ref())?;
+                let created = self.dot_create_issue(
+                    project,
+                    repo.as_ref(),
+                    text,
+                    idea.as_ref(),
+                    track.as_ref(),
+                )?;
                 let issue = created.issue.clone().ok_or_else(|| {
                     internal("Issue を作ったが、Idea に Issue が記録されていない")
                 })?;
@@ -1657,20 +1663,45 @@ impl Service {
                     // Issue はできている。ボードの Idea 列に入れられなかったことだけ伝える。
                     value["warning"] = created.error.clone().unwrap_or_default().into();
                 }
-                if let (Some(track), Some(target)) = (track, &created.target) {
-                    let item = TrackItem::Issue(GitHubItem::new(target.repo.clone(), issue.number));
-                    let key = IdempotencyKey(format!("dot-issue-link:{}:{}", track.0, issue.url));
-                    let request = TrackLinkRequest {
-                        item,
-                        idempotency_key: key,
-                    };
-                    match self.add_track_link_held(track, request) {
-                        Ok(_) => value["track"] = track.0.clone().into(),
-                        Err(error) => {
-                            value["warning"] =
-                                format!("Track に付けられない: {}", error.message).into()
+                // Issue と一緒に作った（か、渡した Track に付けた、取得が作った）Track を返す。すぐ
+                // start_track_session で始められる（#474）。
+                let holder = match &created.target {
+                    Some(target) => self.issue_track(
+                        &target.project,
+                        &GitHubItem::new(target.repo.clone(), issue.number),
+                    )?,
+                    None => None,
+                };
+                match (track, &created.target, holder) {
+                    // 前に作った Issue（同じ内容の2度目、画面で Issue にした Idea）は、もう別の Track に
+                    // ある。同じ Issue を2つの Track に入れない。
+                    (Some(track), _, Some(holder)) if &holder != track => {
+                        value["warning"] = format!(
+                            "この Issue はもう Track {holder} にあるので、Track {track} には付けていない"
+                        )
+                        .into();
+                        value["track"] = holder.0.into();
+                    }
+                    (Some(track), Some(target), _) => {
+                        // ふつうは Issue を記録した書き込みで付けてある（そのときは何もしない）。
+                        let item =
+                            TrackItem::Issue(GitHubItem::new(target.repo.clone(), issue.number));
+                        let key =
+                            IdempotencyKey(format!("dot-issue-link:{}:{}", track.0, issue.url));
+                        let request = TrackLinkRequest {
+                            item,
+                            idempotency_key: key,
+                        };
+                        match self.add_track_link_held(track, request) {
+                            Ok(_) => value["track"] = track.0.clone().into(),
+                            Err(error) => {
+                                value["warning"] =
+                                    format!("Track に付けられない: {}", error.message).into()
+                            }
                         }
                     }
+                    (_, _, Some(holder)) => value["track"] = holder.0.into(),
+                    _ => {}
                 }
                 Ok(done(value))
             }

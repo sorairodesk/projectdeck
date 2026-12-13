@@ -306,7 +306,7 @@ fn tools() -> Value {
         },
         {
             "name": "start_track_session",
-            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track の PR が merge か close されたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
+            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -468,7 +468,7 @@ fn supersede_asks_tool() -> Value {
 fn create_issue_tool() -> Value {
     json!({
         "name": "create_issue",
-        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付け、start_track_session で作業を始められる。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
+        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作る。結果の track ですぐ start_track_session を始められる（看板の Idea 列に入れられなかったときは track がなく、warning に理由が入る。次の取得で Track ができる）。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
         "inputSchema": {
             "type": "object",
             "properties": {

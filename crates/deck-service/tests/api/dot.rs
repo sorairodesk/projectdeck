@@ -719,6 +719,15 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
         card.track.links.iter().any(|l| l.item == item),
         "Track に付く"
     );
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .filter(|c| c.track.links.iter().any(|l| l.item == item))
+            .count(),
+        1,
+        "渡した Track のほかに Track を作らない"
+    );
     let told = notices(&h);
     assert!(told[0].1.contains("許可"), "{told:?}");
 
@@ -759,6 +768,57 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
     let reply = written(&app, "create_issue", more).await;
     assert_eq!(reply["status"], "awaiting_approval", "{reply}");
     assert_eq!(h.github.state().issues.len(), 1, "承認までは作らない");
+}
+
+/// Track を渡さずに作った Issue にも、その場で Track ができ、結果の track ですぐ始められる（#474）。
+#[tokio::test]
+async fn dot_issue_without_a_track_gets_one_at_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    h.set_mode(ApprovalMode::Auto, "auto").await;
+    let arguments = serde_json::json!({ "title": "通知を減らす", "body": "詳しく" });
+    let reply = written(&app, "create_issue", arguments.clone()).await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    let track = reply["track"].as_str().expect("track を返す").to_string();
+    let number = IssueNumber(reply["issue"]["number"].as_u64().unwrap() as u32);
+    let state = h.state().await;
+    let card = card_by_id(&state, &track);
+    let item = TrackItem::Issue(GitHubItem::new(work_ref(1).repo, number));
+    assert!(card.track.links.iter().any(|l| l.item == item));
+    assert_eq!(card.track.column, Column::Idea);
+
+    // 同じ内容をもう一度頼んでも、同じ Track を返し、増やさない。
+    let again = written(&app, "create_issue", arguments).await;
+    assert_eq!(again["track"].as_str(), Some(track.as_str()));
+    assert_eq!(h.state().await.tracks.len(), state.tracks.len());
+
+    // 返った Track で始められる（「採用」ラベルがまだないので、承認を待つ）。
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let waiting = written(&app, "start_track_session", start).await;
+    assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+
+    // 同じ内容を、別の Track を渡して頼んでも、Issue をその Track に2つ目として付けない。
+    let other = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "別の作業" }),
+    )
+    .await;
+    let other = other["track"]["id"].as_str().unwrap().to_string();
+    let with_track =
+        serde_json::json!({ "title": "通知を減らす", "body": "詳しく", "track": other });
+    let reply = written(&app, "create_issue", with_track).await;
+    assert_eq!(reply["track"].as_str(), Some(track.as_str()), "{reply}");
+    assert!(
+        reply["warning"].as_str().unwrap().contains(&track),
+        "{reply}"
+    );
+    let state = h.state().await;
+    let holders = state
+        .tracks
+        .iter()
+        .filter(|c| c.track.links.iter().any(|l| l.item == item))
+        .count();
+    assert_eq!(holders, 1, "Issue の Track は1つ");
 }
 
 /// dot の質問の答えの知らせ。

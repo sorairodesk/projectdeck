@@ -3,14 +3,17 @@
 //! - Track は作業で触る区画（[`Track::lanes`]、企画のリポジトリの区画の表にある名前）を持つ。
 //!   統括の dot が `create_track` か `start_track_session` で書く。
 //! - 作業を始めた Track（Deck が作業のセッションを紐づけたか、自動で始めた）は、終わるまで自分の区画を
-//!   持つ。終わったとは、PR が merge か close されたこと、PR がなければ Done の列に入ったこと、しまったこと。
+//!   持つ。終わったとは、Track が Done の列に入ったか、しまったこと。PR の merge・close では外さない。
+//!   型だけの契約 PR のように途中で1本目の PR を merge しても、実装が続くあいだは区画を持つ（#50）。
+//!   Done へは Deck が Issue と PR の状態から動かす（`tracks/done.rs`）。手で Done から出した Track
+//!   （`done:manual` の印）は Done の列にないので、また区画を持つ。
 //! - 区画はどれも同時に1つの Track だけが持てる。共有の区画（`api`、`store.schema`、`docs`、`ci`）も同じ。
 //!   同じ区画を2つの Track が持っているとき（区画を書く前に両方を始めた、など）は、先に作った Track を
 //!   持ち主とする。
 //! - dot が作業を始めるとき、区画がほかの Track に持たれていれば始めない。持ち主の Track を前の Track
 //!   （[`Track::after`]）にして、自動で始める設定（[`Track::auto_start`]）にする（[`Service::claim_lanes`]）。
 //! - 自動で始めるときも、区画が空いているかを確かめる（`track_order.rs` の `ready_to_start`）。区画を
-//!   待っている前の Track は、PR が close されても終わったものとする（ロックが外れる）。
+//!   待っている前の Track は、Done の列に入れば終わったものとする（PR が merge されていなくても）。
 //! - ロックは保存しない。読むたびに Track・紐づけ・作業から計算する。
 
 use std::collections::HashMap;
@@ -19,7 +22,6 @@ use deck_api::*;
 use deck_store::StoredState;
 use serde_json::{Value, json};
 
-use super::tracks::linked_pr;
 use super::{Service, invalid, lock, track_order};
 
 /// 1つの Track に書ける区画の数の上限。
@@ -50,37 +52,9 @@ pub(super) fn checked_lanes(lanes: &[String]) -> Result<Vec<String>, ApiError> {
     Ok(checked)
 }
 
-/// ロックを外すかを決める PR。Track につないだ PR がなければ、Track の Issue の作業の PR。
-fn lock_pr<'a>(track: &Track, works: &'a [WorkSummary]) -> Option<&'a PrRef> {
-    linked_pr(track, works).or_else(|| {
-        let issues: Vec<&GitHubItem> = track
-            .links
-            .iter()
-            .filter_map(|link| match &link.item {
-                TrackItem::Issue(item) => Some(item),
-                TrackItem::Pr(_) | TrackItem::Doc(_) => None,
-            })
-            .collect();
-        works
-            .iter()
-            .filter(|w| w.work.project == track.project)
-            .filter(|w| issues.contains(&&GitHubItem::new(w.work.repo.clone(), w.work.issue)))
-            .filter_map(|w| w.pr.as_ref())
-            .max_by_key(|pr| {
-                (
-                    matches!(pr.state, PrState::Open | PrState::Draft),
-                    pr.number,
-                )
-            })
-    })
-}
-
-/// Track が区画を手放したか。しまったか、Done の列にあるか、PR が merge か close された。
-pub(super) fn released(track: &Track, works: &[WorkSummary]) -> bool {
-    track.archived_at.is_some()
-        || track.column == Column::Done
-        || lock_pr(track, works)
-            .is_some_and(|pr| matches!(pr.state, PrState::Merged | PrState::Closed))
+/// Track が区画を手放したか。しまったか、Done の列にある。
+pub(super) fn released(track: &Track) -> bool {
+    track.archived_at.is_some() || track.column == Column::Done
 }
 
 /// 作業を始めたか。自動で始めたか、作業のセッションが紐づいている。一覧から消えたセッションの紐づけも
@@ -144,9 +118,7 @@ pub(super) fn from_labels(tags: &[Tag]) -> (Vec<String>, Option<AutoStart>) {
 
 /// Track が今、自分の区画を持っているか。作業を始めた Track と、リファクタの Track（始める前から）。
 fn holding(track: &Track, state: &StoredState) -> bool {
-    !track.lanes.is_empty()
-        && (started(track, state) || refactor(track))
-        && !released(track, &state.works)
+    !track.lanes.is_empty() && (started(track, state) || refactor(track)) && !released(track)
 }
 
 /// 企画と区画ごとの、今の持ち主。
@@ -181,18 +153,14 @@ pub(super) fn blockers(track: &Track, holders: &Holders<'_>) -> Vec<LaneHolder> 
         .collect()
 }
 
-/// 前の Track `before` が、`track` の区画を手放したか。同じ区画を持ち、PR が merge か close された。
-pub(super) fn frees(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
-    before.lanes.iter().any(|lane| track.lanes.contains(lane)) && released(before, works)
+/// 前の Track `before` が、`track` の区画を手放したか。同じ区画を持ち、Done の列に入ったかしまった。
+pub(super) fn frees(before: &Track, track: &Track) -> bool {
+    before.lanes.iter().any(|lane| track.lanes.contains(lane)) && released(before)
 }
 
 /// カードに出す区画のロックの状態。区画を持たず、待ってもいなければ `None`。
-pub(super) fn card_lock(
-    track: &Track,
-    state: &StoredState,
-    holders: &Holders<'_>,
-) -> Option<LaneLock> {
-    if track.lanes.is_empty() || released(track, &state.works) {
+pub(super) fn card_lock(track: &Track, holders: &Holders<'_>) -> Option<LaneLock> {
+    if track.lanes.is_empty() || released(track) {
         return None;
     }
     let held: Vec<String> = track
@@ -270,7 +238,7 @@ impl Service {
             "lanes": track.lanes,
             "holders": blockers,
             "message": format!(
-                "区画 {} がほかの Track で使われているので、まだ始めていない。持っている Track の PR が merge か close されたら、この指示で自動で始める（モデルと推論の強さは企画の設定か既定になる）",
+                "区画 {} がほかの Track で使われているので、まだ始めていない。持っている Track が Done の列に入るかしまわれたら、この指示で自動で始める（モデルと推論の強さは企画の設定か既定になる）",
                 busy.join("、")
             ),
         })))
@@ -376,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_started_track_holds_its_lanes_until_the_pr_is_merged_or_closed() {
+    fn a_started_track_holds_its_lanes_until_it_enters_done() {
         let a = track("a", 1, &["tracks", "api"], 0);
         let b = track("b", 2, &["api"], 1);
         // 始めていない Track は持たない。
@@ -396,36 +364,56 @@ mod tests {
         assert_eq!(waits[0].lane, "api");
         assert_eq!(waits[0].track, a.id);
         assert_eq!(
-            card_lock(&a, &s, &h),
+            card_lock(&a, &h),
             Some(LaneLock {
                 held: vec!["tracks".into(), "api".into()],
                 waiting: vec![],
             })
         );
-        assert_eq!(card_lock(&b, &s, &h).unwrap().waiting, waits);
+        assert_eq!(card_lock(&b, &h).unwrap().waiting, waits);
 
-        // PR が merge か close されると、手放す。
-        for done in [PrState::Merged, PrState::Closed] {
+        // 契約 PR のように途中で PR を merge しても、close しても、Track が Done に入るまでは持つ（#50）。
+        for pr in [PrState::Merged, PrState::Closed] {
             let s = state(
                 vec![a.clone(), b.clone()],
-                vec![work(1, Some(done))],
+                vec![work(1, Some(pr))],
                 vec![bound("a", "s1")],
             );
-            assert!(holders(&s).is_empty(), "{done:?}");
-            assert!(frees(&a, &b, &s.works));
+            assert_eq!(holders(&s).len(), 2, "{pr:?}");
+            assert!(!frees(&a, &b), "{pr:?}");
         }
 
-        // PR のない Track は、Done の列に入るか、しまうと手放す。
+        // Done の列に入るか、しまうと手放す。PR の状態によらない。
         let mut done = a.clone();
         done.column = Column::Done;
-        assert!(
-            holders(&state(
-                vec![done, b.clone()],
-                vec![],
-                vec![bound("a", "s1")]
-            ))
-            .is_empty()
+        let mut archived = a.clone();
+        archived.archived_at = Some(at(9));
+        for (ended, pr) in [
+            (&done, Some(PrState::Open)),
+            (&done, None),
+            (&archived, Some(PrState::Draft)),
+        ] {
+            let s = state(
+                vec![ended.clone(), b.clone()],
+                vec![work(1, pr)],
+                vec![bound("a", "s1")],
+            );
+            assert!(holders(&s).is_empty());
+            assert!(frees(ended, &b));
+            assert_eq!(card_lock(ended, &holders(&s)), None);
+        }
+
+        // 手で Done から出した Track（`done:manual` の印）は、Done の列にないので、また持つ。
+        let mut reopened = done.clone();
+        reopened.column = Column::InProgress;
+        super::super::tracks::mark_manual_move(Column::Done, &mut reopened);
+        assert!(reopened.tags.iter().any(|t| t.0 == "done:manual"));
+        let s = state(
+            vec![reopened, b.clone()],
+            vec![work(1, Some(PrState::Merged))],
+            vec![bound("a", "s1")],
         );
+        assert_eq!(blockers(&b, &holders(&s))[0].track, a.id);
     }
 
     #[test]
@@ -504,19 +492,30 @@ mod tests {
         let h = holders(&s);
         assert_eq!(blockers(&r, &h)[0].track, a.id);
         assert_eq!(blockers(&b, &h)[0].track, a.id);
+        // a の PR が merge されただけでは、まだ a が持つ。Done に入ると r が持つ。
         let s = state(
             tracks.clone(),
+            vec![work(1, Some(PrState::Merged))],
+            vec![bound("a", "s1")],
+        );
+        assert_eq!(blockers(&r, &holders(&s))[0].track, a.id);
+        let mut a_done = a.clone();
+        a_done.column = Column::Done;
+        let s = state(
+            vec![a_done.clone(), r.clone(), b.clone()],
             vec![work(1, Some(PrState::Merged))],
             vec![bound("a", "s1")],
         );
         let h = holders(&s);
         assert!(blockers(&r, &h).is_empty(), "r は始められる");
         assert_eq!(blockers(&b, &h)[0].track, r.id);
-        assert_eq!(card_lock(&r, &s, &h).unwrap().held, ["dot"]);
+        assert_eq!(card_lock(&r, &h).unwrap().held, ["dot"]);
 
-        // リファクタの PR が merge されると、区画を手放す。
+        // リファクタの Track も、Done に入ると区画を手放す。
+        let mut r_done = r;
+        r_done.column = Column::Done;
         let s = state(
-            tracks,
+            vec![a_done, r_done, b],
             vec![
                 work(1, Some(PrState::Merged)),
                 work(2, Some(PrState::Merged)),
