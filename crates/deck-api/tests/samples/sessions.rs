@@ -324,25 +324,6 @@ pub fn cases() -> Vec<Case> {
                 session: session_external().id,
             },
         ),
-        case("trace_list", trace_list()),
-        case(
-            "session_trace_query",
-            SessionTraceQuery {
-                turn: None,
-                turns: Some(5),
-            },
-        ),
-        case(
-            "span_query",
-            SpanQuery {
-                project: Some(ProjectId("project-deck".into())),
-                kind: Some(SpanKind::Tool),
-                status: Some(SpanStatus::Running),
-                min_ms: Some(600_000),
-                since: None,
-                limit: Some(20),
-            },
-        ),
     ]
 }
 
@@ -367,63 +348,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<RestoreCheckpointOutcome>(),
         schema::<BindingRequest>(),
         schema::<WorkBinding>(),
-        schema::<TraceList>(),
-        schema::<SessionTraceQuery>(),
-        schema::<SpanQuery>(),
     ]
-}
-
-/// 1ターンのトレース。LLM の呼び出しのあと、権限の確認を待ったツールが失敗し、もう1回呼んで終わった。
-fn trace_list() -> TraceList {
-    let session = session_owned().id;
-    let turn = TurnId("4b1d2c3e-turn-0001".into());
-    let start = at(NOW).unix_secs() * 1000;
-    let span = |span_id: &str, kind: SpanKind, name: &str, offset: i64, duration: u32| TraceSpan {
-        session: session.clone(),
-        span_id: span_id.into(),
-        parent_id: (kind != SpanKind::Turn).then(|| turn.0.clone()),
-        turn_id: Some(turn.clone()),
-        kind,
-        name: name.into(),
-        status: SpanStatus::Ok,
-        started_at: Timestamp::from_unix_secs((start + offset) / 1000).unwrap(),
-        started_ms: start + offset,
-        duration_ms: Some(duration),
-        tokens: None,
-        waited_ms: None,
-        error: None,
-    };
-    let mut root = span(&turn.0, SpanKind::Turn, "turn", 0, 14_200);
-    root.tokens = Some(SpanTokens {
-        input: 5_210,
-        output: 412,
-        cache_read: 38_000,
-    });
-    let mut first = span("llm:msg_01A", SpanKind::Llm, "claude-opus-5-5", 120, 3_900);
-    first.tokens = Some(SpanTokens {
-        input: 2_600,
-        output: 180,
-        cache_read: 19_000,
-    });
-    let mut tool = span("toolu_01B", SpanKind::Tool, "Bash", 4_020, 6_300);
-    tool.status = SpanStatus::Error;
-    tool.waited_ms = Some(5_100);
-    tool.error = Some("ツールが失敗を返した".into());
-    let mut second = span(
-        "llm:msg_01C",
-        SpanKind::Llm,
-        "claude-opus-5-5",
-        10_330,
-        3_800,
-    );
-    second.tokens = Some(SpanTokens {
-        input: 2_610,
-        output: 232,
-        cache_read: 19_000,
-    });
-    TraceList {
-        spans: vec![root, first, tool, second],
-    }
 }
 
 /// 作業の変更。コミットした変更と、追跡していない新しいファイル、バイナリ。

@@ -223,4 +223,36 @@ mod tests {
         }
         assert_eq!(SpanKind::Tool.otel_operation(), "execute_tool");
     }
+
+    /// Web 版だけが使う型なので、見本（fixtures）と Swift の型は作らない。JSON の形はここで確かめる。
+    #[test]
+    fn a_span_and_a_query_keep_their_shape_in_json() {
+        let span = TraceSpan {
+            session: SessionId("s1".into()),
+            span_id: "toolu_01".into(),
+            parent_id: Some("turn-1".into()),
+            turn_id: Some(TurnId("turn-1".into())),
+            kind: SpanKind::Tool,
+            name: "Bash".into(),
+            status: SpanStatus::Error,
+            started_at: Timestamp::from_unix_secs(1_764_581_400).unwrap(),
+            started_ms: 1_764_581_400_250,
+            duration_ms: Some(6_300),
+            tokens: None,
+            waited_ms: Some(5_100),
+            error: Some("ツールが失敗を返した".into()),
+        };
+        let value = serde_json::to_value(&span).unwrap();
+        assert_eq!(value["kind"], "tool");
+        assert_eq!(value["status"], "error");
+        assert_eq!(value["waited_ms"], 5_100);
+        assert!(value.get("tokens").is_none());
+        assert_eq!(serde_json::from_value::<TraceSpan>(value).unwrap(), span);
+
+        let query: SpanQuery =
+            serde_json::from_str(r#"{"kind":"tool","status":"running","min_ms":600000}"#).unwrap();
+        assert_eq!(query.kind, Some(SpanKind::Tool));
+        assert_eq!(query.status, Some(SpanStatus::Running));
+        assert_eq!(query.project, None);
+    }
 }
