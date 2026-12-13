@@ -206,7 +206,10 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
             target: NoticeTarget::Pr(review.pr.clone()),
             text: format!(
                 "{PR_NOTICE}PR #{}（head {}）は、独立レビューで差し戻されました。下の <reason> の直す点を\
-                 確かめて直し、push してください。新しい head はもう一度レビューされます。\n\n{}",
+                 確かめて直し、push してください。新しい head はもう一度レビューされます。<reason> に\
+                 「再現:」があれば、先にそのテストを足して（コマンドなら動かして）今のコードで失敗することを\
+                 確かめてから直してください。再現しなければ直さずに、そのことと試した結果を PR の本文に書いて\
+                 push してください。\n\n{}",
                 review.pr.number().0,
                 short(&review.head_sha),
                 data_block(&[
