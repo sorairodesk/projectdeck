@@ -267,6 +267,7 @@
       "permission_mode": "default",
       "provider": "claude_code",
       "role": "work",
+      "started_at": "2026-12-01T09:02:13Z",
       "state": "waiting_permission",
       "usage": {
         "cache_read_tokens": 6000000000,

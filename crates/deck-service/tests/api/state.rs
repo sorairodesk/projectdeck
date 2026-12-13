@@ -252,6 +252,8 @@ async fn reobservation_does_not_bump_rev_and_failures_are_reported_once() {
     let after = h.state().await;
     assert_eq!(after.rev, before.rev);
     assert_eq!(after.sessions[0].observed.as_ref().unwrap().at, at(T0 + 60));
+    // 開始時刻は保存先が埋め、見つけた一覧に開始時刻がなくても記録し直さない。
+    assert_eq!(after.sessions[0].started_at, Some(at(T0)));
 
     h.agents.0.lock().unwrap().fail_with = Some(SourceError::Unauthorized("切れた".into()));
     h.service.poll_agents().unwrap();

@@ -99,6 +99,7 @@ impl Machine {
                 usage: spec.prior_usage.clone(),
                 context_tokens: None,
                 last_message_preview: None,
+                started_at: None,
             },
             turns: VecDeque::new(),
             turns_at_result: 0,

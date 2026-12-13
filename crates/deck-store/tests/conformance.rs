@@ -61,6 +61,7 @@ fn session(id: &str, ownership: Ownership) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
     }
 }
 
@@ -998,6 +999,7 @@ fn observe_changes_only_the_current_observation() {
     assert_eq!(state.rev, Rev(1));
     let mut expected = session("s", owned.clone());
     expected.observed = Some(observation.clone());
+    expected.started_at = Some(at(0));
     assert_eq!(state.sessions, vec![expected]);
     assert_eq!(events(&store, 0, 10), before, "出来事の記録は変わらない");
     assert_eq!(
@@ -1258,6 +1260,87 @@ fn a_binding_keeps_the_time_it_was_first_added() {
         log,
         vec![Some(at(10)), Some(at(10)), Some(at(10)), None, Some(at(50))]
     );
+}
+
+#[test]
+fn a_session_starts_at_its_first_version() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(String, Option<Timestamp>)> {
+        let mut a = session(
+            "a",
+            Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        );
+        // 渡した値は使わない。
+        a.started_at = Some(at(-5));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.state = SessionState::Working;
+        store
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        let b = session(
+            "b",
+            Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        );
+        store
+            .commit(at(30), vec![DeckEvent::SessionUpdated(b)])
+            .unwrap();
+        let mut log: Vec<_> = store
+            .state()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| (s.id.0, s.started_at))
+            .collect();
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        log.extend(events.into_iter().filter_map(|e| match e.event {
+            DeckEvent::SessionUpdated(s) => Some((s.id.0, s.started_at)),
+            _ => None,
+        }));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    let started = |id: &str, time| (id.to_string(), Some(at(time)));
+    assert_eq!(
+        log,
+        vec![
+            started("a", 10),
+            started("b", 30),
+            started("a", 10),
+            started("a", 10),
+            started("b", 30),
+        ]
+    );
+    // 開き直しても同じ。ほかのプロセスが足したセッションも、覚えになければ探す。
+    drop(sqlite);
+    let reopened = SqliteStore::open(location(dir.path())).unwrap();
+    let before: Vec<_> = reopened.state().unwrap().sessions;
+    assert_eq!(before[0].started_at, Some(at(10)));
+    let mut other = SqliteStore::open(location(dir.path())).unwrap();
+    other
+        .commit(
+            at(40),
+            vec![DeckEvent::SessionUpdated(session(
+                "c",
+                Ownership::External(ExternalSession {
+                    source: ExternalSource::Hook,
+                }),
+            ))],
+        )
+        .unwrap();
+    let after = reopened.state().unwrap().sessions;
+    let c = after.iter().find(|s| s.id.0 == "c").unwrap();
+    assert_eq!(c.started_at, Some(at(40)));
 }
 
 #[test]

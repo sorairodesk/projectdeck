@@ -11,13 +11,16 @@ mod ui_pick;
 mod value;
 mod write;
 
+use std::collections::HashMap;
 use std::fs;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use deck_api::{
-    AttentionId, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, IdempotencyKey,
-    MessagePage, MessagePageQuery, ProgressReport, ReportId, Rev, SessionId, SessionObservation,
-    ThreadId, ThreadPage, ThreadPost, ThreadPostId, TimelinePage, TimelineQuery, Timestamp,
+    AgentSession, AttentionId, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope,
+    IdempotencyKey, MessagePage, MessagePageQuery, ProgressReport, ReportId, Rev, SessionId,
+    SessionObservation, ThreadId, ThreadPage, ThreadPost, ThreadPostId, TimelinePage,
+    TimelineQuery, Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -46,6 +49,17 @@ impl From<std::io::Error> for StoreError {
 pub struct SqliteStore {
     pub(crate) connection: Connection,
     location: StoreLocation,
+    /// セッションを初めて記録した時刻（[`AgentSession::started_at`]）の覚え。版は消さないので、一度
+    /// 分かった時刻は変わらない。
+    started: Mutex<Started>,
+}
+
+/// [`SqliteStore::started`] の中身。
+#[derive(Default)]
+struct Started {
+    /// 全部のセッションをまとめて読んだか。初めて要るときに1回だけ読む（開くだけの CLI に読ませない）。
+    loaded: bool,
+    at: HashMap<SessionId, Timestamp>,
 }
 
 impl SqliteStore {
@@ -82,7 +96,57 @@ impl SqliteStore {
         Ok(Self {
             connection,
             location,
+            started: Mutex::default(),
         })
+    }
+
+    /// セッションを初めて記録した時刻を埋める。保存する欄はなく、いちばん古い版の出来事の時刻を使う。
+    ///
+    /// session_versions には id の索引がないので、覚えにない id を探すと表を読み通す。初めは全部の
+    /// セッションをまとめて読み、あとはこの接続で書いたかほかのプロセスが書いた新しいセッションだけを
+    /// 1つずつ探す。
+    fn fill_started<'a>(
+        &self,
+        c: &Connection,
+        sessions: impl IntoIterator<Item = &'a mut AgentSession>,
+    ) -> Result<(), StoreError> {
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        for session in sessions {
+            if !started.loaded && !started.at.contains_key(&session.id) {
+                started.at = read::many(
+                    c,
+                    "SELECT f.id, e.at FROM
+                         (SELECT id, min(rev) AS rev FROM session_versions GROUP BY id) f
+                     JOIN events e ON e.rev = f.rev",
+                    [],
+                    |row| Ok((SessionId(row.get(0)?), value::time(row.get(1)?)?)),
+                )?
+                .into_iter()
+                .collect();
+                started.loaded = true;
+            }
+            let at = match started.at.get(&session.id) {
+                Some(at) => Some(*at),
+                None => {
+                    let found = c
+                        .query_row(
+                            "SELECT e.at FROM session_versions v JOIN events e ON e.rev = v.rev
+                             WHERE v.id = ?1 ORDER BY v.rev LIMIT 1",
+                            [&session.id.0],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .map(value::time)
+                        .transpose()?;
+                    if let Some(at) = found {
+                        started.at.insert(session.id.clone(), at);
+                    }
+                    found
+                }
+            };
+            session.started_at = at;
+        }
+        Ok(())
     }
 
     pub fn schema_version(&self) -> Result<SchemaVersion, StoreError> {
@@ -269,6 +333,8 @@ impl DeckStore for SqliteStore {
             .map(|rev| read::report(&tx, rev))
             .collect::<Result<_, _>>()?;
         let threads = read::thread_list(&tx)?;
+        let mut sessions = read::current_sessions(&tx)?;
+        self.fill_started(&tx, &mut sessions)?;
         // Track は最初に作った順にする。列や題名を変えても、並びが動かないようにする。
         let tracks = revs(
             "SELECT t.rev FROM tracks t JOIN track_versions now ON now.rev = t.rev
@@ -295,7 +361,7 @@ impl DeckStore for SqliteStore {
             rev: read::current_rev(&tx)?,
             projects,
             works,
-            sessions: read::current_sessions(&tx)?,
+            sessions,
             bindings,
             bound_at,
             open_attention,
@@ -335,7 +401,7 @@ impl DeckStore for SqliteStore {
                 ))
             },
         )?;
-        let events = rows
+        let mut events = rows
             .into_iter()
             .map(|(rev, at, kind)| {
                 Ok(EventEnvelope {
@@ -344,7 +410,16 @@ impl DeckStore for SqliteStore {
                     event: read::event(&tx, rev, &kind)?,
                 })
             })
-            .collect::<Result<_, StoreError>>()?;
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        self.fill_started(
+            &tx,
+            events
+                .iter_mut()
+                .filter_map(|envelope| match &mut envelope.event {
+                    DeckEvent::SessionUpdated(session) => Some(session),
+                    _ => None,
+                }),
+        )?;
         Ok(EventsSince::Events(events))
     }
 
