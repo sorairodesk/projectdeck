@@ -1,4 +1,4 @@
-//! 1つのセッションの状態。stream-json の行と Deck からの操作を受けて、[`DeckEvent`] と
+//! Claude Code の1つのセッションの状態（[`crate::ExecutorSession`] の実装）。stream-json の行と Deck からの操作を受けて、[`DeckEvent`] と
 //! CLI に返す行を作る。子プロセスやスレッドは持たない。
 
 use std::collections::{HashMap, VecDeque};
@@ -12,7 +12,7 @@ use deck_api::{
     ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
     PermissionRequest, Provider, RiskTier, SessionId, SessionObservation, SessionRole,
     SessionState, SpanStatus, SpanTokens, TextBlock, TimeoutDefault, Timestamp, ToolResultBlock,
-    ToolUseBlock, TraceSpan, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
+    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
@@ -25,14 +25,8 @@ use crate::{
 /// 一覧に出す最後の発言の長さ（文字数）。
 const LAST_MESSAGE_CHARS: usize = 120;
 
-/// 状態を変えた結果。`events` と `spans` は deck-service に渡し、`replies` は CLI の stdin に書く。
-#[derive(Debug, Default)]
-pub(crate) struct Output {
-    pub events: Vec<DeckEvent>,
-    pub replies: Vec<String>,
-    /// 実行の記録（#160）。出来事とは別に保存する。
-    pub spans: Vec<TraceSpan>,
-}
+/// 状態を変えた結果（[`crate::SessionOutput`]）。
+pub(crate) type Output = crate::SessionOutput;
 
 #[derive(Debug)]
 struct PendingPermission {
