@@ -39,6 +39,7 @@ mod attention_stats;
 mod attention_timeout;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod clarify;
 mod cloud;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{

@@ -218,6 +218,8 @@ struct StartSessionArgs {
     /// 作業で触る区画。あれば Track の区画を書き換えてから、区画のロックを確かめる。
     lanes: Option<Vec<String>>,
     host: Option<String>,
+    /// 作業の前の確認（`service/clarify.rs`）。今は省ける。
+    clarify: Option<super::clarify::ClarifyArgs>,
 }
 
 #[derive(Deserialize)]
@@ -996,6 +998,26 @@ impl Service {
                     _ => return Err(invalid("Issue が複数あるので、repo と issue を指定する")),
                 };
                 let work = work_of(&state, track, item)?.work.clone();
+                let clarified = args
+                    .clarify
+                    .map(|clarify| {
+                        // 2つのロック（inner と overnight）を同時に持たないよう、問いごとに取る。
+                        super::clarify::clarify(
+                            clarify,
+                            coordinator,
+                            &|id| match lock(&self.inner).store.attention(id) {
+                                Ok(item) => Ok(Some(item)),
+                                Err(StoreError::NotFound) => Ok(None),
+                                Err(error) => Err(error.into()),
+                            },
+                            &|id| self.decided_overnight(id),
+                        )
+                    })
+                    .transpose()?;
+                let prompt = clarified
+                    .as_ref()
+                    .map_or_else(|| args.prompt.clone(), |c| c.append_to(&args.prompt));
+                let clarified_note = clarified.as_ref().map(|c| c.note()).unwrap_or_default();
                 let lanes = args
                     .lanes
                     .as_deref()
@@ -1033,7 +1055,7 @@ impl Service {
                 };
                 Ok(Resolved::Write {
                     ask: format!(
-                        "bot が Track「{}」の作業を{on}始めようとしています{chosen}",
+                        "bot が Track「{}」の作業を{on}始めようとしています{chosen}{clarified_note}",
                         track.title
                     ),
                     gate: Gate::Kind(DotWriteKind::StartSession),
@@ -1042,7 +1064,7 @@ impl Service {
                     write: Box::new(DotWrite::StartSession {
                         track: track.id.clone(),
                         work,
-                        prompt: args.prompt,
+                        prompt,
                         model,
                         effort: args.effort,
                         lanes,
