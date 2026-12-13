@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::{JoinHandle, spawn_blocking};
 
+use super::notifications::Notifications;
 use crate::Service;
 use crate::attention;
 
@@ -107,6 +108,21 @@ impl Ntfy {
         body
     }
 
+    /// 届くかを確かめるテストの1通。
+    pub fn test_message(&self) -> Value {
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": "Deck: 通知のテスト",
+            "message": "Deck からの通知が届くかを確かめる1通です",
+            "tags": ["bell"],
+            "priority": 3,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(click);
+        }
+        body
+    }
+
     /// `curl` に渡す引数。本文は標準入力から読ませる（[`Ntfy::send`]）。
     pub fn args(&self) -> Vec<String> {
         let mut args: Vec<String> = [
@@ -153,8 +169,9 @@ pub fn attention_url(web: &str, id: &AttentionId) -> String {
     format!("{base}#/attention/{}", percent_encode(&id.0))
 }
 
-/// 判断待ちが開くのを見張り、`delay` たってもまだ開いていれば ntfy で知らせる。
-pub fn spawn_push(service: Arc<Service>, ntfy: Arc<Ntfy>) -> JoinHandle<()> {
+/// 判断待ちが開くのを見張り、待つ時間がたってもまだ開いていれば ntfy で知らせる。送るかどうかと送り先は
+/// 送る直前の設定（[`Notifications`]）で決めるので、画面で変えたらすぐ効く。
+pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let subscribed = {
             let service = service.clone();
@@ -188,22 +205,31 @@ pub fn spawn_push(service: Arc<Service>, ntfy: Arc<Ntfy>) -> JoinHandle<()> {
             if item.status != AttentionStatus::Open || item.is_by_policy() {
                 continue;
             }
+            if notifications.sender().is_none() {
+                continue;
+            }
             let item = item.clone();
             let service = service.clone();
-            let ntfy = ntfy.clone();
+            let notifications = notifications.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(ntfy.delay()).await;
+                tokio::time::sleep(notifications.delay()).await;
                 let sent = spawn_blocking(move || {
                     if !service.attention_is_open(&item.id) {
-                        return Ok(());
+                        return;
                     }
-                    ntfy.send(&ntfy.message(&item))
+                    // 待つ間に通知を切ったら送らない。
+                    let Some(ntfy) = notifications.sender() else {
+                        return;
+                    };
+                    let result = ntfy.send(&ntfy.message(&item));
+                    if let Err(error) = &result {
+                        eprintln!("deck-service: ntfy に送れなかった: {error}");
+                    }
+                    notifications.record(service.clock.now(), false, result);
                 })
                 .await;
-                match sent {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => eprintln!("deck-service: ntfy に送れなかった: {error}"),
-                    Err(error) => eprintln!("deck-service: ntfy の送信が異常終了した: {error}"),
+                if let Err(error) = sent {
+                    eprintln!("deck-service: ntfy の送信が異常終了した: {error}");
                 }
             });
         }
