@@ -124,7 +124,8 @@ pub fn review_prompt_version() -> String {
     format!("{hash:08x}")
 }
 
-/// `claude` でレビューする [`PrReviewer`]。
+/// `claude` でレビューする [`PrReviewer`]。出力を Claude Code の形として読むので、`launcher` は Claude Code を
+/// 起動するもの（[`crate::ClaudeCodeExecutor`]）に限る。
 #[derive(Debug)]
 pub struct ClaudePrReviewer<L: CliLauncher = ProcessCliLauncher> {
     launcher: L,
