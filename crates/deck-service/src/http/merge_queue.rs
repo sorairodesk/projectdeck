@@ -27,3 +27,20 @@ pub(super) fn dispatch(
         }
     }
 }
+
+/// レビュー担当ごとの採点表（[`deck_api::review_score_paths`]、#249）。読み取りだけ。今は CLI だけが使い、
+/// [`Route`] に入れないので、ここで足す。
+pub(super) fn review_score_routes() -> Router<Arc<Service>> {
+    use axum::routing::get;
+    use deck_api::{ReviewScoresQuery, review_score_paths};
+
+    async fn scores(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        blocking(service, move |s| {
+            let query: ReviewScoresQuery = query(&uri)?;
+            json(s.review_scores(&query)?)
+        })
+        .await
+    }
+
+    Router::new().route(review_score_paths::REVIEW_SCORES, get(scores))
+}

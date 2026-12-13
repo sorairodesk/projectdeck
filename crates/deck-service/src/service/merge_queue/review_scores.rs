@@ -1,0 +1,294 @@
+//! レビュー担当ごとの採点表（#249 の次の段、[`deck_api::review_score_paths`]）。
+//!
+//! 呼ばれたときに、当たり外れの記録（[`super::review_findings`]）を読んで数える。何も書かない。
+//!
+//! - 判断の時刻が期間の中の行だけを数える。結果の行（採用・棄却・閉じた）は、判断が期間の中なら、
+//!   いつ書いたものでも数える。
+//! - 見落とし：戻された PR（`reverted`）ごとに、戻されたときより前の、その PR の最後の「通した」判断の
+//!   担当に1つ数える。その判断が期間の中のときだけ。
+//! - 企画は判断の行の `project` で絞る。
+
+use std::collections::{HashMap, HashSet};
+
+use deck_api::*;
+
+use super::super::{Service, invalid, lock};
+use super::review_findings::{FindingLine, FindingOutcome};
+
+const DAY_SECS: i64 = 24 * 60 * 60;
+
+/// 読み取った判断1件。
+struct Judged {
+    at: Timestamp,
+    project: String,
+    repo: String,
+    pr: u32,
+    reviewer: String,
+    pass: bool,
+    kind: Option<String>,
+    repro: bool,
+}
+
+/// 記録の文から、期間（`since` から）と企画で絞った採点表を数える。
+pub(super) fn count(text: &str, since: Timestamp, project: Option<&str>) -> Vec<ReviewerScore> {
+    let mut verdicts: Vec<(String, Judged)> = Vec::new();
+    let mut outcomes: HashMap<String, FindingOutcome> = HashMap::new();
+    let mut reverts: Vec<(String, u32, Timestamp)> = Vec::new();
+    for line in text.lines() {
+        let Ok(line) = serde_json::from_str::<FindingLine>(line) else {
+            continue;
+        };
+        match line {
+            FindingLine::Verdict {
+                review,
+                at,
+                project,
+                repo,
+                pr,
+                reviewer,
+                pass,
+                kind,
+                repro,
+                ..
+            } => {
+                let Ok(at) = Timestamp::parse_rfc3339(&at) else {
+                    continue;
+                };
+                verdicts.push((
+                    review,
+                    Judged {
+                        at,
+                        project,
+                        repo,
+                        pr,
+                        reviewer,
+                        pass,
+                        kind,
+                        repro,
+                    },
+                ));
+            }
+            FindingLine::Outcome {
+                review,
+                at,
+                repo,
+                pr,
+                outcome,
+                ..
+            } => match (outcome, review) {
+                (FindingOutcome::Reverted, _) => {
+                    if let Ok(at) = Timestamp::parse_rfc3339(&at) {
+                        reverts.push((repo, pr, at));
+                    }
+                }
+                (_, Some(review)) => {
+                    outcomes.entry(review).or_insert(outcome);
+                }
+                (_, None) => {}
+            },
+        }
+    }
+    let shown = |j: &Judged| j.at >= since && project.is_none_or(|p| j.project == p);
+    let mut scores: HashMap<String, ReviewerScore> = HashMap::new();
+    let mut kinds: HashMap<(String, String), ReviewKindScore> = HashMap::new();
+    let mut passed: HashSet<(String, String, u32)> = HashSet::new();
+    for (review, judged) in verdicts.iter().filter(|(_, j)| shown(j)) {
+        let score = scores
+            .entry(judged.reviewer.clone())
+            .or_insert_with(|| ReviewerScore {
+                reviewer: judged.reviewer.clone(),
+                ..ReviewerScore::default()
+            });
+        score.verdicts += 1;
+        if judged.pass {
+            if passed.insert((judged.reviewer.clone(), judged.repo.clone(), judged.pr)) {
+                score.passed_prs += 1;
+            }
+            continue;
+        }
+        score.declined += 1;
+        score.with_repro += u32::from(judged.repro);
+        let outcome = outcomes.get(review).copied();
+        match outcome {
+            Some(FindingOutcome::Adopted) => score.adopted += 1,
+            Some(FindingOutcome::Rejected) => score.rejected += 1,
+            Some(FindingOutcome::PrClosed) => score.pr_closed += 1,
+            Some(FindingOutcome::Reverted) | None => score.open += 1,
+        }
+        if let Some(kind) = &judged.kind {
+            let row = kinds
+                .entry((judged.reviewer.clone(), kind.clone()))
+                .or_insert_with(|| ReviewKindScore {
+                    kind: kind.clone(),
+                    ..ReviewKindScore::default()
+                });
+            row.declined += 1;
+            match outcome {
+                Some(FindingOutcome::Adopted) => row.adopted += 1,
+                Some(FindingOutcome::Rejected) => row.rejected += 1,
+                _ => {}
+            }
+        }
+    }
+    // 見落とし：戻された PR の、戻されたときより前の最後の「通した」判断。
+    let mut missed: HashSet<(String, u32)> = HashSet::new();
+    for (repo, pr, at) in reverts {
+        if !missed.insert((repo.clone(), pr)) {
+            continue;
+        }
+        let last_pass = verdicts
+            .iter()
+            .map(|(_, j)| j)
+            .filter(|j| j.pass && j.repo == repo && j.pr == pr && j.at <= at)
+            .max_by_key(|j| j.at);
+        if let Some(judged) = last_pass.filter(|j| shown(j))
+            && let Some(score) = scores.get_mut(&judged.reviewer)
+        {
+            score.reverted_after_pass += 1;
+        }
+    }
+    let mut kinds: Vec<((String, String), ReviewKindScore)> = kinds.into_iter().collect();
+    kinds.sort_by(|a, b| b.1.declined.cmp(&a.1.declined).then(a.0.1.cmp(&b.0.1)));
+    for ((reviewer, _), row) in kinds {
+        if let Some(score) = scores.get_mut(&reviewer) {
+            score.kinds.push(row);
+        }
+    }
+    let mut scores: Vec<ReviewerScore> = scores.into_values().collect();
+    for score in &mut scores {
+        score.hit_rate = review_rate(score.adopted, score.adopted + score.rejected);
+        score.miss_rate = review_rate(score.reverted_after_pass, score.passed_prs);
+    }
+    scores.sort_by(|a, b| {
+        b.verdicts
+            .cmp(&a.verdicts)
+            .then(a.reviewer.cmp(&b.reviewer))
+    });
+    scores
+}
+
+impl Service {
+    /// レビュー担当ごとの採点表（`GET /v2/review-scores`）。
+    pub fn review_scores(&self, query: &ReviewScoresQuery) -> Result<ReviewScores, ApiError> {
+        let days = query.days.unwrap_or(REVIEW_SCORES_DAYS);
+        if !(1..=REVIEW_SCORES_MAX_DAYS).contains(&days) {
+            return Err(invalid(format!(
+                "days は 1 から {REVIEW_SCORES_MAX_DAYS} までにしてください"
+            )));
+        }
+        let until = self.clock.now();
+        let since = Timestamp::from_unix_secs(until.unix_secs() - i64::from(days) * DAY_SECS)
+            .ok_or_else(|| invalid("期間の始まりを計算できません"))?;
+        let file = lock(&self.review_findings).path();
+        let (text, error) = match file.map(std::fs::read_to_string) {
+            None => (String::new(), None),
+            Some(Ok(text)) => (text, None),
+            Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                (String::new(), None)
+            }
+            Some(Err(error)) => (String::new(), Some(error.to_string())),
+        };
+        let project = query.project.as_ref().map(|p| p.0.as_str());
+        Ok(ReviewScores {
+            since,
+            until,
+            project: query.project.clone(),
+            reviewers: count(&text, since, project),
+            error,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn verdict(review: &str, at: &str, pr: u32, reviewer: &str, pass: bool) -> String {
+        let kind = match pass {
+            true => String::new(),
+            false => r#","kind":"テスト""#.into(),
+        };
+        format!(
+            r#"{{"type":"verdict","v":1,"review":"{review}","at":"{at}","project":"p","repo":"o/r","pr":{pr},"head":"h","reviewer":"{reviewer}","pass":{pass}{kind},"reason":"r"}}"#
+        )
+    }
+
+    fn outcome(review: &str, pr: u32, outcome: &str) -> String {
+        format!(
+            r#"{{"type":"outcome","v":1,"review":"{review}","at":"2026-12-10T00:00:00Z","repo":"o/r","pr":{pr},"outcome":"{outcome}"}}"#
+        )
+    }
+
+    fn revert(pr: u32, at: &str) -> String {
+        format!(
+            r#"{{"type":"outcome","v":1,"at":"{at}","repo":"o/r","pr":{pr},"outcome":"reverted","by_pr":99}}"#
+        )
+    }
+
+    fn since() -> Timestamp {
+        Timestamp::parse_rfc3339("2026-12-01T00:00:00Z").unwrap()
+    }
+
+    #[test]
+    fn counts_hits_and_misses_per_reviewer() {
+        let text = [
+            verdict("a", "2026-12-02T00:00:00Z", 1, "claude 指示 1", false),
+            outcome("a", 1, "adopted"),
+            verdict("b", "2026-12-02T01:00:00Z", 1, "claude 指示 1", true),
+            verdict("c", "2026-12-02T00:00:00Z", 2, "claude 指示 1", false),
+            outcome("c", 2, "rejected"),
+            verdict("d", "2026-12-02T00:00:00Z", 3, "claude 指示 1", false),
+            outcome("d", 3, "adopted"),
+            verdict("e", "2026-12-02T00:00:00Z", 4, "claude 指示 1", false),
+            verdict("f", "2026-12-03T00:00:00Z", 5, "claude 指示 2", true),
+            revert(5, "2026-12-04T00:00:00Z"),
+            // 戻す前の最後の「通した」判断だけを数える。
+            verdict("g", "2026-12-05T00:00:00Z", 5, "claude 指示 1", true),
+            "壊れた行".into(),
+        ]
+        .join("\n");
+        let scores = count(&text, since(), None);
+        assert_eq!(scores.len(), 2);
+        let first = &scores[0];
+        assert_eq!(first.reviewer, "claude 指示 1");
+        assert_eq!(first.verdicts, 6);
+        assert_eq!(first.declined, 4);
+        assert_eq!((first.adopted, first.rejected, first.open), (2, 1, 1));
+        assert_eq!(first.hit_rate, Some(67));
+        assert_eq!(first.passed_prs, 2);
+        assert_eq!(first.reverted_after_pass, 0);
+        assert_eq!(first.miss_rate, Some(0));
+        assert_eq!(first.kinds.len(), 1);
+        assert_eq!(first.kinds[0].kind, "テスト");
+        assert_eq!(
+            (
+                first.kinds[0].declined,
+                first.kinds[0].adopted,
+                first.kinds[0].rejected
+            ),
+            (4, 2, 1)
+        );
+        let second = &scores[1];
+        assert_eq!(second.reviewer, "claude 指示 2");
+        assert_eq!((second.passed_prs, second.reverted_after_pass), (1, 1));
+        assert_eq!(second.miss_rate, Some(100));
+        assert_eq!(second.hit_rate, None);
+    }
+
+    #[test]
+    fn leaves_out_verdicts_before_the_period_and_other_projects() {
+        let text = [
+            verdict("a", "2026-11-20T00:00:00Z", 1, "old", false),
+            outcome("a", 1, "adopted"),
+            verdict("b", "2026-12-02T00:00:00Z", 2, "new", false),
+            outcome("b", 2, "pr_closed"),
+        ]
+        .join("\n");
+        let scores = count(&text, since(), None);
+        assert_eq!(scores.len(), 1);
+        assert_eq!(scores[0].reviewer, "new");
+        assert_eq!(scores[0].pr_closed, 1);
+        assert!(count(&text, since(), Some("other")).is_empty());
+        assert_eq!(count(&text, since(), Some("p")).len(), 1);
+    }
+}
