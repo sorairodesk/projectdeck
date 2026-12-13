@@ -159,4 +159,4 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 ## 今の例外と残り
 
 - **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
-- **bot が自分で拾う条件：** Deck の Todo 列の Track で、つないだ Issue に「採用」ラベルがあるものです（#376、`service/todo_notice.rs`）。ラベルは Deck が採用したときに付けるので、GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。
+- **bot が自分で拾う条件：** 利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。ラベルは見ません。Todo の知らせ（#376、`service/todo_notice.rs`）も、この Issue だけを載せます。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。

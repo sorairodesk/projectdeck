@@ -96,6 +96,11 @@ pub(super) enum DotWrite {
         /// できた Issue を手で付けた link として足す Track。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track: Option<TrackId>,
+        /// 頼んだとき `track` が採用の列にあった（いつも利用者の承認を挟んだ）。省くと `false`。行うときに
+        /// Track が採用の列に動いていて、これが `false` なら作らない（承認を飛ばして採用した Track に
+        /// Issue を足し、bot が承認なしに始められるようにしないため）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adopted_track: bool,
     },
     /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
     /// 見送りは利用者が決める。
@@ -393,8 +398,14 @@ fn check_links(
                 "{item} はまだ Deck が取り込んでいない Issue なので、次の取得のあとで付ける"
             )));
         }
+        // リポジトリの名前は大文字小文字を区別しない（`adopted_work` と同じ）。
         let taken = state.tracks.iter().any(|t| {
-            t.archived_at.is_none() && t.links.iter().any(|l| l.item.github() == Some(item))
+            t.archived_at.is_none()
+                && t.links.iter().any(|l| {
+                    l.item.github().is_some_and(|other| {
+                        same_repo(other.repo(), item.repo()) && other.number() == item.number()
+                    })
+                })
         });
         if taken {
             return Err(conflict(format!("{item} はもう別の Track に入っている")));
@@ -496,11 +507,51 @@ fn dot_write_report(
     )
 }
 
-/// bot が承認なしに作業を始めてよい Issue のラベル（掲示板の `adopted_label` を省いたときの名前）。
-/// 書き込み権限のある人しか付けられない。
+/// 採用のラベル（掲示板の `adopted_label` を省いたときの名前）。Deck が Track を採用の列に上げると
+/// GitHub の Issue に付け、下げると外す（`board_sync.rs`）。書き込み権限のある人しか付けられない。
+/// bot が拾う条件ではない（[`adopted_work`]）。
 pub(crate) const PICKUP_LABEL: &str = "採用";
 
-/// 作業の Issue に拾ってよい印のラベル（`label`）が付いているか。
+/// 採用していない作業の Issue を言う言葉。承認待ちと窓口の断りに使う。
+pub(crate) const NOT_ADOPTED: &str =
+    "採用した Track（Todo・作業中・Preview）につないだ Issue ではない";
+
+/// 作業の Issue を、利用者が Deck で採用しているか（#299）。Deck が取り込んだ Issue で、同じ企画の
+/// しまっていない Track がその Issue をつなぎ、つなぐ Track がどれも採用の列（Todo・作業中・Preview）に
+/// あるとき。取り込む前の Issue は作業を始められない（`work_of`）ので、拾うものに数えない。
+///
+/// bot が承認なしに作業を始める（[`Service::dot_write`] の `start_track_session`）、窓口から作業の
+/// セッションに送る（`send_to_session`）、Todo の知らせに載せる（`todo_notice.rs`）、夜に許す
+/// （`overnight_decide.rs`）の条件はこれ1つにする。Idea・Done から上げられるのは利用者だけで
+/// （`move_track`）、bot は採用の列に Track を作れず（`create_track`）、採用した Track に Issue を
+/// 足すのにも承認が要る（`create_issue`）。GitHub の Status とラベルは Track の列を動かさない
+/// （`board_sync.rs`）。なので列が、利用者が採用した印になる（#319 のマージキューの判定と同じ）。
+pub(super) fn adopted_work(state: &StoredState, work: &WorkRef) -> bool {
+    let imported = state.works.iter().any(|w| {
+        w.work.project == work.project
+            && w.work.issue == work.issue
+            && same_repo(&w.work.repo, &work.repo)
+    });
+    if !imported {
+        return false;
+    }
+    let mut tracks = state
+        .tracks
+        .iter()
+        .filter(|t| t.archived_at.is_none() && t.project == work.project)
+        .filter(|t| {
+            t.links.iter().any(|link| {
+                matches!(&link.item, TrackItem::Issue(item)
+                    if same_repo(item.repo(), &work.repo) && item.number() == work.issue)
+            })
+        })
+        .peekable();
+    tracks.peek().is_some() && tracks.all(|t| merge_queue::adopted_column(t.column))
+}
+
+/// 作業の Issue に、GitHub の採用のラベル（`label`）が付いているか。拾う条件には使わない
+/// （[`adopted_work`]）。看板のずれ（`board_sync/drift.rs`）で、ラベルが Deck の列と食い違う Issue を
+/// 見つけるのに使う。
 pub(super) fn picked_up(state: &StoredState, work: &WorkRef, label: &str) -> bool {
     state.works.iter().any(|w| {
         w.work.project == work.project
@@ -662,13 +713,13 @@ impl Service {
         let go_ahead = matches!(gate, Gate::Kind(DotWriteKind::StartSession))
             && projects.is_some()
             && self.devices.go_ahead();
-        // bot が自分で拾ってよいのは「採用」ラベルの Issue だけ。ラベルは書き込み権限のある人しか
-        // 付けられないので、公開のリポジトリでだれでも立てられる Issue を、bot が承認なしに始めない。
-        let label = self.pickup_label();
+        // bot が自分で拾ってよいのは、利用者が Deck で採用した Track（Todo・作業中・Preview）に
+        // つないだ Issue だけ（#299）。公開のリポジトリでだれでも立てられる Issue を、bot が承認なしに
+        // 始めない。
         if let DotWrite::StartSession { work: started, .. } = write.as_ref()
-            && !picked_up(&state, started, &label)
+            && !adopted_work(&state, started)
         {
-            let ask = format!("{ask}（「{label}」ラベルのない Issue なので、承認を待ちます）");
+            let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
             return self.ask_dot_write(coordinator, tool, &write, ask, work);
         }
         if !go_ahead && needs_approval(&state, gate, projects.as_deref()) {
@@ -1097,6 +1148,12 @@ impl Service {
                 };
                 // 採用した Track に足す Issue は、その作業の採用でもあるので、利用者が決める。
                 let adopted = track.is_some_and(|t| merge_queue::adopted_column(t.column));
+                let ask = match adopted {
+                    true => format!(
+                        "{ask}（採用した Track なので、付けると bot がこの Issue の作業を承認なしに始められるようになります）"
+                    ),
+                    false => ask,
+                };
                 Ok(Resolved::Write {
                     ask,
                     gate: match adopted {
@@ -1112,6 +1169,7 @@ impl Service {
                         body: text.body,
                         idea: args.idea,
                         track: track.map(|t| t.id.clone()),
+                        adopted_track: adopted,
                     }),
                 })
             }
@@ -1639,7 +1697,25 @@ impl Service {
                 body,
                 idea,
                 track,
+                adopted_track,
             } => {
+                // 頼んだあとで Track が採用の列に動いたなら作らない（頼んだときの承認は、採用の Track に
+                // 足す承認ではない）。この版より前に頼まれた書き込みも同じに扱う。
+                if let Some(id) = track
+                    && !adopted_track
+                {
+                    let state = lock(&self.inner).store.state()?;
+                    let now_adopted = state
+                        .tracks
+                        .iter()
+                        .find(|t| &t.id == id && t.archived_at.is_none())
+                        .is_some_and(|t| merge_queue::adopted_column(t.column));
+                    if now_adopted {
+                        return Err(conflict(
+                            "頼んだあとで Track が採用の列（Todo・作業中・Preview）に動いたので、Issue を作らない。採用した Track に足すなら頼み直す（利用者の承認を挟む）",
+                        ));
+                    }
+                }
                 let text = IssueText {
                     title: title.clone(),
                     body: body.clone(),
