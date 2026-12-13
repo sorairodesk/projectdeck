@@ -9,6 +9,9 @@ lane_routes! {
         /// → [`crate::HostCapacityList`]。ホストごとの空き（CPU、ディスク、作業用のセッションの数、runner）。
         /// サービスが約1分ごとに測った値を返す。まだ一度も測っていなければ、その場で測る。
         GetHostCapacity = (Get, "/v2/host-capacity", "get_host_capacity"),
+        /// [`crate::CostLedgerQuery`]（クエリ）→ [`crate::CostLedger`]。Deck が動かしたセッションの
+        /// 費用を、企画・Track・実行役ごとに数えた台帳。期間を省けば直近7日。
+        GetCostLedger = (Get, "/v2/cost-ledger", "get_cost_ledger"),
         /// [`crate::SetDeviceAvailableRequest`] → [`crate::Device`]。端末の「開発に使える」の印を切り替える。
         /// 設定にない端末は `not_found`。
         SetDeviceAvailable = (Post, "/v2/devices/{device}/available", "set_device_available"),
