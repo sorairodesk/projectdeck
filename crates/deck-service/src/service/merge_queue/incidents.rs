@@ -94,6 +94,11 @@ pub(crate) struct Incidents {
 }
 
 impl Incidents {
+    /// 記録のファイル。残さない設定なら `None`。週ごとの振り返り（#230）が読む。
+    pub(crate) fn file(&self) -> Option<&std::path::Path> {
+        self.file.as_deref()
+    }
+
     /// 残したファイルを読み、書いた鍵を覚える。読めない行は飛ばす。
     pub(crate) fn open(file: PathBuf) -> Self {
         let (started, keys) = match std::fs::read_to_string(&file) {

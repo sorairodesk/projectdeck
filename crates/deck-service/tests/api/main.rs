@@ -28,3 +28,4 @@ mod traces;
 mod tracks;
 mod ui_pick;
 mod vault;
+mod weekly_review;
