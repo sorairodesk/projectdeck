@@ -288,7 +288,10 @@ async fn an_in_progress_track_without_a_live_session_is_flagged() {
     work.updated_at = Some(at(T0));
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
     let agent = card_of(&h.state().await, 1).display.agent;
-    assert_eq!(agent.label, "作業中だが、動いているセッションがない");
+    assert_eq!(
+        agent.label,
+        "作業中だが、この作業に紐づいたセッションがない"
+    );
     assert_eq!(agent.tone, CardTone::Failed);
 
     // 作業が済んだ（つないだ PR が merge された）なら、警告しない。

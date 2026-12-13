@@ -756,6 +756,9 @@ fn ci_badge(state: CiState) -> CardBadge {
 /// カードに出す Agent の状態。`activity` がなければ「Agent 未着手」。`fresh` が偽（観測がないか古い）の
 /// ときは、状態を事実として出さない。判断待ちがあれば、状態によらず待ちの色にする。
 ///
+/// 紐づいたセッションだけを見るので、Agent の一覧に同じ企画の別のセッションが動いていても出る。文でそれと
+/// 分かるようにする（#334）。
+///
 /// `stalled` は、作業中の列なのに動いているセッションがないこと。セッションがない、または終わった・
 /// 失敗したと分かっているときは、作業が止まっていると文と色で示す（観測が古い `Done`・`Failed` は未確認のまま）。
 fn agent_badge(
@@ -767,9 +770,17 @@ fn agent_badge(
     use SessionState::*;
     if stalled && !waiting {
         match activity {
-            None => return badge("作業中だが、動いているセッションがない", CardTone::Failed),
+            None => {
+                return badge(
+                    "作業中だが、この作業に紐づいたセッションがない",
+                    CardTone::Failed,
+                );
+            }
             Some(Done | Failed) if fresh => {
-                return badge("作業中だが、セッションが終わっている", CardTone::Failed);
+                return badge(
+                    "作業中だが、紐づいたセッションが終わっている",
+                    CardTone::Failed,
+                );
             }
             _ => {}
         }
@@ -1044,13 +1055,13 @@ mod tests {
         // セッションがない。
         assert_eq!(
             agent_badge(None, false, false, true),
-            warn("作業中だが、動いているセッションがない")
+            warn("作業中だが、この作業に紐づいたセッションがない")
         );
         // 終わった・失敗したセッションだけ（観測が新しいとき）。
         for ended in [SessionState::Done, SessionState::Failed] {
             assert_eq!(
                 agent_badge(Some(ended), true, false, true),
-                warn("作業中だが、セッションが終わっている")
+                warn("作業中だが、紐づいたセッションが終わっている")
             );
         }
         // 観測が古ければ、終わったと言い切らない。判断待ちがあれば待ちの色を優先する。
