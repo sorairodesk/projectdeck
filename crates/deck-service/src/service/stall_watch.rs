@@ -51,12 +51,16 @@
 //!      [`LEFT_STALL_SECS`] 秒より前の知らせは、dot に知らせ直す（止まっていた間に、dot が知らないまま
 //!      利用者へ知らせないため）。
 //!
+//! 5. **サブエージェントの詰まり**（#98）：作業中の作業セッションと dot の中で、終わっていないサブエージェントが
+//!    動かない、長すぎる、トークンを使いすぎている（`subagent_watch.rs`）。dot には知らせず、すぐ利用者に
+//!    知らせる（止めると作業が失われるので、止めるかは利用者が決める）。サブエージェントが終われば解ける。
+//!
 //! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
 //! 止まった dot を起こすため。
 //!
 //! # 知らせ方と上限
 //!
-//! - 利用者への知らせは、企画と種類（上の 1〜4）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//! - 利用者への知らせは、企画と種類（上の 1〜5）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
 //!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
 //! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
 //!   止まれば、また知らせる。
@@ -76,9 +80,9 @@ use std::path::{Path, PathBuf};
 
 use deck_api::{
     AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
-    AttentionResolved, AttentionStatus, CiState, Column, DeckEvent, GitHubItem, IssueNumber,
-    Ownership, PrRef, PrState, ProjectId, SessionId, SessionRole, SessionState, TimeoutDefault,
-    Timestamp, Track, TrackId, TrackItem, WorkRef,
+    AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
+    IssueNumber, Ownership, PrRef, PrState, ProjectId, SessionId, SessionRole, SessionState,
+    TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 
@@ -89,7 +93,7 @@ use super::dot_workers::WORKER_NOTICE;
 use super::dot_writes::{same_repo, starts_without_approval};
 use super::moved::MovedMemo;
 use super::todo_notice::BUSY_LIMIT;
-use super::{Service, dot_questions, is_ended, lock, track_order, tracks};
+use super::{Service, dot_questions, is_ended, lock, subagent_watch, track_order, tracks};
 use crate::coordinator::coordinator_id;
 
 /// 見張りの間隔（5分）。定期の処理（10秒おき）から呼び、この間隔より詰めない。
@@ -129,14 +133,16 @@ pub(crate) enum StallKind {
     Session,
     Pr,
     Left,
+    Subagent,
 }
 
 impl StallKind {
-    const ALL: [StallKind; 4] = [
+    const ALL: [StallKind; 5] = [
         StallKind::Todo,
         StallKind::Session,
         StallKind::Pr,
         StallKind::Left,
+        StallKind::Subagent,
     ];
 
     fn name(self) -> &'static str {
@@ -145,6 +151,7 @@ impl StallKind {
             StallKind::Session => "session",
             StallKind::Pr => "pr",
             StallKind::Left => "left",
+            StallKind::Subagent => "subagent",
         }
     }
 
@@ -156,6 +163,9 @@ impl StallKind {
             }
             StallKind::Pr => "CI が通ったまま merge されずに止まっている PR があります。",
             StallKind::Left => "作業中の列にあるのに、作業が動いていない Track があります。",
+            StallKind::Subagent => {
+                "セッションの中のサブエージェントが、止まっているか、長く動きすぎているか、トークンを使いすぎています。"
+            }
         }
     }
 
@@ -247,6 +257,9 @@ pub(crate) struct StallWatch {
     rounds: u32,
     /// 前の見張りで、dot が利用者に聞いているので待った Track（メモリだけ。看板のカードで赤くしない）。
     asking: HashSet<TrackId>,
+    /// セッションを最後に権限・入力の待ちか起こす順番待ちで見た時刻（UNIX 時刻のミリ秒、メモリだけ）。
+    /// サブエージェントの無活動を、待っていた間を除いて数えるため。
+    paused: HashMap<SessionId, i64>,
 }
 
 impl StallWatch {
@@ -963,6 +976,43 @@ fn parse_id(id: &AttentionId) -> Option<(StallKind, ProjectId)> {
     Some((kind, ProjectId(project.to_owned())))
 }
 
+/// セッションが紐づいている企画（最初に見つかった紐づけ）。
+fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
+    let track_projects: HashMap<&TrackId, &ProjectId> =
+        state.tracks.iter().map(|t| (&t.id, &t.project)).collect();
+    let mut map = HashMap::new();
+    for binding in &state.bindings {
+        let project = match &binding.target {
+            BindingTarget::Project(project) => Some(project.clone()),
+            BindingTarget::Work(work) => Some(work.project.clone()),
+            BindingTarget::Track(track) => track_projects.get(track).map(|p| (*p).clone()),
+        };
+        if let Some(project) = project {
+            map.entry(binding.session.clone()).or_insert(project);
+        }
+    }
+    map
+}
+
+/// セッションが紐づいている Track の題（最初に見つかった紐づけ）。
+fn session_titles(state: &StoredState) -> HashMap<SessionId, String> {
+    let titles: HashMap<&TrackId, &str> = state
+        .tracks
+        .iter()
+        .map(|t| (&t.id, t.title.as_str()))
+        .collect();
+    let mut map = HashMap::new();
+    for binding in &state.bindings {
+        if let BindingTarget::Track(track) = &binding.target
+            && let Some(title) = titles.get(track)
+        {
+            map.entry(binding.session.clone())
+                .or_insert_with(|| format!("「{title}」"));
+        }
+    }
+    map
+}
+
 /// 判断待ちの問い。
 fn ask_text(kind: StallKind, stalls: &[&Stall]) -> String {
     let mut lines = vec![kind.heading().to_owned()];
@@ -1041,11 +1091,12 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
         };
-        let (plan, left) = {
+        let (mut plan, left) = {
             let mut watch = lock(&self.stall_watch);
             let plan = watch.plan(&state, now, &inputs);
             (plan, watch.left_behind(now))
         };
+        self.add_subagent_stalls(&state, now, &mut plan);
         // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
         *lock(&self.left_tracks) = left;
         if !plan.renotice.is_empty() {
@@ -1064,6 +1115,167 @@ impl Service {
         }
         self.report_stalls(&state, &plan, now);
         Ok(())
+    }
+
+    /// サブエージェントの詰まり・無活動・使いすぎ（`subagent_watch.rs`）を、止まりに足す（#98）。
+    /// 実行の記録を読めなければ、知らせた印をそのまま残す（読めないだけで解けたことにしない）。
+    fn add_subagent_stalls(&self, state: &StoredState, now: Timestamp, plan: &mut Plan) {
+        let now_ms = now.unix_secs() * 1000;
+        let resumed = {
+            let mut watch = lock(&self.stall_watch);
+            let paused = &mut watch.paused;
+            paused.retain(|id, _| {
+                state
+                    .sessions
+                    .iter()
+                    .any(|s| &s.id == id && !is_ended(s.state))
+            });
+            for session in &state.sessions {
+                if matches!(
+                    session.state,
+                    SessionState::WaitingPermission
+                        | SessionState::WaitingInput
+                        | SessionState::Queued
+                ) {
+                    paused.insert(session.id.clone(), now_ms);
+                }
+            }
+            paused.clone()
+        };
+        match self.subagent_stalls(state, now_ms, &resumed) {
+            Ok(stalls) => plan.stalls.extend(stalls),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 止まりの見張り: サブエージェントの記録を読めない: {error}"
+                );
+                let watch = lock(&self.stall_watch);
+                for key in watch
+                    .file
+                    .reported
+                    .iter()
+                    .filter(|key| key.starts_with(subagent_watch::KEY_PREFIX))
+                {
+                    if let Some(project) = subagent_watch::key_project(key) {
+                        plan.held.push((project, StallKind::Subagent, key.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 作業中（ターンの途中）の作業セッションと dot の、終わっていないサブエージェントの止まり。
+    /// サブエージェントが動いているセッションだけを、1つずつ読む（読むたびにロックを取り直す）。
+    fn subagent_stalls(
+        &self,
+        state: &StoredState,
+        now_ms: i64,
+        resumed: &HashMap<SessionId, i64>,
+    ) -> Result<Vec<Stall>, StoreError> {
+        let working: Vec<SessionId> = state
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.state == SessionState::Working
+                    && matches!(s.role, Some(SessionRole::Work | SessionRole::Coordinator))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if working.is_empty() {
+            return Ok(Vec::new());
+        }
+        let running = |kind: deck_api::SpanKind| -> Result<Vec<deck_api::TraceSpan>, StoreError> {
+            lock(&self.inner).store.find_spans(&deck_store::SpanFilter {
+                sessions: Some(working.clone()),
+                kind: Some(kind),
+                status: Some(deck_api::SpanStatus::Running),
+                min_ms: 0,
+                since_ms: now_ms - subagent_watch::LOOKBACK_SECS * 1000,
+                now_ms,
+                limit: subagent_watch::MAX_RUNNING,
+            })
+        };
+        let open_turns: HashSet<String> = running(deck_api::SpanKind::Turn)?
+            .into_iter()
+            .map(|span| span.span_id)
+            .collect();
+        // サブエージェントが動いているセッションと、いちばん早く始まったサブエージェントの時刻。終わった
+        // ターンに残ったものは数えない（読む範囲を古くに広げないため）。
+        let mut since: BTreeMap<SessionId, i64> = BTreeMap::new();
+        for span in running(deck_api::SpanKind::Tool)? {
+            if !subagent_watch::is_subagent(&span)
+                || span
+                    .turn_id
+                    .as_ref()
+                    .is_some_and(|turn| !open_turns.contains(&turn.0))
+            {
+                continue;
+            }
+            let start = since.entry(span.session.clone()).or_insert(span.started_ms);
+            *start = (*start).min(span.started_ms);
+        }
+        let mut findings = Vec::new();
+        for (session, since_ms) in since {
+            let spans = lock(&self.inner)
+                .store
+                .find_spans(&deck_store::SpanFilter {
+                    sessions: Some(vec![session.clone()]),
+                    kind: None,
+                    status: None,
+                    min_ms: 0,
+                    since_ms,
+                    now_ms,
+                    limit: subagent_watch::MAX_SPANS,
+                })?;
+            findings.extend(subagent_watch::find(
+                subagent_watch::Read {
+                    spans: &spans,
+                    complete: spans.len() < subagent_watch::MAX_SPANS as usize,
+                    resumed_ms: resumed.get(&session).copied(),
+                    open_turns: &open_turns,
+                },
+                now_ms,
+            ));
+        }
+        let projects = session_projects(state);
+        let titles = session_titles(state);
+        let mut seen = HashSet::new();
+        Ok(findings
+            .into_iter()
+            .filter_map(|finding| {
+                let project = projects.get(&finding.session)?.clone();
+                let key = finding.key(&project);
+                if !seen.insert(key.clone()) {
+                    return None;
+                }
+                let session = state.sessions.iter().find(|s| s.id == finding.session)?;
+                let who = titles
+                    .get(&finding.session)
+                    .cloned()
+                    .or_else(|| session.name.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "セッション {}",
+                            finding.session.0.chars().take(8).collect::<String>()
+                        )
+                    });
+                let work = state
+                    .bindings
+                    .iter()
+                    .filter(|b| b.session == finding.session)
+                    .find_map(|b| match &b.target {
+                        BindingTarget::Work(work) => Some(work.clone()),
+                        _ => None,
+                    });
+                Some(Stall {
+                    key,
+                    project,
+                    kind: StallKind::Subagent,
+                    line: finding.line(&who),
+                    work,
+                    session: Some(finding.session.clone()),
+                })
+            })
+            .collect())
     }
 
     /// 止まりを企画と種類ごとの判断待ちで知らせ、解けた種類の判断待ちを失効させる。
