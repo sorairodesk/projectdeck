@@ -1,7 +1,15 @@
 //! 稼働状況の画面の「Claude の利用枠（5時間）」の値（`HostStatus::claude_usage`、#99）。
 //! 出す文と棒の長さをここで作り、画面（`view::host_load`）は描くだけにする。ブラウザなしで試験できる。
+//!
+//! 金額（#526）は API の単価に直した目安で、サブスクリプションで払う額ではない。内訳は Track・
+//! セッション・モデルごとに出す（[`usage_shares`]）。
 
-use deck_api::{ClaudeUsage, ClaudeUsageBlock, Timestamp};
+use std::collections::HashMap;
+
+use deck_api::{
+    ClaudeUsage, ClaudeUsageBlock, ClaudeUsageBreakdown, ClaudeUsageShare, ClaudeUsageShareKind,
+    ProjectId, Timestamp, TrackId,
+};
 
 /// 見込みが目安のこの百分率以上なら、注意の色にする。
 pub const WARN_PERCENT: i64 = 100;
@@ -54,6 +62,8 @@ pub struct FinishedRow {
     /// 「12/13 1:00〜6:00」。
     pub window: String,
     pub total: String,
+    /// 金額の目安（「$18.42」）。
+    pub cost: String,
     pub requests: String,
     /// 目安（最大）にしたブロック。
     pub largest: bool,
@@ -86,6 +96,7 @@ pub fn usage_panel(usage: &ClaudeUsage, now: Timestamp, offset_secs: i64) -> Usa
                 key: block.started_at.unix_secs().to_string(),
                 window: window(block, offset_secs),
                 total: tokens(total),
+                cost: cost_with_unpriced(block.cost_micro_usd, block.unpriced_requests),
                 requests: format!("{}回", grouped(i64::from(block.requests))),
                 largest,
             }
@@ -133,6 +144,20 @@ fn current_block(
         };
         facts.push(("終わりの見込み", value));
     }
+    let projected_cost = block
+        .projected_cost_micro_usd
+        .map(|projected| format!("（終わりの見込み {}）", usd(projected)))
+        .unwrap_or_default();
+    facts.push((
+        "金額の目安",
+        format!("{}{projected_cost}", usd(block.cost_micro_usd)),
+    ));
+    if block.unpriced_requests > 0 {
+        facts.push((
+            "単価の分からない応答",
+            format!("{}回", grouped(i64::from(block.unpriced_requests))),
+        ));
+    }
     facts.push(("応答", format!("{}回", grouped(i64::from(block.requests)))));
     if !block.models.is_empty() {
         facts.push(("モデル", block.models.join("・")));
@@ -177,6 +202,242 @@ fn permille(part: i64, whole: i64) -> u32 {
     }
     let value = part.max(0).saturating_mul(1000) / whole;
     u32::try_from(value.min(1000)).unwrap_or(1000)
+}
+
+/// 内訳の範囲。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareScope {
+    /// いまの5時間のブロック。
+    Current,
+    /// 数えた範囲（直近3日）。
+    Range,
+}
+
+/// 内訳の欄に出すもの。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageShares {
+    /// 合計の1行（「$18.42・2,370万トークン・1,284回」）。
+    pub total: String,
+    pub by_track: Vec<ShareRow>,
+    pub by_session: Vec<ShareRow>,
+    pub by_model: Vec<ShareRow>,
+}
+
+/// 内訳の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareRow {
+    pub key: String,
+    pub label: String,
+    /// 名前の後ろに小さく出す文（企画の名前など）。
+    pub sub: Option<String>,
+    pub cost: String,
+    pub tokens: String,
+    pub requests: String,
+    /// 合計に占める割合（千分率）。金額がなければトークン数で比べる。
+    pub share: u32,
+    /// Deck の外・ほか・Track なしなど、まとめた行。
+    pub muted: bool,
+}
+
+/// 内訳を作る。`scope` の内訳がなければ（いまのブロックがない）`None`。
+pub fn usage_shares(
+    usage: &ClaudeUsage,
+    scope: ShareScope,
+    tracks: &HashMap<TrackId, String>,
+    projects: &HashMap<ProjectId, String>,
+) -> Option<UsageShares> {
+    let breakdown = match scope {
+        ShareScope::Current => usage.current.as_ref()?.breakdown.as_ref()?,
+        ShareScope::Range => &usage.range,
+    };
+    if breakdown.requests == 0 {
+        return None;
+    }
+    let by_cost = breakdown.cost_micro_usd > 0;
+    let row =
+        |key: String, label: String, sub: Option<String>, part: &Part, muted: bool| ShareRow {
+            key,
+            label,
+            sub,
+            cost: cost_with_unpriced(part.cost, part.unpriced),
+            tokens: tokens(part.tokens),
+            requests: format!("{}回", grouped(i64::from(part.requests))),
+            share: if by_cost {
+                permille(part.cost, breakdown.cost_micro_usd)
+            } else {
+                permille(part.tokens, breakdown.tokens.total())
+            },
+            muted,
+        };
+
+    let by_model = breakdown
+        .by_model
+        .iter()
+        .map(|share| {
+            row(
+                format!("model-{}", share.label),
+                share.label.clone(),
+                None,
+                &Part::of(share),
+                false,
+            )
+        })
+        .collect();
+
+    let by_session = breakdown
+        .by_session
+        .iter()
+        .enumerate()
+        .map(|(index, share)| {
+            let key = share
+                .session
+                .as_ref()
+                .map_or_else(|| format!("other-{index}"), |id| id.0.clone());
+            let sub = match (&share.track, &share.project) {
+                (Some(track), _) => Some(track_name(track, tracks)),
+                (None, Some(project)) => Some(
+                    projects
+                        .get(project)
+                        .cloned()
+                        .unwrap_or_else(|| project.0.clone()),
+                ),
+                (None, None) => None,
+            };
+            let muted = share.kind != ClaudeUsageShareKind::Session;
+            row(key, share.label.clone(), sub, &Part::of(share), muted)
+        })
+        .collect();
+
+    Some(UsageShares {
+        total: format!(
+            "{}・{}トークン・{}回",
+            cost_with_unpriced(breakdown.cost_micro_usd, breakdown.unpriced_requests),
+            tokens(breakdown.tokens.total()),
+            grouped(i64::from(breakdown.requests))
+        ),
+        by_track: track_rows(breakdown, tracks, projects)
+            .into_iter()
+            .map(|(key, label, sub, part, muted)| row(key, label, sub, &part, muted))
+            .collect(),
+        by_session,
+        by_model,
+    })
+}
+
+/// 行の合計。
+#[derive(Default)]
+struct Part {
+    cost: i64,
+    tokens: i64,
+    requests: u32,
+    unpriced: u32,
+}
+
+impl Part {
+    fn of(share: &ClaudeUsageShare) -> Self {
+        Self {
+            cost: share.cost_micro_usd,
+            tokens: share.tokens.total(),
+            requests: share.requests,
+            unpriced: share.unpriced_requests,
+        }
+    }
+
+    fn add(&mut self, share: &ClaudeUsageShare) {
+        self.cost = self.cost.saturating_add(share.cost_micro_usd);
+        self.tokens = self.tokens.saturating_add(share.tokens.total());
+        self.requests = self.requests.saturating_add(share.requests);
+        self.unpriced = self.unpriced.saturating_add(share.unpriced_requests);
+    }
+}
+
+/// セッションの行を Track ごとにまとめる。Track の行は金額の多い順、その後ろに「Track なし」
+/// 「ほかのセッション」「Deck の外」を置く。
+fn track_rows(
+    breakdown: &ClaudeUsageBreakdown,
+    tracks: &HashMap<TrackId, String>,
+    projects: &HashMap<ProjectId, String>,
+) -> Vec<(String, String, Option<String>, Part, bool)> {
+    let mut by_track: HashMap<&TrackId, (Part, Option<&ProjectId>)> = HashMap::new();
+    let mut no_track = Part::default();
+    let mut rest = Part::default();
+    let mut outside = Part::default();
+    for share in &breakdown.by_session {
+        match (share.kind, &share.track) {
+            (ClaudeUsageShareKind::Session, Some(track)) => {
+                let entry = by_track.entry(track).or_default();
+                entry.0.add(share);
+                entry.1 = entry.1.or(share.project.as_ref());
+            }
+            (ClaudeUsageShareKind::Session, None) => no_track.add(share),
+            (ClaudeUsageShareKind::Outside, _) => outside.add(share),
+            _ => rest.add(share),
+        }
+    }
+    let mut rows: Vec<(String, String, Option<String>, Part, bool)> = by_track
+        .into_iter()
+        .map(|(track, (part, project))| {
+            let sub = project.map(|project| {
+                projects
+                    .get(project)
+                    .cloned()
+                    .unwrap_or_else(|| project.0.clone())
+            });
+            (track.0.clone(), track_name(track, tracks), sub, part, false)
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.3.cost
+            .cmp(&a.3.cost)
+            .then_with(|| b.3.tokens.cmp(&a.3.tokens))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    for (key, label, part) in [
+        ("no-track", "Track なし", no_track),
+        ("rest", "ほかのセッション", rest),
+        ("outside", "Deck の外", outside),
+    ] {
+        if part.requests > 0 {
+            rows.push((key.to_owned(), label.to_owned(), None, part, true));
+        }
+    }
+    rows
+}
+
+fn track_name(track: &TrackId, tracks: &HashMap<TrackId, String>) -> String {
+    tracks
+        .get(track)
+        .cloned()
+        .unwrap_or_else(|| "（消えた Track）".to_owned())
+}
+
+/// 100万分の1ドルを「$18.42」にする。$1,000 からはドルまで（「$1,235」）。1セント未満で 0 でなければ「$0.01 未満」。
+pub fn usd(micro: i64) -> String {
+    let micro = micro.max(0);
+    if micro == 0 {
+        return "$0".to_owned();
+    }
+    let cents = (micro + 5_000) / 10_000;
+    if cents == 0 {
+        return "$0.01 未満".to_owned();
+    }
+    if cents >= 100_000 {
+        return format!("${}", grouped((cents + 50) / 100));
+    }
+    format!("${}.{:02}", grouped(cents / 100), cents % 100)
+}
+
+/// 金額と、単価の分からない応答の数（「$18.42（単価不明 3回）」）。
+fn cost_with_unpriced(micro: i64, unpriced: u32) -> String {
+    if unpriced == 0 {
+        usd(micro)
+    } else {
+        format!(
+            "{}（単価不明 {}回）",
+            usd(micro),
+            grouped(i64::from(unpriced))
+        )
+    }
 }
 
 /// トークン数を「8,520」「2,370万」「1.25億」にする。
@@ -307,12 +568,16 @@ mod tests {
         );
         current.tokens_per_minute = Some(200_000);
         current.projected_tokens = Some(50_000_000);
-        let finished = block(
+        current.cost_micro_usd = 18_424_000;
+        current.projected_cost_micro_usd = Some(46_250_000);
+        current.unpriced_requests = 3;
+        let mut finished = block(
             "2026-12-12T19:00:00Z",
             "2026-12-13T00:00:00Z",
             "2026-12-12T23:58:00Z",
             39_990_000,
         );
+        finished.cost_micro_usd = 29_870_000;
         let usage = ClaudeUsage {
             counted_since: at("2026-12-10T03:00:00Z"),
             current: Some(current),
@@ -335,6 +600,8 @@ mod tests {
                 ("残り", "2時間31分（15:00 まで）".to_owned()),
                 ("速さ", "20万/分".to_owned()),
                 ("終わりの見込み", "5,000万（目安の 125%）".to_owned()),
+                ("金額の目安", "$18.42（終わりの見込み $46.25）".to_owned()),
+                ("単価の分からない応答", "3回".to_owned()),
                 ("応答", "1,284回".to_owned()),
                 ("モデル", "claude-a".to_owned()),
             ]
@@ -350,6 +617,7 @@ mod tests {
         assert_eq!(panel.finished.len(), 1);
         assert_eq!(panel.finished[0].window, "12/13 4:00〜9:00");
         assert_eq!(panel.finished[0].total, "4,000万");
+        assert_eq!(panel.finished[0].cost, "$29.87");
         assert!(panel.finished[0].largest);
     }
 
@@ -375,7 +643,8 @@ mod tests {
         assert_eq!((current.bar.used, current.bar.projected), (1000, 0));
         assert!(!current.warn);
         assert_eq!(current.facts[0], ("残り", "1分（6:00 まで）".to_owned()));
-        assert_eq!(current.facts[1].0, "応答");
+        assert_eq!(current.facts[1], ("金額の目安", "$0".to_owned()));
+        assert_eq!(current.facts[2].0, "応答");
         assert!(current.bar.label.ends_with("目安はまだありません"));
     }
 
@@ -402,5 +671,115 @@ mod tests {
         usage.finished.clear();
         let panel = usage_panel(&usage, at("2026-12-13T05:00:00Z"), JST);
         assert_eq!(panel.idle.as_deref(), Some("直近の3日は使っていません。"));
+    }
+
+    #[test]
+    fn formats_dollars() {
+        assert_eq!(usd(0), "$0");
+        assert_eq!(usd(-5), "$0");
+        assert_eq!(usd(4_000), "$0.01 未満");
+        assert_eq!(usd(5_000), "$0.01");
+        assert_eq!(usd(18_424_000), "$18.42");
+        assert_eq!(usd(999_994_000), "$999.99");
+        // $1,000 からはドルまで。
+        assert_eq!(usd(1_234_567_000), "$1,235");
+        assert_eq!(cost_with_unpriced(1_000_000, 2), "$1.00（単価不明 2回）");
+    }
+
+    fn share(
+        kind: ClaudeUsageShareKind,
+        label: &str,
+        session: Option<&str>,
+        track: Option<&str>,
+        cost: i64,
+    ) -> ClaudeUsageShare {
+        ClaudeUsageShare {
+            kind,
+            label: label.into(),
+            session: session.map(|id| deck_api::SessionId(id.into())),
+            project: Some(ProjectId("p".into())),
+            track: track.map(|id| TrackId(id.into())),
+            tokens: ClaudeTokens {
+                output: cost / 10,
+                ..ClaudeTokens::default()
+            },
+            cost_micro_usd: cost,
+            requests: 2,
+            unpriced_requests: 0,
+        }
+    }
+
+    #[test]
+    fn breaks_down_by_track_session_and_model() {
+        use ClaudeUsageShareKind::*;
+        let breakdown = ClaudeUsageBreakdown {
+            tokens: ClaudeTokens {
+                output: 10_000_000,
+                ..ClaudeTokens::default()
+            },
+            cost_micro_usd: 100_000_000,
+            requests: 10,
+            unpriced_requests: 1,
+            by_model: vec![share(Model, "claude-opus-5-5", None, None, 100_000_000)],
+            by_session: vec![
+                share(Session, "作業 a", Some("a"), Some("t1"), 40_000_000),
+                share(Session, "作業 b", Some("b"), Some("t2"), 25_000_000),
+                share(Session, "作業 c", Some("c"), Some("t1"), 15_000_000),
+                share(Session, "会話", Some("d"), None, 5_000_000),
+                share(Rest, "ほかの 2 セッション", None, None, 5_000_000),
+                share(Outside, "Deck の外", None, None, 10_000_000),
+            ],
+        };
+        let mut block = block(
+            "2026-12-13T01:00:00Z",
+            "2026-12-13T06:00:00Z",
+            "2026-12-13T03:00:00Z",
+            0,
+        );
+        block.breakdown = Some(breakdown.clone());
+        let usage = ClaudeUsage {
+            counted_since: at("2026-12-10T03:00:00Z"),
+            current: Some(block),
+            finished: vec![],
+            largest_finished_tokens: None,
+            range: ClaudeUsageBreakdown::default(),
+        };
+        let tracks = HashMap::from([(TrackId("t1".into()), "看板の同期".to_owned())]);
+        let projects = HashMap::from([(ProjectId("p".into()), "ProjectDeck".to_owned())]);
+        // 直近3日に使っていなければ出さない。
+        assert_eq!(
+            usage_shares(&usage, ShareScope::Range, &tracks, &projects),
+            None
+        );
+        let shares = usage_shares(&usage, ShareScope::Current, &tracks, &projects).unwrap();
+        assert_eq!(
+            shares.total,
+            "$100.00（単価不明 1回）・1,000万トークン・10回"
+        );
+        let tracks: Vec<_> = shares
+            .by_track
+            .iter()
+            .map(|row| (row.label.as_str(), row.cost.as_str(), row.share, row.muted))
+            .collect();
+        assert_eq!(
+            tracks,
+            vec![
+                ("看板の同期", "$55.00", 550, false),
+                ("（消えた Track）", "$25.00", 250, false),
+                ("Track なし", "$5.00", 50, true),
+                ("ほかのセッション", "$5.00", 50, true),
+                ("Deck の外", "$10.00", 100, true),
+            ]
+        );
+        assert_eq!(shares.by_track[0].sub.as_deref(), Some("ProjectDeck"));
+        assert_eq!(shares.by_track[0].requests, "4回");
+        assert_eq!(shares.by_session.len(), 6);
+        assert_eq!(shares.by_session[0].key, "a");
+        assert_eq!(shares.by_session[0].sub.as_deref(), Some("看板の同期"));
+        assert_eq!(shares.by_session[3].sub.as_deref(), Some("ProjectDeck"));
+        assert!(shares.by_session[5].muted);
+        assert_eq!(shares.by_model[0].label, "claude-opus-5-5");
+        assert_eq!(shares.by_model[0].share, 1000);
+        assert_eq!(shares.by_model[0].tokens, "1,000万");
     }
 }
