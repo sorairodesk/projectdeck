@@ -520,7 +520,12 @@ impl DeckStore for MemoryStore {
             if let DeckEvent::SessionUpdated(session) = &mut event {
                 session.started_at = Some(*next.started.entry(session.id.clone()).or_insert(at));
                 // 再起動のあとの扱いも、本物と同じく渡したときだけ変わり、ほかの版は前の扱いを持つ。
-                if let Some(handling) = &session.restart_handling {
+                if let Some(handling) = &session.restart_handling
+                    && next
+                        .restart_handlings
+                        .get(&session.id)
+                        .is_none_or(|latest| handling.at >= latest.at)
+                {
                     next.restart_handlings
                         .insert(session.id.clone(), handling.clone());
                 }

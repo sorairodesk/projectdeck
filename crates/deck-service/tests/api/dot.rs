@@ -4034,7 +4034,7 @@ async fn a_restart_records_how_each_worker_was_handled() {
             None,
         )
     };
-    let (busy, idle) = {
+    let (busy, idle, chat) = {
         let h = open();
         h.service.poll_works().unwrap();
         let create = CreateCoordinatorRequest {
@@ -4052,26 +4052,29 @@ async fn a_restart_records_how_each_worker_was_handled() {
             let reply = written(&app, "start_track_session", start).await;
             started.push(SessionId(reply["session"].as_str().unwrap().into()));
         }
+        started.push(h.start(SessionRole::Chat, "c1").await.session.id);
         // 1つはターンの途中、もう1つは手すきで止まる。HTTP の応答は作業フォルダを省くので、保存した
         // 状態から作る。
         let state = h.service.snapshot().unwrap();
-        let with_state = |id: &SessionId, to: SessionState| {
+        let with_state = |id: &SessionId, to: SessionState, role: SessionRole| {
             let mut s = state.sessions.iter().find(|s| &s.id == id).unwrap().clone();
             s.state = to;
             // 本物の起動と同じく、作業の役割を持つ（試験の runtime は役割を付けない）。
-            s.role = Some(SessionRole::Work);
+            s.role = Some(role);
             // 起こし直すには作業フォルダが要る（試験の作業フォルダは作られない）。
             s.cwd = Some(dir.path().to_string_lossy().into_owned());
             DeckEvent::SessionUpdated(s)
         };
         h.emit(vec![
-            with_state(&started[0], SessionState::Working),
-            with_state(&started[1], SessionState::Idle),
+            with_state(&started[0], SessionState::Working, SessionRole::Work),
+            with_state(&started[1], SessionState::Idle, SessionRole::Work),
+            // 作業でないセッションは、ターンの途中で止まっても扱いを残さない。
+            with_state(&started[2], SessionState::Working, SessionRole::Chat),
         ]);
         // 本物と同じく、止めるときにプロセスを閉じても、終わった記録にはしない。
         h.runtime.0.lock().unwrap().silent_start = true;
         h.service.shutdown();
-        (started[0].clone(), started[1].clone())
+        (started[0].clone(), started[1].clone(), started[2].clone())
     };
 
     let h = open();
@@ -4096,6 +4099,11 @@ async fn a_restart_records_how_each_worker_was_handled() {
     );
     let told = handling(&state, &idle).expect("手すきの作業を扱った");
     assert_eq!(told.action, RestartAction::DotNotified, "{}", told.reason);
+    assert_eq!(
+        handling(&state, &chat),
+        None,
+        "作業でないセッションは残さない"
+    );
 
     // 扱いを決めたあとに状態が変わっても、次の再起動まで残る。
     let mut later = state

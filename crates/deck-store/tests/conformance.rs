@@ -1820,7 +1820,12 @@ fn a_restart_handling_stays_until_a_newer_one_is_recorded() {
             .unwrap();
         a.restart_handling = Some(handling(RestartAction::Resumed, "続きを頼んだ", 40));
         store
-            .commit(at(40), vec![DeckEvent::SessionUpdated(a)])
+            .commit(at(40), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        // 前に読んだ古い扱いを渡しても、巻き戻らない。
+        a.restart_handling = Some(handling(RestartAction::DotNotified, "dot に知らせた", 20));
+        store
+            .commit(at(50), vec![DeckEvent::SessionUpdated(a)])
             .unwrap();
         let mut log = vec![store.state().unwrap().sessions[0].restart_handling.clone()];
         let EventsSince::Events(events) = events(store, 0, 100) else {
@@ -1841,7 +1846,14 @@ fn a_restart_handling_stays_until_a_newer_one_is_recorded() {
     let resumed = Some(handling(RestartAction::Resumed, "続きを頼んだ", 40));
     assert_eq!(
         log,
-        vec![resumed.clone(), None, notified.clone(), notified, resumed]
+        vec![
+            resumed.clone(),
+            None,
+            notified.clone(),
+            notified,
+            resumed.clone(),
+            resumed
+        ]
     );
 }
 
@@ -1869,4 +1881,43 @@ fn an_unknown_restart_action_reads_as_no_handling() {
     drop(c);
     let store = SqliteStore::open(location(dir.path())).unwrap();
     assert_eq!(store.state().unwrap().sessions[0].restart_handling, None);
+}
+
+/// 前の版（扱いの表を知らない V31 のコード）でも、扱いを足した保存先を読み書きでき、新しい版で開き直すと
+/// 扱いが残る（`docs/data-compat.md`）。
+#[test]
+fn the_previous_version_reads_and_writes_a_store_with_restart_handlings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+    a.restart_handling = Some(handling(
+        deck_api::RestartAction::Left,
+        "何もしなかった",
+        10,
+    ));
+    {
+        let mut store = SqliteStore::open(location(dir.path())).unwrap();
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+    }
+    {
+        let mut previous = SqliteStore::create_up_to_version(location(dir.path()), 31).unwrap();
+        assert_eq!(previous.state().unwrap().sessions.len(), 1);
+        a.state = SessionState::Working;
+        a.restart_handling = None;
+        previous
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+    }
+    let store = SqliteStore::open(location(dir.path())).unwrap();
+    let now = &store.state().unwrap().sessions[0];
+    assert_eq!(now.state, SessionState::Working);
+    assert_eq!(
+        now.restart_handling,
+        Some(handling(
+            deck_api::RestartAction::Left,
+            "何もしなかった",
+            10
+        ))
+    );
 }

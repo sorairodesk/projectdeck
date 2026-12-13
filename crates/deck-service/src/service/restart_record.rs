@@ -3,7 +3,7 @@
 //! 起動のあと（`report_interrupted_workers`）に、前のサービスが止まったときに残したセッションを、
 //! 続きを頼む・dot に知らせる・PR の知らせを待つ・利用者の判断待ちにする・何もしない、のどれかで扱う。
 //! 落ちたとき（止めるときの記録がない）は、次の起動（`forget_owned_processes`）で扱いを決める。
-//! どの扱いも、理由と時刻をつけてセッションの版に載せる（`AgentSession::restart_handling`）。保存先が
+//! 作業セッションのどの扱いも、理由と時刻をつけてセッションの版に載せる（`AgentSession::restart_handling`）。保存先が
 //! 次の扱いまで持つので、画面のセッション・Track と統括 dot の `deck_state` から読める。
 
 use deck_api::{RestartAction, RestartHandling};
@@ -55,8 +55,10 @@ pub(super) fn asked_to_restart(state: &StoredState, session: &SessionId) -> bool
 }
 
 impl Service {
-    /// 再起動のあとの扱いを、`session` の今の版に載せて記録する。セッションが見つからない・記録できない
-    /// ときはログに残すだけにする（扱い自体はもう済んでいる）。
+    /// 再起動のあとの扱いを、`session` の今の版に載せて記録する。作業セッションだけに残す（止めたときに
+    /// ターンの途中だった会話や dot のセッションも、同じ一覧で扱われるため）。セッションが見つからない・
+    /// 記録できないときはログに残すだけにする（扱い自体はもう済んでいる）。1件を読む道がないので状態を
+    /// 読むが、起動のあとに止まったセッションの数だけなので重くない。
     pub(super) fn record_restart_handling(
         &self,
         session: &SessionId,
@@ -70,7 +72,7 @@ impl Service {
             .state()
             .ok()
             .and_then(|state| state.sessions.into_iter().find(|s| &s.id == session));
-        let Some(mut current) = current else {
+        let Some(mut current) = current.filter(|s| s.role == Some(SessionRole::Work)) else {
             return;
         };
         handled(&mut current, now, action, reason);

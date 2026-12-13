@@ -625,9 +625,10 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	/// 再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の
 	/// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
 	public let started_at: Date?
-	/// サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（いちばん新しい
-	/// 再起動の分）。保存先が記録から埋めるので、記録するときは扱いを決めたときだけ渡し、ほかのときに
-	/// 渡した値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
+	/// サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（最後に扱いを決めた
+	/// 再起動の分。そのあとの再起動で扱わなかったセッションには前の扱いが残るので、時期は `at` で見る）。
+	/// 保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い
+	/// 値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
 	public let restart_handling: RestartHandling?
 
 	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?) {

@@ -1300,10 +1300,11 @@ impl Service {
             if matches!(before.ownership, Ownership::Owned(_)) {
                 continue;
             }
-            // 観測の時刻と、保存先が埋める開始時刻は比べない（見つけた一覧には開始時刻がない）。
+            // 観測の時刻と、保存先が埋める開始時刻・再起動のあとの扱いは比べない（見つけた一覧にはない）。
             let mut same_time = session.clone();
             same_time.observed = before.observed.clone();
             same_time.started_at = before.started_at;
+            same_time.restart_handling = before.restart_handling.clone();
             if &same_time != before {
                 self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
             } else if let Some(observation) = session.observed
