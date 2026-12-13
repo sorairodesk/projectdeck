@@ -23,7 +23,7 @@ const DEFAULT_HOLD_DAYS: i64 = 14;
 const MAX_HOLD_DAYS: i64 = 2 * 366;
 
 /// 今から `days` 日後の、ブラウザの時間帯での日付の入力の値。
-fn day_after(days: i64) -> String {
+pub(crate) fn day_after(days: i64) -> String {
     let today = now();
     let at = Timestamp::from_unix_secs(today.unix_secs() + days * 86_400).unwrap_or(today);
     let day = local_date(at);
@@ -32,7 +32,7 @@ fn day_after(days: i64) -> String {
 
 /// 日付の入力の値を、ブラウザの時間帯でのその日の 0 時にする。夏時間のある時間帯でも、その日の時差で
 /// 決まる。読めなければ `None`。
-fn day_start(value: &str) -> Option<Timestamp> {
+pub(crate) fn day_start(value: &str) -> Option<Timestamp> {
     let (y, m, d) = cards::parse_day(value)?;
     let midnight = Date::new_with_year_month_day(y, m as i32 - 1, d as i32);
     Timestamp::from_unix_secs((midnight.get_time() / 1000.0).floor() as i64)

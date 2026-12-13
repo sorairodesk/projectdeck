@@ -41,3 +41,15 @@ a.work-body:hover { text-decoration: none; }
 .idea-triage input[type="date"] { font: inherit; }
 .idea-triage button.idea-decline-confirm,
 .idea-triage button.idea-decline-confirm:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
+
+/* Idea を1枚ずつ見る画面（#163）。看板の上に重ね、カードは大きく1枚だけ出す */
+.idea-swipe { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-6) var(--space-6) calc(var(--space-6) + env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain; background: var(--surface-center); }
+.idea-swipe-head { display: flex; align-items: center; gap: var(--space-4); }
+.idea-swipe-head strong { flex: 1 1 auto; }
+.idea-swipe:focus { outline: none; }
+.idea-swipe-card { display: flex; flex-direction: column; gap: var(--space-4); width: 100%; max-width: 46rem; margin: 0 auto; touch-action: none; user-select: none; }
+.idea-swipe-card .work-title { font-size: var(--text-lg); }
+.idea-swipe-review { max-height: 50vh; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; user-select: text; }
+.idea-swipe-actions { justify-content: center; }
+.idea-swipe-empty { text-align: center; }
+.idea-swipe-pending { display: flex; align-items: center; justify-content: center; gap: var(--space-4); color: var(--danger); }

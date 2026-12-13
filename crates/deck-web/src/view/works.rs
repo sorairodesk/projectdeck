@@ -14,6 +14,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
+use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
 use crate::view::minute;
@@ -295,7 +296,15 @@ fn WorkColumn(
                 class=column_class(column)
                 count=Signal::derive(move || tracks.with(Vec::len))
             />
-            {selected.map(|selected| view! { <AdoptBar selected=selected /> })}
+            {selected.map(|selected| {
+                let project = project.clone();
+                view! {
+                    <AdoptBar selected=selected />
+                    <div class="adopt-bar">
+                        <IdeaSwipeEntry shared=shared project=project />
+                    </div>
+                }
+            })}
             <ul class="work-cards">
                 <For
                     each=move || tracks.get()
