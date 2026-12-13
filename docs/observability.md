@@ -9,6 +9,7 @@
 | [費用の目安](#費用の目安526) | 5時間の枠ごと・モデルごと・セッションごとの金額 | 稼働状況の「Claude の利用枠（5時間）」、`GET /v2/host-status` | 数えるだけで保存しない |
 | [失敗の記録](#失敗の記録150) | 作業の PR の CI の失敗、レビューの差し戻し、キューでの停止、衝突 | 全体の流れの「週の振り返り」、ファイルそのもの | `<data_dir>/incidents.jsonl` |
 | [MCP の呼び出しの履歴](#mcp-の呼び出しの履歴244) | bot・Duet・クラウドのエージェントが、いつ・どの道具を・どんな引数で呼び、どうなったか | 稼働状況の「MCP の呼び出し」、`GET /v2/mcp-calls` | `<data_dir>/mcp-calls.jsonl` |
+| [ターミナルから見る](#ターミナルから見る267) | 開いている判断待ちと Track の状態（答えることもできる） | `deck-cli attention`・`deck-cli track` | 読むだけ（画面と同じ API） |
 | [止まりの見張り](#止まりの見張り38698) | 始まらない Todo、失敗で終わったセッション、止まった PR、取り残された作業、詰まったサブエージェント | 判断待ち（携帯にも通知）、看板のカードの赤い札 | dot の記憶のフォルダの `stall_watch.json` |
 
 どれも、プロンプト・コマンド・出力の中身は持ちません。持つのは時刻・長さ・数・名前・失敗の種類と、MCP の呼び出しの伏せて切った引数の要約だけです。
@@ -121,6 +122,23 @@ Deck の MCP の窓口で呼ばれた道具（`tools/call`）を、1回ずつ `<
 - `GET /v2/mcp-calls?server=&caller=&tool=&failed=&limit=&before=` は新しい順に返します（既定 100 件、上限 500 件）。続きは応答の `next_before` を `before` に入れて取ります。絞り込みはすべて AND です。
 
 道具ごとに使ってよい範囲を決めて守らせるのは、#244 の次の段です。
+
+## ターミナルから見る（#267）
+
+`crates/deck-cli/src/attention.rs`・`crates/deck-cli/src/track.rs`。
+
+画面を開かなくても、判断待ちと Track の状態を `deck-cli` で見られます。止まりの見張りが開いた判断待ちも、ここに並びます。使うのは画面と同じ API（`GET /v2/state`、`POST /v2/attention/{id}/answer`）だけです。
+
+```sh
+deck-cli attention list [--project <企画のID>]          # 開いている判断待ちを、答えるコマンドの例つきで
+deck-cli attention answer --id <ID> --choice recommended  # 推す選択肢で答える
+deck-cli track list [--project <企画のID>] [--column <列>]  # 看板のカードを列の順に（既定は done 以外）
+deck-cli track show --id <Track の ID>                    # 判断待ちの数、PR と CI、区画、セッション
+```
+
+- 答えは `--choice <番号>`・`--choice recommended`・`--text`・`--allow once|always`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
+- どれも `--json` を付けると API の型をそのまま出します。
+- 送り先は `--server` か環境変数 `PROJECT_DECK_URL`（省くと `http://127.0.0.1:18765`）です。サービスが API のトークンを使っているときは、トークンを書いたファイルを環境変数 `PROJECT_DECK_TOKEN_FILE` で渡します。
 
 ## 止まりの見張り（#386・#98）
 
