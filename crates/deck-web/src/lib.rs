@@ -43,6 +43,7 @@ pub mod outbox;
 pub mod overnight;
 pub mod palette;
 pub mod perf;
+pub mod perf_budget;
 pub mod pin;
 pub mod pulse;
 pub mod quick_reply;

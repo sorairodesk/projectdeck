@@ -86,13 +86,17 @@ pub fn install() {
     wait_until_ready(run, PerfOp::Startup, 0.0);
 }
 
-/// 画面を移った。移る前（行き先の信号を変える前）に呼ぶ。
-pub fn page_opened(op: PerfOp) {
+/// 画面を移った。移る前（行き先の信号を変える前）に呼ぶ。`None`（測らない画面）でも、前の画面の
+/// 測りは止める。
+pub fn page_opened(op: Option<PerfOp>) {
     let start = now();
     let run = PAGE_RUN.with(|run| {
         run.set(run.get() + 1);
         run.get()
     });
+    let Some(op) = op else {
+        return;
+    };
     // 行き先を変えたあとの描画を待ってから、読み込み中の数を見始める。
     next_frame(move || wait_until_ready(run, op, start));
 }
