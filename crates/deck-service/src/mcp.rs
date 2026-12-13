@@ -306,7 +306,7 @@ fn tools() -> Value {
         },
         {
             "name": "start_track_session",
-            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track の PR が merge か close されたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
+            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {

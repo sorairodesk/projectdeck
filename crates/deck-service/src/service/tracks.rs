@@ -700,7 +700,7 @@ fn track_card(
         open_attention,
         pr,
         sort_key: sort_key(track, open_attention > 0, updated),
-        lane_lock: lane_lock::card_lock(track, state, holders),
+        lane_lock: lane_lock::card_lock(track, holders),
         sessions: card_sessions(track, state),
         track: track.clone(),
     }
