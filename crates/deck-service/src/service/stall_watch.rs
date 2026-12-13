@@ -245,6 +245,8 @@ pub(crate) struct StallWatch {
     moved: MovedMemo,
     /// 起動してから見張った回数（メモリだけ）。
     rounds: u32,
+    /// 前の見張りで、dot が利用者に聞いているので待った Track（メモリだけ。看板のカードで赤くしない）。
+    asking: HashSet<TrackId>,
 }
 
 impl StallWatch {
@@ -296,12 +298,15 @@ impl StallWatch {
     }
 
     /// 作業中の列にあるのに、作業が [`LEFT_NOTICE_SECS`] 秒より長く動いていない Track（看板のカードで
-    /// 赤く出す）。続ける人を待っている間（dot が手いっぱい）も含む。
+    /// 赤く出す）。続ける人を待っている間（dot が手いっぱい）も含む。dot が利用者に聞いて待っている
+    /// Track は除く（判断待ちで止まっているので、作業が止まったとは言わない）。
     pub(crate) fn left_behind(&self, now: Timestamp) -> BTreeSet<TrackId> {
         self.file
             .left
             .iter()
-            .filter(|(_, first)| first.secs_until(now) >= LEFT_NOTICE_SECS)
+            .filter(|(id, first)| {
+                first.secs_until(now) >= LEFT_NOTICE_SECS && !self.asking.contains(*id)
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -577,6 +582,7 @@ impl StallWatch {
         // 残す（dot が再開してもまた止まるのを繰り返すとき、知らせ直さずに利用者へ知らせるため）。
         let mut counting: HashSet<TrackId> = HashSet::new();
         let mut told: HashSet<TrackId> = HashSet::new();
+        let mut asking: HashSet<TrackId> = HashSet::new();
         for track in state
             .tracks
             .iter()
@@ -634,6 +640,7 @@ impl StallWatch {
             }
             // dot が利用者に聞いている間は待つ（知らせたあとに開いた、この企画の dot の質問）。
             if told_at.is_some_and(|at| dot_asks_since(&track.project, at, state)) {
+                asking.insert(track.id.clone());
                 continue;
             }
             let first = *self.file.left.entry(track.id.clone()).or_insert(now);
@@ -696,6 +703,7 @@ impl StallWatch {
             }
         }
         self.file.left.retain(|id, _| counting.contains(id));
+        self.asking = asking;
         self.file.left_told.retain(|id, _| told.contains(id));
     }
 }
@@ -1895,6 +1903,35 @@ mod tests {
                 && !text.contains("Done の候補"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_left_track_whose_dot_asks_the_user_is_not_shown_red() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Idle)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        // 30 分たって dot に知らせたので、カードは赤い。
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let left = BTreeSet::from([TrackId("a".into())]);
+        assert_eq!(watch.left_behind(at(3600)), left);
+        // 知らせた後に dot が利用者に聞いている間は、判断待ちなので赤くしない。
+        let head = dot_questions::ask_id_head(&coordinator_id(&project()));
+        state
+            .open_attention
+            .push(attention(&format!("{head}1"), at(3700)));
+        world.plan(&mut watch, &state, at(4000));
+        assert!(watch.left_behind(at(4000)).is_empty());
+        // 答えが出て質問が閉じたら、また赤くする。
+        state.open_attention.clear();
+        world.plan(&mut watch, &state, at(4400));
+        assert_eq!(watch.left_behind(at(4400)), left);
     }
 
     #[test]
