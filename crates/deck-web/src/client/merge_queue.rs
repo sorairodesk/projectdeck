@@ -1,6 +1,6 @@
 use deck_api::{
     EnqueuePrRequest, GitHubItem, MergeQueueEntry, MergeQueueEntryId, MergeQueueEntryRequest,
-    MergeQueueRoute, ProjectId,
+    MergeQueueRoute, ProjectId, ReviewScores,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -28,4 +28,10 @@ pub async fn remove_merge_queue_entry(
     })?;
     let path = route::api_path(MergeQueueRoute::RemoveMergeQueueEntry, &[&entry.0]);
     json_call("POST", &path, Some(body)).await
+}
+
+/// レビュー担当ごとの採点表（`GET /v2/review-scores?days=…&project=…`、#249）。`path` は
+/// [`crate::review_scores::api_path`] で作る。
+pub async fn fetch_review_scores(path: &str) -> Result<ReviewScores, ClientError> {
+    json_call("GET", path, None).await
 }

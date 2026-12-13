@@ -2,8 +2,9 @@
 //! 画面の確かめに使う。名前・リポジトリ・番号はすべて作りもので、実在の企画とは関係ない。
 
 use deck_api::{
-    CiState, Column, IdempotencyKey, IssueNumber, PrRef, PrState, Priority, ProjectId,
-    ProjectSummary, RepoRef, Tag, Timestamp, UpdateTrackRequest, WorkRef, WorkSummary,
+    AgentSession, CiState, Column, DeckEvent, IdempotencyKey, IssueNumber, PrRef, PrState,
+    Priority, ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, UpdateTrackRequest, WorkRef,
+    WorkSummary,
 };
 
 /// 見本の企画の名前と、その作業（列・題・優先度・PR）。
@@ -173,6 +174,8 @@ pub fn sample(now: Timestamp) -> (Vec<ProjectSummary>, Vec<WorkSummary>) {
 /// 見せるために、作業の列へ動かす。
 pub fn arrange(service: &deck_service::Service) -> Result<(), Box<dyn std::error::Error>> {
     service.refresh_works()?;
+    // 観測しているだけのセッションは、取得元の一覧に載るまで画面に出ないので、先に一度読む。
+    service.poll_agents()?;
     let snapshot = service
         .snapshot()
         .map_err(|e| format!("状態を読めない: {e:?}"))?;
@@ -203,4 +206,124 @@ pub fn arrange(service: &deck_service::Service) -> Result<(), Box<dyn std::error
             .map_err(|e| format!("Track を動かせない: {e:?}"))?;
     }
     Ok(())
+}
+
+/// 見本のエージェントのセッション。WIP の作業ごとに1つ。観測しているだけのセッション（`external`）に
+/// して、Deck から送ったり止めたりはできない。観測の時刻は起動の時刻なので、5分（`STALE_AFTER_SECS`）
+/// たつと画面では「未確認」になる。
+const SESSIONS: &[SampleSession] = &[
+    SampleSession {
+        id: "5a3e1c20-0000-4000-8000-000000000012",
+        repo: "shop",
+        issue: 12,
+        state: "working",
+        name: "カートの合計の直し",
+        preview: "送料を足す前に合計を出していたので、順番を入れ替えます",
+    },
+    SampleSession {
+        id: "5a3e1c20-0000-4000-8000-000000000070",
+        repo: "tools",
+        issue: 70,
+        state: "waiting_input",
+        name: "日報の集計",
+        preview: "集計の結果を書き出すファイルを作ってよいか確認します",
+    },
+];
+
+struct SampleSession {
+    id: &'static str,
+    repo: &'static str,
+    issue: u32,
+    state: &'static str,
+    name: &'static str,
+    preview: &'static str,
+}
+
+fn work_json(repo: &str, issue: u32) -> serde_json::Value {
+    let project = PROJECTS
+        .iter()
+        .find(|p| p.repo == repo)
+        .map_or(repo, |p| p.id);
+    serde_json::json!({
+        "project": project,
+        "repo": { "owner": OWNER, "name": repo },
+        "issue": issue,
+    })
+}
+
+/// 見本のセッション。取得元（`FakeAgentSource`）が返す。
+pub fn sessions(now: Timestamp) -> Result<Vec<AgentSession>, serde_json::Error> {
+    SESSIONS
+        .iter()
+        .map(|s| {
+            serde_json::from_value(serde_json::json!({
+                "id": s.id,
+                "provider": "claude_code",
+                "role": "work",
+                "ownership": { "kind": "external", "data": { "source": "agents_cli" } },
+                "state": s.state,
+                "observed": { "at": now, "source": "agents_cli" },
+                "freshness": "fresh",
+                "host": "deck-server",
+                // 作業フォルダがないと、会話の記録のないセッションは出さないもの（隠したもの）と見なされる。
+                // HTTP の応答には入らない。
+                "cwd": format!("/srv/sample/{}", s.repo),
+                "name": s.name,
+                "model": "claude-opus",
+                "last_message_preview": s.preview,
+            }))
+        })
+        .collect()
+}
+
+/// 見本のセッションと作業の紐づけ、開いている判断待ち。起動の前に保存先へ入れる。
+pub fn seed_events(now: Timestamp) -> Result<Vec<DeckEvent>, serde_json::Error> {
+    let mut events = Vec::new();
+    for s in SESSIONS {
+        events.push(serde_json::from_value(serde_json::json!({
+            "kind": "binding_added",
+            "data": {
+                "session": s.id,
+                "target": { "kind": "work", "data": work_json(s.repo, s.issue) },
+            },
+        }))?);
+    }
+    let deadline = Timestamp::from_unix_secs(now.unix_secs() + 7 * 24 * 60 * 60).unwrap_or(now);
+    // 質問（日報の集計のセッションから）と、決めてほしいこと（作業に付いたもの）。
+    // 権限の確認は、確認を出した CLI のプロセスがないと起動のときに失効で閉じるので、見本には入れない。
+    let items = [
+        serde_json::json!({
+            "id": "sample-att-1",
+            "kind": "question",
+            "status": "open",
+            "ask": "日報の集計は何時で締めますか",
+            "options": [],
+            "multi_select": false,
+            "work": work_json("tools", 70),
+            "session": SESSIONS[1].id,
+            "created_at": now,
+            "deadline": deadline,
+            "on_timeout": "hold",
+        }),
+        serde_json::json!({
+            "id": "sample-att-2",
+            "kind": "decision",
+            "status": "open",
+            "ask": "並べ替えの既定を新しい順にするか、人気の順にするか",
+            "options": ["新しい順", "人気の順"],
+            "multi_select": false,
+            "recommended": 0,
+            "work": work_json("shop", 15),
+            "created_at": now,
+            "deadline": deadline,
+            "on_timeout": "proceed",
+        }),
+    ];
+    for item in items {
+        events.push(serde_json::from_value(serde_json::json!({
+            "kind": "attention_opened",
+            "data": item,
+        }))?);
+    }
+    Ok(events)
 }
