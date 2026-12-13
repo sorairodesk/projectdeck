@@ -5,8 +5,12 @@
 //! - GitHub に書けたら、作業の写し（[`WorkSummary::triage`]）を次の取得を待たずに書き換え、
 //!   `WorkUpdated` を出す。見送りでは Track をしまう。しまった Track の Issue からは、ラベルが
 //!   付いている間は Track を作り直さない（[`super::tracks_from_works`]）。
-//! - GitHub を呼ぶ間は `inner` も `runtime` も持たない。途中で GitHub への書き込みが失敗したら、
-//!   書けた分は残したまま `Upstream` を返す（同じ要求を送り直すと、書けた Issue にもう一度書く）。
+//! - 要求は1件ずつ処理する（`Service::triage`）。GitHub を呼ぶ間は `inner` も `runtime` も持たない。
+//! - Issue が複数あって途中で GitHub への書き込みが失敗したら、書き終えた Issue の作業の写しだけを
+//!   記録して `Upstream` を返す。送り直すと、写しが同じ判断になっている Issue は飛ばし、残りだけを書く。
+//!   見送りでコメントは書けてラベルを付けられなかった Issue は、送り直しでコメントをもう一度書く。
+//! - GitHub に書いている間に Track の列やつないだ Issue が変わったら、Track は変えずに Conflict を返す
+//!   （書いたコメントとラベルは GitHub に残る）。
 
 use deck_api::{
     ApiError, DeckEvent, GitHubItem, IDEA_DECLINED_LABEL, IdeaHold, IdeaMarker, IdeaTriage, Tag,
@@ -14,10 +18,13 @@ use deck_api::{
     WorkSummary,
 };
 use deck_sources::PostedComment;
-use deck_store::{IdempotentResponse, StoreWrite};
+use deck_store::{IdempotentResponse, StoreWrite, StoredState};
 
 use super::super::{Service, batch, conflict, internal, invalid, lock, upstream};
 use super::{issue_of, stored_track};
+
+/// 理由の長さの上限（文字数）。理由は1〜2行の想定で、長すぎるとコメントを GitHub に断られる。
+const REASON_MAX_CHARS: usize = 2000;
 
 impl Service {
     pub fn triage_track(
@@ -27,7 +34,8 @@ impl Service {
     ) -> Result<Track, ApiError> {
         let print = Self::fingerprint(TrackRoute::TriageTrack, &id.0, &request);
         let key = &request.idempotency_key;
-        let issues = {
+        let _one_at_a_time = lock(&self.triage);
+        let (issues, todo) = {
             let inner = lock(&self.inner);
             if let Some(response) = Self::replay(&inner, key, &print)? {
                 return Ok(response);
@@ -35,7 +43,17 @@ impl Service {
             let state = inner.store.state()?;
             let track = stored_track(&state, id)?;
             check(track, &request.decision, self.clock.now())?;
-            linked_issues(track)
+            let issues = linked_issues(track);
+            // 前の要求が途中まで書いた Issue は飛ばす。
+            let todo: Vec<GitHubItem> = issues
+                .iter()
+                .filter(|item| {
+                    !work_of(&state, track, item)
+                        .is_some_and(|work| already(work, &request.decision))
+                })
+                .cloned()
+                .collect();
+            (issues, todo)
         };
         if issues.is_empty() {
             return Err(invalid(
@@ -45,17 +63,25 @@ impl Service {
         let declined = matches!(request.decision, TriageDecision::Decline(_));
         let body = comment_body(&request.decision);
         let mut posted = Vec::new();
-        for item in &issues {
-            let comment = self
+        let mut failed = None;
+        for item in &todo {
+            let written = self
                 .issues
                 .comment(item.repo(), item.number(), &body)
-                .map_err(upstream)?;
-            if declined {
-                self.issues
-                    .add_label(item.repo(), item.number(), IDEA_DECLINED_LABEL)
-                    .map_err(upstream)?;
+                .and_then(|comment| {
+                    if declined {
+                        self.issues
+                            .add_label(item.repo(), item.number(), IDEA_DECLINED_LABEL)?;
+                    }
+                    Ok(comment)
+                });
+            match written {
+                Ok(comment) => posted.push((item.clone(), comment)),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
             }
-            posted.push((item.clone(), comment));
         }
 
         let _writes = lock(&self.runtime);
@@ -65,26 +91,40 @@ impl Service {
         }
         let now = self.clock.now();
         let state = inner.store.state()?;
-        let mut track = stored_track(&state, id)?.clone();
+        let stored = stored_track(&state, id)?;
+        let mut events: Vec<DeckEvent> = posted
+            .iter()
+            .filter_map(|(item, comment)| {
+                let work = work_of(&state, stored, item)?;
+                Some(DeckEvent::WorkUpdated(decided(
+                    work,
+                    &request.decision,
+                    comment,
+                )))
+            })
+            .collect();
+        let finished = match failed {
+            Some(error) => Err(upstream(error)),
+            None if stored.column != deck_api::Column::Idea || linked_issues(stored) != issues => {
+                Err(conflict(format!(
+                    "GitHub に書いている間に Track {id} の列かつないだ Issue が変わったので、Track は変えない（Issue に書いたコメントは残る）"
+                )))
+            }
+            None => Ok(()),
+        };
+        if let Err(error) = finished {
+            // 書けた分の作業の写しだけを記録する。応答は覚えないので、送り直すと残りを書く。
+            if !events.is_empty() {
+                self.write_works(&mut inner, now, events)?;
+            }
+            return Err(error);
+        }
+        let mut track = stored.clone();
         track.updated_at = now;
         if declined {
             track.archived_at = Some(now);
         }
-        let mut events = vec![DeckEvent::TrackUpdated(track.clone())];
-        for (item, comment) in &posted {
-            let Some(work) = state
-                .works
-                .iter()
-                .find(|w| w.work.project == track.project && issue_of(w) == *item)
-            else {
-                continue;
-            };
-            events.push(DeckEvent::WorkUpdated(decided(
-                work,
-                &request.decision,
-                comment,
-            )));
-        }
+        events.insert(0, DeckEvent::TrackUpdated(track.clone()));
         let response = Some(IdempotentResponse {
             key: key.clone(),
             response: Self::remembered(print, &track).map_err(internal)?,
@@ -102,6 +142,52 @@ impl Service {
         self.publish(&inner, rev, count)?;
         Ok(track)
     }
+
+    /// 応答を覚えずに、作業の写しだけを記録する。
+    fn write_works(
+        &self,
+        inner: &mut super::super::Inner,
+        now: Timestamp,
+        events: Vec<DeckEvent>,
+    ) -> Result<(), ApiError> {
+        let events = batch(inner, now, events)?;
+        let count = events.len();
+        let rev = inner.store.write(
+            now,
+            StoreWrite {
+                events,
+                moves: Vec::new(),
+                response: None,
+            },
+        )?;
+        self.publish(inner, rev, count)?;
+        Ok(())
+    }
+}
+
+/// Track の企画の、Issue 1つの作業の写し。
+fn work_of<'a>(
+    state: &'a StoredState,
+    track: &Track,
+    item: &GitHubItem,
+) -> Option<&'a WorkSummary> {
+    state
+        .works
+        .iter()
+        .find(|w| w.work.project == track.project && issue_of(w) == *item)
+}
+
+/// 作業の写しが、もうこの判断になっているか（前の要求が書き終えた Issue）。保留は期限と理由が同じとき、
+/// 見送りはラベルが付いているとき。
+fn already(work: &WorkSummary, decision: &TriageDecision) -> bool {
+    match decision {
+        TriageDecision::Hold(hold) => work
+            .triage
+            .as_ref()
+            .and_then(|triage| triage.hold.as_ref())
+            .is_some_and(|held| held.until == hold.until && held.reason == reason(decision)),
+        TriageDecision::Decline(_) => super::declined(work),
+    }
 }
 
 /// Idea の列の Track にだけ書ける。保留の期限は今より後にする。
@@ -116,6 +202,9 @@ fn check(track: &Track, decision: &TriageDecision, now: Timestamp) -> Result<(),
         && hold.until <= now
     {
         return Err(invalid("保留の期限が今より前になっている"));
+    }
+    if reason(decision).is_some_and(|reason| reason.chars().count() > REASON_MAX_CHARS) {
+        return Err(invalid(format!("理由は {REASON_MAX_CHARS} 文字までにする")));
     }
     Ok(())
 }

@@ -414,6 +414,8 @@ pub struct GitHubState {
     pub labels: Vec<(String, String)>,
     /// コメントの書き込みを失敗にする。
     pub fail_comment: bool,
+    /// この番号の Issue へのコメントだけを失敗にする。
+    pub fail_comment_on: Option<u32>,
 }
 
 impl TestGitHub {
@@ -478,7 +480,8 @@ impl CommandRunner for TestGitHub {
             };
         }
         if args[0] == "api" && args[1].ends_with("/comments") {
-            if state.fail_comment {
+            let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));
+            if state.fail_comment || args[1].contains(&issue) {
                 return failed();
             }
             let body = args

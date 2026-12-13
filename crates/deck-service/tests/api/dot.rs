@@ -3936,3 +3936,16 @@ async fn parallel_work_that_would_conflict_is_told_to_the_dot_then_reported_and_
     h.service.watch_overlaps().unwrap();
     assert!(reported(&h.state().await).is_empty());
 }
+
+/// 利用者が見送った Issue（「見送り」ラベル）は、bot が Track に入れられない（#163）。
+#[tokio::test]
+async fn the_bot_cannot_bring_back_a_declined_issue() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(9, Column::Idea);
+    work.tags.push(Tag("見送り".into()));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let before = h.state().await;
+    let (is_error, text) = tool(&app, "project-p", "create_track", dot_new_track("T", 9)).await;
+    assert!(is_error && text.contains("見送った"), "{text}");
+    assert_eq!(h.state().await.tracks, before.tracks);
+}

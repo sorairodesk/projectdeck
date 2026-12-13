@@ -333,6 +333,12 @@ fn check_links(
                 ),
             ));
         }
+        // 利用者が見送った Issue（#163）を bot が Track に戻さない。戻すのは利用者がラベルを外したとき。
+        if work.is_some_and(super::tracks::declined) {
+            return Err(conflict(format!(
+                "{item} は利用者が見送った Issue（「{IDEA_DECLINED_LABEL}」ラベル）なので、Track に入れない"
+            )));
+        }
         if work.is_none() && matches!(link, TrackItem::Issue(_)) {
             return Err(conflict(format!(
                 "{item} はまだ Deck が取り込んでいない Issue なので、次の取得のあとで付ける"
