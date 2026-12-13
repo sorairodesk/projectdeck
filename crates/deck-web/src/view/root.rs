@@ -109,50 +109,21 @@ pub fn Root(shared: Shared) -> impl IntoView {
                 let view = owner.with(|| {
                     let body = match current {
                         Page::Home => view! { <App shared=shared /> }.into_any(),
-                        Page::Works(project) => view! { <WorksPage shared=shared project=project /> }.into_any(),
-                        Page::Reading => view! { <ReadingPage shared=shared /> }.into_any(),
-                        Page::Work(work) => view! { <WorkPage shared=shared work=work /> }.into_any(),
                         Page::Attention => view! { <AttentionPage shared=shared /> }.into_any(),
                         Page::AttentionItem(item) => {
                             view! { <AttentionPage shared=shared focus=item /> }.into_any()
                         }
-                        Page::Agents => view! { <AgentsPage shared=shared /> }.into_any(),
-                        Page::Ideas(project) => {
-                            view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any()
-                        }
-                        Page::NewIdea => {
-                            view! { <IdeasPage shared=shared state=ideas project=None compose=true /> }.into_any()
-                        }
-                        Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
-                        Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),
-                        Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
-                        Page::Notifications => view! { <NotificationsPage /> }.into_any(),
-                        Page::QuickReplies => view! { <QuickRepliesPage /> }.into_any(),
-                        Page::Search => {
-                            view! { <SearchPage shared=shared query=search_query /> }.into_any()
-                        }
-                        Page::Threads(project) => {
-                            view! { <ThreadListPage shared=shared project=project /> }.into_any()
-                        }
-                        Page::Thread(thread) => {
-                            view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
-                        }
-                        Page::Session(session) => {
-                            view! { <SessionPage shared=shared session=session /> }.into_any()
-                        }
-                        Page::ProjectSettings(project) => {
-                            view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }
-                                .into_any()
-                        }
-                        Page::Dot(project) => view! { <DotPage shared=shared project=project /> }.into_any(),
-                        Page::Activity(project) => {
-                            view! { <ActivityPage shared=shared project=project /> }.into_any()
-                        }
-                        Page::History(project) => {
-                            view! { <HistoryPage shared=shared project=project /> }.into_any()
-                        }
-                        Page::Docs(project, track) => {
-                            view! { <DocsPage shared=shared project=project track=track /> }.into_any()
+                        Page::Works(project) => view! { <WorksPage shared=shared project=project /> }.into_any(),
+                        Page::Session(session) => view! { <SessionPage shared=shared session=session /> }.into_any(),
+                        Page::Ideas(project) => view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any(),
+                        Page::NewIdea => view! { <IdeasPage shared=shared state=ideas project=None compose=true /> }.into_any(),
+                        Page::Threads(project) => view! { <ThreadListPage shared=shared project=project /> }.into_any(),
+                        Page::Thread(thread) => view! { <ThreadPageView shared=shared thread=thread /> }.into_any(),
+                        Page::Work(work) => view! { <WorkPage shared=shared work=work /> }.into_any(),
+                        Page::Reading => view! { <ReadingPage shared=shared /> }.into_any(),
+                        other => {
+                            let fut = lazy_page(other, shared, ideas, pick, search_query);
+                            view! { <Suspense fallback=|| view! { <Loading /> }>{Suspend::new(fut)}</Suspense> }.into_any()
                         }
                     };
                     if rail_beside {
@@ -176,4 +147,122 @@ fn embedded_frame() -> bool {
     web_sys::window()
         .and_then(|w| w.location().search().ok())
         .is_some_and(|search| deck_pick::quote::is_embedded(&search))
+}
+
+/// 試し（#520）：ホームと判断待ち以外の画面を、分けた WASM から読む。
+async fn lazy_page(
+    page: Page,
+    shared: Shared,
+    ideas: IdeasState,
+    pick: Pick,
+    search_query: RwSignal<String>,
+) -> AnyView {
+    match page {
+        Page::Works(project) => lazy_works(shared, project).await,
+        Page::Reading => lazy_reading(shared).await,
+        Page::Work(work) => lazy_work(shared, work).await,
+        Page::Agents => lazy_agents(shared).await,
+        Page::Ideas(project) => lazy_ideas(shared, ideas, project, false).await,
+        Page::NewIdea => lazy_ideas(shared, ideas, None, true).await,
+        Page::Timeline => lazy_timeline(shared).await,
+        Page::Models => lazy_models(shared).await,
+        Page::Load => lazy_load(shared).await,
+        Page::Notifications => lazy_notifications().await,
+        Page::QuickReplies => lazy_quick().await,
+        Page::Search => lazy_search(shared, search_query).await,
+        Page::Threads(project) => lazy_threads(shared, project).await,
+        Page::Thread(thread) => lazy_thread(shared, thread).await,
+        Page::Session(session) => lazy_session(shared, session).await,
+        Page::ProjectSettings(project) => lazy_settings(shared, project, pick).await,
+        Page::Dot(project) => lazy_dot(shared, project).await,
+        Page::Activity(project) => lazy_activity(shared, project).await,
+        Page::History(project) => lazy_history(shared, project).await,
+        Page::Docs(project, track) => lazy_docs(shared, project, track).await,
+        Page::Home | Page::Attention | Page::AttentionItem(_) => ().into_any(),
+    }
+}
+
+use crate::view::parts::Loading;
+use deck_api::{ProjectId, SessionId, ThreadId, TrackId, WorkRef};
+
+#[lazy]
+fn lazy_works(shared: Shared, project: ProjectId) -> AnyView {
+    view! { <WorksPage shared=shared project=project /> }.into_any()
+}
+#[lazy]
+fn lazy_reading(shared: Shared) -> AnyView {
+    view! { <ReadingPage shared=shared /> }.into_any()
+}
+#[lazy]
+fn lazy_work(shared: Shared, work: WorkRef) -> AnyView {
+    view! { <WorkPage shared=shared work=work /> }.into_any()
+}
+#[lazy]
+fn lazy_agents(shared: Shared) -> AnyView {
+    view! { <AgentsPage shared=shared /> }.into_any()
+}
+#[lazy]
+fn lazy_ideas(
+    shared: Shared,
+    ideas: IdeasState,
+    project: Option<ProjectId>,
+    compose: bool,
+) -> AnyView {
+    view! { <IdeasPage shared=shared state=ideas project=project compose=compose /> }.into_any()
+}
+#[lazy]
+fn lazy_timeline(shared: Shared) -> AnyView {
+    view! { <TimelinePageView shared=shared /> }.into_any()
+}
+#[lazy]
+fn lazy_models(shared: Shared) -> AnyView {
+    view! { <ModelsPage shared=shared /> }.into_any()
+}
+#[lazy]
+fn lazy_load(shared: Shared) -> AnyView {
+    view! { <LoadPage shared=shared /> }.into_any()
+}
+#[lazy]
+fn lazy_notifications() -> AnyView {
+    view! { <NotificationsPage /> }.into_any()
+}
+#[lazy]
+fn lazy_quick() -> AnyView {
+    view! { <QuickRepliesPage /> }.into_any()
+}
+#[lazy]
+fn lazy_search(shared: Shared, query: RwSignal<String>) -> AnyView {
+    view! { <SearchPage shared=shared query=query /> }.into_any()
+}
+#[lazy]
+fn lazy_threads(shared: Shared, project: ProjectId) -> AnyView {
+    view! { <ThreadListPage shared=shared project=project /> }.into_any()
+}
+#[lazy]
+fn lazy_thread(shared: Shared, thread: ThreadId) -> AnyView {
+    view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
+}
+#[lazy]
+fn lazy_session(shared: Shared, session: SessionId) -> AnyView {
+    view! { <SessionPage shared=shared session=session /> }.into_any()
+}
+#[lazy]
+fn lazy_settings(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
+    view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }.into_any()
+}
+#[lazy]
+fn lazy_dot(shared: Shared, project: ProjectId) -> AnyView {
+    view! { <DotPage shared=shared project=project /> }.into_any()
+}
+#[lazy]
+fn lazy_activity(shared: Shared, project: ProjectId) -> AnyView {
+    view! { <ActivityPage shared=shared project=project /> }.into_any()
+}
+#[lazy]
+fn lazy_history(shared: Shared, project: ProjectId) -> AnyView {
+    view! { <HistoryPage shared=shared project=project /> }.into_any()
+}
+#[lazy]
+fn lazy_docs(shared: Shared, project: ProjectId, track: Option<TrackId>) -> AnyView {
+    view! { <DocsPage shared=shared project=project track=track /> }.into_any()
 }
