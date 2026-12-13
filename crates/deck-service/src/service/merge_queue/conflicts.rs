@@ -154,6 +154,27 @@ impl Service {
         Ok(())
     }
 
+    /// 知らせる衝突の（企画, PR, 題, head, merge 先）。失敗の記録（[`super::incidents`]）が読む。
+    pub(super) fn found_conflicts(&self) -> Vec<(ProjectId, GitHubItem, String, String, String)> {
+        let Some(queue) = self.merge_queue.get() else {
+            return Vec::new();
+        };
+        let memory = lock(&queue.conflicts);
+        memory
+            .found
+            .values()
+            .map(|c| {
+                (
+                    c.project.clone(),
+                    c.pr.clone(),
+                    c.title.clone(),
+                    c.head.clone(),
+                    c.base.clone(),
+                )
+            })
+            .collect()
+    }
+
     /// 知らせる衝突を、PR の知らせ（[`super::notices`]）の形にする。
     pub(super) fn merge_conflict_notices(&self) -> Vec<PrNotice> {
         let Some(queue) = self.merge_queue.get() else {

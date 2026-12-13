@@ -275,6 +275,8 @@ pub struct Service {
     queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
+    /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
+    incidents: Mutex<merge_queue::Incidents>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -771,6 +773,9 @@ impl Service {
             pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
                 data_dir.join(merge_queue::NOTICES_FILE),
                 started.unix_secs(),
+            )),
+            incidents: Mutex::new(merge_queue::Incidents::open(
+                data_dir.join(merge_queue::INCIDENTS_FILE),
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
