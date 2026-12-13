@@ -8,7 +8,7 @@
 #   deckctl rollback                         1つ前の版へ同じ手順で戻す
 #   deckctl status                           今の版・前の版・動いているかを出す
 #   deckctl health <host:port> [<host:port>] 起動確認だけを行う（API と、あればクラウドの MCP）
-#   deckctl backup                           定期のバックアップ（保存先と DB の外のファイルの写し、復元の確かめ、古い写しの片付け）
+#   deckctl backup                           定期のバックアップ（保存先と DB の外のファイルの写し、整合性の監査、復元の確かめ、古い写しの片付け）
 #   deckctl auto                             main に新しい commit があれば、作る・確かめる・切り替える（timer から呼ぶ）
 #   deckctl agent-sync [--now] [<名前>]      AI の構成の別リポジトリを追い、確かめてから current を向け直す（timer から呼ぶ）
 #   deckctl agent-pin <名前> <commit>        AI の構成をその commit に戻して固定する（agent-unpin <名前> で再開）
@@ -26,6 +26,7 @@
 #   backups/                切り替えの直前に取った保存先の写し
 #   backups/daily/          deckctl backup の写し（DECK_BACKUP_DIR で変えられる）
 #   backups/.staging/       deckctl backup が保存先を DECK_BACKUP_DIR へ写す前に置く一時の置き場所
+#   backups/audit.jsonl     deckctl backup の整合性の監査の結果（1日1行の JSON、新しい 400 行を残す）
 #
 # 環境変数:
 #   DECK_SYSTEMCTL   サービスを動かす命令（既定 "systemctl --user"）
@@ -699,12 +700,44 @@ cmd_backup() {
     BACKUP_RUN=""
     say "バックアップした: $placed"
     "$admin" backup-files "$data" "$dest"
+    audit_backup "$admin" "$placed" "$staging"
     # 確かめの一時フォルダも data_dir と同じディスクに置く（途中で止まって残っても、下の片付けで消える）。
     TMPDIR="$staging" "$admin" drill "$placed" ||
         die "今作った写しから戻せないので、古い写しは片付けない: $placed"
     "$admin" prune "$dest" "$keep"
     # 一時の置き場所に残った書きかけ（1時間より前のもの）を片付ける。
     "$admin" prune "$staging" "$keep" | sed -n 's/^途中で止まって/一時の置き場所の、途中で止まって/p'
+}
+
+# 今作った写しの整合性を監査する（#242）。数えるだけで、写しも保存先も直さない。結果は1行の JSON で
+# backups/audit.jsonl に足し（推移を比べるため）、要約を journal に出す。監査できなくても（前の版の
+# deck-store-admin に audit がないときも）、見つけても、バックアップは続ける。SQLite の検査で壊れていたら
+# ntfy で知らせる（そのあとの復元の確かめも通らないので、古い写しは片付けない）。
+AUDIT_KEEP=400
+audit_backup() { # <deck-store-admin> <写し> <一時の置き場所>
+    local log="$DECK_HOME/backups/audit.jsonl" line status=0 summary
+    line="$(TMPDIR="$3" "$1" audit --json "$2" 2>/dev/null)" || status=$?
+    if [ -z "$line" ]; then
+        say "整合性を監査できなかった: $2"
+        return 0
+    fi
+    printf '%s\n' "$line" >>"$log"
+    if [ "$(wc -l <"$log")" -gt "$AUDIT_KEEP" ]; then
+        tail -n "$AUDIT_KEEP" "$log" >"$log.tmp" && mv -f -- "$log.tmp" "$log"
+    fi
+    summary="$(printf '%s' "$line" | python3 -I -c '
+import json, sys
+report = json.load(sys.stdin)
+found = [c for c in report["checks"] if c["count"]]
+if not found:
+    print("見つけたものはない")
+else:
+    print("、".join("%s %d 件" % (c["title"], c["count"]) for c in found))
+')" || summary="結果を読めなかった"
+    say "整合性の監査: $summary"
+    if [ "$status" -ne 0 ]; then
+        auto_notify "保存先の写しが壊れています" "$(basename -- "$2") の監査で壊れが見つかった（$summary）。古い写しは片付けていない。"
+    fi
 }
 
 # ---- 自動の切り替え（deckctl auto）----------------------------------------------------------------------
