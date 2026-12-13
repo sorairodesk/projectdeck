@@ -1,4 +1,44 @@
 {
+  "claude_usage": {
+    "counted_since": "2026-12-04T03:10:00Z",
+    "current": {
+      "ends_at": "2026-12-07T06:00:00Z",
+      "first_used_at": "2026-12-07T01:12:40Z",
+      "last_used_at": "2026-12-07T03:09:55Z",
+      "models": [
+        "claude-example"
+      ],
+      "projected_tokens": 59646250,
+      "requests": 1284,
+      "started_at": "2026-12-07T01:00:00Z",
+      "tokens": {
+        "cache_creation": 1840000,
+        "cache_read": 21500000,
+        "input": 48200,
+        "output": 312400
+      },
+      "tokens_per_minute": 202150
+    },
+    "finished": [
+      {
+        "ends_at": "2026-12-07T00:00:00Z",
+        "first_used_at": "2026-12-06T19:03:10Z",
+        "last_used_at": "2026-12-06T23:58:30Z",
+        "models": [
+          "claude-example"
+        ],
+        "requests": 2015,
+        "started_at": "2026-12-06T19:00:00Z",
+        "tokens": {
+          "cache_creation": 2300000,
+          "cache_read": 38900000,
+          "input": 61000,
+          "output": 402000
+        }
+      }
+    ],
+    "largest_finished_tokens": 43663000
+  },
   "cpu": {
     "cores": 8,
     "deck_permille": 305,
