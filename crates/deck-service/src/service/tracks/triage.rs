@@ -24,7 +24,7 @@ use super::super::{Service, batch, conflict, internal, invalid, lock, upstream};
 use super::{issue_of, stored_track};
 
 /// 理由の長さの上限（文字数）。理由は1〜2行の想定で、長すぎるとコメントを GitHub に断られる。
-const REASON_MAX_CHARS: usize = 2000;
+const REASON_MAX_CHARS: usize = deck_api::TRIAGE_REASON_MAX_CHARS;
 
 impl Service {
     pub fn triage_track(

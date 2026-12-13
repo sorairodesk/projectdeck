@@ -558,7 +558,9 @@ fn TrackCardView(
         proposed_by,
         idea,
     } = card;
-    let held = idea.as_ref().is_some_and(|i| i.held_until.is_some());
+    let held_until = idea.as_ref().and_then(|i| i.held_until);
+    let held = held_until.is_some();
+    let has_issue = issue.is_some();
     let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
     let kind = match &pr {
         Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
@@ -595,8 +597,13 @@ fn TrackCardView(
                 })}
                 {idea.held_until.map(|until| {
                     let day = time::local_date(until);
-                    let label = format!("{}/{} まで保留", day.month, day.day);
-                    view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。期限の日か、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
+                    let this_year = time::local_date(now()).year;
+                    let label = if day.year == this_year {
+                        format!("保留・{}/{} に戻る", day.month, day.day)
+                    } else {
+                        format!("保留・{}/{}/{} に戻る", day.year, day.month, day.day)
+                    };
+                    view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
                 })}
             })}
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
@@ -699,7 +706,8 @@ fn TrackCardView(
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
                     <TrackModelPanel track=id.clone() model=model />
-                    {(column == Column::Idea).then(|| view! { <IdeaTriagePanel track=id.clone() /> })}
+                    // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
+                    {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
                     <MoveButtons id=id column=column />
                 </div>
             </div>
