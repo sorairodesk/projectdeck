@@ -90,6 +90,7 @@ mod restart_permission;
 mod restart_record;
 mod revive;
 mod said;
+mod search_log;
 mod send_queue;
 mod sessions;
 mod settings;
@@ -285,6 +286,8 @@ pub struct Service {
     incidents: Mutex<merge_queue::Incidents>,
     /// レビューの当たり外れの記録（`merge_queue/review_findings.rs`、#249）。
     review_findings: Mutex<merge_queue::ReviewFindings>,
+    /// 検索の質の記録（`search_log.rs`、#218）。
+    search_log: Mutex<search_log::SearchLog>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -795,6 +798,10 @@ impl Service {
             )),
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
+            )),
+            search_log: Mutex::new(search_log::SearchLog::open(
+                data_dir.join(search_log::SEARCH_LOG_FILE),
+                started,
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
