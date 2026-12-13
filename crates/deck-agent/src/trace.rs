@@ -155,13 +155,11 @@ impl Tracer {
     /// CLI が発言を扱い始めた。
     pub(crate) fn turn_started(&mut self, turn: &TurnId, ms: i64, out: &mut Vec<TraceSpan>) {
         if let Some(open) = self.turn.take() {
-            // 結果が届かないまま次のターンが始まった。
-            out.push(finish(
-                open,
-                ms,
-                SpanStatus::Error,
-                Some("ターンの結果が届かなかった".into()),
-            ));
+            // 結果が届かないまま次のターンが始まった。前のターンの LLM とツールの呼び出し（サブエージェント
+            // を含む）も同じ時刻に閉じる（閉じないと、次のターンのあいだも動いているように見える、#562）。
+            let error = "ターンの結果が届かなかった";
+            self.close_all(ms, SpanStatus::Error, error, out);
+            out.push(finish(open, ms, SpanStatus::Error, Some(error.into())));
         }
         self.queued_ms.remove(turn);
         self.closed_llm.clear();

@@ -1,5 +1,6 @@
 //! 本物の `claude` を子プロセスとして起動する [`CliLauncher`]。
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
@@ -408,11 +409,30 @@ impl ProcessCliLauncher {
     }
 }
 
-fn inherited_session_env() -> impl Iterator<Item = OsString> {
-    std::env::vars_os().map(|(key, _)| key).filter(|key| {
+/// サービスの環境の変数のうち、親のセッションの情報として引き継いではいけないものの名前。
+fn inherited_session_env(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> impl Iterator<Item = OsString> {
+    vars.into_iter().map(|(key, _)| key).filter(|key| {
         key.to_str()
             .is_some_and(|key| SESSION_ENV.contains(&key) || key.starts_with("ORCA_"))
     })
+}
+
+/// 引き継いではいけない変数を子の環境から外す。ただし Deck が `command` に自分で値を付けた変数
+/// （実行役の起動の変数の `CLAUDE_CODE_ENTRYPOINT` など）は、その値のまま残す。`Command` は後から
+/// 呼んだ `env_remove` が先の `env` に勝つので、付けた変数まで外さないようにする（#555）。
+fn drop_inherited_env(command: &mut Command, inherited: impl IntoIterator<Item = OsString>) {
+    let set: HashSet<OsString> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(key, _)| key.to_owned())
+        .collect();
+    for key in inherited {
+        if !set.contains(&key) {
+            command.env_remove(key);
+        }
+    }
 }
 
 impl CliLauncher for ProcessCliLauncher {
@@ -432,9 +452,7 @@ impl CliLauncher for ProcessCliLauncher {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        for key in inherited_session_env() {
-            command.env_remove(key);
-        }
+        drop_inherited_env(&mut command, inherited_session_env(std::env::vars_os()));
         let mut child = command.spawn().map_err(|error| {
             let program = match &spec.remote {
                 Some(remote) => format!("{} の {}", remote.host, remote.program),
@@ -684,6 +702,53 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
                 "{message}"
             );
         }
+    }
+
+    /// Deck のサービスが Claude Code の中から起動されても、子の claude には Deck の起動の目印を付け、
+    /// 親のセッションの変数は渡さない（#555）。
+    #[test]
+    fn a_service_started_inside_claude_code_still_marks_its_child() {
+        let dir = TempDir::new();
+        let launcher =
+            ProcessCliLauncher::default().with_program(script(dir.path(), "claude", PRINTER));
+        let spec = LaunchSpec {
+            session_id: Some(SessionId("new-id".into())),
+            ..LaunchSpec::work(dir.path())
+        };
+        let mut command = launcher.command(&spec).unwrap();
+        let parent = [
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
+            ("CLAUDECODE", "1"),
+            ("ORCA_TOKEN", "x"),
+            ("PATH", "/bin"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let names: Vec<OsString> = inherited_session_env(parent).collect();
+        assert_eq!(
+            names,
+            ["CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE", "ORCA_TOKEN"]
+        );
+        drop_inherited_env(&mut command, names);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(envs.contains(&("CLAUDE_CODE_ENTRYPOINT".into(), Some("project-deck".into()))));
+        assert!(envs.contains(&("CLAUDECODE".into(), None)));
+        assert!(envs.contains(&("ORCA_TOKEN".into(), None)));
+        // 偽の claude を動かして、子に届いた値を確かめる。
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        let lines: Vec<String> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines[1], "project-deck", "{lines:?}");
     }
 
     /// 別の端末で動く作業用のセッションには、サービスの PC のプラグインのフォルダを渡さない（#292）。
