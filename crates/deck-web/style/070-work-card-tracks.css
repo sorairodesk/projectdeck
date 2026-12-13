@@ -31,3 +31,8 @@ a.work-body:hover { text-decoration: none; }
 .lane-planned { border-style: dashed; color: var(--ink-subtle); background: transparent; }
 .lane-note { font-size: var(--text-xs); color: var(--ink-subtle); }
 .lane-overlap { color: var(--warn); overflow-wrap: anywhere; }
+
+/* Idea の保留と見送り（#163）。保留中のカードは寝かせているので薄くする。見送りの確かめは赤で分ける */
+.works-center .work-card.held:not(:hover):not(:focus-within) { opacity: 0.6; }
+.idea-triage input[type="date"] { font: inherit; }
+.idea-triage .idea-decline-confirm { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }

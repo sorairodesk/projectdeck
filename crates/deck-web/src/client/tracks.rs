@@ -1,6 +1,6 @@
 use deck_api::{
     Column, CreateTrackRequest, GitHubItem, IssueNumber, ProjectId, RepoRef, SetTrackAfterRequest,
-    Track, TrackId, TrackItem, TrackRoute, UpdateTrackRequest,
+    Track, TrackId, TrackItem, TrackRoute, TriageDecision, TriageTrackRequest, UpdateTrackRequest,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -91,6 +91,21 @@ pub async fn take_in_issue(
     json_call(
         "POST",
         &route::api_path(TrackRoute::CreateTrack, &[]),
+        Some(body),
+    )
+    .await
+}
+
+/// Idea の列の Track を保留か見送りにする（`POST /v2/tracks/{track}/triage`、#163）。サービスが
+/// つないだ Issue にコメントを書き、画面には `TrackUpdated` と `WorkUpdated` の出来事で反映する。
+pub async fn triage_track(track: &TrackId, decision: TriageDecision) -> Result<Track, ClientError> {
+    let body = json_text(&TriageTrackRequest {
+        decision,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::TriageTrack, &[&track.0]),
         Some(body),
     )
     .await

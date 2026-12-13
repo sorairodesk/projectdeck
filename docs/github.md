@@ -27,6 +27,7 @@ GitHub Projects の Status は、Track の列を動かしません。
 - **保留：** Deck の操作（`POST /v2/tracks/{track}/triage`）で、Issue に期限と理由のコメントを書きます。Track は Idea のまま期限まで寝かせ、期限が来るか、Deck の名義の目印のないコメントが付けば戻ります。AI の精査や、外の人のコメントでは戻りません。bot は保留中の Issue に精査を書きません。
 - **見送り：** 同じ操作で、Issue を閉じずに「見送り」ラベルとコメントを付け、Track をしまいます。ラベルが付いている間は Track を作り直さず、看板にも足さず、bot も Track に入れられません。ラベルを外すと、次の取得で新しい Track を Idea で作ります（しまった Track は戻しません）。
 - 書けたら、作業の写しをすぐ書き換えます（`service/tracks/triage.rs`）。GitHub に書けなければ失敗を返します。Issue が複数あって途中で失敗したときは、書けた Issue の分だけ写しを記録し、送り直すと残りだけを書きます。書いている間に Track が Idea の列から動いたら、Track は変えずに失敗を返し、書いたコメントは GitHub に残ります。
+- **画面：** Web の看板では、Idea の列のカードに精査の勧めと保留の期限の札を出し、カードの「保留・見送り」の欄から決めます（`deck-web/src/view/idea_triage.rs`）。札はサービスが決めた `CardDisplay::idea` をそのまま描きます。採用は今までどおり Todo に移します。iPhone と Mac は #480。
 
 ## GitHub Projects との同期（`service/board_sync.rs`）
 

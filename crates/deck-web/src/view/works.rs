@@ -14,6 +14,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
+use crate::view::idea_triage::IdeaTriagePanel;
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
 use crate::view::minute;
 use crate::view::outside_issues::OutsideIssueBand;
@@ -22,7 +23,7 @@ use crate::view::parts::{
     priority_chip, tag_row,
 };
 use crate::view::snooze as snoozing;
-use crate::view::time::{now, utc_offset_secs};
+use crate::view::time::{self, now, utc_offset_secs};
 use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows};
 use crate::view::unread::{self, NewDot};
 
@@ -555,7 +556,9 @@ fn TrackCardView(
         model,
         lanes,
         proposed_by,
+        idea,
     } = card;
+    let held = idea.as_ref().is_some_and(|i| i.held_until.is_some());
     let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
     let kind = match &pr {
         Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
@@ -584,6 +587,17 @@ fn TrackCardView(
             {proposed_by.map(|name| {
                 let title = format!("{name} が立てた提案");
                 view! { <span class="chip" data-ui="proposed-by" title=title>{name}</span> }
+            })}
+            // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
+            {idea.map(|idea| view! {
+                {idea.review.map(|(label, class)| view! {
+                    <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
+                })}
+                {idea.held_until.map(|until| {
+                    let day = time::local_date(until);
+                    let label = format!("{}/{} まで保留", day.month, day.day);
+                    view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。期限の日か、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
+                })}
             })}
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
             {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
@@ -659,6 +673,7 @@ fn TrackCardView(
             <div
                 class=format!("plate work-card {tone}")
                 class:stalled=stalled
+                class:held=held
                 data-ui="work-card"
                 data-ui-key=key
             >
@@ -684,6 +699,7 @@ fn TrackCardView(
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
                     <TrackModelPanel track=id.clone() model=model />
+                    {(column == Column::Idea).then(|| view! { <IdeaTriagePanel track=id.clone() /> })}
                     <MoveButtons id=id column=column />
                 </div>
             </div>
