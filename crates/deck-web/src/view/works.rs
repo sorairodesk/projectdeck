@@ -581,8 +581,9 @@ fn TrackCardView(
         <span class="work-chips">
             <span class=kind.1>{kind.0}</span>
             // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
-            {proposed_by.map(|name| view! {
-                <span class="chip" data-ui="proposed-by" title=format!("{name} が立てた提案")>{name}</span>
+            {proposed_by.map(|name| {
+                let title = format!("{name} が立てた提案");
+                view! { <span class="chip" data-ui="proposed-by" title=title>{name}</span> }
             })}
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
             {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
