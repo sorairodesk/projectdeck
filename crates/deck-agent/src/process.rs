@@ -953,6 +953,10 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
     struct OtherAgent;
 
     impl Executor for OtherAgent {
+        fn name(&self) -> &'static str {
+            "other_agent"
+        }
+
         fn default_program(&self) -> &'static str {
             "other-agent"
         }
