@@ -34,6 +34,9 @@
 //!    答えを待つ判断待ちが開いている。クラウドで作業している。失敗で終わったセッションの止まり（上の 2）で
 //!    見ている。本番の入れ替えなどで作業セッションが止まっても、Track は作業中のまま残り、だれも知らせない
 //!    ため。
+//!    - [`LEFT_NOTICE_SECS`] 秒続いた Track は、看板のカードの Agent の札を赤い「作業中だが、作業が
+//!      動いていない」にする（[`StallWatch::left_behind`] を見張りのたびに `Service::left_tracks` に置き、
+//!      カードを作る側が読む。見張りの覚えを直接読むと、ロックの順が逆になるため）。
 //!    - [`LEFT_NOTICE_SECS`] 秒続いたら dot に1回知らせる。再開できるセッションがあれば
 //!      `send_to_session`、なければ `start_track_session`、PR が merge 済み（close だけの PR は作り直す
 //!      ことがあるので数えない）なら Done の候補として確かめるよう書く。知らせてから [`LEFT_STALL_SECS`]
@@ -290,6 +293,17 @@ impl StallWatch {
         if let Err(error) = result {
             eprintln!("deck-service: {} を保存できない: {error}", path.display());
         }
+    }
+
+    /// 作業中の列にあるのに、作業が [`LEFT_NOTICE_SECS`] 秒より長く動いていない Track（看板のカードで
+    /// 赤く出す）。続ける人を待っている間（dot が手いっぱい）も含む。
+    pub(crate) fn left_behind(&self, now: Timestamp) -> BTreeSet<TrackId> {
+        self.file
+            .left
+            .iter()
+            .filter(|(_, first)| first.secs_until(now) >= LEFT_NOTICE_SECS)
+            .map(|(id, _)| id.clone())
+            .collect()
     }
 
     /// 前の見張りから [`EVERY_SECS`] 秒たったか。たっていれば、今を見張った時刻にする。
@@ -1014,7 +1028,13 @@ impl Service {
             moved_at: &moved_at,
             cloud: &cloud,
         };
-        let plan = lock(&self.stall_watch).plan(&state, now, &inputs);
+        let (plan, left) = {
+            let mut watch = lock(&self.stall_watch);
+            let plan = watch.plan(&state, now, &inputs);
+            (plan, watch.left_behind(now))
+        };
+        // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
+        *lock(&self.left_tracks) = left;
         if !plan.renotice.is_empty() {
             eprintln!(
                 "deck-service: 止まりの見張り: Todo の Track を知らせ直す: {:?}",
