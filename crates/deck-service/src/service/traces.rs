@@ -26,6 +26,8 @@ const MAX_TURNS: u32 = 100;
 const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 500;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+/// Claude Code のトレースから分かった細かいことのうち、結ぶ先のスパンがないまま残す長さ（#524）。
+const ORPHAN_DETAIL_MS: i64 = 60 * 60 * 1000;
 
 /// 起動したときに、前のサービスが閉じられなかったスパンを打ち切る。この時点では、この
 /// サービスが起動したエージェントはまだない。書けなくても起動は止めない。
@@ -62,13 +64,16 @@ impl Service {
         if records.is_empty() {
             return;
         }
-        let cutoff = self.now_ms() - RETENTION_DAYS * DAY_MS;
+        let now = self.now_ms();
+        let cutoff = now - RETENTION_DAYS * DAY_MS;
+        // 結ぶ先のスパンは、送りより先に記録されている。1時間たっても結ばれないものは、溜めない。
+        let orphan_cutoff = now - ORPHAN_DETAIL_MS;
         let mut inner = lock(&self.inner);
         if let Err(error) = inner.store.put_span_details(records) {
             eprintln!("deck-service: Claude Code のトレースを書けない: {error}");
             return;
         }
-        if let Err(error) = inner.store.prune_span_details(cutoff) {
+        if let Err(error) = inner.store.prune_span_details(cutoff, orphan_cutoff) {
             eprintln!("deck-service: 古い Claude Code のトレースを消せない: {error}");
         }
     }

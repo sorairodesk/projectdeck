@@ -253,10 +253,18 @@ impl TraceStore for SqliteStore {
         Ok(())
     }
 
-    fn prune_span_details(&mut self, before_ms: i64) -> Result<usize, StoreError> {
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError> {
         Ok(self.connection.execute(
-            "DELETE FROM trace_span_details WHERE received_ms < ?1",
-            [before_ms],
+            "DELETE FROM trace_span_details WHERE received_ms < ?1
+                OR (received_ms < ?2 AND NOT EXISTS (
+                    SELECT 1 FROM trace_spans t
+                    WHERE t.session = trace_span_details.session
+                      AND t.span_id = trace_span_details.span_id))",
+            [before_ms, orphan_before_ms],
         )?)
     }
 
@@ -511,11 +519,25 @@ mod tests {
         assert_eq!(store.find_spans(&filter).unwrap()[0].waited_ms, Some(4_800));
 
         assert_eq!(
-            store.prune_span_details(15).unwrap(),
+            store.prune_span_details(15, 15).unwrap(),
             0,
             "受け取りは 20 に進んでいる"
         );
-        assert_eq!(store.prune_span_details(21).unwrap(), 2);
+        // 結ぶ先のない送りは、早めに消す。
+        store
+            .put_span_details(&[SpanDetailRecord {
+                session: SessionId("s1".into()),
+                span_id: "toolu_nowhere".into(),
+                detail: SpanDetail {
+                    run_ms: Some(1),
+                    ..SpanDetail::default()
+                },
+                waited_ms: None,
+                received_ms: 20,
+            }])
+            .unwrap();
+        assert_eq!(store.prune_span_details(15, 21).unwrap(), 1);
+        assert_eq!(store.prune_span_details(21, 21).unwrap(), 2);
         let spans = store
             .session_spans(&SessionId("s1".into()), None, 20)
             .unwrap();

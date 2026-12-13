@@ -96,7 +96,8 @@ fn otlp_body() -> serde_json::Value {
             "name": "claude_code.llm_request", "spanId": "a1",
             "startTimeUnixNano": nanos(0), "endTimeUnixNano": nanos(1_900),
             "attributes": [
-                attr("gen_ai.response.id", serde_json::json!({ "stringValue": "msg_A" })),
+                attr("model", serde_json::json!({ "stringValue": "claude-opus-5-5" })),
+                attr("gen_ai.response.id", serde_json::json!({ "stringValue": "req_011A" })),
                 attr("ttft_ms", serde_json::json!({ "intValue": "820" })),
                 attr("attempt", serde_json::json!({ "intValue": 2 })),
             ],
@@ -137,6 +138,7 @@ async fn claude_code_traces_add_details_to_the_spans_of_their_own_session() {
     let h = harness();
     let id = h.start(SessionRole::Work, "k").await.session.id;
     let mut llm = span(&id, "llm:msg_A", SpanKind::Llm, 100);
+    llm.name = "claude-opus-5-5".into();
     llm.status = SpanStatus::Ok;
     llm.duration_ms = Some(1_800);
     let mut tool = span(&id, "toolu_1", SpanKind::Tool, 2_000);

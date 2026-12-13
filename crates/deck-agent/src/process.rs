@@ -343,6 +343,11 @@ impl ProcessCliLauncher {
                 StartFrom::New | StartFrom::Fork(_) => spec.session_id.as_ref(),
             };
             if let (Some(export), Some(session)) = (&self.trace_export, session) {
+                // サービスの環境にある見出しは、Claude Code が traces の見出しに足して送るので外す
+                // （利用者のコレクターの鍵を Deck へ送らせない）。
+                for key in crate::otel::INHERITED_HEADERS {
+                    command.env_remove(key);
+                }
                 command.envs(crate::otel::trace_env(export, session));
             }
             // `gh` のアカウントのフォルダを渡すときは、サービスの環境のトークンを外す。あると、セッションの
@@ -862,6 +867,14 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         assert_eq!(
             header_of(&spec),
             Some(format!("x-deck-trace=new-id.{}", token("new-id")))
+        );
+        // サービスの環境の共通の見出しは外す。
+        assert!(
+            launcher
+                .command(&spec)
+                .unwrap()
+                .get_envs()
+                .any(|(key, value)| key == "OTEL_EXPORTER_OTLP_HEADERS" && value.is_none())
         );
         // 送り先がなければ何も足さない。
         let plain = ProcessCliLauncher::default().command(&spec).unwrap();

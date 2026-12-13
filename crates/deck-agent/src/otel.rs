@@ -78,6 +78,10 @@ pub fn check_trace_header(secret: &[u8], value: &str) -> Option<SessionId> {
     same.then_some(session)
 }
 
+/// 送り先を渡すときに、サービスの環境から外す変数。Claude Code は共通の見出しを信号ごとの見出しに
+/// 足して送る。
+pub const INHERITED_HEADERS: [&str; 1] = ["OTEL_EXPORTER_OTLP_HEADERS"];
+
 /// `claude` に渡す環境変数。中身（プロンプトやコマンド）を出させる指定は付けない。
 pub fn trace_env(export: &TraceExport, session: &SessionId) -> Vec<(String, String)> {
     let token = trace_token(&export.secret, session);
@@ -124,14 +128,18 @@ pub enum OtelFinding {
         parent_span_id: String,
         waited_ms: u32,
     },
-    /// API の呼び出し（`claude_code.llm_request`）。
+    /// セッションの本体の API の呼び出し（`claude_code.llm_request`）。サブエージェントの呼び出しは
+    /// 含めない。応答の ID（`gen_ai.response.id`）は要求の ID（`req_`）で、Deck のスパンの `msg_` とは
+    /// 違うので持たない。結ぶ先は時刻とモデルで探す。
     Llm {
-        /// 応答の ID（`gen_ai.response.id`、なければ `request_id`）。
-        response_id: Option<String>,
+        /// モデル（`model`）。
+        model: Option<String>,
         started_ms: i64,
         ended_ms: i64,
         ttft_ms: Option<u32>,
         attempts: Option<u32>,
+        /// 失敗したか（`success` が `false` か、状態が ERROR）。
+        failed: bool,
         error_class: Option<String>,
         output_tokens: Option<u32>,
     },
@@ -143,14 +151,24 @@ pub struct OtelParseError(pub String);
 
 /// OTLP の JSON（`ExportTraceServiceRequest`）から、Deck の記録に足せるものを取り出す。
 /// 知らない名前のスパンは読み飛ばす。
-pub fn parse_traces(body: &[u8]) -> Result<Vec<OtelFinding>, OtelParseError> {
+///
+/// Claude Code のセッションの ID（`session.id`、スパンか resource の属性）が `session` と違うスパンも
+/// 読み飛ばす。セッションの中で動かした別の `claude` は、環境変数を受け継いで同じ鍵で送ってくるため。
+pub fn parse_traces(body: &[u8], session: &SessionId) -> Result<Vec<OtelFinding>, OtelParseError> {
     let value: Value = serde_json::from_slice(body)
         .map_err(|error| OtelParseError(format!("JSON として読めない: {error}")))?;
     let mut found = Vec::new();
     for resource in array(&value, "resourceSpans") {
+        let resource_attrs = attributes(&resource["resource"]);
+        let resource_session = text(&resource_attrs, SESSION_ATTR);
         for scope in array(resource, "scopeSpans") {
             for span in array(scope, "spans") {
-                if let Some(finding) = finding(span) {
+                let attrs = attributes(span);
+                let owner = text(&attrs, SESSION_ATTR).or(resource_session);
+                if owner.is_some_and(|owner| owner != session.0) {
+                    continue;
+                }
+                if let Some(finding) = finding(span, &attrs) {
                     found.push(finding);
                 }
             }
@@ -158,6 +176,9 @@ pub fn parse_traces(body: &[u8]) -> Result<Vec<OtelFinding>, OtelParseError> {
     }
     Ok(found)
 }
+
+/// Claude Code のセッションの ID の属性。
+const SESSION_ATTR: &str = "session.id";
 
 fn array<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     value[key].as_array().into_iter().flatten()
@@ -245,11 +266,10 @@ fn error_class(span: &Value, attrs: &HashMap<&str, Attr<'_>>) -> Option<String> 
         .or_else(|| Some("error".into()))
 }
 
-fn finding(span: &Value) -> Option<OtelFinding> {
-    let attrs = attributes(span);
+fn finding(span: &Value, attrs: &HashMap<&str, Attr<'_>>) -> Option<OtelFinding> {
     let tool_use_id = || {
-        text(&attrs, "tool_use_id")
-            .or_else(|| text(&attrs, "gen_ai.tool.call.id"))
+        text(attrs, "tool_use_id")
+            .or_else(|| text(attrs, "gen_ai.tool.call.id"))
             .map(String::from)
     };
     match span["name"].as_str()? {
@@ -259,24 +279,33 @@ fn finding(span: &Value) -> Option<OtelFinding> {
         }),
         "claude_code.tool.execution" => Some(OtelFinding::ToolRun {
             tool_use_id: tool_use_id()?,
-            run_ms: duration_of(span, &attrs)?,
-            error_class: error_class(span, &attrs),
+            run_ms: duration_of(span, attrs)?,
+            error_class: error_class(span, attrs),
         }),
         "claude_code.tool.blocked_on_user" => Some(OtelFinding::Blocked {
             parent_span_id: span["parentSpanId"].as_str()?.to_string(),
-            waited_ms: duration_of(span, &attrs)?,
+            waited_ms: duration_of(span, attrs)?,
         }),
-        "claude_code.llm_request" => Some(OtelFinding::Llm {
-            response_id: text(&attrs, "gen_ai.response.id")
-                .or_else(|| text(&attrs, "request_id"))
-                .map(String::from),
-            started_ms: millis(&span["startTimeUnixNano"])?,
-            ended_ms: millis(&span["endTimeUnixNano"])?,
-            ttft_ms: number(&attrs, "ttft_ms"),
-            attempts: number(&attrs, "attempt"),
-            error_class: error_class(span, &attrs),
-            output_tokens: number(&attrs, "output_tokens"),
-        }),
+        "claude_code.llm_request" => {
+            // サブエージェントの呼び出し（`agent_id` がある、`agent.` で始まる出どころ）は、本体の
+            // スパンと取り違えないように読まない。
+            let subagent = text(attrs, "agent_id").is_some()
+                || text(attrs, "query_source_safe")
+                    .is_some_and(|source| source.starts_with("agent."));
+            if subagent {
+                return None;
+            }
+            Some(OtelFinding::Llm {
+                model: text(attrs, "model").map(String::from),
+                started_ms: millis(&span["startTimeUnixNano"])?,
+                ended_ms: millis(&span["endTimeUnixNano"])?,
+                ttft_ms: number(attrs, "ttft_ms"),
+                attempts: number(attrs, "attempt"),
+                failed: failed(span, attrs),
+                error_class: error_class(span, attrs),
+                output_tokens: number(attrs, "output_tokens"),
+            })
+        }
         _ => None,
     }
 }
@@ -336,7 +365,8 @@ mod tests {
                     "startTimeUnixNano": "1764581400000000000",
                     "endTimeUnixNano": "1764581403500000000",
                     "attributes": [
-                        attr("gen_ai.response.id", json!({ "stringValue": "msg_A" })),
+                        attr("model", json!({ "stringValue": "claude-opus-5-5" })),
+                        attr("gen_ai.response.id", json!({ "stringValue": "req_011A" })),
                         attr("ttft_ms", json!({ "intValue": "820" })),
                         attr("attempt", json!({ "intValue": 2 })),
                         attr("output_tokens", json!({ "intValue": "30" })),
@@ -370,18 +400,35 @@ mod tests {
                 },
                 { "name": "claude_code.interaction", "spanId": "i1" },
                 { "name": "claude_code.hook", "spanId": "h1" },
+                // サブエージェントの呼び出しと、セッションの中で動かした別の claude のスパンは読まない。
+                {
+                    "name": "claude_code.llm_request", "spanId": "a2",
+                    "startTimeUnixNano": "1764581400000000000",
+                    "endTimeUnixNano": "1764581403500000000",
+                    "attributes": [attr("agent_id", json!({ "stringValue": "sub-1" }))],
+                },
+                {
+                    "name": "claude_code.tool.execution", "spanId": "e2",
+                    "attributes": [
+                        attr("session.id", json!({ "stringValue": "nested" })),
+                        attr("tool_use_id", json!({ "stringValue": "toolu_9" })),
+                        attr("duration_ms", json!({ "intValue": 5 })),
+                    ],
+                },
             ]}],
         }]});
-        let found = parse_traces(body.to_string().as_bytes()).unwrap();
+        let s1 = SessionId("s1".into());
+        let found = parse_traces(body.to_string().as_bytes(), &s1).unwrap();
         assert_eq!(
             found,
             vec![
                 OtelFinding::Llm {
-                    response_id: Some("msg_A".into()),
+                    model: Some("claude-opus-5-5".into()),
                     started_ms: 1_764_581_400_000,
                     ended_ms: 1_764_581_403_500,
                     ttft_ms: Some(820),
                     attempts: Some(2),
+                    failed: false,
                     error_class: None,
                     output_tokens: Some(30),
                 },
@@ -400,7 +447,13 @@ mod tests {
                 },
             ]
         );
-        assert!(parse_traces(b"\x0a\x01").is_err(), "protobuf は読まない");
-        assert_eq!(parse_traces(b"{}").unwrap(), vec![]);
+        assert!(
+            parse_traces(b"\x0a\x01", &s1).is_err(),
+            "protobuf は読まない"
+        );
+        assert_eq!(parse_traces(b"{}", &s1).unwrap(), vec![]);
+        // 別のセッションの resource から来たものは全部読まない。
+        let other = parse_traces(body.to_string().as_bytes(), &SessionId("s2".into())).unwrap();
+        assert_eq!(other, vec![]);
     }
 }

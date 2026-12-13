@@ -424,8 +424,13 @@ pub trait TraceStore {
     /// 細かいことを足す。同じスパンに前に届いたものとは、値のある欄だけを書き換えて合わせる。
     /// スパンがまだ記録されていなくてもよい（記録されたら読むときにつながる）。
     fn put_span_details(&mut self, details: &[SpanDetailRecord]) -> Result<(), StoreError>;
-    /// `before_ms` より前に受け取った細かいことを消す。消した数を返す。
-    fn prune_span_details(&mut self, before_ms: i64) -> Result<usize, StoreError>;
+    /// `before_ms` より前に受け取った細かいことと、`orphan_before_ms` より前に受け取ったのに結ぶスパンが
+    /// まだないもの（結ぶ先のない送り）を消す。消した数を返す。
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError>;
 }
 
 /// 細かいことを前のものに合わせる。値のある欄だけを書き換える。

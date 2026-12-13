@@ -9,9 +9,12 @@
 //! - ツール：`claude_code.tool.execution` の長さ（実際に動いた時間）と失敗の種類を、ツールの呼び出しの
 //!   ID のスパンへ。`claude_code.tool.blocked_on_user` の長さ（権限の確認で待った時間）は、親の
 //!   `claude_code.tool` の呼び出しの ID のスパンへ。子が親より先に届くので、少しのあいだ覚えておく。
-//! - LLM の呼び出し：`claude_code.llm_request` の最初の応答までの時間・試した回数・失敗の種類を、応答の
-//!   ID（`msg_`）の `llm:` のスパンへ。ID がないときは、同じセッションで時刻の近い呼び出しが1つに
-//!   決まるときだけ結ぶ（出力のトークンが同じものを先にする）。
+//! - LLM の呼び出し：`claude_code.llm_request` の最初の応答までの時間・試した回数・失敗の種類を、
+//!   同じセッションの、時刻が近くモデルと成否の同じ `llm:` のスパンへ。それが1つに決まるとき（出力の
+//!   トークンが同じものが1つならそれ）だけ結び、迷うときは結ばない。トレースの応答の ID は要求の ID
+//!   （`req_`）で、Deck のスパンの `msg_` とは突き合わせられない。サブエージェントの呼び出しは結ばない。
+//! - セッションの中で動かした別の `claude` は環境変数を受け継いで同じ鍵で送るので、Claude Code の
+//!   セッションの ID（`session.id`）が違うスパンは読まない（[`parse_traces`]）。
 //!
 //! 中身（プロンプト、コマンド、出力）は Claude Code が既定で伏せており、こちらも読まない。
 
@@ -27,7 +30,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use deck_agent::otel::{OtelFinding, TRACE_HEADER, TRACES_PATH, check_trace_header, parse_traces};
-use deck_api::{SessionId, SpanDetail};
+use deck_api::{SessionId, SpanDetail, SpanStatus};
 use deck_store::SpanDetailRecord;
 
 use crate::Service;
@@ -40,7 +43,7 @@ const OTLP_BODY_MAX: usize = 4 * 1024 * 1024;
 const PENDING_FOR: Duration = Duration::from_secs(10 * 60);
 /// 覚えておく数の上限。超えたら古いものから忘れる。
 const PENDING_MAX: usize = 10_000;
-/// ID のない LLM の呼び出しを結ぶとき、Deck のスパンが始まってよい範囲（OTel のスパンの前後）。
+/// LLM の呼び出しを結ぶとき、Deck のスパンが始まってよい範囲（OTel のスパンの前後）。
 const LLM_BEFORE_MS: i64 = 2_000;
 const LLM_AFTER_MS: i64 = 5_000;
 
@@ -158,7 +161,10 @@ impl TraceReceiver {
                                 Some(waited_ms),
                             )),
                             None => {
-                                pending.blocked.insert(key, (waited_ms, now));
+                                // 1つのツールで何度か聞かれたら、待った長さを足す（Deck の測り方と同じ）。
+                                let entry = pending.blocked.entry(key).or_insert((0, now));
+                                entry.0 = entry.0.saturating_add(waited_ms);
+                                entry.1 = now;
                             }
                         }
                     }
@@ -182,11 +188,12 @@ impl TraceReceiver {
         let mut taken = HashSet::new();
         for finding in llm {
             let OtelFinding::Llm {
-                response_id,
+                model,
                 started_ms,
                 ended_ms,
                 ttft_ms,
                 attempts,
+                failed,
                 error_class,
                 output_tokens,
             } = finding
@@ -202,18 +209,17 @@ impl TraceReceiver {
             if detail == SpanDetail::default() {
                 continue;
             }
-            let span_id = match response_id.filter(|id| id.starts_with("msg_")) {
-                Some(id) => Some(format!("llm:{id}")),
-                None => {
-                    let candidates = self.service.llm_spans_between(
-                        session,
-                        started_ms - LLM_BEFORE_MS,
-                        ended_ms + LLM_AFTER_MS,
-                    );
-                    nearest_llm(&candidates, &taken, started_ms, output_tokens)
-                }
+            let candidates = self.service.llm_spans_between(
+                session,
+                started_ms - LLM_BEFORE_MS,
+                ended_ms + LLM_AFTER_MS,
+            );
+            let call = LlmCall {
+                model: model.as_deref(),
+                failed,
+                output_tokens,
             };
-            if let Some(span_id) = span_id {
+            if let Some(span_id) = matching_llm(&candidates, &taken, &call) {
                 taken.insert(span_id.clone());
                 out.push(record(span_id, detail, None));
             }
@@ -222,34 +228,45 @@ impl TraceReceiver {
     }
 }
 
-/// 応答の ID のない LLM の呼び出しを結ぶ先。まだ細かいことのないスパンのうち、出力のトークンが同じ
-/// ものが1つに決まればそれ、トークンで決まらなければ候補がちょうど1つのときだけ。迷うときは結ばない。
-fn nearest_llm(
+/// 結ぶ先を探す LLM の呼び出し。
+struct LlmCall<'a> {
+    model: Option<&'a str>,
+    failed: bool,
+    output_tokens: Option<u32>,
+}
+
+/// LLM の呼び出しを結ぶ先。まだ細かいことがなく、モデルと成否の同じスパンのうち、出力のトークンが
+/// 同じものがちょうど1つならそれ、そうでなければ候補がちょうど1つのときだけ。迷うときは結ばない。
+fn matching_llm(
     candidates: &[deck_api::TraceSpan],
     taken: &HashSet<String>,
-    started_ms: i64,
-    output_tokens: Option<u32>,
+    call: &LlmCall<'_>,
 ) -> Option<String> {
     let open: Vec<&deck_api::TraceSpan> = candidates
         .iter()
         .filter(|span| span.detail.is_none() && !taken.contains(&span.span_id))
+        .filter(|span| call.model.is_none_or(|model| same_model(model, &span.name)))
+        .filter(|span| (span.status == SpanStatus::Error) == call.failed)
         .collect();
-    let same_tokens: Vec<&&deck_api::TraceSpan> = match output_tokens {
+    let same_tokens: Vec<&deck_api::TraceSpan> = match call.output_tokens {
         Some(tokens) if tokens > 0 => open
             .iter()
+            .copied()
             .filter(|span| span.tokens.as_ref().is_some_and(|t| t.output == tokens))
             .collect(),
         _ => Vec::new(),
     };
     let pick = match (same_tokens.as_slice(), open.as_slice()) {
-        ([only], _) => *only,
-        ([], [only]) => only,
-        (several, _) if several.len() > 1 => several
-            .iter()
-            .min_by_key(|span| (span.started_ms - started_ms).abs())?,
+        ([only], _) | (_, [only]) => *only,
         _ => return None,
     };
     Some(pick.span_id.clone())
+}
+
+/// 同じモデルか。`claude-opus-5-5[1m]` のような添え書きは比べない。
+fn same_model(a: &str, b: &str) -> bool {
+    let base = |model: &str| model.split('[').next().unwrap_or(model).trim().to_string();
+    base(a) == base(b)
 }
 
 /// 受け口の router。
@@ -295,13 +312,13 @@ async fn handle(
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("gzip"));
     let bytes = if gzip {
         match gunzip(&bytes) {
-            Some(bytes) => bytes,
-            None => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+            Ok(bytes) => bytes,
+            Err(status) => return status.into_response(),
         }
     } else {
         bytes.to_vec()
     };
-    let findings = match parse_traces(&bytes) {
+    let findings = match parse_traces(&bytes, &session) {
         Ok(findings) => findings,
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
@@ -318,33 +335,36 @@ async fn handle(
         .into_response()
 }
 
-/// 展開する。上限を超えるか壊れていれば `None`。
-fn gunzip(bytes: &[u8]) -> Option<Vec<u8>> {
+/// 展開する。上限を超えれば 413、壊れていれば 400。
+fn gunzip(bytes: &[u8]) -> Result<Vec<u8>, StatusCode> {
     let mut out = Vec::new();
     flate2::read::GzDecoder::new(bytes)
         .take(OTLP_BODY_MAX as u64 + 1)
         .read_to_end(&mut out)
-        .ok()?;
-    (out.len() <= OTLP_BODY_MAX).then_some(out)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if out.len() > OTLP_BODY_MAX {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{SpanKind, SpanStatus, SpanTokens, Timestamp, TraceSpan};
+    use deck_api::{SpanKind, SpanTokens, Timestamp, TraceSpan};
 
     use super::*;
 
-    fn llm(id: &str, started_ms: i64, output: u32) -> TraceSpan {
+    fn llm(id: &str, model: &str, status: SpanStatus, output: u32) -> TraceSpan {
         TraceSpan {
             session: SessionId("s1".into()),
             span_id: id.into(),
             parent_id: None,
             turn_id: None,
             kind: SpanKind::Llm,
-            name: "model".into(),
-            status: SpanStatus::Ok,
-            started_at: Timestamp::from_unix_secs(started_ms / 1000).unwrap(),
-            started_ms,
+            name: model.into(),
+            status,
+            started_at: Timestamp::from_unix_secs(10).unwrap(),
+            started_ms: 10_000,
             duration_ms: Some(1_000),
             tokens: Some(SpanTokens {
                 input: 1,
@@ -357,49 +377,85 @@ mod tests {
         }
     }
 
+    fn call(model: Option<&str>, failed: bool, output_tokens: Option<u32>) -> LlmCall<'_> {
+        LlmCall {
+            model,
+            failed,
+            output_tokens,
+        }
+    }
+
     #[test]
-    fn an_llm_call_without_an_id_joins_only_when_one_span_fits() {
+    fn an_llm_call_joins_only_the_one_span_that_fits() {
         let none = HashSet::new();
-        let a = llm("llm:msg_a", 10_000, 30);
-        let b = llm("llm:msg_b", 11_000, 40);
+        let opus = "claude-opus-5-5";
+        let a = llm("llm:msg_a", opus, SpanStatus::Ok, 30);
+        let b = llm("llm:msg_b", opus, SpanStatus::Ok, 40);
+        let both = [a.clone(), b.clone()];
         // トークンで1つに決まる。
         assert_eq!(
-            nearest_llm(&[a.clone(), b.clone()], &none, 10_500, Some(40)),
+            matching_llm(&both, &none, &call(Some(opus), false, Some(40))),
             Some("llm:msg_b".into())
         );
         // トークンで決まらず、候補が2つなら結ばない。
         assert_eq!(
-            nearest_llm(&[a.clone(), b.clone()], &none, 10_500, Some(7)),
+            matching_llm(&both, &none, &call(Some(opus), false, Some(7))),
             None
         );
+        assert_eq!(matching_llm(&both, &none, &call(None, false, None)), None);
+        // 候補が1つなら結ぶ。添え書きのあるモデルも同じモデル。
+        let only_a = std::slice::from_ref(&a);
         assert_eq!(
-            nearest_llm(&[a.clone(), b.clone()], &none, 10_500, None),
-            None
-        );
-        // 候補が1つなら結ぶ。もう結んだもの、細かいことのあるものは候補にしない。
-        assert_eq!(
-            nearest_llm(std::slice::from_ref(&a), &none, 10_500, None),
+            matching_llm(
+                only_a,
+                &none,
+                &call(Some("claude-opus-5-5[1m]"), false, None)
+            ),
             Some("llm:msg_a".into())
         );
+        // モデルの違う呼び出し（ツールの中の要約など）は結ばない。
+        assert_eq!(
+            matching_llm(only_a, &none, &call(Some("claude-haiku-5-5"), false, None)),
+            None
+        );
+        // 失敗した呼び出しは失敗したスパンにだけ、成功した呼び出しは成功したスパンにだけ結ぶ。
+        let mixed = [a.clone(), llm("llm:msg_f", opus, SpanStatus::Error, 0)];
+        assert_eq!(
+            matching_llm(&mixed, &none, &call(Some(opus), true, None)),
+            Some("llm:msg_f".into())
+        );
+        assert_eq!(
+            matching_llm(&mixed, &none, &call(Some(opus), false, None)),
+            Some("llm:msg_a".into())
+        );
+        // もう結んだもの、細かいことのあるものは候補にしない。
         let taken = HashSet::from(["llm:msg_a".to_string()]);
         assert_eq!(
-            nearest_llm(&[a.clone(), b.clone()], &taken, 10_500, None),
+            matching_llm(&both, &taken, &call(Some(opus), false, None)),
             Some("llm:msg_b".into())
         );
-        let mut detailed = b.clone();
+        let mut detailed = b;
         detailed.detail = Some(SpanDetail::default());
-        assert_eq!(nearest_llm(&[a, detailed], &taken, 10_500, None), None);
+        assert_eq!(
+            matching_llm(&[a, detailed], &taken, &call(Some(opus), false, None)),
+            None
+        );
     }
 
     #[test]
-    fn gunzip_stops_at_the_limit() {
+    fn gunzip_stops_at_the_limit_and_refuses_broken_input() {
         use std::io::Write;
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(b"{}").unwrap();
-        assert_eq!(gunzip(&encoder.finish().unwrap()), Some(b"{}".to_vec()));
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&vec![b' '; OTLP_BODY_MAX + 1]).unwrap();
-        assert_eq!(gunzip(&encoder.finish().unwrap()), None);
-        assert_eq!(gunzip(b"not gzip"), None);
+        let gzip = |bytes: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        assert_eq!(gunzip(&gzip(b"{}")), Ok(b"{}".to_vec()));
+        assert_eq!(
+            gunzip(&gzip(&vec![b' '; OTLP_BODY_MAX + 1])),
+            Err(StatusCode::PAYLOAD_TOO_LARGE)
+        );
+        assert_eq!(gunzip(b"not gzip"), Err(StatusCode::BAD_REQUEST));
     }
 }

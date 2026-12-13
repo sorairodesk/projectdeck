@@ -480,9 +480,20 @@ impl TraceStore for MemoryStore {
         Ok(())
     }
 
-    fn prune_span_details(&mut self, before_ms: i64) -> Result<usize, StoreError> {
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError> {
         let before = self.span_details.len();
-        self.span_details.retain(|d| d.received_ms >= before_ms);
+        let spans = &self.spans;
+        self.span_details.retain(|d| {
+            d.received_ms >= before_ms
+                && (d.received_ms >= orphan_before_ms
+                    || spans
+                        .iter()
+                        .any(|s| s.session == d.session && s.span_id == d.span_id))
+        });
         Ok(before - self.span_details.len())
     }
 
