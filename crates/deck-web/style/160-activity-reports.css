@@ -74,6 +74,8 @@ a.map-item:hover { text-decoration: none; border-color: var(--tone); background:
 a.history-line:hover { text-decoration: none; background: var(--surface-hover); color: var(--ink); }
 .history-time { flex: none; min-width: var(--size-time); color: var(--ink-subtle); font-variant-numeric: tabular-nums; }
 .history-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* 報告の行の書いた人。本文が長くても切らずに出す */
+.history-author { flex: none; max-width: 12em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--weight-strong); }
 .history-post { display: grid; gap: var(--space-4); }
 .history-post .meta { margin: 0; }
 .history-post .body { margin: 0; white-space: pre-wrap; }
