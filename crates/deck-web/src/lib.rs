@@ -5,6 +5,7 @@
 
 pub mod activity;
 pub mod agent_list;
+pub mod annotate;
 pub mod answer;
 pub mod attach;
 pub mod attention_context;

@@ -2,6 +2,7 @@
 
 mod activity;
 mod agents;
+mod annotate;
 mod answer;
 mod app;
 mod attach;
