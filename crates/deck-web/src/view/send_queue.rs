@@ -7,8 +7,8 @@
 use std::future::Future;
 
 use deck_api::{
-    ApiErrorKind, AttachmentId, CoordinatorId, IdempotencyKey, QueuedMessage, QueuedMessageId,
-    QueuedMessageList, SessionId,
+    AttachmentId, CoordinatorId, IdempotencyKey, QueuedMessage, QueuedMessageId, QueuedMessageList,
+    SessionId,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -262,11 +262,9 @@ pub fn drain_outbox<T, F, Fut>(
                 }
                 Err(failure) => {
                     let reason = format!("送れませんでした：{failure}");
-                    // サービスが今の状態では受けられないと断った（再開できないセッションなど）。
-                    let refused = matches!(
-                        &failure,
-                        ClientError::Api(error) if error.kind == ApiErrorKind::Conflict
-                    );
+                    // サービスが、このセッションはもう再開できないと断った（#449 の `new_session`）。
+                    // 少し待てば送れる断り（`retry_later`）は、ほかの失敗と同じく「送り直す」を待つ。
+                    let refused = failure.needs_new_session();
                     outbox.try_update(|o| {
                         if refused {
                             o.refuse(reason);
@@ -321,15 +319,21 @@ pub fn OutboxView(
                         <p class="hint">"写真つきの文を取りやめると、写真は外れます。書き戻したあとで選び直してください。"</p>
                     })}
                     {restart().map(|_| view! {
-                        <p class="hint">"再開できないと断られたときは、新しいセッションを始めて、この文をそこへ送れます。少し待てば送れるときは「送り直す」を押してください。"</p>
+                        <p class="hint">"このセッションはもう続きを受けられません。新しいセッションを始めて、この文をそこへ送れます。"</p>
                     })}
                     <div class="actions">
                         {restart().map(|on_restart| view! {
-                            <button type="button" on:click=move |_| on_restart.run(())>
+                            <button type="button" class="primary" on:click=move |_| on_restart.run(())>
                                 "新しいセッションで始める"
                             </button>
                         })}
-                        <button type="button" class="primary" on:click=move |_| on_retry.run(())>"送り直す"</button>
+                        <button
+                            type="button"
+                            class=move || if restart().is_some() { "" } else { "primary" }
+                            on:click=move |_| on_retry.run(())
+                        >
+                            "送り直す"
+                        </button>
                         <button
                             type="button"
                             on:click=move |_| {
