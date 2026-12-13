@@ -31,9 +31,11 @@ jobs:
     name: Swift の型が deck-api と同じか
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cargo/bin/typeshare
           key: typeshare-cli-1.13.4-${{ runner.os }}
@@ -52,7 +54,7 @@ jobs:
     name: DeckKit のテスト（Linux）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Swift の版
         run: swift --version
       - name: テスト
@@ -62,7 +64,7 @@ jobs:
     name: アプリのビルドとテスト（macOS）
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Xcode の版
         run: xcodebuild -version
       - name: DeckKit のテスト（Apple の Foundation）
@@ -90,7 +92,7 @@ jobs:
           grep -q 'BUILD SUCCEEDED' "$RUNNER_TEMP/mac.log"
       - name: ビルドの記録を残す
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: xcodebuild-logs
           path: ${{ runner.temp }}/*.log
