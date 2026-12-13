@@ -56,13 +56,6 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 /// 1つの時機に書けるコマンドの数の上限。
 const MAX_COMMANDS: usize = 20;
 /// `setup` の1つのコマンドを待つ時間（依存の導入を見込む）。
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "判断待ちで承認して setup を動かす所（#94 の次の PR）から使う"
-    )
-)]
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// `remove` の1つのコマンドを待つ時間（片付けを長く止めない）。
 pub const REMOVE_TIMEOUT: Duration = Duration::from_secs(2 * 60);
@@ -185,13 +178,6 @@ pub fn is_approved(path: &Path, digest: &str) -> bool {
 }
 
 /// 中身のハッシュ `digest` のフックを、`path`（clone か、その worktree）の clone で承認したと記録する。
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "判断待ちで承認して setup を動かす所（#94 の次の PR）から使う"
-    )
-)]
 pub fn approve(path: &Path, digest: &str) -> Result<(), String> {
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("フックのハッシュの形が違う".into());
