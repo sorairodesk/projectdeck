@@ -477,6 +477,51 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
     }
 }
 
+/// 区画の確定と見込み、重なる Track（#309）。見込みは点線の枠で、ロックに使わないと添える。
+fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
+    let cards::LaneEntry {
+        fixed,
+        planned,
+        overlaps,
+        parallel,
+    } = lanes;
+    let chips = (!fixed.is_empty() || !planned.is_empty()).then(|| {
+        view! {
+            <span class="lane-row" data-ui="lane-row">
+                {fixed
+                    .into_iter()
+                    .map(|lane| view! {
+                        <span class="lane lane-fixed" title="確定の区画。同じ区画の作業は同時に1つだけ走る">{lane}</span>
+                    })
+                    .collect_view()}
+                {(!planned.is_empty()).then(|| view! {
+                    <span class="lane-note" title="つないだ Issue の area: ラベルから読んだ区画。ロックには使わない">"見込み"</span>
+                })}
+                {planned
+                    .into_iter()
+                    .map(|lane| view! {
+                        <span class="lane lane-planned" title="区画の見込み。ロックには使わない">{lane}</span>
+                    })
+                    .collect_view()}
+            </span>
+        }
+    });
+    let overlaps = overlaps
+        .into_iter()
+        .map(|o| {
+            let text = format!("重なる：{}（{}）", o.title, o.lanes.join("・"));
+            view! { <span class="weak lane-overlap" data-ui="lane-overlap">{text}</span> }
+        })
+        .collect_view();
+    view! {
+        {chips}
+        {overlaps}
+        {parallel.then(|| view! {
+            <span class="weak lane-parallel" data-ui="lane-parallel">"並列に走れる見込み"</span>
+        })}
+    }
+}
+
 /// 看板のカード（deck-ui の `work_card`）。下地と枠はエージェントの状態の色にする。
 /// 本体は Issue を開き、下の入口は Issue、PR、エージェントと会話のセッションの会話を開く。
 #[component]
@@ -506,6 +551,7 @@ fn TrackCardView(
         order,
         order_setting,
         model,
+        lanes,
     } = card;
     let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
     let kind = match &pr {
@@ -550,6 +596,7 @@ fn TrackCardView(
                 {move || line.with(|l| l.text.clone())}
             </span>
         })}
+        {lanes.map(lane_rows)}
         {order_rows(order)}
     }
     .into_any();
