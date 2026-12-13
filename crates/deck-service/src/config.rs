@@ -361,6 +361,11 @@ pub struct MergeQueueSettings {
     /// キューに入れるときに PR に付けるラベル。ワークフローの `QUEUE_LABEL` と同じにする。省くと `queue`。
     #[serde(default)]
     pub queue_label: Option<String>,
+    /// GitHub の自動マージを待つ PR を、merge 先に1本ずつ追いつかせるか（「Update branch」）。
+    /// merge 先のブランチ保護が「最新に追いつく」を求めると、1本 merge するたびにほかの PR が古くなって
+    /// 止まるのを、Deck がほどく。省くと `true`。`false` で止める（GitHub の設定は変えない）。
+    #[serde(default)]
+    pub catch_up: Option<bool>,
 }
 
 /// `merge_queue` の `merged_by`（前の版の項目）。
@@ -1194,6 +1199,7 @@ impl FileConfig {
                 review_parallel: queue
                     .review_parallel
                     .map_or(DEFAULT_REVIEW_PARALLEL, |n| n as usize),
+                catch_up: queue.catch_up.unwrap_or(true),
             })
             .collect()
     }
@@ -1782,6 +1788,13 @@ mod tests {
         // auto_enqueue の既定は独立レビューが Draft も3件まで並列に読む。
         assert!(repos[0].agent_review && repos[0].review_drafts);
         assert_eq!(repos[0].review_parallel, 3);
+        // 自動マージを待つ PR の追いつかせは、省くと動き、false で止める。
+        assert!(repos[0].catch_up);
+        let stopped = text.replace(
+            "\"auto_enqueue\": true",
+            "\"auto_enqueue\": true, \"catch_up\": false",
+        );
+        assert!(!FileConfig::parse(&stopped).unwrap().queue_repos()[0].catch_up);
 
         // 前の名前の bot も、独立レビューとして読む。
         let bot = text.replace(

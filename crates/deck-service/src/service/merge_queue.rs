@@ -55,6 +55,8 @@ pub struct QueueRepo {
     pub review_drafts: bool,
     /// 同時に動かす独立レビューの数。
     pub review_parallel: usize,
+    /// `true` なら、GitHub の自動マージを待つ PR を、merge 先に1本ずつ追いつかせる（[`catch_up`]）。
+    pub catch_up: bool,
 }
 
 /// 動いているサービスの版を調べる。本物は [`SystemDeployer`]。本番投入そのものはキューの外で行うので、
@@ -159,6 +161,8 @@ pub struct MergeQueue {
     /// 自動の流れ（独立レビュー・`auto_enqueue`・承認なしの dot の `enqueue_pr`）に入れてよい PR か
     /// （[`gate`]）。
     pr_gate: gate::PrGate,
+    /// 自動マージを待つ PR の追いつかせの覚え（[`catch_up`]）。
+    catch_up: Mutex<catch_up::CatchUp>,
 }
 
 impl MergeQueue {
@@ -178,6 +182,7 @@ impl MergeQueue {
             not_deployed: Default::default(),
             taken_over: Default::default(),
             pr_gate: gate::default_gate(),
+            catch_up: Default::default(),
         }
     }
 }
@@ -512,6 +517,9 @@ impl Service {
             let found = open.iter().find(|pr| pr.number == entry.pr.number().0);
             self.follow(queue, config, entry, found)?;
         }
+        if config.catch_up {
+            self.catch_up(queue, config, &open);
+        }
         if config.auto_enqueue {
             self.advance_reviews(queue, config, open)?;
         }
@@ -842,6 +850,7 @@ impl From<SourceError> for QueueError {
 
 pub(super) mod notices;
 pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
+mod catch_up;
 mod gate;
 pub(super) use gate::adopted as adopted_column;
 mod prechecks;

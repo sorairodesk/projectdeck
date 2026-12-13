@@ -35,7 +35,10 @@ pub use claude::ClaudeAgentsSource;
 pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
 pub use issue_writer::GitHubIssueWriter;
-pub use merge_queue::{GitHubMergeQueue, MergeQueueGitHub, QueuePr, ReviewMaterial};
+pub use merge_queue::{
+    BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, PrBranch, QueuePr,
+    ReviewMaterial,
+};
 #[cfg(feature = "orca-import")]
 pub use orca::{OrcaCli, OrcaInventory, OrcaItemQuestion, OrcaTranscript};
 pub use path_policy::PathPolicy;

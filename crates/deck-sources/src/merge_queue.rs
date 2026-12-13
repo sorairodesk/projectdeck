@@ -1,6 +1,7 @@
 //! マージキューが GitHub に対して行う読み書き（`gh api`）。呼んでよいのは deck-service のマージキュー
 //! だけで、キューに入れる PR（`auto_enqueue` では、入れる前に bot が読んで通した PR を含む）にだけ使う。
-//! merge は GitHub Actions のキューが行うので、ここにあるのはラベルの付け外しと読み取りだけ。
+//! merge は GitHub Actions のキューが行うので、ここにあるのはラベルの付け外しと読み取りと、自動マージを
+//! 待つ PR を merge 先に追いつかせる（GitHub の「Update branch」）ことだけ。
 //!
 //! 値は引数として渡し、シェルを通さない。本文の値は `-f`（そのままの文字列）で渡す。
 
@@ -34,6 +35,51 @@ pub struct QueuePr {
     pub head_branch: String,
     /// PR を出した GitHub のアカウント（login）。
     pub author: String,
+    /// GitHub の自動マージ（auto-merge）が有効か。
+    pub auto_merge: bool,
+}
+
+/// PR のブランチの、merge 先に対する様子（GitHub の `mergeable_state`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchState {
+    /// merge 先より古い（`behind`）。追いつかせれば merge できる見込み。
+    Behind,
+    /// 今 merge できる（`clean`・`unstable`・`has_hooks`）。自動マージならすぐ merge される。
+    Mergeable,
+    /// 必須のチェックやレビューを待っている（`blocked`）。チェックが走っているか落ちたかは分からない。
+    Blocked,
+    /// 衝突している（`dirty`）。人が直すまで追いつかせられない。
+    Conflicted,
+    /// GitHub がまだ計算していないか、ほかの値（`unknown`・`draft` など）。
+    Unknown,
+}
+
+impl BranchState {
+    fn parse(mergeable_state: Option<&str>) -> Self {
+        match mergeable_state {
+            Some("behind") => Self::Behind,
+            Some("clean" | "unstable" | "has_hooks") => Self::Mergeable,
+            Some("blocked") => Self::Blocked,
+            Some("dirty") => Self::Conflicted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// PR 1つのブランチの様子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBranch {
+    pub state: BranchState,
+    pub head_sha: String,
+}
+
+/// コミット1つのチェック（GitHub Actions などの check run）の様子。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChecksSummary {
+    /// まだ終わっていないチェックがある。
+    pub running: bool,
+    /// 失敗したチェック（失敗・時間切れ・取り消し・起動の失敗・対応待ち）がある。
+    pub failed: bool,
 }
 
 /// bot が PR をレビューするときに読むもの。
@@ -71,6 +117,18 @@ pub trait MergeQueueGitHub: Send + Sync {
     fn remove_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError>;
     /// PR にこのラベルを付けたことが一度でもあるか（今は外れていても）。前の版の件を引き継ぐときだけ使う。
     fn ever_labeled(&self, repo: &RepoRef, number: u32, label: &str) -> Result<bool, SourceError>;
+    /// PR のブランチの、merge 先に対する様子。自動マージを待つ PR を追いつかせるときだけ使う。
+    fn branch(&self, repo: &RepoRef, number: u32) -> Result<PrBranch, SourceError>;
+    /// コミットのチェックの様子。自動マージを待つ PR を追いつかせるときだけ使う。
+    fn checks(&self, repo: &RepoRef, sha: &str) -> Result<ChecksSummary, SourceError>;
+    /// PR のブランチに merge 先を取り込む（GitHub の「Update branch」）。head が `expected_head_sha` から
+    /// 動いていたら GitHub が断る。自動マージを待つ PR を追いつかせるときだけ使う。
+    fn update_branch(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        expected_head_sha: &str,
+    ) -> Result<(), SourceError>;
 }
 
 #[derive(Deserialize)]
@@ -97,6 +155,25 @@ struct ApiPr {
     /// 消えたアカウントでは `null`。
     #[serde(default)]
     user: Option<ApiUser>,
+    /// 自動マージが有効なら中身がある。無効なら `null`。
+    #[serde(default)]
+    auto_merge: Option<serde_json::Value>,
+    /// PR を1つ読んだときだけ入る。
+    #[serde(default)]
+    mergeable_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRuns {
+    #[serde(default)]
+    check_runs: Vec<ApiCheckRun>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRun {
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -266,6 +343,7 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
         head_sha: pr.head.sha,
         head_branch: pr.head.name,
         author: pr.user.map(|u| u.login).unwrap_or_default(),
+        auto_merge: pr.auto_merge.is_some_and(|v| !v.is_null()),
         labels: pr.labels.into_iter().map(|l| l.name).collect(),
         merge_sha: pr.merge_commit_sha.filter(|_| state == PrState::Merged),
         body: pr.body.unwrap_or_default(),
@@ -394,6 +472,52 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             .iter()
             .any(|e| e.event == "labeled" && e.label.as_ref().is_some_and(|l| l.name == label)))
     }
+
+    fn branch(&self, repo: &RepoRef, number: u32) -> Result<PrBranch, SourceError> {
+        let pr: ApiPr = self.read(repo, &format!("{}/pulls/{number}", repo_path(repo)))?;
+        Ok(PrBranch {
+            state: BranchState::parse(pr.mergeable_state.as_deref()),
+            head_sha: pr.head.sha,
+        })
+    }
+
+    fn checks(&self, repo: &RepoRef, sha: &str) -> Result<ChecksSummary, SourceError> {
+        // 100件を超えるチェックはまれなので、1ページ目だけを見る。
+        let runs: ApiCheckRuns = self.read(
+            repo,
+            &format!("{}/commits/{sha}/check-runs?per_page=100", repo_path(repo)),
+        )?;
+        Ok(runs
+            .check_runs
+            .iter()
+            .fold(ChecksSummary::default(), |summary, run| ChecksSummary {
+                running: summary.running || run.status != "completed",
+                failed: summary.failed
+                    || matches!(
+                        run.conclusion.as_deref(),
+                        Some(
+                            "failure"
+                                | "timed_out"
+                                | "cancelled"
+                                | "startup_failure"
+                                | "action_required"
+                        )
+                    ),
+            }))
+    }
+
+    fn update_branch(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        expected_head_sha: &str,
+    ) -> Result<(), SourceError> {
+        let path = format!("{}/pulls/{number}/update-branch", repo_path(repo));
+        let expected = format!("expected_head_sha={expected_head_sha}");
+        self.call::<serde_json::Value>(repo, &["-X", "PUT", &path, "-f", &expected])?
+            .map(|_| ())
+            .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
+    }
 }
 
 #[cfg(test)]
@@ -494,6 +618,87 @@ mod tests {
                 "repos/example/project-deck/pulls?state=open&base=develop&per_page=100"
             ]
         );
+    }
+
+    #[test]
+    fn reads_auto_merge_the_branch_state_and_checks_and_updates_a_branch() {
+        let (github, script) = queue(vec![
+            ok(r#"[
+                {"number":1,"title":"a","html_url":"u1","state":"open","draft":false,
+                 "base":{"ref":"develop"},"head":{"sha":"h1","repo":{"full_name":"example/project-deck"}},
+                 "auto_merge":{"merge_method":"squash"}},
+                {"number":2,"title":"b","html_url":"u2","state":"open","draft":false,
+                 "base":{"ref":"develop"},"head":{"sha":"h2","repo":{"full_name":"example/project-deck"}},
+                 "auto_merge":null}
+            ]"#),
+            ok(
+                r#"{"number":1,"title":"a","html_url":"u1","state":"open","draft":false,
+                "base":{"ref":"develop"},"head":{"sha":"h1"},"mergeable_state":"behind"}"#,
+            ),
+            ok(r#"{"check_runs":[
+                {"status":"completed","conclusion":"success"},
+                {"status":"in_progress","conclusion":null},
+                {"status":"completed","conclusion":"timed_out"}
+            ]}"#),
+            ok(r#"{"message":"Updating pull request branch.","url":"u"}"#),
+            fail("gh: expected head sha didn't match current head ref. (HTTP 422)"),
+        ]);
+        let prs = github.open_prs(&repo(), "develop").unwrap();
+        let auto: Vec<_> = prs.iter().map(|p| (p.number, p.auto_merge)).collect();
+        assert_eq!(auto, [(1, true), (2, false)]);
+        assert_eq!(
+            github.branch(&repo(), 1).unwrap(),
+            PrBranch {
+                state: BranchState::Behind,
+                head_sha: "h1".into()
+            }
+        );
+        assert_eq!(
+            github.checks(&repo(), "h1").unwrap(),
+            ChecksSummary {
+                running: true,
+                failed: true
+            }
+        );
+        github.update_branch(&repo(), 1, "h1").unwrap();
+        assert!(github.update_branch(&repo(), 1, "h0").is_err());
+        let calls = script.calls.lock().unwrap();
+        assert_eq!(calls[1], ["api", "repos/example/project-deck/pulls/1"]);
+        assert_eq!(
+            calls[2],
+            [
+                "api",
+                "repos/example/project-deck/commits/h1/check-runs?per_page=100"
+            ]
+        );
+        assert_eq!(
+            calls[3],
+            [
+                "api",
+                "-X",
+                "PUT",
+                "repos/example/project-deck/pulls/1/update-branch",
+                "-f",
+                "expected_head_sha=h1"
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_the_mergeable_states() {
+        for (state, expected) in [
+            (Some("behind"), BranchState::Behind),
+            (Some("clean"), BranchState::Mergeable),
+            (Some("unstable"), BranchState::Mergeable),
+            (Some("has_hooks"), BranchState::Mergeable),
+            (Some("blocked"), BranchState::Blocked),
+            (Some("dirty"), BranchState::Conflicted),
+            (Some("unknown"), BranchState::Unknown),
+            (Some("draft"), BranchState::Unknown),
+            (None, BranchState::Unknown),
+        ] {
+            assert_eq!(BranchState::parse(state), expected, "{state:?}");
+        }
     }
 
     #[test]
