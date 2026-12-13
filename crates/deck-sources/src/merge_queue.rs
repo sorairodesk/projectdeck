@@ -134,6 +134,43 @@ pub trait MergeQueueGitHub: Send + Sync {
     fn set_auto_merge(&self, repo: &RepoRef, number: u32, on: bool) -> Result<(), SourceError>;
     /// Issue の本文（なければ空）。PR の作業の Issue に書いた完了の条件を読むときだけ使う。
     fn issue_body(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError>;
+    /// コミットのファイルの道のり（ファイルだけ、フォルダは含めない）。GitHub が大きすぎて途中で切った
+    /// ときは、読めた分。変えたファイルとテストの対応を作るときだけ使う。
+    fn file_paths(&self, repo: &RepoRef, sha: &str) -> Result<Vec<String>, SourceError>;
+    /// コミットのファイルの中身。ないファイルは `None`。変えたファイルとテストの対応を作るときだけ使う。
+    fn file_text(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+        sha: &str,
+    ) -> Result<Option<String>, SourceError>;
+}
+
+#[derive(Deserialize)]
+struct ApiTree {
+    #[serde(default)]
+    tree: Vec<ApiTreeEntry>,
+}
+
+#[derive(Deserialize)]
+struct ApiTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// URL の道のりに入れる形（`/` と英数字・`-._~` 以外を `%XX` にする）。
+fn encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for byte in path.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -362,6 +399,52 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
 }
 
 impl MergeQueueGitHub for GitHubMergeQueue {
+    fn file_paths(&self, repo: &RepoRef, sha: &str) -> Result<Vec<String>, SourceError> {
+        let tree: ApiTree = self.read(
+            repo,
+            &format!("{}/git/trees/{sha}?recursive=1", repo_path(repo)),
+        )?;
+        Ok(tree
+            .tree
+            .into_iter()
+            .filter(|entry| entry.kind == "blob")
+            .map(|entry| entry.path)
+            .collect())
+    }
+
+    fn file_text(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+        sha: &str,
+    ) -> Result<Option<String>, SourceError> {
+        let api = format!(
+            "{}/contents/{}?ref={sha}",
+            repo_path(repo),
+            encode_path(path)
+        );
+        let output = self.run(
+            repo,
+            &["api", &api, "-H", "Accept: application/vnd.github.raw"],
+        )?;
+        if output.code == Some(0) {
+            return Ok(Some(output.stdout));
+        }
+        if http_status(&output.stderr) == Some(404) {
+            return Ok(None);
+        }
+        if output.stderr.contains("HTTP 401") || output.stderr.contains("gh auth login") {
+            return Err(SourceError::Unauthorized(format!(
+                "gh api {api}: {}",
+                stderr_excerpt(&output)
+            )));
+        }
+        Err(SourceError::Failed(format!(
+            "gh api {api}: {}",
+            stderr_excerpt(&output)
+        )))
+    }
+
     fn issue_body(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError> {
         let issue: ApiIssueBody =
             self.read(repo, &format!("{}/issues/{number}", repo_path(repo)))?;
@@ -842,6 +925,44 @@ mod tests {
         assert!(calls[1].join(" ").contains("disablePullRequestAutoMerge"));
         assert!(calls[3].join(" ").contains("mergeMethod: SQUASH"));
         assert!(github.set_auto_merge(&repo(), 7, true).is_err());
+    }
+
+    #[test]
+    fn lists_the_files_of_a_commit_and_reads_one() {
+        let tree = r#"{"tree":[{"path":"crates","type":"tree"},
+            {"path":"crates/a/src/lib.rs","type":"blob"}],"truncated":false}"#;
+        let (github, script) = queue(vec![
+            ok(tree),
+            ok("fn a() {}\n"),
+            fail("gh: Not Found (HTTP 404)"),
+        ]);
+        assert_eq!(
+            github.file_paths(&repo(), "abc").unwrap(),
+            vec!["crates/a/src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            github
+                .file_text(&repo(), "crates/a/src/lib.rs", "abc")
+                .unwrap()
+                .as_deref(),
+            Some("fn a() {}\n")
+        );
+        assert_eq!(
+            github.file_text(&repo(), "docs/日本.md", "abc").unwrap(),
+            None
+        );
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls[0].join(" ").contains("git/trees/abc?recursive=1"));
+        assert!(
+            calls[1]
+                .join(" ")
+                .contains("contents/crates/a/src/lib.rs?ref=abc")
+        );
+        assert!(
+            calls[2]
+                .join(" ")
+                .contains("contents/docs/%E6%97%A5%E6%9C%AC.md?ref=abc")
+        );
     }
 
     #[test]
