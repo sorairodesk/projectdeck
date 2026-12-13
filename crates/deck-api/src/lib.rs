@@ -55,6 +55,7 @@ mod trace;
 mod track;
 mod ui_pick;
 mod vault;
+mod weekly_review;
 
 pub use activity::*;
 pub use agent_list::*;
@@ -96,3 +97,4 @@ pub use trace::*;
 pub use track::*;
 pub use ui_pick::*;
 pub use vault::*;
+pub use weekly_review::*;
