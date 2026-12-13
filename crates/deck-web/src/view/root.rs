@@ -19,6 +19,7 @@ use crate::view::minute;
 use crate::view::models::ModelsPage;
 use crate::view::nav::{DeckNav, TabBar};
 use crate::view::notifications::NotificationsPage;
+use crate::view::palette::CommandPalette;
 use crate::view::pick::{Pick, PickHost};
 use crate::view::pins;
 use crate::view::project_settings::ProjectSettingsPage;
@@ -162,6 +163,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
         </div>
         </div>
         <TabBar shared=shared page=Signal::from(page) />
+        <CommandPalette shared=shared />
     }
 }
 
