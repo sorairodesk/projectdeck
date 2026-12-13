@@ -680,7 +680,7 @@
               "type": "null"
             }
           ],
-          "description": "最後の保留。保留のあとに Deck の名義の新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。\n画面はこの欄で保留中かを決め直さない。"
+          "description": "最後の保留。保留のあとに Deck の名義の目印のないコメントか見送りが付いていれば、もう続いていない\nので省く（AI の精査では省かない）。\n日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。\n画面はこの欄で保留中かを決め直さない。"
         },
         "review": {
           "anyOf": [

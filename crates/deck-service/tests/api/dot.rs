@@ -3984,6 +3984,27 @@ async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
         )]
     );
 
+    // 承認を待つ間に利用者が保留にしたら、承認しても書かない。保留中の Idea には頼めもしない。
+    let second = card_of(&h.state().await, 2).track.id.0;
+    let review = serde_json::json!({ "track": second, "recommend": "decline", "text": "重複" });
+    let waiting = written(&app, "review_idea", review.clone()).await;
+    let id = AttentionId(waiting["attention"].as_str().unwrap().into());
+    let now = at(h.clock.0.load(Ordering::SeqCst));
+    let hold = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until: Timestamp::from_unix_secs(now.unix_secs() + 86_400).unwrap(),
+            reason: None,
+        }),
+        idempotency_key: key("hold"),
+    };
+    read::<Track>(h.post(&format!("/v2/tracks/{second}/triage"), &hold).await).await;
+    error(answer(&h, &id, allow(), "b").await, ApiErrorKind::Conflict).await;
+    let comments = h.github.state().comments.clone();
+    assert_eq!(comments.len(), 2, "保留のコメントだけ: {comments:?}");
+    assert!(comments[1].1.starts_with("<!-- deck-idea-hold"));
+    let (is_error, text) = tool(&app, "project-p", "review_idea", review).await;
+    assert!(is_error && text.contains("保留"), "{text}");
+
     for bad in [
         serde_json::json!({ "track": track, "recommend": "maybe", "text": "x" }),
         serde_json::json!({ "track": track, "recommend": "adopt", "text": "  " }),

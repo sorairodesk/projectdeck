@@ -238,6 +238,33 @@ struct ReviewIdeaArgs {
 /// 精査の本文の上限（文字数）。
 const MAX_REVIEW_CHARS: usize = 8000;
 
+/// bot が精査を書ける、Track のつないだ Issue。取り込み済みで、外の人のものでなく、見送っても、
+/// 今も続く保留をしてもいないもの（保留を決めるのは利用者なので、寝かせている Idea には書かない）。
+fn reviewable_issues(state: &StoredState, track: &Track, now: Timestamp) -> Vec<GitHubItem> {
+    track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => Some(item.clone()),
+            _ => None,
+        })
+        .filter(|item| {
+            state.works.iter().any(|w| {
+                w.work.project == track.project
+                    && w.work.issue == item.number()
+                    && same_repo(&w.work.repo, item.repo())
+                    && w.outside_author.is_none()
+                    && !super::tracks::declined(w)
+                    && !w
+                        .triage
+                        .as_ref()
+                        .and_then(|triage| triage.hold.as_ref())
+                        .is_some_and(|hold| hold.is_active(now))
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EnqueueArgs {
@@ -1105,27 +1132,10 @@ impl Service {
                         track.title
                     )));
                 }
-                // 見送った Issue と外の人の Issue には書かない。
-                let issues: Vec<GitHubItem> = track
-                    .links
-                    .iter()
-                    .filter_map(|link| match &link.item {
-                        TrackItem::Issue(item) => Some(item.clone()),
-                        _ => None,
-                    })
-                    .filter(|item| {
-                        state.works.iter().any(|w| {
-                            w.work.project == track.project
-                                && w.work.issue == item.number()
-                                && same_repo(&w.work.repo, item.repo())
-                                && w.outside_author.is_none()
-                                && !super::tracks::declined(w)
-                        })
-                    })
-                    .collect();
+                let issues = reviewable_issues(&state, track, self.clock.now());
                 if issues.is_empty() {
                     return Err(invalid(
-                        "この Track には精査を書ける Issue（取り込み済みで、見送っていないもの）がつながっていない",
+                        "この Track には精査を書ける Issue（取り込み済みで、見送りも保留もしていないもの）がつながっていない",
                     ));
                 }
                 let ask = format!(
@@ -1575,30 +1585,52 @@ impl Service {
                 ))
             }
             DotWrite::ReviewIdea {
+                track,
                 issues,
                 recommend,
                 text,
                 ..
             } => {
+                // 承認を待つ間に Track や Issue が変わっていれば、今も書ける Issue にだけ書く。
+                let state = lock(&self.inner).store.state()?;
+                let open = open_track(&state, track)?;
+                if open.column != Column::Idea {
+                    return Err(conflict(format!(
+                        "Track「{}」はもう Idea の列にないので、精査は書かない",
+                        open.title
+                    )));
+                }
+                let now_ok = reviewable_issues(&state, open, self.clock.now());
+                let targets: Vec<&GitHubItem> =
+                    issues.iter().filter(|item| now_ok.contains(item)).collect();
+                if targets.is_empty() {
+                    return Err(conflict(
+                        "精査を書ける Issue がもうない（見送ったか、保留したか、Track から外した）",
+                    ));
+                }
                 // 精査は目印つきのコメント。読むのは次の取得（Issue の更新時刻が進むので読み直す）。
                 let body = deck_api::idea_review_comment(*recommend, "dot", text);
-                let mut comments = Vec::new();
-                for item in issues {
-                    let comment = self
-                        .issues
-                        .comment(item.repo(), item.number(), &body)
-                        .map_err(|error| {
-                            api_error(
-                                ApiErrorKind::Upstream,
-                                format!(
-                                    "{item} に精査を書けない（先に書けたのは {} 件）: {error}",
-                                    comments.len()
-                                ),
-                            )
-                        })?;
-                    comments.push(comment.url);
+                let mut written = Vec::new();
+                for item in targets {
+                    match self.issues.comment(item.repo(), item.number(), &body) {
+                        Ok(comment) => {
+                            written.push(json!({ "issue": item.to_string(), "url": comment.url }))
+                        }
+                        // 1つも書けなければ失敗。途中までなら、書けたものと書けなかったものを返す
+                        // （同じ精査を送り直すと、書けた Issue に二重に書くため）。
+                        Err(error) if written.is_empty() => return Err(upstream(error)),
+                        Err(error) => {
+                            return Ok(json!({
+                                "status": "partial",
+                                "track": track.0,
+                                "written": written,
+                                "failed": { "issue": item.to_string(), "error": error.to_string() },
+                                "message": "途中まで書いた。書けなかった Issue だけに、あとで書き直す",
+                            }));
+                        }
+                    }
                 }
-                Ok(done(json!({ "comments": comments })))
+                Ok(done(json!({ "track": track.0, "written": written })))
             }
             DotWrite::CreateIssue {
                 project,

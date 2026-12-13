@@ -6,7 +6,8 @@
 //! - 掲示板専用のトークン（`pdb_`）で使う。Track のトークンでは掲示板の道具を使えず、掲示板のトークンでは
 //!   Track の道具（`deck_state` など）を使えない。
 //! - 対象は config.json の `cloud_mcp.board.repo` の1つだけ。書き込みは deck-service が手元の `gh` で行う。
-//! - 書けるのは、Issue の作成（許可リストのラベルだけ）、本文の差し替え、コメント。消す、閉じる、
+//! - 書けるのは、Issue の作成（許可リストのラベルだけ）、本文の差し替え、コメント、Idea の精査
+//!   （`board_idea_review`。目印は Deck が作る。ふつうのコメントでは目印を書けない）。消す、閉じる、
 //!   ラベルの付け替え、設定の確認済みラベル・採用ラベルを付ける、マージはできない。
 //! - 書き込みは1時間に `writes_per_hour` 回まで（既定 30）。本文は 64 KiB まで。
 //!
@@ -525,8 +526,8 @@ fn review_args(arguments: &Value) -> Result<(IdeaRecommendation, String, String)
     let text = text_arg(arguments, "text")?.trim().to_string();
     if text.len() > BODY_MAX_BYTES - 256 {
         return Err(invalid(format!(
-            "text は {} KiB まで",
-            BODY_MAX_BYTES / 1024 - 1
+            "text は {} バイトまで",
+            BODY_MAX_BYTES - 256
         )));
     }
     Ok((recommend, by, text))
@@ -629,6 +630,8 @@ pub fn review_prompt(settings: &CloudBoard, touched: &[u32]) -> String {
          board_idea_review で勧め（adopt・hold・decline）を付けて書く。その道具がなければ、コメントの1行目を\
          `<!-- deck-idea-review: <adopt|hold|decline> by=review -->` にする。\n\
          - `<!-- deck-idea-hold` と `<!-- deck-idea-decline` で始まる行は書かない（保留と見送りは利用者が Deck で決める）。\n\
+         - 最後の `<!-- deck-idea-hold` のコメントの期限が来ていない Issue（利用者が保留した Idea）と、「見送り」ラベルの Issue には、\
+         コメントを書かない（ふつうのコメントは保留を解いてしまう）。\n\
          - {repo} のほかには書き込まない。\n\
          - コメントは日本語で書く。"
     )
@@ -685,7 +688,15 @@ impl Service {
             "board_idea_review" => {
                 let number = number_arg(arguments)?;
                 let (recommend, by, text) = review_args(arguments)?;
-                self.board_issue(access, &base, number)?;
+                let issue = self.board_issue(access, &base, number)?;
+                if labels_of(&issue)
+                    .iter()
+                    .any(|label| label == IDEA_DECLINED_LABEL)
+                {
+                    return Err(conflict(format!(
+                        "#{number} は利用者が見送った Idea（「{IDEA_DECLINED_LABEL}」ラベル）なので、精査は書かない"
+                    )));
+                }
                 self.board_reserve(access, 1)?;
                 let path = format!("{base}/{number}/comments");
                 let body = format!(

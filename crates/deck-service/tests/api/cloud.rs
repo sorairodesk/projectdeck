@@ -1408,6 +1408,9 @@ async fn board_agents_write_idea_reviews_only_through_the_review_tool() {
         "<!-- deck-idea-hold: until=2027-01-01T00:00:00Z -->",
         " <!-- deck-idea-decline -->\n理由",
         "<!-- deck-idea-review: adopt -->",
+        "<!--  deck-idea-hold: until=2027-01-01T00:00:00Z -->",
+        "<!-- \tdeck-idea-decline -->",
+        "<!-- \u{3000}deck-idea-hold: until=2027-01-01T00:00:00Z -->",
     ] {
         let (failed, message) = cloud_tool(
             &b.app,
