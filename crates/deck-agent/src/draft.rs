@@ -42,7 +42,8 @@ pub trait IdeaDrafter: Send + Sync {
     fn draft(&self, idea: &str) -> Result<IssueText, AgentError>;
 }
 
-/// `claude` で下書きを作る [`IdeaDrafter`]。
+/// `claude` で下書きを作る [`IdeaDrafter`]。出力を Claude Code の形として読むので、`launcher` は Claude Code を
+/// 起動するもの（[`crate::ClaudeCodeExecutor`]）に限る。
 #[derive(Debug)]
 pub struct ClaudeIdeaDrafter<L: CliLauncher = ProcessCliLauncher> {
     launcher: L,
