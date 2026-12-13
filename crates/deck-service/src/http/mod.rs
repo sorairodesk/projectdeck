@@ -283,6 +283,8 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         ),
         // 開発の止まりを見張る（5分おき。中で間隔を数える）。
         repeat(service.clone(), every.coordinators, Service::watch_stalls),
+        // 並列の作業が merge でぶつかりそうかを見張る（15分おき。中で間隔を数える）。
+        repeat(service.clone(), every.coordinators, Service::watch_overlaps),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
         repeat(service.clone(), every.boards, Service::triage_board),

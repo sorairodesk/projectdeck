@@ -48,7 +48,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{OnceLock, mpsc};
 use std::thread;
@@ -260,6 +260,8 @@ pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, Rea
         step: None,
         extra: Vec::new(),
         index: None,
+        objects: None,
+        git_dir: None,
     };
     let mut ask = vec!["rev-parse", "--show-toplevel", "--git-common-dir"];
     if attr_source {
@@ -320,15 +322,15 @@ pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, Rea
 }
 
 /// 選んだ起点。
-struct Picked {
+pub(crate) struct Picked {
     /// 見せる名前（`origin/HEAD` は指している先の名前）。
-    shown: String,
-    merge_base: String,
+    pub shown: String,
+    pub merge_base: String,
 }
 
 /// 起点の候補のうち、ある（`refs/remotes/` の）もので、`HEAD` に一番近いものを選ぶ。近さは、`HEAD` に
 /// あって候補に無いコミットの数（分かれ目から `HEAD` までの数）。同じなら `bases` の先のもの。
-fn pick_base(git: &Git<'_>, bases: &[String]) -> Result<Option<Picked>, ReadError> {
+pub(crate) fn pick_base(git: &Git<'_>, bases: &[String]) -> Result<Option<Picked>, ReadError> {
     let refs = git.run(&[
         "for-each-ref",
         "--format=%(refname)%00%(objectname)%00%(symref)",
@@ -1005,6 +1007,57 @@ pub(crate) struct Git<'a> {
     /// 索引を替えるのは [`Git::with_index`] で作ったものだけ（チェックポイントが、利用者の索引に触らずに
     /// tree を作るため）。
     index: Option<&'a Path>,
+    /// 置いてあれば、オブジェクトをここへ書き、読むのはここと元のリポジトリから（[`Git::borrowing`]・[`scratch_git`]）。
+    objects: Option<ObjectDirs>,
+    /// 置いてあれば、元のリポジトリの `.git` の代わりに使う、使い捨てのリポジトリ（`GIT_DIR`。`dir` は
+    /// `GIT_WORK_TREE` にする。[`Git::borrowing`]）。
+    git_dir: Option<PathBuf>,
+}
+
+/// 書くオブジェクトを使い捨ての場所へ逃がす設定（`GIT_OBJECT_DIRECTORY` と
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES`）。並列の作業のぶつかりを確かめるときに、元のリポジトリの `.git` に
+/// オブジェクトを積まないため（`worktree_overlap.rs`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ObjectDirs {
+    /// 新しいオブジェクトを書く場所（使い捨て）。
+    pub write: PathBuf,
+    /// 読むだけの、元のリポジトリの `objects`。
+    pub read: PathBuf,
+}
+
+impl ObjectDirs {
+    /// 環境変数に渡せるパスか（`GIT_ALTERNATE_OBJECT_DIRECTORIES` は `:` で区切り、`"` で始まると
+    /// 引用として読むため、それらを含むパスは使わない）。
+    pub(crate) fn usable(path: &Path) -> bool {
+        path.is_absolute()
+            && path
+                .to_str()
+                .is_some_and(|text| !text.contains([':', ';', '"', '\n', '\0']))
+    }
+}
+
+/// 使い捨ての bare リポジトリ（空の設定。`info/attributes` もフックもない）の `git`。元のリポジトリの設定・
+/// 属性を読まずに merge を試すため（リポジトリの設定の merge の道具を起こさない）。読み書きするオブジェクトは
+/// `objects`。属性は空の tree から読ませる（`--attr-source`。git 2.40 から）。
+pub(crate) fn scratch_git<'a>(
+    git_dir: &'a Path,
+    objects: ObjectDirs,
+    object_format: &str,
+    deadline: Instant,
+) -> Git<'a> {
+    let empty = match object_format {
+        "sha256" => EMPTY_TREE_SHA256,
+        _ => EMPTY_TREE_SHA1,
+    };
+    Git {
+        dir: git_dir,
+        deadline,
+        step: None,
+        extra: vec![format!("--attr-source={empty}")],
+        index: None,
+        objects: Some(objects),
+        git_dir: None,
+    }
 }
 
 impl<'a> Git<'a> {
@@ -1016,6 +1069,23 @@ impl<'a> Git<'a> {
             step: self.step,
             extra: self.extra.clone(),
             index: Some(index),
+            objects: self.objects.clone(),
+            git_dir: self.git_dir.clone(),
+        }
+    }
+
+    /// 同じ worktree（`dir`）と設定で、元のリポジトリの `.git` の代わりに使い捨てのリポジトリ `git_dir`
+    /// （空の設定で、属性もフックもない）を使い、オブジェクトを `objects` に置くもの。元のリポジトリの
+    /// 設定を読まないので、そこに書かれたフィルターなどのコマンドを起こさない。`dir` は絶対パスにする。
+    pub(crate) fn borrowing(&self, git_dir: PathBuf, objects: ObjectDirs) -> Git<'a> {
+        Git {
+            dir: self.dir,
+            deadline: self.deadline,
+            step: self.step,
+            extra: self.extra.clone(),
+            index: self.index,
+            objects: Some(objects),
+            git_dir: Some(git_dir),
         }
     }
 
@@ -1039,6 +1109,14 @@ impl<'a> Git<'a> {
         command.arg("-C").arg(self.dir).args(&self.extra).args(args);
         if let Some(index) = self.index {
             command.env("GIT_INDEX_FILE", index);
+        }
+        if let Some(objects) = &self.objects {
+            command.env("GIT_OBJECT_DIRECTORY", &objects.write);
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects.read);
+        }
+        if let Some(git_dir) = &self.git_dir {
+            command.env("GIT_DIR", git_dir);
+            command.env("GIT_WORK_TREE", self.dir);
         }
         let deadline = self
             .step
@@ -1088,7 +1166,7 @@ fn command() -> Command {
 }
 
 /// 入っている `git` の版（主, 副）。プロセスで1回だけ読む。読めなければ `None`（古いものとして扱う）。
-fn git_version() -> Option<(u32, u32)> {
+pub(crate) fn git_version() -> Option<(u32, u32)> {
     static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *VERSION.get_or_init(|| {
         let mut command = command();
