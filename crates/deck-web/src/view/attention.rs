@@ -249,6 +249,15 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
         shown.kind_label,
         cards::ago(item.created_at, now())
     );
+    let deadline =
+        snooze::deadline_badge(&item, now(), utc_offset_secs()).map(|(text, urgency)| {
+            let class = match urgency {
+                snooze::Urgency::Overdue => "chip deadline overdue",
+                snooze::Urgency::Soon => "chip deadline soon",
+                snooze::Urgency::Later => "chip deadline",
+            };
+            view! { <span class=class data-ui="attention-deadline">{text}</span> }
+        });
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -273,7 +282,10 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 data-ui-key=key
                 on:click=move |_| selected.set(Some(id.clone()))
             >
-                <span class="weak">{meta}</span>
+                <span class="attention-meta">
+                    <span class="weak">{meta}</span>
+                    {deadline}
+                </span>
                 <span class="attention-ask">{shown.title}</span>
                 {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
             </button>

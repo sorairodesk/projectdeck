@@ -266,6 +266,44 @@ pub fn timeout(item: &AttentionItem) -> Option<(Timestamp, TimeoutDefault)> {
     Some((item.deadline?, item.timeout_action()))
 }
 
+/// 期限までの近さ。並び（[`sort`]）と同じ区切りで、一覧の札の色を決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Urgency {
+    /// 期限を過ぎてまだ開いている（期限で閉じない判断待ち）。
+    Overdue,
+    /// 期限まで [`URGENT_SECS`] 以内。
+    Soon,
+    /// それより先。
+    Later,
+}
+
+/// 一覧の行に出す期限の札。期限が無ければ `None`。
+///
+/// 「期限切れ（今日 12:10）」「あと 40分（今日 12:50 まで）」「明日 9:00 まで」のように、残りの時間を
+/// 近さ（[`Urgency`]）と一緒に返す（#322）。
+pub fn deadline_badge(
+    item: &AttentionItem,
+    now: Timestamp,
+    offset_secs: i64,
+) -> Option<(String, Urgency)> {
+    let (deadline, _) = timeout(item)?;
+    let when = when_label(deadline, now, offset_secs);
+    let left = deadline.unix_secs() - now.unix_secs();
+    Some(if left <= 0 {
+        (format!("期限切れ（{when}）"), Urgency::Overdue)
+    } else if left <= URGENT_SECS {
+        let minutes = (left + 59) / 60;
+        let rest = if minutes < 60 {
+            format!("{minutes}分")
+        } else {
+            format!("{}時間", (minutes + 30) / 60)
+        };
+        (format!("あと {rest}（{when} まで）"), Urgency::Soon)
+    } else {
+        (format!("{when} まで"), Urgency::Later)
+    })
+}
+
 /// 一覧の並び。期限が [`URGENT_SECS`] 以内のもの（期限を過ぎて待っているものも）を期限の近い順に先に
 /// 出し、残りは新しい順。判断待ちの画面、Deck の一番上の帯、右の欄で同じ並びにする。
 pub fn sort(items: &mut [&AttentionItem], now: Timestamp) {
@@ -695,6 +733,33 @@ mod tests {
         assert_eq!(snoozes.len(), MAX_ENTRIES);
         assert!(!snoozes.is_snoozed(&id("a0"), ts(NOON_JST + 200)));
         assert!(snoozes.is_snoozed(&id(&format!("a{MAX_ENTRIES}")), ts(NOON_JST + 200)));
+    }
+
+    /// 一覧の期限の札は、残りの時間と近さを出す（#322）。
+    #[test]
+    fn the_deadline_badge_tells_the_time_left() {
+        let mut ask = item("a", NOON_JST - 60);
+        assert_eq!(deadline_badge(&ask, ts(NOON_JST), JST), None);
+        ask.deadline = Some(ts(NOON_JST + 40 * 60));
+        assert_eq!(
+            deadline_badge(&ask, ts(NOON_JST), JST),
+            Some(("あと 40分（今日 12:40 まで）".into(), Urgency::Soon))
+        );
+        ask.deadline = Some(ts(NOON_JST + 5 * HOUR));
+        assert_eq!(
+            deadline_badge(&ask, ts(NOON_JST), JST),
+            Some(("あと 5時間（今日 17:00 まで）".into(), Urgency::Soon))
+        );
+        ask.deadline = Some(ts(NOON_JST + 2 * DAY));
+        assert_eq!(
+            deadline_badge(&ask, ts(NOON_JST), JST),
+            Some(("2日後 12:00 まで".into(), Urgency::Later))
+        );
+        ask.deadline = Some(ts(NOON_JST - 10 * 60));
+        assert_eq!(
+            deadline_badge(&ask, ts(NOON_JST), JST),
+            Some(("期限切れ（今日 11:50）".into(), Urgency::Overdue))
+        );
     }
 
     #[test]

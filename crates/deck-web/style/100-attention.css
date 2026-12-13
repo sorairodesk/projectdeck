@@ -23,6 +23,10 @@
   line-height: var(--leading-normal);
   cursor: pointer;
 }
+.attention-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); min-width: 0; }
+/* 期限の札（#322）。1日以内は琥珀、過ぎたものは赤 */
+.chip.deadline.soon { color: var(--warn); border-color: var(--warn-line); background: var(--warn-fill); }
+.chip.deadline.overdue { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
 .attention-item:hover:not(:disabled) { background: var(--tone-fill); border-color: var(--tone); }
 .attention-item.on { --stroke: 100%; border-width: var(--border-strong); }
 .answer { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
