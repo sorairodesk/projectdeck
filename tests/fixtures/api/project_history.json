@@ -46,6 +46,7 @@
       "at": "2026-12-01T09:00:00Z",
       "content": {
         "data": {
+          "author": "dev",
           "kind": "post",
           "text": "「架空のスレッド」架空の説明",
           "thread": "th-00000000-0000"

@@ -113,6 +113,13 @@
     "HistoryLine": {
       "description": "文字だけの項目。画面には1行で出す。",
       "properties": {
+        "author": {
+          "description": "スレッドの投稿を書いた人や Agent の名乗り（[`ThreadPost::author`]）。確かめていない値。\n名乗りのない投稿と、投稿でない行は `None`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/HistoryLineKind"
         },

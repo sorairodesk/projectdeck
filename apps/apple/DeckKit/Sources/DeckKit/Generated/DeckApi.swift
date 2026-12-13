@@ -3282,13 +3282,17 @@ public struct HistoryLine: Codable, Sendable, Equatable, Hashable {
 	public let url: String?
 	public let work: WorkRef?
 	public let thread: ThreadId?
+	/// スレッドの投稿を書いた人や Agent の名乗り（[`ThreadPost::author`]）。確かめていない値。
+	/// 名乗りのない投稿と、投稿でない行は `None`。
+	public let author: String?
 
-	public init(kind: HistoryLineKind, text: String, url: String?, work: WorkRef?, thread: ThreadId?) {
+	public init(kind: HistoryLineKind, text: String, url: String?, work: WorkRef?, thread: ThreadId?, author: String?) {
 		self.kind = kind
 		self.text = text
 		self.url = url
 		self.work = work
 		self.thread = thread
+		self.author = author
 	}
 }
 

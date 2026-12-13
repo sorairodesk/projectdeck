@@ -173,6 +173,7 @@ pub fn cases() -> Vec<Case> {
                             url: Some("https://example.invalid/pull/51".into()),
                             work: Some(work_ref()),
                             thread: None,
+                            author: None,
                         }),
                     },
                     HistoryItem {
@@ -183,6 +184,7 @@ pub fn cases() -> Vec<Case> {
                             url: None,
                             work: None,
                             thread: Some(thread_list_item().id),
+                            author: Some("dev".into()),
                         }),
                     },
                 ],
