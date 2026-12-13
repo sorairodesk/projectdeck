@@ -297,6 +297,25 @@ pub fn go_back() -> bool {
     history.length().is_ok_and(|length| length > 1) && history.back().is_ok()
 }
 
+/// 見送った外の人の Issue（`owner/repo#番号`）を覚えるキー（#438）。
+const OUTSIDE_SKIPPED_KEY: &str = "deck-web.outside-skipped";
+
+/// この端末で見送った外の人の Issue。読めなければ空。
+pub fn stored_outside_skipped() -> Vec<String> {
+    storage()
+        .and_then(|storage| storage.get_item(OUTSIDE_SKIPPED_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// 見送った外の人の Issue を保存する。空なら消す。書けなくても画面は動く。
+pub fn store_outside_skipped(keys: &[String]) {
+    let raw = (!keys.is_empty())
+        .then(|| serde_json::to_string(keys).ok())
+        .flatten();
+    let _ = store_small(OUTSIDE_SKIPPED_KEY, raw.as_deref());
+}
+
 /// 端末の小さな表（スヌーズ、既読の位置、定型文、ピン留め）を `key` に書く。`raw` が `None` なら消す。書けたら `true`。
 ///
 /// 書けないとき（容量切れ）は、下書きは消さない。前と比べて増える分を、前回保存した状態

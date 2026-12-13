@@ -7,7 +7,7 @@
 use deck_api::{
     AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
     MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId, PrReviewState,
-    PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, SessionId, SessionRole,
+    PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef, SessionId, SessionRole,
     SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
     percent_encode, project_hue,
 };
@@ -628,6 +628,57 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         model: card.track.model.clone(),
         lanes: lane_entry(card),
     }
+}
+
+/// 取り込む前の、外の人が書いた Issue 1件（#438、決まりは docs/trust-model.md「Issue の取り込み」）。
+/// 題名は外の人の文なので、画面では文字として出すだけにする。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutsideIssue {
+    /// 見送りを覚えるキー（`owner/repo#番号`、小文字）。
+    pub key: String,
+    pub repo: RepoRef,
+    pub number: u32,
+    pub title: String,
+    /// 書いた GitHub のアカウント。
+    pub author: String,
+    /// GitHub の Issue の URL。
+    pub url: String,
+}
+
+/// 企画の、外の人が書いてまだどの Track にも入っていない Issue。閉じたもの（Done）は除き、新しい
+/// 番号から並べる。サービスの `untaken_outside`（MCP）と同じ見分け方。
+pub fn outside_issues(snapshot: &StateSnapshot, project: &str) -> Vec<OutsideIssue> {
+    let taken = |work: &WorkRef| {
+        snapshot.tracks.iter().any(|card| {
+            card.track.links.iter().any(|link| {
+                link.item.github().is_some_and(|item| {
+                    item.number() == work.issue
+                        && item.repo().owner.eq_ignore_ascii_case(&work.repo.owner)
+                        && item.repo().name.eq_ignore_ascii_case(&work.repo.name)
+                })
+            })
+        })
+    };
+    let mut list: Vec<OutsideIssue> = snapshot
+        .works
+        .iter()
+        .filter(|w| w.work.project.0 == project && w.column != Column::Done)
+        .filter(|w| !taken(&w.work))
+        .filter_map(|w| {
+            let author = w.outside_author.clone()?;
+            let repo = &w.work.repo;
+            Some(OutsideIssue {
+                key: format!("{}/{}#{}", repo.owner, repo.name, w.work.issue.0).to_lowercase(),
+                repo: repo.clone(),
+                number: w.work.issue.0,
+                title: w.title.clone(),
+                author,
+                url: issue_url(&w.work),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.key.cmp(&b.key)));
+    list
 }
 
 /// 前の Track に選べる、同じ企画のほかの Track。列の順、列の中は `sort_key` の順に並べる。
@@ -1485,6 +1536,51 @@ mod tests {
         let entry = card.issue.as_ref().unwrap();
         assert_eq!(entry.href, "https://github.com/o/r/issues/1");
         assert!(entry.external);
+    }
+
+    #[test]
+    fn outside_issues_list_the_untaken_ones_of_the_project() {
+        let outside = |project: &str, issue: u32, column: Column| WorkSummary {
+            outside_author: Some("someone".into()),
+            ..work(project, issue, &format!("外の {issue}"), column)
+        };
+        let mut state = snapshot(
+            vec![],
+            vec![
+                work("p", 1, "Deck の Issue", Column::Idea),
+                outside("p", 2, Column::Idea),
+                outside("p", 3, Column::Todo),
+                outside("p", 4, Column::Done),
+                outside("q", 5, Column::Idea),
+            ],
+            vec![],
+        );
+        // 取り込んだもの（どれかの Track の link）は出さない。リポジトリは大文字小文字を見ない。
+        state.tracks = vec![track(
+            "t",
+            "p",
+            Column::Idea,
+            vec![TrackItem::Issue(GitHubItem::new(
+                RepoRef {
+                    owner: "O".into(),
+                    name: "R".into(),
+                },
+                IssueNumber(3),
+            ))],
+        )];
+        let list = outside_issues(&state, "p");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].number, 2);
+        assert_eq!(list[0].author, "someone");
+        assert_eq!(list[0].key, "o/r#2");
+        assert_eq!(list[0].url, "https://github.com/o/r/issues/2");
+        // 取り込む前のものは新しい番号から。
+        state.tracks.clear();
+        let numbers: Vec<u32> = outside_issues(&state, "p")
+            .iter()
+            .map(|i| i.number)
+            .collect();
+        assert_eq!(numbers, [3, 2]);
     }
 
     #[test]
