@@ -40,6 +40,7 @@ mod media;
 mod otel;
 mod perf;
 mod progress;
+mod redact;
 mod service;
 mod tunnel;
 mod view;
