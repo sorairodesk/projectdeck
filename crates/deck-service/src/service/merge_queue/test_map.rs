@@ -269,6 +269,11 @@ pub(crate) fn table(
     build(&changed, &paths, &inline)
 }
 
+/// 表に「テストが見つからない」本体のファイルがあるか。
+pub(crate) fn has_missing(table: &str) -> bool {
+    table.contains("\nテストが見つからない:\n")
+}
+
 /// レビューの記録の文から、表を除いた部分。
 pub(crate) fn without_table(text: &str) -> &str {
     text.split(SECTION).next().unwrap_or(text).trim_end()
