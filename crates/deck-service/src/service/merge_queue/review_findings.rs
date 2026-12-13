@@ -129,6 +129,11 @@ impl ReviewFindings {
         memory
     }
 
+    /// 記録のファイル。残さないときは `None`。
+    pub(crate) fn path(&self) -> Option<PathBuf> {
+        self.file.clone()
+    }
+
     fn replay(&mut self, text: &str) {
         self.open.clear();
         self.reverted.clear();
