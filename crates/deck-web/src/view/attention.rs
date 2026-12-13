@@ -30,7 +30,7 @@ const ROW_ASK_CHARS: usize = 120;
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
 
-pub(super) use decision_band::DecisionBand;
+pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
 /// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。
@@ -41,6 +41,24 @@ fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView 
         let class = format!("{class} attention-ask-md");
         view! { <div class=class>{markdown_view(&title)}</div> }.into_any()
     }
+}
+
+/// 判断パケットの材料不足の印（#226）。欠けがなければ出さない。押しても何も起きない札で、答えは
+/// いつもどおり返せる（今はまだ頼んだ側へ差し戻さない）。
+fn missing_chip(shown: &AttentionDisplay) -> Option<AnyView> {
+    let text = crate::answer::missing_label(&shown.missing)?;
+    Some(
+        view! {
+            <span
+                class="chip chip-warn attention-missing"
+                data-ui="attention-missing"
+                title="頼んだ側が揃えるべき材料（選択肢・推し・前提・やり直せない判断の期限）が欠けています"
+            >
+                {text}
+            </span>
+        }
+        .into_any(),
+    )
 }
 
 #[derive(Clone, PartialEq)]
@@ -70,6 +88,7 @@ pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
         one_tap: false,
         can_edit: false,
         impact: None,
+        missing: Vec::new(),
     })
 }
 
@@ -384,6 +403,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
             };
             view! { <span class=class data-ui="attention-deadline">{text}</span> }
         });
+    let missing = missing_chip(&shown);
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -411,6 +431,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 <span class="attention-meta">
                     <span class="weak">{meta}</span>
                     {deadline}
+                    {missing}
                 </span>
                 <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
                 {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
@@ -567,6 +588,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
 #[component]
 pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
     let shown = display(&item);
+    let missing = missing_chip(&shown);
     let choice = (!item.options.is_empty()).then(|| {
         view! { <Chip>{if item.multi_select { "複数選択" } else { "1つ選択" }}</Chip> }
     });
@@ -580,6 +602,7 @@ pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
             <div class="attention-kind">
                 <span class="kind-name">{shown.kind_label}</span>
                 {choice}
+                {missing}
             </div>
             {ask_view(item.kind, shown.title, "attention-ask")}
             <AnswerPanel item=item />

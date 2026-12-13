@@ -4,7 +4,7 @@ use leptos::prelude::*;
 
 use crate::cards::Board;
 use crate::sync::Shared;
-use crate::view::attention::DecisionBand;
+use crate::view::attention::{AttentionBudgetLine, DecisionBand};
 use crate::view::parts::Loading;
 use crate::view::pins::{self, PinStatus};
 use crate::view::project_card::ProjectCardView;
@@ -44,6 +44,7 @@ pub fn App(shared: Shared) -> impl IntoView {
             <div class="page-head deck-head" data-ui="deck-head">
                 <h1 class="crumb">"Deck"</h1>
                 <span class="weak">{move || format!("企画 {} · Active", active.with(Vec::len))}</span>
+                <AttentionBudgetLine shared=shared />
             </div>
         </Show>
         // ピンの付け外しの読み上げ。プレートの一覧の外に置き、並びが変わっても消えないようにする。
