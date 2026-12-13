@@ -256,9 +256,33 @@ pub(crate) fn change_print(title: &str, body: &str, diff: &str) -> u64 {
     hasher.finish()
 }
 
+/// 差分の変えた行（ファイルごとの足した行と消した行）だけの指紋（16進）。題と本文は入れないので、
+/// 次の head でこれが変わったかで、差し戻しのあとに差分を直したかが分かる（#249）。
+pub(crate) fn diff_print(diff: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    for line in lines(diff) {
+        match line {
+            Line::File(name) => ('f', name).hash(&mut hasher),
+            Line::Added(text) => ('+', text).hash(&mut hasher),
+            Line::Removed(text) => ('-', text).hash(&mut hasher),
+            Line::Other => {}
+        }
+    }
+    format!("{:016x}", hasher.finish())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_diff_print_ignores_context_and_positions() {
+        let a = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n ctx\n-a\n+b\n";
+        let b = "--- a/x\n+++ b/x\n@@ -9,3 +9,3 @@\n other\n-a\n+b\n";
+        let c = "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n ctx\n-a\n+c\n";
+        assert_eq!(diff_print(a), diff_print(b));
+        assert_ne!(diff_print(a), diff_print(c));
+    }
 
     #[test]
     fn finds_wip_marks_only_where_they_are_marks() {

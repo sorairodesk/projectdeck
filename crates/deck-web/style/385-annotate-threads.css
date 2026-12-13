@@ -1,0 +1,15 @@
+/* 添える画像への注釈（#263）。入力欄の見本の「注釈」から開く欄 */
+.attach-thumb .attach-annotate { display: block; width: 100%; margin-top: var(--space-2); padding: var(--space-1) var(--space-3); font-size: var(--text-note); }
+.attach-thumb.annotated img { border-color: var(--accent-line); }
+.annotate { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; gap: var(--space-5); padding: var(--space-6) var(--space-6) calc(var(--space-6) + env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain; background: var(--surface-page); }
+.annotate-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
+.annotate-hint { flex: 1 1 12em; }
+.annotate-stage { position: relative; align-self: center; max-width: 100%; line-height: 0; }
+.annotate-stage img { display: block; max-width: 100%; max-height: 60vh; width: auto; height: auto; border-radius: var(--radius-card); user-select: none; -webkit-user-drag: none; }
+/* 画像とぴったり重ね、描く間はページを動かさない */
+.annotate-surface { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.annotate-list { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.annotate-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.annotate-number { display: inline-flex; align-items: center; justify-content: center; min-width: var(--size-badge); height: var(--size-badge); border-radius: var(--radius-round); color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); box-shadow: inset 0 0 0 var(--border-hair) var(--accent-line); font-variant-numeric: tabular-nums; }
+.annotate-note { flex: 1 1 16em; min-width: 0; }
+.annotate .actions { display: flex; justify-content: flex-end; gap: var(--space-4); }

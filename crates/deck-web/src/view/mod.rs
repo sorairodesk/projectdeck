@@ -2,6 +2,7 @@
 
 mod activity;
 mod agents;
+mod annotate;
 mod answer;
 mod app;
 mod attach;
@@ -40,6 +41,7 @@ mod notice_card;
 mod notifications;
 mod outside_issues;
 mod overnight;
+mod pages;
 mod palette;
 mod parts;
 mod perf;
@@ -74,6 +76,7 @@ mod track_order;
 mod ui_pick;
 mod unread;
 mod vault;
+mod weekly_review;
 mod works;
 
 pub use root::Root;

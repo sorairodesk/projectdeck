@@ -1,5 +1,3 @@
 # ブラウザで見つけた、前からあるアクセシビリティの違反（#220）。a11y-browser/run.mjs が見る。
 # 1行に1件、axe-core の規則・画面の見え方・道のりをタブで区切る。
 # 直したら、その行を消す（DECK_A11Y_UPDATE=1 で書き直せる）。新しい違反は、ここに足さずに直す。
-scrollable-region-focusable	mobile-dark	#/load
-target-size	mobile-dark	#/load
