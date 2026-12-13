@@ -699,6 +699,34 @@ fn reads_the_release_from_the_executable_path() {
 }
 
 #[test]
+fn auto_enqueue_without_review_keeps_held_prs_out_and_takes_priority_first() {
+    let h = harness_with(|c| c.auto_enqueue = true);
+    for number in 1..=4 {
+        h.open_pr(number);
+    }
+    h.label(1, &["hold"]);
+    set_pr(&h, 2, |pr| pr.title = "WIP: まだ途中".into());
+    h.label(4, &["merge:priority"]);
+    h.tick();
+    // 作者が止めた #1・#2 は入れず、優先の #4 を #3 より先に入れる。
+    assert_eq!(h.writes(), ["label #4 queue", "label #3 queue"]);
+    assert!(h.entry(4).position < h.entry(3).position);
+    // 止める印を外せば、次の回で入れる。
+    h.label(1, &[]);
+    set_pr(&h, 2, |pr| pr.title = "直した".into());
+    h.tick();
+    assert_eq!(
+        h.writes(),
+        [
+            "label #4 queue",
+            "label #3 queue",
+            "label #1 queue",
+            "label #2 queue"
+        ]
+    );
+}
+
+#[test]
 fn auto_enqueue_does_not_bring_back_a_removed_pr_until_a_new_push() {
     let h = harness_with(|c| c.auto_enqueue = true);
     h.open_pr(1);
@@ -1298,6 +1326,25 @@ fn catch_up_waits_for_a_mergeable_pr_and_skips_the_ones_it_cannot_help() {
     h.label(3, &["hold"]);
     h.tick();
     assert_eq!(updates(&h), ["update #4 h4"]);
+}
+
+#[test]
+fn catch_up_skips_wip_titles_and_takes_a_priority_pr_first() {
+    let h = catching_up(&[1, 2, 3]);
+    set_pr(&h, 1, |pr| pr.title = "[WIP] 途中".into());
+    h.label(3, &["merge:priority"]);
+    h.tick();
+    assert_eq!(
+        updates(&h),
+        ["update #3 h3"],
+        "優先の #3 を古い #2 より先に"
+    );
+    // 優先でも、今 merge できる PR やチェックの走っている PR を追い越して止めはしない。
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.label(2, &["merge:priority"]);
+    h.tick();
+    assert!(updates(&h).is_empty(), "{:?}", updates(&h));
 }
 
 #[test]

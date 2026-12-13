@@ -9,7 +9,9 @@
 //!
 //! - merge できる（`clean` など）か、チェックが走っている PR があれば、それが merge されるのを待つ。
 //! - なければ、いちばん古い番号の古くなった PR を1本だけ追いつかせる。チェックが落ちている PR と、
-//!   衝突している PR と、`hold` ラベルの PR は飛ばす。
+//!   衝突している PR と、作者が「まだ入れない」と宣言した PR（`hold` ラベル・`WIP:` の題、#93）は飛ばす。
+//! - `merge:priority` ラベルの PR は、番号に関わらず先に見る（#93）。今 merge できる PR やチェックの
+//!   走っている PR を追い越して止めることはせず、次に追いつかせる1本になる。
 //!
 //! 追いつかせた直後はチェックがまだ登録されていないことがあるので、[`GRACE_SECS`] のあいだはその PR を
 //! 待つ。待つ PR が [`STUCK_SECS`] たっても同じ head のまま動かなければ（自動マージが動かない、チェックが
@@ -27,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 
 use deck_sources::{BranchState, QueuePr};
 
-use super::rules::HOLD_LABEL;
+use super::rules::{declared_hold, queue_order};
 use super::*;
 
 /// 追いつかせた PR を、チェックが見えなくても待つ時間。
@@ -87,10 +89,10 @@ impl Service {
                     && pr.state == PrState::Open
                     && !pr.from_fork
                     && pr.base == config.base
-                    && !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL))
+                    && declared_hold(pr).is_none()
             })
             .collect();
-        candidates.sort_by_key(|pr| pr.number);
+        candidates.sort_by_key(|pr| queue_order(pr));
         let heads: Vec<(u32, String)> = candidates
             .iter()
             .map(|pr| (pr.number, pr.head_sha.clone()))
@@ -139,7 +141,7 @@ impl Service {
         }
     }
 
-    /// 候補を古い番号から見て、待つ PR があるか、追いつかせる PR を決める。
+    /// 候補を優先の PR から、その中は古い番号から見て、待つ PR があるか、追いつかせる PR を決める。
     fn scan(
         &self,
         queue: &MergeQueue,
