@@ -355,9 +355,13 @@ impl Service {
         now: Timestamp,
     ) -> Result<(), StoreError> {
         entry.notes.extend(entry.dot.take_notes());
+        let launches = entry.dot.take_launches();
         let state = entry.dot.state().clone();
         let handing_off = entry.dot.handing_off();
         let mut inner = lock(&self.inner);
+        for (session, stamp) in launches {
+            crate::service::append_launch(&mut inner, &session, stamp);
+        }
         if handing_off {
             inner.handing_off.insert(id.clone());
         } else {
