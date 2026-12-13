@@ -1423,3 +1423,70 @@ async fn board_agents_write_idea_reviews_only_through_the_review_tool() {
     }
     assert_eq!(b.gh.0.lock().unwrap().calls.len(), calls);
 }
+
+#[tokio::test]
+async fn at_night_a_cloud_ask_marked_reversible_is_answered_and_marked_by_overnight() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(1).repo, IssueNumber(1)));
+    let track = h
+        .state()
+        .await
+        .tracks
+        .into_iter()
+        .map(|card| card.track)
+        .find(|t| t.links.iter().any(|l| l.item == issue))
+        .unwrap();
+    let id = track.id.0.clone();
+    let marked = h
+        .put(&format!("/v2/cloud/tracks/{id}"), &serde_json::json!({}))
+        .await;
+    assert_eq!(marked.status(), StatusCode::OK);
+    let ask = async |question: &str, reversible: Option<bool>| {
+        let mut arguments = serde_json::json!({
+            "track": id, "question": question, "options": ["A", "B"], "recommended": 1,
+        });
+        if let Some(reversible) = reversible {
+            arguments["reversible"] = reversible.into();
+        }
+        let (failed, asked) = cloud_tool(&app, &token, "ask_user", arguments).await;
+        assert!(!failed, "{asked}");
+        asked["attention"].clone()
+    };
+    let yes = ask("書き方はどちら", Some(true)).await;
+    let no = ask("公開はどちら", None).await;
+
+    let on = SetOvernightRequest {
+        on: true,
+        until: Some(at(h.clock.now().unix_secs() + 8 * 3600)),
+    };
+    h.service.set_overnight(on).unwrap();
+    h.advance(20);
+    let (_, answers) = cloud_tool(
+        &app,
+        &token,
+        "get_answers",
+        serde_json::json!({ "track": id }),
+    )
+    .await;
+    let find = |attention: &serde_json::Value| {
+        answers["answers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| &a["attention"] == attention)
+            .unwrap()
+            .clone()
+    };
+    let decided = find(&yes);
+    assert_eq!(decided["status"], "answered", "{decided}");
+    assert_eq!(decided["answer"]["chosen"], serde_json::json!(["B"]));
+    assert_eq!(decided["by_overnight"], true);
+    let waits = find(&no);
+    assert_eq!(waits["status"], "open", "{waits}");
+    assert_eq!(waits["by_overnight"], false);
+}

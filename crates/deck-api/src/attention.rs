@@ -213,7 +213,9 @@ pub struct AttentionItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<AttentionResolution>,
     /// 操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。
-    /// ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+    /// dot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を
+    /// 入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の
+    /// 判断待ちは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<RiskTier>,
     /// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。

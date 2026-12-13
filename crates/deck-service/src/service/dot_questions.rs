@@ -65,6 +65,8 @@ struct AskArgs {
     on_timeout: Option<TimeoutDefault>,
     premise: Option<String>,
     replaces: Option<String>,
+    /// どの選択肢を選んでもあとでやり直せるか（おやすみモードで Deck が推す案で答えてよいか）。
+    reversible: Option<bool>,
     /// 選択肢ごとの影響。`options` と同じ順で、影響を書かない案は `null`。
     #[serde(default)]
     impacts: Option<Vec<Option<OptionImpact>>>,
@@ -201,6 +203,10 @@ pub(super) struct Ask {
     pub premise: Option<String>,
     /// 出し直す前の質問。頼んだエージェントのものかは、呼ぶ側が確かめる。
     pub replaces: Option<AttentionId>,
+    /// 頼んだエージェントの「やり直せる」の印（`reversible`）。true なら元に戻せる書き込み、false なら
+    /// 元に戻せない操作、省けば印なし。判断待ちの `risk` に入れ、おやすみモードが読む
+    /// （`overnight_decide.rs`）。
+    pub risk: Option<RiskTier>,
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
@@ -278,6 +284,10 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
         on_timeout,
         premise: parse_premise(args.premise)?,
         replaces,
+        risk: args.reversible.map(|reversible| match reversible {
+            true => RiskTier::ReversibleWrite,
+            false => RiskTier::Irreversible,
+        }),
     })
 }
 
@@ -309,7 +319,9 @@ pub(super) struct Prepared {
 /// - `same_question` に合い、選択肢と前提の印も同じ開いた質問は、同じ質問として増やさない。前提の印が
 ///   違えば別の質問なので、前の質問はそのまま残して新しく開く。
 /// - 同じ質問でも、期限の長さか `on_timeout` が違えば（[`same_timeout`]）、前の質問を失効させて今の設定で
-///   出し直す。前の質問のままだと、頼んだものと違う既定で閉じるため。
+///   出し直す。前の質問のままだと、頼んだものと違う既定で閉じるため。推す案（`recommended`）と
+///   「やり直せる」の印（`risk`）も同じで、違えば出し直す。前の質問のままだと、夜におやすみモードが
+///   前の印と推す案で答えるため。
 pub(super) fn prepare_ask(
     store: &dyn DeckStore,
     ask: &Ask,
@@ -343,7 +355,11 @@ pub(super) fn prepare_ask(
     });
     let mut replaces = ask.replaces.clone();
     let waiting = match waiting {
-        Some(item) if !same_timeout(&item, ask.deadline, ask.on_timeout, now) => {
+        Some(item)
+            if !same_timeout(&item, ask.deadline, ask.on_timeout, now)
+                || item.recommended != ask.recommended
+                || item.risk != ask.risk =>
+        {
             replaces = replaces.or(Some(item.id.clone()));
             stale.push(item.id);
             None
@@ -413,6 +429,7 @@ impl Service {
             on_timeout,
             premise,
             replaces: _,
+            risk,
         } = ask;
         let id = match waiting {
             Some(id) => id,
@@ -442,7 +459,7 @@ impl Service {
                     premise,
                     replaces,
                     resolution: None,
-                    risk: None,
+                    risk,
                     by_policy: None,
                     display: None,
                 };
@@ -548,6 +565,12 @@ impl Service {
             Some(AttentionResolution::Expired) => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、期限までに利用者の答えがありませんでした。\
                  on_timeout に従って Deck が閉じました（利用者が選んだものではありません）。\n質問: {}\n{answer}",
+                item.ask
+            ),
+            None if self.decided_overnight(&item.id) => format!(
+                "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が寝ている間（おやすみモード）だったので、\
+                 あなたが付けた「やり直せる」の印（reversible）に従って Deck が推す案（recommended）を選びました\
+                 （利用者が選んだものではありません）。利用者は朝にこの選択を見て、戻すよう頼むことがあります。\n質問: {}\n{answer}",
                 item.ask
             ),
             None => format!(

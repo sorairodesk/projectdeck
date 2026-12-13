@@ -719,7 +719,8 @@ public struct AgentSettings: Codable, Sendable, Equatable, Hashable {
 
 /// 操作のリスクの段階。
 /// 
-/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。
+/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と
+/// クラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。
 public enum RiskTier: String, Codable, Sendable, Equatable, Hashable {
 	/// 読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。
 	case read
@@ -1131,7 +1132,9 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// エージェントが閉じたときは省く。
 	public let resolution: AttentionResolution?
 	/// 操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。
-	/// ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+	/// dot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を
+	/// 入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の
+	/// 判断待ちは省く。
 	public let risk: RiskTier?
 	/// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
@@ -4364,6 +4367,19 @@ public struct OvernightMode: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// おやすみモードで Deck が決めた判断1件の戻し方。
+public struct OvernightUndo: Codable, Sendable, Equatable, Hashable {
+	/// 戻し方を書いた判断待ち（[`OvernightSummary::decided`] の ID）。
+	public let attention: AttentionId
+	/// 戻し方（利用者が読む1〜2文）。
+	public let how: String
+
+	public init(attention: AttentionId, how: String) {
+		self.attention = attention
+		self.how = how
+	}
+}
+
 /// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
 /// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
 public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
@@ -4375,6 +4391,8 @@ public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」
 	/// もの）。`answer` が何を選んだか。
 	public let decided: [AttentionItem]?
+	/// `decided` の判断ごとの戻し方（`attention` が `decided` の ID）。戻し方を書けないものは載せない。
+	public let undo: [OvernightUndo]?
 	/// 夜のあいだに、答えがないまま期限が来て断った権限の確認。
 	public let declined: [AttentionItem]
 	/// 夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた
@@ -4383,10 +4401,11 @@ public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// 夜のあいだに出た、開発の止まりと作業のぶつかりの知らせ（今も開いているものも閉じたものも）。
 	public let notices: [AttentionItem]
 
-	public init(night: OvernightSpan, waiting: [AttentionItem], decided: [AttentionItem]?, declined: [AttentionItem], timed_out: [AttentionItem], notices: [AttentionItem]) {
+	public init(night: OvernightSpan, waiting: [AttentionItem], decided: [AttentionItem]?, undo: [OvernightUndo]?, declined: [AttentionItem], timed_out: [AttentionItem], notices: [AttentionItem]) {
 		self.night = night
 		self.waiting = waiting
 		self.decided = decided
+		self.undo = undo
 		self.declined = declined
 		self.timed_out = timed_out
 		self.notices = notices

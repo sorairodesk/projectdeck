@@ -1126,6 +1126,7 @@ impl Service {
                 on_timeout,
                 premise,
                 replaces: _,
+                risk,
             } = ask;
             let id = match waiting {
                 Some(id) => id,
@@ -1152,7 +1153,7 @@ impl Service {
                         premise,
                         replaces,
                         resolution: None,
-                        risk: None,
+                        risk,
                         by_policy: None,
                         display: None,
                     };
@@ -1226,12 +1227,13 @@ impl Service {
                     "overdue": item.is_overdue(now),
                     "resolution": item.resolution,
                     "replaces": item.replaces,
+                    "by_overnight": self.decided_overnight(&item.id),
                 })
             })
             .collect();
         Ok(json!({
             "answers": answers,
-            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。",
+            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。by_overnight が true なら、利用者が寝ている間（おやすみモード）に、reversible の印に従って Deck が recommended を選んだ（利用者が選んだものではなく、朝に戻すよう頼まれることがある）。by_overnight は今の夜と最後の夜の分だけ持つので、それより前に答えた問いでは false になる。",
         }))
     }
 }

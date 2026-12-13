@@ -259,10 +259,20 @@ impl Service {
             list.iter_mut().for_each(attention::decorate);
         }
         let [waiting, decided, declined, timed_out, notices] = lists;
+        let undo = decided
+            .iter()
+            .filter_map(|item| {
+                Some(OvernightUndo {
+                    attention: item.id.clone(),
+                    how: super::overnight_decide::undo_hint(item, &state)?,
+                })
+            })
+            .collect();
         Ok(OvernightSummary {
             night,
             waiting,
             decided,
+            undo,
             declined,
             timed_out,
             notices,
@@ -302,6 +312,16 @@ impl Service {
     /// 今の夜に `id` へ答えようとして答えられなかったか。
     pub(super) fn tried_overnight(&self, id: &AttentionId) -> bool {
         lock(&self.overnight).tried.contains(id)
+    }
+
+    /// おやすみモードで Deck が答えた判断待ち（今の夜と最後の夜の分）。
+    pub(super) fn overnight_decided_ids(&self) -> HashSet<AttentionId> {
+        lock(&self.overnight)
+            .stored
+            .decided
+            .iter()
+            .map(|d| d.id.clone())
+            .collect()
     }
 
     /// `id` をおやすみモードで Deck が答えたか。

@@ -365,7 +365,7 @@
               "type": "null"
             }
           ],
-          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\nほかの判断待ちと、欄がない前の版の判断待ちは省く。"
+          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\ndot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を\n入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の\n判断待ちは省く。"
         },
         "session": {
           "anyOf": [
@@ -662,7 +662,7 @@
       "type": "object"
     },
     "RiskTier": {
-      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。",
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と\nクラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。",
       "oneOf": [
         {
           "const": "read",
