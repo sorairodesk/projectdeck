@@ -1,0 +1,46 @@
+/*
+ * 実行の記録（#160 / #523）。セッションの画面の「実行の記録」と、Agent の画面の「遅い・失敗・止まった呼び出し」。
+ * ターンごとに、モデルの呼び出しと道具の呼び出しを入れ子で並べ、時間の幅を横棒で出す。
+ * 横棒の中の薄い縞は、権限の確認で待っていた時間。
+ */
+.trace-view { display: grid; gap: var(--space-4); max-width: var(--width-read); min-width: 0; }
+.trace-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3) var(--space-4); }
+.trace-head > .hint { margin: 0; }
+.trace-turns { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.trace-turn { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); min-width: 0; }
+.trace-turn.trace-error { border-color: var(--danger); }
+.trace-turn.trace-running { border-color: var(--info); }
+.trace-turn-title { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.trace-rows { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.trace-row { display: grid; gap: var(--space-1); padding-left: calc(var(--trace-depth, 0) * var(--space-4)); min-width: 0; }
+.trace-label { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 var(--space-2); font-size: var(--text-note); min-width: 0; }
+.trace-kind { color: var(--ink-subtle); }
+.trace-name { font-family: var(--font-mono); color: var(--ink); overflow-wrap: anywhere; min-width: 0; }
+.trace-duration { font-variant-numeric: tabular-nums; color: var(--ink-subtle); }
+.trace-status { color: var(--ink-subtle); }
+.trace-error > .trace-label .trace-status { color: var(--danger); }
+.trace-interrupted > .trace-label .trace-status { color: var(--warn); }
+.trace-running > .trace-label .trace-status { color: var(--info); }
+.trace-track { position: relative; height: 0.5rem; background: var(--surface-sunken); border-radius: 999px; overflow: hidden; }
+.trace-bar { position: absolute; top: 0; bottom: 0; background: var(--ok); border-radius: 999px; overflow: hidden; }
+.trace-error > .trace-track .trace-bar { background: var(--danger); }
+.trace-interrupted > .trace-track .trace-bar { background: var(--warn); }
+.trace-running > .trace-track .trace-bar { background: var(--info); }
+.trace-wait { position: absolute; top: 0; bottom: 0; left: 0; background: repeating-linear-gradient(135deg, var(--surface-panel) 0 3px, transparent 3px 6px); opacity: 0.7; }
+.trace-detail { margin: 0; font-size: var(--text-note); color: var(--ink-subtle); overflow-wrap: anywhere; }
+.trace-error > .trace-detail { color: var(--danger); }
+
+/* Agent の画面の一覧 */
+.slow-calls-body { display: grid; gap: var(--space-3); min-width: 0; }
+.slow-calls-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); }
+.slow-calls-project { display: flex; align-items: center; gap: var(--space-2); font-size: var(--text-note); }
+.slow-call .trace-duration { margin-left: auto; }
+.slow-call.trace-error .badge { color: var(--danger); background: var(--danger-fill); }
+.slow-call.trace-running .badge { color: var(--info); background: var(--info-fill); }
+.slow-call.trace-interrupted .badge { color: var(--warn); background: var(--warn-fill); }
+
+/* 指で触る画面。押す場所は --size-touch を取る */
+@media (pointer: coarse), (max-width: 759px) {
+  .trace-head button, .slow-calls-filters .tab, .slow-calls-project select { min-height: var(--size-touch); }
+  .trace-row { padding-left: calc(var(--trace-depth, 0) * var(--space-2)); }
+}

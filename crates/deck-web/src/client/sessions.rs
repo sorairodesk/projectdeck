@@ -2,7 +2,8 @@ use deck_api::{
     AgentList, AttachmentId, AttachmentRef, BindingRequest, BlockBody, BlockId, ChatPage,
     Checkpoint, CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey, MessagePage,
     RestoreCheckpointOutcome, RestoreCheckpointRequest, SendOutcome, SendRequest, SessionDiff,
-    SessionId, SessionResponse, SessionRoute, StartSessionRequest, WorkBinding,
+    SessionId, SessionResponse, SessionRoute, SpanQuery, StartSessionRequest, TraceList,
+    WorkBinding, trace_paths,
 };
 
 use super::{
@@ -16,6 +17,33 @@ use web_sys::{Blob, Headers, RequestInit};
 /// 企画をまたいだ Agent の一覧（`GET /v2/agents`）。
 pub async fn fetch_agents() -> Result<AgentList, ClientError> {
     json_call("GET", SessionRoute::ListAgents.path(), None).await
+}
+
+/// セッションの実行の記録（`GET /v2/sessions/{session}/traces`）。新しいターンから `turns` 個。
+pub async fn fetch_session_traces(
+    session: &SessionId,
+    turns: u32,
+) -> Result<TraceList, ClientError> {
+    json_call(
+        "GET",
+        &format!("{}?turns={turns}", trace_paths::session(session)),
+        None,
+    )
+    .await
+}
+
+/// 条件に合う呼び出しを長い順に（`GET /v2/trace-spans`）。
+pub async fn fetch_trace_spans(query: &SpanQuery) -> Result<TraceList, ClientError> {
+    json_call(
+        "GET",
+        &format!(
+            "{}{}",
+            trace_paths::SPANS,
+            crate::trace::query_string(query)
+        ),
+        None,
+    )
+    .await
 }
 
 /// 起動は、作業用では worktree の用意と GitHub からの取得を待つ。
