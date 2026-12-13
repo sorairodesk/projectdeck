@@ -95,6 +95,7 @@ mod settings;
 mod settle;
 mod stall_watch;
 mod state;
+mod subagent_watch;
 mod thread_chat;
 mod threads;
 mod todo_notice;
