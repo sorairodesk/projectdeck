@@ -155,6 +155,7 @@ mod tests {
                 url: Some(format!("https://example.invalid/{text}")),
                 work: None,
                 thread: None,
+                author: None,
             }),
         }
     }
@@ -235,6 +236,7 @@ mod tests {
                 url: None,
                 work: None,
                 thread: Some(ThreadId("th1".into())),
+                author: None,
             }),
         };
         assert_eq!(target(&post), Some(Target::Inside("#/threads/th1".into())));

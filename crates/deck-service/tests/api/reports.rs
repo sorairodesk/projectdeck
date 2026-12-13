@@ -431,7 +431,7 @@ async fn project_history_mixes_timeline_and_posts_and_pages_to_the_oldest() {
         idempotency_key: key("t1"),
         title: "文字の報告".into(),
         body: "\n一行目\n二行目".into(),
-        author: None,
+        author: Some("dev".into()),
         anchor: None,
     };
     let text: NewThread = read(h.post("/v2/projects/p/threads", &text).await).await;
@@ -487,6 +487,9 @@ async fn project_history_mixes_timeline_and_posts_and_pages_to_the_oldest() {
     assert_eq!(line(0).work, Some(work_ref(1)));
     assert_eq!(line(4).thread, Some(text.thread.clone()));
     assert_eq!(line(4).url, None);
+    // 投稿の行は書いた人の名乗りを持つ（#373）。投稿でない行は持たない。
+    assert_eq!(line(4).author.as_deref(), Some("dev"));
+    assert_eq!(line(0).author, None);
     assert!(
         line(5)
             .url
