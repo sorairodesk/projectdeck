@@ -189,3 +189,7 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 @media (pointer: coarse), (max-width: 759px) {
   .merge-member { min-height: var(--size-touch); }
 }
+
+/* 看板の上の注意の予算（#272）。狭い画面では見出しの下に折り返す。 */
+.deck-head { flex-wrap: wrap; }
+.attention-budget { margin-inline-start: auto; }

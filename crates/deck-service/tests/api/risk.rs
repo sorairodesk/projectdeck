@@ -210,6 +210,23 @@ async fn auto_answers_are_recorded_without_asking_and_counted() {
         .counts;
     assert_eq!(permission.opened, 4);
     assert_eq!((permission.auto_approved, permission.auto_denied), (1, 1));
+    // 注意の予算：省けば UTC の0時（T0 は 09:30Z）から数える。
+    let budget = stats.budget.expect("注意の予算");
+    assert_eq!(budget.open, 1);
+    assert_eq!(budget.answered_today, 1);
+    assert_eq!(budget.day_start, at(T0 - 34_200));
+    assert!(budget.oldest_open_at.is_some());
+    // 日本の時間帯なら、日本の0時（T0 の 18:30 前）から。
+    let stats: AttentionStats = read(
+        h.get(&format!("{ATTENTION_STATS_PATH}?utc_offset_secs=32400"))
+            .await,
+    )
+    .await;
+    let budget = stats.budget.expect("注意の予算");
+    assert_eq!(budget.day_start, at(T0 - 66_600));
+    assert_eq!(budget.answered_today, 1);
+    // 権限の確認は判断パケットの機械チェックを受けない。
+    assert_eq!(stats.packets.checked, 0);
 }
 
 #[tokio::test]

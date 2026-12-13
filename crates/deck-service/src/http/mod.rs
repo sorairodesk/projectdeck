@@ -748,11 +748,16 @@ fn mcp_usage_routes() -> Router<Arc<Service>> {
     Router::new().route(crate::mcp_usage::MCP_USAGE_PATH, axum::routing::get(usage))
 }
 
-/// 判断待ちの答え方の集計（`service/attention_stats.rs`）。読み取りだけ。画面は使わないので
-/// [`Route`] に入れない。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+/// 判断待ちの答え方の集計（`service/attention_stats.rs`）。読み取りだけ。[`Route`] には入れない
+/// （画面は看板の上の注意の予算でだけ読む）。ほかの API と同じく、Host・トークン・Origin の確かめを
+/// 通る。`?utc_offset_secs=` で「今日」の時間帯を決める（省けば UTC）。
 fn attention_stats_routes() -> Router<Arc<Service>> {
-    async fn stats(State(service): State<Arc<Service>>) -> Response {
-        blocking(service, |s| json(s.attention_stats()?)).await
+    async fn stats(
+        State(service): State<Arc<Service>>,
+        Query(query): Query<deck_api::AttentionStatsQuery>,
+    ) -> Response {
+        let offset = query.utc_offset_secs.unwrap_or(0);
+        blocking(service, move |s| json(s.attention_stats(offset)?)).await
     }
 
     Router::new().route(deck_api::ATTENTION_STATS_PATH, axum::routing::get(stats))
