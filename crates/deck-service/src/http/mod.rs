@@ -161,6 +161,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(send_queue_routes())
         .merge(trace_routes())
         .merge(weekly_review_routes())
+        .merge(merge_queue::review_score_routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(drain_routes())

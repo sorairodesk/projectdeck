@@ -6,9 +6,11 @@ mod base;
 mod board;
 mod http;
 mod report;
+mod review_scores;
 mod thread;
 
 pub use base::*;
 pub use board::*;
 pub use report::*;
+pub use review_scores::*;
 pub use thread::*;

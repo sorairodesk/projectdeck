@@ -876,6 +876,7 @@ pub(crate) use incidents::{INCIDENTS_FILE, Incidents};
 mod prechecks;
 mod review;
 mod review_findings;
+mod review_scores;
 pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
 mod rules;
 mod test_ideas;
