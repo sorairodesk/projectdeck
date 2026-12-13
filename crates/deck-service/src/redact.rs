@@ -1,0 +1,393 @@
+//! 秘密らしい文字列を見つけて伏字にする（#228）。
+//!
+//! - 見つけ方は gitleaks の規則と同じ考えで、決まった先頭の文字（`ghp_` など）で探し、続く文字の種類と
+//!   長さで確かめる。正規表現は使わない。新しい形は [`SECRETS`] に足す。
+//! - 見つけた値はまるごと `[伏字: <種類>]` に置き換える。原本はどこにも残さない。
+//! - 何を伏せたかは [`Found`] で種類と件数だけを返す（値は返さない）。呼んだ側が journal に出す。
+//!
+//! 秘密鍵は、頭の行（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）から終わりの行までを伏せる。
+//! 終わりの行がなければ、文の終わりまでを伏せる。
+
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use deck_api::{DiffFile, DiffLineKind};
+
+/// 秘密の形の1つ。
+struct Secret {
+    name: &'static str,
+    prefix: &'static str,
+    /// 先頭の文字のあとに、少なくともこれだけ続けば秘密とみなす。
+    min: usize,
+    chars: fn(char) -> bool,
+}
+
+fn alnum(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn alnum_underscore(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn token_chars(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+}
+
+fn upper_digit(c: char) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit()
+}
+
+/// 探す秘密の形の表。新しい形はここに足す。
+const SECRETS: [Secret; 9] = [
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "ghp_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "gho_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "ghu_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "ghs_",
+        min: 36,
+        chars: alnum,
+    },
+    Secret {
+        name: "GitHub のトークン",
+        prefix: "github_pat_",
+        min: 22,
+        chars: alnum_underscore,
+    },
+    Secret {
+        name: "Anthropic の API キー",
+        prefix: "sk-ant-",
+        min: 20,
+        chars: token_chars,
+    },
+    Secret {
+        name: "AWS のアクセスキー",
+        prefix: "AKIA",
+        min: 16,
+        chars: upper_digit,
+    },
+    Secret {
+        name: "Slack のトークン",
+        prefix: "xoxb-",
+        min: 10,
+        chars: token_chars,
+    },
+    Secret {
+        name: "Slack のトークン",
+        prefix: "xoxp-",
+        min: 10,
+        chars: token_chars,
+    },
+];
+
+/// 秘密鍵の頭と終わり。この表で自分を見つけないよう、分けて持つ。
+const KEY_DASHES: &str = "-----";
+const KEY_BEGIN: &str = "BEGIN";
+const KEY_END_WORD: &str = "END";
+const KEY_KIND: &str = "PRIVATE KEY";
+const PRIVATE_KEY: &str = "秘密鍵";
+
+/// 伏せたものの種類ごとの件数。値は持たない。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Found(BTreeMap<&'static str, u32>);
+
+impl Found {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, kind: &'static str) {
+        *self.0.entry(kind).or_default() += 1;
+    }
+
+    pub(crate) fn merge(&mut self, other: Found) {
+        for (kind, count) in other.0 {
+            *self.0.entry(kind).or_default() += count;
+        }
+    }
+}
+
+/// 「GitHub のトークン 2 件、秘密鍵 1 件」の形。journal に出す。
+impl std::fmt::Display for Found {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, (kind, count)) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str("、")?;
+            }
+            write!(f, "{kind} {count} 件")?;
+        }
+        Ok(())
+    }
+}
+
+fn mask(kind: &str) -> String {
+    format!("[伏字: {kind}]")
+}
+
+fn key_header(text: &str, from: usize) -> Option<usize> {
+    let begin = format!("{KEY_DASHES}{KEY_BEGIN}");
+    let mut search = from;
+    while let Some(found) = text[search..].find(&begin) {
+        let at = search + found;
+        let line_end = text[at..].find('\n').map_or(text.len(), |end| at + end);
+        if text[at..line_end].contains(&format!("{KEY_KIND}{KEY_DASHES}")) {
+            return Some(at);
+        }
+        search = at + begin.len();
+    }
+    None
+}
+
+/// 秘密鍵の範囲。終わりの行がなければ文の終わりまで。
+fn key_ranges(text: &str) -> Vec<Range<usize>> {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    let mut ranges = Vec::new();
+    let mut from = 0;
+    while let Some(at) = key_header(text, from) {
+        let after_header = text[at..]
+            .find(&format!("{KEY_KIND}{KEY_DASHES}"))
+            .map_or(text.len(), |found| {
+                at + found + KEY_KIND.len() + KEY_DASHES.len()
+            });
+        let end = text[after_header..]
+            .find(&end_mark)
+            .and_then(|found| {
+                let end_at = after_header + found;
+                let close = format!("{KEY_KIND}{KEY_DASHES}");
+                text[end_at..]
+                    .find(&close)
+                    .map(|close_at| end_at + close_at + close.len())
+            })
+            .unwrap_or(text.len());
+        ranges.push(at..end);
+        from = end;
+    }
+    ranges
+}
+
+/// トークンの形の範囲と種類。
+fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut ranges = Vec::new();
+    for secret in &SECRETS {
+        for (at, _) in text.match_indices(secret.prefix) {
+            let before = text[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let start = at + secret.prefix.len();
+            // 続く文字は ASCII だけなので、文字数とバイト数は同じ。
+            let run = text[start..]
+                .chars()
+                .take_while(|c| (secret.chars)(*c))
+                .count();
+            if run >= secret.min {
+                ranges.push((at..start + run, secret.name));
+            }
+        }
+    }
+    ranges
+}
+
+/// 文の中の秘密を伏字にする。何も見つからなければ `None`（文はそのまま使える）。
+pub(crate) fn redact(text: &str) -> Option<(String, Found)> {
+    let mut ranges: Vec<(Range<usize>, &'static str)> = key_ranges(text)
+        .into_iter()
+        .map(|range| (range, PRIVATE_KEY))
+        .collect();
+    ranges.extend(token_ranges(text));
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    let mut found = Found::default();
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (range, kind) in ranges {
+        // 秘密鍵の中のトークンの形など、前の範囲に含まれるものは数えない。
+        if range.start < done {
+            continue;
+        }
+        out.push_str(&text[done..range.start]);
+        out.push_str(&mask(kind));
+        found.add(kind);
+        done = range.end;
+    }
+    out.push_str(&text[done..]);
+    Some((out, found))
+}
+
+/// 文を伏字にして、伏せたものを `found` に足す。
+pub(crate) fn redact_in_place(text: &mut String, found: &mut Found) {
+    if let Some((redacted, hit)) = redact(text) {
+        *text = redacted;
+        found.merge(hit);
+    }
+}
+
+/// 変更（diff）のファイルの行を伏字にする。秘密鍵は複数の行にまたがるので、頭の行から終わりの行まで
+/// （同じファイルの、足した行どうし・消した行どうし・前後の行どうし）を伏せる。
+pub(crate) fn redact_diff(files: &mut [DiffFile]) -> Found {
+    let mut found = Found::default();
+    for file in files {
+        // 種類ごとに、秘密鍵の中にいるか。
+        let mut inside: Vec<DiffLineKind> = Vec::new();
+        let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+        for hunk in &mut file.hunks {
+            for line in &mut hunk.lines {
+                if inside.contains(&line.kind) {
+                    let closes = line.text.contains(&end_mark);
+                    line.text = mask(PRIVATE_KEY);
+                    if closes {
+                        inside.retain(|kind| *kind != line.kind);
+                    }
+                    continue;
+                }
+                let opens = key_header(&line.text, 0).is_some() && !line.text.contains(&end_mark);
+                redact_in_place(&mut line.text, &mut found);
+                if opens {
+                    inside.push(line.kind);
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use deck_api::{DiffFileStatus, DiffHunk, DiffLine};
+
+    use super::*;
+
+    /// テストの偽の値は、マージキューの差し戻しに掛からないよう実行時に組み立てる。
+    fn github_token() -> String {
+        format!("{}{}", "ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8")
+    }
+
+    fn key(body: &[&str]) -> String {
+        let mut lines = vec![format!(
+            "{KEY_DASHES}{KEY_BEGIN} RSA {KEY_KIND}{KEY_DASHES}"
+        )];
+        lines.extend(body.iter().map(|line| line.to_string()));
+        lines.push(format!(
+            "{KEY_DASHES}{KEY_END_WORD} RSA {KEY_KIND}{KEY_DASHES}"
+        ));
+        lines.join("\n")
+    }
+
+    #[test]
+    fn tokens_are_replaced_whole_and_counted_without_their_value() {
+        let token = github_token();
+        let aws = format!("{}{}", "AKIA", "ABCDEFGHIJKLMNOP");
+        let text = format!("export GH_TOKEN={token}\naws={aws} と {token}");
+        let (redacted, found) = redact(&text).unwrap();
+        assert_eq!(
+            redacted,
+            "export GH_TOKEN=[伏字: GitHub のトークン]\naws=[伏字: AWS のアクセスキー] と [伏字: GitHub のトークン]"
+        );
+        assert_eq!(
+            found.to_string(),
+            "AWS のアクセスキー 1 件、GitHub のトークン 2 件"
+        );
+        assert!(!format!("{found:?}").contains(&token), "値は持たない");
+    }
+
+    #[test]
+    fn short_or_embedded_lookalikes_are_left_as_they_are() {
+        assert_eq!(redact("ghp_short と書いた"), None);
+        assert_eq!(redact(&format!("x{}", github_token())), None, "前が英数字");
+        assert_eq!(redact("日本語だけの文"), None);
+    }
+
+    #[test]
+    fn a_private_key_is_hidden_from_its_header_to_its_footer() {
+        let text = format!("前\n{}\n後", key(&["MIIEowIBAAKCAQEA", "abcdef"]));
+        let (redacted, found) = redact(&text).unwrap();
+        assert_eq!(redacted, "前\n[伏字: 秘密鍵]\n後");
+        assert_eq!(found.to_string(), "秘密鍵 1 件");
+        let open = format!("{KEY_DASHES}{KEY_BEGIN} {KEY_KIND}{KEY_DASHES}\nMIIE");
+        assert_eq!(
+            redact(&open).unwrap().0,
+            "[伏字: 秘密鍵]",
+            "終わりがなければ最後まで"
+        );
+    }
+
+    fn line(kind: DiffLineKind, text: &str) -> DiffLine {
+        DiffLine {
+            kind,
+            old_line: None,
+            new_line: None,
+            text: text.into(),
+            cut: false,
+            cr: false,
+        }
+    }
+
+    #[test]
+    fn diff_lines_inside_a_key_are_hidden_and_other_lines_are_kept() {
+        let key = key(&["MIIEowIBAAKCAQEA", "abcdef"]);
+        let mut lines: Vec<DiffLine> = key
+            .lines()
+            .map(|text| line(DiffLineKind::Added, text))
+            .collect();
+        lines.insert(0, line(DiffLineKind::Context, "fn main() {}"));
+        lines.push(line(
+            DiffLineKind::Removed,
+            &format!("token = \"{}\"", github_token()),
+        ));
+        lines.push(line(DiffLineKind::Added, "ふつうの行"));
+        let mut files = vec![DiffFile {
+            path: "a.txt".into(),
+            old_path: None,
+            status: DiffFileStatus::Modified,
+            binary: false,
+            additions: 5,
+            deletions: 1,
+            hunks: vec![DiffHunk {
+                header: "@@".into(),
+                old_start: 1,
+                old_lines: 1,
+                new_start: 1,
+                new_lines: 1,
+                lines,
+            }],
+            truncated: false,
+        }];
+        let found = redact_diff(&mut files);
+        let texts: Vec<&str> = files[0].hunks[0]
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "fn main() {}",
+                "[伏字: 秘密鍵]",
+                "[伏字: 秘密鍵]",
+                "[伏字: 秘密鍵]",
+                "[伏字: 秘密鍵]",
+                "token = \"[伏字: GitHub のトークン]\"",
+                "ふつうの行",
+            ]
+        );
+        assert_eq!(found.to_string(), "GitHub のトークン 1 件、秘密鍵 1 件");
+    }
+}

@@ -107,6 +107,8 @@ final class ConformanceTests: XCTestCase {
         case "host_capacity_list": try roundTrip(HostCapacityList.self, name)
         case "project_history": try roundTrip(ProjectHistory.self, name)
         case "project_history_query": try roundTrip(ProjectHistoryQuery.self, name)
+        case "mcp_call_page": try roundTrip(McpCallPage.self, name)
+        case "mcp_call_query": try roundTrip(McpCallQuery.self, name)
         case "send_request_with_attachments": try roundTrip(SendRequest.self, name)
         case "session_diff": try roundTrip(SessionDiff.self, name)
         case "checkpoint": try roundTrip(Checkpoint.self, name)

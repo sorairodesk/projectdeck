@@ -31,6 +31,7 @@ pub(super) fn dispatch(
         ReportRoute::GetProjectHistory => {
             json(service.project_history(&ProjectId(param(0)), query(uri)?)?)
         }
+        ReportRoute::ListMcpCalls => json(service.mcp_calls(&query(uri)?)),
         ReportRoute::PostReport => unreachable!("post_report は router で分ける"),
         ReportRoute::GetReportMedia => {
             let (path, content_type) = service.report_media(&ReportId(param(0)))?;

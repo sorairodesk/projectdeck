@@ -193,6 +193,56 @@ pub fn cases() -> Vec<Case> {
                 next_before: Some(history_cursor()),
             },
         ),
+        case(
+            "mcp_call_query",
+            McpCallQuery {
+                before: Some(McpCallId("mc-1764579600000-0002".into())),
+                limit: Some(50),
+                server: Some(McpCallServer::Dot),
+                caller: Some("example-dot".into()),
+                tool: Some("send_to_session".into()),
+                failed: Some(true),
+            },
+        ),
+        case(
+            "mcp_call_page",
+            McpCallPage {
+                generated_at: at(NOW),
+                calls: vec![
+                    McpCall {
+                        id: McpCallId("mc-1764579600000-0003".into()),
+                        at: at("2026-12-01T09:00:00Z"),
+                        server: McpCallServer::Dot,
+                        caller: Some("example-dot".into()),
+                        tool: "send_to_session".into(),
+                        arguments:
+                            r#"{"session":"s-00000000-0000","text":"架空の指示…（全 820 文字）"}"#
+                                .into(),
+                        failed: true,
+                        error: Some("架空の失敗の文".into()),
+                        result_chars: 7,
+                        duration_ms: 12,
+                    },
+                    McpCall {
+                        id: McpCallId("mc-1764579600000-0002".into()),
+                        at: at("2026-12-01T09:00:00Z"),
+                        server: McpCallServer::CloudAgent,
+                        caller: Some("muse".into()),
+                        tool: "deck_state".into(),
+                        arguments: r#"{"sections":["tracks"],"token":"（伏せた）"}"#.into(),
+                        failed: false,
+                        error: None,
+                        result_chars: 2048,
+                        duration_ms: 35,
+                    },
+                ],
+                has_more: true,
+                next_before: Some(McpCallId("mc-1764579600000-0002".into())),
+                kept_since: Some(at("2026-11-30T09:00:00Z")),
+                callers: vec!["example-dot".into(), "muse".into()],
+                tools: vec!["deck_state".into(), "send_to_session".into()],
+            },
+        ),
     ]
 }
 
@@ -209,5 +259,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<ProjectActivity>(),
         schema::<ProjectHistoryQuery>(),
         schema::<ProjectHistory>(),
+        schema::<McpCallQuery>(),
+        schema::<McpCallPage>(),
     ]
 }
