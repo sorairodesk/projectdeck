@@ -370,6 +370,7 @@ mod tests {
             context_tokens: None,
             last_message_preview: None,
             started_at: None,
+            restart_handling: None,
         };
         let mut inner = lock(&service.inner);
         service

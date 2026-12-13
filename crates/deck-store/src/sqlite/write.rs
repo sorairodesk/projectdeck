@@ -323,6 +323,25 @@ fn insert_session(c: &Connection, rev: Rev, session: &AgentSession) -> Result<()
              observed_source = excluded.observed_source",
         params![session.id.0, rev.0, observed_at, observed_source],
     )?;
+    // 再起動のあとの扱い（#491）は、渡した扱いがそれまでの扱いと違い、古くないときだけ足す。ほかの版は前の
+    // 扱いをそのまま読む（`read::restart_handling`）ので、扱いを決めたあとの版が値を渡さなくても消えず、
+    // 前に読んだ古い扱いを渡しても巻き戻らない。
+    if let Some(handling) = &session.restart_handling
+        && super::read::restart_handling(c, &session.id, Rev(rev.0 - 1))?
+            .is_none_or(|latest| &latest != handling && handling.at >= latest.at)
+    {
+        c.execute(
+            "INSERT INTO session_restart_handlings(session, rev, at, action, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session.id.0,
+                rev.0,
+                handling.at.unix_secs(),
+                text(&handling.action)?,
+                handling.reason
+            ],
+        )?;
+    }
     Ok(())
 }
 

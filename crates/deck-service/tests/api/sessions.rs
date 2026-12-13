@@ -359,6 +359,44 @@ async fn restart_forgets_processes_of_the_previous_run() {
     assert!(h.state().await.attention.is_empty());
 }
 
+/// 落ちたあとの起動では、止めるときの記録がないので、作業セッションは何もせず、そう残す（#491）。
+/// 作業でないセッションには扱いを残さない。
+#[tokio::test]
+async fn a_crash_leaves_working_sessions_and_says_so() {
+    let mut store = MemoryStore::default();
+    let mut work = session("work", SessionState::Working);
+    work.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    work.role = Some(SessionRole::Work);
+    let mut chat = session("chat", SessionState::Working);
+    chat.ownership = Ownership::Owned(OwnedProcess { pid: 2 });
+    chat.role = Some(SessionRole::Chat);
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(work),
+                DeckEvent::SessionUpdated(chat),
+            ],
+        )
+        .unwrap();
+    let h = harness_with(store);
+    let state = h.state().await;
+    let handling = |id: &str| {
+        state
+            .sessions
+            .iter()
+            .find(|s| s.id.0 == id)
+            .unwrap()
+            .restart_handling
+            .clone()
+    };
+    let left = handling("work").expect("作業セッションの扱いを残す");
+    assert_eq!(left.action, RestartAction::Left);
+    assert_eq!(left.at, at(T0));
+    assert!(left.reason.contains("見張り"), "{}", left.reason);
+    assert_eq!(handling("chat"), None);
+}
+
 /// 再起動で答えられなくなった権限の確認は、失効で閉じ、代わりに再開の判断待ちを出す（#331）。再開を選ぶと
 /// 同じ会話を起こし直して知らせる。別の道で起き直したら、再開の判断待ちは失効で閉じる。
 #[tokio::test]
@@ -389,6 +427,15 @@ async fn a_permission_lost_by_a_restart_is_offered_again_as_a_resume() {
     assert_eq!(ask.replaces, Some(AttentionId("a-p1".into())));
     assert_eq!(ask.session, Some(SessionId("asked".into())));
     assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
+    // 落ちたあとの扱いとして、利用者の判断待ちにしたことを残す（#491）。
+    let handling = state
+        .sessions
+        .iter()
+        .find(|s| s.id.0 == "asked")
+        .and_then(|s| s.restart_handling.clone())
+        .expect("扱いを残す");
+    assert_eq!(handling.action, RestartAction::AskedUser);
+    assert!(handling.reason.contains("落ちた"), "{}", handling.reason);
     let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
     let old = closed.items.iter().find(|a| a.id.0 == "a-p1").unwrap();
     assert_eq!(old.status, AttentionStatus::Dismissed);

@@ -4016,3 +4016,117 @@ async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
     let (is_error, text) = tool(&app, "project-p", "review_idea", arguments).await;
     assert!(is_error && text.contains("Idea の列にない"), "{text}");
 }
+
+/// 再起動のあと、Deck が作業セッションをどう扱ったかを、理由つきでセッションに残す（#491）。
+#[tokio::test]
+async fn a_restart_records_how_each_worker_was_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("coordinators");
+    let open = || {
+        harness_built(
+            SqliteStore::open(location.clone()).unwrap(),
+            Some(dots.clone()),
+            true,
+            None,
+        )
+    };
+    let (busy, idle, chat) = {
+        let h = open();
+        h.service.poll_works().unwrap();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+            set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+        }
+        let app = mcp_router(h.service.clone());
+        let mut started = Vec::new();
+        for issue in [1, 2] {
+            let track = card_of(&h.state().await, issue).track.id.0;
+            let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+            let reply = written(&app, "start_track_session", start).await;
+            started.push(SessionId(reply["session"].as_str().unwrap().into()));
+        }
+        started.push(h.start(SessionRole::Chat, "c1").await.session.id);
+        // 1つはターンの途中、もう1つは手すきで止まる。HTTP の応答は作業フォルダを省くので、保存した
+        // 状態から作る。
+        let state = h.service.snapshot().unwrap();
+        let with_state = |id: &SessionId, to: SessionState, role: SessionRole| {
+            let mut s = state.sessions.iter().find(|s| &s.id == id).unwrap().clone();
+            s.state = to;
+            // 本物の起動と同じく、作業の役割を持つ（試験の runtime は役割を付けない）。
+            s.role = Some(role);
+            // 起こし直すには作業フォルダが要る（試験の作業フォルダは作られない）。
+            s.cwd = Some(dir.path().to_string_lossy().into_owned());
+            DeckEvent::SessionUpdated(s)
+        };
+        h.emit(vec![
+            with_state(&started[0], SessionState::Working, SessionRole::Work),
+            with_state(&started[1], SessionState::Idle, SessionRole::Work),
+            // 作業でないセッションは、ターンの途中で止まっても扱いを残さない。
+            with_state(&started[2], SessionState::Working, SessionRole::Chat),
+        ]);
+        // 本物と同じく、止めるときにプロセスを閉じても、終わった記録にはしない。
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.shutdown();
+        (started[0].clone(), started[1].clone(), started[2].clone())
+    };
+
+    let h = open();
+    let handling = |state: &StateSnapshot, id: &SessionId| {
+        state
+            .sessions
+            .iter()
+            .find(|s| &s.id == id)
+            .unwrap()
+            .restart_handling
+            .clone()
+    };
+    assert_eq!(handling(&h.state().await, &busy), None, "まだ扱っていない");
+    h.service.tick_coordinators();
+    let state = h.state().await;
+    let resumed = handling(&state, &busy).expect("ターンの途中の作業を扱った");
+    assert_eq!(resumed.action, RestartAction::Resumed, "{}", resumed.reason);
+    assert!(
+        resumed.reason.contains("続きを頼んだ"),
+        "{}",
+        resumed.reason
+    );
+    let told = handling(&state, &idle).expect("手すきの作業を扱った");
+    assert_eq!(told.action, RestartAction::DotNotified, "{}", told.reason);
+    assert_eq!(
+        handling(&state, &chat),
+        None,
+        "作業でないセッションは残さない"
+    );
+
+    // 扱いを決めたあとに状態が変わっても、次の再起動まで残る。
+    let mut later = state
+        .sessions
+        .iter()
+        .find(|s| s.id == busy)
+        .unwrap()
+        .clone();
+    later.state = SessionState::Idle;
+    later.restart_handling = None;
+    h.emit(vec![DeckEvent::SessionUpdated(later)]);
+    assert_eq!(handling(&h.state().await, &busy), Some(resumed));
+
+    // 統括 dot の deck_state からも読める。
+    let app = mcp_router(h.service.clone());
+    let (is_error, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(!is_error, "{text}");
+    let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let listed = summary["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == idle.0)
+        .unwrap();
+    assert_eq!(listed["restart_handling"]["action"], "dot_notified");
+}

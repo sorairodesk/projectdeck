@@ -1,5 +1,7 @@
 //! 表から API の型を組み立てる。
 
+use std::collections::HashMap;
+
 use deck_api::{
     AgentSession, AgentSettings, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId,
     AttentionItem, AttentionResolved, AutoStart, AutoStarted, BindingTarget, BlockId, ChannelRef,
@@ -7,11 +9,11 @@ use deck_api::{
     DotApproval, ExternalSession, HostId, IdeaIssueSetting, IdeaTriage, IssueNumber,
     MergeQueueEntry, MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership,
     PermissionRequest, PostDraft, PrOrigin, PrRef, PrReview, ProgressReport, ProjectId,
-    ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, Rev, SessionId,
-    SessionObservation, SettingsTarget, SourceStatus, Tag, TextAnswer, TextBlock, ThreadAnchor,
-    ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, ThreadSession, TimelineEntry,
-    ToolResultBlock, ToolUseBlock, Track, TrackId, TrackItem, TrackLink, Truncation, TurnFinished,
-    TurnId, Usage, WorkBinding, WorkRef, WorkSummary, derived_hue, project_tone,
+    ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, RestartHandling, Rev,
+    SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag, TextAnswer, TextBlock,
+    ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, ThreadSession,
+    TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId, TrackItem, TrackLink, Truncation,
+    TurnFinished, TurnId, Usage, WorkBinding, WorkRef, WorkSummary, derived_hue, project_tone,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
@@ -315,6 +317,13 @@ fn observation(row: &Row<'_>) -> Result<Option<SessionObservation>, StoreError> 
 
 /// 出来事の時点のセッション。
 pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError> {
+    let mut session = session_version(c, rev)?;
+    session.restart_handling = restart_handling(c, &session.id, rev)?;
+    Ok(session)
+}
+
+/// セッションの版 `rev` の列だけ（再起動のあとの扱いは埋めない）。
+fn session_version(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError> {
     one(
         c,
         "SELECT * FROM session_versions WHERE rev = ?1",
@@ -346,9 +355,78 @@ pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreErr
                 context_tokens: row.get("context_tokens")?,
                 last_message_preview: row.get("last_message_preview")?,
                 started_at: None,
+                restart_handling: None,
             })
         },
     )
+}
+
+/// `session` の版 `rev` の時点で、いちばん新しい再起動のあとの扱い（#491）。知らない扱い（後の版が
+/// 足したもの）は、状態全体を読めなくせず、扱いなしとして読む。
+pub(super) fn restart_handling(
+    c: &Connection,
+    session: &SessionId,
+    rev: Rev,
+) -> Result<Option<RestartHandling>, StoreError> {
+    let row = c
+        .prepare_cached(
+            "SELECT at, action, reason FROM session_restart_handlings
+             WHERE session = ?1 AND rev <= ?2 ORDER BY rev DESC LIMIT 1",
+        )?
+        .query_row((session.0.as_str(), rev.0), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    row.map(|(at, action, reason)| handling_of(at, action, reason))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn handling_of(
+    at: i64,
+    action: String,
+    reason: String,
+) -> Result<Option<RestartHandling>, StoreError> {
+    let Some(action) = parse_known(Some(action)) else {
+        return Ok(None);
+    };
+    Ok(Some(RestartHandling {
+        at: time(at)?,
+        action,
+        reason,
+    }))
+}
+
+/// セッションごとのいちばん新しい再起動のあとの扱い。今の状態を読むときに、セッションごとに問い合わせず
+/// 1回で読む（今の版より後の行はないので、版で絞らない）。
+fn latest_restart_handlings(
+    c: &Connection,
+) -> Result<HashMap<SessionId, RestartHandling>, StoreError> {
+    let rows = many(
+        c,
+        "SELECT h.session, h.at, h.action, h.reason FROM session_restart_handlings h
+         WHERE h.rev = (SELECT max(rev) FROM session_restart_handlings WHERE session = h.session)",
+        [],
+        |row| {
+            Ok((
+                SessionId(row.get(0)?),
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    let mut latest = HashMap::new();
+    for (session, at, action, reason) in rows {
+        if let Some(handling) = handling_of(at, action, reason)? {
+            latest.insert(session, handling);
+        }
+    }
+    Ok(latest)
 }
 
 /// 今のセッション。観測の時刻は `observe` で書き換えた値にする。
@@ -359,11 +437,13 @@ pub(super) fn current_sessions(c: &Connection) -> Result<Vec<AgentSession>, Stor
         [],
         |row| Ok((Rev(row.get("rev")?), observation(row)?)),
     )?;
+    let mut handlings = latest_restart_handlings(c)?;
     current
         .into_iter()
         .map(|(rev, observed)| {
-            let mut session = session(c, rev)?;
+            let mut session = session_version(c, rev)?;
             session.observed = observed;
+            session.restart_handling = handlings.remove(&session.id);
             Ok(session)
         })
         .collect()

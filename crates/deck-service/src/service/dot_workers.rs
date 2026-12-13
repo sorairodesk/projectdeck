@@ -25,6 +25,7 @@ use deck_store::StoredState;
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::is_dot_write;
+use super::restart_record::reason;
 use super::{Service, lock, not_found, project_of};
 
 /// worker の知らせの先頭。承認の結果の知らせ（「Deck からの自動の知らせ」）とは分ける。
@@ -592,21 +593,36 @@ impl Service {
                 })
             })
         };
+        let asked = |session: &SessionId| {
+            state
+                .as_ref()
+                .is_some_and(|s| super::restart_record::asked_to_restart(s, session))
+        };
         for Stopped { session, dot, idle } in taken {
             let Some(dot) = dot else {
                 // 知らせる先のない、Deck が自動で始めた作業は、ターンの途中だったときだけ黙って続きを頼む。
-                if !idle
-                    && auto_started(&session)
-                    && !self.resume_interrupted_worker(runtime, &session)
-                {
-                    // 前のプロセスがまだ残っているだけなら、次の定期整理でやり直す。
-                    let running = self
-                        .owned_session(&session)
-                        .is_ok_and(|s| super::revive::previous_process_running(&s));
-                    if running {
-                        lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
+                let (action, why) = if !idle && auto_started(&session) {
+                    if self.resume_interrupted_worker(runtime, &session) {
+                        (RestartAction::Resumed, reason::RESUMED_AUTO)
+                    } else {
+                        // 前のプロセスがまだ残っているだけなら、次の定期整理でやり直す。
+                        let running = self
+                            .owned_session(&session)
+                            .is_ok_and(|s| super::revive::previous_process_running(&s));
+                        if running {
+                            lock(&self.dot_workers).record_interrupted(vec![session], vec![]);
+                            continue;
+                        }
+                        (RestartAction::Left, reason::RESUME_FAILED_ALONE)
                     }
-                }
+                } else if asked(&session) {
+                    (RestartAction::AskedUser, reason::ASKED)
+                } else if idle {
+                    (RestartAction::Left, reason::IDLE_ALONE)
+                } else {
+                    (RestartAction::Left, reason::BUSY_ALONE)
+                };
+                self.record_restart_handling(&session, action, why);
                 continue;
             };
             let (milestone, open_pr) = if idle {
@@ -614,10 +630,18 @@ impl Service {
                 // ので知らせない。開いた PR の結果を待っているなら数えるだけにし、PR がなければ知らせる。
                 // Track が Done かしまわれた作業も、続きを頼まれることはなく、あとで終わった扱いにする
                 // （`settle.rs`）ので知らせない。
-                if state.as_ref().is_some_and(|s| {
-                    pr_finished(s, &session) || super::settle::work_finished(s, &session)
-                }) {
-                    continue;
+                if let Some(s) = &state {
+                    let finished = if pr_finished(s, &session) {
+                        Some(reason::PR_FINISHED)
+                    } else if super::settle::work_finished(s, &session) {
+                        Some(reason::WORK_FINISHED)
+                    } else {
+                        None
+                    };
+                    if let Some(why) = finished {
+                        self.record_restart_handling(&session, RestartAction::Left, why);
+                        continue;
+                    }
                 }
                 let open_pr = state.as_ref().is_some_and(|s| has_open_pr(s, &session));
                 (Milestone::Stopped, open_pr)
@@ -629,6 +653,26 @@ impl Service {
                 milestone: &milestone,
                 open_pr,
             };
+            let notified = needs_dot(&notice).is_ok();
+            let (action, why) = match &milestone {
+                _ if asked(&session) => (
+                    RestartAction::AskedUser,
+                    if notified {
+                        reason::ASKED_DOT
+                    } else {
+                        reason::ASKED
+                    },
+                ),
+                Milestone::Interrupted { resumed: true } => {
+                    (RestartAction::Resumed, reason::RESUMED)
+                }
+                Milestone::Interrupted { .. } => {
+                    (RestartAction::DotNotified, reason::RESUME_FAILED_DOT)
+                }
+                _ if open_pr => (RestartAction::AwaitingPr, reason::AWAITING_PR),
+                _ => (RestartAction::DotNotified, reason::IDLE_DOT),
+            };
+            self.record_restart_handling(&session, action, why);
             if let Err(kind) = needs_dot(&notice) {
                 lock(&self.dot_workers).count_quiet(&dot, kind);
                 continue;

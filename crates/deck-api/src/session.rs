@@ -180,6 +180,40 @@ pub struct AgentSession {
     /// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
+    /// サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（最後に扱いを決めた
+    /// 再起動の分。そのあとの再起動で扱わなかったセッションには前の扱いが残るので、時期は `at` で見る）。
+    /// 保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い
+    /// 値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_handling: Option<RestartHandling>,
+}
+
+/// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RestartHandling {
+    /// 扱いを決めた時刻（再起動のあと）。
+    pub at: Timestamp,
+    pub action: RestartAction,
+    /// 扱いの理由。画面と統括 dot にそのまま出す1行。
+    pub reason: String,
+}
+
+/// 再起動のあとの扱い。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartAction {
+    /// 同じ会話を起こし直して、続きを頼んだ。
+    Resumed,
+    /// 統括 dot に止まったことを知らせ、続きは dot に任せた。
+    DotNotified,
+    /// 開いた PR の結果を待っている。PR の知らせで起き直す。
+    AwaitingPr,
+    /// 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。
+    AskedUser,
+    /// 何もしなかった（作業が済んでいる、知らせる先がない、など）。
+    Left,
 }
 
 /// セッション1つの応答（`GET /v2/sessions/{session}`、起動・中断・fork の応答）。
