@@ -2,12 +2,71 @@
   "claude_usage": {
     "counted_since": "2026-12-04T03:10:00Z",
     "current": {
+      "breakdown": {
+        "by_model": [
+          {
+            "cost_micro_usd": 18420000,
+            "kind": "model",
+            "label": "claude-example",
+            "requests": 1284,
+            "tokens": {
+              "cache_creation": 1840000,
+              "cache_read": 21500000,
+              "input": 48200,
+              "output": 312400
+            },
+            "unpriced_requests": 0
+          }
+        ],
+        "by_session": [
+          {
+            "cost_micro_usd": 12310000,
+            "kind": "session",
+            "label": "#42 の作業",
+            "project": "project-deck",
+            "requests": 840,
+            "session": "0b8e2d1c-5a4f-4e3d-8c2b-9a0f1e2d3c4b",
+            "tokens": {
+              "cache_creation": 1200000,
+              "cache_read": 14800000,
+              "input": 30100,
+              "output": 201000
+            },
+            "track": "tr6a1f0000-0123456789abcdef",
+            "unpriced_requests": 0
+          },
+          {
+            "cost_micro_usd": 6110000,
+            "kind": "outside",
+            "label": "Deck の外",
+            "requests": 444,
+            "tokens": {
+              "cache_creation": 640000,
+              "cache_read": 6700000,
+              "input": 18100,
+              "output": 111400
+            },
+            "unpriced_requests": 0
+          }
+        ],
+        "cost_micro_usd": 18420000,
+        "requests": 1284,
+        "tokens": {
+          "cache_creation": 1840000,
+          "cache_read": 21500000,
+          "input": 48200,
+          "output": 312400
+        },
+        "unpriced_requests": 0
+      },
+      "cost_micro_usd": 18420000,
       "ends_at": "2026-12-07T06:00:00Z",
       "first_used_at": "2026-12-07T01:12:40Z",
       "last_used_at": "2026-12-07T03:09:55Z",
       "models": [
         "claude-example"
       ],
+      "projected_cost_micro_usd": 46250000,
       "projected_tokens": 59646250,
       "requests": 1284,
       "started_at": "2026-12-07T01:00:00Z",
@@ -17,10 +76,12 @@
         "input": 48200,
         "output": 312400
       },
-      "tokens_per_minute": 202150
+      "tokens_per_minute": 202150,
+      "unpriced_requests": 0
     },
     "finished": [
       {
+        "cost_micro_usd": 29870000,
         "ends_at": "2026-12-07T00:00:00Z",
         "first_used_at": "2026-12-06T19:03:10Z",
         "last_used_at": "2026-12-06T23:58:30Z",
@@ -34,10 +95,24 @@
           "cache_read": 38900000,
           "input": 61000,
           "output": 402000
-        }
+        },
+        "unpriced_requests": 3
       }
     ],
-    "largest_finished_tokens": 43663000
+    "largest_finished_tokens": 43663000,
+    "range": {
+      "by_model": [],
+      "by_session": [],
+      "cost_micro_usd": 48290000,
+      "requests": 3299,
+      "tokens": {
+        "cache_creation": 4140000,
+        "cache_read": 60400000,
+        "input": 109200,
+        "output": 714400
+      },
+      "unpriced_requests": 3
+    }
   },
   "cpu": {
     "cores": 8,

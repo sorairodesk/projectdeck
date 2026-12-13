@@ -5,6 +5,7 @@
 //! - [`HostMonitor`]：読んだ値と Deck のセッションから [`HostStatus`] を作る。プロセスの木を
 //!   たどり、サービスの子孫をセッションごと・コマンドごとに、CI の runner の子孫を runner ごとにまとめる。
 //! - [`claude_usage`]：Claude の5時間の利用枠のうち、この PC で使った量を Claude Code の記録から数える。
+//!   金額の目安は [`claude_prices`] の単価から出す。
 //!
 //! 画面を開いている間だけ測る（裏で定期には測らない）。CPU の使用率は2回読んだ差から出すので、
 //! 前に読んでから時間がたっていれば、短く間をおいて2回読む。
@@ -13,13 +14,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod claude_prices;
 mod claude_usage;
 
+use claude_prices::PriceTable;
+pub use claude_prices::{ClaudePrice, per_mtok};
 use claude_usage::ClaudeUsageReader;
 use deck_api::{
     AgentSession, BindingTarget, ClaudeUsage, CpuStatus, DiskStatus, GpuStatus, HostId, HostJob,
     HostJobKind, HostStatus, MemoryStatus, Ownership, ProjectId, SessionId, SessionRole,
-    SessionState, Timestamp, WorkBinding,
+    SessionState, Timestamp, TrackId, WorkBinding,
 };
 use deck_sources::{CommandRunner, SourceError};
 
@@ -93,6 +97,8 @@ pub(crate) struct SessionInfo {
     pub state: SessionState,
     pub label: String,
     pub project: Option<ProjectId>,
+    /// セッションを紐づけた Track（Claude の利用枠の内訳に出す）。
+    pub track: Option<TrackId>,
     pub remote_host: Option<HostId>,
 }
 
@@ -117,6 +123,13 @@ impl SessionInfo {
                         BindingTarget::Work(work) => Some(work.project.clone()),
                         BindingTarget::Track(_) => None,
                     });
+                let track = bindings
+                    .iter()
+                    .filter(|b| b.session == session.id)
+                    .find_map(|b| match &b.target {
+                        BindingTarget::Track(track) => Some(track.clone()),
+                        _ => None,
+                    });
                 Some(SessionInfo {
                     id: session.id.clone(),
                     pid: (owned.pid != 0).then_some(owned.pid),
@@ -124,6 +137,7 @@ impl SessionInfo {
                     state: session.state,
                     label: session_label(session),
                     project,
+                    track,
                     remote_host: (&session.host != service_host).then(|| session.host.clone()),
                 })
             })
@@ -193,6 +207,21 @@ impl HostMonitor {
         self
     }
 
+    /// Claude の利用枠の金額に、設定の単価（`claude_prices`）を重ねる。組み込みの単価表にないモデルを
+    /// 足したり、単価を変えたりする。
+    pub fn with_claude_prices(mut self, prices: Vec<(String, ClaudePrice)>) -> Self {
+        if let Some(reader) = self.claude_usage.take() {
+            let table = PriceTable::with_overrides(
+                prices
+                    .into_iter()
+                    .map(|(model, price)| (model, price.into()))
+                    .collect(),
+            );
+            self.claude_usage = Some(reader.with_prices(table));
+        }
+        self
+    }
+
     /// サービスのプロセスの pid を変える（試験用）。
     pub fn with_service_pid(mut self, pid: u32) -> Self {
         self.service_pid = pid;
@@ -234,7 +263,7 @@ impl HostMonitor {
             status.claude_usage = match reuse {
                 Some(usage) => usage,
                 None => {
-                    let usage = reader.usage(now);
+                    let usage = reader.usage(now, sessions);
                     state.usage = Some((clock, usage.clone()));
                     usage
                 }
@@ -848,6 +877,7 @@ mod tests {
             state,
             label: format!("label-{id}"),
             project: Some(ProjectId("p".into())),
+            track: None,
             remote_host: None,
         }
     }
