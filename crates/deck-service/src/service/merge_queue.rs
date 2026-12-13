@@ -639,6 +639,8 @@ impl Service {
                 });
                 self.save_entry(&entry)?;
                 self.tell_dot(&entry);
+                // ほかの PR を戻す PR なら、戻された PR のレビューの記録に「後で問題になった」を足す（#249）。
+                self.note_revert(&config.repo, number, &pr.title, &pr.body);
                 return Ok(());
             }
             PrState::Closed => Some("PR が閉じられたので外した".to_string()),
@@ -873,6 +875,9 @@ pub(super) use gate::adopted as adopted_column;
 pub(crate) use incidents::{INCIDENTS_FILE, Incidents};
 mod prechecks;
 mod review;
+mod review_findings;
+mod review_scores;
+pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
 mod rules;
 mod test_ideas;
 mod test_map;

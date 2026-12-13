@@ -30,6 +30,10 @@ jobs:
           components: rustfmt
       - name: フォーマットチェック
         run: cargo fmt --all -- --check
+      # 区画の表（docs/lanes.md）に載っていないファイルが新しく増えたら落とす（#568）。前からあるものは
+      # .github/lanes-unlisted.txt で許す。必須のチェックの中で回すよう、この job に置く。
+      - name: 区画の表の漏れの確認
+        run: python3 .github/scripts/lanes_unlisted.py
       # ドキュメント（cargo doc）が壊れたリンクなしでビルドできるか。中の決まりの説明は非公開の項目を
       # 指すことが多いので、非公開の項目へのリンクだけは許す。ほかの警告は落とす。必須のチェックの
       # 中で回すよう、この job に置く（#20）。

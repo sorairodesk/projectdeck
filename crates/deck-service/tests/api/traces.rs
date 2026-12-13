@@ -262,11 +262,9 @@ async fn a_fake_claude_started_by_deck_sends_its_traces_to_the_receiver() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let launcher = ProcessCliLauncher {
-        program: script,
-        ..ProcessCliLauncher::default()
-    }
-    .with_trace_export(export);
+    let launcher = ProcessCliLauncher::default()
+        .with_program(script)
+        .with_trace_export(export);
     let mut spec = deck_agent::LaunchSpec::work(dir.path());
     spec.session_id = Some(id.clone());
     let child = launcher.launch(&spec).unwrap();
@@ -301,4 +299,141 @@ async fn a_fake_claude_started_by_deck_sends_its_traces_to_the_receiver() {
         "{env}"
     );
     assert!(!env.contains("OTEL_LOG_"), "{env}");
+}
+
+/// 作業中のセッションの中で動かなくなったサブエージェントを、止まりの見張りが判断待ちで知らせ、
+/// 終われば失効させる（#98）。
+#[tokio::test]
+async fn a_stuck_subagent_is_reported_by_the_stall_watch_and_closed_when_it_ends() {
+    let h = harness();
+    let id = working_session(&h).await;
+    let turn = span(&id, "turn-1", SpanKind::Turn, 0);
+    let mut task = subagent(&id, "task-1", 0);
+    let mut bash = span(&id, "bash-1", SpanKind::Tool, 60_000);
+    bash.parent_id = Some("task-1".into());
+    bash.name = "Bash".into();
+    // 前のターンに閉じ損ねて残ったサブエージェントは見ない。
+    let mut leftover = subagent(&id, "task-0", 0);
+    leftover.turn_id = Some(TurnId("turn-0".into()));
+    let mut old_turn = span(&id, "turn-0", SpanKind::Turn, -60_000);
+    old_turn.status = SpanStatus::Error;
+    old_turn.duration_ms = Some(60_000);
+    h.emit_spans(vec![old_turn, leftover, turn, task.clone(), bash]);
+    h.service.watch_stalls().unwrap();
+    assert!(subagent_stalls(&h.state().await).is_empty());
+
+    // 中のコマンドが始まってから24分、何も始まらず終わらない。
+    h.advance(25 * 60);
+    h.service.watch_stalls().unwrap();
+    let open = subagent_stalls(&h.state().await);
+    assert_eq!(open.len(), 1);
+    assert!(
+        open[0]
+            .ask
+            .contains("のサブエージェント（Task）が 24分 何も進めていない"),
+        "{}",
+        open[0].ask
+    );
+    assert_eq!(
+        open[0].ask.matches("のサブエージェント（Task）").count(),
+        1,
+        "{}",
+        open[0].ask
+    );
+    assert_eq!(open[0].session.as_ref(), Some(&id));
+
+    // 止まったままでも、次の見張りで開き直したり足したりしない。
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    let again = subagent_stalls(&h.state().await);
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].id, open[0].id);
+
+    // サブエージェントが終われば、次の見張りで失効する。
+    task.status = SpanStatus::Ok;
+    task.duration_ms = Some(31 * 60 * 1000);
+    h.emit_spans(vec![task]);
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(subagent_stalls(&h.state().await).is_empty());
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let gone = closed.items.iter().find(|a| a.id == open[0].id).unwrap();
+    assert_eq!(gone.resolution, Some(AttentionResolution::Superseded));
+}
+
+/// 権限の確認を待っていた間は無活動に数えず、利用者が閉じた知らせは同じ止まりで開き直さない（#98）。
+#[tokio::test]
+async fn a_subagent_waiting_on_permission_is_not_idle_and_a_closed_notice_stays_closed() {
+    let h = harness();
+    let id = working_session(&h).await;
+    h.emit_spans(vec![
+        span(&id, "turn-1", SpanKind::Turn, 0),
+        subagent(&id, "task-1", 0),
+    ]);
+    // 25分のあいだ権限の確認を待っていて、いま作業中に戻った。
+    h.advance(25 * 60);
+    set_state(&h, &id, SessionState::WaitingPermission);
+    h.service.watch_stalls().unwrap();
+    set_state(&h, &id, SessionState::Working);
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(subagent_stalls(&h.state().await).is_empty());
+
+    // 戻ってから20分以上、何も進まなければ知らせる。
+    h.advance(20 * 60);
+    h.service.watch_stalls().unwrap();
+    let open = subagent_stalls(&h.state().await);
+    assert_eq!(open.len(), 1);
+    assert!(
+        open[0].ask.contains("25分 何も進めていない"),
+        "{}",
+        open[0].ask
+    );
+
+    // 利用者が閉じたら、同じ止まりではもう開かない。
+    let dismiss = AnswerRequest {
+        answer: AttentionAnswer::Dismiss(DismissAnswer { reason: None }),
+        idempotency_key: key("d"),
+    };
+    read::<AttentionItem>(
+        h.post(&format!("/v2/attention/{}/answer", open[0].id.0), &dismiss)
+            .await,
+    )
+    .await;
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(subagent_stalls(&h.state().await).is_empty());
+}
+
+/// 企画 `p` に紐づいた、作業中の作業セッション。
+async fn working_session(h: &Harness) -> SessionId {
+    let id = h.start(SessionRole::Work, "w").await.session.id;
+    set_state(h, &id, SessionState::Working);
+    h.emit(vec![DeckEvent::BindingAdded(WorkBinding {
+        target: BindingTarget::Project(ProjectId("p".into())),
+        session: id.clone(),
+    })]);
+    id
+}
+
+fn set_state(h: &Harness, id: &SessionId, state: SessionState) {
+    let mut updated = session(&id.0, state);
+    updated.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    updated.role = Some(SessionRole::Work);
+    h.emit(vec![DeckEvent::SessionUpdated(updated)]);
+}
+
+fn subagent(session: &SessionId, id: &str, offset_ms: i64) -> TraceSpan {
+    let mut task = span(session, id, SpanKind::Tool, offset_ms);
+    task.name = "Task".into();
+    task
+}
+
+fn subagent_stalls(state: &StateSnapshot) -> Vec<AttentionItem> {
+    state
+        .attention
+        .iter()
+        .filter(|a| a.id.0.starts_with("stall:subagent:p:"))
+        .cloned()
+        .collect()
 }

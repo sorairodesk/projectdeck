@@ -2,6 +2,9 @@
  * 帯は Deck の使用（青）・ほかの使用（斜線）・使用（Deck と分けられないとき）を重ね、
  * 9割を超えたら帯の枠を赤にする。幅は Rust が style= で割合（%）を入れる。 */
 .load-page { display: flex; flex-direction: column; gap: var(--space-5); }
+/* 見出しの行は .load-page の中にあり、main > .page-head の右の空き（010-base.css）が付かない。
+   付けないと、狭い画面で折り返した「取り直す」が右上の道具（.top）の下に隠れる（#220） */
+.load-page > .page-head { padding-right: var(--width-tools); }
 .load-updated { display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; font-size: var(--text-sm); color: var(--ink-muted); }
 .load-updated b { font-variant-numeric: tabular-nums; color: var(--ink); }
 .load-host { font-weight: var(--weight-strong); color: var(--ink); }

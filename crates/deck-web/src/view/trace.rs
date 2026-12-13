@@ -3,12 +3,15 @@
 //!
 //! 記録は Deck が起動したセッションにだけある。見ているだけのセッションでは何も出さない。
 
+use std::collections::HashMap;
+
 use deck_api::{ProjectId, SessionId, StateSnapshot, TraceList};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::browser;
 use crate::client;
+use crate::subagents::{self, AgentNode};
 use crate::trace::{self, SpanFilter, SpanRow, TraceRow, TurnView};
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::time::{now, utc_offset_secs};
@@ -21,6 +24,10 @@ const TURNS: u32 = 20;
 pub fn SessionTraceView(
     session: StoredValue<SessionId>,
     #[prop(into)] shown: Signal<bool>,
+    /// サブエージェントを呼んだツールの ID ごとの説明（会話に残っている分。[`subagents::labels`]）。
+    /// ないときは、呼んだツールの名前で出す（スレッドの会話から開くときなど）。
+    #[prop(optional)]
+    labels: Option<Signal<HashMap<String, String>>>,
 ) -> impl IntoView {
     let list = RwSignal::new(None::<TraceList>);
     let error = RwSignal::new(None::<String>);
@@ -57,6 +64,14 @@ pub fn SessionTraceView(
                 .map(|l| trace::turns(&l.spans, browser::now_ms() as i64, now(), utc_offset_secs()))
         })
     });
+    let agents = Memo::new(move |_| {
+        let labels = labels.map(|l| l.get()).unwrap_or_default();
+        list.with(|l| {
+            l.as_ref()
+                .map(|l| subagents::tree(&l.spans, &labels, browser::now_ms() as i64))
+                .unwrap_or_default()
+        })
+    });
     view! {
         <div class="trace-view" data-ui="session-trace">
             <div class="trace-head">
@@ -68,6 +83,23 @@ pub fn SessionTraceView(
                 </button>
             </div>
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+            {move || {
+                let rows = agents.get();
+                (!rows.is_empty())
+                    .then(|| {
+                        view! {
+                            <section class="agent-tree" data-ui="agent-tree" aria-label="サブエージェント">
+                                <h3 class="agent-tree-title">"サブエージェント"</h3>
+                                <p class="hint">
+                                    "読み込んだターンの中で、どのエージェントがどのサブエージェントを呼んだか。数はそれぞれ自身の呼び出しだけで、中で呼んだサブエージェントの分は含みません。"
+                                </p>
+                                <ul class="agent-tree-rows">
+                                    {rows.into_iter().map(agent_view).collect_view()}
+                                </ul>
+                            </section>
+                        }
+                    })
+            }}
             {move || match turns.get() {
                 None => view! {
                     <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p>
@@ -83,6 +115,38 @@ pub fn SessionTraceView(
                 .into_any(),
             }}
         </div>
+    }
+}
+
+fn agent_view(node: AgentNode) -> impl IntoView {
+    let AgentNode {
+        key,
+        depth,
+        label,
+        state,
+        usage,
+        tools,
+    } = node;
+    let class = state.as_ref().map_or("agent-main", |s| s.class);
+    view! {
+        <li
+            class=format!("agent-node {class}")
+            style=format!("--trace-depth: {depth}")
+            data-ui="agent-node"
+            data-ui-key=key
+        >
+            <div class="trace-label">
+                <span class="agent-name">{label}</span>
+                {state.map(|s| {
+                    view! {
+                        <span class="trace-duration">{s.duration}</span>
+                        <span class="trace-status">{s.status}</span>
+                    }
+                })}
+            </div>
+            <p class="trace-detail">{usage}</p>
+            {tools.map(|t| view! { <p class="trace-detail agent-tools">{format!("道具：{t}")}</p> })}
+        </li>
     }
 }
 

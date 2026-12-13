@@ -160,6 +160,8 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(crate::cloud::admin_routes())
         .merge(send_queue_routes())
         .merge(trace_routes())
+        .merge(weekly_review_routes())
+        .merge(merge_queue::review_score_routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(drain_routes())
@@ -714,6 +716,23 @@ fn trace_routes() -> Router<Arc<Service>> {
     Router::new()
         .route(trace_paths::SESSION_TEMPLATE, get(session))
         .route(trace_paths::SPANS, get(spans))
+}
+
+/// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）。読み取りだけ。今は Web 版だけが使い、
+/// [`Route`] に入れないので、ここで足す。
+fn weekly_review_routes() -> Router<Arc<Service>> {
+    use axum::routing::get;
+    use deck_api::{WeeklyReviewQuery, weekly_review_paths};
+
+    async fn review(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        blocking(service, move |s| {
+            let query: WeeklyReviewQuery = query(&uri)?;
+            json(s.weekly_review(&query)?)
+        })
+        .await
+    }
+
+    Router::new().route(weekly_review_paths::WEEKLY_REVIEW, get(review))
 }
 
 /// MCP の道具の定義と返却の見積もり（`crate::mcp_usage`）。読み取りだけ。画面は使わないので

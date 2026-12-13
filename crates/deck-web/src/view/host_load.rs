@@ -141,7 +141,7 @@ fn HostCapacityPanel(saver: Memo<bool>, names: Memo<HashMap<ProjectId, String>>)
             Some(view! {
                 <section class="load-capacity" data-ui="load-capacity">
                     <SectionTitle>"ホストごとの空き"</SectionTitle>
-                    <div class="load-table scroll-x">
+                    <div class="load-table scroll-x" tabindex="0" role="region" aria-label="ホストごとの空きの表">
                         <table>
                             <thead>
                                 <tr>
@@ -371,7 +371,7 @@ fn current_usage(current: CurrentBlock) -> impl IntoView {
 
 fn finished_usage(rows: Vec<FinishedRow>) -> impl IntoView {
     view! {
-        <div class="load-table scroll-x">
+        <div class="load-table scroll-x" tabindex="0" role="region" aria-label="終わった5時間枠の表">
             <table>
                 <thead>
                     <tr>
@@ -452,7 +452,7 @@ fn scope_tabs(scope: RwSignal<ShareScope>) -> impl IntoView {
 
 fn share_table(title: &'static str, ui: &'static str, rows: Vec<ShareRow>) -> impl IntoView {
     view! {
-        <div class="load-table scroll-x" data-ui="load-usage-share" data-ui-key=ui>
+        <div class="load-table scroll-x" tabindex="0" role="region" aria-label=format!("使った量の内訳（{title}）") data-ui="load-usage-share" data-ui-key=ui>
             <table>
                 <thead>
                     <tr>
@@ -495,7 +495,7 @@ fn JobTable(rows: Vec<JobRow>) -> impl IntoView {
         return view! { <p class="weak">"Deck が動かしているものはありません。"</p> }.into_any();
     }
     view! {
-        <div class="load-table scroll-x">
+        <div class="load-table scroll-x" tabindex="0" role="region" aria-label="Deck が動かしているものの表">
             <table>
                 <thead>
                     <tr>

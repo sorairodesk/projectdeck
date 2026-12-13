@@ -154,18 +154,17 @@ impl Tracer {
 
     /// CLI が発言を扱い始めた。
     pub(crate) fn turn_started(&mut self, turn: &TurnId, ms: i64, out: &mut Vec<TraceSpan>) {
-        if let Some(open) = self.turn.take() {
-            // 結果が届かないまま次のターンが始まった。
-            out.push(finish(
-                open,
-                ms,
-                SpanStatus::Error,
-                Some("ターンの結果が届かなかった".into()),
-            ));
-        }
-        self.queued_ms.remove(turn);
         self.closed_llm.clear();
         self.closed_tools.clear();
+        if let Some(open) = self.turn.take() {
+            // 結果が届かないまま次のターンが始まった。前のターンの LLM とツールの呼び出し（サブエージェント
+            // を含む）も同じ時刻に閉じる（閉じないと、次のターンのあいだも動いているように見える、#562）。
+            // 閉じたものは「このターンで閉じた」に残し、遅れて届いた行で新しいターンの下に開き直さない。
+            let error = "ターンの結果が届かなかった";
+            self.close_all(ms, SpanStatus::Error, error, out);
+            out.push(finish(open, ms, SpanStatus::Error, Some(error.into())));
+        }
+        self.queued_ms.remove(turn);
         let mut span = self.open(turn.0.clone(), None, SpanKind::Turn, "turn".into(), ms);
         span.turn_id = Some(turn.clone());
         out.push(span.clone());
@@ -344,6 +343,7 @@ impl Tracer {
         });
         for span in open {
             let id = span.span_id.clone();
+            self.closed_tools.insert(id.clone());
             let mut span = finish(span, ms, tools, Some(error.into()));
             span.waited_ms = self.take_waited(&id, ms);
             out.push(span);
