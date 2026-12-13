@@ -513,6 +513,16 @@ impl DeckStore for MemoryStore {
                 item.display = None;
             }
             next.apply(&event)?;
+            // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
+            match &event {
+                DeckEvent::BindingAdded(binding) => {
+                    next.state.bound_at.entry(binding.clone()).or_insert(at);
+                }
+                DeckEvent::BindingRemoved(binding) => {
+                    next.state.bound_at.remove(binding);
+                }
+                _ => {}
+            }
             next.state.rev = rev;
             next.events.push(EventEnvelope {
                 rev: next.state.rev,
