@@ -27,6 +27,7 @@
 .work-pulse { min-width: 0; font-size: var(--text-note); color: var(--ink-muted); }
 .work-pulse.pulse-unobserved { font-style: italic; }
 .work-pulse.pulse-warn { color: var(--warn); font-weight: var(--weight-strong); }
+.work-restart { min-width: 0; font-size: var(--text-note); color: var(--ink-muted); overflow-wrap: anywhere; }
 .works-center .work-card.stalled { border-color: var(--warn-line); }
 .work-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .works-center .entries { padding-top: var(--space-3); }

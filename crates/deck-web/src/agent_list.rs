@@ -5,8 +5,8 @@
 
 use deck_api::{
     AgentList, AgentRow, AgentSectionKind, AgentSession, BindingTarget, Effort, ExternalSource,
-    ProjectId, RestartAction, RestartHandling, SessionId, SessionRole, SessionState, StateSnapshot,
-    Timestamp, Track, TrackItem, UsageTotal, WorkRef, WorkSummary,
+    ProjectId, RestartAction, RestartHandling, SessionId, SessionRole, SessionSaid, SessionState,
+    StateSnapshot, Timestamp, Track, TrackItem, UsageTotal, WorkRef, WorkSummary,
 };
 
 use crate::cards::{ago, clock, session_class};
@@ -38,14 +38,21 @@ pub struct RowView {
     pub preview: Option<String>,
     /// 作業の番号、用途、モデル、出どころ、観測の時刻を「・」でつないだもの。
     pub meta: String,
+    /// 再起動のあと、Deck がこのセッションをどう扱ったかの1行（[`restart_label`]、#491）。
+    /// 扱いの記録がないとき、1日より前の扱いのとき、扱いのあとセッションが発言したときは `None`
+    /// （[`shown_restart`]）。
+    pub restart: Option<String>,
 }
 
 /// サービスの一覧を、受け取った順のまま表示の値にする。サービスに届かないあいだ（`offline`）は、
 /// 手元に残った前回の状態を事実として出さず、すべて未確認にする。
 /// `started` は、セッションの開始の時刻（手元のセッションの値）。一覧の応答には入っていないので引く。
+/// `restart` は、出す再起動のあとの扱い（手元のセッションから [`shown_restart`] で選んだもの）。
+/// これも一覧の応答には入っていないので引く。
 pub fn sections(
     list: &AgentList,
     started: &dyn Fn(&SessionId) -> Option<Timestamp>,
+    restart: &dyn Fn(&SessionId) -> Option<RestartHandling>,
     offline: bool,
     now: Timestamp,
     offset: i64,
@@ -60,7 +67,12 @@ pub fn sections(
                 rows: section
                     .rows
                     .iter()
-                    .map(|row| row_view(row, started(&row.session), offline, now, offset))
+                    .map(|row| {
+                        let mut view = row_view(row, started(&row.session), offline, now, offset);
+                        view.restart = restart(&row.session)
+                            .map(|handling| restart_label(&handling, now, offset));
+                        view
+                    })
                     .collect(),
             }
         })
@@ -100,6 +112,7 @@ fn row_view(
         badge: state_label(state),
         preview: row.preview.clone(),
         meta: meta(row, started, now, offset),
+        restart: None,
     }
 }
 
@@ -286,6 +299,26 @@ pub fn restart_label(handling: &RestartHandling, now: Timestamp, offset: i64) ->
     }
 }
 
+/// 再起動のあとの扱いを一覧と看板に出しておく長さ（秒）。そのあとはセッションの画面にだけ出す。
+pub const RESTART_SHOWN_SECS: i64 = 86_400;
+
+/// 一覧と看板に出す再起動のあとの扱い（#491）。扱いを決めてから1日以内で、そのあとセッションが
+/// 人に向けて何も言っていない（[`StateSnapshot::said`] にそれより新しい発言がない）ものだけ。
+/// 言ったなら、もう再起動のあとの話ではない。そのあとの再起動で扱わなかったセッションには前の扱いが
+/// 残るが、時刻を添えて出すので、いつの扱いかは読める。
+pub fn shown_restart<'a>(
+    session: &'a AgentSession,
+    said: &[SessionSaid],
+    now: Timestamp,
+) -> Option<&'a RestartHandling> {
+    let handling = session.restart_handling.as_ref()?;
+    let recent = handling.at.secs_until(now) <= RESTART_SHOWN_SECS;
+    let spoke = said
+        .iter()
+        .any(|s| s.session == session.id && s.at > handling.at);
+    (recent && !spoke).then_some(handling)
+}
+
 /// 使用量の1行。費用と、入力・出力のトークン数。
 pub fn usage_label(usage: &UsageTotal) -> String {
     format!(
@@ -354,7 +387,7 @@ mod tests {
                 },
             ],
         };
-        let shown = sections(&list, &|_| None, false, at(NOW), 0);
+        let shown = sections(&list, &|_| None, &|_| None, false, at(NOW), 0);
         assert_eq!(
             shown.iter().map(|s| s.name).collect::<Vec<_>>(),
             vec!["終了", "対応が必要"]
@@ -378,7 +411,7 @@ mod tests {
                 rows: vec![row("a", SessionState::Done, Some(NOW))],
             }],
         };
-        let shown = sections(&list, &|_| None, true, at(NOW), 0);
+        let shown = sections(&list, &|_| None, &|_| None, true, at(NOW), 0);
         assert_eq!(
             (shown[0].rows[0].badge, shown[0].rows[0].class),
             ("未確認", "ses-unknown")
@@ -572,6 +605,60 @@ mod tests {
         };
         assert!(restart_label(&quiet, at(NOW), 0).starts_with("再起動のあと：何もしなかった（"));
         assert!(restart_label(&quiet, at(NOW), 0).ends_with('）'));
+    }
+
+    /// 一覧と看板に出すのは、1日以内で、そのあと発言していない扱いだけ（#491）。
+    #[test]
+    fn a_restart_is_shown_for_a_day_until_the_session_speaks() {
+        let mut session: AgentSession = serde_json::from_value(serde_json::json!({
+            "id": "a",
+            "provider": "claude_code",
+            "ownership": { "kind": "external", "data": { "source": "agents_cli" } },
+            "state": "idle",
+            "freshness": "unobserved",
+            "host": "h",
+        }))
+        .unwrap();
+        assert_eq!(shown_restart(&session, &[], at(NOW)), None);
+        let handling = RestartHandling {
+            at: at(NOW - 300),
+            action: RestartAction::Resumed,
+            reason: "続きを頼んだ".into(),
+        };
+        session.restart_handling = Some(handling.clone());
+        assert_eq!(shown_restart(&session, &[], at(NOW)), Some(&handling));
+        // ちょうど1日はまだ出す。それより前は出さない。
+        assert!(shown_restart(&session, &[], at(NOW - 300 + RESTART_SHOWN_SECS)).is_some());
+        assert_eq!(
+            shown_restart(&session, &[], at(NOW - 300 + RESTART_SHOWN_SECS + 1)),
+            None
+        );
+        // 扱いの前の発言と、ほかのセッションの発言は数えない。扱いのあとに発言したら出さない。
+        let said = |id: &str, secs_before: i64| SessionSaid {
+            session: SessionId(id.into()),
+            seq: 1,
+            at: at(NOW - secs_before),
+        };
+        assert!(shown_restart(&session, &[said("a", 600), said("b", 60)], at(NOW)).is_some());
+        assert!(shown_restart(&session, &[said("a", 300)], at(NOW)).is_some());
+        assert_eq!(shown_restart(&session, &[said("a", 60)], at(NOW)), None);
+
+        let list = AgentList {
+            sections: vec![AgentSection {
+                kind: AgentSectionKind::Active,
+                rows: vec![
+                    row("a", SessionState::Working, Some(NOW)),
+                    row("b", SessionState::Idle, Some(NOW)),
+                ],
+            }],
+        };
+        let restart_of = |id: &SessionId| (id.0 == "a").then(|| handling.clone());
+        let shown = sections(&list, &|_| None, &restart_of, false, at(NOW), 0);
+        assert_eq!(
+            shown[0].rows[0].restart.as_deref(),
+            Some(restart_label(&handling, at(NOW), 0).as_str())
+        );
+        assert_eq!(shown[0].rows[1].restart, None);
     }
 
     #[test]

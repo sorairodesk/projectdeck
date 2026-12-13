@@ -52,14 +52,24 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     let minute = minute::current(clock_skew);
     let sections = Memo::new(move |_| {
         let now = minute.get();
-        // 開始の時刻は一覧の応答にないので、手元のセッションから引く。
-        let started = snapshot.with(|s| {
+        // 開始の時刻と再起動のあとの扱いは一覧の応答にないので、手元のセッションから引く。
+        let (started, restarts) = snapshot.with(|s| {
             s.as_ref()
                 .map(|s| {
-                    s.sessions
+                    let started = s
+                        .sessions
                         .iter()
                         .filter_map(|x| x.started_at.map(|at| (x.id.clone(), at)))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    let restarts = s
+                        .sessions
+                        .iter()
+                        .filter_map(|x| {
+                            agent_list::shown_restart(x, &s.said, now)
+                                .map(|h| (x.id.clone(), h.clone()))
+                        })
+                        .collect::<Vec<_>>();
+                    (started, restarts)
                 })
                 .unwrap_or_default()
         });
@@ -68,9 +78,21 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
                 .iter()
                 .find_map(|(sid, at)| (sid == id).then_some(*at))
         };
+        let restart_of = |id: &SessionId| {
+            restarts
+                .iter()
+                .find_map(|(sid, h)| (sid == id).then(|| h.clone()))
+        };
         loaded.data.with(|list| {
             list.as_ref().map(|list| {
-                agent_list::sections(list, &started_of, offline.get(), now, utc_offset_secs())
+                agent_list::sections(
+                    list,
+                    &started_of,
+                    &restart_of,
+                    offline.get(),
+                    now,
+                    utc_offset_secs(),
+                )
             })
         })
     });
@@ -132,6 +154,7 @@ fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl In
         badge,
         preview,
         meta,
+        restart,
     } = row;
     // まだ読んでいない bot の返答か節目の知らせがあれば、印を添える。
     let session = SessionId(key.clone());
@@ -151,6 +174,7 @@ fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl In
                 </span>
                 {preview.map(|text| view! { <span class="pick-title">{text}</span> })}
                 <span class="meta">{meta}</span>
+                {restart.map(|text| view! { <span class="meta" data-ui="agent-restart">{text}</span> })}
             </a>
         </li>
     }

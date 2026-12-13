@@ -190,7 +190,7 @@ pub struct AgentSession {
 
 /// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub struct RestartHandling {
     /// 扱いを決めた時刻（再起動のあと）。
     pub at: Timestamp,
