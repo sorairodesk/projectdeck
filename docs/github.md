@@ -89,6 +89,18 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 - 終わったと言う前に決まった関門をすべて通す作り（[Multivac](https://multivac-labs.com/blog/a-software-factory-that-closes-every-loop/)）と、テストのコマンドの終わりのコードで判断する作り（[aider の `--test-cmd`](https://aider.chat/docs/usage/lint-test.html)）にそろえています。
 - Issue を読めないときは、この確かめを飛ばします（キューは止めません）。レビューを挟まない設定（`agent_review: false`）では確かめません。
 
+### 変えたファイルとテストの対応表（`service/merge_queue/test_map.rs`、#251）
+
+独立レビューの記録の末尾に、PR で変えた本体のファイルと、対応するテストの表を足します。差し戻しには使わず、作業セッションへの差し戻しの知らせにも入れません（テストの提案は次の段）。
+
+- 本体のファイルは、crate の `src` の Rust と、`apps/` の Swift です（生成物の `Generated/` は除く）。
+- 対応は名前と置き場所で見つけます。
+  - Rust: 同じファイルの中の `#[cfg(test)]`、同じモジュールか親のモジュールの `tests.rs`（`tests/` の中も）、crate の `tests/` にある同じ名前のファイル（`tests/api/<名前>.rs` など。上の区画の表の読み方と同じ）。
+  - Swift: 同じパッケージの `Tests/` の中の `<名前>Tests.swift`。
+- ファイルごとに「テストも変えた」「テストはあるが今回は変えていない」「テストが見つからない」に分けます。PR の差分で足した行に `#[test]` などがあれば、同じファイルの中のテストを変えたとみなします。
+- head のファイルの一覧（`git/trees`）と、変えた Rust のファイルの中身（30 件まで）を GitHub から読みます。一覧を読めなければ表を作りません（レビューは止めません）。表は 40 件までです。
+- テストを変えないのが正しい変更（リファクタなど）もあるので、[Danger](https://danger.systems/js/) の「本体を変えてテストを変えていない」と同じく、知らせどまりにしています。正確な対応はテストごとのカバレッジで作るもの（[テストの影響の分析](https://martinfowler.com/articles/rise-test-impact-analysis.html)）で、これはその手前の形です。
+
 ### 衝突した PR（`service/merge_queue/conflicts.rs`、#93）
 
 - 追いつかせが自動マージを待つ PR を読んで、merge 先と衝突している（`dirty`）と分かったら、Deck がその PR の自動マージを外し、`merge:conflict` ラベルを付けます。Kodiak の `notify_on_conflict` と同じ考え方です。
