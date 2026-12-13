@@ -10,7 +10,7 @@
 //! - 値を持つ enum は `#[serde(tag = "kind", content = "data")]`（隣接タグ）にし、
 //!   各 variant は struct を1つ包む形にする。値を持たない enum は snake_case の文字列にする。
 //! - 整数は `u32` を使う。typeshare が `i64`・`u64` を受けず、JS の数は 2^53 までしか正確に
-//!   表せないため。例外は全体の版番号 [`Rev`] とセッションの累計 [`UsageTotal`] のトークン数で、`i64` を 54 ビットの範囲（typeshare の `I54`）
+//!   表せないため。例外は全体の版番号 [`Rev`] とセッションの累計 [`UsageTotal`] と5時間の利用枠 [`ClaudeUsage`] のトークン数で、`i64` を 54 ビットの範囲（typeshare の `I54`）
 //!   として書き出す。
 //! - 時刻は [`Timestamp`]（RFC 3339、UTC、秒まで）。
 //! - 値のない `Option` は JSON に書かない（`skip_serializing_if`）。読むときは欠けていれば `None`。
