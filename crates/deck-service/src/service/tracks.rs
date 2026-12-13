@@ -617,8 +617,9 @@ fn track_card(
         .filter(|item| queueable(&track.project, item));
     // キューに入る前なら、独立レビューと bot の判断のようすを出す（キューに入れるボタンは残す）。
     let queue = queue.or_else(|| super::merge_queue::review_badge(&state.pr_reviews, linked));
+    let proposed_by = proposer(track, &state.works);
     let display = CardDisplay {
-        tags: card_tags(&track.tags, track.column),
+        tags: card_tags(&track.tags, track.column, proposed_by.is_some()),
         issue: card_issue(track, &state.works),
         pr: card_pr(track, pr.as_ref()),
         agent: agent_badge(activity, freshness.is_fresh(), waiting, stalled),
@@ -629,6 +630,7 @@ fn track_card(
         // 区画の見込みと重なりは、全部の Track を見るので [`lane_plan::fill_cards`] で埋める。
         planned_lanes: Vec::new(),
         lane_overlaps: Vec::new(),
+        proposed_by,
     };
 
     TrackCard {
@@ -667,12 +669,46 @@ pub(super) fn linked_pr<'a>(track: &Track, works: &'a [WorkSummary]) -> Option<&
 }
 
 /// カードのタグ（3つまで）。カードのある列と同じ状態を表すタグは、列を見れば分かるので省く。
-fn card_tags(tags: &[Tag], column: Column) -> Vec<String> {
+/// 提案の札を出すカード（`proposed`）では、提案のエージェントのラベルも札に出るので省く。
+fn card_tags(tags: &[Tag], column: Column, proposed: bool) -> Vec<String> {
     visible_tags(tags)
         .filter(|tag| !repeats_column(tag, column))
+        .filter(|tag| !(proposed && proposer_of_label(tag).is_some()))
         .take(3)
         .map(str::to_owned)
         .collect()
+}
+
+/// 提案を立てるエージェントの名前（#289）。Issue のラベル `AIagent: <名前>` のうち、これに入る名前の
+/// ものだけを提案の札にする。Duet などほかのエージェントが立てた Issue は、利用者の頼みを書いたものなので
+/// 札を出さない。
+const PROPOSERS: &[&str] = &["Muse"];
+
+/// 提案したエージェントを書く Issue のラベルの頭。
+const PROPOSER_LABEL_PREFIX: &str = "AIagent:";
+
+/// ラベルが提案のエージェントのものなら、その名前（[`PROPOSERS`] の書き方にそろえる）。
+fn proposer_of_label(label: &str) -> Option<&'static str> {
+    let name = label.strip_prefix(PROPOSER_LABEL_PREFIX)?.trim();
+    PROPOSERS
+        .iter()
+        .copied()
+        .find(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Track の提案のエージェント。つないだ Issue のラベルを、つないだ順に見て最初に見つかったもの。
+fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
+    track.links.iter().find_map(|link| {
+        let TrackItem::Issue(item) = &link.item else {
+            return None;
+        };
+        works
+            .iter()
+            .filter(|w| w.work.project == track.project && issue_of(w) == *item)
+            .flat_map(|w| w.tags.iter())
+            .find_map(|tag| proposer_of_label(&tag.0))
+            .map(str::to_owned)
+    })
 }
 
 /// タグが列の名前か。大文字・小文字と、空白・`-`・`_` の違いは見ない。
@@ -969,13 +1005,57 @@ mod tests {
         ]
         .map(|tag| Tag(tag.into()));
         assert_eq!(
-            card_tags(&tags, Column::Idea),
+            card_tags(&tags, Column::Idea, false),
             ["In-Progress", "wip", "research"]
         );
         assert_eq!(
-            card_tags(&tags, Column::InProgress),
+            card_tags(&tags, Column::InProgress, false),
             ["Idea", "research", "ui"]
         );
+    }
+
+    #[test]
+    fn a_track_from_a_muse_issue_carries_the_proposal_badge() {
+        let labelled = |n, labels: &[&str]| WorkSummary {
+            column: Column::Idea,
+            tags: labels.iter().map(|l| Tag((*l).into())).collect(),
+            ..work(n, None)
+        };
+        let works = vec![
+            labelled(1, &["区画:推定", "AIagent: Muse", "調査", "ui"]),
+            labelled(2, &["AIagent: Duet", "ui"]),
+            labelled(3, &["ui"]),
+        ];
+        let state = fetched(works);
+        let card = |n: u32| {
+            let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None);
+            cards
+                .into_iter()
+                .find(|c| {
+                    c.track.links.iter().any(|l| {
+                        l.item == TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(n)))
+                    })
+                })
+                .unwrap()
+                .display
+        };
+        let muse = card(1);
+        assert_eq!(muse.proposed_by.as_deref(), Some("Muse"));
+        // 札に出したラベルはタグに重ねず、空いた分はほかのタグを出す。
+        assert_eq!(muse.tags, ["区画:推定", "調査", "ui"]);
+        // 利用者の頼みを書いた Duet の Issue と、ラベルのない Issue には札を出さない。
+        let duet = card(2);
+        assert_eq!(duet.proposed_by, None);
+        assert_eq!(duet.tags, ["AIagent: Duet", "ui"]);
+        assert_eq!(card(3).proposed_by, None);
+    }
+
+    #[test]
+    fn proposer_labels_are_read_loosely_but_only_for_known_proposers() {
+        assert_eq!(proposer_of_label("AIagent: Muse"), Some("Muse"));
+        assert_eq!(proposer_of_label("AIagent:muse"), Some("Muse"));
+        assert_eq!(proposer_of_label("AIagent: Duet"), None);
+        assert_eq!(proposer_of_label("Muse"), None);
     }
 
     #[test]

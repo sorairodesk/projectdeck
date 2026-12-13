@@ -36,6 +36,7 @@ mod models;
 mod nav;
 mod notice_card;
 mod notifications;
+mod outside_issues;
 mod parts;
 mod pick;
 mod pins;

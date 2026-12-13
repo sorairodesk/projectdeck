@@ -430,6 +430,11 @@ pub struct CardDisplay {
     /// Done の Track と、区画が確定も見込みもない Track では省く。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lane_overlaps: Vec<CardLaneOverlap>,
+    /// 提案したエージェントの名前（#289）。つないだ Issue に `AIagent: <名前>` のラベルがあり、その名前が
+    /// 提案を立てるエージェント（今は Muse だけ）のときに入る。利用者と bot のメモ（Idea の画面）と、
+    /// エージェントの提案を看板の候補で見分けるために出す。なければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_by: Option<String>,
 }
 
 /// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
@@ -483,6 +488,7 @@ impl Default for CardDisplay {
             order: None,
             planned_lanes: Vec::new(),
             lane_overlaps: Vec::new(),
+            proposed_by: None,
         }
     }
 }
