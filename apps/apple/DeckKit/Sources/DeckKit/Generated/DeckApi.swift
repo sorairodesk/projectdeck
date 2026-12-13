@@ -2172,6 +2172,104 @@ public struct CoordinatorSendOutcome: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 費用とトークンの合計。
+public struct CostTally: Codable, Sendable, Equatable, Hashable {
+	/// 金額の目安（100万分の1ドル）。
+	public let cost_micro_usd: Int64
+	public let input_tokens: Int64
+	public let output_tokens: Int64
+	public let cache_read_tokens: Int64
+	/// 数えたターンの数。
+	public let turns: UInt32
+	/// ターンを数えたセッションの数。
+	public let sessions: UInt32
+
+	public init(cost_micro_usd: Int64, input_tokens: Int64, output_tokens: Int64, cache_read_tokens: Int64, turns: UInt32, sessions: UInt32) {
+		self.cost_micro_usd = cost_micro_usd
+		self.input_tokens = input_tokens
+		self.output_tokens = output_tokens
+		self.cache_read_tokens = cache_read_tokens
+		self.turns = turns
+		self.sessions = sessions
+	}
+}
+
+/// 台帳の1行の種類。
+public enum CostLedgerRowKind: String, Codable, Sendable, Equatable, Hashable {
+	/// 企画1つ（`project`）。
+	case project
+	/// Track 1つ（`track` と、その `project`）。
+	case track
+	/// 実行役1つ（`role` と `model`。分からなければ省く）。
+	case executor
+	/// どの企画にも紐づいていないセッションをまとめたもの。
+	case unbound
+	/// いくつもの企画に紐づくセッションをまとめたもの。
+	case shared
+}
+
+/// 台帳の1行。
+public struct CostLedgerRow: Codable, Sendable, Equatable, Hashable {
+	public let kind: CostLedgerRowKind
+	/// 画面に出す名前（企画や Track の名前、「作業 / claude-sonnet-4-5」など）。
+	public let label: String
+	public let project: ProjectId?
+	public let track: TrackId?
+	public let role: SessionRole?
+	public let model: String?
+	public let tally: CostTally
+
+	public init(kind: CostLedgerRowKind, label: String, project: ProjectId?, track: TrackId?, role: SessionRole?, model: String?, tally: CostTally) {
+		self.kind = kind
+		self.label = label
+		self.project = project
+		self.track = track
+		self.role = role
+		self.model = model
+		self.tally = tally
+	}
+}
+
+/// 費用の台帳。
+public struct CostLedger: Codable, Sendable, Equatable, Hashable {
+	public let generated_at: Date
+	/// 数えた期間の始まり（含む）。
+	public let since: Date
+	/// 数えた期間の終わり（含まない）。
+	public let until: Date
+	/// 期間の合計。
+	public let total: CostTally
+	/// 企画ごと（金額の多い順）。「紐づけなし」と「いくつもの企画」も1行ずつ入る。
+	public let by_project: [CostLedgerRow]
+	/// Track ごと（金額の多い順）。Track に紐づいていないセッションは入らない。
+	public let by_track: [CostLedgerRow]
+	/// 実行役（セッションの役割とモデルの組）ごと（金額の多い順）。
+	public let by_executor: [CostLedgerRow]
+
+	public init(generated_at: Date, since: Date, until: Date, total: CostTally, by_project: [CostLedgerRow], by_track: [CostLedgerRow], by_executor: [CostLedgerRow]) {
+		self.generated_at = generated_at
+		self.since = since
+		self.until = until
+		self.total = total
+		self.by_project = by_project
+		self.by_track = by_track
+		self.by_executor = by_executor
+	}
+}
+
+/// 台帳の期間。どちらも省けば直近7日。
+public struct CostLedgerQuery: Codable, Sendable, Equatable, Hashable {
+	/// この時刻以後に終わったターンを数える。省けば `until` の7日前。
+	public let since: Date?
+	/// この時刻より前に終わったターンを数える。省けば今。
+	public let until: Date?
+
+	public init(since: Date?, until: Date?) {
+		self.since = since
+		self.until = until
+	}
+}
+
 /// CPU。
 public struct CpuStatus: Codable, Sendable, Equatable, Hashable {
 	/// 論理コアの数。
