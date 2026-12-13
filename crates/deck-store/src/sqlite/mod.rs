@@ -103,8 +103,8 @@ impl SqliteStore {
     /// セッションを初めて記録した時刻を埋める。保存する欄はなく、いちばん古い版の出来事の時刻を使う。
     ///
     /// session_versions には id の索引がないので、覚えにない id を探すと表を読み通す。初めは全部の
-    /// セッションをまとめて読み、あとはこの接続で書いたかほかのプロセスが書いた新しいセッションだけを
-    /// 1つずつ探す。
+    /// セッションをまとめて読む。この接続で初めて書いたセッションは書いたときに覚えるので、あとで
+    /// 1つずつ探すのは、ほかのプロセスが書いた新しいセッションだけになる。
     fn fill_started<'a>(
         &self,
         c: &Connection,
@@ -207,6 +207,20 @@ impl DeckStore for SqliteStore {
                 return Err(StoreError::idempotency_known(key));
             }
         }
+        // 初めて記録するセッション。確定したら開始時刻を覚える（覚えにないと表を読み通して探すので）。
+        let mut new_sessions = Vec::new();
+        for event in &write.events {
+            if let DeckEvent::SessionUpdated(session) = event
+                && !new_sessions.contains(&session.id)
+                && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                    [&session.id.0],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                new_sessions.push(session.id.clone());
+            }
+        }
         let rev = apply_events(&tx, at, &write.events)?;
         board::enqueue(&tx, at, &write.moves)?;
         if let Some(IdempotentResponse { key, response }) = &write.response {
@@ -216,6 +230,10 @@ impl DeckStore for SqliteStore {
             )?;
         }
         tx.commit()?;
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in new_sessions {
+            started.at.entry(id).or_insert(at);
+        }
         Ok(rev)
     }
 

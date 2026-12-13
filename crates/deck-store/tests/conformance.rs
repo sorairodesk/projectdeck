@@ -1310,37 +1310,72 @@ fn a_session_starts_at_its_first_version() {
     let mut memory = MemoryStore::default();
     let log = scenario(&mut sqlite);
     assert_eq!(log, scenario(&mut memory));
-    let started = |id: &str, time| (id.to_string(), Some(at(time)));
+    let started_at = |id: &str, time| (id.to_string(), Some(at(time)));
     assert_eq!(
         log,
         vec![
-            started("a", 10),
-            started("b", 30),
-            started("a", 10),
-            started("a", 10),
-            started("b", 30),
+            started_at("a", 10),
+            started_at("b", 30),
+            started_at("a", 10),
+            started_at("a", 10),
+            started_at("b", 30),
         ]
     );
-    // 開き直しても同じ。ほかのプロセスが足したセッションも、覚えになければ探す。
+    // 開き直しても同じ（出来事から先に読んでも）。ほかのプロセスが足したセッションも、覚えになければ探す。
     drop(sqlite);
-    let reopened = SqliteStore::open(location(dir.path())).unwrap();
-    let before: Vec<_> = reopened.state().unwrap().sessions;
-    assert_eq!(before[0].started_at, Some(at(10)));
+    let external = || {
+        Ownership::External(ExternalSession {
+            source: ExternalSource::Hook,
+        })
+    };
+    let first_started = |store: &SqliteStore| {
+        let EventsSince::Events(events) = events(store, 0, 1) else {
+            panic!("続きを読めない");
+        };
+        match &events[0].event {
+            DeckEvent::SessionUpdated(s) => s.started_at,
+            other => panic!("セッションの出来事ではない: {other:?}"),
+        }
+    };
+    let mut reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(first_started(&reopened), Some(at(10)));
+    assert_eq!(
+        reopened.state().unwrap().sessions[0].started_at,
+        Some(at(10))
+    );
     let mut other = SqliteStore::open(location(dir.path())).unwrap();
     other
         .commit(
             at(40),
-            vec![DeckEvent::SessionUpdated(session(
-                "c",
-                Ownership::External(ExternalSession {
-                    source: ExternalSource::Hook,
-                }),
-            ))],
+            vec![DeckEvent::SessionUpdated(session("c", external()))],
         )
         .unwrap();
-    let after = reopened.state().unwrap().sessions;
-    let c = after.iter().find(|s| s.id.0 == "c").unwrap();
-    assert_eq!(c.started_at, Some(at(40)));
+    // 自分で初めて書いたセッションも同じ時刻になる。
+    reopened
+        .commit(
+            at(50),
+            vec![
+                DeckEvent::SessionUpdated(session("d", external())),
+                DeckEvent::SessionUpdated(session("d", external())),
+            ],
+        )
+        .unwrap();
+    let started: Vec<_> = reopened
+        .state()
+        .unwrap()
+        .sessions
+        .into_iter()
+        .map(|s| (s.id.0, s.started_at))
+        .collect();
+    assert_eq!(
+        started,
+        vec![
+            started_at("a", 10),
+            started_at("b", 30),
+            started_at("c", 40),
+            started_at("d", 50),
+        ]
+    );
 }
 
 #[test]

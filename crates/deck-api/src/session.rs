@@ -174,9 +174,10 @@ pub struct AgentSession {
     /// 最後の発言の先頭。一覧に出すための短い文。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_preview: Option<String>,
-    /// セッションを初めて記録した時刻。Deck が起こしたセッションは起こした時刻、見つけたセッションは
-    /// Deck が初めて見つけた時刻（トランスクリプトの最初の時刻ではない）。保存先が版の記録から埋める
-    /// ので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
+    /// Deck がこのセッションを初めて記録した時刻。ふつうは、Deck が起こしたセッションなら起こした時刻、
+    /// 見つけたセッションなら初めて見つけた時刻になる（トランスクリプトの最初の時刻ではない。同じ ID で
+    /// 再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の
+    /// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
 }
