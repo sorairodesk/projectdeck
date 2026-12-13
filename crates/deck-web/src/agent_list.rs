@@ -9,7 +9,7 @@ use deck_api::{
     UsageTotal, WorkRef, WorkSummary,
 };
 
-use crate::cards::{clock, session_class};
+use crate::cards::{ago, clock, session_class};
 use crate::chat::state_label;
 use crate::route;
 
@@ -102,22 +102,42 @@ fn meta(row: &AgentRow, now: Timestamp, offset: i64) -> String {
         ExternalSource::Hook => "Deck の外（hooks）",
         ExternalSource::Transcript => "Deck の外（会話の記録）",
     });
-    let observed = match row.observed_at {
-        Some(at) => format!("最後の観測 {}", clock(at, now, offset)),
-        None => "観測なし".to_owned(),
-    };
+    // 企画にも作業にも紐づかないセッションは、どこのものでもないと分かるように書く。
+    let unbound =
+        (row.project.is_none() && row.work.is_none()).then(|| "企画・作業の紐づけなし".to_owned());
     [
         row.work.as_ref().map(|work| format!("#{}", work.issue.0)),
+        unbound,
         role.map(str::to_owned),
         row.model.clone(),
         effort.map(str::to_owned),
         outside.map(str::to_owned),
-        Some(observed),
+        Some(observed_label(row.observed_at, row.state, now, offset)),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
     .join("・")
+}
+
+/// 最後の観測を、時刻と「何分前」で出す。サービスが未確認とした行は、いつから観測がないかを言い、
+/// 止まったのか観測できていないだけなのかを読み手が見分けられるようにする。鮮度はここで判定しない。
+pub fn observed_label(
+    observed_at: Option<Timestamp>,
+    state: SessionState,
+    now: Timestamp,
+    offset: i64,
+) -> String {
+    let Some(at) = observed_at else {
+        return "観測なし".to_owned();
+    };
+    let time = clock(at, now, offset);
+    let since = ago(at, now);
+    if state == SessionState::Unknown {
+        format!("最後の観測 {time}（{since}から観測なし）")
+    } else {
+        format!("最後の観測 {time}（{since}）")
+    }
 }
 
 /// セッションの紐づけ先。セッションの画面の見出しに出し、作業へ1回で行けるようにする。
@@ -308,7 +328,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![("old", "作業中"), ("new", "終了"), ("none", "未確認")]
         );
-        assert_eq!(shown[1].rows[0].meta, "観測なし");
+        assert_eq!(shown[1].rows[0].meta, "企画・作業の紐づけなし・観測なし");
     }
 
     #[test]
@@ -351,9 +371,35 @@ mod tests {
         assert_eq!(
             view.meta,
             format!(
-                "#139・作業用・sonnet・high・Deck の外（hooks）・最後の観測 {}",
+                "#139・作業用・sonnet・high・Deck の外（hooks）・最後の観測 {}（たった今）",
                 clock(at(NOW), at(NOW), 0)
             )
+        );
+    }
+
+    #[test]
+    fn an_unknown_row_says_how_long_it_has_not_been_seen() {
+        let stale = row("s", SessionState::Unknown, Some(NOW - 38 * 60));
+        assert_eq!(
+            row_view(&stale, false, at(NOW), 0).meta,
+            format!(
+                "企画・作業の紐づけなし・最後の観測 {}（38分前から観測なし）",
+                clock(at(NOW - 38 * 60), at(NOW), 0)
+            )
+        );
+        let fresh = row("s", SessionState::Working, Some(NOW - 2 * 60));
+        assert!(
+            row_view(&fresh, false, at(NOW), 0)
+                .meta
+                .ends_with("（2分前）")
+        );
+        // 紐づけがあれば、紐づけなしとは書かない。
+        let mut bound = fresh.clone();
+        bound.project = Some("企画".into());
+        assert!(
+            !row_view(&bound, false, at(NOW), 0)
+                .meta
+                .contains("紐づけなし")
         );
     }
 
