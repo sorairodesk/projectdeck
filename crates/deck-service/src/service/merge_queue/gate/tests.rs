@@ -66,6 +66,7 @@ fn session(id: &str, cwd: &str, owned: bool, role: SessionRole) -> AgentSession 
         context_tokens: None,
         last_message_preview: None,
         started_at: None,
+        restart_handling: None,
     }
 }
 

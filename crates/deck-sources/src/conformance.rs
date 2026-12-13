@@ -84,6 +84,7 @@ mod tests {
             context_tokens: None,
             last_message_preview: None,
             started_at: None,
+            restart_handling: None,
         }
     }
 
@@ -156,6 +157,7 @@ mod fake_tests {
                 context_tokens: None,
                 last_message_preview: None,
                 started_at: None,
+                restart_handling: None,
             }],
             ..Default::default()
         };

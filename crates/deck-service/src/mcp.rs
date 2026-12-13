@@ -1119,6 +1119,10 @@ fn state_summary(
             if resumable {
                 value["resumable"] = json!(true);
             }
+            // 再起動のあと、Deck がどう扱ったか（#491）。
+            if let Some(handling) = &s.restart_handling {
+                value["restart_handling"] = json!(handling);
+            }
             value
         })
         .collect();
@@ -1160,7 +1164,7 @@ fn state_summary(
     let mut summary = json!({
         "rev": state.rev,
         "generated_at": state.generated_at,
-        "note": "works の updated_at は GitHub の更新時刻、sources の last_success_at は Deck が最後に取得した時刻。freshness が fresh でないセッションの state は未確認。resumable のセッションはサービスの再起動で止まったもので、send_to_session で送ると同じ会話を再開する。done・failed のセッションは再開できないので、Track の作業なら start_track_session で新しいセッションを始める。sections を省いた応答では、長い文は先頭だけ。",
+        "note": "works の updated_at は GitHub の更新時刻、sources の last_success_at は Deck が最後に取得した時刻。freshness が fresh でないセッションの state は未確認。resumable のセッションはサービスの再起動で止まったもので、send_to_session で送ると同じ会話を再開する。restart_handling は、最後に扱いを決めた再起動のあと Deck がその作業セッションをどう扱ったか（action と理由）。前の再起動の扱いが残っていることもあるので、時期は at で見る。done・failed のセッションは再開できないので、Track の作業なら start_track_session で新しいセッションを始める。sections を省いた応答では、長い文は先頭だけ。",
     });
     let parts: [(&str, Value); 8] = [
         ("sources", json!(state.sources)),

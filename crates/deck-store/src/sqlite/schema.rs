@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -787,6 +787,20 @@ ALTER TABLE track_versions ADD COLUMN model TEXT;
 /// なり、次の取得で埋まる。
 const V31: &str = "
 ALTER TABLE work_versions ADD COLUMN triage TEXT;
+";
+
+/// 再起動のあと、Deck が作業セッションをどう扱ったか（`deck_api::AgentSession::restart_handling`、
+/// #491）。`rev` は扱いを載せて記録したセッションの版の出来事。表を足すだけで、既存の表へは外部キーを
+/// 張らない。前の版は知らずに無視し、前の版が記録したセッションの版にも、それより前の扱いを読む。
+const V32: &str = "
+CREATE TABLE session_restart_handlings (
+    session TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX session_restart_handlings_by_session ON session_restart_handlings(session, rev);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

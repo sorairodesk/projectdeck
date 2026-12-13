@@ -1092,6 +1092,7 @@ mod tests {
             context_tokens: None,
             last_message_preview: None,
             started_at: None,
+            restart_handling: None,
         }
     }
 
@@ -1240,6 +1241,7 @@ mod tests {
             context_tokens: None,
             last_message_preview: None,
             started_at: None,
+            restart_handling: None,
         };
         state.sessions = vec![
             session("working", SessionState::Working, 60),

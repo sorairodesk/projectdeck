@@ -30,6 +30,11 @@
     },
     "permission_mode": "default",
     "provider": "claude_code",
+    "restart_handling": {
+      "action": "resumed",
+      "at": "2026-12-01T09:40:00Z",
+      "reason": "ターンの途中で止まったので、同じ会話の続きを頼んだ"
+    },
     "role": "work",
     "started_at": "2026-12-01T09:02:13Z",
     "state": "waiting_permission",
