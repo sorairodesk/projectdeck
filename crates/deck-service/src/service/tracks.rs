@@ -746,6 +746,26 @@ fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
     })
 }
 
+/// 取得元がコメントを読めなかった Idea の作業に、記録してある精査と保留を残す（#163）。
+///
+/// 取得元は、名義が読めないときや読み失敗、起動の直後の読み失敗では精査を空で返す。Issue の更新時刻が
+/// 記録と同じなら、コメントも変わっていないので、記録の精査を使う。これで、読めなかっただけで記録を
+/// 消さない。
+pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]) {
+    for work in works
+        .iter_mut()
+        .filter(|work| work.column == Column::Idea && work.triage.is_none())
+    {
+        if let Some(stored) = known.iter().find(|stored| {
+            stored.work == work.work
+                && stored.updated_at == work.updated_at
+                && stored.triage.is_some()
+        }) {
+            work.triage = stored.triage.clone();
+        }
+    }
+}
+
 /// Idea の Track のカードに出す精査と保留（#163）。つないだ Issue のうち、いちばん新しい精査と、
 /// `now` の時点で続いている、いちばん新しい保留。Idea の列でない Track と、どちらもない Track では `None`。
 fn card_idea(track: &Track, works: &[WorkSummary], now: Timestamp) -> Option<CardIdea> {
@@ -1374,6 +1394,41 @@ mod tests {
             .clone();
         todo.column = Column::Todo;
         assert_eq!(card_idea(&todo, &state.works, at()), None);
+    }
+
+    #[test]
+    fn a_failed_comment_read_does_not_erase_the_stored_triage() {
+        let triage = IdeaTriage {
+            review: Some(IdeaReview {
+                recommend: IdeaRecommendation::Adopt,
+                text_markdown: String::new(),
+                by: None,
+                at: at(),
+                url: String::new(),
+            }),
+            hold: None,
+        };
+        let idea = |n| WorkSummary {
+            column: Column::Idea,
+            ..work(n, None)
+        };
+        let known = vec![
+            WorkSummary {
+                triage: Some(triage.clone()),
+                ..idea(1)
+            },
+            WorkSummary {
+                triage: Some(triage.clone()),
+                ..idea(2)
+            },
+        ];
+        let mut changed = idea(2);
+        changed.updated_at = Some(Timestamp::from_unix_secs(at().unix_secs() + 60).unwrap());
+        let mut works = vec![idea(1), changed];
+        keep_known_triage(&known, &mut works);
+        // 更新時刻が同じなら記録を残す。変わっていれば、読んだとおり（空）にする。
+        assert_eq!(works[0].triage, Some(triage));
+        assert_eq!(works[1].triage, None);
     }
 
     #[test]

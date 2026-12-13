@@ -15,7 +15,7 @@ use super::{GraphQl, Login};
 pub(super) const BATCH: usize = 25;
 
 /// Issue 1つで読む、新しい方からのコメントの数。精査と保留はふつう最後の数件にある。
-const COMMENTS: u32 = 30;
+const COMMENTS: u32 = 50;
 
 /// Issue ごとのコメントを読む問い合わせ。番号は数なので、そのまま書いてよい。
 pub(super) fn query(numbers: &[u32]) -> String {
@@ -78,16 +78,26 @@ pub(super) fn comments(response: GraphQl<Data>) -> HashMap<u32, Vec<Comment>> {
 ///
 /// 保留は、そのあとに `viewer` の別のコメント（精査の書き直しや見送り、ふつうのコメントも）が
 /// 付けば続いていないとみなす。保留をもう一度書いたときは、新しい保留に置き換える。
-pub(super) fn read(comments: &[Comment], viewer: &str) -> Option<IdeaTriage> {
+///
+/// 読んだ範囲が外の人のコメントだけで埋まっているときは、Deck のコメントが範囲の外に押し出された
+/// だけなので、前に読んだ結果（`previous`）を使う。外の人のコメントでは保留を解かないため。
+pub(super) fn read(
+    comments: &[Comment],
+    viewer: &str,
+    previous: Option<IdeaTriage>,
+) -> Option<IdeaTriage> {
+    let by_viewer = |comment: &&Comment| {
+        comment
+            .author
+            .as_ref()
+            .is_some_and(|author| author.login.eq_ignore_ascii_case(viewer))
+    };
+    if comments.len() >= COMMENTS as usize && !comments.iter().any(|c| by_viewer(&c)) {
+        return previous;
+    }
     let mut review = None;
     let mut hold = None;
-    for comment in comments {
-        let Some(author) = &comment.author else {
-            continue;
-        };
-        if !author.login.eq_ignore_ascii_case(viewer) {
-            continue;
-        }
+    for comment in comments.iter().filter(by_viewer) {
         let Ok(at) = Timestamp::parse_rfc3339(&comment.created_at) else {
             continue;
         };
@@ -143,7 +153,7 @@ mod tests {
         let query = query(&[3, 41]);
         assert!(query.starts_with("query=query($owner: String!, $name: String!)"));
         assert!(query.contains("i3: issue(number: 3)"));
-        assert!(query.contains("i41: issue(number: 41) { comments(last: 30)"));
+        assert!(query.contains("i41: issue(number: 41) { comments(last: 50)"));
     }
 
     #[test]
@@ -182,7 +192,7 @@ mod tests {
                 "2026-12-03T00:00:00Z",
             ),
         ];
-        let triage = read(&comments, "deck").unwrap();
+        let triage = read(&comments, "deck", None).unwrap();
         let review = triage.review.unwrap();
         assert_eq!(review.recommend, IdeaRecommendation::Hold);
         assert_eq!(review.by.as_deref(), Some("muse"));
@@ -201,7 +211,7 @@ mod tests {
             "2026-12-03T00:00:00Z",
         );
         let outside = comment("someone", "まだ？", "2026-12-04T00:00:00Z");
-        let held = read(&[hold, outside], "deck").unwrap();
+        let held = read(&[hold, outside], "deck", None).unwrap();
         assert_eq!(held.hold.unwrap().reason, None);
 
         let hold = comment(
@@ -210,7 +220,7 @@ mod tests {
             "2026-12-03T00:00:00Z",
         );
         let moved = comment("deck", "やっぱり今やる", "2026-12-04T00:00:00Z");
-        assert_eq!(read(&[hold, moved], "deck"), None);
+        assert_eq!(read(&[hold, moved], "deck", None), None);
     }
 
     #[test]
@@ -223,6 +233,26 @@ mod tests {
             ),
             comment("deck", "ふつうのコメント", "2026-12-02T00:00:00Z"),
         ];
-        assert_eq!(read(&comments, "deck"), None);
+        assert_eq!(read(&comments, "deck", None), None);
+    }
+
+    #[test]
+    fn a_window_full_of_outside_comments_keeps_what_was_read_before() {
+        let before = read(
+            &[comment(
+                "deck",
+                "<!-- deck-idea-hold: until=2027-01-15T00:00:00Z -->",
+                "2026-12-03T00:00:00Z",
+            )],
+            "deck",
+            None,
+        );
+        assert!(before.is_some());
+        let flood: Vec<Comment> = (0..COMMENTS)
+            .map(|_| comment("someone", "まだ？", "2026-12-04T00:00:00Z"))
+            .collect();
+        assert_eq!(read(&flood, "deck", before.clone()), before);
+        // 範囲が埋まっていなければ、外の人のコメントしかないのは Deck が何も書いていないということ。
+        assert_eq!(read(&flood[..3], "deck", before), None);
     }
 }
