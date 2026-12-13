@@ -464,6 +464,9 @@ impl Service {
         if spec.remote.is_none() {
             self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
         }
+        // worktree のフックの setup を動かす（#94、`worktree_hooks.rs`）。起動できたあとで見る。
+        let setup_dir =
+            (spec.remote.is_none() && spec.role == SessionRole::Work).then(|| spec.cwd.clone());
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
         if let Some(harness) = harness {
             super::harness::apply_harness(&mut spec, &harness);
@@ -473,6 +476,11 @@ impl Service {
         self.note_agent_config(&started.id, &used);
         self.pump_locked(runtime);
         let response = self.bind_started(&started.id, targets, settings);
+        if response.is_ok()
+            && let Some(dir) = &setup_dir
+        {
+            self.start_worktree_setup(&started.id, dir);
+        }
         // 失敗を返すと同じ鍵の再送でもう1つ起動するので、起動したプロセスは止めてから返す。
         if response.is_err() {
             if let Err(error) = runtime.close(&started.id) {

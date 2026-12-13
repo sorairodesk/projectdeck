@@ -103,6 +103,9 @@ impl Service {
         if !duplicate && super::restart_permission::is_restart_ask(id) {
             self.deliver_restart_answer(runtime, &item)?;
         }
+        if !duplicate && super::worktree_hooks::is_hook_ask(id) {
+            self.deliver_hook_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)
