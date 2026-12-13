@@ -45,6 +45,7 @@ mod overnight;
 mod pages;
 mod palette;
 mod parts;
+mod perf;
 mod pick;
 mod pins;
 mod poll;
