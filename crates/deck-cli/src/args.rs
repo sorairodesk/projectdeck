@@ -32,3 +32,46 @@ pub(crate) fn split(
     }
     Ok(file)
 }
+
+/// 値を取らない指定（`--json` など）を引数から抜き出す。`--名前 値` の値の位置にある同じ文字列は
+/// 値のまま残す（`--text --json` の `--json` は答えの文）。残りの引数と、指定があったかを返す。
+pub(crate) fn take_flag(args: &[String], flag: &str) -> (Vec<String>, bool) {
+    let mut rest = Vec::with_capacity(args.len());
+    let mut found = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            found = true;
+            continue;
+        }
+        rest.push(arg.clone());
+        if arg.starts_with("--")
+            && let Some(value) = iter.next()
+        {
+            rest.push(value.clone());
+        }
+    }
+    (rest, found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(text: &[&str]) -> Vec<String> {
+        text.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn flag_is_taken_but_a_value_that_looks_like_it_stays() {
+        let (rest, found) = take_flag(&strings(&["--json", "--id", "a"]), "--json");
+        assert!(found);
+        assert_eq!(rest, strings(&["--id", "a"]));
+        let (rest, found) = take_flag(&strings(&["--text", "--json"]), "--json");
+        assert!(!found);
+        assert_eq!(rest, strings(&["--text", "--json"]));
+        let (rest, found) = take_flag(&strings(&["--id", "a", "--json"]), "--json");
+        assert!(found);
+        assert_eq!(rest, strings(&["--id", "a"]));
+    }
+}
