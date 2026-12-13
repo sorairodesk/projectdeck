@@ -10,6 +10,7 @@ use crate::client;
 use crate::markdown::safe_external;
 use crate::sync::Shared;
 use crate::view::icons::{bot_icon, merge_icon};
+use crate::view::markdown::markdown_view;
 use crate::view::parts::{Notice, NoticeKind};
 
 /// 企画のマージキュー。案C のとおり看板の上の帯にたたんで置き、「開く」で中身を出す。
@@ -133,6 +134,7 @@ fn ReviewRow(line: ReviewLine) -> impl IntoView {
         url,
         state,
         detail,
+        record,
         finished,
     } = line;
     view! {
@@ -140,6 +142,12 @@ fn ReviewRow(line: ReviewLine) -> impl IntoView {
             <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{title}</a>
             <span class="badge">{state}</span>
             {detail.map(|d| view! { <span class="weak">{d}</span> })}
+            {record.map(|text| view! {
+                <details class="review-record" data-ui="review-record">
+                    <summary>"レビューの記録"</summary>
+                    {markdown_view(&text)}
+                </details>
+            })}
         </li>
     }
 }
