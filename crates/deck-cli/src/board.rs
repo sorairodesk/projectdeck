@@ -101,17 +101,17 @@ pub fn parse_board(
     }
 }
 
-fn endpoint(server: Option<String>) -> Endpoint {
+pub(crate) fn endpoint(server: Option<String>) -> Endpoint {
     Endpoint {
         base_url: server.unwrap_or_else(|| DEFAULT_SERVER.into()),
     }
 }
 
-fn column_from(text: &str) -> Option<Column> {
+pub(crate) fn column_from(text: &str) -> Option<Column> {
     serde_json::from_value(serde_json::Value::String(text.to_owned())).ok()
 }
 
-fn column_name(column: Column) -> String {
+pub(crate) fn column_name(column: Column) -> String {
     match serde_json::to_value(column) {
         Ok(serde_json::Value::String(name)) => name,
         _ => format!("{column:?}"),

@@ -41,6 +41,7 @@ const ROUTES = [
   { route: "#/notifications" },
   { route: "#/search" },
   { route: "#/quick-replies" },
+  { route: "#/perf" },
   { route: "#/", label: "#/ その他の欄", mobileOnly: true, after: '[data-ui="tab-item"][data-ui-key="more"]' },
 ];
 

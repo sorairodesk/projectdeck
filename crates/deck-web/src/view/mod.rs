@@ -46,6 +46,7 @@ mod pages;
 mod palette;
 mod parts;
 mod perf;
+mod perf_budget;
 mod pick;
 mod pins;
 mod poll;

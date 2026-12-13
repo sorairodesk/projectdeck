@@ -15,6 +15,7 @@ use crate::view::host_load::LoadPage;
 use crate::view::ideas::{IdeasPage, IdeasState};
 use crate::view::models::ModelsPage;
 use crate::view::notifications::NotificationsPage;
+use crate::view::perf_budget::PerfPage;
 use crate::view::pick::Pick;
 use crate::view::project_settings::ProjectSettingsPage;
 use crate::view::quick_reply::QuickRepliesPage;
@@ -57,6 +58,7 @@ pub(super) async fn page_view(page: Page, state: PageState) -> AnyView {
         Page::Load => host_load(shared).await,
         Page::Notifications => notifications().await,
         Page::QuickReplies => quick_replies().await,
+        Page::Perf => perf().await,
         Page::Search => search(shared, search_query).await,
         Page::Threads(project) => threads(shared, project).await,
         Page::Thread(thread) => thread_page(shared, thread).await,
@@ -123,6 +125,11 @@ async fn notifications() -> AnyView {
 #[cfg_attr(feature = "split", lazy)]
 async fn quick_replies() -> AnyView {
     view! { <QuickRepliesPage /> }.into_any()
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn perf() -> AnyView {
+    view! { <PerfPage /> }.into_any()
 }
 
 #[cfg_attr(feature = "split", lazy)]
