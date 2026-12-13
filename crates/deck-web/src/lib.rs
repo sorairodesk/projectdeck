@@ -35,6 +35,7 @@ pub mod mods;
 pub mod notice;
 pub mod notifications;
 pub mod outbox;
+pub mod palette;
 pub mod pin;
 pub mod pulse;
 pub mod quick_reply;
