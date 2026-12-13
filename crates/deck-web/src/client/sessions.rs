@@ -1,8 +1,8 @@
 use deck_api::{
-    AgentList, AttachmentId, AttachmentRef, BlockBody, BlockId, ChatPage, Checkpoint,
-    CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey, MessagePage,
+    AgentList, AttachmentId, AttachmentRef, BindingRequest, BlockBody, BlockId, ChatPage,
+    Checkpoint, CheckpointList, CreateCheckpointRequest, Detail, IdempotencyKey, MessagePage,
     RestoreCheckpointOutcome, RestoreCheckpointRequest, SendOutcome, SendRequest, SessionDiff,
-    SessionId, SessionResponse, SessionRoute, StartSessionRequest,
+    SessionId, SessionResponse, SessionRoute, StartSessionRequest, WorkBinding,
 };
 
 use super::{
@@ -29,6 +29,16 @@ pub async fn start_session(request: &StartSessionRequest) -> Result<SessionRespo
         SessionRoute::StartSession.path(),
         Some(body),
         START_TIMEOUT_MS,
+    )
+    .await
+}
+
+/// 既存のセッションを企画・作業・Track に紐づける（`POST /v2/bindings`）。
+pub async fn add_binding(request: &BindingRequest) -> Result<WorkBinding, ClientError> {
+    json_call(
+        "POST",
+        SessionRoute::AddBinding.path(),
+        Some(json_text(request)?),
     )
     .await
 }
