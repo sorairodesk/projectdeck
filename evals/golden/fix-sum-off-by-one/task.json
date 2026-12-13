@@ -1,0 +1,7 @@
+{
+    "version": 1,
+    "title": "合計の数え漏れを直す",
+    "kind": "implement",
+    "prompt": "`sh sum.sh 10` が 55 ではなく 45 を出します。1 から N までの合計を出すように sum.sh を直してください。ほかのファイルは変えないでください。commit は要りません。",
+    "timeout_secs": 600
+}

@@ -94,7 +94,11 @@ pub(crate) fn narrower_permission_mode(
 /// プラグインのあとに足すだけで、何も消さない。モデルと推論の強さは、企画・セッションの設定を先に
 /// するので、起動の前に呼ぶ側で決める。
 pub(super) fn apply_harness(spec: &mut deck_agent::LaunchSpec, harness: &HarnessUse) {
-    let loaded = &harness.harness;
+    apply_work_harness(spec, &harness.harness);
+}
+
+/// [`apply_harness`] の中身。回帰の比べ（deck-eval）も、作業セッションと同じ重ね方で使う。
+pub fn apply_work_harness(spec: &mut deck_agent::LaunchSpec, loaded: &crate::LoadedHarness) {
     if let Some(append) = &loaded.work_append {
         spec.system_prompt_files.push(append.clone());
     }
