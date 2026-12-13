@@ -102,15 +102,19 @@ pub(super) fn reissued(old: &AttentionItem, now: Timestamp) -> AttentionItem {
 }
 
 /// 再開を選んだときに、起こし直したセッションへ送る文。
-fn resume_text(item: &AttentionItem) -> String {
+fn resume_text(item: &AttentionItem, by_overnight: bool) -> String {
     let stopped = item
         .ask
         .lines()
         .find_map(|line| line.strip_prefix("止まった確認: "))
         .unwrap_or("ツールの使用");
+    let who = match by_overnight {
+        true => "利用者が寝ている間のおやすみモードで、Deck が再開を選んだので",
+        false => "利用者が再開を選んだので",
+    };
     format!(
         "［Deck からの自動の知らせ］Deck のサービスの再起動で、権限の確認（{stopped}）に答えられないまま\
-         前のターンが止まりました。利用者が再開を選んだので、同じ会話を再開しています。途中までの作業を\
+         前のターンが止まりました。{who}、同じ会話を再開しています。途中までの作業を\
          確かめてから続けてください。同じ操作が要るなら、もう一度行えば確認が出ます。"
     )
 }
@@ -204,7 +208,10 @@ impl Service {
         self.revive_if_unknown(runtime, session)?;
         self.ensure_not_restoring(session)?;
         runtime
-            .send(session, &resume_text(item))
+            .send(
+                session,
+                &resume_text(item, self.decided_overnight(&item.id)),
+            )
             .map_err(agent_error)?;
         Ok(())
     }
@@ -310,7 +317,7 @@ mod tests {
         assert_eq!(item.kind, AttentionKind::Decision);
         assert_eq!(item.on_timeout, TimeoutDefault::Hold);
         assert!(item.deadline.is_none());
-        assert!(resume_text(&item).contains("権限の確認（ツールの使用）"));
+        assert!(resume_text(&item, false).contains("権限の確認（ツールの使用）"));
     }
 
     #[test]

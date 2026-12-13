@@ -724,6 +724,14 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通\n送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。",
   "properties": {
+    "decided": {
+      "default": [],
+      "description": "夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」\nもの）。`answer` が何を選んだか。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    },
     "declined": {
       "description": "夜のあいだに、答えがないまま期限が来て断った権限の確認。",
       "items": {

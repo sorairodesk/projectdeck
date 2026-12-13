@@ -1,4 +1,5 @@
 {
+  "decided": [],
   "declined": [
     {
       "ask": "Edit を Cargo.toml に使ってよいか",
