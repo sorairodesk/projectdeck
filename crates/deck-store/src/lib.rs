@@ -12,6 +12,7 @@
 //! - 会話に添える画像も同じで、[`AttachmentStore`] がフォルダのファイルに置く。
 
 mod attachment;
+mod audit;
 mod backup;
 mod base;
 mod data_files;
@@ -26,6 +27,7 @@ mod vault_index;
 pub use attachment::{
     AttachmentError, AttachmentFormat, AttachmentImage, AttachmentStore, is_heic,
 };
+pub use audit::{AUDIT_SAMPLES, AuditCheck, AuditLevel, AuditReport, audit_database};
 pub use backup::{
     DrillReport, PruneReport, STALE_PARTIAL, backup_database, drill_backup, newest_backup,
     place_backup, prune_backups, restore_database,

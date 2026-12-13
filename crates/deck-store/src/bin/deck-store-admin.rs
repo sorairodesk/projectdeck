@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use deck_store::{
-    StoreError, backup_data_files, backup_database, drill_backup, import_legacy, newest_backup,
-    place_backup, prune_backups, restore_database,
+    AuditLevel, AuditReport, StoreError, audit_database, backup_data_files, backup_database,
+    drill_backup, import_legacy, newest_backup, place_backup, prune_backups, restore_database,
 };
 
 const USAGE: &str = "使い方:
@@ -17,10 +17,13 @@ const USAGE: &str = "使い方:
   deck-store-admin restore <バックアップ.sqlite3> <新しい保存先.sqlite3>
   deck-store-admin drill <バックアップ.sqlite3 か バックアップのフォルダ>
   deck-store-admin prune <バックアップのフォルダ> <残す数>
+  deck-store-admin audit [--json] <バックアップ.sqlite3 か バックアップのフォルダ>
 どれも既存のファイルを上書きしない。drill は一時フォルダに復元して開くだけで、元の写しは書き換えない。
 place は写しを同じ名前でほかのフォルダに写す（同じディスクに写してから、遅い置き場所へ動かすとき）。
 prune は写し（deck-*.sqlite3 と deck-files-<時刻>/）を種類ごとに新しい順に残し、ほかのファイルには触らない
-（1時間より前の書きかけ .deck-partial-* は片付ける）。";
+（1時間より前の書きかけ .deck-partial-* は片付ける）。
+audit は写しの整合性（SQLite の検査、参照切れ、状態の矛盾）を数えて出すだけで、直さない。--json なら1行の JSON。
+SQLite の検査で壊れていたときだけ 0 以外で終わる。";
 
 fn names(paths: &[PathBuf]) -> String {
     paths
@@ -37,6 +40,8 @@ fn names(paths: &[PathBuf]) -> String {
 /// コマンドの失敗。そのまま出す文と、保存の失敗。
 enum Failure {
     Message(String),
+    /// 結果は標準出力に出し、0 以外で終わる（壊れていた監査）。
+    Report(String),
     Store(StoreError),
 }
 
@@ -49,7 +54,7 @@ impl From<StoreError> for Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Failure::Message(message) => f.write_str(message),
+            Failure::Message(message) | Failure::Report(message) => f.write_str(message),
             Failure::Store(error) => error.fmt(f),
         }
     }
@@ -131,6 +136,8 @@ fn run(args: &[OsString]) -> Result<Option<String>, Failure> {
                 report.events
             )
         }
+        (Some("audit"), [backup]) => audit(backup, false)?,
+        (Some("audit"), [flag, backup]) if flag.as_os_str() == "--json" => audit(backup, true)?,
         (Some("prune"), [dir, keep]) => {
             let keep: usize = keep.to_string_lossy().parse().map_err(|_| {
                 StoreError::Conflict(format!("残す数は数で書く: {}", keep.display()))
@@ -158,6 +165,51 @@ fn run(args: &[OsString]) -> Result<Option<String>, Failure> {
     }))
 }
 
+/// 監査して、要約か JSON を返す。壊れていたら [`Failure::Report`]。
+fn audit(backup: &Path, json: bool) -> Result<String, Failure> {
+    let report = audit_database(backup).map_err(|error| {
+        Failure::Message(format!("監査できなかった（{}）: {error}", backup.display()))
+    })?;
+    let text = if json {
+        serde_json::to_string(&report)
+            .map_err(|error| Failure::Message(format!("JSON にできない: {error}")))?
+    } else {
+        audit_summary(&report)
+    };
+    if report.broken() {
+        Err(Failure::Report(text))
+    } else {
+        Ok(text)
+    }
+}
+
+fn audit_summary(report: &AuditReport) -> String {
+    let mut text = format!(
+        "監査した: {}（形 v{}、rev {}）。見つけたもの {} 件",
+        report.backup.display(),
+        report.schema_version,
+        report.rev.0,
+        report.found()
+    );
+    for check in report.checks.iter().filter(|c| c.count > 0) {
+        let level = match check.level {
+            AuditLevel::Broken => "壊れ",
+            AuditLevel::Reference => "参照切れ",
+            AuditLevel::Contradiction => "矛盾",
+        };
+        text.push_str(&format!(
+            "\n- [{level}] {}: {} 件（例: {}）",
+            check.title,
+            check.count,
+            check.samples.join("、")
+        ));
+    }
+    if report.skipped_references {
+        text.push_str("\n壊れていたので、参照切れと状態の矛盾は調べていない。");
+    }
+    text
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match run(&args) {
@@ -168,6 +220,10 @@ fn main() -> ExitCode {
         Ok(None) => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
+        }
+        Err(Failure::Report(report)) => {
+            println!("{report}");
+            ExitCode::FAILURE
         }
         Err(error) => {
             eprintln!("{error}");
