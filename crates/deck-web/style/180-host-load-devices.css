@@ -8,7 +8,7 @@
 .load-updated { display: flex; align-items: center; gap: var(--space-5); flex-wrap: wrap; font-size: var(--text-sm); color: var(--ink-muted); }
 .load-updated b { font-variant-numeric: tabular-nums; color: var(--ink); }
 .load-host { font-weight: var(--weight-strong); color: var(--ink); }
-.load-panel, .load-jobs, .load-capacity {
+.load-panel, .load-jobs, .load-capacity, .load-mcp-calls {
   display: flex;
   flex-direction: column;
   gap: var(--space-5);
@@ -104,3 +104,8 @@
 .load-usage-share-tables tr.weak td { color: var(--ink-subtle); }
 .load-share-bar { display: block; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .load-share-bar > span { display: block; height: 100%; background: var(--info); }
+/* MCP の呼び出し（#244）。引数の要約は長いので折り返し、失敗の行は結果を赤字にする。 */
+.load-mcp-filters { display: flex; gap: var(--space-3) var(--space-4); flex-wrap: wrap; align-items: center; }
+.load-mcp-args { font-family: var(--font-mono); font-size: var(--text-note); color: var(--ink-muted); min-width: 16em; max-width: 32em; overflow-wrap: anywhere; }
+.load-mcp-outcome { min-width: 8em; max-width: 20em; overflow-wrap: anywhere; }
+.load-mcp-failed .load-mcp-outcome { color: var(--danger); }
