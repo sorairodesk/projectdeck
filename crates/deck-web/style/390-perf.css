@@ -1,0 +1,8 @@
+/* 表示の速さの画面（#243）。表の作りは稼働状況の表（.load-table）を使う。 */
+.perf-summary { margin: var(--space-4) 0; }
+.perf-summary.perf-alert { color: var(--danger); }
+.perf-page tr.perf-over td { background: var(--danger-fill); }
+.perf-page .perf-over-value { color: var(--danger); font-weight: var(--weight-strong); }
+.perf-page tr.perf-over .perf-verdict { color: var(--danger); }
+.perf-page tr.perf-few .perf-verdict,
+.perf-page tr.perf-within .perf-verdict { color: var(--ink-muted); }

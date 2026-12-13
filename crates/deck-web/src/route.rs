@@ -58,6 +58,8 @@ pub enum Page {
     Search,
     /// 定型文（入力欄の「挿入」に並べる短い返事）を書き換える。その他と「挿入」から開く。
     QuickReplies,
+    /// 表示の速さ（操作ごとの p95 と目標、#243）。その他から開く。
+    Perf,
 }
 
 /// 上のタブ。
@@ -74,6 +76,7 @@ pub enum Tab {
     Notifications,
     Search,
     QuickReplies,
+    Perf,
 }
 
 impl Page {
@@ -100,6 +103,7 @@ impl Page {
             Page::Notifications => Tab::Notifications,
             Page::Search => Tab::Search,
             Page::QuickReplies => Tab::QuickReplies,
+            Page::Perf => Tab::Perf,
         }
     }
 
@@ -128,7 +132,8 @@ impl Page {
             | Page::Notifications
             | Page::Search
             | Page::NewIdea
-            | Page::QuickReplies => None,
+            | Page::QuickReplies
+            | Page::Perf => None,
         }
     }
 
@@ -187,6 +192,7 @@ pub fn parse(hash: &str) -> Page {
         ["notifications"] => Some(Page::Notifications),
         ["search"] => Some(Page::Search),
         ["quick-replies"] => Some(Page::QuickReplies),
+        ["perf"] => Some(Page::Perf),
         _ => None,
     };
     page.unwrap_or(Page::Home)
@@ -232,6 +238,7 @@ pub const LOAD_HREF: &str = "#/load";
 pub const NOTIFICATIONS_HREF: &str = "#/notifications";
 pub const SEARCH_HREF: &str = "#/search";
 pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
+pub const PERF_HREF: &str = "#/perf";
 
 /// 企画から開く Idea の画面への `href`。
 pub fn project_ideas_href(project: &ProjectId) -> String {
@@ -351,6 +358,9 @@ mod tests {
         assert_eq!(parse(QUICK_REPLIES_HREF), Page::QuickReplies);
         assert_eq!(Page::QuickReplies.tab(), Tab::QuickReplies);
         assert_eq!(Page::QuickReplies.project(), None);
+        assert_eq!(parse(PERF_HREF), Page::Perf);
+        assert_eq!(Page::Perf.tab(), Tab::Perf);
+        assert_eq!(Page::Perf.project(), None);
         assert_eq!(Page::Search.project(), None);
         assert_eq!(parse("#/reading/PD-1/o/r/x"), Page::Home);
         assert_eq!(parse("#/threads/%ZZ"), Page::Home);

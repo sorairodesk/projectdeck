@@ -54,6 +54,7 @@ fn in_more(tab: Tab) -> bool {
             | Tab::Load
             | Tab::Notifications
             | Tab::QuickReplies
+            | Tab::Perf
     )
 }
 
@@ -382,6 +383,7 @@ pub fn MoreMenu(
             {menu_link(Tab::Reading, "reading", route::READING_HREF, "Issue と PR")}
             {menu_link(Tab::Models, "models", route::MODELS_HREF, "モデルと推論")}
             {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
+            {menu_link(Tab::Perf, "perf", route::PERF_HREF, "表示の速さ")}
             {menu_link(Tab::Notifications, "notifications", route::NOTIFICATIONS_HREF, "通知")}
         </section>
         <section>
