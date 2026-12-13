@@ -440,6 +440,11 @@
     "path": "/v2/host-capacity"
   },
   {
+    "method": "GET",
+    "name": "get_cost_ledger",
+    "path": "/v2/cost-ledger"
+  },
+  {
     "method": "POST",
     "name": "set_device_available",
     "path": "/v2/devices/{device}/available"

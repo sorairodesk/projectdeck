@@ -19,6 +19,12 @@ pub(super) fn dispatch(
         DeviceRoute::ListDevices => json(service.devices()),
         DeviceRoute::GetHostStatus => json(service.host_status()?),
         DeviceRoute::GetHostCapacity => json(service.host_capacity()?),
+        // 台帳の中身は #229 の実装の PR で入れる。それまでは受け付けない。
+        DeviceRoute::GetCostLedger => Err(ApiError {
+            kind: ApiErrorKind::Invalid,
+            message: "費用の台帳は、まだこの版の Deck では使えない（#229）".into(),
+            hint: None,
+        }),
         DeviceRoute::SetDeviceAvailable => {
             let request: SetDeviceAvailableRequest = body(headers, payload)?;
             json(service.set_device_available(&HostId(param(0)), request.available)?)
