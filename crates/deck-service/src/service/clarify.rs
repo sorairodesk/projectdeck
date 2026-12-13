@@ -26,6 +26,11 @@ use serde::Deserialize;
 use super::dot_questions::asker;
 use super::{conflict, invalid};
 
+/// 作業セッションへの最初の指示に足す節の見出し。
+const DECIDED_HEADING: &str = "## 作業の前に決めたこと";
+/// 足した節の終わりの区切り。
+const DECIDED_END: &str = "---";
+
 /// `asked` に渡せる問いの数の上限（spec-kit の clarify と同じ5問）。
 pub(super) const CLARIFY_ASKS_MAX: usize = 5;
 /// `none` の理由の長さの上限（文字）。
@@ -57,8 +62,8 @@ impl Clarified {
                 let list: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
                 // 後ろに続く Deck の進め方の文と分けるため、区切りの線で閉じる。
                 format!(
-                    "{}\n\n## 作業の前に決めたこと\n\n作業を始める前に、bot が曖昧な点を確かめて決めました。\
-                     これに沿って作ってください。\n\n{}\n\n---",
+                    "{}\n\n{DECIDED_HEADING}\n\n作業を始める前に、bot が曖昧な点を確かめて決めました。\
+                     これに沿って作ってください。\n\n{}\n\n{DECIDED_END}",
                     prompt.trim_end(),
                     list.join("\n")
                 )
@@ -74,6 +79,20 @@ impl Clarified {
             Clarified::Nothing(reason) => format!("（確かめて、聞くことなし：{reason}）"),
         }
     }
+}
+
+/// 指示に足した「作業の前に決めたこと」の行（[`Clarified::append_to`] の逆）。足していなければ空。
+/// 作業が終わったときの確かめ（converge）の知らせに添える。
+pub(super) fn decided_in(prompt: &str) -> Vec<String> {
+    // 前の指示を写した指示もあるので、最後の節を読む。
+    let Some((_, rest)) = prompt.rsplit_once(&format!("\n\n{DECIDED_HEADING}\n\n")) else {
+        return Vec::new();
+    };
+    rest.lines()
+        .take_while(|line| line.trim() != DECIDED_END)
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `clarify` を確かめて、作業の前に決めたことにする。`attention` は ID から判断待ちを引く
@@ -256,6 +275,13 @@ mod tests {
             "{prompt}"
         );
         assert_eq!(decided.note(), "（作業の前に決めたこと 1 件）");
+        // 作業の終わりの確かめのために、足した指示から決めたことを読み戻せる。
+        let with_guide = format!("{prompt}\n\n［Deck での進め方］- 箇条ではない");
+        assert_eq!(
+            decided_in(&with_guide),
+            vec!["一覧の並びはどうする？ → 名前順（利用者が選んだ）".to_string()]
+        );
+        assert!(decided_in("#12 を直してください。").is_empty());
     }
 
     #[test]
