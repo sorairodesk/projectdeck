@@ -45,6 +45,44 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "notification_settings",
+            NotificationSettings {
+                enabled: true,
+                server: "https://ntfy.sh".into(),
+                topic: Some("deck-7f3a9c".into()),
+                uses_token: false,
+                detail: false,
+                click: Some("http://100.64.0.10:18765/web/".into()),
+                delay_secs: 10,
+                changed_on_screen: true,
+                last: Some(NotificationAttempt {
+                    at: at("2026-12-01T09:31:00Z"),
+                    test: true,
+                    ok: false,
+                    error: Some("curl が 6 で終わった: Could not resolve host".into()),
+                }),
+            },
+        ),
+        case(
+            "notification_attempt",
+            NotificationAttempt {
+                at: at("2026-12-01T09:32:00Z"),
+                test: true,
+                ok: true,
+                error: None,
+            },
+        ),
+        case(
+            "set_notification_settings_request",
+            SetNotificationSettingsRequest {
+                enabled: Some(true),
+                topic: Some("deck-7f3a9c".into()),
+                click: Some(String::new()),
+                delay_secs: Some(30),
+                ..Default::default()
+            },
+        ),
+        case(
             "agent_defaults",
             AgentDefaults {
                 chat: RoleDefault {
@@ -83,5 +121,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<AgentDefaults>(),
         schema::<SetAgentSettingsRequest>(),
         schema::<AgentSettings>(),
+        schema::<NotificationSettings>(),
+        schema::<NotificationAttempt>(),
+        schema::<SetNotificationSettingsRequest>(),
     ]
 }
