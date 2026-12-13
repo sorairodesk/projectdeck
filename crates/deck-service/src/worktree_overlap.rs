@@ -11,18 +11,24 @@
 //! - 書くオブジェクト（今の状態のコミットと、merge の結果）は、1回の見張りの間だけの使い捨ての場所
 //!   （[`Scratch`]）に置き、元のリポジトリの `.git` には積まない。元のオブジェクトは読むだけ
 //!   （`GIT_ALTERNATE_OBJECT_DIRECTORIES`）。
-//! - merge は、元のリポジトリではなく、使い捨ての bare リポジトリで試す（空の設定で、`info/attributes`
-//!   もない。属性は空の tree から読ませる）。元のリポジトリの設定や属性に書かれた merge の道具
-//!   （`merge.<名前>.driver`）を起こさないため。git 2.40 より前では確かめない（[`supported`]）。
-//! - そのほかの git は、変更を読むとき（[`crate::worktree_diff`]）と同じ守りの設定で動かす。
+//! - 見張りは、利用者が何もしなくてもエージェントの worktree を定期に読む。そこで、ファイルを足して今の
+//!   状態を作る `git`、変えたファイルを比べる `git`、merge を試す `git` は、元のリポジトリの `.git` では
+//!   なく、使い捨ての bare リポジトリ（[`Scratch`]。空の設定で、フックも `info/attributes` もない）で
+//!   動かし、属性は空の tree から読ませる。エージェントが元のリポジトリの設定や属性に書いたフィルターや
+//!   merge の道具（`merge.<名前>.driver`）を起こさないため。元のリポジトリからは、無視するファイルの決まり
+//!   （`info/exclude` と `core.excludesFile`）と改行・ファイルの扱いの設定だけを、値として写す。git 2.40
+//!   より前では確かめない（[`supported`]）。
+//! - 元のリポジトリで動かす `git`（利用者の索引と追跡していないファイルを読む、起点を選ぶ）は、変更を
+//!   読むとき（[`crate::worktree_diff`]）と同じ守りの設定で動かす。
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::worktree_checkpoint::state_commit;
+use crate::worktree_checkpoint::{open_plain, state_commit};
 use crate::worktree_diff::{
     ObjectDirs, Prepared, REQUEST_TIMEOUT, git_version, is_sha, pick_base, prepare, scratch_git,
 };
@@ -89,7 +95,13 @@ impl Scratch {
             fs::create_dir_all(git_dir.join("refs").join("heads"))?;
             fs::create_dir_all(&write)?;
             fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n")?;
-            fs::write(git_dir.join("config"), config)
+            fs::write(git_dir.join("config"), config)?;
+            // 今の状態を作るときに無視するファイルの決まり。中身は決まりとして読ませるだけ。
+            if let Some(exclude) = read_exclude(common)? {
+                fs::create_dir_all(git_dir.join("info"))?;
+                fs::write(git_dir.join("info").join("exclude"), exclude)?;
+            }
+            Ok(())
         })();
         made.map_err(|error| format!("使い捨てのリポジトリを作れない: {error}"))?;
         let repo = ScratchRepo {
@@ -110,6 +122,21 @@ impl Scratch {
             .find(|(c, _)| c == common)
             .map(|(_, repo)| repo.clone())
     }
+}
+
+/// 元のリポジトリの `info/exclude` の中身（symlink をたどらず、普通のファイルで、大きすぎないものだけ）。
+fn read_exclude(common: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    const MAX_EXCLUDE_BYTES: u64 = 1024 * 1024;
+    let Some(file) = open_plain(&common.join("info").join("exclude"))? else {
+        return Ok(None);
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > MAX_EXCLUDE_BYTES {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    file.take(MAX_EXCLUDE_BYTES).read_to_end(&mut out)?;
+    Ok(Some(out))
 }
 
 /// 1つの worktree の今の状態。
@@ -137,25 +164,30 @@ pub(crate) fn look(dir: &Path, bases: &[String], scratch: &Scratch) -> Result<Lo
     let common_dir =
         fs::canonicalize(&common).map_err(|error| format!("{}: {error}", common.display()))?;
     let repo = scratch.repo(&common_dir, format)?;
-    let commit = state_commit(dir, repo.objects.clone())
+    let commit = state_commit(dir, &repo.git_dir, repo.objects.clone())
         .map_err(|error| format!("{}: {}", error.shown, error.detail))?;
     let Some(picked) = pick_base(&git, bases).map_err(|error| error.detail)? else {
         return Err("起点（origin/develop など）が見つからない".into());
     };
-    let out = git
-        .with_objects(repo.objects)
-        .run(&[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            &picked.merge_base,
-            &commit,
-            "--",
-        ])
-        .map_err(|error| error.detail)?;
+    // 2つのコミットを比べるだけだが、これも使い捨てのリポジトリで動かす。
+    let out = scratch_git(
+        &repo.git_dir,
+        repo.objects,
+        &repo.format,
+        Instant::now() + REQUEST_TIMEOUT,
+    )
+    .run(&[
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        &picked.merge_base,
+        &commit,
+        "--",
+    ])
+    .map_err(|error| error.detail)?;
     if !out.ok() || out.cut {
         return Err(format!("git diff: {}", out.stderr.trim()));
     }
@@ -372,6 +404,37 @@ mod tests {
         let found = conflicts(&scratch, &one.common_dir, &one.commit, &two.commit).unwrap();
         assert!(found.contains("shared.rs"), "{found:?}");
         assert!(!marker.exists());
+    }
+
+    #[test]
+    fn the_state_follows_the_repository_ignore_rules_and_keeps_inner_repositories() {
+        if !supported() {
+            return;
+        }
+        let r = repos();
+        let scratch = Scratch::new().unwrap();
+        let common = PathBuf::from(git(&r.one, &["rev-parse", "--absolute-git-dir"]).trim());
+        fs::create_dir_all(common.join("info")).unwrap();
+        fs::write(common.join("info").join("exclude"), "secret.txt\n").unwrap();
+        let ignore = r._dir.path().join("ignore");
+        fs::write(&ignore, "local.log\n").unwrap();
+        git(
+            &r.one,
+            &["config", "core.excludesFile", ignore.to_str().unwrap()],
+        );
+        fs::write(r.one.join("secret.txt"), "x\n").unwrap();
+        fs::write(r.one.join("local.log"), "x\n").unwrap();
+        fs::write(r.one.join("kept.txt"), "x\n").unwrap();
+        let inner = r.one.join("inner");
+        fs::create_dir(&inner).unwrap();
+        git(&inner, &["init", "-q", "-b", "main"]);
+        fs::write(inner.join("a"), "a\n").unwrap();
+        git(&inner, &["add", "a"]);
+        git(&inner, &["commit", "-q", "-m", "a"]);
+
+        let seen = look(&r.one, &r.bases, &scratch).unwrap();
+        let changed: Vec<&str> = seen.changed.iter().map(String::as_str).collect();
+        assert_eq!(changed, vec!["inner", "kept.txt"]);
     }
 
     #[test]

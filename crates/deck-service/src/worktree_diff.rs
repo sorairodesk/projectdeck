@@ -261,6 +261,7 @@ pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, Rea
         extra: Vec::new(),
         index: None,
         objects: None,
+        git_dir: None,
     };
     let mut ask = vec!["rev-parse", "--show-toplevel", "--git-common-dir"];
     if attr_source {
@@ -1006,8 +1007,11 @@ pub(crate) struct Git<'a> {
     /// 索引を替えるのは [`Git::with_index`] で作ったものだけ（チェックポイントが、利用者の索引に触らずに
     /// tree を作るため）。
     index: Option<&'a Path>,
-    /// 置いてあれば、オブジェクトをここへ書き、読むのはここと元のリポジトリから（[`Git::with_objects`]）。
+    /// 置いてあれば、オブジェクトをここへ書き、読むのはここと元のリポジトリから（[`Git::borrowing`]・[`scratch_git`]）。
     objects: Option<ObjectDirs>,
+    /// 置いてあれば、元のリポジトリの `.git` の代わりに使う、使い捨てのリポジトリ（`GIT_DIR`。`dir` は
+    /// `GIT_WORK_TREE` にする。[`Git::borrowing`]）。
+    git_dir: Option<PathBuf>,
 }
 
 /// 書くオブジェクトを使い捨ての場所へ逃がす設定（`GIT_OBJECT_DIRECTORY` と
@@ -1052,6 +1056,7 @@ pub(crate) fn scratch_git<'a>(
         extra: vec![format!("--attr-source={empty}")],
         index: None,
         objects: Some(objects),
+        git_dir: None,
     }
 }
 
@@ -1065,13 +1070,23 @@ impl<'a> Git<'a> {
             extra: self.extra.clone(),
             index: Some(index),
             objects: self.objects.clone(),
+            git_dir: self.git_dir.clone(),
         }
     }
 
-    /// 書くオブジェクトを `objects.write` に逃がしたもの。
-    pub(crate) fn with_objects(mut self, objects: ObjectDirs) -> Self {
-        self.objects = Some(objects);
-        self
+    /// 同じ worktree（`dir`）と設定で、元のリポジトリの `.git` の代わりに使い捨てのリポジトリ `git_dir`
+    /// （空の設定で、属性もフックもない）を使い、オブジェクトを `objects` に置くもの。元のリポジトリの
+    /// 設定を読まないので、そこに書かれたフィルターなどのコマンドを起こさない。`dir` は絶対パスにする。
+    pub(crate) fn borrowing(&self, git_dir: PathBuf, objects: ObjectDirs) -> Git<'a> {
+        Git {
+            dir: self.dir,
+            deadline: self.deadline,
+            step: self.step,
+            extra: self.extra.clone(),
+            index: self.index,
+            objects: Some(objects),
+            git_dir: Some(git_dir),
+        }
     }
 
     /// 締め切りを、全部の `git` で1つの時刻ではなく、1回ごとに動かし始めてから `timeout` にする
@@ -1098,6 +1113,10 @@ impl<'a> Git<'a> {
         if let Some(objects) = &self.objects {
             command.env("GIT_OBJECT_DIRECTORY", &objects.write);
             command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &objects.read);
+        }
+        if let Some(git_dir) = &self.git_dir {
+            command.env("GIT_DIR", git_dir);
+            command.env("GIT_WORK_TREE", self.dir);
         }
         let deadline = self
             .step

@@ -514,9 +514,18 @@ fn empty_repo(git: &Git<'_>, dir: &Path, repo: &[u8]) -> Result<Option<String>, 
     Ok(Some(path.to_string()))
 }
 
-/// 今の worktree の状態の tree を、一時の索引（`index`）で作る。利用者の索引には触らない。
-fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, CheckpointError> {
-    let empty_repos = check_untracked(git, dir)?;
+/// 今の worktree の状態の tree を、一時の索引（`index`）で作る。利用者の索引には触らない。`read` は
+/// 利用者の索引と追跡していないファイルを読む `git`（元のリポジトリの）、`write` は一時の索引に足して
+/// tree を書く `git`（同じものか、使い捨てのリポジトリを借りるもの [`Git::borrowing`]）。`head` は今の
+/// `HEAD` のコミット。
+fn snapshot(
+    read: &Git<'_>,
+    write: &Git<'_>,
+    dir: &Path,
+    index: &Path,
+    head: &str,
+) -> Result<String, CheckpointError> {
+    let empty_repos = check_untracked(read, dir)?;
     // まだコミットのない中のリポジトリは外す（`dir` は worktree の一番上なので、`.` が全部）。
     let excludes: Vec<String> = empty_repos
         .iter()
@@ -527,7 +536,7 @@ fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, Checkpoin
         add.extend(["--", "."]);
         add.extend(excludes.iter().map(String::as_str));
     }
-    let temp = git.with_index(index);
+    let temp = write.with_index(index);
     let step = |args: &[&str]| -> Result<(), CheckpointError> {
         let mut all: Vec<&str> = INDEX_CONFIG.to_vec();
         all.extend_from_slice(args);
@@ -542,7 +551,7 @@ fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, Checkpoin
         )))
     };
     // 引数なしの `add -A` は、どこで動かしても worktree の全部を見る（外すものがあるときは `.`）。
-    let seeded = seed_index(git, dir, index)
+    let seeded = seed_index(read, dir, index)
         && step(&add)
             .map_err(|error| {
                 eprintln!(
@@ -554,7 +563,7 @@ fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, Checkpoin
     if !seeded {
         // 写しかけの索引は使わない。
         let _ = fs::remove_file(index);
-        step(&["read-tree", "HEAD"])?;
+        step(&["read-tree", head])?;
         step(&add)?;
     }
     let tree = temp.text(&["write-tree"])?.trim().to_string();
@@ -619,7 +628,7 @@ fn copy_index(source: &Path, dest: &Path) -> io::Result<bool> {
 
 /// symlink をたどらず、FIFO で止まらずにファイルを開く。無ければ `None`。
 #[cfg(unix)]
-fn open_plain(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn open_plain(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     use rustix::io::Errno;
     let flags =
@@ -632,7 +641,7 @@ fn open_plain(path: &Path) -> io::Result<Option<File>> {
 }
 
 #[cfg(not(unix))]
-fn open_plain(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn open_plain(path: &Path) -> io::Result<Option<File>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => File::open(path).map(Some),
         Ok(_) => Ok(None),
@@ -828,19 +837,76 @@ pub(crate) fn create_with(
     let git = checkpoint_git(dir, user)?;
     let head = head(&git)?;
     let (_temp, index) = temp_index()?;
-    let tree = snapshot(&git, dir, &index)?;
+    let tree = snapshot(&git, &git, dir, &index, &head)?;
     record(&git, session, &tree, &head, meta, keep, None)
 }
 
+/// 元のリポジトリの設定から、使い捨てのリポジトリを借りて tree を作るときに写す設定（`-c` の値）。
+/// 無視するファイル（`core.excludesFile`）と、改行・ファイルの扱い（`core.autocrlf` など。worktree の
+/// ファイルを索引に入れるときの中身が変わるため）だけで、どれもコマンドを起こさない。値は形を確かめる。
+fn repo_settings(git: &Git<'_>) -> Vec<String> {
+    let Ok(out) = git.run(&[
+        "config",
+        "-z",
+        "--type=path",
+        "--get-regexp",
+        r"^core\.(excludesfile|autocrlf|eol|safecrlf|filemode|symlinks|ignorecase|precomposeunicode|checkroundtripencoding)$",
+    ]) else {
+        return Vec::new();
+    };
+    if !out.ok() || out.cut {
+        return Vec::new();
+    }
+    let mut settings = Vec::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((key, value)) = entry.split_once('\n') else {
+            continue;
+        };
+        let fine = if key == "core.excludesfile" {
+            !value.contains(['\n', '\0']) && Path::new(value).is_absolute()
+        } else {
+            !value.is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ','))
+        };
+        if fine {
+            settings.push(format!("{key}={value}"));
+        }
+    }
+    settings
+}
+
 /// 今の worktree の状態（まだコミットしていない変更と、git が無視しない追跡していないファイルを含む）を、
-/// `HEAD` を親にしたコミットにする。ref には置かない（オブジェクトだけを積み、利用者の索引・`HEAD`・
-/// ブランチに触らない）。並列の作業がぶつかるかを確かめるため（`worktree_overlap.rs`）。書くオブジェクトは
+/// `HEAD` を親にしたコミットにする。ref には置かない（利用者の索引・`HEAD`・ブランチに触らない）。並列の
+/// 作業がぶつかるかを確かめるため（`worktree_overlap.rs`）。
+///
+/// 見張りはエージェントの worktree を、利用者が何もしなくても定期に読む。そこでファイルを足して tree を
+/// 書く `git` は、元のリポジトリの `.git` ではなく、使い捨てのリポジトリ `git_dir`（空の設定で、属性も
+/// フックもない）を借りて動かす（[`Git::borrowing`]）。フィルターを名前で空にするだけでは、名前を
+/// 集めたあとに足されたフィルターを防げないため（[`crate::worktree_diff`]）。元のリポジトリの設定からは、
+/// 無視するファイルと改行・ファイルの扱いの決まりだけを値として写す（[`repo_settings`]。コマンドを
+/// 起こす設定は写さない）。`info/exclude` は、呼ぶ側が `git_dir` に写しておく。書くオブジェクトは
 /// `objects.write`（使い捨ての場所）に置き、元のリポジトリの `.git` には積まない。
-pub(crate) fn state_commit(dir: &Path, objects: ObjectDirs) -> Result<String, CheckpointError> {
-    let git = checkpoint_git(dir, &UserExcludes::from_env())?.with_objects(objects);
+pub(crate) fn state_commit(
+    dir: &Path,
+    git_dir: &Path,
+    objects: ObjectDirs,
+) -> Result<String, CheckpointError> {
+    let dir = fs::canonicalize(dir)
+        .map_err(|error| CheckpointError::git(format!("{}: {error}", dir.display())))?;
+    let git = checkpoint_git(&dir, &UserExcludes::from_env())?;
     let head = head(&git)?;
+    let mut write = git.borrowing(git_dir.to_path_buf(), objects);
+    for setting in repo_settings(&git) {
+        write.add_config(setting);
+    }
     let (_temp, index) = temp_index()?;
-    let tree = snapshot(&git, dir, &index)?;
+    let tree = snapshot(&git, &write, &dir, &index, &head)?;
+    let git = write;
     let mut args: Vec<&str> = IDENTITY.to_vec();
     args.extend([
         "-c",
@@ -976,7 +1042,7 @@ pub(crate) fn plan_restore<'a>(
         })?;
     let head = head(&git)?;
     let (temp, index) = temp_index()?;
-    let now = snapshot(&git, dir, &index)?;
+    let now = snapshot(&git, &git, dir, &index, &head)?;
 
     // 書き換える前に確かめる：中の別のリポジトリ、無視されるファイルとぶつからないか、git が書き換え
     // られるか（`-n` で試すだけ）。

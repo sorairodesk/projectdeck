@@ -696,7 +696,7 @@ impl Service {
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
-            overlap_watch: Mutex::new(overlap_watch::OverlapWatch::default()),
+            overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,

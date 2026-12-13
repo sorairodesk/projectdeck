@@ -17,20 +17,24 @@
 //!   1回知らせ、どちらを先に終えるかを決めてもらう。[`REPORT_SECS`] 秒たってもぶつかったままなら、
 //!   企画ごとの判断待ち（`overlap:<企画>:<時刻>`。知らせるだけ）で利用者に知らせる。dot のいない企画には
 //!   すぐに知らせる。判断待ちを出し直すのは、まだ知らせていない組が加わったときだけ（利用者が閉じた
-//!   判断待ちを、同じ組で開き直さない）。出し直すときは、前の判断待ちを失効させる。
-//! - 読めなかった作業（git が失敗した、チェックポイントを戻している、数の上限で比べなかった）の組は、
-//!   ぶつかりがなくなったとは見なさず、覚えをそのまま残す。両方を読めて、ぶつからないと分かった組だけを
-//!   忘れる。企画にぶつかる組がなくなれば、判断待ちを失効させる。
-//! - 覚えは保存しない。サービスを起こし直すと、ぶつかったままの組をもう一度 dot に知らせる。開いている
-//!   判断待ちは、ぶつかりが残る間はそのまま置く。
+//!   判断待ちを、同じ組で開き直さない）。出し直すときは、前の判断待ちを失効させる。並べた組のどれかが
+//!   解けたら、開いたままの判断待ちを残る組だけに書き直し、全部が解ければ失効させる。
+//! - 読めなかった作業（git が失敗した、チェックポイントを戻している、作業フォルダが分からない、数の上限で
+//!   比べなかった）の組は、ぶつかりがなくなったとは見なさず、覚えをそのまま残す。両方を読めて、
+//!   ぶつからないと分かった組だけを忘れる。
+//! - 覚え（見つけた組と、判断待ちに並べた組）は dot の記憶のフォルダの `overlap_watch.json` に残し、
+//!   サービスを起こし直しても同じ組を知らせ直さない。
 //! - 書くオブジェクト（今の状態のコミットと merge の結果）は、1回の見張りの間だけの使い捨ての場所に置き、
 //!   元のリポジトリの `.git` には積まない。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
 
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
+use serde::{Deserialize, Serialize};
 
 use super::diff::session_repos;
 use super::dot_workers::WORKER_NOTICE;
@@ -54,24 +58,91 @@ pub(crate) const OVERLAP_PREFIX: &str = "overlap:";
 /// 見張りの覚え。見張りだけが取る。
 #[derive(Debug, Default)]
 pub(crate) struct OverlapWatch {
+    /// 覚えのファイル（`overlap_watch.json`）。空なら保存しない。
+    path: Option<PathBuf>,
+    file: WatchFile,
     last: Option<Timestamp>,
-    /// dot に知らせた（か、dot がいないので利用者に回した）組（[`Clash::key`]）。
-    told: BTreeMap<String, Told>,
-    /// 企画ごとの、利用者の判断待ちに出した組。
-    reported: BTreeMap<ProjectId, BTreeSet<String>>,
     /// この PC の git が古くて比べられないことを、記録に1回だけ書いた。
     warned: bool,
 }
 
-/// 知らせた組。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 覚えのファイルの中身。サービスを起こし直しても、同じ組を dot に知らせ直さず、利用者が閉じた
+/// 判断待ちを開き直さないため、dot の記憶のフォルダの `overlap_watch.json` に残す（Deck の保存の形は
+/// 変えない）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WatchFile {
+    version: u32,
+    /// 見つけた組（[`Clash::key`]）。
+    #[serde(default)]
+    told: BTreeMap<String, Told>,
+    /// 企画ごとの、利用者の判断待ちに出した組。
+    #[serde(default)]
+    reported: BTreeMap<ProjectId, BTreeSet<String>>,
+}
+
+/// 見つけた組。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Told {
+    /// 最初に見つけた時刻（dot に知らせたなら、その時刻）。
     at: Timestamp,
     tracks: [TrackId; 2],
     projects: BTreeSet<ProjectId>,
+    /// dot に知らせたか。
+    #[serde(default)]
+    dot: bool,
+    /// 判断待ちに並べる行（最後に見たもの）。
+    #[serde(default)]
+    line: String,
 }
 
 impl OverlapWatch {
+    /// `dir`（dot の記憶を置くフォルダ）の `overlap_watch.json` を読む。空のパスなら保存しない。
+    pub(crate) fn open(dir: &Path) -> Self {
+        if dir.as_os_str().is_empty() {
+            return Self::default();
+        }
+        let path = dir.join("overlap_watch.json");
+        let file = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                WatchFile::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => WatchFile::default(),
+            Err(error) => {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                WatchFile::default()
+            }
+        };
+        Self {
+            path: Some(path),
+            file,
+            ..Self::default()
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let file = WatchFile {
+            version: 1,
+            ..self.file.clone()
+        };
+        let result = serde_json::to_string_pretty(&file)
+            .map_err(io::Error::other)
+            .and_then(|text| {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                let temp = path.with_extension("json.tmp");
+                fs::write(&temp, text)?;
+                fs::rename(&temp, path)
+            });
+        if let Err(error) = result {
+            eprintln!("deck-service: {} を保存できない: {error}", path.display());
+        }
+    }
+
     /// 前の見張りから [`EVERY_SECS`] 秒たったか。たっていれば、今を見張った時刻にする。
     fn due(&mut self, now: Timestamp) -> bool {
         if self.last.is_some_and(|at| at.secs_until(now) < EVERY_SECS) {
@@ -166,10 +237,14 @@ pub(crate) struct Found {
 pub(crate) struct Plan {
     /// dot に送る知らせ（企画、文）。
     pub dot_notices: Vec<(ProjectId, String)>,
-    /// 判断待ちを（出し直して）出す企画と、並べる組（組の名前、行）。
+    /// 判断待ちを（出し直して）出す企画と、並べる組（組の名前、行）。まだ知らせていない組が加わった企画。
     pub open: BTreeMap<ProjectId, Vec<(String, String)>>,
-    /// ぶつかる組（か、読めずに分からない組）の残る企画。
-    pub current: BTreeSet<ProjectId>,
+    /// 開いたままの判断待ちを、残る組だけに書き直す企画（並べた組のどれかが解けた）。
+    pub refresh: BTreeMap<ProjectId, Vec<(String, String)>>,
+    /// 判断待ちに出した組が残る企画。ほかの企画のぶつかりの判断待ちは失効させる。
+    pub listed: BTreeSet<ProjectId>,
+    /// dot のいない企画（判断待ちの文を変える）。
+    pub no_dot: BTreeSet<ProjectId>,
 }
 
 impl OverlapWatch {
@@ -184,82 +259,124 @@ impl OverlapWatch {
         let mut due: BTreeMap<ProjectId, Vec<(String, String)>> = BTreeMap::new();
         for clash in &found.clashes {
             let projects = clash.projects();
-            plan.current.extend(projects.iter().cloned());
-            let dot = clash
-                .sides
-                .iter()
-                .map(|side| &side.project)
-                .find(|project| has_dot(project));
+            let told = self
+                .file
+                .told
+                .entry(clash.key.clone())
+                .or_insert_with(|| Told {
+                    at: now,
+                    tracks: [clash.sides[0].track.clone(), clash.sides[1].track.clone()],
+                    projects: projects.clone(),
+                    dot: false,
+                    line: String::new(),
+                });
+            told.projects = projects.clone();
+            told.line = clash.line();
+            // 知らせる dot は1つ（組の先の Track の企画の。いなければもう一方の企画の）。
+            if !told.dot
+                && let Some(dot) = clash
+                    .sides
+                    .iter()
+                    .map(|side| &side.project)
+                    .find(|project| has_dot(project))
+            {
+                told.dot = true;
+                told.at = now;
+                plan.dot_notices.push((dot.clone(), clash.dot_text()));
+            }
+            let waited = told.dot && told.at.secs_until(now) >= REPORT_SECS;
             // dot のいない企画には、すぐに知らせる。
-            for project in projects.iter().filter(|project| !has_dot(project)) {
+            for project in projects
+                .iter()
+                .filter(|project| waited || !has_dot(project))
+            {
                 due.entry(project.clone())
                     .or_default()
                     .push((clash.key.clone(), clash.line()));
             }
-            let Some(dot) = dot else {
-                continue;
-            };
-            match self.told.get(&clash.key) {
-                None => {
-                    self.told.insert(
-                        clash.key.clone(),
-                        Told {
-                            at: now,
-                            tracks: [clash.sides[0].track.clone(), clash.sides[1].track.clone()],
-                            projects: projects.clone(),
-                        },
-                    );
-                    plan.dot_notices.push((dot.clone(), clash.dot_text()));
-                }
-                Some(told) if told.at.secs_until(now) >= REPORT_SECS => {
-                    for project in projects.iter().filter(|project| has_dot(project)) {
-                        due.entry(project.clone())
-                            .or_default()
-                            .push((clash.key.clone(), clash.line()));
-                    }
-                }
-                Some(_) => {}
-            }
         }
         // 読めずに分からない組は忘れない。
         let clashing: HashSet<&str> = found.clashes.iter().map(|c| c.key.as_str()).collect();
-        let unsure = |key: &str, told: &Told| {
-            found.untried.contains(key) || told.tracks.iter().any(|t| found.unread.contains(t))
-        };
-        self.told
-            .retain(|key, told| clashing.contains(key.as_str()) || unsure(key, told));
-        for told in self.told.values() {
-            plan.current.extend(told.projects.iter().cloned());
-        }
-        let kept: HashSet<String> = self
-            .told
-            .keys()
-            .cloned()
-            .chain(clashing.iter().map(|key| (*key).to_owned()))
-            .collect();
-        for keys in self.reported.values_mut() {
+        self.file.told.retain(|key, told| {
+            clashing.contains(key.as_str())
+                || found.untried.contains(key)
+                || told.tracks.iter().any(|t| found.unread.contains(t))
+        });
+        let kept: HashSet<String> = self.file.told.keys().cloned().collect();
+        let mut shrank = BTreeSet::new();
+        for (project, keys) in &mut self.file.reported {
+            let before = keys.len();
             keys.retain(|key| kept.contains(key));
-        }
-        self.reported.retain(|_, keys| !keys.is_empty());
-        // まだ知らせていない組が加わった企画だけ、判断待ちを出し直す。
-        for (project, lines) in due {
-            let reported = self.reported.get(&project);
-            if lines
-                .iter()
-                .any(|(key, _)| reported.is_none_or(|keys| !keys.contains(key)))
-            {
-                plan.open.insert(project, lines);
+            if keys.len() < before {
+                shrank.insert(project.clone());
             }
         }
+        self.file.reported.retain(|_, keys| !keys.is_empty());
+        let line_of = |key: &String| {
+            let line = self
+                .file
+                .told
+                .get(key)
+                .map(|told| told.line.clone())
+                .unwrap_or_default();
+            (
+                key.clone(),
+                if line.is_empty() { key.clone() } else { line },
+            )
+        };
+        // まだ知らせていない組が加わった企画だけ、判断待ちを出し直す（前に並べて、まだ残る組も並べる）。
+        for (project, mut lines) in due {
+            let reported = self.file.reported.get(&project);
+            if lines
+                .iter()
+                .all(|(key, _)| reported.is_some_and(|keys| keys.contains(key)))
+            {
+                continue;
+            }
+            for key in reported.into_iter().flatten() {
+                if !lines.iter().any(|(listed, _)| listed == key) {
+                    lines.push(line_of(key));
+                }
+            }
+            plan.open.insert(project, lines);
+        }
+        // 並べた組のどれかが解けた企画は、残る組だけに書き直す。
+        for project in shrank {
+            if plan.open.contains_key(&project) {
+                continue;
+            }
+            if let Some(keys) = self.file.reported.get(&project) {
+                plan.refresh
+                    .insert(project, keys.iter().map(&line_of).collect());
+            }
+        }
+        plan.listed = self
+            .file
+            .reported
+            .keys()
+            .chain(plan.open.keys())
+            .cloned()
+            .collect();
+        plan.no_dot = plan
+            .open
+            .keys()
+            .chain(plan.refresh.keys())
+            .filter(|project| !has_dot(project))
+            .cloned()
+            .collect();
+        self.save();
         plan
     }
 
-    /// 判断待ちに出した組を覚える。
+    /// 判断待ちに並べた組を覚える（開いている判断待ちに並ぶ組と同じにする。空なら忘れ、次の回に出し直す）。
     fn mark_reported(&mut self, project: &ProjectId, keys: impl IntoIterator<Item = String>) {
-        self.reported
-            .entry(project.clone())
-            .or_default()
-            .extend(keys);
+        let keys: BTreeSet<String> = keys.into_iter().collect();
+        if keys.is_empty() {
+            self.file.reported.remove(project);
+        } else {
+            self.file.reported.insert(project.clone(), keys);
+        }
+        self.save();
     }
 }
 
@@ -349,11 +466,13 @@ fn id_head(project: &ProjectId) -> String {
     format!("{OVERLAP_PREFIX}{}:", project.0)
 }
 
-fn ask_text(lines: &[(String, String)]) -> String {
-    let mut out = vec![
-        "並列の作業が、merge でぶつかりそうです。先に終える方を決め、もう一方の作業は、先の PR が入ってから追いつかせてください（bot に伝えれば、bot が作業に伝えます）。"
-            .to_owned(),
-    ];
+/// 判断待ちの文。`dot` は、その企画に dot がいるか（いれば、dot に伝えればよいと添える）。
+fn ask_text(lines: &[(String, String)], dot: bool) -> String {
+    let mut first = "並列の作業が、merge でぶつかりそうです。先に終える方を決め、もう一方の作業は、先の PR が入ってから追いつかせてください。".to_owned();
+    if dot {
+        first.push_str("bot に伝えれば、bot が作業に伝えます。");
+    }
+    let mut out = vec![first];
     for (_, line) in lines.iter().take(MAX_LINES) {
         out.push(format!("- {line}"));
     }
@@ -469,6 +588,8 @@ impl Service {
                     continue;
                 }
                 let Ok((dir, _)) = self.work_dir(id, "ぶつかりを確かめられる") else {
+                    // 読めない作業は、ぶつかりがなくなったとは見なさない。
+                    skipped.insert(track.id.clone());
                     continue;
                 };
                 if !seen.insert(dir.clone()) {
@@ -494,66 +615,92 @@ impl Service {
         (workers, skipped)
     }
 
-    /// 長く続くぶつかりを企画ごとの判断待ちで知らせ、ぶつかりがなくなった企画の判断待ちを失効させる。
+    /// 長く続くぶつかりを企画ごとの判断待ちで知らせ、組が解けた判断待ちを書き直し、ぶつかりの
+    /// なくなった企画の判断待ちを失効させる。
     fn report_overlaps(&self, state: &StoredState, plan: &Plan, now: Timestamp) {
+        let mut open_now: BTreeMap<ProjectId, AttentionId> = BTreeMap::new();
         for open in state
             .open_attention
             .iter()
             .filter(|a| a.id.0.starts_with(OVERLAP_PREFIX))
         {
             let project = parse_id(&open.id);
-            let still = project
-                .as_ref()
-                .is_some_and(|project| plan.current.contains(project));
-            // 出し直す企画の前の判断待ちも失効させる。
-            let replaced = project
-                .as_ref()
-                .is_some_and(|project| plan.open.contains_key(project));
-            if !still || replaced {
+            let keep = project.as_ref().is_some_and(|project| {
+                plan.listed.contains(project) && !plan.open.contains_key(project)
+            });
+            if let Some(project) = project
+                && (plan.open.contains_key(&project) || plan.refresh.contains_key(&project))
+            {
+                open_now.insert(project, open.id.clone());
+            }
+            if !keep {
                 self.close_stall(&open.id, now);
             }
         }
         for (project, lines) in &plan.open {
-            let item = AttentionItem {
-                id: AttentionId(format!("{}{:x}", id_head(project), now.unix_secs())),
-                kind: AttentionKind::Blocked,
-                status: AttentionStatus::Open,
-                ask: ask_text(lines),
-                options: Vec::new(),
-                multi_select: false,
-                recommended: None,
-                work: None,
-                session: None,
-                permission: None,
-                answer: None,
-                created_at: now,
-                resolved_at: None,
-                // 知らせるだけなので期限なしで待ち、ぶつかりがなくなれば Deck が失効させる。
-                deadline: None,
-                on_timeout: TimeoutDefault::Hold,
-                premise: None,
-                replaces: None,
-                resolution: None,
-                risk: None,
-                by_policy: None,
-                display: None,
+            self.open_overlap(project, lines, open_now.get(project), plan, now);
+        }
+        // 利用者が閉じた判断待ちは、組が減っても出し直さない。
+        for (project, lines) in &plan.refresh {
+            let Some(old) = open_now.get(project) else {
+                continue;
             };
-            let opened = {
-                let mut inner = lock(&self.inner);
-                self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
-            };
-            match opened {
-                Ok(()) => {
-                    eprintln!(
-                        "deck-service: ぶつかりの見張り: {project} のぶつかりを {} 組知らせた",
-                        lines.len()
-                    );
-                    lock(&self.overlap_watch)
-                        .mark_reported(project, lines.iter().map(|(key, _)| key.clone()));
-                }
-                Err(error) => eprintln!(
+            self.close_stall(old, now);
+            self.open_overlap(project, lines, Some(old), plan, now);
+        }
+    }
+
+    /// 企画のぶつかりの判断待ちを出す。`replaces` は失効させた前のもの。
+    fn open_overlap(
+        &self,
+        project: &ProjectId,
+        lines: &[(String, String)],
+        replaces: Option<&AttentionId>,
+        plan: &Plan,
+        now: Timestamp,
+    ) {
+        let item = AttentionItem {
+            id: AttentionId(format!("{}{:x}", id_head(project), now.unix_secs())),
+            kind: AttentionKind::Blocked,
+            status: AttentionStatus::Open,
+            ask: ask_text(lines, !plan.no_dot.contains(project)),
+            options: Vec::new(),
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: now,
+            resolved_at: None,
+            // 知らせるだけなので期限なしで待ち、ぶつかりがなくなれば Deck が失効させる。
+            deadline: None,
+            on_timeout: TimeoutDefault::Hold,
+            premise: None,
+            replaces: replaces.cloned(),
+            resolution: None,
+            risk: None,
+            by_policy: None,
+            display: None,
+        };
+        let opened = {
+            let mut inner = lock(&self.inner);
+            self.record(&mut inner, now, DeckEvent::AttentionOpened(item))
+        };
+        match opened {
+            Ok(()) => {
+                eprintln!(
+                    "deck-service: ぶつかりの見張り: {project} のぶつかりを {} 組知らせた",
+                    lines.len()
+                );
+                lock(&self.overlap_watch)
+                    .mark_reported(project, lines.iter().map(|(key, _)| key.clone()));
+            }
+            Err(error) => {
+                eprintln!(
                     "deck-service: ぶつかりの判断待ちを開けない（次の回に開き直す）: {error}"
-                ),
+                );
+                lock(&self.overlap_watch).mark_reported(project, []);
             }
         }
     }
@@ -678,8 +825,7 @@ mod tests {
         let plan = watch.plan(&one, at(0), &has_dot);
         assert_eq!(plan.dot_notices.len(), 1);
         assert!(plan.dot_notices[0].1.contains("x.rs"));
-        assert!(plan.open.is_empty());
-        assert!(plan.current.contains(&p("p")));
+        assert!(plan.open.is_empty() && plan.listed.is_empty());
 
         let plan = watch.plan(&one, at(REPORT_SECS - 1), &has_dot);
         assert!(plan.dot_notices.is_empty() && plan.open.is_empty());
@@ -687,60 +833,91 @@ mod tests {
         let plan = watch.plan(&one, at(REPORT_SECS), &has_dot);
         assert!(plan.dot_notices.is_empty());
         assert_eq!(plan.open[&p("p")][0].1, "「a」と「b」：x.rs");
+        assert!(plan.listed.contains(&p("p")) && plan.no_dot.is_empty());
         watch.mark_reported(&p("p"), ["a|b".to_string()]);
 
-        // 利用者が閉じても、同じ組では開き直さない。新しい組が加われば出し直す。
+        // 利用者が閉じても、同じ組では開き直さない。新しい組が加われば、前の組も並べて出し直す。
         let plan = watch.plan(&one, at(REPORT_SECS + 900), &has_dot);
-        assert!(plan.open.is_empty());
+        assert!(plan.open.is_empty() && plan.refresh.is_empty());
+        assert!(plan.listed.contains(&p("p")));
         let two = found(vec![clash("a", "b", "p"), clash("c", "d", "p")]);
         let plan = watch.plan(&two, at(REPORT_SECS + 1800), &has_dot);
         assert_eq!(plan.dot_notices.len(), 1);
         assert!(plan.open.is_empty());
         let plan = watch.plan(&two, at(2 * REPORT_SECS + 1800), &has_dot);
         assert_eq!(plan.open[&p("p")].len(), 2);
+        watch.mark_reported(&p("p"), ["a|b".to_string(), "c|d".to_string()]);
+
+        // 片方が解ければ、残る組だけに書き直す。全部が解ければ、並べるものはない。
+        let plan = watch.plan(
+            &found(vec![clash("c", "d", "p")]),
+            at(2 * REPORT_SECS + 2700),
+            &has_dot,
+        );
+        assert!(plan.open.is_empty());
+        assert_eq!(
+            plan.refresh[&p("p")],
+            vec![("c|d".to_string(), "「c」と「d」：x.rs".to_string())]
+        );
+        watch.mark_reported(&p("p"), ["c|d".to_string()]);
+        let plan = watch.plan(&Found::default(), at(2 * REPORT_SECS + 3600), &has_dot);
+        assert!(plan.listed.is_empty() && plan.refresh.is_empty());
     }
 
     #[test]
     fn a_pair_that_could_not_be_read_is_not_forgotten() {
-        let mut watch = OverlapWatch::default();
+        for has_dot in [true, false] {
+            let mut watch = OverlapWatch::default();
+            let dot = move |_: &ProjectId| has_dot;
+            let plan = watch.plan(&found(vec![clash("a", "b", "p")]), at(0), &dot);
+            if !has_dot {
+                assert_eq!(plan.open.len(), 1);
+                assert!(plan.no_dot.contains(&p("p")));
+            }
+            watch.mark_reported(&p("p"), ["a|b".to_string()]);
+
+            // b が読めなかった回は、ぶつかりが残っているものとして扱う。
+            let unread = Found {
+                unread: BTreeSet::from([TrackId("b".into())]),
+                ..Found::default()
+            };
+            let plan = watch.plan(&unread, at(900), &dot);
+            assert!(plan.listed.contains(&p("p")) && plan.refresh.is_empty());
+            let untried = Found {
+                untried: BTreeSet::from(["a|b".to_string()]),
+                ..Found::default()
+            };
+            let plan = watch.plan(&untried, at(1800), &dot);
+            assert!(plan.listed.contains(&p("p")) && plan.refresh.is_empty());
+            // 知らせ直さず、開き直さない。
+            let plan = watch.plan(&found(vec![clash("a", "b", "p")]), at(REPORT_SECS), &dot);
+            assert!(plan.dot_notices.is_empty() && plan.open.is_empty());
+
+            // 両方を読めて、ぶつからなければ忘れる。また起きれば知らせ直す。
+            let plan = watch.plan(&Found::default(), at(REPORT_SECS + 900), &dot);
+            assert!(plan.listed.is_empty());
+            let plan = watch.plan(
+                &found(vec![clash("a", "b", "p")]),
+                at(REPORT_SECS + 1800),
+                &dot,
+            );
+            assert_eq!(plan.dot_notices.len() + plan.open.len(), 1);
+        }
+    }
+
+    #[test]
+    fn the_memory_is_kept_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
         let has_dot = |_: &ProjectId| true;
-        watch.plan(&found(vec![clash("a", "b", "p")]), at(0), &has_dot);
+        let one = found(vec![clash("a", "b", "p")]);
+        let mut watch = OverlapWatch::open(dir.path());
+        assert_eq!(watch.plan(&one, at(0), &has_dot).dot_notices.len(), 1);
+        watch.mark_reported(&p("p"), ["a|b".to_string()]);
 
-        // b が読めなかった回は、ぶつかりが残っているものとして扱う。
-        let unread = Found {
-            unread: BTreeSet::from([TrackId("b".into())]),
-            ..Found::default()
-        };
-        let plan = watch.plan(&unread, at(900), &has_dot);
-        assert!(plan.current.contains(&p("p")));
-        let untried = Found {
-            untried: BTreeSet::from(["a|b".to_string()]),
-            ..Found::default()
-        };
-        assert!(
-            watch
-                .plan(&untried, at(1800), &has_dot)
-                .current
-                .contains(&p("p"))
-        );
-        // 知らせ直さず、1時間で利用者に知らせる。
-        let plan = watch.plan(
-            &found(vec![clash("a", "b", "p")]),
-            at(REPORT_SECS),
-            &has_dot,
-        );
-        assert!(plan.dot_notices.is_empty());
-        assert_eq!(plan.open.len(), 1);
-
-        // 両方を読めて、ぶつからなければ忘れる。また起きれば dot に知らせ直す。
-        let plan = watch.plan(&Found::default(), at(REPORT_SECS + 900), &has_dot);
-        assert!(plan.current.is_empty());
-        let plan = watch.plan(
-            &found(vec![clash("a", "b", "p")]),
-            at(REPORT_SECS + 1800),
-            &has_dot,
-        );
-        assert_eq!(plan.dot_notices.len(), 1);
+        let mut again = OverlapWatch::open(dir.path());
+        let plan = again.plan(&one, at(REPORT_SECS), &has_dot);
+        assert!(plan.dot_notices.is_empty() && plan.open.is_empty());
+        assert!(plan.listed.contains(&p("p")));
     }
 
     #[test]
@@ -753,6 +930,8 @@ mod tests {
         assert_eq!(plan.dot_notices.len(), 1);
         assert_eq!(plan.dot_notices[0].0, p("p"));
         assert_eq!(plan.open.keys().collect::<Vec<_>>(), vec![&p("q")]);
+        assert!(plan.no_dot.contains(&p("q")));
+        assert!(!ask_text(&plan.open[&p("q")], false).contains("bot"));
 
         // 両方の企画に dot がいても、知らせるのは1つだけ。
         let mut watch = OverlapWatch::default();
@@ -771,7 +950,7 @@ mod tests {
         let lines: Vec<(String, String)> = (0..12)
             .map(|n| (format!("k{n}"), format!("組 {n}")))
             .collect();
-        let ask = ask_text(&lines);
+        let ask = ask_text(&lines, true);
         assert!(ask.ends_with("- ほか 2 組"));
     }
 
