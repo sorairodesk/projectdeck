@@ -44,6 +44,106 @@ pub struct HostStatus {
     /// 測れなかったものの説明（Linux 以外で動かしたときなど）。なければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_usage: Option<ClaudeUsage>,
+}
+
+/// Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。
+///
+/// Claude Code の会話の記録（JSONL）にある応答ごとのトークン数を、ccusage の `blocks` と同じ決まりで
+/// 5時間のブロックに分けて数える。
+///
+/// - ブロックは、最初の使用の時刻を UTC の「時」に切り下げたところから5時間。終わった後か、前の使用から
+///   5時間あいた後の最初の使用で、次のブロックが始まる。
+/// - 利用枠はアカウントごとだが、数えるのはこの PC の記録だけ（ほかの PC や claude.ai の分は入らない）。
+/// - Anthropic は上限の数を出していないので、終わったブロックのうち最も多く使った量を目安にする。
+/// - トークン数は 5 時間で `u32` を超えうるので、[`UsageTotal`](crate::UsageTotal) と同じく `i64` を
+///   54 ビットの範囲（`I54`）として書き出す。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsage {
+    /// 数えた範囲の始まり。これより前の記録は読まない。
+    pub counted_since: Timestamp,
+    /// いまのブロック。直近の5時間に使っていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<ClaudeUsageBlock>,
+    /// 数えた範囲の終わったブロック。新しい順。
+    pub finished: Vec<ClaudeUsageBlock>,
+    /// 終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。終わったブロックがなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub largest_finished_tokens: Option<i64>,
+}
+
+/// 5時間のブロック1つ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsageBlock {
+    /// 始まり（最初の使用を UTC の「時」に切り下げた時刻）。
+    pub started_at: Timestamp,
+    /// 終わり（始まりの5時間後）。
+    pub ends_at: Timestamp,
+    /// ブロックの中の最初の使用。
+    pub first_used_at: Timestamp,
+    /// ブロックの中の最後の使用。
+    pub last_used_at: Timestamp,
+    pub tokens: ClaudeTokens,
+    /// 数えた応答の数。
+    pub requests: u32,
+    /// 使ったモデル（記録の名前のまま、名前の順）。
+    pub models: Vec<String>,
+    /// 1分あたりの合計のトークン（最初と最後の使用の間で割る）。いまのブロックで、使用が2回以上
+    /// あって時刻がずれているときだけ入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub tokens_per_minute: Option<i64>,
+    /// 今の速さが続いたら、ブロックの終わりまでに使う合計のトークン（見込み）。
+    /// `tokens_per_minute` があるときだけ入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub projected_tokens: Option<i64>,
+}
+
+/// トークンの内訳。
+#[typeshare]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeTokens {
+    #[typeshare(serialized_as = "I54")]
+    pub input: i64,
+    #[typeshare(serialized_as = "I54")]
+    pub output: i64,
+    /// キャッシュに書いた分。
+    #[typeshare(serialized_as = "I54")]
+    pub cache_creation: i64,
+    /// キャッシュから読んだ分。
+    #[typeshare(serialized_as = "I54")]
+    pub cache_read: i64,
+}
+
+impl ClaudeTokens {
+    /// 4つの合計（ccusage の合計と同じ）。
+    pub fn total(&self) -> i64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.cache_read)
+    }
+
+    /// 足し合わせる。
+    pub fn add(&mut self, other: &ClaudeTokens) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_creation = self.cache_creation.saturating_add(other.cache_creation);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+    }
+}
+
+impl ClaudeUsageBlock {
+    /// ブロックの終わりまでの秒数（終わっていれば 0）。
+    pub fn secs_left(&self, now: Timestamp) -> i64 {
+        now.secs_until(self.ends_at).max(0)
+    }
 }
 
 /// CPU。
@@ -355,8 +455,38 @@ mod tests {
             live_processes: 1,
             max_live_processes: None,
             note: None,
+            claude_usage: None,
         };
         assert_eq!(status.job_counts(), (2, 1));
         assert_eq!(status.cpu_others_permille(), 0);
+    }
+
+    #[test]
+    fn totals_tokens_and_time_left() {
+        let mut tokens = ClaudeTokens {
+            input: 1,
+            output: 2,
+            cache_creation: 3,
+            cache_read: 4,
+        };
+        tokens.add(&ClaudeTokens {
+            input: 10,
+            ..ClaudeTokens::default()
+        });
+        assert_eq!(tokens.total(), 20);
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        let block = ClaudeUsageBlock {
+            started_at: at(0),
+            ends_at: at(18_000),
+            first_used_at: at(60),
+            last_used_at: at(120),
+            tokens,
+            requests: 2,
+            models: vec![],
+            tokens_per_minute: None,
+            projected_tokens: None,
+        };
+        assert_eq!(block.secs_left(at(17_000)), 1_000);
+        assert_eq!(block.secs_left(at(20_000)), 0);
     }
 }

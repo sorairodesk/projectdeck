@@ -4,6 +4,7 @@
 //!   [`SystemProbe`]（sysinfo と `nvidia-smi`）、試験は差し替える。
 //! - [`HostMonitor`]：読んだ値と Deck のセッションから [`HostStatus`] を作る。プロセスの木を
 //!   たどり、サービスの子孫をセッションごと・コマンドごとに、CI の runner の子孫を runner ごとにまとめる。
+//! - [`claude_usage`]：Claude の5時間の利用枠のうち、この PC で使った量を Claude Code の記録から数える。
 //!
 //! 画面を開いている間だけ測る（裏で定期には測らない）。CPU の使用率は2回読んだ差から出すので、
 //! 前に読んでから時間がたっていれば、短く間をおいて2回読む。
@@ -12,15 +13,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+mod claude_usage;
+
+use claude_usage::ClaudeUsageReader;
 use deck_api::{
-    AgentSession, BindingTarget, CpuStatus, DiskStatus, GpuStatus, HostId, HostJob, HostJobKind,
-    HostStatus, MemoryStatus, Ownership, ProjectId, SessionId, SessionRole, SessionState,
-    Timestamp, WorkBinding,
+    AgentSession, BindingTarget, ClaudeUsage, CpuStatus, DiskStatus, GpuStatus, HostId, HostJob,
+    HostJobKind, HostStatus, MemoryStatus, Ownership, ProjectId, SessionId, SessionRole,
+    SessionState, Timestamp, WorkBinding,
 };
 use deck_sources::{CommandRunner, SourceError};
 
 /// この時間内の再要求には、前に測った値を返す。
 const REUSE_FOR: Duration = Duration::from_secs(2);
+/// Claude の利用枠の集計を使い回す長さ（記録のフォルダをたどるので、CPU より間をあける）。
+const USAGE_REUSE_FOR: Duration = Duration::from_secs(30);
 /// 前に読んでからこれより時間がたっていれば、CPU の使用率のために間をおいて2回読む。
 const STALE_CPU_AFTER: Duration = Duration::from_secs(10);
 /// 2回読むときの間。sysinfo の最小の間隔（200ミリ秒）より長くする。
@@ -148,12 +154,14 @@ pub struct HostMonitor {
     state: Mutex<MonitorState>,
     service_pid: u32,
     max_live_processes: Option<u32>,
+    claude_usage: Option<ClaudeUsageReader>,
 }
 
 struct MonitorState {
     probe: Box<dyn HostProbe>,
     last_sample: Option<Instant>,
     cached: Option<(Instant, HostStatus)>,
+    usage: Option<(Instant, Option<ClaudeUsage>)>,
 }
 
 impl HostMonitor {
@@ -163,15 +171,26 @@ impl HostMonitor {
                 probe,
                 last_sample: None,
                 cached: None,
+                usage: None,
             }),
             service_pid: std::process::id(),
             max_live_processes,
+            claude_usage: None,
         }
     }
 
-    /// 本番の値を読む。`max_live_processes` は設定の同じ名前の値。
+    /// 本番の値を読む。`max_live_processes` は設定の同じ名前の値。Claude の利用枠は、環境変数
+    /// （`CLAUDE_CONFIG_DIR` と `HOME`）が指す Claude Code の記録から数える。
     pub fn system(max_live_processes: Option<u32>) -> Self {
-        Self::new(Box::new(SystemProbe::new()), max_live_processes)
+        let mut monitor = Self::new(Box::new(SystemProbe::new()), max_live_processes);
+        monitor.claude_usage = Some(ClaudeUsageReader::from_env());
+        monitor
+    }
+
+    /// Claude の利用枠を、この置き場（`<設定のフォルダ>/projects`）の記録から数える（試験用）。
+    pub fn with_claude_usage_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
+        self.claude_usage = Some(ClaudeUsageReader::new(roots));
+        self
     }
 
     /// サービスのプロセスの pid を変える（試験用）。
@@ -198,7 +217,7 @@ impl HostMonitor {
             .is_none_or(|at| clock.duration_since(at) > STALE_CPU_AFTER);
         let sample = state.probe.sample(fresh_cpu);
         state.last_sample = Some(Instant::now());
-        let status = build_status(
+        let mut status = build_status(
             sample,
             now,
             host,
@@ -206,6 +225,21 @@ impl HostMonitor {
             self.service_pid,
             self.max_live_processes,
         );
+        if let Some(reader) = &self.claude_usage {
+            let reuse = state
+                .usage
+                .as_ref()
+                .filter(|(at, _)| clock.duration_since(*at) < USAGE_REUSE_FOR)
+                .map(|(_, usage)| usage.clone());
+            status.claude_usage = match reuse {
+                Some(usage) => usage,
+                None => {
+                    let usage = reader.usage(now);
+                    state.usage = Some((clock, usage.clone()));
+                    usage
+                }
+            };
+        }
         state.cached = Some((Instant::now(), status.clone()));
         status
     }
@@ -371,6 +405,7 @@ pub(crate) fn build_status(
         live_processes,
         max_live_processes,
         note: sample.note,
+        claude_usage: None,
     }
 }
 

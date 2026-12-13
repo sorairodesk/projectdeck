@@ -394,3 +394,254 @@ async fn a_file_written_before_the_summary_existed_still_loads() {
     h.service.overnight_tick();
     assert_eq!(sent.0.lock().unwrap().len(), 1);
 }
+
+fn cli_permission(session: &SessionId, request: &str, risk: RiskTier) -> AttentionItem {
+    let mut item = permission(request, &session.0);
+    item.id = AttentionId(format!("permission:{}:{request}", session.0));
+    item.risk = Some(risk);
+    item
+}
+
+#[tokio::test]
+async fn at_night_reversible_permissions_are_allowed_once_and_listed_in_the_morning() {
+    let h = harness();
+    let work = h.start(SessionRole::Work, "k").await.session.id;
+    // 夜の前は答えない。
+    h.emit(vec![DeckEvent::AttentionOpened(cli_permission(
+        &work,
+        "day",
+        RiskTier::Read,
+    ))]);
+    h.advance(1);
+    assert!(
+        !h.runtime
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RuntimeCall::AnswerPermission { .. })),
+        "夜の前は答えない"
+    );
+
+    night_until(&h, T0 + 8 * 3600);
+    h.emit(vec![
+        DeckEvent::AttentionOpened(cli_permission(&work, "read", RiskTier::ReversibleWrite)),
+        DeckEvent::AttentionOpened(cli_permission(&work, "push", RiskTier::Irreversible)),
+    ]);
+    h.advance(60);
+    let allowed = |request: &str| {
+        h.runtime.calls().contains(&RuntimeCall::AnswerPermission {
+            session: work.clone(),
+            request_id: request.into(),
+            decision: PermissionDecision::Allow {
+                remember: false,
+                updated_input: None,
+            },
+        })
+    };
+    assert!(allowed("day"), "夜になれば、前から開いているものにも答える");
+    assert!(allowed("read"));
+    assert!(!allowed("push"), "元に戻せない操作は許可しない");
+
+    // 偽の実行環境は `a-…` の判断待ちしか閉じないので、deck-agent の代わりに閉じる出来事を出す。
+    let closed_by_agent = |request: &str| {
+        DeckEvent::AttentionResolved(AttentionResolved {
+            id: AttentionId(format!("permission:{}:{request}", work.0)),
+            status: AttentionStatus::Answered,
+            answer: None,
+            resolved_at: at(T0 + 61),
+            resolution: None,
+        })
+    };
+    h.emit(vec![closed_by_agent("day"), closed_by_agent("read")]);
+    h.advance(60);
+    let answers = h
+        .runtime
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, RuntimeCall::AnswerPermission { .. }))
+        .count();
+    assert_eq!(answers, 2, "同じ判断待ちに二度は答えない");
+    let off = SetOvernightRequest {
+        on: false,
+        until: None,
+    };
+    h.service.set_overnight(off).unwrap();
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    let mut decided: Vec<_> = summary.decided.iter().map(|a| a.id.0.clone()).collect();
+    decided.sort();
+    assert_eq!(
+        decided,
+        [
+            format!("permission:{}:day", work.0),
+            format!("permission:{}:read", work.0)
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_night_only_the_gateway_connect_ask_is_pushed() {
+    use deck_service::{Notifications, NtfySettings, spawn_push};
+
+    let h = harness();
+    let sent = Arc::new(Sent::default());
+    let notifications = Notifications::in_memory(
+        Some(NtfySettings {
+            server: "https://ntfy.sh".into(),
+            topic: "deck-test".into(),
+            token_file: None,
+            detail: false,
+            click: None,
+            delay: Duration::from_millis(200),
+        }),
+        sent.clone(),
+    );
+    let push = spawn_push(h.service.clone(), Arc::new(notifications));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    night_until(&h, T0 + 3600);
+    h.emit(vec![
+        DeckEvent::AttentionOpened(attention("decision", AttentionKind::Decision)),
+        DeckEvent::AttentionOpened(attention("gateway-connect:abc", AttentionKind::Permission)),
+    ]);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    push.abort();
+    assert_eq!(sent.0.lock().unwrap().len(), 1, "窓口の接続の許可だけ");
+}
+
+#[tokio::test]
+async fn at_night_a_session_stopped_by_a_restart_is_resumed_and_told_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = MemoryStore::default();
+    let mut owned = session("asked", SessionState::WaitingPermission);
+    owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+    owned.role = Some(SessionRole::Work);
+    owned.cwd = Some(dir.path().display().to_string());
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(owned),
+                DeckEvent::AttentionOpened(permission("p1", "asked")),
+            ],
+        )
+        .unwrap();
+    let h = harness_with(store);
+    night_until(&h, T0 + 8 * 3600);
+    h.advance(60);
+
+    let asked = SessionId("asked".into());
+    let sent = h.sent_to(&asked);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("おやすみモード"), "{}", sent[0]);
+    assert!(!sent[0].contains("利用者が再開を選んだ"), "{}", sent[0]);
+    assert!(h.state().await.attention.is_empty());
+}
+
+#[tokio::test]
+async fn an_answer_that_fails_is_not_tried_again_the_same_night() {
+    let h = harness();
+    let first = h.start(SessionRole::Work, "k").await.session.id;
+    // まだいないセッションへの権限の確認。答えは届かない。
+    let later = SessionId(first.0.replace("-1", "-2"));
+    assert_ne!(later, first);
+    night_until(&h, T0 + 8 * 3600);
+    h.emit(vec![DeckEvent::AttentionOpened(cli_permission(
+        &later,
+        "read",
+        RiskTier::Read,
+    ))]);
+    h.advance(60);
+    // セッションが来ても、同じ夜には答え直さない（見回りのたびに答え直し続けないように）。
+    let started = h.start(SessionRole::Work, "k2").await.session.id;
+    assert_eq!(started, later);
+    h.advance(60);
+    h.advance(60);
+    assert!(
+        !h.runtime
+            .calls()
+            .iter()
+            .any(|c| matches!(c, RuntimeCall::AnswerPermission { .. })),
+        "答えられなかったものに答え直さない"
+    );
+    let off = SetOvernightRequest {
+        on: false,
+        until: None,
+    };
+    h.service.set_overnight(off).unwrap();
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    assert!(summary.decided.is_empty(), "{:?}", summary.decided);
+    assert_eq!(summary.waiting.len(), 1, "答えを待つものに残る");
+}
+
+#[tokio::test]
+async fn an_answer_whose_close_is_late_is_listed_by_how_it_closed() {
+    let h = harness();
+    let work = h.start(SessionRole::Work, "k").await.session.id;
+    night_until(&h, T0 + 8 * 3600);
+    h.emit(vec![
+        DeckEvent::AttentionOpened(cli_permission(&work, "open", RiskTier::Read)),
+        DeckEvent::AttentionOpened(cli_permission(&work, "late", RiskTier::Read)),
+    ]);
+    h.advance(60);
+    h.advance(1);
+    let off = SetOvernightRequest {
+        on: false,
+        until: None,
+    };
+    h.service.set_overnight(off).unwrap();
+    // 閉じる出来事が届かないまま朝になり、利用者が1時間後に答えた。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: AttentionId(format!("permission:{}:late", work.0)),
+        status: AttentionStatus::Answered,
+        answer: None,
+        resolved_at: at(T0 + 61 + 3600),
+        resolution: None,
+    })]);
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    let ids = |list: &[AttentionItem]| list.iter().map(|a| a.id.0.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(&summary.decided),
+        [format!("permission:{}:open", work.0)],
+        "答えて閉じる前のものは、Deck が決めたものに載せる。朝に利用者が答えたものは載せない"
+    );
+    assert!(summary.waiting.is_empty(), "{:?}", ids(&summary.waiting));
+}
+
+#[tokio::test]
+async fn a_restart_that_cannot_resume_is_decided_once_and_the_new_ask_waits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = MemoryStore::default();
+    let mut owned = session("asked", SessionState::WaitingPermission);
+    owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+    owned.role = Some(SessionRole::Work);
+    owned.cwd = Some(dir.path().display().to_string());
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(owned),
+                DeckEvent::AttentionOpened(permission("p1", "asked")),
+            ],
+        )
+        .unwrap();
+    let h = harness_with(store);
+    h.runtime.0.lock().unwrap().fake.fail_start = true;
+    night_until(&h, T0 + 8 * 3600);
+    h.advance(60);
+    h.runtime.0.lock().unwrap().fake.fail_start = false;
+    h.advance(60);
+    h.advance(60);
+
+    let asked = SessionId("asked".into());
+    assert!(h.sent_to(&asked).is_empty(), "出し直した問いには答えない");
+    let off = SetOvernightRequest {
+        on: false,
+        until: None,
+    };
+    h.service.set_overnight(off).unwrap();
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    assert_eq!(summary.decided.len(), 1, "{:?}", summary.decided);
+    assert_eq!(summary.waiting.len(), 1, "{:?}", summary.waiting);
+    assert_eq!(
+        summary.waiting[0].replaces.as_ref(),
+        Some(&summary.decided[0].id)
+    );
+}
