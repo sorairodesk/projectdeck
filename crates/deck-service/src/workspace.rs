@@ -1157,6 +1157,7 @@ mod tests {
         };
         WorkSummary {
             outside_author: None,
+            triage: None,
             work,
             title: "t".into(),
             column: Column::Done,

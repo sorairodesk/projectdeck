@@ -6,8 +6,8 @@ use typeshare::typeshare;
 
 use crate::{
     AgentSession, AgentSettings, AttentionItem, Column, Detail, DotApproval, IdeaIssueSetting,
-    MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef, Rev,
-    SessionSaid, Tag, Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
+    IdeaTriage, MergeQueueEntry, PrReview, Priority, ProjectId, ProjectKind, ProjectTone, RepoRef,
+    Rev, SessionSaid, Tag, Timestamp, TrackCard, Truncation, WorkBinding, WorkRef,
 };
 
 /// 企画（上の層のカード）。
@@ -142,6 +142,10 @@ pub struct WorkSummary {
     /// 名義か書いた人が読めなければ持たない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outside_author: Option<String>,
+    /// Idea の精査と利用者の保留の写し（#163）。正本は Issue のコメントで、Deck の名義が書いた目印つきの
+    /// コメントだけを読む。どちらもなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage: Option<IdeaTriage>,
 }
 
 /// 取得元。

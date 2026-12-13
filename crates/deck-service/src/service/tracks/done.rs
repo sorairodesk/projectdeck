@@ -271,6 +271,7 @@ mod tests {
     fn work(issue: u32, column: Column, pr: Option<(u32, PrState)>) -> WorkSummary {
         WorkSummary {
             outside_author: None,
+            triage: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),

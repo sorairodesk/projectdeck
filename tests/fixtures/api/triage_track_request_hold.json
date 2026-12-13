@@ -1,0 +1,10 @@
+{
+  "decision": {
+    "data": {
+      "reason": "看板の同期が落ち着いてから考える",
+      "until": "2027-01-15T00:00:00Z"
+    },
+    "kind": "hold"
+  },
+  "idempotency_key": "9b2d6c1e-track-0005"
+}

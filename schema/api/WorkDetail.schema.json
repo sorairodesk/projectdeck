@@ -28,6 +28,106 @@
         }
       ]
     },
+    "IdeaHold": {
+      "description": "利用者が決めた保留1つ。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "保留を書いた時刻。"
+        },
+        "reason": {
+          "description": "保留の理由。",
+          "type": "string"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "この時刻まで寝かせる。"
+        },
+        "url": {
+          "description": "コメントの URL。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "until",
+        "reason",
+        "at",
+        "url"
+      ],
+      "type": "object"
+    },
+    "IdeaRecommendation": {
+      "description": "精査の勧め。",
+      "enum": [
+        "adopt",
+        "hold",
+        "decline"
+      ],
+      "type": "string"
+    },
+    "IdeaReview": {
+      "description": "AI が書いた精査1つ。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "コメントを書いた時刻。"
+        },
+        "by": {
+          "description": "書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommend": {
+          "$ref": "#/$defs/IdeaRecommendation",
+          "description": "勧め。"
+        },
+        "text_markdown": {
+          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。",
+          "type": "string"
+        },
+        "url": {
+          "description": "コメントの URL。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "recommend",
+        "text_markdown",
+        "at",
+        "url"
+      ],
+      "type": "object"
+    },
+    "IdeaTriage": {
+      "description": "Idea の作業（Issue）の精査と判断の写し（[`crate::WorkSummary::triage`]）。",
+      "properties": {
+        "hold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaHold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "続いている保留。最後の保留のあとに新しいコメントが付いていれば、もう続いていないので省く。\n日付が過ぎたかは読む側が [`IdeaHold::is_active`] で見る。"
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いちばん新しい精査。なければ省く。"
+        }
+      },
+      "type": "object"
+    },
     "IssueNumber": {
       "description": "Issue の番号。",
       "format": "uint32",
@@ -306,6 +406,17 @@
         },
         "title": {
           "type": "string"
+        },
+        "triage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaTriage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の精査と利用者の保留の写し（#163）。正本は Issue のコメントで、Deck の名義が書いた目印つきの\nコメントだけを読む。どちらもなければ省く。"
         },
         "updated_at": {
           "anyOf": [

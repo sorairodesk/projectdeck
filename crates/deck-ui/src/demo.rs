@@ -82,6 +82,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
     };
     let card = |issue, title: &str, column, priority, pr| WorkSummary {
         outside_author: None,
+        triage: None,
         work: work("plant-log", "plant-log", issue),
         title: title.into(),
         column,

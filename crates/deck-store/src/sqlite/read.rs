@@ -196,6 +196,8 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
             };
             Ok(WorkSummary {
                 outside_author: row.get("outside_author")?,
+                // Idea の精査と保留を保存するのは #163 の実装の PR。
+                triage: None,
                 work: WorkRef {
                     project: ProjectId(row.get("project")?),
                     repo: RepoRef {

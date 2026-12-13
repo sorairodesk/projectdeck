@@ -204,7 +204,7 @@ public enum Sample {
     ) -> WorkSummary {
         WorkSummary(
             work: ref(project, issue), title: title, column: column, priority: priority, tags: nil, pr: pr,
-            updated_at: nil, outside_author: nil)
+            updated_at: nil, outside_author: nil, triage: nil)
     }
 
     private static func pr(_ number: UInt32, _ state: PrState) -> PrRef {

@@ -229,6 +229,7 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     let work = |title: &str| {
         DeckEvent::WorkUpdated(WorkSummary {
             outside_author: Some("someone".into()),
+            triage: None,
             work: work_ref(),
             title: title.into(),
             column: Column::Preview,

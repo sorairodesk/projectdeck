@@ -1098,6 +1098,7 @@ mod tests {
     fn work(project: &str, issue: u32, title: &str, column: Column) -> WorkSummary {
         WorkSummary {
             outside_author: None,
+            triage: None,
             work: work_ref(project, issue),
             title: title.into(),
             column,
@@ -1547,6 +1548,7 @@ mod tests {
     fn outside_issues_list_the_untaken_ones_of_the_project() {
         let outside = |project: &str, issue: u32, column: Column| WorkSummary {
             outside_author: Some("someone".into()),
+            triage: None,
             ..work(project, issue, &format!("外の {issue}"), column)
         };
         let mut state = snapshot(

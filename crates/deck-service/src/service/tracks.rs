@@ -960,6 +960,7 @@ mod tests {
     fn work(issue: u32, pr: Option<u32>) -> WorkSummary {
         WorkSummary {
             outside_author: None,
+            triage: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),
@@ -1099,6 +1100,7 @@ mod tests {
     fn an_issue_by_someone_outside_gets_no_track_until_one_takes_it_in() {
         let outside = |issue: u32, pr: Option<u32>| WorkSummary {
             outside_author: Some("someone".into()),
+            triage: None,
             ..work(issue, pr)
         };
         let state = fetched(vec![work(1, None), outside(2, Some(7))]);
