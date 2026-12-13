@@ -632,15 +632,20 @@ impl StallWatch {
                 continue;
             }
             counting.insert(track.id.clone());
+            // dot が利用者に聞いている間（知らせたあとに開いた、この企画の dot の質問）は判断待ちなので、
+            // 手いっぱいで待つときも、カードで赤くしない。
+            let dot_asks = told_at.is_some_and(|at| dot_asks_since(&track.project, at, state));
+            if dot_asks {
+                asking.insert(track.id.clone());
+            }
             if (inputs.busy)(&track.project) {
                 // 待っているだけなので数えない（時計は戻さない）が、前の止まりは解けたことにしない。
                 plan.held
                     .push((track.project.clone(), StallKind::Left, left_key(track)));
                 continue;
             }
-            // dot が利用者に聞いている間は待つ（知らせたあとに開いた、この企画の dot の質問）。
-            if told_at.is_some_and(|at| dot_asks_since(&track.project, at, state)) {
-                asking.insert(track.id.clone());
+            // dot が利用者に聞いている間は待つ。
+            if dot_asks {
                 continue;
             }
             let first = *self.file.left.entry(track.id.clone()).or_insert(now);
