@@ -1,37 +1,97 @@
 # ProjectDeck
 
-複数の企画・リポジトリ・コーディングエージェントのセッションを、1つの画面で束ねて回すための開発用ダッシュボードです。
+[![CI](https://github.com/sorairodesk/projectdeck/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/sorairodesk/projectdeck/actions/workflows/ci.yml)
+[![Apple](https://github.com/sorairodesk/projectdeck/actions/workflows/apple.yml/badge.svg?branch=develop)](https://github.com/sorairodesk/projectdeck/actions/workflows/apple.yml)
+![Rust](https://img.shields.io/badge/Rust-axum%20%C2%B7%20SQLite-b7410e?logo=rust)
+![Web](https://img.shields.io/badge/Web-Leptos%20(WASM)-7a4fb5)
+![Apple](https://img.shields.io/badge/iPhone%20%C2%B7%20Mac-SwiftUI-f05138?logo=swift&logoColor=white)
 
-> **開発段階です。** API の型（`deck-api`）、CLI（`deck-cli`）、エージェントのセッション管理（`deck-agent`）、画面要素の選択部品（`deck-pick`）、SQLite への保存（`deck-store`）、外部からの取得（`deck-sources`）、egui の閲覧窓口（`deck-ui`）、Web の画面（`deck-web`）、サービス本体（`deck-service`）の全モジュールが揃っています。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
+**コーディングエージェントに任せた開発で、「今どれが動いていて、どれが自分の判断を待っているか」を1つの画面で見て、その場で答えるためのダッシュボードです。**
 
-## 課題と価値
+> **開発段階です。** 作者の環境で本番として毎日使いながら作っています。ライセンスは未設定（全権利留保）で、成熟した段階で付ける予定です。サポートはベストエフォートです。
 
-コーディングエージェントに作業を任せる開発では、企画・Issue・PR・セッションが複数のリポジトリと端末に散らばり、「今どれが動いていて、どれが自分の判断を待っているか」が見えなくなります。
+## 何ができるか
 
-ProjectDeck はこれを1か所に集約します。
+- **企画で束ねる**：企画ごとに複数のリポジトリの Issue・PR・CI を集め、列（カンバン）で進み具合を見ます。GitHub Projects の看板とは同期し、採用（Idea から Todo）を決めるのは利用者だけです（[docs/github.md](docs/github.md)）。
+- **エージェントを動かす**：Claude Code の作業セッションを Issue ごとに起こし、送る・止める・再開する・分岐することができます。企画ごとに、エージェントの道具立て（[docs/agent-config.md](docs/agent-config.md)）と進め方（[docs/harness.md](docs/harness.md)）を選べます。
+- **判断待ちに答える**：権限の確認とエージェントからの質問は、期限・既定・リスクの段階つきの「判断待ち」になり、Web とスマホで答えます。直してから承認することもできます。
+- **統括 bot に任せる**：企画ごとの bot（dot）が状態を見回り、作業セッションを起こし、PR をマージキューに入れます。bot が指示として扱うものは決めてあります（[docs/trust-model.md](docs/trust-model.md)、[docs/bot-gateway.md](docs/bot-gateway.md)）。
+- **CI の失敗を早く直す**：作業セッションが書いている PR の CI が落ちると、そのセッションにすぐ知らせて直させ、直しが回り続けるときは止めて利用者に聞きます。
+- **止めずに入れ替える**：本番は新しい版を別のポートで立てて確かめてから入口を向け直し、だめならすぐ前の版へ戻します（[docs/release-switch.md](docs/release-switch.md)）。
 
-- 企画ごとにリポジトリと作業（Issue / PR）を束ね、列（カンバン）で進み具合を見る
-- コーディングエージェントのセッションを起動・送信・中断し、判断待ちを画面で受ける
-- 書き込みはサービス（deck-service）だけに寄せ、画面は API を呼ぶだけにする
+## 現在地
 
-## 構成
+- サービス・Web の画面・統括 bot・本番の版の切り替えは、作者の環境の本番で使っています。
+- iPhone・Mac のアプリ（`apps/apple`）は、CI でビルドとテストまで確かめています。実機での確認はこれからです。
+- egui の閲覧窓口（`deck-ui`）と画面の要素を選ぶ部品（`deck-pick`）は、テストと WASM のビルドまでで、実際の画面での確認はこれからです。
+- 画面のスクリーンショットは、見本のデータで撮れるようにしてから載せます。
 
-Cargo workspace で、crate ごとに役割を分けています。
+crate ごとの詳しい範囲は、下の「[確認済みの範囲](#確認済みの範囲)」にあります。
+
+## 仕組み
+
+書き込みはサービス（`deck-service`）だけに寄せ、画面と bot は API を呼ぶだけにしています。エージェントのセッションはサービスが起こし、権限の確認や質問はサービスを通って判断待ちになります。
+
+```mermaid
+flowchart LR
+  subgraph clients[画面と道具]
+    web["Web<br/>deck-web（Leptos）"]
+    apple["iPhone・Mac<br/>apps/apple（SwiftUI）"]
+    cli[deck-cli]
+    ext["ほかのエージェント<br/>（MCP の窓口）"]
+  end
+  entry["deck-entry<br/>決まったポートの入口"]
+  service["deck-service<br/>HTTP API・書き込みはここだけ"]
+  store[("deck-store<br/>SQLite")]
+  sources["deck-sources<br/>GitHub・Slack・会話の記録"]
+  agent["deck-agent<br/>セッションと統括 bot"]
+  claude["Claude Code<br/>作業セッション・bot"]
+  github[(GitHub)]
+
+  web & apple & cli & ext --> entry --> service
+  service --> store
+  service --> sources --> github
+  service --> agent --> claude
+  claude -- "権限の確認・質問" --> service
+```
+
+### crate の依存
+
+Cargo workspace で、crate ごとに役割を分けています。型は `deck-api` だけに置き、サービスと画面（Web・egui・Swift）が同じものを使います。
+
+```mermaid
+flowchart TD
+  service[deck-service] --> store[deck-store]
+  service --> sources[deck-sources]
+  service --> agent[deck-agent]
+  web[deck-web] --> pick[deck-pick]
+  store & sources & agent & web & pick & ui[deck-ui] & cli[deck-cli] --> api[deck-api]
+  entry[deck-entry]
+```
 
 | crate | 役割 |
 |---|---|
 | `deck-api` | サービスと画面が共有する API の型。I/O を持たない |
 | `deck-service` | HTTP API の本体。書き込みはここだけ |
-| `deck-store` | SQLite への保存 |
-| `deck-sources` | 外部（GitHub、コーディングエージェント）からの取得 |
-| `deck-agent` | コーディングエージェントのセッション管理 |
+| `deck-store` | SQLite への保存、バックアップと復元 |
+| `deck-sources` | 外（GitHub、Slack、コーディングエージェントの会話の記録）からの取得 |
+| `deck-agent` | コーディングエージェントのセッションと統括 bot の管理 |
 | `deck-web` | Web の画面（Leptos、CSR） |
-| `deck-ui` | egui の Web 閲覧窓口 |
+| `deck-ui` | egui の閲覧窓口（Web と native の窓） |
 | `deck-cli` | サービスの API を呼ぶ CLI |
 | `deck-pick` | 画面の要素を選んで修正の指示を出す部品 |
-| `deck-entry` | 決まったポートで待ち受け、今の版の deck-service へ中継する入口 |
+| `deck-entry` | 決まったポートで待ち受け、今の版の deck-service へ中継する入口。ほかの crate に頼らない |
 
-`apps/apple/DeckKit/Sources/DeckKit/Generated/` には、deck-api の型から生成した Swift のルート定義だけがあります。Apple クライアント本体は、このリポジトリにはまだありません。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
+iPhone・Mac のアプリは `apps/apple` にあります（[apps/apple/README.md](apps/apple/README.md)）。Swift の API の型は deck-api の型から生成します。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
+
+## 詳しい説明
+
+- [設定](#設定)：採用の判断、判断待ちの期限と失効、CI の直しの止めどころ、修正して承認、判断待ちのリスクの段階
+- [判断待ちの答え方の集計](#判断待ちの答え方の集計get-v2attention-stats)、[MCP が文脈に入れる量の計測](#mcp-が文脈に入れる量の計測get-v2mcp-usage)
+- [セキュリティの前提と API のトークン](#セキュリティの前提と-api-のトークン)
+- [スマホのホーム画面から Idea を残す](#スマホのホーム画面から-idea-を残す)
+- [確認済みの範囲](#確認済みの範囲)、[本番の版の切り替え](#本番の版の切り替え)、[開発の進め方](#開発の進め方)
+- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)
 
 ## 設定
 
@@ -306,16 +366,16 @@ Web の画面（`/web/`）の `#/ideas/new` を開くと、Idea の画面が一�
 
 ## 確認済みの範囲
 
-- `deck-api`（API の型、I/O なし）が入っています。型の単体テスト（27件）と準拠テスト（9件。JSON Schema・見本 JSON・Swift ルートの生成物が型と一致すること、見本が Schema に合うことを検査）がローカルで通ることまで確認しています。CI でも同じテストを回します。Swift 側は生成だけで、コンパイルと照合は未確認です
+- `deck-api`（API の型、I/O なし）が入っています。型の単体テストと準拠テスト（JSON Schema・見本 JSON・Swift ルートの生成物が型と一致すること、見本が Schema に合うことを検査）がローカルで通ることまで確認しています。CI でも同じテストを回します。生成した Swift の型は、CI で生成し直して食い違いがないことと、DeckKit のテストを確かめています
 - `deck-cli`（サービスの API を呼ぶ CLI）が入っています。テストは仮の HTTP サービス相手までで、実サービスとはまだつないでいません。接続先の既定は `http://127.0.0.1:18765` で、`--server` 引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です（LAN や tailnet など信頼できる経路での利用を前提にしています）
 - `deck-agent`（コーディングエージェントのセッション管理）が入っています。単体テストと、偽の `claude` / `ssh` スクリプト相手のテストが通ることまで確認しています。本物の claude を呼ぶテスト（`--ignored`）と、SSH での起動を本物の端末で確かめることは未実施です
-- `deck-pick`（画面の要素を選んで修正の指示を出す部品）が入っています。単体テスト（27件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの動作は未確認です。別のオリジンの画面に付ける単体 bundle（`crates/deck-pick/build.sh`）も入っています
-- `deck-store`（SQLite への保存、バックアップ・復元・復元の確かめ・古い写しの片付け、旧形式の保存先からの移行、管理コマンド `deck-store-admin`）が入っています。単体テストと、一時フォルダに作った保存先・旧形式の見本相手のテスト（合わせて72件）が通ることまで確認しています。Idea の Markdown 保存、Vault 索引、アイコン・添付・ピック画像のファイル保存も含みます（画像などの SQLite の外のファイルは `deck-store-admin backup-files` で別に写します。定期のバックアップは [docs/release-switch.md](docs/release-switch.md#定期のバックアップ)）。実データの移行と、サービス（deck-service）との組み合わせは未確認です
+- `deck-pick`（画面の要素を選んで修正の指示を出す部品）が入っています。単体テストと WASM ビルド（CI でも確認）までで、実際のブラウザでの動作は未確認です。別のオリジンの画面に付ける単体 bundle（`crates/deck-pick/build.sh`）も入っています
+- `deck-store`（SQLite への保存、バックアップ・復元・復元の確かめ・古い写しの片付け、旧形式の保存先からの移行、管理コマンド `deck-store-admin`）が入っています。単体テストと、一時フォルダに作った保存先・旧形式の見本相手のテストが通ることまで確認しています。Idea の Markdown 保存、Vault 索引、アイコン・添付・ピック画像のファイル保存も含みます（画像などの SQLite の外のファイルは `deck-store-admin backup-files` で別に写します。定期のバックアップは [docs/release-switch.md](docs/release-switch.md#定期のバックアップ)）。本番でサービス（deck-service）と組み合わせて使っています
 - `deck-sources`（GitHub・コーディングエージェント・Slack からの取得と、Issue 作成などの限られた書き込み）が入っています。単体テストと、偽のコマンド・一時ディレクトリ相手のテストが通ることまで確認しています。本物の `gh` / `claude` と本物の会話記録を読むテスト（`--ignored`）は未実施です。見せたくない作業フォルダの除外は既定では空で、設定で場所と名前を渡す形にしています。設定しなければ、そのフォルダの会話も画面に出ます（設定は deck-service が読みます）
-- `deck-ui`（egui の閲覧窓口。Web（WASM）と native の窓（`deck-window`、feature `window`）の両方）が入っています。単体テスト（33件）と WASM 向けのビルド確認までで、実画面での表示や実サービスとの接続は未確認です。Web 版は同じオリジンへ接続し、native の窓は接続先の既定が `http://127.0.0.1:18765` で、引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です
-- `deck-web`（Leptos の CSR の Web 画面）が入っています。単体テスト（186件）と WASM ビルド（CI でも確認）までで、実際のブラウザでの表示や実サービスとの接続は未確認です。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
-- `deck-service`（HTTP API の本体）が入っています。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本物の `gh` / `claude` / Slack への接続と、画面との組み合わせは未確認です。待ち受けは loopback と `100.64.0.0/10`（Tailscale が使う範囲。CGNAT と共用で、tailnet だけには限りません）のアドレスだけに制限しています。API のトークンは任意で、設定方法は「セキュリティの前提と API のトークン」を見てください
-- 本番の版の切り替え（`deck-entry` と `deploy/deckctl`）は、手元の一時フォルダで、偽の systemctl を相手に「待機の起動での確認 → 切り替え → 戻し」と、切り替えの間も入口への要求が失敗しないことまで確認しています。本物の systemd と本番での切り替えは未実施です
+- `deck-ui`（egui の閲覧窓口。Web（WASM）と native の窓（`deck-window`、feature `window`）の両方）が入っています。単体テストと WASM 向けのビルド確認までで、実画面での表示や実サービスとの接続は未確認です。Web 版は同じオリジンへ接続し、native の窓は接続先の既定が `http://127.0.0.1:18765` で、引数と環境変数 `PROJECT_DECK_URL` で変えられます。TLS は入れていないので HTTP 専用です
+- `deck-web`（Leptos の CSR の Web 画面）が入っています。単体テストと WASM ビルドを CI で確かめ、本番でサービスにつないで使っています。配信物は `crates/deck-web/build.sh` で作ります（書類のエディタ Monaco Editor はビルド時に取得し、取れない場合は簡易の編集欄になります）
+- `deck-service`（HTTP API の本体）が入っています。単体テストと、fake の取得元・保存先相手の API テストが通ることまで確認しています。本番で本物の `gh`・`claude` と画面につないで使っています。待ち受けは loopback と `100.64.0.0/10`（Tailscale が使う範囲。CGNAT と共用で、tailnet だけには限りません）のアドレスだけに制限しています。API のトークンは任意で、設定方法は「セキュリティの前提と API のトークン」を見てください
+- 本番の版の切り替え（`deck-entry` と `deploy/deckctl`）は、手元の一時フォルダで、偽の systemctl を相手に「待機の起動での確認 → 切り替え → 戻し」と、切り替えの間も入口への要求が失敗しないことまで確認しています。本番でも systemd のもとで切り替えと戻しに使っています
 
 ## 本番の版の切り替え
 
@@ -325,7 +385,8 @@ Web の画面（`/web/`）の `#/ideas/new` を開くと、Idea の画面が一�
 
 - ブランチは `main` / `develop` / 作業ブランチの3層です。作業ブランチは develop から切り、PR で develop へ入れます。develop で動作確認が取れたものを main へ上げます
 - フォーマットは rustfmt（設定はリポジトリ直下の `rustfmt.toml`）で統一し、CI でチェックします
-- CI（GitHub Actions）ではフォーマットチェック、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api・deck-pick・deck-web の WASM ビルド確認が走ります。フォーマットとテストが通らないと develop / main へは入れません
+- CI（GitHub Actions）ではフォーマットチェック、ドキュメントのビルド確認、Clippy、テスト、依存の脆弱性チェック、カバレッジ計測、deck-api・deck-pick・deck-ui・deck-web の WASM ビルド確認、Swift の型の照合と iPhone・Mac のアプリのビルドが走ります。必須のチェックが通らないと develop / main へは入れません。develop 向けの PR は、必須のチェックが通ると自動で merge されます
+- release のビルドは毎日1回、定期の CI で確かめます。Actions は commit の SHA に固定し、版の更新は Dependabot が PR で出します
 
 ```bash
 cargo fmt --all
