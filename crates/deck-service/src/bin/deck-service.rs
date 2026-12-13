@@ -107,6 +107,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     };
     let config = FileConfig::load(Path::new(path))?;
+    // Claude の利用枠の金額の単価（設定の隣の claude-prices.json）。読めなければ、確かめるときは断り、
+    // 起動するときは組み込みの単価で数える（金額の目安のために止めない）。
+    let claude_prices = match deck_service::load_claude_prices(Path::new(path)) {
+        Ok(prices) => prices,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!("deck-service: {error}（組み込みの単価で数える）");
+            Vec::new()
+        }
+    };
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -342,7 +352,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     service.enable_host_monitor(
         HostMonitor::system(config.pool_limits().max_live_processes)
-            .with_claude_prices(config.claude_prices()),
+            .with_claude_prices(claude_prices),
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;

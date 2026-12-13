@@ -1,7 +1,7 @@
 //! Claude のモデルごとの単価（#526）。使った量を金額の目安にするのに使う。
 //!
 //! 組み込みの表は Anthropic の公開価格（<https://platform.claude.com/docs/en/about-claude/pricing>、
-//! 2026-12-13 に読んだもの）。設定の `claude_prices` で、モデルごとに上書き・追加できる。
+//! 2026-12-13 に読んだもの）。設定の隣の `claude-prices.json` で、モデルごとに上書き・追加できる。
 //!
 //! - 単価は「1トークンあたりの 10億分の1ドル」で持つ。100万トークンあたり $0.01 も整数で表せる。
 //! - キャッシュの書き込みは5分と1時間で単価が違う。記録が分けていなければ5分として数える（ccusage と同じ）。
@@ -129,7 +129,7 @@ pub fn builtin() -> Vec<(&'static str, ModelPrice)> {
     ]
 }
 
-/// 設定で上書き・追加するモデルの単価（設定の `claude_prices`）。値は1トークンあたりの 10億分の1ドル
+/// 上書き・追加するモデルの単価（設定の隣の `claude-prices.json`）。値は1トークンあたりの 10億分の1ドル
 /// （[`per_mtok`] で 100万トークンあたりのドルから直す）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClaudePrice {

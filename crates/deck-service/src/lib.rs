@@ -58,6 +58,7 @@ pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
     FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
 };
+pub use config::{CLAUDE_PRICES_FILE, load_claude_prices};
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{
