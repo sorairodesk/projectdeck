@@ -1,5 +1,6 @@
-//! Idea から Issue を作る書き込み（`gh`）。呼んでよいのは deck-service だけで、利用者がボタンを
-//! 押したときだけ呼ぶ。書き込む先は、設定の企画のリポジトリと GitHub Projects に限る。
+//! Idea から Issue を作る書き込みと、Idea の保留・見送りのコメントとラベルの書き込み（`gh`）。呼んで
+//! よいのは deck-service だけで、利用者がボタンを押したときだけ呼ぶ。書き込む先は、設定の企画の
+//! リポジトリと GitHub Projects に限る。
 //!
 //! 値は引数として渡し、シェルを通さない。利用者の本文は `-f`（そのままの文字列）で渡す。`-F` は
 //! `@` で始まる値をファイル名として読むので使わない。
@@ -23,6 +24,19 @@ struct ApiIssue {
     body: Option<String>,
     /// PR も Issue の一覧に出る。
     pull_request: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiComment {
+    html_url: String,
+    created_at: String,
+}
+
+/// 書いたコメント。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostedComment {
+    pub url: String,
+    pub at: Timestamp,
 }
 
 pub struct GitHubIssueWriter {
@@ -139,6 +153,62 @@ impl GitHubIssueWriter {
         })
     }
 
+    /// 設定の企画のリポジトリか。ほかのリポジトリには書かない。
+    fn check_repo(&self, repo: &RepoRef) -> Result<(), SourceError> {
+        let configured = self.projects.iter().flat_map(|p| &p.repos).any(|known| {
+            known.owner.eq_ignore_ascii_case(&repo.owner)
+                && known.name.eq_ignore_ascii_case(&repo.name)
+        });
+        if configured {
+            Ok(())
+        } else {
+            Err(SourceError::Failed(format!(
+                "{}/{} は設定の企画のリポジトリではないので書かない",
+                repo.owner, repo.name
+            )))
+        }
+    }
+
+    /// Issue にコメントを書く（#163 の保留・見送り）。
+    pub fn comment(
+        &self,
+        repo: &RepoRef,
+        number: IssueNumber,
+        body: &str,
+    ) -> Result<PostedComment, SourceError> {
+        self.check_repo(repo)?;
+        let path = format!(
+            "repos/{}/{}/issues/{}/comments",
+            repo.owner, repo.name, number.0
+        );
+        let body = format!("body={body}");
+        let posted: ApiComment = self.gh(&repo.owner, &["api", &path, "-f", &body])?;
+        let at = Timestamp::parse_rfc3339(&posted.created_at).map_err(|error| {
+            SourceError::Failed(format!("書いたコメントの時刻を読めない: {error}"))
+        })?;
+        Ok(PostedComment {
+            url: posted.html_url,
+            at,
+        })
+    }
+
+    /// Issue にラベルを足す。付いていても失敗しない。ラベルがリポジトリになければ GitHub が作る。
+    pub fn add_label(
+        &self,
+        repo: &RepoRef,
+        number: IssueNumber,
+        label: &str,
+    ) -> Result<(), SourceError> {
+        self.check_repo(repo)?;
+        let path = format!(
+            "repos/{}/{}/issues/{}/labels",
+            repo.owner, repo.name, number.0
+        );
+        let label = format!("labels[]={label}");
+        let _: serde::de::IgnoredAny = self.gh(&repo.owner, &["api", &path, "-f", &label])?;
+        Ok(())
+    }
+
     /// 企画のボードがあれば、Issue を加えて Idea の列にする。何度呼んでも項目は増えない。
     pub fn put_in_idea_column(
         &self,
@@ -183,6 +253,70 @@ impl GitHubIssueWriter {
             ],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod comment_tests {
+    use deck_api::Column;
+
+    use super::*;
+    use crate::testing::FakeRunner;
+
+    fn writer(runner: FakeRunner) -> GitHubIssueWriter {
+        let config = ProjectConfig {
+            id: ProjectId("p".into()),
+            name: "P".into(),
+            column: Column::Todo,
+            priority: None,
+            tags: vec![],
+            repos: vec![RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            }],
+            board: None,
+        };
+        GitHubIssueWriter::with_runner(vec![config], Box::new(runner))
+    }
+
+    fn repo(name: &str) -> RepoRef {
+        RepoRef {
+            owner: "O".into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn comments_and_labels_go_only_to_configured_repositories() {
+        let runner = FakeRunner::default()
+            .ok(
+                "gh api repos/O/r/issues/3/comments -f body=<!-- deck-idea-decline -->\n@x 理由",
+                r#"{"html_url": "https://github.com/o/r/issues/3#issuecomment-1", "created_at": "2026-12-13T05:00:00Z"}"#,
+            )
+            .ok("gh api repos/O/r/issues/3/labels -f labels[]=見送り", "[]");
+        let writer = writer(runner);
+        let posted = writer
+            .comment(
+                &repo("r"),
+                IssueNumber(3),
+                "<!-- deck-idea-decline -->\n@x 理由",
+            )
+            .unwrap();
+        assert_eq!(posted.url, "https://github.com/o/r/issues/3#issuecomment-1");
+        assert_eq!(
+            posted.at,
+            Timestamp::parse_rfc3339("2026-12-13T05:00:00Z").unwrap()
+        );
+        writer
+            .add_label(&repo("r"), IssueNumber(3), "見送り")
+            .unwrap();
+        // 設定にないリポジトリには `gh` を呼ばずに断る（偽の `gh` は知らない行で止まる）。
+        assert!(writer.comment(&repo("other"), IssueNumber(3), "x").is_err());
+        assert!(
+            writer
+                .add_label(&repo("other"), IssueNumber(3), "x")
+                .is_err()
+        );
     }
 }
 

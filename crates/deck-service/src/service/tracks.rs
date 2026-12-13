@@ -17,6 +17,7 @@ use super::{
 
 mod done;
 mod progress;
+mod triage;
 
 pub(super) use done::finish_tracks;
 pub(in crate::service) use done::mark_manual_move;
@@ -369,6 +370,11 @@ fn github_items(track: &Track) -> Vec<GitHubItem> {
         .collect()
 }
 
+/// 見送りのラベルが付いた作業か（#163）。
+fn declined(work: &WorkSummary) -> bool {
+    work.tags.iter().any(|tag| tag.0 == IDEA_DECLINED_LABEL)
+}
+
 fn issue_of(work: &WorkSummary) -> GitHubItem {
     GitHubItem::new(work.work.repo.clone(), work.work.issue)
 }
@@ -436,6 +442,17 @@ pub(super) fn tracks_from_works(
         // 外の人が書いた Issue からは作らない。Idea に入れば bot が読むので、利用者が取り込むまで
         // 作業のままにする（#319、`docs/trust-model.md`）。
         if work.outside_author.is_some() {
+            continue;
+        }
+        // 見送った Issue（ラベル付き）からは作らない。見送りで Track をしまうので、作り直すと Idea に
+        // 戻ってしまう（#163）。ラベルを外せば、次の取得で作る。取得が見送りの前に読んだ古い値でも
+        // 戻さないよう、記録の作業も見る。
+        if declined(work)
+            || state
+                .works
+                .iter()
+                .any(|stored| stored.work == work.work && declined(stored))
+        {
             continue;
         }
         let index = tracks.len();

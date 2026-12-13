@@ -764,3 +764,102 @@ async fn the_sweep_finishes_a_track_whose_change_was_missed_but_not_one_moved_ou
     h.service.poll_works().unwrap();
     assert_eq!(card_of(&h.state().await, 2).track.column, Column::Done);
 }
+
+/// Idea の保留と見送り（#163）。Issue にコメントを書き、作業の写しをすぐ書き換える。見送りは Track を
+/// しまい、ラベルが付いている間は作り直さない。
+#[tokio::test]
+async fn ideas_are_held_until_a_date_or_declined_with_a_comment() {
+    let h = harness();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track;
+    let second = card_of(&state, 2).track;
+    let now = at(h.clock.0.load(Ordering::SeqCst));
+    let until = Timestamp::from_unix_secs(now.unix_secs() + 86_400).unwrap();
+
+    let hold = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until,
+            reason: Some("同期のあとで".into()),
+        }),
+        idempotency_key: IdempotencyKey("triage-1".into()),
+    };
+    let path = format!("/v2/tracks/{}/triage", first.id);
+    let held: Track = read(h.post(&path, &hold).await).await;
+    assert_eq!(held.archived_at, None);
+    {
+        let github = h.github.state();
+        assert_eq!(github.comments.len(), 1);
+        assert_eq!(github.comments[0].0, "repos/o/r/issues/1/comments");
+        assert_eq!(
+            github.comments[0].1,
+            format!("<!-- deck-idea-hold: until={until} -->\n\n同期のあとで")
+        );
+        assert!(github.labels.is_empty());
+    }
+    let state = h.state().await;
+    let card = card_of(&state, 1);
+    assert_eq!(
+        card.display.idea,
+        Some(CardIdea {
+            recommend: None,
+            held_until: Some(until),
+        })
+    );
+    // 同じ鍵の再送は書き直さない。
+    let again: Track = read(h.post(&path, &hold).await).await;
+    assert_eq!(again, held);
+    assert_eq!(h.github.state().comments.len(), 1);
+
+    // 過去の期限は断る。
+    let past = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until: now,
+            reason: None,
+        }),
+        idempotency_key: IdempotencyKey("triage-2".into()),
+    };
+    error(h.post(&path, &past).await, ApiErrorKind::Invalid).await;
+
+    // 見送りは Issue を閉じずにラベルを付け、Track をしまう。
+    let decline = TriageTrackRequest {
+        decision: TriageDecision::Decline(TriageDecline { reason: None }),
+        idempotency_key: IdempotencyKey("triage-3".into()),
+    };
+    let path = format!("/v2/tracks/{}/triage", second.id);
+    let declined: Track = read(h.post(&path, &decline).await).await;
+    assert!(declined.archived_at.is_some());
+    {
+        let github = h.github.state();
+        assert_eq!(github.comments[1].1, "<!-- deck-idea-decline -->");
+        assert_eq!(
+            github.labels,
+            [(
+                "repos/o/r/issues/2/labels".to_string(),
+                "見送り".to_string()
+            )]
+        );
+    }
+    let state = h.state().await;
+    assert!(state.tracks.iter().all(|card| card.track.id != second.id));
+    // GitHub が付けたラベルを読んでも、Track を作り直さない。
+    {
+        let mut works = h.works.lock().unwrap();
+        for work in works.works.iter_mut().filter(|w| w.work.issue.0 == 2) {
+            work.tags.push(Tag("見送り".into()));
+        }
+    }
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    assert_eq!(state.tracks.len(), 1);
+
+    // GitHub に書けなければ、記録を変えずに失敗を返す。
+    h.github.state().fail_comment = true;
+    let retry = TriageTrackRequest {
+        idempotency_key: IdempotencyKey("triage-4".into()),
+        ..hold
+    };
+    let rev = h.state().await.rev;
+    let path = format!("/v2/tracks/{}/triage", first.id);
+    error(h.post(&path, &retry).await, ApiErrorKind::Upstream).await;
+    assert_eq!(h.state().await.rev, rev);
+}

@@ -21,6 +21,13 @@ Issue が立っただけ、ラベルや Status を変えただけで、実装の
 
 GitHub Projects の Status は、Track の列を動かしません。
 
+## Idea の精査・保留・見送り（#163）
+
+- **精査：** Muse と bot が、Issue に `<!-- deck-idea-review: … -->` で始まるコメントを書きます。Deck が読むのは、Deck の GitHub アカウントが書いたコメントだけです（`deck-sources/src/github/triage.rs`、`docs/trust-model.md`）。
+- **保留：** Deck の操作（`POST /v2/tracks/{track}/triage`）で、Issue に期限と理由のコメントを書きます。Track は Idea のまま期限まで寝かせ、新しい精査や、印のないコメントが付けば戻ります。
+- **見送り：** 同じ操作で、Issue を閉じずに「見送り」ラベルとコメントを付け、Track をしまいます。ラベルが付いている間は Track を作り直さず、看板にも足しません。
+- GitHub に書けなければ、Deck の記録は変えずに失敗を返します。書けたら、作業の写しをすぐ書き換えます（`service/tracks/triage.rs`）。
+
 ## GitHub Projects との同期（`service/board_sync.rs`）
 
 - **新しい Issue：** Deck が初めて見た Issue の Track は Idea で始まります。GitHub の Status が Todo でも同じです。閉じた Issue だけ Done で始まります。

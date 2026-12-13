@@ -1,5 +1,6 @@
-//! 取得の adapter（GitHub、Claude Code、Slack。Orca は引き継ぎ用）。外へ書き込むのは [`GitHubIssueWriter`]（Idea の Issue 化）
-//! と [`BoardWriter`]（Track の列を GitHub Projects の Status へ）と [`MergeQueueGitHub`]（マージキュー）
+//! 取得の adapter（GitHub、Claude Code、Slack。Orca は引き継ぎ用）。外へ書き込むのは
+//! [`GitHubIssueWriter`]（Idea の Issue 化と、Idea の保留・見送りのコメントとラベル）と
+//! [`BoardWriter`]（Track の列を GitHub Projects の Status へ）と [`MergeQueueGitHub`]（マージキュー）
 //! だけで、呼ぶのは deck-service だけ。
 //!
 //! - GitHub: [`GitHubSource`]（`gh`）。GitHub Projects との同期は [`GitHubBoards`]。`gh` のアカウントは
@@ -34,7 +35,7 @@ pub use board::GitHubBoards;
 pub use claude::ClaudeAgentsSource;
 pub use command::{SystemRunner, stop_commands};
 pub use github::{GitHubBoard, GitHubSource, ProjectConfig};
-pub use issue_writer::GitHubIssueWriter;
+pub use issue_writer::{GitHubIssueWriter, PostedComment};
 pub use merge_queue::{
     BranchState, ChecksSummary, GitHubMergeQueue, MergeQueueGitHub, PrBranch, QueuePr,
     ReviewMaterial,
