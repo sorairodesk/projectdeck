@@ -141,6 +141,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         review_drafts: false,
         review_parallel: 3,
         catch_up: false,
+        dependency_labels: false,
     };
     edit(&mut config);
     let reviewer = FakePrReviewer::default();
@@ -724,6 +725,48 @@ fn auto_enqueue_without_review_keeps_held_prs_out_and_takes_priority_first() {
             "label #2 queue"
         ]
     );
+}
+
+#[test]
+fn dependabot_prs_get_one_size_label_and_are_never_enqueued() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.dependency_labels = true;
+    });
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| {
+        pr.author = "dependabot[bot]".into();
+        pr.head_branch = "dependabot/github_actions/actions-abc".into();
+        pr.title = "Bump the actions group with 2 updates".into();
+        pr.body = "Updates `actions/checkout` from 4.4.0 to 4.4.1\n\
+                   Updates `actions/labeler` from 5.0.0 to 5.1.0"
+            .into();
+    });
+    // 同じ名前でも、dependabot/ のブランチでなければ触らない。
+    h.open_pr(2);
+    set_pr(&h, 2, |pr| {
+        pr.author = "dependabot[bot]".into();
+        pr.head_branch = "feature/x".into();
+    });
+    h.external.lock().unwrap().extend([1, 2]);
+    h.tick();
+    assert_eq!(h.writes(), ["label #1 deps:minor"]);
+    // 付いていれば書き直さない。中身が変われば付け替える。
+    h.tick();
+    assert_eq!(h.writes().len(), 1);
+    set_pr(&h, 1, |pr| {
+        pr.body = "Updates `actions/checkout` from 4.4.0 to 5.0.0".into();
+    });
+    h.tick();
+    assert_eq!(
+        h.writes(),
+        [
+            "label #1 deps:minor",
+            "label #1 deps:major",
+            "unlabel #1 deps:minor"
+        ]
+    );
+    assert!(h.service.queue_entries().unwrap().is_empty());
 }
 
 #[test]
