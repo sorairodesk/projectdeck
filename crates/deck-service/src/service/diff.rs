@@ -126,7 +126,7 @@ impl Service {
 
     /// 起点の候補。セッションが紐づく Issue のリポジトリの、作業の PR が merge される先（マージキューの
     /// `base` と設定の起点）を先に置く。
-    fn diff_bases(&self, id: &SessionId, places: &DiffPlaces) -> Vec<String> {
+    pub(super) fn diff_bases(&self, id: &SessionId, places: &DiffPlaces) -> Vec<String> {
         let mut bases = Vec::new();
         let repos: Vec<RepoRef> = lock(&self.inner)
             .store

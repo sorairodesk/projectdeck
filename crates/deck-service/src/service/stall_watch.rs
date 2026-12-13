@@ -1131,8 +1131,8 @@ impl Service {
         }
     }
 
-    /// 止まりが解けた判断待ちを失効させる。
-    fn close_stall(&self, id: &AttentionId, now: Timestamp) {
+    /// 止まり（やぶつかり）が解けた判断待ちを失効させる。
+    pub(super) fn close_stall(&self, id: &AttentionId, now: Timestamp) {
         let resolved = AttentionResolved {
             id: id.clone(),
             status: AttentionStatus::Dismissed,

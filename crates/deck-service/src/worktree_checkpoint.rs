@@ -64,6 +64,8 @@ const MAX_LISTED_REFS: usize = deck_api::MAX_CHECKPOINTS_PER_SESSION as usize + 
 const MARKER: &str = "Deck-Checkpoint: 1";
 /// コミットのメッセージの件名の頭（ref を読むときに、Deck のチェックポイントでないものを先に除く）。
 const SUBJECT: &str = "Deck のチェックポイント: ";
+/// 今の状態のコミット（[`state_commit`]。ref に置かない）のメッセージ。
+const STATE_SUBJECT: &str = "Deck が重なりを確かめるための、作業フォルダの今の状態";
 /// コミットの名前の人（利用者の設定は読まないので、決まった値を渡す）。
 const IDENTITY: [&str; 4] = [
     "-c",
@@ -828,6 +830,33 @@ pub(crate) fn create_with(
     let (_temp, index) = temp_index()?;
     let tree = snapshot(&git, dir, &index)?;
     record(&git, session, &tree, &head, meta, keep, None)
+}
+
+/// 今の worktree の状態（まだコミットしていない変更と、git が無視しない追跡していないファイルを含む）を、
+/// `HEAD` を親にしたコミットにする。ref には置かない（オブジェクトだけを積み、利用者の索引・`HEAD`・
+/// ブランチに触らない）。並列の作業がぶつかるかを確かめるため（`worktree_overlap.rs`）。
+pub(crate) fn state_commit(dir: &Path) -> Result<String, CheckpointError> {
+    let git = checkpoint_git(dir, &UserExcludes::from_env())?;
+    let head = head(&git)?;
+    let (_temp, index) = temp_index()?;
+    let tree = snapshot(&git, dir, &index)?;
+    let mut args: Vec<&str> = IDENTITY.to_vec();
+    args.extend([
+        "-c",
+        "commit.gpgSign=false",
+        "commit-tree",
+        "--no-gpg-sign",
+        "-p",
+        &head,
+        "-m",
+        STATE_SUBJECT,
+        &tree,
+    ]);
+    let commit = git.text(&args)?.trim().to_string();
+    if !is_sha(&commit) {
+        return Err(CheckpointError::git(format!("git commit-tree: {commit:?}")));
+    }
+    Ok(commit)
 }
 
 /// チェックポイントの一覧（番号の大きい順）。ref とコミットのメッセージだけを読み、worktree は

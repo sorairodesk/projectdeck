@@ -45,6 +45,7 @@ mod web;
 mod workspace;
 mod worktree_checkpoint;
 mod worktree_diff;
+mod worktree_overlap;
 
 pub use agent_config::{
     AgentPlugins, AgentRepoConfig, AgentSkills, ResolvedPlugins, ResolvedReview, UsedAgentConfig,

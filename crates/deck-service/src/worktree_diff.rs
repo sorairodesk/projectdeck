@@ -320,15 +320,15 @@ pub(crate) fn prepare(dir: &Path, deadline: Instant) -> Result<Prepared<'_>, Rea
 }
 
 /// 選んだ起点。
-struct Picked {
+pub(crate) struct Picked {
     /// 見せる名前（`origin/HEAD` は指している先の名前）。
-    shown: String,
-    merge_base: String,
+    pub shown: String,
+    pub merge_base: String,
 }
 
 /// 起点の候補のうち、ある（`refs/remotes/` の）もので、`HEAD` に一番近いものを選ぶ。近さは、`HEAD` に
 /// あって候補に無いコミットの数（分かれ目から `HEAD` までの数）。同じなら `bases` の先のもの。
-fn pick_base(git: &Git<'_>, bases: &[String]) -> Result<Option<Picked>, ReadError> {
+pub(crate) fn pick_base(git: &Git<'_>, bases: &[String]) -> Result<Option<Picked>, ReadError> {
     let refs = git.run(&[
         "for-each-ref",
         "--format=%(refname)%00%(objectname)%00%(symref)",
@@ -1088,7 +1088,7 @@ fn command() -> Command {
 }
 
 /// 入っている `git` の版（主, 副）。プロセスで1回だけ読む。読めなければ `None`（古いものとして扱う）。
-fn git_version() -> Option<(u32, u32)> {
+pub(crate) fn git_version() -> Option<(u32, u32)> {
     static VERSION: OnceLock<Option<(u32, u32)>> = OnceLock::new();
     *VERSION.get_or_init(|| {
         let mut command = command();
