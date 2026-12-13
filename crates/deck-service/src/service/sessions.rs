@@ -453,6 +453,13 @@ impl Service {
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
         }
+        // 作業用の worktree に記録したポートの帯と DB 名（#94、`workspace/slots.rs`）。
+        if spec.remote.is_none()
+            && spec.role == SessionRole::Work
+            && let Some(slot) = crate::workspace::slot_of(&spec.cwd)
+        {
+            spec.env.extend(slot.env());
+        }
         // チェックポイントへ戻している worktree では起こさない（fork は元と同じフォルダで動く）。
         if spec.remote.is_none() {
             self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
