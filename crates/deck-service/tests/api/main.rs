@@ -17,6 +17,7 @@ mod limits;
 mod mcp_usage;
 mod merge_queue;
 mod overnight;
+mod perf;
 mod projects;
 mod reports;
 mod risk;
