@@ -14,15 +14,20 @@
 //!   Deck の名義で立てた Issue に Idea の精査を書く：許可する。
 //! - 再起動のあとの再開：再開する（セッションへの知らせは「おやすみモードで再開した」と書く）。
 //!
-//! ほかは決めない（分からないものも決めない）。dot・クラウドの質問は、「やり直せる」の印を
-//! `ask_user` に足すまで決めない。
+//! - dot・クラウドのエージェントの質問のうち、頼んだ側が「やり直せる」の印（`ask_user` の
+//!   `reversible`）を付けた、推す案のある選択肢の問い：推す案を選ぶ。
+//!
+//! ほかは決めない（分からないものも決めない）。
+
+use std::collections::HashSet;
 
 use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{CoordinatorRecord, StoredState};
 
+use super::cloud::is_cloud_ask;
 use super::dot_writes::{DotWrite, adopted_work, same_repo};
-use super::{Service, is_dot_write, lock, merge_queue, restart_permission};
+use super::{Service, is_dot_ask, is_dot_write, lock, merge_queue, restart_permission};
 
 /// おやすみモードで答えるときの再送の鍵の頭。判断待ちごとに1つ。
 const OVERNIGHT_KEY_PREFIX: &str = "deck-overnight:";
@@ -51,9 +56,11 @@ impl Service {
                 return;
             }
         };
+        let decided = self.overnight_decided_ids();
         let seen = Seen {
             state: &state,
             dots: &dots,
+            decided: &decided,
         };
         for item in &state.open_attention {
             // 答えたものは、閉じる出来事が届く前でも二度は答えない。答えられなかったものも、同じ夜には
@@ -116,10 +123,127 @@ impl Service {
     }
 }
 
+/// おやすみモードで Deck が決めた判断 `item` の戻し方（朝のまとめの `undo`）。書けなければ `None`。
+pub(super) fn undo_hint(item: &AttentionItem, state: &StoredState) -> Option<String> {
+    let track_title = |id: &TrackId| {
+        state
+            .tracks
+            .iter()
+            .find(|t| &t.id == id)
+            .map(|t| t.title.clone())
+    };
+    if restart_permission::is_restart_ask(&item.id) {
+        return Some(
+            "再開したセッションは、いらなければ止めてください。止めても、それまでの作業はブランチに残ります。"
+                .into(),
+        );
+    }
+    if is_dot_ask(&item.id) {
+        return Some(
+            "dot に、選んだ案を取り消して別の案で進めるよう伝えてください（dot はやり直せる問いとして出しています）。"
+                .into(),
+        );
+    }
+    if is_cloud_ask(&item.id) {
+        return Some(
+            "クラウドのエージェントに、選んだ案を取り消して別の案で進めるよう伝えてください（やり直せる問いとして出しています）。"
+                .into(),
+        );
+    }
+    if is_dot_write(&item.id) {
+        let preview = &item.permission.as_ref()?.input_preview;
+        let write: DotWrite = serde_json::from_str(preview).ok()?;
+        return Some(match write {
+            DotWrite::CreateTrack { title, .. } => format!(
+                "Track「{title}」は Idea の列に作っただけで、bot は拾いません。いらなければ、つないだ Issue を見送りにしてください（Issue がなければ Done に動かします。Done は終わった扱いになり、この Track を待っている Track が動き出すことがあります）。"
+            ),
+            DotWrite::MoveTrack {
+                title, from, to, ..
+            } => format!(
+                "Track「{title}」を{}から{}に動かしました。戻すなら{}に動かしてください。",
+                column_name(from),
+                column_name(to),
+                column_name(from)
+            ),
+            DotWrite::StartSession { track, .. } => format!(
+                "Track「{}」の作業を始めました。いらなければ作業のセッションを止め、できた PR があれば閉じてください。",
+                track_title(&track).unwrap_or_else(|| track.0.clone())
+            ),
+            DotWrite::SendMessage { session, .. } => format!(
+                "作業のセッション{}に dot の指示を送りました。取り消すなら、そのセッションに前の指示に戻るよう伝えてください。",
+                session_label(&session, state)
+            ),
+            DotWrite::CreateIssue { title, .. } => format!(
+                "Issue「{title}」を立てました。いらなければ GitHub で閉じてください（立てたときの通知はもう届いています。Track につないだ Issue を閉じると、Track が Done に動くことがあります）。"
+            ),
+            DotWrite::ReviewIdea { issues, .. } => format!(
+                "Idea の精査のコメントを {} 件の Issue に書きました。勧めに従う必要はなく、いらなければ GitHub でコメントを消してください。",
+                issues.len()
+            ),
+            DotWrite::EnqueuePr { .. } => return None,
+        });
+    }
+    if item.id.0.starts_with(PERMISSION_PREFIX) {
+        let tool = item
+            .permission
+            .as_ref()
+            .map_or("操作", |p| p.tool_name.as_str());
+        return Some(match item.risk {
+            Some(RiskTier::Read) => format!("読み取り（{tool}）だけなので、戻すものはありません。"),
+            _ => format!(
+                "作業のセッションの {tool} を1回だけ許可しました。コミット前の変更は git restore で捨て、コミットや push のあとは、その作業のブランチで git revert で戻せます。"
+            ),
+        });
+    }
+    None
+}
+
+/// 作業のセッションの、利用者が読む呼び名（「「名前」」か、つないだ Track の名前。なければ ID）。
+fn session_label(session: &SessionId, state: &StoredState) -> String {
+    let named = state
+        .sessions
+        .iter()
+        .find(|s| &s.id == session)
+        .and_then(|s| s.name.clone());
+    let track = || {
+        state.bindings.iter().find_map(|b| match &b.target {
+            BindingTarget::Track(id) if &b.session == session => state
+                .tracks
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| format!("（Track「{}」）", t.title)),
+            _ => None,
+        })
+    };
+    named
+        .map(|name| format!("「{name}」"))
+        .or_else(track)
+        .unwrap_or_else(|| format!(" {session} "))
+}
+
+/// 列の名前（利用者が読む文）。
+fn column_name(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "Idea",
+        Column::Todo => "Todo",
+        Column::InProgress => "作業中",
+        Column::Preview => "Preview",
+        Column::Done => "Done",
+    }
+}
+
 /// 決めるのに読むもの。
 struct Seen<'a> {
     state: &'a StoredState,
     dots: &'a [CoordinatorRecord],
+    /// おやすみモードで Deck が答えた判断待ち（今の夜と最後の夜の分）。
+    decided: &'a HashSet<AttentionId>,
+}
+
+impl Seen<'_> {
+    fn decided(&self, id: &AttentionId) -> bool {
+        self.decided.contains(id)
+    }
 }
 
 /// 表で「決める」判断待ちへの答え。決めないものは `None`。
@@ -134,6 +258,26 @@ fn overnight_answer(item: &AttentionItem, seen: &Seen) -> Option<AttentionAnswer
         return (!reissued && item.options.len() == restart_permission::OPTIONS.len()).then(|| {
             AttentionAnswer::Choice(ChoiceAnswer {
                 indexes: vec![0],
+                edits: None,
+            })
+        });
+    }
+    // dot とクラウドのエージェントの質問は、頼んだ側が「やり直せる」の印（`ask_user` の `reversible`）を
+    // 付けた、推す案のある選択肢の問いだけ、推す案で答える。
+    if is_dot_ask(&item.id) || is_cloud_ask(&item.id) {
+        // 夜に答えた問いを出し直したものには答えない（不具合で出し直し続ける dot を、見回りのたびに
+        // 起こし続けないように）。
+        if item.replaces.as_ref().is_some_and(|old| seen.decided(old)) {
+            return None;
+        }
+        let recommended = item.recommended?;
+        let marked = item.risk == Some(RiskTier::ReversibleWrite);
+        return (marked
+            && item.kind == AttentionKind::Decision
+            && (recommended as usize) < item.options.len())
+        .then(|| {
+            AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![recommended],
                 edits: None,
             })
         });
@@ -419,9 +563,11 @@ mod tests {
 
     fn decides(item: &AttentionItem) -> bool {
         let (state, dots) = (state(), dots());
+        let decided = HashSet::new();
         let seen = Seen {
             state: &state,
             dots: &dots,
+            decided: &decided,
         };
         overnight_answer(item, &seen).is_some()
     }
@@ -449,9 +595,11 @@ mod tests {
         assert!(!decides(&other), "MCP 窓口の接続は決めない");
 
         let (state, dots) = (state(), dots());
+        let decided = HashSet::new();
         let seen = Seen {
             state: &state,
             dots: &dots,
+            decided: &decided,
         };
         let Some(AttentionAnswer::Allow(allow)) = overnight_answer(&read, &seen) else {
             panic!("許可する");
@@ -553,6 +701,78 @@ mod tests {
         let mut question = item("dot-ask:1", AttentionKind::Decision);
         question.options = vec!["A".into(), "B".into()];
         question.recommended = Some(0);
-        assert!(!decides(&question), "印を足すまで質問には答えない");
+        assert!(!decides(&question), "印のない質問には答えない");
+    }
+
+    #[test]
+    fn only_asks_marked_reversible_with_a_recommendation_are_decided() {
+        let mut marked = item("dot-ask:c:1", AttentionKind::Decision);
+        marked.options = vec!["A".into(), "B".into()];
+        marked.recommended = Some(1);
+        marked.risk = Some(RiskTier::ReversibleWrite);
+        let mut cloud = marked.clone();
+        cloud.id = AttentionId("cloud-ask:t:1".into());
+        let mut unmarked = marked.clone();
+        unmarked.risk = None;
+        let mut not_reversible = marked.clone();
+        not_reversible.risk = Some(RiskTier::Irreversible);
+        let mut no_pick = marked.clone();
+        no_pick.recommended = None;
+        let mut free = marked.clone();
+        free.kind = AttentionKind::Question;
+        free.options = vec![];
+        free.recommended = None;
+        let mut other = marked.clone();
+        other.id = AttentionId("dot-go:c:1".into());
+        assert!(decides(&marked));
+        assert!(decides(&cloud));
+        for waits in [&unmarked, &not_reversible, &no_pick, &free, &other] {
+            assert!(!decides(waits), "{}", waits.id);
+        }
+        let (state, dots) = (state(), dots());
+        let decided = HashSet::new();
+        let seen = Seen {
+            state: &state,
+            dots: &dots,
+            decided: &decided,
+        };
+        let Some(AttentionAnswer::Choice(choice)) = overnight_answer(&marked, &seen) else {
+            panic!("推す案を選ぶ");
+        };
+        assert_eq!(choice.indexes, [1]);
+
+        // 夜に答えた問いを出し直したものには答えない。
+        let mut again = marked.clone();
+        again.id = AttentionId("dot-ask:c:2".into());
+        again.replaces = Some(marked.id.clone());
+        let decided = HashSet::from([marked.id.clone()]);
+        let seen = Seen {
+            state: &state,
+            dots: &dots,
+            decided: &decided,
+        };
+        assert!(overnight_answer(&again, &seen).is_none());
+    }
+
+    #[test]
+    fn the_morning_summary_says_how_to_undo_each_decision() {
+        let state = state();
+        let moved = dot_write(json!({"op": "move_track", "project": "p", "track": "wip",
+            "title": "画面", "from": "in_progress", "to": "preview"}));
+        let how = undo_hint(&moved, &state).unwrap();
+        assert!(how.contains("作業中に動かして"), "{how}");
+        let mut read = item("permission:s:1", AttentionKind::Permission);
+        read.risk = Some(RiskTier::Read);
+        assert!(
+            undo_hint(&read, &state)
+                .unwrap()
+                .contains("戻すものはありません")
+        );
+        let mut write = read.clone();
+        write.risk = Some(RiskTier::ReversibleWrite);
+        assert!(undo_hint(&write, &state).unwrap().contains("revert"));
+        let enqueue = dot_write(json!({"op": "enqueue_pr", "project": "p",
+            "pr": issue(1), "requested_by": "c"}));
+        assert_eq!(undo_hint(&enqueue, &state), None, "決めないものは書かない");
     }
 }

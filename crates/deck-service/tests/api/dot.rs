@@ -4258,3 +4258,132 @@ async fn a_restart_records_how_each_worker_was_handled() {
         .unwrap();
     assert_eq!(listed["restart_handling"]["action"], "dot_notified");
 }
+
+#[tokio::test]
+async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_option() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let now = h.service.overnight();
+    assert!(now.active.is_none());
+    let marked = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"], "recommended": 1,
+            "reversible": true,
+        }),
+    )
+    .await;
+    let unmarked = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "どちらで出しますか", "options": ["A 案", "B 案"], "recommended": 0,
+        }),
+    )
+    .await;
+    let not_reversible = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "外に送りますか", "options": ["送る", "送らない"], "recommended": 0,
+            "reversible": false,
+        }),
+    )
+    .await;
+    let free = written(
+        &app,
+        "ask_user",
+        serde_json::json!({ "question": "名前は何にしますか", "reversible": true }),
+    )
+    .await;
+    let state = h.state().await;
+    let risk = |asked: &serde_json::Value| {
+        state
+            .attention
+            .iter()
+            .find(|a| a.id == asked_id(asked))
+            .unwrap()
+            .risk
+    };
+    assert_eq!(risk(&marked), Some(RiskTier::ReversibleWrite));
+    assert_eq!(risk(&unmarked), None);
+    assert_eq!(risk(&not_reversible), Some(RiskTier::Irreversible));
+
+    // 夜の前は答えない。
+    h.advance(20);
+    assert!(answer_notices(&h).is_empty());
+
+    let until = at(h.clock.now().unix_secs() + 8 * 3600);
+    h.service
+        .set_overnight(SetOvernightRequest {
+            on: true,
+            until: Some(until),
+        })
+        .unwrap();
+    h.advance(20);
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("選んだもの: B 案"), "{told:?}");
+    assert!(told[0].contains("おやすみモード"), "{told:?}");
+    let open: Vec<AttentionId> = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert!(!open.contains(&asked_id(&marked)));
+    for waits in [&unmarked, &not_reversible, &free] {
+        assert!(open.contains(&asked_id(waits)), "{waits}");
+    }
+
+    h.advance(20);
+    h.service
+        .set_overnight(SetOvernightRequest {
+            on: false,
+            until: None,
+        })
+        .unwrap();
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    let decided: Vec<_> = summary.decided.iter().map(|a| a.id.clone()).collect();
+    assert_eq!(decided, [asked_id(&marked)]);
+    assert_eq!(summary.undo.len(), 1);
+    assert_eq!(summary.undo[0].attention, asked_id(&marked));
+    assert!(
+        summary.undo[0].how.contains("dot"),
+        "{}",
+        summary.undo[0].how
+    );
+}
+
+#[tokio::test]
+async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = async |reversible: bool, recommended: u32| {
+        let asked = written(
+            &app,
+            "ask_user",
+            serde_json::json!({
+                "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"],
+                "recommended": recommended, "reversible": reversible,
+            }),
+        )
+        .await;
+        asked_id(&asked)
+    };
+    let first = ask(true, 0).await;
+    assert_eq!(ask(true, 0).await, first, "同じなら増やさない");
+    let not_reversible = ask(false, 0).await;
+    assert_ne!(not_reversible, first, "印を変えたら出し直す");
+    let other_pick = ask(false, 1).await;
+    assert_ne!(other_pick, not_reversible, "推す案を変えたら出し直す");
+    let open: Vec<_> = h.state().await.attention.into_iter().collect();
+    let asks: Vec<_> = open
+        .iter()
+        .filter(|a| a.ask == "どちらの書き方にしますか")
+        .collect();
+    assert_eq!(asks.len(), 1, "前の問いは失効させる");
+    assert_eq!(asks[0].id, other_pick);
+    assert_eq!(asks[0].risk, Some(RiskTier::Irreversible));
+    assert_eq!(asks[0].replaces.as_ref(), Some(&not_reversible));
+}

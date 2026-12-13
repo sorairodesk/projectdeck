@@ -16,7 +16,8 @@ pub const ATTENTION_STATS_PATH: &str = "/v2/attention-stats";
 
 /// 操作のリスクの段階。
 ///
-/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。
+/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と
+/// クラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。
 #[typeshare]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
