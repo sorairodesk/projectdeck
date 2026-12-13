@@ -496,6 +496,7 @@ mod tests {
             live_processes: 0,
             max_live_processes: None,
             note: None,
+            claude_usage: None,
         }
     }
 

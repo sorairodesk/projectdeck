@@ -1687,6 +1687,87 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// トークンの内訳。
+public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
+	public let input: Int64
+	public let output: Int64
+	/// キャッシュに書いた分。
+	public let cache_creation: Int64
+	/// キャッシュから読んだ分。
+	public let cache_read: Int64
+
+	public init(input: Int64, output: Int64, cache_creation: Int64, cache_read: Int64) {
+		self.input = input
+		self.output = output
+		self.cache_creation = cache_creation
+		self.cache_read = cache_read
+	}
+}
+
+/// 5時間のブロック1つ。
+public struct ClaudeUsageBlock: Codable, Sendable, Equatable, Hashable {
+	/// 始まり（最初の使用を UTC の「時」に切り下げた時刻）。
+	public let started_at: Date
+	/// 終わり（始まりの5時間後）。
+	public let ends_at: Date
+	/// ブロックの中の最初の使用。
+	public let first_used_at: Date
+	/// ブロックの中の最後の使用。
+	public let last_used_at: Date
+	public let tokens: ClaudeTokens
+	/// 数えた応答の数。
+	public let requests: UInt32
+	/// 使ったモデル（記録の名前のまま、名前の順）。
+	public let models: [String]
+	/// 1分あたりの合計のトークン（最初と最後の使用の間で割る）。いまのブロックで、使用が2回以上
+	/// あって時刻がずれているときだけ入れる。
+	public let tokens_per_minute: Int64?
+	/// 今の速さが続いたら、ブロックの終わりまでに使う合計のトークン（見込み）。
+	/// `tokens_per_minute` があるときだけ入れる。
+	public let projected_tokens: Int64?
+
+	public init(started_at: Date, ends_at: Date, first_used_at: Date, last_used_at: Date, tokens: ClaudeTokens, requests: UInt32, models: [String], tokens_per_minute: Int64?, projected_tokens: Int64?) {
+		self.started_at = started_at
+		self.ends_at = ends_at
+		self.first_used_at = first_used_at
+		self.last_used_at = last_used_at
+		self.tokens = tokens
+		self.requests = requests
+		self.models = models
+		self.tokens_per_minute = tokens_per_minute
+		self.projected_tokens = projected_tokens
+	}
+}
+
+/// Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。
+/// 
+/// Claude Code の会話の記録（JSONL）にある応答ごとのトークン数を、ccusage の `blocks` と同じ決まりで
+/// 5時間のブロックに分けて数える。
+/// 
+/// - ブロックは、最初の使用の時刻を UTC の「時」に切り下げたところから5時間。終わった後か、前の使用から
+/// 5時間あいた後の最初の使用で、次のブロックが始まる。
+/// - 利用枠はアカウントごとだが、数えるのはこの PC の記録だけ（ほかの PC や claude.ai の分は入らない）。
+/// - Anthropic は上限の数を出していないので、終わったブロックのうち最も多く使った量を目安にする。
+/// - トークン数は 5 時間で `u32` を超えうるので、[`UsageTotal`](crate::UsageTotal) と同じく `i64` を
+/// 54 ビットの範囲（`I54`）として書き出す。
+public struct ClaudeUsage: Codable, Sendable, Equatable, Hashable {
+	/// 数えた範囲の始まり。これより前の記録は読まない。
+	public let counted_since: Date
+	/// いまのブロック。直近の5時間に使っていなければ省く。
+	public let current: ClaudeUsageBlock?
+	/// 数えた範囲の終わったブロック。新しい順。
+	public let finished: [ClaudeUsageBlock]
+	/// 終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。終わったブロックがなければ省く。
+	public let largest_finished_tokens: Int64?
+
+	public init(counted_since: Date, current: ClaudeUsageBlock?, finished: [ClaudeUsageBlock], largest_finished_tokens: Int64?) {
+		self.counted_since = counted_since
+		self.current = current
+		self.finished = finished
+		self.largest_finished_tokens = largest_finished_tokens
+	}
+}
+
 /// 下書きを確認済みにするときのリクエスト本文（`POST /v2/thread-posts/{post}/draft/confirm`）。
 /// 今の下書きの文と一致するときだけ確認済みにする。
 public struct ConfirmDraftRequest: Codable, Sendable, Equatable, Hashable {
@@ -3620,8 +3701,10 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 	public let max_live_processes: UInt32?
 	/// 測れなかったものの説明（Linux 以外で動かしたときなど）。なければ省く。
 	public let note: String?
+	/// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
+	public let claude_usage: ClaudeUsage?
 
-	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?) {
+	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?) {
 		self.generated_at = generated_at
 		self.host = host
 		self.host_name = host_name
@@ -3633,6 +3716,7 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 		self.live_processes = live_processes
 		self.max_live_processes = max_live_processes
 		self.note = note
+		self.claude_usage = claude_usage
 	}
 }
 

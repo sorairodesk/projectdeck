@@ -243,6 +243,30 @@ async fn host_status_lists_deck_sessions_with_their_processes() {
 }
 
 #[tokio::test]
+async fn host_status_carries_claude_usage_when_logs_folder_exists() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("projects")).unwrap();
+    h.service
+        .enable_host_monitor(
+            HostMonitor::new(
+                Box::new(FixedProbe(vec![proc_row(42, 1, "deck-service", 10)])),
+                None,
+            )
+            .with_service_pid(42)
+            .with_claude_usage_roots(vec![dir.path().join("projects")]),
+        )
+        .unwrap();
+    let status: HostStatus = read(h.get("/v2/host-status").await).await;
+    let usage = status
+        .claude_usage
+        .expect("記録の置き場があれば利用枠を返す");
+    assert!(usage.current.is_none());
+    assert!(usage.finished.is_empty());
+    assert_eq!(usage.largest_finished_tokens, None);
+}
+
+#[tokio::test]
 async fn host_capacity_lists_each_host_with_its_work_sessions_and_project_pools() {
     let h = harness_full(MemoryStore::default(), None, true, None, devices());
     h.service.poll_works().unwrap();
