@@ -237,7 +237,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mcp_url = format!("{mcp_base}/mcp");
     let dots = config.dot_settings(Path::new(&home), Some(mcp_url));
     // Claude Code 自身のトレース（#524）も、このPCの中だけで受ける。鍵の秘密は起動ごとに作る。
-    let traces = if config.agent_traces() {
+    let traces = if deck_service::agent_traces_enabled(Path::new(path)) {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let export = TraceExport {
             endpoint: format!(

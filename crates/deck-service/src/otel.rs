@@ -17,9 +17,14 @@
 //!   セッションの ID（`session.id`）が違うスパンは読まない（[`parse_traces`]）。
 //!
 //! 中身（プロンプト、コマンド、出力）は Claude Code が既定で伏せており、こちらも読まない。
+//!
+//! 既定で受ける。止めるときは、設定のファイルの隣に空のファイル [`AGENT_TRACES_OFF_FILE`] を置く。
+//! 設定の欄にしないのは、前の版が設定の知らない欄を受け付けない（`deny_unknown_fields`）ため。
+//! 別のファイルなら、置いたままでも前の版に戻せる（前の版はこのファイルを読まない）。
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,6 +88,15 @@ fn trim<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, at: impl Fn
     for (_, key) in keys.into_iter().take(map.len() - PENDING_MAX) {
         map.remove(&key);
     }
+}
+
+/// 設定のファイルの隣にあれば、Claude Code 自身のトレースを受けない（`claude` に送り先を渡さない）。
+pub const AGENT_TRACES_OFF_FILE: &str = "agent-traces-off";
+
+/// Claude Code 自身のトレースを受けるか。設定のファイル（`config_path`）の隣に
+/// [`AGENT_TRACES_OFF_FILE`] がなければ受ける。
+pub fn agent_traces_enabled(config_path: &Path) -> bool {
+    !config_path.with_file_name(AGENT_TRACES_OFF_FILE).exists()
 }
 
 /// 鍵の秘密を作る。サービスを起動するたびに作り直す。
@@ -440,6 +454,15 @@ mod tests {
             matching_llm(&[a, detailed], &taken, &call(Some(opus), false, None)),
             None
         );
+    }
+
+    #[test]
+    fn a_file_next_to_the_config_turns_traces_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        assert!(agent_traces_enabled(&config));
+        std::fs::write(dir.path().join(AGENT_TRACES_OFF_FILE), "").unwrap();
+        assert!(!agent_traces_enabled(&config));
     }
 
     #[test]
