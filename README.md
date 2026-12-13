@@ -67,6 +67,8 @@ flowchart TD
   web[deck-web] --> pick[deck-pick]
   store & sources & agent & web & pick & ui[deck-ui] & cli[deck-cli] --> api[deck-api]
   entry[deck-entry]
+  eval[deck-eval] --> service
+  eval --> agent
 ```
 
 | crate | 役割 |
@@ -81,6 +83,7 @@ flowchart TD
 | `deck-cli` | サービスの API を呼ぶ CLI |
 | `deck-pick` | 画面の要素を選んで修正の指示を出す部品 |
 | `deck-entry` | 決まったポートで待ち受け、今の版の deck-service へ中継する入口。ほかの crate に頼らない |
+| `deck-eval` | ハーネスやモデルを変えたときに、同じ課題を回して前回と比べる（[docs/evals.md](docs/evals.md)） |
 
 iPhone・Mac のアプリは `apps/apple` にあります（[apps/apple/README.md](apps/apple/README.md)）。Swift の API の型は deck-api の型から生成します。生成物（JSON Schema は `schema/api/`、見本 JSON は `tests/fixtures/api/`）は `DECK_API_BLESS=1 cargo test -p deck-api --test conformance` で作り直します。
 
@@ -91,7 +94,7 @@ iPhone・Mac のアプリは `apps/apple` にあります（[apps/apple/README.m
 - [セキュリティの前提と API のトークン](#セキュリティの前提と-api-のトークン)
 - [スマホのホーム画面から Idea を残す](#スマホのホーム画面から-idea-を残す)
 - [確認済みの範囲](#確認済みの範囲)、[本番の版の切り替え](#本番の版の切り替え)、[開発の進め方](#開発の進め方)
-- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)
+- docs：[GitHub との分担](docs/github.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[ハーネスの回帰の比べ](docs/evals.md)
 
 ## 設定
 
