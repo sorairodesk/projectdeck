@@ -1,0 +1,360 @@
+//! Track の状態の確認（`track list`・`track show`、#267）。看板を開かずに、どの Track がどの列に
+//! あり、判断待ちや PR がどうなっているかをターミナルで見る。`GET /v2/state` の看板のカードを読む
+//! だけで、Track は動かさない（動かすのは画面か `board take`）。
+
+use deck_api::{Column, StateRoute, StateSnapshot, TrackCard, TrackId};
+
+use crate::board::{column_from, column_name, endpoint};
+use crate::http::get_json;
+use crate::{CliError, Endpoint, args};
+
+pub const TRACK_USAGE: &str =
+    "deck-cli track list [--project <企画のID>] [--column <列>] [--json] [--server <URL>]
+    列は idea todo in_progress preview done all。--column を省くと done 以外の列。
+
+deck-cli track show --id <Track の ID> [--json] [--server <URL>]
+    --json は、一覧なら看板のカードの JSON の配列を、show ならカード1つの JSON を出す。";
+
+/// `track list` で見る列。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnFilter {
+    /// done 以外（既定）。終わった Track は増える一方なので、指定したときだけ出す。
+    Open,
+    Only(Column),
+    All,
+}
+
+/// `track list` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackListCommand {
+    pub server: Endpoint,
+    pub project: Option<String>,
+    pub column: ColumnFilter,
+    pub json: bool,
+}
+
+/// `track show` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackShowCommand {
+    pub server: Endpoint,
+    pub id: TrackId,
+    pub json: bool,
+}
+
+pub enum TrackCommand {
+    List(TrackListCommand),
+    Show(TrackShowCommand),
+}
+
+pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackCommand, CliError> {
+    let usage = |message: &str| CliError::Usage(format!("{message}\n{TRACK_USAGE}"));
+    let [command, action, rest @ ..] = args else {
+        return Err(usage("コマンドがない"));
+    };
+    if command != "track" {
+        return Err(usage("知らないコマンド"));
+    }
+    let (rest, json) = args::take_flag(rest, "--json");
+    let mut server = server;
+    match action.as_str() {
+        "list" => {
+            let (mut project, mut column, mut bad_column) = (None, ColumnFilter::Open, None);
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--project" => project = Some(value),
+                    "--column" if value == "all" => column = ColumnFilter::All,
+                    "--column" => match column_from(&value) {
+                        Some(c) => column = ColumnFilter::Only(c),
+                        None => bad_column = Some(value),
+                    },
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            if let Some(value) = bad_column {
+                return Err(usage(&format!("知らない列 {value}")));
+            }
+            Ok(TrackCommand::List(TrackListCommand {
+                server: endpoint(server),
+                project,
+                column,
+                json,
+            }))
+        }
+        "show" => {
+            let mut id = None;
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--id" => id = Some(value),
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            let id = id.ok_or_else(|| usage("--id がない"))?;
+            Ok(TrackCommand::Show(TrackShowCommand {
+                server: endpoint(server),
+                id: TrackId(id),
+                json,
+            }))
+        }
+        _ => Err(usage("知らないコマンド")),
+    }
+}
+
+/// 全体の状態（`GET /v2/state`）。判断待ちと看板のカードはここから読む。
+pub fn fetch_state(server: &Endpoint) -> Result<StateSnapshot, CliError> {
+    get_json(server, StateRoute::GetState.path())
+}
+
+fn column_order(column: Column) -> u8 {
+    match column {
+        Column::Idea => 0,
+        Column::Todo => 1,
+        Column::InProgress => 2,
+        Column::Preview => 3,
+        Column::Done => 4,
+    }
+}
+
+/// 一覧に出すカード。片付けた Track は出さない。看板と同じく列の順、列の中は `sort_key` の順。
+pub fn listed_tracks<'a>(
+    state: &'a StateSnapshot,
+    project: Option<&str>,
+    column: ColumnFilter,
+) -> Vec<&'a TrackCard> {
+    let mut cards: Vec<&TrackCard> = state
+        .tracks
+        .iter()
+        .filter(|card| card.track.archived_at.is_none())
+        .filter(|card| project.is_none_or(|p| card.track.project.0 == p))
+        .filter(|card| match column {
+            ColumnFilter::Open => card.track.column != Column::Done,
+            ColumnFilter::Only(c) => card.track.column == c,
+            ColumnFilter::All => true,
+        })
+        .collect();
+    cards.sort_by(|a, b| {
+        (column_order(a.track.column), &a.sort_key)
+            .cmp(&(column_order(b.track.column), &b.sort_key))
+    });
+    cards
+}
+
+/// カード1枚を1行にする。
+fn track_line(card: &TrackCard) -> String {
+    let track = &card.track;
+    let mut parts = vec![format!(
+        "{} {} [{}]",
+        track.project.0,
+        track.id.0,
+        column_name(track.column)
+    )];
+    if let Some(priority) = track.priority {
+        parts.push(enum_name(priority));
+    }
+    parts.push(format!("「{}」", track.title));
+    parts.push(card.display.agent.label.clone());
+    if card.open_attention > 0 {
+        parts.push(format!("判断待ち {}", card.open_attention));
+    }
+    if let Some(pr) = &card.display.pr {
+        parts.push(match &pr.ci {
+            Some(ci) => format!("{}（{}）", pr.label, ci.label),
+            None => pr.label.clone(),
+        });
+    }
+    parts.join(" ")
+}
+
+pub fn track_lines(cards: &[&TrackCard]) -> Vec<String> {
+    if cards.is_empty() {
+        return vec!["Track はない".into()];
+    }
+    cards.iter().map(|card| track_line(card)).collect()
+}
+
+/// Track 1つを詳しく出す行。
+pub fn track_detail(card: &TrackCard) -> Vec<String> {
+    let track = &card.track;
+    let display = &card.display;
+    let mut lines = vec![format!("「{}」", track.title)];
+    let mut head = vec![
+        format!("ID {}", track.id.0),
+        format!("企画 {}", track.project.0),
+        format!("列 {}", column_name(track.column)),
+    ];
+    if let Some(priority) = track.priority {
+        head.push(format!("優先度 {}", enum_name(priority)));
+    }
+    if let Some(model) = &track.model {
+        head.push(format!("モデル {model}"));
+    }
+    lines.push(format!("  {}", head.join("  ")));
+    let mut agent = format!("  状態: {}", display.agent.label);
+    if let Some(moved) = card.moved_at {
+        agent.push_str(&format!("（最後に動いた時刻 {moved}）"));
+    }
+    lines.push(agent);
+    if card.open_attention > 0 {
+        lines.push(format!(
+            "  判断待ち: {}（deck-cli attention list で見て答える）",
+            card.open_attention
+        ));
+    }
+    for issue in &display.issues {
+        lines.push(format!("  Issue #{}: {}", issue.number.0, issue.url));
+    }
+    if let Some(pr) = &display.pr {
+        let ci = pr
+            .ci
+            .as_ref()
+            .map(|ci| format!("（{}）", ci.label))
+            .unwrap_or_default();
+        lines.push(format!("  PR: {}{ci} {}", pr.label, pr.url));
+    }
+    if let Some(queue) = &display.queue {
+        lines.push(format!("  マージキュー: {}", queue.label));
+    }
+    if !track.lanes.is_empty() {
+        lines.push(format!("  区画: {}", track.lanes.join("・")));
+    }
+    if let Some(lock) = &card.lane_lock {
+        if !lock.held.is_empty() {
+            lines.push(format!("  区画を持っている: {}", lock.held.join("・")));
+        }
+        for waiting in &lock.waiting {
+            lines.push(format!(
+                "  区画 {} を待っている（{}「{}」が持っている）",
+                waiting.lane, waiting.track.0, waiting.title
+            ));
+        }
+    }
+    if !display.tags.is_empty() {
+        lines.push(format!("  タグ: {}", display.tags.join("・")));
+    }
+    for session in &card.sessions {
+        let name = session.name.as_deref().unwrap_or("名前なし");
+        let started = session
+            .started_at
+            .map(|at| format!("  開始 {at}"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  セッション {}（{name}）: {}{started}",
+            session.session.0,
+            enum_name(session.state)
+        ));
+    }
+    lines
+}
+
+/// `id` の Track のカード。片付けた Track も出す（ID で指したときは見せる）。
+pub fn find_track<'a>(state: &'a StateSnapshot, id: &TrackId) -> Result<&'a TrackCard, CliError> {
+    state
+        .tracks
+        .iter()
+        .find(|card| &card.track.id == id)
+        .ok_or_else(|| CliError::Rejected(format!("Track {} がない（ID が違うか、消えた）", id.0)))
+}
+
+fn enum_name(value: impl serde::Serialize + std::fmt::Debug) -> String {
+    match serde_json::to_value(&value) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{value:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STATE: &str = include_str!("../../../tests/fixtures/api/state_snapshot.json");
+
+    fn args(text: &[&str]) -> Vec<String> {
+        text.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn state() -> StateSnapshot {
+        serde_json::from_str(STATE).expect("見本の状態を読める")
+    }
+
+    #[test]
+    fn arguments_are_read() {
+        let Ok(TrackCommand::List(cmd)) = parse_track(
+            &args(&["track", "list", "--column", "preview", "--json"]),
+            None,
+        ) else {
+            panic!("list のはず");
+        };
+        assert_eq!(cmd.column, ColumnFilter::Only(Column::Preview));
+        assert!(cmd.json);
+        let Ok(TrackCommand::List(cmd)) = parse_track(&args(&["track", "list"]), None) else {
+            panic!("list のはず");
+        };
+        assert_eq!(cmd.column, ColumnFilter::Open);
+        let Ok(TrackCommand::Show(cmd)) =
+            parse_track(&args(&["track", "show", "--id", "tr1"]), None)
+        else {
+            panic!("show のはず");
+        };
+        assert_eq!(cmd.id, TrackId("tr1".into()));
+        assert!(matches!(
+            parse_track(&args(&["track", "list", "--column", "doing"]), None),
+            Err(CliError::Usage(_))
+        ));
+        assert!(matches!(
+            parse_track(&args(&["track", "show"]), None),
+            Err(CliError::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn list_follows_the_board_and_hides_done_by_default() {
+        let mut state = state();
+        let card = &state.tracks[0];
+        let line = &track_lines(&listed_tracks(&state, None, ColumnFilter::Open))[0];
+        assert_eq!(
+            line,
+            &format!(
+                "project-deck tr6a1f0000-0123456789abcdef [in_progress] p1 「{}」 Agent・許可待ち 判断待ち 1 Draft #134（CI 成功）",
+                card.track.title
+            )
+        );
+        assert!(listed_tracks(&state, Some("other"), ColumnFilter::All).is_empty());
+        state.tracks[0].track.column = Column::Done;
+        assert!(listed_tracks(&state, None, ColumnFilter::Open).is_empty());
+        assert_eq!(
+            listed_tracks(&state, None, ColumnFilter::Only(Column::Done)).len(),
+            1
+        );
+        assert_eq!(
+            track_lines(&listed_tracks(&state, None, ColumnFilter::Open)),
+            vec!["Track はない"]
+        );
+    }
+
+    #[test]
+    fn detail_shows_what_the_track_waits_on() {
+        let state = state();
+        let card = find_track(&state, &TrackId("tr6a1f0000-0123456789abcdef".into()))
+            .expect("見本の Track がある");
+        let lines = track_detail(card);
+        assert!(lines.iter().any(|l| l.starts_with("  判断待ち: 1")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  PR: Draft #134（CI 成功） "))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with("  区画 api を待っている（tr6a1d0000-0011223344556677"))
+        );
+        assert!(lines.iter().any(|l| l.contains("waiting_permission")));
+        assert!(matches!(
+            find_track(&state, &TrackId("nope".into())),
+            Err(CliError::Rejected(_))
+        ));
+    }
+}
