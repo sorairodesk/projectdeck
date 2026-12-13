@@ -44,26 +44,44 @@ pub enum SearchSurface {
     Find,
     /// 書類（Vault）の全文検索。
     Vault,
+    /// コマンドパレット（Cmd+K / Ctrl+K）。行き先・企画・判断待ちと「探す」の結果をまとめて探す。
+    Palette,
+    /// ターミナルの横断検索（`deck-cli search`）。結果を出すだけで開かないので、開いた率は数えない。
+    Terminal,
 }
 
 impl SearchSurface {
     /// すべての場所（読み出しの並びの順）。
-    pub const ALL: [SearchSurface; 2] = [SearchSurface::Find, SearchSurface::Vault];
+    pub const ALL: [SearchSurface; 4] = [
+        SearchSurface::Find,
+        SearchSurface::Vault,
+        SearchSurface::Palette,
+        SearchSurface::Terminal,
+    ];
 
     /// 画面・CLI に出す名前。
     pub fn label(self) -> &'static str {
         match self {
             SearchSurface::Find => "探す",
             SearchSurface::Vault => "書類の全文検索",
+            SearchSurface::Palette => "コマンドパレット",
+            SearchSurface::Terminal => "ターミナルの横断検索",
         }
     }
 
-    /// 問い合わせ・CLI での名前（`find`・`vault`）。
+    /// 問い合わせ・CLI での名前（`find`・`vault`・`palette`・`terminal`）。
     pub fn key(self) -> &'static str {
         match self {
             SearchSurface::Find => "find",
             SearchSurface::Vault => "vault",
+            SearchSurface::Palette => "palette",
+            SearchSurface::Terminal => "terminal",
         }
+    }
+
+    /// 結果を開ける場所か。開けない場所（ターミナル）は、開いた率と「開かれなかった語」に入れない。
+    pub fn opens(self) -> bool {
+        !matches!(self, SearchSurface::Terminal)
     }
 }
 
@@ -114,7 +132,8 @@ pub struct SearchSurfaceStats {
     /// 0件率（%、0件 ÷ 検索）。検索がなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_hit_rate: Option<u32>,
-    /// 開いた率（%、開いた ÷ 1件以上出た検索）。0件の検索は開けないので分母に入れない。分母が 0 なら省く。
+    /// 開いた率（%、開いた ÷ 1件以上出た検索）。0件の検索は開けないので分母に入れない。分母が 0 のときと、
+    /// 結果を開けない場所（[`SearchSurface::opens`]）では省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opened_rate: Option<u32>,
     /// 開いた結果の順位の中央値（1 始まり）。開いたものがなければ省く。
@@ -145,7 +164,7 @@ pub struct SearchStats {
     /// 0件だった語。多い順に [`SEARCH_STATS_TOP`] まで。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub zero_hit_queries: Vec<SearchQueryCount>,
-    /// 1件以上出たのに開かれなかった語。多い順に [`SEARCH_STATS_TOP`] まで。
+    /// 1件以上出たのに開かれなかった語（結果を開ける場所だけ）。多い順に [`SEARCH_STATS_TOP`] まで。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unopened_queries: Vec<SearchQueryCount>,
 }
@@ -188,6 +207,8 @@ mod tests {
     #[test]
     fn all_surfaces_are_listed_once() {
         let keys: Vec<&str> = SearchSurface::ALL.iter().map(|s| s.key()).collect();
-        assert_eq!(keys, ["find", "vault"]);
+        assert_eq!(keys, ["find", "vault", "palette", "terminal"]);
+        assert!(SearchSurface::Palette.opens());
+        assert!(!SearchSurface::Terminal.opens());
     }
 }
