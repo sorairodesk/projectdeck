@@ -3,7 +3,9 @@
 use deck_api::*;
 use serde_json::Value;
 
-use super::{Case, at, case, envelope, schema, session_settings};
+use super::{
+    Case, at, case, decision_attention, envelope, permission_attention, schema, session_settings,
+};
 
 pub fn cases() -> Vec<Case> {
     vec![
@@ -73,6 +75,39 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "overnight_mode",
+            OvernightMode {
+                active: Some(OvernightSpan {
+                    since: at("2026-12-01T14:30:00Z"),
+                    until: at("2026-12-01T23:00:00Z"),
+                }),
+                last: Some(OvernightSpan {
+                    since: at("2026-11-30T15:10:00Z"),
+                    until: at("2026-11-30T22:40:00Z"),
+                }),
+            },
+        ),
+        case(
+            "overnight_summary",
+            OvernightSummary {
+                night: OvernightSpan {
+                    since: at("2026-11-30T15:10:00Z"),
+                    until: at("2026-11-30T22:40:00Z"),
+                },
+                waiting: vec![decision_attention()],
+                declined: vec![permission_attention()],
+                timed_out: vec![],
+                notices: vec![],
+            },
+        ),
+        case(
+            "set_overnight_request",
+            SetOvernightRequest {
+                on: true,
+                until: Some(at("2026-12-01T23:00:00Z")),
+            },
+        ),
+        case(
             "set_notification_settings_request",
             SetNotificationSettingsRequest {
                 enabled: Some(true),
@@ -124,5 +159,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<NotificationSettings>(),
         schema::<NotificationAttempt>(),
         schema::<SetNotificationSettingsRequest>(),
+        schema::<OvernightMode>(),
+        schema::<SetOvernightRequest>(),
+        schema::<OvernightSummary>(),
     ]
 }
