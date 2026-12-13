@@ -647,7 +647,9 @@ impl Service {
         };
         let now = self.clock.now();
         self.sweep_fix_loops(&state, now);
-        let fresh = lock(&self.pr_notices).take_new(pr_notices(&state));
+        let mut current = pr_notices(&state);
+        current.extend(self.merge_conflict_notices());
+        let fresh = lock(&self.pr_notices).take_new(current);
         for mut notice in fresh {
             // CI の直しの知らせは、何回目かを送信の再送の鍵に入れる（同じ head を数え直したあとにもう一度
             // 知らせるとき、前の知らせの再送として捨てられないように）。

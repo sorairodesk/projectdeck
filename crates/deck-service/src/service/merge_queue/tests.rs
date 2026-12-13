@@ -1391,6 +1391,56 @@ fn catch_up_skips_wip_titles_and_takes_a_priority_pr_first() {
 }
 
 #[test]
+fn a_conflicted_pr_loses_auto_merge_until_the_conflict_is_fixed() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    h.tick();
+    // 衝突した #1 は自動マージを外してラベルを付け、#2 を追いつかせる。
+    assert_eq!(
+        h.writes(),
+        [
+            "auto-merge #1 off",
+            "label #1 merge:conflict",
+            "update #2 h2"
+        ]
+    );
+    let notices = h.service.merge_conflict_notices();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("衝突"), "{}", notices[0].text);
+    assert!(notices[0].key.ends_with(":h1"), "{}", notices[0].key);
+
+    // 直すまでは付け直さない。同じ head なら読み直しも間をあける。
+    h.tick();
+    let reads = h.github.repo.lock().unwrap().pr_reads;
+    h.tick();
+    assert_eq!(h.github.repo.lock().unwrap().pr_reads, reads);
+    assert_eq!(h.writes().len(), 3);
+
+    // 直して push したら、自動マージを付け直してラベルを外す。知らせも消える。
+    h.push(1, "h1b");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    assert_eq!(
+        h.writes()[3..],
+        ["auto-merge #1 on", "unlabel #1 merge:conflict"]
+    );
+    assert!(h.service.merge_conflict_notices().is_empty());
+}
+
+#[test]
+fn a_conflict_label_removed_by_hand_or_a_held_pr_is_left_alone() {
+    let h = catching_up(&[]);
+    h.open_pr(1);
+    h.label(1, &["merge:conflict", "hold"]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.tick();
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    h.label(1, &[]);
+    h.tick();
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+}
+
+#[test]
 fn a_failed_catch_up_waits_for_a_new_push_and_can_be_turned_off() {
     let h = catching_up(&[1]);
     h.github.repo.lock().unwrap().fail_update = Some(SourceError::Failed("衝突".into()));
