@@ -16,6 +16,9 @@
 //!   `core.excludesFile`）に加えて、利用者の git の設定にある `core.excludesFile`（[`UserExcludes`]。
 //!   守りのため利用者の設定は読まないので、そこだけを読んで渡す）と、既定の `~/.config/git/ignore` に従う
 //!   （`.env` などを残さない）。
+//! - 索引にある中のリポジトリ（gitlink）は `add` から外し、その `HEAD` を `rev-parse` で読んで
+//!   `update-index` で入れる（[`put_gitlink`]）。`add` に任せると、中のリポジトリで `git status` を
+//!   起こし、それは中のリポジトリの設定（フィルターなど）で動くため。
 //! - 追跡していないファイルが大きすぎれば残さない（[`MAX_UNTRACKED_FILE_BYTES`]・
 //!   [`MAX_UNTRACKED_TOTAL_BYTES`]。オブジェクトとして `.git` に積まれるため）。
 //! - 締め切りは `git` を1回動かすごとに [`STEP_TIMEOUT`]（[`Git::per_step`]）。前の手順が時間を使っても、
@@ -526,16 +529,6 @@ fn snapshot(
     head: &str,
 ) -> Result<String, CheckpointError> {
     let empty_repos = check_untracked(read, dir)?;
-    // まだコミットのない中のリポジトリは外す（`dir` は worktree の一番上なので、`.` が全部）。
-    let excludes: Vec<String> = empty_repos
-        .iter()
-        .map(|path| format!(":(exclude,literal){path}"))
-        .collect();
-    let mut add: Vec<&str> = vec!["add", "--all"];
-    if !excludes.is_empty() {
-        add.extend(["--", "."]);
-        add.extend(excludes.iter().map(String::as_str));
-    }
     let temp = write.with_index(index);
     let step = |args: &[&str]| -> Result<(), CheckpointError> {
         let mut all: Vec<&str> = INDEX_CONFIG.to_vec();
@@ -550,9 +543,27 @@ fn snapshot(
             out.stderr.trim()
         )))
     };
-    // 引数なしの `add -A` は、どこで動かしても worktree の全部を見る（外すものがあるときは `.`）。
+    // 索引にある中のリポジトリ（gitlink）は `add` から外し、その `HEAD` を自分で読んで入れる。`add` は
+    // gitlink の場所が変わっていると、中のリポジトリで `git status` を起こし、それは中のリポジトリの設定
+    // （フィルターなど）で動くため。まだコミットのない、追跡していない中のリポジトリも外す（`dir` は
+    // worktree の一番上なので、`.` が全部）。
+    let add_all = || -> Result<(), CheckpointError> {
+        let links = gitlinks(&temp)?;
+        let excludes: Vec<String> = empty_repos
+            .iter()
+            .chain(&links)
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        let mut add: Vec<&str> = vec!["add", "--all", "--", "."];
+        add.extend(excludes.iter().map(String::as_str));
+        step(&add)?;
+        for link in &links {
+            put_gitlink(read, &step, dir, link)?;
+        }
+        Ok(())
+    };
     let seeded = seed_index(read, dir, index)
-        && step(&add)
+        && add_all()
             .map_err(|error| {
                 eprintln!(
                     "deck-service: 写した索引でチェックポイントを作れないので、HEAD から作り直す: {}",
@@ -564,13 +575,75 @@ fn snapshot(
         // 写しかけの索引は使わない。
         let _ = fs::remove_file(index);
         step(&["read-tree", head])?;
-        step(&add)?;
+        add_all()?;
     }
     let tree = temp.text(&["write-tree"])?.trim().to_string();
     if !is_sha(&tree) {
         return Err(CheckpointError::git(format!("git write-tree: {tree:?}")));
     }
     Ok(tree)
+}
+
+/// 一時の索引にある中のリポジトリ（gitlink。モード 160000）のパス。
+fn gitlinks(temp: &Git<'_>) -> Result<Vec<String>, CheckpointError> {
+    let out = temp.run(&["ls-files", "--stage", "-z", "--"])?;
+    if !out.ok() || out.cut {
+        return Err(CheckpointError::git(format!(
+            "git ls-files: {}",
+            out.stderr.trim()
+        )));
+    }
+    let mut links = Vec::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(rest) = entry.strip_prefix(b"160000 ") else {
+            continue;
+        };
+        let Some(tab) = rest.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(&rest[tab + 1..]) else {
+            return Err(CheckpointError::conflict(
+                format!(
+                    "名前を扱えない、中の git リポジトリ（{}）があるので残さない",
+                    String::from_utf8_lossy(&rest[tab + 1..])
+                ),
+                String::new(),
+            ));
+        };
+        links.push(path.to_string());
+    }
+    Ok(links)
+}
+
+/// 索引の中のリポジトリ `link` を、今の worktree どおりにする。なくなっていれば索引から外し、中に
+/// コミットのある `.git` があればその `HEAD` を入れる（`rev-parse` で読むだけで、中のリポジトリでは
+/// 何も起こさない）。読めなければ、索引のままにする。
+fn put_gitlink(
+    read: &Git<'_>,
+    step: &dyn Fn(&[&str]) -> Result<(), CheckpointError>,
+    dir: &Path,
+    link: &str,
+) -> Result<(), CheckpointError> {
+    let place = dir.join(rel_path(link.as_bytes()));
+    if fs::symlink_metadata(&place).is_err() {
+        return step(&["update-index", "--force-remove", "--", link]);
+    }
+    if fs::symlink_metadata(place.join(".git")).is_err() {
+        return Ok(());
+    }
+    let git_dir = format!("--git-dir={link}/.git");
+    let out = read.run(&[
+        &git_dir,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "HEAD^{commit}",
+    ])?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.ok() || !is_sha(&sha) {
+        return Ok(());
+    }
+    step(&["update-index", "--cacheinfo", "160000", &sha, link])
 }
 
 /// 利用者の索引（`git rev-parse --git-path index`）を、一時の索引 `index` へ写す。写せたら `true`。
@@ -844,7 +917,7 @@ pub(crate) fn create_with(
 /// 元のリポジトリの設定から、使い捨てのリポジトリを借りて tree を作るときに写す設定（`-c` の値）。
 /// 無視するファイル（`core.excludesFile`）と、改行・ファイルの扱い（`core.autocrlf` など。worktree の
 /// ファイルを索引に入れるときの中身が変わるため）だけで、どれもコマンドを起こさない。値は形を確かめる。
-fn repo_settings(git: &Git<'_>) -> Vec<String> {
+fn repo_settings(git: &Git<'_>, dir: &Path) -> Vec<String> {
     let Ok(out) = git.run(&[
         "config",
         "-z",
@@ -865,14 +938,18 @@ fn repo_settings(git: &Git<'_>) -> Vec<String> {
         let Some((key, value)) = entry.split_once('\n') else {
             continue;
         };
-        let fine = if key == "core.excludesfile" {
-            !value.contains(['\n', '\0']) && Path::new(value).is_absolute()
-        } else {
-            !value.is_empty()
-                && value
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ','))
-        };
+        if key == "core.excludesfile" {
+            // 相対のパスは worktree の一番上から読む（元のリポジトリの git と同じ）。
+            let path = dir.join(value);
+            if let Some(path) = path.to_str().filter(|p| !p.contains(['\n', '\0'])) {
+                settings.push(format!("{key}={path}"));
+            }
+            continue;
+        }
+        let fine = !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ','));
         if fine {
             settings.push(format!("{key}={value}"));
         }
@@ -901,7 +978,7 @@ pub(crate) fn state_commit(
     let git = checkpoint_git(&dir, &UserExcludes::from_env())?;
     let head = head(&git)?;
     let mut write = git.borrowing(git_dir.to_path_buf(), objects);
-    for setting in repo_settings(&git) {
+    for setting in repo_settings(&git, &dir) {
         write.add_config(setting);
     }
     let (_temp, index) = temp_index()?;

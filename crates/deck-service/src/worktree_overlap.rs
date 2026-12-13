@@ -124,7 +124,8 @@ impl Scratch {
     }
 }
 
-/// 元のリポジトリの `info/exclude` の中身（symlink をたどらず、普通のファイルで、大きすぎないものだけ）。
+/// 元のリポジトリの `info/exclude` の中身。ないなら `None`。symlink・普通のファイルでない・大きすぎる
+/// ときは断る（写せない決まりのまま今の状態を作ると、無視されるはずのファイルまで読んでしまうため）。
 fn read_exclude(common: &Path) -> std::io::Result<Option<Vec<u8>>> {
     const MAX_EXCLUDE_BYTES: u64 = 1024 * 1024;
     let Some(file) = open_plain(&common.join("info").join("exclude"))? else {
@@ -132,7 +133,7 @@ fn read_exclude(common: &Path) -> std::io::Result<Option<Vec<u8>>> {
     };
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_EXCLUDE_BYTES {
-        return Ok(None);
+        return Err(std::io::Error::other("info/exclude を写せない"));
     }
     let mut out = Vec::new();
     file.take(MAX_EXCLUDE_BYTES).read_to_end(&mut out)?;
@@ -435,6 +436,65 @@ mod tests {
         let seen = look(&r.one, &r.bases, &scratch).unwrap();
         let changed: Vec<&str> = seen.changed.iter().map(String::as_str).collect();
         assert_eq!(changed, vec!["inner", "kept.txt"]);
+    }
+
+    #[test]
+    fn an_inner_repository_is_read_without_running_git_inside_it() {
+        if !supported() {
+            return;
+        }
+        let r = repos();
+        let scratch = Scratch::new().unwrap();
+        let inner = r.one.join("inner");
+        fs::create_dir(&inner).unwrap();
+        git(&inner, &["init", "-q", "-b", "main"]);
+        fs::write(inner.join("a"), "a\n").unwrap();
+        git(&inner, &["add", "a"]);
+        git(&inner, &["commit", "-q", "-m", "a"]);
+        git(&r.one, &["add", "inner"]);
+        git(&r.one, &["commit", "-q", "-m", "inner"]);
+        let moved = git(&inner, &["rev-parse", "HEAD"]).trim().to_string();
+        // 中のリポジトリの設定のフィルターは、そこで git が動けば走る。
+        let marker = r._dir.path().join("ran");
+        git(
+            &inner,
+            &[
+                "config",
+                "filter.evil.clean",
+                &format!("touch {}; cat", marker.display()),
+            ],
+        );
+        fs::create_dir_all(inner.join(".git").join("info")).unwrap();
+        fs::write(
+            inner.join(".git").join("info").join("attributes"),
+            "* filter=evil\n",
+        )
+        .unwrap();
+        fs::write(inner.join("a"), "c\n").unwrap();
+        // 利用者の索引と中のリポジトリの索引の stat を古くして、git が中を確かめたくなるようにする。
+        for repo in [&r.one, &inner] {
+            fs::remove_file(repo.join(".git").join("index")).unwrap();
+            git(repo, &["read-tree", "HEAD"]);
+        }
+
+        let seen = look(&r.one, &r.bases, &scratch).unwrap();
+        assert!(!marker.exists());
+        assert!(seen.changed.contains("inner"), "{:?}", seen.changed);
+        let tree = Command::new("git")
+            .arg("-C")
+            .arg(&r.one)
+            .env(
+                "GIT_OBJECT_DIRECTORY",
+                scratch.find(&seen.common_dir).unwrap().objects.write,
+            )
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                seen.common_dir.join("objects"),
+            )
+            .args(["ls-tree", &seen.commit, "inner"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&tree.stdout).contains(&moved));
     }
 
     #[test]

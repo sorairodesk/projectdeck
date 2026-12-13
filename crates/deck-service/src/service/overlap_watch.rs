@@ -18,7 +18,8 @@
 //!   企画ごとの判断待ち（`overlap:<企画>:<時刻>`。知らせるだけ）で利用者に知らせる。dot のいない企画には
 //!   すぐに知らせる。判断待ちを出し直すのは、まだ知らせていない組が加わったときだけ（利用者が閉じた
 //!   判断待ちを、同じ組で開き直さない）。出し直すときは、前の判断待ちを失効させる。並べた組のどれかが
-//!   解けたら、開いたままの判断待ちを残る組だけに書き直し、全部が解ければ失効させる。
+//!   解けても、開いたままの判断待ちは書き直さない（出し直すと、良い知らせのたびに通知が鳴るため）。並べた
+//!   組が全部解ければ失効させる。
 //! - 読めなかった作業（git が失敗した、チェックポイントを戻している、作業フォルダが分からない、数の上限で
 //!   比べなかった）の組は、ぶつかりがなくなったとは見なさず、覚えをそのまま残す。両方を読めて、
 //!   ぶつからないと分かった組だけを忘れる。
@@ -239,8 +240,6 @@ pub(crate) struct Plan {
     pub dot_notices: Vec<(ProjectId, String)>,
     /// 判断待ちを（出し直して）出す企画と、並べる組（組の名前、行）。まだ知らせていない組が加わった企画。
     pub open: BTreeMap<ProjectId, Vec<(String, String)>>,
-    /// 開いたままの判断待ちを、残る組だけに書き直す企画（並べた組のどれかが解けた）。
-    pub refresh: BTreeMap<ProjectId, Vec<(String, String)>>,
     /// 判断待ちに出した組が残る企画。ほかの企画のぶつかりの判断待ちは失効させる。
     pub listed: BTreeSet<ProjectId>,
     /// dot のいない企画（判断待ちの文を変える）。
@@ -303,13 +302,8 @@ impl OverlapWatch {
                 || told.tracks.iter().any(|t| found.unread.contains(t))
         });
         let kept: HashSet<String> = self.file.told.keys().cloned().collect();
-        let mut shrank = BTreeSet::new();
-        for (project, keys) in &mut self.file.reported {
-            let before = keys.len();
+        for keys in self.file.reported.values_mut() {
             keys.retain(|key| kept.contains(key));
-            if keys.len() < before {
-                shrank.insert(project.clone());
-            }
         }
         self.file.reported.retain(|_, keys| !keys.is_empty());
         let line_of = |key: &String| {
@@ -340,16 +334,6 @@ impl OverlapWatch {
             }
             plan.open.insert(project, lines);
         }
-        // 並べた組のどれかが解けた企画は、残る組だけに書き直す。
-        for project in shrank {
-            if plan.open.contains_key(&project) {
-                continue;
-            }
-            if let Some(keys) = self.file.reported.get(&project) {
-                plan.refresh
-                    .insert(project, keys.iter().map(&line_of).collect());
-            }
-        }
         plan.listed = self
             .file
             .reported
@@ -360,7 +344,6 @@ impl OverlapWatch {
         plan.no_dot = plan
             .open
             .keys()
-            .chain(plan.refresh.keys())
             .filter(|project| !has_dot(project))
             .cloned()
             .collect();
@@ -615,8 +598,7 @@ impl Service {
         (workers, skipped)
     }
 
-    /// 長く続くぶつかりを企画ごとの判断待ちで知らせ、組が解けた判断待ちを書き直し、ぶつかりの
-    /// なくなった企画の判断待ちを失効させる。
+    /// 長く続くぶつかりを企画ごとの判断待ちで知らせ、ぶつかりのなくなった企画の判断待ちを失効させる。
     fn report_overlaps(&self, state: &StoredState, plan: &Plan, now: Timestamp) {
         let mut open_now: BTreeMap<ProjectId, AttentionId> = BTreeMap::new();
         for open in state
@@ -629,7 +611,7 @@ impl Service {
                 plan.listed.contains(project) && !plan.open.contains_key(project)
             });
             if let Some(project) = project
-                && (plan.open.contains_key(&project) || plan.refresh.contains_key(&project))
+                && plan.open.contains_key(&project)
             {
                 open_now.insert(project, open.id.clone());
             }
@@ -639,14 +621,6 @@ impl Service {
         }
         for (project, lines) in &plan.open {
             self.open_overlap(project, lines, open_now.get(project), plan, now);
-        }
-        // 利用者が閉じた判断待ちは、組が減っても出し直さない。
-        for (project, lines) in &plan.refresh {
-            let Some(old) = open_now.get(project) else {
-                continue;
-            };
-            self.close_stall(old, now);
-            self.open_overlap(project, lines, Some(old), plan, now);
         }
     }
 
@@ -838,7 +812,7 @@ mod tests {
 
         // 利用者が閉じても、同じ組では開き直さない。新しい組が加われば、前の組も並べて出し直す。
         let plan = watch.plan(&one, at(REPORT_SECS + 900), &has_dot);
-        assert!(plan.open.is_empty() && plan.refresh.is_empty());
+        assert!(plan.open.is_empty());
         assert!(plan.listed.contains(&p("p")));
         let two = found(vec![clash("a", "b", "p"), clash("c", "d", "p")]);
         let plan = watch.plan(&two, at(REPORT_SECS + 1800), &has_dot);
@@ -848,20 +822,15 @@ mod tests {
         assert_eq!(plan.open[&p("p")].len(), 2);
         watch.mark_reported(&p("p"), ["a|b".to_string(), "c|d".to_string()]);
 
-        // 片方が解ければ、残る組だけに書き直す。全部が解ければ、並べるものはない。
+        // 片方が解けても出し直さず、全部が解ければ、並べるものはない。
         let plan = watch.plan(
             &found(vec![clash("c", "d", "p")]),
             at(2 * REPORT_SECS + 2700),
             &has_dot,
         );
-        assert!(plan.open.is_empty());
-        assert_eq!(
-            plan.refresh[&p("p")],
-            vec![("c|d".to_string(), "「c」と「d」：x.rs".to_string())]
-        );
-        watch.mark_reported(&p("p"), ["c|d".to_string()]);
+        assert!(plan.open.is_empty() && plan.listed.contains(&p("p")));
         let plan = watch.plan(&Found::default(), at(2 * REPORT_SECS + 3600), &has_dot);
-        assert!(plan.listed.is_empty() && plan.refresh.is_empty());
+        assert!(plan.listed.is_empty());
     }
 
     #[test]
@@ -882,13 +851,13 @@ mod tests {
                 ..Found::default()
             };
             let plan = watch.plan(&unread, at(900), &dot);
-            assert!(plan.listed.contains(&p("p")) && plan.refresh.is_empty());
+            assert!(plan.listed.contains(&p("p")) && plan.open.is_empty());
             let untried = Found {
                 untried: BTreeSet::from(["a|b".to_string()]),
                 ..Found::default()
             };
             let plan = watch.plan(&untried, at(1800), &dot);
-            assert!(plan.listed.contains(&p("p")) && plan.refresh.is_empty());
+            assert!(plan.listed.contains(&p("p")) && plan.open.is_empty());
             // 知らせ直さず、開き直さない。
             let plan = watch.plan(&found(vec![clash("a", "b", "p")]), at(REPORT_SECS), &dot);
             assert!(plan.dot_notices.is_empty() && plan.open.is_empty());
