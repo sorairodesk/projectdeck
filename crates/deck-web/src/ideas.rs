@@ -68,6 +68,11 @@ pub fn state_label(state: IdeaState) -> &'static str {
     }
 }
 
+/// 一覧で先頭だけを出し、「全文を見る」を付ける長さか（#288）。見出しや箇条書きで高さが崩れないようにする。
+pub fn long_text(text: &str) -> bool {
+    text.lines().count() > 6 || text.chars().count() > 280
+}
+
 /// 本文を直せるか（#348）。Issue の作成を始めたあとは、Issue の方を直す。
 pub fn can_edit(state: IdeaState) -> bool {
     state == IdeaState::Saved
@@ -769,5 +774,12 @@ mod tests {
         assert!(edited_text("   ", "古い").is_err());
         let long = "あ".repeat(IDEA_TEXT_MAX_CHARS + 1);
         assert!(edited_text(&long, "古い").is_err());
+    }
+
+    #[test]
+    fn long_text_folds_many_lines_or_many_chars() {
+        assert!(!long_text("一言だけ"));
+        assert!(long_text("## 見出し\n- 1\n- 2\n- 3\n- 4\n- 5\n- 6"));
+        assert!(long_text(&"あ".repeat(281)));
     }
 }

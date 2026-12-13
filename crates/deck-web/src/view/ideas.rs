@@ -21,6 +21,7 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::idea_draft::{AutoSetting, DraftEditor};
 use crate::view::load::{Loaded, load};
+use crate::view::markdown::markdown_view;
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
@@ -708,7 +709,7 @@ fn IdeaCard(
                 move || if rewriting.get() {
                     view! { <IdeaRewrite id=id.clone() current=text.clone() state=state busy=busy /> }.into_any()
                 } else {
-                    view! { <p class="body">{text.clone()}</p> }.into_any()
+                    view! { <IdeaBody text=text.clone() /> }.into_any()
                 }
             }
             {move || confirming.get().then(|| {
@@ -737,6 +738,28 @@ fn IdeaCard(
             <div class="idea-action" hidden=move || rewriting.get()>{action}</div>
             {move || failure().map(|message| view! { <Notice kind=NoticeKind::Error>{format!("失敗しました：{message}")}</Notice> })}
         </li>
+    }
+}
+
+/// Idea の本文。Markdown として描き（#288）、長いものは先頭だけを出して「全文を見る」で広げる。
+#[component]
+fn IdeaBody(text: String) -> impl IntoView {
+    let long = ideas::long_text(&text);
+    let open = RwSignal::new(false);
+    view! {
+        <div class="body idea-body" class:idea-body-folded=move || long && !open.get()>
+            {markdown_view(&text)}
+        </div>
+        {long.then(|| view! {
+            <button
+                type="button"
+                class="idea-body-toggle"
+                aria-expanded=move || open.get().to_string()
+                on:click=move |_| open.update(|o| *o = !*o)
+            >
+                {move || if open.get() { "たたむ" } else { "全文を見る" }}
+            </button>
+        })}
     }
 }
 
