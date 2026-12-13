@@ -48,6 +48,9 @@
 .load-legend > span { display: inline-flex; align-items: center; gap: var(--space-3); }
 .load-swatch { display: inline-block; width: 1em; height: 1em; border-radius: var(--radius-chip); }
 .load-legend-note { margin: 0; }
+/* Claude の利用枠（#99）。使った分は Deck と同じ青、見込みで増える分は薄い青。見込みが目安を超えたら枠を赤にする。 */
+.load-usage-ahead { background: color-mix(in srgb, var(--info) 35%, transparent); }
+.load-usage td .badge { margin-left: var(--space-3); }
 .load-jobs-head { display: flex; align-items: baseline; gap: var(--space-5); flex-wrap: wrap; }
 .load-table { overflow-x: auto; --scroll-cover: var(--surface-panel); }
 .load-table table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); }
@@ -91,3 +94,10 @@
 .load-unreachable { color: var(--ink-subtle); }
 .load-stale { font-size: var(--text-sm); color: var(--warn); }
 .load-pools { display: flex; gap: var(--space-2) var(--space-5); flex-wrap: wrap; font-size: var(--text-sm); }
+.load-usage-shares { display: grid; gap: var(--space-4); }
+.load-usage-shares .tabs { margin: 0; }
+.load-usage-share-tables { display: grid; gap: var(--space-5); grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); align-items: start; }
+.load-usage-share-tables .load-job-name { display: grid; gap: var(--space-1); }
+.load-usage-share-tables tr.weak td { color: var(--ink-subtle); }
+.load-share-bar { display: block; height: 3px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.load-share-bar > span { display: block; height: 100%; background: var(--info); }

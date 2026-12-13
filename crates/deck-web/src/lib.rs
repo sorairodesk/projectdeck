@@ -15,6 +15,7 @@ pub mod cards;
 pub mod chat;
 pub mod checkpoint;
 pub mod choices;
+pub mod claude_usage;
 pub mod cloud;
 pub mod composer;
 pub mod day_break;
@@ -50,6 +51,7 @@ pub mod snooze;
 pub mod theme;
 pub mod threads;
 pub mod timeline;
+pub mod trace;
 pub mod unread;
 pub mod vault;
 

@@ -35,6 +35,7 @@ use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_time, now, utc_offset_secs};
+use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
 
 /// 観測しているだけのセッションの会話を取り直す間隔。発言の出来事が届かないので、自分で取る。
@@ -185,12 +186,13 @@ where
 }
 
 /// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）とチェックポイントを
-/// 出せる。
+/// 出せる。実行の記録（トレース）は、Deck が起動したセッションなら出せる。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionTab {
     Chat = 0,
     Diff = 1,
     Checkpoints = 2,
+    Trace = 3,
 }
 
 /// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
@@ -281,10 +283,26 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             })
         })
     });
+    // 実行の記録は、Deck が起動して記録を残すセッション（見ているだけのものにはない）。
+    let can_trace = Memo::new(move |_| {
+        info.with(|i| {
+            i.as_ref()
+                .is_some_and(|i| i.session.ownership.accepts_send())
+        })
+    });
+    let showing_trace = Memo::new(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
     let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
     let showing_checkpoints =
         Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
-    let away_from_chat = Memo::new(move |_| showing_diff.get() || showing_checkpoints.get());
+    let away_from_chat =
+        Memo::new(move |_| showing_diff.get() || showing_checkpoints.get() || showing_trace.get());
+    // 実行の記録も、初めて開いたときに読む（開き直すたびに取り直す）。
+    let trace_mounted = RwSignal::new(false);
+    Effect::new(move |_| {
+        if showing_trace.get() {
+            trace_mounted.try_set(true);
+        }
+    });
     // 変更は初めて開いたときに読み、そのあとはタブを替えても描いたまま隠すだけにする（開いたファイル、
     // 横のスクロール、書きかけのコメントが残る）。
     let diff_mounted = RwSignal::new(false);
@@ -310,7 +328,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
     // タブごとの縦のスクロールの位置。替えたら、そのタブで見ていた所へ戻す。
     let pane = use_context::<PaneScroll>();
-    let tab_tops = StoredValue::new([None::<f64>; 3]);
+    let tab_tops = StoredValue::new([None::<f64>; 4]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
             return;
@@ -526,7 +544,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
 
     view! {
         <SessionHead shared=shared info=info agent_configs=agent_configs />
-        <Show when=move || can_diff.get()>
+        <Show when=move || can_trace.get()>
             <div class="tabs session-tabs" role="group" aria-label="出すもの">
                 <button
                     type="button"
@@ -537,6 +555,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 >
                     "会話"
                 </button>
+                <Show when=move || can_diff.get()>
                 <button
                     type="button"
                     class="tab"
@@ -557,6 +576,16 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     on:click=move |_| switch_tab(SessionTab::Checkpoints)
                 >
                     "チェックポイント"
+                </button>
+                </Show>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Trace
+                    aria-pressed=move || (tab.get() == SessionTab::Trace).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Trace)
+                >
+                    "実行の記録"
                 </button>
             </div>
         </Show>
@@ -579,6 +608,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     shown=Signal::derive(move || showing_checkpoints.get())
                     on_restored=on_restored
                 />
+            </div>
+        </Show>
+        <Show when=move || trace_mounted.get() && can_trace.get()>
+            <div class="session-pane" hidden=move || !showing_trace.get()>
+                <SessionTraceView session=id shown=Signal::derive(move || showing_trace.get()) />
             </div>
         </Show>
         <div class="session-pane" hidden=move || away_from_chat.get()>

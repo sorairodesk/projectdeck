@@ -97,6 +97,7 @@ mod state;
 mod thread_chat;
 mod threads;
 mod todo_notice;
+mod traces;
 mod track_order;
 mod tracks;
 mod ui_pick;
@@ -274,6 +275,8 @@ pub struct Service {
     queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
+    /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
+    incidents: Mutex<merge_queue::Incidents>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -675,7 +678,8 @@ fn policy_summary(item: &AttentionItem, answer: Option<&AttentionAnswer>) -> Str
 impl Service {
     /// 起動する。前の実行が持っていた子プロセスはもうないので、そのセッションは未確認に戻し、
     /// 答えられなくなった権限の確認は閉じる。
-    pub fn new(deps: Deps) -> Result<Self, StoreError> {
+    pub fn new(mut deps: Deps) -> Result<Self, StoreError> {
+        traces::interrupt_leftover_spans(deps.store.as_mut());
         let data_dir = deps
             .reports_dir
             .parent()
@@ -769,6 +773,9 @@ impl Service {
             pr_notices: Mutex::new(merge_queue::NoticeMemory::open(
                 data_dir.join(merge_queue::NOTICES_FILE),
                 started.unix_secs(),
+            )),
+            incidents: Mutex::new(merge_queue::Incidents::open(
+                data_dir.join(merge_queue::INCIDENTS_FILE),
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
@@ -1038,6 +1045,7 @@ impl Service {
             }
         }
         self.record_events(&events);
+        self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // dot が始めた作業の節目を、その dot に知らせる。

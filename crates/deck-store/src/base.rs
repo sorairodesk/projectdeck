@@ -9,9 +9,9 @@ use deck_api::{
     DotApproval, EventEnvelope, GitHubItem, HandoffReason, IdeaIssueSetting, IdempotencyKey,
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
     ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
-    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
-    TimelinePage, TimelineQuery, Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding,
-    WorkSummary,
+    SessionObservation, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
+    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackId, TurnId,
+    UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
 /// 未読の数え方（[`SaidKind`]）に要るだけの、発言の要約（[`DeckStore::said_gists`]）。
@@ -383,6 +383,102 @@ pub trait UiPickStore {
     fn put_ui_note(&mut self, note: &UiNote) -> Result<(), StoreError>;
 }
 
+/// [`TraceStore::find_spans`] の条件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanFilter {
+    /// これらのセッションのスパンだけ。`None` なら全部。
+    pub sessions: Option<Vec<SessionId>>,
+    pub kind: Option<SpanKind>,
+    pub status: Option<SpanStatus>,
+    /// この長さ（ミリ秒）以上。終わっていないものは `now_ms` までの長さで比べる。
+    pub min_ms: u32,
+    /// この時刻（UNIX 時刻のミリ秒）以降に始まったもの。
+    pub since_ms: i64,
+    /// 終わっていないものの長さを測る今の時刻（UNIX 時刻のミリ秒）。
+    pub now_ms: i64,
+    pub limit: u32,
+}
+
+/// エージェントの実行の記録（トレース、#160）。どの書き込みも出来事を記録せず、`rev` を進めない。
+/// 古いものは [`TraceStore::prune_spans`] で消す。
+pub trait TraceStore {
+    /// 足すか、同じ（セッション、`span_id`）のスパンを置き換える。まとめて1つのトランザクションで書く。
+    /// 終わったスパンを `running` で置き換えることはしない（遅れて届いた始まりで戻さない）。
+    fn put_spans(&mut self, spans: &[TraceSpan]) -> Result<(), StoreError>;
+    /// セッションのスパンを始まった順に。`turn` があればそのターンのスパン、なければ新しいターンから
+    /// `turns` 個ぶん（いちばん古いターンが始まった時刻より後のスパンすべて。ターンがそれより少なければ
+    /// 全部）。
+    fn session_spans(
+        &self,
+        session: &SessionId,
+        turn: Option<&TurnId>,
+        turns: u32,
+    ) -> Result<Vec<TraceSpan>, StoreError>;
+    /// 条件に合うスパンを、長い順に `limit` 個まで。
+    fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<TraceSpan>, StoreError>;
+    /// `before_ms`（UNIX 時刻のミリ秒）より前に始まったスパンを消す。消した数を返す。
+    fn prune_spans(&mut self, before_ms: i64) -> Result<usize, StoreError>;
+    /// `running` のまま残ったスパン（サービスが落ちて閉じられなかったもの）を `interrupted` にする。
+    /// 長さは、同じセッションで最後に記録された時刻まで。直したスパンの数を返す。
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError>;
+    /// 細かいことを足す。同じスパンに前に届いたものとは、値のある欄だけを書き換えて合わせる。
+    /// スパンがまだ記録されていなくてもよい（記録されたら読むときにつながる）。
+    fn put_span_details(&mut self, details: &[SpanDetailRecord]) -> Result<(), StoreError>;
+    /// `before_ms` より前に受け取った細かいことと、`orphan_before_ms` より前に受け取ったのに結ぶスパンが
+    /// まだないもの（結ぶ先のない送り）を消す。消した数を返す。
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError>;
+}
+
+/// 細かいことを前のものに合わせる。値のある欄だけを書き換える。
+pub fn merge_span_detail(kept: &mut SpanDetailRecord, new: &SpanDetailRecord) {
+    let (to, from) = (&mut kept.detail, &new.detail);
+    to.ttft_ms = from.ttft_ms.or(to.ttft_ms);
+    to.attempts = from.attempts.or(to.attempts);
+    to.error_class = from.error_class.clone().or(to.error_class.take());
+    to.run_ms = from.run_ms.or(to.run_ms);
+    kept.waited_ms = new.waited_ms.or(kept.waited_ms);
+    kept.received_ms = kept.received_ms.max(new.received_ms);
+}
+
+/// スパンに細かいことを付ける。
+pub fn attach_span_detail(span: &mut TraceSpan, detail: &SpanDetailRecord) {
+    if detail.detail != deck_api::SpanDetail::default() {
+        span.detail = Some(detail.detail.clone());
+    }
+    if detail.waited_ms.is_some() {
+        span.waited_ms = detail.waited_ms;
+    }
+}
+
+/// Claude Code 自身のトレースから分かった細かいことを、どのスパンに付けるか（#524）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanDetailRecord {
+    pub session: SessionId,
+    pub span_id: String,
+    pub detail: deck_api::SpanDetail,
+    /// 権限の確認で待った長さ。届けば読むときに [`TraceSpan::waited_ms`] をこれにする。
+    pub waited_ms: Option<u32>,
+    /// 受け取った時刻（UNIX 時刻のミリ秒）。古いものを消すのに使う。
+    pub received_ms: i64,
+}
+
+/// 置き換えてよいか。終わったスパンを `running` で戻さない。
+pub fn span_replaces(kept: &TraceSpan, new: &TraceSpan) -> bool {
+    kept.status == SpanStatus::Running || new.status != SpanStatus::Running
+}
+
+/// 終わっていないスパンも含めた長さ（ミリ秒）。
+pub fn span_elapsed_ms(span: &TraceSpan, now_ms: i64) -> i64 {
+    match span.duration_ms {
+        Some(duration) => i64::from(duration),
+        None => (now_ms - span.started_ms).max(0),
+    }
+}
+
 /// 順番待ちの発言の送り先。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueueTarget {
@@ -471,6 +567,7 @@ pub trait DeckStore:
     CoordinatorStore
     + BoardSyncStore
     + UiPickStore
+    + TraceStore
     + SendQueueStore
     + AgentConfigStore
     + HarnessStore

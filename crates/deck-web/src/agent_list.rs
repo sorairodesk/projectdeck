@@ -297,7 +297,7 @@ pub fn usage_label(usage: &UsageTotal) -> String {
 }
 
 /// トークン数を短く書く（1,234 → 1.2k、1,234,567 → 1.2M）。
-fn tokens(count: i64) -> String {
+pub(crate) fn tokens(count: i64) -> String {
     let n = count.max(0) as f64;
     if n >= 1_000_000.0 {
         format!("{:.1}M", n / 1_000_000.0)

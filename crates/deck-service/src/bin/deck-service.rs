@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use deck_agent::otel::TraceExport;
 use deck_agent::{
     AgentCheck, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, DEFAULT_AGENT_CHECK_TIMEOUT,
     ProcessCliLauncher, ProcessPool, run_agent_check,
@@ -107,6 +108,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     };
     let config = FileConfig::load(Path::new(path))?;
+    // Claude の利用枠の金額の単価（設定の隣の claude-prices.json）。読めなければ、確かめるときは断り、
+    // 起動するときは組み込みの単価で数える（金額の目安のために止めない）。
+    let claude_prices = match deck_service::load_claude_prices(Path::new(path)) {
+        Ok(prices) => prices,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!("deck-service: {error}（組み込みの単価で数える）");
+            Vec::new()
+        }
+    };
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -235,6 +246,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mcp_base = format!("http://{}", mcp.local_addr()?);
     let mcp_url = format!("{mcp_base}/mcp");
     let dots = config.dot_settings(Path::new(&home), Some(mcp_url));
+    // Claude Code 自身のトレース（#524）も、このPCの中だけで受ける。鍵の秘密は起動ごとに作る。
+    let traces = if deck_service::agent_traces_enabled(Path::new(path)) {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let export = TraceExport {
+            endpoint: format!(
+                "http://{}{}",
+                listener.local_addr()?,
+                deck_agent::otel::TRACES_PATH
+            ),
+            secret: deck_service::new_trace_secret()?,
+        };
+        Some((listener, export))
+    } else {
+        None
+    };
+    let mut launcher = ProcessCliLauncher::default();
+    if let Some((_, export)) = &traces {
+        launcher = launcher.with_trace_export(export.clone());
+    }
 
     let boards = projects
         .iter()
@@ -250,7 +280,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
-            ClaudeRuntime::new(ProcessCliLauncher::default(), host.clone()),
+            ClaudeRuntime::new(launcher, host.clone()),
             config.pool_limits(),
             host.clone(),
         )),
@@ -340,7 +370,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
             identity.allowed_logins.len()
         );
     }
-    service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    service.enable_host_monitor(
+        HostMonitor::system(config.pool_limits().max_live_processes)
+            .with_claude_prices(claude_prices),
+    )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
@@ -421,6 +454,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut servers = JoinSet::new();
     let mcp_app = mcp_router(service.clone());
     servers.spawn(async move { axum::serve(mcp, mcp_app).await });
+    if let Some((listener, export)) = traces {
+        let receiver = deck_service::TraceReceiver::new(service.clone(), export.secret);
+        let trace_app = deck_service::trace_router(receiver);
+        servers.spawn(async move { axum::serve(listener, trace_app).await });
+    }
     if let Some(cloud) = cloud {
         println!(
             "deck-service: クラウドの MCP: http://{}{}",

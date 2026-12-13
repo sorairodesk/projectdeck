@@ -1,0 +1,43 @@
+name: WASM size
+
+# 画面（deck-web）の WASM を本番と同じ設定でビルドし、大きさが予算を超えていないかを見る（#149）。
+# 予算と測り方は crates/deck-web/build.sh の --check-size にある。release の LTO ビルドで数分かかるので、
+# 画面とその依存が変わった PR と push だけで回す。必須のチェックではない（落ちたら何が増やしたかを見る）。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/deck-web/**
+      - crates/deck-api/**
+      - crates/deck-pick/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/wasm-size.yml
+  push:
+    branches: [develop]
+    paths:
+      - crates/deck-web/**
+      - crates/deck-api/**
+      - crates/deck-pick/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/wasm-size.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('wasm-size-pr-{0}', github.event.pull_request.number) || format('wasm-size-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  size:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: deck-web の WASM の大きさ
+        run: crates/deck-web/build.sh --check-size

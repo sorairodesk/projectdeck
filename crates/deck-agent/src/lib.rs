@@ -12,6 +12,7 @@
 //!   本物は [`ClaudePrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
+//! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod base;
@@ -21,6 +22,7 @@ mod draft;
 pub mod fake;
 mod machine;
 mod memory;
+pub mod otel;
 mod pool;
 mod process;
 mod review;
@@ -29,6 +31,7 @@ mod runtime;
 mod spec;
 #[cfg(test)]
 mod testing;
+mod trace;
 
 pub use base::*;
 pub use check::*;

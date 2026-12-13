@@ -48,3 +48,6 @@ h3 { font-size: var(--text-md); color: var(--ink-muted); }
 .draft-text:read-only { color: var(--ink-muted); }
 .actions { display: flex; gap: var(--space-4); flex-wrap: wrap; }
 
+/* スレッドの会話の見せ方（会話かステップか、#486）。ステップを見ている間は発言の並びを隠す */
+.thread-views { margin-bottom: var(--space-3); }
+.posts[hidden] { display: none; }

@@ -24,6 +24,7 @@ mod sessions;
 mod settings;
 mod state;
 mod threads;
+mod traces;
 mod tracks;
 mod ui_pick;
 mod vault;

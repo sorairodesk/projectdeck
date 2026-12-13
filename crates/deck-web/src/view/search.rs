@@ -10,7 +10,7 @@
 use leptos::html::Input;
 use leptos::prelude::*;
 
-use crate::cards::column_class;
+use crate::cards::{column_class, column_label};
 use crate::search::{self, Hit, HitGroup, KeyAction, Results};
 use crate::sync::Shared;
 use crate::view::parts::{Loading, PageHead, PageTitle};
@@ -201,10 +201,16 @@ fn hit_line(hit: Hit, at: usize, selected: RwSignal<usize>) -> impl IntoView {
         ..
     } = hit;
     let tone = column.map_or("col-plain", column_class);
-    let meta = match detail {
-        Some(detail) => format!("{project}・{detail}"),
-        None => project,
-    };
+    // 列は色の点だけでなく、名前でも出す（色だけの手がかりにしない、#220）。
+    let mut meta = project;
+    for part in column
+        .map(column_label)
+        .into_iter()
+        .chain(detail.as_deref())
+    {
+        meta.push('・');
+        meta.push_str(part);
+    }
     let on = move || selected.get() == at;
     view! {
         <li role="none">

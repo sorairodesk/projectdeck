@@ -703,6 +703,109 @@ pub struct FileConfig {
     pub fix_loop_max_minutes: Option<u32>,
 }
 
+/// Claude の利用枠の金額（`host_status/claude_prices.rs`、#526）の単価を上書き・追加するファイル。設定の
+/// ファイルと同じフォルダに置く。
+///
+/// 設定の欄にしないのは、前の版が設定の知らない欄を受け付けない（`deny_unknown_fields`）ため。別の
+/// ファイルなら、書いたままでも前の版に戻せる（前の版はこのファイルを読まない）。
+pub const CLAUDE_PRICES_FILE: &str = "claude-prices.json";
+
+/// 設定のファイル（`config_path`）の隣の [`CLAUDE_PRICES_FILE`] を読む。中身はモデルの名前の先頭
+/// （例: `claude-opus-5-5`）から単価（[`ClaudePriceConfig`]）への表。ファイルがなければ空（組み込みの
+/// 表のまま）。
+pub fn load_claude_prices(config_path: &Path) -> Result<Vec<(String, crate::ClaudePrice)>, String> {
+    let path = config_path.with_file_name(CLAUDE_PRICES_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    parse_claude_prices(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// [`CLAUDE_PRICES_FILE`] の中身を読む。
+pub fn parse_claude_prices(text: &str) -> Result<Vec<(String, crate::ClaudePrice)>, String> {
+    let prices: BTreeMap<String, ClaudePriceConfig> =
+        serde_json::from_str(text).map_err(|error| error.to_string())?;
+    prices
+        .into_iter()
+        .map(|(model, price)| {
+            price.check(&model)?;
+            Ok((model, price.price()))
+        })
+        .collect()
+}
+
+/// モデル1つの単価（100万トークンあたりのドル）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudePriceConfig {
+    pub input: UsdPerMtok,
+    pub output: UsdPerMtok,
+    /// キャッシュの書き込み（5分）。省くと入力の 1.25 倍。
+    #[serde(default)]
+    pub cache_write_5m: Option<UsdPerMtok>,
+    /// キャッシュの書き込み（1時間）。省くと入力の 2 倍。
+    #[serde(default)]
+    pub cache_write_1h: Option<UsdPerMtok>,
+    /// キャッシュの読み。省くと入力の 0.1 倍。
+    #[serde(default)]
+    pub cache_read: Option<UsdPerMtok>,
+    /// 高速モードの入力。`fast_output` と一緒に書く。省くと高速モードでも通常の単価。
+    #[serde(default)]
+    pub fast_input: Option<UsdPerMtok>,
+    #[serde(default)]
+    pub fast_output: Option<UsdPerMtok>,
+}
+
+/// 100万トークンあたりのドル（0 以上 10000 以下）。中では1トークンあたりの 10億分の1ドルで持つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "f64")]
+pub struct UsdPerMtok(pub i64);
+
+impl TryFrom<f64> for UsdPerMtok {
+    type Error = String;
+
+    fn try_from(usd: f64) -> Result<Self, String> {
+        if !usd.is_finite() || !(0.0..=10_000.0).contains(&usd) {
+            return Err(format!(
+                "claude-prices.json の単価は 0 以上 10000 以下のドルで書く: {usd}"
+            ));
+        }
+        Ok(Self(crate::per_mtok(usd)))
+    }
+}
+
+impl ClaudePriceConfig {
+    fn check(&self, model: &str) -> Result<(), String> {
+        if model.trim().is_empty() || model.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "claude-prices.json のモデルの名前「{model}」は空白を入れずに書く"
+            ));
+        }
+        if self.fast_input.is_some() != self.fast_output.is_some() {
+            return Err(format!(
+                "claude-prices.json の {model} は fast_input と fast_output を両方書くか、両方省く"
+            ));
+        }
+        Ok(())
+    }
+
+    fn price(&self) -> crate::ClaudePrice {
+        crate::ClaudePrice {
+            input: self.input.0,
+            output: self.output.0,
+            cache_write_5m: self.cache_write_5m.map(|price| price.0),
+            cache_write_1h: self.cache_write_1h.map(|price| price.0),
+            cache_read: self.cache_read.map(|price| price.0),
+            fast: self
+                .fast_input
+                .zip(self.fast_output)
+                .map(|(i, o)| (i.0, o.0)),
+        }
+    }
+}
+
 impl MergeQueueSettings {
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or("develop")
@@ -1460,6 +1563,57 @@ mod tests {
             let error = FileConfig::parse(&config.to_string()).unwrap_err();
             assert!(error.contains("typo_field"), "{at}: {error}");
         }
+    }
+
+    #[test]
+    fn claude_prices_file_overrides_models_in_usd_per_mtok() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        // ファイルがなければ組み込みの表のまま。
+        assert!(load_claude_prices(&config).unwrap().is_empty());
+        std::fs::write(
+            dir.path().join(CLAUDE_PRICES_FILE),
+            r#"{"claude-opus-5-5": {"input": 4, "output": 20, "cache_read": 0.2,
+                                    "fast_input": 8, "fast_output": 40},
+                "claude-private-1": {"input": 0.125, "output": 1}}"#,
+        )
+        .unwrap();
+        let prices = load_claude_prices(&config).unwrap();
+        assert_eq!(prices.len(), 2);
+        assert_eq!(prices[0].0, "claude-opus-5-5");
+        assert_eq!(
+            prices[0].1,
+            crate::ClaudePrice {
+                input: 4_000,
+                output: 20_000,
+                cache_write_5m: None,
+                cache_write_1h: None,
+                cache_read: Some(200),
+                fast: Some((8_000, 40_000)),
+            }
+        );
+        assert_eq!(prices[1].1.input, 125);
+        std::fs::write(dir.path().join(CLAUDE_PRICES_FILE), "{").unwrap();
+        let error = load_claude_prices(&config).unwrap_err();
+        assert!(error.contains(CLAUDE_PRICES_FILE), "{error}");
+        for bad in [
+            r#"{"claude-x": {"input": -1, "output": 1}}"#,
+            r#"{"claude-x": {"input": 20000, "output": 1}}"#,
+            r#"{"claude-x": {"input": 1}}"#,
+            r#"{"claude-x": {"input": 1, "output": 1, "fast_input": 2}}"#,
+            r#"{"claude-x": {"input": 1, "output": 1, "typo": 2}}"#,
+            r#"{"claude x": {"input": 1, "output": 1}}"#,
+            r#"{"": {"input": 1, "output": 1}}"#,
+        ] {
+            assert!(parse_claude_prices(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn claude_prices_are_not_a_config_field() {
+        // 前の版に戻せるように、設定の欄にはしない（前の版は知らない欄で起動しない）。
+        let with = SAMPLE.replacen("\"host_id\"", "\"claude_prices\": {}, \"host_id\"", 1);
+        assert!(FileConfig::parse(&with).is_err());
     }
 
     #[test]

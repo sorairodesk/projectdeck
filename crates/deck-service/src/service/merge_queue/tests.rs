@@ -9,7 +9,10 @@ use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, FakePrReviewer};
 use deck_sources::fake::{
     FakeAgentSource, FakeBoard, FakeMergeQueueGitHub, FakeQueuePr, FakeWorkSource,
 };
-use deck_sources::{BranchState, ChecksSummary, GitHubIssueWriter, SystemRunner, TranscriptReader};
+use deck_sources::{
+    BranchState, ChecksSummary, CommandOutput, CommandRunner, GitHubIssueWriter, ProjectConfig,
+    SourceError, SystemRunner, TranscriptReader,
+};
 use deck_store::fake::MemoryStore;
 use deck_store::{IconStore, IdeaStore};
 
@@ -71,8 +74,74 @@ fn item(number: u32) -> GitHubItem {
     GitHubItem::new(repo(), IssueNumber(number))
 }
 
+/// 偽の `gh`：Issue の作成と一覧だけ（テストの案の Track にする流れ、[`super::test_ideas`]）。
+#[derive(Clone, Default)]
+struct TestIssues(Arc<Mutex<Vec<(String, String)>>>);
+
+/// 偽の `gh` が最初に付ける Issue の番号。
+const FIRST_ISSUE: usize = 900;
+
+impl TestIssues {
+    /// 作った Issue の（題, 本文）。
+    fn created(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn writer(&self) -> GitHubIssueWriter {
+        let config = ProjectConfig {
+            id: project(),
+            name: "ProjectDeck".into(),
+            column: deck_api::Column::InProgress,
+            priority: None,
+            tags: vec![],
+            repos: vec![repo()],
+            board: None,
+        };
+        GitHubIssueWriter::with_runner(vec![config], Box::new(self.clone()))
+    }
+}
+
+impl CommandRunner for TestIssues {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        assert_eq!((program, args[0]), ("gh", "api"));
+        let mut issues = self.0.lock().unwrap();
+        let json = |number: usize, body: &str| {
+            serde_json::json!({
+                "number": number,
+                "html_url": format!("https://github.com/example/project-deck/issues/{number}"),
+                "body": body,
+            })
+        };
+        let value = match args.contains(&"--paginate") {
+            true => {
+                let page: Vec<_> = (FIRST_ISSUE..)
+                    .zip(issues.iter())
+                    .map(|(number, (_, body))| json(number, body))
+                    .collect();
+                serde_json::json!([page])
+            }
+            false => {
+                let field = |name: &str| {
+                    args.iter()
+                        .find_map(|a| a.strip_prefix(name))
+                        .unwrap()
+                        .to_string()
+                };
+                issues.push((field("title="), field("body=")));
+                json(FIRST_ISSUE + issues.len() - 1, &issues.last().unwrap().1)
+            }
+        };
+        Ok(CommandOutput {
+            code: Some(0),
+            stdout: value.to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
 struct Harness {
     service: Service,
+    issues: TestIssues,
     github: Arc<FakeMergeQueueGitHub>,
     deployer: Arc<FakeDeployer>,
     reviewer: FakePrReviewer,
@@ -98,6 +167,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     let board = Arc::new(FakeBoard::default());
+    let issues = TestIssues::default();
     let service = Service::new(Deps {
         store: Box::new(MemoryStore::default()),
         runtime: Box::new(FakeAgentRuntime::default()),
@@ -132,7 +202,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
             ..Default::default()
         },
         ideas: IdeaStore::new(home.path().join("ideas")),
-        issues: GitHubIssueWriter::new(Vec::new()),
+        issues: issues.writer(),
         reports_dir: home.path().join("reports"),
         reports_limit_bytes: 1 << 30,
         media_runner: Arc::new(SystemRunner::default()),
@@ -180,6 +250,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
     service.enable_merge_queue(queue).unwrap();
     Harness {
         service,
+        issues,
         github,
         deployer,
         reviewer,
@@ -1573,4 +1644,224 @@ fn a_pr_without_the_issue_done_checks_in_its_body_is_declined_without_calling_th
     h.tick();
     assert_eq!(h.reviewer.requests().len(), 1);
     assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+}
+
+#[test]
+fn the_review_record_ends_with_the_table_of_changed_files_and_their_tests() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.diffs.insert(
+            1,
+            Some(
+                "diff --git a/crates/s/src/q.rs b/crates/s/src/q.rs\n--- a/crates/s/src/q.rs\n\
+                 +++ b/crates/s/src/q.rs\n@@ -1 +1 @@\n-a\n+b\n\
+                 diff --git a/crates/s/src/new.rs b/crates/s/src/new.rs\n--- /dev/null\n\
+                 +++ b/crates/s/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n"
+                    .into(),
+            ),
+        );
+        repo.files.insert(
+            "crates/s/src/q.rs".into(),
+            "#[cfg(test)]\nmod tests {}\n".into(),
+        );
+        repo.files
+            .insert("crates/s/src/new.rs".into(), "fn n() {}\n".into());
+    }
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(
+        text.contains("［テストの対応］変えた本体のファイル 2 件"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "テストはあるが今回は変えていない:\n- `crates/s/src/q.rs`（同じファイルの中）"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("テストが見つからない:\n- `crates/s/src/new.rs`"),
+        "{text}"
+    );
+}
+
+/// 変えた本体のファイル `crates/s/src/new.rs` にテストが見つからない PR を開き、レビュー担当に
+/// テストの案を出させる。
+fn pr_with_test_ideas(h: &Harness, number: u32) {
+    h.open_pr(number);
+    h.github.repo.lock().unwrap().diffs.insert(
+        number,
+        Some(
+            "diff --git a/crates/s/src/new.rs b/crates/s/src/new.rs\n--- /dev/null\n\
+             +++ b/crates/s/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n"
+                .into(),
+        ),
+    );
+    h.reviewer
+        .suggest_tests(number, "- `crates/s/src/new.rs`: 空の入力で n が落ちないか");
+}
+
+fn test_ideas_attention(h: &Harness, number: u32) -> Option<AttentionItem> {
+    let id = AttentionId(format!("test-ideas:example:project-deck:{number}"));
+    lock(&h.service.inner).store.attention(&id).ok()
+}
+
+fn choose(h: &Harness, id: &AttentionId, index: u32) {
+    h.service
+        .answer_attention(
+            id,
+            AnswerRequest {
+                answer: AttentionAnswer::Choice(ChoiceAnswer {
+                    indexes: vec![index],
+                    edits: None,
+                }),
+                idempotency_key: h.key(),
+            },
+        )
+        .unwrap();
+}
+
+fn tracks(h: &Harness) -> Vec<Track> {
+    lock(&h.service.inner).store.state().unwrap().tracks
+}
+
+#[test]
+fn test_ideas_are_asked_and_adopting_them_makes_one_issue_and_one_todo_track() {
+    let h = reviewing(false);
+    h.service.poll_works().unwrap();
+    pr_with_test_ideas(&h, 1);
+    h.tick();
+    // 案は merge を止めない。PR はキューに進み、案は記録の表の後ろに残る。
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(
+        text.ends_with("［テストの案］\n- `crates/s/src/new.rs`: 空の入力で n が落ちないか"),
+        "{text}"
+    );
+    let asked = test_ideas_attention(&h, 1).expect("判断待ちを開く");
+    assert_eq!(asked.status, AttentionStatus::Open);
+    assert_eq!(asked.options, ["Track にする", "足さない"]);
+    assert_eq!(asked.recommended, None);
+    assert_eq!(asked.deadline, None);
+    assert!(asked.ask.contains("PR #1「PR 1」"), "{}", asked.ask);
+    // 答えるまでは何も作らない。
+    h.tick();
+    assert!(h.issues.created().is_empty());
+
+    choose(&h, &asked.id, 0);
+    h.tick();
+    let created = h.issues.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].0, "PR #1 で足すとよいテスト");
+    assert!(
+        created[0]
+            .1
+            .contains("- `crates/s/src/new.rs`: 空の入力で n が落ちないか"),
+        "{}",
+        created[0].1
+    );
+    assert!(
+        created[0]
+            .1
+            .contains("<!-- deck-test-ideas:example/project-deck#1 -->")
+    );
+    let made: Vec<Track> = tracks(&h)
+        .into_iter()
+        .filter(|t| t.title == "テストを足す: PR #1")
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].column, deck_api::Column::Todo);
+    let issue = GitHubItem::new(repo(), IssueNumber(FIRST_ISSUE as u32));
+    assert_eq!(made[0].links[0].item, TrackItem::Issue(issue));
+
+    // 次の回も、サービスを入れ替えたあとに拾い直しても、二重には作らない。
+    h.tick();
+    lock(&h.service.merge_queue.get().unwrap().test_ideas).seeded = false;
+    h.tick();
+    assert_eq!(h.issues.created().len(), 1);
+    let again = tracks(&h)
+        .into_iter()
+        .filter(|t| t.title == "テストを足す: PR #1")
+        .count();
+    assert_eq!(again, 1);
+}
+
+#[test]
+fn declined_test_ideas_make_nothing_and_the_pr_is_not_asked_again() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.tick();
+    let asked = test_ideas_attention(&h, 1).unwrap();
+    choose(&h, &asked.id, 1);
+    h.tick();
+    assert!(h.issues.created().is_empty());
+    assert!(
+        !tracks(&h)
+            .iter()
+            .any(|t| t.title.starts_with("テストを足す"))
+    );
+    // 同じ PR に新しい push があって、また案が出ても、聞き直さない。
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .prs
+        .get_mut(&1)
+        .unwrap()
+        .head_sha = "h1b".into();
+    h.tick();
+    let still = test_ideas_attention(&h, 1).unwrap();
+    assert_eq!(still.status, AttentionStatus::Answered);
+}
+
+#[test]
+fn test_ideas_are_not_asked_when_every_changed_file_has_a_test() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.github.repo.lock().unwrap().files.insert(
+        "crates/s/tests/new.rs".into(),
+        "#[test]\nfn t() {}\n".into(),
+    );
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    assert!(!h.review(1).review.unwrap().contains("［テストの案］"));
+    assert!(test_ideas_attention(&h, 1).is_none());
+}
+
+#[test]
+fn a_declined_review_is_written_once_to_the_failure_record() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject(1, "境界の値で落ちる");
+    // 最初の回は記録を始めるだけで、この回の差し戻しは次の回に書く。
+    h.tick();
+    h.tick();
+    h.tick();
+    let file = h._home.path().join(super::INCIDENTS_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let line = &lines[0];
+    assert_eq!(line["kind"], "review_declined");
+    assert_eq!(line["key"], "review-declined:example/project-deck#1:h1");
+    assert_eq!(line["repo"], "example/project-deck");
+    assert_eq!(line["pr"], 1);
+    assert_eq!(line["head"], "h1");
+    assert_eq!(line["title"], "PR 1");
+    assert!(
+        line["reason"]
+            .as_str()
+            .unwrap()
+            .contains("境界の値で落ちる"),
+        "{line}"
+    );
+    assert!(line.get("before_start").is_none(), "{line}");
 }

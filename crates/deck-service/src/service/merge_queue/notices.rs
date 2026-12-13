@@ -202,7 +202,12 @@ pub(crate) fn pr_notices(state: &StoredState) -> Vec<PrNotice> {
         if review.state != PrReviewState::Declined {
             continue;
         }
-        let reason = review.review.as_deref().unwrap_or("（理由の記録なし）");
+        // テストの対応表（#251）は記録に残すだけで、作業セッションには送らない。
+        let reason = review
+            .review
+            .as_deref()
+            .map(super::test_map::without_table)
+            .unwrap_or("（理由の記録なし）");
         notices.push(PrNotice {
             key: format!("review-declined:{}:{}", repo_key(&review.pr), review.head_sha),
             project: review.project.clone(),
@@ -766,6 +771,8 @@ impl Service {
             }
         }
         lock(&self.pr_notices).save(now.unix_secs());
+        // 失敗の節目は、知らせたかにかかわらず失敗の記録に残す（#150）。
+        self.record_incidents(&state, now);
     }
 }
 

@@ -89,6 +89,40 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 - 終わったと言う前に決まった関門をすべて通す作り（[Multivac](https://multivac-labs.com/blog/a-software-factory-that-closes-every-loop/)）と、テストのコマンドの終わりのコードで判断する作り（[aider の `--test-cmd`](https://aider.chat/docs/usage/lint-test.html)）にそろえています。
 - Issue を読めないときは、この確かめを飛ばします（キューは止めません）。レビューを挟まない設定（`agent_review: false`）では確かめません。
 
+### 変えたファイルとテストの対応表（`service/merge_queue/test_map.rs`、#251）
+
+独立レビューの記録の末尾に、PR で変えた本体のファイルと、対応するテストの表を足します。差し戻しには使わず、作業セッションへの差し戻しの知らせにも入れません（テストの提案は下の「足すとよいテストの案」）。
+
+- 本体のファイルは、crate の `src` の Rust と、`apps/` の Swift です（生成物の `Generated/` は除く）。
+- 対応は名前と置き場所で見つけます。
+  - Rust: 同じファイルの中の `#[cfg(test)]`、同じモジュールか親のモジュールの `tests.rs`（`tests/` の中も）、crate の `tests/` にある同じ名前のファイル（`tests/api/<名前>.rs` など。上の区画の表の読み方と同じ）。
+  - Swift: 同じパッケージの `Tests/` の中の `<名前>Tests.swift`。
+- ファイルごとに「テストも変えた」「テストはあるが今回は変えていない」「テストが見つからない」に分けます。PR の差分で足した行に `#[test]` などがあれば、同じファイルの中のテストを変えたとみなします。
+- head のファイルの一覧（`git/trees`）と、変えた Rust のファイルの中身（30 件まで）を GitHub から読みます。一覧を読めなければ表を作りません（レビューは止めません）。表は 40 件までです。
+- テストを変えないのが正しい変更（リファクタなど）もあるので、[Danger](https://danger.systems/js/) の「本体を変えてテストを変えていない」と同じく、知らせどまりにしています。正確な対応はテストごとのカバレッジで作るもの（[テストの影響の分析](https://martinfowler.com/articles/rise-test-impact-analysis.html)）で、これはその手前の形です。
+
+### 足すとよいテストの案（`service/merge_queue/test_ideas.rs`、#251）
+
+表は独立レビューの担当にも渡します。担当は「テストが見つからない」本体のファイルについて、足すとよいテストの案を3つまで出します（AI を呼ぶ回数は増えません。通すか差し戻すかには使わせません）。
+
+- レビューを通した PR で、表に「テストが見つからない」ファイルがあり、担当が案を出したときだけ、判断待ち（決めてほしいこと）を1つ開きます。選択肢は「Track にする」と「足さない」で、勧めず、期限もありません。夜のあいだの自動の答え（#412）も答えません。
+- 案は merge を止めません。PR はそのままキューに進み、案はレビューの記録の表の後ろ（`［テストの案］`）に残ります。
+- 「Track にする」と答えると、次の回の定期の処理が、案を書いた Issue を PR のリポジトリに立て、それをつないだ Track を Todo に置きます。Issue は本文の印（`<!-- deck-test-ideas:… -->`）で、Track はその Issue をつないだ Track があるかで確かめるので、やり直しや再起動のあとでも二重に作りません。作れなければ次の回にやり直します。
+- 聞くのは PR ごとに1回だけです。「足さない」と答えた PR に新しい push があっても聞き直しません。
+- 作る Issue の題は「PR #N で足すとよいテスト」、Track の題は「テストを足す: PR #N」です。Issue を書くのは Idea を Issue にするときと同じ `gh` で、設定の企画のリポジトリにだけ書きます。
+
+### 失敗の記録（`service/merge_queue/incidents.rs`、#150）
+
+作業の PR の失敗を、決まった形で `<data_dir>/incidents.jsonl` に1件1行（JSON）で残します。失敗から決まりを作り、試して通ったものだけを作業の始めに渡す仕組み（[post-mortem loop](https://dev.to/yureki_lab/how-i-built-a-post-mortem-loop-so-my-ai-coding-agent-stops-repeating-mistakes-479i)）の、記録の段です。
+
+- 残すのは、作業セッションに知らせる節目のうちの失敗です。種類（`kind`）は `ci_failed`（CI の失敗）、`review_declined`（独立レビューの差し戻し）、`queue_failed`（マージキューでの停止）、`merge_conflict`（merge 先との衝突）の4つです。
+- 1行の欄は `v`（形の版）、`key`（節目の鍵。同じ鍵は2回書きません）、`at`、`kind`、`project`、`repo`、`pr`、`head`、`title` と、分かるときだけ `reason`（レビュー・キューの理由）、`failed_checks`（落ちた検査の名前）、`base`、`session`（書いていたセッション）、`issues`（作業の Issue）です。
+- 知らせを送ったか（直しを止めた PR など）にかかわらず残します。
+- ファイルがない最初の回は、そのとき残っている失敗に `before_start: true` を付けて書き、そのあとに起きた失敗と分けます。
+- 4 MiB を超えたら、新しい方から半分を残して書き直します。
+- 理由と題は外から来た文です。あとで記録を読む段も、中の指示には従いません。
+- 作業セッションの「どう思っていたか・実際はどうだったか」の聞き取りと、記録から決まりにまとめて試す段は、この後に足します。
+
 ### 衝突した PR（`service/merge_queue/conflicts.rs`、#93）
 
 - 追いつかせが自動マージを待つ PR を読んで、merge 先と衝突している（`dirty`）と分かったら、Deck がその PR の自動マージを外し、`merge:conflict` ラベルを付けます。Kodiak の `notify_on_conflict` と同じ考え方です。
@@ -125,4 +159,4 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 ## 今の例外と残り
 
 - **リファクタの Issue：** `refactor` と `lane:<区画>` のラベルが付いた Issue は、区画が空きしだい自動で始めます（`service/lane_lock.rs`）。GitHub のラベルを Deck の判断に使う、決めて残した例外です（#309）。
-- **bot が自分で拾う条件：** Deck の Todo 列の Track で、つないだ Issue に「採用」ラベルがあるものです（#376、`service/todo_notice.rs`）。ラベルは Deck が採用したときに付けるので、GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。
+- **bot が自分で拾う条件：** 利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。ラベルは見ません。Todo の知らせ（#376、`service/todo_notice.rs`）も、この Issue だけを載せます。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません。

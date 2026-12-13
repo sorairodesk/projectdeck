@@ -9,8 +9,8 @@
 //! 決めるもの:
 //!
 //! - 作業セッションの権限の確認のうち、読み取りと元に戻せる書き込み：その1回だけ許可する。
-//! - dot の書き込みのうち、Idea の列に Track を作る、Idea の外で Track を動かす、「採用」ラベルの
-//!   Issue の作業を始める、同じ企画の作業のセッションに送る、採用していない Track に Issue を作る、
+//! - dot の書き込みのうち、Idea の列に Track を作る、Idea の外で Track を動かす、採用した
+//!   Track（Todo・作業中・Preview）の Issue の作業を始める、同じ企画の作業のセッションに送る、採用していない Track に Issue を作る、
 //!   Deck の名義で立てた Issue に Idea の精査を書く：許可する。
 //! - 再起動のあとの再開：再開する（セッションへの知らせは「おやすみモードで再開した」と書く）。
 //!
@@ -21,7 +21,7 @@ use deck_agent::AgentRuntime;
 use deck_api::*;
 use deck_store::{CoordinatorRecord, StoredState};
 
-use super::dot_writes::{DotWrite, picked_up, same_repo};
+use super::dot_writes::{DotWrite, adopted_work, same_repo};
 use super::{Service, is_dot_write, lock, merge_queue, restart_permission};
 
 /// おやすみモードで答えるときの再送の鍵の頭。判断待ちごとに1つ。
@@ -55,7 +55,6 @@ impl Service {
             state: &state,
             dots: &dots,
         };
-        let label = self.pickup_label();
         for item in &state.open_attention {
             // 答えたものは、閉じる出来事が届く前でも二度は答えない。答えられなかったものも、同じ夜には
             // 答え直さない。
@@ -65,7 +64,7 @@ impl Service {
             {
                 continue;
             }
-            let Some(answer) = overnight_answer(item, &seen, &label) else {
+            let Some(answer) = overnight_answer(item, &seen) else {
                 continue;
             };
             // 見回りの途中で夜が終わったら、そこでやめる。
@@ -124,7 +123,7 @@ struct Seen<'a> {
 }
 
 /// 表で「決める」判断待ちへの答え。決めないものは `None`。
-fn overnight_answer(item: &AttentionItem, seen: &Seen, label: &str) -> Option<AttentionAnswer> {
+fn overnight_answer(item: &AttentionItem, seen: &Seen) -> Option<AttentionAnswer> {
     if restart_permission::is_restart_ask(&item.id) {
         // 再開できずに出し直した問いには答えない（夜のあいだ、見回りのたびに再開を試し続けないように）。
         let reissued = item
@@ -152,7 +151,7 @@ fn overnight_answer(item: &AttentionItem, seen: &Seen, label: &str) -> Option<At
     if is_dot_write(&item.id) {
         let preview = &item.permission.as_ref()?.input_preview;
         let write: DotWrite = serde_json::from_str(preview).ok()?;
-        return dot_write_allowed(&write, item, seen, label).then(allow_once);
+        return dot_write_allowed(&write, item, seen).then(allow_once);
     }
     if item.id.0.starts_with(PERMISSION_PREFIX)
         && matches!(item.risk, Some(RiskTier::Read | RiskTier::ReversibleWrite))
@@ -163,7 +162,7 @@ fn overnight_answer(item: &AttentionItem, seen: &Seen, label: &str) -> Option<At
 }
 
 /// dot の書き込みのうち、夜に許可するものか。
-fn dot_write_allowed(write: &DotWrite, item: &AttentionItem, seen: &Seen, label: &str) -> bool {
+fn dot_write_allowed(write: &DotWrite, item: &AttentionItem, seen: &Seen) -> bool {
     let state = seen.state;
     let track = |id: &TrackId| state.tracks.iter().find(|t| &t.id == id);
     match write {
@@ -173,7 +172,7 @@ fn dot_write_allowed(write: &DotWrite, item: &AttentionItem, seen: &Seen, label:
         DotWrite::MoveTrack {
             track: id, from, ..
         } => *from != Column::Idea && track(id).is_some_and(|t| t.column == *from),
-        DotWrite::StartSession { work, .. } => picked_up(state, work, label),
+        DotWrite::StartSession { work, .. } => adopted_work(state, work),
         DotWrite::SendMessage { session, .. } => sends_to_own_work(item, session, seen),
         // 採用した Track に足す Issue は採用でもあるので、利用者が決める。
         DotWrite::CreateIssue {
@@ -320,13 +319,14 @@ mod tests {
     fn state() -> StoredState {
         StoredState {
             tracks: vec![
-                track("idea", Column::Idea),
+                linked(track("idea", Column::Idea), 2),
                 track("todo", Column::Todo),
-                track("wip", Column::InProgress),
+                linked(track("wip", Column::InProgress), 1),
             ],
+            // 拾う条件は Track の列。ラベルは見ない（#1 にはなく、#2 にはある）。
             works: vec![
-                work(1, &["採用"], None),
-                work(2, &[], None),
+                work(1, &[], None),
+                work(2, &["採用"], None),
                 work(3, &[], Some("someone")),
             ],
             sessions: vec![
@@ -350,6 +350,14 @@ mod tests {
             ],
             ..StoredState::default()
         }
+    }
+
+    fn linked(mut track: Track, issue: u32) -> Track {
+        track.links.push(TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(issue))),
+            origin: LinkOrigin::Auto,
+        });
+        track
     }
 
     fn dots() -> Vec<CoordinatorRecord> {
@@ -415,7 +423,7 @@ mod tests {
             state: &state,
             dots: &dots,
         };
-        overnight_answer(item, &seen, "採用").is_some()
+        overnight_answer(item, &seen).is_some()
     }
 
     fn issue(number: u32) -> serde_json::Value {
@@ -445,7 +453,7 @@ mod tests {
             state: &state,
             dots: &dots,
         };
-        let Some(AttentionAnswer::Allow(allow)) = overnight_answer(&read, &seen, "採用") else {
+        let Some(AttentionAnswer::Allow(allow)) = overnight_answer(&read, &seen) else {
             panic!("許可する");
         };
         assert!(!allow.remember, "以後も許可にはしない");
@@ -486,7 +494,11 @@ mod tests {
                 "prompt": "やる"}))
         };
         assert!(decides(&start(1)));
-        assert!(!decides(&start(2)), "「採用」ラベルのない Issue");
+        assert!(
+            !decides(&start(2)),
+            "Idea の Track の Issue（ラベルがあっても）"
+        );
+        assert!(!decides(&start(4)), "Track につないでいない Issue");
         let send = |session: &str| {
             dot_write(json!({"op": "send_message", "session": session, "text": "続けて"}))
         };

@@ -463,11 +463,17 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
 
 /// 作業の作業フォルダが決まり、企画の dot がいる状態。
 /// 企画 `p` の承認の設定をすべて「自動」にした dot。
+/// 作業を始める・送るの承認を「自動」にし、#1・#2 の Track を利用者が採用した（Todo に上げた）dot。
+/// bot が承認なしに始めるのは、採用した Track の Issue だけ（#299）。
 async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let (h, app) = new_project_dot_harness(store).await;
     for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
         let k = format!("auto-{kind:?}");
         set_mode(&h, kind, ApprovalMode::Auto, &k).await;
+    }
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(&h, &track, &format!("adopt-{issue}")).await;
     }
     (h, app)
 }
@@ -489,15 +495,6 @@ async fn written(app: &Router, name: &str, arguments: serde_json::Value) -> serd
     let (is_error, text) = tool(app, "project-p", name, arguments).await;
     assert!(!is_error, "{name}: {text}");
     serde_json::from_str(&text).unwrap()
-}
-
-/// 利用者が画面で Track を Todo に上げる（採用する）。bot は Idea から上げられない。
-async fn adopt(h: &Harness, track: &str, k: &str) {
-    let update = UpdateTrackRequest {
-        column: Some(Column::Todo),
-        ..track_change(k)
-    };
-    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
 }
 
 fn deny() -> AttentionAnswer {
@@ -667,6 +664,51 @@ async fn dot_writes_run_directly_by_default() {
     assert!(h.state().await.attention.is_empty());
 }
 
+/// Idea の Track に足す Issue を頼んだあとで、利用者がその Track を採用したら、頼みを許可しても Issue を
+/// 作らない（#299）。許可したのは採用した Track に足すことではなく、足すと bot が承認なしに始められる
+/// ようになるため。
+#[tokio::test]
+async fn an_issue_asked_for_an_idea_track_is_not_added_once_the_track_is_adopted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "Issue のない作業" }),
+    )
+    .await;
+    let track = created["track"]["id"].as_str().unwrap().to_string();
+    let arguments = serde_json::json!({
+        "title": "設定の画面を作る", "body": "詳しく", "track": track,
+    });
+    let reply = written(&app, "create_issue", arguments).await;
+    assert_eq!(reply["status"], "awaiting_approval");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    adopt(&h, &track, "adopt").await;
+    let _ = answer(&h, &id, allow(), "a").await;
+    assert!(h.github.state().issues.is_empty(), "採用したあとは作らない");
+    let told = notices(&h);
+    assert!(
+        told.iter().any(|(_, text)| text.contains("採用の列")),
+        "{told:?}"
+    );
+
+    // 採用した Track に足すと頼み直せば、承認の問いに、bot が始められるようになることを書く。
+    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let reply = written(&app, "create_issue", more).await;
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let ask = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap()
+        .ask;
+    assert!(ask.contains("承認なしに始められる"), "{ask}");
+    let _: AttentionItem = read(answer(&h, &id, allow(), "b").await).await;
+    assert_eq!(h.github.state().issues.len(), 1, "頼み直したものは作る");
+}
+
 #[tokio::test]
 async fn dot_creates_an_issue_for_a_track_after_approval() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
@@ -731,8 +773,8 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
     let told = notices(&h);
     assert!(told[0].1.contains("許可"), "{told:?}");
 
-    // 付けた Issue で作業を始められる。bot が作った Issue にはまだ「採用」ラベルがないので、
-    // 始めるのは承認のあと。
+    // 付けた Issue で作業を始められる。Track はまだ Idea（利用者が採用していない）なので、始めるのは
+    // 承認のあと。
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     let waiting = written(&app, "start_track_session", start).await;
     assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
@@ -745,7 +787,10 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
         .find(|a| a.id == id)
         .unwrap()
         .ask;
-    assert!(ask.contains("「採用」ラベルのない Issue"), "{ask}");
+    assert!(
+        ask.contains("採用した Track（Todo・作業中・Preview）につないだ Issue ではない"),
+        "{ask}"
+    );
     let _: AttentionItem = read(answer(&h, &id, allow(), "b").await).await;
     assert!(
         h.runtime
@@ -791,7 +836,7 @@ async fn dot_issue_without_a_track_gets_one_at_once() {
     assert_eq!(again["track"].as_str(), Some(track.as_str()));
     assert_eq!(h.state().await.tracks.len(), state.tracks.len());
 
-    // 返った Track で始められる（「採用」ラベルがまだないので、承認を待つ）。
+    // 返った Track で始められる（Track がまだ Idea なので、承認を待つ）。
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     let waiting = written(&app, "start_track_session", start).await;
     assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
@@ -1287,13 +1332,21 @@ async fn a_dot_cannot_replace_or_supersede_what_is_not_its_own_ask() {
     }
 }
 
-/// bot が承認なしに始めるのは「採用」ラベルの Issue だけ。公開のリポジトリでは、だれでも Issue を
-/// 立てられるため。企画の設定が自動でも、ラベルがなければ承認を挟む。
+/// bot が承認なしに始めるのは、利用者が Deck で採用した Track（Todo・作業中・Preview）の Issue だけ
+/// （#299）。公開のリポジトリでは、だれでも Issue を立てられるため。企画の設定が自動でも、Track が
+/// Idea なら承認を挟む。GitHub の「採用」ラベルは見ない。
 #[tokio::test]
 async fn the_dot_starts_unadopted_issues_only_after_approval() {
-    let (h, app) = dot_harness(MemoryStore::default()).await;
-    h.works.lock().unwrap().works[0].tags.clear();
-    h.service.poll_works().unwrap();
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+        set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+    }
+    // ラベルが付いていても、Track が Idea のままなら承認を待つ。
+    assert!(
+        h.works.lock().unwrap().works[0]
+            .tags
+            .contains(&Tag("採用".into()))
+    );
     let track = card_of(&h.state().await, 1).track.id.0;
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     let waiting = written(&app, "start_track_session", start.clone()).await;
@@ -1305,9 +1358,10 @@ async fn the_dot_starts_unadopted_issues_only_after_approval() {
             .any(|c| matches!(c, RuntimeCall::Start(_))),
         "承認までは始めない"
     );
-    // ラベルが付けば、その場で始まる。
-    h.works.lock().unwrap().works[0].tags = vec![Tag("採用".into())];
+    // 利用者が Todo に上げれば、ラベルがなくてもその場で始まる。
+    h.works.lock().unwrap().works[0].tags.clear();
     h.service.poll_works().unwrap();
+    adopt(&h, &track, "adopt").await;
     let started = written(&app, "start_track_session", start).await;
     assert!(started["session"].is_string(), "{started}");
 }
@@ -1338,8 +1392,9 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     .await;
     assert!(is_error, "理由のない頼みは断る");
 
-    // 新しい企画は作業を始めるのに承認が要る。印が下りている間はそのまま。
+    // 新しい企画は作業を始めるのに承認が要る。印が下りている間はそのまま（Track は利用者が採用した）。
     let track = card_of(&h.state().await, 1).track.id.0;
+    adopt(&h, &track, "adopt").await;
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     assert_eq!(
         written(&app, "start_track_session", start.clone()).await["status"],
@@ -2045,9 +2100,9 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
         backup_dir: dir.path().join("backups"),
     };
     let asked = {
+        // #1・#2 は `dot_harness` で利用者が採用した。
         let (h, app) = dot_harness(SqliteStore::open(location.clone()).unwrap()).await;
         let track = card_of(&h.state().await, 1).track.id.0;
-        adopt(&h, &track, "adopt").await;
         set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
         let arguments = serde_json::json!({ "track": track, "column": "preview" });
         let reply = written(&app, "move_track", arguments).await;
@@ -2059,7 +2114,11 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
         .outbox()
         .unwrap();
     let columns: Vec<Column> = waiting.iter().map(|e| e.column).collect();
-    assert_eq!(columns, [Column::Todo], "許可の前は bot の移動を積まない");
+    assert_eq!(
+        columns,
+        [Column::Todo, Column::Todo],
+        "許可の前は bot の移動を積まない"
+    );
 
     let h = harness_with(SqliteStore::open(location.clone()).unwrap());
     let state = h.state().await;
@@ -2069,11 +2128,15 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
     let _: AttentionItem = read(answer(&h, &asked, allow(), "a").await).await;
     assert_eq!(card_of(&h.state().await, 1).track.column, Column::Preview);
     drop(h);
-    // 列の変更は、GitHub Projects へ書く待ちに積む。
+    // 列の変更は、GitHub Projects へ書く待ちに積む（#2 は利用者の採用のまま）。
     let outbox = SqliteStore::open(location).unwrap().outbox().unwrap();
-    assert_eq!(outbox.len(), 1);
-    assert_eq!(outbox[0].item, item(1));
-    assert_eq!(outbox[0].column, Column::Preview);
+    let mut written: Vec<(GitHubItem, Column)> =
+        outbox.iter().map(|e| (e.item.clone(), e.column)).collect();
+    written.sort_by_key(|(item, _)| item.number());
+    assert_eq!(
+        written,
+        [(item(1), Column::Preview), (item(2), Column::Todo)]
+    );
 }
 
 #[tokio::test]
@@ -4015,7 +4078,11 @@ async fn the_bot_cannot_bring_back_a_declined_issue() {
 /// 書かない（#163）。
 #[tokio::test]
 async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
-    let (h, app) = dot_harness(MemoryStore::default()).await;
+    // #1 の Track は Idea のまま（`dot_harness` は採用する）。
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+        set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+    }
     let track = card_of(&h.state().await, 1).track.id.0;
     let arguments = serde_json::json!({
         "track": track, "recommend": "adopt", "text": " 良い点: 早い\n勧めの理由: 小さい ",
@@ -4108,6 +4175,7 @@ async fn a_restart_records_how_each_worker_was_handled() {
         let mut started = Vec::new();
         for issue in [1, 2] {
             let track = card_of(&h.state().await, issue).track.id.0;
+            adopt(&h, &track, &format!("adopt-{issue}")).await;
             let start = serde_json::json!({ "track": track, "prompt": "実装して" });
             let reply = written(&app, "start_track_session", start).await;
             started.push(SessionId(reply["session"].as_str().unwrap().into()));

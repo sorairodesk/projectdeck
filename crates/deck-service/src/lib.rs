@@ -37,6 +37,7 @@ mod limits;
 mod mcp;
 mod mcp_usage;
 mod media;
+mod otel;
 mod progress;
 mod service;
 mod tunnel;
@@ -58,6 +59,7 @@ pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
     FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
 };
+pub use config::{CLAUDE_PRICES_FILE, load_claude_prices};
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
 pub use harness::{
@@ -69,10 +71,15 @@ pub use duet::{
     DEFAULT_DUET_NAME, DEFAULT_DUET_PERMISSION_MODE, DUET_PERMISSION_MODES, DuetGateway,
     DuetGatewaySettings,
 };
-pub use host_status::{HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe};
+pub use host_status::{
+    ClaudePrice, HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe, per_mtok,
+};
 pub use http::{router, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
 pub use mcp_usage::MCP_USAGE_PATH;
+pub use otel::{
+    AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
+};
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,

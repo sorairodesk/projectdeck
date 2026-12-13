@@ -200,6 +200,16 @@ fn start_send_answer_interrupt_close() {
     runtime.close(&started.id).unwrap();
     events_until(&mut runtime, state_is(SessionState::Done));
     assert!(!*process.killed.lock().unwrap(), "stdin を閉じて終わった");
+    // 実行の記録は出来事とは別に渡す。最初の発言のターンは、中断で終わった記録が残る。
+    let spans = runtime.drain_spans();
+    let turn = spans
+        .iter()
+        .rev()
+        .find(|span| span.kind == deck_api::SpanKind::Turn)
+        .expect("ターンのスパン");
+    assert_eq!(turn.session, started.id);
+    assert_eq!(turn.status, deck_api::SpanStatus::Interrupted);
+    assert!(runtime.drain_spans().is_empty(), "一度渡した記録は残さない");
     assert_eq!(
         runtime.send(&started.id, "閉じた"),
         Err(AgentError::NotOwned(started.id.clone()))

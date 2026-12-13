@@ -61,6 +61,8 @@ pub struct RuntimeState {
     pub hosts: HashMap<SessionId, HostId>,
     /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
     pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 次の取り出しで渡す実行の記録（#160）。
+    pub spans: Vec<TraceSpan>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -169,6 +171,10 @@ impl AgentRuntime for TestRuntime {
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.0.lock().unwrap().pending.drain(..).collect()
+    }
+
+    fn drain_spans(&mut self) -> Vec<TraceSpan> {
+        std::mem::take(&mut self.0.lock().unwrap().spans)
     }
 }
 
@@ -280,7 +286,8 @@ pub fn work_ref(issue: u32) -> WorkRef {
     }
 }
 
-/// 作業の要約。bot が承認なしに始められるよう、「採用」ラベルを付けておく（外す試験は自分で外す）。
+/// 作業の要約。GitHub の「採用」ラベルを付けておく（ラベルを外す試験は自分で外す）。bot が承認なしに
+/// 始める条件はラベルではなく Track の列なので、始める試験は [`adopt`] で Track を Todo に上げる。
 pub fn work_summary(issue: u32, column: Column) -> WorkSummary {
     WorkSummary {
         outside_author: None,
@@ -758,6 +765,12 @@ impl Harness {
     pub async fn start(&self, role: SessionRole, key: &str) -> SessionResponse {
         let request = start_request(role, key);
         read(self.post("/v2/sessions", &request).await).await
+    }
+
+    /// deck-agent が CLI の出力から作った実行の記録を渡し、取り出させる。
+    pub fn emit_spans(&self, spans: Vec<TraceSpan>) {
+        self.runtime.0.lock().unwrap().spans.extend(spans);
+        self.service.pump_runtime();
     }
 
     pub fn emit(&self, events: Vec<DeckEvent>) {
@@ -1265,6 +1278,16 @@ pub fn track_change(k: &str) -> UpdateTrackRequest {
         clear_model: false,
         model: None,
     }
+}
+
+/// 利用者が画面で Track を Todo に上げる（採用する）。bot は Idea から上げられない。bot が承認なしに
+/// 作業を始めるのは、採用した Track の Issue だけ（#299）。
+pub async fn adopt(h: &Harness, track: &str, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change(k)
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
 }
 
 pub fn link_request(item: TrackItem, k: &str) -> TrackLinkRequest {

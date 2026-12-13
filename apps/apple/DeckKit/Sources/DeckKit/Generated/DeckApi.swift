@@ -1687,6 +1687,168 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// トークンの内訳。
+public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
+	public let input: Int64
+	public let output: Int64
+	/// キャッシュに書いた分。
+	public let cache_creation: Int64
+	/// キャッシュから読んだ分。
+	public let cache_read: Int64
+
+	public init(input: Int64, output: Int64, cache_creation: Int64, cache_read: Int64) {
+		self.input = input
+		self.output = output
+		self.cache_creation = cache_creation
+		self.cache_read = cache_read
+	}
+}
+
+/// 内訳の1行の種類。
+public enum ClaudeUsageShareKind: String, Codable, Sendable, Equatable, Hashable {
+	/// モデル1つ（`label` がモデルの名前）。
+	case model
+	/// Deck のセッション1つ。
+	case session
+	/// Deck の外のセッションをまとめたもの（記録はあるが、Deck が持っていないもの）。
+	case outside
+	/// 行が多すぎて、まとめた残り。
+	case rest
+}
+
+/// 内訳の1行。
+public struct ClaudeUsageShare: Codable, Sendable, Equatable, Hashable {
+	public let kind: ClaudeUsageShareKind
+	/// 画面に出す名前（モデルの名前、セッションの名前など）。
+	public let label: String
+	/// Deck のセッションのとき、その ID。
+	public let session: SessionId?
+	/// セッションを紐づけた企画。
+	public let project: ProjectId?
+	/// セッションを紐づけた Track。
+	public let track: TrackId?
+	public let tokens: ClaudeTokens
+	public let cost_micro_usd: Int64
+	public let requests: UInt32
+	public let unpriced_requests: UInt32
+
+	public init(kind: ClaudeUsageShareKind, label: String, session: SessionId?, project: ProjectId?, track: TrackId?, tokens: ClaudeTokens, cost_micro_usd: Int64, requests: UInt32, unpriced_requests: UInt32) {
+		self.kind = kind
+		self.label = label
+		self.session = session
+		self.project = project
+		self.track = track
+		self.tokens = tokens
+		self.cost_micro_usd = cost_micro_usd
+		self.requests = requests
+		self.unpriced_requests = unpriced_requests
+	}
+}
+
+/// 使った量の合計と、モデルごと・セッションごとの内訳。
+public struct ClaudeUsageBreakdown: Codable, Sendable, Equatable, Hashable {
+	public let tokens: ClaudeTokens
+	/// 金額の目安（100万分の1ドル）。単価の分からない応答は入らない。
+	public let cost_micro_usd: Int64
+	public let requests: UInt32
+	/// 単価が分からず、金額に入れられなかった応答の数。
+	public let unpriced_requests: UInt32
+	/// モデルごと（金額の多い順）。
+	public let by_model: [ClaudeUsageShare]
+	/// セッションごと（金額の多い順）。Deck の外のセッションは1行にまとめ、多すぎる分は「ほか」にまとめる。
+	public let by_session: [ClaudeUsageShare]
+
+	public init(tokens: ClaudeTokens, cost_micro_usd: Int64, requests: UInt32, unpriced_requests: UInt32, by_model: [ClaudeUsageShare], by_session: [ClaudeUsageShare]) {
+		self.tokens = tokens
+		self.cost_micro_usd = cost_micro_usd
+		self.requests = requests
+		self.unpriced_requests = unpriced_requests
+		self.by_model = by_model
+		self.by_session = by_session
+	}
+}
+
+/// 5時間のブロック1つ。
+public struct ClaudeUsageBlock: Codable, Sendable, Equatable, Hashable {
+	/// 始まり（最初の使用を UTC の「時」に切り下げた時刻）。
+	public let started_at: Date
+	/// 終わり（始まりの5時間後）。
+	public let ends_at: Date
+	/// ブロックの中の最初の使用。
+	public let first_used_at: Date
+	/// ブロックの中の最後の使用。
+	public let last_used_at: Date
+	public let tokens: ClaudeTokens
+	/// 数えた応答の数。
+	public let requests: UInt32
+	/// 使ったモデル（記録の名前のまま、名前の順）。
+	public let models: [String]
+	/// 1分あたりの合計のトークン（最初と最後の使用の間で割る）。いまのブロックで、使用が2回以上
+	/// あって時刻がずれているときだけ入れる。
+	public let tokens_per_minute: Int64?
+	/// 今の速さが続いたら、ブロックの終わりまでに使う合計のトークン（見込み）。
+	/// `tokens_per_minute` があるときだけ入れる。
+	public let projected_tokens: Int64?
+	/// 金額の目安（100万分の1ドル）。API の単価に直した額で、サブスクリプションで払う額ではない。
+	/// 記録に金額があればそれを、なければトークン数と単価表から出す。単価の分からない応答は入らない。
+	public let cost_micro_usd: Int64?
+	/// 今の速さが続いたら、ブロックの終わりまでにかかる金額の目安（100万分の1ドル）。
+	/// `projected_tokens` があるときだけ入れる。
+	public let projected_cost_micro_usd: Int64?
+	/// 単価が分からず、金額に入れられなかった応答の数。
+	public let unpriced_requests: UInt32?
+	/// 内訳。いまのブロックだけに入れる。
+	public let breakdown: ClaudeUsageBreakdown?
+
+	public init(started_at: Date, ends_at: Date, first_used_at: Date, last_used_at: Date, tokens: ClaudeTokens, requests: UInt32, models: [String], tokens_per_minute: Int64?, projected_tokens: Int64?, cost_micro_usd: Int64?, projected_cost_micro_usd: Int64?, unpriced_requests: UInt32?, breakdown: ClaudeUsageBreakdown?) {
+		self.started_at = started_at
+		self.ends_at = ends_at
+		self.first_used_at = first_used_at
+		self.last_used_at = last_used_at
+		self.tokens = tokens
+		self.requests = requests
+		self.models = models
+		self.tokens_per_minute = tokens_per_minute
+		self.projected_tokens = projected_tokens
+		self.cost_micro_usd = cost_micro_usd
+		self.projected_cost_micro_usd = projected_cost_micro_usd
+		self.unpriced_requests = unpriced_requests
+		self.breakdown = breakdown
+	}
+}
+
+/// Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。
+/// 
+/// Claude Code の会話の記録（JSONL）にある応答ごとのトークン数を、ccusage の `blocks` と同じ決まりで
+/// 5時間のブロックに分けて数える。
+/// 
+/// - ブロックは、最初の使用の時刻を UTC の「時」に切り下げたところから5時間。終わった後か、前の使用から
+/// 5時間あいた後の最初の使用で、次のブロックが始まる。
+/// - 利用枠はアカウントごとだが、数えるのはこの PC の記録だけ（ほかの PC や claude.ai の分は入らない）。
+/// - Anthropic は上限の数を出していないので、終わったブロックのうち最も多く使った量を目安にする。
+/// - トークン数は 5 時間で `u32` を超えうるので、[`UsageTotal`](crate::UsageTotal) と同じく `i64` を
+/// 54 ビットの範囲（`I54`）として書き出す。
+public struct ClaudeUsage: Codable, Sendable, Equatable, Hashable {
+	/// 数えた範囲の始まり。これより前の記録は読まない。
+	public let counted_since: Date
+	/// いまのブロック。直近の5時間に使っていなければ省く。
+	public let current: ClaudeUsageBlock?
+	/// 数えた範囲の終わったブロック。新しい順。
+	public let finished: [ClaudeUsageBlock]
+	/// 終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。終わったブロックがなければ省く。
+	public let largest_finished_tokens: Int64?
+	/// 数えた範囲（`counted_since` から今まで）の合計と内訳。
+	public let range: ClaudeUsageBreakdown?
+
+	public init(counted_since: Date, current: ClaudeUsageBlock?, finished: [ClaudeUsageBlock], largest_finished_tokens: Int64?, range: ClaudeUsageBreakdown?) {
+		self.counted_since = counted_since
+		self.current = current
+		self.finished = finished
+		self.largest_finished_tokens = largest_finished_tokens
+		self.range = range
+	}
+}
+
 /// 下書きを確認済みにするときのリクエスト本文（`POST /v2/thread-posts/{post}/draft/confirm`）。
 /// 今の下書きの文と一致するときだけ確認済みにする。
 public struct ConfirmDraftRequest: Codable, Sendable, Equatable, Hashable {
@@ -3620,8 +3782,10 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 	public let max_live_processes: UInt32?
 	/// 測れなかったものの説明（Linux 以外で動かしたときなど）。なければ省く。
 	public let note: String?
+	/// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
+	public let claude_usage: ClaudeUsage?
 
-	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?) {
+	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?) {
 		self.generated_at = generated_at
 		self.host = host
 		self.host_name = host_name
@@ -3633,6 +3797,7 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 		self.live_processes = live_processes
 		self.max_live_processes = max_live_processes
 		self.note = note
+		self.claude_usage = claude_usage
 	}
 }
 

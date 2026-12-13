@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{HostId, ProjectId, SessionId, SessionRole, SessionState, Timestamp};
+use crate::{HostId, ProjectId, SessionId, SessionRole, SessionState, Timestamp, TrackId};
 
 /// サービスの PC の稼働状況。
 #[typeshare]
@@ -44,6 +44,180 @@ pub struct HostStatus {
     /// 測れなかったものの説明（Linux 以外で動かしたときなど）。なければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_usage: Option<ClaudeUsage>,
+}
+
+/// Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。
+///
+/// Claude Code の会話の記録（JSONL）にある応答ごとのトークン数を、ccusage の `blocks` と同じ決まりで
+/// 5時間のブロックに分けて数える。
+///
+/// - ブロックは、最初の使用の時刻を UTC の「時」に切り下げたところから5時間。終わった後か、前の使用から
+///   5時間あいた後の最初の使用で、次のブロックが始まる。
+/// - 利用枠はアカウントごとだが、数えるのはこの PC の記録だけ（ほかの PC や claude.ai の分は入らない）。
+/// - Anthropic は上限の数を出していないので、終わったブロックのうち最も多く使った量を目安にする。
+/// - トークン数は 5 時間で `u32` を超えうるので、[`UsageTotal`](crate::UsageTotal) と同じく `i64` を
+///   54 ビットの範囲（`I54`）として書き出す。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsage {
+    /// 数えた範囲の始まり。これより前の記録は読まない。
+    pub counted_since: Timestamp,
+    /// いまのブロック。直近の5時間に使っていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<ClaudeUsageBlock>,
+    /// 数えた範囲の終わったブロック。新しい順。
+    pub finished: Vec<ClaudeUsageBlock>,
+    /// 終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。終わったブロックがなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub largest_finished_tokens: Option<i64>,
+    /// 数えた範囲（`counted_since` から今まで）の合計と内訳。
+    #[serde(default)]
+    pub range: ClaudeUsageBreakdown,
+}
+
+/// 5時間のブロック1つ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsageBlock {
+    /// 始まり（最初の使用を UTC の「時」に切り下げた時刻）。
+    pub started_at: Timestamp,
+    /// 終わり（始まりの5時間後）。
+    pub ends_at: Timestamp,
+    /// ブロックの中の最初の使用。
+    pub first_used_at: Timestamp,
+    /// ブロックの中の最後の使用。
+    pub last_used_at: Timestamp,
+    pub tokens: ClaudeTokens,
+    /// 数えた応答の数。
+    pub requests: u32,
+    /// 使ったモデル（記録の名前のまま、名前の順）。
+    pub models: Vec<String>,
+    /// 1分あたりの合計のトークン（最初と最後の使用の間で割る）。いまのブロックで、使用が2回以上
+    /// あって時刻がずれているときだけ入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub tokens_per_minute: Option<i64>,
+    /// 今の速さが続いたら、ブロックの終わりまでに使う合計のトークン（見込み）。
+    /// `tokens_per_minute` があるときだけ入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub projected_tokens: Option<i64>,
+    /// 金額の目安（100万分の1ドル）。API の単価に直した額で、サブスクリプションで払う額ではない。
+    /// 記録に金額があればそれを、なければトークン数と単価表から出す。単価の分からない応答は入らない。
+    #[serde(default)]
+    #[typeshare(serialized_as = "I54")]
+    pub cost_micro_usd: i64,
+    /// 今の速さが続いたら、ブロックの終わりまでにかかる金額の目安（100万分の1ドル）。
+    /// `projected_tokens` があるときだけ入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub projected_cost_micro_usd: Option<i64>,
+    /// 単価が分からず、金額に入れられなかった応答の数。
+    #[serde(default)]
+    pub unpriced_requests: u32,
+    /// 内訳。いまのブロックだけに入れる。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakdown: Option<ClaudeUsageBreakdown>,
+}
+
+/// 使った量の合計と、モデルごと・セッションごとの内訳。
+#[typeshare]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsageBreakdown {
+    pub tokens: ClaudeTokens,
+    /// 金額の目安（100万分の1ドル）。単価の分からない応答は入らない。
+    #[typeshare(serialized_as = "I54")]
+    pub cost_micro_usd: i64,
+    pub requests: u32,
+    /// 単価が分からず、金額に入れられなかった応答の数。
+    pub unpriced_requests: u32,
+    /// モデルごと（金額の多い順）。
+    pub by_model: Vec<ClaudeUsageShare>,
+    /// セッションごと（金額の多い順）。Deck の外のセッションは1行にまとめ、多すぎる分は「ほか」にまとめる。
+    pub by_session: Vec<ClaudeUsageShare>,
+}
+
+/// 内訳の1行の種類。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeUsageShareKind {
+    /// モデル1つ（`label` がモデルの名前）。
+    Model,
+    /// Deck のセッション1つ。
+    Session,
+    /// Deck の外のセッションをまとめたもの（記録はあるが、Deck が持っていないもの）。
+    Outside,
+    /// 行が多すぎて、まとめた残り。
+    Rest,
+}
+
+/// 内訳の1行。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeUsageShare {
+    pub kind: ClaudeUsageShareKind,
+    /// 画面に出す名前（モデルの名前、セッションの名前など）。
+    pub label: String,
+    /// Deck のセッションのとき、その ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionId>,
+    /// セッションを紐づけた企画。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// セッションを紐づけた Track。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<TrackId>,
+    pub tokens: ClaudeTokens,
+    #[typeshare(serialized_as = "I54")]
+    pub cost_micro_usd: i64,
+    pub requests: u32,
+    pub unpriced_requests: u32,
+}
+
+/// トークンの内訳。
+#[typeshare]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeTokens {
+    #[typeshare(serialized_as = "I54")]
+    pub input: i64,
+    #[typeshare(serialized_as = "I54")]
+    pub output: i64,
+    /// キャッシュに書いた分。
+    #[typeshare(serialized_as = "I54")]
+    pub cache_creation: i64,
+    /// キャッシュから読んだ分。
+    #[typeshare(serialized_as = "I54")]
+    pub cache_read: i64,
+}
+
+impl ClaudeTokens {
+    /// 4つの合計（ccusage の合計と同じ）。
+    pub fn total(&self) -> i64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_creation)
+            .saturating_add(self.cache_read)
+    }
+
+    /// 足し合わせる。
+    pub fn add(&mut self, other: &ClaudeTokens) {
+        self.input = self.input.saturating_add(other.input);
+        self.output = self.output.saturating_add(other.output);
+        self.cache_creation = self.cache_creation.saturating_add(other.cache_creation);
+        self.cache_read = self.cache_read.saturating_add(other.cache_read);
+    }
+}
+
+impl ClaudeUsageBlock {
+    /// ブロックの終わりまでの秒数（終わっていれば 0）。
+    pub fn secs_left(&self, now: Timestamp) -> i64 {
+        now.secs_until(self.ends_at).max(0)
+    }
 }
 
 /// CPU。
@@ -355,8 +529,42 @@ mod tests {
             live_processes: 1,
             max_live_processes: None,
             note: None,
+            claude_usage: None,
         };
         assert_eq!(status.job_counts(), (2, 1));
         assert_eq!(status.cpu_others_permille(), 0);
+    }
+
+    #[test]
+    fn totals_tokens_and_time_left() {
+        let mut tokens = ClaudeTokens {
+            input: 1,
+            output: 2,
+            cache_creation: 3,
+            cache_read: 4,
+        };
+        tokens.add(&ClaudeTokens {
+            input: 10,
+            ..ClaudeTokens::default()
+        });
+        assert_eq!(tokens.total(), 20);
+        let at = |secs| Timestamp::from_unix_secs(secs).unwrap();
+        let block = ClaudeUsageBlock {
+            started_at: at(0),
+            ends_at: at(18_000),
+            first_used_at: at(60),
+            last_used_at: at(120),
+            tokens,
+            requests: 2,
+            models: vec![],
+            tokens_per_minute: None,
+            projected_tokens: None,
+            cost_micro_usd: 0,
+            projected_cost_micro_usd: None,
+            unpriced_requests: 0,
+            breakdown: None,
+        };
+        assert_eq!(block.secs_left(at(17_000)), 1_000);
+        assert_eq!(block.secs_left(at(20_000)), 0);
     }
 }

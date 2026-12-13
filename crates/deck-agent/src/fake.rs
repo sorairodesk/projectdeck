@@ -166,6 +166,8 @@ pub enum RuntimeCall {
 pub struct FakeAgentRuntime {
     pub calls: Vec<RuntimeCall>,
     pub pending_events: VecDeque<DeckEvent>,
+    /// `drain_spans` で返す実行の記録。
+    pub pending_spans: Vec<deck_api::TraceSpan>,
     owned: Vec<SessionId>,
     started: u32,
     turns: u32,
@@ -276,6 +278,10 @@ impl AgentRuntime for FakeAgentRuntime {
         self.pending_events.drain(..).collect()
     }
 
+    fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        std::mem::take(&mut self.pending_spans)
+    }
+
     fn live_sessions(&self) -> Vec<SessionId> {
         self.owned.clone()
     }
@@ -357,6 +363,19 @@ impl FakePrReviewer {
             PrVerdict {
                 pass: false,
                 reason: reason.to_string(),
+                test_ideas: None,
+            },
+        );
+    }
+
+    /// `number` の PR を通し、テストの案を返す。
+    pub fn suggest_tests(&self, number: u32, ideas: &str) {
+        self.state().verdicts.insert(
+            number,
+            PrVerdict {
+                pass: true,
+                reason: "問題は見当たらない".into(),
+                test_ideas: Some(ideas.to_string()),
             },
         );
     }
@@ -390,6 +409,7 @@ impl PrReviewer for FakePrReviewer {
             .unwrap_or_else(|| PrVerdict {
                 pass: true,
                 reason: "問題は見当たらない".into(),
+                test_ideas: None,
             }))
     }
 }
