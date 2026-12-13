@@ -24,9 +24,9 @@ pub const FLUSH_AFTER_MS: i32 = 60_000;
 /// 中身がそろうのを待つ長さの上限（ミリ秒）。超えたら測り損ないとして捨てる。
 pub const WAIT_LIMIT_MS: f64 = 30_000.0;
 
-/// 開いた画面の操作。
-pub fn op_of(page: &Page) -> PerfOp {
-    match page {
+/// 開いた画面の操作。表示の速さの画面（[`Page::Perf`]）は、測る側を見る画面なので測らない（`None`）。
+pub fn op_of(page: &Page) -> Option<PerfOp> {
+    let op = match page {
         Page::Home => PerfOp::Home,
         Page::Works(_) => PerfOp::Works,
         Page::Reading => PerfOp::Reading,
@@ -49,7 +49,9 @@ pub fn op_of(page: &Page) -> PerfOp {
         Page::Docs(_, _) => PerfOp::Docs,
         Page::Search => PerfOp::Search,
         Page::QuickReplies => PerfOp::QuickReplies,
-    }
+        Page::Perf => return None,
+    };
+    Some(op)
 }
 
 /// 測った長さ（ミリ秒、小数）を、送る1件にする。負や長すぎるものは捨てる。
@@ -99,16 +101,20 @@ mod tests {
 
     #[test]
     fn pages_map_to_their_ops() {
-        assert_eq!(op_of(&Page::Home), PerfOp::Home);
-        assert_eq!(op_of(&Page::Thread(ThreadId("t".into()))), PerfOp::Thread);
-        assert_eq!(op_of(&Page::NewIdea), PerfOp::Ideas);
+        assert_eq!(op_of(&Page::Home), Some(PerfOp::Home));
+        assert_eq!(
+            op_of(&Page::Thread(ThreadId("t".into()))),
+            Some(PerfOp::Thread)
+        );
+        assert_eq!(op_of(&Page::NewIdea), Some(PerfOp::Ideas));
+        assert_eq!(op_of(&Page::Perf), None);
         assert_eq!(
             op_of(&Page::Ideas(Some(ProjectId("p".into())))),
-            PerfOp::Ideas
+            Some(PerfOp::Ideas)
         );
         assert_eq!(
             op_of(&Page::Docs(ProjectId("p".into()), None)),
-            PerfOp::Docs
+            Some(PerfOp::Docs)
         );
     }
 
