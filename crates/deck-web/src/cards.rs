@@ -142,6 +142,8 @@ pub struct BoardCard {
     pub model: Option<String>,
     /// 区画の見込みと重なり（#309）。見込みも重なりもなければ `None`（カードは今のまま）。
     pub lanes: Option<LaneEntry>,
+    /// 提案したエージェント（#289。今は Muse だけ）。利用者や bot の Track なら `None`。
+    pub proposed_by: Option<String>,
 }
 
 /// カードに出す区画（#309）。見込みはロックに使わないので、確定の区画と見分けて出す。
@@ -627,6 +629,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         },
         model: card.track.model.clone(),
         lanes: lane_entry(card),
+        proposed_by: card.display.proposed_by.clone(),
     }
 }
 
@@ -1476,6 +1479,7 @@ mod tests {
                 order: None,
                 planned_lanes: vec![],
                 lane_overlaps: vec![],
+                proposed_by: None,
             },
             ..track("t", "p", Column::Todo, vec![])
         }];
@@ -1581,6 +1585,23 @@ mod tests {
             .map(|i| i.number)
             .collect();
         assert_eq!(numbers, [3, 2]);
+    }
+
+    #[test]
+    fn board_card_marks_an_agent_proposal() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::Idea, vec![])];
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].proposed_by,
+            None
+        );
+        state.tracks[0].display.proposed_by = Some("Muse".into());
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0]
+                .proposed_by
+                .as_deref(),
+            Some("Muse")
+        );
     }
 
     #[test]

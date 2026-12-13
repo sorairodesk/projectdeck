@@ -1457,8 +1457,12 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// （[`Track::lanes`]）を、なければ見込みを比べる。空なら、採用しても並列に走れる見込み。
 	/// Done の Track と、区画が確定も見込みもない Track では省く。
 	public let lane_overlaps: [CardLaneOverlap]?
+	/// 提案したエージェントの名前（#289）。つないだ Issue に `AIagent: <名前>` のラベルがあり、その名前が
+	/// 提案を立てるエージェント（今は Muse だけ）のときに入る。利用者と bot のメモ（Idea の画面）と、
+	/// エージェントの提案を看板の候補で見分けるために出す。なければ省く。
+	public let proposed_by: String?
 
-	public init(tags: [String], issue: CardIssue?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?) {
+	public init(tags: [String], issue: CardIssue?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?) {
 		self.tags = tags
 		self.issue = issue
 		self.pr = pr
@@ -1469,6 +1473,7 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 		self.order = order
 		self.planned_lanes = planned_lanes
 		self.lane_overlaps = lane_overlaps
+		self.proposed_by = proposed_by
 	}
 }
 

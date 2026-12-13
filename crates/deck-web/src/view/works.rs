@@ -554,6 +554,7 @@ fn TrackCardView(
         order_setting,
         model,
         lanes,
+        proposed_by,
     } = card;
     let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
     let kind = match &pr {
@@ -579,6 +580,10 @@ fn TrackCardView(
         </span>
         <span class="work-chips">
             <span class=kind.1>{kind.0}</span>
+            // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
+            {proposed_by.map(|name| view! {
+                <span class="chip" data-ui="proposed-by" title=format!("{name} が立てた提案")>{name}</span>
+            })}
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
             {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
             {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}

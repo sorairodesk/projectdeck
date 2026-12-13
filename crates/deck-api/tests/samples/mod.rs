@@ -454,6 +454,7 @@ fn track_card() -> TrackCard {
                 title: "契約 PR：Track に区画を足す".into(),
                 lanes: vec!["api".into()],
             }],
+            proposed_by: Some("Muse".into()),
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],
