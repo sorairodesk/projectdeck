@@ -868,6 +868,7 @@ pub(super) use gate::adopted as adopted_column;
 mod prechecks;
 mod review;
 mod rules;
+mod test_map;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
 #[cfg(test)]
 mod tests;

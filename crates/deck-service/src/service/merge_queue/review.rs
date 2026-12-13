@@ -47,6 +47,8 @@ type JobKey = (String, u32, String);
 struct Outcome {
     verdict: PrVerdict,
     print: Option<u64>,
+    /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
+    tests: Option<String>,
 }
 
 enum Slot {
@@ -119,20 +121,34 @@ fn run_review(
                 reason: FORK_REASON.into(),
             },
             print: None,
+            tests: None,
         });
     }
     let material = github
         .review_material(repo, pr.number)
         .map_err(|error| error.to_string())?;
+    if material.from_fork {
+        return Ok(Outcome {
+            verdict: PrVerdict {
+                pass: false,
+                reason: FORK_REASON.into(),
+            },
+            print: None,
+            tests: None,
+        });
+    }
+    // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
+    let tests = material
+        .diff
+        .as_deref()
+        .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
     let done = |pass: bool, reason: String, print: Option<u64>| {
         Ok(Outcome {
             verdict: PrVerdict { pass, reason },
             print,
+            tests: tests.clone(),
         })
     };
-    if material.from_fork {
-        return done(false, FORK_REASON.into(), None);
-    }
     let too_large =
         |what: String| format!("{what}ので、読まずに止めた。人が見てキューに入れてください");
     let diff = match material.diff {
@@ -182,6 +198,7 @@ fn run_review(
     Ok(Outcome {
         verdict,
         print: Some(print),
+        tests,
     })
 }
 
@@ -594,9 +611,16 @@ impl Service {
                     self.save_review(&review)?;
                     return Ok(());
                 }
-                Taken::Done(Ok(Outcome { verdict, print })) => {
+                Taken::Done(Ok(Outcome {
+                    verdict,
+                    print,
+                    tests,
+                })) => {
                     review.updated_at = now;
-                    review.review = Some(verdict.reason);
+                    review.review = Some(match tests {
+                        Some(table) => format!("{}\n\n{table}", verdict.reason),
+                        None => verdict.reason,
+                    });
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
                         review.message = Some("差し戻した。新しい push があれば読み直す".into());
