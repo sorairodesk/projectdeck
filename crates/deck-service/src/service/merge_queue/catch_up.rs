@@ -12,8 +12,16 @@
 //!   衝突している PR と、`hold` ラベルの PR は飛ばす。
 //!
 //! 追いつかせた直後はチェックがまだ登録されていないことがあるので、[`GRACE_SECS`] のあいだはその PR を
-//! 待つ。失敗した PR は head が変わるまで試さない。設定（`merge_queue` の `catch_up`）を `false` に
-//! すれば止まり、GitHub の設定は何も変えていないので元どおりになる。
+//! 待つ。待つ PR が [`STUCK_SECS`] たっても同じ head のまま動かなければ（自動マージが動かない、チェックが
+//! 始まらないなど）、その PR は飛ばして次へ進む。追いつかせた PR（失敗した PR も）は、head が変わるまで
+//! 押し直さない。
+//!
+//! GitHub に聞く回数を抑えるため、候補の PR とその head が前の回と同じなら、[`RESCAN_SECS`] たつまで
+//! 読み直さない（merge されれば候補が変わるので、すぐ読み直す）。覚えはメモリだけに持つので、再起動の
+//! あとは初めから見直す。
+//!
+//! 設定（`merge_queue` の `catch_up`）を `false` にすれば止まり、GitHub の設定は何も変えていないので
+//! 元どおりになる。
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,14 +32,33 @@ use super::*;
 
 /// 追いつかせた PR を、チェックが見えなくても待つ時間。
 pub(super) const GRACE_SECS: i64 = 300;
+/// 1本の PR が merge されるのを待つ上限。過ぎたら、その PR は飛ばす。
+pub(super) const STUCK_SECS: i64 = 1800;
+/// 候補が変わらないときに、GitHub を読み直す間隔。
+pub(super) const RESCAN_SECS: i64 = 120;
 
-/// 追いつかせの覚え。リポジトリは `owner/name` を小文字にしたもので持つ。
+/// PR の1つの head（リポジトリ, 番号, head）。リポジトリは `owner/name` を小文字にしたもの。
+type Head = (String, u32, String);
+
+/// 追いつかせの覚え。
 #[derive(Debug, Default)]
 pub(super) struct CatchUp {
     /// リポジトリごとの、最後に追いつかせた PR と時刻。
     last: HashMap<String, (u32, Timestamp)>,
-    /// 追いつかせに失敗した（リポジトリ, PR, head）。head が変わるまで試さない。
-    failed: HashSet<(String, u32, String)>,
+    /// 追いつかせた（失敗も含む）head。head が変わるまで押し直さない。
+    tried: HashSet<Head>,
+    /// merge されるのを待ち始めた時刻。
+    waiting: HashMap<Head, Timestamp>,
+    /// リポジトリごとの、最後に読んだ候補（番号と head）と時刻。
+    scanned: HashMap<String, (Vec<(u32, String)>, Timestamp)>,
+}
+
+/// 候補を見た結果。
+enum Scan {
+    /// 待つ PR がある。`fresh` なら GitHub がまだ計算していないので、次の回にも読み直す。
+    Wait { fresh: bool },
+    /// 追いつかせる PR（番号と head）。なければ `None`。
+    Update(Option<(u32, String)>),
 }
 
 impl Service {
@@ -53,7 +80,7 @@ impl Service {
         open: &[QueuePr],
     ) -> Result<(), SourceError> {
         let key = format!("{}/{}", config.repo.owner, config.repo.name).to_ascii_lowercase();
-        let mut waiting: Vec<&QueuePr> = open
+        let mut candidates: Vec<&QueuePr> = open
             .iter()
             .filter(|pr| {
                 pr.auto_merge
@@ -63,58 +90,104 @@ impl Service {
                     && !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(HOLD_LABEL))
             })
             .collect();
-        waiting.sort_by_key(|pr| pr.number);
+        candidates.sort_by_key(|pr| pr.number);
+        let heads: Vec<(u32, String)> = candidates
+            .iter()
+            .map(|pr| (pr.number, pr.head_sha.clone()))
+            .collect();
         let now = self.clock.now();
-        let failed = {
+        let elapsed = |since: &Timestamp| now.unix_secs() - since.unix_secs();
+        {
             let mut memory = lock(&queue.catch_up);
-            memory.failed.retain(|(repo, number, head)| {
-                repo != &key
-                    || waiting
-                        .iter()
-                        .any(|pr| pr.number == *number && &pr.head_sha == head)
-            });
+            let current = |(repo, number, head): &Head| {
+                repo != &key || heads.iter().any(|(n, h)| n == number && h == head)
+            };
+            memory.tried.retain(current);
+            memory.waiting.retain(|head, _| current(head));
             if let Some((number, at)) = memory.last.get(&key)
-                && waiting.iter().any(|pr| pr.number == *number)
-                && now.unix_secs() - at.unix_secs() < GRACE_SECS
+                && heads.iter().any(|(n, _)| n == number)
+                && elapsed(at) < GRACE_SECS
             {
                 return Ok(());
             }
-            memory.failed.clone()
-        };
-        let mut next: Option<(u32, String)> = None;
-        for pr in waiting {
-            let branch = queue.github.branch(&config.repo, pr.number)?;
-            match branch.state {
-                // merge されるのを待つ。GitHub がまだ計算していない PR も、次の回に見直す。
-                BranchState::Mergeable | BranchState::Unknown => return Ok(()),
-                BranchState::Blocked => {
-                    if queue.github.checks(&config.repo, &branch.head_sha)?.running {
-                        return Ok(());
-                    }
-                }
-                BranchState::Behind if next.is_none() => {
-                    let tried = failed.contains(&(key.clone(), pr.number, branch.head_sha.clone()));
-                    if !tried && !queue.github.checks(&config.repo, &branch.head_sha)?.failed {
-                        next = Some((pr.number, branch.head_sha));
-                    }
-                }
-                BranchState::Behind | BranchState::Conflicted => {}
+            if let Some((seen, at)) = memory.scanned.get(&key)
+                && seen == &heads
+                && elapsed(at) < RESCAN_SECS
+            {
+                return Ok(());
             }
         }
-        let Some((number, head)) = next else {
-            return Ok(());
-        };
-        let result = queue.github.update_branch(&config.repo, number, &head);
+        let scan = self.scan(queue, config, &key, &candidates, now)?;
         let mut memory = lock(&queue.catch_up);
-        match result {
-            Ok(()) => {
-                memory.last.insert(key, (number, now));
+        match scan {
+            Scan::Wait { fresh: true } => {
+                memory.scanned.remove(&key);
                 Ok(())
             }
-            Err(error) => {
-                memory.failed.insert((key, number, head));
-                Err(error)
+            Scan::Wait { fresh: false } | Scan::Update(None) => {
+                memory.scanned.insert(key, (heads, now));
+                Ok(())
+            }
+            Scan::Update(Some((number, head))) => {
+                memory.scanned.remove(&key);
+                memory.tried.insert((key.clone(), number, head.clone()));
+                drop(memory);
+                queue.github.update_branch(&config.repo, number, &head)?;
+                lock(&queue.catch_up).last.insert(key, (number, now));
+                Ok(())
             }
         }
+    }
+
+    /// 候補を古い番号から見て、待つ PR があるか、追いつかせる PR を決める。
+    fn scan(
+        &self,
+        queue: &MergeQueue,
+        config: &QueueRepo,
+        key: &str,
+        candidates: &[&QueuePr],
+        now: Timestamp,
+    ) -> Result<Scan, SourceError> {
+        // 待つ PR。待ち始めてから上限を過ぎていれば、飛ばして `None`。
+        let wait = |number: u32, head: &str| {
+            let mut memory = lock(&queue.catch_up);
+            let since = *memory
+                .waiting
+                .entry((key.to_owned(), number, head.to_owned()))
+                .or_insert(now);
+            now.unix_secs() - since.unix_secs() < STUCK_SECS
+        };
+        let mut next = None;
+        for pr in candidates {
+            let branch = queue.github.branch(&config.repo, pr.number)?;
+            let head = branch.head_sha;
+            match branch.state {
+                // merge されるのを待つ。GitHub がまだ計算していない PR も、次の回に見直す。
+                BranchState::Mergeable if wait(pr.number, &head) => {
+                    return Ok(Scan::Wait { fresh: false });
+                }
+                BranchState::Unknown if wait(pr.number, &head) => {
+                    return Ok(Scan::Wait { fresh: true });
+                }
+                BranchState::Blocked
+                    if queue.github.checks(&config.repo, &head)?.running
+                        && wait(pr.number, &head) =>
+                {
+                    return Ok(Scan::Wait { fresh: false });
+                }
+                BranchState::Behind if next.is_none() => {
+                    let tried = lock(&queue.catch_up).tried.contains(&(
+                        key.to_owned(),
+                        pr.number,
+                        head.clone(),
+                    ));
+                    if !tried && !queue.github.checks(&config.repo, &head)?.failed {
+                        next = Some((pr.number, head));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(Scan::Update(next))
     }
 }

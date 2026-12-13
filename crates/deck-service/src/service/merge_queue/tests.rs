@@ -1321,3 +1321,51 @@ fn a_failed_catch_up_waits_for_a_new_push_and_can_be_turned_off() {
     off.tick();
     assert!(updates(&off).is_empty());
 }
+
+#[test]
+fn catch_up_gives_up_waiting_on_a_pr_that_does_not_move() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Unknown);
+    h.tick();
+    h.tick();
+    assert!(updates(&h).is_empty(), "GitHub が計算し終えるのを待つ");
+    h.wait(super::catch_up::STUCK_SECS);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn catch_up_skips_a_blocked_pr_without_running_checks() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn catch_up_leaves_drafts_forks_and_other_bases_alone() {
+    let h = catching_up(&[1, 2, 3]);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    set_pr(&h, 2, |pr| pr.from_fork = true);
+    set_pr(&h, 3, |pr| pr.base = "main".into());
+    h.tick();
+    assert!(updates(&h).is_empty());
+}
+
+#[test]
+fn catch_up_reads_github_again_only_when_the_prs_change_or_after_a_while() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    let reads = || h.github.repo.lock().unwrap().pr_reads;
+    h.tick();
+    assert_eq!(reads(), 1);
+    h.tick();
+    assert_eq!(reads(), 1, "候補が同じなら読み直さない");
+    h.wait(super::catch_up::RESCAN_SECS);
+    h.tick();
+    assert_eq!(reads(), 2);
+    // merge されれば候補が変わるので、すぐ読み直して次を追いつかせる。
+    set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
