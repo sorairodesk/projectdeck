@@ -3679,3 +3679,80 @@ async fn a_todo_track_the_dot_never_starts_is_noticed_again_then_reported_and_cl
     h.service.watch_stalls().unwrap();
     assert!(stalls(&h.state().await).is_empty());
 }
+
+#[tokio::test]
+async fn a_wip_track_without_a_moving_session_is_told_to_the_dot_then_reported_and_closed() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let id = card_of(&h.state().await, 1).track.id;
+    let wip = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("wip1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &wip).await).await;
+    // dot が承認なしで始められる企画（始められなければ、セッションのない Track は見ない）。
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let left_notices = |h: &Harness| -> Vec<String> {
+        h.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                RuntimeCall::Send { text, .. } if text.contains("作業中の列にありますが") => {
+                    Some(text)
+                }
+                RuntimeCall::Start(spec)
+                    if spec
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|p| p.contains("作業中の列にありますが")) =>
+                {
+                    spec.prompt
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let stalls = |state: &StateSnapshot| -> Vec<AttentionItem> {
+        state
+            .attention
+            .iter()
+            .filter(|a| a.id.0.starts_with("stall:left:"))
+            .cloned()
+            .collect()
+    };
+
+    // 作業中になってすぐは知らせない。30分たっても動かなければ、dot に1回知らせる。
+    h.service.watch_stalls().unwrap();
+    h.service.tick_coordinators();
+    assert!(left_notices(&h).is_empty());
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    h.service.tick_coordinators();
+    let sent = left_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("start_track_session"), "{}", sent[0]);
+    assert!(stalls(&h.state().await).is_empty());
+
+    // 知らせて30分たっても動かなければ、利用者に知らせる。dot には知らせ直さない。
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(left_notices(&h).len(), 1);
+    let open = stalls(&h.state().await);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, AttentionKind::Blocked);
+    assert!(
+        open[0].ask.contains("作業が動いていない Track"),
+        "{}",
+        open[0].ask
+    );
+
+    // 作業中から出れば、止まりが解けたので判断待ちは失効する。
+    let todo = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change("todo1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &todo).await).await;
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(stalls(&h.state().await).is_empty());
+}
