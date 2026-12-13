@@ -1227,6 +1227,40 @@ fn session_moved_at_answers_as_of_a_version() {
 }
 
 #[test]
+fn a_binding_keeps_the_time_it_was_first_added() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<Timestamp>> {
+        let bind = |session: &str| WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId(session.into()),
+        };
+        let mut log = Vec::new();
+        let mut commit = |store: &mut dyn DeckStore, time, event| {
+            store.commit(at(time), vec![event]).unwrap();
+            let state = store.state().unwrap();
+            log.push(state.bound_at.get(&bind("a")).copied());
+            assert_eq!(state.bound_at.len(), state.bindings.len());
+        };
+        commit(store, 10, DeckEvent::BindingAdded(bind("a")));
+        // もう一度足しても、最初の時刻のまま。
+        commit(store, 20, DeckEvent::BindingAdded(bind("a")));
+        commit(store, 30, DeckEvent::BindingAdded(bind("b")));
+        // 外したら消え、足し直したら、その時刻になる。
+        commit(store, 40, DeckEvent::BindingRemoved(bind("a")));
+        commit(store, 50, DeckEvent::BindingAdded(bind("a")));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!(
+        log,
+        vec![Some(at(10)), Some(at(10)), Some(at(10)), None, Some(at(50))]
+    );
+}
+
+#[test]
 fn timeline_rev_and_time_come_from_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = SqliteStore::open(location(dir.path())).unwrap();

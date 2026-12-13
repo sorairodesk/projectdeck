@@ -110,6 +110,9 @@ pub struct StoredState {
     pub works: Vec<WorkSummary>,
     pub sessions: Vec<AgentSession>,
     pub bindings: Vec<WorkBinding>,
+    /// `bindings` のそれぞれを足した出来事の時刻。同じ紐づけをもう一度足しても変わらず、外して
+    /// 足し直したときは足し直した時刻になる。出来事が読めない紐づけは入らない。
+    pub bound_at: HashMap<WorkBinding, Timestamp>,
     /// 開いている判断待ち。
     pub open_attention: Vec<AttentionItem>,
     /// 企画とセッションに保存した、モデルと推論の強さの設定。消した先は入らない。
