@@ -169,12 +169,11 @@ pub fn slot_of(cwd: &Path) -> Option<Slot> {
     Slot::parse(&fs::read_to_string(git_dir.join(SLOT_FILE)).ok()?)
 }
 
-/// clone `repo`（サービスの PC のパス）の worktree の git のフォルダが並ぶ場所
-/// （`<共通の git のフォルダ>/worktrees`）。
-fn worktrees_dir(repo: &Path) -> Option<PathBuf> {
-    let git_dir = deck_agent::git_dir(repo)?;
-    // clone 自体が worktree なら、共通の git のフォルダは `commondir` に書いてある。
-    let common = match fs::read_to_string(git_dir.join("commondir")) {
+/// `path`（clone か、その worktree。サービスの PC のパス）の共通の git のフォルダ。worktree の git の
+/// フォルダなら、共通の git のフォルダは `commondir` に書いてある。
+pub(super) fn common_git_dir(path: &Path) -> Option<PathBuf> {
+    let git_dir = deck_agent::git_dir(path)?;
+    Some(match fs::read_to_string(git_dir.join("commondir")) {
         Ok(text) => {
             let dir = PathBuf::from(text.trim());
             if dir.is_absolute() {
@@ -184,8 +183,12 @@ fn worktrees_dir(repo: &Path) -> Option<PathBuf> {
             }
         }
         Err(_) => git_dir,
-    };
-    Some(common.join("worktrees"))
+    })
+}
+
+/// clone `repo` の worktree の git のフォルダが並ぶ場所（`<共通の git のフォルダ>/worktrees`）。
+fn worktrees_dir(repo: &Path) -> Option<PathBuf> {
+    Some(common_git_dir(repo)?.join("worktrees"))
 }
 
 /// clone `repos` の worktree が記録した帯の最初のポート。`except`（今決めている worktree の git の

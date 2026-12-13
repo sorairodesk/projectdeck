@@ -39,6 +39,7 @@ use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, Syst
 
 use crate::WorkHint;
 
+pub(crate) mod hooks;
 mod slots;
 
 pub use slots::slot_of;
@@ -687,6 +688,7 @@ impl Workspaces {
         // 外すときも、先に target/ を移しておくと `git worktree remove` がすぐ終わる。
         let moved = self.take_target(work, path)?;
         if removable {
+            self.run_remove_hooks(path);
             let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
             match shell.git(repo, &["worktree", "remove", path_text]) {
                 Ok(_) => {
@@ -708,6 +710,32 @@ impl Workspaces {
         } else {
             Tidied::Nothing
         })
+    }
+
+    /// 外す前の worktree `path` で、承認された `remove` のフックを動かす（[`hooks`]。サービスの PC の
+    /// worktree だけ）。失敗しても外すのは続ける（フックが作業フォルダを汚したら `git worktree remove`
+    /// が断り、`target/` だけを消す。同じ中身のフックは2度動かさない）。
+    fn run_remove_hooks(&self, path: &Path) {
+        if self.shell != Shell::Local {
+            return;
+        }
+        match hooks::pending(path, hooks::Event::Remove) {
+            Ok(Some(declared)) => {
+                let outcome =
+                    hooks::run(path, &declared, hooks::Event::Remove, hooks::REMOVE_TIMEOUT);
+                if outcome != hooks::Outcome::Done {
+                    eprintln!(
+                        "deck-service: {} の remove のフック：{outcome}",
+                        path.display()
+                    );
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "deck-service: {} のフックを読めない: {error}",
+                path.display()
+            ),
+        }
     }
 
     /// セッションのチェックポイントの ref を消す（worktree を外したあと。戻す先のフォルダがもうない
@@ -1306,6 +1334,37 @@ mod tests {
         assert!(!listed.contains("issue-1"), "{listed}");
         // ブランチは残る。
         assert!(exists(&Shell::Local, repo, "refs/heads/feature/deck-work"));
+    }
+
+    #[test]
+    fn approved_remove_hooks_run_once_before_the_worktree_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, _) = built_worktrees(dir.path(), &[1, 2]);
+        // フックのファイルは作業のブランチにコミットしてある（PR の head）。片付けの印は worktree の
+        // 外（clone の隣）に書く。
+        let marks = dir.path().join("marks");
+        let json = format!(
+            r#"{{"remove": ["echo \"$DECK_HOOK_EVENT $(basename \"$DECK_WORKTREE\")\" >> {}"]}}"#,
+            marks.display()
+        );
+        let mut heads = vec![];
+        for path in &paths {
+            fs::create_dir_all(path.join(".deck")).unwrap();
+            fs::write(path.join(hooks::HOOKS_FILE), &json).unwrap();
+            git(path, &["add", hooks::HOOKS_FILE]).unwrap();
+            commit(path, "hooks");
+            heads.push(git(path, &["rev-parse", "HEAD"]).unwrap());
+        }
+        let declared = hooks::declared(&paths[0]).unwrap().unwrap();
+        // 承認していないフックは動かさないが、外すのは続ける。
+        let sweep = workspaces.clean(&[merged(1, &heads[0])], now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![paths[0].clone()]);
+        assert!(!marks.exists());
+        // 承認したら、外す前に動く。
+        hooks::approve(&workspaces.repos["O/R"], &declared.digest).unwrap();
+        let sweep = workspaces.clean(&[merged(2, &heads[1])], now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![paths[1].clone()]);
+        assert_eq!(fs::read_to_string(&marks).unwrap(), "remove issue-2\n");
     }
 
     #[test]
