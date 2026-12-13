@@ -220,6 +220,8 @@ pub struct Service {
     agent_source: Arc<dyn AgentSource>,
     transcripts: Arc<TranscriptReader>,
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
+    /// 画面の表示時間の記録（`crate::perf`、#243）。
+    pub(crate) perf: Mutex<crate::perf::PerfLog>,
     workspaces: WorkspaceResolver,
     pub(crate) devices: Devices,
     pub(crate) models: DefaultModels,
@@ -786,6 +788,10 @@ impl Service {
             )),
             incidents: Mutex::new(merge_queue::Incidents::open(
                 data_dir.join(merge_queue::INCIDENTS_FILE),
+            )),
+            perf: Mutex::new(crate::perf::PerfLog::open(
+                data_dir.join(crate::perf::PERF_FILE),
+                started,
             )),
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
