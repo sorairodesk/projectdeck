@@ -11,6 +11,7 @@
 //! - 本文（JSON）は `curl` の引数に置かず、標準入力から渡す（`--data-binary @-`）。引数は `ps` で
 //!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
 //! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
+//! - おやすみモード（#412）の夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -114,6 +115,7 @@ impl Ntfy {
     pub fn overnight_message(&self, summary: &OvernightSummary) -> Value {
         let counts = [
             ("答えを待つ判断", summary.waiting.len()),
+            ("Deck が決めた判断", summary.decided.len()),
             ("断った権限の確認", summary.declined.len()),
             ("期限で閉じた判断", summary.timed_out.len()),
             ("止まりとぶつかりの知らせ", summary.notices.len()),
@@ -248,6 +250,10 @@ pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> J
                 tokio::time::sleep(notifications.delay()).await;
                 let sent = spawn_blocking(move || {
                     if !service.attention_is_open(&item.id) {
+                        return;
+                    }
+                    // おやすみモードの夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
+                    if !service.pushes_now(&item.id) {
                         return;
                     }
                     // 待つ間に通知を切ったら送らない。

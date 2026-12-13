@@ -43,6 +43,11 @@ const REFRESH_PREFIX: &str = "pdr_";
 const CODE_PREFIX: &str = "pdo_";
 /// 判断待ちの ID の頭。`gateway-connect:<要求の ID>`。
 const ATTENTION_PREFIX: &str = "gateway-connect:";
+
+/// MCP 窓口の接続の許可の判断待ちか。おやすみモードの夜も、携帯に知らせるのはこれだけ（#412）。
+pub(crate) fn is_connect_ask(id: &AttentionId) -> bool {
+    id.0.starts_with(ATTENTION_PREFIX)
+}
 /// 許可の選択肢と、選んだときの送り手。最後は断る。
 const CHOICES: [(&str, Option<&str>); 3] = [
     ("Duet として許可", Some("duet")),

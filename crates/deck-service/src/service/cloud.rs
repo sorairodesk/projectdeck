@@ -55,7 +55,7 @@ pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
 pub(crate) use gateway::{AGENT_TOKEN_PREFIX, gateway_text};
-pub(crate) use oauth::{OAuthError, OAuthWait};
+pub(crate) use oauth::{OAuthError, OAuthWait, is_connect_ask};
 
 /// Track のトークンで使うツール。掲示板のトークンでは断る。
 const TRACK_TOOLS: [&str; 9] = [

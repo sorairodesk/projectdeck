@@ -4207,6 +4207,9 @@ public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
 	/// `notices` に分ける。
 	public let waiting: [AttentionItem]
+	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」
+	/// もの）。`answer` が何を選んだか。
+	public let decided: [AttentionItem]?
 	/// 夜のあいだに、答えがないまま期限が来て断った権限の確認。
 	public let declined: [AttentionItem]
 	/// 夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた
@@ -4215,9 +4218,10 @@ public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
 	/// 夜のあいだに出た、開発の止まりと作業のぶつかりの知らせ（今も開いているものも閉じたものも）。
 	public let notices: [AttentionItem]
 
-	public init(night: OvernightSpan, waiting: [AttentionItem], declined: [AttentionItem], timed_out: [AttentionItem], notices: [AttentionItem]) {
+	public init(night: OvernightSpan, waiting: [AttentionItem], decided: [AttentionItem]?, declined: [AttentionItem], timed_out: [AttentionItem], notices: [AttentionItem]) {
 		self.night = night
 		self.waiting = waiting
+		self.decided = decided
 		self.declined = declined
 		self.timed_out = timed_out
 		self.notices = notices
