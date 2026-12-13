@@ -6,21 +6,22 @@ use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
     ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, COMPLETION_USAGE, CliError,
-    DEFAULT_SERVER, Endpoint, IDEA_USAGE, IdeaCommand, REVIEW_SCORES_USAGE, SEARCH_USAGE,
-    SERVER_ENV, THREAD_USAGE, TRACK_USAGE, ThreadCommand, TrackCommand, USAGE, attention_lines,
-    bash_script, drift_lines, fetch_drift, fetch_idea, fetch_ideas, fetch_review_scores,
-    fetch_state, find_track, idea_detail, idea_lines, listed_ideas, listed_tracks, new_key,
-    open_attention, parse, parse_attention, parse_board, parse_idea, parse_review_scores,
-    parse_search, parse_thread, parse_track, post, review_score_lines, run_answer, run_idea_add,
-    run_take, run_thread_draft, run_thread_new, run_thread_post, search, search_lines,
-    track_detail, track_lines, zsh_script,
+    DEFAULT_SERVER, Endpoint, IDEA_USAGE, IdeaCommand, REVIEW_SCORES_USAGE, SEARCH_STATS_USAGE,
+    SEARCH_USAGE, SERVER_ENV, THREAD_USAGE, TRACK_USAGE, ThreadCommand, TrackCommand, USAGE,
+    attention_lines, bash_script, drift_lines, fetch_drift, fetch_idea, fetch_ideas,
+    fetch_review_scores, fetch_search_stats, fetch_state, find_track, idea_detail, idea_lines,
+    listed_ideas, listed_tracks, new_key, open_attention, parse, parse_attention, parse_board,
+    parse_idea, parse_review_scores, parse_search, parse_search_stats, parse_thread, parse_track,
+    post, review_score_lines, run_answer, run_idea_add, run_take, run_thread_draft, run_thread_new,
+    run_thread_post, search, search_lines, search_stats_lines, track_detail, track_lines,
+    zsh_script,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -54,6 +55,9 @@ fn main() -> ExitCode {
     }
     if first == Some("search") {
         return finish(run_search(&args, server));
+    }
+    if first == Some("search-stats") {
+        return finish(run_search_stats(&args, server));
     }
     if first == Some("completion") {
         return finish(run_completion(&args));
@@ -239,6 +243,12 @@ fn run_search(args: &[String], server: Option<String>) -> Result<(), CliError> {
         print_lines(search_lines(&result));
         Ok(())
     }
+}
+
+fn run_search_stats(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_search_stats(args, server)?;
+    print_lines(search_stats_lines(&fetch_search_stats(&cmd)?));
+    Ok(())
 }
 
 fn run_completion(args: &[String]) -> Result<(), CliError> {
