@@ -124,7 +124,11 @@ pub type SentAnswer = RetryKey<AttentionAnswer>;
 ///             ├─undo→ Idle
 ///             └─close→ Closed（送らない）
 /// Sending ─409→ Closed、400 など→ Rejected、ほかの失敗→ Failed ─retry→ Sending（同じ鍵）
+///         └─つながらない→ Queued ─つながった→ Sending（同じ鍵、待った順に1つずつ）
 /// ```
+///
+/// つながらずに送れなかった答えは `Queued`（オフラインの待ち行列、#219）に入れ、つながったら自動で
+/// 送り直す。送る途中の答えとして保存するので、ページを開き直しても残る。
 ///
 /// 一度でも送った答えのある判断待ちが閉じたときは、届いたかどうかを閉じた判断待ちの答えと比べて決め、
 /// 分からなければ `Unknown` にする（[`Holds`]）。
@@ -139,8 +143,10 @@ pub enum Hold {
     Sending { index: u32 },
     /// サービスが受け取った。
     Sent { index: u32 },
-    /// 送れなかった（つながらないなど）。判断待ちは開いたままなので、送り直せる。
+    /// 送れなかった（サービスの中の失敗など）。判断待ちは開いたままなので、送り直せる。
     Failed { index: u32, reason: String },
+    /// つながらずに送れなかった。つながったら自動で送り直す（オフラインの待ち行列）。
+    Queued { index: u32 },
     /// サービスが受け付けなかった（400 など）。送り直しても同じなので、送り直さずに理由だけ出す。
     Rejected { index: u32, reason: String },
     /// 送る前か送っている間に、判断待ちが閉じた（ほかで答えた・期限切れ・失効）。この答えは使われていない。
@@ -157,8 +163,10 @@ pub enum Outcome {
     Closed,
     /// 要求を受け付けなかった（400 など）。送り直しても同じ。
     Rejected(String),
-    /// 届かなかった・サービスの中の失敗など。同じ鍵で送り直せる。
+    /// サービスの中の失敗など。同じ鍵で送り直せる。
     Failed(String),
+    /// サービスに届かなかった（つながらない）。つながったら同じ鍵で送り直す。
+    Offline,
 }
 
 impl Outcome {
@@ -177,6 +185,7 @@ impl Outcome {
             {
                 Outcome::Rejected(failure.to_string())
             }
+            ClientError::Offline(_) => Outcome::Offline,
             _ => Outcome::Failed(failure.to_string()),
         }
     }
@@ -189,7 +198,7 @@ impl Hold {
     pub fn tap(&mut self, index: u32, now_ms: f64) -> bool {
         match self {
             Hold::Held { index: held, .. } if *held == index => false,
-            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } => {
+            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } | Hold::Queued { .. } => {
                 *self = Hold::Held {
                     index,
                     due_ms: now_ms + UNDO_MS,
@@ -232,7 +241,7 @@ impl Hold {
     /// 期限を待たずに送る（「今すぐ送る」、画面が隠れたとき、送り直し）。送る肢を返す。
     pub fn send_now(&mut self) -> Option<u32> {
         match *self {
-            Hold::Held { index, .. } | Hold::Failed { index, .. } => {
+            Hold::Held { index, .. } | Hold::Failed { index, .. } | Hold::Queued { index } => {
                 *self = Hold::Sending { index };
                 Some(index)
             }
@@ -250,6 +259,7 @@ impl Hold {
             Outcome::Closed => Hold::Closed { index },
             Outcome::Rejected(reason) => Hold::Rejected { index, reason },
             Outcome::Failed(reason) => Hold::Failed { index, reason },
+            Outcome::Offline => Hold::Queued { index },
         };
     }
 
@@ -257,7 +267,7 @@ impl Hold {
     /// 捨てたことを知らせるため `Closed` にする。そうしたら `true`。送っている間は応答に任せる。
     pub fn close(&mut self) -> bool {
         match *self {
-            Hold::Held { index, .. } | Hold::Failed { index, .. } => {
+            Hold::Held { index, .. } | Hold::Failed { index, .. } | Hold::Queued { index } => {
                 *self = Hold::Closed { index };
                 true
             }
@@ -273,15 +283,19 @@ impl Hold {
             | Hold::Sending { index }
             | Hold::Sent { index }
             | Hold::Failed { index, .. }
+            | Hold::Queued { index }
             | Hold::Rejected { index, .. }
             | Hold::Closed { index }
             | Hold::Unknown { index } => Some(index),
         }
     }
 
-    /// 肢を押せないか。持っている間は、ほかの肢に替えられるよう押せるままにする。
+    /// 肢を押せないか。持っている間と、つながるのを待っている間は、ほかの肢に替えられるよう押せるままにする。
     pub fn locks_choices(&self) -> bool {
-        !matches!(self, Hold::Idle | Hold::Held { .. } | Hold::Failed { .. })
+        !matches!(
+            self,
+            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } | Hold::Queued { .. }
+        )
     }
 
     /// 文章の回答と取り下げを押せないか。選んだ答えと食い違う答えを同時に送らないようにする。
@@ -317,6 +331,8 @@ pub struct HeldAnswer {
     closed_seq: u64,
     /// `Unknown` の答えを、閉じた判断待ちの答えと比べたか。
     checked: bool,
+    /// つながるのを待ち始めた（`Queued` になった）順。つながったら、この順に送る。
+    queued_seq: u64,
 }
 
 impl HeldAnswer {
@@ -419,6 +435,7 @@ impl Holds {
             keys: HashMap::new(),
             closed_seq: 0,
             checked: false,
+            queued_seq: 0,
         });
         let tapped = held.hold.tap(index, now_ms);
         if tapped {
@@ -473,6 +490,10 @@ impl Holds {
             return;
         };
         held.hold.finish(outcome);
+        if matches!(held.hold, Hold::Queued { .. }) {
+            self.seq += 1;
+            held.queued_seq = self.seq;
+        }
         if let Hold::Closed { index } = held.hold {
             // この肢の鍵は、届いていれば同じ応答が返るので、409 なら届いていない。
             if held.keys.keys().any(|&other| other != index) {
@@ -639,20 +660,27 @@ impl Holds {
             .items
             .iter()
             .filter_map(|(id, held)| {
-                let (Hold::Held { index, .. } | Hold::Sending { index }) = held.hold else {
+                let (Hold::Held { index, .. } | Hold::Sending { index } | Hold::Queued { index }) =
+                    held.hold
+                else {
                     return None;
                 };
-                Some(Pending {
-                    id: id.clone(),
-                    index,
-                    key: held.keys.get(&index).cloned(),
-                    label: held.label_of(index),
-                    ask: held.ask.clone(),
-                })
+                let order = (held.queued_seq == 0, held.queued_seq);
+                Some((
+                    order,
+                    Pending {
+                        id: id.clone(),
+                        index,
+                        key: held.keys.get(&index).cloned(),
+                        label: held.label_of(index),
+                        ask: held.ask.clone(),
+                    },
+                ))
             })
             .collect();
-        pending.sort_by(|a, b| a.id.cmp(&b.id));
-        pending
+        // つながるのを待っている答えを待った順に先に並べる（開き直したページはこの順に送る）。
+        pending.sort_by(|(a_order, a), (b_order, b)| a_order.cmp(b_order).then(a.id.cmp(&b.id)));
+        pending.into_iter().map(|(_, pending)| pending).collect()
     }
 
     /// 保存してあった送る途中の答えを、すぐ送る持ち方で戻す。もう持っている判断待ちは飛ばす。
@@ -679,10 +707,23 @@ impl Holds {
                         .unwrap_or_default(),
                     closed_seq: 0,
                     checked: false,
+                    queued_seq: 0,
                 },
             );
         }
         restored
+    }
+
+    /// つながるのを待っている答えの判断待ち。待ち始めた順（つながったら、この順に1つずつ送る）。
+    pub fn queued(&self) -> Vec<AttentionId> {
+        let mut queued: Vec<_> = self
+            .items
+            .iter()
+            .filter(|(_, held)| matches!(held.hold, Hold::Queued { .. }))
+            .map(|(id, held)| (held.queued_seq, id.clone()))
+            .collect();
+        queued.sort();
+        queued.into_iter().map(|(_, id)| id).collect()
     }
 }
 
@@ -1022,7 +1063,9 @@ mod tests {
         let mut hold = Hold::default();
         hold.tap(1, 0.0);
         hold.send_now();
-        hold.finish(Outcome::of(&Err::<(), _>(ClientError::Offline("x".into()))));
+        hold.finish(Outcome::of(&Err::<(), _>(api_error(
+            ApiErrorKind::Internal,
+        ))));
         assert!(matches!(hold, Hold::Failed { index: 1, .. }));
         assert!(!hold.locks_choices());
         assert!(!hold.locks_other_answers());
@@ -1031,6 +1074,28 @@ mod tests {
         // 送れなかったまま判断待ちが閉じたら、送らずに知らせる。
         assert!(hold.close());
         assert_eq!(hold, Hold::Closed { index: 1 });
+    }
+
+    #[test]
+    fn an_answer_sent_while_offline_waits_and_goes_when_connected() {
+        let mut hold = Hold::default();
+        hold.tap(1, 0.0);
+        hold.send_now();
+        hold.finish(Outcome::Offline);
+        assert_eq!(hold, Hold::Queued { index: 1 });
+        // 待っている間は、ほかの肢に替えられる。文章で答えたり取り下げたりはできない（自動で送るため）。
+        assert!(!hold.locks_choices());
+        assert!(hold.locks_other_answers());
+        assert!(!hold.undo());
+        assert_eq!(hold.chosen(), Some(1));
+        // つながったら送る。
+        assert_eq!(hold.send_now(), Some(1));
+        hold.finish(Outcome::Sent);
+        assert_eq!(hold, Hold::Sent { index: 1 });
+        // 待っている間に判断待ちが閉じたら、送らずに知らせる。
+        let mut hold = Hold::Queued { index: 0 };
+        assert!(hold.close());
+        assert_eq!(hold, Hold::Closed { index: 0 });
     }
 
     #[test]
@@ -1180,6 +1245,41 @@ mod tests {
     }
 
     #[test]
+    fn offline_answers_queue_in_order_and_survive_a_reload() {
+        let (a, b) = (AttentionId("a".into()), AttentionId("b".into()));
+        let mut new_key = keys();
+        let mut holds = Holds::default();
+        // b を先に送ってつながらず、次に a。
+        for id in [&b, &a] {
+            holds.tap(id, 0, "はい".into(), "どれ".into(), 0.0);
+            holds.start_send(id, 0.0, true, &mut new_key).unwrap();
+            holds.finish(id, Outcome::Offline);
+        }
+        assert_eq!(holds.queued(), [b.clone(), a.clone()]);
+        // 待っている答えは保存し、開き直したら同じ鍵で送る。
+        let pending = holds.pending();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|p| p.key.is_some()));
+        assert_eq!(pending[0].id, b, "待った順に保存する");
+        let mut reopened = Holds::default();
+        assert_eq!(reopened.restore(pending.clone()), [b.clone(), a.clone()]);
+        let request = reopened.start_send(&b, 0.0, true, &mut new_key).unwrap();
+        assert_eq!(
+            Some(request.idempotency_key),
+            pending.iter().find(|p| p.id == b).unwrap().key
+        );
+        // つながったら待った順に送り、届いたものは待ち行列から外れる。
+        let request = holds.start_send(&b, 0.0, true, &mut new_key).unwrap();
+        assert_eq!(request.idempotency_key.0, "k1");
+        holds.finish(&b, Outcome::Sent);
+        assert_eq!(holds.queued(), std::slice::from_ref(&a));
+        // 待っている間に閉じた判断待ちは、一度送りかけたので「分からない」として確かめる。
+        assert!(holds.close_missing(|id| id != &a));
+        assert!(holds.queued().is_empty());
+        assert_eq!(holds.get(&a).unwrap().hold, Hold::Unknown { index: 0 });
+    }
+
+    #[test]
     fn switching_back_to_an_option_reuses_its_key() {
         let id = AttentionId("a1".into());
         let mut new_key = keys();
@@ -1287,10 +1387,7 @@ mod tests {
                 "{kind:?}"
             );
         }
-        assert!(matches!(
-            outcome(ClientError::Offline("x".into())),
-            Outcome::Failed(_)
-        ));
+        assert_eq!(outcome(ClientError::Offline("x".into())), Outcome::Offline);
         assert!(matches!(
             outcome(ClientError::Decode("x".into())),
             Outcome::Failed(_)
