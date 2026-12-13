@@ -6,9 +6,9 @@
 
 use deck_api::{
     AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
-    MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId, PrReviewState,
-    PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef, SessionId, SessionRole,
-    SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
+    IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
+    PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef, SessionId,
+    SessionRole, SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
     percent_encode, project_hue,
 };
 
@@ -144,6 +144,55 @@ pub struct BoardCard {
     pub lanes: Option<LaneEntry>,
     /// 提案したエージェント（#289。今は Muse だけ）。利用者や bot の Track なら `None`。
     pub proposed_by: Option<String>,
+    /// Idea の精査と保留（#163）。Idea の列で、精査か続いている保留があるときだけ。
+    pub idea: Option<IdeaEntry>,
+}
+
+/// カードに出す Idea の精査と保留（#163）。サービスが表示の時点で決めた
+/// [`deck_api::CardIdea`] をそのまま写し、保留中かを画面で決め直さない。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdeaEntry {
+    /// いちばん新しい AI の精査の勧めの札（文言と色のクラス）。精査がなければ `None`。
+    pub review: Option<(&'static str, &'static str)>,
+    /// 続いている保留の期限。保留がなければ `None`。
+    pub held_until: Option<Timestamp>,
+}
+
+/// AI の精査の勧めの札。勧めは AI の意見なので、利用者の判断（保留の札）と色を分ける。
+pub fn recommend_chip(recommend: IdeaRecommendation) -> (&'static str, &'static str) {
+    match recommend {
+        IdeaRecommendation::Adopt => ("精査：採用を勧める", "chip chip-info"),
+        IdeaRecommendation::Hold => ("精査：保留を勧める", "chip chip-violet"),
+        IdeaRecommendation::Decline => ("精査：見送りを勧める", "chip chip-warn"),
+    }
+}
+
+/// 日付の入力の値（`YYYY-MM-DD`）を年・月・日に読む。ない日付や読めない値は `None`。
+/// その日の地域の 0 時は画面がブラウザの暦で作る（夏時間のある地域でも、その日の時差で決まる）。
+pub fn parse_day(date: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = date.trim().splitn(3, '-');
+    let y: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    let valid = (1970..=9999).contains(&y)
+        && (1..=12).contains(&m)
+        && d >= 1
+        && d <= days_in_month(i64::from(y), m);
+    valid.then_some((y, m, d))
+}
+
+/// 年・月・日を日付の入力の値（`YYYY-MM-DD`）にする。
+pub fn day_value(y: i32, m: u32, d: u32) -> String {
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// カードに出す区画（#309）。見込みはロックに使わないので、確定の区画と見分けて出す。
@@ -630,6 +679,15 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         model: card.track.model.clone(),
         lanes: lane_entry(card),
         proposed_by: card.display.proposed_by.clone(),
+        idea: card
+            .display
+            .idea
+            .as_ref()
+            .filter(|_| card.track.column == Column::Idea)
+            .map(|idea| IdeaEntry {
+                review: idea.recommend.map(recommend_chip),
+                held_until: idea.held_until,
+            }),
     }
 }
 
@@ -1606,6 +1664,56 @@ mod tests {
                 .as_deref(),
             Some("Muse")
         );
+    }
+
+    #[test]
+    fn idea_cards_show_the_review_and_the_hold_only_in_the_idea_column() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::Idea, vec![])];
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
+            None
+        );
+        let until = Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap();
+        state.tracks[0].display.idea = Some(deck_api::CardIdea {
+            recommend: Some(IdeaRecommendation::Decline),
+            held_until: Some(until),
+        });
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
+            Some(IdeaEntry {
+                review: Some(("精査：見送りを勧める", "chip chip-warn")),
+                held_until: Some(until),
+            })
+        );
+        // 採用して Todo に移ったカードには、古い値が残っていても出さない。
+        state.tracks[0].track.column = Column::Todo;
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].idea,
+            None
+        );
+    }
+
+    #[test]
+    fn hold_dates_read_only_real_days() {
+        assert_eq!(parse_day("2027-01-15"), Some((2027, 1, 15)));
+        assert_eq!(parse_day("2028-02-29"), Some((2028, 2, 29)));
+        assert_eq!(parse_day(" 2027-12-31 "), Some((2027, 12, 31)));
+        for bad in [
+            "",
+            "2027-13-01",
+            "2027-02-29",
+            "1900-02-29",
+            "2027-04-31",
+            "2027-01-00",
+            "2027/01/15",
+            "x-1-1",
+            "10000-01-01",
+            "1969-12-31",
+        ] {
+            assert_eq!(parse_day(bad), None, "{bad}");
+        }
+        assert_eq!(day_value(2027, 1, 5), "2027-01-05");
     }
 
     #[test]

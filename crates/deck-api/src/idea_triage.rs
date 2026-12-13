@@ -140,6 +140,9 @@ pub struct CardIdea {
     pub held_until: Option<Timestamp>,
 }
 
+/// 保留と見送りの理由の長さの上限（文字数）。サービスはこれを超える理由を `Invalid` で断る。
+pub const TRIAGE_REASON_MAX_CHARS: usize = 2000;
+
 /// 見送った Idea の Issue に付けるラベル。このラベルの Issue は看板に足さない。
 pub const IDEA_DECLINED_LABEL: &str = "見送り";
 
