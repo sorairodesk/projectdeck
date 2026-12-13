@@ -337,6 +337,8 @@ pub struct FakeQueueRepo {
     pub fail_with: Option<SourceError>,
     /// Issue の本文。ない Issue は空。
     pub issue_bodies: std::collections::HashMap<u32, String>,
+    /// head のファイル（道のりと中身）。どの sha でも同じものを返す。
+    pub files: std::collections::BTreeMap<String, String>,
 }
 
 /// 1つのリポジトリをまねる [`crate::MergeQueueGitHub`]。
@@ -490,6 +492,14 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
                     || pr.labeled_before.iter().any(|l| l == label),
             )
         })
+    }
+
+    fn file_paths(&self, _: &RepoRef, _: &str) -> Result<Vec<String>, SourceError> {
+        self.with(|repo| Ok(repo.files.keys().cloned().collect()))
+    }
+
+    fn file_text(&self, _: &RepoRef, path: &str, _: &str) -> Result<Option<String>, SourceError> {
+        self.with(|repo| Ok(repo.files.get(path).cloned()))
     }
 
     fn issue_body(&self, _: &RepoRef, number: u32) -> Result<String, SourceError> {

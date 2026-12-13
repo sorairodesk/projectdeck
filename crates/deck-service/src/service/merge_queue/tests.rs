@@ -1574,3 +1574,46 @@ fn a_pr_without_the_issue_done_checks_in_its_body_is_declined_without_calling_th
     assert_eq!(h.reviewer.requests().len(), 1);
     assert_eq!(h.review(1).state, PrReviewState::Enqueued);
 }
+
+#[test]
+fn the_review_record_ends_with_the_table_of_changed_files_and_their_tests() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.diffs.insert(
+            1,
+            Some(
+                "diff --git a/crates/s/src/q.rs b/crates/s/src/q.rs\n--- a/crates/s/src/q.rs\n\
+                 +++ b/crates/s/src/q.rs\n@@ -1 +1 @@\n-a\n+b\n\
+                 diff --git a/crates/s/src/new.rs b/crates/s/src/new.rs\n--- /dev/null\n\
+                 +++ b/crates/s/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n"
+                    .into(),
+            ),
+        );
+        repo.files.insert(
+            "crates/s/src/q.rs".into(),
+            "#[cfg(test)]\nmod tests {}\n".into(),
+        );
+        repo.files
+            .insert("crates/s/src/new.rs".into(), "fn n() {}\n".into());
+    }
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(
+        text.contains("［テストの対応］変えた本体のファイル 2 件"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "テストはあるが今回は変えていない:\n- `crates/s/src/q.rs`（同じファイルの中）"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("テストが見つからない:\n- `crates/s/src/new.rs`"),
+        "{text}"
+    );
+}
