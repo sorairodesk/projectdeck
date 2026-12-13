@@ -872,6 +872,22 @@ impl DeckStore for MemoryStore {
         Ok(out)
     }
 
+    fn finished_turns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<(deck_api::Timestamp, deck_api::TurnFinished)>, StoreError> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.at >= since && e.at < until)
+            .filter_map(|e| match &e.event {
+                DeckEvent::TurnFinished(turn) => Some((e.at, turn.clone())),
+                _ => None,
+            })
+            .collect())
+    }
+
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
         let mut entries: Vec<_> = self
             .timeline
