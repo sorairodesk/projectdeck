@@ -554,6 +554,11 @@ async fn lane_dot(h: &Harness) -> Router {
         "auto-start",
     )
     .await;
+    // 利用者が #1・#2 の Track を採用した（bot が承認なしに始めるのは、採用した Track の Issue だけ）。
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(h, &track, &format!("adopt-{issue}")).await;
+    }
     mcp_router(h.service.clone())
 }
 

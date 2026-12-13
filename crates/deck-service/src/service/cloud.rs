@@ -452,7 +452,8 @@ impl Service {
             .map_err(|_| "クラウド接続はもう設定してある".to_string())
     }
 
-    /// bot が承認なしに拾ってよい Issue の印のラベル。掲示板の `adopted_label`（省くと「採用」）。
+    /// 採用のラベル。掲示板の `adopted_label`（省くと「採用」）。Deck が採用の列の Track の Issue に付ける
+    /// （`board_sync.rs`）。bot が拾う条件ではない（`dot_writes::adopted_work`）。
     pub(crate) fn pickup_label(&self) -> String {
         self.cloud
             .get()

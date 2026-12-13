@@ -286,7 +286,8 @@ pub fn work_ref(issue: u32) -> WorkRef {
     }
 }
 
-/// 作業の要約。bot が承認なしに始められるよう、「採用」ラベルを付けておく（外す試験は自分で外す）。
+/// 作業の要約。GitHub の「採用」ラベルを付けておく（ラベルを外す試験は自分で外す）。bot が承認なしに
+/// 始める条件はラベルではなく Track の列なので、始める試験は [`adopt`] で Track を Todo に上げる。
 pub fn work_summary(issue: u32, column: Column) -> WorkSummary {
     WorkSummary {
         outside_author: None,
@@ -1277,6 +1278,16 @@ pub fn track_change(k: &str) -> UpdateTrackRequest {
         clear_model: false,
         model: None,
     }
+}
+
+/// 利用者が画面で Track を Todo に上げる（採用する）。bot は Idea から上げられない。bot が承認なしに
+/// 作業を始めるのは、採用した Track の Issue だけ（#299）。
+pub async fn adopt(h: &Harness, track: &str, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change(k)
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
 }
 
 pub fn link_request(item: TrackItem, k: &str) -> TrackLinkRequest {
