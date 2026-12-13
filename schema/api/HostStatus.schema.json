@@ -1,5 +1,138 @@
 {
   "$defs": {
+    "ClaudeTokens": {
+      "description": "トークンの内訳。",
+      "properties": {
+        "cache_creation": {
+          "description": "キャッシュに書いた分。",
+          "format": "int64",
+          "type": "integer"
+        },
+        "cache_read": {
+          "description": "キャッシュから読んだ分。",
+          "format": "int64",
+          "type": "integer"
+        },
+        "input": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "output": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input",
+        "output",
+        "cache_creation",
+        "cache_read"
+      ],
+      "type": "object"
+    },
+    "ClaudeUsage": {
+      "description": "Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。\n\nClaude Code の会話の記録（JSONL）にある応答ごとのトークン数を、ccusage の `blocks` と同じ決まりで\n5時間のブロックに分けて数える。\n\n- ブロックは、最初の使用の時刻を UTC の「時」に切り下げたところから5時間。終わった後か、前の使用から\n  5時間あいた後の最初の使用で、次のブロックが始まる。\n- 利用枠はアカウントごとだが、数えるのはこの PC の記録だけ（ほかの PC や claude.ai の分は入らない）。\n- Anthropic は上限の数を出していないので、終わったブロックのうち最も多く使った量を目安にする。\n- トークン数は 5 時間で `u32` を超えうるので、[`UsageTotal`](crate::UsageTotal) と同じく `i64` を\n  54 ビットの範囲（`I54`）として書き出す。",
+      "properties": {
+        "counted_since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "数えた範囲の始まり。これより前の記録は読まない。"
+        },
+        "current": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaudeUsageBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いまのブロック。直近の5時間に使っていなければ省く。"
+        },
+        "finished": {
+          "description": "数えた範囲の終わったブロック。新しい順。",
+          "items": {
+            "$ref": "#/$defs/ClaudeUsageBlock"
+          },
+          "type": "array"
+        },
+        "largest_finished_tokens": {
+          "description": "終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。終わったブロックがなければ省く。",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "counted_since",
+        "finished"
+      ],
+      "type": "object"
+    },
+    "ClaudeUsageBlock": {
+      "description": "5時間のブロック1つ。",
+      "properties": {
+        "ends_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "終わり（始まりの5時間後）。"
+        },
+        "first_used_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ブロックの中の最初の使用。"
+        },
+        "last_used_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ブロックの中の最後の使用。"
+        },
+        "models": {
+          "description": "使ったモデル（記録の名前のまま、名前の順）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "projected_tokens": {
+          "description": "今の速さが続いたら、ブロックの終わりまでに使う合計のトークン（見込み）。\n`tokens_per_minute` があるときだけ入れる。",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "requests": {
+          "description": "数えた応答の数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "started_at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "始まり（最初の使用を UTC の「時」に切り下げた時刻）。"
+        },
+        "tokens": {
+          "$ref": "#/$defs/ClaudeTokens"
+        },
+        "tokens_per_minute": {
+          "description": "1分あたりの合計のトークン（最初と最後の使用の間で割る）。いまのブロックで、使用が2回以上\nあって時刻がずれているときだけ入れる。",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "started_at",
+        "ends_at",
+        "first_used_at",
+        "last_used_at",
+        "tokens",
+        "requests",
+        "models"
+      ],
+      "type": "object"
+    },
     "CpuStatus": {
       "description": "CPU。",
       "properties": {
@@ -459,6 +592,17 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "サービスの PC の稼働状況。",
   "properties": {
+    "claude_usage": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ClaudeUsage"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。"
+    },
     "cpu": {
       "$ref": "#/$defs/CpuStatus"
     },
