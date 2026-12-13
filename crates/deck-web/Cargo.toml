@@ -87,3 +87,8 @@ web-sys = { version = "0.3", features = [
 
 [lints]
 workspace = true
+
+[features]
+# 画面ごとに WASM を分ける（#520）。`build.sh` が wasm-split-cli のあるときにだけ付ける。
+# 付けたビルドは wasm-split-cli を通さないと動かない（分けた画面を外から読む形になる）。
+split = []
