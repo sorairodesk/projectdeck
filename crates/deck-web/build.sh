@@ -6,8 +6,37 @@
 # 書類のエディタ（Monaco Editor、MIT）は npm の配布物を版とハッシュを決めて取り、monaco/ に置く。
 # 取れなくても止めない（書類の画面は簡易の編集欄になる）。DECK_MONACO_TGZ に手元の .tgz を渡してもよい。
 # 出力先をサービスの `<web_dir>/web/` に置くと、`/web/` で配られる。
+# crates/deck-web/build.sh --check-size は、WASM を本番と同じ設定でビルドして大きさだけを測り、
+# 予算（下の wasm_budget）を超えたら失敗する（CI の wasm-size が使う。wasm-bindgen-cli は要らない）。
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+
+# WASM の予算。wasm-bindgen を通す前の deck_web.wasm を gzip -9 にした大きさで見る（配る本文は
+# wasm-bindgen が飾りの節を落とすので、これより少し小さい）。増えたら、何が増やしたかを確かめてから上げる。
+wasm_budget=2000000
+
+build_wasm() {
+    # profile は workspace の Cargo.toml にしか置けないので、ここだけ環境変数で小さくする。
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+    CARGO_PROFILE_RELEASE_LTO=true \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    CARGO_PROFILE_RELEASE_PANIC=abort \
+    CARGO_PROFILE_RELEASE_STRIP=true \
+        cargo build --release --locked --target wasm32-unknown-unknown -p deck-web
+}
+
+if [ "${1:-}" = "--check-size" ]; then
+    build_wasm
+    wasm="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/deck_web.wasm"
+    size="$(gzip -9c "$wasm" | wc -c)"
+    printf 'deck_web.wasm: %s バイト（gzip %s バイト、予算 %s バイト）\n' "$(wc -c <"$wasm")" "$size" "$wasm_budget"
+    if [ "$size" -gt "$wasm_budget" ]; then
+        echo "deck-web の WASM が予算を超えた。大きくした依存や総称型の使い方を確かめる（#149）" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
 out="${1:-target/deck-web-leptos}"
 
 want="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
@@ -17,13 +46,7 @@ if [ "$have" != "$want" ]; then
     exit 1
 fi
 
-# profile は workspace の Cargo.toml にしか置けないので、ここだけ環境変数で小さくする。
-CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
-CARGO_PROFILE_RELEASE_LTO=true \
-CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-CARGO_PROFILE_RELEASE_PANIC=abort \
-CARGO_PROFILE_RELEASE_STRIP=true \
-    cargo build --release --target wasm32-unknown-unknown -p deck-web
+build_wasm
 
 target="${CARGO_TARGET_DIR:-target}"
 rm -rf "$out"

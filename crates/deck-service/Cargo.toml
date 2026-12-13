@@ -16,6 +16,8 @@ deck-sources = { path = "../deck-sources" }
 deck-store = { path = "../deck-store" }
 # Web の配信物（WASM は数 MB）を1回だけ gzip にして使い回す。tower-http の圧縮は要求のたびに走る。
 flate2 = "1"
+# 同じく brotli も1回だけ作って使い回す（WASM は gzip より3割ほど小さくなる）。重いので裏で作る。
+brotli = "9"
 serde.workspace = true
 # クラウド接続のトークンと書類の版を、ハッシュで持つ。
 sha2 = "0.10"
