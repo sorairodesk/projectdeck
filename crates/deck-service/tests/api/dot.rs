@@ -4387,3 +4387,66 @@ async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
     assert_eq!(asks[0].risk, Some(RiskTier::Irreversible));
     assert_eq!(asks[0].replaces.as_ref(), Some(&not_reversible));
 }
+
+#[tokio::test]
+async fn the_questions_asked_before_the_work_are_added_to_its_prompt() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let ask = serde_json::json!({
+        "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
+    });
+    let id = asked_id(&written(&app, "ask_user", ask).await);
+
+    // 答えのない問いを渡すと、作業は始まらない。
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "asked": [id.0] },
+    });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", start.clone()).await;
+    assert!(is_error && text.contains("まだ答えがない"), "{text}");
+    assert!(h.runtime.calls().is_empty());
+
+    // asked と none は1つだけ。
+    let both = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "asked": [id.0], "none": "なし" },
+    });
+    let (is_error, _) = tool(&app, "project-p", "start_track_session", both).await;
+    assert!(is_error);
+
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
+    let started = written(&app, "start_track_session", start).await;
+    assert!(started["session"].is_string(), "{started}");
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    let prompt = spec.prompt.unwrap();
+    assert!(
+        prompt.starts_with("実装して\n\n## 作業の前に決めたこと"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- 一覧は何順に並べますか → 新しい順（利用者が選んだ）"),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_to_clarify_leaves_the_prompt_as_it_was() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "none": "Issue に作るものが書いてある" },
+    });
+    written(&app, "start_track_session", start).await;
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    let prompt = spec.prompt.unwrap();
+    assert!(
+        prompt.starts_with("実装して\n\n［Deck での進め方］"),
+        "{prompt}"
+    );
+}

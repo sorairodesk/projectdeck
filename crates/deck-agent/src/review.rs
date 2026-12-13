@@ -98,12 +98,30 @@ pub struct PrVerdict {
     /// テストが見つからないファイルに足すとよいテストの案（`- ` で始まる行、[`TEST_IDEAS`] まで）。
     /// 判断には使わない。なければ `None`。
     pub test_ideas: Option<String>,
+    /// 通さないときの、当たった項目の名前（[`PROMPT`] の【】。書かれていなければ `None`）。
+    pub kind: Option<String>,
 }
 
 /// 独立したレビュー担当として PR を読み、merge してよい内容かを判断する。deck-service のテストは差し替えた実装を使う。
 pub trait PrReviewer: Send + Sync {
     /// 終わるまで返らないので、呼ぶ側は別のスレッドで呼ぶ。
     fn review(&self, request: &PrReviewRequest) -> Result<PrVerdict, AgentError>;
+
+    /// レビュー担当の名前（モデルと指示の版）。レビューの当たり外れの記録（#249）で、誰の判断かを
+    /// 分けるのに使う。
+    fn name(&self) -> String {
+        "不明".into()
+    }
+}
+
+/// 組み込みの指示（[`PROMPT`] と [`OUTPUT`]）の版の印（FNV-1a、32 ビット）。指示を変えると変わる。
+pub fn review_prompt_version() -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in PROMPT.bytes().chain(OUTPUT.bytes()) {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
 }
 
 /// `claude` でレビューする [`PrReviewer`]。出力を Claude Code の形として読むので、`launcher` は Claude Code を
@@ -200,6 +218,10 @@ where
         parse_verdict(&text)
             .ok_or_else(|| AgentError::Review("判断が決めた形で返らなかった".into()))
     }
+
+    fn name(&self) -> String {
+        format!("claude {} 指示 {}", self.model, review_prompt_version())
+    }
 }
 
 /// `text` の中の `<tag>…</tag>` の中身（前後の空白を除く）。なければ `None`。
@@ -228,11 +250,15 @@ fn parse_verdict(text: &str) -> Option<PrVerdict> {
         return None;
     }
     let test_ideas = tag(rest, "test_ideas").and_then(test_ideas);
+    let kind = tag(rest, "kind")
+        .filter(|k| !pass && !k.is_empty())
+        .map(|k| k.chars().take(40).collect::<String>());
     let verdict = |pass: bool, reason: String| {
         Some(PrVerdict {
             pass,
             reason,
             test_ideas: test_ideas.clone(),
+            kind: kind.clone().filter(|_| !pass),
         })
     };
     if pass || tag(rest, "kind") != Some(KIND_NEEDS_REPRO) {
@@ -308,6 +334,7 @@ mod tests {
                 pass: true,
                 reason: "目的どおりの小さな変更。".into(),
                 test_ideas: None,
+                kind: None,
             }
         );
         let spec = reviewer.launcher.launched.lock().unwrap()[0].clone();

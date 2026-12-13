@@ -369,6 +369,7 @@ impl FakePrReviewer {
                 pass: false,
                 reason: reason.to_string(),
                 test_ideas: None,
+                kind: None,
             },
         );
     }
@@ -381,6 +382,20 @@ impl FakePrReviewer {
                 pass: true,
                 reason: "問題は見当たらない".into(),
                 test_ideas: Some(ideas.to_string()),
+                kind: None,
+            },
+        );
+    }
+
+    /// `number` の PR を、当たった項目の名前 `kind` を付けて通さない。
+    pub fn reject_as(&self, number: u32, kind: &str, reason: &str) {
+        self.state().verdicts.insert(
+            number,
+            PrVerdict {
+                pass: false,
+                reason: reason.to_string(),
+                test_ideas: None,
+                kind: Some(kind.to_string()),
             },
         );
     }
@@ -415,7 +430,12 @@ impl PrReviewer for FakePrReviewer {
                 pass: true,
                 reason: "問題は見当たらない".into(),
                 test_ideas: None,
+                kind: None,
             }))
+    }
+
+    fn name(&self) -> String {
+        "fake".into()
     }
 }
 
