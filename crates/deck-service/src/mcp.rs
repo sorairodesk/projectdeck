@@ -468,7 +468,7 @@ fn supersede_asks_tool() -> Value {
 fn create_issue_tool() -> Value {
     json!({
         "name": "create_issue",
-        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付け、start_track_session で作業を始められる。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
+        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作り、結果の track で返す。どちらも結果の track ですぐ start_track_session を始められる。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
         "inputSchema": {
             "type": "object",
             "properties": {

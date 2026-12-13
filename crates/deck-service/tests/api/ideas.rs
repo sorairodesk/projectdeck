@@ -94,6 +94,29 @@ async fn promoting_creates_one_issue_in_the_idea_column() {
     assert_eq!(h.ideas().await, vec![promoted]);
 }
 
+/// Issue にした直後から Track がある。次の GitHub の取得を待たずに作業を始められる（#474）。
+#[tokio::test]
+async fn promoting_puts_the_issue_on_a_track_at_once() {
+    let h = harness();
+    let idea: Idea = read(h.create_idea("思いつき", "i1").await).await;
+    h.drafted(&idea.id).await;
+    let promoted: Idea = read(h.promote(&idea).await).await;
+    let number = promoted.issue.unwrap().number;
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(1).repo, number));
+    let state = h.state().await;
+    let holders: Vec<_> = state
+        .tracks
+        .iter()
+        .filter(|card| card.track.links.iter().any(|l| l.item == issue))
+        .collect();
+    assert_eq!(holders.len(), 1, "Issue の Track は1つ");
+    assert_eq!(holders[0].track.column, Column::Idea);
+    assert_eq!(holders[0].track.title, "思いつき");
+    // 2度目の Issue 化も、次の取得も、Track を増やさない。
+    let _: Idea = read(h.promote(&idea).await).await;
+    assert_eq!(h.state().await.tracks.len(), state.tracks.len());
+}
+
 #[tokio::test]
 async fn an_unknown_result_is_resolved_without_a_second_issue() {
     let h = harness();

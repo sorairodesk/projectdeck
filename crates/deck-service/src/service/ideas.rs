@@ -245,7 +245,7 @@ impl Service {
             content: Some(content),
         };
         // 失敗しても再試行しない。理由を Idea に残し、画面から続きを進めてもらう。
-        if let Err(error) = self.promote_locked(id, request) {
+        if let Err(error) = self.promote_locked(id, request, None) {
             let mut record = self.idea_record(id)?;
             record.idea.error = Some(error.message.clone());
             self.save_idea(&record)?;
@@ -258,18 +258,20 @@ impl Service {
     pub fn promote_idea(&self, id: &IdeaId, request: PromoteIdeaRequest) -> Result<Idea, ApiError> {
         let content = request.content.map(check_issue_text).transpose()?;
         let _one_at_a_time = lock(&self.promotion);
-        self.promote_locked(id, PromoteIdeaRequest { content, ..request })
+        self.promote_locked(id, PromoteIdeaRequest { content, ..request }, None)
     }
 
     /// bot が頼んだ Issue を作る（`dot_writes.rs` の `create_issue`）。`idea` を省くと、題と本文から
     /// 新しい Idea を保存してから作る。画面の Issue 化と同じ道を通すので、同じ Idea から2つ作らず、
-    /// Idea 列へも入れる。AI の下書きは作らない（bot が書いた題と本文をそのまま使う）。
+    /// Idea 列へも入れる。AI の下書きは作らない（bot が書いた題と本文をそのまま使う）。`track` を渡せば
+    /// Issue はその Track に付けるので、新しい Track は作らない。
     pub(super) fn dot_create_issue(
         &self,
         project: &ProjectId,
         repo: Option<&RepoRef>,
         content: IssueText,
         idea: Option<&IdeaId>,
+        track: Option<&TrackId>,
     ) -> Result<Idea, ApiError> {
         let content = check_issue_text(content)?;
         let _one_at_a_time = lock(&self.promotion);
@@ -299,18 +301,24 @@ impl Service {
             repo: repo.cloned(),
             content: Some(content),
         };
-        self.promote_locked(&id, request)
+        self.promote_locked(&id, request, track)
     }
 
-    /// 呼ぶ側が `promotion` のロックを持つ。
-    fn promote_locked(&self, id: &IdeaId, request: PromoteIdeaRequest) -> Result<Idea, ApiError> {
+    /// 呼ぶ側が `promotion` のロックを持つ。`track` は、できた Issue をあとで付ける Track（bot の
+    /// `create_issue`）。渡さなければ、Issue のカードと一緒に Track も作る。
+    fn promote_locked(
+        &self,
+        id: &IdeaId,
+        request: PromoteIdeaRequest,
+        track: Option<&TrackId>,
+    ) -> Result<Idea, ApiError> {
         let mut record = self.idea_record(id)?;
         match record.idea.state {
             IdeaState::Promoted => return Ok(record.idea),
             IdeaState::ColumnPending => {}
             IdeaState::Saved | IdeaState::Creating => self.create_issue(&mut record, request)?,
         }
-        self.put_in_column(record)
+        self.put_in_column(record, track)
     }
 
     pub(super) fn idea_record(&self, id: &IdeaId) -> Result<IdeaRecord, ApiError> {
@@ -376,7 +384,11 @@ impl Service {
     }
 
     /// Issue を Idea 列に入れる。失敗しても Issue はできているので、`column_pending` のまま返す。
-    fn put_in_column(&self, mut record: IdeaRecord) -> Result<Idea, ApiError> {
+    fn put_in_column(
+        &self,
+        mut record: IdeaRecord,
+        track: Option<&TrackId>,
+    ) -> Result<Idea, ApiError> {
         let (Some(target), Some(issue)) = (record.idea.target.clone(), record.idea.issue.clone())
         else {
             return Err(api_error(
@@ -394,19 +406,22 @@ impl Service {
         self.save_idea(&record)?;
         // GitHub への反映は済んでいるので、カードを出せなくても失敗にしない（次の取得で出る）。
         if record.idea.state == IdeaState::Promoted
-            && let Err(error) = self.show_new_work(&record, target, issue.number)
+            && let Err(error) = self.show_new_work(&record, target, issue.number, track.is_none())
         {
             eprintln!("deck-service: Idea の Issue をカードに出せない: {error:?}");
         }
         Ok(record.idea)
     }
 
-    /// 次の GitHub の取得を待たずに、新しい Issue のカードを Deck に出す。
+    /// 次の GitHub の取得を待たずに、新しい Issue のカードを Deck に出す。`with_track` なら、取得と同じ
+    /// 決め方（[`super::tracks::tracks_from_works`]）で Issue の Track も同じ書き込みで作る。作った
+    /// 直後に `start_track_session` で作業を始められるようにするため（#474）。
     fn show_new_work(
         &self,
         record: &IdeaRecord,
         target: IdeaTarget,
         issue: IssueNumber,
+        with_track: bool,
     ) -> Result<(), ApiError> {
         let work = WorkSummary {
             outside_author: None,
@@ -427,18 +442,44 @@ impl Service {
             updated_at: Some(self.clock.now()),
         };
         let mut inner = lock(&self.inner);
-        // 先に取得が取り込んでいたら、そちらを正とする。
-        if inner
-            .store
-            .state()?
-            .works
-            .iter()
-            .any(|w| w.work == work.work)
-        {
+        let state = inner.store.state()?;
+        // 先に取得が取り込んでいたら、そちらを正とする（取得は Track も一緒に作る）。
+        if state.works.iter().any(|w| w.work == work.work) {
             return Ok(());
         }
-        self.record(&mut inner, self.clock.now(), DeckEvent::WorkUpdated(work))?;
+        let now = self.clock.now();
+        let item = GitHubItem::new(work.work.repo.clone(), issue);
+        let tracks = if with_track {
+            // 保存に残る、Track のないほかの作業の Track は、次の取得に任せる。
+            super::tracks::tracks_from_works(&state, std::slice::from_ref(&work), now)
+                .into_iter()
+                .filter(|track| {
+                    track
+                        .links
+                        .iter()
+                        .any(|link| link.item == TrackItem::Issue(item.clone()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let events = std::iter::once(DeckEvent::WorkUpdated(work))
+            .chain(tracks.into_iter().map(DeckEvent::TrackUpdated))
+            .collect();
+        self.record_all(&mut inner, now, events)?;
         Ok(())
+    }
+
+    /// Issue を持つ、しまっていない Track。
+    pub(super) fn issue_track(&self, item: &GitHubItem) -> Result<Option<TrackId>, ApiError> {
+        let issue = TrackItem::Issue(item.clone());
+        let state = lock(&self.inner).store.state()?;
+        Ok(state
+            .tracks
+            .iter()
+            .filter(|track| track.archived_at.is_none())
+            .find(|track| track.links.iter().any(|link| link.item == issue))
+            .map(|track| track.id.clone()))
     }
 
     fn save_idea(&self, record: &IdeaRecord) -> Result<(), ApiError> {

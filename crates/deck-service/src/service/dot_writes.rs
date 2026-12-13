@@ -1644,7 +1644,13 @@ impl Service {
                     title: title.clone(),
                     body: body.clone(),
                 };
-                let created = self.dot_create_issue(project, repo.as_ref(), text, idea.as_ref())?;
+                let created = self.dot_create_issue(
+                    project,
+                    repo.as_ref(),
+                    text,
+                    idea.as_ref(),
+                    track.as_ref(),
+                )?;
                 let issue = created.issue.clone().ok_or_else(|| {
                     internal("Issue を作ったが、Idea に Issue が記録されていない")
                 })?;
@@ -1656,6 +1662,15 @@ impl Service {
                 if created.state != IdeaState::Promoted {
                     // Issue はできている。ボードの Idea 列に入れられなかったことだけ伝える。
                     value["warning"] = created.error.clone().unwrap_or_default().into();
+                }
+                // Track を渡していなければ、Issue と一緒に作った（か取得が作った）Track を返す。
+                // すぐ start_track_session で始められる（#474）。
+                if track.is_none()
+                    && let Some(target) = &created.target
+                    && let Some(holder) =
+                        self.issue_track(&GitHubItem::new(target.repo.clone(), issue.number))?
+                {
+                    value["track"] = holder.0.into();
                 }
                 if let (Some(track), Some(target)) = (track, &created.target) {
                     let item = TrackItem::Issue(GitHubItem::new(target.repo.clone(), issue.number));
