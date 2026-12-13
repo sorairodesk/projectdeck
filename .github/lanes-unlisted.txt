@@ -1,0 +1,15 @@
+# 区画の表（docs/lanes.md）に載っていないが、前からあるので許すファイル。
+# .github/scripts/lanes_unlisted.py が読む。表に足したら、ここから消す
+# （--write で書き直せる）。新しいファイルは、ここではなく表に足す。
+crates/deck-service/src/worktree_overlap.rs
+crates/deck-service/tests/api/overnight.rs
+crates/deck-web/a11y-baseline.txt
+crates/deck-web/a11y-browser-baseline.txt
+crates/deck-web/a11y-browser/.gitignore
+crates/deck-web/a11y-browser/package-lock.json
+crates/deck-web/a11y-browser/package.json
+crates/deck-web/a11y-browser/run.mjs
+crates/deck-web/a11y-browser/shots.mjs
+crates/deck-web/style/README.md
+crates/deck-web/tests/a11y.rs
+lk
