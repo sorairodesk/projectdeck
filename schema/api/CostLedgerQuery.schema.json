@@ -1,0 +1,38 @@
+{
+  "$defs": {
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "台帳の期間。どちらも省けば直近7日。",
+  "properties": {
+    "since": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この時刻以後に終わったターンを数える。省けば `until` の7日前。"
+    },
+    "until": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この時刻より前に終わったターンを数える。省けば今。"
+    }
+  },
+  "title": "CostLedgerQuery",
+  "type": "object"
+}

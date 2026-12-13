@@ -115,6 +115,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case listDevices
     case getHostStatus
     case getHostCapacity
+    case getCostLedger
     case setDeviceAvailable
     case setProjectHosts
 
@@ -248,6 +249,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "list_devices"
         case .getHostStatus: return "get_host_status"
         case .getHostCapacity: return "get_host_capacity"
+        case .getCostLedger: return "get_cost_ledger"
         case .setDeviceAvailable: return "set_device_available"
         case .setProjectHosts: return "set_project_hosts"
 
@@ -383,6 +385,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "GET"
         case .getHostStatus: return "GET"
         case .getHostCapacity: return "GET"
+        case .getCostLedger: return "GET"
         case .setDeviceAvailable: return "POST"
         case .setProjectHosts: return "POST"
 
@@ -519,6 +522,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "/v2/devices"
         case .getHostStatus: return "/v2/host-status"
         case .getHostCapacity: return "/v2/host-capacity"
+        case .getCostLedger: return "/v2/cost-ledger"
         case .setDeviceAvailable: return "/v2/devices/{device}/available"
         case .setProjectHosts: return "/v2/projects/{project}/hosts"
 

@@ -41,6 +41,7 @@ mod mcp_calls;
 mod mcp_usage;
 mod media;
 mod otel;
+mod perf;
 mod progress;
 mod redact;
 mod service;

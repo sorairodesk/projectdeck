@@ -43,6 +43,69 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "cost_ledger",
+            CostLedger {
+                generated_at: at("2026-12-14T06:00:00Z"),
+                since: at("2026-12-07T06:00:00Z"),
+                until: at("2026-12-14T06:00:00Z"),
+                total: tally(18_420_000, 3, 7),
+                by_project: vec![
+                    CostLedgerRow {
+                        kind: CostLedgerRowKind::Project,
+                        label: "Project Deck".into(),
+                        project: Some(ProjectId("project-deck".into())),
+                        track: None,
+                        role: None,
+                        model: None,
+                        tally: tally(15_100_000, 2, 5),
+                    },
+                    CostLedgerRow {
+                        kind: CostLedgerRowKind::Shared,
+                        label: "いくつもの企画".into(),
+                        project: None,
+                        track: None,
+                        role: None,
+                        model: None,
+                        tally: tally(2_300_000, 1, 1),
+                    },
+                    CostLedgerRow {
+                        kind: CostLedgerRowKind::Unbound,
+                        label: "紐づけなし".into(),
+                        project: None,
+                        track: None,
+                        role: None,
+                        model: None,
+                        tally: tally(1_020_000, 1, 1),
+                    },
+                ],
+                by_track: vec![CostLedgerRow {
+                    kind: CostLedgerRowKind::Track,
+                    label: "worktree のフック".into(),
+                    project: Some(ProjectId("project-deck".into())),
+                    track: Some(TrackId("tr6a1f0000-0123456789abcdef".into())),
+                    role: None,
+                    model: None,
+                    tally: tally(9_800_000, 1, 3),
+                }],
+                by_executor: vec![CostLedgerRow {
+                    kind: CostLedgerRowKind::Executor,
+                    label: "作業 / claude-sonnet-4-5".into(),
+                    project: None,
+                    track: None,
+                    role: Some(SessionRole::Work),
+                    model: Some("claude-sonnet-4-5".into()),
+                    tally: tally(18_420_000, 3, 7),
+                }],
+            },
+        ),
+        case(
+            "cost_ledger_query",
+            CostLedgerQuery {
+                since: Some(at("2026-12-07T06:00:00Z")),
+                until: None,
+            },
+        ),
+        case(
             "host_status",
             HostStatus {
                 generated_at: at("2026-12-07T03:10:00Z"),
@@ -366,9 +429,23 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<DeviceList>(),
         schema::<HostStatus>(),
         schema::<HostCapacityList>(),
+        schema::<CostLedger>(),
+        schema::<CostLedgerQuery>(),
         schema::<Device>(),
         schema::<SetDeviceAvailableRequest>(),
         schema::<ProjectHosts>(),
         schema::<SetProjectHostsRequest>(),
     ]
+}
+
+/// 台帳の見本の合計。トークンは金額からおおまかに作る。
+fn tally(cost_micro_usd: i64, sessions: u32, turns: u32) -> CostTally {
+    CostTally {
+        cost_micro_usd,
+        input_tokens: cost_micro_usd / 4,
+        output_tokens: cost_micro_usd / 40,
+        cache_read_tokens: cost_micro_usd * 2,
+        turns,
+        sessions,
+    }
 }
