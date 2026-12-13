@@ -168,6 +168,20 @@ async fn json_call_keepalive<T: DeserializeOwned>(
     decode(&response).await
 }
 
+/// 画面の表示時間を送る（`POST /v2/perf`、#243）。画面が隠れる間際にも送るので `keepalive` にする
+/// （本文は最大でも 10 KB ほどで、上限の 64 KB に遠い）。応答の本文はない。
+pub async fn send_perf(batch: &deck_api::PerfBatch) -> Result<(), ClientError> {
+    send_with(
+        "POST",
+        deck_api::PERF_PATH,
+        Some(json_text(batch)?),
+        Some(REQUEST_TIMEOUT_MS),
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {
     let text = response_text(response).await?;
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
