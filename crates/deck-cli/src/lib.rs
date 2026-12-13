@@ -2,13 +2,17 @@
 //! deck-api だけ。
 //!
 mod args;
+mod attention;
 mod base;
 mod board;
 mod http;
 mod report;
 mod thread;
+mod track;
 
+pub use attention::*;
 pub use base::*;
 pub use board::*;
 pub use report::*;
 pub use thread::*;
+pub use track::*;
