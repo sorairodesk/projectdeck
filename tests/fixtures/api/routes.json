@@ -216,6 +216,21 @@
   },
   {
     "method": "GET",
+    "name": "get_notification_settings",
+    "path": "/v2/notification-settings"
+  },
+  {
+    "method": "POST",
+    "name": "set_notification_settings",
+    "path": "/v2/notification-settings"
+  },
+  {
+    "method": "POST",
+    "name": "test_notification",
+    "path": "/v2/notification-settings/test"
+  },
+  {
+    "method": "GET",
     "name": "list_progress",
     "path": "/v2/projects/{project}/progress"
   },

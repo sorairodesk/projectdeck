@@ -392,6 +392,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             slack.check_every(),
         ))?;
     }
+    // 判断待ちの通知。画面で変えた値は notifications.json に残し、設定ファイルの ntfy に重ねる（#355）。
+    let notifications = Arc::new(deck_service::Notifications::load(
+        config.ntfy(),
+        settings.data_dir.join("notifications.json"),
+    )?);
+    service.enable_notifications(notifications.clone())?;
     let mut background = Vec::new();
     if !standby {
         background = spawn_background(service.clone(), config.intervals());
@@ -399,10 +405,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if let Some(workspaces) = cleaner {
             background.push(spawn_cleanup(service.clone(), workspaces));
         }
-        if let Some(settings) = config.ntfy() {
-            let ntfy = Arc::new(deck_service::Ntfy::new(settings));
-            background.push(deck_service::spawn_push(service.clone(), ntfy));
-        }
+        background.push(deck_service::spawn_push(service.clone(), notifications));
         if config.slack.is_some() {
             background.push(spawn_slack_tick(service.clone()));
         }
