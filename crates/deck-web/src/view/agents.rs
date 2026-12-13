@@ -8,8 +8,9 @@ use crate::base::Connection;
 use crate::client;
 use crate::sync::Shared;
 use crate::view::load::load;
+use crate::view::minute;
 use crate::view::parts::ColumnHeading;
-use crate::view::time::{now, utc_offset_secs};
+use crate::view::time::utc_offset_secs;
 use crate::view::unread::{self as reads, NewMark};
 
 #[component]
@@ -17,6 +18,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     let Shared {
         snapshot,
         connection,
+        clock_skew,
         ..
     } = shared;
     // 一覧の元になる値と接続が変わったら取り直す。値は出来事（SSE）で手元の状態に入る。
@@ -45,10 +47,13 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
         connection.with(|c| matches!(c, Connection::Offline(_)))
             || loaded.error.with(Option::is_some)
     });
+    // 「何分前」は1分ごとに進める。比べる相手はサービスの時刻なので、サービスの時計に寄せる。
+    let minute = minute::current(clock_skew);
     let sections = Memo::new(move |_| {
+        let now = minute.get();
         loaded.data.with(|list| {
             list.as_ref()
-                .map(|list| agent_list::sections(list, offline.get(), now(), utc_offset_secs()))
+                .map(|list| agent_list::sections(list, offline.get(), now, utc_offset_secs()))
         })
     });
     // どれかに新着があれば、まとめて既読にする操作を出す。
@@ -92,7 +97,9 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
                     .collect_view()
                     .into_any(),
             }}
-            <p class="weak">"5分以上観測がなければ「未確認」です。"</p>
+            <p class="weak">
+                "5分以上観測がなければ「未確認」です。未確認の行には、いつから観測がないかを出します。止まったのか、観測できていないだけなのかは、会話を開いて確かめてください。"
+            </p>
         </div>
     }
 }
