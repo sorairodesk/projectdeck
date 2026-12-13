@@ -306,10 +306,10 @@ fn FormText(
         });
     };
     let control = if kind == "lines" {
-        view! { <textarea class="draft-text" rows="3" prop:value=value on:input=input></textarea> }
+        view! { <textarea class="draft-text" rows="3" aria-label=label prop:value=value on:input=input></textarea> }
             .into_any()
     } else {
-        view! { <input type=kind class="draft-text" prop:value=value on:input=input /> }.into_any()
+        view! { <input type=kind class="draft-text" aria-label=label prop:value=value on:input=input /> }.into_any()
     };
     view! {
         <label class="field">
