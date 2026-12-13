@@ -78,6 +78,8 @@ pub use service::{
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
     Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
+// ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
+pub use service::apply_work_harness;
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
