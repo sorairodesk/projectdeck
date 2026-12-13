@@ -13,11 +13,13 @@ use web_sys::{
     HtmlInputElement, ImageBitmap, Url,
 };
 
+use crate::annotate::{Mark, describe};
 use crate::attach::{
-    declared_type, fit, image_alt, is_accepted, load_label, needs_shrink, retry_src,
+    declared_type, fit, image_alt, is_accepted, load_label, needs_shrink, retry_src, shows_inline,
 };
 use crate::client;
 use crate::route;
+use crate::view::annotate::{AnnotateDialog, render};
 
 /// 上げ済みで、まだ送っていない写真。
 #[derive(Clone, PartialEq)]
@@ -25,6 +27,29 @@ struct StagedImage {
     reference: AttachmentRef,
     /// 見本に使うブラウザの中の URL（捨てるときに解放する）。
     preview: String,
+    /// 注釈を付けた（#263）なら、元の画像。`reference` と `preview` は番号を描き込んだ画像になる。
+    original: Option<Original>,
+    /// 付けた注釈。もう一度開いたときに、元の画像の上へ描き直す。
+    marks: Vec<Mark>,
+    /// 入力欄へ入れた注釈の段落。描き直したら置き換える。
+    note: Option<String>,
+}
+
+/// 注釈を付ける前の画像。
+#[derive(Clone, PartialEq)]
+struct Original {
+    reference: AttachmentRef,
+    preview: String,
+}
+
+impl StagedImage {
+    /// 見本の URL をすべて解放する。
+    fn release(&self) {
+        let _ = Url::revoke_object_url(&self.preview);
+        if let Some(original) = &self.original {
+            let _ = Url::revoke_object_url(&original.preview);
+        }
+    }
 }
 
 /// 入力欄ごとの、添える写真の状態。
@@ -78,7 +103,7 @@ impl Staged {
         taken
             .into_iter()
             .map(|image| {
-                let _ = Url::revoke_object_url(&image.preview);
+                image.release();
                 image.reference.id
             })
             .collect()
@@ -97,7 +122,7 @@ impl Staged {
             items.retain(|image| {
                 let keep = image.reference.id != *id;
                 if !keep {
-                    let _ = Url::revoke_object_url(&image.preview);
+                    image.release();
                 }
                 keep
             });
@@ -187,7 +212,13 @@ async fn upload(file: &File) -> Result<StagedImage, String> {
         .map_err(|failure| format!("写真を上げられませんでした：{failure}"))?;
     let preview =
         Url::create_object_url_with_blob(&blob).map_err(|_| "見本を作れません".to_owned())?;
-    Ok(StagedImage { reference, preview })
+    Ok(StagedImage {
+        reference,
+        preview,
+        original: None,
+        marks: Vec::new(),
+        note: None,
+    })
 }
 
 /// 大きい写真を JPEG に縮める。縮めなくてよい（そのまま上げる）、または読めない（サービスに任せる）
@@ -242,12 +273,139 @@ async fn shrink(file: &File) -> Option<Blob> {
     JsFuture::from(promise).await.ok()?.dyn_into().ok()
 }
 
+/// 注釈を描き込んだ画像を作って上げる（#263）。返すのは、上げた画像と見本の URL。
+async fn upload_annotated(
+    base: &Original,
+    marks: &[Mark],
+) -> Result<(AttachmentRef, String), String> {
+    let jpeg = base.reference.content_type == "image/jpeg";
+    let blob = render(
+        &base.preview,
+        base.reference.width,
+        base.reference.height,
+        marks,
+        jpeg,
+    )
+    .await
+    .ok_or_else(|| "注釈を描き込んだ画像を作れませんでした。".to_owned())?;
+    let kind = if jpeg { "image/jpeg" } else { "image/png" };
+    let reference = client::upload_attachment(&blob, kind, client::new_key())
+        .await
+        .map_err(|failure| format!("注釈を付けた画像を上げられませんでした：{failure}"))?;
+    let preview =
+        Url::create_object_url_with_blob(&blob).map_err(|_| "見本を作れません".to_owned())?;
+    Ok((reference, preview))
+}
+
 /// 写真を選ぶボタンと、添えた写真の見本。入力欄の近くに置く。
+///
+/// `on_annotated` があれば、見本に「注釈」のボタンを出す（#263）。注釈を決めたり外したり、写真を
+/// 外したりするたびに `(前に入れた段落, 新しい段落)` で呼ぶので、入力欄の段落を置き換える。
 #[component]
 pub fn AttachBar(
     staged: Staged,
     #[prop(into, default = Signal::stored(false))] disabled: Signal<bool>,
+    #[prop(optional)] on_annotated: Option<Callback<(Option<String>, Option<String>)>>,
 ) -> impl IntoView {
+    // 注釈の欄を開いている写真。
+    let editing = RwSignal::new(None::<AttachmentId>);
+    let busy = RwSignal::new(false);
+    let edit_error = RwSignal::new(None::<String>);
+    let close = move || {
+        if busy.get_untracked() {
+            return;
+        }
+        editing.set(None);
+        edit_error.set(None);
+    };
+    let tell = move |old: Option<String>, new: Option<String>| {
+        if let Some(callback) = on_annotated
+            && (old.is_some() || new.is_some())
+        {
+            callback.run((old, new));
+        }
+    };
+    let apply = move |marks: Vec<Mark>| {
+        let Some(id) = editing.get_untracked() else {
+            return;
+        };
+        let found = staged.items.with_untracked(|items| {
+            items
+                .iter()
+                .enumerate()
+                .find(|(_, image)| image.reference.id == id)
+                .map(|(index, image)| (index, image.clone()))
+        });
+        let Some((index, item)) = found else {
+            close();
+            return;
+        };
+        if marks.is_empty() {
+            // 注釈を全部外した。元の画像へ戻す。
+            if let Some(original) = item.original.clone() {
+                let _ = Url::revoke_object_url(&item.preview);
+                staged.items.update(|items| {
+                    if let Some(image) = items.iter_mut().find(|image| image.reference.id == id) {
+                        image.reference = original.reference;
+                        image.preview = original.preview;
+                        image.original = None;
+                        image.marks.clear();
+                        image.note = None;
+                    }
+                });
+                tell(item.note.clone(), None);
+            }
+            close();
+            return;
+        }
+        let base = item.original.clone().unwrap_or_else(|| Original {
+            reference: item.reference.clone(),
+            preview: item.preview.clone(),
+        });
+        busy.set(true);
+        edit_error.set(None);
+        spawn_local(async move {
+            let result = upload_annotated(&base, &marks).await;
+            busy.try_set(false);
+            match result {
+                Ok((reference, preview)) => {
+                    let note = describe(
+                        &marks,
+                        base.reference.width,
+                        base.reference.height,
+                        index + 1,
+                    );
+                    let mut replaced = false;
+                    staged.items.try_update(|items| {
+                        if let Some(image) = items.iter_mut().find(|image| image.reference.id == id)
+                        {
+                            // 前に描き込んだ画像の見本は要らない（元の画像の見本は残す）。
+                            if image.original.is_some() {
+                                let _ = Url::revoke_object_url(&image.preview);
+                            }
+                            image.original = Some(base.clone());
+                            image.reference = reference.clone();
+                            image.preview = preview.clone();
+                            image.marks = marks.clone();
+                            image.note = note.clone();
+                            replaced = true;
+                        }
+                    });
+                    if !replaced {
+                        // 作っている間に写真を外した。
+                        let _ = Url::revoke_object_url(&preview);
+                        editing.try_set(None);
+                        return;
+                    }
+                    tell(item.note.clone(), note);
+                    editing.try_set(None);
+                }
+                Err(message) => {
+                    edit_error.try_set(Some(message));
+                }
+            }
+        });
+    };
     let on_change = move |ev: leptos::ev::Event| {
         let Some(input) = ev
             .target()
@@ -278,24 +436,75 @@ pub fn AttachBar(
                 key=|image| image.reference.id.clone()
                 children=move |image: StagedImage| {
                     let id = image.reference.id.clone();
+                    let note = image.note.clone();
+                    let annotated = image.original.is_some();
+                    let can_annotate = on_annotated.is_some()
+                        && shows_inline(
+                            &image
+                                .original
+                                .as_ref()
+                                .map_or(&image.reference, |o| &o.reference)
+                                .content_type,
+                        );
+                    let open_id = id.clone();
                     view! {
-                        <span class="attach-thumb">
+                        <span class="attach-thumb" class:annotated=annotated>
                             <img
                                 src=image.preview.clone()
-                                alt="添える写真"
+                                alt=if annotated { "注釈を付けて添える写真" } else { "添える写真" }
                             />
                             <button
                                 type="button"
                                 class="attach-remove"
                                 aria-label="この写真を外す"
-                                on:click=move |_| staged.remove(&id)
+                                on:click=move |_| {
+                                    tell(note.clone(), None);
+                                    staged.remove(&id);
+                                }
                             >
                                 "×"
                             </button>
+                            {can_annotate.then(|| view! {
+                                <button
+                                    type="button"
+                                    class="attach-annotate"
+                                    title="枠・矢印・メモを付けて添えます"
+                                    disabled=move || disabled.get()
+                                    on:click=move |_| editing.set(Some(open_id.clone()))
+                                >
+                                    {if annotated { "注釈を直す" } else { "注釈" }}
+                                </button>
+                            })}
                         </span>
                     }
                 }
             />
+            {move || {
+                let id = editing.get()?;
+                let item = staged
+                    .items
+                    // 写真が増えても欄を作り直さない（描きかけの注釈が消える）ので、追わずに読む。
+                    .with_untracked(|items| items.iter().find(|image| image.reference.id == id).cloned())?;
+                let base = item.original.as_ref().map_or(
+                    (&item.reference, &item.preview),
+                    |o| (&o.reference, &o.preview),
+                );
+                let (src, width, height) = (base.1.clone(), base.0.width, base.0.height);
+                Some(view! {
+                    <leptos::portal::Portal>
+                        <AnnotateDialog
+                            src=src.clone()
+                            width=width
+                            height=height
+                            marks=item.marks.clone()
+                            done=Callback::new(apply)
+                            cancel=Callback::new(move |()| close())
+                            busy=busy
+                            error=edit_error
+                        />
+                    </leptos::portal::Portal>
+                })
+            }}
             {move || staged.uploading().then(|| view! { <span class="weak" role="status">"写真を上げています…"</span> })}
             {move || staged.error.get().map(|m| view! { <span class="notice notice-error" role="alert">{m}</span> })}
         </div>
