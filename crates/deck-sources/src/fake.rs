@@ -284,6 +284,8 @@ pub struct FakeQueuePr {
     pub branch_state: crate::BranchState,
     /// head のチェックの様子。
     pub checks: crate::ChecksSummary,
+    /// 作者。空なら `sorairodesk`。
+    pub author: String,
 }
 
 impl Default for FakeQueuePr {
@@ -301,6 +303,7 @@ impl Default for FakeQueuePr {
             auto_merge: false,
             branch_state: crate::BranchState::Unknown,
             checks: crate::ChecksSummary::default(),
+            author: String::new(),
         }
     }
 }
@@ -377,7 +380,11 @@ fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr
         } else {
             pr.head_branch.clone()
         },
-        author: "sorairodesk".into(),
+        author: if pr.author.is_empty() {
+            "sorairodesk".into()
+        } else {
+            pr.author.clone()
+        },
         auto_merge: pr.auto_merge,
     })
 }
