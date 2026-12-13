@@ -42,7 +42,14 @@ pub struct RowView {
 
 /// サービスの一覧を、受け取った順のまま表示の値にする。サービスに届かないあいだ（`offline`）は、
 /// 手元に残った前回の状態を事実として出さず、すべて未確認にする。
-pub fn sections(list: &AgentList, offline: bool, now: Timestamp, offset: i64) -> Vec<SectionView> {
+/// `started` は、セッションの開始の時刻（手元のセッションの値）。一覧の応答には入っていないので引く。
+pub fn sections(
+    list: &AgentList,
+    started: &dyn Fn(&SessionId) -> Option<Timestamp>,
+    offline: bool,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<SectionView> {
     list.sections
         .iter()
         .map(|section| {
@@ -53,7 +60,7 @@ pub fn sections(list: &AgentList, offline: bool, now: Timestamp, offset: i64) ->
                 rows: section
                     .rows
                     .iter()
-                    .map(|row| row_view(row, offline, now, offset))
+                    .map(|row| row_view(row, started(&row.session), offline, now, offset))
                     .collect(),
             }
         })
@@ -70,7 +77,13 @@ fn section_name(kind: AgentSectionKind) -> (&'static str, &'static str) {
     }
 }
 
-fn row_view(row: &AgentRow, offline: bool, now: Timestamp, offset: i64) -> RowView {
+fn row_view(
+    row: &AgentRow,
+    started: Option<Timestamp>,
+    offline: bool,
+    now: Timestamp,
+    offset: i64,
+) -> RowView {
     let state = if offline {
         SessionState::Unknown
     } else {
@@ -86,11 +99,11 @@ fn row_view(row: &AgentRow, offline: bool, now: Timestamp, offset: i64) -> RowVi
         },
         badge: state_label(state),
         preview: row.preview.clone(),
-        meta: meta(row, now, offset),
+        meta: meta(row, started, now, offset),
     }
 }
 
-fn meta(row: &AgentRow, now: Timestamp, offset: i64) -> String {
+fn meta(row: &AgentRow, started: Option<Timestamp>, now: Timestamp, offset: i64) -> String {
     let role = row.role.map(|role| match role {
         SessionRole::Chat => "会話用",
         SessionRole::Work => "作業用",
@@ -112,12 +125,18 @@ fn meta(row: &AgentRow, now: Timestamp, offset: i64) -> String {
         row.model.clone(),
         effort.map(str::to_owned),
         outside.map(str::to_owned),
+        started.map(|at| started_label(at, now, offset)),
         Some(observed_label(row.observed_at, row.state, now, offset)),
     ]
     .into_iter()
     .flatten()
     .collect::<Vec<_>>()
     .join("・")
+}
+
+/// セッションの開始。Deck が初めて記録した時刻（見つけたセッションなら見つけた時刻）。
+pub fn started_label(at: Timestamp, now: Timestamp, offset: i64) -> String {
+    format!("開始 {}", clock(at, now, offset))
 }
 
 /// 最後の観測を、時刻と「何分前」で出す。サービスが未確認とした行は、いつから観測がないかを言い、
@@ -236,6 +255,7 @@ pub fn session_facts(session: &AgentSession, now: Timestamp, offset: i64) -> Vec
         session.model.clone(),
         session.effort.map(|e| format!("推論 {}", e.as_str())),
         Some(format!("端末 {}", session.host.0)),
+        session.started_at.map(|at| started_label(at, now, offset)),
         Some(observed),
         session.usage.as_ref().map(usage_label),
         session
@@ -315,7 +335,7 @@ mod tests {
                 },
             ],
         };
-        let shown = sections(&list, false, at(NOW), 0);
+        let shown = sections(&list, &|_| None, false, at(NOW), 0);
         assert_eq!(
             shown.iter().map(|s| s.name).collect::<Vec<_>>(),
             vec!["終了", "対応が必要"]
@@ -339,7 +359,7 @@ mod tests {
                 rows: vec![row("a", SessionState::Done, Some(NOW))],
             }],
         };
-        let shown = sections(&list, true, at(NOW), 0);
+        let shown = sections(&list, &|_| None, true, at(NOW), 0);
         assert_eq!(
             (shown[0].rows[0].badge, shown[0].rows[0].class),
             ("未確認", "ses-unknown")
@@ -363,7 +383,7 @@ mod tests {
         full.model = Some("sonnet".into());
         full.effort = Some(Effort::High);
         full.outside = Some(ExternalSource::Hook);
-        let view = row_view(&full, false, at(NOW), 0);
+        let view = row_view(&full, None, false, at(NOW), 0);
         assert_eq!(view.title, "企画：作業名");
         assert_eq!(view.href, "#/sessions/s%201");
         assert_eq!(view.key, "s 1");
@@ -381,7 +401,7 @@ mod tests {
     fn an_unknown_row_says_how_long_it_has_not_been_seen() {
         let stale = row("s", SessionState::Unknown, Some(NOW - 38 * 60));
         assert_eq!(
-            row_view(&stale, false, at(NOW), 0).meta,
+            row_view(&stale, None, false, at(NOW), 0).meta,
             format!(
                 "企画・作業の紐づけなし・最後の観測 {}（38分前から観測なし）",
                 clock(at(NOW - 38 * 60), at(NOW), 0)
@@ -389,7 +409,7 @@ mod tests {
         );
         let fresh = row("s", SessionState::Working, Some(NOW - 2 * 60));
         assert!(
-            row_view(&fresh, false, at(NOW), 0)
+            row_view(&fresh, None, false, at(NOW), 0)
                 .meta
                 .ends_with("（2分前）")
         );
@@ -397,10 +417,25 @@ mod tests {
         let mut bound = fresh.clone();
         bound.project = Some("企画".into());
         assert!(
-            !row_view(&bound, false, at(NOW), 0)
+            !row_view(&bound, None, false, at(NOW), 0)
                 .meta
                 .contains("紐づけなし")
         );
+    }
+
+    #[test]
+    fn a_row_shows_when_the_session_started_if_known() {
+        let r = row("s", SessionState::Working, Some(NOW));
+        let started = at(NOW - 7200);
+        assert_eq!(
+            row_view(&r, Some(started), false, at(NOW), 0).meta,
+            format!(
+                "企画・作業の紐づけなし・開始 {}・最後の観測 {}（たった今）",
+                clock(started, at(NOW), 0),
+                clock(at(NOW), at(NOW), 0)
+            )
+        );
+        assert!(!row_view(&r, None, false, at(NOW), 0).meta.contains("開始"));
     }
 
     fn snapshot() -> StateSnapshot {
@@ -521,12 +556,14 @@ mod tests {
             cost_usd: 1.5,
         });
         session.context_tokens = Some(800);
+        session.started_at = Some(at(NOW - 3600));
         assert_eq!(
             session_facts(&session, at(NOW), 0),
             [
                 "claude-opus-5-5",
                 "推論 high",
                 "端末 thinkpad",
+                &format!("開始 {}", clock(at(NOW - 3600), at(NOW), 0)),
                 "観測なし",
                 "使用量 $1.50（入力 1.2M・出力 4.3k）",
                 "コンテキスト 800",
