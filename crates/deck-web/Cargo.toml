@@ -61,6 +61,11 @@ web-sys = { version = "0.3", features = [
     "FilePropertyBag",
     "Headers",
     "HtmlIFrameElement",
+    # 添える画像への注釈（#263）：描く面の位置、指とマウスの操作、描き込む前の画像の読み込み。
+    "DomRect",
+    "HtmlImageElement",
+    "MouseEvent",
+    "PointerEvent",
     "HtmlInputElement",
     "Location",
     "MessageEvent",
