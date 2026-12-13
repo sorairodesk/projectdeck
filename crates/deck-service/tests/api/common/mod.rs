@@ -409,6 +409,13 @@ pub struct GitHubState {
     pub fail_create: bool,
     pub created_anyway: bool,
     pub fail_column: bool,
+    /// 書いたコメント（Issue の API のパスと本文）と、足したラベル（パスとラベル）（#163）。
+    pub comments: Vec<(String, String)>,
+    pub labels: Vec<(String, String)>,
+    /// コメントの書き込みを失敗にする。
+    pub fail_comment: bool,
+    /// この番号の Issue へのコメントだけを失敗にする。
+    pub fail_comment_on: Option<u32>,
 }
 
 impl TestGitHub {
@@ -471,6 +478,31 @@ impl CommandRunner for TestGitHub {
             } else {
                 ok(serde_json::json!({}))
             };
+        }
+        if args[0] == "api" && args[1].ends_with("/comments") {
+            let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));
+            if state.fail_comment || args[1].contains(&issue) {
+                return failed();
+            }
+            let body = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("body="))
+                .expect("コメントには本文がある");
+            state.comments.push((args[1].to_string(), body.to_string()));
+            let id = state.comments.len();
+            let issue = args[1].trim_end_matches("/comments").replace("repos/", "");
+            return ok(serde_json::json!({
+                "html_url": format!("https://github.com/{issue}#issuecomment-{id}"),
+                "created_at": "2026-12-13T05:00:00Z",
+            }));
+        }
+        if args[0] == "api" && args[1].ends_with("/labels") {
+            let label = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("labels[]="))
+                .expect("ラベルの名前がある");
+            state.labels.push((args[1].to_string(), label.to_string()));
+            return ok(serde_json::json!([]));
         }
         if args.contains(&"--paginate") {
             let issues: Vec<_> = (FIRST_NUMBER..)

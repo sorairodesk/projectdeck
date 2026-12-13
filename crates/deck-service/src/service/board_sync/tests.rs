@@ -694,7 +694,8 @@ fn triage_adds_missing_issues_without_promoting_them() {
             .map(|t| t.column)
     };
     assert_eq!(column_of(1), Some(Column::Idea), "候補から上げるのは利用者");
-    assert_eq!(column_of(3), Some(Column::Idea), "見送りは看板に足さない");
+    // 見送りの Issue からは Track を作らず（#163）、看板にも足さない。
+    assert_eq!(column_of(3), None);
 
     // 同じ状態では、次の回に何もしない。
     h.sync();

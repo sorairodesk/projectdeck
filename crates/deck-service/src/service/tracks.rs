@@ -17,6 +17,7 @@ use super::{
 
 mod done;
 mod progress;
+mod triage;
 
 pub(super) use done::finish_tracks;
 pub(in crate::service) use done::mark_manual_move;
@@ -369,6 +370,16 @@ fn github_items(track: &Track) -> Vec<GitHubItem> {
         .collect()
 }
 
+/// 見送りのラベルが付いた作業か（#163）。
+pub(super) fn declined(work: &WorkSummary) -> bool {
+    work.tags.iter().any(|tag| tag.0 == IDEA_DECLINED_LABEL)
+}
+
+/// `fetched` が `stored` より新しい更新時刻か。どちらかが分からなければ新しくないとみなす。
+fn newer(fetched: Option<Timestamp>, stored: Option<Timestamp>) -> bool {
+    matches!((fetched, stored), (Some(fetched), Some(stored)) if fetched > stored)
+}
+
 fn issue_of(work: &WorkSummary) -> GitHubItem {
     GitHubItem::new(work.work.repo.clone(), work.work.issue)
 }
@@ -436,6 +447,19 @@ pub(super) fn tracks_from_works(
         // 外の人が書いた Issue からは作らない。Idea に入れば bot が読むので、利用者が取り込むまで
         // 作業のままにする（#319、`docs/trust-model.md`）。
         if work.outside_author.is_some() {
+            continue;
+        }
+        // 見送った Issue（ラベル付き）からは作らない。見送りで Track をしまうので、作り直すと Idea に
+        // 戻ってしまう（#163）。ラベルを外せば、次の取得で新しい Track を Idea で作る（しまった Track は
+        // 戻さない）。取得が見送りの前に読んだ古い値でも戻さないよう、Issue の更新時刻が記録より新しく
+        // ない取得では記録の作業も見る（ラベルを外すと更新時刻が進む）。
+        if declined(work)
+            || state.works.iter().any(|stored| {
+                stored.work == work.work
+                    && declined(stored)
+                    && !newer(work.updated_at, stored.updated_at)
+            })
+        {
             continue;
         }
         let index = tracks.len();
@@ -750,15 +774,15 @@ fn proposer(track: &Track, works: &[WorkSummary]) -> Option<String> {
 ///
 /// 取得元は、名義が読めないときや読み失敗、起動の直後の読み失敗では精査を空で返す。Issue の更新時刻が
 /// 記録と同じなら、コメントも変わっていないので、記録の精査を使う。これで、読めなかっただけで記録を
-/// 消さない。
+/// 消さない。GitHub の列が Idea でない作業はコメントを読まないので、更新時刻によらず記録を使う。
 pub(super) fn keep_known_triage(known: &[WorkSummary], works: &mut [WorkSummary]) {
-    for work in works
-        .iter_mut()
-        .filter(|work| work.column == Column::Idea && work.triage.is_none())
-    {
+    for work in works.iter_mut().filter(|work| work.triage.is_none()) {
+        // 取得元がコメントを読むのは GitHub の列が Idea の作業だけ。Deck の Track が Idea でも、看板の
+        // Status がずれている作業ではコメントを読まないので、記録を残す（カードに出すかは Track の列で決める）。
+        let unread = work.column != Column::Idea;
         if let Some(stored) = known.iter().find(|stored| {
             stored.work == work.work
-                && stored.updated_at == work.updated_at
+                && (unread || stored.updated_at == work.updated_at)
                 && stored.triage.is_some()
         }) {
             work.triage = stored.triage.clone();
