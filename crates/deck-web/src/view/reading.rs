@@ -1,6 +1,6 @@
 //! 「Issue と PR」のタブ：読む作業を選ぶ一覧と、作業の Issue と PR（deck-ui の `reading`）。
 
-use deck_api::{PrDetail, PrFile, WorkDetail, WorkRef};
+use deck_api::{IdeaTriage, PrDetail, PrFile, Timestamp, WorkDetail, WorkRef};
 use leptos::prelude::*;
 
 use crate::cards::{self, ReadingGroup, ReadingLine, column_class, column_label};
@@ -12,7 +12,7 @@ use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{BackLink, Chip, Loading, PageHead, priority_chip, tag_row};
 use crate::view::session::WorkSessions;
-use crate::view::time::{now, utc_offset_secs};
+use crate::view::time::{local_date, local_time, now, utc_offset_secs};
 
 /// 読む作業を選ぶ一覧。企画ごとに、作業を列の色のプレートで並べる。
 #[component]
@@ -141,6 +141,7 @@ fn Detail(detail: WorkDetail) -> impl IntoView {
         fetched_at,
     } = detail;
     let column = summary.column;
+    let triage = summary.triage.clone();
     let fetched = format!(
         "{}/{}・GitHub から {} 取得",
         summary.work.repo.owner,
@@ -164,6 +165,7 @@ fn Detail(detail: WorkDetail) -> impl IntoView {
                 <hr />
                 {markdown_view(&body_markdown)}
             </article>
+            {triage.map(|triage| triage_card(triage, column_class(column)))}
             {match pr {
                 Some(pr) => view! { <PrCard pr=pr column=column_class(column) /> }.into_any(),
                 None => view! {
@@ -174,6 +176,53 @@ fn Detail(detail: WorkDetail) -> impl IntoView {
                 .into_any(),
             }}
         </div>
+    }
+}
+
+/// ブラウザの時間帯での日付（年が今年でなければ年も）。
+fn day_label(at: Timestamp) -> String {
+    let day = local_date(at);
+    if day.year == local_date(now()).year {
+        format!("{}/{}", day.month, day.day)
+    } else {
+        format!("{}/{}/{}", day.year, day.month, day.day)
+    }
+}
+
+/// Idea の精査と保留の記録（#163）。正本は Issue のコメントなので、コメントへの入口を付ける。
+/// 精査の本文は AI が書いた Markdown で、Issue の本文と同じく安全な形でだけ描く。
+/// 保留が続いているかは看板のカードの札が出す（サービスが決める）ので、ここでは記録として出すだけにする。
+fn triage_card(triage: IdeaTriage, column: &'static str) -> impl IntoView {
+    let IdeaTriage { review, hold } = triage;
+    view! {
+        <article class=format!("card reading-card {column}") data-ui="work-triage">
+            <h2 class="reading-number">"精査と保留"</h2>
+            {review.map(|review| {
+                let (label, class) = cards::recommend_chip(review.recommend);
+                let by = review.by.map(|by| format!("{by}・")).unwrap_or_default();
+                let note = format!("{by}{}", local_time(review.at));
+                view! {
+                    <div class="reading-row">
+                        <span class=class>{label}</span>
+                        <span class="weak">{note}</span>
+                        <a href=safe_external(review.url) target="_blank" rel="noopener noreferrer">"コメントを開く"</a>
+                    </div>
+                    {markdown_view(&review.text_markdown)}
+                }
+            })}
+            {hold.map(|hold| {
+                let line = format!("{} に戻す保留を置いた（{}）", day_label(hold.until), local_time(hold.at));
+                view! {
+                    <hr />
+                    <div class="reading-row" data-ui="work-hold">
+                        <span class="chip">"保留の記録"</span>
+                        <span class="weak">{line}</span>
+                        <a href=safe_external(hold.url) target="_blank" rel="noopener noreferrer">"コメントを開く"</a>
+                    </div>
+                    {hold.reason.map(|reason| view! { <p class="weak">{reason}</p> })}
+                }
+            })}
+        </article>
     }
 }
 
