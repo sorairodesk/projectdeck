@@ -1,0 +1,206 @@
+//! 見本のサーバー（`dev_server --sample`）が返す、作った企画と作業。README のスクリーンショットと、
+//! 画面の確かめに使う。名前・リポジトリ・番号はすべて作りもので、実在の企画とは関係ない。
+
+use deck_api::{
+    CiState, Column, IdempotencyKey, IssueNumber, PrRef, PrState, Priority, ProjectId,
+    ProjectSummary, RepoRef, Tag, Timestamp, UpdateTrackRequest, WorkRef, WorkSummary,
+};
+
+/// 見本の企画の名前と、その作業（列・題・優先度・PR）。
+struct SampleProject {
+    id: &'static str,
+    name: &'static str,
+    repo: &'static str,
+    works: &'static [SampleWork],
+}
+
+struct SampleWork {
+    issue: u32,
+    title: &'static str,
+    column: Column,
+    priority: Option<Priority>,
+    tags: &'static [&'static str],
+    /// PR の番号・状態・CI。
+    pr: Option<(u32, PrState, Option<CiState>)>,
+}
+
+const fn work(issue: u32, title: &'static str, column: Column) -> SampleWork {
+    SampleWork {
+        issue,
+        title,
+        column,
+        priority: None,
+        tags: &[],
+        pr: None,
+    }
+}
+
+const PROJECTS: &[SampleProject] = &[
+    SampleProject {
+        id: "shop",
+        name: "Web ショップ（見本）",
+        repo: "shop",
+        works: &[
+            SampleWork {
+                priority: Some(Priority::P1),
+                tags: &["決済"],
+                pr: Some((41, PrState::Open, Some(CiState::Failed))),
+                ..work(12, "カートの合計が送料を含まない", Column::InProgress)
+            },
+            SampleWork {
+                tags: &["画面"],
+                pr: Some((43, PrState::Open, Some(CiState::Passed))),
+                ..work(15, "商品の一覧に並べ替えを足す", Column::Preview)
+            },
+            SampleWork {
+                priority: Some(Priority::P2),
+                ..work(18, "注文の確認メールを日本語にする", Column::Todo)
+            },
+            SampleWork {
+                tags: &["画面"],
+                ..work(21, "スマホで検索欄が隠れる", Column::Todo)
+            },
+            work(23, "お気に入りの一覧を作る", Column::Idea),
+            work(24, "在庫の少ない商品に印をつける", Column::Idea),
+            SampleWork {
+                pr: Some((38, PrState::Merged, None)),
+                ..work(9, "ログインの画面を作り直す", Column::Done)
+            },
+        ],
+    },
+    SampleProject {
+        id: "tools",
+        name: "社内ツール（見本）",
+        repo: "tools",
+        works: &[
+            SampleWork {
+                priority: Some(Priority::P1),
+                pr: Some((77, PrState::Draft, Some(CiState::Pending))),
+                ..work(70, "日報の集計を毎朝まとめる", Column::InProgress)
+            },
+            SampleWork {
+                tags: &["設定"],
+                ..work(72, "通知の送り先を人ごとに選べるようにする", Column::Todo)
+            },
+            work(74, "古い記録を書き出して片づける", Column::Idea),
+            SampleWork {
+                pr: Some((66, PrState::Merged, None)),
+                ..work(61, "休みの申請を一覧で見る", Column::Done)
+            },
+        ],
+    },
+    SampleProject {
+        id: "docs",
+        name: "使い方の手引き（見本）",
+        repo: "guide",
+        works: &[
+            SampleWork {
+                pr: Some((8, PrState::Open, Some(CiState::Passed))),
+                ..work(5, "はじめての設定の章を書く", Column::Preview)
+            },
+            work(6, "よくある質問をまとめる", Column::Todo),
+        ],
+    },
+];
+
+const OWNER: &str = "example";
+
+/// 見本の企画と作業。`now` は作業の更新の時刻の基準。
+pub fn sample(now: Timestamp) -> (Vec<ProjectSummary>, Vec<WorkSummary>) {
+    let base = now.unix_secs();
+    let mut projects = Vec::new();
+    let mut works = Vec::new();
+    for (p, project) in PROJECTS.iter().enumerate() {
+        let id = ProjectId(project.id.into());
+        let repo = RepoRef {
+            owner: OWNER.into(),
+            name: project.repo.into(),
+        };
+        let column = project
+            .works
+            .iter()
+            .map(|w| w.column)
+            .find(|c| *c == Column::InProgress)
+            .unwrap_or(Column::Todo);
+        projects.push(ProjectSummary {
+            id: id.clone(),
+            name: project.name.into(),
+            column,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            hue: None,
+            repos: vec![repo.clone()],
+            updated_at: None,
+        });
+        for (w, sample) in project.works.iter().enumerate() {
+            // 並びが毎回同じになるように、更新の時刻を少しずつずらす。
+            let minutes = i64::try_from(p * 60 + w * 7).unwrap_or(0);
+            let updated_at = Timestamp::from_unix_secs(base - minutes * 60);
+            let pr = sample.pr.map(|(number, state, ci)| PrRef {
+                number,
+                url: format!("https://github.com/{OWNER}/{}/pull/{number}", project.repo),
+                state,
+                head_sha: None,
+                ci,
+                origin: None,
+            });
+            works.push(WorkSummary {
+                work: WorkRef {
+                    project: id.clone(),
+                    repo: repo.clone(),
+                    issue: IssueNumber(sample.issue),
+                },
+                title: sample.title.into(),
+                column: sample.column,
+                priority: sample.priority,
+                tags: sample.tags.iter().map(|t| Tag((*t).into())).collect(),
+                pr,
+                updated_at,
+                outside_author: None,
+                triage: None,
+            });
+        }
+    }
+    (projects, works)
+}
+
+/// 取り込んだ Track を、見本の作業の列に並べる。Deck は GitHub の列を採用の許可にしないので（#299）、
+/// 取り込んだばかりの Track は Idea（閉じた Issue は Done）に並ぶ。見本では、看板に列が並んだ姿を
+/// 見せるために、作業の列へ動かす。
+pub fn arrange(service: &deck_service::Service) -> Result<(), Box<dyn std::error::Error>> {
+    service.refresh_works()?;
+    let snapshot = service
+        .snapshot()
+        .map_err(|e| format!("状態を読めない: {e:?}"))?;
+    for card in &snapshot.tracks {
+        let track = &card.track;
+        let wanted = PROJECTS
+            .iter()
+            .flat_map(|p| p.works.iter())
+            .find(|w| w.title == track.title)
+            .map(|w| w.column);
+        let Some(column) = wanted.filter(|c| *c != track.column) else {
+            continue;
+        };
+        service
+            .update_track(
+                &track.id,
+                UpdateTrackRequest {
+                    title: None,
+                    column: Some(column),
+                    priority: None,
+                    clear_priority: false,
+                    tags: None,
+                    model: None,
+                    clear_model: false,
+                    idempotency_key: IdempotencyKey(format!("sample-{}", track.id.0)),
+                },
+            )
+            .map_err(|e| format!("Track を動かせない: {e:?}"))?;
+    }
+    Ok(())
+}
