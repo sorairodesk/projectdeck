@@ -312,3 +312,75 @@ fn an_api_error_line_ends_its_call_as_an_error() {
     assert_eq!(call.duration_ms, Some(30_000));
     assert_eq!(call.name, "llm");
 }
+
+#[test]
+fn a_late_line_of_a_closed_call_extends_it_instead_of_reopening() {
+    let mut machine = machine();
+    machine
+        .send("並べて読んで", &[], TurnId("turn-1".into()), at(0))
+        .unwrap();
+    feed(
+        &mut machine,
+        1_000,
+        assistant("msg_A", None, tool_use("toolu_1", "Read"), 5),
+    );
+    // 2つ目の呼び出しの行より先に、1つ目の結果が届く。
+    feed(&mut machine, 1_200, tool_result("toolu_1", None, false));
+    let spans = feed(
+        &mut machine,
+        1_500,
+        assistant("msg_A", None, tool_use("toolu_2", "Read"), 9),
+    );
+    let call = last(&spans, "llm:msg_A");
+    assert_eq!(call.status, SpanStatus::Ok, "閉じた呼び出しを開き直さない");
+    assert_eq!(call.started_ms - T0, 0);
+    assert_eq!(call.duration_ms, Some(1_500));
+    assert_eq!(call.tokens.as_ref().map(|t| t.output), Some(9));
+    assert_eq!(last(&spans, "toolu_2").status, SpanStatus::Running);
+
+    // 結果の届いたツールを、同じ ID でまた開かない。
+    let spans = feed(
+        &mut machine,
+        1_600,
+        assistant("msg_A", None, tool_use("toolu_1", "Read"), 9),
+    );
+    assert!(spans.iter().all(|span| span.span_id != "toolu_1"));
+}
+
+#[test]
+fn a_queued_turn_does_not_start_before_it_was_sent() {
+    let mut machine = machine();
+    machine
+        .send("1つ目", &[], TurnId("turn-1".into()), at(0))
+        .unwrap();
+    feed(&mut machine, 1_000, result_line());
+    // CLI が自分で始めたターンの最中に送ったので、順番待ちになる。
+    machine.session.state = SessionState::Working;
+    let (queued, _) = machine
+        .send("2つ目", &[], TurnId("turn-2".into()), at(90_000))
+        .unwrap();
+    assert!(queued);
+    let spans = feed(
+        &mut machine,
+        95_000,
+        assistant("msg_B", None, json!([{ "type": "text", "text": "2" }]), 1),
+    );
+    assert_eq!(last(&spans, "turn-2").started_ms - T0, 90_000);
+}
+
+#[test]
+fn a_queued_turn_that_ends_with_only_a_result_still_gets_a_span() {
+    let mut machine = machine();
+    machine
+        .send("1つ目", &[], TurnId("turn-1".into()), at(0))
+        .unwrap();
+    machine
+        .send("/compact", &[], TurnId("turn-2".into()), at(100))
+        .unwrap();
+    feed(&mut machine, 1_000, result_line());
+    let spans = feed(&mut machine, 1_300, result_line());
+    let turn = last(&spans, "turn-2");
+    assert_eq!(turn.status, SpanStatus::Ok);
+    assert_eq!(turn.started_ms - T0, 1_000);
+    assert_eq!(turn.duration_ms, Some(300));
+}

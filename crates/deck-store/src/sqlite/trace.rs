@@ -69,7 +69,8 @@ impl TraceStore for SqliteStore {
                  ON CONFLICT(session, span_id) DO UPDATE SET
                      parent_id = ?3, turn_id = ?4, kind = ?5, name = ?6, status = ?7,
                      started_ms = ?8, duration_ms = ?9, input_tokens = ?10, output_tokens = ?11,
-                     cache_read_tokens = ?12, waited_ms = ?13, error = ?14",
+                     cache_read_tokens = ?12, waited_ms = ?13, error = ?14
+                 WHERE trace_spans.status = 'running' OR excluded.status <> 'running'",
             )?;
             for span in spans {
                 let tokens = span.tokens.as_ref();
@@ -110,8 +111,8 @@ impl TraceStore for SqliteStore {
                 span,
             );
         }
-        // 新しいターンから `turns` 個目が始まった時刻。ターンが記録されていなければ全部。
-        let since: Option<i64> = self
+        // 新しいターンから `turns` 個目が始まった時刻。ターンがそれより少なければ全部。
+        let since: i64 = self
             .connection
             .query_row(
                 "SELECT started_ms FROM trace_spans WHERE session = ?1 AND kind = 'turn'
@@ -119,18 +120,8 @@ impl TraceStore for SqliteStore {
                 params![session.0, turns.max(1) - 1],
                 |row| row.get(0),
             )
-            .optional()?;
-        let since = match since {
-            Some(since) => since,
-            None => self
-                .connection
-                .query_row(
-                    "SELECT MIN(started_ms) FROM trace_spans WHERE session = ?1 AND kind = 'turn'",
-                    [&session.0],
-                    |row| row.get::<_, Option<i64>>(0),
-                )?
-                .unwrap_or(i64::MIN),
-        };
+            .optional()?
+            .unwrap_or(i64::MIN);
         // 新しい側から上限まで取り、始まった順に並べ直す。
         let mut spans = many(
             &self.connection,
@@ -165,10 +156,15 @@ impl TraceStore for SqliteStore {
             if sessions.is_empty() {
                 return Ok(Vec::new());
             }
-            let first = values.len() + 1;
-            values.extend(sessions.iter().map(|s| SqlValue::from(s.0.clone())));
-            let marks: Vec<String> = (first..=values.len()).map(|i| format!("?{i}")).collect();
-            sql.push_str(&format!(" AND session IN ({})", marks.join(", ")));
+            // セッションが多くても変数の上限に当たらないよう、JSON の配列1つで渡す。
+            let ids: Vec<&str> = sessions.iter().map(|s| s.0.as_str()).collect();
+            let ids = serde_json::to_string(&ids)
+                .map_err(|error| StoreError::Io(format!("セッションの一覧を作れない: {error}")))?;
+            values.push(ids.into());
+            sql.push_str(&format!(
+                " AND session IN (SELECT value FROM json_each(?{}))",
+                values.len()
+            ));
         }
         values.push(i64::from(filter.limit).into());
         sql.push_str(&format!(
@@ -189,6 +185,18 @@ impl TraceStore for SqliteStore {
         Ok(self
             .connection
             .execute("DELETE FROM trace_spans WHERE started_ms < ?1", [before_ms])?)
+    }
+
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError> {
+        Ok(self.connection.execute(
+            "UPDATE trace_spans SET status = 'interrupted', error = COALESCE(error, ?1),
+                 duration_ms = MAX(0, (
+                     SELECT MAX(last.started_ms + COALESCE(last.duration_ms, 0))
+                     FROM trace_spans AS last WHERE last.session = trace_spans.session
+                 ) - started_ms)
+             WHERE status = 'running'",
+            [error],
+        )?)
     }
 }
 
@@ -301,5 +309,43 @@ mod tests {
             ..filter
         };
         assert_eq!(store.find_spans(&running_only).unwrap(), vec![running]);
+    }
+
+    #[test]
+    fn a_finished_span_is_not_rewritten_as_running_and_leftovers_are_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(&dir);
+        let mut call = span_at("s1", "llm:msg", SpanKind::Llm, 2_000_000);
+        let started = call.clone();
+        call.status = SpanStatus::Ok;
+        call.duration_ms = Some(3_000);
+        store.put_spans(&[call.clone(), started]).unwrap();
+        let tool = span_at("s1", "toolu_1", SpanKind::Tool, 2_001_000);
+        let turn = span_at("s1", "turn-1", SpanKind::Turn, 1_999_000);
+        let other = span_at("s2", "turn-2", SpanKind::Turn, 5_000_000);
+        store.put_spans(&[tool, turn, other]).unwrap();
+        assert_eq!(
+            store
+                .session_spans(&SessionId("s1".into()), None, 20)
+                .unwrap()[1],
+            call,
+            "終わった呼び出しは running に戻らない"
+        );
+
+        assert_eq!(store.interrupt_running_spans("落ちた").unwrap(), 3);
+        let spans = store
+            .session_spans(&SessionId("s1".into()), None, 20)
+            .unwrap();
+        let turn = spans.iter().find(|s| s.span_id == "turn-1").unwrap();
+        assert_eq!(turn.status, SpanStatus::Interrupted);
+        // s1 で最後に記録されたのは呼び出しの終わり（2_003_000）。
+        assert_eq!(turn.duration_ms, Some(4_000));
+        assert_eq!(turn.error.as_deref(), Some("落ちた"));
+        let tool = spans.iter().find(|s| s.span_id == "toolu_1").unwrap();
+        assert_eq!(tool.duration_ms, Some(2_000));
+        let other = store
+            .session_spans(&SessionId("s2".into()), None, 20)
+            .unwrap();
+        assert_eq!(other[0].duration_ms, Some(0));
     }
 }

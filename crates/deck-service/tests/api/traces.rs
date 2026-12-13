@@ -59,6 +59,10 @@ async fn spans_from_the_agent_are_kept_and_listed_per_session_and_longest_first(
     let other_project = format!("{}?project=nowhere", trace_paths::SPANS);
     let none: TraceList = read(h.get(&other_project).await).await;
     assert!(none.spans.is_empty());
+    // とても古い since でもあふれず、残している範囲を返す。
+    let oldest = format!("{}?since={}", trace_paths::SPANS, i64::MIN + 1);
+    let kept: TraceList = read(h.get(&oldest).await).await;
+    assert_eq!(kept.spans.len(), 3);
 }
 
 #[tokio::test]

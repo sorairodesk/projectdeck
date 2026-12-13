@@ -24,6 +24,19 @@ const DEFAULT_LIMIT: u32 = 50;
 const MAX_LIMIT: u32 = 500;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// 起動したときに、前のサービスが閉じられなかったスパンを打ち切る。この時点では、この
+/// サービスが起動したエージェントはまだない。書けなくても起動は止めない。
+pub(crate) fn interrupt_leftover_spans(store: &mut dyn deck_store::DeckStore) {
+    match store.interrupt_running_spans("サービスが止まり、終わりを記録できなかった")
+    {
+        Ok(0) => {}
+        Ok(count) => eprintln!("deck-service: 終わっていなかった実行の記録 {count} 件を打ち切った"),
+        Err(error) => {
+            eprintln!("deck-service: 終わっていなかった実行の記録を打ち切れない: {error}")
+        }
+    }
+}
+
 impl Service {
     /// deck-agent から取り出したスパンを書き、古いものを消す。書けなくても出来事の記録は止めない。
     pub(crate) fn record_spans(&self, spans: &[TraceSpan]) {
@@ -65,6 +78,8 @@ impl Service {
         if since_secs > now_secs {
             return Err(invalid("since は今より前にする"));
         }
+        // 残す日数より前は消えているので、そこまでにそろえる（大きな負の数であふれない）。
+        let since_secs = since_secs.max(now_secs - RETENTION_DAYS * 24 * 60 * 60);
         let inner = lock(&self.inner);
         let state = inner.store.state()?;
         let hidden = self.hidden_ids(&state);

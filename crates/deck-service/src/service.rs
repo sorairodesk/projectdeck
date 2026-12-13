@@ -676,7 +676,8 @@ fn policy_summary(item: &AttentionItem, answer: Option<&AttentionAnswer>) -> Str
 impl Service {
     /// 起動する。前の実行が持っていた子プロセスはもうないので、そのセッションは未確認に戻し、
     /// 答えられなくなった権限の確認は閉じる。
-    pub fn new(deps: Deps) -> Result<Self, StoreError> {
+    pub fn new(mut deps: Deps) -> Result<Self, StoreError> {
+        traces::interrupt_leftover_spans(deps.store.as_mut());
         let data_dir = deps
             .reports_dir
             .parent()

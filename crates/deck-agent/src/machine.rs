@@ -223,8 +223,10 @@ impl Machine {
             })
             .to_string(),
         );
-        if !queued {
-            let ms = self.ms(now);
+        let ms = self.ms(now);
+        if queued {
+            self.tracer.queued(&turn, ms);
+        } else {
             self.tracer.turn_started(&turn, ms, &mut out.spans);
         }
         self.turns.push_back(turn.clone());
@@ -435,7 +437,11 @@ impl Machine {
                 self.start_queued_turn(now, &mut out);
                 self.tool_results(&value, now, &mut out);
             }
-            Some("result") => self.result(&value, now, &mut out),
+            Some("result") => {
+                // 順番待ちの発言が、応答なしで終わることもある（取り込みのコマンドやすぐの失敗）。
+                self.start_queued_turn(now, &mut out);
+                self.result(&value, now, &mut out);
+            }
             Some("control_request") => self.control_request(&value, now, &mut out),
             Some("control_cancel_request") => {
                 if let Some(id) = str_of(&value, "request_id")

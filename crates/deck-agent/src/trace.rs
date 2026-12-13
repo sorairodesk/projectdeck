@@ -10,7 +10,7 @@
 //! - ツール: `tool_use` の行から、その `tool_result` の行まで。権限の確認で待った長さも持つ。
 //!   サブエージェントの中の呼び出しは、呼んだツールのスパンを親にする。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use deck_api::{SessionId, SpanKind, SpanStatus, SpanTokens, Timestamp, TraceSpan, TurnId};
 
@@ -67,6 +67,12 @@ pub(crate) struct Tracer {
     waited: HashMap<String, i64>,
     /// 最後のターンが終わった時刻。順番待ちの発言は、ここから始まったことにする。
     turn_ended_ms: Option<i64>,
+    /// 順番待ちの発言を送った時刻（ターンごと）。
+    queued_ms: HashMap<TurnId, i64>,
+    /// このターンで閉じた LLM の呼び出し。同じ応答の行が遅れて届いたら、開き直さずに延ばす。
+    closed_llm: HashMap<String, TraceSpan>,
+    /// このターンで結果の届いたツールの呼び出し。同じ ID を開き直さない。
+    closed_tools: HashSet<String>,
 }
 
 fn timestamp(ms: i64) -> Timestamp {
@@ -103,6 +109,9 @@ impl Tracer {
             waiting: HashMap::new(),
             waited: HashMap::new(),
             turn_ended_ms: None,
+            queued_ms: HashMap::new(),
+            closed_llm: HashMap::new(),
+            closed_tools: HashSet::new(),
         }
     }
 
@@ -153,6 +162,9 @@ impl Tracer {
                 Some("ターンの結果が届かなかった".into()),
             ));
         }
+        self.queued_ms.remove(turn);
+        self.closed_llm.clear();
+        self.closed_tools.clear();
         let mut span = self.open(turn.0.clone(), None, SpanKind::Turn, "turn".into(), ms);
         span.turn_id = Some(turn.clone());
         out.push(span.clone());
@@ -160,13 +172,20 @@ impl Tracer {
         self.ready.insert(None, ms);
     }
 
+    /// 発言を順番待ちで送った。
+    pub(crate) fn queued(&mut self, turn: &TurnId, ms: i64) {
+        self.queued_ms.insert(turn.clone(), ms);
+    }
+
     /// CLI が行を出した。順番待ちだった発言のターンを、まだ始めていなければ始める。
+    /// 始まりは、送った時刻と前のターンが終わった時刻の遅いほう（CLI はそこで次の発言を読む）。
     pub(crate) fn line(&mut self, queued: Option<&TurnId>, ms: i64, out: &mut Vec<TraceSpan>) {
         if self.turn.is_some() {
             return;
         }
         if let Some(turn) = queued {
-            let started = self.turn_ended_ms.unwrap_or(ms).min(ms);
+            let sent = self.queued_ms.get(turn).copied().unwrap_or(ms);
+            let started = sent.max(self.turn_ended_ms.unwrap_or(i64::MIN)).min(ms);
             self.turn_started(turn, started, out);
         }
     }
@@ -188,7 +207,20 @@ impl Tracer {
                 .llm
                 .get(&context)
                 .is_some_and(|open| open.span.span_id == span_id);
-            if same {
+            if !same && let Some(closed) = self.closed_llm.get_mut(&span_id) {
+                // 閉じたあとに同じ応答の行が届いた（並んだツールの結果が先に届いたときなど）。
+                // 開き直さず、終わりを延ばして出し直す。
+                let end = closed.ended_ms().unwrap_or(ms).max(ms);
+                closed.duration_ms = Some(duration(closed.started_ms, end));
+                if line.tokens.is_some() {
+                    closed.tokens = line.tokens.clone();
+                }
+                if let Some(error) = line.error.clone() {
+                    closed.status = SpanStatus::Error;
+                    closed.error = Some(error);
+                }
+                out.push(closed.clone());
+            } else if same {
                 if let Some(open) = self.llm.get_mut(&context) {
                     open.last_ms = ms;
                     if line.tokens.is_some() {
@@ -213,13 +245,15 @@ impl Tracer {
             }
             if let Some(error) = line.error {
                 if let Some(open) = self.llm.remove(&context) {
-                    out.push(finish(open.span, ms, SpanStatus::Error, Some(error)));
+                    let span = finish(open.span, ms, SpanStatus::Error, Some(error));
+                    self.closed_llm.insert(span.span_id.clone(), span.clone());
+                    out.push(span);
                 }
                 self.ready.insert(context.clone(), ms);
             }
         }
         for call in line.tool_calls {
-            if self.tools.contains_key(&call.id) {
+            if self.tools.contains_key(&call.id) || self.closed_tools.contains(&call.id) {
                 continue;
             }
             let span = self.open(
@@ -252,6 +286,7 @@ impl Tracer {
         self.ready.remove(&inner);
         self.ready.insert(context, ms);
         if let Some(span) = self.tools.remove(tool_use_id) {
+            self.closed_tools.insert(tool_use_id.to_string());
             let (status, error) = if is_error {
                 (SpanStatus::Error, Some("ツールが失敗を返した".to_string()))
             } else {
@@ -286,7 +321,9 @@ impl Tracer {
     /// 文脈の LLM の呼び出しを、最後の行の時刻で閉じる。閉じた時刻を返す。
     fn finish_llm(&mut self, context: &Context, out: &mut Vec<TraceSpan>) -> Option<i64> {
         let open = self.llm.remove(context)?;
-        out.push(finish(open.span, open.last_ms, SpanStatus::Ok, None));
+        let span = finish(open.span, open.last_ms, SpanStatus::Ok, None);
+        self.closed_llm.insert(span.span_id.clone(), span.clone());
+        out.push(span);
         Some(open.last_ms)
     }
 

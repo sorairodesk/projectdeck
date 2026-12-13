@@ -403,9 +403,11 @@ pub struct SpanFilter {
 /// 古いものは [`TraceStore::prune_spans`] で消す。
 pub trait TraceStore {
     /// 足すか、同じ（セッション、`span_id`）のスパンを置き換える。まとめて1つのトランザクションで書く。
+    /// 終わったスパンを `running` で置き換えることはしない（遅れて届いた始まりで戻さない）。
     fn put_spans(&mut self, spans: &[TraceSpan]) -> Result<(), StoreError>;
     /// セッションのスパンを始まった順に。`turn` があればそのターンのスパン、なければ新しいターンから
-    /// `turns` 個ぶん（いちばん古いターンが始まった時刻より後のスパンすべて）。
+    /// `turns` 個ぶん（いちばん古いターンが始まった時刻より後のスパンすべて。ターンがそれより少なければ
+    /// 全部）。
     fn session_spans(
         &self,
         session: &SessionId,
@@ -416,6 +418,14 @@ pub trait TraceStore {
     fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<TraceSpan>, StoreError>;
     /// `before_ms`（UNIX 時刻のミリ秒）より前に始まったスパンを消す。消した数を返す。
     fn prune_spans(&mut self, before_ms: i64) -> Result<usize, StoreError>;
+    /// `running` のまま残ったスパン（サービスが落ちて閉じられなかったもの）を `interrupted` にする。
+    /// 長さは、同じセッションで最後に記録された時刻まで。直したスパンの数を返す。
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError>;
+}
+
+/// 置き換えてよいか。終わったスパンを `running` で戻さない。
+pub fn span_replaces(kept: &TraceSpan, new: &TraceSpan) -> bool {
+    kept.status == SpanStatus::Running || new.status != SpanStatus::Running
 }
 
 /// 終わっていないスパンも含めた長さ（ミリ秒）。

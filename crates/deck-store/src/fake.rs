@@ -16,7 +16,7 @@ use crate::{
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
     IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
     SendQueueStore, SpanFilter, StoreError, StoreWrite, StoredState, TimelineScope, TraceStore,
-    UiPickStore, span_elapsed_ms,
+    UiPickStore, span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -376,7 +376,11 @@ impl TraceStore for MemoryStore {
                 .iter_mut()
                 .find(|s| s.session == span.session && s.span_id == span.span_id)
             {
-                Some(kept) => *kept = span.clone(),
+                Some(kept) => {
+                    if span_replaces(kept, span) {
+                        *kept = span.clone();
+                    }
+                }
                 None => self.spans.push(span.clone()),
             }
         }
@@ -408,7 +412,6 @@ impl TraceStore for MemoryStore {
         starts.sort_unstable_by(|a, b| b.cmp(a));
         let since = starts
             .get(turns.max(1) as usize - 1)
-            .or(starts.last())
             .copied()
             .unwrap_or(i64::MIN);
         spans.retain(|s| s.started_ms >= since);
@@ -444,6 +447,27 @@ impl TraceStore for MemoryStore {
         let before = self.spans.len();
         self.spans.retain(|s| s.started_ms >= before_ms);
         Ok(before - self.spans.len())
+    }
+
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError> {
+        let mut last: HashMap<SessionId, i64> = HashMap::new();
+        for span in &self.spans {
+            let end = span.ended_ms().unwrap_or(span.started_ms);
+            let entry = last.entry(span.session.clone()).or_insert(end);
+            *entry = (*entry).max(end);
+        }
+        let mut count = 0;
+        for span in self.spans.iter_mut() {
+            if span.status != deck_api::SpanStatus::Running {
+                continue;
+            }
+            let end = last.get(&span.session).copied().unwrap_or(span.started_ms);
+            span.status = deck_api::SpanStatus::Interrupted;
+            span.duration_ms = Some((end - span.started_ms).clamp(0, i64::from(u32::MAX)) as u32);
+            span.error.get_or_insert_with(|| error.to_owned());
+            count += 1;
+        }
+        Ok(count)
     }
 }
 
