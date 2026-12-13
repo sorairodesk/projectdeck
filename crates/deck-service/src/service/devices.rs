@@ -261,9 +261,10 @@ impl Service {
         };
         let Some(remote) = device.remote_host().filter(|_| role == SessionRole::Work) else {
             return Err(conflict(format!(
-                "{} のセッションは Deck から続けられない",
+                "{} のセッションは Deck から続けられない。新しいセッションで始める",
                 device.name
-            )));
+            ))
+            .with_hint(ApiErrorHint::NewSession));
         };
         if !self.devices.is_available(&device.id) {
             return Err(conflict(format!(

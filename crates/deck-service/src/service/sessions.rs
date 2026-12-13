@@ -778,8 +778,9 @@ impl Service {
             let state = self.owned_session(id)?.state;
             if is_ended(state) {
                 return Err(conflict(
-                    "このセッションは終わっているので送れない。続けるときは fork する",
-                ));
+                    "このセッションは終わっているので送れない。続けるときは fork するか、新しいセッションで始める",
+                )
+                .with_hint(ApiErrorHint::NewSession));
             }
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;

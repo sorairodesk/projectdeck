@@ -1,6 +1,7 @@
 use deck_api::{
-    AgentDefaults, AgentSettings, Effort, HarnessRef, HarnessesResponse, ProjectId,
-    SetAgentSettingsRequest, SetProjectHarnessRequest, SettingsRoute, SettingsTarget,
+    AgentDefaults, AgentSettings, Effort, HarnessRef, HarnessesResponse, NotificationAttempt,
+    NotificationSettings, ProjectId, SetAgentSettingsRequest, SetNotificationSettingsRequest,
+    SetProjectHarnessRequest, SettingsRoute, SettingsTarget,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -41,4 +42,27 @@ pub async fn set_project_harness(
         idempotency_key: new_key(),
     })?;
     json_call("POST", SettingsRoute::SetProjectHarness.path(), Some(body)).await
+}
+
+/// 判断待ちの通知（ntfy）の設定と、最後に送った結果（`GET /v2/notification-settings`）。
+pub async fn fetch_notification_settings() -> Result<NotificationSettings, ClientError> {
+    json_call("GET", SettingsRoute::GetNotificationSettings.path(), None).await
+}
+
+/// 通知の設定を変える（`POST /v2/notification-settings`）。省いた項目は変わらない。
+pub async fn set_notification_settings(
+    request: &SetNotificationSettingsRequest,
+) -> Result<NotificationSettings, ClientError> {
+    let body = json_text(request)?;
+    json_call(
+        "POST",
+        SettingsRoute::SetNotificationSettings.path(),
+        Some(body),
+    )
+    .await
+}
+
+/// 今の設定でテストの通知を1通送る（`POST /v2/notification-settings/test`）。
+pub async fn test_notification() -> Result<NotificationAttempt, ClientError> {
+    json_call("POST", SettingsRoute::TestNotification.path(), None).await
 }

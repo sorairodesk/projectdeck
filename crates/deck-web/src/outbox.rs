@@ -174,7 +174,7 @@ impl Outbox {
             .all(|p| !p.review && p.attachments.is_empty())
     }
 
-    /// 送れなかったのが、サービスに断られたためか（[`Outbox::refuse`]）。
+    /// 送れなかったのが、このセッションはもう再開できないと断られたためか（[`Outbox::refuse`]、#449）。
     pub fn refused(&self) -> bool {
         self.failed.is_some() && self.refused
     }

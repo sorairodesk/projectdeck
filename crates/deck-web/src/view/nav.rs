@@ -48,7 +48,12 @@ fn agents_new(shared: Shared) -> Memo<bool> {
 fn in_more(tab: Tab) -> bool {
     matches!(
         tab,
-        Tab::Search | Tab::Reading | Tab::Models | Tab::Load | Tab::QuickReplies
+        Tab::Search
+            | Tab::Reading
+            | Tab::Models
+            | Tab::Load
+            | Tab::Notifications
+            | Tab::QuickReplies
     )
 }
 
@@ -374,6 +379,7 @@ pub fn MoreMenu(
             {menu_link(Tab::Reading, "reading", route::READING_HREF, "Issue と PR")}
             {menu_link(Tab::Models, "models", route::MODELS_HREF, "モデルと推論")}
             {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
+            {menu_link(Tab::Notifications, "notifications", route::NOTIFICATIONS_HREF, "通知")}
         </section>
         <section>
             <h2>"この端末の設定"</h2>
