@@ -50,6 +50,8 @@ pub enum Page {
     History(ProjectId),
     /// サービスの PC の稼働状況。
     Load,
+    /// 判断待ちの通知（ntfy）の設定（#355）。その他から開く。
+    Notifications,
     /// 企画の「書類」（Deck の Vault）。カードから開いたときは、その Track を先に出す。
     Docs(ProjectId, Option<TrackId>),
     /// 探す（Track・Issue・書類の題と番号）。その他から開く。
@@ -69,6 +71,7 @@ pub enum Tab {
     Timeline,
     Models,
     Load,
+    Notifications,
     Search,
     QuickReplies,
 }
@@ -94,6 +97,7 @@ impl Page {
             Page::Timeline => Tab::Timeline,
             Page::Models => Tab::Models,
             Page::Load => Tab::Load,
+            Page::Notifications => Tab::Notifications,
             Page::Search => Tab::Search,
             Page::QuickReplies => Tab::QuickReplies,
         }
@@ -121,6 +125,7 @@ impl Page {
             | Page::Session(_)
             | Page::Timeline
             | Page::Load
+            | Page::Notifications
             | Page::Search
             | Page::NewIdea
             | Page::QuickReplies => None,
@@ -179,6 +184,7 @@ pub fn parse(hash: &str) -> Page {
         ["timeline"] => Some(Page::Timeline),
         ["models"] => Some(Page::Models),
         ["load"] => Some(Page::Load),
+        ["notifications"] => Some(Page::Notifications),
         ["search"] => Some(Page::Search),
         ["quick-replies"] => Some(Page::QuickReplies),
         _ => None,
@@ -223,6 +229,7 @@ pub const NEW_IDEA_HREF: &str = "#/ideas/new";
 pub const TIMELINE_HREF: &str = "#/timeline";
 pub const MODELS_HREF: &str = "#/models";
 pub const LOAD_HREF: &str = "#/load";
+pub const NOTIFICATIONS_HREF: &str = "#/notifications";
 pub const SEARCH_HREF: &str = "#/search";
 pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
 
@@ -336,6 +343,9 @@ mod tests {
         assert_eq!(parse("#/agents"), Page::Agents);
         assert_eq!(parse(LOAD_HREF), Page::Load);
         assert_eq!(Page::Load.tab(), Tab::Load);
+        assert_eq!(parse(NOTIFICATIONS_HREF), Page::Notifications);
+        assert_eq!(Page::Notifications.tab(), Tab::Notifications);
+        assert_eq!(Page::Notifications.project(), None);
         assert_eq!(parse(SEARCH_HREF), Page::Search);
         assert_eq!(Page::Search.tab(), Tab::Search);
         assert_eq!(parse(QUICK_REPLIES_HREF), Page::QuickReplies);

@@ -35,6 +35,7 @@ mod mod_settings;
 mod models;
 mod nav;
 mod notice_card;
+mod notifications;
 mod parts;
 mod pick;
 mod pins;
