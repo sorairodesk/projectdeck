@@ -398,6 +398,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         settings.data_dir.join("notifications.json"),
     )?);
     service.enable_notifications(notifications.clone())?;
+    // おやすみモード（#412）。ON・OFF と終わる時刻を overnight.json に残す。
+    service.load_overnight(settings.data_dir.join("overnight.json"))?;
     let mut background = Vec::new();
     if !standby {
         background = spawn_background(service.clone(), config.intervals());

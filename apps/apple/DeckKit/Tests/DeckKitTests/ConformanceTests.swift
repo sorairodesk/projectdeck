@@ -33,6 +33,8 @@ final class ConformanceTests: XCTestCase {
         case "notification_settings": try roundTrip(NotificationSettings.self, name)
         case "notification_attempt": try roundTrip(NotificationAttempt.self, name)
         case "set_notification_settings_request": try roundTrip(SetNotificationSettingsRequest.self, name)
+        case "overnight_mode": try roundTrip(OvernightMode.self, name)
+        case "set_overnight_request": try roundTrip(SetOvernightRequest.self, name)
         case "set_dot_approval_request": try roundTrip(SetDotApprovalRequest.self, name)
         case "dot_approval": try roundTrip(DotApproval.self, name)
         case "fork_session_request": try roundTrip(ForkSessionRequest.self, name)

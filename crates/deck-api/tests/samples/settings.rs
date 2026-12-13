@@ -73,6 +73,26 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "overnight_mode",
+            OvernightMode {
+                active: Some(OvernightSpan {
+                    since: at("2026-12-01T14:30:00Z"),
+                    until: at("2026-12-01T23:00:00Z"),
+                }),
+                last: Some(OvernightSpan {
+                    since: at("2026-11-30T15:10:00Z"),
+                    until: at("2026-11-30T22:40:00Z"),
+                }),
+            },
+        ),
+        case(
+            "set_overnight_request",
+            SetOvernightRequest {
+                on: true,
+                until: Some(at("2026-12-01T23:00:00Z")),
+            },
+        ),
+        case(
             "set_notification_settings_request",
             SetNotificationSettingsRequest {
                 enabled: Some(true),
@@ -124,5 +144,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<NotificationSettings>(),
         schema::<NotificationAttempt>(),
         schema::<SetNotificationSettingsRequest>(),
+        schema::<OvernightMode>(),
+        schema::<SetOvernightRequest>(),
     ]
 }

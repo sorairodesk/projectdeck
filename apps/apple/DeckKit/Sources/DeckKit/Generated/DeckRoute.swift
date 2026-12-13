@@ -60,6 +60,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getNotificationSettings
     case setNotificationSettings
     case testNotification
+    case getOvernight
+    case setOvernight
 
     // MARK: - reports
     case listProgress
@@ -189,6 +191,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getNotificationSettings: return "get_notification_settings"
         case .setNotificationSettings: return "set_notification_settings"
         case .testNotification: return "test_notification"
+        case .getOvernight: return "get_overnight"
+        case .setOvernight: return "set_overnight"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
@@ -320,6 +324,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getNotificationSettings: return "GET"
         case .setNotificationSettings: return "POST"
         case .testNotification: return "POST"
+        case .getOvernight: return "GET"
+        case .setOvernight: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
@@ -452,6 +458,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getNotificationSettings: return "/v2/notification-settings"
         case .setNotificationSettings: return "/v2/notification-settings"
         case .testNotification: return "/v2/notification-settings/test"
+        case .getOvernight: return "/v2/overnight"
+        case .setOvernight: return "/v2/overnight"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"
