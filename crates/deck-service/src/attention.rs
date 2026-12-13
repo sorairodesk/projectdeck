@@ -3,7 +3,7 @@
 
 use deck_api::{
     ActionImpact, AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind,
-    AttentionResolution, AttentionStatus, DiffPreview, PermissionRequest,
+    AttentionResolution, AttentionStatus, DiffPreview, PacketGap, PermissionRequest, RiskTier,
 };
 use serde_json::{Map, Value};
 
@@ -35,7 +35,54 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
         impact: (item.status == AttentionStatus::Open)
             .then(|| impact(item))
             .flatten(),
+        // 材料不足の印は、まだ答えられる判断待ちにだけ付ける（閉じたものは集計で数える）。
+        missing: if item.status == AttentionStatus::Open {
+            packet_gaps(item)
+        } else {
+            Vec::new()
+        },
     });
+}
+
+/// 判断パケットの機械チェック（#226）を受ける判断待ちか。
+///
+/// dot とクラウドのエージェントが `ask_user` で出したものだけ。`ask_user` は選択肢・推し・前提・期限を
+/// どれも渡せるので、欠けていれば出し手の手落ちと言える。CLI の権限の確認・`AskUserQuestion` は推しや
+/// 前提を渡す欄がなく、Deck が自分で組み立てる判断待ち（main へ進めるか、再起動の許しなど）は形が
+/// 決まっているので、調べない。
+pub(crate) fn packet_checked(item: &AttentionItem) -> bool {
+    matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
+        && (is_dot_ask(&item.id) || is_cloud_ask(&item.id))
+}
+
+/// 判断パケットで欠けているもの（[`PacketGap::ALL`] の順）。調べない判断待ちは空。
+///
+/// - 選択肢：選ぶ判断（`decision`）なら2つ以上。自由に答える質問（選択肢のない `question`）は、選ぶ
+///   判断ではないので問わない。選択肢を出した質問は、1つだけなら選ぶ意味がないので欠けとする。
+/// - 推し：選択肢があれば、推す選択肢がある（範囲の中を指す）。
+/// - 前提：決める根拠になる事実や状態が、空でない。
+/// - 期限：やり直せない（`irreversible`）と印の付いた判断なら、期限がある。
+pub(crate) fn packet_gaps(item: &AttentionItem) -> Vec<PacketGap> {
+    if !packet_checked(item) {
+        return Vec::new();
+    }
+    let chooses = item.kind == AttentionKind::Decision || !item.options.is_empty();
+    PacketGap::ALL
+        .into_iter()
+        .filter(|gap| match gap {
+            PacketGap::Options => chooses && item.options.len() < 2,
+            PacketGap::Recommendation => {
+                !item.options.is_empty()
+                    && item
+                        .recommended
+                        .is_none_or(|index| index as usize >= item.options.len())
+            }
+            PacketGap::Premise => item.premise.as_deref().is_none_or(|p| p.trim().is_empty()),
+            PacketGap::Deadline => {
+                item.risk == Some(RiskTier::Irreversible) && item.deadline.is_none()
+            }
+        })
+        .collect()
 }
 
 /// 「修正して承認」できるか。直した答えを頼んだ相手が受け取って使えるものだけ。
@@ -901,5 +948,100 @@ mod tests {
             display(item).answer_summary.as_deref(),
             Some("拒否（自動・読み取り）")
         );
+    }
+
+    fn ask(kind: AttentionKind) -> AttentionItem {
+        let mut item = item(kind);
+        item.id = AttentionId("dot-ask:p:20261201T000000Z".into());
+        item.multi_select = false;
+        item.recommended = Some(0);
+        item.premise = Some("branch=main".into());
+        item
+    }
+
+    #[test]
+    fn complete_packet_has_no_gaps() {
+        let item = ask(AttentionKind::Decision);
+        assert!(packet_gaps(&item).is_empty());
+        assert!(display(item).missing.is_empty());
+    }
+
+    #[test]
+    fn missing_recommendation_and_premise_are_marked() {
+        let mut item = ask(AttentionKind::Decision);
+        item.recommended = None;
+        item.premise = Some("  ".into());
+        assert_eq!(
+            display(item).missing,
+            vec![PacketGap::Recommendation, PacketGap::Premise]
+        );
+    }
+
+    #[test]
+    fn recommendation_out_of_range_counts_as_missing() {
+        let mut item = ask(AttentionKind::Decision);
+        item.recommended = Some(5);
+        assert_eq!(packet_gaps(&item), vec![PacketGap::Recommendation]);
+    }
+
+    #[test]
+    fn decision_with_one_option_lacks_options() {
+        let mut item = ask(AttentionKind::Decision);
+        item.options = vec!["A".into()];
+        assert_eq!(packet_gaps(&item), vec![PacketGap::Options]);
+    }
+
+    #[test]
+    fn free_text_question_needs_only_premise() {
+        let mut item = ask(AttentionKind::Question);
+        item.options = Vec::new();
+        item.recommended = None;
+        assert!(packet_gaps(&item).is_empty());
+        item.premise = None;
+        assert_eq!(packet_gaps(&item), vec![PacketGap::Premise]);
+    }
+
+    #[test]
+    fn irreversible_without_deadline_lacks_deadline() {
+        let mut item = ask(AttentionKind::Decision);
+        item.risk = Some(RiskTier::Irreversible);
+        assert_eq!(packet_gaps(&item), vec![PacketGap::Deadline]);
+        item.deadline = Some(Timestamp::from_unix_secs(3600).unwrap());
+        assert!(packet_gaps(&item).is_empty());
+        item.risk = Some(RiskTier::ReversibleWrite);
+        item.deadline = None;
+        assert!(packet_gaps(&item).is_empty());
+    }
+
+    #[test]
+    fn cloud_asks_are_checked_too() {
+        let mut item = ask(AttentionKind::Decision);
+        item.id = AttentionId("cloud-ask:t:1".into());
+        item.premise = None;
+        assert_eq!(packet_gaps(&item), vec![PacketGap::Premise]);
+    }
+
+    #[test]
+    fn deck_built_decisions_are_not_checked() {
+        let mut item = ask(AttentionKind::Decision);
+        item.premise = None;
+        item.recommended = None;
+        for id in ["dot-go:p:1", "restart-perm:s", "a"] {
+            item.id = AttentionId(id.into());
+            assert!(packet_gaps(&item).is_empty(), "{id}");
+        }
+    }
+
+    #[test]
+    fn closed_asks_carry_no_marks() {
+        let mut item = ask(AttentionKind::Decision);
+        item.premise = None;
+        item.status = AttentionStatus::Answered;
+        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        }));
+        assert!(display(item.clone()).missing.is_empty());
+        assert_eq!(packet_gaps(&item), vec![PacketGap::Premise]);
     }
 }

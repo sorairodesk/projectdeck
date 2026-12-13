@@ -1,4 +1,11 @@
 {
+  "budget": {
+    "answered_today": 7,
+    "day_start": "2026-11-30T15:00:00Z",
+    "oldest_open_at": "2026-12-01T08:00:00Z",
+    "oldest_wait_secs": 5400,
+    "open": 2
+  },
   "closed_counted": 56,
   "closed_limit": 2000,
   "generated_at": "2026-12-01T09:30:00Z",
@@ -85,6 +92,29 @@
       "kind": "blocked"
     }
   ],
+  "packets": {
+    "checked": 4,
+    "gaps": [
+      {
+        "count": 0,
+        "gap": "options"
+      },
+      {
+        "count": 1,
+        "gap": "recommendation"
+      },
+      {
+        "count": 1,
+        "gap": "premise"
+      },
+      {
+        "count": 0,
+        "gap": "deadline"
+      }
+    ],
+    "incomplete": 1,
+    "incomplete_percent": 25
+  },
   "tiers": [
     {
       "counts": {
