@@ -7,6 +7,7 @@ mod harness;
 mod read;
 mod schema;
 mod send_queue;
+mod trace;
 mod ui_pick;
 mod value;
 mod write;

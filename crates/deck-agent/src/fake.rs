@@ -166,6 +166,8 @@ pub enum RuntimeCall {
 pub struct FakeAgentRuntime {
     pub calls: Vec<RuntimeCall>,
     pub pending_events: VecDeque<DeckEvent>,
+    /// `drain_spans` で返す実行の記録。
+    pub pending_spans: Vec<deck_api::TraceSpan>,
     owned: Vec<SessionId>,
     started: u32,
     turns: u32,
@@ -274,6 +276,10 @@ impl AgentRuntime for FakeAgentRuntime {
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.pending_events.drain(..).collect()
+    }
+
+    fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        std::mem::take(&mut self.pending_spans)
     }
 
     fn live_sessions(&self) -> Vec<SessionId> {

@@ -29,6 +29,7 @@ mod runtime;
 mod spec;
 #[cfg(test)]
 mod testing;
+mod trace;
 
 pub use base::*;
 pub use check::*;

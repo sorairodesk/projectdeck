@@ -96,6 +96,7 @@ mod state;
 mod thread_chat;
 mod threads;
 mod todo_notice;
+mod traces;
 mod track_order;
 mod tracks;
 mod ui_pick;
@@ -1037,6 +1038,7 @@ impl Service {
             }
         }
         self.record_events(&events);
+        self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // dot が始めた作業の節目を、その dot に知らせる。

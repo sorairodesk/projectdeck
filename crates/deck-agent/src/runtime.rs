@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TurnId};
+use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
 use crate::machine::{Machine, Output};
 use crate::{
@@ -33,8 +33,16 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     host: HostId,
     close_grace: Duration,
     sessions: HashMap<SessionId, Handle<L::Writer>>,
-    events: Sender<DeckEvent>,
+    events: Sinks,
     received: Receiver<DeckEvent>,
+    spans_received: Receiver<TraceSpan>,
+}
+
+/// 子プロセスを読むスレッドから、出来事と実行の記録を渡す先。
+#[derive(Clone)]
+struct Sinks {
+    events: Sender<DeckEvent>,
+    spans: Sender<TraceSpan>,
 }
 
 impl<L: CliLauncher> ClaudeRuntime<L>
@@ -44,6 +52,8 @@ where
 {
     pub fn new(launcher: L, host: HostId) -> Self {
         let (events, received) = mpsc::channel();
+        let (spans, spans_received) = mpsc::channel();
+        let events = Sinks { events, spans };
         Self {
             launcher,
             host,
@@ -51,6 +61,7 @@ where
             sessions: HashMap::new(),
             events,
             received,
+            spans_received,
         }
     }
 
@@ -75,14 +86,14 @@ where
         let (value, replies) = {
             let mut machine = lock(&handle.machine);
             let (value, out) = change(&mut machine)?;
-            emit(&self.events, out.events);
+            emit(&self.events, out.events, out.spans);
             (value, out.replies)
         };
         if let Err(error) = write_lines(&handle.stdin, &replies) {
             // 子プロセスの子が stdout を開いたままだと EOF が来ないので、ここでも終了にする。
             if let AgentError::Exited { code } = error {
                 let out = lock(&handle.machine).exit(code, now());
-                emit(&self.events, out.events);
+                emit(&self.events, out.events, out.spans);
             }
             return Err(error);
         }
@@ -99,7 +110,7 @@ where
             // stdin を閉じるだけだと今のターンの終わりを待つので、先に止める。
             let out = lock(&handle.machine).interrupt(&new_uuid()?, now());
             if let Ok(out) = out {
-                emit(&self.events, out.events);
+                emit(&self.events, out.events, out.spans);
                 // 書けなくても、このあと閉じるか止める。
                 let _ = write_lines(&handle.stdin, &out.replies);
             }
@@ -114,7 +125,7 @@ where
         }
         let code = exit.as_ref().ok().and_then(|exit| exit.code);
         let out = lock(&handle.machine).exit(code, now());
-        emit(&self.events, out.events);
+        emit(&self.events, out.events, out.spans);
         closed.and(exit.map(|_| ()))
     }
 }
@@ -141,8 +152,10 @@ where
         spec.session_id = Some(id.clone());
         let CliChild { pid, stdin, stdout } = self.launcher.launch(&spec)?;
         let stdin = Arc::new(Mutex::new(stdin));
-        let mut machine = Machine::new(&spec, id.clone(), spec.host_or(&self.host), pid);
-        emit(&self.events, machine.started(now()).events);
+        let mut machine =
+            Machine::new(&spec, id.clone(), spec.host_or(&self.host), pid).with_ms_clock(now_ms);
+        let started = machine.started(now());
+        emit(&self.events, started.events, started.spans);
         let machine = Arc::new(Mutex::new(machine));
         let reader = {
             let stdin = Arc::clone(&stdin);
@@ -222,6 +235,10 @@ where
         self.received.try_iter().collect()
     }
 
+    fn drain_spans(&mut self) -> Vec<TraceSpan> {
+        self.spans_received.try_iter().collect()
+    }
+
     fn live_sessions(&self) -> Vec<SessionId> {
         self.sessions
             .iter()
@@ -249,10 +266,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn emit(events: &Sender<DeckEvent>, new: Vec<DeckEvent>) {
+fn emit(sinks: &Sinks, new: Vec<DeckEvent>, spans: Vec<TraceSpan>) {
+    // 受け手は ClaudeRuntime が持つ。drop したあとの出来事と記録は捨ててよい。
     for event in new {
-        // 受け手は ClaudeRuntime が持つ。drop したあとの出来事は捨ててよい。
-        let _ = events.send(event);
+        let _ = sinks.events.send(event);
+    }
+    for span in spans {
+        let _ = sinks.spans.send(span);
     }
 }
 
@@ -281,7 +301,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
     mut stdout: R,
     stdin: &Mutex<W>,
     machine: &Mutex<Machine>,
-    events: &Sender<DeckEvent>,
+    events: &Sinks,
 ) {
     loop {
         match stdout.read_line() {
@@ -289,7 +309,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
                 let replies = {
                     let mut machine = lock(machine);
                     let out = machine.line(&line, now());
-                    emit(events, out.events);
+                    emit(events, out.events, out.spans);
                     out.replies
                 };
                 // 書けないのはプロセスが終わったときで、このあと stdout も閉じる。
@@ -307,7 +327,15 @@ fn read_loop<R: CliReader, W: CliWriter>(
     let exit = reap(stdin, DEFAULT_CLOSE_GRACE);
     let code = exit.ok().and_then(|exit| exit.code);
     let out = lock(machine).exit(code, now());
-    emit(events, out.events);
+    emit(events, out.events, out.spans);
+}
+
+/// スパンの時刻に使う UNIX 時刻のミリ秒。
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub(crate) fn now() -> Timestamp {

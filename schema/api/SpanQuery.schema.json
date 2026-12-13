@@ -1,0 +1,115 @@
+{
+  "$defs": {
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "SpanKind": {
+      "description": "スパンの種類。",
+      "oneOf": [
+        {
+          "const": "turn",
+          "description": "ターン全体。トレースの根。",
+          "type": "string"
+        },
+        {
+          "const": "llm",
+          "description": "LLM の呼び出し1回。",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "ツールの実行1回。",
+          "type": "string"
+        }
+      ]
+    },
+    "SpanStatus": {
+      "description": "スパンの今の状態。",
+      "oneOf": [
+        {
+          "enum": [
+            "ok",
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "running",
+          "description": "まだ終わっていない。",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "利用者が止めたか、プロセスが終わって打ち切った。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "[`trace_paths::spans`] の問い合わせ。遅い呼び出しや失敗した呼び出しを、企画をまたいで探す。",
+  "properties": {
+    "kind": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SpanKind"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この種類だけ（`turn`・`llm`・`tool`）。"
+    },
+    "limit": {
+      "description": "返す数（既定 50、上限 500）。長い順に返す。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "min_ms": {
+      "description": "この長さ（ミリ秒）以上のものだけ。終わっていないものは、今までの長さで比べる。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "project": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この企画のセッションだけ。"
+    },
+    "since": {
+      "description": "この時刻（UNIX 時刻の秒）以降に始まったものだけ。ないときは直近の7日。",
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "status": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SpanStatus"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "この状態だけ。`running` なら、今も終わっていないもの。"
+    }
+  },
+  "title": "SpanQuery",
+  "type": "object"
+}

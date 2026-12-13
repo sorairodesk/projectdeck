@@ -1,0 +1,7 @@
+{
+  "kind": "tool",
+  "limit": 20,
+  "min_ms": 600000,
+  "project": "project-deck",
+  "status": "running"
+}

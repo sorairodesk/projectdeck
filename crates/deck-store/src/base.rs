@@ -9,9 +9,9 @@ use deck_api::{
     DotApproval, EventEnvelope, GitHubItem, HandoffReason, IdeaIssueSetting, IdempotencyKey,
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
     ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
-    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
-    TimelinePage, TimelineQuery, Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding,
-    WorkSummary,
+    SessionObservation, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
+    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackId, TurnId,
+    UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
 /// 未読の数え方（[`SaidKind`]）に要るだけの、発言の要約（[`DeckStore::said_gists`]）。
@@ -383,6 +383,49 @@ pub trait UiPickStore {
     fn put_ui_note(&mut self, note: &UiNote) -> Result<(), StoreError>;
 }
 
+/// [`TraceStore::find_spans`] の条件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanFilter {
+    /// これらのセッションのスパンだけ。`None` なら全部。
+    pub sessions: Option<Vec<SessionId>>,
+    pub kind: Option<SpanKind>,
+    pub status: Option<SpanStatus>,
+    /// この長さ（ミリ秒）以上。終わっていないものは `now_ms` までの長さで比べる。
+    pub min_ms: u32,
+    /// この時刻（UNIX 時刻のミリ秒）以降に始まったもの。
+    pub since_ms: i64,
+    /// 終わっていないものの長さを測る今の時刻（UNIX 時刻のミリ秒）。
+    pub now_ms: i64,
+    pub limit: u32,
+}
+
+/// エージェントの実行の記録（トレース、#160）。どの書き込みも出来事を記録せず、`rev` を進めない。
+/// 古いものは [`TraceStore::prune_spans`] で消す。
+pub trait TraceStore {
+    /// 足すか、同じ（セッション、`span_id`）のスパンを置き換える。まとめて1つのトランザクションで書く。
+    fn put_spans(&mut self, spans: &[TraceSpan]) -> Result<(), StoreError>;
+    /// セッションのスパンを始まった順に。`turn` があればそのターンのスパン、なければ新しいターンから
+    /// `turns` 個ぶん（いちばん古いターンが始まった時刻より後のスパンすべて）。
+    fn session_spans(
+        &self,
+        session: &SessionId,
+        turn: Option<&TurnId>,
+        turns: u32,
+    ) -> Result<Vec<TraceSpan>, StoreError>;
+    /// 条件に合うスパンを、長い順に `limit` 個まで。
+    fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<TraceSpan>, StoreError>;
+    /// `before_ms`（UNIX 時刻のミリ秒）より前に始まったスパンを消す。消した数を返す。
+    fn prune_spans(&mut self, before_ms: i64) -> Result<usize, StoreError>;
+}
+
+/// 終わっていないスパンも含めた長さ（ミリ秒）。
+pub fn span_elapsed_ms(span: &TraceSpan, now_ms: i64) -> i64 {
+    match span.duration_ms {
+        Some(duration) => i64::from(duration),
+        None => (now_ms - span.started_ms).max(0),
+    }
+}
+
 /// 順番待ちの発言の送り先。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueueTarget {
@@ -471,6 +514,7 @@ pub trait DeckStore:
     CoordinatorStore
     + BoardSyncStore
     + UiPickStore
+    + TraceStore
     + SendQueueStore
     + AgentConfigStore
     + HarnessStore
