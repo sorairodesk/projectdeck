@@ -649,10 +649,11 @@ fn track_card(
     // キューに入る前なら、独立レビューと bot の判断のようすを出す（キューに入れるボタンは残す）。
     let queue = queue.or_else(|| super::merge_queue::review_badge(&state.pr_reviews, linked));
     let proposed_by = proposer(track, &state.works);
+    let issues = card_issues(track, &state.works);
     let display = CardDisplay {
         tags: card_tags(&track.tags, track.column, proposed_by.is_some()),
-        issue: card_issue(track, &state.works),
-        issues: card_issues(track, &state.works),
+        issue: issues.first().cloned(),
+        issues,
         pr: card_pr(track, pr.as_ref()),
         agent: agent_badge(activity, freshness.is_fresh(), waiting, stalled),
         stale_agent: agent_badge(activity, false, waiting, stalled),
@@ -766,10 +767,6 @@ fn github_url(item: &GitHubItem, kind: &str) -> String {
 }
 
 /// つないだ最初の Issue と、開く先。
-fn card_issue(track: &Track, works: &[WorkSummary]) -> Option<CardIssue> {
-    card_issues(track, works).into_iter().next()
-}
-
 /// つないだ Issue すべて（つないだ順）。
 fn card_issues(track: &Track, works: &[WorkSummary]) -> Vec<CardIssue> {
     track
@@ -837,10 +834,9 @@ fn card_sessions(track: &Track, state: &StoredState) -> Vec<CardSession> {
         .collect();
     // 新しい順。時刻が読めないものは後ろ、同じ時刻は ID の順にして、毎回同じ並びにする。
     sessions.sort_by(|a, b| {
+        // `None` は `Some` より小さいので、新しい順にすれば後ろに来る。
         b.started_at
-            .is_some()
-            .cmp(&a.started_at.is_some())
-            .then(b.started_at.cmp(&a.started_at))
+            .cmp(&a.started_at)
             .then(a.session.0.cmp(&b.session.0))
     });
     sessions
@@ -1284,9 +1280,9 @@ mod tests {
             lanes: vec![],
             model: None,
         };
-        let issue = card_issue(&track, &[work(1, None)]).unwrap();
+        let issue = card_issues(&track, &[work(1, None)]).remove(0);
         assert_eq!(issue.work, Some(work(1, None).work));
-        let issue = card_issue(&track, &[]).unwrap();
+        let issue = card_issues(&track, &[]).remove(0);
         assert_eq!(issue.work, None);
         assert_eq!(issue.url, "https://github.com/o/r/issues/1");
 
@@ -1306,7 +1302,7 @@ mod tests {
         assert_eq!(known.ci, Some(badge("CI 失敗", CardTone::Failed)));
 
         track.links.clear();
-        assert_eq!(card_issue(&track, &[]), None);
+        assert!(card_issues(&track, &[]).is_empty());
         assert_eq!(card_pr(&track, None), None);
     }
 

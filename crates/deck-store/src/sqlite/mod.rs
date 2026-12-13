@@ -229,12 +229,15 @@ impl DeckStore for SqliteStore {
             .collect::<Result<_, _>>()?;
         let bound = read::many(
             &tx,
-            "SELECT b.*, e.at AS bound_at FROM bindings b JOIN events e ON e.rev = b.rev
+            "SELECT b.*, e.at AS bound_at FROM bindings b LEFT JOIN events e ON e.rev = b.rev
              ORDER BY b.rev",
             [],
-            |row| Ok((read::binding(row)?, value::time(row.get("bound_at")?)?)),
+            |row| Ok((read::binding(row)?, value::time_opt(row.get("bound_at")?)?)),
         )?;
-        let bound_at = bound.iter().cloned().collect();
+        let bound_at = bound
+            .iter()
+            .filter_map(|(binding, at)| Some((binding.clone(), (*at)?)))
+            .collect();
         let bindings = bound.into_iter().map(|(binding, _)| binding).collect();
         let open = value::text(&AttentionStatus::Open)?;
         let open_ids = read::many(
