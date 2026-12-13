@@ -275,6 +275,10 @@ mod tests {
             models: vec!["claude-a".into()],
             tokens_per_minute: None,
             projected_tokens: None,
+            cost_micro_usd: 0,
+            projected_cost_micro_usd: None,
+            unpriced_requests: 0,
+            breakdown: None,
         }
     }
 
@@ -314,6 +318,7 @@ mod tests {
             current: Some(current),
             finished: vec![finished],
             largest_finished_tokens: Some(40_000_000),
+            range: Default::default(),
         };
         let panel = usage_panel(&usage, at("2026-12-13T03:29:00Z"), JST);
         assert_eq!(panel.idle, None);
@@ -361,6 +366,7 @@ mod tests {
             current: Some(current),
             finished: vec![],
             largest_finished_tokens: None,
+            range: Default::default(),
         };
         let current = usage_panel(&usage, at("2026-12-13T05:59:00Z"), 0)
             .current
@@ -386,6 +392,7 @@ mod tests {
             current: None,
             finished: vec![finished],
             largest_finished_tokens: Some(10_000),
+            range: Default::default(),
         };
         let panel = usage_panel(&usage, at("2026-12-13T05:00:00Z"), JST);
         assert_eq!(

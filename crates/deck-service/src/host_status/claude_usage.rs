@@ -19,6 +19,16 @@
 //! 時刻を UTC の「時」に切り下げたところから5時間で1つ。始まりから5時間を過ぎたか、前の使用から
 //! 5時間あいた後の最初の使用で、次のブロックを始める。使う速さは最初と最後の使用の間で割り、見込みは
 //! その速さがブロックの終わりまで続いたときの合計。
+//!
+//! # 金額（#526）
+//!
+//! ccusage の `auto`（<https://ccusage.com/guide/cost-modes>）と同じく、記録の行に `costUSD` があれば
+//! それを使い、なければトークン数と単価表（[`super::claude_prices`]）から出す。API の単価に直した目安で、
+//! サブスクリプションで払う額ではない。単価の分からないモデルの応答は金額に入れず、数だけ返す。
+//!
+//! 内訳は、モデルごとと、セッションごと。セッションは記録の行の `sessionId`（なければファイルの名前）で
+//! 見分け、Deck のセッション（Deck が起動するときに `--session-id` で同じ ID を渡す）なら名前・企画・
+//! Track を付ける。Deck の外のセッションは1行にまとめる。
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -29,8 +39,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
-use deck_api::{ClaudeTokens, ClaudeUsage, ClaudeUsageBlock, Timestamp};
+use deck_api::{
+    ClaudeTokens, ClaudeUsage, ClaudeUsageBlock, ClaudeUsageBreakdown, ClaudeUsageShare,
+    ClaudeUsageShareKind, SessionId, Timestamp,
+};
 use serde::Deserialize;
+
+use super::SessionInfo;
+use super::claude_prices::{Billable, PriceTable};
 
 /// ブロックの長さ（5時間）。
 pub(crate) const BLOCK_SECS: i64 = 5 * 60 * 60;
@@ -42,6 +58,8 @@ const FINISHED_KEPT: usize = 12;
 const MAX_DEPTH: usize = 4;
 /// 1回に読む大きさ。
 const CHUNK: usize = 1024 * 1024;
+/// 内訳に1行ずつ出すセッションの数。残りは「ほか」にまとめる。
+const SESSIONS_KEPT: usize = 15;
 
 /// 応答1つの使用。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +69,35 @@ pub(crate) struct UsageEntry {
     pub key: Option<u64>,
     pub model: Option<String>,
     pub tokens: ClaudeTokens,
+    /// Claude Code のセッションの ID（行の `sessionId`、なければ記録のファイルの名前）。
+    pub session: Option<String>,
+    /// キャッシュの書き込みのうち、1時間の分（記録が分けていなければ 0）。
+    pub cache_write_1h: i64,
+    /// 高速モードの応答。
+    pub fast: bool,
+    /// 記録にあった金額（10億分の1ドル）。
+    pub stored_cost_nano: Option<i64>,
+}
+
+impl UsageEntry {
+    /// 金額（10億分の1ドル）。記録の金額か、単価表から。単価が分からなければ `None`。
+    fn cost_nano(&self, prices: &PriceTable) -> Option<i64> {
+        if let Some(cost) = self.stored_cost_nano {
+            return Some(cost);
+        }
+        if self.tokens.total() == 0 {
+            return Some(0);
+        }
+        let usage = Billable {
+            input: self.tokens.input,
+            output: self.tokens.output,
+            cache_write_1h: self.cache_write_1h,
+            cache_write: self.tokens.cache_creation,
+            cache_read: self.tokens.cache_read,
+            fast: self.fast,
+        };
+        prices.cost_nano_usd(self.model.as_deref()?, &usage)
+    }
 }
 
 /// 記録1つの、読んだ位置と読んだ使用。
@@ -62,6 +109,7 @@ struct FileState {
 /// 会話の記録から利用枠の使用を数える。サービスに1つ持ち、読んだ位置を使い回す。
 pub(crate) struct ClaudeUsageReader {
     roots: Vec<PathBuf>,
+    prices: PriceTable,
     files: Mutex<HashMap<PathBuf, FileState>>,
 }
 
@@ -70,8 +118,15 @@ impl ClaudeUsageReader {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
+            prices: PriceTable::default(),
             files: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 金額に使う単価表を替える。
+    pub fn with_prices(mut self, prices: PriceTable) -> Self {
+        self.prices = prices;
+        self
     }
 
     /// 環境変数（`CLAUDE_CONFIG_DIR` と `HOME`）から置き場を決める。
@@ -82,7 +137,8 @@ impl ClaudeUsageReader {
     }
 
     /// いまの使用を数える。置き場が1つもなければ `None`（Claude Code を使っていない PC）。
-    pub fn usage(&self, now: Timestamp) -> Option<ClaudeUsage> {
+    /// `sessions` は Deck のセッション（内訳に名前・企画・Track を付ける）。
+    pub fn usage(&self, now: Timestamp, sessions: &[SessionInfo]) -> Option<ClaudeUsage> {
         let roots: Vec<&PathBuf> = self.roots.iter().filter(|root| root.is_dir()).collect();
         if roots.is_empty() {
             return None;
@@ -107,7 +163,7 @@ impl ClaudeUsageReader {
             state.entries.retain(|entry| entry.at >= since);
         }
         let entries: Vec<&UsageEntry> = files.values().flat_map(|state| &state.entries).collect();
-        Some(summarize(entries, now, since))
+        Some(summarize(entries, now, since, &self.prices, sessions))
     }
 }
 
@@ -184,7 +240,10 @@ fn read_new_lines(path: &Path, state: &mut FileState) {
             continue;
         };
         for line in pending[..last_newline].split(|byte| *byte == b'\n') {
-            if let Some(entry) = parse_line(line) {
+            if let Some(mut entry) = parse_line(line) {
+                if entry.session.is_none() {
+                    entry.session = session_of(path);
+                }
                 state.entries.push(entry);
             }
         }
@@ -194,11 +253,27 @@ fn read_new_lines(path: &Path, state: &mut FileState) {
     state.read_to = offset;
 }
 
+/// 記録のファイルから、セッションの ID を決める（`<セッション>.jsonl`、サブエージェントは
+/// `<セッション>/subagents/<名前>.jsonl`）。
+fn session_of(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    let name = if parent.file_name().is_some_and(|name| name == "subagents") {
+        parent.parent()?.file_name()?
+    } else {
+        path.file_stem()?
+    };
+    name.to_str().map(str::to_owned)
+}
+
 #[derive(Deserialize)]
 struct Line {
     timestamp: Option<String>,
     #[serde(rename = "requestId")]
     request_id: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(rename = "costUSD")]
+    cost_usd: Option<f64>,
     message: Option<Message>,
 }
 
@@ -215,6 +290,13 @@ struct RawUsage {
     output_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
+    speed: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_1h_input_tokens: Option<u64>,
 }
 
 /// 記録の1行から使用を読む。使用のない行や読めない行は `None`。
@@ -243,6 +325,7 @@ pub(crate) fn parse_line(line: &[u8]) -> Option<UsageEntry> {
         _ => None,
     };
     let count = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    let cache_creation = count(usage.cache_creation_input_tokens.unwrap_or(0));
     Some(UsageEntry {
         at,
         key,
@@ -250,9 +333,20 @@ pub(crate) fn parse_line(line: &[u8]) -> Option<UsageEntry> {
         tokens: ClaudeTokens {
             input: count(input),
             output: count(output),
-            cache_creation: count(usage.cache_creation_input_tokens.unwrap_or(0)),
+            cache_creation,
             cache_read: count(usage.cache_read_input_tokens.unwrap_or(0)),
         },
+        session: parsed.session_id.filter(|id| !id.is_empty()),
+        cache_write_1h: usage
+            .cache_creation
+            .and_then(|split| split.ephemeral_1h_input_tokens)
+            .map_or(0, count)
+            .min(cache_creation),
+        fast: usage.speed.as_deref() == Some("fast"),
+        stored_cost_nano: parsed
+            .cost_usd
+            .filter(|cost| cost.is_finite() && *cost >= 0.0)
+            .map(|cost| (cost * 1e9).round() as i64),
     })
 }
 
@@ -263,10 +357,17 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// 読んだ使用をブロックに分けてまとめる。
-pub(crate) fn summarize(mut entries: Vec<&UsageEntry>, now: Timestamp, since: i64) -> ClaudeUsage {
+pub(crate) fn summarize(
+    mut entries: Vec<&UsageEntry>,
+    now: Timestamp,
+    since: i64,
+    prices: &PriceTable,
+    sessions: &[SessionInfo],
+) -> ClaudeUsage {
     entries.sort_by_key(|entry| entry.at);
     let mut seen = HashSet::new();
     entries.retain(|entry| entry.at >= since && entry.key.is_none_or(|key| seen.insert(key)));
+    let range = breakdown(&entries, prices, sessions);
 
     let mut blocks: Vec<Building> = Vec::new();
     for entry in entries {
@@ -289,9 +390,9 @@ pub(crate) fn summarize(mut entries: Vec<&UsageEntry>, now: Timestamp, since: i6
     let mut current_block = None;
     for (index, block) in blocks.into_iter().enumerate() {
         if Some(index) == current {
-            current_block = Some(block.finish(Some(now_secs)));
+            current_block = Some(block.finish(Some(now_secs), prices, sessions));
         } else {
-            finished.push(block.finish(None));
+            finished.push(block.finish(None, prices, sessions));
         }
     }
     let largest_finished_tokens = finished.iter().map(|block| block.tokens.total()).max();
@@ -302,62 +403,215 @@ pub(crate) fn summarize(mut entries: Vec<&UsageEntry>, now: Timestamp, since: i6
         current: current_block,
         finished,
         largest_finished_tokens,
+        range,
+    }
+}
+
+/// 10億分の1ドルを 100万分の1ドルに丸める。
+fn micro(nano: i64) -> i64 {
+    nano.saturating_add(500) / 1000
+}
+
+/// 合計の途中の値。
+#[derive(Default)]
+struct Tally {
+    tokens: ClaudeTokens,
+    cost_nano: i64,
+    requests: u32,
+    unpriced: u32,
+}
+
+impl Tally {
+    fn push(&mut self, entry: &UsageEntry, cost_nano: Option<i64>) {
+        self.tokens.add(&entry.tokens);
+        self.requests = self.requests.saturating_add(1);
+        match cost_nano {
+            Some(cost) => self.cost_nano = self.cost_nano.saturating_add(cost),
+            None => self.unpriced = self.unpriced.saturating_add(1),
+        }
+    }
+
+    fn merge(&mut self, other: &Tally) {
+        self.tokens.add(&other.tokens);
+        self.cost_nano = self.cost_nano.saturating_add(other.cost_nano);
+        self.requests = self.requests.saturating_add(other.requests);
+        self.unpriced = self.unpriced.saturating_add(other.unpriced);
+    }
+
+    fn share(&self, kind: ClaudeUsageShareKind, label: String) -> ClaudeUsageShare {
+        ClaudeUsageShare {
+            kind,
+            label,
+            session: None,
+            project: None,
+            track: None,
+            tokens: self.tokens,
+            cost_micro_usd: micro(self.cost_nano),
+            requests: self.requests,
+            unpriced_requests: self.unpriced,
+        }
+    }
+}
+
+/// 金額の多い順（同じならトークンの多い順、名前の順）に並べる。
+fn sort_shares(shares: &mut [ClaudeUsageShare]) {
+    shares.sort_by(|a, b| {
+        b.cost_micro_usd
+            .cmp(&a.cost_micro_usd)
+            .then_with(|| b.tokens.total().cmp(&a.tokens.total()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+}
+
+/// 使用の合計と、モデルごと・セッションごとの内訳。
+fn breakdown(
+    entries: &[&UsageEntry],
+    prices: &PriceTable,
+    sessions: &[SessionInfo],
+) -> ClaudeUsageBreakdown {
+    let deck: HashMap<&str, &SessionInfo> = sessions
+        .iter()
+        .map(|session| (session.id.0.as_str(), session))
+        .collect();
+    let mut total = Tally::default();
+    let mut models: HashMap<Option<&str>, Tally> = HashMap::new();
+    let mut by_deck_session: HashMap<&str, Tally> = HashMap::new();
+    let mut outside = Tally::default();
+    for entry in entries {
+        let cost = entry.cost_nano(prices);
+        total.push(entry, cost);
+        models
+            .entry(entry.model.as_deref())
+            .or_default()
+            .push(entry, cost);
+        match entry
+            .session
+            .as_deref()
+            .and_then(|id| deck.get_key_value(id))
+        {
+            Some((id, _)) => by_deck_session.entry(id).or_default().push(entry, cost),
+            None => outside.push(entry, cost),
+        }
+    }
+
+    let mut by_model: Vec<ClaudeUsageShare> = models
+        .into_iter()
+        .map(|(model, tally)| {
+            let label = model.unwrap_or("（モデル不明）").to_owned();
+            tally.share(ClaudeUsageShareKind::Model, label)
+        })
+        .collect();
+    sort_shares(&mut by_model);
+
+    let mut deck_sessions: Vec<(&str, Tally)> = by_deck_session.into_iter().collect();
+    deck_sessions.sort_by(|(a_id, a), (b_id, b)| {
+        b.cost_nano
+            .cmp(&a.cost_nano)
+            .then_with(|| b.tokens.total().cmp(&a.tokens.total()))
+            .then_with(|| a_id.cmp(b_id))
+    });
+    let rest = deck_sessions.split_off(deck_sessions.len().min(SESSIONS_KEPT));
+    let mut by_session: Vec<ClaudeUsageShare> = deck_sessions
+        .into_iter()
+        .map(|(id, tally)| {
+            let info = deck[id];
+            ClaudeUsageShare {
+                session: Some(SessionId(id.to_owned())),
+                project: info.project.clone(),
+                track: info.track.clone(),
+                ..tally.share(ClaudeUsageShareKind::Session, info.label.clone())
+            }
+        })
+        .collect();
+    if !rest.is_empty() {
+        let mut tally = Tally::default();
+        for (_, share) in &rest {
+            tally.merge(share);
+        }
+        by_session.push(tally.share(
+            ClaudeUsageShareKind::Rest,
+            format!("ほかの {} セッション", rest.len()),
+        ));
+    }
+    if outside.requests > 0 {
+        // 「Deck の外」は並びの最後に置く（Deck のセッションを先に見せる）。
+        by_session.push(outside.share(ClaudeUsageShareKind::Outside, "Deck の外".to_owned()));
+    }
+
+    ClaudeUsageBreakdown {
+        tokens: total.tokens,
+        cost_micro_usd: micro(total.cost_nano),
+        requests: total.requests,
+        unpriced_requests: total.unpriced,
+        by_model,
+        by_session,
     }
 }
 
 /// 組み立て中のブロック。
-struct Building {
+struct Building<'a> {
     start: i64,
     first: i64,
     last: i64,
-    tokens: ClaudeTokens,
-    requests: u32,
-    models: BTreeSet<String>,
+    entries: Vec<&'a UsageEntry>,
 }
 
-impl Building {
-    fn new(entry: &UsageEntry) -> Self {
+impl<'a> Building<'a> {
+    fn new(entry: &'a UsageEntry) -> Self {
         let mut block = Self {
             start: entry.at - entry.at.rem_euclid(3600),
             first: entry.at,
             last: entry.at,
-            tokens: ClaudeTokens::default(),
-            requests: 0,
-            models: BTreeSet::new(),
+            entries: Vec::new(),
         };
         block.push(entry);
         block
     }
 
-    fn push(&mut self, entry: &UsageEntry) {
+    fn push(&mut self, entry: &'a UsageEntry) {
         self.last = entry.at;
-        self.tokens.add(&entry.tokens);
-        self.requests = self.requests.saturating_add(1);
-        if let Some(model) = &entry.model {
-            self.models.insert(model.clone());
-        }
+        self.entries.push(entry);
     }
 
-    /// 仕上げる。いまのブロックは `now` を渡し、使う速さと見込みを入れる。
-    fn finish(self, now: Option<i64>) -> ClaudeUsageBlock {
+    /// 仕上げる。いまのブロックは `now` を渡し、使う速さと見込みと内訳を入れる。
+    fn finish(
+        self,
+        now: Option<i64>,
+        prices: &PriceTable,
+        sessions: &[SessionInfo],
+    ) -> ClaudeUsageBlock {
         let end = self.start + BLOCK_SECS;
-        let total = self.tokens.total();
+        let mut tally = Tally::default();
+        let mut models = BTreeSet::new();
+        for entry in &self.entries {
+            tally.push(entry, entry.cost_nano(prices));
+            if let Some(model) = &entry.model {
+                models.insert(model.clone());
+            }
+        }
+        let total = tally.tokens.total();
         let elapsed_minutes = (self.last - self.first) / 60;
         let rate = now
             .filter(|_| elapsed_minutes > 0)
-            .map(|now| (total / elapsed_minutes, (end - now).max(0) / 60));
+            .map(|now| (elapsed_minutes, (end - now).max(0) / 60));
+        let projected = |value: i64| {
+            rate.map(|(elapsed, left)| value.saturating_add((value / elapsed).saturating_mul(left)))
+        };
+        let breakdown = now.map(|_| breakdown(&self.entries, prices, sessions));
         ClaudeUsageBlock {
             started_at: timestamp(self.start),
             ends_at: timestamp(end),
             first_used_at: timestamp(self.first),
             last_used_at: timestamp(self.last),
-            tokens: self.tokens,
-            requests: self.requests,
-            models: self.models.into_iter().collect(),
-            tokens_per_minute: rate.map(|(per_minute, _)| per_minute),
-            projected_tokens: rate.map(|(per_minute, minutes_left)| {
-                total.saturating_add(per_minute.saturating_mul(minutes_left))
-            }),
+            requests: tally.requests,
+            models: models.into_iter().collect(),
+            tokens_per_minute: rate.map(|(elapsed, _)| total / elapsed),
+            projected_tokens: projected(total),
+            cost_micro_usd: micro(tally.cost_nano),
+            projected_cost_micro_usd: projected(tally.cost_nano).map(micro),
+            unpriced_requests: tally.unpriced,
+            breakdown,
+            tokens: tally.tokens,
         }
     }
 }
@@ -391,7 +645,15 @@ mod tests {
                 input: total_input,
                 ..ClaudeTokens::default()
             },
+            session: None,
+            cache_write_1h: 0,
+            fast: false,
+            stored_cost_nano: None,
         }
+    }
+
+    fn count(entries: Vec<&UsageEntry>, now: Timestamp, since: i64) -> ClaudeUsage {
+        summarize(entries, now, since, &PriceTable::default(), &[])
     }
 
     #[test]
@@ -427,7 +689,7 @@ mod tests {
             entry(base + 11 * hour + 60, 80), // 前の使用から5時間あいた：3つ目（base+11h から）
             entry(base + 11 * hour + 31 * 60, 160),
         ];
-        let usage = summarize(
+        let usage = count(
             entries.iter().collect(),
             at(base + 12 * hour),
             base - 24 * hour,
@@ -453,11 +715,11 @@ mod tests {
     fn no_current_block_after_five_quiet_hours() {
         let base = 2_000 * 3600;
         let entries = [entry(base, 10)];
-        let usage = summarize(entries.iter().collect(), at(base + 5 * 3600 + 1), 0);
+        let usage = count(entries.iter().collect(), at(base + 5 * 3600 + 1), 0);
         assert!(usage.current.is_none());
         assert_eq!(usage.finished.len(), 1);
         // 使用が1回だけなら速さは出さない。
-        let usage = summarize(entries.iter().collect(), at(base + 60), 0);
+        let usage = count(entries.iter().collect(), at(base + 60), 0);
         assert_eq!(usage.current.unwrap().tokens_per_minute, None);
     }
 
@@ -467,8 +729,187 @@ mod tests {
         first.key = Some(1);
         let copy = first.clone();
         let old = entry(100, 99);
-        let usage = summarize(vec![&first, &copy, &old], at(6_000), 1_000);
+        let usage = count(vec![&first, &copy, &old], at(6_000), 1_000);
         assert_eq!(usage.current.unwrap().tokens.total(), 10);
+    }
+
+    #[test]
+    fn reads_cost_fields_and_session() {
+        let line = br#"{"timestamp":"2026-12-13T03:10:20Z","sessionId":"s-1","costUSD":0.0125,"message":{"id":"a","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":2,"cache_creation_input_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"speed":"fast"}}}"#;
+        let entry = parse_line(line).unwrap();
+        assert_eq!(entry.session.as_deref(), Some("s-1"));
+        assert_eq!(entry.cache_write_1h, 20);
+        assert!(entry.fast);
+        assert_eq!(entry.stored_cost_nano, Some(12_500_000));
+        // 記録に金額があればそれを使う。
+        assert_eq!(entry.cost_nano(&PriceTable::default()), Some(12_500_000));
+        let plain = parse_line(line_for("claude-opus-5-5").as_bytes()).unwrap();
+        assert_eq!(plain.session, None);
+        assert!(!plain.fast);
+        assert_eq!(plain.cache_write_1h, 0);
+        // 100 × $4 + 20 × $20 + 5 × $5 + 7 × $0.2（100万トークンあたり）。
+        assert_eq!(
+            plain.cost_nano(&PriceTable::default()),
+            Some(400_000 + 400_000 + 25_000 + 1_400)
+        );
+        let unknown = parse_line(line_for("claude-unknown-9").as_bytes()).unwrap();
+        assert_eq!(unknown.cost_nano(&PriceTable::default()), None);
+
+        assert_eq!(
+            session_of(Path::new("/p/-work/abc.jsonl")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            session_of(Path::new("/p/-work/abc/subagents/agent-1.jsonl")).as_deref(),
+            Some("abc")
+        );
+    }
+
+    fn line_for(model: &str) -> String {
+        line("2026-12-13T03:10:20Z", "m1", "r1", 100, 20).replace("claude-opus", model)
+    }
+
+    fn priced(at: i64, model: &str, session: Option<&str>, output: i64) -> UsageEntry {
+        UsageEntry {
+            model: Some(model.into()),
+            session: session.map(str::to_owned),
+            tokens: ClaudeTokens {
+                output,
+                ..ClaudeTokens::default()
+            },
+            ..entry(at, 0)
+        }
+    }
+
+    fn deck_session(id: &str, track: Option<&str>) -> SessionInfo {
+        SessionInfo {
+            id: SessionId(id.into()),
+            pid: None,
+            role: None,
+            state: deck_api::SessionState::Working,
+            label: format!("名前-{id}"),
+            project: Some(deck_api::ProjectId("p".into())),
+            track: track.map(|track| deck_api::TrackId(track.into())),
+            remote_host: None,
+        }
+    }
+
+    #[test]
+    fn costs_blocks_and_breaks_down_by_model_and_session() {
+        let base = 3_000 * 3600;
+        // 出力 100万トークン：Opus 5.5 は $20、Sonnet 5.5 は $10。
+        let entries = [
+            priced(base, "claude-opus-5-5", Some("deck-a"), 1_000_000),
+            priced(base + 600, "claude-sonnet-5-5", Some("deck-a"), 1_000_000),
+            priced(base + 1200, "claude-opus-5-5", Some("deck-b"), 2_000_000),
+            priced(base + 1800, "claude-opus-5-5", Some("other"), 1_000_000),
+            priced(base + 2400, "claude-unknown-9", None, 500),
+        ];
+        let sessions = [
+            deck_session("deck-a", Some("t1")),
+            deck_session("deck-b", None),
+        ];
+        let usage = summarize(
+            entries.iter().collect(),
+            at(base + 3600),
+            0,
+            &PriceTable::default(),
+            &sessions,
+        );
+        let current = usage.current.unwrap();
+        assert_eq!(current.cost_micro_usd, 90_000_000);
+        assert_eq!(current.unpriced_requests, 1);
+        // 40分で $90 → 1分あたり $2.25。残りは4時間（240分）。
+        assert_eq!(
+            current.projected_cost_micro_usd,
+            Some(90_000_000 + 2_250_000 * 240)
+        );
+        let breakdown = current.breakdown.unwrap();
+        assert_eq!(breakdown, usage.range);
+        assert_eq!(breakdown.cost_micro_usd, 90_000_000);
+        assert_eq!(breakdown.requests, 5);
+        let models: Vec<_> = breakdown
+            .by_model
+            .iter()
+            .map(|share| {
+                (
+                    share.label.as_str(),
+                    share.cost_micro_usd,
+                    share.unpriced_requests,
+                )
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec![
+                ("claude-opus-5-5", 80_000_000, 0),
+                ("claude-sonnet-5-5", 10_000_000, 0),
+                ("claude-unknown-9", 0, 1),
+            ]
+        );
+        let rows: Vec<_> = breakdown
+            .by_session
+            .iter()
+            .map(|share| (share.kind, share.label.as_str(), share.cost_micro_usd))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (ClaudeUsageShareKind::Session, "名前-deck-b", 40_000_000),
+                (ClaudeUsageShareKind::Session, "名前-deck-a", 30_000_000),
+                (ClaudeUsageShareKind::Outside, "Deck の外", 20_000_000),
+            ]
+        );
+        let first = &breakdown.by_session[1];
+        assert_eq!(first.session, Some(SessionId("deck-a".into())));
+        assert_eq!(first.track, Some(deck_api::TrackId("t1".into())));
+        assert_eq!(first.project, Some(deck_api::ProjectId("p".into())));
+        assert_eq!(breakdown.by_session[2].unpriced_requests, 1);
+    }
+
+    #[test]
+    fn folds_many_sessions_into_a_rest_row() {
+        let base = 4_000 * 3600;
+        let entries: Vec<UsageEntry> = (0..SESSIONS_KEPT + 3)
+            .map(|n| {
+                priced(
+                    base + n as i64,
+                    "claude-opus-5-5",
+                    Some(&format!("s{n}")),
+                    1_000 * (n as i64 + 1),
+                )
+            })
+            .collect();
+        let sessions: Vec<SessionInfo> = (0..SESSIONS_KEPT + 3)
+            .map(|n| deck_session(&format!("s{n}"), None))
+            .collect();
+        let usage = summarize(
+            entries.iter().collect(),
+            at(base + 60),
+            0,
+            &PriceTable::default(),
+            &sessions,
+        );
+        let rows = &usage.range.by_session;
+        assert_eq!(rows.len(), SESSIONS_KEPT + 1);
+        assert_eq!(rows[0].label, format!("名前-s{}", SESSIONS_KEPT + 2));
+        let rest = rows.last().unwrap();
+        assert_eq!(rest.kind, ClaudeUsageShareKind::Rest);
+        assert_eq!(rest.label, "ほかの 3 セッション");
+        assert_eq!(rest.requests, 3);
+        // s0〜s2：出力 1000+2000+3000 トークン × $20。
+        assert_eq!(rest.cost_micro_usd, 120_000);
+        // 終わったブロックには内訳を入れない。
+        let later = summarize(
+            entries.iter().collect(),
+            at(base + 6 * 3600),
+            0,
+            &PriceTable::default(),
+            &sessions,
+        );
+        assert!(later.current.is_none());
+        assert_eq!(later.finished[0].breakdown, None);
+        assert_eq!(later.finished[0].cost_micro_usd, usage.range.cost_micro_usd);
     }
 
     #[test]
@@ -524,22 +965,22 @@ mod tests {
         fs::write(project.join("notes.txt"), "\"usage\"").unwrap();
 
         let reader = ClaudeUsageReader::new(vec![root.clone(), dir.path().join("missing")]);
-        let usage = reader.usage(now).unwrap();
+        let usage = reader.usage(now, &[]).unwrap();
         // 100+5+7 と 50+5+7。
         assert_eq!(usage.current.unwrap().tokens.total(), 112 + 62);
 
         // 書きかけの行の続きを書き足すと、その分だけ増える。
         writeln!(file, "{}", &late[40..]).unwrap();
         drop(file);
-        let usage = reader.usage(now).unwrap();
+        let usage = reader.usage(now, &[]).unwrap();
         assert_eq!(usage.current.unwrap().tokens.total(), 112 + 62 + 1012);
 
         // 縮んだ記録は読み直す（m1 は別の記録に残っている）。
         fs::write(&log, format!("{}\n", line(&ago(50), "m9", "r9", 1, 0))).unwrap();
-        let usage = reader.usage(now).unwrap();
+        let usage = reader.usage(now, &[]).unwrap();
         assert_eq!(usage.current.unwrap().tokens.total(), 112 + 62 + 13);
 
         let empty = ClaudeUsageReader::new(vec![dir.path().join("missing")]);
-        assert!(empty.usage(now).is_none());
+        assert!(empty.usage(now, &[]).is_none());
     }
 }
