@@ -371,6 +371,13 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(read_only, ["deck_state", "deck_work", "read_session"]);
+    // 問いは Markdown で書けて、コマンドはコードの囲みに書く（dot の指示文と同じ）。
+    let ask = tools.iter().find(|t| t["name"] == "ask_user").unwrap();
+    let question = ask["inputSchema"]["properties"]["question"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(question.contains("Markdown"), "{question}");
+    assert!(question.contains("コードの囲み（```）"), "{question}");
 
     let before = h.state().await.rev;
     let (is_error, text) = tool(&app, "global", "deck_state", serde_json::json!({})).await;

@@ -421,6 +421,10 @@ fn post_to_gateway_tool() -> Value {
     })
 }
 
+/// `ask_user` の `question` の説明（dot とクラウドの作業で同じ）。Web の判断待ちは Markdown で描き、
+/// Swift のアプリはまだ平文で出す。
+pub(crate) const ASK_QUESTION_DESCRIPTION: &str = "問い（1つ）。Markdown で書ける。短い理由と、「？」で終わる1行の質問を入れる。コマンドや設定の値はコードの囲み（```）に書き、囲みを読めなくても問いが分かるよう、囲みの外にも要点（何をするか、どれを選ぶか）を書く";
+
 /// `ask_user` の説明。
 fn ask_user_tool() -> Value {
     let mut tool = json!({
@@ -429,7 +433,7 @@ fn ask_user_tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "question": { "type": "string", "description": "問い（1つ）。短い理由と、「？」で終わる1行の質問を書く" },
+                "question": { "type": "string", "description": ASK_QUESTION_DESCRIPTION },
                 "options": { "type": "array", "items": { "type": "string" }, "description": "選択肢（2〜6個）。省くと自由に答える問いになる" },
                 "multi_select": { "type": "boolean", "description": "複数を選べるか" },
                 "recommended": { "type": "integer", "description": "推す選択肢の添字（0から）。options を渡すときは付け、省くときは付けない" },
