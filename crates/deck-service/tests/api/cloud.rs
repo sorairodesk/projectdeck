@@ -922,6 +922,7 @@ async fn board_and_track_tokens_do_not_cross() {
             "board_issue_create",
             "board_issue_update",
             "board_issue_comment",
+            "board_idea_review",
         ]
     );
     let track_tools = tool_names(&b.app, &b.track).await;
@@ -1363,4 +1364,59 @@ async fn cloud_asks_carry_a_deadline_and_a_premise_and_replace_only_their_own() 
     assert_eq!(new["status"], "answered");
     assert_eq!(new["resolution"], "expired");
     assert_eq!(new["answer"]["chosen"], serde_json::json!(["はい"]));
+}
+
+/// クラウドのエージェントは、Idea の精査を専用の道具で書く。目印は Deck が作り、ふつうのコメントで
+/// 目印（保留・見送りも）を書くことはできない（#163）。
+#[tokio::test]
+async fn board_agents_write_idea_reviews_only_through_the_review_tool() {
+    let h = harness();
+    let b = board(&h, 30, 10).await;
+    let (failed, reviewed) = cloud_tool(
+        &b.app,
+        &b.board,
+        "board_idea_review",
+        serde_json::json!({ "number": 1, "recommend": "decline", "text": "重複。#3 にまとめる", "by": "muse" }),
+    )
+    .await;
+    assert!(!failed, "{reviewed}");
+    assert_eq!(reviewed["status"], "reviewed");
+    let body = {
+        let state = b.gh.0.lock().unwrap();
+        let call = state.calls.last().unwrap();
+        call.iter()
+            .find_map(|a| a.strip_prefix("body="))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        body,
+        "<!-- deck-idea-review: decline by=muse -->\n\n重複。#3 にまとめる"
+    );
+    let calls = b.gh.0.lock().unwrap().calls.len();
+    for arguments in [
+        serde_json::json!({ "number": 1, "recommend": "maybe", "text": "x" }),
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": " " }),
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": "x", "by": "dot" }),
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": "x", "by": "a b" }),
+    ] {
+        let (failed, _) =
+            cloud_tool(&b.app, &b.board, "board_idea_review", arguments.clone()).await;
+        assert!(failed, "{arguments}");
+    }
+    for body in [
+        "<!-- deck-idea-hold: until=2027-01-01T00:00:00Z -->",
+        " <!-- deck-idea-decline -->\n理由",
+        "<!-- deck-idea-review: adopt -->",
+    ] {
+        let (failed, message) = cloud_tool(
+            &b.app,
+            &b.board,
+            "board_issue_comment",
+            serde_json::json!({ "number": 1, "body": body }),
+        )
+        .await;
+        assert!(failed, "{body}: {message}");
+    }
+    assert_eq!(b.gh.0.lock().unwrap().calls.len(), calls);
 }

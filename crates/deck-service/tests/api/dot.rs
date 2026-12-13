@@ -359,6 +359,7 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
             "send_to_session",
             "read_session",
             "create_issue",
+            "review_idea",
             "ask_user",
             "supersede_asks",
             "request_go_ahead",
@@ -3948,4 +3949,49 @@ async fn the_bot_cannot_bring_back_a_declined_issue() {
     let (is_error, text) = tool(&app, "project-p", "create_track", dot_new_track("T", 9)).await;
     assert!(is_error && text.contains("見送った"), "{text}");
     assert_eq!(h.state().await.tracks, before.tracks);
+}
+
+/// bot は Idea の Track の Issue に精査を書ける。承認は Issue 化と同じ設定で、Idea の列でない Track には
+/// 書かない（#163）。
+#[tokio::test]
+async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let arguments = serde_json::json!({
+        "track": track, "recommend": "adopt", "text": " 良い点: 早い\n勧めの理由: 小さい ",
+    });
+    let reply = written(&app, "review_idea", arguments.clone()).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    assert!(h.github.state().comments.is_empty(), "承認までは書かない");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let ask = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap()
+        .ask;
+    assert!(ask.contains("精査（勧め: 採用）"), "{ask}");
+    let _: AttentionItem = read(answer(&h, &id, allow(), "a").await).await;
+    let comments = h.github.state().comments.clone();
+    assert_eq!(
+        comments,
+        [(
+            "repos/o/r/issues/1/comments".to_string(),
+            "<!-- deck-idea-review: adopt by=dot -->\n\n良い点: 早い\n勧めの理由: 小さい"
+                .to_string()
+        )]
+    );
+
+    for bad in [
+        serde_json::json!({ "track": track, "recommend": "maybe", "text": "x" }),
+        serde_json::json!({ "track": track, "recommend": "adopt", "text": "  " }),
+    ] {
+        let (is_error, _) = tool(&app, "project-p", "review_idea", bad).await;
+        assert!(is_error);
+    }
+    adopt(&h, &track, "adopt").await;
+    let (is_error, text) = tool(&app, "project-p", "review_idea", arguments).await;
+    assert!(is_error && text.contains("Idea の列にない"), "{text}");
 }

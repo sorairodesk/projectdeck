@@ -224,6 +224,25 @@ impl IdeaMarker {
     }
 }
 
+/// コメントの最初の行が、Deck の Idea の目印（`<!-- deck-idea…`）に見えるか。読めない形でも、目印に
+/// 似ていれば `true`。精査を書く AI のふつうのコメントの道具は、これに当たる本文を断る（保留や見送りを
+/// AI が書けないように。精査は専用の道具で書き、目印は Deck が作る）。
+pub fn looks_like_idea_marker(comment: &str) -> bool {
+    comment
+        .lines()
+        .next()
+        .is_some_and(|line| line.trim().starts_with("<!-- deck-idea"))
+}
+
+/// AI の精査のコメントの本文。1行目に Deck が作った目印、空行のあとに精査の本文。
+pub fn idea_review_comment(recommend: IdeaRecommendation, by: &str, text: &str) -> String {
+    let marker = IdeaMarker::Review {
+        recommend,
+        by: Some(by.to_string()),
+    };
+    format!("{}\n\n{}", marker.to_line(), text.trim())
+}
+
 /// 目印の行を除いた本文。
 pub fn idea_comment_text(comment: &str) -> &str {
     match comment.split_once('\n') {
@@ -296,5 +315,25 @@ mod tests {
         };
         assert!(hold.is_active(at("2027-01-14T23:59:59Z")));
         assert!(!hold.is_active(at("2027-01-15T00:00:00Z")));
+    }
+
+    #[test]
+    fn a_review_comment_reads_back_and_lookalikes_are_caught() {
+        let body = idea_review_comment(IdeaRecommendation::Hold, "muse", " 良い点\n悪い点 ");
+        assert_eq!(
+            IdeaMarker::parse(&body),
+            Some(IdeaMarker::Review {
+                recommend: IdeaRecommendation::Hold,
+                by: Some("muse".into()),
+            })
+        );
+        assert_eq!(idea_comment_text(&body), "良い点\n悪い点");
+        assert!(looks_like_idea_marker(
+            "  <!-- deck-idea-hold: until=x -->\n理由"
+        ));
+        assert!(looks_like_idea_marker("<!-- deck-idea-decline -->"));
+        assert!(!looks_like_idea_marker(
+            "ふつうのコメント\n<!-- deck-idea-decline -->"
+        ));
     }
 }

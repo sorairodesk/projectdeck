@@ -68,6 +68,8 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 - 荒らされたときは、GitHub の「やり取りの制限」を手でかけます。
 - 外すときは、`outside_author` を見ている分岐（`tracks_from_works`、`dot_writes::check_links`、`board_sync::triage::plan`、`mcp.rs` の `untaken_outside`）を消せば、今までどおりすべての Issue から Track を作ります（保存の欄は残っていても前の版は読めます）。
 - Idea の精査と保留（#163）も同じ名義のコメントだけを読みます。目印（`<!-- deck-idea-review: … -->` など）を外の人のコメントに書かれても読みません。保留はそのあとに同じ名義のコメントが付けば解けますが、外の人のコメントでは解けません。
+  - クラウドのエージェントの掲示板の道具も、bot の Deck の道具も、Deck の名義で書きます。精査は専用の道具（`board_idea_review`、`review_idea`）で書き、目印は Deck が作ります。掲示板のふつうのコメント（`board_issue_comment`）は、目印で始まる本文を断ります。保留と見送りの目印を書けるのは、利用者の Deck の操作だけです。
+  - 作業のセッションと見直しの Claude は、手元の `gh` で同じ名義のコメントを書けるので、目印も書けてしまいます。指示で書かないように決めていますが、仕組みでは止めていません。
 - 残っていること: 外の人の fork から出た PR が `Fixes #12` で Deck の Issue を指すと、その Track に自動でつながります（外部 PR の扱いは別に決める）。今はリポジトリが公開か非公開かを見ず、どちらにも効かせています。
 
 ## GitHub Actions

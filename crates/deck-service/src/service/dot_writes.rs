@@ -97,6 +97,15 @@ pub(super) enum DotWrite {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track: Option<TrackId>,
     },
+    /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
+    /// 見送りは利用者が決める。
+    ReviewIdea {
+        project: ProjectId,
+        track: TrackId,
+        issues: Vec<GitHubItem>,
+        recommend: IdeaRecommendation,
+        text: String,
+    },
 }
 
 impl DotWrite {
@@ -110,7 +119,9 @@ impl DotWrite {
             DotWrite::MoveTrack { .. } => DotWriteKind::MoveTrack.risk(),
             DotWrite::StartSession { .. } => DotWriteKind::StartSession.risk(),
             DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
-            DotWrite::EnqueuePr { .. } | DotWrite::CreateIssue { .. } => RiskTier::Irreversible,
+            DotWrite::EnqueuePr { .. }
+            | DotWrite::CreateIssue { .. }
+            | DotWrite::ReviewIdea { .. } => RiskTier::Irreversible,
         }
     }
 
@@ -215,6 +226,17 @@ struct CreateIssueArgs {
     idea: Option<IdeaId>,
     track: Option<TrackId>,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewIdeaArgs {
+    track: TrackId,
+    recommend: IdeaRecommendation,
+    text: String,
+}
+
+/// 精査の本文の上限（文字数）。
+const MAX_REVIEW_CHARS: usize = 8000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -513,6 +535,7 @@ fn editable_fields(op: &str) -> &'static [&'static str] {
         "start_session" => &["prompt"],
         "send_message" => &["text"],
         "create_issue" => &["title", "body"],
+        "review_idea" => &["text"],
         _ => &[],
     }
 }
@@ -1065,6 +1088,69 @@ impl Service {
                     }),
                 })
             }
+            "review_idea" => {
+                let args: ReviewIdeaArgs = arguments(input)?;
+                let text = args.text.trim().to_string();
+                if text.is_empty() {
+                    return Err(invalid("text（精査の本文）を書く"));
+                }
+                if text.chars().count() > MAX_REVIEW_CHARS {
+                    return Err(invalid(format!("text は {MAX_REVIEW_CHARS} 文字まで")));
+                }
+                let track = open_track(&state, &args.track)?;
+                check_scope(scope, &track.project)?;
+                if track.column != Column::Idea {
+                    return Err(conflict(format!(
+                        "Track「{}」は Idea の列にないので、精査は書かない",
+                        track.title
+                    )));
+                }
+                // 見送った Issue と外の人の Issue には書かない。
+                let issues: Vec<GitHubItem> = track
+                    .links
+                    .iter()
+                    .filter_map(|link| match &link.item {
+                        TrackItem::Issue(item) => Some(item.clone()),
+                        _ => None,
+                    })
+                    .filter(|item| {
+                        state.works.iter().any(|w| {
+                            w.work.project == track.project
+                                && w.work.issue == item.number()
+                                && same_repo(&w.work.repo, item.repo())
+                                && w.outside_author.is_none()
+                                && !super::tracks::declined(w)
+                        })
+                    })
+                    .collect();
+                if issues.is_empty() {
+                    return Err(invalid(
+                        "この Track には精査を書ける Issue（取り込み済みで、見送っていないもの）がつながっていない",
+                    ));
+                }
+                let ask = format!(
+                    "bot が Track「{}」の Issue に精査（勧め: {}）を書こうとしています",
+                    track.title,
+                    match args.recommend {
+                        IdeaRecommendation::Adopt => "採用",
+                        IdeaRecommendation::Hold => "保留",
+                        IdeaRecommendation::Decline => "見送り",
+                    }
+                );
+                Ok(Resolved::Write {
+                    ask,
+                    gate: Gate::IdeaIssue,
+                    projects: Some(vec![track.project.clone()]),
+                    work: None,
+                    write: Box::new(DotWrite::ReviewIdea {
+                        project: track.project.clone(),
+                        track: track.id.clone(),
+                        issues,
+                        recommend: args.recommend,
+                        text,
+                    }),
+                })
+            }
             "enqueue_pr" => {
                 let args: EnqueueArgs = arguments(input)?;
                 let project = args
@@ -1398,6 +1484,7 @@ impl Service {
             DotWrite::StartSession { .. }
             | DotWrite::SendMessage { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReviewIdea { .. }
             | DotWrite::EnqueuePr { .. } => {
                 return Err(internal("Track を変える書き込みではない"));
             }
@@ -1486,6 +1573,32 @@ impl Service {
                 Ok(done(
                     json!({ "merge_queue_entry": entry.id, "state": entry.state }),
                 ))
+            }
+            DotWrite::ReviewIdea {
+                issues,
+                recommend,
+                text,
+                ..
+            } => {
+                // 精査は目印つきのコメント。読むのは次の取得（Issue の更新時刻が進むので読み直す）。
+                let body = deck_api::idea_review_comment(*recommend, "dot", text);
+                let mut comments = Vec::new();
+                for item in issues {
+                    let comment = self
+                        .issues
+                        .comment(item.repo(), item.number(), &body)
+                        .map_err(|error| {
+                            api_error(
+                                ApiErrorKind::Upstream,
+                                format!(
+                                    "{item} に精査を書けない（先に書けたのは {} 件）: {error}",
+                                    comments.len()
+                                ),
+                            )
+                        })?;
+                    comments.push(comment.url);
+                }
+                Ok(done(json!({ "comments": comments })))
             }
             DotWrite::CreateIssue {
                 project,
