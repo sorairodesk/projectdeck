@@ -286,10 +286,9 @@ pub trait AgentRuntime: Send {
     fn parked_sessions(&self) -> Vec<SessionId> {
         Vec::new()
     }
-    /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。
-    fn executor_name(&self) -> &'static str {
-        crate::ClaudeCodeExecutor::NAME
-    }
+    /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
+    /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
+    fn executor_name(&self) -> &'static str;
     /// このセッションに送ると、順番を待たずに処理が始まる。
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true

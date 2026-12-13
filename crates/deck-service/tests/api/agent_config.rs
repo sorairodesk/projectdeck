@@ -176,7 +176,7 @@ async fn work_sessions_are_told_which_skills_to_use() {
 }
 
 /// 起動の記録（#225）：実行役と主な設定のハッシュを、起動の応答とセッションの応答に出す。同じ設定で
-/// 起こし直しても増やさず、設定（ここではプラグインの commit）が変わったら追記する。
+/// 起こし直しても増やさず、設定（モデル、プラグインの commit）が変わったら追記する。
 #[tokio::test]
 async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
     let tmp = tempfile::tempdir().unwrap();
@@ -201,12 +201,15 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
         idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
         idle.role = Some(SessionRole::Work);
         idle.cwd = Some(work.path().display().to_string());
+        // CLI は起動のあとで、渡した別名を解いたモデルに書き換える。
+        idle.model = Some("claude-resolved-1".into());
         h.emit(vec![DeckEvent::SessionUpdated(idle)]);
         h.service.shutdown();
         let mut kept = session(&id.0, SessionState::Unknown);
         kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
         kept.role = Some(SessionRole::Work);
         kept.cwd = Some(work.path().display().to_string());
+        kept.model = Some("claude-resolved-1".into());
         h.emit(vec![DeckEvent::SessionUpdated(kept)]);
         let path = format!("/v2/sessions/{id}/messages");
         let _: SendOutcome = read(h.post(&path, &say("続き", &format!("r{round}"))).await).await;
@@ -215,14 +218,52 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
         shown.launches
     };
 
+    // 起こし直すときは CLI が解いたモデルを渡すので、別名で始めたセッションは最初の起こし直しで1つ増える。
+    let pinned = revive().await;
+    assert_eq!(last_start(&h).model.as_deref(), Some("claude-resolved-1"));
+    assert_eq!(pinned.len(), 2, "{pinned:?}");
+    assert_eq!(pinned[1].model.as_deref(), Some("claude-resolved-1"));
     // 同じ設定で起こし直しても、記録は増えない。
     let same = revive().await;
-    assert_eq!(same, std::slice::from_ref(&first));
+    assert_eq!(same, pinned);
     // プラグインの commit が変わると、設定のハッシュが変わって追記になる（上書きしない）。
     point(&dir, B);
     let changed = revive().await;
-    assert_eq!(changed.len(), 2, "{changed:?}");
-    assert_eq!(changed[0], first);
-    assert_eq!(changed[1].executor, "claude_code");
-    assert_ne!(changed[1].settings_hash, first.settings_hash);
+    assert_eq!(changed.len(), 3, "{changed:?}");
+    assert_eq!(changed[..2], pinned[..]);
+    assert_eq!(changed[2].executor, "claude_code");
+    assert_eq!(changed[2].model, pinned[1].model);
+    assert_ne!(changed[2].settings_hash, pinned[1].settings_hash);
+}
+
+/// 起こし直した作業セッションにも、作業用の worktree のポートの帯と DB 名を渡す（新しく起動したときと
+/// 同じ。渡さないと、起動の記録も設定が変わったことになる）。
+#[tokio::test]
+async fn revived_work_sessions_keep_their_worktree_slot_env() {
+    let h = harness();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(work.path().join(".git")).unwrap();
+    std::fs::write(
+        work.path().join(".git/deck-slot"),
+        "port=10010\ndb=w_ab12\n",
+    )
+    .unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    h.service.shutdown();
+    let mut kept = session(&id.0, SessionState::Unknown);
+    kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    kept.role = Some(SessionRole::Work);
+    kept.cwd = Some(work.path().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(kept)]);
+    let path = format!("/v2/sessions/{id}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("続き", "r1")).await).await;
+    let spec = last_start(&h);
+    assert_eq!(spec.start, StartFrom::Resume(id.clone()));
+    let env: Vec<(&str, &str)> = spec
+        .env
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert!(env.contains(&("DECK_PORT", "10010")), "{env:?}");
+    assert!(env.contains(&("DECK_DB_NAME", "w_ab12")), "{env:?}");
 }

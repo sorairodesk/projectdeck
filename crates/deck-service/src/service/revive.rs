@@ -114,6 +114,8 @@ impl Service {
         if spec.remote.is_none() {
             spec.env = self.gh_env_of_session(id);
         }
+        // 新しく起動したときと同じく、作業用の worktree のポートの帯と DB 名も渡す。
+        super::sessions::add_slot_env(&mut spec);
         // 起こし直すときも、その時点の current を渡す（前の起動と commit が変わることがある）。
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
         // 企画が選んだハーネスも、その時点の current で重ねる。読めなければ起こし直さない。

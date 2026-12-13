@@ -132,7 +132,7 @@ impl Service {
             generated_at: now,
             session: self.find_session(&inner, id)?,
             agent_configs: self.agent_configs_of(&inner, id)?,
-            launches: inner.store.launch_stamps(id)?,
+            launches: self.launches_of(&inner, id),
         })
     }
 
@@ -428,29 +428,21 @@ impl Service {
         }
     }
 
-    /// 起動の記録（実行役と主な設定、#225）を、そのセッションのいちばん新しい記録と違うときだけ足す
-    /// （同じ設定で起こし直すたびには増やさない）。記録に失敗しても、起動したセッションは止めない。
+    /// 起動の記録（実行役と主な設定、#225）を、そのセッションのいちばん新しい記録と違うときだけ足す。
     pub(super) fn note_launch(&self, id: &SessionId, stamp: LaunchStamp) {
-        let mut inner = lock(&self.inner);
-        let last = match inner.store.launch_stamps(id) {
-            Ok(stamps) => stamps.into_iter().last(),
-            Err(error) => {
-                eprintln!(
-                    "deck-service: セッション {} の起動の記録を読めない: {error}",
-                    id.0
-                );
-                return;
-            }
-        };
-        if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
-            return;
-        }
-        if let Err(error) = inner.store.add_launch_stamp(id, &stamp) {
+        append_launch(&mut lock(&self.inner), id, stamp);
+    }
+
+    /// セッションの起動の記録（起動の古い順）。出所の記録なので、読めなくてもセッションの応答は返す
+    /// （起動したばかりのプロセスを止めない）。
+    fn launches_of(&self, inner: &super::Inner, id: &SessionId) -> Vec<LaunchStamp> {
+        inner.store.launch_stamps(id).unwrap_or_else(|error| {
             eprintln!(
-                "deck-service: セッション {} の起動を記録できない: {error}",
+                "deck-service: セッション {} の起動の記録を読めない: {error}",
                 id.0
             );
-        }
+            Vec::new()
+        })
     }
 
     /// セッションの起動に使った AI の構成（起動の古い順）。
@@ -479,13 +471,7 @@ impl Service {
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
         }
-        // 作業用の worktree に記録したポートの帯と DB 名（#94、`workspace/slots.rs`）。
-        if spec.remote.is_none()
-            && spec.role == SessionRole::Work
-            && let Some(slot) = crate::workspace::slot_of(&spec.cwd)
-        {
-            spec.env.extend(slot.env());
-        }
+        add_slot_env(&mut spec);
         // チェックポイントへ戻している worktree では起こさない（fork は元と同じフォルダで動く）。
         if spec.remote.is_none() {
             self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
@@ -546,7 +532,7 @@ impl Service {
             generated_at: now,
             session: self.find_session(&inner, id)?,
             agent_configs: self.agent_configs_of(&inner, id)?,
-            launches: inner.store.launch_stamps(id)?,
+            launches: self.launches_of(&inner, id),
         })
     }
 
@@ -920,5 +906,40 @@ impl Service {
             Ok((binding, vec![event]))
         })?;
         Ok(binding)
+    }
+}
+
+/// 作業用の worktree に記録したポートの帯と DB 名（#94、`workspace/slots.rs`）を足す。新しく起動する
+/// ときも起こし直すときも同じに渡す。
+pub(super) fn add_slot_env(spec: &mut LaunchSpec) {
+    if spec.remote.is_none()
+        && spec.role == SessionRole::Work
+        && let Some(slot) = crate::workspace::slot_of(&spec.cwd)
+    {
+        spec.env.extend(slot.env());
+    }
+}
+
+/// 起動の記録（実行役と主な設定、#225）を、そのセッションのいちばん新しい記録と違うときだけ足す
+/// （同じ設定で起こし直すたびには増やさない）。記録に失敗しても、起動したセッションは止めない。
+pub(crate) fn append_launch(inner: &mut super::Inner, id: &SessionId, stamp: LaunchStamp) {
+    let last = match inner.store.launch_stamps(id) {
+        Ok(stamps) => stamps.into_iter().last(),
+        Err(error) => {
+            eprintln!(
+                "deck-service: セッション {} の起動の記録を読めない: {error}",
+                id.0
+            );
+            return;
+        }
+    };
+    if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
+        return;
+    }
+    if let Err(error) = inner.store.add_launch_stamp(id, &stamp) {
+        eprintln!(
+            "deck-service: セッション {} の起動を記録できない: {error}",
+            id.0
+        );
     }
 }

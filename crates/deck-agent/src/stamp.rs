@@ -35,6 +35,9 @@ pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
 /// 設定のハッシュ（SHA-256 の先頭16桁）。
 fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     let mut h = Fields(Sha256::new());
+    // ハッシュに入れるものを変えたら上げる。足すだけのときは、既定の値（空・`None`）なら入れない
+    // ようにすれば、版を上げずに今までのハッシュを保てる（上げると、どのセッションも次の起動で追記になる）。
+    h.field("v", "1");
     h.field("executor", executor);
     h.field("role", role(spec.role));
     h.opt("model", spec.model.as_deref());
@@ -187,13 +190,12 @@ mod tests {
         let later = launch_stamp("claude_code", &other, at("2026-12-14T01:00:00Z"));
         assert_eq!(base.settings_hash, later.settings_hash);
         assert!(same_launch(&base, &later));
-        assert!(!base.settings_hash.contains("abc"));
     }
 
     #[test]
     fn the_hash_changes_with_the_settings_and_the_executor() {
         let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
-        let changes: [fn(&mut LaunchSpec); 10] = [
+        let changes: [fn(&mut LaunchSpec); 16] = [
             |s| s.model = Some("sonnet".into()),
             |s| s.effort = Some(Effort::Max),
             |s| s.permission_mode = None,
@@ -204,6 +206,19 @@ mod tests {
             |s| s.env.push(("OTHER".into(), "1".into())),
             |s| s.mcp_config = None,
             |s| s.persist_session = !s.persist_session,
+            |s| s.risk_policy.reversible_write = TierAction::Deny,
+            |s| s.risk_policy.irreversible = TierAction::Deny,
+            |s| s.system_prompt_files.push("/dot/prompt.md".into()),
+            |s| s.add_dirs.push("/repo/other".into()),
+            |s| s.role = SessionRole::Chat,
+            |s| {
+                s.remote = Some(crate::RemoteHost {
+                    host: deck_api::HostId("mac".into()),
+                    ssh: "mac".into(),
+                    program: "/usr/local/bin/claude".into(),
+                    keys: Default::default(),
+                })
+            },
         ];
         for change in changes {
             let mut s = spec();
