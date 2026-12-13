@@ -8,6 +8,11 @@
 # 出力先をサービスの `<web_dir>/web/` に置くと、`/web/` で配られる。
 # crates/deck-web/build.sh --check-size は、WASM を本番と同じ設定でビルドして大きさだけを測り、
 # 予算（下の wasm_budget）を超えたら失敗する（CI の wasm-size が使う。wasm-bindgen-cli は要らない）。
+# 画面ごとの WASM の分割（#520）: wasm-split-cli があれば、ホームと判断待ち以外の画面を別の WASM
+# （split_lazy_*.wasm と、画面どうしで共有する chunk_*.wasm、それを読み込む __wasm_split.js）に分け、
+# 最初に読む deck_web_bg.wasm を小さくする。無ければ今までどおり1つの WASM を作る（動きは同じ）。
+# 入れ方: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
+# DECK_WASM_SPLIT にコマンドの場所を渡してもよく、DECK_WASM_SPLIT=off で分けない。
 # crates/deck-web/build.sh --dev [出力先] は、最適化しない debug のビルドで手早く作る。UI pick と
 # Monaco は入れない。ブラウザでのアクセシビリティの検査（a11y-browser/、#220）が使う。本番には使わない。
 set -euo pipefail
@@ -18,17 +23,18 @@ cd "$(dirname "$0")/../.."
 wasm_budget=1800000
 
 build_wasm() {
+    # 引数は cargo build に足すもの（分ける時の --features split）。
     # profile は workspace の Cargo.toml にしか置けないので、ここだけ環境変数で小さくする。
     # `erase_components` は Leptos の画面の型を消して1つの型にまとめる（#149）。画面ごとに型が展開されなく
     # なり、WASM が gzip で15%ほど小さくなる。動きは変わらない。この cfg は wasm32 のビルドにだけ付く
     # （--target を付けたビルドでは、RUSTFLAGS は build script や proc macro に掛からない）。
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg erase_components" \
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg erase_components${split_rustflags:-}" \
     CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
     CARGO_PROFILE_RELEASE_LTO=true \
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
     CARGO_PROFILE_RELEASE_PANIC=abort \
     CARGO_PROFILE_RELEASE_STRIP=true \
-        cargo build --release --locked --target wasm32-unknown-unknown -p deck-web
+        cargo build --release --locked --target wasm32-unknown-unknown -p deck-web "$@"
 }
 
 if [ "${1:-}" = "--check-size" ]; then
@@ -58,10 +64,24 @@ if [ "$have" != "$want" ]; then
 fi
 
 target="${CARGO_TARGET_DIR:-target}"
+split_tool="${DECK_WASM_SPLIT:-wasm-split-cli}"
+split=false
+if ! $dev && [ "$split_tool" != off ]; then
+    if command -v "$split_tool" >/dev/null 2>&1; then
+        split=true
+    else
+        echo "wasm-split-cli が無いので、画面ごとに分けず1つの WASM を作る" \
+            "（cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary）" >&2
+    fi
+fi
 if $dev; then
     RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--cfg erase_components" \
         cargo build --locked --target wasm32-unknown-unknown -p deck-web
     profile=debug
+elif $split; then
+    # wasm-split-cli は、リンカが残す再配置の情報を見て関数を分ける。
+    split_rustflags=" -Clink-args=--emit-relocs" build_wasm --features split
+    profile=release
 else
     build_wasm
     profile=release
@@ -69,13 +89,41 @@ fi
 
 rm -rf "$out"
 mkdir -p "$out/icons"
-wasm-bindgen --target web --no-typescript --out-dir "$out" "$target/wasm32-unknown-unknown/$profile/deck_web.wasm"
+wasm="$target/wasm32-unknown-unknown/$profile/deck_web.wasm"
+if $split; then
+    split_dir="$target/deck-web-split"
+    rm -rf "$split_dir"
+    mkdir -p "$split_dir"
+    "$split_tool" --out-name deck_web "$wasm" "$split_dir"
+    # 分けた部品は、wasm-bindgen が残すリンカの export と、元の名前で互いを呼ぶ。
+    wasm-bindgen --target web --no-typescript --keep-lld-exports --no-demangle --out-dir "$out" "$split_dir/deck_web.wasm"
+    cp "$split_dir"/__wasm_split.js "$split_dir"/split_*.wasm "$out/"
+    if compgen -G "$split_dir/chunk_*.wasm" >/dev/null; then
+        cp "$split_dir"/chunk_*.wasm "$out/"
+    fi
+else
+    wasm-bindgen --target web --no-typescript --out-dir "$out" "$wasm"
+fi
 cp crates/deck-web/tokens.css crates/deck-web/manifest.webmanifest "$out/"
 # style.css は区画ごとのファイル（crates/deck-web/style/NNN-<区画>.css）を名前の順につないで作る。
 LC_ALL=C cat crates/deck-web/style/*.css >"$out/style.css"
 cp crates/deck-web/icons/*.png "$out/icons/"
 # 内容のハッシュを URL に付ける。サービスは `?v=` の付いた URL に長いキャッシュを指定する。
-v="$(cat "$out/deck_web.js" "$out/deck_web_bg.wasm" "$out/tokens.css" "$out/style.css" | sha256sum | cut -c1-16)"
+# 分けた部品も同じハッシュに入れ、読み込む側の URL に `?v=` を付ける。deck_web.js は index.html と同じ URL に
+# しないと、2度読まれて別のモジュールになる。
+parts=("$out/deck_web.js" "$out/deck_web_bg.wasm" "$out/tokens.css" "$out/style.css")
+if $split; then
+    parts+=("$out/__wasm_split.js")
+    for f in "$out"/split_*.wasm "$out"/chunk_*.wasm; do
+        if [ -f "$f" ]; then parts+=("$f"); fi
+    done
+fi
+v="$(cat "${parts[@]}" | sha256sum | cut -c1-16)"
+if $split; then
+    sed -i -e "s|\"\./__wasm_split\.js\"|\"./__wasm_split.js?v=$v\"|g" "$out/deck_web.js"
+    sed -i -e "s|\"\./deck_web\.js\"|\"./deck_web.js?v=$v\"|g" \
+        -e "s|\.wasm\", import\.meta\.url|.wasm?v=$v\", import.meta.url|g" "$out/__wasm_split.js"
+fi
 sed -e "s|\./deck_web\.js\"|./deck_web.js?v=$v\"|g" \
     -e "s|\./deck_web_bg\.wasm\"|./deck_web_bg.wasm?v=$v\"|g" \
     -e "s|\./tokens\.css\"|./tokens.css?v=$v\"|g" \
@@ -104,3 +152,9 @@ if ! $dev; then
 fi
 printf 'deck_web_bg.wasm: %s バイト（gzip %s バイト）\n' \
     "$(wc -c <"$out/deck_web_bg.wasm")" "$(gzip -9c "$out/deck_web_bg.wasm" | wc -c)"
+if $split; then
+    printf '画面ごとの部品: %s 個、合わせて %s バイト（gzip %s バイト）\n' \
+        "$(ls "$out"/split_*.wasm "$out"/chunk_*.wasm 2>/dev/null | wc -l)" \
+        "$(cat "$out"/split_*.wasm "$out"/chunk_*.wasm 2>/dev/null | wc -c)" \
+        "$(cat "$out"/split_*.wasm "$out"/chunk_*.wasm 2>/dev/null | gzip -9c | wc -c)"
+fi

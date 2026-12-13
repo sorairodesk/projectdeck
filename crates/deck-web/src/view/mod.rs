@@ -42,6 +42,7 @@ mod notice_card;
 mod notifications;
 mod outside_issues;
 mod overnight;
+mod pages;
 mod palette;
 mod parts;
 mod pick;

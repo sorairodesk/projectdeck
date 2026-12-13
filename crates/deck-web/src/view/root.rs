@@ -7,38 +7,23 @@ use wasm_bindgen::prelude::Closure;
 
 use crate::route::{self, Page};
 use crate::sync::Shared;
-use crate::view::activity::ActivityPage;
-use crate::view::agents::AgentsPage;
 use crate::view::answer;
 use crate::view::app::App;
 use crate::view::attention::AttentionPage;
-use crate::view::dot::DotPage;
-use crate::view::host_load::LoadPage;
-use crate::view::ideas::{IdeasPage, IdeasState};
+use crate::view::ideas::IdeasState;
 use crate::view::minute;
-use crate::view::models::ModelsPage;
 use crate::view::nav::{DeckNav, TabBar};
-use crate::view::notifications::NotificationsPage;
 use crate::view::overnight::{self, OvernightBand};
+use crate::view::pages::{self, PageState};
 use crate::view::palette::CommandPalette;
+use crate::view::parts::Loading;
 use crate::view::pick::{Pick, PickHost};
 use crate::view::pins;
-use crate::view::project_settings::ProjectSettingsPage;
-use crate::view::quick_reply::QuickRepliesPage;
-use crate::view::reading::{ReadingPage, WorkPage};
-use crate::view::reports::HistoryPage;
 use crate::view::saver::SaverBand;
-use crate::view::search::SearchPage;
-use crate::view::session::SessionPage;
 use crate::view::side_rail::{RailState, WithSideRail};
 use crate::view::snooze;
-use crate::view::thread_list::ThreadListPage;
-use crate::view::thread_page::ThreadPageView;
-use crate::view::timeline_page::TimelinePageView;
 use crate::view::top::{Notices, Refresh, TopBar};
 use crate::view::unread;
-use crate::view::vault::DocsPage;
-use crate::view::works::WorksPage;
 
 /// 今の `location.hash` が指す画面を持つ信号。ブラウザの戻る・進むでも切り替わる。
 fn current_page() -> RwSignal<Page> {
@@ -85,6 +70,12 @@ pub fn Root(shared: Shared) -> impl IntoView {
     pins::install();
     // 探す語。画面の外に持ち、開いた先から戻っても残す。
     let search_query = RwSignal::new(String::new());
+    let state = PageState {
+        shared,
+        ideas,
+        pick,
+        search_query,
+    };
     // 通信量の帯は、どの画面でも一番上に出す。その下を案C の形にする：左に企画と入口の欄、
     // 右に本文（右上に照準と更新）。スマホ幅では左の欄を畳み、下のタブにする。
     view! {
@@ -109,50 +100,15 @@ pub fn Root(shared: Shared) -> impl IntoView {
                 let view = owner.with(|| {
                     let body = match current {
                         Page::Home => view! { <App shared=shared /> }.into_any(),
-                        Page::Works(project) => view! { <WorksPage shared=shared project=project /> }.into_any(),
-                        Page::Reading => view! { <ReadingPage shared=shared /> }.into_any(),
-                        Page::Work(work) => view! { <WorkPage shared=shared work=work /> }.into_any(),
                         Page::Attention => view! { <AttentionPage shared=shared /> }.into_any(),
                         Page::AttentionItem(item) => {
                             view! { <AttentionPage shared=shared focus=item /> }.into_any()
                         }
-                        Page::Agents => view! { <AgentsPage shared=shared /> }.into_any(),
-                        Page::Ideas(project) => {
-                            view! { <IdeasPage shared=shared state=ideas project=project /> }.into_any()
-                        }
-                        Page::NewIdea => {
-                            view! { <IdeasPage shared=shared state=ideas project=None compose=true /> }.into_any()
-                        }
-                        Page::Timeline => view! { <TimelinePageView shared=shared /> }.into_any(),
-                        Page::Models => view! { <ModelsPage shared=shared /> }.into_any(),
-                        Page::Load => view! { <LoadPage shared=shared /> }.into_any(),
-                        Page::Notifications => view! { <NotificationsPage /> }.into_any(),
-                        Page::QuickReplies => view! { <QuickRepliesPage /> }.into_any(),
-                        Page::Search => {
-                            view! { <SearchPage shared=shared query=search_query /> }.into_any()
-                        }
-                        Page::Threads(project) => {
-                            view! { <ThreadListPage shared=shared project=project /> }.into_any()
-                        }
-                        Page::Thread(thread) => {
-                            view! { <ThreadPageView shared=shared thread=thread /> }.into_any()
-                        }
-                        Page::Session(session) => {
-                            view! { <SessionPage shared=shared session=session /> }.into_any()
-                        }
-                        Page::ProjectSettings(project) => {
-                            view! { <ProjectSettingsPage shared=shared project=project pick=pick /> }
+                        // ほかの画面は、分けた WASM から読むことがある（#520）。読むまでは「読み込み中」。
+                        other => {
+                            let fut = pages::page_view(other, state);
+                            view! { <Suspense fallback=|| view! { <Loading /> }>{Suspend::new(fut)}</Suspense> }
                                 .into_any()
-                        }
-                        Page::Dot(project) => view! { <DotPage shared=shared project=project /> }.into_any(),
-                        Page::Activity(project) => {
-                            view! { <ActivityPage shared=shared project=project /> }.into_any()
-                        }
-                        Page::History(project) => {
-                            view! { <HistoryPage shared=shared project=project /> }.into_any()
-                        }
-                        Page::Docs(project, track) => {
-                            view! { <DocsPage shared=shared project=project track=track /> }.into_any()
                         }
                     };
                     if rail_beside {
