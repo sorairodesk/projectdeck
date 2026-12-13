@@ -7,6 +7,7 @@
 //! 夜が終わると、朝のまとめ（[`Service::overnight_summary`]）の件数を携帯の通知（ntfy）で1通送る
 //! （[`Service::overnight_tick`]）。送った夜はファイルに残し、入れ替えのあとに二度送らない。
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -34,6 +35,17 @@ struct Stored {
     /// まとめの通知を済ませた夜の終わる時刻（[`OvernightMode::last`] の `until`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     summary_done: Option<Timestamp>,
+    /// おやすみモードで Deck が答えた判断待ち（今の夜と最後に終わった夜の分だけ）。朝のまとめの
+    /// `decided` と、答えたあとの知らせの文に使う（`overnight_decide.rs`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decided: Vec<Decided>,
+}
+
+/// おやすみモードで Deck が答えた判断待ち1件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Decided {
+    pub(super) id: AttentionId,
+    pub(super) at: Timestamp,
 }
 
 /// おやすみモードの状態と、残す先のファイル。
@@ -43,6 +55,9 @@ pub(super) struct Overnight {
     stored: Stored,
     /// まとめの通知が送れなかった回数（夜の終わる時刻ごと）。この起動の間だけ数える。
     failed_pushes: Option<(Timestamp, u32)>,
+    /// 今の夜に答えようとして答えられなかった判断待ち。同じ夜には答え直さない（見回りのたびに dot を
+    /// 起こし続けないように）。この起動の間だけ持ち、新しい夜で空にする。
+    tried: HashSet<AttentionId>,
 }
 
 impl Overnight {
@@ -104,6 +119,12 @@ impl Service {
         overnight.stored.mode.clone()
     }
 
+    /// 判断待ち `id` を今、携帯に知らせるか。おやすみモードの夜は、MCP 窓口の接続の許可だけを知らせ、
+    /// ほかは朝のまとめに回す（利用者が決めた扱い、`docs/overnight-mode.md`）。
+    pub fn pushes_now(&self, id: &AttentionId) -> bool {
+        !self.is_overnight() || super::cloud::is_connect_ask(id)
+    }
+
     /// 今がおやすみモードの夜の中か。
     pub fn is_overnight(&self) -> bool {
         self.overnight().active.is_some()
@@ -126,6 +147,13 @@ impl Service {
                 return Err(invalid(format!(
                     "終わる時刻（until）は今から {MAX_OVERNIGHT_HOURS} 時間までにする"
                 )));
+            }
+            if next.mode.active.is_none() {
+                overnight.tried.clear();
+                // 新しい夜。前の夜（朝のまとめに使う最後の夜）より古い記録は捨てる。
+                let last = next.mode.last;
+                next.decided
+                    .retain(|d| last.is_some_and(|night| night.contains(d.at)));
             }
             let since = next.mode.active.map_or(now, |active| active.since);
             next.mode.active = Some(OvernightSpan { since, until });
@@ -174,9 +202,23 @@ impl Service {
             .closed_attention_by_policy(false, STATS_CLOSED_LIMIT)?;
         drop(inner);
 
+        // この夜に Deck が答えた判断待ちと、答えた時刻。
+        let decided_at: HashMap<AttentionId, Timestamp> = lock(&self.overnight)
+            .stored
+            .decided
+            .iter()
+            .filter(|d| night.contains(d.at))
+            .map(|d| (d.id.clone(), d.at))
+            .collect();
         let mut waiting = Vec::new();
+        let mut decided = Vec::new();
         let mut notices = Vec::new();
         for item in state.open_attention.iter().filter(|item| shown(item)) {
+            // 答えたが、閉じる出来事がまだ届いていないもの。
+            if decided_at.contains_key(&item.id) {
+                decided.push(item.clone());
+                continue;
+            }
             if !night.contains(item.created_at) {
                 continue;
             }
@@ -188,6 +230,13 @@ impl Service {
         let mut declined = Vec::new();
         let mut timed_out = Vec::new();
         for item in closed.iter().filter(|item| shown(item)) {
+            if decided_at
+                .get(&item.id)
+                .is_some_and(|at| closed_by_our_answer(item, *at))
+            {
+                decided.push(item.clone());
+                continue;
+            }
             if is_notice(item) {
                 if night.contains(item.created_at) {
                     notices.push(item.clone());
@@ -204,19 +253,64 @@ impl Service {
                 _ => timed_out.push(item.clone()),
             }
         }
-        let mut lists = [waiting, declined, timed_out, notices];
+        let mut lists = [waiting, decided, declined, timed_out, notices];
         for list in &mut lists {
             list.sort_by_key(|item| item.created_at);
             list.iter_mut().for_each(attention::decorate);
         }
-        let [waiting, declined, timed_out, notices] = lists;
+        let [waiting, decided, declined, timed_out, notices] = lists;
         Ok(OvernightSummary {
             night,
             waiting,
+            decided,
             declined,
             timed_out,
             notices,
         })
+    }
+
+    /// 今の夜に Deck が答えた判断待ちとして残す。残せなくても、この起動の間はメモリに持つ。
+    pub(super) fn record_overnight_decision(&self, id: &AttentionId, at: Timestamp) {
+        let mut overnight = lock(&self.overnight);
+        let mut next = overnight.stored.clone();
+        next.decided.push(Decided { id: id.clone(), at });
+        if let Err(e) = overnight.store(next) {
+            eprintln!("deck-service: {e}");
+            overnight
+                .stored
+                .decided
+                .push(Decided { id: id.clone(), at });
+        }
+    }
+
+    /// 答えられなかったので、記録を取り消す。
+    pub(super) fn forget_overnight_decision(&self, id: &AttentionId) {
+        let mut overnight = lock(&self.overnight);
+        let mut next = overnight.stored.clone();
+        next.decided.retain(|d| &d.id != id);
+        if let Err(e) = overnight.store(next) {
+            eprintln!("deck-service: {e}");
+            overnight.stored.decided.retain(|d| &d.id != id);
+        }
+    }
+
+    /// 今の夜に答えようとして答えられなかったので、同じ夜には答え直さない。
+    pub(super) fn mark_overnight_tried(&self, id: &AttentionId) {
+        lock(&self.overnight).tried.insert(id.clone());
+    }
+
+    /// 今の夜に `id` へ答えようとして答えられなかったか。
+    pub(super) fn tried_overnight(&self, id: &AttentionId) -> bool {
+        lock(&self.overnight).tried.contains(id)
+    }
+
+    /// `id` をおやすみモードで Deck が答えたか。
+    pub(super) fn decided_overnight(&self, id: &AttentionId) -> bool {
+        lock(&self.overnight)
+            .stored
+            .decided
+            .iter()
+            .any(|d| &d.id == id)
     }
 
     /// 夜が終わっていて、まとめの通知をまだ済ませていなければ、件数を ntfy で1通送って済ませる。
@@ -283,4 +377,14 @@ impl Service {
             overnight.stored.summary_done = Some(night.until);
         }
     }
+}
+
+/// Deck が `at` に答えたあとに閉じる出来事が届くまでの、ふつうの長さの上限。これより後に閉じたもの
+/// （閉じる出来事が届かずに朝に利用者が答えた、など）は、Deck が決めたものとしてまとめに載せない。
+const DECIDED_CLOSE_SECS: i64 = 10 * 60;
+
+/// 閉じた判断待ち `item` が、Deck が `at` に答えたことで閉じたものか。
+fn closed_by_our_answer(item: &AttentionItem, at: Timestamp) -> bool {
+    item.resolved_at
+        .is_some_and(|resolved| (0..=DECIDED_CLOSE_SECS).contains(&at.secs_until(resolved)))
 }
