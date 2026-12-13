@@ -165,6 +165,8 @@ pub struct MergeQueue {
     pr_gate: gate::PrGate,
     /// 自動マージを待つ PR の追いつかせの覚え（[`catch_up`]）。
     catch_up: Mutex<catch_up::CatchUp>,
+    /// 衝突で自動マージを外した PR の覚え（[`conflicts`]）。
+    conflicts: Mutex<conflicts::Conflicts>,
 }
 
 impl MergeQueue {
@@ -185,6 +187,7 @@ impl MergeQueue {
             taken_over: Default::default(),
             pr_gate: gate::default_gate(),
             catch_up: Default::default(),
+            conflicts: Default::default(),
         }
     }
 }
@@ -523,6 +526,7 @@ impl Service {
             self.label_dependency_updates(queue, config, &open);
         }
         if config.catch_up {
+            self.restore_resolved(queue, config, &open);
             self.catch_up(queue, config, &open);
         }
         if config.auto_enqueue {
@@ -856,6 +860,7 @@ impl From<SourceError> for QueueError {
 pub(super) mod notices;
 pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
 mod catch_up;
+mod conflicts;
 mod deps;
 mod gate;
 pub(super) use gate::adopted as adopted_column;
