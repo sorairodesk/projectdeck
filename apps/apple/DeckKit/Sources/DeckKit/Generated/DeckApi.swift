@@ -3951,6 +3951,60 @@ public struct NoteSent: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 通知を1通送った結果（`POST /v2/notification-settings/test` の応答でもある）。
+public struct NotificationAttempt: Codable, Sendable, Equatable, Hashable {
+	public let at: Date
+	/// 画面から送ったテストの1通か。
+	public let test: Bool
+	/// ntfy のサーバーが受け取ったか。スマホに届いたかまでは分からない。
+	public let ok: Bool
+	/// 送れなかったわけ。
+	public let error: String?
+
+	public init(at: Date, test: Bool, ok: Bool, error: String?) {
+		self.at = at
+		self.test = test
+		self.ok = ok
+		self.error = error
+	}
+}
+
+/// 通知の今の設定（`GET /v2/notification-settings`、`POST /v2/notification-settings` の応答）。
+public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
+	/// 判断待ちを知らせるか。送り先（`topic`）がなければ常に `false`。
+	public let enabled: Bool
+	/// ntfy のサーバー（`https://ntfy.sh` など）。
+	public let server: String
+	/// 送る topic。まだ決めていなければ省く。ntfy.sh では topic を知る人は誰でも読めるので、推測されない
+	/// 名前にする。
+	public let topic: String?
+	/// 鍵（トークン）を付けて送るか。鍵は設定ファイルの `ntfy.token_file` にだけ書ける。サーバーを設定
+	/// ファイルと別のものに変えると、鍵をほかのサーバーへ渡さないよう付けない。
+	public let uses_token: Bool
+	/// 判断待ちの中身（問いと作業）も送るか。`false` なら種類だけを送る。
+	public let detail: Bool
+	/// 通知を押したときに開く Deck の Web 版の URL。省くと通知を押しても何も開かない。
+	public let click: String?
+	/// 判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。
+	public let delay_secs: UInt32
+	/// 画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。
+	public let changed_on_screen: Bool
+	/// サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。
+	public let last: NotificationAttempt?
+
+	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
+		self.enabled = enabled
+		self.server = server
+		self.topic = topic
+		self.uses_token = uses_token
+		self.detail = detail
+		self.click = click
+		self.delay_secs = delay_secs
+		self.changed_on_screen = changed_on_screen
+		self.last = last
+	}
+}
+
 /// 省いた理由。
 public enum OmitReason: String, Codable, Sendable, Equatable, Hashable {
 	/// 思考の本文（thinking）。`detail` によらず送らない。
@@ -4804,6 +4858,32 @@ public struct SetIdeaIssueSettingRequest: Codable, Sendable, Equatable, Hashable
 		self.project = project
 		self.mode = mode
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 通知の設定を変える（`POST /v2/notification-settings`）。省いた項目は変えない。
+public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hashable {
+	/// 画面で変えた値をすべて消し、設定ファイルの値に戻す。ほかの項目より先に効く。
+	public let reset: Bool?
+	public let enabled: Bool?
+	/// `http://` か `https://` で始める。
+	public let server: String?
+	/// 英数字と `-`・`_` の1〜64文字。
+	public let topic: String?
+	public let detail: Bool?
+	/// `http://` か `https://` で始める。空の文字列で、押しても何も開かないようにする。
+	public let click: String?
+	/// 0〜3600。
+	public let delay_secs: UInt32?
+
+	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?) {
+		self.reset = reset
+		self.enabled = enabled
+		self.server = server
+		self.topic = topic
+		self.detail = detail
+		self.click = click
+		self.delay_secs = delay_secs
 	}
 }
 
