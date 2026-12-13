@@ -182,6 +182,11 @@ pub async fn send_perf(batch: &deck_api::PerfBatch) -> Result<(), ClientError> {
     .map(|_| ())
 }
 
+/// 表示の速さの記録を、操作ごとにまとめて読む（#243）。
+pub async fn fetch_perf(days: u32) -> Result<deck_api::PerfReport, ClientError> {
+    json_call("GET", &crate::perf_budget::api_path(days), None).await
+}
+
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {
     let text = response_text(response).await?;
     serde_json::from_str(&text).map_err(|error| ClientError::Decode(error.to_string()))
