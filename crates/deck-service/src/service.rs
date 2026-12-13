@@ -278,6 +278,8 @@ pub struct Service {
     pr_notices: Mutex<merge_queue::NoticeMemory>,
     /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
     incidents: Mutex<merge_queue::Incidents>,
+    /// レビューの当たり外れの記録（`merge_queue/review_findings.rs`、#249）。
+    review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -779,6 +781,9 @@ impl Service {
             )),
             incidents: Mutex::new(merge_queue::Incidents::open(
                 data_dir.join(merge_queue::INCIDENTS_FILE),
+            )),
+            review_findings: Mutex::new(merge_queue::ReviewFindings::open(
+                data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),

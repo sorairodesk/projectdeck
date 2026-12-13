@@ -1865,3 +1865,113 @@ fn a_declined_review_is_written_once_to_the_failure_record() {
     );
     assert!(line.get("before_start").is_none(), "{line}");
 }
+
+/// レビューの当たり外れの記録（#249）の行。
+fn findings(h: &Harness) -> Vec<serde_json::Value> {
+    let file = h._home.path().join(super::REVIEW_FINDINGS_FILE);
+    std::fs::read_to_string(&file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_finding_is_rejected_when_only_the_body_changes_and_adopted_when_the_diff_does() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject_as(1, "テスト", "境界の値で落ちる");
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let verdict = &lines[0];
+    assert_eq!(verdict["type"], "verdict");
+    assert_eq!(verdict["repo"], "example/project-deck");
+    assert_eq!(verdict["pr"], 1);
+    assert_eq!(verdict["head"], "h1");
+    assert_eq!(verdict["pass"], false);
+    assert_eq!(verdict["kind"], "テスト");
+    assert_eq!(verdict["reviewer"], "fake");
+    assert_eq!(verdict["reason"], "境界の値で落ちる");
+    let first = verdict["review"].clone();
+
+    // 差分は同じで、本文だけ変えて押し返した。
+    set_pr(&h, 1, |pr| pr.body = "境界は仕様どおり".into());
+    h.push(1, "h1b");
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[1]["type"], "outcome");
+    assert_eq!(lines[1]["outcome"], "rejected");
+    assert_eq!(lines[1]["review"], first);
+    assert_eq!(lines[1]["head"], "h1b");
+    assert_eq!(lines[2]["head"], "h1b");
+    let second = lines[2]["review"].clone();
+
+    // 差分を直して通った。
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .diffs
+        .insert(1, Some("+fixed".into()));
+    h.reviewer.accept(1);
+    h.push(1, "h1c");
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines[3]["outcome"], "adopted");
+    assert_eq!(lines[3]["review"], second);
+    assert_eq!(lines[4]["type"], "verdict");
+    assert_eq!(lines[4]["pass"], true);
+    assert!(lines[4].get("kind").is_none(), "{:?}", lines[4]);
+
+    // 同じ head では書き足さない。
+    h.tick();
+    assert_eq!(findings(&h).len(), 5);
+}
+
+#[test]
+fn a_finding_on_a_closed_pr_is_marked_closed_once() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject(1, "境界の値で落ちる");
+    h.tick();
+    set_pr(&h, 1, |pr| pr.state = PrState::Closed);
+    h.tick();
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["outcome"], "pr_closed");
+    assert_eq!(lines[1]["review"], lines[0]["review"]);
+}
+
+#[test]
+fn checks_without_the_reviewer_leave_no_verdict() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| pr.title = "WIP: ログイン".into());
+    h.tick();
+    assert_eq!(h.review(1).state, deck_api::PrReviewState::Declined);
+    assert!(findings(&h).is_empty());
+}
+
+#[test]
+fn a_merged_revert_marks_the_reverted_pr() {
+    let h = harness();
+    h.open_pr(2);
+    set_pr(&h, 2, |pr| {
+        pr.title = "Revert \"PR 1 (#1)\"".into();
+        pr.body = "Reverts example/project-deck#1".into();
+    });
+    h.enqueue(2);
+    set_pr(&h, 2, |pr| pr.state = PrState::Merged);
+    h.tick();
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["outcome"], "reverted");
+    assert_eq!(lines[0]["pr"], 1);
+    assert_eq!(lines[0]["by_pr"], 2);
+    assert!(lines[0].get("review").is_none());
+}
