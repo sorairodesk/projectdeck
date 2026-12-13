@@ -216,6 +216,7 @@ fn session_owned() -> AgentSession {
         usage: Some(usage_total()),
         context_tokens: Some(48000),
         last_message_preview: Some("Cargo.toml を書き換えてよいか確認します".into()),
+        started_at: Some(at("2026-12-01T09:02:13Z")),
     }
 }
 
@@ -245,6 +246,7 @@ fn session_external() -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
     }
 }
 

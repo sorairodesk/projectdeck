@@ -591,8 +591,13 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	public let context_tokens: UInt32?
 	/// 最後の発言の先頭。一覧に出すための短い文。
 	public let last_message_preview: String?
+	/// Deck がこのセッションを初めて記録した時刻。ふつうは、Deck が起こしたセッションなら起こした時刻、
+	/// 見つけたセッションなら初めて見つけた時刻になる（トランスクリプトの最初の時刻ではない。同じ ID で
+	/// 再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の
+	/// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
+	public let started_at: Date?
 
-	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?) {
+	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?) {
 		self.id = id
 		self.provider = provider
 		self.role = role
@@ -611,6 +616,7 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 		self.usage = usage
 		self.context_tokens = context_tokens
 		self.last_message_preview = last_message_preview
+		self.started_at = started_at
 	}
 }
 

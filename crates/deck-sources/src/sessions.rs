@@ -62,6 +62,7 @@ impl<A: AgentSource> ClaudeSessions<A> {
             usage: None,
             context_tokens: None,
             last_message_preview: summary.preview,
+            started_at: None,
         }
     }
 }
@@ -158,6 +159,7 @@ mod tests {
             usage: None,
             context_tokens: None,
             last_message_preview: None,
+            started_at: None,
         }
     }
 

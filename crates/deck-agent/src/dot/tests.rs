@@ -96,6 +96,7 @@ impl Harness {
             usage: None,
             context_tokens: tokens,
             last_message_preview: None,
+            started_at: None,
         };
         self.dot
             .observe(&DeckEvent::SessionUpdated(session), at(now));

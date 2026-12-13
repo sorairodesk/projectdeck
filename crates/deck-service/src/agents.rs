@@ -219,6 +219,7 @@ mod tests {
             usage: None,
             context_tokens: None,
             last_message_preview: None,
+            started_at: None,
         }
     }
 

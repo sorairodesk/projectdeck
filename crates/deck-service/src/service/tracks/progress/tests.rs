@@ -85,6 +85,7 @@ fn session(id: &str, role: SessionRole) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
     }
 }
 

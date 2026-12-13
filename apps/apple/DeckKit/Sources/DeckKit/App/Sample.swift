@@ -218,7 +218,8 @@ public enum Sample {
             id: id, provider: .claudeCode, role: role, ownership: .owned(OwnedProcess(pid: 1)), state: state,
             observed: SessionObservation(at: observed, source: .streamJson), freshness: .fresh,
             host: "thinkpad-server", cwd: "~/worktrees/sample", name: name, model: "opus", effort: nil, permission_mode: nil,
-            cli_version: nil, parent: nil, usage: nil, context_tokens: 62000, last_message_preview: preview)
+            cli_version: nil, parent: nil, usage: nil, context_tokens: 62000, last_message_preview: preview,
+            started_at: nil)
     }
 
     private static func external(
@@ -230,7 +231,7 @@ public enum Sample {
             state: state, observed: SessionObservation(at: observed, source: source),
             freshness: id == "s-terminal" ? .stale : .fresh, host: "thinkpad-server", cwd: nil, name: name,
             model: nil, effort: nil, permission_mode: nil, cli_version: nil, parent: nil, usage: nil, context_tokens: nil,
-            last_message_preview: preview)
+            last_message_preview: preview, started_at: nil)
     }
 
     private static func bind(_ session: SessionId, _ project: String, _ issue: IssueNumber) -> WorkBinding {

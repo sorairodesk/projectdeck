@@ -338,6 +338,7 @@ pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreErr
                 usage: read_usage(row)?,
                 context_tokens: row.get("context_tokens")?,
                 last_message_preview: row.get("last_message_preview")?,
+                started_at: None,
             })
         },
     )

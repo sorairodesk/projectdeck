@@ -61,6 +61,7 @@ fn session(id: &str, ownership: Ownership) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
     }
 }
 
@@ -998,6 +999,7 @@ fn observe_changes_only_the_current_observation() {
     assert_eq!(state.rev, Rev(1));
     let mut expected = session("s", owned.clone());
     expected.observed = Some(observation.clone());
+    expected.started_at = Some(at(0));
     assert_eq!(state.sessions, vec![expected]);
     assert_eq!(events(&store, 0, 10), before, "出来事の記録は変わらない");
     assert_eq!(
@@ -1257,6 +1259,122 @@ fn a_binding_keeps_the_time_it_was_first_added() {
     assert_eq!(
         log,
         vec![Some(at(10)), Some(at(10)), Some(at(10)), None, Some(at(50))]
+    );
+}
+
+#[test]
+fn a_session_starts_at_its_first_version() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(String, Option<Timestamp>)> {
+        let mut a = session(
+            "a",
+            Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        );
+        // 渡した値は使わない。
+        a.started_at = Some(at(-5));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.state = SessionState::Working;
+        store
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        let b = session(
+            "b",
+            Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        );
+        store
+            .commit(at(30), vec![DeckEvent::SessionUpdated(b)])
+            .unwrap();
+        let mut log: Vec<_> = store
+            .state()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| (s.id.0, s.started_at))
+            .collect();
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        log.extend(events.into_iter().filter_map(|e| match e.event {
+            DeckEvent::SessionUpdated(s) => Some((s.id.0, s.started_at)),
+            _ => None,
+        }));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    let started_at = |id: &str, time| (id.to_string(), Some(at(time)));
+    assert_eq!(
+        log,
+        vec![
+            started_at("a", 10),
+            started_at("b", 30),
+            started_at("a", 10),
+            started_at("a", 10),
+            started_at("b", 30),
+        ]
+    );
+    // 開き直しても同じ（出来事から先に読んでも）。ほかのプロセスが足したセッションも、覚えになければ探す。
+    drop(sqlite);
+    let external = || {
+        Ownership::External(ExternalSession {
+            source: ExternalSource::Hook,
+        })
+    };
+    let first_started = |store: &SqliteStore| {
+        let EventsSince::Events(events) = events(store, 0, 1) else {
+            panic!("続きを読めない");
+        };
+        match &events[0].event {
+            DeckEvent::SessionUpdated(s) => s.started_at,
+            other => panic!("セッションの出来事ではない: {other:?}"),
+        }
+    };
+    let mut reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(first_started(&reopened), Some(at(10)));
+    assert_eq!(
+        reopened.state().unwrap().sessions[0].started_at,
+        Some(at(10))
+    );
+    let mut other = SqliteStore::open(location(dir.path())).unwrap();
+    other
+        .commit(
+            at(40),
+            vec![DeckEvent::SessionUpdated(session("c", external()))],
+        )
+        .unwrap();
+    // 自分で初めて書いたセッションも同じ時刻になる。
+    reopened
+        .commit(
+            at(50),
+            vec![
+                DeckEvent::SessionUpdated(session("d", external())),
+                DeckEvent::SessionUpdated(session("d", external())),
+            ],
+        )
+        .unwrap();
+    let started: Vec<_> = reopened
+        .state()
+        .unwrap()
+        .sessions
+        .into_iter()
+        .map(|s| (s.id.0, s.started_at))
+        .collect();
+    assert_eq!(
+        started,
+        vec![
+            started_at("a", 10),
+            started_at("b", 30),
+            started_at("c", 40),
+            started_at("d", 50),
+        ]
     );
 }
 
