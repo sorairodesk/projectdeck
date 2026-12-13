@@ -39,6 +39,7 @@ mod nav;
 mod notice_card;
 mod notifications;
 mod outside_issues;
+mod overnight;
 mod palette;
 mod parts;
 mod pick;

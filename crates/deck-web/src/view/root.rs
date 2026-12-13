@@ -19,6 +19,7 @@ use crate::view::minute;
 use crate::view::models::ModelsPage;
 use crate::view::nav::{DeckNav, TabBar};
 use crate::view::notifications::NotificationsPage;
+use crate::view::overnight::{self, OvernightBand};
 use crate::view::palette::CommandPalette;
 use crate::view::pick::{Pick, PickHost};
 use crate::view::pins;
@@ -74,6 +75,8 @@ pub fn Root(shared: Shared) -> impl IntoView {
     answer::install(shared.snapshot);
     // 相対時刻のための、1分ごとに進む今。画面の外に1つだけ置き、どの画面からも読む。
     minute::install();
+    // おやすみモードの状態。上のバーのボタンと本文の上の帯が読む。
+    overnight::install();
     // 判断待ちのスヌーズの時計と片付け。同じく画面の外に付ける。
     snooze::install(shared);
     // 未読の印の既読の位置の読み直しと片付け。同じく画面の外に付ける。
@@ -93,6 +96,7 @@ pub fn Root(shared: Shared) -> impl IntoView {
         <TopBar shared=shared refresh=refresh pick=pick page=Signal::from(page) />
         <main>
             <Notices shared=shared refresh=refresh />
+            <OvernightBand />
             {move || {
                 let current = page.get();
                 let rail_beside = current.shows_side_rail();
