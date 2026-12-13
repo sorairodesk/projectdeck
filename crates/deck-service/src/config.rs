@@ -366,6 +366,10 @@ pub struct MergeQueueSettings {
     /// 止まるのを、Deck がほどく。省くと `true`。`false` で止める（GitHub の設定は変えない）。
     #[serde(default)]
     pub catch_up: Option<bool>,
+    /// Dependabot の PR に、更新の大きさのラベル（`deps:major`・`deps:minor`・`deps:patch`）を付けるか。
+    /// 自動マージはしない（ラベルは中身を読む人のため）。省くと `true`。
+    #[serde(default)]
+    pub dependency_labels: Option<bool>,
 }
 
 /// `merge_queue` の `merged_by`（前の版の項目）。
@@ -1200,6 +1204,7 @@ impl FileConfig {
                     .review_parallel
                     .map_or(DEFAULT_REVIEW_PARALLEL, |n| n as usize),
                 catch_up: queue.catch_up.unwrap_or(true),
+                dependency_labels: queue.dependency_labels.unwrap_or(true),
             })
             .collect()
     }
@@ -1795,6 +1800,13 @@ mod tests {
             "\"auto_enqueue\": true, \"catch_up\": false",
         );
         assert!(!FileConfig::parse(&stopped).unwrap().queue_repos()[0].catch_up);
+        // 依存の更新のラベルも、省くと付け、false で止める。
+        assert!(repos[0].dependency_labels);
+        let quiet = text.replace(
+            "\"auto_enqueue\": true",
+            "\"auto_enqueue\": true, \"dependency_labels\": false",
+        );
+        assert!(!FileConfig::parse(&quiet).unwrap().queue_repos()[0].dependency_labels);
 
         // 前の名前の bot も、独立レビューとして読む。
         let bot = text.replace(

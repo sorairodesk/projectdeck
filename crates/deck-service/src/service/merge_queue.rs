@@ -57,6 +57,8 @@ pub struct QueueRepo {
     pub review_parallel: usize,
     /// `true` なら、GitHub の自動マージを待つ PR を、merge 先に1本ずつ追いつかせる（[`catch_up`]）。
     pub catch_up: bool,
+    /// `true` なら、Dependabot の PR に更新の大きさのラベルを付ける（[`deps`]）。
+    pub dependency_labels: bool,
 }
 
 /// 動いているサービスの版を調べる。本物は [`SystemDeployer`]。本番投入そのものはキューの外で行うので、
@@ -517,6 +519,9 @@ impl Service {
             let found = open.iter().find(|pr| pr.number == entry.pr.number().0);
             self.follow(queue, config, entry, found)?;
         }
+        if config.dependency_labels {
+            self.label_dependency_updates(queue, config, &open);
+        }
         if config.catch_up {
             self.catch_up(queue, config, &open);
         }
@@ -851,6 +856,7 @@ impl From<SourceError> for QueueError {
 pub(super) mod notices;
 pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
 mod catch_up;
+mod deps;
 mod gate;
 pub(super) use gate::adopted as adopted_column;
 mod prechecks;
