@@ -16,6 +16,7 @@ use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
 use crate::view::minute;
+use crate::view::outside_issues::OutsideIssueBand;
 use crate::view::parts::{
     ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
     priority_chip, tag_row,
@@ -203,6 +204,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             </div>
             <PrReviewBand shared=shared project=dot_project.clone() />
             <MergeQueueBand shared=shared project=dot_project.clone() />
+            <OutsideIssueBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
                 role="list"

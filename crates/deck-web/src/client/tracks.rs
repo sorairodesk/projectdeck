@@ -1,4 +1,7 @@
-use deck_api::{Column, SetTrackAfterRequest, Track, TrackId, TrackRoute, UpdateTrackRequest};
+use deck_api::{
+    Column, CreateTrackRequest, GitHubItem, IssueNumber, ProjectId, RepoRef, SetTrackAfterRequest,
+    Track, TrackId, TrackItem, TrackRoute, UpdateTrackRequest,
+};
 
 use super::{ClientError, json_call, json_text, new_key};
 use crate::route;
@@ -62,6 +65,32 @@ pub async fn set_track_model(track: &TrackId, model: Option<String>) -> Result<T
     json_call(
         "POST",
         &route::api_path(TrackRoute::UpdateTrack, &[&track.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// 外の人が書いた Issue を取り込み、Idea の Track にする（`POST /v2/tracks` に Issue の link を付ける、
+/// #438）。画面には `TrackCreated` の出来事で反映する。
+pub async fn take_in_issue(
+    project: &ProjectId,
+    repo: RepoRef,
+    number: u32,
+    title: String,
+) -> Result<Track, ClientError> {
+    let body = json_text(&CreateTrackRequest {
+        project: project.clone(),
+        title,
+        column: Column::Idea,
+        priority: None,
+        tags: Vec::new(),
+        links: vec![TrackItem::Issue(GitHubItem::new(repo, IssueNumber(number)))],
+        model: None,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::CreateTrack, &[]),
         Some(body),
     )
     .await
