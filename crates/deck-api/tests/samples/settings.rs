@@ -95,6 +95,7 @@ pub fn cases() -> Vec<Case> {
                     until: at("2026-11-30T22:40:00Z"),
                 },
                 waiting: vec![decision_attention()],
+                decided: vec![],
                 declined: vec![permission_attention()],
                 timed_out: vec![],
                 notices: vec![],
