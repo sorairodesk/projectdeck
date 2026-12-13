@@ -7,6 +7,16 @@
     }
   ],
   "generated_at": "2026-12-01T09:30:00Z",
+  "launches": [
+    {
+      "at": "2026-12-01T09:29:00Z",
+      "effort": "high",
+      "executor": "claude_code",
+      "model": "opus",
+      "permission_mode": "acceptEdits",
+      "settings_hash": "0123456789abcdef"
+    }
+  ],
   "session": {
     "cli_version": "2.1.333",
     "context_tokens": 48000,
