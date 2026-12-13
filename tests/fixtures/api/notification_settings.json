@@ -1,0 +1,16 @@
+{
+  "changed_on_screen": true,
+  "click": "http://100.64.0.10:18765/web/",
+  "delay_secs": 10,
+  "detail": false,
+  "enabled": true,
+  "last": {
+    "at": "2026-12-01T09:31:00Z",
+    "error": "curl が 6 で終わった: Could not resolve host",
+    "ok": false,
+    "test": true
+  },
+  "server": "https://ntfy.sh",
+  "topic": "deck-7f3a9c",
+  "uses_token": false
+}
