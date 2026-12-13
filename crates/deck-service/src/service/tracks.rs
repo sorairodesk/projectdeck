@@ -12,7 +12,7 @@ use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
-    lock, not_found, stored_project, track_order,
+    lock, not_found, stall_watch::LEFT_NOTICE_SECS, stored_project, track_order,
 };
 
 mod done;
@@ -516,22 +516,53 @@ pub(super) fn track_session_ids<'a>(
 /// 看板のカードを作る。`state` は出さないセッションを除いたもの。
 /// `queueable` は、企画のその PR をマージキューに入れられる（キューを設定してある）か。
 /// `moved` は、セッションが最後に動いた時刻（[`deck_store::DeckStore::session_moved_at`] を今の版で引いたもの）。
+/// `left` は、止まりの見張り（`stall_watch.rs`）が取り残しと見た Track か。
 pub(super) fn track_cards(
     state: &StoredState,
     now: Timestamp,
     queueable: &dyn Fn(&ProjectId, &GitHubItem) -> bool,
     cloud: &dyn Fn(&TrackId) -> bool,
     moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
+    left: &dyn Fn(&TrackId) -> bool,
 ) -> Vec<TrackCard> {
     let holders = lane_lock::holders(state);
     let mut cards: Vec<TrackCard> = state
         .tracks
         .iter()
-        .map(|track| track_card(track, state, &holders, now, queueable, cloud, moved))
+        .map(|track| {
+            let card = track_card(track, state, &holders, now, queueable, cloud, moved);
+            // 一覧は見張りの回ごとにしか変わらないので、その後に動いたセッションがあれば赤くしない。
+            let moved_lately = track_session_ids(track, &state.bindings)
+                .into_iter()
+                .filter_map(moved)
+                .max()
+                .is_some_and(|at| at.secs_until(now) < LEFT_NOTICE_SECS);
+            mark_left(card, track, left(&track.id) && !moved_lately)
+        })
         .collect();
     lane_plan::fill_cards(state, &mut cards);
     cards
 }
+
+/// 見張りが取り残しと見た、作業中の列の Track のカードは、Agent の札を赤くする（ほかの理由で赤い
+/// とき、判断待ちがあるとき、作業中と見えているときはそのまま）。観測が古いときの札
+/// （`stale_agent`）は、古い観測で言い切らない決まりなので変えない。
+fn mark_left(mut card: TrackCard, track: &Track, left: bool) -> TrackCard {
+    if !left || track.column != Column::InProgress {
+        return card;
+    }
+    let agent = &mut card.display.agent;
+    if !matches!(
+        agent.tone,
+        CardTone::Failed | CardTone::Waiting | CardTone::Working
+    ) {
+        *agent = badge(LEFT_BADGE, CardTone::Failed);
+    }
+    card
+}
+
+/// 取り残しの Track の札。
+const LEFT_BADGE: &str = "作業中だが、作業が動いていない";
 
 fn track_card(
     track: &Track,
@@ -978,7 +1009,9 @@ mod tests {
             _ => Some(Timestamp::from_unix_secs(at().unix_secs() + 100).unwrap()),
         };
         let now = Timestamp::from_unix_secs(at().unix_secs() + 130).unwrap();
-        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of);
+        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of, &|_| {
+            false
+        });
         // 出す状態（作業中）のセッションの時刻だけを使う。
         assert_eq!(cards[0].activity, Some(SessionState::Working));
         assert_eq!(
@@ -988,7 +1021,9 @@ mod tests {
         assert_eq!(cards[0].moved_at, Some(at()));
 
         state.bindings.clear();
-        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of);
+        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of, &|_| {
+            false
+        });
         assert_eq!(cards[0].moved_at, None, "セッションがなければ省く");
     }
 
@@ -1028,7 +1063,9 @@ mod tests {
         ];
         let state = fetched(works);
         let card = |n: u32| {
-            let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None);
+            let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
+                false
+            });
             cards
                 .into_iter()
                 .find(|c| {
@@ -1127,6 +1164,66 @@ mod tests {
             agent_badge(None, false, false, false),
             badge("Agent 未着手", CardTone::Unknown)
         );
+    }
+
+    #[test]
+    fn a_left_behind_track_is_shown_red_unless_it_waits_or_is_already_red() {
+        let mut track = Track {
+            id: TrackId("t".into()),
+            project: ProjectId("p".into()),
+            title: "t".into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            links: vec![],
+            created_at: at(),
+            updated_at: at(),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        };
+        let state = StoredState {
+            tracks: vec![track.clone()],
+            ..StoredState::default()
+        };
+        let card = || {
+            track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
+                true
+            })
+            .remove(0)
+        };
+        // セッションがないときは、もとの赤い札のまま。
+        assert_eq!(
+            card().display.agent.label,
+            "作業中だが、この作業に紐づいたセッションがない"
+        );
+        let idle = badge("Agent・次の送信待ち", CardTone::Idle);
+        let mut shown = card();
+        shown.display.agent = idle.clone();
+        shown.display.stale_agent = idle.clone();
+        let marked = mark_left(shown.clone(), &track, true);
+        assert_eq!(marked.display.agent, badge(LEFT_BADGE, CardTone::Failed));
+        // 観測が古いときの札は、古い観測で言い切らないので変えない。
+        assert_eq!(marked.display.stale_agent, idle);
+        // 作業中と見えているなら、そのまま（一覧は見張りの回ごとにしか変わらない）。
+        let mut working = shown.clone();
+        working.display.agent = badge("Agent・作業中", CardTone::Working);
+        assert_eq!(
+            mark_left(working.clone(), &track, true).display.agent,
+            working.display.agent
+        );
+        // 判断待ちがある（黄色）なら、そのまま。見張りが取り残しと見ていない、作業中の列でないときも。
+        let mut waiting = shown.clone();
+        waiting.display.agent = badge("Agent・次の送信待ち", CardTone::Waiting);
+        assert_eq!(
+            mark_left(waiting.clone(), &track, true).display.agent,
+            waiting.display.agent
+        );
+        assert_eq!(mark_left(shown.clone(), &track, false).display.agent, idle);
+        track.column = Column::Preview;
+        assert_eq!(mark_left(shown, &track, true).display.agent, idle);
     }
 
     #[test]

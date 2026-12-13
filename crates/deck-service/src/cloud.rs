@@ -431,7 +431,7 @@ pub(crate) fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "track": track_property(),
-                    "question": { "type": "string", "description": "問い（1つ）" },
+                    "question": { "type": "string", "description": crate::mcp::ASK_QUESTION_DESCRIPTION },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "選択肢（2〜6個）。省くと自由に答える問いになる" },
                     "multi_select": { "type": "boolean", "description": "複数を選べるか" },
                     "recommended": { "type": "integer", "description": "推す選択肢の添字（0から）" },

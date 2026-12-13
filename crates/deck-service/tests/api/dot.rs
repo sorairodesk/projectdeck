@@ -371,6 +371,13 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(read_only, ["deck_state", "deck_work", "read_session"]);
+    // 問いは Markdown で書けて、コマンドはコードの囲みに書く（dot の指示文と同じ）。
+    let ask = tools.iter().find(|t| t["name"] == "ask_user").unwrap();
+    let question = ask["inputSchema"]["properties"]["question"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(question.contains("Markdown"), "{question}");
+    assert!(question.contains("コードの囲み（```）"), "{question}");
 
     let before = h.state().await.rev;
     let (is_error, text) = tool(&app, "global", "deck_state", serde_json::json!({})).await;
@@ -3755,6 +3762,49 @@ async fn a_wip_track_without_a_moving_session_is_told_to_the_dot_then_reported_a
     h.advance(5 * 60);
     h.service.watch_stalls().unwrap();
     assert!(stalls(&h.state().await).is_empty());
+}
+
+/// 作業中の列なのに作業が動いていない Track は、見張りが見つけたら看板のカードの Agent の札を赤くする
+/// （#49）。作業が動けば戻る。
+#[tokio::test]
+async fn a_wip_track_whose_work_does_not_move_is_shown_red_on_the_board() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id;
+    let wip = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("wip1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &wip).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let id = h.start(SessionRole::Work, "w").await.session.id;
+    let set = |state: SessionState| {
+        let mut seen = session(&id.0, state);
+        seen.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        seen.role = Some(SessionRole::Work);
+        seen
+    };
+    h.emit(vec![
+        DeckEvent::SessionUpdated(set(SessionState::Idle)),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(track.clone()),
+            session: id.clone(),
+        }),
+    ]);
+    let agent = |state: &StateSnapshot| card_of(state, 1).display.agent;
+
+    h.service.watch_stalls().unwrap();
+    assert_ne!(agent(&h.state().await).tone, CardTone::Failed);
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    let shown = agent(&h.state().await);
+    assert_eq!(shown.label, "作業中だが、作業が動いていない");
+    assert_eq!(shown.tone, CardTone::Failed);
+
+    // 作業が動けば、次の見張りで戻る。
+    h.emit(vec![DeckEvent::SessionUpdated(set(SessionState::Working))]);
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert_ne!(agent(&h.state().await).tone, CardTone::Failed);
 }
 
 /// 並列の作業が同じところを変えていたら dot に知らせ、1時間続けば利用者に知らせ、なくなれば失効させる（#248）。
