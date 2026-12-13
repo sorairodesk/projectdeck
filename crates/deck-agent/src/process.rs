@@ -70,11 +70,11 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         args.push(value.to_string());
     };
 
-    let new_id = || {
-        spec.session_id
-            .as_ref()
-            .map(|id| id.0.clone())
-            .ok_or_else(|| AgentError::Spawn("セッション ID が決まっていない".into()))
+    // 新しく付ける ID も、`--resume` の値と同じ形に限る（#17）。
+    let new_id = || match &spec.session_id {
+        Some(id) if deck_api::is_plain_id(&id.0) => Ok(id.0.clone()),
+        Some(id) => Err(AgentError::Spawn(format!("セッション ID が不正: {id:?}"))),
+        None => Err(AgentError::Spawn("セッション ID が決まっていない".into())),
     };
     match &spec.start {
         StartFrom::New => push("--session-id", &new_id()?),

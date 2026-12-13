@@ -203,6 +203,22 @@ fn missing_files_and_ids_are_errors() {
     assert!(matches!(claude_args(&spec), Err(AgentError::Spawn(_))));
 }
 
+/// 新しく付けるセッションの ID も、引数に紛れ込める形なら断る（#17）。
+#[test]
+fn a_new_session_id_that_reads_as_another_flag_is_refused() {
+    for start in [StartFrom::New, StartFrom::Fork(SessionId("old-id".into()))] {
+        for id in ["--dangerously-skip-permissions", "a b", "../x", "", "x;rm"] {
+            let mut spec = LaunchSpec::work("/work");
+            spec.start = start.clone();
+            spec.session_id = Some(SessionId(id.into()));
+            assert!(
+                matches!(claude_args(&spec), Err(AgentError::Spawn(_))),
+                "{id:?}"
+            );
+        }
+    }
+}
+
 fn all_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
     args.windows(2)
         .filter(|pair| pair[0] == flag)
