@@ -1487,7 +1487,8 @@ public struct CardSession: Codable, Sendable, Equatable, Hashable {
 	/// セッションの名前。なければ省く。
 	public let name: String?
 	public let state: SessionState
-	/// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事の時刻で、読めなければ省く。
+	/// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事のうち最初の時刻
+	/// （紐づけを外して足し直したときは、足し直した時刻）。読めなければ省く。
 	public let started_at: Date?
 
 	public init(session: SessionId, name: String?, state: SessionState, started_at: Date?) {
@@ -5169,9 +5170,10 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	public let display: CardDisplay?
 	/// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
 	public let lane_lock: LaneLock?
-	/// Track の作業セッションの履歴（#44）。今のセッションも終わったセッションも、作業を始めた時刻
-	/// （[`CardSession::started_at`]）の新しい順に並べ、時刻が読めないものは後ろに置く。作業用の
-	/// セッションだけで、会話用と dot は含めない。なければ省く。
+	/// Track の作業セッションの履歴（#44）。Track かつないだ Issue に紐づいたセッションのうち、
+	/// 会話用と dot を除いたもの（役割の分からない Deck の外のセッションは含める）。今のセッションも
+	/// 終わったセッションも、作業を始めた時刻（[`CardSession::started_at`]）の新しい順に並べ、時刻が
+	/// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
 	public let sessions: [CardSession]?
 
 	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {

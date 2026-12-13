@@ -344,9 +344,10 @@ pub struct TrackCard {
     /// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_lock: Option<LaneLock>,
-    /// Track の作業セッションの履歴（#44）。今のセッションも終わったセッションも、作業を始めた時刻
-    /// （[`CardSession::started_at`]）の新しい順に並べ、時刻が読めないものは後ろに置く。作業用の
-    /// セッションだけで、会話用と dot は含めない。なければ省く。
+    /// Track の作業セッションの履歴（#44）。Track かつないだ Issue に紐づいたセッションのうち、
+    /// 会話用と dot を除いたもの（役割の分からない Deck の外のセッションは含める）。今のセッションも
+    /// 終わったセッションも、作業を始めた時刻（[`CardSession::started_at`]）の新しい順に並べ、時刻が
+    /// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<CardSession>,
 }
@@ -360,7 +361,8 @@ pub struct CardSession {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub state: SessionState,
-    /// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事の時刻で、読めなければ省く。
+    /// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事のうち最初の時刻
+    /// （紐づけを外して足し直したときは、足し直した時刻）。読めなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
 }
