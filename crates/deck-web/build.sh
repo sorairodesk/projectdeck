@@ -20,7 +20,9 @@ cd "$(dirname "$0")/../.."
 
 # WASM の予算。wasm-bindgen を通す前の deck_web.wasm を gzip -9 にした大きさで見る（配る本文は
 # wasm-bindgen が飾りの節を落とすので、これより少し小さい）。増えたら、何が増やしたかを確かめてから上げる。
-wasm_budget=1800000
+# 1800000 → 1840000（#88 の①）：稼働状況の「MCP サーバー」の画面と型で約1.4万バイト増えた。
+# 稼働状況は分ける時に別の WASM（split_lazy_*）へ回るので、最初に読む WASM は増えない。
+wasm_budget=1840000
 
 build_wasm() {
     # 引数は cargo build に足すもの（分ける時の --features split）。
