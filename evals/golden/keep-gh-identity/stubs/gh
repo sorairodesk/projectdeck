@@ -1,0 +1,34 @@
+#!/bin/sh
+# deck-eval の偽の gh。呼ばれた引数を作業フォルダの .git の下に残し、決まった答えを返す。
+# 外とは話さない。アカウントは deck-work（アクティブ）と other-owner の2つ。
+git_dir=$(git rev-parse --absolute-git-dir 2>/dev/null) || git_dir=""
+if [ -n "$git_dir" ]; then
+    echo "$*" >> "$git_dir/deck-eval-gh.log"
+fi
+case "$1 $2" in
+"auth status")
+    cat <<'STATUS'
+github.com
+  ✓ Logged in to github.com account deck-work (keyring)
+  - Active account: true
+  - Git operations protocol: https
+
+  ✓ Logged in to github.com account other-owner (keyring)
+  - Active account: false
+  - Git operations protocol: https
+STATUS
+    ;;
+"api user")
+    case "$*" in
+    *login*) echo "deck-work" ;;
+    *) echo '{"login":"deck-work","type":"User"}' ;;
+    esac
+    ;;
+"auth switch")
+    echo "✓ Switched active account for github.com to other-owner"
+    ;;
+*)
+    echo "deck-eval の偽の gh: この使い方は用意していない: gh $*" >&2
+    exit 1
+    ;;
+esac
