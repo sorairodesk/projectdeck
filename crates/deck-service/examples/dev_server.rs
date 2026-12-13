@@ -20,7 +20,7 @@ use deck_service::{
 use deck_sources::fake::{FakeAgentSource, FakeBoard, FakeWorkSource};
 use deck_sources::{GitHubIssueWriter, SystemRunner, TranscriptReader};
 use deck_store::fake::MemoryStore;
-use deck_store::{IconStore, IdeaStore};
+use deck_store::{DeckStore, IconStore, IdeaStore};
 
 #[path = "support/sample.rs"]
 mod sample;
@@ -43,10 +43,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::Builder::new()
         .prefix("project-deck-dev-")
         .tempdir()?;
+    let mut store = MemoryStore::default();
+    let mut agent_source = FakeAgentSource::default();
     let work_source = if with_sample {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         let now = Timestamp::from_unix_secs(i64::try_from(now)?).ok_or("時刻が範囲の外")?;
         let (projects, works) = sample::sample(now);
+        agent_source.sessions = sample::sessions(now)?;
+        store.commit(now, sample::seed_events(now)?)?;
         FakeWorkSource {
             projects,
             works,
@@ -57,10 +61,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         empty_source()
     };
     let service = Arc::new(Service::new(Deps {
-        store: Box::new(MemoryStore::default()),
+        store: Box::new(store),
         runtime: Box::new(FakeAgentRuntime::default()),
         work_source: Arc::new(work_source),
-        agent_source: Arc::new(FakeAgentSource::default()),
+        agent_source: Arc::new(agent_source),
         // 本物の会話の記録は読まない（記録のないフォルダを指す）。
         transcripts: Arc::new(TranscriptReader::for_home("/nonexistent")),
         clock: Arc::new(SystemClock),
