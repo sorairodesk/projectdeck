@@ -206,6 +206,7 @@ mod tests {
             from_fork: false,
             head_branch: format!("feature/pr-{number}"),
             author: "sorairodesk".into(),
+            auto_merge: false,
         }
     }
 
