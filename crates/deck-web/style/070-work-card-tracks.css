@@ -24,3 +24,10 @@ a.work-body:hover { text-decoration: none; }
 .entry.off { color: color-mix(in srgb, var(--ink-subtle) var(--mix-border-soft), transparent); }
 .pr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--ink-muted); }
 
+
+/* 区画（#309）。確定は実線、見込みは点線の枠でロックに使わないと見分ける。重なりは待ちの色 */
+.lane-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.lane { font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--ink-muted); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-chip); padding: 0 var(--space-2); white-space: nowrap; }
+.lane-planned { border-style: dashed; color: var(--ink-subtle); background: transparent; }
+.lane-note { font-size: var(--text-xs); color: var(--ink-subtle); }
+.lane-overlap { color: var(--warn); overflow-wrap: anywhere; }
