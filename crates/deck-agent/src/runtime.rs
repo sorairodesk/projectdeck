@@ -10,10 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, TurnId};
 
-use crate::machine::{Machine, Output};
 use crate::{
-    AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, ImageInput, LaunchSpec,
-    PermissionDecision, ProcessCliLauncher, ProcessExit, StartFrom, StartedSession,
+    AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, ExecutorSession,
+    ImageInput, LaunchSpec, PermissionDecision, ProcessCliLauncher, ProcessExit, SessionOutput,
+    StartFrom, StartedSession,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -23,11 +23,12 @@ const POLL: Duration = Duration::from_millis(20);
 struct Handle<W> {
     pid: u32,
     stdin: Arc<Mutex<W>>,
-    machine: Arc<Mutex<Machine>>,
+    machine: Arc<Mutex<Box<dyn ExecutorSession>>>,
     reader: JoinHandle<()>,
 }
 
-/// `claude` の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを止める。
+/// 実行役の CLI（既定は `claude`）の子プロセスを持つ [`AgentRuntime`]。drop すると、持っているプロセスを
+/// 止める。どの実行役を起動するかは `launcher` の [`CliLauncher::executor`] で決まる（#90）。
 pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     launcher: L,
     host: HostId,
@@ -80,12 +81,12 @@ where
     fn apply<T>(
         &self,
         session: &SessionId,
-        change: impl FnOnce(&mut Machine) -> Result<(T, Output), AgentError>,
+        change: impl FnOnce(&mut dyn ExecutorSession) -> Result<(T, SessionOutput), AgentError>,
     ) -> Result<T, AgentError> {
         let handle = self.handle(session)?;
         let (value, replies) = {
             let mut machine = lock(&handle.machine);
-            let (value, out) = change(&mut machine)?;
+            let (value, out) = change(&mut **machine)?;
             emit(&self.events, out.events, out.spans);
             (value, out.replies)
         };
@@ -103,7 +104,7 @@ where
     fn shutdown(&self, handle: Handle<L::Writer>) -> Result<(), AgentError> {
         let busy = {
             let mut machine = lock(&handle.machine);
-            machine.closing = true;
+            machine.set_closing();
             machine.busy() && machine.exit_code().is_none()
         };
         if busy {
@@ -153,7 +154,9 @@ where
         let CliChild { pid, stdin, stdout } = self.launcher.launch(&spec)?;
         let stdin = Arc::new(Mutex::new(stdin));
         let mut machine =
-            Machine::new(&spec, id.clone(), spec.host_or(&self.host), pid).with_ms_clock(now_ms);
+            self.launcher
+                .executor()
+                .session(&spec, id.clone(), spec.host_or(&self.host), pid);
         let started = machine.started(now());
         emit(&self.events, started.events, started.spans);
         let machine = Arc::new(Mutex::new(machine));
@@ -300,7 +303,7 @@ fn reap<W: CliWriter>(stdin: &Mutex<W>, grace: Duration) -> Result<ProcessExit, 
 fn read_loop<R: CliReader, W: CliWriter>(
     mut stdout: R,
     stdin: &Mutex<W>,
-    machine: &Mutex<Machine>,
+    machine: &Mutex<Box<dyn ExecutorSession>>,
     events: &Sinks,
 ) {
     loop {
@@ -331,7 +334,7 @@ fn read_loop<R: CliReader, W: CliWriter>(
 }
 
 /// スパンの時刻に使う UNIX 時刻のミリ秒。
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as i64)
