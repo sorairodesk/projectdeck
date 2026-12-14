@@ -166,7 +166,8 @@ def gh_api(path: str, *extra: str):
         raise GitHubError(f"gh api {path}: {e.stderr.strip() or e}") from e
     except subprocess.TimeoutExpired as e:
         raise GitHubError(f"gh api {path}: 時間切れ") from e
-    return json.loads(out)
+    # ワークフローの起動（dispatches）などは、本文のない 204 を返す。
+    return json.loads(out) if out.strip() else None
 
 
 def parse_time(text: str | None) -> dt.datetime | None:
@@ -326,11 +327,28 @@ def update(
         return TURN
     mine = next(pr for pr in prs if pr.number == turn)
     head = mine.head
+    # 押したあとしばらくは、GitHub の mergeable_state が古い（behind）ままのことがある。前の実行が押した
+    # あとにもう1度番になっても、押さない（押すと断られて、取り込み済みの PR からラベルを外してしまう）。
+    try:
+        if up_to_date(repo, turn):
+            print(f"Update branch：#{turn} はもう取り込み済み。押さない。")
+            return TURN
+    except GitHubError as e:
+        print(f"#{turn} が取り込み済みか分からない: {e}", file=sys.stderr)
+        return ERROR_GITHUB
     try:
         # head が読んだときと違えば（その間に push があれば）GitHub が断る。
         gh_api(f"repos/{repo}/pulls/{turn}/update-branch", "-X", "PUT", "-f", f"expected_head_sha={head}")
     except GitHubError as e:
         print(f"Update branch：#{turn} に押せない: {e}", file=sys.stderr)
+        try:
+            if up_to_date(repo, turn):
+                # 読んだあとに、別の実行かレーンが取り込んでいた。外すものはない。
+                print(f"#{turn} はもう取り込み済みだった。ラベルはそのまま。")
+                return TURN
+        except GitHubError as e2:
+            print(f"#{turn} が取り込み済みか分からない: {e2}", file=sys.stderr)
+            return ERROR_GITHUB
         if label:
             return give_back(repo, turn, label, str(e))
         return ERROR_GITHUB
@@ -338,6 +356,14 @@ def update(
     if dispatch:
         return run_workflow(repo, turn, mine.branch, head, dispatch)
     return TURN
+
+
+def up_to_date(repo: str, number: int) -> bool:
+    """PR の head が、merge 先の今の先頭を含んでいるか（取り込み済みか）。"""
+    detail = gh_api(f"repos/{repo}/pulls/{number}")
+    base, head = detail["base"]["ref"], detail["head"]["sha"]
+    compare = gh_api(f"repos/{repo}/compare/{base}...{head}")
+    return compare.get("behind_by", 1) == 0
 
 
 def give_back(repo: str, number: int, label: str, reason: str) -> int:
