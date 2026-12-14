@@ -293,6 +293,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         repeat(service.clone(), every.coordinators, Service::watch_stalls),
         // 並列の作業が merge でぶつかりそうかを見張る（15分おき。中で間隔を数える）。
         repeat(service.clone(), every.coordinators, Service::watch_overlaps),
+        // 区画の外を触り始めた Track を dot に知らせる（#248）。15分より詰めない。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_lane_drift,
+        ),
         // 判断の答え合わせを週に1回開く（#216。中で間隔を数える）。
         repeat(
             service.clone(),
