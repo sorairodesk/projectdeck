@@ -307,7 +307,7 @@ pub(crate) fn span(secs: i64) -> String {
 }
 
 /// 時間の使い方の1行。0 の項目は書かない。
-fn time_use_row(row: &WeeklyTimeUse, filtered: bool) -> String {
+pub(crate) fn time_use_row(row: &WeeklyTimeUse, filtered: bool) -> String {
     let parts: Vec<String> = [
         ("着手待ち", row.todo_secs),
         ("作業中", row.in_progress_secs),
