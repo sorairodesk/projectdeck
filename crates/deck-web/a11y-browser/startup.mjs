@@ -93,8 +93,20 @@ async function measure(browser, base, view) {
 
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text()}`);
+  });
+  page.on("requestfailed", (request) => errors.push(`読めなかった: ${request.url()} ${request.failure()?.errorText ?? ""}`));
+  page.on("response", (response) => {
+    if (response.status() >= 400) errors.push(`${response.status()}: ${response.url()}`);
+  });
   await page.goto(`${base}/web/#/`, { waitUntil: "load" });
-  await page.waitForFunction(() => window.__deckMounted !== undefined, null, { timeout: 90_000 });
+  try {
+    await page.waitForFunction(() => window.__deckMounted !== undefined, null, { timeout: 90_000 });
+  } catch (error) {
+    const body = await page.evaluate(() => document.body?.innerHTML.slice(0, 500) ?? "").catch(() => "");
+    throw new Error(`${view.name}: 画面の部品が出なかった（${errors.join(" / ") || "エラーなし"}）\n${body}`, { cause: error });
+  }
   // 画面は記録を1分ためてから送るので、隠れた時と同じ合図（pagehide）で今すぐ送らせる。合図は測りを
   // 止めもするので、「読み込み中…」が全部消えて少し経ち、「起動」を記録し終えてから1回だけ送る。
   await page.waitForFunction(
