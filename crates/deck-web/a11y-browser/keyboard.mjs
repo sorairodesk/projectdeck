@@ -117,7 +117,7 @@ function short(info) {
 const speechFound = new Map();
 
 /// 読み上げで聞こえる1行：役割「名前」（状態）。
-function heard(info) {
+export function heard(info) {
   if (!info) return "（文書の頭）";
   const words = { checked: ["入", "切"], pressed: ["押されている", "押されていない"], expanded: ["開いている", "閉じている"], selected: ["選ばれている", ""] };
   const states = Object.entries(info.states ?? {})
@@ -127,7 +127,7 @@ function heard(info) {
 }
 
 /// 読み上げの欠け。名前が空は、キーボードの unnamed で数える。
-function speechGaps(info) {
+export function speechGaps(info) {
   const found = [];
   if (!info) return found;
   if (NO_ROLES.has(info.role)) found.push(["no-role", `役割が「${info.role || "なし"}」`]);
