@@ -54,7 +54,7 @@ jobs:
     steps:
       # スクリプトはこのワークフローと同じ commit のものを使う（pull_request ではワークフロー自体も PR の
       # ものが動くので、develop のスクリプトを使っても守りにはならず、引数が合わなくなるだけ）。
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # 番が来ていない（終了コード 1）のは失敗にしない。GitHub に断られた（3）は失敗にする。
