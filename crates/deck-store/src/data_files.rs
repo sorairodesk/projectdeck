@@ -49,11 +49,31 @@ pub const DATA_FILES: &[&str] = &[
     "measurement-contracts.json",
     // 検索の質の記録（#218）。探した語と開いたかの記録で、ほかから作り直せない。
     "search-log.jsonl",
+    // 窓口（Duet・Muse など）のトークンの指紋と便り（`service/cloud/gateway.rs`、cloud.json の横）。
+    // なくすと窓口のトークンが通らなくなり、作り直して渡し直すことになる。
+    "gateway.json",
+    // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
+    "mcp-servers.json",
+    // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。
+    "notifications.json",
+    // おやすみモードの状態（#412）。なくすと今のモードと、夜の間に Deck が答えた判断待ちの記録
+    // （朝のまとめに使う）が消える。
+    "overnight.json",
+    // PR の節目の知らせ済みの印と CI の直しの繰り返しの記録。なくすと同じ知らせをもう一度送る。
+    "pr-notices.json",
+    // 失敗の記録（#150）。ほかから作り直せない（今の失敗は書き直せるが、過去の分は消える）。
+    "incidents.jsonl",
+    // レビューの当たり外れの記録（#249）。
+    "review-findings.jsonl",
+    // MCP の窓口で呼ばれた道具の履歴（#244）。後から辿るための記録。
+    "mcp-calls.jsonl",
+    // 画面の表示時間の記録（#243）。版の切り替えで消えないようファイルに残している。
+    "perf.jsonl",
 ];
 
 /// 写さないもの。どれも理由があって外す。ここにも [`DATA_FILES`] にもない名前は、知らないものとして
 /// 知らせる（新しいデータの置き場所を足したときに、写し忘れに気づけるように）。
-const NOT_COPIED: &[&str] = &[
+pub const NOT_COPIED: &[&str] = &[
     // 保存先。backup_database で Online Backup API を使って写す（ファイルのコピーでは WAL を取りこぼす）。
     "deck.sqlite3",
     // 写しの置き場所そのもの。
@@ -72,6 +92,8 @@ const NOT_COPIED: &[&str] = &[
     // 端末に入る SSH の鍵（devices の identity_file・known_hosts の置き場所）。鍵は写しに入れない。
     // なくしたら鍵を作り直して端末に登録し直す。
     "ssh",
+    // `deck-service --agent-check` の使い捨ての作業フォルダ。
+    "agent-check",
 ];
 
 /// 名前が SQLite の横のファイルか、書きかけの一時フォルダか。
