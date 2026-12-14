@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deck_api::{McpSecretEntry, McpTransport, SetMcpServerRequest, Timestamp};
+use deck_api::{McpImportRequest, McpSecretEntry, McpTransport, SetMcpServerRequest, Timestamp};
 use deck_sources::{CommandOutput, CommandRunner, SourceError};
 
 use super::*;
@@ -327,4 +327,150 @@ fn stdio_failure_shows_stderr_without_the_env_values() {
         .unwrap();
     let result = list.test("missing", now()).unwrap();
     assert!(result.error.unwrap().contains("起こせない"));
+}
+
+fn pasted(text: &str, keys: &[&str]) -> McpImportRequest {
+    McpImportRequest {
+        source: deck_api::McpImportSource::Pasted,
+        text: Some(text.into()),
+        keys: keys.iter().map(|key| key.to_string()).collect(),
+    }
+}
+
+#[test]
+fn import_reads_claude_desktop_and_vscode_without_returning_values() {
+    let list = servers(Arc::default());
+    list.set(stdio("github", "old", &[])).unwrap();
+    let desktop = r#"{"mcpServers":{
+        "github":{"command":"npx","args":["-y","@modelcontextprotocol/server-github"],
+                  "env":{"GITHUB_TOKEN":"ghp_secret_value"}},
+        "remote":{"url":"https://mcp.example.com/mcp","headers":{"Authorization":"Bearer abc123456"}},
+        "old":{"type":"sse","url":"https://example.com/sse"},
+        "deck":{"command":"x"}}}"#;
+    let preview = list.preview_import(&pasted(desktop, &[])).unwrap();
+    let text = serde_json::to_string(&preview).unwrap();
+    assert!(!text.contains("ghp_secret_value") && !text.contains("abc123456"));
+    let by = |name: &str| {
+        preview
+            .candidates
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap()
+            .clone()
+    };
+    let github = by("github");
+    assert!(github.exists && github.problem.is_none());
+    assert_eq!(github.env, ["GITHUB_TOKEN"]);
+    assert_eq!(github.target, "npx -y @modelcontextprotocol/server-github");
+    // url だけで type のないもの（Cursor の書き方）は http。
+    assert_eq!(by("remote").transport, Some(McpTransport::Http));
+    assert_eq!(by("remote").headers, ["Authorization"]);
+    assert!(by("old").problem.unwrap().contains("sse"));
+    assert!(by("deck").problem.is_some());
+
+    // 選んだものだけを取り込み、同じ名前は置き換える。
+    let remote = by("remote");
+    let keys = [github.key.as_str(), remote.key.as_str()];
+    let after = list.import(&pasted(desktop, &keys)).unwrap();
+    assert_eq!(after.servers.len(), 2);
+    let state = list.lock();
+    assert_eq!(
+        state.saved.servers["github"].command.as_deref(),
+        Some("npx")
+    );
+    assert_eq!(
+        state.saved.servers["github"].env["GITHUB_TOKEN"],
+        "ghp_secret_value"
+    );
+    drop(state);
+    // 取り込めない候補を選ぶと、何も変えずに断る。
+    assert!(list.import(&pasted(desktop, &[&by("old").key])).is_err());
+    assert!(list.import(&pasted(desktop, &["9/nothing"])).is_err());
+
+    let vscode = r#"{"inputs":[],"servers":{
+        "fetch":{"type":"stdio","command":"uvx","args":["mcp-server-fetch"],
+                 "env":{"KEY":"${env:FETCH_KEY}","UNUSED":null}},
+        "asked":{"type":"http","url":"https://x.example/mcp","headers":{"A":"${input:token}"}},
+        "fromfile":{"type":"stdio","command":"x","envFile":"${workspaceFolder}/.env"}}}"#;
+    let preview = list.preview_import(&pasted(vscode, &[])).unwrap();
+    assert_eq!(preview.candidates.len(), 3);
+    let fetch = &preview.candidates[1];
+    assert_eq!(fetch.name, "fetch");
+    assert_eq!(fetch.env, ["KEY"]);
+    assert!(
+        preview.candidates[0]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("input")
+    );
+    assert!(
+        preview.candidates[2]
+            .problem
+            .as_deref()
+            .unwrap()
+            .contains("envFile")
+    );
+    list.import(&pasted(vscode, &[&fetch.key])).unwrap();
+    assert_eq!(
+        list.lock().saved.servers["fetch"].env["KEY"],
+        "${FETCH_KEY}"
+    );
+
+    // 箱を省いて名前ごとの表だけを貼っても読む。読めないものは理由を返す。
+    let bare = r#"{"one":{"command":"a"}}"#;
+    assert_eq!(
+        list.preview_import(&pasted(bare, &[]))
+            .unwrap()
+            .candidates
+            .len(),
+        1
+    );
+    assert!(list.preview_import(&pasted("{ x", &[])).is_err());
+    assert!(list.preview_import(&pasted(r#"{"a":1}"#, &[])).is_err());
+}
+
+#[test]
+fn import_reads_claude_code_user_and_local_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".claude.json");
+    std::fs::write(
+        &file,
+        r#"{"numStartups":3,"mcpServers":{"everywhere":{"type":"http","url":"https://a.example/mcp"}},
+            "projects":{"/home/u/repo":{"history":[],"mcpServers":{"local":{"command":"node","args":["s.js"]}}},
+                        "/home/u/empty":{"mcpServers":{}}}}"#,
+    )
+    .unwrap();
+    let list = servers(Arc::default()).with_claude_code(vec![file]);
+    let request = McpImportRequest {
+        source: deck_api::McpImportSource::ClaudeCode,
+        text: None,
+        keys: Vec::new(),
+    };
+    let preview = list.preview_import(&request).unwrap();
+    let origins: Vec<(&str, &str)> = preview
+        .candidates
+        .iter()
+        .map(|c| (c.name.as_str(), c.origin.as_str()))
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            ("everywhere", "全部の企画"),
+            ("local", "/home/u/repo の企画")
+        ]
+    );
+    let keys = preview.candidates.iter().map(|c| c.key.clone()).collect();
+    let after = list.import(&McpImportRequest { keys, ..request }).unwrap();
+    assert_eq!(after.servers.len(), 2);
+
+    let missing = servers(Arc::default()).with_claude_code(vec![dir.path().join("none.json")]);
+    let error = missing
+        .preview_import(&McpImportRequest {
+            source: deck_api::McpImportSource::ClaudeCode,
+            text: None,
+            keys: Vec::new(),
+        })
+        .unwrap_err();
+    assert!(error.contains(".claude.json"));
 }

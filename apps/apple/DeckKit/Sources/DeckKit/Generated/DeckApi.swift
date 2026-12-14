@@ -4351,6 +4351,82 @@ public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// サーバーとのつなぎ方。
+public enum McpTransport: String, Codable, Sendable, Equatable, Hashable {
+	/// サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。
+	case stdio
+	/// URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。
+	case http
+}
+
+/// 取り込める候補1つ。値は返さない。
+public struct McpImportCandidate: Codable, Sendable, Equatable, Hashable {
+	/// 取り込むときに指す鍵（読んだ場所と名前から作る）。
+	public let key: String
+	public let name: String
+	/// 読んだ場所（「全部の企画」「/home/…/repo の企画」など）。
+	public let origin: String
+	/// 扱えるつなぎ方なら書く。
+	public let transport: McpTransport?
+	/// コマンドと引数か、URL。
+	public let target: String
+	public let env: [String]?
+	public let headers: [String]?
+	/// 同じ名前のサーバーがもう置いてある（取り込むと置き換える）。
+	public let exists: Bool
+	/// 取り込めないわけ。あれば選べない。
+	public let problem: String?
+
+	public init(key: String, name: String, origin: String, transport: McpTransport?, target: String, env: [String]?, headers: [String]?, exists: Bool, problem: String?) {
+		self.key = key
+		self.name = name
+		self.origin = origin
+		self.transport = transport
+		self.target = target
+		self.env = env
+		self.headers = headers
+		self.exists = exists
+		self.problem = problem
+	}
+}
+
+/// 取り込みの候補（`POST /v2/mcp-servers/import/preview` の応答）。
+public struct McpImportPreview: Codable, Sendable, Equatable, Hashable {
+	public let candidates: [McpImportCandidate]
+
+	public init(candidates: [McpImportCandidate]) {
+		self.candidates = candidates
+	}
+}
+
+/// どこから取り込むか（#88 の②）。
+public enum McpImportSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 貼った設定（[`McpImportRequest::text`]）。Claude Desktop の `claude_desktop_config.json`、
+	/// Claude Code の `.mcp.json`・`~/.claude.json`、Cursor の `mcp.json`（`mcpServers`）と、
+	/// VS Code の `mcp.json`（`servers`）を読む。
+	case pasted
+	/// サービスの PC の Claude Code の設定（`~/.claude.json`、`CLAUDE_CONFIG_DIR` があればその中）。
+	/// 全部の企画で使う分（user）と、企画ごとの分（local）を読む。
+	case claudeCode = "claude_code"
+}
+
+/// 取り込みの候補を見る（`POST /v2/mcp-servers/import/preview`）か、選んで取り込む
+/// （`POST /v2/mcp-servers/import`）。
+public struct McpImportRequest: Codable, Sendable, Equatable, Hashable {
+	public let source: McpImportSource
+	/// 貼った設定（[`McpImportSource::Pasted`] のとき）。
+	public let text: String?
+	/// 取り込む候補の [`McpImportCandidate::key`]。見るだけのときは空。同じ名前のサーバーが
+	/// あれば置き換える。
+	public let keys: [String]?
+
+	public init(source: McpImportSource, text: String?, keys: [String]?) {
+		self.source = source
+		self.text = text
+		self.keys = keys
+	}
+}
+
 /// 環境変数かヘッダーの1つ。
 public struct McpSecretEntry: Codable, Sendable, Equatable, Hashable {
 	public let name: String
@@ -4361,14 +4437,6 @@ public struct McpSecretEntry: Codable, Sendable, Equatable, Hashable {
 		self.name = name
 		self.value = value
 	}
-}
-
-/// サーバーとのつなぎ方。
-public enum McpTransport: String, Codable, Sendable, Equatable, Hashable {
-	/// サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。
-	case stdio
-	/// URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。
-	case http
 }
 
 /// つながるか試した結果。`initialize` に答え、`tools/list` で道具の一覧が取れたら `ok`。
