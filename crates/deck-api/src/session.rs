@@ -267,6 +267,16 @@ pub struct LaunchStamp {
     /// `AgentSession::cli_version` にあることがある）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cli_version: Option<String>,
+    /// 作業セッションを起こした Claude のアカウントの名前（#646、docs/claude-accounts.md）。フォルダの
+    /// 道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。
+    /// 再開と fork は、最後の記録のこの名前で起こす。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_account: Option<String>,
+    /// 作業セッションを、アカウントを使わずその端末の既定のログインで起こした（#646）。名前を残す前の版の
+    /// 記録（`false` で `claude_account` もない）と分けるための印。再開と fork は、企画のアカウントが
+    /// 後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub claude_default_login: bool,
 }
 
 /// [`ModelSource`] を読む。後の版が足した、この版の知らない層は `None` にする（行や応答ごと

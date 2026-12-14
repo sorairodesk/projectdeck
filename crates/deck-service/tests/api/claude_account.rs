@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 use crate::common::*;
 use deck_agent::{ClaudeAccount, LoginCheck, LoginState};
 use deck_service::ClaudeAccounts;
+use deck_store::AgentConfigStore;
 
 /// 確かめた端末（サービスの PC は `None`）とフォルダ。
 type Calls = Arc<Mutex<Vec<(Option<HostId>, String)>>>;
@@ -327,4 +328,583 @@ async fn an_account_without_a_folder_for_the_host_is_not_used_there() {
         asks[0].ask
     );
     assert!(login.calls().is_empty());
+}
+
+/// 2つのアカウントを書き、企画 p はファイルで lab にする。
+const TWO: &str = r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"},
+                                   "work": {"config_dir": "~/.claude-work"}},
+                      "projects": {"p": "lab"}}"#;
+
+fn two(h: &Harness, login: &FakeLogin) {
+    enable(h, TWO, login);
+}
+
+fn pick(
+    project: &str,
+    account: Option<&str>,
+    default_login: bool,
+    k: &str,
+) -> SetProjectClaudeAccountRequest {
+    SetProjectClaudeAccountRequest {
+        project: ProjectId(project.into()),
+        account: account.map(Into::into),
+        default_login,
+        idempotency_key: key(k),
+    }
+}
+
+fn named(dir: &str, name: &str) -> Option<ClaudeAccount> {
+    Some(ClaudeAccount {
+        name: name.into(),
+        config_dir: dir.into(),
+    })
+}
+
+/// 起動の記録の最後に残ったアカウントの名前。
+async fn recorded(h: &Harness, id: &SessionId) -> Option<String> {
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{id}")).await).await;
+    shown.launches.last().and_then(|l| l.claude_account.clone())
+}
+
+/// 作業セッションの起動の記録には、アカウントの名前だけが残る（フォルダの道のりは残さない）。
+#[tokio::test]
+async fn the_launch_record_keeps_the_account_name_only() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    enable(&h, LAB, &login);
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request("w1")).await).await;
+    let id = started.session.id;
+    assert_eq!(recorded(&h, &id).await.as_deref(), Some("lab"));
+    let shown = h.get(&format!("/v2/sessions/{id}")).await;
+    let text = String::from_utf8(
+        shown
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!text.contains(".claude-lab"), "{text}");
+
+    // 既定のログインで起こしたセッションには名前を残さない。
+    let h = work_harness();
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request("w1")).await).await;
+    assert_eq!(recorded(&h, &started.session.id).await, None);
+}
+
+/// 画面で選んだ対応はファイルの対応より先に使う。「既定のログイン」は対応を外し、省くとファイルの
+/// 対応に戻る。一覧には名前と出どころだけを返す。
+#[tokio::test]
+async fn the_screen_choice_comes_before_the_file() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    two(&h, &login);
+
+    let listed: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert_eq!(listed.accounts, ["lab", "work"]);
+    assert_eq!(
+        listed.selected,
+        [ProjectClaudeAccount {
+            project: ProjectId("p".into()),
+            account: Some("lab".into()),
+            source: ClaudeAccountSource::File,
+        }]
+    );
+    let text = serde_json::to_string(&listed).unwrap();
+    assert!(!text.contains(".claude"), "フォルダは返さない: {text}");
+
+    let chosen: ClaudeAccountsResponse = read(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("work"), false, "c1"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(chosen.selected[0].account.as_deref(), Some("work"));
+    assert_eq!(chosen.selected[0].source, ClaudeAccountSource::Screen);
+    read::<SessionResponse>(h.post("/v2/sessions", &work_request("w1")).await).await;
+    assert_eq!(
+        last_start(&h).claude_account,
+        named("~/.claude-work", "work")
+    );
+
+    let chosen: ClaudeAccountsResponse = read(
+        h.post("/v2/project-claude-account", &pick("p", None, true, "c2"))
+            .await,
+    )
+    .await;
+    assert_eq!(chosen.selected[0].account, None);
+    assert_eq!(chosen.selected[0].source, ClaudeAccountSource::Screen);
+    read::<SessionResponse>(h.post("/v2/sessions", &work_request("w2")).await).await;
+    assert_eq!(last_start(&h).claude_account, None, "既定のログイン");
+
+    let back: ClaudeAccountsResponse = read(
+        h.post("/v2/project-claude-account", &pick("p", None, false, "c3"))
+            .await,
+    )
+    .await;
+    assert_eq!(back.selected[0].source, ClaudeAccountSource::File);
+    read::<SessionResponse>(h.post("/v2/sessions", &work_request("w3")).await).await;
+    assert_eq!(last_start(&h).claude_account, lab("~/.claude-lab"));
+}
+
+/// 知らない名前・知らない企画・両方の指定は断る。アカウントを書いていなければ選べない。
+#[tokio::test]
+async fn unknown_names_and_projects_are_refused() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    two(&h, &login);
+    error(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("other"), false, "x1"),
+        )
+        .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    error(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("lab"), true, "x2"),
+        )
+        .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    error(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("nope", Some("lab"), false, "x3"),
+        )
+        .await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+    let listed: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert_eq!(
+        listed.selected[0].source,
+        ClaudeAccountSource::File,
+        "変えていない"
+    );
+
+    let h = work_harness();
+    let empty: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert!(empty.accounts.is_empty() && empty.selected.is_empty());
+    error(
+        h.post("/v2/project-claude-account", &pick("p", None, true, "x4"))
+            .await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+}
+
+/// bot の道具と窓口からは変えられない（道具に出さず、クラウドの窓口は画面の API に届かない）。
+#[tokio::test]
+async fn bots_cannot_change_the_account() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    two(&h, &login);
+    let app = mcp_router(h.service.clone());
+    let listed = mcp(&app, "global", "tools/list", serde_json::json!({})).await;
+    let names: Vec<String> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!names.is_empty());
+    assert!(
+        names.iter().all(|name| !name.contains("account")),
+        "{names:?}"
+    );
+    let cloud = cloud_router(h.service.clone());
+    let body = serde_json::to_string(&pick("p", Some("work"), false, "b1")).unwrap();
+    let request = Request::post("/v2/project-claude-account")
+        .header(header::HOST, "deck-server.example.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(
+        cloud.oneshot(request).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let listed: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert_eq!(listed.selected[0].source, ClaudeAccountSource::File);
+}
+
+/// 再開と fork は、企画の今の対応ではなく、そのセッションに残った名前で起こす。名前が残っていない
+/// セッションは今の対応で起こす。
+#[tokio::test]
+async fn resume_and_fork_use_the_recorded_account() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    two(&h, &login);
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request("w1")).await).await;
+    let id = started.session.id;
+    assert_eq!(recorded(&h, &id).await.as_deref(), Some("lab"));
+    // 企画を work に変えても、lab で始めたセッションの fork は lab で起こす。
+    read::<ClaudeAccountsResponse>(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("work"), false, "c1"),
+        )
+        .await,
+    )
+    .await;
+    h.service.pump_runtime();
+    let forked = h.fork(&id, "f1").await;
+    assert_eq!(last_start(&h).claude_account, lab("~/.claude-lab"));
+    assert_eq!(
+        recorded(&h, &forked.session.id).await.as_deref(),
+        Some("lab")
+    );
+
+    // 前の実行のセッションとして残ったものを起こし直すときも lab。
+    let work = tempfile::tempdir().unwrap();
+    h.service.shutdown();
+    let mut kept = session(&id.0, SessionState::Unknown);
+    kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    kept.role = Some(SessionRole::Work);
+    kept.cwd = Some(work.path().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(kept)]);
+    let path = format!("/v2/sessions/{id}/messages");
+    let _: SendOutcome = read(h.post(&path, &say("続きをお願い", "r1")).await).await;
+    let spec = last_start(&h);
+    assert_eq!(spec.start, StartFrom::Resume(id.clone()));
+    assert_eq!(spec.claude_account, lab("~/.claude-lab"));
+
+    // 新しく始めるセッションは今の対応（work）。
+    read::<SessionResponse>(h.post("/v2/sessions", &work_request("w2")).await).await;
+    assert_eq!(
+        last_start(&h).claude_account,
+        named("~/.claude-work", "work")
+    );
+}
+
+/// 起動したセッションと同じ場所・紐づけで、起動の記録だけがない（前の版で起こした）セッションを置く。
+async fn copy_without_records(h: &Harness, from: &SessionId, id: &str) -> SessionId {
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{from}")).await).await;
+    let mut copy = shown.session;
+    copy.id = SessionId(id.into());
+    // 応答には作業フォルダを出さないので、実在する場所を書く。
+    std::fs::create_dir_all("/tmp/deck-test-x").unwrap();
+    copy.cwd = Some("/tmp/deck-test-x".into());
+    h.emit(vec![
+        DeckEvent::SessionUpdated(copy),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Work(work_ref(1)),
+            session: SessionId(id.into()),
+        }),
+    ]);
+    SessionId(id.into())
+}
+
+fn fork_request(k: &str) -> ForkSessionRequest {
+    ForkSessionRequest {
+        prompt: None,
+        idempotency_key: key(k),
+    }
+}
+
+/// 名前を残す前の版で起こしたセッションは、今の企画の対応で起こし直す。
+#[tokio::test]
+async fn sessions_from_older_versions_follow_the_project() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    two(&h, &login);
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request("w1")).await).await;
+    let old = copy_without_records(&h, &started.session.id, "old").await;
+    h.service.pump_runtime();
+    h.fork(&old, "f1").await;
+    assert_eq!(
+        last_start(&h).claude_account,
+        lab("~/.claude-lab"),
+        "今の対応"
+    );
+}
+
+/// 既定のログインで起こしたセッションは、あとで企画にアカウントを選んでも既定のログインで起こす
+/// （会話の記録は既定のフォルダにある）。
+#[tokio::test]
+async fn default_login_sessions_stay_on_the_default_login() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::Ready);
+    two(&h, &login);
+    read::<ClaudeAccountsResponse>(
+        h.post("/v2/project-claude-account", &pick("p", None, true, "c1"))
+            .await,
+    )
+    .await;
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request("w1")).await).await;
+    let id = started.session.id;
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{id}")).await).await;
+    let last = shown.launches.last().unwrap();
+    assert!(last.claude_default_login);
+    assert_eq!(last.claude_account, None);
+    // 企画を lab に選び直しても、このセッションの fork は既定のログイン。
+    read::<ClaudeAccountsResponse>(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("lab"), false, "c2"),
+        )
+        .await,
+    )
+    .await;
+    h.service.pump_runtime();
+    let forked = h.fork(&id, "f1").await;
+    assert_eq!(last_start(&h).claude_account, None);
+    let shown: SessionResponse =
+        read(h.get(&format!("/v2/sessions/{}", forked.session.id)).await).await;
+    assert!(shown.launches.last().unwrap().claude_default_login);
+}
+
+/// アカウントごとにログインの状態を分ける偽の確かめ。名前を入れたアカウントはフォルダがない。
+#[derive(Clone, Default)]
+struct PerAccount(Arc<Mutex<Vec<String>>>);
+
+impl LoginCheck for PerAccount {
+    fn check(&self, _remote: Option<&RemoteHost>, account: &ClaudeAccount) -> LoginState {
+        if self.0.lock().unwrap().contains(&account.name) {
+            LoginState::NoFolder
+        } else {
+            LoginState::Ready
+        }
+    }
+}
+
+/// 残った名前のアカウントを今は使えなければ、既定のアカウントにも今の対応（work）にも回さずに断る。
+/// 断る文にはフォルダの道のりを入れない。残った名前がファイルから消えていても同じく断る。
+#[tokio::test]
+async fn lost_accounts_are_refused_without_folder_paths() {
+    // ファイルにないアカウント gone で起こした記録を、前の起動の分として置いておく。
+    let mut store = MemoryStore::default();
+    store
+        .add_launch_stamp(
+            &SessionId("on-gone".into()),
+            &LaunchStamp {
+                executor: "claude_code".into(),
+                model: None,
+                effort: None,
+                permission_mode: None,
+                settings_hash: "h".into(),
+                at: at(T0),
+                model_source: None,
+                cli_version: None,
+                claude_account: Some("gone".into()),
+                claude_default_login: false,
+            },
+        )
+        .unwrap();
+    let h = harness_built(store, None, true, None);
+    h.service.poll_works().unwrap();
+    let check = PerAccount::default();
+    let accounts = ClaudeAccounts::read(TWO, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, Arc::new(check.clone()))
+        .unwrap();
+    let started: SessionResponse = read(h.post("/v2/sessions", &work_request("w1")).await).await;
+    let id = started.session.id;
+    assert_eq!(last_start(&h).claude_account, lab("~/.claude-lab"));
+    read::<ClaudeAccountsResponse>(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("work"), false, "c1"),
+        )
+        .await,
+    )
+    .await;
+    check.0.lock().unwrap().push("lab".into());
+    h.advance(601);
+    h.service.pump_runtime();
+    let before = starts(&h).len();
+    let refused = error(
+        h.post(&format!("/v2/sessions/{id}/fork"), &fork_request("f2"))
+            .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(
+        refused.message.contains("アカウント lab"),
+        "{}",
+        refused.message
+    );
+    assert!(!refused.message.contains(".claude"), "{}", refused.message);
+    assert_eq!(refused.hint, Some(ApiErrorHint::NewSession));
+    assert_eq!(starts(&h).len(), before, "work にも既定にも回さない");
+    assert!(
+        account_asks(&h).await.is_empty(),
+        "企画のアカウントの判断待ちは出さない"
+    );
+    // 新しく始めるセッションは今の対応（work）で動く。
+    read::<SessionResponse>(h.post("/v2/sessions", &work_request("w2")).await).await;
+    assert_eq!(
+        last_start(&h).claude_account,
+        named("~/.claude-work", "work")
+    );
+
+    let before = starts(&h).len();
+    let gone = copy_without_records(&h, &id, "on-gone").await;
+    let refused = error(
+        h.post(&format!("/v2/sessions/{gone}/fork"), &fork_request("f3"))
+            .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert!(
+        refused.message.contains("アカウント gone"),
+        "{}",
+        refused.message
+    );
+    assert_eq!(starts(&h).len(), before);
+}
+
+/// 選んだ対応のファイルが壊れていても Deck は動き（ファイルの対応で）、上書きで消さないよう選び直しは
+/// 断る。名前でない項目と、名前に使えない文字の項目は読み飛ばす。
+#[tokio::test]
+async fn a_broken_choices_file_does_not_stop_the_deck() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claude-account-choices.json");
+    let login = FakeLogin::new(LoginState::Ready);
+    let accounts = || ClaudeAccounts::read(TWO, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    std::fs::write(&file, "{not json").unwrap();
+    let h = work_harness();
+    h.service
+        .enable_claude_accounts_saved(accounts(), Arc::new(login.clone()), file.clone())
+        .unwrap();
+    let listed: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert_eq!(listed.selected[0].source, ClaudeAccountSource::File);
+    error(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("work"), false, "c1"),
+        )
+        .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
+
+    std::fs::write(
+        &file,
+        r#"{"projects": {"p": {"later": 1}, "q": "a:b", "r": "work"}}"#,
+    )
+    .unwrap();
+    let h = work_harness();
+    h.service
+        .enable_claude_accounts_saved(accounts(), Arc::new(login.clone()), file.clone())
+        .unwrap();
+    let listed: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert_eq!(
+        listed
+            .selected
+            .iter()
+            .map(|s| (s.project.0.as_str(), s.account.as_deref(), s.source))
+            .collect::<Vec<_>>(),
+        [
+            ("p", Some("lab"), ClaudeAccountSource::File),
+            ("r", Some("work"), ClaudeAccountSource::Screen),
+        ]
+    );
+}
+
+/// 同じ鍵で送り直すと、同じ答えを返し、ファイルを書き直さない。
+#[tokio::test]
+async fn resending_the_same_key_does_not_write_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claude-account-choices.json");
+    let login = FakeLogin::new(LoginState::Ready);
+    let accounts = ClaudeAccounts::read(TWO, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    let h = work_harness();
+    h.service
+        .enable_claude_accounts_saved(accounts, Arc::new(login.clone()), file.clone())
+        .unwrap();
+    let first: ClaudeAccountsResponse = read(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("work"), false, "c1"),
+        )
+        .await,
+    )
+    .await;
+    std::fs::remove_file(&file).unwrap();
+    let again: ClaudeAccountsResponse = read(
+        h.post(
+            "/v2/project-claude-account",
+            &pick("p", Some("work"), false, "c1"),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(first, again);
+    assert!(!file.exists(), "送り直しでは書かない");
+}
+
+/// 画面で選んだ対応はファイルに残り、作り直した Deck でも使う。知らない欄は読み飛ばす。
+#[tokio::test]
+async fn the_choice_is_saved_and_read_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("claude-account-choices.json");
+    let login = FakeLogin::new(LoginState::Ready);
+    let accounts = || ClaudeAccounts::read(TWO, &["server", "macbook", "iphone"], &["p"]).unwrap();
+    {
+        let h = work_harness();
+        h.service
+            .enable_claude_accounts_saved(accounts(), Arc::new(login.clone()), file.clone())
+            .unwrap();
+        read::<ClaudeAccountsResponse>(
+            h.post("/v2/project-claude-account", &pick("p", None, true, "c1"))
+                .await,
+        )
+        .await;
+    }
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["projects"]["p"], serde_json::Value::Null);
+    value["later"] = serde_json::json!(1);
+    std::fs::write(&file, value.to_string()).unwrap();
+
+    let h = work_harness();
+    h.service
+        .enable_claude_accounts_saved(accounts(), Arc::new(login.clone()), file.clone())
+        .unwrap();
+    let listed: ClaudeAccountsResponse = read(h.get("/v2/claude-accounts").await).await;
+    assert_eq!(
+        listed.selected,
+        [ProjectClaudeAccount {
+            project: ProjectId("p".into()),
+            account: None,
+            source: ClaudeAccountSource::Screen,
+        }]
+    );
+    read::<SessionResponse>(h.post("/v2/sessions", &work_request("w1")).await).await;
+    assert_eq!(last_start(&h).claude_account, None);
+}
+
+/// 企画のアカウントを変えると、開いている「使えない」判断待ちは次の見回りで閉じる。
+#[tokio::test]
+async fn changing_the_account_settles_the_open_ask() {
+    let h = work_harness();
+    let login = FakeLogin::new(LoginState::NoFolder);
+    two(&h, &login);
+    waiting_track(&h).await;
+    h.service.start_ready_tracks().unwrap();
+    let ask = account_asks(&h).await.pop().expect("判断待ち");
+    read::<ClaudeAccountsResponse>(
+        h.post("/v2/project-claude-account", &pick("p", None, true, "c1"))
+            .await,
+    )
+    .await;
+    let before = starts(&h).len();
+    h.service.start_ready_tracks().unwrap();
+    assert!(account_asks(&h).await.is_empty());
+    assert_eq!(
+        closed(&h, &ask.id).resolution,
+        Some(AttentionResolution::Superseded)
+    );
+    assert_eq!(starts(&h).len(), before + 1, "既定のログインで始める");
+    assert_eq!(last_start(&h).claude_account, None);
 }

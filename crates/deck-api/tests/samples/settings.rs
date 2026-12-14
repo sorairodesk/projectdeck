@@ -47,6 +47,38 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "claude_accounts_response",
+            ClaudeAccountsResponse {
+                accounts: vec!["lab".into(), "work".into()],
+                selected: vec![
+                    ProjectClaudeAccount {
+                        project: ProjectId("basketstar".into()),
+                        account: Some("lab".into()),
+                        source: ClaudeAccountSource::Screen,
+                    },
+                    ProjectClaudeAccount {
+                        project: ProjectId("project-deck".into()),
+                        account: None,
+                        source: ClaudeAccountSource::Screen,
+                    },
+                    ProjectClaudeAccount {
+                        project: ProjectId("thesis".into()),
+                        account: Some("work".into()),
+                        source: ClaudeAccountSource::File,
+                    },
+                ],
+            },
+        ),
+        case(
+            "set_project_claude_account_request",
+            SetProjectClaudeAccountRequest {
+                project: ProjectId("basketstar".into()),
+                account: Some("lab".into()),
+                default_login: false,
+                idempotency_key: IdempotencyKey("9b2d6c1e-account-0001".into()),
+            },
+        ),
+        case(
             "attention_limits",
             AttentionLimits {
                 default_hold_limit: DEFAULT_ATTENTION_HOLD_LIMIT,
@@ -295,6 +327,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     vec![
         schema::<HarnessesResponse>(),
         schema::<SetProjectHarnessRequest>(),
+        schema::<ClaudeAccountsResponse>(),
+        schema::<SetProjectClaudeAccountRequest>(),
         schema::<AttentionLimits>(),
         schema::<SetAttentionLimitRequest>(),
         schema::<AgentDefaults>(),
