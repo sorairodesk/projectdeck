@@ -12,7 +12,7 @@ use deck_api::{
 };
 
 use crate::{
-    AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
+    AgentConfigStore, AttentionLimitStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
     IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
     SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
@@ -46,6 +46,7 @@ pub struct MemoryStore {
     agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
+    attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -644,6 +645,33 @@ impl AgentConfigStore for MemoryStore {
     }
 }
 
+impl AttentionLimitStore for MemoryStore {
+    fn set_attention_limit(
+        &mut self,
+        project: &ProjectId,
+        limit: Option<(u32, Option<u32>)>,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        match limit {
+            Some((hold_limit, daily_target)) => {
+                self.attention_limits.insert(
+                    project.clone(),
+                    deck_api::ProjectAttentionLimit {
+                        project: project.clone(),
+                        hold_limit,
+                        daily_target,
+                        updated_at: at,
+                    },
+                );
+            }
+            None => {
+                self.attention_limits.remove(project);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl HarnessStore for MemoryStore {
     fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
         Ok(self.project_harnesses.values().cloned().collect())
@@ -847,6 +875,7 @@ impl DeckStore for MemoryStore {
     fn state(&self) -> Result<StoredState, StoreError> {
         let mut state = self.state.clone();
         state.tracks.retain(|t| t.archived_at.is_none());
+        state.attention_limits = self.attention_limits.values().cloned().collect();
         state.open_attention = self
             .attention
             .iter()

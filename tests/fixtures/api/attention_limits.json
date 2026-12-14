@@ -1,0 +1,19 @@
+{
+  "default_hold_limit": 10,
+  "held": [
+    {
+      "limit": 5,
+      "open": 6,
+      "project": "project-deck",
+      "since": "2026-12-01T09:40:00Z"
+    }
+  ],
+  "limits": [
+    {
+      "daily_target": 20,
+      "hold_limit": 5,
+      "project": "project-deck",
+      "updated_at": "2026-12-01T09:30:00Z"
+    }
+  ]
+}

@@ -3834,7 +3834,65 @@ async fn many_open_asks_hold_the_todo_notice_until_they_drop_below_the_limit() {
     h.service.tick_coordinators();
     let sent = todo_notices(&h);
     assert_eq!(sent.len(), 2, "{sent:?}");
-    assert!(sent[1].contains("9 件に減った"), "{}", sent[1]);
+    assert!(
+        sent[1].contains("9 件で上限の 10 件を下回った"),
+        "{}",
+        sent[1]
+    );
+    assert!(sent[1].contains("Track が 2 件あります"), "{}", sent[1]);
+}
+
+/// 企画ごとの上限（#272）で止め、止めている企画を画面向けに返し、上限を上げれば戻す。
+#[tokio::test]
+async fn a_project_limit_holds_the_todo_notice_and_lists_the_held_project() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let limit = |hold: u32, k: &str| SetAttentionLimitRequest {
+        project: ProjectId("p".into()),
+        hold_limit: Some(hold),
+        daily_target: None,
+        idempotency_key: key(k),
+    };
+    let set: AttentionLimits = read(h.post("/v2/attention-limits", &limit(4, "l4")).await).await;
+    assert!(set.held.is_empty());
+    open_dot_asks(&h, 4);
+
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("判断待ちが 4 件"), "{}", sent[0]);
+    assert!(sent[0].contains("4 件を下回れば"), "{}", sent[0]);
+    let listed: AttentionLimits = read(h.get("/v2/attention-limits").await).await;
+    assert_eq!(listed.held.len(), 1, "{listed:?}");
+    let held = &listed.held[0];
+    assert_eq!(
+        (held.project.0.as_str(), held.open, held.limit),
+        ("p", 4, 4)
+    );
+    assert!(held.since.is_some());
+
+    // 上限を 5 に上げれば、次の見回りで戻して Todo の Track を知らせる。
+    let raised: AttentionLimits = read(h.post("/v2/attention-limits", &limit(5, "l5")).await).await;
+    assert!(raised.held.is_empty());
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent[1].contains("4 件で上限の 5 件を下回った"),
+        "{}",
+        sent[1]
+    );
     assert!(sent[1].contains("Track が 2 件あります"), "{}", sent[1]);
 }
 

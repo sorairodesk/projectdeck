@@ -108,6 +108,9 @@ impl Service {
         if !duplicate && super::worktree_hooks::is_hook_ask(id) {
             self.deliver_hook_answer(&item);
         }
+        if !duplicate && super::harness::is_harness_unreadable_ask(id) {
+            self.deliver_harness_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)

@@ -121,6 +121,9 @@ pub struct StoredState {
     pub dot_approvals: Vec<DotApproval>,
     /// Idea を Issue にするときの設定が「自動」の企画。
     pub idea_issue_settings: Vec<IdeaIssueSetting>,
+    /// 判断待ちの上限と1日の目安を決めた企画（#272、企画の ID の順）。決めていない企画は入らない。
+    /// 出来事ではなく [`AttentionLimitStore`] で書き、`rev` を進めない。
+    pub attention_limits: Vec<deck_api::ProjectAttentionLimit>,
     /// 節目の報告（投稿した順）。ファイルの本体は deck-service がデータのフォルダに持つ。
     pub reports: Vec<ProgressReport>,
     /// 報告のスレッド（最終投稿の新しい順）。ファイルの本体は deck-service が持つ。
@@ -548,6 +551,19 @@ pub trait HarnessStore {
     ) -> Result<(), StoreError>;
 }
 
+/// 企画ごとの判断待ちの上限と1日の目安（#272）。決めていない企画は記録しない（既定の上限で動く）。
+/// 画面に出る一覧（`StateSnapshot`）には入らないので、`rev` を進めない。読むのは
+/// [`StoredState::attention_limits`]。
+pub trait AttentionLimitStore {
+    /// 企画の上限と目安を決める。`None` は設定を消す（既定に戻す）。値の確かめは呼ぶ側。
+    fn set_attention_limit(
+        &mut self,
+        project: &deck_api::ProjectId,
+        limit: Option<(u32, Option<u32>)>,
+        at: Timestamp,
+    ) -> Result<(), StoreError>;
+}
+
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreWrite {
@@ -603,6 +619,7 @@ pub trait DeckStore:
     + SendQueueStore
     + AgentConfigStore
     + HarnessStore
+    + AttentionLimitStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
