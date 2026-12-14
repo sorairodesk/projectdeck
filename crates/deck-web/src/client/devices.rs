@@ -18,6 +18,11 @@ pub async fn fetch_host_capacity() -> Result<HostCapacityList, ClientError> {
     json_call("GET", DeviceRoute::GetHostCapacity.path(), None).await
 }
 
+/// 費用の台帳（`GET /v2/cost-ledger`、#229）。期間は省いて直近7日。
+pub async fn fetch_cost_ledger() -> Result<deck_api::CostLedger, ClientError> {
+    json_call("GET", DeviceRoute::GetCostLedger.path(), None).await
+}
+
 /// 開発に使う端末と、その「開発に使える」の印（`GET /v2/devices`）。
 pub async fn fetch_devices() -> Result<DeviceList, ClientError> {
     json_call("GET", DeviceRoute::ListDevices.path(), None).await
