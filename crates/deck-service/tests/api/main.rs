@@ -7,6 +7,7 @@ mod auth;
 mod calibration;
 mod cloud;
 mod common;
+mod decision_packs;
 mod devices;
 mod dot;
 mod drain;

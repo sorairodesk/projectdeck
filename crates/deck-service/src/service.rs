@@ -87,6 +87,7 @@ pub use fix_loop::{
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod harness;
 pub use harness::apply_work_harness;
+mod decision_packs;
 mod lane_lock;
 mod lane_plan;
 mod measurement;
@@ -304,6 +305,8 @@ pub struct Service {
     review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 実績の台帳（`run_outcomes.rs`、#247）。`inner` を持ったまま取る。
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
+    /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
+    decision_packs: Mutex<decision_packs::DecisionPacks>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
@@ -826,6 +829,9 @@ impl Service {
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
             )),
+            decision_packs: Mutex::new(decision_packs::DecisionPacks::open(
+                data_dir.join(decision_packs::DECISION_PACKS_FILE),
+            )),
             run_outcomes: Mutex::new(run_outcomes::RunOutcomes::open(
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
                 &at_start,
@@ -1083,6 +1089,19 @@ impl Service {
                 .collect();
             let state = inner.store.state()?;
             self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            // 閉じた判断待ちの控えを残す（#246）。
+            let closed: Vec<(AttentionItem, i64)> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    DeckEvent::AttentionResolved(resolved) => inner
+                        .store
+                        .attention(&resolved.id)
+                        .ok()
+                        .map(|item| (item, envelope.rev.0)),
+                    _ => None,
+                })
+                .collect();
+            self.record_decision_packs(&state, closed);
             let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
