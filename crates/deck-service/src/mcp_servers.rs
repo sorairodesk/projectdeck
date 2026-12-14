@@ -10,6 +10,9 @@
 //! - 画面からの操作だけで、bot の道具には出さない。
 //! - ほかの道具（Claude Desktop・Claude Code・Cursor・VS Code）の設定から取り込める（#88 の②、
 //!   [`import`]）。
+//! - 作業用のセッションを起こすたびに、画面で扱える `stdio` と `http` のサーバーだけを
+//!   `<data_dir>/mcp-servers.launch.json`（0600）に書き出し、そのパスを `--mcp-config` に渡す（#88 の後半、
+//!   [`McpServers::launch_config`]）。値をコマンドラインに載せないので、ほかの利用者の `ps` に出ない。
 
 mod import;
 mod probe;
@@ -31,6 +34,17 @@ pub(crate) use probe::Probe;
 
 /// 一覧を残すファイルの名前（`data_dir` の中）。
 pub(crate) const MCP_SERVERS_FILE: &str = "mcp-servers.json";
+/// 作業用のセッションに `--mcp-config` で渡すファイルの名前（`data_dir` の中）。起こすたびに書き直す。
+pub(crate) const MCP_LAUNCH_FILE: &str = "mcp-servers.launch.json";
+
+/// 作業用のセッションに渡す MCP の設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LaunchMcp {
+    /// `--mcp-config` に渡すファイル。
+    pub(crate) file: PathBuf,
+    /// 渡したサーバーの名前（起動の記録に使う。値は入れない）。
+    pub(crate) names: Vec<String>,
+}
 
 /// コマンド・URL の長さの上限（文字）。
 const MAX_TEXT_CHARS: usize = 2000;
@@ -290,6 +304,48 @@ impl McpServers {
         Ok(list_of(&state))
     }
 
+    /// 作業用のセッションに渡す設定を書き出す。渡すサーバーがない、一覧が読めない、試験用で残す先が
+    /// ないときは `None`（`--mcp-config` を付けず、今までどおり起こす）。書き出せないときも、起動は
+    /// 止めずに `None` にする。
+    ///
+    /// 書き出すのは画面で扱える `stdio` と `http` のサーバーの、決まった項目だけ（`type`・`command`・
+    /// `args`・`env`・`url`・`headers`）。手で書いた知らない方式や項目は、Claude Code が設定ごと読めずに
+    /// 起動に失敗するおそれがあるので渡さない。Deck 自身の窓口の名前のサーバーも渡さない。
+    pub(crate) fn launch_config(&self) -> Option<LaunchMcp> {
+        let file = self.file.as_ref()?.with_file_name(MCP_LAUNCH_FILE);
+        let state = self.lock();
+        if state.broken.is_some() {
+            return None;
+        }
+        let mut servers = Map::new();
+        for (name, entry) in &state.saved.servers {
+            if name == MCP_SERVER_RESERVED_NAME {
+                continue;
+            }
+            let Some(server) = launch_entry(entry) else {
+                continue;
+            };
+            servers.insert(name.clone(), server);
+        }
+        drop(state);
+        if servers.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = servers.keys().cloned().collect();
+        let text = serde_json::json!({ "mcpServers": servers }).to_string();
+        let tmp = file.with_extension("json.tmp");
+        if let Err(error) =
+            write_private(&tmp, text.as_bytes()).and_then(|()| fs::rename(&tmp, &file))
+        {
+            eprintln!(
+                "deck-service: 作業用のセッションに渡す MCP の設定を {} に書けない（渡さずに起こす）: {error}",
+                file.display()
+            );
+            return None;
+        }
+        Some(LaunchMcp { file, names })
+    }
+
     fn write(&self, saved: &Saved) -> Result<(), String> {
         let Some(file) = &self.file else {
             return Ok(());
@@ -300,6 +356,31 @@ impl McpServers {
             .and_then(|()| fs::rename(&tmp, file))
             .map_err(|error| format!("{} に書けない: {error}", file.display()))
     }
+}
+
+/// 作業用のセッションに渡す1項目。画面で扱えない方式なら `None`。
+fn launch_entry(entry: &Entry) -> Option<Value> {
+    let mut out = Map::new();
+    match entry.transport()? {
+        McpTransport::Stdio => {
+            out.insert("type".into(), "stdio".into());
+            out.insert("command".into(), entry.command.clone()?.into());
+            if !entry.args.is_empty() {
+                out.insert("args".into(), entry.args.clone().into());
+            }
+            if !entry.env.is_empty() {
+                out.insert("env".into(), serde_json::to_value(&entry.env).ok()?);
+            }
+        }
+        McpTransport::Http => {
+            out.insert("type".into(), "http".into());
+            out.insert("url".into(), entry.url.clone()?.into());
+            if !entry.headers.is_empty() {
+                out.insert("headers".into(), serde_json::to_value(&entry.headers).ok()?);
+            }
+        }
+    }
+    Some(Value::Object(out))
 }
 
 /// 持ち主だけが読み書きできる権限でファイルを作る。

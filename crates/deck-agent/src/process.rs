@@ -134,6 +134,16 @@ pub fn claude_args(spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         }
     } else {
         push("--permission-prompt-tool", "stdio");
+        // 利用者が足した MCP サーバー（#88）は作業用のセッションにだけ渡す。ファイルはサービスの PC の
+        // ものなので、別の端末で動くセッションには渡さない。`--strict-mcp-config` は付けず、作業フォルダの
+        // `.mcp.json` や利用者の設定のサーバーも今までどおり使う。ツールは許可に足さないので、使うときは
+        // 権限の確認（リスクの段階）を通る。
+        if spec.role == SessionRole::Work
+            && spec.remote.is_none()
+            && let Some(config) = &spec.mcp_config
+        {
+            push("--mcp-config", config);
+        }
         if let Some(mode) = &spec.permission_mode {
             push("--permission-mode", mode);
         }
@@ -765,6 +775,42 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         spec.remote = None;
         let args = claude_args(&spec).unwrap();
         assert!(args.iter().any(|arg| arg == "--plugin-dir"));
+    }
+
+    /// 利用者が足した MCP サーバーは、サービスの PC で動く作業用のセッションにだけ `--mcp-config` で渡し、
+    /// ほかの設定のサーバーを外す `--strict-mcp-config` は付けない（#88）。
+    #[test]
+    fn local_work_session_gets_the_added_mcp_servers() {
+        let config = "/deck/data/mcp-servers.launch.json";
+        let mut spec = LaunchSpec::work(Path::new("/w"));
+        spec.session_id = Some(SessionId("new-id".into()));
+        let args = claude_args(&spec).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+        spec.mcp_config = Some(config.into());
+        let args = claude_args(&spec).unwrap();
+        let at = args.iter().position(|arg| arg == "--mcp-config").unwrap();
+        assert_eq!(args[at + 1], config);
+        // 値は1つで、次は別の指定（`--mcp-config` は空白区切りで続けて読むため）。
+        assert!(args.get(at + 2).is_some_and(|next| next.starts_with("--")));
+        assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
+        // 許可には足さない（使うときは権限の確認を通る）。
+        assert!(
+            !allowed_tools(&spec)
+                .iter()
+                .any(|tool| tool.starts_with("mcp__"))
+        );
+
+        let mut remote = remote_spec(Path::new("/remote/work"), Path::new("/c"));
+        remote.mcp_config = Some(config.into());
+        let args = claude_args(&remote).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
+
+        let mut chat = LaunchSpec::work(Path::new("/w"));
+        chat.role = SessionRole::Chat;
+        chat.session_id = Some(SessionId("new-id".into()));
+        chat.mcp_config = Some(config.into());
+        let args = claude_args(&chat).unwrap();
+        assert!(!args.iter().any(|arg| arg == "--mcp-config"), "{args:?}");
     }
 
     fn allowed_tools(spec: &LaunchSpec) -> Vec<String> {
