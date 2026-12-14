@@ -59,6 +59,9 @@ jobs:
         run: swift --version
       - name: テスト
         run: swift test --package-path apps/apple/DeckKit
+      # Mac のビルドが走らないあいだも、画面のコード（Shared・UITests・Tests）の書き損じを構文だけ見つける
+      - name: 画面のコードの構文
+        run: apps/apple/scripts/parse-shared.sh
 
   app-macos:
     name: アプリのビルドとテスト（macOS）
