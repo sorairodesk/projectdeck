@@ -23,6 +23,16 @@ use deck_cli::{
     write_export, zsh_script,
 };
 use deck_cli::{
+    HOSTS_USAGE, HostsAction, MCP_SERVERS_USAGE, McpImportFrom, McpImportPick, McpServersAction,
+    NOTIFY_USAGE, NotifyAction, attempt_line, fetch_host_capacity, fetch_host_status,
+    fetch_mcp_servers, fetch_notification_settings, fetch_renotify_log, find_mcp_server,
+    host_capacity_lines, host_status_lines, import_mcp_servers, mcp_import_lines,
+    mcp_import_request, mcp_server_lines, mcp_test_lines, notification_lines,
+    notification_reset_request, parse_hosts, parse_mcp_servers, parse_notify, picked_candidates,
+    preview_mcp_import, remove_mcp_prompt, remove_mcp_server, renotify_log_lines, replace_prompt,
+    reset_prompt, send_test_notification, set_notification_settings, test_mcp_server,
+};
+use deck_cli::{
     MCP_CALLS_USAGE, OVERNIGHT_USAGE, OvernightAction, ProjectCallers, QUEUE_USAGE, QueueCommand,
     collect_mcp_calls, confirmed, fetch_coordinators, fetch_mcp_call_page, fetch_overnight,
     fetch_overnight_summary, listed_queue, mcp_calls_lines, move_queue_entry, overnight_lines,
@@ -34,7 +44,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -92,6 +102,15 @@ fn main() -> ExitCode {
     }
     if first == Some("overnight") {
         return finish(run_overnight(&args, server));
+    }
+    if first == Some("hosts") {
+        return finish(run_hosts(&args, server));
+    }
+    if first == Some("notify") {
+        return finish(run_notify(&args, server));
+    }
+    if first == Some("mcp-servers") {
+        return finish(run_mcp_servers(&args, server));
     }
     if first == Some("export") {
         return finish(run_export(&args, server));
@@ -403,14 +422,8 @@ fn run_queue(args: &[String], server: Option<String>) -> Result<(), CliError> {
         QueueCommand::Remove(cmd) => {
             let state = fetch_state(&cmd.server)?;
             let entry = picked_entry(&state, &cmd.pick)?;
-            if !cmd.yes {
-                use std::io::Write;
-                eprint!("{}", remove_prompt(entry));
-                let _ = std::io::stderr().flush();
-                let mut answer = String::new();
-                if std::io::stdin().read_line(&mut answer).is_err() || !confirmed(&answer) {
-                    return Err(CliError::Rejected("外さなかった".into()));
-                }
+            if !cmd.yes && !ask(&remove_prompt(entry)) {
+                return Err(CliError::Rejected("外さなかった".into()));
             }
             let id = entry.id.clone();
             let removed = remove_queue_entry(&cmd, &id)?;
@@ -549,6 +562,9 @@ fn print_ids(args: &[String], server: Option<String>) {
                     .collect()
             })
             .unwrap_or_default(),
+        Some("mcp-servers") => fetch_mcp_servers(&server)
+            .map(|l| l.servers.into_iter().map(|s| s.name).collect())
+            .unwrap_or_default(),
         Some("idea") => fetch_ideas(&server)
             .map(|l| l.ideas.into_iter().map(|i| i.id.0).collect())
             .unwrap_or_default(),
@@ -557,6 +573,167 @@ fn print_ids(args: &[String], server: Option<String>) {
     for id in ids {
         println!("{id}");
     }
+}
+
+fn run_hosts(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_hosts(args, server)?;
+    let offset = local_utc_offset();
+    match cmd.action {
+        HostsAction::List => {
+            let list = fetch_host_capacity(&cmd.server)?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            print_lines(host_capacity_lines(&list, offset));
+        }
+        HostsAction::Status { jobs } => {
+            let status = fetch_host_status(&cmd.server)?;
+            if cmd.json {
+                return print_json(&status);
+            }
+            print_lines(host_status_lines(&status, jobs, offset));
+        }
+    }
+    Ok(())
+}
+
+fn run_notify(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_notify(args, server)?;
+    let offset = local_utc_offset();
+    let settings = match cmd.action {
+        NotifyAction::Show => fetch_notification_settings(&cmd.server)?,
+        NotifyAction::Set(request) => set_notification_settings(&cmd.server, &request)?,
+        NotifyAction::Reset { yes } => {
+            if !yes {
+                let current = fetch_notification_settings(&cmd.server)?;
+                if !ask(&reset_prompt(&current)) {
+                    return Err(CliError::Rejected("戻さなかった".into()));
+                }
+            }
+            set_notification_settings(&cmd.server, &notification_reset_request())?
+        }
+        NotifyAction::Test => {
+            let attempt = send_test_notification(&cmd.server)?;
+            if cmd.json {
+                return print_json(&attempt);
+            }
+            println!("{}", attempt_line(&attempt, offset));
+            return if attempt.ok {
+                Ok(())
+            } else {
+                Err(CliError::Rejected("テストの1通を送れなかった".into()))
+            };
+        }
+        NotifyAction::Log { attention, limit } => {
+            let log = fetch_renotify_log(&cmd.server, attention.as_deref())?;
+            if cmd.json {
+                return print_json(&log);
+            }
+            print_lines(renotify_log_lines(&log, limit, offset));
+            return Ok(());
+        }
+    };
+    if cmd.json {
+        return print_json(&settings);
+    }
+    print_lines(notification_lines(&settings, offset));
+    Ok(())
+}
+
+/// 取り込みの元の中身を読む（Claude Code の設定はサービスの PC で読むので `None`）。
+fn import_text(from: &McpImportFrom) -> Result<Option<String>, CliError> {
+    match from {
+        McpImportFrom::ClaudeCode => Ok(None),
+        McpImportFrom::File(path) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| CliError::Usage(format!("{} を読めない: {e}", path.display()))),
+        McpImportFrom::Stdin => {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin()
+                .read_to_string(&mut text)
+                .map_err(|e| CliError::Usage(format!("標準入力を読めない: {e}")))?;
+            Ok(Some(text))
+        }
+    }
+}
+
+fn run_mcp_servers(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_mcp_servers(args, server)?;
+    let offset = local_utc_offset();
+    match cmd.action {
+        McpServersAction::List => {
+            let list = fetch_mcp_servers(&cmd.server)?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            print_lines(mcp_server_lines(&list, offset));
+        }
+        McpServersAction::Test { name } => {
+            let test = test_mcp_server(&cmd.server, &name)?;
+            if cmd.json {
+                return print_json(&test);
+            }
+            print_lines(mcp_test_lines(&name, &test));
+            if !test.ok {
+                return Err(CliError::Rejected(format!("{name} につながらなかった")));
+            }
+        }
+        McpServersAction::Remove { name } => {
+            let list = fetch_mcp_servers(&cmd.server)?;
+            let found = find_mcp_server(&list, &name)?;
+            if !cmd.yes && !ask(&remove_mcp_prompt(found)) {
+                return Err(CliError::Rejected("消さなかった".into()));
+            }
+            let list = remove_mcp_server(&cmd.server, &name)?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            println!("MCP サーバー {name} を消した");
+        }
+        McpServersAction::Import { from, pick } => {
+            let text = import_text(&from)?;
+            let preview =
+                preview_mcp_import(&cmd.server, &mcp_import_request(text.clone(), Vec::new()))?;
+            if pick == McpImportPick::Preview {
+                if cmd.json {
+                    return print_json(&preview);
+                }
+                print_lines(mcp_import_lines(&preview));
+                return Ok(());
+            }
+            let picked = picked_candidates(&preview, &pick)?;
+            if !cmd.yes
+                && let Some(prompt) = replace_prompt(&picked)
+            {
+                if from == McpImportFrom::Stdin {
+                    return Err(CliError::Rejected(
+                        "標準入力から読んだので確かめに答えられない。置き換えてよければ --yes を付ける".into(),
+                    ));
+                }
+                if !ask(&prompt) {
+                    return Err(CliError::Rejected("取り込まなかった".into()));
+                }
+            }
+            let names: Vec<String> = picked.iter().map(|c| c.name.clone()).collect();
+            let keys = picked.iter().map(|c| c.key.clone()).collect();
+            let list = import_mcp_servers(&cmd.server, &mcp_import_request(text, keys))?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            println!("取り込んだ: {}", names.join("、"));
+        }
+    }
+    Ok(())
+}
+
+/// 確かめの1行を標準エラーに出し、標準入力の答えが「はい」か。
+fn ask(prompt: &str) -> bool {
+    use std::io::Write;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok() && confirmed(&answer)
 }
 
 fn print_lines(lines: Vec<String>) {

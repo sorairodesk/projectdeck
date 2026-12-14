@@ -11,7 +11,7 @@
 - **`--json`：** 付けると、人向けの行の代わりに API の型をそのまま（整形した JSON で）出します。型は `crates/deck-api/` にあり、JSON Schema があるものは `schema/api/` にあります。どのコマンドが何を出すかは [`--json` で出る形](#--json-で出る形) の表にまとめました。
 - **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`・`queue move`/`remove`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
 - **終わりの値：** 成功は 0、使い方の誤り（知らないコマンド・足りない引数）は 2、サービスに届かない・API が断った・もう閉じた判断待ちに答えようとした、などは 1。誤りの文は標準エラーに `deck-cli: …` で出ます。
-- **補完：** `deck-cli completion bash` か `deck-cli completion zsh` が補完のスクリプトを出します。`~/.bashrc` に `source <(deck-cli completion bash)` のように書きます。ID の補完は、そのときのサービスから一覧を取ります。
+- **補完：** `deck-cli completion bash` か `deck-cli completion zsh` が補完のスクリプトを出します。`~/.bashrc` に `source <(deck-cli completion bash)` のように書きます。ID と MCP サーバーの名前の補完は、そのときのサービスから一覧を取ります。
 
 ## どれを使うか
 
@@ -28,6 +28,9 @@
 | マージキューの並びと PR の状態を見る・順を変える・外す | [`queue`](#マージキューqueue) |
 | bot やエージェントが MCP の道具をいつ・どう呼んだか | [`mcp-calls`](#mcp-の呼び出しmcp-calls) |
 | おやすみモードの ON・OFF と、夜のまとめ | [`overnight`](#おやすみモードovernight) |
+| つないでいる機械の空きと、サービスの PC の稼働状況 | [`hosts`](#機械の空きhosts) |
+| 判断待ちの通知（ntfy）の設定を見る・変える・テストの1通 | [`notify`](#通知の設定notify) |
+| Deck の側が使う MCP サーバーの一覧・試す・取り込む・消す | [`mcp-servers`](#mcp-サーバーmcp-servers) |
 | 画面が遅くなっていないか | [`perf`](#表示の速さperf) |
 | 検索がどれだけ空振りしているか | [`search-stats`](#検索の記録search-stats) |
 | レビュー担当ごとの的中率と見落とし率 | [`review-scores`](#レビューの採点review-scores) |
@@ -144,6 +147,48 @@ deck-cli overnight summary              # 最後に終わった夜のまとめ�
 
 [おやすみモード](overnight-mode.md)（#412）を、画面の上のバーの月のボタンと同じ口（`GET/POST /v2/overnight`、`GET /v2/overnight/summary`）で使います。切り替えは利用者の操作なので、bot の道具には出しません。終わる時刻は次に来る `--until` の時刻で、既定は画面と同じ 08:00、今から 24 時間までです。時刻は手元の時間帯で読みます（`--utc-offset +09:00` で変えられます）。`summary` は、答えを待っている判断、Deck が決めた判断（選んだ案と戻し方）、断った権限の確認、期限で閉じた判断、止まりとぶつかりの知らせを、中身のある区分だけ出します。まだ終わった夜がなければ、サービスが断った文をそのまま出します。
 
+## 機械の空き（hosts）
+
+```sh
+deck-cli hosts                       # つないでいる機械ごとの空き（約1分ごとに測った値）
+deck-cli hosts status [--jobs 10]    # サービスの PC の今の稼働状況（呼んだときに測る）
+```
+
+`hosts` は `GET /v2/host-capacity` で、サービスの PC と SSH で入れる端末（設定の `devices`）ごとに、CPU のコア数・使用率・負荷、作業フォルダを置くディスクの空き、動いている作業用のセッションの数、runner の様子（止まっている・ジョブ待ち・ジョブ中）を出します。つながらなかった端末は「つながらない」と、最後に測れた値と、測れなかったわけを出します。企画に作業の PC とデータの PC を結びつけていれば、最後に「企画ごとのホスト」を並べます。
+
+`hosts status` は `GET /v2/host-status` で、サービスの PC の CPU（うち Deck とほかの使用）・メモリ・スワップ・GPU・ディスク、動いている `claude` の数と上限、Deck が動かしているもの（CPU の多い順に `--jobs` 件、既定 10。順番待ちのセッションは後ろ）、Claude の5時間の利用枠の今のブロック（使った量・回数・金額の目安と、今の速さで終わりまでに使う見込み）を出します。どちらも読むだけで、ホストの割り当てを変える口は画面に残しています。
+
+## 通知の設定（notify）
+
+```sh
+deck-cli notify                       # 今の設定と、最後に送った結果
+deck-cli notify on                    # off で知らせない
+deck-cli notify set --renotify-after 120 --renotify-max 3
+deck-cli notify set --detail on --click https://<Deck の Web 版>/web/
+deck-cli notify reset                 # 確かめの1行に y で、設定ファイルの値に戻す。--yes で確かめを省く
+deck-cli notify test                  # 今の設定でテストの1通
+deck-cli notify log [--attention <判断待ちの ID>] [--limit 20]
+```
+
+判断待ちをスマホに知らせる通知（ntfy、#355）を、画面の通知の設定と同じ口（`GET/POST /v2/notification-settings`）で見て変えます。設定を変えるのは利用者の操作なので、bot の道具には出しません。`set` は書いた項目だけを変えます：送り先（`--ntfy-server`・`--topic`）、中身も送るか（`--detail on|off`）、押したら開く URL（`--click`、`''` で開かない）、送るまで待つ秒（`--delay`、0〜3600）、答えのない重い判断待ちを知らせ直す間隔と回数（#237：`--renotify-after` は 30〜1440 分、`--renotify-max` は 0〜5 回で 0 なら知らせ直さない）。範囲の外は送る前に断ります（終わりの値は 2）。鍵（トークン）は設定ファイルの `ntfy.token_file` でだけ変えられます。`reset` は画面やここで変えた値をすべて消すので、送る前に標準エラーに確かめの1行を出して `y` を待ちます。
+
+`test` は `POST /v2/notification-settings/test` で、今の設定のままテストの1通を送り、ntfy のサーバーが受け取ったかを出します（スマホに届いたかまでは分かりません）。送れなければわけを出し、終わりの値は 1 です。`log` は `GET /v2/renotify-log` で、知らせ直した回（何回目か・送れたか・判断待ちの問いと今の状態）を新しい順に出します。
+
+## MCP サーバー（mcp-servers）
+
+```sh
+deck-cli mcp-servers                                   # 一覧と、最後に試した結果
+deck-cli mcp-servers test --name <名前>                # initialize と tools/list でつながるか試す
+deck-cli mcp-servers remove --name <名前>              # 確かめの1行に y で消す。--yes で確かめを省く
+deck-cli mcp-servers import --preview                  # サービスの PC の Claude Code の設定から候補を見る
+deck-cli mcp-servers import --file mcp.json --preview  # 手元の設定のファイルから（- で標準入力）
+deck-cli mcp-servers import --file mcp.json --pick <候補の鍵>   # --all で取り込めるものすべて
+```
+
+Deck の側が作業のセッションや bot に使わせる MCP サーバー（#88）を、画面の MCP サーバーの設定と同じ口（`/v2/mcp-servers`）で扱います。環境変数とヘッダーは名前だけを出し、値は出しません（`--json` も同じ）。`test` はつながれば名乗った名前・版・MCP の版と道具の一覧を、つながらなければわけを出します（終わりの値は 1）。`remove` は環境変数とヘッダーの値も消えて戻せないので、送る前に確かめの1行を出して `y` を待ちます。
+
+`import --preview` は `POST /v2/mcp-servers/import/preview` で、取り込みの候補を「名前・つなぎ方・つなぎ先（読んだ場所）」と候補の鍵で出します。元は既定でサービスの PC の Claude Code の設定（`--from claude-code`）、`--file` なら Claude Desktop・Claude Code・Cursor・VS Code の MCP の設定のファイルです。`--pick <鍵>`（何度でも書ける）か `--all` で選ぶと `POST /v2/mcp-servers/import` で取り込みます。同じ名前のサーバーを置き換えるときは確かめの1行を出します。`--file -` で標準入力から読んだときは確かめに答えられないので、置き換えるなら `--yes` を付けます。足す・直す（値を書く）口は、値がシェルの履歴に残らないよう画面に残しています。どれも利用者の操作なので、bot の道具には出しません。
+
 ## 表示の速さ（perf）
 
 ```sh
@@ -231,6 +276,14 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `mcp-calls` | `McpCallPage`（`calls` は期間と企画で絞ったもの、`next_before` は持たない） | `calls`（`at`・`server`・`caller`・`tool`・`arguments`・`failed`・`error`・`duration_ms`）・`has_more`・`kept_since` |
 | `overnight`・`overnight on`・`overnight off` | `OvernightMode` | `active`・`last`（どちらも `since`・`until`） |
 | `overnight summary` | `OvernightSummary` | `night`・`waiting`・`decided`・`undo`・`declined`・`timed_out`・`notices` |
+| `hosts` | `HostCapacityList` | `generated_at`・`hosts`（`host`・`name`・`service`・`reachable`・`cpu`・`disk`・`work_sessions`・`runner`・`error`）・`projects` |
+| `hosts status` | `HostStatus`（`--jobs` で切らない） | `cpu`・`memory`・`gpus`・`disks`・`jobs`・`live_processes`・`max_live_processes`・`claude_usage` |
+| `notify`・`notify on`/`off`/`set`/`reset` | `NotificationSettings` | `enabled`・`server`・`topic`・`uses_token`・`detail`・`click`・`delay_secs`・`renotify_after_minutes`・`renotify_max`・`changed_on_screen`・`last` |
+| `notify test` | `NotificationAttempt` | `at`・`test`・`ok`・`error` |
+| `notify log` | `RenotifyLog`（`--limit` で切らない） | `entries`（`attention`・`round`・`at`・`sent`・`title`・`status`・`resolved_at`） |
+| `mcp-servers`・`mcp-servers remove`・`mcp-servers import --pick`/`--all` | `McpServerList` | `servers`（`name`・`transport`・`command`・`args`・`url`・`env`・`headers`・`last_test`。値は入らない） |
+| `mcp-servers test` | `McpServerTest` | `ok`・`duration_ms`・`server_name`・`server_version`・`protocol_version`・`tools`・`tool_count`・`error` |
+| `mcp-servers import --preview` | `McpImportPreview` | `candidates`（`key`・`name`・`origin`・`transport`・`target`・`env`・`headers`・`exists`・`problem`） |
 | `perf` | `PerfReport` | `generated_at`・`days`・`ops`（目標は入らない） |
 | `export` | サービスの本文そのもの（`DeckExport`） | `format`・`exported_at`・`ideas`・`decisions`・`tracks`・`review_scores`（[中身](export.md#中身)） |
 

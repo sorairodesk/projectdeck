@@ -50,6 +50,7 @@ mod measurement;
 mod merge_queue;
 mod projects;
 mod reports;
+mod run_tally;
 mod search_log;
 mod sessions;
 mod settings;
@@ -171,6 +172,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(renotify_log_routes())
+        .merge(run_tally::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
@@ -301,6 +303,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             service.clone(),
             every.coordinators,
             Service::watch_lane_drift,
+        ),
+        // Issue の本文から区画の見込みを出す（#309）。15分より詰めない。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_lane_plan,
         ),
         // 判断の答え合わせを週に1回開く（#216。中で間隔を数える）。
         repeat(

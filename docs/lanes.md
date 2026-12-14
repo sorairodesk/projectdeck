@@ -9,7 +9,7 @@
 
 区画は2段階で付けます。
 
-- **見込み:** Idea を見直すときに、Issue に `area:<区画>` ラベルを付けます（区画の名前は下の表のとおり）。Deck はつないだ Issue のラベルを読み、Track のカードに見込みの区画と、区画が重なる採用済み（Todo・作業中・Preview）の Track を出します（`crates/deck-service/src/service/lane_plan.rs`）。重なりがなければ、採用しても並列に走れる見込みです。
+- **見込み:** Idea を見直すときに、Issue に `area:<区画>` ラベルを付けます（区画の名前は下の表のとおり）。Deck はつないだ Issue のラベルを読み、Track のカードに見込みの区画と、区画が重なる採用済み（Todo・作業中・Preview）の Track を出します（`crates/deck-service/src/service/lane_plan.rs`）。ラベルがないときは、Issue の本文に出てくるファイルの道のり（`crates/…`・`apps/…`・`docs/…` など、拡張子のあるもの）をこの表で区画に直して見込みにします（#309）。表は merge 先のブランチのもの、本文は15分おきに、更新された Issue だけを1回に10件まで読みます（merge の順番待ちに入れたリポジトリだけ。しまった・Done・確定の区画のある Track は読みません）。GitHub のファイルへのリンクは道のりの部分を数え、ほかの URL と `/` のない直下のファイルは数えません。表に載っていない deck-service のファイルは `core`、deck-web のファイルは `web.shell` として数えます（区画の外の見張りと同じ）。この見込みもロックには使わず、GitHub にラベルも書きません。重なりがなければ、採用しても並列に走れる見込みです。
 - **確定:** 作業を始めるときに、触るファイルを見て `create_track` か `start_track_session` の `lanes` に書きます。リファクタの Issue（`refactor` と `lane:<区画>` ラベル）は、取り込みのときに `lane:` ラベルから確定します。区画のロックは、この確定した区画だけで行います。
 - `area:` ラベルは見込みを見せるためだけに読み、ロック・採用・作業の開始には使いません。ラベルを付け外ししても、Deck の動きは変わりません。表にない名前（`area:deck-service` のような crate の名前）も見込みとしては出ます。見込み同士では重なりますが、確定の区画（表の名前）とは重なりません。`area:` ラベルは、今は利用者か Issue の整理（Muse など）が GitHub で付けます（dot に付けるツールはありません）。bot は `deck_state` の Track の `planned_lanes`・`lane_overlaps` で見込みと重なりを読めます。`区画:推定` ラベルは、タイトルから推し量って付けた見込みの印です。
 
@@ -58,7 +58,7 @@
 | `merge` | マージキューと CI：キューの順番、レビュー、CI の直しの繰り返し、PR の知らせ | `src/service/merge_queue.rs`、`src/service/fix_loop.rs`、`src/http/merge_queue.rs` |
 | `records` | 書類と報告：Vault、書類の読み書き、進捗の報告、スレッドの投稿 | `src/service/vault.rs`、`src/service/doc_files.rs`、`src/service/reports.rs`、`src/service/threads.rs`、`src/service/thread_chat.rs`、`src/service/weekly_review.rs`、`src/service/search_log.rs`、`src/http/vault.rs`、`src/http/reports.rs`、`src/http/threads.rs`、`src/http/search_log.rs`、`src/service/export.rs`、`src/http/export.rs`、`src/service/measurement.rs`、`src/http/measurement.rs` |
 | `hosts` | 端末：端末の登録、SSH、置き場所の判断、ホストの空き | `src/devices.rs`、`src/service/devices.rs`、`src/host_status.rs`、`src/tunnel.rs`、`src/http/devices.rs` |
-| `costs` | 費用と実績の台帳：Deck が動かしたセッションのターンの費用を、企画・Track・実行役ごとに数える（#229）。週に1回の費用の見張りと、その携帯の通知の本文も持つ。Track の決着ごとに作業セッションの実績を残す（#247） | `src/service/costs.rs`、`src/service/cost_watch.rs`、`src/service/run_outcomes.rs`、`tests/api/run_outcomes.rs` |
+| `costs` | 費用と実績の台帳：Deck が動かしたセッションのターンの費用を、企画・Track・実行役ごとに数える（#229）。週に1回の費用の見張りと、その携帯の通知の本文も持つ。Track の決着ごとに作業セッションの実績を残す（#247） | `src/service/costs.rs`、`src/service/cost_watch.rs`、`src/service/run_outcomes.rs`、`tests/api/run_outcomes.rs`、`src/http/run_tally.rs`、`tests/api/run_tally.rs` |
 | `dot` | 統括の bot：dot の起動と引き継ぎ、書き込みと承認、作業の前の確認、worker の見張り、Slack の読み取り、dot への指示 | `src/coordinator.rs`、`src/service/dot_workers.rs`、`src/service/dot_writes.rs`、`src/service/dot_slack.rs`、`src/service/clarify.rs`、`src/http/dot.rs`、`src/service/todo_notice.rs`、`src/service/stall_watch.rs`、`crates/deck-agent/src/dot.rs` |
 | `front` | 外への口：HTTP のつなぎ、MCP（dot・Duet・クラウド）、OAuth、画面の配信。プロトコルを区画の呼び出しに直すだけ | `src/http/mod.rs`、`src/http/auth.rs`、`src/mcp.rs`、`src/mcp_usage.rs`、`src/mcp_calls.rs`、`src/mcp_servers.rs`、`src/mcp_servers/**`、`src/service/mcp_servers.rs`、`src/cloud.rs`、`src/service/cloud.rs`、`src/duet.rs`、`src/web.rs`、`src/view.rs`、`tests/api/gateway.rs` |
 | `pick` | UI pick：指示メモ、貼った画像、企画ごとの mod の設定、画面の要素を選ぶ道具 | `src/service/ui_pick.rs`、`src/http/ui_pick.rs`、`crates/deck-pick/**` |
