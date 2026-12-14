@@ -131,6 +131,17 @@ final class MessageOutboxModelTests: XCTestCase {
         XCTAssertTrue(model.outbox.isEmpty)
     }
 
+    func testABotSessionIsReachedThroughItsCoordinator() async throws {
+        let transport = FakeTransport([.status(200, try fixture("coordinator_send_outcome"))])
+        let model = model(transport)
+        XCTAssertEqual(model.messageTarget(for: "c0ffee00-1111-4222-8333-444455556666"), .session("c0ffee00-1111-4222-8333-444455556666"))
+
+        // bot に一度送ると、その bot のセッションの会話から送る文も bot 経由になる。
+        _ = await model.sendToCoordinator("coord-abc", text: "確認です")
+        XCTAssertEqual(model.messageTarget(for: "c0ffee00-1111-4222-8333-444455556666"), .coordinator("coord-abc"))
+        XCTAssertEqual(model.messageTarget(for: "s1"), .session("s1"))
+    }
+
     func testABotMessageQueuedOfflineOpensItsSessionOnceDelivered() async throws {
         let transport = FakeTransport([
             .failure(.timedOut),
