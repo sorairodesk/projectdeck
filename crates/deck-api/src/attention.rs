@@ -265,7 +265,7 @@ impl AttentionItem {
     /// 戻し方のない、戻せない（または期限つきで戻せる）判断か（#268③）。戻し方がなくリスクの段階が
     /// `irreversible` か、戻し方を添えるべき判断なのに戻し方の欄が空。権限の確認は除く。
     ///
-    /// サービスはこの判断待ちへの進める答え（選択肢を選ぶこと）を断り（[`ApiErrorHint::RollbackNeeded`]）、
+    /// サービスはこの判断待ちへの進める答え（選択肢を選ぶこと）を断り（[`ApiErrorHint::RollbackNeeded`](crate::ApiErrorHint::RollbackNeeded)）、
     /// 取り下げたら戻し方を付けて聞き直すようエージェントに返す。Deck 自身が出す bot の書き込みの承認は、
     /// 承認すると行う中身が決まっているので、サービスが ID で除く。
     pub fn lacks_rollback(&self) -> bool {
