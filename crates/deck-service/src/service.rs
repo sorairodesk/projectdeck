@@ -42,9 +42,11 @@ pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod budget_policy;
 mod clarify;
+mod claude_account;
 mod cloud;
 mod cost_watch;
 mod costs;
+mod model_suggest;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
@@ -355,6 +357,10 @@ pub struct Service {
     /// 読めないハーネスの判断待ちに「待つ」と答えた（取り下げを含む）時刻。企画・ハーネス・理由ごと
     /// （`harness.rs`、#296）。ほかのロックを持ったまま取ってよい。
     harness_waited: Mutex<HashMap<String, Timestamp>>,
+    /// 企画ごとの Claude のアカウント（`claude_account.rs`、#646）。設定しなければ今までどおり。
+    claude_accounts: std::sync::OnceLock<claude_account::AccountsUse>,
+    /// 企画のアカウントのログインを確かめた覚え（`claude_account.rs`）。ほかのロックを持ったまま取ってよい。
+    account_checks: Mutex<claude_account::LoginMemory>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
     queue_retry: Mutex<send_queue::QueueRetry>,
     /// ドレインの期限（unix 秒）。0 はドレインしていない（`service/drain.rs`）。
@@ -890,6 +896,8 @@ impl Service {
             delta_tails: Mutex::default(),
             harness_readable: Mutex::default(),
             harness_waited: Mutex::default(),
+            claude_accounts: Default::default(),
+            account_checks: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
             drain_held: std::sync::atomic::AtomicU64::new(0),
