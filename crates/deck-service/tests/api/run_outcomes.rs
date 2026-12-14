@@ -116,6 +116,8 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!(run["merged_prs"], 1);
     assert_eq!(run["executor"], "claude_code");
     assert_eq!(run["launches"], 1);
+    // 要求にも Track にも企画にもモデルがなかったので、役割の既定で決まった（#613）。
+    assert_eq!(run["model_source"], "role_default");
     assert!(run["settings_hash"].as_str().is_some_and(|h| h.len() == 16));
     assert_eq!(run["cost_micro_usd"], 750_000);
     assert_eq!(run["turns"], 2);

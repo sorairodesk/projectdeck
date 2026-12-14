@@ -151,6 +151,7 @@ import SwiftUI
                 .font(.caption)
                 .foregroundStyle(Theme.ink2)
                 Text(Presentation.attentionTitle(item)).fontWeight(.semibold)
+                ReversalBadge(plan: item.reversal)
                 if let recommendation = Presentation.recommendation(item) {
                     Text(recommendation).font(.caption).foregroundStyle(Theme.ink2)
                 }
@@ -160,7 +161,10 @@ import SwiftUI
                     } else {
                         Button("開く") { open(.attention(item.id)) }
                     }
-                    if let recommended = item.recommended {
+                    // 戻せない判断は、開いて戻し方を見てから答える（#268）。
+                    if let recommended = item.recommended,
+                        !ReversalPresentation.isIrreversible(item.reversal, now: now)
+                    {
                         Button("推奨で回答") {
                             Task { await model.answer(item, with: .choice(ChoiceAnswer(indexes: [recommended], edits: nil))) }
                         }

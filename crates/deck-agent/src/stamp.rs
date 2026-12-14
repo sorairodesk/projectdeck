@@ -20,13 +20,17 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         permission_mode: spec.permission_mode.clone(),
         settings_hash: settings_hash(executor, spec),
         at,
+        // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
+        model_source: None,
     }
 }
 
-/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。
+/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。モデルを決めた層が変わったときも
+/// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。
 pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
     a.executor == b.executor
         && a.model == b.model
+        && a.model_source == b.model_source
         && a.effort == b.effort
         && a.permission_mode == b.permission_mode
         && a.settings_hash == b.settings_hash
@@ -197,6 +201,10 @@ mod tests {
         let later = launch_stamp("claude_code", &other, at("2026-12-14T01:00:00Z"));
         assert_eq!(base.settings_hash, later.settings_hash);
         assert!(same_launch(&base, &later));
+        // モデルを決めた層が変われば、同じ設定でも別の記録。
+        let mut sourced = later.clone();
+        sourced.model_source = Some(deck_api::ModelSource::Track);
+        assert!(!same_launch(&base, &sourced));
     }
 
     #[test]

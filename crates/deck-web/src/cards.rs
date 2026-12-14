@@ -8,8 +8,8 @@ use deck_api::{
     AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
     PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
-    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Timestamp,
-    TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
+    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
+    Timestamp, TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -112,8 +112,12 @@ pub struct BoardCard {
     pub title: String,
     pub column: Column,
     pub priority: Option<Priority>,
-    /// 出すタグ（3つまで）。
+    /// 出すタグ（3つまで）。種類の `kind:` タグは札（`kind`）で出すので外してある。
     pub tags: Vec<String>,
+    /// 仕事の種類（#247、[`TRACK_KINDS`] の値）。付いていなければ `None`。
+    pub kind: Option<&'static str>,
+    /// Track のタグすべて。作業の詳細で種類を選び直すとき、ほかのタグを残して送るのに使う。
+    pub track_tags: Vec<Tag>,
     /// つないだ最初の Issue。Issue のない Track は `None`。
     pub issue: Option<IssueEntry>,
     /// つないだ PR。なければ `None`。
@@ -458,6 +462,85 @@ pub fn tag_class(name: &str) -> &'static str {
     ["tag tag-0", "tag tag-1", "tag tag-2", "tag tag-3"][sum % 4]
 }
 
+/// Track の仕事の種類（#247）。bot が Track に付けるタグ `kind:<種類>` の値と、画面に出す名前。
+/// 並びは作業の詳細で選ぶ欄の順。サービスの `run_outcomes::TASK_KINDS` と同じ5つ。
+pub const TRACK_KINDS: [(&str, &str); 5] = [
+    ("implement", "実装"),
+    ("research", "調査"),
+    ("review", "レビュー"),
+    ("optimize", "最適化"),
+    ("docs", "文書"),
+];
+
+/// 仕事の種類のタグの頭。サービスと同じく大文字と小文字は区別しない。
+const TRACK_KIND_PREFIX: &str = "kind:";
+
+/// タグが知っている種類の `kind:` タグなら、その種類の値（[`TRACK_KINDS`] の書き方）。
+/// 知らない値の `kind:` タグはふつうのタグとして扱う（隠さずにそのまま出す）。
+fn known_kind_tag(tag: &str) -> Option<&'static str> {
+    let head = tag.get(..TRACK_KIND_PREFIX.len())?;
+    if !head.eq_ignore_ascii_case(TRACK_KIND_PREFIX) {
+        return None;
+    }
+    let value = tag[TRACK_KIND_PREFIX.len()..].trim();
+    TRACK_KINDS
+        .iter()
+        .map(|(known, _)| *known)
+        .find(|known| known.eq_ignore_ascii_case(value))
+}
+
+/// Track の仕事の種類。タグのうち最初に見つかった、知っている種類の `kind:` タグから取る。
+/// 付いていなければ `None`（題や本文から推し量っては付けない）。
+pub fn track_kind(tags: &[Tag]) -> Option<&'static str> {
+    tags.iter().find_map(|tag| known_kind_tag(&tag.0))
+}
+
+/// カードと作業の詳細に出す種類の札の文言。「種類：実装」、付いていなければ「種類なし」。
+pub fn track_kind_label(kind: Option<&str>) -> String {
+    let name = kind.and_then(|kind| {
+        TRACK_KINDS
+            .iter()
+            .find(|(value, _)| *value == kind)
+            .map(|(_, name)| *name)
+    });
+    match name {
+        Some(name) => format!("種類：{name}"),
+        None => "種類なし".to_owned(),
+    }
+}
+
+/// 生のタグの一覧から、種類の札で出す `kind:` タグを外す（api の `visible_tags` が外すまでの間、
+/// Web の側で外す）。
+pub fn without_kind_tags(tags: impl IntoIterator<Item = String>) -> Vec<String> {
+    tags.into_iter()
+        .filter(|tag| known_kind_tag(tag).is_none())
+        .collect()
+}
+
+/// 種類を選び直したあとの Track のタグ。知っている種類の `kind:` タグを外して、選んだ種類のタグを
+/// 1つだけ入れる（前の種類のタグがあった位置に。なければ最後に）。ほかのタグは順も含めてそのまま。
+/// `None` なら種類のタグを外すだけ。
+pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
+    let at = tags.iter().position(|tag| known_kind_tag(&tag.0).is_some());
+    let mut next: Vec<Tag> = tags
+        .iter()
+        .filter(|tag| known_kind_tag(&tag.0).is_none())
+        .cloned()
+        .collect();
+    if let Some(kind) = kind {
+        let tag = Tag(format!("{TRACK_KIND_PREFIX}{kind}"));
+        // 前の種類のタグより前にあった、外していないタグの数が入れる位置。
+        let index = at.map_or(next.len(), |at| {
+            tags[..at]
+                .iter()
+                .filter(|tag| known_kind_tag(&tag.0).is_none())
+                .count()
+        });
+        next.insert(index, tag);
+    }
+    next
+}
+
 pub fn priority_label(priority: Priority) -> &'static str {
     match priority {
         Priority::P1 => "P1",
@@ -726,7 +809,9 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         title: card.track.title.clone(),
         column: card.track.column,
         priority: card.track.priority,
-        tags: card.display.tags.clone(),
+        tags: without_kind_tags(card.display.tags.iter().cloned()),
+        kind: track_kind(&card.track.tags),
+        track_tags: card.track.tags.clone(),
         issue: card.display.issue.as_ref().map(|issue| IssueEntry {
             number: issue.number.0,
             href: issue
@@ -1803,6 +1888,68 @@ mod tests {
             .map(|i| i.number)
             .collect();
         assert_eq!(numbers, [3, 2]);
+    }
+
+    fn tags(names: &[&str]) -> Vec<Tag> {
+        names.iter().map(|name| Tag((*name).into())).collect()
+    }
+
+    #[test]
+    fn track_kind_reads_only_known_kind_tags() {
+        assert_eq!(track_kind(&tags(&["ui", "kind:review"])), Some("review"));
+        // サービスと同じく、頭と値の大文字と小文字、値の前後の空白は区別しない。
+        assert_eq!(track_kind(&tags(&["KIND: Docs "])), Some("docs"));
+        // 知らない値と、種類のタグのない Track は種類なし。言葉から推し量っては付けない。
+        assert_eq!(track_kind(&tags(&["kind:design", "調査"])), None);
+        assert_eq!(track_kind(&tags(&[])), None);
+        // 頭の途中に日本語があっても落ちない。
+        assert_eq!(track_kind(&tags(&["種類:実装"])), None);
+    }
+
+    #[test]
+    fn track_kind_label_names_the_kind_or_none() {
+        assert_eq!(track_kind_label(Some("implement")), "種類：実装");
+        assert_eq!(track_kind_label(Some("optimize")), "種類：最適化");
+        assert_eq!(track_kind_label(None), "種類なし");
+        assert_eq!(track_kind_label(Some("design")), "種類なし");
+    }
+
+    #[test]
+    fn with_track_kind_swaps_exactly_one_kind_tag() {
+        let current = tags(&["ui", "kind:implement", "lane:web", "Kind:docs"]);
+        // 前の種類のタグの位置に1つだけ入り、ほかのタグは順もそのまま。
+        assert_eq!(
+            with_track_kind(&current, Some("review")),
+            tags(&["ui", "kind:review", "lane:web"])
+        );
+        // 種類のタグがなければ最後に入る。
+        assert_eq!(
+            with_track_kind(&tags(&["ui"]), Some("research")),
+            tags(&["ui", "kind:research"])
+        );
+        // 種類なしを選ぶと外すだけ。知らない値の kind: タグは触らない。
+        assert_eq!(
+            with_track_kind(&tags(&["kind:design", "kind:docs", "ui"]), None),
+            tags(&["kind:design", "ui"])
+        );
+    }
+
+    #[test]
+    fn board_card_shows_the_kind_as_a_badge_not_a_raw_tag() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut card = track("t", "p", Column::Todo, vec![]);
+        card.track.tags = tags(&["ui", "kind:research"]);
+        card.display.tags = vec!["ui".into(), "kind:research".into()];
+        state.tracks = vec![card];
+        let shown = &board_cards(&state, "p", Column::Todo, at(), true)[0];
+        assert_eq!(shown.kind, Some("research"));
+        assert_eq!(shown.tags, ["ui"]);
+        assert_eq!(shown.track_tags, tags(&["ui", "kind:research"]));
+        state.tracks[0].track.tags = tags(&["ui"]);
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].kind,
+            None
+        );
     }
 
     #[test]

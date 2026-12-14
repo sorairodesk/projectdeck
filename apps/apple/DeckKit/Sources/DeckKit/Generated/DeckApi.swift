@@ -4261,6 +4261,23 @@ public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、
+/// 手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。
+public enum ModelSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 起動の要求か、そのセッションに保存した設定。
+	case request
+	/// 紐づけた Track のモデル。
+	case track
+	/// 企画の設定。
+	case project
+	/// fork した元のセッションのモデル。
+	case parent
+	/// 企画が選んだハーネスの `work_model`。
+	case harness
+	/// 役割の既定。
+	case roleDefault = "role_default"
+}
+
 /// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
 /// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
 /// 中身は持たない。
@@ -4276,14 +4293,18 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	public let settings_hash: String
 	/// この設定で起動した時刻。
 	public let at: Date
+	/// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
+	/// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+	public let model_source: ModelSource?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
 		self.permission_mode = permission_mode
 		self.settings_hash = settings_hash
 		self.at = at
+		self.model_source = model_source
 	}
 }
 
