@@ -58,7 +58,7 @@
 | `merge` | マージキューと CI：キューの順番、レビュー、CI の直しの繰り返し、PR の知らせ | `src/service/merge_queue.rs`、`src/service/fix_loop.rs`、`src/http/merge_queue.rs` |
 | `records` | 書類と報告：Vault、書類の読み書き、進捗の報告、スレッドの投稿 | `src/service/vault.rs`、`src/service/doc_files.rs`、`src/service/reports.rs`、`src/service/threads.rs`、`src/service/thread_chat.rs`、`src/service/weekly_review.rs`、`src/service/search_log.rs`、`src/http/vault.rs`、`src/http/reports.rs`、`src/http/threads.rs`、`src/http/search_log.rs`、`src/service/export.rs`、`src/http/export.rs`、`src/service/measurement.rs`、`src/http/measurement.rs` |
 | `hosts` | 端末：端末の登録、SSH、置き場所の判断、ホストの空き | `src/devices.rs`、`src/service/devices.rs`、`src/host_status.rs`、`src/tunnel.rs`、`src/http/devices.rs` |
-| `costs` | 費用の台帳：Deck が動かしたセッションのターンの費用を、企画・Track・実行役ごとに数える（#229） | `src/service/costs.rs` |
+| `costs` | 費用の台帳：Deck が動かしたセッションのターンの費用を、企画・Track・実行役ごとに数える（#229）。週に1回の費用の見張りと、その携帯の通知の本文も持つ | `src/service/costs.rs`、`src/service/cost_watch.rs` |
 | `dot` | 統括の bot：dot の起動と引き継ぎ、書き込みと承認、作業の前の確認、worker の見張り、Slack の読み取り、dot への指示 | `src/coordinator.rs`、`src/service/dot_workers.rs`、`src/service/dot_writes.rs`、`src/service/dot_slack.rs`、`src/service/clarify.rs`、`src/http/dot.rs`、`src/service/todo_notice.rs`、`src/service/stall_watch.rs`、`crates/deck-agent/src/dot.rs` |
 | `front` | 外への口：HTTP のつなぎ、MCP（dot・Duet・クラウド）、OAuth、画面の配信。プロトコルを区画の呼び出しに直すだけ | `src/http/mod.rs`、`src/http/auth.rs`、`src/mcp.rs`、`src/mcp_usage.rs`、`src/mcp_calls.rs`、`src/mcp_servers.rs`、`src/mcp_servers/**`、`src/service/mcp_servers.rs`、`src/cloud.rs`、`src/service/cloud.rs`、`src/duet.rs`、`src/web.rs`、`src/view.rs`、`tests/api/gateway.rs` |
 | `pick` | UI pick：指示メモ、貼った画像、企画ごとの mod の設定、画面の要素を選ぶ道具 | `src/service/ui_pick.rs`、`src/http/ui_pick.rs`、`crates/deck-pick/**` |
