@@ -217,14 +217,16 @@ impl MeasurementContract {
 }
 
 /// 契約を付ける先。
-#[derive(
-    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum MeasurementTarget {
     Idea(IdeaId),
     Track(TrackId),
 }
+crate::adjacent::adjacent_deserialize!(MeasurementTarget, content = "id", {
+    "idea" => Idea(IdeaId),
+    "track" => Track(TrackId),
+});
 
 /// Idea か Track に付けた契約。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

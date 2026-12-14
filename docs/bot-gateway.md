@@ -24,14 +24,37 @@ Deck の bot（統括 dot と、それが起こす作業のセッション）へ
 | `list_dots` | bot（統括 dot）とその状態 |
 | `read_dot` | bot の会話を読む |
 | `send_to_dot` | bot に依頼を送る（企画を指定。bot がいなければ立てる） |
-| `read_session` | Deck が起こした作業のセッションの会話を読む（読むだけ。統括 bot と、PC で手で開いたセッションは読めない） |
+| `read_session` | Deck が起こした作業のセッションの会話を読む（読むだけ。統括 bot と、PC で手で開いたセッションと、既定でない Claude のアカウントのセッションは読めない） |
 | `send_to_session` | 採用した Track（Todo・作業中・Preview）の Issue の作業のセッションに依頼を送る（ほかのセッションへの頼みは `send_to_dot` で bot に） |
 | `adopt_track` | Track を Idea から Todo に上げる（採用する）だけ。利用者がチャットで自分で指示したときにだけ使う（下の「チャットでの採用」） |
+| `list_sessions` | Deck のセッションを、端末と Claude のアカウントをまたいで一覧する（下の「セッションを追う」）。会話の中身は返さない |
+| `read_events` | セッションの状態の変化と bot の便りを、1本のカーソルで古い順に読む（下の「セッションを追う」） |
 | `read_mailbox` | bot が窓口に残した質問と報告を読む。送り手ごとに、まだ読んでいないものを返す。`after` を渡すとそこから読み直し、読んだ位置は動かさない。`missed` が `true` なら、読む前に古いものが消えている |
 
 送る文は 16000 文字までです。窓口から bot へ届く文は頭に「【ほかのエージェントの窓口から】」と送り手の名前が付き、画面ではほかのエージェントからの知らせとして見えます。作業のセッションへ届く文は頭に「［Deck の窓口から：送り手］」が付きます。
 
 bot 側には `post_to_gateway`（`kind` は `question` か `report`、`text`、任意で `issue`）があり、窓口の受け箱に残します。受け箱は新しい 200 件まで残し、古いものから消えます。クラウドの MCP を設定していない Deck では、`post_to_gateway` は「窓口がない」と返し、bot は自分で決めて進めます。
+
+## セッションを追う（`list_sessions`・`read_events`）
+
+Duet などが、Deck のセッションを端末（サービスの PC・Mac など）と Claude のアカウント（既定のログイン・研究室など、[claude-accounts.md](claude-accounts.md)）をまたいで見るための道具です（#646）。どちらも読むだけで、会話の中身は返しません。セッションを起こす道具（`start_session`）はまだありません。
+
+**`list_sessions`** は1行に1セッションで、`session`・`host`・`account`（`null` は端末の既定のログイン）・`projects`・`role`・`owned`（Deck が起こしたか）・`state`・`freshness`・`waiting_question`・`open_questions`・`open_permissions`・`observed_at`・`started_at`・`name`・`content_withheld` を返します。最近動いた順です。絞り込みは `host`・`account`・`default_login`（`account` と一緒には使えない）・`project`・`state`・`include_finished`（既定は `false`。`state` を指定すると終わったものも含む）・`limit`（既定 50、200 まで）。設定で隠したセッションは出しません。
+
+アカウントは次の順で決めます。Deck が起こしたセッションは起こしたときの記録（記録のない古いセッションは、作業のセッションなら企画の今のアカウント）、PC で手で開いたセッションは観測したときのアカウントです。
+
+**`read_events`** は、MCP の events 拡張（SEP-3415）の `events/poll` の結果と同じ形で返します。
+
+- 返す値：`events`（`eventId`・`name`・`timestamp`・`data`）、`cursor`、`truncated`、`hasMore`、`nextPollMs`（30000）。
+- 出来事の名前：`session.waiting_input`・`session.waiting_permission`・`session.done`・`session.failed`（`data` は `session`・`state`・`previous`・`host`・`account`・`projects`・`role`・`content_withheld`）と、bot が窓口に残した便り `mail.question`・`mail.report`（`data` は `id`・`dot`・`kind`・`issue`・`text`・`content_withheld`）。
+- 状態の変化は、前の状態から変わって、上の4つのどれかになったときだけ出します。観測の時刻や新しさだけの書き直しは出しません。初めて見たセッションは、入力待ち・権限待ちなら出し、いきなり終わっていたものは出しません。
+- 引数：`cursor`、`maxEvents`（既定 50、100 まで）、`maxAgeMs`（それより古いものは飛ばし、`truncated` を `true` にする）。
+- `cursor`：返った値（`v1-<rev>-<便りの番号>`）をそのまま次に渡します。`null` なら出来事は返さず今の位置を返します（拡張と同じ）。省くと、この送り手が前に省いて読んだ続きから読み、読んだ位置を残します（`read_mailbox` と同じ使い方。初めてなら今から）。`cursor` を渡したときと `null` のときは、残した位置を動かしません。違う形の文字列は断ります。
+- 同じ `cursor` で何度読んでも同じものが返ります。`eventId`（`session-<rev>`・`mail-<番号>`）で重なりを除けます。`hasMore` が `true` ならすぐ、`false` なら `nextPollMs` ほど待って読みます。
+- 取りこぼし：状態の変化は新しい 500 件まで `<data_dir>/gateway-events.json`（0600）に残し、便りは受け箱の 200 件です。渡した位置がそれより古い、保存を戻して位置が先へ行っている、などで続けられないときは、残っているいちばん古いところから返して `truncated` を `true` にします（拡張と同じく誤りにはしません）。そのときは `list_sessions` と `read_mailbox` で今を確かめます。読めないファイルは `gateway-events.json.bad` へ寄せ、今の状態から始め直します。
+- `read_mailbox` は今までどおり使えます。
+
+**既定でないアカウントの中身は出さない**（#646 の決まったこと 2）。セッションのアカウントか、つないだ企画の今のアカウントが既定でない（研究室など）なら、`content_withheld` を `true` にし、`list_sessions` の `name`、`read_events` の便りの `text` を `null` にします。便りは、送った bot の企画のどれかが既定でないアカウントなら伏せます。`read_session` も同じ条件で断ります。様子は `send_to_dot` で bot に聞きます。読ませる設定は後の段で足します。今の `read_mailbox` は便りの本文を今までどおり返します（変えるのは後の段）。
 
 ## チャットでの採用（`adopt_track`）
 

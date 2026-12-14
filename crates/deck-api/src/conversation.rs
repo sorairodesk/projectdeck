@@ -93,7 +93,7 @@ pub struct OmittedBlock {
 
 /// 発言の中身の1区切り。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ContentBlock {
     Text(TextBlock),
@@ -102,6 +102,13 @@ pub enum ContentBlock {
     Attachment(AttachmentBlock),
     Omitted(OmittedBlock),
 }
+crate::adjacent::adjacent_deserialize!(ContentBlock, content = "data", {
+    "text" => Text(TextBlock),
+    "tool_use" => ToolUse(ToolUseBlock),
+    "tool_result" => ToolResult(ToolResultBlock),
+    "attachment" => Attachment(AttachmentBlock),
+    "omitted" => Omitted(OmittedBlock),
+});
 
 #[typeshare]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

@@ -60,7 +60,7 @@ pub struct IssueText {
 
 /// AI が作る、Issue の下書き。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum IdeaDraft {
     /// 作成中。`GET /v2/ideas/{idea}` で取り直す。
@@ -70,6 +70,11 @@ pub enum IdeaDraft {
     /// 作れなかった理由。画面に出せる。
     Failed(String),
 }
+crate::adjacent::adjacent_deserialize!(IdeaDraft, content = "data", {
+    "pending" => Pending,
+    "ready" => Ready(IssueText),
+    "failed" => Failed(String),
+});
 
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

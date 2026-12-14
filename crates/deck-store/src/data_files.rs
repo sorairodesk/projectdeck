@@ -52,6 +52,9 @@ pub const DATA_FILES: &[&str] = &[
     // 窓口（Duet・Muse など）のトークンの指紋と便り（`service/cloud/gateway.rs`、cloud.json の横）。
     // なくすと窓口のトークンが通らなくなり、作り直して渡し直すことになる。
     "gateway.json",
+    // 窓口の出来事の控え（#646、`service/cloud/sessions.rs`、cloud.json の横）。状態の変化と送り手ごとの
+    // 読んだ位置。なくすと窓口の read_events が取りこぼしを知らせて今から始め直す。
+    "gateway-events.json",
     // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
     "mcp-servers.json",
     // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。

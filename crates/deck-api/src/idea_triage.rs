@@ -97,7 +97,7 @@ pub struct TriageTrackRequest {
 
 /// 利用者の判断。採用は Track の更新で行うので、ここには入れない。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum TriageDecision {
     /// 日付まで寝かせる。つないだ Issue に、日付と理由を書いた保留のコメントを書く。
@@ -106,6 +106,10 @@ pub enum TriageDecision {
     /// Issue は閉じない。
     Decline(TriageDecline),
 }
+crate::adjacent::adjacent_deserialize!(TriageDecision, content = "data", {
+    "hold" => Hold(TriageHold),
+    "decline" => Decline(TriageDecline),
+});
 
 /// [`TriageDecision::Hold`] の値。
 #[typeshare]
