@@ -5,7 +5,7 @@ use rusqlite::{Row, params};
 
 use super::SqliteStore;
 use super::read::many;
-use super::value::{parse_opt, text_opt, time};
+use super::value::{parse_known, parse_opt, text_opt, time};
 use crate::{AgentConfigStore, StoreError};
 
 fn used(row: &Row<'_>) -> Result<AgentConfigUse, StoreError> {
@@ -24,6 +24,8 @@ fn launched(row: &Row<'_>) -> Result<LaunchStamp, StoreError> {
         permission_mode: row.get("permission_mode")?,
         settings_hash: row.get("settings_hash")?,
         at: time(row.get("at")?)?,
+        // 後の版が足した層を前の版が読んでも、記録を読めなくしない。
+        model_source: parse_known(row.get("model_source")?),
     })
 }
 
@@ -58,7 +60,7 @@ impl AgentConfigStore for SqliteStore {
     fn launch_stamps(&self, session: &SessionId) -> Result<Vec<LaunchStamp>, StoreError> {
         many(
             &self.connection,
-            "SELECT at, executor, model, effort, permission_mode, settings_hash
+            "SELECT at, executor, model, effort, permission_mode, settings_hash, model_source
              FROM session_launches WHERE session = ?1 ORDER BY rowid",
             params![session.0],
             launched,
@@ -72,8 +74,8 @@ impl AgentConfigStore for SqliteStore {
     ) -> Result<(), StoreError> {
         self.connection.execute(
             "INSERT INTO session_launches
-             (session, at, executor, model, effort, permission_mode, settings_hash)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (session, at, executor, model, effort, permission_mode, settings_hash, model_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 session.0,
                 stamp.at.unix_secs(),
@@ -82,6 +84,7 @@ impl AgentConfigStore for SqliteStore {
                 text_opt(stamp.effort.as_ref())?,
                 stamp.permission_mode,
                 stamp.settings_hash,
+                text_opt(stamp.model_source.as_ref())?,
             ],
         )?;
         Ok(())
@@ -140,6 +143,7 @@ mod tests {
             permission_mode: Some("acceptEdits".into()),
             settings_hash: hash.into(),
             at: Timestamp::from_unix_secs(secs).unwrap(),
+            model_source: Some(deck_api::ModelSource::Track),
         };
         let bare = LaunchStamp {
             executor: "claude_code".into(),
@@ -148,6 +152,7 @@ mod tests {
             permission_mode: None,
             settings_hash: "h0".into(),
             at: Timestamp::from_unix_secs(5).unwrap(),
+            model_source: None,
         };
         store.add_launch_stamp(&a, &bare).unwrap();
         store
@@ -161,5 +166,14 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        // 後の版が足した知らない層は、記録ごと捨てずに層なしで読む。
+        store
+            .connection
+            .execute(
+                "UPDATE session_launches SET model_source = 'later' WHERE settings_hash = 'h1'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.launch_stamps(&a).unwrap()[1].model_source, None);
     }
 }
