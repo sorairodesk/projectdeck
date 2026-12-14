@@ -1607,10 +1607,19 @@ impl Service {
 const EDITS_MAX_CHARS: usize = 4000;
 
 /// 答えの形が判断待ちの種類に合うかを確かめる。
+/// 戻し方のない戻せない判断に、選択肢で答えたときの断り（#268③）。
+const ROLLBACK_NEEDED_MESSAGE: &str = "戻し方のない戻せない判断なので、選んで進めることはできない。取り下げると、戻し方を付けて聞き直すようエージェントに返す";
+
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
     check_edits(item, answer)?;
     calibration::check_calibration_answer(item, answer)?;
     integrity_watch::check_integrity_answer(item, answer)?;
+    if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
+        return Err(
+            ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)
+                .with_hint(ApiErrorHint::RollbackNeeded),
+        );
+    }
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),

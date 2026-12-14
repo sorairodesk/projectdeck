@@ -176,6 +176,61 @@ const COMMANDS: &[Command] = &[
         options: &["--days", "--project", "--json", "--server"],
     },
     Command {
+        name: "queue",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--project", "--all", "--json", "--server"],
+            },
+            Action {
+                name: "move",
+                options: &["--id", "--pr", "--to", "--key", "--json", "--server"],
+            },
+            Action {
+                name: "remove",
+                options: &["--id", "--pr", "--yes", "--key", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "mcp-calls",
+        actions: &[],
+        options: &[
+            "--days",
+            "--tool",
+            "--project",
+            "--via",
+            "--caller",
+            "--failed",
+            "--limit",
+            "--json",
+            "--server",
+        ],
+    },
+    Command {
+        name: "overnight",
+        actions: &[
+            Action {
+                name: "status",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "on",
+                options: &["--until", "--utc-offset", "--json", "--server"],
+            },
+            Action {
+                name: "off",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "summary",
+                options: &["--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
         name: "measurement",
         actions: &[
             Action {
@@ -238,6 +293,8 @@ const VALUES: &[(&str, &str)] = &[
     ("--utc-offset", "+09:00 +00:00"),
     ("--direction", "higher lower"),
     ("--rule", "beats_baseline reaches_target both"),
+    ("--via", "dot duet cloud_track cloud_board cloud_agent"),
+    ("--until", "06:00 07:00 08:00 09:00"),
 ];
 
 /// bash の補完のスクリプト。
@@ -260,7 +317,7 @@ pub fn bash_script() -> String {
     s.push_str("        --track) COMPREPLY=($(compgen -W \"$(deck-cli __ids track 2>/dev/null)\" -- \"$cur\")); return ;;\n");
     s.push_str("        --idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids idea 2>/dev/null)\" -- \"$cur\")); return ;;\n");
     s.push_str(
-        "        --id)\n            case \"$cmd\" in\n                attention|track|idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids \"$cmd\" 2>/dev/null)\" -- \"$cur\")) ;;\n            esac\n            return ;;\n",
+        "        --id)\n            case \"$cmd\" in\n                attention|track|idea|queue) COMPREPLY=($(compgen -W \"$(deck-cli __ids \"$cmd\" 2>/dev/null)\" -- \"$cur\")) ;;\n            esac\n            return ;;\n",
     );
     s.push_str("    esac\n");
     s.push_str("    if [[ $COMP_CWORD -eq 2 ]]; then\n        case \"$cmd\" in\n");

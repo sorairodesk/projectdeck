@@ -4816,3 +4816,50 @@ async fn create_track_keeps_one_known_kind_as_a_tag() {
     }
     assert_eq!(h.state().await.tracks.len(), count);
 }
+
+#[tokio::test]
+async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_again() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    // 戻せない判断を、期限で推す案に進める指定は、開くときに断る（戻し方があっても）。
+    let proceed = serde_json::json!({
+        "question": "取引先に送りますか", "options": ["送る", "送らない"], "recommended": 0,
+        "on_timeout": "proceed", "reversibility": "irreversible", "rollback": "訂正を送る",
+    });
+    let (is_error, text) = tool(&app, "project-p", "ask_user", proceed).await;
+    assert!(is_error && text.contains("on_timeout: proceed"), "{text}");
+
+    // 前の版で開いた、戻し方のない戻せない問い（リスクの段階だけ irreversible）。
+    let asked = written(
+        &app,
+        "ask_user",
+        serde_json::json!({ "question": "どちら？", "options": ["A", "B"] }),
+    )
+    .await;
+    let head = asked["attention"].as_str().unwrap();
+    let head = &head[..head.rfind(':').unwrap() + 1];
+    let id = AttentionId(format!("{head}legacy"));
+    let mut legacy = attention(&id.0, AttentionKind::Decision);
+    legacy.options = vec!["送る".into(), "送らない".into()];
+    legacy.risk = Some(RiskTier::Irreversible);
+    h.emit(vec![DeckEvent::AttentionOpened(legacy)]);
+
+    // どの選択肢でも、選んで進めることは断る。
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    let refused = error(answer(&h, &id, pick, "pick").await, ApiErrorKind::Invalid).await;
+    assert_eq!(refused.hint, Some(ApiErrorHint::RollbackNeeded));
+    assert!(answer_notices(&h).is_empty());
+
+    // 取り下げると、戻し方を付けて聞き直すよう dot に返す。
+    let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+    let closed: AttentionItem = read(answer(&h, &id, dismiss, "dismiss").await).await;
+    assert_eq!(closed.status, AttentionStatus::Dismissed);
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].contains("rollback") && told[0].contains("聞き直して"),
+        "{told:?}"
+    );
+}

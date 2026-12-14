@@ -87,6 +87,7 @@ struct AttentionListView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(Presentation.attentionTitle(item)).fontWeight(.semibold)
                 Text(meta(item)).font(.caption).foregroundStyle(Theme.ink2)
+                ReversalBadge(plan: item.reversal)
                 if let recommendation = Presentation.recommendation(item) {
                     Text(recommendation).font(.caption).foregroundStyle(Theme.ink2)
                 }

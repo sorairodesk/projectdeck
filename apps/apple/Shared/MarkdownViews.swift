@@ -1,3 +1,4 @@
+import DeckKit
 import MarkdownUI
 import SwiftUI
 
@@ -10,10 +11,11 @@ import SwiftUI
 /// コードブロックは等幅フォント・横スクロールで崩れない。リンクの色は Deck の配色に合わせる。
 struct MarkdownBody: View {
     let content: String
+    @AppStorage(CodeFont.settingsKey) var codeFont = CodeFont.standard.rawValue
 
     var body: some View {
         Markdown(content)
-            .markdownTheme(deckMarkdownTheme)
+            .markdownTheme(deckMarkdownTheme(codeFamily(codeFont)))
             .textSelection(.enabled)
     }
 }
@@ -138,8 +140,17 @@ struct MarkdownSampleView: View {
 /// Deck の配色に合わせた Markdown テーマ。
 ///
 /// ベースは gitHub テーマ。リンク色を上書きし、コードブロックに横スクロールと Deck の背景色を適用する。
-private let deckMarkdownTheme: MarkdownUI.Theme = {
-    MarkdownUI.Theme.gitHub
+/// 設定で選んだコードの字体（#265）。標準は `nil` で、システムの等幅を使う。
+private func codeFamily(_ raw: String) -> String? {
+    #if os(macOS)
+        CodeFont.stored(raw, isMac: true).fontName
+    #else
+        CodeFont.stored(raw, isMac: false).fontName
+    #endif
+}
+
+private func deckMarkdownTheme(_ codeFamily: String?) -> MarkdownUI.Theme {
+    let base = MarkdownUI.Theme.gitHub
         .link {
             MarkdownUI.ForegroundColor(Theme.link)
         }
@@ -147,6 +158,14 @@ private let deckMarkdownTheme: MarkdownUI.Theme = {
             ScrollView(.horizontal, showsIndicators: false) {
                 configuration.label
                     .fixedSize(horizontal: true, vertical: false)
+                    .markdownTextStyle {
+                        if let codeFamily {
+                            FontFamily(.custom(codeFamily))
+                        } else {
+                            FontFamilyVariant(.monospaced)
+                        }
+                        FontSize(.em(0.85))
+                    }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
             }
@@ -154,4 +173,11 @@ private let deckMarkdownTheme: MarkdownUI.Theme = {
             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.line))
             .markdownMargin(top: 6, bottom: 6)
         }
-}()
+    guard let codeFamily else { return base }
+    // 文中のコードも同じ字体にする。下地は gitHub テーマと同じく沈んだ色。
+    return base.code {
+        FontFamily(.custom(codeFamily))
+        FontSize(.em(0.85))
+        BackgroundColor(Theme.sunken)
+    }
+}

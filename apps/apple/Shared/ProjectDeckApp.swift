@@ -41,6 +41,7 @@ struct ModelHost: View {
     @State var network = NetworkWatcher()
     @State var attempt = 0
     @Environment(\.scenePhase) var scenePhase
+    @AppStorage(Appearance.settingsKey) var appearance = Appearance.dark
 
     init(settings: ServerSettings) {
         _model = State(initialValue: Self.makeModel(settings))
@@ -85,7 +86,8 @@ struct ModelHost: View {
         VStack(spacing: 0) {
             ConnectionBanner(reconnect: { attempt += 1 })
             #if os(macOS)
-                MacRootView()
+                // 高いコントラストを入れ切りしたら、色を決め直させるために作り直す（#265）。
+                MacRootView().id(appearance == .contrast)
             #else
                 PhoneRootView()
             #endif
