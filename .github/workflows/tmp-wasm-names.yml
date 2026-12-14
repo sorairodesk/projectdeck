@@ -1,0 +1,39 @@
+name: tmp wasm names (W1, 解析用。PR を ready にする前に消す)
+on:
+  push:
+    branches: [claude/w1-first-load]
+permissions:
+  contents: read
+jobs:
+  names:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-split-cli の取り出し
+        id: wasm-split
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/wasm-split-cli
+          key: wasm-split-cli-0.2.5-${{ runner.os }}
+      - name: wasm-split-cli の導入
+        if: steps.wasm-split.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
+      - name: 名前つきで分けてビルド
+        run: |
+          RUSTFLAGS="--cfg erase_components -Clink-args=--emit-relocs" \
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=z CARGO_PROFILE_RELEASE_LTO=true \
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_PROFILE_RELEASE_PANIC=abort \
+          CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=false \
+            cargo build --release --locked --target wasm32-unknown-unknown -p deck-web --features split
+          mkdir -p out/split
+          cp target/wasm32-unknown-unknown/release/deck_web.wasm out/whole.wasm
+          wasm-split-cli --out-name deck_web out/whole.wasm out/split
+          ls -la out/split | head -50
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: wasm-names
+          path: out/
