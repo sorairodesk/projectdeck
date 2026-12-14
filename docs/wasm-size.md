@@ -97,13 +97,16 @@ serde の内訳（最初の分）:
 1. **出来事（`DeckEvent`）を種類を見てから読む**（web.shell、`src/deck.rs`、#520）。`DeckEvent` は `#[serde(tag = "kind", content = "data")]` の隣接タグで、serde の derive は `data` が `kind` より先に来たときのために、24 種類すべての中身を一度 `Content` に溜めて読み直す道を作ります。`kind` を先に読み、`data` は `RawValue` で受けて、その種類の型だけで読むようにしました。並びの順は derive と同じく問わず、知らない種類は今までどおり読み飛ばします。種類の一覧は JSON Schema と突き合わせる試験で守っています。
    - `--check-size`（gzip）: 最初の分 684,144 → 633,431（−50,713）、合計 2,084,467 → 2,027,274（−57,193）、いちばん大きい分 135,538 → 135,795。
 
+2. **deck-api の隣接タグの enum を手書きの読み取りにする**（api、`crates/deck-api/src/adjacent.rs`、#745）。19 個の隣接タグの enum の `Deserialize` を、`adjacent_deserialize!` で書くようにしました。`kind` が先なら `data` をその種類の型で直接読み、`data` が先のとき（`serde_json::Value` から読むときはキーが名前の順なので、いつもこちら）だけ `data` を `RawValue` で受けて、種類が分かってから読みます。受け付ける形は derive と同じで、derive と同じ結果になるかを入力の表で突き合わせる試験、`kind` の一覧を JSON Schema と突き合わせる試験、見本（`tests/fixtures/api`）を両方の道で読む試験で守っています。書き出しと JSON Schema・Swift の生成物は変わりません。
+   - `--check-size`（gzip、develop df7ccf8 の上で前後）: 最初の分 625,819 → 610,816（−15,003）、合計 2,042,880 → 2,014,746（−28,134）、いちばん大きい分 142,009 → 141,613。
+   - 残りの Content は、内部タグ（`#[serde(tag = "kind")]` だけ）の `WeeklyEvidence`（合計で生 17KB ほど、振り返りの画面）です。`#[serde(other)]` を持つので、同じ形では置き換えられません。
+
 ## 減らす策の候補
 
 見込みは gzip です（生の減り幅 × 0.28、合計は × 0.31 のおおよそ）。「動きが変わる」策は Issue に書くだけで、直すのは担当の区画です。
 
 | 策 | 見込み | 区画 | 危うさ |
 |---|---|---|---|
-| 残りの隣接タグの enum（`ContentBlock`・`RiskTier`・`ExternalSource`・`GitHubItem` など約 20 個）を、`kind` を先に読む手書きの `Deserialize` にする（#745） | 最初の分 −10〜15KB、合計 −35〜40KB | api | JSON の形は変えないが、契約の型の読み方を手で書く。JSON Schema との突き合わせ試験と往復の試験で守る |
 | 状態のキャッシュ（`cache.rs`）を、受け取った JSON の文字列のまま保存し、書き出し（Serialize）を最初の分から外す（#746） | 最初の分 −15〜20KB | web.shell | 保存する中身と時機が変わる（出来事を当てた後の状態をどう残すか）。動きが変わるので Issue |
 | Markdown（pulldown_cmark・unicase）を分けた分に移し、初めて Markdown を出すときに読む（#747） | 最初の分 −20〜23KB（合計はほぼ同じ） | web.shell（呼ぶ側は web.sessions の `answer.rs` ほか） | 初めて Markdown を出すときに一瞬待つ。動きが変わるので Issue |
 | 判断待ちの画面（view::attention・view::answer・`answer.rs`・`snooze.rs`）のうち、開いたときだけ要る欄（回答の入力の詳しい部品、あとで見る、似た判断の組など）を分けた分に移す（#748） | 最初の分 −30〜50KB（移す量しだい） | web.sessions | 開いたときに一瞬待つ。動きが変わるので Issue |

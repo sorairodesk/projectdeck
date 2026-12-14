@@ -173,13 +173,17 @@ pub struct UiNote {
 
 /// 送った結果。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum NoteDelivery {
     Sent(NoteSent),
     /// 指示メモは残り、送り直せる。
     Failed(NoteFailed),
 }
+crate::adjacent::adjacent_deserialize!(NoteDelivery, content = "data", {
+    "sent" => Sent(NoteSent),
+    "failed" => Failed(NoteFailed),
+});
 
 /// 送れた。
 #[typeshare]
@@ -289,11 +293,14 @@ pub struct ProjectMod {
 
 /// mod の種類と、その設定。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ModConfig {
     UiPick(UiPickConfig),
 }
+crate::adjacent::adjacent_deserialize!(ModConfig, content = "data", {
+    "ui_pick" => UiPick(UiPickConfig),
+});
 
 /// UI pick の設定。
 #[typeshare]
@@ -305,7 +312,7 @@ pub struct UiPickConfig {
 
 /// 画面の当てはめ方。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum PageMatch {
     /// このサービスが配る deck-web（`/web/`）。ホスト名は問わない。
@@ -313,6 +320,10 @@ pub enum PageMatch {
     /// 別のオリジンの画面。
     Url(UrlPageMatch),
 }
+crate::adjacent::adjacent_deserialize!(PageMatch, content = "data", {
+    "deck_web" => DeckWeb,
+    "url" => Url(UrlPageMatch),
+});
 
 /// オリジンとパスの先頭で指す画面。
 #[typeshare]
