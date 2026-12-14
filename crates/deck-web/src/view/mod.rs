@@ -62,6 +62,7 @@ mod reports;
 mod root;
 mod saver;
 mod search;
+mod search_stats;
 mod send_queue;
 mod session;
 mod share_panel;
