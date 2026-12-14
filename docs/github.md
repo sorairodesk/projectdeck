@@ -52,6 +52,8 @@ Deck の記録を作り直したときなど、GitHub の看板のほうが正�
    - 1つの Track の項目が別々の列を示すときは、列ごとに1行です。
 2. 取り込む Track を選び、`deck-cli board take --track <Track の ID> [--column <列>]` で動かします。一覧を取り直してから、Track の列を変える API（`POST /v2/tracks/{track}`）を呼びます。一覧にない列には動かしません。`--column` を省けるのは、その Track のずれが1つのときだけです。途中で止まったら、同じ指定でもう一度送ります。取り込み済みの Track は、ずれがなくなっているので飛ばします。
 
+コマンドの書き方は [deck-cli のコマンド](cli.md#看板のずれboard) にもあります。
+
 取り込みは Deck の操作として記録され、Track の列は GitHub にも書かれます。Todo に取り込むと、その Track は採用したことになります。
 
 ## 自動マージ待ちの PR を追いつかせる（`service/merge_queue/catch_up.rs`）
