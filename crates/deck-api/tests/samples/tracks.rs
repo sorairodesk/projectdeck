@@ -97,6 +97,42 @@ pub fn cases() -> Vec<Case> {
             held_until: Some(at("2027-01-15T00:00:00Z")),
         },
     ));
+    // 取り込んだ Track を、窓口が利用者の承認を受けて上げた（#319）。
+    cases.push(case(
+        "track_provenance_imported",
+        TrackProvenance {
+            track: track_card().track.id,
+            created_by: TrackActor::Imported,
+            created_at: None,
+            adoptions: vec![TrackAdoption {
+                at: at("2026-12-14T02:38:00Z"),
+                by: TrackActor::Gateway("duet".into()),
+                approval: Some("Duet のチャット 2026-12-14 11:38 JST、利用者の指示".into()),
+            }],
+        },
+    ));
+    cases.push(case(
+        "track_provenance_dot",
+        TrackProvenance {
+            track: TrackId("tr-dot".into()),
+            created_by: TrackActor::Dot(CoordinatorId("project-p".into())),
+            created_at: Some(at("2026-12-14T01:00:00Z")),
+            adoptions: vec![TrackAdoption {
+                at: at("2026-12-14T03:00:00Z"),
+                by: TrackActor::User,
+                approval: None,
+            }],
+        },
+    ));
+    cases.push(case(
+        "track_provenance_user",
+        TrackProvenance {
+            track: TrackId("tr-user".into()),
+            created_by: TrackActor::User,
+            created_at: Some(at("2026-12-14T01:00:00Z")),
+            adoptions: vec![],
+        },
+    ));
     cases.push(case(
         "event_track_updated",
         envelope(1218, DeckEvent::TrackUpdated(track_card().track)),
@@ -121,5 +157,6 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<WorkSummary>(),
         schema::<CardIdea>(),
         schema::<Track>(),
+        schema::<TrackProvenance>(),
     ]
 }

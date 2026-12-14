@@ -8,7 +8,7 @@ use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
 use deck_api::*;
-use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState};
+use deck_store::{BoardMove, IdempotentResponse, StoreWrite, StoredState, TrackRecord};
 
 use super::{
     Inner, Service, batch, board_sync, check_doc_path, internal, invalid, lane_lock, lane_plan,
@@ -45,6 +45,40 @@ impl Change {
         self
     }
 
+    /// この変更で残す出所の記録（#319）。新しい Track なら作った人を、Idea から（新しい Track なら
+    /// 作るときに）Todo・作業中・Preview へ上げたなら採用を、`by` の名で残す。変わらない変更は何も
+    /// 残さない。
+    pub(super) fn records(
+        &self,
+        by: &TrackActor,
+        approval: Option<&str>,
+        now: Timestamp,
+    ) -> Vec<TrackRecord> {
+        let mut records = Vec::new();
+        if !self.changed {
+            return records;
+        }
+        let track = self.track.id.clone();
+        if self.before.is_none() {
+            records.push(TrackRecord::Created {
+                track: track.clone(),
+                by: by.clone(),
+            });
+        }
+        let from_idea = self.before.is_none_or(|column| column == Column::Idea);
+        if from_idea && super::merge_queue::adopted_column(self.track.column) {
+            records.push(TrackRecord::Adopted {
+                track,
+                adoption: TrackAdoption {
+                    at: now,
+                    by: by.clone(),
+                    approval: approval.map(str::to_owned),
+                },
+            });
+        }
+        records
+    }
+
     fn none(track: Track) -> Self {
         Change {
             before: Some(track.column),
@@ -61,6 +95,14 @@ impl Service {
         self.write_track(&request.idempotency_key, print, |inner, _, now| {
             new_track(inner, &request, now)
         })
+    }
+
+    /// Track の出所（#319、`GET /v2/track-provenance`）：作った人と採用の記録。しまった Track も読める。
+    pub fn track_provenance(&self, id: &TrackId) -> Result<TrackProvenance, ApiError> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        stored_track(&state, id)?;
+        Ok(inner.store.track_provenance(id)?)
     }
 
     pub fn update_track(
@@ -192,20 +234,24 @@ impl Service {
         }
         let now = self.clock.now();
         let state = inner.store.state()?;
-        let (track, events, moves) = self.track_records(run(&inner, &state, now)?);
+        let change = run(&inner, &state, now)?;
+        // HTTP の Track の操作は利用者のもの（dot が Track に付けるのも、作らず列も変えないので残らない）。
+        let records = change.records(&TrackActor::User, None, now);
+        let (track, events, moves) = self.track_records(change);
         let response = Some(IdempotentResponse {
             key: key.clone(),
             response: Self::remembered(request, &track).map_err(internal)?,
         });
         let events = batch(&inner, now, events)?;
         let count = events.len();
-        let rev = inner.store.write(
+        let rev = inner.store.write_with_records(
             now,
             StoreWrite {
                 events,
                 moves,
                 response,
             },
+            &records,
         )?;
         self.publish(&inner, rev, count)?;
         Ok(track)
