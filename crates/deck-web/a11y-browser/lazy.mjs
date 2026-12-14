@@ -77,14 +77,17 @@ async function check(browser, base, name, route) {
   let note = "";
   try {
     await page.goto(`${base}/web/?theme=dark${route}`, { waitUntil: "load" });
-    await page.waitForFunction(() => window.__deckMounted !== undefined, null, { timeout: 90_000 });
+    // 画面の部品（data-ui の付いた要素）が出るまで。
+    await page.waitForSelector("[data-ui]", { state: "attached", timeout: 60_000 });
     await page.waitForFunction(
       () =>
         document.querySelector("main") !== null &&
         ![...document.querySelectorAll("p")].some((p) => p.textContent?.trim() === "読み込み中…"),
       null,
-      { timeout: 60_000, polling: 100 },
-    );
+      { timeout: 30_000, polling: 100 },
+    ).catch((error) => {
+      throw new Error(`「読み込み中…」が 30 秒で消えなかった（${String(error.message ?? error).split("\n")[0].slice(0, 80)}）`);
+    });
     await page.waitForTimeout(800);
     const text = await page.evaluate(() => document.querySelector("main")?.innerText.trim().length ?? 0);
     if (text === 0) note = "main に文字がない";
