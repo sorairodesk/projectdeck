@@ -7,6 +7,8 @@ use std::ops::Range;
 
 use deck_api::{ProjectId, SessionId, ThreadId};
 
+use crate::outbox::Outbox;
+
 /// 漢字の変換中に押されたキーに、ブラウザが付ける `keyCode`。Safari は変換を確定する Enter で
 /// `isComposing` を false にして、これだけを付けることがある。
 pub const IME_KEY_CODE: u32 = 229;
@@ -57,6 +59,14 @@ pub fn put_back(current: &str, back: &str) -> String {
     } else {
         format!("{back}\n\n{current}")
     }
+}
+
+/// 画面を移って欄が片付くときに下書きとして残す文。まだ送っていない文（`outbox` に残った文。送っている
+/// 途中のものは除く）を、書きかけの文 `now` の前に置く。残す文が無ければ `None`（下書きはそのまま）。
+pub fn kept_on_leave(now: &str, outbox: &Outbox, in_flight: bool) -> Option<String> {
+    outbox
+        .unsent(in_flight)
+        .map(|unsent| put_back(now, &unsent))
 }
 
 /// 欄へ文を差し込む場所（[`insert`]）。
@@ -280,8 +290,10 @@ pub enum DraftKey<'a> {
     Session(&'a SessionId),
     /// 企画の dot との会話。
     Dot(&'a ProjectId),
-    /// スレッド。
+    /// スレッド（Claude に相談する欄）。
     Thread(&'a ThreadId),
+    /// スレッドの、返信だけを残す欄。相談の欄とは別に残す。
+    ThreadReply(&'a ThreadId),
 }
 
 impl DraftKey<'_> {
@@ -291,6 +303,7 @@ impl DraftKey<'_> {
             Self::Session(id) => format!("session:{}", id.0),
             Self::Dot(id) => format!("dot:{}", id.0),
             Self::Thread(id) => format!("thread:{}", id.0),
+            Self::ThreadReply(id) => format!("thread-reply:{}", id.0),
         }
     }
 }
@@ -634,5 +647,35 @@ mod tests {
             DraftKey::Thread(&thread).key(),
         ];
         assert_eq!(keys, ["session:a", "dot:a", "thread:a"]);
+    }
+
+    #[test]
+    fn a_thread_reply_keeps_its_own_draft() {
+        let thread = ThreadId("t1".into());
+        assert_ne!(
+            DraftKey::ThreadReply(&thread).key(),
+            DraftKey::Thread(&thread).key()
+        );
+    }
+
+    #[test]
+    fn unsent_replies_stay_as_a_draft_when_leaving_the_page() {
+        use crate::base::ClientError;
+        use deck_api::IdempotencyKey;
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), IdempotencyKey("k1".into()));
+        outbox.push("二つ目".into(), IdempotencyKey("k2".into()));
+        // つながらずに待っている間に画面を移る。待っている文は、書きかけの文の前に下書きとして残る。
+        outbox.settle(&Err::<(), _>(ClientError::Offline("切れた".into())));
+        assert_eq!(
+            kept_on_leave("書きかけ", &outbox, true).as_deref(),
+            Some("一つ目\n\n二つ目\n\n書きかけ")
+        );
+        // 送っている途中の先頭は、届いたかもしれないので残さない。
+        outbox.retry();
+        assert_eq!(kept_on_leave("", &outbox, true).as_deref(), Some("二つ目"));
+        // 送り終えていれば、下書きには触らない。
+        let empty = Outbox::default();
+        assert_eq!(kept_on_leave("書きかけ", &empty, false), None);
     }
 }
