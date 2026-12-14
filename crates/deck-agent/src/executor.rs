@@ -57,6 +57,9 @@ pub trait ExecutorSession: Send {
     fn busy(&self) -> bool;
     /// Deck が終わらせようとしている。このあとシグナルで終わっても失敗にしない。
     fn set_closing(&mut self);
+    /// 起動する前に読んだ CLI の版（#225 の③）。[`ExecutorSession::started`] より先に呼ぶ。CLI が
+    /// 自分で知らせる版があれば、届いたときにそちらで置き換えてよい。
+    fn note_cli_version(&mut self, _version: String) {}
     /// 起動した直後に1回呼ぶ。
     fn started(&mut self, now: Timestamp) -> SessionOutput;
     /// 発言を送る。返す値は (作業中だったので後で処理される, 出力)。
@@ -146,6 +149,11 @@ impl Executor for ClaudeCodeExecutor {
 impl ExecutorSession for Machine {
     fn snapshot(&self) -> AgentSession {
         Machine::snapshot(self)
+    }
+
+    /// `init` の `claude_code_version` が届いたら、そちらで置き換わる。
+    fn note_cli_version(&mut self, version: String) {
+        Machine::note_cli_version(self, version);
     }
 
     fn exit_code(&self) -> Option<Option<i32>> {

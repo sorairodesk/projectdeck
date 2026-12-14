@@ -335,6 +335,8 @@ pub struct ProcessCliLauncher {
     /// 起動する実行役（#90）。既定は [`ClaudeCodeExecutor`]。`program` と食い違わないよう、
     /// [`ProcessCliLauncher::with_executor`] でだけ決める。
     executor: Arc<dyn Executor>,
+    /// `program` の版を覚えておく（#225 の③。実行ファイルが変わったときだけ読み直す）。
+    version: Arc<crate::CliVersion>,
 }
 
 impl Default for ProcessCliLauncher {
@@ -351,6 +353,7 @@ impl ProcessCliLauncher {
             ssh_program: PathBuf::from("ssh"),
             trace_export: None,
             executor,
+            version: Arc::default(),
         }
     }
 
@@ -451,6 +454,14 @@ impl CliLauncher for ProcessCliLauncher {
 
     fn executor(&self) -> &dyn Executor {
         self.executor.as_ref()
+    }
+
+    /// サービスの PC で起動するときだけ読む。別の端末の CLI の版は、その端末の `init` で分かる。
+    fn cli_version(&self, spec: &LaunchSpec) -> Option<String> {
+        if spec.remote.is_some() {
+            return None;
+        }
+        self.version.of(&self.program)
     }
 
     fn launch(
@@ -1134,6 +1145,86 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             plain
                 .get_envs()
                 .all(|(key, _)| !key.to_string_lossy().starts_with("OTEL_"))
+        );
+    }
+
+    /// 偽の `claude`：`--version` には版を答え、起動されたら `init` を1行出して stdin が閉じるまで待つ。
+    fn versioned_claude(dir: &Path, version: &str, init: &str) -> PathBuf {
+        let body = format!(
+            "if [ \"$1\" = --version ]; then echo '{version} (Claude Code)'; exit 0; fi\n\
+             echo '{init}'\ncat > /dev/null"
+        );
+        script(dir, "claude", &body)
+    }
+
+    /// 起動の前に読んだ CLI の版がセッションの記録に入り、CLI が `init` で知らせた版が届いたら、
+    /// そちらに置き換わる（#225 の③）。別の端末の起動では読まない。
+    #[test]
+    fn a_work_session_carries_the_cli_version_until_init_tells_its_own() {
+        use crate::{AgentRuntime, ClaudeRuntime};
+        use deck_api::DeckEvent;
+
+        let versions = |runtime: &mut ClaudeRuntime<ProcessCliLauncher>, want: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut seen = Vec::new();
+            while std::time::Instant::now() < deadline {
+                for event in runtime.drain_events() {
+                    if let DeckEvent::SessionUpdated(session) = event {
+                        seen.push(session.cli_version);
+                    }
+                }
+                if seen.last().is_some_and(|v| v.as_deref() == Some(want)) {
+                    return seen;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{want} が届かない: {seen:?}");
+        };
+
+        // init が版を知らせないなら、起動の前に読んだ版のまま。
+        let dir = TempDir::new();
+        let claude = versioned_claude(
+            dir.path(),
+            "2.1.33",
+            r#"{"type":"system","subtype":"init"}"#,
+        );
+        let launcher = ProcessCliLauncher::default().with_program(&claude);
+        let mut spec = LaunchSpec::work(dir.path());
+        assert_eq!(launcher.cli_version(&spec).as_deref(), Some("2.1.33"));
+        let mut runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()));
+        let started = runtime.start(spec.clone()).unwrap();
+        let seen = versions(&mut runtime, "2.1.33");
+        assert!(
+            seen.iter().all(|v| v.as_deref() == Some("2.1.33")),
+            "{seen:?}"
+        );
+        runtime.close(&started.id).unwrap();
+
+        // init が版を知らせたら、そちらにする。
+        let other = TempDir::new();
+        let told = versioned_claude(
+            other.path(),
+            "2.1.33",
+            r#"{"type":"system","subtype":"init","claude_code_version":"2.1.40"}"#,
+        );
+        let mut runtime = ClaudeRuntime::new(
+            ProcessCliLauncher::default().with_program(&told),
+            HostId("host".into()),
+        );
+        spec.cwd = other.path().to_path_buf();
+        let started = runtime.start(spec).unwrap();
+        let seen = versions(&mut runtime, "2.1.40");
+        assert_eq!(
+            seen.first().cloned().flatten().as_deref(),
+            Some("2.1.33"),
+            "{seen:?}"
+        );
+        runtime.close(&started.id).unwrap();
+
+        // 別の端末で起動するときは、サービスの PC の CLI を読まない。
+        assert_eq!(
+            launcher.cli_version(&remote_spec(dir.path(), &claude)),
+            None
         );
     }
 
