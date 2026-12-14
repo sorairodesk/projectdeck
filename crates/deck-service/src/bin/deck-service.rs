@@ -135,6 +135,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
             settings.ignored.join("、")
         );
     }
+    // 企画ごとの Claude のアカウント（設定の隣の claude-accounts.json、#646）。読めなければ、確かめる
+    // ときも起動するときも断る（読めないまま起動すると、その企画を黙って既定のアカウントで動かすため）。
+    let claude_accounts = deck_service::load_claude_accounts(Path::new(path), &config)?;
+    if !claude_accounts.ignored.is_empty() {
+        eprintln!(
+            "deck-service: {} の知らない欄を読み飛ばした: {}",
+            deck_service::CLAUDE_ACCOUNTS_FILE,
+            claude_accounts.ignored.join("、")
+        );
+    }
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -400,6 +410,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
+    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。
+    service.enable_claude_accounts(
+        claude_accounts,
+        Arc::new(deck_agent::ProcessLoginCheck::default()),
+    )?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),

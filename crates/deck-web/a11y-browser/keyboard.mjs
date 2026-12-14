@@ -1,4 +1,4 @@
-// キーボードだけで、判断・スレッドへの返信・看板を最後まで通せるかを確かめる（#220）。
+// キーボードだけで、判断・似た判断待ち・スレッドへの返信・看板を最後まで通せるかを確かめる（#220、#718）。
 //
 // 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
 //   例: node keyboard.mjs ../../../target/a11y-web http://127.0.0.1:18769
@@ -29,6 +29,9 @@ const MAX_TABS = 200;
 
 /// 見本のデータ（crates/deck-service/examples/support/sample.rs）。
 const DECISION = { id: "sample-att-2", ask: "並べ替えの既定", option: "人気の順" };
+/// 似た判断待ちの組（#718）。PAIR.from に答え、切り替えで PAIR.to にも同じ答えを送る。選択肢の並びは2件で
+/// 逆なので、送る答えは選択肢の文で突き合わせ直される（attention_merge.rs の forwarded）。
+const PAIR = { from: "sample-att-3", to: "sample-att-4", option: "発送のとき" };
 const BOARD_PROJECT = "shop";
 const REPLY_TEXT = "キーボードだけで書いた返信";
 
@@ -226,6 +229,89 @@ async function decision(context, base, api, gaps) {
   return flow;
 }
 
+/// 似た判断待ち：組の欄で「この組から外す」を押せるかを見てから、開き直して組の1件を開き、「似た N 件にも
+/// 同じ答えを送る」を入れて答え、見本のサーバーに2件とも同じ答えが届いたかを見る。
+async function similarDecisions(context, base, api, gaps) {
+  const ready = '[data-ui="merge-candidates"]';
+  // 組から外す：押すと組がなくなり、押した所も消える。焦点が文書の頭へ落ちないかを見る。
+  const first = await open(context, base, "#/attention", ready);
+  const flow = new Flow("似た判断待ち", first.page, first.cdp, gaps);
+  const leave = await flow.tabTo("「この組から外す」", (i) => i.ownUi === "merge-leave" && i.key === PAIR.to);
+  if (leave) {
+    flow.step("「この組から外す」にたどり着く", true, short(leave));
+    const after = await flow.press("Enter");
+    const gone = await until(3_000, async () => (await first.page.$(ready)) === null);
+    if (!flow.step("Enter で組から外す", gone, "組が2件なので、外すと組の欄が消える")) {
+      flow.gap("not-applied", "「この組から外す」", "Enter で外れない");
+    }
+    if (!after) flow.gap("focus-lost", "組から外したあと");
+    flow.step("外したあとの焦点", !!after, short(after));
+  }
+  if (first.errors.length) flow.step("ページのエラーがない", false, first.errors.join(" / "));
+  await first.page.close();
+
+  // 同じ答えを送る：外したのはその画面のあいだだけなので、開き直すと組は戻る。
+  const { page, cdp, errors, writes } = await open(context, base, "#/attention", ready);
+  Object.assign(flow, { page, cdp });
+  const member = await flow.tabTo("組の1件", (i) => i.ownUi === "merge-member" && i.key === PAIR.from);
+  if (member) {
+    await flow.press("Enter");
+    const picked = await page.getAttribute(`[data-ui="merge-member"][data-ui-key="${PAIR.from}"]`, "aria-pressed");
+    if (!flow.step("組の1件を開く", picked === "true", `Enter のあと aria-pressed=${picked}`)) {
+      flow.gap("not-applied", "組の1件を開く", "Enter で選ばれない");
+    }
+    const toggle = await flow.tabTo("「似た N 件にも同じ答えを送る」", (i) => i.role === "checkbox" && i.name.includes("同じ答えを送る"));
+    if (toggle) {
+      await flow.press("Space");
+      const checked = await page.evaluate(() => document.activeElement?.checked === true);
+      if (!flow.step("切り替えを Space で入れる", checked, short(toggle))) flow.gap("not-applied", "「似た N 件にも同じ答えを送る」", "Space で入らない");
+      // 肢は切り替えより前（判断待ちの中身の欄）にある。組の1件のボタンも問いの文を名前に持つので除く。
+      const option = await flow.tabTo(
+        "肢",
+        (i) => i.role === "button" && !i.ownUi.startsWith("merge-") && i.name.includes(PAIR.option),
+        { back: true },
+      );
+      if (option) {
+        flow.step("肢にたどり着く（Shift+Tab）", true, short(option));
+        const after = await flow.press("Enter");
+        flow.step("肢を Enter で押す", true, `押した直後の焦点: ${short(after)}`);
+        const answers = async () => {
+          const state = await getJson(api, "/v2/state");
+          return [PAIR.from, PAIR.to].map((id) => state.attention.find((a) => a.id === id && a.status === "open"));
+        };
+        const done = async () => (await answers()).every((item) => !item);
+        let delivered = await until(15_000, done);
+        if (!delivered && after) {
+          const again = await flow.press("Enter");
+          flow.step("もう一度 Enter を押す", true, `焦点: ${short(again)}`);
+          delivered = await until(15_000, done);
+        }
+        const left = (await answers()).map((item, i) => (item ? [PAIR.from, PAIR.to][i] : "")).filter(Boolean);
+        if (!flow.step("2件とも答えが見本のサーバーに届く", delivered, delivered ? "" : `開いたまま: ${left.join(", ")} / ${await clues(page, writes)}`)) {
+          flow.gap("not-delivered", "似た判断待ちへの答え");
+        }
+        if (delivered) {
+          // 2件とも同じ案（選択肢の文）を選んだ答えになっているか。並びが逆なので、添字は違ってよい。
+          const { items } = await getJson(api, "/v2/attention/resolved");
+          const chosen = [PAIR.from, PAIR.to].map((id) => {
+            const item = items.find((a) => a.id === id);
+            const indexes = item?.answer?.kind === "choice" ? item.answer.data.indexes : [];
+            return indexes.map((n) => item.options[n]).join("・") || "（選択でない答え）";
+          });
+          const same = chosen.every((text) => text === PAIR.option);
+          if (!flow.step("2件とも同じ案を選んだ答え", same, chosen.join(" / "))) flow.gap("not-delivered", "似た判断待ちへの同じ答え");
+        }
+        const last = await flow.now();
+        if (!last) flow.gap("focus-lost", "似た判断待ちに答えたあと", `押した直後の焦点: ${short(after)}`);
+        flow.step("答えたあとの焦点", !!last, short(last));
+      }
+    }
+  }
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await page.close();
+  return flow;
+}
+
 /// スレッドへの返信：スレッドを開き、「返信だけ残す」に切り替え、返信を書いて送る。
 async function threadReply(context, base, api, gaps) {
   const res = await fetch(new URL(`/v2/projects/${BOARD_PROJECT}/threads`, api), {
@@ -379,6 +465,7 @@ async function main() {
     // 流れごとに失敗を閉じ込める（1つが投げても、ほかの流れは確かめる）。
     const runs = [
       ["判断", () => decision(desktop, base, api, gaps)],
+      ["似た判断待ち", () => similarDecisions(desktop, base, api, gaps)],
       ["スレッド返信", () => threadReply(desktop, base, api, gaps)],
       ["看板", () => board({ desktop, mobile }, base, gaps)],
     ];

@@ -98,6 +98,11 @@ pub async fn fetch_track_provenance(track: &TrackId) -> Result<TrackProvenance, 
     json_call("GET", &crate::cards::track_provenance_path(&track.0), None).await
 }
 
+/// 企画の Track ごとの直近7日の時間の使い方（`GET /v2/time-use?project=…`、#254）。
+pub async fn fetch_time_use(project: &ProjectId) -> Result<deck_api::TimeUseReport, ClientError> {
+    json_call("GET", &crate::cards::time_use_path(&project.0), None).await
+}
+
 /// 外の人が書いた Issue を取り込み、Idea の Track にする（`POST /v2/tracks` に Issue の link を付ける、
 /// #438）。画面には `TrackCreated` の出来事で反映する。
 pub async fn take_in_issue(
