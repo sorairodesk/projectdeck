@@ -23,6 +23,7 @@ mod measurement;
 mod merge_queue;
 mod overnight;
 mod perf;
+mod perf_watch;
 mod projects;
 mod reports;
 mod risk;

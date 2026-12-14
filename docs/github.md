@@ -95,7 +95,7 @@ python3 .github/scripts/merge_turn.py --update                              # �
 - `--update` を付けなければ、読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。
 - `auto-update` ラベルの付いた PR は、`.github/workflows/auto-update.yml` が `--label auto-update --update --dispatch ci.yml` で追いつかせます。develop への push・develop 向けの PR の動き・5分おき（既定のブランチの main に入ってから）・手動で動きます。番になるのはラベルの付いた PR だけで、ラベルのない PR は待つ相手にだけ数えます。
 - GITHUB_TOKEN で作ったコミットの push では CI が走りません（[GitHub の説明](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)）。例外の workflow_dispatch を使い、追いつかせたあと新しい head ができたら、その PR のブランチで `ci.yml` を起動します。検査は head のコミットに付くので、必須のチェック（`format`・`test`）もそれで満たします。PAT や secret は使いません。
-- GITHUB_TOKEN には workflows の権限がないので、develop のワークフローの変更を取り込む追いつかせは GitHub に断られます。追いつかせを断られたら、その PR から `auto-update` を外して PR に理由を書き、レーンが自分で取り込み直します（外さないと、同じ PR が番のままほかが進まない）。
+- GITHUB_TOKEN には workflows の権限がないので、develop のワークフローの変更を取り込む追いつかせは GitHub に断られます。押す前と断られたときには、その PR がもう develop を取り込んでいるか（`compare` の `behind_by` が 0 か）を確かめ、取り込み済みなら何もしません（押した直後は GitHub の `mergeable_state` が古いままのことがあるため）。取り込めていないのに断られたら、その PR から `auto-update` を外して PR に理由を書き、レーンが自分で取り込み直します（外さないと、同じ PR が番のままほかが進まない）。
 - `ci.yml` の依存のビルド結果は、develop・main で走ったときだけ保存します（PR のブランチで手動で起動した実行は保存しない）。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
