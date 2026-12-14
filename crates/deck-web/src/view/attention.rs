@@ -6,6 +6,7 @@
 
 mod decision_band;
 mod forward;
+pub(crate) mod lazy_part;
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -22,6 +23,7 @@ use crate::attention_context::{Conversation, Links, conversation_of, project_of,
 use crate::attention_merge::{self, MergeGroup};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
+use crate::view::attention::lazy_part::{LazyPart, extra_part};
 use crate::view::markdown::markdown_view;
 use crate::view::parts::{Chip, ColumnHeading, Loading};
 use crate::view::snooze::{self as snoozing, SnoozeControl, WakeButton};
@@ -308,7 +310,12 @@ pub fn AttentionPage(
                             };
                             view! { <p>{text}</p> }
                         })}
-                        <MergeCandidates groups=merge entries=entries selected=selected excluded=excluded />
+                        <Show when=move || merge.with(|groups| !groups.is_empty())>
+                            <LazyPart
+                                height=merge_candidates_height(merge)
+                                load=move || merge_candidates_part(merge, entries, selected, excluded)
+                            />
+                        </Show>
                         <ul class="attention-items" on:focusin=on_row_focus>
                             <For
                                 each=move || entries.get().unwrap_or_default()
@@ -333,7 +340,7 @@ pub fn AttentionPage(
                             Some(item) => view! {
                                 <forward::EarlierAnswers item=item.clone() resolved=resolved />
                                 <AttentionCard item=item.clone() />
-                                <MergeNote item=item.clone() groups=merge entries=entries selected=selected shared=shared />
+                                <MergeNoteSlot item=item.clone() groups=merge entries=entries selected=selected shared=shared />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
                                 <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
@@ -442,6 +449,73 @@ fn merge_member(
             </button>
             {leave}
         </li>
+    }
+}
+
+/// 「似た判断待ち」の欄が描けたときの高さ（rem）の見当。題と説明に、組ごとの見出しと1件ごとのボタンを足す。
+fn merge_candidates_height(groups: Memo<Vec<MergeGroup>>) -> f32 {
+    groups.with_untracked(|groups| {
+        let members: usize = groups.iter().map(|group| group.ids.len()).sum();
+        5.5 + 1.6 * groups.len() as f32 + 2.6 * members as f32
+    })
+}
+
+extra_part! {
+    /// 一覧の上の「似た判断待ち」を、開いたときだけ要る欄の WASM から描く（#748）。
+    fn merge_candidates_part(
+        groups: Memo<Vec<MergeGroup>>,
+        entries: Memo<Option<Vec<Entry>>>,
+        selected: RwSignal<Option<AttentionId>>,
+        excluded: RwSignal<HashSet<AttentionId>>,
+    ) {
+        view! { <MergeCandidates groups=groups entries=entries selected=selected excluded=excluded /> }
+    }
+}
+
+extra_part! {
+    /// 選んだ判断待ちの「似た判断待ちがほかに N 件」を、開いたときだけ要る欄の WASM から描く（#748）。
+    fn merge_note_part(
+        item: AttentionItem,
+        groups: Memo<Vec<MergeGroup>>,
+        entries: Memo<Option<Vec<Entry>>>,
+        selected: RwSignal<Option<AttentionId>>,
+        shared: Shared,
+    ) {
+        view! { <MergeNote item=item groups=groups entries=entries selected=selected shared=shared /> }
+    }
+}
+
+/// 選んだ判断待ちが似た判断待ちの組に入っているときだけ、[`MergeNote`] の欄を読んで出す。
+#[component]
+fn MergeNoteSlot(
+    item: AttentionItem,
+    groups: Memo<Vec<MergeGroup>>,
+    entries: Memo<Option<Vec<Entry>>>,
+    selected: RwSignal<Option<AttentionId>>,
+    shared: Shared,
+) -> impl IntoView {
+    let id = StoredValue::new(item.id.clone());
+    let others = move |groups: &Vec<MergeGroup>| {
+        id.with_value(|id| attention_merge::group_of(groups, id).map(|group| group.ids.len() - 1))
+    };
+    // 組の顔ぶれが変わっても欄は作り直さない（中の切り替えの状態を保つ）。組から出たときだけ外す。
+    let in_group = Memo::new(move |_| groups.with(others).is_some());
+    let item = StoredValue::new(item);
+    view! {
+        <Show when=move || in_group.get()>
+            {
+                // 説明の文と、ほかの1件ごとのボタンと、切り替えの1行。
+                let height = 4.5 + 2.6 * groups.with_untracked(others).unwrap_or(1) as f32;
+                view! {
+                    <LazyPart
+                        height=height
+                        load=move || {
+                            merge_note_part(item.get_value(), groups, entries, selected, shared)
+                        }
+                    />
+                }
+            }
+        </Show>
     }
 }
 

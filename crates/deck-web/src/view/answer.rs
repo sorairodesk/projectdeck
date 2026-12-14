@@ -41,6 +41,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::{self, Dropped, Hold, Holds, Notice, Outcome, SentAnswer};
+use crate::view::attention::lazy_part::{LazyPart, extra_part};
 use crate::view::choices::{ChoiceButtons, ChoiceItem};
 use crate::view::time::{now, utc_offset_secs};
 use crate::{browser, client};
@@ -822,7 +823,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     // 戻せない判断（#268）は、選んだあとにもう一度押して決める。
     let heavy = answer::needs_second_press(&item, now());
     let how = StoredValue::new(reversal_how(&item));
-    let reversal = reversal_view(&item);
+    let reversal = reversal_slot(&item);
     // 戻し方がなく選んで進められない（#668）。答える前から分かるときと、選んで断られたとき。
     let blocked = Signal::derive(move || sending.rollback.get() || hold.with(Hold::needs_rollback));
     let choices = if answer::answers_in_one_tap(&item) {
@@ -838,14 +839,24 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let can_edit = item.display.as_ref().is_some_and(|d| d.can_edit)
         && !item.options.is_empty()
         && !item.multi_select;
-    let edit = can_edit
-        .then(|| edit_choice_view(&item, sending, move || others_locked() || blocked.get()));
+    let edit = can_edit.then(|| {
+        let locked = Signal::derive(move || others_locked() || blocked.get());
+        edit_choice_slot(&item, sending, locked)
+    });
     let missing = item
         .display
         .as_ref()
         .map(|d| d.missing.clone())
         .unwrap_or_default();
-    let missing = (!missing.is_empty()).then(|| missing_view(missing, text, others_locked));
+    let missing = (!missing.is_empty()).then(|| {
+        // 説明の文と、足りない1件ごとの行と、ボタン。
+        let height = 4.6 + 1.5 * missing.len() as f32;
+        let missing = StoredValue::new(missing);
+        let locked = Signal::derive(others_locked);
+        view! {
+            <LazyPart height=height load=move || missing_part(missing.get_value(), text, locked) />
+        }
+    });
     view! {
         {reversal}
         {missing}
@@ -916,12 +927,19 @@ fn rollback_view(
     }
 }
 
+extra_part! {
+    /// 材料不足の欄を、開いたときだけ要る欄の WASM から描く（#748）。
+    fn missing_part(missing: Vec<deck_api::PacketGap>, text: RwSignal<String>, locked: Signal<bool>) {
+        missing_view(missing, text, locked)
+    }
+}
+
 /// 材料不足の判断待ち（#226）で、何が足りないかと、聞き返す文を答えの欄に入れるボタン。送るのは
 /// 利用者（「文章で回答する」）。今はまだ Deck が頼んだ側へ自動で差し戻さない。
 fn missing_view(
     missing: Vec<deck_api::PacketGap>,
     text: RwSignal<String>,
-    locked: impl Fn() -> bool + Send + Sync + 'static,
+    locked: Signal<bool>,
 ) -> impl IntoView {
     let ask_back = answer::ask_back_text(&missing).unwrap_or_default();
     view! {
@@ -937,12 +955,31 @@ fn missing_view(
                 type="button"
                 class="notice-action"
                 data-ui="attention-ask-back"
-                disabled=locked
+                disabled=move || locked.get()
                 on:click=move |_| text.set(ask_back.clone())
             >
                 "聞き返す文を入れる"
             </button>
         </div>
+    }
+}
+
+/// 戻しやすさの欄を、開いたときだけ要る欄の WASM から読んで出す（#748）。戻しやすさを添えていなければ出さない。
+fn reversal_slot(item: &AttentionItem) -> Option<AnyView> {
+    answer::reversal_of(item)?;
+    // 札の行と、戻し方の行（添えていないときは「添えられていません」の行）。
+    let height = 4.0;
+    let item = StoredValue::new(item.clone());
+    Some(
+        view! { <LazyPart height=height load=move || reversal_part(item.get_value()) /> }
+            .into_any(),
+    )
+}
+
+extra_part! {
+    /// 戻しやすさの欄（#268）を、開いたときだけ要る欄の WASM から描く（#748）。
+    fn reversal_part(item: AttentionItem) {
+        reversal_view(&item)
     }
 }
 
@@ -1217,11 +1254,43 @@ fn one_tap_choices(
 }
 
 /// 修正して承認：案を選び、直してほしいことを添えて「回答する」で送る。1タップにはしない
-/// （直した中身を確かめてから送る）。
+/// （直した中身を確かめてから送る）。畳んだ見出しだけを最初に描き、初めて開いたときに中身を
+/// 開いたときだけ要る欄の WASM から読む（#748）。閉じても中身は残す（書きかけを消さない）。
+fn edit_choice_slot(item: &AttentionItem, sending: Sending, locked: Signal<bool>) -> AnyView {
+    let opened = RwSignal::new(false);
+    let item = StoredValue::new(item.clone());
+    view! {
+        <details
+            class="fold answer-edit"
+            data-ui="answer-edit"
+            on:toggle=move |ev| {
+                if event_target::<web_sys::Element>(&ev).has_attribute("open") {
+                    opened.set(true);
+                }
+            }
+        >
+            <summary>"修正して承認する"</summary>
+            {move || opened.get().then(|| view! {
+                // 説明の文、案を選ぶ欄、直してほしいことの欄、回答のボタン。
+                <LazyPart height=11.0 load=move || edit_choice_part(item.get_value(), sending, locked) />
+            })}
+        </details>
+    }
+    .into_any()
+}
+
+extra_part! {
+    /// 「修正して承認する」の中身を、開いたときだけ要る欄の WASM から描く（#748）。
+    fn edit_choice_part(item: AttentionItem, sending: Sending, locked: Signal<bool>) {
+        edit_choice_view(&item, sending, locked)
+    }
+}
+
+/// 「修正して承認する」の中身（[`edit_choice_slot`]）。
 fn edit_choice_view(
     item: &AttentionItem,
     sending: Sending,
-    others_locked: impl Fn() -> bool + Copy + Send + Sync + 'static,
+    others_locked: Signal<bool>,
 ) -> AnyView {
     let labels = StoredValue::new(item.options.clone());
     let picked = RwSignal::new(answer::edit_choice(item));
@@ -1239,49 +1308,46 @@ fn edit_choice_view(
             .unwrap_or_default()
     };
     view! {
-        <details class="fold answer-edit" data-ui="answer-edit">
-            <summary>"修正して承認する"</summary>
-            <p class="weak">"案を選び、直してほしいことを添えて答えます。相手は出し直さずに、選んだ案をそのとおり直して進めます。"</p>
-            <select
-                aria-label="直す案"
-                on:change=move |ev| {
-                    if let Ok(index) = event_target_value(&ev).parse::<u32>() {
-                        picked.try_set(index);
+        <p class="weak">"案を選び、直してほしいことを添えて答えます。相手は出し直さずに、選んだ案をそのとおり直して進めます。"</p>
+        <select
+            aria-label="直す案"
+            on:change=move |ev| {
+                if let Ok(index) = event_target_value(&ev).parse::<u32>() {
+                    picked.try_set(index);
+                }
+            }
+        >
+            {options}
+        </select>
+        <textarea
+            class="draft-text"
+            rows="3"
+            placeholder="直してほしいこと（例：題を短くする）"
+            aria-label="直してほしいこと"
+            prop:value=move || edits.get()
+            on:input=move |ev| {
+                edits.try_set(event_target_value(&ev));
+            }
+        ></textarea>
+        <div class="actions">
+            <button
+                type="button"
+                class="primary"
+                disabled=move || others_locked.get() || edits.with(|t| t.trim().is_empty())
+                on:click=move |_| {
+                    let (Some(index), Some(text)) =
+                        (picked.try_get_untracked(), edits.try_get_untracked())
+                    else {
+                        return;
+                    };
+                    if let Some(answer) = answer::edited_choice(index, &text) {
+                        sending.send(answer);
                     }
                 }
             >
-                {options}
-            </select>
-            <textarea
-                class="draft-text"
-                rows="3"
-                placeholder="直してほしいこと（例：題を短くする）"
-                aria-label="直してほしいこと"
-                prop:value=move || edits.get()
-                on:input=move |ev| {
-                    edits.try_set(event_target_value(&ev));
-                }
-            ></textarea>
-            <div class="actions">
-                <button
-                    type="button"
-                    class="primary"
-                    disabled=move || others_locked() || edits.with(|t| t.trim().is_empty())
-                    on:click=move |_| {
-                        let (Some(index), Some(text)) =
-                            (picked.try_get_untracked(), edits.try_get_untracked())
-                        else {
-                            return;
-                        };
-                        if let Some(answer) = answer::edited_choice(index, &text) {
-                            sending.send(answer);
-                        }
-                    }
-                >
-                    {move || format!("「{}」に直してほしいことを添えて回答", label())}
-                </button>
-            </div>
-        </details>
+                {move || format!("「{}」に直してほしいことを添えて回答", label())}
+            </button>
+        </div>
     }
     .into_any()
 }

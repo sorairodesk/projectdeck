@@ -20,6 +20,7 @@ use crate::snooze::{self, Later, Snoozes};
 use crate::sync::Shared;
 use crate::view::answer;
 use crate::view::attention::display;
+use crate::view::attention::lazy_part::{LazyPart, extra_part};
 use crate::view::time::{now, utc_offset_secs};
 
 /// 時計を進める間（ミリ秒）。
@@ -267,68 +268,19 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
         }
     });
     let stored = StoredValue::new(item);
+    // 時刻の選び方は、開いたときだけ要る欄の WASM から読む（#748）。
     let picker = {
         let title = title.clone();
         move || {
-            if !open.get() || busy.get() {
-                return None;
-            }
-            let item = stored.try_get_value()?;
-            let now = now();
-            let offset = utc_offset_secs();
-            let choices = snooze::choices_for(&item, now, offset);
-            let note = snooze::picker_note(&item, now, offset)
-                .map(|text| view! { <p class="snooze-warn" role="note">{text}</p> });
-            let retry = expired.get().then(|| {
+            (open.get() && !busy.get()).then(|| {
+                let title = title.clone();
                 view! {
-                    <p class="snooze-warn" role="alert">"時刻が過ぎました。選び直してください。"</p>
+                    // 注意の1行、説明の1行、時刻のボタンの並び。
+                    <LazyPart
+                        height=4.5
+                        load=move || snooze_pick_part(stored, open, expired, title.clone())
+                    />
                 }
-            });
-            let hint = if choices.is_empty() {
-                "答えの期限まで間がないので、あとで見るにはできません。"
-            } else {
-                "この端末の一覧から外し、選んだ時刻に戻します。"
-            };
-            let buttons = choices
-                .into_iter()
-                .map(|choice| {
-                    let id = item.id.clone();
-                    let later = choice.later;
-                    view! {
-                        <button
-                            type="button"
-                            class="snooze-button"
-                            data-ui="snooze-choice"
-                            on:click=move |_| {
-                                let done = stored
-                                    .try_with_value(|item| fresh_until(item, later))
-                                    .flatten()
-                                    .is_some_and(|until| snooze_until(&id, until));
-                                if done {
-                                    expired.try_set(false);
-                                    open.try_set(false);
-                                } else {
-                                    expired.try_set(true);
-                                }
-                            }
-                        >
-                            {choice.label}
-                        </button>
-                    }
-                })
-                .collect_view();
-            Some(view! {
-                <div class="snooze-pick" role="group" aria-label=format!("「{title}」をあとで見る")>
-                    {note}
-                    {retry}
-                    <p class="snooze-hint weak">{hint}</p>
-                    <div class="snooze-choices">
-                        {buttons}
-                        <button type="button" class="snooze-button" on:click=move |_| { open.try_set(false); }>
-                            "やめる"
-                        </button>
-                    </div>
-                </div>
             })
         }
     };
@@ -352,6 +304,86 @@ fn SnoozePicker(item: AttentionItem) -> impl IntoView {
             </button>
             <div id=panel>{picker}</div>
         </div>
+    }
+}
+
+extra_part! {
+    /// 「あとで見る」の時刻の選び方を、開いたときだけ要る欄の WASM から描く（#748）。
+    fn snooze_pick_part(
+        stored: StoredValue<AttentionItem>,
+        open: RwSignal<bool>,
+        expired: RwSignal<bool>,
+        title: String,
+    ) {
+        snooze_pick(stored, open, expired, title)
+    }
+}
+
+/// 「あとで見る」の時刻の選び方。時刻が過ぎて選び直してもらうときは、その知らせも出す。
+fn snooze_pick(
+    stored: StoredValue<AttentionItem>,
+    open: RwSignal<bool>,
+    expired: RwSignal<bool>,
+    title: String,
+) -> impl IntoView {
+    move || {
+        let item = stored.try_get_value()?;
+        let now = now();
+        let offset = utc_offset_secs();
+        let choices = snooze::choices_for(&item, now, offset);
+        let note = snooze::picker_note(&item, now, offset)
+            .map(|text| view! { <p class="snooze-warn" role="note">{text}</p> });
+        let retry = expired.get().then(|| {
+            view! {
+                <p class="snooze-warn" role="alert">"時刻が過ぎました。選び直してください。"</p>
+            }
+        });
+        let hint = if choices.is_empty() {
+            "答えの期限まで間がないので、あとで見るにはできません。"
+        } else {
+            "この端末の一覧から外し、選んだ時刻に戻します。"
+        };
+        let buttons = choices
+            .into_iter()
+            .map(|choice| {
+                let id = item.id.clone();
+                let later = choice.later;
+                view! {
+                    <button
+                        type="button"
+                        class="snooze-button"
+                        data-ui="snooze-choice"
+                        on:click=move |_| {
+                            let done = stored
+                                .try_with_value(|item| fresh_until(item, later))
+                                .flatten()
+                                .is_some_and(|until| snooze_until(&id, until));
+                            if done {
+                                expired.try_set(false);
+                                open.try_set(false);
+                            } else {
+                                expired.try_set(true);
+                            }
+                        }
+                    >
+                        {choice.label}
+                    </button>
+                }
+            })
+            .collect_view();
+        Some(view! {
+            <div class="snooze-pick" role="group" aria-label=format!("「{title}」をあとで見る")>
+                {note}
+                {retry}
+                <p class="snooze-hint weak">{hint}</p>
+                <div class="snooze-choices">
+                    {buttons}
+                    <button type="button" class="snooze-button" on:click=move |_| { open.try_set(false); }>
+                        "やめる"
+                    </button>
+                </div>
+            </div>
+        })
     }
 }
 
