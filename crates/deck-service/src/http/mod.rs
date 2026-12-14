@@ -56,6 +56,7 @@ mod sessions;
 mod settings;
 mod state;
 mod threads;
+mod time_use;
 mod tracks;
 mod ui_pick;
 mod vault;
@@ -165,6 +166,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(send_queue_routes())
         .merge(trace_routes())
         .merge(weekly_review_routes())
+        .merge(time_use::routes())
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
         .merge(measurement::routes())

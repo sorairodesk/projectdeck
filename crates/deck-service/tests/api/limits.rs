@@ -343,6 +343,7 @@ async fn requests_without_the_token_learn_nothing_about_the_host() {
         "/v2/attention-stats",
         "/v2/renotify-log",
         "/v2/run-tally",
+        "/v2/time-use",
         "/v2/agent-defaults",
         "/v2/harnesses",
     ] {

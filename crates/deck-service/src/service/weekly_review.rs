@@ -10,6 +10,7 @@
 //!   （`before_start`）は、起きた時刻が分からないので入れない。
 //! - 費用：稼働状況と同じ Claude の使った量（#526）。数える範囲は稼働状況のまま（今は直近3日）。
 //! - 時間の使い方：Track ごとの列にいた時間と判断待ちが開いていた時間（#254、[`super::time_use`]）。
+//!   同じ行を期間を決めて読む口が `GET /v2/time-use`（[`Service::time_use`]、#254 の②）。
 
 use std::collections::HashMap;
 
@@ -88,26 +89,7 @@ impl Service {
                 usage: usage_for(usage.range, project.as_ref()),
             });
 
-        let titles: HashMap<&TrackId, &str> = state
-            .tracks
-            .iter()
-            .map(|track| (&track.id, track.title.as_str()))
-            .collect();
-        let time_use = self
-            .track_time_use(since, until, project.as_ref())?
-            .into_iter()
-            .map(|row| WeeklyTimeUse {
-                title: titles.get(&row.track).map(|title| (*title).to_string()),
-                track: row.track,
-                project: row.project,
-                todo_secs: row.todo_secs,
-                in_progress_secs: row.in_progress_secs,
-                preview_secs: row.preview_secs,
-                blocked_secs: row.blocked_secs,
-                waiting_secs: row.waiting_secs,
-                attention_opened: row.attention_opened,
-            })
-            .collect();
+        let time_use = self.weekly_time_use(&state, since, until, project.as_ref())?;
 
         Ok(WeeklyReview {
             since,
@@ -122,6 +104,66 @@ impl Service {
             cost,
             time_use,
         })
+    }
+
+    /// Track ごとの時間の使い方（`GET /v2/time-use`、#254 の②）。週の振り返りと同じ行を、期間を決めて
+    /// 返す。期間を省けば直近 [`TIME_USE_DAYS`] 日で、[`TIME_USE_MAX_DAYS`] 日より長い期間と、
+    /// 始まりが終わりより後の期間は断る。
+    pub fn time_use(&self, query: &TimeUseQuery) -> Result<TimeUseReport, ApiError> {
+        let until = query.until.unwrap_or_else(|| self.clock.now());
+        let since = match query.since {
+            Some(since) => since,
+            None => {
+                Timestamp::from_unix_secs(until.unix_secs() - i64::from(TIME_USE_DAYS) * DAY_SECS)
+                    .ok_or_else(|| invalid("期間の始まりを計算できません"))?
+            }
+        };
+        if since >= until {
+            return Err(invalid("since は until より前にしてください"));
+        }
+        if until.unix_secs() - since.unix_secs() > i64::from(TIME_USE_MAX_DAYS) * DAY_SECS {
+            return Err(invalid(format!(
+                "期間は {TIME_USE_MAX_DAYS} 日までにしてください"
+            )));
+        }
+        let state = lock(&self.inner).store.state()?;
+        let rows = self.weekly_time_use(&state, since, until, query.project.as_ref())?;
+        Ok(TimeUseReport {
+            since,
+            until,
+            project: query.project.clone(),
+            rows,
+        })
+    }
+
+    /// 期間の Track ごとの時間の使い方に、今の Track の題を添える（週の振り返りと `GET /v2/time-use`）。
+    fn weekly_time_use(
+        &self,
+        state: &StoredState,
+        since: Timestamp,
+        until: Timestamp,
+        project: Option<&ProjectId>,
+    ) -> Result<Vec<WeeklyTimeUse>, ApiError> {
+        let titles: HashMap<&TrackId, &str> = state
+            .tracks
+            .iter()
+            .map(|track| (&track.id, track.title.as_str()))
+            .collect();
+        Ok(self
+            .track_time_use(since, until, project)?
+            .into_iter()
+            .map(|row| WeeklyTimeUse {
+                title: titles.get(&row.track).map(|title| (*title).to_string()),
+                track: row.track,
+                project: row.project,
+                todo_secs: row.todo_secs,
+                in_progress_secs: row.in_progress_secs,
+                preview_secs: row.preview_secs,
+                blocked_secs: row.blocked_secs,
+                waiting_secs: row.waiting_secs,
+                attention_opened: row.attention_opened,
+            })
+            .collect())
     }
 
     /// 失敗の記録の中身。ファイルがまだない（記録を始めていない）ときは空。
