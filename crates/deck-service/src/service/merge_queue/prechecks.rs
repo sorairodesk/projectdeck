@@ -11,7 +11,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-/// 題がこれで始まるか、これを含むと書きかけ（英字は小文字にして比べる）。
+/// 題がこれで始まり、すぐ後が区切り（[`ends_mark`]）なら、またはこれを含むと書きかけ（英字は
+/// 小文字にして比べる）。「作業中の列に…」のように語の続く題は印でない（#635）。
 const TITLE_STARTS: [&str; 3] = ["wip", "作業中", "書きかけ"];
 const TITLE_CONTAINS: [&str; 7] = [
     "[wip]",
@@ -41,11 +42,9 @@ const BODY_LINES: [&str; 4] = ["wip", "作業中", "作業中です", "書きか
 /// 題か本文の書きかけの印。
 pub(crate) fn wip_mark(title: &str, body: &str) -> Option<String> {
     let title = title.trim().to_lowercase();
-    let starts = TITLE_STARTS.iter().find(|mark| {
-        title
-            .strip_prefix(**mark)
-            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric()))
-    });
+    let starts = TITLE_STARTS
+        .iter()
+        .find(|mark| title.strip_prefix(**mark).is_some_and(ends_mark));
     if let Some(mark) = starts.or_else(|| TITLE_CONTAINS.iter().find(|m| title.contains(**m))) {
         return Some(format!("題に書きかけの印「{mark}」がある"));
     }
@@ -60,6 +59,13 @@ pub(crate) fn wip_mark(title: &str, body: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// 題の先頭の印のすぐ後が区切り（`:`・`：`・空白・`]`・`】`）か、題の終わり。
+fn ends_mark(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|c| matches!(c, ':' | '：' | ']' | '】') || c.is_whitespace())
 }
 
 /// 差分の1行。
@@ -194,6 +200,22 @@ mod tests {
         assert!(wip_mark("wipe the cache", "").is_none());
         assert!(wip_mark("ログイン", "Track を作業中の列に移す").is_none());
         assert!(wip_mark("ログイン", "- 作業中（in_progress）に動かす").is_none());
+    }
+
+    /// 題の先頭の印は、すぐ後が区切りか題の終わりのときだけ（#635）。
+    #[test]
+    fn a_title_mark_must_be_followed_by_a_break() {
+        assert!(wip_mark("作業中の列に取り残された Track を見つける", "").is_none());
+        assert!(wip_mark("書きかけのメモを残す", "").is_none());
+        assert!(wip_mark("wip-ish な名前を避ける", "").is_none());
+        assert!(wip_mark("WIP: x", "").is_some());
+        assert!(wip_mark("[作業中] x", "").is_some());
+        assert!(wip_mark("作業中：x", "").is_some());
+        assert!(wip_mark("wip", "").is_some());
+        assert!(wip_mark("作業中 x", "").is_some());
+        assert!(wip_mark("作業中　x", "").is_some());
+        assert!(wip_mark("wip] x", "").is_some());
+        assert!(wip_mark("書きかけ】x", "").is_some());
     }
 
     #[test]
