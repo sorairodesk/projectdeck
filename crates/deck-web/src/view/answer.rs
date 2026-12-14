@@ -54,6 +54,10 @@ thread_local! {
     static SNAPSHOT: Cell<Option<RwSignal<Option<StateSnapshot>>>> = const { Cell::new(None) };
     /// [`install`] を済ませたか。
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// つながるのを待っている答えを送っている最中か（待ち行列を二重に流さない）。
+    static FLUSHING: Cell<bool> = const { Cell::new(false) };
+    /// つながるのを待っている答えを、少しおきに送り直す見張りが動いているか。
+    static RETRYING: Cell<bool> = const { Cell::new(false) };
     /// 最後に答え終えた判断待ちの知らせ（[`HeldNotices`] が描く）。答えた判断待ちは一覧から消え、
     /// 回答の欄も一緒に消えるので、欄の外に持つ。
     static RECEIPT: ArcRwSignal<Option<Receipt>> = ArcRwSignal::new(None);
@@ -163,13 +167,18 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
         // 隠れたあとは見張り（Effect）が走らないことがあるので、ここで書く。
         persist();
     });
+    // 回線が戻った・画面が前に戻ったら、つながるのを待っている答えをすぐ送る。
+    browser::watch_wake(|_| flush_queued());
     // 前に開いていたページで送る途中だった答え。閉じたかどうかはサービスに任せる（409 なら知らせる）。
     if let Some(text) = browser::session_item(answer::PENDING_KEY) {
         let pending = answer::decode_pending(&text);
         let ids = all.try_update(|h| h.restore(pending)).unwrap_or_default();
-        for id in ids {
-            start(id, true);
-        }
+        // 保存した順（つながるのを待っていた答えは待った順）に、1つずつ送る。
+        spawn_local(async move {
+            for id in ids {
+                send(id, true).await;
+            }
+        });
     }
 }
 
@@ -179,11 +188,19 @@ pub fn install(snapshot: RwSignal<Option<StateSnapshot>>) {
 pub fn is_pending(id: &AttentionId) -> bool {
     holds()
         .try_with(|h| {
-            h.get(id)
-                .is_some_and(|held| matches!(held.hold, Hold::Held { .. } | Hold::Sending { .. }))
+            h.get(id).is_some_and(|held| {
+                matches!(
+                    held.hold,
+                    Hold::Held { .. } | Hold::Sending { .. } | Hold::Queued { .. }
+                )
+            })
         })
         .unwrap_or(false)
 }
+
+/// つながるのを待っている答えを送り直す間隔（ミリ秒）。回線が戻った知らせが来ない場合（電波はあるが
+/// サービスに届かないなど）のため。
+const RETRY_MS: i32 = 15_000;
 
 /// 送る途中の答えを、タブの間の保存に書く。
 fn store_pending(pending: &[answer::Pending]) {
@@ -274,33 +291,78 @@ fn send_held(id: AttentionId, now: bool) {
 
 /// 送る要求を作って送る。結果を当てたら、その間に一覧から消えた判断待ちを片付ける。
 fn start(id: AttentionId, now: bool) {
+    spawn_local(async move {
+        send(id, now).await;
+    });
+}
+
+/// つながるのを待っている答えを、待った順に1つずつ送る。つながらなければ、残りは待ったままにする
+/// （前の答えを追い越して送らない）。
+fn flush_queued() {
+    if FLUSHING.with(|f| f.replace(true)) {
+        return;
+    }
+    spawn_local(async move {
+        let mut sent = HashSet::new();
+        while let Some(id) =
+            holds().with_untracked(|h| h.queued().into_iter().find(|id| !sent.contains(id)))
+        {
+            sent.insert(id.clone());
+            if send(id, true).await == Some(Outcome::Offline) {
+                break;
+            }
+        }
+        FLUSHING.with(|f| f.set(false));
+    });
+}
+
+/// つながるのを待っている答えがある間、少しおきに送り直す。
+fn keep_retrying() {
+    if RETRYING.with(|r| r.replace(true)) {
+        return;
+    }
+    spawn_local(async move {
+        loop {
+            client::sleep(RETRY_MS).await;
+            if holds().with_untracked(|h| h.queued().is_empty()) {
+                break;
+            }
+            flush_queued();
+        }
+        RETRYING.with(|r| r.set(false));
+    });
+}
+
+/// 送る要求を作って送り、結果を当てる。送るものがなければ `None`。
+async fn send(id: AttentionId, now: bool) -> Option<Outcome> {
     let holds = holds();
-    let Some(request) = holds
+    let request = holds
         .try_maybe_update(|h| {
             let request = h.start_send(&id, browser::now_ms(), now, client::new_key);
             (request.is_some(), request)
         })
-        .flatten()
-    else {
-        return;
-    };
+        .flatten()?;
     // ページが捨てられても開き直して送り直せるよう、送る前に書く（見張りの Effect は間に合わないことがある）。
     persist();
-    spawn_local(async move {
-        let result = client::answer_attention(&id, &request).await;
-        if let Ok(item) = &result {
-            receipt_for(item);
+    let result = client::answer_attention(&id, &request).await;
+    if let Ok(item) = &result {
+        receipt_for(item);
+    }
+    let outcome = Outcome::of(&result);
+    let open = open_ids();
+    holds.update(|h| {
+        h.finish(&id, outcome.clone());
+        // 送っている間に一覧から消えていた判断待ちは、見張りがもう走り終えているので、ここで片付ける。
+        if let Some(open) = &open {
+            h.close_missing(|other| open.contains(other));
         }
-        let open = open_ids();
-        holds.update(|h| {
-            h.finish(&id, Outcome::of(&result));
-            // 送っている間に一覧から消えていた判断待ちは、見張りがもう走り終えているので、ここで片付ける。
-            if let Some(open) = &open {
-                h.close_missing(|other| open.contains(other));
-            }
-        });
-        check_unknown();
     });
+    if outcome == Outcome::Offline {
+        persist();
+        keep_retrying();
+    }
+    check_unknown();
+    Some(outcome)
 }
 
 /// 問いを、知らせに出せる長さの1行にする。Markdown の記号は外す。
@@ -369,6 +431,7 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
             </div>
         })
     };
+    let queued = holds.clone();
     let held_view = move || {
         let notices = holds.with(Holds::notices);
         open.with(|open| {
@@ -395,8 +458,23 @@ pub fn HeldNotices(snapshot: RwSignal<Option<StateSnapshot>>) -> impl IntoView {
                 .collect_view()
         })
     };
+    // つながるのを待っている答え。一覧から消えた判断待ちの分も、送り終えるまではここで数える。
+    let queued_view = move || {
+        let count = queued.with(|h| h.queued().len());
+        (count > 0).then(|| {
+            view! {
+                <div class="notice notice-amber answer-queued-count" role="status" data-ui="answer-queued-count">
+                    <span>{format!("未送信の答えが {count} 件あります。つながったら順に送ります。")}</span>
+                    <button type="button" class="notice-action" on:click=move |_| flush_queued()>
+                        "今送ってみる"
+                    </button>
+                </div>
+            }
+        })
+    };
     view! {
         {receipt_view}
+        {queued_view}
         {held_view}
     }
 }
@@ -742,7 +820,14 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         && !item.options.is_empty()
         && !item.multi_select;
     let edit = can_edit.then(|| edit_choice_view(&item, sending, others_locked));
+    let missing = item
+        .display
+        .as_ref()
+        .map(|d| d.missing.clone())
+        .unwrap_or_default();
+    let missing = (!missing.is_empty()).then(|| missing_view(missing, text, others_locked));
     view! {
+        {missing}
         {choices}
         {edit}
         <textarea
@@ -778,6 +863,36 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     }
 }
 
+/// 材料不足の判断待ち（#226）で、何が足りないかと、聞き返す文を答えの欄に入れるボタン。送るのは
+/// 利用者（「文章で回答する」）。今はまだ Deck が頼んだ側へ自動で差し戻さない。
+fn missing_view(
+    missing: Vec<deck_api::PacketGap>,
+    text: RwSignal<String>,
+    locked: impl Fn() -> bool + Send + Sync + 'static,
+) -> impl IntoView {
+    let ask_back = answer::ask_back_text(&missing).unwrap_or_default();
+    view! {
+        <div class="notice notice-amber attention-missing-detail" data-ui="attention-missing-detail">
+            <p>"決める材料が足りません。頼んだ側に次を足してもらえます。"</p>
+            <ul>
+                {missing
+                    .into_iter()
+                    .map(|gap| view! { <li>{answer::missing_need(gap)}</li> })
+                    .collect_view()}
+            </ul>
+            <button
+                type="button"
+                class="notice-action"
+                data-ui="attention-ask-back"
+                disabled=locked
+                on:click=move |_| text.set(ask_back.clone())
+            >
+                "聞き返す文を入れる"
+            </button>
+        </div>
+    }
+}
+
 /// 1つ選択：押すと送る待ちに入り、その下に取り消しと残り時間を出す。
 fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> AnyView {
     let labels = StoredValue::new(item.options.clone());
@@ -808,7 +923,8 @@ fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> 
             .with_value(|l| l.get(index as usize).cloned())
             .unwrap_or_default()
     };
-    let status = move || match hold.get() {
+    let status = move || {
+        match hold.get() {
         Hold::Idle => view! {
             <p class="weak answer-hint">
                 {format!(
@@ -884,6 +1000,15 @@ fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> 
             </div>
         }
         .into_any(),
+        Hold::Queued { index } => view! {
+            <p class="notice notice-amber answer-queued" role="status" data-ui="answer-queued">
+                {format!(
+                    "つながっていないため、「{}」はまだ送っていません。つながったら自動で送ります（この端末に保存してあります）。",
+                    label_of(index),
+                )}
+            </p>
+        }
+        .into_any(),
         Hold::Rejected { index, reason } => view! {
             <p class="notice notice-error" role="alert">
                 {format!("「{}」は受け付けられませんでした：{reason}", label_of(index))}
@@ -908,6 +1033,7 @@ fn one_tap_choices(item: &AttentionItem, sending: Sending, hold: Memo<Hold>) -> 
             </p>
         }
         .into_any(),
+    }
     };
     view! {
         <ChoiceButtons items=buttons chosen=chosen locked=locked pick=pick wide=true />

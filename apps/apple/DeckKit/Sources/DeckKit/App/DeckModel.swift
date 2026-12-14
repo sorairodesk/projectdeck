@@ -196,7 +196,7 @@ public final class DeckModel {
                     id: item.id, kind: item.kind, status: closed.status, ask: item.ask, options: item.options,
                     multi_select: item.multi_select, recommended: item.recommended, work: item.work,
                     session: item.session, permission: item.permission, answer: closed.answer,
-                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: item.display))
+                    created_at: item.created_at, resolved_at: closed.resolved_at, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: item.display))
         }
         state?.apply(envelope)
         lastFetched = Date()
@@ -598,6 +598,21 @@ public final class DeckModel {
         }
         // 失敗したら、サービスの今の値に戻す。
         if !ok { await loadDevices() }
+    }
+
+    /// Idea の列の Track を保留か見送りにする（#163）。保留の期限と見送りでしまったことはサービスが看板の
+    /// カードに出すので、成功したら状態を取り直す。失敗して同じ判断をやり直すときは、同じ冪等キーで送る。
+    @discardableResult
+    public func triage(_ track: TrackId, decision: TriageDecision) async -> Bool {
+        let operation = "triage \(track) \(decision)"
+        let ok = await perform {
+            _ = try await self.client.triageTrack(track, decision: decision, idempotencyKey: self.key(for: operation))
+        }
+        if ok {
+            pendingKeys[operation] = nil
+            await refresh()
+        }
+        return ok
     }
 
     /// PR をマージキューに入れる。入れると merge と本番投入まで進むので、画面で確かめてから呼ぶ。

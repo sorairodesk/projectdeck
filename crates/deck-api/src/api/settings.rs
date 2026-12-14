@@ -27,5 +27,21 @@ lane_routes! {
         /// 最後に終わった夜のまとめ。まだ一度も終わっていなければ `not_found`。
         /// → [`crate::OvernightSummary`]
         GetOvernightSummary = (Get, "/v2/overnight/summary", "get_overnight_summary"),
+        /// Deck の側が使う MCP サーバーの一覧（#88）。値の鍵は返さない。→ [`crate::McpServerList`]
+        ListMcpServers = (Get, "/v2/mcp-servers", "list_mcp_servers"),
+        /// MCP サーバーを足すか直す。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetMcpServerRequest`] → [`crate::McpServerList`]
+        SetMcpServer = (Post, "/v2/mcp-servers", "set_mcp_server"),
+        /// MCP サーバーを消す。[`crate::McpServerNameRequest`] → [`crate::McpServerList`]
+        DeleteMcpServer = (Post, "/v2/mcp-servers/delete", "delete_mcp_server"),
+        /// MCP サーバーにつながるか試す（`initialize` と `tools/list`）。
+        /// [`crate::McpServerNameRequest`] → [`crate::McpServerTest`]
+        TestMcpServer = (Post, "/v2/mcp-servers/test", "test_mcp_server"),
+        /// MCP サーバーの取り込みの候補を見る（#88 の②）。値の鍵は返さない。
+        /// [`crate::McpImportRequest`] → [`crate::McpImportPreview`]
+        PreviewMcpImport = (Post, "/v2/mcp-servers/import/preview", "preview_mcp_import"),
+        /// 選んだ候補を取り込む。同じ名前があれば置き換える。
+        /// [`crate::McpImportRequest`] → [`crate::McpServerList`]
+        ImportMcpServers = (Post, "/v2/mcp-servers/import", "import_mcp_servers"),
     }
 }

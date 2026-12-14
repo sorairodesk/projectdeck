@@ -14,6 +14,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
@@ -41,6 +42,7 @@ const ROUTES = [
   { route: "#/notifications" },
   { route: "#/search" },
   { route: "#/quick-replies" },
+  { route: "#/perf" },
   { route: "#/", label: "#/ その他の欄", mobileOnly: true, after: '[data-ui="tab-item"][data-ui-key="more"]' },
 ];
 
@@ -62,9 +64,15 @@ const TYPES = {
   ".svg": "image/svg+xml",
 };
 
-export function serve(webDir, api) {
+// gzip で配るもの。サービスも、配る物は gzip（https なら brotli）で返す（crates/deck-service/src/web.rs）。
+const COMPRESSED = new Set([".html", ".js", ".wasm", ".css", ".json", ".webmanifest", ".svg"]);
+
+/// /web/ を webDir から、それ以外を api へ中継して配る。gzip を真にすると、ブラウザが受け取ると
+/// 言ったときに gzip -9 で返す（起動の速さの測り、startup.mjs が使う。本番の配り方に近づける）。
+export function serve(webDir, api, { gzip = false } = {}) {
   const root = path.resolve(webDir);
   const upstream = new URL(api);
+  const gzipped = new Map(); // ファイル → 圧縮した本文
   return http.createServer((req, res) => {
     const url = new URL(req.url, "http://localhost");
     if (url.pathname === "/web" || url.pathname.startsWith("/web/")) {
@@ -75,7 +83,15 @@ export function serve(webDir, api) {
         res.writeHead(404).end();
         return;
       }
-      res.writeHead(200, { "content-type": TYPES[path.extname(file)] ?? "application/octet-stream" });
+      const type = TYPES[path.extname(file)] ?? "application/octet-stream";
+      if (gzip && COMPRESSED.has(path.extname(file)) && /\bgzip\b/.test(req.headers["accept-encoding"] ?? "")) {
+        if (!gzipped.has(file)) gzipped.set(file, zlib.gzipSync(fs.readFileSync(file), { level: 9 }));
+        const body = gzipped.get(file);
+        res.writeHead(200, { "content-type": type, "content-encoding": "gzip", "content-length": body.length });
+        res.end(body);
+        return;
+      }
+      res.writeHead(200, { "content-type": type });
       fs.createReadStream(file).pipe(res);
       return;
     }

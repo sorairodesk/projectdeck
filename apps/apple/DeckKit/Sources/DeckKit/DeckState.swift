@@ -136,8 +136,8 @@ public struct DeckState: Sendable, Equatable {
                 let old = tracks[index]
                 tracks[index] = TrackCard(
                     track: track, activity: old.activity, freshness: old.freshness,
-                    observed_at: old.observed_at, moved_at: nil, open_attention: old.open_attention, pr: old.pr,
-                    sort_key: old.sort_key, display: old.display, lane_lock: nil, sessions: old.sessions)
+                    observed_at: old.observed_at, moved_at: old.moved_at, open_attention: old.open_attention, pr: old.pr,
+                    sort_key: old.sort_key, display: old.display, lane_lock: old.lane_lock, sessions: old.sessions)
             } else {
                 tracks.append(TrackCard(
                     track: track, activity: nil, freshness: .unobserved,

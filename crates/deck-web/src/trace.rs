@@ -44,6 +44,8 @@ pub struct TraceRow {
     pub duration: String,
     /// トークン、待った長さ、失敗の説明を「・」でつないだもの。
     pub detail: Option<String>,
+    /// Claude Code 自身のトレースから分かった細かいこと（[`more_lines`]、#524）。届いていなければ空。
+    pub more: Vec<String>,
 }
 
 /// ターン1つ。
@@ -138,6 +140,7 @@ fn turn_view(
                 wait,
                 duration: duration_text(length),
                 detail: detail(span),
+                more: more_lines(span),
             }
         })
         .collect();
@@ -220,10 +223,12 @@ fn tokens_text(tokens: &SpanTokens) -> String {
 }
 
 fn detail(span: &TraceSpan) -> Option<String> {
+    // 実際に動いた長さが分かるときは、待った長さを内訳（[`more_lines`]）で出す。
+    let split = span.detail.as_ref().is_some_and(|d| d.run_ms.is_some());
     let parts: Vec<String> = [
         span.tokens.as_ref().map(tokens_text),
         span.waited_ms
-            .filter(|w| *w > 0)
+            .filter(|w| *w > 0 && !split)
             .map(|w| format!("権限の確認で待った {}", duration_text(i64::from(w)))),
         span.error.clone().filter(|e| !e.trim().is_empty()),
     ]
@@ -231,6 +236,74 @@ fn detail(span: &TraceSpan) -> Option<String> {
     .flatten()
     .collect();
     (!parts.is_empty()).then(|| parts.join("・"))
+}
+
+/// Claude Code 自身のトレースから分かった細かいこと（#524）を、行の下に出す文にする。
+///
+/// - LLM：最初の応答までの時間と、再試行の回数（要求を2回以上出したとき）。
+/// - ツール：実際に動いた長さと、権限の確認の待ち、どちらでもない残りの内訳。
+/// - どちらも：失敗の種類（読める言い方と、記録のままの名前）。
+pub fn more_lines(span: &TraceSpan) -> Vec<String> {
+    let Some(more) = &span.detail else {
+        return Vec::new();
+    };
+    let mut first = Vec::new();
+    if let Some(ttft) = more.ttft_ms {
+        first.push(format!("最初の応答まで {}", duration_text(i64::from(ttft))));
+    }
+    if let Some(attempts) = more.attempts.filter(|a| *a > 1) {
+        first.push(format!("再試行 {}回（要求 {attempts}回）", attempts - 1));
+    }
+    if let Some(run) = more.run_ms {
+        let waited = span.waited_ms.unwrap_or(0);
+        let mut split = format!("内訳：実際に動いた {}", duration_text(i64::from(run)));
+        if waited > 0 {
+            split.push_str(&format!(
+                "・権限の確認で待った {}",
+                duration_text(i64::from(waited))
+            ));
+        }
+        // 呼び出しの長さのうち、動いた分と待った分のどちらでもない残り（受け渡しなど）。
+        if let Some(length) = span.duration_ms {
+            let rest = i64::from(length) - i64::from(run) - i64::from(waited);
+            if rest >= REST_MIN_MS {
+                split.push_str(&format!("・そのほか {}", duration_text(rest)));
+            }
+        }
+        first.push(split);
+    }
+    let mut lines = Vec::new();
+    if !first.is_empty() {
+        lines.push(first.join("・"));
+    }
+    if let Some(class) = more.error_class.as_deref().filter(|c| !c.trim().is_empty()) {
+        lines.push(match error_label(span.kind, class) {
+            Some(label) => format!("失敗の種類：{label}（{class}）"),
+            None => format!("失敗の種類：{class}"),
+        });
+    }
+    lines
+}
+
+/// 内訳の「そのほか」を出す下限（ミリ秒）。これより短い差は測り方の揺れとして出さない。
+const REST_MIN_MS: i64 = 500;
+
+/// 失敗の種類の読める言い方。知らない種類は `None`（記録のままの名前だけを出す）。
+fn error_label(kind: SpanKind, class: &str) -> Option<&'static str> {
+    let label = match class {
+        "server_overload" | "overloaded_error" => "API が混み合っていた",
+        "rate_limit" | "rate_limit_error" => "API の回数の上限",
+        "api_timeout" | "timeout" => "API の時間切れ",
+        "connection_error" | "network_error" => "API につながらない",
+        "authentication_error" | "permission_error" => "API の認証",
+        "invalid_request_error" | "invalid_request" => "API への要求の誤り",
+        "api_error" | "server_error" => "API の中の失敗",
+        "ShellError" => "コマンドの失敗",
+        "AbortError" | "aborted" => "途中で止めた",
+        _ => return None,
+    };
+    // ツールの失敗に API の言い方は合わないので、ツールでは記録のままの名前にする。
+    (kind != SpanKind::Tool || !label.starts_with("API")).then_some(label)
 }
 
 /// 呼び出しの一覧の絞り方。
@@ -352,7 +425,7 @@ pub fn span_rows(
 
 #[cfg(test)]
 mod tests {
-    use deck_api::TurnId;
+    use deck_api::{SpanDetail, TurnId};
 
     use super::*;
 
@@ -528,5 +601,102 @@ mod tests {
         assert_eq!(rows[1].href, "#/sessions/s%202");
         assert_eq!(rows[1].session, "会話 s 2");
         assert!(rows[1].meta.ends_with("・止められた"));
+    }
+
+    #[test]
+    fn calls_without_details_add_nothing() {
+        let mut llm = span("l", None, SpanKind::Llm, 0, Some(1_000));
+        assert!(more_lines(&llm).is_empty());
+        llm.detail = Some(SpanDetail {
+            attempts: Some(1),
+            ..SpanDetail::default()
+        });
+        assert!(
+            more_lines(&llm).is_empty(),
+            "1回で済んだ要求は再試行として出さない"
+        );
+    }
+
+    #[test]
+    fn llm_calls_show_first_response_retries_and_the_failure() {
+        let mut llm = span("l", None, SpanKind::Llm, 0, Some(40_000));
+        llm.detail = Some(SpanDetail {
+            ttft_ms: Some(1_250),
+            attempts: Some(3),
+            error_class: Some("server_overload".into()),
+            ..SpanDetail::default()
+        });
+        assert_eq!(
+            more_lines(&llm),
+            [
+                "最初の応答まで 1.2秒・再試行 2回（要求 3回）",
+                "失敗の種類：API が混み合っていた（server_overload）",
+            ]
+        );
+    }
+
+    #[test]
+    fn tools_split_the_wait_from_the_run() {
+        let mut tool = span("b", None, SpanKind::Tool, 0, Some(9_000));
+        tool.waited_ms = Some(5_000);
+        tool.detail = Some(SpanDetail {
+            run_ms: Some(1_200),
+            error_class: Some("ShellError".into()),
+            ..SpanDetail::default()
+        });
+        assert_eq!(
+            more_lines(&tool),
+            [
+                "内訳：実際に動いた 1.2秒・権限の確認で待った 5.0秒・そのほか 2.8秒",
+                "失敗の種類：コマンドの失敗（ShellError）",
+            ]
+        );
+        // 内訳に出す待ちは、上の行に重ねて出さない。
+        assert_eq!(detail(&tool), None);
+        // 待ちがなく、残りが短ければ、動いた長さだけ。
+        let mut quick = span("q", None, SpanKind::Tool, 0, Some(1_300));
+        quick.detail = Some(SpanDetail {
+            run_ms: Some(1_200),
+            ..SpanDetail::default()
+        });
+        assert_eq!(more_lines(&quick), ["内訳：実際に動いた 1.2秒"]);
+        // 終わっていない呼び出しは残りを出さない。
+        let mut running = span("r", None, SpanKind::Tool, 0, None);
+        running.waited_ms = Some(3_000);
+        running.detail = quick.detail.clone();
+        assert_eq!(
+            more_lines(&running),
+            ["内訳：実際に動いた 1.2秒・権限の確認で待った 3.0秒"]
+        );
+    }
+
+    #[test]
+    fn unknown_failures_and_api_words_on_tools_keep_the_recorded_name() {
+        assert_eq!(error_label(SpanKind::Llm, "new_kind"), None);
+        assert_eq!(error_label(SpanKind::Tool, "api_timeout"), None);
+        assert_eq!(
+            error_label(SpanKind::Tool, "AbortError"),
+            Some("途中で止めた")
+        );
+        let mut tool = span("b", None, SpanKind::Tool, 0, Some(1_000));
+        tool.detail = Some(SpanDetail {
+            error_class: Some("EnoentError".into()),
+            ..SpanDetail::default()
+        });
+        assert_eq!(more_lines(&tool), ["失敗の種類：EnoentError"]);
+    }
+
+    #[test]
+    fn rows_carry_the_details() {
+        let turn = span("t", None, SpanKind::Turn, 0, Some(5_000));
+        let mut llm = span("l", Some("t"), SpanKind::Llm, 100, Some(2_000));
+        llm.detail = Some(SpanDetail {
+            ttft_ms: Some(800),
+            ..SpanDetail::default()
+        });
+        let turns = turns(&[turn, llm], T0 + 10_000, now(), 0);
+        let rows = &turns[0].rows;
+        assert!(rows[0].more.is_empty());
+        assert_eq!(rows[1].more, ["最初の応答まで 800ms"]);
     }
 }

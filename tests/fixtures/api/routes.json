@@ -246,6 +246,36 @@
   },
   {
     "method": "GET",
+    "name": "list_mcp_servers",
+    "path": "/v2/mcp-servers"
+  },
+  {
+    "method": "POST",
+    "name": "set_mcp_server",
+    "path": "/v2/mcp-servers"
+  },
+  {
+    "method": "POST",
+    "name": "delete_mcp_server",
+    "path": "/v2/mcp-servers/delete"
+  },
+  {
+    "method": "POST",
+    "name": "test_mcp_server",
+    "path": "/v2/mcp-servers/test"
+  },
+  {
+    "method": "POST",
+    "name": "preview_mcp_import",
+    "path": "/v2/mcp-servers/import/preview"
+  },
+  {
+    "method": "POST",
+    "name": "import_mcp_servers",
+    "path": "/v2/mcp-servers/import"
+  },
+  {
+    "method": "GET",
     "name": "list_progress",
     "path": "/v2/projects/{project}/progress"
   },
@@ -263,6 +293,11 @@
     "method": "POST",
     "name": "post_report",
     "path": "/v2/projects/{project}/reports"
+  },
+  {
+    "method": "GET",
+    "name": "list_mcp_calls",
+    "path": "/v2/mcp-calls"
   },
   {
     "method": "GET",
@@ -438,6 +473,11 @@
     "method": "GET",
     "name": "get_host_capacity",
     "path": "/v2/host-capacity"
+  },
+  {
+    "method": "GET",
+    "name": "get_cost_ledger",
+    "path": "/v2/cost-ledger"
   },
   {
     "method": "POST",

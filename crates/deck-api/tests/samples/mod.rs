@@ -289,6 +289,7 @@ fn permission_attention() -> AttentionItem {
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
         by_policy: None,
+        reversal: None,
         display: Some(AttentionDisplay {
             kind_label: "権限の確認".into(),
             title: "Edit の実行を許可しますか".into(),
@@ -301,6 +302,7 @@ fn permission_attention() -> AttentionItem {
             one_tap: false,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         }),
     }
 }
@@ -330,6 +332,7 @@ fn decision_attention() -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: Some(AttentionDisplay {
             kind_label: "決めてほしいこと".into(),
             title: "SessionId を提供元の ID のままにするか".into(),
@@ -340,6 +343,7 @@ fn decision_attention() -> AttentionItem {
             one_tap: true,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         }),
     }
 }

@@ -235,6 +235,52 @@
       "description": "セッションが動くホスト（例: `deck-server`）。",
       "type": "string"
     },
+    "LaunchStamp": {
+      "description": "セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに\n見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの\n中身は持たない。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "この設定で起動した時刻。"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "executor": {
+          "description": "実行役の名前（`claude_code` など）。",
+          "type": "string"
+        },
+        "model": {
+          "description": "起動に渡したモデル（別名のこともある。実際に解いたモデルは `AgentSession::model`）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings_hash": {
+          "description": "起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ\n（SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "executor",
+        "settings_hash",
+        "at"
+      ],
+      "type": "object"
+    },
     "ObservationSource": {
       "description": "どこから観測したか。",
       "oneOf": [
@@ -522,6 +568,13 @@
     "generated_at": {
       "$ref": "#/$defs/Timestamp",
       "description": "この応答を作った時刻。`session.freshness` はこの時刻で判定した。"
+    },
+    "launches": {
+      "description": "起動したときの実行役と主な設定（出所の記録、#225）。起動の古い順で、前と変わったときだけ\n足す。この記録を足す前の版で起動したセッションでは空（省く）。",
+      "items": {
+        "$ref": "#/$defs/LaunchStamp"
+      },
+      "type": "array"
     },
     "session": {
       "$ref": "#/$defs/AgentSession"

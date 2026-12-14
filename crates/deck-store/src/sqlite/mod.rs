@@ -504,6 +504,14 @@ impl DeckStore for SqliteStore {
         read::latest_message_seqs(&self.connection, sessions)
     }
 
+    fn finished_turns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<(deck_api::Timestamp, deck_api::TurnFinished)>, StoreError> {
+        read::finished_turns(&self.connection, since, until)
+    }
+
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
         let tx = self.connection.unchecked_transaction()?;
         let mut revs = read::many(

@@ -15,6 +15,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
+use crate::attention_merge::{self, MergeGroup};
 use crate::sync::Shared;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::markdown::markdown_view;
@@ -29,7 +30,7 @@ const ROW_ASK_CHARS: usize = 120;
 /// 判断待ち1件に添える画像と動画の数の上限。
 const MAX_CONTEXT_MEDIA: usize = 4;
 
-pub(super) use decision_band::DecisionBand;
+pub(super) use decision_band::{AttentionBudgetLine, DecisionBand};
 
 /// カードの問い。権限の確認の題名はツール名を入れた1行なので平文のまま、ほかは Markdown で描く
 /// （コマンドをコードの囲みで書ける）。長いときは枠の中でスクロールし、下の回答の欄を押せるままにする。
@@ -40,6 +41,24 @@ fn ask_view(kind: AttentionKind, title: String, class: &'static str) -> AnyView 
         let class = format!("{class} attention-ask-md");
         view! { <div class=class>{markdown_view(&title)}</div> }.into_any()
     }
+}
+
+/// 判断パケットの材料不足の印（#226）。欠けがなければ出さない。押しても何も起きない札で、答えは
+/// いつもどおり返せる（今はまだ頼んだ側へ差し戻さない）。
+fn missing_chip(shown: &AttentionDisplay) -> Option<AnyView> {
+    let text = crate::answer::missing_label(&shown.missing)?;
+    Some(
+        view! {
+            <span
+                class="chip chip-warn attention-missing"
+                data-ui="attention-missing"
+                title="頼んだ側が揃えるべき材料（選択肢・推し・前提・やり直せない判断の期限）が欠けています"
+            >
+                {text}
+            </span>
+        }
+        .into_any(),
+    )
 }
 
 #[derive(Clone, PartialEq)]
@@ -69,6 +88,7 @@ pub(super) fn display(item: &AttentionItem) -> AttentionDisplay {
         one_tap: false,
         can_edit: false,
         impact: None,
+        missing: Vec::new(),
     })
 }
 
@@ -104,7 +124,33 @@ pub fn AttentionPage(
         })
     });
     let count = Signal::derive(move || entries.with(|e| e.as_ref().map_or(0, Vec::len)));
+    // 似た判断待ち（合流の候補、#270）。今一覧に出ているものの中だけで探す。
+    let merge = Memo::new(move |_| {
+        entries.with(|e| {
+            e.as_ref()
+                .map(|e| attention_merge::groups(&e.iter().map(|e| &e.item).collect::<Vec<_>>()))
+                .unwrap_or_default()
+        })
+    });
     let show_resolved = RwSignal::new(false);
+    // 材料不足の集計（#226）。開いている顔ぶれが変わるたびに取り直す。読めなければ出さない。
+    let packets = RwSignal::new(None::<String>);
+    let open_ids = Memo::new(move |_| {
+        entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect::<Vec<_>>())
+        })
+    });
+    Effect::new(move |_| {
+        if open_ids.with(Option::is_none) {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
+                packets.try_set(answer::packet_stats_line(&stats.packets));
+            }
+        });
+    });
     let focused = focus.is_some();
     // 通知から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
     let focus_closed = {
@@ -165,6 +211,9 @@ pub fn AttentionPage(
                             "回答済み"
                         </button>
                     </div>
+                    {move || packets.get().map(|line| view! {
+                        <p class="weak attention-packets" data-ui="attention-packets">{line}</p>
+                    })}
                     <Show
                         when=move || !show_resolved.get()
                         fallback=move || view! { <ResolvedList shared=shared /> }
@@ -178,6 +227,7 @@ pub fn AttentionPage(
                             };
                             view! { <p>{text}</p> }
                         })}
+                        <MergeCandidates groups=merge entries=entries selected=selected />
                         <ul class="attention-items">
                             <For
                                 each=move || entries.get().unwrap_or_default()
@@ -200,6 +250,7 @@ pub fn AttentionPage(
                             // 会話の続きの注記は、選んだ判断待ちに添える。空の欄に注記だけが浮かないようにする（#328）。
                             Some(item) => view! {
                                 <AttentionCard item=item.clone() />
+                                <MergeNote id=item.id.clone() groups=merge entries=entries selected=selected />
                                 <SnoozeControl item=item.clone() />
                                 <AttentionContext shared=shared item=item />
                                 <p class="weak">"会話の続きは iPhone か Mac のアプリで行います。"</p>
@@ -211,6 +262,118 @@ pub fn AttentionPage(
                 </div>
             </div>
         </Show>
+    }
+}
+
+/// 候補の中の判断待ちを選ぶボタン（問いを記号を外した1行で）。
+fn merge_member(
+    id: AttentionId,
+    entries: Memo<Option<Vec<Entry>>>,
+    selected: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    let (ask, origin) = entries.with_untracked(|e| {
+        e.as_ref()
+            .and_then(|e| e.iter().find(|e| e.item.id == id))
+            .map(|e| {
+                (
+                    answer::plain_line(&display(&e.item).title, ROW_ASK_CHARS),
+                    e.origin.clone(),
+                )
+            })
+            .unwrap_or_default()
+    });
+    let key = id.0.clone();
+    let on = {
+        let id = id.clone();
+        move || selected.with(|s| s.as_ref() == Some(&id))
+    };
+    view! {
+        <li>
+            <button
+                type="button"
+                class="merge-member"
+                class:on=on.clone()
+                aria-pressed=move || on().to_string()
+                data-ui="merge-member"
+                data-ui-key=key
+                on:click=move |_| selected.set(Some(id.clone()))
+            >
+                <span class="merge-member-ask">{ask}</span>
+                {(!origin.is_empty()).then(|| view! { <span class="weak">{origin}</span> })}
+            </button>
+        </li>
+    }
+}
+
+/// 一覧の上の「似た判断待ち」。自動では合流せず、似ているものを組にして並べるだけにする。
+#[component]
+fn MergeCandidates(
+    groups: Memo<Vec<MergeGroup>>,
+    entries: Memo<Option<Vec<Entry>>>,
+    selected: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    move || {
+        let groups = groups.get();
+        (!groups.is_empty()).then(|| {
+            view! {
+                <section class="merge-candidates" data-ui="merge-candidates" aria-label="似た判断待ち">
+                    <p class="merge-title">"似た判断待ち"</p>
+                    <p class="hint">
+                        "別のエージェントが同じことを聞いているかもしれません。答えが食い違わないよう、続けて見てください。"
+                    </p>
+                    {groups
+                        .into_iter()
+                        .map(|group| {
+                            let head = format!("{} 件・{}", group.ids.len(), group.reason);
+                            view! {
+                                <div class="merge-group" data-ui="merge-group">
+                                    <p class="weak">{head}</p>
+                                    <ul class="merge-members">
+                                        {group
+                                            .ids
+                                            .into_iter()
+                                            .map(|id| merge_member(id, entries, selected))
+                                            .collect_view()}
+                                    </ul>
+                                </div>
+                            }
+                        })
+                        .collect_view()}
+                </section>
+            }
+        })
+    }
+}
+
+/// 選んだ判断待ちが合流の候補に入っていれば、ほかの似た判断待ちを添える。
+#[component]
+fn MergeNote(
+    id: AttentionId,
+    groups: Memo<Vec<MergeGroup>>,
+    entries: Memo<Option<Vec<Entry>>>,
+    selected: RwSignal<Option<AttentionId>>,
+) -> impl IntoView {
+    move || {
+        groups.with(|groups| {
+            let group = attention_merge::group_of(groups, &id)?;
+            let others = group.others(&id);
+            let text = format!(
+                "似た判断待ちがほかに {} 件あります（{}）。同じ答えでよいか、合わせて見てください。",
+                others.len(),
+                group.reason
+            );
+            Some(view! {
+                <div class="merge-note" role="note" data-ui="merge-note">
+                    <p>{text}</p>
+                    <ul class="merge-members">
+                        {others
+                            .into_iter()
+                            .map(|other| merge_member(other, entries, selected))
+                            .collect_view()}
+                    </ul>
+                </div>
+            })
+        })
     }
 }
 
@@ -261,6 +424,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
             };
             view! { <span class=class data-ui="attention-deadline">{text}</span> }
         });
+    let missing = missing_chip(&shown);
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -288,6 +452,7 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 <span class="attention-meta">
                     <span class="weak">{meta}</span>
                     {deadline}
+                    {missing}
                 </span>
                 <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
                 {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
@@ -444,6 +609,7 @@ fn ResolvedRow(entry: Entry) -> impl IntoView {
 #[component]
 pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
     let shown = display(&item);
+    let missing = missing_chip(&shown);
     let choice = (!item.options.is_empty()).then(|| {
         view! { <Chip>{if item.multi_select { "複数選択" } else { "1つ選択" }}</Chip> }
     });
@@ -457,6 +623,7 @@ pub fn AttentionCard(item: AttentionItem) -> impl IntoView {
             <div class="attention-kind">
                 <span class="kind-name">{shown.kind_label}</span>
                 {choice}
+                {missing}
             </div>
             {ask_view(item.kind, shown.title, "attention-ask")}
             <AnswerPanel item=item />

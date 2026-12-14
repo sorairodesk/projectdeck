@@ -44,10 +44,13 @@ mod attention;
 mod auth;
 mod devices;
 mod dot;
+mod export;
 mod ideas;
+mod measurement;
 mod merge_queue;
 mod projects;
 mod reports;
+mod search_log;
 mod sessions;
 mod settings;
 mod state;
@@ -162,8 +165,12 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(trace_routes())
         .merge(weekly_review_routes())
         .merge(merge_queue::review_score_routes())
+        .merge(search_log::routes())
+        .merge(measurement::routes())
+        .merge(export::routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
+        .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
         .fallback(move |method: HttpMethod, uri: Uri, headers: HeaderMap| {
@@ -288,6 +295,18 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         repeat(service.clone(), every.coordinators, Service::watch_stalls),
         // 並列の作業が merge でぶつかりそうかを見張る（15分おき。中で間隔を数える）。
         repeat(service.clone(), every.coordinators, Service::watch_overlaps),
+        // 区画の外を触り始めた Track を dot に知らせる（#248）。15分より詰めない。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_lane_drift,
+        ),
+        // 判断の答え合わせを週に1回開く（#216。中で間隔を数える）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::ask_calibration,
+        ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
         repeat(service.clone(), every.boards, Service::triage_board),
@@ -745,14 +764,55 @@ fn mcp_usage_routes() -> Router<Arc<Service>> {
     Router::new().route(crate::mcp_usage::MCP_USAGE_PATH, axum::routing::get(usage))
 }
 
-/// 判断待ちの答え方の集計（`service/attention_stats.rs`）。読み取りだけ。画面は使わないので
-/// [`Route`] に入れない。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+/// 判断待ちの答え方の集計（`service/attention_stats.rs`）。読み取りだけ。[`Route`] には入れない
+/// （画面は看板の上の注意の予算でだけ読む）。ほかの API と同じく、Host・トークン・Origin の確かめを
+/// 通る。`?utc_offset_secs=` で「今日」の時間帯を決める（省けば UTC）。
 fn attention_stats_routes() -> Router<Arc<Service>> {
-    async fn stats(State(service): State<Arc<Service>>) -> Response {
-        blocking(service, |s| json(s.attention_stats()?)).await
+    async fn stats(
+        State(service): State<Arc<Service>>,
+        Query(query): Query<deck_api::AttentionStatsQuery>,
+    ) -> Response {
+        let offset = query.utc_offset_secs.unwrap_or(0);
+        blocking(service, move |s| json(s.attention_stats(offset)?)).await
     }
 
     Router::new().route(deck_api::ATTENTION_STATS_PATH, axum::routing::get(stats))
+}
+
+/// 画面の表示時間の記録（`crate::perf`、#243）。今は Web 版だけが使い、[`Route`] に入れないので、
+/// ここで足す。ほかの API と同じく、Host・トークン・Origin の確かめを通る。
+fn perf_routes() -> Router<Arc<Service>> {
+    use deck_api::{PERF_PATH, PerfBatch, PerfQuery};
+
+    async fn report(State(service): State<Arc<Service>>, uri: Uri) -> Response {
+        blocking(service, move |s| {
+            let query: PerfQuery = query(&uri)?;
+            json(s.perf_report(&query))
+        })
+        .await
+    }
+    async fn record(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        blocking(service, move |s| {
+            let batch: PerfBatch = body(&headers, &payload)?;
+            s.record_perf(&batch)?;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        })
+        .await
+    }
+
+    Router::new().route(PERF_PATH, axum::routing::get(report).post(record))
 }
 
 /// 版の切り替えの前のドレイン（`service/drain.rs`）。`deckctl` が使い、画面は使わないので

@@ -23,7 +23,7 @@ GitHub Projects の Status は、Track の列を動かしません。
 
 ## Idea の精査・保留・見送り（#163）
 
-- **精査：** Muse（掲示板の `board_idea_review`）と bot（Deck の `review_idea`。承認は Issue 化と同じ設定）が、Issue に `<!-- deck-idea-review: … -->` で始まるコメントを書きます。目印は Deck が作り、AI は勧めを書くだけです。Deck が読むのは、Deck の GitHub アカウントが書いたコメントだけです（`deck-sources/src/github/triage.rs`、`docs/trust-model.md`）。
+- **精査：** Muse（掲示板の `board_idea_review`）と bot（Deck の `review_idea`。承認は Issue 化と同じ設定）が、Issue に `<!-- deck-idea-review: … -->` で始まるコメントを書きます。目印は Deck が作り、AI は勧めを書くだけです。Deck が読むのは、Deck の GitHub アカウントが書いたコメントだけです（`deck-sources/src/github/triage.rs`、[security.md](security.md#github-との境目と実装の許可)）。
 - **保留：** Deck の操作（`POST /v2/tracks/{track}/triage`）で、Issue に期限と理由のコメントを書きます。Track は Idea のまま期限まで寝かせ、期限が来るか、Deck の名義の目印のないコメントが付けば戻ります。AI の精査や、外の人のコメントでは戻りません。bot は保留中の Issue に精査を書きません。
 - **見送り：** 同じ操作で、Issue を閉じずに「見送り」ラベルとコメントを付け、Track をしまいます。ラベルが付いている間は Track を作り直さず、看板にも足さず、bot も Track に入れられません。ラベルを外すと、次の取得で新しい Track を Idea で作ります（しまった Track は戻しません）。
 - 書けたら、作業の写しをすぐ書き換えます（`service/tracks/triage.rs`）。GitHub に書けなければ失敗を返します。Issue が複数あって途中で失敗したときは、書けた Issue の分だけ写しを記録し、送り直すと残りだけを書きます。書いている間に Track が Idea の列から動いたら、Track は変えずに失敗を返し、書いたコメントは GitHub に残ります。
@@ -52,6 +52,8 @@ Deck の記録を作り直したときなど、GitHub の看板のほうが正�
    - 1つの Track の項目が別々の列を示すときは、列ごとに1行です。
 2. 取り込む Track を選び、`deck-cli board take --track <Track の ID> [--column <列>]` で動かします。一覧を取り直してから、Track の列を変える API（`POST /v2/tracks/{track}`）を呼びます。一覧にない列には動かしません。`--column` を省けるのは、その Track のずれが1つのときだけです。途中で止まったら、同じ指定でもう一度送ります。取り込み済みの Track は、ずれがなくなっているので飛ばします。
 
+コマンドの書き方は [deck-cli のコマンド](cli.md#看板のずれboard) にもあります。
+
 取り込みは Deck の操作として記録され、Track の列は GitHub にも書かれます。Todo に取り込むと、その Track は採用したことになります。
 
 ## 自動マージ待ちの PR を追いつかせる（`service/merge_queue/catch_up.rs`）
@@ -64,6 +66,21 @@ develop のブランチ保護は「merge の前に最新に追いつく」を求
 - GitHub に聞く回数を抑えるため、候補の PR とその head が前の回と同じなら、2分たつまで読み直しません。覚えはメモリだけなので、再起動のあとは初めから見直します。
 - `gh` のアカウントには、PR と Contents の書き込みと、Checks の読み取りが要ります。
 - 止めるときは、その `merge_queue` の項目に `"catch_up": false` を書きます。GitHub の設定は何も変えていないので、それで元どおりです。
+
+### 番が来るまで取り込み直さない（`.github/scripts/merge_turn.py`）
+
+本番の Deck で上の追いつかせが動いていないあいだは、各自が自分の PR に develop を取り込み直します。一斉に取り込み直すと、先に CI が終わった1本だけが入り、残りはまた古くなって CI を無駄に回します。そこで、**自動マージを待つ PR は、番が来るまで develop を取り込み直しません。**
+
+```sh
+python3 .github/scripts/merge_turn.py <PR の番号> && git merge origin/develop  # 番なら取り込む
+python3 .github/scripts/merge_turn.py                                       # 今の順番を見るだけ
+```
+
+- 番の決め方は上の追いつかせと同じです。今 merge できる PR・検査が走っている PR・取り込み直した直後で検査がまだ見えない PR（5分まで）があれば、それが入るのを待ちます。なければ、古くなった PR のうち検査が落ちていない最も古い番号（`merge:priority` の PR が先）の1本が番です。30分たっても動かない PR は止まったとみなして飛ばします。
+- 終わりの値は、取り込み直してよいなら 0、待つなら 1 です（2 は使い方の誤り、3 は GitHub を読めない）。待つときは数分おいて、もう一度確かめます。
+- develop と衝突している PR、自動マージを待っていない PR（Draft・`hold`・`WIP:` など）は順番の外です。番を待たずに取り込んで構いません。
+- 検査が落ちて古くなった PR は飛ばされます。落ちた検査を直して push すれば、順番に戻ります。
+- 読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 
@@ -149,7 +166,7 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 - 期間は判断の時刻で絞ります。期間の中の判断なら、結果はいつ書いたものでも数えます。
 - 件数が少ないうちは割合がぶれます。割合と一緒に件数を見てください。
 - 戻された不具合を「レビューで拾えたはずか」で分ける作業は、主観が入るので入れていません。
-- 画面にはまだ出していません。
+- Web 版では、企画の看板のレビューの帯を開いた下の「レビュー担当の採点表」に、直近 30 日の分を出します（#565、`crates/deck-web/src/view/merge_queue.rs`）。たたんであり、開いたときに読みます。
 
 ### 衝突した PR（`service/merge_queue/conflicts.rs`、#93）
 

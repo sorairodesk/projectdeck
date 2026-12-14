@@ -48,6 +48,15 @@ impl Service {
         if spans.is_empty() {
             return;
         }
+        // 名前と失敗の説明に鍵らしい文字列があれば、保存する前に伏せる（#228）。
+        let mut spans = spans.to_vec();
+        let found = crate::redact::redact_spans(&mut spans);
+        if !found.is_empty() {
+            eprintln!(
+                "deck-service: 実行の記録に秘密の形の文字列があったので、保存する前に伏せた（{found}）"
+            );
+        }
+        let spans = spans.as_slice();
         let cutoff = self.clock.now().unix_secs() * 1000 - RETENTION_DAYS * DAY_MS;
         let mut inner = lock(&self.inner);
         if let Err(error) = inner.store.put_spans(spans) {

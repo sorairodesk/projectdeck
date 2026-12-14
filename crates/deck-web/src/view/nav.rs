@@ -54,6 +54,7 @@ fn in_more(tab: Tab) -> bool {
             | Tab::Load
             | Tab::Notifications
             | Tab::QuickReplies
+            | Tab::Perf
     )
 }
 
@@ -251,7 +252,7 @@ pub fn DeckNav(shared: Shared, page: Signal<Page>) -> impl IntoView {
             </button>
             <Show when=more_open>
                 <div class="nav-more menu-body">
-                    <MoreMenu shared=shared page=page on_pick=Callback::new(|()| ()) />
+                    <LazyMoreMenu shared=shared page=page on_pick=Callback::new(|()| ()) />
                 </div>
             </Show>
             </div>
@@ -333,8 +334,24 @@ pub fn progress_bar(progress: u32) -> impl IntoView {
 
 /// 「その他」の中身。今までの歯車のメニューの中身（全体の画面、端末、通信と取得）。
 /// 全体の流れと Agent は、左の欄でも下のタブでも外に並べるので、ここには入れない。
+/// 「その他」の中身を、WASM を分けるビルドでは別の WASM から読んで出す（#520）。中のクラウド接続と端末の
+/// 設定は起動に要らないので、最初に読む WASM から外す。読むまでの一瞬は「読み込み中…」を出す。
 #[component]
-pub fn MoreMenu(
+fn LazyMoreMenu(shared: Shared, page: Signal<Page>, on_pick: Callback<()>) -> impl IntoView {
+    view! {
+        <Suspense fallback=|| view! { <p class="weak menu-line">"読み込み中…"</p> }>
+            {Suspend::new(more_menu(shared, page, on_pick))}
+        </Suspense>
+    }
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn more_menu(shared: Shared, page: Signal<Page>, on_pick: Callback<()>) -> AnyView {
+    view! { <MoreMenu shared=shared page=page on_pick=on_pick /> }.into_any()
+}
+
+#[component]
+fn MoreMenu(
     shared: Shared,
     page: Signal<Page>,
     /// 行き先を選んだとき。下のタブの欄を閉じるのに使う。
@@ -382,6 +399,7 @@ pub fn MoreMenu(
             {menu_link(Tab::Reading, "reading", route::READING_HREF, "Issue と PR")}
             {menu_link(Tab::Models, "models", route::MODELS_HREF, "モデルと推論")}
             {menu_link(Tab::Load, "load", route::LOAD_HREF, "稼働状況")}
+            {menu_link(Tab::Perf, "perf", route::PERF_HREF, "表示の速さ")}
             {menu_link(Tab::Notifications, "notifications", route::NOTIFICATIONS_HREF, "通知")}
         </section>
         <section>
@@ -479,7 +497,7 @@ pub fn TabBar(shared: Shared, page: Signal<Page>) -> impl IntoView {
                         {close_icon()}
                     </button>
                 </div>
-                <MoreMenu shared=shared page=page on_pick=Callback::new(move |()| sheet.set(false)) />
+                <LazyMoreMenu shared=shared page=page on_pick=Callback::new(move |()| sheet.set(false)) />
             </div>
         </Show>
         <nav class="tab-bar" aria-label="タブ" data-ui="tab-bar">

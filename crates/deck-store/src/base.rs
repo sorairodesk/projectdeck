@@ -524,6 +524,14 @@ pub trait AgentConfigStore {
         session: &SessionId,
         uses: &[deck_api::AgentConfigUse],
     ) -> Result<(), StoreError>;
+    /// セッションを起動したときの記録（#225）。足した順（起動の古い順）。
+    fn launch_stamps(&self, session: &SessionId) -> Result<Vec<deck_api::LaunchStamp>, StoreError>;
+    /// 起動の記録を1つ足す。前と同じかを見るのは呼ぶ側。
+    fn add_launch_stamp(
+        &mut self,
+        session: &SessionId,
+        stamp: &deck_api::LaunchStamp,
+    ) -> Result<(), StoreError>;
 }
 
 /// 企画ごとに選んだハーネス（#296、`docs/harness.md`）。選んでいない企画は記録しない（組み込みで動く）。
@@ -632,6 +640,13 @@ pub trait DeckStore:
         &self,
         sessions: &[SessionId],
     ) -> Result<HashMap<SessionId, u32>, StoreError>;
+    /// `[since, until)` の間に終わったターンを、終わった時刻と組にして古い順に読む。費用の台帳（#229）
+    /// が使う。ターンの記録は消さないので、昔の期間も同じ答えになる。
+    fn finished_turns(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<(Timestamp, deck_api::TurnFinished)>, StoreError>;
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
     /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
     fn project_timeline(

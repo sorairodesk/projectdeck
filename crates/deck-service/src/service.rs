@@ -37,10 +37,13 @@ mod attachments;
 mod attention;
 mod attention_stats;
 mod attention_timeout;
+mod calibration;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod clarify;
 mod cloud;
+mod cost_watch;
+mod costs;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
@@ -63,9 +66,12 @@ mod drain;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use drain::draining_refusal;
 pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
-pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
+pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
+mod export;
 mod fix_loop;
 mod ideas;
+mod lane_drift;
+mod mcp_servers;
 mod merge_queue;
 mod moved;
 mod notifications;
@@ -83,12 +89,15 @@ mod harness;
 pub use harness::apply_work_harness;
 mod lane_lock;
 mod lane_plan;
+mod measurement;
 mod projects;
 mod reports;
 mod restart_permission;
 mod restart_record;
 mod revive;
+mod run_outcomes;
 mod said;
+mod search_log;
 mod send_queue;
 mod sessions;
 mod settings;
@@ -207,11 +216,19 @@ pub struct Service {
     todo_notices: Mutex<todo_notice::TodoNotices>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
     stall_watch: Mutex<stall_watch::StallWatch>,
+    /// 費用の見張り（#229 の③、`cost_watch.rs`）の覚え。見張りだけが取る。持ったまま `inner` を取る。
+    cost_watch: Mutex<cost_watch::CostWatch>,
+    /// 期限の前の知らせを送った判断待ち（#268）。
+    deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
     /// 看板のカードが読む）。ほかのロックを持ったまま取ってよく、これを持ったまま別のロックは取らない。
     left_tracks: Mutex<BTreeSet<TrackId>>,
     /// 並列の作業のぶつかりの見張りの覚え（`overlap_watch.rs`）。見張りだけが取る。
     overlap_watch: Mutex<overlap_watch::OverlapWatch>,
+    /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
+    lane_drift: Mutex<lane_drift::LaneDrift>,
+    /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
+    calibration: Mutex<calibration::Calibration>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -219,6 +236,8 @@ pub struct Service {
     agent_source: Arc<dyn AgentSource>,
     transcripts: Arc<TranscriptReader>,
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
+    /// 画面の表示時間の記録（`crate::perf`、#243）。
+    pub(crate) perf: Mutex<crate::perf::PerfLog>,
     workspaces: WorkspaceResolver,
     pub(crate) devices: Devices,
     pub(crate) models: DefaultModels,
@@ -282,6 +301,12 @@ pub struct Service {
     incidents: Mutex<merge_queue::Incidents>,
     /// レビューの当たり外れの記録（`merge_queue/review_findings.rs`、#249）。
     review_findings: Mutex<merge_queue::ReviewFindings>,
+    /// 実績の台帳（`run_outcomes.rs`、#247）。`inner` を持ったまま取る。
+    run_outcomes: Mutex<run_outcomes::RunOutcomes>,
+    /// 検索の質の記録（`search_log.rs`、#218）。
+    search_log: Mutex<search_log::SearchLog>,
+    /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
+    measurements: Mutex<measurement::Measurements>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -310,6 +335,10 @@ pub struct Service {
     pub(crate) stopping: AtomicBool,
     /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
+    /// MCP の窓口で呼ばれた道具の履歴（`crate::mcp_calls`、#244）。ほかのロックを持ったまま取ってよい。
+    pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
+    /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
+    pub(crate) mcp_servers: crate::mcp_servers::McpServers,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -690,7 +719,8 @@ impl Service {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| deps.reports_dir.clone());
-        let rev = deps.store.state()?.rev;
+        let at_start = deps.store.state()?;
+        let rev = at_start.rev;
         let status = |source| SourceStatus {
             source,
             state: FetchState::NotFetched,
@@ -719,8 +749,14 @@ impl Service {
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
+            cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
+            deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
+                &deps.dots.dir,
+            )),
             left_tracks: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
+            lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
+            calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,
@@ -782,8 +818,24 @@ impl Service {
             incidents: Mutex::new(merge_queue::Incidents::open(
                 data_dir.join(merge_queue::INCIDENTS_FILE),
             )),
+            perf: Mutex::new(crate::perf::PerfLog::open(
+                data_dir.join(crate::perf::PERF_FILE),
+                started,
+            )),
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
+            )),
+            run_outcomes: Mutex::new(run_outcomes::RunOutcomes::open(
+                data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
+                &at_start,
+                started,
+            )),
+            search_log: Mutex::new(search_log::SearchLog::open(
+                data_dir.join(search_log::SEARCH_LOG_FILE),
+                started,
+            )),
+            measurements: Mutex::new(measurement::Measurements::open(
+                data_dir.join(measurement::MEASUREMENT_FILE),
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
@@ -798,6 +850,12 @@ impl Service {
             drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
+            mcp_calls: crate::mcp_calls::McpCalls::open(
+                data_dir.join(crate::mcp_calls::MCP_CALLS_FILE),
+            ),
+            mcp_servers: crate::mcp_servers::McpServers::open(
+                data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
+            ),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
@@ -1014,7 +1072,17 @@ impl Service {
         }
         let since = Rev(rev.0 - count as i64);
         if let EventsSince::Events(events) = inner.store.events_since(since, count as u32)? {
-            let hidden = self.hidden_ids(&inner.store.state()?);
+            // Track の決着と戻しを実績の台帳に書く（#247）。
+            let tracks: Vec<&Track> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    DeckEvent::TrackUpdated(track) => Some(track),
+                    _ => None,
+                })
+                .collect();
+            let state = inner.store.state()?;
+            self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
                     continue;
@@ -1052,6 +1120,8 @@ impl Service {
                 (_, event) => events.push(event),
             }
         }
+        // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
+        crate::redact::redact_events(&mut events);
         self.record_events(&events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
@@ -1511,6 +1581,7 @@ const EDITS_MAX_CHARS: usize = 4000;
 /// 答えの形が判断待ちの種類に合うかを確かめる。
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
     check_edits(item, answer)?;
+    calibration::check_calibration_answer(item, answer)?;
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),

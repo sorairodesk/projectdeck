@@ -502,6 +502,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -600,6 +601,7 @@ mod tests {
             one_tap: true,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         });
         item
     }

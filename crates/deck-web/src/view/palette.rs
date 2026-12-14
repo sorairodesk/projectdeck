@@ -11,7 +11,7 @@
 //! で、開く前に書いていた欄へ差し込む。「判断待ちを順にさばく」では j/k で次・前、1〜9 で答え、u で
 //! 取り消し、Enter でその判断待ちを開く。
 
-use deck_api::{AttentionId, AttentionItem};
+use deck_api::{AttentionId, AttentionItem, SearchSurface};
 use leptos::html::Input;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -21,6 +21,7 @@ use crate::cards::{column_class, column_label};
 use crate::client;
 use crate::palette::{self, Act, Choice, Choices, Entry, Group, Pick};
 use crate::search::{self, KeyAction};
+use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
 use crate::view::quick_reply as quick_replies;
@@ -77,26 +78,26 @@ impl Note {
     }
 }
 
-/// どの画面の上にも置くパレット。`Root` に1つだけ置く。
+/// どの画面の上にも置くパレット。`Root` に1つだけ置く。ここは開く・閉じるだけを持ち、開いたときに
+/// 中身（`PaletteBody`）を出す。中身は WASM を分けるビルドでは別の WASM にあり、初めて開くときに読む
+/// （起動に要らないので、最初に読む WASM から外す。#520）。
 #[component]
 pub fn CommandPalette(shared: Shared) -> impl IntoView {
     let open = RwSignal::new(false);
-    let query = RwSignal::new(String::new());
-    let selected = RwSignal::new(0_usize);
-    let mode = RwSignal::new(Mode::Search);
-    let chosen = RwSignal::new(0_usize);
-    let triage_at = RwSignal::new(0_usize);
-    let note = RwSignal::new(None::<Note>);
     // 開く前に書いていた欄があれば、定型文を差し込める。
     let can_insert = RwSignal::new(false);
-    let input = NodeRef::<Input>::new();
     // 開く前に焦点のあった所。閉じたら戻す。
     let before = StoredValue::new_local(None::<web_sys::HtmlElement>);
+
+    // 検索の質の記録（#218）。開いてから閉じるまでのあいだ、打ちながら変わる語を1回の検索にまとめ、
+    // 行を選んだとき・関係のない語に変えたとき・閉じたときに送る。語が空のときの一覧は数えない。
+    let search_log = StoredValue::new(SearchTracker::new(SearchSurface::Palette, None, ""));
 
     let close = move || {
         if !open.get_untracked() {
             return;
         }
+        client::report_search(search_log.try_update_value(SearchTracker::finish).flatten());
         open.set(false);
         if let Some(element) = before.get_value() {
             let _ = element.focus();
@@ -109,10 +110,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
             .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
         can_insert.set(focused.as_ref().is_some_and(|e| writable_area(e).is_some()));
         before.set_value(focused);
-        query.set(String::new());
-        selected.set(0);
-        mode.set(Mode::Search);
-        note.set(None);
+        search_log.set_value(SearchTracker::new(SearchSurface::Palette, None, ""));
         open.set(true);
     };
 
@@ -137,21 +135,73 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     });
     on_cleanup(move || keys.remove());
 
+    let close = Callback::new(move |()| close());
+    view! {
+        <Show when=move || open.get()>
+            <Suspense fallback=|| ()>
+                {Suspend::new(palette_body(
+                    shared,
+                    can_insert.get_untracked(),
+                    before,
+                    search_log,
+                    close,
+                ))}
+            </Suspense>
+        </Show>
+    }
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn palette_body(
+    shared: Shared,
+    can_insert: bool,
+    before: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
+    search_log: StoredValue<SearchTracker>,
+    close: Callback<()>,
+) -> AnyView {
+    view! {
+        <PaletteBody
+            shared=shared
+            can_insert=can_insert
+            before=before
+            search_log=search_log
+            close=close
+        />
+    }
+    .into_any()
+}
+
+/// 開いているパレットの中身。開くたびに作り直すので、語や段は毎回空から始まる。
+#[component]
+fn PaletteBody(
+    shared: Shared,
+    can_insert: bool,
+    before: StoredValue<Option<web_sys::HtmlElement>, LocalStorage>,
+    search_log: StoredValue<SearchTracker>,
+    close: Callback<()>,
+) -> impl IntoView {
+    let query = RwSignal::new(String::new());
+    let selected = RwSignal::new(0_usize);
+    let mode = RwSignal::new(Mode::Search);
+    let chosen = RwSignal::new(0_usize);
+    let triage_at = RwSignal::new(0_usize);
+    let note = RwSignal::new(None::<Note>);
+    let input = NodeRef::<Input>::new();
+    let picked = move |at: usize| {
+        client::report_search(search_log.try_update_value(|t| t.open(at)).flatten());
+    };
+    let close = move || close.run(());
+
     // 開いたら入力欄に焦点を置く。
     Effect::new(move |_| {
-        if open.get()
-            && let Some(field) = input.get()
-        {
+        if let Some(field) = input.get() {
             let _ = field.focus();
         }
     });
 
     let groups = Memo::new(move |_| {
-        if !open.get() {
-            return Vec::new();
-        }
         let text = query.get();
-        let snippets = if can_insert.get() {
+        let snippets = if can_insert {
             quick_replies::items()
         } else {
             Vec::new()
@@ -171,6 +221,19 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     Effect::new(move |_| {
         groups.track();
         selected.try_set(0);
+    });
+    // 語と出た数が変わったら、記録に見せる（探す段のときだけ）。
+    Effect::new(move |_| {
+        if mode.get() != Mode::Search {
+            return;
+        }
+        let hits = u32::try_from(shown.get()).unwrap_or(u32::MAX);
+        let text = query.get();
+        client::report_search(
+            search_log
+                .try_update_value(|t| t.observe(&text, hits))
+                .flatten(),
+        );
     });
 
     // さばく判断待ち：一覧に出すもの（スヌーズ中を除く）のうち、答えを持っていないもの。
@@ -279,19 +342,15 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         Pick::Open(href) => go(href),
     };
     let insert = move |item: String| {
-        close();
-        let done = before
-            .get_value()
-            .as_ref()
-            .and_then(writable_area)
-            .is_some_and(|area| insert_snippet(&area, &item));
-        if !done {
-            // 差し込めなかったら、パレットを開き直して伝える。
-            open.set(true);
+        let Some(area) = before.get_value().as_ref().and_then(writable_area) else {
+            // 差し込めないときは、閉じずに伝える。
             note.set(Some(Note::error(
                 "書いていた欄が見つからず、差し込めませんでした。".to_owned(),
             )));
-        }
+            return;
+        };
+        close();
+        insert_snippet(&area, &item);
     };
 
     let start_triage = move || {
@@ -301,7 +360,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         mode.set(Mode::Triage);
     };
     // 押して選んだ行。`more` は → の印を押したとき（選ぶ先を出す）。跳ぶ行は、リンクのまま跳ぶ。
-    let on_entry = move |(entry, more): (Entry, bool)| match entry.act {
+    let on_entry_act = move |entry: Entry, more: bool| match entry.act {
         Some(act) if more && act.opens_choices() => {
             chosen.set(0);
             mode.set(Mode::Choose(act));
@@ -319,6 +378,13 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         _ => close(),
     };
 
+    let on_entry = move |(entry, more): (Entry, bool)| {
+        if let Some(at) = groups.with_untracked(|g| palette::ordered(g).position(|e| *e == entry)) {
+            picked(at);
+        }
+        on_entry_act(entry, more)
+    };
+
     let search_key = move |ev: &leptos::ev::KeyboardEvent, key: &str| {
         if key == "Escape" {
             ev.prevent_default();
@@ -333,6 +399,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
                 && act.opens_choices()
             {
                 ev.prevent_default();
+                picked(selected.get_untracked());
                 chosen.set(0);
                 mode.set(Mode::Choose(act));
             }
@@ -349,6 +416,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         }
         let at = search::step(selected.get_untracked(), len, action);
         if action == KeyAction::Open {
+            picked(at);
             match entry_at(at) {
                 Some(Entry {
                     act: Some(Act::Snippet(item)),
@@ -525,52 +593,50 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     };
 
     view! {
-        <Show when=move || open.get()>
-            <div class="palette-backdrop" on:click=move |_| close()></div>
-            <div
-                class="palette"
-                role="dialog"
-                aria-modal="true"
-                aria-label="コマンドパレット"
-                data-ui="palette"
-            >
-                <input
-                    type="search"
-                    class="search-input palette-input"
-                    node_ref=input
-                    placeholder=placeholder
-                    role="combobox"
-                    aria-label="行き先や Track を探して開く"
-                    aria-autocomplete="list"
-                    aria-controls=LIST_ID
-                    aria-expanded=move || {
-                        let any = match mode.get() {
-                            Mode::Search => shown.get() > 0,
-                            _ => choices.with(Option::is_some),
-                        };
-                        any.to_string()
-                    }
-                    aria-activedescendant=move || match mode.get() {
-                        Mode::Search => active.get(),
-                        _ => chosen_id.get(),
-                    }
-                    autocomplete="off"
-                    enterkeyhint="go"
-                    readonly=move || mode.get() != Mode::Search
-                    prop:value=move || {
-                        if mode.get() == Mode::Search { query.get() } else { String::new() }
-                    }
-                    on:input=move |event| query.set(event_target_value(&event))
-                    on:keydown=on_key
-                    data-ui="palette-input"
-                />
-                {note_view}
-                <div id=LIST_ID class="palette-list" role="listbox" aria-label="開く先">
-                    {list_view}
-                </div>
-                <p class="hint palette-keys">{keys_hint}</p>
+        <div class="palette-backdrop" on:click=move |_| close()></div>
+        <div
+            class="palette"
+            role="dialog"
+            aria-modal="true"
+            aria-label="コマンドパレット"
+            data-ui="palette"
+        >
+            <input
+                type="search"
+                class="search-input palette-input"
+                node_ref=input
+                placeholder=placeholder
+                role="combobox"
+                aria-label="行き先や Track を探して開く"
+                aria-autocomplete="list"
+                aria-controls=LIST_ID
+                aria-expanded=move || {
+                    let any = match mode.get() {
+                        Mode::Search => shown.get() > 0,
+                        _ => choices.with(Option::is_some),
+                    };
+                    any.to_string()
+                }
+                aria-activedescendant=move || match mode.get() {
+                    Mode::Search => active.get(),
+                    _ => chosen_id.get(),
+                }
+                autocomplete="off"
+                enterkeyhint="go"
+                readonly=move || mode.get() != Mode::Search
+                prop:value=move || {
+                    if mode.get() == Mode::Search { query.get() } else { String::new() }
+                }
+                on:input=move |event| query.set(event_target_value(&event))
+                on:keydown=on_key
+                data-ui="palette-input"
+            />
+            {note_view}
+            <div id=LIST_ID class="palette-list" role="listbox" aria-label="開く先">
+                {list_view}
             </div>
-        </Show>
+            <p class="hint palette-keys">{keys_hint}</p>
+        </div>
     }
 }
 

@@ -1,0 +1,84 @@
+{
+  "by_executor": [
+    {
+      "kind": "executor",
+      "label": "作業 / claude-sonnet-4-5",
+      "model": "claude-sonnet-4-5",
+      "role": "work",
+      "tally": {
+        "cache_read_tokens": 36840000,
+        "cost_micro_usd": 18420000,
+        "input_tokens": 4605000,
+        "output_tokens": 460500,
+        "sessions": 3,
+        "turns": 7
+      }
+    }
+  ],
+  "by_project": [
+    {
+      "kind": "project",
+      "label": "Project Deck",
+      "project": "project-deck",
+      "tally": {
+        "cache_read_tokens": 30200000,
+        "cost_micro_usd": 15100000,
+        "input_tokens": 3775000,
+        "output_tokens": 377500,
+        "sessions": 2,
+        "turns": 5
+      }
+    },
+    {
+      "kind": "shared",
+      "label": "いくつもの企画",
+      "tally": {
+        "cache_read_tokens": 4600000,
+        "cost_micro_usd": 2300000,
+        "input_tokens": 575000,
+        "output_tokens": 57500,
+        "sessions": 1,
+        "turns": 1
+      }
+    },
+    {
+      "kind": "unbound",
+      "label": "紐づけなし",
+      "tally": {
+        "cache_read_tokens": 2040000,
+        "cost_micro_usd": 1020000,
+        "input_tokens": 255000,
+        "output_tokens": 25500,
+        "sessions": 1,
+        "turns": 1
+      }
+    }
+  ],
+  "by_track": [
+    {
+      "kind": "track",
+      "label": "worktree のフック",
+      "project": "project-deck",
+      "tally": {
+        "cache_read_tokens": 19600000,
+        "cost_micro_usd": 9800000,
+        "input_tokens": 2450000,
+        "output_tokens": 245000,
+        "sessions": 1,
+        "turns": 3
+      },
+      "track": "tr6a1f0000-0123456789abcdef"
+    }
+  ],
+  "generated_at": "2026-12-14T06:00:00Z",
+  "since": "2026-12-07T06:00:00Z",
+  "total": {
+    "cache_read_tokens": 36840000,
+    "cost_micro_usd": 18420000,
+    "input_tokens": 4605000,
+    "output_tokens": 460500,
+    "sessions": 3,
+    "turns": 7
+  },
+  "until": "2026-12-14T06:00:00Z"
+}

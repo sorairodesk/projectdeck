@@ -192,6 +192,13 @@
           "description": "種類の名前（「権限の確認」など）。",
           "type": "string"
         },
+        "missing": {
+          "description": "判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、\n開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。",
+          "items": {
+            "$ref": "#/$defs/PacketGap"
+          },
+          "type": "array"
+        },
         "one_tap": {
           "default": false,
           "description": "選択肢を1つ押すだけで答えてよい（画面は押した肢を数秒持ってから送り、そのあいだだけ取り消せる）。\n1つ選択の `decision`・`question` のうち、押した答えで権限や以後の許しを与えないものだけ `true`。\n権限の確認、dot の書き込みの承認、「使っていいよ」の頼みなどは `false` で、画面は確かめてから送る。\n欄がない前の版は `false`（確かめてから送る）として読む。",
@@ -355,6 +362,17 @@
               "type": "null"
             }
           ]
+        },
+        "reversal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReversalPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、\n頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」\nとして入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、\n欄がない前の版の判断待ちは省く。"
         },
         "risk": {
           "anyOf": [
@@ -535,6 +553,31 @@
       "minimum": 0,
       "type": "integer"
     },
+    "PacketGap": {
+      "description": "判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。",
+      "oneOf": [
+        {
+          "const": "options",
+          "description": "選ぶ判断なのに、選択肢が2つ未満。",
+          "type": "string"
+        },
+        {
+          "const": "recommendation",
+          "description": "選択肢はあるが、推す選択肢がない。",
+          "type": "string"
+        },
+        {
+          "const": "premise",
+          "description": "前提（決める根拠になる事実や状態）がない。",
+          "type": "string"
+        },
+        {
+          "const": "deadline",
+          "description": "やり直せない判断なのに、期限がない。",
+          "type": "string"
+        }
+      ]
+    },
     "PermissionRequest": {
       "description": "権限の確認の中身。",
       "properties": {
@@ -609,6 +652,56 @@
         "name"
       ],
       "type": "object"
+    },
+    "ReversalPlan": {
+      "description": "判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。",
+      "properties": {
+        "how": {
+          "description": "戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手\n（知らせる先、止め方）を書く。`instant` では省いてよい。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reversibility": {
+          "$ref": "#/$defs/Reversibility"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "戻せる期限。`windowed` だけに付ける。"
+        }
+      },
+      "required": [
+        "reversibility"
+      ],
+      "type": "object"
+    },
+    "Reversibility": {
+      "description": "判断を通したあと、元に戻せるか。",
+      "oneOf": [
+        {
+          "const": "instant",
+          "description": "いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。",
+          "type": "string"
+        },
+        {
+          "const": "windowed",
+          "description": "期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。",
+          "type": "string"
+        }
+      ]
     },
     "RiskTier": {
       "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と\nクラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。",

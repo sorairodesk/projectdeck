@@ -2,7 +2,7 @@
 //!
 //! 読むのは、開いていて Idea の列にある Issue だけ。Issue の更新時刻が前に読んだときと同じなら、
 //! 覚えておいた結果を使う（コメントが付くと Issue の更新時刻も進む）。読むコメントは Deck の名義
-//! （`viewer`）が書いたものだけで、外の人のコメントは読まない（`docs/trust-model.md`）。
+//! （`viewer`）が書いたものだけで、外の人のコメントは読まない（`docs/security.md`）。
 
 use std::collections::HashMap;
 

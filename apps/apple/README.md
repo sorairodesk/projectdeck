@@ -50,7 +50,7 @@ DECK_DEFAULT_ADDRESS = 100.x.x.x:18765
 - 設定で「見本のデータを表示」を入れて保存する。
 - Xcode の Edit Scheme → Run → Arguments Passed On Launch に `-usesSample YES` を足して起動する。引数がある間は引数が優先されるので、設定の画面で切っても本物のサービスには切り替わらない。引数は `xcodegen generate` をやり直すと消える。
 
-サービスに API のトークンを設定しているとき（リポジトリの README の「API のトークン」）は、設定の「API のトークン」に Web の `/login` で入れるものと同じトークンを入れる。トークンは端末の Keychain にだけ置き、すべての要求（SSE・画像・動画も）に `Authorization: Bearer` で付ける。トークンがないか違うと「設定でトークンを入れてください」と出る。
+サービスに API のトークンを設定しているとき（リポジトリの [docs/security.md](../../docs/security.md) の「API のトークン」）は、設定の「API のトークン」に Web の `/login` で入れるものと同じトークンを入れる。トークンは端末の Keychain にだけ置き、すべての要求（SSE・画像・動画も）に `Authorization: Bearer` で付ける。トークンがないか違うと「設定でトークンを入れてください」と出る。
 
 暗号化していない `http` で接続できるように、開発版の `Info.plist` は App Transport Security（暗号化しない通信を止める仕組み）を無効にしている（`project.yml` の `NSAllowsArbitraryLoads`）。
 
@@ -123,7 +123,7 @@ Xcode の画面で変えた設定は、生成し直すと消える。残す設�
 
 ## 本物のサービスにつないで確かめる
 
-1. 本番の Deck が動いていることを確かめる（リポジトリの README の本番の手順）。
+1. 本番の Deck が動いていることを確かめる（リポジトリの [docs/release-switch.md](../../docs/release-switch.md) の本番の手順）。
 2. Mac と iPhone で Tailscale をオンにし、Mac のターミナルで応答を確かめる。JSON が返れば接続できる。
 
    ```sh

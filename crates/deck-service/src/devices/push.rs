@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use deck_api::{
     AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, OvernightSummary,
-    percent_encode,
+    TimeoutDefault, percent_encode,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde_json::{Value, json};
@@ -82,18 +82,7 @@ impl Ntfy {
         let display = item.display.as_ref();
         let label = display.map_or("判断待ち", |display| display.kind_label.as_str());
         let message = if self.settings.detail {
-            let title = display.map_or(item.ask.as_str(), |display| display.title.as_str());
-            let mut text: String = title.chars().take(MAX_DETAIL_CHARS).collect();
-            if title.chars().count() > MAX_DETAIL_CHARS {
-                text.push('…');
-            }
-            if let Some(work) = &item.work {
-                text.push_str(&format!(
-                    "\n{}/{}#{}",
-                    work.repo.owner, work.repo.name, work.issue.0
-                ));
-            }
-            text
+            detail_text(&item)
         } else {
             "Deck を開いて確かめてください".to_owned()
         };
@@ -103,6 +92,41 @@ impl Ntfy {
             "message": message,
             "tags": ["bell"],
             "priority": if item.kind == AttentionKind::Permission { 4 } else { 3 },
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// 期限の近い判断待ち1件の知らせ（[`Service::remind_deadlines`]）。`left_secs` は期限までの秒数。
+    /// 中身（`ask` と作業）は、[`Ntfy::message`] と同じく `detail` のときだけ送る。
+    pub fn deadline_message(&self, item: &AttentionItem, left_secs: i64) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let label = item
+            .display
+            .as_ref()
+            .map_or("判断待ち", |display| display.kind_label.as_str());
+        let after = match item.timeout_action() {
+            TimeoutDefault::Hold => "答えるまで待ち続けます",
+            TimeoutDefault::Proceed => "推す案で進めます",
+            TimeoutDefault::Cancel => "取り下げます",
+        };
+        let mut message = format!(
+            "期限まであと{}。期限を過ぎると{after}",
+            left_text(left_secs)
+        );
+        if self.settings.detail {
+            message.push('\n');
+            message.push_str(&detail_text(&item));
+        }
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": format!("Deck: 期限の近い{label}"),
+            "message": message,
+            "tags": ["hourglass"],
+            "priority": 4,
         });
         if let Some(click) = &self.settings.click {
             body["click"] = json!(attention_url(click, &item.id));
@@ -195,6 +219,35 @@ impl Ntfy {
             )),
             None => Err("curl がシグナルで終わった".into()),
         }
+    }
+}
+
+/// `detail` のときに送る中身：判断待ちの見出し（長ければ切る）と、作業の Issue。
+fn detail_text(item: &AttentionItem) -> String {
+    let title = item
+        .display
+        .as_ref()
+        .map_or(item.ask.as_str(), |display| display.title.as_str());
+    let mut text: String = title.chars().take(MAX_DETAIL_CHARS).collect();
+    if title.chars().count() > MAX_DETAIL_CHARS {
+        text.push('…');
+    }
+    if let Some(work) = &item.work {
+        text.push_str(&format!(
+            "\n{}/{}#{}",
+            work.repo.owner, work.repo.name, work.issue.0
+        ));
+    }
+    text
+}
+
+/// 期限までの残り（分で切り上げる）。「2時間」「1時間40分」「25分」。
+fn left_text(secs: i64) -> String {
+    let minutes = (secs.max(0) + 59) / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}分"),
+        (h, 0) => format!("{h}時間"),
+        (h, m) => format!("{h}時間{m}分"),
     }
 }
 
@@ -350,6 +403,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -401,6 +455,37 @@ mod tests {
         assert!(url.starts_with("http://h/web/#/attention/"), "{url}");
         assert!(!url.contains(' '), "{url}");
         assert_eq!(url.matches('#').count(), 1, "{url}");
+    }
+
+    #[test]
+    fn the_deadline_reminder_says_what_happens_and_keeps_the_ask_back() {
+        let ntfy = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()));
+        let body = ntfy.deadline_message(&item(), 2 * 3600);
+        assert_eq!(body["title"], "Deck: 期限の近い決めてほしいこと");
+        assert_eq!(
+            body["message"],
+            "期限まであと2時間。期限を過ぎると答えるまで待ち続けます"
+        );
+        assert_eq!(body["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        assert_eq!(body["priority"], 4);
+        let mut proceed = item();
+        proceed.on_timeout = deck_api::TimeoutDefault::Proceed;
+        proceed.recommended = Some(0);
+        let detailed = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
+            .deadline_message(&proceed, 100 * 60 + 1);
+        assert_eq!(
+            detailed["message"],
+            "期限まであと1時間41分。期限を過ぎると推す案で進めます\nどちらの案で進めますか\no/r#7"
+        );
+    }
+
+    #[test]
+    fn left_time_is_rounded_up_to_the_minute() {
+        assert_eq!(left_text(7200), "2時間");
+        assert_eq!(left_text(6000), "1時間40分");
+        assert_eq!(left_text(1499), "25分");
+        assert_eq!(left_text(1), "1分");
+        assert_eq!(left_text(-5), "0分");
     }
 
     #[test]

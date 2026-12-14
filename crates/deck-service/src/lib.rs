@@ -14,6 +14,8 @@
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
 //! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
 //!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
+//! - MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）：dot・Duet・クラウドの `tools/call` を
+//!   1回ずつ、引数の要約・結果・所要時間・呼んだものと一緒に `<data_dir>/mcp-calls.jsonl` に残す。`mcp_calls.rs`。
 //! - [`examine_config`]：起動の前に、危ない設定の組み合わせ（トークンなしの tailnet の待ち受け、だれでも
 //!   書ける設定やデータなど）を調べる。`deck-service --check <設定.json>` でも出せる。
 
@@ -35,10 +37,14 @@ mod host_status;
 mod http;
 mod limits;
 mod mcp;
+mod mcp_calls;
+mod mcp_servers;
 mod mcp_usage;
 mod media;
 mod otel;
+mod perf;
 mod progress;
+mod redact;
 mod service;
 mod tunnel;
 mod view;

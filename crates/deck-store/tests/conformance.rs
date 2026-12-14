@@ -145,6 +145,7 @@ fn attention(id: &str) -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     }
 }
@@ -347,6 +348,11 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     timed.replaces = Some(AttentionId("answer-0".into()));
     timed.risk = Some(deck_api::RiskTier::ReversibleWrite);
     timed.by_policy = Some(true);
+    timed.reversal = Some(deck_api::ReversalPlan {
+        reversibility: deck_api::Reversibility::Windowed,
+        how: Some("git revert で戻す".into()),
+        until: Some(at(9)),
+    });
     resolutions.push(DeckEvent::AttentionOpened(timed));
     resolutions.push(DeckEvent::AttentionResolved(AttentionResolved {
         id: AttentionId("timed".into()),
@@ -662,6 +668,10 @@ fn assert_timed(store: &dyn DeckStore) {
     );
     assert_eq!(timed.risk, Some(deck_api::RiskTier::ReversibleWrite));
     assert_eq!(timed.by_policy, Some(true));
+    let reversal = timed.reversal.expect("戻し方が残らない");
+    assert_eq!(reversal.reversibility, deck_api::Reversibility::Windowed);
+    assert_eq!(reversal.how.as_deref(), Some("git revert で戻す"));
+    assert_eq!(reversal.until, Some(at(9)));
 }
 
 #[test]
@@ -671,6 +681,11 @@ fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
     let mut open = attention("open");
     open.on_timeout = deck_api::TimeoutDefault::Proceed;
     open.risk = Some(deck_api::RiskTier::Read);
+    open.reversal = Some(deck_api::ReversalPlan {
+        reversibility: deck_api::Reversibility::Instant,
+        how: None,
+        until: None,
+    });
     let mut closed = attention("closed");
     closed.on_timeout = deck_api::TimeoutDefault::Cancel;
     let mut expired = resolve("closed", None);
@@ -691,7 +706,8 @@ fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
     // 後の版が足した値を書いたものとして、知らない値に書き換える。
     let c = rusqlite::Connection::open(dir.path().join("deck.sqlite3")).unwrap();
     c.execute(
-        "UPDATE attention SET on_timeout = 'later_default', risk = 'later_tier'",
+        "UPDATE attention SET on_timeout = 'later_default', risk = 'later_tier',
+             reversibility = 'later_kind'",
         [],
     )
     .unwrap();
@@ -710,6 +726,7 @@ fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
         .unwrap();
     assert_eq!(open.on_timeout, deck_api::TimeoutDefault::Hold);
     assert_eq!(open.risk, None);
+    assert_eq!(open.reversal, None);
     let closed = store.attention(&AttentionId("closed".into())).unwrap();
     assert_eq!(closed.on_timeout, deck_api::TimeoutDefault::Hold);
     assert_eq!(closed.status, AttentionStatus::Answered);
@@ -1920,4 +1937,51 @@ fn the_previous_version_reads_and_writes_a_store_with_restart_handlings() {
             10
         ))
     );
+}
+
+#[test]
+fn finished_turns_are_read_by_the_time_they_ended() {
+    fn turn(session: &str, cost_usd: f64) -> DeckEvent {
+        DeckEvent::TurnFinished(TurnFinished {
+            session: SessionId(session.into()),
+            turn_id: None,
+            is_error: false,
+            stop_reason: Some("end_turn".into()),
+            duration_ms: 1_000,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cost_usd,
+            },
+        })
+    }
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(Timestamp, String, f64)> {
+        store.commit(at(10), vec![turn("a", 0.5)]).unwrap();
+        store
+            .commit(at(20), vec![turn("b", 0.25), turn("a", 0.125)])
+            .unwrap();
+        store.commit(at(30), vec![turn("a", 1.0)]).unwrap();
+        // 始まりは含み、終わりは含まない。
+        store
+            .finished_turns(at(10), at(30))
+            .unwrap()
+            .into_iter()
+            .map(|(at, turn)| (at, turn.session.0, turn.usage.cost_usd))
+            .collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let turns = scenario(&mut sqlite);
+    assert_eq!(turns, scenario(&mut memory));
+    assert_eq!(
+        turns,
+        vec![
+            (at(10), "a".into(), 0.5),
+            (at(20), "b".into(), 0.25),
+            (at(20), "a".into(), 0.125),
+        ]
+    );
+    assert!(sqlite.finished_turns(at(31), at(40)).unwrap().is_empty());
 }

@@ -63,12 +63,19 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getOvernight
     case setOvernight
     case getOvernightSummary
+    case listMcpServers
+    case setMcpServer
+    case deleteMcpServer
+    case testMcpServer
+    case previewMcpImport
+    case importMcpServers
 
     // MARK: - reports
     case listProgress
     case getProjectActivity
     case getProjectHistory
     case postReport
+    case listMcpCalls
     case getReportMedia
     case getReportThumbnail
 
@@ -114,6 +121,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case listDevices
     case getHostStatus
     case getHostCapacity
+    case getCostLedger
     case setDeviceAvailable
     case setProjectHosts
 
@@ -195,12 +203,19 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernight: return "get_overnight"
         case .setOvernight: return "set_overnight"
         case .getOvernightSummary: return "get_overnight_summary"
+        case .listMcpServers: return "list_mcp_servers"
+        case .setMcpServer: return "set_mcp_server"
+        case .deleteMcpServer: return "delete_mcp_server"
+        case .testMcpServer: return "test_mcp_server"
+        case .previewMcpImport: return "preview_mcp_import"
+        case .importMcpServers: return "import_mcp_servers"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
         case .getProjectActivity: return "get_project_activity"
         case .getProjectHistory: return "get_project_history"
         case .postReport: return "post_report"
+        case .listMcpCalls: return "list_mcp_calls"
         case .getReportMedia: return "get_report_media"
         case .getReportThumbnail: return "get_report_thumbnail"
 
@@ -246,6 +261,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "list_devices"
         case .getHostStatus: return "get_host_status"
         case .getHostCapacity: return "get_host_capacity"
+        case .getCostLedger: return "get_cost_ledger"
         case .setDeviceAvailable: return "set_device_available"
         case .setProjectHosts: return "set_project_hosts"
 
@@ -329,12 +345,19 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernight: return "GET"
         case .setOvernight: return "POST"
         case .getOvernightSummary: return "GET"
+        case .listMcpServers: return "GET"
+        case .setMcpServer: return "POST"
+        case .deleteMcpServer: return "POST"
+        case .testMcpServer: return "POST"
+        case .previewMcpImport: return "POST"
+        case .importMcpServers: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
         case .getProjectActivity: return "GET"
         case .getProjectHistory: return "GET"
         case .postReport: return "POST"
+        case .listMcpCalls: return "GET"
         case .getReportMedia: return "GET"
         case .getReportThumbnail: return "GET"
 
@@ -380,6 +403,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "GET"
         case .getHostStatus: return "GET"
         case .getHostCapacity: return "GET"
+        case .getCostLedger: return "GET"
         case .setDeviceAvailable: return "POST"
         case .setProjectHosts: return "POST"
 
@@ -464,12 +488,19 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernight: return "/v2/overnight"
         case .setOvernight: return "/v2/overnight"
         case .getOvernightSummary: return "/v2/overnight/summary"
+        case .listMcpServers: return "/v2/mcp-servers"
+        case .setMcpServer: return "/v2/mcp-servers"
+        case .deleteMcpServer: return "/v2/mcp-servers/delete"
+        case .testMcpServer: return "/v2/mcp-servers/test"
+        case .previewMcpImport: return "/v2/mcp-servers/import/preview"
+        case .importMcpServers: return "/v2/mcp-servers/import"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"
         case .getProjectActivity: return "/v2/projects/{project}/activity"
         case .getProjectHistory: return "/v2/projects/{project}/history"
         case .postReport: return "/v2/projects/{project}/reports"
+        case .listMcpCalls: return "/v2/mcp-calls"
         case .getReportMedia: return "/v2/reports/{report}/media"
         case .getReportThumbnail: return "/v2/reports/{report}/thumbnail"
 
@@ -515,6 +546,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "/v2/devices"
         case .getHostStatus: return "/v2/host-status"
         case .getHostCapacity: return "/v2/host-capacity"
+        case .getCostLedger: return "/v2/cost-ledger"
         case .setDeviceAvailable: return "/v2/devices/{device}/available"
         case .setProjectHosts: return "/v2/projects/{project}/hosts"
 

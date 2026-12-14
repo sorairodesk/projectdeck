@@ -8,6 +8,9 @@
 //! 段階ごと（`tiers`）は、`risk_policy` が効く判断待ち（作業用のセッションの権限の確認）だけを数える。
 //! bot の書き込みの承認などは種類ごと（`kinds`）にだけ入る。許可の割合が高い段階には `suggest_auto` を
 //! 立てる（承認率95%超は形骸化の合図）。設定は変えず、変えるかは利用者が決める。
+//!
+//! あわせて、判断パケットの機械チェック（#226、`packets`）で材料が欠けていた割合と、注意の予算（#272、
+//! `budget`）：いま開いている数・いちばん古い待ち・今日答えた数を数える。
 
 use super::*;
 
@@ -73,6 +76,77 @@ fn outcome(item: &AttentionItem) -> Outcome {
         Some(_) if denied => Outcome::Denied,
         Some(_) => Outcome::Approved,
     }
+}
+
+/// 「今日」を決める時間帯の差の上限（秒）。実在する時間帯は UTC±14時間に収まる。
+const UTC_OFFSET_MAX_SECS: i32 = 14 * 3600;
+
+/// `now` を含む日の0時。日の区切りは UTC から `utc_offset_secs` ずらした時間帯で決める（範囲の外は
+/// ±14時間に丸める）。
+pub(crate) fn day_start(now: Timestamp, utc_offset_secs: i32) -> Timestamp {
+    const DAY: i64 = 86_400;
+    let offset = i64::from(utc_offset_secs.clamp(-UTC_OFFSET_MAX_SECS, UTC_OFFSET_MAX_SECS));
+    let local = now.unix_secs() + offset;
+    Timestamp::from_unix_secs(local.div_euclid(DAY) * DAY - offset).unwrap_or(now)
+}
+
+/// 注意の予算（#272）。`items` は開いているものと数えた閉じたもの。
+pub(crate) fn budget(
+    items: &[AttentionItem],
+    generated_at: Timestamp,
+    day_start: Timestamp,
+) -> AttentionBudget {
+    let open: Vec<&AttentionItem> = items
+        .iter()
+        .filter(|item| item.status == AttentionStatus::Open)
+        .collect();
+    let oldest_open_at = open.iter().map(|item| item.created_at).min();
+    let answered_today = items
+        .iter()
+        .filter(|item| matches!(outcome(item), Outcome::Approved | Outcome::Denied))
+        .filter(|item| item.resolved_at.is_some_and(|at| at >= day_start))
+        .count();
+    AttentionBudget {
+        open: u32::try_from(open.len()).unwrap_or(u32::MAX),
+        oldest_open_at,
+        oldest_wait_secs: oldest_open_at
+            .map(|at| u32::try_from(at.secs_until(generated_at).max(0)).unwrap_or(u32::MAX)),
+        answered_today: u32::try_from(answered_today).unwrap_or(u32::MAX),
+        day_start,
+    }
+}
+
+/// 判断パケットの機械チェックの集計（#226）。調べる判断待ちだけを数える。
+fn packet_stats(items: &[AttentionItem]) -> PacketStats {
+    let mut stats = PacketStats {
+        gaps: PacketGap::ALL
+            .into_iter()
+            .map(|gap| PacketGapCount { gap, count: 0 })
+            .collect(),
+        ..PacketStats::default()
+    };
+    for item in items
+        .iter()
+        .filter(|item| crate::attention::packet_checked(item))
+    {
+        stats.checked += 1;
+        let gaps = crate::attention::packet_gaps(item);
+        if !gaps.is_empty() {
+            stats.incomplete += 1;
+        }
+        for gap in gaps {
+            if let Some(count) = stats.gaps.iter_mut().find(|c| c.gap == gap) {
+                count.count += 1;
+            }
+        }
+    }
+    if stats.checked > 0 {
+        stats.incomplete_percent = Some(
+            u32::try_from(u64::from(stats.incomplete) * 100 / u64::from(stats.checked))
+                .unwrap_or(100),
+        );
+    }
+    stats
 }
 
 /// 1つのまとまり（段階か種類）の件数と、判断までの秒数。
@@ -171,12 +245,15 @@ pub(crate) fn count(
                 counts: tally.finish(),
             })
             .collect(),
+        packets: packet_stats(items),
+        budget: None,
     }
 }
 
 impl Service {
-    /// `GET /v2/attention-stats`。出さないセッションの判断待ちは数えない。
-    pub fn attention_stats(&self) -> Result<AttentionStats, ApiError> {
+    /// `GET /v2/attention-stats`。出さないセッションの判断待ちは数えない。`utc_offset_secs` は注意の
+    /// 予算の「今日」を決める時間帯（UTC との差、秒）。
+    pub fn attention_stats(&self, utc_offset_secs: i32) -> Result<AttentionStats, ApiError> {
         let inner = lock(&self.inner);
         let state = inner.store.state()?;
         let hidden = self.hidden_ids(&state);
@@ -207,7 +284,10 @@ impl Service {
                     .as_ref()
                     .is_none_or(|id| !not_work.contains(id))
         };
-        Ok(count(&items, in_tiers, closed_counted, self.clock.now()))
+        let now = self.clock.now();
+        let mut stats = count(&items, in_tiers, closed_counted, now);
+        stats.budget = Some(budget(&items, now, day_start(now, utc_offset_secs)));
+        Ok(stats)
     }
 }
 
@@ -241,6 +321,7 @@ mod tests {
             resolution: None,
             risk,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -440,5 +521,90 @@ mod tests {
         assert_eq!(irreversible.tier, RiskTier::Irreversible);
         assert_eq!(irreversible.counts.approval_percent, Some(95));
         assert!(!irreversible.suggest_auto);
+    }
+
+    #[test]
+    fn day_start_follows_the_offset() {
+        // 2026-12-01T09:30:00Z。
+        let now = Timestamp::parse_rfc3339("2026-12-01T09:30:00Z").unwrap();
+        let utc = Timestamp::parse_rfc3339("2026-12-01T00:00:00Z").unwrap();
+        assert_eq!(day_start(now, 0), utc);
+        // 日本（UTC+9）では 18:30 なので、日本の0時（前日の 15:00Z）から。
+        let jst = Timestamp::parse_rfc3339("2026-11-30T15:00:00Z").unwrap();
+        assert_eq!(day_start(now, 9 * 3600), jst);
+        // 西（UTC-10）では前日の 23:30 なので、前日の0時（11-30T10:00Z）から。
+        let hst = Timestamp::parse_rfc3339("2026-11-30T10:00:00Z").unwrap();
+        assert_eq!(day_start(now, -10 * 3600), hst);
+        // 範囲の外は ±14時間に丸める。
+        assert_eq!(day_start(now, 100 * 3600), day_start(now, 14 * 3600));
+    }
+
+    #[test]
+    fn budget_counts_open_oldest_and_answered_today() {
+        let mut older = item(AttentionKind::Decision, None);
+        older.created_at = at(200);
+        let newer = item(AttentionKind::Permission, Some(RiskTier::Read));
+        let mut items = vec![older, newer];
+        // 今日（2000 から）答えたもの2件、昨日答えたもの1件、今日の自動と期限切れは数えない。
+        for (resolved, answer) in [(2100, allow()), (2500, deny()), (1500, allow())] {
+            let mut done = closed(RiskTier::Read, AttentionStatus::Answered, answer, 0);
+            done.resolved_at = Some(at(resolved));
+            items.push(done);
+        }
+        let mut auto = closed(RiskTier::Read, AttentionStatus::Answered, allow(), 0);
+        auto.by_policy = Some(true);
+        auto.resolved_at = Some(at(2200));
+        items.push(auto);
+        let mut expired = closed(RiskTier::Read, AttentionStatus::Answered, deny(), 0);
+        expired.resolution = Some(AttentionResolution::Expired);
+        expired.resolved_at = Some(at(2300));
+        items.push(expired);
+
+        let budget = budget(&items, at(5000), at(2000));
+        assert_eq!(budget.open, 2);
+        assert_eq!(budget.oldest_open_at, Some(at(200)));
+        assert_eq!(budget.oldest_wait_secs, Some(4800));
+        assert_eq!(budget.answered_today, 2);
+        assert_eq!(budget.day_start, at(2000));
+
+        let empty = super::budget(&[], at(5000), at(2000));
+        assert_eq!((empty.open, empty.oldest_open_at), (0, None));
+        assert_eq!(empty.oldest_wait_secs, None);
+    }
+
+    #[test]
+    fn packets_count_incomplete_asks_only() {
+        let ask = |id: &str, premise: Option<&str>, recommended: Option<u32>| {
+            let mut item = item(AttentionKind::Decision, None);
+            item.id = AttentionId(id.into());
+            item.options = vec!["A".into(), "B".into()];
+            item.premise = premise.map(Into::into);
+            item.recommended = recommended;
+            item
+        };
+        let items = vec![
+            ask("dot-ask:p:1", Some("x=1"), Some(0)),
+            ask("dot-ask:p:2", None, Some(0)),
+            ask("cloud-ask:t:3", None, None),
+            ask("cloud-ask:t:4", Some("x=1"), Some(1)),
+            // Deck が組み立てる判断待ちと権限の確認は数えない。
+            ask("dot-go:p:5", None, None),
+            item(AttentionKind::Permission, Some(RiskTier::Read)),
+        ];
+        let stats = count(&items, |_| true, 0, at(5000));
+        let packets = stats.packets;
+        assert_eq!(packets.checked, 4);
+        assert_eq!(packets.incomplete, 2);
+        assert_eq!(packets.incomplete_percent, Some(50));
+        let gap = |gap: PacketGap| packets.gaps.iter().find(|c| c.gap == gap).unwrap().count;
+        assert_eq!(gap(PacketGap::Premise), 2);
+        assert_eq!(gap(PacketGap::Recommendation), 1);
+        assert_eq!(gap(PacketGap::Options), 0);
+        assert_eq!(gap(PacketGap::Deadline), 0);
+        assert_eq!(stats.budget, None);
+
+        let none = count(&[], |_| true, 0, at(5000)).packets;
+        assert_eq!((none.checked, none.incomplete_percent), (0, None));
+        assert_eq!(none.gaps.len(), PacketGap::ALL.len());
     }
 }

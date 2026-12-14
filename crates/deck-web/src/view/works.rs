@@ -1,6 +1,6 @@
 //! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
 
-use deck_api::{Column, ProjectId, TrackId};
+use deck_api::{Column, MeasurementTarget, ProjectId, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -17,6 +17,7 @@ use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
 use crate::view::idea_swipe::IdeaSwipeEntry;
 use crate::view::idea_triage::IdeaTriagePanel;
+use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
 use crate::view::minute;
 use crate::view::outside_issues::OutsideIssueBand;
@@ -32,6 +33,8 @@ use crate::view::unread::{self, NewDot};
 #[component]
 pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
+    // カードの「計測の契約」の札と、作業の詳細の欄が使う一覧（#205）。
+    MeasurementIndex::provide();
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
@@ -621,6 +624,8 @@ fn TrackCardView(
                     view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
                 })}
             })}
+            // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
+            <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
             {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
             {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
@@ -722,11 +727,46 @@ fn TrackCardView(
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
                     <TrackModelPanel track=id.clone() model=model />
+                    <TrackCostPanel track=id.clone() />
+                    <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
                     // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                     {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
                     <MoveButtons id=id column=column />
                 </div>
             </div>
         </li>
+    }
+}
+
+/// 作業の詳細の「費用（直近7日）」（#229 の③）。開いたときに費用の台帳を読み、この Track の行を出す。
+/// 看板のカードには出さない。
+#[component]
+fn TrackCostPanel(track: String) -> impl IntoView {
+    let line = RwSignal::new(None::<String>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || line.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            let text = match client::fetch_cost_ledger().await {
+                Ok(ledger) => crate::cost_ledger::track_cost_line(
+                    &ledger,
+                    &track.get_value(),
+                    utc_offset_secs(),
+                ),
+                Err(failed) => format!("費用の台帳を取得できません：{failed}"),
+            };
+            line.try_set(Some(text));
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-cost" data-ui-key=key on:toggle=open>
+            <summary>"費用（直近7日）"</summary>
+            <p class="weak">{move || line.get().unwrap_or_else(|| "読み込み中…".to_owned())}</p>
+            <p class="hint">"Claude Code がターンごとに出す API の単価での目安。サブスクリプションの請求とは一致しない"</p>
+        </details>
     }
 }

@@ -76,7 +76,7 @@ pub fn SessionTraceView(
         <div class="trace-view" data-ui="session-trace">
             <div class="trace-head">
                 <p class="hint">
-                    "ターンごとに、LLM の呼び出しとツールの実行を、かかった長さの横棒で並べます。サブエージェントの呼び出しは、呼んだツールの下に出ます。権限の確認で待った分は、棒の中の薄い部分です。"
+                    "ターンごとに、LLM の呼び出しとツールの実行を、かかった長さの横棒で並べます。サブエージェントの呼び出しは、呼んだツールの下に出ます。権限の確認で待った分は、棒の中の薄い部分です。Claude Code から細かい記録が届いた呼び出しには、最初の応答までの時間、再試行の回数、失敗の種類、待ちと実際に動いた長さの内訳も出します。"
                 </p>
                 <button type="button" disabled=move || loading.get() on:click=move |_| load()>
                     "取り直す"
@@ -178,6 +178,7 @@ fn row_view(row: TraceRow) -> impl IntoView {
         wait,
         duration,
         detail,
+        more,
     } = row;
     let indent = format!("--trace-depth: {depth}");
     let bar = format!("left: {left:.2}%; width: {width:.2}%");
@@ -196,6 +197,10 @@ fn row_view(row: TraceRow) -> impl IntoView {
                 </div>
             </div>
             {detail.map(|text| view! { <p class="trace-detail">{text}</p> })}
+            {more
+                .into_iter()
+                .map(|text| view! { <p class="trace-detail" data-ui="trace-more">{text}</p> })
+                .collect_view()}
         </li>
     }
 }

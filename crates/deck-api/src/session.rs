@@ -227,6 +227,32 @@ pub struct SessionResponse {
     /// 足す前の版で起動したセッションでは空（省く）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_configs: Vec<AgentConfigUse>,
+    /// 起動したときの実行役と主な設定（出所の記録、#225）。起動の古い順で、前と変わったときだけ
+    /// 足す。この記録を足す前の版で起動したセッションでは空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launches: Vec<LaunchStamp>,
+}
+
+/// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
+/// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
+/// 中身は持たない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LaunchStamp {
+    /// 実行役の名前（`claude_code` など）。
+    pub executor: String,
+    /// 起動に渡したモデル（別名のこともある。実際に解いたモデルは `AgentSession::model`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// 起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ
+    /// （SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。
+    pub settings_hash: String,
+    /// この設定で起動した時刻。
+    pub at: Timestamp,
 }
 
 /// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の

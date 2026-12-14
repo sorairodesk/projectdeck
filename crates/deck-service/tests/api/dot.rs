@@ -183,6 +183,11 @@ async fn sending_to_a_dot_wakes_an_opus_session_with_read_only_tools() {
         Some(sent.session.clone())
     );
     assert_eq!(h.dot("global").await.sessions[0].session, sent.session);
+    // 統括 dot の起動も記録に残る（#225）。
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{}", sent.session)).await).await;
+    assert_eq!(shown.launches.len(), 1, "{:?}", shown.launches);
+    assert_eq!(shown.launches[0].executor, "claude_code");
+    assert_eq!(shown.launches[0].model.as_deref(), Some("opus"));
 
     // セッションの窓口からは、定期整理に割り込めないので送れない。
     let direct = format!("/v2/sessions/{}/messages", sent.session);
@@ -3748,6 +3753,65 @@ async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
     assert_eq!(todo_notices(&h).len(), 2);
 }
 
+/// 企画 p の dot の質問として、開いた判断待ちを `n` 件出す。
+fn open_dot_asks(h: &Harness, n: usize) -> Vec<AttentionId> {
+    let items: Vec<AttentionItem> = (0..n)
+        .map(|i| {
+            attention(
+                &format!("dot-ask:project-p:held{i}"),
+                AttentionKind::Question,
+            )
+        })
+        .collect();
+    let ids = items.iter().map(|item| item.id.clone()).collect();
+    h.emit(items.into_iter().map(DeckEvent::AttentionOpened).collect());
+    ids
+}
+
+#[tokio::test]
+async fn many_open_asks_hold_the_todo_notice_until_they_drop_below_the_limit() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let ids = open_dot_asks(&h, 10);
+
+    // 10件に届いたら、Todo の Track は知らせず、止めた理由と戻る条件を1回だけ知らせる。
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("判断待ちが 10 件"), "{}", sent[0]);
+    assert!(sent[0].contains("10 件を下回れば"), "{}", sent[0]);
+    assert!(!sent[0].contains("Track が 2 件あります"), "{}", sent[0]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1, "止めている間は知らせ直さない");
+
+    // 1件答えて9件になったら戻し、戻したことを頭に書いて Todo の Track を知らせる。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: ids[0].clone(),
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("9 件に減った"), "{}", sent[1]);
+    assert!(sent[1].contains("Track が 2 件あります"), "{}", sent[1]);
+}
+
 #[tokio::test]
 async fn a_todo_track_the_dot_never_starts_is_noticed_again_then_reported_and_closed() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
@@ -4286,7 +4350,7 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
         "ask_user",
         serde_json::json!({
             "question": "外に送りますか", "options": ["送る", "送らない"], "recommended": 0,
-            "reversible": false,
+            "reversible": false, "rollback": "送った相手に取り消しの連絡をする",
         }),
     )
     .await;
@@ -4360,15 +4424,14 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
 async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let ask = async |reversible: bool, recommended: u32| {
-        let asked = written(
-            &app,
-            "ask_user",
-            serde_json::json!({
-                "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"],
-                "recommended": recommended, "reversible": reversible,
-            }),
-        )
-        .await;
+        let mut arguments = serde_json::json!({
+            "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"],
+            "recommended": recommended, "reversible": reversible,
+        });
+        if !reversible {
+            arguments["rollback"] = "書き直しの PR を出す".into();
+        }
+        let asked = written(&app, "ask_user", arguments).await;
         asked_id(&asked)
     };
     let first = ask(true, 0).await;
@@ -4555,4 +4618,112 @@ fn converge_notices(h: &Harness) -> Vec<String> {
         .into_iter()
         .filter(|text| text.contains("作業の終わりの確かめ"))
         .collect()
+}
+
+/// #268：bot が `ask_user` に可逆性を付ける。欠けのあるものは問いを出さずに断り、付けたものは判断待ちに
+/// 残る。戻し方を変えたら出し直す。
+#[tokio::test]
+async fn asks_carry_how_to_undo_and_refuse_without_it() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let base = || {
+        serde_json::json!({
+            "question": "どちらで本番に出しますか", "options": ["今出す", "明日出す"], "recommended": 1,
+        })
+    };
+    // 欠けや食い違いは断る（問いは開かない）。
+    for (extra, expected) in [
+        (serde_json::json!({ "reversible": false }), "戻し方なし"),
+        (
+            serde_json::json!({ "reversibility": "windowed", "rollback": "切り替え前の版に戻す" }),
+            "戻せる期限なし",
+        ),
+        (
+            serde_json::json!({ "reversibility": "instant", "rollback_until_minutes": 60 }),
+            "期限つきでないのに期限がある",
+        ),
+        (
+            serde_json::json!({ "reversibility": "irreversible", "reversible": true }),
+            "食い違っている",
+        ),
+        (
+            serde_json::json!({ "rollback": "戻す" }),
+            "reversibility と一緒に使う",
+        ),
+    ] {
+        let mut arguments = base();
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let (is_error, text) = tool(&app, "project-p", "ask_user", arguments).await;
+        assert!(is_error, "{extra}: {text}");
+        assert!(text.contains(expected), "{extra}: {text}");
+    }
+    assert!(
+        !h.state()
+            .await
+            .attention
+            .iter()
+            .any(|a| a.ask.starts_with("どちらで本番に出しますか")),
+        "断った問いは開かない"
+    );
+
+    // 期限つきで戻せる判断は、戻し方と期限が残り、おやすみモードの印は「やり直せる」になる。
+    let mut arguments = base();
+    arguments["reversibility"] = "windowed".into();
+    arguments["rollback"] = "`deckctl switch` で前の版へ戻す".into();
+    arguments["rollback_until_minutes"] = 120.into();
+    let windowed = asked_id(&written(&app, "ask_user", arguments.clone()).await);
+    let item = |state: &StateSnapshot, id: &AttentionId| {
+        state
+            .attention
+            .iter()
+            .find(|a| &a.id == id)
+            .unwrap()
+            .clone()
+    };
+    let state = h.state().await;
+    let opened = item(&state, &windowed);
+    let reversal = opened.reversal.clone().unwrap();
+    assert_eq!(reversal.reversibility, Reversibility::Windowed);
+    assert_eq!(
+        reversal.how.as_deref(),
+        Some("`deckctl switch` で前の版へ戻す")
+    );
+    assert_eq!(
+        reversal.until.unwrap().unix_secs() - opened.created_at.unix_secs(),
+        120 * 60
+    );
+    assert_eq!(opened.risk, Some(RiskTier::ReversibleWrite));
+    // 同じ問いは増やさない。戻し方を変えたら出し直す。
+    assert_eq!(
+        asked_id(&written(&app, "ask_user", arguments.clone()).await),
+        windowed
+    );
+    arguments["rollback"] = "前の版のフォルダへ入口を向け直す".into();
+    let again = asked_id(&written(&app, "ask_user", arguments).await);
+    assert_ne!(again, windowed, "戻し方を変えたら出し直す");
+
+    // 戻せない判断は、被害を小さくする手順と一緒に出せ、段階は irreversible になる。
+    let mut arguments = base();
+    arguments["question"] = "利用者に知らせを送りますか".into();
+    arguments["reversibility"] = "irreversible".into();
+    arguments["rollback"] = "訂正の知らせを送る".into();
+    let irreversible = asked_id(&written(&app, "ask_user", arguments).await);
+    let opened = item(&h.state().await, &irreversible);
+    assert_eq!(opened.risk, Some(RiskTier::Irreversible));
+    assert_eq!(
+        opened.reversal.unwrap().reversibility,
+        Reversibility::Irreversible
+    );
+
+    // 印だけ（reversible: true）は「すぐ戻せる」として残す。
+    let mut arguments = base();
+    arguments["question"] = "見出しはどちらにしますか".into();
+    arguments["reversible"] = true.into();
+    let marked = asked_id(&written(&app, "ask_user", arguments).await);
+    let opened = item(&h.state().await, &marked);
+    assert_eq!(
+        opened.reversal.unwrap().reversibility,
+        Reversibility::Instant
+    );
 }

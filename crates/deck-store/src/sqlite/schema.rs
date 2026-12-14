@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -843,6 +843,29 @@ CREATE TABLE trace_span_details (
     PRIMARY KEY (session, span_id)
 );
 CREATE INDEX trace_span_details_by_received ON trace_span_details(received_ms);
+";
+
+/// #225: セッションを起動したときの実行役と主な設定（出所の記録）。表を足すだけで、前の版は知らずに
+/// 無視する。前の版で起動したセッションは行を持たない。設定は値でなくハッシュで持つ（秘密を入れない）。
+const V35: &str = "
+CREATE TABLE session_launches (
+    session TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    executor TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    permission_mode TEXT,
+    settings_hash TEXT NOT NULL
+);
+CREATE INDEX session_launches_by_session ON session_launches(session);
+";
+
+/// #268: 判断待ちの戻せるか・戻し方・戻せる期限（`deck_api::ReversalPlan`）。NULL を許す列を足すだけで、
+/// 前の版は知らずに無視し、既存の判断待ちは印なし（`reversibility` が NULL なら持たない）になる。
+const V36: &str = "
+ALTER TABLE attention ADD COLUMN reversibility TEXT;
+ALTER TABLE attention ADD COLUMN reversal_how TEXT;
+ALTER TABLE attention ADD COLUMN reversal_until INTEGER;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

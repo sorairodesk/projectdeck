@@ -27,5 +27,15 @@ pub(super) fn dispatch(
         SettingsRoute::GetOvernight => json(service.overnight()),
         SettingsRoute::SetOvernight => json(service.set_overnight(body(headers, payload)?)?),
         SettingsRoute::GetOvernightSummary => json(service.overnight_summary()?),
+        SettingsRoute::ListMcpServers => json(service.mcp_servers()),
+        SettingsRoute::SetMcpServer => json(service.set_mcp_server(body(headers, payload)?)?),
+        SettingsRoute::DeleteMcpServer => json(service.delete_mcp_server(body(headers, payload)?)?),
+        SettingsRoute::TestMcpServer => json(service.test_mcp_server(body(headers, payload)?)?),
+        SettingsRoute::PreviewMcpImport => {
+            json(service.preview_mcp_import(body(headers, payload)?)?)
+        }
+        SettingsRoute::ImportMcpServers => {
+            json(service.import_mcp_servers(body(headers, payload)?)?)
+        }
     }
 }

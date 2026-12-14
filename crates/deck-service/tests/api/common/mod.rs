@@ -80,6 +80,10 @@ impl TestRuntime {
 }
 
 impl AgentRuntime for TestRuntime {
+    fn executor_name(&self) -> &'static str {
+        deck_agent::ClaudeCodeExecutor::NAME
+    }
+
     fn live_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().fake.live_sessions()
     }
@@ -350,6 +354,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     }
 }
