@@ -1,12 +1,12 @@
-//! 見た目（配色 #168、文字の大きさ・コードのフォント #265）の、この端末の設定の欄。決め事は
+//! 見た目（配色 #168、文字の大きさ・コードのフォント #265、表示の密度 #238）の、この端末の設定の欄。決め事は
 //! [`crate::theme`]。
 
 use leptos::prelude::*;
 
 use crate::browser;
-use crate::theme::{self, CodeFont, TextSize, ThemeChoice};
+use crate::theme::{self, CodeFont, Density, TextSize, ThemeChoice};
 
-/// 「この端末の設定」に置く、配色・文字の大きさ・コードのフォントの選び方。選ぶとすぐに当たり、
+/// 「この端末の設定」に置く、配色・文字の大きさ・コードのフォント・表示の密度の選び方。選ぶとすぐに当たり、
 /// この端末にだけ残る。
 #[component]
 pub fn ThemeSwitch() -> impl IntoView {
@@ -32,6 +32,14 @@ pub fn ThemeSwitch() -> impl IntoView {
         if let Some(picked) = CodeFont::ALL.into_iter().find(|f| f.to_stored() == value) {
             browser::store_code_font(picked);
             let _ = font.try_set(picked);
+        }
+    };
+    let density = RwSignal::new(browser::stored_density());
+    let pick_density = move |ev| {
+        let value = event_target_value(&ev);
+        if let Some(picked) = Density::ALL.into_iter().find(|d| d.to_stored() == value) {
+            browser::store_density(picked);
+            let _ = density.try_set(picked);
         }
     };
     view! {
@@ -83,6 +91,24 @@ pub fn ThemeSwitch() -> impl IntoView {
                             <option
                                 value=option.to_stored()
                                 selected=move || font.try_get() == Some(option)
+                            >
+                                {option.label()}
+                            </option>
+                        }
+                    })
+                    .collect_view()}
+            </select>
+        </p>
+        <p class="menu-line">
+            <span>"表示の密度"</span>
+            <select aria-label="表示の密度" on:change=pick_density>
+                {Density::ALL
+                    .into_iter()
+                    .map(|option| {
+                        view! {
+                            <option
+                                value=option.to_stored()
+                                selected=move || density.try_get() == Some(option)
                             >
                                 {option.label()}
                             </option>

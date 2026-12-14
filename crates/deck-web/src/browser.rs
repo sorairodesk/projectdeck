@@ -134,6 +134,16 @@ pub fn store_code_font(font: theme::CodeFont) {
     store_look(theme::CODE_FONT_KEY, font.to_stored());
 }
 
+/// この端末の表示の密度（#238）。保存が無ければ標準。
+pub fn stored_density() -> theme::Density {
+    theme::Density::from_storage(stored_look(theme::DENSITY_KEY).as_deref())
+}
+
+/// 表示の密度を保存し、画面に当てる。
+pub fn store_density(density: theme::Density) {
+    store_look(theme::DENSITY_KEY, density.to_stored());
+}
+
 fn stored_look(key: &str) -> Option<String> {
     storage().and_then(|storage| storage.get_item(key).ok().flatten())
 }
