@@ -50,7 +50,7 @@ impl Sum {
 }
 
 /// ドルを 100万分の1ドルの整数に直す。負の値や数でない値（壊れた記録）は 0 にする。
-fn micro_usd(cost_usd: f64) -> i64 {
+pub(super) fn micro_usd(cost_usd: f64) -> i64 {
     if cost_usd.is_finite() && cost_usd > 0.0 {
         // f64 から i64 へは、範囲を超えると端に寄るので、壊れた大きな値でも落ちない。
         (cost_usd * 1_000_000.0).round() as i64

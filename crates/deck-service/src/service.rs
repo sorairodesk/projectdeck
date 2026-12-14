@@ -94,6 +94,7 @@ mod reports;
 mod restart_permission;
 mod restart_record;
 mod revive;
+mod run_outcomes;
 mod said;
 mod search_log;
 mod send_queue;
@@ -297,6 +298,8 @@ pub struct Service {
     incidents: Mutex<merge_queue::Incidents>,
     /// レビューの当たり外れの記録（`merge_queue/review_findings.rs`、#249）。
     review_findings: Mutex<merge_queue::ReviewFindings>,
+    /// 実績の台帳（`run_outcomes.rs`、#247）。`inner` を持ったまま取る。
+    run_outcomes: Mutex<run_outcomes::RunOutcomes>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
@@ -713,7 +716,8 @@ impl Service {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| deps.reports_dir.clone());
-        let rev = deps.store.state()?.rev;
+        let at_start = deps.store.state()?;
+        let rev = at_start.rev;
         let status = |source| SourceStatus {
             source,
             state: FetchState::NotFetched,
@@ -816,6 +820,11 @@ impl Service {
             )),
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
+            )),
+            run_outcomes: Mutex::new(run_outcomes::RunOutcomes::open(
+                data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
+                &at_start,
+                started,
             )),
             search_log: Mutex::new(search_log::SearchLog::open(
                 data_dir.join(search_log::SEARCH_LOG_FILE),
@@ -1059,7 +1068,17 @@ impl Service {
         }
         let since = Rev(rev.0 - count as i64);
         if let EventsSince::Events(events) = inner.store.events_since(since, count as u32)? {
-            let hidden = self.hidden_ids(&inner.store.state()?);
+            // Track の決着と戻しを実績の台帳に書く（#247）。
+            let tracks: Vec<&Track> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    DeckEvent::TrackUpdated(track) => Some(track),
+                    _ => None,
+                })
+                .collect();
+            let state = inner.store.state()?;
+            self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
                     continue;
