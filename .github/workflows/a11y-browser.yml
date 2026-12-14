@@ -9,6 +9,7 @@ name: A11y browser
 # WASM を作り、見本のデータの #/ が描けるまでの時間と、最初に読む量を表にして実行の要約に出す。
 # 数を出すだけで、遅くても失敗にしない。本番の画面から集めた実測（#243、#/perf）と並べて見る。
 # axe と同じビルドで、判断・スレッドへの返信・看板をキーボードだけで通せるかも見る（keyboard.mjs）。
+# 同じ流れで、焦点の止まった所ごとの読み上げ（役割・名前・状態）も確かめる（a11y-speech-baseline.txt、#220）。
 # 見本のデータ（--sample）の見本のサーバーを別に立てる。結果は実行の要約に表で出す。
 # startup の job は、本番と同じビルドで遅れて読む画面を直接開き、分けた部品が読めて描けるかも見る（lazy.mjs）。
 # 本番と同じく wasm-opt（binaryen）をかけるので、build.sh を変えた PR でも回す。
@@ -19,6 +20,7 @@ on:
       - crates/deck-web/a11y-browser/**
       - crates/deck-web/a11y-browser-baseline.txt
       - crates/deck-web/a11y-keyboard-baseline.txt
+      - crates/deck-web/a11y-speech-baseline.txt
       - crates/deck-web/build.sh
       - .github/workflows/a11y-browser.yml
   push:
@@ -97,6 +99,7 @@ jobs:
           path: |
             crates/deck-web/a11y-browser/report.txt
             crates/deck-web/a11y-browser/keyboard.txt
+            crates/deck-web/a11y-browser/speech.txt
           if-no-files-found: ignore
 
   startup:
