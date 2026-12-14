@@ -1,6 +1,6 @@
 //! 週ごとの振り返り（#230 の最初の段、[`deck_api::weekly_review_paths`]）。
 //!
-//! 呼ばれたときに、今の記録から1週間分を集める。何も書かない。
+//! 呼ばれたときに、今の記録から1週間分を集める。書くのは、その週の写し（[`snapshots`]）だけ。
 //!
 //! - 判断：閉じた判断待ちのうち、期間の中で閉じたもの（権限の確認を除く）。閉じた判断待ちは新しい方から
 //!   [`super::MAX_PAGE`] 件までしか読まないので、多い週は古い方が欠ける。
@@ -11,6 +11,7 @@
 //! - 費用：稼働状況と同じ Claude の使った量（#526）。数える範囲は稼働状況のまま（今は直近3日）。
 //! - 時間の使い方：Track ごとの列にいた時間と判断待ちが開いていた時間（#254、[`super::time_use`]）。
 //!   同じ行を期間を決めて読む口が `GET /v2/time-use`（[`Service::time_use`]、#254 の②）。
+//! - 前の週から：前の週の写しに残っていたものの、今の状態（[`snapshots`]、#230 の次の段）。
 
 use std::collections::HashMap;
 
@@ -20,6 +21,8 @@ use serde::Deserialize;
 
 use super::{MAX_PAGE, Service, invalid, lock};
 use crate::attention;
+
+mod snapshots;
 
 const DAY_SECS: i64 = 24 * 60 * 60;
 /// 画面に出す理由の長さの上限（文字数）。
@@ -40,7 +43,7 @@ impl Service {
         let since = Timestamp::from_unix_secs(until.unix_secs() - i64::from(days) * DAY_SECS)
             .ok_or_else(|| invalid("期間の始まりを計算できません"))?;
         let project = query.project.clone();
-        let (state, closed) = {
+        let (state, closed_all) = {
             let inner = lock(&self.inner);
             let state = inner.store.state()?;
             let closed = inner.store.closed_attention(MAX_PAGE)?;
@@ -54,14 +57,14 @@ impl Service {
         };
         let in_project = |p: &Option<ProjectId>| project.is_none() || p == &project;
 
-        let mut decisions: Vec<WeeklyDecision> = closed
-            .into_iter()
+        let mut decisions: Vec<WeeklyDecision> = closed_all
+            .iter()
             .filter(|item| shown(item))
             .filter(|item| {
                 item.resolved_at
                     .is_some_and(|at| at >= since && at <= until)
             })
-            .map(|item| decision(item, &projects))
+            .map(|item| decision(item.clone(), &projects))
             .filter(|d| in_project(&d.project))
             .collect();
         decisions.sort_by_key(|d| std::cmp::Reverse(d.resolved_at));
@@ -91,7 +94,7 @@ impl Service {
 
         let time_use = self.weekly_time_use(&state, since, until, project.as_ref())?;
 
-        Ok(WeeklyReview {
+        let mut review = WeeklyReview {
             since,
             until,
             project,
@@ -103,7 +106,20 @@ impl Service {
             incidents_error,
             cost,
             time_use,
-        })
+            follow_up: None,
+        };
+        if let Some(file) = self.weekly_reviews_file() {
+            let now = snapshots::Now::new(&state, &closed_all, &review.tracks_stalled);
+            review.follow_up =
+                snapshots::follow_up_and_save(&file, snapshots::Snapshot::of(&review, days), &now);
+        }
+        Ok(review)
+    }
+
+    /// 週の振り返りの写しの置き場（失敗の記録と同じデータの置き場）。記録を持たないときは残さない。
+    fn weekly_reviews_file(&self) -> Option<std::path::PathBuf> {
+        let incidents = lock(&self.incidents);
+        Some(snapshots::file_in(incidents.file()?.parent()?))
     }
 
     /// Track ごとの時間の使い方（`GET /v2/time-use`、#254 の②）。週の振り返りと同じ行を、期間を決めて
