@@ -30,10 +30,55 @@
 .work-restart { min-width: 0; font-size: var(--text-note); color: var(--ink-muted); overflow-wrap: anywhere; }
 .works-center .work-card.stalled { border-color: var(--warn-line); }
 .work-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.work-more { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .works-center .entries { padding-top: var(--space-3); }
+
+/* 看板のカードの大きさは全部同じにする（見比べやすくするため）。中身は題2行・札1行・ほかの行は1行ずつで、
+   はみ出した分は省く。全部は作業の詳細の欄（「重なりと順番」など）と、行に付けた title で見る。
+   高さは文字の大きさの設定に合わせて em で決める（題2行＋札1行＋bot の様子と待ちの行が数行） */
+.works-center .work-body { height: 14em; overflow: hidden; }
+/* 省くときに大事な行が残るよう、並びを決める：題、札、bot の様子、待ち・前・後、区画と重なり、付け札 */
+.works-center .work-title-row { order: 0; }
+.works-center .work-chips { order: 1; }
+.works-center .work-status, .works-center .work-pulse, .works-center .work-restart { order: 2; }
+.works-center .work-body > .work-row, .works-center [data-ui="order-line"] { order: 3; }
+.works-center .lane-row, .works-center [data-ui="lane-overlap"], .works-center .lane-parallel { order: 4; }
+.works-center .work-tags { order: 5; }
+.works-center .work-body > .work-row { min-height: 0; }
+.works-center [data-ui="lane-overlap"] { align-self: flex-start; flex: none; }
+.works-center .work-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.works-center .work-chips,
+.works-center .work-tags,
+.works-center .lane-row { flex-wrap: nowrap; overflow: hidden; }
+.works-center .work-chips > *,
+.works-center .lane-row > * { flex: none; }
+.works-center .work-tags, .works-center .work-tags .tags { flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
+.works-center .work-status,
+.works-center .work-pulse,
+.works-center .work-restart,
+.works-center .lane-parallel { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+.works-center .work-status { display: flex; }
+
+/* 指を乗せたとき（とキーボードで中に入ったとき）だけ、入口と操作をカードの下に重ねて出す。カードの
+   大きさは変えず、下のカードの上に重ねる。触れる端末ではいつも出す（カードの下に並ぶ） */
 @media (hover: hover) {
-  .works-center .work-card:not(:hover):not(:focus-within) .work-tools,
-  .works-center .work-card:not(:hover):not(:focus-within) .entries { display: none; }
+  .works-center .work-card { position: relative; }
+  .works-center .work-card:not(:hover):not(:focus-within) .work-more { display: none; }
+  .works-center .work-card:is(:hover, :focus-within) { z-index: 2; }
+  .works-center .work-more {
+    position: absolute;
+    top: calc(100% - var(--space-3));
+    left: calc(-1 * var(--border-hair));
+    right: calc(-1 * var(--border-hair));
+    max-height: 60vh;
+    overflow: auto;
+    padding: 0 var(--space-5) var(--space-5);
+    background: var(--surface-panel);
+    border: var(--border-hair) solid var(--line-strong);
+    border-top: 0;
+    border-radius: 0 0 var(--radius-card) var(--radius-card);
+    box-shadow: var(--shadow-pop);
+  }
 }
 
 
