@@ -11,7 +11,7 @@
 //! で、開く前に書いていた欄へ差し込む。「判断待ちを順にさばく」では j/k で次・前、1〜9 で答え、u で
 //! 取り消し、Enter でその判断待ちを開く。
 
-use deck_api::{AttentionId, AttentionItem};
+use deck_api::{AttentionId, AttentionItem, SearchSurface};
 use leptos::html::Input;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -21,6 +21,7 @@ use crate::cards::{column_class, column_label};
 use crate::client;
 use crate::palette::{self, Act, Choice, Choices, Entry, Group, Pick};
 use crate::search::{self, KeyAction};
+use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
 use crate::view::quick_reply as quick_replies;
@@ -93,10 +94,18 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     // 開く前に焦点のあった所。閉じたら戻す。
     let before = StoredValue::new_local(None::<web_sys::HtmlElement>);
 
+    // 検索の質の記録（#218）。開いてから閉じるまでのあいだ、打ちながら変わる語を1回の検索にまとめ、
+    // 行を選んだとき・関係のない語に変えたとき・閉じたときに送る。語が空のときの一覧は数えない。
+    let search_log = StoredValue::new(SearchTracker::new(SearchSurface::Palette, None, ""));
+    let picked = move |at: usize| {
+        client::report_search(search_log.try_update_value(|t| t.open(at)).flatten());
+    };
+
     let close = move || {
         if !open.get_untracked() {
             return;
         }
+        client::report_search(search_log.try_update_value(SearchTracker::finish).flatten());
         open.set(false);
         if let Some(element) = before.get_value() {
             let _ = element.focus();
@@ -109,6 +118,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
             .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
         can_insert.set(focused.as_ref().is_some_and(|e| writable_area(e).is_some()));
         before.set_value(focused);
+        search_log.set_value(SearchTracker::new(SearchSurface::Palette, None, ""));
         query.set(String::new());
         selected.set(0);
         mode.set(Mode::Search);
@@ -171,6 +181,19 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
     Effect::new(move |_| {
         groups.track();
         selected.try_set(0);
+    });
+    // 語と出た数が変わったら、記録に見せる（探す段のときだけ）。
+    Effect::new(move |_| {
+        if !open.get() || mode.get() != Mode::Search {
+            return;
+        }
+        let hits = u32::try_from(shown.get()).unwrap_or(u32::MAX);
+        let text = query.get();
+        client::report_search(
+            search_log
+                .try_update_value(|t| t.observe(&text, hits))
+                .flatten(),
+        );
     });
 
     // さばく判断待ち：一覧に出すもの（スヌーズ中を除く）のうち、答えを持っていないもの。
@@ -301,7 +324,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         mode.set(Mode::Triage);
     };
     // 押して選んだ行。`more` は → の印を押したとき（選ぶ先を出す）。跳ぶ行は、リンクのまま跳ぶ。
-    let on_entry = move |(entry, more): (Entry, bool)| match entry.act {
+    let on_entry_act = move |entry: Entry, more: bool| match entry.act {
         Some(act) if more && act.opens_choices() => {
             chosen.set(0);
             mode.set(Mode::Choose(act));
@@ -319,6 +342,13 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         _ => close(),
     };
 
+    let on_entry = move |(entry, more): (Entry, bool)| {
+        if let Some(at) = groups.with_untracked(|g| palette::ordered(g).position(|e| *e == entry)) {
+            picked(at);
+        }
+        on_entry_act(entry, more)
+    };
+
     let search_key = move |ev: &leptos::ev::KeyboardEvent, key: &str| {
         if key == "Escape" {
             ev.prevent_default();
@@ -333,6 +363,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
                 && act.opens_choices()
             {
                 ev.prevent_default();
+                picked(selected.get_untracked());
                 chosen.set(0);
                 mode.set(Mode::Choose(act));
             }
@@ -349,6 +380,7 @@ pub fn CommandPalette(shared: Shared) -> impl IntoView {
         }
         let at = search::step(selected.get_untracked(), len, action);
         if action == KeyAction::Open {
+            picked(at);
             match entry_at(at) {
                 Some(Entry {
                     act: Some(Act::Snippet(item)),

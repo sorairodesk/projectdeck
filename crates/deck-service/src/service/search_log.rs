@@ -186,7 +186,10 @@ impl SearchLog {
                 zero_hits,
                 opened,
                 zero_hit_rate: review_rate(zero_hits, searches),
-                opened_rate: review_rate(opened, searches - zero_hits),
+                opened_rate: surface
+                    .opens()
+                    .then(|| review_rate(opened, searches - zero_hits))
+                    .flatten(),
                 // 偶数個なら下の方（順位は整数で出す）。
                 open_rank_median: ranks.get(ranks.len().saturating_sub(1) / 2).copied(),
             });
@@ -196,7 +199,9 @@ impl SearchLog {
             until,
             surfaces,
             zero_hit_queries: top(lines.iter().filter(|l| l.hits == 0)),
-            unopened_queries: top(lines.iter().filter(|l| l.hits > 0 && l.opened.is_none())),
+            unopened_queries: top(lines
+                .iter()
+                .filter(|l| l.surface.opens() && l.hits > 0 && l.opened.is_none())),
         }
     }
 }
@@ -332,6 +337,32 @@ mod tests {
         let only_vault = log.stats(at(0), now, Some(SearchSurface::Vault));
         assert_eq!(only_vault.surfaces.len(), 1);
         assert!(only_vault.unopened_queries.is_empty());
+    }
+
+    #[test]
+    fn the_terminal_has_no_opened_rate_and_no_unopened_queries() {
+        let mut log = SearchLog::default();
+        let now = at(0);
+        log.record(
+            &[
+                event(SearchSurface::Terminal, "lane", 3, None),
+                event(SearchSurface::Terminal, "zzz", 0, None),
+                event(SearchSurface::Palette, "deck", 2, Some(1)),
+            ],
+            now,
+        )
+        .unwrap();
+        let stats = log.stats(at(0), now, None);
+        let surfaces: Vec<SearchSurface> = stats.surfaces.iter().map(|s| s.surface).collect();
+        assert_eq!(surfaces, [SearchSurface::Palette, SearchSurface::Terminal]);
+        assert_eq!(stats.surfaces[0].opened_rate, Some(100));
+        let terminal = &stats.surfaces[1];
+        assert_eq!(
+            (terminal.zero_hit_rate, terminal.opened_rate),
+            (Some(50), None)
+        );
+        assert!(stats.unopened_queries.is_empty());
+        assert_eq!(stats.zero_hit_queries[0].surface, SearchSurface::Terminal);
     }
 
     #[test]
