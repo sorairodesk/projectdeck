@@ -1071,7 +1071,7 @@ public final class DeckModel {
         }
     }
 
-    static func describe(_ error: Error) -> String {
+    nonisolated static func describe(_ error: Error) -> String {
         guard let error = error as? DeckClientError else { return error.localizedDescription }
         switch error {
         case .offline(let reason): return "サービスに届きません：\(reason)"
