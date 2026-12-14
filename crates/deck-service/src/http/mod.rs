@@ -50,6 +50,7 @@ mod measurement;
 mod merge_queue;
 mod projects;
 mod reports;
+mod run_tally;
 mod search_log;
 mod sessions;
 mod settings;
@@ -171,6 +172,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(renotify_log_routes())
+        .merge(run_tally::routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
