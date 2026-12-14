@@ -9,7 +9,7 @@
 - **送り先：** `--server <URL>` か環境変数 `PROJECT_DECK_URL`。どちらもなければ `http://127.0.0.1:18765`。TLS は入れていないので、同じ PC か tailnet などの信頼できる経路で使います。
 - **API のトークン：** サービスが `api_token_file` を設定しているときは、トークンを書いたファイルの場所を環境変数 `PROJECT_DECK_TOKEN_FILE` に入れます（[セキュリティと信頼の前提](security.md#セキュリティの前提と-api-のトークン)）。
 - **`--json`：** 付けると、人向けの行の代わりに API の型をそのまま（整形した JSON で）出します。型は `crates/deck-api/` にあり、JSON Schema があるものは `schema/api/` にあります。どのコマンドが何を出すかは [`--json` で出る形](#--json-で出る形) の表にまとめました。
-- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`・`queue move`/`remove`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
+- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`・`attention limits set`・`queue move`/`remove`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
 - **終わりの値：** 成功は 0、使い方の誤り（知らないコマンド・足りない引数）は 2、サービスに届かない・API が断った・もう閉じた判断待ちに答えようとした、などは 1。誤りの文は標準エラーに `deck-cli: …` で出ます。
 - **補完：** `deck-cli completion bash` か `deck-cli completion zsh` が補完のスクリプトを出します。`~/.bashrc` に `source <(deck-cli completion bash)` のように書きます。ID と MCP サーバーの名前の補完は、そのときのサービスから一覧を取ります。
 
@@ -19,14 +19,17 @@
 |---|---|
 | 答えていない判断待ちを見て、答える | [`attention list`・`attention answer`](#判断待ちattention) |
 | 判断待ちが溜まりすぎていないか、材料不足の割合 | [`attention stats`](#判断待ちattention) |
+| 企画ごとの判断待ちの上限と1日の目安を見る・決める、いま止めている企画 | [`attention limits`・`attention limits set`](#判断待ちattention) |
 | 看板のカード（Track）の状態、PR と CI | [`track list`・`track show`](#看板のカードtrack) |
 | Track をだれが作り、いつだれが採用したか | [`track provenance`](#看板のカードtrack) |
+| 仕事の種類ごとに、どのモデルが向いていそうか（振り分けの提案） | [`track model-suggestion`](#看板のカードtrack) |
 | 番号や語で Track・Idea・判断待ちを探す | [`search`](#探すsearch) |
 | 思いつきを Idea として残す | [`idea add`](#ideaidea) |
 | 1週間の振り返り | [`weekly`](#週の振り返りweekly) |
 | どの企画・Track・実行役にいくら使ったか | [`cost`](#費用の台帳cost) |
 | 仕事の種類・モデルごとに、作業セッションがどれだけ採用・差し戻しになったか | [`run-tally`](#実績表run-tally) |
 | Track がどの列・判断待ちにどれだけいたか | [`time-use`](#時間の使い方time-use) |
+| 選べるハーネスと、企画ごとにどれを選んでいるか | [`harness`](#ハーネスharness) |
 | Idea・Track に付けた計測の契約を見る・付ける・外す | [`measurement`](#計測の契約measurement) |
 | マージキューの並びと PR の状態を見る・順を変える・外す | [`queue`](#マージキューqueue) |
 | bot やエージェントが MCP の道具をいつ・どう呼んだか | [`mcp-calls`](#mcp-の呼び出しmcp-calls) |
@@ -55,10 +58,15 @@ deck-cli attention answer --id <ID> --allow once            # 権限の確認を
 deck-cli attention answer --id <ID> --deny "本番には触らない" # 権限の確認を拒否
 deck-cli attention answer --id <ID> --dismiss ""            # 答えずに閉じる（権限の確認には使えない）
 deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合
+deck-cli attention limits                                   # 企画ごとの上限と1日の目安、いま止めている企画
+deck-cli attention limits set --project <企画のID> --limit 5 --daily 8  # 上限と目安を決める
+deck-cli attention limits set --project <企画のID> --clear  # 設定を消して既定に戻す
 ```
 
 - 答えは `--choice`・`--text`・`--allow`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
 - `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
+- `attention limits` は `GET /v2/attention-limits`（#272）を読みます。企画ごとの上限（開いている判断待ちがこの数以上なら、新しい作業の始まりを止める。設定のない企画は既定の 10）と1日の目安（今は表示と記録だけ）、いま上限に届いて止めている企画です。
+- `attention limits set` は `POST /v2/attention-limits` に送ります。`--limit` を省くと上限は既定、`--daily` を省くと目安なしで、どちらも 1 以上です。両方を省くと設定が消えるので、うっかり消さないよう、消すときは `--clear` を付けます。ほかの書き込みと同じく `--key` で送り直せます。
 
 ## 看板のカード（Track）
 
@@ -68,9 +76,12 @@ deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と
 deck-cli track list [--project <企画のID>] [--column <列>]  # 列の順に。列は idea todo in_progress preview done all（既定は done 以外）
 deck-cli track show --id <Track の ID>                    # 判断待ちの数、PR と CI、区画、セッション
 deck-cli track provenance --id <Track の ID>              # だれが作ったか、いつだれが採用したか
+deck-cli track model-suggestion --kind implement [--project <企画のID>]  # 振り分けの提案
 ```
 
 `track provenance` だけは `GET /v2/track-provenance?track=…`（#319）を読みます。作った人（利用者・統括 bot・Duet・窓口・Issue から取り込み）と、Idea から上げた記録を古い順に出し、窓口の `adopt_track` で上げたときは承認の文も出します。時刻はこの機械の時間帯です。
+
+`track model-suggestion` は `GET /v2/model-suggestion`（#247 の④）を読みます。種類は implement・research・review・optimize・docs のどれかで、知らない種類はサービスが断ります。おすすめの実行役（実行役・モデル・推論の強さ）と、2番手が上回るかもしれないときの試す候補を、根拠の件数（何件中何件採用）と費用の中央値つきで出し、サービスの根拠の文を添えます。割合は [`run-tally`](#実績表run-tally) と同じく出しません。`--project` を省くと全部の企画の実績から決めます。目安で、Deck はこの提案でモデルを変えません（Track・企画の設定のモデルが先）。
 
 ## 探す（search）
 
@@ -124,6 +135,14 @@ deck-cli time-use [--days 7] [--project <企画のID>]  # 日数は既定 7、�
 ```
 
 `GET /v2/time-use`（#254）を、Track ごとに、着手待ち・作業中・Preview・止まり・ほかの判断待ちにいた時間と、開いた判断待ちの数で出します。行は週の振り返りの「Track ごとの時間の使い方」と同じ形で、並びは API のまま（列にいた時間の長い順）です。仕組みを見直すための数字で、人の評価には使いません。
+
+## ハーネス（harness）
+
+```sh
+deck-cli harness [--project <企画のID>]  # 選べるハーネスと、企画ごとの選択
+```
+
+`GET /v2/harnesses`（#296）を読みます。今選べるハーネス（AI の構成の別リポジトリの `harnesses/` にあるもの。確かめた commit の頭7桁と説明つき）と、企画ごとの選択です。選んだハーネスが今読めない企画は、作業を始めずに判断待ちにするので、そう書きます。`--project` を付けると、その企画の選択だけを出し、選んでいなければ「組み込みのハーネス」と出します。選ぶ・既定に戻す（`POST /v2/project-harness`）のは画面からで、CLI では読むだけです（[ハーネス](harness.md)）。
 
 ## 計測の契約（measurement）
 
@@ -284,15 +303,18 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `attention list` | `AttentionItem` の配列（`schema/api/AttentionItem.schema.json`） | `id`・`kind`・`status`・`ask`・`options`・`recommended`・`created_at`・`deadline`・`risk` |
 | `attention answer` | 答えたあとの `AttentionItem` | 同上（`answer`・`resolved_at` が入る） |
 | `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`closed_counted`・`generated_at` |
+| `attention limits`・`attention limits set` | `AttentionLimits` | `default_hold_limit`・`limits`（`project`・`hold_limit`・`daily_target`・`updated_at`）・`held`（`project`・`open`・`limit`・`since`） |
 | `track list` | `TrackCard` の配列 | `track`・`open_attention`・`pr`・`lane_lock`・`sessions`・`display` |
 | `track show` | `TrackCard` 1つ | 同上 |
 | `track provenance` | `TrackProvenance` | `track`・`created_by`・`created_at`・`adoptions`（`at`・`by`・`approval`） |
+| `track model-suggestion` | `ModelSuggestion` | `kind`・`project`・`recording`・`pick`・`explore`（`executor`・`model`・`effort`・`runs`・`adopted`・`adoption_permille`・`low_permille`・`high_permille`・`median_cost_micro_usd`・`evidence`）・`note` |
 | `idea add`・`idea show` | `Idea`（`schema/api/Idea.schema.json`） | `id`・`text`・`state`・`target`・`issue`・`draft` |
 | `idea list` | `Idea` の配列 | 同上 |
 | `search` | `{ "tracks": [TrackCard], "ideas": [Idea], "attention": [AttentionItem] }` | 見つかったものだけ |
 | `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost`・`time_use` |
 | `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
 | `run-tally` | `RunTallyTable` | `recording`・`rows`（`kind`・`executor`・`model`・`effort`・`runs`・`adopted`・`reverted`・`abandoned`・`failed`・`median_cost_micro_usd`・`median_active_ms`・`thin`） |
+| `harness` | `HarnessesResponse`（`--project` では `selected` をその企画に絞る） | `choices`（`harness`・`commit`・`description`）・`selected`（`project`・`harness`・`updated_at`） |
 | `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`） |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |

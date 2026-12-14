@@ -88,6 +88,18 @@ const COMMANDS: &[Command] = &[
                 options: &["--utc-offset", "--json", "--server"],
             },
             Action {
+                name: "limits",
+                options: &[
+                    "--project",
+                    "--limit",
+                    "--daily",
+                    "--clear",
+                    "--key",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
                 name: "answer",
                 options: &[
                     "--id",
@@ -119,6 +131,10 @@ const COMMANDS: &[Command] = &[
             Action {
                 name: "provenance",
                 options: &["--id", "--json", "--server"],
+            },
+            Action {
+                name: "model-suggestion",
+                options: &["--kind", "--project", "--json", "--server"],
             },
         ],
         options: &[],
@@ -188,6 +204,11 @@ const COMMANDS: &[Command] = &[
         name: "time-use",
         actions: &[],
         options: &["--days", "--project", "--json", "--server"],
+    },
+    Command {
+        name: "harness",
+        actions: &[],
+        options: &["--project", "--json", "--server"],
     },
     Command {
         name: "queue",
@@ -402,6 +423,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--from", "claude-code"),
     ("--renotify-after", "60 120 240 480"),
     ("--renotify-max", "0 1 2 3 4 5"),
+    ("--kind", "implement research review optimize docs"),
 ];
 
 /// bash の補完のスクリプト。
