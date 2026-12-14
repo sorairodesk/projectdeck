@@ -12,6 +12,7 @@ use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::answer::{AnswerPanel, HeldNotices};
 use crate::view::attention::display;
+use crate::view::icons::sidebar_icon;
 use crate::view::parts::ColumnHeading;
 use crate::view::snooze::{self as snoozing, SnoozeControl};
 use crate::view::time::now;
@@ -42,7 +43,12 @@ impl RailState {
     }
 }
 
-/// チャットの画面と右の欄を横に並べる。欄を畳んでいる間は、開くボタンだけを右に置く。
+/// チャットの画面と右の欄を横に並べる。
+///
+/// 欄を畳んでいる間は、右の端に開くための印（記号のボタン1つ）だけを残す。左の欄を畳んだときと
+/// 同じ記号（左右を反転）・同じ大きさにし、開け閉めのボタンも同じ位置（欄の頭）に置く（#638）。
+/// 文字のボタンにしないのは、畳んだのに欄の名前だけがチャットの右上に残り、何のためのものか
+/// 分からなくなるため。
 #[component]
 pub fn WithSideRail(shared: Shared, state: RailState, children: Children) -> impl IntoView {
     view! {
@@ -51,36 +57,46 @@ pub fn WithSideRail(shared: Shared, state: RailState, children: Children) -> imp
             <Show
                 when=move || !state.hidden.get()
                 fallback=move || view! {
-                    <div class="side-rail-closed">
-                        <button
-                            type="button"
-                            class="rail-toggle"
-                            title="全体の流れと判断待ちを右に出す"
-                            data-ui="side-rail-open"
-                            on:click=move |_| state.set_hidden(false)
-                        >
-                            "全体の流れと判断待ち"
-                        </button>
+                    <div class="rail-edge" data-ui="side-rail-edge">
+                        <RailToggle state=state />
                     </div>
                 }
             >
                 <aside class="side-rail" aria-label="全体の流れと判断待ち" data-ui="side-rail">
                     <div class="rail-head">
-                        <button
-                            type="button"
-                            class="rail-toggle"
-                            title="右の欄を畳む"
-                            data-ui="side-rail-close"
-                            on:click=move |_| state.set_hidden(true)
-                        >
-                            "畳む"
-                        </button>
+                        <RailToggle state=state />
                     </div>
                     <RailAttention shared=shared />
                     <RailTimeline shared=shared />
                 </aside>
             </Show>
         </div>
+    }
+}
+
+/// 右の欄の開け閉めのボタン。左の欄の「バーを畳む」と同じ記号を左右反転して使う。
+#[component]
+fn RailToggle(state: RailState) -> impl IntoView {
+    let hidden = state.hidden;
+    let label = move || {
+        if hidden.get() {
+            "全体の流れと判断待ちを開く"
+        } else {
+            "全体の流れと判断待ちを畳む"
+        }
+    };
+    view! {
+        <button
+            type="button"
+            class="icon-button rail-toggle"
+            title=label
+            aria-label=label
+            aria-expanded=move || (!hidden.get()).to_string()
+            data-ui=move || if hidden.get() { "side-rail-open" } else { "side-rail-close" }
+            on:click=move |_| state.set_hidden(!hidden.get_untracked())
+        >
+            {sidebar_icon()}
+        </button>
     }
 }
 

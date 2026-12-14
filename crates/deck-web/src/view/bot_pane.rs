@@ -19,7 +19,6 @@ use crate::view::icons::{close_icon, expand_icon};
 use crate::view::load::{Loaded, load};
 use crate::view::session::PaneScroll;
 use crate::view::thread_list::ThreadList;
-use crate::view::ui_pick::OpenPaneButton;
 use crate::view::unread::{self as reads, NewDot};
 
 /// 欄の上のタブ。
@@ -102,7 +101,6 @@ pub fn BotPane(shared: Shared, project: ProjectId, open: RwSignal<bool>) -> impl
         <aside class="bot-pane" node_ref=aside class:open=move || open.get() aria-label="企画の bot" data-ui="bot-pane">
             <div class="bot-head">
                 <h2 class="bot-title">{move || format!("{} の bot", name.get())}</h2>
-                <OpenPaneButton href=dot.clone() />
                 <a class="icon-button" href=dot title="bot の画面を大きく開く" aria-label="bot の画面を大きく開く">
                     {expand_icon()}
                 </a>

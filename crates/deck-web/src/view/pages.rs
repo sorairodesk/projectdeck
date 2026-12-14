@@ -66,7 +66,7 @@ pub(super) async fn page_view(page: Page, state: PageState) -> AnyView {
         Page::Thread(thread) => thread_page(shared, thread).await,
         Page::Session(session) => session_page(shared, session).await,
         Page::ProjectSettings(project) => settings(shared, project, pick).await,
-        Page::Dot(project) => dot(shared, project).await,
+        Page::Dot(project) => dot(shared, project, pick).await,
         Page::Activity(project) => activity(shared, project).await,
         Page::History(project) => history(shared, project).await,
         Page::Docs(project, track) => docs(shared, project, track).await,
@@ -165,8 +165,8 @@ async fn settings(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
 }
 
 #[cfg_attr(feature = "split", lazy)]
-async fn dot(shared: Shared, project: ProjectId) -> AnyView {
-    view! { <crate::view::dot::DotPage shared=shared project=project /> }.into_any()
+async fn dot(shared: Shared, project: ProjectId, pick: Pick) -> AnyView {
+    view! { <crate::view::dot::DotPage shared=shared project=project pick=pick /> }.into_any()
 }
 
 #[cfg_attr(feature = "split", lazy)]
