@@ -4769,6 +4769,28 @@ async fn create_track_keeps_one_known_kind_as_a_tag() {
     let id = made["track"]["id"].as_str().unwrap().to_string();
     assert_eq!(kinds_of(&h.state().await, &id), ["kind:review"]);
 
+    // 表記の違う種類のタグは、そろえた1つにまとまる。
+    let made = written(
+        &app,
+        "create_track",
+        serde_json::json!({
+            "title": "表記違い",
+            "kind": "Docs",
+            "tags": ["kind: docs ", "KIND:docs", "area:x"],
+        }),
+    )
+    .await;
+    let id = made["track"]["id"].as_str().unwrap().to_string();
+    let state = h.state().await;
+    assert_eq!(kinds_of(&state, &id), ["kind:docs"]);
+    assert!(
+        card_by_id(&state, &id)
+            .track
+            .tags
+            .iter()
+            .any(|tag| tag.0 == "area:x")
+    );
+
     // 種類を付けなければ付かない（言葉から推し量らない）。
     let made = written(
         &app,
@@ -4785,6 +4807,8 @@ async fn create_track_keeps_one_known_kind_as_a_tag() {
         serde_json::json!({ "title": "x", "kind": "fix" }),
         serde_json::json!({ "title": "x", "kind": "" }),
         serde_json::json!({ "title": "x", "tags": ["kind:other"] }),
+        serde_json::json!({ "title": "x", "tags": [" Kind:fix"] }),
+        serde_json::json!({ "title": "x", "kind": "docs", "tags": ["KIND:review"] }),
         serde_json::json!({ "title": "x", "kind": "research", "tags": ["kind:review"] }),
     ] {
         let (is_error, text) = tool(&app, "project-p", "create_track", args.clone()).await;

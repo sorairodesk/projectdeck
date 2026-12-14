@@ -288,7 +288,7 @@ fn tools() -> Value {
                     "title": { "type": "string" },
                     "column": column_schema(),
                     "priority": { "type": "string", "enum": ["p1", "p2", "p3"] },
-                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "タグ。仕事の種類は tags ではなく kind で付ける（kind: のタグも5種類のどれかに限る）" },
                     "links": {
                         "type": "array",
                         "description": "つなぐ Issue・PR（企画のリポジトリのもの。fork から出た PR はつなげない）と書類",

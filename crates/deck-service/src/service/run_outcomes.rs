@@ -73,9 +73,23 @@ pub(crate) fn kind_tag(kind: &str) -> Tag {
     Tag(format!("{KIND_TAG}{kind}"))
 }
 
-/// タグが種類のタグなら、その中身（前後の空白は除く）。
+/// タグが種類のタグ（大文字小文字・前後の空白は問わず `kind:` で始まる）なら、その中身（前後の
+/// 空白は除く。大文字小文字はそのまま）。
 pub(crate) fn tag_kind(tag: &Tag) -> Option<&str> {
-    tag.0.strip_prefix(KIND_TAG).map(str::trim)
+    let trimmed = tag.0.trim();
+    let prefix = trimmed.get(..KIND_TAG.len())?;
+    prefix
+        .eq_ignore_ascii_case(KIND_TAG)
+        .then(|| trimmed[KIND_TAG.len()..].trim())
+}
+
+/// 種類の値が決まった5つのどれかなら、その名前（大文字小文字は問わない）。
+pub(crate) fn known_kind(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    TASK_KINDS
+        .iter()
+        .copied()
+        .find(|kind| kind.eq_ignore_ascii_case(value))
 }
 
 /// 種類が分からないときの値。
@@ -391,7 +405,7 @@ fn kind_of(track: &Track, state: &StoredState) -> String {
     let known = |tags: &[Tag]| -> Option<String> {
         tags.iter()
             .filter_map(tag_kind)
-            .find(|kind| TASK_KINDS.contains(kind))
+            .find_map(known_kind)
             .map(str::to_owned)
     };
     if let Some(kind) = known(&track.tags) {
@@ -898,5 +912,40 @@ mod tests {
             Tag("kind:research".into()),
         ];
         assert_eq!(kind_of(&track, &state), "research");
+        track.tags = vec![Tag(" Kind: Review ".into())];
+        assert_eq!(kind_of(&track, &state), "review", "表記の違いは問わない");
+
+        // Track にタグがなければ、つないだ Issue のラベルを読む。Track のタグが先。
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let state = StoredState {
+            works: vec![WorkSummary {
+                work: WorkRef {
+                    project: ProjectId("p".into()),
+                    repo: repo.clone(),
+                    issue: IssueNumber(5),
+                },
+                title: "t".into(),
+                column: Column::Todo,
+                priority: None,
+                tags: vec![Tag("kind:docs".into())],
+                pr: None,
+                updated_at: None,
+                outside_author: None,
+                triage: None,
+            }],
+            ..StoredState::default()
+        };
+        track.tags = Vec::new();
+        assert_eq!(kind_of(&track, &state), UNKNOWN_KIND, "つないでいない");
+        track.links = vec![TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo, IssueNumber(5))),
+            origin: LinkOrigin::Manual,
+        }];
+        assert_eq!(kind_of(&track, &state), "docs");
+        track.tags = vec![Tag("kind:implement".into())];
+        assert_eq!(kind_of(&track, &state), "implement");
     }
 }
