@@ -481,6 +481,23 @@ fn instructions_teach_choices_and_reporting() {
     }
 }
 
+/// `ask_user` が差し戻す欄（#226）と、差し戻されたら足して出し直すことを指示文が教えている。
+#[test]
+fn instructions_teach_what_ask_user_sends_back() {
+    let instructions = dot_instructions("d", "すべての企画", &[]);
+    for phrase in [
+        "選択肢の問いに `recommended` がないとき",
+        "`reversibility: irreversible`、または `reversible: false`）に `deadline_minutes`",
+        "戻せない判断には `on_timeout: proceed`",
+        "`hold`（待つ）か `cancel`（やめる）",
+        "エラーが名指しした欄を足して出し直して",
+        "応答の `note` で前提がないと知らされます",
+        "`ask_user` の結果の `attention`",
+    ] {
+        assert!(instructions.contains(phrase), "{phrase}");
+    }
+}
+
 #[test]
 fn instructions_tell_the_lanes_before_starting() {
     let instructions = dot_instructions("d", "すべての企画", &[]);
