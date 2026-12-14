@@ -23,6 +23,7 @@
 | 番号や語で Track・Idea・判断待ちを探す | [`search`](#探すsearch) |
 | 思いつきを Idea として残す | [`idea add`](#ideaidea) |
 | 1週間の振り返り | [`weekly`](#週の振り返りweekly) |
+| どの企画・Track・実行役にいくら使ったか | [`cost`](#費用の台帳cost) |
 | 画面が遅くなっていないか | [`perf`](#表示の速さperf) |
 | 検索がどれだけ空振りしているか | [`search-stats`](#検索の記録search-stats) |
 | レビュー担当ごとの的中率と見落とし率 | [`review-scores`](#レビューの採点review-scores) |
@@ -86,6 +87,14 @@ deck-cli weekly [--days 7] [--project <企画のID>]  # 日数は既定 7、上�
 ```
 
 `GET /v2/weekly-review` を、画面と同じ節（決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用）で出します。時刻はこの機械の時間帯です。1つの節は 20 行までで、残りは数だけ出します（全部は `--json`）。
+
+## 費用の台帳（cost）
+
+```sh
+deck-cli cost [--days 7] [--project <企画のID>]  # 日数は既定 7、上限 90
+```
+
+`GET /v2/cost-ledger`（#229）を、合計・企画ごと・Track ごと・実行役（役割とモデル）ごとに出します。金額は API の単価に直した目安で、請求額とは違います。Deck が動かしたセッションだけを数えます。台帳の API には企画で絞る口がないので、`--project` は受け取った台帳を手元で絞ります（合計はその企画の行、Track はその企画のもの）。実行役の行は企画に分かれていないので、絞っても全部の企画の分を出し、見出しにそう書きます。`--json` は絞らずに台帳をそのまま出します。
 
 ## 表示の速さ（perf）
 
@@ -166,6 +175,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `idea list` | `Idea` の配列 | 同上 |
 | `search` | `{ "tracks": [TrackCard], "ideas": [Idea], "attention": [AttentionItem] }` | 見つかったものだけ |
 | `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost` |
+| `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
 | `perf` | `PerfReport` | `generated_at`・`days`・`ops`（目標は入らない） |
 | `export` | サービスの本文そのもの（`DeckExport`） | `format`・`exported_at`・`ideas`・`decisions`・`tracks`・`review_scores`（[中身](export.md#中身)） |
 
