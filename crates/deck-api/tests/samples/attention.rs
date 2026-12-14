@@ -109,6 +109,14 @@ pub fn cases() -> Vec<Case> {
         case("attention_item_incomplete_packet", incomplete_packet()),
         case("attention_stats", stats()),
         case(
+            "reversal_plan_windowed",
+            ReversalPlan {
+                reversibility: Reversibility::Windowed,
+                how: Some("deckctl で前の版に入口を戻す（古い版は残してある）".into()),
+                until: Some(at("2026-12-08T09:30:00Z")),
+            },
+        ),
+        case(
             "resolved_attention_list",
             ResolvedAttentionList {
                 items: vec![decision_attention()],
@@ -123,6 +131,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<AnswerRequest>(),
         schema::<ResolvedAttentionList>(),
         schema::<AttentionStats>(),
+        schema::<ReversalPlan>(),
     ]
 }
 
