@@ -23,6 +23,12 @@ curl -s -H "Authorization: Bearer $(cat <トークンのファイル>)" http://1
 
 `?project=<企画のID>` で企画を絞れます。ない企画は 404 です。
 
+`?conversations=true` で、会話の本文（セッションのやり取り）も入れます。大きくなるので、頼んだときだけです（`deck-cli export` はまだこの指定を持たないので、`curl` で呼びます）。
+
+```bash
+curl -s -H "Authorization: Bearer $(cat <トークンのファイル>)" "http://127.0.0.1:18765/v2/export?conversations=true" > deck-export.json
+```
+
 ## 中身
 
 | 欄 | 中身 |
@@ -35,8 +41,27 @@ curl -s -H "Authorization: Bearer $(cat <トークンのファイル>)" http://1
 | `decisions_truncated` | 閉じた判断待ちが 5000 件を超えて、古いものを書き出さなかったら `true` |
 | `tracks` | しまっていない Track（最初に作った順）。それぞれ `track`（保存した Track そのもの）と `pr`（つないだ PR のうち、開いているものか、いちばん新しいもの） |
 | `review_scores` | レビュー担当ごとの採点表。さかのぼれるだけ（365日）。`GET /v2/review-scores` と同じ形 |
+| `measurements` | Idea・Track に付けた計測の契約（#205）。付けた先（`target`）・契約（`contract`）・決めた時刻（`fixed_at`）。企画を絞ったときは、書き出す Idea・Track の分だけ |
+| `conversations` | `?conversations=true` のときだけ。セッションごとの会話（下の「会話の本文」） |
+| `conversations_truncated` | 会話の発言が全体の上限（2万件）を超えて、書き出さなかった発言があれば `true`（ないときは欄を省く） |
 
 それぞれの欄の形は `deck-api` の型（`DeckExport`・`Idea`・`AttentionItem`・`Track`・`ReviewScores`）のとおりです。今は CLI と手で読むためのもので、Swift の型と JSON Schema は作っていません。
+
+## 会話の本文
+
+`conversations` は、出さないセッションを除いたセッションごとに、次の欄を持ちます（セッションの ID の順）。
+
+| 欄 | 中身 |
+|---|---|
+| `session` | セッションの ID |
+| `project` | 紐づく企画（最初に見つかった紐づけ）。紐づいていなければ省く |
+| `name`・`role`・`started_at` | セッションの名前・役割・始めた時刻（分かるものだけ） |
+| `messages` | 発言（`seq` の昇順）。画面で「全部見る」にしたときと同じく、本文を省かずに入れる。添付の画像の本体は入れない（種類と大きさだけ） |
+| `truncated` | 上限で古い発言を書き出さなかったら `true` |
+
+- **上限：** 1つのセッションで新しいものから 2000 件、全体で 2万件まで。全体の上限を超えたあとのセッションは、発言なしで並びます。
+- **伏字：** 鍵らしい文字列（GitHub のトークンなど）は、保存の前と同じく `[伏字: <種類>]` にしてから入れます（[#228](https://github.com/sorairodesk/projectdeck/issues/228)）。伏字は形の決まった鍵だけを見つけるので、書き出したファイルを外に渡す前には中身を確かめてください。
+- **企画で絞ったとき：** その企画に紐づくセッションだけです。紐づいていないセッションは除きます。
 
 ## 外の正本（GitHub）との対応
 
@@ -48,7 +73,7 @@ Issue・PR の本文と議論は GitHub が正本で、書き出しには入れ�
 
 ## 入れないもの
 
-- **会話の本文**（セッションのやり取り）：鍵らしい文字列を伏字にする仕組み（#546）が入ってから、次の段で足します。
+- **会話の本文**（セッションのやり取り）：`?conversations=true` のときだけ入れます（上の「会話の本文」）。
 - **権限の確認**（`permission` の判断待ち）：数が多く、判断の記録ではないため。答え方の数は `GET /v2/attention-stats` で見られます（[判断待ち](attention.md#判断待ちの答え方の集計get-v2attention-stats)）。
 - **出さないセッションの判断待ち**：ほかの読み出しと同じく除きます。
 - **画面の文言**（判断待ちの `display`）：画面のための表示で、記録ではないため。

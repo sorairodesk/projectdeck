@@ -19,6 +19,7 @@ develop は「merge の前に最新に追いつく」を求めるので、1本 m
 使い方:
   python3 .github/scripts/merge_turn.py <PR の番号>   # その PR が取り込み直してよいか
   python3 .github/scripts/merge_turn.py               # 今の順番を見るだけ
+  python3 .github/scripts/merge_turn.py --update      # 番の PR に「Update branch」を押す（Deck の追いつかせの代わり）
 
 終わりの値（スクリプトから使うとき）:
   0  取り込み直してよい（番が来た・衝突を直す・順番の外）
@@ -26,7 +27,7 @@ develop は「merge の前に最新に追いつく」を求めるので、1本 m
   2  使い方の誤り
   3  GitHub を読めない
 
-読むのは GitHub の REST API だけで（`gh api`）、何も書き換えない。リポジトリは `--repo owner/name`、
+GitHub の REST API（`gh api`）を読むだけで、書くのは `--update` を付けたときの「Update branch」だけ。リポジトリは `--repo owner/name`、
 環境変数 GITHUB_REPOSITORY、git の origin の順に決める。
 """
 
@@ -40,7 +41,7 @@ import re
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 HOLD_LABEL = "hold"
 PRIORITY_LABEL = "merge:priority"
@@ -72,7 +73,7 @@ class Pr:
     # 待ち始めの目安（終わった検査の最後の時刻か、走っている検査の始まり、head のコミットの時刻）。
     since: dt.datetime | None = None
     priority: bool = False
-    notes: list[str] = field(default_factory=list)
+    head: str = ""
 
 
 def is_wip(title: str) -> bool:
@@ -139,10 +140,10 @@ def decide(prs: list[Pr], now: dt.datetime) -> tuple[int | None, list[str]]:
     return None, lines + ["→ 取り込み直す PR はない"]
 
 
-def gh_api(path: str):
+def gh_api(path: str, *extra: str):
     try:
         out = subprocess.run(
-            ["gh", "api", path], check=True, capture_output=True, text=True, timeout=60
+            ["gh", "api", *extra, path], check=True, capture_output=True, text=True, timeout=60
         ).stdout
     except FileNotFoundError as e:
         raise GitHubError("gh が見つからない") from e
@@ -213,6 +214,7 @@ def read_pr(repo: str, number: int, title: str, priority: bool) -> Pr:
         priority=priority,
     )
     sha = detail["head"]["sha"]
+    pr.head = sha
     if pr.state == "dirty":
         return pr
     runs = gh_api(f"repos/{repo}/commits/{sha}/check-runs?per_page=100").get("check_runs", [])
@@ -255,6 +257,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("pr", nargs="?", type=int, help="確かめる PR の番号")
     parser.add_argument("--repo", help="owner/name（省くと GITHUB_REPOSITORY か git の origin）")
     parser.add_argument("--base", default="develop", help="merge 先のブランチ（既定 develop）")
+    parser.add_argument(
+        "--update",
+        action="store_true",
+        help="番の PR に GitHub の「Update branch」を押す（その PR のブランチに merge 先を取り込むコミットを足す）",
+    )
     try:
         args = parser.parse_args(argv)
     except SystemExit as e:
@@ -275,7 +282,25 @@ def main(argv: list[str]) -> int:
     code, message = answer(args.pr, turn, prs, outside)
     if message:
         print(message)
+    if args.update:
+        return update(repo, turn, prs)
     return code
+
+
+def update(repo: str, turn: int | None, prs: list[Pr]) -> int:
+    """番の PR に「Update branch」を押す。押した・押す PR がないなら 0、押せなければ 3。"""
+    if turn is None:
+        print("Update branch：番の PR がないので押さない。")
+        return TURN
+    head = next(pr.head for pr in prs if pr.number == turn)
+    try:
+        # head が読んだときと違えば（その間に push があれば）GitHub が断る。
+        gh_api(f"repos/{repo}/pulls/{turn}/update-branch", "-X", "PUT", "-f", f"expected_head_sha={head}")
+    except GitHubError as e:
+        print(f"Update branch：#{turn} に押せない: {e}", file=sys.stderr)
+        return ERROR_GITHUB
+    print(f"Update branch：#{turn} に押した（書いているレーンは push の前に取り込み直す）。")
+    return TURN
 
 
 if __name__ == "__main__":
