@@ -166,6 +166,11 @@ const COMMANDS: &[Command] = &[
         options: &["--days", "--json", "--server"],
     },
     Command {
+        name: "weekly",
+        actions: &[],
+        options: &["--days", "--project", "--json", "--server"],
+    },
+    Command {
         name: "export",
         actions: &[],
         options: &["--project", "--out", "--json", "--server"],
