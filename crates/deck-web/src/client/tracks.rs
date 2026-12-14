@@ -1,7 +1,7 @@
 use deck_api::{
     Column, CreateTrackRequest, GitHubItem, IdempotencyKey, IssueNumber, ProjectId, RepoRef,
-    SetTrackAfterRequest, Tag, Track, TrackId, TrackItem, TrackRoute, TriageDecision,
-    TriageTrackRequest, UpdateTrackRequest,
+    SetTrackAfterRequest, Tag, Track, TrackId, TrackItem, TrackProvenance, TrackRoute,
+    TriageDecision, TriageTrackRequest, UpdateTrackRequest,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -91,6 +91,11 @@ pub async fn set_track_tags(track: &TrackId, tags: Vec<Tag>) -> Result<Track, Cl
         Some(body),
     )
     .await
+}
+
+/// Track の出所（`GET /v2/track-provenance?track=…`、#319）：作った人と採用の記録。
+pub async fn fetch_track_provenance(track: &TrackId) -> Result<TrackProvenance, ClientError> {
+    json_call("GET", &crate::cards::track_provenance_path(&track.0), None).await
 }
 
 /// 外の人が書いた Issue を取り込み、Idea の Track にする（`POST /v2/tracks` に Issue の link を付ける、
