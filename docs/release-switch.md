@@ -99,7 +99,7 @@ deploy/deckctl rollback
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl`・`measurement-contracts.json`・`search-log.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳、計測の契約、検索の記録。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
