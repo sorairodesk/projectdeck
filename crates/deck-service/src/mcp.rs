@@ -273,7 +273,7 @@ fn tools() -> Value {
         {
             "name": "deck_state",
             "annotations": scopes::hints(true, false),
-            "description": "Deck の今の企画・Track・作業・判断待ち・セッションの状態と、ホストごとの空き（hosts：CPU、作業フォルダのディスクの空き、作業用のセッションの数、runner）を返す。読み取りだけ。大きいので、要る部分だけを sections と project で絞って読む。sections を省くと全部を返すが、レビューの本文などの長い文は先頭だけにする。",
+            "description": format!("Deck の今の企画・Track・作業・判断待ち・セッションの状態と、ホストごとの空き（hosts：CPU、作業フォルダのディスクの空き、作業用のセッションの数、runner）を返す。読み取りだけ。大きいので、要る部分だけを sections と project で絞って読む。sections を省くと全部を返すが、レビューの本文などの長い文は先頭だけにする。model_suggestions（仕事の種類ごとの振り分けの提案。種類 × 実行役の実績から、採用の割合の見込みと根拠の件数を返す）は sections で名指ししたときだけ返す。{SUGGESTION_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -328,7 +328,7 @@ fn tools() -> Value {
                         },
                     },
                     "lanes": LANES_SCHEMA.clone(),
-                    "model": { "type": "string", "description": "この Track の作業に使うモデル（sonnet、opus など。重い作業は強いモデル）。省くと企画の設定か既定。start_track_session の model が先" },
+                    "model": { "type": "string", "description": format!("この Track の作業に使うモデル（sonnet、opus など。重い作業は強いモデル）。省くと企画の設定か既定。start_track_session の model が先。kind を付けると、答えにその種類の振り分けの提案（model_suggestion）が添わる。作る前に見るときは deck_state の model_suggestions。{SUGGESTION_NOTE}") },
                     "kind": { "type": "string", "enum": ["implement", "research", "review", "optimize", "docs"], "description": "仕事の種類（実装・調べもの・レビュー・速さや費用の改善・文書）。タグ kind:<種類> として残り、種類と実行役ごとの実績に使う。頼まれた内容からはっきり決まるときだけ付け、決められないときは省く（実績では「不明」になる）" },
                 },
                 "required": ["title"],
@@ -687,6 +687,10 @@ pub(crate) fn duet_call(
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
+            if options.wants("model_suggestions") {
+                summary["model_suggestions"] =
+                    suggestions_summary(service, options.project.clone())?;
+            }
             Ok(summary)
         }
         "deck_work" => work_tool(service, &all, arguments),
@@ -810,6 +814,9 @@ fn read_dot(service: &Arc<Service>, dot: &CoordinatorId, limit: u32) -> Result<V
     }))
 }
 
+/// 振り分けの提案の説明に足す文。
+const SUGGESTION_NOTE: &str = "提案は根拠つきの目安で、Track・企画の設定のモデルが優先（Deck は提案でモデルを変えない）。件数の足りない種類は提案なし。";
+
 /// 書くツールの説明に足す文。
 const APPROVAL_NOTE: &str = "利用者に頼まれたとき、または deck_state の go_ahead が true の間に使う。結果の status が awaiting_approval なら、まだ行われておらず、利用者の承認を待っている。";
 
@@ -835,6 +842,16 @@ fn call(
             }
             if options.wants("hosts") {
                 summary["hosts"] = hosts_summary(service, &options)?;
+            }
+            if options.wants("model_suggestions") {
+                // 受け持ちの外の企画は、ほかの部分と同じく空にする。
+                summary["model_suggestions"] = match (&scope, &options.project) {
+                    (Some(own), Some(asked)) if own != asked => json!([]),
+                    _ => {
+                        let project = options.project.clone().or_else(|| scope.clone());
+                        suggestions_summary(service, project)?
+                    }
+                };
             }
             summary["go_ahead"] = service.devices().go_ahead.into();
             Ok(summary)
@@ -862,8 +879,29 @@ fn call(
         "supersede_asks" => service.dot_supersede_asks(coordinator, arguments),
         "request_go_ahead" => service.dot_request_go_ahead(coordinator, arguments),
         "post_to_gateway" => service.dot_post_to_gateway(coordinator, arguments),
-        "create_track"
-        | "move_track"
+        "create_track" => {
+            let mut answer = service.dot_write(coordinator, name, arguments)?;
+            // 種類があれば、その種類の振り分けの提案を添える（Track のモデルは変えない。#247 の④）。
+            if let (Some(kind), Some(object)) = (arguments["kind"].as_str(), answer.as_object_mut())
+            {
+                let project = arguments["project"]
+                    .as_str()
+                    .filter(|p| !p.is_empty())
+                    .map(|p| ProjectId(p.into()))
+                    .or_else(|| scope.clone());
+                let query = ModelSuggestionQuery {
+                    kind: kind.into(),
+                    project,
+                };
+                if let Ok(suggestion) = service.model_suggestion(&query)
+                    && let Ok(value) = serde_json::to_value(suggestion)
+                {
+                    object.insert("model_suggestion".into(), value);
+                }
+            }
+            Ok(answer)
+        }
+        "move_track"
         | "start_track_session"
         | "send_to_session"
         | "create_issue"
@@ -875,6 +913,19 @@ fn call(
             message: format!("{name} というツールはない"),
         }),
     }
+}
+
+/// `deck_state` の `model_suggestions`：仕事の種類ごとの振り分けの提案（#247 の④）。`project` を
+/// 渡せばその企画の実績だけで決める。
+fn suggestions_summary(
+    service: &Arc<Service>,
+    project: Option<ProjectId>,
+) -> Result<Value, ApiError> {
+    serde_json::to_value(service.model_suggestions(project)?).map_err(|error| ApiError {
+        hint: None,
+        kind: ApiErrorKind::Internal,
+        message: error.to_string(),
+    })
 }
 
 /// `deck_state` の `hosts`：ホストごとの空き。企画を絞ったときは、その企画の置き場だけを返す。
@@ -966,7 +1017,7 @@ fn issue_url(work: &WorkRef) -> String {
 }
 
 /// `deck_state` で選べる部分。`ideas` は dot だけが返す。
-const STATE_SECTIONS: [&str; 10] = [
+const STATE_SECTIONS: [&str; 11] = [
     "sources",
     "projects",
     "tracks",
@@ -977,7 +1028,11 @@ const STATE_SECTIONS: [&str; 10] = [
     "pr_reviews",
     "ideas",
     "hosts",
+    "model_suggestions",
 ];
+
+/// `sections` で名指ししたときだけ返す部分（実績の台帳を読むので、省いたときの全部には入れない）。
+const NAMED_ONLY_SECTIONS: [&str; 1] = ["model_suggestions"];
 
 /// `sections` を省いたときに、長い文（レビューの本文、判断、キューの説明）を切る文字数。
 const BRIEF_CHARS: usize = 200;
@@ -1025,9 +1080,10 @@ impl StateOptions {
     }
 
     fn wants(&self, section: &str) -> bool {
-        self.sections
-            .as_ref()
-            .is_none_or(|sections| sections.iter().any(|s| s == section))
+        match &self.sections {
+            None => !NAMED_ONLY_SECTIONS.contains(&section),
+            Some(sections) => sections.iter().any(|s| s == section),
+        }
     }
 
     /// 長い文を全文で返すか。部分を選んだときだけ全文にする。
