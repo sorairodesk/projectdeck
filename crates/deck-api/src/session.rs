@@ -253,6 +253,50 @@ pub struct LaunchStamp {
     pub settings_hash: String,
     /// この設定で起動した時刻。
     pub at: Timestamp,
+    /// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
+    /// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_model_source"
+    )]
+    #[schemars(with = "Option<ModelSource>")]
+    pub model_source: Option<ModelSource>,
+}
+
+/// [`ModelSource`] を読む。後の版が足した、この版の知らない層は `None` にする（行や応答ごと
+/// 読めなくしない）。
+pub fn known_model_source<'de, D>(deserializer: D) -> Result<Option<ModelSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::IntoDeserializer;
+    let text = Option::<String>::deserialize(deserializer)?;
+    Ok(text.and_then(|text| {
+        let value: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+            text.as_str().into_deserializer();
+        ModelSource::deserialize(value).ok()
+    }))
+}
+
+/// 起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、
+/// 手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// 起動の要求か、そのセッションに保存した設定。
+    Request,
+    /// 紐づけた Track のモデル。
+    Track,
+    /// 企画の設定。
+    Project,
+    /// fork した元のセッションのモデル。
+    Parent,
+    /// 企画が選んだハーネスの `work_model`。
+    Harness,
+    /// 役割の既定。
+    RoleDefault,
 }
 
 /// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の
@@ -293,4 +337,31 @@ pub struct WorkBinding {
 pub struct BindingRequest {
     pub binding: WorkBinding,
     pub idempotency_key: IdempotencyKey,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 後の版が足した、この版の知らない層は、応答ごと読めなくせず `None` にする（#613）。
+    #[test]
+    fn an_unknown_model_source_reads_as_none() {
+        let stamp = |source: &str| {
+            serde_json::json!({
+                "executor": "claude_code",
+                "settings_hash": "0123456789abcdef",
+                "at": "2026-12-01T09:29:00Z",
+                "model_source": source,
+            })
+        };
+        let known: LaunchStamp = serde_json::from_value(stamp("role_default")).unwrap();
+        assert_eq!(known.model_source, Some(ModelSource::RoleDefault));
+        let later: LaunchStamp = serde_json::from_value(stamp("later")).unwrap();
+        assert_eq!(later.model_source, None);
+        let missing = serde_json::json!({
+            "executor": "claude_code", "settings_hash": "0123456789abcdef", "at": "2026-12-01T09:29:00Z",
+        });
+        let older: LaunchStamp = serde_json::from_value(missing).unwrap();
+        assert_eq!(older.model_source, None);
+    }
 }

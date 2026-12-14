@@ -263,6 +263,17 @@
             "null"
           ]
         },
+        "model_source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModelSource"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの\n会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。"
+        },
         "permission_mode": {
           "type": [
             "string",
@@ -280,6 +291,41 @@
         "at"
       ],
       "type": "object"
+    },
+    "ModelSource": {
+      "description": "起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、\n手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。",
+      "oneOf": [
+        {
+          "const": "request",
+          "description": "起動の要求か、そのセッションに保存した設定。",
+          "type": "string"
+        },
+        {
+          "const": "track",
+          "description": "紐づけた Track のモデル。",
+          "type": "string"
+        },
+        {
+          "const": "project",
+          "description": "企画の設定。",
+          "type": "string"
+        },
+        {
+          "const": "parent",
+          "description": "fork した元のセッションのモデル。",
+          "type": "string"
+        },
+        {
+          "const": "harness",
+          "description": "企画が選んだハーネスの `work_model`。",
+          "type": "string"
+        },
+        {
+          "const": "role_default",
+          "description": "役割の既定。",
+          "type": "string"
+        }
+      ]
     },
     "ObservationSource": {
       "description": "どこから観測したか。",
