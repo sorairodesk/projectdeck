@@ -74,6 +74,8 @@ struct PermissionBody: View {
                         .buttonStyle(DeckButtonStyle(kind: .primary))
                 }
             }
+            // 拒否の確かめと同じ view に重ねないよう、ボタンの列に付ける。
+            .irreversibleConfirm(item, pending: $pending)
         }
         // 届かなくて取れなかったときは、つながり直したら取り直す。
         .task(id: model.isOnline) {
@@ -85,7 +87,6 @@ struct PermissionBody: View {
             Button("拒否", role: .destructive) { reply(.deny(DenyAnswer(message: reason))) }
             Button("やめる", role: .cancel) {}
         }
-        .irreversibleConfirm(item, pending: $pending)
     }
 
     private var shownText: String { fullText ?? preview.text }
