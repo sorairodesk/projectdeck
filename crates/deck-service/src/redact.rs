@@ -20,7 +20,7 @@ use std::ops::Range;
 
 use deck_api::{
     AttentionItem, ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind, SessionId,
-    TraceSpan, TurnId,
+    SessionState, TraceSpan, TurnId,
 };
 
 /// 秘密の形の1つ。
@@ -339,8 +339,8 @@ fn first_chars(text: &str, chars: usize) -> &str {
 }
 
 /// `tail`（前の途中経過の末尾）と `head`（次の途中経過の頭）をつないだときにだけ見つかる秘密の形。
-/// `tail` の中だけで見つかる形は、前の途中経過で伏せて数えたので数えない。`head` の中だけの形は、
-/// 次の途中経過で伏せて数える。
+/// `tail` の中だけで見つかる形は、前の回に（伏せたか、境目にまたがったとして）数えたので数えない。
+/// `head` の中だけの形は、次の途中経過で伏せて数える。
 fn across(tail: &str, head: &str) -> Found {
     let mut found = Found::default();
     if tail.is_empty() || head.is_empty() {
@@ -371,25 +371,169 @@ fn across(tail: &str, head: &str) -> Found {
     found
 }
 
-/// セッションごとの、直前の途中経過の末尾（伏せる前の文）。同じターンの続きの途中経過とだけつなぐ。
-/// 発言（`MessageAppended`）が届いたら、そのセッションの分を捨てる。
-#[derive(Debug, Default)]
-pub(crate) struct DeltaTails(HashMap<SessionId, (Option<TurnId>, String)>);
+/// 途中経過の終わりまで続いていた秘密の形。次の途中経過がその続きで始まれば、続きは伏せられずに
+/// 出る（前の途中経過では、届いた分だけを伏せたため）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Open {
+    /// [`SECRETS`] の添字。値の文字が続いている。
+    Token(usize),
+    /// 秘密鍵の頭の行のあと、終わりの行がまだない。
+    Key,
+}
+
+impl Open {
+    fn kind(self) -> &'static str {
+        match self {
+            Open::Token(index) => SECRETS[index].name,
+            Open::Key => PRIVATE_KEY,
+        }
+    }
+
+    /// `text` がこの形の続きで始まる。
+    fn continues(self, text: &str) -> bool {
+        match self {
+            Open::Token(index) => text.starts_with(SECRETS[index].chars),
+            Open::Key => !text.is_empty(),
+        }
+    }
+
+    /// `text` がまるごと続きで、終わりでもまだ続いている。
+    fn stays_open(self, text: &str) -> bool {
+        match self {
+            Open::Token(index) => text.chars().all(SECRETS[index].chars),
+            Open::Key => !text.contains(&format!("{KEY_DASHES}{KEY_END_WORD}")),
+        }
+    }
+}
+
+/// 文の終わりまで続いている秘密の形（秘密鍵を先に見る）。
+fn open_at_end(text: &str) -> Option<Open> {
+    let end_mark = format!("{KEY_DASHES}{KEY_END_WORD}");
+    if key_ranges(text)
+        .last()
+        .is_some_and(|range| range.end == text.len() && !text[range.clone()].contains(&end_mark))
+    {
+        return Some(Open::Key);
+    }
+    SECRETS.iter().enumerate().find_map(|(index, secret)| {
+        text.match_indices(secret.prefix).find_map(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
+                return None;
+            }
+            let start = at + secret.prefix.len();
+            let run = text[start..]
+                .chars()
+                .take_while(|c| (secret.chars)(*c))
+                .count();
+            (run >= secret.min && start + run == text.len()).then_some(Open::Token(index))
+        })
+    })
+}
+
+/// 1つのセッションの、直前の途中経過のようす。
+struct Tail {
+    turn: TurnId,
+    /// 末尾の文（伏せる前）。
+    text: String,
+    /// 終わりまで続いていた形。
+    open: Option<Open>,
+    /// `open` の続きを、もう数えた。
+    counted: bool,
+}
+
+/// 2つの途中経過の境目で見つけたもの（値は持たない）。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Seam {
+    /// つないだときにだけ形がそろったもの。
+    split: Found,
+    /// 前の途中経過で伏せた形（か、境目にまたがった形）の続きが、次の途中経過の頭に出たもの。
+    rest: Found,
+}
+
+impl Seam {
+    fn is_empty(&self) -> bool {
+        self.split.is_empty() && self.rest.is_empty()
+    }
+
+    /// journal に出す1行。種類と件数だけで、値は入れない。
+    fn line(&self, session: &SessionId) -> Option<String> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if !self.split.is_empty() {
+            parts.push(format!("境目にまたがった形 {}", self.split));
+        }
+        if !self.rest.is_empty() {
+            parts.push(format!("伏せた形の続き {}", self.rest));
+        }
+        Some(format!(
+            "deck-service: セッション {} の2つの途中経過の境目に秘密の形の文字列があった（伏せていない。{}）",
+            session.0,
+            parts.join("、")
+        ))
+    }
+}
+
+/// セッションごとの、直前の途中経過の末尾（伏せる前の文）。同じターンの続きの途中経過とだけつなぐ
+/// （ターンの分からない途中経過はつながない）。発言（`MessageAppended`）が届いたときと、セッションが
+/// ターンの外に出たときに、そのセッションの分を捨てる。伏せる前の文を持つので、`Debug` でも中身は
+/// 出さない。
+#[derive(Default)]
+pub(crate) struct DeltaTails(HashMap<SessionId, Tail>);
+
+impl std::fmt::Debug for DeltaTails {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeltaTails({} sessions)", self.0.len())
+    }
+}
 
 impl DeltaTails {
-    /// 次の途中経過 `text`（伏せる前）を見て、前の末尾とつないだときにだけ見つかる形を返し、末尾を
+    /// 次の途中経過 `text`（伏せる前）を見て、前の途中経過との境目で見つけたものを返し、末尾を
     /// 持ち替える。
-    fn next(&mut self, session: &SessionId, turn: &Option<TurnId>, text: &str) -> Found {
-        let chars = tail_chars();
-        let (found, kept) = match self.0.get(session) {
-            Some((last_turn, tail)) if last_turn == turn => (
-                across(tail, first_chars(text, chars)),
-                last_chars(&format!("{tail}{text}"), chars).to_string(),
-            ),
-            _ => (Found::default(), last_chars(text, chars).to_string()),
+    fn next(&mut self, session: &SessionId, turn: &Option<TurnId>, text: &str) -> Seam {
+        let Some(turn) = turn else {
+            self.0.remove(session);
+            return Seam::default();
         };
-        self.0.insert(session.clone(), (turn.clone(), kept));
-        found
+        let prev = self.0.remove(session).filter(|tail| tail.turn == *turn);
+        if text.is_empty() {
+            if let Some(prev) = prev {
+                self.0.insert(session.clone(), prev);
+            }
+            return Seam::default();
+        }
+        let chars = tail_chars();
+        let (tail, open, counted) = prev
+            .as_ref()
+            .map_or(("", None, false), |t| (t.text.as_str(), t.open, t.counted));
+        let mut seam = Seam {
+            split: across(tail, first_chars(text, chars)),
+            rest: Found::default(),
+        };
+        let continues = open.is_some_and(|open| open.continues(text));
+        if let Some(open) = open
+            && continues
+            && !counted
+        {
+            seam.rest.add(open.kind());
+        }
+        let joined = format!("{tail}{text}");
+        let (open, counted) = match open {
+            Some(open) if continues && open.stays_open(text) => (Some(open), true),
+            _ => (open_at_end(&joined), false),
+        };
+        self.0.insert(
+            session.clone(),
+            Tail {
+                turn: turn.clone(),
+                text: last_chars(&joined, chars).to_string(),
+                open,
+                counted,
+            },
+        );
+        seam
     }
 
     fn forget(&mut self, session: &SessionId) {
@@ -412,16 +556,25 @@ pub(crate) fn redact_events(events: &mut [DeckEvent], tails: &mut DeltaTails) {
                 (&message.session, found, "発言")
             }
             DeckEvent::MessageDelta(delta) => {
-                let across = tails.next(&delta.session, &delta.turn_id, &delta.text);
-                if !across.is_empty() {
-                    eprintln!(
-                        "deck-service: セッション {} の2つの途中経過の境目に秘密の形の文字列があった（伏せていない、{across}）",
-                        delta.session.0
-                    );
+                let seam = tails.next(&delta.session, &delta.turn_id, &delta.text);
+                if let Some(line) = seam.line(&delta.session) {
+                    eprintln!("{line}");
                 }
                 let mut found = Found::default();
                 redact_in_place(&mut delta.text, &mut found);
                 (&delta.session, found, "途中経過")
+            }
+            DeckEvent::SessionUpdated(session) => {
+                if !matches!(
+                    session.state,
+                    SessionState::Working
+                        | SessionState::WaitingPermission
+                        | SessionState::WaitingInput
+                        | SessionState::Queued
+                ) {
+                    tails.forget(&session.id);
+                }
+                continue;
             }
             _ => continue,
         };
@@ -756,25 +909,52 @@ mod tests {
         })
     }
 
+    fn split(seam: Seam) -> String {
+        assert!(seam.rest.is_empty(), "{seam:?}");
+        seam.split.to_string()
+    }
+
+    fn turn(name: &str) -> Option<TurnId> {
+        Some(TurnId(name.into()))
+    }
+
     /// 2つの途中経過にまたがる形は、つないだときにだけ数える（#617）。
     #[test]
     fn a_secret_split_across_two_deltas_is_counted() {
         let token = github_token();
-        let (left, right) = token.split_at(10);
-        let mut tails = DeltaTails::default();
         let s = SessionId("s1".into());
-        let t = Some(TurnId("t1".into()));
-        assert!(tails.next(&s, &t, &format!("鍵は {left}")).is_empty());
-        let found = tails.next(&s, &t, &format!("{right} です"));
-        assert_eq!(found.to_string(), "GitHub のトークン 1 件");
+        let t = turn("t1");
+        // 値の途中で割れたとき、先頭の文字そのものが割れたとき、日本語のすぐ横で割れたとき。
+        for at in [10, 2, 0] {
+            let (left, right) = token.split_at(at);
+            let mut tails = DeltaTails::default();
+            assert!(tails.next(&s, &t, &format!("鍵は{left}")).is_empty());
+            assert_eq!(
+                split(tails.next(&s, &t, &format!("{right}です"))),
+                if at == 0 {
+                    ""
+                } else {
+                    "GitHub のトークン 1 件"
+                },
+                "{at}"
+            );
+        }
 
-        // 秘密鍵の頭の行がまたがるとき。
+        // 秘密鍵の頭の行がまたがるとき。3つ以上に分かれても1回だけ。
         let header = format!("{KEY_DASHES}{KEY_BEGIN} RSA {KEY_KIND}{KEY_DASHES}");
-        let (left, right) = header.split_at(14);
         let mut tails = DeltaTails::default();
+        let (left, right) = header.split_at(14);
         tails.next(&s, &t, &format!("見て\n{left}"));
-        let found = tails.next(&s, &t, &format!("{right}\nMIIE"));
-        assert_eq!(found.to_string(), "秘密鍵 1 件");
+        let seam = tails.next(&s, &t, &format!("{right}\nMIIE"));
+        assert_eq!(seam.split.to_string(), "秘密鍵 1 件");
+        let mut tails = DeltaTails::default();
+        let mut total = Seam::default();
+        for piece in header.as_bytes().chunks(7) {
+            let seam = tails.next(&s, &t, std::str::from_utf8(piece).unwrap());
+            total.split.merge(seam.split);
+            total.rest.merge(seam.rest);
+        }
+        assert_eq!(total.split.to_string(), "秘密鍵 1 件");
     }
 
     /// 3つ以上の短い途中経過に分かれても、そろったところで1回だけ数える。
@@ -783,25 +963,69 @@ mod tests {
         let token = github_token();
         let mut tails = DeltaTails::default();
         let s = SessionId("s1".into());
-        let t = Some(TurnId("t1".into()));
+        let t = turn("t1");
         let mut total = Found::default();
         for piece in token.as_bytes().chunks(5) {
-            total.merge(tails.next(&s, &t, std::str::from_utf8(piece).unwrap()));
+            total.merge(
+                tails
+                    .next(&s, &t, std::str::from_utf8(piece).unwrap())
+                    .split,
+            );
         }
-        total.merge(tails.next(&s, &t, " おわり"));
+        assert!(tails.next(&s, &t, " おわり").is_empty());
         assert_eq!(total.to_string(), "GitHub のトークン 1 件");
     }
 
-    /// 片方の途中経過の中だけにある形（そこで伏せて数える）、別のターン、別のセッションはつながない。
+    /// 前の途中経過で伏せた形の続きが次の途中経過の頭に出たら、伏せ残りとして1回だけ数える。
+    #[test]
+    fn the_rest_of_a_hidden_secret_in_the_next_delta_is_counted_once() {
+        let s = SessionId("s1".into());
+        let t = turn("t1");
+        // 先頭の文字のあとが最低の長さより長いトークン。前半だけで伏せられ、後半が出る。
+        let long = format!("{}{}", "github_pat_", "A1b2".repeat(20));
+        let (left, right) = long.split_at(40);
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, &format!("鍵は {left}"));
+        let seam = tails.next(&s, &t, &right[..20]);
+        assert_eq!(
+            (seam.split.to_string(), seam.rest.to_string()),
+            (String::new(), "GitHub のトークン 1 件".to_string())
+        );
+        assert!(
+            tails
+                .next(&s, &t, &format!("{} です", &right[20..]))
+                .is_empty()
+        );
+
+        // 秘密鍵の頭の行が1つの途中経過に収まると、続く本体は伏せられない。
+        let header = format!("{KEY_DASHES}{KEY_BEGIN} RSA {KEY_KIND}{KEY_DASHES}");
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, &format!("見て\n{header}"));
+        let seam = tails.next(&s, &t, "\nMIIEpAIBAAKCAQEA");
+        assert_eq!(seam.rest.to_string(), "秘密鍵 1 件");
+        assert!(tails.next(&s, &t, "more body").is_empty());
+        let end = format!("{KEY_DASHES}{KEY_END_WORD} RSA {KEY_KIND}{KEY_DASHES}");
+        assert!(tails.next(&s, &t, &format!("\n{end}\nおわり")).is_empty());
+        assert!(tails.next(&s, &t, "次の文").is_empty(), "鍵は閉じた");
+
+        // 続きでない文が来たら数えない。
+        let token = github_token();
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, &format!("鍵は {token}"));
+        assert!(tails.next(&s, &t, " です").is_empty());
+    }
+
+    /// 片方の途中経過の中だけにある形（そこで伏せて数える）、別のターン、ターンの分からない途中経過、
+    /// 別のセッションはつながない。
     #[test]
     fn only_a_secret_found_by_joining_is_counted() {
         let token = github_token();
         let s = SessionId("s1".into());
-        let t = Some(TurnId("t1".into()));
+        let t = turn("t1");
         let mut tails = DeltaTails::default();
         tails.next(&s, &t, &format!("鍵は {token}"));
         assert!(
-            tails.next(&s, &t, "abc です").is_empty(),
+            tails.next(&s, &t, "。です").is_empty(),
             "前の途中経過の中だけ"
         );
         assert!(
@@ -812,10 +1036,14 @@ mod tests {
         let (left, right) = token.split_at(10);
         let mut tails = DeltaTails::default();
         tails.next(&s, &t, left);
+        assert!(tails.next(&s, &turn("t2"), right).is_empty(), "別のターン");
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &None, left);
         assert!(
-            tails.next(&s, &Some(TurnId("t2".into())), right).is_empty(),
-            "別のターン"
+            tails.next(&s, &None, right).is_empty(),
+            "ターンが分からない"
         );
+        assert!(tails.0.is_empty());
         let mut tails = DeltaTails::default();
         tails.next(&s, &t, left);
         assert!(
@@ -825,7 +1053,21 @@ mod tests {
         assert!(across("", right).is_empty());
     }
 
-    /// redact_events は途中経過の末尾を持ち、発言が届いたら捨てる。伏せ方は変えない。
+    /// 前の途中経過が末尾より長くても、末尾だけで境目の形を見つける。
+    #[test]
+    fn a_long_previous_delta_is_cut_to_its_tail() {
+        let token = github_token();
+        let (left, right) = token.split_at(20);
+        let s = SessionId("s1".into());
+        let t = turn("t1");
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, &format!("{}{left}", "前置き。".repeat(100)));
+        assert_eq!(tails.0[&s].text.chars().count(), tail_chars());
+        assert_eq!(split(tails.next(&s, &t, right)), "GitHub のトークン 1 件");
+    }
+
+    /// redact_events は途中経過の末尾を持ち、発言が届いたときとターンの外に出たときに捨てる。
+    /// journal の行は種類と件数だけで、値は入らない。伏せ方は変えない。
     #[test]
     fn redact_events_keeps_tails_per_session_and_forgets_them_on_a_message() {
         let token = github_token();
@@ -834,12 +1076,22 @@ mod tests {
         let mut first = vec![delta("s1", "t1", left)];
         redact_events(&mut first, &mut tails);
         assert!(tails.0.contains_key(&SessionId("s1".into())));
+        let seam = DeltaTails(std::mem::take(&mut tails.0)).next(
+            &SessionId("s1".into()),
+            &turn("t1"),
+            right,
+        );
+        let line = seam.line(&SessionId("s1".into())).unwrap();
+        assert!(line.contains("GitHub のトークン 1 件"), "{line}");
+        assert!(!line.contains(left) && !line.contains(right), "{line}");
+        assert!(!format!("{tails:?}").contains(left));
+
+        redact_events(&mut first, &mut tails);
         let mut second = vec![delta("s1", "t1", right)];
         redact_events(&mut second, &mut tails);
         // またがった値は、今回は伏せない（数えるだけ）。
         let text = serde_json::to_string(&second).unwrap();
         assert!(text.contains(right), "{text}");
-        assert!(!tails.0[&SessionId("s1".into())].1.is_empty());
 
         let message = ConversationMessage {
             session: SessionId("s1".into()),
