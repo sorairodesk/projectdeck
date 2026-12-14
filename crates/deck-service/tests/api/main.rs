@@ -22,6 +22,7 @@ mod perf;
 mod projects;
 mod reports;
 mod risk;
+mod run_outcomes;
 mod search_log;
 mod send_queue;
 mod sessions;
