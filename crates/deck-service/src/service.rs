@@ -108,6 +108,7 @@ mod state;
 mod subagent_watch;
 mod thread_chat;
 mod threads;
+mod time_use;
 mod todo_notice;
 mod traces;
 mod track_order;

@@ -101,3 +101,125 @@ async fn gapped_contracts_and_unknown_targets_are_refused() {
     let list: MeasurementContractList = read(h.get(path).await).await;
     assert!(list.items.is_empty());
 }
+
+/// Idea の契約は、その Idea から作った Issue の Track に写る。決めた時刻は写した時刻で、一度写したら
+/// Idea の契約を変えても、Track の契約を外しても写し直さない（#205④b）。
+#[tokio::test]
+async fn an_idea_contract_is_carried_to_its_track_once() {
+    let h = harness();
+    let path = measurement_paths::MEASUREMENT_CONTRACTS;
+    let idea: Idea = read(h.create_idea("速くする", "i1").await).await;
+    h.drafted(&idea.id).await;
+    let on_idea = SetMeasurementContractRequest {
+        target: MeasurementTarget::Idea(idea.id.clone()),
+        contract: contract(),
+    };
+    let first: AttachedMeasurement = read(h.put(path, &on_idea).await).await;
+    // Issue にする前は写さない。
+    let list: MeasurementContractList = read(h.get(path).await).await;
+    assert_eq!(list.items.len(), 1);
+
+    h.advance(60);
+    let promoted: Idea = read(h.promote(&idea).await).await;
+    let issue = TrackItem::Issue(GitHubItem::new(
+        work_ref(1).repo,
+        promoted.issue.unwrap().number,
+    ));
+    let track = h
+        .state()
+        .await
+        .tracks
+        .into_iter()
+        .find(|card| card.track.links.iter().any(|l| l.item == issue))
+        .unwrap()
+        .track
+        .id;
+    h.advance(60);
+    let list: MeasurementContractList = read(h.get(path).await).await;
+    let on_track = list
+        .items
+        .iter()
+        .find(|m| m.target == MeasurementTarget::Track(track.clone()))
+        .expect("Track に写る");
+    assert_eq!(on_track.contract, contract());
+    assert_eq!(
+        on_track.fixed_at.unix_secs(),
+        first.fixed_at.unix_secs() + 120,
+        "決めた時刻は写した時刻"
+    );
+
+    // Idea の契約を変えても、Track の契約は変えない。
+    let mut changed = contract();
+    changed.target = 80.0;
+    let again = SetMeasurementContractRequest {
+        target: MeasurementTarget::Idea(idea.id.clone()),
+        contract: changed,
+    };
+    read::<AttachedMeasurement>(h.put(path, &again).await).await;
+    let list: MeasurementContractList = read(h.get(path).await).await;
+    let kept = list
+        .items
+        .iter()
+        .find(|m| m.target == MeasurementTarget::Track(track.clone()))
+        .unwrap();
+    assert_eq!(kept, on_track);
+
+    // Track の契約を外したら、写し直さない。
+    let remove = RemoveMeasurementContractRequest {
+        target: MeasurementTarget::Track(track.clone()),
+    };
+    let removed = h
+        .post(measurement_paths::MEASUREMENT_CONTRACTS_REMOVE, &remove)
+        .await;
+    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    let list: MeasurementContractList = read(h.get(path).await).await;
+    assert!(
+        !list
+            .items
+            .iter()
+            .any(|m| m.target == MeasurementTarget::Track(track.clone()))
+    );
+}
+
+/// Track に先に契約があれば、Idea の契約で上書きしない。
+#[tokio::test]
+async fn a_track_contract_is_not_overwritten_by_its_idea() {
+    let h = harness();
+    let path = measurement_paths::MEASUREMENT_CONTRACTS;
+    let idea: Idea = read(h.create_idea("速くする", "i1").await).await;
+    h.drafted(&idea.id).await;
+    let promoted: Idea = read(h.promote(&idea).await).await;
+    let issue = TrackItem::Issue(GitHubItem::new(
+        work_ref(1).repo,
+        promoted.issue.unwrap().number,
+    ));
+    let track = h
+        .state()
+        .await
+        .tracks
+        .into_iter()
+        .find(|card| card.track.links.iter().any(|l| l.item == issue))
+        .unwrap()
+        .track
+        .id;
+    let mut own = contract();
+    own.target = 70.0;
+    let on_track = SetMeasurementContractRequest {
+        target: MeasurementTarget::Track(track.clone()),
+        contract: own.clone(),
+    };
+    read::<AttachedMeasurement>(h.put(path, &on_track).await).await;
+    let on_idea = SetMeasurementContractRequest {
+        target: MeasurementTarget::Idea(idea.id.clone()),
+        contract: contract(),
+    };
+    read::<AttachedMeasurement>(h.put(path, &on_idea).await).await;
+    let list: MeasurementContractList = read(h.get(path).await).await;
+    let kept = list
+        .items
+        .iter()
+        .find(|m| m.target == MeasurementTarget::Track(track.clone()))
+        .unwrap();
+    assert_eq!(kept.contract, own);
+    assert_eq!(list.items.len(), 2);
+}

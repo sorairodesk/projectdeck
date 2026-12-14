@@ -43,3 +43,7 @@
 .idea-body h1, .idea-body h2, .idea-body h3, .idea-body h4 { font-size: var(--text-md); margin: var(--space-3) 0 var(--space-2); }
 .idea-body-folded { max-height: 9em; overflow: hidden; -webkit-mask-image: linear-gradient(to bottom, black 65%, transparent); mask-image: linear-gradient(to bottom, black 65%, transparent); }
 .idea-body-toggle { align-self: flex-start; padding: 0; min-height: 0; border: 0; background: transparent; color: var(--link); text-decoration: underline; }
+/* 表示の密度（#238）。詰めるときは先頭をもっと短く、集中のときは最初から全文を出す */
+:root[data-density="compact"] .idea-body-folded { max-height: 4.5em; }
+:root[data-density="focus"] .idea-body-folded { max-height: none; -webkit-mask-image: none; mask-image: none; }
+:root[data-density="focus"] .idea-body-toggle { display: none; }
