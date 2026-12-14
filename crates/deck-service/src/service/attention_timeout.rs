@@ -36,7 +36,8 @@
 //! 知らせる（[`Service::remind_deadlines`]、1分ごと）。
 //!
 //! - 開いてから期限まで [`REMIND_MIN_WINDOW_SECS`]（6時間）以上あった判断待ちだけ。短い期限の問いは、
-//!   開いたときの知らせで足りるため。
+//!   開いたときの知らせで足りるため。ただし戻せない判断（[`AttentionItem::cannot_undo`]）は短くても
+//!   知らせる（#268④）。そのときは期限までの半分を過ぎてから（2時間前より早くはしない）送る。
 //! - 権限の確認は対象外（10分で断るので、開いたときの知らせで足りる）。dot の書き込みの承認と main を
 //!   進める判断待ちは期限で閉じないので、これも対象外。リスクの段階の設定で Deck が答えたものと、判断の
 //!   答え合わせ（#216。答えなくても困らない）も除く。
@@ -46,6 +47,19 @@
 //! - 送った判断待ちは dot の記憶のフォルダの `attention_reminders.json` に残し、版の切り替えのあとも
 //!   2回は送らない。送れなかったときは次の回にもう一度試し、[`REMIND_TRIES`] 回で諦める。
 //! - 通知を切っている間は送らず、印も付けない。
+//!
+//! # 戻せる期限の前の知らせ（#268④）
+//!
+//! 期限つきで戻せる（`windowed`）判断に答えて通したあと、戻せる期限（`reversal.until`）の
+//! [`ROLLBACK_REMIND_BEFORE_SECS`]（1時間）前に、携帯の通知で1回だけ「戻せるのはあと1時間」と知らせる。
+//! 期限の前の知らせと同じく1分ごとに見る。
+//!
+//! - 対象は閉じた新しい判断待ち（[`super::MAX_PAGE`] 件）のうち、答えて閉じたもの。取り下げたもの・
+//!   権限の確認は除く。期限で推す案に進めたもの（`resolution: expired`）も、通したので知らせる。
+//! - 1時間前を過ぎてから気づいたときも、戻せる期限の前なら送る。過ぎたら送らない。
+//! - おやすみモードの夜は送らない。夜のあとも戻せる期限の前なら、そのとき送る。
+//! - 覚えは同じ `attention_reminders.json`（`rollback`）に、戻せる期限と一緒に残し、期限を過ぎたら消す。
+//!   送れなかったら [`REMIND_TRIES`] 回まで試す。間隔は定数（設定にはしていない）。
 //!
 //! # 答えのない判断の知らせ直し（#237①）
 //!
@@ -128,6 +142,8 @@ pub(super) const REMIND_BEFORE_SECS: i64 = 2 * 60 * 60;
 pub(super) const REMIND_MIN_WINDOW_SECS: i64 = 6 * 60 * 60;
 /// 期限の前の知らせを送れなかったときに試す回数。
 const REMIND_TRIES: u32 = 3;
+/// 期限つきで戻せる判断を通したあと、戻せる期限の何秒前に知らせるか（1時間、#268④）。
+pub(super) const ROLLBACK_REMIND_BEFORE_SECS: i64 = 60 * 60;
 
 /// `ask_user` の期限と前提の引数の説明。dot とクラウドの MCP のツールの説明に足す。
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
@@ -267,10 +283,34 @@ fn remind_window(item: &AttentionItem) -> Option<(Timestamp, Timestamp)> {
         return None;
     }
     let deadline = item.deadline?;
-    if item.created_at.secs_until(deadline) < REMIND_MIN_WINDOW_SECS {
+    let window = item.created_at.secs_until(deadline);
+    let before = if window >= REMIND_MIN_WINDOW_SECS {
+        REMIND_BEFORE_SECS
+    } else if item.cannot_undo() && window > 0 {
+        // 戻せない判断は短い期限でも知らせる。開いたときの知らせと重ならないよう、期限までの半分を
+        // 過ぎてから（2時間前より早くはしない）。
+        REMIND_BEFORE_SECS.min(window / 2)
+    } else {
+        return None;
+    };
+    Some((after(deadline, -before)?, deadline))
+}
+
+/// 通したあと戻せる期限の前に知らせる判断待ちなら、知らせ始める時刻と戻せる期限（#268④）。
+/// 期限つきで戻せる（`windowed`）判断に答えて通したもの（取り下げは除く）だけ。
+fn rollback_window(item: &AttentionItem) -> Option<(Timestamp, Timestamp)> {
+    if item.status != AttentionStatus::Answered
+        || item.kind == AttentionKind::Permission
+        || matches!(item.answer, Some(AttentionAnswer::Dismiss(_)) | None)
+    {
         return None;
     }
-    Some((after(deadline, -REMIND_BEFORE_SECS)?, deadline))
+    let plan = item.reversal.as_ref()?;
+    if plan.reversibility != Reversibility::Windowed {
+        return None;
+    }
+    let until = plan.until?;
+    Some((after(until, -ROLLBACK_REMIND_BEFORE_SECS)?, until))
 }
 
 /// 答えがないと知らせ直す判断待ちか（リスクが `irreversible` か、戻し方が `irreversible`）。
@@ -321,6 +361,10 @@ struct RemindersFile {
     /// [`RENOTIFY_LOG_KEPT`] 件を超えたら古いものから消す。前の版は読み飛ばす。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     log: Vec<EscalationLog>,
+    /// 戻せる期限の前に知らせた（または諦めた）判断待ちと、その戻せる期限（#268④）。判断待ちは閉じて
+    /// いるので、戻せる期限を過ぎたら消す。前の版は読み飛ばす。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    rollback: BTreeMap<AttentionId, Timestamp>,
 }
 
 /// 知らせ直した1回の覚え。
@@ -342,6 +386,8 @@ pub(crate) struct DeadlineReminders {
     failures: HashMap<AttentionId, u32>,
     /// 知らせ直しを送れなかった回数（メモリだけ。回ごとに数え直す）。
     escalation_failures: HashMap<AttentionId, u32>,
+    /// 戻せる期限の前の知らせを送れなかった回数（メモリだけ）。
+    rollback_failures: HashMap<AttentionId, u32>,
 }
 
 impl DeadlineReminders {
@@ -367,6 +413,7 @@ impl DeadlineReminders {
             file,
             failures: HashMap::new(),
             escalation_failures: HashMap::new(),
+            rollback_failures: HashMap::new(),
         }
     }
 
@@ -380,6 +427,43 @@ impl DeadlineReminders {
                     .then(|| (item, now.secs_until(deadline)))
             })
             .collect()
+    }
+
+    /// `now` に戻せる期限の前を知らせる、通した判断待ちと、戻せる期限までの秒数。戻せる期限を過ぎた印は消す。
+    fn rollback_due(
+        &mut self,
+        closed: Vec<AttentionItem>,
+        now: Timestamp,
+    ) -> Vec<(AttentionItem, i64)> {
+        let before = self.file.rollback.len();
+        self.file.rollback.retain(|_, until| now < *until);
+        self.rollback_failures
+            .retain(|id, _| closed.iter().any(|item| &item.id == id));
+        if self.file.rollback.len() != before {
+            self.save();
+        }
+        closed
+            .into_iter()
+            .filter_map(|item| {
+                let (from, until) = rollback_window(&item)?;
+                (from <= now && now < until && !self.file.rollback.contains_key(&item.id))
+                    .then(|| (item, now.secs_until(until)))
+            })
+            .collect()
+    }
+
+    /// 戻せる期限の前の知らせの結果を覚える。送れたか、[`REMIND_TRIES`] 回送れなかったら、もう送らない。
+    fn record_rollback(&mut self, id: &AttentionId, until: Timestamp, sent: bool) {
+        if !sent {
+            let tries = self.rollback_failures.entry(id.clone()).or_default();
+            *tries += 1;
+            if *tries < REMIND_TRIES {
+                return;
+            }
+        }
+        self.rollback_failures.remove(id);
+        self.file.rollback.insert(id.clone(), until);
+        self.save();
     }
 
     /// 開いていない判断待ちの印を消す。
@@ -533,6 +617,38 @@ impl Service {
             lock(&self.deadline_reminders).record(&item.id, now, sent);
         }
         self.escalate_unanswered(notifications, now);
+        self.remind_rollback_windows(notifications, now);
+    }
+
+    /// 期限つきで戻せる判断を通したあと、戻せる期限の1時間前に携帯の通知で1回だけ知らせる（#268④）。
+    /// 対象と決まりはモジュールの説明の「戻せる期限の前の知らせ」。
+    fn remind_rollback_windows(&self, notifications: &crate::Notifications, now: Timestamp) {
+        let closed = match lock(&self.inner).store.closed_attention(super::MAX_PAGE) {
+            Ok(closed) => closed,
+            Err(error) => {
+                eprintln!("deck-service: 閉じた判断待ちを読めない: {error}");
+                return;
+            }
+        };
+        let due = lock(&self.deadline_reminders).rollback_due(closed, now);
+        for (item, left_secs) in due {
+            if !self.pushes_now(&item.id) {
+                continue;
+            }
+            let Some(ntfy) = notifications.sender() else {
+                return;
+            };
+            let Some((_, until)) = rollback_window(&item) else {
+                continue;
+            };
+            let result = ntfy.send(&ntfy.rollback_message(&item, left_secs));
+            if let Err(error) = &result {
+                eprintln!("deck-service: 戻せる期限の前の知らせを ntfy に送れなかった: {error}");
+            }
+            let sent = result.is_ok();
+            notifications.record(now, false, result);
+            lock(&self.deadline_reminders).record_rollback(&item.id, until, sent);
+        }
     }
 
     /// 答えのないリスクの高い判断待ちを、通知の設定の間隔ごとに設定の回数まで、優先度を上げて
@@ -906,6 +1022,116 @@ mod tests {
     }
 
     #[test]
+    fn an_irreversible_ask_gets_a_reminder_even_with_a_short_deadline() {
+        let mut short = waiting("d", AttentionKind::Decision, 3 * 3600);
+        assert_eq!(remind_window(&short), None, "戻せる判断は今までどおり");
+        short.risk = Some(RiskTier::Irreversible);
+        assert_eq!(
+            remind_window(&short),
+            Some((at(1_000 + 5400), at(1_000 + 3 * 3600))),
+            "期限までの半分（1時間30分前）。2時間前より早くはしない"
+        );
+        let mut long = waiting("l", AttentionKind::Decision, 5 * 3600);
+        long.risk = Some(RiskTier::Irreversible);
+        assert_eq!(
+            remind_window(&long),
+            Some((at(1_000 + 3 * 3600), at(1_000 + 5 * 3600))),
+            "半分が2時間より長ければ2時間前"
+        );
+        let mut half = waiting("h", AttentionKind::Decision, 30 * 60);
+        half.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: Some("相手に訂正を送る".into()),
+            until: None,
+        });
+        assert_eq!(
+            remind_window(&half),
+            Some((at(1_000 + 15 * 60), at(1_000 + 30 * 60))),
+            "開いたときの知らせと重ならないよう、期限までの半分を過ぎてから"
+        );
+    }
+
+    /// 期限つきで戻せる判断に答えて通したもの。戻せる期限は `until`。
+    fn passed(id: &str, until: i64) -> AttentionItem {
+        let mut item = item(id, AttentionKind::Decision);
+        item.status = AttentionStatus::Answered;
+        item.answer = Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![0],
+            edits: None,
+        }));
+        item.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Windowed,
+            how: Some("古い版に戻す".into()),
+            until: Some(at(until)),
+        });
+        item
+    }
+
+    #[test]
+    fn a_passed_windowed_decision_is_reminded_once_an_hour_before_it_can_no_longer_be_undone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reminders = DeadlineReminders::open(dir.path());
+        let until = 10 * 3600;
+        let early = at(until - ROLLBACK_REMIND_BEFORE_SECS - 1);
+        assert!(
+            reminders
+                .rollback_due(vec![passed("w", until)], early)
+                .is_empty()
+        );
+        let now = at(until - ROLLBACK_REMIND_BEFORE_SECS + 60);
+        let due = reminders.rollback_due(vec![passed("w", until)], now);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1, ROLLBACK_REMIND_BEFORE_SECS - 60);
+        // 送れなければ、3回まで試す。
+        for _ in 1..REMIND_TRIES {
+            reminders.record_rollback(&due[0].0.id, at(until), false);
+            assert_eq!(
+                reminders.rollback_due(vec![passed("w", until)], now).len(),
+                1
+            );
+        }
+        reminders.record_rollback(&due[0].0.id, at(until), true);
+        assert!(
+            reminders
+                .rollback_due(vec![passed("w", until)], now)
+                .is_empty()
+        );
+        // 開き直しても2回は送らない。戻せる期限を過ぎたら覚えを消す。
+        let mut reopened = DeadlineReminders::open(dir.path());
+        assert!(
+            reopened
+                .rollback_due(vec![passed("w", until)], now)
+                .is_empty()
+        );
+        assert!(reopened.rollback_due(vec![], at(until)).is_empty());
+        assert!(reopened.file.rollback.is_empty());
+        assert!(DeadlineReminders::open(dir.path()).file.rollback.is_empty());
+    }
+
+    #[test]
+    fn only_windowed_decisions_that_were_passed_get_the_rollback_reminder() {
+        let now = at(10 * 3600 - 60);
+        let mut reminders = DeadlineReminders::default();
+        let mut dismissed = passed("x", 10 * 3600);
+        dismissed.status = AttentionStatus::Dismissed;
+        dismissed.answer = Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None }));
+        let mut instant = passed("i", 10 * 3600);
+        instant.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Instant,
+            how: None,
+            until: None,
+        });
+        let mut open = passed("o", 10 * 3600);
+        open.status = AttentionStatus::Open;
+        open.answer = None;
+        let mut expired = passed("e", 10 * 3600);
+        expired.resolution = Some(AttentionResolution::Expired);
+        let due = reminders.rollback_due(vec![dismissed, instant, open, expired], now);
+        let ids: Vec<_> = due.iter().map(|(item, _)| item.id.0.as_str()).collect();
+        assert_eq!(ids, ["e"], "期限で推す案に進めたものも、通したので知らせる");
+    }
+
+    #[test]
     fn only_long_waits_that_are_not_permissions_get_a_reminder() {
         let day = waiting("d", AttentionKind::Decision, 24 * 3600);
         assert_eq!(
@@ -1149,9 +1375,10 @@ mod tests {
         assert_eq!(file.sent.len(), 1);
         assert!(file.escalated.is_empty());
         assert!(file.log.is_empty());
+        assert!(file.rollback.is_empty());
         // 知らせ直しがなければ、前の版と同じ形で書く。
         let text = serde_json::to_string(&file).unwrap();
-        assert!(!text.contains("escalated") && !text.contains("log"));
+        assert!(!text.contains("escalated") && !text.contains("log") && !text.contains("rollback"));
     }
 
     #[test]
