@@ -1,5 +1,5 @@
 //! 「稼働状況」の「MCP の呼び出し」（#244）。bot・Duet・クラウドのエージェントが Deck の MCP の窓口で
-//! 呼んだ道具を、新しい順に表で出す。入口・呼んだもの・道具・失敗だけで絞り、古いものを読み足せる。
+//! 呼んだ道具を、新しい順に表で出す。入口・呼んだもの・道具・失敗・範囲の外で絞り、古いものを読み足せる。
 //! 開いたときと、絞り込みを変えたとき・「読み直す」を押したときに取る（5秒ごとには取らない）。
 
 use deck_api::McpCallPage;
@@ -153,6 +153,17 @@ pub fn McpCallsPanel() -> impl IntoView {
                     />
                     "失敗だけ"
                 </label>
+                <label class="check">
+                    <input
+                        type="checkbox"
+                        prop:checked=move || filter.with(|f| f.out_of_scope_only)
+                        on:change=move |ev| {
+                            let on = event_target_checked(&ev);
+                            filter.update(|f| f.out_of_scope_only = on);
+                        }
+                    />
+                    "範囲の外だけ"
+                </label>
             </div>
             {move || error.get().map(|error| view! {
                 <Notice kind=NoticeKind::Error>{format!("MCP の呼び出しを読めません：{error}")}</Notice>
@@ -203,6 +214,7 @@ fn call_row(row: CallRow) -> impl IntoView {
         tool,
         arguments,
         failed,
+        out_of_scope,
         outcome,
         size,
         duration,
@@ -216,7 +228,10 @@ fn call_row(row: CallRow) -> impl IntoView {
             </td>
             <td class="load-mono">{tool}</td>
             <td class="load-mcp-args">{arguments}</td>
-            <td class="load-mcp-outcome">{outcome}</td>
+            <td class="load-mcp-outcome">
+                {out_of_scope.then(|| view! { <span class="badge">"範囲の外"</span>" " })}
+                {outcome}
+            </td>
             <td class="num">{size}</td>
             <td class="num">{duration}</td>
         </tr>

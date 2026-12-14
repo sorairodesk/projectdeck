@@ -33,6 +33,7 @@ mod kind_panel;
 mod load;
 mod markdown;
 mod mcp_calls;
+mod mcp_scopes;
 mod mcp_servers;
 mod measurement;
 mod merge_queue;

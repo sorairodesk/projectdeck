@@ -3,6 +3,7 @@
   "caller": "example-dot",
   "failed": true,
   "limit": 50,
+  "out_of_scope": true,
   "server": "dot",
   "tool": "send_to_session"
 }

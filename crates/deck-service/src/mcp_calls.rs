@@ -17,7 +17,8 @@
 //! 読めない行（前の版や先の版の知らない形）は飛ばす。前の版はこのファイルを知らないので、
 //! 版を戻しても困らない。
 //!
-//! 道具ごとの権限の範囲を決めて守らせるのは次の段で、ここは記録して辿れるところまで。
+//! 道具ごとの権限の範囲（`crate::mcp_scopes`）の外だった呼び出しは、実行せずに `out_of_scope` を立てて
+//! 残す。前の版の行にはこの欄がなく、偽として読む。
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -74,6 +75,8 @@ pub(crate) struct CallRecord<'a> {
     /// 返却の本文。
     pub result: &'a str,
     pub started: Instant,
+    /// 範囲の外だったので実行しなかったか。
+    pub out_of_scope: bool,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +100,11 @@ impl McpCalls {
             file: Some(file),
             inner: Mutex::default(),
         }
+    }
+
+    /// 履歴のファイルを置いた場所（`<data_dir>`）。範囲の設定（`mcp-scopes.json`）も同じ場所に置く。
+    pub(crate) fn data_dir(&self) -> Option<&std::path::Path> {
+        self.file.as_deref().and_then(std::path::Path::parent)
     }
 
     /// 1回を残す。書けなくても道具の返事は止めない（標準エラーに書くだけ）。
@@ -126,6 +134,7 @@ impl McpCalls {
                 .map(|error| clip(error, MCP_CALL_ERROR_CHARS as usize)),
             result_chars: u32::try_from(record.result.chars().count()).unwrap_or(u32::MAX),
             duration_ms: u32::try_from(elapsed).unwrap_or(u32::MAX),
+            out_of_scope: record.out_of_scope,
         };
         if let Err(error) = append(file, &call) {
             eprintln!("deck-service: MCP の呼び出しの履歴を書けない: {error}");
@@ -229,6 +238,9 @@ fn page_of(text: &str, query: &McpCallQuery, now: Timestamp) -> McpCallPage {
                 .is_none_or(|caller| call.caller.as_ref() == Some(caller))
             && query.tool.as_ref().is_none_or(|tool| &call.tool == tool)
             && query.failed.is_none_or(|failed| !failed || call.failed)
+            && query
+                .out_of_scope
+                .is_none_or(|outside| !outside || call.out_of_scope)
     };
     let mut picked: Vec<McpCall> = calls[..end]
         .iter()
@@ -335,6 +347,7 @@ mod tests {
                 error,
                 result: "結果",
                 started: Instant::now(),
+                out_of_scope: false,
             },
         );
     }
@@ -457,6 +470,24 @@ mod tests {
         let ids: BTreeSet<_> = page.calls.iter().map(|c| c.id.0.clone()).collect();
         assert_eq!(ids.len(), 5);
         assert!(page.calls.iter().all(|c| c.caller.is_none()));
+    }
+
+    #[test]
+    fn lines_from_before_the_scope_mark_still_read_as_inside() {
+        // 範囲の印（#244）を足す前の版が書いた行。
+        let old = r#"{"v":1,"id":"mc-0000000000001-0000","at":"2026-12-14T00:00:00Z","server":"dot","caller":"global","tool":"deck_state","arguments":"","failed":false,"result_chars":3,"duration_ms":1}"#;
+        let page = page_of(old, &McpCallQuery::default(), at());
+        assert_eq!(page.calls.len(), 1, "{page:?}");
+        assert!(!page.calls[0].out_of_scope);
+        let outside = page_of(
+            old,
+            &McpCallQuery {
+                out_of_scope: Some(true),
+                ..McpCallQuery::default()
+            },
+            at(),
+        );
+        assert!(outside.calls.is_empty());
     }
 
     #[test]
