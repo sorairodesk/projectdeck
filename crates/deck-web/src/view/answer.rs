@@ -104,8 +104,10 @@ fn show_receipt(id: AttentionId, text: String, ok: bool) {
     });
 }
 
-/// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。
+/// サービスが返した閉じた判断待ちから、答え終えた知らせを出す。答えはどの道（1タップの持ち・文章・権限の確認）
+/// でもここを通るので、似た判断待ちへ同じ答えを送るのもここから始める（切り替えを入れたものだけ、#270）。
 fn receipt_for(item: &AttentionItem) {
+    super::attention::answered(item);
     let summary = item
         .display
         .as_ref()
