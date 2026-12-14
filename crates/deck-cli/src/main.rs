@@ -23,6 +23,12 @@ use deck_cli::{
     write_export, zsh_script,
 };
 use deck_cli::{
+    HARNESS_USAGE, RUN_TALLY_USAGE, TIME_USE_USAGE, attention_limits_lines, fetch_attention_limits,
+    fetch_harnesses, fetch_model_suggestion, fetch_provenance, fetch_run_tally, fetch_time_use,
+    harness_lines, model_suggestion_lines, parse_harness, parse_run_tally, parse_time_use,
+    provenance_lines, run_tally_lines, set_attention_limit, set_limit_summary, time_use_lines,
+};
+use deck_cli::{
     HOSTS_USAGE, HostsAction, MCP_SERVERS_USAGE, McpImportFrom, McpImportPick, McpServersAction,
     NOTIFY_USAGE, NotifyAction, attempt_line, fetch_host_capacity, fetch_host_status,
     fetch_mcp_servers, fetch_notification_settings, fetch_renotify_log, find_mcp_server,
@@ -39,16 +45,12 @@ use deck_cli::{
     overnight_on_request, overnight_summary_lines, parse_mcp_calls, parse_overnight, parse_queue,
     picked_entry, queue_entry_title, queue_lines, remove_prompt, remove_queue_entry, set_overnight,
 };
-use deck_cli::{
-    RUN_TALLY_USAGE, TIME_USE_USAGE, fetch_provenance, fetch_run_tally, fetch_time_use,
-    parse_run_tally, parse_time_use, provenance_lines, run_tally_lines, time_use_lines,
-};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{RUN_TALLY_USAGE}\n\n{TIME_USE_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{RUN_TALLY_USAGE}\n\n{TIME_USE_USAGE}\n\n{HARNESS_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -100,6 +102,9 @@ fn main() -> ExitCode {
     }
     if first == Some("time-use") {
         return finish(run_time_use(&args, server));
+    }
+    if first == Some("harness") {
+        return finish(run_harness(&args, server));
     }
     if first == Some("measurement") {
         return finish(run_measurement(&args, server));
@@ -247,6 +252,24 @@ fn run_attention(args: &[String], server: Option<String>) -> Result<(), CliError
             println!("答えた: {}「{}」{summary}", item.id.0, item.ask);
             Ok(())
         }
+        AttentionCommand::Limits(cmd) => {
+            let limits = fetch_attention_limits(&cmd.server)?;
+            if cmd.json {
+                print_json(&limits)
+            } else {
+                print_lines(attention_limits_lines(&limits, local_utc_offset()));
+                Ok(())
+            }
+        }
+        AttentionCommand::SetLimit(cmd) => {
+            let limits = set_attention_limit(&cmd)?;
+            if cmd.json {
+                return print_json(&limits);
+            }
+            println!("{}", set_limit_summary(&cmd, &limits));
+            print_lines(attention_limits_lines(&limits, local_utc_offset()));
+            Ok(())
+        }
     }
 }
 
@@ -279,6 +302,15 @@ fn run_track(args: &[String], server: Option<String>) -> Result<(), CliError> {
                 print_json(&provenance)
             } else {
                 print_lines(provenance_lines(&provenance, local_utc_offset()));
+                Ok(())
+            }
+        }
+        TrackCommand::ModelSuggestion(cmd) => {
+            let suggestion = fetch_model_suggestion(&cmd)?;
+            if cmd.json {
+                print_json(&suggestion)
+            } else {
+                print_lines(model_suggestion_lines(&suggestion));
                 Ok(())
             }
         }
@@ -380,6 +412,21 @@ fn run_cost(args: &[String], server: Option<String>) -> Result<(), CliError> {
     } else {
         print_lines(cost_lines(
             &ledger,
+            cmd.project.as_deref(),
+            local_utc_offset(),
+        ));
+        Ok(())
+    }
+}
+
+fn run_harness(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_harness(args, server)?;
+    let response = fetch_harnesses(&cmd)?;
+    if cmd.json {
+        print_json(&response)
+    } else {
+        print_lines(harness_lines(
+            &response,
             cmd.project.as_deref(),
             local_utc_offset(),
         ));
