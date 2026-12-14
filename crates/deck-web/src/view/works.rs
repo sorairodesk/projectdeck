@@ -810,6 +810,7 @@ fn TrackCardView(
                         <TrackModelPanel track=id.clone() model=model />
                         <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
                         <TrackCostPanel track=id.clone() />
+                    <TrackProvenancePanel track=id.clone() />
                         <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
                         // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                         {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
@@ -913,6 +914,44 @@ fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> 
             {move || error.get().map(|e| view! {
                 <Notice kind=NoticeKind::Error>{e}</Notice>
             })}
+        </details>
+    }
+}
+
+/// 作業の詳細の「出どころ」（#319）。開いたときに Track の出所を読み、作った人と採用の記録を出す。
+/// 看板の全部のカードで読むと重いので、カードの面には出さない。
+#[component]
+fn TrackProvenancePanel(track: String) -> impl IntoView {
+    let lines = RwSignal::new(None::<Vec<String>>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || lines.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            let text = match client::fetch_track_provenance(&track.get_value()).await {
+                Ok(provenance) => {
+                    cards::track_provenance_lines(&provenance, now(), utc_offset_secs())
+                }
+                Err(failed) => vec![format!("出どころを取得できません：{failed}")],
+            };
+            lines.try_set(Some(text));
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-provenance" data-ui-key=key on:toggle=open>
+            <summary>"出どころ"</summary>
+            {move || match lines.get() {
+                None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+                Some(lines) => lines
+                    .into_iter()
+                    .map(|line| view! { <p class="weak">{line}</p> })
+                    .collect_view()
+                    .into_any(),
+            }}
+            <p class="hint">"Track を作った人と、Idea から上げた（採用した）記録"</p>
         </details>
     }
 }
