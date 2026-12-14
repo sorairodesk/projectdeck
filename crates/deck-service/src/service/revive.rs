@@ -144,7 +144,7 @@ impl Service {
         spec.prior_usage = info.prior_usage;
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = source;
-        runtime.start(spec).map_err(agent_error)?;
+        stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
         self.note_agent_config(id, &used);
         self.note_launch(id, stamp);
         self.pump_locked(runtime);

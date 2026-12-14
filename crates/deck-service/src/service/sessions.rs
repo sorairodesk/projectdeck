@@ -489,6 +489,7 @@ impl Service {
         let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         stamp.model_source = model_source;
         let started = runtime.start(spec).map_err(agent_error)?;
+        stamp.cli_version = started.cli_version.clone();
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);

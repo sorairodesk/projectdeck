@@ -676,8 +676,9 @@ impl Dot {
             spec.first_seq = info.first_seq;
             spec.prior_usage = info.prior_usage;
         }
-        let stamp = crate::launch_stamp(runtime.executor_name(), &spec, now);
+        let mut stamp = crate::launch_stamp(runtime.executor_name(), &spec, now);
         let started = runtime.start(spec)?;
+        stamp.cli_version = started.cli_version.clone();
         self.launches.push((started.id.clone(), stamp));
         self.process = Some(Process {
             busy: false,
