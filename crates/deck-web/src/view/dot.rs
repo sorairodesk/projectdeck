@@ -15,9 +15,10 @@ use crate::sync::Shared;
 use crate::view::dot_channel::DotChannel;
 use crate::view::load::{Loaded, load};
 use crate::view::parts::{BackLink, PageHead, PageTitle};
+use crate::view::pick::Pick;
 use crate::view::snooze as snoozing;
 use crate::view::time::local_time;
-use crate::view::ui_pick::{QuotePane, QuoteToggle, Quotes, take_open_request};
+use crate::view::ui_pick::{QuoteClose, QuotePane, Quotes};
 
 /// 企画の画面の上に置く dot の報告欄。dot の名前、進捗の報告、注意が要るものを並べる。
 #[component]
@@ -161,7 +162,7 @@ pub fn DotPanel(shared: Shared, project: ProjectId) -> impl IntoView {
 
 /// dot の画面。会話だけを置く。チャンネルとスレッドの形では、会話を置き換える。
 #[component]
-pub fn DotPage(shared: Shared, project: ProjectId) -> impl IntoView {
+pub fn DotPage(shared: Shared, project: ProjectId, pick: Pick) -> impl IntoView {
     let name = Memo::new({
         let project = project.clone();
         move |_| {
@@ -176,12 +177,31 @@ pub fn DotPage(shared: Shared, project: ProjectId) -> impl IntoView {
     // 右に Deck の画面の欄を開き、選んだ要素を会話の入力欄へ引用する。
     let quotes = Quotes::new();
     provide_context(quotes);
-    // 看板の右の bot の欄の「画面を開く」から来たときは、開いた状態で始める。
-    let pane_open = RwSignal::new(take_open_request());
+    // 欄は上の帯の照準のボタンから開く（#639）。押されたら、頼まれた画面を欄に開いて選び始める。
+    // この画面にいる間に押されたときも同じ（欄を開いていれば、選ぶのだけを始める）。
+    let pane_open = RwSignal::new(false);
     // 狭い幅では、会話と欄のどちらかを前に出す。
     let chat_front = RwSignal::new(true);
     let width = RwSignal::new(50_u32);
-    let start = route::works_href(&project);
+    let start = RwSignal::new(route::works_href(&project));
+    Effect::new(move |_| {
+        if let Some(requested) = pick.take_request() {
+            if !pane_open.get_untracked() {
+                start.set(requested);
+                pane_open.set(true);
+            }
+            pick.picking.set(true);
+        }
+    });
+    // 欄を閉じたとき・画面を離れたときは、選ぶのを終える（照準のボタンの押した状態も戻す）。
+    Effect::new(move |_| {
+        if !pane_open.get() {
+            pick.picking.set(false);
+        }
+    });
+    on_cleanup(move || {
+        pick.picking.try_set(false);
+    });
     Effect::new(move |_| {
         if pane_open.get() {
             chat_front.set(false);
@@ -193,7 +213,7 @@ pub fn DotPage(shared: Shared, project: ProjectId) -> impl IntoView {
         <PageHead>
             <BackLink href=deck.clone() label=Signal::derive(move || name.get().unwrap_or_default()) />
             <PageTitle>"bot"</PageTitle>
-            <QuoteToggle open=pane_open />
+            <QuoteClose open=pane_open />
         </PageHead>
         <div
             class="dot-split"
@@ -211,9 +231,10 @@ pub fn DotPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <Show when=move || pane_open.get()>
                 <QuotePane
                     quotes=quotes
-                    start=start.clone()
+                    start=start.get_untracked()
                     width=width
                     show_chat=Callback::new(move |()| chat_front.set(true))
+                    picking=pick.picking
                 />
             </Show>
         </div>
