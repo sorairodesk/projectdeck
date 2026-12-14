@@ -335,6 +335,7 @@ async fn holding_the_later_track_waits_for_the_earlier_one_then_resumes_it() {
     assert!(pair_asks(h).await.is_empty());
 
     // 先の Track が終わるまでは始めない。
+    h.service.advance_track_progress().unwrap();
     h.service.start_ready_tracks().unwrap();
     assert!(sent_with(h, "作業の続きです").is_empty());
     assert!(sent_with(h, "の作業を続けてください").is_empty());
@@ -347,6 +348,10 @@ async fn holding_the_later_track_waits_for_the_earlier_one_then_resumes_it() {
     let resumed = sent_with(h, "の作業を続けてください");
     assert_eq!(resumed.len(), 1, "{resumed:?}");
     assert_eq!(resumed[0].0.as_ref(), Some(&pair.later_session));
+    // 同じセッションで続けたので、Track を作業中に戻す（#715）。
+    h.service.advance_track_progress().unwrap();
+    let later = track(&h.state().await, &pair.later);
+    assert_eq!(later.column, Column::InProgress);
 }
 
 /// dot に分けさせると、dot に組とファイルを1回知らせる。Track は変えない。
