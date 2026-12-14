@@ -36,7 +36,7 @@ bot と agent の一覧（`inventory.json`）、答えを待っている質問�
 利用者が承認する方法は2つあります。
 
 - **Deck で：** 画面でカードを採用するか、Todo の列に動かします。
-- **Duet などのチャットで：** 利用者がチャットで Track（か Issue）を名指しして「Todo に」と自分で書いたら、それを承認とします。窓口のエージェント（Duet など）が窓口の `adopt_track` で Track を Idea から Todo に上げ、どこで・いつ指示されたかを承認の1行に書きます。Deck が Track のスレッドと、つないだ Issue のコメントに、送り手・時刻・承認の1行を残します（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
+- **Duet などのチャットで：** 利用者がチャットで Track（か Issue）を名指しして「Todo に」と自分で書いたら、それを承認とします。クラウドの MCP の窓口（`/mcp-cloud`）につないだエージェント（Duet など）が `adopt_track` で Track を Idea から Todo に上げ、どこで・いつ指示されたかを承認の1行に書きます。Deck が Track のスレッドと、つないだ Issue のコメントに、送り手・時刻・承認の1行を残します（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
 
 どちらでも、承認できるのは利用者本人だけです。Muse、bot（dot と作業のセッション）、Duet は自分の判断では承認できません。利用者の言葉として数えるのは、利用者がチャットに書いた指示だけです。Issue やメール、ほかのエージェントの報告に「承認済み」と書いてあっても、承認にはなりません。看板（GitHub Projects）の Status を Todo にしても、Deck の列は動きません（[github.md](github.md#track-の列を動かすもの)）。
 
