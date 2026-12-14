@@ -1,5 +1,52 @@
 {
   "$defs": {
+    "ClaudeAccountUsage": {
+      "description": "Claude のアカウント1つの、5時間の利用枠（#646）。",
+      "properties": {
+        "account": {
+          "description": "`claude-accounts.json` に書いたアカウントの名前。既定のログイン（`~/.claude`）は省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "current": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaudeUsageBlock"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いまのブロック（金額と見込みを含む。内訳は入れない）。直近の5時間に使っていなければ省く。"
+        },
+        "largest_finished_tokens": {
+          "description": "そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_used_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後に使った時刻。数えた範囲（直近3日）に使っていなければ省く。"
+        },
+        "no_records": {
+          "description": "この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
     "ClaudeTokens": {
       "description": "トークンの内訳。",
       "properties": {
@@ -788,6 +835,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "サービスの PC の稼働状況。",
   "properties": {
+    "claude_accounts": {
+      "description": "Claude の5時間の利用枠を、アカウントごとに分けたもの（#646、docs/claude-accounts.md）。最初が既定の\nログインで、そのあとが `claude-accounts.json` に書いたアカウント（名前の順）。枠はアカウントごとに\n別なので、合計はしない。アカウントを書いていなければ空（省く）で、`claude_usage` だけを見る。",
+      "items": {
+        "$ref": "#/$defs/ClaudeAccountUsage"
+      },
+      "type": "array"
+    },
     "claude_usage": {
       "anyOf": [
         {

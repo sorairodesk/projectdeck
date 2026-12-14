@@ -47,6 +47,33 @@ pub struct HostStatus {
     /// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_usage: Option<ClaudeUsage>,
+    /// Claude の5時間の利用枠を、アカウントごとに分けたもの（#646、docs/claude-accounts.md）。最初が既定の
+    /// ログインで、そのあとが `claude-accounts.json` に書いたアカウント（名前の順）。枠はアカウントごとに
+    /// 別なので、合計はしない。アカウントを書いていなければ空（省く）で、`claude_usage` だけを見る。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claude_accounts: Vec<ClaudeAccountUsage>,
+}
+
+/// Claude のアカウント1つの、5時間の利用枠（#646）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ClaudeAccountUsage {
+    /// `claude-accounts.json` に書いたアカウントの名前。既定のログイン（`~/.claude`）は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_records: bool,
+    /// いまのブロック（金額と見込みを含む。内訳は入れない）。直近の5時間に使っていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<ClaudeUsageBlock>,
+    /// そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[typeshare(serialized_as = "Option<I54>")]
+    pub largest_finished_tokens: Option<i64>,
+    /// 最後に使った時刻。数えた範囲（直近3日）に使っていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<Timestamp>,
 }
 
 /// Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。
@@ -530,6 +557,7 @@ mod tests {
             max_live_processes: None,
             note: None,
             claude_usage: None,
+            claude_accounts: Vec::new(),
         };
         assert_eq!(status.job_counts(), (2, 1));
         assert_eq!(status.cpu_others_permille(), 0);
