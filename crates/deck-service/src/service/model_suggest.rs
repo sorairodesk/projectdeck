@@ -15,7 +15,6 @@
 //! 根拠の考え方（Beta-Bernoulli の事後分布で、件数の少ない候補の不確かさを区間で見る）は Thompson
 //! sampling と同じ枠組み。乱数で引く代わりに区間の上端で「まだ分からない」を判定する。
 
-
 use super::run_outcomes::known_kind;
 use super::*;
 
