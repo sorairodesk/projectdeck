@@ -7,39 +7,28 @@
 //! - 答えの根拠の参照が渡した項目にないものは捨て、根拠が1つも残らない材料も捨てる。
 //! - claude が使えない・利用の枠が切れた・答えが壊れていたときは、材料なしで理由を返す（写しには残さず、
 //!   次に頼んだときにもう一度選ぶ）。振り返り自体は今までどおり返す。
-//! - 選ぶ役（[`WeeklyPicker`]）は、データの置き場ごとに差し替えられる（[`Service::set_weekly_picker`]、
-//!   試験用）。差し替えていなければ、Sonnet の使い捨ての `claude -p`（[`ClaudeWeeklyPicker`]）。
-//!   サービスの依存（`Deps`）に入れるまでのつなぎ。
+//! - 選ぶ役（[`deck_agent::WeeklyPicker`]）はサービスの依存（[`crate::Deps::picker`]）。本物は Sonnet の
+//!   使い捨ての `claude -p`（[`deck_agent::ClaudeWeeklyPicker`]。`bin/deck-service.rs` で組み、作業
+//!   フォルダはデータの置き場の `drafts/weekly-picks`）で、試験は偽物（[`deck_agent::FakeWeeklyPicker`]）。
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
-use deck_agent::{
-    AgentError, ClaudeWeeklyPicker, PickedMaterial, ProcessCliLauncher, WeeklyPickItem,
-    WeeklyPicker,
-};
+use deck_agent::{AgentError, PickedMaterial, WeeklyPickItem};
 use deck_api::*;
 
 use super::super::Service;
 use super::snapshots;
 
-/// 選ぶのに使うモデル。
-const PICK_MODEL: &str = "sonnet";
 /// 1つの種類から AI に渡す項目の数の上限。
 const ITEMS_PER_KIND: usize = 30;
 /// AI に渡す短い理由の長さの上限（文字数）。
 const NOTE_CHARS: usize = 120;
 
-/// データの置き場ごとに差し替えた選ぶ役。
-static PICKERS: Mutex<Option<HashMap<PathBuf, Arc<dyn WeeklyPicker>>>> = Mutex::new(None);
-/// 同時に2つ選ばない（同じ週を2回選ばないように、写しを見てから選ぶまでを1つずつにする）。
-static PICKING: Mutex<()> = Mutex::new(());
-
 impl Service {
     /// 来週の材料を選ぶ（`POST /v2/weekly-review/picks`）。答えは振り返り全体で、`picks` に材料が入る。
     pub fn weekly_picks(&self, request: &WeeklyPicksRequest) -> Result<WeeklyReview, ApiError> {
-        let _picking = PICKING
+        let _picking = self
+            .picking
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let query = WeeklyReviewQuery {
@@ -60,14 +49,14 @@ impl Service {
                 error: Some("この期間の振り返りに、選ぶもとになる項目がありません".into()),
             }
         } else {
-            let picker = file.as_deref().and_then(Path::parent).map(picker_for);
-            match picker {
+            // 写しを残す置き場がなければ選ばない（同じ週を何度も選ぶことになるため）。
+            match &file {
                 None => WeeklyPicks {
                     at,
                     picks: Vec::new(),
                     error: Some("データの置き場がないので選べません".into()),
                 },
-                Some(picker) => match picker.pick(&items) {
+                Some(_) => match self.picker.pick(&items) {
                     Ok(found) => WeeklyPicks {
                         at,
                         picks: checked(found, &evidence),
@@ -88,39 +77,6 @@ impl Service {
         review.picks = Some(picks);
         Ok(review)
     }
-
-    /// 来週の材料を選ぶ役を差し替える（このサービスのデータの置き場の分だけ）。試験で偽物を使う。
-    pub fn set_weekly_picker(&self, picker: Arc<dyn WeeklyPicker>) {
-        let Some(dir) = self
-            .weekly_reviews_file()
-            .and_then(|file| file.parent().map(Path::to_path_buf))
-        else {
-            return;
-        };
-        PICKERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_or_insert_with(HashMap::new)
-            .insert(dir, picker);
-    }
-}
-
-/// データの置き場の選ぶ役。差し替えていなければ本物。
-fn picker_for(data_dir: &Path) -> Arc<dyn WeeklyPicker> {
-    let set = PICKERS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .as_ref()
-        .and_then(|pickers| pickers.get(data_dir).cloned());
-    set.unwrap_or_else(|| {
-        // 使い捨ての `claude` の作業フォルダ。下書きと同じ置き場の中なので、セッションの一覧に出ない。
-        let cwd = data_dir.join("drafts").join("weekly-picks");
-        Arc::new(ClaudeWeeklyPicker::new(
-            ProcessCliLauncher::default(),
-            cwd,
-            PICK_MODEL,
-        ))
-    })
 }
 
 fn reason(error: AgentError) -> String {

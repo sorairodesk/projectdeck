@@ -316,6 +316,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         host_names: config.host_names.clone(),
         ideas: IdeaStore::new(settings.data_dir.join("ideas")),
         issues: GitHubIssueWriter::new(projects).with_accounts(gh_accounts.clone()),
+        // 来週の材料を選ぶ使い捨ての `claude` の作業フォルダ。下書きと同じ置き場の中なので、セッションの
+        // 一覧に出ない。
+        picker: Arc::new(deck_agent::ClaudeWeeklyPicker::new(
+            ProcessCliLauncher::default(),
+            draft_dir.join("weekly-picks"),
+            "sonnet",
+        )),
         drafter: Arc::new(ClaudeIdeaDrafter::new(
             ProcessCliLauncher::default(),
             draft_dir,

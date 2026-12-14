@@ -194,8 +194,7 @@ async fn ask_picks(h: &Harness, redo: bool) -> WeeklyReview {
 #[tokio::test]
 async fn picks_are_made_on_request_keep_known_evidence_and_stay_with_the_week() {
     let h = harness();
-    let picker = deck_agent::FakeWeeklyPicker::default();
-    h.service.set_weekly_picker(Arc::new(picker.clone()));
+    let picker = h.picker.clone();
     h.emit(vec![DeckEvent::AttentionOpened(attention(
         "d1",
         AttentionKind::Decision,
@@ -244,8 +243,7 @@ async fn picks_are_made_on_request_keep_known_evidence_and_stay_with_the_week() 
 #[tokio::test]
 async fn when_claude_cannot_pick_the_review_comes_back_with_the_reason_and_no_picks() {
     let h = harness();
-    let picker = deck_agent::FakeWeeklyPicker::default();
-    h.service.set_weekly_picker(Arc::new(picker.clone()));
+    let picker = h.picker.clone();
     h.emit(vec![DeckEvent::AttentionOpened(attention(
         "d1",
         AttentionKind::Decision,
@@ -266,10 +264,7 @@ async fn when_claude_cannot_pick_the_review_comes_back_with_the_reason_and_no_pi
 
     // 項目がない期間は AI を呼ばずに理由を返す。
     let other = harness();
-    let empty_picker = deck_agent::FakeWeeklyPicker::default();
-    other
-        .service
-        .set_weekly_picker(Arc::new(empty_picker.clone()));
+    let empty_picker = other.picker.clone();
     let empty = ask_picks(&other, false).await;
     assert!(empty.picks.unwrap().error.is_some());
     assert!(empty_picker.calls().is_empty());
