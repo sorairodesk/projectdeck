@@ -59,11 +59,13 @@ pub(crate) fn suggest(
             .then(a.row.executor.cmp(&b.row.executor))
             .then(effort_rank(a.row).cmp(&effort_rank(b.row)))
     });
+    let mut cheaper_first = false;
     if let [first, second, ..] = candidates.as_mut_slice()
-        && first.mean - second.mean <= CLOSE
+        && close(first.row, second.row)
         && second.row.median_cost_micro_usd < first.row.median_cost_micro_usd
     {
         std::mem::swap(first, second);
+        cheaper_first = true;
     }
 
     let mut answer = ModelSuggestion {
@@ -92,8 +94,13 @@ pub(crate) fn suggest(
         .filter(|second| quantile(second.row, 1.0 - TAIL) > first.mean)
         .map(|second| {
             let explore = executor(second);
+            let why = if cheaper_first {
+                "は採用の見込みが少し高いが費用も高いので"
+            } else {
+                "は採用が上回るかもしれないので"
+            };
             answer.note = format!(
-                "{}。{}は件数が少なく上回るかもしれないので、試す候補。{PRIORITY_NOTE}",
+                "{}。{}{why}、試す候補。{PRIORITY_NOTE}",
                 pick.evidence, explore.model
             );
             explore
@@ -152,6 +159,18 @@ fn beta_params(row: &RunTallyRow) -> (f64, f64) {
     let adopted = f64::from(row.adopted.min(row.runs));
     let others = f64::from(row.runs) - adopted;
     (adopted + 1.0, others + 1.0)
+}
+
+/// 2つの平均の差が [`CLOSE`] 以内か。浮動小数の誤差を避けて整数で比べる：
+/// (a1 / n1) − (a2 / n2) ≤ 1/20 を、n1·n2·20 を掛けて比べる（a は採用 + 1、n は件数 + 2）。
+fn close(first: &RunTallyRow, second: &RunTallyRow) -> bool {
+    let params = |row: &RunTallyRow| {
+        let adopted = i64::from(row.adopted.min(row.runs)) + 1;
+        (adopted, i64::from(row.runs) + 2)
+    };
+    let ((a1, n1), (a2, n2)) = (params(first), params(second));
+    let steps = (1.0 / CLOSE).round() as i64;
+    steps * (a1 * n2 - a2 * n1) <= n1 * n2
 }
 
 /// Beta 分布の平均。
@@ -273,6 +292,8 @@ impl Service {
         &self,
         query: &ModelSuggestionQuery,
     ) -> Result<ModelSuggestion, ApiError> {
+        // 空の企画は省いたのと同じ。
+        let project = query.project.clone().filter(|p| !p.0.trim().is_empty());
         let kind = known_kind(&query.kind).ok_or_else(|| ApiError {
             hint: None,
             kind: ApiErrorKind::Invalid,
@@ -283,17 +304,12 @@ impl Service {
         })?;
         let table = self
             .run_outcome_tally(&RunTallyQuery {
-                project: query.project.clone(),
+                project: project.clone(),
                 since: None,
                 until: None,
             })
             .map_err(internal)?;
-        Ok(suggest(
-            &table.rows,
-            kind,
-            query.project.clone(),
-            table.recording,
-        ))
+        Ok(suggest(&table.rows, kind, project, table.recording))
     }
 
     /// 決まった5つの種類すべての提案。台帳は1回だけ読む。
@@ -348,7 +364,7 @@ mod tests {
         assert!((incomplete_beta(2.0, 3.0, 0.5) - 11.0 / 16.0).abs() < 1e-12);
         // ln Γ(5) = ln 24。
         assert!((ln_gamma(5.0) - 24f64.ln()).abs() < 1e-12);
-        // Beta(10, 4)（13 件中 9 件採用）の 5% と 95% の分位点（数値積分で確かめた値）。
+        // Beta(10, 4)（12 件中 9 件採用）の 5% と 95% の分位点（数値積分で確かめた値）。
         let r = row("sonnet", 12, 9, 1);
         assert!(
             (quantile(&r, 0.05) - 0.505_350).abs() < 1e-4,
@@ -397,11 +413,17 @@ mod tests {
     #[test]
     fn a_cheaper_runner_up_moves_up_only_when_close() {
         // 0.75（opus, 高い）と 0.727（sonnet, 安い）：差は 0.05 以内なので安い方。
-        let close = pick(&[
+        let near = pick(&[
             row("opus", 30, 23, 3_000_000),
             row("sonnet", 20, 15, 1_000_000),
         ]);
-        assert_eq!(close.pick.unwrap().model, "sonnet");
+        assert_eq!(near.pick.as_ref().unwrap().model, "sonnet");
+        // 下げた方は、見込みが少し高いので試す候補に残り、理由は費用。
+        assert_eq!(near.explore.as_ref().unwrap().model, "opus");
+        assert!(near.note.contains("費用も高い"), "{}", near.note);
+        // ちょうど 0.05 の差（4/5 = 0.8 と 6/8 = 0.75）も近いとみなす。
+        assert!(close(&row("a", 3, 3, 1), &row("b", 6, 5, 1)));
+        assert!(!close(&row("a", 3, 3, 1), &row("b", 7, 5, 1)));
         // 0.75 と 0.6：離れているので平均の高い方のまま。
         let far = pick(&[
             row("opus", 30, 23, 3_000_000),
@@ -423,6 +445,16 @@ mod tests {
         let sure = pick(&[row("sonnet", 40, 28, 1), row("opus", 100, 30, 2)]);
         assert_eq!(sure.explore, None);
         assert!(!sure.note.contains("試す候補"));
+    }
+
+    #[test]
+    fn equal_means_put_the_cheaper_first_and_counts_are_clamped() {
+        let answer = pick(&[row("opus", 10, 5, 3), row("sonnet", 10, 5, 1)]);
+        assert_eq!(answer.pick.unwrap().model, "sonnet");
+        // 採用が件数を超える壊れた行は、件数までに抑える。
+        let mut broken = row("opus", 5, 5, 1);
+        broken.adopted = 9;
+        assert_eq!(beta_params(&broken), (6.0, 1.0));
     }
 
     #[test]

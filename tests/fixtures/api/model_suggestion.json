@@ -12,7 +12,7 @@
     "runs": 5
   },
   "kind": "implement",
-  "note": "この種類では sonnet（claude_code・high）が 12 件中 9 件採用。提案は根拠つきの目安で、Track・企画の設定のモデルが優先",
+  "note": "この種類では sonnet（claude_code・high）が 12 件中 9 件採用。opusは採用が上回るかもしれないので、試す候補。提案は根拠つきの目安で、Track・企画の設定のモデルが優先",
   "pick": {
     "adopted": 9,
     "adoption_permille": 714,

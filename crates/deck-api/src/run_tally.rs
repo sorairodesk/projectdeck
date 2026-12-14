@@ -127,9 +127,12 @@ pub struct ModelSuggestion {
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SuggestedExecutor {
+    /// 実行役の名前（分からなければ省く）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<String>,
+    /// モデル。
     pub model: String,
+    /// 推論の強さ（省けば既定）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
     /// 数えた件数。

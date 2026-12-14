@@ -4810,8 +4810,11 @@ public struct MessagePageQuery: Codable, Sendable, Equatable, Hashable {
 
 /// 提案の中の実行役1つと、その根拠の数。
 public struct SuggestedExecutor: Codable, Sendable, Equatable, Hashable {
+	/// 実行役の名前（分からなければ省く）。
 	public let executor: String?
+	/// モデル。
 	public let model: String
+	/// 推論の強さ（省けば既定）。
 	public let effort: Effort?
 	/// 数えた件数。
 	public let runs: UInt32

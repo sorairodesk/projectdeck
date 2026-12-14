@@ -69,6 +69,10 @@ async fn the_suggestion_needs_enough_runs_and_gives_its_evidence() {
     // 決まった5つ以外の種類と、種類のない問い合わせは断る。
     error(h.get(&path("kind=unknown")).await, ApiErrorKind::Invalid).await;
     error(h.get(MODEL_SUGGESTION_PATH).await, ApiErrorKind::Invalid).await;
+    // 空の企画は省いたのと同じ。
+    let blank: ModelSuggestion = read(h.get(&path("kind=implement&project=")).await).await;
+    assert_eq!(blank.project, None);
+    assert_eq!(blank.pick.unwrap().model, "sonnet");
 }
 
 #[tokio::test]
@@ -96,6 +100,11 @@ async fn the_dot_sees_suggestions_and_create_track_keeps_its_model() {
     let implement = list.iter().find(|s| s["kind"] == "implement").unwrap();
     assert_eq!(implement["pick"]["model"], "sonnet");
     assert_eq!(implement["project"], "p");
+    // 受け持ちの外の企画は空。
+    let other = serde_json::json!({ "sections": ["model_suggestions"], "project": "q" });
+    let (_, text) = tool(&app, "project-p", "deck_state", other).await;
+    let state: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(state["model_suggestions"], serde_json::json!([]));
 
     // create_track の答えに、種類の提案を添える。Track のモデルは変えない。
     let made = serde_json::json!({ "title": "実装", "kind": "implement" });

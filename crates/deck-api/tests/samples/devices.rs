@@ -483,7 +483,7 @@ pub fn cases() -> Vec<Case> {
                     median_cost_micro_usd: 3_100_000,
                     evidence: "この種類では opus（claude_code・high）が 5 件中 3 件採用".into(),
                 }),
-                note: "この種類では sonnet（claude_code・high）が 12 件中 9 件採用。提案は根拠つきの目安で、Track・企画の設定のモデルが優先".into(),
+                note: "この種類では sonnet（claude_code・high）が 12 件中 9 件採用。opusは採用が上回るかもしれないので、試す候補。提案は根拠つきの目安で、Track・企画の設定のモデルが優先".into(),
             },
         ),
         case(

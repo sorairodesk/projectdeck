@@ -835,8 +835,14 @@ fn call(
                 summary["hosts"] = hosts_summary(service, &options)?;
             }
             if options.wants("model_suggestions") {
-                let project = options.project.clone().or_else(|| scope.clone());
-                summary["model_suggestions"] = suggestions_summary(service, project)?;
+                // 受け持ちの外の企画は、ほかの部分と同じく空にする。
+                summary["model_suggestions"] = match (&scope, &options.project) {
+                    (Some(own), Some(asked)) if own != asked => json!([]),
+                    _ => {
+                        let project = options.project.clone().or_else(|| scope.clone());
+                        suggestions_summary(service, project)?
+                    }
+                };
             }
             summary["go_ahead"] = service.devices().go_ahead.into();
             Ok(summary)
