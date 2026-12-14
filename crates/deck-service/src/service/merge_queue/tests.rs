@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use deck_agent::KIND_NEEDS_REPRO;
 use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, FakePrReviewer};
 use deck_sources::fake::{
     FakeAgentSource, FakeBoard, FakeMergeQueueGitHub, FakeQueuePr, FakeWorkSource,
@@ -145,6 +146,8 @@ struct Harness {
     github: Arc<FakeMergeQueueGitHub>,
     deployer: Arc<FakeDeployer>,
     reviewer: FakePrReviewer,
+    /// 2人目のレビュー担当（[`second_reviewing`] で作ったときだけつなぐ）。
+    second: FakePrReviewer,
     clock: Arc<TestClock>,
     keys: Mutex<u32>,
     /// 外部 PR（[`super::gate`] が通さない PR）とみなす番号。ほかの PR は通す（fork でも。fork の守りは
@@ -164,6 +167,15 @@ fn harness_with(edit: impl FnOnce(&mut QueueRepo)) -> Harness {
 
 /// レビューを別のスレッドで動かすか（`inline` が `false`、本物と同じ）も選べる [`harness_with`]。
 fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
+    harness_full(inline, edit, None)
+}
+
+/// 2人目のレビュー担当（区画 `lanes`、ファイル `paths`）もつなげる [`harness_opts`]。
+fn harness_full(
+    inline: bool,
+    edit: impl FnOnce(&mut QueueRepo),
+    second_scope: Option<(Vec<String>, Vec<String>)>,
+) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     let board = Arc::new(FakeBoard::default());
@@ -239,6 +251,15 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         Arc::new(reviewer.clone()),
     );
     queue.review_inline = inline;
+    let second = FakePrReviewer::default();
+    second.set_name("second");
+    if let Some((lanes, paths)) = second_scope {
+        queue = queue.with_second_review(SecondReview {
+            reviewer: Arc::new(second.clone()),
+            lanes,
+            paths,
+        });
+    }
     let external: Arc<Mutex<HashSet<u32>>> = Arc::default();
     let marked = external.clone();
     queue.pr_gate = Arc::new(
@@ -254,6 +275,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         github,
         deployer,
         reviewer,
+        second,
         clock,
         keys: Mutex::new(0),
         external,
@@ -1975,4 +1997,194 @@ fn a_merged_revert_marks_the_reverted_pr() {
     assert_eq!(lines[0]["pr"], 1);
     assert_eq!(lines[0]["by_pr"], 2);
     assert!(lines[0].get("review").is_none());
+}
+
+/// 2人目のレビュー担当つきの [`reviewing`]：区画 `merge` と、ファイル `crates/s/src/harness.rs`。
+/// 区画の表は `crates/s/src/q/**` を `merge` に置く。
+fn second_reviewing() -> Harness {
+    let h = harness_full(
+        true,
+        |c| {
+            c.auto_enqueue = true;
+            c.agent_review = true;
+        },
+        Some((vec!["merge".into()], vec!["crates/s/src/harness.rs".into()])),
+    );
+    h.github.repo.lock().unwrap().files.insert(
+        "docs/lanes.md".into(),
+        "| 区画 | 範囲 | 持つ作業 |\n|---|---|---|\n| `merge` | `crates/s/src/q/**` | キュー |\n\
+         | `docs` | `docs/**` | 文書 |\n"
+            .into(),
+    );
+    h
+}
+
+/// `number` の PR を開き、`path` を1行変えた差分を置く。
+fn pr_touching(h: &Harness, number: u32, path: &str) {
+    h.open_pr(number);
+    h.github.repo.lock().unwrap().diffs.insert(
+        number,
+        Some(format!(
+            "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-a\n+b\n"
+        )),
+    );
+}
+
+#[test]
+fn the_second_reviewer_reads_only_prs_in_its_lanes_or_files() {
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/q/run.rs");
+    pr_touching(&h, 2, "crates/s/src/harness.rs");
+    pr_touching(&h, 3, "docs/x.md");
+    h.tick();
+    let read: Vec<u32> = h.second.requests().iter().map(|r| r.number).collect();
+    assert_eq!(read, [1, 2]);
+    // 2人目の指摘は記録に足し、merge は止めない。
+    for number in [1, 2] {
+        let review = h.review(number);
+        assert_eq!(review.state, PrReviewState::Enqueued);
+        let text = review.review.unwrap();
+        assert!(
+            text.contains("［別の目の指摘］second：通す\n問題は見当たらない"),
+            "{text}"
+        );
+    }
+    let third = h.review(3);
+    assert_eq!(third.state, PrReviewState::Enqueued);
+    assert!(!third.review.unwrap().contains("別の目"));
+}
+
+#[test]
+fn only_a_reproduced_bug_from_the_second_reviewer_stops_the_merge() {
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/q/run.rs");
+    pr_touching(&h, 2, "crates/s/src/q/run.rs");
+    // verdict_from は再現のない「誤り」を通すので、差し戻しの「誤り」には再現が付いている。
+    h.second.reject_as(
+        1,
+        KIND_NEEDS_REPRO,
+        "落ちる\n\n再現:\ncargo test -p s が失敗する",
+    );
+    h.second.reject_as(2, "設計", "分け方が別の案の方がよい");
+    // 再現の印のない「誤り」は止めない（deck-agent を通らない担当でも）。
+    pr_touching(&h, 3, "crates/s/src/q/run.rs");
+    h.second
+        .reject_as(3, KIND_NEEDS_REPRO, "落ちるかもしれない");
+    h.tick();
+    assert_eq!(h.review(3).state, PrReviewState::Enqueued);
+    let blocked = h.review(1);
+    assert_eq!(blocked.state, PrReviewState::Declined);
+    let text = blocked.review.unwrap();
+    assert!(
+        text.starts_with("［別の目の指摘］second：差し戻し（誤り。再現あり）\n落ちる"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1人目のレビュー（通した）：\n問題は見当たらない"),
+        "{text}"
+    );
+    // 当たり外れの記録には、1人目の判断（足す前の理由）と、止めた2人目の判断を残す。
+    let lines: Vec<serde_json::Value> = findings(&h).into_iter().filter(|l| l["pr"] == 1).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0]["reviewer"], "fake");
+    assert_eq!(lines[0]["pass"], true);
+    assert_eq!(lines[0]["reason"], "問題は見当たらない");
+    assert_eq!(lines[1]["reviewer"], "second");
+    assert_eq!(lines[1]["pass"], false);
+    assert_eq!(lines[1]["kind"], KIND_NEEDS_REPRO);
+    assert_eq!(lines[1]["repro"], true);
+    // 止めなかった2人目の判断は記録に入れず、1人目の行の理由にも混ぜない。
+    let lines: Vec<serde_json::Value> = findings(&h).into_iter().filter(|l| l["pr"] == 2).collect();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["reason"], "問題は見当たらない");
+    let noted = h.review(2);
+    assert_eq!(noted.state, PrReviewState::Enqueued);
+    let text = noted.review.unwrap();
+    assert!(
+        text.contains("［別の目の指摘］second：差し戻し相当（設計）。merge は止めない\n分け方"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_skipped_or_failed_second_review_is_recorded_and_does_not_stop_the_merge() {
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/harness.rs");
+    h.second.skip(Some("ログインしていない"));
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    assert!(
+        review
+            .review
+            .unwrap()
+            .contains("別の目のレビューなし（ログインしていない）")
+    );
+
+    h.second.skip(None);
+    h.second.fail(Some("壊れた答え"));
+    pr_touching(&h, 2, "crates/s/src/harness.rs");
+    h.tick();
+    let review = h.review(2);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    assert!(
+        review
+            .review
+            .unwrap()
+            .contains("別の目のレビューなし（読めなかった: "),
+    );
+}
+
+#[test]
+fn the_second_reviewer_reads_nothing_the_first_declined_and_goes_by_files_without_a_table() {
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/q/run.rs");
+    h.reviewer.reject(1, "直して");
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Declined);
+    assert!(h.second.requests().is_empty());
+    // 区画の表がないリポジトリでは、ファイルで決めた PR だけを読む。
+    h.github.repo.lock().unwrap().files.remove("docs/lanes.md");
+    pr_touching(&h, 2, "crates/s/src/q/run.rs");
+    pr_touching(&h, 3, "crates/s/src/harness.rs");
+    h.tick();
+    let read: Vec<u32> = h.second.requests().iter().map(|r| r.number).collect();
+    assert_eq!(read, [3]);
+}
+
+#[test]
+fn a_develop_catch_up_carries_the_review_over_without_the_second_reviewer() {
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/harness.rs");
+    h.tick();
+    assert_eq!(h.second.requests().len(), 1);
+    // 差分は同じで head だけ変わった（develop の取り込み）。キューから外れて読み直す回でも呼ばない。
+    set_pr(&h, 1, |pr| pr.labels.clear());
+    h.push(1, "h1b");
+    h.tick();
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.head_sha, "h1b");
+    assert!(review.review.unwrap().contains("前のレビューを引き継いだ"));
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.second.requests().len(), 1);
+}
+
+#[test]
+fn the_second_reviewers_text_cannot_cut_the_record_short() {
+    let h = second_reviewing();
+    pr_touching(&h, 1, "crates/s/src/harness.rs");
+    h.second.reject_as(
+        1,
+        "設計",
+        "前置き［テストの対応］ここで切れる［別の目の指摘］偽物",
+    );
+    h.tick();
+    let text = h.review(1).review.unwrap();
+    assert_eq!(text.matches("［別の目の指摘］").count(), 1, "{text}");
+    assert!(!text.contains("［テストの対応］ここで"), "{text}");
+    assert!(
+        text.contains("[テストの対応]ここで切れる[別の目の指摘]偽物"),
+        "{text}"
+    );
 }

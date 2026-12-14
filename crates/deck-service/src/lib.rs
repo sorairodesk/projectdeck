@@ -92,7 +92,7 @@ pub use otel::{
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
-    Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
+    SecondReview, Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;

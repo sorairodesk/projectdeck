@@ -15,14 +15,22 @@
 //!    処理のたびに決め直す（GitHub を読み直さず AI も使わないので軽い）。理由が変わったときだけ記録を書く。
 //! 3. ここから先はマージキュー（入った順に、CI が通り次第 merge する）。
 //!
+//! 1人目が通した PR のうち、決めた区画かファイルに触るものは、2人目のレビュー担当（[`SecondReview`]、
+//! 別の会社のモデル。#685）にも読ませる。2人目の指摘は「別の目の指摘」としてレビューの記録に足し、
+//! merge を止めるのは再現を付けた「誤り」だけにする。2人目が読めなかったときは
+//! 「別の目のレビューなし（理由）」を残して先へ進める。
+//!
 //! レビューは `claude` を動かして時間がかかるので、キューのロック（`queue_lock`）を持ったまま
 //! 待たない。別のスレッドの結果を [`Jobs`] に残し、次の回の定期の処理が受け取って記録する。記録は
 //! 保存するので、サービスを入れ替えても同じ head を読み直さない（途中だった件だけやり直す）。
 
 use std::collections::{HashMap, HashSet};
 
+use std::sync::Arc;
+
 use deck_agent::{
-    MAX_REVIEW_DIFF_CHARS, PrReviewRequest, PrReviewer, PrVerdict, escaped_review_len,
+    AgentError, KIND_NEEDS_REPRO, MAX_REVIEW_DIFF_CHARS, PrReviewRequest, PrReviewer, PrVerdict,
+    escaped_review_len,
 };
 use deck_api::{PrReview, PrReviewId, PrReviewState};
 use deck_sources::{MergeQueueGitHub, QueuePr};
@@ -40,6 +48,262 @@ pub(crate) const DRAFT_QUIET_SECS: i64 = 30 * 60;
 pub(crate) const FORK_REASON: &str =
     "fork からの PR は自動では読まない。人が中身を確かめて GitHub で merge してください";
 
+/// レビューの記録で、2人目の指摘が始まる印。
+pub(crate) const SECOND_FINDINGS: &str = "［別の目の指摘］";
+
+/// 2人目が読めなかったときに記録に残す言葉。
+const SECOND_NONE: &str = "別の目のレビューなし";
+
+/// 区画の表（2人目に読ませるかを、変えたファイルの区画で決める）。merge 先のブランチのものを読む
+/// （PR の中で表を書き換えて外れることができないように）。
+const LANES_TABLE: &str = "docs/lanes.md";
+
+/// 2人目のレビュー担当（別の会社のモデル、#685）。1人目が通した PR のうち、`lanes`（区画の表の名前）か
+/// `paths`（ファイルの道のりか `/**` で終わるフォルダ）に触るものだけを読む。
+#[derive(Clone)]
+pub struct SecondReview {
+    pub reviewer: Arc<dyn PrReviewer>,
+    pub lanes: Vec<String>,
+    pub paths: Vec<String>,
+}
+
+/// 差分で触ったファイル（足した・変えた・消した・名前を変えた前後）。2つ目は、道のりを読めなかった
+/// ファイルがあったか（そのときは念のため2人目に読ませる）。git が引用符で囲む道のり（ASCII でない文字・
+/// `"`・制御文字を含むもの、`core.quotePath`）は、C の形の書き方を戻して読む。
+fn touched_files(diff: &str) -> (Vec<String>, bool) {
+    let mut files: Vec<String> = Vec::new();
+    let mut unread = false;
+    // 今のファイルの頭で、道のりを1つでも読めたか（読めなければ `unread`）。
+    let mut block: Option<bool> = None;
+    let mut in_header = false;
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if block == Some(false) {
+                unread = true;
+            }
+            in_header = true;
+            let mut found = false;
+            // 中身のない変更（名前だけ・バイナリ）も拾う。空白を含む道のりは下の行で拾い直す。
+            if let Some((a, b)) = rest
+                .strip_prefix("a/")
+                .and_then(|rest| rest.split_once(" b/"))
+            {
+                found |= push_path(&mut files, a);
+                found |= push_path(&mut files, b);
+            }
+            block = Some(found);
+            continue;
+        }
+        if !in_header {
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_header = false;
+            continue;
+        }
+        let value = ["--- ", "+++ ", "rename from ", "rename to "]
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix));
+        let Some(value) = value else {
+            continue;
+        };
+        let value = match value.starts_with('"') {
+            true => match unquote(value.trim_end()) {
+                Some(value) => value,
+                None => continue,
+            },
+            false => value.trim_end().to_string(),
+        };
+        if value == "/dev/null" {
+            block = block.map(|_| true);
+            continue;
+        }
+        let path = match line.starts_with("rename ") {
+            true => Some(value.as_str()),
+            false => value
+                .strip_prefix("a/")
+                .or_else(|| value.strip_prefix("b/")),
+        };
+        if let Some(path) = path
+            && push_path(&mut files, path)
+        {
+            block = Some(true);
+        }
+    }
+    if block == Some(false) {
+        unread = true;
+    }
+    (files, unread)
+}
+
+/// 道のりを足す（重ならないように）。足せる道のりなら `true`。
+fn push_path(files: &mut Vec<String>, path: &str) -> bool {
+    let path = path.trim_end();
+    if path.is_empty() || path.contains('"') {
+        return false;
+    }
+    if !files.iter().any(|f| f == path) {
+        files.push(path.to_string());
+    }
+    true
+}
+
+/// git が引用符で囲んだ道のり（`"a/\346\227\245.md"` など）を戻す。読めなければ `None`。
+fn unquote(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut bytes = Vec::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let byte = match chars.next()? {
+            'n' => b'\n',
+            't' => b'\t',
+            'r' => b'\r',
+            'a' => 7,
+            'b' => 8,
+            'f' => 12,
+            'v' => 11,
+            '"' => b'"',
+            '\\' => b'\\',
+            d @ '0'..='3' => {
+                let mut value = d.to_digit(8)?;
+                for _ in 0..2 {
+                    value = value * 8 + chars.next()?.to_digit(8)?;
+                }
+                u8::try_from(value).ok()?
+            }
+            _ => return None,
+        };
+        bytes.push(byte);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+impl SecondReview {
+    /// この PR を2人目に読ませるか。区画の表を読めなかったときは、念のため読ませる。
+    fn wanted(
+        &self,
+        github: &dyn MergeQueueGitHub,
+        repo: &RepoRef,
+        base: &str,
+        diff: &str,
+    ) -> bool {
+        let (files, unread) = touched_files(diff);
+        if unread
+            || files
+                .iter()
+                .any(|file| crate::config::path_listed(&self.paths, file))
+        {
+            return true;
+        }
+        if self.lanes.is_empty() || files.is_empty() {
+            return false;
+        }
+        match github.file_text(repo, LANES_TABLE, base) {
+            Ok(Some(text)) => {
+                let table = crate::service::lane_drift::LaneTable::parse(&text);
+                files.iter().any(|file| {
+                    matches!(table.lane_of(file),
+                        crate::service::lane_drift::Lane::Named(lane) if self.lanes.contains(&lane))
+                })
+            }
+            Ok(None) => false,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 別の目のレビュー: {} の {LANES_TABLE} を読めないので、念のため読ませる: {error}",
+                    repo_key(repo)
+                );
+                true
+            }
+        }
+    }
+
+    /// 1人目が通した判断（`first`、担当 `who`）に2人目の判断を合わせる。止めるのは再現を付けた「誤り」
+    /// だけで、そのときの担当は2人目。それ以外は1人目の判断のまま、理由に2人目の指摘か、読めなかった
+    /// 理由を足す。当たり外れの記録には、1人目の判断（足す前の理由）と、止めたときだけ2人目の判断を残す。
+    fn look(&self, request: &PrReviewRequest, first: PrVerdict, who: String) -> Looked {
+        let name = self.reviewer.name();
+        let mut findings = vec![(who.clone(), first.clone())];
+        let noted = |text: String| PrVerdict {
+            reason: format!("{}\n\n{text}", first.reason),
+            ..first.clone()
+        };
+        let verdict = match self.reviewer.review(request) {
+            Ok(mut second) => {
+                // 2人目の理由はモデルが PR を読んで書くので、記録の文を切る印を含めない。
+                second.reason = unmark(&second.reason);
+                // 再現の印は deck-agent が付ける（`verdict_from`）。印のない「誤り」は止めない。
+                let reproduced = second.kind.as_deref() == Some(KIND_NEEDS_REPRO)
+                    && second.reason.contains(REPRO_MARK);
+                if !second.pass && reproduced {
+                    let reason = format!(
+                        "{SECOND_FINDINGS}{name}：差し戻し（{KIND_NEEDS_REPRO}。再現あり）\n{}\n\n\
+                         1人目のレビュー（通した）：\n{}",
+                        second.reason, first.reason
+                    );
+                    findings.push((name.clone(), second.clone()));
+                    return Looked {
+                        verdict: PrVerdict {
+                            pass: false,
+                            reason,
+                            test_ideas: first.test_ideas,
+                            kind: second.kind,
+                        },
+                        who: name,
+                        findings,
+                    };
+                }
+                let what = match (second.pass, second.kind.as_deref()) {
+                    (true, _) => "通す".to_string(),
+                    (false, Some(kind)) => format!("差し戻し相当（{kind}）。merge は止めない"),
+                    (false, None) => "差し戻し相当。merge は止めない".to_string(),
+                };
+                noted(format!(
+                    "{SECOND_FINDINGS}{name}：{what}\n{}",
+                    second.reason
+                ))
+            }
+            Err(AgentError::ReviewSkipped(reason)) => noted(format!("{SECOND_NONE}（{reason}）")),
+            Err(error) => {
+                let error: String = error.to_string().chars().take(200).collect();
+                eprintln!(
+                    "deck-service: 別の目のレビュー: {} の #{} を読めなかった: {error}",
+                    request.repo, request.number
+                );
+                noted(format!("{SECOND_NONE}（読めなかった: {error}）"))
+            }
+        };
+        Looked {
+            verdict,
+            who,
+            findings,
+        }
+    }
+}
+
+/// 再現の印（deck-agent の `verdict_from` が理由に足すもの。review_findings の `repro` と同じ）。
+const REPRO_MARK: &str = "\n\n再現:\n";
+
+/// レビューの記録の文で区切りに使う印を、似た形の文字に置き換える（通知や作業セッションへの差し戻しが
+/// 印で文を切るため）。
+fn unmark(text: &str) -> String {
+    text.replace(super::test_map::SECTION, "[テストの対応]")
+        .replace(super::test_ideas::SECTION, "[テストの案]")
+        .replace(SECOND_FINDINGS, "[別の目の指摘]")
+}
+
+/// 2人目と合わせた結果。
+struct Looked {
+    verdict: PrVerdict,
+    who: String,
+    /// 当たり外れの記録に残す（担当, 判断）。
+    findings: Vec<(String, PrVerdict)>,
+}
+
 /// 1つのレビューの鍵：`owner/name`（小文字）、PR の番号、読んだ head。
 type JobKey = (String, u32, String);
 
@@ -53,6 +317,9 @@ struct Outcome {
     reviewer: Option<String>,
     /// 差分の変えた行だけの指紋（[`super::prechecks::diff_print`]）。差分を読めたときだけ（#249）。
     diff: Option<String>,
+    /// 当たり外れの記録に残す判断（担当, 判断）の並び。`None` なら（`reviewer`, `verdict`）を残す。
+    /// 2人目も読んだときに、記録の文に足した2人目の指摘を混ぜずに担当ごとの判断を残すため（#685）。
+    findings: Option<Vec<(String, PrVerdict)>>,
 }
 
 enum Slot {
@@ -109,8 +376,8 @@ fn legacy_declined(entry: &MergeQueueEntry) -> bool {
 /// 当たれば AI を呼ばずに差し戻し、変更が前に通した head（`passed`）と同じなら前の判断を引き継ぐ。
 fn run_review(
     github: &dyn MergeQueueGitHub,
-    reviewer: &dyn PrReviewer,
-    repo: &RepoRef,
+    (reviewer, second): (&dyn PrReviewer, Option<&SecondReview>),
+    (repo, base): (&RepoRef, &str),
     pr: &QueuePr,
     passed: Option<u64>,
     (guide_files, who): (Vec<std::path::PathBuf>, String),
@@ -130,6 +397,7 @@ fn run_review(
             tests: None,
             reviewer: None,
             diff: None,
+            findings: None,
         });
     }
     let material = github
@@ -147,6 +415,7 @@ fn run_review(
             tests: None,
             reviewer: None,
             diff: None,
+            findings: None,
         });
     }
     // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
@@ -167,6 +436,7 @@ fn run_review(
             tests: tests.clone(),
             reviewer: None,
             diff: diff_print.clone(),
+            findings: None,
         })
     };
     let too_large =
@@ -216,12 +486,21 @@ fn run_review(
     let verdict = reviewer
         .review(&request)
         .map_err(|error| error.to_string())?;
+    // 1人目が通したら、決めた区画かファイルに触る PR だけを2人目にも読ませる（#685）。
+    let (verdict, who, findings) = match second {
+        Some(second) if verdict.pass && second.wanted(github, repo, base, &request.diff) => {
+            let looked = second.look(&request, verdict, who);
+            (looked.verdict, looked.who, Some(looked.findings))
+        }
+        _ => (verdict, who, None),
+    };
     Ok(Outcome {
         verdict,
         print: Some(print),
         tests,
         reviewer: Some(who),
         diff: diff_print,
+        findings,
     })
 }
 
@@ -322,6 +601,7 @@ impl MergeQueue {
         let passed = self.jobs().passed.get(&(name.clone(), pr.number)).copied();
         let key = (name, pr.number, pr.head_sha.clone());
         let (github, reviewer) = (self.github.clone(), self.reviewer.clone());
+        let (second, base) = (self.second_review.clone(), config.base.clone());
         let (repo, pr) = (config.repo.clone(), pr.clone());
         let crate::ResolvedReview { files, used } = guide;
         let number = pr.number;
@@ -333,8 +613,8 @@ impl MergeQueue {
         let started = self.spawn(key, config.review_parallel.max(1), move || {
             run_review(
                 &*github,
-                &*reviewer,
-                &repo,
+                (&*reviewer, second.as_ref()),
+                (&repo, &base),
                 &pr,
                 passed,
                 (files, who),
@@ -653,18 +933,28 @@ impl Service {
                     tests,
                     reviewer,
                     diff,
+                    findings,
                 })) => {
                     review.updated_at = now;
-                    // 指摘ごとの当たり外れを残す（#249）。
-                    self.note_review_finding(
-                        super::review_findings::Judged {
-                            review: &review,
-                            reviewer: reviewer.as_deref(),
-                            verdict: &verdict,
-                            diff: diff.as_deref(),
-                        },
-                        now,
-                    );
+                    // 指摘ごとの当たり外れを残す（#249）。2人目も読んだときは担当ごとに（#685）。
+                    let judged: Vec<(Option<String>, PrVerdict)> = match findings {
+                        Some(findings) => findings
+                            .into_iter()
+                            .map(|(who, verdict)| (Some(who), verdict))
+                            .collect(),
+                        None => vec![(reviewer, verdict.clone())],
+                    };
+                    for (reviewer, judged) in &judged {
+                        self.note_review_finding(
+                            super::review_findings::Judged {
+                                review: &review,
+                                reviewer: reviewer.as_deref(),
+                                verdict: judged,
+                                diff: diff.as_deref(),
+                            },
+                            now,
+                        );
+                    }
                     // テストの案は、対応が見つからない本体のファイルがあるときだけ使う（#251）。
                     let ideas = verdict
                         .test_ideas
@@ -844,6 +1134,43 @@ mod tests {
         reviews.extend((1..=3).map(|n| review("a", 100 + n, PrReviewState::Held, 0)));
         let shown = visible_reviews(reviews, |_| false);
         assert_eq!(shown.len(), limit as usize * 2 + 3);
+    }
+
+    #[test]
+    fn touched_files_include_deleted_renamed_and_binary_files() {
+        let diff = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n\
+                    -x\n+--- a/not/a/file.rs\n\
+                    diff --git a/src/gone.rs b/src/gone.rs\ndeleted file mode 100644\n\
+                    --- a/src/gone.rs\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n\
+                    diff --git a/src/old.rs b/src/new.rs\nsimilarity index 100%\n\
+                    rename from src/old.rs\nrename to src/new.rs\n\
+                    diff --git a/img/a.png b/img/a.png\nBinary files a/img/a.png and b/img/a.png differ\n";
+        assert_eq!(
+            touched_files(diff),
+            (
+                vec![
+                    "src/a.rs".to_string(),
+                    "src/gone.rs".into(),
+                    "src/old.rs".into(),
+                    "src/new.rs".into(),
+                    "img/a.png".into()
+                ],
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn quoted_paths_are_read_and_unreadable_ones_are_flagged() {
+        // ASCII でない名前は、git が引用符で囲み、バイトを8進で書く。
+        let diff = "diff --git \"a/h/\\346\\227\\245.md\" \"b/h/\\346\\227\\245.md\"\n\
+                    new file mode 100644\n--- /dev/null\n+++ \"b/h/\\346\\227\\245.md\"\n@@ -0,0 +1 @@\n+x\n";
+        assert_eq!(touched_files(diff), (vec!["h/日.md".to_string()], false));
+        // 中身のない変更で、道のりが引用符つきの1行にしかないものは読めない扱い。
+        let diff = "diff --git \"a/\\346.png\" \"b/\\346.png\"\nBinary files differ\n";
+        assert_eq!(touched_files(diff), (vec![], true));
+        assert_eq!(unquote(r#""a\"b\\c\tq""#).as_deref(), Some("a\"b\\c\tq"));
+        assert_eq!(unquote(r#""\9""#), None);
     }
 
     #[test]

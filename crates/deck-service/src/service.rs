@@ -86,7 +86,9 @@ pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
     MAX_ROUNDS_RANGE,
 };
-pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
+pub use merge_queue::{
+    Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
+};
 mod harness;
 pub use harness::apply_work_harness;
 mod decision_packs;
