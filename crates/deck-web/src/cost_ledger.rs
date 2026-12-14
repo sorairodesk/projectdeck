@@ -4,10 +4,21 @@
 use std::collections::HashMap;
 
 use deck_api::{
-    CostLedger, CostLedgerRow, CostLedgerRowKind, CostTally, ProjectId, Timestamp, TrackId,
+    CostLedger, CostLedgerRow, CostLedgerRowKind, CostTally, DeviceRoute, ProjectId, Timestamp,
+    TrackId, percent_encode,
 };
 
 use crate::claude_usage::{ShareRow, month_day, tokens, usd};
+
+/// 期間を決めて台帳を読むパス（`GET /v2/cost-ledger?since=…&until=…`）。
+pub fn api_path(since: Timestamp, until: Timestamp) -> String {
+    format!(
+        "{}?since={}&until={}",
+        DeviceRoute::GetCostLedger.path(),
+        percent_encode(&since.to_string()),
+        percent_encode(&until.to_string())
+    )
+}
 
 /// 稼働状況の画面に出す費用の台帳。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,7 +134,7 @@ fn tally_tokens(tally: &CostTally) -> i64 {
 }
 
 /// 合計に占める割合（千分率）。金額がなければトークンで比べる。
-fn share(part: &CostTally, total: &CostTally) -> u32 {
+pub fn share(part: &CostTally, total: &CostTally) -> u32 {
     let (part, whole) = if total.cost_micro_usd > 0 {
         (part.cost_micro_usd, total.cost_micro_usd)
     } else {
