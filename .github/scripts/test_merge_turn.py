@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import merge_turn  # noqa: E402
-from merge_turn import ERROR_GITHUB, TURN, WAIT, Pr, answer, decide, is_wip, update  # noqa: E402
+from merge_turn import ERROR_GITHUB, TURN, WAIT, Pr, answer, decide, ensure_base_ci, is_wip, update  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.timezone.utc)
 
@@ -170,6 +170,36 @@ class Update(unittest.TestCase):
     def test_no_turn_presses_nothing(self):
         self.assertEqual(update("o/r", None, [], "ci.yml"), TURN)
         self.assertEqual(self.calls, [])
+
+
+class BaseCi(unittest.TestCase):
+    def setUp(self):
+        self.calls = []
+        self.total = 0
+        self._gh = merge_turn.gh_api
+
+        def fake(path, *extra):
+            self.calls.append((path, extra))
+            if path.endswith("/branches/develop"):
+                return {"commit": {"sha": "ccc"}}
+            if "/runs?" in path:
+                return {"total_count": self.total}
+            return None
+
+        merge_turn.gh_api = fake
+
+    def tearDown(self):
+        merge_turn.gh_api = self._gh
+
+    def test_dispatches_when_head_has_no_run(self):
+        self.assertEqual(ensure_base_ci("o/r", "develop", "ci.yml"), TURN)
+        self.assertIn("head_sha=ccc", self.calls[1][0])
+        self.assertEqual(self.calls[-1], ("repos/o/r/actions/workflows/ci.yml/dispatches", ("-X", "POST", "-f", "ref=develop")))
+
+    def test_does_nothing_when_head_already_ran(self):
+        self.total = 1
+        self.assertEqual(ensure_base_ci("o/r", "develop", "ci.yml"), TURN)
+        self.assertFalse(any("dispatches" in path for path, _ in self.calls))
 
 
 class GhApi(unittest.TestCase):
