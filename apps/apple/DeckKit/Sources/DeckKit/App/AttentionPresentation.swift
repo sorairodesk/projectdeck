@@ -73,16 +73,21 @@ extension Presentation {
     }
 
     public static func answerSummary(_ item: AttentionItem) -> String {
-        switch item.answer {
+        guard let answer = item.answer else { return item.status == .dismissed ? "取り下げ" : "回答済み" }
+        return answerLabel(answer, options: item.options)
+    }
+
+    /// 答えの短い言い方（「データのフォルダに置く」「許可」「拒否：理由」など）。
+    public static func answerLabel(_ answer: AttentionAnswer, options: [String]?) -> String {
+        switch answer {
         case .choice(let choice):
-            let options = item.options ?? []
+            let options = options ?? []
             return choice.indexes.compactMap { Int($0) < options.count ? options[Int($0)] : nil }
                 .joined(separator: "、")
         case .text(let text): return text.text
         case .allow(let allow): return allow.remember ? "許可（以後も）" : "許可"
         case .deny(let deny): return deny.message.isEmpty ? "拒否" : "拒否：\(deny.message)"
         case .dismiss: return "取り下げ"
-        case nil: return item.status == .dismissed ? "取り下げ" : "回答済み"
         }
     }
 }
