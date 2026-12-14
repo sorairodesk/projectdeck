@@ -43,6 +43,9 @@ jobs:
       # 見出しを変えたりしたときに、どのファイルのどのリンクかと直し方を出して落とす。外のリンクは見ない。
       - name: 文書のリンクの確認
         run: python3 .github/scripts/doc_links.py
+      # .github/scripts の Python の試験（取り込み直す番の決め方など）。GitHub は読まない。
+      - name: スクリプトの試験
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
       # ドキュメント（cargo doc）が壊れたリンクなしでビルドできるか。中の決まりの説明は非公開の項目を
       # 指すことが多いので、非公開の項目へのリンクだけは許す。ほかの警告は落とす。必須のチェックの
       # 中で回すよう、この job に置く（#20）。
