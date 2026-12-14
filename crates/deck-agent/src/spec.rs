@@ -112,6 +112,7 @@ impl LaunchSpec {
             first_seq: 1,
             add_dirs: Vec::new(),
             mcp_config: None,
+            mcp_server_names: Vec::new(),
             persist_session: true,
             prior_usage: None,
             remote: None,
