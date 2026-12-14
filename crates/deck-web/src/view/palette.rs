@@ -26,6 +26,7 @@ use crate::sync::Shared;
 use crate::view::answer::{hold_choice, is_pending, short_ask, undo_choice};
 use crate::view::quick_reply as quick_replies;
 use crate::view::snooze as snoozing;
+use crate::view::time::now;
 use crate::{composer, quick_reply};
 
 /// 一覧の `id`（入力欄の `aria-controls` が指す）。
@@ -263,8 +264,10 @@ fn PaletteBody(
         Mode::Search => None,
         Mode::Choose(act) => shared
             .snapshot
-            .with(|s| s.as_ref().and_then(|s| palette::choices(s, &act))),
-        Mode::Triage => current.get().map(|item| palette::answer_choices(&item)),
+            .with(|s| s.as_ref().and_then(|s| palette::choices(s, &act, now()))),
+        Mode::Triage => current
+            .get()
+            .map(|item| palette::answer_choices(&item, now())),
     });
     // 答える・移す先が消えたら（判断待ちが閉じたなど）、探す段に戻す。
     Effect::new(move |_| {
