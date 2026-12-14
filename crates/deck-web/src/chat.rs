@@ -523,6 +523,7 @@ mod tests {
             at: Timestamp::from_unix_secs(1).unwrap(),
             model_source: None,
             cli_version: version.map(Into::into),
+            claude_account: None,
         };
         assert_eq!(cli_version_label(&[], None), None);
         assert_eq!(cli_version_label(&[stamp(None)], None), None);

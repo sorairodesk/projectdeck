@@ -1,5 +1,6 @@
 //! 企画の設定。上のバーの歯車から開く。Active の切り替え、アイコンの変更、種類のタグの付け外し、
-//! AI を動かす PC とデータの PC、dot の書き込みの承認、判断待ちの上限（#272）、mod の設定を置く。
+//! AI を動かす PC とデータの PC、Claude のアカウント（#646）、dot の書き込みの承認、判断待ちの上限
+//! （#272）、mod の設定を置く。
 
 use deck_api::ProjectId;
 use leptos::prelude::*;
@@ -7,6 +8,7 @@ use wasm_bindgen_futures::spawn_local;
 
 use crate::answer::limits;
 use crate::cards;
+use crate::claude_accounts::{self as accounts, Pick as AccountPick};
 use crate::client;
 use crate::deck;
 use crate::route;
@@ -72,6 +74,7 @@ pub fn ProjectSettingsPage(shared: Shared, project: ProjectId, pick: Pick) -> im
                 <IconPanel project=project.get_value() has_icon=has_icon />
                 <KindPanel shared=shared project=project.get_value() kinds=kinds />
                 <HostPanel project=project.get_value() />
+                <ClaudeAccountPanel project=project.get_value() />
                 <DotApprovalPanel shared=shared project=project.get_value() />
                 <AttentionLimitPanel project=project.get_value() />
                 <ModSettings project=project.get_value() pick=pick />
@@ -183,6 +186,85 @@ fn ActivePanel(shared: Shared, project: ProjectId) -> impl IntoView {
         {move || error.get().map(|message| view! {
             <Notice kind=NoticeKind::Error>{format!("切り替えに失敗しました：{message}")}</Notice>
         })}
+    }
+}
+
+/// 作業セッションを動かす Claude のアカウント（#646）。選ぶとすぐ保存する。アカウントは設定の隣の
+/// `claude-accounts.json` に書いたものから選び、書いていなければ書き方の案内だけを出す。
+#[component]
+fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
+    let loaded = load(client::fetch_claude_accounts);
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let saved = RwSignal::new(false);
+    let project = StoredValue::new(project);
+    // 選択肢と今の選択。取れるまでは `None`。アカウントを1つも書いていなければ空の選択肢。
+    let choices = Memo::new(move |_| {
+        loaded.data.with(|r| {
+            r.as_ref().map(|r| {
+                let id = project.get_value();
+                if r.accounts.is_empty() {
+                    return (Vec::new(), String::new());
+                }
+                (accounts::options(r, &id), accounts::current(r, &id).value())
+            })
+        })
+    });
+    let save = move |pick: AccountPick| {
+        let id = project.get_value();
+        let (account, default_login) = pick.request();
+        busy.set(true);
+        error.set(None);
+        saved.set(false);
+        spawn_local(async move {
+            match client::set_project_claude_account(id, account, default_login).await {
+                Ok(updated) => {
+                    loaded.data.set(Some(updated));
+                    saved.set(true);
+                }
+                Err(failure) => error.set(Some(failure.to_string())),
+            }
+            busy.set(false);
+        });
+    };
+    view! {
+        <details class="fold" open=true data-ui="claude-account-panel">
+            <summary>"Claude のアカウント"</summary>
+            {move || match choices.get() {
+                None => None,
+                Some((list, _)) if list.is_empty() => Some(view! {
+                    <p class="hint">
+                        "サービスの設定ファイルの隣の claude-accounts.json にアカウントを書くと、ここで企画ごとに選べます。書いていなければ、作業セッションはその PC の既定のログインで動きます。"
+                    </p>
+                }.into_any()),
+                Some((list, now)) => Some(view! {
+                    <label>
+                        "作業セッションを動かすアカウント "
+                        <select
+                            aria-label="Claude のアカウント"
+                            disabled=move || busy.get()
+                            on:change=move |ev| {
+                                if let Some(pick) = AccountPick::parse(&event_target_value(&ev)) {
+                                    save(pick);
+                                }
+                            }
+                        >
+                            {list.into_iter().map(|(value, label)| {
+                                let on = value == now;
+                                view! { <option value=value prop:selected=on>{label}</option> }
+                            }).collect_view()}
+                        </select>
+                    </label>
+                    <p class="hint">
+                        "次に起動する作業セッションから効きます。変えると、前のセッションを再開できないことがあります。"
+                    </p>
+                }.into_any()),
+            }}
+            {move || saved.get().then(|| view! { <p class="hint" role="status">"保存しました"</p> })}
+            {move || loaded.error.get().or_else(|| error.get()).map(|message| view! {
+                <p class="notice notice-error" role="alert">{message}</p>
+            })}
+        </details>
     }
 }
 

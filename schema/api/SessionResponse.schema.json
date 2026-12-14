@@ -242,6 +242,13 @@
           "$ref": "#/$defs/Timestamp",
           "description": "この設定で起動した時刻。"
         },
+        "claude_account": {
+          "description": "作業セッションを起こした Claude のアカウントの名前（#646、docs/claude-accounts.md）。フォルダの\n道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。\n再開と fork は、最後の記録のこの名前で起こす。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "cli_version": {
           "description": "起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の\n端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は\n`AgentSession::cli_version` にあることがある）。",
           "type": [

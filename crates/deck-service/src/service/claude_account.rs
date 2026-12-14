@@ -5,15 +5,25 @@
 //! 今までどおり。起こす前にその端末でフォルダがありログインできているかを確かめ、だめなら始めずに
 //! 判断待ちを出す（黙って既定のアカウントには回さない）。直れば判断待ちは閉じ、止めていた作業は次の
 //! 見回りで始まる。
+//!
+//! 企画とアカウントの対応は、画面と API でも選べる（`<data_dir>/claude-account-choices.json` に残し、
+//! ファイルの対応より先に使う）。再開と fork は、そのセッションの起動の記録に残った名前で起こす
+//! （会話の記録はそのアカウントのフォルダにあるため）。
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use deck_agent::{ClaudeAccount, LoginCheck, LoginState, RemoteHost};
 use deck_api::*;
 use deck_store::{StoreError, StoredState};
 
-use super::{MAX_PAGE, Service, attention_timeout, conflict, lock, project_of};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    MAX_PAGE, Service, api_error, attention_timeout, check_target, conflict, invalid, lock,
+    project_of,
+};
 
 /// 企画のアカウントを使えないときに Deck が出す判断待ちの ID の頭。ID は
 /// `claude-account:<企画>:<アカウント>:<端末>:<理由の印>:<開いた時刻>`（どれも `:` を含まない）。
@@ -34,6 +44,10 @@ const WRITE_HOW: &str =
     "claude-accounts.json に、この端末で使うフォルダを書いて Deck を再起動してください。";
 /// 確かめられなかったときの文。
 const CHECK_HOW: &str = "その端末に入れるか、そこで claude が動くかを確かめてください。";
+/// 画面で選んだアカウントが今のファイルにないときの文。
+const CHOOSE_HOW: &str = "企画の設定で Claude のアカウントを選び直すか、claude-accounts.json に書いて Deck を再起動してください。";
+/// セッションに残ったアカウントで起こせなかったときの、理由の頭（再開・fork）。
+const SESSION_REFUSAL_HEAD: &str = "このセッションを起こした Claude アカウントを使えないので、";
 
 /// 企画のアカウントを使えないので開始を断ったときの理由か。
 pub(crate) fn is_account_refusal(message: &str) -> bool {
@@ -45,10 +59,80 @@ pub(crate) fn is_account_ask(id: &AttentionId) -> bool {
     id.0.starts_with(ACCOUNT_ASK_PREFIX)
 }
 
-/// 読んだ設定と、ログインの確かめ方。
+/// 読んだ設定と、ログインの確かめ方と、画面で選んだ対応。
 pub(super) struct AccountsUse {
     accounts: crate::ClaudeAccounts,
     check: Arc<dyn LoginCheck>,
+    /// 画面と API で選んだ対応。`None` は「既定のログイン」を選んだ（ファイルの対応も使わない）。
+    choices: Mutex<BTreeMap<ProjectId, Option<String>>>,
+    /// 選んだ対応を残すファイル。`None` は残さない（試験）。
+    file: Option<PathBuf>,
+}
+
+impl AccountsUse {
+    fn choices(&self) -> std::sync::MutexGuard<'_, BTreeMap<ProjectId, Option<String>>> {
+        lock(&self.choices)
+    }
+
+    /// 企画の今のアカウントの名前と、その出どころ。画面の選択をファイルの対応より先に使う。どちらも
+    /// なければ `None`（既定のログイン）。
+    fn project_account(
+        &self,
+        project: &ProjectId,
+    ) -> Option<(Option<String>, ClaudeAccountSource)> {
+        if let Some(choice) = self.choices().get(project) {
+            return Some((choice.clone(), ClaudeAccountSource::Screen));
+        }
+        self.accounts
+            .account_of(project)
+            .map(|name| (Some(name.to_string()), ClaudeAccountSource::File))
+    }
+
+    /// 企画の今のアカウントの名前。既定のログインなら `None`。
+    fn account_name(&self, project: &ProjectId) -> Option<String> {
+        self.project_account(project).and_then(|(name, _)| name)
+    }
+}
+
+/// 選んだ対応のファイルの中身。知らない欄は読み飛ばす（後の版が足しても読める）。
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedChoices {
+    /// 企画の ID からアカウントの名前へ。`null` は「既定のログイン」。
+    #[serde(default)]
+    projects: BTreeMap<String, Option<String>>,
+}
+
+/// 選んだ対応を読む。ファイルがなければ空。
+fn load_choices(file: &Path) -> Result<BTreeMap<ProjectId, Option<String>>, String> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(format!("{}: {error}", file.display())),
+    };
+    let saved: SavedChoices =
+        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
+    Ok(saved
+        .projects
+        .into_iter()
+        .map(|(project, name)| (ProjectId(project), name))
+        .collect())
+}
+
+/// 選んだ対応を残す（書いてから名前を変える）。
+fn save_choices(file: &Path, choices: &BTreeMap<ProjectId, Option<String>>) -> Result<(), String> {
+    let saved = SavedChoices {
+        projects: choices
+            .iter()
+            .map(|(project, name)| (project.0.clone(), name.clone()))
+            .collect(),
+    };
+    let text = serde_json::to_string_pretty(&saved).map_err(|error| error.to_string())?;
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    }
+    let temp = file.with_extension("json.tmp");
+    std::fs::write(&temp, text).map_err(|error| format!("{}: {error}", temp.display()))?;
+    std::fs::rename(&temp, file).map_err(|error| format!("{}: {error}", file.display()))
 }
 
 /// ログインを確かめた覚え。鍵は端末とフォルダ（[`check_key`]）。
@@ -130,18 +214,200 @@ impl Service {
     }
 
     /// 企画ごとの Claude のアカウント（設定の隣の `claude-accounts.json`）。起動のときに1度だけ渡す。
-    /// 渡さないか、どの企画にも書いていなければ、今までどおり。
+    /// 渡さないか、アカウントを1つも書いていなければ、今までどおり。画面で選んだ対応は残さない（試験）。
     pub fn enable_claude_accounts(
         &self,
         accounts: crate::ClaudeAccounts,
         check: Arc<dyn LoginCheck>,
     ) -> Result<(), String> {
-        if accounts.is_empty() {
+        self.set_claude_accounts(accounts, check, None)
+    }
+
+    /// [`Self::enable_claude_accounts`] に、画面で選んだ対応を残すファイル
+    /// （`<data_dir>/claude-account-choices.json`）を添える。ファイルがなければ、選んだものなしで始める。
+    pub fn enable_claude_accounts_saved(
+        &self,
+        accounts: crate::ClaudeAccounts,
+        check: Arc<dyn LoginCheck>,
+        file: PathBuf,
+    ) -> Result<(), String> {
+        self.set_claude_accounts(accounts, check, Some(file))
+    }
+
+    fn set_claude_accounts(
+        &self,
+        accounts: crate::ClaudeAccounts,
+        check: Arc<dyn LoginCheck>,
+        file: Option<PathBuf>,
+    ) -> Result<(), String> {
+        if accounts.account_names().next().is_none() {
             return Ok(());
         }
+        let choices = match &file {
+            Some(file) => load_choices(file)?,
+            None => BTreeMap::new(),
+        };
         self.claude_accounts
-            .set(AccountsUse { accounts, check })
+            .set(AccountsUse {
+                accounts,
+                check,
+                choices: Mutex::new(choices),
+                file,
+            })
             .map_err(|_| "企画ごとの Claude のアカウントはもう決めてある".to_string())
+    }
+
+    /// 選べるアカウントの名前と、企画ごとの今の選択（#646）。フォルダの道のりは返さない。
+    pub fn claude_accounts(&self) -> Result<ClaudeAccountsResponse, ApiError> {
+        Ok(self.accounts_response())
+    }
+
+    fn accounts_response(&self) -> ClaudeAccountsResponse {
+        let Some(set) = self.claude_accounts.get() else {
+            return ClaudeAccountsResponse {
+                accounts: Vec::new(),
+                selected: Vec::new(),
+            };
+        };
+        let accounts = set.accounts.account_names().map(String::from).collect();
+        let mut projects: Vec<ProjectId> = set.choices().keys().cloned().collect();
+        projects.extend(set.accounts.file_projects().map(|(p, _)| p.clone()));
+        projects.sort();
+        projects.dedup();
+        let selected = projects
+            .into_iter()
+            .filter_map(|project| {
+                let (account, source) = set.project_account(&project)?;
+                Some(ProjectClaudeAccount {
+                    project,
+                    account,
+                    source,
+                })
+            })
+            .collect();
+        ClaudeAccountsResponse { accounts, selected }
+    }
+
+    /// 企画のアカウントを選ぶ・既定のログインにする・ファイルの対応に戻す。利用者の操作だけで、bot の
+    /// 道具には出さない。保存するだけで、動いているセッションは変えない（次に起動するセッションから効く。
+    /// 開いている「アカウントを使えない」判断待ちは、次の見回りで閉じるか差し替える）。
+    pub fn set_project_claude_account(
+        &self,
+        request: SetProjectClaudeAccountRequest,
+    ) -> Result<ClaudeAccountsResponse, ApiError> {
+        let _writes = lock(&self.runtime);
+        let print = Self::fingerprint(SettingsRoute::SetProjectClaudeAccount, "", &request);
+        let key = request.idempotency_key.clone();
+        let (response, _) = self.once(&key, print, || {
+            let Some(set) = self.claude_accounts.get() else {
+                return Err(invalid(
+                    "claude-accounts.json にアカウントを書いていないので選べない",
+                ));
+            };
+            let choice = match (&request.account, request.default_login) {
+                (Some(_), true) => {
+                    return Err(invalid("account と default_login は一緒に送らない"));
+                }
+                (Some(name), false) => {
+                    if !set.accounts.account_names().any(|known| known == name) {
+                        return Err(invalid(format!(
+                            "claude-accounts.json にないアカウント: {name}"
+                        )));
+                    }
+                    Some(Some(name.clone()))
+                }
+                (None, true) => Some(None),
+                (None, false) => None,
+            };
+            check_target(
+                &lock(&self.inner),
+                &BindingTarget::Project(request.project.clone()),
+            )?;
+            let mut choices = set.choices();
+            let mut next = choices.clone();
+            match choice {
+                Some(choice) => next.insert(request.project.clone(), choice),
+                None => next.remove(&request.project),
+            };
+            if let Some(file) = &set.file {
+                save_choices(file, &next).map_err(|error| {
+                    api_error(
+                        ApiErrorKind::Internal,
+                        format!("選んだアカウントを残せない: {error}"),
+                    )
+                })?;
+            }
+            *choices = next;
+            drop(choices);
+            eprintln!(
+                "deck-service: 企画 {} の Claude のアカウントを選んだ（{}）",
+                request.project.0,
+                match (&request.account, request.default_login) {
+                    (Some(name), _) => name.as_str(),
+                    (None, true) => "既定のログイン",
+                    (None, false) => "ファイルの対応に戻す",
+                }
+            );
+            Ok((self.accounts_response(), Vec::new()))
+        })?;
+        Ok(response)
+    }
+
+    /// セッションの最後の起動の記録に残った、アカウントの名前（#646）。名前を残す前の版で起こした
+    /// セッションと、既定のログインで起こしたセッションは `None`。
+    pub(super) fn recorded_account(&self, id: &SessionId) -> Option<String> {
+        let stamps = lock(&self.inner).store.launch_stamps(id).ok()?;
+        stamps.into_iter().last()?.claude_account
+    }
+
+    /// 再開・fork で起こすときのアカウント。セッションに名前が残っていればその名前で（今の企画の対応が
+    /// 変わっていても、会話の記録はそのアカウントのフォルダにある）、残っていなければ今の企画の対応で
+    /// 決める（[`Self::work_account`]）。名前のアカウントを使えなければ起こさない（既定のアカウントには
+    /// 回さない）。
+    pub(super) fn session_account(
+        &self,
+        role: SessionRole,
+        targets: &[BindingTarget],
+        remote: Option<&RemoteHost>,
+        recorded: Option<&str>,
+    ) -> Result<Option<ClaudeAccount>, ApiError> {
+        let Some(name) = recorded else {
+            return self.work_account(role, targets, remote);
+        };
+        if role != SessionRole::Work {
+            return Ok(None);
+        }
+        let refuse = |reason: String| {
+            conflict(format!(
+                "{SESSION_REFUSAL_HEAD}起こさない（アカウント {name}：{reason}）。新しいセッションで始める"
+            ))
+            .with_hint(ApiErrorHint::NewSession)
+        };
+        let Some(set) = self.claude_accounts.get() else {
+            return Err(refuse("claude-accounts.json がない".into()));
+        };
+        // 今の企画の対応と同じなら、新しく始めるときと同じく、使えなければ判断待ちも出す。
+        let project = targets.first().and_then(|target| {
+            let state = lock(&self.inner).store.state().ok()?;
+            project_of(target, &state.tracks).cloned()
+        });
+        if project
+            .as_ref()
+            .is_some_and(|project| set.account_name(project).as_deref() == Some(name))
+        {
+            return self.work_account(role, targets, remote);
+        }
+        let host = remote.map_or_else(|| self.devices.service_host().clone(), |r| r.host.clone());
+        let account = match set.accounts.for_account(name, &host) {
+            None => return Err(refuse("claude-accounts.json にない".into())),
+            Some(Err(reason)) => return Err(refuse(reason)),
+            Some(Ok(account)) => account,
+        };
+        let key = check_key(&host, &account.config_dir);
+        match self.login_state(set, &key, remote, &account) {
+            Ok(()) => Ok(Some(account)),
+            Err(refused) => Err(refuse(format!("{}。{}", refused.reason, refused.how))),
+        }
     }
 
     /// 紐づけ先（最初のもの）の企画のアカウント。作業用だけ。企画に書いていなければ `None`（今までどおり）。
@@ -198,10 +464,22 @@ impl Service {
         host: &HostId,
         remote: Option<&RemoteHost>,
     ) -> Option<Result<ClaudeAccount, Refusal>> {
-        let name = set.accounts.account_of(project)?.to_string();
-        let account = match set.accounts.for_project(project, host)? {
-            Ok(account) => account,
-            Err(reason) => {
+        let name = set.account_name(project)?;
+        let account = match set.accounts.for_account(&name, host) {
+            Some(Ok(account)) => account,
+            // 画面で選んだアカウントが、今のファイルにない。
+            None => {
+                return Some(Err(Refusal {
+                    account: name.clone(),
+                    host: host.clone(),
+                    check: check_key(host, ""),
+                    refused: Refused {
+                        reason: format!("アカウント {name} は claude-accounts.json にない"),
+                        how: CHOOSE_HOW.into(),
+                    },
+                }));
+            }
+            Some(Err(reason)) => {
                 return Some(Err(Refusal {
                     account: name,
                     host: host.clone(),
@@ -386,7 +664,7 @@ impl Service {
         account: &str,
         host: &HostId,
     ) -> bool {
-        if set.accounts.account_of(project) != Some(account) {
+        if set.account_name(project).as_deref() != Some(account) {
             return true;
         }
         let remote = if host == self.devices.service_host() {

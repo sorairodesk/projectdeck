@@ -24,12 +24,15 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         model_source: None,
         // CLI の版は起動するときに読む。起こす側が起動のあとで入れる（[`crate::StartedSession`]、#671）。
         cli_version: None,
+        // 作業セッションを起こしたアカウントの名前（#646）。フォルダの道のりは残さない。
+        claude_account: spec.claude_account.as_ref().map(|a| a.name.clone()),
     }
 }
 
 /// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。モデルを決めた層が変わったときも
 /// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。CLI の版は、新しい記録 `b` で版が
-/// 読めて、前の記録 `a` と違うときだけ違うとみなす（読めなかった起動では追記しない、#671）。
+/// 読めて、前の記録 `a` と違うときだけ違うとみなす（読めなかった起動では追記しない、#671）。アカウントの
+/// 名前が変わったときも追記する（名前を残す前の版の記録のあとでも、1度足して名前を残す、#646）。
 pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
     (b.cli_version.is_none() || a.cli_version == b.cli_version)
         && a.executor == b.executor
@@ -38,6 +41,7 @@ pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
         && a.effort == b.effort
         && a.permission_mode == b.permission_mode
         && a.settings_hash == b.settings_hash
+        && a.claude_account == b.claude_account
 }
 
 /// 設定のハッシュ（SHA-256 の先頭16桁）。
@@ -289,6 +293,22 @@ mod tests {
         assert_ne!(with("lab", "~/.claude-lab"), base.settings_hash);
         assert_eq!(with("lab", "~/.claude-lab"), with("lab", "/srv/other"));
         assert_ne!(with("lab", "~/.claude-lab"), with("work", "~/.claude-lab"));
+
+        // 記録には名前だけが残り、名前が違えば追記する。
+        let mut s = spec();
+        s.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "/srv/lab".into(),
+        });
+        let stamp = launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z"));
+        assert_eq!(stamp.claude_account.as_deref(), Some("lab"));
+        assert!(!serde_json::to_string(&stamp).unwrap().contains("/srv/lab"));
+        let older = LaunchStamp {
+            claude_account: None,
+            ..stamp.clone()
+        };
+        assert!(!same_launch(&older, &stamp));
+        assert!(same_launch(&stamp, &stamp.clone()));
     }
 
     /// 渡した MCP サーバーは名前だけで数え、並びは見ない（#88）。

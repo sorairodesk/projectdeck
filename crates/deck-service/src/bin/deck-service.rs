@@ -410,10 +410,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
-    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。
-    service.enable_claude_accounts(
+    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。画面で選んだ
+    // 対応は claude-account-choices.json に残し、ファイルの対応より先に使う。
+    service.enable_claude_accounts_saved(
         claude_accounts,
         Arc::new(deck_agent::ProcessLoginCheck::default()),
+        settings.data_dir.join("claude-account-choices.json"),
     )?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {

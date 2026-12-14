@@ -1043,12 +1043,21 @@ impl ClaudeAccounts {
         project: &ProjectId,
         host: &HostId,
     ) -> Option<Result<deck_agent::ClaudeAccount, String>> {
-        let name = self.projects.get(project)?;
+        self.for_account(self.projects.get(project)?, host)
+    }
+
+    /// アカウントの名前を、`host` で使うフォルダで解く（#646。画面で選んだものと、セッションに残った
+    /// 名前で使う）。書いていない名前なら `None`。その端末のフォルダがなければ `Some(Err(理由))`。
+    pub fn for_account(
+        &self,
+        name: &str,
+        host: &HostId,
+    ) -> Option<Result<deck_agent::ClaudeAccount, String>> {
         let dirs = self.accounts.get(name)?;
         let dir = dirs.devices.get(host).or(dirs.default.as_ref());
         Some(match dir {
             Some(dir) => Ok(deck_agent::ClaudeAccount {
-                name: name.clone(),
+                name: name.to_string(),
                 config_dir: dir.clone(),
             }),
             None => Err(format!(
@@ -1056,6 +1065,16 @@ impl ClaudeAccounts {
                 host.0, host.0
             )),
         })
+    }
+
+    /// 書いたアカウントの名前（名前の順）。フォルダの道のりは返さない（#646）。
+    pub fn account_names(&self) -> impl Iterator<Item = &str> {
+        self.accounts.keys().map(String::as_str)
+    }
+
+    /// ファイルの `projects` に書いた、企画とアカウントの対応（企画の ID の順）。
+    pub fn file_projects(&self) -> impl Iterator<Item = (&ProjectId, &str)> {
+        self.projects.iter().map(|(p, a)| (p, a.as_str()))
     }
 }
 

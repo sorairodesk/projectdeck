@@ -12,6 +12,13 @@ lane_routes! {
         /// 企画のハーネスを選ぶ・既定に戻す。利用者の操作だけで、bot の道具には出さない。
         /// [`crate::SetProjectHarnessRequest`] → [`crate::HarnessesResponse`]
         SetProjectHarness = (Post, "/v2/project-harness", "set_project_harness"),
+        /// 選べる Claude のアカウントの名前と、企画ごとの今の選択とその出どころ（#646）。フォルダの道のりは
+        /// 返さない。→ [`crate::ClaudeAccountsResponse`]
+        GetClaudeAccounts = (Get, "/v2/claude-accounts", "get_claude_accounts"),
+        /// 企画の Claude のアカウントを選ぶ・既定のログインにする・ファイルの対応に戻す。利用者の操作
+        /// だけで、bot の道具には出さない。
+        /// [`crate::SetProjectClaudeAccountRequest`] → [`crate::ClaudeAccountsResponse`]
+        SetProjectClaudeAccount = (Post, "/v2/project-claude-account", "set_project_claude_account"),
         /// 判断待ちの通知（ntfy）の設定と、最後に送った結果（#355）。→ [`crate::NotificationSettings`]
         GetNotificationSettings = (Get, "/v2/notification-settings", "get_notification_settings"),
         /// 通知の設定を変える。利用者の操作だけで、bot の道具には出さない。

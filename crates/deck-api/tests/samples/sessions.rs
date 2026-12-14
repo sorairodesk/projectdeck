@@ -196,6 +196,7 @@ pub fn cases() -> Vec<Case> {
                     at: at("2026-12-01T09:29:00Z"),
                     model_source: Some(ModelSource::Track),
                     cli_version: Some("2.1.33".into()),
+                    claude_account: Some("lab".into()),
                 }],
             },
         ),
