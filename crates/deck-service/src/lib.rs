@@ -101,5 +101,5 @@ pub use service::{RunTally, RunTallyReport, THIN_RUNS, TallyFilter};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
-pub use devices::notifications::Notifications;
+pub use devices::notifications::{Notifications, RenotifyPolicy};
 pub use devices::push::{Ntfy, NtfySettings, spawn_push};

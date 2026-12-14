@@ -174,6 +174,8 @@ mod tests {
             detail: false,
             click: Some("https://deck.example/web/".into()),
             delay_secs: 60,
+            renotify_after_minutes: 240,
+            renotify_max: 2,
             changed_on_screen: false,
             last: None,
         }
