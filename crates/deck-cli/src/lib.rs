@@ -17,6 +17,7 @@ mod search;
 mod search_stats;
 mod thread;
 mod track;
+mod weekly;
 
 pub use attention::*;
 pub use attention_stats::*;
@@ -32,3 +33,4 @@ pub use search::*;
 pub use search_stats::*;
 pub use thread::*;
 pub use track::*;
+pub use weekly::*;

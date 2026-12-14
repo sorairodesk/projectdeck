@@ -169,7 +169,7 @@ curl -s http://127.0.0.1:18765/v2/mcp-usage | jq '.servers[] | {server, definiti
 
 ## ターミナルから見る（#267）
 
-`crates/deck-cli/src/attention.rs`・`crates/deck-cli/src/attention_stats.rs`・`crates/deck-cli/src/perf.rs`・`crates/deck-cli/src/track.rs`・`crates/deck-cli/src/export.rs`。
+`crates/deck-cli/src/attention.rs`・`crates/deck-cli/src/attention_stats.rs`・`crates/deck-cli/src/perf.rs`・`crates/deck-cli/src/track.rs`・`crates/deck-cli/src/export.rs`・`crates/deck-cli/src/weekly.rs`。
 
 画面を開かなくても、判断待ちと Track の状態を `deck-cli` で見られます。止まりの見張りが開いた判断待ちも、ここに並びます。使うのは画面と同じ API（`GET /v2/state`、`POST /v2/attention/{id}/answer`）だけです。
 
@@ -181,6 +181,7 @@ deck-cli track show --id <Track の ID>                    # 判断待ちの数�
 deck-cli attention stats [--utc-offset +09:00]          # 注意の予算（#272）と材料不足の割合（#226）
 deck-cli perf [--days 7]                                 # 画面の操作ごとの p95 と目標超え（#243）
 deck-cli export [--project <企画のID>] [--out <ファイル>]  # 判断の記録を JSON に書き出し、件数を出す（#207）
+deck-cli weekly [--days 7] [--project <企画のID>]         # 週の振り返りを節ごとに（#230）
 ```
 
 - 答えは `--choice <番号>`・`--choice recommended`・`--text`・`--allow once|always`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
@@ -188,6 +189,7 @@ deck-cli export [--project <企画のID>] [--out <ファイル>]  # 判断の記
 - `attention stats` は `GET /v2/attention/stats` を読みます。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
 - `perf` は `GET /v2/perf` を読み、目標超えを先に並べます。目標の値は Web の `crates/deck-web/src/perf_budget.rs` と同じものを `crates/deck-cli/src/perf.rs` に持つので、変えるときは両方を変えます。20 回に満たない操作は「回数が少ない」とだけ出します。
 - `export` は `GET /v2/export` の本文をそのままファイルに書きます（新しいサービスが足した欄も落とさない）。名前は既定で `deck-export-<書き出した時刻（UTC）>.json`、あるファイルは上書きしません。書いたあとに Idea（Issue にしたもの）・閉じた判断待ち（答えた・答えずに閉じた）・Track（PR をつないだもの）・レビューの採点の人数を出します。`--json` はファイルに書かず標準出力へ出します。
+- `weekly` は `GET /v2/weekly-review` を画面と同じ節（決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用）で出します。時刻はこの機械の時間帯です。1つの節は 20 行までで、残りは数だけ出します（全部は `--json`）。
 - 送り先は `--server` か環境変数 `PROJECT_DECK_URL`（省くと `http://127.0.0.1:18765`）です。サービスが API のトークンを使っているときは、トークンを書いたファイルを環境変数 `PROJECT_DECK_TOKEN_FILE` で渡します。
 
 ## 止まりの見張り（#386・#98）
