@@ -1,13 +1,17 @@
 //! 通知の設定の画面（#355）。判断待ちをスマホに知らせる ntfy の、送るかどうか・送り先・中身の量を
 //! 変え、テストの1通を送って届くかを確かめる。鍵（トークン）は設定ファイルにだけ書けるので、ここでは
-//! 付けるかどうかを出すだけにする。
+//! 付けるかどうかを出すだけにする。答えのない重い判断待ちを知らせ直す間隔と回数と、知らせ直した回の
+//! 履歴（#237）もここに出す。
 
-use deck_api::{NotificationAttempt, NotificationSettings, SetNotificationSettingsRequest};
+use deck_api::{
+    NotificationAttempt, NotificationSettings, RENOTIFY_AFTER_MINUTES_MAX,
+    RENOTIFY_AFTER_MINUTES_MIN, RENOTIFY_MAX_LIMIT, RenotifyLog, SetNotificationSettingsRequest,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
-use crate::notifications::{self, NotificationForm};
+use crate::notifications::{self, NotificationForm, RENOTIFY_LOG_PAGE, RenotifyRow};
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 use crate::view::time::local_time;
 
@@ -40,6 +44,7 @@ pub fn NotificationsPage() -> impl IntoView {
             None => load_error.with(Option::is_none).then(|| view! { <Loading /> }).into_any(),
             Some(current) => view! { <NotificationPanels current=current settings=settings /> }.into_any(),
         }}
+        <RenotifyLogPanel />
     }
 }
 
@@ -96,6 +101,7 @@ fn NotificationPanels(
 
     let status = notifications::status_line(&current);
     let token = notifications::token_line(&current);
+    let renotify = notifications::renotify_line(&current);
     let changed_on_screen = current.changed_on_screen;
     let has_topic = current.topic.is_some();
     let last = current.last.clone();
@@ -197,6 +203,22 @@ fn NotificationPanels(
                 "判断待ちが開いてから送るまで待ちます（0〜3600）。その間に答えたものは送りません。",
                 |f| f.delay.clone(),
                 |f, v| f.delay = v,
+                "number",
+            )}
+            <h3 class="notify-subhead">"知らせ直し"</h3>
+            <p class="hint">{renotify}</p>
+            {text_field(
+                "知らせ直すまでの分",
+                renotify_after_hint(),
+                |f| f.renotify_after.clone(),
+                |f, v| f.renotify_after = v,
+                "number",
+            )}
+            {text_field(
+                "知らせ直す回数",
+                renotify_max_hint(),
+                |f| f.renotify_max.clone(),
+                |f, v| f.renotify_max = v,
                 "number",
             )}
             <p class="hint">{token}</p>
@@ -318,4 +340,92 @@ fn this_page_url() -> Option<String> {
     let origin = location.origin().ok()?;
     let path = location.pathname().ok()?;
     Some(format!("{origin}{path}"))
+}
+
+/// 知らせ直すまでの分の欄の説明。数は deck-api の定数と同じであることをビルドで確かめる。
+fn renotify_after_hint() -> &'static str {
+    const _: () = assert!(RENOTIFY_AFTER_MINUTES_MIN == 30 && RENOTIFY_AFTER_MINUTES_MAX == 1440);
+    "前の知らせ（開いたとき、または前の知らせ直し）から数えます（30〜1440 分）。"
+}
+
+/// 知らせ直す回数の欄の説明。数は deck-api の定数と同じであることをビルドで確かめる。
+fn renotify_max_hint() -> &'static str {
+    const _: () = assert!(RENOTIFY_MAX_LIMIT == 5);
+    "1件の判断待ちを知らせ直す回数の上限です（0〜5）。0 にすると知らせ直しません。"
+}
+
+/// 知らせ直した回の履歴（#237）。新しい順に先頭の何件かを出し、「もっと見る」で足す。
+#[component]
+fn RenotifyLogPanel() -> impl IntoView {
+    let log = RwSignal::new(None::<RenotifyLog>);
+    let error = RwSignal::new(None::<String>);
+    let shown = RwSignal::new(RENOTIFY_LOG_PAGE);
+    spawn_local(async move {
+        match client::fetch_renotify_log().await {
+            Ok(value) => {
+                log.try_set(Some(value));
+            }
+            Err(failure) => {
+                error.try_set(Some(failure.to_string()));
+            }
+        }
+    });
+    let rows = Memo::new(move |_| log.with(|l| l.as_ref().map(notifications::renotify_rows)));
+    view! {
+        <section class="card notify-panel" aria-label="知らせ直した回" data-ui="notify-renotify-log">
+            <SectionTitle>"知らせ直した回"</SectionTitle>
+            <p class="hint">"答えのない重い判断待ちを知らせ直した回です。新しい順に並べ、送れずに諦めた回には印を付けます。問いを押すと、開いている判断待ちを開きます。"</p>
+            {move || error.get().map(|m| view! {
+                <Notice kind=NoticeKind::Error>{format!("知らせ直しの履歴を取得できません：{m}")}</Notice>
+            })}
+            {move || rows.get().map(|rows| {
+                if rows.is_empty() {
+                    view! { <p class="weak">"まだ知らせ直した回はありません。"</p> }.into_any()
+                } else {
+                    let total = rows.len();
+                    view! {
+                        <ul class="renotify-log">
+                            {move || rows.iter().take(shown.get()).cloned().map(renotify_row).collect_view()}
+                        </ul>
+                        <Show when=move || shown.get() < total>
+                            <div class="actions">
+                                <button type="button" on:click=move |_| shown.update(|n| *n += RENOTIFY_LOG_PAGE)>
+                                    {move || format!("もっと見る（あと {} 件）", total.saturating_sub(shown.get()))}
+                                </button>
+                            </div>
+                        </Show>
+                    }
+                    .into_any()
+                }
+            })}
+        </section>
+    }
+}
+
+fn renotify_row(row: RenotifyRow) -> impl IntoView {
+    let RenotifyRow {
+        key,
+        title,
+        href,
+        round,
+        at,
+        gave_up,
+        outcome,
+        state,
+    } = row;
+    view! {
+        <li class="renotify-row" class:renotify-gave-up=gave_up data-ui="renotify-row" data-ui-key=key>
+            {match href {
+                Some(href) => view! { <a href=href>{title}</a> }.into_any(),
+                None => view! { <span>{title}</span> }.into_any(),
+            }}
+            <span class="weak">{format!("{round}・{}", local_time(at))}</span>
+            {if gave_up {
+                view! { <span class="badge renotify-badge">{outcome}</span> }.into_any()
+            } else {
+                view! { <span class="weak">{outcome}</span> }.into_any()
+            }}
+            {state.map(|s| view! { <span class="weak">{s}</span> })}
+        </li>
+    }
 }

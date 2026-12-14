@@ -17,6 +17,7 @@ use crate::view::mcp_scopes::McpScopesPanel;
 use crate::view::mcp_servers::McpServersPanel;
 use crate::view::parts::{Loading, Notice, NoticeKind, PageHead, PageTitle, SectionTitle};
 use crate::view::poll::{Polled, poll};
+use crate::view::run_tally::RunTallyPanel;
 use crate::view::time::utc_offset_secs;
 
 /// 取り直す間隔（秒）。
@@ -117,6 +118,7 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
             }}
             // 費用の台帳は5秒ごとに描き直す欄の外に置き、開いたときと「取り直す」でだけ取る（#229）。
             <CostLedgerPanel again names />
+            <RunTallyPanel again names />
             {move || loaded.data.get().map(|status| {
                 let (running, queued) = status.job_counts();
                 let jobs = names.with(|names| host_load::job_rows(&status, names, clock.get()));

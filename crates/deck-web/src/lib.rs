@@ -56,6 +56,7 @@ pub mod reports;
 pub mod review;
 pub mod review_scores;
 pub mod route;
+pub mod run_tally;
 pub mod search;
 pub mod search_log;
 pub mod search_stats;
