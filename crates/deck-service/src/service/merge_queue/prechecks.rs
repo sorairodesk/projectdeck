@@ -38,93 +38,6 @@ const BODY_LINE_STARTS: [&str; 9] = [
 /// 本文の行がこれだけなら書きかけ。
 const BODY_LINES: [&str; 4] = ["wip", "作業中", "作業中です", "書きかけ"];
 
-/// 秘密の形。`prefix` のあとに `chars` の文字が `min` 個以上続き、前が英数字でないもの。
-struct Secret {
-    name: &'static str,
-    prefix: &'static str,
-    min: usize,
-    chars: fn(char) -> bool,
-}
-
-fn alnum(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-}
-
-fn alnum_underscore(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
-}
-
-fn token_chars(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-fn upper_digit(c: char) -> bool {
-    c.is_ascii_uppercase() || c.is_ascii_digit()
-}
-
-/// 足した行で探す秘密の形の表。新しい形はここに足す。
-const SECRETS: [Secret; 9] = [
-    Secret {
-        name: "GitHub のトークン",
-        prefix: "ghp_",
-        min: 36,
-        chars: alnum,
-    },
-    Secret {
-        name: "GitHub のトークン",
-        prefix: "gho_",
-        min: 36,
-        chars: alnum,
-    },
-    Secret {
-        name: "GitHub のトークン",
-        prefix: "ghu_",
-        min: 36,
-        chars: alnum,
-    },
-    Secret {
-        name: "GitHub のトークン",
-        prefix: "ghs_",
-        min: 36,
-        chars: alnum,
-    },
-    Secret {
-        name: "GitHub のトークン",
-        prefix: "github_pat_",
-        min: 22,
-        chars: alnum_underscore,
-    },
-    Secret {
-        name: "Anthropic の API キー",
-        prefix: "sk-ant-",
-        min: 20,
-        chars: token_chars,
-    },
-    Secret {
-        name: "AWS のアクセスキー",
-        prefix: "AKIA",
-        min: 16,
-        chars: upper_digit,
-    },
-    Secret {
-        name: "Slack のトークン",
-        prefix: "xoxb-",
-        min: 10,
-        chars: token_chars,
-    },
-    Secret {
-        name: "Slack のトークン",
-        prefix: "xoxp-",
-        min: 10,
-        chars: token_chars,
-    },
-];
-
-/// 秘密鍵の頭（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）。この検査で自分を落とさないよう、分けて持つ。
-const KEY_DASHES: &str = "-----";
-const KEY_BEGIN: &str = "BEGIN";
-const KEY_END: &str = "PRIVATE KEY";
-
 /// 題か本文の書きかけの印。
 pub(crate) fn wip_mark(title: &str, body: &str) -> Option<String> {
     let title = title.trim().to_lowercase();
@@ -182,28 +95,9 @@ fn lines(diff: &str) -> impl Iterator<Item = Line<'_>> {
     })
 }
 
+/// 秘密の形の表は伏字（[`crate::redact`]）と同じものを使う。新しい形はそちらに足す。
 fn secret_in(line: &str) -> Option<&'static str> {
-    if let Some(at) = line.find(&format!("{KEY_DASHES}{KEY_BEGIN}"))
-        && line[at..].contains(&format!("{KEY_END}{KEY_DASHES}"))
-    {
-        return Some("秘密鍵");
-    }
-    for secret in &SECRETS {
-        for (at, _) in line.match_indices(secret.prefix) {
-            let before = line[..at].chars().next_back();
-            if before.is_some_and(|c| c.is_ascii_alphanumeric()) {
-                continue;
-            }
-            let run = line[at + secret.prefix.len()..]
-                .chars()
-                .take_while(|c| (secret.chars)(*c))
-                .count();
-            if run >= secret.min {
-                return Some(secret.name);
-            }
-        }
-    }
-    None
+    crate::redact::kind_in(line)
 }
 
 /// 差分の足した行の秘密の形。見つけたファイルと種類を返す（値は返さない）。
@@ -274,6 +168,11 @@ pub(crate) fn diff_print(diff: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 秘密鍵の頭（ダッシュ5つ・BEGIN・… PRIVATE KEY・ダッシュ5つ）。この検査で自分を落とさないよう、分けて持つ。
+    const KEY_DASHES: &str = "-----";
+    const KEY_BEGIN: &str = "BEGIN";
+    const KEY_END: &str = "PRIVATE KEY";
 
     #[test]
     fn the_diff_print_ignores_context_and_positions() {
