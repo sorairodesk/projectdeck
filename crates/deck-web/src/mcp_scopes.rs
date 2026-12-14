@@ -53,9 +53,17 @@ impl Override {
 /// 画面の上に出す1文。設定ファイルが読めないときは、全部通していることと理由。
 pub fn status_line(view: &McpScopesView) -> String {
     match (&view.error, view.exists) {
-        (Some(error), _) => format!("設定ファイルを読めないので、今は全部の道具を通しています（{error}）。"),
-        (None, false) => "設定ファイルがないので、全部の道具を通しています。ここで絞って保存すると作ります。".into(),
-        (None, true) => "保存した範囲で確かめています。範囲の外の呼び出しは実行せず、判断待ちに回します。".into(),
+        (Some(error), _) => {
+            format!("設定ファイルを読めないので、今は全部の道具を通しています（{error}）。")
+        }
+        (None, false) => {
+            "設定ファイルがないので、全部の道具を通しています。ここで絞って保存すると作ります。"
+                .into()
+        }
+        (None, true) => {
+            "保存した範囲で確かめています。範囲の外の呼び出しは実行せず、判断待ちに回します。"
+                .into()
+        }
     }
 }
 
@@ -105,7 +113,12 @@ pub fn parse_projects(text: &str) -> Option<Vec<ProjectId>> {
 /// 企画の並びを入力欄の文にする。
 pub fn projects_text(projects: Option<&[ProjectId]>) -> String {
     projects
-        .map(|ps| ps.iter().map(|p| p.0.as_str()).collect::<Vec<_>>().join(", "))
+        .map(|ps| {
+            ps.iter()
+                .map(|p| p.0.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
         .unwrap_or_default()
 }
 
@@ -214,7 +227,11 @@ mod tests {
                 entry(McpCallServer::Dot, "deck_state", McpToolKind::Read),
                 entry(McpCallServer::Dot, "create_track", McpToolKind::Write),
                 entry(McpCallServer::Dot, "enqueue_pr", McpToolKind::Send),
-                entry(McpCallServer::CloudBoard, "board_list_issues", McpToolKind::Read),
+                entry(
+                    McpCallServer::CloudBoard,
+                    "board_list_issues",
+                    McpToolKind::Read,
+                ),
             ],
         }
     }
@@ -234,7 +251,10 @@ mod tests {
         let v = view();
         let mut scopes = McpScopes::default();
         let rows = tool_rows(&v, &scopes, McpCallServer::Dot);
-        assert!(rows.iter().all(|r| r.passes && r.choice == Override::Inherit));
+        assert!(
+            rows.iter()
+                .all(|r| r.passes && r.choice == Override::Inherit)
+        );
         assert_eq!(rows[1].kind, "書く");
 
         set_kind(&mut scopes, McpCallServer::Dot, McpToolKind::Send, false);
@@ -250,7 +270,11 @@ mod tests {
 
         set_projects(&mut scopes, McpCallServer::Dot, "a, b、a  c");
         assert_eq!(
-            projects_text(server_scope(&scopes, McpCallServer::Dot).projects.as_deref()),
+            projects_text(
+                server_scope(&scopes, McpCallServer::Dot)
+                    .projects
+                    .as_deref()
+            ),
             "a, b, c"
         );
         set_projects(&mut scopes, McpCallServer::Dot, " ");
@@ -265,17 +289,44 @@ mod tests {
         let v = view();
         let mut scopes = McpScopes::default();
         set_kind(&mut scopes, McpCallServer::Dot, McpToolKind::Send, false);
-        set_override(&mut scopes, McpCallServer::Dot, "enqueue_pr", Override::Allow);
-        assert_eq!(override_of(&scopes, McpCallServer::Dot, "enqueue_pr"), Override::Allow);
+        set_override(
+            &mut scopes,
+            McpCallServer::Dot,
+            "enqueue_pr",
+            Override::Allow,
+        );
+        assert_eq!(
+            override_of(&scopes, McpCallServer::Dot, "enqueue_pr"),
+            Override::Allow
+        );
         // 窓口を企画 q に絞り、判断待ちから企画 p で足したのと同じ形にする。
         set_projects(&mut scopes, McpCallServer::Dot, "q");
-        scopes.widen(McpCallServer::Dot, "create_track", Some(&ProjectId("p".into())));
-        set_override(&mut scopes, McpCallServer::Dot, "create_track", Override::Block);
-        set_override(&mut scopes, McpCallServer::Dot, "create_track", Override::Allow);
+        scopes.widen(
+            McpCallServer::Dot,
+            "create_track",
+            Some(&ProjectId("p".into())),
+        );
+        set_override(
+            &mut scopes,
+            McpCallServer::Dot,
+            "create_track",
+            Override::Block,
+        );
+        set_override(
+            &mut scopes,
+            McpCallServer::Dot,
+            "create_track",
+            Override::Allow,
+        );
         let rows = tool_rows(&v, &scopes, McpCallServer::Dot);
         assert_eq!(rows[1].projects.as_deref(), Some("企画 q, p だけ"));
         assert!(rows[2].passes);
-        set_override(&mut scopes, McpCallServer::Dot, "enqueue_pr", Override::Inherit);
+        set_override(
+            &mut scopes,
+            McpCallServer::Dot,
+            "enqueue_pr",
+            Override::Inherit,
+        );
         assert!(!tool_rows(&v, &scopes, McpCallServer::Dot)[2].passes);
         assert_eq!(Override::of_key("block"), Override::Block);
         assert_eq!(Override::of_key("?"), Override::Inherit);

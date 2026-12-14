@@ -34,12 +34,16 @@ async fn scopes_hold_calls_outside_and_an_answer_widens_them() {
     // dot の窓口は読むだけにする。
     let mut dot = McpServerScope::open(McpCallServer::Dot);
     dot.allow = vec![McpToolKind::Read];
-    let scopes = McpScopes { servers: vec![dot.clone()] };
+    let scopes = McpScopes {
+        servers: vec![dot.clone()],
+    };
     let saved: McpScopesView = read(h.put(mcp_scope_paths::MCP_SCOPES, &scopes).await).await;
     assert!(saved.exists);
     assert_eq!(saved.scopes, scopes);
     // 同じ窓口が2回あれば断る。
-    let twice = McpScopes { servers: vec![dot.clone(), dot] };
+    let twice = McpScopes {
+        servers: vec![dot.clone(), dot],
+    };
     error(
         h.put(mcp_scope_paths::MCP_SCOPES, &twice).await,
         ApiErrorKind::Invalid,
@@ -94,7 +98,11 @@ async fn scopes_hold_calls_outside_and_an_answer_widens_them() {
     let view: McpScopesView = read(h.get(mcp_scope_paths::MCP_SCOPES).await).await;
     let dot = view.scopes.server(McpCallServer::Dot).unwrap();
     assert_eq!(dot.allow, [McpToolKind::Read]);
-    assert!(dot.tools.iter().any(|t| t.tool == "create_track" && t.allow));
+    assert!(
+        dot.tools
+            .iter()
+            .any(|t| t.tool == "create_track" && t.allow)
+    );
     let (_, text) = tool(&app, "global", "create_track", serde_json::json!({})).await;
     assert!(!text.contains("範囲の外"), "{text}");
     // ほかの書く道具はまだ外。

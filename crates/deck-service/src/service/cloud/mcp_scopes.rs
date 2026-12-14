@@ -162,7 +162,10 @@ impl Service {
             message,
         };
         for (at, scope) in request.servers.iter().enumerate() {
-            if request.servers[..at].iter().any(|s| s.server == scope.server) {
+            if request.servers[..at]
+                .iter()
+                .any(|s| s.server == scope.server)
+            {
                 return Err(invalid(format!(
                     "{} が2回ある",
                     scopes::server_label(scope.server)
@@ -268,7 +271,10 @@ mod tests {
                 Some(project)
             ))
         );
-        let id = AttentionId(format!("{}1f", ask_head(McpCallServer::Duet, "send_to_dot", None)));
+        let id = AttentionId(format!(
+            "{}1f",
+            ask_head(McpCallServer::Duet, "send_to_dot", None)
+        ));
         assert_eq!(
             parse_ask(&id),
             Some((McpCallServer::Duet, "send_to_dot".into(), None))

@@ -297,10 +297,9 @@ fn answer(service: &Arc<Service>, request: &Value, kind: &Kind) -> Result<Value,
                 },
             );
             // 返却の大きさを数えてログに足す。成功の返却の中身は残さない（失敗の文は今までどおり残す）。
-            let tokens =
-                service
-                    .mcp_usage
-                    .called(kind.server(), name, &tools, &text, is_error);
+            let tokens = service
+                .mcp_usage
+                .called(kind.server(), name, &tools, &text, is_error);
             // 相手が送った文字（道具の名前、Track、失敗の文に入る引数）は、改行などで別の行を
             // 装えないよう、制御文字を逃がして書く。
             if is_error {

@@ -38,6 +38,10 @@
         "id": {
           "$ref": "#/$defs/McpCallId"
         },
+        "out_of_scope": {
+          "description": "範囲（`mcp-scopes.json`）の外だったので、実行せずに判断待ちへ回したか。前の版の行は偽。",
+          "type": "boolean"
+        },
         "result_chars": {
           "description": "返却の本文の文字数（中身は残さない）。",
           "format": "uint32",

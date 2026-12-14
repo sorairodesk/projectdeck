@@ -16,7 +16,9 @@ use crate::{McpCallServer, ProjectId};
 /// 道具の種類。MCP の仕様の注記から決める：`readOnlyHint` が真なら読む、そうでなく
 /// `openWorldHint` が真なら外へ送る、残りは書く。注記がなければ仕様の既定（`readOnlyHint` は偽、
 /// `openWorldHint` は真）どおり外へ送る（安全な側）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum McpToolKind {
     /// 読むだけ。
@@ -121,12 +123,11 @@ impl McpScopes {
 
     /// この呼び出しの判定に企画が要るか（企画で絞っているか）。企画を探す手間を省くために使う。
     pub fn needs_project(&self, server: McpCallServer, tool: &str) -> bool {
-        self.server(server).is_some_and(|scope| {
-            match scope.tools.iter().find(|t| t.tool == tool) {
+        self.server(server)
+            .is_some_and(|scope| match scope.tools.iter().find(|t| t.tool == tool) {
                 Some(rule) => rule.projects(scope.projects.as_ref()).is_some(),
                 None => scope.projects.is_some(),
-            }
-        })
+            })
     }
 
     /// 呼び出し1回を判定する。`project` は引数や呼び手から分かった企画。
@@ -270,7 +271,12 @@ mod tests {
             McpScopeDecision::Allowed
         );
         assert!(matches!(
-            scopes.decide(McpCallServer::Dot, "deck_state", read, Some(&project("other"))),
+            scopes.decide(
+                McpCallServer::Dot,
+                "deck_state",
+                read,
+                Some(&project("other"))
+            ),
             McpScopeDecision::Outside(_)
         ));
         assert!(matches!(
@@ -278,7 +284,12 @@ mod tests {
             McpScopeDecision::Outside(_)
         ));
         assert!(matches!(
-            scopes.decide(McpCallServer::Dot, "create_track", McpToolKind::Write, Some(&deck)),
+            scopes.decide(
+                McpCallServer::Dot,
+                "create_track",
+                McpToolKind::Write,
+                Some(&deck)
+            ),
             McpScopeDecision::Outside(_)
         ));
         assert_eq!(
@@ -305,7 +316,12 @@ mod tests {
             McpScopeDecision::Allowed
         );
         assert_eq!(
-            scopes.decide(McpCallServer::Dot, "create_track", write, Some(&project("deck"))),
+            scopes.decide(
+                McpCallServer::Dot,
+                "create_track",
+                write,
+                Some(&project("deck"))
+            ),
             McpScopeDecision::Allowed
         );
         assert!(matches!(
@@ -315,7 +331,12 @@ mod tests {
         // 企画の分からない呼び出しを足すと、その道具だけ企画で絞らない。
         scopes.widen(McpCallServer::Dot, "send_to_session", None);
         assert_eq!(
-            scopes.decide(McpCallServer::Dot, "send_to_session", McpToolKind::Send, None),
+            scopes.decide(
+                McpCallServer::Dot,
+                "send_to_session",
+                McpToolKind::Send,
+                None
+            ),
             McpScopeDecision::Allowed
         );
     }
@@ -324,6 +345,9 @@ mod tests {
     fn a_short_file_reads_with_defaults() {
         let scopes: McpScopes =
             serde_json::from_str(r#"{"servers":[{"server":"cloud_track"}]}"#).unwrap();
-        assert_eq!(scopes.servers[0], McpServerScope::open(McpCallServer::CloudTrack));
+        assert_eq!(
+            scopes.servers[0],
+            McpServerScope::open(McpCallServer::CloudTrack)
+        );
     }
 }

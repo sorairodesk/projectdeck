@@ -96,7 +96,6 @@ fn server_view(
 ) -> impl IntoView {
     let count = view.tools.iter().filter(|t| t.server == server).count();
     let tools = StoredValue::new(view);
-    let projects_id = format!("mcp-scope-projects-{key}");
     view! {
         <fieldset class="mcp-scope-server" data-ui="mcp-scope-server" data-ui-key=key>
             <legend>{label}</legend>
@@ -119,17 +118,18 @@ fn server_view(
                     })
                     .collect_view()}
             </div>
-            <label for=projects_id.clone()>"企画で絞る（「,」で区切る。空ならどの企画でも）"</label>
-            <input
-                id=projects_id
-                type="text"
-                prop:value=move || draft.with(|d| mcp_scopes::projects_text(mcp_scopes::server_scope(d, server).projects.as_deref()))
-                on:change=move |ev| {
-                    let text = event_target_value(&ev);
-                    draft.update(|d| mcp_scopes::set_projects(d, server, &text));
-                    changed();
-                }
-            />
+            <label class="field">
+                "企画で絞る（「,」で区切る。空ならどの企画でも）"
+                <input
+                    type="text"
+                    prop:value=move || draft.with(|d| mcp_scopes::projects_text(mcp_scopes::server_scope(d, server).projects.as_deref()))
+                    on:change=move |ev| {
+                        let text = event_target_value(&ev);
+                        draft.update(|d| mcp_scopes::set_projects(d, server, &text));
+                        changed();
+                    }
+                />
+            </label>
             <details>
                 <summary>{format!("道具ごとに決める（{count} 個）")}</summary>
                 <div class="load-table scroll-x" tabindex="0" role="region" aria-label=format!("{label} の道具")>

@@ -28,11 +28,7 @@ pub(crate) fn hints(read_only: bool, open_world: bool) -> Value {
 
 /// 道具の定義1つの種類（注記から）。
 pub(crate) fn kind_of(tool: &Value) -> McpToolKind {
-    let hint = |name: &str, default: bool| {
-        tool["annotations"][name]
-            .as_bool()
-            .unwrap_or(default)
-    };
+    let hint = |name: &str, default: bool| tool["annotations"][name].as_bool().unwrap_or(default);
     if hint("readOnlyHint", false) {
         McpToolKind::Read
     } else if hint("openWorldHint", true) {
@@ -238,19 +234,28 @@ mod tests {
     #[test]
     fn annotations_pick_the_kind_and_a_tool_without_them_sends() {
         let tool = |annotations: Value| json!({ "name": "t", "annotations": annotations });
-        assert_eq!(kind_of(&tool(json!({ "readOnlyHint": true }))), McpToolKind::Read);
         assert_eq!(
-            kind_of(&tool(json!({ "readOnlyHint": false, "openWorldHint": false }))),
+            kind_of(&tool(json!({ "readOnlyHint": true }))),
+            McpToolKind::Read
+        );
+        assert_eq!(
+            kind_of(&tool(
+                json!({ "readOnlyHint": false, "openWorldHint": false })
+            )),
             McpToolKind::Write
         );
         assert_eq!(
-            kind_of(&tool(json!({ "readOnlyHint": false, "openWorldHint": true }))),
+            kind_of(&tool(
+                json!({ "readOnlyHint": false, "openWorldHint": true })
+            )),
             McpToolKind::Send
         );
         assert_eq!(kind_of(&json!({ "name": "t" })), McpToolKind::Send);
         // 読む道具は openWorldHint にかかわらず読む。
         assert_eq!(
-            kind_of(&tool(json!({ "readOnlyHint": true, "openWorldHint": true }))),
+            kind_of(&tool(
+                json!({ "readOnlyHint": true, "openWorldHint": true })
+            )),
             McpToolKind::Read
         );
     }
@@ -281,9 +286,18 @@ mod tests {
         for (server, list) in [
             (McpCallServer::Dot, dot),
             (McpCallServer::Duet, super::super::duet_tools()),
-            (McpCallServer::CloudTrack, crate::cloud::tools_for(McpCallServer::CloudTrack)),
-            (McpCallServer::CloudBoard, crate::cloud::tools_for(McpCallServer::CloudBoard)),
-            (McpCallServer::CloudAgent, crate::cloud::tools_for(McpCallServer::CloudAgent)),
+            (
+                McpCallServer::CloudTrack,
+                crate::cloud::tools_for(McpCallServer::CloudTrack),
+            ),
+            (
+                McpCallServer::CloudBoard,
+                crate::cloud::tools_for(McpCallServer::CloudBoard),
+            ),
+            (
+                McpCallServer::CloudAgent,
+                crate::cloud::tools_for(McpCallServer::CloudAgent),
+            ),
         ] {
             for tool in list.as_array().unwrap() {
                 out.push((server, tool.clone()));

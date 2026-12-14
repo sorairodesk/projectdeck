@@ -250,13 +250,9 @@ fn answer(
                 },
             );
             // 返却の大きさだけを数える（中身は残さない）。定義にある名前は自分の名前で数える。
-            service.mcp_usage.called(
-                caller.server(),
-                name,
-                &tools,
-                &text,
-                is_error,
-            );
+            service
+                .mcp_usage
+                .called(caller.server(), name, &tools, &text, is_error);
             Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
         method => Err((-32601, format!("{method} はない"))),

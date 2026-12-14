@@ -202,6 +202,7 @@ pub fn cases() -> Vec<Case> {
                 caller: Some("example-dot".into()),
                 tool: Some("send_to_session".into()),
                 failed: Some(true),
+                out_of_scope: Some(true),
             },
         ),
         case(
