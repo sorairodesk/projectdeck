@@ -60,6 +60,8 @@ pub enum Page {
     QuickReplies,
     /// 表示の速さ（操作ごとの p95 と目標、#243）。その他から開く。
     Perf,
+    /// 検索の質（場所ごとの 0件率・開いた率と、その前の期間との比べ、#218）。その他から開く。
+    SearchStats,
 }
 
 /// 上のタブ。
@@ -77,6 +79,7 @@ pub enum Tab {
     Search,
     QuickReplies,
     Perf,
+    SearchStats,
 }
 
 impl Page {
@@ -104,6 +107,7 @@ impl Page {
             Page::Search => Tab::Search,
             Page::QuickReplies => Tab::QuickReplies,
             Page::Perf => Tab::Perf,
+            Page::SearchStats => Tab::SearchStats,
         }
     }
 
@@ -133,7 +137,8 @@ impl Page {
             | Page::Search
             | Page::NewIdea
             | Page::QuickReplies
-            | Page::Perf => None,
+            | Page::Perf
+            | Page::SearchStats => None,
         }
     }
 
@@ -193,6 +198,7 @@ pub fn parse(hash: &str) -> Page {
         ["search"] => Some(Page::Search),
         ["quick-replies"] => Some(Page::QuickReplies),
         ["perf"] => Some(Page::Perf),
+        ["search-stats"] => Some(Page::SearchStats),
         _ => None,
     };
     page.unwrap_or(Page::Home)
@@ -239,6 +245,7 @@ pub const NOTIFICATIONS_HREF: &str = "#/notifications";
 pub const SEARCH_HREF: &str = "#/search";
 pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
 pub const PERF_HREF: &str = "#/perf";
+pub const SEARCH_STATS_HREF: &str = "#/search-stats";
 
 /// 企画から開く Idea の画面への `href`。
 pub fn project_ideas_href(project: &ProjectId) -> String {
@@ -361,6 +368,9 @@ mod tests {
         assert_eq!(parse(PERF_HREF), Page::Perf);
         assert_eq!(Page::Perf.tab(), Tab::Perf);
         assert_eq!(Page::Perf.project(), None);
+        assert_eq!(parse(SEARCH_STATS_HREF), Page::SearchStats);
+        assert_eq!(Page::SearchStats.tab(), Tab::SearchStats);
+        assert_eq!(Page::SearchStats.project(), None);
         assert_eq!(Page::Search.project(), None);
         assert_eq!(parse("#/reading/PD-1/o/r/x"), Page::Home);
         assert_eq!(parse("#/threads/%ZZ"), Page::Home);

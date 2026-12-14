@@ -1,0 +1,10 @@
+/* 検索の質の画面（#218）。表の作りは稼働状況の表（.load-table）を使う。 */
+.search-stats-summary { margin: var(--space-4) 0; }
+.search-trend { margin-left: var(--space-2); font-size: var(--text-sm); color: var(--ink-muted); }
+.search-trend.better { color: var(--ok); }
+.search-trend.worse { color: var(--danger); font-weight: var(--weight-strong); }
+.search-queries { margin-top: var(--space-6); }
+.search-query-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-2); }
+.search-query-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-3); }
+.search-query-text { font-family: var(--font-mono); overflow-wrap: anywhere; }
+.search-query-count { color: var(--ink-muted); margin-left: auto; }

@@ -91,4 +91,41 @@ async fn the_week_counts_how_long_each_track_sat_in_each_column() {
     let path = format!("{}?project=other", weekly_review_paths::WEEKLY_REVIEW);
     let narrowed: WeeklyReview = read(h.get(&path).await).await;
     assert!(narrowed.time_use.is_empty());
+    // 同じ行を `GET /v2/time-use` で、期間を決めて読める。
+    let report: TimeUseReport = read(h.get(TIME_USE_PATH).await).await;
+    assert_eq!(
+        report.until.unix_secs() - report.since.unix_secs(),
+        7 * 24 * 3_600
+    );
+    assert_eq!(report.rows, review.time_use);
+    let until = report.until.unix_secs();
+    let stamp = |secs: i64| Timestamp::from_unix_secs(secs).unwrap().to_string();
+    // 最後の1時間だけ数えると、作業中の1時間だけ。
+    let path = format!(
+        "{TIME_USE_PATH}?since={}&until={}",
+        stamp(until - 3_600),
+        stamp(until)
+    );
+    let hour: TimeUseReport = read(h.get(&path).await).await;
+    assert_eq!(hour.rows.len(), 1);
+    assert_eq!(
+        (hour.rows[0].todo_secs, hour.rows[0].in_progress_secs),
+        (0, 3_600)
+    );
+    let other: TimeUseReport = read(h.get(&format!("{TIME_USE_PATH}?project=other")).await).await;
+    assert!(other.rows.is_empty());
+    assert_eq!(other.project, Some(ProjectId("other".into())));
+    // 始まりが終わりより後、長すぎる期間、読めない時刻は断る。
+    for bad in [
+        format!("since={}&until={}", stamp(until), stamp(until - 1)),
+        format!(
+            "since={}&until={}",
+            stamp(until - 32 * 24 * 3_600),
+            stamp(until)
+        ),
+        "since=yesterday".to_string(),
+    ] {
+        let response = h.get(&format!("{TIME_USE_PATH}?{bad}")).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
 }
