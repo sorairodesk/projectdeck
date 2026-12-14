@@ -491,10 +491,19 @@ fn MergeNote(
         })
     };
     let on = RwSignal::new(forward::is_on(&id));
-    // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。
+    // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。この1件が一覧から消えたら
+    // （答えた）、覚えた相手はそのままにする。答えが届くより先に一覧が更新されると組がほどけ、送る相手を
+    // 忘れてしまうため（#718 のキーボードの検査で見つけた）。
     {
         let id = id.clone();
         Effect::new(move |_| {
+            let open = entries.with(|e| {
+                e.as_ref()
+                    .is_some_and(|e| e.iter().any(|entry| entry.item.id == id))
+            });
+            if !open {
+                return;
+            }
             let targets = if on.get() {
                 split.with(|s| {
                     s.as_ref()
