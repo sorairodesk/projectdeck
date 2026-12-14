@@ -25,12 +25,16 @@ use crate::{
 
 /// 会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum ChannelRef {
     Project(ProjectId),
     Track(TrackId),
 }
+crate::adjacent::adjacent_deserialize!(ChannelRef, content = "data", {
+    "project" => Project(ProjectId),
+    "track" => Track(TrackId),
+});
 
 /// GitHub の Issue か PR 1つ。Issue と PR は同じリポジトリの中で同じ番号の空間を使うので、
 /// （リポジトリ、番号）で1つに決まる。
@@ -99,13 +103,18 @@ pub struct DocItem {
 
 /// Track に入れるもの。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum TrackItem {
     Issue(GitHubItem),
     Pr(GitHubItem),
     Doc(DocItem),
 }
+crate::adjacent::adjacent_deserialize!(TrackItem, content = "data", {
+    "issue" => Issue(GitHubItem),
+    "pr" => Pr(GitHubItem),
+    "doc" => Doc(DocItem),
+});
 
 impl TrackItem {
     /// Issue か PR なら、その（リポジトリ、番号）。1つの Issue・PR は高々1つの Track に入る。
@@ -588,7 +597,7 @@ pub const TRACK_PROVENANCE_PATH: &str = "/v2/track-provenance";
 /// Track を作った・採用したのがだれか（#319）。あとから見るための記録で、マージキューの判定には
 /// 使わない（採用は利用者だけの操作なので、判定は列で足りる）。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum TrackActor {
     /// 利用者（画面・HTTP の操作）。
@@ -602,6 +611,13 @@ pub enum TrackActor {
     /// GitHub の Issue から取り込んだ Track。作った人を残す前の版で作った Track もこれにする。
     Imported,
 }
+crate::adjacent::adjacent_deserialize!(TrackActor, content = "data", {
+    "user" => User,
+    "dot" => Dot(CoordinatorId),
+    "duet" => Duet,
+    "gateway" => Gateway(String),
+    "imported" => Imported,
+});
 
 /// Track を採用した（Idea から Todo・作業中・Preview へ上げた）記録1つ（#319）。
 #[typeshare]

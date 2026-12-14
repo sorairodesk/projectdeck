@@ -90,6 +90,7 @@ struct ThreadDetailView: View {
     private var textInputSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("投稿を追加").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink2)
+            OutboxNotice(target: .thread(item.id), draft: $postBody)
             TextEditor(text: $postBody)
                 .frame(minHeight: 80)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.line))
@@ -99,7 +100,8 @@ struct ThreadDetailView: View {
                 let body = postBody
                 postBody = ""
                 Task {
-                    await model.addTextPost(item.id, body: body, author: nil)
+                    // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
+                    await model.addTextPost(item.id, body: body)
                     isSending = false
                 }
             } label: {

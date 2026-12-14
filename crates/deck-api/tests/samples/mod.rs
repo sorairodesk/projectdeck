@@ -66,9 +66,20 @@ pub struct Case {
     pub round_trip: fn(&Value) -> Value,
 }
 
+/// 見本を読んで書き直す。`Value` から読むとキーが名前の順（`data` が `kind` より先）になり、
+/// 書き出した文字列から読むと `kind` が先になる。隣接タグの enum の手書きの読み取り（#745）の
+/// 両方の道を通すため、2回読んで同じになることも確かめる。
 fn round_trip<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
     let typed: T = serde_json::from_value(value.clone()).unwrap();
-    serde_json::to_value(typed).unwrap()
+    let text = serde_json::to_string(&typed).unwrap();
+    let again: T = serde_json::from_str(&text).unwrap();
+    let first = serde_json::to_value(typed).unwrap();
+    assert_eq!(
+        serde_json::to_value(again).unwrap(),
+        first,
+        "kind が先の JSON から読むと変わる"
+    );
+    first
 }
 
 fn case<T: Serialize + DeserializeOwned>(fixture: &'static str, value: T) -> Case {

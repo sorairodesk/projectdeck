@@ -41,7 +41,7 @@ pub struct EventEnvelope {
 
 /// 出来事。クライアントは知らない `kind` を読み飛ばす（サービスを先に更新しても古いアプリが壊れないように）。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 // 判断待ちは表示の文面を持つので大きい。少数を渡すだけなので Box にしない。
 #[allow(clippy::large_enum_variant)]
@@ -88,6 +88,32 @@ pub enum DeckEvent {
     /// マージキューの前のレビューの1件が始まったか変わった（独立レビューの結果、bot の判断など）。
     PrReviewUpdated(PrReview),
 }
+crate::adjacent::adjacent_deserialize!(DeckEvent, content = "data", {
+    "project_updated" => ProjectUpdated(ProjectSummary),
+    "work_updated" => WorkUpdated(WorkSummary),
+    "session_updated" => SessionUpdated(AgentSession),
+    "binding_added" => BindingAdded(WorkBinding),
+    "binding_removed" => BindingRemoved(WorkBinding),
+    "message_appended" => MessageAppended(ConversationMessage),
+    "message_delta" => MessageDelta(MessageDelta),
+    "turn_finished" => TurnFinished(TurnFinished),
+    "attention_opened" => AttentionOpened(AttentionItem),
+    "attention_resolved" => AttentionResolved(AttentionResolved),
+    "timeline_appended" => TimelineAppended(TimelineEntry),
+    "gap" => Gap(Gap),
+    "source_updated" => SourceUpdated(SourceStatus),
+    "agent_settings_updated" => AgentSettingsUpdated(AgentSettings),
+    "dot_approval_updated" => DotApprovalUpdated(DotApproval),
+    "report_posted" => ReportPosted(ProgressReport),
+    "thread_created" => ThreadCreated(NewThread),
+    "thread_post_added" => ThreadPostAdded(ThreadPost),
+    "thread_post_draft_updated" => ThreadPostDraftUpdated(ThreadPost),
+    "track_updated" => TrackUpdated(Track),
+    "thread_session_started" => ThreadSessionStarted(ThreadSession),
+    "idea_issue_setting_updated" => IdeaIssueSettingUpdated(IdeaIssueSetting),
+    "merge_queue_updated" => MergeQueueUpdated(MergeQueueEntry),
+    "pr_review_updated" => PrReviewUpdated(PrReview),
+});
 
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

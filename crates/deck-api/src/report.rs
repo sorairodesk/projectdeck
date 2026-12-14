@@ -104,7 +104,7 @@ pub struct ReportUploadQuery {
 
 /// 進捗の1件の中身。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 // 判断待ちは表示の文面を持つので大きい。少数を渡すだけなので Box にしない。
 #[allow(clippy::large_enum_variant)]
@@ -120,6 +120,13 @@ pub enum ProgressContent {
     /// 開いている判断待ち。
     Attention(AttentionItem),
 }
+crate::adjacent::adjacent_deserialize!(ProgressContent, content = "data", {
+    "report" => Report(ProgressReport),
+    "thread" => Thread(ThreadListItem),
+    "done" => Done(WorkSummary),
+    "pull_request" => PullRequest(WorkSummary),
+    "attention" => Attention(AttentionItem),
+});
 
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -199,7 +206,7 @@ pub struct HistoryLine {
 
 /// 履歴の1件の中身。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum HistoryContent {
     /// 文字だけの項目（Issue の列の移動、PR の作成と merge、文字だけの報告）。
@@ -207,6 +214,10 @@ pub enum HistoryContent {
     /// 動画か画像を持つ、スレッドへの報告の投稿。スレッドの題は [`ProjectHistory::threads`] にある。
     Post(ThreadPost),
 }
+crate::adjacent::adjacent_deserialize!(HistoryContent, content = "data", {
+    "line" => Line(HistoryLine),
+    "post" => Post(ThreadPost),
+});
 
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

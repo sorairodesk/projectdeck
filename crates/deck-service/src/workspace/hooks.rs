@@ -8,14 +8,16 @@
 //!   "setup": ["npm ci", "cp .env.example .env"],
 //!   "remove": ["docker compose down"],
 //!   "pre-commit": ["cargo fmt --check"],
-//!   "post-commit": ["./scripts/notify.sh"]
+//!   "post-commit": ["./scripts/notify.sh"],
+//!   "preview": "npm run dev -- --port \"$PORT\""
 //! }
 //! ```
 //!
 //! - コマンドは worktree のフォルダで `sh -c` で順に動かす。1つが失敗するか時間切れになったら、
 //!   残りは動かさない。時間切れのコマンドは、そのプロセスのまとまり（process group）ごと止める。
 //! - 環境変数：worktree のポートの帯と DB 名（[`super::slots::Slot::env`]）、`DECK_WORKTREE`（worktree の
-//!   フォルダ）、`DECK_HOOK_EVENT`（`setup` か `remove`）。サービスの環境の GitHub のトークンは渡さない。
+//!   フォルダ）、`DECK_HOOK_EVENT`（`setup`・`remove`・`preview` など）。`preview` には `PORT` も渡す。
+//!   サービスの環境の GitHub のトークンは渡さない。
 //! - 出力は worktree の git のフォルダの [`LOG_FILE`] に足していく（作業フォルダを汚さない）。
 //!
 //! フックは任意のコマンドの実行なので、リポジトリから来た中身は、利用者が承認したものだけを動かす。
@@ -33,6 +35,9 @@
 //! そのあと Deck のコマンドを順に動かす。`pre-commit` の失敗はコミットを止め、`post-commit` は止めない。
 //! ほかの名前のもともとのフックには、そのまま渡す shim を置く。
 //! 承認していない中身の shim は書かない（中身が変わったら、承認し直すまで前に承認した中身のまま）。
+//!
+//! `preview` は作っているアプリの dev server の1つのコマンドで、[`super::preview`] が起動・停止する
+//! （#102）。ほかの時機と同じく、承認した中身だけを動かす。
 //!
 //! 知らない名前（Worktrunk の `pre-merge` など）は動かさず、[`unknown_lines`] で知らせる。
 //!
@@ -98,14 +103,17 @@ pub enum Event {
     PreCommit,
     /// 作業用のセッションの中の `git commit` の後（コミットは止めない）。
     PostCommit,
+    /// 作っているアプリの dev server（[`super::preview`]。止めるまで動かす。#102）。
+    Preview,
 }
 
 impl Event {
-    pub const ALL: [Event; 4] = [
+    pub const ALL: [Event; 5] = [
         Event::Setup,
         Event::Remove,
         Event::PreCommit,
         Event::PostCommit,
+        Event::Preview,
     ];
 
     pub fn name(self) -> &'static str {
@@ -114,6 +122,7 @@ impl Event {
             Event::Remove => "remove",
             Event::PreCommit => "pre-commit",
             Event::PostCommit => "post-commit",
+            Event::Preview => "preview",
         }
     }
 
@@ -122,7 +131,7 @@ impl Event {
         match self {
             Event::Setup => Some(SETUP_FILE),
             Event::Remove => Some(REMOVE_FILE),
-            Event::PreCommit | Event::PostCommit => None,
+            Event::PreCommit | Event::PostCommit | Event::Preview => None,
         }
     }
 }
@@ -137,6 +146,9 @@ pub struct Hooks {
     pub pre_commit: Vec<String>,
     #[serde(default, rename = "post-commit")]
     pub post_commit: Vec<String>,
+    /// 作っているアプリの dev server のコマンド（1つ。[`super::preview`]）。
+    #[serde(default)]
+    pub preview: Option<String>,
     /// Deck の知らない名前。動かさない（中身のハッシュには入るので、承認の対象ではある）。
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_json::Value>,
@@ -149,6 +161,7 @@ impl Hooks {
             Event::Remove => &self.remove,
             Event::PreCommit => &self.pre_commit,
             Event::PostCommit => &self.post_commit,
+            Event::Preview => self.preview.as_slice(),
         }
     }
 
@@ -376,7 +389,7 @@ fn open_log(worktree: &Path) -> Option<File> {
 }
 
 /// Deck が動かすフックの環境変数。`core.hooksPath` の向け先（作業用のセッションにだけ渡す）は入れない。
-fn hook_env(worktree: &Path, event: Event) -> Vec<(String, String)> {
+pub(super) fn hook_env(worktree: &Path, event: Event) -> Vec<(String, String)> {
     let mut env = slots::slot_of(worktree)
         .map(|mut slot| {
             slot.hooks_path = None;
@@ -835,6 +848,12 @@ mod tests {
         assert!(parse(br#"[]"#).is_err(), "オブジェクトでない");
         assert!(parse(br#"{"setup": [" "]}"#).is_err(), "空のコマンド");
         assert!(parse(br#"{"setup": "a"}"#).is_err(), "配列でない");
+        // preview は1つのコマンド（文字列）。知らない名前ではない。
+        let preview = parse(br#"{"preview": "npm run dev"}"#).unwrap();
+        assert_eq!(preview.hooks.preview.as_deref(), Some("npm run dev"));
+        assert_eq!(preview.hooks.commands(Event::Preview), ["npm run dev"]);
+        assert!(unknown_lines(&preview.hooks).is_empty());
+        assert!(parse(br#"{"preview": ["a"]}"#).is_err(), "文字列でない");
         let many = format!(r#"{{"setup": [{}]}}"#, vec![r#""a""#; 21].join(","));
         assert!(parse(many.as_bytes()).is_err(), "多すぎる");
         // 中身が1文字でも変わればハッシュが変わる。

@@ -11,6 +11,8 @@ publish.workspace = true
 chrono.workspace = true
 schemars.workspace = true
 serde.workspace = true
+# 隣接タグの enum で、`data` が `kind` より先に来たときに受けておくため（`adjacent.rs`、#745）。
+serde_json = { workspace = true, features = ["raw_value"] }
 typeshare.workspace = true
 
 [dev-dependencies]
