@@ -336,7 +336,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         agent_source: Arc::new(ClaudeSessions::new(
             host.clone(),
-            ClaudeAgentsSource::new(host).with_accounts(account_dirs),
+            ClaudeAgentsSource::new(host).with_accounts(account_dirs.clone()),
             transcripts.clone(),
         )),
         transcripts,
@@ -426,7 +426,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     service.enable_host_monitor(
         HostMonitor::system(config.pool_limits().max_live_processes)
-            .with_claude_prices(claude_prices),
+            .with_claude_prices(claude_prices)
+            // 5時間の枠はアカウントごとに別なので、分けて数える（#646）。
+            .with_claude_accounts(account_dirs),
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;

@@ -20,6 +20,7 @@ mod claude_usage;
 use claude_prices::PriceTable;
 pub use claude_prices::{ClaudePrice, per_mtok};
 use claude_usage::ClaudeUsageReader;
+pub use claude_usage::{AccountUsage, ClaudeBlockLeft};
 use deck_api::{
     AgentSession, BindingTarget, ClaudeUsage, CpuStatus, DiskStatus, GpuStatus, HostId, HostJob,
     HostJobKind, HostStatus, MemoryStatus, Ownership, ProjectId, SessionId, SessionRole,
@@ -175,7 +176,8 @@ struct MonitorState {
     probe: Box<dyn HostProbe>,
     last_sample: Option<Instant>,
     cached: Option<(Instant, HostStatus)>,
-    usage: Option<(Instant, Option<ClaudeUsage>)>,
+    /// 最後に数えた利用枠。最初が既定のログインで、そのあとが Claude のアカウント（#646）。
+    usage: Option<(Instant, Vec<AccountUsage>)>,
 }
 
 impl HostMonitor {
@@ -204,6 +206,18 @@ impl HostMonitor {
     /// Claude の利用枠を、この置き場（`<設定のフォルダ>/projects`）の記録から数える（試験用）。
     pub fn with_claude_usage_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
         self.claude_usage = Some(ClaudeUsageReader::new(roots));
+        self
+    }
+
+    /// Claude の利用枠を、既定とは別に、`claude-accounts.json` に書いたアカウントのフォルダ（名前と
+    /// `CLAUDE_CONFIG_DIR`）ごとにも数える（#646）。`GET /v2/host-status` の値は既定の分のまま。
+    pub fn with_claude_accounts(
+        mut self,
+        accounts: impl IntoIterator<Item = (String, std::path::PathBuf)>,
+    ) -> Self {
+        if let Some(reader) = self.claude_usage.take() {
+            self.claude_usage = Some(reader.with_accounts(accounts));
+        }
         self
     }
 
@@ -254,18 +268,34 @@ impl HostMonitor {
             self.service_pid,
             self.max_live_processes,
         );
-        status.claude_usage = self.usage_in(&mut state, clock, now, sessions);
+        status.claude_usage = self
+            .usage_in(&mut state, clock, now, sessions)
+            .into_iter()
+            .next()
+            .and_then(|account| account.usage);
         state.cached = Some((Instant::now(), status.clone()));
         status
     }
 
     /// Claude の5時間の利用枠だけを読む（CPU やプロセスは測らない）。稼働状況と同じ置き場を使い回す
-    /// （予算の決まり、#223）。記録の置き場がなければ `None`。
+    /// （予算の決まり、#223）。記録の置き場がなければ `None`。既定のログインの分だけ。
     pub(crate) fn claude_usage(
         &self,
         now: Timestamp,
         sessions: &[SessionInfo],
     ) -> Option<ClaudeUsage> {
+        self.claude_usage_by_account(now, sessions)
+            .into_iter()
+            .next()
+            .and_then(|account| account.usage)
+    }
+
+    /// Claude の利用枠を、アカウントごとに読む（#646）。最初が既定のログイン。数える仕組みがなければ空。
+    pub(crate) fn claude_usage_by_account(
+        &self,
+        now: Timestamp,
+        sessions: &[SessionInfo],
+    ) -> Vec<AccountUsage> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         self.usage_in(&mut state, Instant::now(), now, sessions)
     }
@@ -277,8 +307,10 @@ impl HostMonitor {
         clock: Instant,
         now: Timestamp,
         sessions: &[SessionInfo],
-    ) -> Option<ClaudeUsage> {
-        let reader = self.claude_usage.as_ref()?;
+    ) -> Vec<AccountUsage> {
+        let Some(reader) = self.claude_usage.as_ref() else {
+            return Vec::new();
+        };
         let reuse = state
             .usage
             .as_ref()
@@ -287,7 +319,7 @@ impl HostMonitor {
         match reuse {
             Some(usage) => usage,
             None => {
-                let usage = reader.usage(now, sessions);
+                let usage = reader.usage_by_account(now, sessions);
                 state.usage = Some((clock, usage.clone()));
                 usage
             }
