@@ -39,6 +39,16 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let show_more = RwSignal::new(false);
     // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
     let picked = RwSignal::new(Column::InProgress);
+    // 列の切り替え（タブ）を出す狭い画面か。画面の幅が変わったら合わせる（列の role が変わる）。
+    let narrow_now = RwSignal::new(narrow_screen());
+    let resize = window_event_listener(leptos::ev::resize, move |_| {
+        let now = narrow_screen();
+        if narrow_now.get_untracked() != now {
+            narrow_now.set(now);
+        }
+    });
+    on_cleanup(move || resize.remove());
+    let narrow = Signal::from(narrow_now);
     // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
     // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
     let bot_open = RwSignal::new(browser::wide_screen() && browser::stored_bot_pane_open());
@@ -169,21 +179,35 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             .into_any(),
         }}
         <Show when=move || summary.with(Option::is_some)>
+            // WAI-ARIA のタブの型（#706）：選んでいるタブだけ Tab で止まり、→・←・Home・End で焦点を
+            // 移す。列を出すのは Enter・Space（on:click）。
             <div class="col-switch" role="tablist" aria-label="列" data-ui="column-switch">
                 <For
                     each=move || columns.get()
                     key=|column| *column
                     children=move |column| {
                         let on = move || picked.get() == column;
+                        let keys = move |ev: web_sys::KeyboardEvent| {
+                            let list = columns.get_untracked();
+                            let at = list.iter().position(|c| *c == column).unwrap_or(0);
+                            if let Some(to) = cards::tab_key_target(&ev.key(), at, list.len()) {
+                                ev.prevent_default();
+                                focus_by_id(&column_tab_id(list[to]));
+                            }
+                        };
                         view! {
                             <button
                                 type="button"
                                 role="tab"
+                                id=column_tab_id(column)
                                 class="col-switch-item"
                                 class:on=on
                                 aria-selected=move || on().to_string()
+                                aria-controls=column_panel_id(column)
+                                tabindex=move || if on() { "0" } else { "-1" }
                                 data-ui-key=column_key(column)
                                 on:click=move |_| picked.set(column)
+                                on:keydown=keys
                             >
                                 {move || match counts(column) {
                                     0 if column == Column::Done => column_label(column).to_owned(),
@@ -213,7 +237,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <OutsideIssueBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
-                role="list"
+                role=move || (!narrow.get()).then_some("list")
                 data-ui="works-board"
                 data-ui-key=board_key.clone()
                 on:touchstart=move |ev: web_sys::TouchEvent| {
@@ -236,7 +260,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     key=|column| *column
                     children={
                         let id = id.clone();
-                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked /> }
+                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked narrow=narrow /> }
                     }
                 />
             </div>
@@ -250,6 +274,39 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     }
 }
 
+/// 列の切り替え（タブ）を出す画面の幅の上限（CSS の px、style/240-responsive.css の `@media (max-width: 759px)`）。
+const NARROW_MAX_PX: f64 = 759.0;
+
+/// 列の切り替え（タブ）を出す狭い画面か。
+fn narrow_screen() -> bool {
+    web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+        .is_some_and(|width| width <= NARROW_MAX_PX)
+}
+
+/// 列の切り替えのタブの id。列の側の `aria-labelledby` から指す。
+fn column_tab_id(column: Column) -> String {
+    format!("col-tab-{}", column_key(column))
+}
+
+/// 列（タブの中身）の id。タブの `aria-controls` から指す。
+fn column_panel_id(column: Column) -> String {
+    format!("col-panel-{}", column_key(column))
+}
+
+/// id の要素に焦点を移す。
+fn focus_by_id(id: &str) {
+    use wasm_bindgen::JsCast;
+    if let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(id))
+        .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = element.focus();
+    }
+}
+
 /// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。
 const SWIPE_PX: i32 = 60;
 
@@ -260,6 +317,8 @@ fn WorkColumn(
     column: Column,
     /// スマホ幅で出している列。ほかの列は CSS で隠す。
     picked: RwSignal<Column>,
+    /// 列の切り替え（タブ）を出す狭い画面か。狭い画面では列をタブの中身（tabpanel）にする。
+    narrow: Signal<bool>,
 ) -> impl IntoView {
     let board = project.clone();
     let minute = minute::current(shared.clock_skew);
@@ -290,8 +349,10 @@ fn WorkColumn(
         <section
             class="column"
             class:picked=move || picked.get() == column
-            role="listitem"
+            id=column_panel_id(column)
+            role=move || if narrow.get() { "tabpanel" } else { "listitem" }
             aria-label=column_label(column)
+            aria-labelledby=move || narrow.get().then(|| column_tab_id(column))
             data-ui="column"
             data-ui-key=column_key(column)
         >

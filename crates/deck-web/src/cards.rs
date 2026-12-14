@@ -556,6 +556,23 @@ pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
     next
 }
 
+/// 狭い画面の列の切り替え（タブ）で、キーを押したとき焦点を移す先のタブの位置（#706）。
+/// WAI-ARIA のタブの型（https://www.w3.org/WAI/ARIA/apg/patterns/tabs/）のとおり、→・← で隣へ
+/// （端では反対の端へ）、Home・End で最初・最後へ。ほかのキーとタブのない組は `None`。
+pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let at = at.min(len - 1);
+    match key {
+        "ArrowRight" => Some((at + 1) % len),
+        "ArrowLeft" => Some((at + len - 1) % len),
+        "Home" => Some(0),
+        "End" => Some(len - 1),
+        _ => None,
+    }
+}
+
 pub fn priority_label(priority: Priority) -> &'static str {
     match priority {
         Priority::P1 => "P1",
@@ -1903,6 +1920,19 @@ mod tests {
             .map(|i| i.number)
             .collect();
         assert_eq!(numbers, [3, 2]);
+    }
+
+    #[test]
+    fn tab_keys_move_round_the_column_switch() {
+        assert_eq!(tab_key_target("ArrowRight", 0, 3), Some(1));
+        // 端では反対の端へ。
+        assert_eq!(tab_key_target("ArrowRight", 2, 3), Some(0));
+        assert_eq!(tab_key_target("ArrowLeft", 0, 3), Some(2));
+        assert_eq!(tab_key_target("Home", 2, 5), Some(0));
+        assert_eq!(tab_key_target("End", 0, 5), Some(4));
+        // ほかのキーは焦点を動かさない（Enter・Space は押した列を出す）。
+        assert_eq!(tab_key_target("Enter", 1, 3), None);
+        assert_eq!(tab_key_target("ArrowRight", 0, 0), None);
     }
 
     fn tags(names: &[&str]) -> Vec<Tag> {
