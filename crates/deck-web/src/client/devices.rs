@@ -28,6 +28,13 @@ pub async fn fetch_cost_ledger_at(path: &str) -> Result<deck_api::CostLedger, Cl
     json_call("GET", path, None).await
 }
 
+/// 実績表（`GET /v2/run-tally`、#247 の③）。企画で絞れる。
+pub async fn fetch_run_tally(
+    query: &deck_api::RunTallyQuery,
+) -> Result<deck_api::RunTallyTable, ClientError> {
+    json_call("GET", &crate::run_tally::api_path(query), None).await
+}
+
 /// 開発に使う端末と、その「開発に使える」の印（`GET /v2/devices`）。
 pub async fn fetch_devices() -> Result<DeviceList, ClientError> {
     json_call("GET", DeviceRoute::ListDevices.path(), None).await
@@ -54,6 +61,19 @@ pub async fn set_project_hosts(
 /// MCP の窓口で呼ばれた道具の履歴の1ページ（`GET /v2/mcp-calls`）。
 pub async fn fetch_mcp_calls(query: &McpCallQuery) -> Result<McpCallPage, ClientError> {
     json_call("GET", &crate::mcp_calls::api_path(query), None).await
+}
+
+/// MCP の道具の範囲と、道具の種類の一覧（`GET /v2/mcp-scopes`、#244）。
+pub async fn fetch_mcp_scopes() -> Result<deck_api::McpScopesView, ClientError> {
+    json_call("GET", deck_api::mcp_scope_paths::MCP_SCOPES, None).await
+}
+
+/// MCP の道具の範囲を保存する（`PUT /v2/mcp-scopes`、#244）。
+pub async fn save_mcp_scopes(
+    scopes: &deck_api::McpScopes,
+) -> Result<deck_api::McpScopesView, ClientError> {
+    let body = json_text(scopes)?;
+    json_call("PUT", deck_api::mcp_scope_paths::MCP_SCOPES, Some(body)).await
 }
 
 /// Deck の側が使う MCP サーバーの一覧（`GET /v2/mcp-servers`、#88）。値は返らない。

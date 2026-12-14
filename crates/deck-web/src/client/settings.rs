@@ -71,6 +71,11 @@ pub async fn fetch_notification_settings() -> Result<NotificationSettings, Clien
     json_call("GET", SettingsRoute::GetNotificationSettings.path(), None).await
 }
 
+/// 答えのない判断待ちを知らせ直した回の履歴（`GET /v2/renotify-log`、#237）。新しい順。
+pub async fn fetch_renotify_log() -> Result<deck_api::RenotifyLog, ClientError> {
+    json_call("GET", deck_api::RENOTIFY_LOG_PATH, None).await
+}
+
 /// 通知の設定を変える（`POST /v2/notification-settings`）。省いた項目は変わらない。
 pub async fn set_notification_settings(
     request: &SetNotificationSettingsRequest,

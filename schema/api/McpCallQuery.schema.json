@@ -71,6 +71,13 @@
         "null"
       ]
     },
+    "out_of_scope": {
+      "description": "真なら範囲の外だったものだけ。",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "server": {
       "anyOf": [
         {

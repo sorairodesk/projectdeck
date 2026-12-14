@@ -202,6 +202,7 @@ pub fn cases() -> Vec<Case> {
                 caller: Some("example-dot".into()),
                 tool: Some("send_to_session".into()),
                 failed: Some(true),
+                out_of_scope: Some(true),
             },
         ),
         case(
@@ -222,6 +223,7 @@ pub fn cases() -> Vec<Case> {
                         error: Some("架空の失敗の文".into()),
                         result_chars: 7,
                         duration_ms: 12,
+                        out_of_scope: false,
                     },
                     McpCall {
                         id: McpCallId("mc-1764579600000-0002".into()),
@@ -234,6 +236,7 @@ pub fn cases() -> Vec<Case> {
                         error: None,
                         result_chars: 2048,
                         duration_ms: 35,
+                        out_of_scope: false,
                     },
                 ],
                 has_more: true,

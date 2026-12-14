@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom};
+use deck_agent::{AgentError, AgentRuntime, IdeaDrafter, LaunchSpec, StartFrom, WeeklyPicker};
 use deck_api::*;
 use deck_sources::{
     AgentSource, BoardReader, BoardWriter, CommandRunner, GhAccounts, GitHubIssueWriter,
@@ -40,6 +40,7 @@ mod attention_timeout;
 mod calibration;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod budget_policy;
 mod clarify;
 mod cloud;
 mod cost_watch;
@@ -155,6 +156,8 @@ pub struct Deps {
     pub issues: GitHubIssueWriter,
     /// Idea の一言から Issue の下書きを作る。
     pub drafter: Arc<dyn IdeaDrafter>,
+    /// 週の振り返りから、来週の判断に効く材料を選ぶ（#230）。
+    pub picker: Arc<dyn WeeklyPicker>,
     /// 節目の報告の動画と画像を置くフォルダ。
     pub reports_dir: PathBuf,
     /// 報告のファイルの合計の上限（バイト）。
@@ -212,6 +215,9 @@ pub struct Service {
     drafter: Arc<dyn IdeaDrafter>,
     /// 下書きは1件ずつ作る（`claude` を同時に何個も起動しない）。
     drafting: Mutex<()>,
+    picker: Arc<dyn WeeklyPicker>,
+    /// 来週の材料は1つずつ選ぶ（写しを見てから選ぶまでを1つずつにし、同じ週を2回選ばない）。
+    picking: Mutex<()>,
     pub(crate) runtime: Mutex<Box<dyn AgentRuntime>>,
     /// `runtime` のロックのあと、`inner` のロックの前に取る。
     pub(crate) dots: Mutex<Dots>,
@@ -769,6 +775,8 @@ impl Service {
             triage: Mutex::default(),
             drafter: deps.drafter,
             drafting: Mutex::default(),
+            picker: deps.picker,
+            picking: Mutex::default(),
             runtime: Mutex::new(deps.runtime),
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),

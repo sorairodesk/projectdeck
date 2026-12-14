@@ -111,6 +111,18 @@ impl Service {
         if !duplicate && super::harness::is_harness_unreadable_ask(id) {
             self.deliver_harness_answer(&item);
         }
+        if !duplicate && super::overlap_watch::is_pair_ask(id) {
+            self.deliver_overlap_answer(runtime, &item);
+        }
+        if !duplicate && super::cloud::is_mcp_scope_ask(id) {
+            self.deliver_mcp_scope_answer(&item);
+        }
+        if !duplicate && super::budget_policy::is_budget_ask(id) {
+            self.deliver_budget_answer(&item);
+        }
+        if !duplicate && super::integrity_watch::is_integrity_ask(id) {
+            self.deliver_integrity_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)

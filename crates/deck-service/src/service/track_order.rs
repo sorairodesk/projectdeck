@@ -400,6 +400,14 @@ impl Service {
             Err(unreadable) => return self.hold_for_harness(&track.project, &unreadable),
         };
         let outcome = self.start_track_work(runtime, state, track, work, issue, harness_start);
+        // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
+        if outcome
+            .error
+            .as_deref()
+            .is_some_and(super::budget_policy::is_budget_refusal)
+        {
+            return Ok(None);
+        }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。
         if outcome.session.is_none()
             && let Err(unreadable) = self.read_project_harness(&track.project)?

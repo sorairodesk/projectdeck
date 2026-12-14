@@ -270,8 +270,8 @@ impl Workspaces {
         Ok(path)
     }
 
-    /// サービスの PC の worktree `path` に、ポートの帯と DB 名を記録する（[`slots`]。記録があれば
-    /// 変えない）。鍵のブランチは、今 checkout されているブランチ（detached HEAD なら `HEAD`）。
+    /// サービスの PC の worktree `path` に、ポートの帯と DB 名を記録し（[`slots`]。記録があれば
+    /// 変えない）、コミットのフックの shim を合わせる（[`hooks::sync_commit_shims`]）。鍵のブランチは、今 checkout されているブランチ（detached HEAD なら `HEAD`）。
     /// 書けなくても作業フォルダは使う。[`HANDED_OUT`] の鍵を持って呼ぶので、同時に用意している
     /// ほかの worktree と同じ帯を選ばない。
     fn record_slot(&self, work: &WorkRef, path: &Path) {
@@ -291,6 +291,14 @@ impl Workspaces {
             &branch,
             self.repos.values().map(PathBuf::as_path),
         );
+        // コミットの前後のフックの shim を、起こす前に今の承認済みの中身に合わせる（セッションの
+        // `core.hooksPath` は起こすときの shim のありなしで決まる）。
+        if let Err(error) = hooks::sync_commit_shims(path) {
+            eprintln!(
+                "deck-service: {} のコミットのフックを用意できない: {error}",
+                path.display()
+            );
+        }
     }
 
     fn prepare_work(&self, work: &WorkRef, hint: WorkHint<'_>) -> Result<PathBuf, String> {

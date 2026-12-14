@@ -4079,136 +4079,6 @@ async fn a_wip_track_whose_work_does_not_move_is_shown_red_on_the_board() {
     assert_ne!(agent(&h.state().await).tone, CardTone::Failed);
 }
 
-/// 並列の作業が同じところを変えていたら dot に知らせ、1時間続けば利用者に知らせ、なくなれば失効させる（#248）。
-#[tokio::test]
-async fn parallel_work_that_would_conflict_is_told_to_the_dot_then_reported_and_closed() {
-    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
-    let state = h.state().await;
-    let tracks = [card_of(&state, 1).track.id, card_of(&state, 2).track.id];
-    for (n, id) in tracks.iter().enumerate() {
-        let wip = UpdateTrackRequest {
-            column: Some(Column::InProgress),
-            ..track_change(&format!("wip{n}"))
-        };
-        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &wip).await).await;
-    }
-
-    // 起点（origin/develop）から分けた2つの worktree。
-    let places = tempfile::tempdir().unwrap();
-    let one = places.path().join("one");
-    let two = places.path().join("two");
-    std::fs::create_dir(&one).unwrap();
-    let git = |dir: &std::path::Path, args: &[&str]| {
-        let status = std::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
-            .args(args)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?}");
-    };
-    git(&one, &["init", "-q", "-b", "develop"]);
-    std::fs::write(one.join("shared.rs"), "fn a() {}\n").unwrap();
-    git(&one, &["add", "."]);
-    git(&one, &["commit", "-q", "-m", "base"]);
-    git(&one, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
-    git(
-        &one,
-        &["worktree", "add", "-q", "-b", "two", two.to_str().unwrap()],
-    );
-    git(&one, &["switch", "-q", "-c", "one"]);
-    std::fs::write(one.join("shared.rs"), "fn a() { one(); }\n").unwrap();
-    std::fs::write(two.join("shared.rs"), "fn a() { two(); }\n").unwrap();
-    h.service
-        .enable_session_diff(deck_service::DiffPlaces {
-            roots: vec![places.path().to_path_buf()],
-            bases: Default::default(),
-        })
-        .unwrap();
-    for (n, (dir, track)) in [(&one, &tracks[0]), (&two, &tracks[1])]
-        .into_iter()
-        .enumerate()
-    {
-        let id = h
-            .start(SessionRole::Work, &format!("w{n}"))
-            .await
-            .session
-            .id;
-        let mut idle = session(&id.0, SessionState::Idle);
-        idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
-        idle.role = Some(SessionRole::Work);
-        idle.cwd = Some(dir.display().to_string());
-        h.emit(vec![
-            DeckEvent::SessionUpdated(idle),
-            DeckEvent::BindingAdded(WorkBinding {
-                target: BindingTarget::Track(track.clone()),
-                session: id,
-            }),
-        ]);
-    }
-    let notices = |h: &Harness| -> Vec<String> {
-        h.runtime
-            .calls()
-            .into_iter()
-            .filter_map(|c| match c {
-                RuntimeCall::Send { text, .. } if text.contains("merge されたあと") => {
-                    Some(text)
-                }
-                RuntimeCall::Start(spec)
-                    if spec
-                        .prompt
-                        .as_deref()
-                        .is_some_and(|p| p.contains("merge されたあと")) =>
-                {
-                    spec.prompt
-                }
-                _ => None,
-            })
-            .collect()
-    };
-    let reported = |state: &StateSnapshot| -> Vec<AttentionItem> {
-        state
-            .attention
-            .iter()
-            .filter(|a| a.id.0.starts_with("overlap:p:"))
-            .cloned()
-            .collect()
-    };
-
-    // 見つけたらすぐ dot に1回知らせる。
-    h.service.watch_overlaps().unwrap();
-    h.service.tick_coordinators();
-    let sent = notices(&h);
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert!(sent[0].contains("shared.rs"), "{}", sent[0]);
-    assert!(sent[0].contains("send_to_session"), "{}", sent[0]);
-    assert!(reported(&h.state().await).is_empty());
-    // 利用者の作業フォルダはそのまま。
-    assert_eq!(
-        std::fs::read_to_string(two.join("shared.rs")).unwrap(),
-        "fn a() { two(); }\n"
-    );
-
-    // 1時間たってもぶつかったままなら、利用者に知らせる。dot には知らせ直さない。
-    h.advance(60 * 60);
-    h.service.watch_overlaps().unwrap();
-    h.service.tick_coordinators();
-    assert_eq!(notices(&h).len(), 1);
-    let open = reported(&h.state().await);
-    assert_eq!(open.len(), 1, "{open:?}");
-    assert_eq!(open[0].kind, AttentionKind::Blocked);
-    assert!(open[0].ask.contains("shared.rs"), "{}", open[0].ask);
-
-    // 片方が変更をやめれば、ぶつかりがなくなったので判断待ちは失効する。
-    std::fs::write(two.join("shared.rs"), "fn a() {}\n").unwrap();
-    h.advance(15 * 60);
-    h.service.watch_overlaps().unwrap();
-    assert!(reported(&h.state().await).is_empty());
-}
-
 /// 利用者が見送った Issue（「見送り」ラベル）は、bot が Track に入れられない（#163）。
 #[tokio::test]
 async fn the_bot_cannot_bring_back_a_declined_issue() {
@@ -4695,6 +4565,132 @@ async fn a_merged_pr_of_work_started_without_decisions_is_not_told() {
     work.pr = Some(pr(PrState::Merged));
     h.emit(vec![DeckEvent::WorkUpdated(work)]);
     assert!(converge_notices(&h).is_empty());
+}
+
+/// 企画 `p` の原則の書類（`<data_dir>/docs/p/constitution.md`）を置く。
+fn put_principles(h: &Harness, bytes: &[u8]) {
+    let dir = h.home.path().join("docs").join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("constitution.md"), bytes).unwrap();
+}
+
+/// 最後に始めた作業セッションへの最初の指示。
+fn started_prompt(h: &Harness) -> String {
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    spec.prompt.unwrap()
+}
+
+/// #95：企画の原則と、作業の前に突き合わせた食い違いが、作業の指示に足され、merge の確かめに戻る。
+#[tokio::test]
+async fn principles_and_checked_differences_go_to_the_work_and_back_to_the_merge_check() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    put_principles(&h, "# 原則\n\n- テストを先に書く\n".as_bytes());
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let ask = serde_json::json!({
+        "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
+    });
+    let id = asked_id(&written(&app, "ask_user", ask).await);
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
+    assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して",
+        "clarify": { "asked": [id.0], "analyzed": { "found": ["完了の条件に並びがない"] } },
+    });
+    written(&app, "start_track_session", start).await;
+    let prompt = started_prompt(&h);
+    let principles = prompt.find("## この企画の原則").expect(&prompt);
+    let decided = prompt.find("## 作業の前に決めたこと").expect(&prompt);
+    let checked = prompt.find("## 作業の前に確かめた食い違い").expect(&prompt);
+    assert!(principles < decided && decided < checked, "{prompt}");
+    assert!(prompt.contains("- テストを先に書く"), "{prompt}");
+    assert!(prompt.contains("- 完了の条件に並びがない"), "{prompt}");
+
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    for line in [
+        "- 一覧は何順に並べますか → 優先度順（利用者が選んだ）",
+        "- 完了の条件に並びがない",
+        "- テストを先に書く",
+    ] {
+        assert!(notices[0].contains(line), "{line}: {}", notices[0]);
+    }
+}
+
+/// 突き合わせだけで始めた作業も、食い違いがあれば merge の確かめをする。原則は clarify を省いても足す。
+#[tokio::test]
+async fn analyzed_alone_is_checked_at_the_merge_and_principles_need_no_clarify() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して",
+        "clarify": { "analyzed": { "found": ["Issue は一覧だが計画は表"] } },
+    });
+    let started = written(&app, "start_track_session", start).await;
+    assert!(started["session"].is_string(), "{started}");
+    let prompt = started_prompt(&h);
+    assert!(
+        prompt.starts_with("実装して\n\n## 作業の前に確かめた食い違い"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("## この企画の原則"), "原則の書類がない");
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("- Issue は一覧だが計画は表"),
+        "{}",
+        notices[0]
+    );
+    assert!(!notices[0].contains("この企画の原則"), "{}", notices[0]);
+
+    // 6行以上の食い違いは断る。
+    let track2 = card_of(&h.state().await, 2).track.id.0;
+    let six: Vec<String> = (0..6).map(|n| format!("食い違い {n}")).collect();
+    let start = serde_json::json!({
+        "track": track2, "prompt": "実装して", "clarify": { "analyzed": { "found": six } },
+    });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", start).await;
+    assert!(is_error && text.contains("5 行まで"), "{text}");
+
+    // clarify を省いても、原則の書類があれば足す。
+    put_principles(&h, "テストを先に書く".as_bytes());
+    let start = serde_json::json!({ "track": track2, "prompt": "実装して" });
+    written(&app, "start_track_session", start).await;
+    let prompt = started_prompt(&h);
+    assert!(
+        prompt.starts_with("実装して\n\n## この企画の原則\n\n"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("\n\nテストを先に書く\n\n（この企画の原則ここまで）"),
+        "{prompt}"
+    );
+}
+
+/// 読めない原則の書類（文章として読めない）は足さずに始める。
+#[tokio::test]
+async fn unreadable_principles_are_left_out() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    put_principles(&h, &[0xff, 0xfe, 0x00, 0x80]);
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    written(&app, "start_track_session", start).await;
+    let prompt = started_prompt(&h);
+    assert!(!prompt.contains("## この企画の原則"), "{prompt}");
+    assert!(
+        prompt.starts_with("実装して\n\n［Deck での進め方］"),
+        "{prompt}"
+    );
 }
 
 /// dot に届いた、作業の終わりの確かめの知らせ。

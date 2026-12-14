@@ -1193,7 +1193,9 @@ fn SessionComposer(
     use crate::composer::DraftKey;
     use crate::outbox::Outbox;
     use crate::view::composer::{Composer, Draft};
-    use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
+    use crate::view::send_queue::{
+        OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
+    };
 
     let draft = Draft::new(Some(id.with_value(|id| DraftKey::Session(id).key())));
     let preview = RwSignal::new(false);
@@ -1205,9 +1207,7 @@ fn SessionComposer(
     // 送っている途中の文は、届いたかどうか分からないので戻さない。
     on_cleanup(move || {
         let in_flight = running.try_get_untracked().unwrap_or(false);
-        if let Some(unsent) = outbox.try_with_untracked(|o| o.unsent(in_flight)).flatten() {
-            draft.keep_unsent(&unsent);
-        }
+        draft.keep_unsent(outbox, in_flight);
     });
     // 送れたら増やして、順番待ちを取り直す。
     let reload = RwSignal::new(0_u32);
@@ -1259,6 +1259,8 @@ fn SessionComposer(
             }),
         );
     };
+    // つながらずに待っている文は、つながり直したら押した順に送る（#219）。
+    resume_on_connect(shared, outbox, drain);
     // 押せるかどうか（空でない、写真を上げ終えた、終わっていない）は入力欄の部品が確かめてから呼ぶ。
     let send = Callback::new(move |()| {
         outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));
