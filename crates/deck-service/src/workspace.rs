@@ -40,6 +40,7 @@ use deck_sources::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GhAccounts, Syst
 use crate::WorkHint;
 
 pub(crate) mod hooks;
+pub(crate) mod preview;
 mod slots;
 
 pub use slots::slot_of;
@@ -644,7 +645,15 @@ impl Workspaces {
                         }
                     };
                     let used = usage(&sessions, &path);
-                    if used == Use::Active || self.shell.in_use(&path) {
+                    if used == Use::Active {
+                        continue;
+                    }
+                    // PR が終わった作業の dev server（[`preview`]）は止める。動いたままだと、その
+                    // プロセスが作業フォルダを使っているので外せない。
+                    if self.shell == Shell::Local {
+                        preview::stop(&path);
+                    }
+                    if self.shell.in_use(&path) {
                         continue;
                     }
                     let owners = users(&sessions, &path);
@@ -696,6 +705,10 @@ impl Workspaces {
         // 外すときも、先に target/ を移しておくと `git worktree remove` がすぐ終わる。
         let moved = self.take_target(work, path)?;
         if removable {
+            // 外す前に必ず止める（[`preview`]。片付けの前に止めてあるが、ほかの道から来ても）。
+            if *shell == Shell::Local {
+                preview::stop(path);
+            }
             self.run_remove_hooks(path);
             let path_text = path.to_str().ok_or("worktree のパスが UTF-8 でない")?;
             match shell.git(repo, &["worktree", "remove", path_text]) {
@@ -1373,6 +1386,42 @@ mod tests {
         let sweep = workspaces.clean(&[merged(2, &heads[1])], now(vec![]), Duration::ZERO);
         assert_eq!(sweep.removed, vec![paths[1].clone()]);
         assert_eq!(fs::read_to_string(&marks).unwrap(), "remove issue-2\n");
+    }
+
+    /// 片付けで外す worktree の dev server（プレビュー）は、外す前に止める。
+    #[test]
+    fn preview_is_stopped_before_the_worktree_is_removed() {
+        use preview::tests::{FAKE_SERVER, approve_preview, free_port, set_slot, wait_until};
+        let dir = tempfile::tempdir().unwrap();
+        let (workspaces, paths, _) = built_worktrees(dir.path(), &[1]);
+        let path = &paths[0];
+        fs::create_dir_all(path.join(".deck")).unwrap();
+        fs::write(path.join(hooks::HOOKS_FILE), FAKE_SERVER).unwrap();
+        git(path, &["add", hooks::HOOKS_FILE]).unwrap();
+        commit(path, "hooks");
+        let head = git(path, &["rev-parse", "HEAD"]).unwrap();
+        approve_preview(path, FAKE_SERVER);
+        let port = free_port();
+        set_slot(path, port);
+        preview::start(path, None, preview::Limits::default()).unwrap();
+        assert!(wait_until(
+            || preview::status(path).is_some_and(|status| status.state == preview::State::Ready)
+        ));
+        // 動いているセッションがあるうちは止めない。
+        let works = vec![merged(1, &head)];
+        let sweep = workspaces.clean(
+            &works,
+            now(vec![session(path, SessionState::Working)]),
+            Duration::ZERO,
+        );
+        assert_eq!(sweep, Sweep::default());
+        assert!(preview::status(path).is_some_and(|status| status.state == preview::State::Ready));
+        // 終わったら、止めてから外す（動いたままだと作業フォルダを使っているので外せない）。
+        let sweep = workspaces.clean(&works, now(vec![]), Duration::ZERO);
+        assert_eq!(sweep.removed, vec![path.clone()]);
+        assert!(!path.exists());
+        assert_eq!(preview::status(path), None);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 
     #[test]

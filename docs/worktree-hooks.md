@@ -26,7 +26,8 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
   "setup": ["npm ci", "createdb \"$DECK_DB_NAME\" || true"],
   "pre-commit": ["npm run lint"],
   "post-commit": ["./scripts/notify.sh"],
-  "remove": ["dropdb --if-exists \"$DECK_DB_NAME\""]
+  "remove": ["dropdb --if-exists \"$DECK_DB_NAME\""],
+  "preview": "npm run dev -- --port \"$PORT\""
 }
 ```
 
@@ -34,10 +35,27 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 - `pre-commit`：作業用のセッションの中の `git commit` の前に動かします。失敗したらコミットを止めます。
 - `post-commit`：作業用のセッションの中の `git commit` の後に動かします。失敗してもコミットは止めません。
 - `remove`：Deck が worktree を片付ける（`git worktree remove`）前に動かします。
+- `preview`：作っているアプリの dev server です。ほかと違い、1つのコマンドを文字列で書きます。プレビューを開いたときに動かし、止めるまで動かし続けます（下の「プレビュー（dev server）」）。
 - コマンドは worktree のフォルダで `sh -c` で順に動かし、1つ失敗したらそこで止めます。`setup` は 15 分、`remove` は 2 分で止めます（子のプロセスも止めます）。
-- コマンドには上の環境変数と、`DECK_WORKTREE`（worktree のフォルダ）、`DECK_HOOK_EVENT`（`setup`・`pre-commit`・`post-commit`・`remove`）を渡します。GitHub のトークン（`GH_TOKEN`・`GITHUB_TOKEN`）は渡しません。
+- コマンドには上の環境変数と、`DECK_WORKTREE`（worktree のフォルダ）、`DECK_HOOK_EVENT`（`setup`・`pre-commit`・`post-commit`・`remove`・`preview`）を渡します。GitHub のトークン（`GH_TOKEN`・`GITHUB_TOKEN`）は渡しません。
 - 出力と結果は worktree の git フォルダの `deck-hooks.log` に残ります。
 - 同じ中身の `setup`・`remove` は、worktree ごとに1回だけ動かします。失敗しても、起動のたびに動かし直しません。直すときは中身を変えます。`pre-commit`・`post-commit` はコミットのたびに動かします（1つのコマンドは 15 分で止めます）。
+
+### プレビュー（dev server）
+
+`preview` のコマンドは、作業の worktree の中で動かす dev server です（#102）。この段では、起動・停止の仕組みだけが入っています。画面から開く・止めるのと、Deck を通して見るための入口（api・proxy）は次の段で足します。
+
+- `.deck/hooks.json` のほかのフックと同じく、承認した中身だけを動かします。作業用のセッションを起こしたとき、`preview` が書いてあれば承認を聞きます。
+- ポートは、worktree の帯の先頭（`DECK_PORT` と同じ値）を `PORT` で渡します。dev server はそのポートで待ち受けるように書きます。帯のほかのポート（`DECK_PORT + 1` から）は、セッションがテストなどに使えます。始める前にそのポートがもう開いていたら、始めません。
+- 1つの worktree（Track）に1つまでです。動いているうちにもう一度開いても、2つ目は起こしません。
+- ポートが開くまで待ちます（3 分。開かなければ止めます）。開いたら使える状態になります。
+- だれも見なくなって 30 分たったら止めます。
+- コマンドが自分で終わったら、終了コードを残します。もう一度開けば、また始めます。
+- 止めるときは、子と孫をまとめて（プロセスのまとまりごと）TERM で止め、5 秒たっても終わらなければ KILL します。
+- PR がマージされたか閉じられて Deck が worktree を片付けるときは、外す前に必ず止めます（動いているセッションがあるうちは止めません）。
+- 出力は Deck のデータのフォルダの `previews/<DB 名>.log` に残ります。前の回の出力は `.log.old` に回します。
+- 動かしているプロセスのまとまりの番号を、worktree の git フォルダの `deck-preview.pid` に書きます。Deck を再起動しても、次に開くときと片付けるときに、そのプロセスが worktree の中で動いていると確かめてから止めます。
+- `setsid` などで自分でまとまりから抜ける（デーモンになる）dev server は止められません。そのプロセスが worktree の中で動いていると、片付けはその worktree を外しません（`target/` だけを消します）。
 
 ### コミットの前後のフックの仕組み
 
