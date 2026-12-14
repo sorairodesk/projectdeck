@@ -10,6 +10,14 @@ name: auto-update
 # 検査は head のコミットに付くので、必須のチェック（format・test）もそれで満たす。
 # PAT や secret は使わない。
 #
+# 今は PR に押すのを止めている（2026-12-14）。github-actions[bot] の取り込みが PR の最後の push になると、
+# ruleset の「書いた人が分からない変更には追加の承認」（require_extra_approval_for_unattributed_changes）が
+# 効いて、検査が緑でも自動マージが止まった（#687）。設定が変わるまでは、develop の先頭に CI を付ける（#682）
+# だけを行う。押すのに戻すときは run に `--update --dispatch ci.yml` を足す。
+#
+# develop の先頭: 自動マージで入った develop への push では ci.yml も起動しないので、依存のビルド結果の
+# キャッシュが保存されない（#682）。develop の先頭に ci.yml の実行がなければ、develop で起動する（--base-ci）。
+#
 # 動くとき: develop への push、develop 向けの PR の動き（人の push・ラベル）、数分おきの schedule、手動。
 # schedule は既定のブランチ（main）にこのファイルが入ってから動く。自動マージ（GITHUB_TOKEN が有効にしたもの）で
 # 入った develop への push でもこのワークフローは起動しないので、それまでは PR の動きと手動で回る。
@@ -49,7 +57,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - name: 番の PR を develop に追いつかせて CI を走らせる
+      # 番が来ていない（終了コード 1）のは失敗にしない。GitHub に断られた（3）は失敗にする。
+      - name: develop の先頭に CI を付ける（PR に押すのは止めている）
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/merge_turn.py --repo "$GITHUB_REPOSITORY" --label auto-update --update --dispatch ci.yml
+        run: >-
+          python3 .github/scripts/merge_turn.py --repo "$GITHUB_REPOSITORY"
+          --label auto-update --base-ci ci.yml || [ $? -eq 1 ]
