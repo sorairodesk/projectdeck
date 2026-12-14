@@ -66,11 +66,15 @@ async function check(browser, base, name, route) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
   const errors = [];
+  const apiErrors = [];
   const parts = new Set();
   page.on("pageerror", (error) => errors.push(`例外: ${String(error).slice(0, 200)}`));
   page.on("response", (response) => {
     const url = new URL(response.url());
-    if (response.status() >= 400) errors.push(`${response.status()}: ${url.pathname}`);
+    // 配り物（/web/ の WASM と JS）の失敗は失敗にする。API の失敗は見本のデータの都合なので、書くだけにする。
+    if (response.status() >= 400) {
+      (url.pathname.startsWith("/web/") ? errors : apiErrors).push(`${response.status()}: ${url.pathname}`);
+    }
     const file = url.pathname.split("/").pop() ?? "";
     if (/^(split|chunk)_.*\.wasm$/.test(file)) parts.add(file.replace(/_\d{6,}\.wasm$/, ".wasm"));
   });
@@ -79,10 +83,14 @@ async function check(browser, base, name, route) {
     await page.goto(`${base}/web/?theme=dark${route}`, { waitUntil: "load" });
     // 画面の部品（data-ui の付いた要素）が出るまで。
     await page.waitForSelector("[data-ui]", { state: "attached", timeout: 60_000 });
+    // 画面の「読み込み中…」（分けた部品を読むあいだの Suspense の代わり）が消えるまで。画面の中の欄が自分の
+    // データを待つ「読み込み中…」は、data-ui の付いた部品の中にあるので数えない。
     await page.waitForFunction(
       () =>
         document.querySelector("main") !== null &&
-        ![...document.querySelectorAll("p")].some((p) => p.textContent?.trim() === "読み込み中…"),
+        ![...document.querySelectorAll("main p")].some(
+          (p) => p.textContent?.trim() === "読み込み中…" && p.parentElement?.closest("main [data-ui]") === null,
+        ),
       null,
       { timeout: 30_000, polling: 100 },
     ).catch((error) => {
@@ -96,7 +104,8 @@ async function check(browser, base, name, route) {
   }
   await context.close();
   const ok = note === "" && errors.length === 0;
-  return { name, route, ok, parts: [...parts].sort(), detail: [note, ...errors].filter(Boolean).join(" / ") };
+  const detail = [note, ...errors, ...apiErrors.map((e) => `API ${e}（数えない）`)].filter(Boolean).join(" / ");
+  return { name, route, ok, parts: [...parts].sort(), detail };
 }
 
 async function main() {
