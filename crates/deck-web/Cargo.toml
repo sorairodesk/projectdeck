@@ -14,7 +14,8 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 deck-api.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# 出来事の `data` を種類を見てから読むため（`deck::parse_event`、#520）。
+serde_json = { workspace = true, features = ["raw_value"] }
 # Markdown の解析。native の試験でも使う。`html` は要らないので外す（HTML は文字として出す）。
 pulldown-cmark = { version = "0.13", default-features = false }
 # 引用を切るとき、見た目の1文字（書記素）の途中で切らないように。Leptos のマクロが既に使っている版。
