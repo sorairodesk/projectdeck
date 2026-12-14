@@ -13,7 +13,9 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use deck_api::{ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind};
+use deck_api::{
+    AttentionItem, ContentBlock, ConversationMessage, DeckEvent, DiffFile, DiffLineKind, TraceSpan,
+};
 
 /// 秘密の形の1つ。
 struct Secret {
@@ -243,6 +245,11 @@ pub(crate) fn redact(text: &str) -> Option<(String, Found)> {
     Some((out, found))
 }
 
+/// 文を伏字にした写し。何もなければそのままの写し。
+pub(crate) fn redacted(text: &str) -> String {
+    redact(text).map_or_else(|| text.to_string(), |(redacted, _)| redacted)
+}
+
 /// 文を伏字にして、伏せたものを `found` に足す。
 pub(crate) fn redact_in_place(text: &mut String, found: &mut Found) {
     if let Some((redacted, hit)) = redact(text) {
@@ -322,6 +329,73 @@ pub(crate) fn redact_events(events: &mut [DeckEvent]) {
     }
 }
 
+/// 判断待ちを、画面と出来事に出す前に伏字にする。保存したものはそのまま（許可したときに元の入力で
+/// 動かすため）。伏せたら、入力を直して許可する（`can_edit`）を外す。伏せた文から直すと、伏字が
+/// そのまま入力になるため。選択肢は添字で答えるので、伏せても答えは変わらない。
+pub(crate) fn redact_attention(item: &mut AttentionItem) -> Found {
+    let mut found = Found::default();
+    redact_in_place(&mut item.ask, &mut found);
+    item.options
+        .iter_mut()
+        .for_each(|option| redact_in_place(option, &mut found));
+    if let Some(premise) = &mut item.premise {
+        redact_in_place(premise, &mut found);
+    }
+    if let Some(permission) = &mut item.permission {
+        redact_in_place(&mut permission.input_preview, &mut found);
+    }
+    if let Some(how) = item.reversal.as_mut().and_then(|plan| plan.how.as_mut()) {
+        redact_in_place(how, &mut found);
+    }
+    if let Some(display) = &mut item.display {
+        redact_in_place(&mut display.title, &mut found);
+        for text in [
+            &mut display.recommendation,
+            &mut display.permission_input,
+            &mut display.answer_summary,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            redact_in_place(text, &mut found);
+        }
+        if let Some(impact) = &mut display.impact {
+            for text in impact
+                .files
+                .iter_mut()
+                .chain(&mut impact.commands)
+                .chain(&mut impact.destinations)
+            {
+                redact_in_place(text, &mut found);
+            }
+            for diff in &mut impact.diffs {
+                redact_in_place(&mut diff.path, &mut found);
+                redact_in_place(&mut diff.before, &mut found);
+                redact_in_place(&mut diff.after, &mut found);
+            }
+        }
+        if !found.is_empty() {
+            display.can_edit = false;
+        }
+    }
+    found
+}
+
+/// 実行の記録のスパン（名前と失敗の説明）を、保存する前に伏字にする。
+pub(crate) fn redact_spans(spans: &mut [TraceSpan]) -> Found {
+    let mut found = Found::default();
+    for span in spans {
+        redact_in_place(&mut span.name, &mut found);
+        if let Some(error) = &mut span.error {
+            redact_in_place(error, &mut found);
+        }
+        if let Some(class) = span.detail.as_mut().and_then(|d| d.error_class.as_mut()) {
+            redact_in_place(class, &mut found);
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use deck_api::{
@@ -345,6 +419,68 @@ mod tests {
             "{KEY_DASHES}{KEY_END_WORD} RSA {KEY_KIND}{KEY_DASHES}"
         ));
         lines.join("\n")
+    }
+
+    #[test]
+    fn attention_text_is_hidden_and_cannot_be_edited_from_the_hidden_copy() {
+        let token = github_token();
+        let mut item: AttentionItem = serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "kind": "permission",
+            "status": "open",
+            "ask": format!("実行してよいか {token}"),
+            "options": [format!("はい {token}"), "いいえ"],
+            "premise": format!("前提 {token}"),
+            "permission": {
+                "request_id": "r1",
+                "tool_name": "Bash",
+                "input_preview": format!("{{\"command\":\"export T={token}\"}}")
+            },
+            "created_at": "2026-12-14T00:00:00Z"
+        }))
+        .unwrap();
+        crate::attention::decorate(&mut item);
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(!json.contains(&token), "どこにも元の値が出ない: {json}");
+        assert!(item.ask.contains("[伏字: GitHub のトークン]"));
+        assert_eq!(
+            item.options[1], "いいえ",
+            "伏せるものがない選択肢はそのまま"
+        );
+        assert!(
+            !item.display.unwrap().can_edit,
+            "伏せた入力からは直させない"
+        );
+    }
+
+    #[test]
+    fn span_names_and_errors_are_hidden() {
+        let token = github_token();
+        let mut spans: Vec<TraceSpan> = vec![
+            serde_json::from_value(serde_json::json!({
+                "session": "s1",
+                "span_id": "t1",
+                "kind": "tool",
+                "name": format!("mcp__x__{token}"),
+                "status": "error",
+                "started_at": "2026-12-14T00:00:00Z",
+                "started_ms": 0,
+                "error": format!("認証に失敗 {token}"),
+                "detail": { "error_class": "ShellError" }
+            }))
+            .unwrap(),
+        ];
+        let found = redact_spans(&mut spans);
+        assert_eq!(found.to_string(), "GitHub のトークン 2 件");
+        assert_eq!(
+            spans[0].error.as_deref(),
+            Some("認証に失敗 [伏字: GitHub のトークン]")
+        );
+        assert_eq!(spans[0].name, "mcp__x__[伏字: GitHub のトークン]");
+        assert_eq!(
+            spans[0].detail.as_ref().unwrap().error_class.as_deref(),
+            Some("ShellError")
+        );
     }
 
     #[test]
