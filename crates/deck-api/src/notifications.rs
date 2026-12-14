@@ -3,6 +3,9 @@
 //! 送り先の初めの値は設定ファイルの `ntfy` に書く。画面から送るかどうか・送り先・中身の量を変えられ、
 //! テストの1通を送って届くかを確かめられる。鍵（トークン）のファイルは設定ファイルにだけ書け、画面からは
 //! 変えられない。
+//!
+//! 答えのない重い判断待ちを知らせ直す間隔と回数（#237）も、ここで画面から変える。設定ファイルには
+//! 書かず、既定は [`RENOTIFY_AFTER_MINUTES_DEFAULT`] 分おき・[`RENOTIFY_MAX_DEFAULT`] 回。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,6 +35,11 @@ pub struct NotificationSettings {
     pub click: Option<String>,
     /// 判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。
     pub delay_secs: u32,
+    /// 答えのない重い判断待ち（リスクの段階が高いか戻せないもの）を知らせ直すまでの分（#237）。前の
+    /// 知らせ（開いたとき、または前の知らせ直し）から数える。
+    pub renotify_after_minutes: u32,
+    /// 1件の判断待ちを知らせ直す回数の上限（#237）。0 なら知らせ直さない。
+    pub renotify_max: u32,
     /// 画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。
     pub changed_on_screen: bool,
     /// サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。
@@ -76,7 +84,24 @@ pub struct SetNotificationSettingsRequest {
     /// 0〜3600。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delay_secs: Option<u32>,
+    /// [`RENOTIFY_AFTER_MINUTES_MIN`]〜[`RENOTIFY_AFTER_MINUTES_MAX`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renotify_after_minutes: Option<u32>,
+    /// 0〜[`RENOTIFY_MAX_LIMIT`]。0 で知らせ直さない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renotify_max: Option<u32>,
 }
 
 /// 画面から変えられる、判断待ちが開いてから送るまでの秒数の上限。
 pub const MAX_NOTIFICATION_DELAY_SECS: u32 = 3600;
+
+/// 答えのない重い判断待ちを知らせ直すまでの分の既定（4時間）。
+pub const RENOTIFY_AFTER_MINUTES_DEFAULT: u32 = 240;
+/// 知らせ直すまでの分の下限。うるさくならないよう 30 分より短くはしない。
+pub const RENOTIFY_AFTER_MINUTES_MIN: u32 = 30;
+/// 知らせ直すまでの分の上限（1日）。
+pub const RENOTIFY_AFTER_MINUTES_MAX: u32 = 24 * 60;
+/// 1件を知らせ直す回数の既定。
+pub const RENOTIFY_MAX_DEFAULT: u32 = 2;
+/// 1件を知らせ直す回数の上限。
+pub const RENOTIFY_MAX_LIMIT: u32 = 5;
