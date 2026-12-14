@@ -98,6 +98,57 @@ pub fn missing_label(missing: &[deck_api::PacketGap]) -> Option<String> {
     Some(format!("材料不足：{}", names.join("・")))
 }
 
+/// 欠けているもの1つで、頼んだ側に足してほしいもの（[`ask_back_text`] とカードの説明に使う）。
+pub fn missing_need(gap: deck_api::PacketGap) -> &'static str {
+    use deck_api::PacketGap;
+    match gap {
+        PacketGap::Options => "選べる案を2つ以上",
+        PacketGap::Recommendation => "どれを推すかと、その理由",
+        PacketGap::Premise => "決める根拠になる事実や、今の状態",
+        PacketGap::Deadline => "いつまでに決める必要があるか（やり直せない判断なので）",
+    }
+}
+
+/// 材料不足の判断待ちに、文章で答えて聞き返す文（#226）。答えの欄に入れるだけで、送るのは利用者。
+/// 欠けがなければ `None`。
+pub fn ask_back_text(missing: &[deck_api::PacketGap]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let mut text = "決める材料が足りないので、次を足してもう一度聞いてください。".to_owned();
+    for gap in missing {
+        text.push_str("\n- ");
+        text.push_str(missing_need(*gap));
+    }
+    Some(text)
+}
+
+/// 判断パケットの機械チェックの集計（#226）の1行。「材料不足：調べた 40 件のうち 9 件（22%）。
+/// 推しなし 5・前提なし 3」。調べたものがなければ `None`。
+pub fn packet_stats_line(stats: &deck_api::PacketStats) -> Option<String> {
+    if stats.checked == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "材料不足：調べた {} 件のうち {} 件",
+        stats.checked, stats.incomplete
+    );
+    if let Some(percent) = stats.incomplete_percent {
+        line.push_str(&format!("（{percent}%）"));
+    }
+    let gaps: Vec<String> = stats
+        .gaps
+        .iter()
+        .filter(|g| g.count > 0)
+        .map(|g| format!("{} {}", g.gap.label(), g.count))
+        .collect();
+    if !gaps.is_empty() {
+        line.push('。');
+        line.push_str(&gaps.join("・"));
+    }
+    Some(line)
+}
+
 /// 看板の上に出す注意の予算（#272）の1行。「判断待ち 3 件（いちばん古いのは 2時間前）・今日答えた 7 件」。
 /// `oldest` はいちばん古い待ちを「2時間前」の形にしたもの。`answered_today` が読めなければ、その分を省く。
 pub fn budget_line(open: usize, oldest: Option<&str>, answered_today: Option<u32>) -> String {
@@ -859,6 +910,57 @@ mod tests {
         assert_eq!(
             super::budget_line(1, Some("たった今"), None),
             "判断待ち 1 件（いちばん古いのは たった今）"
+        );
+    }
+
+    #[test]
+    fn asking_back_lists_what_to_add() {
+        use deck_api::PacketGap;
+        assert_eq!(super::ask_back_text(&[]), None);
+        assert_eq!(
+            super::ask_back_text(&[PacketGap::Recommendation, PacketGap::Premise]).as_deref(),
+            Some(
+                "決める材料が足りないので、次を足してもう一度聞いてください。\n- どれを推すかと、その理由\n- 決める根拠になる事実や、今の状態"
+            )
+        );
+    }
+
+    #[test]
+    fn packet_stats_read_as_one_line() {
+        use deck_api::{PacketGap, PacketGapCount, PacketStats};
+        assert_eq!(super::packet_stats_line(&PacketStats::default()), None);
+        let stats = PacketStats {
+            checked: 40,
+            incomplete: 9,
+            incomplete_percent: Some(22),
+            gaps: vec![
+                PacketGapCount {
+                    gap: PacketGap::Options,
+                    count: 0,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Recommendation,
+                    count: 5,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Premise,
+                    count: 3,
+                },
+            ],
+        };
+        assert_eq!(
+            super::packet_stats_line(&stats).as_deref(),
+            Some("材料不足：調べた 40 件のうち 9 件（22%）。推しなし 5・前提なし 3")
+        );
+        let clean = PacketStats {
+            checked: 4,
+            incomplete: 0,
+            incomplete_percent: Some(0),
+            gaps: Vec::new(),
+        };
+        assert_eq!(
+            super::packet_stats_line(&clean).as_deref(),
+            Some("材料不足：調べた 4 件のうち 0 件（0%）")
         );
     }
 
