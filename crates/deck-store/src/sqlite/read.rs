@@ -10,10 +10,11 @@ use deck_api::{
     MergeQueueEntry, MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership,
     PermissionRequest, PostDraft, PrOrigin, PrRef, PrReview, ProgressReport, ProjectId,
     ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, RestartHandling, Rev,
-    SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag, TextAnswer, TextBlock,
-    ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId, ThreadSession,
-    TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId, TrackItem, TrackLink, Truncation,
-    TurnFinished, TurnId, Usage, WorkBinding, WorkRef, WorkSummary, derived_hue, project_tone,
+    ReversalPlan, Reversibility, SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag,
+    TextAnswer, TextBlock, ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
+    ThreadPostId, ThreadSession, TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId,
+    TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
+    WorkSummary, derived_hue, project_tone,
 };
 use rusqlite::{Connection, OptionalExtension, Params, Row};
 
@@ -903,6 +904,15 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                 // 知らない段階（後の版が足したもの）は、状態全体を読めなくせず、段階なしとして読む。
                 risk: parse_known(row.get("risk")?),
                 by_policy: row.get("by_policy")?,
+                // 知らない値（後の版が足した段階）は、状態全体を読めなくせず、印なしとして読む。
+                reversal: match parse_known::<Reversibility>(row.get("reversibility")?) {
+                    Some(reversibility) => Some(ReversalPlan {
+                        reversibility,
+                        how: row.get("reversal_how")?,
+                        until: time_opt(row.get("reversal_until")?)?,
+                    }),
+                    None => None,
+                },
                 display: None,
             })
         },
