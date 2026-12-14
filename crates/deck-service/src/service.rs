@@ -1062,8 +1062,9 @@ impl Service {
                     _ => None,
                 })
                 .collect();
-            self.record_run_outcomes(inner.store.as_ref(), &tracks);
-            let hidden = self.hidden_ids(&inner.store.state()?);
+            let state = inner.store.state()?;
+            self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
                     continue;

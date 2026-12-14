@@ -30,17 +30,17 @@ fn finished(session: &SessionId, cost_usd: f64, is_error: bool) -> DeckEvent {
     })
 }
 
-fn waited(session: &SessionId, ms: u32) -> TraceSpan {
+fn waited(session: &SessionId, id: &str, offset_ms: i64, ms: u32) -> TraceSpan {
     TraceSpan {
         session: session.clone(),
-        span_id: "toolu_1".into(),
+        span_id: id.into(),
         parent_id: None,
         turn_id: None,
         kind: SpanKind::Tool,
         name: "Bash".into(),
         status: SpanStatus::Ok,
         started_at: at(T0),
-        started_ms: T0 * 1000,
+        started_ms: T0 * 1000 + offset_ms,
         duration_ms: Some(ms + 100),
         tokens: None,
         waited_ms: Some(ms),
@@ -77,7 +77,11 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
         finished(&session, 0.5, true),
         finished(&other, 9.0, false),
     ]);
-    h.emit_spans(vec![waited(&session, 1_500)]);
+    // 並んだツールの待ちが重なった分（500 ミリ秒）は1回だけ数える。
+    h.emit_spans(vec![
+        waited(&session, "toolu_1", 0, 1_500),
+        waited(&session, "toolu_2", 1_000, 1_000),
+    ]);
 
     // PR をつないで merge し、Done にする。
     let links = format!("/v2/tracks/{track}/links");
@@ -116,8 +120,10 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!(run["turns"], 2);
     assert_eq!(run["error_turns"], 1);
     assert_eq!(run["turn_ms"], 8_000);
-    assert_eq!(run["waited_ms"], 1_500);
-    assert_eq!(run["active_ms"], 6_500);
+    assert_eq!(run["waited_ms"], 2_000);
+    assert_eq!(run["active_ms"], 6_000);
+    assert_eq!(run["linked_prs"], 1);
+    assert_eq!(run["tracks_bound"], 1);
 
     // Done のまま書き換えても、もう一度は書かない。
     let retitle = UpdateTrackRequest {
@@ -143,4 +149,40 @@ async fn a_track_without_work_sessions_writes_nothing() {
     move_to(&h, &track, Column::Done, "m1").await;
     move_to(&h, &track, Column::Todo, "m2").await;
     assert_eq!(lines(&h).len(), 1, "決着済みの一覧だけ");
+}
+
+#[tokio::test]
+async fn a_session_on_the_issue_counts_and_an_open_pr_is_not_adopted() {
+    let h = harness();
+    let track = card_of(&h.state().await, 1).track.id;
+    // Track ではなく、つないだ Issue の作業にだけ紐づけたセッションも、その Track の作業。
+    let work = h.start(SessionRole::Work, "w1").await;
+    h.emit(vec![
+        DeckEvent::BindingAdded(WorkBinding {
+            session: work.session.id.clone(),
+            target: BindingTarget::Work(work_ref(1)),
+        }),
+        finished(&work.session.id, 0.1, false),
+    ]);
+
+    // PR を開いたまま手で Done にしたものは採用としない。
+    let links = format!("/v2/tracks/{track}/links");
+    let _: Track = read(
+        h.post(&links, &link_request(TrackItem::Pr(item(7)), "l1"))
+            .await,
+    )
+    .await;
+    let mut summary = work_summary(1, Column::Todo);
+    summary.pr = Some(pr(PrState::Open));
+    h.emit(vec![DeckEvent::WorkUpdated(summary)]);
+    move_to(&h, &track, Column::Done, "m1").await;
+
+    let all = lines(&h);
+    let runs = of_type(&all, "run");
+    assert_eq!(runs.len(), 1, "{all:?}");
+    assert_eq!(runs[0]["session"], work.session.id.0.as_str());
+    assert_eq!(runs[0]["outcome"], "abandoned");
+    assert_eq!(runs[0]["linked_prs"], 1);
+    assert_eq!(runs[0]["merged_prs"], 0);
+    assert_eq!(runs[0]["cost_micro_usd"], 100_000);
 }
