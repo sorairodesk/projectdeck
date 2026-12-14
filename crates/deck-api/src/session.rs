@@ -87,12 +87,16 @@ pub struct ExternalSession {
 /// `external`（ターミナルや Remote Control で開いているもの）に送ると会話が枝分かれするので、
 /// サービスは送信を `forbidden` で断る。続けて送るときは fork した新しいセッションにする。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Ownership {
     Owned(OwnedProcess),
     External(ExternalSession),
 }
+crate::adjacent::adjacent_deserialize!(Ownership, content = "data", {
+    "owned" => Owned(OwnedProcess),
+    "external" => External(ExternalSession),
+});
 
 impl Ownership {
     pub fn accepts_send(&self) -> bool {
@@ -330,13 +334,18 @@ pub struct AgentConfigUse {
 
 /// セッションを紐づける先。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum BindingTarget {
     Project(ProjectId),
     Work(WorkRef),
     Track(TrackId),
 }
+crate::adjacent::adjacent_deserialize!(BindingTarget, content = "data", {
+    "project" => Project(ProjectId),
+    "work" => Work(WorkRef),
+    "track" => Track(TrackId),
+});
 
 /// 企画・作業とセッションの紐づけ。1つのセッションを複数の先に紐づけてよい（統括 dot など）。
 #[typeshare]

@@ -16,16 +16,18 @@ use std::path::{Path, PathBuf};
 const BESIDE: &[(&str, &str)] = &[
     // `cloud.json` の横の窓口の状態。
     ("service/cloud.rs", "gateway.json"),
+    // 同じく `cloud.json` の横の、窓口の出来事の控え（#646）。
+    ("service/cloud.rs", "gateway-events.json"),
 ];
 
 /// `with_file_name` を使っているファイルと回数。どれも確かめ済み。
 /// - `config.rs`・`otel.rs`：設定ファイルの横（data_dir ではない）。
-/// - `service/cloud.rs`：`cloud.json` の横の `gateway.json`（[`BESIDE`]）。
+/// - `service/cloud.rs`：`cloud.json` の横の `gateway.json` と `gateway-events.json`（[`BESIDE`]）。
 /// - `service/dot_workers.rs`：`coordinators/` の中（写す `coordinators` に含まれる）。
 const WITH_FILE_NAME: &[(&str, usize)] = &[
     ("config.rs", 1),
     ("otel.rs", 1),
-    ("service/cloud.rs", 1),
+    ("service/cloud.rs", 2),
     ("service/dot_workers.rs", 1),
 ];
 
