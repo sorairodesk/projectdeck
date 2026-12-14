@@ -336,7 +336,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         agent_source: Arc::new(ClaudeSessions::new(
             host.clone(),
-            ClaudeAgentsSource::new(host).with_accounts(account_dirs),
+            ClaudeAgentsSource::new(host).with_accounts(account_dirs.clone()),
             transcripts.clone(),
         )),
         transcripts,
@@ -426,14 +426,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     service.enable_host_monitor(
         HostMonitor::system(config.pool_limits().max_live_processes)
-            .with_claude_prices(claude_prices),
+            .with_claude_prices(claude_prices)
+            // 5時間の枠はアカウントごとに別なので、分けて数える（#646）。
+            .with_claude_accounts(account_dirs),
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
-    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。
-    service.enable_claude_accounts(
+    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。画面で選んだ
+    // 対応は claude-account-choices.json に残し、ファイルの対応より先に使う。
+    service.enable_claude_accounts_saved(
         claude_accounts,
         Arc::new(deck_agent::ProcessLoginCheck::default()),
+        settings.data_dir.join("claude-account-choices.json"),
     )?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {

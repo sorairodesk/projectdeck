@@ -1,0 +1,22 @@
+{
+  "accounts": [
+    "lab",
+    "work"
+  ],
+  "selected": [
+    {
+      "account": "lab",
+      "project": "basketstar",
+      "source": "screen"
+    },
+    {
+      "project": "project-deck",
+      "source": "screen"
+    },
+    {
+      "account": "work",
+      "project": "thesis",
+      "source": "file"
+    }
+  ]
+}

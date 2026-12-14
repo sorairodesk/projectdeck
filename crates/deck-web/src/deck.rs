@@ -2,10 +2,15 @@
 //!
 //! ブラウザにも通信にも依存しないので、native の試験で確かめる。
 
+use std::borrow::Cow;
+
 use deck_api::{
-    ApprovalMode, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, ProjectSummary,
-    SaidKind, SourceStatus, StateSnapshot, TrackCard,
+    ApprovalMode, AttentionItem, AttentionStatus, DeckEvent, EventEnvelope, ProjectSummary, Rev,
+    SaidKind, SourceStatus, StateSnapshot, Timestamp, TrackCard,
 };
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 
 /// 出来事を当てた結果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,8 +156,94 @@ pub fn apply(snapshot: &mut StateSnapshot, envelope: EventEnvelope) -> Applied {
 }
 
 /// SSE の `data:` を読む。知らない `kind` などで読めないものは `None`（読み飛ばす）。
+///
+/// `DeckEvent` の derive した読み取りは使わない。隣接タグ（`kind`・`data`）の derive は、`data` が `kind`
+/// より先に来たときのために、中の型すべてを一度ためてから読む道（serde の `Content`）を作り、WASM の最初に
+/// 読む分を大きくする（#520、docs/wasm-size.md）。ここでは `data` を手を付けずに取っておき、`kind` を見て
+/// から中の型を直接読む。順番によらず読めるので、受け取れるものは derive と同じ。
 pub fn parse_event(data: &str) -> Option<EventEnvelope> {
-    serde_json::from_str(data).ok()
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        rev: Rev,
+        at: Timestamp,
+        #[serde(borrow)]
+        event: Event<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Event<'a> {
+        #[serde(borrow)]
+        kind: Cow<'a, str>,
+        #[serde(borrow)]
+        data: &'a RawValue,
+    }
+    let raw: Envelope = serde_json::from_str(data).ok()?;
+    Some(EventEnvelope {
+        rev: raw.rev,
+        at: raw.at,
+        event: event_of(&raw.event.kind, raw.event.data.get())?,
+    })
+}
+
+/// `DeckEvent` の種類（`kind`）の一覧。[`event_of`] が読めるもの。試験でスキーマと突き合わせる。
+pub const EVENT_KINDS: [&str; 24] = [
+    "project_updated",
+    "work_updated",
+    "session_updated",
+    "binding_added",
+    "binding_removed",
+    "message_appended",
+    "message_delta",
+    "turn_finished",
+    "attention_opened",
+    "attention_resolved",
+    "timeline_appended",
+    "gap",
+    "source_updated",
+    "agent_settings_updated",
+    "dot_approval_updated",
+    "report_posted",
+    "thread_created",
+    "thread_post_added",
+    "thread_post_draft_updated",
+    "track_updated",
+    "thread_session_started",
+    "idea_issue_setting_updated",
+    "merge_queue_updated",
+    "pr_review_updated",
+];
+
+/// 種類と `data` の JSON から出来事を作る。知らない種類や読めない中身は `None`。
+fn event_of(kind: &str, data: &str) -> Option<DeckEvent> {
+    fn read<T: DeserializeOwned>(data: &str, wrap: fn(T) -> DeckEvent) -> Option<DeckEvent> {
+        serde_json::from_str(data).ok().map(wrap)
+    }
+    match kind {
+        "project_updated" => read(data, DeckEvent::ProjectUpdated),
+        "work_updated" => read(data, DeckEvent::WorkUpdated),
+        "session_updated" => read(data, DeckEvent::SessionUpdated),
+        "binding_added" => read(data, DeckEvent::BindingAdded),
+        "binding_removed" => read(data, DeckEvent::BindingRemoved),
+        "message_appended" => read(data, DeckEvent::MessageAppended),
+        "message_delta" => read(data, DeckEvent::MessageDelta),
+        "turn_finished" => read(data, DeckEvent::TurnFinished),
+        "attention_opened" => read(data, DeckEvent::AttentionOpened),
+        "attention_resolved" => read(data, DeckEvent::AttentionResolved),
+        "timeline_appended" => read(data, DeckEvent::TimelineAppended),
+        "gap" => read(data, DeckEvent::Gap),
+        "source_updated" => read(data, DeckEvent::SourceUpdated),
+        "agent_settings_updated" => read(data, DeckEvent::AgentSettingsUpdated),
+        "dot_approval_updated" => read(data, DeckEvent::DotApprovalUpdated),
+        "report_posted" => read(data, DeckEvent::ReportPosted),
+        "thread_created" => read(data, DeckEvent::ThreadCreated),
+        "thread_post_added" => read(data, DeckEvent::ThreadPostAdded),
+        "thread_post_draft_updated" => read(data, DeckEvent::ThreadPostDraftUpdated),
+        "track_updated" => read(data, DeckEvent::TrackUpdated),
+        "thread_session_started" => read(data, DeckEvent::ThreadSessionStarted),
+        "idea_issue_setting_updated" => read(data, DeckEvent::IdeaIssueSettingUpdated),
+        "merge_queue_updated" => read(data, DeckEvent::MergeQueueUpdated),
+        "pr_review_updated" => read(data, DeckEvent::PrReviewUpdated),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -392,5 +483,53 @@ mod tests {
         let unknown = r#"{"rev":12,"at":"2026-12-02T00:00:00Z","event":{"kind":"from_the_future","data":{}}}"#;
         assert!(parse_event(unknown).is_none());
         assert!(parse_event("not json").is_none());
+    }
+
+    #[test]
+    fn reads_the_same_events_as_the_derive() {
+        let events = [
+            envelope(1, DeckEvent::ProjectUpdated(project("p", "企画"))),
+            envelope(2, DeckEvent::WorkUpdated(work("p", 3, Column::Todo))),
+            envelope(
+                3,
+                DeckEvent::AttentionOpened(attention("a", AttentionStatus::Open)),
+            ),
+            envelope(
+                4,
+                DeckEvent::Gap(Gap {
+                    since: Rev(1),
+                    reason: "x".into(),
+                }),
+            ),
+        ];
+        for event in events {
+            let text = serde_json::to_string(&event).unwrap();
+            assert_eq!(parse_event(&text), Some(event.clone()));
+            // `data` が `kind` より先でも読める（derive と同じ）。
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let reordered = format!(
+                r#"{{"event":{{"data":{},"kind":{}}},"at":{},"rev":{}}}"#,
+                value["event"]["data"], value["event"]["kind"], value["at"], value["rev"]
+            );
+            assert_eq!(parse_event(&reordered), Some(event));
+        }
+        let broken =
+            r#"{"rev":5,"at":"2026-12-02T00:00:00Z","event":{"kind":"gap","data":{"since":"x"}}}"#;
+        assert!(parse_event(broken).is_none());
+    }
+
+    #[test]
+    fn every_kind_in_the_schema_is_read() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schema/api/EventEnvelope.schema.json"
+        ))
+        .unwrap();
+        let kinds: Vec<&str> = schema["$defs"]["DeckEvent"]["oneOf"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|variant| variant["properties"]["kind"]["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, EVENT_KINDS);
     }
 }
