@@ -469,6 +469,56 @@
       ],
       "type": "object"
     },
+    "ReversalPlan": {
+      "description": "判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。",
+      "properties": {
+        "how": {
+          "description": "戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手\n（知らせる先、止め方）を書く。`instant` では省いてよい。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reversibility": {
+          "$ref": "#/$defs/Reversibility"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "戻せる期限。`windowed` だけに付ける。"
+        }
+      },
+      "required": [
+        "reversibility"
+      ],
+      "type": "object"
+    },
+    "Reversibility": {
+      "description": "判断を通したあと、元に戻せるか。",
+      "oneOf": [
+        {
+          "const": "instant",
+          "description": "いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。",
+          "type": "string"
+        },
+        {
+          "const": "windowed",
+          "description": "期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。",
+          "type": "string"
+        }
+      ]
+    },
     "RiskTier": {
       "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と\nクラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。",
       "oneOf": [
@@ -690,6 +740,17 @@
           "type": "null"
         }
       ]
+    },
+    "reversal": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ReversalPlan"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、\n頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」\nとして入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、\n欄がない前の版の判断待ちは省く。"
     },
     "risk": {
       "anyOf": [

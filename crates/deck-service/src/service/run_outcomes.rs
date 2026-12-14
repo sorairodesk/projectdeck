@@ -1,0 +1,870 @@
+//! 実績の台帳（#247 の①）。Track が決着したとき、その Track で動いた作業セッションごとに1行を
+//! `<data_dir>/run-outcomes.jsonl` に足す。どの種類の仕事を、どの実行役が、いくらで、どれだけかけて、
+//! どう終えたかを数えるための元の記録で、集計（③の実績表）と振り分けの提案（④）はこの行から作る。
+//!
+//! - 区切りは Track の決着。作業セッションは Idle のまま残ることが多く、セッションの終わりでは
+//!   区切れないため。決着は、看板の出来事（`TrackUpdated`）を配るときに見る（[`Service::publish`]）。
+//!   取得の見直し・手の移動・dot・GitHub Projects からの取り込みの、どの道で Done になっても拾える。
+//!   - Done の列に入った：決着。
+//!   - Done に入らずにしまわれた：決着（取りやめ）。
+//!   - 決着した Track が Done から出た（しまわれていない）：戻し（`"type": "reopened"`）。集計では、
+//!     その前の決着の「採用」を「差し戻し」として数える。また Done に入れば、もう一度決着を書く。
+//! - 行（`"type": "run"`）は、Track の作業セッション（役割が `work` で、Track に直接か、つないだ
+//!   Issue の作業に紐づいたもの。カードのセッションと同じ）ごとに1行。作業セッションのない Track は
+//!   書かない（人の手の Track と Idea を数えない）。Done に入らずにしまう道は、今は Idea の見送り
+//!   くらいで、作業セッションはまず付かない。
+//! - 結果（`outcome`）：
+//!   - `failed`：セッションがエラーで終わっていた（`Failed`）。
+//!   - `adopted`：Done に入り、つないだ PR（自動でも手でも）が1つ以上 merge 済みか、PR を1つも
+//!     つないでいない（調べものなど、利用者か dot が Done にしたもの）。
+//!   - `abandoned`：それ以外。PR を merge せずに（閉じたか開いたまま）Done に入ったか、Done に入らずに
+//!     しまわれた。
+//!   - 判断の材料に、Track 全体の結果（`track_outcome`）と、つないだ・merge した・close した PR の数も
+//!     残す。
+//! - 種類（`kind`）は Track のタグ `kind:<種類>`（②で付ける）。なければ `unknown`。言葉から推し量らない。
+//! - 実行役は、最後の起動の記録（#225 の②、`session_launches`）の実行役・モデル・effort・権限の
+//!   モード・設定のハッシュ。起動の記録がない古いセッションは、セッションのモデルと effort だけ。
+//!   ハーネスは、起動に使った AI の構成（`agent_config_uses`）の名前ごとの最後の commit。モデルを
+//!   決めた層（起動の要求・Track・企画・ハーネス・役割の既定）は、まだどこにも残していないので書かない。
+//! - 費用・ターン数・時間は、そのセッションのターンの終わり（`TurnFinished`）の、セッションの初めからの
+//!   累計。同じ Track がもう一度決着したら、同じ（Track, セッション）の新しい行が前の行に代わる
+//!   （集計は新しい方だけを使う）。2つ以上の Track に紐づくセッションは、どの Track の行にも全額が
+//!   入るので、紐づいている Track の数（`tracks_bound`）を残す。所要時間（`active_ms`）は、ターンの
+//!   長さの合計から、権限の確認で人を待った長さ（トレースの `waited_ms`。並んだツールの待ちの重なりは
+//!   1回だけ数える）を引いたもの。トレースは古いものから消すので、待った長さは残っている分だけになる。
+//! - 過去の決着はさかのぼって書かない（起動の記録がなく、実行役が分からないため）。台帳を入れた
+//!   最初の起動で、そのとき Done にある Track を決着済みの一覧（`"type": "kept"`）に書く。ファイルが
+//!   あるのに読めないときは、さかのぼって書かないように台帳を止める（ログに出す）。
+//! - 書き方は `review-findings.jsonl` と同じ（`v` の欄、4 MiB を超えたら新しい方の半分を残す）。
+//!   古い行を捨てても決着した Track を取りこぼさないように、捨てたときは決着している Track の一覧
+//!   （`"type": "kept"`）を先頭に書く。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use deck_api::*;
+use deck_store::{DeckStore, StoreError, StoredState};
+use serde::{Deserialize, Serialize};
+
+use super::costs::micro_usd;
+use super::tracks::track_session_ids;
+use super::{Service, lock};
+
+/// 記録のファイル（`<data_dir>` の下）。
+pub(crate) const RUN_OUTCOMES_FILE: &str = "run-outcomes.jsonl";
+
+/// 1行の形の版。
+const VERSION: u32 = 1;
+
+/// ファイルの大きさの上限（バイト）。超えたら新しい方から半分を残す。
+const MAX_BYTES: u64 = 4 << 20;
+
+/// 種類のタグの頭。
+const KIND_TAG: &str = "kind:";
+
+/// 種類が分からないときの値。
+const UNKNOWN_KIND: &str = "unknown";
+
+/// 作業の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunOutcome {
+    /// 採用（merge した PR がある、または PR なしで Done になった）。
+    Adopted,
+    /// 取りやめ（PR を merge せずに Done、または Done に入らずにしまった）。
+    Abandoned,
+    /// 失敗（セッションがエラーで終わった）。
+    Failed,
+}
+
+/// 起動に使った AI の構成（ハーネス）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HarnessUse {
+    pub name: String,
+    pub commit: String,
+}
+
+/// 1つのセッションの実績。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RunRecord {
+    pub session: SessionId,
+    pub kind: String,
+    pub outcome: RunOutcome,
+    /// Track 全体の結果（セッションの失敗を見ない）。
+    pub track_outcome: RunOutcome,
+    /// つないだ PR の数（自動でも手でも）。
+    #[serde(default)]
+    pub linked_prs: u32,
+    /// つないだ PR のうち merge 済みの数。
+    #[serde(default)]
+    pub merged_prs: u32,
+    /// つないだ PR のうち merge されずに閉じた数。
+    #[serde(default)]
+    pub closed_prs: u32,
+    /// このセッションが紐づいている（しまっていない）Track の数。2つ以上なら、費用はどの Track の
+    /// 行にも全額が入っている。
+    #[serde(default)]
+    pub tracks_bound: u32,
+    /// 実行役の名前（起動の記録がなければ省く）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_hash: Option<String>,
+    /// 起動の記録の数（設定を変えて起こし直した回数 + 1）。
+    #[serde(default)]
+    pub launches: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness: Vec<HarnessUse>,
+    /// 費用（100万分の1ドル）。
+    #[serde(default)]
+    pub cost_micro_usd: i64,
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub turns: u32,
+    /// エラーで終わったターンの数。
+    #[serde(default)]
+    pub error_turns: u32,
+    /// ターンの長さの合計（ミリ秒）。
+    #[serde(default)]
+    pub turn_ms: u64,
+    /// 権限の確認で人を待った長さ（ミリ秒、残っているトレースの分）。
+    #[serde(default)]
+    pub waited_ms: u64,
+    /// 人を待った長さを除いた所要時間（ミリ秒）。
+    #[serde(default)]
+    pub active_ms: u64,
+}
+
+/// 記録の1行。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum OutcomeLine {
+    /// 決着した Track の、作業セッション1つぶん。
+    Run {
+        v: u32,
+        at: Timestamp,
+        project: ProjectId,
+        track: TrackId,
+        #[serde(flatten)]
+        run: Box<RunRecord>,
+    },
+    /// 決着した Track が Done から出た。
+    Reopened {
+        v: u32,
+        at: Timestamp,
+        project: ProjectId,
+        track: TrackId,
+    },
+    /// 古い行を捨てたときに、決着している Track の一覧を残す。
+    Kept {
+        v: u32,
+        at: Timestamp,
+        settled: Vec<TrackId>,
+    },
+}
+
+/// 決着した Track の覚えと、記録のファイル。
+#[derive(Debug, Default)]
+pub(crate) struct RunOutcomes {
+    /// `None` なら残さない。
+    file: Option<PathBuf>,
+    /// 今、決着している Track（ファイルの行から覚え直せるもの）。
+    settled: HashSet<TrackId>,
+    /// 作業セッションがなく行を書かずに決着した Track。メモリだけに持つ（Done のまま書き換えるたびに
+    /// 決着を調べ直さないため）。再起動のあとは、最初の更新で1回だけ調べ直す。
+    quiet: HashSet<TrackId>,
+}
+
+impl RunOutcomes {
+    /// 残したファイルを読み、決着している Track を覚え直す。読めない行は飛ばす。
+    ///
+    /// ファイルがまだなければ（台帳を入れた最初の起動）、今 Done にある Track を決着済みとして一覧
+    /// （`kept`）を書く。過去の決着をさかのぼって書かず、あとで Done の Track を書き換えたときにも
+    /// 決着として数えないように。ほかの理由で読めなければ、さかのぼって書かないように台帳を止める。
+    pub(crate) fn open(file: PathBuf, state: &StoredState, now: Timestamp) -> Self {
+        let mut memory = Self {
+            file: Some(file.clone()),
+            ..Self::default()
+        };
+        match std::fs::read(&file) {
+            Ok(bytes) => memory.replay(&String::from_utf8_lossy(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut settled: Vec<TrackId> = state
+                    .tracks
+                    .iter()
+                    .filter(|t| t.column == Column::Done)
+                    .map(|t| t.id.clone())
+                    .collect();
+                settled.sort_by(|a, b| a.0.cmp(&b.0));
+                let kept = OutcomeLine::Kept {
+                    v: VERSION,
+                    at: now,
+                    settled,
+                };
+                if let Err(error) = memory.write(std::slice::from_ref(&kept), now, None) {
+                    eprintln!(
+                        "deck-service: 実績の台帳（{RUN_OUTCOMES_FILE}）を書けなかった: {error}"
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 実績の台帳（{RUN_OUTCOMES_FILE}）を読めないので、記録しない: {error}"
+                );
+                memory.file = None;
+            }
+        }
+        memory
+    }
+
+    fn replay(&mut self, text: &str) {
+        self.settled.clear();
+        for line in text.lines() {
+            if let Ok(line) = serde_json::from_str::<OutcomeLine>(line) {
+                self.apply(&line);
+            }
+        }
+    }
+
+    fn apply(&mut self, line: &OutcomeLine) {
+        match line {
+            OutcomeLine::Run { track, .. } => {
+                self.settled.insert(track.clone());
+            }
+            OutcomeLine::Reopened { track, .. } => {
+                self.settled.remove(track);
+            }
+            OutcomeLine::Kept { settled, .. } => {
+                self.settled = settled.iter().cloned().collect();
+            }
+        }
+    }
+
+    fn is_settled(&self, track: &TrackId) -> bool {
+        self.settled.contains(track) || self.quiet.contains(track)
+    }
+
+    /// ファイルに足してから、行を覚えに当てる。`known` があれば、切り詰めるときに今ある Track の
+    /// 決着だけを一覧に残す。
+    fn write(
+        &mut self,
+        lines: &[OutcomeLine],
+        now: Timestamp,
+        known: Option<&HashSet<&TrackId>>,
+    ) -> std::io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        let mut text = String::new();
+        for line in lines {
+            text.push_str(&serde_json::to_string(line).map_err(std::io::Error::other)?);
+            text.push('\n');
+        }
+        if let Some(file) = &self.file {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .append(true)
+                .open(file)?;
+            // 前に書きかけで止まって最後の行に改行がなければ、足す行がつながらないように改行を置く。
+            if !ends_with_newline(&mut out)? {
+                text.insert(0, '\n');
+            }
+            out.write_all(text.as_bytes())?;
+        }
+        for line in lines {
+            self.apply(line);
+        }
+        let Some(file) = &self.file else {
+            return Ok(());
+        };
+        if std::fs::metadata(file)?.len() > MAX_BYTES {
+            self.trim(now, known)?;
+        }
+        Ok(())
+    }
+
+    /// 新しい方から [`MAX_BYTES`] の半分までを残し、先頭に決着している Track の一覧を置いて書き直す。
+    fn trim(&mut self, now: Timestamp, known: Option<&HashSet<&TrackId>>) -> std::io::Result<()> {
+        let Some(file) = self.file.clone() else {
+            return Ok(());
+        };
+        let bytes = std::fs::read(&file)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut settled: Vec<TrackId> = self
+            .settled
+            .iter()
+            .filter(|id| known.is_none_or(|known| known.contains(id)))
+            .cloned()
+            .collect();
+        settled.sort_by(|a, b| a.0.cmp(&b.0));
+        let kept_line = OutcomeLine::Kept {
+            v: VERSION,
+            at: now,
+            settled,
+        };
+        let head = serde_json::to_string(&kept_line).map_err(std::io::Error::other)?;
+        let mut kept: Vec<&str> = Vec::new();
+        let mut size = head.len() as u64 + 1;
+        for line in text.lines().rev() {
+            size += line.len() as u64 + 1;
+            if size > MAX_BYTES / 2 {
+                break;
+            }
+            kept.push(line);
+        }
+        kept.push(&head);
+        kept.reverse();
+        let mut body = kept.join("\n");
+        body.push('\n');
+        let tmp = file.with_extension("jsonl.tmp");
+        std::fs::write(&tmp, &body)?;
+        std::fs::rename(&tmp, &file)?;
+        self.replay(&body);
+        Ok(())
+    }
+}
+
+/// ファイルが空か、改行で終わっているか。
+fn ends_with_newline(file: &mut std::fs::File) -> std::io::Result<bool> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(true);
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] == b'\n')
+}
+
+/// Track がどうなったか（決着か、戻しか、どちらでもないか）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Settled,
+    Reopened,
+}
+
+fn change(track: &Track, settled: bool) -> Option<Change> {
+    let done = track.column == Column::Done;
+    let archived = track.archived_at.is_some();
+    match settled {
+        false if done || archived => Some(Change::Settled),
+        true if !done && !archived => Some(Change::Reopened),
+        _ => None,
+    }
+}
+
+/// Track の種類（タグ `kind:<種類>` のうち、中身のある最初のもの）。なければ `unknown`。
+fn kind_of(track: &Track) -> String {
+    track
+        .tags
+        .iter()
+        .filter_map(|tag| tag.0.strip_prefix(KIND_TAG))
+        .map(str::trim)
+        .find(|kind| !kind.is_empty())
+        .unwrap_or(UNKNOWN_KIND)
+        .to_owned()
+}
+
+/// つないだ PR の数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PrCounts {
+    linked: u32,
+    merged: u32,
+    closed: u32,
+}
+
+/// つないだ PR（自動でも手でも）の数と、merge 済みと merge されずに閉じた数。状態の分からない PR は
+/// つないだ数にだけ入る。
+fn pr_counts(track: &Track, prs: &HashMap<GitHubItem, PrState>) -> PrCounts {
+    let mut counts = PrCounts::default();
+    for link in &track.links {
+        let TrackItem::Pr(item) = &link.item else {
+            continue;
+        };
+        counts.linked += 1;
+        match prs.get(item) {
+            Some(PrState::Merged) => counts.merged += 1,
+            Some(PrState::Closed) => counts.closed += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn pr_states(state: &StoredState) -> HashMap<GitHubItem, PrState> {
+    state
+        .works
+        .iter()
+        .filter_map(|work| {
+            let pr = work.pr.as_ref()?;
+            let item = GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number));
+            Some((item, pr.state))
+        })
+        .collect()
+}
+
+/// Track 全体の結果。Done に入り、merge 済みの PR があるか PR をつないでいなければ採用。
+fn track_outcome(track: &Track, prs: PrCounts) -> RunOutcome {
+    if track.column == Column::Done && (prs.merged > 0 || prs.linked == 0) {
+        RunOutcome::Adopted
+    } else {
+        RunOutcome::Abandoned
+    }
+}
+
+/// Track の作業セッション（Track に直接、またはつないだ Issue の作業に紐づいたもの）。
+fn work_sessions<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a AgentSession> {
+    let bound = track_session_ids(track, &state.bindings);
+    let mut sessions: Vec<&AgentSession> = state
+        .sessions
+        .iter()
+        .filter(|s| bound.contains(&s.id) && s.role == Some(SessionRole::Work))
+        .collect();
+    sessions.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+    sessions
+}
+
+/// ターンの足し合わせ。
+#[derive(Default)]
+struct Turns {
+    cost_micro_usd: i64,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    turns: u32,
+    error_turns: u32,
+    turn_ms: u64,
+}
+
+/// セッションごとの、ターンの終わりの合計。まとめて1回だけ読む。`floor` より前のターンは読まない。
+fn turn_totals(
+    store: &dyn DeckStore,
+    sessions: &HashSet<&SessionId>,
+    floor: Timestamp,
+    now: Timestamp,
+) -> Result<HashMap<SessionId, Turns>, StoreError> {
+    let mut totals: HashMap<SessionId, Turns> = HashMap::new();
+    if sessions.is_empty() {
+        return Ok(totals);
+    }
+    // 時計が少し戻っても最近のターンを落とさないよう、終わりは1日先にする。
+    let until = Timestamp::from_unix_secs(now.unix_secs().saturating_add(86_400)).unwrap_or(now);
+    for (_, turn) in store.finished_turns(floor, until)? {
+        if !sessions.contains(&turn.session) {
+            continue;
+        }
+        let sum = totals.entry(turn.session.clone()).or_default();
+        sum.cost_micro_usd += micro_usd(turn.usage.cost_usd);
+        sum.input_tokens += i64::from(turn.usage.input_tokens);
+        sum.output_tokens += i64::from(turn.usage.output_tokens);
+        sum.cache_read_tokens += i64::from(turn.usage.cache_read_tokens);
+        sum.turns = sum.turns.saturating_add(1);
+        if turn.is_error {
+            sum.error_turns = sum.error_turns.saturating_add(1);
+        }
+        sum.turn_ms += u64::from(turn.duration_ms);
+    }
+    Ok(totals)
+}
+
+/// 権限の確認で人を待った長さ（残っているトレースの分）。並んだツールの待ちが重なった分は1回だけ
+/// 数える。
+fn waited_ms(store: &dyn DeckStore, session: &SessionId) -> Result<u64, StoreError> {
+    let mut spans: Vec<(i64, i64)> = store
+        .session_spans(session, None, u32::MAX)?
+        .iter()
+        .filter_map(|span| {
+            let waited = i64::from(span.waited_ms?);
+            (waited > 0).then_some((span.started_ms, span.started_ms.saturating_add(waited)))
+        })
+        .collect();
+    spans.sort_unstable();
+    let mut total: i64 = 0;
+    let mut current: Option<(i64, i64)> = None;
+    for (start, end) in spans {
+        current = match current {
+            Some((s, e)) if start <= e => Some((s, e.max(end))),
+            Some((s, e)) => {
+                total += e - s;
+                Some((start, end))
+            }
+            None => Some((start, end)),
+        };
+    }
+    if let Some((s, e)) = current {
+        total += e - s;
+    }
+    Ok(u64::try_from(total).unwrap_or(0))
+}
+
+/// 名前ごとの、最後に使った commit。
+fn harness_of(uses: Vec<AgentConfigUse>) -> Vec<HarnessUse> {
+    let mut last: BTreeMap<String, String> = BTreeMap::new();
+    for used in uses {
+        last.insert(used.name, used.commit);
+    }
+    last.into_iter()
+        .map(|(name, commit)| HarnessUse { name, commit })
+        .collect()
+}
+
+/// セッションごとの、紐づいている（しまっていない）Track の数。
+fn tracks_bound(state: &StoredState, sessions: &HashSet<&SessionId>) -> HashMap<SessionId, u32> {
+    let mut counts: HashMap<SessionId, u32> = HashMap::new();
+    for track in &state.tracks {
+        for id in track_session_ids(track, &state.bindings) {
+            if sessions.contains(id) {
+                *counts.entry(id.clone()).or_default() += 1;
+            }
+        }
+    }
+    counts
+}
+
+/// 決着した Track の行。
+fn settle_lines(
+    store: &dyn DeckStore,
+    state: &StoredState,
+    tracks: &[&Track],
+    now: Timestamp,
+) -> Result<Vec<OutcomeLine>, StoreError> {
+    let per_track: Vec<(&Track, Vec<&AgentSession>)> = tracks
+        .iter()
+        .map(|track| (*track, work_sessions(track, state)))
+        .filter(|(_, sessions)| !sessions.is_empty())
+        .collect();
+    let all: HashSet<&SessionId> = per_track
+        .iter()
+        .flat_map(|(_, sessions)| sessions.iter().map(|s| &s.id))
+        .collect();
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    // 読む範囲の始まり：Track とセッションのいちばん早い時刻の1日前（時刻のずれを見込む）。
+    let earliest = per_track
+        .iter()
+        .flat_map(|(track, sessions)| {
+            std::iter::once(Some(track.created_at)).chain(sessions.iter().map(|s| s.started_at))
+        })
+        .flatten()
+        .min()
+        .unwrap_or(now);
+    let floor = Timestamp::from_unix_secs(earliest.unix_secs().saturating_sub(86_400).max(0))
+        .unwrap_or(earliest);
+    let mut totals = turn_totals(store, &all, floor, now)?;
+    let bound = tracks_bound(state, &all);
+    let prs = pr_states(state);
+    let mut lines = Vec::new();
+    for (track, sessions) in per_track {
+        let kind = kind_of(track);
+        let counts = pr_counts(track, &prs);
+        let outcome = track_outcome(track, counts);
+        for session in sessions {
+            let stamps = store.launch_stamps(&session.id).unwrap_or_default();
+            let last = stamps.last();
+            let turns = totals.remove(&session.id).unwrap_or_default();
+            let waited = waited_ms(store, &session.id).unwrap_or(0);
+            let run = RunRecord {
+                session: session.id.clone(),
+                kind: kind.clone(),
+                outcome: match session.state {
+                    SessionState::Failed => RunOutcome::Failed,
+                    _ => outcome,
+                },
+                track_outcome: outcome,
+                linked_prs: counts.linked,
+                merged_prs: counts.merged,
+                closed_prs: counts.closed,
+                tracks_bound: bound.get(&session.id).copied().unwrap_or(1),
+                executor: last.map(|s| s.executor.clone()),
+                model: last.map_or_else(|| session.model.clone(), |s| s.model.clone()),
+                effort: last.map_or(session.effort, |s| s.effort),
+                permission_mode: last.map_or_else(
+                    || session.permission_mode.clone(),
+                    |s| s.permission_mode.clone(),
+                ),
+                settings_hash: last.map(|s| s.settings_hash.clone()),
+                launches: u32::try_from(stamps.len()).unwrap_or(u32::MAX),
+                harness: harness_of(store.agent_config_uses(&session.id).unwrap_or_default()),
+                cost_micro_usd: turns.cost_micro_usd,
+                input_tokens: turns.input_tokens,
+                output_tokens: turns.output_tokens,
+                cache_read_tokens: turns.cache_read_tokens,
+                turns: turns.turns,
+                error_turns: turns.error_turns,
+                turn_ms: turns.turn_ms,
+                waited_ms: waited,
+                active_ms: turns.turn_ms.saturating_sub(waited),
+            };
+            lines.push(OutcomeLine::Run {
+                v: VERSION,
+                at: now,
+                project: track.project.clone(),
+                track: track.id.clone(),
+                run: Box::new(run),
+            });
+        }
+    }
+    Ok(lines)
+}
+
+impl Service {
+    /// 配る出来事のうち、Track の決着と戻しを台帳に書く（[`Service::publish`] から）。`tracks` は
+    /// 出来事の順。書けなくても、配ることは止めない。
+    pub(super) fn record_run_outcomes(
+        &self,
+        store: &dyn DeckStore,
+        state: &StoredState,
+        tracks: &[&Track],
+    ) {
+        if tracks.is_empty() {
+            return;
+        }
+        let mut ledger = lock(&self.run_outcomes);
+        // 同じ Track の出来事が続いても、1つずつ前の結果を見て決める。
+        let mut now_settled: HashMap<&TrackId, bool> = HashMap::new();
+        let mut settled: Vec<&Track> = Vec::new();
+        let mut reopened: Vec<&Track> = Vec::new();
+        for track in tracks {
+            let before = *now_settled
+                .entry(&track.id)
+                .or_insert_with(|| ledger.is_settled(&track.id));
+            match change(track, before) {
+                Some(Change::Settled) => {
+                    reopened.retain(|t| t.id != track.id);
+                    settled.push(track);
+                    now_settled.insert(&track.id, true);
+                }
+                Some(Change::Reopened) => {
+                    settled.retain(|t| t.id != track.id);
+                    reopened.push(track);
+                    now_settled.insert(&track.id, false);
+                }
+                None => {}
+            }
+        }
+        if settled.is_empty() && reopened.is_empty() {
+            return;
+        }
+        let now = self.clock.now();
+        let mut lines = Vec::new();
+        for track in &reopened {
+            if ledger.quiet.remove(&track.id) {
+                continue;
+            }
+            if ledger.settled.contains(&track.id) {
+                lines.push(OutcomeLine::Reopened {
+                    v: VERSION,
+                    at: now,
+                    project: track.project.clone(),
+                    track: track.id.clone(),
+                });
+            }
+        }
+        let written = settle_lines(store, state, &settled, now)
+            .map_err(|e| e.to_string())
+            .and_then(|runs| {
+                let with_lines: HashSet<TrackId> = runs
+                    .iter()
+                    .filter_map(|line| match line {
+                        OutcomeLine::Run { track, .. } => Some(track.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                lines.extend(runs);
+                let known: HashSet<&TrackId> = state.tracks.iter().map(|t| &t.id).collect();
+                ledger
+                    .write(&lines, now, Some(&known))
+                    .map_err(|e| e.to_string())?;
+                Ok(with_lines)
+            });
+        match written {
+            Ok(with_lines) => {
+                for track in &settled {
+                    if !with_lines.contains(&track.id) {
+                        ledger.quiet.insert(track.id.clone());
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("deck-service: 実績の台帳（{RUN_OUTCOMES_FILE}）を書けなかった: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stamp(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(secs).unwrap()
+    }
+
+    fn run_line(track: &str) -> OutcomeLine {
+        OutcomeLine::Run {
+            v: VERSION,
+            at: stamp(1),
+            project: ProjectId("p".into()),
+            track: TrackId(track.into()),
+            run: Box::new(RunRecord {
+                session: SessionId("s".into()),
+                kind: UNKNOWN_KIND.into(),
+                outcome: RunOutcome::Adopted,
+                track_outcome: RunOutcome::Adopted,
+                linked_prs: 1,
+                merged_prs: 1,
+                closed_prs: 0,
+                tracks_bound: 1,
+                executor: Some("claude_code".into()),
+                model: Some("opus".into()),
+                effort: None,
+                permission_mode: None,
+                settings_hash: Some("0123".into()),
+                launches: 1,
+                harness: vec![],
+                cost_micro_usd: 10,
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_read_tokens: 1,
+                turns: 1,
+                error_turns: 0,
+                turn_ms: 5,
+                waited_ms: 0,
+                active_ms: 5,
+            }),
+        }
+    }
+
+    #[test]
+    fn a_run_line_is_flat_and_reads_back() {
+        let line = run_line("t1");
+        let text = serde_json::to_string(&line).unwrap();
+        assert!(text.starts_with(r#"{"type":"run","v":1,"#), "{text}");
+        assert!(text.contains(r#""session":"s""#), "{text}");
+        assert!(text.contains(r#""outcome":"adopted""#), "{text}");
+        assert_eq!(serde_json::from_str::<OutcomeLine>(&text).unwrap(), line);
+    }
+
+    #[test]
+    fn the_settled_tracks_survive_a_reopen_a_restart_and_a_trim() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(RUN_OUTCOMES_FILE);
+        let mut ledger = RunOutcomes::open(file.clone(), &StoredState::default(), stamp(1));
+        ledger
+            .write(&[run_line("t1"), run_line("t2")], stamp(2), None)
+            .unwrap();
+        ledger
+            .write(
+                &[OutcomeLine::Reopened {
+                    v: VERSION,
+                    at: stamp(3),
+                    project: ProjectId("p".into()),
+                    track: TrackId("t2".into()),
+                }],
+                stamp(3),
+                None,
+            )
+            .unwrap();
+        let reopened = RunOutcomes::open(file.clone(), &StoredState::default(), stamp(1));
+        assert!(reopened.settled.contains(&TrackId("t1".into())));
+        assert!(!reopened.settled.contains(&TrackId("t2".into())));
+
+        // 上限を超えるまで書くと、古い行は捨てても t1 が決着しているのは覚えている。
+        let mut ledger = reopened;
+        let filler: Vec<OutcomeLine> = (0..12_000).map(|i| run_line(&format!("f{i}"))).collect();
+        for chunk in filler.chunks(500) {
+            ledger.write(chunk, stamp(4), None).unwrap();
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.len() as u64 <= MAX_BYTES);
+        assert!(text.starts_with(r#"{"type":"kept""#), "先頭は一覧");
+        assert!(!text.contains(r#""track":"t1""#), "t1 の行は捨てた");
+        let restarted = RunOutcomes::open(file, &StoredState::default(), stamp(1));
+        assert!(restarted.settled.contains(&TrackId("t1".into())));
+        assert!(!restarted.settled.contains(&TrackId("t2".into())));
+        assert!(restarted.settled.contains(&TrackId("f11999".into())));
+    }
+
+    #[test]
+    fn a_line_cut_short_does_not_swallow_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(RUN_OUTCOMES_FILE);
+        std::fs::write(&file, "{\"type\":\"run\",\"v\":1,\"tr").unwrap();
+        let mut ledger = RunOutcomes::open(file.clone(), &StoredState::default(), stamp(1));
+        ledger.write(&[run_line("t1")], stamp(2), None).unwrap();
+        let restarted = RunOutcomes::open(file, &StoredState::default(), stamp(3));
+        assert!(restarted.settled.contains(&TrackId("t1".into())));
+    }
+
+    #[test]
+    fn a_track_settles_on_done_or_archive_and_reopens_out_of_done() {
+        let mut track = Track {
+            id: TrackId("t".into()),
+            project: ProjectId("p".into()),
+            title: "t".into(),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            links: vec![],
+            created_at: stamp(1),
+            updated_at: stamp(1),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        };
+        assert_eq!(change(&track, false), None);
+        track.column = Column::Done;
+        assert_eq!(change(&track, false), Some(Change::Settled));
+        assert_eq!(change(&track, true), None);
+        track.column = Column::Todo;
+        assert_eq!(change(&track, true), Some(Change::Reopened));
+        track.archived_at = Some(stamp(2));
+        assert_eq!(change(&track, false), Some(Change::Settled));
+        assert_eq!(change(&track, true), None);
+        let prs = |linked, merged, closed| PrCounts {
+            linked,
+            merged,
+            closed,
+        };
+        assert_eq!(track_outcome(&track, prs(1, 1, 0)), RunOutcome::Abandoned);
+
+        track.archived_at = None;
+        track.column = Column::Done;
+        assert_eq!(track_outcome(&track, prs(0, 0, 0)), RunOutcome::Adopted);
+        assert_eq!(track_outcome(&track, prs(1, 0, 1)), RunOutcome::Abandoned);
+        assert_eq!(
+            track_outcome(&track, prs(1, 0, 0)),
+            RunOutcome::Abandoned,
+            "開いたまま"
+        );
+        assert_eq!(track_outcome(&track, prs(2, 1, 1)), RunOutcome::Adopted);
+
+        assert_eq!(kind_of(&track), UNKNOWN_KIND);
+        track.tags = vec![
+            Tag("area:x".into()),
+            Tag("kind: ".into()),
+            Tag("kind:research".into()),
+        ];
+        assert_eq!(kind_of(&track), "research");
+    }
+}
