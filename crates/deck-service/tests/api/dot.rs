@@ -515,6 +515,15 @@ fn records(state: &StateSnapshot) -> Vec<Track> {
     tracks
 }
 
+/// Track の出所（#319）。
+async fn dot_provenance(h: &Harness, track: &str) -> TrackProvenance {
+    read(
+        h.get(&format!("{TRACK_PROVENANCE_PATH}?track={track}"))
+            .await,
+    )
+    .await
+}
+
 /// ID で選んだ Track のカード。
 fn card_by_id(state: &StateSnapshot, id: &str) -> TrackCard {
     state
@@ -575,6 +584,13 @@ async fn dot_writes_run_directly_by_default() {
     let state = h.state().await;
     assert_eq!(state.tracks.len(), count + 1);
     assert_eq!(card_by_id(&state, &track).track.column, Column::Idea);
+    // 作ったのは dot（#319）。Idea に作ったので採用の記録はない。
+    let made = dot_provenance(&h, &track).await;
+    assert_eq!(
+        made.created_by,
+        TrackActor::Dot(CoordinatorId("project-p".into()))
+    );
+    assert!(made.adoptions.is_empty());
     let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
     assert!(text.contains(&track), "dot は作った Track を読める: {text}");
 
@@ -1745,6 +1761,16 @@ async fn manual_dot_writes_do_nothing_without_permission() {
     assert_eq!(state.tracks.len(), before.tracks.len() + 1);
     assert_eq!(card_by_id(&state, &track).track.column, Column::Done);
     assert_eq!(agent_calls(&h), (calls.0 + 1, calls.1 + 1));
+    // 承認を挟んで作った Track も、作ったのは頼んだ dot（#319）。
+    let made = state
+        .tracks
+        .iter()
+        .find(|card| !before.tracks.iter().any(|b| b.track.id == card.track.id))
+        .unwrap();
+    assert_eq!(
+        dot_provenance(&h, &made.track.id.0).await.created_by,
+        TrackActor::Dot(CoordinatorId("project-p".into()))
+    );
 }
 
 #[tokio::test]

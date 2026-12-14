@@ -16,8 +16,8 @@ use crate::{
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
     IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
     SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
-    TimelineScope, TraceStore, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
-    span_replaces,
+    TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail,
+    span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -53,6 +53,10 @@ pub struct MemoryStore {
     /// 足した順。同じ（セッション、`span_id`）は置き換える。
     spans: Vec<deck_api::TraceSpan>,
     span_details: Vec<SpanDetailRecord>,
+    /// Track を作った人（#319）。初めの記録を残す。
+    track_creators: HashMap<deck_api::TrackId, (deck_api::TrackActor, Timestamp)>,
+    /// 足した順。
+    track_adoptions: Vec<(deck_api::TrackId, deck_api::TrackAdoption)>,
 }
 
 impl MemoryStore {
@@ -672,6 +676,15 @@ impl HarnessStore for MemoryStore {
 
 impl DeckStore for MemoryStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
+        self.write_with_records(at, write, &[])
+    }
+
+    fn write_with_records(
+        &mut self,
+        at: Timestamp,
+        write: StoreWrite,
+        records: &[TrackRecord],
+    ) -> Result<Rev, StoreError> {
         if let Some(IdempotentResponse { key, .. }) = &write.response
             && self.responses.contains_key(key)
         {
@@ -755,8 +768,41 @@ impl DeckStore for MemoryStore {
         if let Some(IdempotentResponse { key, response }) = write.response {
             next.responses.insert(key, response);
         }
+        for record in records {
+            match record {
+                TrackRecord::Created { track, by } => {
+                    next.track_creators
+                        .entry(track.clone())
+                        .or_insert((by.clone(), at));
+                }
+                TrackRecord::Adopted { track, adoption } => {
+                    next.track_adoptions.push((track.clone(), adoption.clone()));
+                }
+            }
+        }
         *self = next;
         Ok(self.state.rev)
+    }
+
+    fn track_provenance(
+        &self,
+        track: &deck_api::TrackId,
+    ) -> Result<deck_api::TrackProvenance, StoreError> {
+        let (created_by, created_at) = match self.track_creators.get(track) {
+            Some((by, at)) => (by.clone(), Some(*at)),
+            None => (deck_api::TrackActor::Imported, None),
+        };
+        Ok(deck_api::TrackProvenance {
+            track: track.clone(),
+            created_by,
+            created_at,
+            adoptions: self
+                .track_adoptions
+                .iter()
+                .filter(|(t, _)| t == track)
+                .map(|(_, a)| a.clone())
+                .collect(),
+        })
     }
 
     fn observe(

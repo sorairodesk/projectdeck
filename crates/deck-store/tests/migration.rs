@@ -2,7 +2,8 @@
 
 use deck_api::*;
 use deck_store::{
-    BoardSyncStore, DeckStore, EventsSince, SchemaVersion, SqliteStore, StoreError, StoreLocation,
+    BoardSyncStore, DeckStore, EventsSince, IdempotentResponse, SchemaVersion, SqliteStore,
+    StoreError, StoreLocation, StoreWrite, TrackRecord,
 };
 
 fn at() -> Timestamp {
@@ -110,8 +111,8 @@ fn v8_reports_are_migrated_to_v9_threads() {
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        SchemaVersion(38),
-        "user_version が 38 になる"
+        SchemaVersion(39),
+        "user_version が 39 になる"
     );
 
     let state = store.state().unwrap();
@@ -176,7 +177,7 @@ fn thread_created_and_post_added_events_are_in_events_since() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(38));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
 
     // 企画とスレッドを作る。
     store.commit(at(), vec![project()]).unwrap();
@@ -260,7 +261,7 @@ fn v9_to_v10_adds_thread_post_drafts_table() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(38));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
 
     // 投稿を作り、下書きを保存・確認できる。
     let thread_id = ThreadId("th-draft-test".into());
@@ -364,7 +365,7 @@ fn v10_to_v11_keeps_old_data_and_adds_tracks() {
         store.commit(at(), vec![project()]).unwrap();
     }
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(38));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
     let before = store.state().unwrap();
     assert_eq!(before.rev, Rev(1));
     assert_eq!(before.projects.len(), 1);
@@ -437,7 +438,7 @@ fn v15_to_v16_keeps_threads_and_drafts_in_the_project_channel() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(38));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
     let id = ThreadId("th-old".into());
     let anchor = ThreadAnchor::project(ProjectId("p".into()));
 
@@ -550,7 +551,7 @@ fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(38));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
     assert_eq!(store.state().unwrap().tracks, vec![plain("a")]);
 
     let waiting = Track {
@@ -624,9 +625,140 @@ fn v27_to_v28_reads_old_waits_without_a_label() {
     }
 
     let store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(38));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
     let outbox = store.outbox().unwrap();
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].column, Column::Todo);
     assert_eq!(outbox[0].label, None);
+}
+
+#[test]
+fn v38_to_v39_reads_old_tracks_as_imported_and_keeps_new_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let track = Track {
+        id: TrackId("a".into()),
+        project: ProjectId("p".into()),
+        title: "Track a".into(),
+        column: Column::Idea,
+        priority: None,
+        tags: vec![],
+        links: vec![],
+        created_at: at(),
+        updated_at: at(),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+        model: None,
+    };
+    // V38 までのサービスが作った Track には、作った人の記録がない。
+    {
+        let mut store = SqliteStore::create_up_to_version(location.clone(), 38).unwrap();
+        store
+            .commit(
+                at(),
+                vec![project(), DeckEvent::TrackUpdated(track.clone())],
+            )
+            .unwrap();
+    }
+
+    let mut store = SqliteStore::open(location.clone()).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(39));
+    assert_eq!(store.state().unwrap().tracks, vec![track.clone()]);
+    let old = store.track_provenance(&track.id).unwrap();
+    assert_eq!(old.created_by, TrackActor::Imported);
+    assert_eq!(old.created_at, None);
+    assert!(old.adoptions.is_empty());
+
+    // 新しい Track の作った人と採用は、Track と同じ書き込みで残る。作った人の2度目は初めのものを残す。
+    let mut todo = Track {
+        id: TrackId("b".into()),
+        column: Column::Todo,
+        ..track.clone()
+    };
+    let adoption = TrackAdoption {
+        at: at2(),
+        by: TrackActor::Gateway("duet".into()),
+        approval: Some("Duet のチャット".into()),
+    };
+    store
+        .write_with_records(
+            at2(),
+            StoreWrite {
+                events: vec![DeckEvent::TrackUpdated(todo.clone())],
+                ..StoreWrite::default()
+            },
+            &[
+                TrackRecord::Created {
+                    track: todo.id.clone(),
+                    by: TrackActor::Dot(CoordinatorId("project-p".into())),
+                },
+                TrackRecord::Created {
+                    track: todo.id.clone(),
+                    by: TrackActor::User,
+                },
+                TrackRecord::Adopted {
+                    track: todo.id.clone(),
+                    adoption: adoption.clone(),
+                },
+            ],
+        )
+        .unwrap();
+    let made = store.track_provenance(&todo.id).unwrap();
+    assert_eq!(
+        made,
+        TrackProvenance {
+            track: todo.id.clone(),
+            created_by: TrackActor::Dot(CoordinatorId("project-p".into())),
+            created_at: Some(at2()),
+            adoptions: vec![adoption.clone()],
+        }
+    );
+
+    // 書き込みが失敗したら（すでに使った再送の鍵）、記録も残らない。
+    let key = IdempotencyKey("k".into());
+    let respond = |text: &str| StoreWrite {
+        response: Some(IdempotentResponse {
+            key: key.clone(),
+            response: text.into(),
+        }),
+        ..StoreWrite::default()
+    };
+    store.write(at3(), respond("1")).unwrap();
+    todo.title = "変えた".into();
+    let refused = store.write_with_records(
+        at3(),
+        StoreWrite {
+            events: vec![DeckEvent::TrackUpdated(todo.clone())],
+            ..respond("2")
+        },
+        &[TrackRecord::Adopted {
+            track: todo.id.clone(),
+            adoption: TrackAdoption {
+                at: at3(),
+                by: TrackActor::User,
+                approval: None,
+            },
+        }],
+    );
+    assert!(refused.is_err());
+    assert_eq!(store.track_provenance(&todo.id).unwrap(), made);
+
+    // 後の版が足した呼び手の行は、読めなくせずに飛ばす（作った人は取り込みと読む）。
+    let c = rusqlite::Connection::open(&location.database).unwrap();
+    c.execute_batch(
+        r#"INSERT INTO track_creators(track, actor, at) VALUES ('a', '{"kind":"later"}', 0);
+           INSERT INTO track_adoptions(track, at, actor, approval)
+               VALUES ('b', 0, '{"kind":"later"}', NULL);"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store.track_provenance(&track.id).unwrap().created_by,
+        TrackActor::Imported
+    );
+    assert_eq!(store.track_provenance(&todo.id).unwrap(), made);
 }
