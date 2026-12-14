@@ -40,6 +40,7 @@ mod attention_timeout;
 mod calibration;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod budget_policy;
 mod clarify;
 mod cloud;
 mod cost_watch;
