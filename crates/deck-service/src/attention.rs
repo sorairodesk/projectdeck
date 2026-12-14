@@ -1,5 +1,5 @@
 //! 判断待ちの画面に出す文言を作る。クライアントは組み立てず、受け取ったものを描く。
-//! 保存はしないので、応答と出来事を返すところで [`decorate`] を通す。
+//! 保存はしないので、応答と出来事を返すところで [`decorate`] を通す。鍵らしい文字列もここで伏せる。
 
 use deck_api::{
     ActionImpact, AttentionAnswer, AttentionDisplay, AttentionItem, AttentionKind,
@@ -42,6 +42,8 @@ pub(crate) fn decorate(item: &mut AttentionItem) {
             Vec::new()
         },
     });
+    // 画面と出来事に出す前に、鍵らしい文字列を伏せる（#228）。保存したものはそのまま。
+    crate::redact::redact_attention(item);
 }
 
 /// 判断パケットの機械チェック（#226）を受ける判断待ちか。
