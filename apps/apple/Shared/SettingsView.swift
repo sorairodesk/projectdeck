@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.usesSample) var savedUsesSample = ServerSettings.defaultUsesSample
     @AppStorage(Appearance.settingsKey) var appearance = Appearance.dark
     @AppStorage(CodeFont.settingsKey) var codeFont = CodeFont.standard.rawValue
+    @AppStorage(Density.settingsKey) var density = Density.standard.rawValue
     @AppStorage(SettingsKey.tokenRevision) var tokenRevision = 0
     @State var address = ""
     @State var usesSample = ServerSettings.defaultUsesSample
@@ -21,6 +22,10 @@ struct SettingsView: View {
     #endif
 
     /// 保存した名前と選択欄をつなぐ。この端末にない字体は標準として出す。
+    private var densitySelection: Binding<Density> {
+        Binding(get: { Density.stored(density) }, set: { density = $0.rawValue })
+    }
+
     private var codeFontSelection: Binding<CodeFont> {
         Binding(get: { CodeFont.stored(codeFont, isMac: Self.isMac) }, set: { codeFont = $0.rawValue })
     }
@@ -75,6 +80,9 @@ struct SettingsView: View {
                     Picker("外観", selection: $appearance) {
                         ForEach(Appearance.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
+                    Picker("表示の密度", selection: densitySelection) {
+                        ForEach(Density.allCases, id: \.self) { Text($0.label).tag($0) }
+                    }
                     Picker("コードの字体", selection: codeFontSelection) {
                         ForEach(CodeFont.choices(isMac: Self.isMac), id: \.self) { font in
                             Text(font.label).font(Font.code(font, style: .body)).tag(font)
@@ -83,7 +91,7 @@ struct SettingsView: View {
                 } header: {
                     Text("表示")
                 } footer: {
-                    Text("この端末にだけ保存します。文字の大きさは端末の「テキストサイズを変更」（Dynamic Type）に合わせます。")
+                    Text("この端末にだけ保存します。表示の密度は一覧の余白と補足の項目だけを変え、判断待ちの答える欄はいつも全部出します。文字の大きさは端末の「テキストサイズを変更」（Dynamic Type）に合わせます。")
                 }
                 .deckRow()
             }

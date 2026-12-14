@@ -6,6 +6,8 @@ struct AttentionListView: View {
     @Environment(DeckModel.self) var model
     @Environment(\.deckNow) var now
     @State var showsResolved = false
+    /// 表示の密度（#238）。詰めるときは補足の項目を畳む。
+    @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
 
     private var open: [AttentionItem] {
         (model.state?.attention ?? []).sorted { $0.created_at > $1.created_at }
@@ -88,7 +90,8 @@ struct AttentionListView: View {
                 Text(Presentation.attentionTitle(item)).fontWeight(.semibold)
                 Text(meta(item)).font(.caption).foregroundStyle(Theme.ink2)
                 ReversalBadge(plan: item.reversal)
-                if let recommendation = Presentation.recommendation(item) {
+                // 推奨の案は補足。開いた答えの欄ではいつも出す（#238）。
+                if Density.stored(densityRaw).showsDetails, let recommendation = Presentation.recommendation(item) {
                     Text(recommendation).font(.caption).foregroundStyle(Theme.ink2)
                 }
             }
