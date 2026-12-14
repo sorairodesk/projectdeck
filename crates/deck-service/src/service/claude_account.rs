@@ -47,7 +47,8 @@ pub(crate) fn is_account_ask(id: &AttentionId) -> bool {
 
 /// 読んだ設定と、ログインの確かめ方。
 pub(super) struct AccountsUse {
-    accounts: crate::ClaudeAccounts,
+    /// 窓口の `read_session` の守り（service/cloud/gateway.rs）も、企画のアカウントを引く。
+    pub(super) accounts: crate::ClaudeAccounts,
     check: Arc<dyn LoginCheck>,
 }
 

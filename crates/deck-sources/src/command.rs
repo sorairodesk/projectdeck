@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::claude::{CLAUDE_CONFIG_DIR, CLAUDE_TOKEN_VARS};
 use crate::{CommandOutput, CommandRunner, GH_CONFIG_DIR, GH_TOKEN_VARS, SourceError};
 
 /// 子プロセスを起動する [`CommandRunner`]。`timeout` を過ぎたら子プロセスを止めて失敗にする
@@ -99,6 +100,12 @@ fn command(program: &str, args: &[&str], env: &[(&str, &OsStr)]) -> Command {
         .env("GH_PROMPT_DISABLED", "1");
     if env.iter().any(|(key, _)| *key == GH_CONFIG_DIR) {
         for key in GH_TOKEN_VARS {
+            command.env_remove(key);
+        }
+    }
+    // Claude のアカウントのフォルダを渡すときも同じく、フォルダのログインより先に使われるトークンを外す。
+    if env.iter().any(|(key, _)| *key == CLAUDE_CONFIG_DIR) {
+        for key in CLAUDE_TOKEN_VARS {
             command.env_remove(key);
         }
     }
@@ -301,6 +308,17 @@ mod tests {
         assert_eq!(
             removed(&[(GH_CONFIG_DIR, dir)]),
             ["GH_TOKEN", "GITHUB_TOKEN"]
+        );
+        // Claude のアカウントのフォルダを渡すときは、Claude のトークンを外す。
+        let mut claude = removed(&[(CLAUDE_CONFIG_DIR, dir)]);
+        claude.sort();
+        assert_eq!(
+            claude,
+            [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN"
+            ]
         );
         // 渡さないときは、サービスの環境のまま。
         assert!(removed(&[]).is_empty());
