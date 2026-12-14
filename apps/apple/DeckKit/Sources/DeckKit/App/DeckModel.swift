@@ -48,6 +48,9 @@ public final class DeckModel {
     public private(set) var answerQueue = AnswerQueue()
     /// 待ち行列から送ったが、受け付けられなかった答え。新しい順。利用者が消すまで出す。
     public private(set) var undeliveredAnswers: [UndeliveredAnswer] = []
+    /// 選んで答えたら、戻し方がないので進められないと断られた判断待ち（`rollback_needed`、#668）。
+    /// 答える前から分かるものは [`RollbackGate.refusesChoice`] で見る。この端末の中だけ。
+    public private(set) var rollbackRefused: Set<AttentionId> = []
     /// 直前の操作の失敗。画面に出したら `nil` にする。
     public var notice: String?
     /// 省データモードで動いている。途中経過の文字・画像・長いツール出力をサービスから受け取らない（#47）。
@@ -574,6 +577,7 @@ public final class DeckModel {
         do {
             let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key))
             state?.removeAttention(item.id)
+            rollbackRefused.remove(item.id)
             remember(updated)
             pendingKeys[operation] = nil
             return true
@@ -584,6 +588,11 @@ public final class DeckModel {
             pendingKeys[operation] = nil
             queueAnswer(item, answer: answer, key: key)
             return true
+        } catch let error where RollbackGate.needsRollback(error) {
+            // 断りの文ではなく、選べない理由と取り下げて聞き直す道を答えの欄に出す（#668）。
+            pendingKeys[operation] = nil
+            rollbackRefused.insert(item.id)
+            return false
         } catch {
             notice = Self.describe(error)
             return false
@@ -603,6 +612,7 @@ public final class DeckModel {
                 let updated = try await client.answer(
                     next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key))
                 state?.removeAttention(next.attention)
+                rollbackRefused.remove(next.attention)
                 remember(updated)
                 outcome = .delivered
             } catch is CancellationError {
@@ -615,6 +625,10 @@ public final class DeckModel {
                 answerQueue.remove(next.attention, key: next.key)
             case .retryLater:
                 return false
+            case .rollbackNeeded:
+                // 判断待ちは開いたまま。届かなかった知らせではなく、直接答えたときと同じ表示にする（#668）。
+                answerQueue.remove(next.attention, key: next.key)
+                rollbackRefused.insert(next.attention)
             case .rejected(let reason):
                 answerQueue.remove(next.attention, key: next.key)
                 undeliveredAnswers.removeAll { $0.attention == next.attention }
@@ -625,6 +639,11 @@ public final class DeckModel {
             answerQueueStore?.save(answerQueue)
         }
         return true
+    }
+
+    /// 選択肢で答えても進められない判断待ちか（#668）。答える前から分かるときと、選んで断られたとき。
+    public func choicesBlocked(_ item: AttentionItem) -> Bool {
+        RollbackGate.refusesChoice(item) || rollbackRefused.contains(item.id)
     }
 
     /// 届かなかった答えの知らせを消す。
