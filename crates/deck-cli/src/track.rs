@@ -19,7 +19,12 @@ deck-cli track show --id <Track の ID> [--json] [--server <URL>]
     --json は、一覧なら看板のカードの JSON の配列を、show ならカード1つの JSON を出す。
 
 deck-cli track provenance --id <Track の ID> [--json] [--server <URL>]
-    Track の出所：だれが作ったか、いつだれが採用した（Idea から上げた）か。--json は API の型をそのまま出す。";
+    Track の出所：だれが作ったか、いつだれが採用した（Idea から上げた）か。--json は API の型をそのまま出す。
+
+deck-cli track model-suggestion --kind <種類> [--project <企画のID>] [--json] [--server <URL>]
+    仕事の種類（implement research review optimize docs）ごとの振り分けの提案：おすすめのモデル、試す候補、
+    根拠の件数。--project を省くと全部の企画の実績から。目安で、Deck はこれでモデルを変えない。
+    --json は API の型をそのまま出す。";
 
 /// `track list` で見る列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +57,17 @@ pub enum TrackCommand {
     Show(TrackShowCommand),
     /// `track provenance`。中身は `show` と同じ（Track の ID と `--json`）。
     Provenance(TrackShowCommand),
+    ModelSuggestion(ModelSuggestionCommand),
+}
+
+/// `track model-suggestion` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSuggestionCommand {
+    pub server: Endpoint,
+    /// 仕事の種類。知らない種類は API が断る（種類の一覧はサービスが持つ）。
+    pub kind: String,
+    pub project: Option<String>,
+    pub json: bool,
 }
 
 pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackCommand, CliError> {
@@ -111,6 +127,27 @@ pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackComma
             } else {
                 TrackCommand::Provenance(cmd)
             })
+        }
+        "model-suggestion" => {
+            let (mut kind, mut project) = (None, None);
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--kind" => kind = Some(value),
+                    "--project" => project = Some(value),
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            let kind = kind
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| usage("--kind がない"))?;
+            Ok(TrackCommand::ModelSuggestion(ModelSuggestionCommand {
+                server: endpoint(server),
+                kind,
+                project: project.filter(|p| !p.trim().is_empty()),
+                json,
+            }))
         }
         _ => Err(usage("知らないコマンド")),
     }
@@ -431,6 +468,52 @@ mod tests {
         };
         assert_eq!((cmd.id, cmd.json), (TrackId("t1".into()), true));
         assert!(parse_track(&args(&["track", "provenance"]), None).is_err());
+    }
+
+    #[test]
+    fn model_suggestion_needs_a_kind() {
+        let TrackCommand::ModelSuggestion(cmd) = parse_track(
+            &args(&[
+                "track",
+                "model-suggestion",
+                "--kind",
+                "implement",
+                "--project",
+                "deck",
+                "--json",
+            ]),
+            None,
+        )
+        .unwrap() else {
+            panic!("model-suggestion ではない");
+        };
+        assert_eq!(cmd.kind, "implement");
+        assert_eq!(cmd.project.as_deref(), Some("deck"));
+        assert!(cmd.json);
+        let TrackCommand::ModelSuggestion(cmd) = parse_track(
+            &args(&[
+                "track",
+                "model-suggestion",
+                "--kind",
+                "docs",
+                "--project",
+                "",
+            ]),
+            None,
+        )
+        .unwrap() else {
+            panic!("model-suggestion ではない");
+        };
+        assert_eq!((cmd.project, cmd.json), (None, false));
+        assert!(parse_track(&args(&["track", "model-suggestion"]), None).is_err());
+        assert!(parse_track(&args(&["track", "model-suggestion", "--kind", " "]), None).is_err());
+        assert!(
+            parse_track(
+                &args(&["track", "model-suggestion", "--kind", "docs", "--id", "t"]),
+                None
+            )
+            .is_err()
+        );
     }
 
     #[test]

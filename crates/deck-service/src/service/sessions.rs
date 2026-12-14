@@ -792,8 +792,11 @@ impl Service {
             // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
             // 企画の設定、役割の既定の順にする。
             let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
-            // fork 先も、今の企画のアカウントで起こす（#646）。
-            spec.claude_account = self.work_account(role, &targets, spec.remote.as_ref())?;
+            // fork 先は、元のセッションに残ったアカウントで起こす（元の会話の記録はそのアカウントの
+            // フォルダにある）。名前が残っていなければ、今の企画のアカウントで起こす（#646）。
+            let recorded = self.recorded_account(id)?;
+            spec.claude_account =
+                self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
             let defaults = harness.as_ref().map(|h| &h.harness);
             let (model, source) = [
                 (own.model.clone(), ModelSource::Request),

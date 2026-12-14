@@ -30,7 +30,15 @@ deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の�
     --allow once|always          権限の確認を許可する（always は、このセッションでは以後も許可）
     --deny <理由>                権限の確認を拒否する
     --dismiss <理由>             答えずに閉じる（権限の確認には使えない。理由は \"\" でもよい）
-    --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。";
+    --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。
+
+deck-cli attention limits [--json] [--server <URL>]
+    企画ごとの判断待ちの上限と1日の目安、いま上限に届いて新しい作業の始まりを止めている企画を出す。
+
+deck-cli attention limits set --project <企画のID> [--limit <数>] [--daily <数>] [--key <再送の鍵>] [--json] [--server <URL>]
+deck-cli attention limits set --project <企画のID> --clear [--key <再送の鍵>] [--json] [--server <URL>]
+    企画の上限（開いている判断待ちがこの数以上なら止める。省くと既定）と1日の目安（今は表示と記録だけ。
+    省くと目安なし）を決める。--clear は設定を消して既定に戻す。--json は API の型をそのまま出す。";
 
 /// `attention list` の内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +81,8 @@ pub enum AttentionCommand {
     List(AttentionListCommand),
     Stats(crate::AttentionStatsCommand),
     Answer(AnswerCommand),
+    Limits(crate::AttentionLimitsCommand),
+    SetLimit(crate::SetAttentionLimitCommand),
 }
 
 pub fn parse_attention(
@@ -129,6 +139,7 @@ pub fn parse_attention(
                 json,
             }))
         }
+        "limits" => crate::attention_limits::parse_limits(&rest, json, server, now_key, &usage),
         "answer" => {
             let (mut id, mut key, mut edits) = (None, None, None);
             let mut answers: Vec<(String, String)> = Vec::new();

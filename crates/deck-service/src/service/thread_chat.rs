@@ -159,6 +159,14 @@ impl Service {
                 // 別の端末で動いたセッションの記録は、この PC にない。
                 .filter(|s| self.devices.find(&s.host).is_none())
         });
+        // Claude のアカウントで起こした作業セッションの会話は、そのアカウントのフォルダにある。会話用の
+        // セッションは既定のログインで動くので、fork せず新しいセッションにする（#646）。
+        let parent = parent.filter(|s| {
+            !matches!(
+                self.recorded_account(&s.id),
+                Ok(super::claude_account::RecordedAccount::Named(_))
+            )
+        });
         let (project, own) = {
             let state = lock(&self.inner).store.state()?;
             let target = SettingsTarget::Project(page.project.clone());
