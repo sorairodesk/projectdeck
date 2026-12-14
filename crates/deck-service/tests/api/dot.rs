@@ -4567,6 +4567,132 @@ async fn a_merged_pr_of_work_started_without_decisions_is_not_told() {
     assert!(converge_notices(&h).is_empty());
 }
 
+/// 企画 `p` の原則の書類（`<data_dir>/docs/p/constitution.md`）を置く。
+fn put_principles(h: &Harness, bytes: &[u8]) {
+    let dir = h.home.path().join("docs").join("p");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("constitution.md"), bytes).unwrap();
+}
+
+/// 最後に始めた作業セッションへの最初の指示。
+fn started_prompt(h: &Harness) -> String {
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    spec.prompt.unwrap()
+}
+
+/// #95：企画の原則と、作業の前に突き合わせた食い違いが、作業の指示に足され、merge の確かめに戻る。
+#[tokio::test]
+async fn principles_and_checked_differences_go_to_the_work_and_back_to_the_merge_check() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    put_principles(&h, "# 原則\n\n- テストを先に書く\n".as_bytes());
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let ask = serde_json::json!({
+        "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
+    });
+    let id = asked_id(&written(&app, "ask_user", ask).await);
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
+    assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して",
+        "clarify": { "asked": [id.0], "analyzed": { "found": ["完了の条件に並びがない"] } },
+    });
+    written(&app, "start_track_session", start).await;
+    let prompt = started_prompt(&h);
+    let principles = prompt.find("## この企画の原則").expect(&prompt);
+    let decided = prompt.find("## 作業の前に決めたこと").expect(&prompt);
+    let checked = prompt.find("## 作業の前に確かめた食い違い").expect(&prompt);
+    assert!(principles < decided && decided < checked, "{prompt}");
+    assert!(prompt.contains("- テストを先に書く"), "{prompt}");
+    assert!(prompt.contains("- 完了の条件に並びがない"), "{prompt}");
+
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    for line in [
+        "- 一覧は何順に並べますか → 優先度順（利用者が選んだ）",
+        "- 完了の条件に並びがない",
+        "- テストを先に書く",
+    ] {
+        assert!(notices[0].contains(line), "{line}: {}", notices[0]);
+    }
+}
+
+/// 突き合わせだけで始めた作業も、食い違いがあれば merge の確かめをする。原則は clarify を省いても足す。
+#[tokio::test]
+async fn analyzed_alone_is_checked_at_the_merge_and_principles_need_no_clarify() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して",
+        "clarify": { "analyzed": { "found": ["Issue は一覧だが計画は表"] } },
+    });
+    let started = written(&app, "start_track_session", start).await;
+    assert!(started["session"].is_string(), "{started}");
+    let prompt = started_prompt(&h);
+    assert!(
+        prompt.starts_with("実装して\n\n## 作業の前に確かめた食い違い"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("## この企画の原則"), "原則の書類がない");
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("- Issue は一覧だが計画は表"),
+        "{}",
+        notices[0]
+    );
+    assert!(!notices[0].contains("この企画の原則"), "{}", notices[0]);
+
+    // 6行以上の食い違いは断る。
+    let track2 = card_of(&h.state().await, 2).track.id.0;
+    let six: Vec<String> = (0..6).map(|n| format!("食い違い {n}")).collect();
+    let start = serde_json::json!({
+        "track": track2, "prompt": "実装して", "clarify": { "analyzed": { "found": six } },
+    });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", start).await;
+    assert!(is_error && text.contains("5 行まで"), "{text}");
+
+    // clarify を省いても、原則の書類があれば足す。
+    put_principles(&h, "テストを先に書く".as_bytes());
+    let start = serde_json::json!({ "track": track2, "prompt": "実装して" });
+    written(&app, "start_track_session", start).await;
+    let prompt = started_prompt(&h);
+    assert!(
+        prompt.starts_with("実装して\n\n## この企画の原則\n\n"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("\n\nテストを先に書く\n\n（この企画の原則ここまで）"),
+        "{prompt}"
+    );
+}
+
+/// 読めない原則の書類（文章として読めない）は足さずに始める。
+#[tokio::test]
+async fn unreadable_principles_are_left_out() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    put_principles(&h, &[0xff, 0xfe, 0x00, 0x80]);
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    written(&app, "start_track_session", start).await;
+    let prompt = started_prompt(&h);
+    assert!(!prompt.contains("## この企画の原則"), "{prompt}");
+    assert!(
+        prompt.starts_with("実装して\n\n［Deck での進め方］"),
+        "{prompt}"
+    );
+}
+
 /// dot に届いた、作業の終わりの確かめの知らせ。
 fn converge_notices(h: &Harness) -> Vec<String> {
     worker_notices(h)

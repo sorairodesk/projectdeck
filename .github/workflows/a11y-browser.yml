@@ -10,6 +10,8 @@ name: A11y browser
 # 数を出すだけで、遅くても失敗にしない。本番の画面から集めた実測（#243、#/perf）と並べて見る。
 # axe と同じビルドで、判断・スレッドへの返信・看板をキーボードだけで通せるかも見る（keyboard.mjs）。
 # 見本のデータ（--sample）の見本のサーバーを別に立てる。結果は実行の要約に表で出す。
+# startup の job は、本番と同じビルドで遅れて読む画面を直接開き、分けた部品が読めて描けるかも見る（lazy.mjs）。
+# 本番と同じく wasm-opt（binaryen）をかけるので、build.sh を変えた PR でも回す。
 on:
   workflow_dispatch:
   pull_request:
@@ -17,6 +19,7 @@ on:
       - crates/deck-web/a11y-browser/**
       - crates/deck-web/a11y-browser-baseline.txt
       - crates/deck-web/a11y-keyboard-baseline.txt
+      - crates/deck-web/build.sh
       - .github/workflows/a11y-browser.yml
   push:
     branches: [develop]
@@ -124,6 +127,16 @@ jobs:
       - name: wasm-split-cli の導入
         if: steps.wasm-split.outputs.cache-hit != 'true'
         run: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
+      # 配る WASM を小さくする wasm-opt（binaryen 116）。版は build.sh の入れ方と揃え、wasm-size と同じ鍵で使い回す。
+      - name: wasm-opt の取り出し
+        id: wasm-opt
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/wasm-opt
+          key: wasm-opt-0.116.1-${{ runner.os }}
+      - name: wasm-opt の導入
+        if: steps.wasm-opt.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm-opt@0.116.1
       - name: 見本のサーバーのビルド
         run: cargo build -p deck-service --example dev_server --locked
       - name: 画面の本番と同じビルド
@@ -142,10 +155,24 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/startup.mjs target/startup-web http://127.0.0.1:18768 5
+      - name: 遅れて読む画面の部品が読めるか
+        timeout-minutes: 10
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18770 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18770/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/lazy.mjs target/startup-web http://127.0.0.1:18770
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: startup-report
-          path: crates/deck-web/a11y-browser/startup.txt
+          path: |
+            crates/deck-web/a11y-browser/startup.txt
+            crates/deck-web/a11y-browser/lazy.txt
           if-no-files-found: ignore

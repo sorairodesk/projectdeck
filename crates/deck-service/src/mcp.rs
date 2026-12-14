@@ -365,10 +365,19 @@ fn tools() -> Value {
                     "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、CPU）を見て Deck が選ぶ。空きのないホストは断る" },
                     "clarify": {
                         "type": "object",
-                        "description": "作業の前に曖昧な点を確かめた結果。asked か none のどちらか1つを渡す。asked の問いと答えは、Deck が「作業の前に決めたこと」として prompt の後ろに足す",
+                        "description": "作業の前に曖昧な点と食い違いを確かめた結果。asked か none のどちらか1つと、analyzed を渡す（どれか1つは要る）。asked の問いと答えは「作業の前に決めたこと」、analyzed.found は「作業の前に確かめた食い違い」として、Deck が prompt の後ろに足す。企画の書類に constitution.md があれば、clarify を省いても「この企画の原則」として足す",
                         "properties": {
                             "asked": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "作業の前に ask_user で聞いて答えの出た問いの ID（5つまで）。答えのない問いがあると断られる" },
                             "none": { "type": "string", "description": "確かめて、聞くことがなかった理由の1行（300文字まで）" },
+                            "analyzed": {
+                                "type": "object",
+                                "description": "Issue・Track の書類・完了の条件・企画の原則を突き合わせた結果。found か none のどちらか1つを渡す。作るものが変わる食い違いは ask_user で聞いて asked に入れる",
+                                "properties": {
+                                    "found": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "見つけた食い違い（1つ1行、300文字まで、5行まで）" },
+                                    "none": { "type": "string", "description": "突き合わせて、食い違いがなかった理由の1行（300文字まで）" },
+                                },
+                                "additionalProperties": false,
+                            },
                         },
                         "additionalProperties": false,
                     },

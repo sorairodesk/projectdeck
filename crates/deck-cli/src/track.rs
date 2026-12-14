@@ -2,7 +2,10 @@
 //! あり、判断待ちや PR がどうなっているかをターミナルで見る。`GET /v2/state` の看板のカードを読む
 //! だけで、Track は動かさない（動かすのは画面か `board take`）。
 
-use deck_api::{Column, StateRoute, StateSnapshot, TrackCard, TrackId};
+use deck_api::{
+    Column, StateRoute, StateSnapshot, TRACK_PROVENANCE_PATH, TrackActor, TrackCard, TrackId,
+    TrackProvenance, percent_encode,
+};
 
 use crate::board::{column_from, column_name, endpoint};
 use crate::http::get_json;
@@ -13,7 +16,10 @@ pub const TRACK_USAGE: &str =
     列は idea todo in_progress preview done all。--column を省くと done 以外の列。
 
 deck-cli track show --id <Track の ID> [--json] [--server <URL>]
-    --json は、一覧なら看板のカードの JSON の配列を、show ならカード1つの JSON を出す。";
+    --json は、一覧なら看板のカードの JSON の配列を、show ならカード1つの JSON を出す。
+
+deck-cli track provenance --id <Track の ID> [--json] [--server <URL>]
+    Track の出所：だれが作ったか、いつだれが採用した（Idea から上げた）か。--json は API の型をそのまま出す。";
 
 /// `track list` で見る列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +50,8 @@ pub struct TrackShowCommand {
 pub enum TrackCommand {
     List(TrackListCommand),
     Show(TrackShowCommand),
+    /// `track provenance`。中身は `show` と同じ（Track の ID と `--json`）。
+    Provenance(TrackShowCommand),
 }
 
 pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackCommand, CliError> {
@@ -82,7 +90,7 @@ pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackComma
                 json,
             }))
         }
-        "show" => {
+        "show" | "provenance" => {
             let mut id = None;
             args::split(&rest, false, &usage, |name, value| {
                 match name {
@@ -93,11 +101,16 @@ pub fn parse_track(args: &[String], server: Option<String>) -> Result<TrackComma
                 true
             })?;
             let id = id.ok_or_else(|| usage("--id がない"))?;
-            Ok(TrackCommand::Show(TrackShowCommand {
+            let cmd = TrackShowCommand {
                 server: endpoint(server),
                 id: TrackId(id),
                 json,
-            }))
+            };
+            Ok(if action == "show" {
+                TrackCommand::Show(cmd)
+            } else {
+                TrackCommand::Provenance(cmd)
+            })
         }
         _ => Err(usage("知らないコマンド")),
     }
@@ -265,6 +278,55 @@ fn enum_name(value: impl serde::Serialize + std::fmt::Debug) -> String {
     }
 }
 
+/// Track の出所（`GET /v2/track-provenance?track=…`）。知らない Track は API が 404 を返す。
+pub fn fetch_provenance(server: &Endpoint, id: &TrackId) -> Result<TrackProvenance, CliError> {
+    get_json(
+        server,
+        &format!("{TRACK_PROVENANCE_PATH}?track={}", percent_encode(&id.0)),
+    )
+}
+
+/// 作った人・採用した人の呼び名。
+fn actor_label(actor: &TrackActor) -> String {
+    match actor {
+        TrackActor::User => "利用者".into(),
+        TrackActor::Dot(id) => format!("統括 bot（{}）", id.0),
+        TrackActor::Duet => "Duet".into(),
+        TrackActor::Gateway(name) => format!("窓口（{name}）"),
+        TrackActor::Imported => "Issue から取り込み".into(),
+    }
+}
+
+/// Track の出所の行。時刻はこの機械の時間帯。
+pub fn provenance_lines(provenance: &TrackProvenance, offset_secs: i32) -> Vec<String> {
+    let created_at = provenance
+        .created_at
+        .map(|at| format!("{} ", crate::weekly::short(at, offset_secs)))
+        .unwrap_or_default();
+    let mut lines = vec![
+        format!("Track {} の出所", provenance.track.0),
+        format!(
+            "作った：{created_at}{}",
+            actor_label(&provenance.created_by)
+        ),
+    ];
+    if provenance.adoptions.is_empty() {
+        lines.push("採用：まだない".into());
+    }
+    for adoption in &provenance.adoptions {
+        let mut line = format!(
+            "採用：{} {}",
+            crate::weekly::short(adoption.at, offset_secs),
+            actor_label(&adoption.by)
+        );
+        if let Some(approval) = &adoption.approval {
+            line.push_str(&format!("（承認：{approval}）"));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +418,60 @@ mod tests {
             find_track(&state, &TrackId("nope".into())),
             Err(CliError::Rejected(_))
         ));
+    }
+
+    #[test]
+    fn provenance_parses_like_show() {
+        let TrackCommand::Provenance(cmd) = parse_track(
+            &args(&["track", "provenance", "--id", "t1", "--json"]),
+            None,
+        )
+        .unwrap() else {
+            panic!("provenance ではない");
+        };
+        assert_eq!((cmd.id, cmd.json), (TrackId("t1".into()), true));
+        assert!(parse_track(&args(&["track", "provenance"]), None).is_err());
+    }
+
+    #[test]
+    fn provenance_lines_name_who_made_and_adopted() {
+        let at = |secs| deck_api::Timestamp::from_unix_secs(secs).unwrap();
+        let provenance = TrackProvenance {
+            track: TrackId("t1".into()),
+            created_by: TrackActor::Dot(deck_api::CoordinatorId("main".into())),
+            created_at: Some(at(3_600)),
+            adoptions: vec![
+                deck_api::TrackAdoption {
+                    at: at(7_200),
+                    by: TrackActor::Gateway("duet-thread".into()),
+                    approval: Some("チャットで 12/14 11:38".into()),
+                },
+                deck_api::TrackAdoption {
+                    at: at(9_000),
+                    by: TrackActor::User,
+                    approval: None,
+                },
+            ],
+        };
+        assert_eq!(
+            provenance_lines(&provenance, 9 * 3_600),
+            [
+                "Track t1 の出所",
+                "作った：01/01 10:00 統括 bot（main）",
+                "採用：01/01 11:00 窓口（duet-thread）（承認：チャットで 12/14 11:38）",
+                "採用：01/01 11:30 利用者",
+            ]
+        );
+        let imported = TrackProvenance {
+            created_by: TrackActor::Imported,
+            created_at: None,
+            adoptions: Vec::new(),
+            ..provenance
+        };
+        assert_eq!(
+            provenance_lines(&imported, 0)[1..],
+            ["作った：Issue から取り込み", "採用：まだない"]
+        );
+        assert_eq!(actor_label(&TrackActor::Duet), "Duet");
     }
 }
