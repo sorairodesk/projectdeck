@@ -401,3 +401,151 @@ async fn mcp_servers_can_be_imported_from_a_pasted_config_without_showing_values
     let listed = h.get("/v2/mcp-servers").await;
     assert!(!String::from_utf8_lossy(&bytes(listed).await).contains("ghp_pasted_secret"));
 }
+
+/// 足した MCP サーバーを、作業用のセッションの起動に `--mcp-config` で渡す（#88 の後半）。値は 0600 の
+/// ファイルに書き、コマンドラインにも起動の記録にも載せない。会話用には渡さず、再開でも渡し直す。
+/// 偽の claude を起こして、渡したファイルを子が読めることも確かめる。
+#[cfg(unix)]
+#[tokio::test]
+async fn added_mcp_servers_are_passed_to_work_sessions_by_file() {
+    use deck_agent::{CliLauncher, ProcessCliLauncher};
+    use std::os::unix::fs::PermissionsExt;
+
+    let h = harness();
+    // 何も足していなければ、今までどおり付けない。
+    h.start(SessionRole::Work, "before").await;
+    assert_eq!(last_start(&h).mcp_config, None);
+
+    let request = SetMcpServerRequest {
+        name: "stub".into(),
+        previous_name: None,
+        transport: McpTransport::Stdio,
+        command: Some("stub-mcp".into()),
+        args: vec!["--serve".into()],
+        url: None,
+        env: vec![McpSecretEntry {
+            name: "STUB_KEY".into(),
+            value: Some("very-secret-value".into()),
+        }],
+        headers: vec![],
+    };
+    read::<McpServerList>(h.post("/v2/mcp-servers", &request).await).await;
+    let remote = SetMcpServerRequest {
+        name: "docs".into(),
+        transport: McpTransport::Http,
+        command: None,
+        args: vec![],
+        url: Some("https://mcp.example.com/mcp".into()),
+        env: vec![],
+        headers: vec![McpSecretEntry {
+            name: "Authorization".into(),
+            value: Some("Bearer header-secret".into()),
+        }],
+        ..request.clone()
+    };
+    read::<McpServerList>(h.post("/v2/mcp-servers", &remote).await).await;
+
+    let started = h.start(SessionRole::Work, "work").await;
+    let spec = last_start(&h);
+    let file = PathBuf::from(spec.mcp_config.clone().expect("作業用には渡す"));
+    assert!(file.ends_with("mcp-servers.launch.json"), "{file:?}");
+    assert_eq!(spec.mcp_server_names, ["docs", "stub"]);
+    let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let config: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        config,
+        serde_json::json!({"mcpServers": {
+            "stub": {"type": "stdio", "command": "stub-mcp", "args": ["--serve"],
+                     "env": {"STUB_KEY": "very-secret-value"}},
+            "docs": {"type": "http", "url": "https://mcp.example.com/mcp",
+                     "headers": {"Authorization": "Bearer header-secret"}},
+        }})
+    );
+    // 値はコマンドラインにも、起動の記録にも出ない。
+    let mut probe = spec.clone();
+    probe.session_id = Some(SessionId("probe".into()));
+    let args = deck_agent::claude_args(&probe).unwrap().join(" ");
+    assert!(!args.contains("very-secret-value") && !args.contains("header-secret"));
+    let recorded = serde_json::to_string(&started).unwrap();
+    assert!(!recorded.contains("very-secret-value"), "{recorded}");
+
+    // 会話用には渡さない。
+    h.start(SessionRole::Chat, "chat").await;
+    assert_eq!(last_start(&h).mcp_config, None);
+
+    // 偽の claude：渡された `--mcp-config` のファイルを読んで、作業フォルダに写す。
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("claude");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         while [ $# -gt 0 ]; do\n\
+           if [ \"$1\" = --mcp-config ]; then\n\
+             cat \"$2\" > seen.tmp && mv seen.tmp seen.json\n\
+           fi\n\
+           shift\n\
+         done\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = ProcessCliLauncher::default().with_program(script);
+    let mut child_spec = spec.clone();
+    child_spec.cwd = dir.path().to_path_buf();
+    child_spec.session_id = Some(SessionId("fake".into()));
+    let child = launcher.launch(&child_spec).unwrap();
+    let written = dir.path().join("seen.json");
+    let mut seen = String::new();
+    for _ in 0..100 {
+        seen = std::fs::read_to_string(&written).unwrap_or_default();
+        if !seen.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(child);
+    let seen: serde_json::Value = serde_json::from_str(&seen).expect("子が設定を読めた");
+    assert_eq!(seen, config);
+
+    // サーバーを消したあとの起動には、消したものを渡さない。
+    let name = McpServerNameRequest {
+        name: "docs".into(),
+    };
+    read::<McpServerList>(h.post("/v2/mcp-servers/delete", &name).await).await;
+
+    // 本番の入れ替えで閉じた作業セッションを起こし直すときも、その時点の一覧で渡し直す。
+    let id = started.session.id;
+    let mut idle = session(&id.0, SessionState::Idle);
+    idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    idle.role = Some(SessionRole::Work);
+    idle.cwd = Some(dir.path().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(idle)]);
+    h.service.shutdown();
+    // 前の実行の作業セッションとして残った記録（本物の実行と同じく、役割と作業フォルダを持つ）。
+    let mut kept = session(&id.0, SessionState::Unknown);
+    kept.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    kept.role = Some(SessionRole::Work);
+    kept.cwd = Some(dir.path().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(kept)]);
+    let path = format!("/v2/sessions/{id}/messages");
+    read::<SendOutcome>(h.post(&path, &say("続きをお願い", "r1")).await).await;
+    let resumed = last_start(&h);
+    assert_eq!(resumed.start, StartFrom::Resume(id.clone()));
+    assert_eq!(resumed.mcp_server_names, ["stub"], "{resumed:?}");
+    let config = std::fs::read_to_string(resumed.mcp_config.unwrap()).unwrap();
+    assert!(!config.contains("docs"), "{config}");
+}
+
+fn last_start(h: &Harness) -> deck_agent::LaunchSpec {
+    match h
+        .runtime
+        .calls()
+        .into_iter()
+        .rev()
+        .find(|call| matches!(call, RuntimeCall::Start(_)))
+    {
+        Some(RuntimeCall::Start(spec)) => spec,
+        other => panic!("起動していない: {other:?}"),
+    }
+}

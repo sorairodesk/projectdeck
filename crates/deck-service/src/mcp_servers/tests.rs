@@ -474,3 +474,66 @@ fn import_reads_claude_code_user_and_local_scopes() {
         .unwrap_err();
     assert!(error.contains(".claude.json"));
 }
+
+/// 作業用のセッションに渡すファイルには、画面で扱えるサーバーの決まった項目だけを書く。知らない方式・
+/// 項目・Deck 自身の名前は渡さず、`streamable-http` は `http` にそろえる（#88 の後半）。
+#[test]
+fn the_launch_config_keeps_only_what_claude_code_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(MCP_SERVERS_FILE);
+    std::fs::write(
+        &file,
+        r#"{"mcpServers": {
+            "local": {"command": "run-mcp", "args": ["-v"], "env": {"KEY": "v"}, "note": "x"},
+            "remote": {"type": "streamable-http", "url": "https://m.example.com/mcp",
+                       "headers": {"Authorization": "Bearer t"}},
+            "old": {"type": "sse", "url": "https://s.example.com/sse"},
+            "deck": {"type": "http", "url": "http://127.0.0.1:1/mcp"},
+            "broken": {"type": "stdio"}
+        }, "other": true}"#,
+    )
+    .unwrap();
+    let list = McpServers::open(file.clone());
+    let launch = list.launch_config().expect("渡すサーバーがある");
+    assert_eq!(launch.file, dir.path().join(MCP_LAUNCH_FILE));
+    assert_eq!(launch.names, ["local", "remote"]);
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&launch.file).unwrap()).unwrap();
+    assert_eq!(
+        written,
+        serde_json::json!({"mcpServers": {
+            "local": {"type": "stdio", "command": "run-mcp", "args": ["-v"], "env": {"KEY": "v"}},
+            "remote": {"type": "http", "url": "https://m.example.com/mcp",
+                       "headers": {"Authorization": "Bearer t"}},
+        }})
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&launch.file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    // 一覧のファイルは書き換えない。
+    assert!(std::fs::read_to_string(&file).unwrap().contains("\"note\""));
+}
+
+/// 渡すものがない、一覧が読めない、試験用で残す先がないときは渡さない。
+#[test]
+fn no_launch_config_without_servers_to_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(MCP_SERVERS_FILE);
+    assert_eq!(McpServers::open(file.clone()).launch_config(), None);
+    std::fs::write(
+        &file,
+        r#"{"mcpServers": {"old": {"type": "sse", "url": "u"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(McpServers::open(file.clone()).launch_config(), None);
+    std::fs::write(&file, "{not json").unwrap();
+    assert_eq!(McpServers::open(file.clone()).launch_config(), None);
+    assert!(!dir.path().join(MCP_LAUNCH_FILE).exists());
+    assert_eq!(McpServers::in_memory(Probe::system()).launch_config(), None);
+}
