@@ -6,23 +6,25 @@ use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
     ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, COMPLETION_USAGE, CliError,
-    DEFAULT_SERVER, Endpoint, IDEA_USAGE, IdeaCommand, PERF_USAGE, REVIEW_SCORES_USAGE,
-    SEARCH_STATS_USAGE, SEARCH_USAGE, SERVER_ENV, THREAD_USAGE, TRACK_USAGE, ThreadCommand,
-    TrackCommand, USAGE, attention_lines, attention_stats_lines, bash_script, drift_lines,
-    fetch_attention_stats, fetch_drift, fetch_idea, fetch_ideas, fetch_perf, fetch_review_scores,
-    fetch_search_stats, fetch_state, find_track, idea_detail, idea_lines, listed_ideas,
-    listed_tracks, local_utc_offset, new_key, open_attention, parse, parse_attention, parse_board,
+    DEFAULT_SERVER, EXPORT_USAGE, Endpoint, IDEA_USAGE, IdeaCommand, PERF_USAGE,
+    REVIEW_SCORES_USAGE, SEARCH_STATS_USAGE, SEARCH_USAGE, SERVER_ENV, THREAD_USAGE, TRACK_USAGE,
+    ThreadCommand, TrackCommand, USAGE, attention_lines, attention_stats_lines, bash_script,
+    default_export_file, drift_lines, export_lines, fetch_attention_stats, fetch_drift,
+    fetch_export, fetch_idea, fetch_ideas, fetch_perf, fetch_review_scores, fetch_search_stats,
+    fetch_state, find_track, idea_detail, idea_lines, listed_ideas, listed_tracks,
+    local_utc_offset, new_key, open_attention, parse, parse_attention, parse_board, parse_export,
     parse_idea, parse_perf, parse_review_scores, parse_search, parse_search_stats, parse_thread,
-    parse_track, perf_lines, post, record_search, review_score_lines, run_answer, run_idea_add,
-    run_take, run_thread_draft, run_thread_new, run_thread_post, search, search_lines,
-    search_stats_lines, terminal_search_event, track_detail, track_lines, zsh_script,
+    parse_track, perf_lines, post, read_export, record_search, review_score_lines, run_answer,
+    run_idea_add, run_take, run_thread_draft, run_thread_new, run_thread_post, search,
+    search_lines, search_stats_lines, terminal_search_event, track_detail, track_lines,
+    write_export, zsh_script,
 };
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -62,6 +64,9 @@ fn main() -> ExitCode {
     }
     if first == Some("perf") {
         return finish(run_perf(&args, server));
+    }
+    if first == Some("export") {
+        return finish(run_export(&args, server));
     }
     if first == Some("completion") {
         return finish(run_completion(&args));
@@ -279,6 +284,33 @@ fn run_perf(args: &[String], server: Option<String>) -> Result<(), CliError> {
         print_lines(perf_lines(&report));
         Ok(())
     }
+}
+
+fn run_export(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_export(args, server)?;
+    let body = fetch_export(&cmd)?;
+    if cmd.json {
+        println!("{body}");
+        return Ok(());
+    }
+    let export = read_export(&body);
+    let file = match (&cmd.out, &export) {
+        (Some(file), _) => file.clone(),
+        (None, Ok(export)) => default_export_file(export),
+        (None, Err(_)) => "deck-export.json".into(),
+    };
+    write_export(&file, &body)?;
+    println!(
+        "書き出した: {}（{} バイト）",
+        file.display(),
+        body.len() + 1
+    );
+    match export {
+        Ok(export) => print_lines(export_lines(&export)),
+        // ファイルは書けたので失敗にはしない。件数だけ出せない。
+        Err(error) => println!("中身を読めず、件数は出せない: {error}"),
+    }
+    Ok(())
 }
 
 fn run_completion(args: &[String]) -> Result<(), CliError> {

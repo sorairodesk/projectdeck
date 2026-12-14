@@ -820,7 +820,14 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
         && !item.options.is_empty()
         && !item.multi_select;
     let edit = can_edit.then(|| edit_choice_view(&item, sending, others_locked));
+    let missing = item
+        .display
+        .as_ref()
+        .map(|d| d.missing.clone())
+        .unwrap_or_default();
+    let missing = (!missing.is_empty()).then(|| missing_view(missing, text, others_locked));
     view! {
+        {missing}
         {choices}
         {edit}
         <textarea
@@ -851,6 +858,36 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
                 }
             >
                 "取り下げ"
+            </button>
+        </div>
+    }
+}
+
+/// 材料不足の判断待ち（#226）で、何が足りないかと、聞き返す文を答えの欄に入れるボタン。送るのは
+/// 利用者（「文章で回答する」）。今はまだ Deck が頼んだ側へ自動で差し戻さない。
+fn missing_view(
+    missing: Vec<deck_api::PacketGap>,
+    text: RwSignal<String>,
+    locked: impl Fn() -> bool + Send + Sync + 'static,
+) -> impl IntoView {
+    let ask_back = answer::ask_back_text(&missing).unwrap_or_default();
+    view! {
+        <div class="notice notice-amber attention-missing-detail" data-ui="attention-missing-detail">
+            <p>"決める材料が足りません。頼んだ側に次を足してもらえます。"</p>
+            <ul>
+                {missing
+                    .into_iter()
+                    .map(|gap| view! { <li>{answer::missing_need(gap)}</li> })
+                    .collect_view()}
+            </ul>
+            <button
+                type="button"
+                class="notice-action"
+                data-ui="attention-ask-back"
+                disabled=locked
+                on:click=move |_| text.set(ask_back.clone())
+            >
+                "聞き返す文を入れる"
             </button>
         </div>
     }
