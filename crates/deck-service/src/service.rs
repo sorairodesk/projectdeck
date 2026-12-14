@@ -208,6 +208,8 @@ pub struct Service {
     todo_notices: Mutex<todo_notice::TodoNotices>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
     stall_watch: Mutex<stall_watch::StallWatch>,
+    /// 期限の前の知らせを送った判断待ち（#268）。
+    deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
     /// 看板のカードが読む）。ほかのロックを持ったまま取ってよく、これを持ったまま別のロックは取らない。
     left_tracks: Mutex<BTreeSet<TrackId>>,
@@ -726,6 +728,9 @@ impl Service {
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
+            deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
+                &deps.dots.dir,
+            )),
             left_tracks: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             dot_settings: deps.dots,
