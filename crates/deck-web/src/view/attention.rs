@@ -314,9 +314,9 @@ pub fn AttentionPage(
     }
 }
 
-/// 答えた判断待ちが消えたあと、焦点が落ちていれば（文書の頭か、なにもない）、一覧の `next` の行へ、
-/// なければ「未回答」のタブへ焦点を置く。ほかへ焦点を移していれば動かさない。ID を CSS の選び方に埋めない
-/// よう、行を集めて比べる。
+/// 答えた判断待ちが消えたあと（または組から外したあと）、焦点が落ちていれば（文書の頭か、なにもない）、
+/// 一覧の `next` の行へ、なければ「未回答」のタブへ焦点を置く。ほかへ焦点を移していれば動かさない。
+/// ID を CSS の選び方に埋めないよう、行を集めて比べる。
 fn focus_after_answer(next: Option<&AttentionId>) {
     let document = document();
     let lost = document.active_element().is_none_or(|active| {
@@ -379,6 +379,9 @@ fn merge_member(
                     excluded.update(|e| {
                         e.insert(id.clone());
                     });
+                    // 押したボタンは組と一緒に消えるので、焦点が落ちたら一覧の同じ判断待ちの行へ置く（#718）。
+                    let id = id.clone();
+                    request_animation_frame(move || focus_after_answer(Some(&id)));
                 }
             >
                 "この組から外す"
