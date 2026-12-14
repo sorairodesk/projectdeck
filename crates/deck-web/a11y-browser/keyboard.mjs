@@ -151,18 +151,42 @@ async function open(context, base, route, ready) {
   page.setDefaultTimeout(60_000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text().slice(0, 200)}`);
+  });
+  // 書き込み（GET 以外）の要求と答え。届かなかったときの手がかりに出す。
+  const writes = [];
+  page.on("requestfinished", async (request) => {
+    if (request.method() === "GET") return;
+    const response = await request.response();
+    writes.push(`${request.method()} ${new URL(request.url()).pathname} → ${response?.status() ?? "?"}`);
+  });
+  page.on("requestfailed", (request) => {
+    if (request.method() !== "GET") writes.push(`${request.method()} ${new URL(request.url()).pathname} → 失敗 ${request.failure()?.errorText ?? ""}`);
+  });
   await page.goto(`${base}/web/?theme=dark${route}`, { waitUntil: "load" });
   await page.waitForSelector(ready, { state: "attached", timeout: 60_000 });
   await page.waitForTimeout(1000);
   const cdp = await context.newCDPSession(page);
   await cdp.send("DOM.enable");
   await cdp.send("Accessibility.enable");
-  return { page, cdp, errors };
+  return { page, cdp, errors, writes };
+}
+
+/// 届かなかったときの手がかり：書き込みの要求と、画面の知らせ（role="alert"・"status"）。
+async function clues(page, writes) {
+  const notes = await page.evaluate(() =>
+    [...document.querySelectorAll('[role="alert"], [role="status"]')]
+      .map((el) => el.innerText.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .slice(0, 3),
+  );
+  return [`書き込み: ${writes.join(", ") || "なし"}`, ...notes.map((n) => `知らせ: ${n.slice(0, 120)}`)].join(" / ");
 }
 
 /// 判断：判断待ちの一覧から1件を開き、肢を1つ選んで答え、見本のサーバーに届いたかを見る。
 async function decision(context, base, api, gaps) {
-  const { page, cdp, errors } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
+  const { page, cdp, errors, writes } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
   const flow = new Flow("判断", page, cdp, gaps);
   const row = await flow.tabTo("一覧の1件", (i) => i.ownUi === "attention-item" && i.key === DECISION.id);
   if (row) {
@@ -174,18 +198,24 @@ async function decision(context, base, api, gaps) {
     const option = await flow.tabTo("肢", (i) => i.role === "button" && i.name.includes(DECISION.option));
     if (option) {
       flow.step("肢にたどり着く", true, short(option));
-      let after = await flow.press("Enter");
+      const after = await flow.press("Enter");
+      flow.step("肢を Enter で押す", true, `押した直後の焦点: ${short(after)}`);
       const done = async () => {
         const state = await getJson(api, "/v2/state");
-        return !state.attention.some((a) => a.id === DECISION.id);
+        const item = state.attention.find((a) => a.id === DECISION.id);
+        return !item || item.status !== "open";
       };
-      // 1つ選択は端末の中で数秒持ってから送る。戻せない判断は、もう一度押すと送る待ちに入る。
+      // 1つ選択は端末の中で数秒持ってから送る。戻せない判断は、もう一度押すと送る待ちに入るので、
+      // 焦点が残っていれば（同じ肢か確かめの押し所）もう一度 Enter を押す。
       let delivered = await until(12_000, done);
-      if (!delivered) {
-        after = await flow.press("Enter");
+      if (!delivered && after) {
+        const again = await flow.press("Enter");
+        flow.step("もう一度 Enter を押す", true, `焦点: ${short(again)}`);
         delivered = await until(12_000, done);
       }
-      if (!flow.step("答えが見本のサーバーに届く", delivered)) flow.gap("not-delivered", "答え");
+      if (!flow.step("答えが見本のサーバーに届く", delivered, delivered ? "" : await clues(page, writes))) {
+        flow.gap("not-delivered", "答え");
+      }
       const last = await flow.now();
       if (!last) flow.gap("focus-lost", "答えたあと", `押した直後の焦点: ${short(after)}`);
       flow.step("答えたあとの焦点", !!last, short(last));
@@ -205,7 +235,7 @@ async function threadReply(context, base, api, gaps) {
   });
   if (!res.ok) throw new Error(`スレッドを作れない: ${res.status}`);
   const { thread } = await res.json();
-  const { page, cdp, errors } = await open(context, base, `#/threads/${encodeURIComponent(thread)}`, ".thread-modes");
+  const { page, cdp, errors, writes } = await open(context, base, `#/threads/${encodeURIComponent(thread)}`, ".thread-modes");
   const flow = new Flow("スレッド返信", page, cdp, gaps);
   const mode = await flow.tabTo("書き方「返信だけ残す」", (i) => i.role === "button" && i.name.includes("返信だけ残す"));
   if (mode) {
@@ -219,12 +249,15 @@ async function threadReply(context, base, api, gaps) {
         flow.step("返信を書く", true, short(box));
         const send = await flow.tabTo("「返信する」", (i) => i.role === "button" && i.name.includes("返信する"), { max: 10 });
         if (send) {
-          await flow.press("Enter");
+          const after = await flow.press("Enter");
+          flow.step("「返信する」を Enter で押す", true, `押した直後の焦点: ${short(after)}`);
           const delivered = await until(10_000, async () => {
             const data = await getJson(api, `/v2/threads/${encodeURIComponent(thread)}`);
             return JSON.stringify(data).includes(REPLY_TEXT);
           });
-          if (!flow.step("返信が見本のサーバーに届く", delivered)) flow.gap("not-delivered", "返信");
+          if (!flow.step("返信が見本のサーバーに届く", delivered, delivered ? "" : await clues(page, writes))) {
+            flow.gap("not-delivered", "返信");
+          }
           const last = await flow.now();
           if (!last) flow.gap("focus-lost", "返信したあと");
           flow.step("返信したあとの焦点", !!last, short(last));
