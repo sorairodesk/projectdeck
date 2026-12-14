@@ -2,12 +2,10 @@
 //! p95 が目標を超えた操作だけを携帯の通知（ntfy）で1通にまとめて知らせる。超えたものがなければ送らない。
 //! CI では落とさない（知らせるだけ）。
 //!
-//! - 目標は p95 で、起動 [`STARTUP_BUDGET_MS`]（2 秒）、探す [`SEARCH_BUDGET_MS`]（200 ミリ秒）、
-//!   画面を開く [`PAGE_BUDGET_MS`]（1 秒）。決めた理由は Web の `deck-web/src/perf_budget.rs` の説明。
-//! - 記録が [`MIN_COUNT`]（20 回）未満の操作は、p95 が当てにならないので判定しない。
-//!
-//! 目標の表は3か所にある：Web の `deck-web/src/perf_budget.rs`、CLI の `deck-cli/src/perf.rs`、
-//! ここ。変えるときは3つとも変える（deck-api の定数にまとめる段は #689）。
+//! - 目標は p95 で、deck-api の [`PerfOp::budget_ms`]（起動 2 秒、探す 200 ミリ秒、画面を開く 1 秒）。
+//!   表示名は [`PerfOp::label`]。Web の表示の速さの画面と同じ表を読む（#689）。決めた理由は deck-api の
+//!   `perf.rs` の説明。
+//! - 記録が [`PERF_MIN_COUNT`]（20 回）未満の操作は、p95 が当てにならないので判定しない。
 //!
 //! 見たら（知らせることがなくても）、見た時刻を `<dot の記憶のフォルダ>/perf_watch.json` に残し、7日
 //! たつまで見ない。通知を切っているときは見ずに待つ。おやすみモードの夜も、夜が明けるまで待つ。送れな
@@ -18,7 +16,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use deck_api::{PerfOp, PerfQuery, PerfReport};
+use deck_api::{PERF_MIN_COUNT, PerfOp, PerfQuery, PerfReport};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -27,57 +25,10 @@ use super::*;
 const WEEK_SECS: i64 = 7 * 86_400;
 /// 数える日数。
 const WEEK_DAYS: u32 = 7;
-/// 起動の目標（ミリ秒）。Web・CLI の表と同じ値。
-const STARTUP_BUDGET_MS: u32 = 2_000;
-/// 探す（打ってから結果が描かれるまで）の目標（ミリ秒）。
-const SEARCH_BUDGET_MS: u32 = 200;
-/// 画面を開くときの目標（ミリ秒）。
-const PAGE_BUDGET_MS: u32 = 1_000;
-/// これより少ない回数しか記録がない操作は判定しない。
-const MIN_COUNT: u32 = 20;
 /// 1つの知らせに並べる件数の上限。
 const MAX_LISTED: usize = 8;
 /// 続けて送れなかったら、その週を諦める回数。
 const MAX_TRIES: u32 = 3;
-
-/// 操作の p95 の目標（ミリ秒）。
-fn budget_ms(op: PerfOp) -> u32 {
-    match op {
-        PerfOp::Startup => STARTUP_BUDGET_MS,
-        PerfOp::SearchResults => SEARCH_BUDGET_MS,
-        _ => PAGE_BUDGET_MS,
-    }
-}
-
-/// 操作の表示名（Web・CLI の表と同じ）。
-fn label(op: PerfOp) -> &'static str {
-    match op {
-        PerfOp::Startup => "起動",
-        PerfOp::SearchResults => "探す（結果が出るまで）",
-        PerfOp::Home => "企画の一覧",
-        PerfOp::Attention => "判断待ち",
-        PerfOp::AttentionItem => "判断待ち1件",
-        PerfOp::Works => "作業の看板",
-        PerfOp::Reading => "Issue と PR の一覧",
-        PerfOp::Work => "Issue と PR",
-        PerfOp::Threads => "スレッドの一覧",
-        PerfOp::Thread => "スレッド",
-        PerfOp::Agents => "Agent",
-        PerfOp::Session => "セッションの会話",
-        PerfOp::Ideas => "Idea",
-        PerfOp::Timeline => "全体の流れ",
-        PerfOp::ProjectSettings => "企画の設定",
-        PerfOp::Dot => "dot との会話",
-        PerfOp::Activity => "動き",
-        PerfOp::History => "進捗",
-        PerfOp::Load => "稼働状況",
-        PerfOp::Models => "モデルと推論",
-        PerfOp::Notifications => "通知",
-        PerfOp::Docs => "書類",
-        PerfOp::Search => "探す（画面を開く）",
-        PerfOp::QuickReplies => "定型文",
-    }
-}
 
 /// 目標を超えた操作 1つ。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,14 +39,14 @@ pub(crate) struct Over {
     pub budget_ms: u32,
 }
 
-/// 読み出しから、記録が [`MIN_COUNT`] 回以上で p95 が目標を超えた操作を、超えた割合の大きい順に拾う。
+/// 読み出しから、記録が [`PERF_MIN_COUNT`] 回以上で p95 が目標を超えた操作を、超えた割合の大きい順に拾う。
 pub(crate) fn over_budget(report: &PerfReport) -> Vec<Over> {
     let mut over: Vec<Over> = report
         .ops
         .iter()
-        .filter(|stats| stats.count >= MIN_COUNT)
+        .filter(|stats| stats.count >= PERF_MIN_COUNT)
         .filter_map(|stats| {
-            let budget_ms = budget_ms(stats.op);
+            let budget_ms = stats.op.budget_ms();
             (stats.p95_ms > budget_ms).then_some(Over {
                 op: stats.op,
                 count: stats.count,
@@ -124,7 +75,7 @@ pub(crate) fn message(over: &[Over]) -> Option<(String, String)> {
     lines.extend(over.iter().take(MAX_LISTED).map(|o| {
         format!(
             "・{}：p95 {}（目標 {}、{} 回）",
-            label(o.op),
+            o.op.label(),
             ms(o.p95_ms),
             ms(o.budget_ms),
             o.count
