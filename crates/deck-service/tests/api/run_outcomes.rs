@@ -143,10 +143,12 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!(of_type(&lines(&h), "run").len(), 2);
 
     // 実績表では、同じ（Track, セッション）は1件で、戻されたあとの採用は差し戻し。
-    let rows = h
+    let report = h
         .service
         .run_outcome_tally(&TallyFilter::default())
         .unwrap();
+    assert!(report.recording);
+    let rows = report.rows;
     assert_eq!(rows.len(), 1, "{rows:?}");
     let row = &rows[0];
     assert_eq!(row.kind, "implement");
@@ -158,7 +160,13 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
         project: Some(ProjectId("other".into())),
         ..TallyFilter::default()
     };
-    assert!(h.service.run_outcome_tally(&elsewhere).unwrap().is_empty());
+    assert!(
+        h.service
+            .run_outcome_tally(&elsewhere)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
 }
 
 #[tokio::test]
