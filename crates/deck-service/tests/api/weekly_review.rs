@@ -129,3 +129,46 @@ async fn the_week_counts_how_long_each_track_sat_in_each_column() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
     }
 }
+
+#[tokio::test]
+async fn the_next_week_shows_what_happened_to_last_weeks_open_decisions() {
+    let h = harness();
+    h.emit(vec![
+        DeckEvent::AttentionOpened(attention("d1", AttentionKind::Decision)),
+        DeckEvent::AttentionOpened(attention("d2", AttentionKind::Question)),
+    ]);
+    // 初めての週は、前の週がないので省く。
+    let first = h.get(weekly_review_paths::WEEKLY_REVIEW).await;
+    let body: serde_json::Value = read(first).await;
+    assert!(body.get("follow_up").is_none());
+
+    let request = AnswerRequest {
+        answer: AttentionAnswer::Text(TextAnswer {
+            text: "こうする".into(),
+        }),
+        idempotency_key: key("w"),
+    };
+    let response = h.post("/v2/attention/d2/answer", &request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    h.clock.0.fetch_add(7 * 24 * 60 * 60, Ordering::SeqCst);
+
+    let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+    let follow_up = review.follow_up.expect("前の週から");
+    let states: Vec<(&str, FollowUpDecisionState)> = follow_up
+        .decisions
+        .iter()
+        .map(|d| (d.id.0.as_str(), d.state))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("d1", FollowUpDecisionState::Open),
+            ("d2", FollowUpDecisionState::Answered),
+        ]
+    );
+    assert_eq!(follow_up.counts(), (1, 1));
+    // 別の企画の振り返りは、別の写し。
+    let path = format!("{}?project=other", weekly_review_paths::WEEKLY_REVIEW);
+    let other: WeeklyReview = read(h.get(&path).await).await;
+    assert_eq!(other.follow_up, None);
+}
