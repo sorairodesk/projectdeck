@@ -1,0 +1,55 @@
+name: auto-update
+
+# `auto-update` ラベルの付いた、develop 向けの自動マージ待ちの PR を、1本ずつ develop に追いつかせる。
+# 番の決め方は .github/scripts/merge_turn.py と同じ（merge できる PR・検査が走っている PR があれば待つ。
+# なければ、古くなった PR のうちラベルが付いて検査が落ちていない最も古い1本）。全部を一斉に追いつかせると、
+# 先に CI が終わった1本だけが入り、残りはまた古くなって CI を無駄に回すため。
+#
+# GITHUB_TOKEN で作ったコミット（Update branch）の push では CI が走らない。workflow_dispatch だけは
+# GITHUB_TOKEN からでも走るので、押したあと、新しい head ができたらその PR のブランチで ci.yml を起動する。
+# 検査は head のコミットに付くので、必須のチェック（format・test）もそれで満たす。
+# PAT や secret は使わない。
+#
+# 動くとき: develop への push、develop 向けの PR の動き（人の push・ラベル）、数分おきの schedule、手動。
+# schedule は既定のブランチ（main）にこのファイルが入ってから動く。自動マージ（GITHUB_TOKEN が有効にしたもの）で
+# 入った develop への push でもこのワークフローは起動しないので、それまでは PR の動きと手動で回る。
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop]
+    types: [opened, reopened, synchronize, labeled, ready_for_review]
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  # ci.yml の起動
+  actions: write
+  # 検査の結果を読む
+  checks: read
+
+# 押すのは1度に1本だけにする。待っている実行は1つだけ残る（それより古いものは消える）。
+concurrency:
+  group: auto-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    # fork の PR では動かさない（merge_turn.py も fork の PR は対象の外にする）。
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      # スクリプトはこのワークフローと同じ commit のものを使う（pull_request ではワークフロー自体も PR の
+      # ものが動くので、develop のスクリプトを使っても守りにはならず、引数が合わなくなるだけ）。
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: 番の PR を develop に追いつかせて CI を走らせる
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/merge_turn.py --repo "$GITHUB_REPOSITORY" --label auto-update --update --dispatch ci.yml
