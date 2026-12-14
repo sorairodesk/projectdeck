@@ -1,0 +1,13 @@
+{
+  "baseline": 120.0,
+  "direction": "lower_is_better",
+  "forbidden": [
+    "計測のスクリプトを書き換えない"
+  ],
+  "held_out": "本番の1日分の要求を取り置き",
+  "metric": "p95 の応答時間（ms）",
+  "noise_floor": 5.0,
+  "rule": "both",
+  "seeds": 3,
+  "target": 100.0
+}

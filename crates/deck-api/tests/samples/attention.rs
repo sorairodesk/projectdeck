@@ -109,6 +109,20 @@ pub fn cases() -> Vec<Case> {
         case("attention_item_incomplete_packet", incomplete_packet()),
         case("attention_stats", stats()),
         case(
+            "measurement_contract",
+            MeasurementContract {
+                metric: "p95 の応答時間（ms）".into(),
+                direction: MetricDirection::LowerIsBetter,
+                baseline: 120.0,
+                target: 100.0,
+                noise_floor: 5.0,
+                seeds: 3,
+                held_out: Some("本番の1日分の要求を取り置き".into()),
+                forbidden: vec!["計測のスクリプトを書き換えない".into()],
+                rule: AcceptRule::Both,
+            },
+        ),
+        case(
             "reversal_plan_windowed",
             ReversalPlan {
                 reversibility: Reversibility::Windowed,
@@ -132,6 +146,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<ResolvedAttentionList>(),
         schema::<AttentionStats>(),
         schema::<ReversalPlan>(),
+        schema::<MeasurementContract>(),
     ]
 }
 
