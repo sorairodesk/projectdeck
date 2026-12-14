@@ -397,7 +397,33 @@ impl Service {
         let number = |key: &str| arguments[key].as_u64().and_then(|n| u32::try_from(n).ok());
         // Deck が起こした作業セッションだけ（統括 bot と、PC で手で開いたセッションは読ませない）。
         self.dot_send_target(&session)?;
+        self.refuse_other_account(&session)?;
         self.read_session_messages(&session, number("limit"), number("before"))
+    }
+
+    /// 既定でない Claude のアカウント（claude-accounts.json）を使う企画のセッションは、窓口から読ませない
+    /// （#646）。別のアカウントの会話を、既定のアカウントの外のエージェントに渡さないため。
+    fn refuse_other_account(&self, session: &SessionId) -> Result<(), ApiError> {
+        let Some(set) = self.claude_accounts.get() else {
+            return Ok(());
+        };
+        let state = lock(&self.inner).store.state()?;
+        let used = state
+            .bindings
+            .iter()
+            .filter(|b| &b.session == session)
+            .filter_map(|b| project_of(&b.target, &state.tracks))
+            .find_map(|project| Some((project, set.accounts.account_of(project)?)));
+        match used {
+            None => Ok(()),
+            Some((project, account)) => Err(api_error(
+                ApiErrorKind::Forbidden,
+                format!(
+                    "企画 {} は既定でない Claude のアカウント {account} で動いているので、窓口からは会話を読めない。様子は send_to_dot で bot に聞く",
+                    project.0
+                ),
+            )),
+        }
     }
 
     /// 窓口の `send_to_session`：Deck が持つ作業セッションに、送り手の名前を付けて送る。
