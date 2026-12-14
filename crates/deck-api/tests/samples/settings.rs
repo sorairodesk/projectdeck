@@ -124,6 +124,62 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "mcp_server_list",
+            McpServerList {
+                servers: vec![
+                    McpServer {
+                        name: "example-files".into(),
+                        transport: McpTransport::Stdio,
+                        command: Some("npx".into()),
+                        args: vec!["-y".into(), "example-mcp-server".into()],
+                        url: None,
+                        env: vec!["EXAMPLE_API_KEY".into()],
+                        headers: vec![],
+                        last_test: Some(mcp_server_test()),
+                    },
+                    McpServer {
+                        name: "example-remote".into(),
+                        transport: McpTransport::Http,
+                        command: None,
+                        args: vec![],
+                        url: Some("https://mcp.example.com/mcp".into()),
+                        env: vec![],
+                        headers: vec!["Authorization".into()],
+                        last_test: None,
+                    },
+                ],
+            },
+        ),
+        case(
+            "set_mcp_server_request",
+            SetMcpServerRequest {
+                name: "example-remote".into(),
+                previous_name: Some("example-remote".into()),
+                transport: McpTransport::Http,
+                command: None,
+                args: vec![],
+                url: Some("https://mcp.example.com/mcp".into()),
+                env: vec![],
+                headers: vec![
+                    McpSecretEntry {
+                        name: "Authorization".into(),
+                        value: None,
+                    },
+                    McpSecretEntry {
+                        name: "X-Example".into(),
+                        value: Some("${EXAMPLE_VALUE}".into()),
+                    },
+                ],
+            },
+        ),
+        case(
+            "mcp_server_name_request",
+            McpServerNameRequest {
+                name: "example-files".into(),
+            },
+        ),
+        case("mcp_server_test", mcp_server_test()),
+        case(
             "agent_defaults",
             AgentDefaults {
                 chat: RoleDefault {
@@ -148,6 +204,20 @@ pub fn cases() -> Vec<Case> {
     ]
 }
 
+fn mcp_server_test() -> McpServerTest {
+    McpServerTest {
+        at: at("2026-12-01T09:00:00Z"),
+        ok: true,
+        duration_ms: 840,
+        server_name: Some("example-mcp-server".into()),
+        server_version: Some("1.2.0".into()),
+        protocol_version: Some("2025-06-18".into()),
+        tools: vec!["read_file".into(), "list_directory".into()],
+        tool_count: 2,
+        error: None,
+    }
+}
+
 fn hackathon() -> HarnessRef {
     HarnessRef {
         repo: "skills".into(),
@@ -168,5 +238,9 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<OvernightMode>(),
         schema::<SetOvernightRequest>(),
         schema::<OvernightSummary>(),
+        schema::<McpServerList>(),
+        schema::<SetMcpServerRequest>(),
+        schema::<McpServerNameRequest>(),
+        schema::<McpServerTest>(),
     ]
 }

@@ -300,3 +300,67 @@ async fn mcp_calls_keep_who_called_what_without_the_result() {
     assert_eq!(older.calls.len(), 1);
     assert_eq!(older.calls[0].tool, "deck_state");
 }
+
+/// Deck の側が使う MCP サーバーを足し、値を返さずに並べ、つながるか試し、消せる（#88）。
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_servers_can_be_added_tested_and_deleted_without_showing_values() {
+    let h = harness();
+    let empty: McpServerList = read(h.get("/v2/mcp-servers").await).await;
+    assert!(empty.servers.is_empty());
+
+    let script = r#"read l; printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","serverInfo":{"name":"stub"}}}'; read l; read l; printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}'"#;
+    let request = SetMcpServerRequest {
+        name: "stub".into(),
+        previous_name: None,
+        transport: McpTransport::Stdio,
+        command: Some("sh".into()),
+        args: vec!["-c".into(), script.into()],
+        url: None,
+        env: vec![McpSecretEntry {
+            name: "STUB_KEY".into(),
+            value: Some("very-secret-value".into()),
+        }],
+        headers: vec![],
+    };
+    let response = h.post("/v2/mcp-servers", &request).await;
+    let text = String::from_utf8(bytes(response).await.to_vec()).unwrap();
+    assert!(text.contains("STUB_KEY"), "{text}");
+    assert!(!text.contains("very-secret-value"), "{text}");
+    let listed = h.get("/v2/mcp-servers").await;
+    assert!(!String::from_utf8_lossy(&bytes(listed).await).contains("very-secret-value"));
+
+    // 同じ名前は足せない。Deck 自身の名前も使えない。
+    error(
+        h.post("/v2/mcp-servers", &request).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    let reserved = SetMcpServerRequest {
+        name: "deck".into(),
+        ..request.clone()
+    };
+    error(
+        h.post("/v2/mcp-servers", &reserved).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+
+    let name = McpServerNameRequest {
+        name: "stub".into(),
+    };
+    let test: McpServerTest = read(h.post("/v2/mcp-servers/test", &name).await).await;
+    assert!(test.ok, "{test:?}");
+    assert_eq!(test.server_name.as_deref(), Some("stub"));
+    assert_eq!(test.tools, vec!["echo"]);
+    let list: McpServerList = read(h.get("/v2/mcp-servers").await).await;
+    assert_eq!(list.servers[0].last_test.as_ref(), Some(&test));
+
+    let after: McpServerList = read(h.post("/v2/mcp-servers/delete", &name).await).await;
+    assert!(after.servers.is_empty());
+    error(
+        h.post("/v2/mcp-servers/test", &name).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+}

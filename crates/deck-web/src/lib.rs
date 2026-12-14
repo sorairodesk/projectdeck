@@ -33,6 +33,7 @@ pub mod insert_menu;
 pub mod kind;
 pub mod markdown;
 pub mod mcp_calls;
+pub mod mcp_servers;
 pub mod mode;
 pub mod models;
 pub mod mods;
