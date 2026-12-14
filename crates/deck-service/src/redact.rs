@@ -40,7 +40,7 @@ fn upper_digit(c: char) -> bool {
     c.is_ascii_uppercase() || c.is_ascii_digit()
 }
 
-/// 探す秘密の形の表。新しい形はここに足す。
+/// 探す秘密の形の表。新しい形はここに足す。セッションの出力の伏字と、merge 前の検査の両方がこの表を使う。
 const SECRETS: [Secret; 9] = [
     Secret {
         name: "GitHub のトークン",
@@ -206,6 +206,15 @@ fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     ranges
 }
 
+/// 文の中に秘密の形があれば、その種類を返す（値は返さない）。秘密鍵を先に見て、なければ表の順に見る。
+/// merge 前の検査（`service/merge_queue/prechecks.rs`）もこの表で見る。
+pub(crate) fn kind_in(text: &str) -> Option<&'static str> {
+    if key_header(text, 0).is_some() {
+        return Some(PRIVATE_KEY);
+    }
+    token_ranges(text).first().map(|(_, kind)| *kind)
+}
+
 /// 文の中の秘密を伏字にする。何も見つからなければ `None`（文はそのまま使える）。
 pub(crate) fn redact(text: &str) -> Option<(String, Found)> {
     let mut ranges: Vec<(Range<usize>, &'static str)> = key_ranges(text)
@@ -336,6 +345,25 @@ mod tests {
             "{KEY_DASHES}{KEY_END_WORD} RSA {KEY_KIND}{KEY_DASHES}"
         ));
         lines.join("\n")
+    }
+
+    #[test]
+    fn kind_in_names_the_first_shape_without_the_value() {
+        assert_eq!(
+            kind_in(&format!("x={}", github_token())),
+            Some("GitHub のトークン")
+        );
+        assert_eq!(
+            kind_in(&key(&["abc"])),
+            Some(PRIVATE_KEY),
+            "秘密鍵を先に見る"
+        );
+        assert_eq!(kind_in("ghp_short"), None, "短いものは違う");
+        assert_eq!(
+            kind_in(&format!("x{}", github_token())),
+            None,
+            "前が英数字なら違う"
+        );
     }
 
     #[test]
