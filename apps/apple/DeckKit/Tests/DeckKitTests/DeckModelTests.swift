@@ -122,7 +122,7 @@ final class DeckModelTests: XCTestCase {
                     truncation: Truncation(shown_chars: 16, total_bytes: UInt32(full.utf8.count)),
                     blocked_path: nil),
                 answer: nil, created_at: Date(), resolved_at: nil, deadline: nil, on_timeout: nil,
-                premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil)
+                premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil)
         }
         let body = try DeckJSON.encoder().encode(
             BlockBody(block_id: "b", media_type: "application/json", text: full))

@@ -1142,6 +1142,32 @@ public enum AttentionResolution: String, Codable, Sendable, Equatable, Hashable 
 	case superseded
 }
 
+/// 判断を通したあと、元に戻せるか。
+public enum Reversibility: String, Codable, Sendable, Equatable, Hashable {
+	/// いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。
+	case instant
+	/// 期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。
+	case windowed
+	/// 戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。
+	case irreversible
+}
+
+/// 判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。
+public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
+	public let reversibility: Reversibility
+	/// 戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手
+	/// （知らせる先、止め方）を書く。`instant` では省いてよい。
+	public let how: String?
+	/// 戻せる期限。`windowed` だけに付ける。
+	public let until: Date?
+
+	public init(reversibility: Reversibility, how: String?, until: Date?) {
+		self.reversibility = reversibility
+		self.how = how
+		self.until = until
+	}
+}
+
 /// 判断待ち。
 public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	public let id: AttentionId
@@ -1182,10 +1208,15 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
 	/// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
 	public let by_policy: Bool?
+	/// やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、
+	/// 頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」
+	/// として入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、
+	/// 欄がない前の版の判断待ちは省く。
+	public let reversal: ReversalPlan?
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1206,6 +1237,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.resolution = resolution
 		self.risk = risk
 		self.by_policy = by_policy
+		self.reversal = reversal
 		self.display = display
 	}
 }
@@ -5617,32 +5649,6 @@ public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
 	public init(confirm: Bool, idempotency_key: IdempotencyKey) {
 		self.confirm = confirm
 		self.idempotency_key = idempotency_key
-	}
-}
-
-/// 判断を通したあと、元に戻せるか。
-public enum Reversibility: String, Codable, Sendable, Equatable, Hashable {
-	/// いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。
-	case instant
-	/// 期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。
-	case windowed
-	/// 戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。
-	case irreversible
-}
-
-/// 判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。
-public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
-	public let reversibility: Reversibility
-	/// 戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手
-	/// （知らせる先、止め方）を書く。`instant` では省いてよい。
-	public let how: String?
-	/// 戻せる期限。`windowed` だけに付ける。
-	public let until: Date?
-
-	public init(reversibility: Reversibility, how: String?, until: Date?) {
-		self.reversibility = reversibility
-		self.how = how
-		self.until = until
 	}
 }
 
