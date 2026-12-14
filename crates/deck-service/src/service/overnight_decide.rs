@@ -85,6 +85,8 @@ impl Service {
                 answer,
                 idempotency_key: IdempotencyKey(format!("{OVERNIGHT_KEY_PREFIX}{}", item.id.0)),
             };
+            // この答えで閉じたら、おやすみモードで Deck が決めた判断として控えを残す（#246）。
+            let _deciding = self.deciding(&item.id, super::decision_packs::DecidedBy::Overnight);
             if let Err(error) = self.answer_attention_locked(runtime, &item.id, request, None) {
                 self.answer_failed(&item.id, now, &error);
             }

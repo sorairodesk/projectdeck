@@ -1,6 +1,7 @@
 //! Deck の側が使う MCP サーバーの一覧（#88）。足す・直す・消す・つながるか試す・取り込む。利用者の操作だけで、
 //! bot の道具には出さない。
 
+use deck_agent::LaunchSpec;
 use deck_api::*;
 
 use super::{Service, invalid};
@@ -45,5 +46,22 @@ impl Service {
     /// 選んだ候補を取り込む。同じ名前のサーバーは置き換える。
     pub fn import_mcp_servers(&self, request: McpImportRequest) -> Result<McpServerList, ApiError> {
         self.mcp_servers.import(&request).map_err(invalid)
+    }
+
+    /// 利用者が足した MCP サーバーを、作業用のセッションの起動に渡す（#88 の後半）。サービスの PC で動く
+    /// 作業用のセッションだけ（別の端末には設定のファイルもコマンドもない。会話用と統括 dot は読み取りだけ）。
+    /// 起動と再開の両方で、その時点の一覧を渡す（`--mcp-config` は会話に残らないので、再開でも渡し直す）。
+    pub(super) fn add_mcp_servers(&self, spec: &mut LaunchSpec) {
+        if spec.role != SessionRole::Work || spec.remote.is_some() || spec.mcp_config.is_some() {
+            return;
+        }
+        let Some(launch) = self.mcp_servers.launch_config() else {
+            return;
+        };
+        let Some(file) = launch.file.to_str() else {
+            return;
+        };
+        spec.mcp_config = Some(file.to_string());
+        spec.mcp_server_names = launch.names;
     }
 }

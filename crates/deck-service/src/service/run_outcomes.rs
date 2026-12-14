@@ -21,11 +21,18 @@
 //!     しまわれた。
 //!   - 判断の材料に、Track 全体の結果（`track_outcome`）と、つないだ・merge した・close した PR の数も
 //!     残す。
-//! - 種類（`kind`）は Track のタグ `kind:<種類>`（②で付ける）。なければ `unknown`。言葉から推し量らない。
+//! - 種類（`kind`）は Track のタグ `kind:<種類>`（dot が `create_track` の `kind` で付ける、②）か、
+//!   つないだ Issue のラベル `kind:<種類>`。implement・research・review・optimize・docs の5つ
+//!   （deck-eval の語）のどれかで、なければ `unknown`。題や本文から推し量らない。
 //! - 実行役は、最後の起動の記録（#225 の②、`session_launches`）の実行役・モデル・effort・権限の
 //!   モード・設定のハッシュ。起動の記録がない古いセッションは、セッションのモデルと effort だけ。
 //!   ハーネスは、起動に使った AI の構成（`agent_config_uses`）の名前ごとの最後の commit。モデルを
-//!   決めた層（起動の要求・Track・企画・ハーネス・役割の既定）は、まだどこにも残していないので書かない。
+//!   決めた層（`model_source`。起動の要求・Track・企画・fork の元・ハーネス・役割の既定、#613）は、
+//!   最後の起動の記録から。層を残す前に起動した記録は持たない。最後の起動の時刻（`launched_at`）
+//!   も残し、行から Track の起動の記録を辿れるようにする。実行役の CLI の版（`harness_version`、
+//!   #225 の③）は、セッションの記録の版で、最後の実行の版（CLI が `init` で知らせたもの。知らせる
+//!   前に終わったら `--version` で読んだもの）。起動の記録を残さない続き（待機中のセッションの使い
+//!   直し）のあとは、`launched_at` の起動より後の実行の版になることがある。
 //! - 費用・ターン数・時間は、そのセッションのターンの終わり（`TurnFinished`）の、セッションの初めからの
 //!   累計。同じ Track がもう一度決着したら、同じ（Track, セッション）の新しい行が前の行に代わる
 //!   （集計は新しい方だけを使う）。2つ以上の Track に紐づくセッションは、どの Track の行にも全額が
@@ -35,6 +42,8 @@
 //! - 過去の決着はさかのぼって書かない（起動の記録がなく、実行役が分からないため）。台帳を入れた
 //!   最初の起動で、そのとき Done にある Track を決着済みの一覧（`"type": "kept"`）に書く。ファイルが
 //!   あるのに読めないときは、さかのぼって書かないように台帳を止める（ログに出す）。
+//! - 集計（③の実績表）は [`tally`]：種類 × 実行役ごとの採用・差し戻し・取りやめ・失敗の件数と、
+//!   費用・所要時間の中央値。
 //! - 書き方は `review-findings.jsonl` と同じ（`v` の欄、4 MiB を超えたら新しい方の半分を残す）。
 //!   古い行を捨てても決着した Track を取りこぼさないように、捨てたときは決着している Track の一覧
 //!   （`"type": "kept"`）を先頭に書く。
@@ -60,8 +69,35 @@ const VERSION: u32 = 1;
 /// ファイルの大きさの上限（バイト）。超えたら新しい方から半分を残す。
 const MAX_BYTES: u64 = 4 << 20;
 
-/// 種類のタグの頭。
+/// 種類のタグとラベルの頭。
 const KIND_TAG: &str = "kind:";
+
+/// 仕事の種類（#247 の②）。deck-eval の `kind` の語にそろえる。
+pub(crate) const TASK_KINDS: [&str; 5] = ["implement", "research", "review", "optimize", "docs"];
+
+/// 種類のタグ（`kind:<種類>`）。
+pub(crate) fn kind_tag(kind: &str) -> Tag {
+    Tag(format!("{KIND_TAG}{kind}"))
+}
+
+/// タグが種類のタグ（大文字小文字・前後の空白は問わず `kind:` で始まる）なら、その中身（前後の
+/// 空白は除く。大文字小文字はそのまま）。
+pub(crate) fn tag_kind(tag: &Tag) -> Option<&str> {
+    let trimmed = tag.0.trim();
+    let prefix = trimmed.get(..KIND_TAG.len())?;
+    prefix
+        .eq_ignore_ascii_case(KIND_TAG)
+        .then(|| trimmed[KIND_TAG.len()..].trim())
+}
+
+/// 種類の値が決まった5つのどれかなら、その名前（大文字小文字は問わない）。
+pub(crate) fn known_kind(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    TASK_KINDS
+        .iter()
+        .copied()
+        .find(|kind| kind.eq_ignore_ascii_case(value))
+}
 
 /// 種類が分からないときの値。
 const UNKNOWN_KIND: &str = "unknown";
@@ -117,9 +153,25 @@ pub(crate) struct RunRecord {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_hash: Option<String>,
+    /// モデルを決めた層（最後の起動の記録から。層を残す前の記録は持たない）。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deck_api::known_model_source"
+    )]
+    pub model_source: Option<ModelSource>,
     /// 起動の記録の数（設定を変えて起こし直した回数 + 1）。
     #[serde(default)]
     pub launches: u32,
+    /// 最後の起動の時刻（最後の起動の記録の `at`）。Track の起動の記録（`session_launches`）を、この
+    /// セッションとこの時刻で辿る（#225 の③）。起動の記録がなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_at: Option<Timestamp>,
+    /// 実行役の CLI の版（#225 の③）。セッションの最後の実行の版で、CLI が `init` で知らせたもの、
+    /// 知らせる前に終わったときは `--version` で読んだもの。`launched_at` の起動の版とは限らない
+    /// （起動の記録を残さない続きがあるため）。分からなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness: Vec<HarnessUse>,
     /// 費用（100万分の1ドル）。
@@ -172,7 +224,18 @@ pub(crate) enum OutcomeLine {
         v: u32,
         at: Timestamp,
         settled: Vec<TrackId>,
+        /// 切り詰めの前に差し戻しになっていた（Track, セッション）。捨てた行の差し戻しを、実績表で
+        /// 採用と数えないように残す。前の版は読み飛ばす。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reverted: Vec<RevertedRun>,
     },
+}
+
+/// 差し戻しになった（Track, セッション）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct RevertedRun {
+    pub track: TrackId,
+    pub session: SessionId,
 }
 
 /// 決着した Track の覚えと、記録のファイル。
@@ -212,6 +275,7 @@ impl RunOutcomes {
                     v: VERSION,
                     at: now,
                     settled,
+                    reverted: Vec::new(),
                 };
                 if let Err(error) = memory.write(std::slice::from_ref(&kept), now, None) {
                     eprintln!(
@@ -313,10 +377,17 @@ impl RunOutcomes {
             .cloned()
             .collect();
         settled.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut reverted: Vec<RevertedRun> = Ledger::read(&text)
+            .reverted()
+            .into_iter()
+            .filter(|run| known.is_none_or(|known| known.contains(&run.track)))
+            .collect();
+        reverted.sort_by(|a, b| (&a.track.0, &a.session.0).cmp(&(&b.track.0, &b.session.0)));
         let kept_line = OutcomeLine::Kept {
             v: VERSION,
             at: now,
             settled,
+            reverted,
         };
         let head = serde_json::to_string(&kept_line).map_err(std::io::Error::other)?;
         let mut kept: Vec<&str> = Vec::new();
@@ -370,16 +441,31 @@ fn change(track: &Track, settled: bool) -> Option<Change> {
     }
 }
 
-/// Track の種類（タグ `kind:<種類>` のうち、中身のある最初のもの）。なければ `unknown`。
-fn kind_of(track: &Track) -> String {
-    track
-        .tags
-        .iter()
-        .filter_map(|tag| tag.0.strip_prefix(KIND_TAG))
-        .map(str::trim)
-        .find(|kind| !kind.is_empty())
-        .unwrap_or(UNKNOWN_KIND)
-        .to_owned()
+/// Track の種類。Track のタグ `kind:<種類>` が先で、なければつないだ Issue のラベル `kind:<種類>`
+/// （つないだ順）。決まった5つ（[`TASK_KINDS`]）のどれでもなければ数えず、なければ `unknown`。
+fn kind_of(track: &Track, state: &StoredState) -> String {
+    let known = |tags: &[Tag]| -> Option<String> {
+        tags.iter()
+            .filter_map(tag_kind)
+            .find_map(known_kind)
+            .map(str::to_owned)
+    };
+    if let Some(kind) = known(&track.tags) {
+        return kind;
+    }
+    for link in &track.links {
+        let TrackItem::Issue(item) = &link.item else {
+            continue;
+        };
+        let work = state
+            .works
+            .iter()
+            .find(|w| &GitHubItem::new(w.work.repo.clone(), w.work.issue) == item);
+        if let Some(kind) = work.and_then(|w| known(&w.tags)) {
+            return kind;
+        }
+    }
+    UNKNOWN_KIND.to_owned()
 }
 
 /// つないだ PR の数。
@@ -573,7 +659,7 @@ fn settle_lines(
     let prs = pr_states(state);
     let mut lines = Vec::new();
     for (track, sessions) in per_track {
-        let kind = kind_of(track);
+        let kind = kind_of(track, state);
         let counts = pr_counts(track, &prs);
         let outcome = track_outcome(track, counts);
         for session in sessions {
@@ -601,7 +687,10 @@ fn settle_lines(
                     |s| s.permission_mode.clone(),
                 ),
                 settings_hash: last.map(|s| s.settings_hash.clone()),
+                model_source: last.and_then(|s| s.model_source),
                 launches: u32::try_from(stamps.len()).unwrap_or(u32::MAX),
+                launched_at: last.map(|s| s.at),
+                harness_version: session.cli_version.clone(),
                 harness: harness_of(store.agent_config_uses(&session.id).unwrap_or_default()),
                 cost_micro_usd: turns.cost_micro_usd,
                 input_tokens: turns.input_tokens,
@@ -710,6 +799,275 @@ impl Service {
     }
 }
 
+/// 実績表で「件数が少ない」とみなす件数（これより少ない行は薄く出し、振り分けの根拠にしない）。
+pub const THIN_RUNS: u32 = 5;
+
+/// 実績表の1行（種類 × 実行役）。割合は件数から出す。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunTally {
+    /// 仕事の種類（5つのどれかか `unknown`）。
+    pub kind: String,
+    /// 実行役の名前（起動の記録がない古いセッションは `None`）。
+    pub executor: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    /// 数えた（Track, セッション）の数。
+    pub runs: u32,
+    /// 採用（一度も差し戻されずに採用のまま）。
+    pub adopted: u32,
+    /// 差し戻し（採用で決着したあとに Done から戻された。あとでもう一度採用されても、こちらで数える）。
+    pub reverted: u32,
+    /// 取りやめ。
+    pub abandoned: u32,
+    /// 失敗（セッションがエラーで終わった）。
+    pub failed: u32,
+    /// 費用（100万分の1ドル）の中央値。
+    pub median_cost_micro_usd: i64,
+    /// 人を待った長さを除いた所要時間（ミリ秒）の中央値。
+    pub median_active_ms: u64,
+    /// 件数が [`THIN_RUNS`] より少ない。
+    pub thin: bool,
+}
+
+/// 実績表の絞り込み。
+#[derive(Debug, Clone, Default)]
+pub struct TallyFilter {
+    /// この企画の Track だけ。
+    pub project: Option<ProjectId>,
+    /// 最後の決着がこの時刻以後（含む）のものだけ。
+    pub since: Option<Timestamp>,
+    /// 最後の決着がこの時刻より前（含まない）のものだけ。
+    pub until: Option<Timestamp>,
+}
+
+/// 実績表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunTallyReport {
+    /// 台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、
+    /// 「まだ実績がない」とは限らない）。
+    pub recording: bool,
+    pub rows: Vec<RunTally>,
+}
+
+/// 台帳を読み直した（Track, セッション）ごとの最後の決着。
+#[derive(Default)]
+struct Ledger {
+    order: Vec<(TrackId, SessionId)>,
+    entries: HashMap<(TrackId, SessionId), LedgerEntry>,
+    /// Track ごとの、行のあるセッション（戻しを当てるための索引）。
+    sessions: HashMap<TrackId, Vec<SessionId>>,
+    /// 切り詰めの一覧から引き継いだ差し戻しで、まだ行を読んでいないもの。
+    carried: HashSet<(TrackId, SessionId)>,
+}
+
+struct LedgerEntry {
+    at: Timestamp,
+    project: ProjectId,
+    run: RunRecord,
+    reverted: bool,
+}
+
+impl Ledger {
+    /// 行の順（書いた順）に読む。読めない行（書きかけを含む）は飛ばす。
+    fn read(text: &str) -> Self {
+        let mut ledger = Self::default();
+        for line in text.lines() {
+            let Ok(line) = serde_json::from_str::<OutcomeLine>(line) else {
+                continue;
+            };
+            match line {
+                OutcomeLine::Run {
+                    at,
+                    project,
+                    track,
+                    run,
+                    ..
+                } => {
+                    let key = (track, run.session.clone());
+                    match ledger.entries.get_mut(&key) {
+                        Some(entry) => {
+                            entry.at = at;
+                            entry.project = project;
+                            entry.run = *run;
+                        }
+                        None => {
+                            let reverted = ledger.carried.remove(&key);
+                            ledger
+                                .sessions
+                                .entry(key.0.clone())
+                                .or_default()
+                                .push(key.1.clone());
+                            ledger.order.push(key.clone());
+                            ledger.entries.insert(
+                                key,
+                                LedgerEntry {
+                                    at,
+                                    project,
+                                    run: *run,
+                                    reverted,
+                                },
+                            );
+                        }
+                    }
+                }
+                OutcomeLine::Reopened { track, .. } => {
+                    for session in ledger.sessions.get(&track).into_iter().flatten() {
+                        let key = (track.clone(), session.clone());
+                        if let Some(entry) = ledger.entries.get_mut(&key)
+                            && entry.run.outcome == RunOutcome::Adopted
+                        {
+                            entry.reverted = true;
+                        }
+                    }
+                }
+                OutcomeLine::Kept { reverted, .. } => {
+                    for run in reverted {
+                        let key = (run.track, run.session);
+                        match ledger.entries.get_mut(&key) {
+                            Some(entry) => entry.reverted = true,
+                            None => {
+                                ledger.carried.insert(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ledger
+    }
+
+    /// 差し戻しになった組（行を読んでいない引き継ぎの分も）。
+    fn reverted(&self) -> Vec<RevertedRun> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.reverted)
+            .map(|(key, _)| key)
+            .chain(self.carried.iter())
+            .map(|(track, session)| RevertedRun {
+                track: track.clone(),
+                session: session.clone(),
+            })
+            .collect()
+    }
+}
+
+/// 台帳の中身から、種類 × 実行役ごとの実績表を作る（#247 の③）。読めない行は飛ばす。
+///
+/// - 数える単位は（Track, セッション）。同じ組がもう一度決着したら、新しい行で数える。
+/// - 採用で決着したあとに Track が Done から戻されたら、その組は「差し戻し」。あとでもう一度採用されても
+///   差し戻しのまま数える（1回で受け入れられたかを見るため）。新しい決着が取りやめか失敗なら、そちらで
+///   数える。切り詰めで捨てた行の差し戻しは、一覧（`kept`）の `reverted` から引き継ぐ。
+/// - 中央値は、結果を問わずその行の組すべての費用と所要時間。2つ以上の Track に紐づくセッションは、
+///   それぞれの Track の行に全額が入っているので、その値で数える。
+/// - 並びは種類の名前順、同じ種類の中は件数の多い順。
+pub(crate) fn tally(text: &str, filter: &TallyFilter) -> Vec<RunTally> {
+    let ledger = Ledger::read(text);
+    type Group = (String, Option<String>, Option<String>, Option<Effort>);
+    let mut groups: Vec<(Group, Vec<&LedgerEntry>)> = Vec::new();
+    for key in &ledger.order {
+        let entry = &ledger.entries[key];
+        if filter.project.as_ref().is_some_and(|p| *p != entry.project)
+            || filter.since.is_some_and(|since| entry.at < since)
+            || filter.until.is_some_and(|until| entry.at >= until)
+        {
+            continue;
+        }
+        let run = &entry.run;
+        let group = (
+            run.kind.clone(),
+            run.executor.clone(),
+            run.model.clone(),
+            run.effort,
+        );
+        match groups.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, members)) => members.push(entry),
+            None => groups.push((group, vec![entry])),
+        }
+    }
+
+    let mut rows: Vec<RunTally> = groups
+        .into_iter()
+        .map(|((kind, executor, model, effort), members)| {
+            let mut row = RunTally {
+                kind,
+                executor,
+                model,
+                effort,
+                runs: 0,
+                adopted: 0,
+                reverted: 0,
+                abandoned: 0,
+                failed: 0,
+                median_cost_micro_usd: median(members.iter().map(|e| e.run.cost_micro_usd)),
+                median_active_ms: median(members.iter().map(|e| e.run.active_ms)),
+                thin: false,
+            };
+            for entry in &members {
+                row.runs += 1;
+                match entry.run.outcome {
+                    RunOutcome::Failed => row.failed += 1,
+                    RunOutcome::Abandoned => row.abandoned += 1,
+                    RunOutcome::Adopted if entry.reverted => row.reverted += 1,
+                    RunOutcome::Adopted => row.adopted += 1,
+                }
+            }
+            row.thin = row.runs < THIN_RUNS;
+            row
+        })
+        .collect();
+    rows.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.runs.cmp(&a.runs)));
+    rows
+}
+
+/// 中央値（数が偶数なら真ん中の2つの平均を切り捨て）。空なら 0。
+fn median<T>(values: impl Iterator<Item = T>) -> T
+where
+    T: Copy
+        + Ord
+        + Default
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Div<Output = T>
+        + From<u8>,
+{
+    let mut values: Vec<T> = values.collect();
+    if values.is_empty() {
+        return T::default();
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        let (low, high) = (values[mid - 1], values[mid]);
+        low + (high - low) / T::from(2)
+    }
+}
+
+impl Service {
+    /// 実績の台帳から、種類 × 実行役ごとの実績表を作る（#247 の③）。GET の口と CLI はこれを使う。
+    /// ファイルを同期で読んで数える（4 MiB まで）ので、非同期の口からは `spawn_blocking` で呼ぶ。
+    pub fn run_outcome_tally(&self, filter: &TallyFilter) -> std::io::Result<RunTallyReport> {
+        // ファイルの場所だけ借りる。読むあいだは台帳を止めない（足す行は書きかけなら読み飛ばし、
+        // 切り詰めは置き換えで書くので、読むのは前か後のどちらかの中身になる）。
+        let Some(file) = lock(&self.run_outcomes).file.clone() else {
+            return Ok(RunTallyReport {
+                recording: false,
+                rows: Vec::new(),
+            });
+        };
+        let rows = match std::fs::read(&file) {
+            Ok(bytes) => tally(&String::from_utf8_lossy(&bytes), filter),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(RunTallyReport {
+            recording: true,
+            rows,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -738,7 +1096,10 @@ mod tests {
                 effort: None,
                 permission_mode: None,
                 settings_hash: Some("0123".into()),
+                model_source: Some(ModelSource::Track),
                 launches: 1,
+                launched_at: Some(stamp(1)),
+                harness_version: Some("2.1.40".into()),
                 harness: vec![],
                 cost_micro_usd: 10,
                 input_tokens: 1,
@@ -754,6 +1115,185 @@ mod tests {
     }
 
     #[test]
+    fn the_tally_counts_by_kind_and_executor_with_reverts_and_medians() {
+        // 種類・セッション・結果・費用・時間・時刻を変えた行。
+        let run = |track: &str, session: &str, kind: &str, model: &str, outcome, cost, at| {
+            let OutcomeLine::Run {
+                v,
+                project,
+                mut run,
+                ..
+            } = run_line(track)
+            else {
+                unreachable!()
+            };
+            run.session = SessionId(session.into());
+            run.kind = kind.into();
+            run.model = Some(model.into());
+            run.outcome = outcome;
+            run.cost_micro_usd = cost;
+            run.active_ms = cost as u64 * 10;
+            serde_json::to_string(&OutcomeLine::Run {
+                v,
+                at: stamp(at),
+                project,
+                track: TrackId(track.into()),
+                run,
+            })
+            .unwrap()
+        };
+        let reopen = |track: &str, at| {
+            serde_json::to_string(&OutcomeLine::Reopened {
+                v: VERSION,
+                at: stamp(at),
+                project: ProjectId("p".into()),
+                track: TrackId(track.into()),
+            })
+            .unwrap()
+        };
+        use RunOutcome::*;
+        let text = [
+            run("t1", "a", "implement", "opus", Adopted, 100, 10),
+            run("t2", "b", "implement", "opus", Abandoned, 300, 11),
+            run("t3", "c", "implement", "opus", Failed, 200, 12),
+            // 採用のあとに戻され、もう一度採用されても差し戻し。
+            run("t4", "d", "implement", "opus", Adopted, 400, 13),
+            reopen("t4", 14),
+            run("t4", "d", "implement", "opus", Adopted, 500, 15),
+            // 戻されたあとの決着が取りやめなら取りやめ。
+            run("t5", "e", "implement", "opus", Adopted, 50, 16),
+            reopen("t5", 17),
+            run("t5", "e", "implement", "opus", Abandoned, 60, 18),
+            // 戻されたが決着し直していない。
+            run("t6", "f", "implement", "opus", Adopted, 70, 19),
+            reopen("t6", 20),
+            // 別の実行役と別の種類。読めない行は飛ばす。
+            run("t7", "g", "implement", "sonnet", Adopted, 10, 21),
+            "{not json".into(),
+            run("t8", "h", "docs", "opus", Adopted, 5, 22),
+        ]
+        .join("\n");
+
+        let rows = tally(&text, &TallyFilter::default());
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| (r.kind.as_str(), r.model.as_deref(), r.runs, r.thin))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("docs", Some("opus"), 1, true),
+                ("implement", Some("opus"), 6, false),
+                ("implement", Some("sonnet"), 1, true),
+            ]
+        );
+        let opus = &rows[1];
+        assert_eq!(
+            (opus.adopted, opus.reverted, opus.abandoned, opus.failed),
+            (1, 2, 2, 1)
+        );
+        // 費用は 100・300・200・500・60・70 → 並べて 60・70・100・200・300・500 の真ん中の2つ。
+        assert_eq!(opus.median_cost_micro_usd, 150);
+        assert_eq!(opus.median_active_ms, 1500);
+        assert_eq!(rows[0].median_cost_micro_usd, 5);
+
+        // 時刻は最後の決着で見る。since は含み、until は含まない（t4 の最後の決着は 15、t7 は 21）。
+        let window = TallyFilter {
+            since: Some(stamp(15)),
+            until: Some(stamp(21)),
+            ..TallyFilter::default()
+        };
+        let counts: Vec<_> = tally(&text, &window)
+            .iter()
+            .map(|r| (r.kind.clone(), r.model.clone(), r.runs))
+            .collect();
+        assert_eq!(
+            counts,
+            [("implement".to_string(), Some("opus".to_string()), 3)]
+        );
+        let other = TallyFilter {
+            project: Some(ProjectId("q".into())),
+            ..TallyFilter::default()
+        };
+        assert!(tally(&text, &other).is_empty());
+        assert!(tally("", &TallyFilter::default()).is_empty());
+    }
+
+    #[test]
+    fn the_tally_splits_projects_and_executors_and_keeps_reverts_across_a_trim() {
+        let line = |track: &str, session: &str, project: &str, executor: Option<&str>| {
+            let OutcomeLine::Run { v, at, mut run, .. } = run_line(track) else {
+                unreachable!()
+            };
+            run.session = SessionId(session.into());
+            run.executor = executor.map(str::to_owned);
+            serde_json::to_string(&OutcomeLine::Run {
+                v,
+                at,
+                project: ProjectId(project.into()),
+                track: TrackId(track.into()),
+                run,
+            })
+            .unwrap()
+        };
+        let reopen = |track: &str| {
+            serde_json::to_string(&OutcomeLine::Reopened {
+                v: VERSION,
+                at: stamp(2),
+                project: ProjectId("p".into()),
+                track: TrackId(track.into()),
+            })
+            .unwrap()
+        };
+        let text = [
+            // 2つのセッションの Track を戻すと、どちらも差し戻し。
+            line("t1", "a", "p", Some("claude_code")),
+            line("t1", "b", "p", Some("claude_code")),
+            reopen("t1"),
+            // 実行役の分からない古い行は別の行にまとまる。別の企画の行もある。
+            line("t2", "c", "p", None),
+            line("t3", "d", "q", Some("claude_code")),
+            // 書きかけで止まった最後の行は飛ばす。
+            r#"{"type":"run","v":1,"#.to_string(),
+        ]
+        .join("\n");
+        let only_p = TallyFilter {
+            project: Some(ProjectId("p".into())),
+            ..TallyFilter::default()
+        };
+        let rows = tally(&text, &only_p);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| (r.executor.as_deref(), r.runs, r.adopted, r.reverted))
+            .collect();
+        assert_eq!(shape, [(Some("claude_code"), 2, 0, 2), (None, 1, 1, 0)]);
+        assert_eq!(tally(&text, &TallyFilter::default())[0].runs, 3);
+
+        // 切り詰めで戻しの前の行を捨てても、一覧の reverted から差し戻しを引き継ぐ。
+        let mut reverted = Ledger::read(&text).reverted();
+        reverted.sort_by(|a, b| a.session.0.cmp(&b.session.0));
+        assert_eq!(
+            reverted
+                .iter()
+                .map(|r| r.session.0.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let kept = serde_json::to_string(&OutcomeLine::Kept {
+            v: VERSION,
+            at: stamp(3),
+            settled: vec![TrackId("t1".into())],
+            reverted,
+        })
+        .unwrap();
+        let after_trim = [kept, line("t1", "a", "p", Some("claude_code"))].join("\n");
+        let rows = tally(&after_trim, &TallyFilter::default());
+        assert_eq!((rows[0].runs, rows[0].adopted, rows[0].reverted), (1, 0, 1));
+        // 読んでいない引き継ぎの分も、次の切り詰めに残る。
+        assert_eq!(Ledger::read(&after_trim).reverted().len(), 2);
+    }
+
+    #[test]
     fn a_run_line_is_flat_and_reads_back() {
         let line = run_line("t1");
         let text = serde_json::to_string(&line).unwrap();
@@ -761,6 +1301,24 @@ mod tests {
         assert!(text.contains(r#""session":"s""#), "{text}");
         assert!(text.contains(r#""outcome":"adopted""#), "{text}");
         assert_eq!(serde_json::from_str::<OutcomeLine>(&text).unwrap(), line);
+        // 後の版が足した、この版の知らない層でも、行ごと捨てずに層だけ持たない扱いで読む（#613）。
+        let later = text.replace(r#""model_source":"track""#, r#""model_source":"later""#);
+        assert_ne!(later, text);
+        let OutcomeLine::Run { run, .. } = serde_json::from_str::<OutcomeLine>(&later).unwrap()
+        else {
+            panic!("{later}");
+        };
+        assert_eq!(run.model_source, None);
+        // 最後の起動の時刻と CLI の版を残す前の行も読める（#225 の③）。
+        let mut older: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let fields = older.as_object_mut().unwrap();
+        assert!(fields.remove("launched_at").is_some());
+        assert_eq!(fields.remove("harness_version"), Some("2.1.40".into()));
+        let OutcomeLine::Run { run, .. } = serde_json::from_value::<OutcomeLine>(older).unwrap()
+        else {
+            panic!("{text}");
+        };
+        assert_eq!((run.launched_at, run.harness_version), (None, None));
     }
 
     #[test]
@@ -859,12 +1417,49 @@ mod tests {
         );
         assert_eq!(track_outcome(&track, prs(2, 1, 1)), RunOutcome::Adopted);
 
-        assert_eq!(kind_of(&track), UNKNOWN_KIND);
+        let state = StoredState::default();
+        assert_eq!(kind_of(&track, &state), UNKNOWN_KIND);
         track.tags = vec![
             Tag("area:x".into()),
             Tag("kind: ".into()),
+            Tag("kind:other".into()),
             Tag("kind:research".into()),
         ];
-        assert_eq!(kind_of(&track), "research");
+        assert_eq!(kind_of(&track, &state), "research");
+        track.tags = vec![Tag(" Kind: Review ".into())];
+        assert_eq!(kind_of(&track, &state), "review", "表記の違いは問わない");
+
+        // Track にタグがなければ、つないだ Issue のラベルを読む。Track のタグが先。
+        let repo = RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        };
+        let state = StoredState {
+            works: vec![WorkSummary {
+                work: WorkRef {
+                    project: ProjectId("p".into()),
+                    repo: repo.clone(),
+                    issue: IssueNumber(5),
+                },
+                title: "t".into(),
+                column: Column::Todo,
+                priority: None,
+                tags: vec![Tag("kind:docs".into())],
+                pr: None,
+                updated_at: None,
+                outside_author: None,
+                triage: None,
+            }],
+            ..StoredState::default()
+        };
+        track.tags = Vec::new();
+        assert_eq!(kind_of(&track, &state), UNKNOWN_KIND, "つないでいない");
+        track.links = vec![TrackLink {
+            item: TrackItem::Issue(GitHubItem::new(repo, IssueNumber(5))),
+            origin: LinkOrigin::Manual,
+        }];
+        assert_eq!(kind_of(&track, &state), "docs");
+        track.tags = vec![Tag("kind:implement".into())];
+        assert_eq!(kind_of(&track, &state), "implement");
     }
 }

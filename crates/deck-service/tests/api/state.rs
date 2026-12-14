@@ -190,6 +190,52 @@ async fn leptos_web_is_served_under_web_next_to_the_egui_one() {
 }
 
 #[tokio::test]
+async fn root_redirects_to_web_when_only_the_leptos_web_is_served() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("web")).unwrap();
+    std::fs::write(dir.path().join("web/index.html"), "leptos").unwrap();
+    let app = router_with_web(h.service.clone(), Some(dir.path().into()));
+    let call = |method: &'static str, path: &'static str| {
+        let app = app.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // 根に画面がなければ、`https://<名前>/` だけで開けるよう `/web/` へ移す（#627）。
+    for method in ["GET", "HEAD"] {
+        let root = call(method, "/").await;
+        assert_eq!(root.status(), 307, "{method}");
+        assert_eq!(root.headers()[header::LOCATION], "/web/", "{method}");
+    }
+    assert_eq!(bytes(call("GET", "/web/").await).await, b"leptos");
+    // `/` 以外の見つからないパスは今までどおり 404。
+    assert_eq!(call("GET", "/nothing").await.status(), 404);
+    assert_eq!(call("POST", "/").await.status(), 404);
+}
+
+#[tokio::test]
+async fn root_is_not_redirected_without_a_web_folder() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let app = router_with_web(h.service.clone(), Some(dir.path().into()));
+    let root = app
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root.status(), 404);
+}
+
+#[tokio::test]
 async fn web_files_are_served_next_to_the_api() {
     let h = harness();
     let dir = tempfile::tempdir().unwrap();

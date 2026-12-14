@@ -870,6 +870,10 @@ public enum ApiErrorHint: String, Codable, Sendable, Equatable, Hashable {
 	/// 今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、
 	/// チェックポイントへ戻している途中 など）。
 	case retryLater = "retry_later"
+	/// 戻し方のない戻せない判断（[`crate::AttentionItem::lacks_rollback`]）なので、進める答え（選択肢を
+	/// 選ぶこと）は受け付けない（#268③）。取り下げる（dismiss）と、戻し方を付けて聞き直すよう
+	/// エージェントに返す。
+	case rollbackNeeded = "rollback_needed"
 }
 
 /// 失敗の応答。
@@ -4257,6 +4261,23 @@ public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、
+/// 手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。
+public enum ModelSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 起動の要求か、そのセッションに保存した設定。
+	case request
+	/// 紐づけた Track のモデル。
+	case track
+	/// 企画の設定。
+	case project
+	/// fork した元のセッションのモデル。
+	case parent
+	/// 企画が選んだハーネスの `work_model`。
+	case harness
+	/// 役割の既定。
+	case roleDefault = "role_default"
+}
+
 /// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
 /// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
 /// 中身は持たない。
@@ -4272,14 +4293,18 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	public let settings_hash: String
 	/// この設定で起動した時刻。
 	public let at: Date
+	/// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
+	/// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
+	public let model_source: ModelSource?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
 		self.permission_mode = permission_mode
 		self.settings_hash = settings_hash
 		self.at = at
+		self.model_source = model_source
 	}
 }
 
@@ -4858,12 +4883,17 @@ public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
 	public let click: String?
 	/// 判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。
 	public let delay_secs: UInt32
+	/// 答えのない重い判断待ち（リスクの段階が高いか戻せないもの）を知らせ直すまでの分（#237）。前の
+	/// 知らせ（開いたとき、または前の知らせ直し）から数える。
+	public let renotify_after_minutes: UInt32
+	/// 1件の判断待ちを知らせ直す回数の上限（#237）。0 なら知らせ直さない。
+	public let renotify_max: UInt32
 	/// 画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。
 	public let changed_on_screen: Bool
 	/// サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。
 	public let last: NotificationAttempt?
 
-	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
+	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, renotify_after_minutes: UInt32, renotify_max: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
 		self.enabled = enabled
 		self.server = server
 		self.topic = topic
@@ -4871,6 +4901,8 @@ public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
 		self.detail = detail
 		self.click = click
 		self.delay_secs = delay_secs
+		self.renotify_after_minutes = renotify_after_minutes
+		self.renotify_max = renotify_max
 		self.changed_on_screen = changed_on_screen
 		self.last = last
 	}
@@ -5652,6 +5684,77 @@ public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 実績表の絞り込み（`GET /v2/run-tally` のクエリ）。どれも省けば台帳のすべて。
+public struct RunTallyQuery: Codable, Sendable, Equatable, Hashable {
+	/// この企画の Track だけ。
+	public let project: ProjectId?
+	/// 最後の決着がこの時刻以後（含む）のものだけ。
+	public let since: Date?
+	/// 最後の決着がこの時刻より前（含まない）のものだけ。
+	public let until: Date?
+
+	public init(project: ProjectId?, since: Date?, until: Date?) {
+		self.project = project
+		self.since = since
+		self.until = until
+	}
+}
+
+/// 実績表の1行（仕事の種類 × 実行役）。
+public struct RunTallyRow: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類（`implement`・`research`・`review`・`optimize`・`docs` か `unknown`）。
+	public let kind: String
+	/// 実行役の名前。起動の記録がない古いセッションは省く。
+	public let executor: String?
+	public let model: String?
+	public let effort: Effort?
+	/// 数えた（Track, セッション）の数。
+	public let runs: UInt32
+	/// 採用（一度も差し戻されずに採用のまま）。
+	public let adopted: UInt32
+	/// 差し戻し（採用で決着したあとに Done から戻された）。
+	public let reverted: UInt32
+	/// 取りやめ。
+	public let abandoned: UInt32
+	/// 失敗（セッションがエラーで終わった）。
+	public let failed: UInt32
+	/// 費用（100万分の1ドル）の中央値。
+	public let median_cost_micro_usd: Int64
+	/// 人を待った長さを除いた所要時間（ミリ秒）の中央値。
+	public let median_active_ms: Int64
+	/// 件数が [`RUN_TALLY_THIN_RUNS`] より少ない。
+	public let thin: Bool
+
+	public init(kind: String, executor: String?, model: String?, effort: Effort?, runs: UInt32, adopted: UInt32, reverted: UInt32, abandoned: UInt32, failed: UInt32, median_cost_micro_usd: Int64, median_active_ms: Int64, thin: Bool) {
+		self.kind = kind
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.runs = runs
+		self.adopted = adopted
+		self.reverted = reverted
+		self.abandoned = abandoned
+		self.failed = failed
+		self.median_cost_micro_usd = median_cost_micro_usd
+		self.median_active_ms = median_active_ms
+		self.thin = thin
+	}
+}
+
+/// 実績表（`GET /v2/run-tally` の応答）。
+public struct RunTallyTable: Codable, Sendable, Equatable, Hashable {
+	/// 台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、
+	/// 「まだ実績がない」とは限らない）。
+	public let recording: Bool
+	/// 種類 × 実行役ごとの行。件数の少ない行も入る。
+	public let rows: [RunTallyRow]
+
+	public init(recording: Bool, rows: [RunTallyRow]) {
+		self.recording = recording
+		self.rows = rows
+	}
+}
+
 /// `POST /v2/projects/{project}/vault/doc`：書類を保存する。
 /// 
 /// `version` が今の版と違えば上書きせず `conflict`。ただし今の中身が `text` と同じなら（再送）、そのまま
@@ -5852,8 +5955,12 @@ public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hash
 	public let click: String?
 	/// 0〜3600。
 	public let delay_secs: UInt32?
+	/// [`RENOTIFY_AFTER_MINUTES_MIN`]〜[`RENOTIFY_AFTER_MINUTES_MAX`]。
+	public let renotify_after_minutes: UInt32?
+	/// 0〜[`RENOTIFY_MAX_LIMIT`]。0 で知らせ直さない。
+	public let renotify_max: UInt32?
 
-	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?) {
+	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?, renotify_after_minutes: UInt32?, renotify_max: UInt32?) {
 		self.reset = reset
 		self.enabled = enabled
 		self.server = server
@@ -5861,6 +5968,8 @@ public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hash
 		self.detail = detail
 		self.click = click
 		self.delay_secs = delay_secs
+		self.renotify_after_minutes = renotify_after_minutes
+		self.renotify_max = renotify_max
 	}
 }
 

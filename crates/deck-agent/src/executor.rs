@@ -28,6 +28,10 @@ pub trait Executor: Send + Sync + fmt::Debug {
     fn args(&self, spec: &LaunchSpec) -> Result<Vec<String>, AgentError>;
     /// 起動するプロセスに足す環境変数。別の端末で動かすときも付ける。
     fn launch_env(&self) -> &'static [(&'static str, &'static str)];
+    /// CLI の版を聞く引数（#225 の③）。聞けない実行役は `None`（版は読まず「不明」のまま）。
+    fn version_args(&self) -> Option<&'static [&'static str]> {
+        None
+    }
     /// 実行役自身のトレース（OpenTelemetry）を `export` へ送らせる環境変数。送らせられない実行役は `None`。
     fn trace_env(
         &self,
@@ -57,6 +61,9 @@ pub trait ExecutorSession: Send {
     fn busy(&self) -> bool;
     /// Deck が終わらせようとしている。このあとシグナルで終わっても失敗にしない。
     fn set_closing(&mut self);
+    /// 起動する前に読んだ CLI の版（#225 の③）。[`ExecutorSession::started`] より先に呼ぶ。CLI が
+    /// 自分で知らせる版があれば、届いたときにそちらで置き換えてよい。
+    fn note_cli_version(&mut self, _version: String) {}
     /// 起動した直後に1回呼ぶ。
     fn started(&mut self, now: Timestamp) -> SessionOutput;
     /// 発言を送る。返す値は (作業中だったので後で処理される, 出力)。
@@ -116,6 +123,10 @@ impl Executor for ClaudeCodeExecutor {
         "claude"
     }
 
+    fn version_args(&self) -> Option<&'static [&'static str]> {
+        Some(&["--version"])
+    }
+
     fn args(&self, spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
         crate::claude_args(spec)
     }
@@ -146,6 +157,11 @@ impl Executor for ClaudeCodeExecutor {
 impl ExecutorSession for Machine {
     fn snapshot(&self) -> AgentSession {
         Machine::snapshot(self)
+    }
+
+    /// `init` の `claude_code_version` が届いたら、そちらで置き換わる。
+    fn note_cli_version(&mut self, version: String) {
+        Machine::note_cli_version(self, version);
     }
 
     fn exit_code(&self) -> Option<Option<i32>> {

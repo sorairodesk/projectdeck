@@ -49,6 +49,23 @@ public enum Sample {
     }
 
     /// 看板のカード。キューに入れられる PR を持つものと、Muse が提案したもの（#464）を置く。
+    /// 見本の費用の台帳（直近7日）。最初の Track に $3.42、Deck 全体で $12.80。
+    public static func costLedger(tracks: [TrackCard], now: Date) -> CostLedger {
+        func tally(_ micro: Int64, turns: UInt32, sessions: UInt32) -> CostTally {
+            CostTally(
+                cost_micro_usd: micro, input_tokens: micro / 4, output_tokens: micro / 40,
+                cache_read_tokens: micro * 2, turns: turns, sessions: sessions)
+        }
+        let rows = tracks.prefix(1).map { card in
+            CostLedgerRow(
+                kind: .track, label: card.track.title, project: card.track.project, track: card.track.id,
+                role: nil, model: nil, tally: tally(3_420_000, turns: 6, sessions: 2))
+        }
+        return CostLedger(
+            generated_at: now, since: now.addingTimeInterval(-7 * 86_400), until: now,
+            total: tally(12_800_000, turns: 21, sessions: 5), by_project: [], by_track: rows, by_executor: [])
+    }
+
     public static func tracks(now: Date) -> [TrackCard] {
         let repo = RepoRef(owner: "sample", name: "bike-notes")
         let track = Track(
@@ -153,12 +170,19 @@ public enum Sample {
                     request_id: "req-1", tool_name: "Bash", tool_use_id: "toolu-3", block_id: "toolu-3",
                     input_preview: "{\"command\":\"cargo run -p inventory -- import ~/samples/stock.csv --apply\"}",
                     truncation: nil, blocked_path: "~/samples/stock.csv"),
-                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: ReversalPlan(
+                    reversibility: .irreversible, how: "取り込んだ行は自動では消えない。おかしければ在庫の表を手で直す", until: nil),
+                display: nil),
             AttentionItem(
                 id: "a-photo", kind: .decision, status: .open, ask: "写真の保存先はどちらにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: 0,
                 work: ref("plant-log", 14), session: "s-photo", permission: nil, answer: nil,
-                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: ReversalPlan(
+                    reversibility: .windowed, how: "設定で保存先を戻し、移した写真を元のフォルダに戻す",
+                    until: now.addingTimeInterval(3 * 86_400)),
+                display: nil),
             AttentionItem(
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
@@ -370,6 +394,10 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         }
         if isGet, parts.count == 4, parts[1] == "projects", parts[3] == "threads" {
             return (200, try encoder.encode(ThreadListPage(project: parts[2], threads: [])))
+        }
+        // 作業の詳細の「費用（直近7日）」。見本では最初の Track だけが動いたことにする。
+        if isGet, parts == ["v2", "cost-ledger"] {
+            return (200, try encoder.encode(Sample.costLedger(tracks: snapshot.tracks ?? [], now: now)))
         }
         if isGet, parts == ["v2", "timeline"] {
             return (200, try encoder.encode(TimelinePage(entries: Sample.timeline(now: now), has_more: false)))

@@ -16,6 +16,11 @@
 //! （`rollback_until_minutes`）を付けられる（#268）。付けたものは判断待ちの `reversal` に入れ、欠け
 //! （期限つき・戻せないのに戻し方がない、など）があれば質問を開かずに断る。`reversible: false` だけの
 //! 質問も、戻せない判断として戻し方を求める。
+//!
+//! 人に出す前に、判断の材料の欠けを確かめる（#226）。選択肢があるのに推す選択肢（`recommended`）が
+//! ない問いと、戻せない判断なのに期限（`deadline_minutes`）を決めていない問いは、足す欄を名指しした
+//! エラーで差し戻し、journal に出し手と欠けた欄の名前を1行出す（値は出さない）。前提（`premise`）の
+//! ない問いは差し戻さずに開き、応答の `note` で前提がないと伝える。
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -304,6 +309,43 @@ fn impacts_section(
     Ok(Some(section))
 }
 
+/// 人に出す前に足りない判断の材料（#226）。欠けた欄の名前と、足してほしいことの組を、欠けた順に返す。
+/// - 選択肢があるのに、推す選択肢（`recommended`）がない。
+/// - 戻せない判断（`reversibility: irreversible`、`reversible: false`）なのに、期限
+///   （`deadline_minutes`）を決めていない（省いたときの24時間の既定では足りないとする）。
+///
+/// 期限は渡したかどうかを見る。判断待ちには既定の期限が入るので、集計の材料不足（`packet_gaps` の
+/// 期限なし）は、保存した判断待ちの期限だけを見る別の数え方になる。
+fn missing_material(
+    options: &[String],
+    recommended: Option<u32>,
+    irreversible: bool,
+    deadline_minutes: Option<u32>,
+) -> Vec<(&'static str, &'static str)> {
+    let mut missing = Vec::new();
+    if !options.is_empty() && recommended.is_none() {
+        missing.push((
+            "recommended",
+            "options を渡すときは、推す選択肢を recommended（options の添字）で付ける",
+        ));
+    }
+    if irreversible && deadline_minutes.is_none() {
+        missing.push((
+            "deadline_minutes",
+            "戻せない判断（reversibility: irreversible、reversible: false）には、いつまでに決めてほしいかを deadline_minutes で付ける",
+        ));
+    }
+    missing
+}
+
+/// 開いた質問の応答に添える注記（#226）。前提（`premise`）のない問いは差し戻さずに開き、そう伝える。
+/// 開いている同じ問いを返すとき（繰り返し呼んだとき）も同じ注記を添える。
+pub(super) fn ask_note(ask: &Ask) -> Option<&'static str> {
+    ask.premise.is_none().then_some(
+        "前提（premise）がない。判断の根拠になるコミットや書類の版があれば、次から premise に key=value の形で付ける",
+    )
+}
+
 /// 確かめた質問。期限と既定は、省いたところに既定を入れたもの。
 pub(super) struct Ask {
     pub question: String,
@@ -325,7 +367,8 @@ pub(super) struct Ask {
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
-pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> {
+/// `asker` は差し戻しを journal に出すときの出し手（`dot <ID>`・`クラウド <Track の ID>`）。
+pub(super) fn parse_ask(input: &Value, now: Timestamp, asker: &str) -> Result<Ask, ApiError> {
     let args: AskArgs = AskArgs::deserialize(input)
         .map_err(|error| invalid(format!("引数が正しくない: {error}")))?;
     let question = args.question.trim().to_string();
@@ -378,6 +421,35 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
         true => AttentionKind::Question,
         false => AttentionKind::Decision,
     };
+    let reversal = parse_reversal(
+        args.reversible,
+        args.reversibility,
+        args.rollback,
+        args.rollback_until_minutes,
+        now,
+    )?;
+    // 判断の材料の欠けは、人に出す前に差し戻す（#226）。期限や既定の確かめより先に見て、欠けた欄を
+    // まとめて名指しする。
+    let irreversible = reversal.as_ref().is_some_and(ReversalPlan::is_irreversible);
+    let missing = missing_material(
+        &options,
+        args.recommended,
+        irreversible,
+        args.deadline_minutes,
+    );
+    if !missing.is_empty() {
+        let fields: Vec<&str> = missing.iter().map(|(field, _)| *field).collect();
+        eprintln!(
+            "deck-service: ask_user を差し戻した（{asker}）: 欠けた欄 {}",
+            fields.join(",")
+        );
+        let asks: Vec<&str> = missing.iter().map(|(_, ask)| *ask).collect();
+        return Err(invalid(format!(
+            "判断の材料が足りないので出さなかった（{}）: {}。足して出し直す",
+            fields.join("・"),
+            asks.join("。")
+        )));
+    }
     let (deadline, on_timeout) = ask_timeout(
         args.deadline_minutes,
         args.on_timeout,
@@ -389,13 +461,14 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
         Some(id) if id.is_empty() => return Err(invalid("replaces が空")),
         other => other.map(AttentionId),
     };
-    let reversal = parse_reversal(
-        args.reversible,
-        args.reversibility,
-        args.rollback,
-        args.rollback_until_minutes,
-        now,
-    )?;
+    // 戻せない判断を、期限で推す案に進めて通さない（#268③）。期限で閉じたいなら hold か cancel にする。
+    if on_timeout == TimeoutDefault::Proceed
+        && reversal.as_ref().is_some_and(ReversalPlan::is_irreversible)
+    {
+        return Err(invalid(
+            "戻せない判断（reversibility: irreversible、reversible: false）に on_timeout: proceed は付けられない。期限に答えがなければ hold（待つ）か cancel（やめる）にする",
+        ));
+    }
     Ok(Ask {
         question,
         options,
@@ -497,12 +570,20 @@ pub(super) fn prepare_ask(
 }
 
 /// `ask_user` の応答。失効させた質問があれば `superseded` にその ID を入れる。
-pub(super) fn asked_reply(id: &AttentionId, superseded: &[AttentionId], message: &str) -> Value {
+pub(super) fn asked_reply(
+    id: &AttentionId,
+    superseded: &[AttentionId],
+    message: &str,
+    note: Option<&str>,
+) -> Value {
     let mut reply = json!({
         "status": "asked",
         "attention": id,
         "message": message,
     });
+    if let Some(note) = note {
+        reply["note"] = note.into();
+    }
     if !superseded.is_empty() {
         reply["superseded"] = json!(superseded);
         reply["superseded_note"] =
@@ -519,7 +600,8 @@ impl Service {
         input: &Value,
     ) -> Result<Value, ApiError> {
         let now = self.clock.now();
-        let ask = parse_ask(input, now)?;
+        let ask = parse_ask(input, now, &format!("dot {}", coordinator.0))?;
+        let note = ask_note(&ask);
         let mut inner = lock(&self.inner);
         let mine = |id: &AttentionId| asker(id).as_ref() == Some(coordinator);
         let Prepared {
@@ -596,6 +678,7 @@ impl Service {
             &id,
             &superseded,
             "利用者の判断待ちに出した。答えはあとでこの会話に「Deck からの答えの知らせ」として届く。同じ質問を繰り返し呼ばない。",
+            note,
         ))
     }
 
@@ -678,6 +761,9 @@ impl Service {
                 Some(AttentionResolution::Expired) => {
                     super::attention_timeout::TIMEOUT_CANCEL_REASON.into()
                 }
+                _ if super::attention_timeout::refuses_proceeding(item) => {
+                    super::attention_timeout::ROLLBACK_REASK.into()
+                }
                 _ => "利用者は答えずに閉じました。必要なら、会話で改めて聞いてください。".into(),
             },
             Some(AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_)) => return,
@@ -702,5 +788,120 @@ impl Service {
             ),
         };
         self.queue_dot_result(runtime, &coordinator, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> Timestamp {
+        Timestamp::from_unix_secs(1_796_000_000).unwrap()
+    }
+
+    fn refused(input: Value) -> String {
+        match parse_ask(&input, now(), "dot d1") {
+            Ok(_) => panic!("差し戻すはず: {input}"),
+            Err(error) => error.message,
+        }
+    }
+
+    /// 選択肢があるのに推す選択肢がない問いは、足す欄を名指しして差し戻す（#226）。
+    #[test]
+    fn a_decision_without_a_recommendation_is_sent_back() {
+        let message = refused(json!({ "question": "どちら？", "options": ["A", "B"] }));
+        assert!(message.contains("recommended"), "{message}");
+        let ask = parse_ask(
+            &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 1 }),
+            now(),
+            "dot d1",
+        )
+        .unwrap();
+        assert_eq!(ask.kind, AttentionKind::Decision);
+    }
+
+    /// 戻せない判断で期限を決めていない問いは差し戻す。`reversible: false` も戻せない判断に入る。
+    #[test]
+    fn an_irreversible_ask_without_a_deadline_is_sent_back() {
+        for mark in [
+            json!({ "reversibility": "irreversible" }),
+            json!({ "reversible": false }),
+        ] {
+            let mut input = json!({
+                "question": "送りますか", "options": ["送る", "送らない"], "recommended": 1,
+                "rollback": "訂正を送る",
+            });
+            for (key, value) in mark.as_object().unwrap() {
+                input[key] = value.clone();
+            }
+            let message = refused(input.clone());
+            assert!(message.contains("deadline_minutes"), "{message}");
+            assert!(!message.contains("recommended"), "{message}");
+            input["deadline_minutes"] = 60.into();
+            let ask = parse_ask(&input, now(), "dot d1").unwrap();
+            assert_eq!(ask.risk, Some(RiskTier::Irreversible));
+        }
+        // 推しも期限もなければ、2つをまとめて名指しする。
+        let message = refused(json!({
+            "question": "送りますか", "options": ["送る", "送らない"],
+            "reversibility": "irreversible", "rollback": "訂正を送る",
+        }));
+        assert!(
+            message.contains("recommended") && message.contains("deadline_minutes"),
+            "{message}"
+        );
+        // 期限で推す案に進める問いも、推しがなければ材料の欠けとして差し戻す。
+        let message = refused(json!({
+            "question": "どちら？", "options": ["A", "B"], "on_timeout": "proceed",
+        }));
+        assert!(message.contains("判断の材料が足りない"), "{message}");
+        // 戻せる判断は、期限を省いてもよい（24時間の既定が入る）。
+        let ask = parse_ask(
+            &json!({
+                "question": "書き方は？", "options": ["A", "B"], "recommended": 0,
+                "reversibility": "instant", "rollback": "書き直す",
+            }),
+            now(),
+            "dot d1",
+        )
+        .unwrap();
+        assert!(ask.deadline.is_some());
+    }
+
+    /// 前提のない問いは差し戻さずに通し、応答に添える注記を付ける。前提があれば付けない。
+    #[test]
+    fn an_ask_without_a_premise_passes_with_a_note() {
+        let ask = parse_ask(
+            &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0 }),
+            now(),
+            "dot d1",
+        )
+        .unwrap();
+        let note = ask_note(&ask).unwrap();
+        assert!(note.contains("premise"));
+        let reply = asked_reply(
+            &AttentionId("dot-ask:d1:1".into()),
+            &[],
+            "出した",
+            Some(note),
+        );
+        assert_eq!(reply["note"], note);
+        let ask = parse_ask(
+            &json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0, "premise": "pr/1=abc" }),
+            now(),
+            "dot d1",
+        )
+        .unwrap();
+        assert!(ask_note(&ask).is_none());
+        let reply = asked_reply(&AttentionId("dot-ask:d1:1".into()), &[], "出した", None);
+        assert!(reply.get("note").is_none());
+    }
+
+    /// 選択肢のない自由に答える問いは、推しも期限もなしで今までどおり開く。
+    #[test]
+    fn a_free_question_opens_as_before() {
+        let ask = parse_ask(&json!({ "question": "名前は？" }), now(), "dot d1").unwrap();
+        assert_eq!(ask.kind, AttentionKind::Question);
+        assert!(ask.options.is_empty() && ask.recommended.is_none());
     }
 }

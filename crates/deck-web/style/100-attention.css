@@ -9,7 +9,7 @@
    0件でも出ていて意味が読めなかったので消す（#311）。見出しの下はすぐタブと一覧が続く */
 .attention-list .column-heading { gap: var(--space-6); border-bottom: 0; }
 .attention-list, .attention-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
-.attention-items { display: flex; flex-direction: column; gap: var(--space-4); }
+.attention-items { display: flex; flex-direction: column; gap: calc(var(--space-4) * var(--list-scale)); }
 .attention-items li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .attention-list .tabs { display: flex; gap: var(--space-4); }
 .attention-item {
@@ -27,6 +27,24 @@
 /* 期限の札（#322）。1日以内は琥珀、過ぎたものは赤 */
 .chip.deadline.soon { color: var(--warn); border-color: var(--warn-line); background: var(--warn-fill); }
 .chip.deadline.overdue { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
+/* 戻しやすさ（#268）。戻せない判断（期限を過ぎたものも）は赤、期限つきは琥珀、すぐ戻せるものは地のまま */
+.chip.reversal.windowed { color: var(--warn); border-color: var(--warn-line); background: var(--warn-fill); }
+.chip.reversal.heavy { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
+.answer-reversal { display: flex; flex-direction: column; gap: var(--space-2); }
+.answer-reversal p, .answer-confirm p { margin: 0; }
+.answer-reversal-how { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 戻せない判断で、選んだあとに出す確かめ。もう一度押すと決まる */
+.answer-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  color: var(--ink);
+  background: var(--danger-fill);
+  border: var(--border-plate) solid var(--danger);
+  border-radius: var(--radius-control);
+}
+.answer-confirm-text { font-weight: var(--weight-strong); color: var(--danger); }
 .attention-item:hover:not(:disabled) { background: var(--tone-fill); border-color: var(--tone); }
 .attention-item.on { --stroke: 100%; border-width: var(--border-strong); }
 .answer { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }

@@ -47,6 +47,8 @@ final class ConformanceTests: XCTestCase {
         case "host_status": try roundTrip(HostStatus.self, name)
         case "cost_ledger": try roundTrip(CostLedger.self, name)
         case "cost_ledger_query": try roundTrip(CostLedgerQuery.self, name)
+        case "run_tally_table": try roundTrip(RunTallyTable.self, name)
+        case "run_tally_query": try roundTrip(RunTallyQuery.self, name)
         case "set_device_available_request": try roundTrip(SetDeviceAvailableRequest.self, name)
         case "project_hosts": try roundTrip(ProjectHosts.self, name)
         case "set_project_hosts_request": try roundTrip(SetProjectHostsRequest.self, name)

@@ -55,7 +55,7 @@ struct ToolRowView: View {
                 HStack(spacing: 8) {
                     Text(entry.use.name).fontWeight(.semibold)
                     Text(PermissionPreview.readable(entry.use.input_preview))
-                        .font(.caption.monospaced())
+                        .codeFont(.caption)
                         .foregroundStyle(Theme.ink2)
                         .lineLimit(1)
                     Spacer()
@@ -90,7 +90,7 @@ struct ToolRowView: View {
                         Text(output ?? result.preview)
                     }
                 }
-                .font(.caption.monospaced())
+                .codeFont(.caption)
                 .textSelection(.enabled)
                 .padding(10)
             }
@@ -126,7 +126,7 @@ struct ExpandableBlock: View {
 
     var body: some View {
         if let text {
-            Text(text).font(.caption.monospaced()).textSelection(.enabled)
+            Text(text).codeFont(.caption).textSelection(.enabled)
         } else {
             Button("\(title)を取得する") {
                 Task { text = await model.blockText(sessionID, blockID) }
