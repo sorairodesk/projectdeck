@@ -81,7 +81,8 @@ pub use duet::{
     DuetGatewaySettings,
 };
 pub use host_status::{
-    ClaudePrice, HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe, per_mtok,
+    AccountUsage, ClaudeBlockLeft, ClaudePrice, HostMonitor, HostProbe, HostSample, ProcRow,
+    SystemProbe, per_mtok,
 };
 pub use http::{router, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
