@@ -95,6 +95,8 @@ async fn agents_talk_to_the_bot_under_their_own_names() {
             "read_session",
             "send_to_session",
             "adopt_track",
+            "list_sessions",
+            "read_events",
             "read_mailbox"
         ]
     );
@@ -795,4 +797,254 @@ async fn read_session_refuses_projects_on_another_claude_account() {
     let (is_error, refused) = read_with_accounts(r#"{"p": "lab"}"#).await;
     let text = refused.to_string();
     assert!(is_error && text.contains("アカウント lab"), "{text}");
+}
+
+/// 窓口の `list_sessions` を呼び、セッションの ID の一覧を返す。
+async fn listed(app: &Router, token: &str, arguments: serde_json::Value) -> Vec<String> {
+    let (is_error, list) = gateway_tool(app, token, "list_sessions", arguments).await;
+    assert!(!is_error, "{list}");
+    list["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["session"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// 窓口の `read_events` を呼ぶ。
+async fn events(app: &Router, token: &str, arguments: serde_json::Value) -> serde_json::Value {
+    let (is_error, page) = gateway_tool(app, token, "read_events", arguments).await;
+    assert!(!is_error, "{page}");
+    page
+}
+
+fn event_ids(page: &serde_json::Value) -> Vec<String> {
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["eventId"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Deck が持つセッションの状態を変える（deck-agent からの出来事として）。
+async fn set_owned_state(h: &Harness, id: &SessionId, state: SessionState) {
+    let mut session = h
+        .state()
+        .await
+        .sessions
+        .into_iter()
+        .find(|s| &s.id == id)
+        .unwrap();
+    session.state = state;
+    h.emit(vec![DeckEvent::SessionUpdated(session)]);
+}
+
+/// 端末と Claude のアカウントをまたいだ一覧と、1本のカーソルで読む出来事（#646）。研究室の
+/// アカウント（lab）の企画の会話と便りの本文は、窓口に出さない。
+#[tokio::test]
+async fn agents_follow_sessions_across_hosts_and_accounts() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let duet = agent_token(&h, "duet").await;
+    let text =
+        r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"}}, "projects": {"p": "lab"}}"#;
+    let accounts = deck_service::ClaudeAccounts::read(text, &["server"], &["p", "q"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, std::sync::Arc::new(AlwaysReady))
+        .unwrap();
+    // lab：企画 p の作業セッション（サービスの PC）。既定のログイン：手で開いた2台のセッション。
+    let lab = h.start(SessionRole::Work, "w1").await.session.id;
+    let mut on_mac = session("ext-mac", SessionState::WaitingInput);
+    on_mac.host = HostId("macbook".into());
+    on_mac.name = Some("mac の題".into());
+    let on_server = session("ext-server", SessionState::Idle);
+    let ended = session("ext-done", SessionState::Done);
+    h.observe_external(vec![on_mac.clone(), on_server.clone(), ended.clone()]);
+
+    // 一覧：アカウントと端末が混ざらない。終わったものは頼んだときだけ。
+    let mut all = listed(&app, &duet, serde_json::json!({})).await;
+    all.sort();
+    let mut expected = vec![lab.0.clone(), "ext-mac".into(), "ext-server".into()];
+    expected.sort();
+    assert_eq!(all, expected);
+    assert_eq!(
+        listed(&app, &duet, serde_json::json!({ "host": "macbook" })).await,
+        ["ext-mac"]
+    );
+    assert_eq!(
+        listed(&app, &duet, serde_json::json!({ "account": "lab" })).await,
+        [lab.0.as_str()]
+    );
+    let mut plain = listed(&app, &duet, serde_json::json!({ "default_login": true })).await;
+    plain.sort();
+    assert_eq!(plain, ["ext-mac", "ext-server"]);
+    assert_eq!(
+        listed(&app, &duet, serde_json::json!({ "include_finished": true }))
+            .await
+            .len(),
+        4
+    );
+    let (_, list) = gateway_tool(&app, &duet, "list_sessions", serde_json::json!({})).await;
+    let row = |id: &str| {
+        list["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["session"] == id)
+            .unwrap()
+            .clone()
+    };
+    let lab_row = row(&lab.0);
+    assert_eq!(lab_row["account"], "lab");
+    assert_eq!(lab_row["projects"], serde_json::json!(["p"]));
+    assert_eq!(lab_row["content_withheld"], true);
+    assert_eq!(lab_row["name"], serde_json::Value::Null);
+    let mac_row = row("ext-mac");
+    assert_eq!(mac_row["account"], serde_json::Value::Null);
+    assert_eq!(mac_row["host"], "macbook");
+    assert_eq!(mac_row["waiting_question"], true);
+    assert_eq!(mac_row["name"], "mac の題");
+    // 会話の中身は、どのセッションでも返さない。
+    assert!(!list.to_string().contains("last_message_preview"), "{list}");
+    // 研究室の企画の会話は read_session でも読めない。
+    let (is_error, refused) = gateway_tool(
+        &app,
+        &duet,
+        "read_session",
+        serde_json::json!({ "session": lab.0 }),
+    )
+    .await;
+    assert!(is_error && refused.to_string().contains("lab"), "{refused}");
+
+    // 出来事：null で今の位置だけ。
+    let first = events(&app, &duet, serde_json::json!({ "cursor": null })).await;
+    assert_eq!(event_ids(&first), Vec::<String>::new());
+    assert_eq!(first["truncated"], false);
+    let start = first["cursor"].clone();
+
+    // 状態の変化2つと、企画 p の bot の便り1つ。
+    set_owned_state(&h, &lab, SessionState::WaitingPermission).await;
+    h.advance(10);
+    let mut failed = on_mac.clone();
+    failed.state = SessionState::Failed;
+    h.observe_external(vec![failed, on_server.clone(), ended.clone()]);
+    h.advance(10);
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let mcp = mcp_router(h.service.clone());
+    let (is_error, posted) = tool(
+        &mcp,
+        "project-p",
+        "post_to_gateway",
+        serde_json::json!({ "kind": "report", "text": "研究室の資料の話" }),
+    )
+    .await;
+    assert!(!is_error, "{posted}");
+    // 同じ状態の書き直しは出来事にしない。
+    set_owned_state(&h, &lab, SessionState::WaitingPermission).await;
+
+    // 2件ずつ読んでも、取りこぼしも二重取りもない。
+    let page = events(
+        &app,
+        &duet,
+        serde_json::json!({ "cursor": start, "maxEvents": 2 }),
+    )
+    .await;
+    assert_eq!(page["hasMore"], true);
+    let mut seen = event_ids(&page);
+    let rest = events(&app, &duet, serde_json::json!({ "cursor": page["cursor"] })).await;
+    assert_eq!(rest["hasMore"], false);
+    seen.extend(event_ids(&rest));
+    let names: Vec<String> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(rest["events"].as_array().unwrap())
+        .map(|e| e["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "session.waiting_permission",
+            "session.failed",
+            "mail.report"
+        ]
+    );
+    let mut unique = seen.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), 3, "{seen:?}");
+    let empty = events(&app, &duet, serde_json::json!({ "cursor": rest["cursor"] })).await;
+    assert_eq!(event_ids(&empty), Vec::<String>::new());
+    // 最初から読み直しても同じ3件。
+    let again = events(&app, &duet, serde_json::json!({ "cursor": start })).await;
+    assert_eq!(event_ids(&again), seen);
+
+    // 研究室のものは、アカウントだけで中身を出さない。既定のログインのものは端末も分かる。
+    let all_events: Vec<serde_json::Value> = again["events"].as_array().unwrap().clone();
+    assert_eq!(all_events[0]["data"]["session"], lab.0.as_str());
+    assert_eq!(all_events[0]["data"]["account"], "lab");
+    assert_eq!(all_events[0]["data"]["content_withheld"], true);
+    assert_eq!(all_events[1]["data"]["host"], "macbook");
+    assert_eq!(all_events[1]["data"]["previous"], "waiting_input");
+    assert_eq!(all_events[1]["data"]["content_withheld"], false);
+    assert_eq!(all_events[2]["data"]["content_withheld"], true);
+    assert_eq!(all_events[2]["data"]["text"], serde_json::Value::Null);
+    assert!(!again.to_string().contains("研究室の資料"), "{again}");
+
+    // cursor を省くと、この送り手が省いて読んだ続きから（初めは今から）。
+    let saved = events(&app, &duet, serde_json::json!({})).await;
+    assert_eq!(event_ids(&saved), Vec::<String>::new());
+    set_owned_state(&h, &lab, SessionState::Done).await;
+    let next = events(&app, &duet, serde_json::json!({})).await;
+    let done: Vec<&str> = next["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(done, ["session.done"]);
+    assert_eq!(
+        event_ids(&events(&app, &duet, serde_json::json!({})).await),
+        Vec::<String>::new()
+    );
+
+    // 控えより前の位置は、続きを返して取りこぼしを知らせる。違う形の cursor は断る。
+    let old = events(&app, &duet, serde_json::json!({ "cursor": "v1-0-0" })).await;
+    assert_eq!(old["truncated"], true);
+    let (is_error, _) = gateway_tool(
+        &app,
+        &duet,
+        "read_events",
+        serde_json::json!({ "cursor": "abc" }),
+    )
+    .await;
+    assert!(is_error);
+}
+
+/// claude-accounts.json がない Deck でも、一覧と出来事は今までどおりの既定のログインで返る。
+#[tokio::test]
+async fn sessions_and_events_work_without_accounts() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let duet = agent_token(&h, "duet").await;
+    let work = h.start(SessionRole::Work, "w1").await.session.id;
+    let (_, list) = gateway_tool(&app, &duet, "list_sessions", serde_json::json!({})).await;
+    assert_eq!(list["sessions"][0]["session"], work.0.as_str());
+    assert_eq!(list["sessions"][0]["account"], serde_json::Value::Null);
+    assert_eq!(list["sessions"][0]["content_withheld"], false);
+    let start = events(&app, &duet, serde_json::json!({ "cursor": null })).await;
+    set_owned_state(&h, &work, SessionState::WaitingInput).await;
+    let page = events(
+        &app,
+        &duet,
+        serde_json::json!({ "cursor": start["cursor"] }),
+    )
+    .await;
+    assert_eq!(page["events"][0]["name"], "session.waiting_input");
+    assert_eq!(page["events"][0]["data"]["content_withheld"], false);
 }

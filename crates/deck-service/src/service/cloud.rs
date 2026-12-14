@@ -52,6 +52,7 @@ mod board;
 mod gateway;
 mod mcp_scopes;
 mod oauth;
+mod sessions;
 pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
@@ -182,6 +183,8 @@ pub struct CloudAccess {
     board: Option<board::BoardRuntime>,
     /// 窓口（`<data_dir>/gateway.json`）。
     gateway: gateway::Gateway,
+    /// 窓口の `read_events` の控え（`<data_dir>/gateway-events.json`）。
+    session_log: sessions::SessionLog,
 }
 
 impl CloudAccess {
@@ -198,6 +201,8 @@ impl CloudAccess {
             Err(error) => return Err(error),
         };
         let gateway = gateway::Gateway::open(state_file.with_file_name("gateway.json"))?;
+        let session_log =
+            sessions::SessionLog::open(state_file.with_file_name("gateway-events.json"))?;
         Ok(Self {
             state_file,
             docs_root,
@@ -205,6 +210,7 @@ impl CloudAccess {
             failures: Mutex::new(VecDeque::new()),
             board: None,
             gateway,
+            session_log,
         })
     }
 
