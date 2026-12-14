@@ -19,6 +19,7 @@
 //!   [`ClaudeWeeklyPicker`]。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
+mod account;
 mod base;
 mod check;
 mod cli_version;
@@ -42,6 +43,7 @@ mod testing;
 mod trace;
 mod weekly_pick;
 
+pub use account::*;
 pub use base::*;
 pub use check::*;
 pub use cli_version::{CliVersion, Probe as CliVersionProbe};

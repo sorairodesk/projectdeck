@@ -359,6 +359,10 @@ impl Service {
         if let Err(error) = self.settle_harness_asks(&state) {
             eprintln!("deck-service: ハーネスを読めない判断待ちを見直せない: {error}");
         }
+        // 企画の Claude のアカウントを使えない判断待ちのうち、直ったものを閉じる（#646）。
+        if let Err(error) = self.settle_account_asks(&state) {
+            eprintln!("deck-service: アカウントを使えない判断待ちを見直せない: {error}");
+        }
         for track in ready_to_start(&state) {
             if held.contains_key(&track.project) {
                 continue;
@@ -401,11 +405,11 @@ impl Service {
         };
         let outcome = self.start_track_work(runtime, state, track, work, issue, harness_start);
         // 予算の決まりで止めたときは、結果を残さずに待つ（答えか期間の切り替わりのあと、次の回に始める。#223）。
-        if outcome
-            .error
-            .as_deref()
-            .is_some_and(super::budget_policy::is_budget_refusal)
-        {
+        if outcome.error.as_deref().is_some_and(|error| {
+            super::budget_policy::is_budget_refusal(error)
+                || super::claude_account::is_account_refusal(error)
+        }) {
+            // 企画のアカウントを使えないときも同じく待つ（直ったら次の回に始める。#646）。
             return Ok(None);
         }
         // 起動のときに読み直したハーネスが、読んだあとに読めなくなっていたら、同じく待つ。

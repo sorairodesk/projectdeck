@@ -4808,6 +4808,88 @@ public struct MessagePageQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 提案の中の実行役1つと、その根拠の数。
+public struct SuggestedExecutor: Codable, Sendable, Equatable, Hashable {
+	/// 実行役の名前（分からなければ省く）。
+	public let executor: String?
+	/// モデル。
+	public let model: String
+	/// 推論の強さ（省けば既定）。
+	public let effort: Effort?
+	/// 数えた件数。
+	public let runs: UInt32
+	/// 採用の件数。
+	public let adopted: UInt32
+	/// 採用の割合の見込み（Beta 分布の平均）。千分率。
+	public let adoption_permille: UInt32
+	/// 採用の割合の 90% 信用区間の下端（千分率）。
+	public let low_permille: UInt32
+	/// 採用の割合の 90% 信用区間の上端（千分率）。
+	public let high_permille: UInt32
+	/// 費用（100万分の1ドル）の中央値。
+	public let median_cost_micro_usd: Int64
+	/// 根拠の文（「この種類では sonnet（claude_code・high）が 12 件中 9 件採用」）。
+	public let evidence: String
+
+	public init(executor: String?, model: String, effort: Effort?, runs: UInt32, adopted: UInt32, adoption_permille: UInt32, low_permille: UInt32, high_permille: UInt32, median_cost_micro_usd: Int64, evidence: String) {
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.runs = runs
+		self.adopted = adopted
+		self.adoption_permille = adoption_permille
+		self.low_permille = low_permille
+		self.high_permille = high_permille
+		self.median_cost_micro_usd = median_cost_micro_usd
+		self.evidence = evidence
+	}
+}
+
+/// 振り分けの提案（`GET /v2/model-suggestion` の応答）。実績表（[`RunTallyRow`]）から決める根拠つきの
+/// 目安で、Track・企画の設定のモデルが優先する。Deck はこの提案でモデルを変えない。
+/// 
+/// - [`RUN_TALLY_THIN_RUNS`] 件より少ない実行役と、モデルの分からない行は候補にしない。
+/// - 順位は採用の Beta 分布（採用 + 1、それ以外 + 1）の平均。上の2つの差が 0.05 以内のときだけ、費用の
+/// 中央値の安い方を上にする。
+/// - 2番手の 90% 信用区間の上端が1番手の平均を超えるときだけ、2番手を試す候補として添える。乱数は使わず、
+/// 同じ実績からはいつも同じ答えになる。
+public struct ModelSuggestion: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類。
+	public let kind: String
+	/// 絞った企画。
+	public let project: ProjectId?
+	/// 台帳に記録しているか（[`RunTallyTable::recording`] と同じ）。
+	public let recording: Bool
+	/// 提案する実行役。件数が足りないときは省く。
+	public let pick: SuggestedExecutor?
+	/// 試す候補（2番手が1番手を上回るかもしれないとき）。
+	public let explore: SuggestedExecutor?
+	/// 提案の根拠か、提案がない理由の文。
+	public let note: String
+
+	public init(kind: String, project: ProjectId?, recording: Bool, pick: SuggestedExecutor?, explore: SuggestedExecutor?, note: String) {
+		self.kind = kind
+		self.project = project
+		self.recording = recording
+		self.pick = pick
+		self.explore = explore
+		self.note = note
+	}
+}
+
+/// 振り分けの提案の問い合わせ（`GET /v2/model-suggestion` のクエリ）。
+public struct ModelSuggestionQuery: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類（`implement`・`research`・`review`・`optimize`・`docs` のどれか）。
+	public let kind: String
+	/// この企画の Track の実績だけで決める。省けば全部の企画。
+	public let project: ProjectId?
+
+	public init(kind: String, project: ProjectId?) {
+		self.kind = kind
+		self.project = project
+	}
+}
+
 /// `POST /v2/merge-queue/{entry}/move` の本文。
 public struct MoveMergeQueueEntryRequest: Codable, Sendable, Equatable, Hashable {
 	/// 同じリポジトリの待っている件の中で、何番目にするか（0 が先頭）。件数より大きければ最後。
