@@ -25,6 +25,7 @@ pub const FLUSH_AFTER_MS: i32 = 60_000;
 pub const WAIT_LIMIT_MS: f64 = 30_000.0;
 
 /// 開いた画面の操作。表示の速さの画面（[`Page::Perf`]）は、測る側を見る画面なので測らない（`None`）。
+/// 検索の質の画面（[`Page::SearchStats`]）も、記録を見る画面なので測らない（測る操作を足すと api が変わる）。
 pub fn op_of(page: &Page) -> Option<PerfOp> {
     let op = match page {
         Page::Home => PerfOp::Home,
@@ -49,7 +50,7 @@ pub fn op_of(page: &Page) -> Option<PerfOp> {
         Page::Docs(_, _) => PerfOp::Docs,
         Page::Search => PerfOp::Search,
         Page::QuickReplies => PerfOp::QuickReplies,
-        Page::Perf => return None,
+        Page::Perf | Page::SearchStats => return None,
     };
     Some(op)
 }
@@ -108,6 +109,7 @@ mod tests {
         );
         assert_eq!(op_of(&Page::NewIdea), Some(PerfOp::Ideas));
         assert_eq!(op_of(&Page::Perf), None);
+        assert_eq!(op_of(&Page::SearchStats), None);
         assert_eq!(
             op_of(&Page::Ideas(Some(ProjectId("p".into())))),
             Some(PerfOp::Ideas)
