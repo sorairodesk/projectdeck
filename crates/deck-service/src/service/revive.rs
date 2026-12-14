@@ -126,9 +126,16 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
-        // セッションに保存した設定で決めたら手の層。そうでなければ前の実行のモデルの続きなので、
-        // 前の記録の層を引き継ぐ（`append_launch`）。
-        let source = saved.model.is_some().then_some(ModelSource::Request);
+        // セッションに保存した設定で決めたら手の層。前の実行がモデルを知らせずに終わっていたら
+        // 役割の既定。どちらでもなければ前の実行のモデルの続きなので、前の記録の層を引き継ぐ
+        // （`append_launch`）。
+        let source = if saved.model.is_some() {
+            Some(ModelSource::Request)
+        } else if session.model.is_none() {
+            Some(ModelSource::RoleDefault)
+        } else {
+            None
+        };
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);

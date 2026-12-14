@@ -150,7 +150,11 @@ pub(crate) struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_hash: Option<String>,
     /// モデルを決めた層（最後の起動の記録から。層を残す前の記録は持たない）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deck_api::known_model_source"
+    )]
     pub model_source: Option<ModelSource>,
     /// 起動の記録の数（設定を変えて起こし直した回数 + 1）。
     #[serde(default)]
@@ -1280,6 +1284,14 @@ mod tests {
         assert!(text.contains(r#""session":"s""#), "{text}");
         assert!(text.contains(r#""outcome":"adopted""#), "{text}");
         assert_eq!(serde_json::from_str::<OutcomeLine>(&text).unwrap(), line);
+        // 後の版が足した、この版の知らない層でも、行ごと捨てずに層だけ持たない扱いで読む（#613）。
+        let later = text.replace(r#""model_source":"track""#, r#""model_source":"later""#);
+        assert_ne!(later, text);
+        let OutcomeLine::Run { run, .. } = serde_json::from_str::<OutcomeLine>(&later).unwrap()
+        else {
+            panic!("{later}");
+        };
+        assert_eq!(run.model_source, None);
     }
 
     #[test]

@@ -4289,8 +4289,8 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	public let settings_hash: String
 	/// この設定で起動した時刻。
 	public let at: Date
-	/// モデルを決めた層（#613）。前の版で起動した記録と、作業・fork 以外の起動（dot・スレッドの
-	/// 会話など）は持たない。
+	/// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
+	/// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
 	public let model_source: ModelSource?
 
 	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?) {
