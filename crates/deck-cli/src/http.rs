@@ -128,6 +128,22 @@ fn send_json<T: DeserializeOwned>(
 
 /// `path` を GET し、応答を読む。
 pub(crate) fn get_json<T: DeserializeOwned>(server: &Endpoint, path: &str) -> Result<T, CliError> {
+    let (status, text) = get(server, path)?;
+    reply(status, &text)
+}
+
+/// `path` を GET し、成功なら応答の本文をそのまま返す（型に通さないので、新しいサービスが足した欄も
+/// 落とさない）。失敗ならサービスが返した [`ApiError`] を返す。
+pub(crate) fn get_text(server: &Endpoint, path: &str) -> Result<String, CliError> {
+    let (status, text) = get(server, path)?;
+    if status.is_success() {
+        Ok(text)
+    } else {
+        reply::<serde_json::Value>(status, &text).map(|_| text)
+    }
+}
+
+fn get(server: &Endpoint, path: &str) -> Result<(ureq::http::StatusCode, String), CliError> {
     let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
     let mut request = agent().get(server.url(path));
     if let Some(value) = bearer()? {
@@ -136,7 +152,7 @@ pub(crate) fn get_json<T: DeserializeOwned>(server: &Endpoint, path: &str) -> Re
     let mut response = request.call().map_err(unreachable)?;
     let status = response.status();
     let text = response.body_mut().read_to_string().map_err(unreachable)?;
-    reply(status, &text)
+    Ok((status, text))
 }
 
 /// 成功なら応答の値を、失敗ならサービスが返した [`ApiError`] を返す。
