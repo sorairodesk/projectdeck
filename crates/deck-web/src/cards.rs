@@ -557,7 +557,7 @@ pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
 }
 
 /// 狭い画面の列の切り替え（タブ）で、キーを押したとき焦点を移す先のタブの位置（#706）。
-/// WAI-ARIA のタブの型（https://www.w3.org/WAI/ARIA/apg/patterns/tabs/）のとおり、→・← で隣へ
+/// WAI-ARIA のタブの型（<https://www.w3.org/WAI/ARIA/apg/patterns/tabs/>）のとおり、→・← で隣へ
 /// （端では反対の端へ）、Home・End で最初・最後へ。ほかのキーとタブのない組は `None`。
 pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
     if len == 0 {
