@@ -139,3 +139,69 @@ pub struct McpServerTest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
+
+/// 取り込みで一度に読む候補の数の上限。
+pub const MCP_IMPORT_CANDIDATES_MAX: u32 = 200;
+/// 貼った設定の長さの上限（バイト）。
+pub const MCP_IMPORT_TEXT_BYTES: u32 = 1_000_000;
+
+/// どこから取り込むか（#88 の②）。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum McpImportSource {
+    /// 貼った設定（[`McpImportRequest::text`]）。Claude Desktop の `claude_desktop_config.json`、
+    /// Claude Code の `.mcp.json`・`~/.claude.json`、Cursor の `mcp.json`（`mcpServers`）と、
+    /// VS Code の `mcp.json`（`servers`）を読む。
+    Pasted,
+    /// サービスの PC の Claude Code の設定（`~/.claude.json`、`CLAUDE_CONFIG_DIR` があればその中）。
+    /// 全部の企画で使う分（user）と、企画ごとの分（local）を読む。
+    ClaudeCode,
+}
+
+/// 取り込みの候補を見る（`POST /v2/mcp-servers/import/preview`）か、選んで取り込む
+/// （`POST /v2/mcp-servers/import`）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpImportRequest {
+    pub source: McpImportSource,
+    /// 貼った設定（[`McpImportSource::Pasted`] のとき）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 取り込む候補の [`McpImportCandidate::key`]。見るだけのときは空。同じ名前のサーバーが
+    /// あれば置き換える。
+    #[serde(default)]
+    pub keys: Vec<String>,
+}
+
+/// 取り込める候補1つ。値は返さない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpImportCandidate {
+    /// 取り込むときに指す鍵（読んだ場所と名前から作る）。
+    pub key: String,
+    pub name: String,
+    /// 読んだ場所（「全部の企画」「/home/…/repo の企画」など）。
+    pub origin: String,
+    /// 扱えるつなぎ方なら書く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<McpTransport>,
+    /// コマンドと引数か、URL。
+    pub target: String,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub headers: Vec<String>,
+    /// 同じ名前のサーバーがもう置いてある（取り込むと置き換える）。
+    pub exists: bool,
+    /// 取り込めないわけ。あれば選べない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// 取り込みの候補（`POST /v2/mcp-servers/import/preview` の応答）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpImportPreview {
+    pub candidates: Vec<McpImportCandidate>,
+}

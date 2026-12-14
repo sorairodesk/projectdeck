@@ -1,0 +1,26 @@
+{
+  "candidates": [
+    {
+      "env": [
+        "GITHUB_TOKEN"
+      ],
+      "exists": true,
+      "headers": [],
+      "key": "0/github",
+      "name": "github",
+      "origin": "貼った設定",
+      "target": "npx -y @modelcontextprotocol/server-github",
+      "transport": "stdio"
+    },
+    {
+      "env": [],
+      "exists": false,
+      "headers": [],
+      "key": "0/old",
+      "name": "old",
+      "origin": "貼った設定",
+      "problem": "sse のつなぎ方はまだ扱えない",
+      "target": "https://example.com/sse"
+    }
+  ]
+}
