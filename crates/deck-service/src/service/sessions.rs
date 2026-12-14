@@ -480,6 +480,7 @@ impl Service {
         let setup_dir =
             (spec.remote.is_none() && spec.role == SessionRole::Work).then(|| spec.cwd.clone());
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
+        self.add_mcp_servers(&mut spec);
         if let Some(harness) = harness {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
