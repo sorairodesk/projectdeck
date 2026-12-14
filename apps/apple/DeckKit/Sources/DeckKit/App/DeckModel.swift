@@ -545,6 +545,12 @@ public final class DeckModel {
         return result
     }
 
+    /// 会話の画面から送る文の送り先。bot のセッションへは coordinator 経由で送る（ウェイクアップとセッション切り替えを
+    /// 処理する）。それ以外はセッションへ直接送る（#219③）。
+    public func messageTarget(for session: SessionId) -> OutboxTarget {
+        coordinatorSessions[session].map(OutboxTarget.coordinator) ?? .session(session)
+    }
+
     /// dot に発言を送る。成功したら dot のセッション ID を返す。
     /// つながらなければ送り待ちに入れ、つながったら押した順に送る（#219③）。届かないか断られたら `nil`
     /// （文は送り待ちに残る）。
