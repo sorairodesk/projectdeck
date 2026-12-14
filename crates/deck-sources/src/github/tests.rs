@@ -2,8 +2,8 @@ use super::*;
 use crate::CommandOutput;
 use crate::testing::FakeRunner;
 
-const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt";
-const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
+const ISSUES: &str = "gh issue list --repo o/r --state all --limit 1000 --json number,title,body,labels,state,updatedAt,author";
+const PRS: &str = "gh pr list --repo o/r --state all --limit 1000 --json number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,headRefName,isCrossRepository,headRepositoryOwner";
 const CHECKS: &str =
     "gh pr list --repo o/r --state open --limit 1000 --json number,statusCheckRollup";
 
@@ -62,7 +62,20 @@ fn pr(number: u32, state: &str, draft: bool, body: &str, closes: &[u32]) -> serd
         "closingIssuesReferences": closes.iter().map(|n| serde_json::json!(
             {"number": n, "repository": {"name": "R", "owner": {"login": "O"}}}
         )).collect::<Vec<_>>(),
+        "author": {"login": "sorairodesk", "is_bot": false},
+        "headRefName": format!("feature/pr-{number}"), "isCrossRepository": false,
+        "headRepositoryOwner": {"login": "O"},
     })
+}
+
+/// fork から出した PR（[`pr`] と同じ形で、head のリポジトリが外にある）。
+fn fork_pr(number: u32, state: &str, draft: bool, body: &str, closes: &[u32]) -> serde_json::Value {
+    let mut value = pr(number, state, draft, body, closes);
+    value["author"] = serde_json::json!({"login": "someone", "is_bot": false});
+    value["headRefName"] = serde_json::json!("main");
+    value["isCrossRepository"] = serde_json::json!(true);
+    value["headRepositoryOwner"] = serde_json::json!({"login": "someone"});
+    value
 }
 
 fn board(items: &[(u32, Option<&str>)]) -> String {
@@ -159,12 +172,14 @@ fn works_get_column_priority_tags_and_pr() {
     let runner = runner()
         .ok(
             &board_line(),
-            // 閉じた #3 は Project で In Progress のままでも Done になる。
+            // 閉じた #3 は Project で In Progress のままでも Done になる。開いた #5 は Project で
+            // Done でも Done にしない（#299）。
             &board(&[
                 (1, Some("In Progress")),
                 (2, Some("Preview")),
                 (3, Some("In Progress")),
                 (4, None),
+                (5, Some("Done")),
             ]),
         )
         .ok(
@@ -174,6 +189,7 @@ fn works_get_column_priority_tags_and_pr() {
                 issue(2, "OPEN", &["priority:9"]),
                 issue(3, "CLOSED", &[]),
                 issue(4, "OPEN", &[]),
+                issue(5, "OPEN", &[]),
             ]),
         )
         .ok(
@@ -189,7 +205,8 @@ fn works_get_column_priority_tags_and_pr() {
             Column::InProgress,
             Column::Preview,
             Column::Done,
-            Column::Idea
+            Column::Idea,
+            Column::Preview
         ]
     );
     assert_eq!(works[0].priority, Some(Priority::P2));
@@ -217,6 +234,43 @@ fn pr_choice_prefers_closing_then_open_then_newest() {
     let linked = link_prs(&repo(), &prs).unwrap();
     assert_eq!(linked[&1].number, 10);
     assert_eq!(linked[&2].number, 15);
+}
+
+/// fork から `Closes #N` の Ready の PR を出しても、作業セッションの Draft の PR に代わってつながらない
+/// （#319）。fork の PR しかない Issue には PR を付けない。
+#[test]
+fn a_pr_from_a_fork_is_never_linked() {
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![
+        pr(10, "OPEN", true, "Refs #1", &[]),
+        fork_pr(11, "OPEN", false, "", &[1]),
+        fork_pr(12, "OPEN", false, "Refs #2", &[2]),
+    ]))
+    .unwrap();
+    let linked = link_prs(&repo(), &prs).unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked[&1].number, 10);
+    assert_eq!(
+        linked[&1].origin,
+        Some(PrOrigin {
+            author: "sorairodesk".into(),
+            head_branch: "feature/pr-10".into(),
+            cross_repository: false,
+        })
+    );
+}
+
+/// fork が消えて head のリポジトリの持ち主が読めない PR も、外から来たものとみなす。作者が消えた
+/// PR は作者を空にする。
+#[test]
+fn a_pr_whose_head_repository_is_gone_counts_as_a_fork() {
+    let mut gone = pr(10, "MERGED", false, "", &[1]);
+    gone["headRepositoryOwner"] = serde_json::Value::Null;
+    gone["author"] = serde_json::Value::Null;
+    let prs: Vec<Pr> = serde_json::from_str(&json(vec![gone.clone()])).unwrap();
+    assert!(link_prs(&repo(), &prs).unwrap().is_empty());
+    let origin = pr_origin(&repo(), &prs[0].head);
+    assert!(origin.cross_repository);
+    assert_eq!(origin.author, "");
 }
 
 #[test]
@@ -306,7 +360,7 @@ fn runner_errors_are_passed_through() {
 fn work_detail_includes_pr_body_and_files_from_all_pages() {
     let runner = runner()
         .ok(
-            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt",
+            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt,author",
             &issue(1, "OPEN", &[]).to_string(),
         )
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
@@ -361,7 +415,7 @@ fn detail_runner(pr_for_issue: bool) -> FakeRunner {
     let body = if pr_for_issue { "Refs #1" } else { "Refs #2" };
     runner()
         .ok(
-            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt",
+            "gh issue view 1 --repo o/r --json number,title,body,labels,state,updatedAt,author",
             &issue(1, "OPEN", &[]).to_string(),
         )
         .ok(&board_line(), &board(&[(1, Some("Todo"))]))
@@ -789,13 +843,14 @@ fn a_project_is_skipped_when_the_account_of_its_board_is_low() {
     assert_eq!(source.runner.calls.lock().unwrap().len(), 2);
 }
 
-const PR_VIEW: &str =
-    "gh pr view 9 --repo o/r --json number,url,state,isDraft,headRefOid,statusCheckRollup";
+const PR_VIEW: &str = "gh pr view 9 --repo o/r --json number,url,state,isDraft,headRefOid,\
+statusCheckRollup,author,headRefName,isCrossRepository,headRepositoryOwner";
 
 fn pr_view(state: &str, draft: bool, checks: Vec<serde_json::Value>) -> String {
     serde_json::json!({
         "number": 9, "url": "https://github.com/o/r/pull/9", "state": state, "isDraft": draft,
-        "headRefOid": "def", "statusCheckRollup": checks,
+        "headRefOid": "def", "statusCheckRollup": checks, "author": {"login": "sorairodesk"},
+        "headRefName": "deck/9", "isCrossRepository": false, "headRepositoryOwner": {"login": "o"},
     })
     .to_string()
 }
@@ -817,6 +872,11 @@ fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
             state: PrState::Draft,
             head_sha: Some("def".into()),
             ci: Some(CiState::Failed),
+            origin: Some(PrOrigin {
+                author: "sorairodesk".into(),
+                head_branch: "deck/9".into(),
+                cross_repository: false,
+            }),
         }
     );
     // 利用枠も一覧も読まない。
@@ -825,6 +885,30 @@ fn one_pr_is_read_with_a_single_view_in_the_account_of_its_owner() {
         *source.runner.dirs.lock().unwrap(),
         [Some("/o-gh".to_string())]
     );
+}
+
+/// 1つ読んだ PR も、fork から出たものや head のリポジトリが分からないもの（消えた fork）は外から
+/// 出たものとして返す（#319。bot が Track に付ける PR の確かめに使う）。
+#[test]
+fn a_pr_read_alone_tells_a_fork_and_a_vanished_head() {
+    let read = |cross: bool, owner: serde_json::Value| {
+        let view = serde_json::json!({
+            "number": 9, "url": "https://github.com/o/r/pull/9", "state": "OPEN",
+            "isDraft": false, "headRefOid": "def", "statusCheckRollup": [],
+            "author": {"login": "someone"}, "headRefName": "main",
+            "isCrossRepository": cross, "headRepositoryOwner": owner,
+        })
+        .to_string();
+        let source =
+            GitHubSource::with_runner(vec![config()], FakeRunner::default().ok(PR_VIEW, &view));
+        source.fetch_pr(&repo(), 9).unwrap().origin.unwrap()
+    };
+    let fork = read(true, serde_json::json!({"login": "someone"}));
+    assert_eq!(fork.author, "someone");
+    assert!(fork.cross_repository);
+    assert!(read(false, serde_json::Value::Null).cross_repository);
+    assert!(read(false, serde_json::json!({"login": "other"})).cross_repository);
+    assert!(!read(false, serde_json::json!({"login": "O"})).cross_repository);
 }
 
 #[test]
@@ -880,4 +964,243 @@ fn a_pr_read_alone_reads_status_contexts_of_an_open_pr() {
     assert_eq!(read(&["SUCCESS", "EXPECTED"]), Some(CiState::Pending));
     assert_eq!(read(&["SUCCESS", "ERROR"]), Some(CiState::Failed));
     assert_eq!(read(&["EXPECTED", "ERROR"]), Some(CiState::Failed));
+}
+
+/// 書いた人を付けた Issue。
+fn issue_by(number: u32, author: Option<&str>) -> serde_json::Value {
+    let mut value = issue(number, "OPEN", &[]);
+    value["author"] = match author {
+        Some(login) => serde_json::json!({"login": login, "is_bot": false}),
+        None => serde_json::Value::Null,
+    };
+    value
+}
+
+#[test]
+fn issues_by_someone_other_than_the_deck_account_carry_their_author() {
+    let issues = || {
+        json(vec![
+            issue_by(1, Some("Deck-Owner")),
+            issue_by(2, Some("someone")),
+            // 消えたアカウントは見分けられないので、今までどおり扱う。
+            issue_by(3, None),
+            issue(4, "OPEN", &[]),
+        ])
+    };
+    let fetch = |rate: serde_json::Value| {
+        let runner = FakeRunner::default()
+            .ok(&rate_line(), &rate.to_string())
+            .ok(&board_line(), &board(&[]))
+            .ok(ISSUES, &issues())
+            .ok(PRS, &json(vec![]))
+            .ok(&triage_line(&[1, 3, 4]), &no_comments());
+        let works = source(runner).fetch_works().unwrap().items;
+        works
+            .into_iter()
+            .map(|work| (work.work.issue.0, work.outside_author))
+            .collect::<Vec<_>>()
+    };
+    let limit = serde_json::json!({"remaining": 5000, "resetAt": "2026-12-01T10:00:00Z"});
+    assert_eq!(
+        fetch(serde_json::json!({"data": {"viewer": {"login": "deck-owner"}, "rateLimit": limit}})),
+        [
+            (1, None),
+            (2, Some("someone".to_string())),
+            (3, None),
+            (4, None)
+        ],
+        "名義は大文字と小文字を区別せずに比べる"
+    );
+    // 名義が読めなければ見分けない。
+    assert!(
+        fetch(serde_json::json!({"data": {"rateLimit": limit}}))
+            .iter()
+            .all(|(_, author)| author.is_none())
+    );
+}
+
+/// Idea の Issue のコメントを読む問い合わせ（#163）。
+fn triage_line(numbers: &[u32]) -> String {
+    format!(
+        "gh api graphql -f {} -f owner=o -f name=r",
+        triage::query(numbers)
+    )
+}
+
+fn no_comments() -> String {
+    serde_json::json!({"data": {"repository": {}}}).to_string()
+}
+
+fn viewer_rate() -> String {
+    serde_json::json!({"data": {"viewer": {"login": "deck"},
+        "rateLimit": {"remaining": 5000, "resetAt": "2026-12-01T10:00:00Z"}}})
+    .to_string()
+}
+
+#[test]
+fn idea_issues_carry_the_review_and_hold_read_from_deck_comments() {
+    let comments = serde_json::json!({"data": {"repository": {
+        "i1": {"comments": {"nodes": [
+            {"author": {"login": "deck"}, "createdAt": "2026-12-02T00:00:00Z", "url": "u1",
+             "body": "<!-- deck-idea-review: adopt by=muse -->\n良い点：速い。"},
+            {"author": {"login": "deck"}, "createdAt": "2026-12-03T00:00:00Z", "url": "u2",
+             "body": "<!-- deck-idea-hold: until=2027-01-15T00:00:00Z -->\n同期のあとで"},
+            {"author": {"login": "someone"}, "createdAt": "2026-12-04T00:00:00Z", "url": "u3",
+             "body": "まだ？"},
+        ]}},
+        "i2": {"comments": {"nodes": []}},
+    }}})
+    .to_string();
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        // 3 は Todo なので読まない。4 は閉じているので Done。
+        .ok(&board_line(), &board(&[(3, Some("Todo"))]))
+        .ok(
+            ISSUES,
+            &json(vec![
+                issue(1, "OPEN", &[]),
+                issue(2, "OPEN", &[]),
+                issue(3, "OPEN", &[]),
+                issue(4, "CLOSED", &[]),
+            ]),
+        )
+        .ok(PRS, &json(vec![]))
+        .ok(&triage_line(&[1, 2]), &comments);
+    let source = source(runner);
+    let works = source.fetch_works().unwrap();
+    assert_eq!(works.problem, None);
+    let triage = |number: u32| {
+        works
+            .items
+            .iter()
+            .find(|work| work.work.issue.0 == number)
+            .unwrap()
+            .triage
+            .clone()
+    };
+    let first = triage(1).unwrap();
+    assert_eq!(first.review.unwrap().text_markdown, "良い点：速い。");
+    assert_eq!(first.hold.unwrap().reason.as_deref(), Some("同期のあとで"));
+    assert_eq!(triage(2), None);
+    assert_eq!(triage(3), None);
+    assert_eq!(triage(4), None);
+
+    // Issue の更新時刻が変わらなければ、コメントを読み直さない。
+    source.fetch_works().unwrap();
+    let calls = source.runner.calls.lock().unwrap();
+    let reads = calls
+        .iter()
+        .filter(|line| line.contains("comments(last"))
+        .count();
+    assert_eq!(reads, 1);
+}
+
+#[test]
+fn a_failed_comment_read_is_a_problem_but_the_works_still_come() {
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        .ok(&board_line(), &board(&[]))
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(PRS, &json(vec![]))
+        .respond(
+            &triage_line(&[1]),
+            Ok(CommandOutput {
+                code: Some(1),
+                stdout: String::new(),
+                stderr: "HTTP 502".into(),
+            }),
+        );
+    let works = source(runner).fetch_works().unwrap();
+    assert_eq!(works.items.len(), 1);
+    assert_eq!(works.items[0].triage, None);
+    assert!(
+        works
+            .problem
+            .unwrap()
+            .to_string()
+            .contains("Idea のコメントを読めない")
+    );
+}
+
+#[test]
+fn a_partly_failed_comment_read_keeps_what_came_and_asks_again_for_the_rest() {
+    // GraphQL は一部の要素だけ失敗すると、data に読めた分を入れて失敗で終わる。
+    let partial = serde_json::json!({
+        "data": {"repository": {
+            "i1": {"comments": {"nodes": [
+                {"author": {"login": "deck"}, "createdAt": "2026-12-02T00:00:00Z", "url": "u1",
+                 "body": "<!-- deck-idea-review: adopt -->\nよい"},
+            ]}},
+            "i2": null,
+        }},
+        "errors": [{"message": "Could not resolve to an Issue with the number of 2."}],
+    })
+    .to_string();
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        .ok(&board_line(), &board(&[]))
+        .ok(
+            ISSUES,
+            &json(vec![issue(1, "OPEN", &[]), issue(2, "OPEN", &[])]),
+        )
+        .ok(PRS, &json(vec![]))
+        .respond(
+            &triage_line(&[1, 2]),
+            Ok(CommandOutput {
+                code: Some(1),
+                stdout: partial,
+                stderr: "GraphQL: Could not resolve".into(),
+            }),
+        )
+        .ok(&triage_line(&[2]), &no_comments());
+    let source = source(runner);
+    let works = source.fetch_works().unwrap();
+    assert_eq!(works.problem, None);
+    let first = works.items.iter().find(|w| w.work.issue.0 == 1).unwrap();
+    assert!(first.triage.is_some());
+    // 読めなかった 2 は覚えず、次の取得で読み直す。読めた 1 は読み直さない。
+    source.fetch_works().unwrap();
+    let calls = source.runner.calls.lock().unwrap();
+    assert!(calls.contains(&triage_line(&[2])));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|line| line.contains("i1: issue"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn the_work_detail_carries_the_triage_read_by_the_list() {
+    let comments = serde_json::json!({"data": {"repository": {
+        "i1": {"comments": {"nodes": [
+            {"author": {"login": "deck"}, "createdAt": "2026-12-02T00:00:00Z", "url": "u1",
+             "body": "<!-- deck-idea-review: decline by=dot -->\n重い"},
+        ]}},
+    }}})
+    .to_string();
+    let runner = FakeRunner::default()
+        .ok(&rate_line(), &viewer_rate())
+        .ok(&board_line(), &board(&[]))
+        .ok(ISSUES, &json(vec![issue(1, "OPEN", &[])]))
+        .ok(PRS, &json(vec![]))
+        .ok(&triage_line(&[1]), &comments);
+    let source = source(runner);
+    source.fetch_works().unwrap();
+    let work = WorkRef {
+        project: ProjectId("deck".into()),
+        repo: repo(),
+        issue: IssueNumber(1),
+    };
+    assert_eq!(
+        source
+            .known_triage(&work)
+            .unwrap()
+            .review
+            .unwrap()
+            .by
+            .as_deref(),
+        Some("dot")
+    );
 }

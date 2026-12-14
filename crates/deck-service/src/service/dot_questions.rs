@@ -11,6 +11,11 @@
 //! 期限で Deck が答えたときも、答えの知らせでそうと分かるように送る。前提が変わった質問は、dot が
 //! `supersede_asks` で失効させ、`ask_user` の `replaces` で出し直す。Deck が前提の違いだけを見て
 //! 質問を失効させることはない（違う前提の同じ文の質問は、別の質問として開く）。
+//!
+//! 質問には、やったあとに戻せるか（`reversibility`）と戻し方（`rollback`）・戻せる期限
+//! （`rollback_until_minutes`）を付けられる（#268）。付けたものは判断待ちの `reversal` に入れ、欠け
+//! （期限つき・戻せないのに戻し方がない、など）があれば質問を開かずに断る。`reversible: false` だけの
+//! 質問も、戻せない判断として戻し方を求める。
 
 use std::hash::{BuildHasher, RandomState};
 
@@ -35,13 +40,20 @@ const IMPACT_ITEMS_MAX: usize = 10;
 const IMPACT_VALUE_MAX_CHARS: usize = 200;
 /// 問いの下に足す、選択肢ごとの影響の一覧全体の長さの上限（文字）。
 const IMPACTS_MAX_CHARS: usize = 2000;
+/// 戻せる期限の上限（今から何分後か、1年）。
+const ROLLBACK_UNTIL_MINUTES_MAX: u32 = 365 * 24 * 60;
 
 pub(crate) fn is_dot_ask(id: &AttentionId) -> bool {
     id.0.starts_with(DOT_ASK_PREFIX)
 }
 
+/// dot の開いた質問の ID の頭（このあとに時刻が付く）。
+pub(crate) fn ask_id_head(coordinator: &CoordinatorId) -> String {
+    format!("{DOT_ASK_PREFIX}{}:", coordinator.0)
+}
+
 /// 質問を開いた dot。
-fn asker(id: &AttentionId) -> Option<CoordinatorId> {
+pub(crate) fn asker(id: &AttentionId) -> Option<CoordinatorId> {
     let rest = id.0.strip_prefix(DOT_ASK_PREFIX)?;
     let (coordinator, _) = rest.split_once(':')?;
     Some(CoordinatorId(coordinator.into()))
@@ -60,6 +72,14 @@ struct AskArgs {
     on_timeout: Option<TimeoutDefault>,
     premise: Option<String>,
     replaces: Option<String>,
+    /// どの選択肢を選んでもあとでやり直せるか（おやすみモードで Deck が推す案で答えてよいか）。
+    reversible: Option<bool>,
+    /// やったあとに戻せるか（すぐ戻せる・期限つきで戻せる・戻せない）。
+    reversibility: Option<Reversibility>,
+    /// 戻し方。期限つきで戻せる・戻せない判断では要る。
+    rollback: Option<String>,
+    /// 戻せる期限（今から何分後か）。期限つきで戻せる判断でだけ使い、そのときは要る。
+    rollback_until_minutes: Option<u32>,
     /// 選択肢ごとの影響。`options` と同じ順で、影響を書かない案は `null`。
     #[serde(default)]
     impacts: Option<Vec<Option<OptionImpact>>>,
@@ -100,7 +120,107 @@ pub(crate) fn ask_impact_properties() -> Map<String, Value> {
             },
         }),
     );
+    properties.insert(
+        "reversibility".into(),
+        json!({
+            "type": "string",
+            "enum": ["instant", "windowed", "irreversible"],
+            "description": "選んだ案をやったあとに戻せるか。instant はいつでもすぐ戻せる（Git の revert、Track を元の列に戻す、など）、windowed は期限までなら戻せる（rollback と rollback_until_minutes が要る）、irreversible は戻せない（外の人に届く、お金、本番、データの削除など。rollback に被害を小さくする手順を書く）。付けると判断の重さが一覧とカードに出る。reversible と一緒に渡すなら食い違わせない（instant・windowed は reversible: true、irreversible は false）",
+        }),
+    );
+    properties.insert(
+        "rollback".into(),
+        json!({
+            "type": "string",
+            "description": format!("戻し方の手順（{REVERSAL_HOW_MAX_CHARS} 文字まで、Markdown 可）。reversibility が windowed か irreversible のとき、または reversible: false のときは必ず書く（ないと問いを出せない）"),
+        }),
+    );
+    properties.insert(
+        "rollback_until_minutes".into(),
+        json!({
+            "type": "integer",
+            "minimum": 1,
+            "maximum": ROLLBACK_UNTIL_MINUTES_MAX,
+            "description": "戻せる期限（今から何分後か）。reversibility が windowed のときだけ使い、そのときは必ず渡す",
+        }),
+    );
     properties
+}
+
+/// 同じ問いとして待たせてよい可逆性か。段階と戻し方で比べ、戻せる期限は出し直した時刻で動くので、
+/// あるかないかだけを比べる。違えば、呼ぶ側は前の問いを失効させて出し直す（おやすみモードが前の段階で
+/// 答えたり、一覧に前の戻し方が出たりしないように）。
+fn same_reversal(old: Option<&ReversalPlan>, new: Option<&ReversalPlan>) -> bool {
+    match (old, new) {
+        (None, None) => true,
+        (Some(old), Some(new)) => {
+            old.reversibility == new.reversibility
+                && old.how == new.how
+                && old.until.is_some() == new.until.is_some()
+        }
+        _ => false,
+    }
+}
+
+/// `ask_user` の可逆性の引数を読んで確かめる。どれもなければ `None`。
+fn parse_reversal(
+    reversible: Option<bool>,
+    reversibility: Option<Reversibility>,
+    rollback: Option<String>,
+    until_minutes: Option<u32>,
+    now: Timestamp,
+) -> Result<Option<ReversalPlan>, ApiError> {
+    let reversibility = match (reversibility, reversible) {
+        (Some(r), Some(flag)) if flag != (r != Reversibility::Irreversible) => {
+            return Err(invalid(
+                "reversible と reversibility が食い違っている（instant・windowed は reversible: true、irreversible は false）",
+            ));
+        }
+        (Some(r), _) => r,
+        // 前からの印だけ：true はすぐ戻せる、false は戻せない（戻し方を求める）。
+        (None, Some(flag)) => Reversibility::from_reversible_flag(flag),
+        (None, None) if rollback.is_none() && until_minutes.is_none() => return Ok(None),
+        (None, None) => {
+            return Err(invalid(
+                "rollback と rollback_until_minutes は reversibility と一緒に使う",
+            ));
+        }
+    };
+    let until = match until_minutes {
+        None => None,
+        Some(m) if (1..=ROLLBACK_UNTIL_MINUTES_MAX).contains(&m) => {
+            super::attention_timeout::after(now, i64::from(m) * 60)
+        }
+        Some(_) => {
+            return Err(invalid(format!(
+                "rollback_until_minutes は 1〜{ROLLBACK_UNTIL_MINUTES_MAX} にする"
+            )));
+        }
+    };
+    let how = rollback
+        .map(|h| h.trim().to_string())
+        .filter(|h| !h.is_empty());
+    if how
+        .as_deref()
+        .is_some_and(|h| h.chars().any(|c| c.is_control() && c != '\n' && c != '\t'))
+    {
+        return Err(invalid("rollback に制御文字を入れない"));
+    }
+    let plan = ReversalPlan {
+        reversibility,
+        how,
+        until,
+    };
+    let gaps = plan.gaps(now);
+    if !gaps.is_empty() {
+        let labels: Vec<_> = gaps.iter().map(|g| g.label()).collect();
+        return Err(invalid(format!(
+            "「{}」の判断に足りないものがある: {}。rollback に戻し方を書き、windowed なら rollback_until_minutes に戻せる期限を渡す",
+            reversibility.label(),
+            labels.join("、")
+        )));
+    }
+    Ok(Some(plan))
 }
 
 /// 影響の値を確かめて、前後の空白を落とす。
@@ -196,6 +316,12 @@ pub(super) struct Ask {
     pub premise: Option<String>,
     /// 出し直す前の質問。頼んだエージェントのものかは、呼ぶ側が確かめる。
     pub replaces: Option<AttentionId>,
+    /// 頼んだエージェントの「やり直せる」の印（`reversible`）。true なら元に戻せる書き込み、false なら
+    /// 元に戻せない操作、省けば印なし。判断待ちの `risk` に入れ、おやすみモードが読む
+    /// （`overnight_decide.rs`）。`reversibility` を渡したときは、その段階から決める。
+    pub risk: Option<RiskTier>,
+    /// 戻せるか・戻し方・戻せる期限（#268）。判断待ちの `reversal` に入れる。
+    pub reversal: Option<ReversalPlan>,
 }
 
 /// `ask_user` の引数を読んで確かめる。dot とクラウドのエージェント（`super::cloud`）で使う。
@@ -263,6 +389,13 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
         Some(id) if id.is_empty() => return Err(invalid("replaces が空")),
         other => other.map(AttentionId),
     };
+    let reversal = parse_reversal(
+        args.reversible,
+        args.reversibility,
+        args.rollback,
+        args.rollback_until_minutes,
+        now,
+    )?;
     Ok(Ask {
         question,
         options,
@@ -273,6 +406,8 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
         on_timeout,
         premise: parse_premise(args.premise)?,
         replaces,
+        risk: reversal.as_ref().map(|plan| plan.reversibility.risk_tier()),
+        reversal,
     })
 }
 
@@ -304,7 +439,9 @@ pub(super) struct Prepared {
 /// - `same_question` に合い、選択肢と前提の印も同じ開いた質問は、同じ質問として増やさない。前提の印が
 ///   違えば別の質問なので、前の質問はそのまま残して新しく開く。
 /// - 同じ質問でも、期限の長さか `on_timeout` が違えば（[`same_timeout`]）、前の質問を失効させて今の設定で
-///   出し直す。前の質問のままだと、頼んだものと違う既定で閉じるため。
+///   出し直す。前の質問のままだと、頼んだものと違う既定で閉じるため。推す案（`recommended`）と
+///   「やり直せる」の印（`risk`）も同じで、違えば出し直す。前の質問のままだと、夜におやすみモードが
+///   前の印と推す案で答えるため。
 pub(super) fn prepare_ask(
     store: &dyn DeckStore,
     ask: &Ask,
@@ -338,7 +475,12 @@ pub(super) fn prepare_ask(
     });
     let mut replaces = ask.replaces.clone();
     let waiting = match waiting {
-        Some(item) if !same_timeout(&item, ask.deadline, ask.on_timeout, now) => {
+        Some(item)
+            if !same_timeout(&item, ask.deadline, ask.on_timeout, now)
+                || item.recommended != ask.recommended
+                || item.risk != ask.risk
+                || !same_reversal(item.reversal.as_ref(), ask.reversal.as_ref()) =>
+        {
             replaces = replaces.or(Some(item.id.clone()));
             stale.push(item.id);
             None
@@ -408,6 +550,8 @@ impl Service {
             on_timeout,
             premise,
             replaces: _,
+            risk,
+            reversal,
         } = ask;
         let id = match waiting {
             Some(id) => id,
@@ -437,8 +581,9 @@ impl Service {
                     premise,
                     replaces,
                     resolution: None,
-                    risk: None,
+                    risk,
                     by_policy: None,
+                    reversal,
                     display: None,
                 };
                 events.push(DeckEvent::AttentionOpened(item));
@@ -543,6 +688,12 @@ impl Service {
             Some(AttentionResolution::Expired) => format!(
                 "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、期限までに利用者の答えがありませんでした。\
                  on_timeout に従って Deck が閉じました（利用者が選んだものではありません）。\n質問: {}\n{answer}",
+                item.ask
+            ),
+            None if self.decided_overnight(&item.id) => format!(
+                "［Deck からの答えの知らせ］あなたが判断待ちに出した質問に、利用者が寝ている間（おやすみモード）だったので、\
+                 あなたが付けた「やり直せる」の印（reversible）に従って Deck が推す案（recommended）を選びました\
+                 （利用者が選んだものではありません）。利用者は朝にこの選択を見て、戻すよう頼むことがあります。\n質問: {}\n{answer}",
                 item.ask
             ),
             None => format!(

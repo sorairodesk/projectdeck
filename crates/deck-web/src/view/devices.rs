@@ -13,7 +13,7 @@ use crate::view::parts::{Notice, NoticeKind};
 /// 画面に出す、端末の説明。
 fn caption(device: &Device) -> &'static str {
     if device.kind == DeviceKind::Phone {
-        "使っていいよ：ON の間、bot は頼まれなくても作業を進めてよい（作業の開始は承認を待たない）"
+        "使っていいよ：ON の間、bot は頼まれなくても作業を進めてよい（採用した（Todo に上げた）Track の Issue の作業は、bot の承認の設定で「作業を始める」にチェックがあっても承認を待たずに始める）"
     } else if device.runs_sessions {
         "ON の間、新しい作業はこの端末の Claude で動く"
     } else {
@@ -65,8 +65,24 @@ pub fn DeviceMenu() -> impl IntoView {
             }
         });
     };
+    // 端末が1台もないときも見出しを出し、足す方法を書く（#356）。
+    let none = move || {
+        devices
+            .data
+            .with(|list| list.as_ref().is_some_and(|l| l.devices.is_empty()))
+            .then(|| {
+                view! {
+                    <section aria-label="開発に使う端末" data-ui="devices-none">
+                        <h2>"開発に使う端末"</h2>
+                        <p class="hint">
+                            "まだありません。サービスの設定（config.json）の devices に端末を足すと、ここで開発に使うかを切り替えられます。それまで作業はサービスの PC で動きます。"
+                        </p>
+                    </section>
+                }
+            })
+    };
     view! {
-        <Show when=move || devices.data.with(|list| list.as_ref().is_some_and(|l| !l.devices.is_empty()))>
+        <Show when=move || devices.data.with(|list| list.as_ref().is_some_and(|l| !l.devices.is_empty())) fallback=none>
             <section aria-label="開発に使う端末">
                 <h2>"開発に使う端末"</h2>
                 <For
@@ -136,7 +152,7 @@ mod tests {
         phone.kind = DeviceKind::Phone;
         assert_eq!(
             caption(&phone),
-            "使っていいよ：ON の間、bot は頼まれなくても作業を進めてよい（作業の開始は承認を待たない）"
+            "使っていいよ：ON の間、bot は頼まれなくても作業を進めてよい（採用した（Todo に上げた）Track の Issue の作業は、bot の承認の設定で「作業を始める」にチェックがあっても承認を待たずに始める）"
         );
         apply(&mut list, phone);
         assert!(list.go_ahead);

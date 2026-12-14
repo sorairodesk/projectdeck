@@ -15,7 +15,7 @@
 //! - 時刻はどれもサービスの時計（UNIX 秒）で比べる。
 //!
 //! 保存は、ほかのタブと同時に書いても消し合わないよう、書くたびに保存先を読み直し、その操作だけを
-//! 当てて書く（[`crate::view`] の側）。既読の位置は進むだけで戻らないので、合わせるときは大きいほうを使う。
+//! 当てて書く（`crate::view` の側）。既読の位置は進むだけで戻らないので、合わせるときは大きいほうを使う。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -640,10 +640,11 @@ mod tests {
 
     #[test]
     fn counted_notices_are_drawn_as_notices() {
-        // PR の知らせと Slack の知らせは、カードにせず普通の発言として出す。
+        // PR・Slack・Todo の知らせは、カードにせず普通の発言として出す。
         let plain = [
             "［Deck からの PR の知らせ］",
             "［Deck からの Slack の知らせ］",
+            "［Deck からの Todo の知らせ］",
         ];
         for (prefix, _) in deck_api::KNOWN_NOTICE_PREFIXES {
             let card = crate::notice::parse(&format!("{prefix}本文")).is_some();

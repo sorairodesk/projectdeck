@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use deck_api::{ApiError, Detail, IdempotencyKey};
+use deck_api::{ApiError, ApiErrorHint, Detail, IdempotencyKey};
 
 /// サービスとの接続の状態。画面の上に出す。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,9 +30,19 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::Offline(reason) => write!(f, "サービスに届かない（{reason}）"),
-            ClientError::Api(error) => write!(f, "サービスが失敗を返した（{}）", error.message),
+            // サービスは `message` を画面に出せる文で返す（パスや OS の生のエラーは入れない。#375）。
+            // 前置きを付けると、読む文が長くなるだけなので、そのまま出す（#342、#324）。
+            ClientError::Api(error) => f.write_str(&error.message),
             ClientError::Decode(reason) => write!(f, "応答を読めない（{reason}）"),
         }
+    }
+}
+
+impl ClientError {
+    /// サービスが「このセッションはもう再開できない。続けるなら新しいセッションで」と断ったか（#449）。
+    /// 少し待てば通る断り（`retry_later`）や、印のない失敗は含めない。
+    pub fn needs_new_session(&self) -> bool {
+        matches!(self, ClientError::Api(error) if error.hint == Some(ApiErrorHint::NewSession))
     }
 }
 
@@ -135,6 +145,22 @@ impl<T: Clone + PartialEq> RetryKey<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deck_api::ApiErrorKind;
+
+    #[test]
+    fn only_a_refusal_marked_new_session_asks_for_a_new_session() {
+        let conflict = ApiError::new(ApiErrorKind::Conflict, "再開できない");
+        assert!(
+            ClientError::Api(conflict.clone().with_hint(ApiErrorHint::NewSession))
+                .needs_new_session()
+        );
+        assert!(
+            !ClientError::Api(conflict.clone().with_hint(ApiErrorHint::RetryLater))
+                .needs_new_session()
+        );
+        assert!(!ClientError::Api(conflict).needs_new_session());
+        assert!(!ClientError::Offline("切れた".into()).needs_new_session());
+    }
 
     #[test]
     fn the_same_value_is_resent_with_the_same_key() {

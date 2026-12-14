@@ -18,9 +18,12 @@ mod cloud;
 mod devices;
 mod dot;
 mod ideas;
+mod measurement;
 mod merge_queue;
+mod overnight;
 mod projects;
 mod reports;
+mod search_log;
 mod send_queue;
 mod sessions;
 mod settings;
@@ -35,9 +38,12 @@ pub use cloud::*;
 pub use devices::*;
 pub use dot::*;
 pub use ideas::*;
+pub use measurement::*;
 pub use merge_queue::*;
+pub use overnight::*;
 pub use projects::*;
 pub use reports::*;
+pub use search_log::*;
 pub use send_queue::*;
 pub use sessions::*;
 pub use settings::*;
@@ -162,6 +168,25 @@ async fn json_call_keepalive<T: DeserializeOwned>(
 ) -> Result<T, ClientError> {
     let response = send_with(method, path, body, Some(REQUEST_TIMEOUT_MS), true).await?;
     decode(&response).await
+}
+
+/// 画面の表示時間を送る（`POST /v2/perf`、#243）。画面が隠れる間際にも送るので `keepalive` にする
+/// （本文は最大でも 10 KB ほどで、上限の 64 KB に遠い）。応答の本文はない。
+pub async fn send_perf(batch: &deck_api::PerfBatch) -> Result<(), ClientError> {
+    send_with(
+        "POST",
+        deck_api::PERF_PATH,
+        Some(json_text(batch)?),
+        Some(REQUEST_TIMEOUT_MS),
+        true,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// 表示の速さの記録を、操作ごとにまとめて読む（#243）。
+pub async fn fetch_perf(days: u32) -> Result<deck_api::PerfReport, ClientError> {
+    json_call("GET", &crate::perf_budget::api_path(days), None).await
 }
 
 async fn decode<T: DeserializeOwned>(response: &Response) -> Result<T, ClientError> {

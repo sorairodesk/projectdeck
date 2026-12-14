@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deck_api::{
-    AgentSession, AttentionItem, ContentBlock, ConversationMessage, DeckEvent, MessagePage,
-    SessionId, SessionRole, SessionState, StateSnapshot, WorkRef,
+    AgentConfigUse, AgentSession, AttentionItem, BindingTarget, ContentBlock, ConversationMessage,
+    DeckEvent, MessagePage, SessionId, SessionRole, SessionState, StateSnapshot, WorkBinding,
+    WorkRef,
 };
 
 /// 一度に取る発言の数。
@@ -183,6 +184,60 @@ pub fn is_ended(state: SessionState) -> bool {
     matches!(state, SessionState::Done | SessionState::Failed)
 }
 
+/// 再開できないセッションの代わりに始める新しいセッション（#342）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Restart {
+    pub role: SessionRole,
+    /// 起動に渡す紐づけ先。作業フォルダはここから決まる。
+    pub target: BindingTarget,
+    /// 起動のあとで足す、元のセッションのほかの紐づけ先（Track の画面や bot から同じように見えるように）。
+    pub also: Vec<BindingTarget>,
+}
+
+/// 送った文をサービスが断ったとき（`conflict`）に、代わりに始める新しいセッション（#342）。
+/// 前の実行のセッション（`unknown`）か終わったセッションで、Deck が起動した作業用か会話用のものだけ。
+/// 作業用は作業（Issue）に紐づけて始める（サービスは Track・企画だけの作業用を断る）。会話用は Track、
+/// 作業、企画の順に選ぶ。紐づけがなければ `None`。
+pub fn restart_target(session: &AgentSession, bindings: &[WorkBinding]) -> Option<Restart> {
+    let role = session
+        .role
+        .filter(|role| *role != SessionRole::Coordinator)?;
+    if !session.ownership.accepts_send() {
+        return None;
+    }
+    if session.state != SessionState::Unknown && !is_ended(session.state) {
+        return None;
+    }
+    let mut targets: Vec<&BindingTarget> = Vec::new();
+    for binding in bindings
+        .iter()
+        .filter(|binding| binding.session == session.id)
+    {
+        if !targets.contains(&&binding.target) {
+            targets.push(&binding.target);
+        }
+    }
+    let rank = |target: &BindingTarget| match (role, target) {
+        (SessionRole::Work, BindingTarget::Work(_)) => Some(0),
+        (SessionRole::Work, _) => None,
+        (_, BindingTarget::Track(_)) => Some(0),
+        (_, BindingTarget::Work(_)) => Some(1),
+        (_, BindingTarget::Project(_)) => Some(2),
+    };
+    let target = targets
+        .iter()
+        .filter_map(|target| rank(target).map(|rank| (rank, *target)))
+        .min_by_key(|(rank, _)| *rank)?
+        .1
+        .clone();
+    let also = targets
+        .into_iter()
+        .filter(|other| **other != target)
+        .cloned()
+        .collect();
+    Some(Restart { role, target, also })
+}
+
 pub fn state_label(state: SessionState) -> &'static str {
     match state {
         SessionState::Queued => "順番待ち",
@@ -204,6 +259,38 @@ pub fn role_label(role: Option<SessionRole>) -> &'static str {
         Some(SessionRole::Coordinator) => "統括 bot",
         None => "観測",
     }
+}
+
+/// セッションの起動に使った AI の構成の一行（名前ごとに最後の起動の commit の先頭12文字）。起動のたびに
+/// commit が変わったものは、何回の起動で何種類の commit を使ったかを添える。使っていなければ `None`。
+pub fn agent_config_label(uses: &[AgentConfigUse]) -> Option<String> {
+    let mut names: Vec<&str> = Vec::new();
+    for used in uses {
+        if !names.contains(&used.name.as_str()) {
+            names.push(&used.name);
+        }
+    }
+    let parts: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let mine: Vec<&AgentConfigUse> = uses.iter().filter(|u| u.name == *name).collect();
+            let last = mine.last()?;
+            let short: String = last.commit.chars().take(12).collect();
+            let mut kinds: Vec<&str> = mine.iter().map(|u| u.commit.as_str()).collect();
+            kinds.sort_unstable();
+            kinds.dedup();
+            Some(if kinds.len() > 1 {
+                format!(
+                    "{name}@{short}（{}回の起動で{}種類）",
+                    mine.len(),
+                    kinds.len()
+                )
+            } else {
+                format!("{name}@{short}")
+            })
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("AI の構成 {}", parts.join("、")))
 }
 
 /// 作業に紐づくセッション。新しく紐づけたものを先に出す。
@@ -348,10 +435,131 @@ pub fn size_label(bytes: u32) -> String {
     }
 }
 
+/// 発言の履歴が空のときの文。サービスが最後の発言の先頭（`last_message_preview`、Agent の一覧に出すもの）を
+/// 持っていれば、発言はあるのに履歴を読めていないので、そう言って最後の発言を添える。
+pub fn empty_history_text(preview: Option<&str>) -> String {
+    match preview.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(preview) => format!("発言の履歴を読み込めていません。最後の発言：「{preview}」"),
+        None => "まだ発言はありません。".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_config_label_names_the_last_commit_of_each_repo() {
+        let used = |name: &str, commit: &str| AgentConfigUse {
+            name: name.into(),
+            commit: commit.into(),
+            at: Timestamp::from_unix_secs(1).unwrap(),
+        };
+        assert_eq!(agent_config_label(&[]), None);
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        assert_eq!(
+            agent_config_label(&[used("skills", a)]).as_deref(),
+            Some("AI の構成 skills@aaaaaaaaaaaa")
+        );
+        assert_eq!(
+            agent_config_label(&[used("skills", a), used("rules", b), used("skills", b)])
+                .as_deref(),
+            Some("AI の構成 skills@bbbbbbbbbbbb（2回の起動で2種類）、rules@bbbbbbbbbbbb")
+        );
+        assert_eq!(
+            agent_config_label(&[used("skills", a), used("skills", a)]).as_deref(),
+            Some("AI の構成 skills@aaaaaaaaaaaa")
+        );
+    }
+
+    #[test]
+    fn an_empty_history_with_a_preview_does_not_say_there_is_nothing() {
+        assert_eq!(empty_history_text(None), "まだ発言はありません。");
+        assert_eq!(empty_history_text(Some("  ")), "まだ発言はありません。");
+        assert_eq!(
+            empty_history_text(Some("Cargo.toml を書き換えてよいか確認します")),
+            "発言の履歴を読み込めていません。最後の発言：「Cargo.toml を書き換えてよいか確認します」"
+        );
+    }
     use deck_api::{MessageDelta, MessageRole, TextBlock, Timestamp, TurnId};
+
+    #[test]
+    fn a_refused_session_offers_a_new_one_bound_the_same_way() {
+        use deck_api::{IssueNumber, ProjectId, RepoRef, TrackId};
+
+        let session = |role: Option<SessionRole>, state: &str| -> AgentSession {
+            serde_json::from_value(serde_json::json!({
+                "id": "s1",
+                "provider": "claude_code",
+                "role": role,
+                "ownership": { "kind": "owned", "data": { "pid": 1 } },
+                "state": state,
+                "freshness": "fresh",
+                "host": "h",
+            }))
+            .unwrap()
+        };
+        let work = BindingTarget::Work(WorkRef {
+            project: ProjectId("p".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(1),
+        });
+        let track = BindingTarget::Track(TrackId("t".into()));
+        let project = BindingTarget::Project(ProjectId("p".into()));
+        let bind = |target: &BindingTarget, session: &str| WorkBinding {
+            target: target.clone(),
+            session: SessionId(session.into()),
+        };
+        // bot や Track が始めた作業用は、作業と Track の両方に紐づく。
+        let bindings = vec![
+            bind(&track, "s1"),
+            bind(&work, "s1"),
+            bind(&project, "other"),
+        ];
+        let unknown = session(Some(SessionRole::Work), "unknown");
+        assert_eq!(
+            restart_target(&unknown, &bindings),
+            Some(Restart {
+                role: SessionRole::Work,
+                target: work.clone(),
+                also: vec![track.clone()],
+            })
+        );
+        // 作業用は作業の紐づけがなければ始められない。
+        assert_eq!(restart_target(&unknown, &bindings[..1]), None);
+        // 会話用は Track を先に選び、ほかの紐づけはあとで足す。
+        let done = session(Some(SessionRole::Chat), "done");
+        assert_eq!(
+            restart_target(&done, &bindings),
+            Some(Restart {
+                role: SessionRole::Chat,
+                target: track,
+                also: vec![work.clone()],
+            })
+        );
+        assert_eq!(
+            restart_target(&done, &[bind(&project, "s1")]).map(|r| r.target),
+            Some(project)
+        );
+        // 動いているセッション、統括 dot、外から見ているだけのセッション、紐づけのないセッションは出さない。
+        assert_eq!(
+            restart_target(&session(Some(SessionRole::Work), "idle"), &bindings),
+            None
+        );
+        assert_eq!(
+            restart_target(
+                &session(Some(SessionRole::Coordinator), "unknown"),
+                &bindings
+            ),
+            None
+        );
+        assert_eq!(restart_target(&session(None, "unknown"), &bindings), None);
+        assert_eq!(restart_target(&unknown, &[]), None);
+    }
 
     fn id() -> SessionId {
         SessionId("s1".into())

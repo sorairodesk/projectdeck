@@ -185,6 +185,10 @@ pub trait BoardWriter: Send + Sync {
         item: &GitHubItem,
         column: Column,
     ) -> Result<ProjectItem, SourceError>;
+
+    /// Issue にラベルを付ける（`present`）か外す。今の状態を読み、違うときだけ書くので、何度呼んでも
+    /// 同じ結果になる。PR なら何もしない。リポジトリの持ち主のアカウントで書く。
+    fn set_label(&self, item: &GitHubItem, label: &str, present: bool) -> Result<(), SourceError>;
 }
 
 /// GitHub 側の変化を読む。本物は [`crate::GitHubBoards`]、テストは [`crate::fake::FakeBoard`]。

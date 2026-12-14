@@ -211,6 +211,7 @@ struct ProjectView: View {
     @State private var showsDone = false
     @State private var togglingActive = false
     @State private var enqueueTarget: EnqueueTarget?
+    @State private var triageTarget: IdeaTriageTarget?
 
     var body: some View {
         ScrollView {
@@ -244,6 +245,12 @@ struct ProjectView: View {
         }
         .deckScreen()
         .enqueueConfirmation($enqueueTarget, model: model)
+        .sheet(item: $triageTarget) { target in
+            NavigationStack {
+                IdeaTriageSheet(target: target)
+            }
+            .frame(minWidth: 320, minHeight: 360)
+        }
         .inlineTitle(model.state?.project(projectID)?.name ?? "企画")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -302,6 +309,10 @@ struct ProjectView: View {
                 Text("#\(String(summary.work.issue))")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accent(.column(summary.column)))
+                // 提案したエージェント（Muse など）の札。Web の看板と同じく、番号の隣に置く（#464）。
+                if let proposer = state.proposedBy(summary) {
+                    TagView(text: proposer)
+                }
                 if let priority = summary.priority {
                     TagView(text: Presentation.priorityLabel(priority))
                 }
@@ -313,6 +324,10 @@ struct ProjectView: View {
                 }
             }
             Text(summary.title).font(.headline)
+            // Idea の精査の勧めと保留の期限の札（#480）。Web の看板と同じく、サービスが決めた値を描くだけ。
+            if let idea = state.cardIdea(summary) {
+                HStack(spacing: 6) { IdeaTriageTags(idea: idea) }
+            }
             TagList(summary.tags, limit: 3)
             Divider().overlay(Theme.line)
             EntryRow {
@@ -329,6 +344,18 @@ struct ProjectView: View {
                         enqueueTarget = EnqueueTarget(project: projectID, pr: pr, title: summary.title)
                     }
                     .buttonStyle(EntryButtonStyle(kind: .pr))
+                    .disabled(!model.isOnline)
+                }
+                if let track = state.triageTrack(summary) {
+                    Button("保留", systemImage: "moon.zzz") {
+                        triageTarget = IdeaTriageTarget(track: track, title: summary.title, kind: .hold)
+                    }
+                    .buttonStyle(EntryButtonStyle(kind: .requirements))
+                    .disabled(!model.isOnline)
+                    Button("見送り", systemImage: "xmark.circle") {
+                        triageTarget = IdeaTriageTarget(track: track, title: summary.title, kind: .decline)
+                    }
+                    .buttonStyle(EntryButtonStyle(kind: .requirements))
                     .disabled(!model.isOnline)
                 }
                 ForEach(state.sessions(work: summary.work), id: \.id) { session in
@@ -418,6 +445,9 @@ struct WorkDetailView: View {
                         .font(.caption)
                         .foregroundStyle(Theme.ink2)
                     MarkdownBody(content: detail.body_markdown)
+                    if let triage = detail.summary.triage {
+                        IdeaTriageSection(triage: triage)
+                    }
                     if let pr = detail.pr {
                         Divider()
                         Text("PR #\(String(pr.pr.number)) \(pr.title)").font(.headline)

@@ -16,7 +16,8 @@ pub const ATTENTION_STATS_PATH: &str = "/v2/attention-stats";
 
 /// 操作のリスクの段階。
 ///
-/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。
+/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と
+/// クラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。
 #[typeshare]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
@@ -122,6 +123,66 @@ pub struct AttentionStats {
     pub tiers: Vec<RiskTierStats>,
     /// すべての判断待ちを種類ごとに。
     pub kinds: Vec<AttentionKindStats>,
+    /// 判断パケットの機械チェックの集計（#226）。欄がない前の版は空として読む。
+    #[serde(default)]
+    pub packets: PacketStats,
+    /// 注意の予算（#272）：いま開いている数、いちばん古い待ち、今日答えた数。欄がない前の版は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<AttentionBudget>,
+}
+
+/// 判断パケットの機械チェックの集計（#226）。数えた範囲（開いているものと、数えた閉じたもの）のうち、
+/// エージェントが `ask_user` で出した判断待ちだけを数える。
+///
+/// 今はまだ頼んだ側へ差し戻さず、印を付けて利用者に出す。`incomplete_percent` は「差し戻すべきだった
+/// 割合」として読む。
+#[typeshare]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PacketStats {
+    /// 調べた判断待ちの数。
+    pub checked: u32,
+    /// どれか1つでも欠けていたもの。
+    pub incomplete: u32,
+    /// 欠けていた割合（%、切り捨て）。調べたものがなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_percent: Option<u32>,
+    /// 欠けていたものごとの数（[`crate::PacketGap::ALL`] の順）。1件で2つ欠けていれば両方に数える。
+    pub gaps: Vec<PacketGapCount>,
+}
+
+/// 欠けていたもの1つの数。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PacketGapCount {
+    pub gap: crate::PacketGap,
+    pub count: u32,
+}
+
+/// 注意の予算（#272）。判断待ちがどれだけ溜まり、どれだけ捌いているか。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttentionBudget {
+    /// いま開いている判断待ちの数（すべての種類）。
+    pub open: u32,
+    /// 開いているうち、いちばん古いものを開いた時刻。開いているものがなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_open_at: Option<Timestamp>,
+    /// いちばん古いものを待っている秒数（`generated_at` まで）。開いているものがなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_wait_secs: Option<u32>,
+    /// `day_start` 以降に利用者が答えた数（許可・選択・回答・断り・取り下げ）。期限切れ・自動の答え・
+    /// Deck が閉じたものは入れない。
+    pub answered_today: u32,
+    /// 「今日」の始まり。`?utc_offset_secs=` の時間帯の0時（省けば UTC の0時）。
+    pub day_start: Timestamp,
+}
+
+/// `GET /v2/attention-stats` の問い合わせ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionStatsQuery {
+    /// 「今日」を決める時間帯の、UTC との差（秒、東が正。日本なら 32400）。省けば 0（UTC）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub utc_offset_secs: Option<i32>,
 }
 
 /// `suggest_auto` を立てる最少の判断の数。

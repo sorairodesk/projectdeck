@@ -33,6 +33,9 @@ public typealias IdempotencyKey = String
 /// Issue の番号。
 public typealias IssueNumber = UInt32
 
+/// 呼び出し1件の ID。新しいものほど後ろに並ぶ。`before` に入れて、より古いものを取る。
+public typealias McpCallId = String
+
 /// マージキューの1件の ID。サービスが `mq{入れた時刻の秒の16進}-{乱数16桁の16進}` の形で作る。
 public typealias MergeQueueEntryId = String
 
@@ -258,6 +261,24 @@ public struct AddThreadPostQuery: Codable, Sendable, Equatable, Hashable {
 		self.idempotency_key = idempotency_key
 		self.body = body
 		self.author = author
+	}
+}
+
+/// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の
+/// `agent_repos`）の commit。起動・fork・前の実行から起こし直すたびに1つずつ足す。中身・URL・パスは
+/// 持たない。
+public struct AgentConfigUse: Codable, Sendable, Equatable, Hashable {
+	/// 設定の `agent_repos` の名前。
+	public let name: String
+	/// 使った commit の ID（16進）。
+	public let commit: String
+	/// その commit で起動した時刻。
+	public let at: Date
+
+	public init(name: String, commit: String, at: Date) {
+		self.name = name
+		self.commit = commit
+		self.at = at
 	}
 }
 
@@ -537,6 +558,35 @@ public struct UsageTotal: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 再起動のあとの扱い。
+public enum RestartAction: String, Codable, Sendable, Equatable, Hashable {
+	/// 同じ会話を起こし直して、続きを頼んだ。
+	case resumed
+	/// 統括 dot に止まったことを知らせ、続きは dot に任せた。
+	case dotNotified = "dot_notified"
+	/// 開いた PR の結果を待っている。PR の知らせで起き直す。
+	case awaitingPr = "awaiting_pr"
+	/// 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。
+	case askedUser = "asked_user"
+	/// 何もしなかった（作業が済んでいる、知らせる先がない、など）。
+	case left
+}
+
+/// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。
+public struct RestartHandling: Codable, Sendable, Equatable, Hashable {
+	/// 扱いを決めた時刻（再起動のあと）。
+	public let at: Date
+	public let action: RestartAction
+	/// 扱いの理由。画面と統括 dot にそのまま出す1行。
+	public let reason: String
+
+	public init(at: Date, action: RestartAction, reason: String) {
+		self.at = at
+		self.action = action
+		self.reason = reason
+	}
+}
+
 /// Agent のセッション。
 public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	public let id: SessionId
@@ -573,8 +623,18 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 	public let context_tokens: UInt32?
 	/// 最後の発言の先頭。一覧に出すための短い文。
 	public let last_message_preview: String?
+	/// Deck がこのセッションを初めて記録した時刻。ふつうは、Deck が起こしたセッションなら起こした時刻、
+	/// 見つけたセッションなら初めて見つけた時刻になる（トランスクリプトの最初の時刻ではない。同じ ID で
+	/// 再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の
+	/// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
+	public let started_at: Date?
+	/// サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（最後に扱いを決めた
+	/// 再起動の分。そのあとの再起動で扱わなかったセッションには前の扱いが残るので、時期は `at` で見る）。
+	/// 保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い
+	/// 値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
+	public let restart_handling: RestartHandling?
 
-	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?) {
+	public init(id: SessionId, provider: Provider, role: SessionRole?, ownership: Ownership, state: SessionState, observed: SessionObservation?, freshness: Freshness, host: HostId, cwd: String?, name: String?, model: String?, effort: Effort?, permission_mode: String?, cli_version: String?, parent: SessionId?, usage: UsageTotal?, context_tokens: UInt32?, last_message_preview: String?, started_at: Date?, restart_handling: RestartHandling?) {
 		self.id = id
 		self.provider = provider
 		self.role = role
@@ -593,6 +653,8 @@ public struct AgentSession: Codable, Sendable, Equatable, Hashable {
 		self.usage = usage
 		self.context_tokens = context_tokens
 		self.last_message_preview = last_message_preview
+		self.started_at = started_at
+		self.restart_handling = restart_handling
 	}
 }
 
@@ -660,7 +722,8 @@ public struct AgentSettings: Codable, Sendable, Equatable, Hashable {
 
 /// 操作のリスクの段階。
 /// 
-/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。
+/// 欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と
+/// クラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。
 public enum RiskTier: String, Codable, Sendable, Equatable, Hashable {
 	/// 読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。
 	case read
@@ -796,15 +859,32 @@ public enum ApiErrorKind: String, Codable, Sendable, Equatable, Hashable {
 	case `internal`
 }
 
+/// 失敗のあとにできること（[`ApiError::hint`]）。
+/// 
+/// 前の版のクライアント（Swift のアプリ）が読めなくなるので、値は減らさず、足すときはクライアントを先に
+/// 合わせる。
+public enum ApiErrorHint: String, Codable, Sendable, Equatable, Hashable {
+	/// このセッションはもう再開できない（作業フォルダが消えた、終わった など）。続けるなら新しい
+	/// セッションで始める。
+	case newSession = "new_session"
+	/// 今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、
+	/// チェックポイントへ戻している途中 など）。
+	case retryLater = "retry_later"
+}
+
 /// 失敗の応答。
 public struct ApiError: Codable, Sendable, Equatable, Hashable {
 	public let kind: ApiErrorKind
 	/// 画面に出せる説明。
 	public let message: String
+	/// 断られたあとに利用者ができること。画面はこれでボタンを出し分ける（文の中身で見分けない）。
+	/// 分からないとき・特にないときは省く。前の版のサービスの応答にもない。
+	public let hint: ApiErrorHint?
 
-	public init(kind: ApiErrorKind, message: String) {
+	public init(kind: ApiErrorKind, message: String, hint: ApiErrorHint?) {
 		self.kind = kind
 		self.message = message
+		self.hint = hint
 	}
 }
 
@@ -845,6 +925,29 @@ public struct AttachmentUploadQuery: Codable, Sendable, Equatable, Hashable {
 
 	public init(idempotency_key: IdempotencyKey) {
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 注意の予算（#272）。判断待ちがどれだけ溜まり、どれだけ捌いているか。
+public struct AttentionBudget: Codable, Sendable, Equatable, Hashable {
+	/// いま開いている判断待ちの数（すべての種類）。
+	public let open: UInt32
+	/// 開いているうち、いちばん古いものを開いた時刻。開いているものがなければ省く。
+	public let oldest_open_at: Date?
+	/// いちばん古いものを待っている秒数（`generated_at` まで）。開いているものがなければ省く。
+	public let oldest_wait_secs: UInt32?
+	/// `day_start` 以降に利用者が答えた数（許可・選択・回答・断り・取り下げ）。期限切れ・自動の答え・
+	/// Deck が閉じたものは入れない。
+	public let answered_today: UInt32
+	/// 「今日」の始まり。`?utc_offset_secs=` の時間帯の0時（省けば UTC の0時）。
+	public let day_start: Date
+
+	public init(open: UInt32, oldest_open_at: Date?, oldest_wait_secs: UInt32?, answered_today: UInt32, day_start: Date) {
+		self.open = open
+		self.oldest_open_at = oldest_open_at
+		self.oldest_wait_secs = oldest_wait_secs
+		self.answered_today = answered_today
+		self.day_start = day_start
 	}
 }
 
@@ -897,6 +1000,18 @@ public struct AttentionCounts: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。
+public enum PacketGap: String, Codable, Sendable, Equatable, Hashable {
+	/// 選ぶ判断なのに、選択肢が2つ未満。
+	case options
+	/// 選択肢はあるが、推す選択肢がない。
+	case recommendation
+	/// 前提（決める根拠になる事実や状態）がない。
+	case premise
+	/// やり直せない判断なのに、期限がない。
+	case deadline
+}
+
 /// 判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。
 public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 種類の名前（「権限の確認」など）。
@@ -924,8 +1039,11 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 許可すると起きること（触るファイル、実行するコマンド、外への送り先、変更の差分）。権限の確認の
 	/// 入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。
 	public let impact: ActionImpact?
+	/// 判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、
+	/// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
+	public let missing: [PacketGap]?
 
-	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?) {
+	public init(kind_label: String, title: String, recommendation: String?, permission_input: String?, answer_summary: String?, can_remember: Bool, one_tap: Bool?, can_edit: Bool?, impact: ActionImpact?, missing: [PacketGap]?) {
 		self.kind_label = kind_label
 		self.title = title
 		self.recommendation = recommendation
@@ -935,6 +1053,7 @@ public struct AttentionDisplay: Codable, Sendable, Equatable, Hashable {
 		self.one_tap = one_tap
 		self.can_edit = can_edit
 		self.impact = impact
+		self.missing = missing
 	}
 }
 
@@ -996,7 +1115,7 @@ public struct PermissionRequest: Codable, Sendable, Equatable, Hashable {
 /// 
 /// - `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。
 /// 期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は
-/// まだ出さない。
+/// 一覧の期限の札で「期限切れ」と出す。
 /// - `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ
 /// 使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う
 /// （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。
@@ -1021,6 +1140,32 @@ public enum AttentionResolution: String, Codable, Sendable, Equatable, Hashable 
 	/// 前提（`premise`）が変わったので失効させた（`dismissed`）。新しい判断待ちが出し直されていれば、
 	/// その `replaces` がこの判断待ちを指す。
 	case superseded
+}
+
+/// 判断を通したあと、元に戻せるか。
+public enum Reversibility: String, Codable, Sendable, Equatable, Hashable {
+	/// いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。
+	case instant
+	/// 期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。
+	case windowed
+	/// 戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。
+	case irreversible
+}
+
+/// 判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。
+public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
+	public let reversibility: Reversibility
+	/// 戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手
+	/// （知らせる先、止め方）を書く。`instant` では省いてよい。
+	public let how: String?
+	/// 戻せる期限。`windowed` だけに付ける。
+	public let until: Date?
+
+	public init(reversibility: Reversibility, how: String?, until: Date?) {
+		self.reversibility = reversibility
+		self.how = how
+		self.until = until
+	}
 }
 
 /// 判断待ち。
@@ -1055,16 +1200,23 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// エージェントが閉じたときは省く。
 	public let resolution: AttentionResolution?
 	/// 操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。
-	/// ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+	/// dot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を
+	/// 入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の
+	/// 判断待ちは省く。
 	public let risk: RiskTier?
 	/// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
 	/// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
 	public let by_policy: Bool?
+	/// やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、
+	/// 頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」
+	/// として入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、
+	/// 欄がない前の版の判断待ちは省く。
+	public let reversal: ReversalPlan?
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1085,6 +1237,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.resolution = resolution
 		self.risk = risk
 		self.by_policy = by_policy
+		self.reversal = reversal
 		self.display = display
 	}
 }
@@ -1134,6 +1287,40 @@ public struct RiskTierStats: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 欠けていたもの1つの数。
+public struct PacketGapCount: Codable, Sendable, Equatable, Hashable {
+	public let gap: PacketGap
+	public let count: UInt32
+
+	public init(gap: PacketGap, count: UInt32) {
+		self.gap = gap
+		self.count = count
+	}
+}
+
+/// 判断パケットの機械チェックの集計（#226）。数えた範囲（開いているものと、数えた閉じたもの）のうち、
+/// エージェントが `ask_user` で出した判断待ちだけを数える。
+/// 
+/// 今はまだ頼んだ側へ差し戻さず、印を付けて利用者に出す。`incomplete_percent` は「差し戻すべきだった
+/// 割合」として読む。
+public struct PacketStats: Codable, Sendable, Equatable, Hashable {
+	/// 調べた判断待ちの数。
+	public let checked: UInt32
+	/// どれか1つでも欠けていたもの。
+	public let incomplete: UInt32
+	/// 欠けていた割合（%、切り捨て）。調べたものがなければ省く。
+	public let incomplete_percent: UInt32?
+	/// 欠けていたものごとの数（[`crate::PacketGap::ALL`] の順）。1件で2つ欠けていれば両方に数える。
+	public let gaps: [PacketGapCount]
+
+	public init(checked: UInt32, incomplete: UInt32, incomplete_percent: UInt32?, gaps: [PacketGapCount]) {
+		self.checked = checked
+		self.incomplete = incomplete
+		self.incomplete_percent = incomplete_percent
+		self.gaps = gaps
+	}
+}
+
 /// `GET /v2/attention-stats` の応答。保存した判断待ちから、そのたびに数える。
 public struct AttentionStats: Codable, Sendable, Equatable, Hashable {
 	public let generated_at: Date
@@ -1147,13 +1334,19 @@ public struct AttentionStats: Codable, Sendable, Equatable, Hashable {
 	public let tiers: [RiskTierStats]
 	/// すべての判断待ちを種類ごとに。
 	public let kinds: [AttentionKindStats]
+	/// 判断パケットの機械チェックの集計（#226）。欄がない前の版は空として読む。
+	public let packets: PacketStats?
+	/// 注意の予算（#272）：いま開いている数、いちばん古い待ち、今日答えた数。欄がない前の版は省く。
+	public let budget: AttentionBudget?
 
-	public init(generated_at: Date, closed_counted: UInt32, closed_limit: UInt32, tiers: [RiskTierStats], kinds: [AttentionKindStats]) {
+	public init(generated_at: Date, closed_counted: UInt32, closed_limit: UInt32, tiers: [RiskTierStats], kinds: [AttentionKindStats], packets: PacketStats?, budget: AttentionBudget?) {
 		self.generated_at = generated_at
 		self.closed_counted = closed_counted
 		self.closed_limit = closed_limit
 		self.tiers = tiers
 		self.kinds = kinds
+		self.packets = packets
+		self.budget = budget
 	}
 }
 
@@ -1381,12 +1574,49 @@ public struct CardOrder: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
+public struct CardLaneOverlap: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let title: String
+	/// 重なる区画の名前。
+	public let lanes: [String]
+
+	public init(track: TrackId, title: String, lanes: [String]) {
+		self.track = track
+		self.title = title
+		self.lanes = lanes
+	}
+}
+
+/// 精査の勧め。
+public enum IdeaRecommendation: String, Codable, Sendable, Equatable, Hashable {
+	case adopt
+	case hold
+	case decline
+}
+
+/// 看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。
+public struct CardIdea: Codable, Sendable, Equatable, Hashable {
+	/// いちばん新しい精査の勧め。精査がなければ省く。
+	public let recommend: IdeaRecommendation?
+	/// 保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。
+	public let held_until: Date?
+
+	public init(recommend: IdeaRecommendation?, held_until: Date?) {
+		self.recommend = recommend
+		self.held_until = held_until
+	}
+}
+
 /// カードに描く値。deck-service が計算し、画面は描くだけにする。
 public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	/// 出すタグ（3つまで）。`kanban:`、`priority:`、列と同じ意味のタグは除いてある。
 	public let tags: [String]
 	/// つないだ最初の Issue。Issue のない Track では省く。
 	public let issue: CardIssue?
+	/// つないだ Issue すべて（つないだ順。最初の1つは `issue` と同じ）（#44）。Issue のない Track と、
+	/// この欄を返す前のサービスでは省く。
+	public let issues: [CardIssue]?
 	/// つないだ PR。なければ省く。
 	public let pr: CardPr?
 	/// Agent のバッジ。`tone` はカード全体の色にも使い、判断待ちがあれば待ちの色にする。
@@ -1401,16 +1631,53 @@ public struct CardDisplay: Codable, Sendable, Equatable, Hashable {
 	public let enqueue: GitHubItem?
 	/// 前の Track と後の Track。どちらもなければ省く。
 	public let order: CardOrder?
+	/// 区画の見込み（#309）。つないだ Issue の `area:<区画>` ラベルから読んだ区画の名前。見込みは
+	/// ロックに使わない（ロックは作業を始めるときに確定した [`Track::lanes`] だけ）。なければ省く。
+	public let planned_lanes: [String]?
+	/// 区画が重なる、採用した（Todo・作業中・Preview の）ほかの Track。区画は確定したもの
+	/// （[`Track::lanes`]）を、なければ見込みを比べる。空なら、採用しても並列に走れる見込み。
+	/// Done の Track と、区画が確定も見込みもない Track では省く。
+	public let lane_overlaps: [CardLaneOverlap]?
+	/// 提案したエージェントの名前（#289）。つないだ Issue に `AIagent: <名前>` のラベルがあり、その名前が
+	/// 提案を立てるエージェント（今は Muse だけ）のときに入る。利用者と bot のメモ（Idea の画面）と、
+	/// エージェントの提案を看板の候補で見分けるために出す。なければ省く。
+	public let proposed_by: String?
+	/// Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが
+	/// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
+	public let idea: CardIdea?
 
-	public init(tags: [String], issue: CardIssue?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?) {
+	public init(tags: [String], issue: CardIssue?, issues: [CardIssue]?, pr: CardPr?, agent: CardBadge, stale_agent: CardBadge, queue: CardBadge?, enqueue: GitHubItem?, order: CardOrder?, planned_lanes: [String]?, lane_overlaps: [CardLaneOverlap]?, proposed_by: String?, idea: CardIdea?) {
 		self.tags = tags
 		self.issue = issue
+		self.issues = issues
 		self.pr = pr
 		self.agent = agent
 		self.stale_agent = stale_agent
 		self.queue = queue
 		self.enqueue = enqueue
 		self.order = order
+		self.planned_lanes = planned_lanes
+		self.lane_overlaps = lane_overlaps
+		self.proposed_by = proposed_by
+		self.idea = idea
+	}
+}
+
+/// カードに出す、Track の作業セッション1つ（[`TrackCard::sessions`]）。
+public struct CardSession: Codable, Sendable, Equatable, Hashable {
+	public let session: SessionId
+	/// セッションの名前。なければ省く。
+	public let name: String?
+	public let state: SessionState
+	/// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事のうち最初の時刻
+	/// （紐づけを外して足し直したときは、足し直した時刻）。読めなければ省く。
+	public let started_at: Date?
+
+	public init(session: SessionId, name: String?, state: SessionState, started_at: Date?) {
+		self.session = session
+		self.name = name
+		self.state = state
+		self.started_at = started_at
 	}
 }
 
@@ -1534,6 +1801,168 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	public init(indexes: [UInt32], edits: String?) {
 		self.indexes = indexes
 		self.edits = edits
+	}
+}
+
+/// トークンの内訳。
+public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
+	public let input: Int64
+	public let output: Int64
+	/// キャッシュに書いた分。
+	public let cache_creation: Int64
+	/// キャッシュから読んだ分。
+	public let cache_read: Int64
+
+	public init(input: Int64, output: Int64, cache_creation: Int64, cache_read: Int64) {
+		self.input = input
+		self.output = output
+		self.cache_creation = cache_creation
+		self.cache_read = cache_read
+	}
+}
+
+/// 内訳の1行の種類。
+public enum ClaudeUsageShareKind: String, Codable, Sendable, Equatable, Hashable {
+	/// モデル1つ（`label` がモデルの名前）。
+	case model
+	/// Deck のセッション1つ。
+	case session
+	/// Deck の外のセッションをまとめたもの（記録はあるが、Deck が持っていないもの）。
+	case outside
+	/// 行が多すぎて、まとめた残り。
+	case rest
+}
+
+/// 内訳の1行。
+public struct ClaudeUsageShare: Codable, Sendable, Equatable, Hashable {
+	public let kind: ClaudeUsageShareKind
+	/// 画面に出す名前（モデルの名前、セッションの名前など）。
+	public let label: String
+	/// Deck のセッションのとき、その ID。
+	public let session: SessionId?
+	/// セッションを紐づけた企画。
+	public let project: ProjectId?
+	/// セッションを紐づけた Track。
+	public let track: TrackId?
+	public let tokens: ClaudeTokens
+	public let cost_micro_usd: Int64
+	public let requests: UInt32
+	public let unpriced_requests: UInt32
+
+	public init(kind: ClaudeUsageShareKind, label: String, session: SessionId?, project: ProjectId?, track: TrackId?, tokens: ClaudeTokens, cost_micro_usd: Int64, requests: UInt32, unpriced_requests: UInt32) {
+		self.kind = kind
+		self.label = label
+		self.session = session
+		self.project = project
+		self.track = track
+		self.tokens = tokens
+		self.cost_micro_usd = cost_micro_usd
+		self.requests = requests
+		self.unpriced_requests = unpriced_requests
+	}
+}
+
+/// 使った量の合計と、モデルごと・セッションごとの内訳。
+public struct ClaudeUsageBreakdown: Codable, Sendable, Equatable, Hashable {
+	public let tokens: ClaudeTokens
+	/// 金額の目安（100万分の1ドル）。単価の分からない応答は入らない。
+	public let cost_micro_usd: Int64
+	public let requests: UInt32
+	/// 単価が分からず、金額に入れられなかった応答の数。
+	public let unpriced_requests: UInt32
+	/// モデルごと（金額の多い順）。
+	public let by_model: [ClaudeUsageShare]
+	/// セッションごと（金額の多い順）。Deck の外のセッションは1行にまとめ、多すぎる分は「ほか」にまとめる。
+	public let by_session: [ClaudeUsageShare]
+
+	public init(tokens: ClaudeTokens, cost_micro_usd: Int64, requests: UInt32, unpriced_requests: UInt32, by_model: [ClaudeUsageShare], by_session: [ClaudeUsageShare]) {
+		self.tokens = tokens
+		self.cost_micro_usd = cost_micro_usd
+		self.requests = requests
+		self.unpriced_requests = unpriced_requests
+		self.by_model = by_model
+		self.by_session = by_session
+	}
+}
+
+/// 5時間のブロック1つ。
+public struct ClaudeUsageBlock: Codable, Sendable, Equatable, Hashable {
+	/// 始まり（最初の使用を UTC の「時」に切り下げた時刻）。
+	public let started_at: Date
+	/// 終わり（始まりの5時間後）。
+	public let ends_at: Date
+	/// ブロックの中の最初の使用。
+	public let first_used_at: Date
+	/// ブロックの中の最後の使用。
+	public let last_used_at: Date
+	public let tokens: ClaudeTokens
+	/// 数えた応答の数。
+	public let requests: UInt32
+	/// 使ったモデル（記録の名前のまま、名前の順）。
+	public let models: [String]
+	/// 1分あたりの合計のトークン（最初と最後の使用の間で割る）。いまのブロックで、使用が2回以上
+	/// あって時刻がずれているときだけ入れる。
+	public let tokens_per_minute: Int64?
+	/// 今の速さが続いたら、ブロックの終わりまでに使う合計のトークン（見込み）。
+	/// `tokens_per_minute` があるときだけ入れる。
+	public let projected_tokens: Int64?
+	/// 金額の目安（100万分の1ドル）。API の単価に直した額で、サブスクリプションで払う額ではない。
+	/// 記録に金額があればそれを、なければトークン数と単価表から出す。単価の分からない応答は入らない。
+	public let cost_micro_usd: Int64?
+	/// 今の速さが続いたら、ブロックの終わりまでにかかる金額の目安（100万分の1ドル）。
+	/// `projected_tokens` があるときだけ入れる。
+	public let projected_cost_micro_usd: Int64?
+	/// 単価が分からず、金額に入れられなかった応答の数。
+	public let unpriced_requests: UInt32?
+	/// 内訳。いまのブロックだけに入れる。
+	public let breakdown: ClaudeUsageBreakdown?
+
+	public init(started_at: Date, ends_at: Date, first_used_at: Date, last_used_at: Date, tokens: ClaudeTokens, requests: UInt32, models: [String], tokens_per_minute: Int64?, projected_tokens: Int64?, cost_micro_usd: Int64?, projected_cost_micro_usd: Int64?, unpriced_requests: UInt32?, breakdown: ClaudeUsageBreakdown?) {
+		self.started_at = started_at
+		self.ends_at = ends_at
+		self.first_used_at = first_used_at
+		self.last_used_at = last_used_at
+		self.tokens = tokens
+		self.requests = requests
+		self.models = models
+		self.tokens_per_minute = tokens_per_minute
+		self.projected_tokens = projected_tokens
+		self.cost_micro_usd = cost_micro_usd
+		self.projected_cost_micro_usd = projected_cost_micro_usd
+		self.unpriced_requests = unpriced_requests
+		self.breakdown = breakdown
+	}
+}
+
+/// Claude の5時間の利用枠のうち、サービスの PC で使った量（`GET /v2/host-status` の一部）。
+/// 
+/// Claude Code の会話の記録（JSONL）にある応答ごとのトークン数を、ccusage の `blocks` と同じ決まりで
+/// 5時間のブロックに分けて数える。
+/// 
+/// - ブロックは、最初の使用の時刻を UTC の「時」に切り下げたところから5時間。終わった後か、前の使用から
+/// 5時間あいた後の最初の使用で、次のブロックが始まる。
+/// - 利用枠はアカウントごとだが、数えるのはこの PC の記録だけ（ほかの PC や claude.ai の分は入らない）。
+/// - Anthropic は上限の数を出していないので、終わったブロックのうち最も多く使った量を目安にする。
+/// - トークン数は 5 時間で `u32` を超えうるので、[`UsageTotal`](crate::UsageTotal) と同じく `i64` を
+/// 54 ビットの範囲（`I54`）として書き出す。
+public struct ClaudeUsage: Codable, Sendable, Equatable, Hashable {
+	/// 数えた範囲の始まり。これより前の記録は読まない。
+	public let counted_since: Date
+	/// いまのブロック。直近の5時間に使っていなければ省く。
+	public let current: ClaudeUsageBlock?
+	/// 数えた範囲の終わったブロック。新しい順。
+	public let finished: [ClaudeUsageBlock]
+	/// 終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。終わったブロックがなければ省く。
+	public let largest_finished_tokens: Int64?
+	/// 数えた範囲（`counted_since` から今まで）の合計と内訳。
+	public let range: ClaudeUsageBreakdown?
+
+	public init(counted_since: Date, current: ClaudeUsageBlock?, finished: [ClaudeUsageBlock], largest_finished_tokens: Int64?, range: ClaudeUsageBreakdown?) {
+		self.counted_since = counted_since
+		self.current = current
+		self.finished = finished
+		self.largest_finished_tokens = largest_finished_tokens
+		self.range = range
 	}
 }
 
@@ -1854,6 +2283,104 @@ public struct CoordinatorSendOutcome: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 費用とトークンの合計。
+public struct CostTally: Codable, Sendable, Equatable, Hashable {
+	/// 金額の目安（100万分の1ドル）。
+	public let cost_micro_usd: Int64
+	public let input_tokens: Int64
+	public let output_tokens: Int64
+	public let cache_read_tokens: Int64
+	/// 数えたターンの数。
+	public let turns: UInt32
+	/// ターンを数えたセッションの数。
+	public let sessions: UInt32
+
+	public init(cost_micro_usd: Int64, input_tokens: Int64, output_tokens: Int64, cache_read_tokens: Int64, turns: UInt32, sessions: UInt32) {
+		self.cost_micro_usd = cost_micro_usd
+		self.input_tokens = input_tokens
+		self.output_tokens = output_tokens
+		self.cache_read_tokens = cache_read_tokens
+		self.turns = turns
+		self.sessions = sessions
+	}
+}
+
+/// 台帳の1行の種類。
+public enum CostLedgerRowKind: String, Codable, Sendable, Equatable, Hashable {
+	/// 企画1つ（`project`）。
+	case project
+	/// Track 1つ（`track` と、その `project`）。
+	case track
+	/// 実行役1つ（`role` と `model`。分からなければ省く）。
+	case executor
+	/// どの企画にも紐づいていないセッションをまとめたもの。
+	case unbound
+	/// いくつもの企画に紐づくセッションをまとめたもの。
+	case shared
+}
+
+/// 台帳の1行。
+public struct CostLedgerRow: Codable, Sendable, Equatable, Hashable {
+	public let kind: CostLedgerRowKind
+	/// 画面に出す名前（企画や Track の名前、「作業 / claude-sonnet-4-5」など）。
+	public let label: String
+	public let project: ProjectId?
+	public let track: TrackId?
+	public let role: SessionRole?
+	public let model: String?
+	public let tally: CostTally
+
+	public init(kind: CostLedgerRowKind, label: String, project: ProjectId?, track: TrackId?, role: SessionRole?, model: String?, tally: CostTally) {
+		self.kind = kind
+		self.label = label
+		self.project = project
+		self.track = track
+		self.role = role
+		self.model = model
+		self.tally = tally
+	}
+}
+
+/// 費用の台帳。
+public struct CostLedger: Codable, Sendable, Equatable, Hashable {
+	public let generated_at: Date
+	/// 数えた期間の始まり（含む）。
+	public let since: Date
+	/// 数えた期間の終わり（含まない）。
+	public let until: Date
+	/// 期間の合計。
+	public let total: CostTally
+	/// 企画ごと（金額の多い順）。「紐づけなし」と「いくつもの企画」も1行ずつ入る。
+	public let by_project: [CostLedgerRow]
+	/// Track ごと（金額の多い順）。Track に紐づいていないセッションは入らない。
+	public let by_track: [CostLedgerRow]
+	/// 実行役（セッションの役割とモデルの組）ごと（金額の多い順）。
+	public let by_executor: [CostLedgerRow]
+
+	public init(generated_at: Date, since: Date, until: Date, total: CostTally, by_project: [CostLedgerRow], by_track: [CostLedgerRow], by_executor: [CostLedgerRow]) {
+		self.generated_at = generated_at
+		self.since = since
+		self.until = until
+		self.total = total
+		self.by_project = by_project
+		self.by_track = by_track
+		self.by_executor = by_executor
+	}
+}
+
+/// 台帳の期間。どちらも省けば直近7日。
+public struct CostLedgerQuery: Codable, Sendable, Equatable, Hashable {
+	/// この時刻以後に終わったターンを数える。省けば `until` の7日前。
+	public let since: Date?
+	/// この時刻より前に終わったターンを数える。省けば今。
+	public let until: Date?
+
+	public init(since: Date?, until: Date?) {
+		self.since = since
+		self.until = until
+	}
+}
+
 /// CPU。
 public struct CpuStatus: Codable, Sendable, Equatable, Hashable {
 	/// 論理コアの数。
@@ -2110,15 +2637,18 @@ public struct CreateTrackRequest: Codable, Sendable, Equatable, Hashable {
 	public let tags: [Tag]?
 	/// 手で付けたもの（[`LinkOrigin::Manual`]）になる。
 	public let links: [TrackItem]?
+	/// 作業セッションに使うモデル（[`Track::model`]）。省けば継承。
+	public let model: String?
 	public let idempotency_key: IdempotencyKey
 
-	public init(project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackItem]?, idempotency_key: IdempotencyKey) {
+	public init(project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackItem]?, model: String?, idempotency_key: IdempotencyKey) {
 		self.project = project
 		self.title = title
 		self.column = column
 		self.priority = priority
 		self.tags = tags
 		self.links = links
+		self.model = model
 		self.idempotency_key = idempotency_key
 	}
 }
@@ -3106,6 +3636,59 @@ public struct GpuStatus: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 選んだハーネス：別リポジトリの名前（設定の `agent_repos` の `name`）と、ハーネスの名前（フォルダの名前）。
+public struct HarnessRef: Codable, Sendable, Equatable, Hashable {
+	public let repo: String
+	public let name: String
+
+	public init(repo: String, name: String) {
+		self.repo = repo
+		self.name = name
+	}
+}
+
+/// 今選べるハーネス1つ（別リポジトリの今の `current` の commit で確かめたもの）。
+public struct HarnessChoice: Codable, Sendable, Equatable, Hashable {
+	public let harness: HarnessRef
+	/// 確かめた commit の ID（16進）。
+	public let commit: String
+	/// ハーネスに書いた短い説明。
+	public let description: String?
+
+	public init(harness: HarnessRef, commit: String, description: String?) {
+		self.harness = harness
+		self.commit = commit
+		self.description = description
+	}
+}
+
+/// 企画が選んでいるハーネス。選んでいない企画は、組み込みのハーネスで動く。
+public struct ProjectHarness: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let harness: HarnessRef
+	public let updated_at: Date
+
+	public init(project: ProjectId, harness: HarnessRef, updated_at: Date) {
+		self.project = project
+		self.harness = harness
+		self.updated_at = updated_at
+	}
+}
+
+/// 選べるハーネスと、企画ごとの選択（`GET /v2/harnesses`、`POST /v2/project-harness` の応答）。
+public struct HarnessesResponse: Codable, Sendable, Equatable, Hashable {
+	/// 今選べるもの（別リポジトリの設定の順、その中は名前の順）。
+	public let choices: [HarnessChoice]
+	/// 企画ごとの選択（企画の ID の順）。選んだハーネスが今読めなくても残す（その企画の作業は始めずに
+	/// 判断待ちにする）。
+	public let selected: [ProjectHarness]
+
+	public init(choices: [HarnessChoice], selected: [ProjectHarness]) {
+		self.choices = choices
+		self.selected = selected
+	}
+}
+
 /// 履歴の1件の中身。
 public enum HistoryContent: Codable, Sendable, Equatable, Hashable {
 	/// 文字だけの項目（Issue の列の移動、PR の作成と merge、文字だけの報告）。
@@ -3185,13 +3768,17 @@ public struct HistoryLine: Codable, Sendable, Equatable, Hashable {
 	public let url: String?
 	public let work: WorkRef?
 	public let thread: ThreadId?
+	/// スレッドの投稿を書いた人や Agent の名乗り（[`ThreadPost::author`]）。確かめていない値。
+	/// 名乗りのない投稿と、投稿でない行は `None`。
+	public let author: String?
 
-	public init(kind: HistoryLineKind, text: String, url: String?, work: WorkRef?, thread: ThreadId?) {
+	public init(kind: HistoryLineKind, text: String, url: String?, work: WorkRef?, thread: ThreadId?, author: String?) {
 		self.kind = kind
 		self.text = text
 		self.url = url
 		self.work = work
 		self.thread = thread
+		self.author = author
 	}
 }
 
@@ -3410,8 +3997,10 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 	public let max_live_processes: UInt32?
 	/// 測れなかったものの説明（Linux 以外で動かしたときなど）。なければ省く。
 	public let note: String?
+	/// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
+	public let claude_usage: ClaudeUsage?
 
-	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?) {
+	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?) {
 		self.generated_at = generated_at
 		self.host = host
 		self.host_name = host_name
@@ -3423,6 +4012,7 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 		self.live_processes = live_processes
 		self.max_live_processes = max_live_processes
 		self.note = note
+		self.claude_usage = claude_usage
 	}
 }
 
@@ -3540,6 +4130,25 @@ public struct Idea: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 利用者が決めた保留1つ。
+public struct IdeaHold: Codable, Sendable, Equatable, Hashable {
+	/// この時刻まで寝かせる。
+	public let until: Date
+	/// 保留の理由。書いていなければ省く。
+	public let reason: String?
+	/// 保留を書いた時刻。
+	public let at: Date
+	/// コメントの URL。
+	public let url: String
+
+	public init(until: Date, reason: String?, at: Date, url: String) {
+		self.until = until
+		self.reason = reason
+		self.at = at
+		self.url = url
+	}
+}
+
 public enum ApprovalMode: String, Codable, Sendable, Equatable, Hashable {
 	case auto
 	case manual
@@ -3564,6 +4173,44 @@ public struct IdeaList: Codable, Sendable, Equatable, Hashable {
 
 	public init(ideas: [Idea]) {
 		self.ideas = ideas
+	}
+}
+
+/// AI が書いた精査1つ。
+public struct IdeaReview: Codable, Sendable, Equatable, Hashable {
+	/// 勧め。
+	public let recommend: IdeaRecommendation
+	/// 精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。
+	public let text_markdown: String
+	/// 書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。
+	public let by: String?
+	/// コメントを書いた時刻。
+	public let at: Date
+	/// コメントの URL。
+	public let url: String
+
+	public init(recommend: IdeaRecommendation, text_markdown: String, by: String?, at: Date, url: String) {
+		self.recommend = recommend
+		self.text_markdown = text_markdown
+		self.by = by
+		self.at = at
+		self.url = url
+	}
+}
+
+/// Idea の作業（Issue）の精査と判断の写し（[`crate::WorkSummary::triage`]）。
+public struct IdeaTriage: Codable, Sendable, Equatable, Hashable {
+	/// いちばん新しい精査。なければ省く。
+	public let review: IdeaReview?
+	/// 最後の保留。保留のあとに Deck の名義の目印のないコメントか見送りが付いていれば、もう続いていない
+	/// ので省く（AI の精査では省かない）。
+	/// 日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。
+	/// 画面はこの欄で保留中かを決め直さない。
+	public let hold: IdeaHold?
+
+	public init(review: IdeaReview?, hold: IdeaHold?) {
+		self.review = review
+		self.hold = hold
 	}
 }
 
@@ -3595,9 +4242,9 @@ public struct LaneHolder: Codable, Sendable, Equatable, Hashable {
 
 /// Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。
 /// 
-/// 作業を始めた Track は、選んだ PR が merge か close されるまで（PR がなければ Done の列に入るか
-/// しまうまで）、自分の区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる
-/// （共有の区画 `api`・`store.schema`・`docs`・`ci` も同じ）。
+/// 作業を始めた Track は、Done の列に入るかしまうまで（PR の merge・close では外れない）、自分の
+/// 区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる（共有の区画
+/// `api`・`store.schema`・`docs`・`ci` も同じ）。
 public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	/// この Track が今持っている区画。
 	public let held: [String]?
@@ -3607,6 +4254,348 @@ public struct LaneLock: Codable, Sendable, Equatable, Hashable {
 	public init(held: [String]?, waiting: [LaneHolder]?) {
 		self.held = held
 		self.waiting = waiting
+	}
+}
+
+/// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
+/// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
+/// 中身は持たない。
+public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
+	/// 実行役の名前（`claude_code` など）。
+	public let executor: String
+	/// 起動に渡したモデル（別名のこともある。実際に解いたモデルは `AgentSession::model`）。
+	public let model: String?
+	public let effort: Effort?
+	public let permission_mode: String?
+	/// 起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ
+	/// （SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。
+	public let settings_hash: String
+	/// この設定で起動した時刻。
+	public let at: Date
+
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date) {
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.permission_mode = permission_mode
+		self.settings_hash = settings_hash
+		self.at = at
+	}
+}
+
+/// 呼ばれた入口。
+public enum McpCallServer: String, Codable, Sendable, Equatable, Hashable {
+	/// 統括 bot の MCP（`/mcp/{coordinator}`）。`caller` は bot（統括）の ID。
+	case dot
+	/// Claude Duet の窓口の MCP（サービスの PC の `claude` から）。
+	case duet
+	/// クラウドのエージェントの MCP の、Track のトークン。`caller` は引数の Track（あれば）。
+	case cloudTrack = "cloud_track"
+	/// クラウドのエージェントの MCP の、掲示板のトークン。
+	case cloudBoard = "cloud_board"
+	/// クラウドのエージェントの MCP の、窓口のエージェント（Duet・Muse など）。`caller` はその名前。
+	case cloudAgent = "cloud_agent"
+}
+
+/// 呼び出し1件の記録。
+public struct McpCall: Codable, Sendable, Equatable, Hashable {
+	public let id: McpCallId
+	/// 呼ばれた時刻。
+	public let at: Date
+	public let server: McpCallServer
+	/// 呼んだもの（bot の ID、エージェントの名前、Track）。分からなければ持たない。
+	public let caller: String?
+	/// 道具の名前。
+	public let tool: String
+	/// 引数の要約（JSON の形の文字。伏せた値と切った文字を含む）。引数がなければ空。
+	public let arguments: String
+	/// 道具が失敗を返したか。
+	public let failed: Bool
+	/// 失敗の文の先頭。成功なら持たない。
+	public let error: String?
+	/// 返却の本文の文字数（中身は残さない）。
+	public let result_chars: UInt32
+	/// 呼ばれてから返すまでの時間（ミリ秒）。
+	public let duration_ms: UInt32
+
+	public init(id: McpCallId, at: Date, server: McpCallServer, caller: String?, tool: String, arguments: String, failed: Bool, error: String?, result_chars: UInt32, duration_ms: UInt32) {
+		self.id = id
+		self.at = at
+		self.server = server
+		self.caller = caller
+		self.tool = tool
+		self.arguments = arguments
+		self.failed = failed
+		self.error = error
+		self.result_chars = result_chars
+		self.duration_ms = duration_ms
+	}
+}
+
+/// `GET /v2/mcp-calls` の応答。
+public struct McpCallPage: Codable, Sendable, Equatable, Hashable {
+	public let generated_at: Date
+	/// 新しい順。
+	public let calls: [McpCall]
+	/// もっと古いもの（絞り込みに合うもの）があるか。
+	public let has_more: Bool
+	/// もっと古いものを取るときに `before` に入れる値。`has_more` が偽なら持たない。
+	public let next_before: McpCallId?
+	/// 残っている記録のうち最も古いものの時刻。記録は大きさの上限を超えると古い方から消える。
+	/// まだ記録がなければ持たない。
+	public let kept_since: Date?
+	/// 絞り込みの選択肢に使う、残っている記録の呼んだものと道具の名前（重なりなし、名前の順）。
+	public let callers: [String]
+	public let tools: [String]
+
+	public init(generated_at: Date, calls: [McpCall], has_more: Bool, next_before: McpCallId?, kept_since: Date?, callers: [String], tools: [String]) {
+		self.generated_at = generated_at
+		self.calls = calls
+		self.has_more = has_more
+		self.next_before = next_before
+		self.kept_since = kept_since
+		self.callers = callers
+		self.tools = tools
+	}
+}
+
+/// `GET /v2/mcp-calls` の問い合わせ。`before` より古いものを、新しい順に返す。絞り込みは全部 AND。
+public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
+	public let before: McpCallId?
+	/// 1回に返す件数。省くと [`MCP_CALL_DEFAULT_LIMIT`]、上限は [`MCP_CALL_MAX_LIMIT`]。
+	public let limit: UInt32?
+	/// 入口で絞る。
+	public let server: McpCallServer?
+	/// 呼んだもので絞る（一致）。
+	public let caller: String?
+	/// 道具の名前で絞る（一致）。
+	public let tool: String?
+	/// 真なら失敗だけ。
+	public let failed: Bool?
+
+	public init(before: McpCallId?, limit: UInt32?, server: McpCallServer?, caller: String?, tool: String?, failed: Bool?) {
+		self.before = before
+		self.limit = limit
+		self.server = server
+		self.caller = caller
+		self.tool = tool
+		self.failed = failed
+	}
+}
+
+/// サーバーとのつなぎ方。
+public enum McpTransport: String, Codable, Sendable, Equatable, Hashable {
+	/// サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。
+	case stdio
+	/// URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。
+	case http
+}
+
+/// 取り込める候補1つ。値は返さない。
+public struct McpImportCandidate: Codable, Sendable, Equatable, Hashable {
+	/// 取り込むときに指す鍵（読んだ場所と名前から作る）。
+	public let key: String
+	public let name: String
+	/// 読んだ場所（「全部の企画」「/home/…/repo の企画」など）。
+	public let origin: String
+	/// 扱えるつなぎ方なら書く。
+	public let transport: McpTransport?
+	/// コマンドと引数か、URL。
+	public let target: String
+	public let env: [String]?
+	public let headers: [String]?
+	/// 同じ名前のサーバーがもう置いてある（取り込むと置き換える）。
+	public let exists: Bool
+	/// 取り込めないわけ。あれば選べない。
+	public let problem: String?
+
+	public init(key: String, name: String, origin: String, transport: McpTransport?, target: String, env: [String]?, headers: [String]?, exists: Bool, problem: String?) {
+		self.key = key
+		self.name = name
+		self.origin = origin
+		self.transport = transport
+		self.target = target
+		self.env = env
+		self.headers = headers
+		self.exists = exists
+		self.problem = problem
+	}
+}
+
+/// 取り込みの候補（`POST /v2/mcp-servers/import/preview` の応答）。
+public struct McpImportPreview: Codable, Sendable, Equatable, Hashable {
+	public let candidates: [McpImportCandidate]
+
+	public init(candidates: [McpImportCandidate]) {
+		self.candidates = candidates
+	}
+}
+
+/// どこから取り込むか（#88 の②）。
+public enum McpImportSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 貼った設定（[`McpImportRequest::text`]）。Claude Desktop の `claude_desktop_config.json`、
+	/// Claude Code の `.mcp.json`・`~/.claude.json`、Cursor の `mcp.json`（`mcpServers`）と、
+	/// VS Code の `mcp.json`（`servers`）を読む。
+	case pasted
+	/// サービスの PC の Claude Code の設定（`~/.claude.json`、`CLAUDE_CONFIG_DIR` があればその中）。
+	/// 全部の企画で使う分（user）と、企画ごとの分（local）を読む。
+	case claudeCode = "claude_code"
+}
+
+/// 取り込みの候補を見る（`POST /v2/mcp-servers/import/preview`）か、選んで取り込む
+/// （`POST /v2/mcp-servers/import`）。
+public struct McpImportRequest: Codable, Sendable, Equatable, Hashable {
+	public let source: McpImportSource
+	/// 貼った設定（[`McpImportSource::Pasted`] のとき）。
+	public let text: String?
+	/// 取り込む候補の [`McpImportCandidate::key`]。見るだけのときは空。同じ名前のサーバーが
+	/// あれば置き換える。
+	public let keys: [String]?
+
+	public init(source: McpImportSource, text: String?, keys: [String]?) {
+		self.source = source
+		self.text = text
+		self.keys = keys
+	}
+}
+
+/// 環境変数かヘッダーの1つ。
+public struct McpSecretEntry: Codable, Sendable, Equatable, Hashable {
+	public let name: String
+	/// 値。直すときに省くと、同じ名前の前の値のままにする（前の値がなければ失敗）。
+	public let value: String?
+
+	public init(name: String, value: String?) {
+		self.name = name
+		self.value = value
+	}
+}
+
+/// つながるか試した結果。`initialize` に答え、`tools/list` で道具の一覧が取れたら `ok`。
+public struct McpServerTest: Codable, Sendable, Equatable, Hashable {
+	public let at: Date
+	public let ok: Bool
+	/// 試し始めてから終わるまで（ミリ秒）。
+	public let duration_ms: UInt32
+	/// サーバーが名乗った名前（`serverInfo.name`）。
+	public let server_name: String?
+	public let server_version: String?
+	/// サーバーが選んだ MCP の版。
+	public let protocol_version: String?
+	/// 道具の名前（先頭の [`MCP_SERVER_TEST_TOOLS`] 個まで）。
+	public let tools: [String]?
+	/// 道具の数（並べなかったものも数える）。
+	public let tool_count: UInt32
+	/// つながらなかったわけ。鍵らしい文字は伏せてある。
+	public let error: String?
+
+	public init(at: Date, ok: Bool, duration_ms: UInt32, server_name: String?, server_version: String?, protocol_version: String?, tools: [String]?, tool_count: UInt32, error: String?) {
+		self.at = at
+		self.ok = ok
+		self.duration_ms = duration_ms
+		self.server_name = server_name
+		self.server_version = server_version
+		self.protocol_version = protocol_version
+		self.tools = tools
+		self.tool_count = tool_count
+		self.error = error
+	}
+}
+
+/// 置いてあるサーバー1つ。`env`・`headers` は名前だけで、値は返さない。
+public struct McpServer: Codable, Sendable, Equatable, Hashable {
+	public let name: String
+	public let transport: McpTransport
+	/// 起こすコマンド（`stdio` のとき）。
+	public let command: String?
+	/// コマンドの引数（`stdio` のとき）。
+	public let args: [String]?
+	/// つなぐ URL（`http` のとき）。
+	public let url: String?
+	/// 置いてある環境変数の名前。
+	public let env: [String]?
+	/// 置いてあるヘッダーの名前。
+	public let headers: [String]?
+	/// サービスが起きてから最後に試した結果。まだ試していなければ省く。
+	public let last_test: McpServerTest?
+
+	public init(name: String, transport: McpTransport, command: String?, args: [String]?, url: String?, env: [String]?, headers: [String]?, last_test: McpServerTest?) {
+		self.name = name
+		self.transport = transport
+		self.command = command
+		self.args = args
+		self.url = url
+		self.env = env
+		self.headers = headers
+		self.last_test = last_test
+	}
+}
+
+/// サーバーの一覧（`GET /v2/mcp-servers` と、足す・直す・消すの応答）。名前の順。
+public struct McpServerList: Codable, Sendable, Equatable, Hashable {
+	public let servers: [McpServer]
+
+	public init(servers: [McpServer]) {
+		self.servers = servers
+	}
+}
+
+/// サーバーを名前で指す（`POST /v2/mcp-servers/delete`・`POST /v2/mcp-servers/test`）。
+public struct McpServerNameRequest: Codable, Sendable, Equatable, Hashable {
+	public let name: String
+
+	public init(name: String) {
+		self.name = name
+	}
+}
+
+/// 良くなる向き。
+public enum MetricDirection: String, Codable, Sendable, Equatable, Hashable {
+	/// 大きいほど良い（当たりの割合、処理の速さ）。
+	case higherIsBetter = "higher_is_better"
+	/// 小さいほど良い（応答の時間、大きさ、失敗の数）。
+	case lowerIsBetter = "lower_is_better"
+}
+
+/// 採る条件。
+public enum AcceptRule: String, Codable, Sendable, Equatable, Hashable {
+	/// 基準よりノイズの幅を超えて良い。
+	case beatsBaseline = "beats_baseline"
+	/// 目標に届いている。
+	case reachesTarget = "reaches_target"
+	/// 基準よりノイズの幅を超えて良く、目標にも届いている。
+	case both
+}
+
+/// 計測の契約。候補を試す前に決め、試している間は変えない。
+public struct MeasurementContract: Codable, Sendable, Equatable, Hashable {
+	/// 測るもの（単位を含む。例「p95 の応答時間（ms）」）。
+	public let metric: String
+	public let direction: MetricDirection
+	/// 今の値（候補を試す前に、同じやり方で測ったもの）。
+	public let baseline: Double
+	/// 目標の値。
+	public let target: Double
+	/// これ以下の差は誤差とみなす幅（0 以上、`metric` と同じ単位）。
+	public let noise_floor: Double
+	/// 1つの候補を何回（seed を変えて）測るか。判定には平均を使う。
+	public let seeds: UInt32
+	/// 取り置きのデータ（候補を作るときに見せない、確かめだけに使うもの）の説明。
+	public let held_out: String?
+	/// してはいけないこと（計測の仕掛けやベンチマークを書き換える、など）。
+	public let forbidden: [String]?
+	public let rule: AcceptRule
+
+	public init(metric: String, direction: MetricDirection, baseline: Double, target: Double, noise_floor: Double, seeds: UInt32, held_out: String?, forbidden: [String]?, rule: AcceptRule) {
+		self.metric = metric
+		self.direction = direction
+		self.baseline = baseline
+		self.target = target
+		self.noise_floor = noise_floor
+		self.seeds = seeds
+		self.held_out = held_out
+		self.forbidden = forbidden
+		self.rule = rule
 	}
 }
 
@@ -3833,6 +4822,60 @@ public struct NoteSent: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 通知を1通送った結果（`POST /v2/notification-settings/test` の応答でもある）。
+public struct NotificationAttempt: Codable, Sendable, Equatable, Hashable {
+	public let at: Date
+	/// 画面から送ったテストの1通か。
+	public let test: Bool
+	/// ntfy のサーバーが受け取ったか。スマホに届いたかまでは分からない。
+	public let ok: Bool
+	/// 送れなかったわけ。
+	public let error: String?
+
+	public init(at: Date, test: Bool, ok: Bool, error: String?) {
+		self.at = at
+		self.test = test
+		self.ok = ok
+		self.error = error
+	}
+}
+
+/// 通知の今の設定（`GET /v2/notification-settings`、`POST /v2/notification-settings` の応答）。
+public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
+	/// 判断待ちを知らせるか。送り先（`topic`）がなければ常に `false`。
+	public let enabled: Bool
+	/// ntfy のサーバー（`https://ntfy.sh` など）。
+	public let server: String
+	/// 送る topic。まだ決めていなければ省く。ntfy.sh では topic を知る人は誰でも読めるので、推測されない
+	/// 名前にする。
+	public let topic: String?
+	/// 鍵（トークン）を付けて送るか。鍵は設定ファイルの `ntfy.token_file` にだけ書ける。サーバーを設定
+	/// ファイルと別のものに変えると、鍵をほかのサーバーへ渡さないよう付けない。
+	public let uses_token: Bool
+	/// 判断待ちの中身（問いと作業）も送るか。`false` なら種類だけを送る。
+	public let detail: Bool
+	/// 通知を押したときに開く Deck の Web 版の URL。省くと通知を押しても何も開かない。
+	public let click: String?
+	/// 判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。
+	public let delay_secs: UInt32
+	/// 画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。
+	public let changed_on_screen: Bool
+	/// サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。
+	public let last: NotificationAttempt?
+
+	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
+		self.enabled = enabled
+		self.server = server
+		self.topic = topic
+		self.uses_token = uses_token
+		self.detail = detail
+		self.click = click
+		self.delay_secs = delay_secs
+		self.changed_on_screen = changed_on_screen
+		self.last = last
+	}
+}
+
 /// 省いた理由。
 public enum OmitReason: String, Codable, Sendable, Equatable, Hashable {
 	/// 思考の本文（thinking）。`detail` によらず送らない。
@@ -3848,6 +4891,78 @@ public struct OmittedBlock: Codable, Sendable, Equatable, Hashable {
 	public init(reason: OmitReason, block_id: BlockId?) {
 		self.reason = reason
 		self.block_id = block_id
+	}
+}
+
+/// おやすみモードの1晩の範囲。
+public struct OvernightSpan: Codable, Sendable, Equatable, Hashable {
+	/// ON にした時刻。
+	public let since: Date
+	/// 終わる時刻（ON の間は予定、終わった夜は実際の時刻）。
+	public let until: Date
+
+	public init(since: Date, until: Date) {
+		self.since = since
+		self.until = until
+	}
+}
+
+/// おやすみモードの今の状態（`GET /v2/overnight`、`POST /v2/overnight` の応答）。
+public struct OvernightMode: Codable, Sendable, Equatable, Hashable {
+	/// ON の間の夜。`until` は終わる予定の時刻。OFF なら省く。
+	public let active: OvernightSpan?
+	/// 最後に終わった夜。`until` は実際に終わった時刻（予定より早く OFF にしたらその時刻）。朝のまとめは
+	/// この範囲の判断待ちから作る。まだ一度も終わっていなければ省く。
+	public let last: OvernightSpan?
+
+	public init(active: OvernightSpan?, last: OvernightSpan?) {
+		self.active = active
+		self.last = last
+	}
+}
+
+/// おやすみモードで Deck が決めた判断1件の戻し方。
+public struct OvernightUndo: Codable, Sendable, Equatable, Hashable {
+	/// 戻し方を書いた判断待ち（[`OvernightSummary::decided`] の ID）。
+	public let attention: AttentionId
+	/// 戻し方（利用者が読む1〜2文）。
+	public let how: String
+
+	public init(attention: AttentionId, how: String) {
+		self.attention = attention
+		self.how = how
+	}
+}
+
+/// 最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通
+/// 送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。
+public struct OvernightSummary: Codable, Sendable, Equatable, Hashable {
+	/// まとめた夜。
+	public let night: OvernightSpan
+	/// 夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは
+	/// `notices` に分ける。
+	public let waiting: [AttentionItem]
+	/// 夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」
+	/// もの）。`answer` が何を選んだか。
+	public let decided: [AttentionItem]?
+	/// `decided` の判断ごとの戻し方（`attention` が `decided` の ID）。戻し方を書けないものは載せない。
+	public let undo: [OvernightUndo]?
+	/// 夜のあいだに、答えがないまま期限が来て断った権限の確認。
+	public let declined: [AttentionItem]
+	/// 夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた
+	/// 判断待ち（推す案で進めたものと、取り消したもの）。権限の確認は `declined` に分ける。
+	public let timed_out: [AttentionItem]
+	/// 夜のあいだに出た、開発の止まりと作業のぶつかりの知らせ（今も開いているものも閉じたものも）。
+	public let notices: [AttentionItem]
+
+	public init(night: OvernightSpan, waiting: [AttentionItem], decided: [AttentionItem]?, undo: [OvernightUndo]?, declined: [AttentionItem], timed_out: [AttentionItem], notices: [AttentionItem]) {
+		self.night = night
+		self.waiting = waiting
+		self.decided = decided
+		self.undo = undo
+		self.declined = declined
+		self.timed_out = timed_out
+		self.notices = notices
 	}
 }
 
@@ -3910,6 +5025,23 @@ public enum CiState: String, Codable, Sendable, Equatable, Hashable {
 	case failed
 }
 
+/// PR の出どころ（[`PrRef::origin`]）。公開のリポジトリでは誰でも fork から PR を出せるので、
+/// 自動の流れ（Track のつなぎ・レビュー・キュー）に入れてよいかをこれで分ける。
+public struct PrOrigin: Codable, Sendable, Equatable, Hashable {
+	/// PR を出した GitHub のアカウント（login）。アカウントが消えていれば空。
+	public let author: String
+	/// head のブランチの名前。
+	public let head_branch: String
+	/// head のブランチがこのリポジトリの外（fork、または消えた fork）にある。
+	public let cross_repository: Bool
+
+	public init(author: String, head_branch: String, cross_repository: Bool) {
+		self.author = author
+		self.head_branch = head_branch
+		self.cross_repository = cross_repository
+	}
+}
+
 /// 作業に対応する PR。
 public struct PrRef: Codable, Sendable, Equatable, Hashable {
 	public let number: UInt32
@@ -3918,13 +5050,17 @@ public struct PrRef: Codable, Sendable, Equatable, Hashable {
 	public let head_sha: String?
 	/// 開いている PR の CI。検査がないときと、閉じた PR では持たない。
 	public let ci: CiState?
+	/// PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの
+	/// ブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。
+	public let origin: PrOrigin?
 
-	public init(number: UInt32, url: String, state: PrState, head_sha: String?, ci: CiState?) {
+	public init(number: UInt32, url: String, state: PrState, head_sha: String?, ci: CiState?, origin: PrOrigin?) {
 		self.number = number
 		self.url = url
 		self.state = state
 		self.head_sha = head_sha
 		self.ci = ci
+		self.origin = origin
 	}
 }
 
@@ -4587,10 +5723,18 @@ public struct SessionResponse: Codable, Sendable, Equatable, Hashable {
 	/// この応答を作った時刻。`session.freshness` はこの時刻で判定した。
 	public let generated_at: Date
 	public let session: AgentSession
+	/// 作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を
+	/// 足す前の版で起動したセッションでは空（省く）。
+	public let agent_configs: [AgentConfigUse]?
+	/// 起動したときの実行役と主な設定（出所の記録、#225）。起動の古い順で、前と変わったときだけ
+	/// 足す。この記録を足す前の版で起動したセッションでは空（省く）。
+	public let launches: [LaunchStamp]?
 
-	public init(generated_at: Date, session: AgentSession) {
+	public init(generated_at: Date, session: AgentSession, agent_configs: [AgentConfigUse]?, launches: [LaunchStamp]?) {
 		self.generated_at = generated_at
 		self.session = session
+		self.agent_configs = agent_configs
+		self.launches = launches
 	}
 }
 
@@ -4664,12 +5808,96 @@ public struct SetIdeaIssueSettingRequest: Codable, Sendable, Equatable, Hashable
 	}
 }
 
+/// サーバーを足すか直す（`POST /v2/mcp-servers`）。`env`・`headers` は、書いたものだけが残る。
+public struct SetMcpServerRequest: Codable, Sendable, Equatable, Hashable {
+	/// 英数字と `-`・`_` の1〜64文字。`deck` は使えない。
+	public let name: String
+	/// 直すときの今の名前（名前を変えるときは新しい名前と違う）。省くと新しく足し、同じ名前があれば
+	/// 失敗にする。
+	public let previous_name: String?
+	public let transport: McpTransport
+	/// `stdio` では必ず書く。
+	public let command: String?
+	public let args: [String]?
+	/// `http` では必ず書く。`http://` か `https://` で始める。
+	public let url: String?
+	/// `stdio` のときだけ使える。
+	public let env: [McpSecretEntry]?
+	/// `http` のときだけ使える。
+	public let headers: [McpSecretEntry]?
+
+	public init(name: String, previous_name: String?, transport: McpTransport, command: String?, args: [String]?, url: String?, env: [McpSecretEntry]?, headers: [McpSecretEntry]?) {
+		self.name = name
+		self.previous_name = previous_name
+		self.transport = transport
+		self.command = command
+		self.args = args
+		self.url = url
+		self.env = env
+		self.headers = headers
+	}
+}
+
+/// 通知の設定を変える（`POST /v2/notification-settings`）。省いた項目は変えない。
+public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hashable {
+	/// 画面で変えた値をすべて消し、設定ファイルの値に戻す。ほかの項目より先に効く。
+	public let reset: Bool?
+	public let enabled: Bool?
+	/// `http://` か `https://` で始める。
+	public let server: String?
+	/// 英数字と `-`・`_` の1〜64文字。
+	public let topic: String?
+	public let detail: Bool?
+	/// `http://` か `https://` で始める。空の文字列で、押しても何も開かないようにする。
+	public let click: String?
+	/// 0〜3600。
+	public let delay_secs: UInt32?
+
+	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?) {
+		self.reset = reset
+		self.enabled = enabled
+		self.server = server
+		self.topic = topic
+		self.detail = detail
+		self.click = click
+		self.delay_secs = delay_secs
+	}
+}
+
+/// おやすみモードを ON・OFF にする（`POST /v2/overnight`）。利用者の操作だけで、bot の道具には出さない。
+public struct SetOvernightRequest: Codable, Sendable, Equatable, Hashable {
+	/// ON にするか。`false` は OFF にする（OFF の間に送っても何も変えない）。
+	public let on: Bool
+	/// ON にするときに要る、終わる時刻。今より後で、今から [`MAX_OVERNIGHT_HOURS`] 時間まで。ON の間に
+	/// 送ると、始めた時刻はそのままで終わる時刻だけを変える。OFF にするときは省く。
+	public let until: Date?
+
+	public init(on: Bool, until: Date?) {
+		self.on = on
+		self.until = until
+	}
+}
+
 /// `POST /v2/projects/{project}/active` の本文。
 public struct SetProjectActiveRequest: Codable, Sendable, Equatable, Hashable {
 	public let active: Bool
 
 	public init(active: Bool) {
 		self.active = active
+	}
+}
+
+/// 企画のハーネスを選ぶ・既定に戻す（`POST /v2/project-harness`）。選べるのは `choices` にあるものだけ。
+public struct SetProjectHarnessRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 省くと組み込みのハーネスに戻す。
+	public let harness: HarnessRef?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, harness: HarnessRef?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.harness = harness
+		self.idempotency_key = idempotency_key
 	}
 }
 
@@ -4796,8 +6024,15 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 	public let tags: [Tag]?
 	public let pr: PrRef?
 	public let updated_at: Date?
+	/// Issue を書いたのが Deck の GitHub の名義（その owner を読むアカウント）でないとき、書いた
+	/// アカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。
+	/// 名義か書いた人が読めなければ持たない。
+	public let outside_author: String?
+	/// Idea の精査と利用者の保留の写し（#163）。正本は Issue のコメントで、Deck の名義が書いた目印つきの
+	/// コメントだけを読む。どちらもなければ省く。
+	public let triage: IdeaTriage?
 
-	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?) {
+	public init(work: WorkRef, title: String, column: Column, priority: Priority?, tags: [Tag]?, pr: PrRef?, updated_at: Date?, outside_author: String?, triage: IdeaTriage?) {
 		self.work = work
 		self.title = title
 		self.column = column
@@ -4805,6 +6040,8 @@ public struct WorkSummary: Codable, Sendable, Equatable, Hashable {
 		self.tags = tags
 		self.pr = pr
 		self.updated_at = updated_at
+		self.outside_author = outside_author
+		self.triage = triage
 	}
 }
 
@@ -4852,8 +6089,11 @@ public struct Track: Codable, Sendable, Equatable, Hashable {
 	/// 作業で触る区画（企画のリポジトリの区画の表にある名前）。決めていなければ省く。
 	/// 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。
 	public let lanes: [String]?
+	/// この Track の作業セッションに使うモデル（`claude --model`、[`crate::AgentDefaults::models`] の
+	/// どれか）。省けば継承（企画の設定、役割の既定の順）。作業を始める要求に書いたモデルが先。
+	public let model: String?
 
-	public init(id: TrackId, project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackLink]?, created_at: Date, updated_at: Date, archived_at: Date?, after: [TrackId]?, auto_start: AutoStart?, lanes: [String]?) {
+	public init(id: TrackId, project: ProjectId, title: String, column: Column, priority: Priority?, tags: [Tag]?, links: [TrackLink]?, created_at: Date, updated_at: Date, archived_at: Date?, after: [TrackId]?, auto_start: AutoStart?, lanes: [String]?, model: String?) {
 		self.id = id
 		self.project = project
 		self.title = title
@@ -4867,6 +6107,7 @@ public struct Track: Codable, Sendable, Equatable, Hashable {
 		self.after = after
 		self.auto_start = auto_start
 		self.lanes = lanes
+		self.model = model
 	}
 }
 
@@ -4897,8 +6138,13 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 	public let display: CardDisplay?
 	/// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
 	public let lane_lock: LaneLock?
+	/// Track の作業セッションの履歴（#44）。Track かつないだ Issue に紐づいたセッションのうち、
+	/// 会話用と dot を除いたもの（役割の分からない Deck の外のセッションは含める）。今のセッションも
+	/// 終わったセッションも、作業を始めた時刻（[`CardSession::started_at`]）の新しい順に並べ、時刻が
+	/// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
+	public let sessions: [CardSession]?
 
-	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?) {
+	public init(track: Track, activity: SessionState?, freshness: Freshness, observed_at: Date?, moved_at: Date?, open_attention: UInt32, pr: PrRef?, sort_key: String, display: CardDisplay?, lane_lock: LaneLock?, sessions: [CardSession]?) {
 		self.track = track
 		self.activity = activity
 		self.freshness = freshness
@@ -4909,6 +6155,7 @@ public struct TrackCard: Codable, Sendable, Equatable, Hashable {
 		self.sort_key = sort_key
 		self.display = display
 		self.lane_lock = lane_lock
+		self.sessions = sessions
 	}
 }
 
@@ -5108,6 +6355,94 @@ public struct TrackLinkRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// [`TriageDecision::Decline`] の値。
+public struct TriageDecline: Codable, Sendable, Equatable, Hashable {
+	/// 理由（1〜2行）。なければ省く。
+	public let reason: String?
+
+	public init(reason: String?) {
+		self.reason = reason
+	}
+}
+
+/// [`TriageDecision::Hold`] の値。
+public struct TriageHold: Codable, Sendable, Equatable, Hashable {
+	/// この時刻まで寝かせる。画面は日付を選ばせ、利用者の地域でのその日の 0 時を UTC にして送る。
+	/// 今より前なら `Invalid` を返す。
+	public let until: Date
+	/// 理由（1〜2行）。なければ省く。
+	public let reason: String?
+
+	public init(until: Date, reason: String?) {
+		self.until = until
+		self.reason = reason
+	}
+}
+
+/// 利用者の判断。採用は Track の更新で行うので、ここには入れない。
+public enum TriageDecision: Codable, Sendable, Equatable, Hashable {
+	/// 日付まで寝かせる。つないだ Issue に、日付と理由を書いた保留のコメントを書く。
+	case hold(TriageHold)
+	/// 見送る。つないだ Issue に理由のコメントを書き、「見送り」ラベルを付けて、Track をしまう。
+	/// Issue は閉じない。
+	case decline(TriageDecline)
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case hold,
+			decline
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case kind, data
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .kind) {
+			switch type {
+			case .hold:
+				if let content = try? container.decode(TriageHold.self, forKey: .data) {
+					self = .hold(content)
+					return
+				}
+			case .decline:
+				if let content = try? container.decode(TriageDecline.self, forKey: .data) {
+					self = .decline(content)
+					return
+				}
+			}
+		}
+		throw DecodingError.typeMismatch(TriageDecision.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for TriageDecision"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .hold(let content):
+			try container.encode(CodingKeys.hold, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .decline(let content):
+			try container.encode(CodingKeys.decline, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		}
+	}
+}
+
+/// `POST /v2/tracks/{track}/triage` の本文。Idea の列の Track を保留か見送りにする。
+/// 
+/// 応答は更新した [`crate::Track`]。サービスはコメントを書いたあと、つないだ作業の
+/// [`crate::WorkSummary::triage`] を次の取得を待たずに書き換え、`WorkUpdated` を出す。Idea の列に
+/// ない Track には `Conflict` を返す。
+public struct TriageTrackRequest: Codable, Sendable, Equatable, Hashable {
+	public let decision: TriageDecision
+	public let idempotency_key: IdempotencyKey
+
+	public init(decision: TriageDecision, idempotency_key: IdempotencyKey) {
+		self.decision = decision
+		self.idempotency_key = idempotency_key
+	}
+}
+
 /// 1ターン分のトークンと費用（stream-json の `result` から）。
 public struct Usage: Codable, Sendable, Equatable, Hashable {
 	public let input_tokens: UInt32
@@ -5292,6 +6627,16 @@ public struct UpdateDraftRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// `PUT /v2/ideas/{idea}/text`。Issue の作成を始める前の Idea の本文を書き直す。
+public struct UpdateIdeaRequest: Codable, Sendable, Equatable, Hashable {
+	/// [`CreateIdeaRequest::text`] と同じ決まり。
+	public let text: String
+
+	public init(text: String) {
+		self.text = text
+	}
+}
+
 /// `POST /v2/tracks/{track}` の本文。ある欄だけを変える。省いた欄は今の値のままにするので、
 /// 古い画面が題名を直しても、ほかで動かした列は戻らない。
 public struct UpdateTrackRequest: Codable, Sendable, Equatable, Hashable {
@@ -5302,14 +6647,20 @@ public struct UpdateTrackRequest: Codable, Sendable, Equatable, Hashable {
 	public let clear_priority: Bool?
 	/// あれば、タグ全体を置き換える。
 	public let tags: [Tag]?
+	/// 作業セッションに使うモデル（[`Track::model`]）を変える。
+	public let model: String?
+	/// モデルを外して継承に戻す。`model` と一緒には指定できない。
+	public let clear_model: Bool?
 	public let idempotency_key: IdempotencyKey
 
-	public init(title: String?, column: Column?, priority: Priority?, clear_priority: Bool?, tags: [Tag]?, idempotency_key: IdempotencyKey) {
+	public init(title: String?, column: Column?, priority: Priority?, clear_priority: Bool?, tags: [Tag]?, model: String?, clear_model: Bool?, idempotency_key: IdempotencyKey) {
 		self.title = title
 		self.column = column
 		self.priority = priority
 		self.clear_priority = clear_priority
 		self.tags = tags
+		self.model = model
+		self.clear_model = clear_model
 		self.idempotency_key = idempotency_key
 	}
 }
@@ -5594,4 +6945,48 @@ public struct WorkDetailQuery: Codable, Sendable, Equatable, Hashable {
 	public init(detail: Detail?) {
 		self.detail = detail
 	}
+}
+
+/// 契約で欠けている・おかしいもの。
+public enum MeasurementGap: String, Codable, Sendable, Equatable, Hashable {
+	/// 測るものの名前がない、または長すぎる。
+	case metric
+	/// 基準・目標・ノイズの幅のどれかが有限の数でない。
+	case notFinite = "not_finite"
+	/// ノイズの幅が負。
+	case negativeNoise = "negative_noise"
+	/// 目標が基準より良い向きにない（目標まで動いても良くならない）。
+	case targetNotBetter = "target_not_better"
+	/// 目標と基準の差がノイズの幅以下で、誤差と見分けられない。
+	case targetWithinNoise = "target_within_noise"
+	/// seed の数が 0 か、上限を超える。
+	case seeds
+	/// 取り置きのデータの説明がない。
+	case heldOut = "held_out"
+	/// 禁止事項が多すぎるか、空の・長すぎる項目がある。
+	case forbidden
+}
+
+/// 判定の結果。
+public enum MeasurementVerdict: String, Codable, Sendable, Equatable, Hashable {
+	/// 判定の式を満たした。
+	case accept
+	/// 判定の式を満たさない。人に聞かずに捨ててよい。
+	case reject
+	/// 式では決められない（測った回数が契約と違う、値が有限でない、契約が欠けている）。人が決める。
+	case exception
+}
+
+/// 戻し方の添え物で欠けている・おかしいもの。
+public enum ReversalGap: String, Codable, Sendable, Equatable, Hashable {
+	/// 期限つき・戻せない判断なのに、戻し方がない（空白だけのものを含む）。
+	case how
+	/// 期限つきで戻せる判断なのに、戻せる期限がない。
+	case until
+	/// 戻せる期限が、判断待ちを出した時刻より前（もう戻せない）。
+	case untilPassed = "until_passed"
+	/// 期限つきでない判断に、戻せる期限が付いている。
+	case untilNotWindowed = "until_not_windowed"
+	/// 戻し方が [`REVERSAL_HOW_MAX_CHARS`] 文字を超える。
+	case howTooLong = "how_too_long"
 }

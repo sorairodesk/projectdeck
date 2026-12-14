@@ -112,6 +112,7 @@ fn line_of(entry: &TimelineEntry, works: &[WorkSummary]) -> Option<HistoryLine> 
         url: Some(url),
         work: Some(work),
         thread: None,
+        author: None,
     })
 }
 
@@ -143,6 +144,7 @@ fn post_item(post: ThreadPost, title: &str) -> HistoryItem {
             url: None,
             work: None,
             thread: Some(post.thread),
+            author: post.author,
         }),
     }
 }

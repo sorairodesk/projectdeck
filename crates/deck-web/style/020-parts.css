@@ -98,16 +98,31 @@ select, .draft-text {
 }
 a.plate:hover { text-decoration: none; border-color: var(--tone); }
 
-/* 列の見出し（deck-ui の column_heading）：色の丸、名前、件数、下の線 */
+/* 横に送れる欄（.scroll-x）：送れる側の端に薄い影を出し、はみ出しに気づけるようにする（#336・#367）。
+   影は欄の下地（--scroll-cover）で覆って、端まで送ると消える。欄の下地が違うときは --scroll-cover を変える */
+.scroll-x {
+  --scroll-cover: var(--surface-page);
+  overflow-x: auto;
+  background:
+    linear-gradient(to right, var(--scroll-cover) 30%, transparent) left center / calc(var(--space-6) * 2) 100% no-repeat local,
+    linear-gradient(to left, var(--scroll-cover) 30%, transparent) right center / calc(var(--space-6) * 2) 100% no-repeat local,
+    radial-gradient(farthest-side at 0 50%, var(--line-strong), transparent) left center / var(--space-5) 100% no-repeat scroll,
+    radial-gradient(farthest-side at 100% 50%, var(--line-strong), transparent) right center / var(--space-5) 100% no-repeat scroll;
+  background-color: var(--scroll-cover);
+}
+
+/* 列の見出し（deck-ui の column_heading）：色の丸、名前、件数、下の区切りの線。
+   種類の色は丸と名前だけに使い、下の線は無彩色の細い線にする（#168：色は「今ここ」だけ）。
+   色の付いた太い線は、Idea では紫、判断待ちでは金の帯に見え、意味が読めなかった（#312・#311） */
 :where(.column-heading) { --tone: var(--info); }
 .column-heading {
   display: flex;
   align-items: center;
   gap: var(--space-4);
-  min-height: calc(var(--size-control) + var(--space-4) + var(--border-accent));
+  min-height: calc(var(--size-control) + var(--space-4) + var(--border-hair));
   padding-bottom: var(--space-4);
   margin-bottom: var(--space-2);
-  border-bottom: var(--border-accent) solid color-mix(in srgb, var(--tone) var(--mix-border-soft), transparent);
+  border-bottom: var(--border-hair) solid var(--line);
 }
 .column-heading .dot { width: var(--size-dot-lg); height: var(--size-dot-lg); }
 .column-name { font-size: var(--text-lg); color: var(--tone); }

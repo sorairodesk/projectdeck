@@ -55,6 +55,14 @@ impl Timeline {
         &self.entries
     }
 
+    /// 画面に並べる順。出す時刻の新しい順にし、同じ時刻は版の新しい順にする。版の順のままだと、
+    /// 出来事の時刻と記録した順がずれたとき（取り込んだ出来事など）、時刻が上下して見える（#339）。
+    pub fn by_time(&self) -> Vec<TimelineEntry> {
+        let mut entries = self.entries.clone();
+        entries.sort_by(|a, b| b.at.cmp(&a.at).then(b.rev.cmp(&a.rev)));
+        entries
+    }
+
     /// 新しいものから `count` 件。チャットの右の欄に並べる分。
     pub fn latest(&self, count: usize) -> &[TimelineEntry] {
         &self.entries[..count.min(self.entries.len())]
@@ -125,6 +133,21 @@ mod tests {
         // 届いた行は、前のページの起点と続きの有無を変えない。
         assert_eq!(timeline.oldest(), Some(Rev(7)));
         assert!(timeline.has_more());
+    }
+
+    #[test]
+    fn by_time_orders_by_the_shown_time_then_by_rev() {
+        // 版 5 の行は、版 6・7 より前の時刻（取り込んだ出来事など）。
+        let mut early = entry(5);
+        early.at = Timestamp::from_unix_secs(1).unwrap();
+        let mut same = entry(8);
+        same.at = Timestamp::from_unix_secs(7).unwrap();
+        let mut timeline = Timeline::new(page(&[7, 6], false));
+        timeline.merge(&[early, same]);
+        let order: Vec<_> = timeline.by_time().iter().map(|e| e.rev.0).collect();
+        assert_eq!(order, [8, 7, 6, 5]);
+        // 読み足しの起点は版のまま。
+        assert_eq!(timeline.oldest(), Some(Rev(5)));
     }
 
     #[test]

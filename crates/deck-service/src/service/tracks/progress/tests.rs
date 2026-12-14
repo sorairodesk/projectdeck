@@ -25,6 +25,8 @@ fn work_ref(issue: u32) -> WorkRef {
 
 fn work(issue: u32, pr: Option<(u32, PrState)>) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
+        triage: None,
         work: work_ref(issue),
         title: format!("#{issue}"),
         column: Column::Todo,
@@ -36,6 +38,7 @@ fn work(issue: u32, pr: Option<(u32, PrState)>) -> WorkSummary {
             state,
             head_sha: None,
             ci: None,
+            origin: None,
         }),
         updated_at: None,
     }
@@ -59,6 +62,7 @@ fn track(id: &str, column: Column, issue: u32) -> Track {
         after: vec![],
         auto_start: None,
         lanes: vec![],
+        model: None,
     }
 }
 
@@ -82,6 +86,8 @@ fn session(id: &str, role: SessionRole) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
     }
 }
 

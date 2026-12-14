@@ -1,9 +1,9 @@
 /* 下のタブと、その他の欄。スマホ幅だけ出す */
 .tab-bar, .sheet, .sheet-backdrop { display: none; }
 
-/* 広い画面では、右上の道具を bot の欄の左（看板の右上）に置く */
+/* 広い画面で bot の欄を開いているときは、右上の道具を bot の欄の左（看板の右上）に置く */
 @media (min-width: 1280px) {
-  .shell-main:has(.works-split) .top { right: calc(var(--width-list) + var(--space-6) * 2); }
+  .shell-main:has(.works-split.bot-open) .top { right: calc(var(--width-list) + var(--space-6) * 2); }
 }
 
 /* 右の欄から畳む：bot の欄は看板の見出しの bot のボタンで右から開く */
@@ -35,7 +35,7 @@
   main { padding: var(--space-4) var(--space-5); }
   .tab-bar {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     position: fixed;
     left: 0;
     right: 0;
@@ -92,6 +92,11 @@
     border-radius: var(--radius-card) var(--radius-card) 0 0;
     box-shadow: var(--shadow-pop);
   }
+  /* その他の欄の見出しと閉じるボタン（#368）。背景を押しても閉じるが、画面の手がかりとして×を置く */
+  .sheet-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); margin-top: calc(var(--space-4) * -1); }
+  .sheet-title { margin: 0; font-size: var(--text-lg); font-weight: var(--weight-strong); color: var(--ink); }
+  .sheet-close { display: inline-flex; align-items: center; justify-content: center; width: var(--size-touch); height: var(--size-touch); }
+  .top-refresh { min-height: var(--size-touch); }
   .works-back { display: inline-flex; align-items: center; justify-content: center; }
   .works-center > .works-head { flex-wrap: wrap; }
   .works-stats { order: 9; flex-basis: 100%; padding-left: calc(var(--size-control) + var(--space-4)); }
@@ -104,5 +109,8 @@
   .works-center .column-heading { display: none; }
   .works-split.bot-open .bot-pane { width: 100vw; }
   .plates { grid-template-columns: minmax(0, 1fr); }
+  /* 名前の横に選ぶ欄を置いた入力は、縦に並べて名前を1行で読めるようにする（#366） */
+  main label:has(> select) { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); }
+  main label:has(> select) > select { width: 100%; }
 }
 

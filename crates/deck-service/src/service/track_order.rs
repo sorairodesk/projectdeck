@@ -7,6 +7,9 @@
 //!   作業のセッションを1回だけ始める。Deck がもう同じ Track のセッションを持っていれば、新しく始めず、
 //!   そのセッションに指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
 //!
+//! 企画の開いている判断待ちが多いあいだ（`todo_notice.rs` の「判断待ちが多いときの止め」）は、その企画の
+//! Track を自動では始めない。条件がそろったまま待ち、判断待ちが上限を下回った次の定期の処理で始める。
+//!
 //! merge を知るのは GitHub の取得（作業の PR の状態）である。マージキューや手で merge したときも、
 //! 取得で PR が merge に変わったら、次の定期の処理で始める。
 
@@ -106,6 +109,16 @@ pub(super) fn is_done(track: &Track, works: &[WorkSummary]) -> bool {
     }
 }
 
+/// `track` から見て、前の Track `before` が終わったか。同じ区画を持つ前の Track は、区画を手放した
+/// とき（Done の列に入るかしまったとき）に終わる。契約 PR のように途中で PR を merge しても、区画を
+/// 持っているあいだは終わっていない（#50）。ほかの前の Track は [`is_done`]。
+fn before_done(before: &Track, track: &Track, works: &[WorkSummary]) -> bool {
+    match before.lanes.iter().any(|lane| track.lanes.contains(lane)) {
+        true => lane_lock::frees(before, track),
+        false => is_done(before, works),
+    }
+}
+
 /// 前の Track のうち、しまっていないもの（指定した順）。見つからない Track は除く。
 fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
     track
@@ -116,9 +129,9 @@ fn open_after<'a>(track: &Track, state: &'a StoredState) -> Vec<&'a Track> {
         .collect()
 }
 
-/// 自動で始める条件がそろった Track。まだ始めておらず、前の Track がすべて終わり、区画が空いている
-/// もの（`lane_lock.rs`）。区画を待つ前の Track は、PR が close されても終わったものとする。同じ区画を
-/// 待つ Track が2つ以上あれば、先に並ぶ1つだけを返す（残りは、その Track が終わるまで待つ）。
+/// 自動で始める条件がそろった Track。まだ始めておらず、前の Track がすべて終わり（[`before_done`]）、
+/// 区画が空いているもの（`lane_lock.rs`）。同じ区画を待つ Track が2つ以上あれば、先に並ぶ1つだけを
+/// 返す（残りは、その Track が終わるまで待つ）。
 pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
     let holders = lane_lock::holders(state);
     let mut taken: HashSet<(&ProjectId, &str)> = HashSet::new();
@@ -133,9 +146,9 @@ pub(super) fn ready_to_start(state: &StoredState) -> Vec<&Track> {
         if !pending {
             continue;
         }
-        let after_done = open_after(track, state).iter().all(|before| {
-            is_done(before, &state.works) || lane_lock::frees(before, track, &state.works)
-        });
+        let after_done = open_after(track, state)
+            .iter()
+            .all(|before| before_done(before, track, &state.works));
         if !after_done {
             continue;
         }
@@ -175,8 +188,7 @@ pub(super) fn card_order(
         .into_iter()
         .map(|before| {
             let mut order = order_track(before, &state.works);
-            // 区画を待つ前の Track は、PR が close されても終わったものとする。
-            order.done |= lane_lock::frees(before, track, &state.works);
+            order.done = before_done(before, track, &state.works);
             order
         })
         .collect();
@@ -186,7 +198,7 @@ pub(super) fn card_order(
         .filter(|other| other.archived_at.is_none() && other.after.contains(&track.id))
         .map(|other| order_track(other, &state.works))
         .collect();
-    let lane_waits = match lane_lock::released(track, &state.works) || started_auto(track) {
+    let lane_waits = match lane_lock::released(track) || started_auto(track) {
         true => Vec::new(),
         false => lane_lock::blockers(track, holders),
     };
@@ -261,8 +273,14 @@ fn order_badge(
     })
 }
 
-/// 自動で始めるセッションに送る指示。
-fn start_prompt(track: &Track, state: &StoredState, issue: &GitHubItem) -> String {
+/// 自動で始めるセッションに送る指示。本文は Track に書いた指示、企画が選んだハーネスの雛形
+/// （`harness_start`）、Deck の既定の順に使う。Deck の進め方（`WORK_GUIDE`）は、どれでも後ろに足す。
+fn start_prompt(
+    track: &Track,
+    state: &StoredState,
+    issue: &GitHubItem,
+    harness_start: Option<String>,
+) -> String {
     let before: String = open_after(track, state)
         .iter()
         .map(|t| format!("「{}」", t.title))
@@ -271,6 +289,7 @@ fn start_prompt(track: &Track, state: &StoredState, issue: &GitHubItem) -> Strin
         .auto_start
         .as_ref()
         .and_then(|auto| auto.prompt.clone())
+        .or(harness_start)
         .unwrap_or_else(|| {
             format!(
                 "{issue}（{}）を実装し、ブランチを push して Draft PR を作ってください。",
@@ -334,7 +353,12 @@ impl Service {
         }
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
+        // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
+        let held = super::todo_notice::attention_held(&state);
         for track in ready_to_start(&state) {
+            if held.contains_key(&track.project) {
+                continue;
+            }
             let Some(plan) = plan(track, &state) else {
                 continue;
             };
@@ -362,7 +386,14 @@ impl Service {
             Plan::Start { work, issue } => (work, issue),
             Plan::Fail(error) => return failed(error),
         };
-        let prompt = start_prompt(track, state, &issue);
+        // 企画が選んだハーネスを読めなければ始めない（理由を Track に残す）。
+        let harness_start = match self.project_harness(&track.project) {
+            Ok(harness) => {
+                harness.and_then(|h| h.harness.start_body(&issue.to_string(), &track.title))
+            }
+            Err(error) => return failed(error.message),
+        };
+        let prompt = start_prompt(track, state, &issue, harness_start);
         // Deck がもう持っている、この Track の作業のセッションがあれば、そこへ送る。
         let bound: HashSet<&SessionId> = state
             .bindings
@@ -388,6 +419,7 @@ impl Service {
             return match runtime.send(&session.id, &prompt) {
                 Ok(_) => {
                     self.assign_project_dot(&session.id, &track.project);
+                    self.remember_decided(&session.id, &prompt, state, &work);
                     self.pump_locked(runtime);
                     AutoStarted {
                         at,
@@ -399,18 +431,19 @@ impl Service {
             };
         }
         let targets = vec![
-            BindingTarget::Work(work),
+            BindingTarget::Work(work.clone()),
             BindingTarget::Track(track.id.clone()),
         ];
         match self.start_new(
             runtime,
             SessionRole::Work,
             targets,
-            Some(prompt),
+            Some(prompt.clone()),
             Chosen::default(),
         ) {
             Ok(response) => {
                 self.assign_project_dot(&response.session.id, &track.project);
+                self.remember_decided(&response.session.id, &prompt, state, &work);
                 AutoStarted {
                     at,
                     session: Some(response.session.id),
@@ -482,11 +515,14 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         }
     }
 
     fn work(issue: u32, pr: Option<(u32, PrState)>) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
+            triage: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),
@@ -502,6 +538,7 @@ mod tests {
                 state,
                 head_sha: None,
                 ci: None,
+                origin: None,
             }),
             updated_at: None,
         }
@@ -702,20 +739,69 @@ mod tests {
         });
         let s = state(vec![a, b.clone()], vec![]);
         let issue = GitHubItem::new(repo(), IssueNumber(2));
-        let text = start_prompt(&b, &s, &issue);
+        let text = start_prompt(&b, &s, &issue, None);
         assert!(
             text.starts_with("前の Track 「Track a」が終わった（PR が merge された"),
             "{text}"
         );
         assert!(text.contains("o/r#2（Track b）を実装し"), "{text}");
+        // 企画が選んだハーネスの雛形は、Deck の既定の本文の代わりに入る。進め方は後ろに残る。
+        let text = start_prompt(&b, &s, &issue, Some("o/r#2 を回す".into()));
+        assert!(text.contains("\n\no/r#2 を回す\n\n"), "{text}");
+        assert!(!text.contains("を実装し"), "{text}");
+        assert!(text.ends_with(super::super::merge_queue::WORK_GUIDE));
 
+        // Track に書いた指示は、ハーネスの雛形より先。
         b.auto_start.as_mut().unwrap().prompt = Some("テストを足す".into());
-        let text = start_prompt(&b, &s, &issue);
+        let text = start_prompt(&b, &s, &issue, Some("o/r#2 を回す".into()));
         assert!(text.contains("\n\nテストを足す\n\n"), "{text}");
+        assert!(!text.contains("を回す"), "{text}");
         assert!(
             text.ends_with(super::super::merge_queue::WORK_GUIDE),
             "{text}"
         );
+    }
+
+    /// 区画を待って前の Track にした Track は、前の Track の PR が merge か close されただけでは始めない。
+    /// 前の Track が Done に入ると始める（#50）。
+    #[test]
+    fn a_track_waiting_for_a_lane_starts_when_the_holder_enters_done_not_when_its_pr_ends() {
+        let mut a = track("a", 1, Some(10));
+        a.lanes = vec!["tracks".into()];
+        a.auto_start = Some(AutoStart {
+            prompt: None,
+            started: Some(AutoStarted {
+                at: at(),
+                session: Some(SessionId("s".into())),
+                error: None,
+            }),
+        });
+        let mut b = track("b", 2, None);
+        b.lanes = vec!["tracks".into()];
+        b.after = vec![a.id.clone()];
+        b.auto_start = Some(AutoStart {
+            prompt: Some("実装して".into()),
+            started: None,
+        });
+        let ids = |s: &StoredState| -> Vec<String> {
+            ready_to_start(s).iter().map(|t| t.id.0.clone()).collect()
+        };
+        for pr in [PrState::Merged, PrState::Closed] {
+            let s = state(vec![a.clone(), b.clone()], vec![work(1, Some((10, pr)))]);
+            assert!(ids(&s).is_empty(), "PR の {pr:?} では始めない");
+            let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
+            assert!(
+                !order.after[0].done,
+                "区画を持つ前の Track はまだ終わっていない: {pr:?}"
+            );
+        }
+        let closed = vec![work(1, Some((10, PrState::Closed)))];
+
+        a.column = Column::Done;
+        let s = state(vec![a, b.clone()], closed);
+        assert_eq!(ids(&s), ["b"]);
+        let order = card_order(&b, &s, &lane_lock::holders(&s)).unwrap();
+        assert!(order.after[0].done);
     }
 
     #[test]
@@ -754,13 +840,20 @@ mod tests {
             badge.label
         );
 
+        // a の PR が merge されただけでは、区画はまだ a のもの。a が Done に入ると始める（#50）。
+        let merged = state(
+            vec![a.clone(), r.clone()],
+            vec![work(1, Some((10, PrState::Merged)))],
+        );
+        assert!(ids(&merged).is_empty(), "Done に入るまで待つ");
+        a.column = Column::Done;
         let free = state(
             vec![a, r.clone()],
             vec![work(1, Some((10, PrState::Merged)))],
         );
         assert_eq!(ids(&free), ["r"]);
         let issue = GitHubItem::new(repo(), IssueNumber(2));
-        let text = start_prompt(&r, &free, &issue);
+        let text = start_prompt(&r, &free, &issue, None);
         assert!(
             text.starts_with("区画が空いたので、Track「Track r」"),
             "{text}"

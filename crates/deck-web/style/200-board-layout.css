@@ -4,6 +4,14 @@
 .works-center > .works-head { padding-right: var(--width-tools); margin-bottom: 0; }
 .works-center .works-name { font-weight: var(--weight-strong); }
 .works-stats { white-space: nowrap; }
-.works-back, .works-bot, .bot-close, .bot-backdrop, .col-switch { display: none; }
-.board-more { align-self: flex-start; margin-left: 0; font-size: var(--text-sm); color: var(--ink-subtle); }
+.works-back, .bot-backdrop, .col-switch { display: none; }
+/* bot の欄は既定で閉じ、看板を広く使う（#351）。見出しの bot のボタンで開け閉めし、広い画面では
+   開け閉めを覚える（works.rs）。閉じているときは看板が全幅になる */
+.works-bot { display: inline-flex; align-items: center; justify-content: center; }
+.works-split:not(.bot-open) { grid-template-columns: minmax(0, 1fr); }
+.works-split:not(.bot-open) .bot-pane { display: none; }
+/* 看板全体の列の出し方（#371）。看板の上に、切り替えと今の列の数を並べる */
+.board-view { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-2) var(--space-4); }
+.board-view .hint { margin: 0; }
+.board-more { margin-left: 0; font-size: var(--text-sm); color: var(--ink-muted); }
 

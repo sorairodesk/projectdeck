@@ -7,11 +7,13 @@
 //! 入力欄は結果の一覧（`listbox`）を操る `combobox` で、矢印で選んだものを
 //! `aria-activedescendant` で伝える。数は一覧の外の `role="status"` の1行で、文だけを書き換える。
 
+use deck_api::SearchSurface;
 use leptos::html::Input;
 use leptos::prelude::*;
 
-use crate::cards::column_class;
+use crate::cards::{column_class, column_label};
 use crate::search::{self, Hit, HitGroup, KeyAction, Results};
+use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::view::parts::{Loading, PageHead, PageTitle};
 
@@ -50,6 +52,33 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
         let len = shown.get();
         (len > 0).then(|| hit_id(selected.get().min(len - 1)))
     });
+    // 検索の質の記録（#218）。打ちながら変わる語は1回の検索にまとめ、開いたとき・関係のない語に変えた
+    // とき・画面を離れたときに送る。戻ってきたときの語は、変えるまで数えない。
+    let search_log = StoredValue::new(SearchTracker::new(
+        SearchSurface::Find,
+        None,
+        &query.get_untracked(),
+    ));
+    Effect::new(move |_| {
+        let Some(hits) = results.with(|r| r.as_ref().map(Results::shown)) else {
+            return;
+        };
+        let hits = u32::try_from(hits).unwrap_or(u32::MAX);
+        // 結果が同じでも語が変われば見る（0件のまま別の語に変えたときなど）。
+        let text = query.get();
+        crate::client::report_search(
+            search_log
+                .try_update_value(|t| t.observe(&text, hits))
+                .flatten(),
+        );
+    });
+    on_cleanup(move || {
+        crate::client::report_search(search_log.try_update_value(SearchTracker::finish).flatten());
+    });
+    let opened = Callback::new(move |at: usize| {
+        crate::client::report_search(search_log.try_update_value(|t| t.open(at)).flatten());
+    });
+
     // 結果が変わったら、いちばん上を選び直す（語が変わっても結果が同じなら、選んだままにする）。
     Effect::new(move |_| {
         results.track();
@@ -86,6 +115,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
                 })
                 .flatten();
             if let (Some(href), Some(window)) = (href, web_sys::window()) {
+                opened.run(at);
                 let _ = window.location().set_hash(&href);
             }
             return;
@@ -116,6 +146,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
                 autofocus=focus_on_open
                 prop:value=move || query.get()
                 on:input=move |event| {
+                    crate::view::perf::search_typed();
                     query.try_set(event_target_value(&event));
                 }
                 on:keydown=on_key
@@ -142,7 +173,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
                     results
                         .get()
                         .filter(|found| found.shown() > 0)
-                        .map(|found| view! { <ResultList found=found selected=selected /> })
+                        .map(|found| view! { <ResultList found=found selected=selected opened=opened /> })
                 }}
             </div>
         </div>
@@ -151,7 +182,7 @@ pub fn SearchPage(shared: Shared, query: RwSignal<String>) -> impl IntoView {
 
 /// 結果を種類ごとに並べる。
 #[component]
-fn ResultList(found: Results, selected: RwSignal<usize>) -> impl IntoView {
+fn ResultList(found: Results, selected: RwSignal<usize>, opened: Callback<usize>) -> impl IntoView {
     let mut index = 0_usize;
     found
         .groups
@@ -166,7 +197,7 @@ fn ResultList(found: Results, selected: RwSignal<usize>) -> impl IntoView {
                 .map(|hit| {
                     let at = index;
                     index += 1;
-                    hit_line(hit, at, selected)
+                    hit_line(hit, at, selected, opened)
                 })
                 .collect_view();
             view! {
@@ -188,8 +219,13 @@ fn ResultList(found: Results, selected: RwSignal<usize>) -> impl IntoView {
         .collect_view()
 }
 
-/// 結果1件。押すと該当の画面へ跳ぶ。
-fn hit_line(hit: Hit, at: usize, selected: RwSignal<usize>) -> impl IntoView {
+/// 結果1件。押すと該当の画面へ跳ぶ（`opened` で記録に知らせる）。
+fn hit_line(
+    hit: Hit,
+    at: usize,
+    selected: RwSignal<usize>,
+    opened: Callback<usize>,
+) -> impl IntoView {
     let Hit {
         kind,
         title,
@@ -201,10 +237,16 @@ fn hit_line(hit: Hit, at: usize, selected: RwSignal<usize>) -> impl IntoView {
         ..
     } = hit;
     let tone = column.map_or("col-plain", column_class);
-    let meta = match detail {
-        Some(detail) => format!("{project}・{detail}"),
-        None => project,
-    };
+    // 列は色の点だけでなく、名前でも出す（色だけの手がかりにしない、#220）。
+    let mut meta = project;
+    for part in column
+        .map(column_label)
+        .into_iter()
+        .chain(detail.as_deref())
+    {
+        meta.push('・');
+        meta.push_str(part);
+    }
     let on = move || selected.get() == at;
     view! {
         <li role="none">
@@ -217,6 +259,7 @@ fn hit_line(hit: Hit, at: usize, selected: RwSignal<usize>) -> impl IntoView {
                 aria-selected=move || on().to_string()
                 data-ui="search-hit"
                 data-ui-key=kind.key()
+                on:click=move |_| opened.run(at)
                 on:pointermove=move |_| {
                     if selected.try_get_untracked().is_some_and(|current| current != at) {
                         selected.try_set(at);

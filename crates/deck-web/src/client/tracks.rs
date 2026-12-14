@@ -1,4 +1,8 @@
-use deck_api::{Column, SetTrackAfterRequest, Track, TrackId, TrackRoute, UpdateTrackRequest};
+use deck_api::{
+    Column, CreateTrackRequest, GitHubItem, IdempotencyKey, IssueNumber, ProjectId, RepoRef,
+    SetTrackAfterRequest, Track, TrackId, TrackItem, TrackRoute, TriageDecision,
+    TriageTrackRequest, UpdateTrackRequest,
+};
 
 use super::{ClientError, json_call, json_text, new_key};
 use crate::route;
@@ -11,6 +15,8 @@ pub async fn move_track(track: &TrackId, column: Column) -> Result<Track, Client
         priority: None,
         clear_priority: false,
         tags: None,
+        model: None,
+        clear_model: false,
         idempotency_key: new_key(),
     })?;
     json_call(
@@ -38,6 +44,74 @@ pub async fn set_track_after(
     json_call(
         "POST",
         &route::api_path(TrackRoute::SetTrackAfter, &[&track.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// Track の作業のモデルを変える（`POST /v2/tracks/{track}`）。`None` で外して継承に戻す。
+/// 画面には `TrackUpdated` の出来事で反映する。
+pub async fn set_track_model(track: &TrackId, model: Option<String>) -> Result<Track, ClientError> {
+    let clear_model = model.is_none();
+    let body = json_text(&UpdateTrackRequest {
+        title: None,
+        column: None,
+        priority: None,
+        clear_priority: false,
+        tags: None,
+        model,
+        clear_model,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::UpdateTrack, &[&track.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// 外の人が書いた Issue を取り込み、Idea の Track にする（`POST /v2/tracks` に Issue の link を付ける、
+/// #438）。画面には `TrackCreated` の出来事で反映する。
+pub async fn take_in_issue(
+    project: &ProjectId,
+    repo: RepoRef,
+    number: u32,
+    title: String,
+) -> Result<Track, ClientError> {
+    let body = json_text(&CreateTrackRequest {
+        project: project.clone(),
+        title,
+        column: Column::Idea,
+        priority: None,
+        tags: Vec::new(),
+        links: vec![TrackItem::Issue(GitHubItem::new(repo, IssueNumber(number)))],
+        model: None,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::CreateTrack, &[]),
+        Some(body),
+    )
+    .await
+}
+
+/// Idea の列の Track を保留か見送りにする（`POST /v2/tracks/{track}/triage`、#163）。サービスが
+/// つないだ Issue にコメントを書き、画面には `TrackUpdated` と `WorkUpdated` の出来事で反映する。
+/// 結果の分からない送り直しには同じ `idempotency_key` を渡す（[`crate::base::RetryKey`]）。
+pub async fn triage_track(
+    track: &TrackId,
+    decision: TriageDecision,
+    idempotency_key: IdempotencyKey,
+) -> Result<Track, ClientError> {
+    let body = json_text(&TriageTrackRequest {
+        decision,
+        idempotency_key,
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::TriageTrack, &[&track.0]),
         Some(body),
     )
     .await

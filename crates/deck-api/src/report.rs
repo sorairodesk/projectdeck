@@ -191,6 +191,10 @@ pub struct HistoryLine {
     pub work: Option<WorkRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<ThreadId>,
+    /// スレッドの投稿を書いた人や Agent の名乗り（[`ThreadPost::author`]）。確かめていない値。
+    /// 名乗りのない投稿と、投稿でない行は `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
 }
 
 /// 履歴の1件の中身。

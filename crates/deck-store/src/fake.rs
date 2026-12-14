@@ -1,7 +1,7 @@
 //! テスト用のメモリ上の保存。deck-service の担当が、SQLite の実装を待たずにテストするために使う。
 //! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use deck_api::{
     ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
@@ -12,10 +12,12 @@ use deck_api::{
 };
 
 use crate::{
-    BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord,
-    CoordinatorStore, DeckStore, EventsSince, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry,
-    QueueTarget, QueuedRecord, SendQueueStore, StoreError, StoreWrite, StoredState, TimelineScope,
-    UiPickStore,
+    AgentConfigStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
+    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
+    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
+    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
+    TimelineScope, TraceStore, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -41,6 +43,16 @@ pub struct MemoryStore {
     ui_notes: Vec<UiNote>,
     /// 足した順。
     send_queue: Vec<QueuedRecord>,
+    agent_config_uses: Vec<(SessionId, deck_api::AgentConfigUse)>,
+    launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
+    project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
+    /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
+    started: HashMap<SessionId, Timestamp>,
+    /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
+    restart_handlings: HashMap<SessionId, deck_api::RestartHandling>,
+    /// 足した順。同じ（セッション、`span_id`）は置き換える。
+    spans: Vec<deck_api::TraceSpan>,
+    span_details: Vec<SpanDetailRecord>,
 }
 
 impl MemoryStore {
@@ -359,6 +371,155 @@ impl BoardSyncStore for MemoryStore {
     }
 }
 
+impl MemoryStore {
+    /// スパンに、届いている細かいことをつないだもの。
+    fn with_detail(&self, span: &deck_api::TraceSpan) -> deck_api::TraceSpan {
+        let mut span = span.clone();
+        if let Some(detail) = self
+            .span_details
+            .iter()
+            .find(|d| d.session == span.session && d.span_id == span.span_id)
+        {
+            attach_span_detail(&mut span, detail);
+        }
+        span
+    }
+}
+
+impl TraceStore for MemoryStore {
+    fn put_spans(&mut self, spans: &[deck_api::TraceSpan]) -> Result<(), StoreError> {
+        for span in spans {
+            match self
+                .spans
+                .iter_mut()
+                .find(|s| s.session == span.session && s.span_id == span.span_id)
+            {
+                Some(kept) => {
+                    if span_replaces(kept, span) {
+                        *kept = span.clone();
+                    }
+                }
+                None => self.spans.push(span.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    fn session_spans(
+        &self,
+        session: &SessionId,
+        turn: Option<&deck_api::TurnId>,
+        turns: u32,
+    ) -> Result<Vec<deck_api::TraceSpan>, StoreError> {
+        let mut spans: Vec<_> = self
+            .spans
+            .iter()
+            .filter(|s| &s.session == session)
+            .map(|s| self.with_detail(s))
+            .collect();
+        spans.sort_by_key(|s| s.started_ms);
+        if let Some(turn) = turn {
+            spans.retain(|s| s.turn_id.as_ref() == Some(turn) || s.span_id == turn.0);
+            return Ok(spans);
+        }
+        let mut starts: Vec<i64> = spans
+            .iter()
+            .filter(|s| s.kind == deck_api::SpanKind::Turn)
+            .map(|s| s.started_ms)
+            .collect();
+        starts.sort_unstable_by(|a, b| b.cmp(a));
+        let since = starts
+            .get(turns.max(1) as usize - 1)
+            .copied()
+            .unwrap_or(i64::MIN);
+        spans.retain(|s| s.started_ms >= since);
+        Ok(spans)
+    }
+
+    fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<deck_api::TraceSpan>, StoreError> {
+        let mut spans: Vec<_> = self
+            .spans
+            .iter()
+            .filter(|s| s.started_ms >= filter.since_ms)
+            .filter(|s| span_elapsed_ms(s, filter.now_ms) >= i64::from(filter.min_ms))
+            .filter(|s| filter.kind.is_none_or(|k| s.kind == k))
+            .filter(|s| filter.status.is_none_or(|k| s.status == k))
+            .filter(|s| {
+                filter
+                    .sessions
+                    .as_ref()
+                    .is_none_or(|sessions| sessions.contains(&s.session))
+            })
+            .map(|s| self.with_detail(s))
+            .collect();
+        spans.sort_by(|a, b| {
+            span_elapsed_ms(b, filter.now_ms)
+                .cmp(&span_elapsed_ms(a, filter.now_ms))
+                .then(b.started_ms.cmp(&a.started_ms))
+        });
+        spans.truncate(filter.limit as usize);
+        Ok(spans)
+    }
+
+    fn prune_spans(&mut self, before_ms: i64) -> Result<usize, StoreError> {
+        let before = self.spans.len();
+        self.spans.retain(|s| s.started_ms >= before_ms);
+        Ok(before - self.spans.len())
+    }
+
+    fn put_span_details(&mut self, details: &[SpanDetailRecord]) -> Result<(), StoreError> {
+        for record in details {
+            match self
+                .span_details
+                .iter_mut()
+                .find(|d| d.session == record.session && d.span_id == record.span_id)
+            {
+                Some(kept) => merge_span_detail(kept, record),
+                None => self.span_details.push(record.clone()),
+            }
+        }
+        Ok(())
+    }
+
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError> {
+        let before = self.span_details.len();
+        let spans = &self.spans;
+        self.span_details.retain(|d| {
+            d.received_ms >= before_ms
+                && (d.received_ms >= orphan_before_ms
+                    || spans
+                        .iter()
+                        .any(|s| s.session == d.session && s.span_id == d.span_id))
+        });
+        Ok(before - self.span_details.len())
+    }
+
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError> {
+        let mut last: HashMap<SessionId, i64> = HashMap::new();
+        for span in &self.spans {
+            let end = span.ended_ms().unwrap_or(span.started_ms);
+            let entry = last.entry(span.session.clone()).or_insert(end);
+            *entry = (*entry).max(end);
+        }
+        let mut count = 0;
+        for span in self.spans.iter_mut() {
+            if span.status != deck_api::SpanStatus::Running {
+                continue;
+            }
+            let end = last.get(&span.session).copied().unwrap_or(span.started_ms);
+            span.status = deck_api::SpanStatus::Interrupted;
+            span.duration_ms = Some((end - span.started_ms).clamp(0, i64::from(u32::MAX)) as u32);
+            span.error.get_or_insert_with(|| error.to_owned());
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
 impl UiPickStore for MemoryStore {
     fn project_mods(&self) -> Result<Vec<ProjectMod>, StoreError> {
         let mut mods = self.project_mods.clone();
@@ -437,6 +598,78 @@ impl SendQueueStore for MemoryStore {
     }
 }
 
+impl AgentConfigStore for MemoryStore {
+    fn agent_config_uses(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<deck_api::AgentConfigUse>, StoreError> {
+        Ok(self
+            .agent_config_uses
+            .iter()
+            .filter(|(id, _)| id == session)
+            .map(|(_, used)| used.clone())
+            .collect())
+    }
+
+    fn add_agent_config_uses(
+        &mut self,
+        session: &SessionId,
+        uses: &[deck_api::AgentConfigUse],
+    ) -> Result<(), StoreError> {
+        self.agent_config_uses
+            .extend(uses.iter().map(|used| (session.clone(), used.clone())));
+        Ok(())
+    }
+
+    fn launch_stamps(&self, session: &SessionId) -> Result<Vec<deck_api::LaunchStamp>, StoreError> {
+        Ok(self
+            .launch_stamps
+            .iter()
+            .filter(|(id, _)| id == session)
+            .map(|(_, stamp)| stamp.clone())
+            .collect())
+    }
+
+    fn add_launch_stamp(
+        &mut self,
+        session: &SessionId,
+        stamp: &deck_api::LaunchStamp,
+    ) -> Result<(), StoreError> {
+        self.launch_stamps.push((session.clone(), stamp.clone()));
+        Ok(())
+    }
+}
+
+impl HarnessStore for MemoryStore {
+    fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError> {
+        Ok(self.project_harnesses.values().cloned().collect())
+    }
+
+    fn set_project_harness(
+        &mut self,
+        project: &ProjectId,
+        harness: Option<&deck_api::HarnessRef>,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        match harness {
+            Some(harness) => {
+                self.project_harnesses.insert(
+                    project.clone(),
+                    deck_api::ProjectHarness {
+                        project: project.clone(),
+                        harness: harness.clone(),
+                        updated_at: at,
+                    },
+                );
+            }
+            None => {
+                self.project_harnesses.remove(project);
+            }
+        }
+        Ok(())
+    }
+}
+
 impl DeckStore for MemoryStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
         if let Some(IdempotentResponse { key, .. }) = &write.response
@@ -456,7 +689,32 @@ impl DeckStore for MemoryStore {
             if let DeckEvent::AttentionOpened(item) = &mut event {
                 item.display = None;
             }
+            // 開始時刻は、本物と同じく最初の版の時刻。
+            if let DeckEvent::SessionUpdated(session) = &mut event {
+                session.started_at = Some(*next.started.entry(session.id.clone()).or_insert(at));
+                // 再起動のあとの扱いも、本物と同じく渡したときだけ変わり、ほかの版は前の扱いを持つ。
+                if let Some(handling) = &session.restart_handling
+                    && next
+                        .restart_handlings
+                        .get(&session.id)
+                        .is_none_or(|latest| handling.at >= latest.at)
+                {
+                    next.restart_handlings
+                        .insert(session.id.clone(), handling.clone());
+                }
+                session.restart_handling = next.restart_handlings.get(&session.id).cloned();
+            }
             next.apply(&event)?;
+            // 紐づけの時刻は、本物と同じく最初に足したときのまま。外したら消す。
+            match &event {
+                DeckEvent::BindingAdded(binding) => {
+                    next.state.bound_at.entry(binding.clone()).or_insert(at);
+                }
+                DeckEvent::BindingRemoved(binding) => {
+                    next.state.bound_at.remove(binding);
+                }
+                _ => {}
+            }
             next.state.rev = rev;
             next.events.push(EventEnvelope {
                 rev: next.state.rev,
@@ -468,9 +726,11 @@ impl DeckStore for MemoryStore {
             board,
             item,
             column,
+            label,
         } in write.moves
         {
             let same = |e: &OutboxEntry| e.board == board && e.item == item;
+            let label = label.or(next.outbox.iter().find(|e| same(e)).and_then(|e| e.label));
             let (attempts, next_at, last_error) = next
                 .outbox
                 .iter()
@@ -485,6 +745,7 @@ impl DeckStore for MemoryStore {
                 board,
                 item,
                 column,
+                label,
                 attempts,
                 next_at,
                 last_error,
@@ -628,6 +889,22 @@ impl DeckStore for MemoryStore {
             }
         }
         Ok(out)
+    }
+
+    fn finished_turns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<(deck_api::Timestamp, deck_api::TurnFinished)>, StoreError> {
+        Ok(self
+            .events
+            .iter()
+            .filter(|e| e.at >= since && e.at < until)
+            .filter_map(|e| match &e.event {
+                DeckEvent::TurnFinished(turn) => Some((e.at, turn.clone())),
+                _ => None,
+            })
+            .collect())
     }
 
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
@@ -798,6 +1075,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -944,6 +1222,8 @@ mod tests {
             usage: None,
             context_tokens: None,
             last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
         };
         store
             .commit(at(), vec![DeckEvent::SessionUpdated(session)])

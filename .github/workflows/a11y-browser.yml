@@ -1,0 +1,130 @@
+name: A11y browser
+
+# 画面（deck-web）をブラウザで開き、axe-core で主な画面を検査する（#220）。ソースを読むだけの検査
+# （crates/deck-web/tests/a11y.rs、PR の CI で回る）では分からない、描いたあとの色の差や名前を見る。
+# 画面の debug のビルドと見本のサーバーを作るので数分かかる。PR を待たせないように、PR では
+# この検査そのものを変えたときだけ回し、ふだんは develop に入ったあとに回す。必須のチェックではない
+# （落ちたら、新しい違反を直す）。台本と表は crates/deck-web/a11y-browser/ にある。
+# 同じ headless Chrome で、起動の速さも測る（startup の job、startup.mjs）。本番と同じ release の分けた
+# WASM を作り、見本のデータの #/ が描けるまでの時間と、最初に読む量を表にして実行の要約に出す。
+# 数を出すだけで、遅くても失敗にしない。本番の画面から集めた実測（#243、#/perf）と並べて見る。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/deck-web/a11y-browser/**
+      - crates/deck-web/a11y-browser-baseline.txt
+      - .github/workflows/a11y-browser.yml
+  push:
+    branches: [develop]
+    paths:
+      - crates/deck-web/**
+      - crates/deck-api/**
+      - crates/deck-service/examples/**
+      - .github/workflows/a11y-browser.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('a11y-browser-pr-{0}', github.event.pull_request.number) || 'a11y-browser-develop' }}
+  cancel-in-progress: true
+
+jobs:
+  axe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen の版（Cargo.lock と同じもの）
+        id: wasm-bindgen
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: wasm-bindgen-cli の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      - name: 見本のサーバーのビルド
+        run: cargo build -p deck-service --example dev_server --locked
+      - name: 画面の debug のビルド
+        run: crates/deck-web/build.sh --dev target/a11y-web
+      - name: 検査の道具の導入
+        working-directory: crates/deck-web/a11y-browser
+        run: npm ci --no-audit --no-fund
+      - name: ブラウザで検査する
+        run: |
+          target/debug/examples/dev_server 127.0.0.1:18767 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18767/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/run.mjs target/a11y-web http://127.0.0.1:18767
+      - name: 結果を保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: a11y-browser-report
+          path: crates/deck-web/a11y-browser/report.txt
+          if-no-files-found: ignore
+
+  startup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: wasm-bindgen の版（Cargo.lock と同じもの）
+        id: wasm-bindgen
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: wasm-bindgen-cli の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      # 本番と同じく画面ごとに分ける（#520）。作ったコマンドは wasm-size と同じ鍵で使い回す。
+      - name: wasm-split-cli の取り出し
+        id: wasm-split
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/wasm-split-cli
+          key: wasm-split-cli-0.2.5-${{ runner.os }}
+      - name: wasm-split-cli の導入
+        if: steps.wasm-split.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
+      - name: 見本のサーバーのビルド
+        run: cargo build -p deck-service --example dev_server --locked
+      - name: 画面の本番と同じビルド
+        run: crates/deck-web/build.sh target/startup-web
+      - name: 測る道具の導入
+        working-directory: crates/deck-web/a11y-browser
+        run: npm ci --no-audit --no-fund
+      - name: 起動の速さを測る
+        run: |
+          target/debug/examples/dev_server 127.0.0.1:18768 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18768/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/startup.mjs target/startup-web http://127.0.0.1:18768 5
+      - name: 結果を保存
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: startup-report
+          path: crates/deck-web/a11y-browser/startup.txt
+          if-no-files-found: ignore

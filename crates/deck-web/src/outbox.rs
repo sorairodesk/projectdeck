@@ -57,6 +57,9 @@ pub struct Outbox {
     items: VecDeque<Pending>,
     /// 先頭の文を送れなかった理由。あるあいだは、送り直すまで次を送らない。
     failed: Option<String>,
+    /// 送れなかったのが、サービスが今の状態では受けられないと断ったため（`conflict`）か。
+    /// 再開できないセッションなら、画面は「新しいセッションで始める」を出す（#342）。
+    refused: bool,
 }
 
 impl Outbox {
@@ -96,22 +99,32 @@ impl Outbox {
     pub fn sent(&mut self) {
         self.items.pop_front();
         self.failed = None;
+        self.refused = false;
     }
 
     /// 先頭の文を送れなかった。残りも止める。
     pub fn fail(&mut self, reason: String) {
         self.failed = Some(reason);
+        self.refused = false;
+    }
+
+    /// 先頭の文を、サービスが今の状態では受けられないと断った。残りも止める。
+    pub fn refuse(&mut self, reason: String) {
+        self.failed = Some(reason);
+        self.refused = true;
     }
 
     /// 止めた文を、同じ鍵で送り直す。
     pub fn retry(&mut self) {
         self.failed = None;
+        self.refused = false;
     }
 
     /// 送るのをやめる。残っていた文を、押した順に空行でつないで返す（送る欄に書き戻す）。レビューの
     /// 文は返さない（コメントはレビューの一覧に残っている）。
     pub fn discard(&mut self) -> String {
         self.failed = None;
+        self.refused = false;
         let texts: Vec<String> = self
             .items
             .drain(..)
@@ -152,6 +165,18 @@ impl Outbox {
 
     pub fn failed(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// 文だけか（レビューの文も写真もない）。新しいセッションには文しか渡せない（#342）。
+    pub fn text_only(&self) -> bool {
+        self.items
+            .iter()
+            .all(|p| !p.review && p.attachments.is_empty())
+    }
+
+    /// 送れなかったのが、このセッションはもう再開できないと断られたためか（[`Outbox::refuse`]、#449）。
+    pub fn refused(&self) -> bool {
+        self.failed.is_some() && self.refused
     }
 }
 
@@ -224,6 +249,34 @@ mod tests {
         assert_eq!(outbox.discard(), "一つ目\n\n二つ目");
         assert!(outbox.is_empty());
         assert_eq!(outbox.failed(), None);
+    }
+
+    #[test]
+    fn a_refusal_is_told_apart_until_the_text_is_retried_or_sent() {
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        outbox.refuse("再開できない".into());
+        assert!(outbox.refused());
+        assert_eq!(outbox.next(), None);
+        outbox.retry();
+        assert!(!outbox.refused());
+        outbox.fail("つながらない".into());
+        assert!(!outbox.refused());
+        outbox.refuse("再開できない".into());
+        outbox.discard();
+        assert!(!outbox.refused());
+    }
+
+    #[test]
+    fn only_plain_texts_can_move_to_a_new_session() {
+        let mut outbox = Outbox::default();
+        outbox.push("一つ目".into(), key("k1"));
+        assert!(outbox.text_only());
+        outbox.push_with("見て".into(), vec![AttachmentId("a1".into())], key("k2"));
+        assert!(!outbox.text_only());
+        outbox.discard();
+        outbox.push_review("レビュー".into(), key("k3"));
+        assert!(!outbox.text_only());
     }
 
     #[test]

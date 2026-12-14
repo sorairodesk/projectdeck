@@ -1,0 +1,896 @@
+{
+  "$defs": {
+    "ActionImpact": {
+      "description": "許可すると起きること。権限の確認の入力からサービスが読み取る。どの欄も、分からなければ空。",
+      "properties": {
+        "commands": {
+          "description": "実行するコマンド。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "destinations": {
+          "description": "外への送り先（URL のホスト、GitHub のリポジトリ、送る先のセッションなど）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "diffs": {
+          "description": "変更の差分の見本（ファイルの書き換え）。大きさは上限で切る。",
+          "items": {
+            "$ref": "#/$defs/DiffPreview"
+          },
+          "type": "array"
+        },
+        "files": {
+          "description": "書き換える・作るファイル。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "more_diffs": {
+          "description": "見本の数の上限で `diffs` に入れなかった書き換えの件数（MultiEdit の残りなど）。なければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AllowAnswer": {
+      "properties": {
+        "edited_input": {
+          "description": "「修正して許可」で直した入力（JSON のオブジェクトの文字列）。元の入力の代わりにこれを行う。\n答えの種類は `allow` のまま足した欄で、ない答え（前の版を含む）は見せた入力のとおりに許可した。\n直せる権限の確認（[`AttentionDisplay::can_edit`]）にだけ使え、`remember` とは一緒に使えない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "edited_risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "直した入力を Deck が段階分けし直した結果が、見せた入力の段階（[`AttentionItem::risk`]）と\n違うときの、実際に行った入力の段階。Deck が入れる欄で、答えるときには付けない。見せた入力より\n上の段階になる修正は受けないので、入るのは下がったときだけ。"
+        },
+        "remember": {
+          "description": "同じ種類の操作を、このセッションでは以後も許可する。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "remember"
+      ],
+      "type": "object"
+    },
+    "AttentionAnswer": {
+      "description": "判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ChoiceAnswer"
+            },
+            "kind": {
+              "const": "choice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/TextAnswer"
+            },
+            "kind": {
+              "const": "text",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AllowAnswer"
+            },
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DenyAnswer"
+            },
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/DismissAnswer"
+            },
+            "kind": {
+              "const": "dismiss",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AttentionDisplay": {
+      "description": "判断待ちの画面に出す文言。クライアントは組み立てず、受け取ったものを描く。",
+      "properties": {
+        "answer_summary": {
+          "description": "閉じた判断待ちの答えの要約。開いている間は省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "can_edit": {
+          "default": false,
+          "description": "「修正して承認」できる。選択肢の判断待ちは案を選んで直してほしいことを添え（`choice` の\n`edits`）、権限の確認は入力を直して許可する（`allow` の `edited_input`）。修正した答えは1タップに\nせず、確かめてから送る。答えを頼んだエージェントに渡せるものだけ `true`。欄がない前の版は `false`。",
+          "type": "boolean"
+        },
+        "can_remember": {
+          "description": "許可するときに「以後も許可」を選べる。",
+          "type": "boolean"
+        },
+        "impact": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionImpact"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "許可すると起きること（触るファイル、実行するコマンド、外への送り先、変更の差分）。権限の確認の\n入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。"
+        },
+        "kind_label": {
+          "description": "種類の名前（「権限の確認」など）。",
+          "type": "string"
+        },
+        "missing": {
+          "description": "判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、\n開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。",
+          "items": {
+            "$ref": "#/$defs/PacketGap"
+          },
+          "type": "array"
+        },
+        "one_tap": {
+          "default": false,
+          "description": "選択肢を1つ押すだけで答えてよい（画面は押した肢を数秒持ってから送り、そのあいだだけ取り消せる）。\n1つ選択の `decision`・`question` のうち、押した答えで権限や以後の許しを与えないものだけ `true`。\n権限の確認、dot の書き込みの承認、「使っていいよ」の頼みなどは `false` で、画面は確かめてから送る。\n欄がない前の版は `false`（確かめてから送る）として読む。",
+          "type": "boolean"
+        },
+        "permission_input": {
+          "description": "権限の確認の入力を読む形にしたもの。省いた入力は、省いたままの文字列。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommendation": {
+          "description": "推す選択肢の1行（「推奨：A（ほか1案）」）。推す選択肢がなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "一覧と詳細の題名。CLI の権限の確認はツール名を入れた問い、ほか（dot の書き込みの承認を含む）は\n`ask`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind_label",
+        "title",
+        "can_remember"
+      ],
+      "type": "object"
+    },
+    "AttentionId": {
+      "description": "判断待ちの ID。",
+      "type": "string"
+    },
+    "AttentionItem": {
+      "description": "判断待ち。",
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionAnswer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ask": {
+          "description": "何を聞いているか（画面にそのまま出す1〜2文）。",
+          "type": "string"
+        },
+        "by_policy": {
+          "description": "リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。\n開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。\n記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "deadline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えの期限。過ぎたら `on_timeout` に従う。ないものは期限なし（前の版の判断待ちも）。"
+        },
+        "display": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionDisplay"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。"
+        },
+        "id": {
+          "$ref": "#/$defs/AttentionId"
+        },
+        "kind": {
+          "$ref": "#/$defs/AttentionKind"
+        },
+        "multi_select": {
+          "default": false,
+          "description": "`options` から複数を選べるか。1つの判断待ちは1つの問いにし、問いが複数あるときは判断待ちを分ける。",
+          "type": "boolean"
+        },
+        "on_timeout": {
+          "$ref": "#/$defs/TimeoutDefault",
+          "default": "hold",
+          "description": "期限までに答えがなかったときにすること。サービスは判断待ちを開くたびに必ず決めて入れる。\n欄がない前の版の判断待ちは `hold`。"
+        },
+        "options": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "permission": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PermissionRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "premise": {
+          "description": "問いの前提の印（コミットの SHA や書類の版など、頼んだエージェントが渡す中身を読まない文字列）。\n前提が変わったら、この判断待ちは失効させて（`superseded`）出し直す。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommended": {
+          "description": "推す選択肢の添字。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "replaces": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "前提が変わって出し直した判断待ちなら、失効させた前の判断待ち。"
+        },
+        "resolution": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AttentionResolution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "答えではない理由で閉じたときの、その理由（期限切れ・失効）。開いている間と、利用者や頼んだ\nエージェントが閉じたときは省く。"
+        },
+        "resolved_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reversal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReversalPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、\n頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」\nとして入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、\n欄がない前の版の判断待ちは省く。"
+        },
+        "risk": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RiskTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\ndot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を\n入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の\n判断待ちは省く。"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/AttentionStatus"
+        },
+        "work": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "ask",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "AttentionKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "review_request",
+            "blocked"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "permission",
+          "description": "ツールを使ってよいかの確認（stream-json の `can_use_tool`）。`permission` を持つ。",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "選択肢から決めてほしいこと。",
+          "type": "string"
+        },
+        {
+          "const": "question",
+          "description": "自由に答える質問。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionResolution": {
+      "description": "判断待ちを、利用者や頼んだエージェントの答えではない理由で閉じたときの、その理由。\n状態（[`AttentionStatus`]）は前の版も読める値（`answered`・`dismissed`）のままにし、理由をこの欄で足す。",
+      "oneOf": [
+        {
+          "const": "expired",
+          "description": "期限が来て、`on_timeout` に従って Deck が閉じた（`proceed` なら `answered`、`cancel` なら\n`dismissed` か、権限の確認なら拒否の `answered`）。",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "前提（`premise`）が変わったので失効させた（`dismissed`）。新しい判断待ちが出し直されていれば、\nその `replaces` がこの判断待ちを指す。",
+          "type": "string"
+        }
+      ]
+    },
+    "AttentionStatus": {
+      "enum": [
+        "open",
+        "answered",
+        "dismissed"
+      ],
+      "type": "string"
+    },
+    "BlockId": {
+      "description": "会話の中の省略した本文（ツールの入出力、添付）の ID。本文は別のルートで取る。",
+      "type": "string"
+    },
+    "ChoiceAnswer": {
+      "properties": {
+        "edits": {
+          "description": "「修正して選ぶ」で添えた、選んだ案に直してほしいこと（文章）。頼んだエージェントに選んだ案と\n一緒に渡す。答えの種類は `choice` のまま足した欄で、ない答え（前の版を含む）は修正なし。\n頼んだエージェントに渡せる判断待ち（[`AttentionDisplay::can_edit`]）にだけ使える。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "indexes": {
+          "description": "選んだ `options` の添字。`multi_select` でなければ1つだけ。",
+          "items": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "indexes"
+      ],
+      "type": "object"
+    },
+    "DenyAnswer": {
+      "properties": {
+        "message": {
+          "description": "Agent に返す理由。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ],
+      "type": "object"
+    },
+    "DiffPreview": {
+      "description": "ファイル1つの書き換えの見本。新しく書くファイルは `before` が空。",
+      "properties": {
+        "after": {
+          "type": "string"
+        },
+        "before": {
+          "type": "string"
+        },
+        "cut": {
+          "default": false,
+          "description": "上限で切ったか（全文は権限の確認の入力にある）。",
+          "type": "boolean"
+        },
+        "path": {
+          "type": "string"
+        },
+        "replace_all": {
+          "description": "ファイルの中の一致をすべて置き換える（Edit・MultiEdit の `replace_all`）。欄がなければ `false`。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "before",
+        "after"
+      ],
+      "type": "object"
+    },
+    "DismissAnswer": {
+      "properties": {
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "IssueNumber": {
+      "description": "Issue の番号。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "OvernightSpan": {
+      "description": "おやすみモードの1晩の範囲。",
+      "properties": {
+        "since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "ON にした時刻。"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "終わる時刻（ON の間は予定、終わった夜は実際の時刻）。"
+        }
+      },
+      "required": [
+        "since",
+        "until"
+      ],
+      "type": "object"
+    },
+    "OvernightUndo": {
+      "description": "おやすみモードで Deck が決めた判断1件の戻し方。",
+      "properties": {
+        "attention": {
+          "$ref": "#/$defs/AttentionId",
+          "description": "戻し方を書いた判断待ち（[`OvernightSummary::decided`] の ID）。"
+        },
+        "how": {
+          "description": "戻し方（利用者が読む1〜2文）。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "attention",
+        "how"
+      ],
+      "type": "object"
+    },
+    "PacketGap": {
+      "description": "判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。",
+      "oneOf": [
+        {
+          "const": "options",
+          "description": "選ぶ判断なのに、選択肢が2つ未満。",
+          "type": "string"
+        },
+        {
+          "const": "recommendation",
+          "description": "選択肢はあるが、推す選択肢がない。",
+          "type": "string"
+        },
+        {
+          "const": "premise",
+          "description": "前提（決める根拠になる事実や状態）がない。",
+          "type": "string"
+        },
+        {
+          "const": "deadline",
+          "description": "やり直せない判断なのに、期限がない。",
+          "type": "string"
+        }
+      ]
+    },
+    "PermissionRequest": {
+      "description": "権限の確認の中身。",
+      "properties": {
+        "block_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlockId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "入力の全文を `GET /v2/sessions/{session}/blocks/{block}` で取るための ID。"
+        },
+        "blocked_path": {
+          "description": "作業フォルダの外への書き込みなどで止められたパス。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input_preview": {
+          "type": "string"
+        },
+        "request_id": {
+          "description": "CLI の `control_request` の ID。答えるときにサービスが使う。",
+          "type": "string"
+        },
+        "tool_name": {
+          "type": "string"
+        },
+        "tool_use_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Truncation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request_id",
+        "tool_name",
+        "input_preview"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "RepoRef": {
+      "description": "GitHub のリポジトリ。",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "owner",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ReversalPlan": {
+      "description": "判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。",
+      "properties": {
+        "how": {
+          "description": "戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手\n（知らせる先、止め方）を書く。`instant` では省いてよい。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reversibility": {
+          "$ref": "#/$defs/Reversibility"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "戻せる期限。`windowed` だけに付ける。"
+        }
+      },
+      "required": [
+        "reversibility"
+      ],
+      "type": "object"
+    },
+    "Reversibility": {
+      "description": "判断を通したあと、元に戻せるか。",
+      "oneOf": [
+        {
+          "const": "instant",
+          "description": "いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。",
+          "type": "string"
+        },
+        {
+          "const": "windowed",
+          "description": "期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。",
+          "type": "string"
+        }
+      ]
+    },
+    "RiskTier": {
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と\nクラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "読むだけ（作業フォルダの中のファイルを読む、検索する、`git status` など）。",
+          "type": "string"
+        },
+        {
+          "const": "reversible_write",
+          "description": "元に戻せる書き込み（作業フォルダの中のファイルの編集、Deck の中の Track の変更など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "元に戻せない、または外へ出る操作（push、GitHub への書き込み、外への送信、作業フォルダの外の\n削除、作業を始める・指示を送るなど）。分からない操作もここに入れる。",
+          "type": "string"
+        }
+      ]
+    },
+    "SessionId": {
+      "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
+      "type": "string"
+    },
+    "TextAnswer": {
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "TimeoutDefault": {
+      "description": "期限（`deadline`）までに答えがなかったときに、Deck がすること。\n\n- `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。\n  期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は\n  一覧の期限の札で「期限切れ」と出す。\n- `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ\n  使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う\n  （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。\n- `cancel`：答えずに閉じ、頼んだエージェントにその手順をやめるよう伝える。権限の確認なら断る（deny）。\n\n作業セッションの権限の確認は、サービスがこの欄にかかわらず、開いてから [`PERMISSION_WAIT_SECS`]\n（それより早い期限があればその期限）でいつも断る。\n\n欄がない前の版の判断待ちは `hold`（期限もないので、ずっと待つ）。",
+      "enum": [
+        "hold",
+        "proceed",
+        "cancel"
+      ],
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "Truncation": {
+      "description": "本文を短くしたときの情報。",
+      "properties": {
+        "shown_chars": {
+          "description": "送った文字数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_bytes": {
+          "description": "元の本文の大きさ（バイト）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "shown_chars",
+        "total_bytes"
+      ],
+      "type": "object"
+    },
+    "WorkRef": {
+      "description": "作業（カード）の参照。企画・リポジトリ・Issue の3つで1枚のカードを指す。",
+      "properties": {
+        "issue": {
+          "$ref": "#/$defs/IssueNumber"
+        },
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "repo": {
+          "$ref": "#/$defs/RepoRef"
+        }
+      },
+      "required": [
+        "project",
+        "repo",
+        "issue"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "最後に終わった夜のまとめ（`GET /v2/overnight/summary`）。夜が終わると、件数だけを携帯の通知でも1通\n送る。中身はどれも、その夜のあいだに開いたか閉じた判断待ちで、古い順。",
+  "properties": {
+    "decided": {
+      "default": [],
+      "description": "夜のあいだに、おやすみモードで Deck が答えた判断待ち（`docs/overnight-mode.md` の表で「決める」\nもの）。`answer` が何を選んだか。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    },
+    "declined": {
+      "description": "夜のあいだに、答えがないまま期限が来て断った権限の確認。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    },
+    "night": {
+      "$ref": "#/$defs/OvernightSpan",
+      "description": "まとめた夜。"
+    },
+    "notices": {
+      "description": "夜のあいだに出た、開発の止まりと作業のぶつかりの知らせ（今も開いているものも閉じたものも）。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    },
+    "timed_out": {
+      "description": "夜のあいだに、答えがないまま期限が来て、決めておいた扱い（`on_timeout`）どおりに Deck が閉じた\n判断待ち（推す案で進めたものと、取り消したもの）。権限の確認は `declined` に分ける。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    },
+    "undo": {
+      "default": [],
+      "description": "`decided` の判断ごとの戻し方（`attention` が `decided` の ID）。戻し方を書けないものは載せない。",
+      "items": {
+        "$ref": "#/$defs/OvernightUndo"
+      },
+      "type": "array"
+    },
+    "waiting": {
+      "description": "夜のあいだに開き、今も利用者の答えを待っている判断待ち。止まりとぶつかりの知らせは\n`notices` に分ける。",
+      "items": {
+        "$ref": "#/$defs/AttentionItem"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "night",
+    "waiting",
+    "declined",
+    "timed_out",
+    "notices"
+  ],
+  "title": "OvernightSummary",
+  "type": "object"
+}

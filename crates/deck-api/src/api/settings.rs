@@ -7,5 +7,41 @@ lane_routes! {
         /// 企画かセッションのモデルと推論の強さを置き換える。
         /// [`crate::SetAgentSettingsRequest`] → [`crate::AgentSettings`]
         SetAgentSettings = (Post, "/v2/agent-settings", "set_agent_settings"),
+        /// 選べるハーネスと企画ごとの選択（#296）。→ [`crate::HarnessesResponse`]
+        GetHarnesses = (Get, "/v2/harnesses", "get_harnesses"),
+        /// 企画のハーネスを選ぶ・既定に戻す。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetProjectHarnessRequest`] → [`crate::HarnessesResponse`]
+        SetProjectHarness = (Post, "/v2/project-harness", "set_project_harness"),
+        /// 判断待ちの通知（ntfy）の設定と、最後に送った結果（#355）。→ [`crate::NotificationSettings`]
+        GetNotificationSettings = (Get, "/v2/notification-settings", "get_notification_settings"),
+        /// 通知の設定を変える。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetNotificationSettingsRequest`] → [`crate::NotificationSettings`]
+        SetNotificationSettings = (Post, "/v2/notification-settings", "set_notification_settings"),
+        /// 今の設定でテストの通知を1通送る。→ [`crate::NotificationAttempt`]
+        TestNotification = (Post, "/v2/notification-settings/test", "test_notification"),
+        /// おやすみモード（#412）の今の状態と、最後に終わった夜。→ [`crate::OvernightMode`]
+        GetOvernight = (Get, "/v2/overnight", "get_overnight"),
+        /// おやすみモードを ON・OFF にする。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetOvernightRequest`] → [`crate::OvernightMode`]
+        SetOvernight = (Post, "/v2/overnight", "set_overnight"),
+        /// 最後に終わった夜のまとめ。まだ一度も終わっていなければ `not_found`。
+        /// → [`crate::OvernightSummary`]
+        GetOvernightSummary = (Get, "/v2/overnight/summary", "get_overnight_summary"),
+        /// Deck の側が使う MCP サーバーの一覧（#88）。値の鍵は返さない。→ [`crate::McpServerList`]
+        ListMcpServers = (Get, "/v2/mcp-servers", "list_mcp_servers"),
+        /// MCP サーバーを足すか直す。利用者の操作だけで、bot の道具には出さない。
+        /// [`crate::SetMcpServerRequest`] → [`crate::McpServerList`]
+        SetMcpServer = (Post, "/v2/mcp-servers", "set_mcp_server"),
+        /// MCP サーバーを消す。[`crate::McpServerNameRequest`] → [`crate::McpServerList`]
+        DeleteMcpServer = (Post, "/v2/mcp-servers/delete", "delete_mcp_server"),
+        /// MCP サーバーにつながるか試す（`initialize` と `tools/list`）。
+        /// [`crate::McpServerNameRequest`] → [`crate::McpServerTest`]
+        TestMcpServer = (Post, "/v2/mcp-servers/test", "test_mcp_server"),
+        /// MCP サーバーの取り込みの候補を見る（#88 の②）。値の鍵は返さない。
+        /// [`crate::McpImportRequest`] → [`crate::McpImportPreview`]
+        PreviewMcpImport = (Post, "/v2/mcp-servers/import/preview", "preview_mcp_import"),
+        /// 選んだ候補を取り込む。同じ名前があれば置き換える。
+        /// [`crate::McpImportRequest`] → [`crate::McpServerList`]
+        ImportMcpServers = (Post, "/v2/mcp-servers/import", "import_mcp_servers"),
     }
 }

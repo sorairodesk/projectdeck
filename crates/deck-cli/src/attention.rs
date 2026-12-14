@@ -1,0 +1,706 @@
+//! 判断待ちの一覧と答え（`attention list`・`attention answer`、#267）。ターミナルで作業しながら、
+//! 画面に戻らずに判断待ちに答える。一覧は `GET /v2/state` の開いている判断待ち、答えは
+//! `POST /v2/attention/{attention}/answer`。今ある API だけを使う。
+
+use std::collections::{HashMap, HashSet};
+
+use deck_api::{
+    AllowAnswer, AnswerRequest, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
+    AttentionRoute, BindingTarget, ChoiceAnswer, DenyAnswer, DismissAnswer, IdempotencyKey,
+    ProjectId, SessionId, StateSnapshot, TextAnswer, percent_encode,
+};
+
+use crate::board::endpoint;
+use crate::http::post_json;
+use crate::{CliError, Endpoint, args, fetch_state};
+
+pub const ATTENTION_USAGE: &str =
+    "deck-cli attention list [--project <企画のID>] [--json] [--server <URL>]
+
+deck-cli attention stats [--utc-offset <+09:00 の形>] [--json] [--server <URL>]
+    注意の予算（開いている数・いちばん古い待ち・今日答えた数）と、材料不足の割合を出す。
+    「今日」は --utc-offset の時間帯の0時から（省けば手元の時間帯）。--json は集計の JSON をそのまま出す。
+
+deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の鍵>] [--json] [--server <URL>]
+    答えは次のどれか1つ。
+    --choice <番号>[,<番号>...]  選択肢を選ぶ（番号は一覧の 1 から。複数は選べる判断待ちだけ）
+    --choice recommended         推す選択肢を選ぶ
+        --choice には --edits <直してほしいこと> を添えられる（修正して承認。できる判断待ちだけ）
+    --text <答え>                文で答える
+    --allow once|always          権限の確認を許可する（always は、このセッションでは以後も許可）
+    --deny <理由>                権限の確認を拒否する
+    --dismiss <理由>             答えずに閉じる（権限の確認には使えない。理由は \"\" でもよい）
+    --json は、一覧なら判断待ちの JSON の配列を、答えなら答えたあとの判断待ちの JSON を出す。";
+
+/// `attention list` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttentionListCommand {
+    pub server: Endpoint,
+    pub project: Option<String>,
+    pub json: bool,
+}
+
+/// `attention answer` の内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnswerCommand {
+    pub server: Endpoint,
+    pub id: AttentionId,
+    pub answer: AnswerSpec,
+    pub key: String,
+    pub json: bool,
+}
+
+/// 引数で選んだ答え。選択肢の番号は人が数える 1 からで、送るときに 0 からに直す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnswerSpec {
+    Choice { picks: Picks, edits: Option<String> },
+    Text(String),
+    Allow { remember: bool },
+    Deny(String),
+    Dismiss(Option<String>),
+}
+
+/// 選ぶ選択肢。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picks {
+    /// 一覧の番号（1 から）。
+    Numbers(Vec<u32>),
+    /// 推す選択肢（[`AttentionItem::recommended`]）。
+    Recommended,
+}
+
+pub enum AttentionCommand {
+    List(AttentionListCommand),
+    Stats(crate::AttentionStatsCommand),
+    Answer(AnswerCommand),
+}
+
+pub fn parse_attention(
+    args: &[String],
+    server: Option<String>,
+    now_key: impl FnOnce() -> String,
+) -> Result<AttentionCommand, CliError> {
+    let usage = |message: &str| CliError::Usage(format!("{message}\n{ATTENTION_USAGE}"));
+    let [command, action, rest @ ..] = args else {
+        return Err(usage("コマンドがない"));
+    };
+    if command != "attention" {
+        return Err(usage("知らないコマンド"));
+    }
+    let (rest, json) = args::take_flag(rest, "--json");
+    let mut server = server;
+    match action.as_str() {
+        "list" => {
+            let mut project = None;
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--project" => project = Some(value),
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            Ok(AttentionCommand::List(AttentionListCommand {
+                server: endpoint(server),
+                project,
+                json,
+            }))
+        }
+        "stats" => {
+            let mut offset = None;
+            let mut bad = None;
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--utc-offset" => match crate::parse_utc_offset(&value) {
+                        Some(secs) => offset = Some(secs),
+                        None => bad = Some(format!("--utc-offset は +09:00 の形にする: {value}")),
+                    },
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            if let Some(message) = bad {
+                return Err(usage(&message));
+            }
+            Ok(AttentionCommand::Stats(crate::AttentionStatsCommand {
+                server: endpoint(server),
+                utc_offset_secs: offset,
+                json,
+            }))
+        }
+        "answer" => {
+            let (mut id, mut key, mut edits) = (None, None, None);
+            let mut answers: Vec<(String, String)> = Vec::new();
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--id" => id = Some(value),
+                    "--key" => key = Some(value),
+                    "--server" => server = Some(value),
+                    "--edits" => edits = Some(value),
+                    "--choice" | "--text" | "--allow" | "--deny" | "--dismiss" => {
+                        answers.push((name.to_owned(), value));
+                    }
+                    _ => return false,
+                }
+                true
+            })?;
+            let id = id.ok_or_else(|| usage("--id がない"))?;
+            let [(name, value)] = <[_; 1]>::try_from(answers).map_err(|_| {
+                usage("答えは --choice --text --allow --deny --dismiss のどれか1つにする")
+            })?;
+            if edits.is_some() && name != "--choice" {
+                return Err(usage("--edits は --choice と一緒に使う"));
+            }
+            let answer = match name.as_str() {
+                "--choice" => AnswerSpec::Choice {
+                    picks: picks_from(&value).ok_or_else(|| {
+                        usage(&format!(
+                            "--choice は 1 からの番号（1,3 のように複数も）か recommended にする: {value}"
+                        ))
+                    })?,
+                    edits,
+                },
+                "--text" => AnswerSpec::Text(value),
+                "--allow" => AnswerSpec::Allow {
+                    remember: match value.as_str() {
+                        "once" => false,
+                        "always" => true,
+                        _ => return Err(usage("--allow は once か always にする")),
+                    },
+                },
+                "--deny" => AnswerSpec::Deny(value),
+                _ => AnswerSpec::Dismiss(Some(value).filter(|v| !v.trim().is_empty())),
+            };
+            Ok(AttentionCommand::Answer(AnswerCommand {
+                server: endpoint(server),
+                id: AttentionId(id),
+                answer,
+                key: key.unwrap_or_else(now_key),
+                json,
+            }))
+        }
+        _ => Err(usage("知らないコマンド")),
+    }
+}
+
+fn picks_from(text: &str) -> Option<Picks> {
+    if text == "recommended" {
+        return Some(Picks::Recommended);
+    }
+    let numbers: Option<Vec<u32>> = text
+        .split(',')
+        .map(|part| part.trim().parse::<u32>().ok().filter(|&n| n > 0))
+        .collect();
+    numbers.map(Picks::Numbers)
+}
+
+/// 開いている判断待ちのうち、企画 `project` のもの（`None` ならすべて）。企画は判断待ちの作業
+/// （Issue）から、なければセッションの紐づけから決める。どちらからも決まらない判断待ちは、
+/// 企画を指定したときには出さない。
+pub fn open_attention<'a>(
+    state: &'a StateSnapshot,
+    project: Option<&str>,
+) -> Vec<&'a AttentionItem> {
+    let Some(project) = project else {
+        return state.attention.iter().collect();
+    };
+    let sessions = session_projects(state);
+    state
+        .attention
+        .iter()
+        .filter(|item| attention_project(item, &sessions).is_some_and(|p| p.0 == project))
+        .collect()
+}
+
+fn session_projects(state: &StateSnapshot) -> HashMap<&SessionId, &ProjectId> {
+    let tracks: HashMap<_, _> = state
+        .tracks
+        .iter()
+        .map(|card| (&card.track.id, &card.track.project))
+        .collect();
+    let mut map = HashMap::new();
+    for binding in &state.bindings {
+        let project = match &binding.target {
+            BindingTarget::Project(project) => Some(project),
+            BindingTarget::Work(work) => Some(&work.project),
+            BindingTarget::Track(track) => tracks.get(track).copied(),
+        };
+        if let Some(project) = project {
+            map.entry(&binding.session).or_insert(project);
+        }
+    }
+    map
+}
+
+fn attention_project<'a>(
+    item: &'a AttentionItem,
+    sessions: &HashMap<&SessionId, &'a ProjectId>,
+) -> Option<&'a ProjectId> {
+    item.work
+        .as_ref()
+        .map(|work| &work.project)
+        .or_else(|| item.session.as_ref().and_then(|s| sessions.get(s).copied()))
+}
+
+/// 判断待ちの一覧を、人が読む行にする。判断待ちごとに、答えるコマンドの例を添える。
+pub fn attention_lines(items: &[&AttentionItem]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for item in items {
+        let display = item.display.as_ref();
+        let label = display.map_or_else(|| kind_name(item.kind), |d| d.kind_label.clone());
+        let title = display.map_or(item.ask.as_str(), |d| d.title.as_str());
+        lines.push(format!("{} ［{label}］{title}", item.id.0));
+        if item.ask != title {
+            lines.push(format!("  {}", item.ask));
+        }
+        let mut place = Vec::new();
+        if let Some(work) = &item.work {
+            place.push(format!(
+                "{}（{}/{}#{}）",
+                work.project.0, work.repo.owner, work.repo.name, work.issue.0
+            ));
+        }
+        if let Some(deadline) = item.deadline {
+            place.push(format!("期限 {deadline}"));
+        }
+        if !place.is_empty() {
+            lines.push(format!("  {}", place.join("  ")));
+        }
+        if let Some(input) = display.and_then(|d| d.permission_input.as_deref()) {
+            lines.push(format!("  入力: {input}"));
+        }
+        for (index, option) in item.options.iter().enumerate() {
+            let mark = if item.recommended == Some(index as u32) {
+                "（推奨）"
+            } else {
+                ""
+            };
+            lines.push(format!("  {}. {option}{mark}", index + 1));
+        }
+        lines.push(format!("  答える: {}", answer_hint(item)));
+    }
+    if items.is_empty() {
+        lines.push("開いている判断待ちはない".into());
+    }
+    lines
+}
+
+fn answer_hint(item: &AttentionItem) -> String {
+    let base = format!("deck-cli attention answer --id {}", item.id.0);
+    if item.kind == AttentionKind::Permission {
+        let always = if item.display.as_ref().is_some_and(|d| d.can_remember) {
+            "（以後も許可は --allow always）"
+        } else {
+            ""
+        };
+        return format!("{base} --allow once{always}　拒否は --deny <理由>");
+    }
+    if item.options.is_empty() {
+        return format!("{base} --text <答え>");
+    }
+    let pick = match item.recommended {
+        Some(_) => "recommended".to_owned(),
+        None => "1".to_owned(),
+    };
+    let multi = if item.multi_select {
+        "（複数は --choice 1,2）"
+    } else {
+        ""
+    };
+    format!("{base} --choice {pick}{multi}　文で答えるなら --text <答え>")
+}
+
+fn kind_name(kind: AttentionKind) -> String {
+    match serde_json::to_value(kind) {
+        Ok(serde_json::Value::String(name)) => name,
+        _ => format!("{kind:?}"),
+    }
+}
+
+/// 引数の答えを、判断待ち `item` に送る答えにする。サービスも同じことを確かめるが、送る前に
+/// 番号の数え方（1 から）と選択肢の数を合わせて、分かる言葉で断る。
+pub fn build_answer(item: &AttentionItem, spec: &AnswerSpec) -> Result<AttentionAnswer, CliError> {
+    let reject = |message: String| CliError::Rejected(format!("{}: {message}", item.id.0));
+    let permission = item.kind == AttentionKind::Permission;
+    match spec {
+        AnswerSpec::Allow { remember } if permission => Ok(AttentionAnswer::Allow(AllowAnswer {
+            remember: *remember,
+            edited_input: None,
+            edited_risk: None,
+        })),
+        AnswerSpec::Deny(message) if permission => Ok(AttentionAnswer::Deny(DenyAnswer {
+            message: message.clone(),
+        })),
+        AnswerSpec::Allow { .. } | AnswerSpec::Deny(_) => {
+            Err(reject("--allow と --deny は権限の確認にだけ使える".into()))
+        }
+        _ if permission => Err(reject("権限の確認には --allow か --deny で答える".into())),
+        AnswerSpec::Choice { picks, edits } => {
+            if item.options.is_empty() {
+                return Err(reject("選択肢のない判断待ち。--text で答える".into()));
+            }
+            let indexes = match picks {
+                Picks::Recommended => vec![
+                    item.recommended
+                        .ok_or_else(|| reject("推す選択肢がない。番号で選ぶ".into()))?,
+                ],
+                Picks::Numbers(numbers) => {
+                    let count = item.options.len();
+                    let mut seen = HashSet::new();
+                    for &number in numbers {
+                        if number as usize > count {
+                            return Err(reject(format!("選択肢は 1〜{count}。{number} はない")));
+                        }
+                        if !seen.insert(number) {
+                            return Err(reject(format!("{number} が2回ある")));
+                        }
+                    }
+                    numbers.iter().map(|n| n - 1).collect()
+                }
+            };
+            if indexes.len() > 1 && !item.multi_select {
+                return Err(reject("この判断待ちは1つだけ選べる".into()));
+            }
+            Ok(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes,
+                edits: edits.clone(),
+            }))
+        }
+        AnswerSpec::Text(text) if text.trim().is_empty() => Err(reject("答えが空".into())),
+        AnswerSpec::Text(text) => Ok(AttentionAnswer::Text(TextAnswer { text: text.clone() })),
+        AnswerSpec::Dismiss(reason) => Ok(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: reason.clone(),
+        })),
+    }
+}
+
+/// 状態を取り直し、開いている判断待ちに答える。閉じた判断待ちには送らない（答えたあとに同じ鍵で
+/// 送り直したときも、ここで止まる）。答えたあとの判断待ちを返す。
+pub fn run_answer(command: &AnswerCommand) -> Result<AttentionItem, CliError> {
+    let state = fetch_state(&command.server)?;
+    let item = state
+        .attention
+        .iter()
+        .find(|item| item.id == command.id)
+        .ok_or_else(|| {
+            CliError::Rejected(format!(
+                "開いている判断待ちに {} がない（もう答えたか、閉じたか、ID が違う）",
+                command.id.0
+            ))
+        })?;
+    let request = AnswerRequest {
+        answer: build_answer(item, &command.answer)?,
+        idempotency_key: IdempotencyKey(command.key.clone()),
+    };
+    let path = AttentionRoute::AnswerAttention
+        .path()
+        .replace("{attention}", &percent_encode(&command.id.0));
+    post_json(&command.server, &path, &request)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    /// deck-api の見本（`tests/fixtures/api/state_snapshot.json`）。権限の確認が1つ開いている。
+    const STATE: &str = include_str!("../../../tests/fixtures/api/state_snapshot.json");
+    const DECISION: &str = include_str!("../../../tests/fixtures/api/attention_item_decision.json");
+
+    fn args(text: &[&str]) -> Vec<String> {
+        text.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn state() -> StateSnapshot {
+        serde_json::from_str(STATE).expect("見本の状態を読める")
+    }
+
+    fn decision() -> AttentionItem {
+        let mut item: AttentionItem =
+            serde_json::from_str(DECISION).expect("見本の判断待ちを読める");
+        item.options = vec!["A".into(), "B".into(), "C".into()];
+        item.recommended = Some(1);
+        item.multi_select = false;
+        item
+    }
+
+    fn answer(text: &[&str]) -> Result<AnswerCommand, CliError> {
+        match parse_attention(&args(text), None, || "k".into())? {
+            AttentionCommand::Answer(cmd) => Ok(cmd),
+            _ => panic!("answer のはず"),
+        }
+    }
+
+    #[test]
+    fn list_arguments_are_read() {
+        let AttentionCommand::List(cmd) = parse_attention(
+            &args(&["attention", "list", "--json", "--project", "p"]),
+            None,
+            || "k".into(),
+        )
+        .expect("読める") else {
+            panic!("list のはず");
+        };
+        assert!(cmd.json);
+        assert_eq!(cmd.project.as_deref(), Some("p"));
+        assert_eq!(cmd.server.base_url, crate::DEFAULT_SERVER);
+    }
+
+    #[test]
+    fn stats_arguments_are_read() {
+        let AttentionCommand::Stats(cmd) = parse_attention(
+            &args(&["attention", "stats", "--utc-offset", "+09:00", "--json"]),
+            None,
+            || "k".into(),
+        )
+        .expect("読める") else {
+            panic!("stats のはず");
+        };
+        assert!(cmd.json);
+        assert_eq!(cmd.utc_offset_secs, Some(32_400));
+        let AttentionCommand::Stats(cmd) =
+            parse_attention(&args(&["attention", "stats"]), None, || "k".into()).expect("読める")
+        else {
+            panic!("stats のはず");
+        };
+        assert_eq!(cmd.utc_offset_secs, None);
+        for bad in [
+            &["attention", "stats", "--utc-offset", "JST"][..],
+            &["attention", "stats", "--project", "p"],
+        ] {
+            assert!(
+                parse_attention(&args(bad), None, || "k".into()).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn answer_arguments_are_read() {
+        let cmd =
+            answer(&["attention", "answer", "--id", "att-1", "--choice", "1,3"]).expect("読める");
+        assert_eq!(cmd.id, AttentionId("att-1".into()));
+        assert_eq!(
+            cmd.answer,
+            AnswerSpec::Choice {
+                picks: Picks::Numbers(vec![1, 3]),
+                edits: None
+            }
+        );
+        assert_eq!(cmd.key, "k");
+        assert!(!cmd.json);
+        let cmd = answer(&[
+            "attention",
+            "answer",
+            "--id",
+            "a",
+            "--allow",
+            "always",
+            "--json",
+        ])
+        .expect("読める");
+        assert_eq!(cmd.answer, AnswerSpec::Allow { remember: true });
+        assert!(cmd.json);
+        let cmd = answer(&["attention", "answer", "--id", "a", "--dismiss", ""]).expect("読める");
+        assert_eq!(cmd.answer, AnswerSpec::Dismiss(None));
+        // 答えの文が --json でも、答えの文として読む。
+        let cmd =
+            answer(&["attention", "answer", "--id", "a", "--text", "--json"]).expect("読める");
+        assert_eq!(cmd.answer, AnswerSpec::Text("--json".into()));
+        assert!(!cmd.json);
+    }
+
+    #[test]
+    fn answer_needs_exactly_one_answer() {
+        for bad in [
+            &["attention", "answer", "--id", "a"][..],
+            &[
+                "attention",
+                "answer",
+                "--id",
+                "a",
+                "--text",
+                "x",
+                "--choice",
+                "1",
+            ],
+            &["attention", "answer", "--choice", "1"],
+            &["attention", "answer", "--id", "a", "--choice", "0"],
+            &["attention", "answer", "--id", "a", "--choice", "x"],
+            &["attention", "answer", "--id", "a", "--allow", "yes"],
+            &[
+                "attention",
+                "answer",
+                "--id",
+                "a",
+                "--text",
+                "x",
+                "--edits",
+                "y",
+            ],
+        ] {
+            assert!(
+                matches!(answer(bad), Err(CliError::Usage(_))),
+                "断るはず: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_shows_each_item_with_how_to_answer() {
+        let state = state();
+        let lines = attention_lines(&open_attention(&state, None));
+        assert_eq!(lines[0], "att-1 ［権限の確認］Edit の実行を許可しますか");
+        assert_eq!(lines[1], "  Edit を Cargo.toml に使ってよいか");
+        assert!(lines[2].starts_with("  project-deck（example/project-deck#44）  期限 "));
+        assert!(lines[3].starts_with("  入力: {"));
+        assert_eq!(
+            lines[4],
+            "  答える: deck-cli attention answer --id att-1 --allow once（以後も許可は --allow always）　拒否は --deny <理由>"
+        );
+        let decision = decision();
+        let lines = attention_lines(&[&decision]);
+        assert!(lines.contains(&"  2. B（推奨）".to_owned()));
+        assert!(
+            lines
+                .last()
+                .is_some_and(|l| l.contains("--choice recommended"))
+        );
+        assert_eq!(attention_lines(&[]), vec!["開いている判断待ちはない"]);
+    }
+
+    #[test]
+    fn project_filter_uses_the_work_or_the_session_binding() {
+        let state = state();
+        assert_eq!(open_attention(&state, Some("project-deck")).len(), 1);
+        assert!(open_attention(&state, Some("other")).is_empty());
+        // 作業（Issue）のない判断待ちは、セッションの紐づけから企画を決める。
+        let mut unbound = state.clone();
+        unbound.attention[0].work = None;
+        assert_eq!(open_attention(&unbound, Some("project-deck")).len(), 1);
+        unbound.bindings.clear();
+        assert!(open_attention(&unbound, Some("project-deck")).is_empty());
+    }
+
+    #[test]
+    fn answers_are_checked_against_the_item() {
+        let decision = decision();
+        let choice = |picks| AnswerSpec::Choice { picks, edits: None };
+        assert_eq!(
+            build_answer(&decision, &choice(Picks::Numbers(vec![3]))),
+            Ok(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![2],
+                edits: None
+            }))
+        );
+        assert_eq!(
+            build_answer(&decision, &choice(Picks::Recommended)),
+            Ok(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![1],
+                edits: None
+            }))
+        );
+        for bad in [
+            choice(Picks::Numbers(vec![4])),
+            choice(Picks::Numbers(vec![1, 2])),
+            choice(Picks::Numbers(vec![1, 1])),
+            AnswerSpec::Allow { remember: false },
+            AnswerSpec::Text("  ".into()),
+        ] {
+            assert!(
+                matches!(build_answer(&decision, &bad), Err(CliError::Rejected(_))),
+                "断るはず: {bad:?}"
+            );
+        }
+        let state = state();
+        let permission = &state.attention[0];
+        assert_eq!(
+            build_answer(permission, &AnswerSpec::Deny("だめ".into())),
+            Ok(AttentionAnswer::Deny(DenyAnswer {
+                message: "だめ".into()
+            }))
+        );
+        assert!(matches!(
+            build_answer(permission, &AnswerSpec::Dismiss(None)),
+            Err(CliError::Rejected(_))
+        ));
+    }
+
+    /// 要求を順に1つずつ受け、`responses` の本文（200 の JSON）を返す仮のサービス。受けた要求の
+    /// 1行目と本文を返す。
+    fn serve(responses: Vec<String>) -> (Endpoint, thread::JoinHandle<Vec<(String, String)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = Endpoint {
+            base_url: format!("http://{}", listener.local_addr().unwrap()),
+        };
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for response in responses {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let (mut first, mut length) = (String::new(), 0);
+                reader.read_line(&mut first).unwrap();
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                reader.get_mut().write_all(reply.as_bytes()).unwrap();
+                seen.push((first, String::from_utf8(body).unwrap()));
+            }
+            seen
+        });
+        (endpoint, server)
+    }
+
+    #[test]
+    fn answer_reads_the_state_then_posts_the_answer() {
+        let state = state();
+        let mut answered = state.attention[0].clone();
+        answered.status = deck_api::AttentionStatus::Answered;
+        let (endpoint, server) = serve(vec![
+            STATE.to_owned(),
+            serde_json::to_string(&answered).unwrap(),
+        ]);
+        let mut cmd = answer(&["attention", "answer", "--id", "att-1", "--allow", "once"]).unwrap();
+        cmd.server = endpoint;
+        assert_eq!(run_answer(&cmd), Ok(answered));
+        let seen = server.join().unwrap();
+        assert!(seen[0].0.starts_with("GET /v2/state "));
+        assert!(seen[1].0.starts_with("POST /v2/attention/att-1/answer "));
+        let sent: AnswerRequest = serde_json::from_str(&seen[1].1).unwrap();
+        assert_eq!(
+            sent,
+            AnswerRequest {
+                answer: AttentionAnswer::Allow(AllowAnswer {
+                    remember: false,
+                    edited_input: None,
+                    edited_risk: None
+                }),
+                idempotency_key: IdempotencyKey("k".into()),
+            }
+        );
+
+        // 閉じた判断待ち（一覧にない ID）には送らない。
+        let (endpoint, server) = serve(vec![STATE.to_owned()]);
+        let mut cmd = answer(&["attention", "answer", "--id", "att-9", "--allow", "once"]).unwrap();
+        cmd.server = endpoint;
+        assert!(matches!(run_answer(&cmd), Err(CliError::Rejected(_))));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+}

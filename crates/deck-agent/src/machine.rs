@@ -1,4 +1,4 @@
-//! 1つのセッションの状態。stream-json の行と Deck からの操作を受けて、[`DeckEvent`] と
+//! Claude Code の1つのセッションの状態（[`crate::ExecutorSession`] の実装）。stream-json の行と Deck からの操作を受けて、[`DeckEvent`] と
 //! CLI に返す行を作る。子プロセスやスレッドは持たない。
 
 use std::collections::{HashMap, VecDeque};
@@ -11,11 +11,12 @@ use deck_api::{
     ConversationMessage, DeckEvent, DenyAnswer, Freshness, HostId, MessageDelta, MessageRole,
     ObservationSource, OmitReason, OmittedBlock, OwnedProcess, Ownership, PERMISSION_WAIT_SECS,
     PermissionRequest, Provider, RiskTier, SessionId, SessionObservation, SessionRole,
-    SessionState, TextBlock, TimeoutDefault, Timestamp, ToolResultBlock, ToolUseBlock, Truncation,
-    TurnFinished, TurnId, Usage, UsageTotal,
+    SessionState, SpanStatus, SpanTokens, TextBlock, TimeoutDefault, Timestamp, ToolResultBlock,
+    ToolUseBlock, Truncation, TurnFinished, TurnId, Usage, UsageTotal,
 };
 use serde_json::{Value, json};
 
+use crate::trace::{LlmLine, ToolCall, Tracer, TurnEnd};
 use crate::{
     AgentError, ImageInput, LaunchSpec, PermissionDecision, RiskPolicy, StartFrom, TierAction,
     Worktree, classify_tool,
@@ -24,12 +25,8 @@ use crate::{
 /// 一覧に出す最後の発言の長さ（文字数）。
 const LAST_MESSAGE_CHARS: usize = 120;
 
-/// 状態を変えた結果。`events` は deck-service に渡し、`replies` は CLI の stdin に書く。
-#[derive(Debug, Default)]
-pub(crate) struct Output {
-    pub events: Vec<DeckEvent>,
-    pub replies: Vec<String>,
-}
+/// 状態を変えた結果（[`crate::SessionOutput`]）。
+pub(crate) type Output = crate::SessionOutput;
 
 #[derive(Debug)]
 struct PendingPermission {
@@ -42,6 +39,8 @@ struct PendingPermission {
     blocked_path: Option<String>,
     /// 見せた入力の段階。
     risk: RiskTier,
+    /// 確認したツールの呼び出しの ID（待った長さを、そのツールのスパンに付ける）。
+    tool_use_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -71,6 +70,10 @@ pub(crate) struct Machine {
     exited: Option<Option<i32>>,
     /// Deck が終わらせようとしている。シグナルで終わっても失敗にしない。
     pub closing: bool,
+    /// 実行の記録（#160）。
+    tracer: Tracer,
+    /// スパンの時刻に使う UNIX 時刻のミリ秒。`None` なら渡された `now` の秒から作る（試験で時刻を決める）。
+    ms_clock: Option<fn() -> i64>,
 }
 
 impl Machine {
@@ -79,6 +82,7 @@ impl Machine {
             StartFrom::Fork(from) => Some(from.clone()),
             StartFrom::New | StartFrom::Resume(_) => None,
         };
+        let id_for_tracer = id.clone();
         Self {
             session: AgentSession {
                 id,
@@ -99,6 +103,8 @@ impl Machine {
                 usage: spec.prior_usage.clone(),
                 context_tokens: None,
                 last_message_preview: None,
+                started_at: None,
+                restart_handling: None,
             },
             turns: VecDeque::new(),
             turns_at_result: 0,
@@ -119,6 +125,21 @@ impl Machine {
             emitted: None,
             exited: None,
             closing: false,
+            tracer: Tracer::new(id_for_tracer),
+            ms_clock: None,
+        }
+    }
+
+    /// スパンの時刻を、ミリ秒の時計で取る。
+    pub fn with_ms_clock(mut self, clock: fn() -> i64) -> Self {
+        self.ms_clock = Some(clock);
+        self
+    }
+
+    fn ms(&self, now: Timestamp) -> i64 {
+        match self.ms_clock {
+            Some(clock) => clock(),
+            None => now.unix_secs() * 1000,
         }
     }
 
@@ -196,6 +217,12 @@ impl Machine {
             })
             .to_string(),
         );
+        let ms = self.ms(now);
+        if queued {
+            self.tracer.queued(&turn, ms);
+        } else {
+            self.tracer.turn_started(&turn, ms, &mut out.spans);
+        }
         self.turns.push_back(turn.clone());
         let message = self.message(
             MessageRole::User,
@@ -236,6 +263,10 @@ impl Machine {
         let Some(pending) = self.permissions.remove(request_id) else {
             return Err(AgentError::UnknownRequest(request_id.to_string()));
         };
+        if let Some(tool) = &pending.tool_use_id {
+            let ms = self.ms(now);
+            self.tracer.wait_ended(tool, ms);
+        }
         let resolution = matches!(decision, PermissionDecision::Expire { .. })
             .then_some(AttentionResolution::Expired);
         let (response, answer) = match decision {
@@ -352,6 +383,8 @@ impl Machine {
         }
         self.exited = Some(code);
         self.dismiss_permissions(now, &mut out);
+        let ms = self.ms(now);
+        self.tracer.exited(ms, &mut out.spans);
         let ok = self.closing || code == Some(0);
         // 終わっていないターンは、`result` なしで終わったことを知らせる。
         for turn in std::mem::take(&mut self.turns) {
@@ -390,14 +423,28 @@ impl Machine {
         match str_of(&value, "type") {
             Some("system") => self.system(&value),
             Some("stream_event") => self.stream_event(&value, &mut out),
-            Some("assistant") => self.assistant(&value, now, &mut out),
-            Some("user") => self.tool_results(&value, now, &mut out),
-            Some("result") => self.result(&value, &mut out),
+            Some("assistant") => {
+                self.start_queued_turn(now, &mut out);
+                self.assistant(&value, now, &mut out);
+            }
+            Some("user") => {
+                self.start_queued_turn(now, &mut out);
+                self.tool_results(&value, now, &mut out);
+            }
+            Some("result") => {
+                // 順番待ちの発言が、応答なしで終わることもある（取り込みのコマンドやすぐの失敗）。
+                self.start_queued_turn(now, &mut out);
+                self.result(&value, now, &mut out);
+            }
             Some("control_request") => self.control_request(&value, now, &mut out),
             Some("control_cancel_request") => {
                 if let Some(id) = str_of(&value, "request_id")
                     && let Some(pending) = self.permissions.remove(id)
                 {
+                    if let Some(tool) = &pending.tool_use_id {
+                        let ms = self.ms(now);
+                        self.tracer.wait_ended(tool, ms);
+                    }
                     out.events.push(dismissed(pending.attention, now));
                     if self.permissions.is_empty() {
                         self.session.state = SessionState::Working;
@@ -516,6 +563,7 @@ impl Machine {
                 _ => {}
             }
         }
+        self.trace_assistant(value, parent_tool.clone(), now, out);
         // 思考だけの行は発言にしない。
         if blocks
             .iter()
@@ -537,6 +585,14 @@ impl Machine {
                 continue;
             }
             let id = str_of(block, "tool_use_id").unwrap_or_default().to_string();
+            let ms = self.ms(now);
+            self.tracer.tool_result(
+                str_of(value, "parent_tool_use_id").map(String::from),
+                &id,
+                block["is_error"].as_bool().unwrap_or(false),
+                ms,
+                &mut out.spans,
+            );
             let mut texts = Vec::new();
             let mut attachments = Vec::new();
             match &block["content"] {
@@ -577,7 +633,7 @@ impl Machine {
         out.events.push(DeckEvent::MessageAppended(message));
     }
 
-    fn result(&mut self, value: &Value, out: &mut Output) {
+    fn result(&mut self, value: &Value, now: Timestamp, out: &mut Output) {
         let usage = &value["usage"];
         let input = count(usage, "input_tokens") + count(usage, "cache_creation_input_tokens");
         let output = count(usage, "output_tokens");
@@ -610,6 +666,26 @@ impl Machine {
                 .or_else(|| str_of(value, "subtype").filter(|_| is_error))
                 .map(String::from)
         };
+        let ms = self.ms(now);
+        self.tracer.turn_finished(
+            TurnEnd {
+                status: if interrupted {
+                    SpanStatus::Interrupted
+                } else if is_error {
+                    SpanStatus::Error
+                } else {
+                    SpanStatus::Ok
+                },
+                error: if is_error { stop_reason.clone() } else { None },
+                tokens: Some(SpanTokens {
+                    input: clamp_u32(input),
+                    output: clamp_u32(output),
+                    cache_read: clamp_u32(cache_read),
+                }),
+            },
+            ms,
+            &mut out.spans,
+        );
         out.events.push(DeckEvent::TurnFinished(TurnFinished {
             session: self.session.id.clone(),
             turn_id: self.turns.pop_front(),
@@ -717,6 +793,7 @@ impl Machine {
             resolution: None,
             risk: Some(risk),
             by_policy: (action != TierAction::Ask).then_some(true),
+            reversal: None,
             display: None,
         }));
         // 設定で聞かないと決めた段階は、その場で答えて閉じる。開いて閉じた記録は残す（監査と集計のため）。
@@ -762,6 +839,11 @@ impl Machine {
                 .cloned()
                 .unwrap_or_default()
         };
+        let tool_use_id = str_of(request, "tool_use_id").map(String::from);
+        if let Some(tool) = &tool_use_id {
+            let ms = self.ms(now);
+            self.tracer.wait_started(tool, ms);
+        }
         self.permissions.insert(
             request_id.to_string(),
             PendingPermission {
@@ -771,16 +853,74 @@ impl Machine {
                 tool_name,
                 blocked_path,
                 risk,
+                tool_use_id,
             },
         );
         self.session.state = SessionState::WaitingPermission;
     }
 
     fn dismiss_permissions(&mut self, now: Timestamp, out: &mut Output) {
+        let ms = self.ms(now);
+        for tool in self
+            .permissions
+            .values()
+            .filter_map(|p| p.tool_use_id.as_ref())
+        {
+            self.tracer.wait_ended(tool, ms);
+        }
         let mut pending: Vec<_> = self.permissions.drain().map(|(_, p)| p.attention).collect();
         pending.sort();
         out.events
             .extend(pending.into_iter().map(|id| dismissed(id, now)));
+    }
+
+    /// 順番待ちだった発言を CLI が扱い始めたら、そのターンのスパンを始める。
+    fn start_queued_turn(&mut self, now: Timestamp, out: &mut Output) {
+        let ms = self.ms(now);
+        let turn = self.turns.front().cloned();
+        self.tracer.line(turn.as_ref(), ms, &mut out.spans);
+    }
+
+    /// `assistant` の行から、LLM の呼び出しとツールの実行のスパンを作る。
+    fn trace_assistant(
+        &mut self,
+        value: &Value,
+        context: Option<String>,
+        now: Timestamp,
+        out: &mut Output,
+    ) {
+        let message = &value["message"];
+        let tokens = message
+            .get("usage")
+            .filter(|u| u.is_object())
+            .map(|usage| SpanTokens {
+                input: clamp_u32(
+                    count(usage, "input_tokens") + count(usage, "cache_creation_input_tokens"),
+                ),
+                output: clamp_u32(count(usage, "output_tokens")),
+                cache_read: clamp_u32(count(usage, "cache_read_input_tokens")),
+            });
+        let tool_calls = message["content"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|block| str_of(block, "type") == Some("tool_use"))
+            .filter_map(|block| {
+                Some(ToolCall {
+                    id: str_of(block, "id")?.to_string(),
+                    name: str_of(block, "name").unwrap_or_default().to_string(),
+                })
+            })
+            .collect();
+        let line = LlmLine {
+            message_id: str_of(message, "id").map(String::from),
+            model: str_of(message, "model").map(String::from),
+            tokens,
+            error: str_of(value, "error").map(String::from),
+            tool_calls,
+        };
+        let ms = self.ms(now);
+        self.tracer.assistant(context, line, ms, &mut out.spans);
     }
 
     fn message(
@@ -886,3 +1026,5 @@ fn preview(text: &str, max_chars: usize) -> (String, Option<Truncation>) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trace_tests;

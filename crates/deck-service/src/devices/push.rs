@@ -11,19 +11,22 @@
 //! - 本文（JSON）は `curl` の引数に置かず、標準入力から渡す（`--data-binary @-`）。引数は `ps` で
 //!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
 //! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
+//! - おやすみモード（#412）の夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use deck_api::{
-    AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, percent_encode,
+    AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, OvernightSummary,
+    TimeoutDefault, percent_encode,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde_json::{Value, json};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::{JoinHandle, spawn_blocking};
 
+use super::notifications::Notifications;
 use crate::Service;
 use crate::attention;
 
@@ -79,18 +82,7 @@ impl Ntfy {
         let display = item.display.as_ref();
         let label = display.map_or("判断待ち", |display| display.kind_label.as_str());
         let message = if self.settings.detail {
-            let title = display.map_or(item.ask.as_str(), |display| display.title.as_str());
-            let mut text: String = title.chars().take(MAX_DETAIL_CHARS).collect();
-            if title.chars().count() > MAX_DETAIL_CHARS {
-                text.push('…');
-            }
-            if let Some(work) = &item.work {
-                text.push_str(&format!(
-                    "\n{}/{}#{}",
-                    work.repo.owner, work.repo.name, work.issue.0
-                ));
-            }
-            text
+            detail_text(&item)
         } else {
             "Deck を開いて確かめてください".to_owned()
         };
@@ -103,6 +95,89 @@ impl Ntfy {
         });
         if let Some(click) = &self.settings.click {
             body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// 期限の近い判断待ち1件の知らせ（[`Service::remind_deadlines`]）。`left_secs` は期限までの秒数。
+    /// 中身（`ask` と作業）は、[`Ntfy::message`] と同じく `detail` のときだけ送る。
+    pub fn deadline_message(&self, item: &AttentionItem, left_secs: i64) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let label = item
+            .display
+            .as_ref()
+            .map_or("判断待ち", |display| display.kind_label.as_str());
+        let after = match item.timeout_action() {
+            TimeoutDefault::Hold => "答えるまで待ち続けます",
+            TimeoutDefault::Proceed => "推す案で進めます",
+            TimeoutDefault::Cancel => "取り下げます",
+        };
+        let mut message = format!(
+            "期限まであと{}。期限を過ぎると{after}",
+            left_text(left_secs)
+        );
+        if self.settings.detail {
+            message.push('\n');
+            message.push_str(&detail_text(&item));
+        }
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": format!("Deck: 期限の近い{label}"),
+            "message": message,
+            "tags": ["hourglass"],
+            "priority": 4,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// おやすみモードの夜が終わったときの、朝のまとめの1通。件数だけを送り、判断待ちの中身は送らない
+    /// （`detail` でも送らない。中身は Deck の画面で読む）。
+    pub fn overnight_message(&self, summary: &OvernightSummary) -> Value {
+        let counts = [
+            ("答えを待つ判断", summary.waiting.len()),
+            ("Deck が決めた判断", summary.decided.len()),
+            ("断った権限の確認", summary.declined.len()),
+            ("期限で閉じた判断", summary.timed_out.len()),
+            ("止まりとぶつかりの知らせ", summary.notices.len()),
+        ];
+        let message = if counts.iter().all(|(_, count)| *count == 0) {
+            "夜のあいだに、待たせた判断はありません".to_owned()
+        } else {
+            counts
+                .iter()
+                .filter(|(_, count)| *count > 0)
+                .map(|(label, count)| format!("{label} {count} 件"))
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": "Deck: おやすみモードのまとめ",
+            "message": message,
+            "tags": ["sunrise"],
+            "priority": 3,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(click);
+        }
+        body
+    }
+
+    /// 届くかを確かめるテストの1通。
+    pub fn test_message(&self) -> Value {
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": "Deck: 通知のテスト",
+            "message": "Deck からの通知が届くかを確かめる1通です",
+            "tags": ["bell"],
+            "priority": 3,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(click);
         }
         body
     }
@@ -147,14 +222,44 @@ impl Ntfy {
     }
 }
 
+/// `detail` のときに送る中身：判断待ちの見出し（長ければ切る）と、作業の Issue。
+fn detail_text(item: &AttentionItem) -> String {
+    let title = item
+        .display
+        .as_ref()
+        .map_or(item.ask.as_str(), |display| display.title.as_str());
+    let mut text: String = title.chars().take(MAX_DETAIL_CHARS).collect();
+    if title.chars().count() > MAX_DETAIL_CHARS {
+        text.push('…');
+    }
+    if let Some(work) = &item.work {
+        text.push_str(&format!(
+            "\n{}/{}#{}",
+            work.repo.owner, work.repo.name, work.issue.0
+        ));
+    }
+    text
+}
+
+/// 期限までの残り（分で切り上げる）。「2時間」「1時間40分」「25分」。
+fn left_text(secs: i64) -> String {
+    let minutes = (secs.max(0) + 59) / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}分"),
+        (h, 0) => format!("{h}時間"),
+        (h, m) => format!("{h}時間{m}分"),
+    }
+}
+
 /// Web 版で判断待ち1件を開く URL。Web 版の `#/attention/<id>`（deck-web の `route::attention_href`）。
 pub fn attention_url(web: &str, id: &AttentionId) -> String {
     let base = web.split('#').next().unwrap_or(web);
     format!("{base}#/attention/{}", percent_encode(&id.0))
 }
 
-/// 判断待ちが開くのを見張り、`delay` たってもまだ開いていれば ntfy で知らせる。
-pub fn spawn_push(service: Arc<Service>, ntfy: Arc<Ntfy>) -> JoinHandle<()> {
+/// 判断待ちが開くのを見張り、待つ時間がたってもまだ開いていれば ntfy で知らせる。送るかどうかと送り先は
+/// 送る直前の設定（[`Notifications`]）で決めるので、画面で変えたらすぐ効く。
+pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let subscribed = {
             let service = service.clone();
@@ -188,22 +293,35 @@ pub fn spawn_push(service: Arc<Service>, ntfy: Arc<Ntfy>) -> JoinHandle<()> {
             if item.status != AttentionStatus::Open || item.is_by_policy() {
                 continue;
             }
+            if notifications.sender().is_none() {
+                continue;
+            }
             let item = item.clone();
             let service = service.clone();
-            let ntfy = ntfy.clone();
+            let notifications = notifications.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(ntfy.delay()).await;
+                tokio::time::sleep(notifications.delay()).await;
                 let sent = spawn_blocking(move || {
                     if !service.attention_is_open(&item.id) {
-                        return Ok(());
+                        return;
                     }
-                    ntfy.send(&ntfy.message(&item))
+                    // おやすみモードの夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
+                    if !service.pushes_now(&item.id) {
+                        return;
+                    }
+                    // 待つ間に通知を切ったら送らない。
+                    let Some(ntfy) = notifications.sender() else {
+                        return;
+                    };
+                    let result = ntfy.send(&ntfy.message(&item));
+                    if let Err(error) = &result {
+                        eprintln!("deck-service: ntfy に送れなかった: {error}");
+                    }
+                    notifications.record(service.clock.now(), false, result);
                 })
                 .await;
-                match sent {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => eprintln!("deck-service: ntfy に送れなかった: {error}"),
-                    Err(error) => eprintln!("deck-service: ntfy の送信が異常終了した: {error}"),
+                if let Err(error) = sent {
+                    eprintln!("deck-service: ntfy の送信が異常終了した: {error}");
                 }
             });
         }
@@ -285,6 +403,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -336,6 +455,37 @@ mod tests {
         assert!(url.starts_with("http://h/web/#/attention/"), "{url}");
         assert!(!url.contains(' '), "{url}");
         assert_eq!(url.matches('#').count(), 1, "{url}");
+    }
+
+    #[test]
+    fn the_deadline_reminder_says_what_happens_and_keeps_the_ask_back() {
+        let ntfy = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()));
+        let body = ntfy.deadline_message(&item(), 2 * 3600);
+        assert_eq!(body["title"], "Deck: 期限の近い決めてほしいこと");
+        assert_eq!(
+            body["message"],
+            "期限まであと2時間。期限を過ぎると答えるまで待ち続けます"
+        );
+        assert_eq!(body["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        assert_eq!(body["priority"], 4);
+        let mut proceed = item();
+        proceed.on_timeout = deck_api::TimeoutDefault::Proceed;
+        proceed.recommended = Some(0);
+        let detailed = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
+            .deadline_message(&proceed, 100 * 60 + 1);
+        assert_eq!(
+            detailed["message"],
+            "期限まであと1時間41分。期限を過ぎると推す案で進めます\nどちらの案で進めますか\no/r#7"
+        );
+    }
+
+    #[test]
+    fn left_time_is_rounded_up_to_the_minute() {
+        assert_eq!(left_text(7200), "2時間");
+        assert_eq!(left_text(6000), "1時間40分");
+        assert_eq!(left_text(1499), "25分");
+        assert_eq!(left_text(1), "1分");
+        assert_eq!(left_text(-5), "0分");
     }
 
     #[test]

@@ -57,15 +57,17 @@ impl Service {
             return Err(conflict(
                 "このセッションは終わっていて再開できない。Track の作業なら start_track_session で新しい\
                  セッションを始める",
-            ));
+            )
+            .with_hint(ApiErrorHint::NewSession));
         }
         if session.state != SessionState::Unknown {
             return Ok(());
         }
         if session.provider != Provider::ClaudeCode {
-            return Err(conflict(
-                "このセッションは再開できない。続けるときは fork する",
-            ));
+            return Err(
+                conflict("このセッションは再開できない。続けるときは fork する")
+                    .with_hint(ApiErrorHint::NewSession),
+            );
         }
         let role = session.role.unwrap_or(SessionRole::Chat);
         if role == SessionRole::Coordinator {
@@ -77,13 +79,16 @@ impl Service {
         let remote = self.remote_for(&session, role)?;
         let cwd = session.cwd.clone().ok_or_else(|| {
             conflict("前の実行のセッションの作業フォルダが分からないので再開できない。続けるときは fork する")
+                .with_hint(ApiErrorHint::NewSession)
         })?;
         // 別の端末のフォルダは、ここからは確かめられない。サービスの PC のフォルダは、片付けで消えて
         // いることがある（PR が merge された worktree）。
         if remote.is_none() && !Path::new(&cwd).is_dir() {
-            return Err(conflict(format!(
-                "前の実行のセッションの作業フォルダ {cwd} がもうないので再開できない。新しいセッションで始める"
-            )));
+            eprintln!("deck-service: {id} の作業フォルダ {cwd} がない");
+            return Err(conflict(
+                "前の実行のセッションの作業フォルダがもうないので再開できない。新しいセッションで始める",
+            )
+            .with_hint(ApiErrorHint::NewSession));
         }
         // チェックポイントへ戻している worktree では起こさない。
         if remote.is_none() {
@@ -94,7 +99,8 @@ impl Service {
         if remote.is_none() && previous_process_running(&session) {
             return Err(conflict(
                 "前の実行のプロセスがまだ動いているので、二重に動かさないよう再開しない。少し待ってからもう一度送る",
-            ));
+            )
+            .with_hint(ApiErrorHint::RetryLater));
         }
         let saved = {
             let state = super::lock(&self.inner).store.state()?;
@@ -108,14 +114,31 @@ impl Service {
         if spec.remote.is_none() {
             spec.env = self.gh_env_of_session(id);
         }
+        // 新しく起動したときと同じく、作業用の worktree のポートの帯と DB 名も渡す。
+        super::sessions::add_slot_env(&mut spec);
+        // 起こし直すときも、その時点の current を渡す（前の起動と commit が変わることがある）。
+        let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
+        // 企画が選んだハーネスも、その時点の current で重ねる。読めなければ起こし直さない。
+        let targets = self.targets_of_session(id);
+        if let Some(harness) = self.work_harness(role, spec.remote.is_some(), &targets)? {
+            super::harness::apply_harness(&mut spec, &harness);
+            used.push(harness.used);
+        }
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
+        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         runtime.start(spec).map_err(agent_error)?;
+        self.note_agent_config(id, &used);
+        self.note_launch(id, stamp);
         self.pump_locked(runtime);
+        // 再起動で答えられなくなった権限の確認の代わりに出した、再開の判断待ちは、もう要らない。
+        if let Err(error) = self.close_restart_asks(id) {
+            eprintln!("deck-service: {id} の再開の判断待ちを閉じられない: {error}");
+        }
         Ok(())
     }
 

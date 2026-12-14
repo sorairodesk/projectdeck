@@ -5,7 +5,9 @@
   gap: var(--space-6);
   align-items: start;
 }
-.attention-list .column-heading { gap: var(--space-6); }  /* deck-ui は2列の間隔を見出しにも使う */
+/* deck-ui は2列の間隔を見出しにも使う。下の線は左の列の幅だけ引かれ、進み具合や区切りに見えて
+   0件でも出ていて意味が読めなかったので消す（#311）。見出しの下はすぐタブと一覧が続く */
+.attention-list .column-heading { gap: var(--space-6); border-bottom: 0; }
 .attention-list, .attention-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .attention-items { display: flex; flex-direction: column; gap: var(--space-4); }
 .attention-items li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
@@ -21,6 +23,10 @@
   line-height: var(--leading-normal);
   cursor: pointer;
 }
+.attention-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); min-width: 0; }
+/* 期限の札（#322）。1日以内は琥珀、過ぎたものは赤 */
+.chip.deadline.soon { color: var(--warn); border-color: var(--warn-line); background: var(--warn-fill); }
+.chip.deadline.overdue { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
 .attention-item:hover:not(:disabled) { background: var(--tone-fill); border-color: var(--tone); }
 .attention-item.on { --stroke: 100%; border-width: var(--border-strong); }
 .answer { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
@@ -155,3 +161,35 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 .answer-impact { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .answer-impact-list { margin: 0; padding-left: var(--space-5); color: var(--ink-muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .answer-diff { max-height: var(--size-scroll-max); overflow-y: auto; }
+
+/* 答え終えた知らせ（view/answer.rs の HeldNotices）。答えた判断待ちは一覧から消えるので、何に何と答えたかを残す */
+.answer-receipt-ok { color: var(--ok); background: var(--ok-fill); }
+.attention-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
+.attention-next > p { margin: 0; }
+
+/* 回答済みの一覧。済んだことは暗さではなく札と左の線で出し、文字は未回答と同じ濃さで読めるようにする */
+.attention-resolved { border-left: var(--border-strong) solid var(--line-strong); }
+.attention-resolved:has(.attention-done-ok) { border-left-color: var(--ok); }
+.attention-resolved-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.attention-done-ok { color: var(--ok); background: var(--ok-fill); border-color: transparent; }
+.attention-answer { margin: 0; display: flex; gap: var(--space-3); font-size: var(--text-md); color: var(--ink); overflow-wrap: anywhere; }
+.attention-answer-label { flex: none; color: var(--ink-muted); }
+
+/* 似た判断待ち（合流の候補、#270）。一覧の上と、選んだ判断待ちの下に出す */
+.merge-candidates, .merge-note { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); background: var(--warn-fill); border: var(--border-hair) solid var(--warn); border-radius: var(--radius-card); min-width: 0; }
+.merge-candidates > p, .merge-note > p, .merge-group > p { margin: 0; }
+.merge-title { font-weight: 600; color: var(--ink); }
+.merge-group { display: grid; gap: var(--space-1); min-width: 0; }
+.merge-members { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.merge-member { display: grid; gap: 2px; width: 100%; padding: var(--space-2) var(--space-3); text-align: left; background: var(--surface-panel); border: var(--border-hair) solid var(--line); border-radius: var(--radius-card); color: var(--ink); cursor: pointer; min-width: 0; }
+.merge-member.on { border-color: var(--line-strong); box-shadow: inset 3px 0 0 var(--warn); }
+.merge-member-ask { overflow-wrap: anywhere; }
+.merge-member .weak { font-size: var(--text-note); }
+
+@media (pointer: coarse), (max-width: 759px) {
+  .merge-member { min-height: var(--size-touch); }
+}
+
+/* 看板の上の注意の予算（#272）。狭い画面では見出しの下に折り返す。 */
+.deck-head { flex-wrap: wrap; }
+.attention-budget { margin-inline-start: auto; }

@@ -8,7 +8,8 @@ async fn every_fetched_issue_gets_a_track_in_the_snapshot_and_events() {
     for issue in [1, 2] {
         let card = card_of(&state, issue);
         assert_eq!(card.track.title, "W");
-        assert_eq!(card.track.column, Column::Todo);
+        // GitHub の Status（ここでは Todo）は使わず、候補で始まる（#299）。
+        assert_eq!(card.track.column, Column::Idea);
         let auto = TrackLink {
             item: TrackItem::Issue(item(issue)),
             origin: LinkOrigin::Auto,
@@ -287,7 +288,10 @@ async fn an_in_progress_track_without_a_live_session_is_flagged() {
     work.updated_at = Some(at(T0));
     h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
     let agent = card_of(&h.state().await, 1).display.agent;
-    assert_eq!(agent.label, "作業中だが、動いているセッションがない");
+    assert_eq!(
+        agent.label,
+        "作業中だが、この作業に紐づいたセッションがない"
+    );
     assert_eq!(agent.tone, CardTone::Failed);
 
     // 作業が済んだ（つないだ PR が merge された）なら、警告しない。
@@ -307,6 +311,91 @@ async fn an_in_progress_track_without_a_live_session_is_flagged() {
     // 作業中でない列は警告しない。
     let todo = card_of(&h.state().await, 2).display.agent;
     assert_eq!(todo.label, "Agent 未着手");
+}
+
+/// Track ごとに作業のモデルを選べる（#308）。始める要求のモデル、Track のモデル、企画の設定、役割の既定の
+/// 順に決め、作業だけに紐づけて始めても、その Issue の Track のモデルを使う。
+#[tokio::test]
+async fn a_track_chooses_the_model_of_its_work() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let track = card_of(&h.state().await, 1).track.id;
+    let path = format!("/v2/tracks/{track}");
+    let start = |model: Option<&str>, k: &str| StartSessionRequest {
+        role: SessionRole::Work,
+        target: BindingTarget::Work(work_ref(1)),
+        model: model.map(str::to_owned),
+        ..start_request(SessionRole::Work, k)
+    };
+    let started = |request: StartSessionRequest| {
+        let h = &h;
+        async move {
+            read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
+            launched(h).0
+        }
+    };
+
+    // 省けば今までどおり（企画の設定、なければ既定）。作業用のセッションは同時に4件までなので、
+    // 起動は4回にする。
+    h.set(project_target(), Some("opus"), None, "p1").await;
+    assert_eq!(started(start(None, "s1")).await.as_deref(), Some("opus"));
+
+    // Track のモデルは企画の設定より先。始める要求のモデルが一番先。
+    let choose = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m1")
+    };
+    let choose_again = || UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m5")
+    };
+    let chosen: Track = read(h.post(&path, &choose).await).await;
+    assert_eq!(chosen.model.as_deref(), Some("haiku"));
+    assert_eq!(started(start(None, "s2")).await.as_deref(), Some("haiku"));
+    assert_eq!(
+        started(start(Some("fable"), "s3")).await.as_deref(),
+        Some("fable")
+    );
+
+    // 外すと継承に戻る。両方の指定と、渡せない値は断る。
+    let clear = UpdateTrackRequest {
+        clear_model: true,
+        ..track_change("m2")
+    };
+    let cleared: Track = read(h.post(&path, &clear).await).await;
+    assert_eq!(cleared.model, None);
+    assert_eq!(started(start(None, "s4")).await.as_deref(), Some("opus"));
+    // 会話用のセッションは Track のモデルを使わない。
+    let _: Track = read(h.post(&path, &choose_again()).await).await;
+    let chat = StartSessionRequest {
+        role: SessionRole::Chat,
+        ..start(None, "s5")
+    };
+    assert_eq!(started(chat).await.as_deref(), Some("opus"));
+    let both = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        clear_model: true,
+        ..track_change("m3")
+    };
+    error(h.post(&path, &both).await, ApiErrorKind::Invalid).await;
+    let flag = UpdateTrackRequest {
+        model: Some("--help".into()),
+        ..track_change("m4")
+    };
+    error(h.post(&path, &flag).await, ApiErrorKind::Invalid).await;
+
+    // 作るときにも選べる。
+    let made = CreateTrackRequest {
+        model: Some("sonnet".into()),
+        ..new_track("調べもの", vec![], "c1")
+    };
+    let created: Track = read(h.post("/v2/tracks", &made).await).await;
+    assert_eq!(created.model.as_deref(), Some("sonnet"));
+    let bad = CreateTrackRequest {
+        model: Some("".into()),
+        ..new_track("調べもの", vec![], "c2")
+    };
+    error(h.post("/v2/tracks", &bad).await, ApiErrorKind::Invalid).await;
 }
 
 fn set_after(
@@ -378,6 +467,13 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
     h.service.start_ready_tracks().unwrap();
     assert_eq!(h.runtime.calls().len(), calls);
 
+    // 自動で始める作業も、Track のモデルを使う（#308）。
+    let model = UpdateTrackRequest {
+        model: Some("haiku".into()),
+        ..track_change("m1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}"), &model).await).await;
+
     work.pr = Some(pr(PrState::Merged));
     h.emit(vec![DeckEvent::WorkUpdated(work)]);
     let state = h.state().await;
@@ -387,6 +483,7 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
     let [RuntimeCall::Start(spec)] = started.as_slice() else {
         panic!("1回だけ始める: {started:?}");
     };
+    assert_eq!(spec.model.as_deref(), Some("haiku"));
     let prompt = spec.prompt.clone().unwrap();
     assert!(prompt.contains("merge"), "{prompt}");
     assert!(
@@ -404,6 +501,61 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
     let calls = h.runtime.calls().len();
     h.service.start_ready_tracks().unwrap();
     assert_eq!(h.runtime.calls().len(), calls);
+}
+
+#[tokio::test]
+async fn many_open_asks_hold_an_automatic_start_until_they_drop_below_the_limit() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    assert_eq!(card_of(&state, 2).track.project, ProjectId("p".into()));
+    let request = set_after(vec![first.clone()], true, None, "h1");
+    let _: Track = read(
+        h.post(&format!("/v2/tracks/{second}/after"), &request)
+            .await,
+    )
+    .await;
+    let link = link_request(TrackItem::Pr(item(7)), "h2");
+    let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    // 企画 p の開いている判断待ちが10件（上限）ある。
+    let items: Vec<AttentionItem> = (0..10)
+        .map(|i| {
+            attention(
+                &format!("dot-ask:project-p:held{i}"),
+                AttentionKind::Question,
+            )
+        })
+        .collect();
+    let first_ask = items[0].id.clone();
+    h.emit(items.into_iter().map(DeckEvent::AttentionOpened).collect());
+
+    // 前の Track は終わっているが、判断待ちが多いあいだは始めず、結果も残さない（待つだけ）。
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+    let track = card_of(&h.state().await, 2).track;
+    assert_eq!(track.auto_start.unwrap().started, None);
+
+    // 1件答えて上限を下回ったら、次の回に始める。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: first_ask,
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.service.start_ready_tracks().unwrap();
+    let started: Vec<_> = h.runtime.calls().split_off(calls);
+    assert!(
+        matches!(started.as_slice(), [RuntimeCall::Start(_)]),
+        "{started:?}"
+    );
 }
 
 #[tokio::test]
@@ -457,6 +609,11 @@ async fn lane_dot(h: &Harness) -> Router {
         "auto-start",
     )
     .await;
+    // 利用者が #1・#2 の Track を採用した（bot が承認なしに始めるのは、採用した Track の Issue だけ）。
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(h, &track, &format!("adopt-{issue}")).await;
+    }
     mcp_router(h.service.clone())
 }
 
@@ -468,7 +625,7 @@ async fn dot_start(app: &Router, track: &TrackId, lanes: &[&str]) -> serde_json:
 }
 
 #[tokio::test]
-async fn a_track_waits_for_its_lane_and_starts_once_the_holder_closes_its_pr() {
+async fn a_track_waits_for_its_lane_and_starts_once_the_holder_enters_done() {
     let h = harness_built(MemoryStore::default(), None, true, None);
     let app = lane_dot(&h).await;
     let state = h.state().await;
@@ -520,9 +677,20 @@ async fn a_track_waits_for_its_lane_and_starts_once_the_holder_closes_its_pr() {
     h.service.start_ready_tracks().unwrap();
     assert_eq!(h.runtime.calls().len(), calls);
 
-    // PR が close されるとロックが外れ、2つ目を1回だけ始める。
-    work.pr = Some(pr(PrState::Closed));
-    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    // 契約 PR のように PR が merge か close されても、Track が Done に入るまでは区画を持つ（#50）。
+    for state in [PrState::Merged, PrState::Closed] {
+        work.pr = Some(pr(state));
+        h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+        h.service.start_ready_tracks().unwrap();
+        assert_eq!(h.runtime.calls().len(), calls, "{state:?}");
+        let held = card_of(&h.state().await, 1).lane_lock.unwrap().held;
+        assert_eq!(held, ["api", "tracks"], "{state:?}");
+    }
+
+    // Done に入るとロックが外れ、2つ目を1回だけ始める。
+    let mut done = card_of(&h.state().await, 1).track;
+    done.column = Column::Done;
+    h.emit(vec![DeckEvent::TrackUpdated(done)]);
     let state = h.state().await;
     assert_eq!(card_of(&state, 1).lane_lock, None);
     h.service.start_ready_tracks().unwrap();
@@ -543,6 +711,15 @@ async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread
     h.service.advance_track_progress().unwrap();
     let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
     assert!(threads.threads.is_empty());
+    // 取り込んだ Track は候補で始まるので、利用者が採用してから進む（#299）。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
 
     let mut work = work_summary(1, Column::Todo);
     work.updated_at = Some(at(T0));
@@ -581,4 +758,265 @@ async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread
             .iter()
             .all(|p| p.author.as_deref() == Some("Deck"))
     );
+}
+
+#[tokio::test]
+async fn the_sweep_finishes_a_track_whose_change_was_missed_but_not_one_moved_out_by_hand() {
+    let h = harness();
+    let state = h.state().await;
+    let reopened = card_of(&state, 2).track.id;
+    // 作業の PR を開き、取得で Track に自動でつなぐ。
+    let with_pr = |issue: u32, column: Column, number: u32, state: PrState| {
+        let mut work = work_summary(issue, column);
+        work.pr = Some(PrRef {
+            number,
+            ..pr(state)
+        });
+        work
+    };
+    h.works.lock().unwrap().works = vec![
+        with_pr(1, Column::Todo, 7, PrState::Open),
+        with_pr(2, Column::Todo, 8, PrState::Open),
+    ];
+    h.service.poll_works().unwrap();
+    let auto = TrackLink {
+        item: TrackItem::Pr(item(7)),
+        origin: LinkOrigin::Auto,
+    };
+    assert!(card_of(&h.state().await, 1).track.links.contains(&auto));
+    // 新しい Track は Idea で始まる（#299）。見直しは Todo から先の Track だけを見るので、#1 を採用する。
+    let adopted = card_of(&h.state().await, 1).track.id;
+    let adopt = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change("m0")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{adopted}"), &adopt).await).await;
+
+    // #2 の Track は、利用者が Done に入れてから手で出した。
+    let path = format!("/v2/tracks/{reopened}");
+    let to_done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("m1")
+    };
+    let manual = Tag("done:manual".into());
+    let moved: Track = read(h.post(&path, &to_done).await).await;
+    assert!(!moved.tags.contains(&manual));
+    let back = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("m2")
+    };
+    let moved: Track = read(h.post(&path, &back).await).await;
+    assert!(moved.tags.contains(&manual));
+
+    // Issue のクローズと PR の merge はもう記録されている（Track を動かすきっかけを取りこぼした）。
+    let works = vec![
+        with_pr(1, Column::Done, 7, PrState::Merged),
+        with_pr(2, Column::Done, 8, PrState::Merged),
+    ];
+    h.emit(works.iter().cloned().map(DeckEvent::WorkUpdated).collect());
+    h.works.lock().unwrap().works = works;
+
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 1).track.column, Column::Done);
+    // もう一度取得しても、何も書かない。
+    h.service.poll_works().unwrap();
+    assert_eq!(h.state().await.rev, state.rev);
+    let kept = card_of(&state, 2).track;
+    assert_eq!(kept.column, Column::InProgress);
+    assert!(kept.tags.contains(&manual));
+
+    // 印を外せば、次の見直しで Done になる。
+    let clear = UpdateTrackRequest {
+        tags: Some(kept.tags.into_iter().filter(|t| *t != manual).collect()),
+        ..track_change("m3")
+    };
+    let _: Track = read(h.post(&path, &clear).await).await;
+    h.service.poll_works().unwrap();
+    assert_eq!(card_of(&h.state().await, 2).track.column, Column::Done);
+}
+
+/// Idea の保留と見送り（#163）。Issue にコメントを書き、作業の写しをすぐ書き換える。見送りは Track を
+/// しまい、ラベルが付いている間は作り直さない。
+#[tokio::test]
+async fn ideas_are_held_until_a_date_or_declined_with_a_comment() {
+    let h = harness();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track;
+    let second = card_of(&state, 2).track;
+    let now = at(h.clock.0.load(Ordering::SeqCst));
+    let until = Timestamp::from_unix_secs(now.unix_secs() + 86_400).unwrap();
+
+    let hold = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until,
+            reason: Some("同期のあとで".into()),
+        }),
+        idempotency_key: IdempotencyKey("triage-1".into()),
+    };
+    let path = format!("/v2/tracks/{}/triage", first.id);
+    let held: Track = read(h.post(&path, &hold).await).await;
+    assert_eq!(held.archived_at, None);
+    {
+        let github = h.github.state();
+        assert_eq!(github.comments.len(), 1);
+        assert_eq!(github.comments[0].0, "repos/o/r/issues/1/comments");
+        assert_eq!(
+            github.comments[0].1,
+            format!("<!-- deck-idea-hold: until={until} -->\n\n同期のあとで")
+        );
+        assert!(github.labels.is_empty());
+    }
+    let state = h.state().await;
+    let card = card_of(&state, 1);
+    assert_eq!(
+        card.display.idea,
+        Some(CardIdea {
+            recommend: None,
+            held_until: Some(until),
+        })
+    );
+    // 同じ鍵の再送は書き直さない。
+    let again: Track = read(h.post(&path, &hold).await).await;
+    assert_eq!(again, held);
+    assert_eq!(h.github.state().comments.len(), 1);
+
+    // 過去の期限は断る。
+    let past = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until: now,
+            reason: None,
+        }),
+        idempotency_key: IdempotencyKey("triage-2".into()),
+    };
+    error(h.post(&path, &past).await, ApiErrorKind::Invalid).await;
+
+    // 見送りは Issue を閉じずにラベルを付け、Track をしまう。
+    let decline = TriageTrackRequest {
+        decision: TriageDecision::Decline(TriageDecline { reason: None }),
+        idempotency_key: IdempotencyKey("triage-3".into()),
+    };
+    let path = format!("/v2/tracks/{}/triage", second.id);
+    let declined: Track = read(h.post(&path, &decline).await).await;
+    assert!(declined.archived_at.is_some());
+    {
+        let github = h.github.state();
+        assert_eq!(github.comments[1].1, "<!-- deck-idea-decline -->");
+        assert_eq!(
+            github.labels,
+            [(
+                "repos/o/r/issues/2/labels".to_string(),
+                "見送り".to_string()
+            )]
+        );
+    }
+    let state = h.state().await;
+    assert!(state.tracks.iter().all(|card| card.track.id != second.id));
+    // GitHub が付けたラベルを読んでも、Track を作り直さない。
+    {
+        let mut works = h.works.lock().unwrap();
+        for work in works.works.iter_mut().filter(|w| w.work.issue.0 == 2) {
+            work.tags.push(Tag("見送り".into()));
+            work.updated_at = Some(now);
+        }
+    }
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    assert_eq!(state.tracks.len(), 1);
+    // ラベルを外すと（Issue の更新時刻が進む）、次の取得で新しい Track を Idea で作る。
+    {
+        let mut works = h.works.lock().unwrap();
+        for work in works.works.iter_mut().filter(|w| w.work.issue.0 == 2) {
+            work.tags.retain(|tag| tag.0 != "見送り");
+            work.updated_at = Some(Timestamp::from_unix_secs(now.unix_secs() + 60).unwrap());
+        }
+    }
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let back = card_of(&state, 2).track;
+    assert_ne!(back.id, second.id);
+    assert_eq!(back.column, Column::Idea);
+    {
+        let mut works = h.works.lock().unwrap();
+        for work in works.works.iter_mut().filter(|w| w.work.issue.0 == 2) {
+            work.tags.push(Tag("見送り".into()));
+        }
+    }
+
+    // GitHub に書けなければ、記録を変えずに失敗を返す。
+    h.github.state().fail_comment = true;
+    let retry = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until,
+            reason: Some("別の理由".into()),
+        }),
+        idempotency_key: IdempotencyKey("triage-4".into()),
+    };
+    let rev = h.state().await.rev;
+    let path = format!("/v2/tracks/{}/triage", first.id);
+    error(h.post(&path, &retry).await, ApiErrorKind::Upstream).await;
+    assert_eq!(h.state().await.rev, rev);
+
+    // 同じ期限と理由の保留をもう一度選んでも、Issue には書き直さない。
+    h.github.state().fail_comment = false;
+    let same = TriageTrackRequest {
+        idempotency_key: IdempotencyKey("triage-5".into()),
+        ..hold
+    };
+    read::<Track>(h.post(&path, &same).await).await;
+    assert_eq!(h.github.state().comments.len(), 2);
+}
+
+/// Issue が2つの Track で、2つめに書けなかったら、書けた1つめの写しだけを記録する。送り直すと残りだけを
+/// 書く（#163）。
+#[tokio::test]
+async fn a_partly_written_triage_keeps_what_was_written_and_resumes() {
+    let h = harness();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track;
+    let second = card_of(&state, 2).track;
+    let issue = TrackItem::Issue(item(2));
+    let remove = format!("/v2/tracks/{}/links/remove", second.id);
+    read::<Track>(h.post(&remove, &link_request(issue.clone(), "r1")).await).await;
+    let add = format!("/v2/tracks/{}/links", first.id);
+    read::<Track>(h.post(&add, &link_request(issue, "a1")).await).await;
+
+    h.github.state().fail_comment_on = Some(2);
+    let decline = TriageTrackRequest {
+        decision: TriageDecision::Decline(TriageDecline {
+            reason: Some("重複".into()),
+        }),
+        idempotency_key: IdempotencyKey("triage-1".into()),
+    };
+    let path = format!("/v2/tracks/{}/triage", first.id);
+    error(h.post(&path, &decline).await, ApiErrorKind::Upstream).await;
+    let state = h.state().await;
+    assert!(state.tracks.iter().any(|card| card.track.id == first.id));
+    let declined = |state: &StateSnapshot, issue: u32| {
+        state
+            .works
+            .iter()
+            .any(|w| w.work.issue.0 == issue && w.tags.iter().any(|t| t.0 == "見送り"))
+    };
+    assert!(declined(&state, 1));
+    assert!(!declined(&state, 2));
+    assert_eq!(h.github.state().comments.len(), 1);
+
+    h.github.state().fail_comment_on = None;
+    let done: Track = read(h.post(&path, &decline).await).await;
+    assert!(done.archived_at.is_some());
+    let written: Vec<String> = h
+        .github
+        .state()
+        .comments
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert_eq!(
+        written,
+        ["repos/o/r/issues/1/comments", "repos/o/r/issues/2/comments"]
+    );
+    let state = h.state().await;
+    assert!(declined(&state, 2));
+    assert!(state.tracks.iter().all(|card| card.track.id != first.id));
 }

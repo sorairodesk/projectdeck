@@ -2,7 +2,7 @@
 //! ブラウザなしで試験できる。
 
 use deck_api::{
-    BindingTarget, CreateIdeaRequest, IDEA_TEXT_MAX_CHARS, Idea, IdeaState, IdeaTarget,
+    BindingTarget, CreateIdeaRequest, IDEA_TEXT_MAX_CHARS, Idea, IdeaDraft, IdeaState, IdeaTarget,
     IdempotencyKey, ProjectId, ProjectSummary, PromoteIdeaRequest, RepoRef, SessionRole,
     StartSessionRequest,
 };
@@ -60,10 +60,44 @@ impl SendKey {
 
 pub fn state_label(state: IdeaState) -> &'static str {
     match state {
-        IdeaState::Saved => "未作成",
+        // 保存は済んでいて、Issue をまだ作っていない。「未作成」だと保存できていないように読める（#318）。
+        IdeaState::Saved => "保存済み・Issue はまだ",
         IdeaState::Creating => "Issue の作成が途中",
         IdeaState::ColumnPending => "Idea 列に未追加",
         IdeaState::Promoted => "Issue 作成済み",
+    }
+}
+
+/// 一覧で先頭だけを出し、「全文を見る」を付ける長さか（#288）。見出しや箇条書きで高さが崩れないようにする。
+pub fn long_text(text: &str) -> bool {
+    text.lines().count() > 6 || text.chars().count() > 280
+}
+
+/// 本文を直せるか（#348）。Issue の作成を始めたあとは、Issue の方を直す。
+pub fn can_edit(state: IdeaState) -> bool {
+    state == IdeaState::Saved
+}
+
+/// 一覧から消せるか（#348）。Issue の作成の途中は、作った Issue と食い違わないように消せない。
+pub fn can_delete(state: IdeaState) -> bool {
+    !matches!(state, IdeaState::Creating | IdeaState::ColumnPending)
+}
+
+/// 直した本文。前と同じなら `None`（送らずに閉じる）。送れないときは、画面に出す理由を返す。
+pub fn edited_text(raw: &str, current: &str) -> Result<Option<String>, String> {
+    let text = input_text(raw)?;
+    Ok((text != normalize(current)).then_some(text))
+}
+
+/// 消す前の確かめの文。消したあとどうなるかを、Issue の有無で言い分ける。
+pub fn delete_note(state: IdeaState) -> &'static str {
+    match state {
+        IdeaState::Promoted => {
+            "一覧から消します。作った Issue は GitHub に残ります。消した Idea はサービスの保存先に残り、手で戻せます。"
+        }
+        _ => {
+            "一覧から消します。作りかけの下書きも消えます。消した Idea はサービスの保存先に残り、手で戻せます。"
+        }
     }
 }
 
@@ -183,6 +217,143 @@ pub fn shown_ideas(ideas: &[Idea], page: Option<&ProjectId>) -> (Vec<Idea>, usiz
         .collect();
     let hidden = ideas.len() - shown.len();
     (shown, hidden)
+}
+
+/// 一覧の絞り込みで「作成先なし」を表す値。企画の ID には使われない（#353）。
+pub const NO_PROJECT: &str = "-";
+
+/// 一覧で絞り込む段階。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StageFilter {
+    #[default]
+    All,
+    /// まだ Issue になっていない（作成が途中のものを含む）。
+    Open,
+    /// Issue 作成済み。
+    Done,
+}
+
+impl StageFilter {
+    pub const ALL: [StageFilter; 3] = [StageFilter::All, StageFilter::Open, StageFilter::Done];
+
+    pub fn value(self) -> &'static str {
+        match self {
+            StageFilter::All => "",
+            StageFilter::Open => "open",
+            StageFilter::Done => "done",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StageFilter::All => "すべての状態",
+            StageFilter::Open => "Issue にする前",
+            StageFilter::Done => "Issue 作成済み",
+        }
+    }
+
+    pub fn from_value(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|stage| stage.value() == value)
+            .unwrap_or_default()
+    }
+
+    fn matches(self, idea: &Idea) -> bool {
+        match self {
+            StageFilter::All => true,
+            StageFilter::Open => idea.state != IdeaState::Promoted,
+            StageFilter::Done => idea.state == IdeaState::Promoted,
+        }
+    }
+}
+
+/// Idea の一覧の探し方（#353）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdeaFilter {
+    /// 空白で区切った語が、すべて含まれる Idea だけを出す。大文字と小文字は区別しない。
+    pub query: String,
+    /// 作成先の企画の ID。空はすべて、[`NO_PROJECT`] は作成先なし。
+    pub project: String,
+    pub stage: StageFilter,
+    /// 古い順に並べる。既定は新しい順。
+    pub oldest_first: bool,
+}
+
+impl IdeaFilter {
+    /// 何かで絞り込んでいるか（並べ方は含めない）。
+    pub fn is_narrowed(&self) -> bool {
+        !self.query.trim().is_empty() || !self.project.is_empty() || self.stage != StageFilter::All
+    }
+}
+
+/// 探す語が当たる文。一言、下書きの題、作成先のリポジトリ、Issue の番号（`#12`）。
+fn searchable(idea: &Idea) -> String {
+    let mut text = idea.text.clone();
+    if let Some(IdeaDraft::Ready(draft)) = &idea.draft {
+        text.push('\n');
+        text.push_str(&draft.title);
+    }
+    if let Some(target) = &idea.target {
+        text.push('\n');
+        text.push_str(&repo_label(&target.repo));
+    }
+    if let Some(issue) = &idea.issue {
+        text.push_str(&format!("\n#{}", issue.number.0));
+    }
+    text.to_lowercase()
+}
+
+/// 絞り込んで並べた Idea。
+pub fn filter_ideas(ideas: &[Idea], filter: &IdeaFilter) -> Vec<Idea> {
+    let words: Vec<String> = filter
+        .query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    let mut shown: Vec<Idea> = ideas
+        .iter()
+        .filter(|idea| filter.stage.matches(idea))
+        .filter(|idea| match filter.project.as_str() {
+            "" => true,
+            NO_PROJECT => idea.target.is_none(),
+            project => idea.target.as_ref().is_some_and(|t| t.project.0 == project),
+        })
+        .filter(|idea| {
+            words.is_empty() || {
+                let text = searchable(idea);
+                words.iter().all(|word| text.contains(word.as_str()))
+            }
+        })
+        .cloned()
+        .collect();
+    // 同じ時刻は ID で並べ、取り直しても順が揺れないようにする。
+    shown.sort_by(|a, b| {
+        let order = a
+            .created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.0.cmp(&b.id.0));
+        if filter.oldest_first {
+            order
+        } else {
+            order.reverse()
+        }
+    });
+    shown
+}
+
+/// 作成先の選び方から、Issue にするボタンと相談するボタンが押せない理由。押せるなら `None`（#349）。
+pub fn blocked_reason(
+    choices: &[ProjectChoice],
+    project: &str,
+    repo: &str,
+) -> Option<&'static str> {
+    if project.is_empty() {
+        return Some("企画を選ぶと、Issue にしたり AI と相談したりできます");
+    }
+    promote_request(choices, project, repo)
+        .is_none()
+        .then_some("リポジトリを選ぶと Issue にできます")
 }
 
 /// Issue にする欄で、最初に選んでおく作成先。保存のときか前に頼んだときの作成先があればそれを、
@@ -468,5 +639,147 @@ mod tests {
             promote_default(&targeted, &choices, Some(&page)),
             ("q".into(), "o/b".into())
         );
+    }
+
+    fn at(id: &str, secs: i64, text: &str, state: IdeaState, project: Option<&str>) -> Idea {
+        Idea {
+            id: IdeaId(id.into()),
+            text: text.into(),
+            created_at: Timestamp::from_unix_secs(secs).unwrap(),
+            state,
+            target: project.map(|p| IdeaTarget {
+                project: ProjectId(p.into()),
+                repo: repo("deck"),
+            }),
+            issue: None,
+            error: None,
+            draft: None,
+        }
+    }
+
+    fn ids(ideas: &[Idea]) -> Vec<&str> {
+        ideas.iter().map(|idea| idea.id.0.as_str()).collect()
+    }
+
+    #[test]
+    fn the_list_is_newest_first_unless_asked_otherwise() {
+        let ideas = [
+            at("a", 10, "古い", IdeaState::Saved, None),
+            at("b", 30, "新しい", IdeaState::Saved, None),
+            at("c", 20, "中", IdeaState::Saved, None),
+        ];
+        let filter = IdeaFilter::default();
+        assert_eq!(ids(&filter_ideas(&ideas, &filter)), ["b", "c", "a"]);
+        let oldest = IdeaFilter {
+            oldest_first: true,
+            ..IdeaFilter::default()
+        };
+        assert_eq!(ids(&filter_ideas(&ideas, &oldest)), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn every_word_of_the_query_must_match_ignoring_case() {
+        let mut drafted = at("a", 1, "通知を まとめる", IdeaState::Saved, None);
+        drafted.draft = Some(IdeaDraft::Ready(deck_api::IssueText {
+            title: "Push Notice".into(),
+            body: "本文には当てない".into(),
+        }));
+        let mut done = at("b", 2, "看板を広く", IdeaState::Promoted, Some("p"));
+        done.issue = Some(IdeaIssue {
+            number: IssueNumber(42),
+            url: "https://github.com/o/deck/issues/42".into(),
+        });
+        let ideas = [drafted, done];
+        let find = |query: &str| {
+            let filter = IdeaFilter {
+                query: query.into(),
+                ..IdeaFilter::default()
+            };
+            ids(&filter_ideas(&ideas, &filter))
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("通知 notice"), ["a"]);
+        assert_eq!(find("通知 看板"), Vec::<String>::new());
+        assert_eq!(find("#42"), ["b"]);
+        assert_eq!(find("o/deck"), ["b"]);
+        assert_eq!(find("本文"), Vec::<String>::new());
+        assert_eq!(find("  "), ["b", "a"]);
+    }
+
+    #[test]
+    fn the_project_and_stage_narrow_the_list() {
+        let ideas = [
+            at("a", 1, "x", IdeaState::Saved, None),
+            at("b", 2, "x", IdeaState::Creating, Some("p")),
+            at("c", 3, "x", IdeaState::Promoted, Some("p")),
+            at("d", 4, "x", IdeaState::Saved, Some("q")),
+        ];
+        let by = |project: &str, stage: StageFilter| {
+            let filter = IdeaFilter {
+                project: project.into(),
+                stage,
+                ..IdeaFilter::default()
+            };
+            assert_eq!(
+                filter.is_narrowed(),
+                !project.is_empty() || stage != StageFilter::All
+            );
+            ids(&filter_ideas(&ideas, &filter))
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by("p", StageFilter::All), ["c", "b"]);
+        assert_eq!(by(NO_PROJECT, StageFilter::All), ["a"]);
+        assert_eq!(by("", StageFilter::Open), ["d", "b", "a"]);
+        assert_eq!(by("p", StageFilter::Done), ["c"]);
+        assert_eq!(StageFilter::from_value("done"), StageFilter::Done);
+        assert_eq!(StageFilter::from_value("?"), StageFilter::All);
+    }
+
+    #[test]
+    fn the_reason_names_what_is_left_to_choose() {
+        let choices = [choice("one", &["a"]), choice("two", &["a", "b"])];
+        assert_eq!(
+            blocked_reason(&choices, "", ""),
+            Some("企画を選ぶと、Issue にしたり AI と相談したりできます")
+        );
+        assert_eq!(
+            blocked_reason(&choices, "two", ""),
+            Some("リポジトリを選ぶと Issue にできます")
+        );
+        assert_eq!(blocked_reason(&choices, "one", ""), None);
+        assert_eq!(blocked_reason(&choices, "two", "o/b"), None);
+    }
+
+    #[test]
+    fn edit_and_delete_follow_the_state() {
+        assert!(can_edit(IdeaState::Saved));
+        assert!(!can_edit(IdeaState::Creating));
+        assert!(!can_edit(IdeaState::Promoted));
+        assert!(can_delete(IdeaState::Saved));
+        assert!(can_delete(IdeaState::Promoted));
+        assert!(!can_delete(IdeaState::Creating));
+        assert!(!can_delete(IdeaState::ColumnPending));
+        assert!(delete_note(IdeaState::Promoted).contains("GitHub に残ります"));
+        assert!(delete_note(IdeaState::Saved).contains("下書き"));
+    }
+
+    #[test]
+    fn edited_text_skips_unchanged_and_checks_the_input() {
+        assert_eq!(edited_text("  同じ\r\n", "同じ"), Ok(None));
+        assert_eq!(edited_text("新しい", "古い"), Ok(Some("新しい".to_owned())));
+        assert!(edited_text("   ", "古い").is_err());
+        let long = "あ".repeat(IDEA_TEXT_MAX_CHARS + 1);
+        assert!(edited_text(&long, "古い").is_err());
+    }
+
+    #[test]
+    fn long_text_folds_many_lines_or_many_chars() {
+        assert!(!long_text("一言だけ"));
+        assert!(long_text("## 見出し\n- 1\n- 2\n- 3\n- 4\n- 5\n- 6"));
+        assert!(long_text(&"あ".repeat(281)));
     }
 }

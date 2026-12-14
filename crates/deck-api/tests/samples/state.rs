@@ -31,6 +31,8 @@ fn session_unobserved() -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
     }
 }
 
@@ -176,9 +178,18 @@ pub fn cases() -> Vec<Case> {
         case(
             "api_error_forbidden",
             ApiError {
+                hint: None,
                 kind: ApiErrorKind::Forbidden,
                 message: "観測しているだけのセッションには送れない。fork して送る".into(),
             },
+        ),
+        case(
+            "api_error_new_session",
+            ApiError::new(
+                ApiErrorKind::Conflict,
+                "前の実行のセッションの作業フォルダがもうないので再開できない。新しいセッションで始める",
+            )
+            .with_hint(ApiErrorHint::NewSession),
         ),
     ]
 }

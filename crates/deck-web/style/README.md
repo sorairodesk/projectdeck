@@ -4,7 +4,7 @@
 
 - 規則を足すときは、その画面の区画のファイルに書く。区画のファイルの名前は `-<区画>.css` で終わる（例：`130-chat-sessions.css`、`060-merge_queue.css`）。終わりが区画の名前でないファイル（`010-base.css`、`020-parts.css`、`240-responsive.css` など）は共通の部分。
 - 新しい区画のファイルを足すときは、つなぐ順の決まる番号を空いている所から選ぶ（10 ずつ空けてある）。後ろのファイルほど優先されるので、上書きしたい規則より後ろの番号にする。
-- 指で触る画面（`@media (pointer: coarse), (max-width: 759px)`）の押す場所は `--size-touch`（44px）を取る。ボタンの押せる範囲を見た目を変えずに広げる仕組みと、入力欄の文字（`--text-input`、16px）は `350-touch.css` にある。広げると隣に重なる部品は、その区画のファイルで見た目の高さを `--size-touch` にする。注記の文字は `--text-note` から使い、`--text-xs`（11px）はバッジ・件数・札などの短い印だけに使う。例外として、スマホ幅の下のタブの名前（`240-responsive.css` の `.tab-item`）は 11px のままにする（2〜4文字の短い名前で、記号の下の狭い所に4つ並べるため）。
+- 指で触る画面（`@media (pointer: coarse), (max-width: 759px)`）の押す場所は `--size-touch`（44px）を取る。ボタンの押せる範囲を見た目を変えずに広げる仕組みと、入力欄の文字（`--text-input`、16px）は `350-touch.css` にある。広げると隣に重なる部品は、その区画のファイルで見た目の高さを `--size-touch` にする。注記の文字は `--text-note` から使い、`--text-xs`（11px）はバッジ・件数・札などの短い印だけに使う。例外として、スマホ幅の下のタブの名前（`240-responsive.css` の `.tab-item`）は 11px のままにする（5文字までの短い名前で、記号の下の狭い所に6つ並べるため）。
 - 1つの規則や `@media` は1つのファイルの中で閉じる。色と px の直書きや、定義のない `var()` は避ける（値は tokens.css の変数を使う）。
 - 番号は、1つのファイルだったころの `style.css` の並びをそのまま分けたもので、同じ区画が離れた番号に分かれている所がある（`060-merge_queue.css` と `210-band-merge_queue.css` など）。寄せるときは、間のファイルと selector が重ならないことを確かめてからにする。
 
@@ -84,6 +84,30 @@
 | リンク `--link` / カード | 7.58 | 6.46 |
 
 `--surface-hover` は、補助の文字を 4.5:1 より下げない明るさにしてある（ダークでこれより明るくすると割る）。
+
+### 機械の検査（#220）
+
+`tests/a11y.rs` が `cargo test` の中で（CI でも）次を見る。ブラウザは使わず、ソースと CSS を読むだけ。
+
+- 文字の色の差：上の表のトークンの組（文字のトークン × すべての面、アクセント、状態の色 × 面とその淡い下地）と、`style/*.css` で文字の色と背景を同じ規則に書いたものを、ダークとライトの両方で 4.5:1（WCAG 1.4.3）に照らす。`--tone` などの区画の変数は、それを置く規則ごとに入れて測る。
+- 名前の付け忘れ：`src/**/*.rs` の `<button>`（中身の文字、`aria-label`、`aria-labelledby`、`title`）、`<input>`・`<textarea>`・`<select>`（`<label>` の中、`for` の付いた `<label>`、`aria-label` など）、`<img>` の `alt`。アイコンだけのボタンは名前がないと数える。
+- キーボード：`<div>` や `<span>` に `on:click` を付けたら、`role`・`tabindex`・`on:keydown` を揃える（中身のない幕と、中に押せる部品がある囲みは除く。読み上げから外した `aria-hidden="true"` の近道も除く）。`tabindex` に正の数は使わない。
+- 対話の窓：`role="dialog"` には名前（`aria-label`・`aria-labelledby`）を付け、同じファイルで Esc を受けて閉じる。
+- 焦点の枠：`outline: none` などで消したら、`border`・`box-shadow`・`background` のどれかで代わりを出す。`tabindex="-1"` の囲み（プログラムで焦点を移す対話の窓など）は除く。
+- 動き：`animation`・`transition` を付けた規則は、`@media (prefers-reduced-motion: reduce)` で止める（`animation: none`、`display: none` など）。滑らかなスクロールも同じ設定を見る。
+
+色だけの合図（列の色の点、状態の色）は機械では見つけにくいので、目で確かめる項目にする。色の点を置いたら、同じ場所に列や状態の名前を文字で出す（例：検索の結果は「企画・列・場所」と出す。読む作業の一覧は、行の右に列の名前を出す）。
+
+前からある欠けは `a11y-baseline.txt` に並べ、増えたら落とす。直した欠けが残っていても落とす（書き直しは `DECK_A11Y_UPDATE=1 cargo test -p deck-web --test a11y`）。いまの一覧は空。新しい欠けは一覧に足さずに直す。
+
+ブラウザでの検査（`a11y-browser/run.mjs`）は、`build.sh --dev` で作った画面を見本のサーバー（`deck-service` の `dev_server`）につないで Chrome で開き、axe-core（WCAG 2.2 の A と AA）で主な画面を回す。画面はダークとライトの机の幅、ダークのスマホの幅（「その他」の欄を開いた状態も）で見る。CI では `.github/workflows/a11y-browser.yml` が develop に入ったあとに回す（必須のチェックではない）。前からある違反は `a11y-browser-baseline.txt` に「規則・見え方・道のり」で並べ、表にない違反が出たら落ちる。手元では次のように回す（Chrome の場所を `CHROME_PATH` に渡す）。
+
+```sh
+cargo build -p deck-service --example dev_server && target/debug/examples/dev_server &
+crates/deck-web/build.sh --dev target/a11y-web
+(cd crates/deck-web/a11y-browser && npm ci)
+CHROME_PATH=/usr/bin/google-chrome node crates/deck-web/a11y-browser/run.mjs target/a11y-web http://127.0.0.1:18767
+```
 
 ### 切り替え
 

@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::service::dot_writes::picked_up;
+use crate::service::dot_writes::adopted_work;
 
 /// 窓口のトークンの頭。
 pub(crate) const AGENT_TOKEN_PREFIX: &str = "pda_";
@@ -408,19 +408,16 @@ impl Service {
         let text = gateway_text(arguments)?;
         let mut runtime = lock(&self.runtime);
         self.dot_send_target(&session)?;
-        // 送ってよいのは、拾ってよい印のラベルが付いた Issue の作業セッションだけ。ほかのセッションへ
+        // 送ってよいのは、利用者が採用した Track の Issue の作業セッションだけ。ほかのセッションへ
         // 窓口から仕事を足させない（拾う Issue の決まりを、送るだけで越えないように）。
-        let label = self.pickup_label();
         let state = lock(&self.inner).store.state()?;
         if !state.bindings.iter().any(|b| {
             b.session == session
-                && matches!(&b.target, BindingTarget::Work(work) if picked_up(&state, work, &label))
+                && matches!(&b.target, BindingTarget::Work(work) if adopted_work(&state, work))
         }) {
             return Err(api_error(
                 ApiErrorKind::Forbidden,
-                format!(
-                    "「{label}」ラベルの Issue の作業セッションにだけ送れる。ほかは send_to_dot で bot に頼む"
-                ),
+                "採用した Track（Todo・作業中・Preview）につないだ Issue の作業セッションにだけ送れる。ほかは send_to_dot で bot に頼む",
             ));
         }
         // 作業フォルダをチェックポイントへ戻している間は送らない。

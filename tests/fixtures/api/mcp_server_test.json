@@ -1,0 +1,13 @@
+{
+  "at": "2026-12-01T09:00:00Z",
+  "duration_ms": 840,
+  "ok": true,
+  "protocol_version": "2025-06-18",
+  "server_name": "example-mcp-server",
+  "server_version": "1.2.0",
+  "tool_count": 2,
+  "tools": [
+    "read_file",
+    "list_directory"
+  ]
+}

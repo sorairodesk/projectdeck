@@ -40,6 +40,11 @@ impl CliLauncher for FakeCliLauncher {
     type Writer = FakeCliWriter;
     type Reader = FakeCliReader;
 
+    /// 台本は Claude Code の stream-json で書く。
+    fn executor(&self) -> &dyn crate::Executor {
+        &crate::ClaudeCodeExecutor
+    }
+
     fn launch(
         &self,
         spec: &LaunchSpec,
@@ -166,6 +171,8 @@ pub enum RuntimeCall {
 pub struct FakeAgentRuntime {
     pub calls: Vec<RuntimeCall>,
     pub pending_events: VecDeque<DeckEvent>,
+    /// `drain_spans` で返す実行の記録。
+    pub pending_spans: Vec<deck_api::TraceSpan>,
     owned: Vec<SessionId>,
     started: u32,
     turns: u32,
@@ -185,6 +192,10 @@ impl FakeAgentRuntime {
 }
 
 impl AgentRuntime for FakeAgentRuntime {
+    fn executor_name(&self) -> &'static str {
+        crate::ClaudeCodeExecutor::NAME
+    }
+
     fn start(&mut self, spec: LaunchSpec) -> Result<StartedSession, AgentError> {
         if self.fail_start {
             return Err(AgentError::Spawn("台本の失敗".into()));
@@ -276,6 +287,10 @@ impl AgentRuntime for FakeAgentRuntime {
         self.pending_events.drain(..).collect()
     }
 
+    fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        std::mem::take(&mut self.pending_spans)
+    }
+
     fn live_sessions(&self) -> Vec<SessionId> {
         self.owned.clone()
     }
@@ -357,6 +372,34 @@ impl FakePrReviewer {
             PrVerdict {
                 pass: false,
                 reason: reason.to_string(),
+                test_ideas: None,
+                kind: None,
+            },
+        );
+    }
+
+    /// `number` の PR を通し、テストの案を返す。
+    pub fn suggest_tests(&self, number: u32, ideas: &str) {
+        self.state().verdicts.insert(
+            number,
+            PrVerdict {
+                pass: true,
+                reason: "問題は見当たらない".into(),
+                test_ideas: Some(ideas.to_string()),
+                kind: None,
+            },
+        );
+    }
+
+    /// `number` の PR を、当たった項目の名前 `kind` を付けて通さない。
+    pub fn reject_as(&self, number: u32, kind: &str, reason: &str) {
+        self.state().verdicts.insert(
+            number,
+            PrVerdict {
+                pass: false,
+                reason: reason.to_string(),
+                test_ideas: None,
+                kind: Some(kind.to_string()),
             },
         );
     }
@@ -390,7 +433,13 @@ impl PrReviewer for FakePrReviewer {
             .unwrap_or_else(|| PrVerdict {
                 pass: true,
                 reason: "問題は見当たらない".into(),
+                test_ideas: None,
+                kind: None,
             }))
+    }
+
+    fn name(&self) -> String {
+        "fake".into()
     }
 }
 
@@ -415,6 +464,7 @@ mod tests {
             risk_policy: crate::RiskPolicy::default(),
             allowed_tools: vec!["Read".into()],
             system_prompt_files: vec![],
+            system_prompt_texts: vec![],
             session_id: None,
             first_seq: 1,
             add_dirs: vec![],
@@ -425,6 +475,7 @@ mod tests {
             wait_ports: vec![],
             env: vec![],
             push_branch: None,
+            plugin_dirs: vec![],
         }
     }
 

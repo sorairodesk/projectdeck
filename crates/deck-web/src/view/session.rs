@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
-    AgentSession, AttentionItem, BindingTarget, BlockId, ChannelRef, ContentBlock,
+    AgentSession, AttentionItem, BindingRequest, BindingTarget, BlockId, ChannelRef, ContentBlock,
     ConversationMessage, Detail, IdempotencyKey, MessageRef, MessageRole, OmitReason, ProjectId,
     SessionId, SessionRole, SessionState, StartSessionRequest, ThreadAnchor, Timestamp, Truncation,
-    WorkRef,
+    WorkBinding, WorkRef,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::agent_list;
 use crate::attach;
 use crate::base::DataMode;
 use crate::chat::{self, PAGE_LIMIT};
@@ -33,7 +34,8 @@ use crate::view::parts::{BackLink, Chip, Notice, NoticeKind, PageHead};
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
-use crate::view::time::{local_time, now};
+use crate::view::time::{local_time, now, utc_offset_secs};
+use crate::view::trace::SessionTraceView;
 use crate::view::unread as reads;
 
 /// 観測しているだけのセッションの会話を取り直す間隔。発言の出来事が届かないので、自分で取る。
@@ -184,12 +186,13 @@ where
 }
 
 /// セッションの画面で出しているもの。作業用のセッションだけ、作業の変更（diff）とチェックポイントを
-/// 出せる。
+/// 出せる。実行の記録（トレース）は、Deck が起動したセッションなら出せる。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionTab {
     Chat = 0,
     Diff = 1,
     Checkpoints = 2,
+    Trace = 3,
 }
 
 /// 今の縦のスクロールの位置（`pane` があれば欄の中、なければページ）。
@@ -256,6 +259,8 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
 
     // 一覧にまだないセッション（起動した直後など）は、1件を取る。
     let fetched = RwSignal::new(None::<Info>);
+    // 起動に使った AI の構成（一覧の状態には入らないので、1件を取ったときの値）。
+    let agent_configs = RwSignal::new(None::<String>);
     let info = Memo::new(move |_| {
         let listed = shared.snapshot.with(|s| {
             let s = s.as_ref()?;
@@ -278,10 +283,26 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
             })
         })
     });
+    // 実行の記録は、Deck が起動して記録を残すセッション（見ているだけのものにはない）。
+    let can_trace = Memo::new(move |_| {
+        info.with(|i| {
+            i.as_ref()
+                .is_some_and(|i| i.session.ownership.accepts_send())
+        })
+    });
+    let showing_trace = Memo::new(move |_| can_trace.get() && tab.get() == SessionTab::Trace);
     let showing_diff = Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Diff);
     let showing_checkpoints =
         Memo::new(move |_| can_diff.get() && tab.get() == SessionTab::Checkpoints);
-    let away_from_chat = Memo::new(move |_| showing_diff.get() || showing_checkpoints.get());
+    let away_from_chat =
+        Memo::new(move |_| showing_diff.get() || showing_checkpoints.get() || showing_trace.get());
+    // 実行の記録も、初めて開いたときに読む（開き直すたびに取り直す）。
+    let trace_mounted = RwSignal::new(false);
+    Effect::new(move |_| {
+        if showing_trace.get() {
+            trace_mounted.try_set(true);
+        }
+    });
     // 変更は初めて開いたときに読み、そのあとはタブを替えても描いたまま隠すだけにする（開いたファイル、
     // 横のスクロール、書きかけのコメントが残る）。
     let diff_mounted = RwSignal::new(false);
@@ -307,7 +328,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     });
     // タブごとの縦のスクロールの位置。替えたら、そのタブで見ていた所へ戻す。
     let pane = use_context::<PaneScroll>();
-    let tab_tops = StoredValue::new([None::<f64>; 3]);
+    let tab_tops = StoredValue::new([None::<f64>; 4]);
     let switch_tab = move |to: SessionTab| {
         let Some(from) = tab.try_get_untracked() else {
             return;
@@ -326,6 +347,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     spawn_local(async move {
         match client::fetch_session(&id.get_value()).await {
             Ok(response) => {
+                agent_configs.try_set(chat::agent_config_label(&response.agent_configs));
                 fetched.try_set(Some(Info {
                     session: response.session,
                     generated_at: response.generated_at,
@@ -521,8 +543,8 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     };
 
     view! {
-        <SessionHead shared=shared info=info />
-        <Show when=move || can_diff.get()>
+        <SessionHead shared=shared info=info agent_configs=agent_configs />
+        <Show when=move || can_trace.get()>
             <div class="tabs session-tabs" role="group" aria-label="出すもの">
                 <button
                     type="button"
@@ -533,6 +555,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 >
                     "会話"
                 </button>
+                <Show when=move || can_diff.get()>
                 <button
                     type="button"
                     class="tab"
@@ -553,6 +576,16 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                     on:click=move |_| switch_tab(SessionTab::Checkpoints)
                 >
                     "チェックポイント"
+                </button>
+                </Show>
+                <button
+                    type="button"
+                    class="tab"
+                    class:on=move || tab.get() == SessionTab::Trace
+                    aria-pressed=move || (tab.get() == SessionTab::Trace).to_string()
+                    on:click=move |_| switch_tab(SessionTab::Trace)
+                >
+                    "実行の記録"
                 </button>
             </div>
         </Show>
@@ -577,6 +610,17 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 />
             </div>
         </Show>
+        <Show when=move || trace_mounted.get() && can_trace.get()>
+            <div class="session-pane" hidden=move || !showing_trace.get()>
+                <SessionTraceView
+                    session=id
+                    shown=Signal::derive(move || showing_trace.get())
+                    labels=Signal::derive(move || {
+                        shared.chat.with(|c| crate::subagents::labels(c.messages().map(|m| &**m)))
+                    })
+                />
+            </div>
+        </Show>
         <div class="session-pane" hidden=move || away_from_chat.get()>
             {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{format!("会話を取得できません：{m}")}</Notice> })}
             <Show when=move || shared.chat.with(|c| c.has_older())>
@@ -591,7 +635,10 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 if !loaded && error.with(Option::is_none) {
                     view! { <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p> }.into_any()
                 } else if loaded && empty {
-                    view! { <p class="weak">"まだ発言はありません。"</p> }.into_any()
+                    // 一覧に出す「最後の発言」（`last_message_preview`）はあるのに履歴が空のときは、
+                    // 「発言はない」と言わずに、読み込めていないことと最後の発言を出す（一覧と食い違わない）。
+                    let preview = info.with(|i| i.as_ref().and_then(|i| i.session.last_message_preview.clone()));
+                    view! { <p class="weak" data-ui="session-empty">{chat::empty_history_text(preview.as_deref())}</p> }.into_any()
                 } else {
                     ().into_any()
                 }
@@ -631,24 +678,25 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     }
 }
 
-/// 戻る先、名前、役割、状態。作業に紐づくセッションは、その作業の画面へ戻る。
+/// 戻る先、名前、役割、状態と、モデル・推論の強さ・端末・最後の観測・使用量・紐づく作業。
+/// 作業に紐づくセッション（Track につながった Issue を含む）は、その作業の画面へ戻る。
 #[component]
-fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
-    let back = Memo::new(move |_| {
+fn SessionHead(
+    shared: Shared,
+    info: Memo<Option<Info>>,
+    agent_configs: RwSignal<Option<String>>,
+) -> impl IntoView {
+    let place = Memo::new(move |_| {
         let id = info.with(|i| i.as_ref().map(|i| i.session.id.clone()))?;
-        shared.snapshot.with(|s| {
-            s.as_ref()?.bindings.iter().find_map(|binding| {
-                match (&binding.target, binding.session == id) {
-                    (BindingTarget::Work(work), true) => Some(work.clone()),
-                    _ => None,
-                }
-            })
-        })
+        shared
+            .snapshot
+            .with(|s| s.as_ref().map(|s| agent_list::place_of(s, &id)))
     });
+    let back = Memo::new(move |_| place.with(|p| p.as_ref().and_then(|p| p.work.clone())));
     view! {
         <PageHead>
             {move || match back.get() {
-                Some(work) => view! {
+                Some((work, _)) => view! {
                     <a class="button" href=route::work_href(&work)>{format!("← #{} へ", work.issue.0)}</a>
                 }
                 .into_any(),
@@ -658,14 +706,58 @@ fn SessionHead(shared: Shared, info: Memo<Option<Info>>) -> impl IntoView {
         {move || info.get().map(|info| {
             let role = chat::role_label(info.session.role);
             let name = info.session.name.clone().unwrap_or_else(|| format!("{role}の会話"));
+            let facts = agent_list::session_facts(&info.session, now(), utc_offset_secs()).join("・");
+            // 再起動のあと Deck がこのセッションをどう扱ったか。記録がなければ出さない。
+            let restart = info
+                .session
+                .restart_handling
+                .as_ref()
+                .map(|h| agent_list::restart_label(h, now(), utc_offset_secs()));
             view! {
                 <div class="reading-row">
                     <h2>{name}</h2>
                     <Chip>{role}</Chip>
                     <Chip>{info.state_label()}</Chip>
                 </div>
+                <p class="meta session-facts" data-ui="session-facts">{facts}</p>
+                {restart.map(|text| view! {
+                    <p class="meta session-facts session-restart" data-ui="session-restart">{text}</p>
+                })}
             }
         })}
+        {move || agent_configs.get().map(|label| view! {
+            <p class="meta session-facts" data-ui="session-agent-config">{label}</p>
+        })}
+        // 右の欄（判断待ち）が畳まれている幅でも、このセッションの判断待ちへ行けるようにする。
+        // 広い画面では右の欄が同じことを出すので、CSS で隠す（130-chat-sessions.css）。
+        {move || {
+            let (project, work) = place.get().map(|p| (p.project, p.work)).unwrap_or_default();
+            let waiting = info.with(|i| i.as_ref().map(|i| i.session.id.clone())).map(|id| {
+                shared.snapshot.with(|s| {
+                    s.as_ref().map_or_else(Vec::new, |s| {
+                        chat::waiting(s, &id).into_iter().map(|a| a.id.clone()).collect::<Vec<_>>()
+                    })
+                })
+            }).unwrap_or_default();
+            let (attention_href, attention_label) = match waiting.as_slice() {
+                [] => (route::ATTENTION_HREF.to_owned(), "このセッションの判断待ちはありません".to_owned()),
+                [first, ..] => (route::attention_href(first), format!("このセッションの判断待ち {} 件", waiting.len())),
+            };
+            view! {
+                <p class="session-place" data-ui="session-place">
+                    {project.map(|(id, name)| view! { <a href=route::works_href(&id)>{name}</a> })}
+                    {work.map(|(work, title)| {
+                        let label = if title.is_empty() {
+                            format!("#{}", work.issue.0)
+                        } else {
+                            format!("#{} {title}", work.issue.0)
+                        };
+                        view! { <a href=route::work_href(&work)>{label}</a> }
+                    })}
+                    <a class="session-attention" href=attention_href data-ui="session-attention">{attention_label}</a>
+                </p>
+            }
+        }}
     }
 }
 
@@ -1051,6 +1143,7 @@ fn Footer(
 
 /// 答えを待っているもの1件。中身を出し、判断待ちの画面へ案内する。
 fn waiting_view(item: AttentionItem) -> impl IntoView {
+    let attention_href = route::attention_href(&item.id);
     let kind_label = item.display.map(|display| display.kind_label);
     let permission = item.permission.map(|request| {
         view! {
@@ -1074,7 +1167,7 @@ fn waiting_view(item: AttentionItem) -> impl IntoView {
             })}
             <p class="weak">
                 "ここからは答えられません。"
-                <a href=route::ATTENTION_HREF>"判断待ちを開く"</a>
+                <a href=attention_href>"判断待ちを開く"</a>
             </p>
         </article>
     }
@@ -1203,6 +1296,78 @@ fn SessionComposer(
             None
         }
     });
+    // 再開できないセッションの代わりに始める先（#342）。
+    let restart_to = Memo::new(move |_| {
+        let session = info.with(|i| i.as_ref().map(|i| i.session.clone()))?;
+        shared.snapshot.with(|s| {
+            s.as_ref()
+                .and_then(|s| chat::restart_target(&session, &s.bindings))
+        })
+    });
+    let restarting = RwSignal::new(false);
+    // 失敗や時間切れのあとに押し直しても2つ起動しないように、始められるまで同じ鍵を使う。
+    let restart_key = StoredValue::new(None::<IdempotencyKey>);
+    // 断られた文を最初の文にして、同じ役割・同じ紐づけで新しいセッションを始め、その画面へ移る。
+    // 文は始められてから順番待ちから外す（始める途中で画面を移っても、文は下書きとして残る）。
+    let restart = Callback::new(move |()| {
+        let Some(chat::Restart { role, target, also }) = restart_to.get_untracked() else {
+            return;
+        };
+        let text = outbox
+            .with_untracked(|o| o.unsent(false))
+            .unwrap_or_default();
+        let key = restart_key
+            .try_update_value(|key| key.get_or_insert_with(client::new_key).clone())
+            .unwrap_or_else(client::new_key);
+        let request = StartSessionRequest {
+            role,
+            target,
+            prompt: (!text.trim().is_empty()).then_some(text),
+            model: None,
+            effort: None,
+            idempotency_key: key,
+        };
+        let from = id.get_value();
+        restarting.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match client::start_session(&request).await {
+                Ok(response) => {
+                    restart_key.try_set_value(None);
+                    outbox.try_update(Outbox::discard);
+                    let session = response.session.id;
+                    // Track の画面や bot からも同じように見えるよう、元のほかの紐づけを足す。足せなくても
+                    // 新しいセッションは使える。
+                    for target in also {
+                        let request = BindingRequest {
+                            binding: WorkBinding {
+                                target,
+                                session: session.clone(),
+                            },
+                            idempotency_key: client::new_key(),
+                        };
+                        let _ = client::add_binding(&request).await;
+                    }
+                    // まだこの会話を開いているときだけ、新しい会話へ移る。
+                    if let Some(window) = web_sys::window() {
+                        let location = window.location();
+                        if location
+                            .hash()
+                            .is_ok_and(|hash| hash == route::session_href(&from))
+                        {
+                            let _ = location.set_hash(&route::session_href(&session));
+                        }
+                    }
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!(
+                        "新しいセッションを始められませんでした：{failure}"
+                    )));
+                }
+            }
+            restarting.try_set(false);
+        });
+    });
     let interrupt = move |_| {
         stopping.set(true);
         error.set(None);
@@ -1239,6 +1404,10 @@ fn SessionComposer(
                 if !back.is_empty() {
                     draft.put_back(&back);
                 }
+            })
+            on_restart=restart
+            can_restart=Signal::derive(move || {
+                restart_to.with(Option::is_some) && !restarting.get() && outbox.with(Outbox::text_only)
             })
         />
         <Composer

@@ -279,6 +279,13 @@ impl Service {
                 crate::service::gh_env_for(&self.gh_accounts, owners)
             }
         };
+        let (append_files, harness_note) = self.coordinator_harness(project, remote.is_some());
+        let mut instructions = dot_instructions(&name, &scope, &add_dirs);
+        if let Some(note) = harness_note {
+            instructions.push_str("\n\n## 企画のハーネス\n\n");
+            instructions.push_str(&note);
+            instructions.push('\n');
+        }
         let service = self.devices.service_host();
         let host = match &remote {
             Some(remote) => Some(remote.host.clone()),
@@ -290,7 +297,8 @@ impl Service {
                 .or(inherited.model)
                 .unwrap_or_else(|| self.models.for_role(SessionRole::Coordinator).into()),
             effort: own.effort.or(inherited.effort),
-            instructions: dot_instructions(&name, &scope, &add_dirs),
+            instructions,
+            append_files,
             mcp_config,
             add_dirs,
             host,
@@ -347,9 +355,13 @@ impl Service {
         now: Timestamp,
     ) -> Result<(), StoreError> {
         entry.notes.extend(entry.dot.take_notes());
+        let launches = entry.dot.take_launches();
         let state = entry.dot.state().clone();
         let handing_off = entry.dot.handing_off();
         let mut inner = lock(&self.inner);
+        for (session, stamp) in launches {
+            crate::service::append_launch(&mut inner, &session, stamp);
+        }
         if handing_off {
             inner.handing_off.insert(id.clone());
         } else {
@@ -441,7 +453,9 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         self.pump_locked(runtime.as_mut());
         self.expire_attention(runtime.as_mut());
+        self.decide_overnight(runtime.as_mut());
         self.report_interrupted_workers(runtime.as_mut());
+        self.settle_stale_sessions(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。知らせは順番待ちにためる。
         let draining = self.draining();
@@ -476,6 +490,13 @@ impl Service {
         if let Some(entry) = lock(&self.dots).get_mut(id) {
             entry.results.push_back(text);
         }
+    }
+
+    /// `head` で始まる知らせが、まだ送れずにたまっているか。
+    pub(crate) fn has_pending_result(&self, id: &CoordinatorId, head: &str) -> bool {
+        lock(&self.dots)
+            .get(id)
+            .is_some_and(|entry| entry.results.iter().any(|text| text.starts_with(head)))
     }
 
     /// 待っている知らせを、古い順に1通にまとめて送る。止まっている会話は再開する。

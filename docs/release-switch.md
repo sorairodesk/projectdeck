@@ -39,7 +39,7 @@
 ## 初めての準備（1回だけ）
 
 1. `DECK_HOME` を作り、本番の設定を `config.json` として置く（`bind` などは deckctl が上書きするので、そのままでよい）。
-2. 入口の設定 `entry.json` を作る。今までの待ち受け（`config.json` の `bind` と `cloud_mcp.bind`）と同じ場所を `listen` に書き、`active_file` に `DECK_HOME/active.json` を書く。Tailscale Serve の利用者の見出しで入る設定（`tailscale_identity`）を使うなら、Serve は `api` の loopback の待ち受けへ HTTP の形で向ける。見出しを使う版へは、入口が中継の初めに PROXY の行で本当の相手を伝える（`deckctl switch` が `active.json` の `proxy_targets` に書く。古い入口はその版へ中継しないので、`bin/deck-entry` を新しくして入口を起こし直す。README の「Tailscale Serve の利用者で認証する」）。
+2. 入口の設定 `entry.json` を作る。今までの待ち受け（`config.json` の `bind` と `cloud_mcp.bind`）と同じ場所を `listen` に書き、`active_file` に `DECK_HOME/active.json` を書く。Tailscale Serve の利用者の見出しで入る設定（`tailscale_identity`）を使うなら、Serve は `api` の loopback の待ち受けへ HTTP の形で向ける。見出しを使う版へは、入口が中継の初めに PROXY の行で本当の相手を伝える（`deckctl switch` が `active.json` の `proxy_targets` に書く。古い入口はその版へ中継しないので、`bin/deck-entry` を新しくして入口を起こし直す。[security.md](security.md#tailscale-serve-の利用者で認証する任意既定は使わない) の「Tailscale Serve の利用者で認証する」）。
 3. [`deploy/systemd/`](../deploy/systemd/) の2つのユニットを `~/.config/systemd/user/` に置き、`systemctl --user daemon-reload`。`deck-service@.service` の `Environment` は今の本番のユニットに合わせる。ログアウト中も動かすには `loginctl enable-linger`。
 4. 最初の版を `deckctl install` で作り、その `bin/deck-entry` を `DECK_HOME/bin/` に置く。
 5. 定期のバックアップを有効にする（[定期のバックアップ](#定期のバックアップ)）。
@@ -99,7 +99,7 @@ deploy/deckctl rollback
 | `<data_dir>` の下 | 写すか | 理由 |
 |---|---|---|
 | `deck.sqlite3` | 写す（1） | 保存先。Online Backup API で写す |
-| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置。ほかから作り直せない |
+| `ideas/`・`icons/`・`reports/`・`thread-posts/`・`attachments/`・`ui-picks/`・`coordinators/`・`docs/`・`devices.json`・`cloud.json`・`slack-seen.json`・`run-outcomes.jsonl` | 写す（3） | Idea、アイコン、報告と投稿の本体、添付・ピックの画像、統括 bot の記憶、Vault（企画ごとの書類。正本は `docs/<企画 ID>/` で、SMB はそれを見せているだけ。上書きした前の中身の `docs/.history/` も写す）、端末とクラウドの MCP の状態、Slack の読んだ位置、実績の台帳。ほかから作り直せない |
 | `chat/`・`drafts/`・`reviews/`・`judges/` | 写さない | 使い捨ての claude の作業フォルダ。会話の記録と保存先に残る |
 | `duet-gateway/`・`duet-gateway-settings.json` | 写さない | 起動のたびに設定から書き直す |
 | `vault-index.sqlite3` | 写さない | Vault の検索の索引。`docs/` から作り直す |
@@ -110,15 +110,31 @@ deploy/deckctl rollback
 
 ### ターンの切れ目で切り替える（ドレイン）
 
-版を止めると、ターンの途中の claude は割り込んで止められ、次の版が同じ会話を `--resume` で続けます。会話は失われませんが、ツールの途中で止まると、やりかけの作業をやり直すことがあります。そこで `deckctl auto` は、作業中のセッションがあれば切り替えの直前に今の版を**ドレイン**に入れ、ターンの切れ目で切り替えます。
+版を止めると、ターンの途中の claude は割り込んで止められ、次の版が同じ会話を `--resume` で続けます。会話は失われませんが、ツールの途中で止まると、やりかけの作業をやり直すことがあります。そこで `deckctl auto` と手の `deckctl switch` は、作業中のセッションがあれば切り替えの直前に今の版を**ドレイン**に入れ、ターンの切れ目で切り替えます（#377）。`rollback` は急ぐので待ちません。
 
 - ドレインの間、作業のセッションと統括 bot（dot）への発言は CLI に渡さず、保存先の順番待ちにためます。ためた発言は、切り替えたあとの版がターンの終わった相手に古い順に渡します（前の版のセッションは `--resume` で起こし直してから）。順番待ちは保存先にあるので、版をまたいでも消えません。
 - 新しいセッションは始めません（API は 409 で「切り替えの準備中」と断ります。切り替えのあとにやり直します）。統括 bot の定期整理（引き継ぎ・起こし直し）、Track の自動の開始、順番待ちの取り出しも止めます。
 - スレッドの会話（`chat`）は止めません（読むだけで短く終わるため）。
-- 作業中のセッションが0件になったら切り替えます。`DECK_AUTO_DRAIN_MINUTES`（既定 30、0〜300）分を過ぎても終わらなければ、いままでどおり割り込んで切り替えます（次の版が続ける）。0 にするとドレインを使わず、前のように作業中の間は待ちます。待つ間の見直しは `DECK_AUTO_DRAIN_POLL`（既定 10）秒おき。
+- 作業中のセッションが0件になったら切り替えます。待つ間の見直しは `DECK_AUTO_DRAIN_POLL`（既定 10）秒おき。
+- `deckctl auto` は `DECK_AUTO_DRAIN_MINUTES`（既定 30、0〜300）分を過ぎても終わらなければ、既定では切り替えを**見送り**、ドレインを解きます（ためた発言は今の版が渡し始めます）。`DECK_AUTO_DRAIN_COOLDOWN_MINUTES`（既定 30）分あいだを置いてから、次の回にまたドレインします（続けてドレインすると、新しいターンが始まらず作業が止まったままになるため）。待ち始めから `DECK_AUTO_BUSY_HOURS`（既定 6）時間を過ぎたら、知らせてから割り込んで切り替えます（次の版が続ける）。`DECK_AUTO_DRAIN_ON_TIMEOUT=interrupt` にすると、前のように上限を過ぎたらすぐ割り込みます。`DECK_AUTO_DRAIN_MINUTES=0` にするとドレインを使わず、前のように作業中の間は待ちます。
+- 手の `deckctl switch` は `DECK_SWITCH_DRAIN_MINUTES`（既定 30、1〜300）分まで待ち、過ぎても終わらなければ切り替えをやめます（ドレインを解いて、0 でない終了コードで終わる）。割り込んでよければ `--force`、待たずに切り替えるなら `--no-drain`。待つ間はロックを取らないので、定期のバックアップは止めません。
 - ドレインには期限（待ちの上限＋10分。API の上限は6時間）があり、`deckctl` が途中で止まっても自然に解けます。切り替えに失敗したときは `deckctl` が解きます（`DELETE /v2/drain`）。
 - API: `GET /v2/drain`（`draining`・`until`・`busy`＝切り替えると割り込まれるセッション・`queued_messages`）、`POST /v2/drain`（本文 `{"secs": 秒}`）、`DELETE /v2/drain`。ほかの API と同じトークンで守ります。
 - `/v2/drain` を持たない古い版が動いているとき（この仕組みが入る最初の切り替え）は、前の待ち方のままです。
+
+### 切り替えのあと、作業セッションをどう扱ったか
+
+切り替えたあとの版は、前の版が止まったときのセッションを次のどれかで扱い、理由と時刻をセッションに残します（`restart_handling`、#491）。画面のセッションと、統括 bot の `deck_state` の `sessions` から読めます。そのセッションの状態が変わっても残り、次に扱いを決めたときに置き換わります（次の切り替えで扱わなかったセッションには前の扱いが残るので、時期は `at` で見ます）。
+
+| `action` | 扱い |
+|---|---|
+| `resumed` | ターンの途中だったので、同じ会話の続きを頼んだ |
+| `dot_notified` | 統括 bot に止まったことを知らせた（手すきだった、続きを頼めなかった） |
+| `awaiting_pr` | 手すきで、開いた PR の結果を待っている。PR の知らせで起き直す |
+| `asked_user` | 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした（#331） |
+| `left` | 何もしなかった（PR が済んでいる、Track が Done、知らせる bot がいない、前の版が落ちて様子が分からない） |
+
+知らせる bot がいないまま止まった作業は、取り残しの見張り（#49）が 30 分後に知らせます。
 
 ### エージェントで確かめる
 
@@ -196,7 +212,7 @@ $B/releases/<今の版>/bin/deck-store-admin prune $B/backups 10
 3. `DECK_HOME/auto/src`（なければ clone する）をその commit にして `install`（ビルドは `DECK_HOME/auto/target` を使い回す）。同じ commit で作った版が `releases/` にあれば使い回す。新しい版の名前は `<日付>-<commit の7文字>`。
 4. `preflight`。そのうえで、新しい版で開いたあとの保存先の写しを、今の版の `deck-store-admin drill` で開けるかを確かめる。開けなければ「古い版で読めない形の変更」なので、切り替えずに止めて知らせる（手で切り替える。docs/data-compat.md）。続けて、新しい版で小さなエージェントを1つ動かす（下の「エージェントで確かめる」）。通らなければ切り替えない。
 5. （ドレインを使えない版では）確かめている間に作業が始まっていれば、次の回に回す。
-6. 切り替えのロックが空くのを待つ。作業中のセッションがあれば今の版をドレインに入れ、ターンが終わるのを待ってから `switch`。新しい版が起動確認を通らなければ、`switch` が前の版に戻す。ビルド・確かめ・切り替えの失敗は、同じ commit で3回まで試し（一時の失敗のため）、そのあとは止めて知らせる。失敗のあと入口が答えなければ「本番が答えていません」と知らせる。
+6. 切り替えのロックが空くのを待つ。作業中のセッションがあれば今の版をドレインに入れ、ターンが終わるのを待ってから `switch --no-drain`（上限を過ぎたら見送る。上の「ターンの切れ目で切り替える」）。新しい版が起動確認を通らなければ、`switch` が前の版に戻す。ビルド・確かめ・切り替えの失敗は、同じ commit で3回まで試し（一時の失敗のため）、そのあとは止めて知らせる。失敗のあと入口が答えなければ「本番が答えていません」と知らせる。
 7. `DECK_AUTO_SETTLE`（既定 30）秒待ってから、入口で60秒まで確かめ直し、そのあと切り替えた版の環境で小さなエージェントを1つ動かす。どちらかが通らなければ `rollback`。
 8. 成功したら、`DECK_HOME/bin/deckctl` を新しい版の `deploy/deckctl` にそろえる。
 

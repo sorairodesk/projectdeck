@@ -121,11 +121,14 @@ fn insert_project(c: &Connection, rev: Rev, project: &ProjectSummary) -> Result<
 
 fn insert_work(c: &Connection, rev: Rev, work: &WorkSummary) -> Result<(), StoreError> {
     let pr = work.pr.as_ref();
+    let origin = pr.and_then(|p| p.origin.as_ref());
     let key = &work.work;
     c.execute(
         "INSERT INTO work_versions(rev, project, owner, repo, issue, title, board_column,
-             priority, pr_number, pr_url, pr_state, pr_head_sha, updated_at, pr_ci)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             priority, pr_number, pr_url, pr_state, pr_head_sha, updated_at, pr_ci,
+             pr_author, pr_head_branch, pr_cross_repo, outside_author, triage)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+             ?19)",
         params![
             rev.0,
             key.project.0,
@@ -141,6 +144,15 @@ fn insert_work(c: &Connection, rev: Rev, work: &WorkSummary) -> Result<(), Store
             pr.and_then(|p| p.head_sha.as_deref()),
             work.updated_at.map(Timestamp::unix_secs),
             text_opt(pr.and_then(|p| p.ci.as_ref()))?,
+            origin.map(|o| o.author.as_str()),
+            origin.map(|o| o.head_branch.as_str()),
+            origin.map(|o| o.cross_repository),
+            work.outside_author.as_deref(),
+            work.triage
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(|error| StoreError::Io(error.to_string()))?,
         ],
     )?;
     for (pos, tag) in work.tags.iter().enumerate() {
@@ -169,8 +181,8 @@ fn insert_track(c: &Connection, rev: Rev, track: &Track) -> Result<(), StoreErro
     c.execute(
         "INSERT INTO track_versions(rev, id, project, title, board_column, priority, created_at,
              updated_at, archived_at, auto_start, auto_start_prompt, auto_started_at,
-             auto_started_session, auto_start_error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             auto_started_session, auto_start_error, model)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             rev.0,
             track.id.0,
@@ -188,6 +200,7 @@ fn insert_track(c: &Connection, rev: Rev, track: &Track) -> Result<(), StoreErro
                 .and_then(|s| s.session.as_ref())
                 .map(|id| id.0.as_str()),
             started.and_then(|s| s.error.as_deref()),
+            track.model.as_deref(),
         ],
     )?;
     for (pos, tag) in track.tags.iter().enumerate() {
@@ -310,6 +323,25 @@ fn insert_session(c: &Connection, rev: Rev, session: &AgentSession) -> Result<()
              observed_source = excluded.observed_source",
         params![session.id.0, rev.0, observed_at, observed_source],
     )?;
+    // 再起動のあとの扱い（#491）は、渡した扱いがそれまでの扱いと違い、古くないときだけ足す。ほかの版は前の
+    // 扱いをそのまま読む（`read::restart_handling`）ので、扱いを決めたあとの版が値を渡さなくても消えず、
+    // 前に読んだ古い扱いを渡しても巻き戻らない。
+    if let Some(handling) = &session.restart_handling
+        && super::read::restart_handling(c, &session.id, Rev(rev.0 - 1))?
+            .is_none_or(|latest| &latest != handling && handling.at >= latest.at)
+    {
+        c.execute(
+            "INSERT INTO session_restart_handlings(session, rev, at, action, reason)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session.id.0,
+                rev.0,
+                handling.at.unix_secs(),
+                text(&handling.action)?,
+                handling.reason
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -726,12 +758,13 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
              permission_tool_name, permission_tool_use_id, permission_input_preview,
              permission_shown_chars, permission_total_bytes, permission_blocked_path,
              permission_block_id, created_at, resolved_at, deadline, on_timeout, premise,
-             replaces, risk, by_policy)
+             replaces, risk, by_policy, reversibility, reversal_how, reversal_until)
          VALUES (:id, :rev, :kind, :status, :ask, :multi_select, :recommended,
              :work_project, :work_owner, :work_repo, :work_issue, :session, :request_id,
              :tool_name, :tool_use_id, :input_preview, :shown_chars, :total_bytes,
              :blocked_path, :block_id, :created_at, :resolved_at, :deadline, :on_timeout,
-             :premise, :replaces, :risk, :by_policy)",
+             :premise, :replaces, :risk, :by_policy, :reversibility, :reversal_how,
+             :reversal_until)",
         named_params! {
             ":id": item.id.0,
             ":rev": rev.0,
@@ -761,6 +794,13 @@ fn insert_attention(c: &Connection, rev: Rev, item: &AttentionItem) -> Result<()
             ":replaces": item.replaces.as_ref().map(|r| r.0.as_str()),
             ":risk": text_opt(item.risk.as_ref())?,
             ":by_policy": item.by_policy,
+            ":reversibility": text_opt(item.reversal.as_ref().map(|r| &r.reversibility))?,
+            ":reversal_how": item.reversal.as_ref().and_then(|r| r.how.as_deref()),
+            ":reversal_until": item
+                .reversal
+                .as_ref()
+                .and_then(|r| r.until)
+                .map(Timestamp::unix_secs),
         },
     )?;
     for (pos, label) in item.options.iter().enumerate() {

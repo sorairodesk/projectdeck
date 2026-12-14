@@ -97,12 +97,26 @@ pub(crate) fn put_json<T: DeserializeOwned>(
     path: &str,
     body: &impl Serialize,
 ) -> Result<T, CliError> {
+    send_json(agent().put(server.url(path)), body)
+}
+
+/// `body` を JSON にして `path` へ POST し、応答を読む。
+pub(crate) fn post_json<T: DeserializeOwned>(
+    server: &Endpoint,
+    path: &str,
+    body: &impl Serialize,
+) -> Result<T, CliError> {
+    send_json(agent().post(server.url(path)), body)
+}
+
+fn send_json<T: DeserializeOwned>(
+    request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+    body: &impl Serialize,
+) -> Result<T, CliError> {
     let body = serde_json::to_string(body)
         .map_err(|e| CliError::Unreachable(format!("リクエストを作れない: {e}")))?;
     let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
-    let mut request = agent()
-        .put(server.url(path))
-        .header("Content-Type", "application/json");
+    let mut request = request.header("Content-Type", "application/json");
     if let Some(value) = bearer()? {
         request = request.header("Authorization", value);
     }
@@ -110,6 +124,35 @@ pub(crate) fn put_json<T: DeserializeOwned>(
     let status = response.status();
     let text = response.body_mut().read_to_string().map_err(unreachable)?;
     reply(status, &text)
+}
+
+/// `path` を GET し、応答を読む。
+pub(crate) fn get_json<T: DeserializeOwned>(server: &Endpoint, path: &str) -> Result<T, CliError> {
+    let (status, text) = get(server, path)?;
+    reply(status, &text)
+}
+
+/// `path` を GET し、成功なら応答の本文をそのまま返す（型に通さないので、新しいサービスが足した欄も
+/// 落とさない）。失敗ならサービスが返した [`ApiError`] を返す。
+pub(crate) fn get_text(server: &Endpoint, path: &str) -> Result<String, CliError> {
+    let (status, text) = get(server, path)?;
+    if status.is_success() {
+        Ok(text)
+    } else {
+        reply::<serde_json::Value>(status, &text).map(|_| text)
+    }
+}
+
+fn get(server: &Endpoint, path: &str) -> Result<(ureq::http::StatusCode, String), CliError> {
+    let unreachable = |e: ureq::Error| CliError::Unreachable(format!("{e}"));
+    let mut request = agent().get(server.url(path));
+    if let Some(value) = bearer()? {
+        request = request.header("Authorization", value);
+    }
+    let mut response = request.call().map_err(unreachable)?;
+    let status = response.status();
+    let text = response.body_mut().read_to_string().map_err(unreachable)?;
+    Ok((status, text))
 }
 
 /// 成功なら応答の値を、失敗ならサービスが返した [`ApiError`] を返す。

@@ -42,7 +42,8 @@ pub trait IdeaDrafter: Send + Sync {
     fn draft(&self, idea: &str) -> Result<IssueText, AgentError>;
 }
 
-/// `claude` で下書きを作る [`IdeaDrafter`]。
+/// `claude` で下書きを作る [`IdeaDrafter`]。出力を Claude Code の形として読むので、`launcher` は Claude Code を
+/// 起動するもの（[`crate::ClaudeCodeExecutor`]）に限る。
 #[derive(Debug)]
 pub struct ClaudeIdeaDrafter<L: CliLauncher = ProcessCliLauncher> {
     launcher: L,
@@ -80,6 +81,7 @@ where
             &self.model,
             self.timeout,
             format!("{PROMPT}\n<idea>\n{idea}\n</idea>"),
+            &[],
             AgentError::Draft,
         )?;
         parse_draft(&text).ok_or_else(|| AgentError::Draft("下書きが決めた形で返らなかった".into()))
@@ -94,6 +96,7 @@ pub(crate) fn run_once<L>(
     model: &str,
     timeout: Duration,
     content: String,
+    system_prompt_files: &[std::path::PathBuf],
     error: fn(String) -> AgentError,
 ) -> Result<String, AgentError>
 where
@@ -107,6 +110,7 @@ where
     spec.model = Some(model.to_string());
     spec.session_id = Some(SessionId(new_uuid()?));
     spec.persist_session = false;
+    spec.system_prompt_files = system_prompt_files.to_vec();
     let CliChild {
         mut stdin,
         mut stdout,

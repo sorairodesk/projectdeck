@@ -1,0 +1,146 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "RoleHarness": {
+      "additionalProperties": false,
+      "description": "指示の追記だけを持つ役割。",
+      "properties": {
+        "append": {
+          "default": null,
+          "description": "芯の指示の後ろに足す文のファイル（ハーネスのフォルダからの相対の道のりで、`.md`）。置き換えはしない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "WorkHarness": {
+      "additionalProperties": false,
+      "description": "作業用のセッションのハーネス。",
+      "properties": {
+        "append": {
+          "default": null,
+          "description": "芯の指示の後ろ（システムプロンプトの末尾）に足す文のファイル（ハーネスのフォルダからの相対の\n道のりで、`.md`）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "既定の推論の強さ。"
+        },
+        "model": {
+          "default": null,
+          "description": "既定のモデル（`claude --model` の値）。企画やセッションの設定があればそちらが先。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_mode": {
+          "default": null,
+          "description": "権限のモード（[`HARNESS_PERMISSION_MODES`] のどれか）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugins": {
+          "default": [],
+          "description": "`--plugin-dir` で渡すプラグインのフォルダ（リポジトリの直下からの相対の道のり）。hooks・MCP・LSP を\n持つものは断る。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "start": {
+          "default": null,
+          "description": "Track の作業を始めるときの本文の雛形のファイル（`.md`）。`{issue}` と `{title}` を置き換える。\nDeck の進め方（Draft のまま出すなど）は、この本文の後ろに Deck が足す。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`harness.json` の形。知らない欄は断る（古い版が新しい欄を黙って無視しないように）。",
+  "properties": {
+    "coordinator": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RoleHarness"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "企画の統括 bot。"
+    },
+    "description": {
+      "default": null,
+      "description": "画面に出す短い説明。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "review": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RoleHarness"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "マージキューの前の独立レビュー。"
+    },
+    "version": {
+      "description": "定義の版。今は 1。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "work": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/WorkHarness"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "作業用のセッション。"
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "title": "ProjectDeck のハーネス（harnesses/<名前>/harness.json）",
+  "type": "object"
+}

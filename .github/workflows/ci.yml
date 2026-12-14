@@ -12,24 +12,60 @@ on:
 permissions:
   contents: read
 
+# 同じ PR の古い実行は、新しい push が来たら止める（develop を取り込むたびに古い実行が残って
+# CI が詰まるため）。develop・main への push と定期・手動の実行は、実行ごとに別の組にして止めない
+# （組が同じだと、待っている実行が新しい実行に置き換わって消える）。
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   format:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt
+      # 依存クレートのビルド結果を job ごとに使い回す（ci）。保存は develop・main への push と定期・手動の
+      # 実行だけにして、PR は develop の保存を読むだけにする（PR ごとに保存すると枠を食い合って消し合う）。
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: フォーマットチェック
         run: cargo fmt --all -- --check
+      # 区画の表（docs/lanes.md）に載っていないファイルが新しく増えたら落とす（#568）。前からあるものは
+      # .github/lanes-unlisted.txt で許す。必須のチェックの中で回すよう、この job に置く。
+      - name: 区画の表の漏れの確認
+        run: python3 .github/scripts/lanes_unlisted.py
+      # 文書（README・docs/*.md など）の相対リンクと見出しへのリンクが切れていないか。ファイルを移したり
+      # 見出しを変えたりしたときに、どのファイルのどのリンクかと直し方を出して落とす。外のリンクは見ない。
+      - name: 文書のリンクの確認
+        run: python3 .github/scripts/doc_links.py
+      # .github/scripts の Python の試験（取り込み直す番の決め方など）。GitHub は読まない。
+      - name: スクリプトの試験
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+      # ドキュメント（cargo doc）が壊れたリンクなしでビルドできるか。中の決まりの説明は非公開の項目を
+      # 指すことが多いので、非公開の項目へのリンクだけは許す。ほかの警告は落とす。必須のチェックの
+      # 中で回すよう、この job に置く（#20）。
+      - name: ドキュメントのビルド確認
+        env:
+          RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
+        run: cargo doc --workspace --no-deps --locked
 
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: clippy
+      # 依存のビルド結果の使い回し（format の job の説明を参照）
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: テスト
@@ -41,31 +77,40 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
-    # 警告（使われなくなったクレートなど）があると、結果を check run として書く。書く権限がないと
-    # 脆弱性がなくても落ちる。
+    # cargo-audit はビルド済みのものを GitHub Releases から入れる（ソースからのビルドを省く）。
+    # 落ちるのは脆弱性があるときだけ。使われなくなったクレートなどの警告は出すだけで落とさない
+    # （cargo audit の既定。前の rustsec/audit-check と同じ条件）。
     permissions:
       contents: read
-      checks: write
     steps:
-      - uses: actions/checkout@v4
-      - name: 依存の脆弱性チェック
-        uses: rustsec/audit-check@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: cargo-audit の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - name: 依存の脆弱性チェック
+        run: cargo audit --file Cargo.lock
 
   coverage:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: llvm-tools-preview
+      # 依存のビルド結果の使い回し（format の job の説明を参照）
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: cargo-llvm-cov の導入
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-llvm-cov
       - name: カバレッジ計測
         run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
       - name: カバレッジレポートを保存
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: coverage-lcov
           path: lcov.info
@@ -73,10 +118,15 @@ jobs:
   wasm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           targets: wasm32-unknown-unknown
+      # 依存のビルド結果の使い回し（format の job の説明を参照）
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: deck-api の WASM ビルド確認
         run: cargo check -p deck-api --target wasm32-unknown-unknown --locked
       - name: deck-pick の WASM ビルド確認

@@ -1,6 +1,7 @@
 //! マージキューが GitHub に対して行う読み書き（`gh api`）。呼んでよいのは deck-service のマージキュー
 //! だけで、キューに入れる PR（`auto_enqueue` では、入れる前に bot が読んで通した PR を含む）にだけ使う。
-//! merge は GitHub Actions のキューが行うので、ここにあるのはラベルの付け外しと読み取りだけ。
+//! merge は GitHub Actions のキューが行うので、ここにあるのはラベルの付け外しと読み取りと、自動マージを
+//! 待つ PR を merge 先に追いつかせる（GitHub の「Update branch」）ことだけ。
 //!
 //! 値は引数として渡し、シェルを通さない。本文の値は `-f`（そのままの文字列）で渡す。
 
@@ -30,6 +31,55 @@ pub struct QueuePr {
     /// head のブランチがこのリポジトリの外（fork、または消えた fork）にある。公開のリポジトリでは誰でも
     /// fork から PR を出せるので、自動のレビューとキューには入れない。
     pub from_fork: bool,
+    /// head のブランチの名前。
+    pub head_branch: String,
+    /// PR を出した GitHub のアカウント（login）。
+    pub author: String,
+    /// GitHub の自動マージ（auto-merge）が有効か。
+    pub auto_merge: bool,
+}
+
+/// PR のブランチの、merge 先に対する様子（GitHub の `mergeable_state`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchState {
+    /// merge 先より古い（`behind`）。追いつかせれば merge できる見込み。
+    Behind,
+    /// 今 merge できる（`clean`・`unstable`・`has_hooks`）。自動マージならすぐ merge される。
+    Mergeable,
+    /// 必須のチェックやレビューを待っている（`blocked`）。チェックが走っているか落ちたかは分からない。
+    Blocked,
+    /// 衝突している（`dirty`）。人が直すまで追いつかせられない。
+    Conflicted,
+    /// GitHub がまだ計算していないか、ほかの値（`unknown`・`draft` など）。
+    Unknown,
+}
+
+impl BranchState {
+    fn parse(mergeable_state: Option<&str>) -> Self {
+        match mergeable_state {
+            Some("behind") => Self::Behind,
+            Some("clean" | "unstable" | "has_hooks") => Self::Mergeable,
+            Some("blocked") => Self::Blocked,
+            Some("dirty") => Self::Conflicted,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// PR 1つのブランチの様子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBranch {
+    pub state: BranchState,
+    pub head_sha: String,
+}
+
+/// コミット1つのチェック（GitHub Actions などの check run）の様子。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChecksSummary {
+    /// まだ終わっていないチェックがある。
+    pub running: bool,
+    /// 失敗したチェック（失敗・時間切れ・取り消し・起動の失敗・対応待ち）がある。
+    pub failed: bool,
 }
 
 /// bot が PR をレビューするときに読むもの。
@@ -67,6 +117,66 @@ pub trait MergeQueueGitHub: Send + Sync {
     fn remove_label(&self, repo: &RepoRef, number: u32, label: &str) -> Result<(), SourceError>;
     /// PR にこのラベルを付けたことが一度でもあるか（今は外れていても）。前の版の件を引き継ぐときだけ使う。
     fn ever_labeled(&self, repo: &RepoRef, number: u32, label: &str) -> Result<bool, SourceError>;
+    /// PR のブランチの、merge 先に対する様子。自動マージを待つ PR を追いつかせるときだけ使う。
+    fn branch(&self, repo: &RepoRef, number: u32) -> Result<PrBranch, SourceError>;
+    /// コミットのチェックの様子。自動マージを待つ PR を追いつかせるときだけ使う。
+    fn checks(&self, repo: &RepoRef, sha: &str) -> Result<ChecksSummary, SourceError>;
+    /// PR のブランチに merge 先を取り込む（GitHub の「Update branch」）。head が `expected_head_sha` から
+    /// 動いていたら GitHub が断る。自動マージを待つ PR を追いつかせるときだけ使う。
+    fn update_branch(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        expected_head_sha: &str,
+    ) -> Result<(), SourceError>;
+    /// GitHub の自動マージを付ける（squash。`.github/workflows/auto-merge.yml` と同じ）か外す。衝突した
+    /// PR を止めて、直ったら戻すときだけ使う。
+    fn set_auto_merge(&self, repo: &RepoRef, number: u32, on: bool) -> Result<(), SourceError>;
+    /// Issue の本文（なければ空）。PR の作業の Issue に書いた完了の条件を読むときだけ使う。
+    fn issue_body(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError>;
+    /// コミットのファイルの道のり（ファイルだけ、フォルダは含めない）。GitHub が大きすぎて途中で切った
+    /// ときは、読めた分。変えたファイルとテストの対応を作るときだけ使う。
+    fn file_paths(&self, repo: &RepoRef, sha: &str) -> Result<Vec<String>, SourceError>;
+    /// コミットのファイルの中身。ないファイルは `None`。変えたファイルとテストの対応を作るときだけ使う。
+    fn file_text(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+        sha: &str,
+    ) -> Result<Option<String>, SourceError>;
+}
+
+#[derive(Deserialize)]
+struct ApiTree {
+    #[serde(default)]
+    tree: Vec<ApiTreeEntry>,
+}
+
+#[derive(Deserialize)]
+struct ApiTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+/// URL の道のりに入れる形（`/` と英数字・`-._~` 以外を `%XX` にする）。
+fn encode_path(path: &str) -> String {
+    let mut out = String::new();
+    for byte in path.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct ApiIssueBody {
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -90,6 +200,33 @@ struct ApiPr {
     labels: Vec<ApiLabel>,
     base: ApiRef,
     head: ApiHead,
+    /// 消えたアカウントでは `null`。
+    #[serde(default)]
+    user: Option<ApiUser>,
+    /// 自動マージが有効なら中身がある。無効なら `null`。
+    #[serde(default)]
+    auto_merge: Option<serde_json::Value>,
+    /// PR を1つ読んだときだけ入る。
+    #[serde(default)]
+    mergeable_state: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRuns {
+    #[serde(default)]
+    check_runs: Vec<ApiCheckRun>,
+}
+
+#[derive(Deserialize)]
+struct ApiCheckRun {
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ApiUser {
+    login: String,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +243,8 @@ struct ApiRef {
 #[derive(Deserialize)]
 struct ApiHead {
     sha: String,
+    #[serde(rename = "ref", default)]
+    name: String,
     /// head のブランチがあるリポジトリ。fork が消えていると `null`。
     #[serde(default)]
     repo: Option<ApiRepo>,
@@ -250,6 +389,9 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
         url: pr.html_url,
         base: pr.base.name,
         head_sha: pr.head.sha,
+        head_branch: pr.head.name,
+        author: pr.user.map(|u| u.login).unwrap_or_default(),
+        auto_merge: pr.auto_merge.is_some_and(|v| !v.is_null()),
         labels: pr.labels.into_iter().map(|l| l.name).collect(),
         merge_sha: pr.merge_commit_sha.filter(|_| state == PrState::Merged),
         body: pr.body.unwrap_or_default(),
@@ -257,6 +399,58 @@ fn queue_pr(pr: ApiPr, repo: &RepoRef) -> QueuePr {
 }
 
 impl MergeQueueGitHub for GitHubMergeQueue {
+    fn file_paths(&self, repo: &RepoRef, sha: &str) -> Result<Vec<String>, SourceError> {
+        let tree: ApiTree = self.read(
+            repo,
+            &format!("{}/git/trees/{sha}?recursive=1", repo_path(repo)),
+        )?;
+        Ok(tree
+            .tree
+            .into_iter()
+            .filter(|entry| entry.kind == "blob")
+            .map(|entry| entry.path)
+            .collect())
+    }
+
+    fn file_text(
+        &self,
+        repo: &RepoRef,
+        path: &str,
+        sha: &str,
+    ) -> Result<Option<String>, SourceError> {
+        let api = format!(
+            "{}/contents/{}?ref={sha}",
+            repo_path(repo),
+            encode_path(path)
+        );
+        let output = self.run(
+            repo,
+            &["api", &api, "-H", "Accept: application/vnd.github.raw"],
+        )?;
+        if output.code == Some(0) {
+            return Ok(Some(output.stdout));
+        }
+        if http_status(&output.stderr) == Some(404) {
+            return Ok(None);
+        }
+        if output.stderr.contains("HTTP 401") || output.stderr.contains("gh auth login") {
+            return Err(SourceError::Unauthorized(format!(
+                "gh api {api}: {}",
+                stderr_excerpt(&output)
+            )));
+        }
+        Err(SourceError::Failed(format!(
+            "gh api {api}: {}",
+            stderr_excerpt(&output)
+        )))
+    }
+
+    fn issue_body(&self, repo: &RepoRef, number: u32) -> Result<String, SourceError> {
+        let issue: ApiIssueBody =
+            self.read(repo, &format!("{}/issues/{number}", repo_path(repo)))?;
+        Ok(issue.body.unwrap_or_default())
+    }
+
     fn pr(&self, repo: &RepoRef, number: u32) -> Result<QueuePr, SourceError> {
         let pr: ApiPr = self.read(repo, &format!("{}/pulls/{number}", repo_path(repo)))?;
         Ok(queue_pr(pr, repo))
@@ -378,6 +572,94 @@ impl MergeQueueGitHub for GitHubMergeQueue {
             .iter()
             .any(|e| e.event == "labeled" && e.label.as_ref().is_some_and(|l| l.name == label)))
     }
+
+    fn branch(&self, repo: &RepoRef, number: u32) -> Result<PrBranch, SourceError> {
+        let pr: ApiPr = self.read(repo, &format!("{}/pulls/{number}", repo_path(repo)))?;
+        Ok(PrBranch {
+            state: BranchState::parse(pr.mergeable_state.as_deref()),
+            head_sha: pr.head.sha,
+        })
+    }
+
+    fn checks(&self, repo: &RepoRef, sha: &str) -> Result<ChecksSummary, SourceError> {
+        // 100件を超えるチェックはまれなので、1ページ目だけを見る。
+        let runs: ApiCheckRuns = self.read(
+            repo,
+            &format!("{}/commits/{sha}/check-runs?per_page=100", repo_path(repo)),
+        )?;
+        Ok(runs
+            .check_runs
+            .iter()
+            .fold(ChecksSummary::default(), |summary, run| ChecksSummary {
+                running: summary.running || run.status != "completed",
+                failed: summary.failed
+                    || matches!(
+                        run.conclusion.as_deref(),
+                        Some(
+                            "failure"
+                                | "timed_out"
+                                | "cancelled"
+                                | "startup_failure"
+                                | "action_required"
+                        )
+                    ),
+            }))
+    }
+
+    fn update_branch(
+        &self,
+        repo: &RepoRef,
+        number: u32,
+        expected_head_sha: &str,
+    ) -> Result<(), SourceError> {
+        let path = format!("{}/pulls/{number}/update-branch", repo_path(repo));
+        let expected = format!("expected_head_sha={expected_head_sha}");
+        self.call::<serde_json::Value>(repo, &["-X", "PUT", &path, "-f", &expected])?
+            .map(|_| ())
+            .map_err(|failure| SourceError::Failed(format!("gh api {path}: {}", failure.message)))
+    }
+
+    fn set_auto_merge(&self, repo: &RepoRef, number: u32, on: bool) -> Result<(), SourceError> {
+        let path = format!("{}/pulls/{number}", repo_path(repo));
+        let pr: ApiPr = self.read(repo, &path)?;
+        if pr.node_id.is_empty() {
+            return Err(SourceError::Failed(format!(
+                "gh api {path}: node_id がない"
+            )));
+        }
+        let (mutation, query) = match on {
+            true => (
+                "enablePullRequestAutoMerge",
+                "query=mutation($id: ID!) { enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: SQUASH}) { pullRequest { number } } }",
+            ),
+            false => (
+                "disablePullRequestAutoMerge",
+                "query=mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { pullRequest { number } } }",
+            ),
+        };
+        let id = format!("id={}", pr.node_id);
+        let what = if on {
+            "付けられない"
+        } else {
+            "外せない"
+        };
+        let reply: serde_json::Value = self
+            .call(repo, &["graphql", "-f", query, "-f", &id])?
+            .map_err(|failure| {
+                SourceError::Failed(format!(
+                    "#{number} の自動マージを{what}: {}",
+                    failure.message
+                ))
+            })?;
+        if reply["data"][mutation]["pullRequest"]["number"] == number {
+            Ok(())
+        } else {
+            Err(SourceError::Failed(format!(
+                "#{number} の自動マージを{what}: {}",
+                reply["errors"]
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -441,12 +723,15 @@ mod tests {
     fn reads_a_draft_pr() {
         let (github, script) = queue(vec![ok(
             r#"{"number":7,"title":"t","html_url":"u","state":"open","draft":true,"merged":false,
-                "base":{"ref":"develop"},"head":{"sha":"abc"}}"#,
+                "base":{"ref":"develop"},"head":{"sha":"abc","ref":"feature/x"},
+                "user":{"login":"sorairodesk"}}"#,
         )]);
         let pr = github.pr(&repo(), 7).unwrap();
         assert_eq!(pr.state, PrState::Draft);
         assert_eq!(pr.base, "develop");
         assert_eq!(pr.head_sha, "abc");
+        assert_eq!(pr.head_branch, "feature/x");
+        assert_eq!(pr.author, "sorairodesk");
         assert_eq!(
             script.calls.lock().unwrap()[0],
             ["api", "repos/example/project-deck/pulls/7"]
@@ -475,6 +760,87 @@ mod tests {
                 "repos/example/project-deck/pulls?state=open&base=develop&per_page=100"
             ]
         );
+    }
+
+    #[test]
+    fn reads_auto_merge_the_branch_state_and_checks_and_updates_a_branch() {
+        let (github, script) = queue(vec![
+            ok(r#"[
+                {"number":1,"title":"a","html_url":"u1","state":"open","draft":false,
+                 "base":{"ref":"develop"},"head":{"sha":"h1","repo":{"full_name":"example/project-deck"}},
+                 "auto_merge":{"merge_method":"squash"}},
+                {"number":2,"title":"b","html_url":"u2","state":"open","draft":false,
+                 "base":{"ref":"develop"},"head":{"sha":"h2","repo":{"full_name":"example/project-deck"}},
+                 "auto_merge":null}
+            ]"#),
+            ok(
+                r#"{"number":1,"title":"a","html_url":"u1","state":"open","draft":false,
+                "base":{"ref":"develop"},"head":{"sha":"h1"},"mergeable_state":"behind"}"#,
+            ),
+            ok(r#"{"check_runs":[
+                {"status":"completed","conclusion":"success"},
+                {"status":"in_progress","conclusion":null},
+                {"status":"completed","conclusion":"timed_out"}
+            ]}"#),
+            ok(r#"{"message":"Updating pull request branch.","url":"u"}"#),
+            fail("gh: expected head sha didn't match current head ref. (HTTP 422)"),
+        ]);
+        let prs = github.open_prs(&repo(), "develop").unwrap();
+        let auto: Vec<_> = prs.iter().map(|p| (p.number, p.auto_merge)).collect();
+        assert_eq!(auto, [(1, true), (2, false)]);
+        assert_eq!(
+            github.branch(&repo(), 1).unwrap(),
+            PrBranch {
+                state: BranchState::Behind,
+                head_sha: "h1".into()
+            }
+        );
+        assert_eq!(
+            github.checks(&repo(), "h1").unwrap(),
+            ChecksSummary {
+                running: true,
+                failed: true
+            }
+        );
+        github.update_branch(&repo(), 1, "h1").unwrap();
+        assert!(github.update_branch(&repo(), 1, "h0").is_err());
+        let calls = script.calls.lock().unwrap();
+        assert_eq!(calls[1], ["api", "repos/example/project-deck/pulls/1"]);
+        assert_eq!(
+            calls[2],
+            [
+                "api",
+                "repos/example/project-deck/commits/h1/check-runs?per_page=100"
+            ]
+        );
+        assert_eq!(
+            calls[3],
+            [
+                "api",
+                "-X",
+                "PUT",
+                "repos/example/project-deck/pulls/1/update-branch",
+                "-f",
+                "expected_head_sha=h1"
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_the_mergeable_states() {
+        for (state, expected) in [
+            (Some("behind"), BranchState::Behind),
+            (Some("clean"), BranchState::Mergeable),
+            (Some("unstable"), BranchState::Mergeable),
+            (Some("has_hooks"), BranchState::Mergeable),
+            (Some("blocked"), BranchState::Blocked),
+            (Some("dirty"), BranchState::Conflicted),
+            (Some("unknown"), BranchState::Unknown),
+            (Some("draft"), BranchState::Unknown),
+            (None, BranchState::Unknown),
+        ] {
+            assert_eq!(BranchState::parse(state), expected, "{state:?}");
+        }
     }
 
     #[test]
@@ -539,6 +905,64 @@ mod tests {
         assert_eq!(calls[1][1], "graphql");
         assert!(calls[1].contains(&"id=PR_x".to_string()));
         assert!(github.mark_ready(&repo(), 7).is_err());
+    }
+
+    #[test]
+    fn turns_auto_merge_on_and_off_with_graphql() {
+        let pr = r#"{"number":7,"node_id":"PR_x","title":"t","html_url":"u","state":"open","draft":false,
+            "base":{"ref":"develop"},"head":{"sha":"abc"}}"#;
+        let (github, script) = queue(vec![
+            ok(pr),
+            ok(r#"{"data":{"disablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
+            ok(pr),
+            ok(r#"{"data":{"enablePullRequestAutoMerge":{"pullRequest":{"number":7}}}}"#),
+            ok(pr),
+            ok(r#"{"data":null,"errors":[{"message":"no"}]}"#),
+        ]);
+        github.set_auto_merge(&repo(), 7, false).unwrap();
+        github.set_auto_merge(&repo(), 7, true).unwrap();
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls[1].join(" ").contains("disablePullRequestAutoMerge"));
+        assert!(calls[3].join(" ").contains("mergeMethod: SQUASH"));
+        assert!(github.set_auto_merge(&repo(), 7, true).is_err());
+    }
+
+    #[test]
+    fn lists_the_files_of_a_commit_and_reads_one() {
+        let tree = r#"{"tree":[{"path":"crates","type":"tree"},
+            {"path":"crates/a/src/lib.rs","type":"blob"}],"truncated":false}"#;
+        let (github, script) = queue(vec![
+            ok(tree),
+            ok("fn a() {}\n"),
+            fail("gh: Not Found (HTTP 404)"),
+        ]);
+        assert_eq!(
+            github.file_paths(&repo(), "abc").unwrap(),
+            vec!["crates/a/src/lib.rs".to_string()]
+        );
+        assert_eq!(
+            github
+                .file_text(&repo(), "crates/a/src/lib.rs", "abc")
+                .unwrap()
+                .as_deref(),
+            Some("fn a() {}\n")
+        );
+        assert_eq!(
+            github.file_text(&repo(), "docs/日本.md", "abc").unwrap(),
+            None
+        );
+        let calls = script.calls.lock().unwrap().clone();
+        assert!(calls[0].join(" ").contains("git/trees/abc?recursive=1"));
+        assert!(
+            calls[1]
+                .join(" ")
+                .contains("contents/crates/a/src/lib.rs?ref=abc")
+        );
+        assert!(
+            calls[2]
+                .join(" ")
+                .contains("contents/docs/%E6%97%A5%E6%9C%AC.md?ref=abc")
+        );
     }
 
     #[test]

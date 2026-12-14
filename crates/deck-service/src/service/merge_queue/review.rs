@@ -47,6 +47,12 @@ type JobKey = (String, u32, String);
 struct Outcome {
     verdict: PrVerdict,
     print: Option<u64>,
+    /// 変えたファイルとテストの対応表（[`super::test_map`]）。作らなかったときは `None`。
+    tests: Option<String>,
+    /// レビュー担当（モデルと指示の版、足した AI の構成）。担当を呼んだときだけ（#249）。
+    reviewer: Option<String>,
+    /// 差分の変えた行だけの指紋（[`super::prechecks::diff_print`]）。差分を読めたときだけ（#249）。
+    diff: Option<String>,
 }
 
 enum Slot {
@@ -107,6 +113,8 @@ fn run_review(
     repo: &RepoRef,
     pr: &QueuePr,
     passed: Option<u64>,
+    (guide_files, who): (Vec<std::path::PathBuf>, String),
+    issues: Vec<u32>,
 ) -> Result<Outcome, String> {
     if pr.from_fork {
         // 公開のリポジトリでは誰でも fork から PR を出せる。本文や差分に指示を書いて自動の merge まで
@@ -115,22 +123,52 @@ fn run_review(
             verdict: PrVerdict {
                 pass: false,
                 reason: FORK_REASON.into(),
+                test_ideas: None,
+                kind: None,
             },
             print: None,
+            tests: None,
+            reviewer: None,
+            diff: None,
         });
     }
     let material = github
         .review_material(repo, pr.number)
         .map_err(|error| error.to_string())?;
+    if material.from_fork {
+        return Ok(Outcome {
+            verdict: PrVerdict {
+                pass: false,
+                reason: FORK_REASON.into(),
+                test_ideas: None,
+                kind: None,
+            },
+            print: None,
+            tests: None,
+            reviewer: None,
+            diff: None,
+        });
+    }
+    // 差分を読めたら、変えたファイルとテストの対応表を作る（判断には使わず、記録に足すだけ。#251）。
+    let tests = material
+        .diff
+        .as_deref()
+        .and_then(|diff| super::test_map::table(github, repo, &pr.head_sha, diff));
+    let diff_print = material.diff.as_deref().map(super::prechecks::diff_print);
     let done = |pass: bool, reason: String, print: Option<u64>| {
         Ok(Outcome {
-            verdict: PrVerdict { pass, reason },
+            verdict: PrVerdict {
+                pass,
+                reason,
+                test_ideas: None,
+                kind: None,
+            },
             print,
+            tests: tests.clone(),
+            reviewer: None,
+            diff: diff_print.clone(),
         })
     };
-    if material.from_fork {
-        return done(false, FORK_REASON.into(), None);
-    }
     let too_large =
         |what: String| format!("{what}ので、読まずに止めた。人が見てキューに入れてください");
     let diff = match material.diff {
@@ -154,6 +192,11 @@ fn run_review(
     if let Some(reason) = super::prechecks::decline_reason(&pr.title, &material.body, &diff) {
         return done(false, reason, None);
     }
+    // 作業の Issue に書いた完了の条件の結果が本文にそろっていなければ、AI を呼ばずに差し戻す（#146）。
+    let checks = super::done_checks::of_issues(github, repo, &issues);
+    if let Some(reason) = super::done_checks::decline_reason(&checks, &material.body) {
+        return done(false, reason, None);
+    }
     let print = super::prechecks::change_print(&pr.title, &material.body, &diff);
     if passed == Some(print) {
         let reason = "変えた行と題・本文が前に通した head と同じ（develop の取り込みだけ）なので、\
@@ -167,6 +210,8 @@ fn run_review(
         body: material.body,
         draft: pr.state == PrState::Draft,
         diff,
+        guide_files,
+        tests: tests.clone(),
     };
     let verdict = reviewer
         .review(&request)
@@ -174,6 +219,9 @@ fn run_review(
     Ok(Outcome {
         verdict,
         print: Some(print),
+        tests,
+        reviewer: Some(who),
+        diff: diff_print,
     })
 }
 
@@ -261,15 +309,46 @@ impl MergeQueue {
         true
     }
 
-    fn start_review(&self, config: &QueueRepo, pr: &QueuePr) -> bool {
+    /// `guide` は企画のレビューの決まり（[`Service::review_guide`]）。始めたときだけ、使った AI の構成の
+    /// commit をログに残す。
+    fn start_review(
+        &self,
+        config: &QueueRepo,
+        pr: &QueuePr,
+        guide: crate::ResolvedReview,
+        issues: Vec<u32>,
+    ) -> bool {
         let name = repo_key(&config.repo);
         let passed = self.jobs().passed.get(&(name.clone(), pr.number)).copied();
         let key = (name, pr.number, pr.head_sha.clone());
         let (github, reviewer) = (self.github.clone(), self.reviewer.clone());
         let (repo, pr) = (config.repo.clone(), pr.clone());
-        self.spawn(key, config.review_parallel.max(1), move || {
-            run_review(&*github, &*reviewer, &repo, &pr, passed)
-        })
+        let crate::ResolvedReview { files, used } = guide;
+        let number = pr.number;
+        let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
+        let who = match names.is_empty() {
+            true => reviewer.name(),
+            false => format!("{}・構成 {}", reviewer.name(), names.join(", ")),
+        };
+        let started = self.spawn(key, config.review_parallel.max(1), move || {
+            run_review(
+                &*github,
+                &*reviewer,
+                &repo,
+                &pr,
+                passed,
+                (files, who),
+                issues,
+            )
+        });
+        if started && !names.is_empty() {
+            eprintln!(
+                "deck-service: {} の #{number} のレビューに AI の構成 {} の決まりを足す",
+                repo_key(&config.repo),
+                names.join(", ")
+            );
+        }
+        started
     }
 
     /// 通した head の変更の指紋を覚える。
@@ -388,6 +467,27 @@ impl Service {
     ///
     /// 同じ PR を同じ head でキューに入れたことがあれば（利用者が外した件、CI が落ちた件も）入れないので、
     /// 新しい push があるまで戻らない。
+    /// PR の作業の Issue（同じリポジトリのもの）。作業の Issue と、PR が入っている Track につないだ Issue。
+    fn pr_issues(&self, config: &QueueRepo, pr: &QueuePr) -> Result<Vec<u32>, QueueError> {
+        let state = lock(&self.inner).store.state()?;
+        let item = GitHubItem::new(config.repo.clone(), IssueNumber(pr.number));
+        let mut issues: Vec<u32> = super::notices::works_of_pr(&state, &item)
+            .map(|w| w.issue.0)
+            .collect();
+        if let Some(track) = super::notices::track_of(&state, &item) {
+            for link in &track.links {
+                if let deck_api::TrackItem::Issue(issue) = &link.item
+                    && super::notices::same_repo(issue.repo(), &config.repo)
+                {
+                    issues.push(issue.number().0);
+                }
+            }
+        }
+        issues.sort_unstable();
+        issues.dedup();
+        Ok(issues)
+    }
+
     pub(super) fn advance_reviews(
         &self,
         queue: &MergeQueue,
@@ -399,8 +499,19 @@ impl Service {
         let now = self.clock.now();
         if config.agent_review {
             self.close_stale_reviews(config, &open, now)?;
+            self.close_findings(config, &open, now);
         }
-        for pr in &open {
+        // 外部 PR（Deck の作業セッションのブランチから出ていない PR。[`super::gate`]）はレビュー担当に
+        // 読ませず、自動でも入れない。取り込むかは利用者がカードから決める。
+        let state = lock(&self.inner).store.state()?;
+        let mut ours: Vec<&QueuePr> = open
+            .iter()
+            .filter(|pr| (queue.pr_gate)(&state, &config.repo, pr).is_ok())
+            .collect();
+        drop(state);
+        // `merge:priority` の PR を先に読み、先に入れる（#93）。
+        ours.sort_by_key(|pr| super::rules::queue_order(pr));
+        for pr in ours {
             let draft = pr.state == PrState::Draft;
             let readable =
                 pr.state == PrState::Open || (draft && config.agent_review && config.review_drafts);
@@ -416,7 +527,8 @@ impl Service {
                 .iter()
                 .any(|e| e.pr == item && e.head_sha == pr.head_sha && !legacy_declined(e));
             if !config.agent_review {
-                if !queued_before {
+                // レビューを挟まないときも、作者の「まだ入れない」（`hold`・`WIP:`）は守る（#93）。
+                if !queued_before && super::rules::declared_hold(pr).is_none() {
                     let message =
                         "Draft でない PR なので、自動でキューに入れた（CI はキューが待つ）";
                     self.auto_add(config, &item, pr, message.into())?;
@@ -440,7 +552,8 @@ impl Service {
                     if draft && !queue.draft_is_quiet(&config.repo, pr, now, writers_idle) {
                         continue;
                     }
-                    if queue.start_review(config, pr) {
+                    let issues = self.pr_issues(config, pr)?;
+                    if queue.start_review(config, pr, self.review_guide(&config.project), issues) {
                         let review = PrReview {
                             id: review_id(now, &item, &pr.head_sha),
                             project: config.project.clone(),
@@ -470,6 +583,33 @@ impl Service {
         Ok(())
     }
 
+    /// 企画のレビューの決まり：AI の構成（`agent_repos` の `skills` の `review`）の今の `current` の、
+    /// skill の本文のファイル。用意がなければ空（組み込みの指示だけで読む）。
+    /// 独立レビューの指示の後ろに足すもの：AI の構成の決まり（設定の `skills` の `review`）と、企画が
+    /// 選んだハーネスの `review.append`。ハーネスを読めないときは、組み込みと設定の決まりだけで
+    /// レビューを続ける（マージキューを止めない。作業セッションはその企画では始まらない）。
+    fn review_guide(&self, project: &ProjectId) -> crate::ResolvedReview {
+        let mut guide = self
+            .agent_plugins
+            .get()
+            .map(|plugins| plugins.resolve_review(&project.0))
+            .unwrap_or_default();
+        match self.project_harness(project) {
+            Ok(Some(harness)) => {
+                if let Some(append) = harness.harness.review_append {
+                    guide.files.push(append);
+                    guide.used.push(harness.used);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "deck-service: レビューにハーネスの決まりを足さない: {}",
+                error.message
+            ),
+        }
+        guide
+    }
+
     /// 記録が途中の件を1つ進める。
     fn step_review(
         &self,
@@ -486,7 +626,10 @@ impl Service {
             match queue.take(&key, now) {
                 Taken::Busy => return Ok(()),
                 Taken::Idle => {
-                    if queue.start_review(config, pr) && queue.review_inline {
+                    let issues = self.pr_issues(config, pr)?;
+                    if queue.start_review(config, pr, self.review_guide(&config.project), issues)
+                        && queue.review_inline
+                    {
                         return self.step_review(queue, config, open, pr, review, now);
                     }
                     return Ok(());
@@ -504,9 +647,37 @@ impl Service {
                     self.save_review(&review)?;
                     return Ok(());
                 }
-                Taken::Done(Ok(Outcome { verdict, print })) => {
+                Taken::Done(Ok(Outcome {
+                    verdict,
+                    print,
+                    tests,
+                    reviewer,
+                    diff,
+                })) => {
                     review.updated_at = now;
-                    review.review = Some(verdict.reason);
+                    // 指摘ごとの当たり外れを残す（#249）。
+                    self.note_review_finding(
+                        super::review_findings::Judged {
+                            review: &review,
+                            reviewer: reviewer.as_deref(),
+                            verdict: &verdict,
+                            diff: diff.as_deref(),
+                        },
+                        now,
+                    );
+                    // テストの案は、対応が見つからない本体のファイルがあるときだけ使う（#251）。
+                    let ideas = verdict
+                        .test_ideas
+                        .filter(|_| tests.as_deref().is_some_and(super::test_map::has_missing));
+                    review.review = Some(match (&tests, &ideas) {
+                        (Some(table), Some(ideas)) => format!(
+                            "{}\n\n{table}\n\n{}\n{ideas}",
+                            verdict.reason,
+                            super::test_ideas::SECTION
+                        ),
+                        (Some(table), None) => format!("{}\n\n{table}", verdict.reason),
+                        (None, _) => verdict.reason,
+                    });
                     if !verdict.pass {
                         review.state = PrReviewState::Declined;
                         review.message = Some("差し戻した。新しい push があれば読み直す".into());
@@ -520,6 +691,9 @@ impl Service {
                     review.message =
                         Some("レビューを通した。決まりでキューに入れるかを確かめている".into());
                     self.save_review(&review)?;
+                    if let Some(ideas) = ideas {
+                        self.ask_test_ideas(queue, config, pr, &ideas, now);
+                    }
                 }
             }
         }

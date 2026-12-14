@@ -565,6 +565,7 @@ mod tests {
         client
             .responses
             .push_back(Err(ClientError::Api(deck_api::ApiError {
+                hint: None,
                 kind: ApiErrorKind::Conflict,
                 message: "閉じています".into(),
             })));

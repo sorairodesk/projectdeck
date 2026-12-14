@@ -4,7 +4,8 @@
 //!
 //! - 看板にない開いた Issue は看板に足す。Track につないでいれば Track の列、ほかは Idea（候補）。
 //!   「見送り」ラベルの Issue は足さない（Deck には「見送り」の列がない）。
-//! - 看板にある項目の列は変えない。列を書く待ちが残っている項目にも触らない。
+//! - 看板にある項目の列は変えない（違えば `fetch_boards` が Deck の値で書き直す）。列を書く待ちが
+//!   残っている項目にも触らない。ただし諦めた待ちは、[`super::retry_given_up`] で積み直す。
 //! - GitHub Projects の取得が成功したあとだけ行う（看板にあるかを古い値で決めない）。
 //!   `github_projects_write` が `false` なら何もしない。
 
@@ -15,8 +16,8 @@ use deck_store::{BoardMove, BoardRef, StoreError, StoreWrite, StoredState};
 
 use super::super::{Service, lock};
 
-/// 見送りの判断を表す Issue のラベル。
-pub(crate) const DECLINED_LABEL: &str = "見送り";
+/// 見送りの判断を表す Issue のラベル（deck-api と共有する）。
+pub(crate) use deck_api::IDEA_DECLINED_LABEL as DECLINED_LABEL;
 
 fn has_label(work: &WorkSummary, name: &str) -> bool {
     work.tags.iter().any(|tag| tag.0 == name)
@@ -25,7 +26,7 @@ fn has_label(work: &WorkSummary, name: &str) -> bool {
 /// 今の記録から、看板に足す項目と列を決める。
 ///
 /// `on_board` は看板にある項目と Status（空か読めない名前は `None`）、`pending` は列を書く待ちが
-/// 残っている項目。
+/// 残っている項目（積み直す時期の来た、諦めた待ちを除く）。
 pub(super) fn plan(
     state: &StoredState,
     boards: &HashMap<ProjectId, BoardRef>,
@@ -59,14 +60,19 @@ pub(super) fn plan(
             if on_board.contains_key(&key) || pending.contains(&key) {
                 continue;
             }
-            let column = tracks
+            let track = tracks
                 .iter()
-                .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item)))
-                .map_or(Column::Idea, |t| t.column);
+                .find(|t| t.links.iter().any(|l| l.item.github() == Some(&item)));
+            // 外の人が書いた Issue は、利用者が取り込むまで看板の Idea に載せない（#319）。
+            if track.is_none() && work.outside_author.is_some() {
+                continue;
+            }
+            let column = track.map_or(Column::Idea, |t| t.column);
             moves.push(BoardMove {
                 board: board.clone(),
                 item,
                 column,
+                label: None,
             });
         }
     }
@@ -92,13 +98,26 @@ impl Service {
             .into_iter()
             .map(|row| ((row.board, row.item), row.status))
             .collect();
-        let pending: HashSet<(BoardRef, GitHubItem)> = inner
-            .store
-            .outbox()?
+        let outbox = inner.store.outbox()?;
+        let (due, waiting): (Vec<_>, Vec<_>) = outbox
+            .into_iter()
+            .partition(|entry| super::retry_given_up(entry, now));
+        let pending: HashSet<(BoardRef, GitHubItem)> = waiting
             .into_iter()
             .map(|entry| (entry.board, entry.item))
             .collect();
         let moves = plan(&state, &self.boards, &on_board, &pending);
+        // 看板にない項目の諦めた待ちで、もう足さないもの（閉じた、見送りにした）は消す。看板にある
+        // 項目の諦めた待ちは、`fetch_boards` が扱う。
+        for entry in due {
+            let key = (entry.board.clone(), entry.item.clone());
+            let planned = moves
+                .iter()
+                .any(|m| m.board == entry.board && m.item == entry.item);
+            if !on_board.contains_key(&key) && !planned {
+                inner.store.finish_outbox(&entry)?;
+            }
+        }
         if moves.is_empty() {
             return Ok(());
         }

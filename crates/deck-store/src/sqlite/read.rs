@@ -1,13 +1,16 @@
 //! 表から API の型を組み立てる。
 
+use std::collections::HashMap;
+
 use deck_api::{
     AgentSession, AgentSettings, AllowAnswer, AttachmentBlock, AttentionAnswer, AttentionId,
     AttentionItem, AttentionResolved, AutoStart, AutoStarted, BindingTarget, BlockId, ChannelRef,
     ChoiceAnswer, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer, DismissAnswer, DocItem,
-    DotApproval, ExternalSession, HostId, IdeaIssueSetting, IssueNumber, MergeQueueEntry,
-    MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership, PermissionRequest, PostDraft,
-    PrRef, PrReview, ProgressReport, ProjectId, ProjectKind, ProjectSummary, RepoRef, ReportId,
-    ReportLink, ReportMedia, Rev, SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag,
+    DotApproval, ExternalSession, HostId, IdeaIssueSetting, IdeaTriage, IssueNumber,
+    MergeQueueEntry, MessageRef, NewThread, OmittedBlock, OwnedProcess, Ownership,
+    PermissionRequest, PostDraft, PrOrigin, PrRef, PrReview, ProgressReport, ProjectId,
+    ProjectKind, ProjectSummary, RepoRef, ReportId, ReportLink, ReportMedia, RestartHandling, Rev,
+    ReversalPlan, Reversibility, SessionId, SessionObservation, SettingsTarget, SourceStatus, Tag,
     TextAnswer, TextBlock, ThreadAnchor, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
     ThreadPostId, ThreadSession, TimelineEntry, ToolResultBlock, ToolUseBlock, Track, TrackId,
     TrackItem, TrackLink, Truncation, TurnFinished, TurnId, Usage, WorkBinding, WorkRef,
@@ -157,6 +160,27 @@ pub(super) fn project(c: &Connection, rev: Rev) -> Result<ProjectSummary, StoreE
     )
 }
 
+/// 作業の PR の出どころ。3つの列がそろっているときだけ持つ（前の版が書いた行は NULL）。
+fn pr_origin(row: &Row<'_>) -> rusqlite::Result<Option<PrOrigin>> {
+    let author: Option<String> = row.get("pr_author")?;
+    let head_branch: Option<String> = row.get("pr_head_branch")?;
+    let cross_repository: Option<bool> = row.get("pr_cross_repo")?;
+    Ok(match (author, head_branch, cross_repository) {
+        (Some(author), Some(head_branch), Some(cross_repository)) => Some(PrOrigin {
+            author,
+            head_branch,
+            cross_repository,
+        }),
+        _ => None,
+    })
+}
+
+/// 作業の精査と保留（JSON）。読めない形（あとの版が形を変えたなど）は、次の取得で埋まるので無しにする。
+fn triage(row: &Row<'_>) -> rusqlite::Result<Option<IdeaTriage>> {
+    let text: Option<String> = row.get("triage")?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
 pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> {
     let tags = tags(
         c,
@@ -175,10 +199,13 @@ pub(super) fn work(c: &Connection, rev: Rev) -> Result<WorkSummary, StoreError> 
                     state: parse(row.get("pr_state")?)?,
                     head_sha: row.get("pr_head_sha")?,
                     ci: parse_opt(row.get("pr_ci")?)?,
+                    origin: pr_origin(row)?,
                 }),
                 None => None,
             };
             Ok(WorkSummary {
+                outside_author: row.get("outside_author")?,
+                triage: triage(row)?,
                 work: WorkRef {
                     project: ProjectId(row.get("project")?),
                     repo: RepoRef {
@@ -273,6 +300,7 @@ pub(super) fn track(c: &Connection, rev: Rev) -> Result<Track, StoreError> {
                 after,
                 auto_start,
                 lanes,
+                model: row.get("model")?,
             })
         },
     )
@@ -290,6 +318,13 @@ fn observation(row: &Row<'_>) -> Result<Option<SessionObservation>, StoreError> 
 
 /// 出来事の時点のセッション。
 pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError> {
+    let mut session = session_version(c, rev)?;
+    session.restart_handling = restart_handling(c, &session.id, rev)?;
+    Ok(session)
+}
+
+/// セッションの版 `rev` の列だけ（再起動のあとの扱いは埋めない）。
+fn session_version(c: &Connection, rev: Rev) -> Result<AgentSession, StoreError> {
     one(
         c,
         "SELECT * FROM session_versions WHERE rev = ?1",
@@ -320,9 +355,79 @@ pub(super) fn session(c: &Connection, rev: Rev) -> Result<AgentSession, StoreErr
                 usage: read_usage(row)?,
                 context_tokens: row.get("context_tokens")?,
                 last_message_preview: row.get("last_message_preview")?,
+                started_at: None,
+                restart_handling: None,
             })
         },
     )
+}
+
+/// `session` の版 `rev` の時点で、いちばん新しい再起動のあとの扱い（#491）。知らない扱い（後の版が
+/// 足したもの）は、状態全体を読めなくせず、扱いなしとして読む。
+pub(super) fn restart_handling(
+    c: &Connection,
+    session: &SessionId,
+    rev: Rev,
+) -> Result<Option<RestartHandling>, StoreError> {
+    let row = c
+        .prepare_cached(
+            "SELECT at, action, reason FROM session_restart_handlings
+             WHERE session = ?1 AND rev <= ?2 ORDER BY rev DESC LIMIT 1",
+        )?
+        .query_row((session.0.as_str(), rev.0), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?;
+    row.map(|(at, action, reason)| handling_of(at, action, reason))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn handling_of(
+    at: i64,
+    action: String,
+    reason: String,
+) -> Result<Option<RestartHandling>, StoreError> {
+    let Some(action) = parse_known(Some(action)) else {
+        return Ok(None);
+    };
+    Ok(Some(RestartHandling {
+        at: time(at)?,
+        action,
+        reason,
+    }))
+}
+
+/// セッションごとのいちばん新しい再起動のあとの扱い。今の状態を読むときに、セッションごとに問い合わせず
+/// 1回で読む（今の版より後の行はないので、版で絞らない）。
+fn latest_restart_handlings(
+    c: &Connection,
+) -> Result<HashMap<SessionId, RestartHandling>, StoreError> {
+    let rows = many(
+        c,
+        "SELECT h.session, h.at, h.action, h.reason FROM session_restart_handlings h
+         WHERE h.rev = (SELECT max(rev) FROM session_restart_handlings WHERE session = h.session)",
+        [],
+        |row| {
+            Ok((
+                SessionId(row.get(0)?),
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        },
+    )?;
+    let mut latest = HashMap::new();
+    for (session, at, action, reason) in rows {
+        if let Some(handling) = handling_of(at, action, reason)? {
+            latest.insert(session, handling);
+        }
+    }
+    Ok(latest)
 }
 
 /// 今のセッション。観測の時刻は `observe` で書き換えた値にする。
@@ -333,11 +438,13 @@ pub(super) fn current_sessions(c: &Connection) -> Result<Vec<AgentSession>, Stor
         [],
         |row| Ok((Rev(row.get("rev")?), observation(row)?)),
     )?;
+    let mut handlings = latest_restart_handlings(c)?;
     current
         .into_iter()
         .map(|(rev, observed)| {
-            let mut session = session(c, rev)?;
+            let mut session = session_version(c, rev)?;
             session.observed = observed;
+            session.restart_handling = handlings.remove(&session.id);
             Ok(session)
         })
         .collect()
@@ -650,21 +757,38 @@ fn turn(c: &Connection, rev: Rev) -> Result<TurnFinished, StoreError> {
         c,
         "SELECT * FROM turns_finished WHERE rev = ?1",
         [rev.0],
-        |row| {
-            Ok(TurnFinished {
-                session: SessionId(row.get("session")?),
-                turn_id: row.get::<_, Option<String>>("turn_id")?.map(TurnId),
-                is_error: row.get("is_error")?,
-                stop_reason: row.get("stop_reason")?,
-                duration_ms: row.get("duration_ms")?,
-                usage: Usage {
-                    input_tokens: row.get("input_tokens")?,
-                    output_tokens: row.get("output_tokens")?,
-                    cache_read_tokens: row.get("cache_read_tokens")?,
-                    cost_usd: row.get("cost_usd")?,
-                },
-            })
+        read_turn,
+    )
+}
+
+fn read_turn(row: &Row<'_>) -> Result<TurnFinished, StoreError> {
+    Ok(TurnFinished {
+        session: SessionId(row.get("session")?),
+        turn_id: row.get::<_, Option<String>>("turn_id")?.map(TurnId),
+        is_error: row.get("is_error")?,
+        stop_reason: row.get("stop_reason")?,
+        duration_ms: row.get("duration_ms")?,
+        usage: Usage {
+            input_tokens: row.get("input_tokens")?,
+            output_tokens: row.get("output_tokens")?,
+            cache_read_tokens: row.get("cache_read_tokens")?,
+            cost_usd: row.get("cost_usd")?,
         },
+    })
+}
+
+/// [`crate::DeckStore::finished_turns`]。終わった時刻は出来事（`events.at`）から取る。
+pub(super) fn finished_turns(
+    c: &Connection,
+    since: deck_api::Timestamp,
+    until: deck_api::Timestamp,
+) -> Result<Vec<(deck_api::Timestamp, TurnFinished)>, StoreError> {
+    many(
+        c,
+        "SELECT e.at AS finished_at, t.* FROM turns_finished t JOIN events e ON e.rev = t.rev
+         WHERE e.at >= ?1 AND e.at < ?2 ORDER BY t.rev",
+        [since.unix_secs(), until.unix_secs()],
+        |row| Ok((time(row.get("finished_at")?)?, read_turn(row)?)),
     )
 }
 
@@ -780,6 +904,15 @@ fn opened_attention(c: &Connection, rev: Rev) -> Result<AttentionItem, StoreErro
                 // 知らない段階（後の版が足したもの）は、状態全体を読めなくせず、段階なしとして読む。
                 risk: parse_known(row.get("risk")?),
                 by_policy: row.get("by_policy")?,
+                // 知らない値（後の版が足した段階）は、状態全体を読めなくせず、印なしとして読む。
+                reversal: match parse_known::<Reversibility>(row.get("reversibility")?) {
+                    Some(reversibility) => Some(ReversalPlan {
+                        reversibility,
+                        how: row.get("reversal_how")?,
+                        until: time_opt(row.get("reversal_until")?)?,
+                    }),
+                    None => None,
+                },
                 display: None,
             })
         },

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "通知の設定を変える（`POST /v2/notification-settings`）。省いた項目は変えない。",
+  "properties": {
+    "click": {
+      "description": "`http://` か `https://` で始める。空の文字列で、押しても何も開かないようにする。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delay_secs": {
+      "description": "0〜3600。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "detail": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "enabled": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "reset": {
+      "description": "画面で変えた値をすべて消し、設定ファイルの値に戻す。ほかの項目より先に効く。",
+      "type": "boolean"
+    },
+    "server": {
+      "description": "`http://` か `https://` で始める。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "topic": {
+      "description": "英数字と `-`・`_` の1〜64文字。",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "SetNotificationSettingsRequest",
+  "type": "object"
+}

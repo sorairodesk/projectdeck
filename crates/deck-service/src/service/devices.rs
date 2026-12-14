@@ -141,6 +141,7 @@ impl Service {
         match self.devices.find(&id) {
             Some(device) if device.remote.is_some() => Ok(WorkHostChoice::Device(id)),
             Some(device) => Err(ApiError {
+                hint: None,
                 kind: ApiErrorKind::Invalid,
                 message: format!(
                     "{} には SSH の接続先がないので、作業用のセッションを動かせない",
@@ -148,6 +149,7 @@ impl Service {
                 ),
             }),
             None => Err(ApiError {
+                hint: None,
                 kind: ApiErrorKind::Invalid,
                 message: format!(
                     "host の {} は、サービスの PC（{}）でも設定の端末でもない。deck_state の hosts で選べるホストが分かる",
@@ -259,15 +261,17 @@ impl Service {
         };
         let Some(remote) = device.remote_host().filter(|_| role == SessionRole::Work) else {
             return Err(conflict(format!(
-                "{} のセッションは Deck から続けられない",
+                "{} のセッションは Deck から続けられない。新しいセッションで始める",
                 device.name
-            )));
+            ))
+            .with_hint(ApiErrorHint::NewSession));
         };
         if !self.devices.is_available(&device.id) {
             return Err(conflict(format!(
                 "{} の「開発に使える」の印が立っていない",
                 device.name
-            )));
+            ))
+            .with_hint(ApiErrorHint::RetryLater));
         }
         Ok(Some(remote))
     }

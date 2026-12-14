@@ -1,4 +1,4 @@
-//! 「全体の流れ」のタブ。企画をまたぐ出来事を新しい順に並べる。
+//! 「全体の流れ」のタブ。企画をまたぐ出来事を、出す時刻の新しい順に並べる。
 //!
 //! 新しい行はストリームで届くものを足すので、出来事のたびには取り直さない。全体を取り直した
 //! （途中が抜けた）ときだけ取り直し、省通信の間は利用者の操作を待つ。
@@ -13,6 +13,7 @@ use crate::sync::Shared;
 use crate::timeline::Timeline;
 use crate::view::parts::{Notice, NoticeKind};
 use crate::view::time::local_time;
+use crate::view::weekly_review::WeeklyReviewView;
 
 #[component]
 pub fn TimelinePageView(shared: Shared) -> impl IntoView {
@@ -25,6 +26,8 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
     let loading_older = RwSignal::new(false);
     let generation = Memo::new(move |_| live.with(|live| live.generation));
     let saver = Memo::new(move |_| shared.mode.get().mode.is_saver());
+    // 「週の振り返り」を見ているか（#230）。出来事の並びは見えない間も最新に保つ。
+    let weekly = RwSignal::new(false);
 
     let load_first = move || {
         let wanted = live.with_untracked(|live| live.generation);
@@ -104,16 +107,38 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
     });
 
     let behind = move || list.with(Option::is_some) && generation.get() != loaded.get();
-    let entries = move || {
-        list.with(|list| {
-            list.as_ref()
-                .map(|list| list.entries().to_vec())
-                .unwrap_or_default()
-        })
-    };
+    let entries =
+        move || list.with(|list| list.as_ref().map(Timeline::by_time).unwrap_or_default());
 
     view! {
         <h1 class="board-title">"全体の流れ"</h1>
+        <div class="tabs flow-tabs" role="group" aria-label="見せ方">
+            <button
+                type="button"
+                class="tab"
+                class:on=move || !weekly.get()
+                aria-pressed=move || (!weekly.get()).to_string()
+                on:click=move |_| weekly.set(false)
+            >
+                "出来事"
+            </button>
+            <button
+                type="button"
+                class="tab"
+                class:on=move || weekly.get()
+                aria-pressed=move || weekly.get().to_string()
+                on:click=move |_| weekly.set(true)
+            >
+                "週の振り返り"
+            </button>
+        </div>
+        <Show when=move || weekly.get()>
+            <WeeklyReviewView shared=shared />
+        </Show>
+        <div class="flow-events" hidden=move || weekly.get()>
+        <p class="weak flow-about">
+            "すべての企画の出来事を、新しい順に並べます。企画1つの出来事は、看板の「進捗」（時系列の一覧）と「動き」（Track ごとのマップ）で見られます。"
+        </p>
         {move || error.get().map(|error| view! { <Notice kind=NoticeKind::Error>{error}</Notice> })}
         <Show when=move || behind() && saver.get()>
             <Notice kind=NoticeKind::Warn>
@@ -148,6 +173,7 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
                 </button>
             </div>
         </Show>
+        </div>
     }
 }
 
@@ -155,8 +181,21 @@ pub fn TimelinePageView(shared: Shared) -> impl IntoView {
 #[component]
 pub(super) fn TimelineRow(shared: Shared, entry: TimelineEntry) -> impl IntoView {
     let TimelineEntry {
-        at, summary, work, ..
+        at,
+        summary,
+        work,
+        session,
+        ..
     } = entry;
+    // 本文を押したときの行き先。作業の出来事なら作業、会話の出来事なら会話（#346）。
+    let target = work
+        .as_ref()
+        .map(route::work_href)
+        .or_else(|| session.as_ref().map(route::session_href));
+    let body = match target {
+        Some(href) => view! { <a class="thread-name flow-link" href=href>{summary}</a> }.into_any(),
+        None => view! { <span class="thread-name">{summary}</span> }.into_any(),
+    };
     let links = work.map(|work| {
         let project: ProjectId = work.project.clone();
         let name = move || {
@@ -174,7 +213,7 @@ pub(super) fn TimelineRow(shared: Shared, entry: TimelineEntry) -> impl IntoView
     });
     view! {
         <li class="plate">
-            <span class="thread-name">{summary}</span>
+            {body}
             <p class="reading-row">
                 <span class="weak">{local_time(at)}</span>
                 {links}

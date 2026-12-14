@@ -580,6 +580,7 @@ async fn a_track_channel_thread_starts_a_session_and_resumes_it() {
         after: vec![],
         auto_start: None,
         lanes: vec![],
+        model: None,
     };
     store
         .commit(at(T0), vec![DeckEvent::TrackUpdated(track)])
@@ -619,4 +620,65 @@ async fn a_track_channel_thread_starts_a_session_and_resumes_it() {
     let spec = h.launched().pop().unwrap();
     assert_eq!(spec.start, deck_agent::StartFrom::Resume(first.session));
     assert_eq!(h.sent().pop().unwrap().1, "続き");
+}
+
+#[tokio::test]
+async fn keys_in_thread_titles_posts_and_drafts_are_hidden_before_they_are_kept() {
+    // 偽の値は、マージキューの差し戻しに掛からないよう実行時に組み立てる。
+    let token = format!("{}{}", "ghp_", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+    let hidden = "[伏字: GitHub のトークン]";
+    let h = harness();
+    let create = CreateTextThreadRequest {
+        idempotency_key: key("k-secret"),
+        title: format!("題 {token}"),
+        body: format!("GH_TOKEN={token}"),
+        author: None,
+        anchor: None,
+    };
+    let new_thread: NewThread = read(h.post("/v2/projects/p/threads", &create).await).await;
+    assert_eq!(new_thread.title, format!("題 {hidden}"));
+    assert_eq!(new_thread.first_post.body, format!("GH_TOKEN={hidden}"));
+    let thread_id = &new_thread.thread.0;
+
+    let add = AddTextPostRequest {
+        idempotency_key: key("k-secret-2"),
+        body: format!("もう1つ {token}"),
+        author: None,
+    };
+    let post: ThreadPost = read(
+        h.post(&format!("/v2/threads/{thread_id}/posts"), &add)
+            .await,
+    )
+    .await;
+    assert_eq!(post.body, format!("もう1つ {hidden}"));
+
+    // 下書きも伏せて保存する。確かめるときは、元の文でも伏せた文でも通る。
+    let post_id = &post.id.0;
+    let update = UpdateDraftRequest {
+        text: format!("送る文 {token}"),
+    };
+    let drafted: ThreadPost = read(
+        h.put(&format!("/v2/thread-posts/{post_id}/draft"), &update)
+            .await,
+    )
+    .await;
+    assert_eq!(drafted.draft.unwrap().text, format!("送る文 {hidden}"));
+    let confirm = ConfirmDraftRequest {
+        text: format!("送る文 {token}"),
+    };
+    let confirmed: ThreadPost = read(
+        h.post(
+            &format!("/v2/thread-posts/{post_id}/draft/confirm"),
+            &confirm,
+        )
+        .await,
+    )
+    .await;
+    let draft = confirmed.draft.unwrap();
+    assert_eq!(draft.state, DraftState::Confirmed);
+    assert_eq!(draft.text, format!("送る文 {hidden}"));
+
+    let page: ThreadPage = read(h.get(&format!("/v2/threads/{thread_id}")).await).await;
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(!json.contains(&token), "どこにも元の値が残らない");
 }

@@ -55,6 +55,10 @@ pub struct QueueRepo {
     pub review_drafts: bool,
     /// 同時に動かす独立レビューの数。
     pub review_parallel: usize,
+    /// `true` なら、GitHub の自動マージを待つ PR を、merge 先に1本ずつ追いつかせる（[`catch_up`]）。
+    pub catch_up: bool,
+    /// `true` なら、Dependabot の PR に更新の大きさのラベルを付ける（[`deps`]）。
+    pub dependency_labels: bool,
 }
 
 /// 動いているサービスの版を調べる。本物は [`SystemDeployer`]。本番投入そのものはキューの外で行うので、
@@ -156,6 +160,15 @@ pub struct MergeQueue {
     not_deployed: Mutex<HashSet<(MergeQueueEntryId, String)>>,
     /// 起動してから、前の版の件の引き継ぎ（[`Service::take_over_old_entries`]）を済ませたリポジトリ。
     taken_over: Mutex<HashSet<String>>,
+    /// 自動の流れ（独立レビュー・`auto_enqueue`・承認なしの dot の `enqueue_pr`）に入れてよい PR か
+    /// （[`gate`]）。
+    pr_gate: gate::PrGate,
+    /// 自動マージを待つ PR の追いつかせの覚え（[`catch_up`]）。
+    catch_up: Mutex<catch_up::CatchUp>,
+    /// 衝突で自動マージを外した PR の覚え（[`conflicts`]）。
+    conflicts: Mutex<conflicts::Conflicts>,
+    /// テストの案の判断待ちの覚え（[`test_ideas`]）。
+    test_ideas: Mutex<test_ideas::Pending>,
 }
 
 impl MergeQueue {
@@ -174,6 +187,10 @@ impl MergeQueue {
             review_inline: false,
             not_deployed: Default::default(),
             taken_over: Default::default(),
+            pr_gate: gate::default_gate(),
+            catch_up: Default::default(),
+            conflicts: Default::default(),
+            test_ideas: Default::default(),
         }
     }
 }
@@ -295,14 +312,16 @@ impl Service {
         let print = Self::fingerprint(MergeQueueRoute::EnqueuePr, "", &request);
         let _queue = lock(&self.queue_lock);
         let (entry, _) = self.once(&request.idempotency_key, print, || {
-            let mut entry = self.new_entry(&request.project, &request.pr, None)?;
+            // 利用者がカードから入れるのは、外部 PR を取り込む承認でもあるので、判定（[`gate`]）を通さない。
+            let mut entry = self.new_entry(&request.project, &request.pr, None, false)?;
             self.hand_over(&mut entry)?;
             Ok((entry.clone(), vec![DeckEvent::MergeQueueUpdated(entry)]))
         })?;
         Ok(entry)
     }
 
-    /// dot が頼み、利用者が許可した PR をキューに入れる。
+    /// dot が頼み、利用者が許可した PR をキューに入れる。`dot_enqueue` が `auto`（利用者の許可を
+    /// 挟まない）なら、Deck の作業セッションのブランチから出た PR（[`gate`]）だけを入れる。
     pub(super) fn enqueue_for_dot(
         &self,
         project: &ProjectId,
@@ -310,7 +329,8 @@ impl Service {
         dot: &CoordinatorId,
     ) -> Result<MergeQueueEntry, ApiError> {
         let _queue = lock(&self.queue_lock);
-        let mut entry = self.new_entry(project, pr, Some(dot.clone()))?;
+        let unapproved = self.queue_config(project, pr)?.dot_enqueue_auto;
+        let mut entry = self.new_entry(project, pr, Some(dot.clone()), unapproved)?;
         self.hand_over(&mut entry)?;
         self.save_entry(&entry)?;
         Ok(entry)
@@ -331,12 +351,14 @@ impl Service {
     }
 
     /// 入れる件を作る（記録はしない）。PR が開いていて Draft でなく、merge 先が設定のとおりで、
-    /// まだキューにないことを確かめる。
+    /// まだキューにないことを確かめる。`gated` なら、利用者の承認を挟まないので、自動の流れに入れて
+    /// よい PR（[`gate`]）かも確かめる。
     fn new_entry(
         &self,
         project: &ProjectId,
         pr: &GitHubItem,
         requested_by: Option<CoordinatorId>,
+        gated: bool,
     ) -> Result<MergeQueueEntry, ApiError> {
         let config = self.queue_config(project, pr)?.clone();
         let entries = self.queue_entries()?;
@@ -349,6 +371,14 @@ impl Service {
             return Err(conflict(
                 "fork からの PR はキューに入れられない（人が確かめて GitHub で merge する）",
             ));
+        }
+        if gated {
+            let state = lock(&self.inner).store.state()?;
+            if let Err(reason) = (self.queue()?.pr_gate)(&state, &config.repo, &found) {
+                return Err(conflict(format!(
+                    "{reason}なので、承認なしにはキューに入れない（利用者がカードから入れる）"
+                )));
+            }
         }
         match found.state {
             PrState::Open => {}
@@ -465,6 +495,7 @@ impl Service {
                     }
                 })
         };
+        self.settle_test_ideas(queue);
         self.send_queue_notes();
         result
     }
@@ -494,6 +525,13 @@ impl Service {
         for entry in waiting {
             let found = open.iter().find(|pr| pr.number == entry.pr.number().0);
             self.follow(queue, config, entry, found)?;
+        }
+        if config.dependency_labels {
+            self.label_dependency_updates(queue, config, &open);
+        }
+        if config.catch_up {
+            self.restore_resolved(queue, config, &open);
+            self.catch_up(queue, config, &open);
         }
         if config.auto_enqueue {
             self.advance_reviews(queue, config, open)?;
@@ -601,6 +639,8 @@ impl Service {
                 });
                 self.save_entry(&entry)?;
                 self.tell_dot(&entry);
+                // ほかの PR を戻す PR なら、戻された PR のレビューの記録に「後で問題になった」を足す（#249）。
+                self.note_revert(&config.repo, number, &pr.title, &pr.body);
                 return Ok(());
             }
             PrState::Closed => Some("PR が閉じられたので外した".to_string()),
@@ -642,7 +682,7 @@ impl Service {
         pr: &QueuePr,
         message: String,
     ) -> Result<Option<MergeQueueEntryId>, QueueError> {
-        let mut entry = match self.new_entry(&config.project, item, None) {
+        let mut entry = match self.new_entry(&config.project, item, None, true) {
             Ok(entry) => entry,
             Err(error) => {
                 eprintln!(
@@ -825,9 +865,22 @@ impl From<SourceError> for QueueError {
 
 pub(super) mod notices;
 pub(crate) use notices::{NOTICES_FILE, NoticeMemory, WORK_GUIDE};
+mod catch_up;
+mod conflicts;
+mod deps;
+mod done_checks;
+mod gate;
+mod incidents;
+pub(super) use gate::adopted as adopted_column;
+pub(crate) use incidents::{INCIDENTS_FILE, Incidents};
 mod prechecks;
 mod review;
+mod review_findings;
+mod review_scores;
+pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
 mod rules;
+mod test_ideas;
+mod test_map;
 pub(super) use review::{card_badge as review_badge, visible_reviews};
 #[cfg(test)]
 mod tests;

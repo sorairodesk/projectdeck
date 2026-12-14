@@ -55,7 +55,7 @@ pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
 pub(crate) use gateway::{AGENT_TOKEN_PREFIX, gateway_text};
-pub(crate) use oauth::{OAuthError, OAuthWait};
+pub(crate) use oauth::{OAuthError, OAuthWait, is_connect_ask};
 
 /// Track のトークンで使うツール。掲示板のトークンでは断る。
 const TRACK_TOOLS: [&str; 9] = [
@@ -452,7 +452,8 @@ impl Service {
             .map_err(|_| "クラウド接続はもう設定してある".to_string())
     }
 
-    /// bot が承認なしに拾ってよい Issue の印のラベル。掲示板の `adopted_label`（省くと「採用」）。
+    /// 採用のラベル。掲示板の `adopted_label`（省くと「採用」）。Deck が採用の列の Track の Issue に付ける
+    /// （`board_sync.rs`）。bot が拾う条件ではない（`dot_writes::adopted_work`）。
     pub(crate) fn pickup_label(&self) -> String {
         self.cloud
             .get()
@@ -1098,10 +1099,12 @@ impl Service {
         // 前の版の判断待ちは、今の名前の頭を付けた文とそのまま比べる（名前の中の「］」で切り違えない
         // よう、後ろが合うかでは比べない）。
         let question = ask.question.clone();
-        let shown = format!("［クラウド：{}］{question}", track.title);
+        // 問いはコードの囲みや見出しで始まることがあるので、頭は別の行にして Markdown を崩さない。
+        let shown = format!("［クラウド：{}］\n\n{question}", track.title);
+        let shown_before = format!("［クラウド：{}］{question}", track.title);
         let same_question = |item: &AttentionItem| match scoped.cloud.questions.get(&item.id.0) {
             Some(asked) => *asked == question,
-            None => item.ask == shown,
+            None => item.ask == shown || item.ask == shown_before,
         };
         let (id, superseded) = {
             let mut inner = lock(&self.inner);
@@ -1123,6 +1126,8 @@ impl Service {
                 on_timeout,
                 premise,
                 replaces: _,
+                risk,
+                reversal,
             } = ask;
             let id = match waiting {
                 Some(id) => id,
@@ -1149,8 +1154,9 @@ impl Service {
                         premise,
                         replaces,
                         resolution: None,
-                        risk: None,
+                        risk,
                         by_policy: None,
+                        reversal,
                         display: None,
                     };
                     events.push(DeckEvent::AttentionOpened(item));
@@ -1223,12 +1229,13 @@ impl Service {
                     "overdue": item.is_overdue(now),
                     "resolution": item.resolution,
                     "replaces": item.replaces,
+                    "by_overnight": self.decided_overnight(&item.id),
                 })
             })
             .collect();
         Ok(json!({
             "answers": answers,
-            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。",
+            "note": "status が open の問いは、まだ答えがない（overdue が true なら期限を過ぎても待っている）。dismissed は答えずに閉じたもの。resolution が expired なら、利用者ではなく Deck が期限で閉じた（answered なら recommended の既定の案で進める、dismissed ならその判断が要る手順はやめる）。superseded は前提が変わって失効させたもの。answer に edits があれば、利用者はその案を直したうえで選んだ（修正して承認）ので、出し直さずに edits のとおり直して進める。by_overnight が true なら、利用者が寝ている間（おやすみモード）に、reversible の印に従って Deck が recommended を選んだ（利用者が選んだものではなく、朝に戻すよう頼まれることがある）。by_overnight は今の夜と最後の夜の分だけ持つので、それより前に答えた問いでは false になる。",
         }))
     }
 }

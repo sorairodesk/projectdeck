@@ -96,6 +96,13 @@ extension DeckState {
         projects.filter { !$0.active }.sorted(by: Self.byPriority)
     }
 
+    /// 作業のカードに出す、提案したエージェントの名前（Muse など、#464）。つないだ看板のカードの
+    /// `display.proposed_by` をそのまま使う（Web の看板と同じ札）。なければ `nil`。
+    public func proposedBy(_ work: WorkSummary) -> String? {
+        guard let name = trackCard(for: work.work)?.display?.proposed_by, !name.isEmpty else { return nil }
+        return name
+    }
+
     public func projects(in column: Column) -> [ProjectSummary] {
         projects.filter { $0.column == column }.sorted(by: Self.byPriority)
     }

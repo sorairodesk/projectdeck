@@ -11,8 +11,8 @@ use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deck_api::{
-    CiState, Column, IssueNumber, PrDetail, PrFile, PrRef, PrState, Priority, ProjectId,
-    ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
+    CiState, Column, IdeaTriage, IssueNumber, PrDetail, PrFile, PrOrigin, PrRef, PrState, Priority,
+    ProjectId, ProjectSummary, RepoRef, Tag, Timestamp, WorkDetail, WorkRef, WorkSummary,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -26,12 +26,15 @@ const LIST_LIMIT: usize = 1000;
 /// `gh` が認証を求めるときの終了コード。
 const GH_EXIT_AUTH: i32 = 4;
 
-const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt";
-const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences";
+const ISSUE_FIELDS: &str = "number,title,body,labels,state,updatedAt,author";
+const PR_FIELDS: &str = "number,url,state,isDraft,headRefOid,body,closingIssuesReferences,author,\
+headRefName,isCrossRepository,headRepositoryOwner";
 /// CI は重いので（全部の PR に付けると約3倍の点数と6倍の時間）、開いている PR の分だけ別に取る。
 const CI_FIELDS: &str = "number,statusCheckRollup";
-/// 作業セッションの PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
-const PR_VIEW_FIELDS: &str = "number,url,state,isDraft,headRefOid,statusCheckRollup";
+/// 作業セッションの PR や bot が Track に付ける PR を1つずつ読むときの欄（[`WorkSource::fetch_pr`]）。
+/// 出どころ（fork か）も読む。
+const PR_VIEW_FIELDS: &str = "number,url,state,isDraft,headRefOid,statusCheckRollup,author,\
+headRefName,isCrossRepository,headRepositoryOwner";
 
 /// GraphQL の利用枠（1時間に5000点。同じアカウントの `gh` と共有する）の残りがこれより少なければ、
 /// 作業の取得を延期する。
@@ -43,7 +46,11 @@ const BOARD_SHARE: Duration = Duration::from_secs(30);
 
 /// board ごとの、取得した時刻と Status。
 type SharedBoards = Arc<Mutex<HashMap<(String, u32), (Instant, HashMap<String, String>)>>>;
-pub(crate) const RATE_QUERY: &str = "query={rateLimit{remaining resetAt}}";
+/// Idea の Issue ごとの、読んだときの更新時刻と、コメントから読んだ精査と保留（#163）。鍵は
+/// `owner/name`（小文字）と Issue の番号。
+type SharedTriage = Arc<Mutex<HashMap<(String, u32), (String, Option<IdeaTriage>)>>>;
+/// 利用枠と一緒に、そのアカウントの名義（login）を読む。外の人が書いた Issue を見分けるため（#319）。
+pub(crate) const RATE_QUERY: &str = "query={viewer{login} rateLimit{remaining resetAt}}";
 
 /// Issue の URL と Status だけを読む。`gh project item-list` はすべての欄を読み、100件で約101点を
 /// 使うが、この問い合わせは100件で1点で済む。
@@ -92,6 +99,9 @@ struct Issue {
     /// `OPEN` か `CLOSED`。
     state: String,
     updated_at: String,
+    /// 書いたアカウント。消えたアカウントや、欄を返さない古い応答では `None`。
+    #[serde(default)]
+    author: Option<Login>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -143,9 +153,33 @@ struct Pr {
     body: String,
     #[serde(default)]
     closing_issues_references: Vec<ClosingReference>,
+    #[serde(flatten)]
+    head: PrHead,
 }
 
-/// `gh pr view` で読む PR 1つの状態・head・CI。
+/// PR を誰が、どのリポジトリのどのブランチから出したか。一覧（[`Pr`]）でも1つ読み（[`PrView`]）でも
+/// 同じ欄を読む。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrHead {
+    /// 消えたアカウントでは `null`。
+    #[serde(default)]
+    author: Option<Login>,
+    #[serde(default)]
+    head_ref_name: String,
+    #[serde(default)]
+    is_cross_repository: bool,
+    /// head のリポジトリの持ち主。fork が消えていれば `null`。
+    #[serde(default)]
+    head_repository_owner: Option<Login>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Login {
+    login: String,
+}
+
+/// `gh pr view` で読む PR 1つの状態・head・CI と、出どころ。
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PrView {
@@ -157,6 +191,8 @@ struct PrView {
     head_ref_oid: Option<String>,
     #[serde(default)]
     status_check_rollup: Vec<Check>,
+    #[serde(flatten)]
+    head: PrHead,
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,6 +264,9 @@ struct BoardContent {
 #[serde(rename_all = "camelCase")]
 struct RateData {
     rate_limit: RateLimit,
+    /// 古い応答や偽の `gh` では無い。
+    #[serde(default)]
+    viewer: Option<Login>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -310,13 +349,38 @@ fn state_of(number: u32, state: &str, is_draft: bool) -> Result<PrState, SourceE
     }
 }
 
+/// PR の出どころ。head のリポジトリが `repo` と違うか、消えた fork（持ち主が読めない）なら外とみなす。
+fn pr_origin(repo: &RepoRef, pr: &PrHead) -> PrOrigin {
+    let same_owner = pr
+        .head_repository_owner
+        .as_ref()
+        .is_some_and(|owner| owner.login.eq_ignore_ascii_case(&repo.owner));
+    PrOrigin {
+        author: pr
+            .author
+            .as_ref()
+            .map(|author| author.login.clone())
+            .unwrap_or_default(),
+        head_branch: pr.head_ref_name.clone(),
+        cross_repository: pr.is_cross_repository || !same_owner,
+    }
+}
+
 /// Issue 番号ごとに、カードに出す PR を1つ選ぶ。
 ///
 /// 「閉じる Issue」の対応を `Refs` より優先し、次に Open、Draft、Merged、Closed の順、
 /// 最後に番号の新しいもの。
+///
+/// fork から出た PR は選ばない。公開のリポジトリでは誰でも fork から `Closes #N` の PR を出せるので、
+/// 選ぶと作業セッションの PR に代わって Track につながり、列も動いてしまう（#319）。Deck の作業
+/// セッションはこのリポジトリのブランチにしか push しないので、作業の PR が fork にあることはない。
 fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceError> {
     let mut best: HashMap<u32, ((bool, u8, u32), PrRef)> = HashMap::new();
     for pr in prs {
+        let origin = pr_origin(repo, &pr.head);
+        if origin.cross_repository {
+            continue;
+        }
         let state = pr_state(pr)?;
         let state_rank = match state {
             PrState::Open => 3,
@@ -346,6 +410,7 @@ fn link_prs(repo: &RepoRef, prs: &[Pr]) -> Result<HashMap<u32, PrRef>, SourceErr
                     state,
                     head_sha: pr.head_ref_oid.clone(),
                     ci: None,
+                    origin: Some(origin.clone()),
                 };
                 best.insert(issue, (key, linked));
             }
@@ -391,18 +456,32 @@ fn ci_state(checks: &[Check]) -> Option<CiState> {
         .find(|state| states.contains(state))
 }
 
+/// Issue を書いたのが `viewer`（その owner を読む Deck の名義）でなければ、書いたアカウント。
+/// どちらかが読めなければ `None`（見分けられないので、今までどおり Deck の Issue として扱う）。
+fn outside_author(issue: &Issue, viewer: Option<&str>) -> Option<String> {
+    let author = issue.author.as_ref()?;
+    let viewer = viewer?;
+    (!author.login.eq_ignore_ascii_case(viewer)).then(|| author.login.clone())
+}
+
 fn summary(
     project: &ProjectConfig,
     repo: &RepoRef,
     issue: &Issue,
     statuses: &HashMap<String, String>,
     prs: &HashMap<u32, PrRef>,
+    viewer: Option<&str>,
 ) -> Result<WorkSummary, SourceError> {
     // 閉じた Issue は、Project の Status によらず Done にする。Deck はこの変化で Track を Done に
-    // 移す。
+    // 移す。開いた Issue は、Status が Done でも Done にしない。Done は close の事実からだけ来るように
+    // し、Status だけで後ろに並んだ Track が始まらないようにするため（#299）。閉じる前の待ちとして
+    // Preview にする。
     let column = match statuses.get(&issue_url(repo, issue.number)) {
         _ if issue.state == "CLOSED" => Column::Done,
-        Some(status) => column_from_status(status)?,
+        Some(status) => match column_from_status(status)? {
+            Column::Done => Column::Preview,
+            column => column,
+        },
         None => Column::Idea,
     };
     let (priority, tags) = priority_and_tags(&issue.labels);
@@ -413,6 +492,9 @@ fn summary(
         ))
     })?;
     Ok(WorkSummary {
+        outside_author: outside_author(issue, viewer),
+        // 精査と保留は、Idea の Issue だけ一覧の取得のあとにコメントから読む（`fill_triage`）。
+        triage: None,
         work: WorkRef {
             project: project.id.clone(),
             repo: repo.clone(),
@@ -428,8 +510,12 @@ fn summary(
 }
 
 /// 利用枠の残りが少なければ失敗にして、あとに回す。
-pub(crate) fn check_rate_limit(runner: &(impl CommandRunner + ?Sized)) -> Result<(), SourceError> {
+/// 残りが足りれば、そのアカウントの名義（読めなければ `None`）を返す。
+pub(crate) fn check_rate_limit(
+    runner: &(impl CommandRunner + ?Sized),
+) -> Result<Option<String>, SourceError> {
     let rate: GraphQl<RateData> = gh_json(runner, &["api", "graphql", "-f", RATE_QUERY])?;
+    let viewer = rate.data.viewer.map(|viewer| viewer.login);
     let limit = rate.data.rate_limit;
     // 残りの点数は毎回変わるので文に入れない（同じ状態で出来事を繰り返さないため）。
     if limit.remaining < MIN_REMAINING {
@@ -438,7 +524,7 @@ pub(crate) fn check_rate_limit(runner: &(impl CommandRunner + ?Sized)) -> Result
             limit.reset_at
         )));
     }
-    Ok(())
+    Ok(viewer)
 }
 
 /// 企画の読み書きに使う GitHub の owner（リポジトリと GitHub Projects の持ち主）。
@@ -457,13 +543,24 @@ pub(crate) fn check_rate_limits(
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
 ) -> Result<(), SourceError> {
-    match rate_limit_failures(runner, accounts, projects, true).pop() {
+    match rate_limit_failures(runner, accounts, projects, true)
+        .failures
+        .pop()
+    {
         Some((_, error)) => Err(error),
         None => Ok(()),
     }
 }
 
-/// 利用枠を調べられなかったか残りの少ないアカウントごとに、それを使う owner（小文字）と失敗。
+/// アカウントごとに利用枠を調べた結果。
+#[derive(Debug, Default)]
+struct RateChecks {
+    /// 利用枠を調べられなかったか残りの少ないアカウントごとに、それを使う owner（小文字）と失敗。
+    failures: Vec<(Vec<String>, SourceError)>,
+    /// 調べられたアカウントの owner（小文字）ごとの、そのアカウントの名義。
+    viewers: HashMap<String, String>,
+}
+
 /// `first_only` でなければすべてのアカウントを調べる（1つのアカウントの失敗で、ほかのアカウントの
 /// 取得を止めないため）。
 fn rate_limit_failures(
@@ -471,11 +568,18 @@ fn rate_limit_failures(
     accounts: &GhAccounts,
     projects: &[ProjectConfig],
     first_only: bool,
-) -> Vec<(Vec<String>, SourceError)> {
-    let mut failures = Vec::new();
+) -> RateChecks {
+    let mut checks = RateChecks::default();
     for (dir, owners) in accounts.used(project_owners(projects)) {
-        let Err(error) = check_rate_limit(&AccountRunner::new(runner, dir.clone())) else {
-            continue;
+        let error = match check_rate_limit(&AccountRunner::new(runner, dir.clone())) {
+            Ok(Some(viewer)) => {
+                for owner in &owners {
+                    checks.viewers.insert(owner.clone(), viewer.clone());
+                }
+                continue;
+            }
+            Ok(None) => continue,
+            Err(error) => error,
         };
         // owner がなければ（企画がない）、どのアカウントかを言う意味がない。
         let error = if accounts.is_empty() || owners.is_empty() {
@@ -487,12 +591,12 @@ fn rate_limit_failures(
             };
             error.map_message(|message| format!("{account}: {message}"))
         };
-        failures.push((owners, error));
+        checks.failures.push((owners, error));
         if first_only {
             break;
         }
     }
-    failures
+    checks
 }
 
 /// 一部の取得の失敗を集める。1つの企画やリポジトリの失敗で、ほかの取得を止めないため。
@@ -552,6 +656,14 @@ pub(crate) fn gh_json<T: DeserializeOwned>(
     args: &[&str],
 ) -> Result<T, SourceError> {
     let output = runner.run("gh", args)?;
+    gh_output_json(output, args)
+}
+
+/// `gh` の応答を読む。終わりのコードが失敗なら、アカウントの問題かどうかを見分けて失敗にする。
+fn gh_output_json<T: DeserializeOwned>(
+    output: crate::CommandOutput,
+    args: &[&str],
+) -> Result<T, SourceError> {
     // エラーの文には、どの操作かが分かる先頭の2語だけを入れる。
     let operation = args.iter().take(2).copied().collect::<Vec<_>>().join(" ");
     if output.code != Some(0) {
@@ -580,6 +692,9 @@ pub struct GitHubSource<R = SystemRunner> {
     /// owner ごとの `gh` のアカウント。
     accounts: GhAccounts,
     boards: SharedBoards,
+    /// owner（小文字）ごとの、そのアカウントの名義。一覧の取得で覚え、作業の詳細で使う。
+    viewers: Arc<Mutex<HashMap<String, String>>>,
+    triage: SharedTriage,
 }
 
 impl GitHubSource {
@@ -595,6 +710,8 @@ impl<R: CommandRunner> GitHubSource<R> {
             runner,
             accounts: GhAccounts::default(),
             boards: SharedBoards::default(),
+            viewers: Arc::default(),
+            triage: SharedTriage::default(),
         }
     }
 
@@ -702,6 +819,7 @@ impl<R: CommandRunner> GitHubSource<R> {
         project: &ProjectConfig,
         repo: &RepoRef,
         statuses: &HashMap<String, String>,
+        viewer: Option<&str>,
         problems: &mut Problems,
     ) -> Result<Vec<WorkSummary>, SourceError> {
         let name = format!("{}/{}", repo.owner, repo.name);
@@ -725,14 +843,127 @@ impl<R: CommandRunner> GitHubSource<R> {
         self.add_ci(repo, &mut prs)?;
         let mut works = Vec::new();
         for issue in &issues {
-            match summary(project, repo, issue, statuses, &prs) {
+            match summary(project, repo, issue, statuses, &prs, viewer) {
                 Ok(work) => works.push(work),
                 Err(error) => problems.push(
                     error.map_message(|message| format!("{name}#{}: {message}", issue.number)),
                 ),
             }
         }
+        if let Some(viewer) = viewer {
+            self.fill_triage(repo, &issues, &mut works, viewer, problems);
+        }
         Ok(works)
+    }
+
+    /// 開いた Idea の作業に、Issue のコメントから読んだ精査と保留を入れる（#163）。
+    ///
+    /// - Issue の更新時刻が前に読んだときと同じなら、覚えておいた結果を使う。
+    /// - 外の人が書いた Issue は Track にならないので読まない。
+    /// - 応答になかった Issue と、読めなかった Issue は覚えず、前の結果を使う。読めなかったときは
+    ///   失敗を `problems` に入れる。
+    /// - 覚えておくのは、このリポジトリの今の Idea の Issue だけ。
+    fn fill_triage(
+        &self,
+        repo: &RepoRef,
+        issues: &[Issue],
+        works: &mut [WorkSummary],
+        viewer: &str,
+        problems: &mut Problems,
+    ) {
+        let name = format!("{}/{}", repo.owner, repo.name);
+        let key = name.to_ascii_lowercase();
+        let updated: HashMap<u32, &str> = issues
+            .iter()
+            .map(|issue| (issue.number, issue.updated_at.as_str()))
+            .collect();
+        let ideas: Vec<u32> = works
+            .iter()
+            .filter(|work| work.column == Column::Idea && work.outside_author.is_none())
+            .map(|work| work.work.issue.0)
+            .collect();
+        // このリポジトリの分だけ取り出し、問い合わせの間はロックを持たない。
+        let mut known: HashMap<u32, (String, Option<IdeaTriage>)> = {
+            let shared = self.triage.lock().unwrap_or_else(|e| e.into_inner());
+            ideas
+                .iter()
+                .filter_map(|number| {
+                    shared
+                        .get(&(key.clone(), *number))
+                        .map(|entry| (*number, entry.clone()))
+                })
+                .collect()
+        };
+        let stale: Vec<u32> = ideas
+            .iter()
+            .copied()
+            .filter(|number| {
+                known.get(number).map(|(at, _)| at.as_str()) != updated.get(number).copied()
+            })
+            .collect();
+        let owner = format!("owner={}", repo.owner);
+        let repo_name = format!("name={}", repo.name);
+        for batch in stale.chunks(triage::BATCH) {
+            let query = triage::query(batch);
+            let args = [
+                "api", "graphql", "-f", &query, "-f", &owner, "-f", &repo_name,
+            ];
+            let mut comments = match self.graphql_partial::<triage::Data>(&repo.owner, &args) {
+                Ok(response) => triage::comments(response),
+                Err(error) => {
+                    problems.push(error.map_message(|message| {
+                        format!("{name}: Idea のコメントを読めない: {message}")
+                    }));
+                    continue;
+                }
+            };
+            for number in batch {
+                let Some(comments) = comments.remove(number) else {
+                    continue;
+                };
+                let previous = known.get(number).and_then(|(_, triage)| triage.clone());
+                let read = triage::read(&comments, viewer, previous);
+                let at = updated.get(number).copied().unwrap_or_default().to_string();
+                known.insert(*number, (at, read));
+            }
+        }
+        for work in works.iter_mut().filter(|work| work.column == Column::Idea) {
+            work.triage = known
+                .get(&work.work.issue.0)
+                .and_then(|(_, triage)| triage.clone());
+        }
+        let mut shared = self.triage.lock().unwrap_or_else(|e| e.into_inner());
+        shared.retain(|(repo, _), _| repo != &key);
+        shared.extend(
+            known
+                .into_iter()
+                .map(|(number, entry)| ((key.clone(), number), entry)),
+        );
+    }
+
+    /// GraphQL を問い合わせる。一部の要素だけが失敗して `gh` が失敗で終わっても、読めた `data` を返す。
+    fn graphql_partial<T: DeserializeOwned>(
+        &self,
+        owner: &str,
+        args: &[&str],
+    ) -> Result<GraphQl<T>, SourceError> {
+        let output = self.accounts.runner(&self.runner, owner).run("gh", args)?;
+        if output.code != Some(0)
+            && let Ok(partial) = serde_json::from_str::<GraphQl<T>>(&output.stdout)
+        {
+            return Ok(partial);
+        }
+        gh_output_json(output, args)
+    }
+
+    /// 一覧の取得で読んでおいた、作業1つの精査と保留。
+    fn known_triage(&self, work: &WorkRef) -> Option<IdeaTriage> {
+        let key = format!("{}/{}", work.repo.owner, work.repo.name).to_ascii_lowercase();
+        self.triage
+            .lock()
+            .ok()?
+            .get(&(key, work.issue.0))
+            .and_then(|(_, triage)| triage.clone())
     }
 
     fn linked_prs(&self, repo: &RepoRef) -> Result<HashMap<u32, PrRef>, SourceError> {
@@ -875,7 +1106,12 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
     /// - Issue の一覧か PR の一覧が取れないリポジトリは、取らない。
     /// - 列などが読めない Issue は、その Issue だけを除く。
     fn fetch_works(&self) -> Result<Fetched<WorkSummary>, SourceError> {
-        let limited = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let checks = rate_limit_failures(&self.runner, &self.accounts, &self.projects, false);
+        let limited = checks.failures;
+        let viewers = checks.viewers;
+        if let Ok(mut known) = self.viewers.lock() {
+            known.extend(viewers.iter().map(|(o, v)| (o.clone(), v.clone())));
+        }
         let mut problems = Problems::default();
         for (_, error) in &limited {
             problems.push(error.clone());
@@ -901,7 +1137,10 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             };
             self.share_board(project.board.as_ref(), &statuses);
             for repo in &project.repos {
-                match self.repo_works(project, repo, &statuses, &mut problems) {
+                let viewer = viewers
+                    .get(&repo.owner.to_ascii_lowercase())
+                    .map(String::as_str);
+                match self.repo_works(project, repo, &statuses, viewer, &mut problems) {
                     Ok(works) => items.extend(works),
                     Err(error) => {
                         problems.push(error.map_message(|message| {
@@ -933,7 +1172,10 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             .iter()
             .find(|project| project.id == work.project && project.repos.contains(&work.repo))
             .ok_or_else(|| {
-                SourceError::Failed(format!("企画 {} の設定にない repo", work.project))
+                SourceError::Failed(format!(
+                    "{}/{} はこの企画で読む repo に入っていない。企画の設定で repo を足すと読める",
+                    work.repo.owner, work.repo.name
+                ))
             })?;
         let name = format!("{}/{}", work.repo.owner, work.repo.name);
         let number = work.issue.0.to_string();
@@ -967,7 +1209,22 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
         });
         // 失敗が複数あるときは、取り始めの順（Issue、board、PR）で最初のものを返す。
         let (issue, statuses, (prs, pr)) = (issue?, statuses?, linked?);
-        let mut summary = summary(project, &work.repo, &issue, &statuses, &prs)?;
+        let viewer = self
+            .viewers
+            .lock()
+            .ok()
+            .and_then(|known| known.get(&work.repo.owner.to_ascii_lowercase()).cloned());
+        let mut summary = summary(
+            project,
+            &work.repo,
+            &issue,
+            &statuses,
+            &prs,
+            viewer.as_deref(),
+        )?;
+        if summary.column == Column::Idea {
+            summary.triage = self.known_triage(work);
+        }
         // CI は PR の詳細の取得で分かる。
         if let Some(detail) = &pr {
             summary.pr = Some(detail.pr.clone());
@@ -1008,6 +1265,7 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
             state: state_of(number, &view.state, view.is_draft)?,
             head_sha: view.head_ref_oid,
             ci: None,
+            origin: Some(pr_origin(repo, &view.head)),
         };
         if is_open(&pr) {
             pr.ci = ci_state(&view.status_check_rollup);
@@ -1015,6 +1273,8 @@ impl<R: CommandRunner> WorkSource for GitHubSource<R> {
         Ok(pr)
     }
 }
+
+mod triage;
 
 #[cfg(test)]
 mod tests;

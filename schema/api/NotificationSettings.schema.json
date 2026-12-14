@@ -1,0 +1,104 @@
+{
+  "$defs": {
+    "NotificationAttempt": {
+      "description": "通知を1通送った結果（`POST /v2/notification-settings/test` の応答でもある）。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "error": {
+          "description": "送れなかったわけ。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "description": "ntfy のサーバーが受け取ったか。スマホに届いたかまでは分からない。",
+          "type": "boolean"
+        },
+        "test": {
+          "description": "画面から送ったテストの1通か。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "at",
+        "test",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "通知の今の設定（`GET /v2/notification-settings`、`POST /v2/notification-settings` の応答）。",
+  "properties": {
+    "changed_on_screen": {
+      "description": "画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。",
+      "type": "boolean"
+    },
+    "click": {
+      "description": "通知を押したときに開く Deck の Web 版の URL。省くと通知を押しても何も開かない。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delay_secs": {
+      "description": "判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "detail": {
+      "description": "判断待ちの中身（問いと作業）も送るか。`false` なら種類だけを送る。",
+      "type": "boolean"
+    },
+    "enabled": {
+      "description": "判断待ちを知らせるか。送り先（`topic`）がなければ常に `false`。",
+      "type": "boolean"
+    },
+    "last": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NotificationAttempt"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。"
+    },
+    "server": {
+      "description": "ntfy のサーバー（`https://ntfy.sh` など）。",
+      "type": "string"
+    },
+    "topic": {
+      "description": "送る topic。まだ決めていなければ省く。ntfy.sh では topic を知る人は誰でも読めるので、推測されない\n名前にする。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "uses_token": {
+      "description": "鍵（トークン）を付けて送るか。鍵は設定ファイルの `ntfy.token_file` にだけ書ける。サーバーを設定\nファイルと別のものに変えると、鍵をほかのサーバーへ渡さないよう付けない。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "enabled",
+    "server",
+    "uses_token",
+    "detail",
+    "delay_secs",
+    "changed_on_screen"
+  ],
+  "title": "NotificationSettings",
+  "type": "object"
+}

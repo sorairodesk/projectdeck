@@ -319,6 +319,8 @@ mod tests {
             usage: None,
             context_tokens: None,
             last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
         }
     }
 
@@ -595,6 +597,7 @@ mod tests {
             super::super::dot_workers::WORKER_NOTICE,
             super::super::merge_queue::notices::PR_NOTICE,
             super::super::dot_slack::SLACK_NOTICE,
+            super::super::todo_notice::TODO_NOTICE,
         ] {
             assert!(known.contains(&prefix), "{prefix}");
         }

@@ -174,6 +174,46 @@ pub struct AgentSession {
     /// 最後の発言の先頭。一覧に出すための短い文。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_message_preview: Option<String>,
+    /// Deck がこのセッションを初めて記録した時刻。ふつうは、Deck が起こしたセッションなら起こした時刻、
+    /// 見つけたセッションなら初めて見つけた時刻になる（トランスクリプトの最初の時刻ではない。同じ ID で
+    /// 再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の
+    /// 記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（最後に扱いを決めた
+    /// 再起動の分。そのあとの再起動で扱わなかったセッションには前の扱いが残るので、時期は `at` で見る）。
+    /// 保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い
+    /// 値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_handling: Option<RestartHandling>,
+}
+
+/// サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct RestartHandling {
+    /// 扱いを決めた時刻（再起動のあと）。
+    pub at: Timestamp,
+    pub action: RestartAction,
+    /// 扱いの理由。画面と統括 dot にそのまま出す1行。
+    pub reason: String,
+}
+
+/// 再起動のあとの扱い。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RestartAction {
+    /// 同じ会話を起こし直して、続きを頼んだ。
+    Resumed,
+    /// 統括 dot に止まったことを知らせ、続きは dot に任せた。
+    DotNotified,
+    /// 開いた PR の結果を待っている。PR の知らせで起き直す。
+    AwaitingPr,
+    /// 権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。
+    AskedUser,
+    /// 何もしなかった（作業が済んでいる、知らせる先がない、など）。
+    Left,
 }
 
 /// セッション1つの応答（`GET /v2/sessions/{session}`、起動・中断・fork の応答）。
@@ -183,6 +223,50 @@ pub struct SessionResponse {
     /// この応答を作った時刻。`session.freshness` はこの時刻で判定した。
     pub generated_at: Timestamp,
     pub session: AgentSession,
+    /// 作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を
+    /// 足す前の版で起動したセッションでは空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_configs: Vec<AgentConfigUse>,
+    /// 起動したときの実行役と主な設定（出所の記録、#225）。起動の古い順で、前と変わったときだけ
+    /// 足す。この記録を足す前の版で起動したセッションでは空（省く）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launches: Vec<LaunchStamp>,
+}
+
+/// セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに
+/// 見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの
+/// 中身は持たない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LaunchStamp {
+    /// 実行役の名前（`claude_code` など）。
+    pub executor: String,
+    /// 起動に渡したモデル（別名のこともある。実際に解いたモデルは `AgentSession::model`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<crate::Effort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
+    /// 起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ
+    /// （SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。
+    pub settings_hash: String,
+    /// この設定で起動した時刻。
+    pub at: Timestamp,
+}
+
+/// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の
+/// `agent_repos`）の commit。起動・fork・前の実行から起こし直すたびに1つずつ足す。中身・URL・パスは
+/// 持たない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentConfigUse {
+    /// 設定の `agent_repos` の名前。
+    pub name: String,
+    /// 使った commit の ID（16進）。
+    pub commit: String,
+    /// その commit で起動した時刻。
+    pub at: Timestamp,
 }
 
 /// セッションを紐づける先。

@@ -1,5 +1,6 @@
 //! マージキューの試験。GitHub は [`FakeMergeQueueGitHub`]、動いている版は [`FakeDeployer`] に差し替える。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,7 +9,10 @@ use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter, FakePrReviewer};
 use deck_sources::fake::{
     FakeAgentSource, FakeBoard, FakeMergeQueueGitHub, FakeQueuePr, FakeWorkSource,
 };
-use deck_sources::{GitHubIssueWriter, SystemRunner, TranscriptReader};
+use deck_sources::{
+    BranchState, ChecksSummary, CommandOutput, CommandRunner, GitHubIssueWriter, ProjectConfig,
+    SourceError, SystemRunner, TranscriptReader,
+};
 use deck_store::fake::MemoryStore;
 use deck_store::{IconStore, IdeaStore};
 
@@ -70,13 +74,82 @@ fn item(number: u32) -> GitHubItem {
     GitHubItem::new(repo(), IssueNumber(number))
 }
 
+/// 偽の `gh`：Issue の作成と一覧だけ（テストの案の Track にする流れ、[`super::test_ideas`]）。
+#[derive(Clone, Default)]
+struct TestIssues(Arc<Mutex<Vec<(String, String)>>>);
+
+/// 偽の `gh` が最初に付ける Issue の番号。
+const FIRST_ISSUE: usize = 900;
+
+impl TestIssues {
+    /// 作った Issue の（題, 本文）。
+    fn created(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn writer(&self) -> GitHubIssueWriter {
+        let config = ProjectConfig {
+            id: project(),
+            name: "ProjectDeck".into(),
+            column: deck_api::Column::InProgress,
+            priority: None,
+            tags: vec![],
+            repos: vec![repo()],
+            board: None,
+        };
+        GitHubIssueWriter::with_runner(vec![config], Box::new(self.clone()))
+    }
+}
+
+impl CommandRunner for TestIssues {
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutput, SourceError> {
+        assert_eq!((program, args[0]), ("gh", "api"));
+        let mut issues = self.0.lock().unwrap();
+        let json = |number: usize, body: &str| {
+            serde_json::json!({
+                "number": number,
+                "html_url": format!("https://github.com/example/project-deck/issues/{number}"),
+                "body": body,
+            })
+        };
+        let value = match args.contains(&"--paginate") {
+            true => {
+                let page: Vec<_> = (FIRST_ISSUE..)
+                    .zip(issues.iter())
+                    .map(|(number, (_, body))| json(number, body))
+                    .collect();
+                serde_json::json!([page])
+            }
+            false => {
+                let field = |name: &str| {
+                    args.iter()
+                        .find_map(|a| a.strip_prefix(name))
+                        .unwrap()
+                        .to_string()
+                };
+                issues.push((field("title="), field("body=")));
+                json(FIRST_ISSUE + issues.len() - 1, &issues.last().unwrap().1)
+            }
+        };
+        Ok(CommandOutput {
+            code: Some(0),
+            stdout: value.to_string(),
+            stderr: String::new(),
+        })
+    }
+}
+
 struct Harness {
     service: Service,
+    issues: TestIssues,
     github: Arc<FakeMergeQueueGitHub>,
     deployer: Arc<FakeDeployer>,
     reviewer: FakePrReviewer,
     clock: Arc<TestClock>,
     keys: Mutex<u32>,
+    /// 外部 PR（[`super::gate`] が通さない PR）とみなす番号。ほかの PR は通す（fork でも。fork の守りは
+    /// レビューとキューの手前でも確かめる）。
+    external: Arc<Mutex<HashSet<u32>>>,
     _home: tempfile::TempDir,
 }
 
@@ -94,11 +167,29 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
     let home = tempfile::tempdir().unwrap();
     let clock = Arc::new(TestClock(AtomicI64::new(T0)));
     let board = Arc::new(FakeBoard::default());
+    let issues = TestIssues::default();
     let service = Service::new(Deps {
         store: Box::new(MemoryStore::default()),
         runtime: Box::new(FakeAgentRuntime::default()),
         drafter: Arc::new(FakeIdeaDrafter::default()),
-        work_source: Arc::new(FakeWorkSource::default()),
+        // 企画を1つ置く（Track を作るテストが `poll_works` で読む。読まなければ何も変わらない）。
+        work_source: Arc::new(FakeWorkSource {
+            projects: vec![deck_api::ProjectSummary {
+                id: project(),
+                name: "ProjectDeck".into(),
+                column: deck_api::Column::InProgress,
+                active: true,
+                icon_version: None,
+                priority: None,
+                tags: vec![],
+                kinds: vec![],
+                tone: None,
+                hue: None,
+                repos: vec![repo()],
+                updated_at: None,
+            }],
+            ..FakeWorkSource::default()
+        }),
         agent_source: Arc::new(FakeAgentSource::default()),
         transcripts: Arc::new(TranscriptReader::for_home(home.path())),
         clock: clock.clone(),
@@ -111,7 +202,7 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
             ..Default::default()
         },
         ideas: IdeaStore::new(home.path().join("ideas")),
-        issues: GitHubIssueWriter::new(Vec::new()),
+        issues: issues.writer(),
         reports_dir: home.path().join("reports"),
         reports_limit_bytes: 1 << 30,
         media_runner: Arc::new(SystemRunner::default()),
@@ -136,6 +227,8 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         agent_review: false,
         review_drafts: false,
         review_parallel: 3,
+        catch_up: false,
+        dependency_labels: false,
     };
     edit(&mut config);
     let reviewer = FakePrReviewer::default();
@@ -146,14 +239,24 @@ fn harness_opts(inline: bool, edit: impl FnOnce(&mut QueueRepo)) -> Harness {
         Arc::new(reviewer.clone()),
     );
     queue.review_inline = inline;
+    let external: Arc<Mutex<HashSet<u32>>> = Arc::default();
+    let marked = external.clone();
+    queue.pr_gate = Arc::new(
+        move |_, _, pr| match marked.lock().unwrap().contains(&pr.number) {
+            true => Err("Deck の作業セッションのブランチから出ていない PR".into()),
+            false => Ok(()),
+        },
+    );
     service.enable_merge_queue(queue).unwrap();
     Harness {
         service,
+        issues,
         github,
         deployer,
         reviewer,
         clock,
         keys: Mutex::new(0),
+        external,
         _home: home,
     }
 }
@@ -177,6 +280,8 @@ impl Harness {
                 labeled_before: vec![],
                 body: String::new(),
                 from_fork: false,
+                head_branch: String::new(),
+                ..FakeQueuePr::default()
             },
         );
     }
@@ -257,7 +362,7 @@ fn reviewing(drafts: bool) -> Harness {
 fn old_entry(h: &Harness, number: u32, state: MergeQueueState) -> MergeQueueEntry {
     let mut entry = h
         .service
-        .new_entry(&project(), &item(number), None)
+        .new_entry(&project(), &item(number), None, false)
         .unwrap();
     entry.state = state;
     entry.message = Some("CI を待っている".into());
@@ -548,6 +653,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     };
     {
@@ -683,6 +789,76 @@ fn reads_the_release_from_the_executable_path() {
 }
 
 #[test]
+fn auto_enqueue_without_review_keeps_held_prs_out_and_takes_priority_first() {
+    let h = harness_with(|c| c.auto_enqueue = true);
+    for number in 1..=4 {
+        h.open_pr(number);
+    }
+    h.label(1, &["hold"]);
+    set_pr(&h, 2, |pr| pr.title = "WIP: まだ途中".into());
+    h.label(4, &["merge:priority"]);
+    h.tick();
+    // 作者が止めた #1・#2 は入れず、優先の #4 を #3 より先に入れる。
+    assert_eq!(h.writes(), ["label #4 queue", "label #3 queue"]);
+    assert!(h.entry(4).position < h.entry(3).position);
+    // 止める印を外せば、次の回で入れる。
+    h.label(1, &[]);
+    set_pr(&h, 2, |pr| pr.title = "直した".into());
+    h.tick();
+    assert_eq!(
+        h.writes(),
+        [
+            "label #4 queue",
+            "label #3 queue",
+            "label #1 queue",
+            "label #2 queue"
+        ]
+    );
+}
+
+#[test]
+fn dependabot_prs_get_one_size_label_and_are_never_enqueued() {
+    let h = harness_with(|c| {
+        c.auto_enqueue = true;
+        c.dependency_labels = true;
+    });
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| {
+        pr.author = "dependabot[bot]".into();
+        pr.head_branch = "dependabot/github_actions/actions-abc".into();
+        pr.title = "Bump the actions group with 2 updates".into();
+        pr.body = "Updates `actions/checkout` from 4.4.0 to 4.4.1\n\
+                   Updates `actions/labeler` from 5.0.0 to 5.1.0"
+            .into();
+    });
+    // 同じ名前でも、dependabot/ のブランチでなければ触らない。
+    h.open_pr(2);
+    set_pr(&h, 2, |pr| {
+        pr.author = "dependabot[bot]".into();
+        pr.head_branch = "feature/x".into();
+    });
+    h.external.lock().unwrap().extend([1, 2]);
+    h.tick();
+    assert_eq!(h.writes(), ["label #1 deps:minor"]);
+    // 付いていれば書き直さない。中身が変われば付け替える。
+    h.tick();
+    assert_eq!(h.writes().len(), 1);
+    set_pr(&h, 1, |pr| {
+        pr.body = "Updates `actions/checkout` from 4.4.0 to 5.0.0".into();
+    });
+    h.tick();
+    assert_eq!(
+        h.writes(),
+        [
+            "label #1 deps:minor",
+            "label #1 deps:major",
+            "unlabel #1 deps:minor"
+        ]
+    );
+    assert!(h.service.queue_entries().unwrap().is_empty());
+}
+
+#[test]
 fn auto_enqueue_does_not_bring_back_a_removed_pr_until_a_new_push() {
     let h = harness_with(|c| c.auto_enqueue = true);
     h.open_pr(1);
@@ -705,6 +881,45 @@ fn auto_enqueue_does_not_bring_back_a_removed_pr_until_a_new_push() {
     h.tick();
     assert_eq!(h.entry(1).head_sha, "h1b");
     assert_eq!(h.entry(1).state, MergeQueueState::Waiting);
+}
+
+/// 外部 PR（Deck の作業セッションのブランチから出ていない PR）は、自動ではキューに入れず、レビュー
+/// 担当にも読ませない。利用者がカードから入れるのはよい（#319）。
+#[test]
+fn an_external_pr_is_neither_reviewed_nor_enqueued_automatically() {
+    for review in [false, true] {
+        let h = harness_with(|c| {
+            c.auto_enqueue = true;
+            c.agent_review = review;
+        });
+        h.open_pr(1);
+        h.open_pr(2);
+        h.external.lock().unwrap().insert(2);
+        h.tick();
+        assert_eq!(h.writes(), ["label #1 queue"], "review: {review}");
+        assert!(h.reviewer.requests().iter().all(|r| r.number != 2));
+        let reviews = h.service.review_records().unwrap();
+        assert!(reviews.iter().all(|r| r.pr.number().0 != 2), "{reviews:?}");
+        h.enqueue(2);
+        assert_eq!(h.entry(2).state, MergeQueueState::Waiting);
+    }
+}
+
+/// 利用者の許可を挟まない dot の `enqueue_pr`（`dot_enqueue` が `auto`）は、外部 PR を入れない。
+#[test]
+fn an_unapproved_dot_enqueue_refuses_an_external_pr() {
+    let h = harness_with(|c| c.dot_enqueue_auto = true);
+    h.open_pr(1);
+    h.external.lock().unwrap().insert(1);
+    let dot = CoordinatorId(crate::GLOBAL_COORDINATOR.into());
+    let input = serde_json::json!({
+        "project": "project-deck", "repo": "example/project-deck", "number": 1,
+    });
+    let error = h.service.dot_write(&dot, "enqueue_pr", &input).unwrap_err();
+    assert_eq!(error.kind, ApiErrorKind::Conflict);
+    assert!(error.message.contains("承認なしには"), "{}", error.message);
+    assert!(h.service.queue_entries().unwrap().is_empty());
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
 }
 
 #[test]
@@ -1080,7 +1295,10 @@ fn a_review_left_unfinished_by_a_restart_is_read_again() {
 fn an_old_bot_decline_in_the_queue_does_not_block_the_new_review() {
     let h = reviewing(false);
     h.open_pr(1);
-    let mut old = h.service.new_entry(&project(), &item(1), None).unwrap();
+    let mut old = h
+        .service
+        .new_entry(&project(), &item(1), None, false)
+        .unwrap();
     old.state = MergeQueueState::Failed;
     old.message = Some("bot がレビューで通さなかった（新しい push で読み直す）: 古い".into());
     h.service.save_entry(&old).unwrap();
@@ -1108,4 +1326,653 @@ fn the_review_and_the_judgment_run_outside_the_queue_tick() {
     }
     assert_eq!(h.writes(), ["label #1 queue"]);
     assert_eq!(h.reviewer.requests().len(), 1);
+}
+
+/// 企画の AI の構成に `skills` の `review` があれば、その時点の `current` のファイルをレビューに渡す。
+/// 用意がない（`current` がない）ときは何も足さずに、組み込みの指示だけで読む（#292）。
+#[test]
+fn the_project_review_guide_is_passed_to_the_reviewer() {
+    const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let h = reviewing(false);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let repos: Vec<crate::AgentRepoConfig> = serde_json::from_value(serde_json::json!([{
+        "name": "skills",
+        "path": "/srv/skills",
+        "skills": {(project().0): {"review": ["review/SKILL.md"]}},
+    }]))
+    .unwrap();
+    h.service
+        .enable_agent_plugins(crate::AgentPlugins::new(Some(dir.clone()), &repos))
+        .unwrap();
+
+    h.open_pr(1);
+    h.tick();
+    assert_eq!(h.reviewer.requests()[0].guide_files, Vec::<PathBuf>::new());
+
+    let file = dir.join("skills").join(A).join("review/SKILL.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "決まり").unwrap();
+    std::os::unix::fs::symlink(A, dir.join("skills/current")).unwrap();
+    h.open_pr(2);
+    h.tick();
+    let requests = h.reviewer.requests();
+    let second = requests.iter().find(|r| r.number == 2).unwrap();
+    assert_eq!(second.guide_files, std::slice::from_ref(&file));
+
+    // 企画が選んだハーネスの `review.append` は、そのあとに足す。
+    let root = dir.join("skills").join(A).join("harnesses/loop");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("harness.json"),
+        r#"{"version": 1, "review": {"append": "review.md"}}"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("review.md"), "ハーネスの決まり").unwrap();
+    let pick = HarnessRef {
+        repo: "skills".into(),
+        name: "loop".into(),
+    };
+    crate::service::lock(&h.service.inner)
+        .store
+        .set_project_harness(&project(), Some(&pick), at(0))
+        .unwrap();
+    h.open_pr(3);
+    h.tick();
+    let requests = h.reviewer.requests();
+    let third = requests.iter().find(|r| r.number == 3).unwrap();
+    assert_eq!(third.guide_files, [file, root.join("review.md")]);
+}
+
+const GRACE: i64 = super::catch_up::GRACE_SECS;
+
+/// 追いつかせを動かし、`numbers` の PR を自動マージ待ちで古くなった（`behind`）状態で開く。
+fn catching_up(numbers: &[u32]) -> Harness {
+    let h = harness_with(|config| config.catch_up = true);
+    for &number in numbers {
+        h.open_pr(number);
+        set_pr(&h, number, |pr| {
+            pr.auto_merge = true;
+            pr.branch_state = BranchState::Behind;
+        });
+    }
+    h
+}
+
+fn updates(h: &Harness) -> Vec<String> {
+    h.writes()
+        .into_iter()
+        .filter(|w| w.starts_with("update "))
+        .collect()
+}
+
+#[test]
+fn catch_up_brings_one_waiting_pr_up_to_date_at_a_time() {
+    let h = catching_up(&[1, 2, 3]);
+    // 自動マージを待っていない PR は触らない。
+    h.open_pr(4);
+    set_pr(&h, 4, |pr| pr.branch_state = BranchState::Behind);
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"]);
+    // #1 のチェックが走るあいだは、ほかを追いつかせない。
+    h.tick();
+    h.wait(GRACE);
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"]);
+    // #1 が merge されたら、次の古い番号を追いつかせる。
+    set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1", "update #2 h2"]);
+    // 追いつかせた直後は、チェックが見えなくても待つ。
+    set_pr(&h, 2, |pr| pr.checks = ChecksSummary::default());
+    h.tick();
+    assert_eq!(updates(&h).len(), 2);
+    // チェックが落ちて止まった PR は待たず、次へ進む。
+    set_pr(&h, 2, |pr| {
+        pr.checks = ChecksSummary {
+            running: false,
+            failed: true,
+        }
+    });
+    h.wait(GRACE);
+    h.tick();
+    assert_eq!(
+        updates(&h),
+        ["update #1 h1", "update #2 h2", "update #3 h3"]
+    );
+}
+
+#[test]
+fn catch_up_waits_for_a_mergeable_pr_and_skips_the_ones_it_cannot_help() {
+    let h = catching_up(&[1, 2, 3, 4]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.tick();
+    assert!(updates(&h).is_empty(), "merge されるのを待つ");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    set_pr(&h, 2, |pr| {
+        pr.checks = ChecksSummary {
+            running: false,
+            failed: true,
+        }
+    });
+    h.label(3, &["hold"]);
+    h.tick();
+    assert_eq!(updates(&h), ["update #4 h4"]);
+}
+
+#[test]
+fn catch_up_skips_wip_titles_and_takes_a_priority_pr_first() {
+    let h = catching_up(&[1, 2, 3]);
+    set_pr(&h, 1, |pr| pr.title = "[WIP] 途中".into());
+    h.label(3, &["merge:priority"]);
+    h.tick();
+    assert_eq!(
+        updates(&h),
+        ["update #3 h3"],
+        "優先の #3 を古い #2 より先に"
+    );
+    // 優先でも、今 merge できる PR やチェックの走っている PR を追い越して止めはしない。
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.label(2, &["merge:priority"]);
+    h.tick();
+    assert!(updates(&h).is_empty(), "{:?}", updates(&h));
+}
+
+#[test]
+fn a_conflicted_pr_loses_auto_merge_until_the_conflict_is_fixed() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Conflicted);
+    h.tick();
+    // 衝突した #1 は自動マージを外してラベルを付け、#2 を追いつかせる。
+    assert_eq!(
+        h.writes(),
+        [
+            "auto-merge #1 off",
+            "label #1 merge:conflict",
+            "update #2 h2"
+        ]
+    );
+    let notices = h.service.merge_conflict_notices();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("衝突"), "{}", notices[0].text);
+    assert!(notices[0].key.ends_with(":h1"), "{}", notices[0].key);
+
+    // 直すまでは付け直さない。同じ head なら読み直しも間をあける。
+    h.tick();
+    let reads = h.github.repo.lock().unwrap().pr_reads;
+    h.tick();
+    assert_eq!(h.github.repo.lock().unwrap().pr_reads, reads);
+    assert_eq!(h.writes().len(), 3);
+
+    // 直して push したら、自動マージを付け直してラベルを外す。知らせも消える。
+    h.push(1, "h1b");
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    assert_eq!(
+        h.writes()[3..],
+        ["auto-merge #1 on", "unlabel #1 merge:conflict"]
+    );
+    assert!(h.service.merge_conflict_notices().is_empty());
+}
+
+#[test]
+fn a_conflict_label_removed_by_hand_or_a_held_pr_is_left_alone() {
+    let h = catching_up(&[]);
+    h.open_pr(1);
+    h.label(1, &["merge:conflict", "hold"]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    h.tick();
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    h.label(1, &[]);
+    h.tick();
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+}
+
+#[test]
+fn a_failed_catch_up_waits_for_a_new_push_and_can_be_turned_off() {
+    let h = catching_up(&[1]);
+    h.github.repo.lock().unwrap().fail_update = Some(SourceError::Failed("衝突".into()));
+    h.tick();
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1"], "同じ head では試し直さない");
+    h.github.repo.lock().unwrap().fail_update = None;
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(updates(&h), ["update #1 h1", "update #1 h1b"]);
+
+    let off = harness();
+    off.open_pr(1);
+    set_pr(&off, 1, |pr| {
+        pr.auto_merge = true;
+        pr.branch_state = BranchState::Behind;
+    });
+    off.tick();
+    assert!(updates(&off).is_empty());
+}
+
+#[test]
+fn catch_up_gives_up_waiting_on_a_pr_that_does_not_move() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Unknown);
+    h.tick();
+    h.tick();
+    assert!(updates(&h).is_empty(), "GitHub が計算し終えるのを待つ");
+    h.wait(super::catch_up::STUCK_SECS);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn catch_up_skips_a_blocked_pr_without_running_checks() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Blocked);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn catch_up_leaves_drafts_forks_and_other_bases_alone() {
+    let h = catching_up(&[1, 2, 3]);
+    set_pr(&h, 1, |pr| pr.state = PrState::Draft);
+    set_pr(&h, 2, |pr| pr.from_fork = true);
+    set_pr(&h, 3, |pr| pr.base = "main".into());
+    h.tick();
+    assert!(updates(&h).is_empty());
+}
+
+#[test]
+fn catch_up_reads_github_again_only_when_the_prs_change_or_after_a_while() {
+    let h = catching_up(&[1, 2]);
+    set_pr(&h, 1, |pr| pr.branch_state = BranchState::Mergeable);
+    let reads = || h.github.repo.lock().unwrap().pr_reads;
+    h.tick();
+    assert_eq!(reads(), 1);
+    h.tick();
+    assert_eq!(reads(), 1, "候補が同じなら読み直さない");
+    h.wait(super::catch_up::RESCAN_SECS);
+    h.tick();
+    assert_eq!(reads(), 2);
+    // merge されれば候補が変わるので、すぐ読み直して次を追いつかせる。
+    set_pr(&h, 1, |pr| pr.state = PrState::Merged);
+    h.tick();
+    assert_eq!(updates(&h), ["update #2 h2"]);
+}
+
+#[test]
+fn a_pr_without_the_issue_done_checks_in_its_body_is_declined_without_calling_the_reviewer() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.service.poll_works().unwrap();
+    h.service
+        .create_track(deck_api::CreateTrackRequest {
+            project: project(),
+            title: "完了の条件".into(),
+            column: deck_api::Column::InProgress,
+            priority: None,
+            tags: vec![],
+            links: vec![
+                deck_api::TrackItem::Pr(item(1)),
+                deck_api::TrackItem::Issue(item(12)),
+            ],
+            model: None,
+            idempotency_key: h.key(),
+        })
+        .unwrap();
+    h.github.repo.lock().unwrap().issue_bodies.insert(
+        12,
+        "## 完了の条件\n- `cargo test -p deck-agent`\n- `./repro.sh`（exit 1）\n".into(),
+    );
+    h.body(1, "- `cargo test -p deck-agent` → exit 0\n");
+    h.tick();
+    assert!(h.reviewer.requests().is_empty());
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Declined);
+    let text = review.review.as_deref().unwrap();
+    assert!(text.contains("Issue #12"), "{text}");
+    assert!(
+        text.contains("`./repro.sh`（exit 1 を期待。本文に書いていない）"),
+        "{text}"
+    );
+    assert!(!text.contains("`cargo test -p deck-agent`（"), "{text}");
+
+    // 結果をそろえて push し直せば、AI のレビューに進む。
+    h.body(
+        1,
+        "- `cargo test -p deck-agent` → exit 0\n- `./repro.sh` → exit 1\n",
+    );
+    h.push(1, "h1b");
+    h.tick();
+    assert_eq!(h.reviewer.requests().len(), 1);
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+}
+
+#[test]
+fn the_review_record_ends_with_the_table_of_changed_files_and_their_tests() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    {
+        let mut repo = h.github.repo.lock().unwrap();
+        repo.diffs.insert(
+            1,
+            Some(
+                "diff --git a/crates/s/src/q.rs b/crates/s/src/q.rs\n--- a/crates/s/src/q.rs\n\
+                 +++ b/crates/s/src/q.rs\n@@ -1 +1 @@\n-a\n+b\n\
+                 diff --git a/crates/s/src/new.rs b/crates/s/src/new.rs\n--- /dev/null\n\
+                 +++ b/crates/s/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n"
+                    .into(),
+            ),
+        );
+        repo.files.insert(
+            "crates/s/src/q.rs".into(),
+            "#[cfg(test)]\nmod tests {}\n".into(),
+        );
+        repo.files
+            .insert("crates/s/src/new.rs".into(), "fn n() {}\n".into());
+    }
+    h.tick();
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(
+        text.contains("［テストの対応］変えた本体のファイル 2 件"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "テストはあるが今回は変えていない:\n- `crates/s/src/q.rs`（同じファイルの中）"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("テストが見つからない:\n- `crates/s/src/new.rs`"),
+        "{text}"
+    );
+}
+
+/// 変えた本体のファイル `crates/s/src/new.rs` にテストが見つからない PR を開き、レビュー担当に
+/// テストの案を出させる。
+fn pr_with_test_ideas(h: &Harness, number: u32) {
+    h.open_pr(number);
+    h.github.repo.lock().unwrap().diffs.insert(
+        number,
+        Some(
+            "diff --git a/crates/s/src/new.rs b/crates/s/src/new.rs\n--- /dev/null\n\
+             +++ b/crates/s/src/new.rs\n@@ -0,0 +1 @@\n+fn n() {}\n"
+                .into(),
+        ),
+    );
+    h.reviewer
+        .suggest_tests(number, "- `crates/s/src/new.rs`: 空の入力で n が落ちないか");
+}
+
+fn test_ideas_attention(h: &Harness, number: u32) -> Option<AttentionItem> {
+    let id = AttentionId(format!("test-ideas:example:project-deck:{number}"));
+    lock(&h.service.inner).store.attention(&id).ok()
+}
+
+fn choose(h: &Harness, id: &AttentionId, index: u32) {
+    h.service
+        .answer_attention(
+            id,
+            AnswerRequest {
+                answer: AttentionAnswer::Choice(ChoiceAnswer {
+                    indexes: vec![index],
+                    edits: None,
+                }),
+                idempotency_key: h.key(),
+            },
+        )
+        .unwrap();
+}
+
+fn tracks(h: &Harness) -> Vec<Track> {
+    lock(&h.service.inner).store.state().unwrap().tracks
+}
+
+#[test]
+fn test_ideas_are_asked_and_adopting_them_makes_one_issue_and_one_todo_track() {
+    let h = reviewing(false);
+    h.service.poll_works().unwrap();
+    pr_with_test_ideas(&h, 1);
+    h.tick();
+    // 案は merge を止めない。PR はキューに進み、案は記録の表の後ろに残る。
+    let review = h.review(1);
+    assert_eq!(review.state, PrReviewState::Enqueued);
+    let text = review.review.unwrap();
+    assert!(
+        text.ends_with("［テストの案］\n- `crates/s/src/new.rs`: 空の入力で n が落ちないか"),
+        "{text}"
+    );
+    let asked = test_ideas_attention(&h, 1).expect("判断待ちを開く");
+    assert_eq!(asked.status, AttentionStatus::Open);
+    assert_eq!(asked.options, ["Track にする", "足さない"]);
+    assert_eq!(asked.recommended, None);
+    assert_eq!(asked.deadline, None);
+    assert!(asked.ask.contains("PR #1「PR 1」"), "{}", asked.ask);
+    // 答えるまでは何も作らない。
+    h.tick();
+    assert!(h.issues.created().is_empty());
+
+    choose(&h, &asked.id, 0);
+    h.tick();
+    let created = h.issues.created();
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0].0, "PR #1 で足すとよいテスト");
+    assert!(
+        created[0]
+            .1
+            .contains("- `crates/s/src/new.rs`: 空の入力で n が落ちないか"),
+        "{}",
+        created[0].1
+    );
+    assert!(
+        created[0]
+            .1
+            .contains("<!-- deck-test-ideas:example/project-deck#1 -->")
+    );
+    let made: Vec<Track> = tracks(&h)
+        .into_iter()
+        .filter(|t| t.title == "テストを足す: PR #1")
+        .collect();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0].column, deck_api::Column::Todo);
+    let issue = GitHubItem::new(repo(), IssueNumber(FIRST_ISSUE as u32));
+    assert_eq!(made[0].links[0].item, TrackItem::Issue(issue));
+
+    // 次の回も、サービスを入れ替えたあとに拾い直しても、二重には作らない。
+    h.tick();
+    lock(&h.service.merge_queue.get().unwrap().test_ideas).seeded = false;
+    h.tick();
+    assert_eq!(h.issues.created().len(), 1);
+    let again = tracks(&h)
+        .into_iter()
+        .filter(|t| t.title == "テストを足す: PR #1")
+        .count();
+    assert_eq!(again, 1);
+}
+
+#[test]
+fn declined_test_ideas_make_nothing_and_the_pr_is_not_asked_again() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.tick();
+    let asked = test_ideas_attention(&h, 1).unwrap();
+    choose(&h, &asked.id, 1);
+    h.tick();
+    assert!(h.issues.created().is_empty());
+    assert!(
+        !tracks(&h)
+            .iter()
+            .any(|t| t.title.starts_with("テストを足す"))
+    );
+    // 同じ PR に新しい push があって、また案が出ても、聞き直さない。
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .prs
+        .get_mut(&1)
+        .unwrap()
+        .head_sha = "h1b".into();
+    h.tick();
+    let still = test_ideas_attention(&h, 1).unwrap();
+    assert_eq!(still.status, AttentionStatus::Answered);
+}
+
+#[test]
+fn test_ideas_are_not_asked_when_every_changed_file_has_a_test() {
+    let h = reviewing(false);
+    pr_with_test_ideas(&h, 1);
+    h.github.repo.lock().unwrap().files.insert(
+        "crates/s/tests/new.rs".into(),
+        "#[test]\nfn t() {}\n".into(),
+    );
+    h.tick();
+    assert_eq!(h.review(1).state, PrReviewState::Enqueued);
+    assert!(!h.review(1).review.unwrap().contains("［テストの案］"));
+    assert!(test_ideas_attention(&h, 1).is_none());
+}
+
+#[test]
+fn a_declined_review_is_written_once_to_the_failure_record() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject(1, "境界の値で落ちる");
+    // 最初の回は記録を始めるだけで、この回の差し戻しは次の回に書く。
+    h.tick();
+    h.tick();
+    h.tick();
+    let file = h._home.path().join(super::INCIDENTS_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let line = &lines[0];
+    assert_eq!(line["kind"], "review_declined");
+    assert_eq!(line["key"], "review-declined:example/project-deck#1:h1");
+    assert_eq!(line["repo"], "example/project-deck");
+    assert_eq!(line["pr"], 1);
+    assert_eq!(line["head"], "h1");
+    assert_eq!(line["title"], "PR 1");
+    assert!(
+        line["reason"]
+            .as_str()
+            .unwrap()
+            .contains("境界の値で落ちる"),
+        "{line}"
+    );
+    assert!(line.get("before_start").is_none(), "{line}");
+}
+
+/// レビューの当たり外れの記録（#249）の行。
+fn findings(h: &Harness) -> Vec<serde_json::Value> {
+    let file = h._home.path().join(super::REVIEW_FINDINGS_FILE);
+    std::fs::read_to_string(&file)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_finding_is_rejected_when_only_the_body_changes_and_adopted_when_the_diff_does() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject_as(1, "テスト", "境界の値で落ちる");
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let verdict = &lines[0];
+    assert_eq!(verdict["type"], "verdict");
+    assert_eq!(verdict["repo"], "example/project-deck");
+    assert_eq!(verdict["pr"], 1);
+    assert_eq!(verdict["head"], "h1");
+    assert_eq!(verdict["pass"], false);
+    assert_eq!(verdict["kind"], "テスト");
+    assert_eq!(verdict["reviewer"], "fake");
+    assert_eq!(verdict["reason"], "境界の値で落ちる");
+    let first = verdict["review"].clone();
+
+    // 差分は同じで、本文だけ変えて押し返した。
+    set_pr(&h, 1, |pr| pr.body = "境界は仕様どおり".into());
+    h.push(1, "h1b");
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert_eq!(lines[1]["type"], "outcome");
+    assert_eq!(lines[1]["outcome"], "rejected");
+    assert_eq!(lines[1]["review"], first);
+    assert_eq!(lines[1]["head"], "h1b");
+    assert_eq!(lines[2]["head"], "h1b");
+    let second = lines[2]["review"].clone();
+
+    // 差分を直して通った。
+    h.github
+        .repo
+        .lock()
+        .unwrap()
+        .diffs
+        .insert(1, Some("+fixed".into()));
+    h.reviewer.accept(1);
+    h.push(1, "h1c");
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    assert_eq!(lines[3]["outcome"], "adopted");
+    assert_eq!(lines[3]["review"], second);
+    assert_eq!(lines[4]["type"], "verdict");
+    assert_eq!(lines[4]["pass"], true);
+    assert!(lines[4].get("kind").is_none(), "{:?}", lines[4]);
+
+    // 同じ head では書き足さない。
+    h.tick();
+    assert_eq!(findings(&h).len(), 5);
+}
+
+#[test]
+fn a_finding_on_a_closed_pr_is_marked_closed_once() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    h.reviewer.reject(1, "境界の値で落ちる");
+    h.tick();
+    set_pr(&h, 1, |pr| pr.state = PrState::Closed);
+    h.tick();
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[1]["outcome"], "pr_closed");
+    assert_eq!(lines[1]["review"], lines[0]["review"]);
+}
+
+#[test]
+fn checks_without_the_reviewer_leave_no_verdict() {
+    let h = reviewing(false);
+    h.open_pr(1);
+    set_pr(&h, 1, |pr| pr.title = "WIP: ログイン".into());
+    h.tick();
+    assert_eq!(h.review(1).state, deck_api::PrReviewState::Declined);
+    assert!(findings(&h).is_empty());
+}
+
+#[test]
+fn a_merged_revert_marks_the_reverted_pr() {
+    let h = harness();
+    h.open_pr(2);
+    set_pr(&h, 2, |pr| {
+        pr.title = "Revert \"PR 1 (#1)\"".into();
+        pr.body = "Reverts example/project-deck#1".into();
+    });
+    h.enqueue(2);
+    set_pr(&h, 2, |pr| pr.state = PrState::Merged);
+    h.tick();
+    h.tick();
+    let lines = findings(&h);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0]["outcome"], "reverted");
+    assert_eq!(lines[0]["pr"], 1);
+    assert_eq!(lines[0]["by_pr"], 2);
+    assert!(lines[0].get("review").is_none());
 }

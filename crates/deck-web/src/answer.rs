@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use deck_api::{
     AnswerRequest, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    IdempotencyKey, PermissionRequest,
+    AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +89,81 @@ pub fn edited_choice(index: u32, edits: &str) -> Option<AttentionAnswer> {
     })
 }
 
+/// 判断パケットの材料不足の印（#226）の文言。「材料不足：推しなし・前提なし」。欠けがなければ `None`。
+pub fn missing_label(missing: &[deck_api::PacketGap]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let names: Vec<&str> = missing.iter().map(|gap| gap.label()).collect();
+    Some(format!("材料不足：{}", names.join("・")))
+}
+
+/// 欠けているもの1つで、頼んだ側に足してほしいもの（[`ask_back_text`] とカードの説明に使う）。
+pub fn missing_need(gap: deck_api::PacketGap) -> &'static str {
+    use deck_api::PacketGap;
+    match gap {
+        PacketGap::Options => "選べる案を2つ以上",
+        PacketGap::Recommendation => "どれを推すかと、その理由",
+        PacketGap::Premise => "決める根拠になる事実や、今の状態",
+        PacketGap::Deadline => "いつまでに決める必要があるか（やり直せない判断なので）",
+    }
+}
+
+/// 材料不足の判断待ちに、文章で答えて聞き返す文（#226）。答えの欄に入れるだけで、送るのは利用者。
+/// 欠けがなければ `None`。
+pub fn ask_back_text(missing: &[deck_api::PacketGap]) -> Option<String> {
+    if missing.is_empty() {
+        return None;
+    }
+    let mut text = "決める材料が足りないので、次を足してもう一度聞いてください。".to_owned();
+    for gap in missing {
+        text.push_str("\n- ");
+        text.push_str(missing_need(*gap));
+    }
+    Some(text)
+}
+
+/// 判断パケットの機械チェックの集計（#226）の1行。「材料不足：調べた 40 件のうち 9 件（22%）。
+/// 推しなし 5・前提なし 3」。調べたものがなければ `None`。
+pub fn packet_stats_line(stats: &deck_api::PacketStats) -> Option<String> {
+    if stats.checked == 0 {
+        return None;
+    }
+    let mut line = format!(
+        "材料不足：調べた {} 件のうち {} 件",
+        stats.checked, stats.incomplete
+    );
+    if let Some(percent) = stats.incomplete_percent {
+        line.push_str(&format!("（{percent}%）"));
+    }
+    let gaps: Vec<String> = stats
+        .gaps
+        .iter()
+        .filter(|g| g.count > 0)
+        .map(|g| format!("{} {}", g.gap.label(), g.count))
+        .collect();
+    if !gaps.is_empty() {
+        line.push('。');
+        line.push_str(&gaps.join("・"));
+    }
+    Some(line)
+}
+
+/// 看板の上に出す注意の予算（#272）の1行。「判断待ち 3 件（いちばん古いのは 2時間前）・今日答えた 7 件」。
+/// `oldest` はいちばん古い待ちを「2時間前」の形にしたもの。`answered_today` が読めなければ、その分を省く。
+pub fn budget_line(open: usize, oldest: Option<&str>, answered_today: Option<u32>) -> String {
+    let mut line = format!("判断待ち {open} 件");
+    if open > 0
+        && let Some(oldest) = oldest
+    {
+        line.push_str(&format!("（いちばん古いのは {oldest}）"));
+    }
+    if let Some(answered) = answered_today {
+        line.push_str(&format!("・今日答えた {answered} 件"));
+    }
+    line
+}
+
 /// bot の書き込みの承認か。ツールの名前ではなく、Deck が付ける判断待ちの ID で見分ける。
 pub fn is_bot_write(id: &deck_api::AttentionId) -> bool {
     id.0.starts_with("dot-write:")
@@ -124,7 +199,11 @@ pub type SentAnswer = RetryKey<AttentionAnswer>;
 ///             ├─undo→ Idle
 ///             └─close→ Closed（送らない）
 /// Sending ─409→ Closed、400 など→ Rejected、ほかの失敗→ Failed ─retry→ Sending（同じ鍵）
+///         └─つながらない→ Queued ─つながった→ Sending（同じ鍵、待った順に1つずつ）
 /// ```
+///
+/// つながらずに送れなかった答えは `Queued`（オフラインの待ち行列、#219）に入れ、つながったら自動で
+/// 送り直す。送る途中の答えとして保存するので、ページを開き直しても残る。
 ///
 /// 一度でも送った答えのある判断待ちが閉じたときは、届いたかどうかを閉じた判断待ちの答えと比べて決め、
 /// 分からなければ `Unknown` にする（[`Holds`]）。
@@ -139,8 +218,10 @@ pub enum Hold {
     Sending { index: u32 },
     /// サービスが受け取った。
     Sent { index: u32 },
-    /// 送れなかった（つながらないなど）。判断待ちは開いたままなので、送り直せる。
+    /// 送れなかった（サービスの中の失敗など）。判断待ちは開いたままなので、送り直せる。
     Failed { index: u32, reason: String },
+    /// つながらずに送れなかった。つながったら自動で送り直す（オフラインの待ち行列）。
+    Queued { index: u32 },
     /// サービスが受け付けなかった（400 など）。送り直しても同じなので、送り直さずに理由だけ出す。
     Rejected { index: u32, reason: String },
     /// 送る前か送っている間に、判断待ちが閉じた（ほかで答えた・期限切れ・失効）。この答えは使われていない。
@@ -157,8 +238,10 @@ pub enum Outcome {
     Closed,
     /// 要求を受け付けなかった（400 など）。送り直しても同じ。
     Rejected(String),
-    /// 届かなかった・サービスの中の失敗など。同じ鍵で送り直せる。
+    /// サービスの中の失敗など。同じ鍵で送り直せる。
     Failed(String),
+    /// サービスに届かなかった（つながらない）。つながったら同じ鍵で送り直す。
+    Offline,
 }
 
 impl Outcome {
@@ -177,6 +260,7 @@ impl Outcome {
             {
                 Outcome::Rejected(failure.to_string())
             }
+            ClientError::Offline(_) => Outcome::Offline,
             _ => Outcome::Failed(failure.to_string()),
         }
     }
@@ -189,7 +273,7 @@ impl Hold {
     pub fn tap(&mut self, index: u32, now_ms: f64) -> bool {
         match self {
             Hold::Held { index: held, .. } if *held == index => false,
-            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } => {
+            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } | Hold::Queued { .. } => {
                 *self = Hold::Held {
                     index,
                     due_ms: now_ms + UNDO_MS,
@@ -232,7 +316,7 @@ impl Hold {
     /// 期限を待たずに送る（「今すぐ送る」、画面が隠れたとき、送り直し）。送る肢を返す。
     pub fn send_now(&mut self) -> Option<u32> {
         match *self {
-            Hold::Held { index, .. } | Hold::Failed { index, .. } => {
+            Hold::Held { index, .. } | Hold::Failed { index, .. } | Hold::Queued { index } => {
                 *self = Hold::Sending { index };
                 Some(index)
             }
@@ -250,6 +334,7 @@ impl Hold {
             Outcome::Closed => Hold::Closed { index },
             Outcome::Rejected(reason) => Hold::Rejected { index, reason },
             Outcome::Failed(reason) => Hold::Failed { index, reason },
+            Outcome::Offline => Hold::Queued { index },
         };
     }
 
@@ -257,7 +342,7 @@ impl Hold {
     /// 捨てたことを知らせるため `Closed` にする。そうしたら `true`。送っている間は応答に任せる。
     pub fn close(&mut self) -> bool {
         match *self {
-            Hold::Held { index, .. } | Hold::Failed { index, .. } => {
+            Hold::Held { index, .. } | Hold::Failed { index, .. } | Hold::Queued { index } => {
                 *self = Hold::Closed { index };
                 true
             }
@@ -273,15 +358,19 @@ impl Hold {
             | Hold::Sending { index }
             | Hold::Sent { index }
             | Hold::Failed { index, .. }
+            | Hold::Queued { index }
             | Hold::Rejected { index, .. }
             | Hold::Closed { index }
             | Hold::Unknown { index } => Some(index),
         }
     }
 
-    /// 肢を押せないか。持っている間は、ほかの肢に替えられるよう押せるままにする。
+    /// 肢を押せないか。持っている間と、つながるのを待っている間は、ほかの肢に替えられるよう押せるままにする。
     pub fn locks_choices(&self) -> bool {
-        !matches!(self, Hold::Idle | Hold::Held { .. } | Hold::Failed { .. })
+        !matches!(
+            self,
+            Hold::Idle | Hold::Held { .. } | Hold::Failed { .. } | Hold::Queued { .. }
+        )
     }
 
     /// 文章の回答と取り下げを押せないか。選んだ答えと食い違う答えを同時に送らないようにする。
@@ -317,6 +406,8 @@ pub struct HeldAnswer {
     closed_seq: u64,
     /// `Unknown` の答えを、閉じた判断待ちの答えと比べたか。
     checked: bool,
+    /// つながるのを待ち始めた（`Queued` になった）順。つながったら、この順に送る。
+    queued_seq: u64,
 }
 
 impl HeldAnswer {
@@ -419,6 +510,7 @@ impl Holds {
             keys: HashMap::new(),
             closed_seq: 0,
             checked: false,
+            queued_seq: 0,
         });
         let tapped = held.hold.tap(index, now_ms);
         if tapped {
@@ -473,6 +565,10 @@ impl Holds {
             return;
         };
         held.hold.finish(outcome);
+        if matches!(held.hold, Hold::Queued { .. }) {
+            self.seq += 1;
+            held.queued_seq = self.seq;
+        }
         if let Hold::Closed { index } = held.hold {
             // この肢の鍵は、届いていれば同じ応答が返るので、409 なら届いていない。
             if held.keys.keys().any(|&other| other != index) {
@@ -639,20 +735,27 @@ impl Holds {
             .items
             .iter()
             .filter_map(|(id, held)| {
-                let (Hold::Held { index, .. } | Hold::Sending { index }) = held.hold else {
+                let (Hold::Held { index, .. } | Hold::Sending { index } | Hold::Queued { index }) =
+                    held.hold
+                else {
                     return None;
                 };
-                Some(Pending {
-                    id: id.clone(),
-                    index,
-                    key: held.keys.get(&index).cloned(),
-                    label: held.label_of(index),
-                    ask: held.ask.clone(),
-                })
+                let order = (held.queued_seq == 0, held.queued_seq);
+                Some((
+                    order,
+                    Pending {
+                        id: id.clone(),
+                        index,
+                        key: held.keys.get(&index).cloned(),
+                        label: held.label_of(index),
+                        ask: held.ask.clone(),
+                    },
+                ))
             })
             .collect();
-        pending.sort_by(|a, b| a.id.cmp(&b.id));
-        pending
+        // つながるのを待っている答えを待った順に先に並べる（開き直したページはこの順に送る）。
+        pending.sort_by(|(a_order, a), (b_order, b)| a_order.cmp(b_order).then(a.id.cmp(&b.id)));
+        pending.into_iter().map(|(_, pending)| pending).collect()
     }
 
     /// 保存してあった送る途中の答えを、すぐ送る持ち方で戻す。もう持っている判断待ちは飛ばす。
@@ -679,15 +782,198 @@ impl Holds {
                         .unwrap_or_default(),
                     closed_seq: 0,
                     checked: false,
+                    queued_seq: 0,
                 },
             );
         }
         restored
     }
+
+    /// つながるのを待っている答えの判断待ち。待ち始めた順（つながったら、この順に1つずつ送る）。
+    pub fn queued(&self) -> Vec<AttentionId> {
+        let mut queued: Vec<_> = self
+            .items
+            .iter()
+            .filter(|(_, held)| matches!(held.hold, Hold::Queued { .. }))
+            .map(|(id, held)| (held.queued_seq, id.clone()))
+            .collect();
+        queued.sort();
+        queued.into_iter().map(|(_, id)| id).collect()
+    }
 }
+
+/// Markdown の問いを、記号（``` や `、箇条書きの印、強調の * など）を外した1行の文にする。
+/// 一覧の行や知らせのように、Markdown を描かない狭い所に出す。コードの囲みは中身を空白でつなぐ。
+/// `max` 文字を超えたら切って「…」を付ける。
+pub fn plain_line(markdown: &str, max: usize) -> String {
+    let mut text = String::new();
+    for block in crate::markdown::parse(markdown) {
+        push_block(&mut text, &block);
+    }
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut short: String = joined.chars().take(max).collect();
+    if joined.chars().count() > max {
+        short.push('…');
+    }
+    short
+}
+
+fn push_block(out: &mut String, block: &crate::markdown::Block) {
+    use crate::markdown::Block;
+    match block {
+        Block::Paragraph(inlines) | Block::Heading(_, inlines) => push_inlines(out, inlines),
+        Block::Quote(blocks) => blocks.iter().for_each(|b| push_block(out, b)),
+        Block::List { items, .. } => items
+            .iter()
+            .flat_map(|item| &item.blocks)
+            .for_each(|b| push_block(out, b)),
+        Block::Code { body, .. } => out.push_str(body),
+        Block::Table { head, rows, .. } => head
+            .iter()
+            .chain(rows.iter().flatten())
+            .for_each(|cell| push_inlines(out, cell)),
+        Block::Rule => {}
+    }
+    out.push(' ');
+}
+
+fn push_inlines(out: &mut String, inlines: &[crate::markdown::Inline]) {
+    use crate::markdown::Inline;
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) | Inline::Code(text) => out.push_str(text),
+            Inline::Break => out.push(' '),
+            Inline::Emphasis(children)
+            | Inline::Strong(children)
+            | Inline::Strike(children)
+            | Inline::Link { children, .. } => push_inlines(out, children),
+        }
+    }
+}
+
+/// 文を、知らせに出せる長さの1行にする。最初の空でない行を `max` 文字までにし、切ったら「…」を付ける。
+pub fn one_line(text: &str, max: usize) -> String {
+    let line = text
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let mut short: String = line.chars().take(max).collect();
+    if line.chars().count() > max {
+        short.push('…');
+    }
+    short
+}
+
+/// 答えを送り終えたことを伝える知らせの文。答えた判断待ちは一覧から消えるので、何に何と答えたかを残す。
+/// `summary` はサービスが閉じた判断待ちに付ける答えの要約（[`deck_api::AttentionDisplay::answer_summary`]）。
+pub fn receipt_text(ask: &str, summary: Option<&str>) -> String {
+    match summary.map(|s| one_line(s, RECEIPT_SUMMARY_CHARS)) {
+        Some(summary) if !summary.is_empty() => {
+            format!("「{ask}」に回答しました（{summary}）。")
+        }
+        _ => format!("「{ask}」に回答しました。"),
+    }
+}
+
+/// 答えを送れなかった（送っている間に判断待ちが閉じた）ことを伝える知らせの文。
+pub fn receipt_failed_text(ask: &str, message: &str) -> String {
+    format!("「{ask}」への答えは届いていません：{message}")
+}
+
+/// 閉じた判断待ちの札。済んだことを、暗くする代わりに言葉で出す。`ok` は利用者（か設定）が答えたもの。
+pub fn resolved_label(item: &AttentionItem) -> (&'static str, bool) {
+    match (item.resolution, item.status) {
+        (Some(AttentionResolution::Superseded), _) => ("失効", false),
+        (Some(AttentionResolution::Expired), _) => ("期限切れ", false),
+        _ if item.is_by_policy() => ("自動で回答", true),
+        (None, AttentionStatus::Dismissed) => ("取り下げ", false),
+        _ => ("回答済み", true),
+    }
+}
+
+/// 回答の知らせに出す、答えの要約の長さの上限（文字）。
+const RECEIPT_SUMMARY_CHARS: usize = 40;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn budget_line_reads_naturally() {
+        assert_eq!(
+            super::budget_line(3, Some("2時間前"), Some(7)),
+            "判断待ち 3 件（いちばん古いのは 2時間前）・今日答えた 7 件"
+        );
+        assert_eq!(
+            super::budget_line(0, None, Some(4)),
+            "判断待ち 0 件・今日答えた 4 件"
+        );
+        assert_eq!(
+            super::budget_line(1, Some("たった今"), None),
+            "判断待ち 1 件（いちばん古いのは たった今）"
+        );
+    }
+
+    #[test]
+    fn asking_back_lists_what_to_add() {
+        use deck_api::PacketGap;
+        assert_eq!(super::ask_back_text(&[]), None);
+        assert_eq!(
+            super::ask_back_text(&[PacketGap::Recommendation, PacketGap::Premise]).as_deref(),
+            Some(
+                "決める材料が足りないので、次を足してもう一度聞いてください。\n- どれを推すかと、その理由\n- 決める根拠になる事実や、今の状態"
+            )
+        );
+    }
+
+    #[test]
+    fn packet_stats_read_as_one_line() {
+        use deck_api::{PacketGap, PacketGapCount, PacketStats};
+        assert_eq!(super::packet_stats_line(&PacketStats::default()), None);
+        let stats = PacketStats {
+            checked: 40,
+            incomplete: 9,
+            incomplete_percent: Some(22),
+            gaps: vec![
+                PacketGapCount {
+                    gap: PacketGap::Options,
+                    count: 0,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Recommendation,
+                    count: 5,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Premise,
+                    count: 3,
+                },
+            ],
+        };
+        assert_eq!(
+            super::packet_stats_line(&stats).as_deref(),
+            Some("材料不足：調べた 40 件のうち 9 件（22%）。推しなし 5・前提なし 3")
+        );
+        let clean = PacketStats {
+            checked: 4,
+            incomplete: 0,
+            incomplete_percent: Some(0),
+            gaps: Vec::new(),
+        };
+        assert_eq!(
+            super::packet_stats_line(&clean).as_deref(),
+            Some("材料不足：調べた 4 件のうち 0 件（0%）")
+        );
+    }
+
+    #[test]
+    fn missing_label_lists_each_gap() {
+        use deck_api::PacketGap;
+        assert_eq!(super::missing_label(&[]), None);
+        assert_eq!(
+            super::missing_label(&[PacketGap::Recommendation, PacketGap::Premise]).as_deref(),
+            Some("材料不足：推しなし・前提なし")
+        );
+    }
+
     use deck_api::Truncation;
 
     use super::*;
@@ -722,6 +1008,7 @@ mod tests {
 
     fn api_error(kind: ApiErrorKind) -> ClientError {
         ClientError::Api(deck_api::ApiError {
+            hint: None,
             kind,
             message: "失敗".into(),
         })
@@ -737,6 +1024,70 @@ mod tests {
 
     fn conflict() -> ClientError {
         api_error(ApiErrorKind::Conflict)
+    }
+
+    #[test]
+    fn receipt_says_what_was_answered() {
+        assert_eq!(
+            receipt_text("どれにしますか", Some("A、B")),
+            "「どれにしますか」に回答しました（A、B）。"
+        );
+        // 要約がない（古いサービス）・空のときは、答えたことだけを言う。
+        assert_eq!(
+            receipt_text("どれにしますか", None),
+            "「どれにしますか」に回答しました。"
+        );
+        assert_eq!(
+            receipt_text("どれにしますか", Some("  \n")),
+            "「どれにしますか」に回答しました。"
+        );
+        // 文章の答えは長いので、最初の行を切って出す。
+        let long = format!("{}\n2行目", "あ".repeat(50));
+        assert_eq!(
+            receipt_text("問い", Some(&long)),
+            format!("「問い」に回答しました（{}…）。", "あ".repeat(40))
+        );
+        assert_eq!(
+            receipt_failed_text("問い", "もう閉じています"),
+            "「問い」への答えは届いていません：もう閉じています"
+        );
+    }
+
+    #[test]
+    fn resolved_label_says_how_it_closed() {
+        let mut closed = item(&["A"], false, None);
+        closed.status = AttentionStatus::Answered;
+        assert_eq!(resolved_label(&closed), ("回答済み", true));
+        closed.by_policy = Some(true);
+        assert_eq!(resolved_label(&closed), ("自動で回答", true));
+        closed.by_policy = None;
+        closed.resolution = Some(AttentionResolution::Expired);
+        assert_eq!(resolved_label(&closed), ("期限切れ", false));
+        closed.status = AttentionStatus::Dismissed;
+        closed.resolution = Some(AttentionResolution::Superseded);
+        assert_eq!(resolved_label(&closed), ("失効", false));
+        closed.resolution = None;
+        assert_eq!(resolved_label(&closed), ("取り下げ", false));
+    }
+
+    #[test]
+    fn plain_line_drops_the_markdown_marks() {
+        let ask = "次を実行してよいですか？\n\n```bash\ngit pull\ncargo test\n```\n\n- **速い**方\n- `--release` で";
+        assert_eq!(
+            plain_line(ask, 100),
+            "次を実行してよいですか？ git pull cargo test 速い方 --release で"
+        );
+        assert_eq!(plain_line(ask, 5), "次を実行し…");
+        // HTML は文字のまま（描かないので害はない）。空の問いは空。
+        assert_eq!(plain_line("<b>x</b>", 20), "<b>x</b>");
+        assert_eq!(plain_line("", 20), "");
+    }
+
+    #[test]
+    fn one_line_takes_the_first_non_empty_line() {
+        assert_eq!(one_line("\n  一行目 \n二行目", 10), "一行目");
+        assert_eq!(one_line("abcdef", 3), "abc…");
+        assert_eq!(one_line("", 3), "");
     }
 
     #[test]
@@ -864,7 +1215,9 @@ mod tests {
         let mut hold = Hold::default();
         hold.tap(1, 0.0);
         hold.send_now();
-        hold.finish(Outcome::of(&Err::<(), _>(ClientError::Offline("x".into()))));
+        hold.finish(Outcome::of(&Err::<(), _>(api_error(
+            ApiErrorKind::Internal,
+        ))));
         assert!(matches!(hold, Hold::Failed { index: 1, .. }));
         assert!(!hold.locks_choices());
         assert!(!hold.locks_other_answers());
@@ -873,6 +1226,28 @@ mod tests {
         // 送れなかったまま判断待ちが閉じたら、送らずに知らせる。
         assert!(hold.close());
         assert_eq!(hold, Hold::Closed { index: 1 });
+    }
+
+    #[test]
+    fn an_answer_sent_while_offline_waits_and_goes_when_connected() {
+        let mut hold = Hold::default();
+        hold.tap(1, 0.0);
+        hold.send_now();
+        hold.finish(Outcome::Offline);
+        assert_eq!(hold, Hold::Queued { index: 1 });
+        // 待っている間は、ほかの肢に替えられる。文章で答えたり取り下げたりはできない（自動で送るため）。
+        assert!(!hold.locks_choices());
+        assert!(hold.locks_other_answers());
+        assert!(!hold.undo());
+        assert_eq!(hold.chosen(), Some(1));
+        // つながったら送る。
+        assert_eq!(hold.send_now(), Some(1));
+        hold.finish(Outcome::Sent);
+        assert_eq!(hold, Hold::Sent { index: 1 });
+        // 待っている間に判断待ちが閉じたら、送らずに知らせる。
+        let mut hold = Hold::Queued { index: 0 };
+        assert!(hold.close());
+        assert_eq!(hold, Hold::Closed { index: 0 });
     }
 
     #[test]
@@ -1022,6 +1397,41 @@ mod tests {
     }
 
     #[test]
+    fn offline_answers_queue_in_order_and_survive_a_reload() {
+        let (a, b) = (AttentionId("a".into()), AttentionId("b".into()));
+        let mut new_key = keys();
+        let mut holds = Holds::default();
+        // b を先に送ってつながらず、次に a。
+        for id in [&b, &a] {
+            holds.tap(id, 0, "はい".into(), "どれ".into(), 0.0);
+            holds.start_send(id, 0.0, true, &mut new_key).unwrap();
+            holds.finish(id, Outcome::Offline);
+        }
+        assert_eq!(holds.queued(), [b.clone(), a.clone()]);
+        // 待っている答えは保存し、開き直したら同じ鍵で送る。
+        let pending = holds.pending();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|p| p.key.is_some()));
+        assert_eq!(pending[0].id, b, "待った順に保存する");
+        let mut reopened = Holds::default();
+        assert_eq!(reopened.restore(pending.clone()), [b.clone(), a.clone()]);
+        let request = reopened.start_send(&b, 0.0, true, &mut new_key).unwrap();
+        assert_eq!(
+            Some(request.idempotency_key),
+            pending.iter().find(|p| p.id == b).unwrap().key
+        );
+        // つながったら待った順に送り、届いたものは待ち行列から外れる。
+        let request = holds.start_send(&b, 0.0, true, &mut new_key).unwrap();
+        assert_eq!(request.idempotency_key.0, "k1");
+        holds.finish(&b, Outcome::Sent);
+        assert_eq!(holds.queued(), std::slice::from_ref(&a));
+        // 待っている間に閉じた判断待ちは、一度送りかけたので「分からない」として確かめる。
+        assert!(holds.close_missing(|id| id != &a));
+        assert!(holds.queued().is_empty());
+        assert_eq!(holds.get(&a).unwrap().hold, Hold::Unknown { index: 0 });
+    }
+
+    #[test]
     fn switching_back_to_an_option_reuses_its_key() {
         let id = AttentionId("a1".into());
         let mut new_key = keys();
@@ -1129,10 +1539,7 @@ mod tests {
                 "{kind:?}"
             );
         }
-        assert!(matches!(
-            outcome(ClientError::Offline("x".into())),
-            Outcome::Failed(_)
-        ));
+        assert_eq!(outcome(ClientError::Offline("x".into())), Outcome::Offline);
         assert!(matches!(
             outcome(ClientError::Decode("x".into())),
             Outcome::Failed(_)

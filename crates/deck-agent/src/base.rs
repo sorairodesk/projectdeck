@@ -60,6 +60,9 @@ pub struct LaunchSpec {
     /// 起動時にシステムプロンプトの末尾に足すファイル（dot の記憶など）。中身を読んで
     /// `--append-system-prompt` で渡す。
     pub system_prompt_files: Vec<PathBuf>,
+    /// [`LaunchSpec::system_prompt_files`] の後ろに足す文（Deck が組み立てた短い案内。作業セッションに
+    /// 渡す AI の構成の skill の名前など）。
+    pub system_prompt_texts: Vec<String>,
     /// 新しいセッションと fork で使うセッション ID。`claude -p` は最初の入力まで ID を出さないので、
     /// Deck が決めて `--session-id` で渡す。呼ぶ側は `None` にし、[`AgentRuntime::start`] が埋める。
     /// [`crate::ProcessPool`] だけは、順番待ちの前に決めた ID を入れて中の runtime に渡す。
@@ -90,6 +93,12 @@ pub struct LaunchSpec {
     /// 起動のときに checkout しているのがこのブランチのときだけ使う（[`crate::launch_push_branch`]）。
     /// `None` なら push はいつも確認する。別の端末で動くセッションでは使わない。
     pub push_branch: Option<String>,
+    /// 作業用のセッションにだけ `--plugin-dir` で渡すプラグインのフォルダ（絶対パス）。AI の構成
+    /// （docs/agent-config.md）の commit ごとのフォルダの中を指す。呼ぶ側が起動の時点の `current` を
+    /// 実際のフォルダに解いて渡すので、起動のあとに `current` が変わっても、このセッションの skill は
+    /// 変わらない。会話用と統括 dot（skill を読まない）と、別の端末で動くセッション（パスがその端末にない）
+    /// には渡さない。
+    pub plugin_dirs: Vec<PathBuf>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は
@@ -265,6 +274,10 @@ pub trait AgentRuntime: Send {
     /// 前に呼んでから届いた出来事を、届いた順に取り出す。呼ぶ間隔は deck-service が決める
     /// （途中経過をまとめる間隔もこれで決まる）。記録の時刻は deck-service が `commit` に渡す時刻になる。
     fn drain_events(&mut self) -> Vec<DeckEvent>;
+    /// 前に呼んでから届いた実行の記録（スパン、#160）。出来事とは別に保存する。記録を作らない実装は空。
+    fn drain_spans(&mut self) -> Vec<deck_api::TraceSpan> {
+        Vec::new()
+    }
     /// 子プロセスが動いているセッションと、起こす順番を待っているセッション（終わったものは含まない）。
     /// 待機中のセッションは出来事を出さないので、deck-service はこの一覧と
     /// [`AgentRuntime::parked_sessions`] を定期的に観測して `freshness` を保つ。
@@ -273,6 +286,9 @@ pub trait AgentRuntime: Send {
     fn parked_sessions(&self) -> Vec<SessionId> {
         Vec::new()
     }
+    /// セッションを動かす実行役の名前（[`crate::Executor::name`]）。起動の記録に残す。包む runtime は
+    /// 中のものに任せる（既定を持たせないのは、包むときに任せ忘れて別の名前を残さないため）。
+    fn executor_name(&self) -> &'static str;
     /// このセッションに送ると、順番を待たずに処理が始まる。
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true
@@ -316,11 +332,15 @@ pub trait CliReader: Send {
     fn read_line(&mut self) -> Result<Option<String>, AgentError>;
 }
 
-/// 子プロセスを起動する。本物は `claude` を起動し、deck-agent のテストでは
+/// 子プロセスを起動する。本物は実行役（既定は `claude`）を起動し、deck-agent のテストでは
 /// [`crate::fake::FakeCliLauncher`] に差し替える。
 pub trait CliLauncher: Send + Sync {
     type Writer: CliWriter;
     type Reader: CliReader;
+    /// [`CliLauncher::launch`] が起動する実行役（[`crate::Executor`]）。[`crate::ClaudeRuntime`] は
+    /// これでセッションの状態（出力の読み方）を作るので、`launch` と同じ実行役を返すこと。
+    /// 別の起動役を包むものは、中身の `executor()` をそのまま返す。
+    fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
 }

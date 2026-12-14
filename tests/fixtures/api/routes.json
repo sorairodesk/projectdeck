@@ -180,6 +180,16 @@
     "path": "/v2/ideas/{idea}/draft"
   },
   {
+    "method": "PUT",
+    "name": "update_idea",
+    "path": "/v2/ideas/{idea}/text"
+  },
+  {
+    "method": "POST",
+    "name": "delete_idea",
+    "path": "/v2/ideas/{idea}/delete"
+  },
+  {
     "method": "POST",
     "name": "set_idea_issue_setting",
     "path": "/v2/idea-issue-settings"
@@ -193,6 +203,76 @@
     "method": "POST",
     "name": "set_agent_settings",
     "path": "/v2/agent-settings"
+  },
+  {
+    "method": "GET",
+    "name": "get_harnesses",
+    "path": "/v2/harnesses"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_harness",
+    "path": "/v2/project-harness"
+  },
+  {
+    "method": "GET",
+    "name": "get_notification_settings",
+    "path": "/v2/notification-settings"
+  },
+  {
+    "method": "POST",
+    "name": "set_notification_settings",
+    "path": "/v2/notification-settings"
+  },
+  {
+    "method": "POST",
+    "name": "test_notification",
+    "path": "/v2/notification-settings/test"
+  },
+  {
+    "method": "GET",
+    "name": "get_overnight",
+    "path": "/v2/overnight"
+  },
+  {
+    "method": "POST",
+    "name": "set_overnight",
+    "path": "/v2/overnight"
+  },
+  {
+    "method": "GET",
+    "name": "get_overnight_summary",
+    "path": "/v2/overnight/summary"
+  },
+  {
+    "method": "GET",
+    "name": "list_mcp_servers",
+    "path": "/v2/mcp-servers"
+  },
+  {
+    "method": "POST",
+    "name": "set_mcp_server",
+    "path": "/v2/mcp-servers"
+  },
+  {
+    "method": "POST",
+    "name": "delete_mcp_server",
+    "path": "/v2/mcp-servers/delete"
+  },
+  {
+    "method": "POST",
+    "name": "test_mcp_server",
+    "path": "/v2/mcp-servers/test"
+  },
+  {
+    "method": "POST",
+    "name": "preview_mcp_import",
+    "path": "/v2/mcp-servers/import/preview"
+  },
+  {
+    "method": "POST",
+    "name": "import_mcp_servers",
+    "path": "/v2/mcp-servers/import"
   },
   {
     "method": "GET",
@@ -213,6 +293,11 @@
     "method": "POST",
     "name": "post_report",
     "path": "/v2/projects/{project}/reports"
+  },
+  {
+    "method": "GET",
+    "name": "list_mcp_calls",
+    "path": "/v2/mcp-calls"
   },
   {
     "method": "GET",
@@ -248,6 +333,11 @@
     "method": "POST",
     "name": "remove_project_icon",
     "path": "/v2/projects/{project}/icon/remove"
+  },
+  {
+    "method": "GET",
+    "name": "get_board_drift",
+    "path": "/v2/board/drift"
   },
   {
     "method": "GET",
@@ -320,6 +410,11 @@
     "path": "/v2/tracks/{track}/after"
   },
   {
+    "method": "POST",
+    "name": "triage_track",
+    "path": "/v2/tracks/{track}/triage"
+  },
+  {
     "method": "GET",
     "name": "get_pick_context",
     "path": "/v2/ui-pick/context"
@@ -378,6 +473,11 @@
     "method": "GET",
     "name": "get_host_capacity",
     "path": "/v2/host-capacity"
+  },
+  {
+    "method": "GET",
+    "name": "get_cost_ledger",
+    "path": "/v2/cost-ledger"
   },
   {
     "method": "POST",

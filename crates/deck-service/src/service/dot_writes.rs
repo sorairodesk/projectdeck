@@ -14,6 +14,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 
+use crate::check_model;
 use deck_store::{BoardMove, IdempotentResponse, StoreWrite};
 use serde_json::{Map, Value, json};
 
@@ -41,6 +42,9 @@ pub(super) enum DotWrite {
         /// 作業で触る区画（`lane_lock.rs`）。
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         lanes: Vec<String>,
+        /// 作業のモデル（`Track::model`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     MoveTrack {
         project: ProjectId,
@@ -92,6 +96,20 @@ pub(super) enum DotWrite {
         /// できた Issue を手で付けた link として足す Track。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         track: Option<TrackId>,
+        /// 頼んだとき `track` が採用の列にあった（いつも利用者の承認を挟んだ）。省くと `false`。行うときに
+        /// Track が採用の列に動いていて、これが `false` なら作らない（承認を飛ばして採用した Track に
+        /// Issue を足し、bot が承認なしに始められるようにしないため）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adopted_track: bool,
+    },
+    /// Idea の Track のつないだ Issue に、精査のコメントを書く（#163）。勧めを書くだけで、採用・保留・
+    /// 見送りは利用者が決める。
+    ReviewIdea {
+        project: ProjectId,
+        track: TrackId,
+        issues: Vec<GitHubItem>,
+        recommend: IdeaRecommendation,
+        text: String,
     },
 }
 
@@ -106,7 +124,9 @@ impl DotWrite {
             DotWrite::MoveTrack { .. } => DotWriteKind::MoveTrack.risk(),
             DotWrite::StartSession { .. } => DotWriteKind::StartSession.risk(),
             DotWrite::SendMessage { .. } => DotWriteKind::SendMessage.risk(),
-            DotWrite::EnqueuePr { .. } | DotWrite::CreateIssue { .. } => RiskTier::Irreversible,
+            DotWrite::EnqueuePr { .. }
+            | DotWrite::CreateIssue { .. }
+            | DotWrite::ReviewIdea { .. } => RiskTier::Irreversible,
         }
     }
 
@@ -131,6 +151,9 @@ enum Gate {
     Enqueue {
         auto: bool,
     },
+    /// 設定にかかわらず、利用者の承認を必ず挟む。採用した Track に bot が新しい Issue を足すのは、
+    /// その Issue の作業を採用することになる（#319 のマージキューの判定は Track の列を見る）。
+    Always,
 }
 
 /// ツールの入力を確かめた結果。
@@ -162,6 +185,7 @@ struct CreateTrackArgs {
     links: Vec<LinkArg>,
     #[serde(default)]
     lanes: Vec<String>,
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -194,6 +218,8 @@ struct StartSessionArgs {
     /// 作業で触る区画。あれば Track の区画を書き換えてから、区画のロックを確かめる。
     lanes: Option<Vec<String>>,
     host: Option<String>,
+    /// 作業の前の確認（`service/clarify.rs`）。今は省ける。
+    clarify: Option<super::clarify::ClarifyArgs>,
 }
 
 #[derive(Deserialize)]
@@ -206,6 +232,44 @@ struct CreateIssueArgs {
     body: String,
     idea: Option<IdeaId>,
     track: Option<TrackId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewIdeaArgs {
+    track: TrackId,
+    recommend: IdeaRecommendation,
+    text: String,
+}
+
+/// 精査の本文の上限（文字数）。
+const MAX_REVIEW_CHARS: usize = 8000;
+
+/// bot が精査を書ける、Track のつないだ Issue。取り込み済みで、外の人のものでなく、見送っても、
+/// 今も続く保留をしてもいないもの（保留を決めるのは利用者なので、寝かせている Idea には書かない）。
+fn reviewable_issues(state: &StoredState, track: &Track, now: Timestamp) -> Vec<GitHubItem> {
+    track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => Some(item.clone()),
+            _ => None,
+        })
+        .filter(|item| {
+            state.works.iter().any(|w| {
+                w.work.project == track.project
+                    && w.work.issue == item.number()
+                    && same_repo(&w.work.repo, item.repo())
+                    && w.outside_author.is_none()
+                    && !super::tracks::declined(w)
+                    && !w
+                        .triage
+                        .as_ref()
+                        .and_then(|triage| triage.hold.as_ref())
+                        .is_some_and(|hold| hold.is_active(now))
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -274,7 +338,7 @@ fn open_track<'a>(state: &'a StoredState, id: &TrackId) -> Result<&'a Track, Api
 }
 
 /// 書類のパスが企画の中を指し、Issue・PR が企画のリポジトリのもので、まだどの Track にも入っていない
-/// ことを確かめる。承認を頼む前に断れるように、ここでも調べる。
+/// こと、Issue が外の人の書いたものでないことを確かめる。承認を頼む前に断れるように、ここでも調べる。
 fn check_links(
     state: &StoredState,
     project: &ProjectId,
@@ -309,8 +373,41 @@ fn check_links(
                 format!("{item} は企画 {project} のリポジトリではない"),
             ));
         }
+        // 外の人が書いた Issue を Track に入れるのは、利用者の取り込み（#319）。PR の link でも同じ番号の
+        // Issue は同じ作業を指すので、種類によらず調べる。まだ取り込んでいない Issue は、書いた人が
+        // 分からないので断る。
+        let work = state.works.iter().find(|w| {
+            w.work.project == *project
+                && w.work.issue == item.number()
+                && same_repo(&w.work.repo, item.repo())
+        });
+        if let Some(author) = work.and_then(|w| w.outside_author.as_deref()) {
+            return Err(api_error(
+                ApiErrorKind::Forbidden,
+                format!(
+                    "{item} は外の人（{author}）が書いた Issue なので、Track に入れるのは利用者が決める"
+                ),
+            ));
+        }
+        // 利用者が見送った Issue（#163）を bot が Track に戻さない。戻すのは利用者がラベルを外したとき。
+        if work.is_some_and(super::tracks::declined) {
+            return Err(conflict(format!(
+                "{item} は利用者が見送った Issue（「{IDEA_DECLINED_LABEL}」ラベル）なので、Track に入れない"
+            )));
+        }
+        if work.is_none() && matches!(link, TrackItem::Issue(_)) {
+            return Err(conflict(format!(
+                "{item} はまだ Deck が取り込んでいない Issue なので、次の取得のあとで付ける"
+            )));
+        }
+        // リポジトリの名前は大文字小文字を区別しない（`adopted_work` と同じ）。
         let taken = state.tracks.iter().any(|t| {
-            t.archived_at.is_none() && t.links.iter().any(|l| l.item.github() == Some(item))
+            t.archived_at.is_none()
+                && t.links.iter().any(|l| {
+                    l.item.github().is_some_and(|other| {
+                        same_repo(other.repo(), item.repo()) && other.number() == item.number()
+                    })
+                })
         });
         if taken {
             return Err(conflict(format!("{item} はもう別の Track に入っている")));
@@ -412,11 +509,51 @@ fn dot_write_report(
     )
 }
 
-/// bot が承認なしに作業を始めてよい Issue のラベル（掲示板の `adopted_label` を省いたときの名前）。
-/// 書き込み権限のある人しか付けられない。
+/// 採用のラベル（掲示板の `adopted_label` を省いたときの名前）。Deck が Track を採用の列に上げると
+/// GitHub の Issue に付け、下げると外す（`board_sync.rs`）。書き込み権限のある人しか付けられない。
+/// bot が拾う条件ではない（[`adopted_work`]）。
 pub(crate) const PICKUP_LABEL: &str = "採用";
 
-/// 作業の Issue に拾ってよい印のラベル（`label`）が付いているか。
+/// 採用していない作業の Issue を言う言葉。承認待ちと窓口の断りに使う。
+pub(crate) const NOT_ADOPTED: &str =
+    "採用した Track（Todo・作業中・Preview）につないだ Issue ではない";
+
+/// 作業の Issue を、利用者が Deck で採用しているか（#299）。Deck が取り込んだ Issue で、同じ企画の
+/// しまっていない Track がその Issue をつなぎ、つなぐ Track がどれも採用の列（Todo・作業中・Preview）に
+/// あるとき。取り込む前の Issue は作業を始められない（`work_of`）ので、拾うものに数えない。
+///
+/// bot が承認なしに作業を始める（[`Service::dot_write`] の `start_track_session`）、窓口から作業の
+/// セッションに送る（`send_to_session`）、Todo の知らせに載せる（`todo_notice.rs`）、夜に許す
+/// （`overnight_decide.rs`）の条件はこれ1つにする。Idea・Done から上げられるのは利用者だけで
+/// （`move_track`）、bot は採用の列に Track を作れず（`create_track`）、採用した Track に Issue を
+/// 足すのにも承認が要る（`create_issue`）。GitHub の Status とラベルは Track の列を動かさない
+/// （`board_sync.rs`）。なので列が、利用者が採用した印になる（#319 のマージキューの判定と同じ）。
+pub(super) fn adopted_work(state: &StoredState, work: &WorkRef) -> bool {
+    let imported = state.works.iter().any(|w| {
+        w.work.project == work.project
+            && w.work.issue == work.issue
+            && same_repo(&w.work.repo, &work.repo)
+    });
+    if !imported {
+        return false;
+    }
+    let mut tracks = state
+        .tracks
+        .iter()
+        .filter(|t| t.archived_at.is_none() && t.project == work.project)
+        .filter(|t| {
+            t.links.iter().any(|link| {
+                matches!(&link.item, TrackItem::Issue(item)
+                    if same_repo(item.repo(), &work.repo) && item.number() == work.issue)
+            })
+        })
+        .peekable();
+    tracks.peek().is_some() && tracks.all(|t| merge_queue::adopted_column(t.column))
+}
+
+/// 作業の Issue に、GitHub の採用のラベル（`label`）が付いているか。拾う条件には使わない
+/// （[`adopted_work`]）。看板のずれ（`board_sync/drift.rs`）で、ラベルが Deck の列と食い違う Issue を
+/// 見つけるのに使う。
 pub(super) fn picked_up(state: &StoredState, work: &WorkRef, label: &str) -> bool {
     state.works.iter().any(|w| {
         w.work.project == work.project
@@ -426,10 +563,21 @@ pub(super) fn picked_up(state: &StoredState, work: &WorkRef, label: &str) -> boo
     })
 }
 
+/// 企画の dot が、承認を待たずに作業を始められる（作業の開始の承認が「自動」）。
+pub(super) fn starts_without_approval(state: &StoredState, project: &ProjectId) -> bool {
+    !needs_approval(
+        state,
+        Gate::Kind(DotWriteKind::StartSession),
+        Some(std::slice::from_ref(project)),
+    )
+}
+
 /// 承認の設定を見る企画の中に、`gate` が「手動」のものがあるか。
 fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]>) -> bool {
-    if let Gate::Enqueue { auto } = gate {
-        return !auto;
+    match gate {
+        Gate::Enqueue { auto } => return !auto,
+        Gate::Always => return true,
+        Gate::Kind(_) | Gate::IdeaIssue => {}
     }
     let Some(projects) = projects else {
         return true;
@@ -443,6 +591,7 @@ fn needs_approval(state: &StoredState, gate: Gate, projects: Option<&[ProjectId]
             ideas::mode_of(&state.idea_issue_settings, project) == ApprovalMode::Manual
         }
         Gate::Enqueue { auto } => !auto,
+        Gate::Always => true,
     })
 }
 
@@ -466,6 +615,7 @@ fn editable_fields(op: &str) -> &'static [&'static str] {
         "start_session" => &["prompt"],
         "send_message" => &["text"],
         "create_issue" => &["title", "body"],
+        "review_idea" => &["text"],
         _ => &[],
     }
 }
@@ -565,13 +715,13 @@ impl Service {
         let go_ahead = matches!(gate, Gate::Kind(DotWriteKind::StartSession))
             && projects.is_some()
             && self.devices.go_ahead();
-        // bot が自分で拾ってよいのは「採用」ラベルの Issue だけ。ラベルは書き込み権限のある人しか
-        // 付けられないので、公開のリポジトリでだれでも立てられる Issue を、bot が承認なしに始めない。
-        let label = self.pickup_label();
+        // bot が自分で拾ってよいのは、利用者が Deck で採用した Track（Todo・作業中・Preview）に
+        // つないだ Issue だけ（#299）。公開のリポジトリでだれでも立てられる Issue を、bot が承認なしに
+        // 始めない。
         if let DotWrite::StartSession { work: started, .. } = write.as_ref()
-            && !picked_up(&state, started, &label)
+            && !adopted_work(&state, started)
         {
-            let ask = format!("{ask}（「{label}」ラベルのない Issue なので、承認を待ちます）");
+            let ask = format!("{ask}（{NOT_ADOPTED}ので、承認を待ちます）");
             return self.ask_dot_write(coordinator, tool, &write, ask, work);
         }
         if !go_ahead && needs_approval(&state, gate, projects.as_deref()) {
@@ -637,6 +787,63 @@ impl Service {
         }
     }
 
+    /// bot が Track に付ける PR が、企画のリポジトリのブランチから出たものかを確かめる。公開の
+    /// リポジトリでは誰でも fork から PR を出せるので、fork の PR を付けると、作業の PR と同じように
+    /// Track に並び、マージキューの判断の材料にもなってしまう（#319）。取り込んだ作業の PR で出どころが
+    /// 分かっていれば読み直さず、ほかは GitHub で1つずつ読む。読めない PR も付けない（分からないものは
+    /// つながない）。出どころは PR を出したあとで変わらないので、承認を待ったあとには読み直さない。
+    /// `gh` を呼ぶので、ロックを持たずに呼ぶ。利用者が画面で付ける PR（Track の API）は調べない。
+    fn check_dot_pr_origins(
+        &self,
+        state: &StoredState,
+        project: &ProjectId,
+        links: &[TrackItem],
+    ) -> Result<(), ApiError> {
+        for link in links {
+            let TrackItem::Pr(item) = link else {
+                continue;
+            };
+            let known = state
+                .works
+                .iter()
+                .filter(|w| &w.work.project == project && same_repo(&w.work.repo, item.repo()))
+                .filter_map(|w| w.pr.as_ref())
+                .filter(|pr| pr.number == item.number().0)
+                .any(|pr| pr.origin.as_ref().is_some_and(|o| !o.cross_repository));
+            if known {
+                continue;
+            }
+            let pr = self
+                .work_source
+                .fetch_pr(item.repo(), item.number().0)
+                .map_err(|error| {
+                    api_error(
+                        ApiErrorKind::Upstream,
+                        format!("{item} を GitHub で確かめられないので付けない: {error}"),
+                    )
+                })?;
+            match pr.origin {
+                Some(origin) if !origin.cross_repository => {}
+                Some(origin) => {
+                    return Err(api_error(
+                        ApiErrorKind::Forbidden,
+                        format!(
+                            "{item} は fork から出た PR（{}）なので、Track に付けるのは利用者が決める",
+                            origin.author
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(api_error(
+                        ApiErrorKind::Upstream,
+                        format!("{item} がどこから出た PR か分からないので付けない"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_dot_write(
         &self,
         coordinator: &CoordinatorId,
@@ -683,8 +890,20 @@ impl Service {
                         })
                         .collect::<Result<Vec<_>, ApiError>>()?;
                 check_links(&state, &project, &links)?;
+                self.check_dot_pr_origins(&state, &project, &links)?;
                 let lanes = lane_lock::checked_lanes(&args.lanes)?;
+                if let Some(model) = &args.model {
+                    check_model(model).map_err(invalid)?;
+                }
                 let column = args.column.unwrap_or(Column::Idea);
+                // Todo・作業中・Preview に作るのは、Idea から上げる（採用する）のと同じ。採用は
+                // 利用者が決めるので、bot からは作れない（`move_track` と同じ。#319 のマージキューの
+                // 判定は、この列を利用者が採用した印として見る）。
+                if merge_queue::adopted_column(column) {
+                    return Err(invalid(
+                        "Todo・作業中・Preview に Track を作るのは採用と同じで、利用者が決める。bot は Idea か Done に作る",
+                    ));
+                }
                 Ok(Resolved::Write {
                     ask: format!(
                         "bot が {} に Track「{title}」を作ろうとしています",
@@ -701,6 +920,7 @@ impl Service {
                         tags,
                         links,
                         lanes,
+                        model: args.model,
                     }),
                 })
             }
@@ -726,9 +946,14 @@ impl Service {
                         "reason は {MAX_REASON_CHARS} 文字までの1行にする"
                     )));
                 }
-                if track.column == Column::Idea && args.column == Column::Todo {
+                // Idea（か Done）から Todo・作業中・Preview に上げるのは採用で、利用者が決める。
+                // 作業中や Preview へ飛ばしても同じ（#319 のマージキューの判定が、この列を利用者が
+                // 採用した印として見る）。
+                if !merge_queue::adopted_column(track.column)
+                    && merge_queue::adopted_column(args.column)
+                {
                     return Err(invalid(
-                        "Idea から Todo に上げる（採用する）のは利用者が決める。bot は動かさない",
+                        "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める。bot は動かさない",
                     ));
                 }
                 Ok(Resolved::Write {
@@ -773,6 +998,26 @@ impl Service {
                     _ => return Err(invalid("Issue が複数あるので、repo と issue を指定する")),
                 };
                 let work = work_of(&state, track, item)?.work.clone();
+                let clarified = args
+                    .clarify
+                    .map(|clarify| {
+                        // 2つのロック（inner と overnight）を同時に持たないよう、問いごとに取る。
+                        super::clarify::clarify(
+                            clarify,
+                            coordinator,
+                            &|id| match lock(&self.inner).store.attention(id) {
+                                Ok(item) => Ok(Some(item)),
+                                Err(StoreError::NotFound) => Ok(None),
+                                Err(error) => Err(error.into()),
+                            },
+                            &|id| self.decided_overnight(id),
+                        )
+                    })
+                    .transpose()?;
+                let prompt = clarified
+                    .as_ref()
+                    .map_or_else(|| args.prompt.clone(), |c| c.append_to(&args.prompt));
+                let clarified_note = clarified.as_ref().map(|c| c.note()).unwrap_or_default();
                 let lanes = args
                     .lanes
                     .as_deref()
@@ -810,7 +1055,7 @@ impl Service {
                 };
                 Ok(Resolved::Write {
                     ask: format!(
-                        "bot が Track「{}」の作業を{on}始めようとしています{chosen}",
+                        "bot が Track「{}」の作業を{on}始めようとしています{chosen}{clarified_note}",
                         track.title
                     ),
                     gate: Gate::Kind(DotWriteKind::StartSession),
@@ -819,7 +1064,7 @@ impl Service {
                     write: Box::new(DotWrite::StartSession {
                         track: track.id.clone(),
                         work,
-                        prompt: args.prompt,
+                        prompt,
                         model,
                         effort: args.effort,
                         lanes,
@@ -923,9 +1168,20 @@ impl Service {
                         text.title
                     ),
                 };
+                // 採用した Track に足す Issue は、その作業の採用でもあるので、利用者が決める。
+                let adopted = track.is_some_and(|t| merge_queue::adopted_column(t.column));
+                let ask = match adopted {
+                    true => format!(
+                        "{ask}（採用した Track なので、付けると bot がこの Issue の作業を承認なしに始められるようになります）"
+                    ),
+                    false => ask,
+                };
                 Ok(Resolved::Write {
                     ask,
-                    gate: Gate::IdeaIssue,
+                    gate: match adopted {
+                        true => Gate::Always,
+                        false => Gate::IdeaIssue,
+                    },
                     projects: Some(vec![project.clone()]),
                     work: None,
                     write: Box::new(DotWrite::CreateIssue {
@@ -935,6 +1191,53 @@ impl Service {
                         body: text.body,
                         idea: args.idea,
                         track: track.map(|t| t.id.clone()),
+                        adopted_track: adopted,
+                    }),
+                })
+            }
+            "review_idea" => {
+                let args: ReviewIdeaArgs = arguments(input)?;
+                let text = args.text.trim().to_string();
+                if text.is_empty() {
+                    return Err(invalid("text（精査の本文）を書く"));
+                }
+                if text.chars().count() > MAX_REVIEW_CHARS {
+                    return Err(invalid(format!("text は {MAX_REVIEW_CHARS} 文字まで")));
+                }
+                let track = open_track(&state, &args.track)?;
+                check_scope(scope, &track.project)?;
+                if track.column != Column::Idea {
+                    return Err(conflict(format!(
+                        "Track「{}」は Idea の列にないので、精査は書かない",
+                        track.title
+                    )));
+                }
+                let issues = reviewable_issues(&state, track, self.clock.now());
+                if issues.is_empty() {
+                    return Err(invalid(
+                        "この Track には精査を書ける Issue（取り込み済みで、見送りも保留もしていないもの）がつながっていない",
+                    ));
+                }
+                let ask = format!(
+                    "bot が Track「{}」の Issue に精査（勧め: {}）を書こうとしています",
+                    track.title,
+                    match args.recommend {
+                        IdeaRecommendation::Adopt => "採用",
+                        IdeaRecommendation::Hold => "保留",
+                        IdeaRecommendation::Decline => "見送り",
+                    }
+                );
+                Ok(Resolved::Write {
+                    ask,
+                    gate: Gate::IdeaIssue,
+                    projects: Some(vec![track.project.clone()]),
+                    work: None,
+                    write: Box::new(DotWrite::ReviewIdea {
+                        project: track.project.clone(),
+                        track: track.id.clone(),
+                        issues,
+                        recommend: args.recommend,
+                        text,
                     }),
                 })
             }
@@ -1040,6 +1343,7 @@ impl Service {
                     resolution: None,
                     risk: Some(write.risk()),
                     by_policy: None,
+                    reversal: None,
                     display: None,
                 };
                 self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
@@ -1216,8 +1520,15 @@ impl Service {
                 tags,
                 links,
                 lanes,
+                model,
             } => {
                 check_links(&state, project, links)?;
+                // この版より前に頼まれ、承認を待っていた書き込みも、採用の列には作らない。
+                if merge_queue::adopted_column(*column) {
+                    return Err(invalid(
+                        "Todo・作業中・Preview に Track を作るのは採用と同じで、利用者が決める",
+                    ));
+                }
                 let request = CreateTrackRequest {
                     project: project.clone(),
                     title: title.clone(),
@@ -1225,6 +1536,7 @@ impl Service {
                     priority: *priority,
                     tags: tags.clone(),
                     links: links.clone(),
+                    model: model.clone(),
                     // `once` を通さないので、鍵は使わない。
                     idempotency_key: IdempotencyKey(String::new()),
                 };
@@ -1242,6 +1554,12 @@ impl Service {
                         column_label(current)
                     )));
                 }
+                // この版より前に頼まれ、承認を待っていた書き込みも、採用の列へは上げない。
+                if !merge_queue::adopted_column(*from) && merge_queue::adopted_column(*to) {
+                    return Err(invalid(
+                        "Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決める",
+                    ));
+                }
                 let request = UpdateTrackRequest {
                     title: None,
                     column: Some(*to),
@@ -1249,12 +1567,15 @@ impl Service {
                     clear_priority: false,
                     tags: None,
                     idempotency_key: IdempotencyKey(String::new()),
+                    clear_model: false,
+                    model: None,
                 };
                 tracks::updated_track(&state, track, &request, now)?
             }
             DotWrite::StartSession { .. }
             | DotWrite::SendMessage { .. }
             | DotWrite::CreateIssue { .. }
+            | DotWrite::ReviewIdea { .. }
             | DotWrite::EnqueuePr { .. } => {
                 return Err(internal("Track を変える書き込みではない"));
             }
@@ -1293,9 +1614,11 @@ impl Service {
                     .ok_or_else(|| conflict("Track からその Issue が外れている"))?;
                 let work = work_of(&state, track, item)?.work.clone();
                 let targets = vec![
-                    BindingTarget::Work(work),
+                    BindingTarget::Work(work.clone()),
                     BindingTarget::Track(track.id.clone()),
                 ];
+                // 作業の前に決めたことは、PR が merge されたときの確かめに使う。
+                let decided_from = prompt.clone();
                 // Deck での進め方（Ready にする、待つあいだはターンを終えてよい）を添える。
                 let prompt = format!("{prompt}\n\n{}", super::merge_queue::WORK_GUIDE);
                 let response = self.start_new_on(
@@ -1312,6 +1635,7 @@ impl Service {
                 if let Some(dot) = requester {
                     self.assign_worker(&response.session.id, dot);
                 }
+                self.remember_decided(&response.session.id, &decided_from, &state, &work);
                 Ok(done(json!({ "session": response.session.id })))
             }
             DotWrite::SendMessage { session, text } => {
@@ -1344,6 +1668,54 @@ impl Service {
                     json!({ "merge_queue_entry": entry.id, "state": entry.state }),
                 ))
             }
+            DotWrite::ReviewIdea {
+                track,
+                issues,
+                recommend,
+                text,
+                ..
+            } => {
+                // 承認を待つ間に Track や Issue が変わっていれば、今も書ける Issue にだけ書く。
+                let state = lock(&self.inner).store.state()?;
+                let open = open_track(&state, track)?;
+                if open.column != Column::Idea {
+                    return Err(conflict(format!(
+                        "Track「{}」はもう Idea の列にないので、精査は書かない",
+                        open.title
+                    )));
+                }
+                let now_ok = reviewable_issues(&state, open, self.clock.now());
+                let targets: Vec<&GitHubItem> =
+                    issues.iter().filter(|item| now_ok.contains(item)).collect();
+                if targets.is_empty() {
+                    return Err(conflict(
+                        "精査を書ける Issue がもうない（見送ったか、保留したか、Track から外した）",
+                    ));
+                }
+                // 精査は目印つきのコメント。読むのは次の取得（Issue の更新時刻が進むので読み直す）。
+                let body = deck_api::idea_review_comment(*recommend, "dot", text);
+                let mut written = Vec::new();
+                for item in targets {
+                    match self.issues.comment(item.repo(), item.number(), &body) {
+                        Ok(comment) => {
+                            written.push(json!({ "issue": item.to_string(), "url": comment.url }))
+                        }
+                        // 1つも書けなければ失敗。途中までなら、書けたものと書けなかったものを返す
+                        // （同じ精査を送り直すと、書けた Issue に二重に書くため）。
+                        Err(error) if written.is_empty() => return Err(upstream(error)),
+                        Err(error) => {
+                            return Ok(json!({
+                                "status": "partial",
+                                "track": track.0,
+                                "written": written,
+                                "failed": { "issue": item.to_string(), "error": error.to_string() },
+                                "message": "途中まで書いた。書けなかった Issue だけに、あとで書き直す",
+                            }));
+                        }
+                    }
+                }
+                Ok(done(json!({ "track": track.0, "written": written })))
+            }
             DotWrite::CreateIssue {
                 project,
                 repo,
@@ -1351,12 +1723,36 @@ impl Service {
                 body,
                 idea,
                 track,
+                adopted_track,
             } => {
+                // 頼んだあとで Track が採用の列に動いたなら作らない（頼んだときの承認は、採用の Track に
+                // 足す承認ではない）。この版より前に頼まれた書き込みも同じに扱う。
+                if let Some(id) = track
+                    && !adopted_track
+                {
+                    let state = lock(&self.inner).store.state()?;
+                    let now_adopted = state
+                        .tracks
+                        .iter()
+                        .find(|t| &t.id == id && t.archived_at.is_none())
+                        .is_some_and(|t| merge_queue::adopted_column(t.column));
+                    if now_adopted {
+                        return Err(conflict(
+                            "頼んだあとで Track が採用の列（Todo・作業中・Preview）に動いたので、Issue を作らない。採用した Track に足すなら頼み直す（利用者の承認を挟む）",
+                        ));
+                    }
+                }
                 let text = IssueText {
                     title: title.clone(),
                     body: body.clone(),
                 };
-                let created = self.dot_create_issue(project, repo.as_ref(), text, idea.as_ref())?;
+                let created = self.dot_create_issue(
+                    project,
+                    repo.as_ref(),
+                    text,
+                    idea.as_ref(),
+                    track.as_ref(),
+                )?;
                 let issue = created.issue.clone().ok_or_else(|| {
                     internal("Issue を作ったが、Idea に Issue が記録されていない")
                 })?;
@@ -1369,20 +1765,45 @@ impl Service {
                     // Issue はできている。ボードの Idea 列に入れられなかったことだけ伝える。
                     value["warning"] = created.error.clone().unwrap_or_default().into();
                 }
-                if let (Some(track), Some(target)) = (track, &created.target) {
-                    let item = TrackItem::Issue(GitHubItem::new(target.repo.clone(), issue.number));
-                    let key = IdempotencyKey(format!("dot-issue-link:{}:{}", track.0, issue.url));
-                    let request = TrackLinkRequest {
-                        item,
-                        idempotency_key: key,
-                    };
-                    match self.add_track_link_held(track, request) {
-                        Ok(_) => value["track"] = track.0.clone().into(),
-                        Err(error) => {
-                            value["warning"] =
-                                format!("Track に付けられない: {}", error.message).into()
+                // Issue と一緒に作った（か、渡した Track に付けた、取得が作った）Track を返す。すぐ
+                // start_track_session で始められる（#474）。
+                let holder = match &created.target {
+                    Some(target) => self.issue_track(
+                        &target.project,
+                        &GitHubItem::new(target.repo.clone(), issue.number),
+                    )?,
+                    None => None,
+                };
+                match (track, &created.target, holder) {
+                    // 前に作った Issue（同じ内容の2度目、画面で Issue にした Idea）は、もう別の Track に
+                    // ある。同じ Issue を2つの Track に入れない。
+                    (Some(track), _, Some(holder)) if &holder != track => {
+                        value["warning"] = format!(
+                            "この Issue はもう Track {holder} にあるので、Track {track} には付けていない"
+                        )
+                        .into();
+                        value["track"] = holder.0.into();
+                    }
+                    (Some(track), Some(target), _) => {
+                        // ふつうは Issue を記録した書き込みで付けてある（そのときは何もしない）。
+                        let item =
+                            TrackItem::Issue(GitHubItem::new(target.repo.clone(), issue.number));
+                        let key =
+                            IdempotencyKey(format!("dot-issue-link:{}:{}", track.0, issue.url));
+                        let request = TrackLinkRequest {
+                            item,
+                            idempotency_key: key,
+                        };
+                        match self.add_track_link_held(track, request) {
+                            Ok(_) => value["track"] = track.0.clone().into(),
+                            Err(error) => {
+                                value["warning"] =
+                                    format!("Track に付けられない: {}", error.message).into()
+                            }
                         }
                     }
+                    (_, _, Some(holder)) => value["track"] = holder.0.into(),
+                    _ => {}
                 }
                 Ok(done(value))
             }
@@ -1426,6 +1847,7 @@ mod tests {
             tags: Vec::new(),
             links: Vec::new(),
             lanes: Vec::new(),
+            model: None,
         })
         .unwrap();
         let mut edited: Value = serde_json::from_str(&preview).unwrap();

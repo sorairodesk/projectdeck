@@ -292,6 +292,11 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     );
     let item = open.iter().find(|a| a.id == attention).unwrap();
     assert_eq!(item.work, Some(work_ref(1)));
+    // 推しも前提も付けなかったので、材料不足の印が付く（#226）。
+    assert_eq!(
+        item.display.as_ref().unwrap().missing,
+        vec![PacketGap::Recommendation, PacketGap::Premise]
+    );
     // 問いの後ろが同じでも、別の問いは重ねない（「］」を含む問いで、頭を切り違えない）。
     let ask = async |question: &str| {
         let (failed, asked) = cloud_tool(
@@ -922,6 +927,7 @@ async fn board_and_track_tokens_do_not_cross() {
             "board_issue_create",
             "board_issue_update",
             "board_issue_comment",
+            "board_idea_review",
         ]
     );
     let track_tools = tool_names(&b.app, &b.track).await;
@@ -1363,4 +1369,164 @@ async fn cloud_asks_carry_a_deadline_and_a_premise_and_replace_only_their_own() 
     assert_eq!(new["status"], "answered");
     assert_eq!(new["resolution"], "expired");
     assert_eq!(new["answer"]["chosen"], serde_json::json!(["はい"]));
+}
+
+/// クラウドのエージェントは、Idea の精査を専用の道具で書く。目印は Deck が作り、ふつうのコメントで
+/// 目印（保留・見送りも）を書くことはできない（#163）。
+#[tokio::test]
+async fn board_agents_write_idea_reviews_only_through_the_review_tool() {
+    let h = harness();
+    let b = board(&h, 30, 10).await;
+    let (failed, reviewed) = cloud_tool(
+        &b.app,
+        &b.board,
+        "board_idea_review",
+        serde_json::json!({ "number": 1, "recommend": "decline", "text": "重複。#3 にまとめる", "by": "muse" }),
+    )
+    .await;
+    assert!(!failed, "{reviewed}");
+    assert_eq!(reviewed["status"], "reviewed");
+    let body = {
+        let state = b.gh.0.lock().unwrap();
+        let call = state.calls.last().unwrap();
+        call.iter()
+            .find_map(|a| a.strip_prefix("body="))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        body,
+        "<!-- deck-idea-review: decline by=muse -->\n\n重複。#3 にまとめる"
+    );
+    let calls = b.gh.0.lock().unwrap().calls.len();
+    for arguments in [
+        serde_json::json!({ "number": 1, "recommend": "maybe", "text": "x" }),
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": " " }),
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": "x", "by": "dot" }),
+        serde_json::json!({ "number": 1, "recommend": "adopt", "text": "x", "by": "a b" }),
+    ] {
+        let (failed, _) =
+            cloud_tool(&b.app, &b.board, "board_idea_review", arguments.clone()).await;
+        assert!(failed, "{arguments}");
+    }
+    for body in [
+        "<!-- deck-idea-hold: until=2027-01-01T00:00:00Z -->",
+        " <!-- deck-idea-decline -->\n理由",
+        "<!-- deck-idea-review: adopt -->",
+        "<!--  deck-idea-hold: until=2027-01-01T00:00:00Z -->",
+        "<!-- \tdeck-idea-decline -->",
+        "<!-- \u{3000}deck-idea-hold: until=2027-01-01T00:00:00Z -->",
+    ] {
+        let (failed, message) = cloud_tool(
+            &b.app,
+            &b.board,
+            "board_issue_comment",
+            serde_json::json!({ "number": 1, "body": body }),
+        )
+        .await;
+        assert!(failed, "{body}: {message}");
+    }
+    assert_eq!(b.gh.0.lock().unwrap().calls.len(), calls);
+}
+
+#[tokio::test]
+async fn at_night_a_cloud_ask_marked_reversible_is_answered_and_marked_by_overnight() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let token = made["token"].as_str().unwrap().to_string();
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(1).repo, IssueNumber(1)));
+    let track = h
+        .state()
+        .await
+        .tracks
+        .into_iter()
+        .map(|card| card.track)
+        .find(|t| t.links.iter().any(|l| l.item == issue))
+        .unwrap();
+    let id = track.id.0.clone();
+    let marked = h
+        .put(&format!("/v2/cloud/tracks/{id}"), &serde_json::json!({}))
+        .await;
+    assert_eq!(marked.status(), StatusCode::OK);
+    let ask = async |question: &str, reversible: Option<bool>| {
+        let mut arguments = serde_json::json!({
+            "track": id, "question": question, "options": ["A", "B"], "recommended": 1,
+        });
+        if let Some(reversible) = reversible {
+            arguments["reversible"] = reversible.into();
+        }
+        let (failed, asked) = cloud_tool(&app, &token, "ask_user", arguments).await;
+        assert!(!failed, "{asked}");
+        asked["attention"].clone()
+    };
+    let yes = ask("書き方はどちら", Some(true)).await;
+    let no = ask("公開はどちら", None).await;
+
+    let on = SetOvernightRequest {
+        on: true,
+        until: Some(at(h.clock.now().unix_secs() + 8 * 3600)),
+    };
+    h.service.set_overnight(on).unwrap();
+    h.advance(20);
+    let (_, answers) = cloud_tool(
+        &app,
+        &token,
+        "get_answers",
+        serde_json::json!({ "track": id }),
+    )
+    .await;
+    let find = |attention: &serde_json::Value| {
+        answers["answers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| &a["attention"] == attention)
+            .unwrap()
+            .clone()
+    };
+    let decided = find(&yes);
+    assert_eq!(decided["status"], "answered", "{decided}");
+    assert_eq!(decided["answer"]["chosen"], serde_json::json!(["B"]));
+    assert_eq!(decided["by_overnight"], true);
+    let waits = find(&no);
+    assert_eq!(waits["status"], "open", "{waits}");
+    assert_eq!(waits["by_overnight"], false);
+
+    // #268：クラウドのエージェントも戻し方を付けて出せ、欠けていれば断られる。
+    let (failed, refused) = cloud_tool(
+        &app,
+        &token,
+        "ask_user",
+        serde_json::json!({
+            "track": id, "question": "消してよいか", "options": ["消す", "残す"], "recommended": 1,
+            "reversibility": "irreversible",
+        }),
+    )
+    .await;
+    assert!(failed, "{refused}");
+    let (failed, asked) = cloud_tool(
+        &app,
+        &token,
+        "ask_user",
+        serde_json::json!({
+            "track": id, "question": "消してよいか", "options": ["消す", "残す"], "recommended": 1,
+            "reversibility": "irreversible", "rollback": "写しから戻す",
+        }),
+    )
+    .await;
+    assert!(!failed, "{asked}");
+    let state = h.state().await;
+    let item = state
+        .attention
+        .iter()
+        .find(|a| serde_json::json!(a.id.0) == asked["attention"])
+        .unwrap();
+    assert_eq!(item.risk, Some(RiskTier::Irreversible));
+    assert_eq!(
+        item.reversal.as_ref().and_then(|r| r.how.as_deref()),
+        Some("写しから戻す")
+    );
 }

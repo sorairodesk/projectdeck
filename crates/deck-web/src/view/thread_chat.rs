@@ -1,4 +1,5 @@
 //! スレッドの会話。スレッドのセッションの発言を古い順に並べ、日付が変わる所に区切りを入れ、送る欄を置く。
+//! 会話の代わりに、同じセッションのステップ（LLM の呼び出しとツールの実行）を時間の流れで見ることもできる（#486）。
 
 use deck_api::{
     ChatLine, MessageRef, ProjectId, SessionId, SessionState, ThreadAnchor, ThreadId, ThreadPage,
@@ -20,6 +21,7 @@ use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_date, local_time};
+use crate::view::trace::SessionTraceView;
 use crate::view::unread::{break_before, earlier_if};
 
 /// 読む発言の数。
@@ -100,10 +102,44 @@ pub fn ThreadChat(
         })
     };
 
+    let shown = RwSignal::new(Shown::Chat);
+    // ステップを見ている間は、セッションの状態が変わるたびに取り直す（進んでいるターンを映す）。
+    let steps_shown = Signal::derive(move || {
+        observed.track();
+        shown.get() == Shown::Steps
+    });
+    let shown_tab = move |which: Shown, name: &'static str, title: &'static str| {
+        view! {
+            <button
+                type="button"
+                class="tab"
+                class:on=move || shown.get() == which
+                aria-pressed=move || (shown.get() == which).to_string()
+                title=title
+                on:click=move |_| shown.set(which)
+            >
+                {name}
+            </button>
+        }
+    };
+
     view! {
         <section class="posts" aria-label="スレッドの会話">
             {move || loaded.error.get().map(|error| view! { <p class="notice notice-error" role="alert">{error}</p> })}
-            <ol class="posts">
+            // Claude がまだ動いていないスレッドには、見るステップがないので札を出さない。
+            <Show when=move || session.with(Option::is_some)>
+                <div class="tabs thread-views" role="group" aria-label="見せ方">
+                    {shown_tab(Shown::Chat, "会話", "Claude とのやりとりを発言の順に見る")}
+                    {shown_tab(Shown::Steps, "ステップ", "LLM の呼び出しとツールの実行を、かかった時間と成否で見る")}
+                </div>
+            </Show>
+            {move || {
+                (shown.get() == Shown::Steps)
+                    .then(|| session.get())
+                    .flatten()
+                    .map(|id| view! { <SessionTraceView session=StoredValue::new(id) shown=steps_shown /> })
+            }}
+            <ol class="posts" hidden=move || shown.get() == Shown::Steps && session.with(Option::is_some)>
                 {earlier_if(move || new_at.get())}
                 <For
                     each=move || keyed(with_day_breaks(lines(), |line| Some(local_date(line.at))), |line| line.seq)
@@ -125,7 +161,7 @@ pub fn ThreadChat(
                 />
             </ol>
             {move || working().then(|| view! { <p class="weak" role="status">"返答を待っています…"</p> })}
-            <ThreadComposer thread=thread data=data sent=sent />
+            <ThreadWrite thread=thread data=data sent=sent />
         </section>
     }
 }
@@ -176,6 +212,120 @@ fn LineView(
     }
 }
 
+/// 会話の見せ方。発言の並びか、ステップの時間の流れか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    Chat,
+    Steps,
+}
+
+/// 下の欄の書き方。Claude に相談するか、Claude を動かさずに返信だけを残すか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteMode {
+    Ask,
+    Reply,
+}
+
+/// 下の欄。書き方を切り替える札と、選んだ書き方の欄。取り違えないよう、札で今の書き方をいつも見せる。
+#[component]
+fn ThreadWrite(
+    thread: ThreadId,
+    data: RwSignal<Option<ThreadPage>>,
+    sent: RwSignal<u32>,
+) -> impl IntoView {
+    let mode = RwSignal::new(WriteMode::Ask);
+    let tab = move |which: WriteMode, name: &'static str, title: &'static str| {
+        view! {
+            <button
+                type="button"
+                class="tab"
+                class:on=move || mode.get() == which
+                aria-pressed=move || (mode.get() == which).to_string()
+                title=title
+                on:click=move |_| mode.set(which)
+            >
+                {name}
+            </button>
+        }
+    };
+    let reply_thread = thread.clone();
+    view! {
+        <div class="tabs thread-modes" role="group" aria-label="書き方">
+            {tab(WriteMode::Ask, "Claude に相談", "Claude が読んで返事をする")}
+            {tab(WriteMode::Reply, "返信だけ残す", "スレッドに投稿として残す。Claude は動かない")}
+        </div>
+        <Show
+            when=move || mode.get() == WriteMode::Ask
+            fallback=move || view! { <ThreadReply thread=reply_thread.clone() data=data /> }
+        >
+            <ThreadComposer thread=thread.clone() data=data sent=sent />
+        </Show>
+    }
+}
+
+/// 返信だけを残す欄。スレッドの投稿として足し、Claude は起こさない。失敗したら本文を残し、同じ鍵で送り直す。
+#[component]
+fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl IntoView {
+    let text = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let attempt = StoredValue::new(RetryKey::<String>::default());
+    let can_post = move || !busy.get() && !text.with(|t| t.trim().is_empty());
+
+    let post = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        if !untrack(can_post) {
+            return;
+        }
+        let thread = thread.clone();
+        let body = text.get_untracked().trim().to_owned();
+        let Some(key) = attempt.try_update_value(|a| a.key_for(&body, client::new_key)) else {
+            return;
+        };
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            match client::add_text_post(&thread, &body, key).await {
+                Ok(post) => {
+                    attempt.try_update_value(RetryKey::clear);
+                    text.try_set(String::new());
+                    // 出来事を待たずに投稿の列へ入れる（出来事で取り直したときと同じ並び）。
+                    data.try_update(|page| {
+                        if let Some(page) = page
+                            && !page.posts.iter().any(|p| p.id == post.id)
+                        {
+                            page.posts.push(post);
+                        }
+                    });
+                }
+                Err(failure) => {
+                    error.try_set(Some(format!(
+                        "返信を残せませんでした：{failure}。書いた文は欄に残っています。"
+                    )));
+                }
+            }
+            busy.try_set(false);
+        });
+    };
+
+    view! {
+        <form class="composer-stack thread-reply" aria-label="返信" on:submit=post>
+            <textarea
+                class="draft-text"
+                rows="4"
+                placeholder="スレッドに返信を残す（Claude は動かない）"
+                aria-label="スレッドへの返信"
+                prop:value=move || text.get()
+                on:input=move |ev| text.set(event_target_value(&ev))
+            ></textarea>
+            <div class="actions">
+                <button type="submit" class="primary" disabled=move || !can_post()>"返信する"</button>
+            </div>
+            {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
+        </form>
+    }
+}
+
 /// 送る欄。失敗したら本文を残し、同じ鍵で送り直す。
 #[component]
 fn ThreadComposer(
@@ -221,7 +371,9 @@ fn ThreadComposer(
                     sent.try_update(|n| *n = n.wrapping_add(1));
                 }
                 Err(failure) => {
-                    error.try_set(Some(failure.to_string()));
+                    error.try_set(Some(format!(
+                        "送れませんでした：{failure}。書いた文は欄に残っています。"
+                    )));
                 }
             }
             busy.try_set(false);

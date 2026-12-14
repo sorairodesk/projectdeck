@@ -243,6 +243,30 @@ async fn host_status_lists_deck_sessions_with_their_processes() {
 }
 
 #[tokio::test]
+async fn host_status_carries_claude_usage_when_logs_folder_exists() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("projects")).unwrap();
+    h.service
+        .enable_host_monitor(
+            HostMonitor::new(
+                Box::new(FixedProbe(vec![proc_row(42, 1, "deck-service", 10)])),
+                None,
+            )
+            .with_service_pid(42)
+            .with_claude_usage_roots(vec![dir.path().join("projects")]),
+        )
+        .unwrap();
+    let status: HostStatus = read(h.get("/v2/host-status").await).await;
+    let usage = status
+        .claude_usage
+        .expect("記録の置き場があれば利用枠を返す");
+    assert!(usage.current.is_none());
+    assert!(usage.finished.is_empty());
+    assert_eq!(usage.largest_finished_tokens, None);
+}
+
+#[tokio::test]
 async fn host_capacity_lists_each_host_with_its_work_sessions_and_project_pools() {
     let h = harness_full(MemoryStore::default(), None, true, None, devices());
     h.service.poll_works().unwrap();
@@ -382,16 +406,25 @@ async fn new_work_skips_explicit_devices_unless_the_project_chose_one() {
 
 /// ntfy へ送った `curl` の本文（標準入力）を覚える。
 #[derive(Default)]
-struct NtfyRecorder(Mutex<Vec<String>>);
+struct NtfyRecorder(Mutex<Vec<String>>, Mutex<Vec<Vec<String>>>);
 
 impl CommandRunner for NtfyRecorder {
     fn run(&self, _: &str, _: &[&str]) -> Result<CommandOutput, SourceError> {
         panic!("ntfy の本文は標準入力で渡す");
     }
 
-    fn run_input(&self, _: &str, _: &[&str], input: &[u8]) -> Result<CommandOutput, SourceError> {
+    fn run_input(
+        &self,
+        _: &str,
+        args: &[&str],
+        input: &[u8],
+    ) -> Result<CommandOutput, SourceError> {
         let body = String::from_utf8(input.to_vec()).unwrap();
         self.0.lock().unwrap().push(body);
+        self.1
+            .lock()
+            .unwrap()
+            .push(args.iter().map(|arg| arg.to_string()).collect());
         Ok(CommandOutput {
             code: Some(0),
             ..CommandOutput::default()
@@ -401,22 +434,22 @@ impl CommandRunner for NtfyRecorder {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn ntfy_tells_only_about_attention_still_open_after_the_delay() {
-    use deck_service::{Ntfy, NtfySettings, spawn_push};
+    use deck_service::{Notifications, NtfySettings, spawn_push};
 
     let h = harness();
     let recorder = Arc::new(NtfyRecorder::default());
-    let ntfy = Ntfy::with_runner(
-        NtfySettings {
+    let notifications = Notifications::in_memory(
+        Some(NtfySettings {
             server: "https://ntfy.sh".into(),
             topic: "deck-test".into(),
             token_file: None,
             detail: true,
             click: None,
             delay: Duration::from_millis(300),
-        },
+        }),
         recorder.clone(),
     );
-    let push = spawn_push(h.service.clone(), Arc::new(ntfy));
+    let push = spawn_push(h.service.clone(), Arc::new(notifications));
     // 見張りが出来事を受け取り始めるのを待つ。
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -441,6 +474,149 @@ async fn ntfy_tells_only_about_attention_still_open_after_the_delay() {
     let body = &calls[0];
     assert!(body.contains("残る判断待ち"), "{body}");
     assert!(body.contains("決めてほしいこと"), "{body}");
+}
+
+/// 通知の設定を画面から読み、変え、テストの1通を送れる（#355）。
+#[tokio::test]
+async fn notification_settings_can_be_read_changed_and_tested() {
+    use deck_service::{Notifications, NtfySettings};
+
+    let h = harness();
+    let recorder = Arc::new(NtfyRecorder::default());
+    h.service
+        .enable_notifications(Arc::new(Notifications::in_memory(
+            Some(NtfySettings {
+                server: "https://ntfy.sh".into(),
+                topic: "deck-test".into(),
+                token_file: Some(PathBuf::from("/etc/deck/ntfy-token")),
+                detail: false,
+                click: None,
+                delay: Duration::from_secs(10),
+            }),
+            recorder.clone(),
+        )))
+        .unwrap();
+
+    let first = read::<NotificationSettings>(h.get("/v2/notification-settings").await).await;
+    assert!(first.enabled);
+    assert_eq!(first.topic.as_deref(), Some("deck-test"));
+    assert!(first.uses_token);
+    assert_eq!(first.delay_secs, 10);
+    assert!(!first.changed_on_screen);
+    assert_eq!(first.last, None);
+
+    // 送り先を変える。鍵は設定ファイルのサーバーにだけ渡すので、別のサーバーでは付けない。
+    let moved = SetNotificationSettingsRequest {
+        server: Some("https://ntfy.example.com/".into()),
+        topic: Some("deck-new".into()),
+        click: Some("http://deck.example/web/".into()),
+        ..Default::default()
+    };
+    let changed =
+        read::<NotificationSettings>(h.post("/v2/notification-settings", &moved).await).await;
+    assert_eq!(changed.server, "https://ntfy.example.com");
+    assert_eq!(changed.topic.as_deref(), Some("deck-new"));
+    assert!(!changed.uses_token);
+    assert!(changed.changed_on_screen);
+
+    let attempt = read::<NotificationAttempt>(
+        h.post("/v2/notification-settings/test", &serde_json::json!({}))
+            .await,
+    )
+    .await;
+    assert!(attempt.test && attempt.ok, "{attempt:?}");
+    {
+        let bodies = recorder.0.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(bodies.last().unwrap()).unwrap();
+        assert_eq!(body["topic"], "deck-new");
+        assert_eq!(body["click"], "http://deck.example/web/");
+        let args = recorder.1.lock().unwrap();
+        let args = args.last().unwrap();
+        assert_eq!(args.last().unwrap(), "https://ntfy.example.com");
+        assert!(
+            !args.iter().any(|arg| arg.contains("ntfy-token")),
+            "{args:?}"
+        );
+    }
+    let after = read::<NotificationSettings>(h.get("/v2/notification-settings").await).await;
+    assert_eq!(after.last, Some(attempt));
+
+    // 決まりに合わない値は断り、前の値を残す。
+    for bad in [
+        SetNotificationSettingsRequest {
+            topic: Some("a b".into()),
+            ..Default::default()
+        },
+        SetNotificationSettingsRequest {
+            server: Some("ftp://ntfy.example.com".into()),
+            ..Default::default()
+        },
+        SetNotificationSettingsRequest {
+            click: Some("javascript:alert(1)".into()),
+            ..Default::default()
+        },
+        SetNotificationSettingsRequest {
+            delay_secs: Some(MAX_NOTIFICATION_DELAY_SECS + 1),
+            ..Default::default()
+        },
+    ] {
+        let response = h.post("/v2/notification-settings", &bad).await;
+        assert_eq!(response.status().as_u16(), 400, "{bad:?}");
+    }
+    let kept = read::<NotificationSettings>(h.get("/v2/notification-settings").await).await;
+    assert_eq!(kept.topic.as_deref(), Some("deck-new"));
+
+    // 切る。設定ファイルの値に戻すと、鍵もまた付く。
+    let off = SetNotificationSettingsRequest {
+        enabled: Some(false),
+        ..Default::default()
+    };
+    let off = read::<NotificationSettings>(h.post("/v2/notification-settings", &off).await).await;
+    assert!(!off.enabled);
+    let reset = SetNotificationSettingsRequest {
+        reset: true,
+        ..Default::default()
+    };
+    let reset =
+        read::<NotificationSettings>(h.post("/v2/notification-settings", &reset).await).await;
+    assert!(reset.enabled && reset.uses_token && !reset.changed_on_screen);
+    assert_eq!(reset.server, "https://ntfy.sh");
+}
+
+/// 設定ファイルに ntfy がなければ、topic を決めるまで通知を入れられない（#355）。
+#[tokio::test]
+async fn notifications_need_a_topic_before_they_turn_on() {
+    use deck_service::Notifications;
+
+    let h = harness();
+    let recorder = Arc::new(NtfyRecorder::default());
+    h.service
+        .enable_notifications(Arc::new(Notifications::in_memory(None, recorder.clone())))
+        .unwrap();
+    let none = read::<NotificationSettings>(h.get("/v2/notification-settings").await).await;
+    assert!(!none.enabled);
+    assert_eq!(none.topic, None);
+    assert_eq!(none.server, "https://ntfy.sh");
+
+    let on = SetNotificationSettingsRequest {
+        enabled: Some(true),
+        ..Default::default()
+    };
+    let response = h.post("/v2/notification-settings", &on).await;
+    assert_eq!(response.status().as_u16(), 400);
+    let response = h
+        .post("/v2/notification-settings/test", &serde_json::json!({}))
+        .await;
+    assert_eq!(response.status().as_u16(), 400);
+    assert!(recorder.0.lock().unwrap().is_empty());
+
+    let on = SetNotificationSettingsRequest {
+        enabled: Some(true),
+        topic: Some("deck-mine".into()),
+        ..Default::default()
+    };
+    let on = read::<NotificationSettings>(h.post("/v2/notification-settings", &on).await).await;
+    assert!(on.enabled && !on.uses_token);
 }
 
 #[tokio::test]
@@ -627,4 +803,62 @@ async fn project_sessions_count_the_github_projects_owner() {
     work.target = BindingTarget::Work(other);
     read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
     assert_eq!(launched_spec(&h).env, gh_env("/home/u/other-gh"));
+}
+
+#[tokio::test]
+async fn cost_ledger_counts_finished_turns_by_project_and_executor() {
+    let h = harness();
+    let started = h.start(SessionRole::Work, "ledger-1").await;
+    let finished = |cost_usd| {
+        DeckEvent::TurnFinished(TurnFinished {
+            session: started.session.id.clone(),
+            turn_id: None,
+            is_error: false,
+            stop_reason: None,
+            duration_ms: 1,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+                cache_read_tokens: 100,
+                cost_usd,
+            },
+        })
+    };
+    h.emit(vec![finished(0.25), finished(0.5)]);
+
+    let ledger: CostLedger = read(h.get("/v2/cost-ledger").await).await;
+    assert_eq!(ledger.total.cost_micro_usd, 750_000);
+    assert_eq!((ledger.total.turns, ledger.total.sessions), (2, 1));
+    assert_eq!(ledger.by_project.len(), 1);
+    let project = &ledger.by_project[0];
+    assert_eq!(project.kind, CostLedgerRowKind::Project);
+    assert_eq!(project.project, Some(ProjectId("p".into())));
+    assert!(ledger.by_track.is_empty());
+    assert_eq!(ledger.by_executor.len(), 1);
+    assert_eq!(ledger.by_executor[0].role, Some(SessionRole::Work));
+    // 既定は直近7日。
+    assert_eq!(
+        ledger.until.unix_secs() - ledger.since.unix_secs(),
+        7 * 86_400
+    );
+
+    // 期間の外のターンは数えない（終わりは含まない）。
+    let now = h.clock.now().unix_secs();
+    let stamp = |secs| Timestamp::from_unix_secs(secs).unwrap();
+    let before: CostLedger = read(
+        h.get(&format!(
+            "/v2/cost-ledger?since={}&until={}",
+            stamp(now - 3_600),
+            stamp(now)
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(before.total, CostTally::default());
+
+    // 始まりが終わりより後なら断る。
+    let response = h
+        .get(&format!("/v2/cost-ledger?since={}", stamp(now + 60)))
+        .await;
+    assert_eq!(response.status().as_u16(), 400);
 }

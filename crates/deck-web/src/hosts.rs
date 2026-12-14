@@ -39,8 +39,11 @@ pub fn parse_data(value: &str) -> DataHostChoice {
 }
 
 /// 画面に出す PC の名前。`None` はサービスの PC。
-pub fn host_name(list: &DeviceList, host: Option<&HostId>) -> String {
-    let service = || format!("{}（サービスの PC）", list.service_host.0);
+///
+/// サービスの PC は、稼働状況（`GET /v2/host-capacity`）と同じ名前（`service_name`）で出す。まだ取れて
+/// いなければ設定の `host_id` で出す。どの画面でも同じ PC が同じ名前で出るようにする（#362）。
+pub fn host_name(list: &DeviceList, host: Option<&HostId>, service_name: Option<&str>) -> String {
+    let service = || service_name.map_or_else(|| list.service_host.0.clone(), str::to_owned);
     match host {
         None => service(),
         Some(id) if id == &list.service_host => service(),
@@ -61,10 +64,20 @@ pub fn device_options(list: &DeviceList) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 選ぶ欄に出す、サービスの PC の名前。
+pub fn service_option(list: &DeviceList, service_name: Option<&str>) -> String {
+    format!("{}（サービスの PC）", host_name(list, None, service_name))
+}
+
 /// 今どこで動き、どこに置くか。決めたとおりにならないときは、その理由も足す。
-pub fn plan_lines(list: &DeviceList, project: &ProjectId) -> Vec<String> {
-    let name = |host: Option<&HostId>| host_name(list, host);
-    let mut lines = work_lines(list, project);
+/// PC は名前だけで書き、「サービスの PC」は選ぶ欄にだけ添える（同じ言い回しを何度も繰り返さない）。
+pub fn plan_lines(
+    list: &DeviceList,
+    project: &ProjectId,
+    service_name: Option<&str>,
+) -> Vec<String> {
+    let name = |host: Option<&HostId>| host_name(list, host, service_name);
+    let mut lines = work_lines(list, project, service_name);
     let bot = list.bot_host_for(project);
     lines.push(format!("統括 bot は {} で動く", name(bot.host())));
     if let BotHost::Fallback {
@@ -81,8 +94,8 @@ pub fn plan_lines(list: &DeviceList, project: &ProjectId) -> Vec<String> {
     lines
 }
 
-fn work_lines(list: &DeviceList, project: &ProjectId) -> Vec<String> {
-    let name = |host: Option<&HostId>| host_name(list, host);
+fn work_lines(list: &DeviceList, project: &ProjectId, service_name: Option<&str>) -> Vec<String> {
+    let name = |host: Option<&HostId>| host_name(list, host, service_name);
     match list.plan_for(project) {
         Ok(plan) => {
             let mut lines = vec![format!(
@@ -179,10 +192,10 @@ mod tests {
         let project = ProjectId("deck".into());
         let mut list = list();
         assert_eq!(
-            plan_lines(&list, &project),
+            plan_lines(&list, &project, None),
             [
                 "新しい作業は NAS で動き、作業フォルダは NAS に置く",
-                "統括 bot は deck-server（サービスの PC） で動く",
+                "統括 bot は deck-server で動く",
             ]
         );
         list.put_project_hosts(ProjectHosts {
@@ -191,12 +204,12 @@ mod tests {
             ..ProjectHosts::unset(project.clone())
         });
         assert_eq!(
-            plan_lines(&list, &project),
+            plan_lines(&list, &project, None),
             [
                 "新しい作業は NAS で動き、作業フォルダは NAS に置く",
                 "MacBook の「開発に使える」が OFF なので、サービスの PC に戻している",
-                "deck-server（サービスの PC） から NAS のフォルダが見えない（設定の mounts）ので、NAS で動かす",
-                "統括 bot は deck-server（サービスの PC） で動く",
+                "deck-server から NAS のフォルダが見えない（設定の mounts）ので、NAS で動かす",
+                "統括 bot は deck-server で動く",
             ]
         );
         // NAS を選ぶと、NAS からサービスの PC のフォルダが見えるときだけ、統括 bot も NAS で動く。
@@ -205,13 +218,40 @@ mod tests {
             ..ProjectHosts::unset(project.clone())
         });
         assert_eq!(
-            plan_lines(&list, &project)[1..],
+            plan_lines(&list, &project, None)[1..],
             [
-                "統括 bot は deck-server（サービスの PC） で動く",
-                "NAS から deck-server（サービスの PC） のフォルダが見えない（設定の mounts）ので、統括 bot はサービスの PC で動かす",
+                "統括 bot は deck-server で動く",
+                "NAS から deck-server のフォルダが見えない（設定の mounts）ので、統括 bot はサービスの PC で動かす",
             ]
         );
         list.devices[1].mounts = vec![HostId("deck-server".into())];
-        assert_eq!(plan_lines(&list, &project)[1..], ["統括 bot は NAS で動く"]);
+        assert_eq!(
+            plan_lines(&list, &project, None)[1..],
+            ["統括 bot は NAS で動く"]
+        );
+    }
+
+    #[test]
+    fn the_service_pc_uses_the_same_name_as_the_capacity_page() {
+        let project = ProjectId("deck".into());
+        let list = list();
+        assert_eq!(host_name(&list, None, Some("htch-runtime")), "htch-runtime");
+        assert_eq!(
+            host_name(
+                &list,
+                Some(&HostId("deck-server".into())),
+                Some("htch-runtime")
+            ),
+            "htch-runtime"
+        );
+        assert_eq!(host_name(&list, None, None), "deck-server");
+        assert_eq!(
+            service_option(&list, Some("htch-runtime")),
+            "htch-runtime（サービスの PC）"
+        );
+        assert_eq!(
+            plan_lines(&list, &project, Some("htch-runtime"))[1],
+            "統括 bot は htch-runtime で動く"
+        );
     }
 }

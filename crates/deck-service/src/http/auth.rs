@@ -43,7 +43,7 @@ pub(super) struct ModOriginOnly;
 /// 持たせたくないので、`Origin` がそのルートの企画の mod にあるオリジンと完全に一致するときだけ、
 /// トークンなしで通す。文脈の GET は、`Origin` がどれかの企画の有効な mod にあり、問い合わせの
 /// `url` のオリジンがその `Origin` と同じときだけ通す。`Origin` はブラウザでないクライアントなら
-/// 偽れるので、この5つはサービスに届く相手ならだれでも呼べる（README に書いた）。決めるのは本文を読む前で、本文の上限と
+/// 偽れるので、この5つはサービスに届く相手ならだれでも呼べる（docs/security.md に書いた）。決めるのは本文を読む前で、本文の上限と
 /// `Content-Type` の検査はこれまでどおり内側で動く。通した応答には版番号（`X-Deck-Rev`）を付けない
 /// （[`super::add_rev`] はトークンのある要求にだけ付ける）。こうして通した要求には [`ModOriginOnly`]
 /// を付け、応答で内部の文を見せない。
@@ -130,6 +130,7 @@ fn same_site_request(headers: &HeaderMap) -> bool {
 /// 401。古いアプリが読めるように、本文の `kind` は `forbidden` にする（`ApiErrorKind` に値を足さない）。
 fn unauthorized() -> Response {
     let error = ApiError {
+        hint: None,
         kind: ApiErrorKind::Forbidden,
         message: format!("トークンが要る（ブラウザは {LOGIN_PATH} で入れる）"),
     };
@@ -156,6 +157,7 @@ pub(super) fn routes() -> Router<Arc<Service>> {
     ) -> Response {
         let Some(token) = service.api_token() else {
             return error_response(ApiError {
+                hint: None,
                 kind: ApiErrorKind::NotFound,
                 message: "トークン認証は設定していない".into(),
             });

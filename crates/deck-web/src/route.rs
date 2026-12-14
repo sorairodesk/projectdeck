@@ -50,12 +50,16 @@ pub enum Page {
     History(ProjectId),
     /// サービスの PC の稼働状況。
     Load,
+    /// 判断待ちの通知（ntfy）の設定（#355）。その他から開く。
+    Notifications,
     /// 企画の「書類」（Deck の Vault）。カードから開いたときは、その Track を先に出す。
     Docs(ProjectId, Option<TrackId>),
     /// 探す（Track・Issue・書類の題と番号）。その他から開く。
     Search,
     /// 定型文（入力欄の「挿入」に並べる短い返事）を書き換える。その他と「挿入」から開く。
     QuickReplies,
+    /// 表示の速さ（操作ごとの p95 と目標、#243）。その他から開く。
+    Perf,
 }
 
 /// 上のタブ。
@@ -69,8 +73,10 @@ pub enum Tab {
     Timeline,
     Models,
     Load,
+    Notifications,
     Search,
     QuickReplies,
+    Perf,
 }
 
 impl Page {
@@ -94,8 +100,10 @@ impl Page {
             Page::Timeline => Tab::Timeline,
             Page::Models => Tab::Models,
             Page::Load => Tab::Load,
+            Page::Notifications => Tab::Notifications,
             Page::Search => Tab::Search,
             Page::QuickReplies => Tab::QuickReplies,
+            Page::Perf => Tab::Perf,
         }
     }
 
@@ -121,9 +129,11 @@ impl Page {
             | Page::Session(_)
             | Page::Timeline
             | Page::Load
+            | Page::Notifications
             | Page::Search
             | Page::NewIdea
-            | Page::QuickReplies => None,
+            | Page::QuickReplies
+            | Page::Perf => None,
         }
     }
 
@@ -179,8 +189,10 @@ pub fn parse(hash: &str) -> Page {
         ["timeline"] => Some(Page::Timeline),
         ["models"] => Some(Page::Models),
         ["load"] => Some(Page::Load),
+        ["notifications"] => Some(Page::Notifications),
         ["search"] => Some(Page::Search),
         ["quick-replies"] => Some(Page::QuickReplies),
+        ["perf"] => Some(Page::Perf),
         _ => None,
     };
     page.unwrap_or(Page::Home)
@@ -217,14 +229,16 @@ pub const READING_HREF: &str = "#/reading";
 pub const ATTENTION_HREF: &str = "#/attention";
 pub const AGENTS_HREF: &str = "#/agents";
 pub const IDEAS_HREF: &str = "#/ideas";
-/// 一言の入力欄に焦点を置いて開く Idea の画面。manifest.webmanifest の shortcuts と README の
+/// 一言の入力欄に焦点を置いて開く Idea の画面。manifest.webmanifest の shortcuts と docs/settings.md の
 /// ホーム画面の手順にも同じ値を書いている（変えるときは一緒に変える）。
 pub const NEW_IDEA_HREF: &str = "#/ideas/new";
 pub const TIMELINE_HREF: &str = "#/timeline";
 pub const MODELS_HREF: &str = "#/models";
 pub const LOAD_HREF: &str = "#/load";
+pub const NOTIFICATIONS_HREF: &str = "#/notifications";
 pub const SEARCH_HREF: &str = "#/search";
 pub const QUICK_REPLIES_HREF: &str = "#/quick-replies";
+pub const PERF_HREF: &str = "#/perf";
 
 /// 企画から開く Idea の画面への `href`。
 pub fn project_ideas_href(project: &ProjectId) -> String {
@@ -336,11 +350,17 @@ mod tests {
         assert_eq!(parse("#/agents"), Page::Agents);
         assert_eq!(parse(LOAD_HREF), Page::Load);
         assert_eq!(Page::Load.tab(), Tab::Load);
+        assert_eq!(parse(NOTIFICATIONS_HREF), Page::Notifications);
+        assert_eq!(Page::Notifications.tab(), Tab::Notifications);
+        assert_eq!(Page::Notifications.project(), None);
         assert_eq!(parse(SEARCH_HREF), Page::Search);
         assert_eq!(Page::Search.tab(), Tab::Search);
         assert_eq!(parse(QUICK_REPLIES_HREF), Page::QuickReplies);
         assert_eq!(Page::QuickReplies.tab(), Tab::QuickReplies);
         assert_eq!(Page::QuickReplies.project(), None);
+        assert_eq!(parse(PERF_HREF), Page::Perf);
+        assert_eq!(Page::Perf.tab(), Tab::Perf);
+        assert_eq!(Page::Perf.project(), None);
         assert_eq!(Page::Search.project(), None);
         assert_eq!(parse("#/reading/PD-1/o/r/x"), Page::Home);
         assert_eq!(parse("#/threads/%ZZ"), Page::Home);

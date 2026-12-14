@@ -1,0 +1,35 @@
+name: Release build
+
+# 本番と同じ release のビルドが通るかを毎日確かめる（#20）。PR の CI は debug のビルドとテストだけ
+# なので、release でだけ出る失敗（最適化・リンク）をここで見つける。失敗は Actions の実行の失敗として
+# 残る。定期の実行は既定のブランチ（main）のこのファイルで動くので、main に入ってから回り始める。
+# develop は手動の実行（workflow_dispatch）で branch を選んで確かめる。このファイルを変える PR でも回す。
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/release-build.yml
+  schedule:
+    # 毎日 JST 04:00
+    - cron: "0 19 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - name: release のビルド
+        run: cargo build --workspace --release --locked
+      - name: 画面（WASM）の release のビルド
+        run: cargo build -p deck-web --target wasm32-unknown-unknown --release --locked

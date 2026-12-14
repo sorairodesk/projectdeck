@@ -3,3 +3,26 @@
 .queue-line { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
 .queue-line > a { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
+/* 独立レビューの記録（理由とテストの対応表）。行の下に畳んで置き、開くと全幅で読む */
+.queue-line > .review-record { flex-basis: 100%; min-width: 0; font-size: var(--text-note); }
+.review-record > summary { cursor: pointer; color: var(--ink-subtle); }
+.review-record > .markdown { margin-top: var(--space-2); overflow-x: auto; }
+
+/* レビュー担当ごとの採点表（#565）。レビューの帯の一覧の下にたたんで置く */
+.review-scores { margin: 0 var(--space-5) var(--space-5); font-size: var(--text-sm); }
+.review-scores > summary { cursor: pointer; color: var(--link); }
+.review-scores > p { margin: var(--space-3) 0; }
+.review-scores-table { --scroll-cover: var(--surface-panel); }
+.review-scores-table table { width: 100%; border-collapse: collapse; }
+.review-scores-table th {
+  text-align: left;
+  font-weight: var(--weight-normal);
+  color: var(--ink-subtle);
+  white-space: nowrap;
+  padding: var(--space-3) var(--space-4);
+  border-bottom: var(--border-hair) solid var(--line-strong);
+}
+.review-scores-table td { padding: var(--space-3) var(--space-4); border-bottom: var(--border-hair) solid var(--line); vertical-align: top; }
+.review-scores-table td:last-child { display: flex; flex-direction: column; gap: var(--space-1); }
+.review-scores-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.review-scores-who { overflow-wrap: anywhere; }

@@ -32,6 +32,8 @@ fn at() -> Timestamp {
 
 fn work(number: u32, column: Column, labels: &[&str]) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
+        triage: None,
         work: WorkRef {
             project: project(),
             repo: repo(),
@@ -67,6 +69,7 @@ fn track(id: &str, column: Column, items: &[u32]) -> Track {
         after: Vec::new(),
         auto_start: None,
         lanes: Vec::new(),
+        model: None,
     }
 }
 
@@ -75,6 +78,7 @@ fn mv(number: u32, column: Column) -> BoardMove {
         board: board(),
         item: item(number),
         column,
+        label: None,
     }
 }
 
@@ -168,4 +172,19 @@ fn other_projects_are_left_alone() {
     other.work.project = ProjectId("other".into());
     let case = Case::new(vec![other], vec![]);
     assert!(case.plan().is_empty());
+}
+
+#[test]
+fn issues_by_someone_outside_wait_off_the_board_until_taken_in() {
+    let outside = |number: u32| WorkSummary {
+        outside_author: Some("someone".into()),
+        triage: None,
+        ..work(number, Column::Idea, &[])
+    };
+    // 取り込んだ（Track に入った）あとは、Track の列で載せる。
+    let case = Case::new(
+        vec![outside(1), outside(2)],
+        vec![track("t", Column::Idea, &[2])],
+    );
+    assert_eq!(case.plan(), vec![mv(2, Column::Idea)]);
 }

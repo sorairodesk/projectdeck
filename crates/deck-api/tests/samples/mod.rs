@@ -216,6 +216,12 @@ fn session_owned() -> AgentSession {
         usage: Some(usage_total()),
         context_tokens: Some(48000),
         last_message_preview: Some("Cargo.toml を書き換えてよいか確認します".into()),
+        started_at: Some(at("2026-12-01T09:02:13Z")),
+        restart_handling: Some(RestartHandling {
+            at: at("2026-12-01T09:40:00Z"),
+            action: RestartAction::Resumed,
+            reason: "ターンの途中で止まったので、同じ会話の続きを頼んだ".into(),
+        }),
     }
 }
 
@@ -245,6 +251,8 @@ fn session_external() -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
     }
 }
 
@@ -281,6 +289,7 @@ fn permission_attention() -> AttentionItem {
         resolution: None,
         risk: Some(RiskTier::ReversibleWrite),
         by_policy: None,
+        reversal: None,
         display: Some(AttentionDisplay {
             kind_label: "権限の確認".into(),
             title: "Edit の実行を許可しますか".into(),
@@ -293,6 +302,7 @@ fn permission_attention() -> AttentionItem {
             one_tap: false,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         }),
     }
 }
@@ -322,6 +332,7 @@ fn decision_attention() -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: Some(AttentionDisplay {
             kind_label: "決めてほしいこと".into(),
             title: "SessionId を提供元の ID のままにするか".into(),
@@ -332,6 +343,7 @@ fn decision_attention() -> AttentionItem {
             one_tap: true,
             can_edit: false,
             impact: None,
+            missing: Vec::new(),
         }),
     }
 }
@@ -392,6 +404,7 @@ fn track_card() -> TrackCard {
                 }),
             }),
             lanes: vec!["tracks".into(), "api".into()],
+            model: Some("opus".into()),
         },
         activity: Some(SessionState::WaitingPermission),
         freshness: Freshness::Fresh,
@@ -404,6 +417,7 @@ fn track_card() -> TrackCard {
             state: PrState::Draft,
             head_sha: None,
             ci: None,
+            origin: None,
         }),
         sort_key: "0-1-8000000000".into(),
         display: CardDisplay {
@@ -413,6 +427,11 @@ fn track_card() -> TrackCard {
                 work: Some(work_ref()),
                 url: "https://github.com/example/project-deck/issues/127".into(),
             }),
+            issues: vec![CardIssue {
+                number: IssueNumber(127),
+                work: Some(work_ref()),
+                url: "https://github.com/example/project-deck/issues/127".into(),
+            }],
             pr: Some(CardPr {
                 label: "Draft #134".into(),
                 url: "https://github.com/example/project-deck/pull/134".into(),
@@ -446,6 +465,14 @@ fn track_card() -> TrackCard {
                     tone: CardTone::Working,
                 }),
             }),
+            planned_lanes: vec!["tracks".into(), "api".into()],
+            lane_overlaps: vec![CardLaneOverlap {
+                track: TrackId("tr6a1d0000-0011223344556677".into()),
+                title: "契約 PR：Track に区画を足す".into(),
+                lanes: vec!["api".into()],
+            }],
+            proposed_by: Some("Muse".into()),
+            idea: None,
         },
         lane_lock: Some(LaneLock {
             held: vec!["tracks".into()],
@@ -455,11 +482,27 @@ fn track_card() -> TrackCard {
                 title: "契約 PR：Track に区画を足す".into(),
             }],
         }),
+        sessions: vec![
+            CardSession {
+                session: SessionId("0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01".into()),
+                name: Some("Track の型".into()),
+                state: SessionState::WaitingPermission,
+                started_at: Some(at("2026-12-01T09:10:00Z")),
+            },
+            CardSession {
+                session: SessionId("7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".into()),
+                name: None,
+                state: SessionState::Done,
+                started_at: Some(at("2026-12-01T08:30:00Z")),
+            },
+        ],
     }
 }
 
 fn work() -> WorkSummary {
     WorkSummary {
+        outside_author: None,
+        triage: None,
         work: work_ref(),
         title: "段0：Cargo workspace と deck-api".into(),
         column: Column::InProgress,
@@ -471,6 +514,11 @@ fn work() -> WorkSummary {
             state: PrState::Draft,
             head_sha: Some("0123456789abcdef0123456789abcdef01234567".into()),
             ci: Some(CiState::Passed),
+            origin: Some(PrOrigin {
+                author: "sorairodesk".into(),
+                head_branch: "feature/cargo-workspace".into(),
+                cross_repository: false,
+            }),
         }),
         updated_at: Some(at("2026-12-01T09:20:00Z")),
     }

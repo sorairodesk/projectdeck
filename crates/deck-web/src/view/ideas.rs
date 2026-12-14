@@ -6,8 +6,8 @@ use std::future::Future;
 use std::rc::Rc;
 
 use deck_api::{
-    IDEA_TEXT_MAX_CHARS, Idea, IdeaDraft, IdeaId, IdeaList, IdeaState, ProjectId,
-    PromoteIdeaRequest,
+    IDEA_TEXT_MAX_CHARS, Idea, IdeaDraft, IdeaId, IdeaList, IdeaState, MeasurementTarget,
+    ProjectId, PromoteIdeaRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -15,12 +15,14 @@ use wasm_bindgen_futures::spawn_local;
 use crate::base::ClientError;
 use crate::client;
 use crate::idea_draft::{self, DraftEdit};
-use crate::ideas::{self, NextStep, ProjectChoice, SendKey};
+use crate::ideas::{self, IdeaFilter, NextStep, ProjectChoice, SendKey, StageFilter};
 use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::idea_draft::{AutoSetting, DraftEditor};
 use crate::view::load::{Loaded, load};
+use crate::view::markdown::markdown_view;
+use crate::view::measurement::{MeasurementIndex, MeasurementPanel};
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
@@ -49,6 +51,10 @@ pub struct IdeasState {
     send_errors: RwSignal<BTreeMap<String, String>>,
     /// 増やすと一覧を取り直す。Idea の変化は出来事のストリームで届かない。
     reload: RwSignal<u32>,
+    /// 一覧の探し方（#353）。画面を切り替えても残す。
+    filter: RwSignal<IdeaFilter>,
+    /// 本文を直している Idea と、書きかけの本文（#348）。一覧を取り直してカードを作り直しても残す。
+    rewrites: RwSignal<BTreeMap<String, String>>,
 }
 
 impl IdeasState {
@@ -64,6 +70,8 @@ impl IdeasState {
             sending: RwSignal::new(BTreeSet::new()),
             send_errors: RwSignal::new(BTreeMap::new()),
             reload: RwSignal::new(0),
+            filter: RwSignal::new(IdeaFilter::default()),
+            rewrites: RwSignal::new(BTreeMap::new()),
         }
     }
 
@@ -127,9 +135,58 @@ impl IdeasState {
         self.send(id, |id| async move { client::create_idea_draft(&id).await });
     }
 
+    /// 本文を書き直す。できたら直す欄を閉じ、前の本文の下書きを直した分は捨てる（下書きは作り直しになる）。
+    fn rewrite(self, id: IdeaId, text: String) {
+        let key = id.0.clone();
+        self.send_then(
+            id,
+            |id| async move { client::update_idea(&id, text).await },
+            move || {
+                self.rewrites.update(|all| {
+                    all.remove(&key);
+                });
+                self.edits.update(|all| {
+                    all.remove(&key);
+                });
+            },
+        );
+    }
+
+    /// 一覧から消す。消せたら、その Idea について画面に持っている値も捨てる。
+    fn delete(self, id: IdeaId) {
+        let key = id.0.clone();
+        self.send_then(
+            id,
+            |id| async move { client::delete_idea(&id).await },
+            move || {
+                self.rewrites.update(|all| {
+                    all.remove(&key);
+                });
+                self.edits.update(|all| {
+                    all.remove(&key);
+                });
+                self.selected.update(|all| {
+                    all.remove(&key);
+                });
+            },
+        );
+    }
+
     /// Idea 1件への要求を送る。同じ Idea の要求を送っている間は、もう送らない。
     fn send<Fut>(self, id: IdeaId, call: impl FnOnce(IdeaId) -> Fut)
     where
+        Fut: Future<Output = Result<Idea, ClientError>> + 'static,
+    {
+        self.send_then(id, call, || ());
+    }
+
+    /// [`Self::send`] に、うまくいったときにすることを足したもの。
+    fn send_then<Fut>(
+        self,
+        id: IdeaId,
+        call: impl FnOnce(IdeaId) -> Fut,
+        on_ok: impl FnOnce() + 'static,
+    ) where
         Fut: Future<Output = Result<Idea, ClientError>> + 'static,
     {
         if self.sending.with_untracked(|ids| ids.contains(&id.0)) {
@@ -144,10 +201,11 @@ impl IdeasState {
         let key = id.0.clone();
         let future = call(id);
         spawn_local(async move {
-            if let Err(error) = future.await {
-                self.send_errors.update(|errors| {
+            match future.await {
+                Ok(_) => on_ok(),
+                Err(error) => self.send_errors.update(|errors| {
                     errors.insert(key.clone(), error.to_string());
-                });
+                }),
             }
             self.sending.update(|ids| {
                 ids.remove(&key);
@@ -171,6 +229,8 @@ pub fn IdeasPage(
         state.reload.track();
         client::fetch_ideas()
     });
+    // Idea の詳細の「計測の契約」の欄が使う一覧（#205）。
+    MeasurementIndex::provide();
     let choices = Memo::new(move |_| {
         shared.snapshot.with(|snapshot| {
             snapshot
@@ -217,17 +277,39 @@ pub fn IdeasPage(
         }
         .into_any(),
     };
+    // 探し方で絞り込んで並べた一覧。
+    let listed = Memo::new(move |_| {
+        shown.with(|s| {
+            s.as_ref().map(|(shown, _)| {
+                state
+                    .filter
+                    .with(|filter| ideas::filter_ideas(shown, filter))
+            })
+        })
+    });
+    let total = Memo::new(move |_| shown.with(|s| s.as_ref().map_or(0, |(shown, _)| shown.len())));
     // 取れていなければ `None`、取れていれば空かどうか。取り直すたびに一覧を作り直さないように分ける。
-    let empty = Memo::new(move |_| shown.with(|s| s.as_ref().map(|(shown, _)| shown.is_empty())));
+    let empty = Memo::new(move |_| listed.with(|s| s.as_ref().map(Vec::is_empty)));
     let hidden = Memo::new(move |_| shown.with(|s| s.as_ref().map_or(0, |(_, hidden)| *hidden)));
+    let narrowed = Memo::new(move |_| state.filter.with(IdeaFilter::is_narrowed));
+    let on_page = project.is_some();
     view! {
         {head}
         <IdeaInput shared=shared choices=choices_or_empty state=state page_project=project compose=compose />
         <ColumnHeading
             name="Idea"
             class="col-idea"
-            count=Signal::derive(move || shown.with(|s| s.as_ref().map_or(0, |(shown, _)| shown.len())))
+            count=Signal::derive(move || listed.with(|s| s.as_ref().map_or(0, Vec::len)))
         />
+        {move || (total.get() > 0).then(|| view! {
+            <IdeaFilterBar state=state choices=choices_or_empty on_page=on_page />
+        })}
+        {move || narrowed.get().then(|| view! {
+            <p class="hint idea-filter-count">
+                {move || format!("{} 件中 {} 件を表示しています。", total.get(), listed.with(|s| s.as_ref().map_or(0, Vec::len)))}
+                <button type="button" class="idea-filter-clear" on:click=move |_| state.filter.set(IdeaFilter::default())>"条件を外す"</button>
+            </p>
+        })}
         {move || {
             choices
                 .with(|c| c.as_ref().is_some_and(Vec::is_empty))
@@ -238,12 +320,13 @@ pub fn IdeasPage(
             None => (loaded.error.get().is_none())
                 .then(|| view! { <Loading /> })
                 .into_any(),
+            Some(true) if narrowed.get() => view! { <p class="weak">"条件に合う Idea はありません"</p> }.into_any(),
             Some(true) => view! { <p class="weak">"Idea はまだありません"</p> }.into_any(),
             Some(false) => view! {
                 <ul class="cards" aria-label="Idea">
                     // 中身が変わった Idea だけを作り直し、ほかの欄の入力中の位置は残す。
                     <For
-                        each=move || shown.with(|s| s.as_ref().map(|(shown, _)| shown.clone())).unwrap_or_default()
+                        each=move || listed.get().unwrap_or_default()
                         key=|idea| (idea.id.0.clone(), format!("{idea:?}"))
                         children=move |idea| view! {
                             <IdeaCard idea=idea choices=choices_or_empty state=state page=page.get_value() />
@@ -357,7 +440,7 @@ fn IdeaInput(
                     <DestinationSelect
                         choices=choices
                         selected=destination
-                        empty="作成先を選ばない"
+                        empty="作成先：未選択（あとで選べます）"
                         disabled=state.saving
                         select=select
                     />
@@ -379,6 +462,82 @@ fn IdeaInput(
                 }}
                 {move || state.save_error.get().map(|message| view! { <Notice kind=NoticeKind::Error>{message}</Notice> })}
             </section>
+        </div>
+    }
+}
+
+/// 一覧の探し方の欄（#353）。語で探す・作成先の企画と状態で絞る・並べ方を変える。
+/// 企画の画面ではその企画の Idea だけを出すので、企画の絞り込みは全体の画面にだけ出す。
+#[component]
+fn IdeaFilterBar(
+    state: IdeasState,
+    choices: Memo<Vec<ProjectChoice>>,
+    on_page: bool,
+) -> impl IntoView {
+    let set = move |apply: &dyn Fn(&mut IdeaFilter)| state.filter.update(|filter| apply(filter));
+    let project_select = (!on_page).then(|| {
+        view! {
+            <select
+                aria-label="作成先で絞り込む"
+                on:change=move |ev| {
+                    let value = event_target_value(&ev);
+                    set(&|filter| filter.project.clone_from(&value));
+                }
+            >
+                <option value="" selected=move || state.filter.with(|f| f.project.is_empty())>"すべての作成先"</option>
+                <option value=ideas::NO_PROJECT selected=move || state.filter.with(|f| f.project == ideas::NO_PROJECT)>"作成先なし"</option>
+                {move || {
+                    choices
+                        .get()
+                        .into_iter()
+                        .map(|choice| {
+                            let value = choice.id.0.clone();
+                            let chosen = state.filter.with_untracked(|f| f.project == value);
+                            view! { <option value=value selected=chosen>{choice.name}</option> }
+                        })
+                        .collect_view()
+                }}
+            </select>
+        }
+    });
+    view! {
+        <div class="idea-filter" role="search" aria-label="Idea を探す">
+            <input
+                type="search"
+                class="draft-text idea-filter-query"
+                aria-label="Idea を語で探す"
+                placeholder="語で探す（一言・下書きの題・#番号）"
+                prop:value=move || state.filter.with(|f| f.query.clone())
+                on:input=move |ev| {
+                    let value = event_target_value(&ev);
+                    set(&|filter| filter.query.clone_from(&value));
+                }
+            />
+            {project_select}
+            <select
+                aria-label="状態で絞り込む"
+                on:change=move |ev| {
+                    let stage = StageFilter::from_value(&event_target_value(&ev));
+                    set(&|filter| filter.stage = stage);
+                }
+            >
+                {StageFilter::ALL
+                    .into_iter()
+                    .map(|stage| view! {
+                        <option value=stage.value() selected=move || state.filter.with(|f| f.stage == stage)>{stage.label()}</option>
+                    })
+                    .collect_view()}
+            </select>
+            <select
+                aria-label="並べ方"
+                on:change=move |ev| {
+                    let oldest = event_target_value(&ev) == "oldest";
+                    set(&|filter| filter.oldest_first = oldest);
+                }
+            >
+                <option value="newest" selected=move || state.filter.with(|f| !f.oldest_first)>"新しい順"</option>
+                <option value="oldest" selected=move || state.filter.with(|f| f.oldest_first)>"古い順"</option>
+            </select>
         </div>
     }
 }
@@ -473,15 +632,12 @@ fn IdeaCard(
     // 直近に押したときの失敗があればそれを、なければサービスに残っている失敗を出す。
     let failure = {
         let (id, saved) = (idea.id.0.clone(), idea.error.clone());
+        // Issue にし終えた Idea でも、消すのに失敗したときは出す。
         move || {
-            (!done)
-                .then(|| {
-                    state
-                        .send_errors
-                        .with(|errors| errors.get(&id).cloned())
-                        .or_else(|| saved.clone())
-                })
-                .flatten()
+            state
+                .send_errors
+                .with(|errors| errors.get(&id).cloned())
+                .or_else(|| (!done).then(|| saved.clone()).flatten())
         }
     };
     let busy = Memo::new({
@@ -491,7 +647,11 @@ fn IdeaCard(
     let action = match step {
         NextStep::Promote { resume } => {
             let drafting = (idea.draft == Some(IdeaDraft::Pending))
-                .then(|| view! { <p class="hint">"下書きを作成中…"</p> });
+                .then(|| view! {
+                    <p class="hint idea-drafting" role="status">
+                        "保存しました。AI が Issue の下書きを作っています。できたらここに出ます（待たずに一言のまま Issue にもできます）。"
+                    </p>
+                });
             let draft_failure = match &idea.draft {
                 Some(IdeaDraft::Failed(reason)) if idea.state == IdeaState::Saved => Some(
                     view! { <p class="notice notice-error">{format!("下書きを作れませんでした：{reason}")}</p> },
@@ -528,6 +688,12 @@ fn IdeaCard(
         }
         NextStep::Nothing => ().into_any(),
     };
+    let rewriting = Memo::new({
+        let id = idea.id.0.clone();
+        move |_| state.rewrites.with(|all| all.contains_key(&id))
+    });
+    let confirming = RwSignal::new(false);
+    let (idea_id, idea_state) = (idea.id.clone(), idea.state);
     view! {
         <li class="card post" data-idea=idea.id.0.clone()>
             <div class="idea-head">
@@ -536,13 +702,172 @@ fn IdeaCard(
                     " "
                     {local_time(idea.created_at)}
                 </p>
-                <IdeaChat idea=idea.clone() choices=choices state=state page=page />
+                <div class="idea-tools">
+                    <IdeaChat idea=idea.clone() choices=choices state=state page=page />
+                    <IdeaEditButtons idea=idea.clone() state=state busy=busy rewriting=rewriting confirming=confirming />
+                </div>
             </div>
-            <p class="body">{idea.text.clone()}</p>
+            {
+                let (id, text) = (idea.id.clone(), idea.text.clone());
+                move || if rewriting.get() {
+                    view! { <IdeaRewrite id=id.clone() current=text.clone() state=state busy=busy /> }.into_any()
+                } else {
+                    view! { <IdeaBody text=text.clone() /> }.into_any()
+                }
+            }
+            {move || confirming.get().then(|| {
+                let id = idea_id.clone();
+                view! {
+                    <div class="idea-delete-confirm" role="group" aria-label="Idea を消す">
+                        <p class="hint">{ideas::delete_note(idea_state)}</p>
+                        <div class="actions">
+                            <button
+                                type="button"
+                                disabled=move || busy.get()
+                                on:click=move |_| {
+                                    confirming.set(false);
+                                    state.delete(id.clone());
+                                }
+                            >
+                                "消す"
+                            </button>
+                            <button type="button" on:click=move |_| confirming.set(false)>"やめる"</button>
+                        </div>
+                    </div>
+                }
+            })}
             {issue}
-            {action}
+            <MeasurementPanel target=MeasurementTarget::Idea(idea.id.clone()) />
+            // 本文を直している間は、前の本文で Issue にしないように、Issue にする欄を隠す。
+            <div class="idea-action" hidden=move || rewriting.get()>{action}</div>
             {move || failure().map(|message| view! { <Notice kind=NoticeKind::Error>{format!("失敗しました：{message}")}</Notice> })}
         </li>
+    }
+}
+
+/// Idea の本文。Markdown として描き（#288）、長いものは先頭だけを出して「全文を見る」で広げる。
+#[component]
+fn IdeaBody(text: String) -> impl IntoView {
+    let long = ideas::long_text(&text);
+    let open = RwSignal::new(false);
+    view! {
+        <div class="body idea-body" class:idea-body-folded=move || long && !open.get()>
+            {markdown_view(&text)}
+        </div>
+        {long.then(|| view! {
+            <button
+                type="button"
+                class="idea-body-toggle"
+                aria-expanded=move || open.get().to_string()
+                on:click=move |_| open.update(|o| *o = !*o)
+            >
+                {move || if open.get() { "たたむ" } else { "全文を見る" }}
+            </button>
+        })}
+    }
+}
+
+/// 本文を直すボタンと、消すボタン（#348）。消すのは、カードの中の確かめを通してから。
+#[component]
+fn IdeaEditButtons(
+    idea: Idea,
+    state: IdeasState,
+    busy: Memo<bool>,
+    rewriting: Memo<bool>,
+    confirming: RwSignal<bool>,
+) -> impl IntoView {
+    let edit = ideas::can_edit(idea.state).then(|| {
+        let (id, text) = (idea.id.0.clone(), idea.text.clone());
+        view! {
+            <button
+                type="button"
+                class="idea-edit"
+                title="一言を書き直します。保存すると、下書きは作り直しになります"
+                disabled=move || busy.get() || rewriting.get()
+                on:click=move |_| {
+                    confirming.set(false);
+                    state.rewrites.update(|all| {
+                        all.insert(id.clone(), text.clone());
+                    });
+                }
+            >
+                "直す"
+            </button>
+        }
+    });
+    let delete = ideas::can_delete(idea.state).then(|| {
+        view! {
+            <button
+                type="button"
+                class="idea-delete"
+                title="この Idea を一覧から消します。押すと確かめます"
+                disabled=move || busy.get() || confirming.get()
+                on:click=move |_| confirming.set(true)
+            >
+                "消す"
+            </button>
+        }
+    });
+    view! { {edit} {delete} }
+}
+
+/// 本文を書き直す欄。書きかけの本文は [`IdeasState::rewrites`] に置き、一覧を取り直しても残す。
+#[component]
+fn IdeaRewrite(id: IdeaId, current: String, state: IdeasState, busy: Memo<bool>) -> impl IntoView {
+    let key = StoredValue::new(id.0.clone());
+    let error = RwSignal::new(None::<String>);
+    let text = move || {
+        key.with_value(|key| {
+            state
+                .rewrites
+                .with(|all| all.get(key).cloned().unwrap_or_default())
+        })
+    };
+    let close = move || {
+        key.with_value(|key| {
+            state.rewrites.update(|all| {
+                all.remove(key);
+            });
+        });
+    };
+    let save = {
+        let id = id.clone();
+        move |_| {
+            let raw = text();
+            match ideas::edited_text(&raw, &current) {
+                Ok(Some(new_text)) => {
+                    error.set(None);
+                    state.rewrite(id.clone(), new_text);
+                }
+                Ok(None) => close(),
+                Err(reason) => error.set(Some(reason)),
+            }
+        }
+    };
+    view! {
+        <div class="idea-rewrite">
+            <textarea
+                class="draft-text"
+                aria-label="Idea の一言"
+                prop:value=text
+                on:input=move |ev| {
+                    let value = event_target_value(&ev);
+                    key.with_value(|key| {
+                        state.rewrites.update(|all| {
+                            all.insert(key.clone(), value);
+                        });
+                    });
+                }
+            ></textarea>
+            <p class="hint">"保存すると、AI が下書きを作り直します。自動で Issue にする企画でも、作り直した下書きは自動では Issue にしません。"</p>
+            {move || error.get().map(|reason| view! { <p class="notice notice-error">{reason}</p> })}
+            <div class="actions">
+                <button type="button" class="primary" disabled=move || busy.get() on:click=save>
+                    {move || if busy.get() { "保存中…" } else { "直した一言を保存" }}
+                </button>
+                <button type="button" disabled=move || busy.get() on:click=move |_| close()>"やめる"</button>
+            </div>
+        </div>
     }
 }
 
@@ -576,6 +901,11 @@ fn PromoteForm(
         choices.with(|choices| ideas::promote_request(choices, &project, &repo))
     });
     let blocked = move || busy.get() || request.with(Option::is_none);
+    // 押せない理由は、ホバーしなくても読めるようにボタンの下に出す（#349）。
+    let reason = Memo::new(move |_| {
+        let (project, repo) = selected.get();
+        choices.with(|choices| ideas::blocked_reason(choices, &project, &repo))
+    });
     let select = {
         let id = id.0.clone();
         Callback::new(move |value| {
@@ -647,6 +977,7 @@ fn PromoteForm(
             </button>
             {draft_button}
         </div>
+        {move || reason.get().map(|reason| view! { <p class="hint idea-blocked">{reason}</p> })}
     }
 }
 
@@ -703,7 +1034,7 @@ fn IdeaChat(
         if project.with(Option::is_none) {
             "企画を選ぶと相談できます"
         } else {
-            "この Idea について、リポジトリを書き換えない会話で相談する"
+            "会話の画面に移り、この Idea について AI と相談します。リポジトリは書き換えません"
         }
     };
     view! {
@@ -714,7 +1045,8 @@ fn IdeaChat(
             disabled=move || opening.get() || project.with(Option::is_none)
             on:click=open
         >
-            {move || if opening.get() { "開いています…" } else { "相談する" }}
+            // 押すと何が起きるか分かる名前にする（#318）。会話の画面に移る。
+            {move || if opening.get() { "会話を開いています…" } else { "AI と会話で相談" }}
         </button>
         {move || error.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
     }

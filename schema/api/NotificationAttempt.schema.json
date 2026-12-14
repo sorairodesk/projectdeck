@@ -1,0 +1,39 @@
+{
+  "$defs": {
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "通知を1通送った結果（`POST /v2/notification-settings/test` の応答でもある）。",
+  "properties": {
+    "at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "error": {
+      "description": "送れなかったわけ。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ok": {
+      "description": "ntfy のサーバーが受け取ったか。スマホに届いたかまでは分からない。",
+      "type": "boolean"
+    },
+    "test": {
+      "description": "画面から送ったテストの1通か。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "at",
+    "test",
+    "ok"
+  ],
+  "title": "NotificationAttempt",
+  "type": "object"
+}

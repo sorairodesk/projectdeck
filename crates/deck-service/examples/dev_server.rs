@@ -3,12 +3,16 @@
 //! ファイルは起動ごとに作る新しい一時フォルダ（`project-deck-dev-*`）の下にだけ置く。Ctrl+C などの
 //! シグナルで止めると後片付けが走らないので、このフォルダは残る（OS の一時フォルダの掃除に任せる）。
 //!
-//! 使い方: `cargo run -p deck-service --example dev_server [-- 待ち受けるアドレス]`
+//! 使い方: `cargo run -p deck-service --example dev_server [-- [--sample] [待ち受けるアドレス]]`
+//!
+//! `--sample` を付けると、作りものの企画と作業（`support/sample.rs`）を返す。README のスクリーンショットと、
+//! 画面の確かめに使う。付けなければ、空の見本の企画が1つだけ。
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use deck_agent::fake::{FakeAgentRuntime, FakeIdeaDrafter};
-use deck_api::{Column, ProjectId, ProjectSummary};
+use deck_api::{Column, ProjectId, ProjectSummary, Timestamp};
 use deck_service::{
     DEV_BIND, Deps, DotSettings, Intervals, Service, SystemClock, check_bind, serve,
     spawn_background,
@@ -16,14 +20,22 @@ use deck_service::{
 use deck_sources::fake::{FakeAgentSource, FakeBoard, FakeWorkSource};
 use deck_sources::{GitHubIssueWriter, SystemRunner, TranscriptReader};
 use deck_store::fake::MemoryStore;
-use deck_store::{IconStore, IdeaStore};
+use deck_store::{DeckStore, IconStore, IdeaStore};
+
+#[path = "support/sample.rs"]
+mod sample;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let bind = match std::env::args().nth(1) {
-        Some(text) => text.parse()?,
-        None => DEV_BIND,
-    };
+    let mut bind = DEV_BIND;
+    let mut with_sample = false;
+    for arg in std::env::args().skip(1) {
+        if arg == "--sample" {
+            with_sample = true;
+        } else {
+            bind = arg.parse()?;
+        }
+    }
     check_bind(bind)?;
     // 置くものは全部この一時フォルダの下にまとめる。サービスは報告の置き場所の親をデータの置き場所に
     // するので、報告の置き場所を一時フォルダの直下に置くと、ほかのファイルが一時フォルダそのものに
@@ -31,28 +43,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::Builder::new()
         .prefix("project-deck-dev-")
         .tempdir()?;
-    let work_source = FakeWorkSource {
-        projects: vec![ProjectSummary {
-            id: ProjectId("sample".into()),
-            name: "見本の企画（fake）".into(),
-            column: Column::Todo,
-            active: true,
-            icon_version: None,
-            priority: None,
-            tags: vec![],
-            kinds: vec![],
-            tone: None,
-            hue: None,
-            repos: vec![],
-            updated_at: None,
-        }],
-        ..Default::default()
+    let mut store = MemoryStore::default();
+    let mut agent_source = FakeAgentSource::default();
+    let work_source = if with_sample {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let now = Timestamp::from_unix_secs(i64::try_from(now)?).ok_or("時刻が範囲の外")?;
+        let (projects, works) = sample::sample(now);
+        agent_source.sessions = sample::sessions(now)?;
+        store.commit(now, sample::seed_events(now)?)?;
+        FakeWorkSource {
+            projects,
+            works,
+            fetched_at: Some(now),
+            ..Default::default()
+        }
+    } else {
+        empty_source()
     };
     let service = Arc::new(Service::new(Deps {
-        store: Box::new(MemoryStore::default()),
+        store: Box::new(store),
         runtime: Box::new(FakeAgentRuntime::default()),
         work_source: Arc::new(work_source),
-        agent_source: Arc::new(FakeAgentSource::default()),
+        agent_source: Arc::new(agent_source),
         // 本物の会話の記録は読まない（記録のないフォルダを指す）。
         transcripts: Arc::new(TranscriptReader::for_home("/nonexistent")),
         clock: Arc::new(SystemClock),
@@ -84,10 +96,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         devices: deck_service::Devices::none(),
         gh_accounts: Default::default(),
     })?);
+    if with_sample {
+        sample::arrange(&service)?;
+    }
     spawn_background(service.clone(), Intervals::default());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("http://{bind}/v2/state");
     serve(service, listener).await?;
     drop(root);
     Ok(())
+}
+
+/// `--sample` を付けないときの、空の見本の企画が1つだけの取得元。
+fn empty_source() -> FakeWorkSource {
+    FakeWorkSource {
+        projects: vec![ProjectSummary {
+            id: ProjectId("sample".into()),
+            name: "見本の企画（fake）".into(),
+            column: Column::Todo,
+            active: true,
+            icon_version: None,
+            priority: None,
+            tags: vec![],
+            kinds: vec![],
+            tone: None,
+            hue: None,
+            repos: vec![],
+            updated_at: None,
+        }],
+        ..Default::default()
+    }
 }

@@ -36,6 +36,7 @@ fn dot_at(dir: &TempDir, state: DotState) -> Dot {
             model: "opus".into(),
             effort: None,
             instructions: "指示".into(),
+            append_files: Vec::new(),
             mcp_config: Some("{}".into()),
             add_dirs: vec![PathBuf::from("/repo")],
             host: None,
@@ -95,6 +96,8 @@ impl Harness {
             usage: None,
             context_tokens: tokens,
             last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
         };
         self.dot
             .observe(&DeckEvent::SessionUpdated(session), at(now));
@@ -189,6 +192,7 @@ fn first_send_starts_an_opus_session_with_read_only_setup() {
         [("GH_CONFIG_DIR".to_string(), "/deck-gh".to_string())]
     );
     assert!(spec.system_prompt_files[0].ends_with("system-prompt.md"));
+    assert_eq!(spec.system_prompt_files.len(), 1, "追記がなければ本文だけ");
     assert_eq!(
         h.dot.take_notes(),
         [DotNote::Started {

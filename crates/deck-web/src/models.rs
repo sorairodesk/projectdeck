@@ -3,8 +3,8 @@
 //! 選べるモデルと推論の強さは、サービスの応答（[`AgentDefaults`]）だけから作り、ここには一覧を持たない。
 
 use deck_api::{
-    AgentDefaults, AgentSession, BindingTarget, Effort, ProjectId, SessionRole, SettingsTarget,
-    StateSnapshot,
+    AgentDefaults, AgentSession, BindingTarget, Effort, HarnessRef, HarnessesResponse, ProjectId,
+    SessionRole, SettingsTarget, StateSnapshot,
 };
 
 use crate::chat::role_label;
@@ -72,12 +72,30 @@ pub fn parse_effort(value: &str) -> Option<Effort> {
     Effort::ALL.into_iter().find(|e| e.as_str() == value)
 }
 
+/// 推論の強さを指定しないときの表示。Claude Code の既定の強さになる（#359）。
+pub const EFFORT_UNSET: &str = "Claude Code の既定";
+
+/// 企画の指定で「指定しない」の選択肢。役割ごとの既定を使う。役割の既定の「指定しない」
+/// （[`EFFORT_UNSET`]）と言い分ける（#359）。
+pub const INHERIT: &str = "役割の既定のまま";
+
+/// よく使うモデルの別名の短い説明。サービスが返す選択肢の名前から引き、知らない名前は `None`（#359）。
+pub fn model_note(model: &str) -> Option<&'static str> {
+    match model {
+        "fable" => Some("opus より上のモデル。いちばん賢いが、使用量の減りが opus よりずっと速い"),
+        "opus" => Some("大きく賢いモデル。込み入った作業や統括に向く"),
+        "sonnet" => Some("速さと賢さの釣り合いがよいモデル。普段の作業に向く"),
+        "haiku" => Some("速く軽いモデル。簡単な作業に向く"),
+        _ => None,
+    }
+}
+
 /// 役割ごとの既定の1行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleRow {
     pub role: &'static str,
     pub model: String,
-    /// 指定しないとき（Claude Code の既定になる）は「指定なし」。
+    /// 指定しないとき（Claude Code の既定になる）は [`EFFORT_UNSET`]。
     pub effort: &'static str,
 }
 
@@ -90,7 +108,7 @@ pub fn role_rows(defaults: &AgentDefaults) -> Vec<RoleRow> {
     .map(|(role, value)| RoleRow {
         role: role_label(Some(role)),
         model: value.model.clone(),
-        effort: value.effort.map_or("指定なし", Effort::as_str),
+        effort: value.effort.map_or(EFFORT_UNSET, Effort::as_str),
     })
     .into()
 }
@@ -151,9 +169,79 @@ pub fn session_rows(snapshot: &StateSnapshot) -> Vec<SessionRow> {
         .collect()
 }
 
+/// ハーネスを選んでいないときの表示（Deck に組み込みのハーネスで動く）。
+pub const BUILT_IN_HARNESS: &str = "組み込み";
+
+/// ハーネスの選択肢1つ。`value` は `<select>` の値。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessOption {
+    pub harness: HarnessRef,
+    pub value: String,
+    pub label: String,
+}
+
+fn harness_value(harness: &HarnessRef) -> String {
+    format!("{}/{}", harness.repo, harness.name)
+}
+
+/// 企画が選んでいるハーネス。選んでいなければ `None`（組み込み）。
+pub fn selected_harness(harnesses: &HarnessesResponse, project: &ProjectId) -> Option<HarnessRef> {
+    harnesses
+        .selected
+        .iter()
+        .find(|s| &s.project == project)
+        .map(|s| s.harness.clone())
+}
+
+/// ハーネスの選択肢（組み込みのほか）。選んであるものが今は読めない（選べるものにない）ときは、それも
+/// 足し、作業が始まらないことを書く。
+pub fn harness_options(
+    harnesses: &HarnessesResponse,
+    current: Option<&HarnessRef>,
+) -> Vec<HarnessOption> {
+    let mut options: Vec<HarnessOption> = harnesses
+        .choices
+        .iter()
+        .map(|choice| {
+            let value = harness_value(&choice.harness);
+            let commit = &choice.commit[..choice.commit.len().min(12)];
+            let label = match &choice.description {
+                Some(description) => format!("{value}：{description}（{commit}）"),
+                None => format!("{value}（{commit}）"),
+            };
+            HarnessOption {
+                harness: choice.harness.clone(),
+                value,
+                label,
+            }
+        })
+        .collect();
+    if let Some(current) = current
+        && !options.iter().any(|o| &o.harness == current)
+    {
+        let value = harness_value(current);
+        options.push(HarnessOption {
+            harness: current.clone(),
+            label: format!("{value}（今は読めないので、この企画の作業は始まりません）"),
+            value,
+        });
+    }
+    options
+}
+
+/// `<select>` の値からハーネスを引く。空（組み込み）や知らない値は `None`。
+pub fn parse_harness(options: &[HarnessOption], value: &str) -> Option<HarnessRef> {
+    options
+        .iter()
+        .find(|o| o.value == value)
+        .map(|o| o.harness.clone())
+}
+
 #[cfg(test)]
 mod tests {
-    use deck_api::{AgentSettings, ModelChoice, RoleDefault};
+    use deck_api::{
+        AgentSettings, HarnessChoice, ModelChoice, ProjectHarness, RoleDefault, Timestamp,
+    };
 
     use super::*;
 
@@ -240,5 +328,71 @@ mod tests {
         }];
         assert_eq!(saved(&snapshot, &project), choice(Some("a"), None));
         assert_eq!(saved(&snapshot, &ProjectId("q".into())), Choice::default());
+    }
+
+    #[test]
+    fn an_unset_role_effort_names_what_is_used() {
+        let rows = role_rows(&defaults());
+        assert!(rows.iter().all(|row| row.effort == EFFORT_UNSET));
+        assert_ne!(EFFORT_UNSET, INHERIT);
+    }
+
+    #[test]
+    fn known_models_have_a_note() {
+        for model in ["fable", "opus", "sonnet", "haiku"] {
+            assert!(model_note(model).is_some(), "{model}");
+        }
+        assert_eq!(model_note("claude-x"), None);
+    }
+
+    fn pick(repo: &str, name: &str) -> HarnessRef {
+        HarnessRef {
+            repo: repo.into(),
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn harness_options_show_the_commit_and_a_selection_that_cannot_be_read() {
+        let harnesses = HarnessesResponse {
+            choices: vec![
+                HarnessChoice {
+                    harness: pick("skills", "loop"),
+                    commit: "abcdef0123456789abcdef".into(),
+                    description: Some("回して直す".into()),
+                },
+                HarnessChoice {
+                    harness: pick("skills", "graph"),
+                    commit: "0123456789abcdef".into(),
+                    description: None,
+                },
+            ],
+            selected: vec![ProjectHarness {
+                project: ProjectId("p".into()),
+                harness: pick("skills", "gone"),
+                updated_at: Timestamp::from_unix_secs(0).unwrap(),
+            }],
+        };
+        let p = ProjectId("p".into());
+        let current = selected_harness(&harnesses, &p);
+        assert_eq!(current, Some(pick("skills", "gone")));
+        assert_eq!(selected_harness(&harnesses, &ProjectId("q".into())), None);
+        let options = harness_options(&harnesses, current.as_ref());
+        let labels: Vec<&str> = options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "skills/loop：回して直す（abcdef012345）",
+                "skills/graph（0123456789ab）",
+                "skills/gone（今は読めないので、この企画の作業は始まりません）",
+            ]
+        );
+        assert_eq!(
+            parse_harness(&options, "skills/graph"),
+            Some(pick("skills", "graph"))
+        );
+        assert_eq!(parse_harness(&options, ""), None);
+        assert_eq!(parse_harness(&options, "other/x"), None);
+        assert_eq!(harness_options(&harnesses, None).len(), 2);
     }
 }

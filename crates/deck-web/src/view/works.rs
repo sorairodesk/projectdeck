@@ -1,10 +1,12 @@
 //! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
 
-use deck_api::{Column, ProjectId, TrackId};
+use deck_api::{Column, MeasurementTarget, ProjectId, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::agent_list;
 use crate::base::Connection;
+use crate::browser;
 use crate::cards::{self, BoardCard, column_class, column_key, column_label};
 use crate::client;
 use crate::markdown::safe_external;
@@ -13,26 +15,39 @@ use crate::route;
 use crate::sync::Shared;
 use crate::view::bot_pane::BotPane;
 use crate::view::icons::{back_icon, bot_icon};
+use crate::view::idea_swipe::IdeaSwipeEntry;
+use crate::view::idea_triage::IdeaTriagePanel;
+use crate::view::measurement::{MeasurementChip, MeasurementIndex, MeasurementPanel};
 use crate::view::merge_queue::{EnqueueButton, MergeQueueBand, PrReviewBand};
 use crate::view::minute;
+use crate::view::outside_issues::OutsideIssueBand;
 use crate::view::parts::{
     ColumnHeading, Entry, IconSize, Loading, Notice, NoticeKind, ProjectIcon, entry_icon,
     priority_chip, tag_row,
 };
 use crate::view::snooze as snoozing;
-use crate::view::time::{now, utc_offset_secs};
-use crate::view::track_order::{OrderPanel, order_rows};
+use crate::view::time::{self, now, utc_offset_secs};
+use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows};
 use crate::view::unread::{self, NewDot};
 
 #[component]
 pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
+    // カードの「計測の契約」の札と、作業の詳細の欄が使う一覧（#205）。
+    MeasurementIndex::provide();
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
     let picked = RwSignal::new(Column::InProgress);
-    // 広くない画面で bot の欄を開いているか。
-    let bot_open = RwSignal::new(false);
+    // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
+    // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
+    let bot_open = RwSignal::new(browser::wide_screen() && browser::stored_bot_pane_open());
+    Effect::new(move |previous: Option<()>| {
+        let open = bot_open.get();
+        if previous.is_some() && browser::wide_screen() {
+            browser::store_bot_pane_open(open);
+        }
+    });
     let summary = Memo::new({
         let project = project.clone();
         move |_| {
@@ -133,16 +148,18 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     <button
                         type="button"
                         class="icon-button works-bot"
-                        title="bot の欄を開く"
+                        class:on=move || bot_open.get()
+                        title=move || if bot_open.get() { "bot の欄を閉じる" } else { "bot の欄を開く" }
+                        aria-expanded=move || bot_open.get().to_string()
                         aria-label=move || {
-                            if bot_new.get() {
-                                "bot の欄を開く（新着あり）"
-                            } else {
-                                "bot の欄を開く"
+                            match (bot_open.get(), bot_new.get()) {
+                                (true, _) => "bot の欄を閉じる",
+                                (false, true) => "bot の欄を開く（新着あり）",
+                                (false, false) => "bot の欄を開く",
                             }
                         }
                         data-ui="works-bot"
-                        on:click=move |_| bot_open.set(true)
+                        on:click=move |_| bot_open.update(|open| *open = !*open)
                     >
                         {bot_icon()}
                         {move || bot_new.get().then(|| view! { <NewDot /> })}
@@ -177,8 +194,23 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     }
                 />
             </div>
+            // 看板全体の列の出し方。列の下に浮かせると列の操作に見えるので、看板の上に置く（#371）。
+            <div class="board-view" data-ui="board-view">
+                <label class="check board-more">
+                    <input type="checkbox" bind:checked=show_more />
+                    "看板に Idea と Done の列も出す"
+                </label>
+                <span class="hint">
+                    {move || if show_more.get() {
+                        "5列（Idea・Todo・WIP・Review・Done）を出しています"
+                    } else {
+                        "いまは Todo・WIP・Review の3列です"
+                    }}
+                </span>
+            </div>
             <PrReviewBand shared=shared project=dot_project.clone() />
             <MergeQueueBand shared=shared project=dot_project.clone() />
+            <OutsideIssueBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
                 role="list"
@@ -208,10 +240,6 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     }
                 />
             </div>
-            <label class="check board-more">
-                <input type="checkbox" bind:checked=show_more />
-                "Idea と Done も出す"
-            </label>
         </Show>
         </section>
         <Show when=move || summary.with(Option::is_some)>
@@ -272,7 +300,15 @@ fn WorkColumn(
                 class=column_class(column)
                 count=Signal::derive(move || tracks.with(Vec::len))
             />
-            {selected.map(|selected| view! { <AdoptBar selected=selected /> })}
+            {selected.map(|selected| {
+                let project = project.clone();
+                view! {
+                    <AdoptBar selected=selected />
+                    <div class="adopt-bar">
+                        <IdeaSwipeEntry shared=shared project=project />
+                    </div>
+                }
+            })}
             <ul class="work-cards">
                 <For
                     each=move || tracks.get()
@@ -457,6 +493,51 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
     }
 }
 
+/// 区画の確定と見込み、重なる Track（#309）。見込みは点線の枠で、ロックに使わないと添える。
+fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
+    let cards::LaneEntry {
+        fixed,
+        planned,
+        overlaps,
+        parallel,
+    } = lanes;
+    let chips = (!fixed.is_empty() || !planned.is_empty()).then(|| {
+        view! {
+            <span class="lane-row" data-ui="lane-row">
+                {fixed
+                    .into_iter()
+                    .map(|lane| view! {
+                        <span class="lane lane-fixed" title="確定の区画。同じ区画の作業は同時に1つだけ走る">{lane}</span>
+                    })
+                    .collect_view()}
+                {(!planned.is_empty()).then(|| view! {
+                    <span class="lane-note" title="つないだ Issue の area: ラベルから読んだ区画。ロックには使わない">"見込み"</span>
+                })}
+                {planned
+                    .into_iter()
+                    .map(|lane| view! {
+                        <span class="lane lane-planned" title="区画の見込み。ロックには使わない">{lane}</span>
+                    })
+                    .collect_view()}
+            </span>
+        }
+    });
+    let overlaps = overlaps
+        .into_iter()
+        .map(|o| {
+            let text = format!("重なる：{}（{}）", o.title, o.lanes.join("・"));
+            view! { <span class="weak lane-overlap" data-ui="lane-overlap">{text}</span> }
+        })
+        .collect_view();
+    view! {
+        {chips}
+        {overlaps}
+        {parallel.then(|| view! {
+            <span class="weak lane-parallel" data-ui="lane-parallel">"並列に走れる見込み"</span>
+        })}
+    }
+}
+
 /// 看板のカード（deck-ui の `work_card`）。下地と枠はエージェントの状態の色にする。
 /// 本体は Issue を開き、下の入口は Issue、PR、エージェントと会話のセッションの会話を開く。
 #[component]
@@ -485,7 +566,14 @@ fn TrackCardView(
         enqueue,
         order,
         order_setting,
+        model,
+        lanes,
+        proposed_by,
+        idea,
     } = card;
+    let held_until = idea.as_ref().and_then(|i| i.held_until);
+    let held = held_until.is_some();
+    let has_issue = issue.is_some();
     let ci = pr.as_ref().and_then(|pr| pr.ci.clone());
     let kind = match &pr {
         Some(pr) => (pr_kind(&pr.label), "chip chip-violet"),
@@ -500,6 +588,11 @@ fn TrackCardView(
     let stalled = move || pulse.is_some_and(|line| line.with(|l| l.warn));
     let key = id.clone();
     let key_docs = id.clone();
+    // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
+    // 話すまで出す。日付の添え方が変わるので、文言は画面全体の「今」（1分ごと）で作り直す。
+    let restart = sessions.restart.clone().map(|handling| {
+        Memo::new(move |_| agent_list::restart_label(&handling, minute.get(), utc_offset_secs()))
+    });
     // 案C の作業のカード：番号と題、札（Issue か PR、CI、判断待ち、キュー）、bot の今の様子を1行。
     let body = view! {
         <span class="work-title-row">
@@ -510,6 +603,29 @@ fn TrackCardView(
         </span>
         <span class="work-chips">
             <span class=kind.1>{kind.0}</span>
+            // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
+            {proposed_by.map(|name| {
+                let title = format!("{name} が立てた提案");
+                view! { <span class="chip" data-ui="proposed-by" title=title>{name}</span> }
+            })}
+            // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
+            {idea.map(|idea| view! {
+                {idea.review.map(|(label, class)| view! {
+                    <span class=class data-ui="idea-review" title="AI の精査の勧め。本文は Issue のコメントにある">{label}</span>
+                })}
+                {idea.held_until.map(|until| {
+                    let day = time::local_date(until);
+                    let this_year = time::local_date(now()).year;
+                    let label = if day.year == this_year {
+                        format!("保留・{}/{} に戻る", day.month, day.day)
+                    } else {
+                        format!("保留・{}/{}/{} に戻る", day.year, day.month, day.day)
+                    };
+                    view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
+                })}
+            })}
+            // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
+            <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
             {waiting.then(|| view! { <span class="chip chip-warn">"判断待ち"</span> })}
             {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
@@ -529,6 +645,8 @@ fn TrackCardView(
                 {move || line.with(|l| l.text.clone())}
             </span>
         })}
+        {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
+        {lanes.map(lane_rows)}
         {order_rows(order)}
     }
     .into_any();
@@ -583,6 +701,7 @@ fn TrackCardView(
             <div
                 class=format!("plate work-card {tone}")
                 class:stalled=stalled
+                class:held=held
                 data-ui="work-card"
                 data-ui-key=key
             >
@@ -607,9 +726,47 @@ fn TrackCardView(
                 {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
+                    <TrackModelPanel track=id.clone() model=model />
+                    <TrackCostPanel track=id.clone() />
+                    <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
+                    // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
+                    {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
                     <MoveButtons id=id column=column />
                 </div>
             </div>
         </li>
+    }
+}
+
+/// 作業の詳細の「費用（直近7日）」（#229 の③）。開いたときに費用の台帳を読み、この Track の行を出す。
+/// 看板のカードには出さない。
+#[component]
+fn TrackCostPanel(track: String) -> impl IntoView {
+    let line = RwSignal::new(None::<String>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || line.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            let text = match client::fetch_cost_ledger().await {
+                Ok(ledger) => crate::cost_ledger::track_cost_line(
+                    &ledger,
+                    &track.get_value(),
+                    utc_offset_secs(),
+                ),
+                Err(failed) => format!("費用の台帳を取得できません：{failed}"),
+            };
+            line.try_set(Some(text));
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-cost" data-ui-key=key on:toggle=open>
+            <summary>"費用（直近7日）"</summary>
+            <p class="weak">{move || line.get().unwrap_or_else(|| "読み込み中…".to_owned())}</p>
+            <p class="hint">"Claude Code がターンごとに出す API の単価での目安。サブスクリプションの請求とは一致しない"</p>
+        </details>
     }
 }

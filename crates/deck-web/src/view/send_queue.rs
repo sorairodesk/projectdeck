@@ -261,7 +261,17 @@ pub fn drain_outbox<T, F, Fut>(
                     on_sent.try_run(value);
                 }
                 Err(failure) => {
-                    outbox.try_update(|o| o.fail(format!("送れませんでした：{failure}")));
+                    let reason = format!("送れませんでした：{failure}");
+                    // サービスが、このセッションはもう再開できないと断った（#449 の `new_session`）。
+                    // 少し待てば送れる断り（`retry_later`）は、ほかの失敗と同じく「送り直す」を待つ。
+                    let refused = failure.needs_new_session();
+                    outbox.try_update(|o| {
+                        if refused {
+                            o.refuse(reason);
+                        } else {
+                            o.fail(reason);
+                        }
+                    });
                     break;
                 }
             }
@@ -277,14 +287,27 @@ pub fn OutboxView(
     on_retry: Callback<()>,
     /// 取りやめた文（押した順に空行でつないだもの）を渡す。送る欄に書き戻す。
     on_discard: Callback<String>,
+    /// サービスに断られた文を、新しいセッションで送る（#342）。`can_restart` が真のときだけボタンを出す。
+    /// 順番待ちから文を外すのは呼ばれた側（始められてから）。
+    #[prop(optional)]
+    on_restart: Option<Callback<()>>,
+    #[prop(optional, into)] can_restart: Option<Signal<bool>>,
 ) -> impl IntoView {
+    let restart = move || {
+        on_restart
+            .filter(|_| outbox.with(Outbox::refused) && can_restart.is_some_and(|can| can.get()))
+    };
     view! {
         <Show when=move || !outbox.with(Outbox::is_empty)>
-            <section class="queued" aria-label="送信中の文">
+            <section class="queued" aria-label="まだ送っていない文">
                 <ol class="posts">
                     {move || outbox.with(Outbox::texts).into_iter().map(|(text, images)| view! {
                         <li class="card post queued-post">
-                            <p class="meta"><span class="chip">"送信中"</span></p>
+                            <p class="meta">
+                                <span class="chip">
+                                    {move || if outbox.with(|o| o.failed().is_some()) { "未送信" } else { "送信中" }}
+                                </span>
+                            </p>
                             <p class="queued-text">{text}</p>
                             {(images > 0).then(|| view! { <p class="weak">{format!("写真 {images} 枚つき")}</p> })}
                         </li>
@@ -295,8 +318,22 @@ pub fn OutboxView(
                     {outbox.with(|o| o.texts().iter().any(|(_, images)| *images > 0)).then(|| view! {
                         <p class="hint">"写真つきの文を取りやめると、写真は外れます。書き戻したあとで選び直してください。"</p>
                     })}
+                    {restart().map(|_| view! {
+                        <p class="hint">"このセッションはもう続きを受けられません。新しいセッションを始めて、この文をそこへ送れます。"</p>
+                    })}
                     <div class="actions">
-                        <button type="button" class="primary" on:click=move |_| on_retry.run(())>"送り直す"</button>
+                        {restart().map(|on_restart| view! {
+                            <button type="button" class="primary" on:click=move |_| on_restart.run(())>
+                                "新しいセッションで始める"
+                            </button>
+                        })}
+                        <button
+                            type="button"
+                            class:primary=move || restart().is_none()
+                            on:click=move |_| on_retry.run(())
+                        >
+                            "送り直す"
+                        </button>
                         <button
                             type="button"
                             on:click=move |_| {

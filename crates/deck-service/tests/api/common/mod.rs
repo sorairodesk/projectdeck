@@ -59,6 +59,10 @@ pub struct RuntimeState {
     pub seq: u32,
     /// 別の端末で起動したセッションの端末。終えたときの出来事にも付ける。
     pub hosts: HashMap<SessionId, HostId>,
+    /// 閉じたときに出す出来事（本物の CLI が閉じるときに権限の確認を取り下げるのを真似る）。
+    pub on_close: HashMap<SessionId, Vec<DeckEvent>>,
+    /// 次の取り出しで渡す実行の記録（#160）。
+    pub spans: Vec<TraceSpan>,
 }
 
 /// [`FakeAgentRuntime`] に、本物の deck-agent が出す出来事を足した差し替え。
@@ -76,6 +80,10 @@ impl TestRuntime {
 }
 
 impl AgentRuntime for TestRuntime {
+    fn executor_name(&self) -> &'static str {
+        deck_agent::ClaudeCodeExecutor::NAME
+    }
+
     fn live_sessions(&self) -> Vec<SessionId> {
         self.0.lock().unwrap().fake.live_sessions()
     }
@@ -151,6 +159,8 @@ impl AgentRuntime for TestRuntime {
     fn close(&mut self, id: &SessionId) -> Result<(), AgentError> {
         let mut state = self.0.lock().unwrap();
         state.fake.close(id)?;
+        let closing = state.on_close.remove(id).unwrap_or_default();
+        state.pending.extend(closing);
         if state.silent_start {
             return Ok(());
         }
@@ -165,6 +175,10 @@ impl AgentRuntime for TestRuntime {
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
         self.0.lock().unwrap().pending.drain(..).collect()
+    }
+
+    fn drain_spans(&mut self) -> Vec<TraceSpan> {
+        std::mem::take(&mut self.0.lock().unwrap().spans)
     }
 }
 
@@ -224,6 +238,8 @@ pub fn session(id: &str, state: SessionState) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
     }
 }
 
@@ -274,9 +290,12 @@ pub fn work_ref(issue: u32) -> WorkRef {
     }
 }
 
-/// 作業の要約。bot が承認なしに始められるよう、「採用」ラベルを付けておく（外す試験は自分で外す）。
+/// 作業の要約。GitHub の「採用」ラベルを付けておく（ラベルを外す試験は自分で外す）。bot が承認なしに
+/// 始める条件はラベルではなく Track の列なので、始める試験は [`adopt`] で Track を Todo に上げる。
 pub fn work_summary(issue: u32, column: Column) -> WorkSummary {
     WorkSummary {
+        outside_author: None,
+        triage: None,
         work: work_ref(issue),
         title: "W".into(),
         column,
@@ -294,6 +313,7 @@ pub fn pr(state: PrState) -> PrRef {
         state,
         head_sha: None,
         ci: None,
+        origin: None,
     }
 }
 
@@ -334,6 +354,7 @@ pub fn attention(id: &str, kind: AttentionKind) -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     }
 }
@@ -405,6 +426,13 @@ pub struct GitHubState {
     pub fail_create: bool,
     pub created_anyway: bool,
     pub fail_column: bool,
+    /// 書いたコメント（Issue の API のパスと本文）と、足したラベル（パスとラベル）（#163）。
+    pub comments: Vec<(String, String)>,
+    pub labels: Vec<(String, String)>,
+    /// コメントの書き込みを失敗にする。
+    pub fail_comment: bool,
+    /// この番号の Issue へのコメントだけを失敗にする。
+    pub fail_comment_on: Option<u32>,
 }
 
 impl TestGitHub {
@@ -467,6 +495,31 @@ impl CommandRunner for TestGitHub {
             } else {
                 ok(serde_json::json!({}))
             };
+        }
+        if args[0] == "api" && args[1].ends_with("/comments") {
+            let issue = format!("/issues/{}/", state.fail_comment_on.unwrap_or(0));
+            if state.fail_comment || args[1].contains(&issue) {
+                return failed();
+            }
+            let body = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("body="))
+                .expect("コメントには本文がある");
+            state.comments.push((args[1].to_string(), body.to_string()));
+            let id = state.comments.len();
+            let issue = args[1].trim_end_matches("/comments").replace("repos/", "");
+            return ok(serde_json::json!({
+                "html_url": format!("https://github.com/{issue}#issuecomment-{id}"),
+                "created_at": "2026-12-13T05:00:00Z",
+            }));
+        }
+        if args[0] == "api" && args[1].ends_with("/labels") {
+            let label = args
+                .iter()
+                .find_map(|arg| arg.strip_prefix("labels[]="))
+                .expect("ラベルの名前がある");
+            state.labels.push((args[1].to_string(), label.to_string()));
+            return ok(serde_json::json!([]));
         }
         if args.contains(&"--paginate") {
             let issues: Vec<_> = (FIRST_NUMBER..)
@@ -581,6 +634,7 @@ pub fn harness_with_models(
         fail_works: None,
         works_problem: None,
         pr_reads: Default::default(),
+        prs: Vec::new(),
     };
     let works_shared = Arc::new(Mutex::new(works));
     let work_fetches = Arc::new(AtomicUsize::new(0));
@@ -718,6 +772,12 @@ impl Harness {
         read(self.post("/v2/sessions", &request).await).await
     }
 
+    /// deck-agent が CLI の出力から作った実行の記録を渡し、取り出させる。
+    pub fn emit_spans(&self, spans: Vec<TraceSpan>) {
+        self.runtime.0.lock().unwrap().spans.extend(spans);
+        self.service.pump_runtime();
+    }
+
     pub fn emit(&self, events: Vec<DeckEvent>) {
         for event in events {
             self.runtime.push(event);
@@ -762,11 +822,13 @@ pub async fn read<T: DeserializeOwned>(response: Response) -> T {
     serde_json::from_slice(&body).unwrap()
 }
 
-pub async fn error(response: Response, kind: ApiErrorKind) {
+/// 失敗の応答で、種類が `kind` であることを確かめて返す。
+pub async fn error(response: Response, kind: ApiErrorKind) -> ApiError {
     assert_eq!(response.status().as_u16(), kind.http_status());
     assert!(response.headers().contains_key(REV_HEADER));
     let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
     assert_eq!(error.kind, kind, "{}", error.message);
+    error
 }
 
 /// 本文の大きさの上限で断った書き込み（413、`kind` は `invalid`）。
@@ -1206,6 +1268,7 @@ pub fn new_track(title: &str, links: Vec<TrackItem>, k: &str) -> CreateTrackRequ
         tags: vec![],
         links,
         idempotency_key: key(k),
+        model: None,
     }
 }
 
@@ -1217,7 +1280,19 @@ pub fn track_change(k: &str) -> UpdateTrackRequest {
         clear_priority: false,
         tags: None,
         idempotency_key: key(k),
+        clear_model: false,
+        model: None,
     }
+}
+
+/// 利用者が画面で Track を Todo に上げる（採用する）。bot は Idea から上げられない。bot が承認なしに
+/// 作業を始めるのは、採用した Track の Issue だけ（#299）。
+pub async fn adopt(h: &Harness, track: &str, k: &str) {
+    let update = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change(k)
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &update).await).await;
 }
 
 pub fn link_request(item: TrackItem, k: &str) -> TrackLinkRequest {

@@ -16,6 +16,9 @@
 //!   `core.excludesFile`）に加えて、利用者の git の設定にある `core.excludesFile`（[`UserExcludes`]。
 //!   守りのため利用者の設定は読まないので、そこだけを読んで渡す）と、既定の `~/.config/git/ignore` に従う
 //!   （`.env` などを残さない）。
+//! - 索引にある中のリポジトリ（gitlink）は `add` から外し、その `HEAD` を `rev-parse` で読んで
+//!   `update-index` で入れる（[`put_gitlink`]）。`add` に任せると、中のリポジトリで `git status` を
+//!   起こし、それは中のリポジトリの設定（フィルターなど）で動くため。
 //! - 追跡していないファイルが大きすぎれば残さない（[`MAX_UNTRACKED_FILE_BYTES`]・
 //!   [`MAX_UNTRACKED_TOTAL_BYTES`]。オブジェクトとして `.git` に積まれるため）。
 //! - 締め切りは `git` を1回動かすごとに [`STEP_TIMEOUT`]（[`Git::per_step`]）。前の手順が時間を使っても、
@@ -44,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use deck_api::{Checkpoint, CheckpointKind, MAX_CHECKPOINT_LABEL_CHARS, Timestamp, is_plain_id};
 
-use crate::worktree_diff::{Git, Prepared, ReadError, is_sha, prepare};
+use crate::worktree_diff::{Git, ObjectDirs, Prepared, ReadError, is_sha, prepare};
 
 /// `git` を1回動かしてよい時間（手順ごと。[`Git::per_step`]）。
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,6 +67,8 @@ const MAX_LISTED_REFS: usize = deck_api::MAX_CHECKPOINTS_PER_SESSION as usize + 
 const MARKER: &str = "Deck-Checkpoint: 1";
 /// コミットのメッセージの件名の頭（ref を読むときに、Deck のチェックポイントでないものを先に除く）。
 const SUBJECT: &str = "Deck のチェックポイント: ";
+/// 今の状態のコミット（[`state_commit`]。ref に置かない）のメッセージ。
+const STATE_SUBJECT: &str = "Deck が重なりを確かめるための、作業フォルダの今の状態";
 /// コミットの名前の人（利用者の設定は読まないので、決まった値を渡す）。
 const IDENTITY: [&str; 4] = [
     "-c",
@@ -512,20 +517,19 @@ fn empty_repo(git: &Git<'_>, dir: &Path, repo: &[u8]) -> Result<Option<String>, 
     Ok(Some(path.to_string()))
 }
 
-/// 今の worktree の状態の tree を、一時の索引（`index`）で作る。利用者の索引には触らない。
-fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, CheckpointError> {
-    let empty_repos = check_untracked(git, dir)?;
-    // まだコミットのない中のリポジトリは外す（`dir` は worktree の一番上なので、`.` が全部）。
-    let excludes: Vec<String> = empty_repos
-        .iter()
-        .map(|path| format!(":(exclude,literal){path}"))
-        .collect();
-    let mut add: Vec<&str> = vec!["add", "--all"];
-    if !excludes.is_empty() {
-        add.extend(["--", "."]);
-        add.extend(excludes.iter().map(String::as_str));
-    }
-    let temp = git.with_index(index);
+/// 今の worktree の状態の tree を、一時の索引（`index`）で作る。利用者の索引には触らない。`read` は
+/// 利用者の索引と追跡していないファイルを読む `git`（元のリポジトリの）、`write` は一時の索引に足して
+/// tree を書く `git`（同じものか、使い捨てのリポジトリを借りるもの [`Git::borrowing`]）。`head` は今の
+/// `HEAD` のコミット。
+fn snapshot(
+    read: &Git<'_>,
+    write: &Git<'_>,
+    dir: &Path,
+    index: &Path,
+    head: &str,
+) -> Result<String, CheckpointError> {
+    let empty_repos = check_untracked(read, dir)?;
+    let temp = write.with_index(index);
     let step = |args: &[&str]| -> Result<(), CheckpointError> {
         let mut all: Vec<&str> = INDEX_CONFIG.to_vec();
         all.extend_from_slice(args);
@@ -539,9 +543,27 @@ fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, Checkpoin
             out.stderr.trim()
         )))
     };
-    // 引数なしの `add -A` は、どこで動かしても worktree の全部を見る（外すものがあるときは `.`）。
-    let seeded = seed_index(git, dir, index)
-        && step(&add)
+    // 索引にある中のリポジトリ（gitlink）は `add` から外し、その `HEAD` を自分で読んで入れる。`add` は
+    // gitlink の場所が変わっていると、中のリポジトリで `git status` を起こし、それは中のリポジトリの設定
+    // （フィルターなど）で動くため。まだコミットのない、追跡していない中のリポジトリも外す（`dir` は
+    // worktree の一番上なので、`.` が全部）。
+    let add_all = || -> Result<(), CheckpointError> {
+        let links = gitlinks(&temp)?;
+        let excludes: Vec<String> = empty_repos
+            .iter()
+            .chain(&links)
+            .map(|path| format!(":(exclude,literal){path}"))
+            .collect();
+        let mut add: Vec<&str> = vec!["add", "--all", "--", "."];
+        add.extend(excludes.iter().map(String::as_str));
+        step(&add)?;
+        for link in &links {
+            put_gitlink(read, &step, dir, link)?;
+        }
+        Ok(())
+    };
+    let seeded = seed_index(read, dir, index)
+        && add_all()
             .map_err(|error| {
                 eprintln!(
                     "deck-service: 写した索引でチェックポイントを作れないので、HEAD から作り直す: {}",
@@ -552,14 +574,76 @@ fn snapshot(git: &Git<'_>, dir: &Path, index: &Path) -> Result<String, Checkpoin
     if !seeded {
         // 写しかけの索引は使わない。
         let _ = fs::remove_file(index);
-        step(&["read-tree", "HEAD"])?;
-        step(&add)?;
+        step(&["read-tree", head])?;
+        add_all()?;
     }
     let tree = temp.text(&["write-tree"])?.trim().to_string();
     if !is_sha(&tree) {
         return Err(CheckpointError::git(format!("git write-tree: {tree:?}")));
     }
     Ok(tree)
+}
+
+/// 一時の索引にある中のリポジトリ（gitlink。モード 160000）のパス。
+fn gitlinks(temp: &Git<'_>) -> Result<Vec<String>, CheckpointError> {
+    let out = temp.run(&["ls-files", "--stage", "-z", "--"])?;
+    if !out.ok() || out.cut {
+        return Err(CheckpointError::git(format!(
+            "git ls-files: {}",
+            out.stderr.trim()
+        )));
+    }
+    let mut links = Vec::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Some(rest) = entry.strip_prefix(b"160000 ") else {
+            continue;
+        };
+        let Some(tab) = rest.iter().position(|b| *b == b'\t') else {
+            continue;
+        };
+        let Ok(path) = std::str::from_utf8(&rest[tab + 1..]) else {
+            return Err(CheckpointError::conflict(
+                format!(
+                    "名前を扱えない、中の git リポジトリ（{}）があるので残さない",
+                    String::from_utf8_lossy(&rest[tab + 1..])
+                ),
+                String::new(),
+            ));
+        };
+        links.push(path.to_string());
+    }
+    Ok(links)
+}
+
+/// 索引の中のリポジトリ `link` を、今の worktree どおりにする。なくなっていれば索引から外し、中に
+/// コミットのある `.git` があればその `HEAD` を入れる（`rev-parse` で読むだけで、中のリポジトリでは
+/// 何も起こさない）。読めなければ、索引のままにする。
+fn put_gitlink(
+    read: &Git<'_>,
+    step: &dyn Fn(&[&str]) -> Result<(), CheckpointError>,
+    dir: &Path,
+    link: &str,
+) -> Result<(), CheckpointError> {
+    let place = dir.join(rel_path(link.as_bytes()));
+    if fs::symlink_metadata(&place).is_err() {
+        return step(&["update-index", "--force-remove", "--", link]);
+    }
+    if fs::symlink_metadata(place.join(".git")).is_err() {
+        return Ok(());
+    }
+    let git_dir = format!("--git-dir={link}/.git");
+    let out = read.run(&[
+        &git_dir,
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "HEAD^{commit}",
+    ])?;
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !out.ok() || !is_sha(&sha) {
+        return Ok(());
+    }
+    step(&["update-index", "--cacheinfo", "160000", &sha, link])
 }
 
 /// 利用者の索引（`git rev-parse --git-path index`）を、一時の索引 `index` へ写す。写せたら `true`。
@@ -617,7 +701,7 @@ fn copy_index(source: &Path, dest: &Path) -> io::Result<bool> {
 
 /// symlink をたどらず、FIFO で止まらずにファイルを開く。無ければ `None`。
 #[cfg(unix)]
-fn open_plain(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn open_plain(path: &Path) -> io::Result<Option<File>> {
     use rustix::fs::{CWD, Mode, OFlags, openat};
     use rustix::io::Errno;
     let flags =
@@ -630,7 +714,7 @@ fn open_plain(path: &Path) -> io::Result<Option<File>> {
 }
 
 #[cfg(not(unix))]
-fn open_plain(path: &Path) -> io::Result<Option<File>> {
+pub(crate) fn open_plain(path: &Path) -> io::Result<Option<File>> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_file() => File::open(path).map(Some),
         Ok(_) => Ok(None),
@@ -826,8 +910,97 @@ pub(crate) fn create_with(
     let git = checkpoint_git(dir, user)?;
     let head = head(&git)?;
     let (_temp, index) = temp_index()?;
-    let tree = snapshot(&git, dir, &index)?;
+    let tree = snapshot(&git, &git, dir, &index, &head)?;
     record(&git, session, &tree, &head, meta, keep, None)
+}
+
+/// 元のリポジトリの設定から、使い捨てのリポジトリを借りて tree を作るときに写す設定（`-c` の値）。
+/// 無視するファイル（`core.excludesFile`）と、改行・ファイルの扱い（`core.autocrlf` など。worktree の
+/// ファイルを索引に入れるときの中身が変わるため）だけで、どれもコマンドを起こさない。値は形を確かめる。
+fn repo_settings(git: &Git<'_>, dir: &Path) -> Vec<String> {
+    let Ok(out) = git.run(&[
+        "config",
+        "-z",
+        "--type=path",
+        "--get-regexp",
+        r"^core\.(excludesfile|autocrlf|eol|safecrlf|filemode|symlinks|ignorecase|precomposeunicode|checkroundtripencoding)$",
+    ]) else {
+        return Vec::new();
+    };
+    if !out.ok() || out.cut {
+        return Vec::new();
+    }
+    let mut settings = Vec::new();
+    for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((key, value)) = entry.split_once('\n') else {
+            continue;
+        };
+        if key == "core.excludesfile" {
+            // 相対のパスは worktree の一番上から読む（元のリポジトリの git と同じ）。
+            let path = dir.join(value);
+            if let Some(path) = path.to_str().filter(|p| !p.contains(['\n', '\0'])) {
+                settings.push(format!("{key}={path}"));
+            }
+            continue;
+        }
+        let fine = !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ','));
+        if fine {
+            settings.push(format!("{key}={value}"));
+        }
+    }
+    settings
+}
+
+/// 今の worktree の状態（まだコミットしていない変更と、git が無視しない追跡していないファイルを含む）を、
+/// `HEAD` を親にしたコミットにする。ref には置かない（利用者の索引・`HEAD`・ブランチに触らない）。並列の
+/// 作業がぶつかるかを確かめるため（`worktree_overlap.rs`）。
+///
+/// 見張りはエージェントの worktree を、利用者が何もしなくても定期に読む。そこでファイルを足して tree を
+/// 書く `git` は、元のリポジトリの `.git` ではなく、使い捨てのリポジトリ `git_dir`（空の設定で、属性も
+/// フックもない）を借りて動かす（[`Git::borrowing`]）。フィルターを名前で空にするだけでは、名前を
+/// 集めたあとに足されたフィルターを防げないため（[`crate::worktree_diff`]）。元のリポジトリの設定からは、
+/// 無視するファイルと改行・ファイルの扱いの決まりだけを値として写す（[`repo_settings`]。コマンドを
+/// 起こす設定は写さない）。`info/exclude` は、呼ぶ側が `git_dir` に写しておく。書くオブジェクトは
+/// `objects.write`（使い捨ての場所）に置き、元のリポジトリの `.git` には積まない。
+pub(crate) fn state_commit(
+    dir: &Path,
+    git_dir: &Path,
+    objects: ObjectDirs,
+) -> Result<String, CheckpointError> {
+    let dir = fs::canonicalize(dir)
+        .map_err(|error| CheckpointError::git(format!("{}: {error}", dir.display())))?;
+    let git = checkpoint_git(&dir, &UserExcludes::from_env())?;
+    let head = head(&git)?;
+    let mut write = git.borrowing(git_dir.to_path_buf(), objects);
+    for setting in repo_settings(&git, &dir) {
+        write.add_config(setting);
+    }
+    let (_temp, index) = temp_index()?;
+    let tree = snapshot(&git, &write, &dir, &index, &head)?;
+    let git = write;
+    let mut args: Vec<&str> = IDENTITY.to_vec();
+    args.extend([
+        "-c",
+        "commit.gpgSign=false",
+        "commit-tree",
+        "--no-gpg-sign",
+        "-p",
+        &head,
+        "-m",
+        STATE_SUBJECT,
+        &tree,
+    ]);
+    let commit = git.text(&args)?.trim().to_string();
+    if !is_sha(&commit) {
+        return Err(CheckpointError::git(format!("git commit-tree: {commit:?}")));
+    }
+    Ok(commit)
 }
 
 /// チェックポイントの一覧（番号の大きい順）。ref とコミットのメッセージだけを読み、worktree は
@@ -946,7 +1119,7 @@ pub(crate) fn plan_restore<'a>(
         })?;
     let head = head(&git)?;
     let (temp, index) = temp_index()?;
-    let now = snapshot(&git, dir, &index)?;
+    let now = snapshot(&git, &git, dir, &index, &head)?;
 
     // 書き換える前に確かめる：中の別のリポジトリ、無視されるファイルとぶつからないか、git が書き換え
     // られるか（`-n` で試すだけ）。

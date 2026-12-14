@@ -6,10 +6,10 @@
 
 use deck_api::{
     AttentionItem, BindingTarget, CardTone, Column, Coordinator, FetchState, GitHubItem,
-    MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId, PrReviewState,
-    PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, SessionId, SessionRole,
-    SessionState, SourceKind, StateSnapshot, Timestamp, TrackCard, TrackItem, WorkRef,
-    percent_encode, project_hue,
+    IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
+    PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
+    RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Timestamp,
+    TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -138,6 +138,209 @@ pub struct BoardCard {
     pub order: Option<OrderEntry>,
     /// 前の Track の設定の今の値。設定の欄の初めの値にする。
     pub order_setting: OrderSetting,
+    /// この Track の作業に使うモデル（[`deck_api::Track::model`]）。継承なら `None`。
+    pub model: Option<String>,
+    /// 区画の見込みと重なり（#309）。見込みも重なりもなければ `None`（カードは今のまま）。
+    pub lanes: Option<LaneEntry>,
+    /// 提案したエージェント（#289。今は Muse だけ）。利用者や bot の Track なら `None`。
+    pub proposed_by: Option<String>,
+    /// Idea の精査と保留（#163）。Idea の列で、精査か続いている保留があるときだけ。
+    pub idea: Option<IdeaEntry>,
+}
+
+/// カードに出す Idea の精査と保留（#163）。サービスが表示の時点で決めた
+/// [`deck_api::CardIdea`] をそのまま写し、保留中かを画面で決め直さない。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdeaEntry {
+    /// いちばん新しい AI の精査の勧めの札（文言と色のクラス）。精査がなければ `None`。
+    pub review: Option<(&'static str, &'static str)>,
+    /// 続いている保留の期限。保留がなければ `None`。
+    pub held_until: Option<Timestamp>,
+}
+
+/// AI の精査の勧めの札。勧めは AI の意見なので、利用者の判断（保留の札）と色を分ける。
+pub fn recommend_chip(recommend: IdeaRecommendation) -> (&'static str, &'static str) {
+    match recommend {
+        IdeaRecommendation::Adopt => ("精査：採用を勧める", "chip chip-info"),
+        IdeaRecommendation::Hold => ("精査：保留を勧める", "chip chip-violet"),
+        IdeaRecommendation::Decline => ("精査：見送りを勧める", "chip chip-warn"),
+    }
+}
+
+/// 1枚ずつ捌く画面（#163）に出す Idea 1件。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct IdeaSlide {
+    /// Track の ID。
+    pub id: String,
+    pub title: String,
+    /// つないだ最初の Issue の番号と、開く先。
+    pub number: u32,
+    pub href: String,
+    /// 開く先が GitHub のページ（作業がまだ取れていない）か。
+    pub external: bool,
+    /// AI の精査の勧めの札（文言と色のクラス）。精査がなければ `None`。
+    pub review: Option<(&'static str, &'static str)>,
+    /// 精査の本文（Markdown）と、書いたエージェント。作業が取れていて精査があるときだけ。
+    pub review_text: Option<String>,
+    pub review_by: Option<String>,
+    /// 提案したエージェント（#289）。
+    pub proposed_by: Option<String>,
+}
+
+/// 企画の Idea の列のうち、1枚ずつ捌く Track。看板と同じ順で、Issue のない Track と、保留中の
+/// Track（サービスが [`deck_api::CardDisplay::idea`] に期限を出したもの）は除く。
+pub fn idea_slides(snapshot: &StateSnapshot, project: &str) -> Vec<IdeaSlide> {
+    let mut cards: Vec<&TrackCard> = snapshot
+        .tracks
+        .iter()
+        .filter(|c| c.track.project.0 == project && c.track.column == Column::Idea)
+        .filter(|c| {
+            !c.display
+                .idea
+                .as_ref()
+                .is_some_and(|i| i.held_until.is_some())
+        })
+        .collect();
+    cards.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+    cards
+        .into_iter()
+        .filter_map(|card| {
+            let issue = card.display.issue.as_ref()?;
+            let review = card
+                .display
+                .idea
+                .as_ref()
+                .and_then(|i| i.recommend)
+                .map(recommend_chip);
+            let written = issue.work.as_ref().and_then(|work| {
+                snapshot
+                    .works
+                    .iter()
+                    .find(|w| &w.work == work)
+                    .and_then(|w| w.triage.as_ref())
+                    .and_then(|t| t.review.as_ref())
+            });
+            Some(IdeaSlide {
+                id: card.track.id.0.clone(),
+                title: card.track.title.clone(),
+                number: issue.number.0,
+                href: issue
+                    .work
+                    .as_ref()
+                    .map_or_else(|| issue.url.clone(), route::work_href),
+                external: issue.work.is_none(),
+                review,
+                review_text: written.map(|r| r.text_markdown.clone()),
+                review_by: written.and_then(|r| r.by.clone()),
+                proposed_by: card.display.proposed_by.clone(),
+            })
+        })
+        .collect()
+}
+
+/// スワイプの向き（Idea を1枚ずつ捌く画面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swipe {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// 押した所から離した所までの動き（px、右と下が正）を向きにする。どちらの向きも `threshold` に
+/// 届かなければタップなので `None`。大きく動いた軸で決める。
+pub fn swipe_direction(dx: f64, dy: f64, threshold: f64) -> Option<Swipe> {
+    if dx.abs() < threshold && dy.abs() < threshold {
+        return None;
+    }
+    Some(if dx.abs() >= dy.abs() {
+        if dx > 0.0 { Swipe::Right } else { Swipe::Left }
+    } else if dy < 0.0 {
+        Swipe::Up
+    } else {
+        Swipe::Down
+    })
+}
+
+/// 日付の入力の値（`YYYY-MM-DD`）を年・月・日に読む。ない日付や読めない値は `None`。
+/// その日の地域の 0 時は画面がブラウザの暦で作る（夏時間のある地域でも、その日の時差で決まる）。
+pub fn parse_day(date: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = date.trim().splitn(3, '-');
+    let y: u32 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    let valid = (1970..=9999).contains(&y)
+        && (1..=12).contains(&m)
+        && d >= 1
+        && d <= days_in_month(i64::from(y), m);
+    valid.then_some((y, m, d))
+}
+
+/// 年・月・日を日付の入力の値（`YYYY-MM-DD`）にする。
+pub fn day_value(y: i32, m: u32, d: u32) -> String {
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// カードに出す区画（#309）。見込みはロックに使わないので、確定の区画と見分けて出す。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LaneEntry {
+    /// 確定した区画（[`deck_api::Track::lanes`]）。ロックに使う。
+    pub fixed: Vec<String>,
+    /// 区画の見込み（つないだ Issue の `area:` ラベル）。確定にある名前は除く。
+    pub planned: Vec<String>,
+    /// 区画が重なる採用済みの Track。
+    pub overlaps: Vec<LaneOverlap>,
+    /// 重なりがなく、採用しても並列に走れる見込みか。見込みのある Idea・Todo のカードだけ。
+    pub parallel: bool,
+}
+
+/// 区画が重なる Track 1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LaneOverlap {
+    pub title: String,
+    /// 重なる区画の名前。
+    pub lanes: Vec<String>,
+}
+
+/// カードの区画の欄。見込みも重なりもなければ `None`。
+fn lane_entry(card: &TrackCard) -> Option<LaneEntry> {
+    let display = &card.display;
+    if display.planned_lanes.is_empty() && display.lane_overlaps.is_empty() {
+        return None;
+    }
+    let fixed = card.track.lanes.clone();
+    let planned = display
+        .planned_lanes
+        .iter()
+        .filter(|lane| !fixed.contains(lane))
+        .cloned()
+        .collect::<Vec<_>>();
+    let overlaps = display
+        .lane_overlaps
+        .iter()
+        .map(|o| LaneOverlap {
+            title: o.title.clone(),
+            lanes: o.lanes.clone(),
+        })
+        .collect::<Vec<_>>();
+    let parallel = overlaps.is_empty()
+        && !display.planned_lanes.is_empty()
+        && matches!(card.track.column, Column::Idea | Column::Todo);
+    Some(LaneEntry {
+        fixed,
+        planned,
+        overlaps,
+        parallel,
+    })
 }
 
 /// カードに出す、前後の Track とのつながり。
@@ -203,6 +406,10 @@ pub struct CardSessions {
     pub work: Option<String>,
     /// 相談・壁打ち用の会話のセッション。
     pub chat: Option<String>,
+    /// 作業のセッションを、再起動のあと Deck がどう扱ったか（#491）。扱いの記録がないとき、扱いが
+    /// 1日より前のとき、扱いのあとそのセッションが発言したときは `None`
+    /// （[`crate::agent_list::shown_restart`]）。
+    pub restart: Option<RestartHandling>,
 }
 
 /// 列の表示名。In progress は「WIP」、Preview は「Review」と出す（API の値は変えない）。
@@ -395,7 +602,8 @@ pub fn project_dot<'a>(
 }
 
 /// Track に直接、またはつないだ Issue の作業に紐づくセッション（サービスがカードの状態を選ぶ範囲と同じ）。
-fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard) -> CardSessions {
+/// 作業のセッションに、出す再起動のあとの扱い（[`crate::agent_list::shown_restart`]）があれば、それも返す。
+fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp) -> CardSessions {
     let on_issue = |work: &WorkRef| {
         let item = GitHubItem::new(work.repo.clone(), work.issue);
         card.track
@@ -427,14 +635,18 @@ fn card_sessions(snapshot: &StateSnapshot, card: &TrackCard) -> CardSessions {
             Some(SessionRole::Coordinator) => continue,
         };
         let observed = session.observed.as_ref().map(|o| o.at);
-        if latest.is_none_or(|(at, _)| at < observed) {
-            *latest = Some((observed, &session.id));
+        if latest.is_none_or(|(at, _, _)| at < observed) {
+            *latest = Some((observed, &session.id, session));
         }
     }
-    let href = |found: Option<(_, &SessionId)>| found.map(|(_, id)| route::session_href(id));
+    let restart = work.and_then(|(_, _, session)| {
+        crate::agent_list::shown_restart(session, &snapshot.said, now).cloned()
+    });
+    let href = |found: Option<(_, &SessionId, _)>| found.map(|(_, id, _)| route::session_href(id));
     CardSessions {
         work: href(work),
         chat: href(chat),
+        restart,
     }
 }
 
@@ -541,7 +753,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
             moved_at: card.moved_at,
         }),
         waiting: card.open_attention > 0,
-        sessions: card_sessions(snapshot, card),
+        sessions: card_sessions(snapshot, card, now),
         queue: card.display.queue.as_ref().map(|q| q.label.clone()),
         enqueue: card.display.enqueue.clone(),
         order: card.display.order.as_ref().map(|order| {
@@ -568,7 +780,70 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .and_then(|auto| auto.prompt.clone())
                 .unwrap_or_default(),
         },
+        model: card.track.model.clone(),
+        lanes: lane_entry(card),
+        proposed_by: card.display.proposed_by.clone(),
+        idea: card
+            .display
+            .idea
+            .as_ref()
+            .filter(|_| card.track.column == Column::Idea)
+            .map(|idea| IdeaEntry {
+                review: idea.recommend.map(recommend_chip),
+                held_until: idea.held_until,
+            }),
     }
+}
+
+/// 取り込む前の、外の人が書いた Issue 1件（#438、決まりは docs/security.md「Issue の取り込み」）。
+/// 題名は外の人の文なので、画面では文字として出すだけにする。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OutsideIssue {
+    /// 見送りを覚えるキー（`owner/repo#番号`、小文字）。
+    pub key: String,
+    pub repo: RepoRef,
+    pub number: u32,
+    pub title: String,
+    /// 書いた GitHub のアカウント。
+    pub author: String,
+    /// GitHub の Issue の URL。
+    pub url: String,
+}
+
+/// 企画の、外の人が書いてまだどの Track にも入っていない Issue。閉じたもの（Done）は除き、新しい
+/// 番号から並べる。サービスの `untaken_outside`（MCP）と同じ見分け方。
+pub fn outside_issues(snapshot: &StateSnapshot, project: &str) -> Vec<OutsideIssue> {
+    let taken = |work: &WorkRef| {
+        snapshot.tracks.iter().any(|card| {
+            card.track.links.iter().any(|link| {
+                link.item.github().is_some_and(|item| {
+                    item.number() == work.issue
+                        && item.repo().owner.eq_ignore_ascii_case(&work.repo.owner)
+                        && item.repo().name.eq_ignore_ascii_case(&work.repo.name)
+                })
+            })
+        })
+    };
+    let mut list: Vec<OutsideIssue> = snapshot
+        .works
+        .iter()
+        .filter(|w| w.work.project.0 == project && w.column != Column::Done)
+        .filter(|w| !taken(&w.work))
+        .filter_map(|w| {
+            let author = w.outside_author.clone()?;
+            let repo = &w.work.repo;
+            Some(OutsideIssue {
+                key: format!("{}/{}#{}", repo.owner, repo.name, w.work.issue.0).to_lowercase(),
+                repo: repo.clone(),
+                number: w.work.issue.0,
+                title: w.title.clone(),
+                author,
+                url: issue_url(&w.work),
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.number.cmp(&a.number).then_with(|| a.key.cmp(&b.key)));
+    list
 }
 
 /// 前の Track に選べる、同じ企画のほかの Track。列の順、列の中は `sort_key` の順に並べる。
@@ -623,8 +898,28 @@ pub struct ReviewLine {
     pub state: &'static str,
     /// bot の判断の理由、独立レビューの要点、または状態の説明。
     pub detail: Option<String>,
+    /// 畳んで出す独立レビューの記録（理由とテストの対応表）。差し戻しのときは理由を `detail` に
+    /// 出すので、ここには残り（テストの対応表）だけを入れる。
+    pub record: Option<String>,
     /// 終わった件か（キューに入れた・閉じた）。
     pub finished: bool,
+}
+
+/// 独立レビューの記録の末尾に付くテストの対応表の見出し（deck-service の `test_map::SECTION`）。
+const TEST_MAP_SECTION: &str = "［テストの対応］";
+
+/// 独立レビューの記録を、理由とテストの対応表に分ける。どちらも空なら `None`。
+fn split_review(text: &str) -> (Option<&str>, Option<&str>) {
+    let (reason, table) = match text.find(TEST_MAP_SECTION) {
+        Some(at) => (&text[..at], Some(&text[at..])),
+        None => (text, None),
+    };
+    (present(reason), table.and_then(present))
+}
+
+/// 前後の空白を除いて、空でなければ返す。
+fn present(text: &str) -> Option<&str> {
+    Some(text.trim()).filter(|s| !s.is_empty())
 }
 
 /// 企画のレビュー。進んでいる件と差し戻しを先に、終わった件を新しい順にあとへ並べる。
@@ -639,22 +934,28 @@ pub fn review_lines(snapshot: &StateSnapshot, project: &str) -> Vec<ReviewLine> 
     reviews.sort_by_key(|r| (finished(r), std::cmp::Reverse(r.updated_at)));
     reviews
         .into_iter()
-        .map(|r| ReviewLine {
-            id: r.id.clone(),
-            title: format!("#{} {}", r.pr.number().0, r.title),
-            url: r.url.clone(),
-            state: r.state_label(),
-            detail: r
-                .judgment
-                .clone()
-                .filter(|_| r.state == PrReviewState::Held)
-                .or_else(|| {
-                    r.review
-                        .clone()
-                        .filter(|_| r.state == PrReviewState::Declined)
-                })
-                .or_else(|| r.message.clone()),
-            finished: finished(r),
+        .map(|r| {
+            let declined = r.state == PrReviewState::Declined;
+            let (reason, table) = r.review.as_deref().map_or((None, None), split_review);
+            let record = if declined {
+                table.map(str::to_owned)
+            } else {
+                r.review.as_deref().and_then(present).map(str::to_owned)
+            };
+            ReviewLine {
+                id: r.id.clone(),
+                title: format!("#{} {}", r.pr.number().0, r.title),
+                url: r.url.clone(),
+                state: r.state_label(),
+                detail: r
+                    .judgment
+                    .clone()
+                    .filter(|_| r.state == PrReviewState::Held)
+                    .or_else(|| reason.filter(|_| declined).map(str::to_owned))
+                    .or_else(|| r.message.clone()),
+                record,
+                finished: finished(r),
+            }
         })
         .collect()
 }
@@ -795,26 +1096,76 @@ pub fn attention_origin(snapshot: &StateSnapshot, item: &AttentionItem) -> Strin
     format!("・{project} #{}", work.issue.0)
 }
 
-/// 取得元の失敗の知らせ（deck-ui の本文の上に出す赤い帯）。
-pub fn source_failures(snapshot: &StateSnapshot, now: Timestamp, offset: i64) -> Vec<String> {
+/// 作業の Issue の GitHub の URL（作業の詳細を取れなかったときの「GitHub で開く」）。
+pub fn issue_url(work: &WorkRef) -> String {
+    format!(
+        "https://github.com/{}/{}/issues/{}",
+        work.repo.owner, work.repo.name, work.issue.0
+    )
+}
+
+/// 取得元の失敗の知らせ（本文の上に出す赤い帯）の中身。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFailure {
+    /// 閉じた帯を覚える鍵。取得元の種類ごとに1つ。失敗の回数や時刻が変わっても同じにして、閉じたままにする。
+    pub key: &'static str,
+    /// 閉じたあとに1行で残す名前（「Claude Code の取得」など）。
+    pub name: &'static str,
+    /// 何が起きて、何が見えているか。
+    pub text: String,
+    /// 何をすればよいか。
+    pub remedy: &'static str,
+    /// サービスが返した失敗の説明。「詳しく」に畳む。
+    pub detail: Option<String>,
+}
+
+/// 取得元の失敗の知らせ。サービスの説明は `detail` に分け、本文は人が読める文にする（#310）。
+pub fn source_failures(
+    snapshot: &StateSnapshot,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<SourceFailure> {
     snapshot
         .sources
         .iter()
         .filter(|s| s.state == FetchState::Failed)
         .map(|source| {
-            let name = match source.source {
-                SourceKind::GitHub => "GitHub の取得",
-                SourceKind::ClaudeCode => "Claude Code の取得",
-                SourceKind::GitHubProjects => "GitHub Projects との同期",
+            let (key, name, remedy) = match source.source {
+                SourceKind::GitHub => (
+                    "github",
+                    "GitHub の取得",
+                    "Deck のサービスを動かしている PC で gh が使えるか（ログインしているか）を確かめてから、右上の「取り直す」を押してください。",
+                ),
+                SourceKind::ClaudeCode => (
+                    "claude-code",
+                    "Claude Code の取得",
+                    "Deck のサービスを動かしている PC で claude コマンドが動くかを確かめてください。動くようになれば、しばらくして自動で読み直します。",
+                ),
+                SourceKind::GitHubProjects => (
+                    "github-projects",
+                    "GitHub Projects との同期",
+                    "サービスの設定ファイル（config.json）の企画の board（owner と number）と、gh の権限（project）を確かめてください。GitHub の利用の上限に達しているときは、しばらく待つと戻ります。",
+                ),
             };
             let last = source.last_success_at.map_or_else(
-                || "まだ取得できていません".to_owned(),
-                |at| format!("{} の内容を表示しています", clock(at, now, offset)),
+                || "まだ一度も取得できていません".to_owned(),
+                |at| format!("{} に取得した内容を表示しています", clock(at, now, offset)),
             );
-            format!(
-                "{name}に失敗しました。{last}。{}",
-                source.message.as_deref().unwrap_or_default()
-            )
+            let detail = source
+                .message
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned);
+            SourceFailure {
+                key,
+                name,
+                text: format!(
+                    "{name}に失敗しています。{last}。企画・判断待ち・Idea の画面はこのまま使えます。"
+                ),
+                remedy,
+                detail,
+            }
         })
         .collect()
 }
@@ -890,8 +1241,9 @@ mod tests {
     use deck_api::{
         AgentSession, AttentionId, AttentionKind, AttentionStatus, AutoStart, CardBadge,
         CardDisplay, CardIssue, CardOrder, CardOrderTrack, CardPr, Freshness, IssueNumber,
-        LinkOrigin, ObservationSource, PrRef, ProjectId, RepoRef, Rev, SessionId,
-        SessionObservation, SourceStatus, Tag, Track, TrackId, TrackLink, WorkBinding, WorkSummary,
+        LinkOrigin, ObservationSource, PrRef, ProjectId, RepoRef, RestartAction, Rev, SessionId,
+        SessionObservation, SessionSaid, SourceStatus, Tag, Track, TrackId, TrackLink, WorkBinding,
+        WorkSummary,
     };
 
     use super::*;
@@ -934,6 +1286,8 @@ mod tests {
 
     fn work(project: &str, issue: u32, title: &str, column: Column) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
+            triage: None,
             work: work_ref(project, issue),
             title: title.into(),
             column,
@@ -966,6 +1320,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -991,6 +1346,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         })
     }
 
@@ -1060,6 +1416,30 @@ mod tests {
         );
         assert_eq!(lines[2].detail.as_deref(), Some("説明"));
         assert!(lines[2].finished && !lines[0].finished);
+        // 通った件も、独立レビューの記録を畳んで見られる。
+        assert_eq!(lines[1].record.as_deref(), Some("要点"));
+        assert_eq!(lines[2].record.as_deref(), Some("要点"));
+        // 差し戻しは理由を1行に出すので、記録の側には重ねない。
+        assert_eq!(lines[0].record, None);
+    }
+
+    #[test]
+    fn review_lines_keep_the_test_map_out_of_the_declined_reason() {
+        let table = "［テストの対応］変えた本体のファイル 1 件\nテストも変えた:\n- `a.rs`（同じファイルの中）";
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut declined = pr_review(1, "p", PrReviewState::Declined, 2_000);
+        declined.review = Some(format!("直す点\n\n{table}"));
+        let mut passed = pr_review(2, "p", PrReviewState::Enqueued, 1_000);
+        passed.review = Some(format!("問題なし\n\n{table}"));
+        state.pr_reviews = vec![declined, passed];
+        let lines = review_lines(&state, "p");
+        assert_eq!(lines[0].detail.as_deref(), Some("直す点"));
+        assert_eq!(lines[0].record.as_deref(), Some(table));
+        assert_eq!(lines[1].detail.as_deref(), Some("説明"));
+        assert_eq!(
+            lines[1].record.as_deref(),
+            Some(format!("問題なし\n\n{table}").as_str())
+        );
     }
 
     fn hued(mut project: ProjectSummary, hue: u32) -> ProjectSummary {
@@ -1148,6 +1528,7 @@ mod tests {
             state: PrState::Draft,
             head_sha: None,
             ci: None,
+            origin: None,
         });
         let state = snapshot(
             vec![project("p", "企画", true, None)],
@@ -1220,6 +1601,7 @@ mod tests {
             prompt: Some("続きを実装する".into()),
             started: None,
         });
+        waiting.track.model = Some("opus".into());
         waiting.display.order = Some(CardOrder {
             after: vec![CardOrderTrack {
                 track: TrackId("a".into()),
@@ -1252,9 +1634,12 @@ mod tests {
                 prompt: "続きを実装する".into(),
             }
         );
+        // 作業のモデル（#308）。選んでいなければ継承。
+        assert_eq!(card.model.as_deref(), Some("opus"));
         let plain = &board_cards(&state, "p", Column::InProgress, at(), true)[0];
         assert_eq!(plain.order, None);
         assert_eq!(plain.order_setting, OrderSetting::default());
+        assert_eq!(plain.model, None);
     }
 
     #[test]
@@ -1297,6 +1682,7 @@ mod tests {
             display: CardDisplay {
                 tags: vec!["ui".into()],
                 issue: Some(issue(Some(work_ref("p", 1)))),
+                issues: vec![],
                 pr: Some(CardPr {
                     label: "Draft #9".into(),
                     url: "https://github.com/o/r/pull/9".into(),
@@ -1307,6 +1693,10 @@ mod tests {
                 queue: None,
                 enqueue: None,
                 order: None,
+                planned_lanes: vec![],
+                lane_overlaps: vec![],
+                proposed_by: None,
+                idea: None,
             },
             ..track("t", "p", Column::Todo, vec![])
         }];
@@ -1369,6 +1759,234 @@ mod tests {
         assert!(entry.external);
     }
 
+    #[test]
+    fn outside_issues_list_the_untaken_ones_of_the_project() {
+        let outside = |project: &str, issue: u32, column: Column| WorkSummary {
+            outside_author: Some("someone".into()),
+            triage: None,
+            ..work(project, issue, &format!("外の {issue}"), column)
+        };
+        let mut state = snapshot(
+            vec![],
+            vec![
+                work("p", 1, "Deck の Issue", Column::Idea),
+                outside("p", 2, Column::Idea),
+                outside("p", 3, Column::Todo),
+                outside("p", 4, Column::Done),
+                outside("q", 5, Column::Idea),
+            ],
+            vec![],
+        );
+        // 取り込んだもの（どれかの Track の link）は出さない。リポジトリは大文字小文字を見ない。
+        state.tracks = vec![track(
+            "t",
+            "p",
+            Column::Idea,
+            vec![TrackItem::Issue(GitHubItem::new(
+                RepoRef {
+                    owner: "O".into(),
+                    name: "R".into(),
+                },
+                IssueNumber(3),
+            ))],
+        )];
+        let list = outside_issues(&state, "p");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].number, 2);
+        assert_eq!(list[0].author, "someone");
+        assert_eq!(list[0].key, "o/r#2");
+        assert_eq!(list[0].url, "https://github.com/o/r/issues/2");
+        // 取り込む前のものは新しい番号から。
+        state.tracks.clear();
+        let numbers: Vec<u32> = outside_issues(&state, "p")
+            .iter()
+            .map(|i| i.number)
+            .collect();
+        assert_eq!(numbers, [3, 2]);
+    }
+
+    #[test]
+    fn board_card_marks_an_agent_proposal() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::Idea, vec![])];
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].proposed_by,
+            None
+        );
+        state.tracks[0].display.proposed_by = Some("Muse".into());
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0]
+                .proposed_by
+                .as_deref(),
+            Some("Muse")
+        );
+    }
+
+    #[test]
+    fn idea_cards_show_the_review_and_the_hold_only_in_the_idea_column() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::Idea, vec![])];
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
+            None
+        );
+        let until = Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap();
+        state.tracks[0].display.idea = Some(deck_api::CardIdea {
+            recommend: Some(IdeaRecommendation::Decline),
+            held_until: Some(until),
+        });
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].idea,
+            Some(IdeaEntry {
+                review: Some(("精査：見送りを勧める", "chip chip-warn")),
+                held_until: Some(until),
+            })
+        );
+        // 採用して Todo に移ったカードには、古い値が残っていても出さない。
+        state.tracks[0].track.column = Column::Todo;
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].idea,
+            None
+        );
+    }
+
+    #[test]
+    fn idea_slides_skip_held_tracks_and_tracks_without_issues() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let issue = |n: u32| deck_api::CardIssue {
+            number: IssueNumber(n),
+            work: None,
+            url: format!("https://github.com/o/r/issues/{n}"),
+        };
+        let mut plain = track("a", "p", Column::Idea, vec![]);
+        plain.display.issue = Some(issue(1));
+        plain.display.idea = Some(deck_api::CardIdea {
+            recommend: Some(IdeaRecommendation::Adopt),
+            held_until: None,
+        });
+        let mut held = track("b", "p", Column::Idea, vec![]);
+        held.display.issue = Some(issue(2));
+        held.display.idea = Some(deck_api::CardIdea {
+            recommend: None,
+            held_until: Some(Timestamp::parse_rfc3339("2027-01-15T00:00:00Z").unwrap()),
+        });
+        let memo = track("c", "p", Column::Idea, vec![]);
+        let mut todo = track("d", "p", Column::Todo, vec![]);
+        todo.display.issue = Some(issue(4));
+        state.tracks = vec![plain, held, memo, todo];
+        let slides = idea_slides(&state, "p");
+        assert_eq!(slides.len(), 1);
+        assert_eq!(slides[0].id, "a");
+        assert_eq!(slides[0].number, 1);
+        assert!(slides[0].external);
+        assert_eq!(
+            slides[0].review,
+            Some(("精査：採用を勧める", "chip chip-info"))
+        );
+        // 作業が取れていなければ、精査の本文はない。
+        assert_eq!(slides[0].review_text, None);
+        // 作業が取れていれば、その精査の本文を出し、画面の中の作業の画面を開く。
+        let mut summary = work("p", 1, "案", Column::Idea);
+        summary.triage = Some(deck_api::IdeaTriage {
+            review: Some(deck_api::IdeaReview {
+                recommend: IdeaRecommendation::Adopt,
+                text_markdown: "良い点：速い".into(),
+                by: Some("muse".into()),
+                at: at(),
+                url: "https://github.com/o/r/issues/1#c".into(),
+            }),
+            hold: None,
+        });
+        state.tracks[0].display.issue.as_mut().unwrap().work = Some(summary.work.clone());
+        state.works = vec![summary];
+        let slides = idea_slides(&state, "p");
+        assert!(!slides[0].external);
+        assert_eq!(slides[0].review_text.as_deref(), Some("良い点：速い"));
+        assert_eq!(slides[0].review_by.as_deref(), Some("muse"));
+        assert!(idea_slides(&state, "q").is_empty());
+    }
+
+    #[test]
+    fn small_moves_are_taps_and_the_larger_axis_decides_the_swipe() {
+        assert_eq!(swipe_direction(10.0, -20.0, 60.0), None);
+        assert_eq!(swipe_direction(80.0, 10.0, 60.0), Some(Swipe::Right));
+        assert_eq!(swipe_direction(-80.0, 30.0, 60.0), Some(Swipe::Left));
+        assert_eq!(swipe_direction(20.0, -90.0, 60.0), Some(Swipe::Up));
+        assert_eq!(swipe_direction(-20.0, 90.0, 60.0), Some(Swipe::Down));
+    }
+
+    #[test]
+    fn hold_dates_read_only_real_days() {
+        assert_eq!(parse_day("2027-01-15"), Some((2027, 1, 15)));
+        assert_eq!(parse_day("2028-02-29"), Some((2028, 2, 29)));
+        assert_eq!(parse_day(" 2027-12-31 "), Some((2027, 12, 31)));
+        for bad in [
+            "",
+            "2027-13-01",
+            "2027-02-29",
+            "1900-02-29",
+            "2027-04-31",
+            "2027-01-00",
+            "2027/01/15",
+            "x-1-1",
+            "10000-01-01",
+            "1969-12-31",
+        ] {
+            assert_eq!(parse_day(bad), None, "{bad}");
+        }
+        assert_eq!(day_value(2027, 1, 5), "2027-01-05");
+    }
+
+    #[test]
+    fn board_card_tells_planned_lanes_from_fixed_ones() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::Idea, vec![])];
+        // 見込みも重なりもないカードは今のまま。
+        assert_eq!(
+            board_cards(&state, "p", Column::Idea, at(), true)[0].lanes,
+            None
+        );
+        // 見込みだけで重なりがなければ、並列に走れる見込み。
+        state.tracks[0].display.planned_lanes = vec!["web.board".into()];
+        let lanes = board_cards(&state, "p", Column::Idea, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        assert_eq!(lanes.planned, ["web.board"]);
+        assert!(lanes.fixed.is_empty() && lanes.overlaps.is_empty());
+        assert!(lanes.parallel);
+        // 重なりがあれば、並列とは言わない。確定にある名前は見込みに出さない。
+        state.tracks[0].track.lanes = vec!["web.board".into()];
+        state.tracks[0].display.planned_lanes = vec!["web.board".into(), "api".into()];
+        state.tracks[0].display.lane_overlaps = vec![deck_api::CardLaneOverlap {
+            track: TrackId("u".into()),
+            title: "別の作業".into(),
+            lanes: vec!["api".into()],
+        }];
+        let lanes = board_cards(&state, "p", Column::Idea, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        assert_eq!(lanes.fixed, ["web.board"]);
+        assert_eq!(lanes.planned, ["api"]);
+        assert_eq!(
+            lanes.overlaps,
+            [LaneOverlap {
+                title: "別の作業".into(),
+                lanes: vec!["api".into()],
+            }]
+        );
+        assert!(!lanes.parallel);
+        // 作業中のカードは重なりがなくても「並列に走れる見込み」は出さない。
+        state.tracks[0].display.lane_overlaps = vec![];
+        state.tracks[0].track.column = Column::InProgress;
+        let lanes = board_cards(&state, "p", Column::InProgress, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        assert!(!lanes.parallel);
+    }
+
     /// 外部で動いている（Deck が起動していない）セッション。役割のほかは判定に使わない。
     fn session(id: &str, role: Option<SessionRole>) -> AgentSession {
         serde_json::from_value(serde_json::json!({
@@ -1412,7 +2030,8 @@ mod tests {
             sessions(&state),
             CardSessions {
                 work: None,
-                chat: Some(route::session_href(&SessionId("chat".into())))
+                chat: Some(route::session_href(&SessionId("chat".into()))),
+                restart: None,
             }
         );
 
@@ -1425,7 +2044,8 @@ mod tests {
             sessions(&state),
             CardSessions {
                 work: Some(route::session_href(&SessionId("imported".into()))),
-                chat: None
+                chat: None,
+                restart: None,
             }
         );
 
@@ -1444,6 +2064,75 @@ mod tests {
             sessions(&state).work,
             Some(route::session_href(&SessionId("newer".into())))
         );
+    }
+
+    /// 再起動のあとの扱い（#491）は、カードが開く作業のセッションの分を、1日以内で、そのあと
+    /// そのセッションが発言していないときだけ出す。
+    #[test]
+    fn a_card_shows_how_deck_handled_its_work_after_a_restart() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        state.tracks = vec![track("t", "p", Column::InProgress, vec![])];
+        let before = |secs: i64| Timestamp::from_unix_secs(at().unix_secs() - secs).unwrap();
+        let handled = |secs_before: i64, action: RestartAction| RestartHandling {
+            at: before(secs_before),
+            action,
+            reason: "理由".into(),
+        };
+        let mut work = session("w", Some(SessionRole::Work));
+        work.restart_handling = Some(handled(120, RestartAction::AwaitingPr));
+        let mut chat = session("c", Some(SessionRole::Chat));
+        chat.restart_handling = Some(handled(60, RestartAction::Resumed));
+        state.sessions = vec![work, chat];
+        state.bindings = ["w", "c"]
+            .into_iter()
+            .map(|id| WorkBinding {
+                target: BindingTarget::Track(TrackId("t".into())),
+                session: SessionId(id.into()),
+            })
+            .collect();
+        let restart = |state: &StateSnapshot| {
+            board_cards(state, "p", Column::InProgress, at(), true)[0]
+                .sessions
+                .restart
+                .clone()
+        };
+        // 相談のセッションの扱いではなく、作業のセッションの扱いを出す。
+        let shown = restart(&state).unwrap();
+        assert_eq!(shown.action, RestartAction::AwaitingPr);
+        assert!(
+            crate::agent_list::restart_label(&shown, at(), 0)
+                .starts_with("再起動のあと：PR の結果を待っている（")
+        );
+
+        // 相談のセッションが話しても消えない。作業のセッションが扱いのあとに話したら消える。
+        let said = |id: &str, secs_before: i64| SessionSaid {
+            session: SessionId(id.into()),
+            seq: 1,
+            at: before(secs_before),
+        };
+        state.said = vec![said("c", 10)];
+        assert!(restart(&state).is_some());
+        state.said.push(said("w", 10));
+        assert_eq!(restart(&state), None);
+        state.said.clear();
+
+        // 作業のセッションが2つあれば、カードが開く（観測の新しい）ほうの扱いを出す。
+        let mut newer = session("n", Some(SessionRole::Work));
+        newer.observed = Some(SessionObservation {
+            at: at(),
+            source: ObservationSource::AgentsCli,
+        });
+        newer.restart_handling = Some(handled(7_200, RestartAction::Left));
+        state.sessions.push(newer);
+        state.bindings.push(WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId("n".into()),
+        });
+        assert_eq!(restart(&state).unwrap().action, RestartAction::Left);
+
+        // 1日より前の扱いは出さない。
+        state.sessions[2].restart_handling = Some(handled(86_401, RestartAction::Left));
+        assert_eq!(restart(&state), None);
     }
 
     #[test]
@@ -1487,11 +2176,46 @@ mod tests {
             held_writes: None,
         }];
         assert_eq!(github_fetched(&state, at(), 0), "GitHub 0:16 取得");
+        let failures = source_failures(&state, at(), 0);
+        assert_eq!(failures.len(), 1);
         assert_eq!(
-            source_failures(&state, at(), 0),
-            ["GitHub の取得に失敗しました。0:16 の内容を表示しています。gh が見つからない"]
+            failures[0].text,
+            "GitHub の取得に失敗しています。0:16 に取得した内容を表示しています。企画・判断待ち・Idea の画面はこのまま使えます。"
         );
+        assert_eq!(failures[0].detail.as_deref(), Some("gh が見つからない"));
         assert_eq!(held_writes(&state), None);
+    }
+
+    #[test]
+    fn a_failed_detail_links_to_the_issue_on_github() {
+        let work = WorkRef {
+            project: ProjectId("p".into()),
+            repo: RepoRef {
+                owner: "o".into(),
+                name: "r".into(),
+            },
+            issue: IssueNumber(44),
+        };
+        assert_eq!(issue_url(&work), "https://github.com/o/r/issues/44");
+    }
+
+    #[test]
+    fn a_source_failure_keeps_its_key_while_the_count_and_time_change() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let failed = |message: &str, last: Option<Timestamp>| SourceStatus {
+            source: SourceKind::GitHubProjects,
+            state: FetchState::Failed,
+            last_success_at: last,
+            message: Some(message.into()),
+            held_writes: None,
+        };
+        state.sources = vec![failed("書き込めない（1回失敗）", None)];
+        let first = source_failures(&state, at(), 0).remove(0);
+        assert!(!first.text.contains("書き込めない"));
+        assert!(first.text.contains("まだ一度も取得できていません"));
+        assert_eq!(first.detail.as_deref(), Some("書き込めない（1回失敗）"));
+        state.sources = vec![failed("書き込めない（2回失敗）", Some(at()))];
+        assert_eq!(source_failures(&state, at(), 0)[0].key, first.key);
     }
 
     #[test]

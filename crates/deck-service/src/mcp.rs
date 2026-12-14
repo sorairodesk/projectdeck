@@ -195,6 +195,7 @@ fn answer(
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or_default();
             let arguments = &params["arguments"];
+            let started = std::time::Instant::now();
             let result = match caller {
                 Caller::Dot(coordinator) => call(service, coordinator, name, arguments),
                 Caller::Duet => duet_call(service, name, arguments, None),
@@ -203,6 +204,23 @@ fn answer(
                 Ok(value) => (value.to_string(), false),
                 Err(error) => (error.message, true),
             };
+            // 呼び出しの履歴（`crate::mcp_calls`、#244）。引数は要約し、返却は文字数だけを残す。
+            let (server, who) = match caller {
+                Caller::Dot(coordinator) => (McpCallServer::Dot, Some(coordinator.0.clone())),
+                Caller::Duet => (McpCallServer::Duet, None),
+            };
+            service.mcp_calls.record(
+                service.clock.now(),
+                crate::mcp_calls::CallRecord {
+                    server,
+                    caller: who,
+                    tool: name,
+                    arguments,
+                    error: is_error.then_some(text.as_str()),
+                    result: &text,
+                    started,
+                },
+            );
             // 返却の大きさだけを数える（中身は残さない）。定義にある名前は自分の名前で数える。
             service.mcp_usage.called(
                 caller.server(),
@@ -262,7 +280,7 @@ fn tools() -> Value {
         },
         {
             "name": "create_track",
-            "description": format!("看板に Track（カード）を作る。取り込んだ Issue はもう Track に入っていて、別の Track にはつなげない（deck_state の tracks を move_track で動かす）。{APPROVAL_NOTE}"),
+            "description": format!("看板に Track（カード）を作る。column は Idea（省いたとき）か Done だけ（Todo・作業中・Preview に作るのは採用で、利用者が決めるので断られる）。取り込んだ Issue はもう Track に入っていて、別の Track にはつなげない（deck_state の tracks を move_track で動かす）。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -273,7 +291,7 @@ fn tools() -> Value {
                     "tags": { "type": "array", "items": { "type": "string" } },
                     "links": {
                         "type": "array",
-                        "description": "つなぐ Issue・PR（企画のリポジトリのもの）と書類",
+                        "description": "つなぐ Issue・PR（企画のリポジトリのもの。fork から出た PR はつなげない）と書類",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -286,13 +304,14 @@ fn tools() -> Value {
                         },
                     },
                     "lanes": LANES_SCHEMA.clone(),
+                    "model": { "type": "string", "description": "この Track の作業に使うモデル（sonnet、opus など。重い作業は強いモデル）。省くと企画の設定か既定。start_track_session の model が先" },
                 },
                 "required": ["title"],
             },
         },
         {
             "name": "move_track",
-            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。Idea から Todo に上げる（採用する）のは利用者が決めるので、bot からは動かせない（断られる）。ほかの列の移動は{APPROVAL_NOTE}"),
+            "description": format!("Track の列を動かす。つないだ Issue・PR の GitHub Project の列も変わる。Idea・Done から Todo・作業中・Preview に上げる（採用する）のは利用者が決めるので、bot からは動かせない（断られる）。ほかの列の移動は{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -305,7 +324,7 @@ fn tools() -> Value {
         },
         {
             "name": "start_track_session",
-            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track の PR が merge か close されたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
+            "description": format!("Track の Issue の worktree で、作業用のセッションを始める。作業で触る区画（lanes）がほかの Track に使われていれば始めず、status が waiting の結果を返す。そのときは、使っている Track が Done の列に入るかしまわれたら、Deck がこの指示で自動で始める。{APPROVAL_NOTE}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -313,10 +332,19 @@ fn tools() -> Value {
                     "prompt": { "type": "string", "description": "最初に送る指示" },
                     "repo": { "type": "string", "description": "Issue が複数あるときの owner/name" },
                     "issue": { "type": "integer", "description": "Issue が複数あるときの番号" },
-                    "model": { "type": "string", "description": "作業に使うモデル（sonnet、opus など）。省くと企画の設定か既定" },
+                    "model": { "type": "string", "description": "作業に使うモデル（sonnet、opus など）。省くと Track のモデル、企画の設定、既定の順" },
                     "effort": { "type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "推論の強さ。省くと企画の設定か既定" },
                     "lanes": LANES_SCHEMA.clone(),
                     "host": { "type": "string", "description": "起こすホスト（deck_state の hosts にある host。サービスの PC は service でもよい）。省くと、企画で決めた PC か、決めていなければ空き（ディスクの空き、ホストごとの作業の上限、CPU）を見て Deck が選ぶ。空きのないホストは断る" },
+                    "clarify": {
+                        "type": "object",
+                        "description": "作業の前に曖昧な点を確かめた結果。asked か none のどちらか1つを渡す。asked の問いと答えは、Deck が「作業の前に決めたこと」として prompt の後ろに足す",
+                        "properties": {
+                            "asked": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "作業の前に ask_user で聞いて答えの出た問いの ID（5つまで）。答えのない問いがあると断られる" },
+                            "none": { "type": "string", "description": "確かめて、聞くことがなかった理由の1行（300文字まで）" },
+                        },
+                        "additionalProperties": false,
+                    },
                 },
                 "required": ["track", "prompt"],
             },
@@ -348,6 +376,7 @@ fn tools() -> Value {
         },
         read_session_tool(),
         create_issue_tool(),
+        review_idea_tool(),
         ask_user_tool(),
         supersede_asks_tool(),
         request_go_ahead_tool(),
@@ -420,6 +449,10 @@ fn post_to_gateway_tool() -> Value {
     })
 }
 
+/// `ask_user` の `question` の説明（dot とクラウドの作業で同じ）。Web の判断待ちは Markdown で描き、
+/// Swift のアプリはまだ平文で出す。
+pub(crate) const ASK_QUESTION_DESCRIPTION: &str = "問い（1つ）。Markdown で書ける。短い理由と、「？」で終わる1行の質問を入れる。コマンドや設定の値はコードの囲み（```）に書き、囲みを読めなくても問いが分かるよう、囲みの外にも要点（何をするか、どれを選ぶか）を書く";
+
 /// `ask_user` の説明。
 fn ask_user_tool() -> Value {
     let mut tool = json!({
@@ -428,7 +461,7 @@ fn ask_user_tool() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "question": { "type": "string", "description": "問い（1つ）。短い理由と、「？」で終わる1行の質問を書く" },
+                "question": { "type": "string", "description": ASK_QUESTION_DESCRIPTION },
                 "options": { "type": "array", "items": { "type": "string" }, "description": "選択肢（2〜6個）。省くと自由に答える問いになる" },
                 "multi_select": { "type": "boolean", "description": "複数を選べるか" },
                 "recommended": { "type": "integer", "description": "推す選択肢の添字（0から）。options を渡すときは付け、省くときは付けない" },
@@ -462,7 +495,7 @@ fn supersede_asks_tool() -> Value {
 fn create_issue_tool() -> Value {
     json!({
         "name": "create_issue",
-        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付け、start_track_session で作業を始められる。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
+        "description": format!("企画のリポジトリに Issue を作り、看板の Idea 列に入れる。deck_state の ideas にある Idea から作るときは idea を渡す。track を渡すと、できた Issue をその Track に付ける。渡さなければ Issue の Track を Idea 列に作る。結果の track ですぐ start_track_session を始められる（看板の Idea 列に入れられなかったときは track がなく、warning に理由が入る。次の取得で Track ができる）。承認は企画の「Idea から Issue を作るときの設定」に従う（保存していなければ手動）。{APPROVAL_NOTE}"),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -474,6 +507,23 @@ fn create_issue_tool() -> Value {
                 "track": { "type": "string", "description": "できた Issue を付ける Track の ID" },
             },
             "required": ["title"],
+        },
+    })
+}
+
+/// `review_idea` の説明。
+fn review_idea_tool() -> Value {
+    json!({
+        "name": "review_idea",
+        "description": format!("Idea の列の Track のつないだ Issue に、精査を目印つきのコメントで書く。利用者の判断の画面に勧めとして出る。採用・保留・見送りを決めるのは利用者で、bot は勧めを書くだけ。見送った Issue と外の人の Issue には書かない。承認は企画の「Idea から Issue を作るときの設定」に従う。{APPROVAL_NOTE}"),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "track": { "type": "string", "description": "Idea の列の Track の ID" },
+                "recommend": { "type": "string", "enum": ["adopt", "hold", "decline"], "description": "勧め（採用・保留・見送り）" },
+                "text": { "type": "string", "description": "精査の本文（Markdown）。良い点、悪い点、手間、依存、重複・まとめる候補、勧めの理由（1〜2行）" },
+            },
+            "required": ["track", "recommend", "text"],
         },
     })
 }
@@ -572,6 +622,7 @@ pub(crate) fn duet_tools() -> Value {
 
 fn invalid_argument(message: &str) -> ApiError {
     ApiError {
+        hint: None,
         kind: ApiErrorKind::Invalid,
         message: message.into(),
     }
@@ -624,6 +675,7 @@ pub(crate) fn duet_call(
             }))
         }
         _ => Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
         }),
@@ -749,6 +801,7 @@ fn call(
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| ApiError {
+                    hint: None,
                     kind: ApiErrorKind::Invalid,
                     message: "session を指定する".into(),
                 })?;
@@ -770,8 +823,10 @@ fn call(
         | "start_track_session"
         | "send_to_session"
         | "create_issue"
+        | "review_idea"
         | "enqueue_pr" => service.dot_write(coordinator, name, arguments),
         _ => Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: format!("{name} というツールはない"),
         }),
@@ -785,6 +840,7 @@ fn hosts_summary(service: &Arc<Service>, options: &StateOptions) -> Result<Value
         .projects
         .retain(|pool| options.project_matches(&pool.project));
     serde_json::to_value(capacity).map_err(|error| ApiError {
+        hint: None,
         kind: ApiErrorKind::Internal,
         message: error.to_string(),
     })
@@ -797,6 +853,7 @@ fn work_tool(
     arguments: &Value,
 ) -> Result<Value, ApiError> {
     let invalid = || ApiError {
+        hint: None,
         kind: ApiErrorKind::Invalid,
         message: "project、repo（owner/name）、issue を指定する".into(),
     };
@@ -811,6 +868,7 @@ fn work_tool(
         .ok_or_else(invalid)?;
     if !in_scope(&project) {
         return Err(ApiError {
+            hint: None,
             kind: ApiErrorKind::Forbidden,
             message: "受け持ちの企画ではない".into(),
         });
@@ -823,8 +881,37 @@ fn work_tool(
         },
         issue: IssueNumber(issue),
     };
+    let snapshot = service.snapshot()?;
+    if let Some(stored) = snapshot.works.iter().find(|w| w.work == work)
+        && untaken_outside(&snapshot, stored)
+    {
+        return Err(ApiError {
+            hint: None,
+            kind: ApiErrorKind::Forbidden,
+            message: "外の人が書いた Issue で、利用者がまだ Track に取り込んでいないので読めない"
+                .into(),
+        });
+    }
     let detail = service.work_detail(&work, Detail::Full)?;
     Ok(work_summary_of(detail))
+}
+
+/// 外の人が書いた Issue（[`WorkSummary::outside_author`]）で、まだどの Track にも入っていない作業。
+/// 利用者が取り込むまで、題名も本文もエージェントに見せない（#319）。
+fn untaken_outside(state: &StateSnapshot, work: &WorkSummary) -> bool {
+    work.outside_author.is_some()
+        && !state.tracks.iter().any(|card| {
+            card.track.links.iter().any(|link| {
+                link.item.github().is_some_and(|item| {
+                    item.number() == work.work.issue
+                        && item
+                            .repo()
+                            .owner
+                            .eq_ignore_ascii_case(&work.work.repo.owner)
+                        && item.repo().name.eq_ignore_ascii_case(&work.work.repo.name)
+                })
+            })
+        })
 }
 
 fn issue_url(work: &WorkRef) -> String {
@@ -970,10 +1057,17 @@ fn state_summary(
             .any(|card| &card.track.id == id && in_scope(&card.track.project)),
     };
     let projects: Vec<_> = state.projects.iter().filter(|p| in_scope(&p.id)).collect();
+    // 利用者がまだ取り込んでいない外の人の Issue は、数だけを出す（題名は見せない）。
+    let outside = state
+        .works
+        .iter()
+        .filter(|w| in_scope(&w.work.project) && untaken_outside(&state, w))
+        .count();
     let works: Vec<_> = state
         .works
         .iter()
         .filter(|w| in_scope(&w.work.project) && (include_done || w.column != Column::Done))
+        .filter(|w| !untaken_outside(&state, w))
         .map(|w| {
             let mut value = json!(w);
             value["issue_url"] = json!(issue_url(&w.work));
@@ -981,6 +1075,7 @@ fn state_summary(
         })
         .collect();
     // 区画のロックの状態（持っている区画、待っている区画と持ち主）は、Track に `lane_lock` で添える。
+    // 区画の見込みと重なる Track は `planned_lanes`・`lane_overlaps` で添える。
     let tracks: Vec<_> = state
         .tracks
         .iter()
@@ -990,6 +1085,13 @@ fn state_summary(
             let mut value = json!(card.track);
             if let Some(lock) = &card.lane_lock {
                 value["lane_lock"] = json!(lock);
+            }
+            // 区画の見込み（Issue の area: ラベル）と、区画が重なる採用済みの Track（#309）。
+            if !card.display.planned_lanes.is_empty() {
+                value["planned_lanes"] = json!(card.display.planned_lanes);
+            }
+            if !card.display.lane_overlaps.is_empty() {
+                value["lane_overlaps"] = json!(card.display.lane_overlaps);
             }
             value
         })
@@ -1044,6 +1146,10 @@ fn state_summary(
             if resumable {
                 value["resumable"] = json!(true);
             }
+            // 再起動のあと、Deck がどう扱ったか（#491）。
+            if let Some(handling) = &s.restart_handling {
+                value["restart_handling"] = json!(handling);
+            }
             value
         })
         .collect();
@@ -1085,7 +1191,7 @@ fn state_summary(
     let mut summary = json!({
         "rev": state.rev,
         "generated_at": state.generated_at,
-        "note": "works の updated_at は GitHub の更新時刻、sources の last_success_at は Deck が最後に取得した時刻。freshness が fresh でないセッションの state は未確認。resumable のセッションはサービスの再起動で止まったもので、send_to_session で送ると同じ会話を再開する。done・failed のセッションは再開できないので、Track の作業なら start_track_session で新しいセッションを始める。sections を省いた応答では、長い文は先頭だけ。",
+        "note": "works の updated_at は GitHub の更新時刻、sources の last_success_at は Deck が最後に取得した時刻。freshness が fresh でないセッションの state は未確認。resumable のセッションはサービスの再起動で止まったもので、send_to_session で送ると同じ会話を再開する。restart_handling は、最後に扱いを決めた再起動のあと Deck がその作業セッションをどう扱ったか（action と理由）。前の再起動の扱いが残っていることもあるので、時期は at で見る。done・failed のセッションは再開できないので、Track の作業なら start_track_session で新しいセッションを始める。sections を省いた応答では、長い文は先頭だけ。",
     });
     let parts: [(&str, Value); 8] = [
         ("sources", json!(state.sources)),
@@ -1104,6 +1210,9 @@ fn state_summary(
     }
     if omitted_sessions > 0 && options.wants("sessions") {
         summary["sessions_omitted"] = json!(omitted_sessions);
+    }
+    if outside > 0 && options.wants("works") {
+        summary["outside_issues_untaken"] = json!(outside);
     }
     summary
 }

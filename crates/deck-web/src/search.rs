@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 
-use deck_api::{Column, ProjectId, StateSnapshot, TrackCard, TrackItem};
+use deck_api::{Column, ProjectId, StateSnapshot, TrackCard, TrackId, TrackItem};
 
 use crate::composer::IME_KEY_CODE;
 use crate::route;
@@ -79,6 +79,8 @@ pub struct Hit {
     pub detail: Option<String>,
     /// 押したときに開く画面。
     pub href: String,
+    /// Track なら、その Track（パレットから列を移すときに使う）。
+    pub track: Option<TrackId>,
 }
 
 /// 種類ごとのまとまり。
@@ -369,6 +371,7 @@ pub fn search(snapshot: &StateSnapshot, raw: &str, limit: usize) -> Results {
                     column: Some(card.track.column),
                     detail: None,
                     href: route::works_href(&card.track.project),
+                    track: Some(card.track.id.clone()),
                 },
             ));
         }
@@ -388,6 +391,7 @@ pub fn search(snapshot: &StateSnapshot, raw: &str, limit: usize) -> Results {
                     column: Some(work.column),
                     detail: Some(format!("{}/{}", work.work.repo.owner, work.work.repo.name)),
                     href: route::work_href(&work.work),
+                    track: None,
                 },
             ));
         }
@@ -416,6 +420,7 @@ pub fn search(snapshot: &StateSnapshot, raw: &str, limit: usize) -> Results {
                         column: None,
                         detail: Some(doc.path.clone()),
                         href: route::docs_href(&card.track.project, Some(&card.track.id)),
+                        track: None,
                     },
                 ));
             }
@@ -528,6 +533,8 @@ mod tests {
 
     fn work(issue: u32, title: &str) -> WorkSummary {
         WorkSummary {
+            outside_author: None,
+            triage: None,
             work: WorkRef {
                 project: ProjectId("p".into()),
                 repo: repo(),
@@ -567,6 +574,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         })
     }
 

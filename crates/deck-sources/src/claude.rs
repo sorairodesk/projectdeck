@@ -118,6 +118,8 @@ impl<R: CommandRunner> AgentSource for ClaudeAgentsSource<R> {
                 usage: None,
                 context_tokens: None,
                 last_message_preview: None,
+                started_at: None,
+                restart_handling: None,
             };
             sessions.insert(row.session_id, session);
         }

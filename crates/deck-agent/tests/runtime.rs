@@ -23,7 +23,7 @@ struct Process {
 }
 
 impl Process {
-    fn print(&self, line: Value) {
+    fn print(&self, line: impl ToString) {
         let stdout = self.stdout.lock().unwrap();
         stdout.as_ref().unwrap().send(line.to_string()).unwrap();
     }
@@ -92,6 +92,10 @@ impl CliReader for Reader {
 impl CliLauncher for Launcher {
     type Writer = Writer;
     type Reader = Reader;
+
+    fn executor(&self) -> &dyn deck_agent::Executor {
+        &deck_agent::ClaudeCodeExecutor
+    }
 
     fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
         let (sender, receiver) = mpsc::channel();
@@ -200,6 +204,16 @@ fn start_send_answer_interrupt_close() {
     runtime.close(&started.id).unwrap();
     events_until(&mut runtime, state_is(SessionState::Done));
     assert!(!*process.killed.lock().unwrap(), "stdin を閉じて終わった");
+    // 実行の記録は出来事とは別に渡す。最初の発言のターンは、中断で終わった記録が残る。
+    let spans = runtime.drain_spans();
+    let turn = spans
+        .iter()
+        .rev()
+        .find(|span| span.kind == deck_api::SpanKind::Turn)
+        .expect("ターンのスパン");
+    assert_eq!(turn.session, started.id);
+    assert_eq!(turn.status, deck_api::SpanStatus::Interrupted);
+    assert!(runtime.drain_spans().is_empty(), "一度渡した記録は残さない");
     assert_eq!(
         runtime.send(&started.id, "閉じた"),
         Err(AgentError::NotOwned(started.id.clone()))
@@ -520,4 +534,134 @@ fn pool_keeps_images_of_a_queued_message() {
     assert_eq!(content[0]["text"], "画像つき");
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["source"]["data"], "AQID");
+}
+
+/// 出力の行を自分の形で読む、試験用の実行役（#90）。読んだ行を Claude Code の行に直して渡す。
+#[derive(Debug, Default)]
+struct Toy {
+    sessions: std::sync::atomic::AtomicUsize,
+}
+
+impl deck_agent::Executor for Toy {
+    fn name(&self) -> &'static str {
+        "toy"
+    }
+
+    fn default_program(&self) -> &'static str {
+        "toy"
+    }
+
+    fn args(&self, _spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
+        Ok(Vec::new())
+    }
+
+    fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    fn session(
+        &self,
+        spec: &LaunchSpec,
+        id: SessionId,
+        host: HostId,
+        pid: u32,
+    ) -> Box<dyn deck_agent::ExecutorSession> {
+        self.sessions.fetch_add(1, Ordering::SeqCst);
+        let inner =
+            deck_agent::Executor::session(&deck_agent::ClaudeCodeExecutor, spec, id, host, pid);
+        Box::new(ToySession(inner))
+    }
+}
+
+struct ToySession(Box<dyn deck_agent::ExecutorSession>);
+
+impl deck_agent::ExecutorSession for ToySession {
+    fn snapshot(&self) -> deck_api::AgentSession {
+        self.0.snapshot()
+    }
+    fn exit_code(&self) -> Option<Option<i32>> {
+        self.0.exit_code()
+    }
+    fn busy(&self) -> bool {
+        self.0.busy()
+    }
+    fn set_closing(&mut self) {
+        self.0.set_closing();
+    }
+    fn started(&mut self, now: Timestamp) -> deck_agent::SessionOutput {
+        self.0.started(now)
+    }
+    fn send(
+        &mut self,
+        text: &str,
+        images: &[ImageInput],
+        turn: deck_api::TurnId,
+        now: Timestamp,
+    ) -> Result<(bool, deck_agent::SessionOutput), AgentError> {
+        self.0.send(text, images, turn, now)
+    }
+    fn answer_permission(
+        &mut self,
+        request_id: &str,
+        decision: PermissionDecision,
+        now: Timestamp,
+    ) -> Result<deck_agent::SessionOutput, AgentError> {
+        self.0.answer_permission(request_id, decision, now)
+    }
+    fn interrupt(
+        &mut self,
+        request_id: &str,
+        now: Timestamp,
+    ) -> Result<deck_agent::SessionOutput, AgentError> {
+        self.0.interrupt(request_id, now)
+    }
+    fn line(&mut self, line: &str, now: Timestamp) -> deck_agent::SessionOutput {
+        let line = match line {
+            "toy:running" => {
+                json!({ "type": "system", "subtype": "session_state_changed", "state": "running" })
+                    .to_string()
+            }
+            other => other.to_string(),
+        };
+        self.0.line(&line, now)
+    }
+    fn exit(&mut self, code: Option<i32>, now: Timestamp) -> deck_agent::SessionOutput {
+        self.0.exit(code, now)
+    }
+}
+
+#[derive(Clone)]
+struct ToyLauncher(Launcher, Arc<Toy>);
+
+impl CliLauncher for ToyLauncher {
+    type Writer = Writer;
+    type Reader = Reader;
+
+    fn launch(&self, spec: &LaunchSpec) -> Result<CliChild<Writer, Reader>, AgentError> {
+        self.0.launch(spec)
+    }
+
+    fn executor(&self) -> &dyn deck_agent::Executor {
+        self.1.as_ref()
+    }
+}
+
+#[test]
+fn the_launchers_executor_reads_the_sessions_output() {
+    let launcher = Launcher::default();
+    let toy = Arc::new(Toy::default());
+    let mut runtime = ClaudeRuntime::new(
+        ToyLauncher(launcher.clone(), Arc::clone(&toy)),
+        HostId("host".into()),
+    )
+    .with_close_grace(Duration::from_millis(100));
+    // 起動の記録に残す名前は、起動役の実行役のもの（#225）。
+    assert_eq!(runtime.executor_name(), "toy");
+    let started = runtime.start(LaunchSpec::work("/work")).unwrap();
+    assert_eq!(toy.sessions.load(Ordering::SeqCst), 1);
+    // 実行役が読める形の行だけが、状態の変化になる。
+    launcher.process(0).print("toy:running");
+    events_until(&mut runtime, state_is(SessionState::Working));
+    runtime.close(&started.id).unwrap();
+    events_until(&mut runtime, state_is(SessionState::Done));
 }

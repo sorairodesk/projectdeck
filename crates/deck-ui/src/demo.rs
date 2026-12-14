@@ -34,6 +34,7 @@ fn pr(number: u32, state: PrState) -> PrRef {
         state,
         head_sha: Some("3fa9c21d0000000000000000000000000000abcd".into()),
         ci: None,
+        origin: None,
     }
 }
 
@@ -60,6 +61,8 @@ fn session(id: &str, state: SessionState, now: Timestamp) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
     }
 }
 
@@ -79,6 +82,8 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         updated_at: Some(before(now, 600)),
     };
     let card = |issue, title: &str, column, priority, pr| WorkSummary {
+        outside_author: None,
+        triage: None,
         work: work("plant-log", "plant-log", issue),
         title: title.into(),
         column,
@@ -108,6 +113,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     };
     let mut permission = attention(
@@ -293,6 +299,7 @@ impl DemoClient {
 
     fn not_found() -> ClientError {
         ClientError::Api(ApiError {
+            hint: None,
             kind: ApiErrorKind::NotFound,
             message: "見本にありません".into(),
         })

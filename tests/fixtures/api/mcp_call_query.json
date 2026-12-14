@@ -1,0 +1,8 @@
+{
+  "before": "mc-1764579600000-0002",
+  "caller": "example-dot",
+  "failed": true,
+  "limit": 50,
+  "server": "dot",
+  "tool": "send_to_session"
+}

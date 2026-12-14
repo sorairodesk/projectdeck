@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -731,6 +731,141 @@ ALTER TABLE attention_resolutions ADD COLUMN resolution TEXT;
 const V24: &str = "
 ALTER TABLE attention ADD COLUMN risk TEXT;
 ALTER TABLE attention ADD COLUMN by_policy INTEGER;
+";
+
+/// 作業の PR の出どころ（`deck_api::PrRef::origin`）。NULL を許す列を足すだけで、既存の行と前の版が
+/// 書いた行は出どころなし（3つの列のどれかが NULL なら持たない）になり、次の取得で埋まる。
+const V25: &str = "
+ALTER TABLE work_versions ADD COLUMN pr_author TEXT;
+ALTER TABLE work_versions ADD COLUMN pr_head_branch TEXT;
+ALTER TABLE work_versions ADD COLUMN pr_cross_repo INTEGER;
+";
+
+/// 作業セッションの起動に使った AI の構成（別リポジトリの名前と commit、起動の時刻）。表を足すだけで、
+/// 既存の表へは外部キーを張らない。前の版は知らずに無視し、前の版で起動したセッションは行を持たない。
+const V26: &str = "
+CREATE TABLE session_agent_configs (
+    session TEXT NOT NULL,
+    name TEXT NOT NULL,
+    commit_id TEXT NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX session_agent_configs_by_session ON session_agent_configs(session);
+";
+
+/// 企画ごとに選んだハーネス（#296）。表を足すだけなので、前の版でも読める。
+const V27: &str = "
+CREATE TABLE project_harness (
+    project TEXT PRIMARY KEY,
+    repo TEXT NOT NULL,
+    name TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
+/// GitHub へ書く待ちに、採用のラベルを付ける・外すを足す（`docs/github.md`）。NULL を許す列を足す
+/// だけなので、前の版でも読める。前の版が積み直した待ちは NULL（ラベルに触らない）になる。
+const V28: &str = "
+ALTER TABLE board_outbox ADD COLUMN adopted_label INTEGER;
+";
+
+/// 作業の Issue を書いた外の人（`deck_api::WorkSummary::outside_author`、#319）。NULL を許す列を足す
+/// だけなので、前の版でも読める。既存の行と前の版が書いた行は外の人なし（Deck の Issue）になり、次の
+/// 取得で埋まる。
+const V29: &str = "
+ALTER TABLE work_versions ADD COLUMN outside_author TEXT;
+";
+
+/// Track ごとの作業のモデル（`deck_api::Track::model`、#308）。NULL を許す列を足すだけなので、前の版でも
+/// 読める。既存の行と前の版が書いた行はモデルなし（継承）になる。
+const V30: &str = "
+ALTER TABLE track_versions ADD COLUMN model TEXT;
+";
+
+/// Idea の作業の精査と保留（`deck_api::WorkSummary::triage`、#163）。Issue のコメントから読んだ写しを
+/// JSON で持つ。NULL を許す列を足すだけなので、前の版でも読める。既存の行と前の版が書いた行は精査なしに
+/// なり、次の取得で埋まる。
+const V31: &str = "
+ALTER TABLE work_versions ADD COLUMN triage TEXT;
+";
+
+/// 再起動のあと、Deck が作業セッションをどう扱ったか（`deck_api::AgentSession::restart_handling`、
+/// #491）。`rev` は扱いを載せて記録したセッションの版の出来事。表を足すだけで、既存の表へは外部キーを
+/// 張らない。前の版は知らずに無視し、前の版が記録したセッションの版にも、それより前の扱いを読む。
+const V32: &str = "
+CREATE TABLE session_restart_handlings (
+    session TEXT NOT NULL,
+    rev INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX session_restart_handlings_by_session ON session_restart_handlings(session, rev);
+";
+
+/// エージェントの実行の記録（`deck_api::TraceSpan`、#160）。出来事とは別に持ち、始まりと終わりで
+/// 同じ行を書き換える。古い行は消す（`TraceStore::prune_spans`）。表を足すだけなので、前の版は知らずに
+/// 無視する。
+const V33: &str = "
+CREATE TABLE trace_spans (
+    session TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    parent_id TEXT,
+    turn_id TEXT,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_ms INTEGER NOT NULL,
+    duration_ms INTEGER,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    waited_ms INTEGER,
+    error TEXT,
+    PRIMARY KEY (session, span_id)
+);
+CREATE INDEX trace_spans_by_start ON trace_spans(started_ms);
+CREATE INDEX trace_spans_by_session ON trace_spans(session, started_ms);
+";
+
+/// #524: Claude Code 自身のトレースから分かった細かいこと。`trace_spans` の行に読むときにつなぐ。
+/// 別の表にするのは、届く順番がスパンの記録と前後してもよいように（先に届けば、あとから行ができる）。
+const V34: &str = "
+CREATE TABLE trace_span_details (
+    session TEXT NOT NULL,
+    span_id TEXT NOT NULL,
+    ttft_ms INTEGER,
+    attempts INTEGER,
+    error_class TEXT,
+    run_ms INTEGER,
+    waited_ms INTEGER,
+    received_ms INTEGER NOT NULL,
+    PRIMARY KEY (session, span_id)
+);
+CREATE INDEX trace_span_details_by_received ON trace_span_details(received_ms);
+";
+
+/// #225: セッションを起動したときの実行役と主な設定（出所の記録）。表を足すだけで、前の版は知らずに
+/// 無視する。前の版で起動したセッションは行を持たない。設定は値でなくハッシュで持つ（秘密を入れない）。
+const V35: &str = "
+CREATE TABLE session_launches (
+    session TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    executor TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    permission_mode TEXT,
+    settings_hash TEXT NOT NULL
+);
+CREATE INDEX session_launches_by_session ON session_launches(session);
+";
+
+/// #268: 判断待ちの戻せるか・戻し方・戻せる期限（`deck_api::ReversalPlan`）。NULL を許す列を足すだけで、
+/// 前の版は知らずに無視し、既存の判断待ちは印なし（`reversibility` が NULL なら持たない）になる。
+const V36: &str = "
+ALTER TABLE attention ADD COLUMN reversibility TEXT;
+ALTER TABLE attention ADD COLUMN reversal_how TEXT;
+ALTER TABLE attention ADD COLUMN reversal_until INTEGER;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

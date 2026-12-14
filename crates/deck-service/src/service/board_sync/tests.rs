@@ -140,11 +140,16 @@ impl Harness {
 
     /// `items` をつないだ Todo の Track を、時刻 `T0` で置く。
     fn add_track(&self, items: &[u32]) {
+        self.add_track_in(Column::Todo, items);
+    }
+
+    /// `items` をつないだ `column` の Track を、時刻 `T0` で置く。
+    fn add_track_in(&self, column: Column, items: &[u32]) {
         let track = Track {
             id: TrackId("t1".into()),
             project: ProjectId("deck".into()),
             title: "同期".into(),
-            column: Column::Todo,
+            column,
             priority: None,
             tags: Vec::new(),
             links: items
@@ -160,6 +165,7 @@ impl Harness {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         };
         let mut inner = lock(&self.service.inner);
         self.service
@@ -190,6 +196,7 @@ impl Harness {
                 board: BoardRef::new("o", 1),
                 item: item.clone(),
                 column,
+                label: None,
             })
             .collect();
         lock(&self.service.inner)
@@ -293,58 +300,64 @@ fn exhausted_quota_waits_without_counting_an_attempt() {
     assert_eq!(h.source().state, FetchState::Failed);
 }
 
+/// GitHub で Status を進めても Track は動かず、Deck の値で書き直す（#299）。
 #[test]
-fn github_changes_are_imported_when_nothing_is_pending() {
-    let h = harness();
-    h.add_track(&[1]);
-    h.move_on_github(1, Column::Todo, T0 - 100);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Todo);
-    let rev = h.service.rev();
-
-    h.set_time(T0 + 100);
-    h.move_on_github(1, Column::InProgress, T0 + 90);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::InProgress);
-    assert_eq!(h.track().updated_at, at(T0 + 100));
-    assert!(h.service.rev() > rev);
-    assert!(h.written().is_empty());
-    // 同じ値をもう一度取得しても、何も書かない。
-    let rev = h.service.rev();
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.service.rev(), rev);
+fn a_github_status_never_moves_the_track_and_is_rewritten() {
+    for column in [Column::Todo, Column::InProgress, Column::Preview] {
+        let h = harness();
+        h.add_track_in(Column::Idea, &[1]);
+        h.move_on_github(1, Column::Idea, T0);
+        h.service.fetch_boards().unwrap();
+        h.set_time(T0 + 100);
+        h.move_on_github(1, column, T0 + 90);
+        h.service.fetch_boards().unwrap();
+        assert_eq!(h.track().column, Column::Idea, "{column:?}");
+        assert_eq!(h.track().updated_at, at(T0));
+        assert_eq!(h.pending(), [(1, 0)]);
+        h.sync();
+        assert_eq!(h.written(), [(1, Column::Idea)]);
+        assert_eq!(h.track().column, Column::Idea);
+        // 書き直したあとは、同じ値をもう一度取得しても何も書かない。
+        let rev = h.service.rev();
+        h.sync();
+        assert_eq!(h.service.rev(), rev);
+        assert_eq!(h.written().len(), 1);
+    }
 }
 
+/// GitHub の Done は書き直さない。Done にするのは Issue の close などの事実で、作業の取得から来る。
 #[test]
-fn an_item_seen_for_the_first_time_does_not_override_a_newer_track() {
+fn a_github_done_is_left_for_the_close_to_decide() {
     let h = harness();
     h.add_track(&[1]);
-    h.move_on_github(1, Column::Done, T0 - 1);
+    h.move_on_github(1, Column::Todo, T0);
+    h.service.fetch_boards().unwrap();
+    h.move_on_github(1, Column::Done, T0 + 1);
     h.service.fetch_boards().unwrap();
     assert_eq!(h.track().column, Column::Todo);
+    assert!(h.pending().is_empty());
 }
 
+/// 初めて見た項目は覚えるだけで、書き直さない。Deck の記録を作り直しても、GitHub に残る列
+/// （復旧の手がかり）を上書きしない。その後 GitHub で変われば書き直す。
 #[test]
-fn a_status_that_becomes_readable_is_imported_only_when_newer_than_the_track() {
+fn an_item_seen_for_the_first_time_is_only_remembered() {
     let h = harness();
-    h.add_track(&[1]);
-    // 前は読めなかった Status（日本語の名前を知らなかったときなど）。
+    h.add_track_in(Column::Idea, &[1, 2]);
+    h.move_on_github(1, Column::Preview, T0);
     h.board
         .state
         .lock()
         .unwrap()
-        .put(&github_board(), &item(1), None, T0 - 50);
-    h.service.fetch_boards().unwrap();
-    // 同じ Status が読めるようになっても、Track より古い変化なら取り込まない。
-    h.move_on_github(1, Column::Idea, T0 - 50);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Todo);
+        .put(&github_board(), &item(2), None, T0);
+    h.sync();
+    h.sync();
     assert!(h.written().is_empty());
-    // その後 GitHub で変えれば取り込む。
-    h.set_time(T0 + 100);
-    h.move_on_github(1, Column::InProgress, T0 + 90);
-    h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::InProgress);
+    assert_eq!(h.track().column, Column::Idea);
+    h.move_on_github(1, Column::Todo, T0 + 10);
+    h.sync();
+    h.sync();
+    assert_eq!(h.written(), [(1, Column::Idea)]);
 }
 
 #[test]
@@ -355,7 +368,7 @@ fn deck_wins_while_a_move_is_pending() {
     h.service.fetch_boards().unwrap();
     h.move_in_deck(Column::Preview);
     h.set_time(T0 + 10);
-    h.move_on_github(1, Column::Done, T0 + 5);
+    h.move_on_github(1, Column::Idea, T0 + 5);
     h.service.fetch_boards().unwrap();
     assert_eq!(h.track().column, Column::Preview);
     h.sync();
@@ -374,53 +387,116 @@ fn give_up(h: &Harness) {
     assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
 }
 
+/// 諦めた待ちは、GitHub がもう同じ列なら消し、違えば1日おいて積み直す。
 #[test]
-fn after_giving_up_only_newer_github_changes_are_imported() {
+fn a_given_up_move_is_queued_again_a_day_later() {
     let h = harness();
     h.add_track(&[1]);
     h.move_on_github(1, Column::Todo, T0 - 100);
     h.service.fetch_boards().unwrap();
     h.move_in_deck(Column::Preview);
     give_up(&h);
-    h.set_time(T0 + 100_000);
+    let given_up = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600 + 3_600;
+    h.set_time(given_up);
+    h.service.fetch_boards().unwrap();
     h.service.send_board_moves().unwrap();
     assert!(h.written().is_empty());
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
     assert!(h.source().message.unwrap().contains("再試行をやめた"));
-    // Deck の変更より古い GitHub の変更は取り込まない。
-    h.move_on_github(1, Column::Idea, T0 - 1);
-    h.service.fetch_boards().unwrap();
+    // GitHub の値は取り込まない。
     assert_eq!(h.track().column, Column::Preview);
-    // 同じ秒なら GitHub を採り、諦めた待ちは消す。
-    h.move_on_github(1, Column::Done, T0);
+
+    // 最後の失敗（`given_up` の1時間前）から1日たつまでは積み直さない。
+    h.set_time(given_up + 82_799);
     h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Done);
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+    h.set_time(given_up + 82_800);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::Preview)]);
     assert!(h.pending().is_empty());
     assert_eq!(h.source().message, None);
 }
 
 #[test]
-fn the_newest_change_wins_and_the_other_items_are_rewritten() {
+fn a_given_up_move_is_dropped_when_there_is_nothing_left_to_write() {
+    // GitHub がもう同じ列、GitHub が Done、Track をアーカイブした。
+    for case in 0..3 {
+        let h = harness();
+        h.add_track(&[1]);
+        h.move_in_deck(Column::Preview);
+        give_up(&h);
+        match case {
+            0 => h.move_on_github(1, Column::Preview, T0),
+            1 => h.move_on_github(1, Column::Done, T0),
+            _ => {
+                h.move_on_github(1, Column::Todo, T0);
+                let mut track = h.track();
+                track.archived_at = Some(at(T0));
+                let mut inner = lock(&h.service.inner);
+                h.service
+                    .record(&mut inner, at(T0), DeckEvent::TrackUpdated(track))
+                    .unwrap();
+            }
+        }
+        h.service.fetch_boards().unwrap();
+        assert!(h.pending().is_empty(), "{case}");
+        assert_eq!(h.source().message, None, "{case}");
+    }
+}
+
+#[test]
+fn every_linked_item_on_the_board_is_rewritten_to_the_track_column() {
     let h = harness();
     h.add_track(&[1, 2, 3]);
     for number in [1, 2] {
-        h.move_on_github(number, Column::Todo, T0 - 100);
+        h.move_on_github(number, Column::Todo, T0);
     }
     h.service.fetch_boards().unwrap();
-    h.set_time(T0 + 100);
     h.move_on_github(1, Column::InProgress, T0 + 10);
-    h.move_on_github(2, Column::Preview, T0 + 20);
+    h.move_on_github(2, Column::Todo, T0 + 20);
     h.service.fetch_boards().unwrap();
-    assert_eq!(h.track().column, Column::Preview);
-    // Project に入っていない 3 は足さない。
+    assert_eq!(h.track().column, Column::Todo);
+    // Project に入っていない 3 は足さない（足すのは看板の整理）。同じ列の 2 は書かない。
     assert_eq!(h.pending(), [(1, 0)]);
     h.sync();
-    assert_eq!(h.written(), [(1, Column::Preview)]);
-    assert_eq!(h.track().column, Column::Preview);
+    assert_eq!(h.written(), [(1, Column::Todo)]);
+}
+
+/// GitHub で Status を Todo にしてから見つけた Issue も、Deck では Idea で始まる（#299）。
+#[test]
+fn a_new_issue_already_in_todo_on_github_starts_as_an_idea() {
+    let work = WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "外で Todo にされた Issue".into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![Tag("採用".into())],
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    h.move_on_github(1, Column::Todo, T0);
+    h.sync();
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    // 初めて見た Status は書き直さない（上の `an_item_seen_for_the_first_time_is_only_remembered`）。
+    assert!(h.written().is_empty());
 }
 
 #[test]
 fn a_changed_pull_request_refetches_works_at_most_once_a_minute() {
     let work = WorkSummary {
+        outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -436,6 +512,7 @@ fn a_changed_pull_request_refetches_works_at_most_once_a_minute() {
             state: PrState::Open,
             head_sha: Some("abc".into()),
             ci: None,
+            origin: None,
         }),
         updated_at: Some(at(T0)),
     };
@@ -490,26 +567,26 @@ fn writes_are_held_in_the_outbox_while_disabled() {
 }
 
 #[test]
-fn imports_continue_without_rewriting_other_items_while_disabled() {
+fn nothing_is_imported_or_rewritten_while_disabled() {
     let mut h = read_only();
     h.add_track(&[1, 2]);
-    for number in [1, 2] {
-        h.move_on_github(number, Column::Todo, T0 - 100);
-    }
-    h.sync();
     h.set_time(T0 + 100);
     h.move_on_github(2, Column::Preview, T0 + 20);
     h.sync();
-    assert_eq!(h.track().column, Column::Preview);
+    assert_eq!(h.track().column, Column::Todo);
     assert!(h.pending().is_empty());
     assert!(h.written().is_empty());
     assert_eq!(h.source().state, FetchState::Ok);
     assert_eq!(h.source().held_writes, Some(0));
-    // 有効にしたあとも、止めている間に取得した値は変化とみなさず、書き直さない。
+    // 有効にしたあとも、止めている間に見た値は変化とみなさず、書き直さない。その後の変化は書き直す。
     h.service.github_projects_write = true;
     h.sync();
     h.sync();
     assert!(h.written().is_empty());
+    h.move_on_github(2, Column::InProgress, T0 + 30);
+    h.sync();
+    h.sync();
+    assert_eq!(h.written(), [(2, Column::Todo)]);
 }
 
 #[test]
@@ -527,6 +604,8 @@ fn read_failures_are_shown_while_writes_are_disabled() {
 #[test]
 fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet() {
     let work = |issue: u32, column: Column| WorkSummary {
+        outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -564,10 +643,12 @@ fn closing_issues_moves_the_track_to_done_and_writes_only_what_is_not_done_yet()
     assert_eq!(h.track().column, Column::Done);
 }
 
-/// 「採用」ラベルの Issue は Todo になり、看板にない Issue は看板に足す。書き込みを止めていれば何もしない。
+/// 「採用」ラベルの Issue も Todo にはせず、看板にない Issue は看板に足す。書き込みを止めていれば何もしない。
 #[test]
 fn triage_adds_missing_issues_without_promoting_them() {
     let work = |issue: u32, labels: &[&str]| WorkSummary {
+        outside_author: None,
+        triage: None,
         work: WorkRef {
             project: ProjectId("deck".into()),
             repo: repo(),
@@ -613,11 +694,457 @@ fn triage_adds_missing_issues_without_promoting_them() {
             .map(|t| t.column)
     };
     assert_eq!(column_of(1), Some(Column::Idea), "候補から上げるのは利用者");
-    assert_eq!(column_of(3), Some(Column::Idea), "見送りは看板に足さない");
+    // 見送りの Issue からは Track を作らず（#163）、看板にも足さない。
+    assert_eq!(column_of(3), None);
 
     // 同じ状態では、次の回に何もしない。
     h.sync();
     h.service.triage_board().unwrap();
     h.service.send_board_moves().unwrap();
     assert_eq!(h.written().len(), 1);
+}
+
+/// 看板に足す書き込みを諦めても、1日おいて足し直す（#299 で見つけた穴）。
+#[test]
+fn triage_tries_again_a_day_after_giving_up() {
+    let work = WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "#1".into(),
+        column: Column::Idea,
+        priority: None,
+        tags: Vec::new(),
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    // 看板の取得を成功させるため、ほかの項目を1つ置く。
+    h.move_on_github(9, Column::Idea, T0);
+    h.sync();
+    h.service.triage_board().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    give_up(&h);
+    let given_up = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600 + 3_600;
+    h.set_time(given_up);
+    h.service.fetch_boards().unwrap();
+    h.service.triage_board().unwrap();
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+    h.set_time(given_up + 86_400);
+    h.service.fetch_boards().unwrap();
+    h.service.triage_board().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.written(), [(1, Column::Idea)]);
+}
+
+/// 看板に足す待ちを諦めたあと、その Issue を見送りにしたら、待ちを消す。
+#[test]
+fn triage_drops_a_given_up_add_that_is_no_longer_wanted() {
+    let work = |tags: Vec<Tag>| WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "#1".into(),
+        column: Column::Idea,
+        priority: None,
+        tags,
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work(Vec::new())]);
+    h.service.poll_works().unwrap();
+    h.move_on_github(9, Column::Idea, T0);
+    h.sync();
+    h.service.triage_board().unwrap();
+    give_up(&h);
+    {
+        let mut inner = lock(&h.service.inner);
+        let declined = DeckEvent::WorkUpdated(work(vec![Tag("見送り".into())]));
+        h.service.record(&mut inner, at(T0), declined).unwrap();
+    }
+    h.set_time(T0 + 30 * 86_400);
+    h.service.fetch_boards().unwrap();
+    h.service.triage_board().unwrap();
+    assert!(h.pending().is_empty());
+}
+
+/// Track の列、GitHub の列、項目の番号と見た所。
+type Drift = (Column, Column, Vec<(u32, BoardDriftSource)>);
+
+fn drift(h: &Harness) -> Vec<Drift> {
+    h.service
+        .board_drift()
+        .unwrap()
+        .drifts
+        .into_iter()
+        .map(|d| {
+            let items = d
+                .items
+                .iter()
+                .map(|i| (i.item.number().0, i.source))
+                .collect();
+            (d.column, d.github, items)
+        })
+        .collect()
+}
+
+/// 復旧の一覧には、Status と採用のラベルのずれが出る。選んで Track を動かすと消える（#299）。
+#[test]
+fn the_drift_lists_the_status_and_the_adopted_label_until_taken() {
+    let work = WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(1),
+        },
+        title: "作り直す前に採用した Issue".into(),
+        column: Column::Todo,
+        priority: None,
+        tags: vec![Tag("採用".into())],
+        pr: None,
+        updated_at: Some(at(T0)),
+    };
+    let h = harness_with(vec![work]);
+    h.service.poll_works().unwrap();
+    assert_eq!(h.service.board_drift().unwrap().checked_at, None);
+    h.move_on_github(1, Column::Todo, T0);
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    let list = h.service.board_drift().unwrap();
+    assert_eq!(list.checked_at, Some(at(T0)));
+    assert_eq!(list.drifts[0].title, "作り直す前に採用した Issue");
+    assert_eq!(
+        drift(&h),
+        [(
+            Column::Idea,
+            Column::Todo,
+            vec![
+                (1, BoardDriftSource::Status),
+                (1, BoardDriftSource::AdoptedLabel)
+            ]
+        )]
+    );
+
+    let track = h.track().id;
+    h.service
+        .update_track(
+            &track,
+            UpdateTrackRequest {
+                title: None,
+                column: Some(Column::Todo),
+                priority: None,
+                clear_priority: false,
+                tags: None,
+                idempotency_key: IdempotencyKey("take".into()),
+                clear_model: false,
+                model: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    assert!(drift(&h).is_empty());
+}
+
+/// 項目ごとに違う列を示せば列ごとに分けて出す。GitHub の Done は出さない。
+#[test]
+fn the_drift_splits_columns_and_leaves_out_done() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1, 2, 3, 4]);
+    h.move_on_github(1, Column::Done, T0);
+    h.move_on_github(2, Column::Preview, T0);
+    h.move_on_github(3, Column::Todo, T0);
+    h.move_on_github(4, Column::Idea, T0);
+    h.sync();
+    assert_eq!(
+        drift(&h),
+        [
+            (
+                Column::Idea,
+                Column::Todo,
+                vec![(3, BoardDriftSource::Status)]
+            ),
+            (
+                Column::Idea,
+                Column::Preview,
+                vec![(2, BoardDriftSource::Status)]
+            ),
+        ]
+    );
+}
+
+/// Deck の書き込みを送り終えていない項目は、GitHub がまだ古い値なので出さない。
+#[test]
+fn the_drift_leaves_out_items_with_a_pending_write() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    assert_eq!(drift(&h).len(), 1);
+    h.move_in_deck(Column::Todo);
+    assert_eq!(h.pending(), [(1, 0)]);
+    assert!(drift(&h).is_empty());
+    h.service.send_board_moves().unwrap();
+    h.service.fetch_boards().unwrap();
+    assert!(drift(&h).is_empty());
+}
+
+/// 送るのを諦めた待ちがある項目も出さない。GitHub に残るのは、Deck が書けなかった古い値のため。
+#[test]
+fn the_drift_leaves_out_items_with_a_given_up_write() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    h.move_in_deck(Column::Todo);
+    give_up(&h);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.track().column, Column::Todo);
+    assert!(drift(&h).is_empty());
+}
+
+/// Done の Track は出さない。古い Status で、閉じた作業の Track を開き直さないため。
+#[test]
+fn the_drift_leaves_out_done_tracks() {
+    let h = harness();
+    h.add_track_in(Column::Done, &[1]);
+    h.move_on_github(1, Column::InProgress, T0);
+    h.sync();
+    assert!(drift(&h).is_empty());
+}
+
+/// しまった Track は出さない。
+#[test]
+fn the_drift_leaves_out_archived_tracks() {
+    let h = harness();
+    h.add_track_in(Column::Idea, &[1]);
+    h.move_on_github(1, Column::Preview, T0);
+    h.sync();
+    let mut track = h.track();
+    track.archived_at = Some(at(T0 + 1));
+    let mut inner = lock(&h.service.inner);
+    h.service
+        .record(&mut inner, at(T0 + 1), DeckEvent::TrackUpdated(track))
+        .unwrap();
+    drop(inner);
+    assert!(drift(&h).is_empty());
+}
+
+fn issue_work(number: u32, tags: &[&str]) -> WorkSummary {
+    WorkSummary {
+        outside_author: None,
+        triage: None,
+        work: WorkRef {
+            project: ProjectId("deck".into()),
+            repo: repo(),
+            issue: IssueNumber(number),
+        },
+        title: format!("Issue {number}"),
+        column: Column::Idea,
+        priority: None,
+        tags: tags.iter().map(|t| Tag((*t).into())).collect(),
+        pr: None,
+        updated_at: Some(at(T0)),
+    }
+}
+
+impl Harness {
+    fn move_track(&self, column: Column, key: &str) {
+        let track = self.track().id;
+        self.service
+            .update_track(
+                &track,
+                UpdateTrackRequest {
+                    title: None,
+                    column: Some(column),
+                    priority: None,
+                    clear_priority: false,
+                    tags: None,
+                    idempotency_key: IdempotencyKey(key.into()),
+                    clear_model: false,
+                    model: None,
+                },
+            )
+            .unwrap();
+    }
+
+    fn label_writes(&self) -> Vec<(u32, bool)> {
+        self.board
+            .state
+            .lock()
+            .unwrap()
+            .label_writes
+            .iter()
+            .map(|(item, label, present)| {
+                assert_eq!(label, "採用");
+                (item.number().0, *present)
+            })
+            .collect()
+    }
+}
+
+/// Deck で採用すると Issue に「採用」を付け、Idea へ戻すと外す。先へ進めても付け直さない。
+#[test]
+fn adopting_in_deck_puts_the_label_and_moving_back_takes_it_off() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    assert!(h.label_writes().is_empty());
+
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.written().contains(&(1, Column::Todo)));
+
+    h.move_track(Column::InProgress, "start");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true)]);
+
+    h.move_track(Column::Idea, "back");
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true), (1, false)]);
+    assert!(h.pending().is_empty());
+}
+
+/// もとから Idea の Track には触らない。GitHub で人が付けたラベルは、復旧の手がかりとして残る。
+#[test]
+fn an_idea_track_keeps_a_label_put_on_github() {
+    let h = harness_with(vec![issue_work(1, &["採用"])]);
+    h.board
+        .state
+        .lock()
+        .unwrap()
+        .labels
+        .push((item(1), "採用".into()));
+    h.service.poll_works().unwrap();
+    h.move_on_github(1, Column::Todo, T0);
+    h.sync();
+    // Status の書き直しも、題名の変更も、ラベルには触らない。
+    h.move_on_github(1, Column::InProgress, T0 + 1);
+    h.sync();
+    let track = h.track().id;
+    h.service
+        .update_track(
+            &track,
+            UpdateTrackRequest {
+                title: Some("新しい題名".into()),
+                column: None,
+                priority: None,
+                clear_priority: false,
+                tags: None,
+                idempotency_key: IdempotencyKey("title".into()),
+                clear_model: false,
+                model: None,
+            },
+        )
+        .unwrap();
+    h.sync();
+    assert_eq!(h.track().column, Column::Idea);
+    assert!(h.written().contains(&(1, Column::Idea)));
+    assert!(h.label_writes().is_empty());
+    assert_eq!(h.board.state.lock().unwrap().labels.len(), 1);
+}
+
+/// ラベルを書けなくても列は写し、ラベルだけを再試行する。PR には付けない。
+#[test]
+fn a_failed_label_write_still_moves_the_column_and_prs_get_none() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.board.state.lock().unwrap().pull_requests.push(item(9));
+    h.service.poll_works().unwrap();
+    h.sync();
+    let track = h.track().id;
+    h.service
+        .add_track_link(
+            &track,
+            TrackLinkRequest {
+                item: TrackItem::Pr(item(9)),
+                idempotency_key: IdempotencyKey("pr".into()),
+            },
+        )
+        .unwrap();
+    h.board.state.lock().unwrap().fail_labels = Some(SourceError::Failed("権限がない".into()));
+    h.move_track(Column::Todo, "adopt");
+    h.service.send_board_moves().unwrap();
+    assert!(h.written().contains(&(1, Column::Todo)));
+    assert!(h.written().contains(&(9, Column::Todo)));
+    assert_eq!(h.pending().len(), 2);
+    let message = h.source().message.unwrap();
+    assert!(message.contains("採用のラベル"), "{message}");
+
+    h.board.state.lock().unwrap().fail_labels = None;
+    h.set_time(T0 + 30);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.pending().is_empty());
+}
+
+/// 採用中の Track に足した Issue にも、採用のラベルを付ける（Deck の承認の写し）。
+#[test]
+fn an_issue_added_to_an_adopted_track_gets_the_label() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    h.move_track(Column::Todo, "adopt");
+    h.sync();
+    let track = h.track().id;
+    h.service
+        .add_track_link(
+            &track,
+            TrackLinkRequest {
+                item: TrackItem::Issue(item(5)),
+                idempotency_key: IdempotencyKey("link".into()),
+            },
+        )
+        .unwrap();
+    h.sync();
+    assert_eq!(h.label_writes(), [(1, true), (5, true)]);
+}
+
+#[test]
+fn the_label_follows_only_a_column_change_made_in_deck() {
+    use super::adopted_label;
+    assert_eq!(adopted_label(None, Column::Idea), None);
+    assert_eq!(adopted_label(Some(Column::Idea), Column::Idea), None);
+    assert_eq!(adopted_label(Some(Column::Todo), Column::Idea), Some(false));
+    assert_eq!(adopted_label(Some(Column::Done), Column::Idea), Some(false));
+    assert_eq!(adopted_label(Some(Column::Idea), Column::Todo), Some(true));
+    assert_eq!(
+        adopted_label(Some(Column::Todo), Column::Preview),
+        Some(true)
+    );
+    assert_eq!(adopted_label(Some(Column::Preview), Column::Done), None);
+}
+
+/// 採用のラベルを書く諦めた待ちは、GitHub がもう同じ列でも消さず、1日おいて積み直す。
+#[test]
+fn a_given_up_label_is_queued_again_even_when_the_column_matches() {
+    let h = harness_with(vec![issue_work(1, &[])]);
+    h.service.poll_works().unwrap();
+    h.sync();
+    h.move_track(Column::Todo, "adopt");
+    give_up(&h);
+    // 人が GitHub で同じ列にしても、ラベルはまだ書いていない。
+    h.move_on_github(1, Column::Todo, T0);
+    let given_up = T0 + i64::from(OUTBOX_MAX_ATTEMPTS) * 3_600 + 3_600;
+    h.set_time(given_up);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.pending(), [(1, OUTBOX_MAX_ATTEMPTS)]);
+    h.set_time(given_up + 82_800);
+    h.service.fetch_boards().unwrap();
+    assert_eq!(h.pending(), [(1, 0)]);
+    h.service.send_board_moves().unwrap();
+    assert_eq!(h.label_writes(), [(1, true)]);
+    assert!(h.pending().is_empty());
 }

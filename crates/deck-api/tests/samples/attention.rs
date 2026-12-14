@@ -106,7 +106,30 @@ pub fn cases() -> Vec<Case> {
         case("attention_item_decision", decision_attention()),
         case("attention_item_editable_permission", editable_permission()),
         case("attention_item_auto_approved", auto_approved()),
+        case("attention_item_incomplete_packet", incomplete_packet()),
         case("attention_stats", stats()),
+        case(
+            "measurement_contract",
+            MeasurementContract {
+                metric: "p95 の応答時間（ms）".into(),
+                direction: MetricDirection::LowerIsBetter,
+                baseline: 120.0,
+                target: 100.0,
+                noise_floor: 5.0,
+                seeds: 3,
+                held_out: Some("本番の1日分の要求を取り置き".into()),
+                forbidden: vec!["計測のスクリプトを書き換えない".into()],
+                rule: AcceptRule::Both,
+            },
+        ),
+        case(
+            "reversal_plan_windowed",
+            ReversalPlan {
+                reversibility: Reversibility::Windowed,
+                how: Some("deckctl で前の版に入口を戻す（古い版は残してある）".into()),
+                until: Some(at("2026-12-08T09:30:00Z")),
+            },
+        ),
         case(
             "resolved_attention_list",
             ResolvedAttentionList {
@@ -122,6 +145,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<AnswerRequest>(),
         schema::<ResolvedAttentionList>(),
         schema::<AttentionStats>(),
+        schema::<ReversalPlan>(),
+        schema::<MeasurementContract>(),
     ]
 }
 
@@ -233,7 +258,54 @@ fn stats() -> AttentionStats {
             empty(AttentionKind::ReviewRequest),
             empty(AttentionKind::Blocked),
         ],
+        packets: PacketStats {
+            checked: 4,
+            incomplete: 1,
+            incomplete_percent: Some(25),
+            gaps: vec![
+                PacketGapCount {
+                    gap: PacketGap::Options,
+                    count: 0,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Recommendation,
+                    count: 1,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Premise,
+                    count: 1,
+                },
+                PacketGapCount {
+                    gap: PacketGap::Deadline,
+                    count: 0,
+                },
+            ],
+        },
+        budget: Some(AttentionBudget {
+            open: 2,
+            oldest_open_at: Some(at("2026-12-01T08:00:00Z")),
+            oldest_wait_secs: Some(5400),
+            answered_today: 7,
+            day_start: at("2026-11-30T15:00:00Z"),
+        }),
     }
+}
+
+/// bot が出した、推しと前提が欠けた判断待ち（#226 の材料不足の印）。
+fn incomplete_packet() -> AttentionItem {
+    let mut item = decision_attention();
+    item.id = AttentionId("dot-ask:project-deck:20261201T092000Z".into());
+    item.status = AttentionStatus::Open;
+    item.answer = None;
+    item.resolved_at = None;
+    item.recommended = None;
+    item.premise = None;
+    if let Some(display) = item.display.as_mut() {
+        display.recommendation = None;
+        display.answer_summary = None;
+        display.missing = vec![PacketGap::Recommendation, PacketGap::Premise];
+    }
+    item
 }
 
 /// 入力を直して許可できる権限の確認と、許可すると起きること。
@@ -266,6 +338,7 @@ fn editable_permission() -> AttentionItem {
             }],
             more_diffs: None,
         }),
+        missing: Vec::new(),
     });
     item
 }

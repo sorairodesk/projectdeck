@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    AttentionId, BlockId, IdempotencyKey, RiskTier, SessionId, Timestamp, Truncation, WorkRef,
+    AttentionId, BlockId, IdempotencyKey, ReversalPlan, RiskTier, SessionId, Timestamp, Truncation,
+    WorkRef,
 };
 
 #[typeshare]
@@ -39,7 +40,7 @@ pub const PERMISSION_WAIT_SECS: i64 = 600;
 ///
 /// - `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。
 ///   期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は
-///   まだ出さない。
+///   一覧の期限の札で「期限切れ」と出す。
 /// - `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ
 ///   使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う
 ///   （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。
@@ -213,7 +214,9 @@ pub struct AttentionItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution: Option<AttentionResolution>,
     /// 操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。
-    /// ほかの判断待ちと、欄がない前の版の判断待ちは省く。
+    /// dot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を
+    /// 入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の
+    /// 判断待ちは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub risk: Option<RiskTier>,
     /// リスクの段階の設定（`risk_policy`）で、Deck が利用者に聞かずに答えた権限の確認なら `true`。
@@ -221,6 +224,12 @@ pub struct AttentionItem {
     /// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_policy: Option<bool>,
+    /// やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、
+    /// 頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」
+    /// として入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、
+    /// 欄がない前の版の判断待ちは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<ReversalPlan>,
     /// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<AttentionDisplay>,
@@ -250,7 +259,7 @@ impl AttentionItem {
     }
 
     /// 開いたまま期限を過ぎているか（`hold` の判断待ちは、期限を過ぎても閉じずにこうなる）。API の
-    /// 受け手が `deadline` から計算するためのもので、画面（deck-web）はまだ出さない。
+    /// 受け手が `deadline` から計算する（画面（deck-web）は一覧の期限の札で「期限切れ」と出す）。
     pub fn is_overdue(&self, now: Timestamp) -> bool {
         self.status == AttentionStatus::Open
             && self.deadline.is_some_and(|deadline| deadline <= now)
@@ -292,6 +301,44 @@ pub struct AttentionDisplay {
     /// 入力から読み取れた分だけをサービスが入れる。読み取れなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<ActionImpact>,
+    /// 判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、
+    /// 開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<PacketGap>,
+}
+
+/// 判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PacketGap {
+    /// 選ぶ判断なのに、選択肢が2つ未満。
+    Options,
+    /// 選択肢はあるが、推す選択肢がない。
+    Recommendation,
+    /// 前提（決める根拠になる事実や状態）がない。
+    Premise,
+    /// やり直せない判断なのに、期限がない。
+    Deadline,
+}
+
+impl PacketGap {
+    pub const ALL: [PacketGap; 4] = [
+        PacketGap::Options,
+        PacketGap::Recommendation,
+        PacketGap::Premise,
+        PacketGap::Deadline,
+    ];
+
+    /// 画面とログに出す名前（「推しなし」など）。
+    pub fn label(self) -> &'static str {
+        match self {
+            PacketGap::Options => "選択肢が2つ未満",
+            PacketGap::Recommendation => "推しなし",
+            PacketGap::Premise => "前提なし",
+            PacketGap::Deadline => "期限なし",
+        }
+    }
 }
 
 /// 許可すると起きること。権限の確認の入力からサービスが読み取る。どの欄も、分からなければ空。
@@ -397,6 +444,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }

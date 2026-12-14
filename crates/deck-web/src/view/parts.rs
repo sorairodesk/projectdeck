@@ -50,6 +50,8 @@ pub fn Notice(
 /// まだ値がないときの「読み込み中…」。
 #[component]
 pub fn Loading() -> impl IntoView {
+    // 出ている間は、画面の表示時間の測り（#243）が「まだそろっていない」とみなす。
+    crate::view::perf::loading_shown();
     view! { <p class="weak">"読み込み中…"</p> }
 }
 
@@ -115,7 +117,8 @@ pub enum IconSize {
     Large,
 }
 
-/// 企画のアイコン。画像がない企画と、省通信で画像を取らないときは、名前の1文字目を出す。
+/// 企画のアイコン。画像がない企画、省通信で画像を取らないとき、画像を読めなかったときは、
+/// 名前の1文字目を出す（読めないと壊れた画像の印が出て、畳んだ左の欄で企画を見分けられない。#364）。
 #[component]
 pub fn ProjectIcon(
     name: String,
@@ -123,6 +126,8 @@ pub fn ProjectIcon(
     size: IconSize,
     show_image: Memo<bool>,
 ) -> impl IntoView {
+    // 画像を読めなかった。同じアドレスは読み直さず、この欄が残るあいだは文字にしておく。
+    let broken = RwSignal::new(false);
     let letter: String = name.chars().next().map(String::from).unwrap_or_default();
     let class = match size {
         IconSize::Small => "icon icon-sm",
@@ -133,8 +138,8 @@ pub fn ProjectIcon(
     };
     match url {
         Some(src) => view! {
-            <Show when=move || show_image.get() fallback=fallback.clone()>
-                <img class=class src=src.clone() alt="" />
+            <Show when=move || show_image.get() && !broken.get() fallback=fallback.clone()>
+                <img class=class src=src.clone() alt="" on:error=move |_| broken.set(true) />
             </Show>
         }
         .into_any(),

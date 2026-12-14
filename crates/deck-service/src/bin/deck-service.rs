@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use deck_agent::otel::TraceExport;
 use deck_agent::{
     AgentCheck, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, DEFAULT_AGENT_CHECK_TIMEOUT,
     ProcessCliLauncher, ProcessPool, run_agent_check,
@@ -30,9 +31,10 @@ use deck_agent::{
 use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
-    DiffPlaces, DuetGateway, FileConfig, HostMonitor, MergeQueue, PROXY_V1_FEATURE, Service, Shell,
-    SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity, Workspaces, cloud_router,
-    examine_config, has_refusal, mcp_router, router_with_web, spawn_background,
+    DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue,
+    PROXY_V1_FEATURE, Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity,
+    Workspaces, check_harnesses, cloud_router, examine_config, has_refusal, mcp_router,
+    router_with_web, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -84,6 +86,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     // 引数を設定のファイルの名前として読み、読めずに 0 以外で終わる（送らせない側に倒れる）。
     if args.len() == 1 && args[0] == "--features" {
         println!("{PROXY_V1_FEATURE}");
+        println!("{HARNESS_FEATURE}");
+        return Ok(());
+    }
+    // deckctl agent-sync が、書き出した commit のハーネス（`harnesses/*/harness.json`）を確かめる（#296）。
+    // 名前だけを出し、中身とパスは出さない。
+    if args.len() == 2 && args[0] == "--harness-check" {
+        let names = check_harnesses(Path::new(&args[1]))?;
+        println!("{}", names.join(" "));
         return Ok(());
     }
     if args.len() == 2 && args[0] == "--agent-check" {
@@ -98,6 +108,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err(USAGE.into());
     };
     let config = FileConfig::load(Path::new(path))?;
+    // Claude の利用枠の金額の単価（設定の隣の claude-prices.json）。読めなければ、確かめるときは断り、
+    // 起動するときは組み込みの単価で数える（金額の目安のために止めない）。
+    let claude_prices = match deck_service::load_claude_prices(Path::new(path)) {
+        Ok(prices) => prices,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!("deck-service: {error}（組み込みの単価で数える）");
+            Vec::new()
+        }
+    };
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -226,6 +246,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mcp_base = format!("http://{}", mcp.local_addr()?);
     let mcp_url = format!("{mcp_base}/mcp");
     let dots = config.dot_settings(Path::new(&home), Some(mcp_url));
+    // Claude Code 自身のトレース（#524）も、このPCの中だけで受ける。鍵の秘密は起動ごとに作る。
+    let traces = if deck_service::agent_traces_enabled(Path::new(path)) {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let export = TraceExport {
+            endpoint: format!(
+                "http://{}{}",
+                listener.local_addr()?,
+                deck_agent::otel::TRACES_PATH
+            ),
+            secret: deck_service::new_trace_secret()?,
+        };
+        Some((listener, export))
+    } else {
+        None
+    };
+    let mut launcher = ProcessCliLauncher::default();
+    if let Some((_, export)) = &traces {
+        launcher = launcher.with_trace_export(export.clone());
+    }
 
     let boards = projects
         .iter()
@@ -241,7 +280,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
-            ClaudeRuntime::new(ProcessCliLauncher::default(), host.clone()),
+            ClaudeRuntime::new(launcher, host.clone()),
             config.pool_limits(),
             host.clone(),
         )),
@@ -331,7 +370,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             identity.allowed_logins.len()
         );
     }
-    service.enable_host_monitor(HostMonitor::system(config.pool_limits().max_live_processes))?;
+    service.enable_host_monitor(
+        HostMonitor::system(config.pool_limits().max_live_processes)
+            .with_claude_prices(claude_prices),
+    )?;
+    // 作業セッションに渡す AI の構成（docs/agent-config.md）。
+    service.enable_agent_plugins(config.agent_plugins())?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {
         settings: config.fix_loop_settings(),
@@ -381,6 +425,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             slack.check_every(),
         ))?;
     }
+    // 判断待ちの通知。画面で変えた値は notifications.json に残し、設定ファイルの ntfy に重ねる（#355）。
+    let notifications = Arc::new(deck_service::Notifications::load(
+        config.ntfy(),
+        settings.data_dir.join("notifications.json"),
+    )?);
+    service.enable_notifications(notifications.clone())?;
+    // おやすみモード（#412）。ON・OFF と終わる時刻を overnight.json に残す。
+    service.load_overnight(settings.data_dir.join("overnight.json"))?;
     let mut background = Vec::new();
     if !standby {
         background = spawn_background(service.clone(), config.intervals());
@@ -388,10 +440,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         if let Some(workspaces) = cleaner {
             background.push(spawn_cleanup(service.clone(), workspaces));
         }
-        if let Some(settings) = config.ntfy() {
-            let ntfy = Arc::new(deck_service::Ntfy::new(settings));
-            background.push(deck_service::spawn_push(service.clone(), ntfy));
-        }
+        background.push(deck_service::spawn_push(service.clone(), notifications));
+        background.push(spawn_overnight_tick(service.clone()));
         if config.slack.is_some() {
             background.push(spawn_slack_tick(service.clone()));
         }
@@ -404,6 +454,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut servers = JoinSet::new();
     let mcp_app = mcp_router(service.clone());
     servers.spawn(async move { axum::serve(mcp, mcp_app).await });
+    if let Some((listener, export)) = traces {
+        let receiver = deck_service::TraceReceiver::new(service.clone(), export.secret);
+        let trace_app = deck_service::trace_router(receiver);
+        servers.spawn(async move { axum::serve(listener, trace_app).await });
+    }
     if let Some(cloud) = cloud {
         println!(
             "deck-service: クラウドの MCP: http://{}{}",
@@ -492,6 +547,30 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
                 tokio::task::spawn_blocking(move || service.cloud_board_tick()).await
             {
                 eprintln!("deck-service: 掲示板の見回りが止まった: {error}");
+            }
+        }
+    })
+}
+
+/// おやすみモード（#412）の夜が終わったかを見る間隔。
+const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
+
+/// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。期限の近い判断待ちの知らせ
+/// （#268）と、週に1回の費用の見張り（#229 の③）も、同じ1分ごとに見る。
+fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(OVERNIGHT_TICK);
+        loop {
+            tick.tick().await;
+            let service = service.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || {
+                service.overnight_tick();
+                service.remind_deadlines();
+                service.cost_watch_tick();
+            })
+            .await
+            {
+                eprintln!("deck-service: おやすみモードの見回りが止まった: {error}");
             }
         }
     })

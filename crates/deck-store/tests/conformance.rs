@@ -61,6 +61,8 @@ fn session(id: &str, ownership: Ownership) -> AgentSession {
         usage: None,
         context_tokens: None,
         last_message_preview: None,
+        started_at: None,
+        restart_handling: None,
     }
 }
 
@@ -143,6 +145,7 @@ fn attention(id: &str) -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     }
 }
@@ -227,6 +230,23 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     };
     let work = |title: &str| {
         DeckEvent::WorkUpdated(WorkSummary {
+            outside_author: Some("someone".into()),
+            // 精査と保留も往復する（#163）。
+            triage: Some(IdeaTriage {
+                review: Some(IdeaReview {
+                    recommend: IdeaRecommendation::Hold,
+                    text_markdown: "良い点：速い。".into(),
+                    by: Some("muse".into()),
+                    at: at(5),
+                    url: "c1".into(),
+                }),
+                hold: Some(IdeaHold {
+                    until: at(500),
+                    reason: None,
+                    at: at(6),
+                    url: "c2".into(),
+                }),
+            }),
             work: work_ref(),
             title: title.into(),
             column: Column::Preview,
@@ -238,6 +258,11 @@ fn batches() -> Vec<Vec<DeckEvent>> {
                 state: PrState::Draft,
                 head_sha: None,
                 ci: None,
+                origin: Some(PrOrigin {
+                    author: "sorairodesk".into(),
+                    head_branch: "feature/b".into(),
+                    cross_repository: false,
+                }),
             }),
             updated_at: Some(at(1)),
         })
@@ -323,6 +348,11 @@ fn batches() -> Vec<Vec<DeckEvent>> {
     timed.replaces = Some(AttentionId("answer-0".into()));
     timed.risk = Some(deck_api::RiskTier::ReversibleWrite);
     timed.by_policy = Some(true);
+    timed.reversal = Some(deck_api::ReversalPlan {
+        reversibility: deck_api::Reversibility::Windowed,
+        how: Some("git revert で戻す".into()),
+        until: Some(at(9)),
+    });
     resolutions.push(DeckEvent::AttentionOpened(timed));
     resolutions.push(DeckEvent::AttentionResolved(AttentionResolved {
         id: AttentionId("timed".into()),
@@ -638,6 +668,10 @@ fn assert_timed(store: &dyn DeckStore) {
     );
     assert_eq!(timed.risk, Some(deck_api::RiskTier::ReversibleWrite));
     assert_eq!(timed.by_policy, Some(true));
+    let reversal = timed.reversal.expect("戻し方が残らない");
+    assert_eq!(reversal.reversibility, deck_api::Reversibility::Windowed);
+    assert_eq!(reversal.how.as_deref(), Some("git revert で戻す"));
+    assert_eq!(reversal.until, Some(at(9)));
 }
 
 #[test]
@@ -647,6 +681,11 @@ fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
     let mut open = attention("open");
     open.on_timeout = deck_api::TimeoutDefault::Proceed;
     open.risk = Some(deck_api::RiskTier::Read);
+    open.reversal = Some(deck_api::ReversalPlan {
+        reversibility: deck_api::Reversibility::Instant,
+        how: None,
+        until: None,
+    });
     let mut closed = attention("closed");
     closed.on_timeout = deck_api::TimeoutDefault::Cancel;
     let mut expired = resolve("closed", None);
@@ -667,7 +706,8 @@ fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
     // 後の版が足した値を書いたものとして、知らない値に書き換える。
     let c = rusqlite::Connection::open(dir.path().join("deck.sqlite3")).unwrap();
     c.execute(
-        "UPDATE attention SET on_timeout = 'later_default', risk = 'later_tier'",
+        "UPDATE attention SET on_timeout = 'later_default', risk = 'later_tier',
+             reversibility = 'later_kind'",
         [],
     )
     .unwrap();
@@ -686,6 +726,7 @@ fn unknown_timeout_and_resolution_values_do_not_break_the_state() {
         .unwrap();
     assert_eq!(open.on_timeout, deck_api::TimeoutDefault::Hold);
     assert_eq!(open.risk, None);
+    assert_eq!(open.reversal, None);
     let closed = store.attention(&AttentionId("closed".into())).unwrap();
     assert_eq!(closed.on_timeout, deck_api::TimeoutDefault::Hold);
     assert_eq!(closed.status, AttentionStatus::Answered);
@@ -992,6 +1033,7 @@ fn observe_changes_only_the_current_observation() {
     assert_eq!(state.rev, Rev(1));
     let mut expected = session("s", owned.clone());
     expected.observed = Some(observation.clone());
+    expected.started_at = Some(at(0));
     assert_eq!(state.sessions, vec![expected]);
     assert_eq!(events(&store, 0, 10), before, "出来事の記録は変わらない");
     assert_eq!(
@@ -1221,6 +1263,156 @@ fn session_moved_at_answers_as_of_a_version() {
 }
 
 #[test]
+fn a_binding_keeps_the_time_it_was_first_added() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<Timestamp>> {
+        let bind = |session: &str| WorkBinding {
+            target: BindingTarget::Track(TrackId("t".into())),
+            session: SessionId(session.into()),
+        };
+        let mut log = Vec::new();
+        let mut commit = |store: &mut dyn DeckStore, time, event| {
+            store.commit(at(time), vec![event]).unwrap();
+            let state = store.state().unwrap();
+            log.push(state.bound_at.get(&bind("a")).copied());
+            assert_eq!(state.bound_at.len(), state.bindings.len());
+        };
+        commit(store, 10, DeckEvent::BindingAdded(bind("a")));
+        // もう一度足しても、最初の時刻のまま。
+        commit(store, 20, DeckEvent::BindingAdded(bind("a")));
+        commit(store, 30, DeckEvent::BindingAdded(bind("b")));
+        // 外したら消え、足し直したら、その時刻になる。
+        commit(store, 40, DeckEvent::BindingRemoved(bind("a")));
+        commit(store, 50, DeckEvent::BindingAdded(bind("a")));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    assert_eq!(
+        log,
+        vec![Some(at(10)), Some(at(10)), Some(at(10)), None, Some(at(50))]
+    );
+}
+
+#[test]
+fn a_session_starts_at_its_first_version() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(String, Option<Timestamp>)> {
+        let mut a = session(
+            "a",
+            Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        );
+        // 渡した値は使わない。
+        a.started_at = Some(at(-5));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.state = SessionState::Working;
+        store
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        let b = session(
+            "b",
+            Ownership::External(ExternalSession {
+                source: ExternalSource::Hook,
+            }),
+        );
+        store
+            .commit(at(30), vec![DeckEvent::SessionUpdated(b)])
+            .unwrap();
+        let mut log: Vec<_> = store
+            .state()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| (s.id.0, s.started_at))
+            .collect();
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        log.extend(events.into_iter().filter_map(|e| match e.event {
+            DeckEvent::SessionUpdated(s) => Some((s.id.0, s.started_at)),
+            _ => None,
+        }));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    let started_at = |id: &str, time| (id.to_string(), Some(at(time)));
+    assert_eq!(
+        log,
+        vec![
+            started_at("a", 10),
+            started_at("b", 30),
+            started_at("a", 10),
+            started_at("a", 10),
+            started_at("b", 30),
+        ]
+    );
+    // 開き直しても同じ（出来事から先に読んでも）。ほかのプロセスが足したセッションも、覚えになければ探す。
+    drop(sqlite);
+    let external = || {
+        Ownership::External(ExternalSession {
+            source: ExternalSource::Hook,
+        })
+    };
+    let first_started = |store: &SqliteStore| {
+        let EventsSince::Events(events) = events(store, 0, 1) else {
+            panic!("続きを読めない");
+        };
+        match &events[0].event {
+            DeckEvent::SessionUpdated(s) => s.started_at,
+            other => panic!("セッションの出来事ではない: {other:?}"),
+        }
+    };
+    let mut reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(first_started(&reopened), Some(at(10)));
+    assert_eq!(
+        reopened.state().unwrap().sessions[0].started_at,
+        Some(at(10))
+    );
+    let mut other = SqliteStore::open(location(dir.path())).unwrap();
+    other
+        .commit(
+            at(40),
+            vec![DeckEvent::SessionUpdated(session("c", external()))],
+        )
+        .unwrap();
+    // 自分で初めて書いたセッションも同じ時刻になる。
+    reopened
+        .commit(
+            at(50),
+            vec![
+                DeckEvent::SessionUpdated(session("d", external())),
+                DeckEvent::SessionUpdated(session("d", external())),
+            ],
+        )
+        .unwrap();
+    let started: Vec<_> = reopened
+        .state()
+        .unwrap()
+        .sessions
+        .into_iter()
+        .map(|s| (s.id.0, s.started_at))
+        .collect();
+    assert_eq!(
+        started,
+        vec![
+            started_at("a", 10),
+            started_at("b", 30),
+            started_at("c", 40),
+            started_at("d", 50),
+        ]
+    );
+}
+
+#[test]
 fn timeline_rev_and_time_come_from_the_store() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = SqliteStore::open(location(dir.path())).unwrap();
@@ -1419,6 +1611,7 @@ fn board_outbox_matches_and_drops_stale_results() {
             board: board.clone(),
             item: item.clone(),
             column,
+            label: None,
         };
         store.put_board_item(&item(&two, &pr, None, 0)).unwrap();
         store
@@ -1561,4 +1754,234 @@ fn board_outbox_matches_and_drops_stale_results() {
         reopened.board_items().unwrap(),
         memory.board_items().unwrap()
     );
+}
+
+#[test]
+fn board_outbox_keeps_the_label_until_a_move_says_otherwise() {
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<bool>> {
+        let board = BoardRef::new("example", 2);
+        let issue = github(127);
+        let write =
+            |store: &mut dyn DeckStore, offset: i64, column: Column, label: Option<bool>| {
+                let moves = vec![BoardMove {
+                    board: board.clone(),
+                    item: issue.clone(),
+                    column,
+                    label,
+                }];
+                let write = StoreWrite {
+                    moves,
+                    ..StoreWrite::default()
+                };
+                store.write(at(offset), write).unwrap();
+                store.outbox().unwrap()[0].label
+            };
+        let mut log = Vec::new();
+        // 付ける待ちを、ラベルに触らない書き直しで積み直しても、付けるまま。
+        log.push(write(store, 1, Column::Todo, Some(true)));
+        log.push(write(store, 2, Column::Todo, None));
+        // 諦めた待ちからも引き継ぐ。
+        for _ in 0..OUTBOX_MAX_ATTEMPTS {
+            let entry = store.outbox().unwrap()[0].clone();
+            store.retry_outbox(&entry, at(3), "boom").unwrap();
+        }
+        log.push(write(store, 4, Column::Todo, None));
+        // 外す操作が来れば、外すに変わる。
+        log.push(write(store, 5, Column::Idea, Some(false)));
+        let entry = store.outbox().unwrap()[0].clone();
+        store.finish_outbox(&entry).unwrap();
+        // 送り終えたあとの待ちは引き継がない。
+        log.push(write(store, 6, Column::Idea, None));
+        log
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let from_sqlite = scenario(&mut sqlite);
+    assert_eq!(from_sqlite, scenario(&mut memory));
+    assert_eq!(
+        from_sqlite,
+        vec![Some(true), Some(true), Some(true), Some(false), None]
+    );
+    drop(sqlite);
+    let reopened = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(reopened.outbox().unwrap(), memory.outbox().unwrap());
+}
+
+fn handling(action: deck_api::RestartAction, reason: &str, time: i64) -> deck_api::RestartHandling {
+    deck_api::RestartHandling {
+        at: at(time),
+        action,
+        reason: reason.into(),
+    }
+}
+
+#[test]
+fn a_restart_handling_stays_until_a_newer_one_is_recorded() {
+    use deck_api::RestartAction;
+    fn scenario(store: &mut dyn DeckStore) -> Vec<Option<deck_api::RestartHandling>> {
+        let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.restart_handling = Some(handling(RestartAction::DotNotified, "dot に知らせた", 20));
+        store
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        // 扱いを渡さない版（ふつうの状態の変化）でも、前の扱いを持つ。
+        a.restart_handling = None;
+        a.state = SessionState::Working;
+        store
+            .commit(at(30), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        a.restart_handling = Some(handling(RestartAction::Resumed, "続きを頼んだ", 40));
+        store
+            .commit(at(40), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+        // 前に読んだ古い扱いを渡しても、巻き戻らない。
+        a.restart_handling = Some(handling(RestartAction::DotNotified, "dot に知らせた", 20));
+        store
+            .commit(at(50), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+        let mut log = vec![store.state().unwrap().sessions[0].restart_handling.clone()];
+        let EventsSince::Events(events) = events(store, 0, 100) else {
+            panic!("続きを読めない");
+        };
+        log.extend(events.into_iter().filter_map(|e| match e.event {
+            DeckEvent::SessionUpdated(s) => Some(s.restart_handling),
+            _ => None,
+        }));
+        log
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let log = scenario(&mut sqlite);
+    assert_eq!(log, scenario(&mut memory));
+    let notified = Some(handling(RestartAction::DotNotified, "dot に知らせた", 20));
+    let resumed = Some(handling(RestartAction::Resumed, "続きを頼んだ", 40));
+    assert_eq!(
+        log,
+        vec![
+            resumed.clone(),
+            None,
+            notified.clone(),
+            notified,
+            resumed.clone(),
+            resumed
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_restart_action_reads_as_no_handling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = SqliteStore::open(location(dir.path())).unwrap();
+    let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+    a.restart_handling = Some(handling(
+        deck_api::RestartAction::Left,
+        "何もしなかった",
+        10,
+    ));
+    store
+        .commit(at(10), vec![DeckEvent::SessionUpdated(a)])
+        .unwrap();
+    drop(store);
+    // 後の版が足した扱いを書いたものとして、知らない値に書き換える。
+    let c = rusqlite::Connection::open(dir.path().join("deck.sqlite3")).unwrap();
+    c.execute(
+        "UPDATE session_restart_handlings SET action = 'later_action'",
+        [],
+    )
+    .unwrap();
+    drop(c);
+    let store = SqliteStore::open(location(dir.path())).unwrap();
+    assert_eq!(store.state().unwrap().sessions[0].restart_handling, None);
+}
+
+/// 前の版（扱いの表を知らない V31 のコード）でも、扱いを足した保存先を読み書きでき、新しい版で開き直すと
+/// 扱いが残る（`docs/data-compat.md`）。
+#[test]
+fn the_previous_version_reads_and_writes_a_store_with_restart_handlings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = session("a", Ownership::Owned(OwnedProcess { pid: 1 }));
+    a.restart_handling = Some(handling(
+        deck_api::RestartAction::Left,
+        "何もしなかった",
+        10,
+    ));
+    {
+        let mut store = SqliteStore::open(location(dir.path())).unwrap();
+        store
+            .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+    }
+    {
+        let mut previous = SqliteStore::create_up_to_version(location(dir.path()), 31).unwrap();
+        assert_eq!(previous.state().unwrap().sessions.len(), 1);
+        a.state = SessionState::Working;
+        a.restart_handling = None;
+        previous
+            .commit(at(20), vec![DeckEvent::SessionUpdated(a)])
+            .unwrap();
+    }
+    let store = SqliteStore::open(location(dir.path())).unwrap();
+    let now = &store.state().unwrap().sessions[0];
+    assert_eq!(now.state, SessionState::Working);
+    assert_eq!(
+        now.restart_handling,
+        Some(handling(
+            deck_api::RestartAction::Left,
+            "何もしなかった",
+            10
+        ))
+    );
+}
+
+#[test]
+fn finished_turns_are_read_by_the_time_they_ended() {
+    fn turn(session: &str, cost_usd: f64) -> DeckEvent {
+        DeckEvent::TurnFinished(TurnFinished {
+            session: SessionId(session.into()),
+            turn_id: None,
+            is_error: false,
+            stop_reason: Some("end_turn".into()),
+            duration_ms: 1_000,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cost_usd,
+            },
+        })
+    }
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(Timestamp, String, f64)> {
+        store.commit(at(10), vec![turn("a", 0.5)]).unwrap();
+        store
+            .commit(at(20), vec![turn("b", 0.25), turn("a", 0.125)])
+            .unwrap();
+        store.commit(at(30), vec![turn("a", 1.0)]).unwrap();
+        // 始まりは含み、終わりは含まない。
+        store
+            .finished_turns(at(10), at(30))
+            .unwrap()
+            .into_iter()
+            .map(|(at, turn)| (at, turn.session.0, turn.usage.cost_usd))
+            .collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let turns = scenario(&mut sqlite);
+    assert_eq!(turns, scenario(&mut memory));
+    assert_eq!(
+        turns,
+        vec![
+            (at(10), "a".into(), 0.5),
+            (at(20), "b".into(), 0.25),
+            (at(20), "a".into(), 0.125),
+        ]
+    );
+    assert!(sqlite.finished_turns(at(31), at(40)).unwrap().is_empty());
 }

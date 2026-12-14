@@ -8,7 +8,7 @@
 //!
 //! 出来事は `inner` を持ったまま記録して配るので、配る順は `rev` の順と一致する。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,9 +37,13 @@ mod attachments;
 mod attention;
 mod attention_stats;
 mod attention_timeout;
+mod calibration;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod clarify;
 mod cloud;
+mod cost_watch;
+mod costs;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
@@ -62,11 +66,18 @@ mod drain;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use drain::draining_refusal;
 pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
-pub(crate) use sessions::{BlockAttachment, BlockReply, gh_env_for};
+pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
+mod export;
 mod fix_loop;
 mod ideas;
+mod lane_drift;
+mod mcp_servers;
 mod merge_queue;
 mod moved;
+mod notifications;
+mod overlap_watch;
+mod overnight;
+mod overnight_decide;
 pub(crate) use merge_queue::is_promote;
 
 pub use fix_loop::{
@@ -74,22 +85,37 @@ pub use fix_loop::{
     MAX_ROUNDS_RANGE,
 };
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
+mod harness;
+pub use harness::apply_work_harness;
 mod lane_lock;
+mod lane_plan;
+mod measurement;
 mod projects;
 mod reports;
+mod restart_permission;
+mod restart_record;
 mod revive;
+mod run_outcomes;
 mod said;
+mod search_log;
 mod send_queue;
 mod sessions;
 mod settings;
+mod settle;
+mod stall_watch;
 mod state;
+mod subagent_watch;
 mod thread_chat;
 mod threads;
+mod todo_notice;
+mod traces;
 mod track_order;
 mod tracks;
 mod ui_pick;
 mod vault;
+mod weekly_review;
 mod work_prs;
+mod worktree_hooks;
 
 pub(crate) use ui_pick::{NOTE_ISSUE_NO_TARGET, hide_delivery_error, url_origin};
 
@@ -174,6 +200,9 @@ pub struct Service {
     issues: GitHubIssueWriter,
     /// Issue 化と下書きの反映は1件ずつにする（同じ Idea から2つ作らない）。
     promotion: Mutex<()>,
+    /// Idea の保留と見送りは1件ずつ書く（同じ要求の二度押しで、Issue に同じコメントを2つ書かない）。
+    /// `runtime` のロックより前に取る。
+    triage: Mutex<()>,
     drafter: Arc<dyn IdeaDrafter>,
     /// 下書きは1件ずつ作る（`claude` を同時に何個も起動しない）。
     drafting: Mutex<()>,
@@ -183,6 +212,23 @@ pub struct Service {
     pub(crate) dot_settings: DotSettings,
     /// dot が始めた・送った作業のセッション。ほかのロックを持ったまま取ってよい。
     pub(crate) dot_workers: Mutex<dot_workers::DotWorkers>,
+    /// Todo の Track を dot に知らせた印（`todo_notice.rs`）。ほかのロックを持ったまま取ってよい。
+    todo_notices: Mutex<todo_notice::TodoNotices>,
+    /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
+    stall_watch: Mutex<stall_watch::StallWatch>,
+    /// 費用の見張り（#229 の③、`cost_watch.rs`）の覚え。見張りだけが取る。持ったまま `inner` を取る。
+    cost_watch: Mutex<cost_watch::CostWatch>,
+    /// 期限の前の知らせを送った判断待ち（#268）。
+    deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
+    /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
+    /// 看板のカードが読む）。ほかのロックを持ったまま取ってよく、これを持ったまま別のロックは取らない。
+    left_tracks: Mutex<BTreeSet<TrackId>>,
+    /// 並列の作業のぶつかりの見張りの覚え（`overlap_watch.rs`）。見張りだけが取る。
+    overlap_watch: Mutex<overlap_watch::OverlapWatch>,
+    /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
+    lane_drift: Mutex<lane_drift::LaneDrift>,
+    /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
+    calibration: Mutex<calibration::Calibration>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -190,6 +236,8 @@ pub struct Service {
     agent_source: Arc<dyn AgentSource>,
     transcripts: Arc<TranscriptReader>,
     pub(crate) clock: Arc<dyn Clock + Send + Sync>,
+    /// 画面の表示時間の記録（`crate::perf`、#243）。
+    pub(crate) perf: Mutex<crate::perf::PerfLog>,
     workspaces: WorkspaceResolver,
     pub(crate) devices: Devices,
     pub(crate) models: DefaultModels,
@@ -236,6 +284,10 @@ pub struct Service {
     cloud: std::sync::OnceLock<cloud::CloudAccess>,
     /// Slack の読み取り。config.json の `slack` がなければ空のまま。
     slack: std::sync::OnceLock<SlackAccess>,
+    /// 判断待ちの通知の設定（#355）。
+    notifications: std::sync::OnceLock<Arc<crate::Notifications>>,
+    /// おやすみモード（#412）の ON・OFF と終わる時刻。
+    overnight: Mutex<overnight::Overnight>,
     /// 稼働状況を測るもの。設定しなければ、初めて要求されたときに本番のもので作る。
     host_monitor: std::sync::OnceLock<HostMonitor>,
     /// キューの書き込みと定期の処理を1つずつにする。`runtime` のあと、`inner` の前に取る（定期の
@@ -245,10 +297,22 @@ pub struct Service {
     queue_notes: Mutex<Vec<(CoordinatorId, String)>>,
     /// 作業セッションに知らせた PR の節目（`merge_queue/notices.rs`）。ほかのロックを持たずに取る。
     pr_notices: Mutex<merge_queue::NoticeMemory>,
+    /// 失敗の記録（`merge_queue/incidents.rs`、#150）。
+    incidents: Mutex<merge_queue::Incidents>,
+    /// レビューの当たり外れの記録（`merge_queue/review_findings.rs`、#249）。
+    review_findings: Mutex<merge_queue::ReviewFindings>,
+    /// 実績の台帳（`run_outcomes.rs`、#247）。`inner` を持ったまま取る。
+    run_outcomes: Mutex<run_outcomes::RunOutcomes>,
+    /// 検索の質の記録（`search_log.rs`、#218）。
+    search_log: Mutex<search_log::SearchLog>,
+    /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
+    measurements: Mutex<measurement::Measurements>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
     fix_loop: std::sync::OnceLock<fix_loop::FixLoop>,
+    /// 作業セッションに渡す AI の構成のプラグイン（`sessions.rs`）。設定しなければ渡さない。
+    agent_plugins: std::sync::OnceLock<crate::AgentPlugins>,
     /// 書いた作業の節目（`tracks/progress.rs`）。
     track_progress: Mutex<tracks::ProgressMemory>,
     /// `false` なら GitHub Projects へ書かない。
@@ -271,6 +335,10 @@ pub struct Service {
     pub(crate) stopping: AtomicBool,
     /// MCP の道具の返却の見積もり（`crate::mcp_usage`）。ほかのロックを持ったまま取ってよい。
     pub(crate) mcp_usage: crate::mcp_usage::McpUsage,
+    /// MCP の窓口で呼ばれた道具の履歴（`crate::mcp_calls`、#244）。ほかのロックを持ったまま取ってよい。
+    pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
+    /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
+    pub(crate) mcp_servers: crate::mcp_servers::McpServers,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -298,11 +366,85 @@ struct Remembered {
     response: serde_json::Value,
 }
 
+/// `message` は画面にそのまま出る。サーバのフォルダのパスや OS の生のエラー（`os error 2` など）は
+/// 入れない（#375）。作る側で外すのが原則で、漏れたものはここで落とし、元の文はログに残す。
 pub(crate) fn api_error(kind: ApiErrorKind, message: impl Into<String>) -> ApiError {
-    ApiError {
-        kind,
-        message: message.into(),
+    let message = message.into();
+    let shown = shown_message(&message);
+    if shown != message {
+        eprintln!("deck-service: 画面に出す前に詳細を落とした: {message}");
     }
+    ApiError {
+        hint: None,
+        kind,
+        message: shown,
+    }
+}
+
+/// パスの代わりに出す語。
+const PATH_SHOWN: &str = "（サービスの PC のフォルダ）";
+
+/// 画面に出す文から、サーバのパスと OS の生のエラーを落とす。
+pub(crate) fn shown_message(message: &str) -> String {
+    without_paths(&without_os_errors(message))
+}
+
+/// ` (os error 2)` のような OS のエラー番号を落とす。
+fn without_os_errors(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut rest = message;
+    while let Some(start) = rest.find("(os error ") {
+        let after = &rest[start + "(os error ".len()..];
+        let digits = after.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 || !after[digits..].starts_with(')') {
+            out.push_str(&rest[..start + 1]);
+            rest = &rest[start + 1..];
+            continue;
+        }
+        out.push_str(rest[..start].trim_end_matches(' '));
+        rest = &after[digits + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `/home/…` や `~/…` のような、フォルダを2段以上たどる絶対パスを [`PATH_SHOWN`] に替える。
+/// URL（`https://…`）や `owner/name` は残す。
+fn without_paths(message: &str) -> String {
+    fn ends(c: char) -> bool {
+        c.is_whitespace() || !c.is_ascii() || "\"'(),:;<>[]{}`".contains(c)
+    }
+    let chars: Vec<(usize, char)> = message.char_indices().collect();
+    let mut out = String::with_capacity(message.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let (at, c) = chars[i];
+        let before = i.checked_sub(1).map(|j| chars[j].1);
+        let starts = match c {
+            '/' => true,
+            '~' => chars.get(i + 1).is_some_and(|&(_, next)| next == '/'),
+            _ => false,
+        };
+        let opens =
+            before.is_none_or(|b| b.is_whitespace() || !b.is_ascii() || "\"'([{<=".contains(b));
+        if starts && opens {
+            let end = chars[i..]
+                .iter()
+                .position(|&(_, c)| ends(c))
+                .map_or(chars.len(), |n| i + n);
+            let token = &message[at..chars.get(end).map_or(message.len(), |&(e, _)| e)];
+            let slashes = token.matches('/').count();
+            let named = !token.trim_matches(|c| c == '/' || c == '~').is_empty();
+            if slashes >= 2 && named && !token.starts_with("//") {
+                out.push_str(PATH_SHOWN);
+                i = end;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 pub(crate) fn not_found(what: impl std::fmt::Display) -> ApiError {
@@ -570,13 +712,15 @@ fn policy_summary(item: &AttentionItem, answer: Option<&AttentionAnswer>) -> Str
 impl Service {
     /// 起動する。前の実行が持っていた子プロセスはもうないので、そのセッションは未確認に戻し、
     /// 答えられなくなった権限の確認は閉じる。
-    pub fn new(deps: Deps) -> Result<Self, StoreError> {
+    pub fn new(mut deps: Deps) -> Result<Self, StoreError> {
+        traces::interrupt_leftover_spans(deps.store.as_mut());
         let data_dir = deps
             .reports_dir
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| deps.reports_dir.clone());
-        let rev = deps.store.state()?.rev;
+        let at_start = deps.store.state()?;
+        let rev = at_start.rev;
         let status = |source| SourceStatus {
             source,
             state: FetchState::NotFetched,
@@ -597,11 +741,22 @@ impl Service {
             ideas: Mutex::new(deps.ideas),
             issues: deps.issues,
             promotion: Mutex::default(),
+            triage: Mutex::default(),
             drafter: deps.drafter,
             drafting: Mutex::default(),
             runtime: Mutex::new(deps.runtime),
             dots: Mutex::default(),
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
+            todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
+            stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
+            cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
+            deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
+                &deps.dots.dir,
+            )),
+            left_tracks: Mutex::new(BTreeSet::new()),
+            overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
+            lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
+            calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,
@@ -650,6 +805,8 @@ impl Service {
             restoring: Mutex::default(),
             cloud: std::sync::OnceLock::new(),
             slack: std::sync::OnceLock::new(),
+            notifications: std::sync::OnceLock::new(),
+            overnight: Mutex::default(),
             host_monitor: std::sync::OnceLock::new(),
             queue_lock: Mutex::default(),
             queue_notes: Mutex::default(),
@@ -658,7 +815,30 @@ impl Service {
                 data_dir.join(merge_queue::NOTICES_FILE),
                 started.unix_secs(),
             )),
+            incidents: Mutex::new(merge_queue::Incidents::open(
+                data_dir.join(merge_queue::INCIDENTS_FILE),
+            )),
+            perf: Mutex::new(crate::perf::PerfLog::open(
+                data_dir.join(crate::perf::PERF_FILE),
+                started,
+            )),
+            review_findings: Mutex::new(merge_queue::ReviewFindings::open(
+                data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
+            )),
+            run_outcomes: Mutex::new(run_outcomes::RunOutcomes::open(
+                data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
+                &at_start,
+                started,
+            )),
+            search_log: Mutex::new(search_log::SearchLog::open(
+                data_dir.join(search_log::SEARCH_LOG_FILE),
+                started,
+            )),
+            measurements: Mutex::new(measurement::Measurements::open(
+                data_dir.join(measurement::MEASUREMENT_FILE),
+            )),
             fix_loop: std::sync::OnceLock::new(),
+            agent_plugins: std::sync::OnceLock::new(),
             track_progress: Mutex::default(),
             github_projects_write: deps.github_projects_write,
             gh_accounts: deps.gh_accounts,
@@ -670,6 +850,12 @@ impl Service {
             drain_held: std::sync::atomic::AtomicU64::new(0),
             stopping: AtomicBool::new(false),
             mcp_usage: crate::mcp_usage::McpUsage::new(started),
+            mcp_calls: crate::mcp_calls::McpCalls::open(
+                data_dir.join(crate::mcp_calls::MCP_CALLS_FILE),
+            ),
+            mcp_servers: crate::mcp_servers::McpServers::open(
+                data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
+            ),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
@@ -685,22 +871,41 @@ impl Service {
         let now = self.clock.now();
         let mut inner = lock(&self.inner);
         let state = inner.store.state()?;
+        let mut asked: Vec<SessionId> = Vec::new();
         for item in state.open_attention {
-            // dot の書き込みの承認待ちは CLI のプロセスを待たないので、再起動しても残す。
-            if item.kind == AttentionKind::Permission && !is_dot_write(&item.id) {
-                let resolved = AttentionResolved {
-                    id: item.id,
-                    status: AttentionStatus::Dismissed,
-                    answer: None,
-                    resolved_at: now,
-                    resolution: None,
-                };
-                self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved))?;
+            // 確認を出したプロセスがなくなり答えられないので、失効で閉じ、再開の判断待ちを出す
+            // （`restart_permission.rs`）。ふつうの停止では `shutdown` が先に済ませているので、ここに
+            // 残るのは落ちたときのもの。
+            if !restart_permission::lost_on_restart(&item) {
+                continue;
+            }
+            let reissue = item.session.as_ref().is_some_and(|id| {
+                state
+                    .sessions
+                    .iter()
+                    .any(|s| &s.id == id && !is_ended(s.state))
+            });
+            self.supersede_lost_permission(&mut inner, now, &item, reissue)?;
+            if reissue && let Some(session) = item.session {
+                asked.push(session);
             }
         }
         for mut session in state.sessions {
             let owned = matches!(session.ownership, Ownership::Owned(_));
             if owned && !is_ended(session.state) && session.state != SessionState::Unknown {
+                // ふつうの停止なら止めるときに「不明」にしてあるので、ここに来るのは落ちたとき。止める
+                // ときの記録がないので、作業セッションの再起動のあとの扱いはここで決める（#491）。
+                if session.role == Some(SessionRole::Work) {
+                    let (action, why) = if asked.contains(&session.id) {
+                        (
+                            RestartAction::AskedUser,
+                            restart_record::reason::CRASHED_ASKED,
+                        )
+                    } else {
+                        (RestartAction::Left, restart_record::reason::CRASHED)
+                    };
+                    restart_record::handled(&mut session, now, action, why);
+                }
                 session.state = SessionState::Unknown;
                 session.observed = None;
                 self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
@@ -867,7 +1072,17 @@ impl Service {
         }
         let since = Rev(rev.0 - count as i64);
         if let EventsSince::Events(events) = inner.store.events_since(since, count as u32)? {
-            let hidden = self.hidden_ids(&inner.store.state()?);
+            // Track の決着と戻しを実績の台帳に書く（#247）。
+            let tracks: Vec<&Track> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    DeckEvent::TrackUpdated(track) => Some(track),
+                    _ => None,
+                })
+                .collect();
+            let state = inner.store.state()?;
+            self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
                     continue;
@@ -905,7 +1120,10 @@ impl Service {
                 (_, event) => events.push(event),
             }
         }
+        // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
+        crate::redact::redact_events(&mut events);
         self.record_events(&events);
+        self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
         self.observe_coordinators(&events);
         // dot が始めた作業の節目を、その dot に知らせる。
@@ -932,7 +1150,18 @@ impl Service {
             })
             .collect();
         let mut inner = lock(&self.inner);
+        let stopping = self.stopping.load(Ordering::SeqCst);
         for event in events.iter().cloned() {
+            // 止めるときに先に閉じた権限の確認を、閉じた CLI がもう一度取り下げる。もう閉じているので記録しない。
+            if let DeckEvent::AttentionResolved(resolved) = &event
+                && stopping
+                && inner
+                    .store
+                    .attention(&resolved.id)
+                    .is_ok_and(|a| a.status != AttentionStatus::Open)
+            {
+                continue;
+            }
             let audited = match &event {
                 DeckEvent::AttentionOpened(item) => Some(&item.id),
                 DeckEvent::AttentionResolved(resolved) => Some(&resolved.id),
@@ -1059,14 +1288,27 @@ impl Service {
         // 作業と Track も、企画を記録する前に読んだ state との違いで決める。
         let state = inner.store.state()?;
         self.record_projects(&mut inner, &state, now, projects.items)?;
-        let works = match works {
+        let mut works = match works {
             Ok(works) => works,
             Err(error) => return self.set_source(&mut inner, 0, Err(&error)),
         };
+        tracks::keep_known_triage(&state.works, &mut works.items);
         let mut tracks = tracks::tracks_from_works(&state, &works.items, now);
         // 閉じた Issue と merge した PR の Track を Done にし、GitHub Projects にも書く。
-        let done = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
-        let moves = self.done_moves(&inner, &tracks, &done)?;
+        let finished = tracks::finish_tracks(&state, &works.items, &mut tracks, now);
+        if !finished.swept.is_empty() {
+            let names: Vec<String> = finished
+                .swept
+                .iter()
+                .map(|(id, title)| format!("{id}「{title}」"))
+                .collect();
+            eprintln!(
+                "deck-service: 見直しで Track を {} 件 Done にした（きっかけを取りこぼしたもの）: {}",
+                names.len(),
+                names.join("、")
+            );
+        }
+        let moves = self.done_moves(&inner, &tracks, &finished.done)?;
         // PR の結びつきと Issue が閉じたことは前回の作業との違いで見るので、作業と Track は一緒に記録する。
         let events: Vec<DeckEvent> = works
             .items
@@ -1151,8 +1393,11 @@ impl Service {
             if matches!(before.ownership, Ownership::Owned(_)) {
                 continue;
             }
+            // 観測の時刻と、保存先が埋める開始時刻・再起動のあとの扱いは比べない（見つけた一覧にはない）。
             let mut same_time = session.clone();
             same_time.observed = before.observed.clone();
+            same_time.started_at = before.started_at;
+            same_time.restart_handling = before.restart_handling.clone();
             if &same_time != before {
                 self.record(&mut inner, now, DeckEvent::SessionUpdated(session))?;
             } else if let Some(observation) = session.observed
@@ -1194,6 +1439,9 @@ impl Service {
         // 閉じると終わった記録になるので、ターンの途中だったものを先に残す（次の起動で dot に知らせる）。
         self.record_interrupted_workers(&held_sessions(runtime.as_ref()));
         let held = held_sessions(runtime.as_ref());
+        // 閉じると権限の確認が理由なしで取り下がるので、その前に「再起動で答えられなくなった」として閉じ、
+        // 再開の判断待ちを出す（#331）。
+        self.supersede_permissions_on_stop(&held);
         // まだ起動していない順番待ち（`Queued`）のセッションは、再開する会話がまだないので、終わった記録のままにする。
         let queued: Vec<SessionId> = lock(&self.inner)
             .store
@@ -1333,6 +1581,7 @@ const EDITS_MAX_CHARS: usize = 4000;
 /// 答えの形が判断待ちの種類に合うかを確かめる。
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
     check_edits(item, answer)?;
+    calibration::check_calibration_answer(item, answer)?;
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),
@@ -1526,6 +1775,38 @@ fn launch_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 画面に出す文には、サーバのパスと OS の生のエラーを入れない（#375）。
+    #[test]
+    fn shown_messages_carry_no_server_path_or_os_error() {
+        assert_eq!(
+            shown_message(
+                "claude を /home/u/data/chat/project-deck で: No such file or directory (os error 2)"
+            ),
+            "claude を （サービスの PC のフォルダ） で: No such file or directory"
+        );
+        assert_eq!(
+            shown_message("作業フォルダ /home/u/worktrees/a/b がもうない"),
+            "作業フォルダ （サービスの PC のフォルダ） がもうない"
+        );
+        assert_eq!(
+            shown_message("~/deck/x を読めない"),
+            "（サービスの PC のフォルダ） を読めない"
+        );
+        for kept in [
+            "https://github.com/sorairodesk/projectdeck/pull/1 を見る",
+            "sorairodesk/projectdeck の #12",
+            "Status/Priority を読む",
+            "/ だけ",
+            "(os error) は番号がない",
+        ] {
+            assert_eq!(shown_message(kept), kept);
+        }
+        assert_eq!(
+            api_error(ApiErrorKind::Upstream, "x (os error 13)").message,
+            "x"
+        );
+    }
 
     /// 作業用のセッションは、新しく始めるときも再開・fork のときも、今 checkout されているブランチ
     /// ではなく、Deck が worktree を用意したときに記録したブランチを push してよいブランチとして渡す。

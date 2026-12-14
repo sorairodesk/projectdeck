@@ -182,6 +182,19 @@ pub fn cases() -> Vec<Case> {
             SessionResponse {
                 generated_at: at(NOW),
                 session: session_owned(),
+                agent_configs: vec![AgentConfigUse {
+                    name: "skills".into(),
+                    commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                    at: at("2026-12-01T09:29:00Z"),
+                }],
+                launches: vec![LaunchStamp {
+                    executor: "claude_code".into(),
+                    model: Some("opus".into()),
+                    effort: Some(Effort::High),
+                    permission_mode: Some("acceptEdits".into()),
+                    settings_hash: "0123456789abcdef".into(),
+                    at: at("2026-12-01T09:29:00Z"),
+                }],
             },
         ),
         case(
@@ -189,6 +202,8 @@ pub fn cases() -> Vec<Case> {
             SessionResponse {
                 generated_at: at(NOW),
                 session: session_external(),
+                agent_configs: Vec::new(),
+                launches: Vec::new(),
             },
         ),
         case(

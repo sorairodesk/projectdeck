@@ -26,8 +26,11 @@ pub struct FakeWorkSource {
     /// [`WorkSource::fetch_works`] が `works` と一緒に返す、一部だけ取れなかった失敗
     /// （[`Fetched::problem`]）。
     pub works_problem: Option<SourceError>,
-    /// [`WorkSource::fetch_pr`] で読んだ PR（呼ばれた順）。PR は `works` の同じ repo と番号の PR を返す。
+    /// [`WorkSource::fetch_pr`] で読んだ PR（呼ばれた順）。PR は `prs`、なければ `works` の同じ repo と
+    /// 番号の PR を返す。
     pub pr_reads: Arc<Mutex<Vec<(RepoRef, u32)>>>,
+    /// どの作業にも付いていない PR（fork から出た PR など）。[`WorkSource::fetch_pr`] だけが返す。
+    pub prs: Vec<(RepoRef, PrRef)>,
 }
 
 impl FakeWorkSource {
@@ -78,10 +81,16 @@ impl WorkSource for FakeWorkSource {
         if let Some(error) = &self.fail_with {
             return Err(error.clone());
         }
-        self.works
+        self.prs
             .iter()
-            .filter(|work| work.work.repo == *repo)
-            .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
+            .find(|(owner, pr)| owner == repo && pr.number == number)
+            .map(|(_, pr)| pr.clone())
+            .or_else(|| {
+                self.works
+                    .iter()
+                    .filter(|work| work.work.repo == *repo)
+                    .find_map(|work| work.pr.clone().filter(|pr| pr.number == number))
+            })
             .ok_or_else(|| SourceError::Failed(format!("PR がない: #{number}")))
     }
 }
@@ -126,9 +135,17 @@ pub struct FakeBoardState {
     pub items: Vec<(GitHubBoard, ProjectItem)>,
     /// 成功した書き込み。
     pub writes: Vec<(GitHubBoard, GitHubItem, Column)>,
+    /// Issue に付いているラベル。
+    pub labels: Vec<(GitHubItem, String)>,
+    /// 成功したラベルの書き込み（付けたら `true`）。今の状態と同じで書かなかったものは入らない。
+    pub label_writes: Vec<(GitHubItem, String, bool)>,
     /// 書き込みの時刻にする unix 秒。
     pub now: i64,
     pub fail_writes: Option<SourceError>,
+    /// ラベルの書き込みだけを失敗にする。
+    pub fail_labels: Option<SourceError>,
+    /// PR の項目。[`BoardWriter::set_label`] は PR に触らない。
+    pub pull_requests: Vec<GitHubItem>,
     pub fail_quota: Option<SourceError>,
     pub fail_fetch: Option<SourceError>,
     /// [`BoardReader::fetch_items`] を呼んだ回数。
@@ -186,6 +203,34 @@ impl BoardWriter for FakeBoard {
             .map(|(_, item)| item.clone())
             .expect("直前に置いた"))
     }
+
+    fn set_label(&self, item: &GitHubItem, label: &str, present: bool) -> Result<(), SourceError> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(error) = state.fail_writes.as_ref().or(state.fail_labels.as_ref()) {
+            return Err(error.clone());
+        }
+        if state.pull_requests.contains(item) {
+            return Ok(());
+        }
+        let has = state
+            .labels
+            .iter()
+            .any(|(i, name)| i == item && name == label);
+        if has == present {
+            return Ok(());
+        }
+        if present {
+            state.labels.push((item.clone(), label.to_owned()));
+        } else {
+            state
+                .labels
+                .retain(|(i, name)| !(i == item && name == label));
+        }
+        state
+            .label_writes
+            .push((item.clone(), label.to_owned(), present));
+        Ok(())
+    }
 }
 
 impl BoardReader for FakeBoard {
@@ -231,6 +276,36 @@ pub struct FakeQueuePr {
     pub body: String,
     /// head のブランチが fork にある。
     pub from_fork: bool,
+    /// head のブランチ。空なら `feature/pr-<番号>` を返す。
+    pub head_branch: String,
+    /// GitHub の自動マージが有効。
+    pub auto_merge: bool,
+    /// merge 先に対する様子。
+    pub branch_state: crate::BranchState,
+    /// head のチェックの様子。
+    pub checks: crate::ChecksSummary,
+    /// 作者。空なら `sorairodesk`。
+    pub author: String,
+}
+
+impl Default for FakeQueuePr {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            state: deck_api::PrState::Open,
+            base: "develop".into(),
+            head_sha: String::new(),
+            labels: vec![],
+            labeled_before: vec![],
+            body: String::new(),
+            from_fork: false,
+            head_branch: String::new(),
+            auto_merge: false,
+            branch_state: crate::BranchState::Unknown,
+            checks: crate::ChecksSummary::default(),
+            author: String::new(),
+        }
+    }
 }
 
 fn fake_body(pr: &FakeQueuePr) -> String {
@@ -255,9 +330,15 @@ pub struct FakeQueueRepo {
     pub pr_reads: u32,
     /// 含むかを聞いた回数。
     pub contains_calls: u32,
-    /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue` の形）。
+    /// 呼ばれた書き込み（`ready #7`、`label #7 queue`、`unlabel #7 queue`、`update #7 abc` の形）。
     pub writes: Vec<String>,
+    /// `Some` なら、追いつかせ（`update_branch`）だけがこの失敗を返す。
+    pub fail_update: Option<SourceError>,
     pub fail_with: Option<SourceError>,
+    /// Issue の本文。ない Issue は空。
+    pub issue_bodies: std::collections::HashMap<u32, String>,
+    /// head のファイル（道のりと中身）。どの sha でも同じものを返す。
+    pub files: std::collections::BTreeMap<String, String>,
 }
 
 /// 1つのリポジトリをまねる [`crate::MergeQueueGitHub`]。
@@ -298,6 +379,17 @@ fn fake_queue_pr(repo: &mut FakeQueueRepo, number: u32) -> Result<crate::QueuePr
         merge_sha: (pr.state == deck_api::PrState::Merged).then(|| format!("m{number}")),
         body: fake_body(pr),
         from_fork: pr.from_fork,
+        head_branch: if pr.head_branch.is_empty() {
+            format!("feature/pr-{number}")
+        } else {
+            pr.head_branch.clone()
+        },
+        author: if pr.author.is_empty() {
+            "sorairodesk".into()
+        } else {
+            pr.author.clone()
+        },
+        auto_merge: pr.auto_merge,
     })
 }
 
@@ -399,6 +491,76 @@ impl crate::MergeQueueGitHub for FakeMergeQueueGitHub {
                 pr.labels.iter().any(|l| l == label)
                     || pr.labeled_before.iter().any(|l| l == label),
             )
+        })
+    }
+
+    fn file_paths(&self, _: &RepoRef, _: &str) -> Result<Vec<String>, SourceError> {
+        self.with(|repo| Ok(repo.files.keys().cloned().collect()))
+    }
+
+    fn file_text(&self, _: &RepoRef, path: &str, _: &str) -> Result<Option<String>, SourceError> {
+        self.with(|repo| Ok(repo.files.get(path).cloned()))
+    }
+
+    fn issue_body(&self, _: &RepoRef, number: u32) -> Result<String, SourceError> {
+        self.with(|repo| Ok(repo.issue_bodies.get(&number).cloned().unwrap_or_default()))
+    }
+
+    fn set_auto_merge(&self, _: &RepoRef, number: u32, on: bool) -> Result<(), SourceError> {
+        self.with(|repo| {
+            let word = if on { "on" } else { "off" };
+            repo.writes.push(format!("auto-merge #{number} {word}"));
+            fake_pr(repo, number)?.auto_merge = on;
+            Ok(())
+        })
+    }
+
+    fn branch(&self, _: &RepoRef, number: u32) -> Result<crate::PrBranch, SourceError> {
+        self.with(|repo| {
+            repo.pr_reads += 1;
+            let pr = fake_pr(repo, number)?;
+            Ok(crate::PrBranch {
+                state: pr.branch_state,
+                head_sha: pr.head_sha.clone(),
+            })
+        })
+    }
+
+    fn checks(&self, _: &RepoRef, sha: &str) -> Result<crate::ChecksSummary, SourceError> {
+        self.with(|repo| {
+            Ok(repo
+                .prs
+                .values()
+                .find(|pr| pr.head_sha == sha)
+                .map(|pr| pr.checks)
+                .unwrap_or_default())
+        })
+    }
+
+    fn update_branch(
+        &self,
+        _: &RepoRef,
+        number: u32,
+        expected_head_sha: &str,
+    ) -> Result<(), SourceError> {
+        self.with(|repo| {
+            repo.writes
+                .push(format!("update #{number} {expected_head_sha}"));
+            if let Some(error) = &repo.fail_update {
+                return Err(error.clone());
+            }
+            let pr = fake_pr(repo, number)?;
+            if pr.head_sha != expected_head_sha {
+                return Err(SourceError::Failed("head が動いた".into()));
+            }
+            // GitHub と同じく、merge 先を取り込んだ新しい head になり、チェックが走り直す。
+            pr.head_sha = format!("{expected_head_sha}+");
+            pr.branch_state = crate::BranchState::Blocked;
+            pr.checks = crate::ChecksSummary {
+                running: true,
+                failed: false,
+            };
+            Ok(())
         })
     }
 }

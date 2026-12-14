@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 
 use deck_api::{
-    ApiErrorKind, ProjectId, TrackCard, TrackId, VaultDocLinks, VaultList, VaultSearchResult,
+    ApiErrorKind, ProjectId, SearchSurface, TrackCard, TrackId, VaultDocLinks, VaultList,
+    VaultSearchResult,
 };
 use leptos::html;
 use leptos::prelude::*;
@@ -18,6 +19,7 @@ use crate::base::ClientError;
 use crate::client;
 use crate::markdown::safe_external;
 use crate::route;
+use crate::search_log::SearchTracker;
 use crate::sync::Shared;
 use crate::vault::{self, DocGroup, DocTabs, TabSummary};
 
@@ -299,8 +301,17 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
         });
     };
 
-    // 検索。打つたびに問い合わせ、最後に打ったものの結果だけを出す。
+    // 検索。打つたびに問い合わせ、最後に打ったものの結果だけを出す。打ちながら変わる語は1回の検索に
+    // まとめて記録する（#218）。
     let latest_query = StoredValue::new(String::new());
+    let search_log = StoredValue::new(SearchTracker::new(
+        SearchSurface::Vault,
+        Some(project.get_value()),
+        "",
+    ));
+    on_cleanup(move || {
+        client::report_search(search_log.try_update_value(SearchTracker::finish).flatten());
+    });
     Effect::new(move |_| {
         let q = query.get().trim().to_owned();
         latest_query.set_value(q.clone());
@@ -313,6 +324,14 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
             let result = client::search_vault(&project, &q).await;
             if found.is_disposed() || latest_query.get_value() != q {
                 return;
+            }
+            if let Ok(result) = &result {
+                let hits = u32::try_from(result.hits.len()).unwrap_or(u32::MAX);
+                client::report_search(
+                    search_log
+                        .try_update_value(|t| t.observe(&result.query, hits))
+                        .flatten(),
+                );
             }
             found.set(Some(result.map_err(|e| e.to_string())));
         });
@@ -533,15 +552,29 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     if let Some(result) = found.get() {
                         return match result {
                             Ok(result) if result.hits.is_empty() => {
-                                view! { <p class="weak">"見つかりません。"</p> }.into_any()
+                                let count = list.with(|l| match l {
+                                    Some(Ok(l)) => Some(vault::DocCount::of(l)),
+                                    _ => None,
+                                });
+                                view! { <p class="weak">{vault::no_hits_text(&result.query, count)}</p> }.into_any()
                             }
                             Ok(result) => view! {
+                                <p class="weak vault-hit-count" role="status">{vault::hits_text(result.hits.len(), result.truncated)}</p>
                                 <ul class="vault-hits" data-ui="vault-hits">
-                                    {result.hits.into_iter().map(|hit| {
+                                    {result.hits.into_iter().enumerate().map(|(rank, hit)| {
                                         let path = hit.path.clone();
                                         view! {
                                             <li>
-                                                <button type="button" class="vault-doc" on:click=move |_| open_doc(path.clone())>
+                                                <button
+                                                    type="button"
+                                                    class="vault-doc"
+                                                    on:click=move |_| {
+                                                        client::report_search(
+                                                            search_log.try_update_value(|t| t.open(rank)).flatten(),
+                                                        );
+                                                        open_doc(path.clone());
+                                                    }
+                                                >
                                                     <span class="vault-hit-path">{hit.path}</span>
                                                     {hit.snippet.map(|s| view! { <span class="weak vault-snippet">{s}</span> })}
                                                 </button>
@@ -725,7 +758,12 @@ pub fn DocsPage(shared: Shared, project: ProjectId, track: Option<TrackId>) -> i
                     }
                 })}
                 <Show when=move || active.with(Option::is_none)>
-                    <p class="weak vault-empty">"左から書類を選ぶか、書類を作ってください。"</p>
+                    <p class="weak vault-empty">
+                        {move || vault::idle_text(list.with(|l| match l {
+                            Some(Ok(l)) => Some(vault::DocCount::of(l)),
+                            _ => None,
+                        }))}
+                    </p>
                 </Show>
                 {move || active_path.get().map(|path| {
                     let tracks: Vec<TrackId> = list.with(|l| match l {

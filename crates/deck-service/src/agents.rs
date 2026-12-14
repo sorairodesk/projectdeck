@@ -219,6 +219,8 @@ mod tests {
             usage: None,
             context_tokens: None,
             last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
         }
     }
 
@@ -284,6 +286,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }
@@ -428,6 +431,8 @@ mod tests {
             updated_at: None,
         }];
         state.works = vec![WorkSummary {
+            outside_author: None,
+            triage: None,
             work: work.clone(),
             title: "作業名".into(),
             column: Column::InProgress,

@@ -27,6 +27,7 @@ use wasm_bindgen::JsCast as _;
 use wasm_bindgen::closure::Closure;
 use web_sys::{HtmlTextAreaElement, ResizeObserver};
 
+use crate::annotate;
 use crate::browser;
 use crate::composer::{
     self, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
@@ -160,6 +161,15 @@ impl Draft {
     pub fn quick_reply(self, item: &str, at_cursor: bool) -> bool {
         self.edit(at_cursor, true, |current, selection| {
             quick_reply::put(current, selection, item)
+        })
+    }
+
+    /// 写真への注釈の段落（#263）を置く。前に入れた段落 `old` が欄にそのまま残っていれば置き換え、
+    /// なければ末尾に足す。`new` が `None` なら前の段落を消すだけ。決め方は [`annotate::place`]。
+    /// 焦点は移さない（注釈の欄から戻ったところなので、キーボードを勝手に出さない）。
+    pub fn put_annotation(self, old: Option<&str>, new: Option<&str>) -> bool {
+        self.edit(false, false, |current, _| {
+            annotate::place(current, old, new)
         })
     }
 
@@ -444,6 +454,23 @@ impl ComposerSlot {
     }
 }
 
+/// 指で触る端末か（`(pointer: coarse)`。幅では決めない。350-touch.css と同じ見方）。
+fn is_touch() -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let Ok(match_media) = js_sys::Reflect::get(&window, &"matchMedia".into()) else {
+        return false;
+    };
+    let Ok(match_media) = match_media.dyn_into::<js_sys::Function>() else {
+        return false;
+    };
+    match_media
+        .call1(&window, &"(pointer: coarse)".into())
+        .and_then(|list| js_sys::Reflect::get(&list, &"matches".into()))
+        .is_ok_and(|matches| matches.as_bool() == Some(true))
+}
+
 /// 入力欄と丸い送るボタン、写真を添えるボタン。`children` は写真のボタンの横に並べる道具。
 #[component]
 pub fn Composer(
@@ -585,7 +612,7 @@ pub fn Composer(
                 // CSS で伸ばすときの、何も書いていないときの行数。
                 style=format!("--composer-rows: {rows}")
                 aria-label=label
-                placeholder=placeholder
+                placeholder=crate::composer::placeholder_for(placeholder, is_touch())
                 // プレビューの間も欄は残し、隠すだけにする（引用を入れるとき、押した操作の中で
                 // 焦点を移せるように）。
                 hidden=previewing
@@ -661,7 +688,13 @@ pub fn Composer(
                     disabled=disabled
                     off=Signal::derive(move || disabled.get() || sending.get() || previewing())
                 />
-                <AttachBar staged=staged disabled=disabled />
+                <AttachBar
+                    staged=staged
+                    disabled=disabled
+                    on_annotated=Callback::new(move |(old, new): (Option<String>, Option<String>)| {
+                        draft.put_annotation(old.as_deref(), new.as_deref());
+                    })
+                />
                 {children.map(|children| children())}
             </div>
         </div>

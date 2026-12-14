@@ -14,10 +14,13 @@
 //!   [`cloud_router`] を `cloud_mcp.bind` で待ち受け、トンネルの先にする。設定は [`FileConfig`] の `cloud_mcp`。
 //! - MCP の道具の定義と返却の大きさの見積もり（`GET /v2/mcp-usage`、#144）：dot・Duet・クラウドの
 //!   MCP の道具ごとに、定義と返却をトークンの数に見積もって数える。`mcp_usage.rs`。
+//! - MCP の窓口で呼ばれた道具の履歴（`GET /v2/mcp-calls`、#244）：dot・Duet・クラウドの `tools/call` を
+//!   1回ずつ、引数の要約・結果・所要時間・呼んだものと一緒に `<data_dir>/mcp-calls.jsonl` に残す。`mcp_calls.rs`。
 //! - [`examine_config`]：起動の前に、危ない設定の組み合わせ（トークンなしの tailnet の待ち受け、だれでも
 //!   書ける設定やデータなど）を調べる。`deck-service --check <設定.json>` でも出せる。
 
 mod activity;
+mod agent_config;
 mod agents;
 mod attention;
 mod auth;
@@ -29,13 +32,19 @@ mod coordinator;
 mod devices;
 mod doctor;
 mod duet;
+mod harness;
 mod host_status;
 mod http;
 mod limits;
 mod mcp;
+mod mcp_calls;
+mod mcp_servers;
 mod mcp_usage;
 mod media;
+mod otel;
+mod perf;
 mod progress;
+mod redact;
 mod service;
 mod tunnel;
 mod view;
@@ -43,7 +52,11 @@ mod web;
 mod workspace;
 mod worktree_checkpoint;
 mod worktree_diff;
+mod worktree_overlap;
 
+pub use agent_config::{
+    AgentPlugins, AgentRepoConfig, AgentSkills, ResolvedPlugins, ResolvedReview, UsedAgentConfig,
+};
 pub use auth::{ApiToken, TailscaleIdentity};
 pub use base::*;
 pub use client_addr::{ClientAddr, ClientAddressListener, LINE_TIMEOUT, PROXY_V1_FEATURE};
@@ -52,27 +65,39 @@ pub use config::{
     BoardSettings, CloudMcpConfig, CoordinatorSettings, DeviceConfig, DuetGatewayConfig,
     FileConfig, LegacyOrcaSettings, MergeQueueSettings, ProjectSettings, TailscaleIdentityConfig,
 };
+pub use config::{CLAUDE_PRICES_FILE, load_claude_prices};
 pub use coordinator::{DotSettings, GLOBAL_COORDINATOR};
 pub use devices::{DeviceSettings, Devices, RemoteDevice, WorkHostError};
+pub use harness::{
+    HARNESS_FEATURE, HarnessFile, LoadedHarness, check_harnesses, harness_schema, load_harness,
+};
 // 起動の前に、危ない設定の組み合わせを調べる。
 pub use doctor::{Finding, Level as FindingLevel, examine as examine_config, has_refusal};
 pub use duet::{
     DEFAULT_DUET_NAME, DEFAULT_DUET_PERMISSION_MODE, DUET_PERMISSION_MODES, DuetGateway,
     DuetGatewaySettings,
 };
-pub use host_status::{HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe};
+pub use host_status::{
+    ClaudePrice, HostMonitor, HostProbe, HostSample, ProcRow, SystemProbe, per_mtok,
+};
 pub use http::{router, router_with_web, serve, spawn_background};
 pub use mcp::{DUET_MCP_PATH, mcp_router};
 pub use mcp_usage::MCP_USAGE_PATH;
+pub use otel::{
+    AGENT_TRACES_OFF_FILE, TraceReceiver, agent_traces_enabled, new_trace_secret, trace_router,
+};
 pub use service::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
     CloudReads, CommandLauncher, Deployer, Deps, DiffPlaces, MergeQueue, QueueRepo, RunningRelease,
     Service, SlackAccess, Subscription, SystemDeployer, TokenCheck,
 };
+// ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
+pub use service::apply_work_harness;
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
+pub use devices::notifications::Notifications;
 pub use devices::push::{Ntfy, NtfySettings, spawn_push};

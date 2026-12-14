@@ -1,0 +1,2274 @@
+//! 開発の止まりの見張り（#386）。
+//!
+//! 開発が止まっても、だれも気づかないことがある（12/12 は 17:45 から翌 3:00 まで PR が1件も入らな
+//! かった）。ここでは [`EVERY_SECS`] 秒おきに、止まった作業を見つけ、立て直せるものは立て直し、立て直せ
+//! ないものは利用者の判断待ち（携帯にも通知が届く）で知らせる。Kubernetes のコントローラーの
+//! reconcile のループのように、毎回いまの状態から決め直し、覚えるのは「いつ見つけたか・知らせたか」だけ
+//! にする。覚えは dot の記憶のフォルダの `stall_watch.json` に残し、版の切り替えのあとも「1回まで」を
+//! 守る（Deck の保存の形は変えない）。
+//!
+//! # 見つけるもの
+//!
+//! 1. **Todo の Track が始まらない**（作業の始まっていない Todo の Track、`todo_notice.rs`）。
+//!    - dot が始められる企画：Todo の知らせから [`TODO_NUDGE_SECS`] 秒たっても始まらなければ、知らせを
+//!      1回だけ送り直す。送り直してから [`TODO_STALL_SECS`] 秒たっても始まらなければ、利用者に知らせる。
+//!      dot の作業が多い（`todo_notice::BUSY_LIMIT` 件以上動いている）間は、待っているだけなので数えない。
+//!    - dot が始められない企画（dot がいない、作業の開始に承認が要り「使っていいよ」も OFF）：Track が
+//!      最後に変わってから [`UNSTARTABLE_SECS`] 秒たったら、利用者に知らせる。
+//! 2. **作業セッションが失敗で終わったまま**：Todo か作業中の列の Track で、終わっていない作業セッションが
+//!    なく、紐づいた作業セッションが失敗（`Failed`）で終わっているもの。失敗で終わったセッションは
+//!    続きから再開できない（`revive.rs`）ので、dot に新しく始め直すよう知らせる。失敗から
+//!    [`FAILED_NOTICE_SECS`] 秒たっても始め直されていなければ dot に1回知らせ、知らせてから
+//!    [`FAILED_STALL_SECS`] 秒たっても始め直されなければ、利用者に知らせる。dot のいない企画は、すぐ利用者
+//!    に知らせる。失敗から [`FAILED_LOOKBACK_SECS`] 秒より前のものは見ない（昔の失敗をまとめて掘り
+//!    起こさないため）。
+//! 3. **PR が CI 緑のまま止まっている**：しまっていない、Done でない Track の PR（つないだ PR と、つないだ
+//!    Issue の作業の PR）で、CI が通ったまま同じ head で Open なら [`PR_STALL_SECS`] 秒、Draft なら
+//!    [`DRAFT_STALL_SECS`] 秒たったもの。merge は利用者か自動マージかキューの判断なので、Deck は書き込ま
+//!    ずに利用者に知らせる。
+//! 4. **作業中の Track の取り残し**（#49）：しまっていない作業中の列の Track で、次のどれにも当たらない
+//!    もの。紐づいたセッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か、Deck の外で
+//!    使われていて終わっていない。開いた PR があり、CI・レビュー・キューのどれかを待っている（CI が落ちた
+//!    PR は待っていない。状態の読めない PR は待っているものとする）。前の Track か区画の順番を待っている
+//!    （`auto_start` を始める前、前の Track が終わっていない）。Track の作業かセッションについて、利用者の
+//!    答えを待つ判断待ちが開いている。クラウドで作業している。失敗で終わったセッションの止まり（上の 2）で
+//!    見ている。本番の入れ替えなどで作業セッションが止まっても、Track は作業中のまま残り、だれも知らせない
+//!    ため。
+//!    - [`LEFT_NOTICE_SECS`] 秒続いた Track は、看板のカードの Agent の札を赤い「作業中だが、作業が
+//!      動いていない」にする（[`StallWatch::left_behind`] を見張りのたびに `Service::left_tracks` に置き、
+//!      カードを作る側が読む。見張りの覚えを直接読むと、ロックの順が逆になるため）。
+//!    - [`LEFT_NOTICE_SECS`] 秒続いたら dot に1回知らせる。再開できるセッションがあれば
+//!      `send_to_session`、なければ `start_track_session`、PR が merge 済み（close だけの PR は作り直す
+//!      ことがあるので数えない）なら Done の候補として確かめるよう書く。知らせてから [`LEFT_STALL_SECS`]
+//!      秒たっても動かなければ、利用者に知らせる。dot が再開して動いたあと、また止まったときも、知らせ直さ
+//!      ずに利用者に知らせる（知らせた印は、Track が待つものを持つか、作業中の列を出るか、知らせてから
+//!      [`LEFT_FORGET_SECS`] 秒より長く動くまで残す）。知らせたあとに dot が利用者に質問を開いていれば
+//!      待つ。
+//!    - dot がいないか、作業の開始に承認が要り「使っていいよ」も OFF の企画は、[`LEFT_NOTICE_SECS`] 秒で
+//!      利用者に知らせる。ただし Deck のセッションが1つも紐づいていない Track は、人が Deck の外で作業して
+//!      いるものとして見ない。
+//!    - dot の作業が多い間は知らせない（時計は戻さない）。サービスを起動した最初の回に、知らせてから
+//!      [`LEFT_STALL_SECS`] 秒より前の知らせは、dot に知らせ直す（止まっていた間に、dot が知らないまま
+//!      利用者へ知らせないため）。
+//!
+//! 5. **サブエージェントの詰まり**（#98）：作業中の作業セッションと dot の中で、終わっていないサブエージェントが
+//!    動かない、長すぎる、トークンを使いすぎている（`subagent_watch.rs`）。dot には知らせず、すぐ利用者に
+//!    知らせる（止めると作業が失われるので、止めるかは利用者が決める）。サブエージェントが終われば解ける。
+//!
+//! dot が止まっている（プロセスがない）ことは、別に見つけない。dot への知らせ（`queue_dot_result`）が
+//! 止まった dot を起こすため。
+//!
+//! # 知らせ方と上限
+//!
+//! - 利用者への知らせは、企画と種類（上の 1〜5）ごとに1つの判断待ち（`Blocked`、期限なし、`hold`）に
+//!   まとめる。同じ種類の判断待ちが開いている間は、新しく開かない。
+//! - 1つの止まりを利用者に知らせるのは1回まで。止まりが解けて（始まった、merge された、など）また
+//!   止まれば、また知らせる。
+//! - 止まりがすべて解けたら、開いている判断待ちは失効させる（`superseded`）。dot の作業が多い間、
+//!   失敗の時刻が読めない間、同じ head の CI が走り直している間は、数えないが解けたことにもしない
+//!   （行ったり来たりで判断待ちを開き直さないため）。
+//! - Todo の知らせ直しは、実際に送られて（知らせた時刻が進んで）から数える。Todo の止まりで見ている
+//!   Track は、作業セッションの止まりでは見ない（2重に知らせない）。
+//! - dot に送り直す・知らせるのも、1つの Track・セッションに1回まで。
+//! - ドレインの間と、サービスを止める途中は何もしない。
+//! - ハーネス（claude の起動・再開）には触らない。始め直しは dot が `start_track_session` で行う。
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use deck_api::{
+    AgentSession, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
+    AttentionResolved, AttentionStatus, BindingTarget, CiState, Column, DeckEvent, GitHubItem,
+    IssueNumber, Ownership, PrRef, PrState, ProjectId, SessionId, SessionRole, SessionState,
+    TimeoutDefault, Timestamp, Track, TrackId, TrackItem, WorkRef,
+};
+use deck_store::{StoreError, StoredState};
+
+use deck_api::WorkSummary;
+use serde::{Deserialize, Serialize};
+
+use super::dot_workers::WORKER_NOTICE;
+use super::dot_writes::{same_repo, starts_without_approval};
+use super::moved::MovedMemo;
+use super::todo_notice::BUSY_LIMIT;
+use super::{Service, dot_questions, is_ended, lock, subagent_watch, track_order, tracks};
+use crate::coordinator::coordinator_id;
+
+/// 見張りの間隔（5分）。定期の処理（10秒おき）から呼び、この間隔より詰めない。
+pub(crate) const EVERY_SECS: i64 = 5 * 60;
+/// Todo の知らせから、知らせ直すまで（30分）。
+pub(crate) const TODO_NUDGE_SECS: i64 = 30 * 60;
+/// 知らせ直してから、利用者に知らせるまで（30分）。
+pub(crate) const TODO_STALL_SECS: i64 = 30 * 60;
+/// dot が始められない Todo の Track を、利用者に知らせるまで（1時間）。
+pub(crate) const UNSTARTABLE_SECS: i64 = 60 * 60;
+/// 作業セッションが失敗で終わってから、dot に知らせるまで（10分）。
+pub(crate) const FAILED_NOTICE_SECS: i64 = 10 * 60;
+/// dot に知らせてから、利用者に知らせるまで（30分）。
+pub(crate) const FAILED_STALL_SECS: i64 = 30 * 60;
+/// これより前に失敗で終わったセッションは見ない（3日）。
+pub(crate) const FAILED_LOOKBACK_SECS: i64 = 3 * 24 * 60 * 60;
+/// Open の PR が CI 緑のまま止まっていると見なすまで（1時間）。
+pub(crate) const PR_STALL_SECS: i64 = 60 * 60;
+/// Draft の PR が CI 緑のまま止まっていると見なすまで（3時間）。
+pub(crate) const DRAFT_STALL_SECS: i64 = 3 * 60 * 60;
+/// 作業中の Track の取り残しを、dot に知らせるまで（30分）。
+pub(crate) const LEFT_NOTICE_SECS: i64 = 30 * 60;
+/// 取り残しを dot に知らせてから、利用者に知らせるまで（30分）。
+pub(crate) const LEFT_STALL_SECS: i64 = 30 * 60;
+/// 取り残しを dot に知らせたあと動き出した Track の、知らせた印を消すまで（3時間）。
+pub(crate) const LEFT_FORGET_SECS: i64 = 3 * 60 * 60;
+/// 1つの判断待ちに並べる止まりの数の上限。
+const MAX_LINES: usize = 10;
+
+/// 止まりの見張りの判断待ちの ID の頭。
+pub(crate) const STALL_PREFIX: &str = "stall:";
+
+/// 止まりの種類。判断待ちは企画と種類ごとに1つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum StallKind {
+    Todo,
+    Session,
+    Pr,
+    Left,
+    Subagent,
+}
+
+impl StallKind {
+    const ALL: [StallKind; 5] = [
+        StallKind::Todo,
+        StallKind::Session,
+        StallKind::Pr,
+        StallKind::Left,
+        StallKind::Subagent,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            StallKind::Todo => "todo",
+            StallKind::Session => "session",
+            StallKind::Pr => "pr",
+            StallKind::Left => "left",
+            StallKind::Subagent => "subagent",
+        }
+    }
+
+    fn heading(self) -> &'static str {
+        match self {
+            StallKind::Todo => "Todo の Track が始まっていません。",
+            StallKind::Session => {
+                "作業セッションが失敗で終わったまま、Track の作業が止まっています。"
+            }
+            StallKind::Pr => "CI が通ったまま merge されずに止まっている PR があります。",
+            StallKind::Left => "作業中の列にあるのに、作業が動いていない Track があります。",
+            StallKind::Subagent => {
+                "セッションの中のサブエージェントが、止まっているか、長く動きすぎているか、トークンを使いすぎています。"
+            }
+        }
+    }
+
+    /// 企画と種類の判断待ちの ID の頭（このあとに時刻が付く）。
+    fn id_head(self, project: &ProjectId) -> String {
+        format!("{STALL_PREFIX}{}:{}:", self.name(), project.0)
+    }
+}
+
+/// 見つけた止まり1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stall {
+    /// 同じ止まりを2回知らせないための鍵。
+    key: String,
+    project: ProjectId,
+    kind: StallKind,
+    /// 判断待ちに並べる1行。
+    line: String,
+    work: Option<WorkRef>,
+    session: Option<SessionId>,
+}
+
+/// 見張りが見る、保存の外の条件。
+pub(crate) struct Inputs<'a> {
+    /// 企画ごとの、作業の始まっていない Todo の Track（`todo_notice.rs`）。
+    pub(crate) todo: &'a BTreeMap<&'a ProjectId, Vec<&'a Track>>,
+    /// Todo の知らせを送った Track と、その時刻。
+    pub(crate) noticed: &'a BTreeMap<TrackId, Timestamp>,
+    /// 企画に dot がいるか。
+    pub(crate) has_dot: &'a dyn Fn(&ProjectId) -> bool,
+    /// 企画の dot が、承認なしで Track を始められるか。
+    pub(crate) startable: &'a dyn Fn(&ProjectId) -> bool,
+    /// 企画の dot の作業が多く、新しく始めるのを待っているか。
+    pub(crate) busy: &'a dyn Fn(&ProjectId) -> bool,
+    /// 企画の開いている判断待ちが多く、新しい作業の始まりを止めているか（`todo_notice.rs`、#272②）。
+    pub(crate) held: &'a dyn Fn(&ProjectId) -> bool,
+    /// セッションが最後に動いた（失敗で終わった）時刻。
+    pub(crate) moved_at: &'a dyn Fn(&SessionId) -> Option<Timestamp>,
+    /// クラウドで作業する印のある Track か（Deck のセッションでは動かない）。
+    pub(crate) cloud: &'a dyn Fn(&TrackId) -> bool,
+}
+
+/// 1回の見張りで決めたこと。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Plan {
+    /// Todo の知らせを送り直す Track。
+    pub(crate) renotice: Vec<TrackId>,
+    /// dot に送る知らせ（企画、本文）。
+    pub(crate) dot_notices: Vec<(ProjectId, String)>,
+    /// 今の止まりすべて（企画と種類で判断待ちにまとめる）。
+    pub(crate) stalls: Vec<Stall>,
+    /// 今は数えないが、解けてもいない止まり（dot の作業が多い、時刻が読めない、CI の走り直し）。
+    /// 判断待ちの失効と、知らせた印の掃除から外す（行ったり来たりで知らせ直さないため）。
+    pub(crate) held: Vec<(ProjectId, StallKind, String)>,
+}
+
+/// 覚えのファイルの中身。サービスの再起動をまたいで「1回まで」を守るため、dot の記憶のフォルダの
+/// `stall_watch.json` に残す（Deck の保存の形は変えない）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WatchFile {
+    version: u32,
+    /// Todo の知らせを送り直した Track と、その時刻。
+    #[serde(default)]
+    nudged: BTreeMap<TrackId, Timestamp>,
+    /// 失敗で終わったことを dot に知らせたセッションと、その時刻。
+    #[serde(default)]
+    failed: BTreeMap<SessionId, Timestamp>,
+    /// CI が通った PR を最初に見た時刻（`owner/repo#番号@head` ごと）。
+    #[serde(default)]
+    green: BTreeMap<String, Timestamp>,
+    /// 利用者に知らせた止まりの鍵。
+    #[serde(default)]
+    reported: BTreeSet<String>,
+    /// 作業中の列の Track が取り残されているのを最初に見た時刻。
+    #[serde(default)]
+    left: BTreeMap<TrackId, Timestamp>,
+    /// 取り残しを dot に知らせた Track と、その時刻。
+    #[serde(default)]
+    left_told: BTreeMap<TrackId, Timestamp>,
+}
+
+/// 見張りの覚え。見張りだけが取る。
+#[derive(Debug, Default)]
+pub(crate) struct StallWatch {
+    path: Option<PathBuf>,
+    file: WatchFile,
+    last_run: Option<Timestamp>,
+    /// セッションの動いた時刻の覚え（メモリだけ）。
+    moved: MovedMemo,
+    /// 起動してから見張った回数（メモリだけ）。
+    rounds: u32,
+    /// 前の見張りで、dot が利用者に聞いているので待った Track（メモリだけ。看板のカードで赤くしない）。
+    asking: HashSet<TrackId>,
+    /// セッションを最後に権限・入力の待ちか起こす順番待ちで見た時刻（UNIX 時刻のミリ秒、メモリだけ）。
+    /// サブエージェントの無活動を、待っていた間を除いて数えるため。
+    paused: HashMap<SessionId, i64>,
+}
+
+impl StallWatch {
+    /// `dir`（dot の記憶を置くフォルダ）の `stall_watch.json` を読む。空のパスなら保存しない。
+    pub(crate) fn open(dir: &Path) -> Self {
+        if dir.as_os_str().is_empty() {
+            return Self::default();
+        }
+        let path = dir.join("stall_watch.json");
+        let file = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                WatchFile::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => WatchFile::default(),
+            Err(error) => {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                WatchFile::default()
+            }
+        };
+        Self {
+            path: Some(path),
+            file,
+            ..Self::default()
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let file = WatchFile {
+            version: 1,
+            ..self.file.clone()
+        };
+        let result = serde_json::to_string_pretty(&file)
+            .map_err(io::Error::other)
+            .and_then(|text| {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                let temp = path.with_extension("json.tmp");
+                fs::write(&temp, text)?;
+                fs::rename(&temp, path)
+            });
+        if let Err(error) = result {
+            eprintln!("deck-service: {} を保存できない: {error}", path.display());
+        }
+    }
+
+    /// 作業中の列にあるのに、作業が [`LEFT_NOTICE_SECS`] 秒より長く動いていない Track（看板のカードで
+    /// 赤く出す）。続ける人を待っている間（dot が手いっぱい）も含む。dot が利用者に聞いて待っている
+    /// Track は除く（判断待ちで止まっているので、作業が止まったとは言わない）。
+    pub(crate) fn left_behind(&self, now: Timestamp) -> BTreeSet<TrackId> {
+        self.file
+            .left
+            .iter()
+            .filter(|(id, first)| {
+                first.secs_until(now) >= LEFT_NOTICE_SECS && !self.asking.contains(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// 前の見張りから [`EVERY_SECS`] 秒たったか。たっていれば、今を見張った時刻にする。
+    fn due(&mut self, now: Timestamp) -> bool {
+        if self
+            .last_run
+            .is_some_and(|at| at.secs_until(now) < EVERY_SECS)
+        {
+            return false;
+        }
+        self.last_run = Some(now);
+        true
+    }
+
+    /// 今の状態から、止まりと、することを決める。覚えが変われば保存する。
+    pub(crate) fn plan(
+        &mut self,
+        state: &StoredState,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+    ) -> Plan {
+        let before = self.file.clone();
+        let mut plan = Plan::default();
+        self.todo_stalls(now, inputs, &mut plan);
+        let taken = self.session_stalls(state, now, inputs, &mut plan);
+        self.pr_stalls(state, now, &mut plan);
+        self.left_stalls(state, now, inputs, &taken, &mut plan);
+        self.rounds = self.rounds.saturating_add(1);
+        if self.file != before {
+            self.save();
+        }
+        plan
+    }
+
+    fn todo_stalls(&mut self, now: Timestamp, inputs: &Inputs<'_>, plan: &mut Plan) {
+        let mut waiting: HashSet<&TrackId> = HashSet::new();
+        for (project, list) in inputs.todo {
+            waiting.extend(list.iter().map(|t| &t.id));
+            if (inputs.busy)(project) || (inputs.held)(project) {
+                // 待っているだけなので数えないが、前の止まりは解けたことにしない。
+                plan.held.extend(
+                    list.iter()
+                        .map(|t| ((*project).clone(), StallKind::Todo, todo_key(t))),
+                );
+                continue;
+            }
+            let startable = (inputs.has_dot)(project) && (inputs.startable)(project);
+            for track in list {
+                let noticed = inputs.noticed.get(&track.id);
+                let reason = if startable {
+                    match self.file.nudged.get(&track.id) {
+                        // 知らせ直しが実際に送られて（知らせた時刻が進んで）から数える。
+                        Some(nudged) => match noticed {
+                            Some(at) if at >= nudged && at.secs_until(now) >= TODO_STALL_SECS => {
+                                "dot に知らせ直しても始まらない"
+                            }
+                            _ => continue,
+                        },
+                        None => {
+                            if noticed.is_some_and(|at| at.secs_until(now) >= TODO_NUDGE_SECS) {
+                                self.file.nudged.insert(track.id.clone(), now);
+                                plan.renotice.push(track.id.clone());
+                            }
+                            continue;
+                        }
+                    }
+                } else if track.updated_at.secs_until(now) >= UNSTARTABLE_SECS {
+                    if (inputs.has_dot)(project) {
+                        "作業の開始に承認が要り、「使っていいよ」も OFF なので、dot が始められない"
+                    } else {
+                        "企画に dot がいないので、始める人がいない"
+                    }
+                } else {
+                    continue;
+                };
+                plan.stalls.push(Stall {
+                    key: todo_key(track),
+                    project: track.project.clone(),
+                    kind: StallKind::Todo,
+                    line: format!("「{}」{}: {reason}", track.title, issues_text(track)),
+                    work: None,
+                    session: None,
+                });
+            }
+        }
+        // 始まったか Todo から出た Track は、また止まれば知らせ直す。
+        self.file.nudged.retain(|id, _| waiting.contains(id));
+    }
+
+    /// 失敗で終わったセッションの止まり。見た Track（取り残しでは見ない）を返す。
+    fn session_stalls(
+        &mut self,
+        state: &StoredState,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+        plan: &mut Plan,
+    ) -> HashSet<TrackId> {
+        // Todo の止まりで見ている Track は、ここでは見ない（2重に知らせない）。
+        let todo: HashSet<&TrackId> = inputs.todo.values().flatten().map(|t| &t.id).collect();
+        let mut seen: HashSet<SessionId> = HashSet::new();
+        let mut taken: HashSet<TrackId> = HashSet::new();
+        for track in stall_candidates(state).filter(|t| !todo.contains(&t.id)) {
+            let ids = tracks::track_session_ids(track, &state.bindings);
+            let work: Vec<_> = state
+                .sessions
+                .iter()
+                .filter(|s| ids.contains(&s.id) && s.role == Some(SessionRole::Work))
+                .collect();
+            if work.iter().any(|s| !is_ended(s.state)) {
+                continue;
+            }
+            let failed: Vec<_> = work
+                .iter()
+                .filter(|s| s.state == SessionState::Failed)
+                .collect();
+            // 時刻の読めない失敗があれば、今回は決めない（前の止まりは解けたことにしない）。
+            if failed.iter().any(|s| (inputs.moved_at)(&s.id).is_none()) {
+                taken.insert(track.id.clone());
+                for s in failed {
+                    seen.insert(s.id.clone());
+                    plan.held.push((
+                        track.project.clone(),
+                        StallKind::Session,
+                        session_key(&s.id),
+                    ));
+                }
+                continue;
+            }
+            // 失敗で終わったうち、いちばん新しいもの。
+            let Some((session, failed_at)) = failed
+                .iter()
+                .filter_map(|s| (inputs.moved_at)(&s.id).map(|at| (**s, at)))
+                .filter(|(_, at)| at.secs_until(now) < FAILED_LOOKBACK_SECS)
+                .max_by_key(|(s, at)| (*at, s.id.clone()))
+            else {
+                continue;
+            };
+            // 失敗のあとに正常に終わったセッションがあれば、作業は続いて終わっている。
+            let finished_later = work.iter().any(|s| {
+                s.state == SessionState::Done
+                    && (inputs.moved_at)(&s.id).is_some_and(|at| at > failed_at)
+            });
+            if finished_later {
+                continue;
+            }
+            seen.insert(session.id.clone());
+            taken.insert(track.id.clone());
+            let name = session.name.as_deref().unwrap_or("作業");
+            let stall = |reason: &str| Stall {
+                key: session_key(&session.id),
+                project: track.project.clone(),
+                kind: StallKind::Session,
+                line: format!(
+                    "「{}」{}（作業セッション「{name}」）: {reason}",
+                    track.title,
+                    issues_text(track)
+                ),
+                work: first_work(track, state),
+                session: Some(session.id.clone()),
+            };
+            if !(inputs.has_dot)(&track.project) {
+                if failed_at.secs_until(now) >= FAILED_NOTICE_SECS {
+                    plan.stalls
+                        .push(stall("企画に dot がいないので、始め直す人がいない"));
+                }
+                continue;
+            }
+            match self.file.failed.get(&session.id) {
+                Some(at) if at.secs_until(now) >= FAILED_STALL_SECS => {
+                    plan.stalls.push(stall("dot に知らせても始め直されない"));
+                }
+                Some(_) => {}
+                None if failed_at.secs_until(now) >= FAILED_NOTICE_SECS => {
+                    self.file.failed.insert(session.id.clone(), now);
+                    plan.dot_notices.push((
+                        track.project.clone(),
+                        format!(
+                            "{WORKER_NOTICE}作業セッション「{name}」（ID {}）が失敗で終わったまま、\
+                             Track「{}」（Track {}）の作業が止まっています。失敗で終わったセッションは\
+                             続きから再開できないので、続けるなら start_track_session でこの Track の作業を\
+                             始め直してください。始め直せない理由があれば、ask_user で利用者に伝えてください。",
+                            session.id, track.title, track.id
+                        ),
+                    ));
+                }
+                None => {}
+            }
+        }
+        self.file.failed.retain(|id, _| seen.contains(id));
+        taken
+    }
+
+    fn pr_stalls(&mut self, state: &StoredState, now: Timestamp, plan: &mut Plan) {
+        let prs = pr_refs(state);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut listed: HashSet<GitHubItem> = HashSet::new();
+        for track in state
+            .tracks
+            .iter()
+            .filter(|t| t.archived_at.is_none() && t.column != Column::Done)
+        {
+            for item in track_prs(track, state) {
+                let Some((pr, work)) = prs.get(&item) else {
+                    continue;
+                };
+                let Some(head) = &pr.head_sha else {
+                    continue;
+                };
+                let limit = match pr.state {
+                    PrState::Open => PR_STALL_SECS,
+                    PrState::Draft => DRAFT_STALL_SECS,
+                    PrState::Merged | PrState::Closed => continue,
+                };
+                let name = format!(
+                    "{}/{}#{}",
+                    item.repo().owner,
+                    item.repo().name,
+                    item.number().0
+                );
+                let short: String = head.chars().take(7).collect();
+                let key = format!("pr:{name}:{short}");
+                let green_key = format!("{name}@{head}");
+                match pr.ci {
+                    Some(CiState::Passed) => {}
+                    // 同じ head の CI の走り直し。時計は止めず、解けたことにもしない。
+                    Some(CiState::Pending) if self.file.green.contains_key(&green_key) => {
+                        seen.insert(green_key);
+                        plan.held.push((track.project.clone(), StallKind::Pr, key));
+                        continue;
+                    }
+                    _ => continue,
+                }
+                let first = *self.file.green.entry(green_key.clone()).or_insert(now);
+                seen.insert(green_key);
+                // 同じ PR を2つの Track がつないでいても、1回だけ並べる。
+                if first.secs_until(now) < limit || !listed.insert(item.clone()) {
+                    continue;
+                }
+                let what = match pr.state {
+                    PrState::Draft => "Draft のまま",
+                    _ => "merge されないまま",
+                };
+                plan.stalls.push(Stall {
+                    key,
+                    project: track.project.clone(),
+                    kind: StallKind::Pr,
+                    line: format!(
+                        "PR {name}（「{}」、head {short}）: CI が通ってから{}分、{what}",
+                        track.title,
+                        first.secs_until(now) / 60,
+                    ),
+                    work: Some(work.clone()),
+                    session: None,
+                });
+            }
+        }
+        self.file.green.retain(|key, _| seen.contains(key));
+    }
+
+    fn left_stalls(
+        &mut self,
+        state: &StoredState,
+        now: Timestamp,
+        inputs: &Inputs<'_>,
+        taken: &HashSet<TrackId>,
+        plan: &mut Plan,
+    ) {
+        let prs = pr_refs(state);
+        let first_round = self.rounds == 0;
+        // 時計を続ける Track と、dot に知らせた印を残す Track。動いている間は時計だけ止め、知らせた印は
+        // 残す（dot が再開してもまた止まるのを繰り返すとき、知らせ直さずに利用者へ知らせるため）。
+        let mut counting: HashSet<TrackId> = HashSet::new();
+        let mut told: HashSet<TrackId> = HashSet::new();
+        let mut asking: HashSet<TrackId> = HashSet::new();
+        for track in state
+            .tracks
+            .iter()
+            .filter(|t| t.archived_at.is_none() && t.column == Column::InProgress)
+        {
+            if taken.contains(&track.id)
+                || (inputs.cloud)(&track.id)
+                || waits_in_order(track, state)
+                || asks_user(track, state)
+            {
+                continue;
+            }
+            let Some(pr) = pr_look(track, state, &prs) else {
+                continue;
+            };
+            let ids = tracks::track_session_ids(track, &state.bindings);
+            let bound: Vec<&AgentSession> = state
+                .sessions
+                .iter()
+                .filter(|s| ids.contains(&s.id) && s.role != Some(SessionRole::Coordinator))
+                .collect();
+            let told_at = self.file.left_told.get(&track.id).copied();
+            // 動いているセッションか、外で（人が）使っている終わっていないセッションがあれば、待つ。
+            if bound.iter().any(|s| {
+                is_moving(s.state)
+                    || (!matches!(s.ownership, Ownership::Owned(_)) && !is_ended(s.state))
+            }) {
+                // 知らせてから長く動いていれば、知らせた印を消す（次に止まったら、また dot に知らせる）。
+                if told_at.is_some_and(|at| at.secs_until(now) < LEFT_FORGET_SECS) {
+                    told.insert(track.id.clone());
+                }
+                continue;
+            }
+            told.insert(track.id.clone());
+            let work: Vec<&AgentSession> = bound
+                .iter()
+                .filter(|s| s.role == Some(SessionRole::Work))
+                .copied()
+                .collect();
+            let owned = work
+                .iter()
+                .any(|s| matches!(s.ownership, Ownership::Owned(_)));
+            let starter = (inputs.has_dot)(&track.project) && (inputs.startable)(&track.project);
+            // 続ける人のいない企画で、Deck のセッションが1つもない Track は、人が Deck の外で作業して
+            // いるものとして見ない。
+            if !starter && !owned {
+                continue;
+            }
+            counting.insert(track.id.clone());
+            // dot が利用者に聞いている間（知らせたあとに開いた、この企画の dot の質問）は判断待ちなので、
+            // 手いっぱいで待つときも、カードで赤くしない。
+            let dot_asks = told_at.is_some_and(|at| dot_asks_since(&track.project, at, state));
+            if dot_asks {
+                asking.insert(track.id.clone());
+            }
+            if (inputs.busy)(&track.project) {
+                // 待っているだけなので数えない（時計は戻さない）が、前の止まりは解けたことにしない。
+                plan.held
+                    .push((track.project.clone(), StallKind::Left, left_key(track)));
+                continue;
+            }
+            // dot が利用者に聞いている間は待つ。
+            if dot_asks {
+                continue;
+            }
+            let first = *self.file.left.entry(track.id.clone()).or_insert(now);
+            if first.secs_until(now) < LEFT_NOTICE_SECS {
+                continue;
+            }
+            // 再開できる（終わっていない、Deck の持つ）セッション。なければ最後のセッション。
+            let resumable = work
+                .iter()
+                .rev()
+                .find(|s| !is_ended(s.state) && matches!(s.ownership, Ownership::Owned(_)))
+                .copied();
+            let last = resumable.or_else(|| work.last().copied());
+            let detail = left_detail(last, resumable.is_some(), &pr);
+            let stall = |reason: &str| Stall {
+                key: left_key(track),
+                project: track.project.clone(),
+                kind: StallKind::Left,
+                line: format!(
+                    "「{}」{}: {detail}。{reason}",
+                    track.title,
+                    issues_text(track)
+                ),
+                work: first_work(track, state),
+                session: last.map(|s| s.id.clone()),
+            };
+            // 起動の直後は、止まっていたことを dot がまだ知らないので、古い知らせは知らせ直す。
+            let told_at = told_at.filter(|at| !first_round || at.secs_until(now) < LEFT_STALL_SECS);
+            let report = if !starter {
+                Some(if (inputs.has_dot)(&track.project) {
+                    "作業の開始に承認が要り、「使っていいよ」も OFF なので、dot が続けられない"
+                } else {
+                    "企画に dot がいないので、続ける人がいない"
+                })
+            } else {
+                match told_at {
+                    Some(at) if at.secs_until(now) >= LEFT_STALL_SECS => {
+                        Some("dot に知らせても動かない")
+                    }
+                    Some(_) => None,
+                    None => {
+                        self.file.left_told.insert(track.id.clone(), now);
+                        plan.dot_notices.push((
+                            track.project.clone(),
+                            format!(
+                                "{WORKER_NOTICE}Track「{}」（Track {}）は作業中の列にありますが、作業が\
+                                 動いていません（{detail}）。{}進められない理由があれば、ask_user で\
+                                 利用者に伝えてください。",
+                                track.title,
+                                track.id,
+                                left_hint(resumable, &pr)
+                            ),
+                        ));
+                        None
+                    }
+                }
+            };
+            if let Some(reason) = report {
+                plan.stalls.push(stall(reason));
+            }
+        }
+        self.file.left.retain(|id, _| counting.contains(id));
+        self.asking = asking;
+        self.file.left_told.retain(|id, _| told.contains(id));
+    }
+}
+
+fn left_key(track: &Track) -> String {
+    format!("left:{}", track.id)
+}
+
+fn todo_key(track: &Track) -> String {
+    format!("todo:{}", track.id)
+}
+
+fn session_key(id: &SessionId) -> String {
+    format!("session:{id}")
+}
+
+/// セッションの止まりを見る Track（しまっていない、Todo か作業中の列）。
+fn stall_candidates(state: &StoredState) -> impl Iterator<Item = &Track> {
+    state.tracks.iter().filter(|t| {
+        t.archived_at.is_none() && matches!(t.column, Column::Todo | Column::InProgress)
+    })
+}
+
+/// 保存の作業の PR を、PR から引けるようにする。
+fn pr_refs(state: &StoredState) -> HashMap<GitHubItem, (&PrRef, WorkRef)> {
+    let mut prs = HashMap::new();
+    for work in &state.works {
+        if let Some(pr) = &work.pr {
+            prs.insert(
+                GitHubItem::new(work.work.repo.clone(), IssueNumber(pr.number)),
+                (pr, work.work.clone()),
+            );
+        }
+    }
+    prs
+}
+
+/// Track のつないだ Issue の作業（保存の作業。リポジトリの名前は大文字と小文字を区別しない）。
+fn linked_works<'s>(track: &Track, state: &'s StoredState) -> Vec<&'s WorkSummary> {
+    let mut works = Vec::new();
+    for link in &track.links {
+        if let TrackItem::Issue(issue) = &link.item {
+            works.extend(state.works.iter().filter(|w| {
+                w.work.project == track.project
+                    && w.work.issue == issue.number()
+                    && same_repo(&w.work.repo, issue.repo())
+            }));
+        }
+    }
+    works
+}
+
+/// Track の PR。つないだ PR と、つないだ Issue の作業の PR。
+fn track_prs(track: &Track, state: &StoredState) -> Vec<GitHubItem> {
+    let mut items: Vec<GitHubItem> = track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Pr(item) => Some(item.clone()),
+            _ => None,
+        })
+        .collect();
+    for work in linked_works(track, state) {
+        if let Some(pr) = &work.pr {
+            items.push(GitHubItem::new(
+                work.work.repo.clone(),
+                IssueNumber(pr.number),
+            ));
+        }
+    }
+    let mut seen = HashSet::new();
+    items.retain(|item| seen.insert(item.clone()));
+    items
+}
+
+/// Track のつないだ Issue（「（#12・#13）」）。なければ空。
+fn issues_text(track: &Track) -> String {
+    let issues: Vec<String> = track
+        .links
+        .iter()
+        .filter_map(|link| match &link.item {
+            TrackItem::Issue(item) => Some(format!("#{}", item.number().0)),
+            _ => None,
+        })
+        .collect();
+    if issues.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", issues.join("・"))
+    }
+}
+
+/// Track の最初の Issue の、保存の作業。
+fn first_work(track: &Track, state: &StoredState) -> Option<WorkRef> {
+    linked_works(track, state).first().map(|w| w.work.clone())
+}
+
+/// 作業セッションが動いている（ターンの途中、起こす順番待ち、権限や入力の待ち）か。
+fn is_moving(state: SessionState) -> bool {
+    matches!(
+        state,
+        SessionState::Working
+            | SessionState::Queued
+            | SessionState::WaitingPermission
+            | SessionState::WaitingInput
+    )
+}
+
+/// 前の Track か区画の順番を待っているか（自動で始める前か、前の Track が終わっていない）。
+fn waits_in_order(track: &Track, state: &StoredState) -> bool {
+    if track
+        .auto_start
+        .as_ref()
+        .is_some_and(|auto| auto.started.is_none())
+    {
+        return true;
+    }
+    track
+        .after
+        .iter()
+        .filter_map(|id| state.tracks.iter().find(|t| &t.id == id))
+        .any(|t| t.archived_at.is_none() && !track_order::is_done(t, &state.works))
+}
+
+/// Track の作業かセッションについて、利用者の答えを待つ判断待ちが開いているか（止まりの知らせは除く）。
+fn asks_user(track: &Track, state: &StoredState) -> bool {
+    let sessions = tracks::track_session_ids(track, &state.bindings);
+    let works: Vec<&WorkRef> = linked_works(track, state).iter().map(|w| &w.work).collect();
+    state.open_attention.iter().any(|a| {
+        !a.id.0.starts_with(STALL_PREFIX)
+            && (a.work.as_ref().is_some_and(|w| works.contains(&w))
+                || a.session.as_ref().is_some_and(|s| sessions.contains(s)))
+    })
+}
+
+/// 企画の dot が `since` 以後に開いた、利用者への質問が開いているか。
+fn dot_asks_since(project: &ProjectId, since: Timestamp, state: &StoredState) -> bool {
+    let head = dot_questions::ask_id_head(&coordinator_id(project));
+    state
+        .open_attention
+        .iter()
+        .any(|a| a.id.0.starts_with(&head) && a.created_at >= since)
+}
+
+/// 取り残された Track の PR の様子。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeftPr {
+    /// PR がない（close されただけの PR は作り直すことがあるので、ないのと同じに扱う）。
+    Nothing,
+    /// 開いた PR の CI が落ちている（`owner/repo#番号`）。
+    Failed(String),
+    /// 開いた PR がなく、merge された PR がある（Done の候補）。
+    Finished,
+}
+
+/// Track の PR が何かを待っていれば `None`（取り残しではない）。
+fn pr_look(
+    track: &Track,
+    state: &StoredState,
+    prs: &HashMap<GitHubItem, (&PrRef, WorkRef)>,
+) -> Option<LeftPr> {
+    let items = track_prs(track, state);
+    if items.is_empty() {
+        return Some(LeftPr::Nothing);
+    }
+    let mut failed = None;
+    let mut merged = false;
+    for item in &items {
+        // 状態の読めない PR は、待っているものとする。
+        let (pr, _) = prs.get(item)?;
+        match pr.state {
+            PrState::Open | PrState::Draft => {
+                if pr.ci != Some(CiState::Failed) {
+                    return None;
+                }
+                failed.get_or_insert_with(|| {
+                    format!(
+                        "{}/{}#{}",
+                        item.repo().owner,
+                        item.repo().name,
+                        item.number().0
+                    )
+                });
+            }
+            PrState::Merged => merged = true,
+            PrState::Closed => {}
+        }
+    }
+    Some(match failed {
+        Some(name) => LeftPr::Failed(name),
+        None if merged => LeftPr::Finished,
+        None => LeftPr::Nothing,
+    })
+}
+
+fn state_text(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Idle => "次の指示を待ったまま（idle）",
+        SessionState::Interrupted => "中断したまま",
+        SessionState::Unknown => "状態が分からないまま（サービスの入れ替えなどで止まった）",
+        SessionState::Done => "正常に終わり",
+        SessionState::Failed => "失敗で終わり",
+        _ => "止まったまま",
+    }
+}
+
+/// 取り残しの様子（「作業セッション「x」は…、PR は…」）。
+fn left_detail(last: Option<&AgentSession>, resumable: bool, pr: &LeftPr) -> String {
+    let session = match last {
+        Some(s) => {
+            let name = s.name.as_deref().unwrap_or("作業");
+            if resumable {
+                format!("作業セッション「{name}」は{}", state_text(s.state))
+            } else {
+                format!("最後の作業セッション「{name}」は{}", state_text(s.state))
+            }
+        }
+        None => "作業セッションがなく".to_owned(),
+    };
+    let pr = match pr {
+        LeftPr::Nothing => "PR もない".to_owned(),
+        LeftPr::Failed(name) => format!("PR {name} は CI が落ちたまま"),
+        LeftPr::Finished => "PR は merge 済み（Done の候補）".to_owned(),
+    };
+    format!("{session}、{pr}")
+}
+
+/// dot への知らせの、続け方。
+fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
+    if *pr == LeftPr::Finished {
+        return "PR が merge 済みです。作業が終わったか確かめ、終わっていれば move_track で Done に移してください\
+                （Issue を閉じるかは利用者が決めます）。続きがあれば start_track_session で始めてください。"
+            .to_owned();
+    }
+    match resumable {
+        Some(s) => format!(
+            "セッション「{}」（ID {}）は send_to_session で送れば同じ会話を再開できます。\
+             再開できなければ start_track_session でこの Track の作業を始め直してください。",
+            s.name.as_deref().unwrap_or("作業"),
+            s.id
+        ),
+        None => "start_track_session でこの Track の作業を始めてください。".to_owned(),
+    }
+}
+
+/// 止まりの判断待ちの ID から、種類と企画を読む（`stall:<種類>:<企画>:<時刻>`）。
+pub(super) fn parse_id(id: &AttentionId) -> Option<(StallKind, ProjectId)> {
+    let rest = id.0.strip_prefix(STALL_PREFIX)?;
+    let (kind, rest) = rest.split_once(':')?;
+    let (project, _) = rest.rsplit_once(':')?;
+    let kind = StallKind::ALL.into_iter().find(|k| k.name() == kind)?;
+    Some((kind, ProjectId(project.to_owned())))
+}
+
+/// セッションが紐づいている企画（最初に見つかった紐づけ）。
+fn session_projects(state: &StoredState) -> HashMap<SessionId, ProjectId> {
+    let track_projects: HashMap<&TrackId, &ProjectId> =
+        state.tracks.iter().map(|t| (&t.id, &t.project)).collect();
+    let mut map = HashMap::new();
+    for binding in &state.bindings {
+        let project = match &binding.target {
+            BindingTarget::Project(project) => Some(project.clone()),
+            BindingTarget::Work(work) => Some(work.project.clone()),
+            BindingTarget::Track(track) => track_projects.get(track).map(|p| (*p).clone()),
+        };
+        if let Some(project) = project {
+            map.entry(binding.session.clone()).or_insert(project);
+        }
+    }
+    map
+}
+
+/// セッションが紐づいている Track の題（最初に見つかった紐づけ）。
+fn session_titles(state: &StoredState) -> HashMap<SessionId, String> {
+    let titles: HashMap<&TrackId, &str> = state
+        .tracks
+        .iter()
+        .map(|t| (&t.id, t.title.as_str()))
+        .collect();
+    let mut map = HashMap::new();
+    for binding in &state.bindings {
+        if let BindingTarget::Track(track) = &binding.target
+            && let Some(title) = titles.get(track)
+        {
+            map.entry(binding.session.clone())
+                .or_insert_with(|| format!("「{title}」"));
+        }
+    }
+    map
+}
+
+/// 判断待ちの問い。
+fn ask_text(kind: StallKind, stalls: &[&Stall]) -> String {
+    let mut lines = vec![kind.heading().to_owned()];
+    for stall in stalls.iter().take(MAX_LINES) {
+        lines.push(format!("- {}", stall.line));
+    }
+    if stalls.len() > MAX_LINES {
+        lines.push(format!("- ほか {} 件", stalls.len() - MAX_LINES));
+    }
+    lines.join("\n")
+}
+
+impl Service {
+    /// 開発の止まりを見張る。定期の処理から呼び、[`EVERY_SECS`] 秒より詰めない。
+    pub fn watch_stalls(&self) -> Result<(), StoreError> {
+        if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let now = self.clock.now();
+        if !lock(&self.stall_watch).due(now) {
+            return Ok(());
+        }
+        let state = lock(&self.inner).store.state()?;
+        let todo = self.waiting_todo(&state);
+        let busy = self.busy_workers(&state);
+        let go_ahead = self.devices.go_ahead();
+        let dots: HashSet<_> = lock(&self.dots).keys().cloned().collect();
+        let noticed = lock(&self.todo_notices).noticed().clone();
+        // 止まりを見る Track の、失敗で終わった作業セッションの動いた時刻だけを読む（読むのは重い）。
+        let failed: HashSet<&SessionId> = stall_candidates(&state)
+            .flat_map(|t| tracks::track_session_ids(t, &state.bindings))
+            .collect();
+        let failed: Vec<&SessionId> = state
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.role == Some(SessionRole::Work) && is_ended(s.state) && failed.contains(&s.id)
+            })
+            .map(|s| &s.id)
+            .collect();
+        let moved: HashMap<SessionId, Timestamp> = {
+            let mut watch = lock(&self.stall_watch);
+            let inner = lock(&self.inner);
+            let mut round = watch.moved.round();
+            let moved = failed
+                .into_iter()
+                .filter_map(|id| {
+                    round
+                        .get(inner.store.as_ref(), id)
+                        .map(|at| (id.clone(), at))
+                })
+                .collect();
+            round.finish(&mut watch.moved);
+            moved
+        };
+        let has_dot = |project: &ProjectId| dots.contains(&coordinator_id(project));
+        let startable = |project: &ProjectId| go_ahead || starts_without_approval(&state, project);
+        let busy = |project: &ProjectId| {
+            busy.get(&coordinator_id(project)).copied().unwrap_or(0) >= BUSY_LIMIT
+        };
+        let held = super::todo_notice::attention_held(&state);
+        let held = |project: &ProjectId| held.contains_key(project);
+        let moved_at = |id: &SessionId| moved.get(id).copied();
+        // クラウドで作業する Track（作業中の列だけを先に読む。見張りの覚えを持ったまま取らないため）。
+        let cloud: HashSet<TrackId> = state
+            .tracks
+            .iter()
+            .filter(|t| t.column == Column::InProgress && self.cloud_thread(&t.id).is_some())
+            .map(|t| t.id.clone())
+            .collect();
+        let cloud = |id: &TrackId| cloud.contains(id);
+        let inputs = Inputs {
+            todo: &todo,
+            noticed: &noticed,
+            has_dot: &has_dot,
+            startable: &startable,
+            busy: &busy,
+            held: &held,
+            moved_at: &moved_at,
+            cloud: &cloud,
+        };
+        let (mut plan, left) = {
+            let mut watch = lock(&self.stall_watch);
+            let plan = watch.plan(&state, now, &inputs);
+            (plan, watch.left_behind(now))
+        };
+        self.add_subagent_stalls(&state, now, &mut plan);
+        // 看板のカードが読む、取り残しの Track の一覧（見張りの覚えを直接読むとロックの順が逆になる）。
+        *lock(&self.left_tracks) = left;
+        if !plan.renotice.is_empty() {
+            eprintln!(
+                "deck-service: 止まりの見張り: Todo の Track を知らせ直す: {:?}",
+                plan.renotice
+            );
+            lock(&self.todo_notices).forget(&plan.renotice);
+        }
+        if !plan.dot_notices.is_empty() {
+            let mut runtime = lock(&self.runtime);
+            for (project, text) in &plan.dot_notices {
+                eprintln!("deck-service: 止まりの見張り: {project} の dot に止まりを知らせる");
+                self.queue_dot_result(runtime.as_mut(), &coordinator_id(project), text.clone());
+            }
+        }
+        self.report_stalls(&state, &plan, now);
+        Ok(())
+    }
+
+    /// サブエージェントの詰まり・無活動・使いすぎ（`subagent_watch.rs`）を、止まりに足す（#98）。
+    /// 実行の記録を読めなければ、知らせた印をそのまま残す（読めないだけで解けたことにしない）。
+    fn add_subagent_stalls(&self, state: &StoredState, now: Timestamp, plan: &mut Plan) {
+        let now_ms = now.unix_secs() * 1000;
+        let resumed = {
+            let mut watch = lock(&self.stall_watch);
+            let paused = &mut watch.paused;
+            paused.retain(|id, _| {
+                state
+                    .sessions
+                    .iter()
+                    .any(|s| &s.id == id && !is_ended(s.state))
+            });
+            for session in &state.sessions {
+                if matches!(
+                    session.state,
+                    SessionState::WaitingPermission
+                        | SessionState::WaitingInput
+                        | SessionState::Queued
+                ) {
+                    paused.insert(session.id.clone(), now_ms);
+                }
+            }
+            paused.clone()
+        };
+        match self.subagent_stalls(state, now_ms, &resumed) {
+            Ok(stalls) => plan.stalls.extend(stalls),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 止まりの見張り: サブエージェントの記録を読めない: {error}"
+                );
+                let watch = lock(&self.stall_watch);
+                for key in watch
+                    .file
+                    .reported
+                    .iter()
+                    .filter(|key| key.starts_with(subagent_watch::KEY_PREFIX))
+                {
+                    if let Some(project) = subagent_watch::key_project(key) {
+                        plan.held.push((project, StallKind::Subagent, key.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 作業中（ターンの途中）の作業セッションと dot の、終わっていないサブエージェントの止まり。
+    /// サブエージェントが動いているセッションだけを、1つずつ読む（読むたびにロックを取り直す）。
+    fn subagent_stalls(
+        &self,
+        state: &StoredState,
+        now_ms: i64,
+        resumed: &HashMap<SessionId, i64>,
+    ) -> Result<Vec<Stall>, StoreError> {
+        let working: Vec<SessionId> = state
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.state == SessionState::Working
+                    && matches!(s.role, Some(SessionRole::Work | SessionRole::Coordinator))
+            })
+            .map(|s| s.id.clone())
+            .collect();
+        if working.is_empty() {
+            return Ok(Vec::new());
+        }
+        let running = |kind: deck_api::SpanKind| -> Result<Vec<deck_api::TraceSpan>, StoreError> {
+            lock(&self.inner).store.find_spans(&deck_store::SpanFilter {
+                sessions: Some(working.clone()),
+                kind: Some(kind),
+                status: Some(deck_api::SpanStatus::Running),
+                min_ms: 0,
+                since_ms: now_ms - subagent_watch::LOOKBACK_SECS * 1000,
+                now_ms,
+                limit: subagent_watch::MAX_RUNNING,
+            })
+        };
+        let open_turns: HashSet<String> = running(deck_api::SpanKind::Turn)?
+            .into_iter()
+            .map(|span| span.span_id)
+            .collect();
+        // サブエージェントが動いているセッションと、いちばん早く始まったサブエージェントの時刻。終わった
+        // ターンに残ったものは数えない（読む範囲を古くに広げないため）。
+        let mut since: BTreeMap<SessionId, i64> = BTreeMap::new();
+        for span in running(deck_api::SpanKind::Tool)? {
+            if !subagent_watch::is_subagent(&span)
+                || span
+                    .turn_id
+                    .as_ref()
+                    .is_some_and(|turn| !open_turns.contains(&turn.0))
+            {
+                continue;
+            }
+            let start = since.entry(span.session.clone()).or_insert(span.started_ms);
+            *start = (*start).min(span.started_ms);
+        }
+        let mut findings = Vec::new();
+        for (session, since_ms) in since {
+            let spans = lock(&self.inner)
+                .store
+                .find_spans(&deck_store::SpanFilter {
+                    sessions: Some(vec![session.clone()]),
+                    kind: None,
+                    status: None,
+                    min_ms: 0,
+                    since_ms,
+                    now_ms,
+                    limit: subagent_watch::MAX_SPANS,
+                })?;
+            findings.extend(subagent_watch::find(
+                subagent_watch::Read {
+                    spans: &spans,
+                    complete: spans.len() < subagent_watch::MAX_SPANS as usize,
+                    resumed_ms: resumed.get(&session).copied(),
+                    open_turns: &open_turns,
+                },
+                now_ms,
+            ));
+        }
+        let projects = session_projects(state);
+        let titles = session_titles(state);
+        let mut seen = HashSet::new();
+        Ok(findings
+            .into_iter()
+            .filter_map(|finding| {
+                let project = projects.get(&finding.session)?.clone();
+                let key = finding.key(&project);
+                if !seen.insert(key.clone()) {
+                    return None;
+                }
+                let session = state.sessions.iter().find(|s| s.id == finding.session)?;
+                let who = titles
+                    .get(&finding.session)
+                    .cloned()
+                    .or_else(|| session.name.clone())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "セッション {}",
+                            finding.session.0.chars().take(8).collect::<String>()
+                        )
+                    });
+                let work = state
+                    .bindings
+                    .iter()
+                    .filter(|b| b.session == finding.session)
+                    .find_map(|b| match &b.target {
+                        BindingTarget::Work(work) => Some(work.clone()),
+                        _ => None,
+                    });
+                Some(Stall {
+                    key,
+                    project,
+                    kind: StallKind::Subagent,
+                    line: finding.line(&who),
+                    work,
+                    session: Some(finding.session.clone()),
+                })
+            })
+            .collect())
+    }
+
+    /// 止まりを企画と種類ごとの判断待ちで知らせ、解けた種類の判断待ちを失効させる。
+    fn report_stalls(&self, state: &StoredState, plan: &Plan, now: Timestamp) {
+        let mut groups: BTreeMap<(&ProjectId, StallKind), Vec<&Stall>> = BTreeMap::new();
+        for stall in &plan.stalls {
+            groups
+                .entry((&stall.project, stall.kind))
+                .or_default()
+                .push(stall);
+        }
+        let held: HashSet<(&ProjectId, StallKind)> =
+            plan.held.iter().map(|(p, kind, _)| (p, *kind)).collect();
+        let current: HashSet<&str> = plan
+            .stalls
+            .iter()
+            .map(|s| s.key.as_str())
+            .chain(plan.held.iter().map(|(_, _, key)| key.as_str()))
+            .collect();
+        let mut watch = lock(&self.stall_watch);
+        let before = watch.file.reported.len();
+        watch
+            .file
+            .reported
+            .retain(|key| current.contains(key.as_str()));
+        let mut changed = watch.file.reported.len() != before;
+        // 止まりがなくなった種類の、開いている判断待ちは失効させる。
+        for open in state
+            .open_attention
+            .iter()
+            .filter(|a| a.id.0.starts_with(STALL_PREFIX))
+        {
+            let still = parse_id(&open.id).is_some_and(|(kind, project)| {
+                groups.contains_key(&(&project, kind)) || held.contains(&(&project, kind))
+            });
+            if !still {
+                self.close_stall(&open.id, now);
+            }
+        }
+        for ((project, kind), list) in groups {
+            let head = kind.id_head(project);
+            if state
+                .open_attention
+                .iter()
+                .any(|a| a.id.0.starts_with(&head))
+            {
+                continue;
+            }
+            if list.iter().all(|s| watch.file.reported.contains(&s.key)) {
+                continue;
+            }
+            let single = (list.len() == 1).then(|| list[0]);
+            let item = AttentionItem {
+                id: AttentionId(format!("{head}{:x}", now.unix_secs())),
+                kind: AttentionKind::Blocked,
+                status: AttentionStatus::Open,
+                ask: ask_text(kind, &list),
+                options: Vec::new(),
+                multi_select: false,
+                recommended: None,
+                work: single.and_then(|s| s.work.clone()),
+                session: single.and_then(|s| s.session.clone()),
+                permission: None,
+                answer: None,
+                created_at: now,
+                resolved_at: None,
+                // 知らせるだけなので期限なしで待ち、止まりが解ければ Deck が失効させる。
+                deadline: None,
+                on_timeout: TimeoutDefault::Hold,
+                premise: None,
+                replaces: None,
+                resolution: None,
+                risk: None,
+                by_policy: None,
+                reversal: None,
+                display: None,
+            };
+            let mut inner = lock(&self.inner);
+            match self.record(&mut inner, now, DeckEvent::AttentionOpened(item)) {
+                Ok(()) => {
+                    eprintln!(
+                        "deck-service: 止まりの見張り: {project} の止まり（{}）を {} 件知らせた",
+                        kind.name(),
+                        list.len()
+                    );
+                    watch
+                        .file
+                        .reported
+                        .extend(list.iter().map(|s| s.key.clone()));
+                    changed = true;
+                }
+                Err(error) => eprintln!(
+                    "deck-service: 止まりの判断待ちを開けない（次の回に開き直す）: {error}"
+                ),
+            }
+        }
+        if changed {
+            watch.save();
+        }
+    }
+
+    /// 止まり（やぶつかり）が解けた判断待ちを失効させる。
+    pub(super) fn close_stall(&self, id: &AttentionId, now: Timestamp) {
+        let resolved = AttentionResolved {
+            id: id.clone(),
+            status: AttentionStatus::Dismissed,
+            answer: None,
+            resolved_at: now,
+            resolution: Some(AttentionResolution::Superseded),
+        };
+        let mut inner = lock(&self.inner);
+        let open = inner
+            .store
+            .attention(id)
+            .is_ok_and(|item| item.status == AttentionStatus::Open);
+        if !open {
+            return;
+        }
+        if let Err(error) = self.record(&mut inner, now, DeckEvent::AttentionResolved(resolved)) {
+            eprintln!("deck-service: 解けた止まりの判断待ちを閉じられない: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deck_api::{
+        AgentSession, BindingTarget, Freshness, HostId, LinkOrigin, OwnedProcess, Ownership,
+        Provider, RepoRef, TrackLink, WorkBinding, WorkSummary,
+    };
+
+    const T: i64 = 1_796_117_400;
+
+    fn at(offset: i64) -> Timestamp {
+        Timestamp::from_unix_secs(T + offset).unwrap()
+    }
+
+    fn repo() -> RepoRef {
+        RepoRef {
+            owner: "o".into(),
+            name: "r".into(),
+        }
+    }
+
+    fn project() -> ProjectId {
+        ProjectId("p".into())
+    }
+
+    fn track(id: &str, column: Column, issue: u32) -> Track {
+        Track {
+            id: TrackId(id.into()),
+            project: project(),
+            title: id.into(),
+            column,
+            priority: None,
+            tags: vec![],
+            links: vec![TrackLink {
+                item: TrackItem::Issue(GitHubItem::new(repo(), IssueNumber(issue))),
+                origin: LinkOrigin::Auto,
+            }],
+            created_at: at(0),
+            updated_at: at(0),
+            archived_at: None,
+            after: vec![],
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        }
+    }
+
+    fn work(issue: u32, pr: Option<(u32, PrState, Option<CiState>, &str)>) -> WorkSummary {
+        WorkSummary {
+            outside_author: None,
+            triage: None,
+            work: WorkRef {
+                project: project(),
+                repo: repo(),
+                issue: IssueNumber(issue),
+            },
+            title: format!("#{issue}"),
+            column: Column::InProgress,
+            priority: None,
+            tags: vec![],
+            pr: pr.map(|(number, state, ci, head)| PrRef {
+                number,
+                url: format!("https://github.com/o/r/pull/{number}"),
+                state,
+                head_sha: Some(head.into()),
+                ci,
+                origin: None,
+            }),
+            updated_at: None,
+        }
+    }
+
+    fn session(id: &str, state: SessionState) -> AgentSession {
+        AgentSession {
+            id: SessionId(id.into()),
+            provider: Provider::ClaudeCode,
+            role: Some(SessionRole::Work),
+            ownership: Ownership::Owned(OwnedProcess { pid: 1 }),
+            state,
+            observed: None,
+            freshness: Freshness::Unobserved,
+            host: HostId("h".into()),
+            cwd: None,
+            name: Some(id.into()),
+            model: None,
+            effort: None,
+            permission_mode: None,
+            cli_version: None,
+            parent: None,
+            usage: None,
+            context_tokens: None,
+            last_message_preview: None,
+            started_at: None,
+            restart_handling: None,
+        }
+    }
+
+    fn bind(session: &str, track: &str) -> WorkBinding {
+        WorkBinding {
+            target: BindingTarget::Track(TrackId(track.into())),
+            session: SessionId(session.into()),
+        }
+    }
+
+    /// 見張りの外の条件。
+    struct World {
+        noticed: BTreeMap<TrackId, Timestamp>,
+        has_dot: bool,
+        startable: bool,
+        busy: bool,
+        held: bool,
+        moved: HashMap<SessionId, Timestamp>,
+        cloud: HashSet<TrackId>,
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                noticed: BTreeMap::new(),
+                has_dot: true,
+                startable: true,
+                busy: false,
+                held: false,
+                moved: HashMap::new(),
+                cloud: HashSet::new(),
+            }
+        }
+
+        fn plan(&self, watch: &mut StallWatch, state: &StoredState, now: Timestamp) -> Plan {
+            let mut todo: BTreeMap<&ProjectId, Vec<&Track>> = BTreeMap::new();
+            for track in state.tracks.iter().filter(|t| t.column == Column::Todo) {
+                todo.entry(&track.project).or_default().push(track);
+            }
+            let has_dot = |_: &ProjectId| self.has_dot;
+            let startable = |_: &ProjectId| self.startable;
+            let busy = |_: &ProjectId| self.busy;
+            let held = |_: &ProjectId| self.held;
+            let moved_at = |id: &SessionId| self.moved.get(id).copied();
+            let cloud = |id: &TrackId| self.cloud.contains(id);
+            watch.plan(
+                state,
+                now,
+                &Inputs {
+                    todo: &todo,
+                    noticed: &self.noticed,
+                    has_dot: &has_dot,
+                    startable: &startable,
+                    busy: &busy,
+                    held: &held,
+                    moved_at: &moved_at,
+                    cloud: &cloud,
+                },
+            )
+        }
+    }
+
+    fn attention(id: &str, created_at: Timestamp) -> AttentionItem {
+        AttentionItem {
+            id: AttentionId(id.into()),
+            kind: AttentionKind::Blocked,
+            status: AttentionStatus::Open,
+            ask: "どちらにしますか".into(),
+            options: Vec::new(),
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at,
+            resolved_at: None,
+            deadline: None,
+            on_timeout: TimeoutDefault::Hold,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            by_policy: None,
+            reversal: None,
+            display: None,
+        }
+    }
+
+    fn keys(plan: &Plan) -> Vec<&str> {
+        plan.stalls.iter().map(|s| s.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_todo_track_is_noticed_again_once_then_reported() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        let mut watch = StallWatch::default();
+        // 知らせる前は、Todo の知らせに任せる。
+        assert_eq!(world.plan(&mut watch, &state, at(7200)), Plan::default());
+        world.noticed.insert(TrackId("a".into()), at(0));
+        assert_eq!(world.plan(&mut watch, &state, at(29 * 60)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert_eq!(plan.renotice, [TrackId("a".into())]);
+        assert!(plan.stalls.is_empty());
+        // 知らせ直しが実際に送られるまでは数えない。
+        assert_eq!(world.plan(&mut watch, &state, at(90 * 60)), Plan::default());
+        // 送られてからは、もう知らせ直さず、30分で利用者に知らせる。
+        world.noticed.insert(TrackId("a".into()), at(91 * 60));
+        let plan = world.plan(&mut watch, &state, at(120 * 60));
+        assert_eq!(plan, Plan::default());
+        let plan = world.plan(&mut watch, &state, at(121 * 60));
+        assert!(plan.renotice.is_empty());
+        assert_eq!(keys(&plan), ["todo:a"]);
+        assert!(
+            plan.stalls[0].line.contains("「a」（#1）"),
+            "{:?}",
+            plan.stalls
+        );
+        // dot の作業が多い間は数えないが、解けたことにもしない。
+        world.busy = true;
+        let plan = world.plan(&mut watch, &state, at(130 * 60));
+        assert!(plan.stalls.is_empty());
+        assert_eq!(
+            plan.held,
+            [(project(), StallKind::Todo, "todo:a".to_owned())]
+        );
+        assert_eq!(watch.file.nudged.len(), 1);
+    }
+
+    #[test]
+    fn a_todo_track_held_by_many_open_asks_is_not_a_stall() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.noticed.insert(TrackId("a".into()), at(0));
+        world.held = true;
+        let mut watch = StallWatch::default();
+        // 判断待ちが多くて止めている間は、知らせ直しも利用者への知らせもしないが、解けたことにもしない。
+        let plan = world.plan(&mut watch, &state, at(5 * 3600));
+        assert!(
+            plan.stalls.is_empty() && plan.renotice.is_empty(),
+            "{plan:?}"
+        );
+        assert_eq!(
+            plan.held,
+            [(project(), StallKind::Todo, "todo:a".to_owned())]
+        );
+        // 止めるのを戻したら、いつもどおり見る。
+        world.held = false;
+        let plan = world.plan(&mut watch, &state, at(5 * 3600 + 60));
+        assert_eq!(plan.renotice, [TrackId("a".into())]);
+    }
+
+    #[test]
+    fn a_busy_dot_is_not_a_stall_and_an_unstartable_project_is_reported_after_an_hour() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.noticed.insert(TrackId("a".into()), at(0));
+        world.busy = true;
+        let mut watch = StallWatch::default();
+        let plan = world.plan(&mut watch, &state, at(5 * 3600));
+        assert!(
+            plan.stalls.is_empty() && plan.renotice.is_empty(),
+            "{plan:?}"
+        );
+        world.busy = false;
+        world.startable = false;
+        let plan = world.plan(&mut watch, &state, at(59 * 60));
+        assert!(plan.stalls.is_empty());
+        let plan = world.plan(&mut watch, &state, at(60 * 60));
+        assert_eq!(keys(&plan), ["todo:a"]);
+        assert!(
+            plan.stalls[0].line.contains("承認が要り"),
+            "{:?}",
+            plan.stalls
+        );
+        world.has_dot = false;
+        let plan = world.plan(&mut watch, &state, at(60 * 60));
+        assert!(
+            plan.stalls[0].line.contains("dot がいない"),
+            "{:?}",
+            plan.stalls
+        );
+    }
+
+    #[test]
+    fn a_failed_session_is_told_to_the_dot_once_then_reported() {
+        let mut state = StoredState {
+            tracks: vec![
+                track("a", Column::InProgress, 1),
+                track("done", Column::Done, 2),
+                track("alive", Column::InProgress, 3),
+            ],
+            sessions: vec![
+                session("s1", SessionState::Failed),
+                session("s2", SessionState::Failed),
+                session("s3", SessionState::Failed),
+                session("s4", SessionState::Working),
+            ],
+            bindings: vec![
+                bind("s1", "a"),
+                bind("s2", "done"),
+                bind("s3", "alive"),
+                bind("s4", "alive"),
+            ],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        for id in ["s1", "s2", "s3"] {
+            world.moved.insert(SessionId(id.into()), at(0));
+        }
+        let mut watch = StallWatch::default();
+        assert_eq!(world.plan(&mut watch, &state, at(9 * 60)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(10 * 60));
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let (to, text) = &plan.dot_notices[0];
+        assert_eq!(to, &project());
+        assert!(text.starts_with(WORKER_NOTICE), "{text}");
+        assert!(
+            text.contains("Track a") && text.contains("start_track_session"),
+            "{text}"
+        );
+        assert!(plan.stalls.is_empty());
+        assert!(
+            world
+                .plan(&mut watch, &state, at(39 * 60))
+                .dot_notices
+                .is_empty()
+        );
+        let plan = world.plan(&mut watch, &state, at(40 * 60));
+        assert_eq!(keys(&plan), ["session:s1"]);
+        assert_eq!(plan.stalls[0].session, Some(SessionId("s1".into())));
+        // 始め直されたら止まりではなく、覚えも消える。
+        state.sessions.push(session("s5", SessionState::Working));
+        state.bindings.push(bind("s5", "a"));
+        assert_eq!(world.plan(&mut watch, &state, at(50 * 60)), Plan::default());
+        assert!(watch.file.failed.is_empty());
+    }
+
+    #[test]
+    fn an_old_failure_or_one_followed_by_a_finished_session_is_left_alone() {
+        let state = StoredState {
+            tracks: vec![
+                track("a", Column::InProgress, 1),
+                track("b", Column::Todo, 2),
+            ],
+            sessions: vec![
+                session("old", SessionState::Failed),
+                session("failed", SessionState::Failed),
+                session("finished", SessionState::Done),
+            ],
+            bindings: vec![bind("old", "a"), bind("failed", "b"), bind("finished", "b")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.noticed.clear();
+        world.moved.insert(SessionId("old".into()), at(0));
+        world
+            .moved
+            .insert(SessionId("failed".into()), at(FAILED_LOOKBACK_SECS));
+        world
+            .moved
+            .insert(SessionId("finished".into()), at(FAILED_LOOKBACK_SECS + 60));
+        let mut watch = StallWatch::default();
+        let plan = world.plan(&mut watch, &state, at(FAILED_LOOKBACK_SECS + 3600));
+        assert!(plan.dot_notices.is_empty(), "{plan:?}");
+    }
+
+    #[test]
+    fn a_project_without_a_dot_reports_a_failed_session_without_telling_anyone_first() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Failed)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.has_dot = false;
+        world.moved.insert(SessionId("s1".into()), at(0));
+        let mut watch = StallWatch::default();
+        let plan = world.plan(&mut watch, &state, at(10 * 60));
+        assert!(plan.dot_notices.is_empty());
+        assert_eq!(keys(&plan), ["session:s1"]);
+    }
+
+    #[test]
+    fn a_green_pr_that_stays_open_or_draft_is_reported_per_head() {
+        let mut state = StoredState {
+            tracks: vec![
+                track("open", Column::InProgress, 1),
+                track("draft", Column::InProgress, 2),
+                track("red", Column::InProgress, 3),
+                track("finished", Column::Done, 4),
+            ],
+            works: vec![
+                work(
+                    1,
+                    Some((11, PrState::Open, Some(CiState::Passed), "aaaaaaaa1")),
+                ),
+                work(
+                    2,
+                    Some((12, PrState::Draft, Some(CiState::Passed), "bbbbbbbb1")),
+                ),
+                work(
+                    3,
+                    Some((13, PrState::Open, Some(CiState::Failed), "cccccccc1")),
+                ),
+                work(
+                    4,
+                    Some((14, PrState::Open, Some(CiState::Passed), "dddddddd1")),
+                ),
+            ],
+            // CI の落ちた PR を直している作業セッション（取り残しではない）。
+            sessions: vec![session("fix", SessionState::Working)],
+            bindings: vec![bind("fix", "red")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        assert_eq!(world.plan(&mut watch, &state, at(0)), Plan::default());
+        assert_eq!(world.plan(&mut watch, &state, at(59 * 60)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(60 * 60));
+        assert_eq!(keys(&plan), ["pr:o/r#11:aaaaaaa"]);
+        assert!(
+            plan.stalls[0].line.contains("merge されないまま"),
+            "{plan:?}"
+        );
+        let plan = world.plan(&mut watch, &state, at(3 * 3600));
+        assert_eq!(keys(&plan), ["pr:o/r#11:aaaaaaa", "pr:o/r#12:bbbbbbb"]);
+        assert!(plan.stalls[1].line.contains("Draft のまま"), "{plan:?}");
+        // head が変われば数え直す。
+        state.works[0] = work(
+            1,
+            Some((11, PrState::Open, Some(CiState::Passed), "aaaaaaaa2")),
+        );
+        let plan = world.plan(&mut watch, &state, at(3 * 3600 + 60));
+        assert_eq!(keys(&plan), ["pr:o/r#12:bbbbbbb"]);
+        assert_eq!(watch.file.green.len(), 2);
+    }
+
+    #[test]
+    fn a_wip_track_left_without_a_moving_session_is_told_to_the_dot_once_then_reported() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![
+                session("old", SessionState::Done),
+                session("s1", SessionState::Unknown),
+            ],
+            bindings: vec![bind("old", "a"), bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        assert_eq!(world.plan(&mut watch, &state, at(0)), Plan::default());
+        assert_eq!(world.plan(&mut watch, &state, at(29 * 60)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let (to, text) = &plan.dot_notices[0];
+        assert_eq!(to, &project());
+        assert!(text.starts_with(WORKER_NOTICE), "{text}");
+        assert!(
+            text.contains("Track a")
+                && text.contains("作業セッション「s1」は状態が分からない")
+                && text.contains("PR もない")
+                && text.contains("send_to_session")
+                && text.contains("ID s1"),
+            "{text}"
+        );
+        assert!(
+            world
+                .plan(&mut watch, &state, at(59 * 60))
+                .dot_notices
+                .is_empty()
+        );
+        let plan = world.plan(&mut watch, &state, at(60 * 60));
+        assert_eq!(keys(&plan), ["left:a"]);
+        assert_eq!(plan.stalls[0].session, Some(SessionId("s1".into())));
+        assert!(plan.stalls[0].line.contains("dot に知らせても動かない"));
+        // 動き出したら止まりではない。時計は止まるが、知らせた印は残す。
+        state.sessions[1].state = SessionState::Working;
+        assert_eq!(world.plan(&mut watch, &state, at(65 * 60)), Plan::default());
+        assert!(watch.file.left.is_empty());
+        assert_eq!(watch.file.left_told.len(), 1);
+        // また止まれば、dot に知らせ直さず、30分で利用者に知らせる。
+        state.sessions[1].state = SessionState::Idle;
+        assert_eq!(world.plan(&mut watch, &state, at(70 * 60)), Plan::default());
+        let plan = world.plan(&mut watch, &state, at(100 * 60));
+        assert!(plan.dot_notices.is_empty(), "{plan:?}");
+        assert_eq!(keys(&plan), ["left:a"]);
+        // 待つ PR ができれば、覚えも消える。
+        state.works.push(work(
+            1,
+            Some((11, PrState::Open, Some(CiState::Pending), "aaaaaaaa1")),
+        ));
+        assert_eq!(
+            world.plan(&mut watch, &state, at(105 * 60)),
+            Plan::default()
+        );
+        assert!(watch.file.left.is_empty() && watch.file.left_told.is_empty());
+    }
+
+    #[test]
+    fn a_wip_track_with_a_failed_or_merged_pr_gets_its_own_hint() {
+        let state = StoredState {
+            tracks: vec![
+                track("red", Column::InProgress, 1),
+                track("merged", Column::InProgress, 2),
+            ],
+            works: vec![
+                work(
+                    1,
+                    Some((11, PrState::Open, Some(CiState::Failed), "aaaaaaaa1")),
+                ),
+                work(2, Some((12, PrState::Merged, None, "bbbbbbbb1"))),
+            ],
+            sessions: vec![session("s1", SessionState::Done)],
+            bindings: vec![bind("s1", "merged")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        let texts: Vec<&str> = plan.dot_notices.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(texts.len(), 2, "{texts:?}");
+        let red = texts.iter().find(|t| t.contains("Track red")).unwrap();
+        assert!(
+            red.contains("作業セッションがなく、PR o/r#11 は CI が落ちたまま")
+                && red.contains("start_track_session")
+                && !red.contains("send_to_session"),
+            "{red}"
+        );
+        let merged = texts.iter().find(|t| t.contains("Track merged")).unwrap();
+        assert!(
+            merged.contains("最後の作業セッション「s1」は正常に終わり")
+                && merged.contains("Done の候補")
+                && merged.contains("move_track"),
+            "{merged}"
+        );
+    }
+
+    #[test]
+    fn a_wip_track_that_waits_for_something_is_not_left_behind() {
+        let mut queued = track("queued", Column::InProgress, 3);
+        queued.auto_start = Some(deck_api::AutoStart {
+            prompt: None,
+            started: None,
+        });
+        let mut after = track("after", Column::InProgress, 4);
+        after.after = vec![TrackId("before".into())];
+        let state = StoredState {
+            tracks: vec![
+                track("pr", Column::InProgress, 1),
+                track("asking", Column::InProgress, 2),
+                queued,
+                after,
+                track("before", Column::Todo, 5),
+                track("cloud", Column::InProgress, 6),
+                track("failed", Column::InProgress, 7),
+                track("preview", Column::Preview, 8),
+            ],
+            works: vec![work(
+                1,
+                Some((11, PrState::Draft, Some(CiState::Pending), "aaaaaaaa1")),
+            )],
+            sessions: vec![
+                session("ask", SessionState::WaitingInput),
+                session("broken", SessionState::Failed),
+            ],
+            bindings: vec![bind("ask", "asking"), bind("broken", "failed")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.cloud.insert(TrackId("cloud".into()));
+        world.moved.insert(SessionId("broken".into()), at(0));
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        // 失敗で終わったセッションの Track は、失敗の止まりとしてだけ知らせる。
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        assert!(plan.dot_notices[0].1.contains("失敗で終わったまま"));
+        assert!(watch.file.left.is_empty(), "{:?}", watch.file.left);
+    }
+
+    #[test]
+    fn a_left_track_without_a_dot_is_reported_and_a_busy_dot_holds_it() {
+        let state = StoredState {
+            tracks: vec![
+                track("a", Column::InProgress, 1),
+                // Deck のセッションが1つもない Track は、人が外で作業しているものとして見ない。
+                track("by-hand", Column::InProgress, 2),
+            ],
+            sessions: vec![session("s1", SessionState::Done)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.has_dot = false;
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(30 * 60));
+        assert!(plan.dot_notices.is_empty());
+        assert_eq!(keys(&plan), ["left:a"]);
+        assert!(plan.stalls[0].line.contains("dot がいない"), "{plan:?}");
+        world.has_dot = true;
+        world.startable = false;
+        let plan = world.plan(&mut watch, &state, at(35 * 60));
+        assert!(plan.dot_notices.is_empty());
+        assert!(plan.stalls[0].line.contains("承認が要り"), "{plan:?}");
+        world.startable = true;
+        world.busy = true;
+        let plan = world.plan(&mut watch, &state, at(40 * 60));
+        assert!(plan.stalls.is_empty() && plan.dot_notices.is_empty());
+        // dot が始められる企画では、セッションのない Track も見る。
+        assert_eq!(
+            plan.held,
+            [
+                (project(), StallKind::Left, "left:a".to_owned()),
+                (project(), StallKind::Left, "left:by-hand".to_owned())
+            ]
+        );
+        // 作業が多い間は知らせないが、時計は戻さない。
+        assert_eq!(
+            watch.file.left.keys().collect::<Vec<_>>(),
+            [&TrackId("a".into())]
+        );
+    }
+
+    #[test]
+    fn the_first_round_after_a_start_tells_the_dot_again_before_reporting() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Unknown)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = StallWatch::open(dir.path());
+        watch.file.left.insert(TrackId("a".into()), at(0));
+        watch.file.left_told.insert(TrackId("a".into()), at(0));
+        watch.save();
+        let mut watch = StallWatch::open(dir.path());
+        let plan = world.plan(&mut watch, &state, at(3600));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        assert!(
+            world
+                .plan(&mut watch, &state, at(3600 + 29 * 60))
+                .stalls
+                .is_empty()
+        );
+        let plan = world.plan(&mut watch, &state, at(3600 + 30 * 60));
+        assert_eq!(keys(&plan), ["left:a"]);
+    }
+
+    #[test]
+    fn a_question_the_dot_opened_after_the_notice_holds_the_report() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Idle)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        assert_eq!(
+            world
+                .plan(&mut watch, &state, at(30 * 60))
+                .dot_notices
+                .len(),
+            1
+        );
+        let mut ask = attention("dot-ask:project-p:1", at(40 * 60));
+        state.open_attention.push(ask.clone());
+        assert_eq!(world.plan(&mut watch, &state, at(60 * 60)), Plan::default());
+        // 知らせる前に開いた質問では待たない。
+        ask.created_at = at(10 * 60);
+        state.open_attention = vec![ask];
+        assert_eq!(
+            keys(&world.plan(&mut watch, &state, at(65 * 60))),
+            ["left:a"]
+        );
+    }
+
+    #[test]
+    fn a_track_that_moved_for_long_after_the_notice_is_told_to_the_dot_again() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Idle)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        assert_eq!(
+            world
+                .plan(&mut watch, &state, at(30 * 60))
+                .dot_notices
+                .len(),
+            1
+        );
+        state.sessions[0].state = SessionState::Working;
+        world.plan(&mut watch, &state, at(60 * 60));
+        assert_eq!(watch.file.left_told.len(), 1);
+        world.plan(&mut watch, &state, at(30 * 60 + LEFT_FORGET_SECS));
+        assert!(watch.file.left_told.is_empty());
+        state.sessions[0].state = SessionState::Idle;
+        world.plan(&mut watch, &state, at(4 * 3600));
+        let plan = world.plan(&mut watch, &state, at(4 * 3600 + 30 * 60));
+        assert!(plan.stalls.is_empty(), "{plan:?}");
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+    }
+
+    #[test]
+    fn a_wip_track_worked_outside_or_waiting_on_the_user_is_not_left_behind() {
+        let mut outside = session("outside", SessionState::Idle);
+        outside.ownership = Ownership::External(deck_api::ExternalSession {
+            source: deck_api::ExternalSource::Hook,
+        });
+        outside.role = None;
+        let state = StoredState {
+            tracks: vec![
+                track("outside", Column::InProgress, 1),
+                track("asking", Column::InProgress, 2),
+                track("closed", Column::InProgress, 3),
+            ],
+            works: vec![work(3, Some((13, PrState::Closed, None, "cccccccc1")))],
+            sessions: vec![outside, session("s2", SessionState::Idle)],
+            bindings: vec![bind("outside", "outside"), bind("s2", "asking")],
+            open_attention: vec![AttentionItem {
+                session: Some(SessionId("s2".into())),
+                ..attention("ask:1", at(0))
+            }],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        // close されただけの PR は、ないのと同じ（始めるよう知らせる）。
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let text = &plan.dot_notices[0].1;
+        assert!(
+            text.contains("Track closed")
+                && text.contains("PR もない")
+                && !text.contains("Done の候補"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_left_track_whose_dot_asks_the_user_is_not_shown_red() {
+        let mut state = StoredState {
+            tracks: vec![track("a", Column::InProgress, 1)],
+            sessions: vec![session("s1", SessionState::Idle)],
+            bindings: vec![bind("s1", "a")],
+            ..StoredState::default()
+        };
+        let world = World::new();
+        let mut watch = StallWatch::default();
+        world.plan(&mut watch, &state, at(0));
+        let plan = world.plan(&mut watch, &state, at(3600));
+        // 30 分たって dot に知らせたので、カードは赤い。
+        assert_eq!(plan.dot_notices.len(), 1, "{plan:?}");
+        let left = BTreeSet::from([TrackId("a".into())]);
+        assert_eq!(watch.left_behind(at(3600)), left);
+        // 知らせた後に dot が利用者に聞いている間は、判断待ちなので赤くしない。
+        let head = dot_questions::ask_id_head(&coordinator_id(&project()));
+        state
+            .open_attention
+            .push(attention(&format!("{head}1"), at(3700)));
+        world.plan(&mut watch, &state, at(4000));
+        assert!(watch.left_behind(at(4000)).is_empty());
+        // 答えが出て質問が閉じたら、また赤くする。
+        state.open_attention.clear();
+        world.plan(&mut watch, &state, at(4400));
+        assert_eq!(watch.left_behind(at(4400)), left);
+    }
+
+    #[test]
+    fn what_was_told_is_kept_across_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut watch = StallWatch::open(dir.path());
+        watch.file.nudged.insert(TrackId("a".into()), at(1));
+        watch.file.failed.insert(SessionId("s".into()), at(2));
+        watch.file.green.insert("o/r#1@abc".into(), at(3));
+        watch.file.reported.insert("todo:a".into());
+        watch.file.left.insert(TrackId("b".into()), at(4));
+        watch.file.left_told.insert(TrackId("b".into()), at(5));
+        watch.save();
+        let read = StallWatch::open(dir.path());
+        assert_eq!(read.file.nudged, watch.file.nudged);
+        assert_eq!(read.file.failed, watch.file.failed);
+        assert_eq!(read.file.green, watch.file.green);
+        assert_eq!(read.file.reported, watch.file.reported);
+        assert_eq!(read.file.left, watch.file.left);
+        assert_eq!(read.file.left_told, watch.file.left_told);
+        assert_eq!(read.file.version, 1);
+    }
+
+    #[test]
+    fn a_waiting_todo_track_or_an_unreadable_failure_is_not_a_session_stall() {
+        let state = StoredState {
+            tracks: vec![
+                track("todo", Column::Todo, 1),
+                track("a", Column::InProgress, 2),
+            ],
+            sessions: vec![
+                session("s1", SessionState::Failed),
+                session("s2", SessionState::Failed),
+            ],
+            bindings: vec![bind("s1", "todo"), bind("s2", "a")],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.moved.insert(SessionId("s1".into()), at(0));
+        let mut watch = StallWatch::default();
+        let plan = world.plan(&mut watch, &state, at(3600));
+        // todo は Todo の止まりで見る。a は失敗の時刻が読めないので、決めずに保留にする。
+        assert!(plan.dot_notices.is_empty(), "{plan:?}");
+        assert_eq!(
+            plan.held,
+            [(project(), StallKind::Session, "session:s2".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_ask_lists_the_stalls_up_to_the_limit() {
+        let stalls: Vec<Stall> = (0..12)
+            .map(|i| Stall {
+                key: format!("todo:{i}"),
+                project: project(),
+                kind: StallKind::Todo,
+                line: format!("行{i}"),
+                work: None,
+                session: None,
+            })
+            .collect();
+        let refs: Vec<&Stall> = stalls.iter().collect();
+        let ask = ask_text(StallKind::Todo, &refs);
+        assert!(
+            ask.starts_with("Todo の Track が始まっていません。"),
+            "{ask}"
+        );
+        assert!(ask.contains("- 行9") && !ask.contains("- 行10"), "{ask}");
+        assert!(ask.ends_with("- ほか 2 件"), "{ask}");
+    }
+
+    #[test]
+    fn an_attention_id_names_its_kind_and_project() {
+        let id = AttentionId(format!("{}{:x}", StallKind::Pr.id_head(&project()), 5));
+        assert_eq!(parse_id(&id), Some((StallKind::Pr, project())));
+        let id = AttentionId(format!("{}{:x}", StallKind::Left.id_head(&project()), 5));
+        assert_eq!(parse_id(&id), Some((StallKind::Left, project())));
+        let colon = ProjectId("a:b".into());
+        let id = AttentionId(format!("{}{:x}", StallKind::Todo.id_head(&colon), 5));
+        assert_eq!(parse_id(&id), Some((StallKind::Todo, colon)));
+        assert_eq!(parse_id(&AttentionId("stall:other:p:1".into())), None);
+    }
+}

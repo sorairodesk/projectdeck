@@ -8,8 +8,10 @@ use crate::base::Connection;
 use crate::client;
 use crate::sync::Shared;
 use crate::view::load::load;
+use crate::view::minute;
 use crate::view::parts::ColumnHeading;
-use crate::view::time::{now, utc_offset_secs};
+use crate::view::time::utc_offset_secs;
+use crate::view::trace::SlowCallsView;
 use crate::view::unread::{self as reads, NewMark};
 
 #[component]
@@ -17,6 +19,7 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
     let Shared {
         snapshot,
         connection,
+        clock_skew,
         ..
     } = shared;
     // 一覧の元になる値と接続が変わったら取り直す。値は出来事（SSE）で手元の状態に入る。
@@ -45,10 +48,52 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
         connection.with(|c| matches!(c, Connection::Offline(_)))
             || loaded.error.with(Option::is_some)
     });
+    // 「何分前」は1分ごとに進める。比べる相手はサービスの時刻なので、サービスの時計に寄せる。
+    let minute = minute::current(clock_skew);
     let sections = Memo::new(move |_| {
+        let now = minute.get();
+        // 開始の時刻と再起動のあとの扱いは一覧の応答にないので、手元のセッションから引く。
+        let (started, restarts) = snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| {
+                    let started = s
+                        .sessions
+                        .iter()
+                        .filter_map(|x| x.started_at.map(|at| (x.id.clone(), at)))
+                        .collect::<Vec<_>>();
+                    let restarts = s
+                        .sessions
+                        .iter()
+                        .filter_map(|x| {
+                            agent_list::shown_restart(x, &s.said, now)
+                                .map(|h| (x.id.clone(), h.clone()))
+                        })
+                        .collect::<Vec<_>>();
+                    (started, restarts)
+                })
+                .unwrap_or_default()
+        });
+        let started_of = |id: &SessionId| {
+            started
+                .iter()
+                .find_map(|(sid, at)| (sid == id).then_some(*at))
+        };
+        let restart_of = |id: &SessionId| {
+            restarts
+                .iter()
+                .find_map(|(sid, h)| (sid == id).then(|| h.clone()))
+        };
         loaded.data.with(|list| {
-            list.as_ref()
-                .map(|list| agent_list::sections(list, offline.get(), now(), utc_offset_secs()))
+            list.as_ref().map(|list| {
+                agent_list::sections(
+                    list,
+                    &started_of,
+                    &restart_of,
+                    offline.get(),
+                    now,
+                    utc_offset_secs(),
+                )
+            })
         })
     });
     // どれかに新着があれば、まとめて既読にする操作を出す。
@@ -92,7 +137,10 @@ pub fn AgentsPage(shared: Shared) -> impl IntoView {
                     .collect_view()
                     .into_any(),
             }}
-            <p class="weak">"5分以上観測がなければ「未確認」です。"</p>
+            <SlowCallsView snapshot=snapshot />
+            <p class="weak">
+                "5分以上観測がなければ「未確認」です。未確認の行には、いつから観測がないかを出します。止まったのか、観測できていないだけなのかは、会話を開いて確かめてください。"
+            </p>
         </div>
     }
 }
@@ -106,6 +154,7 @@ fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl In
         badge,
         preview,
         meta,
+        restart,
     } = row;
     // まだ読んでいない bot の返答か節目の知らせがあれば、印を添える。
     let session = SessionId(key.clone());
@@ -125,6 +174,7 @@ fn agent_row(snapshot: RwSignal<Option<StateSnapshot>>, row: RowView) -> impl In
                 </span>
                 {preview.map(|text| view! { <span class="pick-title">{text}</span> })}
                 <span class="meta">{meta}</span>
+                {restart.map(|text| view! { <span class="meta" data-ui="agent-restart">{text}</span> })}
             </a>
         </li>
     }

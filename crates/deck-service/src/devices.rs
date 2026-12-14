@@ -7,6 +7,7 @@
 //! 捨てず、その間はサービスの PC で動かす（端末を書き戻せば元に戻る）。
 
 pub mod capacity;
+pub mod notifications;
 pub mod placement;
 pub mod push;
 

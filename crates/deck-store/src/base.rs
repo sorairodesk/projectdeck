@@ -9,9 +9,9 @@ use deck_api::{
     DotApproval, EventEnvelope, GitHubItem, HandoffReason, IdeaIssueSetting, IdempotencyKey,
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
     ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
-    SessionObservation, ThreadId, ThreadListItem, ThreadPage, ThreadPost, ThreadPostId,
-    TimelinePage, TimelineQuery, Timestamp, Track, TrackId, UiNote, UiNoteId, WorkBinding,
-    WorkSummary,
+    SessionObservation, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
+    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackId, TurnId,
+    UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
 /// 未読の数え方（[`SaidKind`]）に要るだけの、発言の要約（[`DeckStore::said_gists`]）。
@@ -110,6 +110,9 @@ pub struct StoredState {
     pub works: Vec<WorkSummary>,
     pub sessions: Vec<AgentSession>,
     pub bindings: Vec<WorkBinding>,
+    /// `bindings` のそれぞれを足した出来事の時刻。同じ紐づけをもう一度足しても変わらず、外して
+    /// 足し直したときは足し直した時刻になる。出来事が読めない紐づけは入らない。
+    pub bound_at: HashMap<WorkBinding, Timestamp>,
     /// 開いている判断待ち。
     pub open_attention: Vec<AttentionItem>,
     /// 企画とセッションに保存した、モデルと推論の強さの設定。消した先は入らない。
@@ -206,6 +209,7 @@ impl From<StoreError> for deck_api::ApiError {
             }
         };
         deck_api::ApiError {
+            hint: None,
             kind,
             message: error.to_string(),
         }
@@ -307,6 +311,9 @@ pub struct BoardMove {
     pub board: BoardRef,
     pub item: GitHubItem,
     pub column: Column,
+    /// 採用のラベルを付ける（`true`）か外す（`false`）。`None` はラベルに触らない。同じ項目の待ちを
+    /// 積み直すときに `None` なら、前の待ちの値を引き継ぐ。
+    pub label: Option<bool>,
 }
 
 /// 列の変更を送るのに、この回数まで失敗したら諦める。諦めた待ちは `last_error` を持ったまま残り、
@@ -321,6 +328,8 @@ pub struct OutboxEntry {
     pub board: BoardRef,
     pub item: GitHubItem,
     pub column: Column,
+    /// 採用のラベルを付ける（`true`）か外す（`false`）。[`BoardMove::label`]。
+    pub label: Option<bool>,
     /// 送るのに失敗した回数。
     pub attempts: u32,
     /// この時刻より後に送る。
@@ -374,6 +383,102 @@ pub trait UiPickStore {
     fn put_ui_note(&mut self, note: &UiNote) -> Result<(), StoreError>;
 }
 
+/// [`TraceStore::find_spans`] の条件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanFilter {
+    /// これらのセッションのスパンだけ。`None` なら全部。
+    pub sessions: Option<Vec<SessionId>>,
+    pub kind: Option<SpanKind>,
+    pub status: Option<SpanStatus>,
+    /// この長さ（ミリ秒）以上。終わっていないものは `now_ms` までの長さで比べる。
+    pub min_ms: u32,
+    /// この時刻（UNIX 時刻のミリ秒）以降に始まったもの。
+    pub since_ms: i64,
+    /// 終わっていないものの長さを測る今の時刻（UNIX 時刻のミリ秒）。
+    pub now_ms: i64,
+    pub limit: u32,
+}
+
+/// エージェントの実行の記録（トレース、#160）。どの書き込みも出来事を記録せず、`rev` を進めない。
+/// 古いものは [`TraceStore::prune_spans`] で消す。
+pub trait TraceStore {
+    /// 足すか、同じ（セッション、`span_id`）のスパンを置き換える。まとめて1つのトランザクションで書く。
+    /// 終わったスパンを `running` で置き換えることはしない（遅れて届いた始まりで戻さない）。
+    fn put_spans(&mut self, spans: &[TraceSpan]) -> Result<(), StoreError>;
+    /// セッションのスパンを始まった順に。`turn` があればそのターンのスパン、なければ新しいターンから
+    /// `turns` 個ぶん（いちばん古いターンが始まった時刻より後のスパンすべて。ターンがそれより少なければ
+    /// 全部）。
+    fn session_spans(
+        &self,
+        session: &SessionId,
+        turn: Option<&TurnId>,
+        turns: u32,
+    ) -> Result<Vec<TraceSpan>, StoreError>;
+    /// 条件に合うスパンを、長い順に `limit` 個まで。
+    fn find_spans(&self, filter: &SpanFilter) -> Result<Vec<TraceSpan>, StoreError>;
+    /// `before_ms`（UNIX 時刻のミリ秒）より前に始まったスパンを消す。消した数を返す。
+    fn prune_spans(&mut self, before_ms: i64) -> Result<usize, StoreError>;
+    /// `running` のまま残ったスパン（サービスが落ちて閉じられなかったもの）を `interrupted` にする。
+    /// 長さは、同じセッションで最後に記録された時刻まで。直したスパンの数を返す。
+    fn interrupt_running_spans(&mut self, error: &str) -> Result<usize, StoreError>;
+    /// 細かいことを足す。同じスパンに前に届いたものとは、値のある欄だけを書き換えて合わせる。
+    /// スパンがまだ記録されていなくてもよい（記録されたら読むときにつながる）。
+    fn put_span_details(&mut self, details: &[SpanDetailRecord]) -> Result<(), StoreError>;
+    /// `before_ms` より前に受け取った細かいことと、`orphan_before_ms` より前に受け取ったのに結ぶスパンが
+    /// まだないもの（結ぶ先のない送り）を消す。消した数を返す。
+    fn prune_span_details(
+        &mut self,
+        before_ms: i64,
+        orphan_before_ms: i64,
+    ) -> Result<usize, StoreError>;
+}
+
+/// 細かいことを前のものに合わせる。値のある欄だけを書き換える。
+pub fn merge_span_detail(kept: &mut SpanDetailRecord, new: &SpanDetailRecord) {
+    let (to, from) = (&mut kept.detail, &new.detail);
+    to.ttft_ms = from.ttft_ms.or(to.ttft_ms);
+    to.attempts = from.attempts.or(to.attempts);
+    to.error_class = from.error_class.clone().or(to.error_class.take());
+    to.run_ms = from.run_ms.or(to.run_ms);
+    kept.waited_ms = new.waited_ms.or(kept.waited_ms);
+    kept.received_ms = kept.received_ms.max(new.received_ms);
+}
+
+/// スパンに細かいことを付ける。
+pub fn attach_span_detail(span: &mut TraceSpan, detail: &SpanDetailRecord) {
+    if detail.detail != deck_api::SpanDetail::default() {
+        span.detail = Some(detail.detail.clone());
+    }
+    if detail.waited_ms.is_some() {
+        span.waited_ms = detail.waited_ms;
+    }
+}
+
+/// Claude Code 自身のトレースから分かった細かいことを、どのスパンに付けるか（#524）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanDetailRecord {
+    pub session: SessionId,
+    pub span_id: String,
+    pub detail: deck_api::SpanDetail,
+    /// 権限の確認で待った長さ。届けば読むときに [`TraceSpan::waited_ms`] をこれにする。
+    pub waited_ms: Option<u32>,
+    /// 受け取った時刻（UNIX 時刻のミリ秒）。古いものを消すのに使う。
+    pub received_ms: i64,
+}
+
+/// 置き換えてよいか。終わったスパンを `running` で戻さない。
+pub fn span_replaces(kept: &TraceSpan, new: &TraceSpan) -> bool {
+    kept.status == SpanStatus::Running || new.status != SpanStatus::Running
+}
+
+/// 終わっていないスパンも含めた長さ（ミリ秒）。
+pub fn span_elapsed_ms(span: &TraceSpan, now_ms: i64) -> i64 {
+    match span.duration_ms {
+        Some(duration) => i64::from(duration),
+        None => (now_ms - span.started_ms).max(0),
+    }
+}
+
 /// 順番待ちの発言の送り先。
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QueueTarget {
@@ -405,6 +510,44 @@ pub trait SendQueueStore {
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError>;
 }
 
+/// 作業セッションの起動に使った AI の構成（[`deck_api::AgentConfigUse`]）の記録。画面に出る一覧
+/// （`StateSnapshot`）には入らないので、`rev` を進めない。
+pub trait AgentConfigStore {
+    /// セッションの起動に使った構成。足した順（起動の古い順）。
+    fn agent_config_uses(
+        &self,
+        session: &SessionId,
+    ) -> Result<Vec<deck_api::AgentConfigUse>, StoreError>;
+    /// 1回の起動に使った構成を足す。
+    fn add_agent_config_uses(
+        &mut self,
+        session: &SessionId,
+        uses: &[deck_api::AgentConfigUse],
+    ) -> Result<(), StoreError>;
+    /// セッションを起動したときの記録（#225）。足した順（起動の古い順）。
+    fn launch_stamps(&self, session: &SessionId) -> Result<Vec<deck_api::LaunchStamp>, StoreError>;
+    /// 起動の記録を1つ足す。前と同じかを見るのは呼ぶ側。
+    fn add_launch_stamp(
+        &mut self,
+        session: &SessionId,
+        stamp: &deck_api::LaunchStamp,
+    ) -> Result<(), StoreError>;
+}
+
+/// 企画ごとに選んだハーネス（#296、`docs/harness.md`）。選んでいない企画は記録しない（組み込みで動く）。
+/// 画面に出る一覧（`StateSnapshot`）には入らないので、`rev` を進めない。
+pub trait HarnessStore {
+    /// 企画ごとの選択（企画の ID の順）。
+    fn project_harnesses(&self) -> Result<Vec<deck_api::ProjectHarness>, StoreError>;
+    /// 企画のハーネスを選ぶ。`None` は選択を消す（組み込みに戻す）。
+    fn set_project_harness(
+        &mut self,
+        project: &deck_api::ProjectId,
+        harness: Option<&deck_api::HarnessRef>,
+        at: Timestamp,
+    ) -> Result<(), StoreError>;
+}
+
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreWrite {
@@ -429,7 +572,14 @@ pub struct StoreWrite {
 /// 別々に書くと、その間でサービスが落ちたときに、鍵だけ残って列の変更が GitHub に届かなかったり、
 /// 同じ鍵の再送をもう一度処理したりする。
 pub trait DeckStore:
-    CoordinatorStore + BoardSyncStore + UiPickStore + SendQueueStore + Send
+    CoordinatorStore
+    + BoardSyncStore
+    + UiPickStore
+    + TraceStore
+    + SendQueueStore
+    + AgentConfigStore
+    + HarnessStore
+    + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と
     /// 応答を記録する。最後の `rev` を返す。途中で失敗したら何も記録しない。
@@ -490,6 +640,13 @@ pub trait DeckStore:
         &self,
         sessions: &[SessionId],
     ) -> Result<HashMap<SessionId, u32>, StoreError>;
+    /// `[since, until)` の間に終わったターンを、終わった時刻と組にして古い順に読む。費用の台帳（#229）
+    /// が使う。ターンの記録は消さないので、昔の期間も同じ答えになる。
+    fn finished_turns(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<(Timestamp, deck_api::TurnFinished)>, StoreError>;
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
     /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
     fn project_timeline(

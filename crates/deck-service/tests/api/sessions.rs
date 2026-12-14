@@ -348,11 +348,254 @@ async fn restart_forgets_processes_of_the_previous_run() {
     let state = h.state().await;
     assert_eq!(state.sessions[0].state, SessionState::Unknown);
     assert_eq!(state.sessions[0].freshness, Freshness::Unobserved);
-    assert!(state.attention.is_empty());
+    // 答えられなくなった権限の確認の代わりに、再開の判断待ちだけが残る（#331）。
+    let ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(ids, ["restart-perm:a-1"]);
     let close = Request::post("/v2/sessions/old/close")
         .body(Body::empty())
         .unwrap();
     read::<SessionResponse>(h.raw(close).await).await;
+    // セッションを閉じたら、再開の判断待ちも閉じる。
+    assert!(h.state().await.attention.is_empty());
+}
+
+/// 落ちたあとの起動では、止めるときの記録がないので、作業セッションは何もせず、そう残す（#491）。
+/// 作業でないセッションには扱いを残さない。
+#[tokio::test]
+async fn a_crash_leaves_working_sessions_and_says_so() {
+    let mut store = MemoryStore::default();
+    let mut work = session("work", SessionState::Working);
+    work.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    work.role = Some(SessionRole::Work);
+    let mut chat = session("chat", SessionState::Working);
+    chat.ownership = Ownership::Owned(OwnedProcess { pid: 2 });
+    chat.role = Some(SessionRole::Chat);
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(work),
+                DeckEvent::SessionUpdated(chat),
+            ],
+        )
+        .unwrap();
+    let h = harness_with(store);
+    let state = h.state().await;
+    let handling = |id: &str| {
+        state
+            .sessions
+            .iter()
+            .find(|s| s.id.0 == id)
+            .unwrap()
+            .restart_handling
+            .clone()
+    };
+    let left = handling("work").expect("作業セッションの扱いを残す");
+    assert_eq!(left.action, RestartAction::Left);
+    assert_eq!(left.at, at(T0));
+    assert!(left.reason.contains("見張り"), "{}", left.reason);
+    assert_eq!(handling("chat"), None);
+}
+
+/// 再起動で答えられなくなった権限の確認は、失効で閉じ、代わりに再開の判断待ちを出す（#331）。再開を選ぶと
+/// 同じ会話を起こし直して知らせる。別の道で起き直したら、再開の判断待ちは失効で閉じる。
+#[tokio::test]
+async fn a_permission_lost_by_a_restart_is_offered_again_as_a_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = MemoryStore::default();
+    let mut events = Vec::new();
+    for id in ["asked", "other"] {
+        let mut owned = session(id, SessionState::WaitingPermission);
+        owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        owned.role = Some(SessionRole::Work);
+        owned.cwd = Some(dir.path().display().to_string());
+        events.push(DeckEvent::SessionUpdated(owned));
+    }
+    events.push(DeckEvent::AttentionOpened(permission("p1", "asked")));
+    events.push(DeckEvent::AttentionOpened(permission("p2", "other")));
+    store.commit(at(T0), events).unwrap();
+    let h = harness_with(store);
+
+    let state = h.state().await;
+    let ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let ask = state
+        .attention
+        .iter()
+        .find(|a| a.id.0 == "restart-perm:a-p1")
+        .expect("再開の判断待ちを出す");
+    assert_eq!(ask.replaces, Some(AttentionId("a-p1".into())));
+    assert_eq!(ask.session, Some(SessionId("asked".into())));
+    assert_eq!(ask.on_timeout, TimeoutDefault::Hold);
+    // 落ちたあとの扱いとして、利用者の判断待ちにしたことを残す（#491）。
+    let handling = state
+        .sessions
+        .iter()
+        .find(|s| s.id.0 == "asked")
+        .and_then(|s| s.restart_handling.clone())
+        .expect("扱いを残す");
+    assert_eq!(handling.action, RestartAction::AskedUser);
+    assert!(handling.reason.contains("落ちた"), "{}", handling.reason);
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let old = closed.items.iter().find(|a| a.id.0 == "a-p1").unwrap();
+    assert_eq!(old.status, AttentionStatus::Dismissed);
+    assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
+
+    // 再開を選ぶと、同じ会話を起こし直して、止まったことを知らせる。
+    let choice = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    let answered: AttentionItem = read(answer(&h, &ask.id, choice, "k1").await).await;
+    assert_eq!(answered.status, AttentionStatus::Answered);
+    let asked = SessionId("asked".into());
+    assert!(h.runtime.calls().iter().any(|c| matches!(
+        c,
+        RuntimeCall::Start(spec) if spec.start == StartFrom::Resume(asked.clone())
+    )));
+    let sent = h.sent_to(&asked);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("権限の確認"), "{}", sent[0]);
+
+    // もう1つのセッションは、利用者が送って起き直したので、再開の判断待ちは失効で閉じる。
+    let path = "/v2/sessions/other/messages";
+    let _: SendOutcome = read(h.post(path, &say("続きをお願い", "r1")).await).await;
+    let state = h.state().await;
+    assert!(state.attention.is_empty(), "{:?}", state.attention);
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let gone = closed
+        .items
+        .iter()
+        .find(|a| a.id.0 == "restart-perm:a-p2")
+        .unwrap();
+    assert_eq!(gone.resolution, Some(AttentionResolution::Superseded));
+}
+
+/// ふつうに止めても（本番の版の入れ替えも同じ）、開いていた権限の確認は「再起動で答えられなくなった」として
+/// 閉じ、再開の判断待ちを出す（#331）。プロセスを閉じると CLI が確認を理由なしで取り下げるので、その前に
+/// 済ませる。
+#[tokio::test]
+async fn a_shutdown_offers_an_open_permission_again_as_a_resume() {
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let id = h.start(SessionRole::Work, "k").await.session.id;
+    let mut waiting = session(&id.0, SessionState::WaitingPermission);
+    waiting.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+    waiting.role = Some(SessionRole::Work);
+    waiting.cwd = Some(dir.path().display().to_string());
+    // dot の書き込みの承認待ちは CLI のプロセスを待たないので、止めても開いたまま残す。
+    let mut dot_write = attention("dot-write:1-2", AttentionKind::Permission);
+    dot_write.session = Some(id.clone());
+    h.emit(vec![
+        DeckEvent::SessionUpdated(waiting),
+        DeckEvent::AttentionOpened(permission("p1", &id.0)),
+        DeckEvent::AttentionOpened(dot_write.clone()),
+    ]);
+    // 本物の CLI は、閉じると開いていた確認を理由なしで取り下げる。
+    h.runtime.0.lock().unwrap().on_close.insert(
+        id.clone(),
+        vec![DeckEvent::AttentionResolved(AttentionResolved {
+            id: AttentionId("a-p1".into()),
+            status: AttentionStatus::Dismissed,
+            answer: None,
+            resolved_at: at(T0),
+            resolution: None,
+        })],
+    );
+
+    h.service.shutdown();
+
+    let state = h.state().await;
+    let mut ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["dot-write:1-2", "restart-perm:a-p1"]);
+    let ask = state
+        .attention
+        .iter()
+        .find(|a| a.id.0 == "restart-perm:a-p1")
+        .unwrap()
+        .clone();
+    assert_eq!(ask.session, Some(id.clone()));
+    let closed: ResolvedAttentionList = read(h.get("/v2/attention/resolved").await).await;
+    let old = closed
+        .items
+        .iter()
+        .find(|a| a.id.0 == "a-p1")
+        .unwrap()
+        .clone();
+    assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
+    let kept = state.sessions.iter().find(|s| s.id == id).unwrap().clone();
+    assert_eq!(kept.state, SessionState::Unknown);
+
+    // 次の起動では、閉じた確認も再開の判断待ちも出し直さない（判断待ちは1つのまま残る）。
+    let mut store = MemoryStore::default();
+    let mut first = permission("p1", &id.0);
+    first.created_at = at(T0);
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(kept),
+                DeckEvent::AttentionOpened(first),
+                DeckEvent::AttentionResolved(AttentionResolved {
+                    id: old.id.clone(),
+                    status: AttentionStatus::Dismissed,
+                    answer: None,
+                    resolved_at: at(T0),
+                    resolution: Some(AttentionResolution::Superseded),
+                }),
+                DeckEvent::AttentionOpened(ask),
+                DeckEvent::AttentionOpened(dot_write),
+            ],
+        )
+        .unwrap();
+    let next = harness_with(store);
+    let state = next.state().await;
+    let mut ids: Vec<&str> = state.attention.iter().map(|a| a.id.0.as_str()).collect();
+    ids.sort();
+    assert_eq!(ids, ["dot-write:1-2", "restart-perm:a-p1"]);
+    assert_eq!(state.sessions[0].state, SessionState::Unknown);
+}
+
+/// 再開を選んでも起こし直せなかったら、理由を添えて同じ判断待ちを出し直す（選び直せるように）。
+#[tokio::test]
+async fn a_resume_that_fails_is_offered_again_with_the_reason() {
+    let mut store = MemoryStore::default();
+    let mut owned = session("gone", SessionState::WaitingPermission);
+    owned.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+    owned.role = Some(SessionRole::Work);
+    owned.cwd = Some("/nonexistent/deck-test-gone".into());
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::SessionUpdated(owned),
+                DeckEvent::AttentionOpened(permission("p1", "gone")),
+            ],
+        )
+        .unwrap();
+    let h = harness_with(store);
+    let ask = h.state().await.attention.remove(0);
+    let choice = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    error(
+        answer(&h, &ask.id, choice, "k1").await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    let state = h.state().await;
+    assert_eq!(state.attention.len(), 1, "{:?}", state.attention);
+    let again = &state.attention[0];
+    assert!(
+        again.id.0.starts_with("restart-perm:a-p1~"),
+        "{}",
+        again.id.0
+    );
+    assert_eq!(again.replaces, Some(ask.id.clone()));
+    assert!(again.ask.contains("再開できませんでした"), "{}", again.ask);
+    assert_eq!(again.ask.matches("止まった確認").count(), 1);
 }
 
 /// 本番の入れ替え（サービスを止める）で閉じたセッションは、終わりではなく前の実行のもの（未確認）として
@@ -417,6 +660,17 @@ async fn a_leftover_process_blocks_resuming_the_same_conversation() {
         .args(["-c", "sleep 30; true", &id.0])
         .spawn()
         .unwrap();
+    // spawn から exec までの間は、子のコマンドラインがまだテスト自身のもの。会話の ID が見えるまで待つ
+    // （待たないと、重いときに前の実行のプロセスを見落とす）。
+    let cmdline = format!("/proc/{}/cmdline", left_over.id());
+    for _ in 0..200 {
+        if std::fs::read(&cmdline)
+            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(&id.0))
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let mut idle = session(&id.0, SessionState::Idle);
     idle.ownership = Ownership::Owned(OwnedProcess {
         pid: left_over.id(),
@@ -1116,4 +1370,79 @@ async fn work_session_checkpoints_keep_list_and_restore_files() {
         ApiErrorKind::NotFound,
     )
     .await;
+}
+
+/// 再起動で前の実行のもの（未確認）になった作業セッションは、定期整理で、紐づいた Track が Done なら
+/// 終わった扱いにし、続きのある作業はそのまま（送れば再開する）残す（#378）。
+#[tokio::test]
+async fn sessions_of_finished_work_are_ended_after_a_restart() {
+    let mut store = MemoryStore::default();
+    let track = |id: &str, column: Column| Track {
+        id: TrackId(id.into()),
+        project: ProjectId("p".into()),
+        title: id.into(),
+        column,
+        priority: None,
+        tags: vec![],
+        links: vec![],
+        created_at: at(T0),
+        updated_at: at(T0),
+        archived_at: None,
+        after: vec![],
+        auto_start: None,
+        lanes: vec![],
+        model: None,
+    };
+    let work = |id: &str| {
+        let mut s = session(id, SessionState::Idle);
+        s.ownership = Ownership::Owned(OwnedProcess { pid: 0 });
+        s.role = Some(SessionRole::Work);
+        s
+    };
+    let bind = |track: &str, session: &str| {
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(TrackId(track.into())),
+            session: SessionId(session.into()),
+        })
+    };
+    store
+        .commit(
+            at(T0),
+            vec![
+                DeckEvent::TrackUpdated(track("finished", Column::Done)),
+                DeckEvent::TrackUpdated(track("going", Column::InProgress)),
+                DeckEvent::SessionUpdated(work("old-done")),
+                DeckEvent::SessionUpdated(work("old-going")),
+                DeckEvent::SessionUpdated(work("old-queued")),
+                bind("finished", "old-done"),
+                bind("going", "old-going"),
+                bind("finished", "old-queued"),
+            ],
+        )
+        .unwrap();
+    // 順番待ちの発言が残っているセッションは、渡す前に終わらせない（渡せずに残り続けるので）。
+    deck_store::SendQueueStore::put_queued_message(
+        &mut store,
+        &deck_store::QueuedRecord {
+            id: QueuedMessageId("q1".into()),
+            target: deck_store::QueueTarget::Session(SessionId("old-queued".into())),
+            text: "続き".into(),
+            queued_at: at(T0),
+        },
+    )
+    .unwrap();
+    let h = harness_with(store);
+    h.service.tick_coordinators();
+
+    let state = h.state().await;
+    let state_of = |id: &str| {
+        state
+            .sessions
+            .iter()
+            .find(|s| s.id.0 == id)
+            .map(|s| s.state)
+    };
+    assert_eq!(state_of("old-done"), Some(SessionState::Done));
+    assert_eq!(state_of("old-going"), Some(SessionState::Unknown));
+    assert_ne!(state_of("old-queued"), Some(SessionState::Done));
 }

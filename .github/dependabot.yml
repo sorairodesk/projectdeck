@@ -1,0 +1,12 @@
+# Actions の参照は commit の SHA に固定している（#20）。固定した版の更新は Dependabot が PR で出す。
+# develop に向け、週に1回、1つの PR にまとめる。Rust の依存（Cargo.lock）は対象にしない。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: develop
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]

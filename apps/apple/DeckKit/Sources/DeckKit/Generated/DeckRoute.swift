@@ -48,17 +48,34 @@ public enum DeckRoute: CaseIterable, Sendable {
     case promoteIdea
     case getIdea
     case createIdeaDraft
+    case updateIdea
+    case deleteIdea
     case setIdeaIssueSetting
 
     // MARK: - settings
     case getAgentDefaults
     case setAgentSettings
+    case getHarnesses
+    case setProjectHarness
+    case getNotificationSettings
+    case setNotificationSettings
+    case testNotification
+    case getOvernight
+    case setOvernight
+    case getOvernightSummary
+    case listMcpServers
+    case setMcpServer
+    case deleteMcpServer
+    case testMcpServer
+    case previewMcpImport
+    case importMcpServers
 
     // MARK: - reports
     case listProgress
     case getProjectActivity
     case getProjectHistory
     case postReport
+    case listMcpCalls
     case getReportMedia
     case getReportThumbnail
 
@@ -68,6 +85,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getProjectIcon
     case setProjectIcon
     case removeProjectIcon
+    case getBoardDrift
 
     // MARK: - threads
     case listThreads
@@ -86,6 +104,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case addTrackLink
     case removeTrackLink
     case setTrackAfter
+    case triageTrack
 
     // MARK: - ui_pick
     case getPickContext
@@ -102,6 +121,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     case listDevices
     case getHostStatus
     case getHostCapacity
+    case getCostLedger
     case setDeviceAvailable
     case setProjectHosts
 
@@ -168,17 +188,34 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .promoteIdea: return "promote_idea"
         case .getIdea: return "get_idea"
         case .createIdeaDraft: return "create_idea_draft"
+        case .updateIdea: return "update_idea"
+        case .deleteIdea: return "delete_idea"
         case .setIdeaIssueSetting: return "set_idea_issue_setting"
 
         // MARK: - settings
         case .getAgentDefaults: return "get_agent_defaults"
         case .setAgentSettings: return "set_agent_settings"
+        case .getHarnesses: return "get_harnesses"
+        case .setProjectHarness: return "set_project_harness"
+        case .getNotificationSettings: return "get_notification_settings"
+        case .setNotificationSettings: return "set_notification_settings"
+        case .testNotification: return "test_notification"
+        case .getOvernight: return "get_overnight"
+        case .setOvernight: return "set_overnight"
+        case .getOvernightSummary: return "get_overnight_summary"
+        case .listMcpServers: return "list_mcp_servers"
+        case .setMcpServer: return "set_mcp_server"
+        case .deleteMcpServer: return "delete_mcp_server"
+        case .testMcpServer: return "test_mcp_server"
+        case .previewMcpImport: return "preview_mcp_import"
+        case .importMcpServers: return "import_mcp_servers"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
         case .getProjectActivity: return "get_project_activity"
         case .getProjectHistory: return "get_project_history"
         case .postReport: return "post_report"
+        case .listMcpCalls: return "list_mcp_calls"
         case .getReportMedia: return "get_report_media"
         case .getReportThumbnail: return "get_report_thumbnail"
 
@@ -188,6 +225,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "get_project_icon"
         case .setProjectIcon: return "set_project_icon"
         case .removeProjectIcon: return "remove_project_icon"
+        case .getBoardDrift: return "get_board_drift"
 
         // MARK: - threads
         case .listThreads: return "list_threads"
@@ -206,6 +244,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .addTrackLink: return "add_track_link"
         case .removeTrackLink: return "remove_track_link"
         case .setTrackAfter: return "set_track_after"
+        case .triageTrack: return "triage_track"
 
         // MARK: - ui_pick
         case .getPickContext: return "get_pick_context"
@@ -222,6 +261,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "list_devices"
         case .getHostStatus: return "get_host_status"
         case .getHostCapacity: return "get_host_capacity"
+        case .getCostLedger: return "get_cost_ledger"
         case .setDeviceAvailable: return "set_device_available"
         case .setProjectHosts: return "set_project_hosts"
 
@@ -290,17 +330,34 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .promoteIdea: return "POST"
         case .getIdea: return "GET"
         case .createIdeaDraft: return "POST"
+        case .updateIdea: return "PUT"
+        case .deleteIdea: return "POST"
         case .setIdeaIssueSetting: return "POST"
 
         // MARK: - settings
         case .getAgentDefaults: return "GET"
         case .setAgentSettings: return "POST"
+        case .getHarnesses: return "GET"
+        case .setProjectHarness: return "POST"
+        case .getNotificationSettings: return "GET"
+        case .setNotificationSettings: return "POST"
+        case .testNotification: return "POST"
+        case .getOvernight: return "GET"
+        case .setOvernight: return "POST"
+        case .getOvernightSummary: return "GET"
+        case .listMcpServers: return "GET"
+        case .setMcpServer: return "POST"
+        case .deleteMcpServer: return "POST"
+        case .testMcpServer: return "POST"
+        case .previewMcpImport: return "POST"
+        case .importMcpServers: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
         case .getProjectActivity: return "GET"
         case .getProjectHistory: return "GET"
         case .postReport: return "POST"
+        case .listMcpCalls: return "GET"
         case .getReportMedia: return "GET"
         case .getReportThumbnail: return "GET"
 
@@ -310,6 +367,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "GET"
         case .setProjectIcon: return "POST"
         case .removeProjectIcon: return "POST"
+        case .getBoardDrift: return "GET"
 
         // MARK: - threads
         case .listThreads: return "GET"
@@ -328,6 +386,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .addTrackLink: return "POST"
         case .removeTrackLink: return "POST"
         case .setTrackAfter: return "POST"
+        case .triageTrack: return "POST"
 
         // MARK: - ui_pick
         case .getPickContext: return "GET"
@@ -344,6 +403,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "GET"
         case .getHostStatus: return "GET"
         case .getHostCapacity: return "GET"
+        case .getCostLedger: return "GET"
         case .setDeviceAvailable: return "POST"
         case .setProjectHosts: return "POST"
 
@@ -413,17 +473,34 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .promoteIdea: return "/v2/ideas/{idea}/issue"
         case .getIdea: return "/v2/ideas/{idea}"
         case .createIdeaDraft: return "/v2/ideas/{idea}/draft"
+        case .updateIdea: return "/v2/ideas/{idea}/text"
+        case .deleteIdea: return "/v2/ideas/{idea}/delete"
         case .setIdeaIssueSetting: return "/v2/idea-issue-settings"
 
         // MARK: - settings
         case .getAgentDefaults: return "/v2/agent-defaults"
         case .setAgentSettings: return "/v2/agent-settings"
+        case .getHarnesses: return "/v2/harnesses"
+        case .setProjectHarness: return "/v2/project-harness"
+        case .getNotificationSettings: return "/v2/notification-settings"
+        case .setNotificationSettings: return "/v2/notification-settings"
+        case .testNotification: return "/v2/notification-settings/test"
+        case .getOvernight: return "/v2/overnight"
+        case .setOvernight: return "/v2/overnight"
+        case .getOvernightSummary: return "/v2/overnight/summary"
+        case .listMcpServers: return "/v2/mcp-servers"
+        case .setMcpServer: return "/v2/mcp-servers"
+        case .deleteMcpServer: return "/v2/mcp-servers/delete"
+        case .testMcpServer: return "/v2/mcp-servers/test"
+        case .previewMcpImport: return "/v2/mcp-servers/import/preview"
+        case .importMcpServers: return "/v2/mcp-servers/import"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"
         case .getProjectActivity: return "/v2/projects/{project}/activity"
         case .getProjectHistory: return "/v2/projects/{project}/history"
         case .postReport: return "/v2/projects/{project}/reports"
+        case .listMcpCalls: return "/v2/mcp-calls"
         case .getReportMedia: return "/v2/reports/{report}/media"
         case .getReportThumbnail: return "/v2/reports/{report}/thumbnail"
 
@@ -433,6 +510,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getProjectIcon: return "/v2/projects/{project}/icon"
         case .setProjectIcon: return "/v2/projects/{project}/icon"
         case .removeProjectIcon: return "/v2/projects/{project}/icon/remove"
+        case .getBoardDrift: return "/v2/board/drift"
 
         // MARK: - threads
         case .listThreads: return "/v2/projects/{project}/threads"
@@ -451,6 +529,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .addTrackLink: return "/v2/tracks/{track}/links"
         case .removeTrackLink: return "/v2/tracks/{track}/links/remove"
         case .setTrackAfter: return "/v2/tracks/{track}/after"
+        case .triageTrack: return "/v2/tracks/{track}/triage"
 
         // MARK: - ui_pick
         case .getPickContext: return "/v2/ui-pick/context"
@@ -467,6 +546,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .listDevices: return "/v2/devices"
         case .getHostStatus: return "/v2/host-status"
         case .getHostCapacity: return "/v2/host-capacity"
+        case .getCostLedger: return "/v2/cost-ledger"
         case .setDeviceAvailable: return "/v2/devices/{device}/available"
         case .setProjectHosts: return "/v2/projects/{project}/hosts"
 

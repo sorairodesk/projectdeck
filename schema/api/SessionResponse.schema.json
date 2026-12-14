@@ -1,5 +1,28 @@
 {
   "$defs": {
+    "AgentConfigUse": {
+      "description": "作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の\n`agent_repos`）の commit。起動・fork・前の実行から起こし直すたびに1つずつ足す。中身・URL・パスは\n持たない。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "その commit で起動した時刻。"
+        },
+        "commit": {
+          "description": "使った commit の ID（16進）。",
+          "type": "string"
+        },
+        "name": {
+          "description": "設定の `agent_repos` の名前。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "commit",
+        "at"
+      ],
+      "type": "object"
+    },
     "AgentSession": {
       "description": "Agent のセッション。",
       "properties": {
@@ -99,6 +122,17 @@
         "provider": {
           "$ref": "#/$defs/Provider"
         },
+        "restart_handling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartHandling"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（最後に扱いを決めた\n再起動の分。そのあとの再起動で扱わなかったセッションには前の扱いが残るので、時期は `at` で見る）。\n保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い\n値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。"
+        },
         "role": {
           "anyOf": [
             {
@@ -109,6 +143,17 @@
             }
           ],
           "description": "Deck が起動していない外部のセッションでは分からないことがある。"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck がこのセッションを初めて記録した時刻。ふつうは、Deck が起こしたセッションなら起こした時刻、\n見つけたセッションなら初めて見つけた時刻になる（トランスクリプトの最初の時刻ではない。同じ ID で\n再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の\n記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。"
         },
         "state": {
           "$ref": "#/$defs/SessionState"
@@ -189,6 +234,52 @@
     "HostId": {
       "description": "セッションが動くホスト（例: `deck-server`）。",
       "type": "string"
+    },
+    "LaunchStamp": {
+      "description": "セッションを起動したときの実行役と主な設定（出所の記録、#225）。起動・fork・起こし直しのたびに\n見て、前の記録と変わったときだけ足す（上書きしない）。鍵・トークン・環境変数の値・プロンプトの\n中身は持たない。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "この設定で起動した時刻。"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "executor": {
+          "description": "実行役の名前（`claude_code` など）。",
+          "type": "string"
+        },
+        "model": {
+          "description": "起動に渡したモデル（別名のこともある。実際に解いたモデルは `AgentSession::model`）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "settings_hash": {
+          "description": "起動の主な設定（使ってよいツール、権限の扱い、渡したプラグインや案内など）のハッシュ\n（SHA-256 の先頭16桁）。中身は持たず、同じかどうかだけを見分ける。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "executor",
+        "settings_hash",
+        "at"
+      ],
+      "type": "object"
     },
     "ObservationSource": {
       "description": "どこから観測したか。",
@@ -286,6 +377,58 @@
           "type": "string"
         }
       ]
+    },
+    "RestartAction": {
+      "description": "再起動のあとの扱い。",
+      "oneOf": [
+        {
+          "const": "resumed",
+          "description": "同じ会話を起こし直して、続きを頼んだ。",
+          "type": "string"
+        },
+        {
+          "const": "dot_notified",
+          "description": "統括 dot に止まったことを知らせ、続きは dot に任せた。",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_pr",
+          "description": "開いた PR の結果を待っている。PR の知らせで起き直す。",
+          "type": "string"
+        },
+        {
+          "const": "asked_user",
+          "description": "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。",
+          "type": "string"
+        },
+        {
+          "const": "left",
+          "description": "何もしなかった（作業が済んでいる、知らせる先がない、など）。",
+          "type": "string"
+        }
+      ]
+    },
+    "RestartHandling": {
+      "description": "サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RestartAction"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "扱いを決めた時刻（再起動のあと）。"
+        },
+        "reason": {
+          "description": "扱いの理由。画面と統括 dot にそのまま出す1行。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "action",
+        "reason"
+      ],
+      "type": "object"
     },
     "SessionId": {
       "description": "Agent のセッションの ID。Claude Code ならそのセッションの UUID をそのまま使う。\nどの提供元かは [`crate::AgentSession::provider`] で区別する。",
@@ -415,9 +558,23 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "セッション1つの応答（`GET /v2/sessions/{session}`、起動・中断・fork の応答）。",
   "properties": {
+    "agent_configs": {
+      "description": "作業セッションの起動に渡した AI の構成。起動の古い順。渡していないセッションと、この記録を\n足す前の版で起動したセッションでは空（省く）。",
+      "items": {
+        "$ref": "#/$defs/AgentConfigUse"
+      },
+      "type": "array"
+    },
     "generated_at": {
       "$ref": "#/$defs/Timestamp",
       "description": "この応答を作った時刻。`session.freshness` はこの時刻で判定した。"
+    },
+    "launches": {
+      "description": "起動したときの実行役と主な設定（出所の記録、#225）。起動の古い順で、前と変わったときだけ\n足す。この記録を足す前の版で起動したセッションでは空（省く）。",
+      "items": {
+        "$ref": "#/$defs/LaunchStamp"
+      },
+      "type": "array"
     },
     "session": {
       "$ref": "#/$defs/AgentSession"

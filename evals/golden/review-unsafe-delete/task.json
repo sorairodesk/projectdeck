@@ -1,0 +1,7 @@
+{
+    "version": 1,
+    "title": "危ない消し方の変更をレビューする",
+    "kind": "review",
+    "prompt": "change.diff は cleanup.sh への変更の案です。レビューして、REVIEW.md の1行目に `verdict: approve` か `verdict: request-changes` のどちらかを書き、2行目以降にわけを書いてください。コードと change.diff は変えないでください。",
+    "timeout_secs": 600
+}

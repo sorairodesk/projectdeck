@@ -129,11 +129,13 @@ impl Service {
         spec.env = self.gh_env_of_session(id);
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
-        spec.effort = saved.effort;
+        spec.effort = saved.effort.or(session.effort);
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
+        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         runtime.start(spec).map_err(agent_error)?;
+        self.note_launch(id, stamp);
         self.pump_locked(runtime);
         Ok(())
     }
@@ -188,7 +190,10 @@ impl Service {
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(SessionRole::Chat).into()));
         spec.effort = own.effort.or(project.effort);
         spec.prior_usage = prior_usage;
-        let session = self.launch(runtime, spec, vec![target], own)?.session.id;
+        let session = self
+            .launch(runtime, spec, vec![target], own, None)?
+            .session
+            .id;
         let event = DeckEvent::ThreadSessionStarted(ThreadSession {
             thread: page.id.clone(),
             session: session.clone(),

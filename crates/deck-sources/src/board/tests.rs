@@ -424,3 +424,43 @@ fn japanese_board_options_are_written_for_each_column() {
     assert_eq!(written(Column::Preview), Some("レビュー待ち"));
     assert_eq!(written(Column::Done), Some("完了"));
 }
+
+#[test]
+fn a_label_is_written_only_when_it_differs() {
+    let read = "gh api repos/me/app/issues/1";
+    let has = |names: &[&str]| {
+        let labels: Vec<_> = names.iter().map(|n| json!({"name": n})).collect();
+        json!({"labels": labels}).to_string()
+    };
+    // 付いていなければ付ける。
+    let add = "gh api -X POST repos/me/app/issues/1/labels -f labels[]=採用";
+    let runner = FakeRunner::default().ok(read, &has(&["bug"])).ok(add, "[]");
+    let writer = boards(runner);
+    writer.set_label(&item(1), "採用", true).unwrap();
+    assert_eq!(writer.runner.calls.lock().unwrap().len(), 2);
+
+    // 付いていれば何も書かない。
+    let plain = boards(FakeRunner::default().ok(read, &has(&["採用"])));
+    plain.set_label(&item(1), "採用", true).unwrap();
+    assert_eq!(plain.runner.calls.lock().unwrap().len(), 1);
+
+    // 外すときは、ラベル名を URL の形にして消す。
+    let delete = "gh api -X DELETE repos/me/app/issues/1/labels/%E6%8E%A1%E7%94%A8";
+    let runner = FakeRunner::default()
+        .ok(read, &has(&["採用", "bug"]))
+        .ok(delete, "[]");
+    let writer = boards(runner);
+    writer.set_label(&item(1), "採用", false).unwrap();
+    assert_eq!(writer.runner.calls.lock().unwrap().len(), 2);
+
+    // 付いていなければ消さない。
+    let writer = boards(FakeRunner::default().ok(read, &has(&[])));
+    writer.set_label(&item(1), "採用", false).unwrap();
+    assert_eq!(writer.runner.calls.lock().unwrap().len(), 1);
+
+    // PR には付けない。
+    let pr = json!({"labels": [], "pull_request": {"url": "x"}}).to_string();
+    let writer = boards(FakeRunner::default().ok(read, &pr));
+    writer.set_label(&item(1), "採用", true).unwrap();
+    assert_eq!(writer.runner.calls.lock().unwrap().len(), 1);
+}

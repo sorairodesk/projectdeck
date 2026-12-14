@@ -1,12 +1,11 @@
-//! 企画の「進捗」（履歴をチャットの形で出す画面）の、取ったページの持ち方。
+//! 企画の「進捗」（履歴を新しい順に出す画面）の、取ったページの持ち方。
 //!
 //! 何を履歴に入れ、どう1行にするかはサービスが決める（`GET /v2/projects/{project}/history`）。
-//! ここは、読み足したページをつなぐことと、チャットの向き（古いものを上、新しいものを下）に
-//! 並べることだけを行う。ブラウザにも通信にも依存しないので、native の試験で確かめる。
+//! ここは、読み足したページをつなぐことと、続く報告のスレッドの題のくり返しを外すことだけを行う。ブラウザにも通信にも依存しないので、native の試験で確かめる。
 
 use deck_api::{
-    HistoryContent, HistoryCursor, HistoryItem, ProjectHistory, ProjectId, ReportRoute, ThreadId,
-    percent_encode,
+    HistoryContent, HistoryCursor, HistoryItem, HistoryLineKind, ProjectHistory, ProjectId,
+    ReportRoute, ThreadId, percent_encode,
 };
 
 use crate::route;
@@ -77,11 +76,6 @@ pub fn refresh(shown: Option<ProjectHistory>, fresh: ProjectHistory) -> ProjectH
     history
 }
 
-/// チャットの向きに並べる（古いものを上、新しいものを下）。
-pub fn chat_order(history: &ProjectHistory) -> Vec<HistoryItem> {
-    history.items.iter().rev().cloned().collect()
-}
-
 /// スレッドの題。履歴が持っていなければ `None`。
 pub fn thread_title<'a>(history: &'a ProjectHistory, thread: &ThreadId) -> Option<&'a str> {
     history
@@ -89,6 +83,27 @@ pub fn thread_title<'a>(history: &'a ProjectHistory, thread: &ThreadId) -> Optio
         .iter()
         .find(|t| &t.id == thread)
         .map(|t| t.title.as_str())
+}
+
+/// 報告の行の文から、直前の行と同じスレッドの題（「題」）を外す。新しい順に並べた進捗で、
+/// 同じスレッドへの報告が続くと、題が毎行くり返されて読みにくいので（#373）。
+/// 外せないとき（題が違う、文が題で始まらない）は、そのまま返す。
+pub fn without_repeated_title<'a>(text: &'a str, title: Option<&str>) -> &'a str {
+    let Some(title) = title else { return text };
+    let prefix = format!("「{title}」");
+    match text.strip_prefix(&prefix) {
+        Some(rest) if !rest.trim().is_empty() => rest.trim_start(),
+        _ => text,
+    }
+}
+
+/// 報告の項目が指すスレッド。Issue・PR の行は `None`。
+pub fn post_thread(item: &HistoryItem) -> Option<&ThreadId> {
+    match &item.content {
+        HistoryContent::Line(line) if line.kind == HistoryLineKind::Post => line.thread.as_ref(),
+        HistoryContent::Post(post) => Some(&post.thread),
+        HistoryContent::Line(_) => None,
+    }
 }
 
 /// 項目を押したときに開く先。GitHub の Issue か PR なら外の URL、スレッドなら Deck の中の `href`。
@@ -112,6 +127,23 @@ pub fn target(item: &HistoryItem) -> Option<Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_thread_titles_are_taken_off_only_when_they_match() {
+        assert_eq!(
+            without_repeated_title("「段0」まとめた", Some("段0")),
+            "まとめた"
+        );
+        assert_eq!(
+            without_repeated_title("「段0」まとめた", Some("段1")),
+            "「段0」まとめた"
+        );
+        assert_eq!(without_repeated_title("「段0」", Some("段0")), "「段0」");
+        assert_eq!(
+            without_repeated_title("「段0」まとめた", None),
+            "「段0」まとめた"
+        );
+    }
     use deck_api::{HistoryLine, HistoryLineKind, Timestamp};
 
     fn line(secs: i64, text: &str) -> HistoryItem {
@@ -123,6 +155,7 @@ mod tests {
                 url: Some(format!("https://example.invalid/{text}")),
                 work: None,
                 thread: None,
+                author: None,
             }),
         }
     }
@@ -167,19 +200,11 @@ mod tests {
     }
 
     #[test]
-    fn older_pages_append_and_chat_order_puts_the_newest_last() {
+    fn older_pages_append_below_and_keep_the_newest_first() {
         let mut history = page(vec![line(9, "c"), line(8, "b")], Some("n1"));
         append_older(&mut history, page(vec![line(8, "b"), line(7, "a")], None));
         assert_eq!(texts(&history), ["c", "b", "a"]);
         assert!(!history.has_more);
-        let order: Vec<_> = chat_order(&history)
-            .into_iter()
-            .map(|item| match item.content {
-                HistoryContent::Line(line) => line.text,
-                HistoryContent::Post(_) => unreachable!(),
-            })
-            .collect();
-        assert_eq!(order, ["a", "b", "c"]);
     }
 
     #[test]
@@ -211,6 +236,7 @@ mod tests {
                 url: None,
                 work: None,
                 thread: Some(ThreadId("th1".into())),
+                author: None,
             }),
         };
         assert_eq!(target(&post), Some(Target::Inside("#/threads/th1".into())));

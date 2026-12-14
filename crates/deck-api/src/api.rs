@@ -251,6 +251,43 @@ pub struct ApiError {
     pub kind: ApiErrorKind,
     /// 画面に出せる説明。
     pub message: String,
+    /// 断られたあとに利用者ができること。画面はこれでボタンを出し分ける（文の中身で見分けない）。
+    /// 分からないとき・特にないときは省く。前の版のサービスの応答にもない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<ApiErrorHint>,
+}
+
+/// 失敗のあとにできること（[`ApiError::hint`]）。
+///
+/// 前の版のクライアント（Swift のアプリ）が読めなくなるので、値は減らさず、足すときはクライアントを先に
+/// 合わせる。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiErrorHint {
+    /// このセッションはもう再開できない（作業フォルダが消えた、終わった など）。続けるなら新しい
+    /// セッションで始める。
+    NewSession,
+    /// 今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、
+    /// チェックポイントへ戻している途中 など）。
+    RetryLater,
+}
+
+impl ApiError {
+    /// 種類と説明だけの失敗。
+    pub fn new(kind: ApiErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            hint: None,
+        }
+    }
+
+    /// `hint` を付けた失敗。
+    pub fn with_hint(mut self, hint: ApiErrorHint) -> Self {
+        self.hint = Some(hint);
+        self
+    }
 }
 
 #[cfg(test)]

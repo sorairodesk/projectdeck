@@ -2,18 +2,50 @@ name: auto-merge
 
 # develop 向けの PR は、必須チェックが全部通ったら自動で squash merge する。
 # main 向けは対象にしない（昇格は確認してから）。
+#
+# 公開のリポジトリなので、だれでも fork から PR を出せる。自動で merge するのは、head がこのリポジトリに
+# あり（fork でない）、作者が下の許可リストにいる PR だけにする（#319）。ほかの PR は人が確かめて
+# GitHub で merge する。許可リストは下の if の JSON の配列で、変えるときはそこを直す。
+#
+# 作者は「まだ入れない」を `hold` ラベルか、題の頭の `WIP:`（`WIP：`・`WIP `・`[WIP]`・`【WIP】`・
+# 題が `WIP` だけ）で宣言できる（#93）。宣言のある PR は自動マージを有効にせず、あとから宣言したら
+# 自動マージを外す。宣言を外したら有効にし直す。大文字小文字は区別しない（式の比べ方がそうなっている）。
+# deck-service のマージキューと追いつかせ（`service/merge_queue/rules.rs` の `is_wip_title`）も同じ頭を
+# 見るので、変えるときは両方を直す。題は式の中だけで比べ、シェルには渡さない。
 on:
   pull_request:
     branches: [develop]
-    types: [opened, reopened, ready_for_review]
+    types: [opened, reopened, ready_for_review, labeled, unlabeled, edited]
 
 permissions:
   contents: write
   pull-requests: write
 
+# 同じ PR の有効にする・外すが入れ違わないよう、PR ごとに順に走らせる。
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
 jobs:
   enable:
-    if: github.event.pull_request.draft == false
+    if: >-
+      (
+        contains(fromJSON('["opened","reopened","ready_for_review"]'), github.event.action) ||
+        (github.event.action == 'unlabeled' && github.event.label.name == 'hold') ||
+        (github.event.action == 'edited' && github.event.changes.title.from != '')
+      ) &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON('["sorairodesk"]'), github.event.pull_request.user.login) &&
+      !contains(github.event.pull_request.labels.*.name, 'hold') &&
+      !(
+        github.event.pull_request.title == 'wip' ||
+        startsWith(github.event.pull_request.title, 'wip:') ||
+        startsWith(github.event.pull_request.title, 'wip：') ||
+        startsWith(github.event.pull_request.title, 'wip ') ||
+        startsWith(github.event.pull_request.title, '[wip]') ||
+        startsWith(github.event.pull_request.title, '【wip】')
+      )
     runs-on: ubuntu-latest
     steps:
       - name: 自動マージを有効にする
@@ -21,3 +53,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: gh pr merge --auto --squash "$PR_URL"
+
+  hold:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (
+        (github.event.action == 'labeled' && github.event.label.name == 'hold') ||
+        (
+          github.event.action == 'edited' && github.event.changes.title.from != '' &&
+          (
+            github.event.pull_request.title == 'wip' ||
+            startsWith(github.event.pull_request.title, 'wip:') ||
+            startsWith(github.event.pull_request.title, 'wip：') ||
+            startsWith(github.event.pull_request.title, 'wip ') ||
+            startsWith(github.event.pull_request.title, '[wip]') ||
+            startsWith(github.event.pull_request.title, '【wip】')
+          )
+        )
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - name: 自動マージを外す
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        # 有効になっていなければ gh は失敗するが、外れているのと同じなので通す。
+        run: gh pr merge --disable-auto "$PR_URL" || true

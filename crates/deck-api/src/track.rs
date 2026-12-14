@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    Column, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority, ProjectId, RepoRef, SessionId,
-    SessionState, Tag, Timestamp, TrackId, WorkRef,
+    CardIdea, Column, Freshness, IdempotencyKey, IssueNumber, PrRef, Priority, ProjectId, RepoRef,
+    SessionId, SessionState, Tag, Timestamp, TrackId, WorkRef,
 };
 
 /// 会話の場所（チャンネル）。企画と Track から決まるので、表に保存しない。
@@ -170,13 +170,17 @@ pub struct Track {
     /// 同じ企画で同じ区画を持つ Track は、同時に1つだけ作業する（区画のロック、[`LaneLock`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lanes: Vec<String>,
+    /// この Track の作業セッションに使うモデル（`claude --model`、[`crate::AgentDefaults::models`] の
+    /// どれか）。省けば継承（企画の設定、役割の既定の順）。作業を始める要求に書いたモデルが先。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。
 ///
-/// 作業を始めた Track は、選んだ PR が merge か close されるまで（PR がなければ Done の列に入るか
-/// しまうまで）、自分の区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる
-/// （共有の区画 `api`・`store.schema`・`docs`・`ci` も同じ）。
+/// 作業を始めた Track は、Done の列に入るかしまうまで（PR の merge・close では外れない）、自分の
+/// 区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる（共有の区画
+/// `api`・`store.schema`・`docs`・`ci` も同じ）。
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LaneLock {
@@ -258,6 +262,9 @@ pub struct CreateTrackRequest {
     /// 手で付けたもの（[`LinkOrigin::Manual`]）になる。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<TrackItem>,
+    /// 作業セッションに使うモデル（[`Track::model`]）。省けば継承。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub idempotency_key: IdempotencyKey,
 }
 
@@ -278,6 +285,12 @@ pub struct UpdateTrackRequest {
     /// あれば、タグ全体を置き換える。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<Tag>>,
+    /// 作業セッションに使うモデル（[`Track::model`]）を変える。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// モデルを外して継承に戻す。`model` と一緒には指定できない。
+    #[serde(default)]
+    pub clear_model: bool,
     pub idempotency_key: IdempotencyKey,
 }
 
@@ -331,6 +344,27 @@ pub struct TrackCard {
     /// 区画のロックの状態。区画を持っておらず、待ってもいなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane_lock: Option<LaneLock>,
+    /// Track の作業セッションの履歴（#44）。Track かつないだ Issue に紐づいたセッションのうち、
+    /// 会話用と dot を除いたもの（役割の分からない Deck の外のセッションは含める）。今のセッションも
+    /// 終わったセッションも、作業を始めた時刻（[`CardSession::started_at`]）の新しい順に並べ、時刻が
+    /// 読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<CardSession>,
+}
+
+/// カードに出す、Track の作業セッション1つ（[`TrackCard::sessions`]）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardSession {
+    pub session: SessionId,
+    /// セッションの名前。なければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub state: SessionState,
+    /// 作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事のうち最初の時刻
+    /// （紐づけを外して足し直したときは、足し直した時刻）。読めなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
 }
 
 /// カードのバッジの色の種類。実際の色は各画面が持つ。
@@ -390,6 +424,10 @@ pub struct CardDisplay {
     /// つないだ最初の Issue。Issue のない Track では省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<CardIssue>,
+    /// つないだ Issue すべて（つないだ順。最初の1つは `issue` と同じ）（#44）。Issue のない Track と、
+    /// この欄を返す前のサービスでは省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<CardIssue>,
     /// つないだ PR。なければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr: Option<CardPr>,
@@ -408,6 +446,34 @@ pub struct CardDisplay {
     /// 前の Track と後の Track。どちらもなければ省く。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<CardOrder>,
+    /// 区画の見込み（#309）。つないだ Issue の `area:<区画>` ラベルから読んだ区画の名前。見込みは
+    /// ロックに使わない（ロックは作業を始めるときに確定した [`Track::lanes`] だけ）。なければ省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planned_lanes: Vec<String>,
+    /// 区画が重なる、採用した（Todo・作業中・Preview の）ほかの Track。区画は確定したもの
+    /// （[`Track::lanes`]）を、なければ見込みを比べる。空なら、採用しても並列に走れる見込み。
+    /// Done の Track と、区画が確定も見込みもない Track では省く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_overlaps: Vec<CardLaneOverlap>,
+    /// 提案したエージェントの名前（#289）。つないだ Issue に `AIagent: <名前>` のラベルがあり、その名前が
+    /// 提案を立てるエージェント（今は Muse だけ）のときに入る。利用者と bot のメモ（Idea の画面）と、
+    /// エージェントの提案を看板の候補で見分けるために出す。なければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_by: Option<String>,
+    /// Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが
+    /// 表示の時点で決めたもので、画面は描くだけにする。なければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idea: Option<CardIdea>,
+}
+
+/// 区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CardLaneOverlap {
+    pub track: TrackId,
+    pub title: String,
+    /// 重なる区画の名前。
+    pub lanes: Vec<String>,
 }
 
 /// カードに描く、Track の前後のつながり。
@@ -443,12 +509,17 @@ impl Default for CardDisplay {
         Self {
             tags: Vec::new(),
             issue: None,
+            issues: Vec::new(),
             pr: None,
             stale_agent: agent.clone(),
             agent,
             queue: None,
             enqueue: None,
             order: None,
+            planned_lanes: Vec::new(),
+            lane_overlaps: Vec::new(),
+            proposed_by: None,
+            idea: None,
         }
     }
 }
@@ -468,6 +539,7 @@ impl TrackCard {
             sort_key: String::new(),
             display: CardDisplay::default(),
             lane_lock: None,
+            sessions: Vec::new(),
         }
     }
 
@@ -582,6 +654,7 @@ mod tests {
             after: vec![],
             auto_start: None,
             lanes: vec![],
+            model: None,
         };
         let mut cards = vec![TrackCard {
             open_attention: 2,

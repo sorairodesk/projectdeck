@@ -94,6 +94,29 @@ async fn promoting_creates_one_issue_in_the_idea_column() {
     assert_eq!(h.ideas().await, vec![promoted]);
 }
 
+/// Issue にした直後から Track がある。次の GitHub の取得を待たずに作業を始められる（#474）。
+#[tokio::test]
+async fn promoting_puts_the_issue_on_a_track_at_once() {
+    let h = harness();
+    let idea: Idea = read(h.create_idea("思いつき", "i1").await).await;
+    h.drafted(&idea.id).await;
+    let promoted: Idea = read(h.promote(&idea).await).await;
+    let number = promoted.issue.unwrap().number;
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(1).repo, number));
+    let state = h.state().await;
+    let holders: Vec<_> = state
+        .tracks
+        .iter()
+        .filter(|card| card.track.links.iter().any(|l| l.item == issue))
+        .collect();
+    assert_eq!(holders.len(), 1, "Issue の Track は1つ");
+    assert_eq!(holders[0].track.column, Column::Idea);
+    assert_eq!(holders[0].track.title, "思いつき");
+    // 2度目の Issue 化は、Track を増やさない。
+    let _: Idea = read(h.promote(&idea).await).await;
+    assert_eq!(h.state().await.tracks.len(), state.tracks.len());
+}
+
 #[tokio::test]
 async fn an_unknown_result_is_resolved_without_a_second_issue() {
     let h = harness();
@@ -356,4 +379,139 @@ async fn saving_does_not_wait_for_the_draft_and_settings_keep_ideas() {
         ApiErrorKind::NotFound,
     )
     .await;
+}
+
+fn text_path(idea: &Idea) -> String {
+    format!("/v2/ideas/{}/text", idea.id.0)
+}
+
+fn update(text: &str) -> UpdateIdeaRequest {
+    UpdateIdeaRequest { text: text.into() }
+}
+
+#[tokio::test]
+async fn an_idea_can_be_rewritten_until_its_issue_is_started() {
+    let h = harness();
+    h.set_mode(ApprovalMode::Auto, "s1").await;
+    let idea: Idea = read(h.create_idea("検策を足す", "i1").await).await;
+    h.drafted(&idea.id).await;
+    let path = text_path(&idea);
+    for text in ["", "bell\u{7}"] {
+        error(h.put(&path, &update(text)).await, ApiErrorKind::Invalid).await;
+    }
+    let edited: Idea = read(h.put(&path, &update(" 検索を足す\r\n ")).await).await;
+    assert_eq!(edited.text, "検索を足す");
+    assert_eq!(edited.draft, Some(IdeaDraft::Pending));
+    let drafted = h.drafted(&idea.id).await;
+    assert!(
+        matches!(&drafted.draft, Some(IdeaDraft::Ready(text)) if text.title == "下書き: 検索を足す")
+    );
+    // 同じ本文なら下書きを作り直さない。作り直した下書きは自動の設定でも Issue にしない。
+    let same: Idea = read(h.put(&path, &update("検索を足す")).await).await;
+    assert_eq!(same, drafted);
+    assert_eq!(h.drafter.ideas().len(), 2);
+    assert!(h.github.state().calls.is_empty());
+    let file = h
+        .home
+        .path()
+        .join("ideas")
+        .join(format!("{}.md", idea.id.0));
+    assert!(
+        std::fs::read_to_string(file)
+            .unwrap()
+            .ends_with("---\n\n検索を足す\n")
+    );
+
+    // Issue にしたあとは直せない（Issue の方を直す）。ない Idea は NotFound。
+    read::<Idea>(h.promote(&idea).await).await;
+    error(
+        h.put(&path, &update("もう一度")).await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+    let unknown = Idea {
+        id: IdeaId("19990101-000000-1".into()),
+        ..idea
+    };
+    error(
+        h.put(&text_path(&unknown), &update("a")).await,
+        ApiErrorKind::NotFound,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_draft_of_the_old_text_is_not_shown_after_a_rewrite() {
+    let h = harness();
+    h.drafter.pause(true);
+    let idea: Idea = read(h.create_idea("古い", "i1").await).await;
+    read::<Idea>(h.put(&text_path(&idea), &update("新しい")).await).await;
+    h.drafter.pause(false);
+    let drafted = h.drafted(&idea.id).await;
+    assert_eq!(drafted.text, "新しい");
+    assert!(
+        matches!(&drafted.draft, Some(IdeaDraft::Ready(text)) if text.title == "下書き: 新しい")
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_idea_leaves_the_list_and_its_issue_stays() {
+    let h = harness();
+    let kept: Idea = read(h.create_idea("残す", "i1").await).await;
+    let gone: Idea = read(h.create_idea("消す", "i2").await).await;
+    let kept = h.drafted(&kept.id).await;
+    let gone = h.drafted(&gone.id).await;
+    let path = format!("/v2/ideas/{}/delete", gone.id.0);
+    assert_eq!(read::<Idea>(h.post(&path, &()).await).await, gone);
+    assert_eq!(h.ideas().await, vec![kept.clone()]);
+    error(h.post(&path, &()).await, ApiErrorKind::NotFound).await;
+    let moved = h
+        .home
+        .path()
+        .join("ideas")
+        .join(".deleted")
+        .join(format!("{}.md", gone.id.0));
+    assert!(std::fs::read_to_string(moved).unwrap().ends_with("消す\n"));
+
+    // Issue にした Idea も消せる。Issue は GitHub に残す。
+    read::<Idea>(h.promote(&kept).await).await;
+    let calls = h.github.state().calls.len();
+    read::<Idea>(
+        h.post(&format!("/v2/ideas/{}/delete", kept.id.0), &())
+            .await,
+    )
+    .await;
+    assert!(h.ideas().await.is_empty());
+    assert_eq!(h.github.state().calls.len(), calls);
+    assert_eq!(created_count(&h), 1);
+}
+
+#[tokio::test]
+async fn an_idea_in_the_middle_of_its_issue_is_not_deleted() {
+    let h = harness();
+    let idea: Idea = read(h.create_idea("a", "i1").await).await;
+    h.drafted(&idea.id).await;
+    h.github.state().fail_create = true;
+    h.promote(&idea).await;
+    let path = format!("/v2/ideas/{}/delete", idea.id.0);
+    error(h.post(&path, &()).await, ApiErrorKind::Conflict).await;
+    assert_eq!(h.ideas().await[0].state, IdeaState::Creating);
+}
+
+#[tokio::test]
+async fn a_draft_does_not_bring_back_a_deleted_idea() {
+    let h = harness();
+    h.drafter.pause(true);
+    let idea: Idea = read(h.create_idea("消す", "i1").await).await;
+    read::<Idea>(
+        h.post(&format!("/v2/ideas/{}/delete", idea.id.0), &())
+            .await,
+    )
+    .await;
+    h.drafter.pause(false);
+    // 下書きは1件ずつ作るので、次の Idea の下書きができたら前の下書きも返っている。
+    let next: Idea = read(h.create_idea("次", "i2").await).await;
+    let next = h.drafted(&next.id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(h.ideas().await, vec![next]);
 }

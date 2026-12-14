@@ -24,3 +24,32 @@ a.work-body:hover { text-decoration: none; }
 .entry.off { color: color-mix(in srgb, var(--ink-subtle) var(--mix-border-soft), transparent); }
 .pr-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--ink-muted); }
 
+
+/* 区画（#309）。確定は実線、見込みは点線の枠でロックに使わないと見分ける。重なりは待ちの色 */
+.lane-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.lane { font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--ink-muted); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-chip); padding: 0 var(--space-2); white-space: nowrap; }
+.lane-planned { border-style: dashed; color: var(--ink-subtle); background: transparent; }
+.lane-note { font-size: var(--text-xs); color: var(--ink-subtle); }
+.lane-overlap { color: var(--warn); overflow-wrap: anywhere; }
+
+/* Idea の保留と見送り（#163）。保留中のカードは寝かせているので題を薄くし、マウスで触れていない間は
+   カード全体も薄くする（触れない端末では操作が出たままなので、全体は薄くしない）。見送りの確かめは赤で分ける */
+.work-card.held .work-title { color: var(--ink-muted); }
+@media (hover: hover) {
+  .works-center .work-card.held:not(:hover):not(:focus-within) { opacity: 0.6; }
+}
+.idea-triage input[type="date"] { font: inherit; }
+.idea-triage button.idea-decline-confirm,
+.idea-triage button.idea-decline-confirm:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); background: var(--danger-fill); }
+
+/* Idea を1枚ずつ見る画面（#163）。看板の上に重ね、カードは大きく1枚だけ出す */
+.idea-swipe { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; gap: var(--space-4); padding: var(--space-6) var(--space-6) calc(var(--space-6) + env(safe-area-inset-bottom)); overflow-y: auto; overscroll-behavior: contain; background: var(--surface-center); }
+.idea-swipe-head { display: flex; align-items: center; gap: var(--space-4); }
+.idea-swipe-head strong { flex: 1 1 auto; }
+.idea-swipe:focus { outline: none; }
+.idea-swipe-card { display: flex; flex-direction: column; gap: var(--space-4); width: 100%; max-width: 46rem; margin: 0 auto; touch-action: none; user-select: none; }
+.idea-swipe-card .work-title { font-size: var(--text-lg); }
+.idea-swipe-review { max-height: 50vh; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; user-select: text; }
+.idea-swipe-actions { justify-content: center; }
+.idea-swipe-empty { text-align: center; }
+.idea-swipe-pending { display: flex; align-items: center; justify-content: center; gap: var(--space-4); color: var(--danger); }

@@ -142,6 +142,17 @@
         "provider": {
           "$ref": "#/$defs/Provider"
         },
+        "restart_handling": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RestartHandling"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "サービスの再起動や版の切り替えのあと、Deck がこの作業セッションをどう扱ったか（最後に扱いを決めた\n再起動の分。そのあとの再起動で扱わなかったセッションには前の扱いが残るので、時期は `at` で見る）。\n保存先が記録から埋める。記録するときは扱いを決めたときだけ新しい値を渡し、それまでの扱いより古い\n値は使わない。扱いを記録していないセッションと、この欄を足す前の版の応答では省く。"
+        },
         "role": {
           "anyOf": [
             {
@@ -152,6 +163,17 @@
             }
           ],
           "description": "Deck が起動していない外部のセッションでは分からないことがある。"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Deck がこのセッションを初めて記録した時刻。ふつうは、Deck が起こしたセッションなら起こした時刻、\n見つけたセッションなら初めて見つけた時刻になる（トランスクリプトの最初の時刻ではない。同じ ID で\n再開しても、先に見つけてから Deck が起こし直しても、最初に記録した時刻のまま）。保存先が版の\n記録から埋めるので、記録するときに渡した値は使わない。この欄を足す前の版の応答では省く。"
         },
         "state": {
           "$ref": "#/$defs/SessionState"
@@ -363,6 +385,13 @@
           "description": "種類の名前（「権限の確認」など）。",
           "type": "string"
         },
+        "missing": {
+          "description": "判断パケットで欠けているもの（#226）。エージェントが `ask_user` で出した判断待ちだけを調べ、\n開いている間だけ入れる。揃っていれば空で、省く。画面は「材料不足」の印を出す。",
+          "items": {
+            "$ref": "#/$defs/PacketGap"
+          },
+          "type": "array"
+        },
         "one_tap": {
           "default": false,
           "description": "選択肢を1つ押すだけで答えてよい（画面は押した肢を数秒持ってから送り、そのあいだだけ取り消せる）。\n1つ選択の `decision`・`question` のうち、押した答えで権限や以後の許しを与えないものだけ `true`。\n権限の確認、dot の書き込みの承認、「使っていいよ」の頼みなどは `false` で、画面は確かめてから送る。\n欄がない前の版は `false`（確かめてから送る）として読む。",
@@ -527,6 +556,17 @@
             }
           ]
         },
+        "reversal": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReversalPlan"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、\n頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」\nとして入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、\n欄がない前の版の判断待ちは省く。"
+        },
         "risk": {
           "anyOf": [
             {
@@ -536,7 +576,7 @@
               "type": "null"
             }
           ],
-          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\nほかの判断待ちと、欄がない前の版の判断待ちは省く。"
+          "description": "操作のリスクの段階。権限の確認（CLI の `can_use_tool` と dot の書き込みの承認）にサービスが入れる。\ndot とクラウドのエージェントの質問には、頼んだ側の「やり直せる」の印（`ask_user` の `reversible`）を\n入れる（true は `reversible_write`、false は `irreversible`）。ほかの判断待ちと、欄がない前の版の\n判断待ちは省く。"
         },
         "session": {
           "anyOf": [
@@ -766,6 +806,17 @@
           ],
           "description": "マージキューに入れられる PR（開いていて Draft でなく、キューを設定したリポジトリのもので、\nまだキューにない）。画面はこれがあるときだけ「キューに入れる」を出す。"
         },
+        "idea": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CardIdea"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の精査と保留（#163）。Idea の列の Track で、精査か続いている保留があるときに入る。サービスが\n表示の時点で決めたもので、画面は描くだけにする。なければ省く。"
+        },
         "issue": {
           "anyOf": [
             {
@@ -776,6 +827,20 @@
             }
           ],
           "description": "つないだ最初の Issue。Issue のない Track では省く。"
+        },
+        "issues": {
+          "description": "つないだ Issue すべて（つないだ順。最初の1つは `issue` と同じ）（#44）。Issue のない Track と、\nこの欄を返す前のサービスでは省く。",
+          "items": {
+            "$ref": "#/$defs/CardIssue"
+          },
+          "type": "array"
+        },
+        "lane_overlaps": {
+          "description": "区画が重なる、採用した（Todo・作業中・Preview の）ほかの Track。区画は確定したもの\n（[`Track::lanes`]）を、なければ見込みを比べる。空なら、採用しても並列に走れる見込み。\nDone の Track と、区画が確定も見込みもない Track では省く。",
+          "items": {
+            "$ref": "#/$defs/CardLaneOverlap"
+          },
+          "type": "array"
         },
         "order": {
           "anyOf": [
@@ -788,6 +853,13 @@
           ],
           "description": "前の Track と後の Track。どちらもなければ省く。"
         },
+        "planned_lanes": {
+          "description": "区画の見込み（#309）。つないだ Issue の `area:<区画>` ラベルから読んだ区画の名前。見込みは\nロックに使わない（ロックは作業を始めるときに確定した [`Track::lanes`] だけ）。なければ省く。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "pr": {
           "anyOf": [
             {
@@ -798,6 +870,13 @@
             }
           ],
           "description": "つないだ PR。なければ省く。"
+        },
+        "proposed_by": {
+          "description": "提案したエージェントの名前（#289）。つないだ Issue に `AIagent: <名前>` のラベルがあり、その名前が\n提案を立てるエージェント（今は Muse だけ）のときに入る。利用者と bot のメモ（Idea の画面）と、\nエージェントの提案を看板の候補で見分けるために出す。なければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "queue": {
           "anyOf": [
@@ -829,6 +908,34 @@
       ],
       "type": "object"
     },
+    "CardIdea": {
+      "description": "看板のカードに出す Idea の精査と保留（[`crate::CardDisplay::idea`]）。サービスが表示の時点で決める。",
+      "properties": {
+        "held_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "保留中なら、寝かせる期限。保留がないか、日付が過ぎたか、保留のあとに動きがあれば省く。"
+        },
+        "recommend": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaRecommendation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いちばん新しい精査の勧め。精査がなければ省く。"
+        }
+      },
+      "type": "object"
+    },
     "CardIssue": {
       "description": "カードから Issue を開く先。",
       "properties": {
@@ -853,6 +960,30 @@
       "required": [
         "number",
         "url"
+      ],
+      "type": "object"
+    },
+    "CardLaneOverlap": {
+      "description": "区画が重なる Track 1つ（[`CardDisplay::lane_overlaps`]）。",
+      "properties": {
+        "lanes": {
+          "description": "重なる区画の名前。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "track": {
+          "$ref": "#/$defs/TrackId"
+        }
+      },
+      "required": [
+        "track",
+        "title",
+        "lanes"
       ],
       "type": "object"
     },
@@ -937,6 +1068,40 @@
       "required": [
         "label",
         "url"
+      ],
+      "type": "object"
+    },
+    "CardSession": {
+      "description": "カードに出す、Track の作業セッション1つ（[`TrackCard::sessions`]）。",
+      "properties": {
+        "name": {
+          "description": "セッションの名前。なければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "started_at": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "作業を始めた時刻。このセッションを Track かその Issue に紐づけた出来事のうち最初の時刻\n（紐づけを外して足し直したときは、足し直した時刻）。読めなければ省く。"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        }
+      },
+      "required": [
+        "session",
+        "state"
       ],
       "type": "object"
     },
@@ -1222,6 +1387,36 @@
       "description": "セッションが動くホスト（例: `deck-server`）。",
       "type": "string"
     },
+    "IdeaHold": {
+      "description": "利用者が決めた保留1つ。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "保留を書いた時刻。"
+        },
+        "reason": {
+          "description": "保留の理由。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "この時刻まで寝かせる。"
+        },
+        "url": {
+          "description": "コメントの URL。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "until",
+        "at",
+        "url"
+      ],
+      "type": "object"
+    },
     "IdeaIssueSetting": {
       "description": "企画の、下書きができたあとの Issue の作り方。[`ApprovalMode::Manual`] は利用者がボタンを押したとき\nだけ GitHub に書き、[`ApprovalMode::Auto`] は確認なしで書く。保存していない企画は手動\n（dot の書き込みの承認 [`crate::DotApproval`] とは別の設定で、既定も違う）。",
       "properties": {
@@ -1236,6 +1431,78 @@
         "project",
         "mode"
       ],
+      "type": "object"
+    },
+    "IdeaRecommendation": {
+      "description": "精査の勧め。",
+      "enum": [
+        "adopt",
+        "hold",
+        "decline"
+      ],
+      "type": "string"
+    },
+    "IdeaReview": {
+      "description": "AI が書いた精査1つ。",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "コメントを書いた時刻。"
+        },
+        "by": {
+          "description": "書いたエージェントの名前（目印に書いたもの。`muse`、`dot` など）。書いていなければ省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recommend": {
+          "$ref": "#/$defs/IdeaRecommendation",
+          "description": "勧め。"
+        },
+        "text_markdown": {
+          "description": "精査の本文（Markdown。良い点、悪い点、手間、注意、勧めの理由）。目印の行は除いてある。",
+          "type": "string"
+        },
+        "url": {
+          "description": "コメントの URL。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "recommend",
+        "text_markdown",
+        "at",
+        "url"
+      ],
+      "type": "object"
+    },
+    "IdeaTriage": {
+      "description": "Idea の作業（Issue）の精査と判断の写し（[`crate::WorkSummary::triage`]）。",
+      "properties": {
+        "hold": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaHold"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "最後の保留。保留のあとに Deck の名義の目印のないコメントか見送りが付いていれば、もう続いていない\nので省く（AI の精査では省かない）。\n日付が過ぎたかはサービスが [`IdeaHold::is_active`] で見て、[`crate::CardDisplay::idea`] に出す。\n画面はこの欄で保留中かを決め直さない。"
+        },
+        "review": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaReview"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "いちばん新しい精査。なければ省く。"
+        }
+      },
       "type": "object"
     },
     "IssueNumber": {
@@ -1265,7 +1532,7 @@
       "type": "object"
     },
     "LaneLock": {
-      "description": "Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。\n\n作業を始めた Track は、選んだ PR が merge か close されるまで（PR がなければ Done の列に入るか\nしまうまで）、自分の区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる\n（共有の区画 `api`・`store.schema`・`docs`・`ci` も同じ）。",
+      "description": "Track の区画のロックの状態（[`TrackCard::lane_lock`]）。保存せず、deck-service が読むときに計算する。\n\n作業を始めた Track は、Done の列に入るかしまうまで（PR の merge・close では外れない）、自分の\n区画（[`Track::lanes`]）を持つ。区画はどれも同時に1つの Track だけが持てる（共有の区画\n`api`・`store.schema`・`docs`・`ci` も同じ）。",
       "properties": {
         "held": {
           "description": "この Track が今持っている区画。",
@@ -1510,6 +1777,31 @@
         }
       ]
     },
+    "PacketGap": {
+      "description": "判断パケット（判断待ちを出す側が揃える材料）で欠けているもの。",
+      "oneOf": [
+        {
+          "const": "options",
+          "description": "選ぶ判断なのに、選択肢が2つ未満。",
+          "type": "string"
+        },
+        {
+          "const": "recommendation",
+          "description": "選択肢はあるが、推す選択肢がない。",
+          "type": "string"
+        },
+        {
+          "const": "premise",
+          "description": "前提（決める根拠になる事実や状態）がない。",
+          "type": "string"
+        },
+        {
+          "const": "deadline",
+          "description": "やり直せない判断なのに、期限がない。",
+          "type": "string"
+        }
+      ]
+    },
     "PermissionRequest": {
       "description": "権限の確認の中身。",
       "properties": {
@@ -1565,6 +1857,29 @@
       ],
       "type": "object"
     },
+    "PrOrigin": {
+      "description": "PR の出どころ（[`PrRef::origin`]）。公開のリポジトリでは誰でも fork から PR を出せるので、\n自動の流れ（Track のつなぎ・レビュー・キュー）に入れてよいかをこれで分ける。",
+      "properties": {
+        "author": {
+          "description": "PR を出した GitHub のアカウント（login）。アカウントが消えていれば空。",
+          "type": "string"
+        },
+        "cross_repository": {
+          "description": "head のブランチがこのリポジトリの外（fork、または消えた fork）にある。",
+          "type": "boolean"
+        },
+        "head_branch": {
+          "description": "head のブランチの名前。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "author",
+        "head_branch",
+        "cross_repository"
+      ],
+      "type": "object"
+    },
     "PrRef": {
       "description": "作業に対応する PR。",
       "properties": {
@@ -1589,6 +1904,17 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "PR を出した人と head のブランチ。マージキューや Track のつなぎが、Deck の作業セッションの\nブランチから出た PR かを確かめるのに使う。取得元が読めなかったとき（前の版の記録も）は持たない。"
         },
         "state": {
           "$ref": "#/$defs/PrState"
@@ -1920,13 +2246,115 @@
       ],
       "type": "object"
     },
+    "RestartAction": {
+      "description": "再起動のあとの扱い。",
+      "oneOf": [
+        {
+          "const": "resumed",
+          "description": "同じ会話を起こし直して、続きを頼んだ。",
+          "type": "string"
+        },
+        {
+          "const": "dot_notified",
+          "description": "統括 dot に止まったことを知らせ、続きは dot に任せた。",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_pr",
+          "description": "開いた PR の結果を待っている。PR の知らせで起き直す。",
+          "type": "string"
+        },
+        {
+          "const": "asked_user",
+          "description": "権限の確認を待っていたので、作業を再開するかを利用者の判断待ちにした。",
+          "type": "string"
+        },
+        {
+          "const": "left",
+          "description": "何もしなかった（作業が済んでいる、知らせる先がない、など）。",
+          "type": "string"
+        }
+      ]
+    },
+    "RestartHandling": {
+      "description": "サービスの再起動のあと、Deck が作業セッションをどう扱ったか（#491）。",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RestartAction"
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "扱いを決めた時刻（再起動のあと）。"
+        },
+        "reason": {
+          "description": "扱いの理由。画面と統括 dot にそのまま出す1行。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "action",
+        "reason"
+      ],
+      "type": "object"
+    },
     "Rev": {
       "description": "サービスの全体の版番号。画面に出る値が変わるたびに1つ増える（いつ上げるかは `api.rs` の\n「版番号（rev）を上げるとき」）。\n\nスナップショットの `ETag`、出来事のストリームの `since` と SSE の `id:` に使う。\nAPI の整数で `i64` を使うのは、これと [`crate::UsageTotal`] だけ。typeshare は `i64` をそのままでは受けないので、\nJS で正確に表せる 54 ビットの範囲（`I54`）として書き出す。",
       "format": "int64",
       "type": "integer"
     },
+    "ReversalPlan": {
+      "description": "判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。",
+      "properties": {
+        "how": {
+          "description": "戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手\n（知らせる先、止め方）を書く。`instant` では省いてよい。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reversibility": {
+          "$ref": "#/$defs/Reversibility"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "戻せる期限。`windowed` だけに付ける。"
+        }
+      },
+      "required": [
+        "reversibility"
+      ],
+      "type": "object"
+    },
+    "Reversibility": {
+      "description": "判断を通したあと、元に戻せるか。",
+      "oneOf": [
+        {
+          "const": "instant",
+          "description": "いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。",
+          "type": "string"
+        },
+        {
+          "const": "windowed",
+          "description": "期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。",
+          "type": "string"
+        },
+        {
+          "const": "irreversible",
+          "description": "戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。",
+          "type": "string"
+        }
+      ]
+    },
     "RiskTier": {
-      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。",
+      "description": "操作のリスクの段階。\n\n欄がない前の版の判断待ちと、権限の確認でない判断待ちは段階を持たない（`None`）。ただし、dot と\nクラウドのエージェントの質問は、頼んだ側の「やり直せる」の印を段階として持つことがある。",
       "oneOf": [
         {
           "const": "read",
@@ -2186,7 +2614,7 @@
       "type": "object"
     },
     "TimeoutDefault": {
-      "description": "期限（`deadline`）までに答えがなかったときに、Deck がすること。\n\n- `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。\n  期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は\n  まだ出さない。\n- `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ\n  使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う\n  （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。\n- `cancel`：答えずに閉じ、頼んだエージェントにその手順をやめるよう伝える。権限の確認なら断る（deny）。\n\n作業セッションの権限の確認は、サービスがこの欄にかかわらず、開いてから [`PERMISSION_WAIT_SECS`]\n（それより早い期限があればその期限）でいつも断る。\n\n欄がない前の版の判断待ちは `hold`（期限もないので、ずっと待つ）。",
+      "description": "期限（`deadline`）までに答えがなかったときに、Deck がすること。\n\n- `hold`：閉じずに待ち続ける。期限を過ぎたものは「期限切れで待っている」（[`AttentionItem::is_overdue`]）。\n  期限切れは API の `deadline`（クラウドの `get_answers` は `overdue` も）で分かる。画面（deck-web）は\n  一覧の期限の札で「期限切れ」と出す。\n- `proceed`：推す選択肢（`recommended`）で答えたことにして進める。推す選択肢のある `decision` にだけ\n  使える。作るときに確かめるが、推す選択肢がない判断待ちや権限の確認に入っていても `hold` として扱う\n  （[`AttentionItem::timeout_action`]）。権限の確認を期限で許可することはない。\n- `cancel`：答えずに閉じ、頼んだエージェントにその手順をやめるよう伝える。権限の確認なら断る（deny）。\n\n作業セッションの権限の確認は、サービスがこの欄にかかわらず、開いてから [`PERMISSION_WAIT_SECS`]\n（それより早い期限があればその期限）でいつも断る。\n\n欄がない前の版の判断待ちは `hold`（期限もないので、ずっと待つ）。",
       "enum": [
         "hold",
         "proceed",
@@ -2254,6 +2682,13 @@
             "$ref": "#/$defs/TrackLink"
           },
           "type": "array"
+        },
+        "model": {
+          "description": "この Track の作業セッションに使うモデル（`claude --model`、[`crate::AgentDefaults::models`] の\nどれか）。省けば継承（企画の設定、役割の既定の順）。作業を始める要求に書いたモデルが先。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "priority": {
           "anyOf": [
@@ -2373,6 +2808,13 @@
             }
           ],
           "description": "つないだ PR のうち、開いているものか、いちばん新しいもの。"
+        },
+        "sessions": {
+          "description": "Track の作業セッションの履歴（#44）。Track かつないだ Issue に紐づいたセッションのうち、\n会話用と dot を除いたもの（役割の分からない Deck の外のセッションは含める）。今のセッションも\n終わったセッションも、作業を始めた時刻（[`CardSession::started_at`]）の新しい順に並べ、時刻が\n読めないものは後ろに置く。`state` は応答を作った時点の値。なければ省く。",
+          "items": {
+            "$ref": "#/$defs/CardSession"
+          },
+          "type": "array"
         },
         "sort_key": {
           "description": "列の中の並び。画面はこの文字列の昇順（バイト順）に並べるだけにする。",
@@ -2555,6 +2997,13 @@
         "column": {
           "$ref": "#/$defs/Column"
         },
+        "outside_author": {
+          "description": "Issue を書いたのが Deck の GitHub の名義（その owner を読むアカウント）でないとき、書いた\nアカウント（login）。Deck はこの作業から Track を自動では作らず、利用者が取り込む（#319）。\n名義か書いた人が読めなければ持たない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "pr": {
           "anyOf": [
             {
@@ -2583,6 +3032,17 @@
         },
         "title": {
           "type": "string"
+        },
+        "triage": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/IdeaTriage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Idea の精査と利用者の保留の写し（#163）。正本は Issue のコメントで、Deck の名義が書いた目印つきの\nコメントだけを読む。どちらもなければ省く。"
         },
         "updated_at": {
           "anyOf": [

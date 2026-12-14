@@ -266,7 +266,13 @@
       },
       "permission_mode": "default",
       "provider": "claude_code",
+      "restart_handling": {
+        "action": "resumed",
+        "at": "2026-12-01T09:40:00Z",
+        "reason": "ターンの途中で止まったので、同じ会話の続きを頼んだ"
+      },
       "role": "work",
+      "started_at": "2026-12-01T09:02:13Z",
       "state": "waiting_permission",
       "usage": {
         "cache_read_tokens": 6000000000,
@@ -347,6 +353,29 @@
             }
           }
         },
+        "issues": [
+          {
+            "number": 127,
+            "url": "https://github.com/example/project-deck/issues/127",
+            "work": {
+              "issue": 44,
+              "project": "project-deck",
+              "repo": {
+                "name": "project-deck",
+                "owner": "example"
+              }
+            }
+          }
+        ],
+        "lane_overlaps": [
+          {
+            "lanes": [
+              "api"
+            ],
+            "title": "契約 PR：Track に区画を足す",
+            "track": "tr6a1d0000-0011223344556677"
+          }
+        ],
         "order": {
           "after": [
             {
@@ -361,6 +390,10 @@
           },
           "next": []
         },
+        "planned_lanes": [
+          "tracks",
+          "api"
+        ],
         "pr": {
           "ci": {
             "label": "CI 成功",
@@ -369,6 +402,7 @@
           "label": "Draft #134",
           "url": "https://github.com/example/project-deck/pull/134"
         },
+        "proposed_by": "Muse",
         "queue": {
           "label": "キュー 2番目",
           "tone": "working"
@@ -402,6 +436,19 @@
         "state": "draft",
         "url": "https://github.com/example/project-deck/pull/134"
       },
+      "sessions": [
+        {
+          "name": "Track の型",
+          "session": "0f3c9a51-2d7e-4b8a-9c11-5e6f7a8b9c01",
+          "started_at": "2026-12-01T09:10:00Z",
+          "state": "waiting_permission"
+        },
+        {
+          "session": "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d",
+          "started_at": "2026-12-01T08:30:00Z",
+          "state": "done"
+        }
+      ],
       "sort_key": "0-1-8000000000",
       "track": {
         "after": [
@@ -458,6 +505,7 @@
             "origin": "manual"
           }
         ],
+        "model": "opus",
         "priority": "p1",
         "project": "project-deck",
         "tags": [
@@ -475,6 +523,11 @@
         "ci": "passed",
         "head_sha": "0123456789abcdef0123456789abcdef01234567",
         "number": 50,
+        "origin": {
+          "author": "sorairodesk",
+          "cross_repository": false,
+          "head_branch": "feature/cargo-workspace"
+        },
         "state": "draft",
         "url": "https://github.com/example/project-deck/pull/50"
       },

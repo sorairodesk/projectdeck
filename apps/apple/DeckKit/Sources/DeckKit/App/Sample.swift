@@ -22,6 +22,8 @@ public enum Sample {
                 work("inventory", 28, "品目の検索", .done, .p2, pr(29, .merged)),
                 work("bike", 8, "走行距離の集計", .inProgress, .p2, nil),
                 work("bike", 6, "整備の予定を表示する", .preview, .p2, pr(22, .open)),
+                reviewedIdea(now: now),
+                work("plant-log", 23, "鉢の置き場所を地図にする", .idea, .p3, nil),
             ],
             sessions: [
                 session("s-csv", "CSV 取り込み", .work, .waitingPermission, now.ago(120), "Bash の実行を許可しますか"),
@@ -46,7 +48,7 @@ public enum Sample {
             merge_queue: mergeQueue(now: now), pr_reviews: nil, said: nil)
     }
 
-    /// 看板のカード。キューに入れられる PR を持つものだけ置く。
+    /// 看板のカード。キューに入れられる PR を持つものと、Muse が提案したもの（#464）を置く。
     public static func tracks(now: Date) -> [TrackCard] {
         let repo = RepoRef(owner: "sample", name: "bike-notes")
         let track = Track(
@@ -55,16 +57,68 @@ public enum Sample {
                 TrackLink(item: .issue(GitHubItem(repo: repo, number: 6)), origin: .auto),
                 TrackLink(item: .pr(GitHubItem(repo: repo, number: 22)), origin: .auto),
             ],
-            created_at: now.ago(86400), updated_at: now.ago(3600), archived_at: nil, after: nil, auto_start: nil, lanes: nil)
+            created_at: now.ago(86400), updated_at: now.ago(3600), archived_at: nil, after: nil, auto_start: nil, lanes: nil, model: nil)
         let badge = CardBadge(label: "止まっている", tone: .idle)
         let display = CardDisplay(
-            tags: [], issue: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
-            enqueue: GitHubItem(repo: repo, number: 22), order: nil)
+            tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
+            enqueue: GitHubItem(repo: repo, number: 22), order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil, idea: nil)
         return [
             TrackCard(
                 track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
-                pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil)
+                pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil),
+            museProposal(now: now),
+            ideaCard("t-plant-21", 21, "鉢ごとの日当たりを記録する", CardIdea(recommend: .adopt, held_until: nil), now: now),
+            ideaCard(
+                "t-plant-23", 23, "鉢の置き場所を地図にする", CardIdea(recommend: .hold, held_until: now.addingTimeInterval(5 * 86400)),
+                now: now),
         ]
+    }
+
+    /// AI の精査が付いた Idea の作業（#480）。作業の画面に精査の本文が出る。
+    private static func reviewedIdea(now: Date) -> WorkSummary {
+        let review = IdeaReview(
+            recommend: .adopt,
+            text_markdown: "- 良い点：水やりの記録と合わせると、枯れた理由が追いやすい\n- 手間：小さい（入力欄を1つ足す）",
+            by: "muse", at: now.ago(86400), url: "https://example.com/issues/21#issuecomment-1")
+        return WorkSummary(
+            work: ref("plant-log", 21), title: "鉢ごとの日当たりを記録する", column: .idea, priority: .p3, tags: nil,
+            pr: nil, updated_at: nil, outside_author: nil, triage: IdeaTriage(review: review, hold: nil))
+    }
+
+    /// Idea の列の Track（#480）。精査の勧めと、続いている保留の期限をカードに出す。
+    private static func ideaCard(
+        _ id: String, _ issue: UInt32, _ title: String, _ idea: CardIdea, now: Date
+    ) -> TrackCard {
+        let repo = RepoRef(owner: "sample", name: "plant-log")
+        let track = Track(
+            id: id, project: "plant-log", title: title, column: .idea, priority: .p3, tags: nil,
+            links: [TrackLink(item: .issue(GitHubItem(repo: repo, number: issue)), origin: .auto)],
+            created_at: now.ago(259200), updated_at: now.ago(86400), archived_at: nil, after: nil, auto_start: nil,
+            lanes: nil, model: nil)
+        let badge = CardBadge(label: "まだ始めていない", tone: .idle)
+        let display = CardDisplay(
+            tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
+            enqueue: nil, order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil, idea: idea)
+        return TrackCard(
+            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
+            pr: nil, sort_key: "2\(issue)", display: display, lane_lock: nil, sessions: nil)
+    }
+
+    /// Muse が提案した Track（#464）。看板の作業のカードに「Muse」の札が出る。
+    private static func museProposal(now: Date) -> TrackCard {
+        let repo = RepoRef(owner: "sample", name: "plant-log")
+        let track = Track(
+            id: "t-plant-12", project: "plant-log", title: "水やりの記録を足す", column: .todo, priority: .p2, tags: nil,
+            links: [TrackLink(item: .issue(GitHubItem(repo: repo, number: 12)), origin: .auto)],
+            created_at: now.ago(172800), updated_at: now.ago(7200), archived_at: nil, after: nil, auto_start: nil, lanes: nil,
+            model: nil)
+        let badge = CardBadge(label: "まだ始めていない", tone: .idle)
+        let display = CardDisplay(
+            tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
+            enqueue: nil, order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: "Muse", idea: nil)
+        return TrackCard(
+            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
+            pr: nil, sort_key: "1", display: display, lane_lock: nil, sessions: nil)
     }
 
     /// マージキュー。待っている件、merge したあとの件、止まった件を1つの企画に置く。
@@ -99,16 +153,16 @@ public enum Sample {
                     request_id: "req-1", tool_name: "Bash", tool_use_id: "toolu-3", block_id: "toolu-3",
                     input_preview: "{\"command\":\"cargo run -p inventory -- import ~/samples/stock.csv --apply\"}",
                     truncation: nil, blocked_path: "~/samples/stock.csv"),
-                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil),
+                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
             AttentionItem(
                 id: "a-photo", kind: .decision, status: .open, ask: "写真の保存先はどちらにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: 0,
                 work: ref("plant-log", 14), session: "s-photo", permission: nil, answer: nil,
-                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil),
+                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
             AttentionItem(
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
-                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil),
+                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
         ]
     }
 
@@ -204,11 +258,11 @@ public enum Sample {
     ) -> WorkSummary {
         WorkSummary(
             work: ref(project, issue), title: title, column: column, priority: priority, tags: nil, pr: pr,
-            updated_at: nil)
+            updated_at: nil, outside_author: nil, triage: nil)
     }
 
     private static func pr(_ number: UInt32, _ state: PrState) -> PrRef {
-        PrRef(number: number, url: "https://example.com/pull/\(number)", state: state, head_sha: nil, ci: nil)
+        PrRef(number: number, url: "https://example.com/pull/\(number)", state: state, head_sha: nil, ci: nil, origin: nil)
     }
 
     private static func session(
@@ -218,7 +272,8 @@ public enum Sample {
             id: id, provider: .claudeCode, role: role, ownership: .owned(OwnedProcess(pid: 1)), state: state,
             observed: SessionObservation(at: observed, source: .streamJson), freshness: .fresh,
             host: "thinkpad-server", cwd: "~/worktrees/sample", name: name, model: "opus", effort: nil, permission_mode: nil,
-            cli_version: nil, parent: nil, usage: nil, context_tokens: 62000, last_message_preview: preview)
+            cli_version: nil, parent: nil, usage: nil, context_tokens: 62000, last_message_preview: preview,
+            started_at: nil, restart_handling: nil)
     }
 
     private static func external(
@@ -230,7 +285,7 @@ public enum Sample {
             state: state, observed: SessionObservation(at: observed, source: source),
             freshness: id == "s-terminal" ? .stale : .fresh, host: "thinkpad-server", cwd: nil, name: name,
             model: nil, effort: nil, permission_mode: nil, cli_version: nil, parent: nil, usage: nil, context_tokens: nil,
-            last_message_preview: preview)
+            last_message_preview: preview, started_at: nil, restart_handling: nil)
     }
 
     private static func bind(_ session: SessionId, _ project: String, _ issue: IssueNumber) -> WorkBinding {
@@ -340,7 +395,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         if !isGet, let entry = try mergeQueueWrite(parts: parts, body: request.httpBody, now: now) {
             return (200, try encoder.encode(entry))
         }
-        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です")
+        let error = ApiError(kind: .forbidden, message: "見本のデータではできない操作です", hint: nil)
         return (403, try encoder.encode(error))
     }
 
@@ -422,7 +477,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         return AttentionItem(
             id: item.id, kind: item.kind, status: status, ask: item.ask, options: item.options,
             multi_select: item.multi_select, recommended: item.recommended, work: item.work, session: item.session,
-            permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+            permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil,
             display: item.display)
     }
 }

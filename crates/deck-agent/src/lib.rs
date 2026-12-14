@@ -2,7 +2,9 @@
 //! の子プロセスとして起動・送信・中断する。呼ぶのは deck-service だけ。
 //!
 //! - [`ClaudeRuntime`]：[`AgentRuntime`] の実装。子プロセスごとに stdout を読むスレッドを1つ持つ。
-//! - [`ProcessCliLauncher`]：本物の `claude` を起動する [`CliLauncher`]。
+//! - [`ProcessCliLauncher`]：本物の実行役（既定は `claude`）を起動する [`CliLauncher`]。
+//! - [`Executor`]・[`ExecutorSession`]：実行役（コーディングエージェントの CLI）ごとの違い。今は
+//!   [`ClaudeCodeExecutor`] だけ（#90）。
 //! - [`LaunchSpec::work`]・[`LaunchSpec::chat`]・[`LaunchSpec::coordinator`]：作業用、普通の会話用、
 //!   統括 dot の起動の設定。
 //! - [`Dot`]：統括 dot の定期整理（引き継ぎ、プロセスの再開）。
@@ -12,28 +14,34 @@
 //!   本物は [`ClaudePrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
+//! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod base;
 mod check;
 mod dot;
 mod draft;
+mod executor;
 pub mod fake;
 mod machine;
 mod memory;
+pub mod otel;
 mod pool;
 mod process;
 mod review;
 mod risk;
 mod runtime;
 mod spec;
+mod stamp;
 #[cfg(test)]
 mod testing;
+mod trace;
 
 pub use base::*;
 pub use check::*;
 pub use dot::*;
 pub use draft::*;
+pub use executor::*;
 pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;
@@ -41,3 +49,4 @@ pub use review::*;
 pub use risk::*;
 pub use runtime::*;
 pub use spec::*;
+pub use stamp::*;

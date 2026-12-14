@@ -33,5 +33,9 @@ pub(super) fn dispatch(
             let track = TrackId(param(0));
             json(service.set_track_after(&track, body(headers, payload)?)?)
         }
+        TrackRoute::TriageTrack => {
+            let track = TrackId(param(0));
+            json(service.triage_track(&track, body(headers, payload)?)?)
+        }
     }
 }

@@ -112,13 +112,22 @@ impl Service {
             );
             api_error(ApiErrorKind::Upstream, error.shown)
         })?;
+        let mut files = found.files;
+        // 鍵らしい文字列は、画面に返す前に伏せる（#228）。値は journal にも出さない。
+        let hidden = crate::redact::redact_diff(&mut files);
+        if !hidden.is_empty() {
+            eprintln!(
+                "deck-service: セッション {} の変更に秘密の形の文字列があったので伏せた（{hidden}）",
+                id.0
+            );
+        }
         Ok(SessionDiff {
             generated_at: self.clock.now(),
             session: id.clone(),
             base: found.base,
             merge_base: found.merge_base,
             branch: found.branch,
-            files: found.files,
+            files,
             omitted_files: found.omitted_files,
             truncated: found.truncated,
         })
@@ -126,36 +135,31 @@ impl Service {
 
     /// 起点の候補。セッションが紐づく Issue のリポジトリの、作業の PR が merge される先（マージキューの
     /// `base` と設定の起点）を先に置く。
-    fn diff_bases(&self, id: &SessionId, places: &DiffPlaces) -> Vec<String> {
-        let mut bases = Vec::new();
-        let repos: Vec<RepoRef> = lock(&self.inner)
+    pub(super) fn diff_bases(&self, id: &SessionId, places: &DiffPlaces) -> Vec<String> {
+        let repos = lock(&self.inner)
             .store
             .state()
-            .map(|state| {
-                state
-                    .bindings
-                    .into_iter()
-                    .filter(|binding| &binding.session == id)
-                    .filter_map(|binding| match binding.target {
-                        BindingTarget::Work(work) => Some(work.repo),
-                        _ => None,
-                    })
-                    .collect()
-            })
+            .map(|state| session_repos(&state, id))
             .unwrap_or_default();
+        self.diff_bases_for(&repos, places)
+    }
+
+    /// [`Service::diff_bases`] の、セッションの作業のリポジトリ（[`session_repos`]）を渡すもの。
+    pub(super) fn diff_bases_for(&self, repos: &[RepoRef], places: &DiffPlaces) -> Vec<String> {
+        let mut bases = Vec::new();
         let mut push = |base: String| {
             if !bases.contains(&base) {
                 bases.push(base);
             }
         };
         if let Some(queue) = self.merge_queue.get() {
-            for repo in &repos {
+            for repo in repos {
                 for config in queue.repos.iter().filter(|c| same_repo(&c.repo, repo)) {
                     push(format!("origin/{}", config.base));
                 }
             }
         }
-        for repo in &repos {
+        for repo in repos {
             let name = format!("{}/{}", repo.owner, repo.name);
             for (_, base) in places
                 .bases
@@ -170,6 +174,19 @@ impl Service {
         }
         bases
     }
+}
+
+/// セッションが紐づく Issue のリポジトリ。
+pub(super) fn session_repos(state: &deck_store::StoredState, id: &SessionId) -> Vec<RepoRef> {
+    state
+        .bindings
+        .iter()
+        .filter(|binding| &binding.session == id)
+        .filter_map(|binding| match &binding.target {
+            BindingTarget::Work(work) => Some(work.repo.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `dir` の実体のパスが、`roots` のどれか（の実体）の中にあれば、その実体のパス。

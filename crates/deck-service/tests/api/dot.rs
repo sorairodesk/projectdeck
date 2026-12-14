@@ -183,6 +183,11 @@ async fn sending_to_a_dot_wakes_an_opus_session_with_read_only_tools() {
         Some(sent.session.clone())
     );
     assert_eq!(h.dot("global").await.sessions[0].session, sent.session);
+    // 統括 dot の起動も記録に残る（#225）。
+    let shown: SessionResponse = read(h.get(&format!("/v2/sessions/{}", sent.session)).await).await;
+    assert_eq!(shown.launches.len(), 1, "{:?}", shown.launches);
+    assert_eq!(shown.launches[0].executor, "claude_code");
+    assert_eq!(shown.launches[0].model.as_deref(), Some("opus"));
 
     // セッションの窓口からは、定期整理に割り込めないので送れない。
     let direct = format!("/v2/sessions/{}/messages", sent.session);
@@ -359,6 +364,7 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
             "send_to_session",
             "read_session",
             "create_issue",
+            "review_idea",
             "ask_user",
             "supersede_asks",
             "request_go_ahead",
@@ -371,6 +377,13 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(read_only, ["deck_state", "deck_work", "read_session"]);
+    // 問いは Markdown で書けて、コマンドはコードの囲みに書く（dot の指示文と同じ）。
+    let ask = tools.iter().find(|t| t["name"] == "ask_user").unwrap();
+    let question = ask["inputSchema"]["properties"]["question"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(question.contains("Markdown"), "{question}");
+    assert!(question.contains("コードの囲み（```）"), "{question}");
 
     let before = h.state().await.rev;
     let (is_error, text) = tool(&app, "global", "deck_state", serde_json::json!({})).await;
@@ -455,11 +468,17 @@ async fn dot_reads_deck_through_read_only_mcp_tools() {
 
 /// 作業の作業フォルダが決まり、企画の dot がいる状態。
 /// 企画 `p` の承認の設定をすべて「自動」にした dot。
+/// 作業を始める・送るの承認を「自動」にし、#1・#2 の Track を利用者が採用した（Todo に上げた）dot。
+/// bot が承認なしに始めるのは、採用した Track の Issue だけ（#299）。
 async fn dot_harness(store: impl DeckStore + 'static) -> (Harness, Router) {
     let (h, app) = new_project_dot_harness(store).await;
     for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
         let k = format!("auto-{kind:?}");
         set_mode(&h, kind, ApprovalMode::Auto, &k).await;
+    }
+    for issue in [1, 2] {
+        let track = card_of(&h.state().await, issue).track.id.0;
+        adopt(&h, &track, &format!("adopt-{issue}")).await;
     }
     (h, app)
 }
@@ -550,7 +569,7 @@ async fn dot_writes_run_directly_by_default() {
 
     // 取り込んだ作業は、もう Track になっている。
     let count = h.state().await.tracks.len();
-    let created = written(&app, "create_track", dot_new_track("見本", 11)).await;
+    let created = written(&app, "create_track", serde_json::json!({ "title": "見本" })).await;
     assert_eq!(created["status"], "done");
     let track = created["track"]["id"].as_str().unwrap().to_string();
     let state = h.state().await;
@@ -567,11 +586,38 @@ async fn dot_writes_run_directly_by_default() {
         let (is_error, text) = tool(&app, "project-p", "move_track", adopt).await;
         assert!(is_error, "{text}");
     }
+    // 作業中や Preview へ飛ばしても採用と同じなので、動かせない。Todo・作業中・Preview に作ることもできない。
+    let to_wip = serde_json::json!({ "track": track, "column": "in_progress" });
+    for column in ["in_progress", "preview"] {
+        let skip = serde_json::json!({ "track": track, "column": column });
+        let (is_error, text) = tool(&app, "project-p", "move_track", skip).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    for column in ["todo", "in_progress", "preview"] {
+        let new = serde_json::json!({ "title": "採用済みにしたい", "column": column });
+        let (is_error, text) = tool(&app, "project-p", "create_track", new).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    // Done から開き直すのも採用と同じ。
+    let done = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "済み", "column": "done" }),
+    )
+    .await;
+    let done = done["track"]["id"].as_str().unwrap().to_string();
+    for column in ["todo", "in_progress", "preview"] {
+        let reopen = serde_json::json!({ "track": done, "column": column });
+        let (is_error, text) = tool(&app, "project-p", "move_track", reopen).await;
+        assert!(is_error && text.contains("採用"), "{column}: {text}");
+    }
+    assert_eq!(h.state().await.tracks.len(), count + 2);
     assert_eq!(
         card_by_id(&h.state().await, &track).track.column,
         Column::Idea
     );
-    let to_wip = serde_json::json!({ "track": track, "column": "in_progress" });
+    // 利用者が採用したあとの列の移動は、bot ができる。
+    adopt(&h, &track, "adopt").await;
     assert_eq!(
         written(&app, "move_track", to_wip.clone()).await["status"],
         "done"
@@ -621,6 +667,51 @@ async fn dot_writes_run_directly_by_default() {
         text: "続けて".into(),
     }));
     assert!(h.state().await.attention.is_empty());
+}
+
+/// Idea の Track に足す Issue を頼んだあとで、利用者がその Track を採用したら、頼みを許可しても Issue を
+/// 作らない（#299）。許可したのは採用した Track に足すことではなく、足すと bot が承認なしに始められる
+/// ようになるため。
+#[tokio::test]
+async fn an_issue_asked_for_an_idea_track_is_not_added_once_the_track_is_adopted() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "Issue のない作業" }),
+    )
+    .await;
+    let track = created["track"]["id"].as_str().unwrap().to_string();
+    let arguments = serde_json::json!({
+        "title": "設定の画面を作る", "body": "詳しく", "track": track,
+    });
+    let reply = written(&app, "create_issue", arguments).await;
+    assert_eq!(reply["status"], "awaiting_approval");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    adopt(&h, &track, "adopt").await;
+    let _ = answer(&h, &id, allow(), "a").await;
+    assert!(h.github.state().issues.is_empty(), "採用したあとは作らない");
+    let told = notices(&h);
+    assert!(
+        told.iter().any(|(_, text)| text.contains("採用の列")),
+        "{told:?}"
+    );
+
+    // 採用した Track に足すと頼み直せば、承認の問いに、bot が始められるようになることを書く。
+    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let reply = written(&app, "create_issue", more).await;
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let ask = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap()
+        .ask;
+    assert!(ask.contains("承認なしに始められる"), "{ask}");
+    let _: AttentionItem = read(answer(&h, &id, allow(), "b").await).await;
+    assert_eq!(h.github.state().issues.len(), 1, "頼み直したものは作る");
 }
 
 #[tokio::test]
@@ -675,11 +766,20 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
         card.track.links.iter().any(|l| l.item == item),
         "Track に付く"
     );
+    assert_eq!(
+        state
+            .tracks
+            .iter()
+            .filter(|c| c.track.links.iter().any(|l| l.item == item))
+            .count(),
+        1,
+        "渡した Track のほかに Track を作らない"
+    );
     let told = notices(&h);
     assert!(told[0].1.contains("許可"), "{told:?}");
 
-    // 付けた Issue で作業を始められる。bot が作った Issue にはまだ「採用」ラベルがないので、
-    // 始めるのは承認のあと。
+    // 付けた Issue で作業を始められる。Track はまだ Idea（利用者が採用していない）なので、始めるのは
+    // 承認のあと。
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     let waiting = written(&app, "start_track_session", start).await;
     assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
@@ -692,7 +792,10 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
         .find(|a| a.id == id)
         .unwrap()
         .ask;
-    assert!(ask.contains("「採用」ラベルのない Issue"), "{ask}");
+    assert!(
+        ask.contains("採用した Track（Todo・作業中・Preview）につないだ Issue ではない"),
+        "{ask}"
+    );
     let _: AttentionItem = read(answer(&h, &id, allow(), "b").await).await;
     assert!(
         h.runtime
@@ -708,6 +811,64 @@ async fn dot_creates_an_issue_for_a_track_after_approval() {
     assert_eq!(again["status"], "done");
     assert_eq!(again["issue"]["number"], number.0);
     assert_eq!(h.github.state().issues.len(), 1);
+
+    // 利用者が採用した Track に足す Issue は、その作業の採用でもあるので、設定が自動でも承認を挟む。
+    adopt(&h, &track, "adopt").await;
+    let more = serde_json::json!({ "title": "設定の保存", "body": "続き", "track": track });
+    let reply = written(&app, "create_issue", more).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    assert_eq!(h.github.state().issues.len(), 1, "承認までは作らない");
+}
+
+/// Track を渡さずに作った Issue にも、その場で Track ができ、結果の track ですぐ始められる（#474）。
+#[tokio::test]
+async fn dot_issue_without_a_track_gets_one_at_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    h.set_mode(ApprovalMode::Auto, "auto").await;
+    let arguments = serde_json::json!({ "title": "通知を減らす", "body": "詳しく" });
+    let reply = written(&app, "create_issue", arguments.clone()).await;
+    assert_eq!(reply["status"], "done", "{reply}");
+    let track = reply["track"].as_str().expect("track を返す").to_string();
+    let number = IssueNumber(reply["issue"]["number"].as_u64().unwrap() as u32);
+    let state = h.state().await;
+    let card = card_by_id(&state, &track);
+    let item = TrackItem::Issue(GitHubItem::new(work_ref(1).repo, number));
+    assert!(card.track.links.iter().any(|l| l.item == item));
+    assert_eq!(card.track.column, Column::Idea);
+
+    // 同じ内容をもう一度頼んでも、同じ Track を返し、増やさない。
+    let again = written(&app, "create_issue", arguments).await;
+    assert_eq!(again["track"].as_str(), Some(track.as_str()));
+    assert_eq!(h.state().await.tracks.len(), state.tracks.len());
+
+    // 返った Track で始められる（Track がまだ Idea なので、承認を待つ）。
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    let waiting = written(&app, "start_track_session", start).await;
+    assert_eq!(waiting["status"], "awaiting_approval", "{waiting}");
+
+    // 同じ内容を、別の Track を渡して頼んでも、Issue をその Track に2つ目として付けない。
+    let other = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "別の作業" }),
+    )
+    .await;
+    let other = other["track"]["id"].as_str().unwrap().to_string();
+    let with_track =
+        serde_json::json!({ "title": "通知を減らす", "body": "詳しく", "track": other });
+    let reply = written(&app, "create_issue", with_track).await;
+    assert_eq!(reply["track"].as_str(), Some(track.as_str()), "{reply}");
+    assert!(
+        reply["warning"].as_str().unwrap().contains(&track),
+        "{reply}"
+    );
+    let state = h.state().await;
+    let holders = state
+        .tracks
+        .iter()
+        .filter(|c| c.track.links.iter().any(|l| l.item == item))
+        .count();
+    assert_eq!(holders, 1, "Issue の Track は1つ");
 }
 
 /// dot の質問の答えの知らせ。
@@ -1176,13 +1337,21 @@ async fn a_dot_cannot_replace_or_supersede_what_is_not_its_own_ask() {
     }
 }
 
-/// bot が承認なしに始めるのは「採用」ラベルの Issue だけ。公開のリポジトリでは、だれでも Issue を
-/// 立てられるため。企画の設定が自動でも、ラベルがなければ承認を挟む。
+/// bot が承認なしに始めるのは、利用者が Deck で採用した Track（Todo・作業中・Preview）の Issue だけ
+/// （#299）。公開のリポジトリでは、だれでも Issue を立てられるため。企画の設定が自動でも、Track が
+/// Idea なら承認を挟む。GitHub の「採用」ラベルは見ない。
 #[tokio::test]
 async fn the_dot_starts_unadopted_issues_only_after_approval() {
-    let (h, app) = dot_harness(MemoryStore::default()).await;
-    h.works.lock().unwrap().works[0].tags.clear();
-    h.service.poll_works().unwrap();
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+        set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+    }
+    // ラベルが付いていても、Track が Idea のままなら承認を待つ。
+    assert!(
+        h.works.lock().unwrap().works[0]
+            .tags
+            .contains(&Tag("採用".into()))
+    );
     let track = card_of(&h.state().await, 1).track.id.0;
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     let waiting = written(&app, "start_track_session", start.clone()).await;
@@ -1194,9 +1363,10 @@ async fn the_dot_starts_unadopted_issues_only_after_approval() {
             .any(|c| matches!(c, RuntimeCall::Start(_))),
         "承認までは始めない"
     );
-    // ラベルが付けば、その場で始まる。
-    h.works.lock().unwrap().works[0].tags = vec![Tag("採用".into())];
+    // 利用者が Todo に上げれば、ラベルがなくてもその場で始まる。
+    h.works.lock().unwrap().works[0].tags.clear();
     h.service.poll_works().unwrap();
+    adopt(&h, &track, "adopt").await;
     let started = written(&app, "start_track_session", start).await;
     assert!(started["session"].is_string(), "{started}");
 }
@@ -1227,8 +1397,9 @@ async fn phone_flag_lets_the_dot_start_work_and_the_dot_can_ask_for_it() {
     .await;
     assert!(is_error, "理由のない頼みは断る");
 
-    // 新しい企画は作業を始めるのに承認が要る。印が下りている間はそのまま。
+    // 新しい企画は作業を始めるのに承認が要る。印が下りている間はそのまま（Track は利用者が採用した）。
     let track = card_of(&h.state().await, 1).track.id.0;
+    adopt(&h, &track, "adopt").await;
     let start = serde_json::json!({ "track": track, "prompt": "実装して" });
     assert_eq!(
         written(&app, "start_track_session", start.clone()).await["status"],
@@ -1461,7 +1632,7 @@ async fn manual_dot_writes_do_nothing_without_permission() {
     assert_eq!(h.state().await.dot_approvals[0].manual, DotWriteKind::ALL);
 
     let requests = [
-        ("create_track", dot_new_track("2つ目", 12)),
+        ("create_track", serde_json::json!({ "title": "2つ目" })),
         (
             "move_track",
             serde_json::json!({ "track": track, "column": "done" }),
@@ -1589,6 +1760,7 @@ async fn dot_approval_is_chosen_per_write_and_can_return_to_auto() {
     let created = written(&app, "create_track", serde_json::json!({ "title": "T" })).await;
     assert_eq!(created["status"], "done");
     let track = created["track"]["id"].clone();
+    adopt(&h, track.as_str().unwrap(), "adopt").await;
     let to_todo = serde_json::json!({ "track": track, "column": "in_progress" });
     let reply = written(&app, "move_track", to_todo.clone()).await;
     assert_eq!(reply["status"], "awaiting_approval");
@@ -1631,14 +1803,14 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
     assert!(state.attention.is_empty());
     assert_eq!(card_by_id(&state, &track).track.column, Column::Idea);
 
-    // ほかの列への移動は、理由を Track のスレッドに書く。
+    // ほかの列への移動（ここでは Done へ）は、理由を Track のスレッドに書く。
     set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Auto, "a").await;
-    let wip = serde_json::json!({
+    let done = serde_json::json!({
         "track": track,
-        "column": "in_progress",
+        "column": "done",
         "reason": "  利用者に\n頼まれた  ",
     });
-    assert_eq!(written(&app, "move_track", wip).await["status"], "done");
+    assert_eq!(written(&app, "move_track", done).await["status"], "done");
     let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
     let thread = threads
         .threads
@@ -1661,7 +1833,7 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
     );
 
     // 長すぎる理由は断る。
-    let long = serde_json::json!({ "track": track, "column": "done", "reason": "あ".repeat(301) });
+    let long = serde_json::json!({ "track": track, "column": "idea", "reason": "あ".repeat(301) });
     let (is_error, text) = tool(&app, "project-p", "move_track", long).await;
     assert!(is_error, "{text}");
 }
@@ -1670,6 +1842,7 @@ async fn the_dot_cannot_adopt_an_idea_and_leaves_its_move_reason_in_the_thread()
 async fn a_track_moved_while_waiting_is_not_moved_back_by_permission() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     let track = card_of(&h.state().await, 1).track.id.0;
+    adopt(&h, &track, "adopt").await;
     set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
     let arguments = serde_json::json!({ "track": track, "column": "in_progress" });
     let reply = written(&app, "move_track", arguments).await;
@@ -1799,6 +1972,132 @@ async fn dot_writes_stay_inside_the_project() {
 }
 
 #[tokio::test]
+async fn only_the_user_takes_in_an_issue_written_by_someone_outside() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(9, Column::Idea);
+    work.title = "外の人の題名".into();
+    work.outside_author = Some("someone".into());
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let before = h.state().await;
+
+    // Issue としても、同じ番号の PR としても付けられない。まだ取り込んでいない Issue も付けられない。
+    let as_pr = serde_json::json!({
+        "title": "T",
+        "links": [{ "kind": "pr", "repo": "o/r", "number": 9 }],
+    });
+    for (arguments, expected) in [
+        (dot_new_track("T", 9), "外の人"),
+        (as_pr, "外の人"),
+        (dot_new_track("T", 99), "取り込んでいない"),
+    ] {
+        let (is_error, text) = tool(&app, "project-p", "create_track", arguments).await;
+        assert!(is_error && text.contains(expected), "{text}");
+    }
+    assert_eq!(h.state().await.tracks, before.tracks);
+
+    // 取り込むまでは、bot に題名も本文も見せない（数だけ）。
+    let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(!text.contains("外の人の題名"), "{text}");
+    assert!(text.contains("outside_issues_untaken"), "{text}");
+    let open = serde_json::json!({ "project": "p", "repo": "o/r", "issue": 9 });
+    let (is_error, text) = tool(&app, "project-p", "deck_work", open.clone()).await;
+    assert!(is_error && text.contains("外の人"), "{text}");
+
+    // 利用者は画面の Track API で取り込める。
+    let issue = TrackItem::Issue(GitHubItem::new(work_ref(9).repo, IssueNumber(9)));
+    let taken = new_track("外の人の Issue", vec![issue.clone()], "take-in");
+    let created: Track = read(h.post("/v2/tracks", &taken).await).await;
+    assert_eq!(created.column, Column::Idea);
+    assert!(created.links.iter().any(|link| link.item == issue));
+    let (_, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(
+        text.contains("外の人の題名"),
+        "取り込んだあとは見える: {text}"
+    );
+    // 偽の取得元に詳細はないので取得では失敗するが、外の人の Issue としては断らない。
+    let (_, text) = tool(&app, "project-p", "deck_work", open).await;
+    assert!(!text.contains("外の人"), "{text}");
+}
+
+/// bot も Track を作るときに作業のモデルを選べる（#308）。渡せない値は断る。
+#[tokio::test]
+async fn the_bot_chooses_the_model_of_a_new_track() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let created = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "重い作業", "model": "opus" }),
+    )
+    .await;
+    let id = TrackId(created["track"]["id"].as_str().unwrap().into());
+    let state = h.state().await;
+    let track = state.tracks.iter().find(|c| c.track.id == id).unwrap();
+    assert_eq!(track.track.model.as_deref(), Some("opus"));
+    let (is_error, text) = tool(
+        &app,
+        "project-p",
+        "create_track",
+        serde_json::json!({ "title": "T", "model": "-x" }),
+    )
+    .await;
+    assert!(is_error && text.contains("モデル"), "{text}");
+}
+
+/// 公開のリポジトリでは誰でも fork から PR を出せる。bot は fork の PR や、出どころを確かめられない PR を
+/// Track に付けられない（#319）。このリポジトリのブランチの PR は付けられ、取り込んだ作業の PR は
+/// 読み直さない。
+#[tokio::test]
+async fn the_bot_links_no_pr_from_a_fork() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let repo = work_ref(1).repo;
+    let origin = |author: &str, cross: bool| PrOrigin {
+        author: author.into(),
+        head_branch: "main".into(),
+        cross_repository: cross,
+    };
+    let pr_numbered = |number: u32, origin: Option<PrOrigin>| PrRef {
+        number,
+        origin,
+        ..pr(PrState::Open)
+    };
+    {
+        let mut works = h.works.lock().unwrap();
+        works.prs = vec![
+            (repo.clone(), pr_numbered(30, Some(origin("someone", true)))),
+            (
+                repo.clone(),
+                pr_numbered(31, Some(origin("sorairodesk", false))),
+            ),
+            (repo.clone(), pr_numbered(32, None)),
+        ];
+    }
+    let with_pr = |number: u32| {
+        serde_json::json!({
+            "title": format!("PR {number}"),
+            "links": [{ "kind": "pr", "repo": "o/r", "number": number }],
+        })
+    };
+    let before = h.state().await;
+    for (number, expected) in [(30, "fork"), (32, "分からない"), (33, "確かめられない")]
+    {
+        let (is_error, text) = tool(&app, "project-p", "create_track", with_pr(number)).await;
+        assert!(is_error && text.contains(expected), "#{number}: {text}");
+    }
+    assert_eq!(h.state().await.tracks, before.tracks);
+
+    let created = written(&app, "create_track", with_pr(31)).await;
+    assert_eq!(created["track"]["links"].as_array().unwrap().len(), 1);
+
+    // 取り込んだ作業の PR で、このリポジトリから出たと分かっているものは読み直さない。
+    let mut work = work_summary(5, Column::Idea);
+    work.pr = Some(pr_numbered(40, Some(origin("sorairodesk", false))));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let reads = pr_reads(&h).len();
+    written(&app, "create_track", with_pr(40)).await;
+    assert_eq!(pr_reads(&h).len(), reads);
+}
+
+#[tokio::test]
 async fn dot_approvals_and_waiting_writes_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let location = StoreLocation {
@@ -1806,6 +2105,7 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
         backup_dir: dir.path().join("backups"),
     };
     let asked = {
+        // #1・#2 は `dot_harness` で利用者が採用した。
         let (h, app) = dot_harness(SqliteStore::open(location.clone()).unwrap()).await;
         let track = card_of(&h.state().await, 1).track.id.0;
         set_mode(&h, DotWriteKind::MoveTrack, ApprovalMode::Manual, "m").await;
@@ -1813,13 +2113,16 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
         let reply = written(&app, "move_track", arguments).await;
         AttentionId(reply["attention"].as_str().unwrap().into())
     };
-    assert!(
-        SqliteStore::open(location.clone())
-            .unwrap()
-            .outbox()
-            .unwrap()
-            .is_empty(),
-        "許可の前は GitHub へ書くものを積まない"
+    // 許可の前は、bot の移動を GitHub へ書く待ちに積まない（積んであるのは利用者の採用だけ）。
+    let waiting = SqliteStore::open(location.clone())
+        .unwrap()
+        .outbox()
+        .unwrap();
+    let columns: Vec<Column> = waiting.iter().map(|e| e.column).collect();
+    assert_eq!(
+        columns,
+        [Column::Todo, Column::Todo],
+        "許可の前は bot の移動を積まない"
     );
 
     let h = harness_with(SqliteStore::open(location.clone()).unwrap());
@@ -1830,11 +2133,15 @@ async fn dot_approvals_and_waiting_writes_survive_a_restart() {
     let _: AttentionItem = read(answer(&h, &asked, allow(), "a").await).await;
     assert_eq!(card_of(&h.state().await, 1).track.column, Column::Preview);
     drop(h);
-    // 列の変更は、GitHub Projects へ書く待ちに積む。
+    // 列の変更は、GitHub Projects へ書く待ちに積む（#2 は利用者の採用のまま）。
     let outbox = SqliteStore::open(location).unwrap().outbox().unwrap();
-    assert_eq!(outbox.len(), 1);
-    assert_eq!(outbox[0].item, item(1));
-    assert_eq!(outbox[0].column, Column::Preview);
+    let mut written: Vec<(GitHubItem, Column)> =
+        outbox.iter().map(|e| (e.item.clone(), e.column)).collect();
+    written.sort_by_key(|(item, _)| item.number());
+    assert_eq!(
+        written,
+        [(item(1), Column::Preview), (item(2), Column::Todo)]
+    );
 }
 
 #[tokio::test]
@@ -3371,4 +3678,1052 @@ async fn dot_write_approved_with_edits_runs_the_edited_text_only() {
     let told = notices(&h);
     assert!(told[0].1.contains("修正して承認"), "{told:?}");
     assert!(told[0].1.contains("直した本文"), "{told:?}");
+}
+
+/// dot に送った Todo の知らせ（起こしたときの最初の指示も含む）。
+fn todo_notices(h: &Harness) -> Vec<String> {
+    const HEAD: &str = "［Deck からの Todo の知らせ］";
+    h.runtime
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            RuntimeCall::Send { text, .. } if text.contains(HEAD) => Some(text),
+            RuntimeCall::Start(spec)
+                if spec.prompt.as_deref().is_some_and(|p| p.contains(HEAD)) =>
+            {
+                spec.prompt
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    // 取り込んだ Track は Idea で始まるので、利用者が Todo に上げる（#299）。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 1).track.column, Column::Todo);
+
+    // 作業の開始に承認が要るあいだは、起こしても判断待ちを開くだけなので知らせない。
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert!(todo_notices(&h).is_empty());
+
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("2 件"), "{}", sent[0]);
+
+    // 同じ Track は、間隔をあけても知らせ直さない。
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1);
+
+    // 6時間たっても始まっていなければ、もう一度知らせる。
+    h.advance(6 * 60 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 2);
+
+    // Todo が空なら起こさない。
+    for (issue, k) in [(1, "i1"), (2, "i2")] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let idea = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(k)
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    }
+    h.advance(7 * 60 * 60);
+    let calls = h.runtime.calls().len();
+    h.service.notify_todo_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+    assert_eq!(todo_notices(&h).len(), 2);
+}
+
+/// 企画 p の dot の質問として、開いた判断待ちを `n` 件出す。
+fn open_dot_asks(h: &Harness, n: usize) -> Vec<AttentionId> {
+    let items: Vec<AttentionItem> = (0..n)
+        .map(|i| {
+            attention(
+                &format!("dot-ask:project-p:held{i}"),
+                AttentionKind::Question,
+            )
+        })
+        .collect();
+    let ids = items.iter().map(|item| item.id.clone()).collect();
+    h.emit(items.into_iter().map(DeckEvent::AttentionOpened).collect());
+    ids
+}
+
+#[tokio::test]
+async fn many_open_asks_hold_the_todo_notice_until_they_drop_below_the_limit() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let ids = open_dot_asks(&h, 10);
+
+    // 10件に届いたら、Todo の Track は知らせず、止めた理由と戻る条件を1回だけ知らせる。
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("判断待ちが 10 件"), "{}", sent[0]);
+    assert!(sent[0].contains("10 件を下回れば"), "{}", sent[0]);
+    assert!(!sent[0].contains("Track が 2 件あります"), "{}", sent[0]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1, "止めている間は知らせ直さない");
+
+    // 1件答えて9件になったら戻し、戻したことを頭に書いて Todo の Track を知らせる。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: ids[0].clone(),
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("9 件に減った"), "{}", sent[1]);
+    assert!(sent[1].contains("Track が 2 件あります"), "{}", sent[1]);
+}
+
+#[tokio::test]
+async fn a_todo_track_the_dot_never_starts_is_noticed_again_then_reported_and_closed() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    // 取り込んだ Track は Idea で始まるので、利用者が Todo に上げる（#299）。
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1);
+    let stalls = |state: &StateSnapshot| -> Vec<AttentionItem> {
+        state
+            .attention
+            .iter()
+            .filter(|a| a.id.0.starts_with("stall:todo:"))
+            .cloned()
+            .collect()
+    };
+
+    // 30分たっても始まらなければ、見張りが1回だけ知らせ直させる。
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 2);
+    assert!(stalls(&h.state().await).is_empty());
+
+    // 知らせ直して30分たっても始まらなければ、利用者に1つの判断待ちで知らせる。
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    let open = stalls(&h.state().await);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, AttentionKind::Blocked);
+    assert!(
+        open[0].ask.contains("Todo の Track が始まっていません"),
+        "{}",
+        open[0].ask
+    );
+    // 5分より詰めては見張らず、開いている間は重ねて開かない。
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert_eq!(stalls(&h.state().await).len(), 1);
+
+    // Todo から出れば、止まりが解けたので判断待ちは失効する。
+    for (issue, k) in [(1, "i1"), (2, "i2")] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let idea = UpdateTrackRequest {
+            column: Some(Column::Idea),
+            ..track_change(k)
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &idea).await).await;
+    }
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(stalls(&h.state().await).is_empty());
+}
+
+#[tokio::test]
+async fn a_wip_track_without_a_moving_session_is_told_to_the_dot_then_reported_and_closed() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let id = card_of(&h.state().await, 1).track.id;
+    let wip = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("wip1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &wip).await).await;
+    // dot が承認なしで始められる企画（始められなければ、セッションのない Track は見ない）。
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let left_notices = |h: &Harness| -> Vec<String> {
+        h.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                RuntimeCall::Send { text, .. } if text.contains("作業中の列にありますが") => {
+                    Some(text)
+                }
+                RuntimeCall::Start(spec)
+                    if spec
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|p| p.contains("作業中の列にありますが")) =>
+                {
+                    spec.prompt
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let stalls = |state: &StateSnapshot| -> Vec<AttentionItem> {
+        state
+            .attention
+            .iter()
+            .filter(|a| a.id.0.starts_with("stall:left:"))
+            .cloned()
+            .collect()
+    };
+
+    // 作業中になってすぐは知らせない。30分たっても動かなければ、dot に1回知らせる。
+    h.service.watch_stalls().unwrap();
+    h.service.tick_coordinators();
+    assert!(left_notices(&h).is_empty());
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    h.service.tick_coordinators();
+    let sent = left_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("start_track_session"), "{}", sent[0]);
+    assert!(stalls(&h.state().await).is_empty());
+
+    // 知らせて30分たっても動かなければ、利用者に知らせる。dot には知らせ直さない。
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(left_notices(&h).len(), 1);
+    let open = stalls(&h.state().await);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, AttentionKind::Blocked);
+    assert!(
+        open[0].ask.contains("作業が動いていない Track"),
+        "{}",
+        open[0].ask
+    );
+
+    // 作業中から出れば、止まりが解けたので判断待ちは失効する。
+    let todo = UpdateTrackRequest {
+        column: Some(Column::Todo),
+        ..track_change("todo1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &todo).await).await;
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert!(stalls(&h.state().await).is_empty());
+}
+
+/// 作業中の列なのに作業が動いていない Track は、見張りが見つけたら看板のカードの Agent の札を赤くする
+/// （#49）。作業が動けば戻る。
+#[tokio::test]
+async fn a_wip_track_whose_work_does_not_move_is_shown_red_on_the_board() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id;
+    let wip = UpdateTrackRequest {
+        column: Some(Column::InProgress),
+        ..track_change("wip1")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{track}"), &wip).await).await;
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let id = h.start(SessionRole::Work, "w").await.session.id;
+    let set = |state: SessionState| {
+        let mut seen = session(&id.0, state);
+        seen.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        seen.role = Some(SessionRole::Work);
+        seen
+    };
+    h.emit(vec![
+        DeckEvent::SessionUpdated(set(SessionState::Idle)),
+        DeckEvent::BindingAdded(WorkBinding {
+            target: BindingTarget::Track(track.clone()),
+            session: id.clone(),
+        }),
+    ]);
+    let agent = |state: &StateSnapshot| card_of(state, 1).display.agent;
+
+    h.service.watch_stalls().unwrap();
+    assert_ne!(agent(&h.state().await).tone, CardTone::Failed);
+    h.advance(30 * 60);
+    h.service.watch_stalls().unwrap();
+    let shown = agent(&h.state().await);
+    assert_eq!(shown.label, "作業中だが、作業が動いていない");
+    assert_eq!(shown.tone, CardTone::Failed);
+
+    // 作業が動けば、次の見張りで戻る。
+    h.emit(vec![DeckEvent::SessionUpdated(set(SessionState::Working))]);
+    h.advance(5 * 60);
+    h.service.watch_stalls().unwrap();
+    assert_ne!(agent(&h.state().await).tone, CardTone::Failed);
+}
+
+/// 並列の作業が同じところを変えていたら dot に知らせ、1時間続けば利用者に知らせ、なくなれば失効させる（#248）。
+#[tokio::test]
+async fn parallel_work_that_would_conflict_is_told_to_the_dot_then_reported_and_closed() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    let state = h.state().await;
+    let tracks = [card_of(&state, 1).track.id, card_of(&state, 2).track.id];
+    for (n, id) in tracks.iter().enumerate() {
+        let wip = UpdateTrackRequest {
+            column: Some(Column::InProgress),
+            ..track_change(&format!("wip{n}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &wip).await).await;
+    }
+
+    // 起点（origin/develop）から分けた2つの worktree。
+    let places = tempfile::tempdir().unwrap();
+    let one = places.path().join("one");
+    let two = places.path().join("two");
+    std::fs::create_dir(&one).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    };
+    git(&one, &["init", "-q", "-b", "develop"]);
+    std::fs::write(one.join("shared.rs"), "fn a() {}\n").unwrap();
+    git(&one, &["add", "."]);
+    git(&one, &["commit", "-q", "-m", "base"]);
+    git(&one, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+    git(
+        &one,
+        &["worktree", "add", "-q", "-b", "two", two.to_str().unwrap()],
+    );
+    git(&one, &["switch", "-q", "-c", "one"]);
+    std::fs::write(one.join("shared.rs"), "fn a() { one(); }\n").unwrap();
+    std::fs::write(two.join("shared.rs"), "fn a() { two(); }\n").unwrap();
+    h.service
+        .enable_session_diff(deck_service::DiffPlaces {
+            roots: vec![places.path().to_path_buf()],
+            bases: Default::default(),
+        })
+        .unwrap();
+    for (n, (dir, track)) in [(&one, &tracks[0]), (&two, &tracks[1])]
+        .into_iter()
+        .enumerate()
+    {
+        let id = h
+            .start(SessionRole::Work, &format!("w{n}"))
+            .await
+            .session
+            .id;
+        let mut idle = session(&id.0, SessionState::Idle);
+        idle.ownership = Ownership::Owned(OwnedProcess { pid: 1 });
+        idle.role = Some(SessionRole::Work);
+        idle.cwd = Some(dir.display().to_string());
+        h.emit(vec![
+            DeckEvent::SessionUpdated(idle),
+            DeckEvent::BindingAdded(WorkBinding {
+                target: BindingTarget::Track(track.clone()),
+                session: id,
+            }),
+        ]);
+    }
+    let notices = |h: &Harness| -> Vec<String> {
+        h.runtime
+            .calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                RuntimeCall::Send { text, .. } if text.contains("merge されたあと") => {
+                    Some(text)
+                }
+                RuntimeCall::Start(spec)
+                    if spec
+                        .prompt
+                        .as_deref()
+                        .is_some_and(|p| p.contains("merge されたあと")) =>
+                {
+                    spec.prompt
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let reported = |state: &StateSnapshot| -> Vec<AttentionItem> {
+        state
+            .attention
+            .iter()
+            .filter(|a| a.id.0.starts_with("overlap:p:"))
+            .cloned()
+            .collect()
+    };
+
+    // 見つけたらすぐ dot に1回知らせる。
+    h.service.watch_overlaps().unwrap();
+    h.service.tick_coordinators();
+    let sent = notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("shared.rs"), "{}", sent[0]);
+    assert!(sent[0].contains("send_to_session"), "{}", sent[0]);
+    assert!(reported(&h.state().await).is_empty());
+    // 利用者の作業フォルダはそのまま。
+    assert_eq!(
+        std::fs::read_to_string(two.join("shared.rs")).unwrap(),
+        "fn a() { two(); }\n"
+    );
+
+    // 1時間たってもぶつかったままなら、利用者に知らせる。dot には知らせ直さない。
+    h.advance(60 * 60);
+    h.service.watch_overlaps().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(notices(&h).len(), 1);
+    let open = reported(&h.state().await);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].kind, AttentionKind::Blocked);
+    assert!(open[0].ask.contains("shared.rs"), "{}", open[0].ask);
+
+    // 片方が変更をやめれば、ぶつかりがなくなったので判断待ちは失効する。
+    std::fs::write(two.join("shared.rs"), "fn a() {}\n").unwrap();
+    h.advance(15 * 60);
+    h.service.watch_overlaps().unwrap();
+    assert!(reported(&h.state().await).is_empty());
+}
+
+/// 利用者が見送った Issue（「見送り」ラベル）は、bot が Track に入れられない（#163）。
+#[tokio::test]
+async fn the_bot_cannot_bring_back_a_declined_issue() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let mut work = work_summary(9, Column::Idea);
+    work.tags.push(Tag("見送り".into()));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let before = h.state().await;
+    let (is_error, text) = tool(&app, "project-p", "create_track", dot_new_track("T", 9)).await;
+    assert!(is_error && text.contains("見送った"), "{text}");
+    assert_eq!(h.state().await.tracks, before.tracks);
+}
+
+/// bot は Idea の Track の Issue に精査を書ける。承認は Issue 化と同じ設定で、Idea の列でない Track には
+/// 書かない（#163）。
+#[tokio::test]
+async fn dot_reviews_an_idea_with_a_marked_comment_after_approval() {
+    // #1 の Track は Idea のまま（`dot_harness` は採用する）。
+    let (h, app) = new_project_dot_harness(MemoryStore::default()).await;
+    for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+        set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+    }
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let arguments = serde_json::json!({
+        "track": track, "recommend": "adopt", "text": " 良い点: 早い\n勧めの理由: 小さい ",
+    });
+    let reply = written(&app, "review_idea", arguments.clone()).await;
+    assert_eq!(reply["status"], "awaiting_approval", "{reply}");
+    assert!(h.github.state().comments.is_empty(), "承認までは書かない");
+    let id = AttentionId(reply["attention"].as_str().unwrap().into());
+    let ask = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap()
+        .ask;
+    assert!(ask.contains("精査（勧め: 採用）"), "{ask}");
+    let _: AttentionItem = read(answer(&h, &id, allow(), "a").await).await;
+    let comments = h.github.state().comments.clone();
+    assert_eq!(
+        comments,
+        [(
+            "repos/o/r/issues/1/comments".to_string(),
+            "<!-- deck-idea-review: adopt by=dot -->\n\n良い点: 早い\n勧めの理由: 小さい"
+                .to_string()
+        )]
+    );
+
+    // 承認を待つ間に利用者が保留にしたら、承認しても書かない。保留中の Idea には頼めもしない。
+    let second = card_of(&h.state().await, 2).track.id.0;
+    let review = serde_json::json!({ "track": second, "recommend": "decline", "text": "重複" });
+    let waiting = written(&app, "review_idea", review.clone()).await;
+    let id = AttentionId(waiting["attention"].as_str().unwrap().into());
+    let now = at(h.clock.0.load(Ordering::SeqCst));
+    let hold = TriageTrackRequest {
+        decision: TriageDecision::Hold(TriageHold {
+            until: Timestamp::from_unix_secs(now.unix_secs() + 86_400).unwrap(),
+            reason: None,
+        }),
+        idempotency_key: key("hold"),
+    };
+    read::<Track>(h.post(&format!("/v2/tracks/{second}/triage"), &hold).await).await;
+    error(answer(&h, &id, allow(), "b").await, ApiErrorKind::Conflict).await;
+    let comments = h.github.state().comments.clone();
+    assert_eq!(comments.len(), 2, "保留のコメントだけ: {comments:?}");
+    assert!(comments[1].1.starts_with("<!-- deck-idea-hold"));
+    let (is_error, text) = tool(&app, "project-p", "review_idea", review).await;
+    assert!(is_error && text.contains("保留"), "{text}");
+
+    for bad in [
+        serde_json::json!({ "track": track, "recommend": "maybe", "text": "x" }),
+        serde_json::json!({ "track": track, "recommend": "adopt", "text": "  " }),
+    ] {
+        let (is_error, _) = tool(&app, "project-p", "review_idea", bad).await;
+        assert!(is_error);
+    }
+    adopt(&h, &track, "adopt").await;
+    let (is_error, text) = tool(&app, "project-p", "review_idea", arguments).await;
+    assert!(is_error && text.contains("Idea の列にない"), "{text}");
+}
+
+/// 再起動のあと、Deck が作業セッションをどう扱ったかを、理由つきでセッションに残す（#491）。
+#[tokio::test]
+async fn a_restart_records_how_each_worker_was_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let dots = dir.path().join("coordinators");
+    let open = || {
+        harness_built(
+            SqliteStore::open(location.clone()).unwrap(),
+            Some(dots.clone()),
+            true,
+            None,
+        )
+    };
+    let (busy, idle, chat) = {
+        let h = open();
+        h.service.poll_works().unwrap();
+        let create = CreateCoordinatorRequest {
+            project: ProjectId("p".into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        for kind in [DotWriteKind::StartSession, DotWriteKind::SendMessage] {
+            set_mode(&h, kind, ApprovalMode::Auto, &format!("auto-{kind:?}")).await;
+        }
+        let app = mcp_router(h.service.clone());
+        let mut started = Vec::new();
+        for issue in [1, 2] {
+            let track = card_of(&h.state().await, issue).track.id.0;
+            adopt(&h, &track, &format!("adopt-{issue}")).await;
+            let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+            let reply = written(&app, "start_track_session", start).await;
+            started.push(SessionId(reply["session"].as_str().unwrap().into()));
+        }
+        started.push(h.start(SessionRole::Chat, "c1").await.session.id);
+        // 1つはターンの途中、もう1つは手すきで止まる。HTTP の応答は作業フォルダを省くので、保存した
+        // 状態から作る。
+        let state = h.service.snapshot().unwrap();
+        let with_state = |id: &SessionId, to: SessionState, role: SessionRole| {
+            let mut s = state.sessions.iter().find(|s| &s.id == id).unwrap().clone();
+            s.state = to;
+            // 本物の起動と同じく、作業の役割を持つ（試験の runtime は役割を付けない）。
+            s.role = Some(role);
+            // 起こし直すには作業フォルダが要る（試験の作業フォルダは作られない）。
+            s.cwd = Some(dir.path().to_string_lossy().into_owned());
+            DeckEvent::SessionUpdated(s)
+        };
+        h.emit(vec![
+            with_state(&started[0], SessionState::Working, SessionRole::Work),
+            with_state(&started[1], SessionState::Idle, SessionRole::Work),
+            // 作業でないセッションは、ターンの途中で止まっても扱いを残さない。
+            with_state(&started[2], SessionState::Working, SessionRole::Chat),
+        ]);
+        // 本物と同じく、止めるときにプロセスを閉じても、終わった記録にはしない。
+        h.runtime.0.lock().unwrap().silent_start = true;
+        h.service.shutdown();
+        (started[0].clone(), started[1].clone(), started[2].clone())
+    };
+
+    let h = open();
+    let handling = |state: &StateSnapshot, id: &SessionId| {
+        state
+            .sessions
+            .iter()
+            .find(|s| &s.id == id)
+            .unwrap()
+            .restart_handling
+            .clone()
+    };
+    assert_eq!(handling(&h.state().await, &busy), None, "まだ扱っていない");
+    h.service.tick_coordinators();
+    let state = h.state().await;
+    let resumed = handling(&state, &busy).expect("ターンの途中の作業を扱った");
+    assert_eq!(resumed.action, RestartAction::Resumed, "{}", resumed.reason);
+    assert!(
+        resumed.reason.contains("続きを頼んだ"),
+        "{}",
+        resumed.reason
+    );
+    let told = handling(&state, &idle).expect("手すきの作業を扱った");
+    assert_eq!(told.action, RestartAction::DotNotified, "{}", told.reason);
+    assert_eq!(
+        handling(&state, &chat),
+        None,
+        "作業でないセッションは残さない"
+    );
+
+    // 扱いを決めたあとに状態が変わっても、次の再起動まで残る。
+    let mut later = state
+        .sessions
+        .iter()
+        .find(|s| s.id == busy)
+        .unwrap()
+        .clone();
+    later.state = SessionState::Idle;
+    later.restart_handling = None;
+    h.emit(vec![DeckEvent::SessionUpdated(later)]);
+    assert_eq!(handling(&h.state().await, &busy), Some(resumed));
+
+    // 統括 dot の deck_state からも読める。
+    let app = mcp_router(h.service.clone());
+    let (is_error, text) = tool(&app, "project-p", "deck_state", serde_json::json!({})).await;
+    assert!(!is_error, "{text}");
+    let summary: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let listed = summary["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == idle.0)
+        .unwrap();
+    assert_eq!(listed["restart_handling"]["action"], "dot_notified");
+}
+
+#[tokio::test]
+async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_option() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let now = h.service.overnight();
+    assert!(now.active.is_none());
+    let marked = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"], "recommended": 1,
+            "reversible": true,
+        }),
+    )
+    .await;
+    let unmarked = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "どちらで出しますか", "options": ["A 案", "B 案"], "recommended": 0,
+        }),
+    )
+    .await;
+    let not_reversible = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "外に送りますか", "options": ["送る", "送らない"], "recommended": 0,
+            "reversible": false, "rollback": "送った相手に取り消しの連絡をする",
+        }),
+    )
+    .await;
+    let free = written(
+        &app,
+        "ask_user",
+        serde_json::json!({ "question": "名前は何にしますか", "reversible": true }),
+    )
+    .await;
+    let state = h.state().await;
+    let risk = |asked: &serde_json::Value| {
+        state
+            .attention
+            .iter()
+            .find(|a| a.id == asked_id(asked))
+            .unwrap()
+            .risk
+    };
+    assert_eq!(risk(&marked), Some(RiskTier::ReversibleWrite));
+    assert_eq!(risk(&unmarked), None);
+    assert_eq!(risk(&not_reversible), Some(RiskTier::Irreversible));
+
+    // 夜の前は答えない。
+    h.advance(20);
+    assert!(answer_notices(&h).is_empty());
+
+    let until = at(h.clock.now().unix_secs() + 8 * 3600);
+    h.service
+        .set_overnight(SetOvernightRequest {
+            on: true,
+            until: Some(until),
+        })
+        .unwrap();
+    h.advance(20);
+    let told = answer_notices(&h);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("選んだもの: B 案"), "{told:?}");
+    assert!(told[0].contains("おやすみモード"), "{told:?}");
+    let open: Vec<AttentionId> = h
+        .state()
+        .await
+        .attention
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    assert!(!open.contains(&asked_id(&marked)));
+    for waits in [&unmarked, &not_reversible, &free] {
+        assert!(open.contains(&asked_id(waits)), "{waits}");
+    }
+
+    h.advance(20);
+    h.service
+        .set_overnight(SetOvernightRequest {
+            on: false,
+            until: None,
+        })
+        .unwrap();
+    let summary: OvernightSummary = read(h.get("/v2/overnight/summary").await).await;
+    let decided: Vec<_> = summary.decided.iter().map(|a| a.id.clone()).collect();
+    assert_eq!(decided, [asked_id(&marked)]);
+    assert_eq!(summary.undo.len(), 1);
+    assert_eq!(summary.undo[0].attention, asked_id(&marked));
+    assert!(
+        summary.undo[0].how.contains("dot"),
+        "{}",
+        summary.undo[0].how
+    );
+}
+
+#[tokio::test]
+async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let ask = async |reversible: bool, recommended: u32| {
+        let mut arguments = serde_json::json!({
+            "question": "どちらの書き方にしますか", "options": ["A 案", "B 案"],
+            "recommended": recommended, "reversible": reversible,
+        });
+        if !reversible {
+            arguments["rollback"] = "書き直しの PR を出す".into();
+        }
+        let asked = written(&app, "ask_user", arguments).await;
+        asked_id(&asked)
+    };
+    let first = ask(true, 0).await;
+    assert_eq!(ask(true, 0).await, first, "同じなら増やさない");
+    let not_reversible = ask(false, 0).await;
+    assert_ne!(not_reversible, first, "印を変えたら出し直す");
+    let other_pick = ask(false, 1).await;
+    assert_ne!(other_pick, not_reversible, "推す案を変えたら出し直す");
+    let open: Vec<_> = h.state().await.attention.into_iter().collect();
+    let asks: Vec<_> = open
+        .iter()
+        .filter(|a| a.ask == "どちらの書き方にしますか")
+        .collect();
+    assert_eq!(asks.len(), 1, "前の問いは失効させる");
+    assert_eq!(asks[0].id, other_pick);
+    assert_eq!(asks[0].risk, Some(RiskTier::Irreversible));
+    assert_eq!(asks[0].replaces.as_ref(), Some(&not_reversible));
+}
+
+#[tokio::test]
+async fn the_questions_asked_before_the_work_are_added_to_its_prompt() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let ask = serde_json::json!({
+        "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
+    });
+    let id = asked_id(&written(&app, "ask_user", ask).await);
+
+    // 答えのない問いを渡すと、作業は始まらない。
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "asked": [id.0] },
+    });
+    let (is_error, text) = tool(&app, "project-p", "start_track_session", start.clone()).await;
+    assert!(is_error && text.contains("まだ答えがない"), "{text}");
+    assert!(h.runtime.calls().is_empty());
+
+    // asked と none は1つだけ。
+    let both = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "asked": [id.0], "none": "なし" },
+    });
+    let (is_error, _) = tool(&app, "project-p", "start_track_session", both).await;
+    assert!(is_error);
+
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![0],
+        edits: None,
+    });
+    assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
+    let started = written(&app, "start_track_session", start).await;
+    assert!(started["session"].is_string(), "{started}");
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    let prompt = spec.prompt.unwrap();
+    assert!(
+        prompt.starts_with("実装して\n\n## 作業の前に決めたこと"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("- 一覧は何順に並べますか → 新しい順（利用者が選んだ）"),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_to_clarify_leaves_the_prompt_as_it_was() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "none": "Issue に作るものが書いてある" },
+    });
+    written(&app, "start_track_session", start).await;
+    let Some(RuntimeCall::Start(spec)) = h.runtime.calls().pop() else {
+        panic!("起動していない");
+    };
+    let prompt = spec.prompt.unwrap();
+    assert!(
+        prompt.starts_with("実装して\n\n［Deck での進め方］"),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
+async fn a_merged_pr_asks_dot_to_check_it_against_what_was_decided_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let ask = serde_json::json!({
+        "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
+    });
+    let id = asked_id(&written(&app, "ask_user", ask).await);
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
+    assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "asked": [id.0] },
+    });
+    written(&app, "start_track_session", start).await;
+
+    // PR がまだ開いている間は知らせない。
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Open));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    assert!(converge_notices(&h).is_empty());
+
+    // merge されたら、決めたことを添えて1回だけ知らせる。
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("- 一覧は何順に並べますか → 優先度順（利用者が選んだ）"),
+        "{}",
+        notices[0]
+    );
+    assert!(notices[0].contains("create_issue"), "{}", notices[0]);
+}
+
+#[tokio::test]
+async fn a_merged_pr_of_an_earlier_stage_or_a_restart_is_told_once() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    // 前の段の PR がもう merge されている Issue。
+    let mut work = work_summary(1, Column::InProgress);
+    let mut earlier = pr(PrState::Merged);
+    earlier.number = 40;
+    work.pr = Some(earlier);
+    h.works.lock().unwrap().works[0] = work.clone();
+    h.service.poll_works().unwrap();
+
+    let ask = serde_json::json!({
+        "question": "一覧は何順に並べますか", "options": ["新しい順", "優先度順"], "recommended": 1,
+    });
+    let id = asked_id(&written(&app, "ask_user", ask).await);
+    let pick = AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![1],
+        edits: None,
+    });
+    assert_eq!(answer(&h, &id, pick, "pick").await.status(), StatusCode::OK);
+    let start = serde_json::json!({
+        "track": track, "prompt": "実装して", "clarify": { "asked": [id.0] },
+    });
+    written(&app, "start_track_session", start.clone()).await;
+    // 止まった作業を、同じ決めたことで始め直した。
+    written(&app, "start_track_session", start).await;
+
+    // 前の段の PR では知らせない。
+    h.emit(vec![DeckEvent::WorkUpdated(work.clone())]);
+    assert!(converge_notices(&h).is_empty());
+
+    // この作業の PR の merge は、2つのセッションがあっても1通。
+    let mut this = pr(PrState::Merged);
+    this.number = 41;
+    work.pr = Some(this);
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    let notices = converge_notices(&h);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].contains("PR #41"), "{}", notices[0]);
+    assert_eq!(
+        notices[0].matches("一覧は何順に並べますか").count(),
+        1,
+        "{}",
+        notices[0]
+    );
+}
+
+#[tokio::test]
+async fn a_merged_pr_of_work_started_without_decisions_is_not_told() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let track = card_of(&h.state().await, 1).track.id.0;
+    let start = serde_json::json!({ "track": track, "prompt": "実装して" });
+    written(&app, "start_track_session", start).await;
+    let mut work = work_summary(1, Column::InProgress);
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    assert!(converge_notices(&h).is_empty());
+}
+
+/// dot に届いた、作業の終わりの確かめの知らせ。
+fn converge_notices(h: &Harness) -> Vec<String> {
+    worker_notices(h)
+        .into_iter()
+        .filter(|text| text.contains("作業の終わりの確かめ"))
+        .collect()
+}
+
+/// #268：bot が `ask_user` に可逆性を付ける。欠けのあるものは問いを出さずに断り、付けたものは判断待ちに
+/// 残る。戻し方を変えたら出し直す。
+#[tokio::test]
+async fn asks_carry_how_to_undo_and_refuse_without_it() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let base = || {
+        serde_json::json!({
+            "question": "どちらで本番に出しますか", "options": ["今出す", "明日出す"], "recommended": 1,
+        })
+    };
+    // 欠けや食い違いは断る（問いは開かない）。
+    for (extra, expected) in [
+        (serde_json::json!({ "reversible": false }), "戻し方なし"),
+        (
+            serde_json::json!({ "reversibility": "windowed", "rollback": "切り替え前の版に戻す" }),
+            "戻せる期限なし",
+        ),
+        (
+            serde_json::json!({ "reversibility": "instant", "rollback_until_minutes": 60 }),
+            "期限つきでないのに期限がある",
+        ),
+        (
+            serde_json::json!({ "reversibility": "irreversible", "reversible": true }),
+            "食い違っている",
+        ),
+        (
+            serde_json::json!({ "rollback": "戻す" }),
+            "reversibility と一緒に使う",
+        ),
+    ] {
+        let mut arguments = base();
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        let (is_error, text) = tool(&app, "project-p", "ask_user", arguments).await;
+        assert!(is_error, "{extra}: {text}");
+        assert!(text.contains(expected), "{extra}: {text}");
+    }
+    assert!(
+        !h.state()
+            .await
+            .attention
+            .iter()
+            .any(|a| a.ask.starts_with("どちらで本番に出しますか")),
+        "断った問いは開かない"
+    );
+
+    // 期限つきで戻せる判断は、戻し方と期限が残り、おやすみモードの印は「やり直せる」になる。
+    let mut arguments = base();
+    arguments["reversibility"] = "windowed".into();
+    arguments["rollback"] = "`deckctl switch` で前の版へ戻す".into();
+    arguments["rollback_until_minutes"] = 120.into();
+    let windowed = asked_id(&written(&app, "ask_user", arguments.clone()).await);
+    let item = |state: &StateSnapshot, id: &AttentionId| {
+        state
+            .attention
+            .iter()
+            .find(|a| &a.id == id)
+            .unwrap()
+            .clone()
+    };
+    let state = h.state().await;
+    let opened = item(&state, &windowed);
+    let reversal = opened.reversal.clone().unwrap();
+    assert_eq!(reversal.reversibility, Reversibility::Windowed);
+    assert_eq!(
+        reversal.how.as_deref(),
+        Some("`deckctl switch` で前の版へ戻す")
+    );
+    assert_eq!(
+        reversal.until.unwrap().unix_secs() - opened.created_at.unix_secs(),
+        120 * 60
+    );
+    assert_eq!(opened.risk, Some(RiskTier::ReversibleWrite));
+    // 同じ問いは増やさない。戻し方を変えたら出し直す。
+    assert_eq!(
+        asked_id(&written(&app, "ask_user", arguments.clone()).await),
+        windowed
+    );
+    arguments["rollback"] = "前の版のフォルダへ入口を向け直す".into();
+    let again = asked_id(&written(&app, "ask_user", arguments).await);
+    assert_ne!(again, windowed, "戻し方を変えたら出し直す");
+
+    // 戻せない判断は、被害を小さくする手順と一緒に出せ、段階は irreversible になる。
+    let mut arguments = base();
+    arguments["question"] = "利用者に知らせを送りますか".into();
+    arguments["reversibility"] = "irreversible".into();
+    arguments["rollback"] = "訂正の知らせを送る".into();
+    let irreversible = asked_id(&written(&app, "ask_user", arguments).await);
+    let opened = item(&h.state().await, &irreversible);
+    assert_eq!(opened.risk, Some(RiskTier::Irreversible));
+    assert_eq!(
+        opened.reversal.unwrap().reversibility,
+        Reversibility::Irreversible
+    );
+
+    // 印だけ（reversible: true）は「すぐ戻せる」として残す。
+    let mut arguments = base();
+    arguments["question"] = "見出しはどちらにしますか".into();
+    arguments["reversible"] = true.into();
+    let marked = asked_id(&written(&app, "ask_user", arguments).await);
+    let opened = item(&h.state().await, &marked);
+    assert_eq!(
+        opened.reversal.unwrap().reversibility,
+        Reversibility::Instant
+    );
 }

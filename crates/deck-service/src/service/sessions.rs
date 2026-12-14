@@ -131,6 +131,8 @@ impl Service {
         Ok(SessionResponse {
             generated_at: now,
             session: self.find_session(&inner, id)?,
+            agent_configs: self.agent_configs_of(&inner, id)?,
+            launches: self.launches_of(&inner, id),
         })
     }
 
@@ -324,6 +326,134 @@ impl Service {
         self.gh_env(&targets)
     }
 
+    /// 作業セッションに渡す AI の構成（設定の `agent_repos` と `agent_config_dir`）。起動のときに1度だけ
+    /// 渡す。渡さなければ、作業セッションにプラグインを渡さない。
+    pub fn enable_agent_plugins(&self, plugins: crate::AgentPlugins) -> Result<(), String> {
+        if plugins.is_empty() {
+            return Ok(());
+        }
+        self.agent_plugins
+            .set(plugins)
+            .map_err(|_| "AI の構成はもう決めてある".to_string())
+    }
+
+    /// 紐づけ先の企画（最初の紐づけ先のもの。企画の設定と同じ）のプラグインを、今の `current` で解く。
+    pub(super) fn agent_plugins_for(&self, targets: &[BindingTarget]) -> crate::ResolvedPlugins {
+        let Some(plugins) = self.agent_plugins.get() else {
+            return Default::default();
+        };
+        let Some(target) = targets.first() else {
+            return Default::default();
+        };
+        let project = match target {
+            BindingTarget::Project(id) => Some(id.clone()),
+            BindingTarget::Work(work) => Some(work.project.clone()),
+            BindingTarget::Track(_) => lock(&self.inner)
+                .store
+                .state()
+                .ok()
+                .and_then(|state| project_of(target, &state.tracks).cloned()),
+        };
+        project
+            .map(|project| plugins.resolve(&project.0))
+            .unwrap_or_default()
+    }
+
+    /// 保存しているセッションの紐づけ先の企画のプラグイン（[`Service::agent_plugins_for`]）。
+    /// `--resume` で起こし直すときに使う。
+    pub(super) fn agent_plugins_of_session(&self, id: &SessionId) -> crate::ResolvedPlugins {
+        if self.agent_plugins.get().is_none() {
+            return Default::default();
+        }
+        self.agent_plugins_for(&self.targets_of_session(id))
+    }
+
+    /// 保存しているセッションの紐づけ先。読めなければ空。
+    pub(super) fn targets_of_session(&self, id: &SessionId) -> Vec<BindingTarget> {
+        let Ok(state) = lock(&self.inner).store.state() else {
+            return Vec::new();
+        };
+        state
+            .bindings
+            .into_iter()
+            .filter(|b| &b.session == id)
+            .map(|b| b.target)
+            .collect()
+    }
+
+    /// 作業セッションに渡すプラグインを `spec` に入れ、使った commit を返す。作業用で、サービスの PC で
+    /// 動くものだけ（会話用と統括 dot は skill を読まず、別の端末にはこのフォルダがない）。
+    pub(super) fn add_agent_plugins(
+        &self,
+        spec: &mut LaunchSpec,
+        resolve: impl FnOnce() -> crate::ResolvedPlugins,
+    ) -> Vec<crate::UsedAgentConfig> {
+        if spec.role != SessionRole::Work || spec.remote.is_some() || !spec.plugin_dirs.is_empty() {
+            return Vec::new();
+        }
+        let resolved = resolve();
+        spec.plugin_dirs = resolved.dirs;
+        if let Some(guide) = resolved.guide {
+            spec.system_prompt_texts.push(guide);
+        }
+        resolved.used
+    }
+
+    /// 起動したセッションが使った AI の構成を、セッションの記録（`SessionResponse::agent_configs`）に
+    /// 足し、ログにも残す（名前と commit の短い ID だけ）。記録に失敗しても、起動したセッションは止めない。
+    pub(super) fn note_agent_config(&self, id: &SessionId, used: &[crate::UsedAgentConfig]) {
+        if used.is_empty() {
+            return;
+        }
+        let names: Vec<String> = used.iter().map(crate::UsedAgentConfig::short).collect();
+        eprintln!(
+            "deck-service: セッション {} は AI の構成 {} で起動した",
+            id.0,
+            names.join(", ")
+        );
+        let at = self.clock.now();
+        let uses: Vec<AgentConfigUse> = used
+            .iter()
+            .map(|used| AgentConfigUse {
+                name: used.name.clone(),
+                commit: used.commit.clone(),
+                at,
+            })
+            .collect();
+        if let Err(error) = lock(&self.inner).store.add_agent_config_uses(id, &uses) {
+            eprintln!(
+                "deck-service: セッション {} の AI の構成を記録できない: {error}",
+                id.0
+            );
+        }
+    }
+
+    /// 起動の記録（実行役と主な設定、#225）を、そのセッションのいちばん新しい記録と違うときだけ足す。
+    pub(super) fn note_launch(&self, id: &SessionId, stamp: LaunchStamp) {
+        append_launch(&mut lock(&self.inner), id, stamp);
+    }
+
+    /// セッションの起動の記録（起動の古い順）。出所の記録なので、読めなくてもセッションの応答は返す
+    /// （起動したばかりのプロセスを止めない）。
+    fn launches_of(&self, inner: &super::Inner, id: &SessionId) -> Vec<LaunchStamp> {
+        inner.store.launch_stamps(id).unwrap_or_else(|error| {
+            eprintln!(
+                "deck-service: セッション {} の起動の記録を読めない: {error}",
+                id.0
+            );
+            Vec::new()
+        })
+    }
+
+    /// セッションの起動に使った AI の構成（起動の古い順）。
+    fn agent_configs_of(
+        &self,
+        inner: &super::Inner,
+        id: &SessionId,
+    ) -> Result<Vec<AgentConfigUse>, ApiError> {
+        Ok(inner.store.agent_config_uses(id)?)
+    }
+
     /// 子プロセスを起動し、紐づけて、そのセッションを返す。`settings` は起動したセッションの設定として残す。
     pub(super) fn launch(
         &self,
@@ -331,6 +461,7 @@ impl Service {
         mut spec: LaunchSpec,
         targets: Vec<BindingTarget>,
         settings: Chosen,
+        harness: Option<super::harness::HarnessUse>,
     ) -> Result<SessionResponse, ApiError> {
         // ドレインの間は新しいプロセスを起こさない（スレッドの会話は止めない。`service/drain.rs`）。
         if spec.role != SessionRole::Chat {
@@ -340,13 +471,30 @@ impl Service {
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);
         }
+        add_slot_env(&mut spec);
         // チェックポイントへ戻している worktree では起こさない（fork は元と同じフォルダで動く）。
         if spec.remote.is_none() {
             self.ensure_dir_not_restoring(&spec.cwd.to_string_lossy())?;
         }
+        // worktree のフックの setup を動かす（#94、`worktree_hooks.rs`）。起動できたあとで見る。
+        let setup_dir =
+            (spec.remote.is_none() && spec.role == SessionRole::Work).then(|| spec.cwd.clone());
+        let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_for(&targets));
+        if let Some(harness) = harness {
+            super::harness::apply_harness(&mut spec, &harness);
+            used.push(harness.used);
+        }
+        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
         let started = runtime.start(spec).map_err(agent_error)?;
+        self.note_agent_config(&started.id, &used);
+        self.note_launch(&started.id, stamp);
         self.pump_locked(runtime);
         let response = self.bind_started(&started.id, targets, settings);
+        if response.is_ok()
+            && let Some(dir) = &setup_dir
+        {
+            self.start_worktree_setup(&started.id, dir);
+        }
         // 失敗を返すと同じ鍵の再送でもう1つ起動するので、起動したプロセスは止めてから返す。
         if response.is_err() {
             if let Err(error) = runtime.close(&started.id) {
@@ -383,6 +531,8 @@ impl Service {
         Ok(SessionResponse {
             generated_at: now,
             session: self.find_session(&inner, id)?,
+            agent_configs: self.agent_configs_of(&inner, id)?,
+            launches: self.launches_of(&inner, id),
         })
     }
 
@@ -507,19 +657,60 @@ impl Service {
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = run.and_then(DeviceSettings::remote_host);
-        let project = {
+        let (project, track_model) = {
             let state = lock(&self.inner).store.state()?;
-            project_of(primary, &state.tracks)
+            let project = project_of(primary, &state.tracks)
                 .map(|id| {
                     let target = SettingsTarget::Project(id.clone());
                     Chosen::saved(&state.agent_settings, &target)
                 })
-                .unwrap_or_default()
+                .unwrap_or_default();
+            // 作業用のセッションは、紐づけた Track が選んだモデル（#308）。手で始めても、自動で始めても
+            // 同じ。作業だけに紐づけて始めたときは、その作業の Issue をつないだ Track のモデルを使う。会話用は
+            // Track のモデルを使わない。
+            let track_of = |target: &BindingTarget| match target {
+                BindingTarget::Track(id) => state.tracks.iter().find(|t| &t.id == id),
+                BindingTarget::Work(work) => state.tracks.iter().find(|t| {
+                    t.archived_at.is_none()
+                        && t.project == work.project
+                        && t.links.iter().any(|link| match &link.item {
+                            TrackItem::Issue(item) => {
+                                item.number() == work.issue
+                                    && super::dot_writes::same_repo(item.repo(), &work.repo)
+                            }
+                            _ => false,
+                        })
+                }),
+                BindingTarget::Project(_) => None,
+            };
+            let tracks = targets
+                .iter()
+                .filter(|t| matches!(t, BindingTarget::Track(_)));
+            let works = targets
+                .iter()
+                .filter(|t| matches!(t, BindingTarget::Work(_)));
+            let track_model = match role {
+                SessionRole::Work => tracks.chain(works).find_map(track_of),
+                _ => None,
+            }
+            .and_then(|track| track.model.clone());
+            (project, track_model)
         };
-        let model = own.model.clone().or(project.model);
+        // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
+        let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+        let defaults = harness.as_ref().map(|h| &h.harness);
+        let model = own
+            .model
+            .clone()
+            .or(track_model)
+            .or(project.model)
+            .or_else(|| defaults.and_then(|h| h.work_model.clone()));
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
-        spec.effort = own.effort.or(project.effort);
-        self.launch(runtime, spec, targets, own)
+        spec.effort = own
+            .effort
+            .or(project.effort)
+            .or_else(|| defaults.and_then(|h| h.work_effort));
+        self.launch(runtime, spec, targets, own, harness)
     }
 
     pub fn fork_session(
@@ -574,12 +765,22 @@ impl Service {
             spec.remote = remote;
             // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
             // 企画の設定、役割の既定の順にする。
-            let model = own.model.clone().or(parent.model).or(project.model);
+            let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+            let defaults = harness.as_ref().map(|h| &h.harness);
+            let model = own
+                .model
+                .clone()
+                .or(parent.model)
+                .or(project.model)
+                .or_else(|| defaults.and_then(|h| h.work_model.clone()));
             spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
-            spec.effort = own.effort.or(project.effort);
+            spec.effort = own
+                .effort
+                .or(project.effort)
+                .or_else(|| defaults.and_then(|h| h.work_effort));
             // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
             spec.prior_usage = parent.usage;
-            let response = self.launch(runtime.as_mut(), spec, targets, own)?;
+            let response = self.launch(runtime.as_mut(), spec, targets, own, harness)?;
             Ok((response, Vec::new()))
         })?;
         Ok(response)
@@ -607,8 +808,9 @@ impl Service {
             let state = self.owned_session(id)?.state;
             if is_ended(state) {
                 return Err(conflict(
-                    "このセッションは終わっているので送れない。続けるときは fork する",
-                ));
+                    "このセッションは終わっているので送れない。続けるときは fork するか、新しいセッションで始める",
+                )
+                .with_hint(ApiErrorHint::NewSession));
             }
             // 作業フォルダの worktree をチェックポイントへ戻している間は、送らず並べもしない。
             self.ensure_not_restoring(id)?;
@@ -666,6 +868,8 @@ impl Service {
                 if is_ended(session.state) || session.state == SessionState::Unknown => {}
             closed => closed.map_err(agent_error)?,
         }
+        // 再起動で出し直した、再開の判断待ちはもう要らない。
+        self.close_restart_asks(id)?;
         self.session(id)
     }
 
@@ -702,5 +906,40 @@ impl Service {
             Ok((binding, vec![event]))
         })?;
         Ok(binding)
+    }
+}
+
+/// 作業用の worktree に記録したポートの帯と DB 名（#94、`workspace/slots.rs`）を足す。新しく起動する
+/// ときも起こし直すときも同じに渡す。
+pub(super) fn add_slot_env(spec: &mut LaunchSpec) {
+    if spec.remote.is_none()
+        && spec.role == SessionRole::Work
+        && let Some(slot) = crate::workspace::slot_of(&spec.cwd)
+    {
+        spec.env.extend(slot.env());
+    }
+}
+
+/// 起動の記録（実行役と主な設定、#225）を、そのセッションのいちばん新しい記録と違うときだけ足す
+/// （同じ設定で起こし直すたびには増やさない）。記録に失敗しても、起動したセッションは止めない。
+pub(crate) fn append_launch(inner: &mut super::Inner, id: &SessionId, stamp: LaunchStamp) {
+    let last = match inner.store.launch_stamps(id) {
+        Ok(stamps) => stamps.into_iter().last(),
+        Err(error) => {
+            eprintln!(
+                "deck-service: セッション {} の起動の記録を読めない: {error}",
+                id.0
+            );
+            return;
+        }
+    };
+    if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
+        return;
+    }
+    if let Err(error) = inner.store.add_launch_stamp(id, &stamp) {
+        eprintln!(
+            "deck-service: セッション {} の起動を記録できない: {error}",
+            id.0
+        );
     }
 }
