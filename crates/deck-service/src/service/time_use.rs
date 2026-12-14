@@ -101,9 +101,10 @@ impl Service {
     }
 }
 
-/// 判断待ちから、それが属する Track を引く関数を作る。
-#[cfg_attr(not(test), allow(dead_code))]
-fn attention_tracks(state: &StoredState) -> impl Fn(&AttentionItem) -> Option<TrackId> + '_ {
+/// 判断待ちから、それが属する Track を引く関数を作る。判断の控え（`decision_packs.rs`）も使う。
+pub(super) fn attention_tracks(
+    state: &StoredState,
+) -> impl Fn(&AttentionItem) -> Option<TrackId> + '_ {
     let mut by_session: HashMap<&SessionId, &TrackId> = HashMap::new();
     let mut by_issue: HashMap<GitHubItem, &TrackId> = HashMap::new();
     for track in &state.tracks {

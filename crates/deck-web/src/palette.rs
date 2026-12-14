@@ -13,9 +13,9 @@
 //! きは、名前に語を含む行き先・企画・判断待ちと、「探す」の結果を出す。まとまりの順は、行き先、企画、
 //! 判断待ち、Track・Issue・書類。
 
-use deck_api::{AttentionId, AttentionItem, Column, StateSnapshot, TrackId};
+use deck_api::{AttentionId, AttentionItem, Column, StateSnapshot, Timestamp, TrackId};
 
-use crate::answer::answers_in_one_tap;
+use crate::answer::{answers_in_one_tap, needs_second_press};
 use crate::cards::{adjacent_columns, column_label};
 
 use crate::route;
@@ -327,11 +327,11 @@ pub struct Choices {
 /// 判断待ちは、判断待ちの画面で1タップで答えるもの（[`answers_in_one_tap`]）だけをここで答え、ほか
 /// （複数選択、文章、権限の確認）は「開いて答える」だけにする。Track は看板の左右のボタンと同じく
 /// 隣の列だけに移す。
-pub fn choices(snapshot: &StateSnapshot, act: &Act) -> Option<Choices> {
+pub fn choices(snapshot: &StateSnapshot, act: &Act, now: Timestamp) -> Option<Choices> {
     match act {
         Act::Answer(id) => {
             let item = snapshot.attention.iter().find(|a| &a.id == id)?;
-            Some(answer_choices(item))
+            Some(answer_choices(item, now))
         }
         Act::Move(track) => {
             let card = snapshot.tracks.iter().find(|c| &c.track.id == track)?;
@@ -364,14 +364,22 @@ pub fn choices(snapshot: &StateSnapshot, act: &Act) -> Option<Choices> {
     }
 }
 
-/// 判断待ち1件の選ぶ先。
-pub fn answer_choices(item: &AttentionItem) -> Choices {
+/// 判断待ち1件の選ぶ先。戻せない判断（#268）は、戻し方を読んでもう一度押して決めるので、ここでは
+/// 答えず「開いて答える」だけにする。
+pub fn answer_choices(item: &AttentionItem, now: Timestamp) -> Choices {
     let open = Choice {
         key: None,
         label: "開いて答える".to_owned(),
         recommended: false,
         pick: Pick::Open(route::attention_href(&item.id)),
     };
+    if needs_second_press(item, now) {
+        return Choices {
+            title: item.ask.clone(),
+            note: Some("戻せない判断です。開いて、戻せないことを確かめてから答えます。".to_owned()),
+            items: vec![open],
+        };
+    }
     if !answers_in_one_tap(item) {
         return Choices {
             title: item.ask.clone(),
@@ -451,6 +459,10 @@ mod tests {
     };
 
     use super::*;
+
+    fn now() -> Timestamp {
+        Timestamp::from_unix_secs(1_800_000_000).unwrap()
+    }
 
     fn at() -> Timestamp {
         Timestamp::from_unix_secs(1_000).unwrap()
@@ -652,7 +664,7 @@ mod tests {
         ];
         state.tracks = vec![track("t1", "検索の画面", Column::Todo)];
 
-        let answer = choices(&state, &Act::Answer(AttentionId("a".into()))).unwrap();
+        let answer = choices(&state, &Act::Answer(AttentionId("a".into())), now()).unwrap();
         let labels: Vec<&str> = answer.items.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["A 案", "B 案", "開いて答える"]);
         assert!(answer.items[1].recommended);
@@ -669,12 +681,12 @@ mod tests {
         assert!(by_digit(&answer, "x").is_none());
 
         // 1タップで答えない判断待ちは、開いて答えるだけ。
-        let text = choices(&state, &Act::Answer(AttentionId("b".into()))).unwrap();
+        let text = choices(&state, &Act::Answer(AttentionId("b".into())), now()).unwrap();
         assert_eq!(text.items.len(), 1);
         assert_eq!(text.items[0].pick, Pick::Open("#/attention/b".into()));
 
         // Track は隣の列だけ。
-        let moves = choices(&state, &Act::Move(TrackId("t1".into()))).unwrap();
+        let moves = choices(&state, &Act::Move(TrackId("t1".into())), now()).unwrap();
         let picks: Vec<&Pick> = moves.items.iter().map(|c| &c.pick).collect();
         assert_eq!(
             picks,
@@ -691,8 +703,24 @@ mod tests {
         );
 
         // 閉じた判断待ち、消えた Track は出さない。
-        assert!(choices(&state, &Act::Answer(AttentionId("z".into()))).is_none());
-        assert!(choices(&state, &Act::Move(TrackId("z".into()))).is_none());
+        assert!(choices(&state, &Act::Answer(AttentionId("z".into())), now()).is_none());
+        assert!(choices(&state, &Act::Move(TrackId("z".into())), now()).is_none());
+    }
+
+    #[test]
+    fn irreversible_choices_open_instead_of_answering() {
+        let mut item = one_tap(ask("a", "送りますか"), &["送る", "やめる"], Some(0));
+        item.reversal = Some(deck_api::ReversalPlan {
+            reversibility: deck_api::Reversibility::Irreversible,
+            how: Some("相手に訂正を送る".into()),
+            until: None,
+        });
+        let picked = answer_choices(&item, now());
+        assert_eq!(picked.items.len(), 1);
+        assert_eq!(picked.items[0].pick, Pick::Open("#/attention/a".into()));
+        // すぐ戻せる判断は今までどおり1タップで答える
+        item.reversal.as_mut().unwrap().reversibility = deck_api::Reversibility::Instant;
+        assert_eq!(answer_choices(&item, now()).items.len(), 3);
     }
 
     #[test]
