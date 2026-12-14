@@ -35,6 +35,7 @@ pub mod kind;
 pub mod markdown;
 pub mod mcp_calls;
 pub mod mcp_servers;
+pub mod measurement;
 pub mod mode;
 pub mod models;
 pub mod mods;
