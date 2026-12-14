@@ -640,6 +640,13 @@ pub trait DeckStore:
         &self,
         sessions: &[SessionId],
     ) -> Result<HashMap<SessionId, u32>, StoreError>;
+    /// `[since, until)` の間に終わったターンを、終わった時刻と組にして古い順に読む。費用の台帳（#229）
+    /// が使う。ターンの記録は消さないので、昔の期間も同じ答えになる。
+    fn finished_turns(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<(Timestamp, deck_api::TurnFinished)>, StoreError>;
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
     /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
     fn project_timeline(
