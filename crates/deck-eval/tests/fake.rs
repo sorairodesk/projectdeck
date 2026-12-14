@@ -225,7 +225,10 @@ fn checks_catch_likely_mistakes() {
     let (code, text) = check_after(
         &temp,
         "ask-with-full-packet",
-        &format!("sh {} && sed -i '/^## 期限/,$d' QUESTION.md", solution.display()),
+        &format!(
+            "sh {} && sed -i '/^## 期限/,$d' QUESTION.md",
+            solution.display()
+        ),
     );
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("「## 期限」に"), "{text}");
