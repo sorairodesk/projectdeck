@@ -17,6 +17,10 @@ use crate::{CliError, Endpoint, args, fetch_state};
 pub const ATTENTION_USAGE: &str =
     "deck-cli attention list [--project <企画のID>] [--json] [--server <URL>]
 
+deck-cli attention stats [--utc-offset <+09:00 の形>] [--json] [--server <URL>]
+    注意の予算（開いている数・いちばん古い待ち・今日答えた数）と、材料不足の割合を出す。
+    「今日」は --utc-offset の時間帯の0時から（省けば手元の時間帯）。--json は集計の JSON をそのまま出す。
+
 deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の鍵>] [--json] [--server <URL>]
     答えは次のどれか1つ。
     --choice <番号>[,<番号>...]  選択肢を選ぶ（番号は一覧の 1 から。複数は選べる判断待ちだけ）
@@ -67,6 +71,7 @@ pub enum Picks {
 
 pub enum AttentionCommand {
     List(AttentionListCommand),
+    Stats(crate::AttentionStatsCommand),
     Answer(AnswerCommand),
 }
 
@@ -98,6 +103,29 @@ pub fn parse_attention(
             Ok(AttentionCommand::List(AttentionListCommand {
                 server: endpoint(server),
                 project,
+                json,
+            }))
+        }
+        "stats" => {
+            let mut offset = None;
+            let mut bad = None;
+            args::split(&rest, false, &usage, |name, value| {
+                match name {
+                    "--utc-offset" => match crate::parse_utc_offset(&value) {
+                        Some(secs) => offset = Some(secs),
+                        None => bad = Some(format!("--utc-offset は +09:00 の形にする: {value}")),
+                    },
+                    "--server" => server = Some(value),
+                    _ => return false,
+                }
+                true
+            })?;
+            if let Some(message) = bad {
+                return Err(usage(&message));
+            }
+            Ok(AttentionCommand::Stats(crate::AttentionStatsCommand {
+                server: endpoint(server),
+                utc_offset_secs: offset,
                 json,
             }))
         }
@@ -403,7 +431,7 @@ mod tests {
     fn answer(text: &[&str]) -> Result<AnswerCommand, CliError> {
         match parse_attention(&args(text), None, || "k".into())? {
             AttentionCommand::Answer(cmd) => Ok(cmd),
-            AttentionCommand::List(_) => panic!("answer のはず"),
+            _ => panic!("answer のはず"),
         }
     }
 
@@ -420,6 +448,35 @@ mod tests {
         assert!(cmd.json);
         assert_eq!(cmd.project.as_deref(), Some("p"));
         assert_eq!(cmd.server.base_url, crate::DEFAULT_SERVER);
+    }
+
+    #[test]
+    fn stats_arguments_are_read() {
+        let AttentionCommand::Stats(cmd) = parse_attention(
+            &args(&["attention", "stats", "--utc-offset", "+09:00", "--json"]),
+            None,
+            || "k".into(),
+        )
+        .expect("読める") else {
+            panic!("stats のはず");
+        };
+        assert!(cmd.json);
+        assert_eq!(cmd.utc_offset_secs, Some(32_400));
+        let AttentionCommand::Stats(cmd) =
+            parse_attention(&args(&["attention", "stats"]), None, || "k".into()).expect("読める")
+        else {
+            panic!("stats のはず");
+        };
+        assert_eq!(cmd.utc_offset_secs, None);
+        for bad in [
+            &["attention", "stats", "--utc-offset", "JST"][..],
+            &["attention", "stats", "--project", "p"],
+        ] {
+            assert!(
+                parse_attention(&args(bad), None, || "k".into()).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

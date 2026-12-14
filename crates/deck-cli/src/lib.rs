@@ -3,11 +3,13 @@
 //!
 mod args;
 mod attention;
+mod attention_stats;
 mod base;
 mod board;
 mod completion;
 mod http;
 mod idea;
+mod perf;
 mod report;
 mod review_scores;
 mod search;
@@ -16,10 +18,12 @@ mod thread;
 mod track;
 
 pub use attention::*;
+pub use attention_stats::*;
 pub use base::*;
 pub use board::*;
 pub use completion::*;
 pub use idea::*;
+pub use perf::*;
 pub use report::*;
 pub use review_scores::*;
 pub use search::*;
