@@ -67,6 +67,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case setMcpServer
     case deleteMcpServer
     case testMcpServer
+    case previewMcpImport
+    case importMcpServers
 
     // MARK: - reports
     case listProgress
@@ -205,6 +207,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setMcpServer: return "set_mcp_server"
         case .deleteMcpServer: return "delete_mcp_server"
         case .testMcpServer: return "test_mcp_server"
+        case .previewMcpImport: return "preview_mcp_import"
+        case .importMcpServers: return "import_mcp_servers"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
@@ -345,6 +349,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setMcpServer: return "POST"
         case .deleteMcpServer: return "POST"
         case .testMcpServer: return "POST"
+        case .previewMcpImport: return "POST"
+        case .importMcpServers: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
@@ -486,6 +492,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setMcpServer: return "/v2/mcp-servers"
         case .deleteMcpServer: return "/v2/mcp-servers/delete"
         case .testMcpServer: return "/v2/mcp-servers/test"
+        case .previewMcpImport: return "/v2/mcp-servers/import/preview"
+        case .importMcpServers: return "/v2/mcp-servers/import"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"

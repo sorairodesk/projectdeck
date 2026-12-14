@@ -180,6 +180,43 @@ pub fn cases() -> Vec<Case> {
         ),
         case("mcp_server_test", mcp_server_test()),
         case(
+            "mcp_import_request",
+            McpImportRequest {
+                source: McpImportSource::Pasted,
+                text: Some(r#"{"mcpServers":{"github":{"command":"npx"}}}"#.into()),
+                keys: vec!["0/github".into()],
+            },
+        ),
+        case(
+            "mcp_import_preview",
+            McpImportPreview {
+                candidates: vec![
+                    McpImportCandidate {
+                        key: "0/github".into(),
+                        name: "github".into(),
+                        origin: "貼った設定".into(),
+                        transport: Some(McpTransport::Stdio),
+                        target: "npx -y @modelcontextprotocol/server-github".into(),
+                        env: vec!["GITHUB_TOKEN".into()],
+                        headers: vec![],
+                        exists: true,
+                        problem: None,
+                    },
+                    McpImportCandidate {
+                        key: "0/old".into(),
+                        name: "old".into(),
+                        origin: "貼った設定".into(),
+                        transport: None,
+                        target: "https://example.com/sse".into(),
+                        env: vec![],
+                        headers: vec![],
+                        exists: false,
+                        problem: Some("sse のつなぎ方はまだ扱えない".into()),
+                    },
+                ],
+            },
+        ),
+        case(
             "agent_defaults",
             AgentDefaults {
                 chat: RoleDefault {
@@ -242,5 +279,7 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<SetMcpServerRequest>(),
         schema::<McpServerNameRequest>(),
         schema::<McpServerTest>(),
+        schema::<McpImportRequest>(),
+        schema::<McpImportPreview>(),
     ]
 }
