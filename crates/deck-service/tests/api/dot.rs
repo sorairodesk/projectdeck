@@ -3753,6 +3753,65 @@ async fn todo_tracks_wake_the_dot_once_until_a_reminder_is_due() {
     assert_eq!(todo_notices(&h).len(), 2);
 }
 
+/// 企画 p の dot の質問として、開いた判断待ちを `n` 件出す。
+fn open_dot_asks(h: &Harness, n: usize) -> Vec<AttentionId> {
+    let items: Vec<AttentionItem> = (0..n)
+        .map(|i| {
+            attention(
+                &format!("dot-ask:project-p:held{i}"),
+                AttentionKind::Question,
+            )
+        })
+        .collect();
+    let ids = items.iter().map(|item| item.id.clone()).collect();
+    h.emit(items.into_iter().map(DeckEvent::AttentionOpened).collect());
+    ids
+}
+
+#[tokio::test]
+async fn many_open_asks_hold_the_todo_notice_until_they_drop_below_the_limit() {
+    let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
+    for issue in [1, 2] {
+        let id = card_of(&h.state().await, issue).track.id;
+        let adopt = UpdateTrackRequest {
+            column: Some(Column::Todo),
+            ..track_change(&format!("adopt{issue}"))
+        };
+        let _: Track = read(h.post(&format!("/v2/tracks/{id}"), &adopt).await).await;
+    }
+    set_mode(&h, DotWriteKind::StartSession, ApprovalMode::Auto, "auto").await;
+    let ids = open_dot_asks(&h, 10);
+
+    // 10件に届いたら、Todo の Track は知らせず、止めた理由と戻る条件を1回だけ知らせる。
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("判断待ちが 10 件"), "{}", sent[0]);
+    assert!(sent[0].contains("10 件を下回れば"), "{}", sent[0]);
+    assert!(!sent[0].contains("Track が 2 件あります"), "{}", sent[0]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    assert_eq!(todo_notices(&h).len(), 1, "止めている間は知らせ直さない");
+
+    // 1件答えて9件になったら戻し、戻したことを頭に書いて Todo の Track を知らせる。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: ids[0].clone(),
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.advance(11 * 60);
+    h.service.notify_todo_tracks().unwrap();
+    h.service.tick_coordinators();
+    let sent = todo_notices(&h);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains("9 件に減った"), "{}", sent[1]);
+    assert!(sent[1].contains("Track が 2 件あります"), "{}", sent[1]);
+}
+
 #[tokio::test]
 async fn a_todo_track_the_dot_never_starts_is_noticed_again_then_reported_and_closed() {
     let (h, _app) = new_project_dot_harness(MemoryStore::default()).await;
