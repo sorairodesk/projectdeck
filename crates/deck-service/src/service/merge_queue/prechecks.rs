@@ -11,9 +11,10 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-/// 題がこれで始まり、すぐ後が区切り（[`ends_mark`]）なら、またはこれを含むと書きかけ（英字は
-/// 小文字にして比べる）。「作業中の列に…」のように語の続く題は印でない（#635）。
+/// 題がこれで始まり、すぐ後が区切り（[`ends_mark`]）なら書きかけ（英字は小文字にして比べる）。
+/// 「作業中の列に…」のように語の続く題は印でない（#635）。
 const TITLE_STARTS: [&str; 3] = ["wip", "作業中", "書きかけ"];
+/// 題がこれを含むと書きかけ（括弧の形なので、題のどこにあっても印）。
 const TITLE_CONTAINS: [&str; 7] = [
     "[wip]",
     "(wip)",
@@ -61,11 +62,12 @@ pub(crate) fn wip_mark(title: &str, body: &str) -> Option<String> {
     None
 }
 
-/// 題の先頭の印のすぐ後が区切り（`:`・`：`・空白・`]`・`】`）か、題の終わり。
+/// 題の先頭の印のすぐ後が区切り（`:`・`：`・空白・`]`・`】`・`、`・`。`）か、題の終わり。
+/// `-`・`/`・`（` は区切りにしない（「wip-ish」「作業中（in_progress）の列」のような語の続きがある）。
 fn ends_mark(rest: &str) -> bool {
     rest.chars()
         .next()
-        .is_none_or(|c| matches!(c, ':' | '：' | ']' | '】') || c.is_whitespace())
+        .is_none_or(|c| matches!(c, ':' | '：' | ']' | '】' | '、' | '。') || c.is_whitespace())
 }
 
 /// 差分の1行。
@@ -216,6 +218,13 @@ mod tests {
         assert!(wip_mark("作業中　x", "").is_some());
         assert!(wip_mark("wip] x", "").is_some());
         assert!(wip_mark("書きかけ】x", "").is_some());
+        assert!(wip_mark("作業中、まだ見ないで", "").is_some());
+        assert!(wip_mark("  wip：x", "").is_some());
+        // 語の続きになりうる文字は区切りにしない。題が「作業中です」だけのものも印でない
+        // （本文の1行なら印。題は文の頭に来やすいので、区切りのあるものだけにする）。
+        assert!(wip_mark("WIP-123 ログイン", "").is_none());
+        assert!(wip_mark("作業中（in_progress）の Track を数える", "").is_none());
+        assert!(wip_mark("作業中です", "").is_none());
     }
 
     #[test]
