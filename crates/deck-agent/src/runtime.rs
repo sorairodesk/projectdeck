@@ -152,12 +152,17 @@ where
             self.sessions.remove(&id);
         }
         spec.session_id = Some(id.clone());
+        // 起動する CLI の版（#225 の③）。読めなくても起動は止めない。
+        let version = self.launcher.cli_version(&spec);
         let CliChild { pid, stdin, stdout } = self.launcher.launch(&spec)?;
         let stdin = Arc::new(Mutex::new(stdin));
         let mut machine =
             self.launcher
                 .executor()
                 .session(&spec, id.clone(), spec.host_or(&self.host), pid);
+        if let Some(version) = version {
+            machine.note_cli_version(version);
+        }
         let started = machine.started(now());
         emit(&self.events, started.events, started.spans);
         let machine = Arc::new(Mutex::new(machine));

@@ -870,6 +870,10 @@ public enum ApiErrorHint: String, Codable, Sendable, Equatable, Hashable {
 	/// 今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、
 	/// チェックポイントへ戻している途中 など）。
 	case retryLater = "retry_later"
+	/// 戻し方のない戻せない判断（[`crate::AttentionItem::lacks_rollback`]）なので、進める答え（選択肢を
+	/// 選ぶこと）は受け付けない（#268③）。取り下げる（dismiss）と、戻し方を付けて聞き直すよう
+	/// エージェントに返す。
+	case rollbackNeeded = "rollback_needed"
 }
 
 /// 失敗の応答。

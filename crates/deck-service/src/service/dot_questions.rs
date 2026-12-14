@@ -396,6 +396,14 @@ pub(super) fn parse_ask(input: &Value, now: Timestamp) -> Result<Ask, ApiError> 
         args.rollback_until_minutes,
         now,
     )?;
+    // 戻せない判断を、期限で推す案に進めて通さない（#268③）。期限で閉じたいなら hold か cancel にする。
+    if on_timeout == TimeoutDefault::Proceed
+        && reversal.as_ref().is_some_and(ReversalPlan::is_irreversible)
+    {
+        return Err(invalid(
+            "戻せない判断（reversibility: irreversible、reversible: false）に on_timeout: proceed は付けられない。期限に答えがなければ hold（待つ）か cancel（やめる）にする",
+        ));
+    }
     Ok(Ask {
         question,
         options,
@@ -677,6 +685,9 @@ impl Service {
             Some(AttentionAnswer::Dismiss(_)) | None => match item.resolution {
                 Some(AttentionResolution::Expired) => {
                     super::attention_timeout::TIMEOUT_CANCEL_REASON.into()
+                }
+                _ if super::attention_timeout::refuses_proceeding(item) => {
+                    super::attention_timeout::ROLLBACK_REASK.into()
                 }
                 _ => "利用者は答えずに閉じました。必要なら、会話で改めて聞いてください。".into(),
             },

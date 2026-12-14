@@ -346,4 +346,9 @@ pub trait CliLauncher: Send + Sync {
     fn executor(&self) -> &dyn crate::Executor;
     fn launch(&self, spec: &LaunchSpec)
     -> Result<CliChild<Self::Writer, Self::Reader>, AgentError>;
+    /// `spec` を起動する実行役の CLI の版（#225 の③）。分からなければ `None`（起動は止めない）。
+    /// 別の起動役を包むものは、中身の `cli_version()` をそのまま返す。
+    fn cli_version(&self, _spec: &LaunchSpec) -> Option<String> {
+        None
+    }
 }
