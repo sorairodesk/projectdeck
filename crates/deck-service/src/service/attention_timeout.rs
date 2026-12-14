@@ -259,6 +259,8 @@ fn remind_window(item: &AttentionItem) -> Option<(Timestamp, Timestamp)> {
         || merge_queue::is_promote(&item.id)
         // 判断の答え合わせ（#216）は答えなくても困らないので、取り下げの前に知らせない。
         || calibration::is_calibration(&item.id)
+        // 整合性の監査（#242 の③）も同じ。
+        || super::integrity_watch::is_integrity_ask(&item.id)
     {
         return None;
     }

@@ -70,6 +70,7 @@ pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for
 mod export;
 mod fix_loop;
 mod ideas;
+mod integrity_watch;
 mod lane_drift;
 mod mcp_servers;
 mod merge_queue;
@@ -231,6 +232,8 @@ pub struct Service {
     lane_drift: Mutex<lane_drift::LaneDrift>,
     /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
     calibration: Mutex<calibration::Calibration>,
+    /// 週に1回の整合性の監査の覚え（`integrity_watch.rs`、#242 の③）。
+    integrity_watch: Mutex<integrity_watch::IntegrityWatch>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -761,6 +764,10 @@ impl Service {
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
             calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
+            integrity_watch: Mutex::new(integrity_watch::IntegrityWatch::open(
+                &deps.dots.dir,
+                data_dir.join("deck.sqlite3"),
+            )),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,
@@ -1602,6 +1609,7 @@ const EDITS_MAX_CHARS: usize = 4000;
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
     check_edits(item, answer)?;
     calibration::check_calibration_answer(item, answer)?;
+    integrity_watch::check_integrity_answer(item, answer)?;
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),
