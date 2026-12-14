@@ -793,6 +793,7 @@ impl Machine {
             resolution: None,
             risk: Some(risk),
             by_policy: (action != TierAction::Ask).then_some(true),
+            reversal: None,
             display: None,
         }));
         // 設定で聞かないと決めた段階は、その場で答えて閉じる。開いて閉じた記録は残す（監査と集計のため）。
