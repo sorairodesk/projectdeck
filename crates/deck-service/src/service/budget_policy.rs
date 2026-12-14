@@ -33,14 +33,16 @@ use super::*;
 pub(crate) const POLICY_FILE: &str = "budget-policy.json";
 /// 「今回だけ」「24時間外す」の答えを残すファイル（`<data_dir>` の下）。
 pub(crate) const OVERRIDES_FILE: &str = "budget-overrides.json";
-/// 予算の判断待ちの ID の頭。
+/// 止めたときの判断待ちの ID の頭。
 pub(crate) const BUDGET_PREFIX: &str = "budget:";
+/// 知らせるだけの判断待ちの ID の頭（止めたときのものと重ならないように分ける）。
+const NOTE_PREFIX: &str = "budget-note:";
 
-/// 企画のない作業の、判断待ちと「外す」の企画の名前。
-const ALL_PROJECTS: &str = "all";
+/// 企画のない作業の、判断待ちと「外す」の企画の名前（企画の ID には使えない形にする）。
+const ALL_PROJECTS: &str = "-all";
 /// 決まりに下げる順がないときの順。`haiku` は書いたときだけにする。
 const DEFAULT_ORDER: [&str; 2] = ["opus", "sonnet"];
-/// 「外す」の長さ（24時間）。
+/// 「外す」の長さと、「今回だけ」を使わずに置いておける長さ（24時間）。
 const SKIP_SECS: i64 = 24 * 60 * 60;
 /// 7日の費用を数える長さ（台帳の既定と同じ）。
 const DAY_SECS: i64 = 24 * 60 * 60;
@@ -100,7 +102,7 @@ pub(crate) enum Measure {
 /// 確かめた決まり1つ。
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Rule {
-    /// 決まりの印（英数字と `-`・`_`）。
+    /// 決まりの印（企画の ID と同じ形：英数字と `-`・`_`・`.`、頭は英数字か `_`）。
     pub id: String,
     /// 省くと全部の企画。
     pub project: Option<ProjectId>,
@@ -113,12 +115,10 @@ pub(crate) struct Rule {
     pub order: Vec<String>,
 }
 
-/// 決まりの印と企画の名前に使ってよい文字か（判断待ちの ID と URL の道のりにそのまま置く）。
+/// 決まりの印と企画の名前に使ってよい形か（判断待ちの ID と URL の道のりにそのまま置く）。企画の ID と
+/// 同じ決まり（`:` と `/` を含まず、頭が `-` でない）。
 fn plain_name(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    deck_api::is_plain_id(text)
 }
 
 /// ファイルの中身を読んで確かめる。どこか1つでもおかしければ、全体を使わない（理由を返す）。
@@ -129,7 +129,7 @@ pub(crate) fn parse_policy(text: &str) -> Result<Vec<Rule>, String> {
         let at = index + 1;
         if !plain_name(&rule.id) {
             return Err(format!(
-                "{at} 番目の決まりの id は英数字と - _ . だけにする"
+                "{at} 番目の決まりの id は英数字と - _ . だけにする（頭は英数字か _）"
             ));
         }
         if rules.iter().any(|r: &Rule| r.id == rule.id) {
@@ -224,11 +224,13 @@ struct Skip {
     until: Timestamp,
 }
 
-/// 「今回だけ」1つ。次の1回の開始で使い切る。
+/// 「今回だけ」1つ。次の1回の開始で使い切る。答えてから24時間使わなければ捨てる（何日も後に同じ決まり
+/// に届いたとき、黙って通さない）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Once {
     project: String,
     rule: String,
+    until: Timestamp,
 }
 
 /// `budget-overrides.json` の中身。
@@ -256,9 +258,10 @@ impl Overrides {
         }
     }
 
-    /// 期限の過ぎた「外す」を捨てて書く。
+    /// 期限の過ぎた「外す」と「今回だけ」を捨てて書く。
     fn write(mut self, dir: &Path, now: Timestamp) {
         self.skips.retain(|skip| skip.until > now);
+        self.once.retain(|once| once.until > now);
         let path = dir.join(OVERRIDES_FILE);
         let result = serde_json::to_string_pretty(&self)
             .map_err(io::Error::other)
@@ -278,6 +281,12 @@ impl Overrides {
             .iter()
             .any(|skip| skip.project == project && skip.rule == rule && skip.until > now)
     }
+
+    fn has_once(&self, project: &str, rule: &str, now: Timestamp) -> bool {
+        self.once
+            .iter()
+            .any(|once| once.project == project && once.rule == rule && once.until > now)
+    }
 }
 
 /// 当たった決まりと、測った値。
@@ -289,7 +298,7 @@ struct Hit<'a> {
     reading: String,
 }
 
-/// 判断待ちの ID。
+/// 止めたときの判断待ちの ID。
 fn ask_id(project: &str, rule: &str, period: Timestamp) -> AttentionId {
     AttentionId(format!(
         "{BUDGET_PREFIX}{project}:{rule}:{:x}",
@@ -297,7 +306,21 @@ fn ask_id(project: &str, rule: &str, period: Timestamp) -> AttentionId {
     ))
 }
 
-/// 予算の判断待ちか。
+/// 知らせるだけの判断待ちの ID の頭（期間の前まで、`:` で終わる）。
+fn note_head(project: &str, rule: &str) -> String {
+    format!("{NOTE_PREFIX}{project}:{rule}:")
+}
+
+/// 知らせるだけの判断待ちの ID。
+fn note_id(project: &str, rule: &str, period: Timestamp) -> AttentionId {
+    AttentionId(format!(
+        "{}{:x}",
+        note_head(project, rule),
+        period.unix_secs()
+    ))
+}
+
+/// 止めたときの判断待ち（答えを受け取るもの）か。
 pub(crate) fn is_budget_ask(id: &AttentionId) -> bool {
     id.0.starts_with(BUDGET_PREFIX)
 }
@@ -312,14 +335,22 @@ fn ask_parts(id: &AttentionId) -> Option<(&str, &str)> {
     Some((project, rule))
 }
 
+/// 予算で開始を断ったときの理由の頭。自動の開始はこれで見分け、結果を残さずに次の回にもう一度見る。
+const REFUSAL_HEAD: &str = "予算の決まりに届いたので、新しい作業セッションを始めない：";
+
+/// 予算の決まりで開始を断ったときの理由か。
+pub(crate) fn is_budget_refusal(message: &str) -> bool {
+    message.starts_with(REFUSAL_HEAD)
+}
+
 /// 100万分の1ドルを「$12.30」にする。
 fn usd(micro: i64) -> String {
     let cents = (micro.max(0) + 5_000) / 10_000;
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
-/// 5時間の枠の見込みが、上限の目安の何%か。いまのブロックの見込みと終わったブロックの最大が
-/// そろっていなければ `None`。
+/// 5時間の枠の見込みが、上限の目安の何%か（と、いまのブロックの始まり）。いまのブロックの見込みと
+/// 終わったブロックの最大がそろっていなければ `None`。
 pub(crate) fn five_hour_percent(usage: &ClaudeUsage) -> Option<(i64, Timestamp)> {
     let current = usage.current.as_ref()?;
     let projected = current.projected_tokens?;
@@ -327,12 +358,28 @@ pub(crate) fn five_hour_percent(usage: &ClaudeUsage) -> Option<(i64, Timestamp)>
     Some((projected.saturating_mul(100) / limit, current.started_at))
 }
 
+/// 使う「今回だけ」。起動が済んでから [`Service::use_budget_once`] で消す。
+pub(super) struct OnceUse {
+    dir: PathBuf,
+    project: String,
+    rule: String,
+}
+
 /// 開始の前に決めたこと。
 pub(super) enum Gate {
-    /// このモデルで始める。
-    Start(String),
+    /// このモデルで始める。`once` があれば、始められたら使い切る。
+    Start {
+        model: String,
+        once: Option<OnceUse>,
+    },
     /// 始めない（断る理由）。
     Refuse(String),
+}
+
+impl Gate {
+    fn start(model: String) -> Self {
+        Self::Start { model, once: None }
+    }
 }
 
 impl Service {
@@ -344,7 +391,7 @@ impl Service {
 
     /// 新しく始める作業セッションの前に、予算の決まりを見る（決まりはモジュールの説明）。`model` と
     /// `source` は決まったモデルと、それを決めた層。`runtime` のロックを持ったまま、`inner` を持たずに
-    /// 呼ぶ。
+    /// 呼ぶ。作業フォルダを用意する前に呼ぶ（止めるときに用意しない）。
     pub(super) fn budget_gate(
         &self,
         role: SessionRole,
@@ -353,20 +400,20 @@ impl Service {
         source: ModelSource,
     ) -> Result<Gate, ApiError> {
         if role != SessionRole::Work {
-            return Ok(Gate::Start(model));
+            return Ok(Gate::start(model));
         }
         let Some(dir) = self.budget_dir() else {
-            return Ok(Gate::Start(model));
+            return Ok(Gate::start(model));
         };
         let rules = match read_policy(&dir) {
             Ok(Some(rules)) => rules,
-            Ok(None) => return Ok(Gate::Start(model)),
+            Ok(None) => return Ok(Gate::start(model)),
             Err(reason) => {
                 eprintln!(
                     "deck-service: 予算の決まり {} を読めないので使わない: {reason}",
                     dir.join(POLICY_FILE).display()
                 );
-                return Ok(Gate::Start(model));
+                return Ok(Gate::start(model));
             }
         };
         let state = lock(&self.inner).store.state()?;
@@ -379,72 +426,87 @@ impl Service {
             .map_or(ALL_PROJECTS, |project| project.0.as_str())
             .to_string();
         let now = self.clock.now();
-        let mut overrides = Overrides::read(&dir);
-        let Some(hit) = self.first_hit(
-            &rules,
-            project.as_ref(),
-            &model,
-            &project_name,
-            &overrides,
+        let overrides = Overrides::read(&dir);
+        let scope = Scope {
+            project: project.as_ref(),
+            project_name: &project_name,
+            model: &model,
+            overrides: &overrides,
             now,
-        )?
-        else {
-            return Ok(Gate::Start(model));
+        };
+        let Some(hit) = self.first_hit(&rules, &scope, &state) else {
+            return Ok(Gate::start(model));
         };
         let rule = hit.rule;
-        let id = ask_id(&project_name, &rule.id, hit.period);
+        // 起動の要求（と fork の元）で決まったモデルは下げない。
         let fixed = matches!(source, ModelSource::Request | ModelSource::Parent);
         match rule.action {
             Action::Warn => {
-                let what = "知らせるだけで、そのまま始めた";
-                self.open_budget_notice(&id, &project_name, &hit, &model, what, now)?;
-                Ok(Gate::Start(model))
+                self.open_budget_note(&project_name, &hit, now)?;
+                Ok(Gate::start(model))
             }
-            Action::Downgrade if fixed => {
-                let what = format!(
-                    "始めるときの要求で選んだモデル {model} なので、下げずにそのまま始めた"
+            Action::Downgrade => {
+                self.open_budget_note(&project_name, &hit, now)?;
+                let next = (!fixed).then(|| next_model(&rule.order, &model)).flatten();
+                match next {
+                    Some(next) => {
+                        eprintln!(
+                            "deck-service: 予算の決まり {} で {model} から {next} へ（企画 {project_name}）",
+                            rule.id
+                        );
+                        Ok(Gate::start(next))
+                    }
+                    None => {
+                        eprintln!(
+                            "deck-service: 予算の決まり {} に届いたが、{model} は{}ので下げない（企画 {project_name}）",
+                            rule.id,
+                            if fixed {
+                                "始めるときの要求か fork の元で決まった"
+                            } else {
+                                "下げる順の最後か順にない"
+                            }
+                        );
+                        Ok(Gate::start(model))
+                    }
+                }
+            }
+            Action::Stop if overrides.has_once(&project_name, &rule.id, now) => {
+                eprintln!(
+                    "deck-service: 予算の決まり {} に届いているが、「今回だけ」の答えで1回始める（企画 {project_name}）",
+                    rule.id
                 );
-                self.open_budget_notice(&id, &project_name, &hit, &model, &what, now)?;
-                Ok(Gate::Start(model))
+                Ok(Gate::Start {
+                    model,
+                    once: Some(OnceUse {
+                        dir,
+                        project: project_name,
+                        rule: rule.id.clone(),
+                    }),
+                })
             }
-            Action::Downgrade => match next_model(&rule.order, &model) {
-                Some(next) => {
-                    eprintln!(
-                        "deck-service: 予算の決まり {} で {model} から {next} へ（企画 {project_name}）",
-                        rule.id
-                    );
-                    let what = format!("新しい作業セッションを {model} から {next} に下げて始めた");
-                    self.open_budget_notice(&id, &project_name, &hit, &model, &what, now)?;
-                    Ok(Gate::Start(next))
-                }
-                None => {
-                    let what =
-                        format!("{model} は下げる順の最後か順にないので、下げずにそのまま始めた");
-                    self.open_budget_notice(&id, &project_name, &hit, &model, &what, now)?;
-                    Ok(Gate::Start(model))
-                }
-            },
             Action::Stop => {
-                let once = overrides
-                    .once
-                    .iter()
-                    .position(|once| once.project == project_name && once.rule == rule.id);
-                if let Some(at) = once {
-                    overrides.once.remove(at);
-                    overrides.write(&dir, now);
-                    eprintln!(
-                        "deck-service: 予算の決まり {} に届いているが、「今回だけ」の答えで1回始める（企画 {project_name}）",
-                        rule.id
-                    );
-                    return Ok(Gate::Start(model));
-                }
+                let id = ask_id(&project_name, &rule.id, hit.period);
                 self.open_budget_stop(&id, &project_name, &hit, now)?;
                 Ok(Gate::Refuse(format!(
-                    "予算の決まり {} に届いたので、新しい作業セッションを始めない（{}）。判断待ちで\
-                     「今回の1回だけ始める」か「24時間外す」を選ぶと始められる",
+                    "{REFUSAL_HEAD}{}（{}）。判断待ちで「今回の1回だけ始める」か「24時間外す」を\
+                     選ぶと始められる",
                     rule.id, hit.reading
                 )))
             }
+        }
+    }
+
+    /// 起動が済んだので、使った「今回だけ」を消す。
+    pub(super) fn use_budget_once(&self, once: OnceUse) {
+        let now = self.clock.now();
+        let mut overrides = Overrides::read(&once.dir);
+        if let Some(at) = overrides
+            .once
+            .iter()
+            .position(|o| o.project == once.project && o.rule == once.rule)
+        {
+            overrides.once.remove(at);
+            overrides.write(&once.dir, now);
         }
     }
 
@@ -452,54 +514,43 @@ impl Service {
     fn first_hit<'a>(
         &self,
         rules: &'a [Rule],
-        project: Option<&ProjectId>,
-        model: &str,
-        project_name: &str,
-        overrides: &Overrides,
-        now: Timestamp,
-    ) -> Result<Option<Hit<'a>>, ApiError> {
+        scope: &Scope<'_>,
+        state: &StoredState,
+    ) -> Option<Hit<'a>> {
         // 測るのは要るときに1回だけ。
         let mut five_hour: Option<Option<(i64, Timestamp)>> = None;
-        let mut week: Option<CostLedger> = None;
-        for rule in rules {
-            if rule.project.as_ref().is_some_and(|p| Some(p) != project)
-                || rule
-                    .model
-                    .as_deref()
-                    .is_some_and(|family| !model_matches(model, family))
-                || overrides.skipped(project_name, &rule.id, now)
-            {
-                continue;
-            }
+        let mut week: Option<Option<CostLedger>> = None;
+        for rule in rules.iter().filter(|rule| scope.covers(rule)) {
             match rule.measure {
                 Measure::FiveHourPercent(limit) => {
-                    let reading = *five_hour.get_or_insert_with(|| {
-                        self.host_status()
-                            .ok()
-                            .and_then(|status| status.claude_usage)
-                            .as_ref()
-                            .and_then(five_hour_percent)
-                    });
+                    let reading = *five_hour.get_or_insert_with(|| self.five_hour_reading(state));
                     if let Some((percent, period)) = reading
                         && percent >= i64::from(limit)
                     {
-                        return Ok(Some(Hit {
+                        return Some(Hit {
                             rule,
                             period,
                             reading: format!(
                                 "5時間の枠の見込みが上限の目安の {percent}%（決まりは {limit}%）"
                             ),
-                        }));
+                        });
                     }
                 }
                 Measure::WeekCost(limit) => {
-                    if week.is_none() {
-                        week = Some(self.cost_ledger(CostLedgerQuery {
+                    let ledger = week.get_or_insert_with(|| {
+                        self.cost_ledger(CostLedgerQuery {
                             since: None,
                             until: None,
-                        })?);
-                    }
-                    let Some(ledger) = &week else {
+                        })
+                        .map_err(|error| {
+                            eprintln!(
+                                "deck-service: 予算の決まりで費用の台帳を数えられない: {}",
+                                error.message
+                            );
+                        })
+                        .ok()
+                    });
+                    let Some(ledger) = ledger else {
                         continue;
                     };
                     let spent = match &rule.project {
@@ -512,6 +563,7 @@ impl Service {
                             .sum(),
                     };
                     if spent >= limit {
+                        let now = scope.now;
                         let day = now.unix_secs().div_euclid(DAY_SECS) * DAY_SECS;
                         let period = Timestamp::from_unix_secs(day).unwrap_or(now);
                         let whose = if rule.project.is_some() {
@@ -519,7 +571,7 @@ impl Service {
                         } else {
                             "全部の企画の"
                         };
-                        return Ok(Some(Hit {
+                        return Some(Hit {
                             rule,
                             period,
                             reading: format!(
@@ -527,47 +579,79 @@ impl Service {
                                 usd(spent),
                                 usd(limit)
                             ),
-                        }));
+                        });
                     }
                 }
             }
         }
-        Ok(None)
+        None
+    }
+
+    /// 5時間の枠を読む（CPU やプロセスは測らない）。稼働状況を測るものを決めていなければ読まない。
+    fn five_hour_reading(&self, state: &StoredState) -> Option<(i64, Timestamp)> {
+        let monitor = self.host_monitor.get()?;
+        let host = self.devices.service_host().clone();
+        let sessions =
+            crate::host_status::SessionInfo::collect(&state.sessions, &state.bindings, &host);
+        monitor
+            .claude_usage(self.clock.now(), &sessions)
+            .as_ref()
+            .and_then(five_hour_percent)
     }
 
     /// その ID の判断待ちがもうあるか（開いていても閉じていても）。
-    fn budget_ask_exists(&self, id: &AttentionId) -> bool {
+    fn budget_item_exists(&self, id: &AttentionId) -> bool {
         lock(&self.inner).store.attention(id).is_ok()
     }
 
-    /// 知らせるだけの判断待ちを、決まりと期間ごとに1つ出す。
-    fn open_budget_notice(
+    /// 知らせるだけの判断待ちを、決まりと期間ごとに1つ出す。同じ企画と決まりの前の期間のものが開いて
+    /// いれば、失効させて差し替える。文面は、この期間に始める作業すべてに当てはまる書き方にする（最初の
+    /// 1回の結果だけを伝えない）。
+    fn open_budget_note(
         &self,
-        id: &AttentionId,
         project: &str,
         hit: &Hit<'_>,
-        model: &str,
-        what: &str,
         now: Timestamp,
     ) -> Result<(), ApiError> {
-        if self.budget_ask_exists(id) {
+        let rule = hit.rule;
+        let id = note_id(project, &rule.id, hit.period);
+        if self.budget_item_exists(&id) {
             return Ok(());
         }
+        let what = match rule.action {
+            Action::Warn => {
+                "新しく始める作業セッションは、そのまま始めます（知らせるだけ）。".to_string()
+            }
+            _ => format!(
+                "この期間、新しく始める作業セッションのモデルは、下げる順（{}）で1つ下げて始めます。\
+                 始めるときの要求で選んだモデルと fork の元のモデルは下げません。",
+                rule.order.join(" → ")
+            ),
+        };
         let ask = format!(
-            "予算の決まり {}（企画 {project}）に届いた：{}。{what}（決まったモデルは {model}）。\
-             この期間のあいだは、同じ決まりではもう知らせない。決まりを変えるときは {POLICY_FILE} を直す。",
-            hit.rule.id, hit.reading
+            "予算の決まり {}（企画 {project}）に届きました：{}。{what}動いているセッションと統括の dot は\
+             そのままです。この期間のあいだ、同じ決まりではもう知らせません。決まりを変えるときは \
+             {POLICY_FILE} を直します。",
+            rule.id, hit.reading
         );
-        let item = budget_item(
-            id.clone(),
-            AttentionKind::Blocked,
-            ask,
-            Vec::new(),
-            None,
-            now,
-        );
+        let head = note_head(project, &rule.id);
         let mut inner = lock(&self.inner);
-        self.record(&mut inner, now, DeckEvent::AttentionOpened(item))?;
+        let open: Vec<AttentionId> = inner
+            .store
+            .state()?
+            .open_attention
+            .into_iter()
+            .filter(|item| item.id.0.starts_with(&head))
+            .map(|item| item.id)
+            .collect();
+        let mut events: Vec<DeckEvent> = open
+            .iter()
+            .map(|id| attention_timeout::superseded(id, now))
+            .collect();
+        let mut item = budget_item(id, AttentionKind::Blocked, ask, Vec::new(), None, now);
+        item.replaces = open.last().cloned();
+        events.push(DeckEvent::AttentionOpened(item));
+        self.record_all(&mut inner, now, events)?;
         Ok(())
     }
 
@@ -579,13 +663,14 @@ impl Service {
         hit: &Hit<'_>,
         now: Timestamp,
     ) -> Result<(), ApiError> {
-        if self.budget_ask_exists(id) {
+        if self.budget_item_exists(id) {
             return Ok(());
         }
         let ask = format!(
             "予算の決まり {}（企画 {project}）に届いたので、新しい作業セッションを始めずに止めています\
              （{}）。動いているセッションと統括の dot はそのままです。「今回の1回だけ始める」は、次に\
-             始める1回だけ通します。「24時間外す」は、この企画でこの決まりを24時間見ません。",
+             始める1回だけ通します（24時間のうちに使わなければ消えます）。「24時間外す」は、この企画で\
+             この決まりを24時間見ません。",
             hit.rule.id, hit.reading
         );
         let options = vec![KEEP_OPTION.into(), ONCE_OPTION.into(), SKIP_OPTION.into()];
@@ -619,24 +704,22 @@ impl Service {
             return;
         };
         let now = self.clock.now();
+        let Some(until) = Timestamp::from_unix_secs(now.unix_secs() + SKIP_SECS) else {
+            return;
+        };
         let mut overrides = Overrides::read(&dir);
         match choice.indexes.as_slice() {
             [1] => {
-                if !overrides
+                overrides
                     .once
-                    .iter()
-                    .any(|once| once.project == project && once.rule == rule)
-                {
-                    overrides.once.push(Once {
-                        project: project.into(),
-                        rule: rule.into(),
-                    });
-                }
+                    .retain(|once| !(once.project == project && once.rule == rule));
+                overrides.once.push(Once {
+                    project: project.into(),
+                    rule: rule.into(),
+                    until,
+                });
             }
             [2] => {
-                let Some(until) = Timestamp::from_unix_secs(now.unix_secs() + SKIP_SECS) else {
-                    return;
-                };
                 overrides
                     .skips
                     .retain(|skip| !(skip.project == project && skip.rule == rule));
@@ -653,6 +736,31 @@ impl Service {
             "deck-service: 予算の決まり {rule}（企画 {project}）への答えを残した（{}）",
             item.id.0
         );
+    }
+}
+
+/// 決まりを当てるかを決める、始めようとしている作業の範囲。
+struct Scope<'a> {
+    project: Option<&'a ProjectId>,
+    project_name: &'a str,
+    model: &'a str,
+    overrides: &'a Overrides,
+    now: Timestamp,
+}
+
+impl Scope<'_> {
+    /// 決まりの範囲に入り、「外す」答えもないか。
+    fn covers(&self, rule: &Rule) -> bool {
+        rule.project
+            .as_ref()
+            .is_none_or(|p| Some(p) == self.project)
+            && rule
+                .model
+                .as_deref()
+                .is_none_or(|family| model_matches(self.model, family))
+            && !self
+                .overrides
+                .skipped(self.project_name, &rule.id, self.now)
     }
 }
 
@@ -733,6 +841,7 @@ mod tests {
             r#"{"rules":[{"id":"a","five_hour_percent":0,"action":"warn"}]}"#,
             r#"{"rules":[{"id":"a","week_cost_usd":-1,"action":"warn"}]}"#,
             r#"{"rules":[{"id":"a:b","five_hour_percent":80,"action":"warn"}]}"#,
+            r#"{"rules":[{"id":"-a","five_hour_percent":80,"action":"warn"}]}"#,
             r#"{"rules":[{"id":"a","project":"x/y","five_hour_percent":80,"action":"warn"}]}"#,
             r#"{"rules":[{"id":"a","five_hour_percent":80,"action":"pause"}]}"#,
             r#"{"rules":[{"id":"a","five_hour_percent":80,"action":"warn","extra":1}]}"#,
@@ -767,6 +876,10 @@ mod tests {
         assert_eq!(id.0, "budget:deck:five-80:10");
         assert!(is_budget_ask(&id));
         assert_eq!(ask_parts(&id), Some(("deck", "five-80")));
+        let note = note_id("deck", "five-80", at(0x10));
+        assert_eq!(note.0, "budget-note:deck:five-80:10");
+        assert!(!is_budget_ask(&note));
+        assert!(!plain_name(ALL_PROJECTS), "企画の ID と重ならない");
     }
 
     #[test]
@@ -821,13 +934,19 @@ mod tests {
                     until: at(300),
                 },
             ],
-            once: Vec::new(),
+            once: vec![Once {
+                project: "p".into(),
+                rule: "a".into(),
+                until: at(150),
+            }],
         };
+        assert!(!overrides.has_once("p", "a", at(200)));
         assert!(!overrides.skipped("p", "a", at(200)));
         assert!(overrides.skipped("p", "b", at(200)));
         overrides.write(dir.path(), at(200));
         let read = Overrides::read(dir.path());
         assert_eq!(read.skips.len(), 1);
         assert_eq!(read.skips[0].rule, "b");
+        assert!(read.once.is_empty());
     }
 }

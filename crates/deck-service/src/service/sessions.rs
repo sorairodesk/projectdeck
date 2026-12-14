@@ -645,22 +645,7 @@ impl Service {
             }
             _ => (None, None),
         };
-        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
-            Some((remote, device)) => {
-                (remote.workspaces)(role, primary, hint).map_err(|reason| {
-                    conflict(format!(
-                        "{} に作業フォルダを用意できない: {reason}",
-                        device.name
-                    ))
-                })?
-            }
-            None => (self.workspaces)(role, primary, hint)
-                .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
-        };
-        let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
-        spec.permission_mode = self.permission_mode_for(role);
-        spec.risk_policy = self.risk_policy_for(role);
-        spec.remote = run.and_then(DeviceSettings::remote_host);
+        let remote = run.and_then(DeviceSettings::remote_host);
         let (project, track_model) = {
             let state = lock(&self.inner).store.state()?;
             let project = project_of(primary, &state.tracks)
@@ -701,7 +686,7 @@ impl Service {
             (project, track_model)
         };
         // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
-        let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+        let harness = self.work_harness(role, remote.is_some(), &targets)?;
         let defaults = harness.as_ref().map(|h| &h.harness);
         // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
         let (model, source) = [
@@ -717,16 +702,38 @@ impl Service {
         .find_map(|(model, source)| model.map(|model| (model, source)))
         .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
         // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
-        let model = match self.budget_gate(role, &targets, model, source)? {
-            super::budget_policy::Gate::Start(model) => model,
+        // 止めるときは作業フォルダを用意しない。
+        let (model, once) = match self.budget_gate(role, &targets, model, source)? {
+            super::budget_policy::Gate::Start { model, once } => (model, once),
             super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
         };
+        let cwd = match data.and_then(|device| device.remote.as_ref().zip(Some(device))) {
+            Some((remote, device)) => {
+                (remote.workspaces)(role, primary, hint).map_err(|reason| {
+                    conflict(format!(
+                        "{} に作業フォルダを用意できない: {reason}",
+                        device.name
+                    ))
+                })?
+            }
+            None => (self.workspaces)(role, primary, hint)
+                .map_err(|reason| conflict(format!("作業フォルダを用意できない: {reason}")))?,
+        };
+        let mut spec = launch_spec(role, cwd, StartFrom::New, prompt);
+        spec.permission_mode = self.permission_mode_for(role);
+        spec.risk_policy = self.risk_policy_for(role);
+        spec.remote = remote;
         spec.model = Some(model);
         spec.effort = own
             .effort
             .or(project.effort)
             .or_else(|| defaults.and_then(|h| h.work_effort));
-        self.launch(runtime, spec, targets, own, harness, Some(source))
+        let response = self.launch(runtime, spec, targets, own, harness, Some(source))?;
+        // 「今回だけ」は、始められてから使い切る。
+        if let Some(once) = once {
+            self.use_budget_once(once);
+        }
+        Ok(response)
     }
 
     pub fn fork_session(
@@ -796,8 +803,8 @@ impl Service {
             .find_map(|(model, source)| model.map(|model| (model, source)))
             .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
             // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
-            let model = match self.budget_gate(role, &targets, model, source)? {
-                super::budget_policy::Gate::Start(model) => model,
+            let (model, once) = match self.budget_gate(role, &targets, model, source)? {
+                super::budget_policy::Gate::Start { model, once } => (model, once),
                 super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
             };
             spec.model = Some(model);
@@ -809,6 +816,9 @@ impl Service {
             spec.prior_usage = parent.usage;
             let response =
                 self.launch(runtime.as_mut(), spec, targets, own, harness, Some(source))?;
+            if let Some(once) = once {
+                self.use_budget_once(once);
+            }
             Ok((response, Vec::new()))
         })?;
         Ok(response)

@@ -55,12 +55,22 @@ fn policy(h: &Harness, json: &str) {
     std::fs::write(h.home.path().join("budget-policy.json"), json).unwrap();
 }
 
+/// 止めたときの判断待ち（答えを受け取るもの）。
 async fn budget_items(h: &Harness) -> Vec<AttentionItem> {
+    items_with(h, "budget:").await
+}
+
+/// 知らせるだけの判断待ち。
+async fn budget_notes(h: &Harness) -> Vec<AttentionItem> {
+    items_with(h, "budget-note:").await
+}
+
+async fn items_with(h: &Harness, head: &str) -> Vec<AttentionItem> {
     h.state()
         .await
         .attention
         .into_iter()
-        .filter(|item| item.id.0.starts_with("budget:"))
+        .filter(|item| item.id.0.starts_with(head))
         .collect()
 }
 
@@ -105,6 +115,7 @@ async fn without_a_policy_file_nothing_changes() {
     let _: SessionResponse = read(start_work(&h, None, "w1").await).await;
     assert_eq!(last_model(&h).as_deref(), Some("opus"));
     assert!(budget_items(&h).await.is_empty());
+    assert!(budget_notes(&h).await.is_empty());
 }
 
 #[tokio::test]
@@ -132,16 +143,81 @@ async fn the_five_hour_projection_downgrades_new_work_and_tells_once() {
     let _: SessionResponse = read(start_work(&h, None, "w2").await).await;
     assert_eq!(last_model(&h).as_deref(), Some("sonnet"));
 
-    // 知らせるだけの判断待ちは、決まりと期間ごとに1つ。
-    let items = budget_items(&h).await;
-    assert_eq!(items.len(), 1, "{items:?}");
-    assert!(items[0].id.0.starts_with("budget:p:five:"));
-    assert!(items[0].options.is_empty());
-    assert!(
-        items[0].ask.contains("opus から sonnet"),
-        "{}",
-        items[0].ask
+    // 知らせるだけの判断待ちは、決まりと期間ごとに1つ。文面は最初の1回の結果によらない。
+    let notes = budget_notes(&h).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].id.0.starts_with("budget-note:p:five:"));
+    assert!(notes[0].options.is_empty());
+    assert!(notes[0].ask.contains("1つ下げて"), "{}", notes[0].ask);
+    assert!(budget_items(&h).await.is_empty(), "止めてはいない");
+}
+
+#[tokio::test]
+async fn warn_only_tells_and_starts_as_is() {
+    let h = harness();
+    busy_five_hours(&h);
+    policy(
+        &h,
+        r#"{"rules":[{"id":"five","five_hour_percent":80,"action":"warn"}]}"#,
     );
+    h.set(project_target(), Some("opus"), None, "s1").await;
+    let _: SessionResponse = read(start_work(&h, None, "w1").await).await;
+    assert_eq!(last_model(&h).as_deref(), Some("opus"));
+    let notes = budget_notes(&h).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].ask.contains("そのまま始めます"),
+        "{}",
+        notes[0].ask
+    );
+}
+
+#[tokio::test]
+async fn rules_are_read_top_down_within_their_project_and_model() {
+    let h = harness();
+    busy_five_hours(&h);
+    // 1つ目は別の企画、2つ目は sonnet だけなので当たらず、3つ目で下げる。
+    policy(
+        &h,
+        r#"{"rules":[
+            {"id":"other","project":"q","five_hour_percent":80,"action":"stop"},
+            {"id":"sonnet-only","model":"sonnet","five_hour_percent":80,"action":"stop"},
+            {"id":"five","five_hour_percent":80,"action":"downgrade"},
+            {"id":"later","five_hour_percent":10,"action":"stop"}
+        ]}"#,
+    );
+    h.set(project_target(), Some("opus"), None, "s1").await;
+    let _: SessionResponse = read(start_work(&h, None, "w1").await).await;
+    assert_eq!(last_model(&h).as_deref(), Some("sonnet"));
+    let notes = budget_notes(&h).await;
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].id.0.starts_with("budget-note:p:five:"));
+    assert!(budget_items(&h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_fork_keeps_its_parents_model() {
+    let h = harness();
+    h.set(project_target(), Some("opus"), None, "s1").await;
+    let first = h.start(SessionRole::Work, "w1").await.session.id;
+    let state = h.state().await;
+    let mut known = state
+        .sessions
+        .iter()
+        .find(|s| s.id == first)
+        .unwrap()
+        .clone();
+    known.model = Some("opus".into());
+    known.cwd = Some(std::env::temp_dir().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(known)]);
+    busy_five_hours(&h);
+    policy(
+        &h,
+        r#"{"rules":[{"id":"five","five_hour_percent":80,"action":"downgrade"}]}"#,
+    );
+    let _ = h.fork(&first, "f1").await;
+    assert_eq!(last_model(&h).as_deref(), Some("opus"));
+    assert_eq!(budget_notes(&h).await.len(), 1);
 }
 
 #[tokio::test]
@@ -154,9 +230,13 @@ async fn a_model_chosen_in_the_request_is_not_downgraded() {
     );
     let _: SessionResponse = read(start_work(&h, Some("opus"), "w1").await).await;
     assert_eq!(last_model(&h).as_deref(), Some("opus"));
-    let items = budget_items(&h).await;
-    assert_eq!(items.len(), 1);
-    assert!(items[0].ask.contains("下げずに"), "{}", items[0].ask);
+    let notes = budget_notes(&h).await;
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].ask.contains("要求で選んだモデル"),
+        "{}",
+        notes[0].ask
+    );
 }
 
 #[tokio::test]
@@ -169,7 +249,7 @@ async fn the_dot_is_not_downgraded() {
     );
     h.say(MESSAGES, "今の状況は？", "d1").await;
     assert_eq!(last_model(&h).as_deref(), Some("opus"));
-    assert!(budget_items(&h).await.is_empty());
+    assert!(budget_notes(&h).await.is_empty());
 }
 
 /// 企画 p で $60 使った作業セッションを1つ残してから、7日で $50 の止める決まりを置く。
@@ -189,7 +269,7 @@ async fn stop_refuses_new_work_with_one_ask() {
     let before = h.launched().len();
     let refused = error(start_work(&h, None, "w1").await, ApiErrorKind::Conflict).await;
     assert!(
-        refused.message.contains("予算の決まり week"),
+        refused.message.contains("予算の決まり") && refused.message.contains("week"),
         "{}",
         refused.message
     );
@@ -215,8 +295,66 @@ async fn once_lets_exactly_one_start_through() {
     let ask = budget_items(&h).await.remove(0);
     let _: AttentionItem = read(answer(&h, &ask.id, choose(1), "a1").await).await;
 
+    let before = h.launched().len();
     let _: SessionResponse = read(start_work(&h, None, "w2").await).await;
+    assert_eq!(h.launched().len(), before + 1);
     let _ = error(start_work(&h, None, "w3").await, ApiErrorKind::Conflict).await;
+    assert_eq!(h.launched().len(), before + 1, "使い切ったら止める");
+}
+
+/// 自動で始める Track は、止められても結果を残さずに待ち、「今回だけ」の答えのあと次の回に始める。
+#[tokio::test]
+async fn an_auto_started_track_waits_and_starts_after_the_answer() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    let work: SessionResponse = read(start_work(&h, None, "spent").await).await;
+    h.emit(vec![finished(&work.session.id, 60.0)]);
+    policy(
+        &h,
+        r#"{"rules":[{"id":"week","week_cost_usd":50,"action":"stop"}]}"#,
+    );
+
+    let after = SetTrackAfterRequest {
+        after: vec![first.clone()],
+        auto_start: true,
+        prompt: None,
+        idempotency_key: key("a1"),
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{second}/after"), &after).await).await;
+    let link = link_request(TrackItem::Pr(item(7)), "l1");
+    let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
+    let mut merged = work_summary(1, Column::Todo);
+    merged.updated_at = Some(at(T0));
+    merged.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(merged)]);
+
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls, "止めたまま");
+    let state = h.state().await;
+    assert_eq!(card_of(&state, 2).track.auto_start.unwrap().started, None);
+    let asks = budget_items(&h).await;
+    assert_eq!(asks.len(), 1, "{asks:?}");
+
+    let _: AttentionItem = read(answer(&h, &asks[0].id, choose(1), "q1").await).await;
+    h.service.start_ready_tracks().unwrap();
+    let started: Vec<_> = h.runtime.calls().split_off(calls);
+    assert!(
+        matches!(started.as_slice(), [RuntimeCall::Start(_)]),
+        "{started:?}"
+    );
+    let state = h.state().await;
+    let result = card_of(&state, 2)
+        .track
+        .auto_start
+        .unwrap()
+        .started
+        .unwrap();
+    assert!(result.session.is_some());
 }
 
 #[tokio::test]
