@@ -51,7 +51,7 @@ Deck は Issue の作業ごとに worktree を作ります（`<worktree の置�
 
 ### ほかのツールのフックとの対応
 
-Worktrunk などにある名前のうち、Deck では次のものが同じ役を受け持ちます。`.deck/hooks.json` に書いても動かさず、作業用のセッションを起こすときにサービスのログに1行残します。
+Worktrunk などにある名前のうち、Deck では次のものが同じ役を受け持ちます。`.deck/hooks.json` に書いても動かさず、作業用のセッションを起こすときにサービスのログに1行残します。`deck-service --check` と起動のときの調べ（doctor）も、設定の `repos` の clone ごとに1行の注意を出します。
 
 | 名前 | Deck での受け持ち |
 |---|---|

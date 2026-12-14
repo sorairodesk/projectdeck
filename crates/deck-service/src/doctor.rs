@@ -156,7 +156,20 @@ pub fn examine(config: &FileConfig, config_path: &Path) -> Vec<Finding> {
             "api_token_file を使えない: {error}"
         )));
     }
+    check_hook_names(config, &mut findings);
     findings
+}
+
+/// 手元の clone の `.deck/hooks.json`（#94）に、Deck の知らない名前（`pre-merge` など）があれば、動かさない
+/// ことと Deck での受け持ちを1行ずつ注意する。
+fn check_hook_names(config: &FileConfig, findings: &mut Vec<Finding>) {
+    for (name, clone) in &config.repos {
+        if let Ok(Some(declared)) = crate::workspace::hooks::declared(clone) {
+            for line in crate::workspace::hooks::unknown_lines(&declared.hooks) {
+                findings.push(Finding::warn(format!("{name}: {line}")));
+            }
+        }
+    }
 }
 
 /// 設定と、ファイルシステムを読むもの（[`SystemFs`] か、試験用の差し替え）から調べる。
@@ -921,5 +934,24 @@ mod tests {
         // ないフォルダ（これから作る data_dir）は調べない。
         std::fs::remove_dir(&data).unwrap();
         assert_eq!(examine(&loaded, &config_path), []);
+    }
+    #[test]
+    fn unknown_hook_names_in_a_clone_are_one_warning_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let clone = dir.path().join("r");
+        std::fs::create_dir_all(clone.join(".deck")).unwrap();
+        std::fs::write(
+            clone.join(crate::workspace::hooks::HOOKS_FILE),
+            r#"{"setup": ["true"], "pre-merge": ["cargo test"]}"#,
+        )
+        .unwrap();
+        let loaded = config(serde_json::json!({ "repos": { "o/r": clone } }));
+        let findings: Vec<_> = examine(&loaded, &dir.path().join("c.json"))
+            .into_iter()
+            .filter(|f| f.message.contains("hooks.json"))
+            .collect();
+        assert_eq!(levels(&findings), [Level::Warn]);
+        assert!(findings[0].message.starts_with("o/r: "), "{}", findings[0]);
+        assert!(findings[0].message.contains("pre-merge") && findings[0].message.contains("CI"));
     }
 }
