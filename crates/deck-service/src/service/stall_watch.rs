@@ -200,6 +200,8 @@ pub(crate) struct Inputs<'a> {
     pub(crate) startable: &'a dyn Fn(&ProjectId) -> bool,
     /// 企画の dot の作業が多く、新しく始めるのを待っているか。
     pub(crate) busy: &'a dyn Fn(&ProjectId) -> bool,
+    /// 企画の開いている判断待ちが多く、新しい作業の始まりを止めているか（`todo_notice.rs`、#272②）。
+    pub(crate) held: &'a dyn Fn(&ProjectId) -> bool,
     /// セッションが最後に動いた（失敗で終わった）時刻。
     pub(crate) moved_at: &'a dyn Fn(&SessionId) -> Option<Timestamp>,
     /// クラウドで作業する印のある Track か（Deck のセッションでは動かない）。
@@ -360,7 +362,7 @@ impl StallWatch {
         let mut waiting: HashSet<&TrackId> = HashSet::new();
         for (project, list) in inputs.todo {
             waiting.extend(list.iter().map(|t| &t.id));
-            if (inputs.busy)(project) {
+            if (inputs.busy)(project) || (inputs.held)(project) {
                 // 待っているだけなので数えないが、前の止まりは解けたことにしない。
                 plan.held.extend(
                     list.iter()
@@ -968,7 +970,7 @@ fn left_hint(resumable: Option<&AgentSession>, pr: &LeftPr) -> String {
 }
 
 /// 止まりの判断待ちの ID から、種類と企画を読む（`stall:<種類>:<企画>:<時刻>`）。
-fn parse_id(id: &AttentionId) -> Option<(StallKind, ProjectId)> {
+pub(super) fn parse_id(id: &AttentionId) -> Option<(StallKind, ProjectId)> {
     let rest = id.0.strip_prefix(STALL_PREFIX)?;
     let (kind, rest) = rest.split_once(':')?;
     let (project, _) = rest.rsplit_once(':')?;
@@ -1073,6 +1075,8 @@ impl Service {
         let busy = |project: &ProjectId| {
             busy.get(&coordinator_id(project)).copied().unwrap_or(0) >= BUSY_LIMIT
         };
+        let held = super::todo_notice::attention_held(&state);
+        let held = |project: &ProjectId| held.contains_key(project);
         let moved_at = |id: &SessionId| moved.get(id).copied();
         // クラウドで作業する Track（作業中の列だけを先に読む。見張りの覚えを持ったまま取らないため）。
         let cloud: HashSet<TrackId> = state
@@ -1088,6 +1092,7 @@ impl Service {
             has_dot: &has_dot,
             startable: &startable,
             busy: &busy,
+            held: &held,
             moved_at: &moved_at,
             cloud: &cloud,
         };
@@ -1509,6 +1514,7 @@ mod tests {
         has_dot: bool,
         startable: bool,
         busy: bool,
+        held: bool,
         moved: HashMap<SessionId, Timestamp>,
         cloud: HashSet<TrackId>,
     }
@@ -1520,6 +1526,7 @@ mod tests {
                 has_dot: true,
                 startable: true,
                 busy: false,
+                held: false,
                 moved: HashMap::new(),
                 cloud: HashSet::new(),
             }
@@ -1533,6 +1540,7 @@ mod tests {
             let has_dot = |_: &ProjectId| self.has_dot;
             let startable = |_: &ProjectId| self.startable;
             let busy = |_: &ProjectId| self.busy;
+            let held = |_: &ProjectId| self.held;
             let moved_at = |id: &SessionId| self.moved.get(id).copied();
             let cloud = |id: &TrackId| self.cloud.contains(id);
             watch.plan(
@@ -1544,6 +1552,7 @@ mod tests {
                     has_dot: &has_dot,
                     startable: &startable,
                     busy: &busy,
+                    held: &held,
                     moved_at: &moved_at,
                     cloud: &cloud,
                 },
@@ -1619,6 +1628,32 @@ mod tests {
             [(project(), StallKind::Todo, "todo:a".to_owned())]
         );
         assert_eq!(watch.file.nudged.len(), 1);
+    }
+
+    #[test]
+    fn a_todo_track_held_by_many_open_asks_is_not_a_stall() {
+        let state = StoredState {
+            tracks: vec![track("a", Column::Todo, 1)],
+            ..StoredState::default()
+        };
+        let mut world = World::new();
+        world.noticed.insert(TrackId("a".into()), at(0));
+        world.held = true;
+        let mut watch = StallWatch::default();
+        // 判断待ちが多くて止めている間は、知らせ直しも利用者への知らせもしないが、解けたことにもしない。
+        let plan = world.plan(&mut watch, &state, at(5 * 3600));
+        assert!(
+            plan.stalls.is_empty() && plan.renotice.is_empty(),
+            "{plan:?}"
+        );
+        assert_eq!(
+            plan.held,
+            [(project(), StallKind::Todo, "todo:a".to_owned())]
+        );
+        // 止めるのを戻したら、いつもどおり見る。
+        world.held = false;
+        let plan = world.plan(&mut watch, &state, at(5 * 3600 + 60));
+        assert_eq!(plan.renotice, [TrackId("a".into())]);
     }
 
     #[test]

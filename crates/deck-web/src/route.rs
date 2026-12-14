@@ -229,7 +229,7 @@ pub const READING_HREF: &str = "#/reading";
 pub const ATTENTION_HREF: &str = "#/attention";
 pub const AGENTS_HREF: &str = "#/agents";
 pub const IDEAS_HREF: &str = "#/ideas";
-/// 一言の入力欄に焦点を置いて開く Idea の画面。manifest.webmanifest の shortcuts と README の
+/// 一言の入力欄に焦点を置いて開く Idea の画面。manifest.webmanifest の shortcuts と docs/settings.md の
 /// ホーム画面の手順にも同じ値を書いている（変えるときは一緒に変える）。
 pub const NEW_IDEA_HREF: &str = "#/ideas/new";
 pub const TIMELINE_HREF: &str = "#/timeline";

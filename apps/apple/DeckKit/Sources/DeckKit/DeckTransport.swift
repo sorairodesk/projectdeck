@@ -101,7 +101,7 @@ private final class StreamDelegate: NSObject, URLSessionDataDelegate, @unchecked
     }
 }
 
-/// 要求ごとに `Authorization: Bearer <トークン>` を付ける包み。サービスにトークンを設定したとき（README の
+/// 要求ごとに `Authorization: Bearer <トークン>` を付ける包み。サービスにトークンを設定したとき（docs/security.md の
 /// 「API のトークン」）に使う。SSE・画像・添付も、この通信の手段を通るので同じく付く。
 public struct BearerTransport: DeckTransport {
     let base: any DeckTransport

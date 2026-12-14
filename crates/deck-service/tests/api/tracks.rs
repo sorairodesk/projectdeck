@@ -504,6 +504,61 @@ async fn a_track_after_another_starts_its_work_once_the_pr_is_merged() {
 }
 
 #[tokio::test]
+async fn many_open_asks_hold_an_automatic_start_until_they_drop_below_the_limit() {
+    let h = harness_built(MemoryStore::default(), None, true, None);
+    h.service.poll_works().unwrap();
+    let state = h.state().await;
+    let first = card_of(&state, 1).track.id;
+    let second = card_of(&state, 2).track.id;
+    assert_eq!(card_of(&state, 2).track.project, ProjectId("p".into()));
+    let request = set_after(vec![first.clone()], true, None, "h1");
+    let _: Track = read(
+        h.post(&format!("/v2/tracks/{second}/after"), &request)
+            .await,
+    )
+    .await;
+    let link = link_request(TrackItem::Pr(item(7)), "h2");
+    let _: Track = read(h.post(&format!("/v2/tracks/{first}/links"), &link).await).await;
+    let mut work = work_summary(1, Column::Todo);
+    work.updated_at = Some(at(T0));
+    work.pr = Some(pr(PrState::Merged));
+    h.emit(vec![DeckEvent::WorkUpdated(work)]);
+    // 企画 p の開いている判断待ちが10件（上限）ある。
+    let items: Vec<AttentionItem> = (0..10)
+        .map(|i| {
+            attention(
+                &format!("dot-ask:project-p:held{i}"),
+                AttentionKind::Question,
+            )
+        })
+        .collect();
+    let first_ask = items[0].id.clone();
+    h.emit(items.into_iter().map(DeckEvent::AttentionOpened).collect());
+
+    // 前の Track は終わっているが、判断待ちが多いあいだは始めず、結果も残さない（待つだけ）。
+    let calls = h.runtime.calls().len();
+    h.service.start_ready_tracks().unwrap();
+    assert_eq!(h.runtime.calls().len(), calls);
+    let track = card_of(&h.state().await, 2).track;
+    assert_eq!(track.auto_start.unwrap().started, None);
+
+    // 1件答えて上限を下回ったら、次の回に始める。
+    h.emit(vec![DeckEvent::AttentionResolved(AttentionResolved {
+        id: first_ask,
+        status: AttentionStatus::Dismissed,
+        answer: None,
+        resolved_at: at(T0),
+        resolution: None,
+    })]);
+    h.service.start_ready_tracks().unwrap();
+    let started: Vec<_> = h.runtime.calls().split_off(calls);
+    assert!(
+        matches!(started.as_slice(), [RuntimeCall::Start(_)]),
+        "{started:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_session_started_in_order_belongs_to_the_project_dot() {
     let h = harness_built(MemoryStore::default(), None, true, None);
     let _app = lane_dot(&h).await;
