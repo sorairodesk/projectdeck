@@ -23,6 +23,8 @@ struct AnswerQueueNotice: View {
                 .disabled(sending)
             }
         }
+        // 似た判断待ちへまとめて送った結果（#711）。
+        ForwardReportNotice()
         ForEach(model.undeliveredAnswers) { undelivered in
             VStack(alignment: .leading, spacing: 4) {
                 Text("「\(undelivered.label)」は届きませんでした").font(.subheadline.weight(.semibold))
