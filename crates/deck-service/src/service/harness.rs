@@ -2,7 +2,11 @@
 
 use deck_api::*;
 
-use super::{Service, check_target, conflict, invalid, lock, project_of};
+use deck_store::{StoreError, StoredState};
+
+use super::{
+    MAX_PAGE, Service, attention_timeout, check_target, conflict, invalid, lock, project_of,
+};
 
 impl Service {
     /// 今選べるハーネスと、企画ごとの選択。AI の構成を渡していなければ、選べるものはない。
@@ -114,6 +118,22 @@ pub fn apply_work_harness(spec: &mut deck_agent::LaunchSpec, loaded: &crate::Loa
     );
 }
 
+/// 企画が選んだハーネスを読めなかったこと。
+pub(super) struct Unreadable {
+    pub(super) pick: HarnessRef,
+    pub(super) reason: String,
+}
+
+impl Unreadable {
+    fn message(&self, project: &ProjectId) -> String {
+        format!(
+            "企画 {} が選んだハーネス {}/{} を読めないので、作業を始めない（{}）。\
+             ハーネスを直すか、企画のハーネスを組み込みに戻す",
+            project.0, self.pick.repo, self.pick.name, self.reason
+        )
+    }
+}
+
 impl Service {
     /// 企画が選んだハーネスを、今の `current` で読む。選んでいなければ `None`（組み込みで動く）。選んだ
     /// ものが読めなければ `conflict` で、その企画の作業は始めない（組み込みで黙って動かさない）。
@@ -121,38 +141,48 @@ impl Service {
         &self,
         project: &ProjectId,
     ) -> Result<Option<HarnessUse>, ApiError> {
+        self.read_project_harness(project)?
+            .map_err(|unreadable| conflict(unreadable.message(project)))
+    }
+
+    /// [`Self::project_harness`] の中身。読めないときは、選んだものと理由を返す（外の `Err` は保存先を
+    /// 読めないとき）。読めたら、その時刻を覚える（読めない判断待ちで「待つ」と答えたあとに、また
+    /// 読めなくなったかを見分ける）。
+    pub(super) fn read_project_harness(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Result<Option<HarnessUse>, Unreadable>, StoreError> {
         let selected = lock(&self.inner)
             .store
             .project_harnesses()?
             .into_iter()
             .find(|selected| &selected.project == project);
         let Some(selected) = selected else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
-        let pick = &selected.harness;
+        let pick = selected.harness;
         let loaded = self
             .agent_plugins
             .get()
             .ok_or_else(|| "AI の構成を渡していない".to_string())
-            .and_then(|plugins| plugins.load_harness(pick));
+            .and_then(|plugins| plugins.load_harness(&pick));
         match loaded {
-            Ok((used, harness)) => Ok(Some(HarnessUse {
-                used: crate::UsedAgentConfig {
-                    name: format!(
-                        "{}/{}/{}",
-                        used.name,
-                        crate::harness::HARNESS_DIR,
-                        harness.name
-                    ),
-                    commit: used.commit,
-                },
-                harness,
-            })),
-            Err(reason) => Err(conflict(format!(
-                "企画 {} が選んだハーネス {}/{} を読めないので、作業を始めない（{reason}）。\
-                 ハーネスを直すか、企画のハーネスを組み込みに戻す",
-                project.0, pick.repo, pick.name
-            ))),
+            Ok((used, harness)) => {
+                lock(&self.harness_readable).insert(ask_head(project, &pick), self.clock.now());
+                Ok(Ok(Some(HarnessUse {
+                    used: crate::UsedAgentConfig {
+                        name: format!(
+                            "{}/{}/{}",
+                            used.name,
+                            crate::harness::HARNESS_DIR,
+                            harness.name
+                        ),
+                        commit: used.commit,
+                    },
+                    harness,
+                })))
+            }
+            Err(reason) => Ok(Err(Unreadable { pick, reason })),
         }
     }
 
@@ -222,6 +252,266 @@ impl Service {
             return Ok(None);
         }
         Ok(harness)
+    }
+}
+
+/// 自動の開始で企画のハーネスを読めなかったときに、Deck が出す判断待ちの ID の頭（#296）。ID は
+/// `harness-unreadable:<企画>:<別リポジトリ>:<ハーネス>:<理由の印>:<開いた時刻>`（URL の道のりに
+/// そのまま置けるよう、`/` を使わない）。
+pub(crate) const HARNESS_UNREADABLE_PREFIX: &str = "harness-unreadable:";
+
+/// 推す選択肢：企画のハーネスを組み込みに戻す。
+const REVERT_OPTION: &str = "組み込みのハーネスに戻す";
+/// もう1つの選択肢：直すまで待つ（読めるようになったら自動で始まる）。
+const WAIT_OPTION: &str = "直すまで待つ";
+/// 戻し方（組み込みに戻したあと、また選び直せる）。
+const REVERT_HOW: &str = "画面の「モデルと推論」の「企画のハーネス」で、同じハーネスをもう一度選ぶ";
+
+/// 企画のハーネスが読めない判断待ちか。
+pub(crate) fn is_harness_unreadable_ask(id: &AttentionId) -> bool {
+    id.0.starts_with(HARNESS_UNREADABLE_PREFIX)
+}
+
+/// 企画と選んだハーネスで決まる ID の頭（理由の印の前まで、`:` で終わる）。
+fn ask_head(project: &ProjectId, pick: &HarnessRef) -> String {
+    format!(
+        "{HARNESS_UNREADABLE_PREFIX}{}:{}:{}:",
+        project.0, pick.repo, pick.name
+    )
+}
+
+/// 企画・選んだハーネス・読めない理由で決まる ID の頭（開いた時刻の前まで、`:` で終わる）。同じものが
+/// 開いていれば重ねない。
+fn ask_key(project: &ProjectId, pick: &HarnessRef, reason: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(reason.as_bytes());
+    let mark: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}{mark}:", ask_head(project, pick))
+}
+
+/// 読めないハーネスの判断待ち。選択肢は「組み込みに戻す」（推す）と「直すまで待つ」。期限はなく、
+/// ハーネスが読めるようになるか、企画のハーネスを選び直すと、Deck が閉じる。
+fn unreadable_item(
+    project: &ProjectId,
+    unreadable: &Unreadable,
+    now: Timestamp,
+    replaces: Option<AttentionId>,
+) -> AttentionItem {
+    let pick = &unreadable.pick;
+    AttentionItem {
+        id: AttentionId(format!(
+            "{}{:x}",
+            ask_key(project, pick, &unreadable.reason),
+            now.unix_secs()
+        )),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: format!(
+            "企画 {} が選んだハーネス {}/{} を読めないので、この企画の作業を自動で始めずに止めています\
+             （{}）。組み込みのハーネスに戻すと、止めている作業は次の見回りで組み込みのハーネスで\
+             始まります。待つなら、ハーネスが読めるようになったときに自動で始まります。",
+            project.0, pick.repo, pick.name, unreadable.reason
+        ),
+        options: vec![REVERT_OPTION.into(), WAIT_OPTION.into()],
+        multi_select: false,
+        recommended: Some(0),
+        work: None,
+        session: None,
+        permission: None,
+        answer: None,
+        created_at: now,
+        resolved_at: None,
+        deadline: None,
+        on_timeout: TimeoutDefault::Hold,
+        premise: Some(format!(
+            "ハーネス {}/{} を読めない理由: {}",
+            pick.repo, pick.name, unreadable.reason
+        )),
+        replaces,
+        resolution: None,
+        risk: Some(RiskTier::ReversibleWrite),
+        by_policy: None,
+        reversal: Some(ReversalPlan {
+            reversibility: Reversibility::Instant,
+            how: Some(REVERT_HOW.into()),
+            until: None,
+        }),
+        display: None,
+    }
+}
+
+/// 企画に、自動で始めるのを待っている Track があるか。
+fn waiting_tracks(state: &StoredState, project: &ProjectId) -> bool {
+    state.tracks.iter().any(|track| {
+        &track.project == project
+            && track.archived_at.is_none()
+            && track
+                .auto_start
+                .as_ref()
+                .is_some_and(|auto| auto.started.is_none())
+    })
+}
+
+/// 「待つ」と答えて閉じた判断待ちか（Deck が失効させたもの・組み込みに戻すと答えたものは除く）。
+fn waited(item: &AttentionItem) -> bool {
+    item.status != AttentionStatus::Open
+        && item.resolution.is_none()
+        && !matches!(&item.answer, Some(AttentionAnswer::Choice(choice)) if choice.indexes == [0])
+}
+
+impl Service {
+    /// 同じ企画・ハーネス・理由の判断待ちに「待つ」と答えてから、まだ一度もハーネスを読めていないか。
+    /// 答えた時刻は覚えておき、再起動のあとで覚えがなければ、閉じた判断待ちから探す（見つけたら覚える）。
+    fn still_waiting(
+        &self,
+        inner: &super::Inner,
+        head: &str,
+        key: &str,
+    ) -> Result<bool, StoreError> {
+        let known = lock(&self.harness_waited).get(key).copied();
+        let waited_at = match known {
+            Some(at) => Some(at),
+            None => {
+                let found = inner
+                    .store
+                    .closed_attention(MAX_PAGE)?
+                    .into_iter()
+                    .filter(|item| item.id.0.starts_with(key))
+                    .max_by_key(|item| item.resolved_at)
+                    .filter(waited)
+                    .and_then(|item| item.resolved_at);
+                if let Some(at) = found {
+                    lock(&self.harness_waited).insert(key.to_string(), at);
+                }
+                found
+            }
+        };
+        let Some(waited_at) = waited_at else {
+            return Ok(false);
+        };
+        let readable = lock(&self.harness_readable).get(head).copied();
+        Ok(readable.is_none_or(|at| at < waited_at))
+    }
+
+    /// 自動の開始でハーネスを読めなかったので、判断待ちを1つ出す（定期の処理から、`runtime` のロックを
+    /// 持ったまま呼ぶ）。同じ企画・ハーネス・理由で開いているものがあれば重ねない。理由が変わったら、前の
+    /// ものを失効させて出し直す。同じ理由で「待つ」と答えたあと、まだ一度も読めていなければ出さない。
+    pub(super) fn ask_harness_unreadable(
+        &self,
+        project: &ProjectId,
+        unreadable: &Unreadable,
+    ) -> Result<(), StoreError> {
+        let head = ask_head(project, &unreadable.pick);
+        let key = ask_key(project, &unreadable.pick, &unreadable.reason);
+        let now = self.clock.now();
+        let mut inner = lock(&self.inner);
+        let open: Vec<AttentionId> = inner
+            .store
+            .state()?
+            .open_attention
+            .into_iter()
+            .filter(|item| item.id.0.starts_with(&head))
+            .map(|item| item.id)
+            .collect();
+        if open.iter().any(|id| id.0.starts_with(&key)) {
+            return Ok(());
+        }
+        if open.is_empty() && self.still_waiting(&inner, &head, &key)? {
+            return Ok(());
+        }
+        let mut events: Vec<DeckEvent> = open
+            .iter()
+            .map(|id| attention_timeout::superseded(id, now))
+            .collect();
+        let item = unreadable_item(project, unreadable, now, open.last().cloned());
+        let id = item.id.clone();
+        events.push(DeckEvent::AttentionOpened(item));
+        self.record_all(&mut inner, now, events)?;
+        eprintln!(
+            "deck-service: 企画 {} のハーネス {}/{} を読めないので、作業を始めずに聞いた（{}）",
+            project.0, unreadable.pick.repo, unreadable.pick.name, id.0
+        );
+        Ok(())
+    }
+
+    /// 開いている「ハーネスを読めない」判断待ちのうち、もう当てはまらないもの（ハーネスが読めるように
+    /// なった、企画のハーネスを選び直した・組み込みに戻した）を失効させて閉じる（定期の処理から、
+    /// `runtime` のロックを持ったまま呼ぶ）。
+    pub(super) fn settle_harness_asks(&self, state: &StoredState) -> Result<(), StoreError> {
+        let asks: Vec<&AttentionId> = state
+            .open_attention
+            .iter()
+            .filter(|item| is_harness_unreadable_ask(&item.id))
+            .map(|item| &item.id)
+            .collect();
+        if asks.is_empty() {
+            return Ok(());
+        }
+        let selected = lock(&self.inner).store.project_harnesses()?;
+        for id in asks {
+            let current = selected
+                .iter()
+                .find(|s| id.0.starts_with(&ask_head(&s.project, &s.harness)));
+            let settled = match current {
+                // 選び直した（組み込みに戻したものを含む）。
+                None => true,
+                // その企画で自動で始めるのを待っている Track がもうない（しまった・自動の開始を外した）。
+                Some(selected) if !waiting_tracks(state, &selected.project) => true,
+                Some(selected) => self.read_project_harness(&selected.project)?.is_ok(),
+            };
+            if !settled {
+                continue;
+            }
+            let now = self.clock.now();
+            let mut inner = lock(&self.inner);
+            if inner.store.attention(id)?.status != AttentionStatus::Open {
+                continue;
+            }
+            self.record(&mut inner, now, attention_timeout::superseded(id, now))?;
+        }
+        Ok(())
+    }
+
+    /// 「ハーネスを読めない」判断待ちへの答え。「組み込みに戻す」なら、企画のハーネスがまだ聞いたときの
+    /// ものなら組み込みに戻す（止めていた作業は次の見回りで始まる）。「待つ」・取り下げは閉じるだけ。
+    /// `runtime` のロックを持ったまま呼ぶ（[`Self::set_project_harness`] と同じ保存をする）。
+    pub(super) fn deliver_harness_answer(&self, item: &AttentionItem) {
+        let now = self.clock.now();
+        if waited(item) {
+            // ID の最後（開いた時刻）を除いたものが、企画・ハーネス・理由の鍵。
+            if let Some((key, _)) = item.id.0.rsplit_once(':') {
+                lock(&self.harness_waited)
+                    .insert(format!("{key}:"), item.resolved_at.unwrap_or(now));
+            }
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        let selected = match inner.store.project_harnesses() {
+            Ok(selected) => selected,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 企画のハーネスを読めないので、組み込みに戻せない: {error}"
+                );
+                return;
+            }
+        };
+        let Some(current) = selected
+            .into_iter()
+            .find(|s| item.id.0.starts_with(&ask_head(&s.project, &s.harness)))
+        else {
+            // もう選び直している。
+            return;
+        };
+        match inner.store.set_project_harness(&current.project, None, now) {
+            Ok(()) => eprintln!(
+                "deck-service: 企画 {} のハーネスを、判断待ちの答えで組み込みに戻した（{}/{}）",
+                current.project.0, current.harness.repo, current.harness.name
+            ),
+            Err(error) => eprintln!(
+                "deck-service: 企画 {} のハーネスを組み込みに戻せない: {error}",
+                current.project.0
+            ),
+        }
     }
 }
 
