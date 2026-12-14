@@ -119,3 +119,8 @@
 .mcp-server-form { display: grid; gap: var(--space-3); border-top: var(--border-hair) solid var(--line); padding-top: var(--space-3); }
 .mcp-server-form-title { margin: 0; }
 .mcp-server button.danger { color: var(--danger); border-color: var(--danger); }
+
+/* 実績表（#247 の③）。件数の少ない行は薄くする。 */
+.run-tally-thin {
+  opacity: 0.6;
+}

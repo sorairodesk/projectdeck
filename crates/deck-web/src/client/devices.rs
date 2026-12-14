@@ -28,6 +28,13 @@ pub async fn fetch_cost_ledger_at(path: &str) -> Result<deck_api::CostLedger, Cl
     json_call("GET", path, None).await
 }
 
+/// 実績表（`GET /v2/run-tally`、#247 の③）。企画で絞れる。
+pub async fn fetch_run_tally(
+    query: &deck_api::RunTallyQuery,
+) -> Result<deck_api::RunTallyTable, ClientError> {
+    json_call("GET", &crate::run_tally::api_path(query), None).await
+}
+
 /// 開発に使う端末と、その「開発に使える」の印（`GET /v2/devices`）。
 pub async fn fetch_devices() -> Result<DeviceList, ClientError> {
     json_call("GET", DeviceRoute::ListDevices.path(), None).await
