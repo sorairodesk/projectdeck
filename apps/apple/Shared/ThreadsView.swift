@@ -14,10 +14,15 @@ struct ThreadListRow: View {
     let item: ThreadListItem
     @Environment(DeckModel.self) var model
     @State private var thumbnail: Image? = nil
+    /// 表示の密度（#238）。詰めるときは補足の項目を畳む。
+    @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            thumbnailView
+            // 写真は補足。詰めるときは畳み、開いたスレッドでは出す（#238）。
+            if Density.stored(densityRaw).showsDetails {
+                thumbnailView
+            }
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title).font(.headline)
                 HStack(spacing: 8) {
