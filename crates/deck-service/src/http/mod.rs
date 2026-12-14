@@ -308,6 +308,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             every.coordinators,
             Service::ask_calibration,
         ),
+        // 保存先の整合性を週に1回調べる（#242 の③。読むだけ。中で間隔を数える）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_integrity,
+        ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
         repeat(service.clone(), every.boards, Service::triage_board),
