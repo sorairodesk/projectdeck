@@ -286,6 +286,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }

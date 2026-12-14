@@ -653,6 +653,7 @@ fn an_old_promote_question_is_closed_without_moving_main() {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     };
     {

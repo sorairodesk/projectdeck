@@ -1142,6 +1142,32 @@ public enum AttentionResolution: String, Codable, Sendable, Equatable, Hashable 
 	case superseded
 }
 
+/// 判断を通したあと、元に戻せるか。
+public enum Reversibility: String, Codable, Sendable, Equatable, Hashable {
+	/// いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。
+	case instant
+	/// 期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。
+	case windowed
+	/// 戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。
+	case irreversible
+}
+
+/// 判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。
+public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
+	public let reversibility: Reversibility
+	/// 戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手
+	/// （知らせる先、止め方）を書く。`instant` では省いてよい。
+	public let how: String?
+	/// 戻せる期限。`windowed` だけに付ける。
+	public let until: Date?
+
+	public init(reversibility: Reversibility, how: String?, until: Date?) {
+		self.reversibility = reversibility
+		self.how = how
+		self.until = until
+	}
+}
+
 /// 判断待ち。
 public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	public let id: AttentionId
@@ -1182,10 +1208,15 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 	/// 開いたときに決まり、同じときに閉じる（答えは `answer` の allow か deny）。ほかは省く。
 	/// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
 	public let by_policy: Bool?
+	/// やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、
+	/// 頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」
+	/// として入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、
+	/// 欄がない前の版の判断待ちは省く。
+	public let reversal: ReversalPlan?
 	/// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
 	public let display: AttentionDisplay?
 
-	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, display: AttentionDisplay?) {
+	public init(id: AttentionId, kind: AttentionKind, status: AttentionStatus, ask: String, options: [String]?, multi_select: Bool?, recommended: UInt32?, work: WorkRef?, session: SessionId?, permission: PermissionRequest?, answer: AttentionAnswer?, created_at: Date, resolved_at: Date?, deadline: Date?, on_timeout: TimeoutDefault?, premise: String?, replaces: AttentionId?, resolution: AttentionResolution?, risk: RiskTier?, by_policy: Bool?, reversal: ReversalPlan?, display: AttentionDisplay?) {
 		self.id = id
 		self.kind = kind
 		self.status = status
@@ -1206,6 +1237,7 @@ public struct AttentionItem: Codable, Sendable, Equatable, Hashable {
 		self.resolution = resolution
 		self.risk = risk
 		self.by_policy = by_policy
+		self.reversal = reversal
 		self.display = display
 	}
 }
@@ -4351,6 +4383,82 @@ public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// サーバーとのつなぎ方。
+public enum McpTransport: String, Codable, Sendable, Equatable, Hashable {
+	/// サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。
+	case stdio
+	/// URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。
+	case http
+}
+
+/// 取り込める候補1つ。値は返さない。
+public struct McpImportCandidate: Codable, Sendable, Equatable, Hashable {
+	/// 取り込むときに指す鍵（読んだ場所と名前から作る）。
+	public let key: String
+	public let name: String
+	/// 読んだ場所（「全部の企画」「/home/…/repo の企画」など）。
+	public let origin: String
+	/// 扱えるつなぎ方なら書く。
+	public let transport: McpTransport?
+	/// コマンドと引数か、URL。
+	public let target: String
+	public let env: [String]?
+	public let headers: [String]?
+	/// 同じ名前のサーバーがもう置いてある（取り込むと置き換える）。
+	public let exists: Bool
+	/// 取り込めないわけ。あれば選べない。
+	public let problem: String?
+
+	public init(key: String, name: String, origin: String, transport: McpTransport?, target: String, env: [String]?, headers: [String]?, exists: Bool, problem: String?) {
+		self.key = key
+		self.name = name
+		self.origin = origin
+		self.transport = transport
+		self.target = target
+		self.env = env
+		self.headers = headers
+		self.exists = exists
+		self.problem = problem
+	}
+}
+
+/// 取り込みの候補（`POST /v2/mcp-servers/import/preview` の応答）。
+public struct McpImportPreview: Codable, Sendable, Equatable, Hashable {
+	public let candidates: [McpImportCandidate]
+
+	public init(candidates: [McpImportCandidate]) {
+		self.candidates = candidates
+	}
+}
+
+/// どこから取り込むか（#88 の②）。
+public enum McpImportSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 貼った設定（[`McpImportRequest::text`]）。Claude Desktop の `claude_desktop_config.json`、
+	/// Claude Code の `.mcp.json`・`~/.claude.json`、Cursor の `mcp.json`（`mcpServers`）と、
+	/// VS Code の `mcp.json`（`servers`）を読む。
+	case pasted
+	/// サービスの PC の Claude Code の設定（`~/.claude.json`、`CLAUDE_CONFIG_DIR` があればその中）。
+	/// 全部の企画で使う分（user）と、企画ごとの分（local）を読む。
+	case claudeCode = "claude_code"
+}
+
+/// 取り込みの候補を見る（`POST /v2/mcp-servers/import/preview`）か、選んで取り込む
+/// （`POST /v2/mcp-servers/import`）。
+public struct McpImportRequest: Codable, Sendable, Equatable, Hashable {
+	public let source: McpImportSource
+	/// 貼った設定（[`McpImportSource::Pasted`] のとき）。
+	public let text: String?
+	/// 取り込む候補の [`McpImportCandidate::key`]。見るだけのときは空。同じ名前のサーバーが
+	/// あれば置き換える。
+	public let keys: [String]?
+
+	public init(source: McpImportSource, text: String?, keys: [String]?) {
+		self.source = source
+		self.text = text
+		self.keys = keys
+	}
+}
+
 /// 環境変数かヘッダーの1つ。
 public struct McpSecretEntry: Codable, Sendable, Equatable, Hashable {
 	public let name: String
@@ -4361,14 +4469,6 @@ public struct McpSecretEntry: Codable, Sendable, Equatable, Hashable {
 		self.name = name
 		self.value = value
 	}
-}
-
-/// サーバーとのつなぎ方。
-public enum McpTransport: String, Codable, Sendable, Equatable, Hashable {
-	/// サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。
-	case stdio
-	/// URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。
-	case http
 }
 
 /// つながるか試した結果。`initialize` に答え、`tools/list` で道具の一覧が取れたら `ok`。
@@ -5549,32 +5649,6 @@ public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
 	public init(confirm: Bool, idempotency_key: IdempotencyKey) {
 		self.confirm = confirm
 		self.idempotency_key = idempotency_key
-	}
-}
-
-/// 判断を通したあと、元に戻せるか。
-public enum Reversibility: String, Codable, Sendable, Equatable, Hashable {
-	/// いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。
-	case instant
-	/// 期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。
-	case windowed
-	/// 戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。
-	case irreversible
-}
-
-/// 判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。
-public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
-	public let reversibility: Reversibility
-	/// 戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手
-	/// （知らせる先、止め方）を書く。`instant` では省いてよい。
-	public let how: String?
-	/// 戻せる期限。`windowed` だけに付ける。
-	public let until: Date?
-
-	public init(reversibility: Reversibility, how: String?, until: Date?) {
-		self.reversibility = reversibility
-		self.how = how
-		self.until = until
 	}
 }
 

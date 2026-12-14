@@ -364,3 +364,40 @@ async fn mcp_servers_can_be_added_tested_and_deleted_without_showing_values() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn mcp_servers_can_be_imported_from_a_pasted_config_without_showing_values() {
+    let h = harness();
+    let config = r#"{"mcpServers":{"github":{"command":"npx","args":["-y","server-github"],"env":{"GITHUB_TOKEN":"ghp_pasted_secret"}},"old":{"type":"sse","url":"https://example.com/sse"}}}"#;
+    let mut request = McpImportRequest {
+        source: McpImportSource::Pasted,
+        text: Some(config.into()),
+        keys: vec![],
+    };
+    let response = h.post("/v2/mcp-servers/import/preview", &request).await;
+    let text = String::from_utf8(bytes(response).await.to_vec()).unwrap();
+    assert!(!text.contains("ghp_pasted_secret"), "{text}");
+    let preview: McpImportPreview = serde_json::from_str(&text).unwrap();
+    assert_eq!(preview.candidates.len(), 2);
+    let github = &preview.candidates[0];
+    assert_eq!(
+        (github.name.as_str(), github.problem.is_none()),
+        ("github", true)
+    );
+    assert_eq!(github.env, vec!["GITHUB_TOKEN"]);
+    assert!(preview.candidates[1].problem.is_some());
+
+    // 取り込めない候補は選べない。
+    request.keys = vec![preview.candidates[1].key.clone()];
+    error(
+        h.post("/v2/mcp-servers/import", &request).await,
+        ApiErrorKind::Invalid,
+    )
+    .await;
+    request.keys = vec![github.key.clone()];
+    let list: McpServerList = read(h.post("/v2/mcp-servers/import", &request).await).await;
+    assert_eq!(list.servers.len(), 1);
+    assert_eq!(list.servers[0].env, vec!["GITHUB_TOKEN"]);
+    let listed = h.get("/v2/mcp-servers").await;
+    assert!(!String::from_utf8_lossy(&bytes(listed).await).contains("ghp_pasted_secret"));
+}

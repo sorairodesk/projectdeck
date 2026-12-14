@@ -38,7 +38,8 @@
 //! - 開いてから期限まで [`REMIND_MIN_WINDOW_SECS`]（6時間）以上あった判断待ちだけ。短い期限の問いは、
 //!   開いたときの知らせで足りるため。
 //! - 権限の確認は対象外（10分で断るので、開いたときの知らせで足りる）。dot の書き込みの承認と main を
-//!   進める判断待ちは期限で閉じないので、これも対象外。リスクの段階の設定で Deck が答えたものも除く。
+//!   進める判断待ちは期限で閉じないので、これも対象外。リスクの段階の設定で Deck が答えたものと、判断の
+//!   答え合わせ（#216。答えなくても困らない）も除く。
 //! - 2時間前を過ぎてから気づいたとき（サービスが止まっていたなど）も、期限の前なら送る。期限を
 //!   過ぎたものには送らない。
 //! - おやすみモードの夜は送らない（朝のまとめに回る）。夜のあとも期限の前なら、そのとき送る。
@@ -75,7 +76,7 @@ use deck_api::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use super::{Inner, Service, invalid, is_dot_write, lock, merge_queue};
+use super::{Inner, Service, calibration, invalid, is_dot_write, lock, merge_queue};
 
 /// `ask_user` で期限を指定しないときの期限（秒）。
 pub(super) const ASK_DEADLINE_SECS: i64 = 24 * 60 * 60;
@@ -235,6 +236,8 @@ fn remind_window(item: &AttentionItem) -> Option<(Timestamp, Timestamp)> {
         || item.is_by_policy()
         || is_dot_write(&item.id)
         || merge_queue::is_promote(&item.id)
+        // 判断の答え合わせ（#216）は答えなくても困らないので、取り下げの前に知らせない。
+        || calibration::is_calibration(&item.id)
     {
         return None;
     }
@@ -615,6 +618,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }

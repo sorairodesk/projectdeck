@@ -321,6 +321,7 @@ mod tests {
             resolution: None,
             risk,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }

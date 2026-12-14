@@ -4,7 +4,8 @@
 
 use deck_api::{
     ApiError, AttentionItem, AttentionKind, DeckExport, EXPORT_DECISIONS_MAX, EXPORT_FORMAT,
-    ExportQuery, ExportTrack, Idea, ProjectId, REVIEW_SCORES_MAX_DAYS, ReviewScoresQuery,
+    ExportQuery, ExportTrack, Idea, MeasurementTarget, ProjectId, REVIEW_SCORES_MAX_DAYS,
+    ReviewScoresQuery,
 };
 
 use super::{Service, lock, not_found};
@@ -21,7 +22,7 @@ impl Service {
         {
             return Err(not_found(format!("企画 {}", project.0)));
         }
-        let ideas = self
+        let ideas: Vec<Idea> = self
             .ideas()?
             .ideas
             .into_iter()
@@ -40,13 +41,26 @@ impl Service {
                 .collect();
             decisions(kept, scanned_all)
         };
-        let tracks = snapshot
+        let tracks: Vec<ExportTrack> = snapshot
             .tracks
             .into_iter()
             .filter(|card| in_project(Some(&card.track.project), project))
             .map(|card| ExportTrack {
                 track: card.track,
                 pr: card.pr,
+            })
+            .collect();
+        // 企画を絞ったときは、書き出す Idea と Track に付いた契約だけ。
+        let measurements = self
+            .measurement_contracts()
+            .items
+            .into_iter()
+            .filter(|m| {
+                project.is_none()
+                    || match &m.target {
+                        MeasurementTarget::Idea(id) => ideas.iter().any(|i| &i.id == id),
+                        MeasurementTarget::Track(id) => tracks.iter().any(|t| &t.track.id == id),
+                    }
             })
             .collect();
         let review_scores = self.review_scores(&ReviewScoresQuery {
@@ -62,6 +76,7 @@ impl Service {
             decisions_truncated,
             tracks,
             review_scores,
+            measurements,
         })
     }
 }
