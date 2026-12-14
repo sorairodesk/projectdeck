@@ -27,6 +27,10 @@ pub(super) fn dispatch(
         SettingsRoute::GetOvernight => json(service.overnight()),
         SettingsRoute::SetOvernight => json(service.set_overnight(body(headers, payload)?)?),
         SettingsRoute::GetOvernightSummary => json(service.overnight_summary()?),
+        SettingsRoute::GetAttentionLimits => json(service.attention_limits()?),
+        SettingsRoute::SetAttentionLimit => {
+            json(service.set_attention_limit(body(headers, payload)?)?)
+        }
         SettingsRoute::ListMcpServers => json(service.mcp_servers()),
         SettingsRoute::SetMcpServer => json(service.set_mcp_server(body(headers, payload)?)?),
         SettingsRoute::DeleteMcpServer => json(service.delete_mcp_server(body(headers, payload)?)?),

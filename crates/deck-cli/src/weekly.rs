@@ -443,6 +443,7 @@ mod tests {
                 waiting_secs: 0,
                 attention_opened: 2,
             }],
+            follow_up: None,
         };
         let lines = weekly_lines(&review, 0);
         let text = lines.join("\n");

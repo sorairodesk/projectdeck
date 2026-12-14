@@ -4,12 +4,13 @@
 //! スヌーズ中のものは出さず、数えない。
 //!
 //! 看板の上の注意の予算（#272）の1行（[`AttentionBudgetLine`]）もここに置く。こちらはスヌーズ中も含めて
-//! 開いている数を数える（溜まっている量を見るため）。
+//! 開いている数を数える（溜まっている量を見るため）。判断待ちが上限に届いて新しい作業の始まりを止めて
+//! いる企画があれば、その企画と戻る条件も続けて出す。
 
-use deck_api::{AttentionId, AttentionItem, AttentionKind};
+use deck_api::{AttentionId, AttentionItem, AttentionKind, HeldProject};
 use leptos::prelude::*;
 
-use crate::answer::budget_line;
+use crate::answer::{budget_line, held_line};
 use crate::cards;
 use crate::client;
 use crate::route;
@@ -92,6 +93,8 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
         })
     });
     let answered = RwSignal::new(None::<u32>);
+    // 判断待ちが多いので新しい作業の始まりを止めている企画（#272）。読めなければ出さない。
+    let held = RwSignal::new(Vec::<HeldProject>::new());
     Effect::new(move |_| {
         // 顔ぶれが変わったときだけ取り直す（`open` は値が同じなら知らせない）。
         if open.with(Option::is_none) {
@@ -102,8 +105,38 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
             if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
                 answered.set(stats.budget.map(|budget| budget.answered_today));
             }
+            if let Ok(limits) = client::fetch_attention_limits().await {
+                held.set(limits.held);
+            }
         });
     });
+    let held_lines = move || {
+        let names = shared.snapshot.with(|s| {
+            s.as_ref()
+                .map(|s| {
+                    s.projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        });
+        held.get()
+            .into_iter()
+            .map(|h| {
+                let name = names
+                    .iter()
+                    .find(|(id, _)| *id == h.project)
+                    .map_or_else(|| h.project.0.clone(), |(_, name)| name.clone());
+                let href = route::settings_href(&h.project);
+                view! {
+                    <a class="weak attention-held" data-ui="attention-held" href=href>
+                        {held_line(&name, h.open, h.limit)}
+                    </a>
+                }
+            })
+            .collect_view()
+    };
     let line = move || {
         open.with(|open| {
             open.as_ref().map(|(ids, oldest)| {
@@ -117,6 +150,7 @@ pub fn AttentionBudgetLine(shared: Shared) -> impl IntoView {
             <span class="weak attention-budget" data-ui="attention-budget" aria-label="注意の予算">
                 {line}
             </span>
+            {held_lines}
         </Show>
     }
 }

@@ -3,8 +3,9 @@
 //! 1週間の判断（閉じた判断待ち）、終わった Track と止まった Track、作業の PR の失敗（#150 の記録）、
 //! Claude の使った量（#526 の金額の目安）、まだ答えていない判断待ち、Track ごとの時間の使い方（#254）を、
 //! 1つの応答にまとめる。
-//! サービスが呼ばれたときに今の記録から集める。来週に効く点を AI で選ぶ段と、振り返りを記録として
-//! 残して前の週と照らす段は、この後に足す。
+//! サービスが呼ばれたときに今の記録から集める。集めた週の写し（答えていない判断待ち・止まった Track・
+//! 失敗の ID と題だけ）を残し、翌週の振り返りで、それぞれが今どうなったかを [`WeeklyFollowUp`] に出す
+//! （#230 の次の段）。来週に効く点を AI で選ぶ段は、この後に足す。
 //!
 //! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
 //! 入れない。パスは [`weekly_review_paths`] に置く。
@@ -66,6 +67,170 @@ pub struct WeeklyReview {
     /// 使わない。前の版のサービスは送らないので、ないときは空。
     #[serde(default)]
     pub time_use: Vec<WeeklyTimeUse>,
+    /// 前の週の振り返りに残っていたもの（答えていない判断待ち・止まった Track・失敗）の、今の状態。
+    /// 前の週の写しがないとき（初めての週・前の版のサービス）は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up: Option<WeeklyFollowUp>,
+}
+
+/// 前の週から（#230）。前の週の写しの項目ごとに、今の状態を機械的に（記録だけで）決めたもの。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyFollowUp {
+    /// 前の週の振り返りの期間の始まり。
+    pub since: Timestamp,
+    /// 前の週の振り返りを集めた時刻。
+    pub until: Timestamp,
+    /// 前の週に答えていなかった判断待ち。
+    #[serde(default)]
+    pub decisions: Vec<FollowUpDecision>,
+    /// 前の週に止まっていた Track。
+    #[serde(default)]
+    pub tracks: Vec<FollowUpTrack>,
+    /// 前の週に記録した失敗（PR ごとに1つ）。
+    #[serde(default)]
+    pub incidents: Vec<FollowUpIncident>,
+}
+
+impl WeeklyFollowUp {
+    /// 片付いた数と、残っている数。
+    pub fn counts(&self) -> (usize, usize) {
+        let settled = self.decisions.iter().filter(|d| d.state.settled()).count()
+            + self.tracks.iter().filter(|t| t.state.settled()).count()
+            + self.incidents.iter().filter(|i| i.state.settled()).count();
+        let all = self.decisions.len() + self.tracks.len() + self.incidents.len();
+        (settled, all - settled)
+    }
+}
+
+/// 前の週に答えていなかった判断待ち1件の、今。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowUpDecision {
+    pub id: AttentionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    /// 前の週の問い。
+    pub title: String,
+    pub state: FollowUpDecisionState,
+}
+
+/// 前の週の判断待ちの、今の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpDecisionState {
+    /// 答えた。
+    Answered,
+    /// 取り下げた（失効・期限で閉じたものも入れる）。
+    Dismissed,
+    /// まだ開いている。
+    Open,
+    /// 閉じたが、読める閉じた判断待ちの中に見つからない（古いもの）。この版が知らない状態も入る。
+    #[serde(other)]
+    Closed,
+}
+
+impl FollowUpDecisionState {
+    /// 片付いたか（開いていない）。
+    pub fn settled(self) -> bool {
+        self != Self::Open
+    }
+
+    /// 画面に出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Answered => "答えた",
+            Self::Dismissed => "取り下げ",
+            Self::Open => "まだ開いている",
+            Self::Closed => "閉じた",
+        }
+    }
+}
+
+/// 前の週に止まっていた Track 1つの、今。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowUpTrack {
+    pub id: TrackId,
+    pub project: ProjectId,
+    /// 前の週の題。
+    pub title: String,
+    pub state: FollowUpTrackState,
+    /// 今の列。しまった・消えた Track は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<Column>,
+}
+
+/// 前の週に止まっていた Track の、今の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpTrackState {
+    /// Done に入った。
+    Done,
+    /// まだ止まっている（同じ列のまま動いていない）。
+    Stalled,
+    /// ほかの列へ動いたか、同じ列で動きがあった。
+    Moved,
+    /// しまったか、一覧にない。この版が知らない状態も入る。
+    #[serde(other)]
+    Gone,
+}
+
+impl FollowUpTrackState {
+    /// 片付いたか（止まったままでない）。
+    pub fn settled(self) -> bool {
+        self != Self::Stalled
+    }
+
+    /// 画面に出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Done => "Done になった",
+            Self::Stalled => "まだ止まっている",
+            Self::Moved => "動いた",
+            Self::Gone => "しまった",
+        }
+    }
+}
+
+/// 前の週に記録した失敗の PR 1つの、今。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FollowUpIncident {
+    pub project: ProjectId,
+    pub repo: RepoRef,
+    pub pr: IssueNumber,
+    /// 前の週の PR の題。
+    pub title: String,
+    pub state: FollowUpIncidentState,
+}
+
+/// 前の週に失敗した PR の、今の状態（作業の PR の記録から）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpIncidentState {
+    /// merge された。
+    Merged,
+    /// merge されずに閉じた。
+    Closed,
+    /// まだ開いている。
+    Open,
+    /// 作業の PR の記録にない（状態が分からない）。この版が知らない状態も入る。
+    #[serde(other)]
+    Unknown,
+}
+
+impl FollowUpIncidentState {
+    /// 片付いたか（merge されたか、閉じた）。
+    pub fn settled(self) -> bool {
+        matches!(self, Self::Merged | Self::Closed)
+    }
+
+    /// 画面に出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Merged => "入った",
+            Self::Closed => "入れずに閉じた",
+            Self::Open => "まだ",
+            Self::Unknown => "分からない",
+        }
+    }
 }
 
 /// 判断待ち1件（閉じたものと、まだ開いているもの）。

@@ -1,7 +1,8 @@
 //! 週ごとの振り返り（#230 の最初の段）。「全体の流れ」のページの、もう1つの見せ方。
 //!
-//! 1週間の判断、終わった Track と止まった Track、作業の PR の失敗、Deck が動かした分の費用（#229）、まだ答えて
-//! いない判断待ちを1枚に並べる。文と数は [`crate::weekly_review`]。
+//! 1週間の判断、終わった Track と止まった Track、作業の PR の失敗、Track ごとの時間の使い方（#254）、
+//! Deck が動かした分の費用（#229）、まだ答えていない判断待ちを1枚に並べる。いちばん上には、前の週に
+//! 残っていたものの今（「前の週から」、#230 の次の段）を出す。文と数は [`crate::weekly_review`]。
 
 use deck_api::{ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyReview, WeeklyTrack};
 use leptos::prelude::*;
@@ -80,7 +81,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
     view! {
         <div class="weekly-review" data-ui="weekly-review">
             <p class="weak flow-about">
-                "1週間に決めた判断、終わった Track と止まった Track、PR の失敗、Deck が動かした分の費用、まだ答えていない判断待ちを1枚に並べます。"
+                "1週間に決めた判断、終わった Track と止まった Track、PR の失敗、Track ごとの時間の使い方、Deck が動かした分の費用、まだ答えていない判断待ちを1枚に並べます。"
             </p>
             <div class="weekly-filters">
                 <div class="tabs" role="group" aria-label="期間">
@@ -143,6 +144,8 @@ fn ReviewBody(
 ) -> impl IntoView {
     let counts = review::counts(&review);
     let breakdown = review::incident_breakdown(&review);
+    let time_use = review::time_use_section(&review);
+    let follow_up = review::follow_up_section(&review);
     let (since, until, scope) = (review.since, review.until, review.project.clone());
     let period = format!(
         "{} 〜 {}",
@@ -160,6 +163,7 @@ fn ReviewBody(
     } = review;
     view! {
         <p class="meta weekly-period">{period}</p>
+        {follow_up.map(|section| view! { <FollowUpSection section=section name_of=name_of /> })}
         <ul class="weekly-counts">
             {counts.into_iter().map(|c: Count| view! {
                 <li class:warn=c.warn>
@@ -185,7 +189,77 @@ fn ReviewBody(
         <Section title="終わった Track" empty="この期間に終わった Track はありません。">
             {tracks_done.into_iter().map(|t| view! { <TrackRow track=t name_of=name_of /> }).collect_view()}
         </Section>
+        {time_use.map(|section| view! { <TimeUseSection section=section name_of=name_of /> })}
         <CostSection since=since until=until project=scope name_of=name_of />
+    }
+}
+
+/// 「前の週から」の節（#230）。前の週に残っていたものの数と、まだ残っているものを並べ、片付いたものは
+/// 畳む。前の週の写しがなければ出さない。
+#[component]
+fn FollowUpSection(
+    section: review::FollowUpSection,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let review::FollowUpSection {
+        summary,
+        remaining,
+        settled,
+    } = section;
+    let done = (!settled.is_empty()).then(|| {
+        let count = settled.len();
+        view! {
+            <li>
+                <details class="fold" data-ui="weekly-follow-up-settled">
+                    <summary>{format!("片付いた {count} 件")}</summary>
+                    <ul class="weekly-lines">
+                        {settled.into_iter().map(|l| view! { <FollowUpRow line=l name_of=name_of /> }).collect_view()}
+                    </ul>
+                </details>
+            </li>
+        }
+    });
+    view! {
+        <section class="weekly-section" data-ui="weekly-follow-up">
+            <h2>"前の週から"</h2>
+            <p class="meta">{summary}</p>
+            <ul class="weekly-lines">
+                {remaining.into_iter().map(|l| view! { <FollowUpRow line=l name_of=name_of /> }).collect_view()}
+                {done}
+            </ul>
+        </section>
+    }
+}
+
+#[component]
+fn FollowUpRow(
+    line: review::FollowUpLine,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let title = match line.link {
+        review::FollowUpLink::Decision(id) => {
+            view! { <a href=route::attention_href(&id)>{line.label}</a> }.into_any()
+        }
+        review::FollowUpLink::Track(Some(project)) => {
+            view! { <a href=route::works_href(&project)>{line.label}</a> }.into_any()
+        }
+        review::FollowUpLink::Track(None) => {
+            view! { <span class="weak">{line.label}</span> }.into_any()
+        }
+        review::FollowUpLink::Pr(url) => view! {
+            <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{line.label}</a>
+        }
+        .into_any(),
+    };
+    let meta = match &line.project {
+        Some(project) => format!("{} · {}", line.state, name_of(project)),
+        None => line.state,
+    };
+    view! {
+        <li class="weekly-line">
+            {title}
+            <span class="meta">{meta}</span>
+        </li>
     }
 }
 
@@ -250,6 +324,58 @@ fn CostSection(
             {body}
             <p class="hint">"Deck が動かしたセッションの分。Claude Code がターンごとに出す API の単価での目安で、サブスクリプションの請求とは一致しない"</p>
         </section>
+    }
+}
+
+/// 時間の使い方の節（#254）。Track ごとに、判断待ちと止まりで待っていた時間と列にいた時間を1行で並べる。
+/// 待っていた時間の長い順で、はじめの数件のあとは畳む。前の版のサービスで行がなければ出さない。
+#[component]
+fn TimeUseSection(
+    section: review::WeeklyTimeUseSection,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let review::WeeklyTimeUseSection { shown, folded } = section;
+    let rest = (!folded.is_empty()).then(|| {
+        let count = folded.len();
+        view! {
+            <li>
+                <details class="fold" data-ui="weekly-time-use-more">
+                    <summary>{format!("ほか {count} 件")}</summary>
+                    <ul class="weekly-lines">
+                        {folded.into_iter().map(|l| view! { <TimeUseRow line=l name_of=name_of /> }).collect_view()}
+                    </ul>
+                </details>
+            </li>
+        }
+    });
+    view! {
+        <section class="weekly-section" data-ui="weekly-time-use">
+            <h2>"時間の使い方"</h2>
+            <ul class="weekly-lines">
+                {shown.into_iter().map(|l| view! { <TimeUseRow line=l name_of=name_of /> }).collect_view()}
+                {rest}
+            </ul>
+            <p class="hint">"判断待ちと止まりで待っていた時間の長い順。判断の流れ・任せる範囲・確認の待ちを見直すための数字で、人の評価には使いません。"</p>
+        </section>
+    }
+}
+
+#[component]
+fn TimeUseRow(
+    line: review::TimeUseLine,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let title = if line.listed {
+        view! { <a href=route::works_href(&line.project)>{line.label}</a> }.into_any()
+    } else {
+        view! { <span class="weak">{line.label}</span> }.into_any()
+    };
+    let meta = format!("{} · {}", name_of(&line.project), line.line);
+    view! {
+        <li class="weekly-line">
+            {title}
+            <span class="meta">{meta}</span>
+        </li>
     }
 }
 

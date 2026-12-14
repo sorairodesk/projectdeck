@@ -86,7 +86,9 @@ pub use fix_loop::{
     CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks, MAX_MINUTES_RANGE,
     MAX_ROUNDS_RANGE,
 };
-pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
+pub use merge_queue::{
+    Deployer, MergeQueue, QueueRepo, RunningRelease, SecondReview, SystemDeployer,
+};
 mod harness;
 pub use harness::apply_work_harness;
 mod decision_packs;
@@ -340,6 +342,13 @@ pub struct Service {
     queue_dirty: AtomicBool,
     /// セッションごとの直前の途中経過の末尾。2つの途中経過にまたがる秘密の形を数える（#617）。
     delta_tails: Mutex<crate::redact::DeltaTails>,
+    /// 企画が選んだハーネスを最後に読めた時刻（`harness.rs`、#296）。読めない判断待ちで「待つ」と
+    /// 答えたあとに、読めるようになってからまた読めなくなったかを見分ける。ほかのロックを持ったまま
+    /// 取ってよい。
+    harness_readable: Mutex<HashMap<String, Timestamp>>,
+    /// 読めないハーネスの判断待ちに「待つ」と答えた（取り下げを含む）時刻。企画・ハーネス・理由ごと
+    /// （`harness.rs`、#296）。ほかのロックを持ったまま取ってよい。
+    harness_waited: Mutex<HashMap<String, Timestamp>>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
     queue_retry: Mutex<send_queue::QueueRetry>,
     /// ドレインの期限（unix 秒）。0 はドレインしていない（`service/drain.rs`）。
@@ -871,6 +880,8 @@ impl Service {
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),
             delta_tails: Mutex::default(),
+            harness_readable: Mutex::default(),
+            harness_waited: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
             drain_held: std::sync::atomic::AtomicU64::new(0),

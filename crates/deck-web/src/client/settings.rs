@@ -1,7 +1,8 @@
 use deck_api::{
-    AgentDefaults, AgentSettings, Effort, HarnessRef, HarnessesResponse, NotificationAttempt,
-    NotificationSettings, ProjectId, SetAgentSettingsRequest, SetNotificationSettingsRequest,
-    SetProjectHarnessRequest, SettingsRoute, SettingsTarget,
+    AgentDefaults, AgentSettings, AttentionLimits, Effort, HarnessRef, HarnessesResponse,
+    NotificationAttempt, NotificationSettings, ProjectId, SetAgentSettingsRequest,
+    SetAttentionLimitRequest, SetNotificationSettingsRequest, SetProjectHarnessRequest,
+    SettingsRoute, SettingsTarget,
 };
 
 use super::{ClientError, json_call, json_text, new_key};
@@ -42,6 +43,27 @@ pub async fn set_project_harness(
         idempotency_key: new_key(),
     })?;
     json_call("POST", SettingsRoute::SetProjectHarness.path(), Some(body)).await
+}
+
+/// 企画ごとの判断待ちの上限と1日の目安、いま止めている企画（`GET /v2/attention-limits`、#272）。
+pub async fn fetch_attention_limits() -> Result<AttentionLimits, ClientError> {
+    json_call("GET", SettingsRoute::GetAttentionLimits.path(), None).await
+}
+
+/// 企画の判断待ちの上限と1日の目安を決める。両方 `None` なら設定を消して既定に戻す
+/// （`POST /v2/attention-limits`）。
+pub async fn set_attention_limit(
+    project: ProjectId,
+    hold_limit: Option<u32>,
+    daily_target: Option<u32>,
+) -> Result<AttentionLimits, ClientError> {
+    let body = json_text(&SetAttentionLimitRequest {
+        project,
+        hold_limit,
+        daily_target,
+        idempotency_key: new_key(),
+    })?;
+    json_call("POST", SettingsRoute::SetAttentionLimit.path(), Some(body)).await
 }
 
 /// 判断待ちの通知（ntfy）の設定と、最後に送った結果（`GET /v2/notification-settings`）。
