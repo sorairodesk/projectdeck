@@ -262,6 +262,11 @@ pub struct LaunchStamp {
     )]
     #[schemars(with = "Option<ModelSource>")]
     pub model_source: Option<ModelSource>,
+    /// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
+    /// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
+    /// `AgentSession::cli_version` にあることがある）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_version: Option<String>,
 }
 
 /// [`ModelSource`] を読む。後の版が足した、この版の知らない層は `None` にする（行や応答ごと

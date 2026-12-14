@@ -22,13 +22,17 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         at,
         // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
         model_source: None,
+        // CLI の版は起動するときに読む。起こす側が起動のあとで入れる（[`crate::StartedSession`]、#671）。
+        cli_version: None,
     }
 }
 
 /// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。モデルを決めた層が変わったときも
-/// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。
+/// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。CLI の版は、新しい記録 `b` で版が
+/// 読めて、前の記録 `a` と違うときだけ違うとみなす（読めなかった起動では追記しない、#671）。
 pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
-    a.executor == b.executor
+    (b.cli_version.is_none() || a.cli_version == b.cli_version)
+        && a.executor == b.executor
         && a.model == b.model
         && a.model_source == b.model_source
         && a.effort == b.effort
@@ -205,6 +209,23 @@ mod tests {
         let mut sourced = later.clone();
         sourced.model_source = Some(deck_api::ModelSource::Track);
         assert!(!same_launch(&base, &sourced));
+    }
+
+    #[test]
+    fn a_new_cli_version_is_a_new_launch_but_an_unread_one_is_not() {
+        let mut base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        assert_eq!(base.cli_version, None, "版は起こす側が起動のあとで入れる");
+        base.cli_version = Some("2.1.33".into());
+        let mut later = launch_stamp("claude_code", &spec(), at("2026-12-14T01:00:00Z"));
+        // 読めなかった起動では追記しない。
+        assert!(same_launch(&base, &later));
+        later.cli_version = Some("2.1.33".into());
+        assert!(same_launch(&base, &later));
+        // CLI を更新したら追記する。前の記録に版がなくても、読めた版は残す。
+        later.cli_version = Some("2.1.34".into());
+        assert!(!same_launch(&base, &later));
+        base.cli_version = None;
+        assert!(!same_launch(&base, &later));
     }
 
     #[test]

@@ -133,8 +133,8 @@ impl Service {
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
-        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
-        runtime.start(spec).map_err(agent_error)?;
+        let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        stamp.cli_version = runtime.start(spec).map_err(agent_error)?.cli_version;
         self.note_launch(id, stamp);
         self.pump_locked(runtime);
         Ok(())

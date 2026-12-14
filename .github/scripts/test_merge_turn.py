@@ -79,13 +79,20 @@ class Update(unittest.TestCase):
 
     def setUp(self):
         self.calls = []
-        self.heads = ["aaa", "aaa", "bbb"]
+        self.heads = ["aaa", "aaa", "aaa", "bbb"]
         self._gh, self._sleep = merge_turn.gh_api, merge_turn.time.sleep
+
+        self.behind = 3
 
         def fake(path, *extra):
             self.calls.append((path, extra))
             if path.endswith("/pulls/10"):
-                return {"head": {"sha": self.heads.pop(0) if len(self.heads) > 1 else self.heads[0]}}
+                sha = self.heads.pop(0) if len(self.heads) > 1 else self.heads[0]
+                return {"head": {"sha": sha}, "base": {"ref": "develop"}}
+            if "/compare/" in path:
+                return {"behind_by": self.behind}
+            if extra and extra[0] == "-X" and extra[1] == "POST" and "dispatches" in path:
+                return None
             return {}
 
         merge_turn.gh_api = fake
@@ -97,7 +104,8 @@ class Update(unittest.TestCase):
     def test_presses_with_head_then_dispatches_on_new_head(self):
         prs = [pr(10, "behind", head="aaa", branch="lane-x")]
         self.assertEqual(update("o/r", 10, prs, "ci.yml"), TURN)
-        self.assertEqual(self.calls[0], ("repos/o/r/pulls/10/update-branch", ("-X", "PUT", "-f", "expected_head_sha=aaa")))
+        press = [c for c in self.calls if c[0].endswith("/update-branch")]
+        self.assertEqual(press, [("repos/o/r/pulls/10/update-branch", ("-X", "PUT", "-f", "expected_head_sha=aaa"))])
         self.assertEqual(self.calls[-1], ("repos/o/r/actions/workflows/ci.yml/dispatches", ("-X", "POST", "-f", "ref=lane-x")))
 
     def test_no_dispatch_when_head_never_changes(self):
@@ -107,29 +115,78 @@ class Update(unittest.TestCase):
         self.assertFalse(any("dispatches" in path for path, _ in self.calls))
 
     def test_refused_press_gives_the_pr_back(self):
+        fake = merge_turn.gh_api
+
         def refuse(path, *extra):
-            self.calls.append((path, extra))
             if path.endswith("/update-branch"):
+                self.calls.append((path, extra))
                 raise merge_turn.GitHubError("refusing to allow a GitHub App to create or update workflow")
-            return {}
+            return fake(path, *extra)
 
         merge_turn.gh_api = refuse
         prs = [pr(10, "behind", head="aaa", branch="lane-x")]
         self.assertEqual(update("o/r", 10, prs, "ci.yml", "auto-update"), TURN)
-        self.assertEqual(self.calls[1], ("repos/o/r/issues/10/labels/auto-update", ("-X", "DELETE")))
-        self.assertEqual(self.calls[2][0], "repos/o/r/issues/10/comments")
+        paths = [c[0] for c in self.calls]
+        self.assertIn("repos/o/r/issues/10/labels/auto-update", paths)
+        self.assertIn("repos/o/r/issues/10/comments", paths)
         self.assertFalse(any("dispatches" in path for path, _ in self.calls))
 
     def test_refused_press_without_label_is_an_error(self):
+        fake = merge_turn.gh_api
+
         def refuse(path, *extra):
-            raise merge_turn.GitHubError("no")
+            if path.endswith("/update-branch"):
+                raise merge_turn.GitHubError("no")
+            return fake(path, *extra)
 
         merge_turn.gh_api = refuse
         self.assertEqual(update("o/r", 10, [pr(10, "behind", head="aaa")]), ERROR_GITHUB)
 
+    def test_already_up_to_date_is_not_pressed(self):
+        self.behind = 0
+        prs = [pr(10, "behind", head="aaa", branch="lane-x")]
+        self.assertEqual(update("o/r", 10, prs, "ci.yml", "auto-update"), TURN)
+        paths = [c[0] for c in self.calls]
+        self.assertFalse(any(p.endswith("/update-branch") or "labels" in p or "dispatches" in p for p in paths))
+
+    def test_refused_but_already_up_to_date_keeps_the_label(self):
+        fake = merge_turn.gh_api
+        answers = [3, 0]  # 押す前は遅れている。断られたあと読み直すと取り込み済み。
+
+        def racing(path, *extra):
+            if "/compare/" in path:
+                self.calls.append((path, extra))
+                return {"behind_by": answers.pop(0)}
+            if path.endswith("/update-branch"):
+                self.calls.append((path, extra))
+                raise merge_turn.GitHubError("expected head sha didn't match current head ref")
+            return fake(path, *extra)
+
+        merge_turn.gh_api = racing
+        prs = [pr(10, "behind", head="aaa", branch="lane-x")]
+        self.assertEqual(update("o/r", 10, prs, "ci.yml", "auto-update"), TURN)
+        self.assertFalse(any("labels" in c[0] for c in self.calls))
+
     def test_no_turn_presses_nothing(self):
         self.assertEqual(update("o/r", None, [], "ci.yml"), TURN)
         self.assertEqual(self.calls, [])
+
+
+class GhApi(unittest.TestCase):
+    def test_empty_body_is_none(self):
+        real = merge_turn.subprocess.run
+
+        class Done:
+            def __init__(self, stdout):
+                self.stdout = stdout
+
+        try:
+            merge_turn.subprocess.run = lambda *a, **k: Done("")
+            self.assertIsNone(merge_turn.gh_api("repos/o/r/actions/workflows/ci.yml/dispatches", "-X", "POST"))
+            merge_turn.subprocess.run = lambda *a, **k: Done('{"a": 1}')
+            self.assertEqual(merge_turn.gh_api("repos/o/r/pulls/1"), {"a": 1})
+        finally:
+            merge_turn.subprocess.run = real
 
 
 class Answer(unittest.TestCase):
