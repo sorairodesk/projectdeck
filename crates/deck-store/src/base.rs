@@ -560,6 +560,18 @@ pub struct StoreWrite {
     pub response: Option<IdempotentResponse>,
 }
 
+/// Track の版1つの列（[`DeckStore::track_columns`]）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackColumnAt {
+    /// 版を書いた時刻（期間の前の版は期間の始め）。
+    pub at: Timestamp,
+    pub track: TrackId,
+    pub project: ProjectId,
+    pub column: Column,
+    /// この版でしまってあるか。
+    pub archived: bool,
+}
+
 /// deck-service が使う保存の窓口。本物は SQLite で、deck-service のテストは
 /// [`crate::fake::MemoryStore`] に差し替える。
 ///
@@ -647,6 +659,15 @@ pub trait DeckStore:
         since: Timestamp,
         until: Timestamp,
     ) -> Result<Vec<(Timestamp, deck_api::TurnFinished)>, StoreError>;
+    /// Track の列の移り変わりを、期間 `[since, until)` の分だけ版の古い順に読む。Track ごとの時間の
+    /// 使い方（#254）が使う。期間の前からある Track は、`since` より前の最後の版を `at` を `since` に
+    /// 直して先に入れる（期間の始めの列が分かるように）。版は消さないので、昔の期間も同じ答えになる。
+    /// 列が変わらない版（題名や区画だけを変えた版）もそのまま入れる。
+    fn track_columns(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+    ) -> Result<Vec<TrackColumnAt>, StoreError>;
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError>;
     /// [`DeckStore::timeline`] を `scope` で絞ったもの。並びとページの切り方は同じ。
     fn project_timeline(
