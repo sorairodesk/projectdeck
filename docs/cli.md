@@ -20,10 +20,13 @@
 | 答えていない判断待ちを見て、答える | [`attention list`・`attention answer`](#判断待ちattention) |
 | 判断待ちが溜まりすぎていないか、材料不足の割合 | [`attention stats`](#判断待ちattention) |
 | 看板のカード（Track）の状態、PR と CI | [`track list`・`track show`](#看板のカードtrack) |
+| Track をだれが作り、いつだれが採用したか | [`track provenance`](#看板のカードtrack) |
 | 番号や語で Track・Idea・判断待ちを探す | [`search`](#探すsearch) |
 | 思いつきを Idea として残す | [`idea add`](#ideaidea) |
 | 1週間の振り返り | [`weekly`](#週の振り返りweekly) |
 | どの企画・Track・実行役にいくら使ったか | [`cost`](#費用の台帳cost) |
+| 仕事の種類・モデルごとに、作業セッションがどれだけ採用・差し戻しになったか | [`run-tally`](#実績表run-tally) |
+| Track がどの列・判断待ちにどれだけいたか | [`time-use`](#時間の使い方time-use) |
 | Idea・Track に付けた計測の契約を見る・付ける・外す | [`measurement`](#計測の契約measurement) |
 | マージキューの並びと PR の状態を見る・順を変える・外す | [`queue`](#マージキューqueue) |
 | bot やエージェントが MCP の道具をいつ・どう呼んだか | [`mcp-calls`](#mcp-の呼び出しmcp-calls) |
@@ -64,7 +67,10 @@ deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と
 ```sh
 deck-cli track list [--project <企画のID>] [--column <列>]  # 列の順に。列は idea todo in_progress preview done all（既定は done 以外）
 deck-cli track show --id <Track の ID>                    # 判断待ちの数、PR と CI、区画、セッション
+deck-cli track provenance --id <Track の ID>              # だれが作ったか、いつだれが採用したか
 ```
+
+`track provenance` だけは `GET /v2/track-provenance?track=…`（#319）を読みます。作った人（利用者・統括 bot・Duet・窓口・Issue から取り込み）と、Idea から上げた記録を古い順に出し、窓口の `adopt_track` で上げたときは承認の文も出します。時刻はこの機械の時間帯です。
 
 ## 探す（search）
 
@@ -102,6 +108,22 @@ deck-cli cost [--days 7] [--project <企画のID>]  # 日数は既定 7、上限
 ```
 
 `GET /v2/cost-ledger`（#229）を、合計・企画ごと・Track ごと・実行役（役割とモデル）ごとに出します。金額は API の単価に直した目安で、請求額とは違います。Deck が動かしたセッションだけを数えます。台帳の API には企画で絞る口がないので、`--project` は受け取った台帳を手元で絞ります（合計はその企画の行、Track はその企画のもの）。実行役の行は企画に分かれていないので、絞っても全部の企画の分を出し、見出しにそう書きます。`--json` は絞らずに台帳をそのまま出します。
+
+## 実績表（run-tally）
+
+```sh
+deck-cli run-tally [--days 30] [--project <企画のID>]  # 日数は省けば全部、上限 365
+```
+
+`GET /v2/run-tally`（#247）を、仕事の種類（implement・research・review など）ごとの節に分け、実行役（名前・モデル・推論の強さ）ごとの行で出します。1行は件数、採用・差し戻し・取りやめ・失敗の内訳、費用と所要時間の中央値です。割合は出しません。件数が 5 より少ない行は省かずに「件数が少ない」の印を付けます（振り分けの根拠にしない行）。台帳のファイルが読めず記録を止めているときは、見出しの下にそう書きます。`--days` は最後の決着がその日数の中のものに絞ります。
+
+## 時間の使い方（time-use）
+
+```sh
+deck-cli time-use [--days 7] [--project <企画のID>]  # 日数は既定 7、上限 31
+```
+
+`GET /v2/time-use`（#254）を、Track ごとに、着手待ち・作業中・Preview・止まり・ほかの判断待ちにいた時間と、開いた判断待ちの数で出します。行は週の振り返りの「Track ごとの時間の使い方」と同じ形で、並びは API のまま（列にいた時間の長い順）です。仕組みを見直すための数字で、人の評価には使いません。
 
 ## 計測の契約（measurement）
 
@@ -264,11 +286,14 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`closed_counted`・`generated_at` |
 | `track list` | `TrackCard` の配列 | `track`・`open_attention`・`pr`・`lane_lock`・`sessions`・`display` |
 | `track show` | `TrackCard` 1つ | 同上 |
+| `track provenance` | `TrackProvenance` | `track`・`created_by`・`created_at`・`adoptions`（`at`・`by`・`approval`） |
 | `idea add`・`idea show` | `Idea`（`schema/api/Idea.schema.json`） | `id`・`text`・`state`・`target`・`issue`・`draft` |
 | `idea list` | `Idea` の配列 | 同上 |
 | `search` | `{ "tracks": [TrackCard], "ideas": [Idea], "attention": [AttentionItem] }` | 見つかったものだけ |
 | `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost`・`time_use` |
 | `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
+| `run-tally` | `RunTallyTable` | `recording`・`rows`（`kind`・`executor`・`model`・`effort`・`runs`・`adopted`・`reverted`・`abandoned`・`failed`・`median_cost_micro_usd`・`median_active_ms`・`thin`） |
+| `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`） |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
 | `queue list` | `MergeQueueEntry` の配列（並べた順） | `id`・`project`・`pr`・`title`・`base`・`state`・`position`・`updated_at`・`message` |

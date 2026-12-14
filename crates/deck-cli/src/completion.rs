@@ -116,6 +116,10 @@ const COMMANDS: &[Command] = &[
                 name: "show",
                 options: &["--id", "--json", "--server"],
             },
+            Action {
+                name: "provenance",
+                options: &["--id", "--json", "--server"],
+            },
         ],
         options: &[],
     },
@@ -172,6 +176,16 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         name: "cost",
+        actions: &[],
+        options: &["--days", "--project", "--json", "--server"],
+    },
+    Command {
+        name: "run-tally",
+        actions: &[],
+        options: &["--days", "--project", "--json", "--server"],
+    },
+    Command {
+        name: "time-use",
         actions: &[],
         options: &["--days", "--project", "--json", "--server"],
     },
