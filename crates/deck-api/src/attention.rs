@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
 use crate::{
-    AttentionId, BlockId, IdempotencyKey, RiskTier, SessionId, Timestamp, Truncation, WorkRef,
+    AttentionId, BlockId, IdempotencyKey, ReversalPlan, RiskTier, SessionId, Timestamp, Truncation,
+    WorkRef,
 };
 
 #[typeshare]
@@ -223,6 +224,12 @@ pub struct AttentionItem {
     /// 記録として残し、`GET /v2/attention-stats` の `auto_approved`・`auto_denied` に数える。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_policy: Option<bool>,
+    /// やったあとに戻せるか、戻し方、いつまで戻せるか（#268）。dot とクラウドのエージェントの質問に、
+    /// 頼んだ側が `ask_user` で渡したものを入れる（`reversible` の印だけのときは、`true` を「すぐ戻せる」
+    /// として入れる）。欠け（[`ReversalPlan::gaps`]）のあるものは判断待ちに載せない。ほかの判断待ちと、
+    /// 欄がない前の版の判断待ちは省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reversal: Option<ReversalPlan>,
     /// 画面に出す文言。サービスが応答と出来事を返すときに入れる。保存はしない。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<AttentionDisplay>,
@@ -437,6 +444,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }

@@ -97,6 +97,7 @@ pub(super) fn reissued(old: &AttentionItem, now: Timestamp) -> AttentionItem {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     }
 }
@@ -301,6 +302,7 @@ mod tests {
                 resolution: None,
                 risk: None,
                 by_policy: None,
+                reversal: None,
                 display: None,
             },
             Timestamp::from_unix_secs(10).unwrap(),
