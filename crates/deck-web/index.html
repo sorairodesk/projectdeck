@@ -19,7 +19,8 @@
   // "light" ならライト、"contrast" なら高いコントラスト、"system" なら端末の設定に合わせる
   // （prefers-contrast: more なら高いコントラスト、そうでなければ prefers-color-scheme）。
   // deck-ui と同じく、URL の `?theme=light`（`dark`・`contrast`）はこの端末の設定より先に従う。
-  // 文字の大きさ（`deck-web.text-size`）とコードのフォント（`deck-web.code-font`）も、ここで <html> に付ける。
+  // 文字の大きさ（`deck-web.text-size`）、コードのフォント（`deck-web.code-font`）、表示の密度
+  // （`deck-web.density`）も、ここで <html> に付ける。
   // 画面（WASM）は設定を書いたあと `deckApplyTheme()` を呼ぶ。配色の欄で選んだら URL の指定はやめ
   // （URL からも消す）、選んだものを当てる。ほかのタブで書き換えたときと、端末の設定が変わったときは、
   // ここで付け直す。値の名前と既定は src/theme.rs と同じにする。
@@ -27,6 +28,7 @@
     const key = "deck-web.theme";
     const sizeKey = "deck-web.text-size";
     const fontKey = "deck-web.code-font";
+    const densityKey = "deck-web.density";
     let asked = new URLSearchParams(location.search).get("theme");
     const system = window.matchMedia("(prefers-color-scheme: light)");
     const more = window.matchMedia("(prefers-contrast: more)");
@@ -66,6 +68,13 @@
       } else {
         delete root.dataset.codeFont;
       }
+      // 表示の密度（#238）。標準のときは付けない
+      const density = read(densityKey);
+      if (density === "compact" || density === "focus") {
+        root.dataset.density = density;
+      } else {
+        delete root.dataset.density;
+      }
     };
     apply();
     // 画面が呼ぶ関数は、見張りを付ける前に置く（付けるところで止まっても、選んだ見た目は当たる）
@@ -91,7 +100,7 @@
       }
     }
     window.addEventListener("storage", (event) => {
-      if (event.key === null || event.key === key || event.key === sizeKey || event.key === fontKey) {
+      if (event.key === null || event.key === key || event.key === sizeKey || event.key === fontKey || event.key === densityKey) {
         apply();
       }
     });

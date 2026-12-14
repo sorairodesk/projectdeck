@@ -102,6 +102,48 @@ impl TextSize {
     }
 }
 
+/// 表示の密度の保存先（#238）。
+pub const DENSITY_KEY: &str = "deck-web.density";
+
+/// 表示の密度（#238）。一覧のカードの余白と、補足の項目（`data-detail="more"`）の出し方を変える。
+/// 押す場所の大きさと文字の大きさは変えない。選んで開いている行と、判断待ちの右の欄はいつも全部出す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Density {
+    /// 余白を詰め、補足の項目を畳む。たくさんを見渡すとき。
+    Compact,
+    /// 今までどおり。
+    Standard,
+    /// 余白を広げ、長い本文も最初から開く。1件ずつ読んで決めるとき。
+    Focus,
+}
+
+impl Density {
+    pub const ALL: [Density; 3] = [Density::Compact, Density::Standard, Density::Focus];
+
+    pub const fn to_stored(self) -> &'static str {
+        match self {
+            Density::Compact => "compact",
+            Density::Standard => "standard",
+            Density::Focus => "focus",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Density::Compact => "詰める（補足は畳む）",
+            Density::Standard => "標準",
+            Density::Focus => "集中（ゆったり・全部開く）",
+        }
+    }
+
+    /// 保存した値から読む。無いか知らない値なら標準。
+    pub fn from_storage(value: Option<&str>) -> Self {
+        value
+            .and_then(|value| Self::ALL.into_iter().find(|d| d.to_stored() == value))
+            .unwrap_or(Density::Standard)
+    }
+}
+
 /// コードのフォントの保存先。
 pub const CODE_FONT_KEY: &str = "deck-web.code-font";
 
@@ -177,7 +219,47 @@ mod tests {
         for font in CodeFont::ALL {
             assert_eq!(CodeFont::from_storage(Some(font.to_stored())), font);
         }
+        assert_eq!(Density::from_storage(None), Density::Standard);
+        assert_eq!(Density::from_storage(Some("dense")), Density::Standard);
+        for density in Density::ALL {
+            assert_eq!(Density::from_storage(Some(density.to_stored())), density);
+        }
     }
+
+    #[test]
+    fn 密度は余白だけを変え押す場所と文字の大きさは変えない() {
+        let css = include_str!("../tokens.css");
+        let standard = block(css, ":root");
+        for density in ["compact", "focus"] {
+            let list = block(css, &format!(":root[data-density=\"{density}\"]"));
+            assert!(!list.is_empty());
+            for (name, _) in &list {
+                assert!(
+                    DENSITY_TOKENS.contains(name),
+                    "密度で余白のほかを変えている: --{name}"
+                );
+            }
+        }
+        for name in DENSITY_TOKENS {
+            assert!(
+                standard.iter().any(|(n, _)| *n == name),
+                "標準に --{name} がない"
+            );
+        }
+    }
+
+    #[test]
+    fn 判断待ちの右の欄は密度に関わらず全部出す() {
+        // 詰める密度で畳む印（data-detail="more"）は一覧の行にだけ付け、答える欄には付けない
+        assert!(!include_str!("view/answer.rs").contains("data-detail"));
+        let css = include_str!("../style/020-parts.css");
+        assert!(css.contains(
+            r#":root[data-density="compact"] [data-detail="more"]:not(.on [data-detail="more"])"#
+        ));
+    }
+
+    /// 密度で変えてよい変数。カードの内側の余白、行の上下の余白、一覧の間隔の倍率だけ。
+    const DENSITY_TOKENS: [&str; 3] = ["card-pad", "row-pad", "list-scale"];
 
     #[test]
     fn index_html_のスクリプトと同じ名前を使う() {
@@ -192,12 +274,18 @@ mod tests {
         }
         assert!(html.contains(&format!("const sizeKey = \"{TEXT_SIZE_KEY}\";")));
         assert!(html.contains(&format!("const fontKey = \"{CODE_FONT_KEY}\";")));
+        assert!(html.contains(&format!("const densityKey = \"{DENSITY_KEY}\";")));
         let css = include_str!("../tokens.css");
         // 標準・端末の標準のほかは、tokens.css に同じ名前の切り替えがある
         for size in [TextSize::Small, TextSize::Large] {
             let selector = format!(":root[data-text-size=\"{}\"] {{", size.to_stored());
             assert!(css.contains(&selector), "{selector}");
             assert!(html.contains(&format!("\"{}\"", size.to_stored())));
+        }
+        for density in [Density::Compact, Density::Focus] {
+            let selector = format!(":root[data-density=\"{}\"] {{", density.to_stored());
+            assert!(css.contains(&selector), "{selector}");
+            assert!(html.contains(&format!("\"{}\"", density.to_stored())));
         }
         for font in [CodeFont::Coding, CodeFont::Japanese] {
             let selector = format!(":root[data-code-font=\"{}\"] {{", font.to_stored());

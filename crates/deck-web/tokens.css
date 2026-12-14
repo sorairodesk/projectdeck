@@ -56,6 +56,10 @@
   --space-4: 8px;
   --space-5: 12px;
   --space-6: 16px;
+  /* 表示の密度（#238）で変わる余白。カードの内側、一覧の行の上下、一覧の間隔の倍率 */
+  --card-pad: var(--space-5);
+  --row-pad: var(--space-4);
+  --list-scale: 1;
   /* 11px はバッジ・件数・札などの短い印だけに使う。注記（meta・hint・経過・パス）は --text-note から */
   --text-xs: 11px;
   --text-note: 13px;
@@ -254,4 +258,18 @@
 }
 :root[data-code-font="japanese"] {
   --font-mono: "BIZ UDGothic", "Osaka-Mono", "Noto Sans Mono CJK JP", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+
+/* 表示の密度（#238）。変えるのは余白だけで、押す場所の大きさと文字の大きさはそのまま。
+   補足の項目を畳むのは style/020-parts.css の [data-detail="more"] */
+:root[data-density="compact"] {
+  --card-pad: var(--space-4);
+  --row-pad: var(--space-3);
+  --list-scale: 0.5;
+}
+
+:root[data-density="focus"] {
+  --card-pad: var(--space-6);
+  --row-pad: var(--space-5);
+  --list-scale: 1.5;
 }
