@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use deck_api::{CostLedger, CostLedgerRow, CostLedgerRowKind, CostTally, ProjectId, Timestamp};
+use deck_api::{
+    CostLedger, CostLedgerRow, CostLedgerRowKind, CostTally, ProjectId, Timestamp, TrackId,
+};
 
 use crate::claude_usage::{ShareRow, month_day, tokens, usd};
 
@@ -82,6 +84,36 @@ fn share_row(
             row.kind,
             CostLedgerRowKind::Unbound | CostLedgerRowKind::Shared
         ),
+    }
+}
+
+/// 作業の詳細に出す、その Track の期間の費用（#229 の③）。台帳の Track の行から作る。
+/// 「12/7〜12/13：$1.23・ターン 5・セッション 2（Deck の費用の 12.5%）」。この期間に動いて
+/// いなければ「12/7〜12/13：この Track で Deck が動かした分はない」。
+pub fn track_cost_line(ledger: &CostLedger, track: &TrackId, offset_secs: i64) -> String {
+    let last_day = Timestamp::from_unix_secs(ledger.until.unix_secs() - 1).unwrap_or(ledger.until);
+    let period = format!(
+        "{}〜{}",
+        month_day(ledger.since, offset_secs),
+        month_day(last_day, offset_secs)
+    );
+    let row = ledger
+        .by_track
+        .iter()
+        .find(|row| row.track.as_ref() == Some(track) && row.tally.turns > 0);
+    match row {
+        None => format!("{period}：この Track で Deck が動かした分はない"),
+        Some(row) => {
+            let share = share(&row.tally, &ledger.total);
+            format!(
+                "{period}：{}・ターン {}・セッション {}（Deck の費用の {}.{}%）",
+                usd(row.tally.cost_micro_usd),
+                row.tally.turns,
+                row.tally.sessions,
+                share / 10,
+                share % 10
+            )
+        }
     }
 }
 
@@ -198,5 +230,25 @@ mod tests {
         let tables = ledger_tables(&free, &HashMap::new(), 0).unwrap();
         assert_eq!(tables.by_project[0].share, 1000);
         assert_eq!(tables.by_project[0].cost, "$0");
+    }
+
+    #[test]
+    fn track_cost_line_finds_the_track_or_says_it_did_not_run() {
+        let ledger = ledger(12);
+        assert_eq!(
+            track_cost_line(&ledger, &TrackId("t1".into()), 0),
+            format!(
+                "{}〜{}：$6.15・ターン 3・セッション 1（Deck の費用の 50.0%）",
+                month_day(ledger.since, 0),
+                month_day(
+                    Timestamp::from_unix_secs(ledger.until.unix_secs() - 1).unwrap(),
+                    0
+                )
+            )
+        );
+        assert!(
+            track_cost_line(&ledger, &TrackId("other".into()), 0)
+                .ends_with("この Track で Deck が動かした分はない")
+        );
     }
 }
