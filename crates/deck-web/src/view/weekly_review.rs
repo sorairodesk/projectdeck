@@ -4,7 +4,9 @@
 //! Deck が動かした分の費用（#229）、まだ答えていない判断待ちを1枚に並べる。いちばん上には、前の週に
 //! 残っていたものの今（「前の週から」、#230 の次の段）を出す。文と数は [`crate::weekly_review`]。
 
-use deck_api::{ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyReview, WeeklyTrack};
+use deck_api::{
+    ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyPicks, WeeklyReview, WeeklyTrack,
+};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -55,6 +57,34 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
             }
         });
     };
+    // 来週の材料を頼んでいる間と、頼めなかったとき（通信の失敗）の文。
+    let picking = RwSignal::new(false);
+    let picks_failure = RwSignal::new(None::<String>);
+    let ask_picks = Callback::new(move |redo: bool| {
+        let Some(current) = data.get_untracked() else {
+            return;
+        };
+        let request = review::picks_request(&current, redo);
+        let mine = serial.get_value();
+        picking.set(true);
+        picks_failure.set(None);
+        spawn_local(async move {
+            let result = client::ask_weekly_picks(&request).await;
+            picking.try_set(false);
+            // 頼んでいる間に期間や企画を変えたら、古い答えで上書きしない。
+            if serial.try_get_value() != Some(mine) {
+                return;
+            }
+            match result {
+                Ok(found) => {
+                    data.try_set(Some(found));
+                }
+                Err(failure) => {
+                    picks_failure.try_set(Some(format!("来週の材料を選べませんでした：{failure}")));
+                }
+            }
+        });
+    });
     Effect::new(move |_| {
         project.track();
         days.track();
@@ -131,7 +161,16 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
                     <p class="weak loading"><span class="spinner" aria-hidden="true"></span>"取得中…"</p>
                 }
                 .into_any(),
-                Some(found) => view! { <ReviewBody review=found name_of=name_of /> }.into_any(),
+                Some(found) => view! {
+                    <ReviewBody
+                        review=found
+                        name_of=name_of
+                        picking=picking
+                        picks_failure=picks_failure
+                        ask_picks=ask_picks
+                    />
+                }
+                .into_any(),
             }}
         </div>
     }
@@ -141,8 +180,12 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
 fn ReviewBody(
     review: WeeklyReview,
     name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+    picking: RwSignal<bool>,
+    picks_failure: RwSignal<Option<String>>,
+    ask_picks: Callback<bool>,
 ) -> impl IntoView {
     let counts = review::counts(&review);
+    let picks = review.picks.clone();
     let breakdown = review::incident_breakdown(&review);
     let time_use = review::time_use_section(&review);
     let follow_up = review::follow_up_section(&review);
@@ -164,6 +207,7 @@ fn ReviewBody(
     view! {
         <p class="meta weekly-period">{period}</p>
         {follow_up.map(|section| view! { <FollowUpSection section=section name_of=name_of /> })}
+        <PicksSection picks=picks picking=picking failure=picks_failure ask=ask_picks />
         <ul class="weekly-counts">
             {counts.into_iter().map(|c: Count| view! {
                 <li class:warn=c.warn>
@@ -228,6 +272,81 @@ fn FollowUpSection(
                 {done}
             </ul>
         </section>
+    }
+}
+
+/// AI が選んだ来週の材料の節（#230）。ボタンで頼んだときだけ選ぶ。各材料から根拠の判断待ち・Track・PR
+/// へ移れる。
+#[component]
+fn PicksSection(
+    picks: Option<WeeklyPicks>,
+    picking: RwSignal<bool>,
+    failure: RwSignal<Option<String>>,
+    ask: Callback<bool>,
+) -> impl IntoView {
+    let label = review::picks_button_label(picks.as_ref());
+    let redo = label == "選び直す";
+    let (lines, reason) = match &picks {
+        Some(found) => (review::pick_lines(found), found.error.clone()),
+        None => (Vec::new(), None),
+    };
+    let empty = (picks.is_none()).then_some("まだ選んでいません。");
+    view! {
+        <section class="weekly-section" data-ui="weekly-picks">
+            <h2>{review::PICKS_TITLE}</h2>
+            <p class="meta">
+                "振り返りの項目から、来週考える材料を Claude が選びます。根拠の項目へ移って確かめてください。"
+            </p>
+            {reason.map(|m| view! { <Notice kind=NoticeKind::Warn>{m}</Notice> })}
+            {move || failure.get().map(|m| view! { <Notice kind=NoticeKind::Error>{m}</Notice> })}
+            <ul class="weekly-lines">
+                {empty.map(|m| view! { <li class="weak">{m}</li> })}
+                {lines.into_iter().map(|line| view! { <PickRow line=line /> }).collect_view()}
+            </ul>
+            <p>
+                <button type="button" disabled=move || picking.get() on:click=move |_| ask.run(redo)>
+                    {label}
+                </button>
+                {move || picking.get().then(|| view! {
+                    <span class="weak loading">
+                        <span class="spinner" aria-hidden="true"></span>
+                        "選んでいます…（数分かかることがあります）"
+                    </span>
+                })}
+            </p>
+        </section>
+    }
+}
+
+#[component]
+fn PickRow(line: review::PickLine) -> impl IntoView {
+    let evidence = line
+        .evidence
+        .into_iter()
+        .enumerate()
+        .map(|(n, (label, link))| {
+            let link = match link {
+                review::FollowUpLink::Decision(id) => {
+                    view! { <a href=route::attention_href(&id)>{label}</a> }.into_any()
+                }
+                review::FollowUpLink::Track(Some(project)) => {
+                    view! { <a href=route::works_href(&project)>{label}</a> }.into_any()
+                }
+                review::FollowUpLink::Track(None) => view! { <span>{label}</span> }.into_any(),
+                review::FollowUpLink::Pr(url) => view! {
+                    <a href=safe_external(url) target="_blank" rel="noopener noreferrer">{label}</a>
+                }
+                .into_any(),
+            };
+            view! { {(n > 0).then_some(" · ")}{link} }
+        })
+        .collect_view();
+    view! {
+        <li class="weekly-line">
+            <strong>{line.title}</strong>
+            <span>{line.reason}</span>
+            <span class="meta">"根拠："{evidence}</span>
+        </li>
     }
 }
 
