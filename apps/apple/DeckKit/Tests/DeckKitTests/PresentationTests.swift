@@ -89,6 +89,17 @@ final class PresentationTests: XCTestCase {
         XCTAssertEqual(state.sidebarGroups().last?.title, "紐づけなし")
     }
 
+    // Muse が提案した Track の作業には札を出し、ほかの作業には出さない（#464）。
+    func testProposedByBadge() throws {
+        let state = DeckState(Sample.snapshot(now: now))
+        let proposed = try XCTUnwrap(state.works.first { $0.work.project == "plant-log" && $0.work.issue == 12 })
+        XCTAssertEqual(state.proposedBy(proposed), "Muse")
+        let bike = try XCTUnwrap(state.works.first { $0.work.project == "bike" && $0.work.issue == 6 })
+        XCTAssertNil(state.proposedBy(bike))
+        let unlinked = try XCTUnwrap(state.works.first { $0.work.project == "plant-log" && $0.work.issue == 14 })
+        XCTAssertNil(state.proposedBy(unlinked))
+    }
+
     func testAttentionText() {
         let items = Sample.attention(now: now)
         XCTAssertEqual(Presentation.attentionTitle(items[0]), "Bash の実行を許可しますか")
