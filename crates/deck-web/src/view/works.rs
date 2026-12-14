@@ -35,10 +35,22 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
     // カードの「計測の契約」の札と、作業の詳細の欄が使う一覧（#205）。
     MeasurementIndex::provide();
+    // 作業の詳細の「時間の使い方」が使う、企画の Track ごとの直近7日の行（#254）。開いたときに1回だけ読む。
+    TimeUseIndex::provide(project.clone());
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
     let picked = RwSignal::new(Column::InProgress);
+    // 列の切り替え（タブ）を出す狭い画面か。画面の幅が変わったら合わせる（列の role が変わる）。
+    let narrow_now = RwSignal::new(narrow_screen());
+    let resize = window_event_listener(leptos::ev::resize, move |_| {
+        let now = narrow_screen();
+        if narrow_now.get_untracked() != now {
+            narrow_now.set(now);
+        }
+    });
+    on_cleanup(move || resize.remove());
+    let narrow = Signal::from(narrow_now);
     // bot の欄を開いているか。広い画面では看板の右に並べ、開け閉めを覚えておく（既定は閉じて、
     // 看板を広く使う。#351）。広くない画面では右から重ねて開き、開いたまま始めはしない。
     let bot_open = RwSignal::new(browser::wide_screen() && browser::stored_bot_pane_open());
@@ -169,21 +181,35 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             .into_any(),
         }}
         <Show when=move || summary.with(Option::is_some)>
+            // WAI-ARIA のタブの型（#706）：選んでいるタブだけ Tab で止まり、→・←・Home・End で焦点を
+            // 移す。列を出すのは Enter・Space（on:click）。
             <div class="col-switch" role="tablist" aria-label="列" data-ui="column-switch">
                 <For
                     each=move || columns.get()
                     key=|column| *column
                     children=move |column| {
                         let on = move || picked.get() == column;
+                        let keys = move |ev: web_sys::KeyboardEvent| {
+                            let list = columns.get_untracked();
+                            let at = list.iter().position(|c| *c == column).unwrap_or(0);
+                            if let Some(to) = cards::tab_key_target(&ev.key(), at, list.len()) {
+                                ev.prevent_default();
+                                focus_by_id(&column_tab_id(list[to]));
+                            }
+                        };
                         view! {
                             <button
                                 type="button"
                                 role="tab"
+                                id=column_tab_id(column)
                                 class="col-switch-item"
                                 class:on=on
                                 aria-selected=move || on().to_string()
+                                aria-controls=column_panel_id(column)
+                                tabindex=move || if on() { "0" } else { "-1" }
                                 data-ui-key=column_key(column)
                                 on:click=move |_| picked.set(column)
+                                on:keydown=keys
                             >
                                 {move || match counts(column) {
                                     0 if column == Column::Done => column_label(column).to_owned(),
@@ -213,7 +239,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
             <OutsideIssueBand shared=shared project=dot_project.clone() />
             <div
                 class="board"
-                role="list"
+                role=move || (!narrow.get()).then_some("list")
                 data-ui="works-board"
                 data-ui-key=board_key.clone()
                 on:touchstart=move |ev: web_sys::TouchEvent| {
@@ -236,7 +262,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
                     key=|column| *column
                     children={
                         let id = id.clone();
-                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked /> }
+                        move |column| view! { <WorkColumn shared=shared project=id.clone() column=column picked=picked narrow=narrow /> }
                     }
                 />
             </div>
@@ -250,6 +276,39 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     }
 }
 
+/// 列の切り替え（タブ）を出す画面の幅の上限（CSS の px、style/240-responsive.css の `@media (max-width: 759px)`）。
+const NARROW_MAX_PX: f64 = 759.0;
+
+/// 列の切り替え（タブ）を出す狭い画面か。
+fn narrow_screen() -> bool {
+    web_sys::window()
+        .and_then(|window| window.inner_width().ok())
+        .and_then(|width| width.as_f64())
+        .is_some_and(|width| width <= NARROW_MAX_PX)
+}
+
+/// 列の切り替えのタブの id。列の側の `aria-labelledby` から指す。
+fn column_tab_id(column: Column) -> String {
+    format!("col-tab-{}", column_key(column))
+}
+
+/// 列（タブの中身）の id。タブの `aria-controls` から指す。
+fn column_panel_id(column: Column) -> String {
+    format!("col-panel-{}", column_key(column))
+}
+
+/// id の要素に焦点を移す。
+fn focus_by_id(id: &str) {
+    use wasm_bindgen::JsCast;
+    if let Some(element) = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.get_element_by_id(id))
+        .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
+    {
+        let _ = element.focus();
+    }
+}
+
 /// スマホ幅で列を移る、左右のスワイプの長さ（CSS の px）。
 const SWIPE_PX: i32 = 60;
 
@@ -260,6 +319,8 @@ fn WorkColumn(
     column: Column,
     /// スマホ幅で出している列。ほかの列は CSS で隠す。
     picked: RwSignal<Column>,
+    /// 列の切り替え（タブ）を出す狭い画面か。狭い画面では列をタブの中身（tabpanel）にする。
+    narrow: Signal<bool>,
 ) -> impl IntoView {
     let board = project.clone();
     let minute = minute::current(shared.clock_skew);
@@ -290,8 +351,10 @@ fn WorkColumn(
         <section
             class="column"
             class:picked=move || picked.get() == column
-            role="listitem"
+            id=column_panel_id(column)
+            role=move || if narrow.get() { "tabpanel" } else { "listitem" }
             aria-label=column_label(column)
+            aria-labelledby=move || narrow.get().then(|| column_tab_id(column))
             data-ui="column"
             data-ui-key=column_key(column)
         >
@@ -749,6 +812,8 @@ fn TrackCardView(
                         <TrackModelPanel track=id.clone() model=model />
                         <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
                         <TrackCostPanel track=id.clone() />
+                    <TrackProvenancePanel track=id.clone() />
+                    <TrackTimeUsePanel track=id.clone() />
                         <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
                         // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                         {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
@@ -852,6 +917,88 @@ fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> 
             {move || error.get().map(|e| view! {
                 <Notice kind=NoticeKind::Error>{e}</Notice>
             })}
+        </details>
+    }
+}
+
+/// 企画の Track ごとの直近7日の時間の使い方（#254）。看板を開いたときに1回だけ読み、作業の詳細に配る。
+/// 読めなかったときは `None` のままにして、欄を出さない（詳細のほかの部分は止めない）。
+#[derive(Clone, Copy)]
+struct TimeUseIndex {
+    rows: RwSignal<Option<Vec<deck_api::WeeklyTimeUse>>>,
+}
+
+impl TimeUseIndex {
+    fn provide(project: ProjectId) {
+        let index = TimeUseIndex {
+            rows: RwSignal::new(None),
+        };
+        spawn_local(async move {
+            if let Ok(report) = client::fetch_time_use(&project).await {
+                index.rows.try_set(Some(report.rows));
+            }
+        });
+        provide_context(index);
+    }
+}
+
+/// 作業の詳細の「時間の使い方（直近7日）」（#254）。その Track の行がないか、全部 0 なら欄ごと出さない。
+#[component]
+fn TrackTimeUsePanel(track: String) -> impl IntoView {
+    let index = use_context::<TimeUseIndex>();
+    let key = track.clone();
+    let line = Memo::new(move |_| {
+        index?.rows.with(|rows| {
+            cards::track_time_use(rows.as_deref()?, &track).and_then(cards::track_time_use_line)
+        })
+    });
+    move || {
+        line.get().map(|line| {
+            view! {
+                <details class="fold" data-ui="track-time-use" data-ui-key=key.clone()>
+                    <summary>"時間の使い方（直近7日）"</summary>
+                    <p class="weak">{line}</p>
+                    <p class="hint">"判断の流れや確認の待ちを見直すための数字で、人の評価には使わない"</p>
+                </details>
+            }
+        })
+    }
+}
+
+/// 作業の詳細の「出どころ」（#319）。開いたときに Track の出所を読み、作った人と採用の記録を出す。
+/// 看板の全部のカードで読むと重いので、カードの面には出さない。
+#[component]
+fn TrackProvenancePanel(track: String) -> impl IntoView {
+    let lines = RwSignal::new(None::<Vec<String>>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || lines.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            let text = match client::fetch_track_provenance(&track.get_value()).await {
+                Ok(provenance) => {
+                    cards::track_provenance_lines(&provenance, now(), utc_offset_secs())
+                }
+                Err(failed) => vec![format!("出どころを取得できません：{failed}")],
+            };
+            lines.try_set(Some(text));
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-provenance" data-ui-key=key on:toggle=open>
+            <summary>"出どころ"</summary>
+            {move || match lines.get() {
+                None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+                Some(lines) => lines
+                    .into_iter()
+                    .map(|line| view! { <p class="weak">{line}</p> })
+                    .collect_view()
+                    .into_any(),
+            }}
+            <p class="hint">"Track を作った人と、Idea から上げた（採用した）記録"</p>
         </details>
     }
 }

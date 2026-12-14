@@ -105,9 +105,15 @@ public enum QueuedAnswerOutcome: Sendable, Equatable {
     case retryLater
     /// 受け付けられなかった（判断待ちが閉じていた、ないなど）。外して、理由を知らせる。
     case rejected(reason: String)
+    /// 戻し方がないので選んで進められないと断られた（`rollback_needed`、#668）。外して、判断待ちの欄で
+    /// 選べない理由と取り下げて聞き直す道を出す。判断待ちは開いたままなので、届かなかったとは知らせない。
+    case rollbackNeeded
 
     /// 送ったときの失敗を、待ち行列の扱いに分ける。
     public static func of(_ error: Error) -> QueuedAnswerOutcome {
+        if RollbackGate.needsRollback(error) {
+            return .rollbackNeeded
+        }
         guard let error = error as? DeckClientError, case .api(let api) = error else {
             // 届かない・HTTP の失敗・読めない応答・トークンの誤りは、直れば送れるので残す。
             return .retryLater

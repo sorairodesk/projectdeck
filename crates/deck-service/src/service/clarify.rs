@@ -1,8 +1,10 @@
-//! 作業の前の確認（clarify、#95 の最初の段）。
+//! 作業の前の確認（clarify と analyze、#95）と、企画ごとの原則（constitution）。
 //!
 //! 統括 dot は、Track の作業を `start_track_session` で始める前に、Issue と Track の書類を読んで、
 //! 作るものが変わる曖昧な点だけを `ask_user` で聞く（spec-kit の `/speckit.clarify` と同じく、
-//! 1回に5問まで、選択肢と推す案を付けて）。曖昧な点がなければ聞かない。
+//! 1回に5問まで、選択肢と推す案を付けて）。曖昧な点がなければ聞かない。あわせて、Issue の本文・
+//! Track の書類（計画）・完了の条件・企画の原則のあいだの食い違いを確かめる（spec-kit の
+//! `/speckit.analyze` にあたる）。作るものが変わる食い違いは問いにして `asked` に入れる。
 //!
 //! 始めるときは `clarify` で、何を確かめたかを渡す：
 //!
@@ -10,30 +12,56 @@
 //!   おやすみモードで推す案になった）だけを渡せる。開いたままの問い、答えずに閉じた問い、ほかの dot の
 //!   問いは断る。
 //! - `none`：聞くことがなかった理由の1行。小さい Track を遅くしないための道。
+//! - `analyzed`：突き合わせた結果。見つけた食い違いの `found`（5行まで）か、食い違いがなかった理由の
+//!   `none`（1行）。`asked`・`none` のどちらとも、単独でも渡せる。
 //!
-//! 答えは「作業の前に決めたこと」として作業セッションへの最初の指示の後ろに Deck が足す。dot が
-//! 指示に写し忘れても、作業セッションには届く。区画の待ちで後から始まるときも、足した指示のまま
-//! 始まる。
+//! 答えは「作業の前に決めたこと」、食い違いは「作業の前に確かめた食い違い」として、作業セッションへの
+//! 最初の指示の後ろに Deck が足す。dot が指示に写し忘れても、作業セッションには届く。区画の待ちで
+//! 後から始まるときも、足した指示のまま始まる。
+//!
+//! 企画の書類の `constitution.md`（`<data_dir>/docs/<企画の ID>/constitution.md`）があれば、
+//! 「この企画の原則」として指示の後ろに足す（`clarify` を省いたときも）。長いときは
+//! [`PRINCIPLES_MAX_CHARS`] 文字までにして、省いたことを1行書く。なければ何も足さない。
+//!
+//! PR が merge されたときの確かめ（converge、`dot_workers.rs`）は、足した指示から決めたこと・
+//! 食い違い・原則を読み戻して知らせに添える。
 //!
 //! `clarify` は今は省ける（必須にしない。Issue #95 の「任意・軽量」）。省いたときは何も足さない。
 
 use deck_api::{
-    ApiError, AttentionAnswer, AttentionId, AttentionItem, AttentionResolution, AttentionStatus,
-    CoordinatorId,
+    ApiError, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionResolution,
+    AttentionStatus, CoordinatorId, ProjectId,
 };
 use serde::Deserialize;
 
+use super::Service;
 use super::dot_questions::asker;
 use super::{conflict, invalid};
 
 /// 作業セッションへの最初の指示に足す節の見出し。
 const DECIDED_HEADING: &str = "## 作業の前に決めたこと";
+/// 突き合わせて見つけた食い違いの節の見出し。
+const CHECKED_HEADING: &str = "## 作業の前に確かめた食い違い";
 /// 足した節の終わりの区切り。
 const DECIDED_END: &str = "---";
 
+/// 企画の原則の書類（企画の書類のフォルダの直下）。
+pub(super) const PRINCIPLES_FILE: &str = "constitution.md";
+/// 企画の原則の節の見出し。
+const PRINCIPLES_HEADING: &str = "## この企画の原則";
+/// 原則の節の最初の文。
+const PRINCIPLES_INTRO: &str =
+    "企画の書類 constitution.md に書かれた、この企画の原則です。作業はこれに沿ってください。";
+/// 原則の節の終わり。原則の本文に `---` があっても読み戻せるよう、区切りの線とは別にする。
+const PRINCIPLES_END: &str = "（この企画の原則ここまで）";
+/// 指示に足す原則の長さの上限（文字）。
+pub(super) const PRINCIPLES_MAX_CHARS: usize = 4000;
+
 /// `asked` に渡せる問いの数の上限（spec-kit の clarify と同じ5問）。
 pub(super) const CLARIFY_ASKS_MAX: usize = 5;
-/// `none` の理由の長さの上限（文字）。
+/// `analyzed.found` に書ける食い違いの行の数の上限。
+pub(super) const ANALYZED_FOUND_MAX: usize = 5;
+/// `none` の理由と、食い違い1行の長さの上限（文字）。
 const NONE_MAX_CHARS: usize = 300;
 
 /// `start_track_session` の `clarify`。
@@ -43,49 +71,115 @@ pub(super) struct ClarifyArgs {
     #[serde(default)]
     pub asked: Vec<AttentionId>,
     pub none: Option<String>,
+    pub analyzed: Option<AnalyzedArgs>,
+}
+
+/// `clarify.analyzed`：Issue・Track の書類・完了の条件・原則を突き合わせた結果。
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AnalyzedArgs {
+    #[serde(default)]
+    pub found: Vec<String>,
+    pub none: Option<String>,
 }
 
 /// 作業の前の確認の結果。
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Clarified {
+pub(super) struct Clarified {
+    /// 曖昧な点を聞いたか。`asked`・`none` を省いて `analyzed` だけ渡したときは `None`。
+    pub(super) asked: Option<Asked>,
+    /// 食い違いを突き合わせたか。
+    pub(super) analyzed: Option<Analyzed>,
+}
+
+/// 曖昧な点の確認の結果。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Asked {
     /// 聞いた問いと答え（「作業の前に決めたこと」の行）。
     Decided(Vec<String>),
     /// 聞くことがなかった（確かめた理由）。
     Nothing(String),
 }
 
+/// 食い違いの突き合わせの結果。
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Analyzed {
+    /// 見つけた食い違い（「作業の前に確かめた食い違い」の行）。
+    Found(Vec<String>),
+    /// 食い違いがなかった（確かめた理由）。
+    Nothing(String),
+}
+
 impl Clarified {
-    /// 作業セッションへの最初の指示に足す。聞かなかったときは足さない。
+    /// 作業セッションへの最初の指示に足す。聞かなかった・食い違いがなかったときは足さない。
     pub(super) fn append_to(&self, prompt: &str) -> String {
-        match self {
-            Clarified::Decided(lines) => {
-                let list: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
-                // 後ろに続く Deck の進め方の文と分けるため、区切りの線で閉じる。
-                format!(
-                    "{}\n\n{DECIDED_HEADING}\n\n作業を始める前に、bot が曖昧な点を確かめて決めました。\
-                     これに沿って作ってください。\n\n{}\n\n{DECIDED_END}",
-                    prompt.trim_end(),
-                    list.join("\n")
-                )
-            }
-            Clarified::Nothing(_) => prompt.to_owned(),
+        let mut out = prompt.to_owned();
+        if let Some(Asked::Decided(lines)) = &self.asked {
+            out = section(
+                &out,
+                DECIDED_HEADING,
+                "作業を始める前に、bot が曖昧な点を確かめて決めました。これに沿って作ってください。",
+                lines,
+            );
         }
+        if let Some(Analyzed::Found(lines)) = &self.analyzed {
+            out = section(
+                &out,
+                CHECKED_HEADING,
+                "作業を始める前に、bot が Issue・Track の書類・完了の条件・企画の原則を突き合わせて、次の\
+                 食い違いを見つけました。作るものが変わる食い違いは、問いにして決めてあります。作るときは\
+                 これに気をつけてください。",
+                lines,
+            );
+        }
+        out
     }
 
     /// 承認の判断待ちの文に添える短い説明。
     pub(super) fn note(&self) -> String {
-        match self {
-            Clarified::Decided(lines) => format!("（作業の前に決めたこと {} 件）", lines.len()),
-            Clarified::Nothing(reason) => format!("（確かめて、聞くことなし：{reason}）"),
+        let mut parts = Vec::new();
+        match &self.asked {
+            Some(Asked::Decided(lines)) => {
+                parts.push(format!("作業の前に決めたこと {} 件", lines.len()));
+            }
+            Some(Asked::Nothing(reason)) => parts.push(format!("確かめて、聞くことなし：{reason}")),
+            None => {}
         }
+        match &self.analyzed {
+            Some(Analyzed::Found(lines)) => {
+                parts.push(format!("確かめた食い違い {} 件", lines.len()));
+            }
+            Some(Analyzed::Nothing(reason)) => parts.push(format!("食い違いなし：{reason}")),
+            None => {}
+        }
+        format!("（{}）", parts.join("、"))
     }
+}
+
+/// 箇条書きの節を、見出しと区切りの線で閉じて足す（後ろに続く Deck の進め方の文と分けるため）。
+fn section(prompt: &str, heading: &str, intro: &str, lines: &[String]) -> String {
+    let list: Vec<String> = lines.iter().map(|line| format!("- {line}")).collect();
+    format!(
+        "{}\n\n{heading}\n\n{intro}\n\n{}\n\n{DECIDED_END}",
+        prompt.trim_end(),
+        list.join("\n")
+    )
 }
 
 /// 指示に足した「作業の前に決めたこと」の行（[`Clarified::append_to`] の逆）。足していなければ空。
 /// 作業が終わったときの確かめ（converge）の知らせに添える。
 pub(super) fn decided_in(prompt: &str) -> Vec<String> {
+    listed_in(prompt, DECIDED_HEADING)
+}
+
+/// 指示に足した「作業の前に確かめた食い違い」の行。足していなければ空。
+pub(super) fn checked_in(prompt: &str) -> Vec<String> {
+    listed_in(prompt, CHECKED_HEADING)
+}
+
+fn listed_in(prompt: &str, heading: &str) -> Vec<String> {
     // 前の指示を写した指示もあるので、最後の節を読む。
-    let Some((_, rest)) = prompt.rsplit_once(&format!("\n\n{DECIDED_HEADING}\n\n")) else {
+    let Some((_, rest)) = prompt.rsplit_once(&format!("\n\n{heading}\n\n")) else {
         return Vec::new();
     };
     rest.lines()
@@ -93,6 +187,122 @@ pub(super) fn decided_in(prompt: &str) -> Vec<String> {
         .filter_map(|line| line.strip_prefix("- "))
         .map(str::to_owned)
         .collect()
+}
+
+/// 作業を始めた指示に Deck が足した、作業の前の確認の記録（PR が merge されたときの確かめに使う）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct BeforeWork {
+    /// 作業の前に決めたこと。
+    pub(crate) decided: Vec<String>,
+    /// 作業の前に確かめた食い違い。
+    pub(crate) checked: Vec<String>,
+    /// この企画の原則（指示に足したとおり。切ったときは切ったまま）。
+    pub(crate) principles: Option<String>,
+}
+
+impl BeforeWork {
+    /// 指示から読み戻す。
+    pub(super) fn read(prompt: &str) -> Self {
+        Self {
+            decided: decided_in(prompt),
+            checked: checked_in(prompt),
+            principles: principles_in(prompt),
+        }
+    }
+
+    /// 終わりの確かめで突き合わせるもの（決めたこと・食い違い）があるか。原則だけでは知らせない
+    /// （原則のある企画のすべての PR に知らせが届くのを避ける）。
+    pub(crate) fn to_check(&self) -> bool {
+        !self.decided.is_empty() || !self.checked.is_empty()
+    }
+}
+
+/// 企画の原則を、作業セッションへの最初の指示に足す。`principles` が空なら足さない。
+pub(super) fn with_principles(prompt: &str, principles: Option<&str>) -> String {
+    let Some(body) = principles.map(str::trim).filter(|p| !p.is_empty()) else {
+        return prompt.to_owned();
+    };
+    format!(
+        "{}\n\n{PRINCIPLES_HEADING}\n\n{PRINCIPLES_INTRO}\n\n{}\n\n{PRINCIPLES_END}",
+        prompt.trim_end(),
+        principles_body(body)
+    )
+}
+
+/// 原則の本文を、指示に足す形にする。Deck の節の見出しや区切りと同じ行は、読み戻しを狂わせない
+/// よう頭に `\` を付ける（Markdown では見出しにならず、そのまま読める）。長いときは
+/// [`PRINCIPLES_MAX_CHARS`] 文字までの行で切り、省いたことを1行書く。
+fn principles_body(text: &str) -> String {
+    let markers = [
+        PRINCIPLES_HEADING,
+        PRINCIPLES_END,
+        DECIDED_HEADING,
+        CHECKED_HEADING,
+    ];
+    let mut kept = Vec::new();
+    let mut used = 0;
+    let mut cut = false;
+    for line in text.lines() {
+        let line = if markers.contains(&line.trim()) {
+            format!("\\{line}")
+        } else {
+            line.to_owned()
+        };
+        let len = line.chars().count() + 1;
+        if used + len > PRINCIPLES_MAX_CHARS {
+            if kept.is_empty() {
+                // 1行目から長すぎるときは、行の途中で切る。
+                kept.push(line.chars().take(PRINCIPLES_MAX_CHARS).collect());
+            }
+            cut = true;
+            break;
+        }
+        used += len;
+        kept.push(line);
+    }
+    let mut body = kept.join("\n").trim_end().to_owned();
+    if cut {
+        body.push_str(&format!(
+            "\n\n（原則が長いので、{PRINCIPLES_MAX_CHARS} 文字までにしました。続きは企画の書類 \
+             constitution.md にあります。）"
+        ));
+    }
+    body
+}
+
+/// 指示に足した原則（[`with_principles`] の逆）。足していなければ `None`。
+pub(super) fn principles_in(prompt: &str) -> Option<String> {
+    let (_, rest) = prompt.rsplit_once(&format!("\n\n{PRINCIPLES_HEADING}\n\n"))?;
+    let rest = rest.strip_prefix(PRINCIPLES_INTRO)?.strip_prefix("\n\n")?;
+    let (body, _) = rest.split_once(&format!("\n\n{PRINCIPLES_END}"))?;
+    Some(body.to_owned())
+}
+
+impl Service {
+    /// 企画の原則の書類を読む。ないときは黙って `None`。あるのに読めない（大きすぎる、文章として
+    /// 読めない、開けない）ときは、足さずに journal に1行書いて `None`。
+    pub(super) fn project_principles(&self, project: &ProjectId) -> Option<String> {
+        match self.vault_doc(project, PRINCIPLES_FILE) {
+            Ok(doc) => match doc.text {
+                Some(text) => Some(text).filter(|t| !t.trim().is_empty()),
+                None => {
+                    eprintln!(
+                        "deck-service: 企画 {} の原則 {PRINCIPLES_FILE} が大きすぎるか文章として読めないので、作業の指示に足さない",
+                        project.0
+                    );
+                    None
+                }
+            },
+            Err(error) if error.kind == ApiErrorKind::NotFound => None,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: 企画 {} の原則 {PRINCIPLES_FILE} を読めないので、作業の指示に足さない: {}",
+                    project.0, error.message
+                );
+                None
+            }
+        }
+    }
 }
 
 /// `clarify` を確かめて、作業の前に決めたことにする。`attention` は ID から判断待ちを引く
@@ -106,11 +316,16 @@ pub(super) fn clarify(
     if !args.asked.is_empty() && args.none.is_some() {
         return Err(invalid("clarify の asked と none は片方だけ渡す"));
     }
+    let analyzed = args.analyzed.map(analyzed).transpose()?;
     let none = args.none.as_deref().map(one_line).filter(|s| !s.is_empty());
-    match (args.asked.is_empty(), none) {
-        (true, None) => Err(invalid(
-            "clarify には、聞いた問いの asked か、聞くことがなかった理由の none を渡す",
-        )),
+    let asked = match (args.asked.is_empty(), none) {
+        (true, None) if args.none.is_none() && analyzed.is_some() => None,
+        (true, None) => {
+            return Err(invalid(
+                "clarify には、聞いた問いの asked か、聞くことがなかった理由の none か、突き合わせた\
+                 結果の analyzed を渡す",
+            ));
+        }
         (false, Some(_)) => unreachable!("asked と none の両方は先に断っている"),
         (true, Some(reason)) => {
             if reason.chars().count() > NONE_MAX_CHARS {
@@ -118,7 +333,7 @@ pub(super) fn clarify(
                     "clarify の none は {NONE_MAX_CHARS} 文字までにする"
                 )));
             }
-            Ok(Clarified::Nothing(reason))
+            Some(Asked::Nothing(reason))
         }
         (false, None) => {
             if args.asked.len() > CLARIFY_ASKS_MAX {
@@ -141,8 +356,39 @@ pub(super) fn clarify(
                     attention(id)?.ok_or_else(|| invalid(format!("{} という問いはない", id.0)))?;
                 lines.push(decided_line(&item, overnight(id))?);
             }
-            Ok(Clarified::Decided(lines))
+            Some(Asked::Decided(lines))
         }
+    };
+    Ok(Clarified { asked, analyzed })
+}
+
+/// `clarify.analyzed` を確かめる。
+fn analyzed(args: AnalyzedArgs) -> Result<Analyzed, ApiError> {
+    let found: Vec<String> = args
+        .found
+        .iter()
+        .map(|line| one_line(line))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let none = args.none.as_deref().map(one_line).filter(|s| !s.is_empty());
+    let too_long = |line: &String| line.chars().count() > NONE_MAX_CHARS;
+    match (found.is_empty(), none) {
+        (false, Some(_)) => Err(invalid("clarify.analyzed の found と none は片方だけ渡す")),
+        (true, None) => Err(invalid(
+            "clarify.analyzed には、見つけた食い違いの found か、食い違いがなかった理由の none を渡す",
+        )),
+        (true, Some(reason)) if too_long(&reason) => Err(invalid(format!(
+            "clarify.analyzed の none は {NONE_MAX_CHARS} 文字までにする"
+        ))),
+        (true, Some(reason)) => Ok(Analyzed::Nothing(reason)),
+        (false, None) if found.len() > ANALYZED_FOUND_MAX => Err(invalid(format!(
+            "clarify.analyzed の found は {ANALYZED_FOUND_MAX} 行までにする（作るものが変わる食い違いは \
+             ask_user で聞いて asked に入れる）"
+        ))),
+        (false, None) if found.iter().any(too_long) => Err(invalid(format!(
+            "clarify.analyzed の found は1行 {NONE_MAX_CHARS} 文字までにする"
+        ))),
+        (false, None) => Ok(Analyzed::Found(found)),
     }
 }
 
@@ -245,6 +491,13 @@ mod tests {
         })
     }
 
+    fn asked(lines: Vec<&str>) -> Clarified {
+        Clarified {
+            asked: Some(Asked::Decided(lines.into_iter().map(Into::into).collect())),
+            analyzed: None,
+        }
+    }
+
     fn run(args: serde_json::Value, items: Vec<AttentionItem>) -> Result<Clarified, ApiError> {
         let args: ClarifyArgs = serde_json::from_value(args).unwrap();
         clarify(
@@ -261,9 +514,7 @@ mod tests {
         let decided = run(serde_json::json!({"asked": [mine(1)]}), vec![answered]).unwrap();
         assert_eq!(
             decided,
-            Clarified::Decided(vec![
-                "一覧の並びはどうする？ → 名前順（利用者が選んだ）".into()
-            ])
+            asked(vec!["一覧の並びはどうする？ → 名前順（利用者が選んだ）"])
         );
         let prompt = decided.append_to("#12 を直してください。\n");
         assert!(
@@ -291,8 +542,8 @@ mod tests {
         let decided = run(serde_json::json!({"asked": [mine(1)]}), vec![expired]).unwrap();
         assert_eq!(
             decided,
-            Clarified::Decided(vec![
-                "一覧の並びはどうする？ → 新しい順（期限までに答えがなく、推す案）".into()
+            asked(vec![
+                "一覧の並びはどうする？ → 新しい順（期限までに答えがなく、推す案）"
             ])
         );
         let night = ask(&mine(2).0, AttentionStatus::Answered, Some(choice(0)));
@@ -303,7 +554,7 @@ mod tests {
         })
         .unwrap();
         assert!(
-            matches!(&decided, Clarified::Decided(lines) if lines[0].ends_with("（おやすみモードで、推す案）"))
+            matches!(&decided.asked, Some(Asked::Decided(lines)) if lines[0].ends_with("（おやすみモードで、推す案）"))
         );
     }
 
@@ -316,7 +567,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             decided,
-            Clarified::Nothing("Issue に手順と完了の条件が書いてある".into())
+            Clarified {
+                asked: Some(Asked::Nothing(
+                    "Issue に手順と完了の条件が書いてある".into()
+                )),
+                analyzed: None,
+            }
         );
         assert_eq!(decided.append_to("指示"), "指示");
         assert_eq!(
@@ -351,10 +607,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             decided,
-            Clarified::Decided(vec![
-                "一覧の 並びは？ → 新しい順、名前順（直してほしいこと：名前は 大文字で）（利用者が選んだ）"
-                    .into(),
-                "一覧の並びはどうする？ → 青と 白（利用者が答えた）".into(),
+            asked(vec![
+                "一覧の 並びは？ → 新しい順、名前順（直してほしいこと：名前は 大文字で）（利用者が選んだ）",
+                "一覧の並びはどうする？ → 青と 白（利用者が答えた）",
             ])
         );
     }
@@ -403,5 +658,160 @@ mod tests {
         // 長すぎる理由。
         let long = "あ".repeat(301);
         assert!(run(serde_json::json!({"none": long}), vec![]).is_err());
+    }
+
+    #[test]
+    fn analyzed_goes_alone_with_asked_or_with_none() {
+        // 突き合わせだけ。
+        let found = run(
+            serde_json::json!({"analyzed": {"found": ["Issue は一覧\nだが計画は表", " "]}}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            found,
+            Clarified {
+                asked: None,
+                analyzed: Some(Analyzed::Found(vec!["Issue は一覧 だが計画は表".into()])),
+            }
+        );
+        assert_eq!(found.note(), "（確かめた食い違い 1 件）");
+        let prompt = found.append_to("実装して");
+        assert!(
+            prompt.starts_with("実装して\n\n## 作業の前に確かめた食い違い\n\n"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.ends_with("- Issue は一覧 だが計画は表\n\n---"),
+            "{prompt}"
+        );
+        let with_guide = format!("{prompt}\n\n［Deck での進め方］- 箇条ではない");
+        assert_eq!(
+            checked_in(&with_guide),
+            vec!["Issue は一覧 だが計画は表".to_string()]
+        );
+        assert!(decided_in(&with_guide).is_empty());
+
+        // 聞いた問いと一緒に。決めたことの後ろに食い違いが続く。
+        let answered = ask(&mine(1).0, AttentionStatus::Answered, Some(choice(1)));
+        let both = run(
+            serde_json::json!({"asked": [mine(1)], "analyzed": {"found": ["完了の条件に並びがない"]}}),
+            vec![answered],
+        )
+        .unwrap();
+        assert_eq!(
+            both.note(),
+            "（作業の前に決めたこと 1 件、確かめた食い違い 1 件）"
+        );
+        let prompt = both.append_to("実装して");
+        assert_eq!(
+            decided_in(&prompt),
+            vec!["一覧の並びはどうする？ → 名前順（利用者が選んだ）".to_string()]
+        );
+        assert_eq!(
+            checked_in(&prompt),
+            vec!["完了の条件に並びがない".to_string()]
+        );
+        assert!(
+            prompt.find(DECIDED_HEADING) < prompt.find(CHECKED_HEADING),
+            "{prompt}"
+        );
+
+        // 聞くことなし・食い違いなしは、指示に何も足さない。
+        let nothing = run(
+            serde_json::json!({"none": "Issue に書いてある", "analyzed": {"none": "計画と同じ"}}),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(nothing.append_to("実装して"), "実装して");
+        assert_eq!(
+            nothing.note(),
+            "（確かめて、聞くことなし：Issue に書いてある、食い違いなし：計画と同じ）"
+        );
+    }
+
+    #[test]
+    fn malformed_analyzed_is_refused() {
+        let six: Vec<String> = (0..=ANALYZED_FOUND_MAX)
+            .map(|n| format!("食い違い {n}"))
+            .collect();
+        let error = run(serde_json::json!({"analyzed": {"found": six}}), vec![]).unwrap_err();
+        assert!(error.message.contains("5 行まで"), "{}", error.message);
+        let five: Vec<String> = (0..ANALYZED_FOUND_MAX)
+            .map(|n| format!("食い違い {n}"))
+            .collect();
+        assert!(run(serde_json::json!({"analyzed": {"found": five}}), vec![]).is_ok());
+        for bad in [
+            serde_json::json!({"analyzed": {}}),
+            serde_json::json!({"analyzed": {"found": [" "]}}),
+            serde_json::json!({"analyzed": {"found": ["a"], "none": "b"}}),
+            serde_json::json!({"analyzed": {"none": "あ".repeat(301)}}),
+            serde_json::json!({"analyzed": {"found": ["あ".repeat(301)]}}),
+            // 空の none を analyzed で隠さない。
+            serde_json::json!({"none": " ", "analyzed": {"none": "b"}}),
+        ] {
+            assert!(run(bad.clone(), vec![]).is_err(), "{bad}");
+        }
+        let unknown: Result<ClarifyArgs, _> =
+            serde_json::from_value(serde_json::json!({"analyzed": {"found": [], "x": 1}}));
+        assert!(unknown.is_err());
+    }
+
+    #[test]
+    fn principles_are_added_and_read_back() {
+        assert_eq!(with_principles("実装して", None), "実装して");
+        assert_eq!(with_principles("実装して", Some(" \n ")), "実装して");
+        let text = "# 原則\n\n- テストを先に書く\n\n---\n\n## この企画の原則\n（この企画の原則ここまで）\n";
+        let prompt = with_principles("実装して\n", Some(text));
+        assert!(
+            prompt.starts_with("実装して\n\n## この企画の原則\n\n企画の書類 constitution.md"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.ends_with("\n\n（この企画の原則ここまで）"),
+            "{prompt}"
+        );
+        // 本文の中の見出しと終わりの行は、読み戻しを狂わせないよう `\` を付ける。
+        let body = principles_in(&prompt).unwrap();
+        assert_eq!(
+            body,
+            "# 原則\n\n- テストを先に書く\n\n---\n\n\\## この企画の原則\n\\（この企画の原則ここまで）"
+        );
+        // 後ろに決めたことと Deck の進め方が続いても読める。決めたことの読み戻しも狂わない。
+        let answered = ask(&mine(1).0, AttentionStatus::Answered, Some(choice(0)));
+        let decided = run(serde_json::json!({"asked": [mine(1)]}), vec![answered]).unwrap();
+        let full = format!("{}\n\n［Deck での進め方］", decided.append_to(&prompt));
+        let before = BeforeWork::read(&full);
+        assert_eq!(before.principles.as_deref(), Some(body.as_str()));
+        assert_eq!(before.decided.len(), 1);
+        assert!(before.checked.is_empty());
+        assert!(before.to_check());
+        // 原則だけでは、終わりの確かめはしない。
+        assert!(!BeforeWork::read(&prompt).to_check());
+        assert_eq!(BeforeWork::read("実装して"), BeforeWork::default());
+    }
+
+    #[test]
+    fn long_principles_are_cut_at_a_line_and_say_so() {
+        let line = "あ".repeat(99);
+        let text = vec![line.as_str(); 100].join("\n");
+        let prompt = with_principles("実装して", Some(&text));
+        let body = principles_in(&prompt).unwrap();
+        assert!(body.contains("4000 文字までにしました"), "{body}");
+        let kept = body.split("\n\n（原則が長いので").next().unwrap();
+        assert_eq!(kept.lines().count(), 40, "行の途中で切らない");
+        assert!(kept.chars().count() <= PRINCIPLES_MAX_CHARS);
+        // 1行だけで長すぎるときは、その行の途中で切る。
+        let one = "い".repeat(PRINCIPLES_MAX_CHARS + 10);
+        let body = principles_in(&with_principles("実装して", Some(&one))).unwrap();
+        assert!(
+            body.starts_with(&"い".repeat(PRINCIPLES_MAX_CHARS)),
+            "{body}"
+        );
+        assert!(!body.starts_with(&"い".repeat(PRINCIPLES_MAX_CHARS + 1)));
+        assert!(body.contains("4000 文字までにしました"));
+        // 短い原則は切らない。
+        let short = principles_in(&with_principles("実装して", Some("短い"))).unwrap();
+        assert_eq!(short, "短い");
     }
 }

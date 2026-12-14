@@ -9,7 +9,8 @@ use deck_api::{
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
     PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WeeklyTimeUse, WorkRef,
+    percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -554,6 +555,108 @@ pub fn with_track_kind(tags: &[Tag], kind: Option<&str>) -> Vec<Tag> {
         next.insert(index, tag);
     }
     next
+}
+
+/// 狭い画面の列の切り替え（タブ）で、キーを押したとき焦点を移す先のタブの位置（#706）。
+/// WAI-ARIA のタブの型（<https://www.w3.org/WAI/ARIA/apg/patterns/tabs/>）のとおり、→・← で隣へ
+/// （端では反対の端へ）、Home・End で最初・最後へ。ほかのキーとタブのない組は `None`。
+pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let at = at.min(len - 1);
+    match key {
+        "ArrowRight" => Some((at + 1) % len),
+        "ArrowLeft" => Some((at + len - 1) % len),
+        "Home" => Some(0),
+        "End" => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Track の出所（#319）を取る口のパス（`GET /v2/track-provenance?track=…`）。
+pub fn track_provenance_path(track: &str) -> String {
+    format!(
+        "{}?track={}",
+        deck_api::TRACK_PROVENANCE_PATH,
+        percent_encode(track)
+    )
+}
+
+/// Track を作った・採用したのがだれかの名前（#319）。
+pub fn track_actor_label(actor: &TrackActor) -> String {
+    match actor {
+        TrackActor::User => "利用者".to_owned(),
+        TrackActor::Dot(_) => "統括の bot".to_owned(),
+        TrackActor::Duet => "Duet".to_owned(),
+        TrackActor::Gateway(name) => format!("窓口の {name}"),
+        TrackActor::Imported => "GitHub の Issue から取り込み".to_owned(),
+    }
+}
+
+/// 作業の詳細の「出どころ」の行（#319）。作った人と、採用の記録を古い順に。時刻は [`clock`] の書き方。
+pub fn track_provenance_lines(
+    provenance: &TrackProvenance,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<String> {
+    let when = |at: Option<Timestamp>| at.map(|at| format!("（{}）", clock(at, now, offset)));
+    let mut lines = vec![format!(
+        "作った：{}{}",
+        track_actor_label(&provenance.created_by),
+        when(provenance.created_at).unwrap_or_default()
+    )];
+    if provenance.adoptions.is_empty() {
+        lines.push("採用：まだ".to_owned());
+    }
+    for adoption in &provenance.adoptions {
+        let mut line = format!(
+            "採用：{}{}",
+            track_actor_label(&adoption.by),
+            when(Some(adoption.at)).unwrap_or_default()
+        );
+        if let Some(approval) = &adoption.approval {
+            line.push_str(&format!("・承認：{approval}"));
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// 企画の Track ごとの時間の使い方を取る口のパス（`GET /v2/time-use?project=…`、#254）。期間は
+/// api の既定（直近 [`deck_api::TIME_USE_DAYS`] 日）のまま。
+pub fn time_use_path(project: &str) -> String {
+    format!(
+        "{}?project={}",
+        deck_api::TIME_USE_PATH,
+        percent_encode(project)
+    )
+}
+
+/// 時間の使い方の行から、その Track の行を選ぶ。
+pub fn track_time_use<'a>(rows: &'a [WeeklyTimeUse], track: &str) -> Option<&'a WeeklyTimeUse> {
+    rows.iter().find(|row| row.track.0 == track)
+}
+
+/// 作業の詳細に出す、その Track の時間の使い方の1行（#254）。「着手待ち 5時間0分・作業中 40分・
+/// 判断待ち 3時間0分・開いた判断待ち 2 件」。0 の項目は省き、全部 0 なら `None`（欄ごと出さない）。
+/// 時間の書き方は週の振り返りと同じ（[`crate::weekly_review::time_span`]）。
+pub fn track_time_use_line(row: &WeeklyTimeUse) -> Option<String> {
+    let mut parts: Vec<String> = [
+        ("着手待ち", row.todo_secs),
+        ("作業中", row.in_progress_secs),
+        ("Preview", row.preview_secs),
+        ("止まり", row.blocked_secs),
+        ("判断待ち", row.waiting_secs),
+    ]
+    .into_iter()
+    .filter(|(_, secs)| *secs > 0)
+    .map(|(label, secs)| format!("{label} {}", crate::weekly_review::time_span(secs)))
+    .collect();
+    if row.attention_opened > 0 {
+        parts.push(format!("開いた判断待ち {} 件", row.attention_opened));
+    }
+    (!parts.is_empty()).then(|| parts.join("・"))
 }
 
 pub fn priority_label(priority: Priority) -> &'static str {
@@ -1903,6 +2006,107 @@ mod tests {
             .map(|i| i.number)
             .collect();
         assert_eq!(numbers, [3, 2]);
+    }
+
+    #[test]
+    fn tab_keys_move_round_the_column_switch() {
+        assert_eq!(tab_key_target("ArrowRight", 0, 3), Some(1));
+        // 端では反対の端へ。
+        assert_eq!(tab_key_target("ArrowRight", 2, 3), Some(0));
+        assert_eq!(tab_key_target("ArrowLeft", 0, 3), Some(2));
+        assert_eq!(tab_key_target("Home", 2, 5), Some(0));
+        assert_eq!(tab_key_target("End", 0, 5), Some(4));
+        // ほかのキーは焦点を動かさない（Enter・Space は押した列を出す）。
+        assert_eq!(tab_key_target("Enter", 1, 3), None);
+        assert_eq!(tab_key_target("ArrowRight", 0, 0), None);
+    }
+
+    #[test]
+    fn provenance_lines_name_the_maker_and_each_adoption() {
+        use deck_api::{CoordinatorId, TrackAdoption};
+        let made = Timestamp::from_unix_secs(at().unix_secs() - 3600).unwrap();
+        let mut provenance = TrackProvenance {
+            track: TrackId("t".into()),
+            created_by: TrackActor::Gateway("Muse".into()),
+            created_at: Some(made),
+            adoptions: vec![],
+        };
+        let lines = |p: &TrackProvenance| track_provenance_lines(p, at(), 0);
+        assert_eq!(
+            lines(&provenance),
+            [
+                format!("作った：窓口の Muse（{}）", clock(made, at(), 0)),
+                "採用：まだ".to_owned()
+            ]
+        );
+        provenance.created_by = TrackActor::Imported;
+        provenance.created_at = None;
+        provenance.adoptions = vec![
+            TrackAdoption {
+                at: at(),
+                by: TrackActor::Dot(CoordinatorId("c".into())),
+                approval: Some("チャットで 12/14 11:38 に指示".into()),
+            },
+            TrackAdoption {
+                at: at(),
+                by: TrackActor::User,
+                approval: None,
+            },
+        ];
+        let now = clock(at(), at(), 0);
+        assert_eq!(
+            lines(&provenance),
+            [
+                "作った：GitHub の Issue から取り込み".to_owned(),
+                format!("採用：統括の bot（{now}）・承認：チャットで 12/14 11:38 に指示"),
+                format!("採用：利用者（{now}）"),
+            ]
+        );
+        assert_eq!(track_actor_label(&TrackActor::Duet), "Duet");
+        assert_eq!(
+            track_provenance_path("a b"),
+            "/v2/track-provenance?track=a%20b"
+        );
+    }
+
+    #[test]
+    fn time_use_line_picks_the_track_and_skips_zeros() {
+        let row = |track: &str| WeeklyTimeUse {
+            track: TrackId(track.into()),
+            project: ProjectId("p".into()),
+            title: Some("題".into()),
+            todo_secs: 0,
+            in_progress_secs: 0,
+            preview_secs: 0,
+            blocked_secs: 0,
+            waiting_secs: 0,
+            attention_opened: 0,
+        };
+        let mut busy = row("t");
+        busy.todo_secs = 5 * 3600;
+        busy.in_progress_secs = 40 * 60;
+        busy.waiting_secs = 3 * 3600;
+        busy.attention_opened = 2;
+        let rows = vec![row("other"), busy];
+        let picked = track_time_use(&rows, "t").unwrap();
+        assert_eq!(
+            track_time_use_line(picked).as_deref(),
+            Some("着手待ち 5時間0分・作業中 40分・判断待ち 3時間0分・開いた判断待ち 2 件")
+        );
+        // 全部 0 の行と、行のない Track は欄ごと出さない。
+        assert_eq!(
+            track_time_use_line(track_time_use(&rows, "other").unwrap()),
+            None
+        );
+        assert!(track_time_use(&rows, "none").is_none());
+        let mut stuck = row("s");
+        stuck.preview_secs = 2 * 86_400 + 3600;
+        stuck.blocked_secs = 30;
+        assert_eq!(
+            track_time_use_line(&stuck).as_deref(),
+            Some("Preview 2日1時間・止まり 30秒")
+        );
+        assert_eq!(time_use_path("a b"), "/v2/time-use?project=a%20b");
     }
 
     fn tags(names: &[&str]) -> Vec<Tag> {

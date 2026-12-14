@@ -6,6 +6,8 @@ struct AttentionListView: View {
     @Environment(DeckModel.self) var model
     @Environment(\.deckNow) var now
     @State var showsResolved = false
+    /// 表示の密度（#238）。詰めるときは補足の項目を畳む。
+    @AppStorage(Density.settingsKey) private var densityRaw = Density.standard.rawValue
 
     private var open: [AttentionItem] {
         (model.state?.attention ?? []).sorted { $0.created_at > $1.created_at }
@@ -88,7 +90,8 @@ struct AttentionListView: View {
                 Text(Presentation.attentionTitle(item)).fontWeight(.semibold)
                 Text(meta(item)).font(.caption).foregroundStyle(Theme.ink2)
                 ReversalBadge(plan: item.reversal)
-                if let recommendation = Presentation.recommendation(item) {
+                // 推奨の案は補足。開いた答えの欄ではいつも出す（#238）。
+                if Density.stored(densityRaw).showsDetails, let recommendation = Presentation.recommendation(item) {
                     Text(recommendation).font(.caption).foregroundStyle(Theme.ink2)
                 }
             }
@@ -126,5 +129,33 @@ struct AttentionDetailView: View {
         }
         .deckScreen()
         .inlineTitle("判断待ち")
+    }
+}
+
+/// 戻し方がなく選んで進められない判断待ち（#668）の、理由と次の一手。取り下げると、戻し方を付けて
+/// 聞き直すよう頼んだ側に返る。答える前から分かるときと、選んで断られたときに選択肢の上に出す。
+struct RollbackNotice: View {
+    let item: AttentionItem
+    @Environment(DeckModel.self) var model
+    @State private var sending = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(RollbackGate.blockedText).font(.subheadline.weight(.semibold))
+            Text(RollbackGate.dismissNote).font(.caption).foregroundStyle(Theme.ink2)
+            Button(RollbackGate.dismissLabel) {
+                sending = true
+                Task {
+                    await model.answer(item, with: RollbackGate.dismissAnswer)
+                    sending = false
+                }
+            }
+            .buttonStyle(DeckButtonStyle())
+            .disabled(sending)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.amberFill, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .contain)
     }
 }
