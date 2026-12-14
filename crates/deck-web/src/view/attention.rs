@@ -15,6 +15,7 @@ use deck_api::{
     StateSnapshot, ThreadPost, ThreadRoute, Timestamp,
 };
 use leptos::prelude::*;
+use wasm_bindgen::JsCast as _;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::attention_context::{Conversation, Links, conversation_of, project_of, related_threads};
@@ -195,6 +196,31 @@ pub fn AttentionPage(
             selected.set(Some(first));
         }
     });
+    // 答えた判断待ちが一覧から消えて焦点が文書の頭へ落ちたら、一覧の同じ位置の次の1件（なければ前の1件、
+    // それもなければ「未回答」）へ焦点を移す（#704）。消える前の位置を覚えておく。
+    let place = StoredValue::new(None::<(AttentionId, usize)>);
+    Effect::new(move |_| {
+        let Some(id) = selected.get() else {
+            return;
+        };
+        let ids: Vec<AttentionId> = entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        if let Some(index) = ids.iter().position(|other| other == &id) {
+            place.set_value(Some((id, index)));
+            return;
+        }
+        let Some(index) = place
+            .try_update_value(|p| p.take_if(|(was, _)| was == &id).map(|(_, index)| index))
+            .flatten()
+        else {
+            return;
+        };
+        let next = ids.get(index).or(ids.last()).cloned();
+        request_animation_frame(move || focus_after_answer(next.as_ref()));
+    });
     // 選んだ1件。スヌーズ中のものも選んで読める。
     let current = Memo::new(move |_| {
         let id = selected.get()?;
@@ -215,6 +241,7 @@ pub fn AttentionPage(
                         <button
                             type="button"
                             class="tab"
+                            data-ui="attention-open-tab"
                             class:on=move || !show_resolved.get()
                             aria-pressed=move || (!show_resolved.get()).to_string()
                             on:click=move |_| show_resolved.set(false)
@@ -284,6 +311,38 @@ pub fn AttentionPage(
                 </div>
             </div>
         </Show>
+    }
+}
+
+/// 答えた判断待ちが消えたあと、焦点が落ちていれば（文書の頭か、なにもない）、一覧の `next` の行へ、
+/// なければ「未回答」のタブへ焦点を置く。ほかへ焦点を移していれば動かさない。ID を CSS の選び方に埋めない
+/// よう、行を集めて比べる。
+fn focus_after_answer(next: Option<&AttentionId>) {
+    let document = document();
+    let lost = document.active_element().is_none_or(|active| {
+        document.body().is_some_and(|body| *body == active) || !active.is_connected()
+    });
+    if !lost {
+        return;
+    }
+    let row = next.and_then(|next| {
+        let rows = document
+            .query_selector_all(r#"[data-ui="attention-item"]"#)
+            .ok()?;
+        (0..rows.length())
+            .filter_map(|i| rows.get(i))
+            .filter_map(|node| node.dyn_into::<web_sys::HtmlElement>().ok())
+            .find(|row| row.get_attribute("data-ui-key").as_deref() == Some(next.0.as_str()))
+    });
+    let target = row.or_else(|| {
+        document
+            .query_selector(r#"[data-ui="attention-open-tab"]"#)
+            .ok()
+            .flatten()
+            .and_then(|tab| tab.dyn_into::<web_sys::HtmlElement>().ok())
+    });
+    if let Some(target) = target {
+        let _ = target.focus();
     }
 }
 
