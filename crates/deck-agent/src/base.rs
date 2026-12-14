@@ -177,6 +177,9 @@ impl SshKeys {
 pub struct StartedSession {
     pub id: SessionId,
     pub pid: u32,
+    /// 起動する前に読めた CLI の版（#225 の③）。起動の記録（[`crate::launch_stamp`]）に入れる（#671）。
+    /// 別の端末で動かすときと、読めなかったときは `None`。
+    pub cli_version: Option<String>,
 }
 
 /// 権限の確認への答え。deck-service が `AttentionAnswer` の `allow`・`deny` から作る。

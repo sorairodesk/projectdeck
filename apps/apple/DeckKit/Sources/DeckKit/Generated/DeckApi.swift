@@ -4296,8 +4296,12 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	/// モデルを決めた層（#613）。新しく始める・fork・その起こし直し以外の起動（統括 dot・スレッドの
 	/// 会話）と、層を残す前の版の記録は持たない。この版が知らない層も持たない扱いにする。
 	public let model_source: ModelSource?
+	/// 起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の
+	/// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
+	/// `AgentSession::cli_version` にあることがある）。
+	public let cli_version: String?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
@@ -4305,6 +4309,7 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 		self.settings_hash = settings_hash
 		self.at = at
 		self.model_source = model_source
+		self.cli_version = cli_version
 	}
 }
 
