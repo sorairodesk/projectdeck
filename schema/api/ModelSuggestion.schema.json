@@ -1,0 +1,152 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "SuggestedExecutor": {
+      "description": "提案の中の実行役1つと、その根拠の数。",
+      "properties": {
+        "adopted": {
+          "description": "採用の件数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "adoption_permille": {
+          "description": "採用の割合の見込み（Beta 分布の平均）。千分率。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "推論の強さ（省けば既定）。"
+        },
+        "evidence": {
+          "description": "根拠の文（「この種類では sonnet（claude_code・high）が 12 件中 9 件採用」）。",
+          "type": "string"
+        },
+        "executor": {
+          "description": "実行役の名前（分からなければ省く）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "high_permille": {
+          "description": "採用の割合の 90% 信用区間の上端（千分率）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "low_permille": {
+          "description": "採用の割合の 90% 信用区間の下端（千分率）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "median_cost_micro_usd": {
+          "description": "費用（100万分の1ドル）の中央値。",
+          "format": "int64",
+          "type": "integer"
+        },
+        "model": {
+          "description": "モデル。",
+          "type": "string"
+        },
+        "runs": {
+          "description": "数えた件数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "model",
+        "runs",
+        "adopted",
+        "adoption_permille",
+        "low_permille",
+        "high_permille",
+        "median_cost_micro_usd",
+        "evidence"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "振り分けの提案（`GET /v2/model-suggestion` の応答）。実績表（[`RunTallyRow`]）から決める根拠つきの\n目安で、Track・企画の設定のモデルが優先する。Deck はこの提案でモデルを変えない。\n\n- [`RUN_TALLY_THIN_RUNS`] 件より少ない実行役と、モデルの分からない行は候補にしない。\n- 順位は採用の Beta 分布（採用 + 1、それ以外 + 1）の平均。上の2つの差が 0.05 以内のときだけ、費用の\n  中央値の安い方を上にする。\n- 2番手の 90% 信用区間の上端が1番手の平均を超えるときだけ、2番手を試す候補として添える。乱数は使わず、\n  同じ実績からはいつも同じ答えになる。",
+  "properties": {
+    "explore": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SuggestedExecutor"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "試す候補（2番手が1番手を上回るかもしれないとき）。"
+    },
+    "kind": {
+      "description": "仕事の種類。",
+      "type": "string"
+    },
+    "note": {
+      "description": "提案の根拠か、提案がない理由の文。",
+      "type": "string"
+    },
+    "pick": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SuggestedExecutor"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "提案する実行役。件数が足りないときは省く。"
+    },
+    "project": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "絞った企画。"
+    },
+    "recording": {
+      "description": "台帳に記録しているか（[`RunTallyTable::recording`] と同じ）。",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "kind",
+    "recording",
+    "note"
+  ],
+  "title": "ModelSuggestion",
+  "type": "object"
+}
