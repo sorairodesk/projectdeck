@@ -1,9 +1,9 @@
 //! 週ごとの振り返り（#230 の最初の段）。「全体の流れ」のページの、もう1つの見せ方。
 //!
-//! 1週間の判断、終わった Track と止まった Track、作業の PR の失敗、Claude の使った量、まだ答えて
+//! 1週間の判断、終わった Track と止まった Track、作業の PR の失敗、Deck が動かした分の費用（#229）、まだ答えて
 //! いない判断待ちを1枚に並べる。文と数は [`crate::weekly_review`]。
 
-use deck_api::{ProjectId, WeeklyDecision, WeeklyIncident, WeeklyReview, WeeklyTrack};
+use deck_api::{ProjectId, Timestamp, WeeklyDecision, WeeklyIncident, WeeklyReview, WeeklyTrack};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -12,7 +12,7 @@ use crate::markdown::safe_external;
 use crate::route;
 use crate::sync::Shared;
 use crate::view::parts::{Notice, NoticeKind};
-use crate::view::time::{local_time, now};
+use crate::view::time::local_time;
 use crate::weekly_review::{self as review, Count};
 
 /// 振り返る日数の選び肢。
@@ -80,7 +80,7 @@ pub fn WeeklyReviewView(shared: Shared) -> impl IntoView {
     view! {
         <div class="weekly-review" data-ui="weekly-review">
             <p class="weak flow-about">
-                "1週間に決めた判断、終わった Track と止まった Track、PR の失敗、Claude の使った量、まだ答えていない判断待ちを1枚に並べます。"
+                "1週間に決めた判断、終わった Track と止まった Track、PR の失敗、Deck が動かした分の費用、まだ答えていない判断待ちを1枚に並べます。"
             </p>
             <div class="weekly-filters">
                 <div class="tabs" role="group" aria-label="期間">
@@ -143,10 +143,7 @@ fn ReviewBody(
 ) -> impl IntoView {
     let counts = review::counts(&review);
     let breakdown = review::incident_breakdown(&review);
-    let cost = review
-        .cost
-        .as_ref()
-        .map(|cost| review::cost_line(cost, review.since, now()));
+    let (since, until, scope) = (review.since, review.until, review.project.clone());
     let period = format!(
         "{} 〜 {}",
         local_time(review.since),
@@ -188,12 +185,70 @@ fn ReviewBody(
         <Section title="終わった Track" empty="この期間に終わった Track はありません。">
             {tracks_done.into_iter().map(|t| view! { <TrackRow track=t name_of=name_of /> }).collect_view()}
         </Section>
-        <section class="weekly-section">
-            <h2>"Claude の使った量"</h2>
-            {match cost {
-                Some(line) => view! { <p>{line}</p> }.into_any(),
-                None => view! { <p class="weak">"使った量を数えられませんでした。"</p> }.into_any(),
-            }}
+        <CostSection since=since until=until project=scope name_of=name_of />
+    }
+}
+
+/// 費用の節（#229）。振り返りと同じ期間で費用の台帳を読み、合計と費用の多い Track を出す。
+/// 稼働状況の「今のブロックの費用」は Claude Code 全体の分で、こちらは Deck が動かした分だけ。
+#[component]
+fn CostSection(
+    since: Timestamp,
+    until: Timestamp,
+    project: Option<ProjectId>,
+    name_of: impl Fn(&ProjectId) -> String + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    let found = RwSignal::new(None::<Result<review::WeeklyLedger, String>>);
+    let path = crate::cost_ledger::api_path(since, until);
+    spawn_local(async move {
+        let result = client::fetch_cost_ledger_at(&path)
+            .await
+            .map(|ledger| review::weekly_ledger(&ledger, project.as_ref()))
+            .map_err(|failure| format!("費用の台帳を取得できません：{failure}"));
+        found.try_set(Some(result));
+    });
+    let body = move || match found.get() {
+        None => view! { <p class="weak">"読み込み中…"</p> }.into_any(),
+        Some(Err(message)) => view! { <Notice kind=NoticeKind::Warn>{message}</Notice> }.into_any(),
+        Some(Ok(ledger)) => {
+            let total = match ledger.total {
+                Some(line) => view! { <p data-ui="weekly-cost-total">{line}</p> }.into_any(),
+                None => view! { <p class="weak">"この期間に Deck が動かした分はありません。"</p> }
+                    .into_any(),
+            };
+            let more = (ledger.more > 0).then(|| {
+                view! { <li class="weak">{format!("ほか {} 件は稼働状況の費用の台帳にあります。", ledger.more)}</li> }
+            });
+            view! {
+                {total}
+                <ul class="weekly-lines" data-ui="weekly-cost-tracks">
+                    {ledger.tracks.into_iter().map(|t| {
+                        let meta = match &t.project {
+                            Some(p) => format!("{} · {}", name_of(p), t.line),
+                            None => t.line.clone(),
+                        };
+                        let title = match &t.project {
+                            Some(p) => view! { <a href=route::works_href(p)>{t.label.clone()}</a> }.into_any(),
+                            None => view! { <span>{t.label.clone()}</span> }.into_any(),
+                        };
+                        view! {
+                            <li class="weekly-line">
+                                {title}
+                                <span class="meta">{meta}</span>
+                            </li>
+                        }
+                    }).collect_view()}
+                    {more}
+                </ul>
+            }
+            .into_any()
+        }
+    };
+    view! {
+        <section class="weekly-section" data-ui="weekly-cost">
+            <h2>"費用"</h2>
+            {body}
+            <p class="hint">"Deck が動かしたセッションの分。Claude Code がターンごとに出す API の単価での目安で、サブスクリプションの請求とは一致しない"</p>
         </section>
     }
 }

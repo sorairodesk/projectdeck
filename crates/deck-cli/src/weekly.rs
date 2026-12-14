@@ -77,7 +77,7 @@ pub fn fetch_weekly(cmd: &WeeklyCommand) -> Result<WeeklyReview, CliError> {
 }
 
 /// 時刻を、時差 `offset_secs` の時間帯の「12/14 09:15」にする。
-fn short(at: Timestamp, offset_secs: i32) -> String {
+pub(crate) fn short(at: Timestamp, offset_secs: i32) -> String {
     let local = Timestamp::from_unix_secs(at.unix_secs() + i64::from(offset_secs)).unwrap_or(at);
     let text = local.to_string();
     // 「2026-12-14T09:15:00Z」の月から分まで。
@@ -88,7 +88,7 @@ fn short(at: Timestamp, offset_secs: i32) -> String {
 }
 
 /// 金額（100万分の1ドル）を「$1.23」にする。
-fn usd(micro: i64) -> String {
+pub(crate) fn usd(micro: i64) -> String {
     let micro = micro.max(0);
     if micro == 0 {
         return "$0".into();
@@ -132,7 +132,7 @@ fn project_tag(project: Option<&deck_api::ProjectId>, filtered: bool) -> String 
 }
 
 /// 節の見出しと行。行が上限を超えたら残りの数だけ書く。
-fn section(lines: &mut Vec<String>, title: &str, rows: Vec<String>) {
+pub(crate) fn section(lines: &mut Vec<String>, title: &str, rows: Vec<String>) {
     lines.push(String::new());
     lines.push(format!("■ {title}（{}）", rows.len()));
     if rows.is_empty() {
