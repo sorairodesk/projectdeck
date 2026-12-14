@@ -1,10 +1,14 @@
 //! 「要素を選ぶ」ボタンと、選ぶ部品（`deck-pick`）を取り付ける場所。
 //!
 //! 帯・枠・指示の欄は `deck-pick` が shadow DOM の中に描く。ここは取り付けと、上の帯のボタンだけを持つ。
+//! 選ぶ部品は起動に要らないので、WASM を分けるビルドでは別の WASM に置き、最初の画面を出したあとに
+//! 読んで取り付ける（#520）。取り付けるまではボタンが出ない（使えるかどうかがまだ分からないため）。
 
 use deck_api::ProjectId;
 use deck_pick::{Options, Picker, Status};
 use leptos::prelude::*;
+use leptos::task::spawn_local;
+use wasm_bindgen::JsValue;
 
 use crate::route::{self, Page};
 use crate::sync::Shared;
@@ -26,12 +30,32 @@ impl Pick {
 
     /// mod の設定を変えたあとに呼ぶ。画面を移らなくても、上の帯のボタンが出たり消えたりする。
     pub fn reload(self) {
-        self.picker.with_value(|picker| {
-            if let Some(picker) = picker {
-                picker.reload();
-            }
-        });
+        spawn_local(picker_reload(self));
     }
+}
+
+// 選ぶ部品を呼ぶ所は、どれも分けた WASM の中に置く（ここから呼ぶと、部品が最初の WASM に戻る）。
+#[cfg_attr(feature = "split", lazy)]
+async fn picker_mount(options: Options) -> Result<Picker, JsValue> {
+    deck_pick::mount(options)
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn picker_toggle(pick: Pick) {
+    pick.picker.with_value(|picker| {
+        if let Some(picker) = picker {
+            picker.toggle();
+        }
+    });
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn picker_reload(pick: Pick) {
+    pick.picker.with_value(|picker| {
+        if let Some(picker) = picker {
+            picker.reload();
+        }
+    });
 }
 
 /// 上の帯のボタン。この画面で使えるとき（mod が有効な企画の画面）だけ出す。
@@ -39,13 +63,7 @@ impl Pick {
 pub fn PickButton(pick: Pick) -> impl IntoView {
     let available = Memo::new(move |_| pick.status.get().available);
     let picking = Memo::new(move |_| pick.status.get().picking);
-    let toggle = move |_| {
-        pick.picker.with_value(|picker| {
-            if let Some(picker) = picker {
-                picker.toggle();
-            }
-        });
-    };
+    let toggle = move |_| spawn_local(picker_toggle(pick));
     view! {
         <Show when=move || available.get()>
             <button
@@ -71,13 +89,16 @@ pub fn PickButton(pick: Pick) -> impl IntoView {
 #[component]
 pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoView {
     let host = NodeRef::<leptos::html::Div>::new();
+    let mounting = StoredValue::new(false);
     Effect::new(move |_| {
         let Some(element) = host.get() else {
             return;
         };
-        if pick.picker.with_value(Option::is_some) {
+        // 取り付けは1度だけ（分けた WASM を読むあいだに、もう一度呼ばれても付けない）。
+        if mounting.get_value() {
             return;
         }
+        mounting.set_value(true);
         let options = Options {
             host: element.into(),
             stylesheet: page_stylesheet(),
@@ -89,10 +110,12 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
             session_href: Box::new(route::session_href),
             on_status: Box::new(move |status| pick.status.set(status)),
         };
-        match deck_pick::mount(options) {
-            Ok(picker) => pick.picker.set_value(Some(picker)),
-            Err(error) => web_sys::console::error_1(&error),
-        }
+        spawn_local(async move {
+            match picker_mount(options).await {
+                Ok(picker) => pick.picker.set_value(Some(picker)),
+                Err(error) => web_sys::console::error_1(&error),
+            }
+        });
     });
     view! { <div class="up-host" node_ref=host></div> }
 }

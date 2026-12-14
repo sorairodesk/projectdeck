@@ -1355,6 +1355,7 @@ impl Service {
                 resolution: None,
                 risk: None,
                 by_policy: None,
+                reversal: None,
                 display: None,
             };
             let mut inner = lock(&self.inner);
@@ -1582,6 +1583,7 @@ mod tests {
             resolution: None,
             risk: None,
             by_policy: None,
+            reversal: None,
             display: None,
         }
     }

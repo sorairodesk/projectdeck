@@ -113,6 +113,7 @@ pub fn snapshot(now: Timestamp) -> StateSnapshot {
         resolution: None,
         risk: None,
         by_policy: None,
+        reversal: None,
         display: None,
     };
     let mut permission = attention(
