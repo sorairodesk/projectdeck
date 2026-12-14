@@ -46,6 +46,7 @@ mod devices;
 mod dot;
 mod export;
 mod ideas;
+mod measurement;
 mod merge_queue;
 mod projects;
 mod reports;
@@ -165,6 +166,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(weekly_review_routes())
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
+        .merge(measurement::routes())
         .merge(export::routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
@@ -293,6 +295,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
         repeat(service.clone(), every.coordinators, Service::watch_stalls),
         // 並列の作業が merge でぶつかりそうかを見張る（15分おき。中で間隔を数える）。
         repeat(service.clone(), every.coordinators, Service::watch_overlaps),
+        // 判断の答え合わせを週に1回開く（#216。中で間隔を数える）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::ask_calibration,
+        ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
         repeat(service.clone(), every.boards, Service::triage_board),

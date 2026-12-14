@@ -29,7 +29,8 @@
 //!   （`track_order.rs`）。止まりの見張りも、その企画の Todo を「始まらない」とは数えない。
 //! - 止めないもの：動いている作業セッション、すでに開いている判断待ち、dot が利用者に頼まれて始める作業。
 //! - 数えるのは、作業かセッションがその企画のもの（`activity::attention_of_project`）、その企画の dot の
-//!   質問、その企画の止まりの知らせ。リスクの段階の設定で Deck が答えたものは数えない。
+//!   質問、その企画の止まりの知らせ。リスクの段階の設定で Deck が答えたものと、判断の答え合わせ（#216）は
+//!   数えない。
 //! - 止めたら、その企画の dot に1回だけ、止めた理由（開いている数と上限）と戻る条件を知らせる。止めている
 //!   企画は `todo_notices.json` の `held` に、止めた時刻・数・知らせた時刻を残す。
 //! - 上限を下回ったら戻す。dot に止めたことを知らせていれば、次の Todo の知らせの頭に、戻したことを
@@ -48,7 +49,9 @@ use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};
 
 use super::dot_writes::{adopted_work, starts_without_approval};
-use super::{Service, dot_questions, is_ended, lock, stall_watch, track_order, tracks};
+use super::{
+    Service, calibration, dot_questions, is_ended, lock, stall_watch, track_order, tracks,
+};
 use crate::activity::attention_of_project;
 use crate::coordinator::coordinator_id;
 
@@ -180,6 +183,8 @@ pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<Project
         .open_attention
         .iter()
         .filter(|item| item.status == AttentionStatus::Open && !item.is_by_policy())
+        // 判断の答え合わせ（#216）は答えなくても困らない問いなので、作業を止める数には入れない。
+        .filter(|item| !calibration::is_calibration(&item.id))
     {
         let asker = dot_questions::asker(&item.id);
         let stall = stall_watch::parse_id(&item.id).map(|(_, project)| project);

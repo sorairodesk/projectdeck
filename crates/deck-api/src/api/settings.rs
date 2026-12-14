@@ -37,5 +37,11 @@ lane_routes! {
         /// MCP サーバーにつながるか試す（`initialize` と `tools/list`）。
         /// [`crate::McpServerNameRequest`] → [`crate::McpServerTest`]
         TestMcpServer = (Post, "/v2/mcp-servers/test", "test_mcp_server"),
+        /// MCP サーバーの取り込みの候補を見る（#88 の②）。値の鍵は返さない。
+        /// [`crate::McpImportRequest`] → [`crate::McpImportPreview`]
+        PreviewMcpImport = (Post, "/v2/mcp-servers/import/preview", "preview_mcp_import"),
+        /// 選んだ候補を取り込む。同じ名前があれば置き換える。
+        /// [`crate::McpImportRequest`] → [`crate::McpServerList`]
+        ImportMcpServers = (Post, "/v2/mcp-servers/import", "import_mcp_servers"),
     }
 }

@@ -556,7 +556,7 @@ fn spawn_board_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
 const OVERNIGHT_TICK: Duration = Duration::from_secs(60);
 
 /// おやすみモードの夜が終わったら、朝のまとめを携帯の通知で1通送る。期限の近い判断待ちの知らせ
-/// （#268）も、同じ1分ごとに見る。
+/// （#268）と、週に1回の費用の見張り（#229 の③）も、同じ1分ごとに見る。
 fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(OVERNIGHT_TICK);
@@ -566,6 +566,7 @@ fn spawn_overnight_tick(service: Arc<Service>) -> tokio::task::JoinHandle<()> {
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 service.overnight_tick();
                 service.remind_deadlines();
+                service.cost_watch_tick();
             })
             .await
             {

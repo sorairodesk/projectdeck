@@ -30,6 +30,8 @@ fn clamp_u32(value: usize) -> u32 {
 }
 
 pub(crate) fn message(message: &mut ConversationMessage, detail: Detail) {
+    // 鍵らしい文字列は、詳細度によらず伏せる（会話の記録から読んだ発言もここを通る。#228）。
+    crate::redact::redact_message(message);
     if detail == Detail::Full {
         return;
     }
@@ -56,6 +58,9 @@ pub(crate) fn message(message: &mut ConversationMessage, detail: Detail) {
 pub(crate) fn event(mut event: DeckEvent, detail: Detail) -> Option<DeckEvent> {
     match &mut event {
         DeckEvent::MessageDelta(_) if detail == Detail::Summary => return None,
+        DeckEvent::MessageDelta(delta) => {
+            crate::redact::redact_in_place(&mut delta.text, &mut Default::default());
+        }
         DeckEvent::MessageAppended(appended) => message(appended, detail),
         DeckEvent::AttentionOpened(item) => attention::decorate(item),
         DeckEvent::SessionUpdated(updated) => session(updated),
@@ -112,7 +117,7 @@ pub(crate) fn block_body(message: &ConversationMessage, id: &BlockId) -> Option<
         (block_id == id).then(|| BlockBody {
             block_id: id.clone(),
             media_type: media_type.into(),
-            text: text.clone(),
+            text: crate::redact::redact(text).map_or_else(|| text.clone(), |(hidden, _)| hidden),
         })
     })
 }

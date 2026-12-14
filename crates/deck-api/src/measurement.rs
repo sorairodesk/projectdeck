@@ -8,12 +8,30 @@
 //! Deck は計測そのものはしない（計測の仕組みは企画ごとに違う）。契約を持ち、候補ごとの結果を
 //! 判定の式に当てて、採る・捨てる・人が決める、に振り分ける。
 //!
-//! この段（①）は型と判定だけ。Idea と Track に付けて保存し、候補ごとの結果を残すのは次の段で行う
-//! （保存の形は費用の台帳 #558 のあと）。
+//! 契約は Idea か Track に付ける（[`AttachedMeasurement`]、#205②）。Idea と Track の型には欄を足さず、
+//! 付けた先の ID で引く別の記録にする（Idea・Track を組み立てるところを変えずに済み、契約を付けない
+//! 作業には何も増えない）。候補ごとの結果を残し、判定で自動で捨てるのは次の段で行う。
+//!
+//! 付けた契約の読み書きは今は Web 版と CLI だけが使うので、[`MeasurementTarget`] から下の型は Swift に
+//! 書き出さず（typeshare なし）、ルートも [`crate::Route`] に入れない。パスは [`measurement_paths`] に置く。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
+
+use crate::{IdeaId, Timestamp, TrackId};
+
+/// パス。
+pub mod measurement_paths {
+    /// 付けた契約の一覧（`GET`、応答は [`super::MeasurementContractList`]）と、付ける・付け直す（`PUT`、
+    /// 本文は [`super::SetMeasurementContractRequest`]、応答は [`super::AttachedMeasurement`]）。
+    pub const MEASUREMENT_CONTRACTS: &str = "/v2/measurement-contracts";
+    /// 外す（`POST`、本文は [`super::RemoveMeasurementContractRequest`]、応答の本文はない）。
+    pub const MEASUREMENT_CONTRACTS_REMOVE: &str = "/v2/measurement-contracts/remove";
+}
+
+/// 付けられる契約の数の上限。
+pub const MEASUREMENT_CONTRACTS_MAX: usize = 1000;
 
 /// 測るものの名前（単位を含む）の長さの上限（文字数）。
 pub const MEASUREMENT_TEXT_MAX_CHARS: usize = 200;
@@ -94,6 +112,22 @@ pub enum MeasurementGap {
     HeldOut,
     /// 禁止事項が多すぎるか、空の・長すぎる項目がある。
     Forbidden,
+}
+
+impl MeasurementGap {
+    /// 画面とエラーに出す名前。
+    pub fn label(self) -> &'static str {
+        match self {
+            MeasurementGap::Metric => "測るものの名前がない・長すぎる",
+            MeasurementGap::NotFinite => "数でない値がある",
+            MeasurementGap::NegativeNoise => "ノイズの幅が負",
+            MeasurementGap::TargetNotBetter => "目標が基準より良い向きにない",
+            MeasurementGap::TargetWithinNoise => "目標と基準の差がノイズの幅以下",
+            MeasurementGap::Seeds => "seed の数が 0 か多すぎる",
+            MeasurementGap::HeldOut => "取り置きのデータがない",
+            MeasurementGap::Forbidden => "禁止事項が多すぎる・空や長すぎる項目がある",
+        }
+    }
 }
 
 /// 判定の結果。
@@ -182,6 +216,45 @@ impl MeasurementContract {
     }
 }
 
+/// 契約を付ける先。
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum MeasurementTarget {
+    Idea(IdeaId),
+    Track(TrackId),
+}
+
+/// Idea か Track に付けた契約。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttachedMeasurement {
+    pub target: MeasurementTarget,
+    pub contract: MeasurementContract,
+    /// 契約を（最後に）決めた時刻。候補の結果はこれより後に測ったものだけを数える。
+    pub fixed_at: Timestamp,
+}
+
+/// `GET /v2/measurement-contracts` の応答。決めた時刻の古い順。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MeasurementContractList {
+    pub items: Vec<AttachedMeasurement>,
+}
+
+/// `PUT /v2/measurement-contracts` の本文。欠けのある契約（[`MeasurementContract::gaps`]）は断る。
+/// 同じ先に付いていれば付け直し、決めた時刻を新しくする。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetMeasurementContractRequest {
+    pub target: MeasurementTarget,
+    pub contract: MeasurementContract,
+}
+
+/// `POST /v2/measurement-contracts/remove` の本文。付いていなければ何もしない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RemoveMeasurementContractRequest {
+    pub target: MeasurementTarget,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +271,15 @@ mod tests {
             forbidden: vec!["計測のスクリプトを書き換えない".into()],
             rule: AcceptRule::Both,
         }
+    }
+
+    #[test]
+    fn targets_are_tagged_by_kind() {
+        let target = MeasurementTarget::Track(TrackId("t-1".into()));
+        assert_eq!(
+            serde_json::to_value(&target).unwrap(),
+            serde_json::json!({ "kind": "track", "id": "t-1" })
+        );
     }
 
     #[test]

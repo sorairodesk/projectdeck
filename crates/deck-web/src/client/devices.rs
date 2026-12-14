@@ -1,8 +1,8 @@
 use deck_api::{
     DataHostChoice, Device, DeviceList, DeviceRoute, HostCapacityList, HostId, HostStatus,
-    McpCallPage, McpCallQuery, McpServerList, McpServerNameRequest, McpServerTest, ProjectHosts,
-    ProjectId, SetDeviceAvailableRequest, SetMcpServerRequest, SetProjectHostsRequest,
-    SettingsRoute, WorkHostChoice,
+    McpCallPage, McpCallQuery, McpImportPreview, McpImportRequest, McpServerList,
+    McpServerNameRequest, McpServerTest, ProjectHosts, ProjectId, SetDeviceAvailableRequest,
+    SetMcpServerRequest, SetProjectHostsRequest, SettingsRoute, WorkHostChoice,
 };
 
 use super::{ClientError, json_call, json_text};
@@ -72,4 +72,18 @@ pub async fn delete_mcp_server(name: &str) -> Result<McpServerList, ClientError>
 pub async fn test_mcp_server(name: &str) -> Result<McpServerTest, ClientError> {
     let body = json_text(&McpServerNameRequest { name: name.into() })?;
     json_call("POST", SettingsRoute::TestMcpServer.path(), Some(body)).await
+}
+
+/// MCP サーバーの取り込みの候補を見る（`POST /v2/mcp-servers/import/preview`）。
+pub async fn preview_mcp_import(
+    request: &McpImportRequest,
+) -> Result<McpImportPreview, ClientError> {
+    let body = json_text(request)?;
+    json_call("POST", SettingsRoute::PreviewMcpImport.path(), Some(body)).await
+}
+
+/// 選んだ候補を取り込む（`POST /v2/mcp-servers/import`）。
+pub async fn import_mcp_servers(request: &McpImportRequest) -> Result<McpServerList, ClientError> {
+    let body = json_text(request)?;
+    json_call("POST", SettingsRoute::ImportMcpServers.path(), Some(body)).await
 }
