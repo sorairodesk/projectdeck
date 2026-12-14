@@ -146,6 +146,7 @@ final class ConformanceTests: XCTestCase {
         case _ where name.hasPrefix("answer_request_"): try roundTrip(AnswerRequest.self, name)
         case _ where name.hasPrefix("api_error_"): try roundTrip(ApiError.self, name)
         case _ where name.hasPrefix("triage_track_request_"): try roundTrip(TriageTrackRequest.self, name)
+        case _ where name.hasPrefix("track_provenance_"): try roundTrip(TrackProvenance.self, name)
         case _ where name.hasPrefix("attention_item_"): try roundTrip(AttentionItem.self, name)
         case _ where name.hasPrefix("session_response_"): try roundTrip(SessionResponse.self, name)
         case _ where name.hasPrefix("event_"):

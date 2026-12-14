@@ -1,0 +1,153 @@
+{
+  "$defs": {
+    "CoordinatorId": {
+      "description": "統括 dot の ID。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    },
+    "TrackActor": {
+      "description": "Track を作った・採用したのがだれか（#319）。あとから見るための記録で、マージキューの判定には\n使わない（採用は利用者だけの操作なので、判定は列で足りる）。",
+      "oneOf": [
+        {
+          "description": "利用者（画面・HTTP の操作）。",
+          "properties": {
+            "kind": {
+              "const": "user",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "統括の bot（dot）。",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/CoordinatorId"
+            },
+            "kind": {
+              "const": "dot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Duet（Deck の MCP）。",
+          "properties": {
+            "kind": {
+              "const": "duet",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "MCP 窓口のエージェント（トークンの名前）。",
+          "properties": {
+            "data": {
+              "type": "string"
+            },
+            "kind": {
+              "const": "gateway",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "GitHub の Issue から取り込んだ Track。作った人を残す前の版で作った Track もこれにする。",
+          "properties": {
+            "kind": {
+              "const": "imported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "TrackAdoption": {
+      "description": "Track を採用した（Idea から Todo・作業中・Preview へ上げた）記録1つ（#319）。",
+      "properties": {
+        "approval": {
+          "description": "利用者の承認の文（窓口の `adopt_track` で上げたとき、どこで・いつ指示したか）。利用者が自分で\n上げたときは省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "at": {
+          "$ref": "#/$defs/Timestamp"
+        },
+        "by": {
+          "$ref": "#/$defs/TrackActor"
+        }
+      },
+      "required": [
+        "at",
+        "by"
+      ],
+      "type": "object"
+    },
+    "TrackId": {
+      "description": "Track（Issue・PR・書類・会話をまとめた単位）の ID。サービスが\n`tr{作った時刻の秒の16進}-{乱数16桁の16進}` の形で作る。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Track の出所（#319）：作った人と、採用の記録。",
+  "properties": {
+    "adoptions": {
+      "description": "古い順。採用していなければ空（省く）。",
+      "items": {
+        "$ref": "#/$defs/TrackAdoption"
+      },
+      "type": "array"
+    },
+    "created_at": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "作った人を記録した時刻。取り込んだ Track と、記録を残す前の版の Track は省く。"
+    },
+    "created_by": {
+      "$ref": "#/$defs/TrackActor"
+    },
+    "track": {
+      "$ref": "#/$defs/TrackId"
+    }
+  },
+  "required": [
+    "track",
+    "created_by"
+  ],
+  "title": "TrackProvenance",
+  "type": "object"
+}

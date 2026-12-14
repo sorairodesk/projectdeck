@@ -4,6 +4,7 @@ mod agent_config;
 mod board;
 mod coordinator;
 mod harness;
+mod provenance;
 mod read;
 mod schema;
 mod send_queue;
@@ -31,7 +32,7 @@ pub(crate) use schema::{Found, SUPPORTED, inspect};
 use crate::backup::{backup_into_dir, now};
 use crate::{
     DeckStore, EventsSince, IdempotentResponse, SchemaVersion, StoreError, StoreLocation,
-    StoreWrite, StoredState, TimelineScope,
+    StoreWrite, StoredState, TimelineScope, TrackRecord,
 };
 
 impl From<rusqlite::Error> for StoreError {
@@ -197,6 +198,15 @@ pub(crate) fn apply_events(
 
 impl DeckStore for SqliteStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
+        self.write_with_records(at, write, &[])
+    }
+
+    fn write_with_records(
+        &mut self,
+        at: Timestamp,
+        write: StoreWrite,
+        records: &[TrackRecord],
+    ) -> Result<Rev, StoreError> {
         let tx = self.write_transaction()?;
         if let Some(IdempotentResponse { key, .. }) = &write.response {
             let known: bool = tx.query_row(
@@ -230,6 +240,7 @@ impl DeckStore for SqliteStore {
                 params![key.0, response],
             )?;
         }
+        provenance::record(&tx, at.unix_secs(), records)?;
         tx.commit()?;
         let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
         for id in new_sessions {
@@ -255,6 +266,13 @@ impl DeckStore for SqliteStore {
             return Err(StoreError::NotFound);
         }
         Ok(())
+    }
+
+    fn track_provenance(
+        &self,
+        track: &deck_api::TrackId,
+    ) -> Result<deck_api::TrackProvenance, StoreError> {
+        provenance::provenance(&self.connection, track)
     }
 
     fn session_rev(&self, session: &SessionId) -> Result<Option<Rev>, StoreError> {

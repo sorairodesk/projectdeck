@@ -15,7 +15,7 @@
 use std::hash::{BuildHasher, RandomState};
 
 use crate::check_model;
-use deck_store::{BoardMove, IdempotentResponse, StoreWrite};
+use deck_store::{BoardMove, IdempotentResponse, StoreWrite, TrackRecord};
 use serde_json::{Map, Value, json};
 
 use super::*;
@@ -770,16 +770,18 @@ impl Service {
             // 取得も Track を書くので、読んでから記録するまで `inner` を持つ。
             let now = self.clock.now();
             let mut inner = lock(&self.inner);
-            let (value, events, moves) = self.track_dot_write(&inner, &write, now)?;
+            let (value, events, moves, records) =
+                self.track_dot_write(&inner, &write, Some(coordinator), now)?;
             let events = batch(&inner, now, events)?;
             let count = events.len();
-            let rev = inner.store.write(
+            let rev = inner.store.write_with_records(
                 now,
                 StoreWrite {
                     events,
                     moves,
                     response: None,
                 },
+                &records,
             )?;
             self.publish(&inner, rev, count)?;
             drop(inner);
@@ -1467,25 +1469,26 @@ impl Service {
         // 子プロセスへの操作は中で `inner` を取るので、`inner` を持たずに行う。このあと閉じる記録に
         // 失敗すると判断待ちが開いたまま残るので、行ったものは覚えておき、もう一度の許可では閉じるだけに
         // する。
+        let requester = item
+            .permission
+            .as_ref()
+            .map(|p| CoordinatorId(p.request_id.clone()));
         if let Some(write) = write.filter(|w| !w.changes_track())
             && !lock(&self.inner).performed_dot_writes.contains(&id)
         {
-            let requester = item
-                .permission
-                .as_ref()
-                .map(|p| CoordinatorId(p.request_id.clone()));
             result = Some(self.process_dot_write(runtime, write, requester.as_ref())?);
             lock(&self.inner).performed_dot_writes.insert(id.clone());
         }
         let mut inner = lock(&self.inner);
         let now = self.clock.now();
-        let (mut events, moves) = match write.filter(|w| w.changes_track()) {
+        let (mut events, moves, records) = match write.filter(|w| w.changes_track()) {
             Some(write) => {
-                let (value, events, moves) = self.track_dot_write(&inner, write, now)?;
+                let (value, events, moves, records) =
+                    self.track_dot_write(&inner, write, requester.as_ref(), now)?;
                 result = Some(json!({ "track": value["track"]["id"] }));
-                (events, moves)
+                (events, moves, records)
             }
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         item.status = AttentionStatus::Answered;
         item.answer = Some(request.answer.clone());
@@ -1503,13 +1506,14 @@ impl Service {
         });
         let events = batch(&inner, now, events)?;
         let count = events.len();
-        let rev = inner.store.write(
+        let rev = inner.store.write_with_records(
             now,
             StoreWrite {
                 events,
                 moves,
                 response,
             },
+            &records,
         )?;
         self.publish(&inner, rev, count)?;
         Ok((item, result))
@@ -1548,12 +1552,16 @@ impl Service {
 
     /// Track を作る・動かす書き込みから、記録する内容を作る。中身は Track の API と同じにする。
     /// 承認を待つ間に変わりうるので、対象があることと、動かす前の列はここでも確かめる。
+    ///
+    /// Track を作ったら、頼んだ dot（`requester`）を作った人として残す記録も返す（#319）。dot は採用の
+    /// 列へ上げられないので、採用の記録は出ない。
     fn track_dot_write(
         &self,
         inner: &Inner,
         write: &DotWrite,
+        requester: Option<&CoordinatorId>,
         now: Timestamp,
-    ) -> Result<(Value, Vec<DeckEvent>, Vec<BoardMove>), ApiError> {
+    ) -> Result<TrackDotWrite, ApiError> {
         let state = inner.store.state()?;
         let change = match write {
             DotWrite::CreateTrack {
@@ -1624,8 +1632,12 @@ impl Service {
                 return Err(internal("Track を変える書き込みではない"));
             }
         };
+        let records = match requester {
+            Some(dot) => change.records(&TrackActor::Dot(dot.clone()), None, now),
+            None => Vec::new(),
+        };
         let (track, events, moves) = self.track_records(change);
-        Ok((done(json!({ "track": track })), events, moves))
+        Ok((done(json!({ "track": track })), events, moves, records))
     }
 
     /// 子プロセスを操作する書き込みと、マージキューに入れる書き込みを行う。`runtime` のロックを持ったまま
@@ -1857,6 +1869,9 @@ impl Service {
         }
     }
 }
+
+/// `track_dot_write` が返すもの：応答、イベント、盤の移動、Track の記録（#319）。
+type TrackDotWrite = (Value, Vec<DeckEvent>, Vec<BoardMove>, Vec<TrackRecord>);
 
 #[cfg(test)]
 mod tests {

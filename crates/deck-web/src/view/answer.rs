@@ -490,6 +490,9 @@ struct Sending {
     busy: RwSignal<bool>,
     done: RwSignal<bool>,
     error: RwSignal<Option<String>>,
+    /// 戻し方がないので、選んで進められない（#668）。答える前から分かるとき（[`answer::refuses_choice`]）と、
+    /// 選んで答えて `rollback_needed` で断られたとき（前の版の画面から答えたなど）に立てる。
+    rollback: RwSignal<bool>,
 }
 
 impl Sending {
@@ -521,6 +524,10 @@ impl Sending {
                     receipt_for(&item);
                     self.done.try_set(true);
                 }
+                Err(failure) if answer::needs_rollback(&failure) => {
+                    // 断りの文ではなく、選べない理由と取り下げて聞き直す道を欄の中に出す。
+                    self.rollback.try_set(true);
+                }
                 Err(failure) => {
                     // 送っている間に判断待ちが閉じて回答の欄が消えていると、欄の中の理由は見えない。
                     // そのときは欄の外の知らせで、届かなかったことを伝える。
@@ -548,6 +555,7 @@ pub fn AnswerPanel(item: AttentionItem) -> impl IntoView {
         busy: RwSignal::new(false),
         done: RwSignal::new(false),
         error: RwSignal::new(None),
+        rollback: RwSignal::new(answer::refuses_choice(&item)),
     };
     let body = match &item.permission {
         Some(request) if item.kind == AttentionKind::Permission => {
@@ -813,18 +821,23 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     let heavy = answer::needs_second_press(&item, now());
     let how = StoredValue::new(reversal_how(&item));
     let reversal = reversal_view(&item);
+    // 戻し方がなく選んで進められない（#668）。答える前から分かるときと、選んで断られたとき。
+    let blocked = Signal::derive(move || sending.rollback.get() || hold.with(Hold::needs_rollback));
     let choices = if answer::answers_in_one_tap(&item) {
-        Some(one_tap_choices(&item, sending, hold, heavy, how))
+        Some(one_tap_choices(&item, sending, hold, heavy, how, blocked))
     } else if item.options.is_empty() {
         None
     } else {
-        Some(multi_choices(&item, sending, heavy, how))
+        Some(multi_choices(&item, sending, heavy, how, blocked))
     };
     let others_locked = move || sending.locked() || hold.with(Hold::locks_other_answers);
+    let rollback =
+        (!item.options.is_empty()).then(|| rollback_view(sending, blocked, others_locked));
     let can_edit = item.display.as_ref().is_some_and(|d| d.can_edit)
         && !item.options.is_empty()
         && !item.multi_select;
-    let edit = can_edit.then(|| edit_choice_view(&item, sending, others_locked));
+    let edit = can_edit
+        .then(|| edit_choice_view(&item, sending, move || others_locked() || blocked.get()));
     let missing = item
         .display
         .as_ref()
@@ -834,6 +847,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
     view! {
         {reversal}
         {missing}
+        {rollback}
         {choices}
         {edit}
         <textarea
@@ -859,6 +873,7 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
             <button
                 type="button"
                 disabled=others_locked
+                hidden=move || blocked.get()
                 on:click=move |_| {
                     sending.send(AttentionAnswer::Dismiss(DismissAnswer { reason: None }))
                 }
@@ -866,6 +881,36 @@ fn ReplyAnswer(item: AttentionItem, sending: Sending) -> impl IntoView {
                 "取り下げ"
             </button>
         </div>
+    }
+}
+
+/// 戻し方がなく選んで進められない判断待ち（#668）の、理由と次の一手。取り下げると、サービスが戻し方を
+/// 付けて聞き直すよう頼んだ側に返す。選べるようになるまでは出さない（`blocked` が偽なら空）。
+fn rollback_view(
+    sending: Sending,
+    blocked: Signal<bool>,
+    locked: impl Fn() -> bool + Copy + Send + Sync + 'static,
+) -> impl IntoView {
+    move || {
+        blocked.get().then(|| {
+            view! {
+                <div class="notice notice-amber answer-rollback" role="status" data-ui="answer-rollback-needed">
+                    <p>{format!("{}。", answer::ROLLBACK_BLOCKED_TEXT)}</p>
+                    <p class="weak">"取り下げると、戻し方を付けて聞き直すよう頼んだ側に返します。"</p>
+                    <button
+                        type="button"
+                        class="notice-action"
+                        data-ui="answer-rollback-dismiss"
+                        disabled=locked
+                        on:click=move |_| {
+                            sending.send(AttentionAnswer::Dismiss(DismissAnswer { reason: None }))
+                        }
+                    >
+                        {answer::ROLLBACK_DISMISS_LABEL}
+                    </button>
+                </div>
+            }
+        })
     }
 }
 
@@ -977,6 +1022,7 @@ fn one_tap_choices(
     hold: Memo<Hold>,
     heavy: bool,
     how: StoredValue<Option<(&'static str, String)>>,
+    blocked: Signal<bool>,
 ) -> AnyView {
     let labels = StoredValue::new(item.options.clone());
     let buttons = (0_u32..)
@@ -993,7 +1039,8 @@ fn one_tap_choices(
             .or_else(|| confirming.get())
             .map(|i| i as usize)
     });
-    let locked = Signal::derive(move || sending.locked() || hold.with(Hold::locks_choices));
+    let locked =
+        Signal::derive(move || sending.locked() || blocked.get() || hold.with(Hold::locks_choices));
     let decide = {
         let id = item.id.clone();
         let ask = short_ask(item);
@@ -1026,6 +1073,9 @@ fn one_tap_choices(
     };
     let status = move || {
         match hold.get() {
+        // 選べない理由は [`rollback_view`] が出すので、押し方の案内は出さない。
+        Hold::Idle if blocked.get() => ().into_any(),
+        Hold::RollbackNeeded { .. } => ().into_any(),
         Hold::Idle => match confirming.get() {
             Some(index) => {
                 let decide = decide.clone();
@@ -1322,6 +1372,7 @@ fn multi_choices(
     sending: Sending,
     heavy: bool,
     how: StoredValue<Option<(&'static str, String)>>,
+    blocked: Signal<bool>,
 ) -> AnyView {
     let selected = RwSignal::new(answer::initial_selection(item));
     // 戻せない判断（#268）で、「回答する」を一度押して確かめを出しているか。選び直すと消す。
@@ -1345,6 +1396,7 @@ fn multi_choices(
                     class:on=on
                     role="checkbox"
                     aria-checked=move || on().to_string()
+                    disabled=move || blocked.get()
                     on:click=move |_| {
                         confirming.set(false);
                         selected.update(|s| answer::toggle(s, index, true));
@@ -1372,7 +1424,7 @@ fn multi_choices(
             <button
                 type="button"
                 class="primary"
-                disabled=move || sending.locked() || selected.with(Vec::is_empty)
+                disabled=move || sending.locked() || blocked.get() || selected.with(Vec::is_empty)
                 on:click=move |_| {
                     if heavy {
                         confirming.set(true);
