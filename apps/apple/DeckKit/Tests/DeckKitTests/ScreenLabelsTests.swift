@@ -132,12 +132,12 @@ final class ScreenLabelsTests: XCTestCase {
         XCTAssertEqual(Presentation.videoFileExtension(for: ""), "mp4")
     }
 
-    func testByteSizes() {
-        XCTAssertEqual(Presentation.byteSize(0), "0 KB")
-        XCTAssertEqual(Presentation.byteSize(51_200), "50 KB")
-        XCTAssertEqual(Presentation.byteSize(1_048_575), "1024 KB")
-        XCTAssertEqual(Presentation.byteSize(1_048_576), "1.0 MB")
-        XCTAssertEqual(Presentation.byteSize(5_400_000), "5.1 MB")
+    func testThreadMediaSizes() {
+        XCTAssertEqual(Presentation.threadMediaSize(0), "0 KB")
+        XCTAssertEqual(Presentation.threadMediaSize(51_200), "50 KB")
+        XCTAssertEqual(Presentation.threadMediaSize(1_048_575), "1024 KB")
+        XCTAssertEqual(Presentation.threadMediaSize(1_048_576), "1.0 MB")
+        XCTAssertEqual(Presentation.threadMediaSize(5_400_000), "5.1 MB")
     }
 
     func testDeviceCaptionsAndIcons() {

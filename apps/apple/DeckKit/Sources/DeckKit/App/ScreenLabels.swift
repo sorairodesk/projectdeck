@@ -38,8 +38,8 @@ extension Presentation {
         }
     }
 
-    /// ファイルの大きさ。1 MB 以上は小数1桁の MB、それより小さいと整数の KB。
-    public static func byteSize(_ bytes: UInt32) -> String {
+    /// スレッドの動画の大きさ。1 MB 以上は小数1桁の MB、それより小さいと整数の KB（`byteSize` とは形が違う）。
+    public static func threadMediaSize(_ bytes: UInt32) -> String {
         let mb = Double(bytes) / 1_048_576
         if mb >= 1 {
             return String(format: "%.1f MB", mb)

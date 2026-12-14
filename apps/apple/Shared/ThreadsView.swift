@@ -202,7 +202,7 @@ private struct ThreadPostRow: View {
 
     private var shareConfirmTitle: String {
         if let media = post.media {
-            return "動画 \(Presentation.byteSize(media.size_bytes)) を取得して共有します"
+            return "動画 \(Presentation.threadMediaSize(media.size_bytes)) を取得して共有します"
         }
         return "動画を取得して共有します"
     }
@@ -369,7 +369,7 @@ private struct ThreadPostRow: View {
                 VStack(spacing: 4) {
                     thumbnailView(aspect: aspect)
                     if media.kind == .video {
-                        Text(Presentation.byteSize(media.size_bytes))
+                        Text(Presentation.threadMediaSize(media.size_bytes))
                             .font(.caption2)
                             .foregroundStyle(Theme.ink2)
                     }
