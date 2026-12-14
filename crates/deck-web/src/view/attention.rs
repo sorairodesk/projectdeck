@@ -221,6 +221,40 @@ pub fn AttentionPage(
         let next = ids.get(index).or(ids.last()).cloned();
         request_animation_frame(move || focus_after_answer(next.as_ref()));
     });
+    // 焦点のある一覧の行。選んだ1件でなくても、その判断待ちが一覧から消えたら（似た判断待ちへ同じ答えを
+    // 送って閉じた など、#718）、同じ位置の次の1件へ焦点を移す（落ちていなければ動かさない）。
+    let focused_row = StoredValue::new(None::<(AttentionId, usize)>);
+    let on_row_focus = move |event: web_sys::FocusEvent| {
+        let key = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(r#"[data-ui="attention-item"]"#).ok().flatten())
+            .and_then(|row| row.get_attribute("data-ui-key"));
+        let found = key.and_then(|key| {
+            entries.with_untracked(|e| {
+                e.as_ref()?
+                    .iter()
+                    .position(|e| e.item.id.0 == key)
+                    .map(|index| (AttentionId(key), index))
+            })
+        });
+        focused_row.set_value(found);
+    };
+    Effect::new(move |_| {
+        let ids: Vec<AttentionId> = entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        let Some((_, index)) = focused_row
+            .try_update_value(|f| f.take_if(|(was, _)| !ids.contains(was)))
+            .flatten()
+        else {
+            return;
+        };
+        let next = ids.get(index).or(ids.last()).cloned();
+        request_animation_frame(move || focus_after_answer(next.as_ref()));
+    });
     // 選んだ1件。スヌーズ中のものも選んで読める。
     let current = Memo::new(move |_| {
         let id = selected.get()?;
@@ -275,7 +309,7 @@ pub fn AttentionPage(
                             view! { <p>{text}</p> }
                         })}
                         <MergeCandidates groups=merge entries=entries selected=selected excluded=excluded />
-                        <ul class="attention-items">
+                        <ul class="attention-items" on:focusin=on_row_focus>
                             <For
                                 each=move || entries.get().unwrap_or_default()
                                 key=|entry| entry.item.id.clone()
