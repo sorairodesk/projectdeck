@@ -45,6 +45,32 @@ pub async fn set_project_harness(
     json_call("POST", SettingsRoute::SetProjectHarness.path(), Some(body)).await
 }
 
+/// 選べる Claude のアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、#646）。
+pub async fn fetch_claude_accounts() -> Result<deck_api::ClaudeAccountsResponse, ClientError> {
+    json_call("GET", SettingsRoute::GetClaudeAccounts.path(), None).await
+}
+
+/// 企画の Claude のアカウントを選ぶ（`POST /v2/project-claude-account`、#646）。`account` も
+/// `default_login` もなければ、ファイルの対応に戻す。
+pub async fn set_project_claude_account(
+    project: ProjectId,
+    account: Option<String>,
+    default_login: bool,
+) -> Result<deck_api::ClaudeAccountsResponse, ClientError> {
+    let body = json_text(&deck_api::SetProjectClaudeAccountRequest {
+        project,
+        account,
+        default_login,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        SettingsRoute::SetProjectClaudeAccount.path(),
+        Some(body),
+    )
+    .await
+}
+
 /// 企画ごとの判断待ちの上限と1日の目安、いま止めている企画（`GET /v2/attention-limits`、#272）。
 pub async fn fetch_attention_limits() -> Result<AttentionLimits, ClientError> {
     json_call("GET", SettingsRoute::GetAttentionLimits.path(), None).await

@@ -73,6 +73,9 @@ pub const DATA_FILES: &[&str] = &[
     "mcp-scopes.json",
     // 画面の表示時間の記録（#243）。版の切り替えで消えないようファイルに残している。
     "perf.jsonl",
+    // 企画ごとの Claude のアカウントの、画面で選んだもの（#646）。ほかから作り直せない（なくすと
+    // claude-accounts.json の対応に戻る）。
+    "claude-account-choices.json",
     // 判断の控え（#246）。判断が決まった時点の材料で、あとから作り直せない（材料は後で変わる）。
     "decision-packs.jsonl",
 ];
