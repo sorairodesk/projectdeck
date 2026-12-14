@@ -156,3 +156,18 @@ a.nav-note:hover { color: var(--ink); }
 @media (max-width: 759px) {
   .nav-bar-toggle { display: none; }
 }
+
+/* チャットの右の欄（全体の流れと判断待ち）の開け閉め（#638）。左の欄と同じ記号を左右反転して使い、
+   畳んだときは右の端に記号のボタンだけを残す。ボタンは開いているときの欄の頭と同じ位置に置き、
+   押す場所が開け閉めで動かないようにする（欄の上の間・枠・内側の間を足した位置） */
+.rail-toggle .glyph { transform: scaleX(-1); }
+.rail-edge {
+  position: sticky;
+  top: var(--space-5);
+  align-self: start;
+  margin-top: calc(var(--size-control) + var(--space-4));
+  padding: calc(var(--space-4) + var(--border-hair)) calc(var(--space-5) + var(--border-hair)) 0 0;
+}
+@media (max-width: 1439px) {
+  .rail-edge { display: none; }
+}

@@ -64,6 +64,7 @@ pub mod theme;
 pub mod threads;
 pub mod timeline;
 pub mod trace;
+pub mod ui_pick;
 pub mod unread;
 pub mod vault;
 pub mod weekly_review;
