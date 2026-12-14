@@ -51,7 +51,8 @@ final class CostPresentationTests: XCTestCase {
         XCTAssertEqual(CostPresentation.usd(4_000), "$0.01 未満")
         XCTAssertEqual(CostPresentation.usd(18_420_000), "$18.42")
         XCTAssertEqual(CostPresentation.usd(1_050_000), "$1.05")
-        XCTAssertEqual(CostPresentation.usd(1_234_560_000), "$1,234.56")
+        XCTAssertEqual(CostPresentation.usd(999_990_000), "$999.99")
+        XCTAssertEqual(CostPresentation.usd(1_234_560_000), "$1,235")
         XCTAssertEqual(CostPresentation.usd(12_345_600_000), "$12,346")
     }
 
