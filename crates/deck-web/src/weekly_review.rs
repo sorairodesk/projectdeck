@@ -4,8 +4,8 @@
 
 use deck_api::{
     AttentionId, CostLedger, CostTally, FollowUpTrackState, ProjectId, StateSnapshot, TrackId,
-    WeeklyFollowUp, WeeklyIncidentKind, WeeklyReview, WeeklyTimeUse, percent_encode,
-    weekly_review_paths,
+    WeeklyEvidence, WeeklyFollowUp, WeeklyIncidentKind, WeeklyPicks, WeeklyPicksRequest,
+    WeeklyReview, WeeklyTimeUse, percent_encode, weekly_review_paths,
 };
 
 use crate::cards::column_label;
@@ -145,6 +145,70 @@ fn tally_line(tally: &CostTally) -> String {
 
 /// 時間の使い方の節（#254）で、畳まずに出す Track の数。
 pub const TIME_USE_SHOWN: usize = 5;
+
+/// AI が選んだ来週の材料の節の見出し。AI が選んだことを見出しで分かるようにする。
+pub const PICKS_TITLE: &str = "AI が選んだ来週の材料";
+
+/// 来週の材料の1つ（画面の形）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickLine {
+    pub title: String,
+    pub reason: String,
+    /// 根拠の項目（名前とつなぎ先）。この版が知らない種類は除く。
+    pub evidence: Vec<(String, FollowUpLink)>,
+}
+
+/// 材料の行。選べなかったときの理由は [`WeeklyPicks::error`] のまま出す。
+pub fn pick_lines(picks: &WeeklyPicks) -> Vec<PickLine> {
+    picks
+        .picks
+        .iter()
+        .map(|pick| PickLine {
+            title: pick.title.clone(),
+            reason: pick.reason.clone(),
+            evidence: pick.evidence.iter().filter_map(evidence_link).collect(),
+        })
+        .collect()
+}
+
+/// 根拠の項目の名前とつなぎ先。
+pub fn evidence_link(evidence: &WeeklyEvidence) -> Option<(String, FollowUpLink)> {
+    match evidence {
+        WeeklyEvidence::Decision { id, title } => {
+            Some((format!("判断：{title}"), FollowUpLink::Decision(id.clone())))
+        }
+        WeeklyEvidence::Track { project, title, .. } => Some((
+            format!("Track：{title}"),
+            FollowUpLink::Track(Some(project.clone())),
+        )),
+        WeeklyEvidence::Pr { repo, pr, title } => Some((
+            format!("PR #{} {title}", pr.0),
+            FollowUpLink::Pr(format!(
+                "https://github.com/{}/{}/pull/{}",
+                repo.owner, repo.name, pr.0
+            )),
+        )),
+        WeeklyEvidence::Other => None,
+    }
+}
+
+/// 材料を頼む本文。振り返りと同じ企画・同じ日数にする。
+pub fn picks_request(review: &WeeklyReview, redo: bool) -> WeeklyPicksRequest {
+    let days = (review.until.unix_secs() - review.since.unix_secs()) / 86_400;
+    WeeklyPicksRequest {
+        project: review.project.clone(),
+        days: u32::try_from(days).ok().filter(|d| *d > 0),
+        redo,
+    }
+}
+
+/// 頼むボタンの文。もう選んだ材料があれば選び直し。
+pub fn picks_button_label(picks: Option<&WeeklyPicks>) -> &'static str {
+    match picks {
+        Some(picks) if picks.error.is_none() => "選び直す",
+        _ => "来週の材料を選ぶ",
+    }
+}
 
 /// 「前の週から」の節（#230）。前の週に残っていたもの（答えていない判断待ち・止まった Track・失敗の
 /// PR）が、今どうなったか。残っているものを並べ、片付いたものは畳む。
@@ -424,6 +488,7 @@ mod tests {
             cost: None,
             time_use: vec![],
             follow_up: None,
+            picks: None,
         }
     }
 
@@ -725,5 +790,56 @@ mod tests {
             ..follow_up()
         });
         assert_eq!(follow_up_section(&empty), None);
+    }
+
+    #[test]
+    fn picks_link_to_their_evidence_and_ask_for_the_same_week() {
+        let picks = WeeklyPicks {
+            at: at(0),
+            picks: vec![deck_api::WeeklyPick {
+                title: "材料".into(),
+                reason: "理由".into(),
+                evidence: vec![
+                    WeeklyEvidence::Decision {
+                        id: AttentionId("a".into()),
+                        title: "問い".into(),
+                    },
+                    WeeklyEvidence::Pr {
+                        repo: RepoRef {
+                            owner: "o".into(),
+                            name: "r".into(),
+                        },
+                        pr: IssueNumber(4),
+                        title: "直す".into(),
+                    },
+                    WeeklyEvidence::Other,
+                ],
+            }],
+            error: None,
+        };
+        let lines = pick_lines(&picks);
+        assert_eq!(
+            lines[0].evidence,
+            [
+                (
+                    "判断：問い".to_string(),
+                    FollowUpLink::Decision(AttentionId("a".into()))
+                ),
+                (
+                    "PR #4 直す".to_string(),
+                    FollowUpLink::Pr("https://github.com/o/r/pull/4".into())
+                ),
+            ]
+        );
+        assert_eq!(picks_button_label(Some(&picks)), "選び直す");
+        assert_eq!(picks_button_label(None), "来週の材料を選ぶ");
+        let failed = WeeklyPicks {
+            error: Some("枠切れ".into()),
+            ..picks
+        };
+        assert_eq!(picks_button_label(Some(&failed)), "来週の材料を選ぶ");
+        let request = picks_request(&review(), true);
+        assert_eq!(request.days, Some(7));
+        assert!(request.redo);
     }
 }

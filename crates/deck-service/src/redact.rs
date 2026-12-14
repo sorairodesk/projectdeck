@@ -1,9 +1,23 @@
-//! 秘密らしい文字列を見つけて伏字にする（#228）。
+//! 秘密らしい文字列と個人情報の形を見つけて伏字にする（#228）。
 //!
-//! - 見つけ方は gitleaks の規則と同じ考えで、決まった先頭の文字（`ghp_` など）で探し、続く文字の種類と
-//!   長さで確かめる。正規表現は使わない。新しい形は [`SECRETS`] に足す。
+//! - 秘密の見つけ方は gitleaks の規則と同じ考えで、決まった先頭の文字（`ghp_` など）で探し、続く文字の
+//!   種類と長さで確かめる。正規表現は使わない。新しい形は [`SECRETS`] に足す。
+//! - 個人情報は、誤って伏せるほうを避け、形のはっきりしたものだけを見る（[`pii_ranges`]）。
+//!   - 電話番号：国内の 10〜11 桁（区切りはハイフン・空白・かっこ。3つのかたまりで最後が 4 桁）、
+//!     `+81` の形、区切りのない 10〜11 桁（0 で始まり、前後が数や英字の続きでないもの）。
+//!   - カード番号：13〜19 桁（4桁ずつの区切り可。区切りのないものは 14〜16 桁だけ）で、カード会社の
+//!     頭の数字と桁数に合い、Luhn に通るもの。
+//!   - マイナンバー：12 桁で検査用の数字が合い、直前の短い範囲に「マイナンバー」「個人番号」があるもの。
+//!   - メールアドレス：noreply の宛先と、例に使う名前（example.com・.test など）、メールでない
+//!     `名前@ホスト`（`.local`・`.internal`）と systemd のユニット名は伏せない。
+//!
+//!   秘密の形に重なる個人情報の形は、秘密として数える（URL の `user:token@host` など）。判断待ちの
+//!   画面（[`redact_attention`]）は秘密だけを伏せる（送り先などを見て許可を決められるように）。
+//!   merge 前の検査（[`kind_in`]）は秘密だけを見る。テストや文書の例の番号で merge を止めないため。
 //! - 見つけた値はまるごと `[伏字: <種類>]` に置き換える。原本はどこにも残さない。
 //! - 何を伏せたかは [`Found`] で種類と件数だけを返す（値は返さない）。呼んだ側が journal に出す。
+//!   セッションの出力では、どこから出たか（発言の文・ツールの入力・ツールの結果・途中経過。ツールは
+//!   名前が分かれば添える）も添える（[`redact_events`]）。
 //! - セッションの出力は、保存して配る前（[`redact_events`]）と、画面に返す前（[`redact_message`]。
 //!   Claude Code の会話の記録から読んだ発言もここを通る）の2か所で伏せる。
 //!
@@ -15,7 +29,7 @@
 //! 形の種類と件数を journal に出す（値は出さない）。次の途中経過の頭を伏せるかは、数がたまってから
 //! 決める。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 
 use deck_api::{
@@ -214,8 +228,511 @@ fn token_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
     ranges
 }
 
+// ---- 個人情報の形 ----
+//
+// 正規表現は使わず、数字のかたまりとその区切りを読んで確かめる。誤って伏せるほうを避けるため、形が
+// はっきりしたものだけを見る。全角の数字は見ない。
+
+const PHONE: &str = "電話番号";
+const CARD: &str = "カード番号";
+const MY_NUMBER: &str = "マイナンバー";
+const EMAIL: &str = "メールアドレス";
+
+/// 個人情報の形の種類（秘密の形と重なれば、秘密のほうを数える）。
+fn personal(kind: &str) -> bool {
+    matches!(kind, PHONE | CARD | MY_NUMBER | EMAIL)
+}
+
+/// マイナンバーの直前に、この語のどれかがこの文字数のうちにあるときだけ伏せる。
+const MY_NUMBER_WORDS: [&str; 2] = ["マイナンバー", "個人番号"];
+const MY_NUMBER_WORD_WITHIN: usize = 20;
+
+/// 前後にこの文字と数字が続けば、長い数（日付・版・小数・識別子など）の一部とみなす。空白は含めない
+/// （「03-1234-5678 090-…」のように、空白で並んだ別の数は別のものとして見る）。`wide` なら `,` と
+/// `/` も含める。区切りのない数は CSV の隣の列や分数の一部かもしれないが、区切りのある形は形そのもの
+/// が手がかりになるので、`,` `/` の隣でも見る。
+fn joins_numbers(c: char, wide: bool) -> bool {
+    matches!(c, '-' | '.' | ':' | '_') || (wide && matches!(c, ',' | '/'))
+}
+
+/// `at` の前が、数か英字の続き（`at` からの数は単独ではない）。
+fn number_before(text: &str, at: usize, wide: bool) -> bool {
+    let mut back = text[..at].chars().rev();
+    match back.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => true,
+        Some(c) if joins_numbers(c, wide) => back.next().is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// `at` のあとが、数か英字の続き。
+fn number_after(text: &str, at: usize, wide: bool) -> bool {
+    let mut ahead = text[at..].chars();
+    match ahead.next() {
+        Some(c) if c.is_ascii_alphanumeric() || c == '_' => true,
+        Some(c) if joins_numbers(c, wide) => ahead.next().is_some_and(|c| c.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+/// `at` の前が、ちょうど4桁の数と区切り（空白かハイフン）。4桁ずつ並んだ数の途中から読み始めないため。
+fn group_before(text: &str, at: usize) -> bool {
+    let Some(sep) = text[..at]
+        .chars()
+        .next_back()
+        .filter(|c| card_separator(*c))
+    else {
+        return false;
+    };
+    let before = &text[..at - sep.len_utf8()];
+    let digits = before.bytes().rev().take_while(u8::is_ascii_digit).count();
+    digits == 4
+}
+
+/// 区切ったかたまりの頭から `k` 個を取るとき、続くかたまりが4桁で、取った分もみな4桁（4桁の数の
+/// 並びの途中で切ることになる）。続くかたまりが有効期限（`12/28`）などなら切ってよい。
+fn cuts_a_run(groups: &[Group], k: usize) -> bool {
+    groups.get(k).is_some_and(|next| {
+        next.digits.len() == 4 && groups[..k].iter().all(|g| g.digits.len() == 4)
+    })
+}
+
+/// 電話番号の桁の区切り（ハイフン・空白・かっこ。全角のかっこと、ハイフンに似た `‐` `－` `−` も。
+/// 2文字まで）。
+fn phone_separator(c: char) -> bool {
+    matches!(c, '-' | ' ' | '(' | ')' | '（' | '）' | '‐' | '－' | '−')
+}
+
+/// カード番号とマイナンバーの桁の区切り（ハイフンか空白の1文字）。
+fn card_separator(c: char) -> bool {
+    matches!(c, '-' | ' ')
+}
+
+/// 数字のかたまりの1つ。
+struct Group {
+    digits: Range<usize>,
+}
+
+/// `at`（数字）から、数字のかたまりを区切りでつないだ列として、`max` 個まで読む。区切りは
+/// `sep` に当たる文字が `sep_len` 文字までで、そのあとに数字がなければ区切りは含めない。
+fn read_groups(
+    text: &str,
+    at: usize,
+    sep: fn(char) -> bool,
+    sep_len: usize,
+    max: usize,
+) -> Vec<Group> {
+    let mut groups = Vec::new();
+    let mut pos = at;
+    while groups.len() < max {
+        let digits = text[pos..].bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            break;
+        }
+        groups.push(Group {
+            digits: pos..pos + digits,
+        });
+        pos += digits;
+        let mut next = pos;
+        for c in text[pos..].chars().take(sep_len) {
+            if !sep(c) {
+                break;
+            }
+            next += c.len_utf8();
+        }
+        if next == pos || !text[next..].starts_with(|c: char| c.is_ascii_digit()) {
+            break;
+        }
+        pos = next;
+    }
+    groups
+}
+
+fn digits_of(text: &str, groups: &[Group]) -> String {
+    groups.iter().map(|g| &text[g.digits.clone()]).collect()
+}
+
+fn lens(groups: &[Group]) -> Vec<usize> {
+    groups.iter().map(|g| g.digits.len()).collect()
+}
+
+/// 国内の番号の長さ。10桁（固定電話など。2桁めが 0 でない）か、11桁の 050・070・080・090。
+fn national_number(digits: &str) -> bool {
+    let bytes = digits.as_bytes();
+    if bytes.first() != Some(&b'0') || bytes.get(1) == Some(&b'0') {
+        return false;
+    }
+    match digits.len() {
+        10 => true,
+        11 => matches!(&digits[..3], "050" | "070" | "080" | "090"),
+        _ => false,
+    }
+}
+
+/// 1ずつ増える並び（プログラムでよく使う `0123456789`）。
+fn counting_digits(digits: &str) -> bool {
+    digits
+        .as_bytes()
+        .windows(2)
+        .all(|pair| pair[1] == b'0' + (pair[0] - b'0' + 1) % 10)
+}
+
+/// 3つのかたまりの電話番号の形（市外局番 2〜5桁・1〜4桁・4桁）。
+fn phone_groups(lens: &[usize]) -> bool {
+    matches!(lens, [a, b, 4] if (2..=5).contains(a) && (1..=4).contains(b))
+}
+
+/// `from`（数字）から読む電話番号の終わり。`start` は範囲の頭（かっこや `+81` から始まるときは
+/// その位置）。`head` は国内の形にするときに頭に付ける数字。区切った形（`03-1234-5678`・
+/// `(03)1234-5678`・`090 1234 5678`）か、`undelimited` なら区切りのない 10〜11 桁も見る。
+fn phone_from(
+    text: &str,
+    start: usize,
+    from: usize,
+    head: &str,
+    undelimited: bool,
+) -> Option<usize> {
+    let groups = read_groups(text, from, phone_separator, 2, 3);
+    let candidates: &[usize] = if undelimited { &[3, 1] } else { &[3] };
+    candidates.iter().find_map(|&k| {
+        let groups = groups.get(..k)?;
+        let end = groups.last()?.digits.end;
+        let digits = format!("{head}{}", digits_of(text, groups));
+        let shape = if k == 1 {
+            !number_before(text, start, true)
+                && !number_after(text, end, true)
+                && !counting_digits(&digits)
+        } else {
+            let mut lens = lens(groups);
+            lens[0] += head.len();
+            phone_groups(&lens) && !number_after(text, end, false)
+        };
+        (shape && national_number(&digits)).then_some(end)
+    })
+}
+
+/// `at`（`(` か `（`）から始まる、市外局番をかっこに入れた電話番号の終わり。
+fn phone_paren_at(text: &str, at: usize) -> Option<usize> {
+    let from = at + text[at..].chars().next()?.len_utf8();
+    phone_from(text, at, from, "", false)
+}
+
+/// `at`（`+81` の `+`）から始まる国際の形の電話番号の終わり。頭の 0 をかっこに入れた `+81 (0)3-…` も見る。
+fn phone_abroad_at(text: &str, at: usize) -> Option<usize> {
+    let mut from = at + "+81".len();
+    let skip = |text: &str, from: &mut usize, what: &[&str]| {
+        if let Some(found) = what.iter().find(|w| text[*from..].starts_with(**w)) {
+            *from += found.len();
+        }
+    };
+    skip(text, &mut from, &["-", " "]);
+    skip(text, &mut from, &["(0)", "（0）"]);
+    skip(text, &mut from, &["-", " "]);
+    if !text[from..].starts_with(|c: char| c.is_ascii_digit() && c != '0') {
+        return None;
+    }
+    phone_from(text, at, from, "0", true)
+}
+
+/// Luhn の検査に通る。
+fn luhn(digits: &str) -> bool {
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| {
+            let d = u32::from(b - b'0');
+            if i % 2 == 1 {
+                if d * 2 > 9 { d * 2 - 9 } else { d * 2 }
+            } else {
+                d
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// カード会社の番号の頭と桁数（Visa・Mastercard・American Express・JCB・Diners・Discover・
+/// UnionPay）。ミリ秒の時刻（1 で始まる 13 桁）や、4桁の数の並びの多くを避ける。
+fn card_issuer(digits: &str) -> bool {
+    let head = |n: usize| -> u32 { digits.get(..n).and_then(|h| h.parse().ok()).unwrap_or(0) };
+    let len = digits.len();
+    match head(2) {
+        40..=49 => matches!(len, 13 | 16 | 19),
+        51..=55 => len == 16,
+        22..=27 => (2221..=2720).contains(&head(4)) && len == 16,
+        34 | 37 => len == 15,
+        35 => (3528..=3589).contains(&head(4)) && (16..=19).contains(&len),
+        30 | 36 | 38 | 39 => len == 14,
+        60 | 64 | 65 => {
+            (head(4) == 6011 || (644..=649).contains(&head(3)) || head(2) == 65)
+                && (16..=19).contains(&len)
+        }
+        62 => (16..=19).contains(&len),
+        _ => false,
+    }
+}
+
+/// カード番号のかたまりの形。4桁ずつ（最後だけ 1〜4 桁）、4-6-5・4-6-4。
+fn card_groups(lens: &[usize]) -> bool {
+    match lens {
+        [4, 6, 5] | [4, 6, 4] => true,
+        [first, .., last] => {
+            *first == 4
+                && lens[..lens.len() - 1].iter().all(|&len| len == 4)
+                && (1..=4).contains(last)
+        }
+        _ => false,
+    }
+}
+
+/// `at` から始まるカード番号の終わり。カード会社の頭の数字と桁数に合い、Luhn に通るもの。区切りの
+/// ない形は 14〜16 桁だけ（13・17〜19 桁の ID やバーコードの数が多いため）。区切った形は、4桁の数の
+/// 並びや hexdump の途中から始めたり途中で切ったりしない。あとに有効期限などが続くときは、その前まで。
+fn card_at(text: &str, at: usize) -> Option<usize> {
+    let groups = read_groups(text, at, card_separator, 1, 6);
+    let check = |groups: &[Group]| {
+        let digits = digits_of(text, groups);
+        card_issuer(&digits) && luhn(&digits)
+    };
+    if groups.len() > 1 && groups[0].digits.len() == 4 {
+        if group_before(text, at) {
+            return None;
+        }
+        return (2..=groups.len().min(5)).rev().find_map(|k| {
+            let taken = &groups[..k];
+            let end = taken.last()?.digits.end;
+            (!cuts_a_run(&groups, k)
+                && card_groups(&lens(taken))
+                && check(taken)
+                && !number_after(text, end, false))
+            .then_some(end)
+        });
+    }
+    let end = groups.first()?.digits.end;
+    ((14..=16).contains(&(end - at))
+        && !number_before(text, at, true)
+        && !number_after(text, end, true)
+        && check(&groups[..1]))
+    .then_some(end)
+}
+
+/// マイナンバーの検査用の数字（12 桁め）が合う。
+fn my_number_check(digits: &str) -> bool {
+    let d: Vec<u32> = digits.bytes().map(|b| u32::from(b - b'0')).collect();
+    if d.len() != 12 {
+        return false;
+    }
+    let sum: u32 = (1..=11)
+        .map(|n| {
+            let weight = if n <= 6 { n + 1 } else { n - 5 };
+            d[11 - n as usize] * weight
+        })
+        .sum();
+    let rest = sum % 11;
+    let check = if rest <= 1 { 0 } else { 11 - rest };
+    d[11] == check
+}
+
+/// `at` の直前の短い範囲に、マイナンバーを指す語がある。
+fn my_number_word_before(text: &str, at: usize) -> bool {
+    let before = last_chars(&text[..at], MY_NUMBER_WORD_WITHIN);
+    MY_NUMBER_WORDS.iter().any(|word| before.contains(word))
+}
+
+/// `at` から始まるマイナンバーの終わり。12 桁（4桁ずつ区切ってもよい）で検査用の数字が合い、直前に
+/// 「マイナンバー」「個人番号」があるものだけ。
+fn my_number_at(text: &str, at: usize) -> Option<usize> {
+    let groups = read_groups(text, at, card_separator, 1, 4);
+    let k = if groups.first()?.digits.len() == 12 {
+        1
+    } else {
+        3
+    };
+    let taken = groups.get(..k)?;
+    let end = taken.last()?.digits.end;
+    let wide = k == 1;
+    (matches!(lens(taken).as_slice(), [12] | [4, 4, 4])
+        && !cuts_a_run(&groups, k)
+        && my_number_check(&digits_of(text, taken))
+        && !number_before(text, at, wide)
+        && !number_after(text, end, wide)
+        && my_number_word_before(text, at))
+    .then_some(end)
+}
+
+fn email_local(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+fn email_label(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-'
+}
+
+/// 伏せない宛先。noreply（GitHub の `users.noreply.github.com` を含む）、例に使う名前
+/// （example.com・.test・.invalid など。RFC 2606・6761）、メールでない `名前@ホスト`（社内の名前の
+/// `.local`・`.internal` など）と systemd のユニット（`user@1000.service` など）。
+fn email_kept(local: &str, domain: &str) -> bool {
+    let local = local.to_ascii_lowercase();
+    let domain = domain.to_ascii_lowercase();
+    let noreply = ["noreply", "no-reply", "no_reply"]
+        .iter()
+        .any(|word| local.starts_with(word))
+        || domain.ends_with("noreply.github.com");
+    let tld = domain.rsplit('.').next().unwrap_or("");
+    let example = ["example.com", "example.org", "example.net"]
+        .iter()
+        .any(|name| domain == *name || domain.ends_with(&format!(".{name}")))
+        || matches!(tld, "test" | "invalid" | "example" | "localhost");
+    let host = matches!(tld, "local" | "internal" | "lan" | "localdomain");
+    let unit = matches!(
+        tld,
+        "service"
+            | "socket"
+            | "timer"
+            | "target"
+            | "mount"
+            | "path"
+            | "slice"
+            | "scope"
+            | "device"
+            | "swap"
+    );
+    noreply || example || host || unit
+}
+
+/// メールアドレスの範囲。`ローカル部@ラベル.ラベル…`（最後のラベルは英字 2 文字以上）。URL の中の
+/// `://user@host`、git の `git@github.com:owner/repo`、画像の `icon@2x.png` は見ない。
+fn email_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut ranges = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        let local_len = text[..at]
+            .chars()
+            .rev()
+            .take_while(|c| email_local(*c))
+            .count();
+        let mut start = at - local_len;
+        while text[start..at].starts_with('.') {
+            start += 1;
+        }
+        if start == at || text[..start].ends_with("//") {
+            continue;
+        }
+        let mut end = at + 1;
+        let mut labels = 0;
+        loop {
+            let label = text[end..].chars().take_while(|c| email_label(*c)).count();
+            if label == 0 || text[end..].starts_with('-') {
+                break;
+            }
+            end += label;
+            labels += 1;
+            let after = &text[end..];
+            if after.starts_with('.') && after[1..].starts_with(email_label) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if labels < 2 {
+            continue;
+        }
+        let domain = &text[at + 1..end];
+        let tld = domain.rsplit('.').next().unwrap_or("");
+        let first = domain.split('.').next().unwrap_or("");
+        let scale = first.len() > 1
+            && first.ends_with('x')
+            && first[..first.len() - 1].bytes().all(|b| b.is_ascii_digit());
+        let after = &text[end..];
+        // `host:path`（scp の形）。コロンのあとが ASCII のパスの文字のときだけ。
+        let scp = after.starts_with(':')
+            && after[1..].starts_with(|c: char| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '~' | '.' | '_')
+            });
+        if tld.len() < 2
+            || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+            || scale
+            || scp
+            || after.starts_with('@')
+            || email_kept(&text[start..at], domain)
+        {
+            continue;
+        }
+        ranges.push((start..end, EMAIL));
+    }
+    ranges
+}
+
+/// 個人情報の形の範囲と種類（メールアドレス・電話番号・カード番号・マイナンバー）。
+fn pii_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut ranges = email_ranges(text);
+    let mut prev_digit = false;
+    for (at, c) in text.char_indices() {
+        let digit_start = c.is_ascii_digit() && !prev_digit;
+        prev_digit = c.is_ascii_digit();
+        let found = if digit_start {
+            if number_before(text, at, false) {
+                continue;
+            }
+            my_number_at(text, at)
+                .map(|end| (end, MY_NUMBER))
+                .or_else(|| card_at(text, at).map(|end| (end, CARD)))
+                .or_else(|| phone_from(text, at, at, "", true).map(|end| (end, PHONE)))
+        } else if matches!(c, '(' | '（')
+            && text[at + c.len_utf8()..].starts_with('0')
+            && !number_before(text, at, false)
+        {
+            phone_paren_at(text, at).map(|end| (end, PHONE))
+        } else if c == '+' && text[at..].starts_with("+81") && !number_before(text, at, false) {
+            phone_abroad_at(text, at).map(|end| (end, PHONE))
+        } else {
+            None
+        };
+        if let Some((end, kind)) = found {
+            ranges.push((at..end, kind));
+        }
+    }
+    ranges
+}
+
+/// 範囲を頭の順に並べ、前の範囲に重なるものを除く。同じ頭なら長いほうを残す。
+fn without_overlaps(
+    mut ranges: Vec<(Range<usize>, &'static str)>,
+) -> Vec<(Range<usize>, &'static str)> {
+    ranges.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
+    let mut kept: Vec<(Range<usize>, &'static str)> = Vec::new();
+    for (range, kind) in ranges {
+        if kept.last().is_some_and(|(last, _)| range.start < last.end) {
+            continue;
+        }
+        kept.push((range, kind));
+    }
+    kept
+}
+
+/// 伏せる形の範囲と種類を、重なりを除いて頭の順に返す。秘密（秘密鍵とトークン）に重なる個人情報の形は
+/// 除く（URL の `user:token@host` をメールアドレスと数えず、トークンとして数えるため）。
+fn shape_ranges(text: &str) -> Vec<(Range<usize>, &'static str)> {
+    let mut secrets: Vec<(Range<usize>, &'static str)> = key_ranges(text)
+        .into_iter()
+        .map(|range| (range, PRIVATE_KEY))
+        .collect();
+    secrets.extend(token_ranges(text));
+    let personal: Vec<_> = pii_ranges(text)
+        .into_iter()
+        .filter(|(range, _)| {
+            !secrets
+                .iter()
+                .any(|(secret, _)| range.start < secret.end && secret.start < range.end)
+        })
+        .collect();
+    secrets.extend(personal);
+    without_overlaps(secrets)
+}
+
 /// 文の中に秘密の形があれば、その種類を返す（値は返さない）。秘密鍵を先に見て、なければ表の順に見る。
-/// merge 前の検査（`service/merge_queue/prechecks.rs`）もこの表で見る。
+/// merge 前の検査（`service/merge_queue/prechecks.rs`）もこの表で見る。個人情報の形は見ない（テストや
+/// 文書の例の番号で merge を止めないため）。
 pub(crate) fn kind_in(text: &str) -> Option<&'static str> {
     if key_header(text, 0).is_some() {
         return Some(PRIVATE_KEY);
@@ -223,25 +740,32 @@ pub(crate) fn kind_in(text: &str) -> Option<&'static str> {
     token_ranges(text).first().map(|(_, kind)| *kind)
 }
 
-/// 文の中の秘密を伏字にする。何も見つからなければ `None`（文はそのまま使える）。
+/// 文の中の秘密と個人情報の形を伏字にする。何も見つからなければ `None`（文はそのまま使える）。
 pub(crate) fn redact(text: &str) -> Option<(String, Found)> {
-    let mut ranges: Vec<(Range<usize>, &'static str)> = key_ranges(text)
+    replace_ranges(text, shape_ranges(text))
+}
+
+/// 文の中の秘密だけを伏字にする（個人情報の形は残す）。
+fn redact_secrets(text: &str) -> Option<(String, Found)> {
+    let ranges = shape_ranges(text)
         .into_iter()
-        .map(|range| (range, PRIVATE_KEY))
+        .filter(|(_, kind)| !personal(kind))
         .collect();
-    ranges.extend(token_ranges(text));
+    replace_ranges(text, ranges)
+}
+
+/// 重なりのない範囲（頭の順）を伏字に置き換える。
+fn replace_ranges(
+    text: &str,
+    ranges: Vec<(Range<usize>, &'static str)>,
+) -> Option<(String, Found)> {
     if ranges.is_empty() {
         return None;
     }
-    ranges.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
     let mut found = Found::default();
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
     for (range, kind) in ranges {
-        // 秘密鍵の中のトークンの形など、前の範囲に含まれるものは数えない。
-        if range.start < done {
-            continue;
-        }
         out.push_str(&text[done..range.start]);
         out.push_str(&mask(kind));
         found.add(kind);
@@ -254,6 +778,14 @@ pub(crate) fn redact(text: &str) -> Option<(String, Found)> {
 /// 文を伏字にした写し。何もなければそのままの写し。
 pub(crate) fn redacted(text: &str) -> String {
     redact(text).map_or_else(|| text.to_string(), |(redacted, _)| redacted)
+}
+
+/// 文の秘密だけを伏字にして、伏せたものを `found` に足す。
+fn redact_secrets_in_place(text: &mut String, found: &mut Found) {
+    if let Some((redacted, hit)) = redact_secrets(text) {
+        *text = redacted;
+        found.merge(hit);
+    }
 }
 
 /// 文を伏字にして、伏せたものを `found` に足す。
@@ -311,7 +843,8 @@ pub(crate) fn redact_message(message: &mut ConversationMessage) -> Found {
 const KEY_HEADER_MAX: usize = 64;
 
 /// 途中経過の末尾として持つ文字数。秘密の形のうちいちばん長いもの（トークンの先頭の文字と最低の長さ、
-/// 秘密鍵の頭の行）ぶん。
+/// 秘密鍵の頭の行）ぶん。個人情報の形（区切りを入れたカード番号は 23 文字、マイナンバーは指す語を
+/// 入れて 34 文字まで）もこれに収まる。メールアドレスはこれより長いと、境目にまたがっても数えない。
 fn tail_chars() -> usize {
     SECRETS
         .iter()
@@ -338,23 +871,52 @@ fn first_chars(text: &str, chars: usize) -> &str {
         .map_or(text, |(at, _)| &text[..at])
 }
 
-/// `tail`（前の途中経過の末尾）と `head`（次の途中経過の頭）をつないだときにだけ見つかる秘密の形。
+/// `tail`（前の途中経過の末尾）と `head`（次の途中経過の頭）をつないだときにだけ見つかる形。
 /// `tail` の中だけで見つかる形は、前の回に（伏せたか、境目にまたがったとして）数えたので数えない。
-/// `head` の中だけの形は、次の途中経過で伏せて数える。
-fn across(tail: &str, head: &str) -> Found {
+/// `head` の中だけで見つかる形は、次の途中経過で伏せて数える。マイナンバーは数字が `head` にあっても、
+/// 指す語が `tail` にあれば `head` だけでは伏せられないので、ここで数える。`tail` の終わりまでの個人情報の
+/// 形が `head` に続いたときも、続きが伏せられずに出るので数える。ただし前の途中経過（`tail` の `fresh`
+/// から先）の中にまるごとあった形だけ（そこで伏せたので）。それより前から始まる形は、境目にまたがった
+/// 形か続きとして、もう数えてある。
+fn across(tail: &str, head: &str, fresh: usize) -> Found {
     let mut found = Found::default();
     if tail.is_empty() || head.is_empty() {
         return found;
     }
     let joined = format!("{tail}{head}");
     let cut = tail.len();
-    let in_tail: Vec<usize> = token_ranges(tail)
-        .into_iter()
-        .map(|(range, _)| range.start)
-        .collect();
-    for (range, kind) in token_ranges(&joined) {
-        if range.start < cut && range.end > cut && !in_tail.contains(&range.start) {
-            found.add(kind);
+    // 秘密鍵は下で頭の行を見て数える。
+    let lines = |text: &str| -> Vec<(Range<usize>, &'static str)> {
+        shape_ranges(text)
+            .into_iter()
+            .filter(|(_, kind)| *kind != PRIVATE_KEY)
+            .collect()
+    };
+    let (in_tail, in_head) = (lines(tail), lines(head));
+    for (range, kind) in lines(&joined) {
+        if range.end <= cut {
+            continue;
+        }
+        let alone = if range.start < cut {
+            in_tail.iter().find(|(known, _)| known.start == range.start)
+        } else {
+            in_head
+                .iter()
+                .find(|(known, _)| known.start == range.start - cut)
+        };
+        match alone {
+            None => found.add(kind),
+            // 前の途中経過で終わりまで伏せた個人情報の形が、次の途中経過に続いた（トークンの続きは
+            // `Open` で数える）。
+            Some((known, _))
+                if range.start < cut
+                    && known.start >= fresh
+                    && known.end == cut
+                    && personal(kind) =>
+            {
+                found.add(kind)
+            }
+            Some(_) => {}
         }
     }
     let close = format!("{KEY_KIND}{KEY_DASHES}");
@@ -440,6 +1002,8 @@ struct Tail {
     open: Option<Open>,
     /// `open` の続きを、もう数えた。
     counted: bool,
+    /// `text` のうち、直前の途中経過の分が始まる位置（それより前は、もっと前の途中経過の分）。
+    fresh: usize,
 }
 
 /// 2つの途中経過の境目で見つけたもの（値は持たない）。
@@ -469,7 +1033,7 @@ impl Seam {
             parts.push(format!("伏せた形の続き {}", self.rest));
         }
         Some(format!(
-            "deck-service: セッション {} の2つの途中経過の境目に秘密の形の文字列があった（伏せていない。{}）",
+            "deck-service: セッション {} の2つの途中経過の境目に秘密か個人情報の形の文字列があった（伏せていない。{}）",
             session.0,
             parts.join("、")
         ))
@@ -480,12 +1044,21 @@ impl Seam {
 /// （ターンの分からない途中経過はつながない）。発言（`MessageAppended`）が届いたときと、セッションが
 /// ターンの外に出たときに、そのセッションの分を捨てる。伏せる前の文を持つので、`Debug` でも中身は
 /// 出さない。
+///
+/// 伏せた記録の行に出どころを書くため、セッションごとに、最近のツールの呼び出しの名前（`tool_use_id` →
+/// 名前）も持つ。ツールの結果の発言には名前がないため。セッションがターンの外に出たときに捨てる。
 #[derive(Default)]
-pub(crate) struct DeltaTails(HashMap<SessionId, Tail>);
+pub(crate) struct DeltaTails {
+    tails: HashMap<SessionId, Tail>,
+    tools: HashMap<SessionId, VecDeque<(String, String)>>,
+}
+
+/// セッションごとに覚えておくツールの呼び出しの数。
+const TOOL_NAMES_KEPT: usize = 64;
 
 impl std::fmt::Debug for DeltaTails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DeltaTails({} sessions)", self.0.len())
+        write!(f, "DeltaTails({} sessions)", self.tails.len())
     }
 }
 
@@ -494,22 +1067,22 @@ impl DeltaTails {
     /// 持ち替える。
     fn next(&mut self, session: &SessionId, turn: &Option<TurnId>, text: &str) -> Seam {
         let Some(turn) = turn else {
-            self.0.remove(session);
+            self.tails.remove(session);
             return Seam::default();
         };
-        let prev = self.0.remove(session).filter(|tail| tail.turn == *turn);
+        let prev = self.tails.remove(session).filter(|tail| tail.turn == *turn);
         if text.is_empty() {
             if let Some(prev) = prev {
-                self.0.insert(session.clone(), prev);
+                self.tails.insert(session.clone(), prev);
             }
             return Seam::default();
         }
         let chars = tail_chars();
-        let (tail, open, counted) = prev
-            .as_ref()
-            .map_or(("", None, false), |t| (t.text.as_str(), t.open, t.counted));
+        let (tail, open, counted, fresh) = prev.as_ref().map_or(("", None, false, 0), |t| {
+            (t.text.as_str(), t.open, t.counted, t.fresh)
+        });
         let mut seam = Seam {
-            split: across(tail, first_chars(text, chars)),
+            split: across(tail, first_chars(text, chars), fresh),
             rest: Found::default(),
         };
         let continues = open.is_some_and(|open| open.continues(text));
@@ -524,89 +1097,172 @@ impl DeltaTails {
             Some(open) if continues && open.stays_open(text) => (Some(open), true),
             _ => (open_at_end(&joined), false),
         };
-        self.0.insert(
+        let kept = last_chars(&joined, chars).to_string();
+        let fresh = kept.len().saturating_sub(text.len());
+        self.tails.insert(
             session.clone(),
             Tail {
                 turn: turn.clone(),
-                text: last_chars(&joined, chars).to_string(),
+                text: kept,
                 open,
                 counted,
+                fresh,
             },
         );
         seam
     }
 
+    /// 途中経過の末尾を捨てる（発言が届いたとき）。
+    fn forget_tail(&mut self, session: &SessionId) {
+        self.tails.remove(session);
+    }
+
+    /// セッションの分をみな捨てる（ターンの外に出たとき）。
     fn forget(&mut self, session: &SessionId) {
-        self.0.remove(session);
+        self.tails.remove(session);
+        self.tools.remove(session);
+    }
+
+    /// ツールの呼び出しの名前を覚える。古いものから捨てる。
+    fn remember_tool(&mut self, session: &SessionId, id: &str, name: &str) {
+        let names = self.tools.entry(session.clone()).or_default();
+        names.retain(|(known, _)| known != id);
+        if names.len() == TOOL_NAMES_KEPT {
+            names.pop_front();
+        }
+        names.push_back((id.to_string(), name.to_string()));
+    }
+
+    fn tool_name(&self, session: &SessionId, id: &str) -> Option<&str> {
+        self.tools
+            .get(session)?
+            .iter()
+            .rev()
+            .find(|(known, _)| known == id)
+            .map(|(_, name)| name.as_str())
     }
 }
 
+/// 発言の本文を、ブロックごとに伏字にして、伏せたものを出どころ（文・ツールの入力・ツールの結果。
+/// ツールの名前が分かれば添える）ごとに返す。ツールの呼び出しの名前は `tails` に覚える。
+fn redact_message_by_source(
+    message: &mut ConversationMessage,
+    tails: &mut DeltaTails,
+) -> Vec<(String, Found)> {
+    let mut sources: Vec<(String, Found)> = Vec::new();
+    for block in &mut message.blocks {
+        let mut found = Found::default();
+        let source = match block {
+            ContentBlock::Text(text) => {
+                redact_in_place(&mut text.text, &mut found);
+                "発言の文".to_string()
+            }
+            ContentBlock::ToolUse(tool) => {
+                tails.remember_tool(&message.session, &tool.tool_use_id, &tool.name);
+                redact_in_place(&mut tool.input_preview, &mut found);
+                format!("ツール {} の入力", redacted(&tool.name))
+            }
+            ContentBlock::ToolResult(result) => {
+                redact_in_place(&mut result.preview, &mut found);
+                tails
+                    .tool_name(&message.session, &result.tool_use_id)
+                    .map_or_else(
+                        || "ツールの結果".to_string(),
+                        |name| format!("ツール {} の結果", redacted(name)),
+                    )
+            }
+            ContentBlock::Attachment(_) | ContentBlock::Omitted(_) => continue,
+        };
+        if found.is_empty() {
+            continue;
+        }
+        match sources.iter_mut().find(|(known, _)| *known == source) {
+            Some((_, known)) => known.merge(found),
+            None => sources.push((source, found)),
+        }
+    }
+    sources
+}
+
+/// 伏せたことを journal に出す1行。セッションと出どころと、種類と件数だけで、値は入れない。
+fn redacted_line(session: &SessionId, source: &str, found: &Found) -> String {
+    format!(
+        "deck-service: セッション {} の{source}に秘密か個人情報の形の文字列があったので、保存する前に伏せた（{found}）",
+        session.0
+    )
+}
+
 /// エージェントの出来事（発言と途中経過）を、保存して配る前に伏字にする。伏せたら、セッションと
-/// 種類と件数だけを journal に出す（値は出さない）。
+/// 出どころ（発言の文・ツールの入力・ツールの結果・途中経過。ツールは名前が分かれば添える）と、種類と
+/// 件数だけを journal に出す（値は出さない）。
 ///
 /// 途中経過（`MessageDelta`）は届いた分ずつ伏せるので、値が2つの途中経過にまたがると伏せられない。
 /// そのターンの発言が届けば、画面は途中経過を発言（伏せたもの）に置き換える。またがったものは
 /// `tails` で見つけて、種類と件数だけを journal に出す（#617）。
 pub(crate) fn redact_events(events: &mut [DeckEvent], tails: &mut DeltaTails) {
+    for line in redact_events_lines(events, tails) {
+        eprintln!("{line}");
+    }
+}
+
+/// [`redact_events`] の本体。journal に出す行を返す。
+fn redact_events_lines(events: &mut [DeckEvent], tails: &mut DeltaTails) -> Vec<String> {
+    let mut lines = Vec::new();
     for event in events {
-        let (session, found, what) = match event {
+        match event {
             DeckEvent::MessageAppended(message) => {
-                tails.forget(&message.session);
-                let found = redact_message(message);
-                (&message.session, found, "発言")
+                tails.forget_tail(&message.session);
+                for (source, found) in redact_message_by_source(message, tails) {
+                    lines.push(redacted_line(&message.session, &source, &found));
+                }
             }
             DeckEvent::MessageDelta(delta) => {
                 let seam = tails.next(&delta.session, &delta.turn_id, &delta.text);
-                if let Some(line) = seam.line(&delta.session) {
-                    eprintln!("{line}");
-                }
+                lines.extend(seam.line(&delta.session));
                 let mut found = Found::default();
                 redact_in_place(&mut delta.text, &mut found);
-                (&delta.session, found, "途中経過")
+                if !found.is_empty() {
+                    lines.push(redacted_line(&delta.session, "途中経過", &found));
+                }
             }
-            DeckEvent::SessionUpdated(session) => {
+            DeckEvent::SessionUpdated(session)
                 if !matches!(
                     session.state,
                     SessionState::Working
                         | SessionState::WaitingPermission
                         | SessionState::WaitingInput
                         | SessionState::Queued
-                ) {
-                    tails.forget(&session.id);
-                }
-                continue;
+                ) =>
+            {
+                tails.forget(&session.id);
             }
-            _ => continue,
-        };
-        if !found.is_empty() {
-            eprintln!(
-                "deck-service: セッション {} の{what}に秘密の形の文字列があったので、保存する前に伏せた（{found}）",
-                session.0
-            );
+            _ => {}
         }
     }
+    lines
 }
 
-/// 判断待ちを、画面と出来事に出す前に伏字にする。保存したものはそのまま（許可したときに元の入力で
+/// 判断待ちを、画面と出来事に出す前に秘密だけ伏字にする（個人情報の形は伏せない。許可する前に、送り先の
+/// メールアドレスなどを見て決められるように）。保存したものはそのまま（許可したときに元の入力で
 /// 動かすため）。伏せたら、入力を直して許可する（`can_edit`）を外す。伏せた文から直すと、伏字が
 /// そのまま入力になるため。選択肢は添字で答えるので、伏せても答えは変わらない。
 pub(crate) fn redact_attention(item: &mut AttentionItem) -> Found {
     let mut found = Found::default();
-    redact_in_place(&mut item.ask, &mut found);
+    redact_secrets_in_place(&mut item.ask, &mut found);
     item.options
         .iter_mut()
-        .for_each(|option| redact_in_place(option, &mut found));
+        .for_each(|option| redact_secrets_in_place(option, &mut found));
     if let Some(premise) = &mut item.premise {
-        redact_in_place(premise, &mut found);
+        redact_secrets_in_place(premise, &mut found);
     }
     if let Some(permission) = &mut item.permission {
-        redact_in_place(&mut permission.input_preview, &mut found);
+        redact_secrets_in_place(&mut permission.input_preview, &mut found);
     }
     if let Some(how) = item.reversal.as_mut().and_then(|plan| plan.how.as_mut()) {
-        redact_in_place(how, &mut found);
+        redact_secrets_in_place(how, &mut found);
     }
     if let Some(display) = &mut item.display {
-        redact_in_place(&mut display.title, &mut found);
+        redact_secrets_in_place(&mut display.title, &mut found);
         for text in [
             &mut display.recommendation,
             &mut display.permission_input,
@@ -615,7 +1271,7 @@ pub(crate) fn redact_attention(item: &mut AttentionItem) -> Found {
         .into_iter()
         .flatten()
         {
-            redact_in_place(text, &mut found);
+            redact_secrets_in_place(text, &mut found);
         }
         if let Some(impact) = &mut display.impact {
             for text in impact
@@ -624,12 +1280,12 @@ pub(crate) fn redact_attention(item: &mut AttentionItem) -> Found {
                 .chain(&mut impact.commands)
                 .chain(&mut impact.destinations)
             {
-                redact_in_place(text, &mut found);
+                redact_secrets_in_place(text, &mut found);
             }
             for diff in &mut impact.diffs {
-                redact_in_place(&mut diff.path, &mut found);
-                redact_in_place(&mut diff.before, &mut found);
-                redact_in_place(&mut diff.after, &mut found);
+                redact_secrets_in_place(&mut diff.path, &mut found);
+                redact_secrets_in_place(&mut diff.before, &mut found);
+                redact_secrets_in_place(&mut diff.after, &mut found);
             }
         }
         if !found.is_empty() {
@@ -1043,14 +1699,14 @@ mod tests {
             tails.next(&s, &None, right).is_empty(),
             "ターンが分からない"
         );
-        assert!(tails.0.is_empty());
+        assert!(tails.tails.is_empty());
         let mut tails = DeltaTails::default();
         tails.next(&s, &t, left);
         assert!(
             tails.next(&SessionId("s2".into()), &t, right).is_empty(),
             "別のセッション"
         );
-        assert!(across("", right).is_empty());
+        assert!(across("", right, 0).is_empty());
     }
 
     /// 前の途中経過が末尾より長くても、末尾だけで境目の形を見つける。
@@ -1062,7 +1718,7 @@ mod tests {
         let t = turn("t1");
         let mut tails = DeltaTails::default();
         tails.next(&s, &t, &format!("{}{left}", "前置き。".repeat(100)));
-        assert_eq!(tails.0[&s].text.chars().count(), tail_chars());
+        assert_eq!(tails.tails[&s].text.chars().count(), tail_chars());
         assert_eq!(split(tails.next(&s, &t, right)), "GitHub のトークン 1 件");
     }
 
@@ -1075,12 +1731,12 @@ mod tests {
         let mut tails = DeltaTails::default();
         let mut first = vec![delta("s1", "t1", left)];
         redact_events(&mut first, &mut tails);
-        assert!(tails.0.contains_key(&SessionId("s1".into())));
-        let seam = DeltaTails(std::mem::take(&mut tails.0)).next(
-            &SessionId("s1".into()),
-            &turn("t1"),
-            right,
-        );
+        assert!(tails.tails.contains_key(&SessionId("s1".into())));
+        let seam = DeltaTails {
+            tails: std::mem::take(&mut tails.tails),
+            tools: HashMap::new(),
+        }
+        .next(&SessionId("s1".into()), &turn("t1"), right);
         let line = seam.line(&SessionId("s1".into())).unwrap();
         assert!(line.contains("GitHub のトークン 1 件"), "{line}");
         assert!(!line.contains(left) && !line.contains(right), "{line}");
@@ -1106,7 +1762,7 @@ mod tests {
             attachments: Vec::new(),
         };
         redact_events(&mut [DeckEvent::MessageAppended(message)], &mut tails);
-        assert!(tails.0.is_empty());
+        assert!(tails.tails.is_empty());
     }
 
     #[test]
@@ -1117,5 +1773,407 @@ mod tests {
         assert_eq!(last_chars("あい", 0), "");
         assert_eq!(first_chars("あいうえお", 2), "あい");
         assert_eq!(first_chars("あい", 5), "あい");
+    }
+
+    /// 伏せた種類と件数（何もなければ空）。
+    fn kinds(text: &str) -> String {
+        redact(text).map_or_else(String::new, |(_, found)| found.to_string())
+    }
+
+    #[test]
+    fn phone_numbers_in_their_usual_shapes_are_hidden() {
+        for text in [
+            "電話は 090-1234-5678 です",
+            "03-1234-5678",
+            "045-123-4567",
+            "0123-45-6789",
+            "(03)1234-5678",
+            "03(1234)5678",
+            "090 1234 5678",
+            "+81 90-1234-5678",
+            "+81-3-1234-5678",
+            "+819012345678",
+            "09012345678",
+            "0312345678",
+            "TEL:03-1234-5678",
+            "番号09012345678までお願いします",
+        ] {
+            assert_eq!(kinds(text), "電話番号 1 件", "{text}");
+        }
+        assert_eq!(
+            redacted("電話は 090-1234-5678 です"),
+            "電話は [伏字: 電話番号] です"
+        );
+        assert_eq!(
+            redacted("代表 03-1234-5678 携帯 090-1234-5678"),
+            "代表 [伏字: 電話番号] 携帯 [伏字: 電話番号]"
+        );
+        assert_eq!(
+            redacted("03-1234-5678 090-1234-5678"),
+            "[伏字: 電話番号] [伏字: 電話番号]",
+            "空白で並んだ別の番号は別々に見る"
+        );
+    }
+
+    #[test]
+    fn phone_like_digits_that_are_part_of_something_else_are_kept() {
+        for text in [
+            "090-1234-56789",
+            "1-090-1234-5678",
+            "a09012345678",
+            "09012345678b",
+            "090123456789",
+            "0012345678",
+            "0120-123-456",
+            "2026-12-14",
+            "v1.0312345678",
+            "0x0901234567",
+            "const PHONE_LIKE: u64 = 090_1234_5678;",
+            "let id = 0901234567_u64;",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "03-12345678",
+            "090",
+        ] {
+            assert_eq!(kinds(text), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn card_numbers_that_pass_luhn_are_hidden() {
+        for text in [
+            "4111 1111 1111 1111",
+            "4111-1111-1111-1111",
+            "カードは4111111111111111です",
+            "378282246310005",
+            "3782 822463 10005",
+            "5555555555554444",
+            "4111 1111 1111 1111,12/28",
+        ] {
+            assert_eq!(kinds(text), "カード番号 1 件", "{text}");
+        }
+        assert_eq!(
+            redacted("4111111111111111 2026"),
+            "[伏字: カード番号] 2026",
+            "あとに続く別の数は残す"
+        );
+    }
+
+    #[test]
+    fn card_like_digits_that_fail_the_checks_are_kept() {
+        for text in [
+            "4111 1111 1111 1112",
+            "1800000000002",
+            "x4111111111111111",
+            "4111111111111111.5",
+            "411111111111",
+        ] {
+            assert_eq!(kinds(text), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn my_number_is_hidden_only_with_its_word_and_check_digit() {
+        assert_eq!(
+            redacted("マイナンバー：123456789018"),
+            "マイナンバー：[伏字: マイナンバー]"
+        );
+        assert_eq!(kinds("個人番号は 1234 5678 9018 です"), "マイナンバー 1 件");
+        assert_eq!(kinds("マイナンバー：1234-5678-9018"), "マイナンバー 1 件");
+        assert_eq!(kinds("123456789018"), "", "指す語がなければ伏せない");
+        assert_eq!(
+            kinds("マイナンバー：123456789019"),
+            "",
+            "検査用の数字が違う"
+        );
+        assert_eq!(
+            kinds(&format!("マイナンバー{}123456789018", "。".repeat(30))),
+            "",
+            "指す語が遠い"
+        );
+    }
+
+    #[test]
+    fn mail_addresses_are_hidden_except_noreply_and_examples() {
+        assert_eq!(
+            redacted("連絡は taro.yamada@corp.co.jp まで"),
+            "連絡は [伏字: メールアドレス] まで"
+        );
+        assert_eq!(
+            redacted("宛先はtaro@corp.co.jpです。"),
+            "宛先は[伏字: メールアドレス]です。"
+        );
+        assert_eq!(
+            redacted("Author: Taro <taro+deck@mail.corp.jp>."),
+            "Author: Taro <[伏字: メールアドレス]>."
+        );
+        assert_eq!(kinds("mailto:hanako@corp.jp"), "メールアドレス 1 件");
+        for text in [
+            "noreply@anthropic.com",
+            "no-reply@corp.jp",
+            "12345+bot@users.noreply.github.com",
+            "someone@example.com",
+            "a@mail.example.org",
+            "a@b.test",
+            "a@x.invalid",
+            "git@github.com:sorairodesk/projectdeck.git",
+            "icon@2x.png",
+            "lodash@4.17.21",
+            "https://user@host.corp.jp/path",
+            "@types/node",
+            "name@localhost",
+        ] {
+            assert_eq!(kinds(text), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn merge_prechecks_do_not_look_at_personal_information() {
+        assert_eq!(
+            kind_in("090-1234-5678 taro@corp.co.jp 4111111111111111"),
+            None
+        );
+    }
+
+    #[test]
+    fn redaction_lines_name_the_session_and_the_tool_without_values() {
+        let message = |seq, blocks: Vec<ContentBlock>| {
+            DeckEvent::MessageAppended(ConversationMessage {
+                session: SessionId("s1".into()),
+                seq,
+                role: MessageRole::Assistant,
+                blocks,
+                at: Timestamp::from_unix_secs(1_800_000_000).unwrap(),
+                turn_id: None,
+                uuid: None,
+                parent_uuid: None,
+                parent_tool_use_id: None,
+                attachments: Vec::new(),
+            })
+        };
+        let result = |id: &str, preview: &str| {
+            ContentBlock::ToolResult(ToolResultBlock {
+                block_id: deck_api::BlockId(format!("r-{id}")),
+                tool_use_id: id.into(),
+                is_error: false,
+                preview: preview.into(),
+                truncation: None,
+            })
+        };
+        let mut events = vec![
+            message(
+                1,
+                vec![
+                    ContentBlock::Text(TextBlock {
+                        text: "taro@corp.co.jp に送る".into(),
+                    }),
+                    ContentBlock::ToolUse(deck_api::ToolUseBlock {
+                        block_id: deck_api::BlockId("u1".into()),
+                        tool_use_id: "t1".into(),
+                        name: "Bash".into(),
+                        input_preview: "git log --author=taro@corp.co.jp".into(),
+                        truncation: None,
+                    }),
+                ],
+            ),
+            message(
+                2,
+                vec![
+                    result("t1", "Author: <taro@corp.co.jp> TEL 090-1234-5678"),
+                    result("t9", "090-1234-5678"),
+                ],
+            ),
+        ];
+        let lines = redact_events_lines(&mut events, &mut DeltaTails::default());
+        assert_eq!(
+            lines,
+            [
+                "deck-service: セッション s1 の発言の文に秘密か個人情報の形の文字列があったので、保存する前に伏せた（メールアドレス 1 件）",
+                "deck-service: セッション s1 のツール Bash の入力に秘密か個人情報の形の文字列があったので、保存する前に伏せた（メールアドレス 1 件）",
+                "deck-service: セッション s1 のツール Bash の結果に秘密か個人情報の形の文字列があったので、保存する前に伏せた（メールアドレス 1 件、電話番号 1 件）",
+                "deck-service: セッション s1 のツールの結果に秘密か個人情報の形の文字列があったので、保存する前に伏せた（電話番号 1 件）",
+            ]
+        );
+        let text = serde_json::to_string(&events).unwrap();
+        assert!(
+            !text.contains("taro@") && !text.contains("1234-5678"),
+            "{text}"
+        );
+
+        let mut tails = DeltaTails::default();
+        let mut delta_events = vec![delta("s2", "t1", "電話は 090-1234-5678")];
+        assert_eq!(
+            redact_events_lines(&mut delta_events, &mut tails),
+            [
+                "deck-service: セッション s2 の途中経過に秘密か個人情報の形の文字列があったので、保存する前に伏せた（電話番号 1 件）"
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_names_are_forgotten_when_the_session_leaves_its_turn() {
+        let mut tails = DeltaTails::default();
+        let s = SessionId("s1".into());
+        tails.remember_tool(&s, "t1", "Bash");
+        assert_eq!(tails.tool_name(&s, "t1"), Some("Bash"));
+        for i in 0..TOOL_NAMES_KEPT {
+            tails.remember_tool(&s, &format!("x{i}"), "Read");
+        }
+        assert_eq!(tails.tool_name(&s, "t1"), None, "古いものから捨てる");
+        tails.forget(&s);
+        assert!(tails.tools.is_empty());
+    }
+
+    #[test]
+    fn personal_information_split_across_two_deltas_is_counted() {
+        let s = SessionId("s1".into());
+        let t = turn("t1");
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, "電話は 090-12");
+        assert_eq!(split(tails.next(&s, &t, "34-5678 です")), "電話番号 1 件");
+
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, "宛先は taro@co");
+        assert_eq!(
+            split(tails.next(&s, &t, "rp.co.jp です")),
+            "メールアドレス 1 件"
+        );
+
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, "マイナンバーは ");
+        assert_eq!(
+            split(tails.next(&s, &t, "123456789018 です")),
+            "マイナンバー 1 件",
+            "指す語が前の途中経過にあると、次の途中経過だけでは伏せられない"
+        );
+
+        let mut tails = DeltaTails::default();
+        tails.next(&s, &t, "電話は ");
+        assert_eq!(
+            split(tails.next(&s, &t, "090-1234-5678 です")),
+            "",
+            "次の途中経過だけで伏せられるものは数えない"
+        );
+    }
+
+    #[test]
+    fn a_token_in_a_url_is_counted_as_a_token_not_a_mail_address() {
+        let text = format!(
+            "https://x-access-token:{}@github.com/o/r.git",
+            github_token()
+        );
+        assert_eq!(kinds(&text), "GitHub のトークン 1 件");
+        assert!(!redacted(&text).contains("ghp_"));
+    }
+
+    #[test]
+    fn lists_of_numbers_ids_and_non_mail_names_are_kept() {
+        for text in [
+            "ports 3000 3001 3002 3003",
+            "00000000: 3031 3233 3435 3637 3839 3031 3233 3435",
+            "4111 1111 1111 1111 1111",
+            "4222222222222",
+            "trace_id=4111111111111111111",
+            "const DIGITS: &str = \"0123456789\";",
+            "user@1000.service",
+            "getty@tty1.service",
+            "[root@web01.corp.local ~]#",
+            "taro@web01.prod.internal",
+        ] {
+            assert_eq!(kinds(text), "", "{text}");
+        }
+    }
+
+    #[test]
+    fn grouped_numbers_next_to_commas_slashes_and_full_width_marks_are_hidden() {
+        for (text, want) in [
+            ("001,090-1234-5678,taro", "電話番号 1 件"),
+            ("山田,090-1234-5678,35", "電話番号 1 件"),
+            ("携帯 090-1234-5678/080-1234-5678", "電話番号 2 件"),
+            ("電話（03）1234-5678", "電話番号 1 件"),
+            ("03（1234）5678", "電話番号 1 件"),
+            ("+81 (0)3-1234-5678", "電話番号 1 件"),
+            ("+81 (0)90-1234-5678", "電話番号 1 件"),
+            ("090‐1234‐5678", "電話番号 1 件"),
+            ("taro@corp.co.jp:よろしく", "メールアドレス 1 件"),
+        ] {
+            assert_eq!(kinds(text), want, "{text}");
+        }
+        assert_eq!(
+            kinds("001,09012345678,taro"),
+            "",
+            "区切りのない数は CSV の隣では見ない"
+        );
+    }
+
+    #[test]
+    fn attention_keeps_personal_information_visible_and_editable() {
+        let mut item: AttentionItem = serde_json::from_value(serde_json::json!({
+            "id": "a1",
+            "kind": "permission",
+            "status": "open",
+            "ask": "taro@corp.co.jp に送ってよいか",
+            "session": "s1",
+            "permission": {
+                "request_id": "r1",
+                "tool_name": "Bash",
+                "input_preview": "{\"command\":\"mail taro@corp.co.jp\"}"
+            },
+            "created_at": "2026-12-14T00:00:00Z"
+        }))
+        .unwrap();
+        crate::attention::decorate(&mut item);
+        assert!(item.ask.contains("taro@corp.co.jp"), "{}", item.ask);
+        assert!(item.display.unwrap().can_edit);
+    }
+
+    #[test]
+    fn overlapping_shapes_and_continued_mail_are_counted_once_across_deltas() {
+        assert_eq!(
+            across("電話(03)12", "34-5678 です", 0).to_string(),
+            "電話番号 1 件"
+        );
+        assert_eq!(
+            across("連絡 taro@corp.co", ".jp です", 0).to_string(),
+            "メールアドレス 1 件",
+            "前の途中経過で伏せたアドレスの続きが出る"
+        );
+        assert_eq!(across("連絡 taro@corp.co.jp", " です", 0).to_string(), "");
+    }
+
+    #[test]
+    fn a_continued_mail_address_is_counted_once_over_many_short_deltas() {
+        let s = SessionId("s1".into());
+        let t = turn("t1");
+        for parts in [
+            &["連絡 taro@corp.co", "m", ".jp"][..],
+            &["連絡 taro", "@", "corp", ".co", ".jp"][..],
+        ] {
+            let mut tails = DeltaTails::default();
+            let mut total = Found::default();
+            for part in parts {
+                total.merge(tails.next(&s, &t, part).split);
+            }
+            assert_eq!(total.to_string(), "メールアドレス 1 件", "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn card_and_my_numbers_followed_by_other_numbers_are_still_hidden() {
+        for (text, want) in [
+            ("4111 1111 1111 1111 12/28", "カード番号 1 件"),
+            ("4111-1111-1111-1111 12/28 123", "カード番号 1 件"),
+            ("3782 822463 10005 1228", "カード番号 1 件"),
+            ("2026-12-14 4111 1111 1111 1111", "カード番号 1 件"),
+            ("No.1 4111 1111 1111 1111", "カード番号 1 件"),
+            ("合計 3 4111 1111 1111 1111", "カード番号 1 件"),
+            ("マイナンバー 1234 5678 9018 12/28", "マイナンバー 1 件"),
+            ("(03)1234−5678", "電話番号 1 件"),
+        ] {
+            assert_eq!(kinds(text), want, "{text}");
+        }
+        assert_eq!(
+            redacted("4111 1111 1111 1111 12/28"),
+            "[伏字: カード番号] 12/28"
+        );
     }
 }
