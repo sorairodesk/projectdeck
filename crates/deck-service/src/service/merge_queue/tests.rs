@@ -184,6 +184,7 @@ fn harness_full(
         store: Box::new(MemoryStore::default()),
         runtime: Box::new(FakeAgentRuntime::default()),
         drafter: Arc::new(FakeIdeaDrafter::default()),
+        picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
         // 企画を1つ置く（Track を作るテストが `poll_works` で読む。読まなければ何も変わらない）。
         work_source: Arc::new(FakeWorkSource {
             projects: vec![deck_api::ProjectSummary {
