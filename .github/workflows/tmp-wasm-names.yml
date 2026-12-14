@@ -33,7 +33,10 @@ jobs:
           cp target/wasm32-unknown-unknown/release/deck_web.wasm out/whole.wasm
           wasm-split-cli --out-name deck_web out/whole.wasm out/split
           ls -la out/split | head -50
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: wasm-names
-          path: out/
+      - name: twiggy
+        run: cargo install --locked twiggy
+      - name: 最初の分の中身
+        run: |
+          echo "=== TOP ==="; twiggy top -n 4000 -f csv out/split/deck_web.wasm
+          echo "=== DOM ==="; twiggy dominators -d 6 -r 400 -f csv out/split/deck_web.wasm
+          echo "=== END ==="
