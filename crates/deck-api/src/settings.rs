@@ -45,12 +45,16 @@ impl Effort {
 
 /// 設定を持つ先。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum SettingsTarget {
     Project(ProjectId),
     Session(SessionId),
 }
+crate::adjacent::adjacent_deserialize!(SettingsTarget, content = "data", {
+    "project" => Project(ProjectId),
+    "session" => Session(SessionId),
+});
 
 /// 1つの先に保存した設定。`model` も `effort` もない値は、設定を消した（すべて継承に戻した）ことを表し、
 /// スナップショットの一覧には入らない。

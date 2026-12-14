@@ -78,7 +78,7 @@ pub struct DeviceList {
 
 /// 企画の作業用のセッションを、どの端末で動かすか。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum WorkHostChoice {
     /// 決めない：印が立っていて作業用のセッションを動かせる端末のうち設定で最初のもの、なければ
@@ -90,10 +90,15 @@ pub enum WorkHostChoice {
     /// この端末で動かす。端末の印が下りている、または設定から消えたときは、サービスの PC で動かす。
     Device(HostId),
 }
+crate::adjacent::adjacent_deserialize!(WorkHostChoice, content = "data", {
+    "auto" => Auto,
+    "service" => Service,
+    "device" => Device(HostId),
+});
 
 /// 企画の作業フォルダと書類の置き場所を、どの PC に置くか。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum DataHostChoice {
     /// 決めない：作業フォルダは `claude` を動かす PC に置く。書類の置き場所はサービスの PC。
@@ -104,6 +109,11 @@ pub enum DataHostChoice {
     /// この端末（端末の設定の `worktree_root` と `repos`）。SSH の接続先がある端末だけ選べる。
     Device(HostId),
 }
+crate::adjacent::adjacent_deserialize!(DataHostChoice, content = "data", {
+    "auto" => Auto,
+    "service" => Service,
+    "device" => Device(HostId),
+});
 
 /// 1つの企画の、端末の決め方。
 #[typeshare]

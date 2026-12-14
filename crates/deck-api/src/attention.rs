@@ -157,7 +157,7 @@ pub struct DismissAnswer {
 
 /// 判断待ちへの答え。`allow`・`deny` は `permission` の判断待ちにだけ使える。
 #[typeshare]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum AttentionAnswer {
     Choice(ChoiceAnswer),
@@ -166,6 +166,13 @@ pub enum AttentionAnswer {
     Deny(DenyAnswer),
     Dismiss(DismissAnswer),
 }
+crate::adjacent::adjacent_deserialize!(AttentionAnswer, content = "data", {
+    "choice" => Choice(ChoiceAnswer),
+    "text" => Text(TextAnswer),
+    "allow" => Allow(AllowAnswer),
+    "deny" => Deny(DenyAnswer),
+    "dismiss" => Dismiss(DismissAnswer),
+});
 
 /// 判断待ち。
 #[typeshare]

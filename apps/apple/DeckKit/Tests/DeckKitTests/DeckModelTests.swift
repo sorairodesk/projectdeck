@@ -95,10 +95,11 @@ final class DeckModelTests: XCTestCase {
         XCTAssertEqual(model.state?.attention.count, 4)
         XCTAssertEqual(Presentation.answerSummary(model.resolved[0]), "データのフォルダに置く")
 
-        // 見本では送れないことを、失敗として伝える。
+        // 見本では送れないことを、失敗として伝える。文は送り待ちに理由を付けて残る（#219③）。
         let sent = await model.send("x", to: "s-csv")
         XCTAssertFalse(sent)
-        XCTAssertEqual(model.notice, "見本のデータではできない操作です")
+        XCTAssertEqual(model.notice, "送れませんでした：見本のデータではできない操作です")
+        XCTAssertEqual(model.outbox.failure(.session("s-csv")), "送れませんでした：見本のデータではできない操作です")
     }
 
     func testEventsUpdateConversationAndResolved() async throws {
