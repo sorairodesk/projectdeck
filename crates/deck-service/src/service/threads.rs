@@ -14,6 +14,7 @@ use super::{
     Inner, Service, api_error, internal, invalid, lock, media_error, media_of, new_id, not_found,
 };
 use crate::media::{Format, Prepared, Upload};
+use crate::redact::redacted;
 
 /// 保存している投稿。
 fn stored_post(inner: &Inner, id: &ThreadPostId) -> Result<ThreadPost, ApiError> {
@@ -65,7 +66,7 @@ impl Service {
             let (anchor, origin) = self.checked_anchor(project, req.anchor.as_ref())?;
             let title = match origin {
                 Some(origin) if req.title.trim().is_empty() => title_from(&origin),
-                _ => req.title.clone(),
+                _ => redacted(&req.title),
             };
             let now = self.clock.now();
             let random = RandomState::new().hash_one(&req.idempotency_key.0 as &str);
@@ -74,7 +75,7 @@ impl Service {
                 id: ThreadPostId(new_id("tp", now, random)),
                 thread: thread_id.clone(),
                 pos: 0,
-                body: req.body.clone(),
+                body: redacted(&req.body),
                 author: req.author.clone(),
                 media: None,
                 draft: None,
@@ -124,7 +125,7 @@ impl Service {
                 id: post_id,
                 thread: thread_id.clone(),
                 pos: 0,
-                body: query.body.clone().unwrap_or_default(),
+                body: redacted(query.body.as_deref().unwrap_or_default()),
                 author: query.author.clone(),
                 media: Some(media_of(&prepared)),
                 draft: None,
@@ -133,7 +134,7 @@ impl Service {
             let new_thread = NewThread {
                 thread: thread_id,
                 project: project.clone(),
-                title: query.title.clone(),
+                title: redacted(&query.title),
                 created_at: now,
                 first_post,
                 anchor: None,
@@ -164,7 +165,7 @@ impl Service {
                 id: ThreadPostId(new_id("tp", now, random)),
                 thread: thread.clone(),
                 pos,
-                body: req.body.clone(),
+                body: redacted(&req.body),
                 author: req.author.clone(),
                 media: None,
                 draft: None,
@@ -206,7 +207,7 @@ impl Service {
                 id: post_id,
                 thread: thread.clone(),
                 pos,
-                body: query.body.clone().unwrap_or_default(),
+                body: redacted(query.body.as_deref().unwrap_or_default()),
                 author: query.author.clone(),
                 media: Some(media_of(&prepared)),
                 draft: None,
@@ -262,7 +263,7 @@ impl Service {
         let post = stored_post(&inner, post_id)?;
         let updated = ThreadPost {
             draft: Some(PostDraft {
-                text: req.text.clone(),
+                text: redacted(&req.text),
                 state: DraftState::Draft,
                 updated_at: now,
             }),
@@ -286,7 +287,8 @@ impl Service {
             return Err(api_error(ApiErrorKind::Conflict, "下書きがない"));
         }
         let current_text = post.draft.as_ref().map(|d| d.text.as_str()).unwrap_or("");
-        if current_text != req.text.as_str() {
+        // 下書きは伏せて保存するので、届いた文も伏せてから比べる。
+        if current_text != req.text.as_str() && current_text != redacted(&req.text) {
             return Err(api_error(
                 ApiErrorKind::Conflict,
                 "下書きの文が今の内容と一致しない",
@@ -294,7 +296,7 @@ impl Service {
         }
         let updated = ThreadPost {
             draft: Some(PostDraft {
-                text: req.text.clone(),
+                text: redacted(&req.text),
                 state: DraftState::Confirmed,
                 updated_at: now,
             }),

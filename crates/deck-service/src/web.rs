@@ -199,6 +199,17 @@ impl WebFiles {
         headers: &HeaderMap,
     ) -> Option<Response> {
         let path = resolve(&self.root, url_path)?;
+        if url_path == "/" && !path.is_file() && self.root.join("web/index.html").is_file() {
+            // 根に画面がなく `/web/` にあるとき（deckctl の版の配信物）は、`/` を `/web/` へ移す。
+            // `https://<名前>/` だけで開けるようにする（#627）。配る物しだいで変わるので、ブラウザが
+            // 覚えない一時の転送にする。
+            let mut response = Response::new(Body::empty());
+            *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+            response
+                .headers_mut()
+                .insert(header::LOCATION, HeaderValue::from_static("/web/"));
+            return Some(response);
+        }
         if !url_path.ends_with('/') && fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
             // `/web` は `/web/` へ。相対 URL（`./style.css`）が `/web/` の下を指すようにする。
             let mut response = Response::new(Body::empty());

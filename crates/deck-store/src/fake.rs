@@ -907,6 +907,40 @@ impl DeckStore for MemoryStore {
             .collect())
     }
 
+    fn track_columns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<crate::TrackColumnAt>, StoreError> {
+        let column = |at: deck_api::Timestamp, track: &deck_api::Track| crate::TrackColumnAt {
+            at,
+            track: track.id.clone(),
+            project: track.project.clone(),
+            column: track.column,
+            archived: track.archived_at.is_some(),
+        };
+        // 期間の前の最後の版（Track ごと）と、期間の中の版を、版の順に並べる。
+        let mut before: HashMap<&deck_api::TrackId, (Rev, &deck_api::Track)> = HashMap::new();
+        let mut rows = Vec::new();
+        for e in &self.events {
+            let DeckEvent::TrackUpdated(track) = &e.event else {
+                continue;
+            };
+            if e.at < since {
+                before.insert(&track.id, (e.rev, track));
+            } else if e.at < until {
+                rows.push((e.rev, column(e.at, track)));
+            }
+        }
+        rows.extend(
+            before
+                .into_values()
+                .map(|(rev, track)| (rev, column(since, track))),
+        );
+        rows.sort_by_key(|(rev, _)| *rev);
+        Ok(rows.into_iter().map(|(_, row)| row).collect())
+    }
+
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
         let mut entries: Vec<_> = self
             .timeline

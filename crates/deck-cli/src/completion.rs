@@ -176,6 +176,38 @@ const COMMANDS: &[Command] = &[
         options: &["--days", "--project", "--json", "--server"],
     },
     Command {
+        name: "measurement",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "set",
+                options: &[
+                    "--track",
+                    "--idea",
+                    "--metric",
+                    "--direction",
+                    "--baseline",
+                    "--target",
+                    "--noise",
+                    "--seeds",
+                    "--held-out",
+                    "--forbidden",
+                    "--rule",
+                    "--json",
+                    "--server",
+                ],
+            },
+            Action {
+                name: "remove",
+                options: &["--track", "--idea", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
         name: "export",
         actions: &[],
         options: &["--project", "--out", "--json", "--server"],
@@ -204,6 +236,8 @@ const VALUES: &[(&str, &str)] = &[
     ("--choice", "recommended"),
     ("--state", "saved creating column_pending promoted"),
     ("--utc-offset", "+09:00 +00:00"),
+    ("--direction", "higher lower"),
+    ("--rule", "beats_baseline reaches_target both"),
 ];
 
 /// bash の補完のスクリプト。
@@ -223,6 +257,8 @@ pub fn bash_script() -> String {
         ));
     }
     s.push_str("        --file) COMPREPLY=($(compgen -f -- \"$cur\")); return ;;\n");
+    s.push_str("        --track) COMPREPLY=($(compgen -W \"$(deck-cli __ids track 2>/dev/null)\" -- \"$cur\")); return ;;\n");
+    s.push_str("        --idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids idea 2>/dev/null)\" -- \"$cur\")); return ;;\n");
     s.push_str(
         "        --id)\n            case \"$cmd\" in\n                attention|track|idea) COMPREPLY=($(compgen -W \"$(deck-cli __ids \"$cmd\" 2>/dev/null)\" -- \"$cur\")) ;;\n            esac\n            return ;;\n",
     );

@@ -44,6 +44,10 @@ public final class DeckModel {
     public private(set) var resolved: [AttentionItem] = []
     /// 企画のアイコン画像のキャッシュ。
     public private(set) var projectIcons: [ProjectId: Data] = [:]
+    /// つながらずに送れていない判断待ちへの答え（#219②）。待った順。この端末の中だけに残す。
+    public private(set) var answerQueue = AnswerQueue()
+    /// 待ち行列から送ったが、受け付けられなかった答え。新しい順。利用者が消すまで出す。
+    public private(set) var undeliveredAnswers: [UndeliveredAnswer] = []
     /// 直前の操作の失敗。画面に出したら `nil` にする。
     public var notice: String?
     /// 省データモードで動いている。途中経過の文字・画像・長いツール出力をサービスから受け取らない（#47）。
@@ -56,6 +60,9 @@ public final class DeckModel {
     @ObservationIgnored private let client: DeckAPIClient
     @ObservationIgnored private let cache: SnapshotCache?
     @ObservationIgnored private let messageTagsCache: MessageTagsCache?
+    @ObservationIgnored private let answerQueueStore: AnswerQueueStore?
+    /// 待ち行列を送っている間は `true`。同時に2本流さない（順番が崩れる）。
+    @ObservationIgnored private var sendingQueuedAnswers = false
     @ObservationIgnored private let retry: RetryPolicy
     /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
     @ObservationIgnored private var pendingKeys: [String: IdempotencyKey] = [:]
@@ -64,11 +71,15 @@ public final class DeckModel {
 
     public init(
         client: DeckAPIClient, cache: SnapshotCache? = nil, messageTagsCache: MessageTagsCache? = nil,
-        isSample: Bool = false, retry: RetryPolicy = RetryPolicy()
+        answerQueueStore: AnswerQueueStore? = nil, isSample: Bool = false, retry: RetryPolicy = RetryPolicy()
     ) {
         self.client = client
         self.cache = cache
         self.messageTagsCache = messageTagsCache
+        self.answerQueueStore = answerQueueStore
+        if let saved = answerQueueStore?.load() {
+            answerQueue = saved
+        }
         self.isSample = isSample
         self.retry = retry
         if let snapshot = cache?.load() {
@@ -97,13 +108,22 @@ public final class DeckModel {
 
     // MARK: 受信
 
-    /// 取り消されるまで、状態の取得と出来事の受信を続ける。
+    /// 取り消されるまで、状態の取得と出来事の受信を続ける。未送信の答えがあれば、つながるたびと
+    /// 15秒おきに送る。
     public func run() async {
+        async let resending: Void = resendQueuedAnswersPeriodically()
+        await receive()
+        await resending
+    }
+
+    private func receive() async {
         var needsFullFetch = state == nil
         var delay = retry.initial
         while !Task.isCancelled {
             if await refresh(full: needsFullFetch) {
                 delay = retry.initial
+                // つながったら、待っている答えを先に送る。
+                if !answerQueue.isEmpty { await sendQueuedAnswers() }
                 // 先読みは follow() の SSE が追いつくまでの間に並行して動かす。
                 async let prefetch: Void = prefetchWorkDetails()
                 needsFullFetch = await follow()
@@ -530,18 +550,93 @@ public final class DeckModel {
 
     /// 判断待ちに答える。成功したら `true`。
     @discardableResult
+    /// 判断待ちに答える。サービスに届かなければ失敗にせず、未送信として待ち行列に入れて `true` を返す
+    /// （つながったら待った順に送る）。前に待っている答えがあれば、追い越さないように後ろに並べる。
     public func answer(_ item: AttentionItem, with answer: AttentionAnswer) async -> Bool {
         let operation = "answer \(item.id) \(String(describing: answer))"
-        let succeeded = await perform {
-            let updated = try await self.client.answer(
-                item.id, AnswerRequest(answer: answer, idempotency_key: self.key(for: operation)))
-            self.state?.removeAttention(item.id)
-            self.remember(updated)
-        }
-        if succeeded {
+        let key = self.key(for: operation)
+        if !answerQueue.isEmpty {
             pendingKeys[operation] = nil
+            queueAnswer(item, answer: answer, key: key)
+            await sendQueuedAnswers()
+            return true
         }
-        return succeeded
+        do {
+            let updated = try await client.answer(item.id, AnswerRequest(answer: answer, idempotency_key: key))
+            state?.removeAttention(item.id)
+            remember(updated)
+            pendingKeys[operation] = nil
+            return true
+        } catch is CancellationError {
+            return false
+        } catch DeckClientError.offline(_) {
+            // 届いたかもしれないので、同じ鍵で送り直す。
+            pendingKeys[operation] = nil
+            queueAnswer(item, answer: answer, key: key)
+            return true
+        } catch {
+            notice = Self.describe(error)
+            return false
+        }
+    }
+
+    /// 待っている答えを、待った順に1件ずつ送る。届かなければそこで止め、後ろは追い越さない。
+    /// 受け付けられなかった答えは外して `undeliveredAnswers` で知らせる。待ち行列が空になれば `true`。
+    @discardableResult
+    public func sendQueuedAnswers() async -> Bool {
+        guard !sendingQueuedAnswers else { return false }
+        sendingQueuedAnswers = true
+        defer { sendingQueuedAnswers = false }
+        while let next = answerQueue.first {
+            let outcome: QueuedAnswerOutcome
+            do {
+                let updated = try await client.answer(
+                    next.attention, AnswerRequest(answer: next.answer, idempotency_key: next.key))
+                state?.removeAttention(next.attention)
+                remember(updated)
+                outcome = .delivered
+            } catch is CancellationError {
+                return false
+            } catch {
+                outcome = QueuedAnswerOutcome.of(error)
+            }
+            switch outcome {
+            case .delivered:
+                answerQueue.remove(next.attention, key: next.key)
+            case .retryLater:
+                return false
+            case .rejected(let reason):
+                answerQueue.remove(next.attention, key: next.key)
+                undeliveredAnswers.removeAll { $0.attention == next.attention }
+                undeliveredAnswers.insert(
+                    UndeliveredAnswer(attention: next.attention, title: next.title, label: next.label, reason: reason),
+                    at: 0)
+            }
+            answerQueueStore?.save(answerQueue)
+        }
+        return true
+    }
+
+    /// 届かなかった答えの知らせを消す。
+    public func dismissUndelivered(_ attention: AttentionId) {
+        undeliveredAnswers.removeAll { $0.attention == attention }
+    }
+
+    private func queueAnswer(_ item: AttentionItem, answer: AttentionAnswer, key: IdempotencyKey) {
+        answerQueue.enqueue(item, answer: answer, key: key, now: Date())
+        answerQueueStore?.save(answerQueue)
+    }
+
+    /// 15秒おきに、待っている答えを送ってみる。
+    private func resendQueuedAnswersPeriodically() async {
+        while !Task.isCancelled {
+            do {
+                try await Task.sleep(nanoseconds: 15_000_000_000)
+            } catch {
+                return
+            }
+            if !answerQueue.isEmpty { await sendQueuedAnswers() }
+        }
     }
 
     @discardableResult
