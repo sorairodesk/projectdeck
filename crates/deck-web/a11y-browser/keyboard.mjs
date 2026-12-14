@@ -144,12 +144,13 @@ function speechGaps(info) {
 /// 1つの流れ。段ごとの結果と、見つけた欠け、焦点の止まった所の聞こえ方を持つ。
 class Flow {
   constructor(name, page, cdp, gaps) {
-    Object.assign(this, { name, page, cdp, gaps, speech: speechFound, steps: [], heard: [] });
+    Object.assign(this, { name, page, cdp, gaps, speech: speechFound, steps: [], heard: [], infos: [] });
   }
 
   /// 焦点の止まった所を、読み上げで聞こえる形で記録し、読み上げの欠けを数える。
   listen(key, info) {
     this.heard.push(`${key} → ${heard(info)}`);
+    if (info) this.infos.push(info);
     for (const [kind, detail] of speechGaps(info)) {
       const id = `${kind}\t${this.name}\t${describe(info)}`;
       if (!this.speech.has(id)) this.speech.set(id, `  ${kind} ${this.name} ${describe(info)}: ${detail}（${short(info)}）`);
@@ -602,6 +603,13 @@ async function main() {
   const fixedSpeech = [...knownSpeech].filter((key) => !speechFound.has(key)).sort();
   const stops = flows.reduce((n, f) => n + f.heard.length, 0);
   lines.push(`読み上げ：焦点の止まった所 ${stops} か所を聞いた。欠け ${speechFound.size} 件（表にないもの ${addedSpeech.length} 件）。聞こえ方は speech.txt。`);
+  // 何を聞いたか（役割と、読まれた状態の種類ごとの数）。検査が空回りしていないかの目安。
+  const kinds = new Map();
+  for (const info of flows.flatMap((f) => f.infos)) {
+    const key = `${info.role || "（役割なし）"}${Object.keys(info.states).length ? `（${Object.keys(info.states).sort().join("・")}）` : ""}`;
+    kinds.set(key, (kinds.get(key) ?? 0) + 1);
+  }
+  lines.push(`聞いた役割: ${[...kinds].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join("、")}`);
   if (addedSpeech.length) {
     lines.push("読み上げの表にない欠け（直す。直せないときは理由を Issue に書いて表に足す）:");
     for (const key of addedSpeech) lines.push(speechFound.get(key));
