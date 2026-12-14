@@ -5684,6 +5684,77 @@ public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 実績表の絞り込み（`GET /v2/run-tally` のクエリ）。どれも省けば台帳のすべて。
+public struct RunTallyQuery: Codable, Sendable, Equatable, Hashable {
+	/// この企画の Track だけ。
+	public let project: ProjectId?
+	/// 最後の決着がこの時刻以後（含む）のものだけ。
+	public let since: Date?
+	/// 最後の決着がこの時刻より前（含まない）のものだけ。
+	public let until: Date?
+
+	public init(project: ProjectId?, since: Date?, until: Date?) {
+		self.project = project
+		self.since = since
+		self.until = until
+	}
+}
+
+/// 実績表の1行（仕事の種類 × 実行役）。
+public struct RunTallyRow: Codable, Sendable, Equatable, Hashable {
+	/// 仕事の種類（`implement`・`research`・`review`・`optimize`・`docs` か `unknown`）。
+	public let kind: String
+	/// 実行役の名前。起動の記録がない古いセッションは省く。
+	public let executor: String?
+	public let model: String?
+	public let effort: Effort?
+	/// 数えた（Track, セッション）の数。
+	public let runs: UInt32
+	/// 採用（一度も差し戻されずに採用のまま）。
+	public let adopted: UInt32
+	/// 差し戻し（採用で決着したあとに Done から戻された）。
+	public let reverted: UInt32
+	/// 取りやめ。
+	public let abandoned: UInt32
+	/// 失敗（セッションがエラーで終わった）。
+	public let failed: UInt32
+	/// 費用（100万分の1ドル）の中央値。
+	public let median_cost_micro_usd: Int64
+	/// 人を待った長さを除いた所要時間（ミリ秒）の中央値。
+	public let median_active_ms: Int64
+	/// 件数が [`RUN_TALLY_THIN_RUNS`] より少ない。
+	public let thin: Bool
+
+	public init(kind: String, executor: String?, model: String?, effort: Effort?, runs: UInt32, adopted: UInt32, reverted: UInt32, abandoned: UInt32, failed: UInt32, median_cost_micro_usd: Int64, median_active_ms: Int64, thin: Bool) {
+		self.kind = kind
+		self.executor = executor
+		self.model = model
+		self.effort = effort
+		self.runs = runs
+		self.adopted = adopted
+		self.reverted = reverted
+		self.abandoned = abandoned
+		self.failed = failed
+		self.median_cost_micro_usd = median_cost_micro_usd
+		self.median_active_ms = median_active_ms
+		self.thin = thin
+	}
+}
+
+/// 実績表（`GET /v2/run-tally` の応答）。
+public struct RunTallyTable: Codable, Sendable, Equatable, Hashable {
+	/// 台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、
+	/// 「まだ実績がない」とは限らない）。
+	public let recording: Bool
+	/// 種類 × 実行役ごとの行。件数の少ない行も入る。
+	public let rows: [RunTallyRow]
+
+	public init(recording: Bool, rows: [RunTallyRow]) {
+		self.recording = recording
+		self.rows = rows
+	}
+}
+
 /// `POST /v2/projects/{project}/vault/doc`：書類を保存する。
 /// 
 /// `version` が今の版と違えば上書きせず `conflict`。ただし今の中身が `text` と同じなら（再送）、そのまま
