@@ -108,17 +108,21 @@ struct ModelHost: View {
         var snapshotCache: SnapshotCache?
         var tagsCache: MessageTagsCache?
         var answerQueueStore: AnswerQueueStore?
+        var outboxStore: MessageOutboxStore?
         do {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             snapshotCache = SnapshotCache(directory: directory, server: url)
             tagsCache = MessageTagsCache(directory: directory, server: url)
             // 未送信の答えはこの端末の中だけに残す（#219②）。
             answerQueueStore = AnswerQueueStore(directory: directory, server: url)
+            // つながらずに送れなかった文も、この端末の中だけに残す（#219③）。
+            outboxStore = MessageOutboxStore(directory: directory, server: url)
         } catch {}
         return DeckModel(
             client: settings.client(),
             cache: snapshotCache,
             messageTagsCache: tagsCache,
-            answerQueueStore: answerQueueStore)
+            answerQueueStore: answerQueueStore,
+            outboxStore: outboxStore)
     }
 }
