@@ -63,6 +63,8 @@ pub const DATA_FILES: &[&str] = &[
     "pr-notices.json",
     // 失敗の記録（#150）。ほかから作り直せない（今の失敗は書き直せるが、過去の分は消える）。
     "incidents.jsonl",
+    // 週の振り返りの写し（#230）。前の週と照らすのに使い、その週の時点の記録なのでほかから作り直せない。
+    "weekly-reviews.json",
     // レビューの当たり外れの記録（#249）。
     "review-findings.jsonl",
     // MCP の窓口で呼ばれた道具の履歴（#244）。後から辿るための記録。
