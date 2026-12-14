@@ -995,7 +995,7 @@ struct ClaudeAccountEntry {
 }
 
 /// アカウントの名前に使える文字（英数字と `-` `_`、32文字まで）。判断待ちの ID に `:` で区切って入れる。
-fn check_account_name(name: &str) -> Result<(), String> {
+pub(crate) fn check_account_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.len() > 32
         || !name

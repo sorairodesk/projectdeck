@@ -4397,8 +4397,12 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	/// 道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。
 	/// 再開と fork は、最後の記録のこの名前で起こす。
 	public let claude_account: String?
+	/// 作業セッションを、アカウントを使わずその端末の既定のログインで起こした（#646）。名前を残す前の版の
+	/// 記録（`false` で `claude_account` もない）と分けるための印。再開と fork は、企画のアカウントが
+	/// 後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。
+	public let claude_default_login: Bool?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?, claude_account: String?) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?, claude_account: String?, claude_default_login: Bool?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
@@ -4408,6 +4412,7 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 		self.model_source = model_source
 		self.cli_version = cli_version
 		self.claude_account = claude_account
+		self.claude_default_login = claude_default_login
 	}
 }
 

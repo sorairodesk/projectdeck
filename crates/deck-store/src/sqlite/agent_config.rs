@@ -28,6 +28,10 @@ fn launched(row: &Row<'_>) -> Result<LaunchStamp, StoreError> {
         model_source: parse_known(row.get("model_source")?),
         cli_version: row.get("cli_version")?,
         claude_account: row.get("claude_account")?,
+        // 印のない行（名前を残す前の版の記録）は `false`。
+        claude_default_login: row
+            .get::<_, Option<bool>>("claude_default_login")?
+            .unwrap_or(false),
     })
 }
 
@@ -63,7 +67,7 @@ impl AgentConfigStore for SqliteStore {
         many(
             &self.connection,
             "SELECT at, executor, model, effort, permission_mode, settings_hash, model_source,
-                    cli_version, claude_account
+                    cli_version, claude_account, claude_default_login
              FROM session_launches WHERE session = ?1 ORDER BY rowid",
             params![session.0],
             launched,
@@ -78,8 +82,8 @@ impl AgentConfigStore for SqliteStore {
         self.connection.execute(
             "INSERT INTO session_launches
              (session, at, executor, model, effort, permission_mode, settings_hash, model_source,
-              cli_version, claude_account)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              cli_version, claude_account, claude_default_login)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 session.0,
                 stamp.at.unix_secs(),
@@ -91,6 +95,7 @@ impl AgentConfigStore for SqliteStore {
                 text_opt(stamp.model_source.as_ref())?,
                 stamp.cli_version,
                 stamp.claude_account,
+                stamp.claude_default_login,
             ],
         )?;
         Ok(())
@@ -152,6 +157,7 @@ mod tests {
             model_source: Some(deck_api::ModelSource::Track),
             cli_version: Some("2.1.33".into()),
             claude_account: Some("lab".into()),
+            claude_default_login: false,
         };
         let bare = LaunchStamp {
             executor: "claude_code".into(),
@@ -163,6 +169,7 @@ mod tests {
             model_source: None,
             cli_version: None,
             claude_account: None,
+            claude_default_login: true,
         };
         store.add_launch_stamp(&a, &bare).unwrap();
         store

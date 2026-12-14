@@ -817,6 +817,7 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
         model_source: None,
         cli_version: None,
         claude_account: account.map(Into::into),
+        claude_default_login: false,
     };
     let session = SessionId("s".into());
     // V40 までの起動の記録にはアカウントの名前がない（#646）。名前なしで読める。
@@ -837,10 +838,16 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
     store
         .add_launch_stamp(&session, &stamp("h1", Some("lab")))
         .unwrap();
+    // 既定のログインで起こした印も残る（印のない古い行とは分かれる）。
+    let default = LaunchStamp {
+        claude_default_login: true,
+        ..stamp("h2", None)
+    };
+    store.add_launch_stamp(&session, &default).unwrap();
     drop(store);
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.launch_stamps(&session).unwrap(),
-        [stamp("h0", None), stamp("h1", Some("lab"))]
+        [stamp("h0", None), stamp("h1", Some("lab")), default]
     );
 }

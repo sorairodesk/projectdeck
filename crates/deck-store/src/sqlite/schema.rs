@@ -915,6 +915,7 @@ CREATE TABLE project_attention_limits (
 /// NULL を許す列を足すだけで、前の版は知らずに無視し、前の版の記録は名前なし（NULL）になる。
 const V41: &str = "
 ALTER TABLE session_launches ADD COLUMN claude_account TEXT;
+ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

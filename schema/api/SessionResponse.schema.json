@@ -249,6 +249,10 @@
             "null"
           ]
         },
+        "claude_default_login": {
+          "description": "作業セッションを、アカウントを使わずその端末の既定のログインで起こした（#646）。名前を残す前の版の\n記録（`false` で `claude_account` もない）と分けるための印。再開と fork は、企画のアカウントが\n後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。",
+          "type": "boolean"
+        },
         "cli_version": {
           "description": "起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の\n端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は\n`AgentSession::cli_version` にあることがある）。",
           "type": [

@@ -197,6 +197,8 @@ fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let saved = RwSignal::new(false);
+    // 保存できなかったときに、選ぶ欄を前の値で描き直すための印。
+    let redraw = RwSignal::new(0u32);
     let project = StoredValue::new(project);
     // 選択肢と今の選択。取れるまでは `None`。アカウントを1つも書いていなければ空の選択肢。
     let choices = Memo::new(move |_| {
@@ -222,7 +224,10 @@ fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
                     loaded.data.set(Some(updated));
                     saved.set(true);
                 }
-                Err(failure) => error.set(Some(failure.to_string())),
+                Err(failure) => {
+                    error.set(Some(failure.to_string()));
+                    redraw.update(|n| *n += 1);
+                }
             }
             busy.set(false);
         });
@@ -230,7 +235,7 @@ fn ClaudeAccountPanel(project: ProjectId) -> impl IntoView {
     view! {
         <details class="fold" open=true data-ui="claude-account-panel">
             <summary>"Claude のアカウント"</summary>
-            {move || match choices.get() {
+            {move || match (redraw.track(), choices.get()).1 {
                 None => None,
                 Some((list, _)) if list.is_empty() => Some(view! {
                     <p class="hint">

@@ -26,13 +26,16 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         cli_version: None,
         // 作業セッションを起こしたアカウントの名前（#646）。フォルダの道のりは残さない。
         claude_account: spec.claude_account.as_ref().map(|a| a.name.clone()),
+        // 作業セッションを既定のログインで起こしたことも残す（名前を残す前の版の記録と分ける）。
+        claude_default_login: spec.role == SessionRole::Work && spec.claude_account.is_none(),
     }
 }
 
 /// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。モデルを決めた層が変わったときも
 /// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。CLI の版は、新しい記録 `b` で版が
 /// 読めて、前の記録 `a` と違うときだけ違うとみなす（読めなかった起動では追記しない、#671）。アカウントの
-/// 名前が変わったときも追記する（名前を残す前の版の記録のあとでも、1度足して名前を残す、#646）。
+/// 名前か、既定のログインで起こした印が変わったときも追記する（名前を残す前の版の記録のあとでも、1度足して
+/// 残す、#646）。
 pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
     (b.cli_version.is_none() || a.cli_version == b.cli_version)
         && a.executor == b.executor
@@ -42,6 +45,7 @@ pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
         && a.permission_mode == b.permission_mode
         && a.settings_hash == b.settings_hash
         && a.claude_account == b.claude_account
+        && a.claude_default_login == b.claude_default_login
 }
 
 /// 設定のハッシュ（SHA-256 の先頭16桁）。
@@ -302,6 +306,7 @@ mod tests {
         });
         let stamp = launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z"));
         assert_eq!(stamp.claude_account.as_deref(), Some("lab"));
+        assert!(!stamp.claude_default_login);
         assert!(!serde_json::to_string(&stamp).unwrap().contains("/srv/lab"));
         let older = LaunchStamp {
             claude_account: None,
@@ -309,6 +314,21 @@ mod tests {
         };
         assert!(!same_launch(&older, &stamp));
         assert!(same_launch(&stamp, &stamp.clone()));
+
+        // 作業セッションを既定のログインで起こしたら印を残す。前の版の記録（印なし）のあとは1度追記する。
+        let mut s = spec();
+        s.role = SessionRole::Work;
+        let default = launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z"));
+        assert!(default.claude_default_login);
+        assert_eq!(default.claude_account, None);
+        let older = LaunchStamp {
+            claude_default_login: false,
+            ..default.clone()
+        };
+        assert!(!same_launch(&older, &default));
+        // 作業用でないセッションには付けない（アカウントで起こすのは作業セッションだけ）。
+        s.role = SessionRole::Coordinator;
+        assert!(!launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z")).claude_default_login);
     }
 
     /// 渡した MCP サーバーは名前だけで数え、並びは見ない（#88）。

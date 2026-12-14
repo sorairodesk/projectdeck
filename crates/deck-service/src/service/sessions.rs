@@ -794,9 +794,9 @@ impl Service {
             let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
             // fork 先は、元のセッションに残ったアカウントで起こす（元の会話の記録はそのアカウントの
             // フォルダにある）。名前が残っていなければ、今の企画のアカウントで起こす（#646）。
-            let recorded = self.recorded_account(id);
+            let recorded = self.recorded_account(id)?;
             spec.claude_account =
-                self.session_account(role, &targets, spec.remote.as_ref(), recorded.as_deref())?;
+                self.session_account(role, &targets, spec.remote.as_ref(), &recorded)?;
             let defaults = harness.as_ref().map(|h| &h.harness);
             let (model, source) = [
                 (own.model.clone(), ModelSource::Request),

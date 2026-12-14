@@ -67,6 +67,8 @@ pub(super) struct AccountsUse {
     choices: Mutex<BTreeMap<ProjectId, Option<String>>>,
     /// 選んだ対応を残すファイル。`None` は残さない（試験）。
     file: Option<PathBuf>,
+    /// 選んだ対応のファイルを読めなかった（壊れている）。上書きで消さないよう、選び直しは断る。
+    broken: bool,
 }
 
 impl AccountsUse {
@@ -97,42 +99,95 @@ impl AccountsUse {
 /// 選んだ対応のファイルの中身。知らない欄は読み飛ばす（後の版が足しても読める）。
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct SavedChoices {
-    /// 企画の ID からアカウントの名前へ。`null` は「既定のログイン」。
+    /// 企画の ID からアカウントの名前へ。`null` は「既定のログイン」。読むときは項目ごとに確かめる
+    /// （[`load_choices`]）。
     #[serde(default)]
-    projects: BTreeMap<String, Option<String>>,
+    projects: BTreeMap<String, serde_json::Value>,
 }
 
-/// 選んだ対応を読む。ファイルがなければ空。
-fn load_choices(file: &Path) -> Result<BTreeMap<ProjectId, Option<String>>, String> {
+/// 選んだ対応を読む。ファイルがなければ空。読めない（壊れている）ときは警告して空で始め、`true`
+/// （壊れている）を返す（起動は止めない）。名前でも `null` でもない項目と、アカウントの名前に使えない
+/// 文字を含む項目は、警告して読み飛ばす（後の版が形を変えても、前の版が起動できるように）。
+fn load_choices(file: &Path) -> (BTreeMap<ProjectId, Option<String>>, bool) {
     let text = match std::fs::read_to_string(file) {
         Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(error) => return Err(format!("{}: {error}", file.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return (BTreeMap::new(), false);
+        }
+        Err(error) => {
+            eprintln!(
+                "deck-service: 画面で選んだ Claude のアカウントを読めないので、ファイルの対応で動く\
+                 （選び直しは断る）: {}: {error}",
+                file.display()
+            );
+            return (BTreeMap::new(), true);
+        }
     };
-    let saved: SavedChoices =
-        serde_json::from_str(&text).map_err(|error| format!("{}: {error}", file.display()))?;
-    Ok(saved
-        .projects
-        .into_iter()
-        .map(|(project, name)| (ProjectId(project), name))
-        .collect())
+    let saved: SavedChoices = match serde_json::from_str(&text) {
+        Ok(saved) => saved,
+        Err(error) => {
+            eprintln!(
+                "deck-service: 画面で選んだ Claude のアカウントのファイルが壊れているので、ファイルの\
+                 対応で動く（選び直しは断る。直すか消して再起動する）: {}: {error}",
+                file.display()
+            );
+            return (BTreeMap::new(), true);
+        }
+    };
+    let mut choices = BTreeMap::new();
+    for (project, value) in saved.projects {
+        let name = match value {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(name) if crate::config::check_account_name(&name).is_ok() => {
+                Some(name)
+            }
+            other => {
+                eprintln!(
+                    "deck-service: 画面で選んだ Claude のアカウントの、企画 {project} の項目を読み飛ばす: {other}"
+                );
+                continue;
+            }
+        };
+        choices.insert(ProjectId(project), name);
+    }
+    (choices, false)
 }
 
-/// 選んだ対応を残す（書いてから名前を変える）。
+/// 選んだ対応を残す（一時ファイルに書いて確かめてから名前を変え、フォルダも確かめる）。
 fn save_choices(file: &Path, choices: &BTreeMap<ProjectId, Option<String>>) -> Result<(), String> {
+    use std::io::Write as _;
     let saved = SavedChoices {
         projects: choices
             .iter()
-            .map(|(project, name)| (project.0.clone(), name.clone()))
+            .map(|(project, name)| (project.0.clone(), serde_json::json!(name)))
             .collect(),
     };
     let text = serde_json::to_string_pretty(&saved).map_err(|error| error.to_string())?;
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    fn at(path: &Path) -> impl Fn(std::io::Error) -> String + '_ {
+        move |error| format!("{}: {error}", path.display())
     }
+    let dir = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(at(dir))?;
     let temp = file.with_extension("json.tmp");
-    std::fs::write(&temp, text).map_err(|error| format!("{}: {error}", temp.display()))?;
-    std::fs::rename(&temp, file).map_err(|error| format!("{}: {error}", file.display()))
+    let mut out = std::fs::File::create(&temp).map_err(at(&temp))?;
+    out.write_all(text.as_bytes()).map_err(at(&temp))?;
+    out.sync_all().map_err(at(&temp))?;
+    drop(out);
+    std::fs::rename(&temp, file).map_err(at(file))?;
+    std::fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(at(dir))
+}
+
+/// セッションの起動の記録に残ったアカウント（#646）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RecordedAccount {
+    /// 名前を残す前の版の記録か、記録がない。今の企画の対応で起こす。
+    Unknown,
+    /// 既定のログインで起こした。
+    DefaultLogin,
+    /// そのアカウントで起こした。
+    Named(String),
 }
 
 /// ログインを確かめた覚え。鍵は端末とフォルダ（[`check_key`]）。
@@ -149,6 +204,9 @@ pub(super) struct LoginMemory {
 struct Refused {
     reason: String,
     how: String,
+    /// フォルダの道のりを含まない短い理由。API で呼んだ相手（bot の道具を含む）に返す文に使う。
+    /// 道のりを含む `reason` と `how` は、利用者向けの判断待ちとログにだけ出す。
+    brief: &'static str,
 }
 
 /// 企画のアカウントを使えなかったこと。
@@ -243,9 +301,9 @@ impl Service {
         if accounts.account_names().next().is_none() {
             return Ok(());
         }
-        let choices = match &file {
-            Some(file) => load_choices(file)?,
-            None => BTreeMap::new(),
+        let (choices, broken) = match &file {
+            Some(file) => load_choices(file),
+            None => (BTreeMap::new(), false),
         };
         self.claude_accounts
             .set(AccountsUse {
@@ -253,6 +311,7 @@ impl Service {
                 check,
                 choices: Mutex::new(choices),
                 file,
+                broken,
             })
             .map_err(|_| "企画ごとの Claude のアカウントはもう決めてある".to_string())
     }
@@ -304,6 +363,12 @@ impl Service {
                     "claude-accounts.json にアカウントを書いていないので選べない",
                 ));
             };
+            if set.broken {
+                return Err(conflict(
+                    "画面で選んだアカウントのファイル（claude-account-choices.json）が壊れているので選び直せない。\
+                     直すか消して Deck を再起動する",
+                ));
+            }
             let choice = match (&request.account, request.default_login) {
                 (Some(_), true) => {
                     return Err(invalid("account と default_login は一緒に送らない"));
@@ -353,11 +418,21 @@ impl Service {
         Ok(response)
     }
 
-    /// セッションの最後の起動の記録に残った、アカウントの名前（#646）。名前を残す前の版で起こした
-    /// セッションと、既定のログインで起こしたセッションは `None`。
-    pub(super) fn recorded_account(&self, id: &SessionId) -> Option<String> {
-        let stamps = lock(&self.inner).store.launch_stamps(id).ok()?;
-        stamps.into_iter().last()?.claude_account
+    /// セッションの最後の起動の記録に残った、アカウント（#646）。記録を読めなければ起こさない（黙って今の
+    /// 企画の対応に回さない）。
+    pub(super) fn recorded_account(&self, id: &SessionId) -> Result<RecordedAccount, ApiError> {
+        let stamps = lock(&self.inner).store.launch_stamps(id)?;
+        Ok(match stamps.into_iter().last() {
+            Some(LaunchStamp {
+                claude_account: Some(name),
+                ..
+            }) => RecordedAccount::Named(name),
+            Some(LaunchStamp {
+                claude_default_login: true,
+                ..
+            }) => RecordedAccount::DefaultLogin,
+            _ => RecordedAccount::Unknown,
+        })
     }
 
     /// 再開・fork で起こすときのアカウント。セッションに名前が残っていればその名前で（今の企画の対応が
@@ -369,10 +444,13 @@ impl Service {
         role: SessionRole,
         targets: &[BindingTarget],
         remote: Option<&RemoteHost>,
-        recorded: Option<&str>,
+        recorded: &RecordedAccount,
     ) -> Result<Option<ClaudeAccount>, ApiError> {
-        let Some(name) = recorded else {
-            return self.work_account(role, targets, remote);
+        let name = match recorded {
+            RecordedAccount::Unknown => return self.work_account(role, targets, remote),
+            // 既定のログインで起こしたセッションは、企画のアカウントが後で変わっても既定のログインで。
+            RecordedAccount::DefaultLogin => return Ok(None),
+            RecordedAccount::Named(name) => name.as_str(),
         };
         if role != SessionRole::Work {
             return Ok(None);
@@ -406,7 +484,16 @@ impl Service {
         let key = check_key(&host, &account.config_dir);
         match self.login_state(set, &key, remote, &account) {
             Ok(()) => Ok(Some(account)),
-            Err(refused) => Err(refuse(format!("{}。{}", refused.reason, refused.how))),
+            Err(refused) => {
+                // 道のりと直し方はログにだけ出す（呼んだ相手には短い理由だけを返す）。
+                eprintln!(
+                    "deck-service: セッションのアカウント {name} を{}で使えないので起こさない（{}。{}）",
+                    self.account_host(&host),
+                    refused.reason,
+                    refused.how
+                );
+                Err(refuse(refused.brief.into()))
+            }
         }
     }
 
@@ -450,7 +537,7 @@ impl Service {
                     project.0,
                     refusal.account,
                     self.account_host(&host),
-                    refusal.refused.reason
+                    refusal.refused.brief
                 )))
             }
         }
@@ -476,6 +563,7 @@ impl Service {
                     refused: Refused {
                         reason: format!("アカウント {name} は claude-accounts.json にない"),
                         how: CHOOSE_HOW.into(),
+                        brief: "claude-accounts.json にない",
                     },
                 }));
             }
@@ -487,6 +575,7 @@ impl Service {
                     refused: Refused {
                         reason,
                         how: WRITE_HOW.into(),
+                        brief: "この端末で使うフォルダを書いていない",
                     },
                 }));
             }
@@ -538,14 +627,17 @@ impl Service {
             LoginState::NoFolder => Err(Refused {
                 reason: format!("フォルダ {dir} がない"),
                 how: format!("{LOGIN_HOW}{login}"),
+                brief: "この端末にフォルダがない",
             }),
             LoginState::NotLoggedIn => Err(Refused {
                 reason: format!("フォルダ {dir} でログインしていない"),
                 how: format!("{LOGIN_HOW}{login}"),
+                brief: "ログインしていない",
             }),
             LoginState::Unchecked(reason) => Err(Refused {
                 reason,
                 how: CHECK_HOW.into(),
+                brief: "使えるか確かめられなかった",
             }),
         };
         let mut memory = lock(&self.account_checks);
