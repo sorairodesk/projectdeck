@@ -697,7 +697,9 @@ mod tests {
                 }
             }
         }
-        let result = run(Command::new(&script), Duration::from_millis(500));
+        // 台本が孫の pid を書く前に止めると、下で pid を読めない。並列で重いときも起動に間に合うよう、
+        // 試験では2秒待つ（`sleep 30` よりずっと短い。#760）。
+        let result = run(Command::new(&script), Duration::from_secs(2));
         assert!(matches!(result, Err(AgentError::Review(_))), "{result:?}");
         let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
         // 孫（sleep）も止まっている（まだ片付けられていない抜け殻は止まったうちに数える）。

@@ -398,12 +398,16 @@ mod tests {
     }
 
     /// 答えないときは止めて「不明」にし、覚えずに次で読み直す。
+    ///
+    /// 回数は、台本が起動してから回数のファイルに1行足した数で数える。待つ長さが短いと、並列で重い
+    /// ときに台本がその1行を書く前に止められ、数が足りなくなる（#760）。止めることだけを確かめれば
+    /// よいので、試験では2秒待つ（`sleep 30` よりずっと短く、起動には十分長い）。
     #[test]
     fn a_hanging_cli_is_stopped_and_read_again_next_time() {
         let dir = TempDir::new();
         let slow = dir.path().join("slow");
         put_claude(&slow, "exec sleep 30");
-        let versions = Arc::new(CliVersion::with_wait(Duration::from_millis(200)));
+        let versions = Arc::new(CliVersion::with_wait(Duration::from_secs(2)));
         let started = std::time::Instant::now();
         assert_eq!(settled(&versions, probe(&slow, dir.path())), None);
         assert!(started.elapsed() < Duration::from_secs(10));
