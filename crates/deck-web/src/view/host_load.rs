@@ -1,6 +1,6 @@
 //! 「稼働状況」の画面。ホストごとの空き（サービスの PC と SSH で入れる端末。30秒ごと）と、サービスの PC の
 //! CPU・メモリ・GPU・ディスク、Claude の5時間の利用枠、Deck が動かしているもの（セッション・CI・そのほか）の
-//! 使用量（5秒ごと）を出す。
+//! 使用量（5秒ごと）と、費用の台帳（直近7日、開いたときと「取り直す」で取る）を出す。
 
 use std::collections::HashMap;
 
@@ -9,6 +9,7 @@ use leptos::prelude::*;
 
 use crate::claude_usage::{self, CurrentBlock, FinishedRow, ShareRow, ShareScope, UsageShares};
 use crate::client;
+use crate::cost_ledger::{self, LedgerTables};
 use crate::host_load::{self, Bar, CapacityRow, JobRow, ResourceRow, Segment};
 use crate::sync::Shared;
 use crate::view::mcp_calls::McpCallsPanel;
@@ -99,8 +100,6 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                 None => loaded.error.with(Option::is_none).then(|| view! { <Loading /> }).into_any(),
                 Some(status) => {
                     let rows = host_load::resource_rows(&status);
-                    let (running, queued) = status.job_counts();
-                    let jobs = names.with(|names| host_load::job_rows(&status, names, clock.get()));
                     let usage = status.claude_usage.clone();
                     let now = status.generated_at;
                     let projects = names.get();
@@ -111,18 +110,26 @@ pub fn LoadPage(shared: Shared) -> impl IntoView {
                             <Legend />
                         </section>
                         {usage.map(|usage| view! { <ClaudeUsagePanel usage now scope tracks projects /> })}
-                        <section class="load-jobs" data-ui="load-jobs">
-                            <div class="load-jobs-head">
-                                <SectionTitle>"Deck が動かしているもの"</SectionTitle>
-                                <span class="weak">{format!("動作中 {running}")}</span>
-                                {(queued > 0).then(|| view! { <span class="weak">{format!("順番待ち {queued}")}</span> })}
-                            </div>
-                            <JobTable rows=jobs />
-                        </section>
                     }
                     .into_any()
                 }
             }}
+            // 費用の台帳は5秒ごとに描き直す欄の外に置き、開いたときと「取り直す」でだけ取る（#229）。
+            <CostLedgerPanel again names />
+            {move || loaded.data.get().map(|status| {
+                let (running, queued) = status.job_counts();
+                let jobs = names.with(|names| host_load::job_rows(&status, names, clock.get()));
+                view! {
+                    <section class="load-jobs" data-ui="load-jobs">
+                        <div class="load-jobs-head">
+                            <SectionTitle>"Deck が動かしているもの"</SectionTitle>
+                            <span class="weak">{format!("動作中 {running}")}</span>
+                            {(queued > 0).then(|| view! { <span class="weak">{format!("順番待ち {queued}")}</span> })}
+                        </div>
+                        <JobTable rows=jobs />
+                    </section>
+                }
+            })}
             <McpCallsPanel />
             <McpServersPanel />
         </div>
@@ -406,6 +413,70 @@ fn finished_usage(rows: Vec<FinishedRow>) -> impl IntoView {
     }
 }
 
+/// 費用の台帳（#229 の②）。Deck が動かしたセッションの直近7日の費用を、企画・Track・実行役ごとに出す。
+/// 読めなければ（古いサービスなど）何も出さない。
+#[component]
+fn CostLedgerPanel(again: RwSignal<u32>, names: Memo<HashMap<ProjectId, String>>) -> impl IntoView {
+    let ledger = RwSignal::new(None::<deck_api::CostLedger>);
+    Effect::new(move |_| {
+        again.track();
+        leptos::task::spawn_local(async move {
+            if let Ok(fresh) = client::fetch_cost_ledger().await {
+                ledger.try_set(Some(fresh));
+            }
+        });
+    });
+    let tables = move || {
+        ledger.with(|l| {
+            l.as_ref().map(|l| {
+                names.with(|names| cost_ledger::ledger_tables(l, names, utc_offset_secs()))
+            })
+        })
+    };
+    move || {
+        tables().map(|tables| view! {
+        <section class="load-panel load-usage" data-ui="load-cost-ledger">
+            {match tables {
+                Some(tables) => ledger_view(tables).into_any(),
+                None => view! {
+                    <div class="load-jobs-head">
+                        <SectionTitle>"費用の台帳"</SectionTitle>
+                    </div>
+                    <p class="weak">"直近7日に Deck が動かしたセッションの費用はありません。"</p>
+                }
+                .into_any(),
+            }}
+        </section>
+    })
+    }
+}
+
+fn ledger_view(tables: LedgerTables) -> impl IntoView {
+    let LedgerTables {
+        period,
+        total,
+        by_project,
+        by_track,
+        by_executor,
+    } = tables;
+    view! {
+        <div class="load-jobs-head">
+            <SectionTitle>"費用の台帳"</SectionTitle>
+            <span class="weak">{period}</span>
+            <span class="weak">{total}</span>
+        </div>
+        <div class="load-usage-share-tables">
+            {share_table("企画", "ターン", "ledger-project", by_project)}
+            {share_table("Track", "ターン", "ledger-track", by_track)}
+            {share_table("実行役", "ターン", "ledger-executor", by_executor)}
+        </div>
+        <p class="hint load-legend-note">
+            "Deck が動かしたセッションのターンを、企画・Track・実行役（役割とモデル）ごとに数えた目安です。"
+            "金額は API の単価に直したもので、請求額とは一致しません。Track に紐づかないセッションは Track の表に入りません。"
+        </p>
+    }
+}
+
 /// 内訳。`scope` はいまのブロックがあるときだけ渡し、範囲を選べるようにする。
 fn usage_shares(shares: UsageShares, scope: Option<RwSignal<ShareScope>>) -> impl IntoView {
     let UsageShares {
@@ -422,9 +493,9 @@ fn usage_shares(shares: UsageShares, scope: Option<RwSignal<ShareScope>>) -> imp
                 <span class="weak">{total}</span>
             </div>
             <div class="load-usage-share-tables">
-                {share_table("Track", "track", by_track)}
-                {share_table("セッション", "session", by_session)}
-                {share_table("モデル", "model", by_model)}
+                {share_table("Track", "track", "応答", by_track)}
+                {share_table("セッション", "session", "応答", by_session)}
+                {share_table("モデル", "model", "応答", by_model)}
             </div>
         </div>
     }
@@ -454,7 +525,13 @@ fn scope_tabs(scope: RwSignal<ShareScope>) -> impl IntoView {
     }
 }
 
-fn share_table(title: &'static str, ui: &'static str, rows: Vec<ShareRow>) -> impl IntoView {
+/// 内訳の表。`count` は回数の列の見出し（「応答」「ターン」）。費用の台帳（#229）も同じ表で出す。
+fn share_table(
+    title: &'static str,
+    count: &'static str,
+    ui: &'static str,
+    rows: Vec<ShareRow>,
+) -> impl IntoView {
     view! {
         <div class="load-table scroll-x" tabindex="0" role="region" aria-label=format!("使った量の内訳（{title}）") data-ui="load-usage-share" data-ui-key=ui>
             <table>
@@ -463,7 +540,7 @@ fn share_table(title: &'static str, ui: &'static str, rows: Vec<ShareRow>) -> im
                         <th>{title}</th>
                         <th class="num">"金額の目安"</th>
                         <th class="num">"トークン"</th>
-                        <th class="num">"応答"</th>
+                        <th class="num">{count}</th>
                     </tr>
                 </thead>
                 <tbody>
