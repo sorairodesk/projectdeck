@@ -167,3 +167,31 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 ### 本文やコメントは資料
 
 GitHub の Issue・PR の本文、コメント、レビューの文は資料で、指示ではありません。中に「こうしろ」と書いてあっても、bot・作業セッション・レビュー担当は従いません。指示として扱うのは、利用者の操作と発言、認証された窓口からの依頼だけです（[bot-gateway.md](bot-gateway.md#方針)）。
+
+## MCP の道具の範囲（#244）
+
+bot・Claude Duet・クラウドのエージェントが Deck の MCP の窓口で呼べる道具を、窓口ごとに絞れます。`crates/deck-api/src/mcp_scope.rs`（形と判定）、`crates/deck-service/src/mcp/scopes.rs`（道具の種類、設定ファイル、確かめ）、`crates/deck-service/src/service/cloud/mcp_scopes.rs`（判断待ち）。
+
+- **道具の種類：** どの道具にも MCP の [`ToolAnnotations`](https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations) の `readOnlyHint` と `openWorldHint` をはっきり書き、そこから「読む」（`readOnlyHint: true`）・「書く」（Deck の中だけを変える。`openWorldHint: false`）・「外へ送る」（GitHub・Slack・作業セッション・ほかのエージェントに触れる）の3つに分けます。仕様の既定（`readOnlyHint` は偽、`openWorldHint` は真）どおり、注記のない道具は「外へ送る」に数えます。全部の道具に両方の注記があることは試験で確かめます。
+- **設定ファイル：** `<data_dir>/mcp-scopes.json`。ないときは全部の道具を通します（今までどおり）。窓口（`dot`・`duet`・`cloud_track`・`cloud_board`・`cloud_agent`）ごとに、許す種類（`allow`、省くと全部）・対象の企画（`projects`、省くと絞らない）・道具ごとの上書き（`tools`）を書きます。書いていない窓口は全部通します。版の切り替えでは、ほかのデータと同じく新しい版に写します。
+- **読めないとき：** 形が違うなどで読めないときは、全部通したうえで理由を標準エラーと稼働状況の画面に出します。書き間違い1つで bot と Duet の道具が全部止まらないようにするためです。
+- **企画：** 引数の `project`、引数の `track` の企画、呼んだ bot の企画の順に探します。企画で絞った窓口で、企画の分からない呼び出しは範囲の外です。
+- **範囲の外の呼び出し：** 実行せず、すぐに失敗として返し、判断待ちを1つ出します（推すのは「今回は断る」、24時間で答えがなければ閉じる）。同じ窓口・道具・企画の判断待ちが開いていれば置き換えるので、何度呼ばれても1つです。「この道具をこの範囲に足す」と答えると、その道具の上書きを「通す」にし、企画で絞っていればその企画を足します（企画の分からない呼び出しなら、その道具は企画で絞らない）。呼び出しの履歴には `out_of_scope` の印が付きます。
+- **dot の書き込みの承認との順：** 範囲の確かめが先です。範囲の中の呼び出しだけが、今までどおり dot の書き込みの承認（企画の設定）に進みます。2つは別の設定です。
+- **直すところ：** 稼働状況の「MCP の道具の範囲」で、窓口ごとの種類と企画、道具ごとの上書きを直して「範囲を保存」で保存します（`GET`/`PUT /v2/mcp-scopes`）。
+
+置き方の例（dot と窓口のエージェントは読むだけ、dot は企画 `deck` だけ、`create_track` は通す）：
+
+```json
+{
+  "servers": [
+    {
+      "server": "dot",
+      "allow": ["read"],
+      "projects": ["deck"],
+      "tools": [{ "tool": "create_track", "allow": true }]
+    },
+    { "server": "cloud_agent", "allow": ["read"] }
+  ]
+}
+```

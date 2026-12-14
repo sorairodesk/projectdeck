@@ -46,6 +46,7 @@ mod devices;
 mod dot;
 mod export;
 mod ideas;
+mod mcp_scopes;
 mod measurement;
 mod merge_queue;
 mod projects;
@@ -173,6 +174,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(measurement::routes())
         .merge(export::routes())
         .merge(mcp_usage_routes())
+        .merge(mcp_scopes::routes())
         .merge(attention_stats_routes())
         .merge(renotify_log_routes())
         .merge(run_tally::routes())

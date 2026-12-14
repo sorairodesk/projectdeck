@@ -87,16 +87,6 @@ impl Staged {
             || self.uploading.try_get().is_some_and(|count| count > 0)
     }
 
-    /// 上げ済みの ID。欄は空にしない（送れなかったときの送り直し用）。
-    pub fn ids(&self) -> Vec<AttachmentId> {
-        self.items.with_untracked(|items| {
-            items
-                .iter()
-                .map(|image| image.reference.id.clone())
-                .collect()
-        })
-    }
-
     /// 送るために、上げ済みの ID を取り出して欄を空にする。
     pub fn take(&self) -> Vec<AttachmentId> {
         let taken = self.items.try_update(std::mem::take).unwrap_or_default();
@@ -107,14 +97,6 @@ impl Staged {
                 image.reference.id
             })
             .collect()
-    }
-
-    /// 送れた写真だけを欄から外す。送れたと分かるのは待ったあとなので、その間に画面を移って
-    /// 欄が片付いていたら何もしない。
-    pub fn remove_ids(&self, ids: &[AttachmentId]) {
-        for id in ids {
-            self.remove(id);
-        }
     }
 
     fn remove(&self, id: &AttachmentId) {
