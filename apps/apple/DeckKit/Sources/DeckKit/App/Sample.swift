@@ -187,6 +187,14 @@ public enum Sample {
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
                 permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+            // 戻し方のない戻せない判断（#668）。選択肢は押せず、取り下げて聞き直す。
+            AttentionItem(
+                id: "a-announce", kind: .decision, status: .open, ask: "利用者に料金の改定のお知らせを送りますか。",
+                options: ["今日送る", "来週送る"], multi_select: nil, recommended: 0, work: ref("bike", 6),
+                session: nil, permission: nil, answer: nil, created_at: now.ago(7200), resolved_at: nil,
+                deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: ReversalPlan(reversibility: .irreversible, how: nil, until: nil),
+                display: nil),
         ]
     }
 
@@ -418,6 +426,13 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
             let item = snapshot.attention.first(where: { $0.id == parts[2] }), let body = request.httpBody
         {
             let answer = try DeckJSON.decoder().decode(AnswerRequest.self, from: body).answer
+            // サービスと同じく、戻し方のない戻せない判断を選んで進めることは断る（#668）。
+            if case .choice = answer, RollbackGate.refusesChoice(item) {
+                let error = ApiError(
+                    kind: .invalid, message: "戻し方のない戻せない判断なので、選んで進めることはできない",
+                    hint: .rollbackNeeded)
+                return (400, try encoder.encode(error))
+            }
             return (200, try encoder.encode(resolve(item, with: answer, now: now)))
         }
         if !isGet, let entry = try mergeQueueWrite(parts: parts, body: request.httpBody, now: now) {

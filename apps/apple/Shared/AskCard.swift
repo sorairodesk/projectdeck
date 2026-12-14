@@ -132,10 +132,17 @@ struct QuestionBody: View {
 
     private var options: [String] { item.options ?? [] }
 
+    /// 戻し方がなく、選んで進められない（#668）。選択肢は押せない形で出し、文章で答えるのは残す。
+    private var blocked: Bool { !options.isEmpty && model.choicesBlocked(item) }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if blocked {
+                RollbackNotice(item: item)
+            }
             ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                 optionRow(UInt32(index), option)
+                    .disabled(blocked)
             }
             if writing {
                 MarkdownInput(text: $text, placeholder: "答えを入力")
@@ -149,7 +156,7 @@ struct QuestionBody: View {
                 if !options.isEmpty && !writing {
                     Button("この案で回答") { reply(.choice(ChoiceAnswer(indexes: selected.sorted(), edits: nil))) }
                         .buttonStyle(DeckButtonStyle(kind: .primary))
-                        .disabled(selected.isEmpty)
+                        .disabled(selected.isEmpty || blocked)
                 }
             }
         }
@@ -157,7 +164,9 @@ struct QuestionBody: View {
     }
 
     private func optionRow(_ index: UInt32, _ option: String) -> some View {
-        Button {
+        // 選べないときは、推奨の印は残し、選んだ形にはしない。
+        let isSelected = !blocked && selected.contains(index)
+        return Button {
             if item.multi_select == true {
                 selected.formSymmetricDifference([index])
             } else {
@@ -165,7 +174,7 @@ struct QuestionBody: View {
             }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: selected.contains(index) ? "largecircle.fill.circle" : "circle")
+                Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
                 Text(option).fontWeight(.semibold).multilineTextAlignment(.leading)
                 if item.recommended == index {
                     TagView(text: "推奨")
@@ -177,8 +186,9 @@ struct QuestionBody: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
                     .stroke(
-                        selected.contains(index) ? Theme.link : Theme.strongLine,
-                        lineWidth: selected.contains(index) ? 1.5 : 1))
+                        isSelected ? Theme.link : Theme.strongLine,
+                        lineWidth: isSelected ? 1.5 : 1))
+            .opacity(blocked ? 0.5 : 1)
         }
         .buttonStyle(.plain)
     }
