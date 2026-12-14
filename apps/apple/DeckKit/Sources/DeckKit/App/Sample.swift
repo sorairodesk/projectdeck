@@ -22,6 +22,8 @@ public enum Sample {
                 work("inventory", 28, "品目の検索", .done, .p2, pr(29, .merged)),
                 work("bike", 8, "走行距離の集計", .inProgress, .p2, nil),
                 work("bike", 6, "整備の予定を表示する", .preview, .p2, pr(22, .open)),
+                reviewedIdea(now: now),
+                work("plant-log", 23, "鉢の置き場所を地図にする", .idea, .p3, nil),
             ],
             sessions: [
                 session("s-csv", "CSV 取り込み", .work, .waitingPermission, now.ago(120), "Bash の実行を許可しますか"),
@@ -65,7 +67,41 @@ public enum Sample {
                 track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
                 pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil),
             museProposal(now: now),
+            ideaCard("t-plant-21", 21, "鉢ごとの日当たりを記録する", CardIdea(recommend: .adopt, held_until: nil), now: now),
+            ideaCard(
+                "t-plant-23", 23, "鉢の置き場所を地図にする", CardIdea(recommend: .hold, held_until: now.addingTimeInterval(5 * 86400)),
+                now: now),
         ]
+    }
+
+    /// AI の精査が付いた Idea の作業（#480）。作業の画面に精査の本文が出る。
+    private static func reviewedIdea(now: Date) -> WorkSummary {
+        let review = IdeaReview(
+            recommend: .adopt,
+            text_markdown: "- 良い点：水やりの記録と合わせると、枯れた理由が追いやすい\n- 手間：小さい（入力欄を1つ足す）",
+            by: "muse", at: now.ago(86400), url: "https://example.com/issues/21#issuecomment-1")
+        return WorkSummary(
+            work: ref("plant-log", 21), title: "鉢ごとの日当たりを記録する", column: .idea, priority: .p3, tags: nil,
+            pr: nil, updated_at: nil, outside_author: nil, triage: IdeaTriage(review: review, hold: nil))
+    }
+
+    /// Idea の列の Track（#480）。精査の勧めと、続いている保留の期限をカードに出す。
+    private static func ideaCard(
+        _ id: String, _ issue: UInt32, _ title: String, _ idea: CardIdea, now: Date
+    ) -> TrackCard {
+        let repo = RepoRef(owner: "sample", name: "plant-log")
+        let track = Track(
+            id: id, project: "plant-log", title: title, column: .idea, priority: .p3, tags: nil,
+            links: [TrackLink(item: .issue(GitHubItem(repo: repo, number: issue)), origin: .auto)],
+            created_at: now.ago(259200), updated_at: now.ago(86400), archived_at: nil, after: nil, auto_start: nil,
+            lanes: nil, model: nil)
+        let badge = CardBadge(label: "まだ始めていない", tone: .idle)
+        let display = CardDisplay(
+            tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
+            enqueue: nil, order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: nil, idea: idea)
+        return TrackCard(
+            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
+            pr: nil, sort_key: "2\(issue)", display: display, lane_lock: nil, sessions: nil)
     }
 
     /// Muse が提案した Track（#464）。看板の作業のカードに「Muse」の札が出る。
