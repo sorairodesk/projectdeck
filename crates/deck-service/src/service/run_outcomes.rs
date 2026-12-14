@@ -30,8 +30,9 @@
 //!   決めた層（`model_source`。起動の要求・Track・企画・fork の元・ハーネス・役割の既定、#613）は、
 //!   最後の起動の記録から。層を残す前に起動した記録は持たない。最後の起動の時刻（`launched_at`）
 //!   も残し、行から Track の起動の記録を辿れるようにする。実行役の CLI の版（`harness_version`、
-//!   #225 の③）は、セッションの記録の版（CLI が `init` で知らせたもの。知らせる前に終わったら起動の
-//!   前に `--version` で読んだもの）。
+//!   #225 の③）は、セッションの記録の版で、最後の実行の版（CLI が `init` で知らせたもの。知らせる
+//!   前に終わったら `--version` で読んだもの）。起動の記録を残さない続き（待機中のセッションの使い
+//!   直し）のあとは、`launched_at` の起動より後の実行の版になることがある。
 //! - 費用・ターン数・時間は、そのセッションのターンの終わり（`TurnFinished`）の、セッションの初めからの
 //!   累計。同じ Track がもう一度決着したら、同じ（Track, セッション）の新しい行が前の行に代わる
 //!   （集計は新しい方だけを使う）。2つ以上の Track に紐づくセッションは、どの Track の行にも全額が
@@ -166,8 +167,9 @@ pub(crate) struct RunRecord {
     /// セッションとこの時刻で辿る（#225 の③）。起動の記録がなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launched_at: Option<Timestamp>,
-    /// 実行役の CLI の版（#225 の③）。最後に起動したときの版で、CLI が `init` で知らせたもの、知らせる
-    /// 前に終わったときは起動の前に `--version` で読んだもの。分からなければ省く。
+    /// 実行役の CLI の版（#225 の③）。セッションの最後の実行の版で、CLI が `init` で知らせたもの、
+    /// 知らせる前に終わったときは `--version` で読んだもの。`launched_at` の起動の版とは限らない
+    /// （起動の記録を残さない続きがあるため）。分からなければ省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

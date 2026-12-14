@@ -28,6 +28,10 @@ pub trait Executor: Send + Sync + fmt::Debug {
     fn args(&self, spec: &LaunchSpec) -> Result<Vec<String>, AgentError>;
     /// 起動するプロセスに足す環境変数。別の端末で動かすときも付ける。
     fn launch_env(&self) -> &'static [(&'static str, &'static str)];
+    /// CLI の版を聞く引数（#225 の③）。聞けない実行役は `None`（版は読まず「不明」のまま）。
+    fn version_args(&self) -> Option<&'static [&'static str]> {
+        None
+    }
     /// 実行役自身のトレース（OpenTelemetry）を `export` へ送らせる環境変数。送らせられない実行役は `None`。
     fn trace_env(
         &self,
@@ -117,6 +121,10 @@ impl Executor for ClaudeCodeExecutor {
 
     fn default_program(&self) -> &'static str {
         "claude"
+    }
+
+    fn version_args(&self) -> Option<&'static [&'static str]> {
+        Some(&["--version"])
     }
 
     fn args(&self, spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {

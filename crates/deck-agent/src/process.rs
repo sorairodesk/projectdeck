@@ -457,11 +457,29 @@ impl CliLauncher for ProcessCliLauncher {
     }
 
     /// サービスの PC で起動するときだけ読む。別の端末の CLI の版は、その端末の `init` で分かる。
+    /// 起動と同じ PATH と作業フォルダで探し、親のセッションの変数と `gh` のトークンは渡さない。
     fn cli_version(&self, spec: &LaunchSpec) -> Option<String> {
         if spec.remote.is_some() {
             return None;
         }
-        self.version.of(&self.program)
+        let args = self.executor.version_args()?;
+        let path_var = spec
+            .env
+            .iter()
+            .rev()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::ffi::OsStr::new(value.as_str()));
+        let mut remove: Vec<OsString> = inherited_session_env(std::env::vars_os()).collect();
+        remove.extend(GH_TOKEN_VARS.map(OsString::from));
+        self.version.of(
+            crate::cli_version::Probe {
+                program: &self.program,
+                path_var,
+                cwd: &spec.cwd,
+                args,
+            },
+            remove,
+        )
     }
 
     fn launch(
@@ -1190,6 +1208,9 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         );
         let launcher = ProcessCliLauncher::default().with_program(&claude);
         let mut spec = LaunchSpec::work(dir.path());
+        // 版は裏で読むので、初めの起動では待たずに「不明」になる。読み終えてから起動する。
+        assert_eq!(launcher.cli_version(&spec), None);
+        launcher.version.settle();
         assert_eq!(launcher.cli_version(&spec).as_deref(), Some("2.1.33"));
         let mut runtime = ClaudeRuntime::new(launcher.clone(), HostId("host".into()));
         let started = runtime.start(spec.clone()).unwrap();
@@ -1207,11 +1228,11 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             "2.1.33",
             r#"{"type":"system","subtype":"init","claude_code_version":"2.1.40"}"#,
         );
-        let mut runtime = ClaudeRuntime::new(
-            ProcessCliLauncher::default().with_program(&told),
-            HostId("host".into()),
-        );
+        let launcher_told = ProcessCliLauncher::default().with_program(&told);
         spec.cwd = other.path().to_path_buf();
+        launcher_told.cli_version(&spec);
+        launcher_told.version.settle();
+        let mut runtime = ClaudeRuntime::new(launcher_told, HostId("host".into()));
         let started = runtime.start(spec).unwrap();
         let seen = versions(&mut runtime, "2.1.40");
         assert_eq!(
@@ -1226,6 +1247,18 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
             launcher.cli_version(&remote_spec(dir.path(), &claude)),
             None
         );
+    }
+
+    /// 版の聞き方を持たない実行役は、版を読まない（`--version` で別のことをする CLI を起こさない）。
+    #[test]
+    fn an_executor_without_version_args_is_not_asked() {
+        let dir = TempDir::new();
+        let agent = versioned_claude(dir.path(), "1.0.0", "{}");
+        let launcher = ProcessCliLauncher::with_executor(Arc::new(OtherAgent)).with_program(&agent);
+        let spec = LaunchSpec::work(dir.path());
+        assert_eq!(launcher.cli_version(&spec), None);
+        launcher.version.settle();
+        assert_eq!(launcher.cli_version(&spec), None);
     }
 
     #[test]

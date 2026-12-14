@@ -40,7 +40,7 @@ mod trace;
 
 pub use base::*;
 pub use check::*;
-pub use cli_version::CliVersion;
+pub use cli_version::{CliVersion, Probe as CliVersionProbe};
 pub use dot::*;
 pub use draft::*;
 pub use executor::*;
