@@ -24,6 +24,7 @@
 | 思いつきを Idea として残す | [`idea add`](#ideaidea) |
 | 1週間の振り返り | [`weekly`](#週の振り返りweekly) |
 | どの企画・Track・実行役にいくら使ったか | [`cost`](#費用の台帳cost) |
+| Idea・Track に付けた計測の契約を見る・付ける・外す | [`measurement`](#計測の契約measurement) |
 | 画面が遅くなっていないか | [`perf`](#表示の速さperf) |
 | 検索がどれだけ空振りしているか | [`search-stats`](#検索の記録search-stats) |
 | レビュー担当ごとの的中率と見落とし率 | [`review-scores`](#レビューの採点review-scores) |
@@ -95,6 +96,18 @@ deck-cli cost [--days 7] [--project <企画のID>]  # 日数は既定 7、上限
 ```
 
 `GET /v2/cost-ledger`（#229）を、合計・企画ごと・Track ごと・実行役（役割とモデル）ごとに出します。金額は API の単価に直した目安で、請求額とは違います。Deck が動かしたセッションだけを数えます。台帳の API には企画で絞る口がないので、`--project` は受け取った台帳を手元で絞ります（合計はその企画の行、Track はその企画のもの）。実行役の行は企画に分かれていないので、絞っても全部の企画の分を出し、見出しにそう書きます。`--json` は絞らずに台帳をそのまま出します。
+
+## 計測の契約（measurement）
+
+```sh
+deck-cli measurement list
+deck-cli measurement set --track <Track の ID> --metric "p95 の応答時間（ms）" --direction lower \
+  --baseline 120 --target 100 --noise 5 --seeds 3 --held-out "本番の1日分の要求" \
+  --forbidden "計測のスクリプトを書き換えない" --rule both
+deck-cli measurement remove --track <Track の ID>   # Idea なら --idea <Idea の ID>
+```
+
+最適化の作業で、候補を試す前に決めておく計測の契約（#205）を、`GET/PUT /v2/measurement-contracts` と `POST /v2/measurement-contracts/remove` で見る・付ける・外します。`set` は付いていれば置き換え、決めた時刻を新しくします。`--direction` は `higher`（大きいほど良い）か `lower`、`--rule` は `beats_baseline`（基準より誤差の幅を超えて良い）・`reaches_target`（目標に届く）・`both` です。`--forbidden` は何回でも書けます。送る前に手元でも契約の欠け（目標が基準より良い向きにない、取り置きのデータがない、など）を確かめ、欠けがあれば送らずに中身を出します。`--track`・`--idea` は補完で今ある ID を出します。
 
 ## 表示の速さ（perf）
 
@@ -176,6 +189,8 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `search` | `{ "tracks": [TrackCard], "ideas": [Idea], "attention": [AttentionItem] }` | 見つかったものだけ |
 | `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost` |
 | `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
+| `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
+| `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
 | `perf` | `PerfReport` | `generated_at`・`days`・`ops`（目標は入らない） |
 | `export` | サービスの本文そのもの（`DeckExport`） | `format`・`exported_at`・`ideas`・`decisions`・`tracks`・`review_scores`（[中身](export.md#中身)） |
 
