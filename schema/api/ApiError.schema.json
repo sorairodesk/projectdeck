@@ -12,6 +12,11 @@
           "const": "retry_later",
           "description": "今は受け付けられないが、少し待って同じことをすれば通る（前の実行のプロセスがまだ動いている、\nチェックポイントへ戻している途中 など）。",
           "type": "string"
+        },
+        {
+          "const": "rollback_needed",
+          "description": "戻し方のない戻せない判断（[`crate::AttentionItem::lacks_rollback`]）なので、進める答え（選択肢を\n選ぶこと）は受け付けない（#268③）。取り下げる（dismiss）と、戻し方を付けて聞き直すよう\nエージェントに返す。",
+          "type": "string"
         }
       ]
     },

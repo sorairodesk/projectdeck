@@ -134,6 +134,45 @@ impl Ntfy {
         body
     }
 
+    /// 期限つきで戻せる判断を通したあと、戻せる期限の前の知らせ（[`Service::remind_deadlines`]、#268④）。
+    /// `left_secs` は戻せる期限までの秒数。中身（`ask`・作業・戻し方）は `detail` のときだけ送る。
+    pub fn rollback_message(&self, item: &AttentionItem, left_secs: i64) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let mut message = format!(
+            "通した判断を戻せるのはあと{}です。過ぎると戻せません",
+            left_text(left_secs)
+        );
+        if self.settings.detail {
+            message.push('\n');
+            message.push_str(&detail_text(&item));
+            let how = item
+                .reversal
+                .as_ref()
+                .and_then(|plan| plan.how.as_deref())
+                .map(str::trim)
+                .filter(|how| !how.is_empty());
+            if let Some(how) = how {
+                let mut text: String = how.chars().take(MAX_DETAIL_CHARS).collect();
+                if how.chars().count() > MAX_DETAIL_CHARS {
+                    text.push('…');
+                }
+                message.push_str(&format!("\n戻し方: {text}"));
+            }
+        }
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": "Deck: 戻せる期限が近い判断",
+            "message": message,
+            "tags": ["rewind"],
+            "priority": 4,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
     /// 答えのないリスクの高い判断待ち1件の知らせ直し（[`Service::remind_deadlines`]、#237①）。
     /// `waited_secs` は開いてからの秒数、`round` は何回目の知らせ直しか（1回目は優先度4、2回目からは5）。
     /// 中身（`ask` と作業）は、[`Ntfy::message`] と同じく `detail` のときだけ送る。
@@ -513,6 +552,30 @@ mod tests {
         assert_eq!(
             detailed["message"],
             "期限まであと1時間41分。期限を過ぎると推す案で進めます\nどちらの案で進めますか\no/r#7"
+        );
+    }
+
+    #[test]
+    fn the_rollback_reminder_says_how_long_it_can_still_be_undone() {
+        let mut passed = item();
+        passed.reversal = Some(deck_api::ReversalPlan {
+            reversibility: deck_api::Reversibility::Windowed,
+            how: Some("古い版に戻す".into()),
+            until: None,
+        });
+        let body = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()))
+            .rollback_message(&passed, 3600);
+        assert_eq!(body["title"], "Deck: 戻せる期限が近い判断");
+        assert_eq!(
+            body["message"],
+            "通した判断を戻せるのはあと1時間です。過ぎると戻せません"
+        );
+        assert_eq!(body["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        let detailed = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
+            .rollback_message(&passed, 59 * 60);
+        assert_eq!(
+            detailed["message"],
+            "通した判断を戻せるのはあと59分です。過ぎると戻せません\nどちらの案で進めますか\no/r#7\n戻し方: 古い版に戻す"
         );
     }
 
