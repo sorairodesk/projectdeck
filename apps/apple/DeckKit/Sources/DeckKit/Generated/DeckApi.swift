@@ -1257,6 +1257,61 @@ public struct AttentionKindStats: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 企画ごとの判断待ちの上限と、1日に答える数の目安（#272）。設定のない企画は記録しない
+/// （上限は [`DEFAULT_ATTENTION_HOLD_LIMIT`]、目安なし）。
+public struct ProjectAttentionLimit: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（1 以上）。
+	public let hold_limit: UInt32
+	/// 1日に答える判断待ちの数の目安。今は表示と記録だけで、何も止めない。
+	public let daily_target: UInt32?
+	public let updated_at: Date
+
+	public init(project: ProjectId, hold_limit: UInt32, daily_target: UInt32?, updated_at: Date) {
+		self.project = project
+		self.hold_limit = hold_limit
+		self.daily_target = daily_target
+		self.updated_at = updated_at
+	}
+}
+
+/// 判断待ちが多いので、新しい作業の始まり（Todo の Track の知らせと、前の Track を待つ Track の自動の
+/// 開始）を止めている企画（#272）。開いている数が `limit` を下回れば戻る。
+public struct HeldProject: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// その企画の開いている判断待ちの数（Deck が設定で答えたものと、判断の答え合わせは数えない）。
+	public let open: UInt32
+	/// その企画の上限（[`ProjectAttentionLimit::hold_limit`]、設定がなければ
+	/// [`DEFAULT_ATTENTION_HOLD_LIMIT`]）。
+	public let limit: UInt32
+	/// 止めた時刻。止めてから定期の処理がまだ回っていなければ省く。
+	public let since: Date?
+
+	public init(project: ProjectId, open: UInt32, limit: UInt32, since: Date?) {
+		self.project = project
+		self.open = open
+		self.limit = limit
+		self.since = since
+	}
+}
+
+/// `GET /v2/attention-limits` の応答（`POST` の応答も同じ）。注意の予算（[`AttentionBudget`]）に
+/// 並べて読む。
+public struct AttentionLimits: Codable, Sendable, Equatable, Hashable {
+	/// 設定のない企画の上限（[`DEFAULT_ATTENTION_HOLD_LIMIT`]）。
+	public let default_hold_limit: UInt32
+	/// 設定のある企画（企画の ID の順）。
+	public let limits: [ProjectAttentionLimit]
+	/// いま上限に届いていて、新しい作業の始まりを止めている企画（企画の ID の順）。
+	public let held: [HeldProject]?
+
+	public init(default_hold_limit: UInt32, limits: [ProjectAttentionLimit], held: [HeldProject]?) {
+		self.default_hold_limit = default_hold_limit
+		self.limits = limits
+		self.held = held
+	}
+}
+
 /// 判断待ちが閉じた出来事の中身。
 public struct AttentionResolved: Codable, Sendable, Equatable, Hashable {
 	public let id: AttentionId
@@ -5873,6 +5928,24 @@ public struct SetAgentSettingsRequest: Codable, Sendable, Equatable, Hashable {
 		self.target = target
 		self.model = model
 		self.effort = effort
+		self.idempotency_key = idempotency_key
+	}
+}
+
+/// 企画の判断待ちの上限と1日の目安を決める・消す（`POST /v2/attention-limits`）。利用者の操作だけで、
+/// bot の道具には出さない。
+public struct SetAttentionLimitRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 上限（1 以上。0 は断る）。省くと [`DEFAULT_ATTENTION_HOLD_LIMIT`]。
+	public let hold_limit: UInt32?
+	/// 1日に答える数の目安（1 以上。0 は断る）。省くと目安なし。
+	public let daily_target: UInt32?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, hold_limit: UInt32?, daily_target: UInt32?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.hold_limit = hold_limit
+		self.daily_target = daily_target
 		self.idempotency_key = idempotency_key
 	}
 }

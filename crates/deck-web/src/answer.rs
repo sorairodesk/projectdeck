@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::base::{ClientError, RetryKey};
 
+pub mod limits;
+
 /// 1つ選択の肢を押してから送るまで、取り消せる時間（ミリ秒）。
 pub const UNDO_MS: f64 = 4_000.0;
 
@@ -245,6 +247,11 @@ pub fn budget_line(open: usize, oldest: Option<&str>, answered_today: Option<u32
         line.push_str(&format!("・今日答えた {answered} 件"));
     }
     line
+}
+
+/// 注意の予算の1行のあとに出す、判断待ちが多いので新しい作業の始まりを止めている企画の1行（#272）。
+pub fn held_line(name: &str, open: u32, limit: u32) -> String {
+    format!("止めている：{name}（{open} 件/上限 {limit} 件。{limit} 件を下回れば戻ります）")
 }
 
 /// bot の書き込みの承認か。ツールの名前ではなく、Deck が付ける判断待ちの ID で見分ける。
@@ -1032,6 +1039,14 @@ mod tests {
         assert_eq!(
             super::budget_line(1, Some("たった今"), None),
             "判断待ち 1 件（いちばん古いのは たった今）"
+        );
+    }
+
+    #[test]
+    fn held_line_names_the_way_back() {
+        assert_eq!(
+            super::held_line("Deck", 12, 10),
+            "止めている：Deck（12 件/上限 10 件。10 件を下回れば戻ります）"
         );
     }
 

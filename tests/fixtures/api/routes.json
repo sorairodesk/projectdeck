@@ -246,6 +246,16 @@
   },
   {
     "method": "GET",
+    "name": "get_attention_limits",
+    "path": "/v2/attention-limits"
+  },
+  {
+    "method": "POST",
+    "name": "set_attention_limit",
+    "path": "/v2/attention-limits"
+  },
+  {
+    "method": "GET",
     "name": "list_mcp_servers",
     "path": "/v2/mcp-servers"
   },
