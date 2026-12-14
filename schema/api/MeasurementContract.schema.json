@@ -1,0 +1,99 @@
+{
+  "$defs": {
+    "AcceptRule": {
+      "description": "採る条件。",
+      "oneOf": [
+        {
+          "const": "beats_baseline",
+          "description": "基準よりノイズの幅を超えて良い。",
+          "type": "string"
+        },
+        {
+          "const": "reaches_target",
+          "description": "目標に届いている。",
+          "type": "string"
+        },
+        {
+          "const": "both",
+          "description": "基準よりノイズの幅を超えて良く、目標にも届いている。",
+          "type": "string"
+        }
+      ]
+    },
+    "MetricDirection": {
+      "description": "良くなる向き。",
+      "oneOf": [
+        {
+          "const": "higher_is_better",
+          "description": "大きいほど良い（当たりの割合、処理の速さ）。",
+          "type": "string"
+        },
+        {
+          "const": "lower_is_better",
+          "description": "小さいほど良い（応答の時間、大きさ、失敗の数）。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "計測の契約。候補を試す前に決め、試している間は変えない。",
+  "properties": {
+    "baseline": {
+      "description": "今の値（候補を試す前に、同じやり方で測ったもの）。",
+      "format": "double",
+      "type": "number"
+    },
+    "direction": {
+      "$ref": "#/$defs/MetricDirection"
+    },
+    "forbidden": {
+      "description": "してはいけないこと（計測の仕掛けやベンチマークを書き換える、など）。",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "held_out": {
+      "description": "取り置きのデータ（候補を作るときに見せない、確かめだけに使うもの）の説明。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "metric": {
+      "description": "測るもの（単位を含む。例「p95 の応答時間（ms）」）。",
+      "type": "string"
+    },
+    "noise_floor": {
+      "description": "これ以下の差は誤差とみなす幅（0 以上、`metric` と同じ単位）。",
+      "format": "double",
+      "type": "number"
+    },
+    "rule": {
+      "$ref": "#/$defs/AcceptRule"
+    },
+    "seeds": {
+      "description": "1つの候補を何回（seed を変えて）測るか。判定には平均を使う。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "target": {
+      "description": "目標の値。",
+      "format": "double",
+      "type": "number"
+    }
+  },
+  "required": [
+    "metric",
+    "direction",
+    "baseline",
+    "target",
+    "noise_floor",
+    "seeds",
+    "rule"
+  ],
+  "title": "MeasurementContract",
+  "type": "object"
+}
