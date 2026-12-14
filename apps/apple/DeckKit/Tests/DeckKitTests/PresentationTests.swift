@@ -82,7 +82,8 @@ final class PresentationTests: XCTestCase {
 
         XCTAssertEqual(state.projects(in: .inProgress).map(\.name), ["棚の在庫帳", "植物観察ログ", "自転車の整備記録"])
         XCTAssertEqual(state.works(of: "plant-log", in: .inProgress).map(\.work.issue), [14, 17])
-        XCTAssertEqual(state.openAttention(project: "plant-log").map(\.id), ["a-photo"])
+        // 写真の保存先は、別のセッションからも似た問いが来ている（#711 の見本）。
+        XCTAssertEqual(state.openAttention(project: "plant-log").map(\.id), ["a-photo", "a-photo-again"])
         XCTAssertEqual(state.contextLabel(of: "s-csv"), "棚の在庫帳 #31")
         XCTAssertEqual(state.contextLabel(of: "s-chat"), "植物観察ログ")
         XCTAssertEqual(state.title(of: try XCTUnwrap(state.session("s-terminal"))), "thinkpad-server の端末")
