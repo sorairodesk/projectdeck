@@ -448,6 +448,10 @@ struct WorkDetailView: View {
                     if let triage = detail.summary.triage {
                         IdeaTriageSection(triage: triage)
                     }
+                    if let card = model.state?.trackCard(for: work) {
+                        Divider()
+                        TrackCostSection(track: card.track.id)
+                    }
                     if let pr = detail.pr {
                         Divider()
                         Text("PR #\(String(pr.pr.number)) \(pr.title)").font(.headline)
