@@ -1,4 +1,4 @@
-//! Deck の側が使う MCP サーバーの一覧（#88）。足す・直す・消す・つながるか試す。利用者の操作だけで、
+//! Deck の側が使う MCP サーバーの一覧（#88）。足す・直す・消す・つながるか試す・取り込む。利用者の操作だけで、
 //! bot の道具には出さない。
 
 use deck_api::*;
@@ -32,5 +32,18 @@ impl Service {
         self.mcp_servers
             .test(&request.name, self.clock.now())
             .map_err(invalid)
+    }
+
+    /// ほかの道具の設定から取り込める候補（#88 の②）。値は返さない。
+    pub fn preview_mcp_import(
+        &self,
+        request: McpImportRequest,
+    ) -> Result<McpImportPreview, ApiError> {
+        self.mcp_servers.preview_import(&request).map_err(invalid)
+    }
+
+    /// 選んだ候補を取り込む。同じ名前のサーバーは置き換える。
+    pub fn import_mcp_servers(&self, request: McpImportRequest) -> Result<McpServerList, ApiError> {
+        self.mcp_servers.import(&request).map_err(invalid)
     }
 }

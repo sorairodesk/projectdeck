@@ -4,7 +4,10 @@
 //! 引数は1行に1つ。環境変数は `名前=値`、ヘッダーは `名前: 値` を1行に1つ書く。直すときは今ある名前を
 //! 値なしで並べておき、値を空のままにした行は前の値のまま（サービスは値を返さないので、画面にも出ない）。
 
-use deck_api::{McpSecretEntry, McpServer, McpServerTest, McpTransport, SetMcpServerRequest};
+use deck_api::{
+    McpImportCandidate, McpImportRequest, McpImportSource, McpSecretEntry, McpServer,
+    McpServerTest, McpTransport, SetMcpServerRequest,
+};
 
 /// 足す・直す欄の値。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +226,92 @@ fn seconds(ms: u32) -> String {
     }
 }
 
+/// 取り込みの欄の値（#88 の②）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportForm {
+    pub source: McpImportSource,
+    /// 貼った設定。
+    pub text: String,
+    /// 読んだ候補。まだ読んでいなければ `None`。
+    pub candidates: Option<Vec<McpImportCandidate>>,
+    /// 選んだ候補の鍵。
+    pub chosen: Vec<String>,
+}
+
+impl Default for ImportForm {
+    fn default() -> Self {
+        Self {
+            source: McpImportSource::Pasted,
+            text: String::new(),
+            candidates: None,
+            chosen: Vec::new(),
+        }
+    }
+}
+
+impl ImportForm {
+    /// 送る要求。`take` なら選んだものを取り込み、そうでなければ候補を見るだけ。
+    pub fn request(&self, take: bool) -> McpImportRequest {
+        McpImportRequest {
+            source: self.source,
+            text: (self.source == McpImportSource::Pasted).then(|| self.text.clone()),
+            keys: if take {
+                self.chosen.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    /// 読む元か貼った設定を変えたら、読んだ候補は捨てる。
+    pub fn reset(&mut self) {
+        self.candidates = None;
+        self.chosen.clear();
+    }
+
+    /// 候補を読んだ。取り込めて、まだ置いていないものを選んでおく。
+    pub fn found(&mut self, candidates: Vec<McpImportCandidate>) {
+        self.chosen = candidates
+            .iter()
+            .filter(|c| c.problem.is_none() && !c.exists)
+            .map(|c| c.key.clone())
+            .collect();
+        self.candidates = Some(candidates);
+    }
+
+    /// 選ぶか外す。
+    pub fn toggle(&mut self, key: &str) {
+        if let Some(at) = self.chosen.iter().position(|chosen| chosen == key) {
+            self.chosen.remove(at);
+        } else {
+            self.chosen.push(key.to_string());
+        }
+    }
+}
+
+/// 候補の1行の説明（読んだ場所・行き先・鍵の名前・置き換えか・取り込めないわけ）。
+pub fn candidate_note(candidate: &McpImportCandidate) -> String {
+    let mut parts = vec![candidate.origin.clone()];
+    if !candidate.target.is_empty() {
+        parts.push(candidate.target.clone());
+    }
+    let secrets: Vec<&str> = candidate
+        .env
+        .iter()
+        .chain(&candidate.headers)
+        .map(String::as_str)
+        .collect();
+    if !secrets.is_empty() {
+        parts.push(format!("鍵：{}", secrets.join("、")));
+    }
+    if let Some(problem) = &candidate.problem {
+        parts.push(format!("取り込めない：{problem}"));
+    } else if candidate.exists {
+        parts.push("同じ名前を置き換える".into());
+    }
+    parts.join("／")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +406,47 @@ mod tests {
         assert_eq!(
             test_text(&failed),
             "つながりませんでした：認証が要る（HTTP 401）"
+        );
+    }
+
+    #[test]
+    fn import_form_picks_new_servers_and_sends_text_only_when_pasted() {
+        let candidate = |key: &str, exists: bool, problem: Option<&str>| McpImportCandidate {
+            key: key.into(),
+            name: key.into(),
+            origin: "貼った設定".into(),
+            transport: Some(McpTransport::Stdio),
+            target: "npx a".into(),
+            env: vec!["TOKEN".into()],
+            headers: vec![],
+            exists,
+            problem: problem.map(Into::into),
+        };
+        let mut form = ImportForm {
+            text: "{}".into(),
+            ..ImportForm::default()
+        };
+        form.found(vec![
+            candidate("0/new", false, None),
+            candidate("0/same", true, None),
+            candidate("0/bad", false, Some("sse")),
+        ]);
+        assert_eq!(form.chosen, ["0/new"]);
+        form.toggle("0/same");
+        form.toggle("0/new");
+        assert_eq!(form.request(true).keys, ["0/same"]);
+        assert!(form.request(false).keys.is_empty());
+        assert_eq!(form.request(false).text.as_deref(), Some("{}"));
+        form.source = McpImportSource::ClaudeCode;
+        assert_eq!(form.request(false).text, None);
+        form.reset();
+        assert!(form.candidates.is_none() && form.chosen.is_empty());
+        assert_eq!(
+            candidate_note(&candidate("0/same", true, None)),
+            "貼った設定／npx a／鍵：TOKEN／同じ名前を置き換える"
+        );
+        assert!(
+            candidate_note(&candidate("0/bad", false, Some("sse"))).ends_with("取り込めない：sse")
         );
     }
 }

@@ -8,7 +8,10 @@
 //! - ファイルが読めない形なら、空の一覧で始めて、上書きで壊さないよう書き込みを断る。
 //! - 環境変数とヘッダーの値は返さない（名前だけ）。ファイルは持ち主だけが読める権限（0600）で書く。
 //! - 画面からの操作だけで、bot の道具には出さない。
+//! - ほかの道具（Claude Desktop・Claude Code・Cursor・VS Code）の設定から取り込める（#88 の②、
+//!   [`import`]）。
 
+mod import;
 mod probe;
 
 use std::collections::{BTreeMap, HashMap};
@@ -17,8 +20,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use deck_api::{
-    MCP_SERVER_NAME_CHARS, MCP_SERVER_RESERVED_NAME, MCP_SERVERS_MAX, McpSecretEntry, McpServer,
-    McpServerList, McpServerTest, McpTransport, SetMcpServerRequest, Timestamp,
+    MCP_SERVER_NAME_CHARS, MCP_SERVER_RESERVED_NAME, MCP_SERVERS_MAX, McpImportPreview,
+    McpImportRequest, McpSecretEntry, McpServer, McpServerList, McpServerTest, McpTransport,
+    SetMcpServerRequest, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -89,6 +93,8 @@ struct State {
 pub(crate) struct McpServers {
     file: Option<PathBuf>,
     probe: Probe,
+    /// 取り込みで読む Claude Code の設定のファイル。
+    claude_code: Vec<PathBuf>,
     state: Mutex<State>,
 }
 
@@ -128,12 +134,20 @@ impl McpServers {
         Self {
             file,
             probe,
+            claude_code: import::claude_code_files(),
             state: Mutex::new(State {
                 saved,
                 broken,
                 tests: HashMap::new(),
             }),
         }
+    }
+
+    /// 試験用。取り込みで読む Claude Code の設定のファイルを決める。
+    #[cfg(test)]
+    pub(crate) fn with_claude_code(mut self, files: Vec<PathBuf>) -> Self {
+        self.claude_code = files;
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -219,6 +233,61 @@ impl McpServers {
             state.tests.insert(name.to_string(), result.clone());
         }
         Ok(result)
+    }
+
+    /// 取り込みの候補。値は返さない。
+    pub(crate) fn preview_import(
+        &self,
+        request: &McpImportRequest,
+    ) -> Result<McpImportPreview, String> {
+        let names: Vec<String> = self.lock().saved.servers.keys().cloned().collect();
+        let found = import::find(request, &self.claude_code, |name| {
+            names.iter().any(|known| known == name)
+        })?;
+        Ok(McpImportPreview {
+            candidates: found.into_iter().map(|found| found.candidate).collect(),
+        })
+    }
+
+    /// 選んだ候補を取り込む。同じ名前のサーバーは置き換える。
+    pub(crate) fn import(&self, request: &McpImportRequest) -> Result<McpServerList, String> {
+        if request.keys.is_empty() {
+            return Err("取り込む候補を選ぶ".into());
+        }
+        let found = import::find(request, &self.claude_code, |_| false)?;
+        let mut state = self.lock();
+        if let Some(broken) = &state.broken {
+            return Err(broken.clone());
+        }
+        let mut saved = state.saved.clone();
+        let mut names: Vec<String> = Vec::new();
+        for key in &request.keys {
+            let found = found
+                .iter()
+                .find(|found| &found.candidate.key == key)
+                .ok_or("候補が変わった（もう一度読み直してから選ぶ）")?;
+            let name = &found.candidate.name;
+            let entry = found.entry.clone().ok_or_else(|| {
+                format!(
+                    "{name} は取り込めない: {}",
+                    found.candidate.problem.clone().unwrap_or_default()
+                )
+            })?;
+            if names.contains(name) {
+                return Err(format!("{name} という名前を2つ選んでいる"));
+            }
+            names.push(name.clone());
+            saved.servers.insert(name.clone(), entry);
+        }
+        if saved.servers.len() > MCP_SERVERS_MAX as usize {
+            return Err(format!("サーバーは {MCP_SERVERS_MAX} 個まで"));
+        }
+        self.write(&saved)?;
+        for name in &names {
+            state.tests.remove(name);
+        }
+        state.saved = saved;
+        Ok(list_of(&state))
     }
 
     fn write(&self, saved: &Saved) -> Result<(), String> {
