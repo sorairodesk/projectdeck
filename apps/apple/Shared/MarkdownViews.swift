@@ -1,3 +1,4 @@
+import DeckKit
 import MarkdownUI
 import SwiftUI
 
