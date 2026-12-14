@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use deck_api::{
     MAX_NOTIFICATION_DELAY_SECS, NotificationAttempt, NotificationSettings,
-    SetNotificationSettingsRequest, Timestamp,
+    RENOTIFY_AFTER_MINUTES_DEFAULT, RENOTIFY_AFTER_MINUTES_MAX, RENOTIFY_AFTER_MINUTES_MIN,
+    RENOTIFY_MAX_DEFAULT, RENOTIFY_MAX_LIMIT, SetNotificationSettingsRequest, Timestamp,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde::{Deserialize, Serialize};
@@ -41,12 +42,27 @@ struct Saved {
     click: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delay_secs: Option<u32>,
+    /// 知らせ直すまでの分（#237）。設定ファイルには書けない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renotify_after_minutes: Option<u32>,
+    /// 知らせ直す回数の上限（#237）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    renotify_max: Option<u32>,
 }
 
 impl Saved {
     fn is_empty(&self) -> bool {
         self == &Saved::default()
     }
+}
+
+/// 答えのない重い判断待ちを知らせ直す間隔と回数（#237）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenotifyPolicy {
+    /// 前の知らせから、知らせ直すまで待つ時間。
+    pub after: Duration,
+    /// 1件を知らせ直す回数の上限。0 なら知らせ直さない。
+    pub max: u32,
 }
 
 struct State {
@@ -168,6 +184,11 @@ impl Notifications {
             detail: effective.detail,
             click: effective.click,
             delay_secs: u32::try_from(effective.delay.as_secs()).unwrap_or(u32::MAX),
+            renotify_after_minutes: state
+                .saved
+                .renotify_after_minutes
+                .unwrap_or(RENOTIFY_AFTER_MINUTES_DEFAULT),
+            renotify_max: state.saved.renotify_max.unwrap_or(RENOTIFY_MAX_DEFAULT),
             changed_on_screen: !state.saved.is_empty(),
             last: state.last.clone(),
         }
@@ -202,6 +223,12 @@ impl Notifications {
             }
             if let Some(delay) = request.delay_secs {
                 next.delay_secs = Some(delay);
+            }
+            if let Some(minutes) = request.renotify_after_minutes {
+                next.renotify_after_minutes = Some(minutes);
+            }
+            if let Some(max) = request.renotify_max {
+                next.renotify_max = Some(max);
             }
             check(&next)?;
             if next.enabled == Some(true) && self.effective(&next).topic.is_none() {
@@ -243,6 +270,20 @@ impl Notifications {
     pub fn delay(&self) -> Duration {
         let state = self.lock();
         self.effective(&state.saved).delay
+    }
+
+    /// 答えのない重い判断待ちを知らせ直す間隔と回数（#237）。通知を切っているかは見ない（送るときに
+    /// [`Self::sender`] で見る）。
+    pub fn renotify_policy(&self) -> RenotifyPolicy {
+        let state = self.lock();
+        let minutes = state
+            .saved
+            .renotify_after_minutes
+            .unwrap_or(RENOTIFY_AFTER_MINUTES_DEFAULT);
+        RenotifyPolicy {
+            after: Duration::from_secs(u64::from(minutes) * 60),
+            max: state.saved.renotify_max.unwrap_or(RENOTIFY_MAX_DEFAULT),
+        }
     }
 
     /// 今の送り先にテストの1通を送る。通知を切っていても送る（入れる前に届くかを確かめられる）。
@@ -304,6 +345,19 @@ fn check(saved: &Saved) -> Result<(), String> {
         return Err(format!(
             "送るまで待つ秒数は 0〜{MAX_NOTIFICATION_DELAY_SECS} にする"
         ));
+    }
+    if saved.renotify_after_minutes.is_some_and(|minutes| {
+        !(RENOTIFY_AFTER_MINUTES_MIN..=RENOTIFY_AFTER_MINUTES_MAX).contains(&minutes)
+    }) {
+        return Err(format!(
+            "知らせ直すまでの分は {RENOTIFY_AFTER_MINUTES_MIN}〜{RENOTIFY_AFTER_MINUTES_MAX} にする"
+        ));
+    }
+    if saved
+        .renotify_max
+        .is_some_and(|max| max > RENOTIFY_MAX_LIMIT)
+    {
+        return Err(format!("知らせ直す回数は 0〜{RENOTIFY_MAX_LIMIT} にする"));
     }
     Ok(())
 }
@@ -385,6 +439,66 @@ mod tests {
         let view = Notifications::load(None, file).unwrap().view();
         assert!(!view.enabled && !view.changed_on_screen);
         assert_eq!(view.topic, None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn renotify_has_defaults_keeps_screen_changes_and_refuses_out_of_range() {
+        let dir = std::env::temp_dir().join(format!("deck-renotify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("notifications.json");
+        let first = Notifications::load(None, file.clone()).unwrap();
+        assert_eq!(
+            first.renotify_policy(),
+            RenotifyPolicy {
+                after: Duration::from_secs(4 * 60 * 60),
+                max: 2,
+            }
+        );
+        let view = first.view();
+        assert_eq!((view.renotify_after_minutes, view.renotify_max), (240, 2));
+        assert!(!view.changed_on_screen);
+
+        let request = SetNotificationSettingsRequest {
+            renotify_after_minutes: Some(90),
+            renotify_max: Some(0),
+            ..Default::default()
+        };
+        first.update(&request).unwrap();
+        let again = Notifications::load(None, file.clone()).unwrap();
+        assert_eq!(
+            again.renotify_policy(),
+            RenotifyPolicy {
+                after: Duration::from_secs(90 * 60),
+                max: 0,
+            }
+        );
+        assert!(again.view().changed_on_screen);
+
+        for bad in [
+            SetNotificationSettingsRequest {
+                renotify_after_minutes: Some(29),
+                ..Default::default()
+            },
+            SetNotificationSettingsRequest {
+                renotify_after_minutes: Some(24 * 60 + 1),
+                ..Default::default()
+            },
+            SetNotificationSettingsRequest {
+                renotify_max: Some(6),
+                ..Default::default()
+            },
+        ] {
+            assert!(again.update(&bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(again.renotify_policy().max, 0);
+
+        let reset = SetNotificationSettingsRequest {
+            reset: true,
+            ..Default::default()
+        };
+        again.update(&reset).unwrap();
+        assert_eq!(again.renotify_policy().max, 2);
         fs::remove_dir_all(&dir).unwrap();
     }
 

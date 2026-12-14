@@ -30,6 +30,24 @@
         "null"
       ]
     },
+    "renotify_after_minutes": {
+      "description": "[`RENOTIFY_AFTER_MINUTES_MIN`]〜[`RENOTIFY_AFTER_MINUTES_MAX`]。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "renotify_max": {
+      "description": "0〜[`RENOTIFY_MAX_LIMIT`]。0 で知らせ直さない。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
     "reset": {
       "description": "画面で変えた値をすべて消し、設定ファイルの値に戻す。ほかの項目より先に効く。",
       "type": "boolean"

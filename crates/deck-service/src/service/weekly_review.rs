@@ -9,6 +9,7 @@
 //! - 失敗：`<data_dir>/incidents.jsonl`（#150）の、期間の中の行。記録を始めたときに残っていた失敗
 //!   （`before_start`）は、起きた時刻が分からないので入れない。
 //! - 費用：稼働状況と同じ Claude の使った量（#526）。数える範囲は稼働状況のまま（今は直近3日）。
+//! - 時間の使い方：Track ごとの列にいた時間と判断待ちが開いていた時間（#254、[`super::time_use`]）。
 
 use std::collections::HashMap;
 
@@ -87,6 +88,27 @@ impl Service {
                 usage: usage_for(usage.range, project.as_ref()),
             });
 
+        let titles: HashMap<&TrackId, &str> = state
+            .tracks
+            .iter()
+            .map(|track| (&track.id, track.title.as_str()))
+            .collect();
+        let time_use = self
+            .track_time_use(since, until, project.as_ref())?
+            .into_iter()
+            .map(|row| WeeklyTimeUse {
+                title: titles.get(&row.track).map(|title| (*title).to_string()),
+                track: row.track,
+                project: row.project,
+                todo_secs: row.todo_secs,
+                in_progress_secs: row.in_progress_secs,
+                preview_secs: row.preview_secs,
+                blocked_secs: row.blocked_secs,
+                waiting_secs: row.waiting_secs,
+                attention_opened: row.attention_opened,
+            })
+            .collect();
+
         Ok(WeeklyReview {
             since,
             until,
@@ -98,6 +120,7 @@ impl Service {
             incidents,
             incidents_error,
             cost,
+            time_use,
         })
     }
 
