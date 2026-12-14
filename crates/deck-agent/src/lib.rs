@@ -15,6 +15,8 @@
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
 //! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
+//! - [`WeeklyPicker`]：週の振り返りから、来週の判断に効く材料を根拠つきで選ぶ（#230）。本物は
+//!   [`ClaudeWeeklyPicker`]。
 //! - [`ProcessPool`]：同時に動かすプロセスの数を抑え、無操作のプロセスを止める [`AgentRuntime`]。
 
 mod base;
@@ -38,6 +40,7 @@ mod stamp;
 #[cfg(test)]
 mod testing;
 mod trace;
+mod weekly_pick;
 
 pub use base::*;
 pub use check::*;
@@ -54,3 +57,4 @@ pub use risk::*;
 pub use runtime::*;
 pub use spec::*;
 pub use stamp::*;
+pub use weekly_pick::*;
