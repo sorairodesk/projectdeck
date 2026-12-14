@@ -26,12 +26,20 @@
   .bot-head { gap: var(--space-4); }
   .bot-tab { min-height: var(--size-control); }
 }
-.bot-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-5); padding: 0 var(--space-5); }
+.bot-body { flex: 1 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; display: flex; flex-direction: column; gap: var(--space-5); padding: 0 var(--space-5); }
 .bot-body > :first-child { margin-top: var(--space-2); }
 .bot-empty { display: grid; justify-items: start; gap: var(--space-4); padding: var(--space-5) 0; }
 .bot-open-page { align-self: flex-start; }
 .bot-body .dot-panel { grid-template-columns: minmax(0, 1fr); }
 .bot-body .cards, .bot-body .posts { max-width: none; }
+
+/* 横にはみ出させない（#636）。発言（.post）は grid で、列を指定しないと列が中身の最小の幅まで広がり、
+   長い題・URL・ツール名が欄を押し広げて横のスクロールが出る。列の幅を欄に収め、中身は折り返す。
+   コードの枠（pre.md-code）と表（.md-table）は、枠の中だけで横にスクロールする（090-markdown.css）。
+   overflow-x: hidden は、ここで防ぎきれない子が出たときも欄全体のスクロールにしないための保険 */
+.bot-body > *, .bot-body .posts > li, .bot-body .fold, .bot-body .bot-cards > li { min-width: 0; max-width: 100%; }
+.bot-body .post { grid-template-columns: minmax(0, 1fr); }
+.bot-body .post, .bot-body .fold summary, .bot-body .attention-card { overflow-wrap: anywhere; }
 
 /* 会話は吹き出し：自分の発言は右に選択の色、bot の発言は左 */
 .bot-body .posts { gap: var(--space-4); }
