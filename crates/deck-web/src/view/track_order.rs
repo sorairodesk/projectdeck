@@ -26,17 +26,33 @@ fn names(lines: &[OrderLine]) -> String {
         .join("、")
 }
 
-/// カードの本体に出す、前後の Track の行。
+/// 前後の Track の文（「前：…」「後：…」）。カードには1行で省き、作業の詳細の欄で全文を出す。
+pub fn order_texts(order: &OrderEntry) -> Vec<String> {
+    let after = (!order.after.is_empty()).then(|| format!("前：{}", names(&order.after)));
+    let next = (!order.next.is_empty()).then(|| format!("後：{}", names(&order.next)));
+    after.into_iter().chain(next).collect()
+}
+
+/// カードの本体に出す、前後の Track の行。どれも1行で省き、全文は `title` と作業の詳細の欄で見る。
 pub fn order_rows(order: Option<OrderEntry>) -> impl IntoView {
     order.map(|order| {
-        let after = (!order.after.is_empty()).then(|| format!("前：{}", names(&order.after)));
-        let next = (!order.next.is_empty()).then(|| format!("後：{}", names(&order.next)));
+        let lines = order_texts(&order);
         view! {
-            {order.badge.map(|(label, tone)| view! {
-                <span class=format!("work-row {tone}")><span class="badge">{label}</span></span>
+            {order.badge.map(|(label, tone)| {
+                let title = label.clone();
+                view! {
+                    <span class=format!("work-row one-line {tone}")>
+                        <span class="badge one-line" title=title data-ui="order-badge">{label}</span>
+                    </span>
+                }
             })}
-            {after.map(|text| view! { <span class="weak">{text}</span> })}
-            {next.map(|text| view! { <span class="weak">{text}</span> })}
+            {lines
+                .into_iter()
+                .map(|text| {
+                    let title = text.clone();
+                    view! { <span class="weak one-line" title=title data-ui="order-line">{text}</span> }
+                })
+                .collect_view()}
         }
     })
 }

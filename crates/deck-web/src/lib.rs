@@ -57,6 +57,7 @@ pub mod review_scores;
 pub mod route;
 pub mod search;
 pub mod search_log;
+pub mod search_stats;
 pub mod snooze;
 pub mod subagents;
 pub mod theme;

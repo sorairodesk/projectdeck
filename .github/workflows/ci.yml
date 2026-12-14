@@ -28,11 +28,12 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt
-      # 依存クレートのビルド結果を job ごとに使い回す（ci）。保存は develop・main への push と定期・手動の
-      # 実行だけにして、PR は develop の保存を読むだけにする（PR ごとに保存すると枠を食い合って消し合う）。
+      # 依存クレートのビルド結果を job ごとに使い回す（ci）。保存は develop・main で走ったときだけにして、
+      # PR は develop の保存を読むだけにする（PR ごとに保存すると枠を食い合って消し合う）。auto-update が
+      # PR のブランチで手動で起動した実行（workflow_dispatch）も保存しない。
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: フォーマットチェック
         run: cargo fmt --all -- --check
       # 区画の表（docs/lanes.md）に載っていないファイルが新しく増えたら落とす（#568）。前からあるものは
@@ -68,7 +69,7 @@ jobs:
       # 依存のビルド結果の使い回し（format の job の説明を参照）
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -81,7 +82,7 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: テスト
         run: cargo test --workspace --locked
 
@@ -95,7 +96,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: Orca の引き継ぎ道具（普段のビルドの外）
         run: |
           cargo clippy -p deck-sources --features orca-import --all-targets --locked -- -D warnings
@@ -147,7 +148,7 @@ jobs:
       # 依存のビルド結果の使い回し（format の job の説明を参照）
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: cargo-llvm-cov の導入
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
@@ -171,7 +172,7 @@ jobs:
       # 依存のビルド結果の使い回し（format の job の説明を参照）
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' }}
+          save-if: ${{ github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' }}
       - name: deck-api の WASM ビルド確認
         run: cargo check -p deck-api --target wasm32-unknown-unknown --locked
       - name: deck-pick の WASM ビルド確認

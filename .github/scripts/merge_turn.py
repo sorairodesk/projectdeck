@@ -20,6 +20,8 @@ develop は「merge の前に最新に追いつく」を求めるので、1本 m
   python3 .github/scripts/merge_turn.py <PR の番号>   # その PR が取り込み直してよいか
   python3 .github/scripts/merge_turn.py               # 今の順番を見るだけ
   python3 .github/scripts/merge_turn.py --update      # 番の PR に「Update branch」を押す（Deck の追いつかせの代わり）
+  python3 .github/scripts/merge_turn.py --label auto-update --update --dispatch ci.yml
+                                                      # ラベルの PR だけを番にし、押したあと CI を走らせる（auto-update.yml）
 
 終わりの値（スクリプトから使うとき）:
   0  取り込み直してよい（番が来た・衝突を直す・順番の外）
@@ -27,7 +29,8 @@ develop は「merge の前に最新に追いつく」を求めるので、1本 m
   2  使い方の誤り
   3  GitHub を読めない
 
-GitHub の REST API（`gh api`）を読むだけで、書くのは `--update` を付けたときの「Update branch」だけ。リポジトリは `--repo owner/name`、
+GitHub の REST API（`gh api`）を読むだけで、書くのは `--update` を付けたときの「Update branch」と、
+`--dispatch` を付けたときのワークフローの手動の起動だけ。リポジトリは `--repo owner/name`、
 環境変数 GITHUB_REPOSITORY、git の origin の順に決める。
 """
 
@@ -52,6 +55,9 @@ FAILED = {"failure", "timed_out", "cancelled", "startup_failure", "action_requir
 GRACE_SECS = 300
 # 待つ PR がこれより長く動かなければ、止まったとみなして飛ばす（秒）。
 STUCK_SECS = 1800
+# --dispatch で、Update branch のコミットができるのを待つ間隔（秒）と回数。
+DISPATCH_WAIT_SECS = 5
+DISPATCH_TRIES = 24
 
 TURN, WAIT, ERROR_USAGE, ERROR_GITHUB = 0, 1, 2, 3
 
@@ -74,6 +80,10 @@ class Pr:
     since: dt.datetime | None = None
     priority: bool = False
     head: str = ""
+    # PR のブランチの名前（--dispatch で CI を走らせる先）。
+    branch: str = ""
+    # --label のラベルが付いているか（--label がなければ全部 True）。
+    labeled: bool = True
 
 
 def is_wip(title: str) -> bool:
@@ -86,7 +96,10 @@ def order_key(pr: Pr) -> tuple[bool, int]:
 
 
 def decide(prs: list[Pr], now: dt.datetime) -> tuple[int | None, list[str]]:
-    """番の PR の番号（いなければ None）と、順番の説明の行を返す。prs は対象の PR（どれも自動マージ待ち）。"""
+    """番の PR の番号（いなければ None）と、順番の説明の行を返す。prs は対象の PR（どれも自動マージ待ち）。
+
+    labeled でない PR（--label のラベルが付いていない）は、待つ相手には数えるが、番にはしない。
+    """
     lines = []
     turn = None
     waiting = None
@@ -110,6 +123,8 @@ def decide(prs: list[Pr], now: dt.datetime) -> tuple[int | None, list[str]]:
         elif pr.state == "behind":
             if pr.failed:
                 lines.append(f"{head}: 古いが、検査が落ちているので飛ばす（直して push すれば戻る）")
+            elif not pr.labeled:
+                lines.append(f"{head}: 古い。ラベルがないので、ここでは取り込み直さない（レーンが自分の番に取り込む）")
             elif turn is None:
                 lines.append(f"{head}: 古い。取り込み直す候補")
                 turn = pr
@@ -171,7 +186,7 @@ def repo_from_git() -> str | None:
     return f"{m.group(1)}/{m.group(2)}" if m else None
 
 
-def load(repo: str, base: str) -> tuple[list[Pr], dict[int, str]]:
+def load(repo: str, base: str, label: str | None = None) -> tuple[list[Pr], dict[int, str]]:
     """対象の PR と、対象の外の開いている PR（番号 → 外れた理由）。"""
     listed = []
     page = 1
@@ -197,7 +212,10 @@ def load(repo: str, base: str) -> tuple[list[Pr], dict[int, str]]:
         elif is_wip(item.get("title", "")):
             outside[number] = "題が WIP で始まる"
         else:
-            prs.append(read_pr(repo, number, item["title"], PRIORITY_LABEL in labels))
+            pr = read_pr(repo, number, item["title"], PRIORITY_LABEL in labels)
+            pr.branch = (item.get("head") or {}).get("ref", "")
+            pr.labeled = label is None or label.lower() in labels
+            prs.append(pr)
     return prs, outside
 
 
@@ -262,6 +280,12 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="番の PR に GitHub の「Update branch」を押す（その PR のブランチに merge 先を取り込むコミットを足す）",
     )
+    parser.add_argument("--label", help="このラベルの付いた PR だけを番にする（ほかの PR は待つ相手にだけ数える）")
+    parser.add_argument(
+        "--dispatch",
+        metavar="WORKFLOW",
+        help="--update で押したあと、新しい head ができたら、その PR のブランチでこのワークフローを手動で起動する",
+    )
     try:
         args = parser.parse_args(argv)
     except SystemExit as e:
@@ -271,7 +295,7 @@ def main(argv: list[str]) -> int:
         print("リポジトリが分からない。--repo owner/name を付ける。", file=sys.stderr)
         return ERROR_USAGE
     try:
-        prs, outside = load(repo, args.base)
+        prs, outside = load(repo, args.base, args.label)
     except GitHubError as e:
         print(f"GitHub を読めない: {e}", file=sys.stderr)
         return ERROR_GITHUB
@@ -283,23 +307,78 @@ def main(argv: list[str]) -> int:
     if message:
         print(message)
     if args.update:
-        return update(repo, turn, prs)
+        return update(repo, turn, prs, args.dispatch, args.label)
     return code
 
 
-def update(repo: str, turn: int | None, prs: list[Pr]) -> int:
-    """番の PR に「Update branch」を押す。押した・押す PR がないなら 0、押せなければ 3。"""
+def update(
+    repo: str, turn: int | None, prs: list[Pr], dispatch: str | None = None, label: str | None = None
+) -> int:
+    """番の PR に「Update branch」を押す。押した・押す PR がないなら 0、押せなければ 3。
+
+    dispatch があれば、押したあと新しい head ができるのを待ち、その PR のブランチでそのワークフローを起動する。
+    GITHUB_TOKEN で作ったコミットの push では CI が走らない（workflow_dispatch だけは走る）ため。
+    label があって GitHub が押すのを断ったら（ワークフローの変更を取り込むときなど）、その PR からラベルを外して
+    レーンに知らせ、0 を返す。外さないと、毎回同じ PR が番になって、ほかのラベルの PR が進まない。
+    """
     if turn is None:
         print("Update branch：番の PR がないので押さない。")
         return TURN
-    head = next(pr.head for pr in prs if pr.number == turn)
+    mine = next(pr for pr in prs if pr.number == turn)
+    head = mine.head
     try:
         # head が読んだときと違えば（その間に push があれば）GitHub が断る。
         gh_api(f"repos/{repo}/pulls/{turn}/update-branch", "-X", "PUT", "-f", f"expected_head_sha={head}")
     except GitHubError as e:
         print(f"Update branch：#{turn} に押せない: {e}", file=sys.stderr)
+        if label:
+            return give_back(repo, turn, label, str(e))
         return ERROR_GITHUB
     print(f"Update branch：#{turn} に押した（書いているレーンは push の前に取り込み直す）。")
+    if dispatch:
+        return run_workflow(repo, turn, mine.branch, head, dispatch)
+    return TURN
+
+
+def give_back(repo: str, number: int, label: str, reason: str) -> int:
+    """押せなかった PR からラベルを外し、レーンが自分で取り込み直すよう PR に書く。"""
+    body = (
+        f"`{label}` で develop に追いつかせようとしましたが、GitHub に断られたのでラベルを外しました。"
+        "develop を取り込んで push してください（ワークフローのファイルの変更を取り込むときは、"
+        "GitHub Actions からは取り込めません）。\n\n"
+        f"断られた理由: {reason[:300]}"
+    )
+    try:
+        gh_api(f"repos/{repo}/issues/{number}/labels/{label}", "-X", "DELETE")
+        gh_api(f"repos/{repo}/issues/{number}/comments", "-X", "POST", "-f", f"body={body}")
+    except GitHubError as e:
+        print(f"#{number} のラベルを外せない: {e}", file=sys.stderr)
+        return ERROR_GITHUB
+    print(f"#{number} から {label} を外した（レーンが自分で取り込み直す）。")
+    return TURN
+
+
+def run_workflow(repo: str, number: int, branch: str, old_head: str, workflow: str) -> int:
+    """Update branch のコミットができたら、その PR のブランチで workflow を起動する。"""
+    new_head = old_head
+    for _ in range(DISPATCH_TRIES):
+        time.sleep(DISPATCH_WAIT_SECS)
+        try:
+            new_head = gh_api(f"repos/{repo}/pulls/{number}")["head"]["sha"]
+        except GitHubError as e:
+            print(f"#{number} を読み直せない: {e}", file=sys.stderr)
+            return ERROR_GITHUB
+        if new_head != old_head:
+            break
+    if new_head == old_head:
+        print(f"#{number} の head が変わらない（取り込みがまだ）。{workflow} は起動しない。", file=sys.stderr)
+        return ERROR_GITHUB
+    try:
+        gh_api(f"repos/{repo}/actions/workflows/{workflow}/dispatches", "-X", "POST", "-f", f"ref={branch}")
+    except GitHubError as e:
+        print(f"{workflow} を {branch} で起動できない: {e}", file=sys.stderr)
+        return ERROR_GITHUB
+    print(f"{workflow} を {branch}（{new_head[:7]}）で起動した。")
     return TURN
 
 
