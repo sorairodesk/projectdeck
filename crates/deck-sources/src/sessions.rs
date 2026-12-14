@@ -1,4 +1,7 @@
 //! 起動中のセッション（`claude agents --json`）と、最近書かれた会話の記録を合わせた一覧。
+//!
+//! どちらも Claude のアカウントのフォルダごとに読める（[`crate::ClaudeAgentsSource::with_accounts`]、
+//! [`TranscriptReader::with_accounts`]）。見つけたアカウントは [`AgentSource::account_of`] で引く。
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -102,14 +105,23 @@ impl<A: AgentSource> AgentSource for ClaudeSessions<A> {
         Ok(Fetched {
             at: live.at,
             items,
-            problem: None,
+            // 一部のアカウントの一覧を取れなかったことは、そのまま伝える。
+            problem: live.problem,
         })
+    }
+
+    /// 起動中の一覧で見つけたアカウントを先に、なければ記録を見つけたアカウント。
+    fn account_of(&self, id: &SessionId) -> Option<String> {
+        self.agents
+            .account_of(id)
+            .or_else(|| self.transcripts.account_of(id))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ClaudeAgentsSource;
     use crate::conformance::check_agent_source;
     use crate::fake::FakeAgentSource;
 
@@ -222,5 +234,69 @@ mod tests {
         // 8日後には、起動していない記録は一覧に出ない。
         let later = Timestamp::from_unix_secs(now().unix_secs() + 8 * 24 * 60 * 60).unwrap();
         assert_eq!(source.fetch_sessions(later).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn reads_account_folders_and_keeps_where_each_session_was_found() {
+        use crate::CommandOutput;
+        use crate::testing::FakeRunner;
+        let home = tempfile::tempdir().unwrap();
+        // 記録だけのセッションは、アカウントのフォルダにある。
+        let lab = home.path().join(".claude-lab");
+        let dir = lab.join("projects/x");
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = serde_json::json!({
+            "type": "user", "cwd": "/w/lab", "timestamp": "2026-12-01T00:00:00Z",
+            "message": {"role": "user", "content": "アカウントの指示"},
+        });
+        std::fs::write(dir.join(format!("{OLD}.jsonl")), format!("{line}\n")).unwrap();
+        let team = home.path().join(".claude-team");
+        let agents = ClaudeAgentsSource::with_runner(
+            HostId("h".into()),
+            FakeRunner::default()
+                .ok("claude agents --json", "[]")
+                .respond_in(
+                    "claude agents --json",
+                    Some(lab.to_str().unwrap()),
+                    Ok(CommandOutput {
+                        code: Some(0),
+                        stdout: format!(
+                            r#"[{{"sessionId":"{LIVE}","cwd":"/w/live","status":"busy"}}]"#
+                        ),
+                        stderr: String::new(),
+                    }),
+                )
+                .respond_in(
+                    "claude agents --json",
+                    Some(team.to_str().unwrap()),
+                    Ok(CommandOutput {
+                        code: Some(1),
+                        stderr: "boom".into(),
+                        ..Default::default()
+                    }),
+                ),
+        )
+        .with_accounts([
+            ("lab".to_string(), lab.clone()),
+            ("team".to_string(), team.clone()),
+        ]);
+        let transcripts = TranscriptReader::for_home(home.path())
+            .with_accounts([("lab".to_string(), lab), ("team".to_string(), team)]);
+        let source = ClaudeSessions::new(HostId("h".into()), agents, Arc::new(transcripts));
+
+        let fetched = source.fetch_sessions(now()).unwrap();
+        let ids: Vec<&str> = fetched.items.iter().map(|s| s.id.0.as_str()).collect();
+        assert_eq!(ids, [LIVE, OLD]);
+        assert_eq!(fetched.items[1].cwd.as_deref(), Some("/w/lab"));
+        // 失敗したアカウントの分だけを伝える。
+        assert!(matches!(&fetched.problem, Some(SourceError::Failed(m)) if m.contains("team")));
+        assert_eq!(
+            source.account_of(&SessionId(LIVE.into())).as_deref(),
+            Some("lab")
+        );
+        assert_eq!(
+            source.account_of(&SessionId(OLD.into())).as_deref(),
+            Some("lab")
+        );
     }
 }

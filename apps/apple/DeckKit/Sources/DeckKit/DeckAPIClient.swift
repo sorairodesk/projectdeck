@@ -298,6 +298,11 @@ public struct DeckAPIClient: Sendable {
         try await post(.answerAttention, params: ["attention": id], body: body)
     }
 
+    /// 閉じた判断待ち（回答済みと取り下げ）。閉じたのが新しいものから。
+    public func resolvedAttention() async throws -> ResolvedAttentionList {
+        try await get(.listResolvedAttention)
+    }
+
     public func createIdea(_ body: CreateIdeaRequest) async throws -> Idea {
         try await post(.createIdea, body: body)
     }

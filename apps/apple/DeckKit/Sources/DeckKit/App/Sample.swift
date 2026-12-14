@@ -187,6 +187,13 @@ public enum Sample {
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
                 permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
+            // 別のセッションが同じことを聞いている（#711）。選択肢の並びが違っても、同じ答えを送れる。
+            AttentionItem(
+                id: "a-photo-again", kind: .decision, status: .open, ask: "写真の保存先は、どちらにしますか？",
+                options: ["SQLite に埋め込む", "データのフォルダに置く"], multi_select: nil, recommended: nil,
+                work: ref("plant-log", 14), session: nil, permission: nil, answer: nil,
+                created_at: now.ago(300), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+                reversal: nil, display: nil),
             // 戻し方のない戻せない判断（#668）。選択肢は押せず、取り下げて聞き直す。
             AttentionItem(
                 id: "a-announce", kind: .decision, status: .open, ask: "利用者に料金の改定のお知らせを送りますか。",
@@ -195,6 +202,19 @@ public enum Sample {
                 deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
                 reversal: ReversalPlan(reversibility: .irreversible, how: nil, until: nil),
                 display: nil),
+        ]
+    }
+
+    /// 閉じた判断待ち。開いている写真の保存先の問いに似た、前の答えを1つ持つ（#711 の食い違いの注意）。
+    public static func resolvedAttention(now: Date) -> [AttentionItem] {
+        [
+            AttentionItem(
+                id: "a-photo-earlier", kind: .decision, status: .answered, ask: "写真の保存先はどこにしますか。",
+                options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: nil,
+                work: ref("plant-log", 12), session: nil, permission: nil,
+                answer: .choice(ChoiceAnswer(indexes: [1], edits: nil)), created_at: now.ago(10_800),
+                resolved_at: now.ago(7200), deadline: nil, on_timeout: nil, premise: nil, replaces: nil,
+                resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil)
         ]
     }
 
@@ -406,6 +426,9 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         // 作業の詳細の「費用（直近7日）」。見本では最初の Track だけが動いたことにする。
         if isGet, parts == ["v2", "cost-ledger"] {
             return (200, try encoder.encode(Sample.costLedger(tracks: snapshot.tracks ?? [], now: now)))
+        }
+        if isGet, parts == ["v2", "attention", "resolved"] {
+            return (200, try encoder.encode(ResolvedAttentionList(items: Sample.resolvedAttention(now: now))))
         }
         if isGet, parts == ["v2", "timeline"] {
             return (200, try encoder.encode(TimelinePage(entries: Sample.timeline(now: now), has_more: false)))

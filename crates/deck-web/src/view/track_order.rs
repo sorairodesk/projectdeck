@@ -2,7 +2,7 @@
 //! 自動で始める設定を変える。同じ並びの畳んだ欄で、Track の作業のモデル（#308）も選ぶ。保存した値は
 //! `TrackUpdated` の出来事で画面に届く。
 
-use deck_api::{AgentDefaults, TrackId};
+use deck_api::{AgentDefaults, ProjectId, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -191,22 +191,39 @@ pub fn OrderPanel(
 /// Track の作業に使うモデルを選ぶ欄。選べるモデルはサービスの応答（`GET /v2/agent-defaults`）から作り、
 /// カードごとに読まないよう、欄を開いたときに初めて読む。選ぶとすぐ保存する。
 #[component]
-pub fn TrackModelPanel(track: String, model: Option<String>) -> impl IntoView {
+pub fn TrackModelPanel(
+    track: String,
+    model: Option<String>,
+    /// Track の企画（振り分けの提案を企画の実績で聞く）。
+    project: String,
+    /// 振り分けの提案に使う仕事の種類（[`cards::work_kind`]）。分からなければ `None`。
+    kind: Option<&'static str>,
+) -> impl IntoView {
     let summary = match &model {
         Some(model) => format!("モデル（{model}）"),
         None => "モデル".to_owned(),
     };
     let current = StoredValue::new(model);
     let defaults = RwSignal::new(None::<AgentDefaults>);
+    // 実績からの振り分けの提案（#247 の④）：出す文と、「この提案にする」で選ぶモデル。
+    let suggestion = RwSignal::new(None::<(Vec<String>, Option<String>)>);
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let key = track.clone();
     let track = StoredValue::new(TrackId(track));
+    let project = StoredValue::new(ProjectId(project));
 
     let open = move |ev: leptos::ev::Event| {
         let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
         if !details.has_attribute("open") || defaults.with_untracked(Option::is_some) {
             return;
+        }
+        if let Some(kind) = kind {
+            spawn_local(async move {
+                if let Some(found) = fetch_suggestion(kind, project.get_value()).await {
+                    suggestion.try_set(Some(found));
+                }
+            });
         }
         spawn_local(async move {
             match client::fetch_agent_defaults().await {
@@ -219,9 +236,7 @@ pub fn TrackModelPanel(track: String, model: Option<String>) -> impl IntoView {
             }
         });
     };
-    let choose = move |ev: leptos::ev::Event| {
-        let value = event_target_value(&ev);
-        let model = (!value.is_empty()).then_some(value);
+    let save = move |model: Option<String>| {
         if model == current.get_value() {
             return;
         }
@@ -235,6 +250,10 @@ pub fn TrackModelPanel(track: String, model: Option<String>) -> impl IntoView {
             }
             busy.try_set(false);
         });
+    };
+    let choose = move |ev: leptos::ev::Event| {
+        let value = event_target_value(&ev);
+        save((!value.is_empty()).then_some(value));
     };
 
     view! {
@@ -272,9 +291,53 @@ pub fn TrackModelPanel(track: String, model: Option<String>) -> impl IntoView {
                     .into_any()
                 }
             }}
+            // 実績からの振り分けの提案（#247 の④）。押したときだけモデルを変え、自動では変えない。
+            <div class="model-suggestion" data-ui="model-suggestion">
+                {match kind {
+                    None => view! { <p class="hint">"kind:… のタグを付けると提案が出ます"</p> }.into_any(),
+                    Some(_) => (move || suggestion.get().map(|(lines, pick)| {
+                        let same = pick.is_some() && pick == current.get_value();
+                        view! {
+                            {lines.into_iter().map(|line| view! { <p class="weak">{line}</p> }).collect_view()}
+                            {pick.filter(|_| !same).map(|model| view! {
+                                <button
+                                    type="button"
+                                    data-ui="model-suggestion-apply"
+                                    disabled=move || busy.get()
+                                    on:click=move |_| save(Some(model.clone()))
+                                >
+                                    "この提案にする"
+                                </button>
+                            })}
+                        }
+                    }))
+                    .into_any(),
+                }}
+            </div>
             {move || error.get().map(|e| view! {
                 <Notice kind=NoticeKind::Error>{e}</Notice>
             })}
         </details>
     }
+}
+
+/// 振り分けの提案を読み、出す文と提案のモデルにする。企画の実績で提案がなければ、企画を外して全部の
+/// 企画で聞き直す。読めなければ `None`（提案の段を出さない。モデルの欄のほかの部分は止めない）。
+async fn fetch_suggestion(
+    kind: &'static str,
+    project: ProjectId,
+) -> Option<(Vec<String>, Option<String>)> {
+    let mut found = client::fetch_model_suggestion(kind, Some(&project))
+        .await
+        .ok()?;
+    let mut all_projects = false;
+    if found.pick.is_none()
+        && let Ok(everywhere) = client::fetch_model_suggestion(kind, None).await
+        && everywhere.pick.is_some()
+    {
+        found = everywhere;
+        all_projects = true;
+    }
+    let pick = found.pick.as_ref().map(|pick| pick.model.clone());
+    Some((cards::model_suggestion_lines(&found, all_projects), pick))
 }

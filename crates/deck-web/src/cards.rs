@@ -9,8 +9,8 @@ use deck_api::{
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
     PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WorkRef, percent_encode,
-    project_hue,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WeeklyTimeUse, WorkRef,
+    percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -119,6 +119,8 @@ pub struct BoardCard {
     pub kind: Option<&'static str>,
     /// Track のタグすべて。作業の詳細で種類を選び直すとき、ほかのタグを残して送るのに使う。
     pub track_tags: Vec<Tag>,
+    /// 振り分けの提案（#247 の④）に使う種類（[`work_kind`]：Track のタグ、なければつないだ Issue のラベル）。
+    pub work_kind: Option<&'static str>,
     /// つないだ最初の Issue。Issue のない Track は `None`。
     pub issue: Option<IssueEntry>,
     /// つないだ PR。なければ `None`。
@@ -623,6 +625,136 @@ pub fn track_provenance_lines(
     lines
 }
 
+/// 企画の Track ごとの時間の使い方を取る口のパス（`GET /v2/time-use?project=…`、#254）。期間は
+/// api の既定（直近 [`deck_api::TIME_USE_DAYS`] 日）のまま。
+pub fn time_use_path(project: &str) -> String {
+    format!(
+        "{}?project={}",
+        deck_api::TIME_USE_PATH,
+        percent_encode(project)
+    )
+}
+
+/// 時間の使い方の行から、その Track の行を選ぶ。
+pub fn track_time_use<'a>(rows: &'a [WeeklyTimeUse], track: &str) -> Option<&'a WeeklyTimeUse> {
+    rows.iter().find(|row| row.track.0 == track)
+}
+
+/// 作業の詳細に出す、その Track の時間の使い方の1行（#254）。「着手待ち 5時間0分・作業中 40分・
+/// 判断待ち 3時間0分・開いた判断待ち 2 件」。0 の項目は省き、全部 0 なら `None`（欄ごと出さない）。
+/// 時間の書き方は週の振り返りと同じ（[`crate::weekly_review::time_span`]）。
+pub fn track_time_use_line(row: &WeeklyTimeUse) -> Option<String> {
+    let mut parts: Vec<String> = [
+        ("着手待ち", row.todo_secs),
+        ("作業中", row.in_progress_secs),
+        ("Preview", row.preview_secs),
+        ("止まり", row.blocked_secs),
+        ("判断待ち", row.waiting_secs),
+    ]
+    .into_iter()
+    .filter(|(_, secs)| *secs > 0)
+    .map(|(label, secs)| format!("{label} {}", crate::weekly_review::time_span(secs)))
+    .collect();
+    if row.attention_opened > 0 {
+        parts.push(format!("開いた判断待ち {} 件", row.attention_opened));
+    }
+    (!parts.is_empty()).then(|| parts.join("・"))
+}
+
+/// 振り分けの提案（#247 の④）に使う、Track の仕事の種類。Track のタグ `kind:` が先で、なければつないだ
+/// Issue のラベル `kind:`（つないだ順）。サービスの実績の数え方（`run_outcomes::kind_of`）と同じ決まりで、
+/// 5つの種類のどれでもなければ `None`（分からない）。
+pub fn work_kind(snapshot: &StateSnapshot, track: &deck_api::Track) -> Option<&'static str> {
+    track_kind(&track.tags).or_else(|| {
+        track.links.iter().find_map(|link| {
+            let TrackItem::Issue(item) = &link.item else {
+                return None;
+            };
+            snapshot
+                .works
+                .iter()
+                .find(|w| &GitHubItem::new(w.work.repo.clone(), w.work.issue) == item)
+                .and_then(|w| track_kind(&w.tags))
+        })
+    })
+}
+
+/// 振り分けの提案を取る口のパス（`GET /v2/model-suggestion?kind=…&project=…`）。企画を省けば全部の企画。
+pub fn model_suggestion_path(kind: &str, project: Option<&str>) -> String {
+    let mut path = format!(
+        "{}?kind={}",
+        deck_api::MODEL_SUGGESTION_PATH,
+        percent_encode(kind)
+    );
+    if let Some(project) = project {
+        path.push_str("&project=");
+        path.push_str(&percent_encode(project));
+    }
+    path
+}
+
+/// 提案の実行役の名前（「sonnet（claude_code・high）」）。実行役と推論の強さは分かるものだけ添える。
+fn suggested_name(executor: &deck_api::SuggestedExecutor) -> String {
+    let extra: Vec<&str> = [
+        executor.executor.as_deref(),
+        executor.effort.map(deck_api::Effort::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if extra.is_empty() {
+        executor.model.clone()
+    } else {
+        format!("{}（{}）", executor.model, extra.join("・"))
+    }
+}
+
+/// 提案の根拠の数（「12 件中 9 件採用・費用の中央値 $0.42」）。
+fn suggested_basis(executor: &deck_api::SuggestedExecutor) -> String {
+    format!(
+        "{} 件中 {} 件採用・費用の中央値 {}",
+        executor.runs,
+        executor.adopted,
+        crate::claude_usage::usd(executor.median_cost_micro_usd)
+    )
+}
+
+/// モデルの欄に出す振り分けの提案の文（#247 の④）。`all_projects` は企画の実績で提案がなく、全部の
+/// 企画で聞き直した答えか。提案がなければ「件数が足りないので提案なし」。応答の注記も最後に添える。
+pub fn model_suggestion_lines(
+    suggestion: &deck_api::ModelSuggestion,
+    all_projects: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !suggestion.recording {
+        lines.push("実績の台帳を今は記録していない（読めないファイルがある）ので、実績が足りないことがある".to_owned());
+    }
+    match &suggestion.pick {
+        Some(pick) => {
+            let scope = if all_projects {
+                "（全部の企画の実績から）"
+            } else {
+                ""
+            };
+            lines.push(format!("提案：{}{scope}", suggested_name(pick)));
+            lines.push(format!("根拠：{}", suggested_basis(pick)));
+        }
+        None => lines.push("件数が足りないので提案なし".to_owned()),
+    }
+    if let Some(explore) = &suggestion.explore {
+        lines.push(format!(
+            "試す候補：{}・{}",
+            suggested_name(explore),
+            suggested_basis(explore)
+        ));
+    }
+    let note = suggestion.note.trim();
+    if !note.is_empty() {
+        lines.push(note.to_owned());
+    }
+    lines
+}
+
 pub fn priority_label(priority: Priority) -> &'static str {
     match priority {
         Priority::P1 => "P1",
@@ -894,6 +1026,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
         tags: without_kind_tags(card.display.tags.iter().cloned()),
         kind: track_kind(&card.track.tags),
         track_tags: card.track.tags.clone(),
+        work_kind: work_kind(snapshot, &card.track),
         issue: card.display.issue.as_ref().map(|issue| IssueEntry {
             number: issue.number.0,
             href: issue
@@ -2031,6 +2164,116 @@ mod tests {
             track_provenance_path("a b"),
             "/v2/track-provenance?track=a%20b"
         );
+    }
+
+    #[test]
+    fn time_use_line_picks_the_track_and_skips_zeros() {
+        let row = |track: &str| WeeklyTimeUse {
+            track: TrackId(track.into()),
+            project: ProjectId("p".into()),
+            title: Some("題".into()),
+            todo_secs: 0,
+            in_progress_secs: 0,
+            preview_secs: 0,
+            blocked_secs: 0,
+            waiting_secs: 0,
+            attention_opened: 0,
+        };
+        let mut busy = row("t");
+        busy.todo_secs = 5 * 3600;
+        busy.in_progress_secs = 40 * 60;
+        busy.waiting_secs = 3 * 3600;
+        busy.attention_opened = 2;
+        let rows = vec![row("other"), busy];
+        let picked = track_time_use(&rows, "t").unwrap();
+        assert_eq!(
+            track_time_use_line(picked).as_deref(),
+            Some("着手待ち 5時間0分・作業中 40分・判断待ち 3時間0分・開いた判断待ち 2 件")
+        );
+        // 全部 0 の行と、行のない Track は欄ごと出さない。
+        assert_eq!(
+            track_time_use_line(track_time_use(&rows, "other").unwrap()),
+            None
+        );
+        assert!(track_time_use(&rows, "none").is_none());
+        let mut stuck = row("s");
+        stuck.preview_secs = 2 * 86_400 + 3600;
+        stuck.blocked_secs = 30;
+        assert_eq!(
+            track_time_use_line(&stuck).as_deref(),
+            Some("Preview 2日1時間・止まり 30秒")
+        );
+        assert_eq!(time_use_path("a b"), "/v2/time-use?project=a%20b");
+    }
+
+    #[test]
+    fn work_kind_prefers_the_track_tag_then_the_linked_issue() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let mut card = track("t", "p", Column::Todo, vec![TrackItem::Issue(item(1))]);
+        let mut issue = work("p", 1, "Issue", Column::Todo);
+        issue.tags = tags(&["kind:docs"]);
+        state.works = vec![issue];
+        assert_eq!(work_kind(&state, &card.track), Some("docs"));
+        card.track.tags = tags(&["kind:review"]);
+        assert_eq!(work_kind(&state, &card.track), Some("review"));
+        // 5つのどれでもなければ分からない。
+        card.track.tags = tags(&["kind:design"]);
+        state.works[0].tags = tags(&["ui"]);
+        assert_eq!(work_kind(&state, &card.track), None);
+        assert_eq!(
+            model_suggestion_path("docs", Some("a b")),
+            "/v2/model-suggestion?kind=docs&project=a%20b"
+        );
+        assert_eq!(
+            model_suggestion_path("docs", None),
+            "/v2/model-suggestion?kind=docs"
+        );
+    }
+
+    #[test]
+    fn model_suggestion_lines_give_the_pick_and_its_basis() {
+        use deck_api::{Effort, ModelSuggestion, SuggestedExecutor};
+        let executor = |model: &str, runs, adopted| SuggestedExecutor {
+            executor: Some("claude_code".into()),
+            model: model.into(),
+            effort: Some(Effort::High),
+            runs,
+            adopted,
+            adoption_permille: 700,
+            low_permille: 500,
+            high_permille: 850,
+            median_cost_micro_usd: 420_000,
+            evidence: String::new(),
+        };
+        let mut suggestion = ModelSuggestion {
+            kind: "implement".into(),
+            project: None,
+            recording: true,
+            pick: Some(executor("sonnet", 12, 9)),
+            explore: Some(SuggestedExecutor {
+                executor: None,
+                effort: None,
+                ..executor("opus", 6, 5)
+            }),
+            note: "Track と企画の設定のモデルが優先する".into(),
+        };
+        assert_eq!(
+            model_suggestion_lines(&suggestion, true),
+            [
+                "提案：sonnet（claude_code・high）（全部の企画の実績から）",
+                "根拠：12 件中 9 件採用・費用の中央値 $0.42",
+                "試す候補：opus・6 件中 5 件採用・費用の中央値 $0.42",
+                "Track と企画の設定のモデルが優先する",
+            ]
+        );
+        suggestion.pick = None;
+        suggestion.explore = None;
+        suggestion.recording = false;
+        suggestion.note = String::new();
+        let lines = model_suggestion_lines(&suggestion, false);
+        assert!(lines[0].starts_with("実績の台帳を今は記録していない"));
+        assert_eq!(lines[1], "件数が足りないので提案なし");
+        assert_eq!(lines.len(), 2);
     }
 
     fn tags(names: &[&str]) -> Vec<Tag> {

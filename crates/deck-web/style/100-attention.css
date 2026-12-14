@@ -228,3 +228,4 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 @media (pointer: coarse), (max-width: 759px) {
   .merge-forward, .merge-leave { min-height: var(--size-touch); }
 }
+.decision-renotified { align-self: flex-start; }

@@ -1036,6 +1036,21 @@ impl ClaudeAccounts {
         self.projects.get(project).map(String::as_str)
     }
 
+    /// 書いたすべてのアカウント（使う企画がなくても）の、`host` で使うフォルダ。その端末のフォルダを
+    /// 書いていないアカウントは入れない。Deck が会話の記録と起動中の一覧を読む場所に使う。
+    pub fn on_host(&self, host: &HostId) -> Vec<deck_agent::ClaudeAccount> {
+        self.accounts
+            .iter()
+            .filter_map(|(name, dirs)| {
+                let dir = dirs.devices.get(host).or(dirs.default.as_ref())?;
+                Some(deck_agent::ClaudeAccount {
+                    name: name.clone(),
+                    config_dir: dir.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// 企画のアカウントを、`host` で使うフォルダで解く。企画に書いていなければ `None`。書いてあるのに
     /// その端末のフォルダがなければ `Some(Err(理由))`（既定のアカウントには回さない）。
     pub fn for_project(
@@ -2765,6 +2780,39 @@ mod tests {
         let error = load_claude_accounts(&path, &config).unwrap_err();
         assert!(error.contains("accounts にない"), "{error}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accounts_without_a_project_are_still_listed_for_reading() {
+        let config = config_with_device();
+        let accounts = parse_claude_accounts(
+            r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"},
+                             "spare": {"config_dir": "/srv/.claude-spare"},
+                             "gpu_only": {"devices": {"gpu": "/home/u/.claude-g"}}},
+                "projects": {"P1": "lab"}}"#,
+            &config,
+        )
+        .unwrap();
+        let names = |host: &str| -> Vec<(String, String)> {
+            accounts
+                .on_host(&HostId(host.into()))
+                .into_iter()
+                .map(|a| (a.name, a.config_dir))
+                .collect()
+        };
+        assert_eq!(
+            names("h"),
+            [
+                ("lab".to_string(), "~/.claude-lab".to_string()),
+                ("spare".to_string(), "/srv/.claude-spare".to_string()),
+            ]
+        );
+        assert_eq!(names("gpu").len(), 3);
+        assert!(
+            ClaudeAccounts::default()
+                .on_host(&HostId("h".into()))
+                .is_empty()
+        );
     }
 
     #[test]

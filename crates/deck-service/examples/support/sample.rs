@@ -318,6 +318,34 @@ pub fn seed_events(now: Timestamp) -> Result<Vec<DeckEvent>, serde_json::Error> 
             "deadline": deadline,
             "on_timeout": "proceed",
         }),
+        // 似た判断待ちの組（#270、#718）。2つのエージェントが、同じことを別の言い方で聞いている。選択肢が同じで、
+        // 問いもよく似ているので、判断待ちの画面で「似た判断待ち」の組になる。上の並べ替えの問いとは組にならない。
+        serde_json::json!({
+            "id": "sample-att-3",
+            "kind": "decision",
+            "status": "open",
+            "ask": "注文の確認メールを、注文の直後に送るか、発送のときにまとめて送るか",
+            "options": ["注文の直後", "発送のとき"],
+            "multi_select": false,
+            "recommended": 0,
+            "work": work_json("shop", 18),
+            "created_at": now,
+            "deadline": deadline,
+            "on_timeout": "hold",
+        }),
+        serde_json::json!({
+            "id": "sample-att-4",
+            "kind": "decision",
+            "status": "open",
+            "ask": "確認のメールは注文の直後に送りますか、発送のときにまとめて送りますか",
+            "options": ["発送のとき", "注文の直後"],
+            "multi_select": false,
+            "work": work_json("shop", 12),
+            "session": SESSIONS[0].id,
+            "created_at": now,
+            "deadline": deadline,
+            "on_timeout": "hold",
+        }),
     ];
     for item in items {
         events.push(serde_json::from_value(serde_json::json!({
