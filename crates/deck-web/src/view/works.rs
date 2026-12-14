@@ -27,7 +27,7 @@ use crate::view::parts::{
 };
 use crate::view::snooze as snoozing;
 use crate::view::time::{self, now, utc_offset_secs};
-use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows};
+use crate::view::track_order::{OrderPanel, TrackModelPanel, order_rows, order_texts};
 use crate::view::unread::{self, NewDot};
 
 #[component]
@@ -494,6 +494,7 @@ fn MoveButtons(id: String, column: Column) -> impl IntoView {
 }
 
 /// 区画の確定と見込み、重なる Track（#309）。見込みは点線の枠で、ロックに使わないと添える。
+/// 重なる Track はカードには件数の札1つだけを出し、一覧は作業の詳細の欄（[`relations_panel`]）で出す。
 fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
     let cards::LaneEntry {
         fixed,
@@ -522,13 +523,18 @@ fn lane_rows(lanes: cards::LaneEntry) -> impl IntoView {
             </span>
         }
     });
-    let overlaps = overlaps
-        .into_iter()
-        .map(|o| {
-            let text = format!("重なる：{}（{}）", o.title, o.lanes.join("・"));
-            view! { <span class="weak lane-overlap" data-ui="lane-overlap">{text}</span> }
-        })
-        .collect_view();
+    let overlaps = (!overlaps.is_empty()).then(|| {
+        let count = overlaps.len();
+        view! {
+            <span
+                class="chip lane-overlap"
+                data-ui="lane-overlap"
+                title="区画が重なり、今ぶつかりうる Track（作業中と Preview）の数。一覧は作業の詳細の「重なりと順番」"
+            >
+                {format!("重なる {count}")}
+            </span>
+        }
+    });
     view! {
         {chips}
         {overlaps}
@@ -657,8 +663,8 @@ fn TrackCardView(
             </span>
         })}
         {restart.map(|text| view! { <span class="weak work-restart" data-ui="work-restart">{move || text.get()}</span> })}
-        {lanes.map(lane_rows)}
-        {order_rows(order)}
+        {lanes.clone().map(lane_rows)}
+        {order_rows(order.clone())}
     }
     .into_any();
     let body = match &issue {
@@ -718,36 +724,80 @@ fn TrackCardView(
             >
                 {selected.map(|selected| pick_check(id.clone(), selected))}
                 {body}
-                <span class="entries">
-                    {issue_entry}
-                    {pr_entry}
-                    {agent_entry}
-                    {chat_entry}
-                    <a
-                        class="entry-link entry-docs"
-                        href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
-                        title="この Track の書類を開く・作る"
-                        aria-label="この Track の書類を開く・作る"
-                        data-ui="work-docs"
-                    >
-                        "書類"
-                    </a>
-                    {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
-                </span>
-                {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
-                <div class="work-tools">
-                    <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
-                    <TrackModelPanel track=id.clone() model=model />
-                    <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
-                    <TrackCostPanel track=id.clone() />
-                    <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
-                    // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
-                    {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
-                    <MoveButtons id=id column=column />
+                // 開く入口と操作。看板では指を乗せたときだけ、カードの下に重ねて出す（カードの大きさは変えない）。
+                <div class="work-more">
+                    <span class="entries">
+                        {issue_entry}
+                        {pr_entry}
+                        {agent_entry}
+                        {chat_entry}
+                        <a
+                            class="entry-link entry-docs"
+                            href=route::docs_href(&ProjectId(project.clone()), Some(&TrackId(key_docs)))
+                            title="この Track の書類を開く・作る"
+                            aria-label="この Track の書類を開く・作る"
+                            data-ui="work-docs"
+                        >
+                            "書類"
+                        </a>
+                        {pr_label.map(|label| view! { <span class="pr-label">{label}</span> })}
+                    </span>
+                    {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
+                    <div class="work-tools">
+                        {relations_panel(&id, lanes.map(|l| l.overlaps).unwrap_or_default(), order)}
+                        <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
+                        <TrackModelPanel track=id.clone() model=model />
+                        <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
+                        <TrackCostPanel track=id.clone() />
+                        <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
+                        // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
+                        {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
+                        <MoveButtons id=id column=column />
+                    </div>
                 </div>
             </div>
         </li>
     }
+}
+
+/// 作業の詳細の「重なりと順番」。カードでは件数と1行に省いた、区画が重なる Track の一覧と、前後の
+/// Track と待ちの全文を出す。どちらもなければ出さない。
+fn relations_panel(
+    track: &str,
+    overlaps: Vec<cards::LaneOverlap>,
+    order: Option<cards::OrderEntry>,
+) -> Option<impl IntoView + use<>> {
+    let badge = order
+        .as_ref()
+        .and_then(|o| o.badge.as_ref().map(|(label, _)| label.clone()));
+    let lines = order.as_ref().map(order_texts).unwrap_or_default();
+    if overlaps.is_empty() && badge.is_none() && lines.is_empty() {
+        return None;
+    }
+    let summary = if overlaps.is_empty() {
+        "順番の全文".to_owned()
+    } else {
+        format!("重なりと順番（重なる {}）", overlaps.len())
+    };
+    Some(view! {
+        <details class="fold" data-ui="track-relations" data-ui-key=track.to_owned()>
+            <summary>{summary}</summary>
+            {(!overlaps.is_empty()).then(|| view! {
+                <p class="hint">"区画が重なり、今ぶつかりうる Track（作業中と Preview）。同じ区画の作業は同時に1つだけ走る"</p>
+                <ul class="relation-list" data-ui="lane-overlap-list">
+                    {overlaps
+                        .into_iter()
+                        .map(|o| view! { <li>{format!("{}（{}）", o.title, o.lanes.join("・"))}</li> })
+                        .collect_view()}
+                </ul>
+            })}
+            {badge.map(|label| view! { <p class="weak relation-text">{label}</p> })}
+            {lines
+                .into_iter()
+                .map(|text| view! { <p class="weak relation-text">{text}</p> })
+                .collect_view()}
+        </details>
+    })
 }
 
 /// 作業の詳細の「種類」（#247）。5つの仕事の種類から選ぶか、種類なしにする。選ぶと Track の更新で

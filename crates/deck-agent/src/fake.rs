@@ -179,6 +179,8 @@ pub struct FakeAgentRuntime {
     /// 次の呼び出しを失敗にする（起動できないときの試験用）。
     pub fail_start: bool,
     pub fail_close: bool,
+    /// 起動のたびに読めたことにする CLI の版（[`StartedSession::cli_version`]、#671）。
+    pub cli_version: Option<String>,
 }
 
 impl FakeAgentRuntime {
@@ -217,6 +219,7 @@ impl AgentRuntime for FakeAgentRuntime {
         Ok(StartedSession {
             id,
             pid: 20_000 + self.owned.len() as u32,
+            cli_version: self.cli_version.clone(),
         })
     }
 

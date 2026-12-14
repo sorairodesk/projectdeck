@@ -347,7 +347,11 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     spawn_local(async move {
         match client::fetch_session(&id.get_value()).await {
             Ok(response) => {
-                agent_configs.try_set(chat::agent_config_label(&response.agent_configs));
+                agent_configs.try_set(chat::launch_label(
+                    &response.launches,
+                    response.session.cli_version.as_deref(),
+                    &response.agent_configs,
+                ));
                 fetched.try_set(Some(Info {
                     session: response.session,
                     generated_at: response.generated_at,

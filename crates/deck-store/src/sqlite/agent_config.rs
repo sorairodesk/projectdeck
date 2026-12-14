@@ -26,6 +26,7 @@ fn launched(row: &Row<'_>) -> Result<LaunchStamp, StoreError> {
         at: time(row.get("at")?)?,
         // 後の版が足した層を前の版が読んでも、記録を読めなくしない。
         model_source: parse_known(row.get("model_source")?),
+        cli_version: row.get("cli_version")?,
     })
 }
 
@@ -60,7 +61,8 @@ impl AgentConfigStore for SqliteStore {
     fn launch_stamps(&self, session: &SessionId) -> Result<Vec<LaunchStamp>, StoreError> {
         many(
             &self.connection,
-            "SELECT at, executor, model, effort, permission_mode, settings_hash, model_source
+            "SELECT at, executor, model, effort, permission_mode, settings_hash, model_source,
+                    cli_version
              FROM session_launches WHERE session = ?1 ORDER BY rowid",
             params![session.0],
             launched,
@@ -74,8 +76,9 @@ impl AgentConfigStore for SqliteStore {
     ) -> Result<(), StoreError> {
         self.connection.execute(
             "INSERT INTO session_launches
-             (session, at, executor, model, effort, permission_mode, settings_hash, model_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (session, at, executor, model, effort, permission_mode, settings_hash, model_source,
+              cli_version)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 session.0,
                 stamp.at.unix_secs(),
@@ -85,6 +88,7 @@ impl AgentConfigStore for SqliteStore {
                 stamp.permission_mode,
                 stamp.settings_hash,
                 text_opt(stamp.model_source.as_ref())?,
+                stamp.cli_version,
             ],
         )?;
         Ok(())
@@ -144,6 +148,7 @@ mod tests {
             settings_hash: hash.into(),
             at: Timestamp::from_unix_secs(secs).unwrap(),
             model_source: Some(deck_api::ModelSource::Track),
+            cli_version: Some("2.1.33".into()),
         };
         let bare = LaunchStamp {
             executor: "claude_code".into(),
@@ -153,6 +158,7 @@ mod tests {
             settings_hash: "h0".into(),
             at: Timestamp::from_unix_secs(5).unwrap(),
             model_source: None,
+            cli_version: None,
         };
         store.add_launch_stamp(&a, &bare).unwrap();
         store

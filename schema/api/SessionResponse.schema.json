@@ -242,6 +242,13 @@
           "$ref": "#/$defs/Timestamp",
           "description": "この設定で起動した時刻。"
         },
+        "cli_version": {
+          "description": "起動した実行役の CLI の版（`claude --version` の版、#671）。起動の前に読めたときだけ持つ。別の\n端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は\n`AgentSession::cli_version` にあることがある）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "effort": {
           "anyOf": [
             {

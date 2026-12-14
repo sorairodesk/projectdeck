@@ -160,8 +160,8 @@ where
             self.launcher
                 .executor()
                 .session(&spec, id.clone(), spec.host_or(&self.host), pid);
-        if let Some(version) = version {
-            machine.note_cli_version(version);
+        if let Some(version) = &version {
+            machine.note_cli_version(version.clone());
         }
         let started = machine.started(now());
         emit(&self.events, started.events, started.spans);
@@ -188,7 +188,11 @@ where
             return Err(error);
         }
         let pid = self.handle(&id)?.pid;
-        Ok(StartedSession { id, pid })
+        Ok(StartedSession {
+            id,
+            pid,
+            cli_version: version,
+        })
     }
 
     fn send(&mut self, session: &SessionId, text: &str) -> Result<SendOutcome, AgentError> {

@@ -690,7 +690,11 @@ fn settle_lines(
                 model_source: last.and_then(|s| s.model_source),
                 launches: u32::try_from(stamps.len()).unwrap_or(u32::MAX),
                 launched_at: last.map(|s| s.at),
-                harness_version: session.cli_version.clone(),
+                // 最後の起動の記録の版を先に見る（`launched_at` と同じ起動の版になる、#671）。記録に
+                // 版がなければ（別の端末・読めなかった起動・前の版の記録）、セッションの最後の版。
+                harness_version: last
+                    .and_then(|s| s.cli_version.clone())
+                    .or_else(|| session.cli_version.clone()),
                 harness: harness_of(store.agent_config_uses(&session.id).unwrap_or_default()),
                 cost_micro_usd: turns.cost_micro_usd,
                 input_tokens: turns.input_tokens,
