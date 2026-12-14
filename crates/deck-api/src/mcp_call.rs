@@ -8,7 +8,8 @@
 //! `credential`・`authorization` を含むものの値を伏せ、長い文字は切る（[`MCP_CALL_ARGUMENTS_CHARS`]）。
 //! 失敗の文も先頭だけにする（[`MCP_CALL_ERROR_CHARS`]）。
 //!
-//! 道具ごとの権限の範囲を決めて守らせるのは、次の段で足す。
+//! 道具ごとの権限の範囲は [`crate::McpScopes`]（`mcp-scopes.json`）で決める。範囲の外の呼び出しは
+//! 実行せず、`out_of_scope` を立てて残す。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,9 @@ pub struct McpCall {
     pub result_chars: u32,
     /// 呼ばれてから返すまでの時間（ミリ秒）。
     pub duration_ms: u32,
+    /// 範囲（`mcp-scopes.json`）の外だったので、実行せずに判断待ちへ回したか。前の版の行は偽。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub out_of_scope: bool,
 }
 
 /// `GET /v2/mcp-calls` の問い合わせ。`before` より古いものを、新しい順に返す。絞り込みは全部 AND。
@@ -95,6 +99,9 @@ pub struct McpCallQuery {
     /// 真なら失敗だけ。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failed: Option<bool>,
+    /// 真なら範囲の外だったものだけ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_scope: Option<bool>,
 }
 
 /// `GET /v2/mcp-calls` の応答。

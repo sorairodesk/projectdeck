@@ -222,9 +222,10 @@ Deck の MCP の窓口で呼ばれた道具（`tools/call`）を、1回ずつ `<
 - **入口（`server`）：** `dot`（統括 bot）、`duet`（Claude Duet の窓口）、`cloud_track`・`cloud_board`・`cloud_agent`（クラウドのエージェントの MCP の、Track・掲示板・窓口のエージェントのトークン）。`caller` は bot の ID、エージェントの名前、Track のどれかです。
 - **残すのは要約だけです。** 返却の中身は残さず、文字数だけを残します。引数の名前に `password`・`secret`・`token`・`key`・`credential`・`authorization` のどれかを含む値は伏せます（大文字と小文字を区別しない部分一致なので、`idempotency_key` なども伏せます）。長い文字は先頭だけにし、引数の要約は全体で400文字、失敗の文は300文字で切ります。
 - 8 MiB を超えたら、新しい方から半分を残して書き直します。読めない行（前の版や先の版の知らない形）は飛ばします。前の版はこのファイルを読まないので、版を戻しても困りません。
-- `GET /v2/mcp-calls?server=&caller=&tool=&failed=&limit=&before=` は新しい順に返します（既定 100 件、上限 500 件）。続きは応答の `next_before` を `before` に入れて取ります。絞り込みはすべて AND です。
+- `GET /v2/mcp-calls?server=&caller=&tool=&failed=&out_of_scope=&limit=&before=` は新しい順に返します（既定 100 件、上限 500 件）。続きは応答の `next_before` を `before` に入れて取ります。絞り込みはすべて AND です。
+- 範囲の外なので実行しなかった呼び出しには `out_of_scope: true` が付きます（失敗にも数えます）。印のない前の版の行は、範囲の内として読みます。
 
-道具ごとに使ってよい範囲を決めて守らせるのは、#244 の次の段です。
+道具ごとに使ってよい範囲は [security.md の「MCP の道具の範囲」](security.md#mcp-の道具の範囲244) で決めます。
 
 ## MCP が文脈に入れる量の計測（`GET /v2/mcp-usage`）
 

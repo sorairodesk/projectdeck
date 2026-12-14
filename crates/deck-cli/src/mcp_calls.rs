@@ -343,6 +343,7 @@ mod tests {
             error: None,
             result_chars: 12,
             duration_ms: 1500,
+            out_of_scope: false,
         }
     }
 

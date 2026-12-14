@@ -4402,8 +4402,10 @@ public struct McpCall: Codable, Sendable, Equatable, Hashable {
 	public let result_chars: UInt32
 	/// 呼ばれてから返すまでの時間（ミリ秒）。
 	public let duration_ms: UInt32
+	/// 範囲（`mcp-scopes.json`）の外だったので、実行せずに判断待ちへ回したか。前の版の行は偽。
+	public let out_of_scope: Bool?
 
-	public init(id: McpCallId, at: Date, server: McpCallServer, caller: String?, tool: String, arguments: String, failed: Bool, error: String?, result_chars: UInt32, duration_ms: UInt32) {
+	public init(id: McpCallId, at: Date, server: McpCallServer, caller: String?, tool: String, arguments: String, failed: Bool, error: String?, result_chars: UInt32, duration_ms: UInt32, out_of_scope: Bool?) {
 		self.id = id
 		self.at = at
 		self.server = server
@@ -4414,6 +4416,7 @@ public struct McpCall: Codable, Sendable, Equatable, Hashable {
 		self.error = error
 		self.result_chars = result_chars
 		self.duration_ms = duration_ms
+		self.out_of_scope = out_of_scope
 	}
 }
 
@@ -4457,14 +4460,17 @@ public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
 	public let tool: String?
 	/// 真なら失敗だけ。
 	public let failed: Bool?
+	/// 真なら範囲の外だったものだけ。
+	public let out_of_scope: Bool?
 
-	public init(before: McpCallId?, limit: UInt32?, server: McpCallServer?, caller: String?, tool: String?, failed: Bool?) {
+	public init(before: McpCallId?, limit: UInt32?, server: McpCallServer?, caller: String?, tool: String?, failed: Bool?, out_of_scope: Bool?) {
 		self.before = before
 		self.limit = limit
 		self.server = server
 		self.caller = caller
 		self.tool = tool
 		self.failed = failed
+		self.out_of_scope = out_of_scope
 	}
 }
 

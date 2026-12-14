@@ -111,6 +111,9 @@ impl Service {
         if !duplicate && super::harness::is_harness_unreadable_ask(id) {
             self.deliver_harness_answer(&item);
         }
+        if !duplicate && super::cloud::is_mcp_scope_ask(id) {
+            self.deliver_mcp_scope_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)

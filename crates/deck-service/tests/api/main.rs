@@ -19,6 +19,7 @@ mod ideas;
 mod lane_drift;
 mod limits;
 mod mcp_usage;
+mod mcp_scopes;
 mod measurement;
 mod merge_queue;
 mod overnight;
