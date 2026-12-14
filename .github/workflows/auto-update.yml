@@ -44,10 +44,10 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     steps:
-      # スクリプトは PR の中身ではなく develop のものを使う。
+      # スクリプトはこのワークフローと同じ commit のものを使う（pull_request ではワークフロー自体も PR の
+      # ものが動くので、develop のスクリプトを使っても守りにはならず、引数が合わなくなるだけ）。
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: develop
           persist-credentials: false
       - name: 番の PR を develop に追いつかせて CI を走らせる
         env:
