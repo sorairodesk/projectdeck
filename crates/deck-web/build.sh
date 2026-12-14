@@ -185,7 +185,10 @@ if $split; then
 fi
 v="$(cat "${parts[@]}" | sha256sum | cut -c1-16)"
 if $split; then
-    sed -i -e "s|\"\./__wasm_split\.js\"|\"./__wasm_split.js?v=$v\"|g" "$out/deck_web.js"
+    # deck_web.js には `import * as importN from "./__wasm_split.js"` と、WASM に渡す表の鍵
+    # `"./__wasm_split.js": importN` の2つがある。鍵は WASM の import の名前と同じでないと起動できない
+    # （「Import "./__wasm_split.js": module is not an object or function」）ので、import の行だけに付ける。
+    sed -i -e "s|from \"\./__wasm_split\.js\"|from \"./__wasm_split.js?v=$v\"|g" "$out/deck_web.js"
     sed -i -e "s|\"\./deck_web\.js\"|\"./deck_web.js?v=$v\"|g" \
         -e "s|\.wasm\", import\.meta\.url|.wasm?v=$v\", import.meta.url|g" "$out/__wasm_split.js"
 fi
