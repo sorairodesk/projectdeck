@@ -52,6 +52,8 @@ const VIEWS = [
   { name: "desktop-dark", viewport: { width: 1280, height: 900 }, theme: "dark" },
   { name: "desktop-light", viewport: { width: 1280, height: 900 }, theme: "light" },
   { name: "mobile-dark", viewport: { width: 390, height: 844 }, theme: "dark", mobile: true },
+  // 高いコントラスト（#265）。色の差の約束はダークより強いので、広い画面で1通り見る
+  { name: "desktop-contrast", viewport: { width: 1280, height: 900 }, theme: "contrast" },
 ];
 
 const TYPES = {
@@ -162,7 +164,7 @@ async function main() {
         isMobile: !!view.mobile,
         hasTouch: !!view.mobile,
         reducedMotion: "reduce",
-        colorScheme: view.theme,
+        colorScheme: view.theme === "light" ? "light" : "dark",
       });
       for (const step of ROUTES) {
         if (step.mobileOnly && !view.mobile) continue;

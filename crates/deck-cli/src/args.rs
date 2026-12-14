@@ -36,12 +36,23 @@ pub(crate) fn split(
 /// 値を取らない指定（`--json` など）を引数から抜き出す。`--名前 値` の値の位置にある同じ文字列は
 /// 値のまま残す（`--text --json` の `--json` は答えの文）。残りの引数と、指定があったかを返す。
 pub(crate) fn take_flag(args: &[String], flag: &str) -> (Vec<String>, bool) {
+    let (rest, [found]) = take_flags(args, [flag]);
+    (rest, found)
+}
+
+/// 値を取らない指定をまとめて抜き出す。1つずつ [`take_flag`] で抜くと、まだ抜いていない指定
+/// （`--all --json` の `--all`）を値を取る指定と見て、その次の指定を値として残してしまうので、
+/// 値を取らない指定が2つ以上あるコマンドはこちらを使う。
+pub(crate) fn take_flags<const N: usize>(
+    args: &[String],
+    flags: [&str; N],
+) -> (Vec<String>, [bool; N]) {
     let mut rest = Vec::with_capacity(args.len());
-    let mut found = false;
+    let mut found = [false; N];
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
-        if arg == flag {
-            found = true;
+        if let Some(i) = flags.iter().position(|flag| arg == flag) {
+            found[i] = true;
             continue;
         }
         rest.push(arg.clone());
@@ -73,5 +84,21 @@ mod tests {
         let (rest, found) = take_flag(&strings(&["--id", "a", "--json"]), "--json");
         assert!(found);
         assert_eq!(rest, strings(&["--id", "a"]));
+    }
+
+    #[test]
+    fn flags_are_taken_together_in_any_order() {
+        let (rest, [json, all]) = take_flags(
+            &strings(&["--all", "--json", "--id", "a"]),
+            ["--json", "--all"],
+        );
+        assert!(json && all);
+        assert_eq!(rest, strings(&["--id", "a"]));
+        let (rest, [json, all]) = take_flags(
+            &strings(&["--text", "--all", "--json"]),
+            ["--json", "--all"],
+        );
+        assert!(json && !all);
+        assert_eq!(rest, strings(&["--text", "--all"]));
     }
 }

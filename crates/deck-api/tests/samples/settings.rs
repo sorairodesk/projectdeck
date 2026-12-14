@@ -56,6 +56,8 @@ pub fn cases() -> Vec<Case> {
                 detail: false,
                 click: Some("http://100.64.0.10:18765/web/".into()),
                 delay_secs: 10,
+                renotify_after_minutes: 240,
+                renotify_max: 2,
                 changed_on_screen: true,
                 last: Some(NotificationAttempt {
                     at: at("2026-12-01T09:31:00Z"),

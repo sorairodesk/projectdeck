@@ -469,6 +469,7 @@ mod tests {
             first_seq: 1,
             add_dirs: vec![],
             mcp_config: None,
+            mcp_server_names: Vec::new(),
             persist_session: true,
             prior_usage: None,
             remote: None,

@@ -1,0 +1,124 @@
+{
+  "$defs": {
+    "Effort": {
+      "description": "推論の強さ（`claude --effort` に渡す値）。指定しなければ Claude Code の既定のままにする。",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ],
+      "type": "string"
+    },
+    "RunTallyRow": {
+      "description": "実績表の1行（仕事の種類 × 実行役）。",
+      "properties": {
+        "abandoned": {
+          "description": "取りやめ。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "adopted": {
+          "description": "採用（一度も差し戻されずに採用のまま）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Effort"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "executor": {
+          "description": "実行役の名前。起動の記録がない古いセッションは省く。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failed": {
+          "description": "失敗（セッションがエラーで終わった）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kind": {
+          "description": "仕事の種類（`implement`・`research`・`review`・`optimize`・`docs` か `unknown`）。",
+          "type": "string"
+        },
+        "median_active_ms": {
+          "description": "人を待った長さを除いた所要時間（ミリ秒）の中央値。",
+          "format": "int64",
+          "type": "integer"
+        },
+        "median_cost_micro_usd": {
+          "description": "費用（100万分の1ドル）の中央値。",
+          "format": "int64",
+          "type": "integer"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reverted": {
+          "description": "差し戻し（採用で決着したあとに Done から戻された）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runs": {
+          "description": "数えた（Track, セッション）の数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "thin": {
+          "description": "件数が [`RUN_TALLY_THIN_RUNS`] より少ない。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "runs",
+        "adopted",
+        "reverted",
+        "abandoned",
+        "failed",
+        "median_cost_micro_usd",
+        "median_active_ms",
+        "thin"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "実績表（`GET /v2/run-tally` の応答）。",
+  "properties": {
+    "recording": {
+      "description": "台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、\n「まだ実績がない」とは限らない）。",
+      "type": "boolean"
+    },
+    "rows": {
+      "description": "種類 × 実行役ごとの行。件数の少ない行も入る。",
+      "items": {
+        "$ref": "#/$defs/RunTallyRow"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "recording",
+    "rows"
+  ],
+  "title": "RunTallyTable",
+  "type": "object"
+}

@@ -1,6 +1,6 @@
 use deck_api::{
     Column, CreateTrackRequest, GitHubItem, IdempotencyKey, IssueNumber, ProjectId, RepoRef,
-    SetTrackAfterRequest, Track, TrackId, TrackItem, TrackRoute, TriageDecision,
+    SetTrackAfterRequest, Tag, Track, TrackId, TrackItem, TrackRoute, TriageDecision,
     TriageTrackRequest, UpdateTrackRequest,
 };
 
@@ -61,6 +61,28 @@ pub async fn set_track_model(track: &TrackId, model: Option<String>) -> Result<T
         tags: None,
         model,
         clear_model,
+        idempotency_key: new_key(),
+    })?;
+    json_call(
+        "POST",
+        &route::api_path(TrackRoute::UpdateTrack, &[&track.0]),
+        Some(body),
+    )
+    .await
+}
+
+/// Track のタグを差し替える（`POST /v2/tracks/{track}`）。作業の詳細で仕事の種類（#247）を選び直すとき、
+/// `kind:` タグを1つだけ入れ替えたタグすべてを送る（[`crate::cards::with_track_kind`]）。
+/// 画面には `TrackUpdated` の出来事で反映する。
+pub async fn set_track_tags(track: &TrackId, tags: Vec<Tag>) -> Result<Track, ClientError> {
+    let body = json_text(&UpdateTrackRequest {
+        title: None,
+        column: None,
+        priority: None,
+        clear_priority: false,
+        tags: Some(tags),
+        model: None,
+        clear_model: false,
         idempotency_key: new_key(),
     })?;
     json_call(

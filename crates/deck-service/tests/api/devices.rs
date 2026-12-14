@@ -862,3 +862,61 @@ async fn cost_ledger_counts_finished_turns_by_project_and_executor() {
         .await;
     assert_eq!(response.status().as_u16(), 400);
 }
+
+#[tokio::test]
+async fn the_renotify_log_lists_each_resend_newest_first_with_the_ask() {
+    // 知らせ直しがまだなければ空。
+    let empty: RenotifyLog = read(harness().get(RENOTIFY_LOG_PATH).await).await;
+    assert!(empty.entries.is_empty());
+
+    // 前の回で知らせ直した覚え（送れた回と、送れずに諦めた回）がある状態から始める。
+    let dots = tempfile::tempdir().unwrap();
+    let log = |id: &str, round: u32, secs: i64, sent: bool| serde_json::json!({"attention": id, "round": round, "at": at(T0 + secs), "sent": sent});
+    std::fs::write(
+        dots.path().join("attention_reminders.json"),
+        serde_json::json!({
+            "version": 1,
+            "log": [log("a-1", 1, 100, true), log("a-2", 1, 150, true), log("a-1", 2, 200, false)],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let h = harness_in(MemoryStore::default(), Some(dots.path().to_path_buf()));
+    h.service.poll_works().unwrap();
+    let mut deploy = attention("a-1", AttentionKind::Decision);
+    deploy.ask = "本番に出してよいか".into();
+    h.emit(vec![
+        DeckEvent::AttentionOpened(deploy),
+        DeckEvent::AttentionOpened(attention("a-2", AttentionKind::Decision)),
+        DeckEvent::AttentionResolved(AttentionResolved {
+            id: AttentionId("a-2".into()),
+            status: AttentionStatus::Answered,
+            answer: Some(AttentionAnswer::Dismiss(DismissAnswer { reason: None })),
+            resolved_at: at(T0 + 300),
+            resolution: None,
+        }),
+    ]);
+
+    let all: RenotifyLog = read(h.get(RENOTIFY_LOG_PATH).await).await;
+    let rows: Vec<_> = all
+        .entries
+        .iter()
+        .map(|e| (e.attention.0.as_str(), e.round, e.sent, e.status))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("a-1", 2, false, Some(AttentionStatus::Open)),
+            ("a-2", 1, true, Some(AttentionStatus::Answered)),
+            ("a-1", 1, true, Some(AttentionStatus::Open)),
+        ]
+    );
+    assert_eq!(all.entries[0].title.as_deref(), Some("本番に出してよいか"));
+    assert_eq!(all.entries[0].resolved_at, None);
+    assert_eq!(all.entries[1].resolved_at, Some(at(T0 + 300)));
+
+    // 判断待ちを1つに絞れる。
+    let one: RenotifyLog = read(h.get(&format!("{RENOTIFY_LOG_PATH}?attention=a-2")).await).await;
+    assert_eq!(one.entries.len(), 1);
+    assert_eq!(one.entries[0].attention.0, "a-2");
+}

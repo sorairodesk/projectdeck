@@ -1,7 +1,8 @@
 //! 週ごとの振り返り（#230 の最初の段）。
 //!
 //! 1週間の判断（閉じた判断待ち）、終わった Track と止まった Track、作業の PR の失敗（#150 の記録）、
-//! Claude の使った量（#526 の金額の目安）、まだ答えていない判断待ちを、1つの応答にまとめる。
+//! Claude の使った量（#526 の金額の目安）、まだ答えていない判断待ち、Track ごとの時間の使い方（#254）を、
+//! 1つの応答にまとめる。
 //! サービスが呼ばれたときに今の記録から集める。来週に効く点を AI で選ぶ段と、振り返りを記録として
 //! 残して前の週と照らす段は、この後に足す。
 //!
@@ -60,6 +61,11 @@ pub struct WeeklyReview {
     /// Claude の使った量（金額の目安）。数えられなかったときは省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<WeeklyCost>,
+    /// Track ごとの時間の使い方（#254）。期間の中で列にいたか判断待ちが開いていた Track だけ。列にいた
+    /// 時間の長い順。仕組み（判断の流れ・委任の範囲・確認の待ち）を見直すためのもので、人の評価には
+    /// 使わない。前の版のサービスは送らないので、ないときは空。
+    #[serde(default)]
+    pub time_use: Vec<WeeklyTimeUse>,
 }
 
 /// 判断待ち1件（閉じたものと、まだ開いているもの）。
@@ -146,6 +152,28 @@ pub struct WeeklyIncident {
     /// PR の作業の Issue の番号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issues: Vec<IssueNumber>,
+}
+
+/// Track 1つの、期間の中の時間の使い方（#254）。時間はすべて秒で、期間の外は数えない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyTimeUse {
+    pub track: TrackId,
+    pub project: ProjectId,
+    /// Track の題。しまった Track は今の一覧にないので省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 着手待ち（Todo の列）にいた時間。
+    pub todo_secs: i64,
+    /// 作業中（In Progress の列）にいた時間。
+    pub in_progress_secs: i64,
+    /// Preview（利用者のレビュー・動作確認の待ち）の列にいた時間。
+    pub preview_secs: i64,
+    /// 止まり（種類が `blocked` の判断待ち）が開いていた時間。
+    pub blocked_secs: i64,
+    /// それ以外の判断待ちが開いていた時間（止まりと重ねない）。
+    pub waiting_secs: i64,
+    /// 期間の中に開いた判断待ちの数（止まりも入れる）。
+    pub attention_opened: u32,
 }
 
 /// Claude の使った量。今は稼働状況と同じ範囲（[`crate::ClaudeUsage::counted_since`] から）で数える。

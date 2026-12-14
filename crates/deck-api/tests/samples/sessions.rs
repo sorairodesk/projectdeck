@@ -194,6 +194,7 @@ pub fn cases() -> Vec<Case> {
                     permission_mode: Some("acceptEdits".into()),
                     settings_hash: "0123456789abcdef".into(),
                     at: at("2026-12-01T09:29:00Z"),
+                    model_source: Some(ModelSource::Track),
                 }],
             },
         ),

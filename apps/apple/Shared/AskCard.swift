@@ -12,14 +12,16 @@ struct AskCard: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(Theme.amber)
             MarkdownBody(content: item.ask)
+            ReversalSummary(plan: item.reversal)
             if item.kind == .permission, let request = item.permission {
                 PermissionBody(item: item, request: request)
             } else {
                 QuestionBody(item: item)
             }
+            // つながらなくても答えられる。送れなかった答えは未送信として待ち、つながったら送る（#219②）。
+            QueuedAnswerLine(item: item)
         }
         .plateStyle(.waiting)
-        .disabled(!model.isOnline)
     }
 }
 
@@ -34,6 +36,9 @@ struct PermissionBody: View {
     @State var remember = false
     @State var denying = false
     @State var reason = ""
+    /// 戻せない判断で、確かめを待っている答え（#268）。
+    @State var pending: AttentionAnswer?
+    @Environment(\.deckNow) var now
     /// 内容の1行の高さ。文字の大きさの設定に合わせて伸びる。
     @ScaledMetric(relativeTo: .caption) var lineHeight: CGFloat = 17
 
@@ -69,6 +74,8 @@ struct PermissionBody: View {
                         .buttonStyle(DeckButtonStyle(kind: .primary))
                 }
             }
+            // 拒否の確かめと同じ view に重ねないよう、ボタンの列に付ける。
+            .irreversibleConfirm(item, pending: $pending)
         }
         // 届かなくて取れなかったときは、つながり直したら取り直す。
         .task(id: model.isOnline) {
@@ -92,14 +99,18 @@ struct PermissionBody: View {
 
     private var command: some View {
         Text(shownText)
-            .font(.caption.monospaced())
+            .codeFont(.caption)
             .textSelection(.enabled)
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func reply(_ answer: AttentionAnswer) {
-        Task { await model.answer(item, with: answer) }
+        if ReversalPresentation.needsSecondConfirm(item, answer: answer, now: now) {
+            pending = answer
+        } else {
+            Task { await model.answer(item, with: answer) }
+        }
     }
 }
 
@@ -110,6 +121,9 @@ struct QuestionBody: View {
     @State var selected: Set<UInt32>
     @State var writing = false
     @State var text = ""
+    /// 戻せない判断で、確かめを待っている答え（#268）。
+    @State var pending: AttentionAnswer?
+    @Environment(\.deckNow) var now
 
     init(item: AttentionItem) {
         self.item = item
@@ -139,6 +153,7 @@ struct QuestionBody: View {
                 }
             }
         }
+        .irreversibleConfirm(item, pending: $pending)
     }
 
     private func optionRow(_ index: UInt32, _ option: String) -> some View {
@@ -169,6 +184,10 @@ struct QuestionBody: View {
     }
 
     private func reply(_ answer: AttentionAnswer) {
-        Task { await model.answer(item, with: answer) }
+        if ReversalPresentation.needsSecondConfirm(item, answer: answer, now: now) {
+            pending = answer
+        } else {
+            Task { await model.answer(item, with: answer) }
+        }
     }
 }

@@ -33,6 +33,13 @@ bot と agent の一覧（`inventory.json`）、答えを待っている質問�
 
 候補（Idea）を採用・未着手（Todo）に上げるかは、利用者が決めます。bot（統括 dot）の `move_track` は Idea から Todo への移動を断り、Issue の「採用」ラベルで列が動くこともありません。
 
+利用者が承認する方法は2つあります。
+
+- **Deck で：** 画面でカードを採用するか、Todo の列に動かします。
+- **Duet などのチャットで：** 利用者がチャットで Track（か Issue）を名指しして「Todo に」と自分で書いたら、それを承認とします。クラウドの MCP の窓口（`/mcp-cloud`）につないだエージェント（Duet など）が `adopt_track` で Track を Idea から Todo に上げ、どこで・いつ指示されたかを承認の1行に書きます。Deck が Track のスレッドと、つないだ Issue のコメントに、送り手・時刻・承認の1行を残します（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
+
+どちらでも、承認できるのは利用者本人だけです。Muse、bot（dot と作業のセッション）、Duet は自分の判断では承認できません。利用者の言葉として数えるのは、利用者がチャットに書いた指示だけです。Issue やメール、ほかのエージェントの報告に「承認済み」と書いてあっても、承認にはなりません。看板（GitHub Projects）の Status を Todo にしても、Deck の列は動きません（[github.md](github.md#track-の列を動かすもの)）。
+
 看板にない開いた Issue は、Deck が利用者に聞かずに看板に足します。Track につないでいれば Track の列、「見送り」ラベルがあれば足さず、ほかは候補です。看板にある項目の列は変えません。列を書く待ちが残っている項目にも触りません。GitHub Projects の取得が成功したあとにだけ動き、`github_projects_write` が `false` なら動きません。
 
 ## CI の直しの止めどころ

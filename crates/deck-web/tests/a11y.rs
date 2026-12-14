@@ -190,15 +190,18 @@ fn rules(css: &str) -> Vec<Rule> {
     out
 }
 
-/// ダークとライトのトークン。ライトはダークの上に `:root[data-theme="light"]` を重ねたもの。
+/// 配色ごとのトークン。ライトと高いコントラスト（#265）は、ダークの上に `:root[data-theme="…"]` を
+/// 重ねたもの。
 fn themes() -> Vec<(&'static str, Tokens)> {
     let css = std::fs::read_to_string(crate_dir().join("tokens.css")).unwrap();
     let mut dark = Tokens::new();
     let mut light_only = Tokens::new();
+    let mut contrast_only = Tokens::new();
     for (selector, decls) in rules(&css) {
         let target = match selector.as_str() {
             ":root" => &mut dark,
             r#":root[data-theme="light"]"# => &mut light_only,
+            r#":root[data-theme="contrast"]"# => &mut contrast_only,
             _ => continue,
         };
         for (name, value) in decls {
@@ -212,10 +215,24 @@ fn themes() -> Vec<(&'static str, Tokens)> {
         !light_only.is_empty(),
         "tokens.css のライトの配色が読めない"
     );
+    assert!(
+        !contrast_only.is_empty(),
+        "tokens.css の高いコントラストの配色が読めない"
+    );
     let mut light = dark.clone();
     light.extend(light_only);
-    vec![("ダーク", dark), ("ライト", light)]
+    let mut contrast = dark.clone();
+    contrast.extend(contrast_only);
+    vec![
+        ("ダーク", dark),
+        ("ライト", light),
+        (CONTRAST_THEME, contrast),
+    ]
 }
+
+/// 高いコントラストの配色の名前。この配色のトークンの組は、WCAG 1.4.6（強化）の 7:1 で測る。
+const CONTRAST_THEME: &str = "高いコントラスト";
+const MIN_ENHANCED_CONTRAST: f64 = 7.0;
 
 /// 文字を置く面。外から内へ。
 const SURFACES: &[&str] = &[
@@ -245,10 +262,15 @@ fn token_contrast_gaps() -> Vec<Gap> {
             resolve(&tokens, &format!("var(--{name})"))
                 .unwrap_or_else(|| panic!("--{name} が {theme} で色として読めない"))
         };
+        let min = if theme == CONTRAST_THEME {
+            MIN_ENHANCED_CONTRAST
+        } else {
+            MIN_TEXT_CONTRAST
+        };
         let mut check = |fg: &str, bg_name: String, bg: Rgba| {
             let fg_color = color(fg);
             let ratio = contrast(fg_color.over(bg), bg);
-            if ratio + 1e-9 < MIN_TEXT_CONTRAST {
+            if ratio + 1e-9 < min {
                 gaps.push(Gap {
                     kind: "contrast",
                     file: "tokens.css".into(),

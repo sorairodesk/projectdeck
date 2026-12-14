@@ -24,6 +24,28 @@ pub const FLUSH_AFTER_MS: i32 = 60_000;
 /// 中身がそろうのを待つ長さの上限（ミリ秒）。超えたら測り損ないとして捨てる。
 pub const WAIT_LIMIT_MS: f64 = 30_000.0;
 
+/// 中身がそろうのを待つ1歩の決め。`loading` は出ている「読み込み中…」の数、`waited_ms` は待ち始めてからの長さ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ready {
+    /// 待ちすぎた。測り損ないとして捨てる。
+    GiveUp,
+    /// 読み込み中が残っている。次の描画でもう一度見る。
+    Wait,
+    /// そろった。次の描画のあとで区切る。
+    Settle,
+}
+
+/// 読み込み中の数が0より大きいあいだは記録せず、待つ。
+pub fn ready(loading: u32, waited_ms: f64) -> Ready {
+    if waited_ms > WAIT_LIMIT_MS {
+        Ready::GiveUp
+    } else if loading > 0 {
+        Ready::Wait
+    } else {
+        Ready::Settle
+    }
+}
+
 /// 開いた画面の操作。表示の速さの画面（[`Page::Perf`]）は、測る側を見る画面なので測らない（`None`）。
 /// 検索の質の画面（[`Page::SearchStats`]）も、記録を見る画面なので測らない（測る操作を足すと api が変わる）。
 pub fn op_of(page: &Page) -> Option<PerfOp> {
@@ -118,6 +140,15 @@ mod tests {
             op_of(&Page::Docs(ProjectId("p".into()), None)),
             Some(PerfOp::Docs)
         );
+    }
+
+    #[test]
+    fn nothing_is_recorded_while_loading_is_shown() {
+        assert_eq!(ready(1, 0.0), Ready::Wait);
+        assert_eq!(ready(3, 29_000.0), Ready::Wait);
+        assert_eq!(ready(0, 100.0), Ready::Settle);
+        assert_eq!(ready(0, WAIT_LIMIT_MS + 1.0), Ready::GiveUp);
+        assert_eq!(ready(2, WAIT_LIMIT_MS + 1.0), Ready::GiveUp);
     }
 
     #[test]
