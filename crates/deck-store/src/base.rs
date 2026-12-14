@@ -10,8 +10,8 @@ use deck_api::{
     MergeQueueEntry, MessagePage, MessagePageQuery, PrReview, ProgressReport, ProjectId,
     ProjectMod, ProjectSummary, QueuedMessageId, ReportId, Rev, SaidKind, SessionId,
     SessionObservation, SpanKind, SpanStatus, ThreadId, ThreadListItem, ThreadPage, ThreadPost,
-    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackId, TurnId,
-    UiNote, UiNoteId, WorkBinding, WorkSummary,
+    ThreadPostId, TimelinePage, TimelineQuery, Timestamp, TraceSpan, Track, TrackActor,
+    TrackAdoption, TrackId, TrackProvenance, TurnId, UiNote, UiNoteId, WorkBinding, WorkSummary,
 };
 
 /// 未読の数え方（[`SaidKind`]）に要るだけの、発言の要約（[`DeckStore::said_gists`]）。
@@ -560,6 +560,18 @@ pub struct StoreWrite {
     pub response: Option<IdempotentResponse>,
 }
 
+/// Track の出所の記録1つ（[`DeckStore::write_with_records`]、#319）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrackRecord {
+    /// Track を作った人。時刻は書き込みの時刻。同じ Track に2度書くと、初めのものを残す。
+    Created { track: TrackId, by: TrackActor },
+    /// Track を採用した記録。足すだけで、書き換えない。
+    Adopted {
+        track: TrackId,
+        adoption: TrackAdoption,
+    },
+}
+
 /// Track の版1つの列（[`DeckStore::track_columns`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackColumnAt {
@@ -605,6 +617,17 @@ pub trait DeckStore:
     /// - 再送の鍵がもう記録されていれば [`StoreError::Conflict`] で、何も記録しない。
     /// - 出来事のない書き込みは、空の `events` で呼ぶ（`rev` は進まない）。
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError>;
+    /// [`DeckStore::write`] と同じトランザクションで、Track の出所の記録（[`TrackRecord`]）も書く。
+    /// どちらかが失敗したら何も記録しない。
+    fn write_with_records(
+        &mut self,
+        at: Timestamp,
+        write: StoreWrite,
+        records: &[TrackRecord],
+    ) -> Result<Rev, StoreError>;
+    /// Track の出所（#319）。作った人の記録がなければ [`TrackActor::Imported`]（GitHub から取り込んだ
+    /// Track と、記録を残す前の版で作った Track）。Track があるかは見ない（呼ぶ側が確かめる）。
+    fn track_provenance(&self, track: &TrackId) -> Result<TrackProvenance, StoreError>;
     /// 出来事だけを書く [`DeckStore::write`]。
     fn commit(&mut self, at: Timestamp, events: Vec<DeckEvent>) -> Result<Rev, StoreError> {
         self.write(

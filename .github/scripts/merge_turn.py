@@ -20,8 +20,9 @@ develop は「merge の前に最新に追いつく」を求めるので、1本 m
   python3 .github/scripts/merge_turn.py <PR の番号>   # その PR が取り込み直してよいか
   python3 .github/scripts/merge_turn.py               # 今の順番を見るだけ
   python3 .github/scripts/merge_turn.py --update      # 番の PR に「Update branch」を押す（Deck の追いつかせの代わり）
-  python3 .github/scripts/merge_turn.py --label auto-update --update --dispatch ci.yml
-                                                      # ラベルの PR だけを番にし、押したあと CI を走らせる（auto-update.yml）
+  python3 .github/scripts/merge_turn.py --label auto-update --update --dispatch ci.yml --base-ci ci.yml
+                                                      # ラベルの PR だけを番にし、押したあと CI を走らせる。merge 先の
+                                                      # 先頭に CI の実行がなければ起動する（auto-update.yml）
 
 終わりの値（スクリプトから使うとき）:
   0  取り込み直してよい（番が来た・衝突を直す・順番の外）
@@ -30,7 +31,7 @@ develop は「merge の前に最新に追いつく」を求めるので、1本 m
   3  GitHub を読めない
 
 GitHub の REST API（`gh api`）を読むだけで、書くのは `--update` を付けたときの「Update branch」と、
-`--dispatch` を付けたときのワークフローの手動の起動だけ。リポジトリは `--repo owner/name`、
+`--dispatch`・`--base-ci` を付けたときのワークフローの手動の起動だけ。リポジトリは `--repo owner/name`、
 環境変数 GITHUB_REPOSITORY、git の origin の順に決める。
 """
 
@@ -283,6 +284,11 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--label", help="このラベルの付いた PR だけを番にする（ほかの PR は待つ相手にだけ数える）")
     parser.add_argument(
+        "--base-ci",
+        metavar="WORKFLOW",
+        help="merge 先の先頭にこのワークフローの実行がなければ、merge 先で手動で起動する（bot の merge では push の CI が走らないため）",
+    )
+    parser.add_argument(
         "--dispatch",
         metavar="WORKFLOW",
         help="--update で押したあと、新しい head ができたら、その PR のブランチでこのワークフローを手動で起動する",
@@ -295,6 +301,9 @@ def main(argv: list[str]) -> int:
     if not repo:
         print("リポジトリが分からない。--repo owner/name を付ける。", file=sys.stderr)
         return ERROR_USAGE
+    base_code = TURN
+    if args.base_ci:
+        base_code = ensure_base_ci(repo, args.base, args.base_ci)
     try:
         prs, outside = load(repo, args.base, args.label)
     except GitHubError as e:
@@ -308,8 +317,8 @@ def main(argv: list[str]) -> int:
     if message:
         print(message)
     if args.update:
-        return update(repo, turn, prs, args.dispatch, args.label)
-    return code
+        return max(update(repo, turn, prs, args.dispatch, args.label), base_code)
+    return max(code, base_code)
 
 
 def update(
@@ -355,6 +364,32 @@ def update(
     print(f"Update branch：#{turn} に押した（書いているレーンは push の前に取り込み直す）。")
     if dispatch:
         return run_workflow(repo, turn, mine.branch, head, dispatch)
+    return TURN
+
+
+def ensure_base_ci(repo: str, base: str, workflow: str) -> int:
+    """merge 先の先頭に workflow の実行がなければ、merge 先で起動する（#682）。
+
+    自動マージを GITHUB_TOKEN で有効にした PR は github-actions[bot] が merge し、その push ではワークフローが
+    起動しない。そのままだと merge 先で CI が走らず、依存のビルド結果のキャッシュも保存されない。
+    workflow_dispatch は GITHUB_TOKEN からでも起動できる。起動したかは、その先頭の commit の実行の有無で見る
+    （同じ先頭に2度起動しない）。
+    """
+    try:
+        head = gh_api(f"repos/{repo}/branches/{base}")["commit"]["sha"]
+        runs = gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?head_sha={head}&per_page=1")
+    except GitHubError as e:
+        print(f"{base} の先頭の {workflow} を確かめられない: {e}", file=sys.stderr)
+        return ERROR_GITHUB
+    if (runs or {}).get("total_count", 0) > 0:
+        print(f"{base} の先頭（{head[:7]}）には {workflow} の実行がある。")
+        return TURN
+    try:
+        gh_api(f"repos/{repo}/actions/workflows/{workflow}/dispatches", "-X", "POST", "-f", f"ref={base}")
+    except GitHubError as e:
+        print(f"{workflow} を {base} で起動できない: {e}", file=sys.stderr)
+        return ERROR_GITHUB
+    print(f"{base} の先頭（{head[:7]}）に {workflow} の実行がないので起動した。")
     return TURN
 
 

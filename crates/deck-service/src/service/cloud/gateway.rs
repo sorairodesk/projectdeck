@@ -608,16 +608,20 @@ impl Service {
                 model: None,
             };
             let change = super::super::tracks::updated_track(&state, &args.track, &request, now)?;
+            // 採用の記録は、上げたのと同じ書き込みで残す（#319）。承認の文も残す。
+            let by = deck_api::TrackActor::Gateway(agent.to_owned());
+            let records = change.records(&by, Some(&approval), now);
             let (track, events, moves) = self.track_records(change);
             let events = batch(&inner, now, events)?;
             let count = events.len();
-            let rev = inner.store.write(
+            let rev = inner.store.write_with_records(
                 now,
                 deck_store::StoreWrite {
                     events,
                     moves,
                     response: None,
                 },
+                &records,
             )?;
             self.publish(&inner, rev, count)?;
             track
