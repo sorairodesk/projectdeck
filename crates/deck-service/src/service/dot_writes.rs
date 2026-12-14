@@ -1060,10 +1060,16 @@ impl Service {
                         )
                     })
                     .transpose()?;
+                // 企画の原則は、clarify を省いた始め方でも足す（`service/clarify.rs`）。
+                let principles = self.project_principles(&track.project);
+                let prompt = super::clarify::with_principles(&args.prompt, principles.as_deref());
                 let prompt = clarified
                     .as_ref()
-                    .map_or_else(|| args.prompt.clone(), |c| c.append_to(&args.prompt));
-                let clarified_note = clarified.as_ref().map(|c| c.note()).unwrap_or_default();
+                    .map_or_else(|| prompt.clone(), |c| c.append_to(&prompt));
+                let mut clarified_note = clarified.as_ref().map(|c| c.note()).unwrap_or_default();
+                if principles.is_some() {
+                    clarified_note.push_str("（企画の原則を添える）");
+                }
                 let lanes = args
                     .lanes
                     .as_deref()
