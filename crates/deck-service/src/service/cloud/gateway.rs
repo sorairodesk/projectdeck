@@ -29,6 +29,8 @@ const READ_MAX: usize = 50;
 pub(crate) const SEND_MAX_CHARS: usize = 16_000;
 /// 送り手の名前の長さの上限。
 const AGENT_NAME_MAX: usize = 32;
+/// `adopt_track` の承認の1行の上限（文字数）。
+const APPROVAL_MAX_CHARS: usize = 200;
 
 /// 窓口のトークン1つ。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,6 +483,182 @@ impl Service {
             "status": "posted",
             "id": id,
             "note": "窓口に残した。返事を待たずに自分で決めて進め、決めたことは作業の PR の説明に書かせる。返事は「【ほかのエージェントの窓口から】」の発言で届くことがある。",
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptArgs {
+    track: TrackId,
+    /// 利用者がどこで・いつ承認したかの1行。
+    approval: String,
+}
+
+/// 見えない書式の文字（幅のない空白・向きの上書きなど）。承認の1行から取り除く。
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// 承認の1行を、空白をまとめ、見えない文字を除いた1行にする。空と長すぎるものは断る。
+fn approval_line(text: &str) -> Result<String, ApiError> {
+    let visible: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !invisible(*c))
+        .collect();
+    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.is_empty() {
+        return Err(invalid(
+            "approval に、利用者がどこで・いつ指示したかを1行で書く（例：Duet のチャット 2026-12-14 11:38 JST、利用者の指示）",
+        ));
+    }
+    if line.chars().count() > APPROVAL_MAX_CHARS {
+        return Err(invalid(format!(
+            "approval は {APPROVAL_MAX_CHARS} 文字までの1行にする"
+        )));
+    }
+    Ok(line)
+}
+
+/// 公開の Issue のコメントに、外から来た文（題・承認の1行）を書くときの形。人を呼ぶ `@`、ほかの Issue を
+/// 指す `#`、Markdown と HTML の記号を全角にし、ただの文として見せる。秘密らしいものは伏せる。
+fn plain_text(text: &str) -> String {
+    crate::redact::redacted(text)
+        .chars()
+        .map(|c| match c {
+            '@' => '＠',
+            '#' => '＃',
+            '<' => '＜',
+            '>' => '＞',
+            '[' => '［',
+            ']' => '］',
+            '(' => '（',
+            ')' => '）',
+            '!' => '！',
+            '`' => '｀',
+            '*' => '＊',
+            '_' => '＿',
+            '|' => '｜',
+            '\\' => '＼',
+            '~' => '～',
+            c if invisible(c) => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// 採用を残す Issue のコメント。送り手と時刻（Deck が決めるもの）を先に書く。
+fn adopt_comment(title: &str, agent: &str, approval: &str, now: Timestamp) -> String {
+    format!(
+        "Deck の窓口から、この Issue の Track「{}」を Idea から Todo に上げました（採用）。\n\n- 送り手：{agent}\n- Deck が受けた時刻：{now}\n- 承認（送り手が書いた1行）：{}",
+        plain_text(title),
+        plain_text(approval),
+    )
+}
+
+impl Service {
+    /// 窓口の `adopt_track`：利用者がチャットで指示した Track を、Idea から Todo に上げる。ほかの列への
+    /// 動きと、Idea にない Track は断る。動かしたら Track のスレッドと、つないだ Issue に承認を残す。
+    pub(crate) fn cloud_agent_adopt_track(
+        &self,
+        agent: &str,
+        arguments: &Value,
+    ) -> Result<Value, ApiError> {
+        let args = AdoptArgs::deserialize(arguments)
+            .map_err(|error| invalid(format!("引数が正しくない: {error}")))?;
+        let approval = approval_line(&args.approval)?;
+        self.cloud_access()?;
+        let now = self.clock.now();
+        let track = {
+            // Track の API と同じ順にロックを取り、確かめてから記録するまで `inner` を持つ（取得も
+            // Track を書くので、間に手放すと列が変わりうる）。
+            let _writes = lock(&self.runtime);
+            let mut inner = lock(&self.inner);
+            let state = inner.store.state()?;
+            let found = state
+                .tracks
+                .iter()
+                .find(|t| t.id == args.track && t.archived_at.is_none())
+                .ok_or_else(|| not_found(format!("Track {}", args.track)))?;
+            if merge_queue::adopted_column(found.column) {
+                return Err(conflict(format!(
+                    "Track「{}」はもう採用済み（「{}」にある）なので、何もしない",
+                    found.title,
+                    super::super::tracks::column_name(found.column)
+                )));
+            }
+            if found.column != Column::Idea {
+                return Err(conflict(format!(
+                    "Track「{}」は Idea ではなく「{}」にあるので動かさない。この道具は Idea から Todo に上げるだけ",
+                    found.title,
+                    super::super::tracks::column_name(found.column)
+                )));
+            }
+            let request = UpdateTrackRequest {
+                title: None,
+                column: Some(Column::Todo),
+                priority: None,
+                clear_priority: false,
+                tags: None,
+                // `once` を通さないので、鍵は使わない（2度目は Idea にないので断る）。
+                idempotency_key: IdempotencyKey(String::new()),
+                clear_model: false,
+                model: None,
+            };
+            let change = super::super::tracks::updated_track(&state, &args.track, &request, now)?;
+            let (track, events, moves) = self.track_records(change);
+            let events = batch(&inner, now, events)?;
+            let count = events.len();
+            let rev = inner.store.write(
+                now,
+                deck_store::StoreWrite {
+                    events,
+                    moves,
+                    response: None,
+                },
+            )?;
+            self.publish(&inner, rev, count)?;
+            track
+        };
+        // 記録はここから。書けなくても、上げたことは取り消さない（書けなかったものを返す）。
+        let line = format!(
+            "窓口（{agent}）が、利用者の承認を受けて列を「Idea」から「Todo」に上げた。承認：{approval}"
+        );
+        // 状態は先に読んで錠を放す（`post_milestone` が `inner` を取る）。
+        let state = lock(&self.inner).store.state();
+        let thread = state.map_err(ApiError::from).and_then(|state| {
+            self.post_milestone(&state, &track, &line, &format!("adopt:{}", now.unix_secs()))
+        });
+        let body = adopt_comment(&track.title, agent, &approval, now);
+        let mut written = Vec::new();
+        let mut failed = Vec::new();
+        for link in &track.links {
+            let TrackItem::Issue(item) = &link.item else {
+                continue;
+            };
+            match self.issues.comment(item.repo(), item.number(), &body) {
+                Ok(comment) => {
+                    written.push(json!({ "issue": item.to_string(), "url": comment.url }))
+                }
+                Err(error) => {
+                    failed.push(json!({ "issue": item.to_string(), "error": error.to_string() }))
+                }
+            }
+        }
+        Ok(json!({
+            "status": "adopted",
+            "track": track.id.0,
+            "title": track.title,
+            "column": "todo",
+            "thread": match thread {
+                Ok(()) => json!("written"),
+                Err(error) => json!({ "error": error.message }),
+            },
+            "comments": written,
+            "failed": failed,
+            "note": "Todo に上げた。bot が拾えるようになる。作業を頼むときは send_to_dot で bot に送る。Todo より先へは動かさない（Deck が作業と PR から動かす）。",
         }))
     }
 }

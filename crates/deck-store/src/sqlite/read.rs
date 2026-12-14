@@ -792,6 +792,36 @@ pub(super) fn finished_turns(
     )
 }
 
+/// [`crate::DeckStore::track_columns`]。版の時刻は出来事（`events.at`）から取る。期間の前の最後の版は
+/// Track ごとに1つ選び、時刻を `since` に直す。
+pub(super) fn track_columns(
+    c: &Connection,
+    since: deck_api::Timestamp,
+    until: deck_api::Timestamp,
+) -> Result<Vec<crate::TrackColumnAt>, StoreError> {
+    let since_secs = since.unix_secs();
+    many(
+        c,
+        "SELECT max(e.at, ?1) AS at, v.id, v.project, v.board_column,
+                v.archived_at IS NOT NULL AS archived
+         FROM track_versions v JOIN events e ON e.rev = v.rev
+         WHERE (e.at >= ?1 AND e.at < ?2)
+            OR v.rev IN (SELECT max(v2.rev) FROM track_versions v2 JOIN events e2 ON e2.rev = v2.rev
+                         WHERE e2.at < ?1 GROUP BY v2.id)
+         ORDER BY v.rev",
+        [since_secs, until.unix_secs()],
+        |row| {
+            Ok(crate::TrackColumnAt {
+                at: time(row.get("at")?)?,
+                track: TrackId(row.get("id")?),
+                project: ProjectId(row.get("project")?),
+                column: parse(row.get("board_column")?)?,
+                archived: row.get("archived")?,
+            })
+        },
+    )
+}
+
 fn answer(c: &Connection, rev: Rev) -> Result<Option<AttentionAnswer>, StoreError> {
     let row = c
         .query_row(

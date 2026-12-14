@@ -47,6 +47,29 @@
 //!   2回は送らない。送れなかったときは次の回にもう一度試し、[`REMIND_TRIES`] 回で諦める。
 //! - 通知を切っている間は送らず、印も付けない。
 //!
+//! # 答えのない判断の知らせ直し（#237①）
+//!
+//! リスクの高い判断待ちに答えがないまま、通知の設定の間隔（`renotify_after_minutes`、既定4時間）たったら、
+//! 携帯の通知（ntfy）で
+//! 優先度を上げて知らせ直す（1回目は優先度4、2回目からは5）。期限の前の知らせと同じく
+//! [`Service::remind_deadlines`] の中で1分ごとに見る。
+//!
+//! - 対象は、リスクの段階が `irreversible` か、戻し方（`reversal`）が `irreversible` の、開いている判断待ち。
+//!   権限の確認（10分で断る）、リスクの段階の設定で Deck が答えたもの、判断の答え合わせ（#216）は除く。
+//!   期限の有無や `hold` で期限を過ぎているかは問わない（答えがないことが問題なので）。
+//! - 知らせ直しは通知の設定の回数（`renotify_max`、既定2回。0 なら知らせ直さない）まで。2回目は1回目を
+//!   送ってから同じ間隔のあと。答えたら止める。間隔と回数は [`crate::Notifications::renotify_policy`] で
+//!   送る回ごとに読む。
+//! - おやすみモードの夜は、やり直せないもの（戻し方が `irreversible`、戻し方がなくリスクが `irreversible`）
+//!   だけ知らせ直す。期限までなら戻せるものなどは、夜のあとに送る。
+//! - 覚えは期限の前の知らせと同じ `attention_reminders.json`（`escalated`）に残す。前の版も読める
+//!   （知らせ直しがないときは前の版と同じ形で書く）。送れなかったら次の回にもう一度試し、
+//!   [`REMIND_TRIES`] 回でその回を諦める（回数には数える）。
+//! - 知らせ直した回（送れたか、諦めたか）は同じファイルの `log` に残し、`GET /v2/renotify-log` で
+//!   新しい順に読める（[`Service::renotify_log`]）。判断待ちが閉じても消さず、[`RENOTIFY_LOG_KEPT`] 件を
+//!   超えたら古いものから消す。履歴を見せる画面はまだない。
+//! - 通知を切っている間は送らず、印も付けない。
+//!
 //! # 失効
 //!
 //! エージェントは問いに前提の印（`premise`、コミットの SHA や書類の版など）を付けられる。印は
@@ -248,6 +271,32 @@ fn remind_window(item: &AttentionItem) -> Option<(Timestamp, Timestamp)> {
     Some((after(deadline, -REMIND_BEFORE_SECS)?, deadline))
 }
 
+/// 答えがないと知らせ直す判断待ちか（リスクが `irreversible` か、戻し方が `irreversible`）。
+/// 対象はこのモジュールの説明の「答えのない判断の知らせ直し」。
+fn escalates(item: &AttentionItem) -> bool {
+    item.status == AttentionStatus::Open
+        && item.kind != AttentionKind::Permission
+        && !item.is_by_policy()
+        && !calibration::is_calibration(&item.id)
+        && (item.risk == Some(RiskTier::Irreversible) || cannot_undo(item))
+}
+
+/// やり直せない判断待ちか。戻し方が `irreversible` か、戻し方がなくリスクが `irreversible`。
+/// おやすみモードの夜は、これだけを知らせ直す。
+fn cannot_undo(item: &AttentionItem) -> bool {
+    match &item.reversal {
+        Some(plan) => plan.reversibility == Reversibility::Irreversible,
+        None => item.risk == Some(RiskTier::Irreversible),
+    }
+}
+
+/// 知らせ直した回数と、最後に知らせ直した（または諦めた）時刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Escalation {
+    count: u32,
+    at: Timestamp,
+}
+
 /// 期限の前の知らせを送った判断待ち（`attention_reminders.json` の中身）。
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RemindersFile {
@@ -255,6 +304,23 @@ struct RemindersFile {
     /// 送った（または諦めた）判断待ちと、その時刻。閉じたものは次の回に消す。
     #[serde(default)]
     sent: BTreeMap<AttentionId, Timestamp>,
+    /// 答えがなくて知らせ直した判断待ち（#237①）。閉じたものは次の回に消す。前の版は読み飛ばす。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    escalated: BTreeMap<AttentionId, Escalation>,
+    /// 知らせ直した回の履歴（#237①、`GET /v2/renotify-log`）。判断待ちが閉じても消さず、
+    /// [`RENOTIFY_LOG_KEPT`] 件を超えたら古いものから消す。前の版は読み飛ばす。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    log: Vec<EscalationLog>,
+}
+
+/// 知らせ直した1回の覚え。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EscalationLog {
+    attention: AttentionId,
+    round: u32,
+    at: Timestamp,
+    /// 送れたか。`false` は [`REMIND_TRIES`] 回送れずにその回を諦めたもの。
+    sent: bool,
 }
 
 /// 期限の前の知らせの覚え。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
@@ -264,6 +330,8 @@ pub(crate) struct DeadlineReminders {
     file: RemindersFile,
     /// 送れなかった回数（メモリだけ）。
     failures: HashMap<AttentionId, u32>,
+    /// 知らせ直しを送れなかった回数（メモリだけ。回ごとに数え直す）。
+    escalation_failures: HashMap<AttentionId, u32>,
 }
 
 impl DeadlineReminders {
@@ -288,20 +356,13 @@ impl DeadlineReminders {
             path: Some(path),
             file,
             failures: HashMap::new(),
+            escalation_failures: HashMap::new(),
         }
     }
 
     /// `now` に知らせる判断待ちと、期限までの秒数。開いていないものの印は消す。
     fn due(&mut self, open: Vec<AttentionItem>, now: Timestamp) -> Vec<(AttentionItem, i64)> {
-        let before = self.file.sent.len();
-        self.file
-            .sent
-            .retain(|id, _| open.iter().any(|item| &item.id == id));
-        self.failures
-            .retain(|id, _| open.iter().any(|item| &item.id == id));
-        if self.file.sent.len() != before {
-            self.save();
-        }
+        self.forget_closed(&open);
         open.into_iter()
             .filter_map(|item| {
                 let (from, deadline) = remind_window(&item)?;
@@ -309,6 +370,82 @@ impl DeadlineReminders {
                     .then(|| (item, now.secs_until(deadline)))
             })
             .collect()
+    }
+
+    /// 開いていない判断待ちの印を消す。
+    fn forget_closed(&mut self, open: &[AttentionItem]) {
+        let is_open = |id: &AttentionId| open.iter().any(|item| &item.id == id);
+        let before = (self.file.sent.len(), self.file.escalated.len());
+        self.file.sent.retain(|id, _| is_open(id));
+        self.file.escalated.retain(|id, _| is_open(id));
+        self.failures.retain(|id, _| is_open(id));
+        self.escalation_failures.retain(|id, _| is_open(id));
+        if (self.file.sent.len(), self.file.escalated.len()) != before {
+            self.save();
+        }
+    }
+
+    /// `now` に知らせ直す判断待ちと、開いてからの秒数と、何回目か。開いていないものの印は消す。
+    fn escalations_due(
+        &mut self,
+        open: Vec<AttentionItem>,
+        now: Timestamp,
+        policy: crate::RenotifyPolicy,
+    ) -> Vec<(AttentionItem, i64, u32)> {
+        self.forget_closed(&open);
+        let after = i64::try_from(policy.after.as_secs()).unwrap_or(i64::MAX);
+        open.into_iter()
+            .filter_map(|item| {
+                if !escalates(&item) {
+                    return None;
+                }
+                let (count, since) = match self.file.escalated.get(&item.id) {
+                    Some(done) => (done.count, done.at),
+                    None => (0, item.created_at),
+                };
+                (count < policy.max && since.secs_until(now) >= after).then(|| {
+                    let waited = item.created_at.secs_until(now);
+                    (item, waited, count + 1)
+                })
+            })
+            .collect()
+    }
+
+    /// 知らせ直しの結果を覚える。送れたか、[`REMIND_TRIES`] 回送れなかったら、その回は済んだことにする
+    /// （次の回はそこから設定の間隔のあと）。
+    fn record_escalation(&mut self, id: &AttentionId, round: u32, now: Timestamp, sent: bool) {
+        if !sent {
+            let tries = self.escalation_failures.entry(id.clone()).or_default();
+            *tries += 1;
+            if *tries < REMIND_TRIES {
+                return;
+            }
+        }
+        self.escalation_failures.remove(id);
+        self.file.escalated.insert(
+            id.clone(),
+            Escalation {
+                count: round,
+                at: now,
+            },
+        );
+        self.file.log.push(EscalationLog {
+            attention: id.clone(),
+            round,
+            at: now,
+            sent,
+        });
+        let kept = usize::try_from(RENOTIFY_LOG_KEPT).unwrap_or(usize::MAX);
+        if self.file.log.len() > kept {
+            let extra = self.file.log.len() - kept;
+            self.file.log.drain(..extra);
+        }
+        self.save();
+    }
+
+    /// 知らせ直した回の履歴。古い順。
+    fn log(&self) -> Vec<EscalationLog> {
+        self.file.log.clone()
     }
 
     /// 送った結果を覚える。送れたか、[`REMIND_TRIES`] 回送れなかったら、もう送らない。
@@ -385,6 +522,86 @@ impl Service {
             notifications.record(now, false, result);
             lock(&self.deadline_reminders).record(&item.id, now, sent);
         }
+        self.escalate_unanswered(notifications, now);
+    }
+
+    /// 答えのないリスクの高い判断待ちを、通知の設定の間隔ごとに設定の回数まで、優先度を上げて
+    /// 知らせ直す（#237①）。対象と決まりはモジュールの説明の「答えのない判断の知らせ直し」。
+    fn escalate_unanswered(&self, notifications: &crate::Notifications, now: Timestamp) {
+        let open = match lock(&self.inner).store.state() {
+            Ok(state) => state.open_attention,
+            Err(error) => {
+                eprintln!("deck-service: 判断待ちを読めない: {error}");
+                return;
+            }
+        };
+        let policy = notifications.renotify_policy();
+        let due = lock(&self.deadline_reminders).escalations_due(open, now, policy);
+        for (item, waited_secs, round) in due {
+            // おやすみモードの夜は、やり直せないものだけ知らせ直す。ほかは夜のあとに送る。
+            if !self.pushes_now(&item.id) && !cannot_undo(&item) {
+                continue;
+            }
+            let Some(ntfy) = notifications.sender() else {
+                return;
+            };
+            let result = ntfy.send(&ntfy.escalation_message(&item, waited_secs, round));
+            if let Err(error) = &result {
+                eprintln!(
+                    "deck-service: 答えのない判断の知らせ直しを ntfy に送れなかった: {error}"
+                );
+            }
+            let sent = result.is_ok();
+            notifications.record(now, false, result);
+            lock(&self.deadline_reminders).record_escalation(&item.id, round, now, sent);
+        }
+    }
+
+    /// `GET /v2/renotify-log`：知らせ直した回の履歴を新しい順に返す（#237①）。判断待ちの問い・
+    /// 今の状態・答えた時刻を、開いているものと閉じた新しい [`super::MAX_PAGE`] 件から添える。
+    /// 出さないセッションの判断待ちの回は省く。
+    pub fn renotify_log(&self, query: &RenotifyLogQuery) -> Result<RenotifyLog, ApiError> {
+        let log = lock(&self.deadline_reminders).log();
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        let closed = inner.store.closed_attention(super::MAX_PAGE)?;
+        drop(inner);
+        let items: HashMap<AttentionId, AttentionItem> = state
+            .open_attention
+            .into_iter()
+            .chain(closed)
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        let entries = log
+            .into_iter()
+            .rev()
+            .filter(|entry| {
+                query
+                    .attention
+                    .as_ref()
+                    .is_none_or(|id| id == &entry.attention)
+            })
+            .filter_map(|entry| {
+                let item = items.get(&entry.attention);
+                if item
+                    .and_then(|item| item.session.as_ref())
+                    .is_some_and(|session| hidden.contains(session))
+                {
+                    return None;
+                }
+                Some(RenotifyLogEntry {
+                    attention: entry.attention,
+                    round: entry.round,
+                    at: entry.at,
+                    sent: entry.sent,
+                    title: item.map(|item| item.ask.clone()),
+                    status: item.map(|item| item.status),
+                    resolved_at: item.and_then(|item| item.resolved_at),
+                })
+            })
+            .collect();
+        Ok(RenotifyLog { entries })
     }
 
     /// 期限を過ぎた判断待ちに `on_timeout` を当てる。定期整理から、`runtime` のロックを持ったまま呼ぶ。
@@ -548,6 +765,16 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 知らせ直しの既定の間隔（4時間）と回数（2回）。
+    const ESCALATE_AFTER_SECS: i64 = RENOTIFY_AFTER_MINUTES_DEFAULT as i64 * 60;
+
+    fn default_policy() -> crate::RenotifyPolicy {
+        crate::RenotifyPolicy {
+            after: std::time::Duration::from_secs(ESCALATE_AFTER_SECS as u64),
+            max: RENOTIFY_MAX_DEFAULT,
+        }
+    }
 
     fn at(secs: i64) -> Timestamp {
         Timestamp::from_unix_secs(secs).unwrap()
@@ -741,6 +968,218 @@ mod tests {
         let mut fresh = DeadlineReminders::default();
         assert_eq!(fresh.due(vec![day.clone()], at(deadline - 60)).len(), 1);
         assert!(fresh.due(vec![day], at(deadline)).is_empty());
+    }
+
+    /// 時刻 0 に開いた、やり直せない決めてほしいこと。
+    fn risky(id: &str) -> AttentionItem {
+        let mut item = item(id, AttentionKind::Decision);
+        item.deadline = None;
+        item.on_timeout = TimeoutDefault::Hold;
+        item.risk = Some(RiskTier::Irreversible);
+        item
+    }
+
+    #[test]
+    fn only_open_high_risk_asks_are_sent_again() {
+        assert!(escalates(&risky("r")));
+        assert!(cannot_undo(&risky("r")));
+        // 戻し方が戻せないと言っていれば、リスクの段階がなくても対象。
+        let mut plan_only = item("p", AttentionKind::Question);
+        plan_only.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: None,
+            until: None,
+        });
+        assert!(escalates(&plan_only) && cannot_undo(&plan_only));
+        // リスクは高いが期限までなら戻せるものは対象。ただし、やり直せないものではない。
+        let mut windowed = risky("w");
+        windowed.reversal = Some(ReversalPlan {
+            reversibility: Reversibility::Windowed,
+            how: Some("古い版に戻す".into()),
+            until: Some(at(100)),
+        });
+        assert!(escalates(&windowed) && !cannot_undo(&windowed));
+        let mut low = risky("l");
+        low.risk = Some(RiskTier::ReversibleWrite);
+        assert!(!escalates(&low));
+        assert!(!escalates(&item("n", AttentionKind::Decision)));
+        let mut permission = risky("perm");
+        permission.kind = AttentionKind::Permission;
+        assert!(!escalates(&permission));
+        let mut by_policy = risky("b");
+        by_policy.by_policy = Some(true);
+        assert!(!escalates(&by_policy));
+        let mut answered = risky("a");
+        answered.status = AttentionStatus::Answered;
+        assert!(!escalates(&answered));
+    }
+
+    #[test]
+    fn an_unanswered_risky_ask_is_sent_again_twice_four_hours_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let ask = risky("r");
+        let mut reminders = DeadlineReminders::open(dir.path());
+        assert!(
+            reminders
+                .escalations_due(
+                    vec![ask.clone()],
+                    at(ESCALATE_AFTER_SECS - 1),
+                    default_policy()
+                )
+                .is_empty()
+        );
+        let first =
+            reminders.escalations_due(vec![ask.clone()], at(ESCALATE_AFTER_SECS), default_policy());
+        assert_eq!(first.len(), 1);
+        assert_eq!((first[0].1, first[0].2), (ESCALATE_AFTER_SECS, 1));
+        // 1回目が夜で遅れても、2回目はそこから4時間あと。再起動しても覚えている。
+        let sent_at = ESCALATE_AFTER_SECS + 3600;
+        reminders.record_escalation(&ask.id, 1, at(sent_at), true);
+        let mut reopened = DeadlineReminders::open(dir.path());
+        assert!(
+            reopened
+                .escalations_due(
+                    vec![ask.clone()],
+                    at(sent_at + ESCALATE_AFTER_SECS - 1),
+                    default_policy()
+                )
+                .is_empty()
+        );
+        let second = reopened.escalations_due(
+            vec![ask.clone()],
+            at(sent_at + ESCALATE_AFTER_SECS),
+            default_policy(),
+        );
+        assert_eq!(second[0].2, 2);
+        reopened.record_escalation(&ask.id, 2, at(sent_at + ESCALATE_AFTER_SECS), true);
+        // 2回で止める。
+        assert!(
+            reopened
+                .escalations_due(vec![ask.clone()], at(100 * 3600), default_policy())
+                .is_empty()
+        );
+        // 答えたら印を消す。期限の前の知らせの印はそのまま読める。
+        assert!(
+            reopened
+                .escalations_due(Vec::new(), at(100 * 3600), default_policy())
+                .is_empty()
+        );
+        assert!(
+            DeadlineReminders::open(dir.path())
+                .file
+                .escalated
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_resend_follows_the_notification_settings() {
+        let ask = risky("r");
+        let mut reminders = DeadlineReminders::default();
+        let quick = crate::RenotifyPolicy {
+            after: std::time::Duration::from_secs(90 * 60),
+            max: 1,
+        };
+        assert!(
+            reminders
+                .escalations_due(vec![ask.clone()], at(90 * 60 - 1), quick)
+                .is_empty()
+        );
+        assert_eq!(
+            reminders
+                .escalations_due(vec![ask.clone()], at(90 * 60), quick)
+                .len(),
+            1
+        );
+        reminders.record_escalation(&ask.id, 1, at(90 * 60), true);
+        assert!(
+            reminders
+                .escalations_due(vec![ask.clone()], at(10 * 3600), quick)
+                .is_empty()
+        );
+        // 回数を 0 にすると知らせ直さない。
+        let off = crate::RenotifyPolicy { max: 0, ..quick };
+        assert!(
+            DeadlineReminders::default()
+                .escalations_due(vec![ask], at(10 * 3600), off)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_failed_resend_is_tried_again_up_to_three_times_then_counts() {
+        let ask = risky("r");
+        let now = at(ESCALATE_AFTER_SECS);
+        let mut reminders = DeadlineReminders::default();
+        for _ in 1..REMIND_TRIES {
+            assert_eq!(
+                reminders
+                    .escalations_due(vec![ask.clone()], now, default_policy())
+                    .len(),
+                1
+            );
+            reminders.record_escalation(&ask.id, 1, now, false);
+        }
+        reminders.record_escalation(&ask.id, 1, now, false);
+        assert!(
+            reminders
+                .escalations_due(vec![ask.clone()], now, default_policy())
+                .is_empty()
+        );
+        // 諦めた回も1回と数え、次の回は4時間あと。
+        let next =
+            reminders.escalations_due(vec![ask], at(2 * ESCALATE_AFTER_SECS), default_policy());
+        assert_eq!(next[0].2, 2);
+    }
+
+    #[test]
+    fn an_old_reminders_file_without_resends_still_reads() {
+        let file: RemindersFile =
+            serde_json::from_value(json!({"version": 1, "sent": {"d": at(10)}})).unwrap();
+        assert_eq!(file.sent.len(), 1);
+        assert!(file.escalated.is_empty());
+        assert!(file.log.is_empty());
+        // 知らせ直しがなければ、前の版と同じ形で書く。
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(!text.contains("escalated") && !text.contains("log"));
+    }
+
+    #[test]
+    fn each_resend_is_kept_in_the_log_after_the_ask_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reminders = DeadlineReminders::open(dir.path());
+        let ask = AttentionId("a".into());
+        reminders.record_escalation(&ask, 1, at(100), true);
+        // 送れなかった回は、諦めたときに1回だけ残す。
+        for _ in 0..REMIND_TRIES {
+            reminders.record_escalation(&ask, 2, at(200), false);
+        }
+        let rounds = |r: &DeadlineReminders| {
+            r.log()
+                .iter()
+                .map(|e| (e.round, e.sent))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rounds(&reminders), [(1, true), (2, false)]);
+        // 閉じても消さず、開き直しても読める。
+        reminders.forget_closed(&[]);
+        assert!(reminders.file.escalated.is_empty());
+        assert_eq!(
+            rounds(&DeadlineReminders::open(dir.path())),
+            [(1, true), (2, false)]
+        );
+    }
+
+    #[test]
+    fn the_renotify_log_drops_the_oldest_past_the_limit() {
+        let mut reminders = DeadlineReminders::default();
+        for n in 0..=RENOTIFY_LOG_KEPT {
+            let id = AttentionId(format!("a-{n}"));
+            reminders.record_escalation(&id, 1, at(i64::from(n)), true);
+        }
+        let log = reminders.log();
+        assert_eq!(log.len(), RENOTIFY_LOG_KEPT as usize);
+        assert_eq!(log[0].attention.0, "a-1");
     }
 
     #[test]
