@@ -264,9 +264,13 @@ fn ThreadWrite(
 }
 
 /// 返信だけを残す欄。スレッドの投稿として足し、Claude は起こさない。失敗したら本文を残し、同じ鍵で送り直す。
+///
+/// 送っているあいだもボタンは `disabled` にしない（焦点が文書の頭へ落ちるため、#705）。押せないことは
+/// `aria-disabled` で伝え、送り終えたら成功でも失敗でも焦点を欄へ戻す。
 #[component]
 fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl IntoView {
     let text = RwSignal::new(String::new());
+    let area = NodeRef::<leptos::html::Textarea>::new();
     let busy = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let attempt = StoredValue::new(RetryKey::<String>::default());
@@ -305,12 +309,16 @@ fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl Int
                 }
             }
             busy.try_set(false);
+            if let Some(area) = area.get_untracked() {
+                let _ = area.focus();
+            }
         });
     };
 
     view! {
         <form class="composer-stack thread-reply" aria-label="返信" on:submit=post>
             <textarea
+                node_ref=area
                 class="draft-text"
                 rows="4"
                 placeholder="スレッドに返信を残す（Claude は動かない）"
@@ -319,7 +327,14 @@ fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl Int
                 on:input=move |ev| text.set(event_target_value(&ev))
             ></textarea>
             <div class="actions">
-                <button type="submit" class="primary" disabled=move || !can_post()>"返信する"</button>
+                <button
+                    type="submit"
+                    class="primary"
+                    disabled=move || text.with(|t| t.trim().is_empty())
+                    aria-disabled=move || busy.get().then_some("true")
+                >
+                    {move || if busy.get() { "送っています…" } else { "返信する" }}
+                </button>
             </div>
             {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </form>
