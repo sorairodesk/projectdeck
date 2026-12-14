@@ -8,7 +8,7 @@ use leptos::prelude::*;
 
 use crate::base::ClientError;
 use crate::client;
-use crate::composer::{DraftKey, put_back};
+use crate::composer::DraftKey;
 use crate::day_break::{Dated, keyed, with_day_breaks};
 use crate::outbox::Outbox;
 use crate::sync::Shared;
@@ -259,18 +259,14 @@ fn ThreadWrite(
     let draft = Draft::new(Some(thread.with_value(|t| DraftKey::Thread(t).key())));
     let ask = Lane::new();
     let reply = Lane::new();
-    let reply_text = RwSignal::new(String::new());
+    let reply_draft = Draft::new(Some(thread.with_value(|t| DraftKey::ThreadReply(t).key())));
     let reply_area = NodeRef::<leptos::html::Textarea>::new();
-    // 画面を移るとき、まだ送っていない相談の文は下書きとして残す（セッションの送る欄と同じ）。
-    // 返信だけの欄は下書きを残さない。
+    // 画面を移るとき、まだ送っていない文は下書きとして残す（セッションの送る欄と同じ）。戻ってきたら欄に
+    // 戻る。相談の欄と返信の欄は、別々の下書きに残す。
     on_cleanup(move || {
-        let in_flight = ask.running.try_get_untracked().unwrap_or(false);
-        if let Some(unsent) = ask
-            .outbox
-            .try_with_untracked(|o| o.unsent(in_flight))
-            .flatten()
-        {
-            draft.keep_unsent(&unsent);
+        for (lane, draft) in [(ask, draft), (reply, reply_draft)] {
+            let in_flight = lane.running.try_get_untracked().unwrap_or(false);
+            draft.keep_unsent(lane.outbox, in_flight);
         }
     });
 
@@ -346,7 +342,7 @@ fn ThreadWrite(
         <Show
             when=move || mode.get() == WriteMode::Ask
             fallback=move || view! {
-                <ThreadReply lane=reply text=reply_text area=reply_area drain=Callback::new(move |()| drain_reply()) />
+                <ThreadReply lane=reply draft=reply_draft area=reply_area drain=Callback::new(move |()| drain_reply()) />
             }
         >
             <ThreadComposer draft=draft lane=ask drain=Callback::new(move |()| drain_ask()) />
@@ -375,10 +371,12 @@ fn focus_if_lost(area: NodeRef<leptos::html::Textarea>) {
 #[component]
 fn ThreadReply(
     lane: Lane,
-    text: RwSignal<String>,
+    /// 返信の欄の下書き（文だけを使う。写真は添えない）。
+    draft: Draft,
     area: NodeRef<leptos::html::Textarea>,
     drain: Callback<()>,
 ) -> impl IntoView {
+    let text = draft.field();
     let post = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         let body = text.get_untracked().trim().to_owned();
@@ -386,7 +384,8 @@ fn ThreadReply(
             return;
         }
         lane.outbox.update(|o| o.push(body, client::new_key()));
-        text.set(String::new());
+        // 欄と残した下書きを空にする。
+        draft.clear();
         if let Some(area) = area.get_untracked() {
             let _ = area.focus();
         }
@@ -403,7 +402,7 @@ fn ThreadReply(
                 })
                 on_discard=Callback::new(move |back: String| {
                     if !back.is_empty() {
-                        text.update(|t| *t = put_back(t, &back));
+                        draft.put_back(&back);
                     }
                     if let Some(area) = area.get_untracked() {
                         let _ = area.focus();
