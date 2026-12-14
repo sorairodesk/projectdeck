@@ -1,0 +1,75 @@
+{
+  "$defs": {
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "つながるか試した結果。`initialize` に答え、`tools/list` で道具の一覧が取れたら `ok`。",
+  "properties": {
+    "at": {
+      "$ref": "#/$defs/Timestamp"
+    },
+    "duration_ms": {
+      "description": "試し始めてから終わるまで（ミリ秒）。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "error": {
+      "description": "つながらなかったわけ。鍵らしい文字は伏せてある。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "ok": {
+      "type": "boolean"
+    },
+    "protocol_version": {
+      "description": "サーバーが選んだ MCP の版。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "server_name": {
+      "description": "サーバーが名乗った名前（`serverInfo.name`）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "server_version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "tool_count": {
+      "description": "道具の数（並べなかったものも数える）。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tools": {
+      "default": [],
+      "description": "道具の名前（先頭の [`MCP_SERVER_TEST_TOOLS`] 個まで）。",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "at",
+    "ok",
+    "duration_ms",
+    "tool_count"
+  ],
+  "title": "McpServerTest",
+  "type": "object"
+}

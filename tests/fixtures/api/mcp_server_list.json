@@ -1,0 +1,40 @@
+{
+  "servers": [
+    {
+      "args": [
+        "-y",
+        "example-mcp-server"
+      ],
+      "command": "npx",
+      "env": [
+        "EXAMPLE_API_KEY"
+      ],
+      "headers": [],
+      "last_test": {
+        "at": "2026-12-01T09:00:00Z",
+        "duration_ms": 840,
+        "ok": true,
+        "protocol_version": "2025-06-18",
+        "server_name": "example-mcp-server",
+        "server_version": "1.2.0",
+        "tool_count": 2,
+        "tools": [
+          "read_file",
+          "list_directory"
+        ]
+      },
+      "name": "example-files",
+      "transport": "stdio"
+    },
+    {
+      "args": [],
+      "env": [],
+      "headers": [
+        "Authorization"
+      ],
+      "name": "example-remote",
+      "transport": "http",
+      "url": "https://mcp.example.com/mcp"
+    }
+  ]
+}

@@ -4351,6 +4351,104 @@ public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 環境変数かヘッダーの1つ。
+public struct McpSecretEntry: Codable, Sendable, Equatable, Hashable {
+	public let name: String
+	/// 値。直すときに省くと、同じ名前の前の値のままにする（前の値がなければ失敗）。
+	public let value: String?
+
+	public init(name: String, value: String?) {
+		self.name = name
+		self.value = value
+	}
+}
+
+/// サーバーとのつなぎ方。
+public enum McpTransport: String, Codable, Sendable, Equatable, Hashable {
+	/// サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。
+	case stdio
+	/// URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。
+	case http
+}
+
+/// つながるか試した結果。`initialize` に答え、`tools/list` で道具の一覧が取れたら `ok`。
+public struct McpServerTest: Codable, Sendable, Equatable, Hashable {
+	public let at: Date
+	public let ok: Bool
+	/// 試し始めてから終わるまで（ミリ秒）。
+	public let duration_ms: UInt32
+	/// サーバーが名乗った名前（`serverInfo.name`）。
+	public let server_name: String?
+	public let server_version: String?
+	/// サーバーが選んだ MCP の版。
+	public let protocol_version: String?
+	/// 道具の名前（先頭の [`MCP_SERVER_TEST_TOOLS`] 個まで）。
+	public let tools: [String]?
+	/// 道具の数（並べなかったものも数える）。
+	public let tool_count: UInt32
+	/// つながらなかったわけ。鍵らしい文字は伏せてある。
+	public let error: String?
+
+	public init(at: Date, ok: Bool, duration_ms: UInt32, server_name: String?, server_version: String?, protocol_version: String?, tools: [String]?, tool_count: UInt32, error: String?) {
+		self.at = at
+		self.ok = ok
+		self.duration_ms = duration_ms
+		self.server_name = server_name
+		self.server_version = server_version
+		self.protocol_version = protocol_version
+		self.tools = tools
+		self.tool_count = tool_count
+		self.error = error
+	}
+}
+
+/// 置いてあるサーバー1つ。`env`・`headers` は名前だけで、値は返さない。
+public struct McpServer: Codable, Sendable, Equatable, Hashable {
+	public let name: String
+	public let transport: McpTransport
+	/// 起こすコマンド（`stdio` のとき）。
+	public let command: String?
+	/// コマンドの引数（`stdio` のとき）。
+	public let args: [String]?
+	/// つなぐ URL（`http` のとき）。
+	public let url: String?
+	/// 置いてある環境変数の名前。
+	public let env: [String]?
+	/// 置いてあるヘッダーの名前。
+	public let headers: [String]?
+	/// サービスが起きてから最後に試した結果。まだ試していなければ省く。
+	public let last_test: McpServerTest?
+
+	public init(name: String, transport: McpTransport, command: String?, args: [String]?, url: String?, env: [String]?, headers: [String]?, last_test: McpServerTest?) {
+		self.name = name
+		self.transport = transport
+		self.command = command
+		self.args = args
+		self.url = url
+		self.env = env
+		self.headers = headers
+		self.last_test = last_test
+	}
+}
+
+/// サーバーの一覧（`GET /v2/mcp-servers` と、足す・直す・消すの応答）。名前の順。
+public struct McpServerList: Codable, Sendable, Equatable, Hashable {
+	public let servers: [McpServer]
+
+	public init(servers: [McpServer]) {
+		self.servers = servers
+	}
+}
+
+/// サーバーを名前で指す（`POST /v2/mcp-servers/delete`・`POST /v2/mcp-servers/test`）。
+public struct McpServerNameRequest: Codable, Sendable, Equatable, Hashable {
+	public let name: String
+
+	public init(name: String) {
+		self.name = name
+	}
+}
+
 /// マージキューの1件の状態。
 public enum MergeQueueState: String, Codable, Sendable, Equatable, Hashable {
 	/// キューで順番と CI を待っている。develop を取り込んでいる途中も含む。
@@ -5583,6 +5681,36 @@ public struct SetIdeaIssueSettingRequest: Codable, Sendable, Equatable, Hashable
 		self.project = project
 		self.mode = mode
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// サーバーを足すか直す（`POST /v2/mcp-servers`）。`env`・`headers` は、書いたものだけが残る。
+public struct SetMcpServerRequest: Codable, Sendable, Equatable, Hashable {
+	/// 英数字と `-`・`_` の1〜64文字。`deck` は使えない。
+	public let name: String
+	/// 直すときの今の名前（名前を変えるときは新しい名前と違う）。省くと新しく足し、同じ名前があれば
+	/// 失敗にする。
+	public let previous_name: String?
+	public let transport: McpTransport
+	/// `stdio` では必ず書く。
+	public let command: String?
+	public let args: [String]?
+	/// `http` では必ず書く。`http://` か `https://` で始める。
+	public let url: String?
+	/// `stdio` のときだけ使える。
+	public let env: [McpSecretEntry]?
+	/// `http` のときだけ使える。
+	public let headers: [McpSecretEntry]?
+
+	public init(name: String, previous_name: String?, transport: McpTransport, command: String?, args: [String]?, url: String?, env: [McpSecretEntry]?, headers: [McpSecretEntry]?) {
+		self.name = name
+		self.previous_name = previous_name
+		self.transport = transport
+		self.command = command
+		self.args = args
+		self.url = url
+		self.env = env
+		self.headers = headers
 	}
 }
 
