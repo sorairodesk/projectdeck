@@ -10,6 +10,7 @@
 //! - 残す長さ：集めた時刻が [`KEEP_DAYS`] 日より古い写しは消す。ファイルが [`MAX_BYTES`] を超えたら
 //!   古い方から消す。
 //! - 書き方：一時ファイルに書いてから置き換える。読めない写しは飛ばす。残せなくても振り返りは返す。
+//! - AI が選んだ来週の材料（[`super::picks`]）も同じ週の写しに残し、同じ週を集め直しても引き継ぐ。
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,9 @@ pub(super) struct Snapshot {
     stalled: Vec<SnapTrack>,
     #[serde(default)]
     incidents: Vec<SnapIncident>,
+    /// AI が選んだ来週の材料（頼まれて選べたときだけ）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picks: Option<WeeklyPicks>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +125,7 @@ impl Snapshot {
                 })
                 .collect(),
             incidents,
+            picks: None,
         }
     }
 
@@ -145,28 +150,55 @@ pub(super) fn file_in(data_dir: &Path) -> PathBuf {
     data_dir.join(FILE_NAME)
 }
 
-/// 前の週の写しを探して今と照らし、今の写しを残す。前の週の写しがなければ `None`。
+/// 写しを残したあとに返すもの。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct Saved {
+    /// 前の週から（前の週の写しがなければ `None`）。
+    pub(super) follow_up: Option<WeeklyFollowUp>,
+    /// 同じ週の写しに残っていた、AI が選んだ材料。
+    pub(super) picks: Option<WeeklyPicks>,
+}
+
+/// 前の週の写しを探して今と照らし、今の写しを残す。同じ週の写しに選んだ材料があれば引き継ぐ。
 /// ファイルを読めない・書けないときも振り返りは返すので、残せなかったことは呼び手に返さない。
-pub(super) fn follow_up_and_save(
-    file: &Path,
-    current: Snapshot,
-    now: &Now<'_>,
-) -> Option<WeeklyFollowUp> {
+pub(super) fn follow_up_and_save(file: &Path, mut current: Snapshot, now: &Now<'_>) -> Saved {
     let _guard = WRITE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut weeks = load(file);
     let follow_up = previous(&weeks, &current).map(|prev| judge(prev, now));
+    current.picks = weeks
+        .iter()
+        .filter(|w| w.same_key(&current))
+        .find_map(|w| w.picks.clone());
+    let picks = current.picks.clone();
     let keep_after = current.until.unix_secs() - KEEP_DAYS * DAY_SECS;
     weeks.retain(|w| !w.same_key(&current) && w.until.unix_secs() >= keep_after);
     weeks.push(current);
+    write(file, weeks);
+    Saved { follow_up, picks }
+}
+
+/// 同じ週の写しに、選んだ材料を残す（前のものは置き換える）。写しがなければ何もしない。
+pub(super) fn save_picks(file: &Path, week: &Snapshot, picks: WeeklyPicks) {
+    let _guard = WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut weeks = load(file);
+    let Some(found) = weeks.iter_mut().find(|w| w.same_key(week)) else {
+        return;
+    };
+    found.picks = Some(picks);
+    write(file, weeks);
+}
+
+fn write(file: &Path, weeks: Vec<Snapshot>) {
     if let Err(error) = save(file, weeks) {
         eprintln!(
             "deck-service: 週の振り返りの写しを {} に残せません: {error}",
             file.display()
         );
     }
-    follow_up
 }
 
 fn load(file: &Path) -> Vec<Snapshot> {
@@ -344,6 +376,7 @@ mod tests {
             pending: Vec::new(),
             stalled: Vec::new(),
             incidents: Vec::new(),
+            picks: None,
         }
     }
 
@@ -376,7 +409,7 @@ mod tests {
         let file = file_in(dir.path());
         let state = StoredState::default();
         let found = follow_up_and_save(&file, snap(T0, None), &empty_now(&state));
-        assert_eq!(found, None);
+        assert_eq!(found, Saved::default());
         assert_eq!(load(&file), [snap(T0, None)]);
     }
 
@@ -394,9 +427,13 @@ mod tests {
         });
         follow_up_and_save(&file, last_week.clone(), &now);
         // 同じ日のうちに集め直すと上書きし、前の週はそのまま見つかる。
-        let first = follow_up_and_save(&file, snap(T0, None), &now).unwrap();
+        let first = follow_up_and_save(&file, snap(T0, None), &now)
+            .follow_up
+            .unwrap();
         assert_eq!(first.decisions.len(), 1);
-        let again = follow_up_and_save(&file, snap(T0 + 3600, None), &now).unwrap();
+        let again = follow_up_and_save(&file, snap(T0 + 3600, None), &now)
+            .follow_up
+            .unwrap();
         assert_eq!(again.since, last_week.since);
         assert_eq!(again.decisions[0].title, "前の問い");
         assert_eq!(again.decisions[0].state, FollowUpDecisionState::Closed);
@@ -586,6 +623,7 @@ mod tests {
             cost: None,
             time_use: Vec::new(),
             follow_up: None,
+            picks: None,
         };
         let prev = Snapshot::of(&review, 7);
         assert_eq!(prev.incidents.len(), 4);
@@ -601,5 +639,26 @@ mod tests {
             ]
         );
         assert_eq!(found.counts(), (2, 2));
+    }
+
+    #[test]
+    fn picks_stay_with_the_week_when_it_is_collected_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = file_in(dir.path());
+        let state = StoredState::default();
+        let now = empty_now(&state);
+        follow_up_and_save(&file, snap(T0, None), &now);
+        let picks = WeeklyPicks {
+            at: at(T0),
+            picks: Vec::new(),
+            error: None,
+        };
+        save_picks(&file, &snap(T0, None), picks.clone());
+        // 別の週には付かない。
+        save_picks(&file, &snap(T0 + WEEK, None), picks.clone());
+        assert_eq!(load(&file).len(), 1);
+        let again = follow_up_and_save(&file, snap(T0 + 3600, None), &now);
+        assert_eq!(again.picks, Some(picks));
+        assert_eq!(load(&file)[0].picks, again.picks);
     }
 }

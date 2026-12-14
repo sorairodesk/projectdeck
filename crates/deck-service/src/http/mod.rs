@@ -756,8 +756,8 @@ fn trace_routes() -> Router<Arc<Service>> {
         .route(trace_paths::SPANS, get(spans))
 }
 
-/// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）。読み取りだけ。今は Web 版だけが使い、
-/// [`Route`] に入れないので、ここで足す。
+/// 週ごとの振り返り（[`deck_api::weekly_review_paths`]、#230）と、来週の材料を AI に選ばせる口。
+/// 今は Web 版だけが使い、[`Route`] に入れないので、ここで足す。
 fn weekly_review_routes() -> Router<Arc<Service>> {
     use axum::routing::get;
     use deck_api::{WeeklyReviewQuery, weekly_review_paths};
@@ -770,7 +770,33 @@ fn weekly_review_routes() -> Router<Arc<Service>> {
         .await
     }
 
-    Router::new().route(weekly_review_paths::WEEKLY_REVIEW, get(review))
+    // 来週の材料を AI に選ばせる（#230 の残り）。claude を待つので、答えまで時間がかかる。
+    async fn picks(
+        State(service): State<Arc<Service>>,
+        headers: HeaderMap,
+        payload: Body,
+    ) -> Response {
+        let payload = match read_limited(payload, &headers, JSON_BODY_MAX).await {
+            Ok(payload) => payload,
+            Err(error) => {
+                return body_error_response(error, || {
+                    format!("本文は {} までにする", shown_limit(JSON_BODY_MAX))
+                });
+            }
+        };
+        blocking(service, move |s| {
+            let request: deck_api::WeeklyPicksRequest = body(&headers, &payload)?;
+            json(s.weekly_picks(&request)?)
+        })
+        .await
+    }
+
+    Router::new()
+        .route(weekly_review_paths::WEEKLY_REVIEW, get(review))
+        .route(
+            weekly_review_paths::WEEKLY_PICKS,
+            axum::routing::post(picks),
+        )
 }
 
 /// MCP の道具の定義と返却の見積もり（`crate::mcp_usage`）。読み取りだけ。画面は使わないので
