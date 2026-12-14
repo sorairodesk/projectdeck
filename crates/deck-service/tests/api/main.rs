@@ -3,6 +3,7 @@
 mod agent_config;
 mod attachments;
 mod attention;
+mod attention_digest;
 mod auth;
 mod budget_policy;
 mod calibration;

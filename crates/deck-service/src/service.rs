@@ -35,9 +35,11 @@ use crate::{Clock, DefaultModels, Devices, DotSettings, WorkspaceResolver};
 mod activity;
 mod attachments;
 mod attention;
+mod attention_digest;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
+pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod budget_policy;
@@ -234,6 +236,8 @@ pub struct Service {
     cost_watch: Mutex<cost_watch::CostWatch>,
     /// 表示の速さの見張り（#243、`perf_watch.rs`）の覚え。見張りだけが取り、持ったままほかのロックは取らない。
     perf_watch: Mutex<perf_watch::PerfWatch>,
+    /// 1日の目安に届いて朝のまとめに回した判断待ち（#272、`attention_digest.rs`）。持ったままほかのロックは取らない。
+    attention_digest: Mutex<attention_digest::AttentionDigest>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -790,6 +794,7 @@ impl Service {
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
             perf_watch: Mutex::new(perf_watch::PerfWatch::open(&deps.dots.dir)),
+            attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),
