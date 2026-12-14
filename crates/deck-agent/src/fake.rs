@@ -360,6 +360,10 @@ struct FakeReviews {
     /// PR の番号ごとの判断。ない番号は通す。
     verdicts: std::collections::HashMap<u32, PrVerdict>,
     failure: Option<String>,
+    /// 飛ばす理由（[`AgentError::ReviewSkipped`]）。
+    skipped: Option<String>,
+    /// 名前（なければ `fake`）。
+    name: Option<String>,
 }
 
 impl FakePrReviewer {
@@ -417,6 +421,16 @@ impl FakePrReviewer {
         self.state().failure = reason.map(str::to_string);
     }
 
+    /// これ以降のレビューを飛ばす（ログインしていない、など）。`None` で戻す。
+    pub fn skip(&self, reason: Option<&str>) {
+        self.state().skipped = reason.map(str::to_string);
+    }
+
+    /// 名前を変える（2人目の担当を見分けるため）。
+    pub fn set_name(&self, name: &str) {
+        self.state().name = Some(name.to_string());
+    }
+
     fn state(&self) -> std::sync::MutexGuard<'_, FakeReviews> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -428,6 +442,9 @@ impl PrReviewer for FakePrReviewer {
         state.requests.push(request.clone());
         if let Some(reason) = &state.failure {
             return Err(AgentError::Review(reason.clone()));
+        }
+        if let Some(reason) = &state.skipped {
+            return Err(AgentError::ReviewSkipped(reason.clone()));
         }
         Ok(state
             .verdicts
@@ -442,7 +459,7 @@ impl PrReviewer for FakePrReviewer {
     }
 
     fn name(&self) -> String {
-        "fake".into()
+        self.state().name.clone().unwrap_or_else(|| "fake".into())
     }
 }
 
