@@ -1,0 +1,46 @@
+{
+  "$defs": {
+    "McpImportSource": {
+      "description": "どこから取り込むか（#88 の②）。",
+      "oneOf": [
+        {
+          "const": "pasted",
+          "description": "貼った設定（[`McpImportRequest::text`]）。Claude Desktop の `claude_desktop_config.json`、\nClaude Code の `.mcp.json`・`~/.claude.json`、Cursor の `mcp.json`（`mcpServers`）と、\nVS Code の `mcp.json`（`servers`）を読む。",
+          "type": "string"
+        },
+        {
+          "const": "claude_code",
+          "description": "サービスの PC の Claude Code の設定（`~/.claude.json`、`CLAUDE_CONFIG_DIR` があればその中）。\n全部の企画で使う分（user）と、企画ごとの分（local）を読む。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "取り込みの候補を見る（`POST /v2/mcp-servers/import/preview`）か、選んで取り込む\n（`POST /v2/mcp-servers/import`）。",
+  "properties": {
+    "keys": {
+      "default": [],
+      "description": "取り込む候補の [`McpImportCandidate::key`]。見るだけのときは空。同じ名前のサーバーが\nあれば置き換える。",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "source": {
+      "$ref": "#/$defs/McpImportSource"
+    },
+    "text": {
+      "description": "貼った設定（[`McpImportSource::Pasted`] のとき）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "source"
+  ],
+  "title": "McpImportRequest",
+  "type": "object"
+}

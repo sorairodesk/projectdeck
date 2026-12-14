@@ -1,0 +1,98 @@
+{
+  "$defs": {
+    "McpImportCandidate": {
+      "description": "取り込める候補1つ。値は返さない。",
+      "properties": {
+        "env": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "exists": {
+          "description": "同じ名前のサーバーがもう置いてある（取り込むと置き換える）。",
+          "type": "boolean"
+        },
+        "headers": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "key": {
+          "description": "取り込むときに指す鍵（読んだ場所と名前から作る）。",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "origin": {
+          "description": "読んだ場所（「全部の企画」「/home/…/repo の企画」など）。",
+          "type": "string"
+        },
+        "problem": {
+          "description": "取り込めないわけ。あれば選べない。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "description": "コマンドと引数か、URL。",
+          "type": "string"
+        },
+        "transport": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/McpTransport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "扱えるつなぎ方なら書く。"
+        }
+      },
+      "required": [
+        "key",
+        "name",
+        "origin",
+        "target",
+        "exists"
+      ],
+      "type": "object"
+    },
+    "McpTransport": {
+      "description": "サーバーとのつなぎ方。",
+      "oneOf": [
+        {
+          "const": "stdio",
+          "description": "サービスの PC でコマンドを起こし、標準入出力でつなぐ（`command`・`args`・`env`）。",
+          "type": "string"
+        },
+        {
+          "const": "http",
+          "description": "URL に HTTP でつなぐ（Streamable HTTP。`url`・`headers`）。",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "取り込みの候補（`POST /v2/mcp-servers/import/preview` の応答）。",
+  "properties": {
+    "candidates": {
+      "items": {
+        "$ref": "#/$defs/McpImportCandidate"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "candidates"
+  ],
+  "title": "McpImportPreview",
+  "type": "object"
+}

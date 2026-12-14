@@ -4,12 +4,12 @@
 //!
 //! WASM の予算（#149）に収めるため、欄は1つの部品（[`FormText`]）にまとめ、`Show` を使わずに組む。
 
-use deck_api::{McpServer, McpServerList, McpTransport};
+use deck_api::{McpImportSource, McpServer, McpServerList, McpTransport};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::client;
-use crate::mcp_servers::{self, ServerForm};
+use crate::mcp_servers::{self, ImportForm, ServerForm};
 use crate::view::parts::SectionTitle;
 use crate::view::time::local_time;
 
@@ -19,6 +19,8 @@ struct Panel {
     list: RwSignal<Option<McpServerList>>,
     error: RwSignal<Option<String>>,
     form: RwSignal<Option<ServerForm>>,
+    /// 取り込みの欄（#88 の②）。
+    import: RwSignal<Option<ImportForm>>,
     /// 試している・保存している・消しているサーバーの名前（足すときは空の文字）。
     busy: RwSignal<Option<String>>,
     /// 消すのを確かめているサーバーの名前。
@@ -69,6 +71,50 @@ impl Panel {
         });
     }
 
+    /// 取り込みの候補を読む（`take` が偽）か、選んだものを取り込む。
+    fn import(self, take: bool) {
+        if self.busy.with_untracked(Option::is_some) {
+            return;
+        }
+        let Some(request) = self
+            .import
+            .with_untracked(|f| f.as_ref().map(|f| f.request(take)))
+        else {
+            return;
+        };
+        self.busy.set(Some(String::new()));
+        self.error.set(None);
+        spawn_local(async move {
+            if take {
+                match client::import_mcp_servers(&request).await {
+                    Ok(fresh) => {
+                        self.list.try_set(Some(fresh));
+                        self.import.try_set(None);
+                    }
+                    Err(failure) => {
+                        self.error
+                            .try_set(Some(format!("取り込めませんでした：{failure}")));
+                    }
+                }
+            } else {
+                match client::preview_mcp_import(&request).await {
+                    Ok(preview) => {
+                        self.import.try_update(|f| {
+                            if let Some(f) = f {
+                                f.found(preview.candidates);
+                            }
+                        });
+                    }
+                    Err(failure) => {
+                        self.error
+                            .try_set(Some(format!("読めませんでした：{failure}")));
+                    }
+                }
+            }
+            self.busy.try_set(None);
+        });
+    }
+
     fn save(self) {
         if self.busy.with_untracked(Option::is_some) {
             return;
@@ -109,6 +155,7 @@ pub fn McpServersPanel() -> impl IntoView {
         list: RwSignal::new(None),
         error: RwSignal::new(None),
         form: RwSignal::new(None),
+        import: RwSignal::new(None),
         busy: RwSignal::new(None),
         confirm: RwSignal::new(None),
     };
@@ -130,7 +177,7 @@ pub fn McpServersPanel() -> impl IntoView {
         <section class="card load-mcp-servers" aria-label="MCP サーバー" data-ui="mcp-servers">
             <SectionTitle>"MCP サーバー"</SectionTitle>
             <p class="hint">
-                "作業のセッションや bot に使わせる MCP サーバーを置き、つながるかを試せます。いまは置いて試すまでで、セッションに渡すのは次の段で足します。鍵は ${名前} と書くと、サービスの PC の環境変数から読みます。環境変数とヘッダーの値は、置いたあとは画面に出しません。"
+                "作業のセッションや bot に使わせる MCP サーバーを置き、つながるかを試せます。Claude Desktop・Claude Code・Cursor・VS Code の設定から取り込むこともできます。いまは置いて試すまでで、セッションに渡すのは次の段で足します。鍵は ${名前} と書くと、サービスの PC の環境変数から読みます。環境変数とヘッダーの値は、置いたあとは画面に出しません。"
             </p>
             {move || panel.error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
             <ul class="mcp-server-list">
@@ -141,6 +188,8 @@ pub fn McpServersPanel() -> impl IntoView {
             {move || {
                 if panel.form.with(Option::is_some) {
                     form_view(panel).into_any()
+                } else if panel.import.with(Option::is_some) {
+                    import_view(panel).into_any()
                 } else {
                     view! {
                         <div class="actions">
@@ -150,6 +199,13 @@ pub fn McpServersPanel() -> impl IntoView {
                                 on:click=move |_| panel.form.set(Some(ServerForm::default()))
                             >
                                 "サーバーを足す"
+                            </button>
+                            <button
+                                type="button"
+                                disabled=move || panel.list.with(Option::is_none)
+                                on:click=move |_| panel.import.set(Some(ImportForm::default()))
+                            >
+                                "ほかの道具から取り込む"
                             </button>
                         </div>
                     }
@@ -317,5 +373,112 @@ fn FormText(
             {control}
             <span class="hint">{hint}</span>
         </label>
+    }
+}
+
+/// 取り込みの欄（#88 の②）。貼った設定か、サービスの PC の Claude Code の設定から候補を読み、選んで取り込む。
+fn import_view(panel: Panel) -> impl IntoView {
+    let import = panel.import;
+    let pasted =
+        move || import.with(|f| f.as_ref().map(|f| f.source)) == Some(McpImportSource::Pasted);
+    let change = move |edit: &dyn Fn(&mut ImportForm)| {
+        import.update(|f| {
+            if let Some(f) = f {
+                edit(f);
+                f.reset();
+            }
+        });
+    };
+    view! {
+        <div class="mcp-server-form" role="group" aria-label="ほかの道具から取り込む">
+            <h3 class="mcp-server-form-title">"ほかの道具から取り込む"</h3>
+            <label class="field">
+                <span>"読む元"</span>
+                <select
+                    prop:value=move || if pasted() { "pasted" } else { "claude_code" }
+                    on:change=move |ev| {
+                        let source = if event_target_value(&ev) == "claude_code" {
+                            McpImportSource::ClaudeCode
+                        } else {
+                            McpImportSource::Pasted
+                        };
+                        change(&|f| f.source = source);
+                    }
+                >
+                    <option value="pasted">"設定を貼る"</option>
+                    <option value="claude_code">"サービスの PC の Claude Code"</option>
+                </select>
+            </label>
+            <label class="field" hidden=move || !pasted()>
+                <span>"設定（JSON）"</span>
+                <textarea
+                    class="draft-text"
+                    rows="6"
+                    aria-label="設定（JSON）"
+                    prop:value=move || import.with(|f| f.as_ref().map(|f| f.text.clone()).unwrap_or_default())
+                    on:input=move |ev| {
+                        let text = event_target_value(&ev);
+                        change(&|f| f.text = text.clone());
+                    }
+                ></textarea>
+                <span class="hint">
+                    "Claude Desktop は claude_desktop_config.json（Mac は ~/Library/Application Support/Claude/、Windows は %APPDATA%\\Claude\\）を、そのまま貼れます。.mcp.json・Cursor・VS Code の mcp.json も読めます。"
+                </span>
+            </label>
+            <ul class="mcp-server-list">
+                {move || import.with(|f| f.as_ref().and_then(|f| f.candidates.clone())).map(|candidates| {
+                    if candidates.is_empty() {
+                        return view! { <li class="hint">"取り込めるサーバーはありません。"</li> }.into_any();
+                    }
+                    candidates.into_iter().map(|candidate| {
+                        let key = StoredValue::new(candidate.key.clone());
+                        let note = mcp_servers::candidate_note(&candidate);
+                        let blocked = candidate.problem.is_some();
+                        view! {
+                            <li class="mcp-server">
+                                <label class="mcp-server-head">
+                                    <input
+                                        type="checkbox"
+                                        disabled=blocked
+                                        prop:checked=move || import.with(|f| f.as_ref().is_some_and(|f| key.with_value(|k| f.chosen.contains(k))))
+                                        on:change=move |_| import.update(|f| {
+                                            if let Some(f) = f {
+                                                key.with_value(|k| f.toggle(k));
+                                            }
+                                        })
+                                    />
+                                    <strong>{candidate.name}</strong>
+                                </label>
+                                <p class="hint">{note}</p>
+                            </li>
+                        }.into_any()
+                    }).collect_view().into_any()
+                })}
+            </ul>
+            <div class="actions">
+                <button
+                    type="button"
+                    disabled=move || panel.busy.with(Option::is_some)
+                    on:click=move |_| panel.import(false)
+                >
+                    "候補を読む"
+                </button>
+                <button
+                    type="button"
+                    class="primary"
+                    disabled=move || panel.busy.with(Option::is_some) || import.with(|f| f.as_ref().is_none_or(|f| f.chosen.is_empty()))
+                    on:click=move |_| panel.import(true)
+                >
+                    "選んだものを取り込む"
+                </button>
+                <button
+                    type="button"
+                    disabled=move || panel.busy.with(Option::is_some)
+                    on:click=move |_| import.set(None)
+                >
+                    "やめる"
+                </button>
+            </div>
+        </div>
     }
 }
