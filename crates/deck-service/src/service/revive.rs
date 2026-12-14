@@ -126,6 +126,8 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        // 企画のアカウントも、その時点の対応で渡す（#646）。使えなければ起こし直さない。
+        spec.claude_account = self.work_account(role, &targets, spec.remote.as_ref())?;
         // セッションに保存した設定で決めたら手の層。前の実行がモデルを知らせずに終わっていたら
         // 役割の既定。どちらでもなければ前の実行のモデルの続きなので、前の記録の層を引き継ぐ
         // （`append_launch`）。

@@ -687,6 +687,8 @@ impl Service {
         };
         // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
         let harness = self.work_harness(role, remote.is_some(), &targets)?;
+        // 企画のアカウント（#646）。使えなければ作業フォルダを用意せずに断る（既定のアカウントには回さない）。
+        let account = self.work_account(role, &targets, remote.as_ref())?;
         let defaults = harness.as_ref().map(|h| &h.harness);
         // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
         let (model, source) = [
@@ -723,6 +725,7 @@ impl Service {
         spec.permission_mode = self.permission_mode_for(role);
         spec.risk_policy = self.risk_policy_for(role);
         spec.remote = remote;
+        spec.claude_account = account;
         spec.model = Some(model);
         spec.effort = own
             .effort
@@ -789,6 +792,8 @@ impl Service {
             // 元のセッションに設定がなければ、同じ会話は元のモデルで続ける。元のモデルも分からなければ、
             // 企画の設定、役割の既定の順にする。
             let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
+            // fork 先も、今の企画のアカウントで起こす（#646）。
+            spec.claude_account = self.work_account(role, &targets, spec.remote.as_ref())?;
             let defaults = harness.as_ref().map(|h| &h.harness);
             let (model, source) = [
                 (own.model.clone(), ModelSource::Request),

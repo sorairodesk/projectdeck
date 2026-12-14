@@ -6,6 +6,7 @@ mod attention;
 mod auth;
 mod budget_policy;
 mod calibration;
+mod claude_account;
 mod cloud;
 mod common;
 mod decision_packs;
