@@ -6,8 +6,8 @@ use std::future::Future;
 use std::rc::Rc;
 
 use deck_api::{
-    IDEA_TEXT_MAX_CHARS, Idea, IdeaDraft, IdeaId, IdeaList, IdeaState, ProjectId,
-    PromoteIdeaRequest,
+    IDEA_TEXT_MAX_CHARS, Idea, IdeaDraft, IdeaId, IdeaList, IdeaState, MeasurementTarget,
+    ProjectId, PromoteIdeaRequest,
 };
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -22,6 +22,7 @@ use crate::sync::Shared;
 use crate::view::idea_draft::{AutoSetting, DraftEditor};
 use crate::view::load::{Loaded, load};
 use crate::view::markdown::markdown_view;
+use crate::view::measurement::{MeasurementIndex, MeasurementPanel};
 use crate::view::parts::{
     BackLink, ColumnHeading, Loading, Notice, NoticeKind, PageHead, PageTitle,
 };
@@ -228,6 +229,8 @@ pub fn IdeasPage(
         state.reload.track();
         client::fetch_ideas()
     });
+    // Idea の詳細の「計測の契約」の欄が使う一覧（#205）。
+    MeasurementIndex::provide();
     let choices = Memo::new(move |_| {
         shared.snapshot.with(|snapshot| {
             snapshot
@@ -734,6 +737,7 @@ fn IdeaCard(
                 }
             })}
             {issue}
+            <MeasurementPanel target=MeasurementTarget::Idea(idea.id.clone()) />
             // 本文を直している間は、前の本文で Issue にしないように、Issue にする欄を隠す。
             <div class="idea-action" hidden=move || rewriting.get()>{action}</div>
             {move || failure().map(|message| view! { <Notice kind=NoticeKind::Error>{format!("失敗しました：{message}")}</Notice> })}
