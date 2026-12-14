@@ -1,0 +1,5 @@
+{
+  "how": "deckctl で前の版に入口を戻す（古い版は残してある）",
+  "reversibility": "windowed",
+  "until": "2026-12-08T09:30:00Z"
+}
