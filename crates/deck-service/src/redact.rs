@@ -335,6 +335,9 @@ pub(crate) fn redact_attention(item: &mut AttentionItem) -> Found {
     if let Some(permission) = &mut item.permission {
         redact_in_place(&mut permission.input_preview, &mut found);
     }
+    if let Some(how) = item.reversal.as_mut().and_then(|plan| plan.how.as_mut()) {
+        redact_in_place(how, &mut found);
+    }
     if let Some(display) = &mut item.display {
         redact_in_place(&mut display.title, &mut found);
         for text in [
