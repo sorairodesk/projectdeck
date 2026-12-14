@@ -265,6 +265,16 @@
     "path": "/v2/mcp-servers/test"
   },
   {
+    "method": "POST",
+    "name": "preview_mcp_import",
+    "path": "/v2/mcp-servers/import/preview"
+  },
+  {
+    "method": "POST",
+    "name": "import_mcp_servers",
+    "path": "/v2/mcp-servers/import"
+  },
+  {
     "method": "GET",
     "name": "list_progress",
     "path": "/v2/projects/{project}/progress"
