@@ -296,6 +296,10 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     assert_eq!(layered.effort, Some(Effort::High));
     // 本番の設定より狭めるときだけ効く。
     assert_eq!(layered.permission_mode.as_deref(), Some("acceptEdits"));
+    // モデルを決めた層も残る（#613）。
+    let source = |response: &SessionResponse| response.launches.last().and_then(|s| s.model_source);
+    assert_eq!(source(&plain), Some(ModelSource::RoleDefault));
+    assert_eq!(source(&started), Some(ModelSource::Harness));
     let core = core_args(&default);
     for flag in [
         "--permission-prompt-tool",
@@ -320,7 +324,8 @@ async fn a_picked_harness_layers_onto_work_launches_without_touching_the_core() 
     // 企画の設定はハーネスの既定より先。
     h.set(project_target(), Some("opus"), Some(Effort::Low), "s1")
         .await;
-    h.start(SessionRole::Work, "w2").await;
+    let by_project = h.start(SessionRole::Work, "w2").await;
+    assert_eq!(source(&by_project), Some(ModelSource::Project));
     let set_by_project = last_start(&h);
     assert_eq!(set_by_project.model.as_deref(), Some("opus"));
     assert_eq!(set_by_project.effort, Some(Effort::Low));

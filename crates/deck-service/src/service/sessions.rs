@@ -462,6 +462,7 @@ impl Service {
         targets: Vec<BindingTarget>,
         settings: Chosen,
         harness: Option<super::harness::HarnessUse>,
+        model_source: Option<ModelSource>,
     ) -> Result<SessionResponse, ApiError> {
         // ドレインの間は新しいプロセスを起こさない（スレッドの会話は止めない。`service/drain.rs`）。
         if spec.role != SessionRole::Chat {
@@ -485,7 +486,8 @@ impl Service {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
-        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        stamp.model_source = model_source;
         let started = runtime.start(spec).map_err(agent_error)?;
         self.note_agent_config(&started.id, &used);
         self.note_launch(&started.id, stamp);
@@ -700,18 +702,25 @@ impl Service {
         // 企画が選んだハーネスの既定は、起動の要求・Track・企画の設定より後、役割の既定より先。
         let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
         let defaults = harness.as_ref().map(|h| &h.harness);
-        let model = own
-            .model
-            .clone()
-            .or(track_model)
-            .or(project.model)
-            .or_else(|| defaults.and_then(|h| h.work_model.clone()));
-        spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+        // モデルを決めた層も一緒に残す（#613。振り分けの提案は手で決めた層を上書きしない）。
+        let (model, source) = [
+            (own.model.clone(), ModelSource::Request),
+            (track_model, ModelSource::Track),
+            (project.model, ModelSource::Project),
+            (
+                defaults.and_then(|h| h.work_model.clone()),
+                ModelSource::Harness,
+            ),
+        ]
+        .into_iter()
+        .find_map(|(model, source)| model.map(|model| (model, source)))
+        .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+        spec.model = Some(model);
         spec.effort = own
             .effort
             .or(project.effort)
             .or_else(|| defaults.and_then(|h| h.work_effort));
-        self.launch(runtime, spec, targets, own, harness)
+        self.launch(runtime, spec, targets, own, harness, Some(source))
     }
 
     pub fn fork_session(
@@ -768,20 +777,27 @@ impl Service {
             // 企画の設定、役割の既定の順にする。
             let harness = self.work_harness(role, spec.remote.is_some(), &targets)?;
             let defaults = harness.as_ref().map(|h| &h.harness);
-            let model = own
-                .model
-                .clone()
-                .or(parent.model)
-                .or(project.model)
-                .or_else(|| defaults.and_then(|h| h.work_model.clone()));
-            spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
+            let (model, source) = [
+                (own.model.clone(), ModelSource::Request),
+                (parent.model, ModelSource::Parent),
+                (project.model, ModelSource::Project),
+                (
+                    defaults.and_then(|h| h.work_model.clone()),
+                    ModelSource::Harness,
+                ),
+            ]
+            .into_iter()
+            .find_map(|(model, source)| model.map(|model| (model, source)))
+            .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+            spec.model = Some(model);
             spec.effort = own
                 .effort
                 .or(project.effort)
                 .or_else(|| defaults.and_then(|h| h.work_effort));
             // CLI の累計は fork 先に引き継がれるので、元の累計を渡して差分を数える。
             spec.prior_usage = parent.usage;
-            let response = self.launch(runtime.as_mut(), spec, targets, own, harness)?;
+            let response =
+                self.launch(runtime.as_mut(), spec, targets, own, harness, Some(source))?;
             Ok((response, Vec::new()))
         })?;
         Ok(response)
@@ -934,6 +950,14 @@ pub(crate) fn append_launch(inner: &mut super::Inner, id: &SessionId, stamp: Lau
             return;
         }
     };
+    // 起こし直しのように層を決めずに起こしたときは、前の記録の層を引き継ぐ（起こし直しは前の実行の
+    // モデルを、CLI が解いた名前で渡すので、モデルの名前が変わっても同じ決めの続き）。
+    let mut stamp = stamp;
+    if stamp.model_source.is_none()
+        && let Some(last) = &last
+    {
+        stamp.model_source = last.model_source;
+    }
     if last.is_some_and(|last| deck_agent::same_launch(&last, &stamp)) {
         return;
     }
