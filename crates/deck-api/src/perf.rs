@@ -2,7 +2,25 @@
 //!
 //! Web の画面が、主な操作（起動、画面を開く、探す）で、操作してから中身が描かれるまでにかかった時間を
 //! 測ってサービスに送り、サービスはそれをファイルに残す。読み出しは操作ごとの回数と p50・p95・最大。
-//! 予算（p95 の目標）と知らせ、ダッシュボードは次の段で足す。
+//!
+//! p95 の目標（[`PerfOp::budget_ms`]）と表示名（[`PerfOp::label`]）、判定に要る回数（[`PERF_MIN_COUNT`]）
+//! もここに置き、Web の表示の速さの画面（deck-web の `perf_budget.rs`）とサービスの週に1回の見張り
+//! （deck-service の `service/perf_watch.rs`）が同じ表を読む（#689）。CLI の `deck-cli/src/perf.rs` は
+//! まだ写しを持っている（ここに寄せるのは #689 の残り）。
+//!
+//! 目標は、Google の RAIL の考え方と Core Web Vitals の INP の基準から決めた。
+//!
+//! - 起動（[`PerfOp::Startup`]）：2 秒。RAIL の Load の「2 回目以降の読み込みは 2 秒未満」。Deck は
+//!   同じ端末で何度も開くので、初回（遅い回線で 5 秒）ではなくこちらに合わせる。
+//! - 探す（[`PerfOp::SearchResults`]）：200 ミリ秒。結果は端末の中で探すので、打ってから描かれるまでを
+//!   INP の「良い」（200 ミリ秒以下）に合わせる。
+//! - 画面を開く（そのほか全部）：1 秒。RAIL の「1 秒を超えると、していたことから気がそれる」。サービスに
+//!   取りに行く時間と、画面ごとの WASM（#520）を読む時間を含む。
+//!
+//! INP と RAIL の基準は 75 パーセンタイル・体感の目安なので、p95 に当てるのは厳しめになる。超えた
+//! 操作を見つけて直す順を決めるための印で、超えたら失敗という線ではない。
+//!
+//! 出典：<https://web.dev/articles/rail>、<https://web.dev/articles/inp>。
 //!
 //! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
 //! 入れない（[`crate::trace_paths`] と同じ扱い）。パスは [`PERF_PATH`]。
@@ -21,6 +39,16 @@ pub const PERF_BATCH_MAX: usize = 200;
 
 /// 記録できる長さの上限（ミリ秒）。これより長いものは測り損ないとして捨てる。
 pub const PERF_MS_MAX: u32 = 120_000;
+
+/// 起動の p95 の目標（ミリ秒）。
+pub const PERF_STARTUP_BUDGET_MS: u32 = 2_000;
+/// 探す（打ってから結果が描かれるまで）の p95 の目標（ミリ秒）。
+pub const PERF_SEARCH_BUDGET_MS: u32 = 200;
+/// 画面を開くときの p95 の目標（ミリ秒）。
+pub const PERF_PAGE_BUDGET_MS: u32 = 1_000;
+/// これより少ない回数しか記録がない操作は、p95 が当てにならないので目標と比べない。
+/// 20 回あれば、p95 は上から 1 回目を除いた値になる（近いほうの順位）。
+pub const PERF_MIN_COUNT: u32 = 20;
 
 /// 測る操作。画面を開くものは、開いた画面の種類で分ける。
 #[derive(
@@ -85,6 +113,45 @@ impl PerfOp {
         PerfOp::Search,
         PerfOp::QuickReplies,
     ];
+
+    /// p95 の目標（ミリ秒）。決め方はこのモジュールの説明。
+    pub const fn budget_ms(self) -> u32 {
+        match self {
+            PerfOp::Startup => PERF_STARTUP_BUDGET_MS,
+            PerfOp::SearchResults => PERF_SEARCH_BUDGET_MS,
+            _ => PERF_PAGE_BUDGET_MS,
+        }
+    }
+
+    /// 画面と知らせに出す表示名。
+    pub const fn label(self) -> &'static str {
+        match self {
+            PerfOp::Startup => "起動",
+            PerfOp::SearchResults => "探す（結果が出るまで）",
+            PerfOp::Home => "企画の一覧",
+            PerfOp::Attention => "判断待ち",
+            PerfOp::AttentionItem => "判断待ち1件",
+            PerfOp::Works => "作業の看板",
+            PerfOp::Reading => "Issue と PR の一覧",
+            PerfOp::Work => "Issue と PR",
+            PerfOp::Threads => "スレッドの一覧",
+            PerfOp::Thread => "スレッド",
+            PerfOp::Agents => "Agent",
+            PerfOp::Session => "セッションの会話",
+            PerfOp::Ideas => "Idea",
+            PerfOp::Timeline => "全体の流れ",
+            PerfOp::ProjectSettings => "企画の設定",
+            PerfOp::Dot => "dot との会話",
+            PerfOp::Activity => "動き",
+            PerfOp::History => "進捗",
+            PerfOp::Load => "稼働状況",
+            PerfOp::Models => "モデルと推論",
+            PerfOp::Notifications => "通知",
+            PerfOp::Docs => "書類",
+            PerfOp::Search => "探す（画面を開く）",
+            PerfOp::QuickReplies => "定型文",
+        }
+    }
 }
 
 /// 測った1回。
@@ -164,6 +231,24 @@ mod tests {
         ops.sort();
         ops.dedup();
         assert_eq!(ops.len(), PerfOp::ALL.len());
+    }
+
+    #[test]
+    fn budgets_and_labels_stay_as_they_were() {
+        assert_eq!(PerfOp::Startup.budget_ms(), 2_000);
+        assert_eq!(PerfOp::SearchResults.budget_ms(), 200);
+        for op in PerfOp::ALL {
+            if !matches!(op, PerfOp::Startup | PerfOp::SearchResults) {
+                assert_eq!(op.budget_ms(), 1_000, "{op:?}");
+            }
+        }
+        assert_eq!(PERF_MIN_COUNT, 20);
+        assert_eq!(PerfOp::Startup.label(), "起動");
+        assert_eq!(PerfOp::QuickReplies.label(), "定型文");
+        let mut labels: Vec<&str> = PerfOp::ALL.into_iter().map(PerfOp::label).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), PerfOp::ALL.len());
     }
 
     #[test]

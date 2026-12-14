@@ -169,6 +169,7 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
+          components: clippy
       # 依存のビルド結果の使い回し（format の job の説明を参照）
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -181,3 +182,14 @@ jobs:
         run: cargo check -p deck-ui --target wasm32-unknown-unknown --locked
       - name: deck-web の WASM ビルド確認
         run: cargo check -p deck-web --target wasm32-unknown-unknown --locked
+      # wasm 向けにしか組まれないモジュール（deck-web の view など）の試験は、clippy の job（native）では
+      # 読まれず、古くなっても気づけない（#694）。wasm 向けに試験込みで clippy をかける。
+      # この job は必須の検査（test）のまとめに入れていない。必須にするかは別に決める。
+      - name: deck-pick の WASM 向け Clippy（試験込み）
+        run: cargo clippy -p deck-pick --all-targets --target wasm32-unknown-unknown --features page --locked -- -D warnings
+      - name: deck-ui の WASM 向け Clippy（試験込み）
+        run: cargo clippy -p deck-ui --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: deck-web の WASM 向け Clippy（試験込み）
+        run: cargo clippy -p deck-web --all-targets --target wasm32-unknown-unknown --locked -- -D warnings
+      - name: deck-web の WASM 向け Clippy（試験込み、画面ごとに分ける split）
+        run: cargo clippy -p deck-web --all-targets --target wasm32-unknown-unknown --features split --locked -- -D warnings

@@ -877,13 +877,16 @@ pub struct SecondReviewSettings {
 impl SecondReviewSettings {
     /// `path`（リポジトリの直下からの道のり）が [`SecondReviewSettings::paths`] に当たるか。
     pub fn matches_path(&self, path: &str) -> bool {
-        self.paths
-            .iter()
-            .any(|entry| match entry.strip_suffix("/**") {
-                Some(dir) => path.starts_with(&format!("{dir}/")),
-                None => path == entry,
-            })
+        path_listed(&self.paths, path)
     }
+}
+
+/// `path` が `paths`（ファイルの道のりか、`/**` で終わるフォルダ）のどれかに当たるか。
+pub(crate) fn path_listed(paths: &[String], path: &str) -> bool {
+    paths.iter().any(|entry| match entry.strip_suffix("/**") {
+        Some(dir) => path.starts_with(&format!("{dir}/")),
+        None => path == entry,
+    })
 }
 
 /// 設定のファイル（`config_path`）の隣の [`SECOND_REVIEW_FILE`] を読む。ファイルがないか `antigravity` が

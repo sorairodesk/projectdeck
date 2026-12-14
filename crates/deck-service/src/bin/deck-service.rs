@@ -32,9 +32,9 @@ use deck_api::HostId;
 use deck_service::{
     ApiToken, ClientAddr, ClientAddressListener, CloudAccess, CommandLauncher, Deps, Devices,
     DiffPlaces, DuetGateway, FileConfig, HARNESS_FEATURE, HostMonitor, MergeQueue,
-    PROXY_V1_FEATURE, Service, Shell, SlackAccess, SystemClock, SystemDeployer, TailscaleIdentity,
-    Workspaces, check_harnesses, cloud_router, examine_config, has_refusal, mcp_router,
-    router_with_web, spawn_background,
+    PROXY_V1_FEATURE, SecondReview, Service, Shell, SlackAccess, SystemClock, SystemDeployer,
+    TailscaleIdentity, Workspaces, check_harnesses, cloud_router, examine_config, has_refusal,
+    mcp_router, router_with_web, spawn_background,
 };
 use deck_sources::{
     ClaudeAgentsSource, ClaudeSessions, GitHubBoards, GitHubIssueWriter, GitHubMergeQueue,
@@ -419,8 +419,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             review_dir.clone(),
             config.default_models().coordinator,
         );
-        // 2人目のレビュー担当（別の会社のモデル、#685）。読むだけで merge は止めない。マージキューにつなぐ
-        // のは #685 の続き（merge の区画）なので、今は組み立てて名前を知らせるだけにする。
+        let mut queue = MergeQueue::new(
+            queue_repos,
+            Arc::new(GitHubMergeQueue::default().with_accounts(gh_accounts.clone())),
+            Arc::new(SystemDeployer),
+            Arc::new(reviewer),
+        );
+        // 2人目のレビュー担当（別の会社のモデル、#685）。1人目が通した PR のうち、決めた区画か
+        // ファイルに触るものを読む。merge を止めるのは再現を付けた「誤り」だけ。
         if let Some(settings) = &second_review {
             let second = AntigravityPrReviewer::new(
                 settings.program.clone(),
@@ -429,18 +435,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_timeout(settings.timeout);
             eprintln!(
-                "deck-service: 別の目のレビュー: {}（区画 {}、ファイル {} 件。マージキューにはまだつないでいない）",
+                "deck-service: 別の目のレビュー: {}（区画 {}、ファイル {} 件）",
                 second.name(),
                 settings.lanes.join("・"),
                 settings.paths.len()
             );
+            queue = queue.with_second_review(SecondReview {
+                reviewer: Arc::new(second),
+                lanes: settings.lanes.clone(),
+                paths: settings.paths.clone(),
+            });
         }
-        service.enable_merge_queue(MergeQueue::new(
-            queue_repos,
-            Arc::new(GitHubMergeQueue::default().with_accounts(gh_accounts.clone())),
-            Arc::new(SystemDeployer),
-            Arc::new(reviewer),
-        ))?;
+        service.enable_merge_queue(queue)?;
     }
     // Slack の読み取り。トークンはファイルの場所だけを curl に渡し、サービスは中身を読まない。
     if let Some(slack) = config.slack.as_ref().filter(|_| !standby) {
