@@ -111,7 +111,7 @@ private struct ReportRow: View {
         if !report.links.isEmpty {
             HStack(spacing: 6) {
                 ForEach(report.links, id: \.number) { link in
-                    Text(linkLabel(link))
+                    Text(Presentation.reportLinkLabel(link, withRepo: false))
                         .font(.caption)
                         .foregroundStyle(Theme.ink2)
                 }
@@ -119,12 +119,6 @@ private struct ReportRow: View {
         }
     }
 
-    private func linkLabel(_ link: ReportLink) -> String {
-        switch link.kind {
-        case .issue: return "#\(link.number)"
-        case .pullRequest: return "PR #\(link.number)"
-        }
-    }
 }
 
 private struct WorkProgressRow: View {
@@ -251,16 +245,8 @@ struct ReportDetailView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text("関連").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink2)
             ForEach(report.links, id: \.number) { link in
-                Text(linkLabel(link)).font(.subheadline)
+                Text(Presentation.reportLinkLabel(link, withRepo: true)).font(.subheadline)
             }
-        }
-    }
-
-    private func linkLabel(_ link: ReportLink) -> String {
-        let repo = "\(link.repo.owner)/\(link.repo.name)"
-        switch link.kind {
-        case .issue: return "\(repo) #\(link.number)"
-        case .pullRequest: return "\(repo) PR #\(link.number)"
         }
     }
 

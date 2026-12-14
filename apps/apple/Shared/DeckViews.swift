@@ -164,7 +164,7 @@ struct DeckView: View {
                         ForEach(project.repos ?? [], id: \.self) { repo in
                             Text("\(repo.owner)/\(repo.name)").font(.caption).foregroundStyle(Theme.ink2)
                         }
-                        Text(counts(project.id, state: state)).font(.caption).foregroundStyle(Theme.ink2)
+                        Text(Presentation.projectCounts(project.id, state: state)).font(.caption).foregroundStyle(Theme.ink2)
                         TagList(project.tags, limit: 6)
                     }
                 }
@@ -182,12 +182,6 @@ struct DeckView: View {
             }
         }
         .plateStyle(.unknown, strength: 0.5)
-    }
-
-    private func counts(_ project: ProjectId, state: DeckState) -> String {
-        [DeckKit.Column.inProgress, .todo, .preview]
-            .map { "\(Presentation.columnTitle($0)) \(state.works(of: project, in: $0).count)" }
-            .joined(separator: "・")
     }
 
     private func consult(_ project: ProjectId, state: DeckState) {
@@ -344,7 +338,7 @@ struct ProjectView: View {
                     .buttonStyle(EntryButtonStyle(kind: .requirements))
                 if let pr = summary.pr, let url = URL(string: pr.url) {
                     Link(destination: url) {
-                        Label(prLabel(pr), systemImage: "arrow.triangle.pull")
+                        Label(Presentation.prLabel(pr), systemImage: "arrow.triangle.pull")
                     }
                     .buttonStyle(EntryButtonStyle(kind: .pr))
                 }
@@ -387,7 +381,7 @@ struct ProjectView: View {
                 .disabled(!model.isOnline)
             }
         }
-        .plateStyle(tone(of: summary.work, state: state))
+        .plateStyle(model.plateTone(of: summary.work, state: state, now: now))
     }
 
     private func startWork(_ work: WorkRef) {
@@ -403,20 +397,6 @@ struct ProjectView: View {
             if let id = await model.startSession(role: .chat, work: work) {
                 open(.session(id))
             }
-        }
-    }
-
-    private func tone(of work: WorkRef, state: DeckState) -> PlateTone {
-        let tones = state.sessions(work: work).map { model.status(of: $0, now: now).badge.plate }
-        return tones.first { $0 != .unknown } ?? .unknown
-    }
-
-    private func prLabel(_ pr: PrRef) -> String {
-        switch pr.state {
-        case .draft: return "Draft #\(pr.number)"
-        case .open: return "PR #\(pr.number)"
-        case .merged: return "マージ済み #\(pr.number)"
-        case .closed: return "閉じた PR #\(pr.number)"
         }
     }
 
