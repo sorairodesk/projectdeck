@@ -61,6 +61,7 @@ mod quote_reply;
 mod reading;
 mod reports;
 mod root;
+mod run_tally;
 mod saver;
 mod search;
 mod search_stats;

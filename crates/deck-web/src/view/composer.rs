@@ -29,10 +29,11 @@ use crate::annotate;
 use crate::browser;
 use crate::composer::{
     self, InsertAt, InsertShape, Inserted, Keystroke, Measured, SEND_SHORTCUTS, can_send,
-    fit_height, is_send_key, parse_px, put_back, sized_by_css,
+    fit_height, is_send_key, kept_on_leave, parse_px, put_back, sized_by_css,
 };
 use crate::draft_store;
 use crate::insert_menu::{self, Markup};
+use crate::outbox::Outbox;
 use crate::quick_reply;
 use crate::view::attach::{AttachBar, Staged, on_dragover, on_drop, on_paste};
 use crate::view::icons::send_icon;
@@ -258,15 +259,27 @@ impl Draft {
         self.text.try_update(|t| *t = put_back(t, back));
     }
 
-    /// 画面を移って欄が片付くときに、まだ送っていない文（順番待ちに残った文）を、書きかけの文の前に
-    /// 置いて下書きとして残す。戻ってきたら欄に戻る。欄が片付く処理（`on_cleanup`）から呼ぶ。
-    pub fn keep_unsent(self, unsent: &str) {
+    /// 画面を移って欄が片付くときに、まだ送っていない文（`outbox` に残った文）を、書きかけの文の前に
+    /// 置いて下書きとして残す（[`crate::composer::kept_on_leave`]）。戻ってきたら欄に戻る。`in_flight`
+    /// なら先頭の文は送っている途中なので残さない。欄が片付く処理（`on_cleanup`）から呼ぶ。
+    pub fn keep_unsent(self, outbox: RwSignal<Outbox>, in_flight: bool) {
         let Some(saved) = self.saved() else {
             return;
         };
         let now = self.text.try_get_untracked().unwrap_or_default();
-        browser::save_draft(saved, put_back(&now, unsent));
+        let Some(kept) = outbox
+            .try_with_untracked(|o| kept_on_leave(&now, o, in_flight))
+            .flatten()
+        else {
+            return;
+        };
+        browser::save_draft(saved, kept);
         browser::flush_drafts();
+    }
+
+    /// 欄の文。自前の `textarea` で書く欄（スレッドの返信の欄）が、下書きの保存だけを使うときに読み書きする。
+    pub fn field(self) -> RwSignal<String> {
+        self.text
     }
 
     /// 文か上げ済みの写真があり、写真を上げている途中でなく、止められていないか（追う）。
