@@ -81,7 +81,7 @@ final class DeckModelTests: XCTestCase {
         defer { running.cancel() }
         try await wait { model.isOnline }
         let items = try XCTUnwrap(model.state?.attention)
-        XCTAssertEqual(items.count, 4)
+        XCTAssertEqual(items.count, 5)
 
         await model.loadConversation("s-csv")
         XCTAssertFalse(model.conversations["s-csv"]?.rows.isEmpty ?? true)
@@ -92,7 +92,7 @@ final class DeckModelTests: XCTestCase {
 
         let answered = await model.answer(items[1], with: .choice(ChoiceAnswer(indexes: [0], edits: nil)))
         XCTAssertTrue(answered)
-        XCTAssertEqual(model.state?.attention.count, 3)
+        XCTAssertEqual(model.state?.attention.count, 4)
         XCTAssertEqual(Presentation.answerSummary(model.resolved[0]), "データのフォルダに置く")
 
         // 見本では送れないことを、失敗として伝える。
