@@ -302,6 +302,10 @@ struct ProjectView: View {
                 Text("#\(String(summary.work.issue))")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Theme.accent(.column(summary.column)))
+                // 提案したエージェント（Muse など）の札。Web の看板と同じく、番号の隣に置く（#464）。
+                if let proposer = state.proposedBy(summary) {
+                    TagView(text: proposer)
+                }
                 if let priority = summary.priority {
                     TagView(text: Presentation.priorityLabel(priority))
                 }
