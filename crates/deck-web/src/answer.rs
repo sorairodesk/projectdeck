@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::base::{ClientError, RetryKey};
 
 pub mod limits;
+pub mod renotified;
 
 /// 1つ選択の肢を押してから送るまで、取り消せる時間（ミリ秒）。
 pub const UNDO_MS: f64 = 4_000.0;
