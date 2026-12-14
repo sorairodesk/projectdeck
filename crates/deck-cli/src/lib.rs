@@ -3,12 +3,14 @@
 //!
 mod args;
 mod attention;
+mod attention_limits;
 mod attention_stats;
 mod base;
 mod board;
 mod completion;
 mod cost;
 mod export;
+mod harness;
 mod hosts;
 mod http;
 mod idea;
@@ -30,12 +32,14 @@ mod track;
 mod weekly;
 
 pub use attention::*;
+pub use attention_limits::*;
 pub use attention_stats::*;
 pub use base::*;
 pub use board::*;
 pub use completion::*;
 pub use cost::*;
 pub use export::*;
+pub use harness::*;
 pub use hosts::*;
 pub use idea::*;
 pub use mcp_calls::*;

@@ -5,8 +5,8 @@
 //! 「件数が少ない」の印を付ける（振り分けの根拠にしない行）。
 
 use deck_api::{
-    Effort, RUN_TALLY_PATH, RUN_TALLY_THIN_RUNS, RunTallyRow, RunTallyTable, Timestamp,
-    percent_encode,
+    Effort, MODEL_SUGGESTION_PATH, ModelSuggestion, RUN_TALLY_PATH, RUN_TALLY_THIN_RUNS,
+    RunTallyRow, RunTallyTable, SuggestedExecutor, Timestamp, percent_encode,
 };
 
 use crate::http::get_json;
@@ -91,6 +91,75 @@ pub fn fetch_run_tally(cmd: &RunTallyCommand, now: Timestamp) -> Result<RunTally
         &cmd.server,
         &run_tally_path(cmd.project.as_deref(), cmd.days, now),
     )
+}
+
+/// 振り分けの提案の道のり（`track model-suggestion`、#247 の④）。
+pub fn model_suggestion_path(kind: &str, project: Option<&str>) -> String {
+    let mut path = format!("{MODEL_SUGGESTION_PATH}?kind={}", percent_encode(kind));
+    if let Some(project) = project {
+        path.push_str(&format!("&project={}", percent_encode(project)));
+    }
+    path
+}
+
+pub fn fetch_model_suggestion(
+    cmd: &crate::ModelSuggestionCommand,
+) -> Result<ModelSuggestion, CliError> {
+    get_json(
+        &cmd.server,
+        &model_suggestion_path(&cmd.kind, cmd.project.as_deref()),
+    )
+}
+
+/// 提案の実行役1つの行。名前は実績表と同じ並び（実行役・モデル・推論の強さ）で、根拠は件数と費用の
+/// 中央値。割合は実績表と同じく出さない。
+fn suggested_line(label: &str, executor: &SuggestedExecutor) -> String {
+    let name: Vec<&str> = [
+        executor.executor.as_deref(),
+        Some(executor.model.as_str()),
+        executor.effort.map(Effort::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!(
+        "{label}：{}（{} 件中 {} 件採用・費用の中央値 {}）",
+        name.join("・"),
+        executor.runs,
+        executor.adopted,
+        usd(executor.median_cost_micro_usd)
+    )
+}
+
+/// 振り分けの提案の行。見出し、おすすめ、試す候補、サービスの根拠の文。
+pub fn model_suggestion_lines(suggestion: &ModelSuggestion) -> Vec<String> {
+    let scope = suggestion
+        .project
+        .as_ref()
+        .map_or("全部の企画の".to_string(), |p| {
+            format!("企画 {} の", p.0)
+        });
+    let mut lines = vec![format!(
+        "振り分けの提案（種類 {}・{scope}実績から）",
+        suggestion.kind
+    )];
+    match &suggestion.pick {
+        Some(pick) => lines.push(suggested_line("おすすめ", pick)),
+        None => lines.push("おすすめ：なし（理由は根拠の行）".into()),
+    }
+    if let Some(explore) = &suggestion.explore {
+        lines.push(suggested_line("試す候補", explore));
+    }
+    if !suggestion.note.trim().is_empty() {
+        lines.push(format!("根拠：{}", suggestion.note.trim()));
+    }
+    if !suggestion.recording {
+        lines.push(
+            "読めない台帳のファイルがあり、記録を止めている。新しい実績は数に入っていない。".into(),
+        );
+    }
+    lines.push("目安で、Deck はこれでモデルを変えない（Track・企画の設定のモデルが先）。".into());
+    lines
 }
 
 /// 実行役の名前（「implementer・sonnet・high」）。分からなければ「起動の記録なし」。
@@ -274,5 +343,75 @@ mod tests {
         assert_eq!(lines[0], "実績表（全期間）");
         assert!(lines[2].contains("記録を止めている"));
         assert_eq!(lines.last().unwrap(), "まだ実績がない");
+    }
+
+    fn suggested(model: &str, runs: u32, adopted: u32) -> SuggestedExecutor {
+        SuggestedExecutor {
+            executor: Some("implementer".into()),
+            model: model.into(),
+            effort: Some(Effort::High),
+            runs,
+            adopted,
+            adoption_permille: 700,
+            low_permille: 500,
+            high_permille: 850,
+            median_cost_micro_usd: 420_000,
+            evidence: String::new(),
+        }
+    }
+
+    #[test]
+    fn model_suggestion_path_carries_kind_and_project() {
+        assert_eq!(
+            model_suggestion_path("implement", None),
+            "/v2/model-suggestion?kind=implement"
+        );
+        assert_eq!(
+            model_suggestion_path("docs", Some("a b")),
+            "/v2/model-suggestion?kind=docs&project=a%20b"
+        );
+    }
+
+    #[test]
+    fn model_suggestion_lines_give_pick_explore_and_basis() {
+        let suggestion = ModelSuggestion {
+            kind: "implement".into(),
+            project: Some(deck_api::ProjectId("deck".into())),
+            recording: true,
+            pick: Some(suggested("sonnet", 12, 9)),
+            explore: Some(SuggestedExecutor {
+                executor: None,
+                effort: None,
+                ..suggested("opus", 6, 5)
+            }),
+            note: "sonnet が 12 件中 9 件採用".into(),
+        };
+        assert_eq!(
+            model_suggestion_lines(&suggestion),
+            [
+                "振り分けの提案（種類 implement・企画 deck の実績から）",
+                "おすすめ：implementer・sonnet・high（12 件中 9 件採用・費用の中央値 $0.42）",
+                "試す候補：opus（6 件中 5 件採用・費用の中央値 $0.42）",
+                "根拠：sonnet が 12 件中 9 件採用",
+                "目安で、Deck はこれでモデルを変えない（Track・企画の設定のモデルが先）。",
+            ]
+        );
+        let none = ModelSuggestion {
+            project: None,
+            recording: false,
+            pick: None,
+            explore: None,
+            note: "5 件以上の実行役がない".into(),
+            ..suggestion
+        };
+        assert_eq!(
+            model_suggestion_lines(&none)[..4],
+            [
+                "振り分けの提案（種類 implement・全部の企画の実績から）",
+                "おすすめ：なし（理由は根拠の行）",
+                "根拠：5 件以上の実行役がない",
+                "読めない台帳のファイルがあり、記録を止めている。新しい実績は数に入っていない。",
+            ]
+        );
     }
 }

@@ -1,0 +1,39 @@
+{
+  "$defs": {
+    "IdempotencyKey": {
+      "description": "再送で二重に処理しないための鍵。クライアントが送信ごとに作る（UUID など）。",
+      "type": "string"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "企画のアカウントを選ぶ（`POST /v2/project-claude-account`）。`account` も `default_login` も\n省くと、画面の選択を外してファイルの対応に戻す。",
+  "properties": {
+    "account": {
+      "description": "選ぶアカウントの名前（[`ClaudeAccountsResponse::accounts`] にあるもの）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "default_login": {
+      "description": "既定のログインで動かす（ファイルに書いた対応も使わない）。`account` とは一緒に送らない。",
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "$ref": "#/$defs/IdempotencyKey"
+    },
+    "project": {
+      "$ref": "#/$defs/ProjectId"
+    }
+  },
+  "required": [
+    "project",
+    "idempotency_key"
+  ],
+  "title": "SetProjectClaudeAccountRequest",
+  "type": "object"
+}

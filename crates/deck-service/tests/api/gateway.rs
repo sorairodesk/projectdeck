@@ -751,3 +751,48 @@ async fn a_refused_or_expired_connect_returns_no_code() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert!(!response.headers().contains_key(header::LOCATION));
 }
+
+/// ログインを確かめず、いつも使えると答える（窓口の守りは確かめの結果を見ない）。
+struct AlwaysReady;
+
+impl deck_agent::LoginCheck for AlwaysReady {
+    fn check(
+        &self,
+        _remote: Option<&RemoteHost>,
+        _account: &deck_agent::ClaudeAccount,
+    ) -> deck_agent::LoginState {
+        deck_agent::LoginState::Ready
+    }
+}
+
+/// 企画 `p` の作業セッションを1つ起こし、claude-accounts.json の企画の欄が `projects` の Deck で
+/// read_session を呼ぶ。
+async fn read_with_accounts(projects: &str) -> (bool, serde_json::Value) {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let muse = agent_token(&h, "muse").await;
+    let work = h.start(SessionRole::Work, "w1").await.session.id;
+    bind_work(&h, &work, 1, "b1").await;
+    let text = format!(
+        r#"{{"accounts": {{"lab": {{"config_dir": "~/.claude-lab"}}}}, "projects": {projects}}}"#
+    );
+    let accounts = deck_service::ClaudeAccounts::read(&text, &["server"], &["p", "q"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, std::sync::Arc::new(AlwaysReady))
+        .unwrap();
+    let arguments = serde_json::json!({ "session": work.0 });
+    gateway_tool(&app, &muse, "read_session", arguments).await
+}
+
+/// 既定でない Claude のアカウントを使う企画のセッションは、窓口から読ませない（#646）。
+#[tokio::test]
+async fn read_session_refuses_projects_on_another_claude_account() {
+    // ほかの企画だけがアカウントを使うなら、今までどおり読める。
+    let (is_error, page) = read_with_accounts(r#"{"q": "lab"}"#).await;
+    assert!(!is_error, "{page}");
+    // この企画がアカウントを使うなら、理由を返して断る。
+    let (is_error, refused) = read_with_accounts(r#"{"p": "lab"}"#).await;
+    let text = refused.to_string();
+    assert!(is_error && text.contains("アカウント lab"), "{text}");
+}

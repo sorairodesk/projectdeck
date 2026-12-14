@@ -172,6 +172,7 @@ struct ConversationView: View {
         let placeholder = session.state == .waitingPermission ? "確認のあとに送る内容を入力" : "指示を入力"
         return VStack(alignment: .leading, spacing: 4) {
             Divider()
+            OutboxNotice(target: outboxTarget, draft: $draft)
             if session.state == .working {
                 Text("作業中に送ると、今のターンのあとに処理します").font(.caption).foregroundStyle(Theme.ink2)
             }
@@ -216,9 +217,7 @@ struct ConversationView: View {
                         .labelStyle(.iconOnly)
                         .font(.title)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(
-                            sending || !model.isOnline
-                                || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .buttonStyle(.borderless)
                 .padding(.horizontal, 12)
@@ -241,9 +240,7 @@ struct ConversationView: View {
                         .labelStyle(.iconOnly)
                         .font(.title)
                         .keyboardShortcut(.return, modifiers: .command)
-                        .disabled(
-                            sending || !model.isOnline
-                                || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 .buttonStyle(.borderless)
                 .padding(.horizontal, 12)
@@ -252,19 +249,25 @@ struct ConversationView: View {
         .padding(.bottom, 8)
     }
 
+    /// この会話の送り先。bot のセッションへは coordinator 経由で送る（ウェイクアップとセッション切り替えを処理する）。
+    private var outboxTarget: OutboxTarget {
+        model.coordinatorSessions[sessionID].map(OutboxTarget.coordinator) ?? .session(sessionID)
+    }
+
     private func send() {
         let text = draft
         sending = true
         Task {
-            // dot のセッションへは coordinator 経由で送る（ウェイクアップとセッション切り替えを処理する）。
-            let success: Bool
-            if let coordinatorId = model.coordinatorSessions[sessionID] {
-                success = await model.sendToCoordinator(coordinatorId, text: text) != nil
-            } else {
-                success = await model.send(text, to: sessionID)
+            // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
+            // 断られた文も理由と一緒に送り待ちに残るので、送る欄はどの場合も空にする。
+            switch outboxTarget {
+            case .coordinator(let coordinatorId):
+                _ = await model.sendToCoordinator(coordinatorId, text: text)
+            default:
+                _ = await model.send(text, to: sessionID)
             }
             // 送信を待つ間に書き足した下書きは消さない。
-            if success, draft == text { draft = "" }
+            if draft == text { draft = "" }
             sending = false
         }
     }

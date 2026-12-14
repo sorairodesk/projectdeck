@@ -1863,6 +1863,44 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 企画のアカウントをどこで決めたか。
+public enum ClaudeAccountSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 画面か API で選んだ。
+	case screen
+	/// `claude-accounts.json` の `projects` に書いた。
+	case file
+}
+
+/// 企画の今のアカウント。
+public struct ProjectClaudeAccount: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// アカウントの名前。省くと、その端末の既定のログイン（画面で「既定のログイン」を選んだ）。
+	public let account: String?
+	public let source: ClaudeAccountSource
+
+	public init(project: ProjectId, account: String?, source: ClaudeAccountSource) {
+		self.project = project
+		self.account = account
+		self.source = source
+	}
+}
+
+/// 選べるアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、`POST /v2/project-claude-account`
+/// の応答）。フォルダの道のりは返さない。
+public struct ClaudeAccountsResponse: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前（名前の順）。ファイルがなければ空。
+	public let accounts: [String]
+	/// 企画ごとの今の選択（企画の ID の順）。画面で選んだか、ファイルに書いた企画だけ。ない企画は既定の
+	/// ログインで動く。選んだアカウントが今のファイルになくても残す（その企画の作業は始めずに判断待ち
+	/// にする）。
+	public let selected: [ProjectClaudeAccount]
+
+	public init(accounts: [String], selected: [ProjectClaudeAccount]) {
+		self.accounts = accounts
+		self.selected = selected
+	}
+}
+
 /// トークンの内訳。
 public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
 	public let input: Int64
@@ -4355,8 +4393,16 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 	/// 端末で動かすセッションと、読めなかった起動と、この欄を足す前の版の記録は持たない（そのときの版は
 	/// `AgentSession::cli_version` にあることがある）。
 	public let cli_version: String?
+	/// 作業セッションを起こした Claude のアカウントの名前（#646、docs/claude-accounts.md）。フォルダの
+	/// 道のりは持たない。その端末の既定のログインで起こしたときと、この欄を足す前の版の記録は持たない。
+	/// 再開と fork は、最後の記録のこの名前で起こす。
+	public let claude_account: String?
+	/// 作業セッションを、アカウントを使わずその端末の既定のログインで起こした（#646）。名前を残す前の版の
+	/// 記録（`false` で `claude_account` もない）と分けるための印。再開と fork は、企画のアカウントが
+	/// 後で変わっても既定のログインで起こす（会話の記録は既定のフォルダにあるため）。
+	public let claude_default_login: Bool?
 
-	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?) {
+	public init(executor: String, model: String?, effort: Effort?, permission_mode: String?, settings_hash: String, at: Date, model_source: ModelSource?, cli_version: String?, claude_account: String?, claude_default_login: Bool?) {
 		self.executor = executor
 		self.model = model
 		self.effort = effort
@@ -4365,6 +4411,8 @@ public struct LaunchStamp: Codable, Sendable, Equatable, Hashable {
 		self.at = at
 		self.model_source = model_source
 		self.cli_version = cli_version
+		self.claude_account = claude_account
+		self.claude_default_login = claude_default_login
 	}
 }
 
@@ -6159,6 +6207,24 @@ public struct SetProjectActiveRequest: Codable, Sendable, Equatable, Hashable {
 
 	public init(active: Bool) {
 		self.active = active
+	}
+}
+
+/// 企画のアカウントを選ぶ（`POST /v2/project-claude-account`）。`account` も `default_login` も
+/// 省くと、画面の選択を外してファイルの対応に戻す。
+public struct SetProjectClaudeAccountRequest: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// 選ぶアカウントの名前（[`ClaudeAccountsResponse::accounts`] にあるもの）。
+	public let account: String?
+	/// 既定のログインで動かす（ファイルに書いた対応も使わない）。`account` とは一緒に送らない。
+	public let default_login: Bool?
+	public let idempotency_key: IdempotencyKey
+
+	public init(project: ProjectId, account: String?, default_login: Bool?, idempotency_key: IdempotencyKey) {
+		self.project = project
+		self.account = account
+		self.default_login = default_login
+		self.idempotency_key = idempotency_key
 	}
 }
 

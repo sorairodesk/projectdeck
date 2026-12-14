@@ -216,6 +216,16 @@
   },
   {
     "method": "GET",
+    "name": "get_claude_accounts",
+    "path": "/v2/claude-accounts"
+  },
+  {
+    "method": "POST",
+    "name": "set_project_claude_account",
+    "path": "/v2/project-claude-account"
+  },
+  {
+    "method": "GET",
     "name": "get_notification_settings",
     "path": "/v2/notification-settings"
   },

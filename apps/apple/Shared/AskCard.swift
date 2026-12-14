@@ -13,15 +13,21 @@ struct AskCard: View {
                 .foregroundStyle(Theme.amber)
             MarkdownBody(content: item.ask)
             ReversalSummary(plan: item.reversal)
+            // 直近に答えた似た問いがあれば、食い違いに気づけるよう答える前に見せる（#711）。
+            EarlierAnswersNote(item: item)
             if item.kind == .permission, let request = item.permission {
                 PermissionBody(item: item, request: request)
             } else {
                 QuestionBody(item: item)
             }
+            // 似た判断待ちがほかにあれば添え、同じ答えを送る切り替えを出す（#711）。
+            MergeNoteView(item: item)
             // つながらなくても答えられる。送れなかった答えは未送信として待ち、つながったら送る（#219②）。
             QueuedAnswerLine(item: item)
         }
         .plateStyle(.waiting)
+        // 前の答えの注意（#711）のために、閉じた判断待ちを読む。1分以内に読んでいれば読まない。
+        .task(id: item.id) { await model.loadResolved() }
     }
 }
 
