@@ -93,6 +93,7 @@ fn build(works: Vec<WorkSummary>, github_projects_write: bool) -> Harness {
         store: Box::new(MemoryStore::default()),
         runtime: Box::new(FakeAgentRuntime::default()),
         drafter: Arc::new(FakeIdeaDrafter::default()),
+        picker: Arc::new(deck_agent::FakeWeeklyPicker::default()),
         work_source: Arc::new(CountedWorks(work_source, work_fetches.clone())),
         agent_source: Arc::new(FakeAgentSource::default()),
         transcripts: Arc::new(TranscriptReader::for_home(home.path())),

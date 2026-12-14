@@ -410,6 +410,7 @@ pub struct Harness {
     pub home: tempfile::TempDir,
     pub media: FakeMedia,
     pub drafter: FakeIdeaDrafter,
+    pub picker: deck_agent::FakeWeeklyPicker,
 }
 
 /// Idea の書き込み先の偽の GitHub。作った Issue を覚える。
@@ -648,6 +649,7 @@ pub fn harness_with_models(
     );
     let github = TestGitHub::default();
     let drafter = FakeIdeaDrafter::default();
+    let picker = deck_agent::FakeWeeklyPicker::default();
     let process: Box<dyn AgentRuntime> = match idle_stop_secs {
         None => Box::new(runtime.clone()),
         Some(secs) => {
@@ -693,6 +695,7 @@ pub fn harness_with_models(
             ideas: IdeaStore::new(home.path().join("ideas")),
             issues: github.writer(),
             drafter: Arc::new(drafter.clone()),
+            picker: Arc::new(picker.clone()),
             reports_dir: home.path().join("reports"),
             reports_limit_bytes: 1 << 30,
             media_runner: Arc::new(media.clone()),
@@ -721,6 +724,7 @@ pub fn harness_with_models(
         home,
         media,
         drafter,
+        picker,
     }
 }
 
