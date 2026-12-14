@@ -4351,6 +4351,56 @@ public struct McpCallQuery: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 良くなる向き。
+public enum MetricDirection: String, Codable, Sendable, Equatable, Hashable {
+	/// 大きいほど良い（当たりの割合、処理の速さ）。
+	case higherIsBetter = "higher_is_better"
+	/// 小さいほど良い（応答の時間、大きさ、失敗の数）。
+	case lowerIsBetter = "lower_is_better"
+}
+
+/// 採る条件。
+public enum AcceptRule: String, Codable, Sendable, Equatable, Hashable {
+	/// 基準よりノイズの幅を超えて良い。
+	case beatsBaseline = "beats_baseline"
+	/// 目標に届いている。
+	case reachesTarget = "reaches_target"
+	/// 基準よりノイズの幅を超えて良く、目標にも届いている。
+	case both
+}
+
+/// 計測の契約。候補を試す前に決め、試している間は変えない。
+public struct MeasurementContract: Codable, Sendable, Equatable, Hashable {
+	/// 測るもの（単位を含む。例「p95 の応答時間（ms）」）。
+	public let metric: String
+	public let direction: MetricDirection
+	/// 今の値（候補を試す前に、同じやり方で測ったもの）。
+	public let baseline: Double
+	/// 目標の値。
+	public let target: Double
+	/// これ以下の差は誤差とみなす幅（0 以上、`metric` と同じ単位）。
+	public let noise_floor: Double
+	/// 1つの候補を何回（seed を変えて）測るか。判定には平均を使う。
+	public let seeds: UInt32
+	/// 取り置きのデータ（候補を作るときに見せない、確かめだけに使うもの）の説明。
+	public let held_out: String?
+	/// してはいけないこと（計測の仕掛けやベンチマークを書き換える、など）。
+	public let forbidden: [String]?
+	public let rule: AcceptRule
+
+	public init(metric: String, direction: MetricDirection, baseline: Double, target: Double, noise_floor: Double, seeds: UInt32, held_out: String?, forbidden: [String]?, rule: AcceptRule) {
+		self.metric = metric
+		self.direction = direction
+		self.baseline = baseline
+		self.target = target
+		self.noise_floor = noise_floor
+		self.seeds = seeds
+		self.held_out = held_out
+		self.forbidden = forbidden
+		self.rule = rule
+	}
+}
+
 /// マージキューの1件の状態。
 public enum MergeQueueState: String, Codable, Sendable, Equatable, Hashable {
 	/// キューで順番と CI を待っている。develop を取り込んでいる途中も含む。
@@ -6693,6 +6743,36 @@ public struct WorkDetailQuery: Codable, Sendable, Equatable, Hashable {
 	public init(detail: Detail?) {
 		self.detail = detail
 	}
+}
+
+/// 契約で欠けている・おかしいもの。
+public enum MeasurementGap: String, Codable, Sendable, Equatable, Hashable {
+	/// 測るものの名前がない、または長すぎる。
+	case metric
+	/// 基準・目標・ノイズの幅のどれかが有限の数でない。
+	case notFinite = "not_finite"
+	/// ノイズの幅が負。
+	case negativeNoise = "negative_noise"
+	/// 目標が基準より良い向きにない（目標まで動いても良くならない）。
+	case targetNotBetter = "target_not_better"
+	/// 目標と基準の差がノイズの幅以下で、誤差と見分けられない。
+	case targetWithinNoise = "target_within_noise"
+	/// seed の数が 0 か、上限を超える。
+	case seeds
+	/// 取り置きのデータの説明がない。
+	case heldOut = "held_out"
+	/// 禁止事項が多すぎるか、空の・長すぎる項目がある。
+	case forbidden
+}
+
+/// 判定の結果。
+public enum MeasurementVerdict: String, Codable, Sendable, Equatable, Hashable {
+	/// 判定の式を満たした。
+	case accept
+	/// 判定の式を満たさない。人に聞かずに捨ててよい。
+	case reject
+	/// 式では決められない（測った回数が契約と違う、値が有限でない、契約が欠けている）。人が決める。
+	case exception
 }
 
 /// 戻し方の添え物で欠けている・おかしいもの。
