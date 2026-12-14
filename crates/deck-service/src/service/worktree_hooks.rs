@@ -10,12 +10,16 @@
 //! 判断待ちの ID は `worktree-hook:<セッションの ID>:<中身のハッシュ>` にする。答えたときは、セッションの
 //! フォルダで中身をもう一度読み、ハッシュが同じときだけ承認する（聞いたあとに書き換えられた中身を
 //! 承認しない）。
+//!
+//! `preview`（作っているアプリの dev server、#102）も同じ問いで承認を聞き、[`Service::start_preview`] は
+//! 承認した中身だけを動かす（`workspace/preview.rs`）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::workspace::hooks::{self, Declared, Event};
+use crate::workspace::preview;
 
 use super::*;
 
@@ -89,6 +93,7 @@ fn ask_text(worktree: &Path, declared: &Declared) -> String {
                 "作業用のセッションの git commit の前（失敗したらコミットを止める）"
             }
             Event::PostCommit => "作業用のセッションの git commit の後",
+            Event::Preview => "プレビューを開いたとき（止めるまで動かす。PORT を渡す）",
         };
         lines.push(format!("{}（{when}）:", event.name()));
         for command in commands {
@@ -121,10 +126,15 @@ fn ask_text(worktree: &Path, declared: &Declared) -> String {
     } else {
         ""
     };
+    let preview = if declared.hooks.preview.is_some() {
+        "preview は、プレビューを開いたときに動かし、だれも見なくなったら止めます。"
+    } else {
+        ""
+    };
     format!(
         "worktree {} の {} に、Deck が動かすコマンドが書いてあります。\n{}\n\
-         承認すると、この clone で同じ中身のフックを動かしてよいと記録します。{now}{commit}結果は \
-         worktree の git フォルダの {} に残ります。中身が変わったら、もう一度聞きます。",
+         承認すると、この clone で同じ中身のフックを動かしてよいと記録します。{now}{commit}{preview}\
+         結果は worktree の git フォルダの {} に残ります。中身が変わったら、もう一度聞きます。",
         worktree.display(),
         hooks::HOOKS_FILE,
         lines.join("\n"),
@@ -166,7 +176,8 @@ impl Service {
             }
             return;
         }
-        if setup.is_none() && !declared.hooks.has_commit_hooks() {
+        if setup.is_none() && !declared.hooks.has_commit_hooks() && declared.hooks.preview.is_none()
+        {
             return;
         }
         if let Err(error) = self.ask_hook_approval(session, worktree, &declared) {
@@ -263,6 +274,25 @@ impl Service {
                 worktree.display()
             ),
         }
+    }
+}
+
+// 画面と api（#102 の次の段）から呼ぶ。それまでは試験だけが使う。
+#[cfg_attr(not(test), allow(dead_code))]
+impl Service {
+    /// 作業用の worktree `worktree` で、承認された `preview` の dev server を始める（[`preview`]。もう
+    /// 動いていれば今のもの）。出力は Deck のデータのフォルダに残す。画面と api は次の段（#102）。
+    pub(crate) fn start_preview(&self, worktree: &Path) -> Result<preview::Status, String> {
+        preview::start(
+            worktree,
+            self.mcp_calls.data_dir(),
+            preview::Limits::default(),
+        )
+    }
+
+    /// `worktree` のプレビューを止める（終わるまで待つ）。止めたものがあれば `true`。
+    pub(crate) fn stop_preview(&self, worktree: &Path) -> bool {
+        preview::stop(worktree)
     }
 }
 
@@ -424,5 +454,41 @@ mod tests {
         assert!(asks[0].ask.contains("echo two"));
         let text = std::fs::read_to_string(&shim).unwrap();
         assert!(text.contains("echo one") && !text.contains("echo two"));
+    }
+
+    /// preview だけの中身も承認を聞き、承認するまでプレビューは始めない。承認したら始められる。
+    #[test]
+    fn preview_waits_for_the_approval() {
+        use crate::workspace::preview::tests::{FAKE_SERVER, free_port, set_slot, wait_until};
+        let home = tempfile::tempdir().unwrap();
+        let places = tempfile::tempdir().unwrap();
+        let repo = places.path().join("repo");
+        std::fs::create_dir_all(repo.join(".deck")).unwrap();
+        git(&repo, &["init", "-q"]);
+        set_slot(&repo, free_port());
+        std::fs::write(repo.join(hooks::HOOKS_FILE), FAKE_SERVER).unwrap();
+        let service = service(home.path());
+        let session = work_session(&service, &repo);
+
+        service.start_worktree_setup(&session, &repo);
+        let asks = hook_asks(&service);
+        assert_eq!(asks.len(), 1);
+        assert!(
+            asks[0].ask.contains("preview（プレビューを開いたとき"),
+            "{}",
+            asks[0].ask
+        );
+        assert!(asks[0].ask.contains("http.server"));
+        let error = service.start_preview(&repo).unwrap_err();
+        assert!(error.contains("承認されていない"), "{error}");
+
+        approve_answer(&service, &asks[0].id, "k1");
+        let started = service.start_preview(&repo).unwrap();
+        assert!(wait_until(
+            || preview::status(&repo).is_some_and(|status| status.state == preview::State::Ready)
+        ));
+        assert!(started.log.exists());
+        assert!(service.stop_preview(&repo));
+        assert!(!service.stop_preview(&repo));
     }
 }
