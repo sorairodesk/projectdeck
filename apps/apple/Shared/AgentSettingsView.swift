@@ -62,7 +62,7 @@ struct AgentSettingsView: View {
     // MARK: - セッションの設定（実際のモデル・推論を表示）
 
     private func sessionsSection(_ state: DeckState) -> some View {
-        let sessions = state.sessions.filter { $0.model != nil || $0.effort != nil }
+        let sessions = state.sessionsWithAgentSettings
         return Group {
             if !sessions.isEmpty {
                 Section("セッションの実際の設定") {
@@ -87,7 +87,7 @@ private struct RoleDefaultRow: View {
             HStack(spacing: 12) {
                 Text(roleDefault.model).font(.caption.monospaced()).foregroundStyle(Theme.ink2)
                 if let effort = roleDefault.effort {
-                    Text(effortLabel(effort)).font(.caption).foregroundStyle(Theme.ink2)
+                    Text(Presentation.effortLabel(effort)).font(.caption).foregroundStyle(Theme.ink2)
                 } else {
                     Text("推論の強さ：既定").font(.caption).foregroundStyle(Theme.ink2)
                 }
@@ -128,7 +128,7 @@ private struct ProjectSettingsRow: View {
             Picker("推論の強さ", selection: $selectedEffort) {
                 Text(inheritedEffortLabel).tag(Effort?.none)
                 ForEach(Effort.allCases, id: \.self) { e in
-                    Text(effortLabel(e)).tag(Effort?.some(e))
+                    Text(Presentation.effortLabel(e)).tag(Effort?.some(e))
                 }
             }
             .pickerStyle(.menu)
@@ -148,7 +148,7 @@ private struct ProjectSettingsRow: View {
     }
 
     private var inheritedEffortLabel: String {
-        if let e = roleDefault?.effort { return "継承 (\(effortLabel(e)))" }
+        if let e = roleDefault?.effort { return "継承 (\(Presentation.effortLabel(e)))" }
         return "継承 (既定)"
     }
 
@@ -175,7 +175,7 @@ private struct SessionModelRow: View {
                     Text(m).font(.caption.monospaced()).foregroundStyle(Theme.ink2)
                 }
                 if let e = session.effort {
-                    Text(effortLabel(e)).font(.caption).foregroundStyle(Theme.ink2)
+                    Text(Presentation.effortLabel(e)).font(.caption).foregroundStyle(Theme.ink2)
                 }
             }
         }
@@ -191,16 +191,6 @@ private let knownModels: [String] = [
     "claude-haiku-4-5-20251001",
     "claude-fable-5",
 ]
-
-private func effortLabel(_ effort: Effort) -> String {
-    switch effort {
-    case .low: return "low"
-    case .medium: return "medium"
-    case .high: return "high"
-    case .xhigh: return "xhigh"
-    case .max: return "max"
-    }
-}
 
 extension Effort: CaseIterable {
     public static var allCases: [Effort] { [.low, .medium, .high, .xhigh, .max] }
