@@ -4,6 +4,7 @@ mod agent_config;
 mod attachments;
 mod attention;
 mod auth;
+mod calibration;
 mod cloud;
 mod common;
 mod devices;
