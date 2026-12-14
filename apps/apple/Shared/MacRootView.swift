@@ -162,8 +162,10 @@ import SwiftUI
                         Button("開く") { open(.attention(item.id)) }
                     }
                     // 戻せない判断は、開いて戻し方を見てから答える（#268）。
+                    // 戻し方がなく選んで進められないもの（#668）も、開いて取り下げて聞き直す。
                     if let recommended = item.recommended,
-                        !ReversalPresentation.isIrreversible(item.reversal, now: now)
+                        !ReversalPresentation.isIrreversible(item.reversal, now: now),
+                        !model.choicesBlocked(item)
                     {
                         Button("推奨で回答") {
                             Task { await model.answer(item, with: .choice(ChoiceAnswer(indexes: [recommended], edits: nil))) }
