@@ -960,6 +960,208 @@ pub fn parse_second_review(text: &str) -> Result<Option<SecondReviewSettings>, S
     }))
 }
 
+/// 企画ごとの Claude のアカウント（#646）を書くファイル。設定のファイルと同じフォルダに置く。
+///
+/// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。
+/// 中身は `{"accounts": {"lab": {"config_dir": "~/.claude-lab", "devices": {"gpu": "/home/u/.claude-lab"}}},
+/// "projects": {"basketstar": "lab"}}`。書いていない企画は今までどおり、サービスの環境の Claude で動く。
+pub const CLAUDE_ACCOUNTS_FILE: &str = "claude-accounts.json";
+
+/// [`CLAUDE_ACCOUNTS_FILE`] の中身。
+#[derive(Debug, Default, Deserialize)]
+struct ClaudeAccountsFile {
+    #[serde(default)]
+    accounts: BTreeMap<String, ClaudeAccountEntry>,
+    /// 企画の ID → アカウントの名前。
+    #[serde(default)]
+    projects: BTreeMap<String, String>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// `accounts` の1つ。
+#[derive(Debug, Default, Deserialize)]
+struct ClaudeAccountEntry {
+    /// サービスの PC と、`devices` に書いていない端末で使う `CLAUDE_CONFIG_DIR`。絶対パスか `~/…`。
+    #[serde(default)]
+    config_dir: Option<String>,
+    /// 端末の ID（設定の `host_id` か `devices` の `id`）→ その端末で使う `CLAUDE_CONFIG_DIR`。
+    #[serde(default)]
+    devices: BTreeMap<String, String>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// アカウントの名前に使える文字（英数字と `-` `_`、32文字まで）。判断待ちの ID に `:` で区切って入れる。
+fn check_account_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 32
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "アカウントの名前は英数字と - _ だけで、32文字までにする: {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// 1つのアカウントのフォルダ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AccountDirs {
+    default: Option<String>,
+    devices: BTreeMap<HostId, String>,
+}
+
+/// 読んで確かめた、企画ごとの Claude のアカウント。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeAccounts {
+    accounts: BTreeMap<String, AccountDirs>,
+    projects: BTreeMap<ProjectId, String>,
+    /// 読み飛ばした欄の名前（起動のときに知らせる）。
+    pub ignored: Vec<String>,
+}
+
+impl ClaudeAccounts {
+    /// どの企画にもアカウントを書いていない（今までどおり）。
+    pub fn is_empty(&self) -> bool {
+        self.projects.is_empty()
+    }
+
+    /// 企画に書いたアカウントの名前。書いていなければ `None`（サービスの環境の Claude で動く）。
+    pub fn account_of(&self, project: &ProjectId) -> Option<&str> {
+        self.projects.get(project).map(String::as_str)
+    }
+
+    /// 企画のアカウントを、`host` で使うフォルダで解く。企画に書いていなければ `None`。書いてあるのに
+    /// その端末のフォルダがなければ `Some(Err(理由))`（既定のアカウントには回さない）。
+    pub fn for_project(
+        &self,
+        project: &ProjectId,
+        host: &HostId,
+    ) -> Option<Result<deck_agent::ClaudeAccount, String>> {
+        let name = self.projects.get(project)?;
+        let dirs = self.accounts.get(name)?;
+        let dir = dirs.devices.get(host).or(dirs.default.as_ref());
+        Some(match dir {
+            Some(dir) => Ok(deck_agent::ClaudeAccount {
+                name: name.clone(),
+                config_dir: dir.clone(),
+            }),
+            None => Err(format!(
+                "アカウント {name} に端末 {} で使うフォルダを書いていない（config_dir か devices.{}）",
+                host.0, host.0
+            )),
+        })
+    }
+}
+
+/// 設定のファイル（`config_path`）の隣の [`CLAUDE_ACCOUNTS_FILE`] を読み、`config` の企画と端末と
+/// 突き合わせる。ファイルがなければ空（今までどおり）。
+pub fn load_claude_accounts(
+    config_path: &Path,
+    config: &FileConfig,
+) -> Result<ClaudeAccounts, String> {
+    // 設定のファイルの隣（data_dir ではない）。
+    let path = config_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(CLAUDE_ACCOUNTS_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ClaudeAccounts::default());
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    parse_claude_accounts(&text, config).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// [`CLAUDE_ACCOUNTS_FILE`] の中身を読んで確かめる。知らないアカウントを指す企画、設定にない企画・
+/// 端末、使えないフォルダは誤りにする（黙って既定のアカウントで動かさない）。
+pub fn parse_claude_accounts(text: &str, config: &FileConfig) -> Result<ClaudeAccounts, String> {
+    let hosts: Vec<&str> = std::iter::once(config.host_id.as_str())
+        .chain(config.devices.iter().map(|d| d.id.as_str()))
+        .collect();
+    let projects: Vec<&str> = config.projects.iter().map(|p| p.id.0.as_str()).collect();
+    ClaudeAccounts::read(text, &hosts, &projects)
+}
+
+impl ClaudeAccounts {
+    /// [`CLAUDE_ACCOUNTS_FILE`] の中身を、知っている端末（`hosts`）と企画（`projects`）と突き合わせて読む。
+    pub fn read(text: &str, hosts: &[&str], projects: &[&str]) -> Result<Self, String> {
+        read_claude_accounts(text, hosts, projects)
+    }
+}
+
+fn read_claude_accounts(
+    text: &str,
+    hosts: &[&str],
+    known_projects: &[&str],
+) -> Result<ClaudeAccounts, String> {
+    let file: ClaudeAccountsFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut ignored: Vec<String> = file.unknown.into_keys().collect();
+    let mut accounts = BTreeMap::new();
+    for (name, entry) in file.accounts {
+        check_account_name(&name)?;
+        ignored.extend(
+            entry
+                .unknown
+                .into_keys()
+                .map(|key| format!("accounts.{name}.{key}")),
+        );
+        let check = |dir: &str, place: &str| {
+            deck_agent::ClaudeAccount::check_dir(dir)
+                .map_err(|reason| format!("アカウント {name} の {place}: {reason}"))
+        };
+        if let Some(dir) = &entry.config_dir {
+            check(dir, "config_dir")?;
+        }
+        let mut devices = BTreeMap::new();
+        for (host, dir) in entry.devices {
+            if !hosts.contains(&host.as_str()) {
+                return Err(format!(
+                    "アカウント {name} の devices の {host} は host_id にも devices にもない"
+                ));
+            }
+            check(&dir, &format!("devices.{host}"))?;
+            devices.insert(HostId(host), dir);
+        }
+        if entry.config_dir.is_none() && devices.is_empty() {
+            return Err(format!("アカウント {name} に config_dir も devices もない"));
+        }
+        accounts.insert(
+            name,
+            AccountDirs {
+                default: entry.config_dir,
+                devices,
+            },
+        );
+    }
+    let mut projects = BTreeMap::new();
+    for (project, name) in file.projects {
+        if !known_projects.contains(&project.as_str()) {
+            return Err(format!(
+                "projects の企画 {project} は設定の projects にない"
+            ));
+        }
+        if !accounts.contains_key(&name) {
+            return Err(format!(
+                "企画 {project} のアカウント {name} は accounts にない"
+            ));
+        }
+        projects.insert(ProjectId(project), name);
+    }
+    Ok(ClaudeAccounts {
+        accounts,
+        projects,
+        ignored,
+    })
+}
+
 impl MergeQueueSettings {
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or("develop")
@@ -2470,6 +2672,113 @@ mod tests {
             let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
             assert!(FileConfig::parse(&text).is_err(), "{broken}");
         }
+    }
+
+    fn config_with_device() -> FileConfig {
+        let text = SAMPLE.replacen(
+            "\"projects\"",
+            r#""devices": [{"id": "gpu", "name": "GPU", "kind": "other"}], "projects""#,
+            1,
+        );
+        FileConfig::parse(&text).unwrap()
+    }
+
+    #[test]
+    fn the_claude_accounts_file_is_optional_and_maps_projects_to_folders() {
+        let config = config_with_device();
+        let empty = parse_claude_accounts("{}", &config).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            empty.for_project(&ProjectId("P1".into()), &HostId("h".into())),
+            None
+        );
+
+        let accounts = parse_claude_accounts(
+            r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab",
+                                     "devices": {"gpu": "/home/u/.claude-lab"}, "note": 1}},
+                "projects": {"P1": "lab"}, "later": true}"#,
+            &config,
+        )
+        .unwrap();
+        assert!(!accounts.is_empty());
+        assert_eq!(accounts.ignored, ["later", "accounts.lab.note"]);
+        let p1 = ProjectId("P1".into());
+        assert_eq!(accounts.account_of(&p1), Some("lab"));
+        let here = accounts.for_project(&p1, &HostId("h".into()));
+        assert_eq!(
+            here,
+            Some(Ok(deck_agent::ClaudeAccount {
+                name: "lab".into(),
+                config_dir: "~/.claude-lab".into()
+            }))
+        );
+        let gpu = accounts
+            .for_project(&p1, &HostId("gpu".into()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(gpu.config_dir, "/home/u/.claude-lab");
+        assert_eq!(
+            accounts.for_project(&ProjectId("P2".into()), &HostId("h".into())),
+            None
+        );
+
+        // 端末だけに書いたアカウントは、ほかの端末では使えない（既定のアカウントには回さない）。
+        let only_gpu = parse_claude_accounts(
+            r#"{"accounts": {"lab": {"devices": {"gpu": "/home/u/.claude-lab"}}},
+                "projects": {"P1": "lab"}}"#,
+            &config,
+        )
+        .unwrap();
+        assert!(matches!(
+            only_gpu.for_project(&p1, &HostId("h".into())),
+            Some(Err(_))
+        ));
+
+        let dir = std::env::temp_dir().join(format!("deck-claude-accounts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        assert!(load_claude_accounts(&path, &config).unwrap().is_empty());
+        std::fs::write(
+            dir.join(CLAUDE_ACCOUNTS_FILE),
+            "{\"projects\": {\"P1\": \"x\"}}",
+        )
+        .unwrap();
+        let error = load_claude_accounts(&path, &config).unwrap_err();
+        assert!(error.contains("accounts にない"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_claude_accounts_file_refuses_what_would_run_on_the_wrong_account() {
+        let config = config_with_device();
+        for text in [
+            // 知らないアカウントを指す企画。
+            r#"{"projects": {"P1": "lab"}}"#,
+            // 設定にない企画。
+            r#"{"accounts": {"lab": {"config_dir": "/a/b"}}, "projects": {"P9": "lab"}}"#,
+            // 設定にない端末。
+            r#"{"accounts": {"lab": {"devices": {"mac": "/a/b"}}}}"#,
+            // フォルダがない。
+            r#"{"accounts": {"lab": {}}}"#,
+            // 相対のフォルダ・ホームそのもの・別の人のホーム。
+            r#"{"accounts": {"lab": {"config_dir": "claude-lab"}}}"#,
+            r#"{"accounts": {"lab": {"config_dir": "~/"}}}"#,
+            r#"{"accounts": {"lab": {"config_dir": "~other/.claude"}}}"#,
+            // 名前に使えない文字（判断待ちの ID の区切り）。
+            r#"{"accounts": {"a:b": {"config_dir": "/a/b"}}}"#,
+            r#"{"accounts": {"": {"config_dir": "/a/b"}}}"#,
+            // 形の違い。
+            r#"{"projects": ["P1"]}"#,
+            "[]",
+        ] {
+            assert!(parse_claude_accounts(text, &config).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn claude_accounts_are_not_a_config_field() {
+        let with = SAMPLE.replacen("\"host_id\"", "\"claude_accounts\": {}, \"host_id\"", 1);
+        assert!(FileConfig::parse(&with).is_err());
     }
 
     #[test]

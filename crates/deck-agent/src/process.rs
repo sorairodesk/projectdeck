@@ -303,8 +303,14 @@ pub fn remote_command_for(
         .iter()
         .map(|port| wait_for_port(*port))
         .collect();
+    // 企画のアカウント（#646）。前置き（`~/.config/deck/env` を読む）のあとに、そこのトークンを外して
+    // フォルダを渡す。
+    let account = match &spec.claude_account {
+        Some(account) => account.remote_prefix().map_err(AgentError::Spawn)?,
+        None => String::new(),
+    };
     Ok(format!(
-        "{wait}cd {} && {}",
+        "{account}{wait}cd {} && {}",
         shell_quote(cwd),
         words.join(" ")
     ))
@@ -401,6 +407,16 @@ impl ProcessCliLauncher {
                 }
             }
             command.envs(spec.env.iter().map(|(key, value)| (key, value)));
+            // 企画のアカウント（#646）。フォルダのログインより先に使われる環境のトークンを外す。
+            if let Some(account) = &spec.claude_account {
+                let dir = account
+                    .local_dir(std::env::var_os("HOME").as_deref())
+                    .map_err(AgentError::Spawn)?;
+                for key in crate::account::token_vars() {
+                    command.env_remove(key);
+                }
+                command.env(crate::CLAUDE_CONFIG_DIR, dir);
+            }
             return Ok(command);
         };
         // `spec.env` は別の端末では渡さない。値（`GH_CONFIG_DIR` のフォルダなど）はサービスの PC の
@@ -423,7 +439,7 @@ impl ProcessCliLauncher {
 }
 
 /// サービスの環境の変数のうち、親のセッションの情報として引き継いではいけないものの名前。
-fn inherited_session_env(
+pub(crate) fn inherited_session_env(
     vars: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> impl Iterator<Item = OsString> {
     vars.into_iter().map(|(key, _)| key).filter(|key| {
@@ -1021,6 +1037,102 @@ for arg in "$@"; do printf '%s\n' "$arg"; done"#;
         // 渡さないときは、トークンもそのまま。
         spec.env.clear();
         assert!(env_of(&spec).is_empty());
+    }
+
+    /// 企画のアカウント（#646）：アカウントがなければ今と同じ。あればサービスの PC では
+    /// `CLAUDE_CONFIG_DIR` を付けて3つのトークンを外す。
+    #[test]
+    fn a_project_account_passes_its_folder_and_drops_the_tokens_locally() {
+        let dir = TempDir::new();
+        let names = ["CLAUDE_CONFIG_DIR"]
+            .into_iter()
+            .chain(crate::CLAUDE_TOKEN_VARS)
+            .collect::<Vec<_>>();
+        let env_of = |spec: &LaunchSpec| -> Vec<(String, Option<String>)> {
+            let command = ProcessCliLauncher::default().command(spec).unwrap();
+            command
+                .get_envs()
+                .filter(|(key, _)| names.iter().any(|name| *key == *name))
+                .map(|(key, value)| {
+                    let value = value.map(|v| v.to_string_lossy().into_owned());
+                    (key.to_string_lossy().into_owned(), value)
+                })
+                .collect()
+        };
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.session_id = Some(SessionId("new-id".into()));
+        assert!(env_of(&spec).is_empty());
+        spec.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "/home/u/.claude-lab".into(),
+        });
+        assert_eq!(
+            env_of(&spec),
+            [
+                ("ANTHROPIC_API_KEY".to_string(), None),
+                ("ANTHROPIC_AUTH_TOKEN".to_string(), None),
+                ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), None),
+                (
+                    "CLAUDE_CONFIG_DIR".to_string(),
+                    Some("/home/u/.claude-lab".to_string())
+                ),
+            ]
+        );
+    }
+
+    /// 偽物の claude を本当に起動し、親の環境にトークンがあっても、子にはフォルダだけが渡る。
+    #[test]
+    fn a_launched_fake_claude_sees_only_the_account_folder() {
+        let dir = TempDir::new();
+        let claude = script(
+            dir.path(),
+            "claude",
+            r#"printf '%s|%s|%s|%s\n' "$CLAUDE_CONFIG_DIR" "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_AUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}""#,
+        );
+        let launcher = ProcessCliLauncher::default().with_program(claude);
+        let mut spec = LaunchSpec::work(dir.path());
+        spec.session_id = Some(SessionId("new-id".into()));
+        spec.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "/srv/lab".into(),
+        });
+        let output = launcher
+            .command(&spec)
+            .unwrap()
+            .env("PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        // サービスの環境にトークンがあっても、外したので子には渡らない。
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "/srv/lab|unset|unset|unset"
+        );
+    }
+
+    /// 別の端末では、前置きのあとにトークンを外してフォルダを渡し、そのあとで作業フォルダに移る。
+    #[test]
+    fn a_remote_command_sets_the_account_after_the_prelude() {
+        let mut spec = remote_spec(Path::new("/w"), Path::new("/c"));
+        let plain = remote_command(&spec, spec.remote.as_ref().unwrap()).unwrap();
+        assert!(!plain.contains("CLAUDE_CONFIG_DIR"));
+        spec.claude_account = Some(crate::ClaudeAccount {
+            name: "lab".into(),
+            config_dir: "~/.claude-lab".into(),
+        });
+        let command = remote_command(&spec, spec.remote.as_ref().unwrap()).unwrap();
+        assert!(
+            command.starts_with(
+                "unset CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN; \
+                 CLAUDE_CONFIG_DIR=\"$HOME\"/'.claude-lab'; export CLAUDE_CONFIG_DIR; cd '/w' && exec env "
+            ),
+            "{command}"
+        );
+        // ssh に渡す文では、~/.config/deck/env を読む前置きが先に来る。
+        let args = ssh_args("mac", &command).unwrap();
+        let last = args.last().unwrap();
+        let prelude = last.find(". \"$HOME/.config/deck/env\"").unwrap();
+        let unset = last.find("unset CLAUDE_CODE_OAUTH_TOKEN").unwrap();
+        assert!(prelude < unset);
     }
 
     /// 引数と環境変数が Claude Code と違う実行役（#90）。

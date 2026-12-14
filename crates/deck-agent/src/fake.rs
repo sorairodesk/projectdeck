@@ -497,6 +497,7 @@ mod tests {
             env: vec![],
             push_branch: None,
             plugin_dirs: vec![],
+            claude_account: None,
         }
     }
 
