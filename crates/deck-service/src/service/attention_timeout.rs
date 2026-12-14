@@ -30,6 +30,22 @@
 //! 先に閉じたほうが勝つ（後から来たほうは「もう閉じている」）。再送の鍵は判断待ちごとに1つなので、
 //! 何度整理しても二重には答えない。
 //!
+//! # 期限の前の知らせ（#268）
+//!
+//! 期限の近い判断待ちは、期限の [`REMIND_BEFORE_SECS`]（2時間）前に、携帯の通知（ntfy）で1回だけ
+//! 知らせる（[`Service::remind_deadlines`]、1分ごと）。
+//!
+//! - 開いてから期限まで [`REMIND_MIN_WINDOW_SECS`]（6時間）以上あった判断待ちだけ。短い期限の問いは、
+//!   開いたときの知らせで足りるため。
+//! - 権限の確認は対象外（10分で断るので、開いたときの知らせで足りる）。dot の書き込みの承認と main を
+//!   進める判断待ちは期限で閉じないので、これも対象外。リスクの段階の設定で Deck が答えたものも除く。
+//! - 2時間前を過ぎてから気づいたとき（サービスが止まっていたなど）も、期限の前なら送る。期限を
+//!   過ぎたものには送らない。
+//! - おやすみモードの夜は送らない（朝のまとめに回る）。夜のあとも期限の前なら、そのとき送る。
+//! - 送った判断待ちは dot の記憶のフォルダの `attention_reminders.json` に残し、版の切り替えのあとも
+//!   2回は送らない。送れなかったときは次の回にもう一度試し、[`REMIND_TRIES`] 回で諦める。
+//! - 通知を切っている間は送らず、印も付けない。
+//!
 //! # 失効
 //!
 //! エージェントは問いに前提の印（`premise`、コミットの SHA や書類の版など）を付けられる。印は
@@ -49,8 +65,14 @@
 //! セッションではなく dot と Track に返すので（dot の会話は引き継ぎで替わる）、セッションの終わりでは
 //! 失効させない。
 
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
 use deck_agent::{AgentRuntime, PermissionDecision};
 use deck_api::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{Inner, Service, invalid, is_dot_write, lock, merge_queue};
@@ -75,6 +97,13 @@ pub(super) const TIMEOUT_CANCEL_REASON: &str = "期限までに利用者の答�
 
 /// 前提が変わって失効させた判断待ちの取り下げの理由。
 pub(super) const SUPERSEDED_REASON: &str = "前提が変わったので失効させました。";
+
+/// 期限の何秒前に知らせるか（2時間）。
+pub(super) const REMIND_BEFORE_SECS: i64 = 2 * 60 * 60;
+/// 期限の前に知らせるのは、開いてから期限までこの秒数（6時間）以上あった判断待ちだけ。
+pub(super) const REMIND_MIN_WINDOW_SECS: i64 = 6 * 60 * 60;
+/// 期限の前の知らせを送れなかったときに試す回数。
+const REMIND_TRIES: u32 = 3;
 
 /// `ask_user` の期限と前提の引数の説明。dot とクラウドの MCP のツールの説明に足す。
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
@@ -199,7 +228,162 @@ fn due(item: &AttentionItem) -> Option<(Timestamp, TimeoutDefault)> {
     Some((item.deadline?, item.timeout_action()))
 }
 
+/// 期限の前に知らせる判断待ちなら、知らせ始める時刻と期限。対象はこのモジュールの説明の「期限の前の知らせ」。
+fn remind_window(item: &AttentionItem) -> Option<(Timestamp, Timestamp)> {
+    if item.status != AttentionStatus::Open
+        || item.kind == AttentionKind::Permission
+        || item.is_by_policy()
+        || is_dot_write(&item.id)
+        || merge_queue::is_promote(&item.id)
+    {
+        return None;
+    }
+    let deadline = item.deadline?;
+    if item.created_at.secs_until(deadline) < REMIND_MIN_WINDOW_SECS {
+        return None;
+    }
+    Some((after(deadline, -REMIND_BEFORE_SECS)?, deadline))
+}
+
+/// 期限の前の知らせを送った判断待ち（`attention_reminders.json` の中身）。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct RemindersFile {
+    version: u32,
+    /// 送った（または諦めた）判断待ちと、その時刻。閉じたものは次の回に消す。
+    #[serde(default)]
+    sent: BTreeMap<AttentionId, Timestamp>,
+}
+
+/// 期限の前の知らせの覚え。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
+#[derive(Debug, Default)]
+pub(crate) struct DeadlineReminders {
+    path: Option<PathBuf>,
+    file: RemindersFile,
+    /// 送れなかった回数（メモリだけ）。
+    failures: HashMap<AttentionId, u32>,
+}
+
+impl DeadlineReminders {
+    /// `dir`（dot の記憶を置くフォルダ）の `attention_reminders.json` を読む。空のパスなら保存しない。
+    pub(crate) fn open(dir: &Path) -> Self {
+        if dir.as_os_str().is_empty() {
+            return Self::default();
+        }
+        let path = dir.join("attention_reminders.json");
+        let file = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                RemindersFile::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => RemindersFile::default(),
+            Err(error) => {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                RemindersFile::default()
+            }
+        };
+        Self {
+            path: Some(path),
+            file,
+            failures: HashMap::new(),
+        }
+    }
+
+    /// `now` に知らせる判断待ちと、期限までの秒数。開いていないものの印は消す。
+    fn due(&mut self, open: Vec<AttentionItem>, now: Timestamp) -> Vec<(AttentionItem, i64)> {
+        let before = self.file.sent.len();
+        self.file
+            .sent
+            .retain(|id, _| open.iter().any(|item| &item.id == id));
+        self.failures
+            .retain(|id, _| open.iter().any(|item| &item.id == id));
+        if self.file.sent.len() != before {
+            self.save();
+        }
+        open.into_iter()
+            .filter_map(|item| {
+                let (from, deadline) = remind_window(&item)?;
+                (from <= now && now < deadline && !self.file.sent.contains_key(&item.id))
+                    .then(|| (item, now.secs_until(deadline)))
+            })
+            .collect()
+    }
+
+    /// 送った結果を覚える。送れたか、[`REMIND_TRIES`] 回送れなかったら、もう送らない。
+    fn record(&mut self, id: &AttentionId, now: Timestamp, sent: bool) {
+        if !sent {
+            let tries = self.failures.entry(id.clone()).or_default();
+            *tries += 1;
+            if *tries < REMIND_TRIES {
+                return;
+            }
+        }
+        self.failures.remove(id);
+        self.file.sent.insert(id.clone(), now);
+        self.save();
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let file = RemindersFile {
+            version: 1,
+            ..self.file.clone()
+        };
+        let result = serde_json::to_string_pretty(&file)
+            .map_err(io::Error::other)
+            .and_then(|text| {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                let temp = path.with_extension("json.tmp");
+                fs::write(&temp, text)?;
+                fs::rename(&temp, path)
+            });
+        if let Err(error) = result {
+            eprintln!("deck-service: {} を保存できない: {error}", path.display());
+        }
+    }
+}
+
 impl Service {
+    /// 期限の近い判断待ちを、期限の2時間前に携帯の通知で1回だけ知らせる（1分ごとに呼ぶ）。
+    /// 対象と決まりはモジュールの説明の「期限の前の知らせ」。通知を切っていれば何もしない。
+    pub fn remind_deadlines(&self) {
+        let Some(notifications) = self.notifications.get() else {
+            return;
+        };
+        if notifications.sender().is_none() {
+            return;
+        }
+        let now = self.clock.now();
+        let open = match lock(&self.inner).store.state() {
+            Ok(state) => state.open_attention,
+            Err(error) => {
+                eprintln!("deck-service: 判断待ちを読めない: {error}");
+                return;
+            }
+        };
+        let due = lock(&self.deadline_reminders).due(open, now);
+        for (item, left_secs) in due {
+            // おやすみモードの夜は送らない。夜のあとも期限の前なら、そのとき送る。
+            if !self.pushes_now(&item.id) {
+                continue;
+            }
+            // 送る直前の設定で送る（途中で切ったら送らない）。
+            let Some(ntfy) = notifications.sender() else {
+                return;
+            };
+            let result = ntfy.send(&ntfy.deadline_message(&item, left_secs));
+            if let Err(error) = &result {
+                eprintln!("deck-service: 期限の前の知らせを ntfy に送れなかった: {error}");
+            }
+            let sent = result.is_ok();
+            notifications.record(now, false, result);
+            lock(&self.deadline_reminders).record(&item.id, now, sent);
+        }
+    }
+
     /// 期限を過ぎた判断待ちに `on_timeout` を当てる。定期整理から、`runtime` のロックを持ったまま呼ぶ。
     pub(crate) fn expire_attention(&self, runtime: &mut dyn AgentRuntime) {
         let now = self.clock.now();
@@ -469,6 +653,104 @@ mod tests {
         let mut write = item("dot-write:1", AttentionKind::Permission);
         write.on_timeout = TimeoutDefault::Cancel;
         assert_eq!(due(&write), None);
+    }
+
+    /// 開いてから `window` 秒後が期限の判断待ち。
+    fn waiting(id: &str, kind: AttentionKind, window: i64) -> AttentionItem {
+        let mut item = item(id, kind);
+        item.created_at = at(1_000);
+        item.deadline = Some(at(1_000 + window));
+        item.on_timeout = TimeoutDefault::Hold;
+        item
+    }
+
+    #[test]
+    fn only_long_waits_that_are_not_permissions_get_a_reminder() {
+        let day = waiting("d", AttentionKind::Decision, 24 * 3600);
+        assert_eq!(
+            remind_window(&day),
+            Some((at(1_000 + 22 * 3600), at(1_000 + 24 * 3600)))
+        );
+        // ちょうど6時間は知らせ、6時間に満たないものは知らせない。
+        assert!(
+            remind_window(&waiting(
+                "q",
+                AttentionKind::Question,
+                REMIND_MIN_WINDOW_SECS
+            ))
+            .is_some()
+        );
+        assert_eq!(
+            remind_window(&waiting(
+                "q",
+                AttentionKind::Question,
+                REMIND_MIN_WINDOW_SECS - 1
+            )),
+            None
+        );
+        assert_eq!(
+            remind_window(&waiting("p", AttentionKind::Permission, 24 * 3600)),
+            None
+        );
+        assert_eq!(
+            remind_window(&waiting("dot-write:1", AttentionKind::Decision, 24 * 3600)),
+            None
+        );
+        let mut by_policy = waiting("b", AttentionKind::Decision, 24 * 3600);
+        by_policy.by_policy = Some(true);
+        assert_eq!(remind_window(&by_policy), None);
+        let mut closed = waiting("c", AttentionKind::Decision, 24 * 3600);
+        closed.status = AttentionStatus::Answered;
+        assert_eq!(remind_window(&closed), None);
+        let mut no_deadline = waiting("n", AttentionKind::Decision, 24 * 3600);
+        no_deadline.deadline = None;
+        assert_eq!(remind_window(&no_deadline), None);
+    }
+
+    #[test]
+    fn a_reminder_goes_once_between_two_hours_before_and_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let day = waiting("d", AttentionKind::Decision, 24 * 3600);
+        let deadline = 1_000 + 24 * 3600;
+        let mut reminders = DeadlineReminders::open(dir.path());
+        // 2時間前より前は送らない。
+        assert!(
+            reminders
+                .due(vec![day.clone()], at(deadline - REMIND_BEFORE_SECS - 1))
+                .is_empty()
+        );
+        let due = reminders.due(vec![day.clone()], at(deadline - REMIND_BEFORE_SECS));
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].1, REMIND_BEFORE_SECS);
+        // 送れたら、再起動のあとも送らない。
+        reminders.record(&day.id, at(deadline - REMIND_BEFORE_SECS), true);
+        let mut reopened = DeadlineReminders::open(dir.path());
+        assert!(
+            reopened
+                .due(vec![day.clone()], at(deadline - 60))
+                .is_empty()
+        );
+        // 閉じたら印を消す。
+        assert!(reopened.due(Vec::new(), at(deadline - 60)).is_empty());
+        assert!(DeadlineReminders::open(dir.path()).file.sent.is_empty());
+        // 期限を過ぎたものには送らない（止まっていて、2時間前を過ぎてから気づいたときも、期限の前なら送る）。
+        let mut fresh = DeadlineReminders::default();
+        assert_eq!(fresh.due(vec![day.clone()], at(deadline - 60)).len(), 1);
+        assert!(fresh.due(vec![day], at(deadline)).is_empty());
+    }
+
+    #[test]
+    fn a_failed_reminder_is_tried_again_up_to_three_times() {
+        let day = waiting("d", AttentionKind::Decision, 24 * 3600);
+        let now = at(1_000 + 23 * 3600);
+        let mut reminders = DeadlineReminders::default();
+        for _ in 1..REMIND_TRIES {
+            assert_eq!(reminders.due(vec![day.clone()], now).len(), 1);
+            reminders.record(&day.id, now, false);
+        }
+        assert_eq!(reminders.due(vec![day.clone()], now).len(), 1);
+        reminders.record(&day.id, now, false);
+        assert!(reminders.due(vec![day], now).is_empty(), "3回で諦める");
     }
 
     #[test]

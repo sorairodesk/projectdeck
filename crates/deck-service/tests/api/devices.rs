@@ -804,3 +804,61 @@ async fn project_sessions_count_the_github_projects_owner() {
     read::<SessionResponse>(h.post("/v2/sessions", &work).await).await;
     assert_eq!(launched_spec(&h).env, gh_env("/home/u/other-gh"));
 }
+
+#[tokio::test]
+async fn cost_ledger_counts_finished_turns_by_project_and_executor() {
+    let h = harness();
+    let started = h.start(SessionRole::Work, "ledger-1").await;
+    let finished = |cost_usd| {
+        DeckEvent::TurnFinished(TurnFinished {
+            session: started.session.id.clone(),
+            turn_id: None,
+            is_error: false,
+            stop_reason: None,
+            duration_ms: 1,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 2,
+                cache_read_tokens: 100,
+                cost_usd,
+            },
+        })
+    };
+    h.emit(vec![finished(0.25), finished(0.5)]);
+
+    let ledger: CostLedger = read(h.get("/v2/cost-ledger").await).await;
+    assert_eq!(ledger.total.cost_micro_usd, 750_000);
+    assert_eq!((ledger.total.turns, ledger.total.sessions), (2, 1));
+    assert_eq!(ledger.by_project.len(), 1);
+    let project = &ledger.by_project[0];
+    assert_eq!(project.kind, CostLedgerRowKind::Project);
+    assert_eq!(project.project, Some(ProjectId("p".into())));
+    assert!(ledger.by_track.is_empty());
+    assert_eq!(ledger.by_executor.len(), 1);
+    assert_eq!(ledger.by_executor[0].role, Some(SessionRole::Work));
+    // 既定は直近7日。
+    assert_eq!(
+        ledger.until.unix_secs() - ledger.since.unix_secs(),
+        7 * 86_400
+    );
+
+    // 期間の外のターンは数えない（終わりは含まない）。
+    let now = h.clock.now().unix_secs();
+    let stamp = |secs| Timestamp::from_unix_secs(secs).unwrap();
+    let before: CostLedger = read(
+        h.get(&format!(
+            "/v2/cost-ledger?since={}&until={}",
+            stamp(now - 3_600),
+            stamp(now)
+        ))
+        .await,
+    )
+    .await;
+    assert_eq!(before.total, CostTally::default());
+
+    // 始まりが終わりより後なら断る。
+    let response = h
+        .get(&format!("/v2/cost-ledger?since={}", stamp(now + 60)))
+        .await;
+    assert_eq!(response.status().as_u16(), 400);
+}

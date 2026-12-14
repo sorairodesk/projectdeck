@@ -1921,3 +1921,50 @@ fn the_previous_version_reads_and_writes_a_store_with_restart_handlings() {
         ))
     );
 }
+
+#[test]
+fn finished_turns_are_read_by_the_time_they_ended() {
+    fn turn(session: &str, cost_usd: f64) -> DeckEvent {
+        DeckEvent::TurnFinished(TurnFinished {
+            session: SessionId(session.into()),
+            turn_id: None,
+            is_error: false,
+            stop_reason: Some("end_turn".into()),
+            duration_ms: 1_000,
+            usage: Usage {
+                input_tokens: 10,
+                output_tokens: 20,
+                cache_read_tokens: 30,
+                cost_usd,
+            },
+        })
+    }
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(Timestamp, String, f64)> {
+        store.commit(at(10), vec![turn("a", 0.5)]).unwrap();
+        store
+            .commit(at(20), vec![turn("b", 0.25), turn("a", 0.125)])
+            .unwrap();
+        store.commit(at(30), vec![turn("a", 1.0)]).unwrap();
+        // 始まりは含み、終わりは含まない。
+        store
+            .finished_turns(at(10), at(30))
+            .unwrap()
+            .into_iter()
+            .map(|(at, turn)| (at, turn.session.0, turn.usage.cost_usd))
+            .collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let turns = scenario(&mut sqlite);
+    assert_eq!(turns, scenario(&mut memory));
+    assert_eq!(
+        turns,
+        vec![
+            (at(10), "a".into(), 0.5),
+            (at(20), "b".into(), 0.25),
+            (at(20), "a".into(), 0.125),
+        ]
+    );
+    assert!(sqlite.finished_turns(at(31), at(40)).unwrap().is_empty());
+}
