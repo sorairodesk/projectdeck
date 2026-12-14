@@ -65,7 +65,10 @@
 //! - 覚えは期限の前の知らせと同じ `attention_reminders.json`（`escalated`）に残す。前の版も読める
 //!   （知らせ直しがないときは前の版と同じ形で書く）。送れなかったら次の回にもう一度試し、
 //!   [`REMIND_TRIES`] 回でその回を諦める（回数には数える）。
-//! - 通知を切っている間は送らず、印も付けない。履歴の見せ方は後で。
+//! - 知らせ直した回（送れたか、諦めたか）は同じファイルの `log` に残し、`GET /v2/renotify-log` で
+//!   新しい順に読める（[`Service::renotify_log`]）。判断待ちが閉じても消さず、[`RENOTIFY_LOG_KEPT`] 件を
+//!   超えたら古いものから消す。履歴を見せる画面はまだない。
+//! - 通知を切っている間は送らず、印も付けない。
 //!
 //! # 失効
 //!
@@ -304,6 +307,20 @@ struct RemindersFile {
     /// 答えがなくて知らせ直した判断待ち（#237①）。閉じたものは次の回に消す。前の版は読み飛ばす。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     escalated: BTreeMap<AttentionId, Escalation>,
+    /// 知らせ直した回の履歴（#237①、`GET /v2/renotify-log`）。判断待ちが閉じても消さず、
+    /// [`RENOTIFY_LOG_KEPT`] 件を超えたら古いものから消す。前の版は読み飛ばす。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    log: Vec<EscalationLog>,
+}
+
+/// 知らせ直した1回の覚え。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct EscalationLog {
+    attention: AttentionId,
+    round: u32,
+    at: Timestamp,
+    /// 送れたか。`false` は [`REMIND_TRIES`] 回送れずにその回を諦めたもの。
+    sent: bool,
 }
 
 /// 期限の前の知らせの覚え。ほかのロックを持ったまま取ってよい（中でほかのロックを取らない）。
@@ -412,7 +429,23 @@ impl DeadlineReminders {
                 at: now,
             },
         );
+        self.file.log.push(EscalationLog {
+            attention: id.clone(),
+            round,
+            at: now,
+            sent,
+        });
+        let kept = usize::try_from(RENOTIFY_LOG_KEPT).unwrap_or(usize::MAX);
+        if self.file.log.len() > kept {
+            let extra = self.file.log.len() - kept;
+            self.file.log.drain(..extra);
+        }
         self.save();
+    }
+
+    /// 知らせ直した回の履歴。古い順。
+    fn log(&self) -> Vec<EscalationLog> {
+        self.file.log.clone()
     }
 
     /// 送った結果を覚える。送れたか、[`REMIND_TRIES`] 回送れなかったら、もう送らない。
@@ -522,6 +555,53 @@ impl Service {
             notifications.record(now, false, result);
             lock(&self.deadline_reminders).record_escalation(&item.id, round, now, sent);
         }
+    }
+
+    /// `GET /v2/renotify-log`：知らせ直した回の履歴を新しい順に返す（#237①）。判断待ちの問い・
+    /// 今の状態・答えた時刻を、開いているものと閉じた新しい [`super::MAX_PAGE`] 件から添える。
+    /// 出さないセッションの判断待ちの回は省く。
+    pub fn renotify_log(&self, query: &RenotifyLogQuery) -> Result<RenotifyLog, ApiError> {
+        let log = lock(&self.deadline_reminders).log();
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        let closed = inner.store.closed_attention(super::MAX_PAGE)?;
+        drop(inner);
+        let items: HashMap<AttentionId, AttentionItem> = state
+            .open_attention
+            .into_iter()
+            .chain(closed)
+            .map(|item| (item.id.clone(), item))
+            .collect();
+        let entries = log
+            .into_iter()
+            .rev()
+            .filter(|entry| {
+                query
+                    .attention
+                    .as_ref()
+                    .is_none_or(|id| id == &entry.attention)
+            })
+            .filter_map(|entry| {
+                let item = items.get(&entry.attention);
+                if item
+                    .and_then(|item| item.session.as_ref())
+                    .is_some_and(|session| hidden.contains(session))
+                {
+                    return None;
+                }
+                Some(RenotifyLogEntry {
+                    attention: entry.attention,
+                    round: entry.round,
+                    at: entry.at,
+                    sent: entry.sent,
+                    title: item.map(|item| item.ask.clone()),
+                    status: item.map(|item| item.status),
+                    resolved_at: item.and_then(|item| item.resolved_at),
+                })
+            })
+            .collect();
+        Ok(RenotifyLog { entries })
     }
 
     /// 期限を過ぎた判断待ちに `on_timeout` を当てる。定期整理から、`runtime` のロックを持ったまま呼ぶ。
@@ -1058,8 +1138,48 @@ mod tests {
             serde_json::from_value(json!({"version": 1, "sent": {"d": at(10)}})).unwrap();
         assert_eq!(file.sent.len(), 1);
         assert!(file.escalated.is_empty());
+        assert!(file.log.is_empty());
         // 知らせ直しがなければ、前の版と同じ形で書く。
-        assert!(!serde_json::to_string(&file).unwrap().contains("escalated"));
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(!text.contains("escalated") && !text.contains("log"));
+    }
+
+    #[test]
+    fn each_resend_is_kept_in_the_log_after_the_ask_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reminders = DeadlineReminders::open(dir.path());
+        let ask = AttentionId("a".into());
+        reminders.record_escalation(&ask, 1, at(100), true);
+        // 送れなかった回は、諦めたときに1回だけ残す。
+        for _ in 0..REMIND_TRIES {
+            reminders.record_escalation(&ask, 2, at(200), false);
+        }
+        let rounds = |r: &DeadlineReminders| {
+            r.log()
+                .iter()
+                .map(|e| (e.round, e.sent))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rounds(&reminders), [(1, true), (2, false)]);
+        // 閉じても消さず、開き直しても読める。
+        reminders.forget_closed(&[]);
+        assert!(reminders.file.escalated.is_empty());
+        assert_eq!(
+            rounds(&DeadlineReminders::open(dir.path())),
+            [(1, true), (2, false)]
+        );
+    }
+
+    #[test]
+    fn the_renotify_log_drops_the_oldest_past_the_limit() {
+        let mut reminders = DeadlineReminders::default();
+        for n in 0..=RENOTIFY_LOG_KEPT {
+            let id = AttentionId(format!("a-{n}"));
+            reminders.record_escalation(&id, 1, at(i64::from(n)), true);
+        }
+        let log = reminders.log();
+        assert_eq!(log.len(), RENOTIFY_LOG_KEPT as usize);
+        assert_eq!(log[0].attention.0, "a-1");
     }
 
     #[test]

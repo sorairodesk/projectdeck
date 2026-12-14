@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::Timestamp;
+use crate::{AttentionId, AttentionStatus, Timestamp};
 
 /// 通知の今の設定（`GET /v2/notification-settings`、`POST /v2/notification-settings` の応答）。
 #[typeshare]
@@ -105,3 +105,45 @@ pub const RENOTIFY_AFTER_MINUTES_MAX: u32 = 24 * 60;
 pub const RENOTIFY_MAX_DEFAULT: u32 = 2;
 /// 1件を知らせ直す回数の上限。
 pub const RENOTIFY_MAX_LIMIT: u32 = 5;
+
+/// 知らせ直しの履歴（`GET /v2/renotify-log`、#237）のパス。今は Web 版と CLI が読むだけなので、
+/// 型は Swift に書き出さず、[`crate::Route`] にも入れない。
+pub const RENOTIFY_LOG_PATH: &str = "/v2/renotify-log";
+/// 知らせ直しの履歴を残す件数の上限。超えたら古いものから消す。
+pub const RENOTIFY_LOG_KEPT: u32 = 500;
+
+/// `GET /v2/renotify-log` の問い合わせ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenotifyLogQuery {
+    /// この判断待ちの分だけ。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<AttentionId>,
+}
+
+/// 知らせ直しの履歴（`GET /v2/renotify-log` の応答）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenotifyLog {
+    /// 知らせ直した（または送れずに諦めた）回。新しい順。最大 [`RENOTIFY_LOG_KEPT`] 件。
+    pub entries: Vec<RenotifyLogEntry>,
+}
+
+/// 知らせ直し1回。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenotifyLogEntry {
+    pub attention: AttentionId,
+    /// 何回目の知らせ直しか（1から）。
+    pub round: u32,
+    /// 送った（または諦めた）時刻。
+    pub at: Timestamp,
+    /// 送れたか。`false` は、何度か試して送れずにその回を諦めたもの。
+    pub sent: bool,
+    /// 判断待ちの問い。保存から見つからなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// 判断待ちの今の状態。保存から見つからなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AttentionStatus>,
+    /// 答えた（閉じた）時刻。まだ開いていれば省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<Timestamp>,
+}
