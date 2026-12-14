@@ -263,6 +263,10 @@ fn usage_lines(usage: &ClaudeUsage, offset_secs: i32) -> Vec<String> {
         usage.current.as_ref(),
         usage.largest_finished_tokens,
         offset_secs,
+        BlockText {
+            idle: "直近の5時間は使っていない",
+            projected_cost: false,
+        },
     )
 }
 
@@ -278,6 +282,10 @@ fn account_lines(account: &ClaudeAccountUsage, offset_secs: i32) -> Vec<String> 
         account.current.as_ref(),
         account.largest_finished_tokens,
         offset_secs,
+        BlockText {
+            idle: "いまのブロックはない",
+            projected_cost: true,
+        },
     );
     if account.current.is_none()
         && let Some(last) = account.last_used_at
@@ -287,15 +295,25 @@ fn account_lines(account: &ClaudeAccountUsage, offset_secs: i32) -> Vec<String> 
     lines
 }
 
+/// 利用枠の行の言い方。アカウントを書いていないときの行は、今までの言い方のまま（見込みの金額を足さない）。
+struct BlockText {
+    /// いまのブロックがないときの言い方。
+    idle: &'static str,
+    /// 終わりまでの見込みに、金額の目安を添えるか。
+    projected_cost: bool,
+}
+
 fn block_lines(
     head: &str,
     current: Option<&ClaudeUsageBlock>,
     largest: Option<i64>,
     offset_secs: i32,
+    text: BlockText,
 ) -> Vec<String> {
     let Some(block) = current else {
-        return vec![format!("{head}：直近の5時間は使っていない")];
+        return vec![format!("{head}：{}", text.idle)];
     };
+    let show_cost = text.projected_cost;
     let mut text = format!(
         "{head}：{} 〜 {} のブロックで {}（{} 回、目安 {}）",
         short(block.started_at, offset_secs),
@@ -314,6 +332,7 @@ fn block_lines(
     if let Some(projected) = block.projected_tokens {
         let cost = block
             .projected_cost_micro_usd
+            .filter(|_| show_cost)
             .map(|micro| format!("（目安 {}）", dollars(micro)))
             .unwrap_or_default();
         lines.push(format!(
@@ -601,7 +620,8 @@ mod tests {
                     tokens_per_minute: None,
                     projected_tokens: Some(9_000_000),
                     cost_micro_usd: 1_234_567,
-                    projected_cost_micro_usd: None,
+                    // アカウントを書いていなければ、見込みの金額は今までどおり出さない。
+                    projected_cost_micro_usd: Some(9_870_000),
                     unpriced_requests: 0,
                     breakdown: None,
                 }),
@@ -639,10 +659,7 @@ mod tests {
             ClaudeAccountUsage {
                 account: None,
                 no_records: false,
-                current: current.map(|block| ClaudeUsageBlock {
-                    projected_cost_micro_usd: Some(9_870_000),
-                    ..block
-                }),
+                current,
                 largest_finished_tokens: Some(30_000_000),
                 last_used_at: Some(jst(14, 29)),
             },
@@ -667,7 +684,7 @@ mod tests {
             [
                 "Claude の利用枠（既定のログイン）：12/14 14:00 〜 12/14 19:00 のブロックで 1.2M（42 回、目安 $1.23）。これまでで最も多いブロックは 30.0M",
                 "  今の速さなら終わりまでに 9.0M（目安 $9.87）",
-                "Claude の利用枠（lab）：直近の5時間は使っていない（最後は 12/14 09:05）",
+                "Claude の利用枠（lab）：いまのブロックはない（最後は 12/14 09:05）",
                 "Claude の利用枠（work）：この PC では使っていない",
             ]
         );

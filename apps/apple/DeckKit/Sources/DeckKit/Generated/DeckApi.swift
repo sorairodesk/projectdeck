@@ -1999,7 +1999,8 @@ public struct ClaudeAccountUsage: Codable, Sendable, Equatable, Hashable {
 	public let account: String?
 	/// この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。
 	public let no_records: Bool?
-	/// いまのブロック（金額と見込みを含む。内訳は入れない）。直近の5時間に使っていなければ省く。
+	/// いまのブロック（金額と見込みを含む。内訳は入れない）。いまのブロックがなければ（始まりから5時間を
+	/// 過ぎたか、最後に使ってから5時間あいたら）省く。
 	public let current: ClaudeUsageBlock?
 	/// そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。
 	public let largest_finished_tokens: Int64?

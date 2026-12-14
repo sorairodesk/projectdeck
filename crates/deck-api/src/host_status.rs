@@ -64,7 +64,8 @@ pub struct ClaudeAccountUsage {
     /// この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_records: bool,
-    /// いまのブロック（金額と見込みを含む。内訳は入れない）。直近の5時間に使っていなければ省く。
+    /// いまのブロック（金額と見込みを含む。内訳は入れない）。いまのブロックがなければ（始まりから5時間を
+    /// 過ぎたか、最後に使ってから5時間あいたら）省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<ClaudeUsageBlock>,
     /// そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。
