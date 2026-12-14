@@ -444,6 +444,7 @@ mod tests {
                 attention_opened: 2,
             }],
             follow_up: None,
+            picks: None,
         };
         let lines = weekly_lines(&review, 0);
         let text = lines.join("\n");

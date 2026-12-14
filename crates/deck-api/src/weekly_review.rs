@@ -5,7 +5,8 @@
 //! 1つの応答にまとめる。
 //! サービスが呼ばれたときに今の記録から集める。集めた週の写し（答えていない判断待ち・止まった Track・
 //! 失敗の ID と題だけ）を残し、翌週の振り返りで、それぞれが今どうなったかを [`WeeklyFollowUp`] に出す
-//! （#230 の次の段）。来週に効く点を AI で選ぶ段は、この後に足す。
+//! （#230 の次の段）。頼まれたときだけ、来週の判断に効く材料を AI が根拠つきで選び（[`WeeklyPicks`]）、
+//! その週の写しに残す。
 //!
 //! 今は Web 版だけが使うので、型は Swift に書き出さず（typeshare なし）、ルートも [`crate::Route`] に
 //! 入れない。パスは [`weekly_review_paths`] に置く。
@@ -71,6 +72,68 @@ pub struct WeeklyReview {
     /// 前の週の写しがないとき（初めての週・前の版のサービス）は省く。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<WeeklyFollowUp>,
+    /// AI が選んだ来週の材料（[`weekly_review_paths::WEEKLY_PICKS`] で頼んだときだけ）。この週にまだ
+    /// 頼んでいないとき（前の版のサービスも）は省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picks: Option<WeeklyPicks>,
+}
+
+/// [`weekly_review_paths::WEEKLY_PICKS`] で送る本文。期間と企画は [`WeeklyReviewQuery`] と同じ。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyPicksRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<u32>,
+    /// この週にもう選んだ材料があっても、選び直す。省けば残っているものを返す。
+    #[serde(default)]
+    pub redo: bool,
+}
+
+/// AI（Claude）が振り返りから選んだ、来週の判断が変わりそうな材料。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyPicks {
+    /// 選んだ時刻。
+    pub at: Timestamp,
+    /// 材料（多くて5件）。根拠が振り返りにないものは除いてある。
+    #[serde(default)]
+    pub picks: Vec<WeeklyPick>,
+    /// 選べなかったときの理由（claude が使えない・利用の枠が切れた・答えが壊れていた）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// 来週の材料1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WeeklyPick {
+    pub title: String,
+    /// なぜ来週の判断に効くかの一言（AI が書いたもの）。
+    pub reason: String,
+    /// 根拠にした振り返りの項目（1つ以上）。
+    pub evidence: Vec<WeeklyEvidence>,
+}
+
+/// 材料の根拠にした、振り返りの項目1つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WeeklyEvidence {
+    /// 判断待ち（決めたもの・答えていないもの）。
+    Decision { id: AttentionId, title: String },
+    /// Track（終わったもの・止まったもの）。
+    Track {
+        id: TrackId,
+        project: ProjectId,
+        title: String,
+    },
+    /// 作業の PR（失敗したもの）。
+    Pr {
+        repo: RepoRef,
+        pr: IssueNumber,
+        title: String,
+    },
+    /// この版が知らない種類。
+    #[serde(other)]
+    Other,
 }
 
 /// 前の週から（#230）。前の週の写しの項目ごとに、今の状態を機械的に（記録だけで）決めたもの。
@@ -354,11 +417,26 @@ pub struct WeeklyCost {
 pub mod weekly_review_paths {
     /// サービスの router に書くひな形。問い合わせは [`super::WeeklyReviewQuery`]。
     pub const WEEKLY_REVIEW: &str = "/v2/weekly-review";
+    /// 来週の材料を AI に選ばせる（POST、本文は [`super::WeeklyPicksRequest`]、答えは振り返り全体）。
+    pub const WEEKLY_PICKS: &str = "/v2/weekly-review/picks";
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_review_and_an_unknown_evidence_kind_still_read() {
+        let review: WeeklyReview = serde_json::from_value(serde_json::json!({
+            "since": "2026-12-07T00:00:00Z", "until": "2026-12-14T00:00:00Z",
+            "decisions": [], "pending": [], "tracks_done": [], "tracks_stalled": [], "incidents": [],
+        }))
+        .unwrap();
+        assert_eq!(review.picks, None);
+        let evidence: WeeklyEvidence =
+            serde_json::from_str(r#"{"kind":"later","id":"x"}"#).unwrap();
+        assert_eq!(evidence, WeeklyEvidence::Other);
+    }
 
     #[test]
     fn an_unknown_incident_kind_still_reads() {

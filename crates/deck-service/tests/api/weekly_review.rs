@@ -172,3 +172,105 @@ async fn the_next_week_shows_what_happened_to_last_weeks_open_decisions() {
     let other: WeeklyReview = read(h.get(&path).await).await;
     assert_eq!(other.follow_up, None);
 }
+
+fn picked(title: &str, refs: &[&str]) -> deck_agent::PickedMaterial {
+    deck_agent::PickedMaterial {
+        title: title.into(),
+        reason: "来週の順番が変わる".into(),
+        evidence: refs.iter().map(|r| r.to_string()).collect(),
+    }
+}
+
+async fn ask_picks(h: &Harness, redo: bool) -> WeeklyReview {
+    let request = WeeklyPicksRequest {
+        redo,
+        ..WeeklyPicksRequest::default()
+    };
+    let response = h.post(weekly_review_paths::WEEKLY_PICKS, &request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    read(response).await
+}
+
+#[tokio::test]
+async fn picks_are_made_on_request_keep_known_evidence_and_stay_with_the_week() {
+    let h = harness();
+    let picker = deck_agent::FakeWeeklyPicker::default();
+    h.service.set_weekly_picker(Arc::new(picker.clone()));
+    h.emit(vec![DeckEvent::AttentionOpened(attention(
+        "d1",
+        AttentionKind::Decision,
+    ))]);
+    // 頼むまでは選ばない。
+    let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+    assert_eq!(review.picks, None);
+    assert!(picker.calls().is_empty());
+
+    picker.answer(vec![
+        picked("答えていない判断", &["p1", "z9"]),
+        picked("根拠のない材料", &["z9"]),
+    ]);
+    let first = ask_picks(&h, false).await;
+    let picks = first.picks.expect("材料");
+    assert_eq!(picks.error, None);
+    assert_eq!(picks.picks.len(), 1);
+    assert_eq!(
+        picks.picks[0].evidence,
+        [WeeklyEvidence::Decision {
+            id: AttentionId("d1".into()),
+            title: first.pending[0].title.clone(),
+        }]
+    );
+    let sent = &picker.calls()[0];
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].reference, "p1");
+
+    // 同じ週は写しを返し、選び直さない。読むだけの振り返りにも出る。
+    picker.answer(vec![picked("別の材料", &["p1"])]);
+    let again = ask_picks(&h, false).await;
+    assert_eq!(
+        again.picks.as_ref().unwrap().picks[0].title,
+        "答えていない判断"
+    );
+    let read_again: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+    assert_eq!(read_again.picks, again.picks);
+    assert_eq!(picker.calls().len(), 1);
+
+    // 作り直しは頼んだときだけ。
+    let redone = ask_picks(&h, true).await;
+    assert_eq!(redone.picks.unwrap().picks[0].title, "別の材料");
+    assert_eq!(picker.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn when_claude_cannot_pick_the_review_comes_back_with_the_reason_and_no_picks() {
+    let h = harness();
+    let picker = deck_agent::FakeWeeklyPicker::default();
+    h.service.set_weekly_picker(Arc::new(picker.clone()));
+    h.emit(vec![DeckEvent::AttentionOpened(attention(
+        "d1",
+        AttentionKind::Decision,
+    ))]);
+    picker.fail(Some("利用の枠が切れた"));
+    let failed = ask_picks(&h, false).await;
+    assert_eq!(failed.pending.len(), 1);
+    let picks = failed.picks.unwrap();
+    assert!(picks.picks.is_empty());
+    assert!(picks.error.unwrap().contains("利用の枠が切れた"));
+    // 失敗は残さないので、次に頼めばもう一度選ぶ。
+    let review: WeeklyReview = read(h.get(weekly_review_paths::WEEKLY_REVIEW).await).await;
+    assert_eq!(review.picks, None);
+    picker.fail(None);
+    picker.answer(vec![picked("材料", &["p1"])]);
+    let retried = ask_picks(&h, false).await;
+    assert_eq!(retried.picks.unwrap().picks.len(), 1);
+
+    // 項目がない期間は AI を呼ばずに理由を返す。
+    let other = harness();
+    let empty_picker = deck_agent::FakeWeeklyPicker::default();
+    other
+        .service
+        .set_weekly_picker(Arc::new(empty_picker.clone()));
+    let empty = ask_picks(&other, false).await;
+    assert!(empty.picks.unwrap().error.is_some());
+    assert!(empty_picker.calls().is_empty());
+}

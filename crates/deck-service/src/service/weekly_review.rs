@@ -12,6 +12,7 @@
 //! - 時間の使い方：Track ごとの列にいた時間と判断待ちが開いていた時間（#254、[`super::time_use`]）。
 //!   同じ行を期間を決めて読む口が `GET /v2/time-use`（[`Service::time_use`]、#254 の②）。
 //! - 前の週から：前の週の写しに残っていたものの、今の状態（[`snapshots`]、#230 の次の段）。
+//! - 来週の材料：頼まれたときだけ AI が根拠つきで選び、その週の写しに残す（[`picks`]、#230 の残り）。
 
 use std::collections::HashMap;
 
@@ -22,6 +23,7 @@ use serde::Deserialize;
 use super::{MAX_PAGE, Service, invalid, lock};
 use crate::attention;
 
+mod picks;
 mod snapshots;
 
 const DAY_SECS: i64 = 24 * 60 * 60;
@@ -107,11 +109,14 @@ impl Service {
             cost,
             time_use,
             follow_up: None,
+            picks: None,
         };
         if let Some(file) = self.weekly_reviews_file() {
             let now = snapshots::Now::new(&state, &closed_all, &review.tracks_stalled);
-            review.follow_up =
+            let saved =
                 snapshots::follow_up_and_save(&file, snapshots::Snapshot::of(&review, days), &now);
+            review.follow_up = saved.follow_up;
+            review.picks = saved.picks;
         }
         Ok(review)
     }
