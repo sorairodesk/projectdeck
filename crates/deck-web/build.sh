@@ -56,8 +56,19 @@ if [ "${1:-}" = "--check-size" ]; then
     rm -rf "$split_dir"
     mkdir -p "$split_dir"
     "$split_tool" --out-name deck_web "$target/wasm32-unknown-unknown/release/deck_web.wasm" "$split_dir"
+    # 最初に読む分は、wasm-bindgen が飾りの節を落としたあとの、配る deck_web_bg.wasm で測る（本番の作り方と同じ
+    # 引数）。画面ごとの部品は wasm-split-cli が作ったものをそのまま配るので、そのまま測る。
+    want="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+    have="$(wasm-bindgen --version 2>/dev/null | awk '{print $2}' || true)"
+    if [ "$have" != "$want" ]; then
+        echo "wasm-bindgen-cli $want が要る（cargo install wasm-bindgen-cli --version $want --locked）" >&2
+        exit 1
+    fi
+    wasm-bindgen --target web --no-typescript --keep-lld-exports --no-demangle \
+        --out-dir "$split_dir/out" "$split_dir/deck_web.wasm"
     gz() { gzip -9c "$1" | wc -c; }
-    first="$(gz "$split_dir/deck_web.wasm")"
+    first="$(gz "$split_dir/out/deck_web_bg.wasm")"
+    printf '（wasm-bindgen を通す前の最初の分: gzip %s バイト）\n' "$(gz "$split_dir/deck_web.wasm")"
     total="$first"
     largest=0
     largest_name=-
