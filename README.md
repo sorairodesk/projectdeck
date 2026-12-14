@@ -27,6 +27,7 @@
 - **統括 bot に任せる**：企画ごとの bot（dot）が状態を見回り、作業セッションを起こし、PR をマージキューに入れます。bot が指示として扱うものは決めてあります（[docs/security.md](docs/security.md#github-との境目と実装の許可)、[docs/bot-gateway.md](docs/bot-gateway.md)）。
 - **CI の失敗を早く直す**：作業セッションが書いている PR の CI が落ちると、そのセッションにすぐ知らせて直させ、直しが回り続けるときは止めて利用者に聞きます。
 - **止めずに入れ替える**：本番は新しい版を別のポートで立てて確かめてから入口を向け直し、だめならすぐ前の版へ戻します（[docs/release-switch.md](docs/release-switch.md)）。
+- **記録を持ち出す**：Idea・判断待ちの答え・Track・レビューの採点を、GitHub の Issue・PR の番号つきで1つの JSON に書き出せます。Deck が止まっても判断の記録が残ります（[docs/export.md](docs/export.md)）。
 
 ## 現在地
 
@@ -85,7 +86,7 @@ loopback の外で待ち受けるときは、API のトークンが要ります�
 
 ## 道案内
 
-- **使う：** [設定](docs/settings.md)、[判断待ち](docs/attention.md)（期限と失効、修正して承認、リスクの段階、答え方の集計）、[セキュリティと信頼の前提](docs/security.md)（API のトークン、Tailscale Serve、GitHub との境目と実装の許可）
+- **使う：** [設定](docs/settings.md)、[判断待ち](docs/attention.md)（期限と失効、修正して承認、リスクの段階、答え方の集計）、[セキュリティと信頼の前提](docs/security.md)（API のトークン、Tailscale Serve、GitHub との境目と実装の許可）、[判断の記録の書き出し](docs/export.md)
 - **GitHub とエージェント：** [GitHub との分担](docs/github.md)、[bot の窓口](docs/bot-gateway.md)、[AI の構成](docs/agent-config.md)、[ハーネスの層](docs/harness.md)、[おやすみモード](docs/overnight-mode.md)
 - **見る・比べる：** [見張りと記録](docs/observability.md)（MCP が文脈に入れる量の計測も）、[ハーネスの回帰の比べ](docs/evals.md)
 - **本番と開発：** [版の切り替え](docs/release-switch.md)、[データの形の互換](docs/data-compat.md)、[作業の区画](docs/lanes.md)、[worktree ごとのポートとフック](docs/worktree-hooks.md)、[crate の役割と確認済みの範囲](docs/crates.md)
