@@ -9,8 +9,8 @@ use deck_api::{
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
     PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WorkRef, percent_encode,
-    project_hue,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WeeklyTimeUse, WorkRef,
+    percent_encode, project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -621,6 +621,42 @@ pub fn track_provenance_lines(
         lines.push(line);
     }
     lines
+}
+
+/// 企画の Track ごとの時間の使い方を取る口のパス（`GET /v2/time-use?project=…`、#254）。期間は
+/// api の既定（直近 [`deck_api::TIME_USE_DAYS`] 日）のまま。
+pub fn time_use_path(project: &str) -> String {
+    format!(
+        "{}?project={}",
+        deck_api::TIME_USE_PATH,
+        percent_encode(project)
+    )
+}
+
+/// 時間の使い方の行から、その Track の行を選ぶ。
+pub fn track_time_use<'a>(rows: &'a [WeeklyTimeUse], track: &str) -> Option<&'a WeeklyTimeUse> {
+    rows.iter().find(|row| row.track.0 == track)
+}
+
+/// 作業の詳細に出す、その Track の時間の使い方の1行（#254）。「着手待ち 5時間0分・作業中 40分・
+/// 判断待ち 3時間0分・開いた判断待ち 2 件」。0 の項目は省き、全部 0 なら `None`（欄ごと出さない）。
+/// 時間の書き方は週の振り返りと同じ（[`crate::weekly_review::time_span`]）。
+pub fn track_time_use_line(row: &WeeklyTimeUse) -> Option<String> {
+    let mut parts: Vec<String> = [
+        ("着手待ち", row.todo_secs),
+        ("作業中", row.in_progress_secs),
+        ("Preview", row.preview_secs),
+        ("止まり", row.blocked_secs),
+        ("判断待ち", row.waiting_secs),
+    ]
+    .into_iter()
+    .filter(|(_, secs)| *secs > 0)
+    .map(|(label, secs)| format!("{label} {}", crate::weekly_review::time_span(secs)))
+    .collect();
+    if row.attention_opened > 0 {
+        parts.push(format!("開いた判断待ち {} 件", row.attention_opened));
+    }
+    (!parts.is_empty()).then(|| parts.join("・"))
 }
 
 pub fn priority_label(priority: Priority) -> &'static str {
@@ -2031,6 +2067,46 @@ mod tests {
             track_provenance_path("a b"),
             "/v2/track-provenance?track=a%20b"
         );
+    }
+
+    #[test]
+    fn time_use_line_picks_the_track_and_skips_zeros() {
+        let row = |track: &str| WeeklyTimeUse {
+            track: TrackId(track.into()),
+            project: ProjectId("p".into()),
+            title: Some("題".into()),
+            todo_secs: 0,
+            in_progress_secs: 0,
+            preview_secs: 0,
+            blocked_secs: 0,
+            waiting_secs: 0,
+            attention_opened: 0,
+        };
+        let mut busy = row("t");
+        busy.todo_secs = 5 * 3600;
+        busy.in_progress_secs = 40 * 60;
+        busy.waiting_secs = 3 * 3600;
+        busy.attention_opened = 2;
+        let rows = vec![row("other"), busy];
+        let picked = track_time_use(&rows, "t").unwrap();
+        assert_eq!(
+            track_time_use_line(picked).as_deref(),
+            Some("着手待ち 5時間0分・作業中 40分・判断待ち 3時間0分・開いた判断待ち 2 件")
+        );
+        // 全部 0 の行と、行のない Track は欄ごと出さない。
+        assert_eq!(
+            track_time_use_line(track_time_use(&rows, "other").unwrap()),
+            None
+        );
+        assert!(track_time_use(&rows, "none").is_none());
+        let mut stuck = row("s");
+        stuck.preview_secs = 2 * 86_400 + 3600;
+        stuck.blocked_secs = 30;
+        assert_eq!(
+            track_time_use_line(&stuck).as_deref(),
+            Some("Preview 2日1時間・止まり 30秒")
+        );
+        assert_eq!(time_use_path("a b"), "/v2/time-use?project=a%20b");
     }
 
     fn tags(names: &[&str]) -> Vec<Tag> {

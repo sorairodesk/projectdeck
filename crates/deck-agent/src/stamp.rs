@@ -96,6 +96,11 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
     env.sort_unstable();
     env.dedup();
     h.list("env_keys", env);
+    // 企画の Claude のアカウント（#646）。名前だけを入れ、フォルダの道のりは入れない。なければ入れず、
+    // 今までのハッシュを保つ。
+    if let Some(account) = &spec.claude_account {
+        h.field("claude_account", &account.name);
+    }
     let digest = h.0.finalize();
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -266,6 +271,24 @@ mod tests {
         }
         let codex = launch_stamp("codex", &spec(), at("2026-12-14T00:00:00Z"));
         assert_ne!(base.settings_hash, codex.settings_hash);
+    }
+
+    /// 企画のアカウント（#646）は名前だけを数え、フォルダの道のりは数えない。アカウントがなければ
+    /// 今までのハッシュのまま。
+    #[test]
+    fn the_hash_counts_the_account_name_but_not_its_folder() {
+        let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
+        let with = |name: &str, dir: &str| {
+            let mut s = spec();
+            s.claude_account = Some(crate::ClaudeAccount {
+                name: name.into(),
+                config_dir: dir.into(),
+            });
+            launch_stamp("claude_code", &s, at("2026-12-14T00:00:00Z")).settings_hash
+        };
+        assert_ne!(with("lab", "~/.claude-lab"), base.settings_hash);
+        assert_eq!(with("lab", "~/.claude-lab"), with("lab", "/srv/other"));
+        assert_ne!(with("lab", "~/.claude-lab"), with("work", "~/.claude-lab"));
     }
 
     /// 渡した MCP サーバーは名前だけで数え、並びは見ない（#88）。

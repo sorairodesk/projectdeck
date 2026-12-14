@@ -221,6 +221,40 @@ pub fn AttentionPage(
         let next = ids.get(index).or(ids.last()).cloned();
         request_animation_frame(move || focus_after_answer(next.as_ref()));
     });
+    // 焦点のある一覧の行。選んだ1件でなくても、その判断待ちが一覧から消えたら（似た判断待ちへ同じ答えを
+    // 送って閉じた など、#718）、同じ位置の次の1件へ焦点を移す（落ちていなければ動かさない）。
+    let focused_row = StoredValue::new(None::<(AttentionId, usize)>);
+    let on_row_focus = move |event: web_sys::FocusEvent| {
+        let key = event
+            .target()
+            .and_then(|target| target.dyn_into::<web_sys::Element>().ok())
+            .and_then(|el| el.closest(r#"[data-ui="attention-item"]"#).ok().flatten())
+            .and_then(|row| row.get_attribute("data-ui-key"));
+        let found = key.and_then(|key| {
+            entries.with_untracked(|e| {
+                e.as_ref()?
+                    .iter()
+                    .position(|e| e.item.id.0 == key)
+                    .map(|index| (AttentionId(key), index))
+            })
+        });
+        focused_row.set_value(found);
+    };
+    Effect::new(move |_| {
+        let ids: Vec<AttentionId> = entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect())
+                .unwrap_or_default()
+        });
+        let Some((_, index)) = focused_row
+            .try_update_value(|f| f.take_if(|(was, _)| !ids.contains(was)))
+            .flatten()
+        else {
+            return;
+        };
+        let next = ids.get(index).or(ids.last()).cloned();
+        request_animation_frame(move || focus_after_answer(next.as_ref()));
+    });
     // 選んだ1件。スヌーズ中のものも選んで読める。
     let current = Memo::new(move |_| {
         let id = selected.get()?;
@@ -275,7 +309,7 @@ pub fn AttentionPage(
                             view! { <p>{text}</p> }
                         })}
                         <MergeCandidates groups=merge entries=entries selected=selected excluded=excluded />
-                        <ul class="attention-items">
+                        <ul class="attention-items" on:focusin=on_row_focus>
                             <For
                                 each=move || entries.get().unwrap_or_default()
                                 key=|entry| entry.item.id.clone()
@@ -314,9 +348,9 @@ pub fn AttentionPage(
     }
 }
 
-/// 答えた判断待ちが消えたあと、焦点が落ちていれば（文書の頭か、なにもない）、一覧の `next` の行へ、
-/// なければ「未回答」のタブへ焦点を置く。ほかへ焦点を移していれば動かさない。ID を CSS の選び方に埋めない
-/// よう、行を集めて比べる。
+/// 答えた判断待ちが消えたあと（または組から外したあと）、焦点が落ちていれば（文書の頭か、なにもない）、
+/// 一覧の `next` の行へ、なければ「未回答」のタブへ焦点を置く。ほかへ焦点を移していれば動かさない。
+/// ID を CSS の選び方に埋めないよう、行を集めて比べる。
 fn focus_after_answer(next: Option<&AttentionId>) {
     let document = document();
     let lost = document.active_element().is_none_or(|active| {
@@ -379,6 +413,9 @@ fn merge_member(
                     excluded.update(|e| {
                         e.insert(id.clone());
                     });
+                    // 押したボタンは組と一緒に消えるので、焦点が落ちたら一覧の同じ判断待ちの行へ置く（#718）。
+                    let id = id.clone();
+                    request_animation_frame(move || focus_after_answer(Some(&id)));
                 }
             >
                 "この組から外す"
@@ -488,10 +525,19 @@ fn MergeNote(
         })
     };
     let on = RwSignal::new(forward::is_on(&id));
-    // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。
+    // 切り替えと組の顔ぶれに合わせて、答えが届いたら送る相手を覚え直す。この1件が一覧から消えたら
+    // （答えた）、覚えた相手はそのままにする。答えが届くより先に一覧が更新されると組がほどけ、送る相手を
+    // 忘れてしまうため（#718 のキーボードの検査で見つけた）。
     {
         let id = id.clone();
         Effect::new(move |_| {
+            let open = entries.with(|e| {
+                e.as_ref()
+                    .is_some_and(|e| e.iter().any(|entry| entry.item.id == id))
+            });
+            if !open {
+                return;
+            }
             let targets = if on.get() {
                 split.with(|s| {
                     s.as_ref()

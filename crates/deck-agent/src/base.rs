@@ -102,6 +102,11 @@ pub struct LaunchSpec {
     /// 変わらない。会話用と統括 dot（skill を読まない）と、別の端末で動くセッション（パスがその端末にない）
     /// には渡さない。
     pub plugin_dirs: Vec<PathBuf>,
+    /// 作業のセッションを動かす Claude のアカウント（#646）。`None` はその端末の既定のログイン（今まで
+    /// どおり）。あれば `CLAUDE_CONFIG_DIR` にそのフォルダを渡し、環境のトークン
+    /// （[`crate::CLAUDE_TOKEN_VARS`]）を外す。サービスの PC でも別の端末でも渡す（フォルダの道のりは、
+    /// 呼ぶ側がその端末のものを入れる）。
+    pub claude_account: Option<crate::ClaudeAccount>,
 }
 
 /// セッションを動かす別の端末。[`crate::ProcessCliLauncher`] は

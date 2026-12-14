@@ -35,6 +35,8 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     let Shared { snapshot, mode, .. } = shared;
     // カードの「計測の契約」の札と、作業の詳細の欄が使う一覧（#205）。
     MeasurementIndex::provide();
+    // 作業の詳細の「時間の使い方」が使う、企画の Track ごとの直近7日の行（#254）。開いたときに1回だけ読む。
+    TimeUseIndex::provide(project.clone());
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
     // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
@@ -811,6 +813,7 @@ fn TrackCardView(
                         <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
                         <TrackCostPanel track=id.clone() />
                     <TrackProvenancePanel track=id.clone() />
+                    <TrackTimeUsePanel track=id.clone() />
                         <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
                         // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                         {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
@@ -915,6 +918,50 @@ fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> 
                 <Notice kind=NoticeKind::Error>{e}</Notice>
             })}
         </details>
+    }
+}
+
+/// 企画の Track ごとの直近7日の時間の使い方（#254）。看板を開いたときに1回だけ読み、作業の詳細に配る。
+/// 読めなかったときは `None` のままにして、欄を出さない（詳細のほかの部分は止めない）。
+#[derive(Clone, Copy)]
+struct TimeUseIndex {
+    rows: RwSignal<Option<Vec<deck_api::WeeklyTimeUse>>>,
+}
+
+impl TimeUseIndex {
+    fn provide(project: ProjectId) {
+        let index = TimeUseIndex {
+            rows: RwSignal::new(None),
+        };
+        spawn_local(async move {
+            if let Ok(report) = client::fetch_time_use(&project).await {
+                index.rows.try_set(Some(report.rows));
+            }
+        });
+        provide_context(index);
+    }
+}
+
+/// 作業の詳細の「時間の使い方（直近7日）」（#254）。その Track の行がないか、全部 0 なら欄ごと出さない。
+#[component]
+fn TrackTimeUsePanel(track: String) -> impl IntoView {
+    let index = use_context::<TimeUseIndex>();
+    let key = track.clone();
+    let line = Memo::new(move |_| {
+        index?.rows.with(|rows| {
+            cards::track_time_use(rows.as_deref()?, &track).and_then(cards::track_time_use_line)
+        })
+    });
+    move || {
+        line.get().map(|line| {
+            view! {
+                <details class="fold" data-ui="track-time-use" data-ui-key=key.clone()>
+                    <summary>"時間の使い方（直近7日）"</summary>
+                    <p class="weak">{line}</p>
+                    <p class="hint">"判断の流れや確認の待ちを見直すための数字で、人の評価には使わない"</p>
+                </details>
+            }
+        })
     }
 }
 
