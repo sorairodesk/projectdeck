@@ -87,6 +87,7 @@ pub use fix_loop::{
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod harness;
 pub use harness::apply_work_harness;
+pub use run_outcomes::{RunTally, THIN_RUNS, TallyFilter};
 mod lane_lock;
 mod lane_plan;
 mod measurement;
