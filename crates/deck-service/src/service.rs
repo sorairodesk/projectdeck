@@ -1097,6 +1097,8 @@ impl Service {
                 (_, event) => events.push(event),
             }
         }
+        // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
+        crate::redact::redact_events(&mut events);
         self.record_events(&events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。
