@@ -106,6 +106,7 @@ deploy/deckctl rollback
 | `ssh/` | 写さない | 端末に入る SSH の鍵。鍵は写しに入れない。なくしたら作り直して端末に登録し直す |
 | `backups/` | 写さない | 移行の前の写しの置き場所 |
 | `agent-check/` | 写さない | `deck-service --agent-check` の使い捨ての作業フォルダ |
+| `integrity-backups/` | 写さない | 整合性の監査で直す前に取った保存先の写し（新しい3つだけ残す）。写しそのもの |
 
 表にない名前が `data_dir` にあると、`backup-files` が「知らない名前なので写していない」と出します。サービスに新しいデータの置き場所を足したら、`crates/deck-store/src/data_files.rs` の表にも足します。足し忘れは deck-service のテスト（`tests/data_files.rs`）が、`data_dir.join(…)` の名前を拾って落とします。写すもの（`attachments/` など）が `data_dir` の直下で symlink（別のディスクを指す、など）なら、写さずに「symlink なので写していない」と出すので、指す先は別に守ります。その下の symlink は、指す先をたどらず symlink のまま写します。
 
