@@ -74,8 +74,7 @@ pub fn parse_mcp_calls(
     if command != "mcp-calls" {
         return Err(usage("知らないコマンド"));
     }
-    let (rest, json) = args::take_flag(rest, "--json");
-    let (rest, failed) = args::take_flag(&rest, "--failed");
+    let (rest, [json, failed]) = args::take_flags(rest, ["--json", "--failed"]);
     let mut server = server;
     let mut command = McpCallsCommand {
         server: endpoint(None),

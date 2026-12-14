@@ -304,6 +304,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             every.coordinators,
             Service::watch_lane_drift,
         ),
+        // Issue の本文から区画の見込みを出す（#309）。15分より詰めない。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_lane_plan,
+        ),
         // 判断の答え合わせを週に1回開く（#216。中で間隔を数える）。
         repeat(
             service.clone(),

@@ -231,6 +231,9 @@ pub struct Service {
     overlap_watch: Mutex<overlap_watch::OverlapWatch>,
     /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
     lane_drift: Mutex<lane_drift::LaneDrift>,
+    /// Issue の本文から出す区画の見込みの覚え（`lane_plan.rs`、#309。看板のカードも読む）。ほかのロック
+    /// を持ったまま取ってよく、これを持ったまま別のロックは取らない。
+    lane_plan: Mutex<lane_plan::BodyPlans>,
     /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
     calibration: Mutex<calibration::Calibration>,
     /// 週に1回の整合性の監査の覚え（`integrity_watch.rs`、#242 の③）。
@@ -764,6 +767,7 @@ impl Service {
             left_tracks: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
+            lane_plan: Mutex::new(lane_plan::BodyPlans::default()),
             calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
             integrity_watch: Mutex::new(integrity_watch::IntegrityWatch::open(
                 &deps.dots.dir,

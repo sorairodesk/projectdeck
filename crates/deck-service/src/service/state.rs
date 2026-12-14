@@ -43,6 +43,7 @@ impl Service {
         // 動いた時刻は、版が進んだセッションだけ保存に聞き直す（同じ看板の中で同じセッションも1回）。
         let round = RefCell::new(inner.moved.round());
         let left = lock(&self.left_tracks).clone();
+        let from_body = self.planned_from_body();
         let tracks = tracks::track_cards(
             &state,
             now,
@@ -50,6 +51,7 @@ impl Service {
             &|id| self.cloud_thread(id).is_some(),
             &|id| round.borrow_mut().get(&*inner.store, id),
             &|id| left.contains(id),
+            &from_body,
         );
         round.into_inner().finish(&mut inner.moved);
         let mut merge_queue = std::mem::take(&mut state.merge_queue);

@@ -606,6 +606,7 @@ pub(super) fn track_session_ids<'a>(
 /// `queueable` は、企画のその PR をマージキューに入れられる（キューを設定してある）か。
 /// `moved` は、セッションが最後に動いた時刻（[`deck_store::DeckStore::session_moved_at`] を今の版で引いたもの）。
 /// `left` は、止まりの見張り（`stall_watch.rs`）が取り残しと見た Track か。
+/// `from_body` は、Issue の本文から出した区画の見込み（[`lane_plan`]、#309）。
 pub(super) fn track_cards(
     state: &StoredState,
     now: Timestamp,
@@ -613,6 +614,7 @@ pub(super) fn track_cards(
     cloud: &dyn Fn(&TrackId) -> bool,
     moved: &dyn Fn(&SessionId) -> Option<Timestamp>,
     left: &dyn Fn(&TrackId) -> bool,
+    from_body: &HashMap<GitHubItem, Vec<String>>,
 ) -> Vec<TrackCard> {
     let holders = lane_lock::holders(state);
     let mut cards: Vec<TrackCard> = state
@@ -629,7 +631,7 @@ pub(super) fn track_cards(
             mark_left(card, track, left(&track.id) && !moved_lately)
         })
         .collect();
-    lane_plan::fill_cards(state, &mut cards);
+    lane_plan::fill_cards(state, &mut cards, from_body);
     cards
 }
 
@@ -1209,9 +1211,15 @@ mod tests {
             agent("elsewhere", SessionState::Working, Some(SessionRole::Work)),
         ];
 
-        let card = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-            false
-        })
+        let card = track_cards(
+            &state,
+            at(),
+            &|_, _| false,
+            &|_| false,
+            &|_| None,
+            &|_| false,
+            &HashMap::new(),
+        )
         .remove(0);
         let shown: Vec<(&str, Option<Timestamp>)> = card
             .sessions
@@ -1323,9 +1331,15 @@ mod tests {
             _ => Some(Timestamp::from_unix_secs(at().unix_secs() + 100).unwrap()),
         };
         let now = Timestamp::from_unix_secs(at().unix_secs() + 130).unwrap();
-        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of, &|_| {
-            false
-        });
+        let cards = track_cards(
+            &state,
+            now,
+            &|_, _| false,
+            &|_| false,
+            &moved_of,
+            &|_| false,
+            &HashMap::new(),
+        );
         // 出す状態（作業中）のセッションの時刻だけを使う。
         assert_eq!(cards[0].activity, Some(SessionState::Working));
         assert_eq!(
@@ -1335,9 +1349,15 @@ mod tests {
         assert_eq!(cards[0].moved_at, Some(at()));
 
         state.bindings.clear();
-        let cards = track_cards(&state, now, &|_, _| false, &|_| false, &moved_of, &|_| {
-            false
-        });
+        let cards = track_cards(
+            &state,
+            now,
+            &|_, _| false,
+            &|_| false,
+            &moved_of,
+            &|_| false,
+            &HashMap::new(),
+        );
         assert_eq!(cards[0].moved_at, None, "セッションがなければ省く");
     }
 
@@ -1377,9 +1397,15 @@ mod tests {
         ];
         let state = fetched(works);
         let card = |n: u32| {
-            let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-                false
-            });
+            let cards = track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| false,
+                &HashMap::new(),
+            );
             cards
                 .into_iter()
                 .find(|c| {
@@ -1445,9 +1471,15 @@ mod tests {
             },
         ];
         let state = fetched(works);
-        let cards = track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-            false
-        });
+        let cards = track_cards(
+            &state,
+            at(),
+            &|_, _| false,
+            &|_| false,
+            &|_| None,
+            &|_| false,
+            &HashMap::new(),
+        );
         let card = |n: u32| {
             cards
                 .iter()
@@ -1624,9 +1656,15 @@ mod tests {
             ..StoredState::default()
         };
         let card = || {
-            track_cards(&state, at(), &|_, _| false, &|_| false, &|_| None, &|_| {
-                true
-            })
+            track_cards(
+                &state,
+                at(),
+                &|_, _| false,
+                &|_| false,
+                &|_| None,
+                &|_| true,
+                &HashMap::new(),
+            )
             .remove(0)
         };
         // セッションがないときは、もとの赤い札のまま。
