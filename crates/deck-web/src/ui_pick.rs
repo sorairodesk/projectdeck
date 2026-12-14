@@ -1,5 +1,5 @@
 //! UI pick（会話の右に画面の欄を開き、選んだ要素を bot との会話に引用する）の、DOM を使わない部分。
-//! 画面は [`crate::view::ui_pick`] と [`crate::view::pick`]。
+//! 画面は `view/ui_pick.rs` と `view/pick.rs`（wasm だけで組む）。
 
 use deck_api::ProjectId;
 
