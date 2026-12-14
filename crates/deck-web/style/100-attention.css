@@ -211,3 +211,20 @@ button.tab.on, button.tab.on:hover:not(:disabled) { background: linear-gradient(
 /* 看板の上の注意の予算（#272）。狭い画面では見出しの下に折り返す。 */
 .deck-head { flex-wrap: wrap; }
 .attention-budget { margin-inline-start: auto; }
+
+/* 似た判断待ちへ同じ答えを送る（#270）。組から外すボタンは行の右に置き、狭い画面では下に折り返す。 */
+.merge-row { display: flex; flex-wrap: wrap; gap: var(--space-1); align-items: stretch; min-width: 0; }
+.merge-row > .merge-member { flex: 1 1 14rem; width: auto; }
+.merge-leave { flex: 0 0 auto; font-size: var(--text-note); }
+.merge-forward { display: flex; gap: var(--space-2); align-items: center; color: var(--ink); cursor: pointer; }
+.merge-forward input { width: 1.1rem; height: 1.1rem; margin: 0; }
+.merge-refused > p { margin: 0; }
+.merge-report, .merge-earlier { display: grid; gap: var(--space-1); }
+.merge-report > p, .merge-earlier > p { margin: 0; }
+.merge-report > .button { justify-self: start; }
+.merge-report-lines { margin: 0; padding-inline-start: 1.2em; }
+.merge-earlier { margin-bottom: var(--space-2); }
+
+@media (pointer: coarse), (max-width: 759px) {
+  .merge-forward, .merge-leave { min-height: var(--size-touch); }
+}
