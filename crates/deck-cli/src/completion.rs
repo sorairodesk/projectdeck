@@ -84,6 +84,10 @@ const COMMANDS: &[Command] = &[
                 options: &["--project", "--json", "--server"],
             },
             Action {
+                name: "stats",
+                options: &["--utc-offset", "--json", "--server"],
+            },
+            Action {
                 name: "answer",
                 options: &[
                     "--id",
@@ -157,6 +161,11 @@ const COMMANDS: &[Command] = &[
         options: &["--surface", "--days", "--server"],
     },
     Command {
+        name: "perf",
+        actions: &[],
+        options: &["--days", "--json", "--server"],
+    },
+    Command {
         name: "completion",
         actions: &[
             Action {
@@ -179,6 +188,7 @@ const VALUES: &[(&str, &str)] = &[
     ("--allow", "once always"),
     ("--choice", "recommended"),
     ("--state", "saved creating column_pending promoted"),
+    ("--utc-offset", "+09:00 +00:00"),
 ];
 
 /// bash の補完のスクリプト。
