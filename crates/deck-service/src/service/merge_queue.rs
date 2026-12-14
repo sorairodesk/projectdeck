@@ -169,6 +169,8 @@ pub struct MergeQueue {
     conflicts: Mutex<conflicts::Conflicts>,
     /// テストの案の判断待ちの覚え（[`test_ideas`]）。
     test_ideas: Mutex<test_ideas::Pending>,
+    /// 2人目のレビュー担当（#685）。なければ1人目だけで読む。
+    second_review: Option<SecondReview>,
 }
 
 impl MergeQueue {
@@ -191,7 +193,14 @@ impl MergeQueue {
             catch_up: Default::default(),
             conflicts: Default::default(),
             test_ideas: Default::default(),
+            second_review: None,
         }
+    }
+
+    /// 2人目のレビュー担当を足す（[`SecondReview`]、#685）。
+    pub fn with_second_review(mut self, second: SecondReview) -> Self {
+        self.second_review = Some(second);
+        self
     }
 }
 
@@ -875,6 +884,7 @@ pub(super) use gate::adopted as adopted_column;
 pub(crate) use incidents::{INCIDENTS_FILE, Incidents};
 mod prechecks;
 mod review;
+pub use review::SecondReview;
 mod review_findings;
 mod review_scores;
 pub(crate) use review_findings::{REVIEW_FINDINGS_FILE, ReviewFindings};
