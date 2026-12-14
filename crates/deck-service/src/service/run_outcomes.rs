@@ -799,55 +799,8 @@ impl Service {
     }
 }
 
-/// 実績表で「件数が少ない」とみなす件数（これより少ない行は薄く出し、振り分けの根拠にしない）。
-pub const THIN_RUNS: u32 = 5;
-
-/// 実績表の1行（種類 × 実行役）。割合は件数から出す。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RunTally {
-    /// 仕事の種類（5つのどれかか `unknown`）。
-    pub kind: String,
-    /// 実行役の名前（起動の記録がない古いセッションは `None`）。
-    pub executor: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<Effort>,
-    /// 数えた（Track, セッション）の数。
-    pub runs: u32,
-    /// 採用（一度も差し戻されずに採用のまま）。
-    pub adopted: u32,
-    /// 差し戻し（採用で決着したあとに Done から戻された。あとでもう一度採用されても、こちらで数える）。
-    pub reverted: u32,
-    /// 取りやめ。
-    pub abandoned: u32,
-    /// 失敗（セッションがエラーで終わった）。
-    pub failed: u32,
-    /// 費用（100万分の1ドル）の中央値。
-    pub median_cost_micro_usd: i64,
-    /// 人を待った長さを除いた所要時間（ミリ秒）の中央値。
-    pub median_active_ms: u64,
-    /// 件数が [`THIN_RUNS`] より少ない。
-    pub thin: bool,
-}
-
-/// 実績表の絞り込み。
-#[derive(Debug, Clone, Default)]
-pub struct TallyFilter {
-    /// この企画の Track だけ。
-    pub project: Option<ProjectId>,
-    /// 最後の決着がこの時刻以後（含む）のものだけ。
-    pub since: Option<Timestamp>,
-    /// 最後の決着がこの時刻より前（含まない）のものだけ。
-    pub until: Option<Timestamp>,
-}
-
-/// 実績表。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RunTallyReport {
-    /// 台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、
-    /// 「まだ実績がない」とは限らない）。
-    pub recording: bool,
-    pub rows: Vec<RunTally>,
-}
+// 実績表の型（行・絞り込み・表）は deck-api の `RunTallyRow`・`RunTallyQuery`・`RunTallyTable`
+// （`run_tally.rs`）。GET の口（`http/run_tally.rs`）はそのまま返す。
 
 /// 台帳を読み直した（Track, セッション）ごとの最後の決着。
 #[derive(Default)]
@@ -960,7 +913,7 @@ impl Ledger {
 /// - 中央値は、結果を問わずその行の組すべての費用と所要時間。2つ以上の Track に紐づくセッションは、
 ///   それぞれの Track の行に全額が入っているので、その値で数える。
 /// - 並びは種類の名前順、同じ種類の中は件数の多い順。
-pub(crate) fn tally(text: &str, filter: &TallyFilter) -> Vec<RunTally> {
+pub(crate) fn tally(text: &str, filter: &RunTallyQuery) -> Vec<RunTallyRow> {
     let ledger = Ledger::read(text);
     type Group = (String, Option<String>, Option<String>, Option<Effort>);
     let mut groups: Vec<(Group, Vec<&LedgerEntry>)> = Vec::new();
@@ -985,10 +938,10 @@ pub(crate) fn tally(text: &str, filter: &TallyFilter) -> Vec<RunTally> {
         }
     }
 
-    let mut rows: Vec<RunTally> = groups
+    let mut rows: Vec<RunTallyRow> = groups
         .into_iter()
         .map(|((kind, executor, model, effort), members)| {
-            let mut row = RunTally {
+            let mut row = RunTallyRow {
                 kind,
                 executor,
                 model,
@@ -999,7 +952,8 @@ pub(crate) fn tally(text: &str, filter: &TallyFilter) -> Vec<RunTally> {
                 abandoned: 0,
                 failed: 0,
                 median_cost_micro_usd: median(members.iter().map(|e| e.run.cost_micro_usd)),
-                median_active_ms: median(members.iter().map(|e| e.run.active_ms)),
+                median_active_ms: i64::try_from(median(members.iter().map(|e| e.run.active_ms)))
+                    .unwrap_or(i64::MAX),
                 thin: false,
             };
             for entry in &members {
@@ -1011,7 +965,7 @@ pub(crate) fn tally(text: &str, filter: &TallyFilter) -> Vec<RunTally> {
                     RunOutcome::Adopted => row.adopted += 1,
                 }
             }
-            row.thin = row.runs < THIN_RUNS;
+            row.thin = row.runs < RUN_TALLY_THIN_RUNS;
             row
         })
         .collect();
@@ -1047,11 +1001,11 @@ where
 impl Service {
     /// 実績の台帳から、種類 × 実行役ごとの実績表を作る（#247 の③）。GET の口と CLI はこれを使う。
     /// ファイルを同期で読んで数える（4 MiB まで）ので、非同期の口からは `spawn_blocking` で呼ぶ。
-    pub fn run_outcome_tally(&self, filter: &TallyFilter) -> std::io::Result<RunTallyReport> {
+    pub fn run_outcome_tally(&self, filter: &RunTallyQuery) -> std::io::Result<RunTallyTable> {
         // ファイルの場所だけ借りる。読むあいだは台帳を止めない（足す行は書きかけなら読み飛ばし、
         // 切り詰めは置き換えで書くので、読むのは前か後のどちらかの中身になる）。
         let Some(file) = lock(&self.run_outcomes).file.clone() else {
-            return Ok(RunTallyReport {
+            return Ok(RunTallyTable {
                 recording: false,
                 rows: Vec::new(),
             });
@@ -1061,7 +1015,7 @@ impl Service {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        Ok(RunTallyReport {
+        Ok(RunTallyTable {
             recording: true,
             rows,
         })
@@ -1174,7 +1128,7 @@ mod tests {
         ]
         .join("\n");
 
-        let rows = tally(&text, &TallyFilter::default());
+        let rows = tally(&text, &RunTallyQuery::default());
         let shape: Vec<_> = rows
             .iter()
             .map(|r| (r.kind.as_str(), r.model.as_deref(), r.runs, r.thin))
@@ -1198,10 +1152,10 @@ mod tests {
         assert_eq!(rows[0].median_cost_micro_usd, 5);
 
         // 時刻は最後の決着で見る。since は含み、until は含まない（t4 の最後の決着は 15、t7 は 21）。
-        let window = TallyFilter {
+        let window = RunTallyQuery {
             since: Some(stamp(15)),
             until: Some(stamp(21)),
-            ..TallyFilter::default()
+            ..RunTallyQuery::default()
         };
         let counts: Vec<_> = tally(&text, &window)
             .iter()
@@ -1211,12 +1165,12 @@ mod tests {
             counts,
             [("implement".to_string(), Some("opus".to_string()), 3)]
         );
-        let other = TallyFilter {
+        let other = RunTallyQuery {
             project: Some(ProjectId("q".into())),
-            ..TallyFilter::default()
+            ..RunTallyQuery::default()
         };
         assert!(tally(&text, &other).is_empty());
-        assert!(tally("", &TallyFilter::default()).is_empty());
+        assert!(tally("", &RunTallyQuery::default()).is_empty());
     }
 
     #[test]
@@ -1257,9 +1211,9 @@ mod tests {
             r#"{"type":"run","v":1,"#.to_string(),
         ]
         .join("\n");
-        let only_p = TallyFilter {
+        let only_p = RunTallyQuery {
             project: Some(ProjectId("p".into())),
-            ..TallyFilter::default()
+            ..RunTallyQuery::default()
         };
         let rows = tally(&text, &only_p);
         let shape: Vec<_> = rows
@@ -1267,7 +1221,7 @@ mod tests {
             .map(|r| (r.executor.as_deref(), r.runs, r.adopted, r.reverted))
             .collect();
         assert_eq!(shape, [(Some("claude_code"), 2, 0, 2), (None, 1, 1, 0)]);
-        assert_eq!(tally(&text, &TallyFilter::default())[0].runs, 3);
+        assert_eq!(tally(&text, &RunTallyQuery::default())[0].runs, 3);
 
         // 切り詰めで戻しの前の行を捨てても、一覧の reverted から差し戻しを引き継ぐ。
         let mut reverted = Ledger::read(&text).reverted();
@@ -1287,7 +1241,7 @@ mod tests {
         })
         .unwrap();
         let after_trim = [kept, line("t1", "a", "p", Some("claude_code"))].join("\n");
-        let rows = tally(&after_trim, &TallyFilter::default());
+        let rows = tally(&after_trim, &RunTallyQuery::default());
         assert_eq!((rows[0].runs, rows[0].adopted, rows[0].reverted), (1, 0, 1));
         // 読んでいない引き継ぎの分も、次の切り詰めに残る。
         assert_eq!(Ledger::read(&after_trim).reverted().len(), 2);

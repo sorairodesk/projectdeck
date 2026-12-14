@@ -162,7 +162,7 @@ Deck が起動したセッションの費用を、期間を決めて、企画ご
 - **切り詰めのあと：** 残っている行だけを数えます。捨てた行の差し戻しは、先頭の一覧（`kept`）の `reverted` に（Track, セッション）を残して引き継ぎ、あとで採用し直されても差し戻しのまま数えます。
 - **止めているとき：** ファイルが読めずに記録を止めているときは、`recording` が `false` になります（行が空でも「まだ実績がない」とは限りません）。
 
-**GET の口：** `GET /v2/run-tally?project=&since=&until=` で、実績表（`RunTallyTable`：`recording` と行の `rows`）を返します。利用者と MCP の読み取りに使います。どの絞り込みも省けます（省けば台帳のすべて）。件数の少ない行も省かずに `thin` を付けて返し、割合は返さずに件数だけ返します。読めない時刻は 400 です。ほかの API と同じくトークンが要ります。型は deck-api の `run_tally.rs`（Swift にも書き出す）で、口は `src/http/run_tally.rs` です。
+**GET の口：** `GET /v2/run-tally?project=&since=&until=` で、実績表（`RunTallyTable`：`recording` と行の `rows`）を返します。利用者と MCP の読み取りに使います。どの絞り込みも省けます（省けば台帳のすべて）。件数の少ない行も省かずに `thin` を付けて返し、割合は返さずに件数だけ返します。読めない時刻は 400 です。ほかの API と同じくトークンが要ります。型は deck-api の `run_tally.rs`（Swift にも書き出す）で、service の集計もこの型をそのまま返します。口は `src/http/run_tally.rs` です。
 
 ## 失敗の記録（#150）
 

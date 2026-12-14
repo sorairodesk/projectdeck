@@ -301,7 +301,9 @@ pub struct LaneEntry {
     pub fixed: Vec<String>,
     /// 区画の見込み（つないだ Issue の `area:` ラベル）。確定にある名前は除く。
     pub planned: Vec<String>,
-    /// 区画が重なる採用済みの Track。
+    /// 区画が重なり、今ぶつかりうる Track（作業中と Preview の、まだ develop に入っていないもの）。
+    /// サービスは Todo どうしも数えるが、Todo は始めるときに区画のロックで順番になるので、ここでは除く
+    /// （[`collides_now`]）。カードには件数だけを出し、一覧は作業の詳細で出す。
     pub overlaps: Vec<LaneOverlap>,
     /// 重なりがなく、採用しても並列に走れる見込みか。見込みのある Idea・Todo のカードだけ。
     pub parallel: bool,
@@ -315,10 +317,24 @@ pub struct LaneOverlap {
     pub lanes: Vec<String>,
 }
 
-/// カードの区画の欄。見込みも重なりもなければ `None`。
-fn lane_entry(card: &TrackCard) -> Option<LaneEntry> {
+/// 区画が重なる相手が、今ぶつかりうるか。作業中（WIP）と Preview（マージ待ち・Review）だけを数える。
+/// Todo・Idea どうしはまだ走っておらず、Done は develop に入っている。見つからない Track も数えない。
+fn collides_now(snapshot: &StateSnapshot, track: &deck_api::TrackId) -> bool {
+    snapshot.tracks.iter().any(|other| {
+        &other.track.id == track
+            && matches!(other.track.column, Column::InProgress | Column::Preview)
+    })
+}
+
+/// カードの区画の欄。見込みも、今ぶつかりうる重なりもなければ `None`。
+fn lane_entry(snapshot: &StateSnapshot, card: &TrackCard) -> Option<LaneEntry> {
     let display = &card.display;
-    if display.planned_lanes.is_empty() && display.lane_overlaps.is_empty() {
+    let colliding = display
+        .lane_overlaps
+        .iter()
+        .filter(|o| collides_now(snapshot, &o.track))
+        .collect::<Vec<_>>();
+    if display.planned_lanes.is_empty() && colliding.is_empty() {
         return None;
     }
     let fixed = card.track.lanes.clone();
@@ -328,9 +344,8 @@ fn lane_entry(card: &TrackCard) -> Option<LaneEntry> {
         .filter(|lane| !fixed.contains(lane))
         .cloned()
         .collect::<Vec<_>>();
-    let overlaps = display
-        .lane_overlaps
-        .iter()
+    let overlaps = colliding
+        .into_iter()
         .map(|o| LaneOverlap {
             title: o.title.clone(),
             lanes: o.lanes.clone(),
@@ -866,7 +881,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
                 .unwrap_or_default(),
         },
         model: card.track.model.clone(),
-        lanes: lane_entry(card),
+        lanes: lane_entry(snapshot, card),
         proposed_by: card.display.proposed_by.clone(),
         idea: card
             .display
@@ -2085,6 +2100,44 @@ mod tests {
     }
 
     #[test]
+    fn only_running_or_unmerged_tracks_count_as_overlaps() {
+        let mut state = snapshot(vec![], vec![], vec![]);
+        let overlap = |id: &str| deck_api::CardLaneOverlap {
+            track: TrackId(id.into()),
+            title: format!("Track {id}"),
+            lanes: vec!["api".into()],
+        };
+        let mut card = track("t", "p", Column::Todo, vec![]);
+        card.display.lane_overlaps = ["todo", "wip", "preview", "done", "gone"]
+            .into_iter()
+            .map(overlap)
+            .collect();
+        state.tracks = vec![
+            card,
+            track("todo", "p", Column::Todo, vec![]),
+            track("wip", "p", Column::InProgress, vec![]),
+            track("preview", "p", Column::Preview, vec![]),
+            track("done", "p", Column::Done, vec![]),
+        ];
+        let lanes = board_cards(&state, "p", Column::Todo, at(), true)[0]
+            .lanes
+            .clone()
+            .unwrap();
+        let titles = lanes
+            .overlaps
+            .iter()
+            .map(|o| o.title.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(titles, ["Track wip", "Track preview"]);
+        // Todo どうしの重なりだけなら、区画の欄は出さない。
+        state.tracks[0].display.lane_overlaps = vec![overlap("todo")];
+        assert_eq!(
+            board_cards(&state, "p", Column::Todo, at(), true)[0].lanes,
+            None
+        );
+    }
+
+    #[test]
     fn board_card_tells_planned_lanes_from_fixed_ones() {
         let mut state = snapshot(vec![], vec![], vec![]);
         state.tracks = vec![track("t", "p", Column::Idea, vec![])];
@@ -2110,6 +2163,9 @@ mod tests {
             title: "別の作業".into(),
             lanes: vec!["api".into()],
         }];
+        state
+            .tracks
+            .push(track("u", "p", Column::InProgress, vec![]));
         let lanes = board_cards(&state, "p", Column::Idea, at(), true)[0]
             .lanes
             .clone()
@@ -2124,6 +2180,7 @@ mod tests {
             }]
         );
         assert!(!lanes.parallel);
+        state.tracks.pop();
         // 作業中のカードは重なりがなくても「並列に走れる見込み」は出さない。
         state.tracks[0].display.lane_overlaps = vec![];
         state.tracks[0].track.column = Column::InProgress;

@@ -30,7 +30,15 @@ a.work-body:hover { text-decoration: none; }
 .lane { font-size: var(--text-xs); line-height: var(--leading-normal); color: var(--ink-muted); border: var(--border-hair) solid var(--line-strong); border-radius: var(--radius-chip); padding: 0 var(--space-2); white-space: nowrap; }
 .lane-planned { border-style: dashed; color: var(--ink-subtle); background: transparent; }
 .lane-note { font-size: var(--text-xs); color: var(--ink-subtle); }
-.lane-overlap { color: var(--warn); overflow-wrap: anywhere; }
+.lane-overlap { color: var(--warn); border-color: var(--warn-line); }
+
+/* 前後の Track と待ちの行は1行に省き、全文は title と作業の詳細の「重なりと順番」で見る */
+.work-card .one-line { display: block; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.work-card .work-row.one-line { display: flex; }
+.work-card .badge.one-line { display: block; }
+.work-card .badge.one-line::before { display: inline-block; margin-right: var(--space-2); vertical-align: middle; }
+.relation-list { margin: 0 0 var(--space-3); padding-left: var(--space-5); display: grid; gap: var(--space-2); font-size: var(--text-sm); }
+.relation-text { margin: 0 0 var(--space-2); overflow-wrap: anywhere; }
 
 /* Idea の保留と見送り（#163）。保留中のカードは寝かせているので題を薄くし、マウスで触れていない間は
    カード全体も薄くする（触れない端末では操作が出たままなので、全体は薄くしない）。見送りの確かめは赤で分ける */

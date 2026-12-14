@@ -7,7 +7,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from merge_turn import TURN, WAIT, Pr, answer, decide, is_wip  # noqa: E402
+import merge_turn  # noqa: E402
+from merge_turn import ERROR_GITHUB, TURN, WAIT, Pr, answer, decide, is_wip, update  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 14, 12, 0, tzinfo=dt.timezone.utc)
 
@@ -60,6 +61,75 @@ class Decide(unittest.TestCase):
         turn, lines = decide([], NOW)
         self.assertIsNone(turn)
         self.assertIn("ない", lines[-1])
+
+
+class Labeled(unittest.TestCase):
+    def test_only_labeled_gets_the_turn(self):
+        turn, lines = decide([pr(10, "behind", labeled=False), pr(11, "behind")], NOW)
+        self.assertEqual(turn, 11)
+        self.assertIn("ラベルがない", lines[0])
+
+    def test_unlabeled_still_makes_others_wait(self):
+        turn, _ = decide([pr(10, "behind"), pr(20, "blocked", running=True, labeled=False)], NOW)
+        self.assertIsNone(turn)
+
+
+class Update(unittest.TestCase):
+    """GitHub の代わりに、呼ばれた API を記録して決まった答えを返す。"""
+
+    def setUp(self):
+        self.calls = []
+        self.heads = ["aaa", "aaa", "bbb"]
+        self._gh, self._sleep = merge_turn.gh_api, merge_turn.time.sleep
+
+        def fake(path, *extra):
+            self.calls.append((path, extra))
+            if path.endswith("/pulls/10"):
+                return {"head": {"sha": self.heads.pop(0) if len(self.heads) > 1 else self.heads[0]}}
+            return {}
+
+        merge_turn.gh_api = fake
+        merge_turn.time.sleep = lambda _secs: None
+
+    def tearDown(self):
+        merge_turn.gh_api, merge_turn.time.sleep = self._gh, self._sleep
+
+    def test_presses_with_head_then_dispatches_on_new_head(self):
+        prs = [pr(10, "behind", head="aaa", branch="lane-x")]
+        self.assertEqual(update("o/r", 10, prs, "ci.yml"), TURN)
+        self.assertEqual(self.calls[0], ("repos/o/r/pulls/10/update-branch", ("-X", "PUT", "-f", "expected_head_sha=aaa")))
+        self.assertEqual(self.calls[-1], ("repos/o/r/actions/workflows/ci.yml/dispatches", ("-X", "POST", "-f", "ref=lane-x")))
+
+    def test_no_dispatch_when_head_never_changes(self):
+        self.heads = ["aaa"]
+        prs = [pr(10, "behind", head="aaa", branch="lane-x")]
+        self.assertEqual(update("o/r", 10, prs, "ci.yml"), ERROR_GITHUB)
+        self.assertFalse(any("dispatches" in path for path, _ in self.calls))
+
+    def test_refused_press_gives_the_pr_back(self):
+        def refuse(path, *extra):
+            self.calls.append((path, extra))
+            if path.endswith("/update-branch"):
+                raise merge_turn.GitHubError("refusing to allow a GitHub App to create or update workflow")
+            return {}
+
+        merge_turn.gh_api = refuse
+        prs = [pr(10, "behind", head="aaa", branch="lane-x")]
+        self.assertEqual(update("o/r", 10, prs, "ci.yml", "auto-update"), TURN)
+        self.assertEqual(self.calls[1], ("repos/o/r/issues/10/labels/auto-update", ("-X", "DELETE")))
+        self.assertEqual(self.calls[2][0], "repos/o/r/issues/10/comments")
+        self.assertFalse(any("dispatches" in path for path, _ in self.calls))
+
+    def test_refused_press_without_label_is_an_error(self):
+        def refuse(path, *extra):
+            raise merge_turn.GitHubError("no")
+
+        merge_turn.gh_api = refuse
+        self.assertEqual(update("o/r", 10, [pr(10, "behind", head="aaa")]), ERROR_GITHUB)
+
+    def test_no_turn_presses_nothing(self):
+        self.assertEqual(update("o/r", None, [], "ci.yml"), TURN)
+        self.assertEqual(self.calls, [])
 
 
 class Answer(unittest.TestCase):
