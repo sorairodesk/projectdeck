@@ -463,7 +463,8 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                     {missing}
                 </span>
                 <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
-                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+                // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
+                {shown.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
             </button>
             {inline}
         </li>

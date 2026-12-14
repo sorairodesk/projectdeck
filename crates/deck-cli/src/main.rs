@@ -6,18 +6,20 @@ use deck_api::TOKEN_FILE_ENV;
 
 use deck_cli::{
     ATTENTION_USAGE, AttentionCommand, BOARD_USAGE, BoardCommand, COMPLETION_USAGE, COST_USAGE,
-    CliError, DEFAULT_SERVER, EXPORT_USAGE, Endpoint, IDEA_USAGE, IdeaCommand, PERF_USAGE,
-    REVIEW_SCORES_USAGE, SEARCH_STATS_USAGE, SEARCH_USAGE, SERVER_ENV, THREAD_USAGE, TRACK_USAGE,
-    ThreadCommand, TrackCommand, USAGE, WEEKLY_USAGE, attention_lines, attention_stats_lines,
-    bash_script, cost_lines, default_export_file, drift_lines, export_lines, fetch_attention_stats,
-    fetch_cost, fetch_drift, fetch_export, fetch_idea, fetch_ideas, fetch_perf,
-    fetch_review_scores, fetch_search_stats, fetch_state, fetch_weekly, find_track, idea_detail,
-    idea_lines, listed_ideas, listed_tracks, local_utc_offset, new_key, open_attention, parse,
-    parse_attention, parse_board, parse_cost, parse_export, parse_idea, parse_perf,
-    parse_review_scores, parse_search, parse_search_stats, parse_thread, parse_track, parse_weekly,
-    perf_lines, post, read_export, record_search, review_score_lines, run_answer, run_idea_add,
-    run_take, run_thread_draft, run_thread_new, run_thread_post, search, search_lines,
-    search_stats_lines, terminal_search_event, track_detail, track_lines, weekly_lines,
+    CliError, DEFAULT_SERVER, EXPORT_USAGE, Endpoint, IDEA_USAGE, IdeaCommand, MEASUREMENT_USAGE,
+    MeasurementCommand, PERF_USAGE, REVIEW_SCORES_USAGE, SEARCH_STATS_USAGE, SEARCH_USAGE,
+    SERVER_ENV, THREAD_USAGE, TRACK_USAGE, ThreadCommand, TrackCommand, USAGE, WEEKLY_USAGE,
+    attention_lines, attention_stats_lines, bash_script, cost_lines, default_export_file,
+    drift_lines, export_lines, fetch_attention_stats, fetch_cost, fetch_drift, fetch_export,
+    fetch_idea, fetch_ideas, fetch_measurements, fetch_perf, fetch_review_scores,
+    fetch_search_stats, fetch_state, fetch_weekly, find_track, idea_detail, idea_lines,
+    listed_ideas, listed_tracks, local_utc_offset, measurement_lines, measurement_list_lines,
+    new_key, open_attention, parse, parse_attention, parse_board, parse_cost, parse_export,
+    parse_idea, parse_measurement, parse_perf, parse_review_scores, parse_search,
+    parse_search_stats, parse_thread, parse_track, parse_weekly, perf_lines, post, read_export,
+    record_search, remove_measurement, review_score_lines, run_answer, run_idea_add, run_take,
+    run_thread_draft, run_thread_new, run_thread_post, search, search_lines, search_stats_lines,
+    set_measurement, target_text, terminal_search_event, track_detail, track_lines, weekly_lines,
     write_export, zsh_script,
 };
 
@@ -25,7 +27,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -71,6 +73,9 @@ fn main() -> ExitCode {
     }
     if first == Some("cost") {
         return finish(run_cost(&args, server));
+    }
+    if first == Some("measurement") {
+        return finish(run_measurement(&args, server));
     }
     if first == Some("export") {
         return finish(run_export(&args, server));
@@ -325,6 +330,36 @@ fn run_cost(args: &[String], server: Option<String>) -> Result<(), CliError> {
             local_utc_offset(),
         ));
         Ok(())
+    }
+}
+
+fn run_measurement(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    match parse_measurement(args, server)? {
+        MeasurementCommand::List(cmd) => {
+            let list = fetch_measurements(&cmd.server)?;
+            if cmd.json {
+                return print_json(&list);
+            }
+            print_lines(measurement_list_lines(&list, local_utc_offset()));
+            Ok(())
+        }
+        MeasurementCommand::Set(cmd) => {
+            let attached = set_measurement(&cmd)?;
+            if cmd.json {
+                return print_json(&attached);
+            }
+            println!("計測の契約を付けた:");
+            print_lines(measurement_lines(&attached, local_utc_offset()));
+            Ok(())
+        }
+        MeasurementCommand::Remove(cmd) => {
+            remove_measurement(&cmd)?;
+            println!(
+                "{} の計測の契約を外した（付いていなければ何もしていない）",
+                target_text(&cmd.target)
+            );
+            Ok(())
+        }
     }
 }
 

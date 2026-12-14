@@ -9,7 +9,7 @@
    0件でも出ていて意味が読めなかったので消す（#311）。見出しの下はすぐタブと一覧が続く */
 .attention-list .column-heading { gap: var(--space-6); border-bottom: 0; }
 .attention-list, .attention-detail { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
-.attention-items { display: flex; flex-direction: column; gap: var(--space-4); }
+.attention-items { display: flex; flex-direction: column; gap: calc(var(--space-4) * var(--list-scale)); }
 .attention-items li { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
 .attention-list .tabs { display: flex; gap: var(--space-4); }
 .attention-item {

@@ -45,7 +45,7 @@ final class DeckModelTests: XCTestCase {
         XCTAssertEqual(status.last, "最後は 権限の確認待ち")
     }
 
-    func testAnswerRetriesWithTheSameKey() async throws {
+    func testAnswerQueuesWhenOfflineAndResendsWithTheSameKey() async throws {
         let answered = try fixture("attention_item_decision")
         let transport = FakeTransport([
             .status(200, try fixture("state_snapshot")), .failure(.timedOut), .status(200, answered),
@@ -55,17 +55,22 @@ final class DeckModelTests: XCTestCase {
         let item = try XCTUnwrap(model.state?.attention.first)
         let answer = AttentionAnswer.allow(AllowAnswer(remember: false, edited_input: nil, edited_risk: nil))
 
+        // 届かなければ失敗にせず、未送信として待つ（#219②）。
         let first = await model.answer(item, with: answer)
-        XCTAssertFalse(first)
-        XCTAssertNotNil(model.notice)
-        let second = await model.answer(item, with: answer)
-        XCTAssertTrue(second)
+        XCTAssertTrue(first)
+        XCTAssertNil(model.notice)
+        XCTAssertEqual(model.answerQueue.count, 1)
+        XCTAssertEqual(model.state?.attention.count, 1)
+
+        let emptied = await model.sendQueuedAnswers()
+        XCTAssertTrue(emptied)
 
         let keys = try transport.requests.dropFirst().map {
             try DeckJSON.decoder().decode(AnswerRequest.self, from: $0.httpBody!).idempotency_key
         }
         XCTAssertEqual(keys.count, 2)
         XCTAssertEqual(keys[0], keys[1])
+        XCTAssertTrue(model.answerQueue.isEmpty)
         XCTAssertEqual(model.state?.attention.count, 0)
         XCTAssertEqual(model.resolved.count, 1)
     }
