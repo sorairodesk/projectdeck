@@ -495,9 +495,20 @@ struct AdoptArgs {
     approval: String,
 }
 
-/// 承認の1行を、空白をまとめた1行にする。空と長すぎるものは断る。
+/// 見えない書式の文字（幅のない空白・向きの上書きなど）。承認の1行から取り除く。
+fn invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{feff}')
+}
+
+/// 承認の1行を、空白をまとめ、見えない文字を除いた1行にする。空と長すぎるものは断る。
 fn approval_line(text: &str) -> Result<String, ApiError> {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let visible: String = text
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .filter(|c| !invisible(*c))
+        .collect();
+    let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return Err(invalid(
             "approval に、利用者がどこで・いつ指示したかを1行で書く（例：Duet のチャット 2026-12-14 11:38 JST、利用者の指示）",
@@ -511,13 +522,39 @@ fn approval_line(text: &str) -> Result<String, ApiError> {
     Ok(line)
 }
 
-/// 採用を残す Issue のコメント。公開のリポジトリに書くので、`@` で人を呼ばないよう全角にする。
+/// 公開の Issue のコメントに、外から来た文（題・承認の1行）を書くときの形。人を呼ぶ `@`、ほかの Issue を
+/// 指す `#`、Markdown と HTML の記号を全角にし、ただの文として見せる。秘密らしいものは伏せる。
+fn plain_text(text: &str) -> String {
+    crate::redact::redacted(text)
+        .chars()
+        .map(|c| match c {
+            '@' => '＠',
+            '#' => '＃',
+            '<' => '＜',
+            '>' => '＞',
+            '[' => '［',
+            ']' => '］',
+            '(' => '（',
+            ')' => '）',
+            '!' => '！',
+            '`' => '｀',
+            '*' => '＊',
+            '_' => '＿',
+            '|' => '｜',
+            '\\' => '＼',
+            '~' => '～',
+            c if invisible(c) => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+/// 採用を残す Issue のコメント。送り手と時刻（Deck が決めるもの）を先に書く。
 fn adopt_comment(title: &str, agent: &str, approval: &str, now: Timestamp) -> String {
-    let plain = |text: &str| text.replace('@', "＠");
     format!(
-        "Deck の窓口から、この Issue の Track「{}」を Idea から Todo に上げました（採用）。\n\n- 承認：{}\n- 送り手：{agent}\n- Deck が受けた時刻：{now}",
-        plain(title),
-        plain(approval),
+        "Deck の窓口から、この Issue の Track「{}」を Idea から Todo に上げました（採用）。\n\n- 送り手：{agent}\n- Deck が受けた時刻：{now}\n- 承認（送り手が書いた1行）：{}",
+        plain_text(title),
+        plain_text(approval),
     )
 }
 
@@ -545,6 +582,13 @@ impl Service {
                 .iter()
                 .find(|t| t.id == args.track && t.archived_at.is_none())
                 .ok_or_else(|| not_found(format!("Track {}", args.track)))?;
+            if merge_queue::adopted_column(found.column) {
+                return Err(conflict(format!(
+                    "Track「{}」はもう採用済み（「{}」にある）なので、何もしない",
+                    found.title,
+                    super::super::tracks::column_name(found.column)
+                )));
+            }
             if found.column != Column::Idea {
                 return Err(conflict(format!(
                     "Track「{}」は Idea ではなく「{}」にあるので動かさない。この道具は Idea から Todo に上げるだけ",

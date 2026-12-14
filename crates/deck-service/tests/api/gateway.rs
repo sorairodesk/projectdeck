@@ -297,6 +297,26 @@ async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
     )
     .await;
     assert!(is_error, "列は選べない");
+    let (is_error, _) = gateway_tool(
+        &app,
+        &duet,
+        "adopt_track",
+        adopt_args(&track.id.0, "\u{200b}\u{202e} \u{feff}"),
+    )
+    .await;
+    assert!(is_error, "見えない文字だけの承認は断る");
+    // Track のトークンには採用の道具はない。
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let track_token = made["token"].as_str().unwrap().to_owned();
+    let (is_error, _) = gateway_tool(
+        &app,
+        &track_token,
+        "adopt_track",
+        adopt_args(&track.id.0, "Duet のチャット"),
+    )
+    .await;
+    assert!(is_error, "Track のトークンでは上げられない");
     assert_eq!(card_of(&h.state().await, 1).track.column, Column::Idea);
     assert!(h.github.state().comments.is_empty());
 
@@ -306,7 +326,7 @@ async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
         "adopt_track",
         adopt_args(
             &track.id.0,
-            "Duet のチャット\n 2026-12-14 11:38 JST、@someone の指示",
+            "Duet のチャット\n 2026-12-14 11:38 JST、@someone の指示 <!-- #2 [x](u) -->",
         ),
     )
     .await;
@@ -328,7 +348,7 @@ async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
     };
     assert_eq!(
         post.body,
-        "窓口（duet）が、利用者の承認を受けて列を「Idea」から「Todo」に上げた。承認：Duet のチャット 2026-12-14 11:38 JST、@someone の指示"
+        "窓口（duet）が、利用者の承認を受けて列を「Idea」から「Todo」に上げた。承認：Duet のチャット 2026-12-14 11:38 JST、@someone の指示 <!-- #2 [x](u) -->"
     );
 
     // つないだ Issue にも同じことを書く。公開の Issue で人を呼ばない。
@@ -340,6 +360,10 @@ async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
     assert!(body.contains("Idea から Todo に上げました"), "{body}");
     assert!(body.contains("- 送り手：duet"), "{body}");
     assert!(body.contains("＠someone") && !body.contains('@'), "{body}");
+    assert!(
+        body.ends_with("＜！-- ＃2 ［x］（u） --＞") && !body.contains('#') && !body.contains('<'),
+        "{body}"
+    );
 
     // Idea にない Track は動かさない（2度目も、Todo より先へも）。
     let (is_error, text) = gateway_tool(
@@ -349,7 +373,20 @@ async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
         adopt_args(&track.id.0, "もう一度"),
     )
     .await;
-    assert!(is_error && text.to_string().contains("Todo"), "{text}");
+    assert!(is_error && text.to_string().contains("採用済み"), "{text}");
+    // Done の Track も上げない（この道具は Idea からだけ）。
+    let other = card_of(&h.state().await, 2).track;
+    let done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("done-2")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{}", other.id.0), &done).await).await;
+    let (is_error, text) =
+        gateway_tool(&app, &duet, "adopt_track", adopt_args(&other.id.0, "a")).await;
+    assert!(
+        is_error && text.to_string().contains("Idea ではなく"),
+        "{text}"
+    );
     assert_eq!(h.github.state().comments.len(), 1);
     let (is_error, _) = gateway_tool(&app, &duet, "adopt_track", adopt_args("nope", "a")).await;
     assert!(is_error, "ない Track は断る");
