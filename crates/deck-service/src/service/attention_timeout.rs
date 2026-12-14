@@ -133,7 +133,7 @@ const REMIND_TRIES: u32 = 3;
 pub(crate) fn ask_timeout_properties() -> Map<String, Value> {
     let properties = json!({
         "deadline_minutes": { "type": "integer", "minimum": DEADLINE_MINUTES_MIN, "maximum": DEADLINE_MINUTES_MAX, "description": "答えの期限（今から何分後か、1〜43200）。省くと 1440（24時間）" },
-        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡すときだけ使える）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
+        "on_timeout": { "type": "string", "enum": ["hold", "proceed", "cancel"], "description": "期限までに答えがなかったときにすること。hold は待ち続ける（期限切れの印だけ付く）、proceed は recommended の選択肢で答えたことにして進める（options と recommended を渡すときだけ使える。戻せない判断には使えない）、cancel は取り下げて、その判断が要る手順をやめるよう伝える。省くと hold" },
         "premise": { "type": "string", "description": "問いの前提の印（200 文字まで）。key=value の形（例 pr/123=abc123、doc/plan.md=v3）にすると、dot は supersede_asks で同じ key の古い value の問いをまとめて失効させられる。同じ問いでも premise が違えば別の問いとして開く（前の問いは自動では失効しない）" },
         "replaces": { "type": "string", "description": "前提が変わって出し直すときの、前の問いの attention の ID（自分が出した ask_user の問いだけ）。前の問いが開いていれば失効させ、応答の superseded に返す" },
         "reversible": { "type": "boolean", "description": "どの選択肢を選んでも、あとで元に戻せるか（Git の revert、Track を元の列に戻す、などで）。true にすると、利用者が寝ている間（おやすみモード）は Deck が recommended の選択肢で答えて進める。外の人に届く、お金、本番、データの削除、採用（Idea から先へ動かす）に関わる問いは true にしない。迷うなら省く（省くと、夜は朝まで待つ）" },
@@ -283,14 +283,22 @@ fn escalates(item: &AttentionItem) -> bool {
         && (item.risk == Some(RiskTier::Irreversible) || cannot_undo(item))
 }
 
-/// やり直せない判断待ちか。戻し方が `irreversible` か、戻し方がなくリスクが `irreversible`。
-/// おやすみモードの夜は、これだけを知らせ直す。
+/// やり直せない判断待ちか（[`AttentionItem::cannot_undo`]）。おやすみモードの夜は、これだけを知らせ直す。
 fn cannot_undo(item: &AttentionItem) -> bool {
-    match &item.reversal {
-        Some(plan) => plan.reversibility == Reversibility::Irreversible,
-        None => item.risk == Some(RiskTier::Irreversible),
-    }
+    item.cannot_undo()
 }
+
+/// 進める答え（選択肢を選ぶこと）を断る判断待ちか（#268③）。戻し方のない戻せない判断
+/// （[`AttentionItem::lacks_rollback`]）で、Deck 自身が中身を決めて出す承認（bot の書き込み・採用の
+/// 承認）でないもの。dot・クラウド・「使っていいよ」の頼み・期限の答え・おやすみモードの答えは、どれも
+/// `check_answer` を通るので、同じ決まりになる。
+pub(crate) fn refuses_proceeding(item: &AttentionItem) -> bool {
+    item.lacks_rollback() && !is_dot_write(&item.id) && !merge_queue::is_promote(&item.id)
+}
+
+/// 取り下げた戻し方のない戻せない判断について、エージェントに返す聞き直しの頼み（#268③）。
+pub(crate) const ROLLBACK_REASK: &str = "戻し方のない戻せない判断だったので、Deck は選んで進める答えを受け付けず、利用者が取り下げました。\
+進めるなら、reversibility と rollback（通したあとの戻し方か、戻せないなら傷を小さくする手）を付けて ask_user で聞き直してください。";
 
 /// 知らせ直した回数と、最後に知らせ直した（または諦めた）時刻。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1196,6 +1204,19 @@ mod tests {
         assert_eq!(reminders.due(vec![day.clone()], now).len(), 1);
         reminders.record(&day.id, now, false);
         assert!(reminders.due(vec![day], now).is_empty(), "3回で諦める");
+    }
+
+    #[test]
+    fn bot_write_approvals_are_not_refused_for_lacking_a_rollback() {
+        let mut ask = item("dot-ask:c:1", AttentionKind::Decision);
+        ask.risk = Some(RiskTier::Irreversible);
+        assert!(refuses_proceeding(&ask));
+        // Deck が中身を決めて出す承認は、承認すると行うことが決まっているので断らない。
+        let mut write = ask.clone();
+        write.id = AttentionId(format!("{}1", super::super::dot_writes::DOT_WRITE_PREFIX));
+        assert!(!refuses_proceeding(&write));
+        ask.risk = Some(RiskTier::ReversibleWrite);
+        assert!(!refuses_proceeding(&ask));
     }
 
     #[test]

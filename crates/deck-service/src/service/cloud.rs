@@ -1212,6 +1212,12 @@ impl Service {
                         answer
                     }
                     Some(AttentionAnswer::Text(text)) => json!({ "text": text.text }),
+                    // 戻し方のない戻せない判断は、戻し方を付けて聞き直すよう添える（#268③）。
+                    Some(AttentionAnswer::Dismiss(_))
+                        if super::attention_timeout::refuses_proceeding(&item) =>
+                    {
+                        json!({ "dismissed": true, "reask": super::attention_timeout::ROLLBACK_REASK })
+                    }
                     Some(AttentionAnswer::Dismiss(_)) => json!({ "dismissed": true }),
                     _ => Value::Null,
                 };
