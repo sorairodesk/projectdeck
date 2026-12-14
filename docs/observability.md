@@ -178,6 +178,13 @@ Deck が起動したセッションの費用を、期間を決めて、企画ご
 
 **GET の口：** `GET /v2/run-tally?project=&since=&until=` で、実績表（`RunTallyTable`：`recording` と行の `rows`）を返します。利用者と MCP の読み取りに使います。どの絞り込みも省けます（省けば台帳のすべて）。件数の少ない行も省かずに `thin` を付けて返し、割合は返さずに件数だけ返します。読めない時刻は 400 です。ほかの API と同じくトークンが要ります。型は deck-api の `run_tally.rs`（Swift にも書き出す）で、service の集計もこの型をそのまま返します。口は `src/http/run_tally.rs` です。
 
+**振り分けの提案（#247 の④）：** `GET /v2/model-suggestion?kind=&project=` で、仕事の種類ごとに向いていそうな実行役（`ModelSuggestion`：提案 `pick`、試す候補 `explore`、根拠の文 `note`）を返します。数えるのは実績表の行で、判定は `src/service/model_suggest.rs` です。
+
+- 件数が `RUN_TALLY_THIN_RUNS`（5）より少ない実行役と、モデルの分からない行は候補にしません。候補がなければ「提案なし（件数が足りない）」です。
+- 順位は採用の Beta 分布 Beta(採用 + 1, 件数 − 採用 + 1) の平均です。上の2つの差が 0.05 以内のときだけ、費用の中央値の安い方を上にします。
+- 2番手の 90% 信用区間の上端が1番手の平均を超えるときだけ、2番手を「試す候補」として添えます。乱数は使わず、同じ実績からはいつも同じ答えです。
+- 提案は根拠つきの目安で、Deck はこれでモデルを変えません（Track・企画の設定と起動の要求が優先）。dot は `deck_state` の `model_suggestions`（名指ししたときだけ返す）と、`create_track` に `kind` を付けたときの答えの `model_suggestion` で読みます。自動で振り分けるか（#247 の⑤）は利用者が決めます。
+
 ## 失敗の記録（#150）
 
 `crates/deck-service/src/service/merge_queue/incidents.rs`。

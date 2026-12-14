@@ -1,0 +1,30 @@
+{
+  "explore": {
+    "adopted": 3,
+    "adoption_permille": 571,
+    "effort": "high",
+    "evidence": "この種類では opus（claude_code・high）が 5 件中 3 件採用",
+    "executor": "claude_code",
+    "high_permille": 847,
+    "low_permille": 271,
+    "median_cost_micro_usd": 3100000,
+    "model": "opus",
+    "runs": 5
+  },
+  "kind": "implement",
+  "note": "この種類では sonnet（claude_code・high）が 12 件中 9 件採用。提案は根拠つきの目安で、Track・企画の設定のモデルが優先",
+  "pick": {
+    "adopted": 9,
+    "adoption_permille": 714,
+    "effort": "high",
+    "evidence": "この種類では sonnet（claude_code・high）が 12 件中 9 件採用",
+    "executor": "claude_code",
+    "high_permille": 887,
+    "low_permille": 505,
+    "median_cost_micro_usd": 1350000,
+    "model": "sonnet",
+    "runs": 12
+  },
+  "project": "project-deck",
+  "recording": true
+}
