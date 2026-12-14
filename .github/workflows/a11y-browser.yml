@@ -156,6 +156,7 @@ jobs:
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/startup.mjs target/startup-web http://127.0.0.1:18768 5
       - name: 遅れて読む画面の部品が読めるか
+        timeout-minutes: 10
         run: |
           target/debug/examples/dev_server --sample 127.0.0.1:18770 &
           server=$!
