@@ -1,0 +1,16 @@
+{
+  "adoptions": [
+    {
+      "at": "2026-12-14T03:00:00Z",
+      "by": {
+        "kind": "user"
+      }
+    }
+  ],
+  "created_at": "2026-12-14T01:00:00Z",
+  "created_by": {
+    "data": "project-p",
+    "kind": "dot"
+  },
+  "track": "tr-dot"
+}

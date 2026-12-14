@@ -22,6 +22,15 @@ Issue が立っただけ、ラベルや Status を変えただけで、実装の
 
 GitHub Projects の Status は、Track の列を動かしません。
 
+### 作った人と採用の記録（`deck-store/src/sqlite/provenance.rs`、#319）
+
+Track ごとに、だれが作ったか（利用者・dot・Duet・窓口のエージェント・GitHub からの取り込み）と、Idea から上げた（採用した）記録（いつ・だれが・窓口なら承認の一行）を残します。`GET /v2/track-provenance?track=…` で読めます。あとから見るための記録で、マージキューの判定には使いません。
+
+- 表は `track_creators` と `track_adoptions`（V39）。Track の書き込みと同じトランザクションで書きます。
+- 作った記録がない Track は「取り込み」として読みます。GitHub の Issue から入った Track と、この記録より前の版で作った Track がこれです。
+- 採用の記録は、Idea から Todo・作業中・Preview に上げたとき（利用者の画面・HTTP と `adopt_track`）と、利用者がはじめからその列に作ったときに残します。Done から戻すときは残しません。
+- 読めない種類の記録（新しい版が足したもの）は読み飛ばします。
+
 ## Idea の精査・保留・見送り（#163）
 
 - **精査：** Muse（掲示板の `board_idea_review`）と bot（Deck の `review_idea`。承認は Issue 化と同じ設定）が、Issue に `<!-- deck-idea-review: … -->` で始まるコメントを書きます。目印は Deck が作り、AI は勧めを書くだけです。Deck が読むのは、Deck の GitHub アカウントが書いたコメントだけです（`deck-sources/src/github/triage.rs`、[security.md](security.md#github-との境目と実装の許可)）。

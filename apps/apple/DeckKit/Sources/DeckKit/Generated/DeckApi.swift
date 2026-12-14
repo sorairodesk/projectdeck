@@ -6458,6 +6458,94 @@ public struct ToolUseBlock: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// Track を作った・採用したのがだれか（#319）。あとから見るための記録で、マージキューの判定には
+/// 使わない（採用は利用者だけの操作なので、判定は列で足りる）。
+public enum TrackActor: Codable, Sendable, Equatable, Hashable {
+	/// 利用者（画面・HTTP の操作）。
+	case user
+	/// 統括の bot（dot）。
+	case dot(CoordinatorId)
+	/// Duet（Deck の MCP）。
+	case duet
+	/// MCP 窓口のエージェント（トークンの名前）。
+	case gateway(String)
+	/// GitHub の Issue から取り込んだ Track。作った人を残す前の版で作った Track もこれにする。
+	case imported
+
+	enum CodingKeys: String, CodingKey, Codable {
+		case user,
+			dot,
+			duet,
+			gateway,
+			imported
+	}
+
+	private enum ContainerCodingKeys: String, CodingKey {
+		case kind, data
+	}
+
+	public init(from decoder: Decoder) throws {
+		let container = try decoder.container(keyedBy: ContainerCodingKeys.self)
+		if let type = try? container.decode(CodingKeys.self, forKey: .kind) {
+			switch type {
+			case .user:
+				self = .user
+				return
+			case .dot:
+				if let content = try? container.decode(CoordinatorId.self, forKey: .data) {
+					self = .dot(content)
+					return
+				}
+			case .duet:
+				self = .duet
+				return
+			case .gateway:
+				if let content = try? container.decode(String.self, forKey: .data) {
+					self = .gateway(content)
+					return
+				}
+			case .imported:
+				self = .imported
+				return
+			}
+		}
+		throw DecodingError.typeMismatch(TrackActor.self, DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Wrong type for TrackActor"))
+	}
+
+	public func encode(to encoder: Encoder) throws {
+		var container = encoder.container(keyedBy: ContainerCodingKeys.self)
+		switch self {
+		case .user:
+			try container.encode(CodingKeys.user, forKey: .kind)
+		case .dot(let content):
+			try container.encode(CodingKeys.dot, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .duet:
+			try container.encode(CodingKeys.duet, forKey: .kind)
+		case .gateway(let content):
+			try container.encode(CodingKeys.gateway, forKey: .kind)
+			try container.encode(content, forKey: .data)
+		case .imported:
+			try container.encode(CodingKeys.imported, forKey: .kind)
+		}
+	}
+}
+
+/// Track を採用した（Idea から Todo・作業中・Preview へ上げた）記録1つ（#319）。
+public struct TrackAdoption: Codable, Sendable, Equatable, Hashable {
+	public let at: Date
+	public let by: TrackActor
+	/// 利用者の承認の文（窓口の `adopt_track` で上げたとき、どこで・いつ指示したか）。利用者が自分で
+	/// 上げたときは省く。
+	public let approval: String?
+
+	public init(at: Date, by: TrackActor, approval: String?) {
+		self.at = at
+		self.by = by
+		self.approval = approval
+	}
+}
+
 /// `POST /v2/tracks/{track}/links` と `.../links/remove` の本文。
 public struct TrackLinkRequest: Codable, Sendable, Equatable, Hashable {
 	public let item: TrackItem
@@ -6466,6 +6554,23 @@ public struct TrackLinkRequest: Codable, Sendable, Equatable, Hashable {
 	public init(item: TrackItem, idempotency_key: IdempotencyKey) {
 		self.item = item
 		self.idempotency_key = idempotency_key
+	}
+}
+
+/// Track の出所（#319）：作った人と、採用の記録。
+public struct TrackProvenance: Codable, Sendable, Equatable, Hashable {
+	public let track: TrackId
+	public let created_by: TrackActor
+	/// 作った人を記録した時刻。取り込んだ Track と、記録を残す前の版の Track は省く。
+	public let created_at: Date?
+	/// 古い順。採用していなければ空（省く）。
+	public let adoptions: [TrackAdoption]?
+
+	public init(track: TrackId, created_by: TrackActor, created_at: Date?, adoptions: [TrackAdoption]?) {
+		self.track = track
+		self.created_by = created_by
+		self.created_at = created_at
+		self.adoptions = adoptions
 	}
 }
 

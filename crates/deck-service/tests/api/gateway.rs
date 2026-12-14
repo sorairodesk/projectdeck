@@ -334,6 +334,23 @@ async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
     assert_eq!(adopted["status"], "adopted");
     assert_eq!(adopted["thread"], "written");
     assert_eq!(card_of(&h.state().await, 1).track.column, Column::Todo);
+    // 採用の記録に、窓口の名前と承認の1行が残る（#319）。取り込んだ Track なので作った人は取り込み。
+    let made: TrackProvenance = read(
+        h.get(&format!("{TRACK_PROVENANCE_PATH}?track={}", track.id.0))
+            .await,
+    )
+    .await;
+    assert_eq!(made.created_by, TrackActor::Imported);
+    assert_eq!(
+        made.adoptions,
+        [TrackAdoption {
+            at: made.adoptions[0].at,
+            by: TrackActor::Gateway("duet".into()),
+            approval: Some(
+                "Duet のチャット 2026-12-14 11:38 JST、@someone の指示 <!-- #2 [x](u) -->".into()
+            ),
+        }]
+    );
 
     // Track のスレッドに、送り手と承認の1行が残る。
     let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
