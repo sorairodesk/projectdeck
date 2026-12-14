@@ -756,21 +756,38 @@ fn turn(c: &Connection, rev: Rev) -> Result<TurnFinished, StoreError> {
         c,
         "SELECT * FROM turns_finished WHERE rev = ?1",
         [rev.0],
-        |row| {
-            Ok(TurnFinished {
-                session: SessionId(row.get("session")?),
-                turn_id: row.get::<_, Option<String>>("turn_id")?.map(TurnId),
-                is_error: row.get("is_error")?,
-                stop_reason: row.get("stop_reason")?,
-                duration_ms: row.get("duration_ms")?,
-                usage: Usage {
-                    input_tokens: row.get("input_tokens")?,
-                    output_tokens: row.get("output_tokens")?,
-                    cache_read_tokens: row.get("cache_read_tokens")?,
-                    cost_usd: row.get("cost_usd")?,
-                },
-            })
+        read_turn,
+    )
+}
+
+fn read_turn(row: &Row<'_>) -> Result<TurnFinished, StoreError> {
+    Ok(TurnFinished {
+        session: SessionId(row.get("session")?),
+        turn_id: row.get::<_, Option<String>>("turn_id")?.map(TurnId),
+        is_error: row.get("is_error")?,
+        stop_reason: row.get("stop_reason")?,
+        duration_ms: row.get("duration_ms")?,
+        usage: Usage {
+            input_tokens: row.get("input_tokens")?,
+            output_tokens: row.get("output_tokens")?,
+            cache_read_tokens: row.get("cache_read_tokens")?,
+            cost_usd: row.get("cost_usd")?,
         },
+    })
+}
+
+/// [`crate::DeckStore::finished_turns`]。終わった時刻は出来事（`events.at`）から取る。
+pub(super) fn finished_turns(
+    c: &Connection,
+    since: deck_api::Timestamp,
+    until: deck_api::Timestamp,
+) -> Result<Vec<(deck_api::Timestamp, TurnFinished)>, StoreError> {
+    many(
+        c,
+        "SELECT e.at AS finished_at, t.* FROM turns_finished t JOIN events e ON e.rev = t.rev
+         WHERE e.at >= ?1 AND e.at < ?2 ORDER BY t.rev",
+        [since.unix_secs(), until.unix_secs()],
+        |row| Ok((time(row.get("finished_at")?)?, read_turn(row)?)),
     )
 }
 
