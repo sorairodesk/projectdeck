@@ -89,6 +89,7 @@ pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDep
 mod harness;
 pub use harness::apply_work_harness;
 mod decision_packs;
+pub use run_outcomes::{RunTally, RunTallyReport, THIN_RUNS, TallyFilter};
 mod lane_lock;
 mod lane_plan;
 mod measurement;
