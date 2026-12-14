@@ -584,7 +584,9 @@ fn DotComposer(
 ) -> impl IntoView {
     use crate::outbox::Outbox;
     use crate::view::composer::{Composer, Draft};
-    use crate::view::send_queue::{OutboxView, QueueOwner, QueuedMessages, drain_outbox};
+    use crate::view::send_queue::{
+        OutboxView, QueueOwner, QueuedMessages, drain_outbox, resume_on_connect,
+    };
 
     let draft = Draft::new(Some(draft_key));
     // 右の欄（画面の欄）で選んだ要素の引用が届いたら、入力欄の末尾に足す。
@@ -625,6 +627,8 @@ fn DotComposer(
             }),
         );
     };
+    // つながらずに待っている文は、つながり直したら押した順に送る（#219）。
+    resume_on_connect(shared, outbox, drain);
     // 押せるかどうか（空でない、写真を上げ終えた、送り先の dot が分かっている）は入力欄の部品が確かめる。
     let send = Callback::new(move |()| {
         outbox.update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));

@@ -254,23 +254,44 @@ impl HostMonitor {
             self.service_pid,
             self.max_live_processes,
         );
-        if let Some(reader) = &self.claude_usage {
-            let reuse = state
-                .usage
-                .as_ref()
-                .filter(|(at, _)| clock.duration_since(*at) < USAGE_REUSE_FOR)
-                .map(|(_, usage)| usage.clone());
-            status.claude_usage = match reuse {
-                Some(usage) => usage,
-                None => {
-                    let usage = reader.usage(now, sessions);
-                    state.usage = Some((clock, usage.clone()));
-                    usage
-                }
-            };
-        }
+        status.claude_usage = self.usage_in(&mut state, clock, now, sessions);
         state.cached = Some((Instant::now(), status.clone()));
         status
+    }
+
+    /// Claude の5時間の利用枠だけを読む（CPU やプロセスは測らない）。稼働状況と同じ置き場を使い回す
+    /// （予算の決まり、#223）。記録の置き場がなければ `None`。
+    pub(crate) fn claude_usage(
+        &self,
+        now: Timestamp,
+        sessions: &[SessionInfo],
+    ) -> Option<ClaudeUsage> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.usage_in(&mut state, Instant::now(), now, sessions)
+    }
+
+    /// 利用枠を、[`USAGE_REUSE_FOR`] のあいだは前に数えたものを使い回して返す。
+    fn usage_in(
+        &self,
+        state: &mut MonitorState,
+        clock: Instant,
+        now: Timestamp,
+        sessions: &[SessionInfo],
+    ) -> Option<ClaudeUsage> {
+        let reader = self.claude_usage.as_ref()?;
+        let reuse = state
+            .usage
+            .as_ref()
+            .filter(|(at, _)| clock.duration_since(*at) < USAGE_REUSE_FOR)
+            .map(|(_, usage)| usage.clone());
+        match reuse {
+            Some(usage) => usage,
+            None => {
+                let usage = reader.usage(now, sessions);
+                state.usage = Some((clock, usage.clone()));
+                usage
+            }
+        }
     }
 }
 
