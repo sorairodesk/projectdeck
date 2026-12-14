@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 
 use deck_api::{
-    AnswerRequest, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest, ReversalPlan,
-    Reversibility, RiskTier, Timestamp,
+    AnswerRequest, ApiErrorHint, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem,
+    AttentionKind, AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest,
+    ReversalPlan, Reversibility, RiskTier, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -252,6 +252,28 @@ pub fn is_bot_write(id: &deck_api::AttentionId) -> bool {
     id.0.starts_with("dot-write:")
 }
 
+/// 選んで進められない判断待ちに出す理由（#668）。
+pub const ROLLBACK_BLOCKED_TEXT: &str = "戻し方がないので、このままでは進められません";
+
+/// 選んで進められない判断待ちで、取り下げて戻し方を付けて聞き直してもらうボタンの文（#668）。
+pub const ROLLBACK_DISMISS_LABEL: &str = "取り下げて聞き直す";
+
+/// 選択肢で答えてもサービスが断る判断待ちか（#668）。戻し方のない戻せない判断
+/// （[`AttentionItem::lacks_rollback`]）のうち、Deck 自身が中身を決めて出す承認（bot の書き込みと、
+/// マージキューの採用）はサービスと同じく除く。ここで見落としても、断り（`rollback_needed`）が返れば
+/// 同じ表示に切り替える（[`Hold::RollbackNeeded`]、[`needs_rollback`]）。
+pub fn refuses_choice(item: &AttentionItem) -> bool {
+    item.lacks_rollback()
+        && !is_bot_write(&item.id)
+        && !item.id.0.starts_with("merge-queue-promote:")
+}
+
+/// 選んで答えたら、戻し方がないので進められないと断られたか（`rollback_needed`、#668）。前の版の画面から
+/// 答えたときなど、画面が [`refuses_choice`] を知らずに選ばせたときに返る。
+pub fn needs_rollback(error: &ClientError) -> bool {
+    matches!(error, ClientError::Api(error) if error.hint == Some(ApiErrorHint::RollbackNeeded))
+}
+
 /// 差分の見本の見出し。長くて切ったもの、一致をすべて置き換えるものはそう添える。
 pub fn diff_head(diff: &deck_api::DiffPreview) -> String {
     let mut head = diff.path.clone();
@@ -307,6 +329,9 @@ pub enum Hold {
     Queued { index: u32 },
     /// サービスが受け付けなかった（400 など）。送り直しても同じなので、送り直さずに理由だけ出す。
     Rejected { index: u32, reason: String },
+    /// 戻し方がないので選んで進められないと断られた（`rollback_needed`、#668）。肢は押せなくし、
+    /// 取り下げて聞き直す道を出す。選んだ肢は使われていないので、選んでいない形で出す。
+    RollbackNeeded { index: u32 },
     /// 送る前か送っている間に、判断待ちが閉じた（ほかで答えた・期限切れ・失効）。この答えは使われていない。
     Closed { index: u32 },
     /// 送った（が応答を受け取れなかった）答えのある判断待ちが閉じ、その答えが届いたか分からない。
@@ -321,6 +346,8 @@ pub enum Outcome {
     Closed,
     /// 要求を受け付けなかった（400 など）。送り直しても同じ。
     Rejected(String),
+    /// 戻し方がないので選んで進められないと断られた（400 と `rollback_needed`）。
+    RollbackNeeded,
     /// サービスの中の失敗など。同じ鍵で送り直せる。
     Failed(String),
     /// サービスに届かなかった（つながらない）。つながったら同じ鍵で送り直す。
@@ -335,6 +362,7 @@ impl Outcome {
         };
         match failure {
             ClientError::Api(error) if error.kind == ApiErrorKind::Conflict => Outcome::Closed,
+            _ if needs_rollback(failure) => Outcome::RollbackNeeded,
             ClientError::Api(error)
                 if matches!(
                     error.kind,
@@ -366,6 +394,7 @@ impl Hold {
             Hold::Sending { .. }
             | Hold::Sent { .. }
             | Hold::Rejected { .. }
+            | Hold::RollbackNeeded { .. }
             | Hold::Closed { .. }
             | Hold::Unknown { .. } => false,
         }
@@ -416,6 +445,7 @@ impl Hold {
             Outcome::Sent => Hold::Sent { index },
             Outcome::Closed => Hold::Closed { index },
             Outcome::Rejected(reason) => Hold::Rejected { index, reason },
+            Outcome::RollbackNeeded => Hold::RollbackNeeded { index },
             Outcome::Failed(reason) => Hold::Failed { index, reason },
             Outcome::Offline => Hold::Queued { index },
         };
@@ -433,10 +463,11 @@ impl Hold {
         }
     }
 
-    /// 選んだ肢（持っている・送っている・送った・送れなかった・閉じた・分からない）。
+    /// 選んだ肢（持っている・送っている・送った・送れなかった・閉じた・分からない）。進められないと
+    /// 断られた肢は使われていないので、選んでいない扱いにする。
     pub fn chosen(&self) -> Option<u32> {
         match *self {
-            Hold::Idle => None,
+            Hold::Idle | Hold::RollbackNeeded { .. } => None,
             Hold::Held { index, .. }
             | Hold::Sending { index }
             | Hold::Sent { index }
@@ -461,8 +492,13 @@ impl Hold {
     pub fn locks_other_answers(&self) -> bool {
         !matches!(
             self,
-            Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. }
+            Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. } | Hold::RollbackNeeded { .. }
         )
+    }
+
+    /// 戻し方がないので選んで進められないと断られたか（#668）。
+    pub fn needs_rollback(&self) -> bool {
+        matches!(self, Hold::RollbackNeeded { .. })
     }
 
     /// 送る答え。
@@ -790,7 +826,10 @@ impl Holds {
         let forget = self.items.get(id).is_some_and(|held| {
             matches!(
                 held.hold,
-                Hold::Idle | Hold::Failed { .. } | Hold::Rejected { .. }
+                Hold::Idle
+                    | Hold::Failed { .. }
+                    | Hold::Rejected { .. }
+                    | Hold::RollbackNeeded { .. }
             )
         });
         if forget {
@@ -1707,6 +1746,97 @@ mod tests {
         holds.finish(&id, outcome(api_error(ApiErrorKind::Invalid)));
         assert!(holds.close_missing(|_| false));
         assert!(holds.is_empty());
+    }
+
+    #[test]
+    fn items_without_a_way_back_refuse_choices_like_the_service() {
+        // 戻し方を添えるべきなのに戻し方の欄が空・戻し方がなくリスクが戻せない、は選ばせない（#668）
+        let empty_how = with_reversal(serde_json::json!({ "reversibility": "irreversible" }));
+        assert!(refuses_choice(&empty_how));
+        let blank_how = with_reversal(serde_json::json!({
+            "reversibility": "windowed",
+            "how": "  ",
+            "until": at(10),
+        }));
+        assert!(refuses_choice(&blank_how));
+        let mut risky = item(&["A", "B"], false, Some(0));
+        risky.risk = Some(RiskTier::Irreversible);
+        assert!(refuses_choice(&risky));
+        // 戻し方があれば、ふだんどおり選べる
+        let with_how = with_reversal(serde_json::json!({
+            "reversibility": "irreversible",
+            "how": "相手に訂正を送る",
+        }));
+        assert!(!refuses_choice(&with_how));
+        assert!(!refuses_choice(&item(&["A", "B"], false, Some(0))));
+        let instant = with_reversal(serde_json::json!({ "reversibility": "instant" }));
+        assert!(!refuses_choice(&instant));
+        // Deck 自身が中身を決めて出す承認は、サービスと同じく除く
+        for id in ["dot-write:c:1", "merge-queue-promote:p:1"] {
+            let mut own = risky.clone();
+            own.id = AttentionId(id.into());
+            assert!(!refuses_choice(&own), "{id}");
+        }
+        // 権限の確認は判断の戻しやすさではない
+        let mut permission = risky.clone();
+        permission.kind = AttentionKind::Permission;
+        assert!(!refuses_choice(&permission));
+    }
+
+    #[test]
+    fn a_rollback_needed_reply_turns_the_choice_into_the_same_blocked_state() {
+        let rollback = || {
+            ClientError::Api(deck_api::ApiError {
+                hint: Some(ApiErrorHint::RollbackNeeded),
+                kind: ApiErrorKind::Invalid,
+                message: "戻し方のない戻せない判断".into(),
+            })
+        };
+        assert!(needs_rollback(&rollback()));
+        assert!(!needs_rollback(&api_error(ApiErrorKind::Invalid)));
+        assert!(!needs_rollback(&ClientError::Offline("x".into())));
+        let outcome = |error| Outcome::of(&Err::<(), _>(error));
+        assert_eq!(outcome(rollback()), Outcome::RollbackNeeded);
+        // ほかの 400 はこれまでどおり受け付けなかった扱い
+        assert!(matches!(
+            outcome(api_error(ApiErrorKind::Invalid)),
+            Outcome::Rejected(_)
+        ));
+
+        // 前の版の画面から選んで断られたら、肢は押せず選んでいない形にし、取り下げや文章では答えられる
+        let mut hold = Hold::default();
+        hold.tap(0, 0.0);
+        hold.send_now();
+        hold.finish(outcome(rollback()));
+        assert_eq!(hold, Hold::RollbackNeeded { index: 0 });
+        assert!(hold.needs_rollback());
+        assert_eq!(hold.chosen(), None);
+        assert!(!hold.tap(1, 0.0));
+        assert_eq!(hold.send_now(), None);
+        assert!(hold.locks_choices());
+        assert!(!hold.locks_other_answers());
+        assert!(
+            !Hold::Rejected {
+                index: 0,
+                reason: "x".into()
+            }
+            .needs_rollback()
+        );
+
+        // 取り下げて答えたら記録を忘れ、閉じたら知らせずに消す
+        let id = AttentionId("a1".into());
+        let mut holds = Holds::default();
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, outcome(rollback()));
+        assert!(holds.pending().is_empty());
+        assert!(holds.forget(&id));
+        holds.tap(&id, 0, "A".into(), "どれ".into(), 0.0);
+        holds.start_send(&id, 0.0, true, keys()).unwrap();
+        holds.finish(&id, outcome(rollback()));
+        holds.close_missing(|_| false);
+        assert!(holds.is_empty());
+        assert!(holds.notices().is_empty());
     }
 
     #[test]
