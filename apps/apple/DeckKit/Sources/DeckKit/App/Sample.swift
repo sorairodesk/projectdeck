@@ -117,16 +117,16 @@ public enum Sample {
                     request_id: "req-1", tool_name: "Bash", tool_use_id: "toolu-3", block_id: "toolu-3",
                     input_preview: "{\"command\":\"cargo run -p inventory -- import ~/samples/stock.csv --apply\"}",
                     truncation: nil, blocked_path: "~/samples/stock.csv"),
-                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil),
+                answer: nil, created_at: now.ago(120), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
             AttentionItem(
                 id: "a-photo", kind: .decision, status: .open, ask: "写真の保存先はどちらにしますか。",
                 options: ["データのフォルダに置く", "SQLite に埋め込む"], multi_select: nil, recommended: 0,
                 work: ref("plant-log", 14), session: "s-photo", permission: nil, answer: nil,
-                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil),
+                created_at: now.ago(360), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
             AttentionItem(
                 id: "a-review", kind: .reviewRequest, status: .open, ask: "PR #22 の画面を確認してください",
                 options: nil, multi_select: nil, recommended: nil, work: ref("bike", 6), session: nil,
-                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, display: nil),
+                permission: nil, answer: nil, created_at: now.ago(3600), resolved_at: nil, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil, display: nil),
         ]
     }
 
@@ -441,7 +441,7 @@ public final class SampleTransport: DeckTransport, @unchecked Sendable {
         return AttentionItem(
             id: item.id, kind: item.kind, status: status, ask: item.ask, options: item.options,
             multi_select: item.multi_select, recommended: item.recommended, work: item.work, session: item.session,
-            permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil,
+            permission: item.permission, answer: answer, created_at: item.created_at, resolved_at: now, deadline: nil, on_timeout: nil, premise: nil, replaces: nil, resolution: nil, risk: nil, by_policy: nil, reversal: nil,
             display: item.display)
     }
 }

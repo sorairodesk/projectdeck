@@ -1127,6 +1127,7 @@ impl Service {
                 premise,
                 replaces: _,
                 risk,
+                reversal,
             } = ask;
             let id = match waiting {
                 Some(id) => id,
@@ -1155,6 +1156,7 @@ impl Service {
                         resolution: None,
                         risk,
                         by_policy: None,
+                        reversal,
                         display: None,
                     };
                     events.push(DeckEvent::AttentionOpened(item));
