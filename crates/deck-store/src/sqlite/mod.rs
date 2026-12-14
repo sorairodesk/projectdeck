@@ -1,6 +1,7 @@
 //! SQLite の [`DeckStore`]。
 
 mod agent_config;
+mod attention_limits;
 mod board;
 mod coordinator;
 mod harness;
@@ -389,7 +390,9 @@ impl DeckStore for SqliteStore {
             .into_iter()
             .map(|rev| read::pr_review(&tx, rev))
             .collect::<Result<_, _>>()?;
+        let attention_limits = attention_limits::read(&tx)?;
         Ok(StoredState {
+            attention_limits,
             tracks,
             merge_queue,
             pr_reviews,

@@ -8,7 +8,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::{AttentionKind, Timestamp};
+use crate::{AttentionKind, IdempotencyKey, ProjectId, Timestamp};
 
 /// `GET /v2/attention-stats` のパス。画面は使わないので [`crate::Route`] には入れない
 /// （`GET /v2/mcp-usage` と同じ扱い）。応答は [`AttentionStats`]。
@@ -175,6 +175,76 @@ pub struct AttentionBudget {
     pub answered_today: u32,
     /// 「今日」の始まり。`?utc_offset_secs=` の時間帯の0時（省けば UTC の0時）。
     pub day_start: Timestamp,
+}
+
+/// 判断待ちが多いので、新しい作業の始まり（Todo の Track の知らせと、前の Track を待つ Track の自動の
+/// 開始）を止めている企画（#272）。開いている数が `limit` を下回れば戻る。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HeldProject {
+    pub project: ProjectId,
+    /// その企画の開いている判断待ちの数（Deck が設定で答えたものと、判断の答え合わせは数えない）。
+    pub open: u32,
+    /// その企画の上限（[`ProjectAttentionLimit::hold_limit`]、設定がなければ
+    /// [`DEFAULT_ATTENTION_HOLD_LIMIT`]）。
+    pub limit: u32,
+    /// 止めた時刻。止めてから定期の処理がまだ回っていなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+}
+
+/// 企画の開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（#272）。企画ごとの設定
+/// （[`ProjectAttentionLimit`]）がない企画はこの値。
+pub const DEFAULT_ATTENTION_HOLD_LIMIT: u32 = 10;
+
+/// 企画ごとの判断待ちの上限と、1日に答える数の目安（#272）。設定のない企画は記録しない
+/// （上限は [`DEFAULT_ATTENTION_HOLD_LIMIT`]、目安なし）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectAttentionLimit {
+    pub project: ProjectId,
+    /// 開いている判断待ちがこの数以上なら、新しい作業の始まりを止める（1 以上）。
+    pub hold_limit: u32,
+    /// 1日に答える判断待ちの数の目安。今は表示と記録だけで、何も止めない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_target: Option<u32>,
+    pub updated_at: Timestamp,
+}
+
+/// `GET /v2/attention-limits` の応答（`POST` の応答も同じ）。注意の予算（[`AttentionBudget`]）に
+/// 並べて読む。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AttentionLimits {
+    /// 設定のない企画の上限（[`DEFAULT_ATTENTION_HOLD_LIMIT`]）。
+    pub default_hold_limit: u32,
+    /// 設定のある企画（企画の ID の順）。
+    pub limits: Vec<ProjectAttentionLimit>,
+    /// いま上限に届いていて、新しい作業の始まりを止めている企画（企画の ID の順）。
+    #[serde(default)]
+    pub held: Vec<HeldProject>,
+}
+
+/// 企画の判断待ちの上限と1日の目安を決める・消す（`POST /v2/attention-limits`）。利用者の操作だけで、
+/// bot の道具には出さない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetAttentionLimitRequest {
+    pub project: ProjectId,
+    /// 上限（1 以上。0 は断る）。省くと [`DEFAULT_ATTENTION_HOLD_LIMIT`]。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_limit: Option<u32>,
+    /// 1日に答える数の目安（1 以上。0 は断る）。省くと目安なし。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_target: Option<u32>,
+    pub idempotency_key: IdempotencyKey,
+}
+
+impl SetAttentionLimitRequest {
+    /// 何も決めない（両方を省いた）要求は、設定を消して既定に戻す。
+    pub fn clears(&self) -> bool {
+        self.hold_limit.is_none() && self.daily_target.is_none()
+    }
 }
 
 /// `GET /v2/attention-stats` の問い合わせ。
