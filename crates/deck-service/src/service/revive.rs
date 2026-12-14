@@ -118,6 +118,8 @@ impl Service {
         super::sessions::add_slot_env(&mut spec);
         // 起こし直すときも、その時点の current を渡す（前の起動と commit が変わることがある）。
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
+        // 足した MCP サーバーも、その時点の一覧で渡し直す（#88）。
+        self.add_mcp_servers(&mut spec);
         // 企画が選んだハーネスも、その時点の current で重ねる。読めなければ起こし直さない。
         let targets = self.targets_of_session(id);
         if let Some(harness) = self.work_harness(role, spec.remote.is_some(), &targets)? {
