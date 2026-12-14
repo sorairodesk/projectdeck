@@ -44,6 +44,7 @@ mod attention;
 mod auth;
 mod devices;
 mod dot;
+mod export;
 mod ideas;
 mod merge_queue;
 mod projects;
@@ -164,6 +165,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(weekly_review_routes())
         .merge(merge_queue::review_score_routes())
         .merge(search_log::routes())
+        .merge(export::routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
         .merge(perf_routes())
