@@ -15,7 +15,7 @@ Issue が立っただけ、ラベルや Status を変えただけで、実装の
 
 ## Track の列を動かすもの
 
-- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のはこれだけです。利用者が Duet のチャットで指示したときも、Duet が利用者のトークンで同じ Track の更新を送ります（[settings.md](settings.md#採用の判断idea-から-todo)）。
+- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のは、これと、利用者がチャットで名指しして指示したときに窓口のエージェント（Duet など）が使う窓口の `adopt_track` だけです（[settings.md](settings.md#採用の判断idea-から-todo)）。
 - bot（dot）の `move_track`。Idea から Todo には動かせず、断られます。
 - Deck の処理が作業と PR の状態から動かすもの：Todo から作業中、作業中から Preview、Issue の close・PR のマージで Done（`service/tracks/`）。
 
