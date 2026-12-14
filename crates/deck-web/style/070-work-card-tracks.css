@@ -1,5 +1,5 @@
 /* 作業のカード（deck-ui の work_card）。下地と枠は Claude の状態の色。詰めたカードは余白 space-4 */
-.work-card { --stroke: var(--mix-border-soft); padding: var(--space-4); }
+.work-card { --stroke: var(--mix-border-soft); padding: var(--row-pad); }
 .work-card:has(.work-body:hover) { border-color: var(--tone); }
 .work-body { display: flex; flex-direction: column; gap: var(--space-4); color: inherit; }
 a.work-body:hover { text-decoration: none; }

@@ -606,7 +606,7 @@ fn TrackCardView(
             // エージェントの提案（#289）。利用者と bot の Track と見分けられるように、種類の札の隣に出す。
             {proposed_by.map(|name| {
                 let title = format!("{name} が立てた提案");
-                view! { <span class="chip" data-ui="proposed-by" title=title>{name}</span> }
+                view! { <span class="chip" data-ui="proposed-by" data-detail="more" title=title>{name}</span> }
             })}
             // Idea の精査（AI の意見）と、利用者が置いた保留（#163）。
             {idea.map(|idea| view! {
@@ -631,7 +631,8 @@ fn TrackCardView(
             {queue.map(|label| view! { <span class="chip chip-tone ses-done" data-ui="queue-badge">{label}</span> })}
             {priority_chip(priority)}
         </span>
-        {tag_row(tags)}
+        // 付け札は補足の項目。詰める密度（#238）では畳む。
+        {tag_row(tags).map(|row| view! { <div class="work-tags" data-detail="more">{row}</div> })}
         <span class=format!("work-status {tone}") title=observed.unwrap_or_default()>
             <i class="dot"></i>
             {agent}

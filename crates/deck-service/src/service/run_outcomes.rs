@@ -37,6 +37,8 @@
 //! - 過去の決着はさかのぼって書かない（起動の記録がなく、実行役が分からないため）。台帳を入れた
 //!   最初の起動で、そのとき Done にある Track を決着済みの一覧（`"type": "kept"`）に書く。ファイルが
 //!   あるのに読めないときは、さかのぼって書かないように台帳を止める（ログに出す）。
+//! - 集計（③の実績表）は [`tally`]：種類 × 実行役ごとの採用・差し戻し・取りやめ・失敗の件数と、
+//!   費用・所要時間の中央値。
 //! - 書き方は `review-findings.jsonl` と同じ（`v` の欄、4 MiB を超えたら新しい方の半分を残す）。
 //!   古い行を捨てても決着した Track を取りこぼさないように、捨てたときは決着している Track の一覧
 //!   （`"type": "kept"`）を先頭に書く。
@@ -201,7 +203,18 @@ pub(crate) enum OutcomeLine {
         v: u32,
         at: Timestamp,
         settled: Vec<TrackId>,
+        /// 切り詰めの前に差し戻しになっていた（Track, セッション）。捨てた行の差し戻しを、実績表で
+        /// 採用と数えないように残す。前の版は読み飛ばす。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reverted: Vec<RevertedRun>,
     },
+}
+
+/// 差し戻しになった（Track, セッション）。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct RevertedRun {
+    pub track: TrackId,
+    pub session: SessionId,
 }
 
 /// 決着した Track の覚えと、記録のファイル。
@@ -241,6 +254,7 @@ impl RunOutcomes {
                     v: VERSION,
                     at: now,
                     settled,
+                    reverted: Vec::new(),
                 };
                 if let Err(error) = memory.write(std::slice::from_ref(&kept), now, None) {
                     eprintln!(
@@ -342,10 +356,17 @@ impl RunOutcomes {
             .cloned()
             .collect();
         settled.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut reverted: Vec<RevertedRun> = Ledger::read(&text)
+            .reverted()
+            .into_iter()
+            .filter(|run| known.is_none_or(|known| known.contains(&run.track)))
+            .collect();
+        reverted.sort_by(|a, b| (&a.track.0, &a.session.0).cmp(&(&b.track.0, &b.session.0)));
         let kept_line = OutcomeLine::Kept {
             v: VERSION,
             at: now,
             settled,
+            reverted,
         };
         let head = serde_json::to_string(&kept_line).map_err(std::io::Error::other)?;
         let mut kept: Vec<&str> = Vec::new();
@@ -754,6 +775,275 @@ impl Service {
     }
 }
 
+/// 実績表で「件数が少ない」とみなす件数（これより少ない行は薄く出し、振り分けの根拠にしない）。
+pub const THIN_RUNS: u32 = 5;
+
+/// 実績表の1行（種類 × 実行役）。割合は件数から出す。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunTally {
+    /// 仕事の種類（5つのどれかか `unknown`）。
+    pub kind: String,
+    /// 実行役の名前（起動の記録がない古いセッションは `None`）。
+    pub executor: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    /// 数えた（Track, セッション）の数。
+    pub runs: u32,
+    /// 採用（一度も差し戻されずに採用のまま）。
+    pub adopted: u32,
+    /// 差し戻し（採用で決着したあとに Done から戻された。あとでもう一度採用されても、こちらで数える）。
+    pub reverted: u32,
+    /// 取りやめ。
+    pub abandoned: u32,
+    /// 失敗（セッションがエラーで終わった）。
+    pub failed: u32,
+    /// 費用（100万分の1ドル）の中央値。
+    pub median_cost_micro_usd: i64,
+    /// 人を待った長さを除いた所要時間（ミリ秒）の中央値。
+    pub median_active_ms: u64,
+    /// 件数が [`THIN_RUNS`] より少ない。
+    pub thin: bool,
+}
+
+/// 実績表の絞り込み。
+#[derive(Debug, Clone, Default)]
+pub struct TallyFilter {
+    /// この企画の Track だけ。
+    pub project: Option<ProjectId>,
+    /// 最後の決着がこの時刻以後（含む）のものだけ。
+    pub since: Option<Timestamp>,
+    /// 最後の決着がこの時刻より前（含まない）のものだけ。
+    pub until: Option<Timestamp>,
+}
+
+/// 実績表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunTallyReport {
+    /// 台帳に記録しているか。読めないファイルがあって記録を止めているときは `false`（行が空でも、
+    /// 「まだ実績がない」とは限らない）。
+    pub recording: bool,
+    pub rows: Vec<RunTally>,
+}
+
+/// 台帳を読み直した（Track, セッション）ごとの最後の決着。
+#[derive(Default)]
+struct Ledger {
+    order: Vec<(TrackId, SessionId)>,
+    entries: HashMap<(TrackId, SessionId), LedgerEntry>,
+    /// Track ごとの、行のあるセッション（戻しを当てるための索引）。
+    sessions: HashMap<TrackId, Vec<SessionId>>,
+    /// 切り詰めの一覧から引き継いだ差し戻しで、まだ行を読んでいないもの。
+    carried: HashSet<(TrackId, SessionId)>,
+}
+
+struct LedgerEntry {
+    at: Timestamp,
+    project: ProjectId,
+    run: RunRecord,
+    reverted: bool,
+}
+
+impl Ledger {
+    /// 行の順（書いた順）に読む。読めない行（書きかけを含む）は飛ばす。
+    fn read(text: &str) -> Self {
+        let mut ledger = Self::default();
+        for line in text.lines() {
+            let Ok(line) = serde_json::from_str::<OutcomeLine>(line) else {
+                continue;
+            };
+            match line {
+                OutcomeLine::Run {
+                    at,
+                    project,
+                    track,
+                    run,
+                    ..
+                } => {
+                    let key = (track, run.session.clone());
+                    match ledger.entries.get_mut(&key) {
+                        Some(entry) => {
+                            entry.at = at;
+                            entry.project = project;
+                            entry.run = *run;
+                        }
+                        None => {
+                            let reverted = ledger.carried.remove(&key);
+                            ledger
+                                .sessions
+                                .entry(key.0.clone())
+                                .or_default()
+                                .push(key.1.clone());
+                            ledger.order.push(key.clone());
+                            ledger.entries.insert(
+                                key,
+                                LedgerEntry {
+                                    at,
+                                    project,
+                                    run: *run,
+                                    reverted,
+                                },
+                            );
+                        }
+                    }
+                }
+                OutcomeLine::Reopened { track, .. } => {
+                    for session in ledger.sessions.get(&track).into_iter().flatten() {
+                        let key = (track.clone(), session.clone());
+                        if let Some(entry) = ledger.entries.get_mut(&key)
+                            && entry.run.outcome == RunOutcome::Adopted
+                        {
+                            entry.reverted = true;
+                        }
+                    }
+                }
+                OutcomeLine::Kept { reverted, .. } => {
+                    for run in reverted {
+                        let key = (run.track, run.session);
+                        match ledger.entries.get_mut(&key) {
+                            Some(entry) => entry.reverted = true,
+                            None => {
+                                ledger.carried.insert(key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        ledger
+    }
+
+    /// 差し戻しになった組（行を読んでいない引き継ぎの分も）。
+    fn reverted(&self) -> Vec<RevertedRun> {
+        self.entries
+            .iter()
+            .filter(|(_, entry)| entry.reverted)
+            .map(|(key, _)| key)
+            .chain(self.carried.iter())
+            .map(|(track, session)| RevertedRun {
+                track: track.clone(),
+                session: session.clone(),
+            })
+            .collect()
+    }
+}
+
+/// 台帳の中身から、種類 × 実行役ごとの実績表を作る（#247 の③）。読めない行は飛ばす。
+///
+/// - 数える単位は（Track, セッション）。同じ組がもう一度決着したら、新しい行で数える。
+/// - 採用で決着したあとに Track が Done から戻されたら、その組は「差し戻し」。あとでもう一度採用されても
+///   差し戻しのまま数える（1回で受け入れられたかを見るため）。新しい決着が取りやめか失敗なら、そちらで
+///   数える。切り詰めで捨てた行の差し戻しは、一覧（`kept`）の `reverted` から引き継ぐ。
+/// - 中央値は、結果を問わずその行の組すべての費用と所要時間。2つ以上の Track に紐づくセッションは、
+///   それぞれの Track の行に全額が入っているので、その値で数える。
+/// - 並びは種類の名前順、同じ種類の中は件数の多い順。
+pub(crate) fn tally(text: &str, filter: &TallyFilter) -> Vec<RunTally> {
+    let ledger = Ledger::read(text);
+    type Group = (String, Option<String>, Option<String>, Option<Effort>);
+    let mut groups: Vec<(Group, Vec<&LedgerEntry>)> = Vec::new();
+    for key in &ledger.order {
+        let entry = &ledger.entries[key];
+        if filter.project.as_ref().is_some_and(|p| *p != entry.project)
+            || filter.since.is_some_and(|since| entry.at < since)
+            || filter.until.is_some_and(|until| entry.at >= until)
+        {
+            continue;
+        }
+        let run = &entry.run;
+        let group = (
+            run.kind.clone(),
+            run.executor.clone(),
+            run.model.clone(),
+            run.effort,
+        );
+        match groups.iter_mut().find(|(g, _)| *g == group) {
+            Some((_, members)) => members.push(entry),
+            None => groups.push((group, vec![entry])),
+        }
+    }
+
+    let mut rows: Vec<RunTally> = groups
+        .into_iter()
+        .map(|((kind, executor, model, effort), members)| {
+            let mut row = RunTally {
+                kind,
+                executor,
+                model,
+                effort,
+                runs: 0,
+                adopted: 0,
+                reverted: 0,
+                abandoned: 0,
+                failed: 0,
+                median_cost_micro_usd: median(members.iter().map(|e| e.run.cost_micro_usd)),
+                median_active_ms: median(members.iter().map(|e| e.run.active_ms)),
+                thin: false,
+            };
+            for entry in &members {
+                row.runs += 1;
+                match entry.run.outcome {
+                    RunOutcome::Failed => row.failed += 1,
+                    RunOutcome::Abandoned => row.abandoned += 1,
+                    RunOutcome::Adopted if entry.reverted => row.reverted += 1,
+                    RunOutcome::Adopted => row.adopted += 1,
+                }
+            }
+            row.thin = row.runs < THIN_RUNS;
+            row
+        })
+        .collect();
+    rows.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.runs.cmp(&a.runs)));
+    rows
+}
+
+/// 中央値（数が偶数なら真ん中の2つの平均を切り捨て）。空なら 0。
+fn median<T>(values: impl Iterator<Item = T>) -> T
+where
+    T: Copy
+        + Ord
+        + Default
+        + std::ops::Add<Output = T>
+        + std::ops::Sub<Output = T>
+        + std::ops::Div<Output = T>
+        + From<u8>,
+{
+    let mut values: Vec<T> = values.collect();
+    if values.is_empty() {
+        return T::default();
+    }
+    values.sort_unstable();
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        let (low, high) = (values[mid - 1], values[mid]);
+        low + (high - low) / T::from(2)
+    }
+}
+
+impl Service {
+    /// 実績の台帳から、種類 × 実行役ごとの実績表を作る（#247 の③）。GET の口と CLI はこれを使う。
+    /// ファイルを同期で読んで数える（4 MiB まで）ので、非同期の口からは `spawn_blocking` で呼ぶ。
+    pub fn run_outcome_tally(&self, filter: &TallyFilter) -> std::io::Result<RunTallyReport> {
+        // ファイルの場所だけ借りる。読むあいだは台帳を止めない（足す行は書きかけなら読み飛ばし、
+        // 切り詰めは置き換えで書くので、読むのは前か後のどちらかの中身になる）。
+        let Some(file) = lock(&self.run_outcomes).file.clone() else {
+            return Ok(RunTallyReport {
+                recording: false,
+                rows: Vec::new(),
+            });
+        };
+        let rows = match std::fs::read(&file) {
+            Ok(bytes) => tally(&String::from_utf8_lossy(&bytes), filter),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        Ok(RunTallyReport {
+            recording: true,
+            rows,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,6 +1085,185 @@ mod tests {
                 active_ms: 5,
             }),
         }
+    }
+
+    #[test]
+    fn the_tally_counts_by_kind_and_executor_with_reverts_and_medians() {
+        // 種類・セッション・結果・費用・時間・時刻を変えた行。
+        let run = |track: &str, session: &str, kind: &str, model: &str, outcome, cost, at| {
+            let OutcomeLine::Run {
+                v,
+                project,
+                mut run,
+                ..
+            } = run_line(track)
+            else {
+                unreachable!()
+            };
+            run.session = SessionId(session.into());
+            run.kind = kind.into();
+            run.model = Some(model.into());
+            run.outcome = outcome;
+            run.cost_micro_usd = cost;
+            run.active_ms = cost as u64 * 10;
+            serde_json::to_string(&OutcomeLine::Run {
+                v,
+                at: stamp(at),
+                project,
+                track: TrackId(track.into()),
+                run,
+            })
+            .unwrap()
+        };
+        let reopen = |track: &str, at| {
+            serde_json::to_string(&OutcomeLine::Reopened {
+                v: VERSION,
+                at: stamp(at),
+                project: ProjectId("p".into()),
+                track: TrackId(track.into()),
+            })
+            .unwrap()
+        };
+        use RunOutcome::*;
+        let text = [
+            run("t1", "a", "implement", "opus", Adopted, 100, 10),
+            run("t2", "b", "implement", "opus", Abandoned, 300, 11),
+            run("t3", "c", "implement", "opus", Failed, 200, 12),
+            // 採用のあとに戻され、もう一度採用されても差し戻し。
+            run("t4", "d", "implement", "opus", Adopted, 400, 13),
+            reopen("t4", 14),
+            run("t4", "d", "implement", "opus", Adopted, 500, 15),
+            // 戻されたあとの決着が取りやめなら取りやめ。
+            run("t5", "e", "implement", "opus", Adopted, 50, 16),
+            reopen("t5", 17),
+            run("t5", "e", "implement", "opus", Abandoned, 60, 18),
+            // 戻されたが決着し直していない。
+            run("t6", "f", "implement", "opus", Adopted, 70, 19),
+            reopen("t6", 20),
+            // 別の実行役と別の種類。読めない行は飛ばす。
+            run("t7", "g", "implement", "sonnet", Adopted, 10, 21),
+            "{not json".into(),
+            run("t8", "h", "docs", "opus", Adopted, 5, 22),
+        ]
+        .join("\n");
+
+        let rows = tally(&text, &TallyFilter::default());
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| (r.kind.as_str(), r.model.as_deref(), r.runs, r.thin))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("docs", Some("opus"), 1, true),
+                ("implement", Some("opus"), 6, false),
+                ("implement", Some("sonnet"), 1, true),
+            ]
+        );
+        let opus = &rows[1];
+        assert_eq!(
+            (opus.adopted, opus.reverted, opus.abandoned, opus.failed),
+            (1, 2, 2, 1)
+        );
+        // 費用は 100・300・200・500・60・70 → 並べて 60・70・100・200・300・500 の真ん中の2つ。
+        assert_eq!(opus.median_cost_micro_usd, 150);
+        assert_eq!(opus.median_active_ms, 1500);
+        assert_eq!(rows[0].median_cost_micro_usd, 5);
+
+        // 時刻は最後の決着で見る。since は含み、until は含まない（t4 の最後の決着は 15、t7 は 21）。
+        let window = TallyFilter {
+            since: Some(stamp(15)),
+            until: Some(stamp(21)),
+            ..TallyFilter::default()
+        };
+        let counts: Vec<_> = tally(&text, &window)
+            .iter()
+            .map(|r| (r.kind.clone(), r.model.clone(), r.runs))
+            .collect();
+        assert_eq!(
+            counts,
+            [("implement".to_string(), Some("opus".to_string()), 3)]
+        );
+        let other = TallyFilter {
+            project: Some(ProjectId("q".into())),
+            ..TallyFilter::default()
+        };
+        assert!(tally(&text, &other).is_empty());
+        assert!(tally("", &TallyFilter::default()).is_empty());
+    }
+
+    #[test]
+    fn the_tally_splits_projects_and_executors_and_keeps_reverts_across_a_trim() {
+        let line = |track: &str, session: &str, project: &str, executor: Option<&str>| {
+            let OutcomeLine::Run { v, at, mut run, .. } = run_line(track) else {
+                unreachable!()
+            };
+            run.session = SessionId(session.into());
+            run.executor = executor.map(str::to_owned);
+            serde_json::to_string(&OutcomeLine::Run {
+                v,
+                at,
+                project: ProjectId(project.into()),
+                track: TrackId(track.into()),
+                run,
+            })
+            .unwrap()
+        };
+        let reopen = |track: &str| {
+            serde_json::to_string(&OutcomeLine::Reopened {
+                v: VERSION,
+                at: stamp(2),
+                project: ProjectId("p".into()),
+                track: TrackId(track.into()),
+            })
+            .unwrap()
+        };
+        let text = [
+            // 2つのセッションの Track を戻すと、どちらも差し戻し。
+            line("t1", "a", "p", Some("claude_code")),
+            line("t1", "b", "p", Some("claude_code")),
+            reopen("t1"),
+            // 実行役の分からない古い行は別の行にまとまる。別の企画の行もある。
+            line("t2", "c", "p", None),
+            line("t3", "d", "q", Some("claude_code")),
+            // 書きかけで止まった最後の行は飛ばす。
+            r#"{"type":"run","v":1,"#.to_string(),
+        ]
+        .join("\n");
+        let only_p = TallyFilter {
+            project: Some(ProjectId("p".into())),
+            ..TallyFilter::default()
+        };
+        let rows = tally(&text, &only_p);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| (r.executor.as_deref(), r.runs, r.adopted, r.reverted))
+            .collect();
+        assert_eq!(shape, [(Some("claude_code"), 2, 0, 2), (None, 1, 1, 0)]);
+        assert_eq!(tally(&text, &TallyFilter::default())[0].runs, 3);
+
+        // 切り詰めで戻しの前の行を捨てても、一覧の reverted から差し戻しを引き継ぐ。
+        let mut reverted = Ledger::read(&text).reverted();
+        reverted.sort_by(|a, b| a.session.0.cmp(&b.session.0));
+        assert_eq!(
+            reverted
+                .iter()
+                .map(|r| r.session.0.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        let kept = serde_json::to_string(&OutcomeLine::Kept {
+            v: VERSION,
+            at: stamp(3),
+            settled: vec![TrackId("t1".into())],
+            reverted,
+        })
+        .unwrap();
+        let after_trim = [kept, line("t1", "a", "p", Some("claude_code"))].join("\n");
+        let rows = tally(&after_trim, &TallyFilter::default());
+        assert_eq!((rows[0].runs, rows[0].adopted, rows[0].reverted), (1, 0, 1));
+        // 読んでいない引き継ぎの分も、次の切り詰めに残る。
+        assert_eq!(Ledger::read(&after_trim).reverted().len(), 2);
     }
 
     #[test]
