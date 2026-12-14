@@ -49,16 +49,25 @@ pub struct Slot {
     /// 帯の最初のポート。`port`〜`port + PORTS_PER_SLOT - 1` を使ってよい。
     pub port: u16,
     pub db_name: String,
+    /// コミットの前後のフックの shim のフォルダ（[`super::hooks::sync_commit_shims`]）。Deck のコマンドを
+    /// 動かす shim があるときだけ。作業用のセッションの `core.hooksPath` をここへ向ける。
+    pub hooks_path: Option<PathBuf>,
 }
 
 impl Slot {
-    /// 作業用のセッションに足す環境変数。
+    /// 作業用のセッションに足す環境変数。`hooks_path` があれば、`core.hooksPath` をそこへ向ける
+    /// `GIT_CONFIG_*` も足す（サービスの環境に `GIT_CONFIG_COUNT` があれば、その続きの番号にする）。
     pub fn env(&self) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             (ENV_PORT.into(), self.port.to_string()),
             (ENV_PORT_COUNT.into(), PORTS_PER_SLOT.to_string()),
             (ENV_DB_NAME.into(), self.db_name.clone()),
-        ]
+        ];
+        if let Some(path) = self.hooks_path.as_deref().and_then(Path::to_str) {
+            let count = std::env::var("GIT_CONFIG_COUNT").ok();
+            env.extend(hooks_path_env(path, count.as_deref()));
+        }
+        env
     }
 
     fn to_file(&self) -> String {
@@ -78,8 +87,23 @@ impl Slot {
         }
         let port = port.filter(|port| slot_index(*port).is_some())?;
         let db_name = db_name.filter(|name| is_db_name(name))?;
-        Some(Slot { port, db_name })
+        Some(Slot {
+            port,
+            db_name,
+            hooks_path: None,
+        })
     }
+}
+
+/// `core.hooksPath` を `path` に向ける `GIT_CONFIG_*`。`count` は今の `GIT_CONFIG_COUNT`（ほかの設定が
+/// 渡っていれば、その続きの番号に足す。数でなければ 0 から）。
+pub fn hooks_path_env(path: &str, count: Option<&str>) -> Vec<(String, String)> {
+    let n: usize = count.and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    vec![
+        ("GIT_CONFIG_COUNT".into(), (n + 1).to_string()),
+        (format!("GIT_CONFIG_KEY_{n}"), "core.hooksPath".into()),
+        (format!("GIT_CONFIG_VALUE_{n}"), path.into()),
+    ]
 }
 
 /// 鍵 `<owner>/<リポジトリ名>:<ブランチ>`。owner とリポジトリ名は大文字と小文字を区別しない。
@@ -164,9 +188,12 @@ fn is_db_name(name: &str) -> bool {
 }
 
 /// worktree の作業フォルダ `cwd` に書き残した帯と DB 名。記録がないか、読めないときは `None`。
+/// コミットのフックの shim があれば、その向け先も入れる。
 pub fn slot_of(cwd: &Path) -> Option<Slot> {
     let git_dir = deck_agent::git_dir(cwd)?;
-    Slot::parse(&fs::read_to_string(git_dir.join(SLOT_FILE)).ok()?)
+    let mut slot = Slot::parse(&fs::read_to_string(git_dir.join(SLOT_FILE)).ok()?)?;
+    slot.hooks_path = super::hooks::active_shim_dir(&git_dir);
+    Some(slot)
 }
 
 /// `path`（clone か、その worktree。サービスの PC のパス）の共通の git のフォルダ。worktree の git の
@@ -246,6 +273,7 @@ pub fn ensure_slot<'a>(
     let slot = Slot {
         port,
         db_name: db_name(key, branch),
+        hooks_path: None,
     };
     if let Err(error) = fs::write(&file, slot.to_file()) {
         eprintln!(
@@ -323,6 +351,7 @@ mod tests {
         let slot = Slot {
             port: 12_340,
             db_name: "feature_a_x1y2".into(),
+            hooks_path: None,
         };
         assert_eq!(Slot::parse(&slot.to_file()), Some(slot.clone()));
         assert_eq!(Slot::parse("port=12345\ndb=a\n"), None, "帯の途中");
@@ -340,5 +369,25 @@ mod tests {
                 ("DECK_DB_NAME".to_string(), "feature_a_x1y2".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn hooks_path_env_continues_the_numbering() {
+        assert_eq!(
+            hooks_path_env("/g/deck-hooks", None),
+            vec![
+                ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
+                ("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string()),
+                (
+                    "GIT_CONFIG_VALUE_0".to_string(),
+                    "/g/deck-hooks".to_string()
+                ),
+            ]
+        );
+        let env = hooks_path_env("/g/deck-hooks", Some("2"));
+        assert_eq!(env[0], ("GIT_CONFIG_COUNT".into(), "3".into()));
+        assert_eq!(env[1].0, "GIT_CONFIG_KEY_2");
+        assert_eq!(env[2].0, "GIT_CONFIG_VALUE_2");
+        assert_eq!(hooks_path_env("/g", Some("x"))[1].0, "GIT_CONFIG_KEY_0");
     }
 }

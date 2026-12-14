@@ -6,7 +6,9 @@
 //! ```json
 //! {
 //!   "setup": ["npm ci", "cp .env.example .env"],
-//!   "remove": ["docker compose down"]
+//!   "remove": ["docker compose down"],
+//!   "pre-commit": ["cargo fmt --check"],
+//!   "post-commit": ["./scripts/notify.sh"]
 //! }
 //! ```
 //!
@@ -22,10 +24,22 @@
 //! `setup` は worktree ごとに、承認した中身で1回だけ動かし、動かした中身のハッシュを worktree の git の
 //! フォルダの [`SETUP_FILE`] に残す（中身が変わって承認し直したら、もう一度動く）。
 //!
+//! `pre-commit`・`post-commit` は、作業用のセッションの中の `git commit` で動く。承認した中身のコマンドを
+//! 埋め込んだ小さな sh の shim を worktree の git のフォルダの [`SHIM_DIR`] に書き、作業用のセッションに
+//! だけ `GIT_CONFIG_COUNT`・`GIT_CONFIG_KEY_n`・`GIT_CONFIG_VALUE_n` で `core.hooksPath` をそこへ向けて渡す
+//! （[`super::slots::Slot::env`]。clone の設定ファイルは書き換えない。Deck 自身の git には渡さない）。
+//! shim は、まずもともとのフック（`core.hooksPath` か、共通の git のフォルダの `hooks/` の同じ名前の
+//! 実行できるファイル）を呼び、そのあと Deck のコマンドを順に動かす。`pre-commit` の失敗はコミットを
+//! 止め、`post-commit` は止めない。ほかの名前のもともとのフックには、そのまま渡す shim を置く。
+//! 承認していない中身の shim は書かない（中身が変わったら、承認し直すまで前に承認した中身のまま）。
+//!
+//! 知らない名前（Worktrunk の `pre-merge` など）は動かさず、[`unknown_lines`] で知らせる。
+//!
 //! 似た仕組み：Worktrunk のフック（リポジトリの `.config/wt.toml` は初回に承認が要り、承認したコマンドを
 //! PC の `approvals.toml` に記録し、変われば承認し直す。`pre-start` で依存の導入や `.env` を作り、
 //! `pre-remove` で片付ける）、Conductor の setup・archive スクリプト（作業場所を作った直後と、しまう前）。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -51,6 +65,15 @@ pub const SETUP_FILE: &str = "deck-hooks-setup";
 /// `remove` を動かした中身のハッシュを残す、worktree の git のフォルダの中のファイル。
 pub const REMOVE_FILE: &str = "deck-hooks-remove";
 
+/// `pre-commit`・`post-commit` の shim を置く、worktree の git のフォルダの中のフォルダ。作業用のセッションの
+/// `core.hooksPath` がここを指す。
+pub const SHIM_DIR: &str = "deck-hooks";
+/// shim が Deck のコマンドを動かしているしるし（中身は承認した中身のハッシュ）。worktree の git のフォルダの
+/// 中のファイル。これがあるときだけ、作業用のセッションの `core.hooksPath` を [`SHIM_DIR`] に向ける。
+pub const COMMIT_FILE: &str = "deck-hooks-commit";
+/// コミットのフックの1つのコマンドを待つ秒数（setup と同じ）。
+const COMMIT_TIMEOUT_SECS: u64 = 15 * 60;
+
 /// フックのファイルの大きさの上限。
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 /// 1つの時機に書けるコマンドの数の上限。
@@ -67,32 +90,52 @@ pub enum Event {
     Setup,
     /// 片付けで worktree を外す前。
     Remove,
+    /// 作業用のセッションの中の `git commit` の前（失敗したらコミットを止める）。
+    PreCommit,
+    /// 作業用のセッションの中の `git commit` の後（コミットは止めない）。
+    PostCommit,
 }
 
 impl Event {
+    pub const ALL: [Event; 4] = [
+        Event::Setup,
+        Event::Remove,
+        Event::PreCommit,
+        Event::PostCommit,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             Event::Setup => "setup",
             Event::Remove => "remove",
+            Event::PreCommit => "pre-commit",
+            Event::PostCommit => "post-commit",
         }
     }
 
-    /// 動かした中身のハッシュを残すファイル。
-    fn ran_file(self) -> &'static str {
+    /// 動かした中身のハッシュを残すファイル。コミットのフックはコミットのたびに動くので残さない。
+    fn ran_file(self) -> Option<&'static str> {
         match self {
-            Event::Setup => SETUP_FILE,
-            Event::Remove => REMOVE_FILE,
+            Event::Setup => Some(SETUP_FILE),
+            Event::Remove => Some(REMOVE_FILE),
+            Event::PreCommit | Event::PostCommit => None,
         }
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Hooks {
     #[serde(default)]
     pub setup: Vec<String>,
     #[serde(default)]
     pub remove: Vec<String>,
+    #[serde(default, rename = "pre-commit")]
+    pub pre_commit: Vec<String>,
+    #[serde(default, rename = "post-commit")]
+    pub post_commit: Vec<String>,
+    /// Deck の知らない名前。動かさない（中身のハッシュには入るので、承認の対象ではある）。
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
 impl Hooks {
@@ -100,8 +143,39 @@ impl Hooks {
         match event {
             Event::Setup => &self.setup,
             Event::Remove => &self.remove,
+            Event::PreCommit => &self.pre_commit,
+            Event::PostCommit => &self.post_commit,
         }
     }
+
+    /// コミットの前後のフックが書いてあるか。
+    pub fn has_commit_hooks(&self) -> bool {
+        !self.pre_commit.is_empty() || !self.post_commit.is_empty()
+    }
+}
+
+/// 知らない名前ごとの1行（Deck では何がその役かの手がかりを付ける）。名前がなければ空。
+pub fn unknown_lines(hooks: &Hooks) -> Vec<String> {
+    hooks
+        .unknown
+        .keys()
+        .map(|name| {
+            let shown: String = name
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(60)
+                .collect();
+            let hint = match name.as_str() {
+                "switch" | "pre-switch" | "post-switch" => {
+                    "Deck は worktree を切り替えない（作業ごとに worktree を作る）。始めるときのコマンドは setup に書く"
+                }
+                "pre-merge" => "Deck ではマージの前の確かめは CI の必須のチェックが受け持つ。CI に書く",
+                "post-merge" => "Deck ではマージのあとの片付けは remove（worktree を外す前）が受け持つ",
+                _ => "Deck の知らない時機",
+            };
+            format!("{HOOKS_FILE} の「{shown}」は動かさない：{hint}")
+        })
+        .collect()
 }
 
 /// worktree に書いてあったフックと、そのファイルの中身のハッシュ（承認の単位）。
@@ -137,7 +211,7 @@ pub fn declared(worktree: &Path) -> Result<Option<Declared>, String> {
 fn parse(bytes: &[u8]) -> Result<Declared, String> {
     let hooks: Hooks = serde_json::from_slice(bytes)
         .map_err(|error| format!("{HOOKS_FILE} の形が違う: {error}"))?;
-    for event in [Event::Setup, Event::Remove] {
+    for event in Event::ALL {
         let commands = hooks.commands(event);
         if commands.len() > MAX_COMMANDS {
             return Err(format!(
@@ -205,8 +279,11 @@ pub fn pending(worktree: &Path, event: Event) -> Result<Option<Declared>, String
     if declared.hooks.commands(event).is_empty() {
         return Ok(None);
     }
+    let Some(ran_file) = event.ran_file() else {
+        return Ok(Some(declared));
+    };
     let done = deck_agent::git_dir(worktree)
-        .and_then(|dir| fs::read_to_string(dir.join(event.ran_file())).ok())
+        .and_then(|dir| fs::read_to_string(dir.join(ran_file)).ok())
         .is_some_and(|text| text.split_whitespace().next() == Some(declared.digest.as_str()));
     Ok((!done).then_some(declared))
 }
@@ -258,9 +335,9 @@ pub fn run(worktree: &Path, declared: &Declared, event: Event, timeout: Duration
     }
     let outcome = run_commands(worktree, commands, event, timeout);
     log(worktree, event, &format!("結果：{outcome}"));
-    if let Some(dir) = deck_agent::git_dir(worktree) {
+    if let (Some(dir), Some(ran_file)) = (deck_agent::git_dir(worktree), event.ran_file()) {
         let line = format!("{} {}\n", declared.digest, now());
-        if let Err(error) = fs::write(dir.join(event.ran_file()), line) {
+        if let Err(error) = fs::write(dir.join(ran_file), line) {
             eprintln!(
                 "deck-service: {} に {} の記録を書けない: {error}",
                 dir.display(),
@@ -294,9 +371,13 @@ fn open_log(worktree: &Path) -> Option<File> {
         .ok()
 }
 
+/// Deck が動かすフックの環境変数。`core.hooksPath` の向け先（作業用のセッションにだけ渡す）は入れない。
 fn hook_env(worktree: &Path, event: Event) -> Vec<(String, String)> {
     let mut env = slots::slot_of(worktree)
-        .map(|slot| slot.env())
+        .map(|mut slot| {
+            slot.hooks_path = None;
+            slot.env()
+        })
         .unwrap_or_default();
     env.push((
         "DECK_WORKTREE".into(),
@@ -367,6 +448,252 @@ fn kill_group(pgid: u32) {
         .status();
 }
 
+/// `text` を sh の1つの引数として書く（`'` で囲む）。
+fn sh_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// worktree `worktree` のもともとのフックのフォルダ。`core.hooksPath` があればそれ（相対なら worktree から）、
+/// なければ共通の git のフォルダの `hooks/`。Deck 自身の git で読む（作業用のセッションの向け先は入らない）。
+fn original_hooks_dir(worktree: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(worktree)
+        .args(["config", "--type=path", "--get", "core.hooksPath"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let configured = String::from_utf8(out.stdout).ok()?;
+    let configured = configured.trim_end_matches('\n');
+    if out.status.success() && !configured.is_empty() {
+        let path = Path::new(configured);
+        return Some(if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            worktree.join(path)
+        });
+    }
+    Some(slots::common_git_dir(worktree)?.join("hooks"))
+}
+
+/// 作業用のセッションの `core.hooksPath` を向ける先。worktree の git のフォルダ `git_dir` に、Deck の
+/// コマンドを動かす shim（[`COMMIT_FILE`] のしるし）があるときだけ。
+pub(super) fn active_shim_dir(git_dir: &Path) -> Option<PathBuf> {
+    let dir = git_dir.join(SHIM_DIR);
+    (git_dir.join(COMMIT_FILE).is_file() && dir.join(Event::PreCommit.name()).is_file())
+        .then(|| fs::canonicalize(&dir).unwrap_or(dir))
+}
+
+/// worktree `worktree` の `pre-commit`・`post-commit` の shim を、今の [`HOOKS_FILE`] に合わせる。
+///
+/// - 承認された中身：その中身のコマンドで shim を書く。コミットのフックがなければ、もともとのフックへ
+///   渡すだけの shim にして、しるしを消す（次に起こすセッションからは向けない）。
+/// - ファイルがない：前に書いた shim があれば、渡すだけにしてしるしを消す。
+/// - 承認されていない中身、読めない中身：何も変えない（前に承認した中身のまま）。
+///
+/// 動いているセッションが向けているかもしれないので、shim のフォルダは消さない（消すと、そのセッションで
+/// もともとのフックまで動かなくなる）。作業用のセッションを起こす前と、承認したときに呼ぶ。
+pub fn sync_commit_shims(worktree: &Path) -> Result<(), String> {
+    let Some(git_dir) = deck_agent::git_dir(worktree) else {
+        return Ok(());
+    };
+    let declared = match declared(worktree) {
+        Ok(Some(declared)) => declared,
+        Ok(None) => return write_shims(worktree, &git_dir, None),
+        Err(_) => return Ok(()),
+    };
+    if !is_approved(worktree, &declared.digest) {
+        return Ok(());
+    }
+    write_shims(worktree, &git_dir, Some(&declared))
+}
+
+fn write_shims(worktree: &Path, git_dir: &Path, declared: Option<&Declared>) -> Result<(), String> {
+    let active = declared.filter(|declared| declared.hooks.has_commit_hooks());
+    let dir = git_dir.join(SHIM_DIR);
+    let marker = git_dir.join(COMMIT_FILE);
+    if active.is_none() && !dir.exists() {
+        return remove_if_exists(&marker);
+    }
+    // しるしを先に消してから書き、書き終えてからしるしを置く（書きかけの shim に向けない）。
+    if active.is_none() {
+        remove_if_exists(&marker)?;
+    }
+    let worktree_text = worktree.to_str().ok_or("worktree のパスが UTF-8 でない")?;
+    let log = git_dir.join(LOG_FILE);
+    let log_text = log.to_str().ok_or("git のフォルダのパスが UTF-8 でない")?;
+    let canonical_dir = fs::canonicalize(&dir).ok();
+    let original = original_hooks_dir(worktree)
+        // 自分自身を指していたら、もともとのフックはないものとする（呼び合いを避ける）。
+        .filter(|orig| canonical_dir.is_none() || fs::canonicalize(orig).ok() != canonical_dir)
+        .and_then(|orig| orig.to_str().map(str::to_owned));
+    fs::create_dir_all(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+
+    let mut names: Vec<String> = vec![
+        Event::PreCommit.name().into(),
+        Event::PostCommit.name().into(),
+    ];
+    if let Some(orig) = &original {
+        for entry in fs::read_dir(orig).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let usable = !name.ends_with(".sample")
+                && !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                && is_executable(&entry.path());
+            if usable && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    let env = slots::slot_of(worktree)
+        .map(|mut slot| {
+            slot.hooks_path = None;
+            slot.env()
+        })
+        .unwrap_or_default();
+    for name in &names {
+        let event = Event::ALL.into_iter().find(|event| event.name() == name);
+        let commands = match (event, active) {
+            (Some(event @ (Event::PreCommit | Event::PostCommit)), Some(declared)) => Some((
+                event,
+                declared.hooks.commands(event),
+                declared.digest.as_str(),
+            )),
+            _ => None,
+        };
+        let script = shim_script(
+            name,
+            original.as_deref(),
+            commands,
+            worktree_text,
+            log_text,
+            &env,
+        );
+        write_executable(&dir.join(name), &script)?;
+    }
+    // もうもともとのフックにない名前の shim は消す（このフォルダは Deck のもの）。
+    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !names.contains(&name) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    if let Some(declared) = active {
+        fs::write(&marker, format!("{}\n", declared.digest))
+            .map_err(|error| format!("{}: {error}", marker.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// 書きかけを読ませないよう、別の名前に書いてから置き換える。
+fn write_executable(path: &Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = path.with_extension("deck-tmp");
+    fs::write(&tmp, text).map_err(|error| format!("{}: {error}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+        .map_err(|error| format!("{}: {error}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// shim の中身。もともとのフック `name` を呼んでから、`commands`（承認した中身のコミットのフック）を順に動かす。
+fn shim_script(
+    name: &str,
+    original: Option<&str>,
+    commands: Option<(Event, &[String], &str)>,
+    worktree: &str,
+    log: &str,
+    env: &[(String, String)],
+) -> String {
+    let mut s = String::from("#!/bin/sh\n");
+    s.push_str(&format!(
+        "# Deck が書いた shim（{HOOKS_FILE}、#94）。Deck が書き直すので、手で変えない。\n"
+    ));
+    s.push_str(&format!(
+        "orig={}\n",
+        sh_quote(original.unwrap_or("/nonexistent"))
+    ));
+    let call = format!("\"$orig/{name}\" \"$@\"");
+    let Some((event, commands, digest)) = commands.filter(|(_, c, _)| !c.is_empty()) else {
+        // Deck のコマンドがなければ、もともとのフックにそのまま渡す。
+        s.push_str(&format!("[ -x \"$orig/{name}\" ] || exit 0\nexec {call}\n"));
+        return s;
+    };
+    let stops = event == Event::PreCommit;
+    s.push_str(&format!("# 承認した中身：{digest}\n"));
+    if stops {
+        s.push_str(&format!(
+            "if [ -x \"$orig/{name}\" ]; then\n\t{call} || exit $?\nfi\n"
+        ));
+    } else {
+        s.push_str(&format!("if [ -x \"$orig/{name}\" ]; then\n\t{call}\nfi\n"));
+    }
+    s.push_str(&format!("log={}\n", sh_quote(log)));
+    s.push_str(&format!(
+        "export DECK_HOOK_EVENT={}\n",
+        sh_quote(event.name())
+    ));
+    s.push_str(&format!("export DECK_WORKTREE={}\n", sh_quote(worktree)));
+    for (key, value) in env {
+        if key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            s.push_str(&format!("export {key}={}\n", sh_quote(value)));
+        }
+    }
+    s.push_str("unset GH_TOKEN GITHUB_TOKEN\n");
+    s.push_str(&format!(
+        r#"deck_now() {{ date +%s 2>/dev/null || echo 0; }}
+deck_say() {{ printf '[deck %s %s] %s\n' "$(deck_now)" "$DECK_HOOK_EVENT" "$1" >>"$log"; }}
+if command -v timeout >/dev/null 2>&1; then deck_timeout=1; else deck_timeout=0; fi
+deck_run() {{
+	deck_say "\$ $1"
+	if [ "$deck_timeout" = 1 ]; then
+		timeout -k 10 {COMMIT_TIMEOUT_SECS} sh -c "$1" </dev/null >>"$log" 2>&1
+	else
+		sh -c "$1" </dev/null >>"$log" 2>&1
+	fi
+}}
+deck_fail() {{
+	if [ "$deck_timeout" = 1 ] && [ "$2" = 124 ]; then
+		deck_msg="$1 番目のコマンドが時間切れ"
+	else
+		deck_msg="$1 番目のコマンドが終了コード $2 で失敗"
+	fi
+	deck_say "結果：$deck_msg"
+"#
+    ));
+    if stops {
+        s.push_str(&format!(
+            "\tprintf 'deck: {HOOKS_FILE} の pre-commit の%sので、コミットを止めた（出力は %s）\\n' \"$deck_msg\" \"$log\" >&2\n\texit 1\n}}\n"
+        ));
+    } else {
+        s.push_str("\texit 0\n}\n");
+    }
+    for (index, command) in commands.iter().enumerate() {
+        s.push_str(&format!(
+            "deck_run {} || deck_fail {} \"$?\"\n",
+            sh_quote(command),
+            index + 1
+        ));
+    }
+    s.push_str("deck_say \"結果：すべて終わった\"\nexit 0\n");
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,7 +759,25 @@ mod tests {
     fn parse_checks_the_shape() {
         assert!(parse(br#"{"setup": ["a"], "remove": []}"#).is_ok());
         assert!(parse(br#"{}"#).is_ok());
-        assert!(parse(br#"{"start": ["a"]}"#).is_err(), "知らない時機");
+        // 知らない名前は読める（動かさない）。
+        let unknown = parse(br#"{"pre-merge": ["a"], "post-merge": 1, "setup": ["b"]}"#).unwrap();
+        assert_eq!(unknown.hooks.setup, vec!["b".to_string()]);
+        let lines = unknown_lines(&unknown.hooks);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].contains("post-merge") && lines[0].contains("remove"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("pre-merge") && lines[1].contains("CI"),
+            "{lines:?}"
+        );
+        assert!(
+            unknown_lines(&parse(br#"{"switch": []}"#).unwrap().hooks)[0].contains("切り替えない")
+        );
+        assert!(unknown_lines(&parse(br#"{"setup": []}"#).unwrap().hooks).is_empty());
+        assert!(parse(br#"{"pre-commit": [""]}"#).is_err(), "空のコマンド");
+        assert!(parse(br#"[]"#).is_err(), "オブジェクトでない");
         assert!(parse(br#"{"setup": [" "]}"#).is_err(), "空のコマンド");
         assert!(parse(br#"{"setup": "a"}"#).is_err(), "配列でない");
         let many = format!(r#"{{"setup": [{}]}}"#, vec![r#""a""#; 21].join(","));
@@ -546,5 +891,248 @@ mod tests {
         // remove は remove の記録だけを書く。
         assert!(!deck_agent::git_dir(&wt).unwrap().join(SETUP_FILE).exists());
         assert_eq!(pending(&wt, Event::Remove), Ok(None));
+    }
+
+    /// worktree にポートの帯を記録する（作業用のセッションの環境変数は、この記録から作る）。
+    fn record_slot(worktree: &Path) {
+        fs::write(
+            deck_agent::git_dir(worktree)
+                .unwrap()
+                .join(slots::SLOT_FILE),
+            "port=12340\ndb=feature_a_x1y2\n",
+        )
+        .unwrap();
+    }
+
+    /// 作業用のセッションと同じ環境変数（[`slots::slot_of`] の `env`）で `git commit` する。
+    fn session_commit(worktree: &Path, file: &str) -> bool {
+        fs::write(worktree.join(file), file).unwrap();
+        git(worktree, &["add", file]);
+        let env = slots::slot_of(worktree)
+            .map(|s| s.env())
+            .unwrap_or_default();
+        Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "commit",
+                "--quiet",
+                "-m",
+                file,
+            ])
+            .envs(env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn commit_count(worktree: &Path) -> usize {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(["rev-list", "--count", "HEAD"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn write_executable_hook(path: &Path, body: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_executable(path, &format!("#!/bin/sh\n{body}\n")).unwrap();
+    }
+
+    #[test]
+    fn approved_pre_commit_failure_stops_the_commit_and_post_commit_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = worktree(dir.path());
+        record_slot(&wt);
+        let marks = dir.path().join("marks");
+        let json = serde_json::json!({
+            "pre-commit": [format!(
+                "echo \"pre $DECK_HOOK_EVENT $DECK_PORT ${{GH_TOKEN:-none}}\" >> {}; test -f allow",
+                marks.display()
+            )],
+            "post-commit": [format!("echo post >> {}; exit 5", marks.display()), "touch never"],
+        });
+        let declared = write_hooks(&wt, &json.to_string());
+        approve(&wt, &declared.digest).unwrap();
+        sync_commit_shims(&wt).unwrap();
+        let shims = slots::slot_of(&wt).unwrap().hooks_path.unwrap();
+        assert!(shims.ends_with(SHIM_DIR));
+
+        let before = commit_count(&wt);
+        assert!(!session_commit(&wt, "a.txt"), "pre-commit の失敗で止まる");
+        assert_eq!(commit_count(&wt), before);
+        assert!(log_text(&wt).contains("1 番目のコマンドが終了コード 1 で失敗"));
+
+        fs::write(wt.join("allow"), "").unwrap();
+        assert!(
+            session_commit(&wt, "a.txt"),
+            "post-commit の失敗では止まらない"
+        );
+        assert_eq!(commit_count(&wt), before + 1);
+        assert_eq!(
+            fs::read_to_string(&marks).unwrap(),
+            "pre pre-commit 12340 none\npre pre-commit 12340 none\npost\n"
+        );
+        assert!(!wt.join("never").exists(), "失敗したら残りは動かさない");
+        let log = log_text(&wt);
+        assert!(
+            log.contains("[deck") && log.contains("post-commit"),
+            "{log}"
+        );
+        assert!(log.contains("終了コード 5"), "{log}");
+    }
+
+    #[test]
+    fn the_original_hook_runs_first_from_the_hooks_folder_and_from_core_hooks_path() {
+        for configured in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let wt = worktree(dir.path());
+            record_slot(&wt);
+            let marks = dir.path().join("marks");
+            let originals = if configured {
+                git(&wt, &["config", "core.hooksPath", ".githooks"]);
+                wt.join(".githooks")
+            } else {
+                dir.path().join("repo/.git/hooks")
+            };
+            write_executable_hook(
+                &originals.join("pre-commit"),
+                &format!(
+                    "echo orig >> {}; [ ! -f {}/stop ]",
+                    marks.display(),
+                    dir.path().display()
+                ),
+            );
+            write_executable_hook(
+                &originals.join("commit-msg"),
+                &format!("echo msg >> {}", marks.display()),
+            );
+            let declared = write_hooks(
+                &wt,
+                &serde_json::json!({ "pre-commit": [format!("echo deck >> {}", marks.display())] })
+                    .to_string(),
+            );
+            approve(&wt, &declared.digest).unwrap();
+            sync_commit_shims(&wt).unwrap();
+            if configured {
+                git(&wt, &["add", ".githooks"]);
+            }
+
+            assert!(session_commit(&wt, "a.txt"), "configured={configured}");
+            assert_eq!(
+                fs::read_to_string(&marks).unwrap(),
+                "orig\ndeck\nmsg\n",
+                "もともとの pre-commit、Deck、ほかのフック（configured={configured}）"
+            );
+            // もともとのフックの失敗でも止まり、Deck のコマンドは動かさない。
+            fs::write(dir.path().join("stop"), "").unwrap();
+            assert!(!session_commit(&wt, "b.txt"));
+            assert_eq!(
+                fs::read_to_string(&marks).unwrap(),
+                "orig\ndeck\nmsg\norig\n"
+            );
+        }
+    }
+
+    #[test]
+    fn unapproved_or_changed_content_keeps_the_last_approved_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = worktree(dir.path());
+        record_slot(&wt);
+        let marks = dir.path().join("marks");
+        let hooks_for = |word: &str| {
+            serde_json::json!({ "pre-commit": [format!("echo {word} >> {}", marks.display())] })
+                .to_string()
+        };
+        let git_dir = deck_agent::git_dir(&wt).unwrap();
+
+        // 承認していない中身の shim は書かない。
+        let first = write_hooks(&wt, &hooks_for("one"));
+        sync_commit_shims(&wt).unwrap();
+        assert!(!git_dir.join(SHIM_DIR).exists());
+        assert_eq!(slots::slot_of(&wt).unwrap().hooks_path, None);
+        assert!(session_commit(&wt, "a.txt"));
+        assert!(!marks.exists());
+
+        approve(&wt, &first.digest).unwrap();
+        sync_commit_shims(&wt).unwrap();
+        assert!(slots::slot_of(&wt).unwrap().hooks_path.is_some());
+
+        // 中身が変わっても、承認し直すまでは前に承認した中身のまま。
+        let second = write_hooks(&wt, &hooks_for("two"));
+        sync_commit_shims(&wt).unwrap();
+        assert!(session_commit(&wt, "b.txt"));
+        assert_eq!(fs::read_to_string(&marks).unwrap(), "one\n");
+        assert_eq!(
+            fs::read_to_string(git_dir.join(COMMIT_FILE))
+                .unwrap()
+                .trim(),
+            first.digest
+        );
+        approve(&wt, &second.digest).unwrap();
+        sync_commit_shims(&wt).unwrap();
+        assert!(session_commit(&wt, "c.txt"));
+        assert_eq!(fs::read_to_string(&marks).unwrap(), "one\ntwo\n");
+
+        // ファイルを消したら、shim はもともとのフックへ渡すだけになり、次のセッションからは向けない。
+        fs::remove_file(wt.join(HOOKS_FILE)).unwrap();
+        sync_commit_shims(&wt).unwrap();
+        assert_eq!(slots::slot_of(&wt).unwrap().hooks_path, None);
+        assert!(!git_dir.join(COMMIT_FILE).exists());
+        let shim = fs::read_to_string(git_dir.join(SHIM_DIR).join("pre-commit")).unwrap();
+        assert!(!shim.contains("two") && shim.contains("exec"), "{shim}");
+    }
+
+    #[test]
+    fn deck_own_git_and_hooks_get_no_hooks_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = worktree(dir.path());
+        record_slot(&wt);
+        let declared = write_hooks(
+            &wt,
+            r#"{"pre-commit": ["true"], "setup": ["env > env.txt"]}"#,
+        );
+        approve(&wt, &declared.digest).unwrap();
+        sync_commit_shims(&wt).unwrap();
+        let shims = slots::slot_of(&wt).unwrap().hooks_path.unwrap();
+        // 作業用のセッションの環境だけに入る。
+        let env = slots::slot_of(&wt).unwrap().env();
+        assert!(
+            env.iter()
+                .any(|(k, v)| k.starts_with("GIT_CONFIG_VALUE_") && Path::new(v) == shims)
+        );
+        // Deck が動かすフックの環境には入らない。
+        assert!(
+            !hook_env(&wt, Event::Setup)
+                .iter()
+                .any(|(k, _)| k.starts_with("GIT_CONFIG"))
+        );
+        assert_eq!(
+            run(&wt, &declared, Event::Setup, SETUP_TIMEOUT),
+            Outcome::Done
+        );
+        let seen = fs::read_to_string(wt.join("env.txt")).unwrap();
+        assert!(!seen.contains(SHIM_DIR), "{seen}");
+        // clone の設定ファイルは書き換えない（Deck 自身の git は、もともとの向け先のまま）。
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&wt)
+            .args(["config", "--get", "core.hooksPath"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{out:?}");
     }
 }
