@@ -11,7 +11,7 @@
 //!   記憶と引き継ぎの Markdown は [`DotFiles`]。
 //! - [`IdeaDrafter`]：Idea の一言から Issue の下書きを作る。本物は [`ClaudeIdeaDrafter`]。
 //! - [`PrReviewer`]：マージキューの前の独立レビュー。PR の差分を読み、merge してよい内容かを判断する。
-//!   本物は [`ClaudePrReviewer`]。
+//!   本物は [`ClaudePrReviewer`]。2人目（別の会社のモデル）は [`AntigravityPrReviewer`]。
 //! - [`classify_tool`]・[`RiskPolicy`]：権限の確認をリスクの段階に分け、段階ごとに自動で許可するか、
 //!   聞くか、断るかを決める。
 //! - [`otel`]：Claude Code 自身のトレース（OpenTelemetry）を Deck へ送らせ、受けたものを読む（#524）。
@@ -30,6 +30,7 @@ pub mod otel;
 mod pool;
 mod process;
 mod review;
+mod review_antigravity;
 mod risk;
 mod runtime;
 mod spec;
@@ -48,6 +49,7 @@ pub use memory::{DotFiles, dot_dir_name};
 pub use pool::*;
 pub use process::*;
 pub use review::*;
+pub use review_antigravity::*;
 pub use risk::*;
 pub use runtime::*;
 pub use spec::*;

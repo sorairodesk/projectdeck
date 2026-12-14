@@ -15,7 +15,7 @@ pub const DEFAULT_REVIEW_TIMEOUT: Duration = Duration::from_secs(600);
 /// 超える PR は読ませずに「通さない」にする。
 pub const MAX_REVIEW_DIFF_CHARS: usize = 200_000;
 
-const PROMPT: &str = "\
+pub(crate) const PROMPT: &str = "\
 あなたは開発ダッシュボード Project Deck の、独立したレビュー担当のエージェントだ。PR を書いたエージェントとも、
 統括 bot とも別に、PR の中身を develop へ merge してよいかをレビューする。
 ここで「通す」と、順番と二重を決まりで確かめたうえでマージキューに入れ、CI が通り次第、人の確認なしに
@@ -185,12 +185,17 @@ fn message(request: &PrReviewRequest) -> String {
     } else {
         GUIDE_NOTE
     };
+    format!("{PROMPT}{note}{OUTPUT}\n{}", pr_data(request))
+}
+
+/// `<pr>` で囲んだデータ（リポジトリ名・題・本文・差分・テストの対応表）。どれも [`escape_data`] してある。
+pub(crate) fn pr_data(request: &PrReviewRequest) -> String {
     let tests = match &request.tests {
         Some(table) => format!("<tests>\n{}\n</tests>\n", escape_data(table)),
         None => String::new(),
     };
     format!(
-        "{PROMPT}{note}{OUTPUT}\n<pr>\nリポジトリ: {}\n番号: #{}\nDraft: {}\n<title>{}</title>\n<body>\n{}\n</body>\n<diff>\n{}\n</diff>\n{tests}</pr>",
+        "<pr>\nリポジトリ: {}\n番号: #{}\nDraft: {}\n<title>{}</title>\n<body>\n{}\n</body>\n<diff>\n{}\n</diff>\n{tests}</pr>",
         escape_data(&request.repo),
         request.number,
         if request.draft { "はい" } else { "いいえ" },
@@ -245,12 +250,34 @@ fn parse_verdict(text: &str) -> Option<PrVerdict> {
         "fail" => false,
         _ => return None,
     };
-    let reason: String = tag(rest, "reason")?.chars().take(400).collect();
+    verdict_from(
+        pass,
+        tag(rest, "kind"),
+        tag(rest, "reason")?,
+        tag(rest, "repro"),
+        tag(rest, "test_ideas"),
+    )
+}
+
+/// 読み取った欄から判断を作る（`<タグ>` の形でも、決めた JSON の形でも同じ決まりにする）。
+///
+/// 【誤り】の差し戻しに再現（`repro`）がなければ、差し戻しに数えず通し、理由に疑いとして残す（#146。
+/// 再現できない指摘は出さない）。再現があれば、理由の後ろに添える。ほかの種類と、種類のない差し戻しは
+/// そのまま差し戻す。理由が空なら `None`。
+pub(crate) fn verdict_from(
+    pass: bool,
+    kind: Option<&str>,
+    reason: &str,
+    repro: Option<&str>,
+    ideas: Option<&str>,
+) -> Option<PrVerdict> {
+    let reason: String = reason.trim().chars().take(400).collect();
     if reason.is_empty() {
         return None;
     }
-    let test_ideas = tag(rest, "test_ideas").and_then(test_ideas);
-    let kind = tag(rest, "kind")
+    let kind = kind.map(str::trim);
+    let test_ideas = ideas.and_then(test_ideas);
+    let named = kind
         .filter(|k| !pass && !k.is_empty())
         .map(|k| k.chars().take(40).collect::<String>());
     let verdict = |pass: bool, reason: String| {
@@ -258,13 +285,13 @@ fn parse_verdict(text: &str) -> Option<PrVerdict> {
             pass,
             reason,
             test_ideas: test_ideas.clone(),
-            kind: kind.clone().filter(|_| !pass),
+            kind: named.clone().filter(|_| !pass),
         })
     };
-    if pass || tag(rest, "kind") != Some(KIND_NEEDS_REPRO) {
+    if pass || kind != Some(KIND_NEEDS_REPRO) {
         return verdict(pass, reason);
     }
-    match tag(rest, "repro").filter(|r| !r.is_empty()) {
+    match repro.map(str::trim).filter(|r| !r.is_empty()) {
         Some(repro) => {
             let repro: String = repro.chars().take(REPRO_CHARS).collect();
             verdict(false, format!("{reason}\n\n再現:\n{repro}"))

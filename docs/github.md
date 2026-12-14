@@ -96,6 +96,32 @@ python3 .github/scripts/merge_turn.py --update                              # �
 - 再現は差し戻しの理由に添えて作業セッションに届きます。作業セッションは、先にその再現で失敗を確かめてから直します。再現しなければ、直さずに試した結果を PR の本文に書きます。
 - ほかの項目（秘密・テストの弱化など）は、差分を読めば分かるので、今までどおり再現なしで差し戻します。
 
+### 別の目のレビュー（`deck-agent/src/review_antigravity.rs`、#685）
+
+Claude とは別の会社のモデルを、Antigravity CLI（`agy`）で2人目のレビュー担当にします（Gemini CLI は個人向けの受け付けを 2026-06-18 に止めたため、後継の `agy` を使います）。今の段は担当の部品と設定までで、マージキューにつなぐのは続きの段です。
+
+- 動かし方：`agy -p <指示> --output-format json --json-schema <判断の形> --sandbox --mode plan --print-timeout <秒>s [--model <名前>]`。PR ごとに空の作業フォルダを作り、PR の中身（題・本文・差分。`<` `>` `&` は文字参照にしたもの）を `pr.md`、企画のレビューの決まりがあれば `guide.md` に置いて読ませます。リポジトリは置きません。`--mode plan`（書き換えない）と `--sandbox` で動かし、`permissions.allow` に何も足さないので、作業フォルダの外への書き込みやコマンドは対話なしでは断られます（ネットワークを止めきるのは `agy` の sandbox の作りしだいです）。時間切れのときは、`agy` が起こした子ごと止めます。
+- 判断の決まりは1人目（Claude）と同じです。再現のない「誤り」は差し戻しに数えません。
+- 飛ばすとき：`agy` がない、ログインしていない、利用の枠が切れた（`RESOURCE_EXHAUSTED`・429・quota）ときは、失敗にせず「飛ばした（理由）」を返します。記録には「別の目のレビューなし（理由）」と残す予定です。
+- 設定：設定のファイルの隣の `second-review.json`。ファイルがなければ使いません。前の版に戻しても読めるよう、設定のファイルの欄にはしていません。
+
+```json
+{
+  "antigravity": {
+    "program": "agy",
+    "model": "<agy models の名前。省くと agy の既定>",
+    "lanes": ["merge", "redact", "store.schema"],
+    "paths": ["crates/deck-service/src/harness.rs", "crates/deck-service/src/service/harness.rs", "crates/deck-service/src/agent_config.rs", "schema/harness.json"],
+    "timeout_secs": 600
+  }
+}
+```
+
+`program` は名前だけ（`PATH` から探す）か絶対の道です。`lanes`・`paths`・`timeout_secs` を省くと上の値になります。`lanes` は [区画の表](lanes.md) の名前で、差分がその区画か `paths` のファイルに触る PR だけを読みます（ハーネスは区画では `core` に入っているので、ファイルで挙げます）。
+
+- 続きの段（merge の区画）：Claude のレビューが通ったあとに呼び、指摘は「別の目の指摘」としてレビューの記録に残します。merge は止めません。止めるのは、再現を付けた「誤り」だけです（#146 と同じ）。
+- `agy` へのログインは、Deck が動く端末で本人が一度だけ対話の `agy` から行います。
+
 ### 完了の条件（`service/merge_queue/done_checks.rs`、#146）
 
 PR の作業の Issue（作業の Issue と、PR が入っている Track につないだ Issue）に「完了の条件」を書いておくと、その結果が PR の本文にそろうまで、AI のレビューの前に差し戻します。
