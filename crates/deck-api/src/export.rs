@@ -59,6 +59,9 @@ pub struct DeckExport {
     pub tracks: Vec<ExportTrack>,
     /// レビュー担当ごとの採点表（さかのぼれるだけ、[`crate::REVIEW_SCORES_MAX_DAYS`] 日）。
     pub review_scores: ReviewScores,
+    /// Idea と Track に付けた計測の契約（#205）。企画を絞ったときは、書き出す Idea と Track の分だけ。
+    #[serde(default)]
+    pub measurements: Vec<crate::AttachedMeasurement>,
 }
 
 /// 書き出す Track。保存した Track と、つないだ PR。
