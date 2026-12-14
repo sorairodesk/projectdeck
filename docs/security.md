@@ -1,0 +1,166 @@
+# セキュリティと信頼の前提
+
+前半は API の守り（待ち受け・トークン・Tailscale Serve）、後半は GitHub との境目と実装の許可です。
+
+## セキュリティの前提と API のトークン
+
+サービスの待ち受け（`bind`）は loopback（`127.0.0.1`）と `100.64.0.0/10` の範囲のアドレスだけに制限しています。tailnet だけに制限しているのではありません。`100.64.0.0/10` は Tailscale がアドレスを割り当てる範囲ですが、CGNAT（RFC 6598）と共用の範囲でもあり、サービスはそのアドレスが Tailscale のものかを確かめません。CGNAT の回線やほかの VPN で同じ範囲のアドレスを持つ機械では、tailnet 以外の相手にも届きます。`bind` には Tailscale が割り当てたアドレス（`tailscale ip -4` で分かります）だけを書き、届く範囲は Tailscale の ACL で絞ってください。トークンを設定しない場合、その経路に届く相手はだれでも API を読み書きできます。
+
+`deck-service` は設定を読んだら、待ち受けを始める前に危ない組み合わせを調べます。断るのは、loopback の外（`100.64.0.0/10`）で待ち受けるのに `api_token_file` がない設定と、設定ファイル・そのフォルダ・`data_dir`・`api_token_file` のフォルダがだれでも書ける（`o+w`）権限で、全部を出して何も始めずに止まります（`--standby` でも同じ）。`data_dir` に本人以外も入れる権限、鍵のない ntfy の topic を書いた設定ファイルをだれでも読める権限、`work_permission_mode` の `bypassPermissions`、ワイルドカードのつもりの `host_names`（`*` などは効きません）、トークンのない設定や loopback の外の待ち受けと組み合わせた `tailscale_identity`（下の「Tailscale Serve の利用者で認証する」）には `deck-service: 注意: …` を出して起動します。`deck-service --check <設定.json>` は何も起こさずに結果だけを出し、断るものがあれば 0 以外で終わります。loopback だけならトークンなしでも起動します（開発用）。
+
+API のトークンを設定すると、`/v2/…` のすべての要求（読み取りも書き込みも）にトークンが要ります。Web の配信物（`/web/…`）とトークンを入れる画面（`/login`）だけは、トークンなしで開けます。例外は下に書く UI pick の4つの書き込みと、1つの読み取りです。
+
+1. トークンを作り、本人だけが読めるファイルに置きます（ほかの利用者が読める権限だと、サービスは起動しません）
+
+   ```bash
+   (umask 077; openssl rand -hex 32 > ~/.config/project-deck/api-token)
+   ```
+
+2. `config.json` に `"api_token_file": "/home/<you>/.config/project-deck/api-token"` を足して、サービスを起動し直します。サービスはトークンのハッシュだけを持ちます
+3. クライアントの接続方法
+   - **ブラウザ（deck-web）**: トークンがないと `/login` に移るので、そこでトークンを1回入れます。HttpOnly・SameSite=Strict の Cookie として保存され、以後の要求（SSE・画像・動画も）はそれで通ります。HTTPS のページから入れた場合だけ Secure を付けます。外すときは `DELETE /v2/auth/session` を送ります
+   - **deck-cli と deck-ui の native の窓**: 環境変数 `PROJECT_DECK_TOKEN_FILE` にトークンのファイルの場所を入れると、`Authorization: Bearer <トークン>` を付けて送ります
+   - **そのほかの HTTP クライアント**: `Authorization: Bearer <トークン>` を付けます
+4. トークンがないか違う要求には HTTP 401 を返します。本文の `kind` は古いアプリが読めるように `forbidden` のままです
+
+別のオリジンの画面（企画の mod）は、トークンを持たせず、SameSite=Strict の Cookie も届きません。そのため、トークンを設定しても、次の4つの UI pick の書き込みだけは、`Origin` がそのルートの企画の有効な mod の画面の指定にあるオリジンと完全に一致するときに限り、トークンなしで受けます（送り直しと Issue は指示メモの企画で見ます。`Origin` のない要求と `null` は受けません）。
+
+- `POST /v2/projects/{project}/ui-pick-images`（画像を上げる）
+- `POST /v2/projects/{project}/ui-notes`（指示メモを作って送る）
+- `POST /v2/ui-notes/{note}/resend`（送り直す）
+- `POST /v2/ui-notes/{note}/issue`（指示メモから Issue を作る）
+
+もう1つ、mod の画面が選ぶボタンを出すために、自分のページの文脈を読む `GET /v2/ui-pick/context?url=<ページの URL>` も、トークンなしで受けます。条件は、`Origin` がどれかの企画の有効な mod の画面の指定にあるオリジンと完全に一致し、かつ `url` のオリジン（`scheme://host[:port]`。mod のオリジンと同じ形にそろえます）がその `Origin` と同じであることです（`Origin` のない要求と `null`、`url` がないか読めない要求は受けません）。返すのは、そのページの持ち主の企画（その `Origin` を mod に持つ企画だけ）の ID と名前、送り先の候補（dot と Track の名前）です。
+
+ほかのメソッド（文脈の HEAD や指示メモの一覧も）とほかのルート（`GET /v2/ui-pick-images/{image}` も）、末尾に `/` を付けたパスや ID を `%` で書いたパスには、mod のオリジンからでもトークンが要ります。トークンなしで受けた応答には版番号（`X-Deck-Rev`）を付けず、取得元と Deck の中の失敗の文（`gh` の標準エラー、企画とリポジトリの設定、エージェントの起動の失敗など）も決まった文に置き換えます。元の文はサービスのログと、トークンのある要求（指示メモの一覧など）で読めます。ただし、`Origin` を偽れないのはブラウザだけで、ブラウザでないクライアント（`curl` など）は好きな値を送れます。mod に書いたオリジンは隠していないので、サービスに届く相手ならだれでも、トークンなしでこの5つを呼べる（指示メモをエージェントに送る・Issue を作る・画像を置く・mod のページの企画の名前と送り先の名前を読む）と考えてください。これを避けたい場合は、企画の mod を無効にしてください。
+
+Apple のクライアントはトークンにまだ対応していないので、使う場合はトークンを設定しないでください。
+
+トークンの有無にかかわらず、ブラウザの別のサイトのページからの書き込みは次の3つで断ります。`Host` は IP アドレス・`localhost`・`host_names` に書いた名前だけを受けます（DNS rebinding 対策）。`Origin` のある書き込みは `Host` と同じオリジンのものだけを受けます（例外は企画の mod に書いたオリジンからの UI pick）。書き込みの本文はフォーム・`text/plain`・種類のない本文を 415 で断り、別のサイトからは事前の確認（CORS preflight）なしに送れないようにしています。
+
+### Tailscale Serve の利用者で認証する（任意。既定は使わない）
+
+tailnet の中のブラウザからは、トークンを入れずに Tailscale の利用者として入る形も選べます（#148）。Deck は loopback だけで待ち受け、tailnet へは `tailscale serve` で出します。Serve は tailnet の相手の要求に、その利用者の login（`Tailscale-User-Login`）と名前（`Tailscale-User-Name`）の見出しを付けて Deck へ中継します（相手が付けてきた同じ名前の見出しは Serve が消します）。HTTPS の証明書も Serve が持つので、Deck 自身は HTTP のままで、ブラウザからは `https://<機械の名前>.<tailnet の名前>.ts.net/` で開けます（#103 の HTTPS はこれで足ります）。
+
+1. 「API のトークン」の手順でトークンを設定します。見出しで入れるのはトークンを設定したときだけで、トークンがなければ API にはもともと認証がかかりません
+2. `config.json` に、通す利用者の login を書きます。login は `tailscale status --json` の `User` の `LoginName` や、管理画面の Users で分かります（GitHub で入る tailnet なら `alice@github` の形です）。`@` の前は大文字と小文字を区別し、後ろは区別しません。一覧を空にするか、この欄を省くと使いません
+
+   ```json
+   "bind": ["127.0.0.1:18765"],
+   "host_names": ["deck-server.example-tailnet.ts.net"],
+   "tailscale_identity": { "allowed_logins": ["alice@example.com"] }
+   ```
+
+   Serve が中継する `Host` は `ts.net` の名前なので、`host_names` にその名前を足します（足さないと `Host` の確かめで断ります）。`deckctl` を使わず、Serve を deck-service の待ち受けへ直接向ける形（下の「直接つなぐ形」）では、`"serve_direct": true` も書きます
+3. Serve を立てます。向ける先は、deckctl の本番では入口（deck-entry）の **loopback の** `api` の待ち受け、直接つなぐ形では deck-service の `bind` の `127.0.0.1` です
+
+   ```bash
+   tailscale serve --bg --https=443 http://127.0.0.1:18765
+   tailscale serve status
+   ```
+
+   Serve は **HTTP の形（`--https=443 http://127.0.0.1:…`）だけ**で使います。見出しを付け、相手が付けてきた同じ名前の見出しを消すのは、Serve が HTTP を解くこの形だけです。Deck のポート（入口・deck-service のどれも）へ、`tailscale serve --tcp`・`--tls-terminated-tcp`、socat、ほかの人と共用の `ssh -L`、見出しをそのまま通すこのPCの中のプロキシを向けないでください。そうした中継は相手の見出しをそのまま届けるので、届いた先によっては利用者を偽れます（下の決まりで多くは断りますが、それに頼らないでください）。`tailscale funnel` でも出さないでください（インターネットからの要求には見出しが付かないので、トークンが要るだけですが、Deck を外に出す理由はありません）
+
+**見出しを信じる決まり**: 見出しを信じるのは、相手が loopback（`127.0.0.1`・`::1`。Serve はここから中継します）で、そのことを確かな出どころから知った要求だけです。どの設定の組み合わせでも、loopback の外の相手を見出しで通すことはありません（間違えたときは、見出しを使わずにトークンで確かめる側に倒れます）。
+
+- deck-entry の後ろ（既定。deckctl の本番）: 入口は TCP のまま中継するので、deck-service からは入口を通ったどの接続も `127.0.0.1` から来たように見えます。そこで、見出しを使う版へは、入口が中継の初めに PROXY protocol（v1）の1行で本当の相手を伝えます。deck-service は、その行が伝えた相手が loopback のとき（Serve → 入口の loopback の待ち受け → deck-service）だけ見出しを信じます。入口の loopback の外の待ち受け（tailnet の `100.64.0.1` など）へ直接届いた要求は、行が tailnet の相手を伝えるので見出しを見ません。行のない接続（古い入口や、ほかの TCP の中継を通ったもの）の見出しも信じません。行を読むのは、TCP の相手が loopback の接続だけです
+- 直接つなぐ形（`"serve_direct": true`）: Serve が deck-service の `bind` の `127.0.0.1` へ直接つなぎ、間に TCP の中継を置かない形です。TCP の相手が loopback の要求の見出しを信じます。`bind` に loopback の外のアドレスもあると、`deck-service` は起動のときに注意を出します（その待ち受けへ直接届いた要求は見出しでは通しません）。deck-entry などの TCP の中継の後ろでは書かないでください（deckctl は版の設定から外します）
+
+見出しは Serve が tailnet の相手のすべての要求に付けるので、ブラウザから見れば Cookie と同じく勝手に付く資格情報です。別のサイトのページがブラウザに送らせた要求（`Sec-Fetch-Site` が `same-origin`・`none` 以外のもの、`Origin` が `Host` と違うもの。企画の mod の画面からの要求も含む）は、見出しでは通さず、トークンか mod の決まりで確かめます。見出しがない要求と、一覧にない利用者の要求もトークンで確かめるので、`deck-cli`・native の窓・MCP など、トークンで呼ぶ経路は変わりません。このPCのほかの利用者も loopback から見出しを付けて送れるので、ほかの人が入れる PC では使わないでください。
+
+**deckctl の本番で使うとき**: 入口がどの版へ行を送るかは、`deckctl switch` が版ごとに `active.json` に書きます（見出しを使う版は、`api` の中継先を `targets` ではなく `proxy_targets` に書きます）。入口は接続ごとにこのファイルを読むので、見出しを使う版と使わない版の間で切り替えても戻しても、それぞれの版が読める形で届きます。`cloud` へは送りません。この欄を知らない古い入口は、見出しを使う版の `api` を見つけられずに接続を断ります（行を送らずに中継することはありません）。そのため、見出しを使う前に、新しい版の `bin/deck-entry` を `DECK_HOME/bin/` に置き直し、`systemctl --user restart deck-entry` で入口を起こし直してください。`deckctl preflight` と `deckctl switch` は、本番の設定で `tailscale_identity` を使うのに、`entry.json` がないとき、`DECK_HOME/bin/deck-entry` か版の `deck-service` が行を扱えないとき（`--features` に `proxy-v1` を出さない）に止めます。`rollback` は止めずに、見出しを使わない設定で戻します（トークンでは入れます）。`entry.json` の待ち受けは今までどおり loopback と tailnet のアドレスのどちらでもよく、行を送るかを待ち受けごとに書く欄はありません。
+
+クラウドのエージェント向けの MCP（`cloud_mcp`）は、これとは別のトークン（画面の「クラウド接続」で発行）で守っています。
+
+Duet・Muse など利用者が許可したエージェントが bot と話す窓口も `/mcp-cloud` にあり、送り手ごとのトークンで入ります。bot が指示として扱うものと拾う Issue の決まりも含めて、[bot-gateway.md](bot-gateway.md) にあります。GitHub とどちらが何を決めるかと、何が実装の許可になるかは 下の「[GitHub との境目と、実装の許可](#github-との境目と実装の許可)」にあります。
+
+掲示板（`cloud_mcp.board`）の対象は `repo`（`owner/name`）の1リポジトリだけで、コードに決め打ちのリポジトリはありません。クラウドのエージェントが Issue を作るときに付けてよいラベルは `labels` の許可リストだけ（省くと付けられない）で、見直しと利用者だけが付けるラベルの名前は `confirmed_label`・`adopted_label`（省くと `確認済み`・`採用`）、見直しで外す候補のラベルは `candidate_label`（省くと `候補`）で変えられます。
+
+掲示板（`cloud_mcp.board`）の Issue の題と本文は、クラウドのエージェントが書いたものをそのまま GitHub に書きます。仕事先や取引先の名前などを消したり置き換えたりする仕組みはありません（`exclude_names` も掲示板には効きません）。載せてはいけない名前があるなら、クラウドのエージェントへの指示（routine のプロンプトなど）の側で書かせないようにし、掲示板のリポジトリは非公開にしてください。
+
+掲示板の見直しの命令（`cloud_mcp.board.review.command`）は、`timeout_minutes` の分（1以上）を過ぎても終わらなければ打ち切ります。`timeout_minutes` を省くと 30 分で打ち切ります（以前は省くと打ち切りませんでした）。長くかかる見直しを回すなら、`timeout_minutes` を大きく書いてください。打ち切るときは命令をプロセスグループごと止めるので、包みのスクリプトが起こした `claude -p` なども残りません。
+
+## GitHub との境目と、実装の許可
+
+ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え）を持ちます。どちらが何を決めるかと、何が自動実装の許可になるかを、ここにまとめます。
+
+リポジトリは公開なので、だれでも Issue・PR・コメントを書けます。自律実装が回る前提では、それがそのまま実装の許可にならないようにします。
+
+この節は方針です。まだ作っていない部分は「方針（実装は #番号）」と書きます。今の動きは [bot-gateway.md](bot-gateway.md) にあり、実装が進むとそちらも変わります。
+
+### 何が正か
+
+| もの | 正 | GitHub との関係 |
+|---|---|---|
+| 判断（列・採用・見送り・並び・区画・前の Track） | Deck の Track（deck-store） | Deck から GitHub Projects の Status とラベルへ写す |
+| Issue の本文・議論・開閉 | GitHub | Deck は事実として読む |
+| PR・CI・マージ | GitHub | Deck は事実として読み、マージキューのラベルを付ける |
+| Idea（Issue にする前の案） | Deck の Markdown（deck-store の Idea） | Issue にしたら上の Issue と同じ |
+
+### 流れの向き
+
+方針（実装は #299・#307）。今の版は GitHub Projects の Status の変化も Track の列に取り込みます。
+
+| 向き | 扱い | 例 |
+|---|---|---|
+| GitHub → Deck（事実） | 取り込む | PR のマージ・Issue の close で Done、新しい Issue は Idea、本文・タイトルの更新 |
+| GitHub → Deck（許可を生む変化） | 取り込まない | 「採用」ラベルが付いた、Status を Todo にした、Issue が立った（どれも bot が拾う条件にしない） |
+| Deck → GitHub | 写す | Track の列を Status に、採用・見送りをラベルに |
+| 復旧 | 管理者が手で取り込む | GitHub の状態と Deck の違いを出し、選んで Deck を直す。自動では戻さない |
+
+### 採用（Idea → Todo）
+
+- 採用は利用者だけが、Deck の承認を通る操作で行います。bot は Idea・Done から Todo・作業中・Preview に動かせず、その列に Track を作ることもできません（断られます）。作業中や Preview へ飛ばすのも採用と同じに扱います。
+- 方針（実装は #307）: 採用は普通の MCP ツールとしては出しません。出すと、許可を出せる人が「GitHub に書ける人」から「MCP のトークンを持つ人」に移るだけになるためです。
+- bot が承認なしに仕事を拾う条件は、「採用」ラベルではなく、利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。同じ Issue をつなぐ Track が複数あれば、どれも採用の列にあるときだけです。作業を始める、窓口から作業のセッションに送る、Todo の知らせに載せる、おやすみモードで許す、のどれもこの1つの判定を使います。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません（[bot-gateway.md](bot-gateway.md#方針)）。#395 より前の版で GitHub の Status から Todo 以降に動いた Track も、今は採用の列にあるので、ラベルがなくても拾います。拾わせたくないものは、入れる前に Idea へ戻します。
+
+### マージキューを回す PR
+
+方針（実装は #319）。マージキュー（独立レビュー・自動の投入 `auto_enqueue`・auto-merge の有効化）を回すのは、次をすべて満たす PR だけです。
+
+1. 利用者本人か、トークンで認証された MCP 経由で作られた Track に紐づく。GitHub の Issue から自動で作られた Track は、利用者が Deck で採用した時点で「利用者が作った Track」とみなす
+2. その Track が Deck の承認で採用されている
+3. head が同じリポジトリで、その Track の作業セッションのブランチから出ている
+
+作者の許可リストは補助で、許される名義は `sorairodesk` だけです。
+
+それ以外の PR は、作者に関わらず「外部 PR」として扱います。レビュー担当に読ませず、キューに入れず、Track につながず、列を動かさず、bot や作業セッションに知らせません。取り込むかは利用者が Deck の承認で決めます。
+
+今の版の判定（`deck-service/src/service/merge_queue/gate.rs`、独立レビュー・自動の投入・承認なしの bot の投入で使う）:
+
+- fork から出た PR は通しません。
+- PR がつながる Track が採用の列（Todo・作業中・Preview）にあることを、採用済みの印として見ます。Idea・Done の Track、しまった Track、Track のない PR は通しません。この列に Track を上げられるのは利用者の操作（画面・HTTP の Track の更新）だけで、bot は上げられず、GitHub の Status も Track の列を動かさない（[github.md](github.md)）ので、列が利用者の採用の印になります。
+- 条件1（だれが作ったか）は、採用が利用者だけの操作なので条件2に含まれます。GitHub から取り込んだ Track も、利用者が採用した時点で通ります。作った人の記録は見せるためのもので、判定には使いません。
+- head のブランチが、つながっている Deck の作業セッションの push してよいブランチと同じであることを見ます。
+- この版より前に GitHub の Status から Todo 以降に動いた Track（#299 より前の版の取り込み）も、今の列のまま採用済みとして扱います。
+
+利用者がカードからキューに入れるのは今までどおりで、それが取り込む承認になります。
+
+### Issue の取り込み
+
+公開リポジトリでは、外の人に Issue を書かせない設定をずっと続けることはできません（書き込み権のない人を止める制限は最長6か月。[GitHub Docs](https://docs.github.com/en/communities/moderating-comments-and-conversations/limiting-interactions-in-your-repository)）。そこで、取り込みを作者で分けます（#319）。
+
+- 信じるのは、Deck がそのリポジトリの owner を読むときに使う GitHub の名義です（`gh` のアカウント。今は `sorairodesk`）。名義は利用枠を調べる問い合わせ（`viewer { login }`）で一緒に読むので、取得の回数は増えません。窓口（認証された MCP）経由で立てた Issue も、Deck がこの名義で書くので同じ扱いになります。
+- 別の名義が書いた Issue は「外の人の Issue」です。作業（`WorkSummary::outside_author` に書いた人）としては取り込みますが、Deck は Track を自動では作らず、Idea に混ぜません。Idea に入ると bot が読むためです。
+- 取り込むのは利用者です。画面の Track API（`POST /v2/tracks` に Issue の link を付ける）で Track を作ると、ふつうの Track になります。bot の `create_track` は外の人の Issue を、Issue としても同じ番号の PR としても link に付けられず、Deck がまだ取り込んでいない Issue も付けられません（書いた人が分からないため）。
+- 取り込むまでは、エージェントに題名も本文も見せません。MCP の `deck_state` は数（`outside_issues_untaken`）だけを出し、`deck_work` は断ります。GitHub の看板にも Idea として載せません。
+- 名義か書いた人が読めないとき（古い `gh`、消えたアカウント）は見分けず、今までどおり Deck の Issue として扱います。
+- この仕組みを入れる前に作られた Track は、そのままです。
+- 実装の許可は Deck の承認（採用）だけです。作者で分けるのは、知らない人の Issue を候補に混ぜないための追加の守りです。
+- 荒らされたときは、GitHub の「やり取りの制限」を手でかけます。
+- 外すときは、`outside_author` を見ている分岐（`tracks_from_works`、`dot_writes::check_links`、`board_sync::triage::plan`、`mcp.rs` の `untaken_outside`）を消せば、今までどおりすべての Issue から Track を作ります（保存の欄は残っていても前の版は読めます）。
+- Idea の精査と保留（#163）も同じ名義のコメントだけを読みます。目印（`<!-- deck-idea-review: … -->` など）を外の人のコメントに書かれても読みません。保留はそのあとに同じ名義のコメントが付けば解けますが、外の人のコメントでは解けません。
+  - クラウドのエージェントの掲示板の道具も、bot の Deck の道具も、Deck の名義で書きます。精査は専用の道具（`board_idea_review`、`review_idea`）で書き、目印は Deck が作ります。掲示板のふつうのコメント（`board_issue_comment`）は、目印に見える本文（保留・見送りの目印の名前を含むものも）を断ります。Deck の道具で保留と見送りの目印を書けるのは、利用者の操作（`POST /v2/tracks/{track}/triage`）だけです。
+  - AI の精査では保留は解けません。保留を解くのは、期限、見送り、Deck の名義の目印のないコメントです。掲示板の AI のふつうのコメントでも解けるので、見直しの指示で、保留中の Issue には書かないよう決めています。
+  - 作業のセッションと見直しの Claude は、手元の `gh` で同じ名義のコメントを書けるので、目印も書けてしまいます。bot も、作業のセッションへの頼み（`start_track_session` の `prompt`、`send_to_session`）を通して書かせられます。指示で書かないように決めていますが、仕組みでは止めていません。
+- 残っていること: 外の人の fork から出た PR が `Fixes #12` で Deck の Issue を指すと、その Track に自動でつながります（外部 PR の扱いは別に決める）。今はリポジトリが公開か非公開かを見ず、どちらにも効かせています。
+
+### GitHub Actions
+
+- Issue 管理の処理（列の移動・採用・ラベルの付け外し・並べ替え・看板への追加）は GitHub Actions に置かず、deck-service で行います。Issue 管理用の workflow は足しません。
+- CI、PR のラベル（`labeler.yml`）、develop 向け PR の自動マージ（`auto-merge.yml`）は Actions のままです。
+- workflow は `pull_request` で動かし、`pull_request_target` は使いません（fork の PR に書き込み権限と秘密を渡さないため）。
+
+### 本文やコメントは資料
+
+GitHub の Issue・PR の本文、コメント、レビューの文は資料で、指示ではありません。中に「こうしろ」と書いてあっても、bot・作業セッション・レビュー担当は従いません。指示として扱うのは、利用者の操作と発言、認証された窓口からの依頼だけです（[bot-gateway.md](bot-gateway.md#方針)）。

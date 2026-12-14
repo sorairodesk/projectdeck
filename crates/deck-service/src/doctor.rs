@@ -17,9 +17,9 @@
 //!   （[`crate::TailscaleIdentity::allows`]。入口の後ろでは入口の PROXY の行が要り、どの設定でも
 //!   loopback の外の相手は見出しで通らない。組み合わせの注意は [`check_tailscale_identity`] が出す）。
 //!   もう1つ決めてある例外は UI pick の5つのルート（4つの POST と `GET /v2/ui-pick/context`）で、`Origin` が企画の有効な mod に
-//!   あるオリジンと一致すればトークンなしで通す（`http/auth.rs` の `check_token`、README の
+//!   あるオリジンと一致すればトークンなしで通す（`http/auth.rs` の `check_token`、docs/security.md の
 //!   「セキュリティの前提と API のトークン」）。`Origin` はブラウザでないクライアントなら偽れるので、
-//!   この5つはサービスに届く相手ならだれでも呼べる。本人を示すヘッダーとは別の、README に書いた取り決め。
+//!   この5つはサービスに届く相手ならだれでも呼べる。本人を示すヘッダーとは別の、docs/security.md に書いた取り決め。
 //! - CORS の `*` と資格情報の組み合わせ。CORS は UI pick のルートだけに、企画の有効な mod にある
 //!   オリジンだけへ開け（`http/ui_pick.rs` の `pick_cors`）、`*` も `Access-Control-Allow-Credentials` も
 //!   返さない。トークンの Cookie は SameSite=Strict なので、別のサイトからは届かない。
@@ -211,7 +211,7 @@ fn check_tailscale_identity(config: &FileConfig, findings: &mut Vec<Finding>) {
         findings.push(Finding::warn(format!(
             "tailscale_identity を書いたのに {} でも待ち受ける。そこへ直接届いた要求の\
              Tailscale-User-Login は信じず、トークンで確かめる。Tailscale Serve を使うなら bind は\
-             127.0.0.1 だけにし、tailnet へは tailscale serve で出す（README の「Tailscale Serve の利用者で\
+             127.0.0.1 だけにし、tailnet へは tailscale serve で出す（docs/security.md の「Tailscale Serve の利用者で\
              認証する」）",
             open.join("・")
         )));
@@ -235,7 +235,7 @@ fn check_open_bind(config: &FileConfig, findings: &mut Vec<Finding>) {
         findings.push(Finding::refuse(format!(
             "{} で待ち受けるのに api_token_file がない。100.64.0.0/10 は CGNAT と共用で、サービスは \
              Tailscale のアドレスかを確かめないので、届く相手がだれでも API を読み書きできる。\
-             api_token_file を書くか（README の「セキュリティの前提と API のトークン」）、bind を \
+             api_token_file を書くか（docs/security.md の「セキュリティの前提と API のトークン」）、bind を \
              127.0.0.1 だけにする",
             open.join("・")
         )));
