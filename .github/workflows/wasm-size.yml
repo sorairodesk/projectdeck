@@ -1,7 +1,7 @@
 name: WASM size
 
-# 画面（deck-web）の WASM を本番と同じ設定でビルドし、大きさが予算を超えていないかを見る（#149）。
-# 予算と測り方は crates/deck-web/build.sh の --check-size にある。release の LTO ビルドで数分かかるので、
+# 画面（deck-web）の WASM を本番と同じ設定でビルドし、画面ごとに分けたあとの大きさが予算を超えていないかを
+# 見る（#149、#582）。予算と測り方は crates/deck-web/build.sh の --check-size にある。release の LTO ビルドで数分かかるので、
 # 画面とその依存が変わった PR と push だけで回す。必須のチェックではない（落ちたら何が増やしたかを見る）。
 on:
   workflow_dispatch:
@@ -39,5 +39,26 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32-unknown-unknown
+      # 最初に読む WASM は wasm-bindgen を通したあとの、配る形で測る。版は Cargo.lock と揃える。
+      - name: wasm-bindgen の版（Cargo.lock と同じもの）
+        id: wasm-bindgen
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: wasm-bindgen-cli の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
+      # 画面ごとに分ける道具（#520）。版は build.sh の入れ方と揃える。毎回ソースから作ると時間がかかるので、
+      # 作ったコマンドを版ごとに保存して使い回す。
+      - name: wasm-split-cli の取り出し
+        id: wasm-split
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cargo/bin/wasm-split-cli
+          key: wasm-split-cli-0.2.5-${{ runner.os }}
+      - name: wasm-split-cli の導入
+        if: steps.wasm-split.outputs.cache-hit != 'true'
+        run: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
       - name: deck-web の WASM の大きさ
         run: crates/deck-web/build.sh --check-size
