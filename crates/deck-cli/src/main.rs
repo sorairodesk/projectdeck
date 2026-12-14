@@ -22,12 +22,19 @@ use deck_cli::{
     set_measurement, target_text, terminal_search_event, track_detail, track_lines, weekly_lines,
     write_export, zsh_script,
 };
+use deck_cli::{
+    MCP_CALLS_USAGE, OVERNIGHT_USAGE, OvernightAction, ProjectCallers, QUEUE_USAGE, QueueCommand,
+    collect_mcp_calls, confirmed, fetch_coordinators, fetch_mcp_call_page, fetch_overnight,
+    fetch_overnight_summary, listed_queue, mcp_calls_lines, move_queue_entry, overnight_lines,
+    overnight_on_request, overnight_summary_lines, parse_mcp_calls, parse_overnight, parse_queue,
+    picked_entry, queue_entry_title, queue_lines, remove_prompt, remove_queue_entry, set_overnight,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -76,6 +83,15 @@ fn main() -> ExitCode {
     }
     if first == Some("measurement") {
         return finish(run_measurement(&args, server));
+    }
+    if first == Some("queue") {
+        return finish(run_queue(&args, server));
+    }
+    if first == Some("mcp-calls") {
+        return finish(run_mcp_calls(&args, server));
+    }
+    if first == Some("overnight") {
+        return finish(run_overnight(&args, server));
     }
     if first == Some("export") {
         return finish(run_export(&args, server));
@@ -363,6 +379,112 @@ fn run_measurement(args: &[String], server: Option<String>) -> Result<(), CliErr
     }
 }
 
+fn run_queue(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    match parse_queue(args, server, new_key)? {
+        QueueCommand::List(cmd) => {
+            let state = fetch_state(&cmd.server)?;
+            let entries = listed_queue(&state, cmd.project.as_deref(), cmd.all);
+            if cmd.json {
+                return print_json(&entries);
+            }
+            print_lines(queue_lines(&entries, local_utc_offset()));
+            Ok(())
+        }
+        QueueCommand::Move(cmd) => {
+            let state = fetch_state(&cmd.server)?;
+            let id = picked_entry(&state, &cmd.pick)?.id.clone();
+            let moved = move_queue_entry(&cmd, &id)?;
+            if cmd.json {
+                return print_json(&moved);
+            }
+            println!("{} を {} 番目にした", queue_entry_title(&moved), cmd.to);
+            Ok(())
+        }
+        QueueCommand::Remove(cmd) => {
+            let state = fetch_state(&cmd.server)?;
+            let entry = picked_entry(&state, &cmd.pick)?;
+            if !cmd.yes {
+                use std::io::Write;
+                eprint!("{}", remove_prompt(entry));
+                let _ = std::io::stderr().flush();
+                let mut answer = String::new();
+                if std::io::stdin().read_line(&mut answer).is_err() || !confirmed(&answer) {
+                    return Err(CliError::Rejected("外さなかった".into()));
+                }
+            }
+            let id = entry.id.clone();
+            let removed = remove_queue_entry(&cmd, &id)?;
+            if cmd.json {
+                return print_json(&removed);
+            }
+            println!("{} をキューから外した", queue_entry_title(&removed));
+            Ok(())
+        }
+    }
+}
+
+fn run_mcp_calls(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_mcp_calls(args, server)?;
+    let project = match &cmd.project {
+        Some(project) => Some(ProjectCallers::new(
+            project,
+            &fetch_state(&cmd.server)?,
+            &fetch_coordinators(&cmd.server)?,
+        )),
+        None => None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let since = deck_api::Timestamp::from_unix_secs(now - i64::from(cmd.days) * 86_400)
+        .ok_or_else(|| CliError::Usage("今の時刻を読めない".into()))?;
+    let page = collect_mcp_calls(&cmd, since, project.as_ref(), |query| {
+        fetch_mcp_call_page(&cmd.server, query)
+    })?;
+    if cmd.json {
+        return print_json(&page);
+    }
+    print_lines(mcp_calls_lines(&page, cmd.days, local_utc_offset()));
+    Ok(())
+}
+
+fn run_overnight(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_overnight(args, server)?;
+    let offset = local_utc_offset();
+    let mode = match cmd.action {
+        OvernightAction::Status => fetch_overnight(&cmd.server)?,
+        OvernightAction::On { clock, offset_secs } => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs() as i64);
+            let now = deck_api::Timestamp::from_unix_secs(now)
+                .ok_or_else(|| CliError::Usage("今の時刻を読めない".into()))?;
+            let request = overnight_on_request(now, offset_secs.unwrap_or(offset), clock)?;
+            set_overnight(&cmd.server, &request)?
+        }
+        OvernightAction::Off => set_overnight(
+            &cmd.server,
+            &deck_api::SetOvernightRequest {
+                on: false,
+                until: None,
+            },
+        )?,
+        OvernightAction::Summary => {
+            let summary = fetch_overnight_summary(&cmd.server)?;
+            if cmd.json {
+                return print_json(&summary);
+            }
+            print_lines(overnight_summary_lines(&summary, offset));
+            return Ok(());
+        }
+    };
+    if cmd.json {
+        return print_json(&mode);
+    }
+    print_lines(overnight_lines(&mode, offset));
+    Ok(())
+}
+
 fn run_export(args: &[String], server: Option<String>) -> Result<(), CliError> {
     let cmd = parse_export(args, server)?;
     let body = fetch_export(&cmd)?;
@@ -399,7 +521,7 @@ fn run_completion(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// 補完のための隠しコマンド（`__ids attention|track|idea`）。今ある ID を1行ずつ出す。補完の
+/// 補完のための隠しコマンド（`__ids attention|track|idea|queue`）。今ある ID を1行ずつ出す。補完の
 /// 途中で失敗を見せないよう、届かないときも何も出さずに終わる。
 fn print_ids(args: &[String], server: Option<String>) {
     let server = Endpoint {
@@ -415,6 +537,15 @@ fn print_ids(args: &[String], server: Option<String>) {
                     .into_iter()
                     .filter(|c| c.track.archived_at.is_none())
                     .map(|c| c.track.id.0)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Some("queue") => fetch_state(&server)
+            .map(|s| {
+                s.merge_queue
+                    .into_iter()
+                    .filter(|e| e.state == deck_api::MergeQueueState::Waiting)
+                    .map(|e| e.id.0)
                     .collect()
             })
             .unwrap_or_default(),
