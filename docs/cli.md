@@ -1,0 +1,172 @@
+# deck-cli のコマンド
+
+`crates/deck-cli/`。使い方の全文は `deck-cli --help` で出ます（この文書と同じ並び）。
+
+`deck-cli` は、画面を開かずにサービスの API を呼ぶためのコマンドです。人がターミナルから見る・答えるのにも、bot や作業の手順（スクリプト）から投稿するのにも使います。使うのは画面と同じ `/v2/…` の API だけで、サービスの外のもの（GitHub など）には触りません。
+
+## 共通のこと
+
+- **送り先：** `--server <URL>` か環境変数 `PROJECT_DECK_URL`。どちらもなければ `http://127.0.0.1:18765`。TLS は入れていないので、同じ PC か tailnet などの信頼できる経路で使います。
+- **API のトークン：** サービスが `api_token_file` を設定しているときは、トークンを書いたファイルの場所を環境変数 `PROJECT_DECK_TOKEN_FILE` に入れます（[セキュリティと信頼の前提](security.md#セキュリティの前提と-api-のトークン)）。
+- **`--json`：** 付けると、人向けの行の代わりに API の型をそのまま（整形した JSON で）出します。型は `crates/deck-api/` にあり、JSON Schema があるものは `schema/api/` にあります。どのコマンドが何を出すかは [`--json` で出る形](#--json-で出る形) の表にまとめました。
+- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
+- **終わりの値：** 成功は 0、使い方の誤り（知らないコマンド・足りない引数）は 2、サービスに届かない・API が断った・もう閉じた判断待ちに答えようとした、などは 1。誤りの文は標準エラーに `deck-cli: …` で出ます。
+- **補完：** `deck-cli completion bash` か `deck-cli completion zsh` が補完のスクリプトを出します。`~/.bashrc` に `source <(deck-cli completion bash)` のように書きます。ID の補完は、そのときのサービスから一覧を取ります。
+
+## どれを使うか
+
+| したいこと | コマンド |
+|---|---|
+| 答えていない判断待ちを見て、答える | [`attention list`・`attention answer`](#判断待ちattention) |
+| 判断待ちが溜まりすぎていないか、材料不足の割合 | [`attention stats`](#判断待ちattention) |
+| 看板のカード（Track）の状態、PR と CI | [`track list`・`track show`](#看板のカードtrack) |
+| 番号や語で Track・Idea・判断待ちを探す | [`search`](#探すsearch) |
+| 思いつきを Idea として残す | [`idea add`](#ideaidea) |
+| 1週間の振り返り | [`weekly`](#週の振り返りweekly) |
+| 画面が遅くなっていないか | [`perf`](#表示の速さperf) |
+| 検索がどれだけ空振りしているか | [`search-stats`](#検索の記録search-stats) |
+| レビュー担当ごとの的中率と見落とし率 | [`review-scores`](#レビューの採点review-scores) |
+| 判断の記録を JSON に書き出す | [`export`](#書き出しexport) |
+| 動画や画像つきで進捗を報告する（bot・作業の手順から） | [`report post`・`thread`](#報告と投稿reportthread) |
+| GitHub の看板とのずれを見て、Deck に取り込む | [`board drift`・`board take`](#看板のずれboard) |
+
+## 判断待ち（attention）
+
+`GET /v2/state` の開いている判断待ちを読み、答えは `POST /v2/attention/{id}/answer` に送ります。止まりの見張りが開いた判断待ちも並びます。
+
+```sh
+deck-cli attention list [--project <企画のID>]              # 開いている判断待ちを、答えるコマンドの例つきで
+deck-cli attention answer --id <ID> --choice recommended    # 推す選択肢で答える
+deck-cli attention answer --id <ID> --choice 2,3            # 選択肢を選ぶ（番号は一覧の 1 から。複数は選べるものだけ）
+deck-cli attention answer --id <ID> --choice recommended --edits "テストも足す"  # 修正して承認
+deck-cli attention answer --id <ID> --text "来週にする"      # 文で答える
+deck-cli attention answer --id <ID> --allow once            # 権限の確認を許可（always は、このセッションでは以後も）
+deck-cli attention answer --id <ID> --deny "本番には触らない" # 権限の確認を拒否
+deck-cli attention answer --id <ID> --dismiss ""            # 答えずに閉じる（権限の確認には使えない）
+deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合
+```
+
+- 答えは `--choice`・`--text`・`--allow`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
+- `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
+
+## 看板のカード（Track）
+
+`GET /v2/state` の看板のカードを読みます。
+
+```sh
+deck-cli track list [--project <企画のID>] [--column <列>]  # 列の順に。列は idea todo in_progress preview done all（既定は done 以外）
+deck-cli track show --id <Track の ID>                    # 判断待ちの数、PR と CI、区画、セッション
+```
+
+## 探す（search）
+
+```sh
+deck-cli search ログイン 遅い             # すべての語を含むもの（大文字と小文字は区別しない）
+deck-cli search '#123' --project <企画のID>  # Issue・PR の番号で
+```
+
+Track（題・タグ・Issue と PR の番号）、Idea（本文・下書きの題・Issue の番号）、開いている判断待ち（問い・選択肢）から探します。終わった・片付けた Track も探します。`GET /v2/state` と `GET /v2/ideas` を読み、絞るのは CLI の中です。`--json` を付けない検索は、[検索の記録](#検索の記録search-stats) に `terminal` として残ります（残せなくても結果は変わりません）。
+
+## Idea（idea）
+
+```sh
+deck-cli idea add --text "週の振り返りに費用も出す"
+echo "…" | deck-cli idea add                         # --text も --file もなければ標準入力の全部
+deck-cli idea add --file メモ.md --project <企画のID>  # その企画の Issue の候補にする（リポジトリが複数なら --repo owner/name）
+deck-cli idea list [--state saved|creating|column_pending|promoted] [--project <企画のID>]
+deck-cli idea show --id <Idea の ID>
+```
+
+Idea から Todo への採用は人が決めるので、ここでは残すところまでです（[設定と採用の判断](settings.md)）。
+
+## 週の振り返り（weekly）
+
+```sh
+deck-cli weekly [--days 7] [--project <企画のID>]  # 日数は既定 7、上限 31
+```
+
+`GET /v2/weekly-review` を、画面と同じ節（決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用）で出します。時刻はこの機械の時間帯です。1つの節は 20 行までで、残りは数だけ出します（全部は `--json`）。
+
+## 表示の速さ（perf）
+
+```sh
+deck-cli perf [--days 7]  # 日数は既定 7、上限 30
+```
+
+`GET /v2/perf` を読み、Web の画面の操作ごとの p50・p95・最大を、p95 の目標を超えたものから並べます。20 回に満たない操作は「回数が少ない」とだけ出します。目標の値は `crates/deck-cli/src/perf.rs` と Web の `crates/deck-web/src/perf_budget.rs` の両方にあるので、変えるときは両方を変えます（`--json` には目標は入りません）。
+
+## 検索の記録（search-stats）
+
+```sh
+deck-cli search-stats [--surface find|vault|palette|terminal] [--days 30]  # 日数は既定 30、上限 90
+```
+
+`GET /v2/search-stats` を読み、検索の場所ごとの回数・0 件の割合・結果を開いた割合・開いた順位の中央値と、0 件だった語・開かれなかった語を出します。`find` は「探す」画面、`vault` は書類の全文検索、`palette` はコマンドパレット、`terminal` は `deck-cli search` です。
+
+## レビューの採点（review-scores）
+
+```sh
+deck-cli review-scores [--project <企画のID>] [--days 30]  # 日数は既定 30、上限 365
+```
+
+`GET /v2/review-scores` を読み、レビュー担当（モデル・指示の版・足した AI の構成）ごとの的中率と見落とし率を出します。数え方は [GitHub との連携](github.md#レビュー担当ごとの採点表servicemerge_queuereview_scoresrs) にあります。このコマンドには `--json` はありません。
+
+## 書き出し（export）
+
+```sh
+deck-cli export [--project <企画のID>] [--out <ファイル>]  # 既定は今のフォルダの deck-export-<時刻>.json
+deck-cli export --json                                    # ファイルに書かず標準出力へ（--out とは一緒に使えない）
+```
+
+`GET /v2/export` の本文をそのままファイルに書き、種類ごとの件数を出します。あるファイルは上書きしません。中身と外の正本との対応は [判断の記録の書き出し](export.md) にあります。
+
+## 報告と投稿（report、thread）
+
+動画や画像を添えて進捗を残すためのコマンドです。主に bot や作業の手順から呼びます。ファイルは `.mp4`・`.png`・`.jpg` のどれか1つです。
+
+```sh
+# 節目の報告。Issue・PR は何個でも付けられる
+deck-cli report post --project <企画のID> --title "ログイン画面を直した" --summary "…" \
+    --issue owner/repo#12 --pr owner/repo#34 画面.mp4
+
+# スレッドを立てる・続けて投稿する
+deck-cli thread new --project <企画のID> --title "看板の色" [--body "…"] 画面.png
+deck-cli thread post --thread <スレッドID> [--body "…"] 画面.png
+
+# 投稿に報告文の下書きを付ける
+deck-cli thread draft --post <投稿のID> --text "…"   # か --file <ファイル>
+```
+
+- `report post` は `POST /v2/projects/{project}/reports` に送り、`thread` は投稿の API に送ります。`--author` で名乗りを付けられます。
+- 報告は1つのスレッドとして残ります。投稿できると、`report post`・`thread new` は作ったスレッドの題と ID を、`thread post` は何番目の投稿かとその ID を、`thread draft` は下書きを保存した投稿の ID を出します。
+
+## 看板のずれ（board）
+
+GitHub の看板のほうが正しいときに、管理者がずれを見て、選んだ Track だけを Deck に取り込みます。手順と、何をずれとして出すかは [GitHub との連携の「復旧」](github.md#復旧github-から手で取り込む) にあります。
+
+```sh
+deck-cli board drift [--project <企画のID>]                  # ずれの一覧（GET /v2/board/drift）
+deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む。--track は何度でも
+```
+
+`--column`（idea todo in_progress preview done）を省けるのは、その Track のずれが1つのときだけです。
+
+## `--json` で出る形
+
+どれも API の型そのままです（`crates/deck-api/`）。欄は足されることがあるので、読む側は知らない欄を飛ばします（[データの互換](data-compat.md)）。
+
+| コマンド | 出す型 | 中身のおもな欄 |
+|---|---|---|
+| `attention list` | `AttentionItem` の配列（`schema/api/AttentionItem.schema.json`） | `id`・`kind`・`status`・`ask`・`options`・`recommended`・`created_at`・`deadline`・`risk` |
+| `attention answer` | 答えたあとの `AttentionItem` | 同上（`answer`・`resolved_at` が入る） |
+| `attention stats` | `AttentionStats`（`schema/api/AttentionStats.schema.json`） | `budget`・`tiers`・`kinds`・`packets`・`closed_counted`・`generated_at` |
+| `track list` | `TrackCard` の配列 | `track`・`open_attention`・`pr`・`lane_lock`・`sessions`・`display` |
+| `track show` | `TrackCard` 1つ | 同上 |
+| `idea add`・`idea show` | `Idea`（`schema/api/Idea.schema.json`） | `id`・`text`・`state`・`target`・`issue`・`draft` |
+| `idea list` | `Idea` の配列 | 同上 |
+| `search` | `{ "tracks": [TrackCard], "ideas": [Idea], "attention": [AttentionItem] }` | 見つかったものだけ |
+| `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost` |
+| `perf` | `PerfReport` | `generated_at`・`days`・`ops`（目標は入らない） |
+| `export` | サービスの本文そのもの（`DeckExport`） | `format`・`exported_at`・`ideas`・`decisions`・`tracks`・`review_scores`（[中身](export.md#中身)） |
+
+`search-stats`・`review-scores`・`board`・`report`・`thread`・`completion` には `--json` はありません。
