@@ -17,7 +17,7 @@ public struct ServerSettings: Sendable, Equatable {
     public var address: String
     /// サービスにつながず、見本のデータを表示する。
     public var usesSample: Bool
-    /// サービスの API のトークン（README の「API のトークン」）。空なら付けない。端末では Keychain に置く。
+    /// サービスの API のトークン（docs/security.md の「API のトークン」）。空なら付けない。端末では Keychain に置く。
     public var token: String
 
     public init(

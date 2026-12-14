@@ -510,7 +510,7 @@ pub(super) fn tracks_from_works(
             continue;
         }
         // 外の人が書いた Issue からは作らない。Idea に入れば bot が読むので、利用者が取り込むまで
-        // 作業のままにする（#319、`docs/trust-model.md`）。
+        // 作業のままにする（#319、`docs/security.md`）。
         if work.outside_author.is_some() {
             continue;
         }
