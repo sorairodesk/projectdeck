@@ -4879,12 +4879,17 @@ public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
 	public let click: String?
 	/// 判断待ちが開いてから送るまで待つ秒数。その間に答えたものは送らない。
 	public let delay_secs: UInt32
+	/// 答えのない重い判断待ち（リスクの段階が高いか戻せないもの）を知らせ直すまでの分（#237）。前の
+	/// 知らせ（開いたとき、または前の知らせ直し）から数える。
+	public let renotify_after_minutes: UInt32
+	/// 1件の判断待ちを知らせ直す回数の上限（#237）。0 なら知らせ直さない。
+	public let renotify_max: UInt32
 	/// 画面で変えた値があるか（`reset` で設定ファイルの値に戻せる）。
 	public let changed_on_screen: Bool
 	/// サービスが起きてから最後に送ったときの結果。まだ送っていなければ省く。
 	public let last: NotificationAttempt?
 
-	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
+	public init(enabled: Bool, server: String, topic: String?, uses_token: Bool, detail: Bool, click: String?, delay_secs: UInt32, renotify_after_minutes: UInt32, renotify_max: UInt32, changed_on_screen: Bool, last: NotificationAttempt?) {
 		self.enabled = enabled
 		self.server = server
 		self.topic = topic
@@ -4892,6 +4897,8 @@ public struct NotificationSettings: Codable, Sendable, Equatable, Hashable {
 		self.detail = detail
 		self.click = click
 		self.delay_secs = delay_secs
+		self.renotify_after_minutes = renotify_after_minutes
+		self.renotify_max = renotify_max
 		self.changed_on_screen = changed_on_screen
 		self.last = last
 	}
@@ -5873,8 +5880,12 @@ public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hash
 	public let click: String?
 	/// 0〜3600。
 	public let delay_secs: UInt32?
+	/// [`RENOTIFY_AFTER_MINUTES_MIN`]〜[`RENOTIFY_AFTER_MINUTES_MAX`]。
+	public let renotify_after_minutes: UInt32?
+	/// 0〜[`RENOTIFY_MAX_LIMIT`]。0 で知らせ直さない。
+	public let renotify_max: UInt32?
 
-	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?) {
+	public init(reset: Bool?, enabled: Bool?, server: String?, topic: String?, detail: Bool?, click: String?, delay_secs: UInt32?, renotify_after_minutes: UInt32?, renotify_max: UInt32?) {
 		self.reset = reset
 		self.enabled = enabled
 		self.server = server
@@ -5882,6 +5893,8 @@ public struct SetNotificationSettingsRequest: Codable, Sendable, Equatable, Hash
 		self.detail = detail
 		self.click = click
 		self.delay_secs = delay_secs
+		self.renotify_after_minutes = renotify_after_minutes
+		self.renotify_max = renotify_max
 	}
 }
 

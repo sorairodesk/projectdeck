@@ -170,6 +170,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(export::routes())
         .merge(mcp_usage_routes())
         .merge(attention_stats_routes())
+        .merge(renotify_log_routes())
         .merge(perf_routes())
         .merge(drain_routes())
         .merge(auth::routes())
@@ -306,6 +307,12 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
             service.clone(),
             every.coordinators,
             Service::ask_calibration,
+        ),
+        // 保存先の整合性を週に1回調べる（#242 の③。読むだけ。中で間隔を数える）。
+        repeat(
+            service.clone(),
+            every.coordinators,
+            Service::watch_integrity,
         ),
         repeat(service.clone(), every.boards, Service::fetch_boards),
         // 看板の振り分け（看板にない Issue を足す。列は上げない）。取得のあとの値で決める。
@@ -777,6 +784,18 @@ fn attention_stats_routes() -> Router<Arc<Service>> {
     }
 
     Router::new().route(deck_api::ATTENTION_STATS_PATH, axum::routing::get(stats))
+}
+
+/// 答えのない判断の知らせ直しの履歴（#237①）。今は画面がなく、[`Route`] に入れないので、ここで足す。
+fn renotify_log_routes() -> Router<Arc<Service>> {
+    async fn log(
+        State(service): State<Arc<Service>>,
+        Query(query): Query<deck_api::RenotifyLogQuery>,
+    ) -> Response {
+        blocking(service, move |s| json(s.renotify_log(&query)?)).await
+    }
+
+    Router::new().route(deck_api::RENOTIFY_LOG_PATH, axum::routing::get(log))
 }
 
 /// 画面の表示時間の記録（`crate::perf`、#243）。今は Web 版だけが使い、[`Route`] に入れないので、

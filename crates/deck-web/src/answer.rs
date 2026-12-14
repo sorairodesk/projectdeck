@@ -7,7 +7,8 @@ use std::collections::HashMap;
 
 use deck_api::{
     AnswerRequest, ApiErrorKind, AttentionAnswer, AttentionId, AttentionItem, AttentionKind,
-    AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest,
+    AttentionResolution, AttentionStatus, IdempotencyKey, PermissionRequest, ReversalPlan,
+    Reversibility, RiskTier, Timestamp,
 };
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,88 @@ pub fn answers_in_one_tap(item: &AttentionItem) -> bool {
         && item.kind != AttentionKind::Permission
         && item.permission.is_none()
         && item.display.as_ref().is_some_and(|d| d.one_tap)
+}
+
+/// 判断の戻しやすさ（#268）。頼んだ側が添えた `reversal` を使う。添えていない前の版の判断待ちでも、
+/// 「やり直せない」の印（`risk` が `irreversible`）があれば、戻し方の分からない「戻せない」として扱う。
+/// 権限の確認は操作の段階（`risk`）なので、ここでは扱わない。
+pub fn reversal_of(item: &AttentionItem) -> Option<ReversalPlan> {
+    if item.kind == AttentionKind::Permission || item.permission.is_some() {
+        return None;
+    }
+    item.reversal.clone().or_else(|| {
+        (item.risk == Some(RiskTier::Irreversible)).then_some(ReversalPlan {
+            reversibility: Reversibility::Irreversible,
+            how: None,
+            until: None,
+        })
+    })
+}
+
+/// 戻しやすさの重さ。札の色と、確かめを重くするかを決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReversalTone {
+    /// すぐ戻せる。
+    Light,
+    /// 期限までなら戻せる（期限の前）。
+    Windowed,
+    /// 戻せない。期限つきで期限を過ぎたものも含む。
+    Heavy,
+}
+
+impl ReversalTone {
+    /// 札の class。
+    pub const fn class(self) -> &'static str {
+        match self {
+            ReversalTone::Light => "chip reversal",
+            ReversalTone::Windowed => "chip reversal windowed",
+            ReversalTone::Heavy => "chip reversal heavy",
+        }
+    }
+}
+
+/// 戻しやすさの重さ。`now` は今の時刻。
+pub fn reversal_tone(plan: &ReversalPlan, now: Timestamp) -> ReversalTone {
+    match plan.reversibility {
+        Reversibility::Instant => ReversalTone::Light,
+        Reversibility::Windowed if plan.until.is_some_and(|until| until > now) => {
+            ReversalTone::Windowed
+        }
+        Reversibility::Windowed | Reversibility::Irreversible => ReversalTone::Heavy,
+    }
+}
+
+/// 一覧の行と右の欄に出す、戻しやすさの札の文言。期限は `今日 18:00` の形（`offset_secs` は時間帯）。
+pub fn reversal_badge(plan: &ReversalPlan, now: Timestamp, offset_secs: i64) -> String {
+    match (plan.reversibility, plan.until) {
+        (Reversibility::Instant, _) => "すぐ戻せる".to_owned(),
+        (Reversibility::Windowed, Some(until)) if until > now => format!(
+            "{} まで戻せる",
+            crate::snooze::when_label(until, now, offset_secs)
+        ),
+        (Reversibility::Windowed, _) => "戻せる期限を過ぎた".to_owned(),
+        (Reversibility::Irreversible, _) => "戻せない".to_owned(),
+    }
+}
+
+/// 戻し方の欄の名前。戻せない判断の `how` は、通したあとに傷を小さくする手。
+pub fn reversal_how_label(plan: &ReversalPlan) -> &'static str {
+    if plan.reversibility == Reversibility::Irreversible {
+        "通したあとの手当て"
+    } else {
+        "戻し方"
+    }
+}
+
+/// 選んだあと、もう一度押して決める（確かめを一段重くする）判断待ちか。戻せない判断と、戻せる期限を
+/// 過ぎた判断。数秒の取り消しは、決めたあとも今までどおり付く。
+pub fn needs_second_press(item: &AttentionItem, now: Timestamp) -> bool {
+    reversal_of(item).is_some_and(|plan| reversal_tone(&plan, now) == ReversalTone::Heavy)
+}
+
+/// 選んだあとに出す、戻せないことの知らせ。
+pub fn second_press_note(label: &str) -> String {
+    format!("「{label}」は、通すと戻せません。")
 }
 
 /// 案を押したあとの選択。1つ選択は入れ替え、複数選択は足し引きする。
@@ -996,6 +1079,67 @@ mod tests {
             },
         }))
         .unwrap()
+    }
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(secs).unwrap()
+    }
+
+    fn with_reversal(reversal: serde_json::Value) -> AttentionItem {
+        let mut item = item(&["A", "B"], false, Some(0));
+        item.reversal = Some(serde_json::from_value(reversal).unwrap());
+        item
+    }
+
+    #[test]
+    fn 戻しやすさの札と重さ() {
+        let now = at(1_800_000_000);
+        let jst = 9 * 3_600;
+        let instant = with_reversal(serde_json::json!({ "reversibility": "instant" }));
+        let plan = reversal_of(&instant).unwrap();
+        assert_eq!(reversal_badge(&plan, now, jst), "すぐ戻せる");
+        assert_eq!(reversal_tone(&plan, now), ReversalTone::Light);
+        assert!(!needs_second_press(&instant, now));
+
+        let until = now.unix_secs() + 3_600;
+        let windowed = with_reversal(serde_json::json!({
+            "reversibility": "windowed",
+            "how": "古い版に戻す",
+            "until": Timestamp::from_unix_secs(until).unwrap(),
+        }));
+        let plan = reversal_of(&windowed).unwrap();
+        assert!(reversal_badge(&plan, now, jst).ends_with(" まで戻せる"));
+        assert_eq!(reversal_tone(&plan, now), ReversalTone::Windowed);
+        assert_eq!(reversal_how_label(&plan), "戻し方");
+        assert!(!needs_second_press(&windowed, now));
+        // 期限を過ぎたら、戻せない判断と同じく重くする
+        let later = at(until + 1);
+        assert_eq!(reversal_badge(&plan, later, jst), "戻せる期限を過ぎた");
+        assert!(needs_second_press(&windowed, later));
+
+        let gone = with_reversal(serde_json::json!({
+            "reversibility": "irreversible",
+            "how": "相手に訂正を送る",
+        }));
+        let plan = reversal_of(&gone).unwrap();
+        assert_eq!(reversal_badge(&plan, now, jst), "戻せない");
+        assert_eq!(reversal_tone(&plan, now).class(), "chip reversal heavy");
+        assert_eq!(reversal_how_label(&plan), "通したあとの手当て");
+        assert!(needs_second_press(&gone, now));
+    }
+
+    #[test]
+    fn 戻しやすさがない判断待ちは印から読む() {
+        let now = at(1_800_000_000);
+        let mut old = item(&["A", "B"], false, None);
+        assert!(reversal_of(&old).is_none());
+        assert!(!needs_second_press(&old, now));
+        old.risk = Some(RiskTier::Irreversible);
+        assert!(needs_second_press(&old, now));
+        assert!(reversal_of(&old).unwrap().how.is_none());
+        // 権限の確認の段階は操作のもので、判断の戻しやすさではない
+        old.kind = AttentionKind::Permission;
+        assert!(reversal_of(&old).is_none());
     }
 
     fn resolved(id: &str, answer: AttentionAnswer) -> AttentionItem {

@@ -1,6 +1,6 @@
 //! Deck の下の層：企画の作業を列に並べた看板（deck-ui の `works_header` と `works_board`）。
 
-use deck_api::{Column, MeasurementTarget, ProjectId, TrackId};
+use deck_api::{Column, MeasurementTarget, ProjectId, Tag, TrackId};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
@@ -554,6 +554,8 @@ fn TrackCardView(
         column,
         priority,
         tags,
+        kind: track_kind,
+        track_tags,
         issue,
         pr,
         agent,
@@ -624,6 +626,14 @@ fn TrackCardView(
                     view! { <span class="chip" data-ui="idea-held" title="利用者が置いた保留。その日になるか、Deck の名義で Issue にふつうのコメントを書くと戻る">{label}</span> }
                 })}
             })}
+            // 仕事の種類（#247）。選び直すのは作業の詳細の欄だけで、カードでは変えない。
+            <span
+                class="chip"
+                data-ui="track-kind"
+                title="この Track の仕事の種類。作業の詳細の欄で選ぶ"
+            >
+                {cards::track_kind_label(track_kind)}
+            </span>
             // 計測の契約が付いているか（#205）。中身は作業の詳細の欄で見る。
             <MeasurementChip target=MeasurementTarget::Track(TrackId(id.clone())) />
             {ci.map(|(label, tone)| view! { <span class=format!("chip chip-tone {tone}")>{label}</span> })}
@@ -728,6 +738,7 @@ fn TrackCardView(
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
                     <TrackModelPanel track=id.clone() model=model />
+                    <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
                     <TrackCostPanel track=id.clone() />
                     <MeasurementPanel target=MeasurementTarget::Track(TrackId(id.clone())) />
                     // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
@@ -736,6 +747,62 @@ fn TrackCardView(
                 </div>
             </div>
         </li>
+    }
+}
+
+/// 作業の詳細の「種類」（#247）。5つの仕事の種類から選ぶか、種類なしにする。選ぶと Track の更新で
+/// `kind:` タグを1つだけ入れ替える。看板のカードには札だけを出し、ここでしか変えない。
+#[component]
+fn TrackKindPanel(track: String, kind: Option<&'static str>, tags: Vec<Tag>) -> impl IntoView {
+    let busy = RwSignal::new(false);
+    let error = RwSignal::new(None::<String>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let tags = StoredValue::new(tags);
+    let choose = move |ev: leptos::ev::Event| {
+        let value = event_target_value(&ev);
+        let chosen = cards::TRACK_KINDS
+            .iter()
+            .map(|(known, _)| *known)
+            .find(|known| *known == value);
+        if chosen == kind {
+            return;
+        }
+        let next = tags.with_value(|tags| cards::with_track_kind(tags, chosen));
+        let track = track.get_value();
+        busy.set(true);
+        error.set(None);
+        spawn_local(async move {
+            // 保存できるとカードが作り直され、この欄の信号はなくなる。
+            if let Err(failed) = client::set_track_tags(&track, next).await {
+                error.try_set(Some(format!("保存できません：{failed}")));
+            }
+            busy.try_set(false);
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-kind-panel" data-ui-key=key>
+            <summary>{cards::track_kind_label(kind)}</summary>
+            <p class="hint">"この Track の仕事の種類。bot の実績を種類ごとに数えるのに使う"</p>
+            <select
+                aria-label="この Track の仕事の種類"
+                data-ui="track-kind-select"
+                disabled=move || busy.get()
+                on:change=choose
+            >
+                <option value="" selected=kind.is_none()>"種類なし"</option>
+                {cards::TRACK_KINDS
+                    .iter()
+                    .map(|(value, name)| {
+                        let on = kind == Some(*value);
+                        view! { <option value=*value selected=on>{*name}</option> }
+                    })
+                    .collect_view()}
+            </select>
+            {move || error.get().map(|e| view! {
+                <Notice kind=NoticeKind::Error>{e}</Notice>
+            })}
+        </details>
     }
 }
 
