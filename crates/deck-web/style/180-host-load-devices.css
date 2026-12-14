@@ -109,6 +109,9 @@
 .load-mcp-args { font-family: var(--font-mono); font-size: var(--text-note); color: var(--ink-muted); min-width: 16em; max-width: 32em; overflow-wrap: anywhere; }
 .load-mcp-outcome { min-width: 8em; max-width: 20em; overflow-wrap: anywhere; }
 .load-mcp-failed .load-mcp-outcome { color: var(--danger); }
+.mcp-scope-server { border: none; border-top: var(--border-hair) solid var(--line); margin: 0; padding: var(--space-3) 0 0; display: grid; gap: var(--space-2); }
+.mcp-scope-server > legend { font-weight: 600; padding: 0; }
+.mcp-scope-kinds { display: flex; gap: var(--space-3) var(--space-4); flex-wrap: wrap; }
 .mcp-server-list { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--space-3); }
 .mcp-server { border-top: var(--border-hair) solid var(--line); padding-top: var(--space-3); display: grid; gap: var(--space-2); }
 .mcp-server-head { display: flex; gap: var(--space-3); align-items: baseline; flex-wrap: wrap; }

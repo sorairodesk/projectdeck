@@ -56,6 +56,19 @@ pub async fn fetch_mcp_calls(query: &McpCallQuery) -> Result<McpCallPage, Client
     json_call("GET", &crate::mcp_calls::api_path(query), None).await
 }
 
+/// MCP の道具の範囲と、道具の種類の一覧（`GET /v2/mcp-scopes`、#244）。
+pub async fn fetch_mcp_scopes() -> Result<deck_api::McpScopesView, ClientError> {
+    json_call("GET", deck_api::mcp_scope_paths::MCP_SCOPES, None).await
+}
+
+/// MCP の道具の範囲を保存する（`PUT /v2/mcp-scopes`、#244）。
+pub async fn save_mcp_scopes(
+    scopes: &deck_api::McpScopes,
+) -> Result<deck_api::McpScopesView, ClientError> {
+    let body = json_text(scopes)?;
+    json_call("PUT", deck_api::mcp_scope_paths::MCP_SCOPES, Some(body)).await
+}
+
 /// Deck の側が使う MCP サーバーの一覧（`GET /v2/mcp-servers`、#88）。値は返らない。
 pub async fn fetch_mcp_servers() -> Result<McpServerList, ClientError> {
     json_call("GET", SettingsRoute::ListMcpServers.path(), None).await

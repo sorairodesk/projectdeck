@@ -50,11 +50,13 @@ use super::*;
 
 mod board;
 mod gateway;
+mod mcp_scopes;
 mod oauth;
 pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
 };
 pub(crate) use gateway::{AGENT_TOKEN_PREFIX, gateway_text};
+pub(crate) use mcp_scopes::is_mcp_scope_ask;
 pub(crate) use oauth::{OAuthError, OAuthWait, is_connect_ask};
 
 /// Track のトークンで使うツール。掲示板のトークンでは断る。

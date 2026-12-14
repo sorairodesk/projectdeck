@@ -130,6 +130,7 @@ pub fn mcp_calls_query(command: &McpCallsCommand, before: Option<McpCallId>) -> 
         caller: command.caller.clone(),
         tool: command.tool.clone(),
         failed: command.failed.then_some(true),
+        out_of_scope: None,
     }
 }
 
@@ -343,6 +344,7 @@ mod tests {
             error: None,
             result_chars: 12,
             duration_ms: 1500,
+            out_of_scope: false,
         }
     }
 
