@@ -42,6 +42,7 @@ pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
 mod clarify;
 mod cloud;
+mod cost_watch;
 mod costs;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
@@ -88,6 +89,7 @@ mod harness;
 pub use harness::apply_work_harness;
 mod lane_lock;
 mod lane_plan;
+mod measurement;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -213,6 +215,8 @@ pub struct Service {
     todo_notices: Mutex<todo_notice::TodoNotices>,
     /// 開発の止まりの見張りの覚え（`stall_watch.rs`）。見張りだけが取る。持ったまま `inner` を取る。
     stall_watch: Mutex<stall_watch::StallWatch>,
+    /// 費用の見張り（#229 の③、`cost_watch.rs`）の覚え。見張りだけが取る。持ったまま `inner` を取る。
+    cost_watch: Mutex<cost_watch::CostWatch>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -298,6 +302,8 @@ pub struct Service {
     review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
+    /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
+    measurements: Mutex<measurement::Measurements>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -739,6 +745,7 @@ impl Service {
             dot_workers: Mutex::new(dot_workers::DotWorkers::open(&deps.dots.dir)),
             todo_notices: Mutex::new(todo_notice::TodoNotices::open(&deps.dots.dir)),
             stall_watch: Mutex::new(stall_watch::StallWatch::open(&deps.dots.dir)),
+            cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),
@@ -817,6 +824,9 @@ impl Service {
             search_log: Mutex::new(search_log::SearchLog::open(
                 data_dir.join(search_log::SEARCH_LOG_FILE),
                 started,
+            )),
+            measurements: Mutex::new(measurement::Measurements::open(
+                data_dir.join(measurement::MEASUREMENT_FILE),
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
@@ -1091,6 +1101,8 @@ impl Service {
                 (_, event) => events.push(event),
             }
         }
+        // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
+        crate::redact::redact_events(&mut events);
         self.record_events(&events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。

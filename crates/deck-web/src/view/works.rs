@@ -722,11 +722,45 @@ fn TrackCardView(
                 <div class="work-tools">
                     <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
                     <TrackModelPanel track=id.clone() model=model />
+                    <TrackCostPanel track=id.clone() />
                     // 保留と見送りはつないだ Issue に書くので、Issue のない Track には出さない。
                     {(column == Column::Idea && has_issue).then(|| view! { <IdeaTriagePanel track=id.clone() held_until=held_until /> })}
                     <MoveButtons id=id column=column />
                 </div>
             </div>
         </li>
+    }
+}
+
+/// 作業の詳細の「費用（直近7日）」（#229 の③）。開いたときに費用の台帳を読み、この Track の行を出す。
+/// 看板のカードには出さない。
+#[component]
+fn TrackCostPanel(track: String) -> impl IntoView {
+    let line = RwSignal::new(None::<String>);
+    let key = track.clone();
+    let track = StoredValue::new(TrackId(track));
+    let open = move |ev: leptos::ev::Event| {
+        let details = event_target::<leptos::web_sys::HtmlElement>(&ev);
+        if !details.has_attribute("open") || line.with_untracked(Option::is_some) {
+            return;
+        }
+        spawn_local(async move {
+            let text = match client::fetch_cost_ledger().await {
+                Ok(ledger) => crate::cost_ledger::track_cost_line(
+                    &ledger,
+                    &track.get_value(),
+                    utc_offset_secs(),
+                ),
+                Err(failed) => format!("費用の台帳を取得できません：{failed}"),
+            };
+            line.try_set(Some(text));
+        });
+    };
+    view! {
+        <details class="fold" data-ui="track-cost" data-ui-key=key on:toggle=open>
+            <summary>"費用（直近7日）"</summary>
+            <p class="weak">{move || line.get().unwrap_or_else(|| "読み込み中…".to_owned())}</p>
+            <p class="hint">"Claude Code がターンごとに出す API の単価での目安。サブスクリプションの請求とは一致しない"</p>
+        </details>
     }
 }
