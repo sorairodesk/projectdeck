@@ -88,6 +88,7 @@ mod harness;
 pub use harness::apply_work_harness;
 mod lane_lock;
 mod lane_plan;
+mod measurement;
 mod projects;
 mod reports;
 mod restart_permission;
@@ -298,6 +299,8 @@ pub struct Service {
     review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
+    /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
+    measurements: Mutex<measurement::Measurements>,
     /// 作業セッションの PR を読み直した覚え（`work_prs.rs`）。ほかのロックを持ったまま取ってよい。
     work_prs: Mutex<work_prs::WorkPrWatch>,
     /// CI の直しの止めどころ（`fix_loop.rs`）。設定しなければ既定のまま。
@@ -817,6 +820,9 @@ impl Service {
             search_log: Mutex::new(search_log::SearchLog::open(
                 data_dir.join(search_log::SEARCH_LOG_FILE),
                 started,
+            )),
+            measurements: Mutex::new(measurement::Measurements::open(
+                data_dir.join(measurement::MEASUREMENT_FILE),
             )),
             fix_loop: std::sync::OnceLock::new(),
             agent_plugins: std::sync::OnceLock::new(),
