@@ -4,8 +4,8 @@
 //! 欄は同じオリジンの iframe で `/web/?embed=quote` を出す。中の画面の移動はふつうに動き、選ぶ状態に
 //! しているあいだだけ、押した要素を選んで親（ここ）へ送る（`deck_pick::embed`）。親は選ばれた要素を
 //! Markdown の引用にして、会話の入力欄の末尾に足す。API の型は通さず、ふつうの会話として送る。
-
-use std::cell::Cell;
+//!
+//! 入口は上の帯の照準のボタン（[`crate::view::pick::PickButton`]）1つにする（#639）。
 
 use deck_pick::quote::{self, EMBED_QUERY, FromFrame, ToFrame};
 use leptos::ev;
@@ -14,43 +14,6 @@ use leptos::prelude::*;
 
 use crate::composer::{InsertAt, InsertShape};
 use crate::view::composer::Draft;
-
-thread_local! {
-    /// 次に開く bot の画面で、欄を最初から開くか。[`OpenPaneButton`] が立て、画面が取り出して下ろす。
-    static OPEN_REQUESTED: Cell<bool> = const { Cell::new(false) };
-}
-
-/// 欄を開いて始めるように頼まれていれば `true`。頼みは1回で消える。
-pub fn take_open_request() -> bool {
-    OPEN_REQUESTED.take()
-}
-
-/// 欄を持たない会話（看板の右の bot の欄）に置くボタン。bot の画面へ移り、欄を開いた状態にする。
-#[component]
-pub fn OpenPaneButton(
-    /// bot の画面の `href`。
-    href: String,
-) -> impl IntoView {
-    view! {
-        <button
-            type="button"
-            class="primary quote-open"
-            title="bot の画面を開き、右に Deck の画面を並べて、要素を選んで引用する"
-            data-ui="quote-open"
-            on:click=move |_| {
-                let Some(window) = web_sys::window() else {
-                    return;
-                };
-                OPEN_REQUESTED.set(true);
-                if window.location().set_hash(&href).is_err() {
-                    OPEN_REQUESTED.set(false);
-                }
-            }
-        >
-            "画面を開く"
-        </button>
-    }
-}
 
 /// 欄から入力欄へ渡す引用の置き場。会話の入力欄が受け取って消す。
 #[derive(Clone, Copy)]
@@ -126,9 +89,10 @@ pub fn QuotePane(
     width: RwSignal<u32>,
     /// 狭い幅で、会話を前に出す。
     show_chat: Callback<()>,
+    /// 要素を選んでいるか。上の帯の照準のボタンと共有する。
+    picking: RwSignal<bool>,
 ) -> impl IntoView {
     let frame = NodeRef::<Iframe>::new();
-    let picking = RwSignal::new(false);
     let ready = RwSignal::new(false);
 
     // 選ぶ状態を欄の中の画面に伝える。画面が準備できてから、また読み込み直されたあとにも送る。
@@ -231,20 +195,21 @@ pub fn QuotePane(
     }
 }
 
-/// 会話の見出しの行に置く、欄を開け閉めするボタン。
+/// 会話の見出しの行に置く、欄を閉じるボタン。欄を開いている間だけ出す。
+/// 開くのは上の帯の照準のボタンだけにする（入口を1つにする。#639）。
 #[component]
-pub fn QuoteToggle(open: RwSignal<bool>) -> impl IntoView {
+pub fn QuoteClose(open: RwSignal<bool>) -> impl IntoView {
     view! {
-        <button
-            type="button"
-            class="button quote-toggle"
-            class:primary=move || !open.get()
-            class:on=move || open.get()
-            aria-pressed=move || open.get().to_string()
-            title="右に Deck の画面を開いて、要素を選んで引用する"
-            on:click=move |_| open.update(|o| *o = !*o)
-        >
-            {move || if open.get() { "画面を閉じる" } else { "画面を開く" }}
-        </button>
+        <Show when=move || open.get()>
+            <button
+                type="button"
+                class="button quote-toggle"
+                title="右の画面の欄を閉じる"
+                data-ui="quote-close"
+                on:click=move |_| open.set(false)
+            >
+                "画面を閉じる"
+            </button>
+        </Show>
     }
 }
