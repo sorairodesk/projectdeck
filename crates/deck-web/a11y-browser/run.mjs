@@ -104,7 +104,13 @@ export function serve(webDir, api, { gzip = false } = {}) {
         port: upstream.port,
         method: req.method,
         path: req.url,
-        headers: { ...req.headers, host: upstream.host },
+        // 画面と API は、この台本の上では同じオリジン。サービスは Origin と Host が合わない書き込みを
+        // 断るので、この台本のオリジンから来た書き込みは、サービスのオリジンから来たものとして渡す。
+        headers: {
+          ...req.headers,
+          host: upstream.host,
+          ...(req.headers.origin === `http://${req.headers.host}` ? { origin: upstream.origin } : {}),
+        },
       },
       (answer) => {
         res.writeHead(answer.statusCode ?? 502, answer.headers);

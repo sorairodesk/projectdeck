@@ -1,0 +1,7 @@
+# キーボードだけで通せなかったところ（#220）。a11y-browser/keyboard.mjs が見る。
+# 1行に1件、種類・流れ・段をタブで区切る。種類は unreachable（たどり着けない）、unnamed（焦点の要素に
+# 名前がない）、not-applied（押しても効かない）、not-delivered（送ったものが届かない）、focus-lost（焦点が
+# 文書の頭に戻った）。直したら、その行を消す（DECK_A11Y_UPDATE=1 で書き直せる）。新しい欠けは直す。
+focus-lost	スレッド返信	返信したあと
+focus-lost	判断	答えたあと
+not-applied	看板（狭い画面）	列の切り替え（矢印）

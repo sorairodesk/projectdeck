@@ -47,6 +47,33 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "attention_limits",
+            AttentionLimits {
+                default_hold_limit: DEFAULT_ATTENTION_HOLD_LIMIT,
+                limits: vec![ProjectAttentionLimit {
+                    project: ProjectId("project-deck".into()),
+                    hold_limit: 5,
+                    daily_target: Some(20),
+                    updated_at: at("2026-12-01T09:30:00Z"),
+                }],
+                held: vec![HeldProject {
+                    project: ProjectId("project-deck".into()),
+                    open: 6,
+                    limit: 5,
+                    since: Some(at("2026-12-01T09:40:00Z")),
+                }],
+            },
+        ),
+        case(
+            "set_attention_limit_request",
+            SetAttentionLimitRequest {
+                project: ProjectId("project-deck".into()),
+                hold_limit: Some(5),
+                daily_target: Some(20),
+                idempotency_key: IdempotencyKey("9b2d6c1e-limit-0001".into()),
+            },
+        ),
+        case(
             "notification_settings",
             NotificationSettings {
                 enabled: true,
@@ -268,6 +295,8 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     vec![
         schema::<HarnessesResponse>(),
         schema::<SetProjectHarnessRequest>(),
+        schema::<AttentionLimits>(),
+        schema::<SetAttentionLimitRequest>(),
         schema::<AgentDefaults>(),
         schema::<SetAgentSettingsRequest>(),
         schema::<AgentSettings>(),

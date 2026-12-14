@@ -1,0 +1,439 @@
+// キーボードだけで、判断・スレッドへの返信・看板を最後まで通せるかを確かめる（#220）。
+//
+// 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
+//   例: node keyboard.mjs ../../../target/a11y-web http://127.0.0.1:18769
+// API は見本のデータを入れた見本のサーバー（cargo run -p deck-service --example dev_server -- --sample）。
+// 配り方は run.mjs と同じ（serve を使う）。
+//
+// 押すのは Tab・Shift+Tab・Enter・Space・Esc・矢印と、文を書く文字だけ。マウスも、要素を直接押す・
+// 焦点を当てる操作も使わない。焦点のある要素は、Chrome が読み上げに使う名前と役割（DevTools の
+// アクセシビリティの木）で見る。各段で、焦点の当たった要素に名前があるかも確かめる。
+//
+// 通せなかったところ（たどり着けない・名前がない・答えが届かない など）は、
+// ../a11y-keyboard-baseline.txt に「種類・流れ・段」をタブで区切って並べる（run.mjs の表と同じ形）。
+// 表にない欠けが出たら失敗する。直って表から消せる行は、知らせるだけで失敗にしない。
+// DECK_A11Y_UPDATE=1 で表を書き直す。GITHUB_STEP_SUMMARY があれば、流れごとの結果を表で書く。
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { chromium } from "playwright-core";
+import { serve } from "./run.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const baselinePath = path.join(here, "..", "a11y-keyboard-baseline.txt");
+const reportPath = path.join(here, "keyboard.txt");
+
+/// 1つの目当てを探して押す Tab の上限。主な画面は焦点の止まる所がこれより少ない。
+const MAX_TABS = 200;
+
+/// 見本のデータ（crates/deck-service/examples/support/sample.rs）。
+const DECISION = { id: "sample-att-2", ask: "並べ替えの既定", option: "人気の順" };
+const BOARD_PROJECT = "shop";
+const REPLY_TEXT = "キーボードだけで書いた返信";
+
+const BASELINE_HEAD = `# キーボードだけで通せなかったところ（#220）。a11y-browser/keyboard.mjs が見る。
+# 1行に1件、種類・流れ・段をタブで区切る。種類は unreachable（たどり着けない）、unnamed（焦点の要素に
+# 名前がない）、not-applied（押しても効かない）、not-delivered（送ったものが届かない）、focus-lost（焦点が
+# 文書の頭に戻った）。直したら、その行を消す（DECK_A11Y_UPDATE=1 で書き直せる）。新しい欠けは直す。
+`;
+
+/// 焦点の当たっている要素。名前と役割は Chrome のアクセシビリティの木から読む。
+async function focused(page, cdp) {
+  const dom = await page.evaluate(() => {
+    const el = document.activeElement;
+    if (!el || el === document.body || el === document.documentElement) return null;
+    const ui = el.closest("[data-ui]");
+    const column = el.closest('[data-ui="column"]');
+    const card = el.closest('[data-ui="work-card"]');
+    return {
+      tag: el.tagName.toLowerCase(),
+      ownUi: el.getAttribute("data-ui") ?? "",
+      ui: ui?.getAttribute("data-ui") ?? "",
+      key: el.getAttribute("data-ui-key") ?? ui?.getAttribute("data-ui-key") ?? "",
+      column: column?.getAttribute("data-ui-key") ?? "",
+      card: card?.getAttribute("data-ui-key") ?? "",
+      text: (el.innerText ?? el.value ?? "").replace(/\s+/g, " ").trim().slice(0, 60),
+      cls: (typeof el.className === "string" ? el.className : "").split(" ")[0] ?? "",
+    };
+  });
+  if (!dom) return null;
+  const { result } = await cdp.send("Runtime.evaluate", { expression: "document.activeElement", objectGroup: "kb" });
+  let role = "";
+  let name = "";
+  if (result.objectId) {
+    const tree = await cdp.send("Accessibility.getPartialAXTree", { objectId: result.objectId, fetchRelatives: false });
+    const node = tree.nodes.find((n) => !n.ignored) ?? tree.nodes[0];
+    role = node?.role?.value ?? "";
+    name = String(node?.name?.value ?? "").trim();
+  }
+  await cdp.send("Runtime.releaseObjectGroup", { objectGroup: "kb" });
+  return { ...dom, role, name };
+}
+
+/// 表に載せる要素の見分け。毎回の描き直しで変わらないもの（役割と data-ui か、タグと class）。
+function describe(info) {
+  const mark = info.ownUi || info.ui || info.cls || "-";
+  return `${info.role || info.tag} ${mark}`;
+}
+
+function short(info) {
+  if (!info) return "（文書の頭）";
+  return `${info.role || info.tag}「${info.name || info.text}」${info.ownUi ? ` [${info.ownUi}]` : ""}`;
+}
+
+/// 1つの流れ。段ごとの結果と、見つけた欠けを持つ。
+class Flow {
+  constructor(name, page, cdp, gaps) {
+    Object.assign(this, { name, page, cdp, gaps, steps: [] });
+  }
+
+  gap(kind, step, detail) {
+    const key = `${kind}\t${this.name}\t${step}`;
+    if (!this.gaps.has(key)) this.gaps.set(key, `  ${kind} ${this.name} ${step}${detail ? `: ${detail}` : ""}`);
+  }
+
+  step(label, ok, note = "") {
+    this.steps.push({ label, ok, note });
+    console.log(`  ${ok ? "○" : "×"} ${this.name} ${label}${note ? `（${note}）` : ""}`);
+    return ok;
+  }
+
+  async now() {
+    return focused(this.page, this.cdp);
+  }
+
+  /// 名前のない焦点を欠けに数える。
+  check(info) {
+    if (info && !info.name) this.gap("unnamed", describe(info), info.text ? `見えている文「${info.text}」` : "");
+  }
+
+  async press(key) {
+    await this.page.keyboard.press(key);
+    await this.page.waitForTimeout(80);
+    const info = await this.now();
+    this.check(info);
+    return info;
+  }
+
+  /// Tab（back なら Shift+Tab）を押して、want に合う要素まで焦点を進める。止まった所は名前を確かめる。
+  async tabTo(label, want, { back = false, max = MAX_TABS } = {}) {
+    const trail = [];
+    for (let i = 0; i < max; i += 1) {
+      const info = await this.press(back ? "Shift+Tab" : "Tab");
+      if (trail.length < 12) trail.push(short(info));
+      if (info && want(info)) return info;
+    }
+    this.gap("unreachable", label, `${max} 回の Tab で届かない。最初に止まった所: ${trail.join(" → ")}`);
+    this.step(label, false, "Tab で届かない");
+    return null;
+  }
+}
+
+/// 待つ。cond が真になるか、ms が過ぎるまで。
+async function until(ms, cond) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (await cond()) return true;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return false;
+}
+
+async function getJson(api, route) {
+  const res = await fetch(new URL(route, api));
+  if (!res.ok) throw new Error(`${route} が ${res.status}`);
+  return res.json();
+}
+
+async function open(context, base, route, ready) {
+  const page = await context.newPage();
+  page.setDefaultTimeout(60_000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(`console: ${message.text().slice(0, 200)}`);
+  });
+  // 書き込み（GET 以外）の要求と答え。届かなかったときの手がかりに出す。
+  const writes = [];
+  page.on("requestfinished", async (request) => {
+    if (request.method() === "GET") return;
+    const response = await request.response();
+    writes.push(`${request.method()} ${new URL(request.url()).pathname} → ${response?.status() ?? "?"}`);
+  });
+  page.on("requestfailed", (request) => {
+    if (request.method() !== "GET") writes.push(`${request.method()} ${new URL(request.url()).pathname} → 失敗 ${request.failure()?.errorText ?? ""}`);
+  });
+  await page.goto(`${base}/web/?theme=dark${route}`, { waitUntil: "load" });
+  await page.waitForSelector(ready, { state: "attached", timeout: 60_000 });
+  await page.waitForTimeout(1000);
+  const cdp = await context.newCDPSession(page);
+  await cdp.send("DOM.enable");
+  await cdp.send("Accessibility.enable");
+  return { page, cdp, errors, writes };
+}
+
+/// 届かなかったときの手がかり：書き込みの要求と、画面の知らせ（role="alert"・"status"）。
+async function clues(page, writes) {
+  const notes = await page.evaluate(() =>
+    [...document.querySelectorAll('[role="alert"], [role="status"]')]
+      .map((el) => el.innerText.replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .slice(0, 3),
+  );
+  return [`書き込み: ${writes.join(", ") || "なし"}`, ...notes.map((n) => `知らせ: ${n.slice(0, 120)}`)].join(" / ");
+}
+
+/// 判断：判断待ちの一覧から1件を開き、肢を1つ選んで答え、見本のサーバーに届いたかを見る。
+async function decision(context, base, api, gaps) {
+  const { page, cdp, errors, writes } = await open(context, base, "#/attention", '[data-ui="attention-item"]');
+  const flow = new Flow("判断", page, cdp, gaps);
+  const row = await flow.tabTo("一覧の1件", (i) => i.ownUi === "attention-item" && i.key === DECISION.id);
+  if (row) {
+    await flow.press("Enter");
+    const picked = await page.getAttribute(`[data-ui="attention-item"][data-ui-key="${DECISION.id}"]`, "aria-pressed");
+    if (!flow.step("一覧の1件を開く", picked === "true", `Enter のあと aria-pressed=${picked}`)) {
+      flow.gap("not-applied", "一覧の1件を開く", "Enter で選ばれない");
+    }
+    const option = await flow.tabTo("肢", (i) => i.role === "button" && i.name.includes(DECISION.option));
+    if (option) {
+      flow.step("肢にたどり着く", true, short(option));
+      const after = await flow.press("Enter");
+      flow.step("肢を Enter で押す", true, `押した直後の焦点: ${short(after)}`);
+      const done = async () => {
+        const state = await getJson(api, "/v2/state");
+        const item = state.attention.find((a) => a.id === DECISION.id);
+        return !item || item.status !== "open";
+      };
+      // 1つ選択は端末の中で数秒持ってから送る。戻せない判断は、もう一度押すと送る待ちに入るので、
+      // 焦点が残っていれば（同じ肢か確かめの押し所）もう一度 Enter を押す。
+      let delivered = await until(12_000, done);
+      if (!delivered && after) {
+        const again = await flow.press("Enter");
+        flow.step("もう一度 Enter を押す", true, `焦点: ${short(again)}`);
+        delivered = await until(12_000, done);
+      }
+      if (!flow.step("答えが見本のサーバーに届く", delivered, delivered ? "" : await clues(page, writes))) {
+        flow.gap("not-delivered", "答え");
+      }
+      const last = await flow.now();
+      if (!last) flow.gap("focus-lost", "答えたあと", `押した直後の焦点: ${short(after)}`);
+      flow.step("答えたあとの焦点", !!last, short(last));
+    }
+  }
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await page.close();
+  return flow;
+}
+
+/// スレッドへの返信：スレッドを開き、「返信だけ残す」に切り替え、返信を書いて送る。
+async function threadReply(context, base, api, gaps) {
+  const res = await fetch(new URL(`/v2/projects/${BOARD_PROJECT}/threads`, api), {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ idempotency_key: `keyboard-${Date.now()}`, title: "キーボードの確かめ", body: "返信の欄を試す" }),
+  });
+  if (!res.ok) throw new Error(`スレッドを作れない: ${res.status}`);
+  const { thread } = await res.json();
+  const { page, cdp, errors, writes } = await open(context, base, `#/threads/${encodeURIComponent(thread)}`, ".thread-modes");
+  const flow = new Flow("スレッド返信", page, cdp, gaps);
+  const mode = await flow.tabTo("書き方「返信だけ残す」", (i) => i.role === "button" && i.name.includes("返信だけ残す"));
+  if (mode) {
+    await flow.press("Space");
+    const on = await until(3_000, async () => (await page.$(".thread-reply textarea")) !== null);
+    if (!flow.step("書き方を切り替える", on, "Space")) flow.gap("not-applied", "書き方「返信だけ残す」", "Space で切り替わらない");
+    if (on) {
+      const box = await flow.tabTo("返信の欄", (i) => i.tag === "textarea" && i.name.includes("返信"));
+      if (box) {
+        await page.keyboard.type(REPLY_TEXT);
+        flow.step("返信を書く", true, short(box));
+        const send = await flow.tabTo("「返信する」", (i) => i.role === "button" && i.name.includes("返信する"), { max: 10 });
+        if (send) {
+          const after = await flow.press("Enter");
+          flow.step("「返信する」を Enter で押す", true, `押した直後の焦点: ${short(after)}`);
+          const delivered = await until(10_000, async () => {
+            const data = await getJson(api, `/v2/threads/${encodeURIComponent(thread)}`);
+            return JSON.stringify(data).includes(REPLY_TEXT);
+          });
+          if (!flow.step("返信が見本のサーバーに届く", delivered, delivered ? "" : await clues(page, writes))) {
+            flow.gap("not-delivered", "返信");
+          }
+          const last = await flow.now();
+          if (!last) flow.gap("focus-lost", "返信したあと");
+          flow.step("返信したあとの焦点", !!last, short(last));
+        }
+      }
+    }
+  }
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await page.close();
+  return flow;
+}
+
+/// 看板：列とカードを Tab で移り、カードの畳んだ欄を Enter で開いて閉じる。狭い画面では、列の
+/// 切り替え（タブの並び）を矢印で移る。
+async function board(contexts, base, gaps) {
+  const { desktop, mobile } = contexts;
+  const { page, cdp, errors } = await open(desktop, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="work-card"]');
+  const flow = new Flow("看板", page, cdp, gaps);
+  const first = await flow.tabTo("列のカード", (i) => i.card !== "" && i.column !== "");
+  if (first) {
+    flow.step("最初の列のカードに入る", true, `${first.column} ${short(first)}`);
+    const next = await flow.tabTo("次の列のカード", (i) => i.card !== "" && i.column !== "" && i.column !== first.column);
+    if (next) flow.step("次の列のカードへ移る", true, `${next.column} ${short(next)}`);
+    const back = await flow.tabTo("前の列へ戻る", (i) => i.column === first.column, { back: true });
+    if (back) flow.step("Shift+Tab で前の列へ戻る", true, short(back));
+    const fold = await flow.tabTo("カードの畳んだ欄", (i) => i.tag === "summary" && i.card !== "");
+    if (fold) {
+      const isOpen = () =>
+        page.evaluate(() => document.activeElement?.parentElement?.hasAttribute("open") ?? false);
+      await flow.press("Enter");
+      const opened = await isOpen();
+      if (!flow.step("カードの欄を開く", opened, `Enter ${short(fold)}`)) flow.gap("not-applied", "カードの欄を開く", "Enter で開かない");
+      await flow.press("Enter");
+      const closed = !(await isOpen());
+      if (!flow.step("カードの欄を閉じる", closed, "Enter")) flow.gap("not-applied", "カードの欄を閉じる", "Enter で閉じない");
+    }
+  }
+  if (errors.length) flow.step("ページのエラーがない", false, errors.join(" / "));
+  await page.close();
+
+  // 狭い画面：列はタブの並びで1つずつ出す。タブの並びは矢印で移るのが決まりの形（WAI-ARIA の tabs）。
+  const narrow = await open(mobile, base, `#/projects/${BOARD_PROJECT}`, '[data-ui="column-switch"]');
+  const small = new Flow("看板（狭い画面）", narrow.page, narrow.cdp, gaps);
+  const tab = await small.tabTo("列の切り替え", (i) => i.role === "tab");
+  if (tab) {
+    small.step("列の切り替えに入る", true, short(tab));
+    const moved = await small.press("ArrowRight");
+    const arrow = !!moved && moved.role === "tab" && moved.name !== tab.name;
+    if (!small.step("矢印で隣の列へ移る", arrow, short(moved))) {
+      small.gap("not-applied", "列の切り替え（矢印）", "→ で隣のタブへ焦点が移らない");
+      // 矢印が効かなくても、Tab で隣へ移って先を確かめる。
+      await small.tabTo("隣の列（Tab）", (i) => i.role === "tab" && i.name !== tab.name, { max: 3 });
+    }
+    const now = await small.press("Enter");
+    const selected = await narrow.page.evaluate(() => document.activeElement?.getAttribute("aria-selected"));
+    if (!small.step("Enter で列を出す", selected === "true", short(now))) small.gap("not-applied", "列の切り替え（Enter）");
+    const card = await small.tabTo("出した列のカード", (i) => i.card !== "");
+    if (card) small.step("出した列のカードへ移る", true, `${card.column} ${short(card)}`);
+  }
+  if (narrow.errors.length) small.step("ページのエラーがない", false, narrow.errors.join(" / "));
+  await narrow.page.close();
+  return [flow, small];
+}
+
+function readBaseline() {
+  if (!fs.existsSync(baselinePath)) return new Set();
+  return new Set(
+    fs
+      .readFileSync(baselinePath, "utf8")
+      .split("\n")
+      .filter((line) => line.trim() !== "" && !line.startsWith("#")),
+  );
+}
+
+function escapeCell(text) {
+  return String(text).replaceAll("|", "\\|").replaceAll("\n", " ");
+}
+
+/// 実行の要約（GitHub Actions）に、流れごとの段と、表にない欠け・直った欠けを書く。
+function writeSummary(flows, added, fixed, known) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  const lines = ["## キーボードだけで通す", "", "| 流れ | 段 | 結果 | 焦点・中身 |", "|---|---|---|---|"];
+  for (const flow of flows) {
+    for (const step of flow.steps) {
+      lines.push(`| ${flow.name} | ${escapeCell(step.label)} | ${step.ok ? "通った" : "通せない"} | ${escapeCell(step.note)} |`);
+    }
+  }
+  lines.push("", `欠け ${known + added.length} 件（表にあるもの ${known} 件、表にないもの ${added.length} 件、直ったもの ${fixed.length} 件）`);
+  if (added.length) {
+    lines.push("", "### 表にない欠け", "", "| 種類 | 流れ | 段 |", "|---|---|---|");
+    for (const key of added) lines.push(`| ${key.split("\t").map(escapeCell).join(" | ")} |`);
+  }
+  if (fixed.length) {
+    lines.push("", "### 直った欠け（a11y-keyboard-baseline.txt から消せる）", "", "| 種類 | 流れ | 段 |", "|---|---|---|");
+    for (const key of fixed) lines.push(`| ${key.split("\t").map(escapeCell).join(" | ")} |`);
+  }
+  fs.appendFileSync(file, `${lines.join("\n")}\n`);
+}
+
+async function main() {
+  const [webDir, api] = process.argv.slice(2);
+  if (!webDir || !api) {
+    console.error("使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>");
+    process.exit(2);
+  }
+  const server = serve(webDir, api);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH || undefined,
+    args: ["--no-sandbox"],
+  });
+  const gaps = new Map(); // key → 詳しい中身
+  const flows = [];
+  try {
+    const desktop = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce", colorScheme: "dark" });
+    const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce", colorScheme: "dark" });
+    // 流れごとに失敗を閉じ込める（1つが投げても、ほかの流れは確かめる）。
+    const runs = [
+      ["判断", () => decision(desktop, base, api, gaps)],
+      ["スレッド返信", () => threadReply(desktop, base, api, gaps)],
+      ["看板", () => board({ desktop, mobile }, base, gaps)],
+    ];
+    for (const [name, run] of runs) {
+      console.log(`${name}:`);
+      try {
+        flows.push(...[await run()].flat());
+      } catch (error) {
+        console.error(error);
+        const flow = new Flow(name, null, null, gaps);
+        flow.step("流れを最後まで回す", false, String(error).slice(0, 300));
+        flow.gap("unreachable", "流れの途中", String(error).split("\n")[0].slice(0, 200));
+        flows.push(flow);
+      }
+    }
+    await desktop.close();
+    await mobile.close();
+  } finally {
+    await browser.close();
+    server.closeAllConnections();
+    server.close();
+  }
+
+  if (process.env.DECK_A11Y_UPDATE) {
+    fs.writeFileSync(baselinePath, BASELINE_HEAD + [...gaps.keys()].sort().map((k) => `${k}\n`).join(""));
+    console.log(`${baselinePath} を書き直した（${gaps.size} 件）`);
+    return;
+  }
+  const known = readBaseline();
+  const added = [...gaps.keys()].filter((key) => !known.has(key)).sort();
+  const fixed = [...known].filter((key) => !gaps.has(key)).sort();
+  const steps = flows.reduce((n, f) => n + f.steps.length, 0);
+  const lines = [`${flows.length} の流れ・${steps} 段を確かめた。欠け ${gaps.size} 件（表にないもの ${added.length} 件）。`];
+  if (added.length) {
+    lines.push("表にない欠け（直す。直せないときは理由を Issue に書いて表に足す）:");
+    for (const key of added) lines.push(gaps.get(key));
+    lines.push("見つけた欠けの鍵（すべて）:", ...[...gaps.keys()].sort().map((k) => `= ${k}`));
+  }
+  if (fixed.length) {
+    lines.push("直った欠け（a11y-keyboard-baseline.txt から消せる）:");
+    for (const key of fixed) lines.push(`  ${key.replaceAll("\t", " ")}`);
+  }
+  const text = lines.join("\n");
+  fs.writeFileSync(reportPath, `${text}\n`);
+  console.log(text);
+  writeSummary(flows, added, fixed, gaps.size - added.length);
+  if (added.length) process.exit(1);
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  main().then(
+    () => process.exit(process.exitCode ?? 0),
+    (error) => {
+      console.error(error);
+      process.exit(1);
+    },
+  );
+}

@@ -3,10 +3,12 @@
 //! サービスが集めた1週間分（`GET /v2/weekly-review`）を、見出しの数と、節ごとの行の文に直す。
 
 use deck_api::{
-    CostLedger, CostTally, ProjectId, StateSnapshot, TrackId, WeeklyIncidentKind, WeeklyReview,
-    WeeklyTimeUse, percent_encode, weekly_review_paths,
+    AttentionId, CostLedger, CostTally, FollowUpTrackState, ProjectId, StateSnapshot, TrackId,
+    WeeklyFollowUp, WeeklyIncidentKind, WeeklyReview, WeeklyTimeUse, percent_encode,
+    weekly_review_paths,
 };
 
+use crate::cards::column_label;
 use crate::claude_usage::usd;
 use crate::cost_ledger::share;
 
@@ -144,6 +146,107 @@ fn tally_line(tally: &CostTally) -> String {
 /// 時間の使い方の節（#254）で、畳まずに出す Track の数。
 pub const TIME_USE_SHOWN: usize = 5;
 
+/// 「前の週から」の節（#230）。前の週に残っていたもの（答えていない判断待ち・止まった Track・失敗の
+/// PR）が、今どうなったか。残っているものを並べ、片付いたものは畳む。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUpSection {
+    /// 「前の週の 5 件のうち、片付いた 3 件・残っている 2 件」。
+    pub summary: String,
+    /// 残っているもの（判断待ち・Track・PR の順）。
+    pub remaining: Vec<FollowUpLine>,
+    /// 片付いたもの（同じ順）。
+    pub settled: Vec<FollowUpLine>,
+}
+
+/// 「前の週から」の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowUpLine {
+    pub label: String,
+    pub link: FollowUpLink,
+    pub project: Option<ProjectId>,
+    /// 「判断待ち · 答えた」「止まった Track · まだ止まっている（WIP）」など。
+    pub state: String,
+}
+
+/// 「前の週から」の行のつなぎ先。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FollowUpLink {
+    /// 判断待ちの画面。
+    Decision(AttentionId),
+    /// Track の企画の作業の画面。しまった Track はつながない。
+    Track(Option<ProjectId>),
+    /// GitHub の PR。
+    Pr(String),
+}
+
+/// 前の週の写しから節を作る。写しがない（初めての週・前の版のサービス）か、前の週に残っていたものが
+/// なければ `None`（節ごと出さない）。
+pub fn follow_up_section(review: &WeeklyReview) -> Option<FollowUpSection> {
+    let follow_up: &WeeklyFollowUp = review.follow_up.as_ref()?;
+    let (settled_count, remaining_count) = follow_up.counts();
+    if settled_count + remaining_count == 0 {
+        return None;
+    }
+    let mut remaining = Vec::new();
+    let mut settled = Vec::new();
+    let mut put = |done: bool, line: FollowUpLine| {
+        if done {
+            settled.push(line);
+        } else {
+            remaining.push(line);
+        }
+    };
+    for d in &follow_up.decisions {
+        put(
+            d.state.settled(),
+            FollowUpLine {
+                label: d.title.clone(),
+                link: FollowUpLink::Decision(d.id.clone()),
+                project: d.project.clone(),
+                state: format!("判断待ち · {}", d.state.label()),
+            },
+        );
+    }
+    for t in &follow_up.tracks {
+        let state = match (t.state, t.column) {
+            (FollowUpTrackState::Done, _) | (_, None) => t.state.label().to_owned(),
+            (_, Some(column)) => format!("{}（{}）", t.state.label(), column_label(column)),
+        };
+        let listed = t.state != FollowUpTrackState::Gone;
+        put(
+            t.state.settled(),
+            FollowUpLine {
+                label: t.title.clone(),
+                link: FollowUpLink::Track(listed.then(|| t.project.clone())),
+                project: Some(t.project.clone()),
+                state: format!("止まった Track · {state}"),
+            },
+        );
+    }
+    for i in &follow_up.incidents {
+        put(
+            i.state.settled(),
+            FollowUpLine {
+                label: format!("#{} {}", i.pr.0, i.title),
+                link: FollowUpLink::Pr(format!(
+                    "https://github.com/{}/{}/pull/{}",
+                    i.repo.owner, i.repo.name, i.pr.0
+                )),
+                project: Some(i.project.clone()),
+                state: format!("失敗した PR · {}", i.state.label()),
+            },
+        );
+    }
+    let all = settled_count + remaining_count;
+    Some(FollowUpSection {
+        summary: format!(
+            "前の週の {all} 件のうち、片付いた {settled_count} 件・残っている {remaining_count} 件"
+        ),
+        remaining,
+        settled,
+    })
+}
+
 /// 題のない（しまった）Track の行の名前。
 pub const STORED_TRACK_LABEL: &str = "しまった Track";
 
@@ -271,8 +374,9 @@ pub fn days_label(days: u32) -> String {
 mod tests {
     use super::*;
     use deck_api::{
-        Column, CostLedgerRow, CostLedgerRowKind, IssueNumber, RepoRef, Timestamp, WeeklyIncident,
-        WeeklyTrack,
+        Column, CostLedgerRow, CostLedgerRowKind, FollowUpDecision, FollowUpDecisionState,
+        FollowUpIncident, FollowUpIncidentState, FollowUpTrack, IssueNumber, RepoRef, Timestamp,
+        WeeklyIncident, WeeklyTrack,
     };
 
     fn at(secs: i64) -> Timestamp {
@@ -319,6 +423,7 @@ mod tests {
             incidents_error: None,
             cost: None,
             time_use: vec![],
+            follow_up: None,
         }
     }
 
@@ -522,5 +627,103 @@ mod tests {
         let none = weekly_ledger(&ledger(), Some(&ProjectId("z".into())));
         assert_eq!(none.total, None);
         assert!(none.tracks.is_empty());
+    }
+
+    fn follow_up() -> WeeklyFollowUp {
+        let decision = |id: &str, state| FollowUpDecision {
+            id: AttentionId(id.into()),
+            project: None,
+            title: id.into(),
+            state,
+        };
+        let track = |id: &str, state, column| FollowUpTrack {
+            id: TrackId(id.into()),
+            project: ProjectId("p".into()),
+            title: id.into(),
+            state,
+            column,
+        };
+        WeeklyFollowUp {
+            since: at(-7 * 86_400),
+            until: at(0),
+            decisions: vec![
+                decision("答えた", FollowUpDecisionState::Answered),
+                decision("開いた", FollowUpDecisionState::Open),
+            ],
+            tracks: vec![
+                track("動いた", FollowUpTrackState::Moved, Some(Column::Preview)),
+                track(
+                    "止まった",
+                    FollowUpTrackState::Stalled,
+                    Some(Column::InProgress),
+                ),
+                track("しまった", FollowUpTrackState::Gone, None),
+            ],
+            incidents: vec![FollowUpIncident {
+                project: ProjectId("p".into()),
+                repo: RepoRef {
+                    owner: "o".into(),
+                    name: "r".into(),
+                },
+                pr: IssueNumber(7),
+                title: "直す".into(),
+                state: FollowUpIncidentState::Unknown,
+            }],
+        }
+    }
+
+    #[test]
+    fn follow_up_lists_what_is_left_and_folds_what_was_settled() {
+        let mut found = review();
+        found.follow_up = Some(follow_up());
+        let section = follow_up_section(&found).unwrap();
+        assert_eq!(
+            section.summary,
+            "前の週の 6 件のうち、片付いた 3 件・残っている 3 件"
+        );
+        let left: Vec<(&str, &str)> = section
+            .remaining
+            .iter()
+            .map(|l| (l.label.as_str(), l.state.as_str()))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                ("開いた", "判断待ち · まだ開いている"),
+                ("止まった", "止まった Track · まだ止まっている（WIP）"),
+                ("#7 直す", "失敗した PR · 分からない"),
+            ]
+        );
+        assert_eq!(
+            section.remaining[2].link,
+            FollowUpLink::Pr("https://github.com/o/r/pull/7".into())
+        );
+        let done: Vec<&str> = section.settled.iter().map(|l| l.state.as_str()).collect();
+        assert_eq!(
+            done,
+            [
+                "判断待ち · 答えた",
+                "止まった Track · 動いた（Review）",
+                "止まった Track · しまった",
+            ]
+        );
+        assert_eq!(section.settled[2].link, FollowUpLink::Track(None));
+        assert_eq!(
+            section.remaining[0].link,
+            FollowUpLink::Decision(AttentionId("開いた".into()))
+        );
+    }
+
+    #[test]
+    fn follow_up_is_left_out_without_last_week_or_when_nothing_was_left() {
+        assert_eq!(follow_up_section(&review()), None);
+        let mut empty = review();
+        empty.follow_up = Some(WeeklyFollowUp {
+            decisions: vec![],
+            tracks: vec![],
+            incidents: vec![],
+            ..follow_up()
+        });
+        assert_eq!(follow_up_section(&empty), None);
     }
 }
