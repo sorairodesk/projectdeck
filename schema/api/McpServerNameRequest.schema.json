@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "サーバーを名前で指す（`POST /v2/mcp-servers/delete`・`POST /v2/mcp-servers/test`）。",
+  "properties": {
+    "name": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "McpServerNameRequest",
+  "type": "object"
+}

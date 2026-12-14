@@ -246,6 +246,26 @@
   },
   {
     "method": "GET",
+    "name": "list_mcp_servers",
+    "path": "/v2/mcp-servers"
+  },
+  {
+    "method": "POST",
+    "name": "set_mcp_server",
+    "path": "/v2/mcp-servers"
+  },
+  {
+    "method": "POST",
+    "name": "delete_mcp_server",
+    "path": "/v2/mcp-servers/delete"
+  },
+  {
+    "method": "POST",
+    "name": "test_mcp_server",
+    "path": "/v2/mcp-servers/test"
+  },
+  {
+    "method": "GET",
     "name": "list_progress",
     "path": "/v2/projects/{project}/progress"
   },
