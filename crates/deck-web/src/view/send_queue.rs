@@ -13,9 +13,9 @@ use deck_api::{
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::base::ClientError;
+use crate::base::{ClientError, Connection};
 use crate::client;
-use crate::outbox::{Fetches, Outbox};
+use crate::outbox::{Fetches, Outbox, Settled};
 use crate::sync::Shared;
 use crate::view::time::local_time;
 
@@ -237,8 +237,17 @@ pub fn QueuedMessages(
     }
 }
 
+/// つながるのを待っている文を、ひとりでに送り直すまでの間（[`crate::view::answer`] の判断待ちの答えと同じ）。
+/// 出来事のストリームがつながり直したときと、回線が戻ったときは、待たずに送る（[`resume_on_connect`]）。
+const RETRY_MS: i32 = 15_000;
+/// 待っている間に、待ちが解かれた（つながった・取りやめた・今すぐ送るを押した）かを見る間隔。
+const WATCH_MS: i32 = 1_000;
+
 /// `outbox` の文を、押した順に1つずつ送る。送っている途中なら何もしない（その送信が続きを送る）。
-/// 送れなかったら残りを止め、[`OutboxView`] の「送り直す」を待つ。
+///
+/// サービスに届かなければ、つながるのを待つ（#219）。待っている間に押した文は後ろに並び、先に送らない。
+/// つながったら（[`resume_on_connect`]）、または少しおきに、同じ鍵で送り直す。つながったうえで断られたら
+/// 残りを止め、[`OutboxView`] の「送り直す」を待つ。
 pub fn drain_outbox<T, F, Fut>(
     outbox: RwSignal<Outbox>,
     running: RwSignal<bool>,
@@ -249,38 +258,84 @@ pub fn drain_outbox<T, F, Fut>(
     F: Fn(String, Vec<AttachmentId>, IdempotencyKey) -> Fut + 'static,
     Fut: Future<Output = Result<T, ClientError>> + 'static,
 {
+    drain_outbox_then(outbox, running, send, on_sent, Callback::new(|()| {}));
+}
+
+/// [`drain_outbox`] と同じ。送った結果が決まるたび（受け取られた・待ちに入った・断られた）に
+/// `on_settled` を呼ぶ（送る欄へ焦点を戻すのに使う）。
+pub fn drain_outbox_then<T, F, Fut>(
+    outbox: RwSignal<Outbox>,
+    running: RwSignal<bool>,
+    send: F,
+    on_sent: Callback<T>,
+    on_settled: Callback<()>,
+) where
+    T: 'static,
+    F: Fn(String, Vec<AttachmentId>, IdempotencyKey) -> Fut + 'static,
+    Fut: Future<Output = Result<T, ClientError>> + 'static,
+{
     if running.get_untracked() {
         return;
     }
     running.set(true);
     spawn_local(async move {
-        while let Some(next) = outbox.try_with_untracked(Outbox::next).flatten() {
-            match send(next.text, next.attachments, next.key).await {
-                Ok(value) => {
-                    outbox.try_update(Outbox::sent);
-                    on_sent.try_run(value);
-                }
-                Err(failure) => {
-                    let reason = format!("送れませんでした：{failure}");
-                    // サービスが、このセッションはもう再開できないと断った（#449 の `new_session`）。
-                    // 少し待てば送れる断り（`retry_later`）は、ほかの失敗と同じく「送り直す」を待つ。
-                    let refused = failure.needs_new_session();
-                    outbox.try_update(|o| {
-                        if refused {
-                            o.refuse(reason);
-                        } else {
-                            o.fail(reason);
-                        }
-                    });
+        loop {
+            let Some(next) = outbox.try_with_untracked(Outbox::next).flatten() else {
+                // 待っていなければ（空、断られた）終わる。待っていれば、つながるまで見張る。
+                if outbox.try_with_untracked(Outbox::waiting) != Some(true) {
                     break;
                 }
+                if !wait_until_resumed(outbox).await {
+                    break;
+                }
+                continue;
+            };
+            let result = send(next.text, next.attachments, next.key).await;
+            let Some(settled) = outbox.try_update(|o| o.settle(&result)) else {
+                // 画面を移って片付いた。
+                break;
+            };
+            if settled == Settled::Sent
+                && let Ok(value) = result
+            {
+                on_sent.try_run(value);
             }
+            on_settled.try_run(());
         }
         running.try_set(false);
     });
 }
 
-/// まだサービスが受け取っていない文。送れなかったら、送り直すか取りやめるかを選ぶ。
+/// つながるのを待っている `outbox` を見張る。待ちが解かれたら（つながった・取りやめた・今すぐ送るを押した）
+/// すぐ、解かれなければ [`RETRY_MS`] たったら待ちを解いて `true` を返す。画面が片付いたら `false`。
+async fn wait_until_resumed(outbox: RwSignal<Outbox>) -> bool {
+    let mut waited = 0;
+    while waited < RETRY_MS {
+        client::sleep(WATCH_MS).await;
+        waited += WATCH_MS;
+        match outbox.try_with_untracked(Outbox::waiting) {
+            None => return false,
+            Some(false) => return true,
+            Some(true) => {}
+        }
+    }
+    outbox.try_update(Outbox::resume).is_some()
+}
+
+/// 出来事のストリームがつながり直したら、つながるのを待っている文を押した順に送る。回線が戻ったとき
+/// （`online`）もストリームを開き直すので、ここで分かる。送る欄の部品の中で呼ぶ。
+pub fn resume_on_connect(shared: Shared, outbox: RwSignal<Outbox>, drain: impl Fn() + 'static) {
+    let online = Memo::new(move |_| shared.connection.with(|c| matches!(c, Connection::Online)));
+    Effect::new(move |seen: Option<()>| {
+        if online.get() && seen.is_some() && outbox.try_update(Outbox::resume) == Some(true) {
+            drain();
+        }
+    });
+}
+
+/// まだサービスが受け取っていない文。つながらずに待っていれば「未送信 N 件」と、つながったら押した順に
+/// 送ることを出す。送れなかったら、送り直すか取りやめるかを選ぶ。どちらでも、取りやめれば欄に書き戻す
+/// （レビューのコメントをまとめた文は書き戻さない）。
 #[component]
 pub fn OutboxView(
     outbox: RwSignal<Outbox>,
@@ -297,15 +352,32 @@ pub fn OutboxView(
         on_restart
             .filter(|_| outbox.with(Outbox::refused) && can_restart.is_some_and(|can| can.get()))
     };
+    let waiting = move || outbox.with(Outbox::waiting);
+    let held = move || waiting() || outbox.with(|o| o.failed().is_some());
+    let discard = move |_| {
+        let text = outbox.try_update(Outbox::discard).unwrap_or_default();
+        on_discard.run(text);
+    };
+    let photo_note = move || {
+        outbox.with(|o| o.texts().iter().any(|(_, images)| *images > 0)).then(|| view! {
+            <p class="hint">"写真つきの文を取りやめると、写真は外れます。書き戻したあとで選び直してください。"</p>
+        })
+    };
     view! {
         <Show when=move || !outbox.with(Outbox::is_empty)>
-            <section class="queued" aria-label="まだ送っていない文">
+            <section class="queued outbox" class:outbox-waiting=waiting aria-label="まだ送っていない文">
+                {move || waiting().then(|| view! {
+                    <p class="outbox-count" role="status" data-ui="outbox-waiting">
+                        <span class="chip chip-warn">{move || format!("未送信 {} 件", outbox.with(Outbox::len))}</span>
+                        "　サービスにつながっていません。つながったら、押した順に送ります。"
+                    </p>
+                })}
                 <ol class="posts">
                     {move || outbox.with(Outbox::texts).into_iter().map(|(text, images)| view! {
                         <li class="card post queued-post">
                             <p class="meta">
                                 <span class="chip">
-                                    {move || if outbox.with(|o| o.failed().is_some()) { "未送信" } else { "送信中" }}
+                                    {move || if held() { "未送信" } else { "送信中" }}
                                 </span>
                             </p>
                             <p class="queued-text">{text}</p>
@@ -313,11 +385,17 @@ pub fn OutboxView(
                         </li>
                     }).collect_view()}
                 </ol>
+                {move || waiting().then(|| view! {
+                    <p class="hint">"ページを閉じると、送っていない文は消えます（端末には残しません）。"</p>
+                    {photo_note()}
+                    <div class="actions">
+                        <button type="button" on:click=move |_| on_retry.run(())>"今すぐ送る"</button>
+                        <button type="button" data-ui="outbox-discard" on:click=discard>"取りやめて書き戻す"</button>
+                    </div>
+                })}
                 {move || outbox.with(|o| o.failed().map(str::to_owned)).map(|reason| view! {
                     <p class="notice notice-error" role="alert">{reason}</p>
-                    {outbox.with(|o| o.texts().iter().any(|(_, images)| *images > 0)).then(|| view! {
-                        <p class="hint">"写真つきの文を取りやめると、写真は外れます。書き戻したあとで選び直してください。"</p>
-                    })}
+                    {photo_note()}
                     {restart().map(|_| view! {
                         <p class="hint">"このセッションはもう続きを受けられません。新しいセッションを始めて、この文をそこへ送れます。"</p>
                     })}
@@ -334,13 +412,7 @@ pub fn OutboxView(
                         >
                             "送り直す"
                         </button>
-                        <button
-                            type="button"
-                            on:click=move |_| {
-                                let text = outbox.try_update(Outbox::discard).unwrap_or_default();
-                                on_discard.run(text);
-                            }
-                        >
+                        <button type="button" data-ui="outbox-discard" on:click=discard>
                             "取りやめて書き戻す"
                         </button>
                     </div>
