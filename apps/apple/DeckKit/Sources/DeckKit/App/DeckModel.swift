@@ -54,6 +54,8 @@ public final class DeckModel {
     public private(set) var answerQueue = AnswerQueue()
     /// 待ち行列から送ったが、受け付けられなかった答え。新しい順。利用者が消すまで出す。
     public private(set) var undeliveredAnswers: [UndeliveredAnswer] = []
+    /// つながらずに送れていない文（セッション・bot・スレッドの返信、#219③）。押した順。この端末の中だけに残す。
+    public private(set) var outbox = MessageOutbox()
     /// 選んで答えたら、戻し方がないので進められないと断られた判断待ち（`rollback_needed`、#668）。
     /// 答える前から分かるものは [`RollbackGate.refusesChoice`] で見る。この端末の中だけ。
     public private(set) var rollbackRefused: Set<AttentionId> = []
@@ -70,6 +72,12 @@ public final class DeckModel {
     @ObservationIgnored private let cache: SnapshotCache?
     @ObservationIgnored private let messageTagsCache: MessageTagsCache?
     @ObservationIgnored private let answerQueueStore: AnswerQueueStore?
+    @ObservationIgnored private let outboxStore: MessageOutboxStore?
+    /// 送り待ちの文を送っている間は `true`。同時に2本流さない（順番が崩れる）。
+    @ObservationIgnored private var sendingOutbox = false
+    /// 送り待ちから届いた bot への文の、届いた先のセッション（鍵ごと）。
+    /// その場で待っている bot 宛ての文の鍵と、届いた先のセッション。後から送り待ちで届いた文は残さない。
+    @ObservationIgnored private var deliveredCoordinatorSessions: [IdempotencyKey: SessionId?] = [:]
     /// 待ち行列を送っている間は `true`。同時に2本流さない（順番が崩れる）。
     @ObservationIgnored private var sendingQueuedAnswers = false
     @ObservationIgnored private let retry: RetryPolicy
@@ -84,7 +92,8 @@ public final class DeckModel {
 
     public init(
         client: DeckAPIClient, cache: SnapshotCache? = nil, messageTagsCache: MessageTagsCache? = nil,
-        answerQueueStore: AnswerQueueStore? = nil, isSample: Bool = false, retry: RetryPolicy = RetryPolicy()
+        answerQueueStore: AnswerQueueStore? = nil, outboxStore: MessageOutboxStore? = nil, isSample: Bool = false,
+        retry: RetryPolicy = RetryPolicy()
     ) {
         self.client = client
         self.cache = cache
@@ -92,6 +101,10 @@ public final class DeckModel {
         self.answerQueueStore = answerQueueStore
         if let saved = answerQueueStore?.load() {
             answerQueue = saved
+        }
+        self.outboxStore = outboxStore
+        if let saved = outboxStore?.load() {
+            outbox = saved
         }
         self.isSample = isSample
         self.retry = retry
@@ -137,6 +150,7 @@ public final class DeckModel {
                 delay = retry.initial
                 // つながったら、待っている答えを先に送る。
                 if !answerQueue.isEmpty { await sendQueuedAnswers() }
+                if !outbox.isEmpty { await sendOutbox() }
                 // 先読みは follow() の SSE が追いつくまでの間に並行して動かす。
                 async let prefetch: Void = prefetchWorkDetails()
                 needsFullFetch = await follow()
@@ -430,19 +444,11 @@ public final class DeckModel {
         return data
     }
 
-    public func addTextPost(_ thread: ThreadId, body: String, author: String?) async -> ThreadPost? {
-        let operation = "addTextPost \(thread) \(body)"
-        var created: ThreadPost?
-        await perform {
-            created = try await self.client.addTextPost(
-                thread, AddTextPostRequest(
-                    idempotency_key: self.key(for: operation), body: body, author: author))
-            if created != nil {
-                await self.loadThread(thread)
-            }
-        }
-        if created != nil { pendingKeys[operation] = nil }
-        return created
+    /// スレッドに返信を残す。つながらなければ送り待ちに入れ、つながったら押した順に送る（#219③）。
+    /// 文は送り待ちに預けるので、送る欄は空にしてよい。届かないか断られたら `false`（文は送り待ちに残る）。
+    @discardableResult
+    public func addTextPost(_ thread: ThreadId, body: String) async -> Bool {
+        await submit(body, to: .thread(thread)) == .sent
     }
 
     @discardableResult
@@ -540,17 +546,14 @@ public final class DeckModel {
     }
 
     /// dot に発言を送る。成功したら dot のセッション ID を返す。
+    /// つながらなければ送り待ちに入れ、つながったら押した順に送る（#219③）。届かないか断られたら `nil`
+    /// （文は送り待ちに残る）。
     public func sendToCoordinator(_ id: CoordinatorId, text: String) async -> SessionId? {
-        let operation = "sendCoord \(id) \(text)"
-        var sessionId: SessionId?
-        await perform {
-            let outcome = try await self.client.sendCoordinatorMessage(
-                id, SendRequest(text: text, attachments: nil, idempotency_key: self.key(for: operation)))
-            sessionId = outcome.session
-            self.coordinatorSessions[outcome.session] = id
-        }
-        if sessionId != nil { pendingKeys[operation] = nil }
-        return sessionId
+        let key = DeckAPIClient.newIdempotencyKey()
+        deliveredCoordinatorSessions[key] = .some(nil)
+        let result = await submit(text, to: .coordinator(id), key: key)
+        let session = deliveredCoordinatorSessions.removeValue(forKey: key) ?? nil
+        return result == .sent ? session : nil
     }
 
     /// 省かれた本文を取る。
@@ -772,20 +775,108 @@ public final class DeckModel {
                 return
             }
             if !answerQueue.isEmpty { await sendQueuedAnswers() }
+            if !outbox.isEmpty { await sendOutbox() }
         }
     }
 
+    /// セッションに文を送る。つながらなければ送り待ちに入れ、つながったら押した順に送る（#219③）。
+    /// 届かないか断られたら `false`（文は送り待ちに残る）。
     @discardableResult
     public func send(_ text: String, to session: SessionId) async -> Bool {
-        let operation = "send \(session) \(text)"
-        let succeeded = await perform {
-            _ = try await self.client.sendMessage(
-                session, SendRequest(text: text, attachments: nil, idempotency_key: self.key(for: operation)))
+        await submit(text, to: .session(session)) == .sent
+    }
+
+    /// 押した文を送り待ちに並べ、押した順に送る。結果は、この文が届いたか・待っているか・断られたか。
+    /// 断られたときは理由を `notice` にも出す。
+    @discardableResult
+    public func submit(
+        _ text: String, to target: OutboxTarget, key: IdempotencyKey = DeckAPIClient.newIdempotencyKey()
+    ) async -> SubmitResult {
+        outbox.enqueue(target, text: text, key: key, now: Date())
+        outboxStore?.save(outbox)
+        await sendOutbox()
+        if !outbox.contains(key) {
+            return .sent
         }
-        if succeeded {
-            pendingKeys[operation] = nil
+        if let reason = outbox.failure(target) {
+            notice = reason
+            return .refused
         }
-        return succeeded
+        return .waiting
+    }
+
+    /// 押した文の結果。
+    public enum SubmitResult: Sendable, Equatable {
+        /// 届いた。
+        case sent
+        /// つながるのを待っている（または前の文の後ろで待っている）。
+        case waiting
+        /// 断られた（または同じ送り先の前の文が断られて止まっている）。
+        case refused
+    }
+
+    /// 送り待ちの文を、押した順に1件ずつ送る。届かなければそこで止め、後ろは追い越さない。断られた文は
+    /// 理由を付けて残し、その送り先の後ろも止める（ほかの送り先は送る）。待ちが空になれば `true`。
+    @discardableResult
+    public func sendOutbox() async -> Bool {
+        guard !sendingOutbox else { return false }
+        sendingOutbox = true
+        defer { sendingOutbox = false }
+        while let next = outbox.next {
+            let outcome: MessageSendOutcome
+            do {
+                try await deliver(next)
+                outcome = .delivered
+            } catch is CancellationError {
+                return false
+            } catch {
+                outcome = MessageSendOutcome.of(error)
+            }
+            switch outcome {
+            case .delivered:
+                outbox.sent(next.key)
+            case .waiting:
+                outboxStore?.save(outbox)
+                return false
+            case .refused(let reason):
+                outbox.fail(next.key, reason: reason)
+            }
+            outboxStore?.save(outbox)
+        }
+        return outbox.isEmpty
+    }
+
+    /// 断られて止めた送り先を、同じ鍵で今すぐ送り直す。
+    public func retryOutbox(_ target: OutboxTarget) async {
+        outbox.retry(target)
+        outboxStore?.save(outbox)
+        await sendOutbox()
+    }
+
+    /// 送り先の送り待ちをやめ、残っていた文を押した順に空行でつないで返す（送る欄に書き戻す）。
+    public func discardOutbox(_ target: OutboxTarget) -> String {
+        let text = outbox.discard(target)
+        outboxStore?.save(outbox)
+        return text
+    }
+
+    /// 送り待ちの文1つを、送り先の道で送る。
+    private func deliver(_ message: PendingMessage) async throws {
+        let request = SendRequest(text: message.text, attachments: nil, idempotency_key: message.key)
+        switch message.target {
+        case .session(let session):
+            _ = try await client.sendMessage(session, request)
+        case .coordinator(let id):
+            let outcome = try await client.sendCoordinatorMessage(id, request)
+            coordinatorSessions[outcome.session] = id
+            if deliveredCoordinatorSessions[message.key] != nil {
+                deliveredCoordinatorSessions[message.key] = .some(outcome.session)
+            }
+        case .thread(let thread):
+            _ = try await client.addTextPost(
+                thread, AddTextPostRequest(idempotency_key: message.key, body: message.text, author: nil))
+            await loadThread(thread)
+        }
     }
 
     public func interrupt(_ session: SessionId) async {
@@ -980,7 +1071,7 @@ public final class DeckModel {
         }
     }
 
-    static func describe(_ error: Error) -> String {
+    nonisolated static func describe(_ error: Error) -> String {
         guard let error = error as? DeckClientError else { return error.localizedDescription }
         switch error {
         case .offline(let reason): return "サービスに届きません：\(reason)"

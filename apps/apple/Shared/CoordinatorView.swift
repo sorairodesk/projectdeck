@@ -110,6 +110,7 @@ struct CoordinatorDetailView: View {
 
     private var sendSection: some View {
         VStack(alignment: .leading, spacing: 8) {
+            OutboxNotice(target: .coordinator(coordinatorID), draft: $draft)
             HStack(spacing: 8) {
                 TextField("bot に送る", text: $draft, axis: .vertical)
                     .lineLimit(1...4)
@@ -120,9 +121,7 @@ struct CoordinatorDetailView: View {
                     .font(.title)
                     .buttonStyle(.borderless)
                     .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(
-                        sending || !model.isOnline
-                            || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if let session = coordinator?.session {
                 Button("会話を開く", systemImage: "bubble.left") {
@@ -138,10 +137,10 @@ struct CoordinatorDetailView: View {
         let text = draft
         sending = true
         Task {
-            if let sessionId = await model.sendToCoordinator(coordinatorID, text: text) {
-                if draft == text { draft = "" }
-                open(.session(sessionId))
-            }
+            // つながらなくても文は送り待ちに預かり、つながったら押した順に送る（#219③）。
+            let sessionId = await model.sendToCoordinator(coordinatorID, text: text)
+            if draft == text { draft = "" }
+            if let sessionId { open(.session(sessionId)) }
             sending = false
         }
     }
