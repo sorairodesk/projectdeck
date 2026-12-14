@@ -1,5 +1,5 @@
 //! 外の人が書いた Issue の帯（#438）。Deck の GitHub の名義以外が書いた Issue は、利用者が取り込むまで
-//! Track にならず bot にも見せない（docs/trust-model.md「Issue の取り込み」）。ここで見つけて、
+//! Track にならず bot にも見せない（docs/security.md「Issue の取り込み」）。ここで見つけて、
 //! 「取り込む」で Idea の Track にするか、「見送る」でこの端末の帯から外す。題名は外の人の文なので、
 //! 文字として出すだけにする。
 

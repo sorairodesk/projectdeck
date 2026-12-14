@@ -795,7 +795,7 @@ fn board_card(snapshot: &StateSnapshot, card: &TrackCard, now: Timestamp, live: 
     }
 }
 
-/// 取り込む前の、外の人が書いた Issue 1件（#438、決まりは docs/trust-model.md「Issue の取り込み」）。
+/// 取り込む前の、外の人が書いた Issue 1件（#438、決まりは docs/security.md「Issue の取り込み」）。
 /// 題名は外の人の文なので、画面では文字として出すだけにする。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OutsideIssue {

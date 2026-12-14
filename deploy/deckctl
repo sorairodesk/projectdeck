@@ -169,10 +169,10 @@ PY
     message="入口（$entry）が $exposed で API を待ち受けるのに、設定 $1 に api_token_file がない。"
     message+="トークンなしでは loopback の外から API を使えてしまう。"
     if [ "${2:-}" = warn ]; then
-        say "注意: ${message}このまま戻す。戻したあと、本番の設定に api_token_file を書いて版を入れ直す（README の「セキュリティの前提と API のトークン」）"
+        say "注意: ${message}このまま戻す。戻したあと、本番の設定に api_token_file を書いて版を入れ直す（docs/security.md の「セキュリティの前提と API のトークン」）"
         return 0
     fi
-    die "${message}止めた。$1 に api_token_file を書いてから、やり直す（README の「セキュリティの前提と API のトークン」）"
+    die "${message}止めた。$1 に api_token_file を書いてから、やり直す（docs/security.md の「セキュリティの前提と API のトークン」）"
 }
 
 # Tailscale Serve の利用者の見出しで入る設定（tailscale_identity、#148）。
@@ -220,11 +220,11 @@ check_entry_tailscale() { # <版の設定か、その元の設定> <版のフォ
     [ -n "$problem" ] || return 0
     message="設定 $1 は tailscale_identity で見出しを使うが、$problem"
     if [ "${3:-}" = warn ]; then
-        say "注意: ${message}この版は見出しを使わない設定で戻す（トークンでは入れる。README の「Tailscale Serve の利用者で認証する」）"
+        say "注意: ${message}この版は見出しを使わない設定で戻す（トークンでは入れる。docs/security.md の「Tailscale Serve の利用者で認証する」）"
         TAILSCALE_OFF=1
         return 0
     fi
-    die "${message}止めた（README の「Tailscale Serve の利用者で認証する」）"
+    die "${message}止めた（docs/security.md の「Tailscale Serve の利用者で認証する」）"
 }
 
 # 保存先の形の版と、読める最も古い版（docs/data-compat.md）。読むだけで開く。
