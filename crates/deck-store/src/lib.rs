@@ -4,6 +4,7 @@
 //! - バックアップと復元は [`backup_database`] と [`restore_database`]。復元できるかの確かめは
 //!   [`drill_backup`]、古い写しの片付けは [`prune_backups`]、SQLite の外のファイルの写しは
 //!   [`backup_data_files`]、写しを別の置き場所へ同じ名前で写すのは [`place_backup`]。
+//! - 整合性の監査は [`audit_database`]、監査で見つけたものを直す計画は [`plan_repair`]。
 //! - 旧形式の保存先からの移行は [`import_legacy`]。
 //! - Idea（思いつき）は SQLite ではなく Markdown のファイルに置く（[`IdeaStore`]）。
 //! - コマンドから使うときは `deck-store-admin`（`src/bin/`）。
@@ -21,13 +22,14 @@ mod icon;
 mod ideas;
 mod legacy;
 mod pick_image;
+mod repair;
 mod sqlite;
 mod vault_index;
 
 pub use attachment::{
     AttachmentError, AttachmentFormat, AttachmentImage, AttachmentStore, is_heic,
 };
-pub use audit::{AUDIT_SAMPLES, AuditCheck, AuditLevel, AuditReport, audit_database};
+pub use audit::{AUDIT_CHECKS, AUDIT_SAMPLES, AuditCheck, AuditLevel, AuditReport, audit_database};
 pub use backup::{
     DrillReport, PruneReport, STALE_PARTIAL, backup_database, drill_backup, newest_backup,
     place_backup, prune_backups, restore_database,
@@ -38,6 +40,7 @@ pub use icon::{IconError, IconFormat, IconImage, IconStore};
 pub use ideas::{IdeaRecord, IdeaStore};
 pub use legacy::{ImportReport, LegacyClaudeLink, LegacyCodexLink, LegacyTarget, import_legacy};
 pub use pick_image::{PickImage, PickImageError, PickImageStore};
+pub use repair::{REPAIR_REASON, REPAIRABLE, RESTORE_ONLY, RepairPlan, plan_repair};
 pub use sqlite::SqliteStore;
 pub use vault_index::{
     VAULT_INDEX_SCHEMA_VERSION, VaultBacklinkRow, VaultIndex, VaultIndexFile, VaultIndexLink,

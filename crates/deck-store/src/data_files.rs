@@ -84,6 +84,8 @@ pub const NOT_COPIED: &[&str] = &[
     "deck.sqlite3",
     // 写しの置き場所そのもの。
     "backups",
+    // 整合性の監査で直す前に取る写し（#242 の④）。新しいものから数件だけ残す。
+    "integrity-backups",
     // 会話・下書き・PR の見直し・前の版の判断の、使い捨ての claude の作業フォルダ。中身は会話の記録
     // （~/.claude/projects/）と保存先に残るので、なくしても作り直せる。
     "chat",
