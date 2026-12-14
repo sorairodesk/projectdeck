@@ -113,6 +113,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 - 採用は利用者だけが、Deck の承認を通る操作で行います。bot は Idea・Done から Todo・作業中・Preview に動かせず、その列に Track を作ることもできません（断られます）。作業中や Preview へ飛ばすのも採用と同じに扱います。
 - 利用者が Duet のチャットで自分で指示したときは、Duet が Deck の機械のセッションに頼み、利用者のトークンで Track の更新（`POST /v2/tracks/{track}`）を送って採用します。これは利用者の操作（HTTP の Track の更新）を代わりに送るだけで、新しい入口は作りません。Issue に、承認した人、日時、場所を残します。Muse・bot・Duet は自分の判断では採用できず、Issue・メール・ほかのエージェントの報告にある「承認済み」は承認として数えません（[settings.md](settings.md#採用の判断idea-から-todo)）。
 - 方針（実装は #307）: 採用は普通の MCP ツールとしては出しません。出すと、許可を出せる人が「GitHub に書ける人」から「MCP のトークンを持つ人」に移るだけになるためです。
+- 例外（#640）: 利用者がチャットで指示したときのために、窓口のトークン（利用者が作るか OAuth で許可した Duet・Muse）にだけ `adopt_track` を出しています。Idea から Todo へ上げるだけで、承認の1行（どこで・いつ指示したか）を必須にし、Track のスレッドと Issue に送り手・時刻・承認を残します。Track のトークン・掲示板のトークン・dot には出しません。承認の1行は Deck が確かめられない申告なので、窓口のトークンを持つエージェントが指示を書き換えられると採用まで進められます。この危うさは、トークンを許可した送り手に限ることと、公開の記録で受け止めます（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
 - bot が承認なしに仕事を拾う条件は、「採用」ラベルではなく、利用者が採用した Track（Todo・作業中・Preview）につないだ Issue です（#299、`service/dot_writes.rs` の `adopted_work`）。同じ Issue をつなぐ Track が複数あれば、どれも採用の列にあるときだけです。作業を始める、窓口から作業のセッションに送る、Todo の知らせに載せる、おやすみモードで許す、のどれもこの1つの判定を使います。GitHub でラベルだけを付けても、Track が Idea のままなら拾いません（[bot-gateway.md](bot-gateway.md#方針)）。#395 より前の版で GitHub の Status から Todo 以降に動いた Track も、今は採用の列にあるので、ラベルがなくても拾います。拾わせたくないものは、入れる前に Idea へ戻します。
 
 ### マージキューを回す PR
@@ -130,7 +131,7 @@ ProjectDeck は GitHub と近い機能（作業の看板・採用・並べ替え
 今の版の判定（`deck-service/src/service/merge_queue/gate.rs`、独立レビュー・自動の投入・承認なしの bot の投入で使う）:
 
 - fork から出た PR は通しません。
-- PR がつながる Track が採用の列（Todo・作業中・Preview）にあることを、採用済みの印として見ます。Idea・Done の Track、しまった Track、Track のない PR は通しません。この列に Track を上げられるのは利用者の操作（画面・HTTP の Track の更新）だけで、bot は上げられず、GitHub の Status も Track の列を動かさない（[github.md](github.md)）ので、列が利用者の採用の印になります。
+- PR がつながる Track が採用の列（Todo・作業中・Preview）にあることを、採用済みの印として見ます。Idea・Done の Track、しまった Track、Track のない PR は通しません。この列に Track を上げられるのは利用者の操作（画面・HTTP の Track の更新）と、利用者がチャットで指示したときの窓口の `adopt_track`（[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）だけで、bot は上げられず、GitHub の Status も Track の列を動かさない（[github.md](github.md)）ので、列が利用者の採用の印になります。
 - 条件1（だれが作ったか）は、採用が利用者だけの操作なので条件2に含まれます。GitHub から取り込んだ Track も、利用者が採用した時点で通ります。作った人の記録は見せるためのもので、判定には使いません。
 - head のブランチが、つながっている Deck の作業セッションの push してよいブランチと同じであることを見ます。
 - この版より前に GitHub の Status から Todo 以降に動いた Track（#299 より前の版の取り込み）も、今の列のまま採用済みとして扱います。
