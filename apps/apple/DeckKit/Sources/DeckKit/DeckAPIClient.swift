@@ -336,6 +336,16 @@ public struct DeckAPIClient: Sendable {
         try await post(.setDeviceAvailable, params: ["device": id], body: SetDeviceAvailableRequest(available: available))
     }
 
+    /// Idea の列の Track を保留か見送りにする（#163）。保留は日付まで寝かせ、見送りは Issue に理由と
+    /// 「見送り」ラベルを付けて Track をしまう。Idea の列にない Track は `Conflict` で断られる。
+    public func triageTrack(
+        _ track: TrackId, decision: TriageDecision, idempotencyKey: IdempotencyKey = newIdempotencyKey()
+    ) async throws -> Track {
+        try await post(
+            .triageTrack, params: ["track": track],
+            body: TriageTrackRequest(decision: decision, idempotency_key: idempotencyKey))
+    }
+
     /// PR をマージキューに入れる。入れると、順番が来て CI が通ったら merge し、本番にも入れる。
     public func enqueuePr(
         project: ProjectId, pr: GitHubItem, idempotencyKey: IdempotencyKey = newIdempotencyKey()
