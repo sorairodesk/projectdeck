@@ -86,10 +86,22 @@ pub fn start() {
     let embedded = web_sys::window()
         .and_then(|w| w.location().search().ok())
         .is_some_and(|search| deck_pick::quote::is_embedded(&search));
-    if embedded && let Err(error) = deck_pick::embed::start() {
-        web_sys::console::error_1(&error);
+    if embedded {
+        // 選んだ要素を送る側の部品は、右の欄に開いたときにしか要らないので、WASM を分けるビルドでは
+        // 別の WASM から読む（#520）。
+        wasm_bindgen_futures::spawn_local(async {
+            if let Err(error) = embed_start().await {
+                web_sys::console::error_1(&error);
+            }
+        });
     }
     let shared = sync::Shared::new();
     sync::start(shared);
     leptos::mount::mount_to_body(move || leptos::view! { <view::Root shared=shared /> });
+}
+
+#[cfg(target_arch = "wasm32")]
+#[cfg_attr(feature = "split", leptos::prelude::lazy)]
+async fn embed_start() -> Result<(), wasm_bindgen::JsValue> {
+    deck_pick::embed::start()
 }
