@@ -42,6 +42,20 @@ final class DeckStateTests: XCTestCase {
         XCTAssertEqual(state.snapshot.sources, state.sources)
     }
 
+    // deck-api の `TrackCard::apply_update` と同じく、Track を差し替えても計算した欄は次の取得まで残す（#470）。
+    func testTrackUpdatedKeepsComputedFields() throws {
+        var state = DeckState(try snapshot())
+        guard let old = state.tracks.first(where: { $0.moved_at != nil && $0.lane_lock != nil })
+        else { return XCTFail("見本に moved_at と lane_lock のあるカードがない") }
+        state.apply(IncomingEnvelope(rev: 2000, at: date("2026-12-01T09:40:00Z"), event: .known(.trackUpdated(old.track))))
+
+        let card = try XCTUnwrap(state.tracks.first { $0.track.id == old.track.id })
+        XCTAssertEqual(card.moved_at, old.moved_at)
+        XCTAssertEqual(card.lane_lock, old.lane_lock)
+        XCTAssertEqual(card.sessions, old.sessions)
+        XCTAssertEqual(card.display, old.display)
+    }
+
     func testDisplayFreshness() throws {
         var state = DeckState(try snapshot())
         let session = state.sessions[0]
