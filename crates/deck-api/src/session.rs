@@ -253,6 +253,30 @@ pub struct LaunchStamp {
     pub settings_hash: String,
     /// この設定で起動した時刻。
     pub at: Timestamp,
+    /// モデルを決めた層（#613）。前の版で起動した記録と、作業・fork 以外の起動（dot・スレッドの
+    /// 会話など）は持たない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<ModelSource>,
+}
+
+/// 起動のモデルを決めた層。上から順に見て、最初に決まっていた層。振り分けの提案（#247 の④・⑤）は、
+/// 手で決めた層（`request`・`track`・`project`・`parent`）を上書きしない。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// 起動の要求か、そのセッションに保存した設定。
+    Request,
+    /// 紐づけた Track のモデル。
+    Track,
+    /// 企画の設定。
+    Project,
+    /// fork した元のセッションのモデル。
+    Parent,
+    /// 企画が選んだハーネスの `work_model`。
+    Harness,
+    /// 役割の既定。
+    RoleDefault,
 }
 
 /// 作業セッションの起動に渡した AI の構成（skill のプラグインを置いた別リポジトリ、設定の

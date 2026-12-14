@@ -330,15 +330,23 @@ async fn a_track_chooses_the_model_of_its_work() {
     let started = |request: StartSessionRequest| {
         let h = &h;
         async move {
-            read::<SessionResponse>(h.post("/v2/sessions", &request).await).await;
-            launched(h).0
+            let response: SessionResponse = read(h.post("/v2/sessions", &request).await).await;
+            // 起動の記録に、モデルを決めた層も残る（#613）。
+            let source = response
+                .launches
+                .last()
+                .and_then(|stamp| stamp.model_source);
+            (launched(h).0, source)
         }
     };
 
     // 省けば今までどおり（企画の設定、なければ既定）。作業用のセッションは同時に4件までなので、
     // 起動は4回にする。
     h.set(project_target(), Some("opus"), None, "p1").await;
-    assert_eq!(started(start(None, "s1")).await.as_deref(), Some("opus"));
+    assert_eq!(
+        started(start(None, "s1")).await,
+        (Some("opus".into()), Some(ModelSource::Project))
+    );
 
     // Track のモデルは企画の設定より先。始める要求のモデルが一番先。
     let choose = UpdateTrackRequest {
@@ -351,10 +359,13 @@ async fn a_track_chooses_the_model_of_its_work() {
     };
     let chosen: Track = read(h.post(&path, &choose).await).await;
     assert_eq!(chosen.model.as_deref(), Some("haiku"));
-    assert_eq!(started(start(None, "s2")).await.as_deref(), Some("haiku"));
     assert_eq!(
-        started(start(Some("fable"), "s3")).await.as_deref(),
-        Some("fable")
+        started(start(None, "s2")).await,
+        (Some("haiku".into()), Some(ModelSource::Track))
+    );
+    assert_eq!(
+        started(start(Some("fable"), "s3")).await,
+        (Some("fable".into()), Some(ModelSource::Request))
     );
 
     // 外すと継承に戻る。両方の指定と、渡せない値は断る。
@@ -364,14 +375,20 @@ async fn a_track_chooses_the_model_of_its_work() {
     };
     let cleared: Track = read(h.post(&path, &clear).await).await;
     assert_eq!(cleared.model, None);
-    assert_eq!(started(start(None, "s4")).await.as_deref(), Some("opus"));
+    assert_eq!(
+        started(start(None, "s4")).await,
+        (Some("opus".into()), Some(ModelSource::Project))
+    );
     // 会話用のセッションは Track のモデルを使わない。
     let _: Track = read(h.post(&path, &choose_again()).await).await;
     let chat = StartSessionRequest {
         role: SessionRole::Chat,
         ..start(None, "s5")
     };
-    assert_eq!(started(chat).await.as_deref(), Some("opus"));
+    assert_eq!(
+        started(chat).await,
+        (Some("opus".into()), Some(ModelSource::Project))
+    );
     let both = UpdateTrackRequest {
         model: Some("haiku".into()),
         clear_model: true,

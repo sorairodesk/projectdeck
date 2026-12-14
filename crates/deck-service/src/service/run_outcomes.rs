@@ -27,7 +27,8 @@
 //! - 実行役は、最後の起動の記録（#225 の②、`session_launches`）の実行役・モデル・effort・権限の
 //!   モード・設定のハッシュ。起動の記録がない古いセッションは、セッションのモデルと effort だけ。
 //!   ハーネスは、起動に使った AI の構成（`agent_config_uses`）の名前ごとの最後の commit。モデルを
-//!   決めた層（起動の要求・Track・企画・ハーネス・役割の既定）は、まだどこにも残していないので書かない。
+//!   決めた層（`model_source`。起動の要求・Track・企画・fork の元・ハーネス・役割の既定、#613）は、
+//!   最後の起動の記録から。層を残す前に起動した記録は持たない。
 //! - 費用・ターン数・時間は、そのセッションのターンの終わり（`TurnFinished`）の、セッションの初めからの
 //!   累計。同じ Track がもう一度決着したら、同じ（Track, セッション）の新しい行が前の行に代わる
 //!   （集計は新しい方だけを使う）。2つ以上の Track に紐づくセッションは、どの Track の行にも全額が
@@ -148,6 +149,9 @@ pub(crate) struct RunRecord {
     pub permission_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_hash: Option<String>,
+    /// モデルを決めた層（最後の起動の記録から。層を残す前の記録は持たない）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_source: Option<ModelSource>,
     /// 起動の記録の数（設定を変えて起こし直した回数 + 1）。
     #[serde(default)]
     pub launches: u32,
@@ -666,6 +670,7 @@ fn settle_lines(
                     |s| s.permission_mode.clone(),
                 ),
                 settings_hash: last.map(|s| s.settings_hash.clone()),
+                model_source: last.and_then(|s| s.model_source),
                 launches: u32::try_from(stamps.len()).unwrap_or(u32::MAX),
                 harness: harness_of(store.agent_config_uses(&session.id).unwrap_or_default()),
                 cost_micro_usd: turns.cost_micro_usd,
@@ -1072,6 +1077,7 @@ mod tests {
                 effort: None,
                 permission_mode: None,
                 settings_hash: Some("0123".into()),
+                model_source: Some(ModelSource::Track),
                 launches: 1,
                 harness: vec![],
                 cost_micro_usd: 10,

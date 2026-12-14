@@ -15,7 +15,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 /// 版 n の保存先を作るまでの SQL。添字 i が版 i から版 i+1 への移行。**公開した版の SQL は書き換えない。**
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -866,6 +866,12 @@ const V36: &str = "
 ALTER TABLE attention ADD COLUMN reversibility TEXT;
 ALTER TABLE attention ADD COLUMN reversal_how TEXT;
 ALTER TABLE attention ADD COLUMN reversal_until INTEGER;
+";
+
+/// #613: 起動のモデルを決めた層（`deck_api::ModelSource`）。NULL を許す列を足すだけで、前の版は知らずに
+/// 無視し、前の版の記録は層なし（NULL）になる。
+const V37: &str = "
+ALTER TABLE session_launches ADD COLUMN model_source TEXT;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

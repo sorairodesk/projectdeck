@@ -193,6 +193,8 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
     assert_eq!(first.model, last_start(&h).model);
     assert_eq!(first.settings_hash.len(), 16);
     assert_eq!(first.at, at(T0));
+    // 要求にも Track にも企画にもモデルがなければ、役割の既定で決まった（#613）。
+    assert_eq!(first.model_source, Some(ModelSource::RoleDefault));
 
     let mut round = 0;
     let mut revive = async || {
@@ -223,6 +225,8 @@ async fn launches_are_stamped_and_appended_only_when_the_settings_change() {
     assert_eq!(last_start(&h).model.as_deref(), Some("claude-resolved-1"));
     assert_eq!(pinned.len(), 2, "{pinned:?}");
     assert_eq!(pinned[1].model.as_deref(), Some("claude-resolved-1"));
+    // 起こし直しは前の実行のモデルの続きなので、決めた層を引き継ぐ。
+    assert_eq!(pinned[1].model_source, Some(ModelSource::RoleDefault));
     // 同じ設定で起こし直しても、記録は増えない。
     let same = revive().await;
     assert_eq!(same, pinned);
