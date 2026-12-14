@@ -104,6 +104,7 @@ final class ConformanceTests: XCTestCase {
         case "attachment_ref": try roundTrip(AttachmentRef.self, name)
         case "attachment_upload_query": try roundTrip(AttachmentUploadQuery.self, name)
         case "attention_stats": try roundTrip(AttentionStats.self, name)
+        case "reversal_plan_windowed": try roundTrip(ReversalPlan.self, name)
         case "create_ui_note_issue_request": try roundTrip(CreateUiNoteIssueRequest.self, name)
         case "ui_note_with_issue": try roundTrip(UiNote.self, name)
         case "host_capacity_list": try roundTrip(HostCapacityList.self, name)
