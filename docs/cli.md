@@ -87,7 +87,7 @@ Idea から Todo への採用は人が決めるので、ここでは残すとこ
 deck-cli weekly [--days 7] [--project <企画のID>]  # 日数は既定 7、上限 31
 ```
 
-`GET /v2/weekly-review` を、画面と同じ節（決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用）で出します。時刻はこの機械の時間帯です。1つの節は 20 行までで、残りは数だけ出します（全部は `--json`）。
+`GET /v2/weekly-review` を、画面と同じ節（決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用）と、Track ごとの時間の使い方（列にいた時間と判断待ちが開いていた時間、#254。画面にはまだ出ない）で出します。時刻はこの機械の時間帯です。1つの節は 20 行までで、残りは数だけ出します（全部は `--json`）。
 
 ## 費用の台帳（cost）
 
@@ -187,7 +187,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `idea add`・`idea show` | `Idea`（`schema/api/Idea.schema.json`） | `id`・`text`・`state`・`target`・`issue`・`draft` |
 | `idea list` | `Idea` の配列 | 同上 |
 | `search` | `{ "tracks": [TrackCard], "ideas": [Idea], "attention": [AttentionItem] }` | 見つかったものだけ |
-| `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost` |
+| `weekly` | `WeeklyReview` | `since`・`until`・`decisions`・`pending`・`tracks_done`・`tracks_stalled`・`incidents`・`cost`・`time_use` |
 | `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |

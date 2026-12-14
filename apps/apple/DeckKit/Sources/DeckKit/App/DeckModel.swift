@@ -344,6 +344,16 @@ public final class DeckModel {
         return detail ?? workDetailCache[work]
     }
 
+    /// 作業の詳細の「費用（直近7日）」の1行（#229 の③）。費用の台帳の、この Track の行から作る。
+    /// 読めなければ理由を返す（判断待ちの通知には出さない）。
+    public func trackCostLine(_ track: TrackId) async -> String {
+        do {
+            return CostPresentation.trackCostLine(try await client.costLedger(), track: track)
+        } catch {
+            return "費用の台帳を取得できません：\(Self.describe(error))"
+        }
+    }
+
     public func fetchCoordinatorList() async -> [Coordinator]? {
         var result: [Coordinator]?
         await perform {
