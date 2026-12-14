@@ -72,7 +72,7 @@ pub fn MeasurementChip(target: MeasurementTarget) -> impl IntoView {
         let attached = index.and_then(|index| index.get(&target))?;
         let title = m::summary_lines(&attached.contract).join("\n");
         Some(
-            view! { <span class="chip" data-ui="measurement-chip" title=title>"計測の契約"</span> },
+            view! { <span class="chip" data-ui="measurement-chip" data-detail="more" title=title>"計測の契約"</span> },
         )
     }
 }
