@@ -40,8 +40,14 @@ public final class DeckModel {
     @ObservationIgnored private var messageTags: [SessionId: String] = [:]
     /// dot のセッション ID から coordinator ID への対応。ConversationView が送信経路を選ぶために使う。
     public private(set) var coordinatorSessions: [SessionId: CoordinatorId] = [:]
-    /// このアプリを開いてから閉じた判断待ち。新しい順。
+    /// 閉じた判断待ち。新しい順。このアプリで閉じたものと、サービスから読んだもの（`loadResolved`）。
     public private(set) var resolved: [AttentionItem] = []
+    /// 「この組から外す」で、似た判断待ちの候補から外したもの（#711）。この端末の、アプリを開いているあいだだけ。
+    public private(set) var mergeExcluded: Set<AttentionId> = []
+    /// 「似た N 件にも同じ答えを送る」を入れた判断待ち（#711）。既定は切。
+    public private(set) var mergeForwardOn: Set<AttentionId> = []
+    /// 最後に似た判断待ちへまとめて送った結果（#711）。利用者が閉じるまで出す。
+    public private(set) var forwardReport: AttentionMerge.ForwardReport?
     /// 企画のアイコン画像のキャッシュ。
     public private(set) var projectIcons: [ProjectId: Data] = [:]
     /// つながらずに送れていない判断待ちへの答え（#219②）。待った順。この端末の中だけに残す。
@@ -67,6 +73,10 @@ public final class DeckModel {
     /// 待ち行列を送っている間は `true`。同時に2本流さない（順番が崩れる）。
     @ObservationIgnored private var sendingQueuedAnswers = false
     @ObservationIgnored private let retry: RetryPolicy
+    /// 待ち行列に入れた答えのうち、届いたら似た判断待ちへも送るもの（答えた判断待ちと送る相手）。
+    @ObservationIgnored private var pendingForwards: [AttentionId: (item: AttentionItem, targets: [AttentionItem])] = [:]
+    /// 閉じた判断待ちをサービスから最後に読んだ時刻。読みすぎないようにする。
+    @ObservationIgnored private var resolvedLoadedAt: Date?
     /// 同じ操作のやり直しで同じ鍵を使い、二重に処理されないようにする。
     @ObservationIgnored private var pendingKeys: [String: IdempotencyKey] = [:]
     /// 保存のデバウンス用 Task。最後の変更から2秒後に1回だけ書き込む。
@@ -568,9 +578,12 @@ public final class DeckModel {
     public func answer(_ item: AttentionItem, with answer: AttentionAnswer) async -> Bool {
         let operation = "answer \(item.id) \(String(describing: answer))"
         let key = self.key(for: operation)
+        // 似た判断待ちへも送る相手は、答える前の顔ぶれで決める（答えると組から消えるため、#711）。
+        let targets = mergeForwardOn.contains(item.id) ? mergeNote(for: item)?.sendable ?? [] : []
         if !answerQueue.isEmpty {
             pendingKeys[operation] = nil
             queueAnswer(item, answer: answer, key: key)
+            holdForward(item, targets: targets)
             await sendQueuedAnswers()
             return true
         }
@@ -580,6 +593,8 @@ public final class DeckModel {
             rollbackRefused.remove(item.id)
             remember(updated)
             pendingKeys[operation] = nil
+            mergeForwardOn.remove(item.id)
+            await forward(from: item, answer: answer, to: targets)
             return true
         } catch is CancellationError {
             return false
@@ -587,6 +602,7 @@ public final class DeckModel {
             // 届いたかもしれないので、同じ鍵で送り直す。
             pendingKeys[operation] = nil
             queueAnswer(item, answer: answer, key: key)
+            holdForward(item, targets: targets)
             return true
         } catch let error where RollbackGate.needsRollback(error) {
             // 断りの文ではなく、選べない理由と取り下げて聞き直す道を答えの欄に出す（#668）。
@@ -623,14 +639,20 @@ public final class DeckModel {
             switch outcome {
             case .delivered:
                 answerQueue.remove(next.attention, key: next.key)
+                mergeForwardOn.remove(next.attention)
+                if let pending = pendingForwards.removeValue(forKey: next.attention) {
+                    await forward(from: pending.item, answer: next.answer, to: pending.targets)
+                }
             case .retryLater:
                 return false
             case .rollbackNeeded:
                 // 判断待ちは開いたまま。届かなかった知らせではなく、直接答えたときと同じ表示にする（#668）。
                 answerQueue.remove(next.attention, key: next.key)
                 rollbackRefused.insert(next.attention)
+                pendingForwards[next.attention] = nil
             case .rejected(let reason):
                 answerQueue.remove(next.attention, key: next.key)
+                pendingForwards[next.attention] = nil
                 undeliveredAnswers.removeAll { $0.attention == next.attention }
                 undeliveredAnswers.insert(
                     UndeliveredAnswer(attention: next.attention, title: next.title, label: next.label, reason: reason),
@@ -644,6 +666,91 @@ public final class DeckModel {
     /// 選択肢で答えても進められない判断待ちか（#668）。答える前から分かるときと、選んで断られたとき。
     public func choicesBlocked(_ item: AttentionItem) -> Bool {
         RollbackGate.refusesChoice(item) || rollbackRefused.contains(item.id)
+    }
+
+    /// 似た判断待ちの候補（#711）。今開いているもののうち、外していないものの中だけで探す。
+    public var mergeGroups: [AttentionMerge.Group] {
+        AttentionMerge.groups((state?.attention ?? []).filter { !mergeExcluded.contains($0.id) })
+    }
+
+    /// `item` が候補の組に入っていれば、組のほかの判断待ちを、同じ答えを送れるものと送れないものに分ける。
+    public func mergeNote(for item: AttentionItem) -> AttentionMerge.Note? {
+        guard let group = AttentionMerge.group(of: item.id, in: mergeGroups) else { return nil }
+        let others = group.others(item.id).compactMap { id in state?.attention.first { $0.id == id } }
+        return AttentionMerge.Note(item: item, reason: group.reason, others: others)
+    }
+
+    /// 似た判断待ちの候補から外す。この端末の、アプリを開いているあいだだけ覚える（サービスには送らない）。
+    public func excludeFromMerge(_ id: AttentionId) {
+        mergeExcluded.insert(id)
+    }
+
+    /// 「似た N 件にも同じ答えを送る」を入れる・切る。
+    public func setMergeForward(_ id: AttentionId, on: Bool) {
+        if on {
+            mergeForwardOn.insert(id)
+        } else {
+            mergeForwardOn.remove(id)
+        }
+    }
+
+    /// まとめて送った結果の知らせを閉じる。
+    public func dismissForwardReport() {
+        forwardReport = nil
+    }
+
+    /// 閉じた判断待ちをサービスから読み、このアプリで閉じたものと合わせる。読めなければ今のまま（知らせない）。
+    /// 1分以内に読んでいれば読まない。
+    public func loadResolved(now: Date = Date()) async {
+        if let at = resolvedLoadedAt, now.timeIntervalSince(at) < 60 {
+            return
+        }
+        guard let list = try? await client.resolvedAttention() else { return }
+        resolvedLoadedAt = now
+        var merged = resolved
+        for item in list.items where !merged.contains(where: { $0.id == item.id }) {
+            merged.append(item)
+        }
+        resolved = merged.sorted { ($0.resolved_at ?? .distantPast) > ($1.resolved_at ?? .distantPast) }
+    }
+
+    /// 待ち行列に入れた答えが届いたときに、似た判断待ちへも送るよう覚える。
+    private func holdForward(_ item: AttentionItem, targets: [AttentionItem]) {
+        mergeForwardOn.remove(item.id)
+        if !targets.isEmpty {
+            pendingForwards[item.id] = (item, targets)
+        }
+    }
+
+    /// 答えた判断待ち `item` と同じ答えを、`targets` へ1件ずつ送る。送れなかったものは開いたまま残し、
+    /// 何件送れて何件送れなかったかを `forwardReport` に出す（Web の `forward.rs` と同じ）。
+    private func forward(from item: AttentionItem, answer: AttentionAnswer, to targets: [AttentionItem]) async {
+        guard !targets.isEmpty else { return }
+        var report = AttentionMerge.ForwardReport()
+        for target in targets {
+            let title = AttentionMerge.plainLine(AttentionMerge.title(target), max: 40)
+            // 送るまでにほかで答えられていれば、送らない。
+            guard state?.attention.contains(where: { $0.id == target.id }) ?? false else {
+                report.skipped.append(.init(title: title, reason: "もう閉じている"))
+                continue
+            }
+            switch AttentionMerge.forwarded(from: item, answer: answer, to: target) {
+            case .failure(let refusal):
+                report.skipped.append(.init(title: title, reason: refusal.reason))
+            case .success(let forwarded):
+                do {
+                    let updated = try await client.answer(
+                        target.id,
+                        AnswerRequest(answer: forwarded, idempotency_key: DeckAPIClient.newIdempotencyKey()))
+                    state?.removeAttention(target.id)
+                    remember(updated)
+                    report.sent += 1
+                } catch {
+                    report.failed.append(.init(title: title, reason: Self.describe(error)))
+                }
+            }
+        }
+        forwardReport = report
     }
 
     /// 届かなかった答えの知らせを消す。
