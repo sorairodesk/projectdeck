@@ -70,6 +70,7 @@ pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for
 mod export;
 mod fix_loop;
 mod ideas;
+mod lane_drift;
 mod mcp_servers;
 mod merge_queue;
 mod moved;
@@ -224,6 +225,8 @@ pub struct Service {
     left_tracks: Mutex<BTreeSet<TrackId>>,
     /// 並列の作業のぶつかりの見張りの覚え（`overlap_watch.rs`）。見張りだけが取る。
     overlap_watch: Mutex<overlap_watch::OverlapWatch>,
+    /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
+    lane_drift: Mutex<lane_drift::LaneDrift>,
     /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
     calibration: Mutex<calibration::Calibration>,
     pub(crate) inner: Mutex<Inner>,
@@ -752,6 +755,7 @@ impl Service {
             )),
             left_tracks: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
+            lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
             calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {

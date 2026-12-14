@@ -15,6 +15,7 @@ mod export;
 mod gateway;
 mod harness;
 mod ideas;
+mod lane_drift;
 mod limits;
 mod mcp_usage;
 mod measurement;
