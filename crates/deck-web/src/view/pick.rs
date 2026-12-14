@@ -1,11 +1,15 @@
-//! 「要素を選ぶ」ボタンと、選ぶ部品（`deck-pick`）を取り付ける場所。
+//! 右上の「要素を選ぶ」ボタン（照準の記号）と、前の UI pick の部品（`deck-pick`）を取り付ける場所。
 //!
-//! 帯・枠・指示の欄は `deck-pick` が shadow DOM の中に描く。ここは取り付けと、上の帯のボタンだけを持つ。
-//! 選ぶ部品は起動に要らないので、WASM を分けるビルドでは別の WASM に置き、最初の画面を出したあとに
-//! 読んで取り付ける（#520）。取り付けるまではボタンが出ない（使えるかどうかがまだ分からないため）。
+//! 照準のボタンは、会話の右に画面の欄を開いて要素を選び、bot との会話の入力欄に引用する UI pick
+//! （[`crate::view::ui_pick`]、#391 の形）の入口にする（#639）。押すと、いま見ている画面を欄に開いた
+//! 状態で企画の bot の画面へ移り、そのまま選び始める。入口はここ1つにし、bot の欄の「画面を開く」は外した。
+//!
+//! 前の UI pick（その場で選んで指示の欄から送る形）は、`deck-pick` が shadow DOM の中に描く。
+//! ボタンからは入らず、Alt+Shift+P だけで出入りする。WASM を分けるビルドでは別の WASM に置き、
+//! 最初の画面を出したあとに読んで取り付ける（#520）。
 
 use deck_api::ProjectId;
-use deck_pick::{Options, Picker, Status};
+use deck_pick::{Options, Picker};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::JsValue;
@@ -13,19 +17,35 @@ use wasm_bindgen::JsValue;
 use crate::route::{self, Page};
 use crate::sync::Shared;
 
-/// ボタンと取り付け先で共有する状態。
+/// ボタンと取り付け先、bot の画面で共有する状態。
 #[derive(Clone, Copy)]
 pub struct Pick {
-    status: RwSignal<Status>,
     picker: StoredValue<Option<Picker>, LocalStorage>,
+    /// いま見ている画面の企画。企画の画面にいるときだけ照準のボタンを出す。
+    project: RwSignal<Option<ProjectId>>,
+    /// 照準のボタンからの頼み：欄に最初に開く画面（`#/projects/p1` など）。bot の画面が受け取って消す。
+    request: RwSignal<Option<String>>,
+    /// 欄で要素を選んでいるか。照準のボタンの押した状態にも使う。
+    pub picking: RwSignal<bool>,
 }
 
 impl Pick {
     pub fn new() -> Self {
         Self {
-            status: RwSignal::new(Status::default()),
             picker: StoredValue::new_local(None),
+            project: RwSignal::new(None),
+            request: RwSignal::new(None),
+            picking: RwSignal::new(false),
         }
+    }
+
+    /// 照準のボタンからの頼みを受け取る（1回で消える）。bot の画面が見張る。
+    pub fn take_request(self) -> Option<String> {
+        let request = self.request.get();
+        if request.is_some() {
+            self.request.set(None);
+        }
+        request
     }
 
     /// mod の設定を変えたあとに呼ぶ。画面を移らなくても、上の帯のボタンが出たり消えたりする。
@@ -41,15 +61,6 @@ async fn picker_mount(options: Options) -> Result<Picker, JsValue> {
 }
 
 #[cfg_attr(feature = "split", lazy)]
-async fn picker_toggle(pick: Pick) {
-    pick.picker.with_value(|picker| {
-        if let Some(picker) = picker {
-            picker.toggle();
-        }
-    });
-}
-
-#[cfg_attr(feature = "split", lazy)]
 async fn picker_reload(pick: Pick) {
     pick.picker.with_value(|picker| {
         if let Some(picker) = picker {
@@ -58,22 +69,42 @@ async fn picker_reload(pick: Pick) {
     });
 }
 
-/// 上の帯のボタン。この画面で使えるとき（mod が有効な企画の画面）だけ出す。
+/// 上の帯の照準のボタン。企画の画面にいるときだけ出す。
+///
+/// 押すと、いま見ている画面を欄に開いて、その企画の bot の画面へ移り、選び始める。bot の画面で
+/// 選んでいる最中に押すと、選ぶのを終える。
 #[component]
 pub fn PickButton(pick: Pick) -> impl IntoView {
-    let available = Memo::new(move |_| pick.status.get().available);
-    let picking = Memo::new(move |_| pick.status.get().picking);
-    let toggle = move |_| spawn_local(picker_toggle(pick));
+    let on = move |_| {
+        if pick.picking.get_untracked() {
+            pick.picking.set(false);
+            return;
+        }
+        let Some(project) = pick.project.get_untracked() else {
+            return;
+        };
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        let here = window.location().hash().unwrap_or_default();
+        let dot = route::dot_href(&project);
+        pick.request
+            .set(Some(crate::ui_pick::pane_start(&here, &dot, &project)));
+        if here != dot && window.location().set_hash(&dot).is_err() {
+            pick.request.set(None);
+        }
+    };
     view! {
-        <Show when=move || available.get()>
+        <Show when=move || pick.project.with(Option::is_some)>
             <button
                 type="button"
                 class="up-pick-btn"
-                class:on=move || picking.get()
-                aria-pressed=move || picking.get().to_string()
-                title="画面の要素を選んで指示を出す（Alt+Shift+P）"
+                class:on=move || pick.picking.get()
+                aria-pressed=move || pick.picking.get().to_string()
+                title="画面の要素を選んで、bot との会話に引用する"
                 data-pick-ignore=""
-                on:click=toggle
+                data-ui="quote-start"
+                on:click=on
             >
                 <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true">
                     <circle cx="10" cy="10" r="6.5" />
@@ -88,6 +119,11 @@ pub fn PickButton(pick: Pick) -> impl IntoView {
 /// 上の帯のすぐ下に置く空の要素。最初に描いたときに、選ぶ部品を取り付ける。
 #[component]
 pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoView {
+    // 照準のボタンを出すかを、いま見ている画面の企画で決める。
+    Effect::new(move |_| {
+        let project = page.with(|page| page.project().cloned());
+        pick.project.set(project);
+    });
     let host = NodeRef::<leptos::html::Div>::new();
     let mounting = StoredValue::new(false);
     Effect::new(move |_| {
@@ -108,7 +144,8 @@ pub fn PickHost(shared: Shared, page: RwSignal<Page>, pick: Pick) -> impl IntoVi
             // 企画の dot の画面。会話もここに入る。
             dot_href: Box::new(route::dot_href),
             session_href: Box::new(route::session_href),
-            on_status: Box::new(move |status| pick.status.set(status)),
+            // 前の UI pick はボタンを持たない（Alt+Shift+P だけ）ので、状態は使わない。
+            on_status: Box::new(|_| ()),
         };
         spawn_local(async move {
             match picker_mount(options).await {
