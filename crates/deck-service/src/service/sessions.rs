@@ -716,6 +716,11 @@ impl Service {
         .into_iter()
         .find_map(|(model, source)| model.map(|model| (model, source)))
         .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+        // 予算の決まり（#223）。新しく始める作業セッションだけを下げるか止める。
+        let model = match self.budget_gate(role, &targets, model, source)? {
+            super::budget_policy::Gate::Start(model) => model,
+            super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+        };
         spec.model = Some(model);
         spec.effort = own
             .effort
@@ -790,6 +795,11 @@ impl Service {
             .into_iter()
             .find_map(|(model, source)| model.map(|model| (model, source)))
             .unwrap_or_else(|| (self.models.for_role(role).into(), ModelSource::RoleDefault));
+            // 予算の決まり（#223）。fork の元から引き継いだモデルは下げずに知らせるだけ。
+            let model = match self.budget_gate(role, &targets, model, source)? {
+                super::budget_policy::Gate::Start(model) => model,
+                super::budget_policy::Gate::Refuse(reason) => return Err(conflict(reason)),
+            };
             spec.model = Some(model);
             spec.effort = own
                 .effort

@@ -111,6 +111,9 @@ impl Service {
         if !duplicate && super::harness::is_harness_unreadable_ask(id) {
             self.deliver_harness_answer(&item);
         }
+        if !duplicate && super::budget_policy::is_budget_ask(id) {
+            self.deliver_budget_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)
