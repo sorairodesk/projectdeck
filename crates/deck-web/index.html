@@ -14,32 +14,61 @@
 <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
 <link rel="apple-touch-icon" href="./icons/icon-180.png">
 <script>
-  // 配色（#168）。既定はダーク。この端末の設定（その他 › この端末の設定 › 配色、localStorage の
-  // `deck-web.theme`）が "light" ならライト、"system" なら端末の設定（prefers-color-scheme）に合わせる。
-  // deck-ui と同じく、URL の `?theme=light`（`dark`）はこの端末の設定より先に従う。
+  // 見た目の、この端末の設定（配色 #168、高いコントラスト・文字の大きさ・コードのフォント #265）。
+  // 配色の既定はダーク。この端末の設定（その他 › この端末の設定、localStorage の `deck-web.theme`）が
+  // "light" ならライト、"contrast" なら高いコントラスト、"system" なら端末の設定に合わせる
+  // （prefers-contrast: more なら高いコントラスト、そうでなければ prefers-color-scheme）。
+  // deck-ui と同じく、URL の `?theme=light`（`dark`・`contrast`）はこの端末の設定より先に従う。
+  // 文字の大きさ（`deck-web.text-size`）とコードのフォント（`deck-web.code-font`）も、ここで <html> に付ける。
   // 画面（WASM）は設定を書いたあと `deckApplyTheme()` を呼ぶ。配色の欄で選んだら URL の指定はやめ
   // （URL からも消す）、選んだものを当てる。ほかのタブで書き換えたときと、端末の設定が変わったときは、
   // ここで付け直す。値の名前と既定は src/theme.rs と同じにする。
   (() => {
     const key = "deck-web.theme";
+    const sizeKey = "deck-web.text-size";
+    const fontKey = "deck-web.code-font";
     let asked = new URLSearchParams(location.search).get("theme");
     const system = window.matchMedia("(prefers-color-scheme: light)");
+    const more = window.matchMedia("(prefers-contrast: more)");
+    const read = (name) => {
+      try {
+        return localStorage.getItem(name);
+      } catch (_) {
+        return null;
+      }
+    };
+    // 画面の上の帯の色。tokens.css の --surface-center と同じ値にする
+    const bar = { dark: "#1d1d1f", light: "#fafafa", contrast: "#050505" };
     const apply = () => {
       let choice = asked;
-      if (choice !== "light" && choice !== "dark") {
-        try {
-          choice = localStorage.getItem(key);
-        } catch (_) {
-          choice = null;
-        }
+      if (choice !== "light" && choice !== "dark" && choice !== "contrast") {
+        choice = read(key);
       }
-      const light = choice === "light" || (choice === "system" && system.matches);
-      document.documentElement.dataset.theme = light ? "light" : "dark";
-      // 画面の上の帯の色。tokens.css の --surface-center と同じ値にする
-      document.querySelector('meta[name="theme-color"]').content = light ? "#fafafa" : "#1d1d1f";
+      let theme = "dark";
+      if (choice === "light" || choice === "contrast") {
+        theme = choice;
+      } else if (choice === "system") {
+        theme = more.matches ? "contrast" : system.matches ? "light" : "dark";
+      }
+      const root = document.documentElement;
+      root.dataset.theme = theme;
+      document.querySelector('meta[name="theme-color"]').content = bar[theme];
+      // 文字の大きさとコードのフォント。標準のときは付けない
+      const size = read(sizeKey);
+      if (size === "small" || size === "large") {
+        root.dataset.textSize = size;
+      } else {
+        delete root.dataset.textSize;
+      }
+      const font = read(fontKey);
+      if (font === "coding" || font === "japanese") {
+        root.dataset.codeFont = font;
+      } else {
+        delete root.dataset.codeFont;
+      }
     };
     apply();
-    // 画面が呼ぶ関数は、見張りを付ける前に置く（付けるところで止まっても、選んだ配色は当たる）
+    // 画面が呼ぶ関数は、見張りを付ける前に置く（付けるところで止まっても、選んだ見た目は当たる）
     window.deckApplyTheme = () => {
       asked = null;
       try {
@@ -49,18 +78,20 @@
           history.replaceState(history.state, "", url);
         }
       } catch (_) {
-        // URL を書き換えられなくても、選んだ配色は当てる
+        // URL を書き換えられなくても、選んだ見た目は当てる
       }
       apply();
     };
     // 古い Safari（14 より前）の MediaQueryList には addEventListener が無い
-    if (system.addEventListener) {
-      system.addEventListener("change", apply);
-    } else if (system.addListener) {
-      system.addListener(apply);
+    for (const query of [system, more]) {
+      if (query.addEventListener) {
+        query.addEventListener("change", apply);
+      } else if (query.addListener) {
+        query.addListener(apply);
+      }
     }
     window.addEventListener("storage", (event) => {
-      if (event.key === null || event.key === key) {
+      if (event.key === null || event.key === key || event.key === sizeKey || event.key === fontKey) {
         apply();
       }
     });

@@ -111,10 +111,37 @@ extern "C" {
 
 /// 配色の選び方を保存し、画面に当てる。書けなくても画面は動く（当てるのは保存できたときだけ）。
 pub fn store_theme(choice: ThemeChoice) {
+    store_look(theme::STORAGE_KEY, choice.to_stored());
+}
+
+/// この端末の文字の大きさ（#265）。保存が無ければ標準。
+pub fn stored_text_size() -> theme::TextSize {
+    theme::TextSize::from_storage(stored_look(theme::TEXT_SIZE_KEY).as_deref())
+}
+
+/// 文字の大きさを保存し、画面に当てる。
+pub fn store_text_size(size: theme::TextSize) {
+    store_look(theme::TEXT_SIZE_KEY, size.to_stored());
+}
+
+/// この端末のコードのフォント（#265）。保存が無ければ端末の標準。
+pub fn stored_code_font() -> theme::CodeFont {
+    theme::CodeFont::from_storage(stored_look(theme::CODE_FONT_KEY).as_deref())
+}
+
+/// コードのフォントを保存し、画面に当てる。
+pub fn store_code_font(font: theme::CodeFont) {
+    store_look(theme::CODE_FONT_KEY, font.to_stored());
+}
+
+fn stored_look(key: &str) -> Option<String> {
+    storage().and_then(|storage| storage.get_item(key).ok().flatten())
+}
+
+/// 見た目の設定を1つ保存し、index.html のスクリプトで付け直す。
+fn store_look(key: &str, value: &str) {
     if let Some(storage) = storage()
-        && storage
-            .set_item(theme::STORAGE_KEY, choice.to_stored())
-            .is_ok()
+        && storage.set_item(key, value).is_ok()
     {
         let _ = deck_apply_theme();
     }

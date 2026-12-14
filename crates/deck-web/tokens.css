@@ -184,3 +184,74 @@
   --shadow-glass: 0 8px 24px rgb(0 0 0 / 0.1);
   --shadow-highlight: inset 0 1px 0 rgb(255 255 255 / 0.9);
 }
+:root[data-theme="contrast"] {
+  /* 高いコントラスト（#265）。ダークを元に、面を黒に、文字を白に寄せる。文字は WCAG 1.4.6（強化）の
+     7:1 以上（tests/a11y.rs が見る）、境界の線は太くはせずに濃くする。アクセントの使い方はダークと同じ */
+  --surface-rail: #000000;
+  --surface-side: #000000;
+  --surface-center: #050505;
+  --surface-card: #0f0f10;
+  --surface-footer: #0a0a0b;
+  --surface-control: #1a1a1c;
+  --surface-hover: #242427;
+  --ink: #ffffff;
+  --ink-muted: #ececee;
+  --ink-subtle: #d2d2d6;
+  --link: #a9d2ff;
+  --line: rgb(255 255 255 / 0.32);
+  --line-strong: rgb(255 255 255 / 0.55);
+  --accent: #8fc1ff;
+  --accent-ink: #e4f1ff;
+  --accent-fill: rgb(143 193 255 / 0.22);
+  --accent-line: rgb(143 193 255 / 0.85);
+  --info: #9fd0ff;
+  --info-fill: #0b1a2b;
+  --violet: #d8c8ff;
+  --violet-fill: #1a1330;
+  --warn: #ffd885;
+  --warn-fill: #241a05;
+  --warn-line: #e0b453;
+  --ok: #8bffbf;
+  --ok-fill: #062217;
+  --danger: #ffaaa2;
+  --danger-fill: #2a0c10;
+  --idle: #d6cff0;
+  --idle-fill: #151526;
+  --neutral-fill: #141416;
+  --teal: #78ecd0;
+  --orange: #f6c299;
+  --hue-bar-l: 0.78;
+  --hue-bar-c: 0.09;
+  --hue-ink-l: 0.9;
+  --hue-ink-c: 0.06;
+  --hue-tint-alpha: 0.2;
+  --glass-frame: rgb(0 0 0 / 0.94);
+  --glass-sheet: rgb(0 0 0 / 0.96);
+  --shadow-highlight: inset 0 1px 0 rgb(255 255 255 / 0.2);
+}
+:root[data-text-size="small"] {
+  /* 文字の大きさ（#265）。標準より1段小さく。入力欄は iOS が拡大しない 16px のまま */
+  --text-xs: 10px;
+  --text-note: 12px;
+  --text-sm: 12px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --text-xl: 18px;
+}
+:root[data-text-size="large"] {
+  /* 標準より大きく（本文は 15px → 17px） */
+  --text-xs: 12px;
+  --text-note: 15px;
+  --text-sm: 15px;
+  --text-md: 17px;
+  --text-lg: 19px;
+  --text-xl: 22px;
+  --text-input: 17px;
+}
+:root[data-code-font="coding"] {
+  /* コードのフォント（#265）。端末に入っていれば使い、無ければ次の候補、最後は端末の標準の等幅 */
+  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+:root[data-code-font="japanese"] {
+  --font-mono: "BIZ UDGothic", "Osaka-Mono", "Noto Sans Mono CJK JP", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
