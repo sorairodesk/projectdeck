@@ -133,6 +133,24 @@ pub fn AttentionPage(
         })
     });
     let show_resolved = RwSignal::new(false);
+    // 材料不足の集計（#226）。開いている顔ぶれが変わるたびに取り直す。読めなければ出さない。
+    let packets = RwSignal::new(None::<String>);
+    let open_ids = Memo::new(move |_| {
+        entries.with(|e| {
+            e.as_ref()
+                .map(|e| e.iter().map(|e| e.item.id.clone()).collect::<Vec<_>>())
+        })
+    });
+    Effect::new(move |_| {
+        if open_ids.with(Option::is_none) {
+            return;
+        }
+        spawn_local(async move {
+            if let Ok(stats) = client::fetch_attention_stats(utc_offset_secs()).await {
+                packets.try_set(answer::packet_stats_line(&stats.packets));
+            }
+        });
+    });
     let focused = focus.is_some();
     // 通知から開いた1件がもう閉じていれば、そう伝える（スヌーズ中のものは開いている）。
     let focus_closed = {
@@ -193,6 +211,9 @@ pub fn AttentionPage(
                             "回答済み"
                         </button>
                     </div>
+                    {move || packets.get().map(|line| view! {
+                        <p class="weak attention-packets" data-ui="attention-packets">{line}</p>
+                    })}
                     <Show
                         when=move || !show_resolved.get()
                         fallback=move || view! { <ResolvedList shared=shared /> }
