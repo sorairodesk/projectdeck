@@ -5404,6 +5404,32 @@ public struct RestoreCheckpointRequest: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 判断を通したあと、元に戻せるか。
+public enum Reversibility: String, Codable, Sendable, Equatable, Hashable {
+	/// いつでもすぐ戻せる（develop の revert、Track を元の列に戻す、設定を前の値に戻す）。
+	case instant
+	/// 期限までなら戻せる（本番の切り替えの古い版を残している間、取り消しのきく予約など）。
+	case windowed
+	/// 戻せない（外への送信・公開、消すこと、支払い、main への merge のあとの配布など）。
+	case irreversible
+}
+
+/// 判断の戻しやすさと、戻し方・戻せる期限。どの欄も判断を出す側が書く。
+public struct ReversalPlan: Codable, Sendable, Equatable, Hashable {
+	public let reversibility: Reversibility
+	/// 戻し方の手順（1〜2文か、短い箇条書き）。戻せない判断では、通したあとに傷を小さくする手
+	/// （知らせる先、止め方）を書く。`instant` では省いてよい。
+	public let how: String?
+	/// 戻せる期限。`windowed` だけに付ける。
+	public let until: Date?
+
+	public init(reversibility: Reversibility, how: String?, until: Date?) {
+		self.reversibility = reversibility
+		self.how = how
+		self.until = until
+	}
+}
+
 /// `POST /v2/projects/{project}/vault/doc`：書類を保存する。
 /// 
 /// `version` が今の版と違えば上書きせず `conflict`。ただし今の中身が `text` と同じなら（再送）、そのまま
@@ -6667,4 +6693,18 @@ public struct WorkDetailQuery: Codable, Sendable, Equatable, Hashable {
 	public init(detail: Detail?) {
 		self.detail = detail
 	}
+}
+
+/// 戻し方の添え物で欠けている・おかしいもの。
+public enum ReversalGap: String, Codable, Sendable, Equatable, Hashable {
+	/// 期限つき・戻せない判断なのに、戻し方がない（空白だけのものを含む）。
+	case how
+	/// 期限つきで戻せる判断なのに、戻せる期限がない。
+	case until
+	/// 戻せる期限が、判断待ちを出した時刻より前（もう戻せない）。
+	case untilPassed = "until_passed"
+	/// 期限つきでない判断に、戻せる期限が付いている。
+	case untilNotWindowed = "until_not_windowed"
+	/// 戻し方が [`REVERSAL_HOW_MAX_CHARS`] 文字を超える。
+	case howTooLong = "how_too_long"
 }
