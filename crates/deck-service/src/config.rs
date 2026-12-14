@@ -806,6 +806,157 @@ impl ClaudePriceConfig {
     }
 }
 
+/// 別の目のレビュー（#685 の段取り A）の設定のファイル。設定のファイルと同じフォルダに置く。なければ使わない。
+///
+/// [`CLAUDE_PRICES_FILE`] と同じく設定の欄にしないのは、前の版が設定の知らない欄を受け付けないため。別の
+/// ファイルなら、書いたままでも前の版に戻せる。同じ理由で、このファイルの知らない欄は断らずに知らせて読み
+/// 飛ばす（後の版で欄を足しても、この版に戻せるように）。
+pub const SECOND_REVIEW_FILE: &str = "second-review.json";
+
+/// 別の目のレビューを使う区画の既定：マージキュー・秘密の伏字・保存するデータの形。
+pub const DEFAULT_SECOND_REVIEW_LANES: [&str; 3] = ["merge", "redact", "store.schema"];
+/// 別の目のレビューを使うファイルの既定：ハーネス（区画では core に入っているもの、#296）。
+pub const DEFAULT_SECOND_REVIEW_PATHS: [&str; 4] = [
+    "crates/deck-service/src/harness.rs",
+    "crates/deck-service/src/service/harness.rs",
+    "crates/deck-service/src/agent_config.rs",
+    "schema/harness.json",
+];
+/// 1件を待つ時間の既定と範囲（秒）。
+const DEFAULT_SECOND_REVIEW_SECS: u32 = 600;
+const SECOND_REVIEW_SECS: std::ops::RangeInclusive<u32> = 60..=3600;
+
+/// [`SECOND_REVIEW_FILE`] の中身。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct SecondReviewFile {
+    /// Antigravity CLI（`agy`）を2人目のレビュー担当にする。書けば使う。
+    #[serde(default)]
+    pub antigravity: Option<AntigravityReviewConfig>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// `antigravity` の欄。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AntigravityReviewConfig {
+    /// `agy` の場所。省くと `PATH` の `agy`。
+    #[serde(default)]
+    pub program: Option<PathBuf>,
+    /// `--model` に渡すモデル（`agy models` の名前）。省くと agy の既定。
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 使う区画（docs/lanes.md の名前）。差分がこの区画のファイルに触る PR だけを読む。省くと
+    /// [`DEFAULT_SECOND_REVIEW_LANES`]。
+    #[serde(default)]
+    pub lanes: Option<Vec<String>>,
+    /// 区画のほかに、触れば読むファイル（リポジトリの直下から。`/**` で終われば下のすべて）。省くと
+    /// [`DEFAULT_SECOND_REVIEW_PATHS`]。
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// 1件を待つ秒数（60〜3600）。省くと600。
+    #[serde(default)]
+    pub timeout_secs: Option<u32>,
+    /// この版の知らない欄（読み飛ばす）。
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// 読んで確かめた、別の目のレビュー（Antigravity）の設定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecondReviewSettings {
+    pub program: PathBuf,
+    pub model: Option<String>,
+    pub lanes: Vec<String>,
+    pub paths: Vec<String>,
+    pub timeout: Duration,
+    /// 読み飛ばした欄の名前（起動のときに知らせる）。
+    pub ignored: Vec<String>,
+}
+
+impl SecondReviewSettings {
+    /// `path`（リポジトリの直下からの道のり）が [`SecondReviewSettings::paths`] に当たるか。
+    pub fn matches_path(&self, path: &str) -> bool {
+        self.paths
+            .iter()
+            .any(|entry| match entry.strip_suffix("/**") {
+                Some(dir) => path.starts_with(&format!("{dir}/")),
+                None => path == entry,
+            })
+    }
+}
+
+/// 設定のファイル（`config_path`）の隣の [`SECOND_REVIEW_FILE`] を読む。ファイルがないか `antigravity` が
+/// なければ `None`（使わない）。
+pub fn load_second_review(config_path: &Path) -> Result<Option<SecondReviewSettings>, String> {
+    // 設定のファイルの隣（data_dir ではない）。
+    let path = config_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join(SECOND_REVIEW_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    parse_second_review(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// [`SECOND_REVIEW_FILE`] の中身を読んで確かめる。
+pub fn parse_second_review(text: &str) -> Result<Option<SecondReviewSettings>, String> {
+    let file: SecondReviewFile = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut ignored: Vec<String> = file.unknown.into_keys().collect();
+    let Some(agy) = file.antigravity else {
+        return Ok(None);
+    };
+    ignored.extend(
+        agy.unknown
+            .into_keys()
+            .map(|key| format!("antigravity.{key}")),
+    );
+    if let Some(model) = &agy.model {
+        check_model(model)?;
+    }
+    let program = agy.program.unwrap_or_else(|| PathBuf::from("agy"));
+    let program_text = program.to_string_lossy();
+    // 相対の道（`bin/agy` など）は、空の作業フォルダから探すことになり見つからないので、絶対の道か名前だけにする。
+    if program_text.is_empty()
+        || program_text.starts_with('-')
+        || (!program.is_absolute() && program_text.contains('/'))
+    {
+        return Err(format!("antigravity の program が不正: {program_text:?}"));
+    }
+    let list = |given: Option<Vec<String>>, default: &[&str], name: &str| {
+        let list = given.unwrap_or_else(|| default.iter().map(|s| s.to_string()).collect());
+        if list
+            .iter()
+            .any(|item| item.trim().is_empty() || item.trim() != item)
+        {
+            return Err(format!(
+                "antigravity の {name} に空の名前か前後の空白がある"
+            ));
+        }
+        Ok(list)
+    };
+    let lanes = list(agy.lanes, &DEFAULT_SECOND_REVIEW_LANES, "lanes")?;
+    let paths = list(agy.paths, &DEFAULT_SECOND_REVIEW_PATHS, "paths")?;
+    if lanes.is_empty() && paths.is_empty() {
+        return Err("antigravity の lanes と paths が両方空で、読む PR がない".into());
+    }
+    let secs = agy.timeout_secs.unwrap_or(DEFAULT_SECOND_REVIEW_SECS);
+    if !SECOND_REVIEW_SECS.contains(&secs) {
+        return Err("antigravity の timeout_secs は60から3600にする".into());
+    }
+    Ok(Some(SecondReviewSettings {
+        program,
+        model: agy.model,
+        lanes,
+        paths,
+        timeout: Duration::from_secs(u64::from(secs)),
+        ignored,
+    }))
+}
+
 impl MergeQueueSettings {
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or("develop")
@@ -2315,6 +2466,66 @@ mod tests {
         ] {
             let text = SAMPLE.replace("\"host_id\"", &format!("{broken}, \"host_id\""));
             assert!(FileConfig::parse(&text).is_err(), "{broken}");
+        }
+    }
+
+    #[test]
+    fn the_second_review_file_is_optional_and_has_defaults() {
+        assert_eq!(parse_second_review("{}").unwrap(), None);
+        let settings = parse_second_review(r#"{"antigravity": {}}"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(settings.program, PathBuf::from("agy"));
+        assert_eq!(settings.model, None);
+        assert_eq!(settings.lanes, DEFAULT_SECOND_REVIEW_LANES);
+        assert_eq!(settings.paths, DEFAULT_SECOND_REVIEW_PATHS);
+        assert_eq!(settings.timeout, Duration::from_secs(600));
+        assert!(settings.ignored.is_empty());
+        assert!(settings.matches_path("crates/deck-service/src/harness.rs"));
+        assert!(!settings.matches_path("crates/deck-service/src/harness.rs.bak"));
+
+        let dir = std::env::temp_dir().join(format!("deck-second-review-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.json");
+        assert_eq!(
+            load_second_review(&config).unwrap(),
+            None,
+            "ファイルがなければ使わない"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_second_review_file_reads_its_fields_and_skips_unknown_ones() {
+        let settings = parse_second_review(
+            r#"{"antigravity": {"program": "/opt/agy/bin/agy", "model": "gemini-3-pro",
+                "lanes": ["merge"], "paths": ["schema/**"], "timeout_secs": 900, "later": 1},
+               "copilot": {}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(settings.program, PathBuf::from("/opt/agy/bin/agy"));
+        assert_eq!(settings.model.as_deref(), Some("gemini-3-pro"));
+        assert_eq!(settings.lanes, ["merge"]);
+        assert!(settings.matches_path("schema/harness.json"));
+        assert!(!settings.matches_path("schemas/x.json"));
+        assert_eq!(settings.timeout, Duration::from_secs(900));
+        assert_eq!(settings.ignored, ["copilot", "antigravity.later"]);
+    }
+
+    #[test]
+    fn the_second_review_file_refuses_bad_values() {
+        for text in [
+            r#"{"antigravity": {"model": "-x"}}"#,
+            r#"{"antigravity": {"program": "--help"}}"#,
+            r#"{"antigravity": {"program": "bin/agy"}}"#,
+            r#"{"antigravity": {"lanes": [" merge"]}}"#,
+            r#"{"antigravity": {"paths": [""]}}"#,
+            r#"{"antigravity": {"lanes": [], "paths": []}}"#,
+            r#"{"antigravity": {"timeout_secs": 30}}"#,
+            r#"{"antigravity": {"lanes": "merge"}}"#,
+        ] {
+            assert!(parse_second_review(text).is_err(), "{text}");
         }
     }
 }

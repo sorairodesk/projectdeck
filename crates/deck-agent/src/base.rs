@@ -220,6 +220,9 @@ pub enum AgentError {
     Draft(String),
     /// PR のレビューができなかった。理由だけを持つ。
     Review(String),
+    /// 別の目のレビュー（[`crate::AntigravityPrReviewer`]）を、失敗でなく飛ばした（CLI がない、ログインして
+    /// いない、利用の枠が切れた）。理由だけを持つ。呼ぶ側は「別の目のレビューなし（理由）」として残す。
+    ReviewSkipped(String),
     /// 修正して許可した入力を受けられない（断る段階か、見せた入力より上の段階）。権限の確認は開いたまま。
     EditRefused(String),
 }
@@ -239,6 +242,7 @@ impl fmt::Display for AgentError {
             AgentError::Draft(reason)
             | AgentError::Review(reason)
             | AgentError::EditRefused(reason) => f.write_str(reason),
+            AgentError::ReviewSkipped(reason) => write!(f, "レビューを飛ばした（{reason}）"),
         }
     }
 }
