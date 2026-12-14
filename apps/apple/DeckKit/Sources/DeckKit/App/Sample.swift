@@ -46,7 +46,7 @@ public enum Sample {
             merge_queue: mergeQueue(now: now), pr_reviews: nil, said: nil)
     }
 
-    /// 看板のカード。キューに入れられる PR を持つものだけ置く。
+    /// 看板のカード。キューに入れられる PR を持つものと、Muse が提案したもの（#464）を置く。
     public static func tracks(now: Date) -> [TrackCard] {
         let repo = RepoRef(owner: "sample", name: "bike-notes")
         let track = Track(
@@ -63,8 +63,26 @@ public enum Sample {
         return [
             TrackCard(
                 track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
-                pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil)
+                pr: pr(22, .open), sort_key: "0", display: display, lane_lock: nil, sessions: nil),
+            museProposal(now: now),
         ]
+    }
+
+    /// Muse が提案した Track（#464）。看板の作業のカードに「Muse」の札が出る。
+    private static func museProposal(now: Date) -> TrackCard {
+        let repo = RepoRef(owner: "sample", name: "plant-log")
+        let track = Track(
+            id: "t-plant-12", project: "plant-log", title: "水やりの記録を足す", column: .todo, priority: .p2, tags: nil,
+            links: [TrackLink(item: .issue(GitHubItem(repo: repo, number: 12)), origin: .auto)],
+            created_at: now.ago(172800), updated_at: now.ago(7200), archived_at: nil, after: nil, auto_start: nil, lanes: nil,
+            model: nil)
+        let badge = CardBadge(label: "まだ始めていない", tone: .idle)
+        let display = CardDisplay(
+            tags: [], issue: nil, issues: nil, pr: nil, agent: badge, stale_agent: badge, queue: nil,
+            enqueue: nil, order: nil, planned_lanes: nil, lane_overlaps: nil, proposed_by: "Muse", idea: nil)
+        return TrackCard(
+            track: track, activity: nil, freshness: .unobserved, observed_at: nil, moved_at: nil, open_attention: 0,
+            pr: nil, sort_key: "1", display: display, lane_lock: nil, sessions: nil)
     }
 
     /// マージキュー。待っている件、merge したあとの件、止まった件を1つの企画に置く。
