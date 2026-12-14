@@ -46,6 +46,7 @@ mod claude_account;
 mod cloud;
 mod cost_watch;
 mod costs;
+mod model_suggest;
 pub(crate) use cloud::{AGENT_TOKEN_PREFIX, OAuthError, OAuthWait, gateway_text, is_cloud_ask};
 pub use cloud::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudAccess, CloudBoard, CloudBoardConfig,
