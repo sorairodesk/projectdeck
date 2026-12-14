@@ -33,6 +33,16 @@ jobs:
           cp target/wasm32-unknown-unknown/release/deck_web.wasm out/whole.wasm
           wasm-split-cli --out-name deck_web out/whole.wasm out/split
           ls -la out/split | head -50
+      - name: wasm-bindgen の版
+        id: wb
+        run: |
+          version="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: wasm-bindgen@${{ steps.wb.outputs.version }}
+      - name: 大きさ
+        run: crates/deck-web/build.sh --check-size || true
       - name: twiggy
         run: cargo install --locked twiggy
       - name: 最初の分の中身
