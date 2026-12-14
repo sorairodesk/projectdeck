@@ -1,4 +1,5 @@
 // キーボードだけで、判断・似た判断待ち・スレッドへの返信・看板を最後まで通せるかを確かめる（#220、#718）。
+// 同じ流れで、焦点が移るたびに読み上げで聞こえるもの（役割・名前・状態）を記録し、読み上げで通せるかも見る。
 //
 // 使い方: node keyboard.mjs <deck-web の出力先> <API のオリジン>
 //   例: node keyboard.mjs ../../../target/a11y-web http://127.0.0.1:18769
@@ -13,6 +14,14 @@
 // ../a11y-keyboard-baseline.txt に「種類・流れ・段」をタブで区切って並べる（run.mjs の表と同じ形）。
 // 表にない欠けが出たら失敗する。直って表から消せる行は、知らせるだけで失敗にしない。
 // DECK_A11Y_UPDATE=1 で表を書き直す。GITHUB_STEP_SUMMARY があれば、流れごとの結果を表で書く。
+//
+// 読み上げ（#220）：焦点の止まった所ごとに、Chrome のアクセシビリティの木（読み上げソフトが読むもの）の
+// 役割・名前・状態を記録し、speech.txt に流れごとの聞こえ方を書く。次を欠けに数える（名前が空は上の unnamed）。
+//   no-role      役割がない（generic・none など）。何を押すものか読み上げで分からない。
+//   vague-name   名前が「ボタン」「リンク」「ここ」など、中身を言わない言葉だけ。
+//   symbol-name  名前が記号だけ（「×」「…」など）。読み上げでは意味が伝わらない。
+//   no-state     切り替え・タブ・畳む欄なのに、入っているか・選ばれているか・開いているかが読まれない。
+// 欠けの表は ../a11y-speech-baseline.txt（キーボードの表とは別、形は同じ）。
 
 import fs from "node:fs";
 import path from "node:path";
@@ -23,6 +32,8 @@ import { serve } from "./run.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const baselinePath = path.join(here, "..", "a11y-keyboard-baseline.txt");
 const reportPath = path.join(here, "keyboard.txt");
+const speechBaselinePath = path.join(here, "..", "a11y-speech-baseline.txt");
+const speechPath = path.join(here, "speech.txt");
 
 /// 1つの目当てを探して押す Tab の上限。主な画面は焦点の止まる所がこれより少ない。
 const MAX_TABS = 200;
@@ -41,7 +52,20 @@ const BASELINE_HEAD = `# キーボードだけで通せなかったところ（#
 # 文書の頭に戻った）。直したら、その行を消す（DECK_A11Y_UPDATE=1 で書き直せる）。新しい欠けは直す。
 `;
 
-/// 焦点の当たっている要素。名前と役割は Chrome のアクセシビリティの木から読む。
+const SPEECH_BASELINE_HEAD = `# 読み上げで通せなかったところ（#220）。a11y-browser/keyboard.mjs が見る（キーボードの表とは別）。
+# 1行に1件、種類・流れ・要素をタブで区切る。種類は no-role（役割がない）、vague-name（名前が中身を言わない
+# 言葉だけ）、symbol-name（名前が記号だけ）、no-state（切り替えなどの状態が読まれない）。直したら、その行を
+# 消す（DECK_A11Y_UPDATE=1 で書き直せる）。新しい欠けは直す。
+`;
+
+/// 役割として読まれないもの。
+const NO_ROLES = new Set(["", "generic", "none", "presentation", "GenericContainer", "Unknown"]);
+/// 中身を言わない名前（小文字にして比べる）。
+const VAGUE_NAMES = new Set(["ボタン", "button", "リンク", "link", "ここ", "こちら", "here", "クリック", "click", "アイコン", "icon", "画像", "image", "more", "もっと"]);
+/// 状態が読まれるべき役割と、その状態。
+const STATE_OF = { checkbox: "checked", switch: "checked", radio: "checked", menuitemcheckbox: "checked", tab: "selected", DisclosureTriangle: "expanded" };
+
+/// 焦点の当たっている要素。名前と役割と状態は Chrome のアクセシビリティの木から読む。
 async function focused(page, cdp) {
   const dom = await page.evaluate(() => {
     const el = document.activeElement;
@@ -64,14 +88,18 @@ async function focused(page, cdp) {
   const { result } = await cdp.send("Runtime.evaluate", { expression: "document.activeElement", objectGroup: "kb" });
   let role = "";
   let name = "";
+  const states = {};
   if (result.objectId) {
     const tree = await cdp.send("Accessibility.getPartialAXTree", { objectId: result.objectId, fetchRelatives: false });
     const node = tree.nodes.find((n) => !n.ignored) ?? tree.nodes[0];
     role = node?.role?.value ?? "";
     name = String(node?.name?.value ?? "").trim();
+    for (const prop of node?.properties ?? []) {
+      if (["checked", "pressed", "expanded", "selected", "disabled"].includes(prop.name)) states[prop.name] = String(prop.value?.value);
+    }
   }
   await cdp.send("Runtime.releaseObjectGroup", { objectGroup: "kb" });
-  return { ...dom, role, name };
+  return { ...dom, role, name, states };
 }
 
 /// 表に載せる要素の見分け。毎回の描き直しで変わらないもの（役割と data-ui か、タグと class）。
@@ -85,10 +113,48 @@ function short(info) {
   return `${info.role || info.tag}「${info.name || info.text}」${info.ownUi ? ` [${info.ownUi}]` : ""}`;
 }
 
-/// 1つの流れ。段ごとの結果と、見つけた欠けを持つ。
+/// 読み上げの欠け（key → 詳しい中身）。流れをまたいで1つ。
+const speechFound = new Map();
+
+/// 読み上げで聞こえる1行：役割「名前」（状態）。
+export function heard(info) {
+  if (!info) return "（文書の頭）";
+  const words = { checked: ["入", "切"], pressed: ["押されている", "押されていない"], expanded: ["開いている", "閉じている"], selected: ["選ばれている", ""] };
+  const states = Object.entries(info.states ?? {})
+    .map(([key, value]) => (key === "disabled" ? (value === "true" ? "使えない" : "") : words[key]?.[value === "true" ? 0 : 1] ?? ""))
+    .filter(Boolean);
+  return `${info.role || "（役割なし）"}「${info.name}」${states.length ? `（${states.join("・")}）` : ""}`;
+}
+
+/// 読み上げの欠け。名前が空は、キーボードの unnamed で数える。
+export function speechGaps(info) {
+  const found = [];
+  if (!info) return found;
+  if (NO_ROLES.has(info.role)) found.push(["no-role", `役割が「${info.role || "なし"}」`]);
+  const name = info.name.trim();
+  if (name) {
+    if (VAGUE_NAMES.has(name.toLowerCase())) found.push(["vague-name", `名前「${name}」`]);
+    else if (!/[\p{L}\p{N}]/u.test(name)) found.push(["symbol-name", `名前「${name}」`]);
+  }
+  const state = STATE_OF[info.role];
+  if (state && !(state in (info.states ?? {}))) found.push(["no-state", `${info.role} に ${state} がない`]);
+  return found;
+}
+
+/// 1つの流れ。段ごとの結果と、見つけた欠け、焦点の止まった所の聞こえ方を持つ。
 class Flow {
   constructor(name, page, cdp, gaps) {
-    Object.assign(this, { name, page, cdp, gaps, steps: [] });
+    Object.assign(this, { name, page, cdp, gaps, speech: speechFound, steps: [], heard: [], infos: [] });
+  }
+
+  /// 焦点の止まった所を、読み上げで聞こえる形で記録し、読み上げの欠けを数える。
+  listen(key, info) {
+    this.heard.push(`${key} → ${heard(info)}`);
+    if (info) this.infos.push(info);
+    for (const [kind, detail] of speechGaps(info)) {
+      const id = `${kind}\t${this.name}\t${describe(info)}`;
+      if (!this.speech.has(id)) this.speech.set(id, `  ${kind} ${this.name} ${describe(info)}: ${detail}（${short(info)}）`);
+    }
   }
 
   gap(kind, step, detail) {
@@ -116,6 +182,7 @@ class Flow {
     await this.page.waitForTimeout(80);
     const info = await this.now();
     this.check(info);
+    this.listen(key, info);
     return info;
   }
 
@@ -408,11 +475,11 @@ async function board(contexts, base, gaps) {
   return [flow, small];
 }
 
-function readBaseline() {
-  if (!fs.existsSync(baselinePath)) return new Set();
+function readBaseline(file = baselinePath) {
+  if (!fs.existsSync(file)) return new Set();
   return new Set(
     fs
-      .readFileSync(baselinePath, "utf8")
+      .readFileSync(file, "utf8")
       .split("\n")
       .filter((line) => line.trim() !== "" && !line.startsWith("#")),
   );
@@ -440,6 +507,23 @@ function writeSummary(flows, added, fixed, known) {
   if (fixed.length) {
     lines.push("", "### 直った欠け（a11y-keyboard-baseline.txt から消せる）", "", "| 種類 | 流れ | 段 |", "|---|---|---|");
     for (const key of fixed) lines.push(`| ${key.split("\t").map(escapeCell).join(" | ")} |`);
+  }
+  fs.appendFileSync(file, `${lines.join("\n")}\n`);
+}
+
+/// 実行の要約に、読み上げの欠けと、流れごとの聞こえ方（畳んで）を書く。
+function writeSpeechSummary(flows, added, fixed, known) {
+  const file = process.env.GITHUB_STEP_SUMMARY;
+  if (!file) return;
+  const lines = ["## 読み上げで通す", "", `欠け ${known + added.length} 件（表にあるもの ${known} 件、表にないもの ${added.length} 件、直ったもの ${fixed.length} 件）`];
+  for (const [title, keys] of [["表にない欠け", added], ["直った欠け（a11y-speech-baseline.txt から消せる）", fixed]]) {
+    if (!keys.length) continue;
+    lines.push("", `### ${title}`, "", "| 種類 | 流れ | 要素 |", "|---|---|---|");
+    for (const key of keys) lines.push(`| ${key.split("\t").map(escapeCell).join(" | ")} |`);
+  }
+  for (const flow of flows) {
+    if (!flow.heard.length) continue;
+    lines.push("", `<details><summary>${escapeCell(flow.name)}：聞こえ方（${flow.heard.length} か所）</summary>`, "", "```text", ...flow.heard, "```", "", "</details>");
   }
   fs.appendFileSync(file, `${lines.join("\n")}\n`);
 }
@@ -489,9 +573,15 @@ async function main() {
     server.close();
   }
 
+  // 読み上げの聞こえ方（流れごと）。欠けがなくても残し、読み上げの通しの記録にする。
+  fs.writeFileSync(
+    speechPath,
+    flows.map((flow) => [`## ${flow.name}`, ...flow.heard].join("\n")).join("\n\n") + "\n",
+  );
   if (process.env.DECK_A11Y_UPDATE) {
     fs.writeFileSync(baselinePath, BASELINE_HEAD + [...gaps.keys()].sort().map((k) => `${k}\n`).join(""));
-    console.log(`${baselinePath} を書き直した（${gaps.size} 件）`);
+    fs.writeFileSync(speechBaselinePath, SPEECH_BASELINE_HEAD + [...speechFound.keys()].sort().map((k) => `${k}\n`).join(""));
+    console.log(`${baselinePath} と ${speechBaselinePath} を書き直した（${gaps.size} 件・${speechFound.size} 件）`);
     return;
   }
   const known = readBaseline();
@@ -508,11 +598,33 @@ async function main() {
     lines.push("直った欠け（a11y-keyboard-baseline.txt から消せる）:");
     for (const key of fixed) lines.push(`  ${key.replaceAll("\t", " ")}`);
   }
+  const knownSpeech = readBaseline(speechBaselinePath);
+  const addedSpeech = [...speechFound.keys()].filter((key) => !knownSpeech.has(key)).sort();
+  const fixedSpeech = [...knownSpeech].filter((key) => !speechFound.has(key)).sort();
+  const stops = flows.reduce((n, f) => n + f.heard.length, 0);
+  lines.push(`読み上げ：焦点の止まった所 ${stops} か所を聞いた。欠け ${speechFound.size} 件（表にないもの ${addedSpeech.length} 件）。聞こえ方は speech.txt。`);
+  // 何を聞いたか（役割と、読まれた状態の種類ごとの数）。検査が空回りしていないかの目安。
+  const kinds = new Map();
+  for (const info of flows.flatMap((f) => f.infos)) {
+    const key = `${info.role || "（役割なし）"}${Object.keys(info.states).length ? `（${Object.keys(info.states).sort().join("・")}）` : ""}`;
+    kinds.set(key, (kinds.get(key) ?? 0) + 1);
+  }
+  lines.push(`聞いた役割: ${[...kinds].sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join("、")}`);
+  if (addedSpeech.length) {
+    lines.push("読み上げの表にない欠け（直す。直せないときは理由を Issue に書いて表に足す）:");
+    for (const key of addedSpeech) lines.push(speechFound.get(key));
+    lines.push("読み上げの欠けの鍵（すべて）:", ...[...speechFound.keys()].sort().map((k) => `= ${k}`));
+  }
+  if (fixedSpeech.length) {
+    lines.push("直った読み上げの欠け（a11y-speech-baseline.txt から消せる）:");
+    for (const key of fixedSpeech) lines.push(`  ${key.replaceAll("\t", " ")}`);
+  }
   const text = lines.join("\n");
   fs.writeFileSync(reportPath, `${text}\n`);
   console.log(text);
   writeSummary(flows, added, fixed, gaps.size - added.length);
-  if (added.length) process.exit(1);
+  writeSpeechSummary(flows, addedSpeech, fixedSpeech, speechFound.size - addedSpeech.length);
+  if (added.length || addedSpeech.length) process.exit(1);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
