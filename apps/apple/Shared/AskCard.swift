@@ -17,9 +17,10 @@ struct AskCard: View {
             } else {
                 QuestionBody(item: item)
             }
+            // つながらなくても答えられる。送れなかった答えは未送信として待ち、つながったら送る（#219②）。
+            QueuedAnswerLine(item: item)
         }
         .plateStyle(.waiting)
-        .disabled(!model.isOnline)
     }
 }
 

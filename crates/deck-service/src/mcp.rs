@@ -288,7 +288,7 @@ fn tools() -> Value {
                     "title": { "type": "string" },
                     "column": column_schema(),
                     "priority": { "type": "string", "enum": ["p1", "p2", "p3"] },
-                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "タグ。仕事の種類は tags ではなく kind で付ける（kind: のタグも5種類のどれかに限る）" },
                     "links": {
                         "type": "array",
                         "description": "つなぐ Issue・PR（企画のリポジトリのもの。fork から出た PR はつなげない）と書類",
@@ -305,6 +305,7 @@ fn tools() -> Value {
                     },
                     "lanes": LANES_SCHEMA.clone(),
                     "model": { "type": "string", "description": "この Track の作業に使うモデル（sonnet、opus など。重い作業は強いモデル）。省くと企画の設定か既定。start_track_session の model が先" },
+                    "kind": { "type": "string", "enum": ["implement", "research", "review", "optimize", "docs"], "description": "仕事の種類（実装・調べもの・レビュー・速さや費用の改善・文書）。タグ kind:<種類> として残り、種類と実行役ごとの実績に使う。頼まれた内容からはっきり決まるときだけ付け、決められないときは省く（実績では「不明」になる）" },
                 },
                 "required": ["title"],
             },

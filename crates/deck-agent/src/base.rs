@@ -72,8 +72,11 @@ pub struct LaunchSpec {
     pub first_seq: u32,
     /// 統括 dot で、追加で読ませるフォルダ（リポジトリの clone）。ほかの役割では使わない。
     pub add_dirs: Vec<PathBuf>,
-    /// 統括 dot に渡す MCP の設定（`--mcp-config` の JSON）。ほかの役割では使わない。
+    /// `--mcp-config` に渡す値。統括 dot は Deck の窓口の JSON、作業用のセッションは利用者が足した
+    /// MCP サーバーを書き出したファイルのパス（#88。サービスの PC で動くときだけ）。会話用では使わない。
     pub mcp_config: Option<String>,
+    /// 作業用のセッションに `mcp_config` で渡した MCP サーバーの名前（起動の記録に入れる。値は入れない）。
+    pub mcp_server_names: Vec<String>,
     /// `false` なら会話の記録を残さない（`--no-session-persistence`）。使い捨てのセッションで使う。
     pub persist_session: bool,
     /// `Resume` と `Fork` で、元のセッションの保存済みの累計。CLI の費用の累計は再開先と fork 先に

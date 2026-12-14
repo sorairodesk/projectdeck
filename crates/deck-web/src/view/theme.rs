@@ -1,11 +1,13 @@
-//! 配色（#168）の、この端末の設定の欄。決め事は [`crate::theme`]。
+//! 見た目（配色 #168、文字の大きさ・コードのフォント #265）の、この端末の設定の欄。決め事は
+//! [`crate::theme`]。
 
 use leptos::prelude::*;
 
 use crate::browser;
-use crate::theme::{self, ThemeChoice};
+use crate::theme::{self, CodeFont, TextSize, ThemeChoice};
 
-/// 「この端末の設定」に置く、配色の選び方。選ぶとすぐに当たり、この端末にだけ残る。
+/// 「この端末の設定」に置く、配色・文字の大きさ・コードのフォントの選び方。選ぶとすぐに当たり、
+/// この端末にだけ残る。
 #[component]
 pub fn ThemeSwitch() -> impl IntoView {
     // 開くたびに保存から読む。ほかのタブで選び直したときの配色は、index.html のスクリプトが付け直す。
@@ -14,6 +16,22 @@ pub fn ThemeSwitch() -> impl IntoView {
         if let Some(picked) = ThemeChoice::from_stored(&event_target_value(&ev)) {
             browser::store_theme(picked);
             let _ = choice.try_set(picked);
+        }
+    };
+    let size = RwSignal::new(browser::stored_text_size());
+    let pick_size = move |ev| {
+        let value = event_target_value(&ev);
+        if let Some(picked) = TextSize::ALL.into_iter().find(|s| s.to_stored() == value) {
+            browser::store_text_size(picked);
+            let _ = size.try_set(picked);
+        }
+    };
+    let font = RwSignal::new(browser::stored_code_font());
+    let pick_font = move |ev| {
+        let value = event_target_value(&ev);
+        if let Some(picked) = CodeFont::ALL.into_iter().find(|f| f.to_stored() == value) {
+            browser::store_code_font(picked);
+            let _ = font.try_set(picked);
         }
     };
     view! {
@@ -29,6 +47,42 @@ pub fn ThemeSwitch() -> impl IntoView {
                             <option
                                 value=option.to_stored()
                                 selected=move || choice.try_get() == Some(option)
+                            >
+                                {option.label()}
+                            </option>
+                        }
+                    })
+                    .collect_view()}
+            </select>
+        </p>
+        <p class="menu-line">
+            <span>"文字の大きさ"</span>
+            <select aria-label="文字の大きさ" on:change=pick_size>
+                {TextSize::ALL
+                    .into_iter()
+                    .map(|option| {
+                        view! {
+                            <option
+                                value=option.to_stored()
+                                selected=move || size.try_get() == Some(option)
+                            >
+                                {option.label()}
+                            </option>
+                        }
+                    })
+                    .collect_view()}
+            </select>
+        </p>
+        <p class="menu-line">
+            <span>"コードのフォント"</span>
+            <select aria-label="コードのフォント" on:change=pick_font>
+                {CodeFont::ALL
+                    .into_iter()
+                    .map(|option| {
+                        view! {
+                            <option
+                                value=option.to_stored()
+                                selected=move || font.try_get() == Some(option)
                             >
                                 {option.label()}
                             </option>

@@ -119,6 +119,7 @@ import SwiftUI
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     ColumnHeading("判断待ち", count: model.state?.attention.count ?? 0, tone: .waiting)
+                    AnswerQueueNotice()
                     ForEach(model.state?.attention ?? [], id: \.id) { item in
                         card(item)
                     }
@@ -163,7 +164,6 @@ import SwiftUI
                         Button("推奨で回答") {
                             Task { await model.answer(item, with: .choice(ChoiceAnswer(indexes: [recommended], edits: nil))) }
                         }
-                        .disabled(!model.isOnline)
                     }
                 }
                 .buttonStyle(DeckButtonStyle())
