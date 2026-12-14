@@ -1,7 +1,8 @@
 //! 保存先の写しの整合性の監査（#242）。見つけて数えるだけで、直さない。
 //!
 //! 毎日のバックアップは壊れたデータもそのまま写すので、壊れ方に早く気づけるように、写しを調べて
-//! 項目ごとの件数と見本を出す。直す案は、レポートを見て人が決める（直す道はまだ作らない）。
+//! 項目ごとの件数と見本を出す。直す案は、レポートを見て人が決める。賛成した案を直すのは
+//! [`crate::plan_repair`]（#242 の④）。
 //!
 //! 調べるもの:
 //!
@@ -33,6 +34,41 @@ use crate::{DeckStore, SqliteStore, StoreError, StoreLocation, newest_backup, re
 
 /// 見本に出す数の上限。
 pub const AUDIT_SAMPLES: usize = 5;
+
+/// 調べる項目の `id` と名前（[`AuditCheck::title`]）。名前は判断待ちの選択肢の頭に入るので、選択肢の
+/// 文から項目を引き直すのにも使う（項目の対応を覚えていない前の版の判断待ち）。
+pub const AUDIT_CHECKS: &[(&str, &str)] = &[
+    (
+        "sqlite_integrity",
+        "SQLite の検査（integrity_check）で見つかった壊れ",
+    ),
+    (
+        "sqlite_foreign_keys",
+        "外部キーの食い違い（foreign_key_check）",
+    ),
+    ("work_without_project", "企画がない作業"),
+    ("track_without_project", "企画がない Track"),
+    ("thread_without_project", "企画がないスレッド"),
+    ("binding_without_session", "セッションがない紐づけ"),
+    (
+        "binding_without_target",
+        "紐づけ先（企画・作業・Track）がない紐づけ",
+    ),
+    (
+        "open_attention_without_session",
+        "セッションがない、開いた判断待ち",
+    ),
+    ("open_attention_without_work", "作業がない、開いた判断待ち"),
+    ("messages_without_session", "セッションがない会話の発言"),
+    (
+        "thread_chat_without_session",
+        "セッションがないスレッドの会話",
+    ),
+    (
+        "open_permission_on_ended_session",
+        "終わったセッションの、開いたままの権限の確認",
+    ),
+];
 
 /// 見つけたものの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -375,4 +411,28 @@ fn reference_checks(store: &SqliteStore) -> Result<Vec<AuditCheck>, StoreError> 
         thread_session.done(),
         permission_ended.done(),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 項目の表が、監査の出すものと同じ（きれいな保存先では全部の項目が 0 件で出る）。
+    #[test]
+    fn the_check_table_matches_what_the_audit_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let location = StoreLocation {
+            database: dir.path().join("deck.sqlite3"),
+            backup_dir: dir.path().join("backups"),
+        };
+        drop(SqliteStore::open(location.clone()).unwrap());
+        let copy = crate::backup_database(&location.database, &dir.path().join("copies")).unwrap();
+        let report = audit_database(&copy).unwrap();
+        let found: Vec<(&str, &str)> = report.checks.iter().map(|c| (c.id, c.title)).collect();
+        let mut table = AUDIT_CHECKS.to_vec();
+        let mut found_sorted = found.clone();
+        table.sort();
+        found_sorted.sort();
+        assert_eq!(found_sorted, table);
+    }
 }

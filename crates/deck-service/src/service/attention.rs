@@ -120,6 +120,9 @@ impl Service {
         if !duplicate && super::budget_policy::is_budget_ask(id) {
             self.deliver_budget_answer(&item);
         }
+        if !duplicate && super::integrity_watch::is_integrity_ask(id) {
+            self.deliver_integrity_answer(&item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)
