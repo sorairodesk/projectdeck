@@ -9,7 +9,8 @@ use deck_api::{
     IdeaRecommendation, MergeQueueEntry, MergeQueueEntryId, MergeQueueState, PrReview, PrReviewId,
     PrReviewState, PrState, Priority, ProjectId, ProjectRoute, ProjectSummary, RepoRef,
     RestartHandling, SessionId, SessionRole, SessionState, SourceKind, StateSnapshot, Tag,
-    Timestamp, TrackCard, TrackItem, WorkRef, percent_encode, project_hue,
+    Timestamp, TrackActor, TrackCard, TrackItem, TrackProvenance, WorkRef, percent_encode,
+    project_hue,
 };
 
 use crate::kind::kind_labels;
@@ -571,6 +572,55 @@ pub fn tab_key_target(key: &str, at: usize, len: usize) -> Option<usize> {
         "End" => Some(len - 1),
         _ => None,
     }
+}
+
+/// Track の出所（#319）を取る口のパス（`GET /v2/track-provenance?track=…`）。
+pub fn track_provenance_path(track: &str) -> String {
+    format!(
+        "{}?track={}",
+        deck_api::TRACK_PROVENANCE_PATH,
+        percent_encode(track)
+    )
+}
+
+/// Track を作った・採用したのがだれかの名前（#319）。
+pub fn track_actor_label(actor: &TrackActor) -> String {
+    match actor {
+        TrackActor::User => "利用者".to_owned(),
+        TrackActor::Dot(_) => "統括の bot".to_owned(),
+        TrackActor::Duet => "Duet".to_owned(),
+        TrackActor::Gateway(name) => format!("窓口の {name}"),
+        TrackActor::Imported => "GitHub の Issue から取り込み".to_owned(),
+    }
+}
+
+/// 作業の詳細の「出どころ」の行（#319）。作った人と、採用の記録を古い順に。時刻は [`clock`] の書き方。
+pub fn track_provenance_lines(
+    provenance: &TrackProvenance,
+    now: Timestamp,
+    offset: i64,
+) -> Vec<String> {
+    let when = |at: Option<Timestamp>| at.map(|at| format!("（{}）", clock(at, now, offset)));
+    let mut lines = vec![format!(
+        "作った：{}{}",
+        track_actor_label(&provenance.created_by),
+        when(provenance.created_at).unwrap_or_default()
+    )];
+    if provenance.adoptions.is_empty() {
+        lines.push("採用：まだ".to_owned());
+    }
+    for adoption in &provenance.adoptions {
+        let mut line = format!(
+            "採用：{}{}",
+            track_actor_label(&adoption.by),
+            when(Some(adoption.at)).unwrap_or_default()
+        );
+        if let Some(approval) = &adoption.approval {
+            line.push_str(&format!("・承認：{approval}"));
+        }
+        lines.push(line);
+    }
+    lines
 }
 
 pub fn priority_label(priority: Priority) -> &'static str {
@@ -1933,6 +1983,54 @@ mod tests {
         // ほかのキーは焦点を動かさない（Enter・Space は押した列を出す）。
         assert_eq!(tab_key_target("Enter", 1, 3), None);
         assert_eq!(tab_key_target("ArrowRight", 0, 0), None);
+    }
+
+    #[test]
+    fn provenance_lines_name_the_maker_and_each_adoption() {
+        use deck_api::{CoordinatorId, TrackAdoption};
+        let made = Timestamp::from_unix_secs(at().unix_secs() - 3600).unwrap();
+        let mut provenance = TrackProvenance {
+            track: TrackId("t".into()),
+            created_by: TrackActor::Gateway("Muse".into()),
+            created_at: Some(made),
+            adoptions: vec![],
+        };
+        let lines = |p: &TrackProvenance| track_provenance_lines(p, at(), 0);
+        assert_eq!(
+            lines(&provenance),
+            [
+                format!("作った：窓口の Muse（{}）", clock(made, at(), 0)),
+                "採用：まだ".to_owned()
+            ]
+        );
+        provenance.created_by = TrackActor::Imported;
+        provenance.created_at = None;
+        provenance.adoptions = vec![
+            TrackAdoption {
+                at: at(),
+                by: TrackActor::Dot(CoordinatorId("c".into())),
+                approval: Some("チャットで 12/14 11:38 に指示".into()),
+            },
+            TrackAdoption {
+                at: at(),
+                by: TrackActor::User,
+                approval: None,
+            },
+        ];
+        let now = clock(at(), at(), 0);
+        assert_eq!(
+            lines(&provenance),
+            [
+                "作った：GitHub の Issue から取り込み".to_owned(),
+                format!("採用：統括の bot（{now}）・承認：チャットで 12/14 11:38 に指示"),
+                format!("採用：利用者（{now}）"),
+            ]
+        );
+        assert_eq!(track_actor_label(&TrackActor::Duet), "Duet");
+        assert_eq!(
+            track_provenance_path("a b"),
+            "/v2/track-provenance?track=a%20b"
+        );
     }
 
     fn tags(names: &[&str]) -> Vec<Tag> {
