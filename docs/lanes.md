@@ -25,7 +25,7 @@
 
 ## 自動マージを入れるときは `auto-update` ラベルも付ける
 
-develop 向けの PR に自動マージを入れたら、`auto-update` ラベルも付けます。ラベルの付いた PR は、GitHub Actions（`.github/workflows/auto-update.yml`）が番の来たときに develop へ追いつかせ（Update branch）、CI を走らせ直します。レーンが自分で取り込み直さなくても順に入ります。
+develop 向けの PR に自動マージを入れたら、`auto-update` ラベルも付けます。ラベルの付いた PR は、GitHub Actions（`.github/workflows/auto-update.yml`）が番の来たときに develop へ追いつかせ（Update branch）、CI を走らせ直します。レーンが自分で取り込み直さなくても順に入ります。ただし今は止めています（[docs/github.md](github.md) の「番が来るまで取り込み直さない」）。止めている間は、古くなったらレーンが自分で取り込み直します。
 
 - 番の決め方は `.github/scripts/merge_turn.py` と同じで、1度に1本だけ追いつかせます（[番が来るまで取り込み直さない](github.md#番が来るまで取り込み直さないgithubscriptsmerge_turnpy)）。ラベルのない PR は待つ相手には数えますが、Actions は追いつかせません。
 - 追いつかせると、PR のブランチに develop を取り込むコミットが足されます。手元で続けるときは、push の前に pull します。
