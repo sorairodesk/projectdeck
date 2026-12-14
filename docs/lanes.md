@@ -88,7 +88,7 @@
 |---|---|
 | `agent` | `crates/deck-agent/**`（`dot` に入れたものを除く） |
 | `sources` | `crates/deck-sources/**`（GitHub・Slack・Claude Code の会話の取得、Orca の引き継ぎの道具） |
-| `store` | `crates/deck-store/**`（`store.schema` に入れたものを除く） |
+| `store` | `crates/deck-store/**`（`store.schema` に入れたものを除く）、`crates/deck-service/tests/data_files.rs`（data_dir の名前と写しの一覧の突き合わせ） |
 | `ui` | `crates/deck-ui/**` |
 | `cli` | `crates/deck-cli/**` |
 | `entry` | `crates/deck-entry/**` |
