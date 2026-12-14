@@ -16,6 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
+    V41,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -908,6 +909,13 @@ CREATE TABLE project_attention_limits (
     daily_target INTEGER,
     updated_at INTEGER NOT NULL
 );
+";
+
+/// #646: 作業セッションを起こした Claude のアカウントの名前（`deck_api::LaunchStamp::claude_account`）。
+/// NULL を許す列を足すだけで、前の版は知らずに無視し、前の版の記録は名前なし（NULL）になる。
+const V41: &str = "
+ALTER TABLE session_launches ADD COLUMN claude_account TEXT;
+ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

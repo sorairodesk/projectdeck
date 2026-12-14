@@ -57,6 +57,8 @@ public enum DeckRoute: CaseIterable, Sendable {
     case setAgentSettings
     case getHarnesses
     case setProjectHarness
+    case getClaudeAccounts
+    case setProjectClaudeAccount
     case getNotificationSettings
     case setNotificationSettings
     case testNotification
@@ -199,6 +201,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setAgentSettings: return "set_agent_settings"
         case .getHarnesses: return "get_harnesses"
         case .setProjectHarness: return "set_project_harness"
+        case .getClaudeAccounts: return "get_claude_accounts"
+        case .setProjectClaudeAccount: return "set_project_claude_account"
         case .getNotificationSettings: return "get_notification_settings"
         case .setNotificationSettings: return "set_notification_settings"
         case .testNotification: return "test_notification"
@@ -343,6 +347,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setAgentSettings: return "POST"
         case .getHarnesses: return "GET"
         case .setProjectHarness: return "POST"
+        case .getClaudeAccounts: return "GET"
+        case .setProjectClaudeAccount: return "POST"
         case .getNotificationSettings: return "GET"
         case .setNotificationSettings: return "POST"
         case .testNotification: return "POST"
@@ -488,6 +494,8 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .setAgentSettings: return "/v2/agent-settings"
         case .getHarnesses: return "/v2/harnesses"
         case .setProjectHarness: return "/v2/project-harness"
+        case .getClaudeAccounts: return "/v2/claude-accounts"
+        case .setProjectClaudeAccount: return "/v2/project-claude-account"
         case .getNotificationSettings: return "/v2/notification-settings"
         case .setNotificationSettings: return "/v2/notification-settings"
         case .testNotification: return "/v2/notification-settings/test"

@@ -770,3 +770,92 @@ fn visibility_judges_many_sessions_like_one_by_one() {
         assert_eq!(reader.hides(id, cwd), hidden, "{id:?} {cwd:?}");
     }
 }
+
+/// 既定のフォルダと、2つの Claude のアカウントのフォルダ（`lab` と、まだ記録のない `empty`）がある home。
+fn accounts_home() -> (Home, TranscriptReader) {
+    let home = Home::new();
+    let lab = home.path().join(".claude-lab");
+    let lab_dir = lab.join("projects/-w-lab");
+    fs::create_dir_all(&lab_dir).unwrap();
+    let body = format!("{}\n", user_in(Path::new("/w/lab"), "アカウントの会話"));
+    fs::write(lab_dir.join(format!("{OTHER}.jsonl")), body).unwrap();
+    let reader = home.reader().with_accounts([
+        ("lab".to_string(), lab),
+        // フォルダがまだない、または projects/ がないアカウントは飛ばす。
+        ("empty".to_string(), home.path().join(".claude-empty")),
+        // 既定と同じフォルダは2度読まない。
+        ("same".to_string(), home.path().join(".claude")),
+    ]);
+    (home, reader)
+}
+
+#[test]
+fn reads_records_of_every_account_folder() {
+    let (home, reader) = accounts_home();
+    home.write(ID, &[user("既定の会話")]);
+    let other = SessionId(OTHER.into());
+
+    let recent: Vec<String> = reader
+        .recent(epoch(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id.0)
+        .collect();
+    assert_eq!(recent.len(), 2, "{recent:?}");
+    assert!(recent.contains(&ID.to_string()) && recent.contains(&OTHER.to_string()));
+    assert_eq!(reader.summary(&other).unwrap().unwrap().cwd, "/w/lab");
+    let page = reader.page(&other, &query(None, None, 5)).unwrap().unwrap();
+    assert_eq!(texts(&page), ["アカウントの会話"]);
+    assert_eq!(
+        reader.visibility(&[(&other, None), (&id(), None)]),
+        [Visibility::Recorded, Visibility::Recorded]
+    );
+
+    // 見つけたアカウントは sources の中で引ける。既定のフォルダのものは `None`。
+    assert_eq!(reader.account_of(&other).as_deref(), Some("lab"));
+    assert_eq!(reader.account_of(&id()), None);
+
+    // アカウントのフォルダを渡さなければ、今までどおり既定のフォルダだけ。
+    let plain = home.reader();
+    assert_eq!(plain.recent(epoch(), 10).unwrap().len(), 1);
+    assert_eq!(plain.summary(&other).unwrap(), None);
+}
+
+#[test]
+fn exclusions_apply_to_account_folders_too() {
+    let (home, reader) = accounts_home();
+    let work = home.path().join("company/repo");
+    let dir = home.path().join(".claude-lab/projects/-w-lab");
+    let body = format!("{}\n", user_in(&work, "業務"));
+    fs::write(dir.join(format!("{ID}.jsonl")), body).unwrap();
+    let recent: Vec<String> = reader
+        .recent(epoch(), 10)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id.0)
+        .collect();
+    assert_eq!(recent, [OTHER]);
+    assert_eq!(reader.summary(&id()).unwrap(), None);
+    assert_eq!(reader.page(&id(), &query(None, None, 5)).unwrap(), None);
+    assert!(reader.hides(&id(), Some("/w/app")));
+    assert_eq!(reader.account_of(&id()), None);
+
+    // 同じ ID の写しが既定のフォルダにあっても、どこか1つが業務なら出さない。
+    home.write(ID, &[user("既定の会話")]);
+    assert!(!reader.has_record(&id()));
+}
+
+#[test]
+fn an_unreadable_account_folder_does_not_hide_the_rest() {
+    let (home, _) = accounts_home();
+    home.write(ID, &[user("既定の会話")]);
+    // `projects` がフォルダでなくファイルのアカウントは、そのアカウントだけ読めない。
+    let broken = home.path().join(".claude-broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("projects"), "x").unwrap();
+    let reader = home
+        .reader()
+        .with_accounts([("broken".to_string(), broken)]);
+    assert_eq!(reader.recent(epoch(), 10).unwrap().len(), 1);
+    assert!(reader.has_record(&id()));
+}

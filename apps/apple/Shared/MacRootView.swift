@@ -122,6 +122,7 @@ import SwiftUI
                 VStack(alignment: .leading, spacing: Density.stored(densityRaw).listSpacing(8)) {
                     ColumnHeading("判断待ち", count: model.state?.attention.count ?? 0, tone: .waiting)
                     AnswerQueueNotice()
+                    MergeCandidatesView()
                     ForEach(model.state?.attention ?? [], id: \.id) { item in
                         card(item)
                     }

@@ -19,6 +19,10 @@ pub(super) fn dispatch(
         SettingsRoute::SetProjectHarness => {
             json(service.set_project_harness(body(headers, payload)?)?)
         }
+        SettingsRoute::GetClaudeAccounts => json(service.claude_accounts()?),
+        SettingsRoute::SetProjectClaudeAccount => {
+            json(service.set_project_claude_account(body(headers, payload)?)?)
+        }
         SettingsRoute::GetNotificationSettings => json(service.notification_settings()?),
         SettingsRoute::SetNotificationSettings => {
             json(service.set_notification_settings(body(headers, payload)?)?)

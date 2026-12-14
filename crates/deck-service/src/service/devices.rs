@@ -8,7 +8,7 @@ use deck_api::*;
 use super::{Service, conflict, internal, lock, not_found, stored_project};
 use crate::WorkHostError;
 use crate::devices::PlaceError;
-use crate::host_status::{HostMonitor, SessionInfo};
+use crate::host_status::{AccountUsage, ClaudeBlockLeft, HostMonitor, SessionInfo};
 use deck_store::StoredState;
 
 impl Service {
@@ -39,6 +39,33 @@ impl Service {
         let sessions = SessionInfo::collect(&state.sessions, &state.bindings, &host);
         let monitor = self.host_monitor.get_or_init(|| HostMonitor::system(None));
         Ok(monitor.status(self.clock.now(), host, &sessions))
+    }
+
+    /// Claude の利用枠を、アカウントごとに数える（#646）。最初が既定のログインで、そのあとが
+    /// `claude-accounts.json` に書いたアカウント。5時間のブロックはアカウントの中だけで分ける。
+    pub fn claude_usage_by_account(&self) -> Result<Vec<AccountUsage>, ApiError> {
+        let state = lock(&self.inner).store.state()?;
+        let host = self.devices.service_host().clone();
+        let sessions = SessionInfo::collect(&state.sessions, &state.bindings, &host);
+        let monitor = self.host_monitor.get_or_init(|| HostMonitor::system(None));
+        Ok(monitor.claude_usage_by_account(self.clock.now(), &sessions))
+    }
+
+    /// アカウント（既定のログインは `None`）の今のブロックの残り（#683 の土台）。そのアカウントの記録の
+    /// 置き場がこの PC になければ `None`。
+    pub fn claude_block_left(
+        &self,
+        account: Option<&str>,
+    ) -> Result<Option<ClaudeBlockLeft>, ApiError> {
+        let now = self.clock.now();
+        Ok(self
+            .claude_usage_by_account()?
+            .into_iter()
+            .find(|usage| usage.account.as_deref() == account)
+            .and_then(|usage| {
+                let counted = usage.usage.as_ref()?;
+                Some(ClaudeBlockLeft::of(usage.account.clone(), counted, now))
+            }))
     }
 
     /// ホストごとの空きを測り直す（定期の処理、約1分ごと）。サービスの PC は稼働状況から、端末は SSH で

@@ -625,6 +625,7 @@ fn TrackCardView(
         tags,
         kind: track_kind,
         track_tags,
+        work_kind,
         issue,
         pr,
         agent,
@@ -808,8 +809,8 @@ fn TrackCardView(
                     {enqueue.map(|pr| view! { <EnqueueButton project=ProjectId(project.clone()) pr=pr /> })}
                     <div class="work-tools">
                         {relations_panel(&id, lanes.map(|l| l.overlaps).unwrap_or_default(), order)}
-                        <OrderPanel shared=shared project=project track=id.clone() setting=order_setting />
-                        <TrackModelPanel track=id.clone() model=model />
+                        <OrderPanel shared=shared project=project.clone() track=id.clone() setting=order_setting />
+                        <TrackModelPanel track=id.clone() model=model project=project.clone() kind=work_kind />
                         <TrackKindPanel track=id.clone() kind=track_kind tags=track_tags />
                         <TrackCostPanel track=id.clone() />
                     <TrackProvenancePanel track=id.clone() />

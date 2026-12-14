@@ -2,9 +2,14 @@
 //!
 //! # 読む範囲
 //!
-//! 開くのは `<home>/.claude/projects/` の直下のフォルダにある、名前がセッション ID（UUID）の
-//! `.jsonl` だけにする。フォルダもファイルもシンボリックリンクは辿らないので、`~/.claude/sessions/`
-//! の `.key` や `~/.claude/.credentials.json` には届かない。書き込みはしない。
+//! 開くのは `<home>/.claude/projects/` と、[`TranscriptReader::with_accounts`] で渡した Claude の
+//! アカウントのフォルダ（`CLAUDE_CONFIG_DIR`）の `projects/` の直下のフォルダにある、名前がセッション ID
+//! （UUID）の `.jsonl` だけにする。フォルダもファイルもシンボリックリンクは辿らないので、
+//! `sessions/` の `.key` や `.credentials.json` には届かない。書き込みはしない。
+//!
+//! アカウントのフォルダがない、または読めないときは、そのフォルダだけを飛ばして既定のフォルダとほかの
+//! アカウントを読む。同じ ID の記録が複数の場所にあれば、どこでも同じに扱う（新しいほうを見せ、1つでも
+//! 除く範囲に当たれば除く）。
 //!
 //! # 除くセッション
 //!
@@ -136,6 +141,8 @@ type Misses = HashMap<(PathBuf, String), u64>;
 #[derive(Debug)]
 pub struct TranscriptReader {
     home: PathBuf,
+    /// 既定（`<home>/.claude`）のほかに読む、アカウントの名前とフォルダ（`CLAUDE_CONFIG_DIR`）。
+    accounts: Vec<(String, PathBuf)>,
     exclusions: Exclusions,
     cache: Mutex<Cache>,
     verdicts: Mutex<HashMap<PathBuf, Verdict>>,
@@ -204,6 +211,7 @@ impl TranscriptReader {
         Self {
             exclusions: Exclusions::for_home(&home),
             home,
+            accounts: Vec::new(),
             cache: Mutex::new(HashMap::new()),
             verdicts: Mutex::new(HashMap::new()),
             misses: Mutex::new(HashMap::new()),
@@ -216,26 +224,60 @@ impl TranscriptReader {
         self
     }
 
-    fn root(&self) -> PathBuf {
-        self.home.join(".claude/projects")
+    /// 既定のほかに、Claude のアカウントのフォルダ（名前と `CLAUDE_CONFIG_DIR`）の `projects/` も読む。
+    /// 除く範囲は、どのフォルダの記録にも同じに効く。既定と同じフォルダや、同じフォルダの2度目は読まない。
+    pub fn with_accounts(mut self, accounts: impl IntoIterator<Item = (String, PathBuf)>) -> Self {
+        let default = self.home.join(".claude");
+        for (name, dir) in accounts {
+            if dir != default && !self.accounts.iter().any(|(_, kept)| kept == &dir) {
+                self.accounts.push((name, dir));
+            }
+        }
+        self
     }
 
-    /// 記録のフォルダ（直下の本物のフォルダ）。記録がまだなければ空。
+    /// 読む場所：既定（`None`）と、アカウントごとの `projects/`。
+    fn roots(&self) -> impl Iterator<Item = (Option<&str>, PathBuf)> {
+        std::iter::once((None, self.home.join(".claude/projects"))).chain(
+            self.accounts
+                .iter()
+                .map(|(name, dir)| (Some(name.as_str()), dir.join("projects"))),
+        )
+    }
+
+    /// 記録のフォルダ（読む場所の直下の本物のフォルダ）。記録がまだなければ空。既定の場所を読めなければ
+    /// 失敗にし、アカウントの場所を読めなければその場所だけ飛ばす。
     fn folders(&self) -> Result<Vec<PathBuf>, SourceError> {
-        let entries = match fs::read_dir(self.root()) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(failed(error)),
-        };
         let mut folders = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(failed)?;
-            // `file_type` はリンクを辿らない。
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                folders.push(entry.path());
+        for (account, root) in self.roots() {
+            let listed = match fs::read_dir(&root) {
+                Ok(entries) => entries.collect::<io::Result<Vec<_>>>(),
+                Err(error) => Err(error),
+            };
+            let entries = match listed {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if account.is_none() => return Err(failed(error)),
+                Err(_) => continue,
+            };
+            for entry in entries {
+                // `file_type` はリンクを辿らない。
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    folders.push(entry.path());
+                }
             }
         }
         Ok(folders)
+    }
+
+    /// 記録を見つけたアカウントの名前。既定のフォルダの記録と、表示しない・記録がないセッションは `None`。
+    /// 一覧の画面には出さない（sources の中で持つだけ）。
+    pub fn account_of(&self, id: &SessionId) -> Option<String> {
+        let found = self.find(id).ok()??;
+        self.accounts
+            .iter()
+            .find(|(_, dir)| found.path.starts_with(dir.join("projects")))
+            .map(|(name, _)| name.clone())
     }
 
     fn found(id: &str, path: PathBuf) -> Option<Found> {

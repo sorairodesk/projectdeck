@@ -241,7 +241,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .into_iter()
         .chain(duet.iter().map(|d| d.dir.clone())),
     );
-    let transcripts = Arc::new(TranscriptReader::for_home(&home).with_exclusions(exclusions));
+    // claude-accounts.json に書いたアカウントは、使う企画がなくても、このPCのフォルダの会話の記録と
+    // 起動中の一覧を読む（#646）。`~/` はこのPCの HOME で解く。
+    let account_dirs: Vec<(String, std::path::PathBuf)> = claude_accounts
+        .on_host(&host)
+        .into_iter()
+        .filter_map(|account| match account.local_dir(Some(&home)) {
+            Ok(dir) => Some((account.name, dir)),
+            Err(error) => {
+                eprintln!(
+                    "deck-service: Claude のアカウント {} を読まない: {error}",
+                    account.name
+                );
+                None
+            }
+        })
+        .collect();
+    let transcripts = Arc::new(
+        TranscriptReader::for_home(&home)
+            .with_exclusions(exclusions)
+            .with_accounts(account_dirs.clone()),
+    );
     let projects: Vec<_> = config
         .projects
         .iter()
@@ -316,7 +336,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         ),
         agent_source: Arc::new(ClaudeSessions::new(
             host.clone(),
-            ClaudeAgentsSource::new(host),
+            ClaudeAgentsSource::new(host).with_accounts(account_dirs.clone()),
             transcripts.clone(),
         )),
         transcripts,
@@ -406,14 +426,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     service.enable_host_monitor(
         HostMonitor::system(config.pool_limits().max_live_processes)
-            .with_claude_prices(claude_prices),
+            .with_claude_prices(claude_prices)
+            // 5時間の枠はアカウントごとに別なので、分けて数える（#646）。
+            .with_claude_accounts(account_dirs),
     )?;
     // 作業セッションに渡す AI の構成（docs/agent-config.md）。
     service.enable_agent_plugins(config.agent_plugins())?;
-    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。
-    service.enable_claude_accounts(
+    // 企画ごとの Claude のアカウント（docs/claude-accounts.md）。作業セッションだけに使う。画面で選んだ
+    // 対応は claude-account-choices.json に残し、ファイルの対応より先に使う。
+    service.enable_claude_accounts_saved(
         claude_accounts,
         Arc::new(deck_agent::ProcessLoginCheck::default()),
+        settings.data_dir.join("claude-account-choices.json"),
     )?;
     // CI の直しの止めどころ。落ちた検査の名前は owner ごとのアカウントの gh で読む。
     service.enable_fix_loop(deck_service::FixLoop {

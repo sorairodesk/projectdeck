@@ -293,11 +293,35 @@ mod tests {
     }
 
     /// 実行できる偽物のスクリプトを置く。
+    /// 試験用のスクリプトを書き、動かせるようになるまで待ってから返す（process.rs の `script` と同じ）。
+    ///
+    /// 書いている間にほかの試験が子プロセスを作ると、その子が exec するまで書き込みの fd を持ち続け、
+    /// すぐ動かすと `Text file busy`（ETXTBSY）で落ちる。引数 `--probe` で一度動かせたら、その fd は
+    /// もう残っていない。
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path
+        for _ in 0..200 {
+            match Command::new(&path)
+                .arg("--probe")
+                .stdin(std::process::Stdio::null())
+                .status()
+            {
+                Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => {
+                    assert!(result.unwrap().success(), "{} を動かせない", path.display());
+                    return path;
+                }
+            }
+        }
+        panic!("{} が動かせるようにならない", path.display());
     }
 
     fn check_with(program: PathBuf) -> ProcessLoginCheck {

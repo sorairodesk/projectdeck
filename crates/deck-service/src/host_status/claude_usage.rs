@@ -26,6 +26,13 @@
 //! それを使い、なければトークン数と単価表（[`super::claude_prices`]）から出す。API の単価に直した目安で、
 //! サブスクリプションで払う額ではない。単価の分からないモデルの応答は金額に入れず、数だけ返す。
 //!
+//! # Claude のアカウント（#646）
+//!
+//! 5時間の枠はアカウントごとに別なので、`claude-accounts.json` に書いたアカウントのフォルダ
+//! （`CLAUDE_CONFIG_DIR`）の記録は、既定の置き場とは別に数える（[`ClaudeUsageReader::usage_by_account`]）。
+//! ブロック・金額・速さ・見込みはアカウントの中だけで出し、同じ応答を1回だけ数える決まりもアカウントの
+//! 中で守る。`GET /v2/host-status` の `claude_usage` は、今までどおり既定の置き場の分だけを返す。
+//!
 //! 内訳は、モデルごとと、セッションごと。セッションは記録の行の `sessionId`（なければファイルの名前）で
 //! 見分け、Deck のセッション（Deck が起動するときに `--session-id` で同じ ID を渡す）なら名前・企画・
 //! Track を付ける。Deck の外のセッションは1行にまとめる。
@@ -106,9 +113,59 @@ struct FileState {
     entries: Vec<UsageEntry>,
 }
 
+/// アカウント1つ（既定のログインは `None`）の利用枠。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountUsage {
+    /// `claude-accounts.json` に書いたアカウントの名前。既定のログインは `None`。
+    pub account: Option<String>,
+    /// 記録の置き場が1つもなければ `None`（この PC でそのアカウントを使っていない）。
+    pub usage: Option<ClaudeUsage>,
+}
+
+/// アカウントの今のブロックの残り（#683 で、枠が切れたら別のアカウントへ回すための読み手）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeBlockLeft {
+    /// 既定のログインは `None`。
+    pub account: Option<String>,
+    /// 今のブロックの終わり。直近の5時間に使っていなければ `None`（枠はまるごと残っている）。
+    pub ends_at: Option<Timestamp>,
+    /// ブロックの終わりまでの秒数。今のブロックがなければ 0。
+    pub secs_left: i64,
+    /// 今のブロックで使った合計のトークン。
+    pub used_tokens: i64,
+    /// 上限の目安（終わったブロックの最大）。終わったブロックがなければ `None`。
+    pub reference_tokens: Option<i64>,
+    /// 目安までの残りのトークン（0 より下にはしない）。目安がなければ `None`。
+    pub tokens_left: Option<i64>,
+    /// 今の速さが続いたときの、ブロックの終わりまでの合計の見込み。
+    pub projected_tokens: Option<i64>,
+}
+
+impl ClaudeBlockLeft {
+    /// 数えた利用枠から、今のブロックの残りを出す。
+    pub fn of(account: Option<String>, usage: &ClaudeUsage, now: Timestamp) -> Self {
+        let current = usage.current.as_ref();
+        let used_tokens = current.map_or(0, |block| block.tokens.total());
+        let reference_tokens = usage.largest_finished_tokens.filter(|tokens| *tokens > 0);
+        Self {
+            account,
+            ends_at: current.map(|block| block.ends_at),
+            secs_left: current.map_or(0, |block| {
+                (block.ends_at.unix_secs() - now.unix_secs()).max(0)
+            }),
+            used_tokens,
+            reference_tokens,
+            tokens_left: reference_tokens.map(|reference| (reference - used_tokens).max(0)),
+            projected_tokens: current.and_then(|block| block.projected_tokens),
+        }
+    }
+}
+
 /// 会話の記録から利用枠の使用を数える。サービスに1つ持ち、読んだ位置を使い回す。
 pub(crate) struct ClaudeUsageReader {
     roots: Vec<PathBuf>,
+    /// 既定とは別に数える、アカウントの名前と記録の置き場（`<CLAUDE_CONFIG_DIR>/projects`）。
+    accounts: Vec<(String, PathBuf)>,
     prices: PriceTable,
     files: Mutex<HashMap<PathBuf, FileState>>,
 }
@@ -118,6 +175,7 @@ impl ClaudeUsageReader {
     pub fn new(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
+            accounts: Vec::new(),
             prices: PriceTable::default(),
             files: Mutex::new(HashMap::new()),
         }
@@ -136,25 +194,60 @@ impl ClaudeUsageReader {
         Self::new(roots(config.as_deref(), home.as_deref()))
     }
 
-    /// いまの使用を数える。置き場が1つもなければ `None`（Claude Code を使っていない PC）。
-    /// `sessions` は Deck のセッション（内訳に名前・企画・Track を付ける）。
-    pub fn usage(&self, now: Timestamp, sessions: &[SessionInfo]) -> Option<ClaudeUsage> {
-        let roots: Vec<&PathBuf> = self.roots.iter().filter(|root| root.is_dir()).collect();
-        if roots.is_empty() {
-            return None;
+    /// 既定とは別に数えるアカウント（名前と `CLAUDE_CONFIG_DIR`）を足す。既定の置き場と同じフォルダや、
+    /// 同じフォルダの2度目は足さない（同じ記録を2つの枠に数えないため）。
+    pub fn with_accounts(mut self, accounts: impl IntoIterator<Item = (String, PathBuf)>) -> Self {
+        for (name, dir) in accounts {
+            let root = dir.join("projects");
+            let taken =
+                self.roots.contains(&root) || self.accounts.iter().any(|(_, kept)| kept == &root);
+            if !taken {
+                self.accounts.push((name, root));
+            }
         }
+        self
+    }
+
+    /// いまの使用を数える。置き場が1つもなければ `None`（Claude Code を使っていない PC）。
+    /// `sessions` は Deck のセッション（内訳に名前・企画・Track を付ける）。既定の置き場の分だけ。
+    #[cfg(test)]
+    pub fn usage(&self, now: Timestamp, sessions: &[SessionInfo]) -> Option<ClaudeUsage> {
+        self.usage_by_account(now, sessions)
+            .into_iter()
+            .next()
+            .and_then(|account| account.usage)
+    }
+
+    /// アカウントごとに数える。最初が既定のログイン（`account` が `None`）で、そのあとに足した順。
+    /// ブロックと同じ応答の見分けは、アカウントの中だけで行う。
+    pub fn usage_by_account(&self, now: Timestamp, sessions: &[SessionInfo]) -> Vec<AccountUsage> {
+        let groups: Vec<(Option<&str>, Vec<&PathBuf>)> =
+            std::iter::once((None, self.roots.as_slice()))
+                .chain(
+                    self.accounts
+                        .iter()
+                        .map(|(name, root)| (Some(name.as_str()), std::slice::from_ref(root))),
+                )
+                .map(|(name, roots)| (name, roots.iter().filter(|root| root.is_dir()).collect()))
+                .collect();
         let since = now.unix_secs() - LOOKBACK_SECS;
         let fresh_after =
             SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(since).unwrap_or_default());
-        let mut paths = Vec::new();
-        for root in roots {
-            collect_logs(root, 0, fresh_after, &mut paths);
-        }
+        let paths: Vec<Vec<PathBuf>> = groups
+            .iter()
+            .map(|(_, roots)| {
+                let mut paths = Vec::new();
+                for root in roots {
+                    collect_logs(root, 0, fresh_after, &mut paths);
+                }
+                paths
+            })
+            .collect();
 
         let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        let seen: HashSet<&PathBuf> = paths.iter().collect();
+        let seen: HashSet<&PathBuf> = paths.iter().flatten().collect();
         files.retain(|path, _| seen.contains(path));
-        for path in &paths {
+        for path in paths.iter().flatten() {
             let state = files.entry(path.clone()).or_insert(FileState {
                 read_to: 0,
                 entries: Vec::new(),
@@ -162,8 +255,24 @@ impl ClaudeUsageReader {
             read_new_lines(path, state);
             state.entries.retain(|entry| entry.at >= since);
         }
-        let entries: Vec<&UsageEntry> = files.values().flat_map(|state| &state.entries).collect();
-        Some(summarize(entries, now, since, &self.prices, sessions))
+        groups
+            .iter()
+            .zip(&paths)
+            .map(|((name, roots), paths)| {
+                let usage = (!roots.is_empty()).then(|| {
+                    let entries: Vec<&UsageEntry> = paths
+                        .iter()
+                        .filter_map(|path| files.get(path))
+                        .flat_map(|state| &state.entries)
+                        .collect();
+                    summarize(entries, now, since, &self.prices, sessions)
+                });
+                AccountUsage {
+                    account: name.map(str::to_owned),
+                    usage,
+                }
+            })
+            .collect()
     }
 }
 
@@ -982,5 +1091,140 @@ mod tests {
 
         let empty = ClaudeUsageReader::new(vec![dir.path().join("missing")]);
         assert!(empty.usage(now, &[]).is_none());
+    }
+
+    /// 既定のフォルダと、2つのアカウントのフォルダ（`lab`・`team`）に見本の記録を置く。`gone` は
+    /// フォルダのないアカウント。`now` は本物の時計（ファイルの更新時刻で選ぶため）。
+    fn three_accounts() -> (tempfile::TempDir, ClaudeUsageReader, Timestamp) {
+        let dir = tempfile::tempdir().unwrap();
+        let wall = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let ago = |minutes: i64| at(wall - minutes * 60).to_string();
+        let write = |config: &str, name: &str, lines: &[String]| {
+            let project = dir.path().join(config).join("projects/-work-app");
+            fs::create_dir_all(&project).unwrap();
+            let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            fs::write(project.join(name), body).unwrap();
+        };
+        // 既定：2時間前に始めた、今のブロック。
+        write(
+            ".claude",
+            "d.jsonl",
+            &[
+                line(&ago(120), "d1", "r1", 100, 0),
+                line(&ago(60), "d2", "r2", 200, 0),
+            ],
+        );
+        // lab：7時間前に終わったブロックと、30分前からの今のブロック。既定と同じ応答も1つ写っている。
+        write(
+            ".claude-lab",
+            "l.jsonl",
+            &[
+                line(&ago(9 * 60), "l1", "r1", 1000, 0),
+                line(&ago(30), "l2", "r2", 10, 0),
+                line(&ago(20), "d1", "r1", 100, 0),
+            ],
+        );
+        write(
+            ".claude-lab",
+            "copy.jsonl",
+            &[line(&ago(30), "l2", "r2", 10, 0)],
+        );
+        // team：直近の5時間に使っていない。
+        write(
+            ".claude-team",
+            "t.jsonl",
+            &[line(&ago(8 * 60), "t1", "r1", 3000, 0)],
+        );
+        let reader = ClaudeUsageReader::new(vec![dir.path().join(".claude/projects")])
+            .with_accounts([
+                ("lab".to_string(), dir.path().join(".claude-lab")),
+                ("team".to_string(), dir.path().join(".claude-team")),
+                ("gone".to_string(), dir.path().join(".claude-gone")),
+                // 既定と同じフォルダは、2つの枠に数えない。
+                ("same".to_string(), dir.path().join(".claude")),
+            ]);
+        (dir, reader, at(wall))
+    }
+
+    #[test]
+    fn each_account_has_its_own_blocks() {
+        let (_dir, reader, now) = three_accounts();
+        let all = reader.usage_by_account(now, &[]);
+        let names: Vec<Option<&str>> = all.iter().map(|a| a.account.as_deref()).collect();
+        assert_eq!(names, [None, Some("lab"), Some("team"), Some("gone")]);
+
+        // 既定：今のブロックは既定の2つの応答だけ（lab に写った d1 は lab の枠で数える）。
+        let default = all[0].usage.as_ref().unwrap();
+        let current = default.current.as_ref().unwrap();
+        assert_eq!(current.tokens.total(), 112 + 212);
+        assert_eq!(current.requests, 2);
+        assert!(default.finished.is_empty());
+
+        // lab：今のブロックは l2 と d1（同じ l2 は記録をまたいでも1回）。終わったブロックは l1 だけ。
+        let lab = all[1].usage.as_ref().unwrap();
+        assert_eq!(lab.current.as_ref().unwrap().tokens.total(), 22 + 112);
+        assert_eq!(lab.current.as_ref().unwrap().requests, 2);
+        assert_eq!(lab.largest_finished_tokens, Some(1012));
+        assert_eq!(lab.finished.len(), 1);
+
+        // team：今のブロックはなく、終わったブロックが1つ。
+        let team = all[2].usage.as_ref().unwrap();
+        assert!(team.current.is_none());
+        assert_eq!(team.largest_finished_tokens, Some(3012));
+
+        // フォルダのないアカウントは、落ちずに `None`。
+        assert_eq!(all[3].usage, None);
+    }
+
+    #[test]
+    fn the_default_total_is_the_same_as_without_accounts() {
+        let (dir, reader, now) = three_accounts();
+        let plain = ClaudeUsageReader::new(vec![dir.path().join(".claude/projects")]);
+        assert_eq!(reader.usage(now, &[]), plain.usage(now, &[]));
+        assert_eq!(
+            reader.usage_by_account(now, &[])[0].usage,
+            plain.usage(now, &[])
+        );
+        // 読み直しても同じ（読んだ位置をアカウントの間で取り違えない）。
+        assert_eq!(reader.usage(now, &[]), plain.usage(now, &[]));
+    }
+
+    #[test]
+    fn block_left_reads_the_current_block_against_the_largest_finished() {
+        let (_dir, reader, now) = three_accounts();
+        let all = reader.usage_by_account(now, &[]);
+        let lab = ClaudeBlockLeft::of(Some("lab".into()), all[1].usage.as_ref().unwrap(), now);
+        assert_eq!(lab.used_tokens, 134);
+        assert_eq!(lab.reference_tokens, Some(1012));
+        assert_eq!(lab.tokens_left, Some(1012 - 134));
+        let ends = lab.ends_at.unwrap().unix_secs();
+        assert_eq!(lab.secs_left, ends - now.unix_secs());
+        assert!(lab.secs_left > 0 && lab.secs_left <= BLOCK_SECS);
+
+        // 今のブロックがなければ、残りの時間は 0 で、目安までまるごと残っている。
+        let team = ClaudeBlockLeft::of(Some("team".into()), all[2].usage.as_ref().unwrap(), now);
+        assert_eq!(
+            (team.ends_at, team.secs_left, team.used_tokens),
+            (None, 0, 0)
+        );
+        assert_eq!(team.tokens_left, Some(3012));
+
+        // 目安がなければ、残りのトークンは分からない。
+        let default = ClaudeBlockLeft::of(None, all[0].usage.as_ref().unwrap(), now);
+        assert_eq!(default.reference_tokens, None);
+        assert_eq!(default.tokens_left, None);
+    }
+
+    #[test]
+    fn no_account_folders_on_a_pc_is_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = ClaudeUsageReader::new(vec![dir.path().join("missing")])
+            .with_accounts([("lab".to_string(), dir.path().join(".claude-lab"))]);
+        let all = reader.usage_by_account(at(1_800_000_000), &[]);
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|a| a.usage.is_none()));
     }
 }
