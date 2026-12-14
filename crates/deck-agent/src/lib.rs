@@ -19,6 +19,7 @@
 
 mod base;
 mod check;
+mod cli_version;
 mod dot;
 mod draft;
 mod executor;
@@ -39,6 +40,7 @@ mod trace;
 
 pub use base::*;
 pub use check::*;
+pub use cli_version::{CliVersion, Probe as CliVersionProbe};
 pub use dot::*;
 pub use draft::*;
 pub use executor::*;

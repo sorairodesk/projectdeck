@@ -77,6 +77,11 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
+    /// 起動する前に読んだ CLI の版（#225 の③）。`init` の `claude_code_version` が届いたら置き換わる。
+    pub(crate) fn note_cli_version(&mut self, version: String) {
+        self.session.cli_version = Some(version);
+    }
+
     pub fn new(spec: &LaunchSpec, id: SessionId, host: HostId, pid: u32) -> Self {
         let parent = match &spec.start {
             StartFrom::Fork(from) => Some(from.clone()),

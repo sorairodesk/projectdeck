@@ -28,7 +28,11 @@
 //!   モード・設定のハッシュ。起動の記録がない古いセッションは、セッションのモデルと effort だけ。
 //!   ハーネスは、起動に使った AI の構成（`agent_config_uses`）の名前ごとの最後の commit。モデルを
 //!   決めた層（`model_source`。起動の要求・Track・企画・fork の元・ハーネス・役割の既定、#613）は、
-//!   最後の起動の記録から。層を残す前に起動した記録は持たない。
+//!   最後の起動の記録から。層を残す前に起動した記録は持たない。最後の起動の時刻（`launched_at`）
+//!   も残し、行から Track の起動の記録を辿れるようにする。実行役の CLI の版（`harness_version`、
+//!   #225 の③）は、セッションの記録の版で、最後の実行の版（CLI が `init` で知らせたもの。知らせる
+//!   前に終わったら `--version` で読んだもの）。起動の記録を残さない続き（待機中のセッションの使い
+//!   直し）のあとは、`launched_at` の起動より後の実行の版になることがある。
 //! - 費用・ターン数・時間は、そのセッションのターンの終わり（`TurnFinished`）の、セッションの初めからの
 //!   累計。同じ Track がもう一度決着したら、同じ（Track, セッション）の新しい行が前の行に代わる
 //!   （集計は新しい方だけを使う）。2つ以上の Track に紐づくセッションは、どの Track の行にも全額が
@@ -159,6 +163,15 @@ pub(crate) struct RunRecord {
     /// 起動の記録の数（設定を変えて起こし直した回数 + 1）。
     #[serde(default)]
     pub launches: u32,
+    /// 最後の起動の時刻（最後の起動の記録の `at`）。Track の起動の記録（`session_launches`）を、この
+    /// セッションとこの時刻で辿る（#225 の③）。起動の記録がなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launched_at: Option<Timestamp>,
+    /// 実行役の CLI の版（#225 の③）。セッションの最後の実行の版で、CLI が `init` で知らせたもの、
+    /// 知らせる前に終わったときは `--version` で読んだもの。`launched_at` の起動の版とは限らない
+    /// （起動の記録を残さない続きがあるため）。分からなければ省く。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness: Vec<HarnessUse>,
     /// 費用（100万分の1ドル）。
@@ -676,6 +689,8 @@ fn settle_lines(
                 settings_hash: last.map(|s| s.settings_hash.clone()),
                 model_source: last.and_then(|s| s.model_source),
                 launches: u32::try_from(stamps.len()).unwrap_or(u32::MAX),
+                launched_at: last.map(|s| s.at),
+                harness_version: session.cli_version.clone(),
                 harness: harness_of(store.agent_config_uses(&session.id).unwrap_or_default()),
                 cost_micro_usd: turns.cost_micro_usd,
                 input_tokens: turns.input_tokens,
@@ -1083,6 +1098,8 @@ mod tests {
                 settings_hash: Some("0123".into()),
                 model_source: Some(ModelSource::Track),
                 launches: 1,
+                launched_at: Some(stamp(1)),
+                harness_version: Some("2.1.40".into()),
                 harness: vec![],
                 cost_micro_usd: 10,
                 input_tokens: 1,
@@ -1292,6 +1309,16 @@ mod tests {
             panic!("{later}");
         };
         assert_eq!(run.model_source, None);
+        // 最後の起動の時刻と CLI の版を残す前の行も読める（#225 の③）。
+        let mut older: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let fields = older.as_object_mut().unwrap();
+        assert!(fields.remove("launched_at").is_some());
+        assert_eq!(fields.remove("harness_version"), Some("2.1.40".into()));
+        let OutcomeLine::Run { run, .. } = serde_json::from_value::<OutcomeLine>(older).unwrap()
+        else {
+            panic!("{text}");
+        };
+        assert_eq!((run.launched_at, run.harness_version), (None, None));
     }
 
     #[test]
