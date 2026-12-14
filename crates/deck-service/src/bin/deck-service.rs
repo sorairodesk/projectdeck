@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use deck_agent::otel::TraceExport;
 use deck_agent::{
-    AgentCheck, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime, DEFAULT_AGENT_CHECK_TIMEOUT,
-    ProcessCliLauncher, ProcessPool, run_agent_check,
+    AgentCheck, AntigravityPrReviewer, ClaudeIdeaDrafter, ClaudePrReviewer, ClaudeRuntime,
+    DEFAULT_AGENT_CHECK_TIMEOUT, PrReviewer, ProcessCliLauncher, ProcessPool, run_agent_check,
 };
 use deck_api::HostId;
 use deck_service::{
@@ -118,6 +118,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
             Vec::new()
         }
     };
+    // 別の目のレビュー（設定の隣の second-review.json、#685）。読めなければ、確かめるときは断り、
+    // 起動するときは使わずに続ける（2人目のレビューは merge を止めないので、なくても動く）。
+    let second_review = match deck_service::load_second_review(Path::new(path)) {
+        Ok(settings) => settings,
+        Err(error) if check => return Err(error.into()),
+        Err(error) => {
+            eprintln!("deck-service: {error}（別の目のレビューは使わない）");
+            None
+        }
+    };
+    if let Some(settings) = second_review.as_ref().filter(|s| !s.ignored.is_empty()) {
+        eprintln!(
+            "deck-service: {} の知らない欄を読み飛ばした: {}",
+            deck_service::SECOND_REVIEW_FILE,
+            settings.ignored.join("、")
+        );
+    }
     // 危ない設定の組み合わせ。待ち受けを始める前に調べる。
     let findings = examine_config(&config, Path::new(path));
     if check {
@@ -399,9 +416,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
         // キューに入れるかの判断は、AI でなく決まりで行う。
         let reviewer = ClaudePrReviewer::new(
             ProcessCliLauncher::default(),
-            review_dir,
+            review_dir.clone(),
             config.default_models().coordinator,
         );
+        // 2人目のレビュー担当（別の会社のモデル、#685）。読むだけで merge は止めない。マージキューにつなぐ
+        // のは #685 の続き（merge の区画）なので、今は組み立てて名前を知らせるだけにする。
+        if let Some(settings) = &second_review {
+            let second = AntigravityPrReviewer::new(
+                settings.program.clone(),
+                review_dir.join("antigravity"),
+                settings.model.clone(),
+            )
+            .with_timeout(settings.timeout);
+            eprintln!(
+                "deck-service: 別の目のレビュー: {}（区画 {}、ファイル {} 件。マージキューにはまだつないでいない）",
+                second.name(),
+                settings.lanes.join("・"),
+                settings.paths.len()
+            );
+        }
         service.enable_merge_queue(MergeQueue::new(
             queue_repos,
             Arc::new(GitHubMergeQueue::default().with_accounts(gh_accounts.clone())),

@@ -488,7 +488,8 @@ pub(crate) fn agent_error(error: AgentError) -> ApiError {
         | AgentError::Io(_)
         | AgentError::Protocol(_)
         | AgentError::Draft(_)
-        | AgentError::Review(_) => ApiErrorKind::Upstream,
+        | AgentError::Review(_)
+        | AgentError::ReviewSkipped(_) => ApiErrorKind::Upstream,
         AgentError::EditRefused(_) => ApiErrorKind::Invalid,
     };
     api_error(kind, error.to_string())
