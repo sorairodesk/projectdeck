@@ -23,6 +23,11 @@ pub async fn fetch_cost_ledger() -> Result<deck_api::CostLedger, ClientError> {
     json_call("GET", DeviceRoute::GetCostLedger.path(), None).await
 }
 
+/// 期間を決めた費用の台帳（#229）。`path` は [`crate::cost_ledger::api_path`] で作る。
+pub async fn fetch_cost_ledger_at(path: &str) -> Result<deck_api::CostLedger, ClientError> {
+    json_call("GET", path, None).await
+}
+
 /// 開発に使う端末と、その「開発に使える」の印（`GET /v2/devices`）。
 pub async fn fetch_devices() -> Result<DeviceList, ClientError> {
     json_call("GET", DeviceRoute::ListDevices.path(), None).await
