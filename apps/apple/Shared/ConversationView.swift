@@ -249,10 +249,8 @@ struct ConversationView: View {
         .padding(.bottom, 8)
     }
 
-    /// この会話の送り先。bot のセッションへは coordinator 経由で送る（ウェイクアップとセッション切り替えを処理する）。
-    private var outboxTarget: OutboxTarget {
-        model.coordinatorSessions[sessionID].map(OutboxTarget.coordinator) ?? .session(sessionID)
-    }
+    /// この会話の送り先。bot のセッションへは coordinator 経由で送る。
+    private var outboxTarget: OutboxTarget { model.messageTarget(for: sessionID) }
 
     private func send() {
         let text = draft
