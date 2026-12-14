@@ -8,12 +8,15 @@ name: A11y browser
 # 同じ headless Chrome で、起動の速さも測る（startup の job、startup.mjs）。本番と同じ release の分けた
 # WASM を作り、見本のデータの #/ が描けるまでの時間と、最初に読む量を表にして実行の要約に出す。
 # 数を出すだけで、遅くても失敗にしない。本番の画面から集めた実測（#243、#/perf）と並べて見る。
+# axe と同じビルドで、判断・スレッドへの返信・看板をキーボードだけで通せるかも見る（keyboard.mjs）。
+# 見本のデータ（--sample）の見本のサーバーを別に立てる。結果は実行の要約に表で出す。
 on:
   workflow_dispatch:
   pull_request:
     paths:
       - crates/deck-web/a11y-browser/**
       - crates/deck-web/a11y-browser-baseline.txt
+      - crates/deck-web/a11y-keyboard-baseline.txt
       - .github/workflows/a11y-browser.yml
   push:
     branches: [develop]
@@ -50,10 +53,13 @@ jobs:
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       - name: 見本のサーバーのビルド
+        id: server
         run: cargo build -p deck-service --example dev_server --locked
       - name: 画面の debug のビルド
+        id: web
         run: crates/deck-web/build.sh --dev target/a11y-web
       - name: 検査の道具の導入
+        id: tools
         working-directory: crates/deck-web/a11y-browser
         run: npm ci --no-audit --no-fund
       - name: ブラウザで検査する
@@ -67,12 +73,27 @@ jobs:
           done
           CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
             node crates/deck-web/a11y-browser/run.mjs target/a11y-web http://127.0.0.1:18767
+      # axe が落ちても、同じビルドでキーボードの流れは確かめる。
+      - name: キーボードだけで流れを通す
+        if: ${{ !cancelled() && steps.server.outcome == 'success' && steps.web.outcome == 'success' && steps.tools.outcome == 'success' }}
+        run: |
+          target/debug/examples/dev_server --sample 127.0.0.1:18769 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for _ in $(seq 1 60); do
+            curl -fsS -o /dev/null http://127.0.0.1:18769/v2/state && break
+            sleep 1
+          done
+          CHROME_PATH="$(command -v google-chrome || command -v chromium)" \
+            node crates/deck-web/a11y-browser/keyboard.mjs target/a11y-web http://127.0.0.1:18769
       - name: 結果を保存
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: a11y-browser-report
-          path: crates/deck-web/a11y-browser/report.txt
+          path: |
+            crates/deck-web/a11y-browser/report.txt
+            crates/deck-web/a11y-browser/keyboard.txt
           if-no-files-found: ignore
 
   startup:
