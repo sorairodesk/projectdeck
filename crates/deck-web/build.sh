@@ -13,6 +13,9 @@
 # 最初に読む deck_web_bg.wasm を小さくする。無ければ今までどおり1つの WASM を作る（動きは同じ）。
 # 入れ方: cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary
 # DECK_WASM_SPLIT にコマンドの場所を渡してもよく、DECK_WASM_SPLIT=off で分けない。
+# wasm-opt（binaryen）があれば、配る WASM（wasm-bindgen を通した deck_web_bg.wasm と、分けた部品の全部）に
+# かけて小さくする。無ければ今までどおりかけずに作る（動きは同じ）。DECK_WASM_OPT にコマンドの場所を渡してもよく、
+# DECK_WASM_OPT=off でかけない。入れ方: cargo install --locked wasm-opt@0.116.1（binaryen 116 を入れる）
 # crates/deck-web/build.sh --dev [出力先] は、最適化しない debug のビルドで手早く作る。UI pick と
 # Monaco は入れない。ブラウザでのアクセシビリティの検査（a11y-browser/、#220）が使う。本番には使わない。
 set -euo pipefail
@@ -40,6 +43,54 @@ cd "$(dirname "$0")/../.."
 wasm_budget_first=810000
 wasm_budget_part=150000
 wasm_budget_total=2250000
+
+# wasm-opt のかけ方。分けたあと・wasm-bindgen のあとに、1つずつかける。
+# - 分ける前には置けない：wasm-split-cli はリンカが残す再配置の情報（--emit-relocs）を見て分けるが、wasm-opt は
+#   それを消す。wasm-bindgen の前にも置けない：wasm-bindgen は自分の飾りの節と関数を読んで JS を作る。
+# - 部品どうしは、本体の関数の表の決まった番号と、表・メモリ・global の export の名前でつながる。wasm-opt は
+#   export を消さず、export した表の中身（番号）も動かさない。かける前とあとで import・export の名前と、表に
+#   入れる位置と数が同じことを、全部の部品で確かめた。export を消す指定（--remove-unused-module-elements の強い
+#   もの、--closed-world など）は使わない。
+# - -Oz・-Os をそのまま使うと、1か所からしか呼ばれない関数を大きさの上限なしに埋め込み、そのままの大きさは
+#   減るが gzip では最初の分が約 12% 増えた。埋め込む大きさを 10 に抑えた -O2 が gzip で一番小さかった
+#   （-Oz・-Os・-O2 と上限 0〜80 を比べた）。
+# - 機能（bulk memory など）は rustc の wasm32-unknown-unknown の既定に合わせて書く。書かないと検証で落ちる。
+wasm_opt_args=(-O2 --one-caller-inline-max-function-size 10
+    --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext
+    --enable-reference-types --enable-multivalue --enable-mutable-globals)
+
+# wasm-opt のコマンド。無いか off なら空にする。
+find_wasm_opt() {
+    local tool="${DECK_WASM_OPT:-wasm-opt}"
+    if [ "$tool" = off ]; then
+        echo "DECK_WASM_OPT=off なので、wasm-opt をかけない" >&2
+        return 0
+    fi
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "wasm-opt が無いので、かけずに作る（cargo install --locked wasm-opt@0.116.1）" >&2
+        return 0
+    fi
+    echo "$tool"
+}
+
+# 引数の WASM に、その場で wasm-opt をかける。
+optimize_wasm() {
+    local tool="$1"
+    shift
+    local f
+    for f in "$@"; do
+        # wasm-split-cli が書く名前の節の新しい形（id 3）を binaryen 116 は知らず、部品ごとに警告を出す。
+        # 名前の節は配る WASM には要らない（wasm-opt は既定で落とす）ので、その警告だけを省く。
+        if ! "$tool" "${wasm_opt_args[@]}" "$f" -o "$f.opt" 2>"$f.log"; then
+            cat "$f.log" >&2
+            rm -f "$f.log" "$f.opt"
+            return 1
+        fi
+        grep -v 'unknown name subsection' "$f.log" >&2 || true
+        rm -f "$f.log"
+        mv "$f.opt" "$f"
+    done
+}
 
 build_wasm() {
     # 引数は cargo build に足すもの（分ける時の --features split）。
@@ -81,22 +132,48 @@ if [ "${1:-}" = "--check-size" ]; then
     wasm-bindgen --target web --no-typescript --keep-lld-exports --no-demangle \
         --out-dir "$split_dir/out" "$split_dir/deck_web.wasm"
     gz() { gzip -9c "$1" | wc -c; }
-    first="$(gz "$split_dir/out/deck_web_bg.wasm")"
     printf '（wasm-bindgen を通す前の最初の分: gzip %s バイト）\n' "$(gz "$split_dir/deck_web.wasm")"
-    total="$first"
-    largest=0
-    largest_name=-
-    rows=""
+    # 配る WASM を1か所に集めて測る。wasm-opt をかけるなら、かける前も測って並べる。
+    parts_dir="$split_dir/parts"
+    mkdir -p "$parts_dir"
+    cp "$split_dir/out/deck_web_bg.wasm" "$parts_dir/"
     for f in "$split_dir"/split_*.wasm "$split_dir"/chunk_*.wasm; do
-        [ -f "$f" ] || continue
-        n="$(gz "$f")"
-        total=$((total + n))
-        rows+="$n $(basename "$f")"$'\n'
-        if [ "$n" -gt "$largest" ]; then
-            largest="$n"
-            largest_name="$(basename "$f")"
-        fi
+        if [ -f "$f" ]; then cp "$f" "$parts_dir/"; fi
     done
+    # measure は、最初の分・一番大きい部品とその名前・合計を first largest largest_name total に入れる。
+    measure() {
+        first="$(gz "$parts_dir/deck_web_bg.wasm")"
+        total="$first"
+        largest=0
+        largest_name=-
+        rows=""
+        for f in "$parts_dir"/split_*.wasm "$parts_dir"/chunk_*.wasm; do
+            [ -f "$f" ] || continue
+            n="$(gz "$f")"
+            total=$((total + n))
+            rows+="$n $(basename "$f")"$'\n'
+            if [ "$n" -gt "$largest" ]; then
+                largest="$n"
+                largest_name="$(basename "$f")"
+            fi
+        done
+    }
+    measure
+    opt_tool="$(find_wasm_opt)"
+    if [ -n "$opt_tool" ]; then
+        before_first="$first"
+        before_largest="$largest"
+        before_total="$total"
+        optimize_wasm "$opt_tool" "$parts_dir"/*.wasm
+        measure
+        echo "wasm-opt をかけた（$("$opt_tool" --version)、${wasm_opt_args[*]:0:3}）:"
+        printf '  %s: gzip %s → %s バイト（%s）\n' \
+            最初に読む分 "$before_first" "$first" "$(awk -v a="$before_first" -v b="$first" 'BEGIN { printf "%+.1f%%", (b - a) * 100 / a }')" \
+            一番大きい部品 "$before_largest" "$largest" "$(awk -v a="$before_largest" -v b="$largest" 'BEGIN { printf "%+.1f%%", (b - a) * 100 / a }')" \
+            全部の合計 "$before_total" "$total" "$(awk -v a="$before_total" -v b="$total" 'BEGIN { printf "%+.1f%%", (b - a) * 100 / a }')"
+    else
+        echo "wasm-opt をかけなかった。下はかけない大きさ"
+    fi
     echo "画面ごとの部品（gzip、大きい順）:"
     printf '%s' "$rows" | sort -rn | awk '{ printf "  %9d  %s\n", $1, $2 }'
     printf '最初に読む WASM: gzip %s バイト（予算 %s）\n' "$first" "$wasm_budget_first"
@@ -176,6 +253,14 @@ if $split; then
     fi
 else
     wasm-bindgen --target web --no-typescript --out-dir "$out" "$wasm"
+fi
+# 配る WASM に wasm-opt をかける（上の wasm_opt_args の説明）。debug のビルドにはかけない。
+if ! $dev; then
+    opt_tool="$(find_wasm_opt)"
+    if [ -n "$opt_tool" ]; then
+        optimize_wasm "$opt_tool" "$out"/*.wasm
+        echo "wasm-opt をかけた（$("$opt_tool" --version)）"
+    fi
 fi
 cp crates/deck-web/tokens.css crates/deck-web/manifest.webmanifest "$out/"
 # style.css は区画ごとのファイル（crates/deck-web/style/NNN-<区画>.css）を名前の順につないで作る。
