@@ -91,6 +91,12 @@ pub trait WorkSource: Send + Sync {
 /// deck-agent が持つ。準拠テストは [`crate::conformance::check_agent_source`]。
 pub trait AgentSource: Send + Sync {
     fn fetch_sessions(&self, now: Timestamp) -> Result<Fetched<AgentSession>, SourceError>;
+
+    /// セッションを見つけた Claude のアカウントの名前（#646）。既定のアカウントで見つけたもの、
+    /// 見つけていないもの、アカウントを分けない取得元は `None`。API には出さない。
+    fn account_of(&self, _id: &deck_api::SessionId) -> Option<String> {
+        None
+    }
 }
 
 /// 終了したコマンドの結果。

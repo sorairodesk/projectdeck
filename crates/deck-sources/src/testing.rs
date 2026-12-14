@@ -10,10 +10,10 @@ use crate::{CommandOutput, CommandRunner, GH_CONFIG_DIR, SourceError};
 #[derive(Default)]
 pub(crate) struct FakeRunner {
     responses: HashMap<String, Result<CommandOutput, SourceError>>,
-    /// `GH_CONFIG_DIR` ごとの応答。決めてあれば `responses` より先に使う。
+    /// `GH_CONFIG_DIR`（`CLAUDE_CONFIG_DIR`）ごとの応答。決めてあれば `responses` より先に使う。
     responses_in: HashMap<(String, Option<String>), Result<CommandOutput, SourceError>>,
     pub calls: Mutex<Vec<String>>,
-    /// 呼び出しごとに渡された `GH_CONFIG_DIR`（`calls` と同じ順）。渡されなければ `None`。
+    /// 呼び出しごとに渡された `GH_CONFIG_DIR` か `CLAUDE_CONFIG_DIR`（`calls` と同じ順）。渡されなければ `None`。
     pub dirs: Mutex<Vec<Option<String>>>,
 }
 
@@ -61,7 +61,7 @@ impl CommandRunner for FakeRunner {
         let line = format!("{program} {}", args.join(" "));
         let dir = env
             .iter()
-            .find(|(key, _)| *key == GH_CONFIG_DIR)
+            .find(|(key, _)| *key == GH_CONFIG_DIR || *key == crate::claude::CLAUDE_CONFIG_DIR)
             .map(|(_, value)| value.to_string_lossy().into_owned());
         // 2つの記録を同じ順にするため、両方のロックを取ってから足す。
         let mut calls = self.calls.lock().unwrap();

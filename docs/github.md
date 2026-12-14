@@ -237,7 +237,8 @@ PR の作業の Issue（作業の Issue と、PR が入っている Track につ
 - **優先**：`merge:priority` ラベルを付けます。
   - 追いつかせは、優先の PR を番号に関わらず先に見ます。今 merge できる PR やチェックの走っている PR があれば、それを待ってから優先の PR を追いつかせます（走っている CI を無駄にしないため）。
   - Deck のマージキューは、優先の PR を先に読み、先にキューに入れます。もう並んでいる PR の順は変えません。
-- **依存の更新**（`service/merge_queue/deps.rs`）：Dependabot の PR は自動マージしません（`auto-merge.yml` の許可リストに入れていません）。Deck の作業セッションのブランチから出ていないので外部 PR として扱い、独立レビューにもキューにも自動では入れず、追いつかせもしません。merge は利用者が中身を見て決めます。
+- **依存の更新**（`service/merge_queue/deps.rs`）：Dependabot の PR は自動マージしません（`auto-merge.yml` の許可リストに入れていません）。Deck の作業セッションのブランチから出ていないので外部 PR として扱い、独立レビューにもキューにも自動では入れず、追いつかせもしません。
+  - 版上げは、`ci` の区画の作業が入れます。変更履歴で大きな版の変わり目（設定の形・既定の変わったこと・要る Node と runner の版・SHA と版の注記の一致）を確かめ、同じ変更に要る直しを足した PR を自分の枝から develop へ出し、Dependabot の PR は閉じます。
   - 読む手がかりに、Deck が更新の大きさのラベルを1つ付けます：`deps:major`・`deps:minor`・`deps:patch`。題と本文（変更履歴の `<details>` より前）の「from 〈版〉 to 〈版〉」を比べ、まとめた PR はいちばん大きい更新に合わせます。版が読めない（SHA・`stable` など）、比べるものがない、`0.x` の minor が変わる、のどれかは major にします。
   - 見分けるのは、作者が `dependabot[bot]` で、head が同じリポジトリの `dependabot/` のブランチの PR です。Dependabot の PR では Actions のトークンが読み取りだけになるので、ラベルは Deck の定期の処理で付けます。
   - 止めるときは、その `merge_queue` の項目に `"dependency_labels": false` を書きます（この項目を知らない前の版に戻すときは、項目を消します）。
