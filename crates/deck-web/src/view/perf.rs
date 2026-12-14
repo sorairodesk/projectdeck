@@ -14,7 +14,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::browser;
 use crate::client;
-use crate::perf::{self, PerfQueue};
+use crate::perf::{self, PerfQueue, Ready};
 
 /// 狭い画面（スマホの並び、`style/240-responsive.css` の 759px 以下）の境目。
 const NARROW_MAX_PX: f64 = 759.0;
@@ -83,7 +83,8 @@ pub fn install() {
         run.set(run.get() + 1);
         run.get()
     });
-    wait_until_ready(run, PerfOp::Startup, 0.0);
+    // 子の画面は、このあとで組み立てられる。最初の描画のあとから「読み込み中…」の数を見る。
+    next_frame(move || wait_until_ready(run, PerfOp::Startup, 0.0));
 }
 
 /// 画面を移った。移る前（行き先の信号を変える前）に呼ぶ。`None`（測らない画面）でも、前の画面の
@@ -129,18 +130,21 @@ fn wait_until_ready(run: u64, op: PerfOp, start: f64) {
         if PAGE_RUN.with(Cell::get) != run || HIDDEN.with(Cell::get) != hidden {
             return;
         }
-        if now() - began > perf::WAIT_LIMIT_MS {
-            return;
-        }
-        if LOADING.with(Cell::get) > 0 {
-            next_frame(move || step(run, op, start, began, hidden));
-            return;
-        }
-        after_next_paint(move || {
-            if PAGE_RUN.with(Cell::get) == run && HIDDEN.with(Cell::get) == hidden {
+        match perf::ready(LOADING.with(Cell::get), now() - began) {
+            Ready::GiveUp => {}
+            Ready::Wait => next_frame(move || step(run, op, start, began, hidden)),
+            Ready::Settle => after_next_paint(move || {
+                if PAGE_RUN.with(Cell::get) != run || HIDDEN.with(Cell::get) != hidden {
+                    return;
+                }
+                // 区切る直前にも確かめる。待つあいだに読み込み中が出ていたら、待ちに戻す。
+                if LOADING.with(Cell::get) > 0 {
+                    step(run, op, start, began, hidden);
+                    return;
+                }
                 record(op, now() - start);
-            }
-        });
+            }),
+        }
     }
     step(run, op, start, began, hidden);
 }
