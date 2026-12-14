@@ -5,12 +5,12 @@ use deck_api::{
     ChatLine, MessageRef, ProjectId, SessionId, SessionState, ThreadAnchor, ThreadId, ThreadPage,
 };
 use leptos::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 
-use crate::base::{ClientError, RetryKey};
+use crate::base::ClientError;
 use crate::client;
-use crate::composer::DraftKey;
+use crate::composer::{DraftKey, put_back};
 use crate::day_break::{Dated, keyed, with_day_breaks};
+use crate::outbox::Outbox;
 use crate::sync::Shared;
 use crate::unread::{self, Before};
 use crate::view::composer::{Composer, ComposerSlot, Draft};
@@ -19,6 +19,7 @@ use crate::view::load::load;
 use crate::view::markdown::markdown_view;
 use crate::view::quote_reply::quote_button;
 use crate::view::saver::saver_signal;
+use crate::view::send_queue::{OutboxView, drain_outbox, drain_outbox_then, resume_on_connect};
 use crate::view::start_thread::StartThreadButton;
 use crate::view::time::{local_date, local_time};
 use crate::view::trace::SessionTraceView;
@@ -161,7 +162,7 @@ pub fn ThreadChat(
                 />
             </ol>
             {move || working().then(|| view! { <p class="weak" role="status">"返答を待っています…"</p> })}
-            <ThreadWrite thread=thread data=data sent=sent />
+            <ThreadWrite shared=shared thread=thread data=data sent=sent />
         </section>
     }
 }
@@ -226,14 +227,103 @@ enum WriteMode {
     Reply,
 }
 
+/// 送る欄1つ分の待ち行列。書き方の札を切り替えても続くよう、[`ThreadWrite`] が持つ。
+#[derive(Clone, Copy)]
+struct Lane {
+    outbox: RwSignal<Outbox>,
+    running: RwSignal<bool>,
+}
+
+impl Lane {
+    fn new() -> Self {
+        Self {
+            outbox: RwSignal::new(Outbox::default()),
+            running: RwSignal::new(false),
+        }
+    }
+}
+
 /// 下の欄。書き方を切り替える札と、選んだ書き方の欄。取り違えないよう、札で今の書き方をいつも見せる。
+///
+/// どちらの欄も、押した文はセッションの送る欄と同じ待ち行列（[`crate::outbox`]）に入れ、押した順に1つずつ
+/// 送る。つながらなければ待ち、つながったら押した順に同じ鍵で送る（#219）。待ち行列は札を切り替えても残る。
 #[component]
 fn ThreadWrite(
+    shared: Shared,
     thread: ThreadId,
     data: RwSignal<Option<ThreadPage>>,
     sent: RwSignal<u32>,
 ) -> impl IntoView {
     let mode = RwSignal::new(WriteMode::Ask);
+    let thread = StoredValue::new(thread);
+    let draft = Draft::new(Some(thread.with_value(|t| DraftKey::Thread(t).key())));
+    let ask = Lane::new();
+    let reply = Lane::new();
+    let reply_text = RwSignal::new(String::new());
+    let reply_area = NodeRef::<leptos::html::Textarea>::new();
+    // 画面を移るとき、まだ送っていない相談の文は下書きとして残す（セッションの送る欄と同じ）。
+    // 返信だけの欄は下書きを残さない。
+    on_cleanup(move || {
+        let in_flight = ask.running.try_get_untracked().unwrap_or(false);
+        if let Some(unsent) = ask
+            .outbox
+            .try_with_untracked(|o| o.unsent(in_flight))
+            .flatten()
+        {
+            draft.keep_unsent(&unsent);
+        }
+    });
+
+    let drain_ask = move || {
+        let Some(thread) = thread.try_get_value() else {
+            return;
+        };
+        drain_outbox(
+            ask.outbox,
+            ask.running,
+            move |body: String, images, key| {
+                let thread = thread.clone();
+                async move { client::send_to_thread(&thread, &body, images, key).await }
+            },
+            Callback::new(move |outcome: deck_api::ThreadSendOutcome| {
+                // 最初の発言ではセッションができたばかりなので、出来事を待たずに入れる。
+                data.try_update(|page| {
+                    if let Some(page) = page {
+                        page.session = Some(outcome.session);
+                    }
+                });
+                sent.try_update(|n| *n = n.wrapping_add(1));
+            }),
+        );
+    };
+    let drain_reply = move || {
+        let Some(thread) = thread.try_get_value() else {
+            return;
+        };
+        drain_outbox_then(
+            reply.outbox,
+            reply.running,
+            move |body: String, _images, key| {
+                let thread = thread.clone();
+                async move { client::add_text_post(&thread, &body, key).await }
+            },
+            Callback::new(move |post: deck_api::ThreadPost| {
+                // 出来事を待たずに投稿の列へ入れる（出来事で取り直したときと同じ並び）。
+                data.try_update(|page| {
+                    if let Some(page) = page
+                        && !page.posts.iter().any(|p| p.id == post.id)
+                    {
+                        page.posts.push(post);
+                    }
+                });
+            }),
+            // 結果が決まったら（届いた・待ちに入った・断られた）、焦点が落ちていれば返信の欄へ戻す（#705）。
+            Callback::new(move |()| focus_if_lost(reply_area)),
+        );
+    };
+    resume_on_connect(shared, ask.outbox, drain_ask);
+    resume_on_connect(shared, reply.outbox, drain_reply);
+
     let tab = move |which: WriteMode, name: &'static str, title: &'static str| {
         view! {
             <button
@@ -248,7 +338,6 @@ fn ThreadWrite(
             </button>
         }
     };
-    let reply_thread = thread.clone();
     view! {
         <div class="tabs thread-modes" role="group" aria-label="書き方">
             {tab(WriteMode::Ask, "Claude に相談", "Claude が読んで返事をする")}
@@ -256,67 +345,71 @@ fn ThreadWrite(
         </div>
         <Show
             when=move || mode.get() == WriteMode::Ask
-            fallback=move || view! { <ThreadReply thread=reply_thread.clone() data=data /> }
+            fallback=move || view! {
+                <ThreadReply lane=reply text=reply_text area=reply_area drain=Callback::new(move |()| drain_reply()) />
+            }
         >
-            <ThreadComposer thread=thread.clone() data=data sent=sent />
+            <ThreadComposer draft=draft lane=ask drain=Callback::new(move |()| drain_ask()) />
         </Show>
     }
 }
 
-/// 返信だけを残す欄。スレッドの投稿として足し、Claude は起こさない。失敗したら本文を残し、同じ鍵で送り直す。
-///
-/// 送っているあいだもボタンは `disabled` にしない（焦点が文書の頭へ落ちるため、#705）。押せないことは
-/// `aria-disabled` で伝え、送り終えたら成功でも失敗でも焦点を欄へ戻す。
-#[component]
-fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl IntoView {
-    let text = RwSignal::new(String::new());
-    let area = NodeRef::<leptos::html::Textarea>::new();
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    let attempt = StoredValue::new(RetryKey::<String>::default());
-    let can_post = move || !busy.get() && !text.with(|t| t.trim().is_empty());
+/// 焦点が文書から落ちていれば（頭の `body` か、何もない）、`area` へ戻す。ほかを触っていたら動かさない。
+fn focus_if_lost(area: NodeRef<leptos::html::Textarea>) {
+    let lost = web_sys::window()
+        .and_then(|w| w.document())
+        .is_none_or(|doc| {
+            let active = doc.active_element();
+            active.is_none_or(|a| !a.is_connected() || doc.body().is_some_and(|b| *b == a))
+        });
+    if lost && let Some(area) = area.get_untracked() {
+        let _ = area.focus();
+    }
+}
 
+/// 返信だけを残す欄。スレッドの投稿として足し、Claude は起こさない。押した文は待ち行列に入れ、押した順に
+/// 送る。つながらなければ待ち、断られたら文を残して理由を出す（[`OutboxView`]）。
+///
+/// 押すと欄は空になりボタンは押せなくなるので、押したらすぐ焦点を欄へ戻す（焦点が文書の頭へ落ちるため、
+/// #705）。送り終えたときも、焦点が落ちていれば欄へ戻す。
+#[component]
+fn ThreadReply(
+    lane: Lane,
+    text: RwSignal<String>,
+    area: NodeRef<leptos::html::Textarea>,
+    drain: Callback<()>,
+) -> impl IntoView {
     let post = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
-        if !untrack(can_post) {
+        let body = text.get_untracked().trim().to_owned();
+        if body.is_empty() {
             return;
         }
-        let thread = thread.clone();
-        let body = text.get_untracked().trim().to_owned();
-        let Some(key) = attempt.try_update_value(|a| a.key_for(&body, client::new_key)) else {
-            return;
-        };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            match client::add_text_post(&thread, &body, key).await {
-                Ok(post) => {
-                    attempt.try_update_value(RetryKey::clear);
-                    text.try_set(String::new());
-                    // 出来事を待たずに投稿の列へ入れる（出来事で取り直したときと同じ並び）。
-                    data.try_update(|page| {
-                        if let Some(page) = page
-                            && !page.posts.iter().any(|p| p.id == post.id)
-                        {
-                            page.posts.push(post);
-                        }
-                    });
-                }
-                Err(failure) => {
-                    error.try_set(Some(format!(
-                        "返信を残せませんでした：{failure}。書いた文は欄に残っています。"
-                    )));
-                }
-            }
-            busy.try_set(false);
-            if let Some(area) = area.get_untracked() {
-                let _ = area.focus();
-            }
-        });
+        lane.outbox.update(|o| o.push(body, client::new_key()));
+        text.set(String::new());
+        if let Some(area) = area.get_untracked() {
+            let _ = area.focus();
+        }
+        drain.run(());
     };
 
     view! {
         <form class="composer-stack thread-reply" aria-label="返信" on:submit=post>
+            <OutboxView
+                outbox=lane.outbox
+                on_retry=Callback::new(move |()| {
+                    lane.outbox.update(Outbox::retry);
+                    drain.run(());
+                })
+                on_discard=Callback::new(move |back: String| {
+                    if !back.is_empty() {
+                        text.update(|t| *t = put_back(t, &back));
+                    }
+                    if let Some(area) = area.get_untracked() {
+                        let _ = area.focus();
+                    }
+                })
+            />
             <textarea
                 node_ref=area
                 class="draft-text"
@@ -331,81 +424,47 @@ fn ThreadReply(thread: ThreadId, data: RwSignal<Option<ThreadPage>>) -> impl Int
                     type="submit"
                     class="primary"
                     disabled=move || text.with(|t| t.trim().is_empty())
-                    aria-disabled=move || busy.get().then_some("true")
                 >
-                    {move || if busy.get() { "送っています…" } else { "返信する" }}
+                    "返信する"
                 </button>
             </div>
-            {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </form>
     }
 }
 
-/// 送る欄。失敗したら本文を残し、同じ鍵で送り直す。
+/// 相談の欄。押した文は待ち行列に入れ、押した順に送る。つながらなければ待ち、断られたら文を残して理由を
+/// 出す（[`OutboxView`]）。
 #[component]
-fn ThreadComposer(
-    thread: ThreadId,
-    data: RwSignal<Option<ThreadPage>>,
-    /// 送れるたびに増やす。発言を取り直す。
-    sent: RwSignal<u32>,
-) -> impl IntoView {
-    let draft = Draft::new(Some(DraftKey::Thread(&thread).key()));
-    let busy = RwSignal::new(false);
-    let error = RwSignal::new(None::<String>);
-    // 直前に送ろうとした本文と鍵。
-    let attempt = StoredValue::new(RetryKey::<(String, Vec<deck_api::AttachmentId>)>::default());
-
-    // 押せるかどうか（空でない、写真を上げ終えた、送っている途中でない）は入力欄の部品が確かめる。
+fn ThreadComposer(draft: Draft, lane: Lane, drain: Callback<()>) -> impl IntoView {
+    // 押せるかどうか（空でない、写真を上げ終えた）は入力欄の部品が確かめる。
     let send = Callback::new(move |()| {
-        let (thread, sending) = (thread.clone(), draft.sending());
-        let body = sending.body().to_owned();
-        let staged = draft.staged();
-        // 送れなかったときに同じ写真で送り直せるよう、写真は送れるまで欄に残す。
-        let images = staged.ids();
-        let Some(key) = attempt
-            .try_update_value(|a| a.key_for(&(body.clone(), images.clone()), client::new_key))
-        else {
-            return;
-        };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            match client::send_to_thread(&thread, &body, images.clone(), key).await {
-                Ok(outcome) => {
-                    attempt.try_update_value(RetryKey::clear);
-                    // 送った写真だけを外す（送っている間に足した写真は残す）。
-                    staged.remove_ids(&images);
-                    // 欄と残した下書きを空にする。送っている間に書き足した文は残す。
-                    sending.done();
-                    // 最初の発言ではセッションができたばかりなので、出来事を待たずに入れる。
-                    data.try_update(|page| {
-                        if let Some(page) = page {
-                            page.session = Some(outcome.session);
-                        }
-                    });
-                    sent.try_update(|n| *n = n.wrapping_add(1));
-                }
-                Err(failure) => {
-                    error.try_set(Some(format!(
-                        "送れませんでした：{failure}。書いた文は欄に残っています。"
-                    )));
-                }
-            }
-            busy.try_set(false);
-        });
+        lane.outbox
+            .update(|o| o.push_with(draft.text(), draft.staged().take(), client::new_key()));
+        draft.clear();
+        drain.run(());
     });
 
     view! {
         <div class="composer-stack">
+            <OutboxView
+                outbox=lane.outbox
+                on_retry=Callback::new(move |()| {
+                    lane.outbox.update(Outbox::retry);
+                    drain.run(());
+                })
+                on_discard=Callback::new(move |back: String| {
+                    if !back.is_empty() {
+                        draft.put_back(&back);
+                    }
+                })
+            />
             <Composer
                 draft=draft
                 on_send=send
                 label="スレッドへの本文"
                 rows=4
                 placeholder="このスレッドで相談する（Ctrl+Enter で送信）"
-                sending=busy
             />
-            {move || error.get().map(|message| view! { <p class="notice notice-error" role="alert">{message}</p> })}
         </div>
     }
 }

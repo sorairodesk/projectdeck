@@ -3,7 +3,7 @@
 //! 会話ごと（セッション・dot・スレッド）の入力欄の文を localStorage に残し、戻ってきたら欄へ戻す。
 //! 保存先そのもの（localStorage）は `browser` が [`Store`] として渡す。ここは、保存先の名前、
 //! 文字列との行き来、大きさの上限、書くのを待つ間（debounce）の表（[`Pending`]）、古いものを
-//! 捨てる決め方、送れたあとの下書きの扱い（[`after_send`]）を持つ。
+//! 捨てる決め方を持つ。
 //!
 //! 残すのは文だけで、添える写真は残さない。localStorage は端末ごとなので、同じ会話を別の端末で
 //! 開いても下書きは分かれる。iOS の Safari はしばらく開かないサイトの保存を消すことがあるので、
@@ -284,50 +284,6 @@ impl Pending {
         for (name, text) in std::mem::take(&mut self.texts) {
             write(store, &name, &text, now_ms);
         }
-    }
-}
-
-/// 送れたあと、その会話の下書きをどうするか（[`after_send`]）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AfterSend {
-    /// 欄と残した下書きを空にする（送った文のまま残っていた）。
-    Clear,
-    /// 欄の文を、送っている間に書き足した部分だけにする。
-    Keep(String),
-    /// 欄はもう無いので、残した下書きだけを消す。
-    Forget,
-    /// そのままにする（書き換えた文は、送った文と分けられない）。
-    Leave,
-}
-
-/// 送れたあと、その会話の下書きをどうするか。
-///
-/// `live` は、いま開いている、その会話の欄の文（送った欄でも、画面を移って戻ってきたあとの新しい
-/// 欄でもよい）。欄が無ければ `stored`（残した下書き）を見る。
-///
-/// - 欄が送った文（長すぎて頭だけ戻したものを含む）のままなら空にする。戻ってきた欄に、送った文が下書きとして戻っていたときも空にする
-///   （そのまま押すと、同じ文をもう一度送ってしまう）
-/// - 送った文のあとに、改行をはさんで書き足していれば、書き足した部分だけを残す
-/// - それ以外に書き換えていれば、そのままにする
-/// - 欄が無く、残した下書きが送った文（長すぎて頭だけ残したものを含む）のままなら消す
-pub fn after_send(live: Option<&str>, stored: Option<&str>, body: &str) -> AfterSend {
-    match live {
-        Some(now) if now == body || now == cap(body) => AfterSend::Clear,
-        Some(now) => match now.strip_prefix(body) {
-            Some(added) if !body.trim().is_empty() && added.starts_with(['\n', '\r']) => {
-                let added = added.trim_start_matches(['\n', '\r']);
-                if added.trim().is_empty() {
-                    AfterSend::Clear
-                } else {
-                    AfterSend::Keep(added.to_owned())
-                }
-            }
-            _ => AfterSend::Leave,
-        },
-        None => match stored {
-            Some(stored) if stored == body || stored == cap(body) => AfterSend::Forget,
-            _ => AfterSend::Leave,
-        },
     }
 }
 
@@ -696,42 +652,5 @@ mod tests {
         assert!(store.has("deck-web.draft:b"));
         assert!(store.has("deck-web.snapshot.v1"));
         assert!(!evict(&store, NOW, None, 0));
-    }
-
-    #[test]
-    fn after_sending_clears_a_field_that_still_holds_the_sent_text() {
-        assert_eq!(after_send(Some("A"), None, "A"), AfterSend::Clear);
-        // 戻ってきた欄に、送った文が下書きとして戻っていた（長すぎて頭だけのときも）。
-        let long = "a".repeat(MAX_BYTES + 10);
-        assert_eq!(after_send(Some(cap(&long)), None, &long), AfterSend::Clear);
-    }
-
-    #[test]
-    fn after_sending_keeps_what_was_added_on_new_lines() {
-        assert_eq!(
-            after_send(Some("A\n\n続き"), None, "A"),
-            AfterSend::Keep("続き".into())
-        );
-        assert_eq!(after_send(Some("A\n\n"), None, "A"), AfterSend::Clear);
-    }
-
-    #[test]
-    fn after_sending_leaves_edited_text() {
-        // 同じ行に書き足した（「ok」→「okay」）、書き換えた、消した文は分けられない。
-        assert_eq!(after_send(Some("okay"), None, "ok"), AfterSend::Leave);
-        assert_eq!(after_send(Some("A ほか"), None, "A"), AfterSend::Leave);
-        assert_eq!(after_send(Some("B"), None, "A"), AfterSend::Leave);
-        assert_eq!(after_send(Some(""), None, "A"), AfterSend::Leave);
-        // 写真だけを送った（文は空）ときは、書いた文に触らない。
-        assert_eq!(after_send(Some("\n書いた"), None, ""), AfterSend::Leave);
-    }
-
-    #[test]
-    fn after_sending_without_a_field_forgets_an_unchanged_draft() {
-        assert_eq!(after_send(None, Some("A"), "A"), AfterSend::Forget);
-        let long = "a".repeat(MAX_BYTES + 10);
-        assert_eq!(after_send(None, Some(cap(&long)), &long), AfterSend::Forget);
-        assert_eq!(after_send(None, Some("A\n続き"), "A"), AfterSend::Leave);
-        assert_eq!(after_send(None, None, "A"), AfterSend::Leave);
     }
 }
