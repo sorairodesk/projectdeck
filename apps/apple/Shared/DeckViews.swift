@@ -457,7 +457,7 @@ struct WorkDetailView: View {
                         Text("PR #\(String(pr.pr.number)) \(pr.title)").font(.headline)
                         MarkdownBody(content: pr.body_markdown)
                         ForEach(pr.files, id: \.path) { file in
-                            Text("\(file.path)　+\(file.additions) −\(file.deletions)").font(.caption.monospaced())
+                            Text("\(file.path)　+\(file.additions) −\(file.deletions)").codeFont(.caption)
                         }
                     }
                 } else {

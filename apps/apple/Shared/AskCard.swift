@@ -99,7 +99,7 @@ struct PermissionBody: View {
 
     private var command: some View {
         Text(shownText)
-            .font(.caption.monospaced())
+            .codeFont(.caption)
             .textSelection(.enabled)
             .padding(8)
             .frame(maxWidth: .infinity, alignment: .leading)

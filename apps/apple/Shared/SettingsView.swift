@@ -8,10 +8,22 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.address) var savedAddress = ServerSettings.defaultAddress
     @AppStorage(SettingsKey.usesSample) var savedUsesSample = ServerSettings.defaultUsesSample
     @AppStorage(Appearance.settingsKey) var appearance = Appearance.dark
+    @AppStorage(CodeFont.settingsKey) var codeFont = CodeFont.standard.rawValue
     @AppStorage(SettingsKey.tokenRevision) var tokenRevision = 0
     @State var address = ""
     @State var usesSample = ServerSettings.defaultUsesSample
     @State var token = ""
+
+    #if os(macOS)
+        static let isMac = true
+    #else
+        static let isMac = false
+    #endif
+
+    /// 保存した名前と選択欄をつなぐ。この端末にない字体は標準として出す。
+    private var codeFontSelection: Binding<CodeFont> {
+        Binding(get: { CodeFont.stored(codeFont, isMac: Self.isMac) }, set: { codeFont = $0.rawValue })
+    }
 
     var body: some View {
         @Bindable var model = model
@@ -59,10 +71,19 @@ struct SettingsView: View {
                 }
                 .deckRow()
                 // 外観は選んだ時点で保存し、すぐに変わる。
-                Section("表示") {
+                Section {
                     Picker("外観", selection: $appearance) {
                         ForEach(Appearance.allCases, id: \.self) { Text($0.label).tag($0) }
                     }
+                    Picker("コードの字体", selection: codeFontSelection) {
+                        ForEach(CodeFont.choices(isMac: Self.isMac), id: \.self) { font in
+                            Text(font.label).font(Font.code(font, style: .body)).tag(font)
+                        }
+                    }
+                } header: {
+                    Text("表示")
+                } footer: {
+                    Text("この端末にだけ保存します。文字の大きさは端末の「テキストサイズを変更」（Dynamic Type）に合わせます。")
                 }
                 .deckRow()
             }
