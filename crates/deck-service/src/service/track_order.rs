@@ -7,6 +7,9 @@
 //!   作業のセッションを1回だけ始める。Deck がもう同じ Track のセッションを持っていれば、新しく始めず、
 //!   そのセッションに指示を送る。結果は [`AutoStarted`] に残し、もう一度は始めない。
 //!
+//! 企画の開いている判断待ちが多いあいだ（`todo_notice.rs` の「判断待ちが多いときの止め」）は、その企画の
+//! Track を自動では始めない。条件がそろったまま待ち、判断待ちが上限を下回った次の定期の処理で始める。
+//!
 //! merge を知るのは GitHub の取得（作業の PR の状態）である。マージキューや手で merge したときも、
 //! 取得で PR が merge に変わったら、次の定期の処理で始める。
 
@@ -350,7 +353,12 @@ impl Service {
         }
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
+        // 判断待ちが多い企画は、始めずに待つ（下回ったら次の回に始める）。
+        let held = super::todo_notice::attention_held(&state);
         for track in ready_to_start(&state) {
+            if held.contains_key(&track.project) {
+                continue;
+            }
             let Some(plan) = plan(track, &state) else {
                 continue;
             };
