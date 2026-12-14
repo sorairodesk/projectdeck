@@ -264,12 +264,23 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     assert_eq!(thread.anchor.channel, ChannelRef::Track(track.id.clone()));
     assert_eq!(thread.posts[1].body, "PR を作りました");
 
+    // 推す選択肢のない選択肢の問いは、人に出す前に差し戻す（#226）。
+    let (failed, refused) = cloud_tool(
+        &app,
+        &token,
+        "ask_user",
+        serde_json::json!({ "track": id, "question": "どちらにしますか", "options": ["A", "B"] }),
+    )
+    .await;
+    assert!(failed, "{refused}");
+    assert!(refused.to_string().contains("recommended"), "{refused}");
+    assert!(h.state().await.attention.is_empty());
     // 質問は判断待ちに出し、答えは get_answers で読む。
     let (failed, asked) = cloud_tool(
         &app,
         &token,
         "ask_user",
-        serde_json::json!({ "track": id, "question": "どちらにしますか", "options": ["A", "B"] }),
+        serde_json::json!({ "track": id, "question": "どちらにしますか", "options": ["A", "B"], "recommended": 0 }),
     )
     .await;
     assert!(!failed, "{asked}");
@@ -279,7 +290,7 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
         &app,
         &token,
         "ask_user",
-        serde_json::json!({ "track": id, "question": "どちらにしますか", "options": ["A", "B"] }),
+        serde_json::json!({ "track": id, "question": "どちらにしますか", "options": ["A", "B"], "recommended": 0 }),
     )
     .await;
     assert_eq!(again["attention"], asked["attention"]);
@@ -292,10 +303,14 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
     );
     let item = open.iter().find(|a| a.id == attention).unwrap();
     assert_eq!(item.work, Some(work_ref(1)));
-    // 推しも前提も付けなかったので、材料不足の印が付く（#226）。
+    // 前提を付けなかったので、材料不足の印が付き、応答にも添える（#226）。
     assert_eq!(
         item.display.as_ref().unwrap().missing,
-        vec![PacketGap::Recommendation, PacketGap::Premise]
+        vec![PacketGap::Premise]
+    );
+    assert!(
+        asked["note"].as_str().unwrap().contains("premise"),
+        "{asked}"
     );
     // 問いの後ろが同じでも、別の問いは重ねない（「］」を含む問いで、頭を切り違えない）。
     let ask = async |question: &str| {
@@ -303,7 +318,7 @@ async fn cloud_agents_see_and_write_only_cloud_tracks() {
             &app,
             &token,
             "ask_user",
-            serde_json::json!({ "track": id, "question": question, "options": ["A", "B"] }),
+            serde_json::json!({ "track": id, "question": question, "options": ["A", "B"], "recommended": 0 }),
         )
         .await;
         assert!(!failed, "{asked}");
@@ -1513,7 +1528,7 @@ async fn at_night_a_cloud_ask_marked_reversible_is_answered_and_marked_by_overni
         "ask_user",
         serde_json::json!({
             "track": id, "question": "消してよいか", "options": ["消す", "残す"], "recommended": 1,
-            "reversibility": "irreversible", "rollback": "写しから戻す",
+            "reversibility": "irreversible", "rollback": "写しから戻す", "deadline_minutes": 1440,
         }),
     )
     .await;

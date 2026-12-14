@@ -1,7 +1,6 @@
 //! 実績の台帳（`run-outcomes.jsonl`、#247 の①）。
 
 use crate::common::*;
-use deck_service::TallyFilter;
 
 fn lines(h: &Harness) -> Vec<serde_json::Value> {
     std::fs::read_to_string(h.home.path().join("run-outcomes.jsonl"))
@@ -158,7 +157,7 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     // 実績表では、同じ（Track, セッション）は1件で、戻されたあとの採用は差し戻し。
     let report = h
         .service
-        .run_outcome_tally(&TallyFilter::default())
+        .run_outcome_tally(&RunTallyQuery::default())
         .unwrap();
     assert!(report.recording);
     let rows = report.rows;
@@ -169,9 +168,9 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!((row.runs, row.adopted, row.reverted), (1, 0, 1));
     assert_eq!(row.median_cost_micro_usd, 750_000);
     assert!(row.thin);
-    let elsewhere = TallyFilter {
+    let elsewhere = RunTallyQuery {
         project: Some(ProjectId("other".into())),
-        ..TallyFilter::default()
+        ..RunTallyQuery::default()
     };
     assert!(
         h.service

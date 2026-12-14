@@ -46,6 +46,25 @@ struct Line {
     narrow: bool,
 }
 
+/// 新しい方から [`MAX_BYTES`] の半分に収まる行を集め、古い順につないだ本文と、残す行数を返す。
+/// 先頭へ足す形（`insert_str(0, …)`）は、本文が大きいほど二乗の時間がかかるので、集めてから逆順につなぐ。
+fn newest_half(lines: &VecDeque<Line>) -> std::io::Result<(String, usize)> {
+    let mut texts: Vec<String> = Vec::new();
+    let mut size = 0usize;
+    for line in lines.iter().rev() {
+        let mut text = serde_json::to_string(line).map_err(std::io::Error::other)?;
+        text.push('\n');
+        if (size + text.len()) as u64 > MAX_BYTES / 2 {
+            break;
+        }
+        size += text.len();
+        texts.push(text);
+    }
+    let kept = texts.len();
+    texts.reverse();
+    Ok((texts.concat(), kept))
+}
+
 /// 記録。サービスに1つ。
 #[derive(Debug, Default)]
 pub(crate) struct PerfLog {
@@ -121,16 +140,7 @@ impl PerfLog {
         let oldest = now.unix_secs() - i64::from(KEEP_DAYS) * DAY_SECS;
         self.lines.retain(|line| line.at >= oldest);
         // それでも大きいときは、新しい方の半分を残す。
-        let mut body = String::new();
-        let mut kept = 0usize;
-        for line in self.lines.iter().rev() {
-            let text = serde_json::to_string(line).map_err(std::io::Error::other)?;
-            if (body.len() + text.len() + 1) as u64 > MAX_BYTES / 2 {
-                break;
-            }
-            body.insert_str(0, &format!("{text}\n"));
-            kept += 1;
-        }
+        let (body, kept) = newest_half(&self.lines)?;
         let drop_count = self.lines.len() - kept;
         self.lines.drain(..drop_count);
         let Some(file) = &self.file else {
@@ -238,6 +248,31 @@ mod tests {
             ),
             (100, 50, 95, 100, 10)
         );
+    }
+
+    #[test]
+    fn rewrite_keeps_the_newest_half_in_order() {
+        let lines: VecDeque<Line> = (0..200_000_i64)
+            .map(|at| Line {
+                at,
+                op: PerfOp::Home,
+                ms: 12,
+                narrow: false,
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let (body, kept) = newest_half(&lines).unwrap();
+        assert!(started.elapsed().as_secs() < 2, "二乗の時間になっている");
+        assert!(kept > 0 && kept < lines.len());
+        assert!(body.len() as u64 <= MAX_BYTES / 2);
+        let ats: Vec<i64> = body
+            .lines()
+            .map(|l| serde_json::from_str::<Line>(l).unwrap().at)
+            .collect();
+        assert_eq!(ats.len(), kept);
+        // 新しい方を残し、古い順に並ぶ。
+        assert_eq!(*ats.last().unwrap(), 199_999);
+        assert!(ats.windows(2).all(|w| w[0] + 1 == w[1]));
     }
 
     #[test]

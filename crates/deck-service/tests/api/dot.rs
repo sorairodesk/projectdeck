@@ -1116,7 +1116,7 @@ async fn open_ids(h: &Harness) -> Vec<AttentionId> {
 #[tokio::test]
 async fn the_same_ask_on_another_premise_is_a_new_ask_and_keeps_the_old_one() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
-    let ask = |premise: &str| serde_json::json!({ "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "premise": premise });
+    let ask = |premise: &str| serde_json::json!({ "question": "この PR を merge しますか", "options": ["はい", "いいえ"], "recommended": 0, "premise": premise });
     let first = written(&app, "ask_user", ask("pr/1=aaa")).await;
     let again = written(&app, "ask_user", ask("pr/1=aaa")).await;
     assert_eq!(
@@ -3548,7 +3548,7 @@ async fn dot_ask_shows_impacts_and_hears_an_answer_approved_with_edits() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
     // 影響の数が選択肢と合わない問いは断る。
     let bad = serde_json::json!({
-        "question": "出しますか", "options": ["承認", "却下"],
+        "question": "出しますか", "options": ["承認", "却下"], "recommended": 0,
         "impacts": [{ "files": ["a.rs"] }],
     });
     let (is_error, _) = tool(&app, "project-p", "ask_user", bad).await;
@@ -3556,14 +3556,14 @@ async fn dot_ask_shows_impacts_and_hears_an_answer_approved_with_edits() {
     // 一覧が長すぎる影響は断る（値ごとの上限の内でも、全体の上限を超える）。
     let long: Vec<String> = (0..10).map(|n| format!("{n}{}", "x".repeat(150))).collect();
     let bad = serde_json::json!({
-        "question": "出しますか", "options": ["承認", "却下"],
+        "question": "出しますか", "options": ["承認", "却下"], "recommended": 0,
         "impacts": [{ "files": long }, { "destinations": long }],
     });
     let (is_error, _) = tool(&app, "project-p", "ask_user", bad).await;
     assert!(is_error);
     // `impacts: null` は影響なしとして受ける。
     let plain = serde_json::json!({
-        "question": "影響なしで出しますか", "options": ["承認", "却下"], "impacts": null,
+        "question": "影響なしで出しますか", "options": ["承認", "却下"], "recommended": 0, "impacts": null,
     });
     let plain = written(&app, "ask_user", plain).await;
     let plain_id = asked_id(&plain);
@@ -4350,7 +4350,7 @@ async fn at_night_only_asks_marked_reversible_are_answered_with_the_recommended_
         "ask_user",
         serde_json::json!({
             "question": "外に送りますか", "options": ["送る", "送らない"], "recommended": 0,
-            "reversible": false, "rollback": "送った相手に取り消しの連絡をする",
+            "reversible": false, "rollback": "送った相手に取り消しの連絡をする", "deadline_minutes": 1440,
         }),
     )
     .await;
@@ -4430,6 +4430,7 @@ async fn asking_again_with_another_mark_or_pick_reopens_the_question() {
         });
         if !reversible {
             arguments["rollback"] = "書き直しの PR を出す".into();
+            arguments["deadline_minutes"] = 1440.into();
         }
         let asked = written(&app, "ask_user", arguments).await;
         asked_id(&asked)
@@ -4622,6 +4623,41 @@ fn converge_notices(h: &Harness) -> Vec<String> {
 
 /// #268：bot が `ask_user` に可逆性を付ける。欠けのあるものは問いを出さずに断り、付けたものは判断待ちに
 /// 残る。戻し方を変えたら出し直す。
+/// 判断の材料が足りない問い（推しのない選択肢、期限を決めていない戻せない判断）は、判断待ちに出さずに
+/// 足す欄を名指しして差し戻す（#226）。前提のない問いは出し、応答で前提がないと伝える。
+#[tokio::test]
+async fn asks_missing_material_are_sent_back_before_a_person_sees_them() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let (is_error, text) = tool(
+        &app,
+        "project-p",
+        "ask_user",
+        serde_json::json!({
+            "question": "取引先に送りますか", "options": ["送る", "送らない"], "recommended": 1,
+            "reversibility": "irreversible", "rollback": "訂正を送る",
+        }),
+    )
+    .await;
+    assert!(is_error, "{text}");
+    assert!(text.contains("deadline_minutes"), "{text}");
+    assert!(h.state().await.attention.is_empty());
+
+    let asked = written(
+        &app,
+        "ask_user",
+        serde_json::json!({
+            "question": "取引先に送りますか", "options": ["送る", "送らない"], "recommended": 1,
+            "reversibility": "irreversible", "rollback": "訂正を送る", "deadline_minutes": 120,
+        }),
+    )
+    .await;
+    assert!(
+        asked["note"].as_str().unwrap().contains("premise"),
+        "{asked}"
+    );
+    assert_eq!(h.state().await.attention.len(), 1);
+}
+
 #[tokio::test]
 async fn asks_carry_how_to_undo_and_refuse_without_it() {
     let (h, app) = dot_harness(MemoryStore::default()).await;
@@ -4708,6 +4744,7 @@ async fn asks_carry_how_to_undo_and_refuse_without_it() {
     arguments["question"] = "利用者に知らせを送りますか".into();
     arguments["reversibility"] = "irreversible".into();
     arguments["rollback"] = "訂正の知らせを送る".into();
+    arguments["deadline_minutes"] = 1440.into();
     let irreversible = asked_id(&written(&app, "ask_user", arguments).await);
     let opened = item(&h.state().await, &irreversible);
     assert_eq!(opened.risk, Some(RiskTier::Irreversible));
@@ -4824,6 +4861,7 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
     let proceed = serde_json::json!({
         "question": "取引先に送りますか", "options": ["送る", "送らない"], "recommended": 0,
         "on_timeout": "proceed", "reversibility": "irreversible", "rollback": "訂正を送る",
+        "deadline_minutes": 60,
     });
     let (is_error, text) = tool(&app, "project-p", "ask_user", proceed).await;
     assert!(is_error && text.contains("on_timeout: proceed"), "{text}");
@@ -4832,7 +4870,7 @@ async fn an_irreversible_ask_without_a_rollback_is_never_passed_and_is_asked_aga
     let asked = written(
         &app,
         "ask_user",
-        serde_json::json!({ "question": "どちら？", "options": ["A", "B"] }),
+        serde_json::json!({ "question": "どちら？", "options": ["A", "B"], "recommended": 0 }),
     )
     .await;
     let head = asked["attention"].as_str().unwrap();
