@@ -1494,4 +1494,39 @@ async fn at_night_a_cloud_ask_marked_reversible_is_answered_and_marked_by_overni
     let waits = find(&no);
     assert_eq!(waits["status"], "open", "{waits}");
     assert_eq!(waits["by_overnight"], false);
+
+    // #268：クラウドのエージェントも戻し方を付けて出せ、欠けていれば断られる。
+    let (failed, refused) = cloud_tool(
+        &app,
+        &token,
+        "ask_user",
+        serde_json::json!({
+            "track": id, "question": "消してよいか", "options": ["消す", "残す"], "recommended": 1,
+            "reversibility": "irreversible",
+        }),
+    )
+    .await;
+    assert!(failed, "{refused}");
+    let (failed, asked) = cloud_tool(
+        &app,
+        &token,
+        "ask_user",
+        serde_json::json!({
+            "track": id, "question": "消してよいか", "options": ["消す", "残す"], "recommended": 1,
+            "reversibility": "irreversible", "rollback": "写しから戻す",
+        }),
+    )
+    .await;
+    assert!(!failed, "{asked}");
+    let state = h.state().await;
+    let item = state
+        .attention
+        .iter()
+        .find(|a| serde_json::json!(a.id.0) == asked["attention"])
+        .unwrap();
+    assert_eq!(item.risk, Some(RiskTier::Irreversible));
+    assert_eq!(
+        item.reversal.as_ref().and_then(|r| r.how.as_deref()),
+        Some("写しから戻す")
+    );
 }
