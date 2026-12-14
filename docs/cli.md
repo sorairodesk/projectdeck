@@ -9,7 +9,7 @@
 - **送り先：** `--server <URL>` か環境変数 `PROJECT_DECK_URL`。どちらもなければ `http://127.0.0.1:18765`。TLS は入れていないので、同じ PC か tailnet などの信頼できる経路で使います。
 - **API のトークン：** サービスが `api_token_file` を設定しているときは、トークンを書いたファイルの場所を環境変数 `PROJECT_DECK_TOKEN_FILE` に入れます（[セキュリティと信頼の前提](security.md#セキュリティの前提と-api-のトークン)）。
 - **`--json`：** 付けると、人向けの行の代わりに API の型をそのまま（整形した JSON で）出します。型は `crates/deck-api/` にあり、JSON Schema があるものは `schema/api/` にあります。どのコマンドが何を出すかは [`--json` で出る形](#--json-で出る形) の表にまとめました。
-- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
+- **`--key <再送の鍵>`：** 書き込むコマンド（`idea add`・`thread new`/`post`・`report post`・`board take`・`attention answer`・`queue move`/`remove`）は、同じ鍵で送り直しても二重に作られません。省くとコマンドが鍵を作ります。途中で切れたときに確実に1つにしたいなら、自分で決めた鍵を付けて送り直します。
 - **終わりの値：** 成功は 0、使い方の誤り（知らないコマンド・足りない引数）は 2、サービスに届かない・API が断った・もう閉じた判断待ちに答えようとした、などは 1。誤りの文は標準エラーに `deck-cli: …` で出ます。
 - **補完：** `deck-cli completion bash` か `deck-cli completion zsh` が補完のスクリプトを出します。`~/.bashrc` に `source <(deck-cli completion bash)` のように書きます。ID の補完は、そのときのサービスから一覧を取ります。
 
@@ -25,6 +25,9 @@
 | 1週間の振り返り | [`weekly`](#週の振り返りweekly) |
 | どの企画・Track・実行役にいくら使ったか | [`cost`](#費用の台帳cost) |
 | Idea・Track に付けた計測の契約を見る・付ける・外す | [`measurement`](#計測の契約measurement) |
+| マージキューの並びと PR の状態を見る・順を変える・外す | [`queue`](#マージキューqueue) |
+| bot やエージェントが MCP の道具をいつ・どう呼んだか | [`mcp-calls`](#mcp-の呼び出しmcp-calls) |
+| おやすみモードの ON・OFF と、夜のまとめ | [`overnight`](#おやすみモードovernight) |
 | 画面が遅くなっていないか | [`perf`](#表示の速さperf) |
 | 検索がどれだけ空振りしているか | [`search-stats`](#検索の記録search-stats) |
 | レビュー担当ごとの的中率と見落とし率 | [`review-scores`](#レビューの採点review-scores) |
@@ -109,6 +112,38 @@ deck-cli measurement remove --track <Track の ID>   # Idea なら --idea <Idea 
 
 最適化の作業で、候補を試す前に決めておく計測の契約（#205）を、`GET/PUT /v2/measurement-contracts` と `POST /v2/measurement-contracts/remove` で見る・付ける・外します。`set` は付いていれば置き換え、決めた時刻を新しくします。`--direction` は `higher`（大きいほど良い）か `lower`、`--rule` は `beats_baseline`（基準より誤差の幅を超えて良い）・`reaches_target`（目標に届く）・`both` です。`--forbidden` は何回でも書けます。送る前に手元でも契約の欠け（目標が基準より良い向きにない、取り置きのデータがない、など）を確かめ、欠けがあれば送らずに中身を出します。`--track`・`--idea` は補完で今ある ID を出します。
 
+## マージキュー（queue）
+
+```sh
+deck-cli queue list [--project <企画>] [--all]
+deck-cli queue move --pr <PR の番号> --to 1      # --id <キューの件の ID> でも選べる
+deck-cli queue remove --pr <PR の番号>           # 確かめの1行に y で外す。--yes で確かめを省く
+```
+
+マージキューの並びと各 PR の状態を、全体の状態（`GET /v2/state` の `merge_queue`）からリポジトリと merge 先ごとに出します。待っている件には順番の番号（1 が先頭）を振り、merge 済み・本番に投入中の件はそのあとに並べます。`--all` は終わった件（本番に入った・止まった・外した）の新しいものも出します。止まった理由や最後の動きは件の下の行に出ます。
+
+`move` は `POST /v2/merge-queue/{entry}/move` で、待っている件の順番を変えます。`--to` は list の番号で、同じリポジトリの待っている件の中の順番です（件数より大きければ最後）。`remove` は `POST /v2/merge-queue/{entry}/remove` で、待っている件をキューから外します。入れ直すと承認からやり直しになるので、送る前に標準エラーに確かめの1行を出し、`y` を待ちます（`y` 以外や入力がなければ外さず、終わりの値は 1）。スクリプトからは `--yes` で確かめを省きます。`--pr` で選ぶとき、別のリポジトリに同じ番号の待っている件があれば、ID を並べて断ります。`--id` は補完で待っている件の ID を出します。キューに入れる（承認する）口は、画面の承認だけに残しています。
+
+## MCP の呼び出し（mcp-calls）
+
+```sh
+deck-cli mcp-calls [--days 1] [--tool <道具>] [--project <企画>] [--via dot|duet|cloud_track|cloud_board|cloud_agent]
+                   [--caller <呼んだもの>] [--failed] [--limit 50]
+```
+
+Deck の MCP の窓口で呼ばれた道具の記録（#244 の①、[MCP の呼び出しの履歴](observability.md#mcp-の呼び出しの履歴244)）を `GET /v2/mcp-calls` から新しい順に出します。1件は「時刻・入口・呼んだもの・道具・返した文字数か失敗・かかった時間」の1行と、伏せて切った引数の要約、失敗の文です。`--tool`・`--via`・`--caller`・`--failed` はサービスで絞ります。期間（`--days`、既定 1、上限 30）と企画（`--project`）は API の問い合わせにないので手元で絞ります。企画は、呼んだものがその企画の Track か、その企画を受け持つ統括 bot（`GET /v2/coordinators` の `scope`）のもの、または引数の要約に `"project":"<企画>"` があるものです。合うものを `--limit`（既定 50、上限 500）件まで出し、まだあれば最後の行にそう書きます。
+
+## おやすみモード（overnight）
+
+```sh
+deck-cli overnight                      # 今の状態と、最後に終わった夜
+deck-cli overnight on [--until 08:00]   # 次に来る 08:00 まで ON（ON の間なら終わる時刻だけ変える）
+deck-cli overnight off
+deck-cli overnight summary              # 最後に終わった夜のまとめ（戻し方つき）
+```
+
+[おやすみモード](overnight-mode.md)（#412）を、画面の上のバーの月のボタンと同じ口（`GET/POST /v2/overnight`、`GET /v2/overnight/summary`）で使います。切り替えは利用者の操作なので、bot の道具には出しません。終わる時刻は次に来る `--until` の時刻で、既定は画面と同じ 08:00、今から 24 時間までです。時刻は手元の時間帯で読みます（`--utc-offset +09:00` で変えられます）。`summary` は、答えを待っている判断、Deck が決めた判断（選んだ案と戻し方）、断った権限の確認、期限で閉じた判断、止まりとぶつかりの知らせを、中身のある区分だけ出します。まだ終わった夜がなければ、サービスが断った文をそのまま出します。
+
 ## 表示の速さ（perf）
 
 ```sh
@@ -191,6 +226,11 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
+| `queue list` | `MergeQueueEntry` の配列（並べた順） | `id`・`project`・`pr`・`title`・`base`・`state`・`position`・`updated_at`・`message` |
+| `queue move`・`queue remove` | 動かした・外した `MergeQueueEntry` | 同上 |
+| `mcp-calls` | `McpCallPage`（`calls` は期間と企画で絞ったもの、`next_before` は持たない） | `calls`（`at`・`server`・`caller`・`tool`・`arguments`・`failed`・`error`・`duration_ms`）・`has_more`・`kept_since` |
+| `overnight`・`overnight on`・`overnight off` | `OvernightMode` | `active`・`last`（どちらも `since`・`until`） |
+| `overnight summary` | `OvernightSummary` | `night`・`waiting`・`decided`・`undo`・`declined`・`timed_out`・`notices` |
 | `perf` | `PerfReport` | `generated_at`・`days`・`ops`（目標は入らない） |
 | `export` | サービスの本文そのもの（`DeckExport`） | `format`・`exported_at`・`ideas`・`decisions`・`tracks`・`review_scores`（[中身](export.md#中身)） |
 

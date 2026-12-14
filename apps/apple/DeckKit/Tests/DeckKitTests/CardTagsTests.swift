@@ -13,6 +13,10 @@ final class CardTagsTests: XCTestCase {
     func testColorsAreTheSameAsTheWeb() {
         XCTAssertEqual(CardTags.color(of: "needs:decision"), DeckColors.amber)
         // 名前のバイトの和を4で割った余りで選ぶ。"idea" は 403 なので4番目。
-        XCTAssertEqual(CardTags.color(of: "idea"), ColorPair(light: 0x8F5320, dark: 0xD29461))
+        // 高いコントラストの色も Web の tokens.css（--orange: #f6c299）と同じ。
+        XCTAssertEqual(
+            CardTags.color(of: "idea"),
+            ColorPair(light: 0x8F5320, dark: 0xD29461, contrast: 0xF6C299)
+        )
     }
 }
