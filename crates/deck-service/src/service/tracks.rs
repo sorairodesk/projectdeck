@@ -209,6 +209,62 @@ impl Service {
         })
     }
 
+    /// merge でぶつかりそうな組の後の Track を、先の Track が終わるまで待たせる（#248、
+    /// `overlap_watch.rs`）。前の Track に `earlier` を足し、終わったら `prompt` で自動で続ける印を付け、
+    /// 作業中なら Todo に戻す。利用者が判断待ちで選んだ変更として記録する。`runtime` のロックを持ったまま
+    /// 呼ぶ。
+    pub(super) fn hold_track_after(
+        &self,
+        later: &TrackId,
+        earlier: &TrackId,
+        prompt: &str,
+        key: &IdempotencyKey,
+    ) -> Result<Track, ApiError> {
+        let print = format!("hold-track-after:{}:{}", later.0, earlier.0);
+        self.write_track_held(key, print, |_, state, now| {
+            let before = stored_track(state, later)?;
+            if !matches!(
+                before.column,
+                Column::Todo | Column::InProgress | Column::Preview
+            ) {
+                return Err(invalid(format!(
+                    "Track「{}」はもう Todo でも作業中でも Preview でもない",
+                    before.title
+                )));
+            }
+            let mut after = before.after.clone();
+            if !after.contains(earlier) {
+                after.push(earlier.clone());
+            }
+            let request = SetTrackAfterRequest {
+                after,
+                auto_start: true,
+                prompt: Some(prompt.to_owned()),
+                idempotency_key: key.clone(),
+            };
+            let mut track = track_order::with_after(state, before, &request)?;
+            if track.column == Column::InProgress {
+                track.column = Column::Todo;
+            }
+            mark_manual_move(before.column, &mut track);
+            if &track == before {
+                return Ok(Change::none(track));
+            }
+            let moved = if track.column == before.column {
+                Vec::new()
+            } else {
+                github_items(&track)
+            };
+            track.updated_at = now;
+            Ok(Change {
+                before: Some(before.column),
+                track,
+                changed: true,
+                moved,
+            })
+        })
+    }
+
     /// 再送の確認、読み取り、書き込みを、`inner` を持ったまま行う。取得（`fetch_works_locked`）も
     /// `inner` を持って Track を書くので、間に手放すと、どちらかの変更が消える。
     fn write_track(

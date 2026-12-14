@@ -111,6 +111,9 @@ impl Service {
         if !duplicate && super::harness::is_harness_unreadable_ask(id) {
             self.deliver_harness_answer(&item);
         }
+        if !duplicate && super::overlap_watch::is_pair_ask(id) {
+            self.deliver_overlap_answer(runtime, &item);
+        }
         if !duplicate && super::cloud::is_mcp_scope_ask(id) {
             self.deliver_mcp_scope_answer(&item);
         }
