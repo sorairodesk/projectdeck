@@ -92,11 +92,22 @@ fn ask_text(worktree: &Path, declared: &Declared) -> String {
         };
         lines.push(format!("{}（{when}）:", event.name()));
         for command in commands {
-            let shown: String = command
+            let mut shown: String = command
                 .chars()
                 .map(|c| if c.is_control() { ' ' } else { c })
                 .take(COMMAND_PREVIEW_CHARS)
                 .collect();
+            let rest = command
+                .chars()
+                .count()
+                .saturating_sub(COMMAND_PREVIEW_CHARS);
+            if rest > 0 {
+                // 見せていない部分も承認すると動くので、省いたことを必ず書く。
+                shown.push_str(&format!(
+                    "…（あと {rest} 文字。全文は {}）",
+                    hooks::HOOKS_FILE
+                ));
+            }
             lines.push(format!("・{shown}"));
         }
     }

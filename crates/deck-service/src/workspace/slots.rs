@@ -49,23 +49,33 @@ pub struct Slot {
     /// 帯の最初のポート。`port`〜`port + PORTS_PER_SLOT - 1` を使ってよい。
     pub port: u16,
     pub db_name: String,
-    /// コミットの前後のフックの shim のフォルダ（[`super::hooks::sync_commit_shims`]）。Deck のコマンドを
-    /// 動かす shim があるときだけ。作業用のセッションの `core.hooksPath` をここへ向ける。
+    /// コミットの前後のフックの shim のフォルダ（[`super::hooks::sync_commit_shims`]。worktree の git の
+    /// フォルダの中）。Deck のコマンドを動かす shim があるときだけ。作業用のセッションの、この worktree
+    /// の git の `core.hooksPath` をここへ向ける。
     pub hooks_path: Option<PathBuf>,
 }
 
 impl Slot {
-    /// 作業用のセッションに足す環境変数。`hooks_path` があれば、`core.hooksPath` をそこへ向ける
-    /// `GIT_CONFIG_*` も足す（サービスの環境に `GIT_CONFIG_COUNT` があれば、その続きの番号にする）。
+    /// 作業用のセッションに足す環境変数。`hooks_path` があれば、この worktree の git の `core.hooksPath`
+    /// をそこへ向ける `GIT_CONFIG_*`（[`hooks_path_env`]）も足す（サービスの環境に `GIT_CONFIG_COUNT`
+    /// があれば、その続きの番号にする）。
     pub fn env(&self) -> Vec<(String, String)> {
         let mut env = vec![
             (ENV_PORT.into(), self.port.to_string()),
             (ENV_PORT_COUNT.into(), PORTS_PER_SLOT.to_string()),
             (ENV_DB_NAME.into(), self.db_name.clone()),
         ];
-        if let Some(path) = self.hooks_path.as_deref().and_then(Path::to_str) {
+        if let Some(env_add) = self.hooks_path.as_deref().and_then(|shims| {
+            let git_dir = shims.parent()?;
+            let include = git_dir.join(super::hooks::INCLUDE_FILE);
             let count = std::env::var("GIT_CONFIG_COUNT").ok();
-            env.extend(hooks_path_env(path, count.as_deref()));
+            Some(hooks_path_env(
+                git_dir.to_str()?,
+                include.to_str()?,
+                count.as_deref(),
+            ))
+        }) {
+            env.extend(env_add);
         }
         env
     }
@@ -95,14 +105,26 @@ impl Slot {
     }
 }
 
-/// `core.hooksPath` を `path` に向ける `GIT_CONFIG_*`。`count` は今の `GIT_CONFIG_COUNT`（ほかの設定が
-/// 渡っていれば、その続きの番号に足す。数でなければ 0 から）。
-pub fn hooks_path_env(path: &str, count: Option<&str>) -> Vec<(String, String)> {
+/// git のフォルダが `git_dir` のときだけ、設定ファイル `include`（`core.hooksPath` を書いたもの）を読ませる
+/// `GIT_CONFIG_*`（`includeIf.gitdir:`）。ほかのリポジトリの git には効かない。`count` は今の
+/// `GIT_CONFIG_COUNT`（ほかの設定が渡っていれば、その続きの番号に足す。数でなければ 0 から）。
+pub fn hooks_path_env(git_dir: &str, include: &str, count: Option<&str>) -> Vec<(String, String)> {
     let n: usize = count.and_then(|c| c.trim().parse().ok()).unwrap_or(0);
+    // `gitdir:` の値はグロブなので、パスの中の記号はそのまま合わせる。
+    let mut pattern = String::with_capacity(git_dir.len());
+    for c in git_dir.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
     vec![
         ("GIT_CONFIG_COUNT".into(), (n + 1).to_string()),
-        (format!("GIT_CONFIG_KEY_{n}"), "core.hooksPath".into()),
-        (format!("GIT_CONFIG_VALUE_{n}"), path.into()),
+        (
+            format!("GIT_CONFIG_KEY_{n}"),
+            format!("includeIf.gitdir:{pattern}.path"),
+        ),
+        (format!("GIT_CONFIG_VALUE_{n}"), include.into()),
     ]
 }
 
@@ -374,20 +396,29 @@ mod tests {
     #[test]
     fn hooks_path_env_continues_the_numbering() {
         assert_eq!(
-            hooks_path_env("/g/deck-hooks", None),
+            hooks_path_env("/g/wt", "/g/wt/inc", None),
             vec![
                 ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
-                ("GIT_CONFIG_KEY_0".to_string(), "core.hooksPath".to_string()),
                 (
-                    "GIT_CONFIG_VALUE_0".to_string(),
-                    "/g/deck-hooks".to_string()
+                    "GIT_CONFIG_KEY_0".to_string(),
+                    "includeIf.gitdir:/g/wt.path".to_string()
                 ),
+                ("GIT_CONFIG_VALUE_0".to_string(), "/g/wt/inc".to_string()),
             ]
         );
-        let env = hooks_path_env("/g/deck-hooks", Some("2"));
+        let env = hooks_path_env("/g/w*t[1]", "/i", Some("2"));
         assert_eq!(env[0], ("GIT_CONFIG_COUNT".into(), "3".into()));
-        assert_eq!(env[1].0, "GIT_CONFIG_KEY_2");
+        assert_eq!(
+            env[1],
+            (
+                "GIT_CONFIG_KEY_2".into(),
+                r"includeIf.gitdir:/g/w\*t\[1].path".into()
+            )
+        );
         assert_eq!(env[2].0, "GIT_CONFIG_VALUE_2");
-        assert_eq!(hooks_path_env("/g", Some("x"))[1].0, "GIT_CONFIG_KEY_0");
+        assert_eq!(
+            hooks_path_env("/g", "/i", Some("x"))[1].0,
+            "GIT_CONFIG_KEY_0"
+        );
     }
 }
