@@ -63,6 +63,10 @@ public enum DeckRoute: CaseIterable, Sendable {
     case getOvernight
     case setOvernight
     case getOvernightSummary
+    case listMcpServers
+    case setMcpServer
+    case deleteMcpServer
+    case testMcpServer
 
     // MARK: - reports
     case listProgress
@@ -197,6 +201,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernight: return "get_overnight"
         case .setOvernight: return "set_overnight"
         case .getOvernightSummary: return "get_overnight_summary"
+        case .listMcpServers: return "list_mcp_servers"
+        case .setMcpServer: return "set_mcp_server"
+        case .deleteMcpServer: return "delete_mcp_server"
+        case .testMcpServer: return "test_mcp_server"
 
         // MARK: - reports
         case .listProgress: return "list_progress"
@@ -333,6 +341,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernight: return "GET"
         case .setOvernight: return "POST"
         case .getOvernightSummary: return "GET"
+        case .listMcpServers: return "GET"
+        case .setMcpServer: return "POST"
+        case .deleteMcpServer: return "POST"
+        case .testMcpServer: return "POST"
 
         // MARK: - reports
         case .listProgress: return "GET"
@@ -470,6 +482,10 @@ public enum DeckRoute: CaseIterable, Sendable {
         case .getOvernight: return "/v2/overnight"
         case .setOvernight: return "/v2/overnight"
         case .getOvernightSummary: return "/v2/overnight/summary"
+        case .listMcpServers: return "/v2/mcp-servers"
+        case .setMcpServer: return "/v2/mcp-servers"
+        case .deleteMcpServer: return "/v2/mcp-servers/delete"
+        case .testMcpServer: return "/v2/mcp-servers/test"
 
         // MARK: - reports
         case .listProgress: return "/v2/projects/{project}/progress"

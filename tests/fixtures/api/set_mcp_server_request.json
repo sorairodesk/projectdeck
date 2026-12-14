@@ -1,0 +1,17 @@
+{
+  "args": [],
+  "env": [],
+  "headers": [
+    {
+      "name": "Authorization"
+    },
+    {
+      "name": "X-Example",
+      "value": "${EXAMPLE_VALUE}"
+    }
+  ],
+  "name": "example-remote",
+  "previous_name": "example-remote",
+  "transport": "http",
+  "url": "https://mcp.example.com/mcp"
+}
