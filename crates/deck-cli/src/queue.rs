@@ -86,9 +86,7 @@ pub fn parse_queue(
     if command != "queue" {
         return Err(usage("知らないコマンド"));
     }
-    let (rest, json) = args::take_flag(rest, "--json");
-    let (rest, all) = args::take_flag(&rest, "--all");
-    let (rest, yes) = args::take_flag(&rest, "--yes");
+    let (rest, [json, all, yes]) = args::take_flags(rest, ["--json", "--all", "--yes"]);
     let list = action == "list";
     let mut server = server;
     let (mut project, mut picks, mut to, mut key) = (None, Vec::new(), None, None);
@@ -385,6 +383,15 @@ mod tests {
                 json: true,
             })
         );
+        // 値を取らない指定が並んでも、あとの指定を値と見ない。
+        assert!(matches!(
+            parse_queue(&words("queue list --all --json"), None, key).unwrap(),
+            QueueCommand::List(QueueListCommand {
+                all: true,
+                json: true,
+                ..
+            })
+        ));
         assert_eq!(
             parse_queue(&words("queue move --pr #12 --to 1"), None, key).unwrap(),
             QueueCommand::Move(QueueMoveCommand {
