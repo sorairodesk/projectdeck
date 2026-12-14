@@ -44,7 +44,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::doc_files::{DocDir, keep_history, open_dir_beneath, split_path};
-use super::dot_questions::{Ask, Prepared, asked_reply, parse_ask, prepare_ask};
+use super::dot_questions::{Ask, Prepared, ask_note, asked_reply, parse_ask, prepare_ask};
 use super::dot_writes::same_repo;
 use super::*;
 
@@ -1091,8 +1091,9 @@ impl Service {
             object.remove("track");
         }
         let now = self.clock.now();
-        let ask = parse_ask(&input, now)?;
         let track = &scoped.track;
+        let ask = parse_ask(&input, now, &format!("クラウド {}", track.id.0))?;
+        let note = ask_note(&ask);
         let prefix = format!("{CLOUD_ASK_PREFIX}{}:", track.id.0);
         // 判断待ちには Track の名前を頭に付けて保存するので、同じ問いかは、頭を付ける前の文を別に
         // 覚えたもの（`questions`）で比べる。Track の名前が変わっても同じ問いと分かる。覚えていない
@@ -1184,6 +1185,7 @@ impl Service {
             &id,
             &superseded,
             "利用者の判断待ちに出した。答えは届かないので、しばらくしてから get_answers で確かめる。待つ間は、答えに関わらない作業を進める。同じ質問を繰り返し呼ばない。",
+            note,
         ))
     }
 

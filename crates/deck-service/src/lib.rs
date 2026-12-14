@@ -96,8 +96,6 @@ pub use service::apply_work_harness;
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
-// 実績の台帳の集計（service/run_outcomes.rs、#247 の③）。GET の口と CLI が使う。
-pub use service::{RunTally, RunTallyReport, THIN_RUNS, TallyFilter};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;

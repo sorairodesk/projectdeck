@@ -89,7 +89,6 @@ pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDep
 mod harness;
 pub use harness::apply_work_harness;
 mod decision_packs;
-pub use run_outcomes::{RunTally, RunTallyReport, THIN_RUNS, TallyFilter};
 mod lane_lock;
 mod lane_plan;
 mod measurement;
@@ -336,6 +335,8 @@ pub struct Service {
     delivering: AtomicBool,
     /// セッションの状態が変わってから、まだ順番待ちを渡そうとしていない。
     queue_dirty: AtomicBool,
+    /// セッションごとの直前の途中経過の末尾。2つの途中経過にまたがる秘密の形を数える（#617）。
+    delta_tails: Mutex<crate::redact::DeltaTails>,
     /// 順番待ちの発言を渡せなかった相手。ほかのロックを持ったまま取ってよい。
     queue_retry: Mutex<send_queue::QueueRetry>,
     /// ドレインの期限（unix 秒）。0 はドレインしていない（`service/drain.rs`）。
@@ -864,6 +865,7 @@ impl Service {
             works_changed: AtomicBool::new(false),
             delivering: AtomicBool::new(false),
             queue_dirty: AtomicBool::new(true),
+            delta_tails: Mutex::default(),
             queue_retry: Mutex::default(),
             drain_until: std::sync::atomic::AtomicI64::new(0),
             drain_held: std::sync::atomic::AtomicU64::new(0),
@@ -1153,7 +1155,8 @@ impl Service {
             }
         }
         // 鍵らしい文字列は、保存して配る前に伏せる（#228）。
-        crate::redact::redact_events(&mut events);
+        // 途中経過をまとめたあとで見るので、またがるのは別の回に届いた途中経過のあいだだけ（#617）。
+        crate::redact::redact_events(&mut events, &mut lock(&self.delta_tails));
         self.record_events(&events);
         self.record_spans(&runtime.drain_spans());
         // 統括 dot は出来事を記録したあとで見る（紐づけの記録がセッションの後になる）。

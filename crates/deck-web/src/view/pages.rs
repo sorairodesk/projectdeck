@@ -22,6 +22,7 @@ use crate::view::quick_reply::QuickRepliesPage;
 use crate::view::reading::{ReadingPage, WorkPage};
 use crate::view::reports::HistoryPage;
 use crate::view::search::SearchPage;
+use crate::view::search_stats::SearchStatsPage;
 use crate::view::session::SessionPage;
 use crate::view::thread_list::ThreadListPage;
 use crate::view::thread_page::ThreadPageView;
@@ -59,6 +60,7 @@ pub(super) async fn page_view(page: Page, state: PageState) -> AnyView {
         Page::Notifications => notifications().await,
         Page::QuickReplies => quick_replies().await,
         Page::Perf => perf().await,
+        Page::SearchStats => search_stats().await,
         Page::Search => search(shared, search_query).await,
         Page::Threads(project) => threads(shared, project).await,
         Page::Thread(thread) => thread_page(shared, thread).await,
@@ -130,6 +132,11 @@ async fn quick_replies() -> AnyView {
 #[cfg_attr(feature = "split", lazy)]
 async fn perf() -> AnyView {
     view! { <PerfPage /> }.into_any()
+}
+
+#[cfg_attr(feature = "split", lazy)]
+async fn search_stats() -> AnyView {
+    view! { <SearchStatsPage /> }.into_any()
 }
 
 #[cfg_attr(feature = "split", lazy)]

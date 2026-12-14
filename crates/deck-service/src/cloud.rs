@@ -462,7 +462,7 @@ pub(crate) fn tools() -> Value {
         },
         {
             "name": "ask_user",
-            "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えは届かないので、しばらくしてから get_answers で確かめる。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。同じ問いでも premise が違えば別の問いとして開く（前の問いは残る）。前提が変わった問いは、replaces に前の問いの attention を付けて出し直すと前の問いを失効させ、応答の superseded に返す。選択肢には impacts で案ごとの影響（触るファイル・外への送り先・費用・所要時間）を添えられる。利用者は案を選ぶときに直してほしいことを添えられ（修正して承認）、そのときは get_answers の answer.edits に入るので、出し直さずにそのとおり直して進める。",
+            "description": "利用者に決めてほしいことを、Deck の判断待ちに出す。options を渡すと選択肢から選んでもらい、省くと自由に答えてもらう。答えは届かないので、しばらくしてから get_answers で確かめる。期限（deadline_minutes）と、期限までに答えがなかったときにすること（on_timeout）を決められる。省くと24時間で期限切れの印が付くだけで待ち続ける。同じ問いでも premise が違えば別の問いとして開く（前の問いは残る）。前提が変わった問いは、replaces に前の問いの attention を付けて出し直すと前の問いを失効させ、応答の superseded に返す。選択肢には impacts で案ごとの影響（触るファイル・外への送り先・費用・所要時間）を添えられる。利用者は案を選ぶときに直してほしいことを添えられ（修正して承認）、そのときは get_answers の answer.edits に入るので、出し直さずにそのとおり直して進める。options を渡すのに recommended がない問いと、戻せない判断（reversibility: irreversible、reversible: false）なのに deadline_minutes がない問いは、判断の材料が足りないとして判断待ちに出さずにエラーで返す（足す欄をエラーが名指しするので、足して出し直す）。premise がない問いは出すが、応答の note で前提がないと伝える。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -470,7 +470,7 @@ pub(crate) fn tools() -> Value {
                     "question": { "type": "string", "description": crate::mcp::ASK_QUESTION_DESCRIPTION },
                     "options": { "type": "array", "items": { "type": "string" }, "description": "選択肢（2〜6個）。省くと自由に答える問いになる" },
                     "multi_select": { "type": "boolean", "description": "複数を選べるか" },
-                    "recommended": { "type": "integer", "description": "推す選択肢の添字（0から）" },
+                    "recommended": { "type": "integer", "description": "推す選択肢の添字（0から）。options を渡すときは必ず付ける（ないと差し戻す）" },
                 },
                 "required": ["track", "question"],
             },
