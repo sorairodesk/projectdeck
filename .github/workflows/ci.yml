@@ -70,17 +70,19 @@ jobs:
 
   audit:
     runs-on: ubuntu-latest
-    # 警告（使われなくなったクレートなど）があると、結果を check run として書く。書く権限がないと
-    # 脆弱性がなくても落ちる。
+    # cargo-audit はビルド済みのものを GitHub Releases から入れる（ソースからのビルドを省く）。
+    # 落ちるのは脆弱性があるときだけ。使われなくなったクレートなどの警告は出すだけで落とさない
+    # （cargo audit の既定。前の rustsec/audit-check と同じ条件）。
     permissions:
       contents: read
-      checks: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: 依存の脆弱性チェック
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - name: cargo-audit の導入
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+      - name: 依存の脆弱性チェック
+        run: cargo audit --file Cargo.lock
 
   coverage:
     runs-on: ubuntu-latest
