@@ -111,6 +111,9 @@ impl Service {
         if !duplicate && super::harness::is_harness_unreadable_ask(id) {
             self.deliver_harness_answer(&item);
         }
+        if !duplicate && super::overlap_watch::is_pair_ask(id) {
+            self.deliver_overlap_answer(runtime, &item);
+        }
         let mut item = item;
         attention::decorate(&mut item);
         Ok(item)

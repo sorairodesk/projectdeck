@@ -21,6 +21,7 @@ mod limits;
 mod mcp_usage;
 mod measurement;
 mod merge_queue;
+mod overlap_watch;
 mod overnight;
 mod perf;
 mod perf_watch;
