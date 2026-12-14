@@ -6,8 +6,8 @@
 # 書類のエディタ（Monaco Editor、MIT）は npm の配布物を版とハッシュを決めて取り、monaco/ に置く。
 # 取れなくても止めない（書類の画面は簡易の編集欄になる）。DECK_MONACO_TGZ に手元の .tgz を渡してもよい。
 # 出力先をサービスの `<web_dir>/web/` に置くと、`/web/` で配られる。
-# crates/deck-web/build.sh --check-size は、WASM を本番と同じ設定でビルドして大きさだけを測り、
-# 予算（下の wasm_budget）を超えたら失敗する（CI の wasm-size が使う。wasm-bindgen-cli は要らない）。
+# crates/deck-web/build.sh --check-size は、WASM を本番と同じ設定で画面ごとに分けてビルドして大きさだけを測り、
+# 予算（下の wasm_budget_*）を超えたら失敗する（CI の wasm-size が使う。wasm-split-cli と wasm-bindgen-cli が要る）。
 # 画面ごとの WASM の分割（#520）: wasm-split-cli があれば、ホームと判断待ち以外の画面を別の WASM
 # （split_lazy_*.wasm と、画面どうしで共有する chunk_*.wasm、それを読み込む __wasm_split.js）に分け、
 # 最初に読む deck_web_bg.wasm を小さくする。無ければ今までどおり1つの WASM を作る（動きは同じ）。
@@ -18,14 +18,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
-# WASM の予算。wasm-bindgen を通す前の deck_web.wasm を gzip -9 にした大きさで見る（配る本文は
-# wasm-bindgen が飾りの節を落とすので、これより少し小さい）。増えたら、何が増やしたかを確かめてから上げる。
-# 1800000 → 1810000：検索の質の記録（#218）で約 3 KB 増えた（打った語を1回の検索にまとめる処理と送信）。
-# 1810000 → 1815000：判断待ちの材料不足の札と、看板の上の注意の予算の1行（#226・#272）で約 1.4 KB 増えた
-# （集計の取り直しと、札・1行の文言）。
-# 1815000 → 1850000（#88 の①）：稼働状況の「MCP サーバー」の画面と型で約1.4万バイト増えた。
-# 稼働状況は分ける時に別の WASM（split_lazy_*）へ回るので、最初に読む WASM は増えない。
-wasm_budget=1850000
+# WASM の予算（#582）。本番と同じく画面ごとに分けて（#520）、gzip -9 にした大きさで3つを見る。
+# - 最初に読む分：wasm-bindgen を通した deck_web_bg.wasm。ホームと判断待ちの画面と、全部の画面が使う部分。
+#   利用者が待つのはここなので、一番きつく置く。
+# - 一番大きい部品：画面ごとの split_*.wasm と、画面どうしで共有する chunk_*.wasm のうち一番大きいもの。
+#   開いた時に読むので、最初の分より緩くする。どの部品が増えたかは --check-size が大きい順に並べて出す。
+# - 全部の合計：最初の分と部品を足したもの。どこかに大きな依存が入ったのを捕まえる。
+# 決めた時（12/14、develop 76bef34）の大きさは、最初 788,355、一番大きい部品 128,205（作業の画面）、
+# 合計 1,963,811。予算はそれに、最初は約 2.7%（約 22 KB）、部品は約 17%、合計は約 4.4%（約 86 KB）を足した。
+# 1本の時は余りが数百バイトしかなく、小さな機能ごとに予算を上げていた（1800000 → 1810000 → 1815000 →
+# 1850000、#575・#585・#576）。数 KB の機能が何回か入っても通り、数十 KB の依存が入ると落ちる幅にしている。
+# 超えたら、何が増やしたかを確かめてから上げ、上げた理由をここに1行足す。
+wasm_budget_first=810000
+wasm_budget_part=150000
+wasm_budget_total=2050000
 
 build_wasm() {
     # 引数は cargo build に足すもの（分ける時の --features split）。
@@ -43,12 +49,66 @@ build_wasm() {
 }
 
 if [ "${1:-}" = "--check-size" ]; then
-    build_wasm
-    wasm="${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/deck_web.wasm"
-    size="$(gzip -9c "$wasm" | wc -c)"
-    printf 'deck_web.wasm: %s バイト（gzip %s バイト、予算 %s バイト）\n' "$(wc -c <"$wasm")" "$size" "$wasm_budget"
-    if [ "$size" -gt "$wasm_budget" ]; then
-        echo "deck-web の WASM が予算を超えた。大きくした依存や総称型の使い方を確かめる（#149）" >&2
+    # 本番と同じく画面ごとに分けて作り、分けたあとの部品を測る（#582）。分けないビルドでは測らない。
+    split_tool="${DECK_WASM_SPLIT:-wasm-split-cli}"
+    if ! command -v "$split_tool" >/dev/null 2>&1; then
+        echo "--check-size には wasm-split-cli が要る" \
+            "（cargo install --locked wasm_split_cli_support@0.2.5 --features build-binary）" >&2
+        exit 1
+    fi
+    split_rustflags=" -Clink-args=--emit-relocs" build_wasm --features split
+    target="${CARGO_TARGET_DIR:-target}"
+    split_dir="$target/deck-web-split-size"
+    rm -rf "$split_dir"
+    mkdir -p "$split_dir"
+    "$split_tool" --out-name deck_web "$target/wasm32-unknown-unknown/release/deck_web.wasm" "$split_dir"
+    # 最初に読む分は、wasm-bindgen が飾りの節を落としたあとの、配る deck_web_bg.wasm で測る（本番の作り方と同じ
+    # 引数）。画面ごとの部品は wasm-split-cli が作ったものをそのまま配るので、そのまま測る。
+    want="$(awk '$0 == "name = \"wasm-bindgen\"" { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)"
+    have="$(wasm-bindgen --version 2>/dev/null | awk '{print $2}' || true)"
+    if [ "$have" != "$want" ]; then
+        echo "wasm-bindgen-cli $want が要る（cargo install wasm-bindgen-cli --version $want --locked）" >&2
+        exit 1
+    fi
+    wasm-bindgen --target web --no-typescript --keep-lld-exports --no-demangle \
+        --out-dir "$split_dir/out" "$split_dir/deck_web.wasm"
+    gz() { gzip -9c "$1" | wc -c; }
+    first="$(gz "$split_dir/out/deck_web_bg.wasm")"
+    printf '（wasm-bindgen を通す前の最初の分: gzip %s バイト）\n' "$(gz "$split_dir/deck_web.wasm")"
+    total="$first"
+    largest=0
+    largest_name=-
+    rows=""
+    for f in "$split_dir"/split_*.wasm "$split_dir"/chunk_*.wasm; do
+        [ -f "$f" ] || continue
+        n="$(gz "$f")"
+        total=$((total + n))
+        rows+="$n $(basename "$f")"$'\n'
+        if [ "$n" -gt "$largest" ]; then
+            largest="$n"
+            largest_name="$(basename "$f")"
+        fi
+    done
+    echo "画面ごとの部品（gzip、大きい順）:"
+    printf '%s' "$rows" | sort -rn | awk '{ printf "  %9d  %s\n", $1, $2 }'
+    printf '最初に読む WASM: gzip %s バイト（予算 %s）\n' "$first" "$wasm_budget_first"
+    printf '一番大きい部品: gzip %s バイト、%s（予算 %s）\n' "$largest" "$largest_name" "$wasm_budget_part"
+    printf '全部の合計: gzip %s バイト（予算 %s）\n' "$total" "$wasm_budget_total"
+    over=false
+    if [ "$first" -gt "$wasm_budget_first" ]; then
+        echo "最初に読む WASM が予算を超えた。ホームと判断待ちの画面と、全部の画面が使う部分の何が増えたかを確かめる" >&2
+        over=true
+    fi
+    if [ "$largest" -gt "$wasm_budget_part" ]; then
+        echo "$largest_name が予算を超えた。その画面の何が増えたかを確かめる" >&2
+        over=true
+    fi
+    if [ "$total" -gt "$wasm_budget_total" ]; then
+        echo "全部の合計が予算を超えた。上の部品のうち、どれが増えたかを確かめる" >&2
+        over=true
+    fi
+    if $over; then
+        echo "（大きくした依存や総称型の使い方も見る。#149）" >&2
         exit 1
     fi
     exit 0
