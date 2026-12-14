@@ -94,6 +94,7 @@ async fn agents_talk_to_the_bot_under_their_own_names() {
             "send_to_dot",
             "read_session",
             "send_to_session",
+            "adopt_track",
             "read_mailbox"
         ]
     );
@@ -262,6 +263,133 @@ async fn agents_reach_only_the_work_sessions_of_adopted_issues() {
     h.observe_external(vec![session("outside", SessionState::Idle)]);
     let (is_error, _) = gateway_tool(&app, &muse, "read_session", read_args("outside")).await;
     assert!(is_error, "Deck が起こしていないセッションは読めない");
+}
+
+/// 利用者がチャットで指示した Track を、窓口から Idea から Todo に上げる。ほかの列への動きはない。
+#[tokio::test]
+async fn an_agent_adopts_an_idea_only_with_the_approval_written_down() {
+    let h = harness();
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let duet = agent_token(&h, "duet").await;
+    let track = card_of(&h.state().await, 1).track;
+    assert_eq!(track.column, Column::Idea);
+    let adopt_args =
+        |track: &str, approval: &str| serde_json::json!({ "track": track, "approval": approval });
+
+    // 承認の1行がなければ断り、何も動かさない。
+    let (is_error, text) =
+        gateway_tool(&app, &duet, "adopt_track", adopt_args(&track.id.0, "  \n ")).await;
+    assert!(is_error && text.to_string().contains("approval"), "{text}");
+    let (is_error, _) = gateway_tool(
+        &app,
+        &duet,
+        "adopt_track",
+        adopt_args(&track.id.0, &"あ".repeat(201)),
+    )
+    .await;
+    assert!(is_error, "長すぎる承認は断る");
+    let (is_error, _) = gateway_tool(
+        &app,
+        &duet,
+        "adopt_track",
+        serde_json::json!({ "track": track.id.0, "approval": "a", "column": "done" }),
+    )
+    .await;
+    assert!(is_error, "列は選べない");
+    let (is_error, _) = gateway_tool(
+        &app,
+        &duet,
+        "adopt_track",
+        adopt_args(&track.id.0, "\u{200b}\u{202e} \u{feff}"),
+    )
+    .await;
+    assert!(is_error, "見えない文字だけの承認は断る");
+    // Track のトークンには採用の道具はない。
+    let made: serde_json::Value =
+        read(h.post("/v2/cloud/token", &serde_json::json!({})).await).await;
+    let track_token = made["token"].as_str().unwrap().to_owned();
+    let (is_error, _) = gateway_tool(
+        &app,
+        &track_token,
+        "adopt_track",
+        adopt_args(&track.id.0, "Duet のチャット"),
+    )
+    .await;
+    assert!(is_error, "Track のトークンでは上げられない");
+    assert_eq!(card_of(&h.state().await, 1).track.column, Column::Idea);
+    assert!(h.github.state().comments.is_empty());
+
+    let (is_error, adopted) = gateway_tool(
+        &app,
+        &duet,
+        "adopt_track",
+        adopt_args(
+            &track.id.0,
+            "Duet のチャット\n 2026-12-14 11:38 JST、@someone の指示 <!-- #2 [x](u) -->",
+        ),
+    )
+    .await;
+    assert!(!is_error, "{adopted}");
+    assert_eq!(adopted["status"], "adopted");
+    assert_eq!(adopted["thread"], "written");
+    assert_eq!(card_of(&h.state().await, 1).track.column, Column::Todo);
+
+    // Track のスレッドに、送り手と承認の1行が残る。
+    let threads: ThreadListPage = read(h.get("/v2/projects/p/threads").await).await;
+    let thread = threads
+        .threads
+        .iter()
+        .find(|t| t.anchor.channel == ChannelRef::Track(track.id.clone()))
+        .expect("Track のスレッドができる");
+    let page: ThreadPage = read(h.get(&format!("/v2/threads/{}", thread.id.0)).await).await;
+    let [post] = page.posts.as_slice() else {
+        panic!("記録は1件: {:?}", page.posts);
+    };
+    assert_eq!(
+        post.body,
+        "窓口（duet）が、利用者の承認を受けて列を「Idea」から「Todo」に上げた。承認：Duet のチャット 2026-12-14 11:38 JST、@someone の指示 <!-- #2 [x](u) -->"
+    );
+
+    // つないだ Issue にも同じことを書く。公開の Issue で人を呼ばない。
+    let comments = h.github.state().comments.clone();
+    let [(path, body)] = comments.as_slice() else {
+        panic!("コメントは1件: {comments:?}");
+    };
+    assert_eq!(path, "repos/o/r/issues/1/comments");
+    assert!(body.contains("Idea から Todo に上げました"), "{body}");
+    assert!(body.contains("- 送り手：duet"), "{body}");
+    assert!(body.contains("＠someone") && !body.contains('@'), "{body}");
+    assert!(
+        body.ends_with("＜！-- ＃2 ［x］（u） --＞") && !body.contains('#') && !body.contains('<'),
+        "{body}"
+    );
+
+    // Idea にない Track は動かさない（2度目も、Todo より先へも）。
+    let (is_error, text) = gateway_tool(
+        &app,
+        &duet,
+        "adopt_track",
+        adopt_args(&track.id.0, "もう一度"),
+    )
+    .await;
+    assert!(is_error && text.to_string().contains("採用済み"), "{text}");
+    // Done の Track も上げない（この道具は Idea からだけ）。
+    let other = card_of(&h.state().await, 2).track;
+    let done = UpdateTrackRequest {
+        column: Some(Column::Done),
+        ..track_change("done-2")
+    };
+    let _: Track = read(h.post(&format!("/v2/tracks/{}", other.id.0), &done).await).await;
+    let (is_error, text) =
+        gateway_tool(&app, &duet, "adopt_track", adopt_args(&other.id.0, "a")).await;
+    assert!(
+        is_error && text.to_string().contains("Idea ではなく"),
+        "{text}"
+    );
+    assert_eq!(h.github.state().comments.len(), 1);
+    let (is_error, _) = gateway_tool(&app, &duet, "adopt_track", adopt_args("nope", "a")).await;
+    assert!(is_error, "ない Track は断る");
 }
 
 #[tokio::test]

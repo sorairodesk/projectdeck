@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use deck_api::{
     AttentionId, AttentionItem, AttentionKind, AttentionStatus, DeckEvent, OvernightSummary,
-    TimeoutDefault, percent_encode,
+    Reversibility, TimeoutDefault, percent_encode,
 };
 use deck_sources::{CommandRunner, SystemRunner};
 use serde_json::{Value, json};
@@ -127,6 +127,43 @@ impl Ntfy {
             "message": message,
             "tags": ["hourglass"],
             "priority": 4,
+        });
+        if let Some(click) = &self.settings.click {
+            body["click"] = json!(attention_url(click, &item.id));
+        }
+        body
+    }
+
+    /// 答えのないリスクの高い判断待ち1件の知らせ直し（[`Service::remind_deadlines`]、#237①）。
+    /// `waited_secs` は開いてからの秒数、`round` は何回目の知らせ直しか（1回目は優先度4、2回目からは5）。
+    /// 中身（`ask` と作業）は、[`Ntfy::message`] と同じく `detail` のときだけ送る。
+    pub fn escalation_message(&self, item: &AttentionItem, waited_secs: i64, round: u32) -> Value {
+        let mut item = item.clone();
+        attention::decorate(&mut item);
+        let label = item
+            .display
+            .as_ref()
+            .map_or("判断待ち", |display| display.kind_label.as_str());
+        let kind = match &item.reversal {
+            Some(plan) if plan.reversibility != Reversibility::Irreversible => {
+                "リスクの高い判断です"
+            }
+            _ => "やり直せない判断です",
+        };
+        let mut message = format!(
+            "開いてから{}、答えがありません。{kind}",
+            left_text(waited_secs)
+        );
+        if self.settings.detail {
+            message.push('\n');
+            message.push_str(&detail_text(&item));
+        }
+        let mut body = json!({
+            "topic": self.settings.topic,
+            "title": format!("Deck: 答えを待っている{label}（{round}回目の知らせ直し）"),
+            "message": message,
+            "tags": ["warning"],
+            "priority": if round >= 2 { 5 } else { 4 },
         });
         if let Some(click) = &self.settings.click {
             body["click"] = json!(attention_url(click, &item.id));
@@ -476,6 +513,36 @@ mod tests {
         assert_eq!(
             detailed["message"],
             "期限まであと1時間41分。期限を過ぎると推す案で進めます\nどちらの案で進めますか\no/r#7"
+        );
+    }
+
+    #[test]
+    fn the_resend_says_how_long_it_waited_and_raises_the_priority() {
+        let ntfy = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()));
+        let mut risky = item();
+        risky.risk = Some(deck_api::RiskTier::Irreversible);
+        let first = ntfy.escalation_message(&risky, 4 * 3600, 1);
+        assert_eq!(
+            first["title"],
+            "Deck: 答えを待っている決めてほしいこと（1回目の知らせ直し）"
+        );
+        assert_eq!(
+            first["message"],
+            "開いてから4時間、答えがありません。やり直せない判断です"
+        );
+        assert_eq!(first["priority"], 4);
+        assert_eq!(first["click"], "http://100.64.1.3:18765/web/#/attention/a1");
+        risky.reversal = Some(deck_api::ReversalPlan {
+            reversibility: Reversibility::Windowed,
+            how: None,
+            until: None,
+        });
+        let second = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
+            .escalation_message(&risky, 8 * 3600, 2);
+        assert_eq!(second["priority"], 5);
+        assert_eq!(
+            second["message"],
+            "開いてから8時間、答えがありません。リスクの高い判断です\nどちらの案で進めますか\no/r#7"
         );
     }
 

@@ -1985,3 +1985,51 @@ fn finished_turns_are_read_by_the_time_they_ended() {
     );
     assert!(sqlite.finished_turns(at(31), at(40)).unwrap().is_empty());
 }
+
+#[test]
+fn track_columns_start_with_the_column_before_the_period() {
+    fn moved(id: &str, column: Column) -> DeckEvent {
+        let mut track = track(id, &[]);
+        track.column = column;
+        DeckEvent::TrackUpdated(track)
+    }
+    fn scenario(store: &mut dyn DeckStore) -> Vec<(Timestamp, String, Column)> {
+        store.commit(at(5), vec![moved("a", Column::Todo)]).unwrap();
+        store
+            .commit(at(8), vec![moved("a", Column::InProgress)])
+            .unwrap();
+        store
+            .commit(at(9), vec![moved("old", Column::Done)])
+            .unwrap();
+        store
+            .commit(
+                at(20),
+                vec![moved("a", Column::Preview), moved("b", Column::Todo)],
+            )
+            .unwrap();
+        store
+            .commit(at(30), vec![moved("a", Column::Done)])
+            .unwrap();
+        // 期間の前の最後の版は時刻を始めに直して先に、終わりの時刻の版は入れない。
+        store
+            .track_columns(at(10), at(30))
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.at, row.track.0, row.column))
+            .collect()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut sqlite = SqliteStore::open(location(dir.path())).unwrap();
+    let mut memory = MemoryStore::default();
+    let rows = scenario(&mut sqlite);
+    assert_eq!(rows, scenario(&mut memory));
+    assert_eq!(
+        rows,
+        vec![
+            (at(10), "a".into(), Column::InProgress),
+            (at(10), "old".into(), Column::Done),
+            (at(20), "a".into(), Column::Preview),
+            (at(20), "b".into(), Column::Todo),
+        ]
+    );
+}
