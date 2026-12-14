@@ -186,6 +186,8 @@ struct CreateTrackArgs {
     #[serde(default)]
     lanes: Vec<String>,
     model: Option<String>,
+    /// 仕事の種類（#247 の②）。タグ `kind:<種類>` として残す。
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -289,6 +291,35 @@ struct SendArgs {
 
 fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
     T::deserialize(value).map_err(|error| invalid(format!("引数が正しくない: {error}")))
+}
+
+/// `create_track` の仕事の種類（`kind` とタグの `kind:<種類>`）を確かめる。決まった5つ
+/// （[`run_outcomes::TASK_KINDS`]）のどれかで、1つの Track に1つだけ。言葉から推し量って付ける
+/// ものではないので、決められないときは省く（台帳では「不明」）。
+fn checked_kind<'a>(kind: Option<&'a str>, tags: &'a [Tag]) -> Result<Option<&'a str>, ApiError> {
+    let wrong = || {
+        invalid(format!(
+            "kind は {} のどれか（決められないときは省く）",
+            run_outcomes::TASK_KINDS.join("・")
+        ))
+    };
+    let mut found: Option<&str> = None;
+    let named = kind.map(str::trim);
+    for candidate in named
+        .into_iter()
+        .chain(tags.iter().filter_map(run_outcomes::tag_kind))
+    {
+        if !run_outcomes::TASK_KINDS.contains(&candidate) {
+            return Err(wrong());
+        }
+        match found {
+            Some(earlier) if earlier != candidate => {
+                return Err(invalid("仕事の種類は1つの Track に1つだけ"));
+            }
+            _ => found = Some(candidate),
+        }
+    }
+    Ok(found)
 }
 
 fn parse_repo(repo: &str) -> Result<RepoRef, ApiError> {
@@ -869,6 +900,13 @@ impl Service {
                 }
                 let mut tags: Vec<Tag> = Vec::new();
                 for tag in args.tags {
+                    if !tags.contains(&tag) {
+                        tags.push(tag);
+                    }
+                }
+                let kind = checked_kind(args.kind.as_deref(), &tags)?;
+                if let Some(kind) = kind {
+                    let tag = run_outcomes::kind_tag(kind);
                     if !tags.contains(&tag) {
                         tags.push(tag);
                     }

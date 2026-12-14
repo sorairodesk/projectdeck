@@ -4727,3 +4727,68 @@ async fn asks_carry_how_to_undo_and_refuse_without_it() {
         Reversibility::Instant
     );
 }
+
+#[tokio::test]
+async fn create_track_keeps_one_known_kind_as_a_tag() {
+    let (h, app) = dot_harness(MemoryStore::default()).await;
+    let kinds_of = |state: &StateSnapshot, id: &str| -> Vec<String> {
+        card_by_id(state, id)
+            .track
+            .tags
+            .iter()
+            .filter(|tag| tag.0.starts_with("kind:"))
+            .map(|tag| tag.0.clone())
+            .collect()
+    };
+
+    // 種類を付けると、タグ kind:<種類> として残る。
+    let made = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "実装", "kind": "implement", "tags": ["area:x"] }),
+    )
+    .await;
+    let id = made["track"]["id"].as_str().unwrap().to_string();
+    assert_eq!(kinds_of(&h.state().await, &id), ["kind:implement"]);
+
+    // タグで同じ種類を渡しても1つにまとまる。タグだけでも付く。
+    let made = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "重ね", "kind": "docs", "tags": ["kind:docs"] }),
+    )
+    .await;
+    let id = made["track"]["id"].as_str().unwrap().to_string();
+    assert_eq!(kinds_of(&h.state().await, &id), ["kind:docs"]);
+    let made = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "タグだけ", "tags": ["kind:review"] }),
+    )
+    .await;
+    let id = made["track"]["id"].as_str().unwrap().to_string();
+    assert_eq!(kinds_of(&h.state().await, &id), ["kind:review"]);
+
+    // 種類を付けなければ付かない（言葉から推し量らない）。
+    let made = written(
+        &app,
+        "create_track",
+        serde_json::json!({ "title": "レビューしてほしい" }),
+    )
+    .await;
+    let id = made["track"]["id"].as_str().unwrap().to_string();
+    assert!(kinds_of(&h.state().await, &id).is_empty());
+
+    // 5種類以外と、食い違う2つの種類は断り、Track は増えない。
+    let count = h.state().await.tracks.len();
+    for args in [
+        serde_json::json!({ "title": "x", "kind": "fix" }),
+        serde_json::json!({ "title": "x", "kind": "" }),
+        serde_json::json!({ "title": "x", "tags": ["kind:other"] }),
+        serde_json::json!({ "title": "x", "kind": "research", "tags": ["kind:review"] }),
+    ] {
+        let (is_error, text) = tool(&app, "project-p", "create_track", args.clone()).await;
+        assert!(is_error, "{args}: {text}");
+    }
+    assert_eq!(h.state().await.tracks.len(), count);
+}

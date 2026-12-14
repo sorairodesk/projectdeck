@@ -21,7 +21,9 @@
 //!     しまわれた。
 //!   - 判断の材料に、Track 全体の結果（`track_outcome`）と、つないだ・merge した・close した PR の数も
 //!     残す。
-//! - 種類（`kind`）は Track のタグ `kind:<種類>`（②で付ける）。なければ `unknown`。言葉から推し量らない。
+//! - 種類（`kind`）は Track のタグ `kind:<種類>`（dot が `create_track` の `kind` で付ける、②）か、
+//!   つないだ Issue のラベル `kind:<種類>`。implement・research・review・optimize・docs の5つ
+//!   （deck-eval の語）のどれかで、なければ `unknown`。題や本文から推し量らない。
 //! - 実行役は、最後の起動の記録（#225 の②、`session_launches`）の実行役・モデル・effort・権限の
 //!   モード・設定のハッシュ。起動の記録がない古いセッションは、セッションのモデルと effort だけ。
 //!   ハーネスは、起動に使った AI の構成（`agent_config_uses`）の名前ごとの最後の commit。モデルを
@@ -60,8 +62,21 @@ const VERSION: u32 = 1;
 /// ファイルの大きさの上限（バイト）。超えたら新しい方から半分を残す。
 const MAX_BYTES: u64 = 4 << 20;
 
-/// 種類のタグの頭。
+/// 種類のタグとラベルの頭。
 const KIND_TAG: &str = "kind:";
+
+/// 仕事の種類（#247 の②）。deck-eval の `kind` の語にそろえる。
+pub(crate) const TASK_KINDS: [&str; 5] = ["implement", "research", "review", "optimize", "docs"];
+
+/// 種類のタグ（`kind:<種類>`）。
+pub(crate) fn kind_tag(kind: &str) -> Tag {
+    Tag(format!("{KIND_TAG}{kind}"))
+}
+
+/// タグが種類のタグなら、その中身（前後の空白は除く）。
+pub(crate) fn tag_kind(tag: &Tag) -> Option<&str> {
+    tag.0.strip_prefix(KIND_TAG).map(str::trim)
+}
 
 /// 種類が分からないときの値。
 const UNKNOWN_KIND: &str = "unknown";
@@ -370,16 +385,31 @@ fn change(track: &Track, settled: bool) -> Option<Change> {
     }
 }
 
-/// Track の種類（タグ `kind:<種類>` のうち、中身のある最初のもの）。なければ `unknown`。
-fn kind_of(track: &Track) -> String {
-    track
-        .tags
-        .iter()
-        .filter_map(|tag| tag.0.strip_prefix(KIND_TAG))
-        .map(str::trim)
-        .find(|kind| !kind.is_empty())
-        .unwrap_or(UNKNOWN_KIND)
-        .to_owned()
+/// Track の種類。Track のタグ `kind:<種類>` が先で、なければつないだ Issue のラベル `kind:<種類>`
+/// （つないだ順）。決まった5つ（[`TASK_KINDS`]）のどれでもなければ数えず、なければ `unknown`。
+fn kind_of(track: &Track, state: &StoredState) -> String {
+    let known = |tags: &[Tag]| -> Option<String> {
+        tags.iter()
+            .filter_map(tag_kind)
+            .find(|kind| TASK_KINDS.contains(kind))
+            .map(str::to_owned)
+    };
+    if let Some(kind) = known(&track.tags) {
+        return kind;
+    }
+    for link in &track.links {
+        let TrackItem::Issue(item) = &link.item else {
+            continue;
+        };
+        let work = state
+            .works
+            .iter()
+            .find(|w| &GitHubItem::new(w.work.repo.clone(), w.work.issue) == item);
+        if let Some(kind) = work.and_then(|w| known(&w.tags)) {
+            return kind;
+        }
+    }
+    UNKNOWN_KIND.to_owned()
 }
 
 /// つないだ PR の数。
@@ -573,7 +603,7 @@ fn settle_lines(
     let prs = pr_states(state);
     let mut lines = Vec::new();
     for (track, sessions) in per_track {
-        let kind = kind_of(track);
+        let kind = kind_of(track, state);
         let counts = pr_counts(track, &prs);
         let outcome = track_outcome(track, counts);
         for session in sessions {
@@ -859,12 +889,14 @@ mod tests {
         );
         assert_eq!(track_outcome(&track, prs(2, 1, 1)), RunOutcome::Adopted);
 
-        assert_eq!(kind_of(&track), UNKNOWN_KIND);
+        let state = StoredState::default();
+        assert_eq!(kind_of(&track, &state), UNKNOWN_KIND);
         track.tags = vec![
             Tag("area:x".into()),
             Tag("kind: ".into()),
+            Tag("kind:other".into()),
             Tag("kind:research".into()),
         ];
-        assert_eq!(kind_of(&track), "research");
+        assert_eq!(kind_of(&track, &state), "research");
     }
 }
