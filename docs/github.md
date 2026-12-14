@@ -15,7 +15,8 @@ Issue が立っただけ、ラベルや Status を変えただけで、実装の
 
 ## Track の列を動かすもの
 
-- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のはこれだけです。
+- 利用者の Deck での操作（画面のカードの移動、候補の「採用」）。Idea から Todo に上げる（採用する）のは、これと次の `adopt_track` だけです。
+- クラウドの MCP の窓口（`/mcp-cloud`）の `adopt_track`。利用者がチャットで名指しして指示したときに、窓口につないだエージェント（Duet など）が Idea の Track を Todo に上げます（[settings.md](settings.md#採用の判断idea-から-todo)、[bot-gateway.md](bot-gateway.md#チャットでの採用adopt_track)）。
 - bot（dot）の `move_track`。Idea から Todo には動かせず、断られます。
 - Deck の処理が作業と PR の状態から動かすもの：Todo から作業中、作業中から Preview、Issue の close・PR のマージで Done（`service/tracks/`）。
 
@@ -74,13 +75,15 @@ develop のブランチ保護は「merge の前に最新に追いつく」を求
 ```sh
 python3 .github/scripts/merge_turn.py <PR の番号> && git merge origin/develop  # 番なら取り込む
 python3 .github/scripts/merge_turn.py                                       # 今の順番を見るだけ
+python3 .github/scripts/merge_turn.py --update                              # 番の PR に「Update branch」を押す
 ```
 
 - 番の決め方は上の追いつかせと同じです。今 merge できる PR・検査が走っている PR・取り込み直した直後で検査がまだ見えない PR（5分まで）があれば、それが入るのを待ちます。なければ、古くなった PR のうち検査が落ちていない最も古い番号（`merge:priority` の PR が先）の1本が番です。30分たっても動かない PR は止まったとみなして飛ばします。
 - 終わりの値は、取り込み直してよいなら 0、待つなら 1 です（2 は使い方の誤り、3 は GitHub を読めない）。待つときは数分おいて、もう一度確かめます。
 - develop と衝突している PR、自動マージを待っていない PR（Draft・`hold`・`WIP:` など）は順番の外です。番を待たずに取り込んで構いません。
 - 検査が落ちて古くなった PR は飛ばされます。落ちた検査を直して push すれば、順番に戻ります。
-- 読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
+- `--update` は、番の PR に GitHub の「Update branch」を押します（その PR のブランチに develop を取り込むコミットが足されます。押す前の head を渡すので、その間に push があれば押しません）。ほかの人のブランチに書くことになるので、使うのはその PR の持ち主が任せたときだけにします。
+- `--update` を付けなければ、読むのは GitHub の REST API（`gh api`）だけで、何も書き換えません。本番に追いつかせ（#476）が入れば、Deck が代わりに1本ずつ取り込み直すので、このスクリプトは要らなくなります。
 
 ### 独立レビューの差し戻しは再現で示す（`deck-agent/src/review.rs`、#146）
 

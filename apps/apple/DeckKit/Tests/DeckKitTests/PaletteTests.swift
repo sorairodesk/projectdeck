@@ -77,6 +77,66 @@ final class PaletteTests: XCTestCase {
     }
 
     func testAppearanceKeepsItsStoredNames() {
-        XCTAssertEqual(Appearance.allCases.map(\.rawValue), ["dark", "light", "system"])
+        XCTAssertEqual(Appearance.allCases.map(\.rawValue), ["dark", "light", "contrast", "system"])
+        XCTAssertEqual(Appearance.stored("contrast"), .contrast)
+        XCTAssertEqual(Appearance.stored(nil), .dark)
+        XCTAssertEqual(Appearance.stored("unknown"), .dark)
+    }
+
+    /// 高いコントラストは、文字と面の組がすべて 7:1 以上（WCAG 1.4.6、Web の tests/a11y.rs と同じ基準）。
+    func testHighContrastTextReaches7To1() {
+        func check(_ text: ColorPair, on back: ColorPair, _ message: String, line: UInt = #line) {
+            XCTAssertGreaterThanOrEqual(contrast(text.contrast, back.contrast), 7, message, line: line)
+        }
+        let backs = [
+            ("background", DeckColors.background), ("bar", DeckColors.bar), ("surface", DeckColors.surface),
+            ("fill", DeckColors.fill), ("sunken", DeckColors.sunken),
+        ]
+        let texts = [
+            ("ink", DeckColors.ink), ("ink2", DeckColors.ink2), ("ink3", DeckColors.ink3), ("link", DeckColors.link),
+            ("amber", DeckColors.amber), ("red", DeckColors.red),
+        ]
+        for (backName, back) in backs {
+            for (textName, text) in texts {
+                check(text, on: back, "\(textName) on \(backName)")
+            }
+        }
+        check(DeckColors.onSelect, on: DeckColors.select, "主ボタン")
+        check(DeckColors.amber, on: DeckColors.amberFill, "判断待ちの帯")
+        check(DeckColors.red, on: DeckColors.redFill, "失敗の行")
+        for tone in PlateTone.allCases {
+            check(tone.accent, on: tone.fill, "\(tone) の文字とプレート")
+            check(tone.accent, on: DeckColors.background, "\(tone) の見出し")
+            check(tone.accent, on: DeckColors.sunken, "\(tone) のバッジ")
+            for text in [DeckColors.ink, DeckColors.ink2, DeckColors.ink3, DeckColors.link] {
+                check(text, on: tone.fill, "\(tone) のプレートの中の文字")
+            }
+            for tag in ["a", "b", "c", "d", "needs:x"] {
+                check(CardTags.color(of: tag), on: tone.fill, "\(tag) の色と \(tone) のプレート")
+            }
+        }
+    }
+
+    func testHighContrastOnlyAppliesToTheDarkScheme() {
+        let pair = ColorPair(light: 0x111111, dark: 0x222222, contrast: 0x333333)
+        XCTAssertEqual(pair.value(isDark: false, highContrast: true), 0x111111)
+        XCTAssertEqual(pair.value(isDark: true, highContrast: false), 0x222222)
+        XCTAssertEqual(pair.value(isDark: true, highContrast: true), 0x333333)
+        XCTAssertEqual(ColorPair(light: 1, dark: 2).contrast, 2)
+        XCTAssertTrue(Appearance.contrast.usesContrast(systemHighContrast: false))
+        XCTAssertTrue(Appearance.system.usesContrast(systemHighContrast: true))
+        XCTAssertFalse(Appearance.system.usesContrast(systemHighContrast: false))
+        XCTAssertFalse(Appearance.dark.usesContrast(systemHighContrast: true))
+    }
+
+    func testCodeFontChoices() {
+        XCTAssertEqual(CodeFont.allCases.map(\.rawValue), ["standard", "menlo", "courier", "osaka"])
+        XCTAssertEqual(CodeFont.choices(isMac: false), [.standard, .menlo, .courier])
+        XCTAssertEqual(CodeFont.choices(isMac: true), [.standard, .menlo, .courier, .osaka])
+        XCTAssertNil(CodeFont.standard.fontName)
+        XCTAssertEqual(CodeFont.stored("menlo", isMac: false), .menlo)
+        XCTAssertEqual(CodeFont.stored("osaka", isMac: false), .standard)
+        XCTAssertEqual(CodeFont.stored("osaka", isMac: true), .osaka)
+        XCTAssertEqual(CodeFont.stored(nil, isMac: true), .standard)
     }
 }

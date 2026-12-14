@@ -13,7 +13,7 @@ public enum CardTags {
         if tag.hasPrefix("needs:") {
             return DeckColors.amber
         }
-        let colors = [DesignColors.info, DesignColors.teal, DesignColors.violet, DesignColors.orange]
+        let colors = [ContrastColors.info, ContrastColors.teal, ContrastColors.violet, ContrastColors.orange]
         return colors[tag.utf8.reduce(0) { $0 + Int($1) } % colors.count]
     }
 }

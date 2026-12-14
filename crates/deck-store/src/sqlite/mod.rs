@@ -512,6 +512,14 @@ impl DeckStore for SqliteStore {
         read::finished_turns(&self.connection, since, until)
     }
 
+    fn track_columns(
+        &self,
+        since: deck_api::Timestamp,
+        until: deck_api::Timestamp,
+    ) -> Result<Vec<crate::TrackColumnAt>, StoreError> {
+        read::track_columns(&self.connection, since, until)
+    }
+
     fn timeline(&self, query: &TimelineQuery) -> Result<TimelinePage, StoreError> {
         let tx = self.connection.unchecked_transaction()?;
         let mut revs = read::many(

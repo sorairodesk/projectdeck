@@ -13,6 +13,7 @@
       "effort": "high",
       "executor": "claude_code",
       "model": "opus",
+      "model_source": "track",
       "permission_mode": "acceptEdits",
       "settings_hash": "0123456789abcdef"
     }

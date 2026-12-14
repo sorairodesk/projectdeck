@@ -118,19 +118,32 @@ impl Service {
         super::sessions::add_slot_env(&mut spec);
         // 起こし直すときも、その時点の current を渡す（前の起動と commit が変わることがある）。
         let mut used = self.add_agent_plugins(&mut spec, || self.agent_plugins_of_session(id));
+        // 足した MCP サーバーも、その時点の一覧で渡し直す（#88）。
+        self.add_mcp_servers(&mut spec);
         // 企画が選んだハーネスも、その時点の current で重ねる。読めなければ起こし直さない。
         let targets = self.targets_of_session(id);
         if let Some(harness) = self.work_harness(role, spec.remote.is_some(), &targets)? {
             super::harness::apply_harness(&mut spec, &harness);
             used.push(harness.used);
         }
+        // セッションに保存した設定で決めたら手の層。前の実行がモデルを知らせずに終わっていたら
+        // 役割の既定。どちらでもなければ前の実行のモデルの続きなので、前の記録の層を引き継ぐ
+        // （`append_launch`）。
+        let source = if saved.model.is_some() {
+            Some(ModelSource::Request)
+        } else if session.model.is_none() {
+            Some(ModelSource::RoleDefault)
+        } else {
+            None
+        };
         let model = saved.model.or(session.model);
         spec.model = Some(model.unwrap_or_else(|| self.models.for_role(role).into()));
         spec.effort = saved.effort.or(session.effort);
         let info = resume_info(&self.inner, id);
         spec.first_seq = info.first_seq;
         spec.prior_usage = info.prior_usage;
-        let stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        let mut stamp = deck_agent::launch_stamp(runtime.executor_name(), &spec, self.clock.now());
+        stamp.model_source = source;
         runtime.start(spec).map_err(agent_error)?;
         self.note_agent_config(id, &used);
         self.note_launch(id, stamp);

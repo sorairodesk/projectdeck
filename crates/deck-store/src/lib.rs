@@ -33,7 +33,7 @@ pub use backup::{
     place_backup, prune_backups, restore_database,
 };
 pub use base::*;
-pub use data_files::{DATA_FILES, DataFilesReport, backup_data_files};
+pub use data_files::{DATA_FILES, DataFilesReport, NOT_COPIED, backup_data_files};
 pub use icon::{IconError, IconFormat, IconImage, IconStore};
 pub use ideas::{IdeaRecord, IdeaStore};
 pub use legacy::{ImportReport, LegacyClaudeLink, LegacyCodexLink, LegacyTarget, import_legacy};

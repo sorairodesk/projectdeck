@@ -21,6 +21,10 @@ struct AttentionListView: View {
                 .pickerStyle(.segmented)
             }
             .deckRow()
+            if !model.answerQueue.isEmpty || !model.undeliveredAnswers.isEmpty {
+                Section { AnswerQueueNotice() }
+                    .deckRow()
+            }
             if showsResolved {
                 resolvedList
             } else {
@@ -42,12 +46,11 @@ struct AttentionListView: View {
                     Button("取り下げ", role: .destructive) {
                         Task { await model.answer(item, with: .dismiss(DismissAnswer(reason: nil))) }
                     }
-                    .disabled(!model.isOnline)
                 }
                 if item.kind == .permission, let request = item.permission {
                     PermissionBody(item: item, request: request, compact: true)
-                        .disabled(!model.isOnline)
                 }
+                QueuedAnswerLine(item: item)
             }
             .deckRow(Theme.fill(.waiting))
         }
@@ -84,6 +87,7 @@ struct AttentionListView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(Presentation.attentionTitle(item)).fontWeight(.semibold)
                 Text(meta(item)).font(.caption).foregroundStyle(Theme.ink2)
+                ReversalBadge(plan: item.reversal)
                 if let recommendation = Presentation.recommendation(item) {
                     Text(recommendation).font(.caption).foregroundStyle(Theme.ink2)
                 }

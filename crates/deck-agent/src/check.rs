@@ -163,6 +163,10 @@ mod tests {
         fn executor(&self) -> &dyn crate::Executor {
             self.0.executor()
         }
+
+        fn cli_version(&self, spec: &LaunchSpec) -> Option<String> {
+            self.0.cli_version(spec)
+        }
     }
 
     fn shared(scripts: Vec<Vec<String>>) -> Arc<FakeCliLauncher> {

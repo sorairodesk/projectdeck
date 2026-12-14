@@ -425,6 +425,13 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
             view! { <span class=class data-ui="attention-deadline">{text}</span> }
         });
     let missing = missing_chip(&shown);
+    // 戻しやすさ（#268）。戻せない判断は赤、期限つきは琥珀の札にする。
+    let reversal = answer::reversal_of(&item).map(|plan| {
+        let at = now();
+        let class = answer::reversal_tone(&plan, at).class();
+        let text = answer::reversal_badge(&plan, at, utc_offset_secs());
+        view! { <span class=class data-ui="attention-reversal">{text}</span> }
+    });
     let id = item.id.clone();
     let key = id.0.clone();
     let on = {
@@ -452,10 +459,12 @@ fn OpenRow(entry: Entry, selected: RwSignal<Option<AttentionId>>) -> impl IntoVi
                 <span class="attention-meta">
                     <span class="weak">{meta}</span>
                     {deadline}
+                    {reversal}
                     {missing}
                 </span>
                 <span class="attention-ask">{answer::plain_line(&shown.title, ROW_ASK_CHARS)}</span>
-                {shown.recommendation.map(|text| view! { <span class="weak">{text}</span> })}
+                // 推奨の案は補足の項目。詰める密度（#238）では畳み、行を選んで開くと出す（右の欄はいつも全部出す）。
+                {shown.recommendation.map(|text| view! { <span class="weak" data-detail="more">{text}</span> })}
             </button>
             {inline}
         </li>

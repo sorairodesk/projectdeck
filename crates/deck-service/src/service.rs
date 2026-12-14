@@ -70,6 +70,7 @@ pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for
 mod export;
 mod fix_loop;
 mod ideas;
+mod integrity_watch;
 mod lane_drift;
 mod mcp_servers;
 mod merge_queue;
@@ -87,6 +88,8 @@ pub use fix_loop::{
 pub use merge_queue::{Deployer, MergeQueue, QueueRepo, RunningRelease, SystemDeployer};
 mod harness;
 pub use harness::apply_work_harness;
+mod decision_packs;
+pub use run_outcomes::{RunTally, RunTallyReport, THIN_RUNS, TallyFilter};
 mod lane_lock;
 mod lane_plan;
 mod measurement;
@@ -107,6 +110,7 @@ mod state;
 mod subagent_watch;
 mod thread_chat;
 mod threads;
+mod time_use;
 mod todo_notice;
 mod traces;
 mod track_order;
@@ -227,8 +231,13 @@ pub struct Service {
     overlap_watch: Mutex<overlap_watch::OverlapWatch>,
     /// 区画の外を触り始めた Track の見張りの覚え（`lane_drift.rs`、#248）。見張りだけが取る。
     lane_drift: Mutex<lane_drift::LaneDrift>,
+    /// Issue の本文から出す区画の見込みの覚え（`lane_plan.rs`、#309。看板のカードも読む）。ほかのロック
+    /// を持ったまま取ってよく、これを持ったまま別のロックは取らない。
+    lane_plan: Mutex<lane_plan::BodyPlans>,
     /// 判断の答え合わせの覚え（`calibration.rs`、#216）。
     calibration: Mutex<calibration::Calibration>,
+    /// 週に1回の整合性の監査の覚え（`integrity_watch.rs`、#242 の③）。
+    integrity_watch: Mutex<integrity_watch::IntegrityWatch>,
     pub(crate) inner: Mutex<Inner>,
     work_source: Arc<dyn WorkSource>,
     /// 前回、企画と作業の取得を終えた時刻。取得の間はロックを持ち、定期と要求の取得を重ねない。
@@ -303,6 +312,8 @@ pub struct Service {
     review_findings: Mutex<merge_queue::ReviewFindings>,
     /// 実績の台帳（`run_outcomes.rs`、#247）。`inner` を持ったまま取る。
     run_outcomes: Mutex<run_outcomes::RunOutcomes>,
+    /// 判断の控え（`decision_packs.rs`、#246）。`inner` を持ったまま取る。
+    decision_packs: Mutex<decision_packs::DecisionPacks>,
     /// 検索の質の記録（`search_log.rs`、#218）。
     search_log: Mutex<search_log::SearchLog>,
     /// Idea と Track に付けた計測の契約（`measurement.rs`、#205）。
@@ -756,7 +767,12 @@ impl Service {
             left_tracks: Mutex::new(BTreeSet::new()),
             overlap_watch: Mutex::new(overlap_watch::OverlapWatch::open(&deps.dots.dir)),
             lane_drift: Mutex::new(lane_drift::LaneDrift::open(&deps.dots.dir)),
+            lane_plan: Mutex::new(lane_plan::BodyPlans::default()),
             calibration: Mutex::new(calibration::Calibration::open(&deps.dots.dir)),
+            integrity_watch: Mutex::new(integrity_watch::IntegrityWatch::open(
+                &deps.dots.dir,
+                data_dir.join("deck.sqlite3"),
+            )),
             dot_settings: deps.dots,
             inner: Mutex::new(Inner {
                 store: deps.store,
@@ -824,6 +840,9 @@ impl Service {
             )),
             review_findings: Mutex::new(merge_queue::ReviewFindings::open(
                 data_dir.join(merge_queue::REVIEW_FINDINGS_FILE),
+            )),
+            decision_packs: Mutex::new(decision_packs::DecisionPacks::open(
+                data_dir.join(decision_packs::DECISION_PACKS_FILE),
             )),
             run_outcomes: Mutex::new(run_outcomes::RunOutcomes::open(
                 data_dir.join(run_outcomes::RUN_OUTCOMES_FILE),
@@ -1082,6 +1101,19 @@ impl Service {
                 .collect();
             let state = inner.store.state()?;
             self.record_run_outcomes(inner.store.as_ref(), &state, &tracks);
+            // 閉じた判断待ちの控えを残す（#246）。
+            let closed: Vec<(AttentionItem, i64)> = events
+                .iter()
+                .filter_map(|envelope| match &envelope.event {
+                    DeckEvent::AttentionResolved(resolved) => inner
+                        .store
+                        .attention(&resolved.id)
+                        .ok()
+                        .map(|item| (item, envelope.rev.0)),
+                    _ => None,
+                })
+                .collect();
+            self.record_decision_packs(&state, closed);
             let hidden = self.hidden_ids(&state);
             for envelope in events {
                 if self.hidden_event(&envelope.event, &hidden) {
@@ -1579,9 +1611,19 @@ impl Service {
 const EDITS_MAX_CHARS: usize = 4000;
 
 /// 答えの形が判断待ちの種類に合うかを確かめる。
+/// 戻し方のない戻せない判断に、選択肢で答えたときの断り（#268③）。
+const ROLLBACK_NEEDED_MESSAGE: &str = "戻し方のない戻せない判断なので、選んで進めることはできない。取り下げると、戻し方を付けて聞き直すようエージェントに返す";
+
 fn check_answer(item: &AttentionItem, answer: &AttentionAnswer) -> Result<(), ApiError> {
     check_edits(item, answer)?;
     calibration::check_calibration_answer(item, answer)?;
+    integrity_watch::check_integrity_answer(item, answer)?;
+    if matches!(answer, AttentionAnswer::Choice(_)) && attention_timeout::refuses_proceeding(item) {
+        return Err(
+            ApiError::new(ApiErrorKind::Invalid, ROLLBACK_NEEDED_MESSAGE)
+                .with_hint(ApiErrorHint::RollbackNeeded),
+        );
+    }
     let permission = item.kind == AttentionKind::Permission;
     match answer {
         AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) if permission => Ok(()),

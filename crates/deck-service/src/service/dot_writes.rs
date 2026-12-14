@@ -186,6 +186,8 @@ struct CreateTrackArgs {
     #[serde(default)]
     lanes: Vec<String>,
     model: Option<String>,
+    /// 仕事の種類（#247 の②）。タグ `kind:<種類>` として残す。
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -289,6 +291,43 @@ struct SendArgs {
 
 fn arguments<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
     T::deserialize(value).map_err(|error| invalid(format!("引数が正しくない: {error}")))
+}
+
+/// `create_track` の仕事の種類（`kind` とタグの `kind:<種類>`）を確かめる。決まった5つ
+/// （[`run_outcomes::TASK_KINDS`]）のどれかで、1つの Track に1つだけ。言葉から推し量って付ける
+/// ものではないので、決められないときは省く（台帳では「不明」）。種類のタグは大文字小文字や
+/// 前後の空白が違っても種類のタグとみなし、5つ以外なら断る。
+fn checked_kind(kind: Option<&str>, tags: &[Tag]) -> Result<Option<&'static str>, ApiError> {
+    let known = run_outcomes::known_kind;
+    let kinds = run_outcomes::TASK_KINDS.join("・");
+    let mut found: Option<&'static str> = None;
+    let mut keep = |candidate: &'static str| match found {
+        Some(earlier) if earlier != candidate => Err(invalid("仕事の種類は1つの Track に1つだけ")),
+        _ => {
+            found = Some(candidate);
+            Ok(())
+        }
+    };
+    if let Some(named) = kind {
+        let candidate = known(named).ok_or_else(|| {
+            invalid(format!(
+                "kind は {kinds} のどれか（決められないときは省く）"
+            ))
+        })?;
+        keep(candidate)?;
+    }
+    for tag in tags {
+        if let Some(value) = run_outcomes::tag_kind(tag) {
+            let candidate = known(value).ok_or_else(|| {
+                invalid(format!(
+                    "タグ {} の種類は {kinds} のどれか（種類は kind で付ける）",
+                    tag.0.trim()
+                ))
+            })?;
+            keep(candidate)?;
+        }
+    }
+    Ok(found)
 }
 
 fn parse_repo(repo: &str) -> Result<RepoRef, ApiError> {
@@ -872,6 +911,11 @@ impl Service {
                     if !tags.contains(&tag) {
                         tags.push(tag);
                     }
+                }
+                // 種類のタグは、表記をそろえた1つだけにする。
+                if let Some(kind) = checked_kind(args.kind.as_deref(), &tags)? {
+                    tags.retain(|tag| run_outcomes::tag_kind(tag).is_none());
+                    tags.push(run_outcomes::kind_tag(kind));
                 }
                 let links =
                     args.links

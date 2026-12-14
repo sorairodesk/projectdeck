@@ -110,8 +110,8 @@ fn v8_reports_are_migrated_to_v9_threads() {
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        SchemaVersion(36),
-        "user_version が 36 になる"
+        SchemaVersion(37),
+        "user_version が 37 になる"
     );
 
     let state = store.state().unwrap();
@@ -176,7 +176,7 @@ fn thread_created_and_post_added_events_are_in_events_since() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(37));
 
     // 企画とスレッドを作る。
     store.commit(at(), vec![project()]).unwrap();
@@ -260,7 +260,7 @@ fn v9_to_v10_adds_thread_post_drafts_table() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(37));
 
     // 投稿を作り、下書きを保存・確認できる。
     let thread_id = ThreadId("th-draft-test".into());
@@ -364,7 +364,7 @@ fn v10_to_v11_keeps_old_data_and_adds_tracks() {
         store.commit(at(), vec![project()]).unwrap();
     }
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(37));
     let before = store.state().unwrap();
     assert_eq!(before.rev, Rev(1));
     assert_eq!(before.projects.len(), 1);
@@ -437,7 +437,7 @@ fn v15_to_v16_keeps_threads_and_drafts_in_the_project_channel() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(37));
     let id = ThreadId("th-old".into());
     let anchor = ThreadAnchor::project(ProjectId("p".into()));
 
@@ -550,7 +550,7 @@ fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(37));
     assert_eq!(store.state().unwrap().tracks, vec![plain("a")]);
 
     let waiting = Track {
@@ -624,7 +624,7 @@ fn v27_to_v28_reads_old_waits_without_a_label() {
     }
 
     let store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(36));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(37));
     let outbox = store.outbox().unwrap();
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].column, Column::Todo);

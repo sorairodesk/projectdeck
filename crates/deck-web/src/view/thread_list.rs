@@ -99,7 +99,7 @@ fn ThreadRow(shared: Shared, thread: ThreadListItem) -> impl IntoView {
         <li class="plate thread-row" data-ui="thread-list" data-ui-key=thread.id.0.clone()>
             <a class="thread-link" href=href>
                 // 写真や動画の投稿がないスレッドには、空の枠を出さない。
-                {thumbnail.map(|src| view! { <img class="thumb" src=src alt="" loading="lazy" /> })}
+                {thumbnail.map(|src| view! { <img class="thumb" src=src alt="" loading="lazy" data-detail="more" /> })}
                 <span class="thread-text">
                     <span class="thread-name">
                         {thread.title}

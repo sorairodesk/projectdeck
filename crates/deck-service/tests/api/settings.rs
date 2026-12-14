@@ -76,19 +76,46 @@ async fn session_settings_override_project_settings_and_clear_to_inherit() {
     )
     .await;
     assert_eq!(h.runtime.calls().len(), calls);
-    h.fork(&first, "f1").await;
+    let source = |response: &SessionResponse| response.launches.last().and_then(|s| s.model_source);
+    let forked = h.fork(&first, "f1").await;
     assert_eq!(launched(&h), chosen("opus", Some(Effort::Max)));
+    // モデルを決めた層（#613）：セッションに保存した設定は手の層。
+    assert_eq!(source(&forked), Some(ModelSource::Request));
 
     // 継承に戻すと設定が消え、fork は元の会話のモデルと企画の推論の強さを使う。
     let cleared = h.set(session_target, None, None, "s3").await;
     assert!(cleared.is_empty());
     assert_eq!(saved(&first, &h.state().await), None);
-    h.fork(&first, "f2").await;
+    let forked = h.fork(&first, "f2").await;
     assert_eq!(launched(&h).1, Some(Effort::Low));
+    // 元の会話のモデルが分からなければ、企画の設定（#613）。
+    assert_eq!(source(&forked), Some(ModelSource::Project));
 
     h.set(project_target(), None, None, "s4").await;
     h.start(SessionRole::Work, "w2").await;
     assert_eq!(launched(&h), chosen("sonnet", None), "役割の既定");
+}
+
+/// fork は、元の会話のモデルが分かればそれで続け、モデルを決めた層を `parent` と残す（#613）。
+#[tokio::test]
+async fn a_fork_keeps_the_model_of_its_parent() {
+    let h = harness();
+    h.set(project_target(), Some("haiku"), None, "s1").await;
+    let first = h.start(SessionRole::Work, "w1").await.session.id;
+    let state = h.state().await;
+    let mut known = state
+        .sessions
+        .iter()
+        .find(|s| s.id == first)
+        .unwrap()
+        .clone();
+    known.model = Some("claude-resolved-1".into());
+    known.cwd = Some(std::env::temp_dir().display().to_string());
+    h.emit(vec![DeckEvent::SessionUpdated(known)]);
+    let forked = h.fork(&first, "f1").await;
+    assert_eq!(launched(&h).0.as_deref(), Some("claude-resolved-1"));
+    let source = forked.launches.last().and_then(|s| s.model_source);
+    assert_eq!(source, Some(ModelSource::Parent));
 }
 
 #[tokio::test]

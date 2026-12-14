@@ -204,6 +204,7 @@ mod tests {
             ],
             incidents_error: None,
             cost: None,
+            time_use: vec![],
         }
     }
 

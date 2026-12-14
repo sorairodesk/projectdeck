@@ -80,8 +80,12 @@ select, .draft-text {
 .card {
   background: var(--surface-panel);
   border-radius: var(--radius-card);
-  padding: var(--space-5);
+  padding: var(--card-pad);
 }
+
+/* 表示の密度（#238）。詰めるときは補足の項目（data-detail="more"）を畳む。選んで開いている行（.on）の
+   中は畳まない。余白の値は tokens.css の --card-pad・--row-pad・--list-scale */
+:root[data-density="compact"] [data-detail="more"]:not(.on [data-detail="more"]) { display: none; }
 
 /* プレート：色の下地と枠（deck-ui の plate）。--stroke で枠の濃さを mix の段から選ぶ */
 :where(.plate) { --tone: var(--info); --tone-fill: var(--info-fill); }
@@ -90,7 +94,7 @@ select, .draft-text {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  padding: var(--space-5);
+  padding: var(--card-pad);
   color: var(--ink);
   background: var(--tone-fill);
   border: var(--border-plate) solid color-mix(in srgb, var(--tone) var(--stroke), transparent);

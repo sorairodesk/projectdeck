@@ -10,6 +10,8 @@
     "ok": false,
     "test": true
   },
+  "renotify_after_minutes": 240,
+  "renotify_max": 2,
   "server": "https://ntfy.sh",
   "topic": "deck-7f3a9c",
   "uses_token": false

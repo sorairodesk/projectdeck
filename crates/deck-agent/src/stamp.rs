@@ -20,13 +20,17 @@ pub fn launch_stamp(executor: &str, spec: &LaunchSpec, at: Timestamp) -> LaunchS
         permission_mode: spec.permission_mode.clone(),
         settings_hash: settings_hash(executor, spec),
         at,
+        // 起動の仕様はモデルを決めた層を知らない。起こす側が決めたときに入れる（#613）。
+        model_source: None,
     }
 }
 
-/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。
+/// 2つの記録が、起動した時刻のほかは同じか（同じなら追記しない）。モデルを決めた層が変わったときも
+/// 追記する（同じモデルでも、手で決めたかどうかが変わるため）。
 pub fn same_launch(a: &LaunchStamp, b: &LaunchStamp) -> bool {
     a.executor == b.executor
         && a.model == b.model
+        && a.model_source == b.model_source
         && a.effort == b.effort
         && a.permission_mode == b.permission_mode
         && a.settings_hash == b.settings_hash
@@ -72,6 +76,13 @@ fn settings_hash(executor: &str, spec: &LaunchSpec) -> String {
             "no"
         },
     );
+    // 作業用のセッションに渡した MCP サーバーの名前（#88）。空なら入れず、今までのハッシュを保つ。
+    if !spec.mcp_server_names.is_empty() {
+        let mut names: Vec<&str> = spec.mcp_server_names.iter().map(String::as_str).collect();
+        names.sort_unstable();
+        names.dedup();
+        h.list("mcp_servers", names);
+    }
     h.field(
         "persist_session",
         if spec.persist_session { "yes" } else { "no" },
@@ -190,12 +201,16 @@ mod tests {
         let later = launch_stamp("claude_code", &other, at("2026-12-14T01:00:00Z"));
         assert_eq!(base.settings_hash, later.settings_hash);
         assert!(same_launch(&base, &later));
+        // モデルを決めた層が変われば、同じ設定でも別の記録。
+        let mut sourced = later.clone();
+        sourced.model_source = Some(deck_api::ModelSource::Track);
+        assert!(!same_launch(&base, &sourced));
     }
 
     #[test]
     fn the_hash_changes_with_the_settings_and_the_executor() {
         let base = launch_stamp("claude_code", &spec(), at("2026-12-14T00:00:00Z"));
-        let changes: [fn(&mut LaunchSpec); 16] = [
+        let changes: [fn(&mut LaunchSpec); 17] = [
             |s| s.model = Some("sonnet".into()),
             |s| s.effort = Some(Effort::Max),
             |s| s.permission_mode = None,
@@ -205,6 +220,7 @@ mod tests {
             |s| s.plugin_dirs.push("/cfg/abc123".into()),
             |s| s.env.push(("OTHER".into(), "1".into())),
             |s| s.mcp_config = None,
+            |s| s.mcp_server_names.push("github".into()),
             |s| s.persist_session = !s.persist_session,
             |s| s.risk_policy.reversible_write = TierAction::Deny,
             |s| s.risk_policy.irreversible = TierAction::Deny,
@@ -229,6 +245,18 @@ mod tests {
         }
         let codex = launch_stamp("codex", &spec(), at("2026-12-14T00:00:00Z"));
         assert_ne!(base.settings_hash, codex.settings_hash);
+    }
+
+    /// 渡した MCP サーバーは名前だけで数え、並びは見ない（#88）。
+    #[test]
+    fn the_hash_counts_mcp_server_names_in_any_order() {
+        let mut a = spec();
+        a.mcp_server_names = vec!["github".into(), "linear".into()];
+        let mut b = spec();
+        b.mcp_server_names = vec!["linear".into(), "github".into()];
+        let a = launch_stamp("claude_code", &a, at("2026-12-14T00:00:00Z"));
+        let b = launch_stamp("claude_code", &b, at("2026-12-14T00:00:00Z"));
+        assert_eq!(a.settings_hash, b.settings_hash);
     }
 
     #[test]

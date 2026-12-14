@@ -1,7 +1,7 @@
 /* スレッド */
-.cards { display: flex; flex-direction: column; gap: var(--space-2); max-width: var(--width-read); }
+.cards { display: flex; flex-direction: column; gap: calc(var(--space-2) * var(--list-scale)); max-width: var(--width-read); }
 .thread-row { padding: 0; }
-.thread-link { display: flex; gap: var(--space-5); align-items: center; padding: var(--space-4) var(--space-5); color: var(--ink); }
+.thread-link { display: flex; gap: var(--space-5); align-items: center; padding: var(--row-pad) var(--space-5); color: var(--ink); }
 .thread-link:hover { text-decoration: none; }
 .thread-link:hover .thread-name { color: var(--link); }
 .thumb { width: var(--size-thumb-w); height: var(--size-thumb-h); object-fit: cover; border-radius: var(--radius-chip); background: var(--surface-sunken); flex: none; }
