@@ -1,6 +1,7 @@
 //! 実績の台帳（`run-outcomes.jsonl`、#247 の①）。
 
 use crate::common::*;
+use deck_service::TallyFilter;
 
 fn lines(h: &Harness) -> Vec<serde_json::Value> {
     std::fs::read_to_string(h.home.path().join("run-outcomes.jsonl"))
@@ -140,6 +141,32 @@ async fn a_settled_track_writes_one_line_per_work_session_and_a_reopen_is_kept()
     assert_eq!(reopened.last().unwrap()["track"], track.0.as_str());
     move_to(&h, &track, Column::Done, "m3").await;
     assert_eq!(of_type(&lines(&h), "run").len(), 2);
+
+    // 実績表では、同じ（Track, セッション）は1件で、戻されたあとの採用は差し戻し。
+    let report = h
+        .service
+        .run_outcome_tally(&TallyFilter::default())
+        .unwrap();
+    assert!(report.recording);
+    let rows = report.rows;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row.kind, "implement");
+    assert_eq!(row.executor.as_deref(), Some("claude_code"));
+    assert_eq!((row.runs, row.adopted, row.reverted), (1, 0, 1));
+    assert_eq!(row.median_cost_micro_usd, 750_000);
+    assert!(row.thin);
+    let elsewhere = TallyFilter {
+        project: Some(ProjectId("other".into())),
+        ..TallyFilter::default()
+    };
+    assert!(
+        h.service
+            .run_outcome_tally(&elsewhere)
+            .unwrap()
+            .rows
+            .is_empty()
+    );
 }
 
 #[tokio::test]

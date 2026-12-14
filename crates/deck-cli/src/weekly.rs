@@ -1,9 +1,10 @@
 //! 週ごとの振り返り（`weekly`、#230 の続き）。`GET /v2/weekly-review` を、画面と同じ節ごとに
-//! ターミナルへ出す。決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用。
+//! ターミナルへ出す。決めた判断・答えていない判断待ち・終わった Track・止まっている Track・失敗・費用・
+//! Track ごとの時間の使い方（#254）。
 
 use deck_api::{
     Timestamp, WEEKLY_REVIEW_MAX_DAYS, WEEKLY_REVIEW_STALL_DAYS, WeeklyCost, WeeklyDecision,
-    WeeklyIncidentKind, WeeklyReview, percent_encode, weekly_review_paths,
+    WeeklyIncidentKind, WeeklyReview, WeeklyTimeUse, percent_encode, weekly_review_paths,
 };
 
 use crate::board::column_name;
@@ -13,7 +14,7 @@ use crate::{CliError, Endpoint, args};
 pub const WEEKLY_USAGE: &str =
     "deck-cli weekly [--days <日数>] [--project <企画のID>] [--json] [--server <URL>]
     週ごとの振り返りを節ごとに出す（決めた判断・答えていない判断待ち・終わった Track・止まっている Track・
-    失敗・費用）。日数は既定 7、上限 31。時刻はこの機械の時間帯で出す。--json は API の型をそのまま出す。";
+    失敗・費用・Track ごとの時間の使い方）。日数は既定 7、上限 31。時刻はこの機械の時間帯で出す。--json は API の型をそのまま出す。";
 
 /// 1つの節に並べる行の上限。超えた分は数だけ出す（全部は `--json`）。
 pub const WEEKLY_SECTION_MAX: usize = 20;
@@ -279,7 +280,53 @@ pub fn weekly_lines(review: &WeeklyReview, offset_secs: i32) -> Vec<String> {
         Some(cost) => format!("  {}", cost_line(cost, review.since, review.until)),
         None => "  数えられなかった".into(),
     });
+    section(
+        &mut lines,
+        "Track ごとの時間の使い方",
+        review
+            .time_use
+            .iter()
+            .map(|row| time_use_row(row, filtered))
+            .collect(),
+    );
     lines
+}
+
+/// 秒を「3日4時間」「2時間5分」「15分」「1分未満」にする（大きい方から2つまで）。
+pub(crate) fn span(secs: i64) -> String {
+    let secs = secs.max(0);
+    let (days, hours, minutes) = (secs / 86_400, secs % 86_400 / 3_600, secs % 3_600 / 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => "1分未満".into(),
+        (0, 0, m) => format!("{m}分"),
+        (0, h, 0) => format!("{h}時間"),
+        (0, h, m) => format!("{h}時間{m}分"),
+        (d, 0, _) => format!("{d}日"),
+        (d, h, _) => format!("{d}日{h}時間"),
+    }
+}
+
+/// 時間の使い方の1行。0 の項目は書かない。
+fn time_use_row(row: &WeeklyTimeUse, filtered: bool) -> String {
+    let parts: Vec<String> = [
+        ("着手待ち", row.todo_secs),
+        ("作業中", row.in_progress_secs),
+        ("Preview", row.preview_secs),
+        ("止まり", row.blocked_secs),
+        ("ほかの判断待ち", row.waiting_secs),
+    ]
+    .into_iter()
+    .filter(|(_, secs)| *secs > 0)
+    .map(|(label, secs)| format!("{label} {}", span(secs)))
+    .chain((row.attention_opened > 0).then(|| format!("開いた判断待ち {}", row.attention_opened)))
+    .collect();
+    format!(
+        "{}{}：{}（{}）",
+        project_tag(Some(&row.project), filtered),
+        row.title.as_deref().unwrap_or("しまった Track"),
+        parts.join("・"),
+        row.track.0
+    )
 }
 
 /// 失敗を種類ごとに数えた文（「CI の失敗 3・レビューの差し戻し 1」）。
@@ -385,6 +432,17 @@ mod tests {
             }],
             incidents_error: None,
             cost: None,
+            time_use: vec![WeeklyTimeUse {
+                track: TrackId("t1".into()),
+                project: ProjectId("deck".into()),
+                title: Some("止まった".into()),
+                todo_secs: 0,
+                in_progress_secs: 2 * 86_400 + 3 * 3_600 + 59,
+                preview_secs: 3_600 + 5 * 60,
+                blocked_secs: 30,
+                waiting_secs: 0,
+                attention_opened: 2,
+            }],
         };
         let lines = weekly_lines(&review, 0);
         let text = lines.join("\n");
@@ -401,7 +459,22 @@ mod tests {
         assert!(text.contains("in_progress ［deck］止まった（t1）"));
         assert!(text.contains("CI の失敗 o/r#12 題：test"));
         assert!(text.contains("  内訳：CI の失敗 1"));
-        assert!(text.ends_with("■ 費用\n  数えられなかった"));
+        assert!(text.contains("■ 費用\n  数えられなかった"));
+        assert!(text.ends_with(
+            "■ Track ごとの時間の使い方（1）\n  ［deck］止まった：作業中 2日3時間・Preview 1時間5分・止まり 1分未満・開いた判断待ち 2（t1）"
+        ));
+    }
+
+    #[test]
+    fn spans_keep_the_two_largest_units() {
+        assert_eq!(span(0), "1分未満");
+        assert_eq!(span(59), "1分未満");
+        assert_eq!(span(15 * 60), "15分");
+        assert_eq!(span(2 * 3_600), "2時間");
+        assert_eq!(span(2 * 3_600 + 5 * 60), "2時間5分");
+        assert_eq!(span(3 * 86_400 + 59 * 60), "3日");
+        assert_eq!(span(3 * 86_400 + 4 * 3_600), "3日4時間");
+        assert_eq!(span(-5), "1分未満");
     }
 
     #[test]
