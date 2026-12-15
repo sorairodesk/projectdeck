@@ -202,7 +202,7 @@ private struct ThreadPostRow: View {
 
     private var shareConfirmTitle: String {
         if let media = post.media {
-            return "動画 \(formatBytes(media.size_bytes)) を取得して共有します"
+            return "動画 \(Presentation.threadMediaSize(media.size_bytes)) を取得して共有します"
         }
         return "動画を取得して共有します"
     }
@@ -325,7 +325,7 @@ private struct ThreadPostRow: View {
     private func startVideoDownload(media: ReportMedia) {
         isDownloading = true
         cleanUpTempFile()
-        let ext = fileExtension(for: media.content_type)
+        let ext = Presentation.videoFileExtension(for: media.content_type)
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
             .appendingPathExtension(ext)
@@ -369,7 +369,7 @@ private struct ThreadPostRow: View {
                 VStack(spacing: 4) {
                     thumbnailView(aspect: aspect)
                     if media.kind == .video {
-                        Text(formatBytes(media.size_bytes))
+                        Text(Presentation.threadMediaSize(media.size_bytes))
                             .font(.caption2)
                             .foregroundStyle(Theme.ink2)
                     }
@@ -417,25 +417,6 @@ private struct ThreadPostRow: View {
 #endif
 
 // MARK: - 共通
-
-private func fileExtension(for contentType: String) -> String {
-    switch contentType {
-    case "video/mp4": return "mp4"
-    case "video/quicktime": return "mov"
-    case "video/x-m4v": return "m4v"
-    default: return "mp4"
-    }
-}
-
-private func formatBytes(_ bytes: UInt32) -> String {
-    let mb = Double(bytes) / 1_048_576
-    if mb >= 1 {
-        return String(format: "%.1f MB", mb)
-    } else {
-        let kb = Double(bytes) / 1024
-        return String(format: "%.0f KB", kb)
-    }
-}
 
 private func makeThreadImage(_ data: Data) -> Image? {
     #if os(iOS)
