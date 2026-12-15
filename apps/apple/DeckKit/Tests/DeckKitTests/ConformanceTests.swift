@@ -33,6 +33,8 @@ final class ConformanceTests: XCTestCase {
         case "claude_accounts_response": try roundTrip(ClaudeAccountsResponse.self, name)
         case "set_project_claude_account_request": try roundTrip(SetProjectClaudeAccountRequest.self, name)
         case "attention_limits": try roundTrip(AttentionLimits.self, name)
+        case "attention_seen", "attention_seen_closed": try roundTrip(AttentionSeen.self, name)
+        case "seen_request": try roundTrip(SeenRequest.self, name)
         case "set_attention_limit_request": try roundTrip(SetAttentionLimitRequest.self, name)
         case "notification_settings": try roundTrip(NotificationSettings.self, name)
         case "notification_attempt": try roundTrip(NotificationAttempt.self, name)
