@@ -20,6 +20,7 @@
 | 答えていない判断待ちを見て、答える | [`attention list`・`attention answer`](#判断待ちattention) |
 | 判断待ちが溜まりすぎていないか、材料不足の割合 | [`attention stats`](#判断待ちattention) |
 | 企画ごとの判断待ちの上限と1日の目安を見る・決める、いま止めている企画 | [`attention limits`・`attention limits set`](#判断待ちattention) |
+| 採用と見送りの判断が当たっていたか（的中率・取りこぼし率） | [`attention calibration`](#判断待ちattention) |
 | 看板のカード（Track）の状態、PR と CI | [`track list`・`track show`](#看板のカードtrack) |
 | Track をだれが作り、いつだれが採用したか | [`track provenance`](#看板のカードtrack) |
 | 仕事の種類ごとに、どのモデルが向いていそうか（振り分けの提案） | [`track model-suggestion`](#看板のカードtrack) |
@@ -58,6 +59,7 @@ deck-cli attention answer --id <ID> --allow once            # 権限の確認を
 deck-cli attention answer --id <ID> --deny "本番には触らない" # 権限の確認を拒否
 deck-cli attention answer --id <ID> --dismiss ""            # 答えずに閉じる（権限の確認には使えない）
 deck-cli attention stats [--utc-offset +09:00]              # 注意の予算と材料不足の割合
+deck-cli attention calibration [--weeks 8] [--project <企画のID>]  # 答え合わせの的中率と取りこぼし率を週ごとに
 deck-cli attention limits                                   # 企画ごとの上限と1日の目安、いま止めている企画
 deck-cli attention limits set --project <企画のID> --limit 5 --daily 8  # 上限と目安を決める
 deck-cli attention limits set --project <企画のID> --clear  # 設定を消して既定に戻す
@@ -65,6 +67,7 @@ deck-cli attention limits set --project <企画のID> --clear  # 設定を消し
 
 - 答えは `--choice`・`--text`・`--allow`・`--deny`・`--dismiss` のどれか1つです。送る前に状態を取り直し、もう閉じた判断待ちには送りません。
 - `attention stats` は `GET /v2/attention-stats` を読みます。開いている数・いちばん古い待ち・今日答えた数（[注意の予算](observability.md#判断待ちが多いときの止め272②)）と、材料不足の割合（[判断待ちと答え方](attention.md)）です。「今日」の区切りは `--utc-offset` で決め、省くとこの機械の時差（`date +%z`）を使います。
+- `attention calibration` は `GET /v2/calibration-stats`（#216②）を読みます。直近の週ごと（既定は4週）と企画ごとに、採用と見送りの当たり・外れ・答えなし・待ちと、的中率・取りこぼし率を出します。数え方は[答え合わせの集計](attention.md#答え合わせの集計216②)です。`--json` は API の型をそのまま出します。
 - `attention limits` は `GET /v2/attention-limits`（#272）を読みます。企画ごとの上限（開いている判断待ちがこの数以上なら、新しい作業の始まりを止める。設定のない企画は既定の 10）と1日の目安（今は表示と記録だけ）、いま上限に届いて止めている企画です。
 - `attention limits set` は `POST /v2/attention-limits` に送ります。`--limit` を省くと上限は既定、`--daily` を省くと目安なしで、どちらも 1 以上です。両方を省くと設定が消えるので、うっかり消さないよう、消すときは `--clear` を付けます。ほかの書き込みと同じく `--key` で送り直せます。
 

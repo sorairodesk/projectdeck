@@ -3,6 +3,7 @@
 //!
 mod args;
 mod attention;
+mod attention_calibration;
 mod attention_limits;
 mod attention_stats;
 mod base;
@@ -32,6 +33,7 @@ mod track;
 mod weekly;
 
 pub use attention::*;
+pub use attention_calibration::*;
 pub use attention_limits::*;
 pub use attention_stats::*;
 pub use base::*;

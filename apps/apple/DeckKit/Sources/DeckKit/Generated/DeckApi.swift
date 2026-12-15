@@ -1534,6 +1534,114 @@ public struct BlockBody: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 件数。`asked` は `hits`・`misses`・`unanswered`・`open` の合計。
+public struct CalibrationCounts: Codable, Sendable, Equatable, Hashable {
+	/// 聞いた数。
+	public let asked: UInt32
+	/// 当たり。
+	public let hits: UInt32
+	/// 外れ（「どれも当たりではなかった」を含む）。
+	public let misses: UInt32
+	/// 答えなし（期限で取り下げた、など）。
+	public let unanswered: UInt32
+	/// まだ答えを待っている。
+	public let open: UInt32
+
+	public init(asked: UInt32, hits: UInt32, misses: UInt32, unanswered: UInt32, open: UInt32) {
+		self.asked = asked
+		self.hits = hits
+		self.misses = misses
+		self.unanswered = unanswered
+		self.open = open
+	}
+}
+
+/// 採用と見送りの集計と、その率。
+public struct CalibrationTally: Codable, Sendable, Equatable, Hashable {
+	/// 採用して終えた Track。
+	public let adopted: CalibrationCounts
+	/// 見送った Idea。
+	public let declined: CalibrationCounts
+	/// 的中率：採用して良かった割合（%、切り捨て）。採用で答えたものがなければ省く。
+	public let adopted_hit_percent: UInt32?
+	/// 取りこぼし率：見送って良くなかった割合（%、切り捨て）。見送りで答えたものがなければ省く。
+	public let declined_miss_percent: UInt32?
+
+	public init(adopted: CalibrationCounts, declined: CalibrationCounts, adopted_hit_percent: UInt32?, declined_miss_percent: UInt32?) {
+		self.adopted = adopted
+		self.declined = declined
+		self.adopted_hit_percent = adopted_hit_percent
+		self.declined_miss_percent = declined_miss_percent
+	}
+}
+
+/// 1つの企画の集計。
+public struct CalibrationProject: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let tally: CalibrationTally
+
+	public init(project: ProjectId, tally: CalibrationTally) {
+		self.project = project
+		self.tally = tally
+	}
+}
+
+/// 1週の集計。
+public struct CalibrationWeek: Codable, Sendable, Equatable, Hashable {
+	/// 週の始まり（含む）。
+	public let since: Date
+	/// 週の終わり（含まない。最後の週だけは `until` ちょうどを含む）。
+	public let until: Date
+	public let tally: CalibrationTally
+
+	public init(since: Date, until: Date, tally: CalibrationTally) {
+		self.since = since
+		self.until = until
+		self.tally = tally
+	}
+}
+
+/// 答え合わせの集計（`GET /v2/calibration-stats` の応答）。
+public struct CalibrationStats: Codable, Sendable, Equatable, Hashable {
+	/// 数えた週の数。
+	public let weeks: UInt32
+	/// 数えた期間の始まり（含む）。
+	public let since: Date
+	/// 数えた期間の終わり（数えた時刻。ちょうどこの時刻に開いた回は含む）。
+	public let until: Date
+	/// 絞り込んだ企画。
+	public let project: ProjectId?
+	/// 期間の全部。
+	public let total: CalibrationTally
+	/// 週ごと（古い順、`weeks` 件）。聞いたものがない週も入る。
+	public let by_week: [CalibrationWeek]
+	/// 企画ごと（企画の名前の順）。聞いたもののある企画だけ。
+	public let by_project: [CalibrationProject]
+
+	public init(weeks: UInt32, since: Date, until: Date, project: ProjectId?, total: CalibrationTally, by_week: [CalibrationWeek], by_project: [CalibrationProject]) {
+		self.weeks = weeks
+		self.since = since
+		self.until = until
+		self.project = project
+		self.total = total
+		self.by_week = by_week
+		self.by_project = by_project
+	}
+}
+
+/// 答え合わせの集計の絞り込み（`GET /v2/calibration-stats` のクエリ）。
+public struct CalibrationStatsQuery: Codable, Sendable, Equatable, Hashable {
+	/// 数える週の数（1〜[`CALIBRATION_STATS_MAX_WEEKS`]）。省けば [`CALIBRATION_STATS_DEFAULT_WEEKS`]。
+	public let weeks: UInt32?
+	/// この企画の判断だけ。
+	public let project: ProjectId?
+
+	public init(weeks: UInt32?, project: ProjectId?) {
+		self.weeks = weeks
+		self.project = project
+	}
+}
+
 /// カードのバッジの色の種類。実際の色は各画面が持つ。
 public enum CardTone: String, Codable, Sendable, Equatable, Hashable {
 	/// 観測がないか古い。

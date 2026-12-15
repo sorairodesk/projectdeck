@@ -55,6 +55,8 @@ final class ConformanceTests: XCTestCase {
         case "run_tally_query": try roundTrip(RunTallyQuery.self, name)
         case "model_suggestion": try roundTrip(ModelSuggestion.self, name)
         case "model_suggestion_query": try roundTrip(ModelSuggestionQuery.self, name)
+        case "calibration_stats": try roundTrip(CalibrationStats.self, name)
+        case "calibration_stats_query": try roundTrip(CalibrationStatsQuery.self, name)
         case "set_device_available_request": try roundTrip(SetDeviceAvailableRequest.self, name)
         case "project_hosts": try roundTrip(ProjectHosts.self, name)
         case "set_project_hosts_request": try roundTrip(SetProjectHostsRequest.self, name)

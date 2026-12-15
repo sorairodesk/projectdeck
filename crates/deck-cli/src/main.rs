@@ -45,6 +45,7 @@ use deck_cli::{
     overnight_on_request, overnight_summary_lines, parse_mcp_calls, parse_overnight, parse_queue,
     picked_entry, queue_entry_title, queue_lines, remove_prompt, remove_queue_entry, set_overnight,
 };
+use deck_cli::{calibration_lines, fetch_calibration};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -258,6 +259,15 @@ fn run_attention(args: &[String], server: Option<String>) -> Result<(), CliError
                 print_json(&limits)
             } else {
                 print_lines(attention_limits_lines(&limits, local_utc_offset()));
+                Ok(())
+            }
+        }
+        AttentionCommand::Calibration(cmd) => {
+            let stats = fetch_calibration(&cmd)?;
+            if cmd.json {
+                print_json(&stats)
+            } else {
+                print_lines(calibration_lines(&stats, local_utc_offset()));
                 Ok(())
             }
         }
