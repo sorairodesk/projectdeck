@@ -1881,44 +1881,6 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
-/// 企画のアカウントをどこで決めたか。
-public enum ClaudeAccountSource: String, Codable, Sendable, Equatable, Hashable {
-	/// 画面か API で選んだ。
-	case screen
-	/// `claude-accounts.json` の `projects` に書いた。
-	case file
-}
-
-/// 企画の今のアカウント。
-public struct ProjectClaudeAccount: Codable, Sendable, Equatable, Hashable {
-	public let project: ProjectId
-	/// アカウントの名前。省くと、その端末の既定のログイン（画面で「既定のログイン」を選んだ）。
-	public let account: String?
-	public let source: ClaudeAccountSource
-
-	public init(project: ProjectId, account: String?, source: ClaudeAccountSource) {
-		self.project = project
-		self.account = account
-		self.source = source
-	}
-}
-
-/// 選べるアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、`POST /v2/project-claude-account`
-/// の応答）。フォルダの道のりは返さない。
-public struct ClaudeAccountsResponse: Codable, Sendable, Equatable, Hashable {
-	/// `claude-accounts.json` に書いたアカウントの名前（名前の順）。ファイルがなければ空。
-	public let accounts: [String]
-	/// 企画ごとの今の選択（企画の ID の順）。画面で選んだか、ファイルに書いた企画だけ。ない企画は既定の
-	/// ログインで動く。選んだアカウントが今のファイルになくても残す（その企画の作業は始めずに判断待ち
-	/// にする）。
-	public let selected: [ProjectClaudeAccount]
-
-	public init(accounts: [String], selected: [ProjectClaudeAccount]) {
-		self.accounts = accounts
-		self.selected = selected
-	}
-}
-
 /// トークンの内訳。
 public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
 	public let input: Int64
@@ -2046,6 +2008,67 @@ public struct ClaudeUsageBlock: Codable, Sendable, Equatable, Hashable {
 		self.projected_cost_micro_usd = projected_cost_micro_usd
 		self.unpriced_requests = unpriced_requests
 		self.breakdown = breakdown
+	}
+}
+
+/// Claude のアカウント1つの、5時間の利用枠（#646）。
+public struct ClaudeAccountUsage: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前。既定のログイン（`~/.claude`）は省く。
+	public let account: String?
+	/// この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。
+	public let no_records: Bool?
+	/// いまのブロック（金額と見込みを含む。内訳は入れない）。いまのブロックがなければ（始まりから5時間を
+	/// 過ぎたか、最後に使ってから5時間あいたら）省く。
+	public let current: ClaudeUsageBlock?
+	/// そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。
+	public let largest_finished_tokens: Int64?
+	/// 最後に使った時刻。数えた範囲（直近3日）に使っていなければ省く。
+	public let last_used_at: Date?
+
+	public init(account: String?, no_records: Bool?, current: ClaudeUsageBlock?, largest_finished_tokens: Int64?, last_used_at: Date?) {
+		self.account = account
+		self.no_records = no_records
+		self.current = current
+		self.largest_finished_tokens = largest_finished_tokens
+		self.last_used_at = last_used_at
+	}
+}
+
+/// 企画のアカウントをどこで決めたか。
+public enum ClaudeAccountSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 画面か API で選んだ。
+	case screen
+	/// `claude-accounts.json` の `projects` に書いた。
+	case file
+}
+
+/// 企画の今のアカウント。
+public struct ProjectClaudeAccount: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// アカウントの名前。省くと、その端末の既定のログイン（画面で「既定のログイン」を選んだ）。
+	public let account: String?
+	public let source: ClaudeAccountSource
+
+	public init(project: ProjectId, account: String?, source: ClaudeAccountSource) {
+		self.project = project
+		self.account = account
+		self.source = source
+	}
+}
+
+/// 選べるアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、`POST /v2/project-claude-account`
+/// の応答）。フォルダの道のりは返さない。
+public struct ClaudeAccountsResponse: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前（名前の順）。ファイルがなければ空。
+	public let accounts: [String]
+	/// 企画ごとの今の選択（企画の ID の順）。画面で選んだか、ファイルに書いた企画だけ。ない企画は既定の
+	/// ログインで動く。選んだアカウントが今のファイルになくても残す（その企画の作業は始めずに判断待ち
+	/// にする）。
+	public let selected: [ProjectClaudeAccount]
+
+	public init(accounts: [String], selected: [ProjectClaudeAccount]) {
+		self.accounts = accounts
+		self.selected = selected
 	}
 }
 
@@ -4114,8 +4137,12 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 	public let note: String?
 	/// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
 	public let claude_usage: ClaudeUsage?
+	/// Claude の5時間の利用枠を、アカウントごとに分けたもの（#646、docs/claude-accounts.md）。最初が既定の
+	/// ログインで、そのあとが `claude-accounts.json` に書いたアカウント（名前の順）。枠はアカウントごとに
+	/// 別なので、合計はしない。アカウントを書いていなければ空（省く）で、`claude_usage` だけを見る。
+	public let claude_accounts: [ClaudeAccountUsage]?
 
-	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?) {
+	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?, claude_accounts: [ClaudeAccountUsage]?) {
 		self.generated_at = generated_at
 		self.host = host
 		self.host_name = host_name
@@ -4128,6 +4155,7 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 		self.max_live_processes = max_live_processes
 		self.note = note
 		self.claude_usage = claude_usage
+		self.claude_accounts = claude_accounts
 	}
 }
 

@@ -22,9 +22,9 @@ pub use claude_prices::{ClaudePrice, per_mtok};
 use claude_usage::ClaudeUsageReader;
 pub use claude_usage::{AccountUsage, ClaudeBlockLeft};
 use deck_api::{
-    AgentSession, BindingTarget, ClaudeUsage, CpuStatus, DiskStatus, GpuStatus, HostId, HostJob,
-    HostJobKind, HostStatus, MemoryStatus, Ownership, ProjectId, SessionId, SessionRole,
-    SessionState, Timestamp, TrackId, WorkBinding,
+    AgentSession, BindingTarget, ClaudeAccountUsage, ClaudeUsage, ClaudeUsageBlock, CpuStatus,
+    DiskStatus, GpuStatus, HostId, HostJob, HostJobKind, HostStatus, MemoryStatus, Ownership,
+    ProjectId, SessionId, SessionRole, SessionState, Timestamp, TrackId, WorkBinding,
 };
 use deck_sources::{CommandRunner, SourceError};
 
@@ -210,7 +210,8 @@ impl HostMonitor {
     }
 
     /// Claude の利用枠を、既定とは別に、`claude-accounts.json` に書いたアカウントのフォルダ（名前と
-    /// `CLAUDE_CONFIG_DIR`）ごとにも数える（#646）。`GET /v2/host-status` の値は既定の分のまま。
+    /// `CLAUDE_CONFIG_DIR`）ごとにも数える（#646）。`GET /v2/host-status` の `claude_usage` は既定の分のままで、
+    /// アカウントごとの分は `claude_accounts` に並ぶ。
     pub fn with_claude_accounts(
         mut self,
         accounts: impl IntoIterator<Item = (String, std::path::PathBuf)>,
@@ -268,8 +269,12 @@ impl HostMonitor {
             self.service_pid,
             self.max_live_processes,
         );
-        status.claude_usage = self
-            .usage_in(&mut state, clock, now, sessions)
+        let by_account = self.usage_in(&mut state, clock, now, sessions);
+        // アカウントを書いていれば（既定のほかに1つ以上あれば）、アカウントごとにも出す（#646）。
+        if by_account.len() > 1 {
+            status.claude_accounts = by_account.iter().map(account_usage).collect();
+        }
+        status.claude_usage = by_account
             .into_iter()
             .next()
             .and_then(|account| account.usage);
@@ -488,6 +493,30 @@ pub(crate) fn build_status(
         max_live_processes,
         note: sample.note,
         claude_usage: None,
+        claude_accounts: Vec::new(),
+    }
+}
+
+/// アカウント1つの利用枠を、応答の形にする（#646）。5時間のブロックはアカウントの中のものだけで、
+/// ほかのアカウントとは混ぜない。いまのブロックの内訳は入れない（合計の欄に出す）。
+fn account_usage(account: &AccountUsage) -> ClaudeAccountUsage {
+    let usage = account.usage.as_ref();
+    let current = usage
+        .and_then(|usage| usage.current.clone())
+        .map(|block| ClaudeUsageBlock {
+            breakdown: None,
+            ..block
+        });
+    let last_used_at = current
+        .as_ref()
+        .map(|block| block.last_used_at)
+        .or_else(|| usage.and_then(|usage| usage.finished.first().map(|b| b.last_used_at)));
+    ClaudeAccountUsage {
+        account: account.account.clone(),
+        no_records: usage.is_none(),
+        current,
+        largest_finished_tokens: usage.and_then(|usage| usage.largest_finished_tokens),
+        last_used_at,
     }
 }
 
@@ -1164,5 +1193,85 @@ mod tests {
         assert_eq!(first, second);
         // 初めは CPU の使用率のために2回読ませる。2秒以内の再要求は読まない。
         assert_eq!(*calls.lock().unwrap(), [true]);
+    }
+
+    struct Empty;
+    impl HostProbe for Empty {
+        fn sample(&mut self, _fresh_cpu: bool) -> HostSample {
+            sample(vec![])
+        }
+    }
+
+    #[test]
+    fn lists_accounts_only_when_some_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join(".claude/projects");
+        std::fs::create_dir_all(&root).unwrap();
+        let host = HostId("h".into());
+
+        // アカウントを書いていなければ、今までどおり既定の分だけ。
+        let plain =
+            HostMonitor::new(Box::new(Empty), None).with_claude_usage_roots(vec![root.clone()]);
+        let status = plain.status(at(), host.clone(), &[]);
+        assert!(status.claude_usage.is_some());
+        assert!(status.claude_accounts.is_empty());
+
+        // 書いていれば、既定のログインを先頭に、アカウントごとに並ぶ。フォルダのないものは「記録なし」。
+        let monitor = HostMonitor::new(Box::new(Empty), None)
+            .with_claude_usage_roots(vec![root])
+            .with_claude_accounts([("lab".to_string(), dir.path().join(".claude-lab"))]);
+        let status = monitor.status(at(), host, &[]);
+        assert!(status.claude_usage.is_some());
+        let rows: Vec<(Option<&str>, bool)> = status
+            .claude_accounts
+            .iter()
+            .map(|a| (a.account.as_deref(), a.no_records))
+            .collect();
+        assert_eq!(rows, [(None, false), (Some("lab"), true)]);
+    }
+
+    #[test]
+    fn an_account_row_drops_the_breakdown_and_keeps_the_last_use() {
+        let block = |start: i64, breakdown: bool| ClaudeUsageBlock {
+            started_at: Timestamp::from_unix_secs(start).unwrap(),
+            ends_at: Timestamp::from_unix_secs(start + 5 * 3600).unwrap(),
+            first_used_at: Timestamp::from_unix_secs(start).unwrap(),
+            last_used_at: Timestamp::from_unix_secs(start + 600).unwrap(),
+            tokens: Default::default(),
+            requests: 1,
+            models: Vec::new(),
+            tokens_per_minute: None,
+            projected_tokens: None,
+            cost_micro_usd: 0,
+            projected_cost_micro_usd: None,
+            unpriced_requests: 0,
+            breakdown: breakdown.then(Default::default),
+        };
+        let usage = |current: Option<ClaudeUsageBlock>| ClaudeUsage {
+            counted_since: at(),
+            current,
+            finished: vec![block(1_765_100_000, false), block(1_765_000_000, false)],
+            largest_finished_tokens: Some(99),
+            range: Default::default(),
+        };
+        let now = account_usage(&AccountUsage {
+            account: Some("lab".into()),
+            usage: Some(usage(Some(block(1_765_200_000, true)))),
+        });
+        let current = now.current.unwrap();
+        assert!(current.breakdown.is_none());
+        assert_eq!(now.last_used_at, Some(current.last_used_at));
+        assert_eq!(now.largest_finished_tokens, Some(99));
+        assert!(!now.no_records);
+
+        // 今のブロックがなければ、いちばん新しい終わったブロックの最後。
+        let idle = account_usage(&AccountUsage {
+            account: Some("lab".into()),
+            usage: Some(usage(None)),
+        });
+        assert_eq!(
+            idle.last_used_at,
+            Some(Timestamp::from_unix_secs(1_765_100_600).unwrap())
+        );
     }
 }
