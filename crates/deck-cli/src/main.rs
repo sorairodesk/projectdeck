@@ -23,6 +23,9 @@ use deck_cli::{
     write_export, zsh_script,
 };
 use deck_cli::{
+    GATEWAY_READS_USAGE, gateway_reads_lines, parse_gateway_reads, run_gateway_reads_request,
+};
+use deck_cli::{
     HARNESS_USAGE, RUN_TALLY_USAGE, TIME_USE_USAGE, attention_limits_lines, fetch_attention_limits,
     fetch_harnesses, fetch_model_suggestion, fetch_provenance, fetch_run_tally, fetch_time_use,
     harness_lines, model_suggestion_lines, parse_harness, parse_run_tally, parse_time_use,
@@ -50,7 +53,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.first().map(String::as_str), Some("--help" | "-h")) {
         println!(
-            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{RUN_TALLY_USAGE}\n\n{TIME_USE_USAGE}\n\n{HARNESS_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
+            "{USAGE}\n\n{THREAD_USAGE}\n\n{BOARD_USAGE}\n\n{ATTENTION_USAGE}\n\n{TRACK_USAGE}\n\n{REVIEW_SCORES_USAGE}\n\n{IDEA_USAGE}\n\n{SEARCH_USAGE}\n\n{SEARCH_STATS_USAGE}\n\n{PERF_USAGE}\n\n{EXPORT_USAGE}\n\n{WEEKLY_USAGE}\n\n{COST_USAGE}\n\n{RUN_TALLY_USAGE}\n\n{TIME_USE_USAGE}\n\n{HARNESS_USAGE}\n\n{MEASUREMENT_USAGE}\n\n{QUEUE_USAGE}\n\n{MCP_CALLS_USAGE}\n\n{OVERNIGHT_USAGE}\n\n{HOSTS_USAGE}\n\n{NOTIFY_USAGE}\n\n{MCP_SERVERS_USAGE}\n\n{GATEWAY_READS_USAGE}\n\n{COMPLETION_USAGE}\n\n環境変数: {SERVER_ENV}（送り先の URL）、{TOKEN_FILE_ENV}（サービスの API のトークンを書いたファイル。サービスが api_token_file を設定しているときに要る）"
         );
         return ExitCode::SUCCESS;
     }
@@ -126,6 +129,9 @@ fn main() -> ExitCode {
     }
     if first == Some("mcp-servers") {
         return finish(run_mcp_servers(&args, server));
+    }
+    if first == Some("gateway-reads") {
+        return finish(run_gateway_reads(&args, server));
     }
     if first == Some("export") {
         return finish(run_export(&args, server));
@@ -546,6 +552,17 @@ fn run_mcp_calls(args: &[String], server: Option<String>) -> Result<(), CliError
         return print_json(&page);
     }
     print_lines(mcp_calls_lines(&page, cmd.days, local_utc_offset()));
+    Ok(())
+}
+
+/// 窓口から読んでよい企画（#646）。
+fn run_gateway_reads(args: &[String], server: Option<String>) -> Result<(), CliError> {
+    let cmd = parse_gateway_reads(args, server)?;
+    let view = run_gateway_reads_request(&cmd)?;
+    if cmd.json {
+        return print_json(&view);
+    }
+    print_lines(gateway_reads_lines(&view));
     Ok(())
 }
 

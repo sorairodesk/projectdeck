@@ -1048,3 +1048,180 @@ async fn sessions_and_events_work_without_accounts() {
     assert_eq!(page["events"][0]["name"], "session.waiting_input");
     assert_eq!(page["events"][0]["data"]["content_withheld"], false);
 }
+
+/// 窓口から読んでよい企画の設定を、利用者の API で変える。
+async fn set_reads(h: &Harness, project: &str, readable: bool) -> serde_json::Value {
+    read(
+        h.put(
+            &format!("/v2/cloud/project-reads/{project}"),
+            &serde_json::json!({ "readable": readable }),
+        )
+        .await,
+    )
+    .await
+}
+
+/// 研究室のアカウント（lab）の企画は、既定では窓口に中身を出さず、利用者が企画ごとに「窓口から読んで
+/// よい」にしたときだけ read_session・read_mailbox・read_events・list_sessions が中身を返す（#646）。
+/// 窓口の道具からは変えられず、戻すと再び伏せる。既定のアカウントの企画は今までどおり。
+#[tokio::test]
+async fn lab_projects_open_to_the_gateway_only_when_the_user_says_so() {
+    let h = harness();
+    let mut other = project();
+    other.id = ProjectId("q".into());
+    other.name = "Q".into();
+    h.emit(vec![DeckEvent::ProjectUpdated(other)]);
+    let _dir = enable_cloud(&h);
+    let app = cloud_router(h.service.clone());
+    let duet = agent_token(&h, "duet").await;
+    let work = h.start(SessionRole::Work, "w1").await.session.id;
+    bind_work(&h, &work, 1, "b1").await;
+    let text =
+        r#"{"accounts": {"lab": {"config_dir": "~/.claude-lab"}}, "projects": {"p": "lab"}}"#;
+    let accounts = deck_service::ClaudeAccounts::read(text, &["server"], &["p", "q"]).unwrap();
+    h.service
+        .enable_claude_accounts(accounts, std::sync::Arc::new(AlwaysReady))
+        .unwrap();
+    // 企画 p（lab）と企画 q（既定のアカウント）の bot が、それぞれ便りを残す。
+    let dot_mcp = mcp_router(h.service.clone());
+    for project in ["p", "q"] {
+        let create = CreateCoordinatorRequest {
+            project: ProjectId(project.into()),
+        };
+        let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+        let (is_error, posted) = tool(
+            &dot_mcp,
+            &format!("project-{project}"),
+            "post_to_gateway",
+            serde_json::json!({ "kind": "report", "text": format!("{project} の報告の本文") }),
+        )
+        .await;
+        assert!(!is_error, "{posted}");
+    }
+    let start = events(&app, &duet, serde_json::json!({ "cursor": "v1-0-0" })).await;
+
+    // 既定：p の中身は出さない。何の企画から何の種類の便りかは残す。q は今までどおり。
+    let read_session = serde_json::json!({ "session": work.0 });
+    let (refused, _) = gateway_tool(&app, &duet, "read_session", read_session.clone()).await;
+    assert!(refused);
+    let (_, mailbox) = gateway_tool(
+        &app,
+        &duet,
+        "read_mailbox",
+        serde_json::json!({ "after": 0 }),
+    )
+    .await;
+    let mail = mailbox["items"].as_array().unwrap().clone();
+    assert_eq!(mail.len(), 2, "{mailbox}");
+    assert_eq!(mail[0]["projects"], serde_json::json!(["p"]));
+    assert_eq!(mail[0]["kind"], "report");
+    assert_eq!(mail[0]["content_withheld"], true);
+    assert_eq!(mail[0]["text"], serde_json::Value::Null);
+    assert_eq!(mail[1]["content_withheld"], false);
+    assert_eq!(mail[1]["text"], "q の報告の本文");
+    assert!(!mailbox.to_string().contains("p の報告の本文"), "{mailbox}");
+    assert!(!start.to_string().contains("p の報告の本文"), "{start}");
+    let (_, list) = gateway_tool(&app, &duet, "list_sessions", serde_json::json!({})).await;
+    assert_eq!(list["sessions"][0]["content_withheld"], true);
+    let listed_reads: serde_json::Value = read(h.get("/v2/cloud/project-reads").await).await;
+    assert_eq!(listed_reads["projects"][0]["project"], "p");
+    assert_eq!(listed_reads["projects"][0]["account"], "lab");
+    assert_eq!(listed_reads["projects"][0]["readable"], false);
+    assert_eq!(listed_reads["projects"][0]["withheld"], true);
+
+    // 窓口の道具にも bot の道具にも、この設定を変えるものはない。窓口の口には設定の API もない。
+    let tools: serde_json::Value =
+        read(gateway_request(&app, &duet, "tools/list", serde_json::json!({})).await).await;
+    let names = tools["result"]["tools"].to_string();
+    assert!(
+        !names.contains("reads") && !names.contains("readable"),
+        "{names}"
+    );
+    let dot_tools = mcp(&dot_mcp, "project-p", "tools/list", serde_json::json!({})).await;
+    let dot_names = dot_tools["result"]["tools"].to_string();
+    assert!(dot_tools["result"]["tools"].is_array(), "{dot_tools}");
+    assert!(!dot_names.contains("reads") && !dot_names.contains("readable"));
+    let request = Request::put("/v2/cloud/project-reads/p")
+        .header(header::HOST, "deck-server.example.ts.net")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {duet}"))
+        .body(Body::from(r#"{"readable": true}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let still: serde_json::Value = read(h.get("/v2/cloud/project-reads").await).await;
+    assert_eq!(still["projects"][0]["readable"], false);
+
+    // 利用者が p を読んでよいにすると、どの道具でも中身が出る。
+    let opened = set_reads(&h, "p", true).await;
+    assert_eq!(opened["changed"], true);
+    assert_eq!(opened["projects"][0]["readable"], true);
+    assert_eq!(opened["projects"][0]["changed_by"], "api");
+    assert_eq!(opened["history"][0]["project"], "p");
+    assert_eq!(opened["history"][0]["readable"], true);
+    let (is_error, page) = gateway_tool(&app, &duet, "read_session", read_session.clone()).await;
+    assert!(!is_error, "{page}");
+    let (_, mailbox) = gateway_tool(
+        &app,
+        &duet,
+        "read_mailbox",
+        serde_json::json!({ "after": 0 }),
+    )
+    .await;
+    assert_eq!(mailbox["items"][0]["text"], "p の報告の本文");
+    assert_eq!(mailbox["items"][0]["content_withheld"], false);
+    let again = events(&app, &duet, serde_json::json!({ "cursor": "v1-0-0" })).await;
+    assert!(again.to_string().contains("p の報告の本文"), "{again}");
+    let (_, list) = gateway_tool(&app, &duet, "list_sessions", serde_json::json!({})).await;
+    assert_eq!(list["sessions"][0]["content_withheld"], false);
+    // 同じ値をもう一度送っても、記録は足さない。
+    assert_eq!(set_reads(&h, "p", true).await["changed"], false);
+
+    // 戻すと再び伏せる。変更の記録は新しい順に2件。
+    let closed = set_reads(&h, "p", false).await;
+    assert_eq!(closed["projects"][0]["withheld"], true);
+    assert_eq!(closed["history"].as_array().unwrap().len(), 2);
+    assert_eq!(closed["history"][0]["readable"], false);
+    let (refused, _) = gateway_tool(&app, &duet, "read_session", read_session).await;
+    assert!(refused);
+    let (_, mailbox) = gateway_tool(
+        &app,
+        &duet,
+        "read_mailbox",
+        serde_json::json!({ "after": 0 }),
+    )
+    .await;
+    assert_eq!(mailbox["items"][0]["text"], serde_json::Value::Null);
+    assert_eq!(mailbox["items"][1]["text"], "q の報告の本文");
+
+    // 知らない企画と、形の違う本文は断る。
+    assert!(
+        !h.put(
+            "/v2/cloud/project-reads/nope",
+            &serde_json::json!({ "readable": true }),
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    assert!(
+        !h.put(
+            "/v2/cloud/project-reads/p",
+            &serde_json::json!({ "open": true })
+        )
+        .await
+        .status()
+        .is_success()
+    );
+    assert!(
+        !h.put(
+            "/v2/cloud/project-reads/p",
+            &serde_json::json!({ "readable": true, "by": "bot" }),
+        )
+        .await
+        .status()
+        .is_success()
+    );
+}
