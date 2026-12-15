@@ -52,6 +52,7 @@ mod board;
 mod gateway;
 mod mcp_scopes;
 mod oauth;
+mod reads;
 mod sessions;
 pub use board::{
     BoardLauncher, BoardReview, BoardReviewConfig, CloudBoard, CloudBoardConfig, CommandLauncher,
@@ -185,6 +186,8 @@ pub struct CloudAccess {
     gateway: gateway::Gateway,
     /// 窓口の `read_events` の控え（`<data_dir>/gateway-events.json`）。
     session_log: sessions::SessionLog,
+    /// 窓口から読んでよい企画（`<data_dir>/gateway-reads.json`）。
+    project_reads: reads::ProjectReads,
 }
 
 impl CloudAccess {
@@ -203,6 +206,8 @@ impl CloudAccess {
         let gateway = gateway::Gateway::open(state_file.with_file_name("gateway.json"))?;
         let session_log =
             sessions::SessionLog::open(state_file.with_file_name("gateway-events.json"))?;
+        let project_reads =
+            reads::ProjectReads::open(state_file.with_file_name("gateway-reads.json"))?;
         Ok(Self {
             state_file,
             docs_root,
@@ -211,6 +216,7 @@ impl CloudAccess {
             board: None,
             gateway,
             session_log,
+            project_reads,
         })
     }
 

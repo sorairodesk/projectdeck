@@ -125,6 +125,11 @@
     "path": "/v2/attention/resolved"
   },
   {
+    "method": "POST",
+    "name": "mark_attention_seen",
+    "path": "/v2/attention/{attention}/seen"
+  },
+  {
     "method": "GET",
     "name": "list_coordinators",
     "path": "/v2/coordinators"

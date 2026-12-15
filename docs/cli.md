@@ -137,7 +137,7 @@ deck-cli run-tally [--days 30] [--project <企画のID>]  # 日数は省けば�
 deck-cli time-use [--days 7] [--project <企画のID>]  # 日数は既定 7、上限 31
 ```
 
-`GET /v2/time-use`（#254）を、Track ごとに、着手待ち・作業中・Preview・止まり・ほかの判断待ちにいた時間と、開いた判断待ちの数で出します。行は週の振り返りの「Track ごとの時間の使い方」と同じ形で、並びは API のまま（列にいた時間の長い順）です。仕組みを見直すための数字で、人の評価には使いません。
+`GET /v2/time-use`（#254）を、Track ごとに、着手待ち・作業中・Preview・止まり・ほかの判断待ちにいた時間と、開いた判断待ちの数で出します。行は週の振り返りの「Track ごとの時間の使い方」と同じ形で、並びは API のまま（列にいた時間の長い順）です。そのあとに「判断ごとの人の時間（最初に見てから答えるまで）」の節で、期間に答えた判断ごとの時間と、見た記録がなくて分からない判断の数を出します（#237・#254）。仕組みを見直すための数字で、人の評価には使いません。
 
 ## ハーネス（harness）
 
@@ -318,7 +318,7 @@ deck-cli board take --track <Track の ID> [--column <列>]     # 取り込む�
 | `cost` | `CostLedger`（`--project` で絞らない） | `since`・`until`・`total`・`by_project`・`by_track`・`by_executor` |
 | `run-tally` | `RunTallyTable` | `recording`・`rows`（`kind`・`executor`・`model`・`effort`・`runs`・`adopted`・`reverted`・`abandoned`・`failed`・`median_cost_micro_usd`・`median_active_ms`・`thin`） |
 | `harness` | `HarnessesResponse`（`--project` では `selected` をその企画に絞る） | `choices`（`harness`・`commit`・`description`）・`selected`（`project`・`harness`・`updated_at`） |
-| `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`） |
+| `time-use` | `TimeUseReport` | `since`・`until`・`project`・`rows`（`track`・`project`・`title`・`todo_secs`・`in_progress_secs`・`preview_secs`・`blocked_secs`・`waiting_secs`・`attention_opened`）・`decisions`（`attention`・`project`・`track`・`ask`・`first_seen_at`・`answered_at`・`human_secs`）・`decisions_unknown` |
 | `measurement list` | `MeasurementContractList` | `items`（`target`・`contract`・`fixed_at`） |
 | `measurement set` | 付けた `AttachedMeasurement` | `target`・`contract`・`fixed_at` |
 | `queue list` | `MergeQueueEntry` の配列（並べた順） | `id`・`project`・`pr`・`title`・`base`・`state`・`position`・`updated_at`・`message` |
