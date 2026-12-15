@@ -12,7 +12,7 @@
 //! `<data_dir>/gateway.json`（本人だけが読める）。トークンは SHA-256 だけを残す。古い版はこのファイルを
 //! 読まないので、戻したあとは窓口が使えないだけで、ほかは変わらない。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::*;
 use crate::service::dot_writes::adopted_work;
@@ -249,6 +249,7 @@ impl Gateway {
         agent: &str,
         after: Option<u64>,
         limit: Option<usize>,
+        visibility: impl Fn(&str) -> (Vec<ProjectId>, bool),
     ) -> Result<Value, ApiError> {
         let limit = limit.unwrap_or(20).clamp(1, READ_MAX);
         let state = lock(&self.state).clone();
@@ -259,13 +260,16 @@ impl Gateway {
             .iter()
             .take(limit)
             .map(|m| {
+                let (projects, withheld) = visibility(&m.dot);
                 json!({
                     "id": m.id,
                     "at": m.at,
                     "dot": m.dot,
                     "kind": m.kind,
+                    "projects": projects,
                     "issue": m.issue,
-                    "text": m.text,
+                    "text": if withheld { None } else { Some(&m.text) },
+                    "content_withheld": withheld,
                 })
             })
             .collect();
@@ -293,7 +297,7 @@ impl Gateway {
             "latest": latest,
             "oldest": oldest,
             "missed": missed,
-            "note": "bot からの質問（question）と報告（report）。古い順。bot は返事を待たずに自分で決めて進むので、答えるときは send_to_dot で、便りの id を添えて送る。",
+            "note": "bot からの質問（question）と報告（report）。古い順。bot は返事を待たずに自分で決めて進むので、答えるときは send_to_dot で、便りの id を添えて送る。content_withheld の便りは、既定でない Claude のアカウントの企画で、利用者が窓口から読んでよいにしていないので本文（text）を出さない。",
         }))
     }
 
@@ -388,7 +392,23 @@ impl Service {
         let limit = arguments["limit"]
             .as_u64()
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
-        access.gateway.read(agent, after, limit)
+        // 既定でないアカウントの企画の bot の便りは、読んでよいにしていなければ本文を伏せる（#646。
+        // read_session・read_events と同じ。どの企画から何の種類の便りが来たかは残す）。
+        let seen = self.gateway_visibility();
+        let dots: HashMap<String, Vec<ProjectId>> = self
+            .coordinators()
+            .map(|list| {
+                list.coordinators
+                    .into_iter()
+                    .map(|dot| (dot.id.0, dot.scope))
+                    .collect()
+            })
+            .unwrap_or_default();
+        access.gateway.read(agent, after, limit, |dot| {
+            let scope = dots.get(dot).cloned().unwrap_or_default();
+            let withheld = seen.mail_withheld(&scope);
+            (scope, withheld)
+        })
     }
 
     /// 窓口の `read_session`：作業セッション（統括 bot でないもの）の最近の発言。
@@ -738,18 +758,19 @@ mod tests {
                 .post("global", "question", &format!("問い{n}"), None, at(n))
                 .unwrap();
         }
-        let first = gateway.read("duet", None, Some(2)).unwrap();
+        let open = |_: &str| (Vec::new(), false);
+        let first = gateway.read("duet", None, Some(2), open).unwrap();
         assert_eq!(first["items"].as_array().unwrap().len(), 2);
         assert_eq!(first["has_more"], true);
-        let rest = gateway.read("duet", None, None).unwrap();
+        let rest = gateway.read("duet", None, None, open).unwrap();
         assert_eq!(rest["items"][0]["text"], "問い2");
         assert_eq!(
-            gateway.read("duet", None, None).unwrap()["items"],
+            gateway.read("duet", None, None, open).unwrap()["items"],
             json!([])
         );
         // ほかの送り手は、自分の読んだところから。
         assert_eq!(
-            gateway.read("muse", None, None).unwrap()["items"]
+            gateway.read("muse", None, None, open).unwrap()["items"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -757,7 +778,7 @@ mod tests {
         );
         // after を渡せば読み直せる。
         assert_eq!(
-            gateway.read("duet", Some(0), Some(1)).unwrap()["items"][0]["id"],
+            gateway.read("duet", Some(0), Some(1), open).unwrap()["items"][0]["id"],
             1
         );
     }

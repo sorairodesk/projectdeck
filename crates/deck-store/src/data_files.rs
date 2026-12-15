@@ -55,6 +55,9 @@ pub const DATA_FILES: &[&str] = &[
     // 窓口の出来事の控え（#646、`service/cloud/sessions.rs`、cloud.json の横）。状態の変化と送り手ごとの
     // 読んだ位置。なくすと窓口の read_events が取りこぼしを知らせて今から始め直す。
     "gateway-events.json",
+    // 窓口から読んでよい企画と、だれがいつ変えたかの記録（#646、`service/cloud/reads.rs`、cloud.json の
+    // 横）。利用者が決めたもので、ほかから作り直せない（なくすと、どの企画も窓口に中身を出さない側に戻る）。
+    "gateway-reads.json",
     // MCP サーバーの一覧（#88）。画面で足したもので、ほかから作り直せない。
     "mcp-servers.json",
     // 判断待ちの通知（ntfy）の、画面で変えた設定（#355）。
