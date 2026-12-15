@@ -1,0 +1,188 @@
+{
+  "$defs": {
+    "CalibrationCounts": {
+      "description": "件数。`asked` は `hits`・`misses`・`unanswered`・`open` の合計。",
+      "properties": {
+        "asked": {
+          "description": "聞いた数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hits": {
+          "description": "当たり。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "misses": {
+          "description": "外れ（「どれも当たりではなかった」を含む）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "open": {
+          "description": "まだ答えを待っている。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unanswered": {
+          "description": "答えなし（期限で取り下げた、など）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "asked",
+        "hits",
+        "misses",
+        "unanswered",
+        "open"
+      ],
+      "type": "object"
+    },
+    "CalibrationProject": {
+      "description": "1つの企画の集計。",
+      "properties": {
+        "project": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "tally": {
+          "$ref": "#/$defs/CalibrationTally"
+        }
+      },
+      "required": [
+        "project",
+        "tally"
+      ],
+      "type": "object"
+    },
+    "CalibrationTally": {
+      "description": "採用と見送りの集計と、その率。",
+      "properties": {
+        "adopted": {
+          "$ref": "#/$defs/CalibrationCounts",
+          "description": "採用して終えた Track。"
+        },
+        "adopted_hit_percent": {
+          "description": "的中率：採用して良かった割合（%、切り捨て）。採用で答えたものがなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "declined": {
+          "$ref": "#/$defs/CalibrationCounts",
+          "description": "見送った Idea。"
+        },
+        "declined_miss_percent": {
+          "description": "取りこぼし率：見送って良くなかった割合（%、切り捨て）。見送りで答えたものがなければ省く。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "adopted",
+        "declined"
+      ],
+      "type": "object"
+    },
+    "CalibrationWeek": {
+      "description": "1週の集計。",
+      "properties": {
+        "since": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "週の始まり（含む）。"
+        },
+        "tally": {
+          "$ref": "#/$defs/CalibrationTally"
+        },
+        "until": {
+          "$ref": "#/$defs/Timestamp",
+          "description": "週の終わり（含まない。最後の週だけは `until` ちょうどを含む）。"
+        }
+      },
+      "required": [
+        "since",
+        "until",
+        "tally"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "Deck の内部の企画 ID。名前・GitHub Project の ID・会話の ID とは別に持つ。",
+      "type": "string"
+    },
+    "Timestamp": {
+      "description": "RFC 3339 の UTC の時刻（秒まで）。例: 2026-12-01T09:30:00Z",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "答え合わせの集計（`GET /v2/calibration-stats` の応答）。",
+  "properties": {
+    "by_project": {
+      "description": "企画ごと（企画の名前の順）。聞いたもののある企画だけ。",
+      "items": {
+        "$ref": "#/$defs/CalibrationProject"
+      },
+      "type": "array"
+    },
+    "by_week": {
+      "description": "週ごと（古い順、`weeks` 件）。聞いたものがない週も入る。",
+      "items": {
+        "$ref": "#/$defs/CalibrationWeek"
+      },
+      "type": "array"
+    },
+    "project": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "絞り込んだ企画。"
+    },
+    "since": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "数えた期間の始まり（含む）。"
+    },
+    "total": {
+      "$ref": "#/$defs/CalibrationTally",
+      "description": "期間の全部。"
+    },
+    "until": {
+      "$ref": "#/$defs/Timestamp",
+      "description": "数えた期間の終わり（数えた時刻。ちょうどこの時刻に開いた回は含む）。"
+    },
+    "weeks": {
+      "description": "数えた週の数。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "weeks",
+    "since",
+    "until",
+    "total",
+    "by_week",
+    "by_project"
+  ],
+  "title": "CalibrationStats",
+  "type": "object"
+}

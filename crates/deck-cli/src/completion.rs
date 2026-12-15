@@ -88,6 +88,10 @@ const COMMANDS: &[Command] = &[
                 options: &["--utc-offset", "--json", "--server"],
             },
             Action {
+                name: "calibration",
+                options: &["--weeks", "--project", "--json", "--server"],
+            },
+            Action {
                 name: "limits",
                 options: &[
                     "--project",

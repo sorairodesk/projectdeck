@@ -1,7 +1,8 @@
 //! 判断の答え合わせ（#216 の最初の段）。
 //!
 //! 採用と見送りの判断が当たっていたかを、週に1回まとめて利用者に聞く。判断の質は、結果と突き合わせて
-//! 初めて上がるため。ここでは聞いて答えを判断待ちの記録に残すまでで、的中率の集計は次の段で足す。
+//! 初めて上がるため。答えは判断待ちの記録に残り、[`Service::calibration_stats`]（#216 の②、
+//! `GET /v2/calibration-stats`）が期間と企画ごとに数える（数え方は `deck_api::CalibrationStats`）。
 //!
 //! - 聞く間隔：前に見てから [`EVERY_SECS`]（7日）たったら見る。初めて見るときは直近7日を見る。
 //! - 聞くもの：前に見てから今までに Done に入った Track（採用して終えたもの）と、見送った Idea（「見送り」
@@ -16,7 +17,7 @@
 //! - 判断待ちが多いときの止め（#272②）の数には入れない（答えなくても困らない問いで、作業を止めないため）。
 //! - 聞くものがなければ何も開かない。前の答え合わせがまだ開いていれば、閉じるまで次を開かない。
 //! - 覚え（前に見た時刻と、聞いた判断待ちごとの選択肢と Track・Issue の対応）は dot の記憶のフォルダの
-//!   `calibration.json` に残す。次の段の集計は、この対応で答えの添字を Track・Issue に戻す。
+//!   `calibration.json` に残す。集計は、この対応で答えの添字を Track・Issue に戻す。
 //! - ドレインの間は開かない（切り替えたあとの版が開く）。
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,7 +223,16 @@ impl Calibration {
         self.save();
     }
 
-    /// 答え合わせの判断待ちの選択肢と Track の対応（次の段の集計で使う）。
+    /// 覚えている答え合わせ（判断待ちの ID と、選択肢の順の聞いたもの）。
+    fn asks(&self) -> Vec<(AttentionId, Vec<Asked>)> {
+        self.file
+            .asks
+            .iter()
+            .map(|(id, asked)| (id.clone(), asked.clone()))
+            .collect()
+    }
+
+    /// 答え合わせの判断待ちの選択肢と Track の対応。
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn asked(&self, id: &AttentionId) -> Option<&[Asked]> {
         self.file.asks.get(id).map(Vec::as_slice)
@@ -365,6 +375,166 @@ pub(crate) fn calibration_item(asked: &[(Asked, String)], now: Timestamp) -> Att
         by_policy: None,
         reversal: None,
         display: None,
+    }
+}
+
+/// 答え合わせ1回の答え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reply {
+    /// まだ開いている。
+    Open,
+    /// 選んだ選択肢の添字（「どれも当たりではなかった」だけなら、聞いたものの添字はどれも入らない）。
+    Chosen(BTreeSet<u32>),
+    /// 答えずに閉じた（期限で取り下げた、など）。記録が見つからないときも。
+    None,
+}
+
+impl Reply {
+    /// 判断待ちの記録から。
+    pub(crate) fn of(item: Option<&AttentionItem>) -> Self {
+        let Some(item) = item else {
+            return Self::None;
+        };
+        match (item.status, &item.answer) {
+            (AttentionStatus::Open, _) => Self::Open,
+            (AttentionStatus::Answered, Some(AttentionAnswer::Choice(choice))) => {
+                Self::Chosen(choice.indexes.iter().copied().collect())
+            }
+            _ => Self::None,
+        }
+    }
+}
+
+/// 答え合わせ1回（開いた時刻、聞いたもの、答え）。
+pub(crate) struct Round {
+    pub(crate) opened_at: Timestamp,
+    pub(crate) asked: Vec<Asked>,
+    pub(crate) reply: Reply,
+}
+
+/// 開いた時刻（ID の頭のあとの16進の秒）。読めなければ `None`。
+fn opened_at_of(id: &AttentionId) -> Option<Timestamp> {
+    let hex = id.0.strip_prefix(CALIBRATION_PREFIX)?;
+    Timestamp::from_unix_secs(i64::from_str_radix(hex, 16).ok()?)
+}
+
+/// 1週の長さ（秒）。
+const WEEK_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// 答え合わせを `now` から `weeks` 週さかのぼって数える。週は `now` から7日ずつ区切り、始まりを含み
+/// 終わりを含まない（最後の週だけは `now` ちょうどを含む）。
+pub(crate) fn tally_rounds(
+    rounds: &[Round],
+    weeks: u32,
+    project: Option<&ProjectId>,
+    now: Timestamp,
+) -> CalibrationStats {
+    let secs = now.unix_secs();
+    let week_start =
+        |i: u32| Timestamp::from_unix_secs(secs - i64::from(weeks - i) * WEEK_SECS).unwrap_or(now);
+    let since = week_start(0);
+    let mut total = CalibrationTally::default();
+    let mut by_week: Vec<CalibrationWeek> = (0..weeks)
+        .map(|i| CalibrationWeek {
+            since: week_start(i),
+            until: if i + 1 == weeks {
+                now
+            } else {
+                week_start(i + 1)
+            },
+            tally: CalibrationTally::default(),
+        })
+        .collect();
+    let mut by_project: BTreeMap<ProjectId, CalibrationTally> = BTreeMap::new();
+    for round in rounds {
+        // 今ちょうど開いた回は最後の週に入れる。今より後（時計のずれ）は数えない。
+        if round.opened_at < since || round.opened_at > now {
+            continue;
+        }
+        let week = ((round.opened_at.unix_secs() - since.unix_secs()) / WEEK_SECS) as usize;
+        let week = week.min(by_week.len().saturating_sub(1));
+        for (index, asked) in round.asked.iter().enumerate() {
+            if project.is_some_and(|p| *p != asked.project) {
+                continue;
+            }
+            let count = |tally: &mut CalibrationTally| {
+                let counts = match asked.judged {
+                    Judged::Adopted => &mut tally.adopted,
+                    Judged::Declined => &mut tally.declined,
+                };
+                counts.asked += 1;
+                match &round.reply {
+                    Reply::Open => counts.open += 1,
+                    Reply::None => counts.unanswered += 1,
+                    Reply::Chosen(chosen) if chosen.contains(&(index as u32)) => counts.hits += 1,
+                    Reply::Chosen(_) => counts.misses += 1,
+                }
+            };
+            count(&mut total);
+            count(&mut by_week[week].tally);
+            count(by_project.entry(asked.project.clone()).or_default());
+        }
+    }
+    CalibrationStats {
+        weeks,
+        since,
+        until: now,
+        project: project.cloned(),
+        total: total.with_percents(),
+        by_week: by_week
+            .into_iter()
+            .map(|week| CalibrationWeek {
+                tally: week.tally.with_percents(),
+                ..week
+            })
+            .collect(),
+        by_project: by_project
+            .into_iter()
+            .map(|(project, tally)| CalibrationProject {
+                project,
+                tally: tally.with_percents(),
+            })
+            .collect(),
+    }
+}
+
+impl Service {
+    /// 答え合わせの答えを、期間と企画ごとに数える（`GET /v2/calibration-stats`、#216 の②）。
+    pub fn calibration_stats(
+        &self,
+        query: &CalibrationStatsQuery,
+    ) -> Result<CalibrationStats, ApiError> {
+        let weeks = query.weeks.unwrap_or(CALIBRATION_STATS_DEFAULT_WEEKS);
+        if weeks == 0 || weeks > CALIBRATION_STATS_MAX_WEEKS {
+            return Err(invalid(format!(
+                "weeks は 1〜{CALIBRATION_STATS_MAX_WEEKS} で指定する"
+            )));
+        }
+        let now = self.clock.now();
+        let asks = lock(&self.calibration).asks();
+        let inner = lock(&self.inner);
+        let mut rounds = Vec::with_capacity(asks.len());
+        for (id, asked) in asks {
+            let item = match inner.store.attention(&id) {
+                Ok(item) => Some(item),
+                Err(StoreError::NotFound) => None,
+                Err(error) => return Err(super::internal(error)),
+            };
+            let Some(opened_at) = item
+                .as_ref()
+                .map(|item| item.created_at)
+                .or_else(|| opened_at_of(&id))
+            else {
+                continue;
+            };
+            rounds.push(Round {
+                opened_at,
+                asked,
+                reply: Reply::of(item.as_ref()),
+            });
+        }
+        drop(inner);
+        Ok(tally_rounds(&rounds, weeks, query.project.as_ref(), now))
     }
 }
 
@@ -588,5 +758,173 @@ mod tests {
                 .contains(&Key::Track(TrackId("done".into())))
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn asked_of(project: &str, judged: Judged) -> Asked {
+        Asked {
+            track: None,
+            work: None,
+            project: ProjectId(project.into()),
+            judged,
+            at: at(-DAY),
+        }
+    }
+
+    fn round(opened: i64, asked: Vec<Asked>, reply: Reply) -> Round {
+        Round {
+            opened_at: at(opened),
+            asked,
+            reply,
+        }
+    }
+
+    fn chosen(indexes: &[u32]) -> Reply {
+        Reply::Chosen(indexes.iter().copied().collect())
+    }
+
+    fn counts(asked: u32, hits: u32, misses: u32, unanswered: u32, open: u32) -> CalibrationCounts {
+        CalibrationCounts {
+            asked,
+            hits,
+            misses,
+            unanswered,
+            open,
+        }
+    }
+
+    #[test]
+    fn hits_misses_none_of_them_and_expired_rounds_are_counted_apart() {
+        use Judged::{Adopted, Declined};
+        let rounds = [
+            // 採用2・見送り1のうち、採用の1つ目と見送りを当たりにした。
+            round(
+                -20 * DAY,
+                vec![
+                    asked_of("p", Adopted),
+                    asked_of("p", Adopted),
+                    asked_of("p", Declined),
+                ],
+                chosen(&[0, 2]),
+            ),
+            // 「どれも当たりではなかった」（最後の選択肢、聞いたものの添字の外）は全部外れ。
+            round(
+                -13 * DAY,
+                vec![asked_of("p", Adopted), asked_of("p", Declined)],
+                chosen(&[2]),
+            ),
+            // 期限で取り下げた回は答えなし。
+            round(-6 * DAY, vec![asked_of("p", Declined)], Reply::None),
+            // まだ開いている回は待ち。率には入れない。
+            round(-DAY, vec![asked_of("p", Adopted)], Reply::Open),
+        ];
+        let stats = tally_rounds(&rounds, 4, None, at(0));
+        assert_eq!(stats.weeks, 4);
+        assert_eq!(stats.since, at(-28 * DAY));
+        assert_eq!(stats.until, at(0));
+        assert_eq!(stats.total.adopted, counts(4, 1, 2, 0, 1));
+        assert_eq!(stats.total.declined, counts(3, 1, 1, 1, 0));
+        // 的中率は採用して答えた3件のうち当たり1件、取りこぼし率は見送って答えた2件のうち外れ1件。
+        assert_eq!(stats.total.adopted_hit_percent, Some(33));
+        assert_eq!(stats.total.declined_miss_percent, Some(50));
+    }
+
+    #[test]
+    fn rounds_fall_into_rolling_weeks_ending_now_and_empty_weeks_stay() {
+        let rounds = [
+            // 期間の外（5週前）と、ちょうど期間の始まり（入る）。
+            round(
+                -29 * DAY,
+                vec![asked_of("p", Judged::Adopted)],
+                chosen(&[0]),
+            ),
+            round(
+                -28 * DAY,
+                vec![asked_of("p", Judged::Adopted)],
+                chosen(&[0]),
+            ),
+            // 週の境目ちょうどは次の週。
+            round(
+                -14 * DAY,
+                vec![asked_of("p", Judged::Adopted)],
+                chosen(&[1]),
+            ),
+            // 今より後（時計のずれ）は数えない。
+            round(DAY, vec![asked_of("p", Judged::Adopted)], chosen(&[0])),
+        ];
+        let stats = tally_rounds(&rounds, 4, None, at(0));
+        let asked: Vec<u32> = stats
+            .by_week
+            .iter()
+            .map(|w| w.tally.adopted.asked)
+            .collect();
+        assert_eq!(asked, [1, 0, 1, 0]);
+        assert_eq!(stats.by_week[0].since, at(-28 * DAY));
+        assert_eq!(stats.by_week[0].until, at(-21 * DAY));
+        assert_eq!(stats.by_week[3].until, at(0));
+        assert_eq!(stats.by_week[0].tally.adopted_hit_percent, Some(100));
+        assert_eq!(stats.by_week[2].tally.adopted_hit_percent, Some(0));
+        // 何も聞いていない週は率を出さない。
+        assert_eq!(stats.by_week[1].tally.adopted_hit_percent, None);
+        assert_eq!(stats.total.adopted.asked, 2);
+    }
+
+    #[test]
+    fn a_project_filter_keeps_only_that_projects_entries() {
+        let rounds = [round(
+            -DAY,
+            vec![
+                asked_of("zeta", Judged::Adopted),
+                asked_of("alpha", Judged::Declined),
+                asked_of("zeta", Judged::Declined),
+            ],
+            chosen(&[0, 1]),
+        )];
+        let all = tally_rounds(&rounds, 1, None, at(0));
+        let names: Vec<&str> = all
+            .by_project
+            .iter()
+            .map(|p| p.project.0.as_str())
+            .collect();
+        assert_eq!(names, ["alpha", "zeta"]);
+        assert_eq!(all.by_project[1].tally.adopted, counts(1, 1, 0, 0, 0));
+        assert_eq!(all.by_project[1].tally.declined, counts(1, 0, 1, 0, 0));
+
+        let zeta = ProjectId("zeta".into());
+        let only = tally_rounds(&rounds, 1, Some(&zeta), at(0));
+        assert_eq!(only.project, Some(zeta));
+        assert_eq!(only.total.adopted.asked + only.total.declined.asked, 2);
+        assert_eq!(only.by_project.len(), 1);
+        assert_eq!(only.total.declined_miss_percent, Some(100));
+    }
+
+    #[test]
+    fn the_reply_comes_from_the_attention_record() {
+        assert_eq!(Reply::of(None), Reply::None);
+        let item = |status, answer| {
+            let mut item = calibration_item(&[(asked_of("p", Judged::Adopted), "x".into())], at(0));
+            item.status = status;
+            item.answer = answer;
+            item
+        };
+        assert_eq!(
+            Reply::of(Some(&item(AttentionStatus::Open, None))),
+            Reply::Open
+        );
+        let answered = item(
+            AttentionStatus::Answered,
+            Some(AttentionAnswer::Choice(ChoiceAnswer {
+                indexes: vec![0],
+                edits: None,
+            })),
+        );
+        assert_eq!(Reply::of(Some(&answered)), chosen(&[0]));
+        assert_eq!(
+            Reply::of(Some(&item(AttentionStatus::Dismissed, None))),
+            Reply::None
+        );
+        // ID の頭のあとの16進の秒から開いた時刻を読む。
+        let id = AttentionId(format!("{CALIBRATION_PREFIX}{:x}", T));
+        assert_eq!(opened_at_of(&id), Some(at(0)));
+        assert_eq!(opened_at_of(&AttentionId("calibration:zz".into())), None);
     }
 }
