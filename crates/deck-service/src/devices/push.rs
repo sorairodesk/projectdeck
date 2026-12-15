@@ -12,6 +12,8 @@
 //!   ほかの利用者からも見えるので、`detail` の判断待ちの中身を出さないため。
 //! - 送れなくても Deck の動きは止めない。標準エラーに書くだけにする。
 //! - おやすみモード（#412）の夜は、MCP 窓口の接続の許可だけを知らせ、ほかは朝のまとめに回す。
+//! - 企画の1日の目安に届いたら、急ぎでない判断待ちは1件ずつ送らず、次の朝の1通にまとめる
+//!   （#272、`service/attention_digest.rs`）。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +31,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 use super::notifications::Notifications;
 use crate::Service;
 use crate::attention;
+use crate::service::PushPlan;
 
 /// 知らせる中身に入れる `ask` の長さの上限（文字）。
 const MAX_DETAIL_CHARS: usize = 200;
@@ -389,7 +392,18 @@ pub fn spawn_push(service: Arc<Service>, notifications: Arc<Notifications>) -> J
                     let Some(ntfy) = notifications.sender() else {
                         return;
                     };
-                    let result = ntfy.send(&ntfy.message(&item));
+                    // 1日の目安に届いた企画の急ぎでない判断待ちは、朝のまとめに回す（#272）。
+                    let result = match service.attention_push_plan(&item) {
+                        PushPlan::Send => ntfy.send(&ntfy.message(&item)),
+                        PushPlan::Held => return,
+                        PushPlan::Reached(reached) => {
+                            let result = ntfy.send(&reached.body(&ntfy));
+                            if result.is_ok() {
+                                service.mark_attention_target_reached(&reached);
+                            }
+                            result
+                        }
+                    };
                     if let Err(error) = &result {
                         eprintln!("deck-service: ntfy に送れなかった: {error}");
                     }

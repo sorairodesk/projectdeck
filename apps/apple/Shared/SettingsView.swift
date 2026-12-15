@@ -147,12 +147,12 @@ private struct DeviceSection: View {
                         Label {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(device.name)
-                                Text(Self.caption(device))
+                                Text(Presentation.deviceCaption(device))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             }
                         } icon: {
-                            Image(systemName: Self.icon(device.kind))
+                            Image(systemName: Presentation.deviceIcon(device.kind))
                         }
                     }
                     .tint(Theme.select)
@@ -180,23 +180,6 @@ private struct DeviceSection: View {
         Binding(
             get: { device.available },
             set: { on in Task { await model.setDeviceAvailable(device.id, available: on) } })
-    }
-
-    static func caption(_ device: Device) -> String {
-        if device.kind == .phone {
-            return "使っていいよ：ON の間、bot は承認を待たずに作業を始めます"
-        }
-        return device.runs_sessions
-            ? "ON の間、新しい作業はこの端末の Claude で動きます"
-            : "印だけ（この端末では Claude を動かしません）"
-    }
-
-    static func icon(_ kind: DeviceKind) -> String {
-        switch kind {
-        case .mac: return "laptopcomputer"
-        case .phone: return "iphone"
-        case .other: return "desktopcomputer"
-        }
     }
 }
 
