@@ -644,6 +644,7 @@ mod tests {
             max_live_processes: Some(4),
             note: None,
             claude_usage: None,
+            claude_accounts: Vec::new(),
         }
     }
 
