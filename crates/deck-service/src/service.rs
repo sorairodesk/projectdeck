@@ -36,6 +36,7 @@ mod activity;
 mod attachments;
 mod attention;
 mod attention_digest;
+mod attention_seen;
 mod attention_stats;
 mod attention_timeout;
 mod calibration;
@@ -238,6 +239,8 @@ pub struct Service {
     perf_watch: Mutex<perf_watch::PerfWatch>,
     /// 1日の目安に届いて朝のまとめに回した判断待ち（#272、`attention_digest.rs`）。持ったままほかのロックは取らない。
     attention_digest: Mutex<attention_digest::AttentionDigest>,
+    /// 判断待ちを見た時刻と、数えた人の時間（#237・#254、`attention_seen.rs`）。持ったままほかのロックは取らない。
+    attention_seen: Mutex<attention_seen::AttentionSeenLog>,
     /// 期限の前の知らせを送った判断待ち（#268）。
     deadline_reminders: Mutex<attention_timeout::DeadlineReminders>,
     /// 取り残しの Track（作業中の列なのに作業が動いていない。`stall_watch.rs` が見張りのたびに置き、
@@ -795,6 +798,7 @@ impl Service {
             cost_watch: Mutex::new(cost_watch::CostWatch::open(&deps.dots.dir)),
             perf_watch: Mutex::new(perf_watch::PerfWatch::open(&deps.dots.dir)),
             attention_digest: Mutex::new(attention_digest::AttentionDigest::open(&deps.dots.dir)),
+            attention_seen: Mutex::new(attention_seen::AttentionSeenLog::open(&deps.dots.dir)),
             deadline_reminders: Mutex::new(attention_timeout::DeadlineReminders::open(
                 &deps.dots.dir,
             )),

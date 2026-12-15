@@ -1330,6 +1330,24 @@ public struct AttentionResolved: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 判断待ちを見た時刻の覚え（`POST /v2/attention/{attention}/seen` の応答）。
+public struct AttentionSeen: Codable, Sendable, Equatable, Hashable {
+	public let attention: AttentionId
+	/// 今も開いているか。閉じた判断待ちに送られた見た印は残さない（`false`、時刻は省く）。
+	public let open: Bool
+	/// 最初に見た時刻。
+	public let first_seen_at: Date?
+	/// 最後に見た時刻。
+	public let last_seen_at: Date?
+
+	public init(attention: AttentionId, open: Bool, first_seen_at: Date?, last_seen_at: Date?) {
+		self.attention = attention
+		self.open = open
+		self.first_seen_at = first_seen_at
+		self.last_seen_at = last_seen_at
+	}
+}
+
 /// リスクの段階ごとの集計。
 public struct RiskTierStats: Codable, Sendable, Equatable, Hashable {
 	public let tier: RiskTier
@@ -5993,6 +6011,17 @@ public struct SaveVaultDocRequest: Codable, Sendable, Equatable, Hashable {
 		self.path = path
 		self.text = text
 		self.version = version
+	}
+}
+
+/// 判断待ちを見たことを知らせる（`POST /v2/attention/{attention}/seen`）。応答は [`AttentionSeen`]。
+/// 何度送ってもよい。同じ鍵の再送は最初の応答を返す。
+public struct SeenRequest: Codable, Sendable, Equatable, Hashable {
+	/// 再送しても二重に数えないための鍵。
+	public let idempotency_key: IdempotencyKey
+
+	public init(idempotency_key: IdempotencyKey) {
+		self.idempotency_key = idempotency_key
 	}
 }
 

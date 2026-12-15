@@ -10,7 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{ProjectId, Timestamp, WeeklyTimeUse};
+use crate::{DecisionTime, ProjectId, Timestamp, WeeklyTimeUse};
 
 /// 時間の使い方のパス。読み取りだけ。
 pub const TIME_USE_PATH: &str = "/v2/time-use";
@@ -45,4 +45,15 @@ pub struct TimeUseReport {
     pub project: Option<ProjectId>,
     /// Track ごとの行。列にいた時間の長い順。
     pub rows: Vec<WeeklyTimeUse>,
+    /// 期間に答えた判断ごとの人の時間（最初に見てから答えるまで、#237・#254）。答えた時刻の順。
+    /// 見た記録のないものは入れない。前の版の応答にはない。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<DecisionTime>,
+    /// 期間に人が答えた判断のうち、見た記録がなくて人の時間が分からないものの数。前の版の応答にはない。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub decisions_unknown: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }

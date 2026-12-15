@@ -125,7 +125,7 @@ fn cost_line(cost: &WeeklyCost, since: Timestamp, until: Timestamp) -> String {
     line
 }
 
-fn project_tag(project: Option<&deck_api::ProjectId>, filtered: bool) -> String {
+pub(crate) fn project_tag(project: Option<&deck_api::ProjectId>, filtered: bool) -> String {
     match project {
         Some(project) if !filtered => format!("［{}］", project.0),
         _ => String::new(),

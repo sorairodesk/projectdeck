@@ -179,7 +179,15 @@ impl Ntfy {
     /// 答えのないリスクの高い判断待ち1件の知らせ直し（[`Service::remind_deadlines`]、#237①）。
     /// `waited_secs` は開いてからの秒数、`round` は何回目の知らせ直しか（1回目は優先度4、2回目からは5）。
     /// 中身（`ask` と作業）は、[`Ntfy::message`] と同じく `detail` のときだけ送る。
-    pub fn escalation_message(&self, item: &AttentionItem, waited_secs: i64, round: u32) -> Value {
+    /// 答えのない判断の知らせ直し（#237①）。`seen_secs_ago` は最後に画面で見てからの秒数で、まだ見て
+    /// いなければ `None`。見ていないものと、見たがまだ答えていないもので文を分ける（#237・#254）。
+    pub fn escalation_message(
+        &self,
+        item: &AttentionItem,
+        waited_secs: i64,
+        seen_secs_ago: Option<i64>,
+        round: u32,
+    ) -> Value {
         let mut item = item.clone();
         attention::decorate(&mut item);
         let label = item
@@ -192,17 +200,30 @@ impl Ntfy {
             }
             _ => "やり直せない判断です",
         };
-        let mut message = format!(
-            "開いてから{}、答えがありません。{kind}",
-            left_text(waited_secs)
-        );
+        let (state, mut message) = match seen_secs_ago {
+            None => (
+                "まだ見ていない",
+                format!(
+                    "開いてから{}、まだ画面で開かれていません。{kind}",
+                    left_text(waited_secs)
+                ),
+            ),
+            Some(ago) => (
+                "見たまま答えを待っている",
+                format!(
+                    "開いてから{}、答えがありません。最後に画面で開いたのは{}前です。{kind}",
+                    left_text(waited_secs),
+                    left_text(ago)
+                ),
+            ),
+        };
         if self.settings.detail {
             message.push('\n');
             message.push_str(&detail_text(&item));
         }
         let mut body = json!({
             "topic": self.settings.topic,
-            "title": format!("Deck: 答えを待っている{label}（{round}回目の知らせ直し）"),
+            "title": format!("Deck: {state}{label}（{round}回目の知らせ直し）"),
             "message": message,
             "tags": ["warning"],
             "priority": if round >= 2 { 5 } else { 4 },
@@ -598,14 +619,15 @@ mod tests {
         let ntfy = Ntfy::with_runner(settings(false), Arc::new(Recorder::default()));
         let mut risky = item();
         risky.risk = Some(deck_api::RiskTier::Irreversible);
-        let first = ntfy.escalation_message(&risky, 4 * 3600, 1);
+        // まだ画面で見ていない判断待ち。
+        let first = ntfy.escalation_message(&risky, 4 * 3600, None, 1);
         assert_eq!(
             first["title"],
-            "Deck: 答えを待っている決めてほしいこと（1回目の知らせ直し）"
+            "Deck: まだ見ていない決めてほしいこと（1回目の知らせ直し）"
         );
         assert_eq!(
             first["message"],
-            "開いてから4時間、答えがありません。やり直せない判断です"
+            "開いてから4時間、まだ画面で開かれていません。やり直せない判断です"
         );
         assert_eq!(first["priority"], 4);
         assert_eq!(first["click"], "http://100.64.1.3:18765/web/#/attention/a1");
@@ -615,11 +637,16 @@ mod tests {
             until: None,
         });
         let second = Ntfy::with_runner(settings(true), Arc::new(Recorder::default()))
-            .escalation_message(&risky, 8 * 3600, 2);
+            .escalation_message(&risky, 8 * 3600, Some(90 * 60), 2);
         assert_eq!(second["priority"], 5);
+        // 見たがまだ答えていない判断待ち。
+        assert_eq!(
+            second["title"],
+            "Deck: 見たまま答えを待っている決めてほしいこと（2回目の知らせ直し）"
+        );
         assert_eq!(
             second["message"],
-            "開いてから8時間、答えがありません。リスクの高い判断です\nどちらの案で進めますか\no/r#7"
+            "開いてから8時間、答えがありません。最後に画面で開いたのは1時間30分前です。リスクの高い判断です\nどちらの案で進めますか\no/r#7"
         );
     }
 

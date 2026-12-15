@@ -671,7 +671,8 @@ impl Service {
             let Some(ntfy) = notifications.sender() else {
                 return;
             };
-            let result = ntfy.send(&ntfy.escalation_message(&item, waited_secs, round));
+            let seen = self.seen_secs_ago(&item.id, now);
+            let result = ntfy.send(&ntfy.escalation_message(&item, waited_secs, seen, round));
             if let Err(error) = &result {
                 eprintln!(
                     "deck-service: 答えのない判断の知らせ直しを ntfy に送れなかった: {error}"
