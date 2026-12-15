@@ -149,11 +149,15 @@ impl Service {
         }
         let state = lock(&self.inner).store.state()?;
         let rows = self.weekly_time_use(&state, since, until, query.project.as_ref())?;
+        let (decisions, decisions_unknown) =
+            self.decision_times(&state, since, until, query.project.as_ref())?;
         Ok(TimeUseReport {
             since,
             until,
             project: query.project.clone(),
             rows,
+            decisions,
+            decisions_unknown,
         })
     }
 

@@ -1,0 +1,383 @@
+//! 判断待ちを「見た」時刻（#237・#254）。
+//!
+//! 画面やアプリが判断待ちを開くと `POST /v2/attention/{attention}/seen` が届く。開いている判断待ちごとに、
+//! 最初に見た時刻と最後に見た時刻だけを覚える。
+//!
+//! - **知らせ直し：** 答えのない判断の知らせ直し（`attention_timeout.rs`）の文を、まだ見ていないものと、
+//!   見たがまだ答えていないもので分ける。知らせ直す間隔と回数は変えない。
+//! - **人の時間：** 判断待ちが閉じたら（定期の処理か、読むとき）、人が答えたものは最初に見てから答える
+//!   までの秒数を数えて残し、見た時刻の覚えは消す。期限で閉じたもの・失効したもの・Deck が設定で
+//!   答えたもの・見る前に答えたものは数えない。数えたものは `GET /v2/time-use` の `decisions` に、
+//!   答えた時刻で期間に入るものを出す。見た記録のない判断は「分からない」として `decisions_unknown` に
+//!   数だけ出す。開いていた長さは測らない。
+//! - **置き場：** bot の記憶のフォルダの `attention_seen.json`（知らせ直しの記録と同じ置き方）。DB の形は
+//!   変えない。数えた分は [`KEPT_DAYS`] 日より古いものと、[`KEPT`] 件を超えた古いものから消す。
+//!
+//! この時刻は仕組み（知らせ方・判断の流れ）を見直すためのもので、人の評価には使わない。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::*;
+
+/// 数えた人の時間を残す日数（`GET /v2/time-use` の上限の2倍）。
+const KEPT_DAYS: i64 = 2 * deck_api::TIME_USE_MAX_DAYS as i64;
+/// 数えた人の時間を残す件数の上限。
+const KEPT: usize = 2_000;
+/// 残す問いの頭の長さ（文字）。
+const ASK_CHARS: usize = 80;
+
+/// 開いている判断待ちを見た時刻。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Seen {
+    first: Timestamp,
+    last: Timestamp,
+}
+
+/// 閉じた判断待ちの、最初に見てから答えるまで。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Counted {
+    attention: AttentionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    track: Option<TrackId>,
+    ask: String,
+    first_seen_at: Timestamp,
+    answered_at: Timestamp,
+}
+
+/// `attention_seen.json` の中身。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SeenFile {
+    #[serde(default)]
+    version: u32,
+    /// 開いている判断待ちを見た時刻。閉じたら数えて消す。
+    #[serde(default)]
+    open: BTreeMap<AttentionId, Seen>,
+    /// 数え終えた判断。答えた時刻の古い順。
+    #[serde(default)]
+    counted: Vec<Counted>,
+}
+
+/// 見た時刻の覚え。持ったままほかのロックを取らない。
+#[derive(Debug, Default)]
+pub(crate) struct AttentionSeenLog {
+    path: Option<PathBuf>,
+    file: SeenFile,
+}
+
+impl AttentionSeenLog {
+    /// `dir`（bot の記憶のフォルダ）の `attention_seen.json` を読む。空のパスなら保存しない。
+    pub(crate) fn open(dir: &Path) -> Self {
+        if dir.as_os_str().is_empty() {
+            return Self::default();
+        }
+        let path = dir.join("attention_seen.json");
+        let file = match fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                SeenFile::default()
+            }),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => SeenFile::default(),
+            Err(error) => {
+                eprintln!("deck-service: {} を読めない: {error}", path.display());
+                SeenFile::default()
+            }
+        };
+        Self {
+            path: Some(path),
+            file,
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let result = serde_json::to_vec_pretty(&self.file)
+            .map_err(io::Error::other)
+            .and_then(|bytes| {
+                if let Some(dir) = path.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                let tmp = path.with_extension("json.tmp");
+                fs::write(&tmp, bytes)?;
+                fs::rename(&tmp, path)
+            });
+        if let Err(error) = result {
+            eprintln!("deck-service: {} に書けない: {error}", path.display());
+        }
+    }
+
+    /// 開いている判断待ちを見たことを覚える。最初の時刻は変えず、最後の時刻を進める。
+    fn mark(&mut self, id: &AttentionId, now: Timestamp) -> Seen {
+        let seen = self
+            .file
+            .open
+            .entry(id.clone())
+            .and_modify(|seen| seen.last = seen.last.max(now))
+            .or_insert(Seen {
+                first: now,
+                last: now,
+            });
+        let seen = *seen;
+        self.save();
+        seen
+    }
+
+    /// 開いている判断待ちを見た時刻（最初、最後）。
+    pub(crate) fn seen(&self, id: &AttentionId) -> Option<(Timestamp, Timestamp)> {
+        self.file.open.get(id).map(|seen| (seen.first, seen.last))
+    }
+}
+
+/// 閉じた判断待ちのうち、人の時間を数えるもの（人が答えた・取り下げた。期限・失効・設定の答えは除く）。
+fn answered_by_person(item: &AttentionItem) -> Option<Timestamp> {
+    (item.status != AttentionStatus::Open && item.resolution.is_none() && item.by_policy.is_none())
+        .then_some(item.resolved_at)
+        .flatten()
+}
+
+/// 問いの頭。
+fn ask_head(ask: &str) -> String {
+    let mut head: String = ask.chars().take(ASK_CHARS).collect();
+    if ask.chars().count() > ASK_CHARS {
+        head.push('…');
+    }
+    head
+}
+
+impl Service {
+    /// `POST /v2/attention/{attention}/seen`：判断待ちを見たことを覚える。閉じた判断待ちには何も残さず
+    /// `open: false` を返す。ない判断待ちは `not_found`。同じ鍵の再送は最初の応答を返す。
+    pub fn mark_attention_seen(
+        &self,
+        id: &AttentionId,
+        request: SeenRequest,
+    ) -> Result<AttentionSeen, ApiError> {
+        let print = Self::fingerprint(AttentionRoute::MarkAttentionSeen, &id.0, &request);
+        let (response, _) = self.once(&request.idempotency_key, print, || {
+            let item = lock(&self.inner).store.attention(id)?;
+            if item.status != AttentionStatus::Open {
+                return Ok((
+                    AttentionSeen {
+                        attention: id.clone(),
+                        open: false,
+                        first_seen_at: None,
+                        last_seen_at: None,
+                    },
+                    Vec::new(),
+                ));
+            }
+            let seen = lock(&self.attention_seen).mark(id, self.clock.now());
+            Ok((
+                AttentionSeen {
+                    attention: id.clone(),
+                    open: true,
+                    first_seen_at: Some(seen.first),
+                    last_seen_at: Some(seen.last),
+                },
+                Vec::new(),
+            ))
+        })?;
+        Ok(response)
+    }
+
+    /// 閉じた判断待ちの見た時刻を、人の時間に数えて消す（定期の処理と、`GET /v2/time-use` の前）。
+    pub fn settle_attention_seen(&self) {
+        let ids: Vec<AttentionId> = lock(&self.attention_seen)
+            .file
+            .open
+            .keys()
+            .cloned()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let read = {
+            let inner = lock(&self.inner);
+            inner.store.state().map(|state| {
+                let items: Vec<(AttentionId, Option<AttentionItem>)> = ids
+                    .iter()
+                    .map(|id| (id.clone(), inner.store.attention(id).ok()))
+                    .collect();
+                (state, items)
+            })
+        };
+        let (state, items) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                eprintln!("deck-service: 見た時刻を数えるための判断待ちを読めない: {error}");
+                return;
+            }
+        };
+        let owners = super::time_use::attention_tracks(&state);
+        let tracks: HashMap<&TrackId, &ProjectId> = state
+            .tracks
+            .iter()
+            .map(|track| (&track.id, &track.project))
+            .collect();
+        let mut log = lock(&self.attention_seen);
+        let mut changed = false;
+        for (id, item) in items {
+            if item
+                .as_ref()
+                .is_some_and(|item| item.status == AttentionStatus::Open)
+            {
+                continue;
+            }
+            let Some(seen) = log.file.open.remove(&id) else {
+                continue;
+            };
+            changed = true;
+            let Some(item) = item else {
+                continue;
+            };
+            let Some(answered_at) = answered_by_person(&item) else {
+                continue;
+            };
+            // 見る前に答えたもの（別の端末で答えたあとに開いたなど）は分からないとする。
+            if answered_at < seen.first {
+                continue;
+            }
+            let track = owners(&item);
+            let project = item
+                .work
+                .as_ref()
+                .map(|work| work.project.clone())
+                .or_else(|| {
+                    track
+                        .as_ref()
+                        .and_then(|t| tracks.get(t).map(|p| (*p).clone()))
+                });
+            log.file.counted.push(Counted {
+                attention: id,
+                project,
+                track,
+                ask: ask_head(&item.ask),
+                first_seen_at: seen.first,
+                answered_at,
+            });
+        }
+        if changed {
+            let now = self.clock.now();
+            let oldest = now.unix_secs() - KEPT_DAYS * 86_400;
+            let counted = &mut log.file.counted;
+            counted.sort_by(|a, b| {
+                a.answered_at
+                    .cmp(&b.answered_at)
+                    .then_with(|| a.attention.cmp(&b.attention))
+            });
+            counted.retain(|row| row.answered_at.unix_secs() >= oldest);
+            if counted.len() > KEPT {
+                let extra = counted.len() - KEPT;
+                counted.drain(..extra);
+            }
+            log.save();
+        }
+    }
+
+    /// 期間 `[since, until)` に答えた判断ごとの人の時間と、見た記録がなくて分からない判断の数
+    /// （`GET /v2/time-use`）。`project` を渡すとその企画の判断だけ。
+    pub(crate) fn decision_times(
+        &self,
+        state: &StoredState,
+        since: Timestamp,
+        until: Timestamp,
+        project: Option<&ProjectId>,
+    ) -> Result<(Vec<DecisionTime>, u32), ApiError> {
+        self.settle_attention_seen();
+        let closed = lock(&self.inner)
+            .store
+            .closed_attention_by_policy(false, super::attention_stats::STATS_CLOSED_LIMIT)?;
+        let in_period = |at: Timestamp| since <= at && at < until;
+        let log = lock(&self.attention_seen);
+        let decisions: Vec<DecisionTime> = log
+            .file
+            .counted
+            .iter()
+            .filter(|row| in_period(row.answered_at))
+            .filter(|row| project.is_none() || row.project.as_ref() == project)
+            .map(|row| DecisionTime {
+                attention: row.attention.clone(),
+                project: row.project.clone(),
+                track: row.track.clone(),
+                ask: row.ask.clone(),
+                first_seen_at: row.first_seen_at,
+                answered_at: row.answered_at,
+                human_secs: row.first_seen_at.secs_until(row.answered_at),
+            })
+            .collect();
+        let owners = super::time_use::attention_tracks(state);
+        let tracks: HashMap<&TrackId, &ProjectId> = state
+            .tracks
+            .iter()
+            .map(|track| (&track.id, &track.project))
+            .collect();
+        let item_project = |item: &AttentionItem| {
+            item.work
+                .as_ref()
+                .map(|work| work.project.clone())
+                .or_else(|| owners(item).and_then(|t| tracks.get(&t).map(|p| (*p).clone())))
+        };
+        let counted: Vec<&AttentionId> =
+            log.file.counted.iter().map(|row| &row.attention).collect();
+        let unknown = closed
+            .iter()
+            .filter(|item| answered_by_person(item).is_some_and(in_period))
+            .filter(|item| project.is_none() || item_project(item).as_ref() == project)
+            .filter(|item| !counted.contains(&&item.id))
+            .count();
+        Ok((decisions, u32::try_from(unknown).unwrap_or(u32::MAX)))
+    }
+
+    /// 開いている判断待ちを最後に見てからの秒数。見ていなければ `None`（知らせ直しの文に使う）。
+    pub(crate) fn seen_secs_ago(&self, id: &AttentionId, now: Timestamp) -> Option<i64> {
+        lock(&self.attention_seen)
+            .seen(id)
+            .map(|(_, last)| last.secs_until(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(secs: i64) -> Timestamp {
+        Timestamp::from_unix_secs(1_800_000_000 + secs).unwrap()
+    }
+
+    #[test]
+    fn mark_keeps_the_first_and_moves_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = AttentionSeenLog::open(dir.path());
+        let id = AttentionId("a".into());
+        log.mark(&id, at(10));
+        log.mark(&id, at(50));
+        // 時計が戻っても最後の時刻は戻さない。
+        log.mark(&id, at(30));
+        assert_eq!(log.seen(&id), Some((at(10), at(50))));
+        let again = AttentionSeenLog::open(dir.path());
+        assert_eq!(again.seen(&id), Some((at(10), at(50))));
+    }
+
+    #[test]
+    fn old_files_and_missing_fields_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("attention_seen.json"), "{}").unwrap();
+        let log = AttentionSeenLog::open(dir.path());
+        assert!(log.file.open.is_empty() && log.file.counted.is_empty());
+    }
+
+    #[test]
+    fn ask_head_cuts_long_asks() {
+        assert_eq!(ask_head("短い"), "短い");
+        let long = "あ".repeat(ASK_CHARS + 5);
+        let head = ask_head(&long);
+        assert_eq!(head.chars().count(), ASK_CHARS + 1);
+        assert!(head.ends_with('…'));
+    }
+}

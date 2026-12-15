@@ -33,6 +33,7 @@ public enum DeckRoute: CaseIterable, Sendable {
     // MARK: - attention
     case answerAttention
     case listResolvedAttention
+    case markAttentionSeen
 
     // MARK: - dot
     case listCoordinators
@@ -177,6 +178,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - attention
         case .answerAttention: return "answer_attention"
         case .listResolvedAttention: return "list_resolved_attention"
+        case .markAttentionSeen: return "mark_attention_seen"
 
         // MARK: - dot
         case .listCoordinators: return "list_coordinators"
@@ -323,6 +325,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - attention
         case .answerAttention: return "POST"
         case .listResolvedAttention: return "GET"
+        case .markAttentionSeen: return "POST"
 
         // MARK: - dot
         case .listCoordinators: return "GET"
@@ -470,6 +473,7 @@ public enum DeckRoute: CaseIterable, Sendable {
         // MARK: - attention
         case .answerAttention: return "/v2/attention/{attention}/answer"
         case .listResolvedAttention: return "/v2/attention/resolved"
+        case .markAttentionSeen: return "/v2/attention/{attention}/seen"
 
         // MARK: - dot
         case .listCoordinators: return "/v2/coordinators"
