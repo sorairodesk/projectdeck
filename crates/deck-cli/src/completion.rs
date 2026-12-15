@@ -88,6 +88,10 @@ const COMMANDS: &[Command] = &[
                 options: &["--utc-offset", "--json", "--server"],
             },
             Action {
+                name: "calibration",
+                options: &["--weeks", "--project", "--json", "--server"],
+            },
+            Action {
                 name: "limits",
                 options: &[
                     "--project",
@@ -161,6 +165,24 @@ const COMMANDS: &[Command] = &[
             Action {
                 name: "show",
                 options: &["--id", "--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
+        name: "gateway-reads",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "allow",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "deny",
+                options: &["--json", "--server"],
             },
         ],
         options: &[],

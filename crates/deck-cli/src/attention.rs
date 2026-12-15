@@ -21,6 +21,10 @@ deck-cli attention stats [--utc-offset <+09:00 の形>] [--json] [--server <URL>
     注意の予算（開いている数・いちばん古い待ち・今日答えた数）と、材料不足の割合を出す。
     「今日」は --utc-offset の時間帯の0時から（省けば手元の時間帯）。--json は集計の JSON をそのまま出す。
 
+deck-cli attention calibration [--weeks <週の数>] [--project <企画のID>] [--json] [--server <URL>]
+    判断の答え合わせ（採用・見送りが当たっていたか）を、直近の週ごと（既定は4週、1〜104）と企画ごとに数える。
+    的中率は採用して答えたうちの当たり、取りこぼし率は見送って答えたうちの外れ。--json は API の型をそのまま出す。
+
 deck-cli attention answer --id <判断待ちの ID> <答え> [--key <再送の鍵>] [--json] [--server <URL>]
     答えは次のどれか1つ。
     --choice <番号>[,<番号>...]  選択肢を選ぶ（番号は一覧の 1 から。複数は選べる判断待ちだけ）
@@ -83,6 +87,7 @@ pub enum AttentionCommand {
     Answer(AnswerCommand),
     Limits(crate::AttentionLimitsCommand),
     SetLimit(crate::SetAttentionLimitCommand),
+    Calibration(crate::CalibrationCommand),
 }
 
 pub fn parse_attention(
@@ -140,6 +145,9 @@ pub fn parse_attention(
             }))
         }
         "limits" => crate::attention_limits::parse_limits(&rest, json, server, now_key, &usage),
+        "calibration" => {
+            crate::attention_calibration::parse_calibration(&rest, json, server, &usage)
+        }
         "answer" => {
             let (mut id, mut key, mut edits) = (None, None, None);
             let mut answers: Vec<(String, String)> = Vec::new();

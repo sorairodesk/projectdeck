@@ -7,8 +7,8 @@
 use std::collections::HashMap;
 
 use deck_api::{
-    ClaudeUsage, ClaudeUsageBlock, ClaudeUsageBreakdown, ClaudeUsageShare, ClaudeUsageShareKind,
-    ProjectId, Timestamp, TrackId,
+    ClaudeAccountUsage, ClaudeUsage, ClaudeUsageBlock, ClaudeUsageBreakdown, ClaudeUsageShare,
+    ClaudeUsageShareKind, ProjectId, Timestamp, TrackId,
 };
 
 /// 見込みが目安のこの百分率以上なら、注意の色にする。
@@ -107,6 +107,52 @@ pub fn usage_panel(usage: &ClaudeUsage, now: Timestamp, offset_secs: i64) -> Usa
         idle,
         finished,
     }
+}
+
+/// アカウントごとの行（#646）。終わったブロックの表と同じ形で、1列目にアカウントといまのブロック、
+/// 4列目に終わりの見込みを入れる。枠はアカウントごとに別なので、合計の行は作らない。
+pub fn account_rows(accounts: &[ClaudeAccountUsage], offset_secs: i64) -> Vec<FinishedRow> {
+    accounts
+        .iter()
+        .map(|account| {
+            let name = account.account.as_deref().unwrap_or("既定のログイン");
+            let (window, total, cost, ahead) = match &account.current {
+                _ if account.no_records => (
+                    "この PC では使っていない".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                ),
+                Some(block) => (
+                    window(block, offset_secs),
+                    tokens(block.tokens.total()),
+                    cost_with_unpriced(block.cost_micro_usd, block.unpriced_requests),
+                    match (block.projected_tokens, block.projected_cost_micro_usd) {
+                        (Some(t), Some(c)) => format!("{}（{}）", tokens(t), usd(c)),
+                        (Some(t), None) => tokens(t),
+                        _ => "—".to_owned(),
+                    },
+                ),
+                None => (
+                    match account.last_used_at {
+                        Some(last) => format!("最後は {}", date_time(last, offset_secs)),
+                        None => "直近の3日は使っていない".to_owned(),
+                    },
+                    "—".to_owned(),
+                    "—".to_owned(),
+                    "—".to_owned(),
+                ),
+            };
+            FinishedRow {
+                key: name.to_owned(),
+                window: format!("{name}・{window}"),
+                total,
+                cost,
+                requests: ahead,
+                largest: false,
+            }
+        })
+        .collect()
 }
 
 fn current_block(
@@ -544,6 +590,68 @@ mod tests {
     }
 
     const JST: i64 = 9 * 3600;
+
+    #[test]
+    fn lists_each_account_on_its_own_row() {
+        let mut now = block(
+            "2026-12-14T05:00:00Z",
+            "2026-12-14T10:00:00Z",
+            "2026-12-14T06:10:00Z",
+            1_190_000,
+        );
+        now.projected_tokens = Some(9_000_000);
+        now.projected_cost_micro_usd = Some(9_870_000);
+        now.cost_micro_usd = 1_230_000;
+        now.unpriced_requests = 2;
+        let accounts = vec![
+            ClaudeAccountUsage {
+                account: None,
+                no_records: false,
+                current: Some(now),
+                largest_finished_tokens: Some(30_000_000),
+                last_used_at: Some(at("2026-12-14T06:10:00Z")),
+            },
+            ClaudeAccountUsage {
+                account: Some("lab".into()),
+                no_records: false,
+                current: None,
+                largest_finished_tokens: Some(12_400_000),
+                last_used_at: Some(at("2026-12-14T00:05:00Z")),
+            },
+            ClaudeAccountUsage {
+                account: Some("work".into()),
+                no_records: true,
+                current: None,
+                largest_finished_tokens: None,
+                last_used_at: None,
+            },
+        ];
+        let rows = account_rows(&accounts, JST);
+        let cells: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.key.as_str(),
+                    r.window.as_str(),
+                    r.total.as_str(),
+                    r.cost.as_str(),
+                    r.requests.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0].0, "既定のログイン");
+        assert!(cells[0].1.starts_with("既定のログイン・"), "{}", cells[0].1);
+        assert_eq!(cells[0].2, "120万");
+        assert_eq!(cells[0].3, "$1.23（単価不明 2回）");
+        assert_eq!(cells[0].4, "900万（$9.87）");
+        assert_eq!(cells[1], ("lab", "lab・最後は 12/14 9:05", "—", "—", "—"));
+        assert_eq!(
+            cells[2],
+            ("work", "work・この PC では使っていない", "—", "—", "—")
+        );
+        assert!(rows.iter().all(|r| !r.largest));
+    }
 
     #[test]
     fn formats_token_counts() {

@@ -1,0 +1,112 @@
+{
+  "by_project": [
+    {
+      "project": "basketstar",
+      "tally": {
+        "adopted": {
+          "asked": 1,
+          "hits": 1,
+          "misses": 0,
+          "open": 0,
+          "unanswered": 0
+        },
+        "adopted_hit_percent": 100,
+        "declined": {
+          "asked": 0,
+          "hits": 0,
+          "misses": 0,
+          "open": 0,
+          "unanswered": 0
+        }
+      }
+    },
+    {
+      "project": "project-deck",
+      "tally": {
+        "adopted": {
+          "asked": 4,
+          "hits": 2,
+          "misses": 1,
+          "open": 0,
+          "unanswered": 1
+        },
+        "adopted_hit_percent": 66,
+        "declined": {
+          "asked": 3,
+          "hits": 1,
+          "misses": 2,
+          "open": 0,
+          "unanswered": 0
+        },
+        "declined_miss_percent": 66
+      }
+    }
+  ],
+  "by_week": [
+    {
+      "since": "2026-11-30T03:00:00Z",
+      "tally": {
+        "adopted": {
+          "asked": 2,
+          "hits": 1,
+          "misses": 0,
+          "open": 0,
+          "unanswered": 1
+        },
+        "adopted_hit_percent": 100,
+        "declined": {
+          "asked": 1,
+          "hits": 0,
+          "misses": 1,
+          "open": 0,
+          "unanswered": 0
+        },
+        "declined_miss_percent": 100
+      },
+      "until": "2026-12-07T03:00:00Z"
+    },
+    {
+      "since": "2026-12-07T03:00:00Z",
+      "tally": {
+        "adopted": {
+          "asked": 3,
+          "hits": 2,
+          "misses": 1,
+          "open": 0,
+          "unanswered": 0
+        },
+        "adopted_hit_percent": 66,
+        "declined": {
+          "asked": 2,
+          "hits": 1,
+          "misses": 1,
+          "open": 0,
+          "unanswered": 0
+        },
+        "declined_miss_percent": 50
+      },
+      "until": "2026-12-14T03:00:00Z"
+    }
+  ],
+  "since": "2026-11-30T03:00:00Z",
+  "total": {
+    "adopted": {
+      "asked": 5,
+      "hits": 3,
+      "misses": 1,
+      "open": 0,
+      "unanswered": 1
+    },
+    "adopted_hit_percent": 75,
+    "declined": {
+      "asked": 3,
+      "hits": 1,
+      "misses": 2,
+      "open": 0,
+      "unanswered": 0
+    },
+    "declined_miss_percent": 66
+  },
+  "until": "2026-12-14T03:00:00Z",
+  "weeks": 2
+}

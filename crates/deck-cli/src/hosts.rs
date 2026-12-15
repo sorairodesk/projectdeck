@@ -9,8 +9,8 @@
 //! 読むだけの口で、ホストの割り当てを変える操作（`SetProjectHosts` など）は画面に任せる。
 
 use deck_api::{
-    ClaudeUsage, DeviceRoute, HostCapacity, HostCapacityList, HostJob, HostJobKind, HostStatus,
-    RunnerState, SessionState,
+    ClaudeAccountUsage, ClaudeUsage, ClaudeUsageBlock, DeviceRoute, HostCapacity, HostCapacityList,
+    HostJob, HostJobKind, HostStatus, RunnerState, SessionState,
 };
 
 use crate::board::endpoint;
@@ -258,18 +258,71 @@ fn dollars(micro: i64) -> String {
 }
 
 fn usage_lines(usage: &ClaudeUsage, offset_secs: i32) -> Vec<String> {
-    let Some(block) = &usage.current else {
-        return vec!["Claude の利用枠：直近の5時間は使っていない".into()];
+    block_lines(
+        "Claude の利用枠",
+        usage.current.as_ref(),
+        usage.largest_finished_tokens,
+        offset_secs,
+        BlockText {
+            idle: "直近の5時間は使っていない",
+            projected_cost: false,
+        },
+    )
+}
+
+/// アカウントごとの利用枠の行（#646）。枠はアカウントごとに別なので、1つずつ出す。
+fn account_lines(account: &ClaudeAccountUsage, offset_secs: i32) -> Vec<String> {
+    let name = account.account.as_deref().unwrap_or("既定のログイン");
+    let head = format!("Claude の利用枠（{name}）");
+    if account.no_records {
+        return vec![format!("{head}：この PC では使っていない")];
+    }
+    let mut lines = block_lines(
+        &head,
+        account.current.as_ref(),
+        account.largest_finished_tokens,
+        offset_secs,
+        BlockText {
+            idle: "いまのブロックはない",
+            projected_cost: true,
+        },
+    );
+    if account.current.is_none()
+        && let Some(last) = account.last_used_at
+    {
+        lines[0].push_str(&format!("（最後は {}）", short(last, offset_secs)));
+    }
+    lines
+}
+
+/// 利用枠の行の言い方。アカウントを書いていないときの行は、今までの言い方のまま（見込みの金額を足さない）。
+struct BlockText {
+    /// いまのブロックがないときの言い方。
+    idle: &'static str,
+    /// 終わりまでの見込みに、金額の目安を添えるか。
+    projected_cost: bool,
+}
+
+fn block_lines(
+    head: &str,
+    current: Option<&ClaudeUsageBlock>,
+    largest: Option<i64>,
+    offset_secs: i32,
+    text: BlockText,
+) -> Vec<String> {
+    let Some(block) = current else {
+        return vec![format!("{head}：{}", text.idle)];
     };
+    let show_cost = text.projected_cost;
     let mut text = format!(
-        "Claude の利用枠：{} 〜 {} のブロックで {}（{} 回、目安 {}）",
+        "{head}：{} 〜 {} のブロックで {}（{} 回、目安 {}）",
         short(block.started_at, offset_secs),
         short(block.ends_at, offset_secs),
         tokens(block.tokens.total()),
         block.requests,
         dollars(block.cost_micro_usd)
     );
-    if let Some(largest) = usage.largest_finished_tokens {
+    if let Some(largest) = largest {
         text.push_str(&format!(
             "。これまでで最も多いブロックは {}",
             tokens(largest)
@@ -277,7 +330,15 @@ fn usage_lines(usage: &ClaudeUsage, offset_secs: i32) -> Vec<String> {
     }
     let mut lines = vec![text];
     if let Some(projected) = block.projected_tokens {
-        lines.push(format!("  今の速さなら終わりまでに {}", tokens(projected)));
+        let cost = block
+            .projected_cost_micro_usd
+            .filter(|_| show_cost)
+            .map(|micro| format!("（目安 {}）", dollars(micro)))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  今の速さなら終わりまでに {}{cost}",
+            tokens(projected)
+        ));
     }
     lines
 }
@@ -361,8 +422,14 @@ pub fn host_status_lines(status: &HostStatus, jobs: usize, offset_secs: i32) -> 
             status.jobs.len() - jobs
         ));
     }
-    if let Some(usage) = &status.claude_usage {
-        lines.extend(usage_lines(usage, offset_secs));
+    if status.claude_accounts.is_empty() {
+        if let Some(usage) = &status.claude_usage {
+            lines.extend(usage_lines(usage, offset_secs));
+        }
+    } else {
+        for account in &status.claude_accounts {
+            lines.extend(account_lines(account, offset_secs));
+        }
     }
     if let Some(note) = &status.note {
         lines.push(format!("測れなかったもの：{note}"));
@@ -373,8 +440,8 @@ pub fn host_status_lines(status: &HostStatus, jobs: usize, offset_secs: i32) -> 
 #[cfg(test)]
 mod tests {
     use deck_api::{
-        ClaudeTokens, ClaudeUsageBlock, CpuStatus, DiskStatus, HostCpuLoad, HostDiskFree, HostId,
-        MemoryStatus, ProjectHostPool, ProjectId, Timestamp,
+        ClaudeTokens, CpuStatus, DiskStatus, HostCpuLoad, HostDiskFree, HostId, MemoryStatus,
+        ProjectHostPool, ProjectId, Timestamp,
     };
 
     use super::*;
@@ -553,7 +620,8 @@ mod tests {
                     tokens_per_minute: None,
                     projected_tokens: Some(9_000_000),
                     cost_micro_usd: 1_234_567,
-                    projected_cost_micro_usd: None,
+                    // アカウントを書いていなければ、見込みの金額は今までどおり出さない。
+                    projected_cost_micro_usd: Some(9_870_000),
                     unpriced_requests: 0,
                     breakdown: None,
                 }),
@@ -561,6 +629,7 @@ mod tests {
                 largest_finished_tokens: Some(30_000_000),
                 range: Default::default(),
             }),
+            claude_accounts: Vec::new(),
         };
         assert_eq!(
             host_status_lines(&status, 2, JST),
@@ -581,6 +650,43 @@ mod tests {
         assert_eq!(
             job_line(&job("B", 0, Some(SessionState::Queued))),
             "  - セッション B  順番待ち"
+        );
+
+        // アカウントを書いていれば、利用枠はアカウントごとに分けて出す（#646）。
+        let mut status = status;
+        let current = status.claude_usage.as_ref().unwrap().current.clone();
+        status.claude_accounts = vec![
+            ClaudeAccountUsage {
+                account: None,
+                no_records: false,
+                current,
+                largest_finished_tokens: Some(30_000_000),
+                last_used_at: Some(jst(14, 29)),
+            },
+            ClaudeAccountUsage {
+                account: Some("lab".into()),
+                no_records: false,
+                current: None,
+                largest_finished_tokens: None,
+                last_used_at: Some(jst(9, 5)),
+            },
+            ClaudeAccountUsage {
+                account: Some("work".into()),
+                no_records: true,
+                current: None,
+                largest_finished_tokens: None,
+                last_used_at: None,
+            },
+        ];
+        let lines = host_status_lines(&status, 2, JST);
+        assert_eq!(
+            lines[lines.len() - 4..],
+            [
+                "Claude の利用枠（既定のログイン）：12/14 14:00 〜 12/14 19:00 のブロックで 1.2M（42 回、目安 $1.23）。これまでで最も多いブロックは 30.0M",
+                "  今の速さなら終わりまでに 9.0M（目安 $9.87）",
+                "Claude の利用枠（lab）：いまのブロックはない（最後は 12/14 09:05）",
+                "Claude の利用枠（work）：この PC では使っていない",
+            ]
         );
     }
 }

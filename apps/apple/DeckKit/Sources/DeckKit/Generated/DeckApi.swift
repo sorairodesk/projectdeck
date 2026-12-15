@@ -1330,6 +1330,24 @@ public struct AttentionResolved: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
+/// 判断待ちを見た時刻の覚え（`POST /v2/attention/{attention}/seen` の応答）。
+public struct AttentionSeen: Codable, Sendable, Equatable, Hashable {
+	public let attention: AttentionId
+	/// 今も開いているか。閉じた判断待ちに送られた見た印は残さない（`false`、時刻は省く）。
+	public let open: Bool
+	/// 最初に見た時刻。
+	public let first_seen_at: Date?
+	/// 最後に見た時刻。
+	public let last_seen_at: Date?
+
+	public init(attention: AttentionId, open: Bool, first_seen_at: Date?, last_seen_at: Date?) {
+		self.attention = attention
+		self.open = open
+		self.first_seen_at = first_seen_at
+		self.last_seen_at = last_seen_at
+	}
+}
+
 /// リスクの段階ごとの集計。
 public struct RiskTierStats: Codable, Sendable, Equatable, Hashable {
 	public let tier: RiskTier
@@ -1531,6 +1549,114 @@ public struct BlockBody: Codable, Sendable, Equatable, Hashable {
 		self.block_id = block_id
 		self.media_type = media_type
 		self.text = text
+	}
+}
+
+/// 件数。`asked` は `hits`・`misses`・`unanswered`・`open` の合計。
+public struct CalibrationCounts: Codable, Sendable, Equatable, Hashable {
+	/// 聞いた数。
+	public let asked: UInt32
+	/// 当たり。
+	public let hits: UInt32
+	/// 外れ（「どれも当たりではなかった」を含む）。
+	public let misses: UInt32
+	/// 答えなし（期限で取り下げた、など）。
+	public let unanswered: UInt32
+	/// まだ答えを待っている。
+	public let open: UInt32
+
+	public init(asked: UInt32, hits: UInt32, misses: UInt32, unanswered: UInt32, open: UInt32) {
+		self.asked = asked
+		self.hits = hits
+		self.misses = misses
+		self.unanswered = unanswered
+		self.open = open
+	}
+}
+
+/// 採用と見送りの集計と、その率。
+public struct CalibrationTally: Codable, Sendable, Equatable, Hashable {
+	/// 採用して終えた Track。
+	public let adopted: CalibrationCounts
+	/// 見送った Idea。
+	public let declined: CalibrationCounts
+	/// 的中率：採用して良かった割合（%、切り捨て）。採用で答えたものがなければ省く。
+	public let adopted_hit_percent: UInt32?
+	/// 取りこぼし率：見送って良くなかった割合（%、切り捨て）。見送りで答えたものがなければ省く。
+	public let declined_miss_percent: UInt32?
+
+	public init(adopted: CalibrationCounts, declined: CalibrationCounts, adopted_hit_percent: UInt32?, declined_miss_percent: UInt32?) {
+		self.adopted = adopted
+		self.declined = declined
+		self.adopted_hit_percent = adopted_hit_percent
+		self.declined_miss_percent = declined_miss_percent
+	}
+}
+
+/// 1つの企画の集計。
+public struct CalibrationProject: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	public let tally: CalibrationTally
+
+	public init(project: ProjectId, tally: CalibrationTally) {
+		self.project = project
+		self.tally = tally
+	}
+}
+
+/// 1週の集計。
+public struct CalibrationWeek: Codable, Sendable, Equatable, Hashable {
+	/// 週の始まり（含む）。
+	public let since: Date
+	/// 週の終わり（含まない。最後の週だけは `until` ちょうどを含む）。
+	public let until: Date
+	public let tally: CalibrationTally
+
+	public init(since: Date, until: Date, tally: CalibrationTally) {
+		self.since = since
+		self.until = until
+		self.tally = tally
+	}
+}
+
+/// 答え合わせの集計（`GET /v2/calibration-stats` の応答）。
+public struct CalibrationStats: Codable, Sendable, Equatable, Hashable {
+	/// 数えた週の数。
+	public let weeks: UInt32
+	/// 数えた期間の始まり（含む）。
+	public let since: Date
+	/// 数えた期間の終わり（数えた時刻。ちょうどこの時刻に開いた回は含む）。
+	public let until: Date
+	/// 絞り込んだ企画。
+	public let project: ProjectId?
+	/// 期間の全部。
+	public let total: CalibrationTally
+	/// 週ごと（古い順、`weeks` 件）。聞いたものがない週も入る。
+	public let by_week: [CalibrationWeek]
+	/// 企画ごと（企画の名前の順）。聞いたもののある企画だけ。
+	public let by_project: [CalibrationProject]
+
+	public init(weeks: UInt32, since: Date, until: Date, project: ProjectId?, total: CalibrationTally, by_week: [CalibrationWeek], by_project: [CalibrationProject]) {
+		self.weeks = weeks
+		self.since = since
+		self.until = until
+		self.project = project
+		self.total = total
+		self.by_week = by_week
+		self.by_project = by_project
+	}
+}
+
+/// 答え合わせの集計の絞り込み（`GET /v2/calibration-stats` のクエリ）。
+public struct CalibrationStatsQuery: Codable, Sendable, Equatable, Hashable {
+	/// 数える週の数（1〜[`CALIBRATION_STATS_MAX_WEEKS`]）。省けば [`CALIBRATION_STATS_DEFAULT_WEEKS`]。
+	public let weeks: UInt32?
+	/// この企画の判断だけ。
+	public let project: ProjectId?
+
+	public init(weeks: UInt32?, project: ProjectId?) {
+		self.weeks = weeks
+		self.project = project
 	}
 }
 
@@ -1863,44 +1989,6 @@ public struct ChoiceAnswer: Codable, Sendable, Equatable, Hashable {
 	}
 }
 
-/// 企画のアカウントをどこで決めたか。
-public enum ClaudeAccountSource: String, Codable, Sendable, Equatable, Hashable {
-	/// 画面か API で選んだ。
-	case screen
-	/// `claude-accounts.json` の `projects` に書いた。
-	case file
-}
-
-/// 企画の今のアカウント。
-public struct ProjectClaudeAccount: Codable, Sendable, Equatable, Hashable {
-	public let project: ProjectId
-	/// アカウントの名前。省くと、その端末の既定のログイン（画面で「既定のログイン」を選んだ）。
-	public let account: String?
-	public let source: ClaudeAccountSource
-
-	public init(project: ProjectId, account: String?, source: ClaudeAccountSource) {
-		self.project = project
-		self.account = account
-		self.source = source
-	}
-}
-
-/// 選べるアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、`POST /v2/project-claude-account`
-/// の応答）。フォルダの道のりは返さない。
-public struct ClaudeAccountsResponse: Codable, Sendable, Equatable, Hashable {
-	/// `claude-accounts.json` に書いたアカウントの名前（名前の順）。ファイルがなければ空。
-	public let accounts: [String]
-	/// 企画ごとの今の選択（企画の ID の順）。画面で選んだか、ファイルに書いた企画だけ。ない企画は既定の
-	/// ログインで動く。選んだアカウントが今のファイルになくても残す（その企画の作業は始めずに判断待ち
-	/// にする）。
-	public let selected: [ProjectClaudeAccount]
-
-	public init(accounts: [String], selected: [ProjectClaudeAccount]) {
-		self.accounts = accounts
-		self.selected = selected
-	}
-}
-
 /// トークンの内訳。
 public struct ClaudeTokens: Codable, Sendable, Equatable, Hashable {
 	public let input: Int64
@@ -2028,6 +2116,67 @@ public struct ClaudeUsageBlock: Codable, Sendable, Equatable, Hashable {
 		self.projected_cost_micro_usd = projected_cost_micro_usd
 		self.unpriced_requests = unpriced_requests
 		self.breakdown = breakdown
+	}
+}
+
+/// Claude のアカウント1つの、5時間の利用枠（#646）。
+public struct ClaudeAccountUsage: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前。既定のログイン（`~/.claude`）は省く。
+	public let account: String?
+	/// この PC にそのアカウントの記録の置き場がない（この PC では使っていない）。
+	public let no_records: Bool?
+	/// いまのブロック（金額と見込みを含む。内訳は入れない）。いまのブロックがなければ（始まりから5時間を
+	/// 過ぎたか、最後に使ってから5時間あいたら）省く。
+	public let current: ClaudeUsageBlock?
+	/// そのアカウントの終わったブロックのうち、合計のトークンが最も多かった量。上限の目安。
+	public let largest_finished_tokens: Int64?
+	/// 最後に使った時刻。数えた範囲（直近3日）に使っていなければ省く。
+	public let last_used_at: Date?
+
+	public init(account: String?, no_records: Bool?, current: ClaudeUsageBlock?, largest_finished_tokens: Int64?, last_used_at: Date?) {
+		self.account = account
+		self.no_records = no_records
+		self.current = current
+		self.largest_finished_tokens = largest_finished_tokens
+		self.last_used_at = last_used_at
+	}
+}
+
+/// 企画のアカウントをどこで決めたか。
+public enum ClaudeAccountSource: String, Codable, Sendable, Equatable, Hashable {
+	/// 画面か API で選んだ。
+	case screen
+	/// `claude-accounts.json` の `projects` に書いた。
+	case file
+}
+
+/// 企画の今のアカウント。
+public struct ProjectClaudeAccount: Codable, Sendable, Equatable, Hashable {
+	public let project: ProjectId
+	/// アカウントの名前。省くと、その端末の既定のログイン（画面で「既定のログイン」を選んだ）。
+	public let account: String?
+	public let source: ClaudeAccountSource
+
+	public init(project: ProjectId, account: String?, source: ClaudeAccountSource) {
+		self.project = project
+		self.account = account
+		self.source = source
+	}
+}
+
+/// 選べるアカウントと、企画ごとの今の選択（`GET /v2/claude-accounts`、`POST /v2/project-claude-account`
+/// の応答）。フォルダの道のりは返さない。
+public struct ClaudeAccountsResponse: Codable, Sendable, Equatable, Hashable {
+	/// `claude-accounts.json` に書いたアカウントの名前（名前の順）。ファイルがなければ空。
+	public let accounts: [String]
+	/// 企画ごとの今の選択（企画の ID の順）。画面で選んだか、ファイルに書いた企画だけ。ない企画は既定の
+	/// ログインで動く。選んだアカウントが今のファイルになくても残す（その企画の作業は始めずに判断待ち
+	/// にする）。
+	public let selected: [ProjectClaudeAccount]
+
+	public init(accounts: [String], selected: [ProjectClaudeAccount]) {
+		self.accounts = accounts
+		self.selected = selected
 	}
 }
 
@@ -4096,8 +4245,12 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 	public let note: String?
 	/// Claude の5時間の利用枠のうち、この PC で使った量。Claude Code の記録の置き場がなければ省く。
 	public let claude_usage: ClaudeUsage?
+	/// Claude の5時間の利用枠を、アカウントごとに分けたもの（#646、docs/claude-accounts.md）。最初が既定の
+	/// ログインで、そのあとが `claude-accounts.json` に書いたアカウント（名前の順）。枠はアカウントごとに
+	/// 別なので、合計はしない。アカウントを書いていなければ空（省く）で、`claude_usage` だけを見る。
+	public let claude_accounts: [ClaudeAccountUsage]?
 
-	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?) {
+	public init(generated_at: Date, host: HostId, host_name: String?, cpu: CpuStatus, memory: MemoryStatus, gpus: [GpuStatus], disks: [DiskStatus], jobs: [HostJob], live_processes: UInt32, max_live_processes: UInt32?, note: String?, claude_usage: ClaudeUsage?, claude_accounts: [ClaudeAccountUsage]?) {
 		self.generated_at = generated_at
 		self.host = host
 		self.host_name = host_name
@@ -4110,6 +4263,7 @@ public struct HostStatus: Codable, Sendable, Equatable, Hashable {
 		self.max_live_processes = max_live_processes
 		self.note = note
 		self.claude_usage = claude_usage
+		self.claude_accounts = claude_accounts
 	}
 }
 
@@ -5965,6 +6119,17 @@ public struct SaveVaultDocRequest: Codable, Sendable, Equatable, Hashable {
 		self.path = path
 		self.text = text
 		self.version = version
+	}
+}
+
+/// 判断待ちを見たことを知らせる（`POST /v2/attention/{attention}/seen`）。応答は [`AttentionSeen`]。
+/// 何度送ってもよい。同じ鍵の再送は最初の応答を返す。
+public struct SeenRequest: Codable, Sendable, Equatable, Hashable {
+	/// 再送しても二重に数えないための鍵。
+	public let idempotency_key: IdempotencyKey
+
+	public init(idempotency_key: IdempotencyKey) {
+		self.idempotency_key = idempotency_key
 	}
 }
 

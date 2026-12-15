@@ -6,13 +6,13 @@
 use deck_api::{TIME_USE_MAX_DAYS, TIME_USE_PATH, TimeUseReport, Timestamp, percent_encode};
 
 use crate::http::get_json;
-use crate::weekly::{section, short, time_use_row};
+use crate::weekly::{project_tag, section, short, span, time_use_row};
 use crate::{CliError, Endpoint, args};
 
 pub const TIME_USE_USAGE: &str =
     "deck-cli time-use [--days <日数>] [--project <企画のID>] [--json] [--server <URL>]
     Track ごとに、着手待ち・作業中・Preview・止まり・ほかの判断待ちにいた時間と、開いた判断待ちの数を
-    出す。日数は既定 7、上限 31。仕組みを見直すための数字で、人の評価には使わない。--json は API の型を
+    出す。判断ごとに、最初に見てから答えるまでの人の時間も出す。日数は既定 7、上限 31。仕組みを見直すための数字で、人の評価には使わない。--json は API の型を
     そのまま出す。";
 
 /// `time-use` の内容。
@@ -108,13 +108,36 @@ pub fn time_use_lines(report: &TimeUseReport, offset_secs: i32) -> Vec<String> {
             .map(|row| time_use_row(row, filtered))
             .collect(),
     );
+    section(
+        &mut lines,
+        "判断ごとの人の時間（最初に見てから答えるまで）",
+        report
+            .decisions
+            .iter()
+            .map(|d| {
+                format!(
+                    "{}{}：{}（{}）",
+                    project_tag(d.project.as_ref(), filtered),
+                    d.ask,
+                    span(d.human_secs),
+                    d.attention.0
+                )
+            })
+            .collect(),
+    );
+    if report.decisions_unknown > 0 {
+        lines.push(format!(
+            "  見た記録がなくて分からない判断 {} 件（数えていません）",
+            report.decisions_unknown
+        ));
+    }
     lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use deck_api::{ProjectId, TrackId, WeeklyTimeUse};
+    use deck_api::{AttentionId, DecisionTime, ProjectId, TrackId, WeeklyTimeUse};
 
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|a| a.to_string()).collect()
@@ -162,6 +185,8 @@ mod tests {
                 waiting_secs: 600,
                 attention_opened: 1,
             }],
+            decisions: Vec::new(),
+            decisions_unknown: 0,
         };
         assert_eq!(
             time_use_lines(&report, 0),
@@ -171,6 +196,9 @@ mod tests {
                 "",
                 "■ Track ごと（1）",
                 "  ［deck］一覧を速く：作業中 3時間・ほかの判断待ち 10分・開いた判断待ち 1（t1）",
+                "",
+                "■ 判断ごとの人の時間（最初に見てから答えるまで）（0）",
+                "  なし",
             ]
         );
         let empty = TimeUseReport {
@@ -184,5 +212,34 @@ mod tests {
             "時間の使い方（01/01 00:00〜01/08 00:00・企画 deck）"
         );
         assert_eq!(lines.last().unwrap(), "  なし");
+    }
+
+    #[test]
+    fn lines_show_human_time_per_decision_and_the_unknown_count() {
+        let report = TimeUseReport {
+            since: Timestamp::from_unix_secs(0).unwrap(),
+            until: Timestamp::from_unix_secs(7 * 86_400).unwrap(),
+            project: None,
+            rows: Vec::new(),
+            decisions: vec![DecisionTime {
+                attention: AttentionId("a1".into()),
+                project: Some(ProjectId("deck".into())),
+                track: None,
+                ask: "どちらの案で進めますか".into(),
+                first_seen_at: Timestamp::from_unix_secs(100).unwrap(),
+                answered_at: Timestamp::from_unix_secs(100 + 720).unwrap(),
+                human_secs: 720,
+            }],
+            decisions_unknown: 2,
+        };
+        let lines = time_use_lines(&report, 0);
+        assert_eq!(
+            lines[lines.len() - 3..],
+            [
+                "■ 判断ごとの人の時間（最初に見てから答えるまで）（1）",
+                "  ［deck］どちらの案で進めますか：12分（a1）",
+                "  見た記録がなくて分からない判断 2 件（数えていません）",
+            ]
+        );
     }
 }
