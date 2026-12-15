@@ -21,5 +21,9 @@ pub(super) fn dispatch(
             json(service.answer_attention(&id, body(headers, payload)?)?)
         }
         AttentionRoute::ListResolvedAttention => with_etag(headers, &service.resolved_attention()?),
+        AttentionRoute::MarkAttentionSeen => {
+            let id = AttentionId(param(0));
+            json(service.mark_attention_seen(&id, body(headers, payload)?)?)
+        }
     }
 }
