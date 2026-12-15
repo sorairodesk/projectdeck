@@ -166,6 +166,24 @@ const COMMANDS: &[Command] = &[
         options: &[],
     },
     Command {
+        name: "gateway-reads",
+        actions: &[
+            Action {
+                name: "list",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "allow",
+                options: &["--json", "--server"],
+            },
+            Action {
+                name: "deny",
+                options: &["--json", "--server"],
+            },
+        ],
+        options: &[],
+    },
+    Command {
         name: "review-scores",
         actions: &[],
         options: &["--project", "--days", "--server"],

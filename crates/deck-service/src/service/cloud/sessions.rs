@@ -4,7 +4,8 @@
 //! # list_sessions
 //!
 //! 端末・アカウント・企画・状態・開いている判断待ちの数を返す。会話の中身（発言・最後の発言の先頭）は
-//! 返さない。既定でないアカウントの企画のセッションは、名前も出さない。
+//! 返さない。既定でないアカウントの企画のセッションは、利用者が窓口から読んでよいにしていなければ
+//! 名前も出さない（[`super::reads`]）。
 //!
 //! # read_events
 //!
@@ -20,7 +21,7 @@
 //!
 //! カーソルは `v1-<rev>-<便りの番号>`。中身は決まりではなく、受け取ったものをそのまま返してもらう。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use deck_store::EventsSince;
 
@@ -269,13 +270,51 @@ fn change_name(state: SessionState) -> &'static str {
 struct SessionFacts {
     account: Option<String>,
     projects: Vec<ProjectId>,
-    /// 中身を窓口に出さない（既定でないアカウント）。
+    /// 中身を窓口に出さない（既定でないアカウントで、利用者が読んでよいにしていない）。
     withheld: bool,
+}
+
+/// 窓口に中身を出すかを決める材料：企画ごとの今のアカウントと、利用者が窓口から読んでよいにした企画
+/// （[`super::reads`]）。
+pub(super) struct Visibility {
+    /// 企画ごとの今のアカウント（`None` は既定のログインを選んだ）。書いていない企画は入らない。
+    pub chosen: HashMap<ProjectId, Option<String>>,
+    readable: BTreeSet<ProjectId>,
+}
+
+impl Visibility {
+    /// 企画が既定でないアカウントで動く。
+    fn other_account(&self, project: &ProjectId) -> bool {
+        self.chosen.get(project).is_some_and(Option::is_some)
+    }
+
+    /// 企画の bot が残した便りの本文を伏せるか。送った bot の企画のどれかが既定でないアカウントで、
+    /// 読んでよいにしていなければ伏せる。
+    pub(super) fn mail_withheld(&self, scope: &[ProjectId]) -> bool {
+        scope
+            .iter()
+            .any(|project| self.other_account(project) && !self.readable.contains(project))
+    }
+
+    /// セッションの中身を伏せるか。セッションのアカウントか、つないだ企画のアカウントが既定でなければ
+    /// 伏せる。ただし、つないだ企画がどれも「読んでよい」か、どれも既定のアカウント（セッション自身も
+    /// 既定）なら出す。企画につないでいない既定でないアカウントのセッションは、許す企画がないので伏せる。
+    fn session_withheld(&self, own_account: bool, projects: &[ProjectId]) -> bool {
+        let needs = own_account || projects.iter().any(|p| self.other_account(p));
+        if !needs {
+            return false;
+        }
+        let allowed = !projects.is_empty()
+            && projects.iter().all(|project| {
+                self.readable.contains(project) || (!own_account && !self.other_account(project))
+            });
+        !allowed
+    }
 }
 
 impl Service {
     /// 企画ごとの今のアカウント（画面の選択を先に、なければファイルの対応）。書いていない企画は入らない。
-    fn chosen_accounts(&self) -> HashMap<ProjectId, Option<String>> {
+    pub(super) fn chosen_accounts(&self) -> HashMap<ProjectId, Option<String>> {
         self.claude_accounts()
             .map(|response| {
                 response
@@ -287,14 +326,23 @@ impl Service {
             .unwrap_or_default()
     }
 
+    /// 窓口に中身を出すかを決める材料。
+    pub(super) fn gateway_visibility(&self) -> Visibility {
+        Visibility {
+            chosen: self.chosen_accounts(),
+            readable: self.gateway_readable_projects(),
+        }
+    }
+
     /// セッションのアカウントと企画。アカウントは、起こしたときの記録・観測した記録のフォルダ・今の企画の
     /// 対応の順に決める（作業用でない Deck のセッションは既定のログインで起こす）。中身を出さないのは、
-    /// セッションのアカウントか、つないだ企画の今のアカウントが既定でないとき。
+    /// セッションのアカウントか、つないだ企画の今のアカウントが既定でなく、読んでよいにしていないとき
+    /// （[`Visibility::session_withheld`]）。
     fn session_facts(
         &self,
         session: &AgentSession,
         state: &StoredState,
-        chosen: &HashMap<ProjectId, Option<String>>,
+        seen: &Visibility,
     ) -> SessionFacts {
         let mut projects: Vec<ProjectId> = state
             .bindings
@@ -306,7 +354,7 @@ impl Service {
         projects.dedup();
         let project_account = projects
             .iter()
-            .find_map(|project| chosen.get(project).cloned().flatten());
+            .find_map(|project| seen.chosen.get(project).cloned().flatten());
         let owned = matches!(session.ownership, Ownership::Owned(_));
         let account = if owned {
             match self.recorded_account(&session.id) {
@@ -321,7 +369,7 @@ impl Service {
         } else {
             self.agent_source.account_of(&session.id)
         };
-        let withheld = account.is_some() || project_account.is_some();
+        let withheld = seen.session_withheld(account.is_some(), &projects);
         SessionFacts {
             account,
             projects,
@@ -330,7 +378,8 @@ impl Service {
     }
 
     /// 窓口の守り：セッションの会話を窓口に出してよいか（#646 の決まったこと 2）。既定でないアカウントの
-    /// セッションと、既定でないアカウントの企画につないだセッションは断る。
+    /// セッションと、既定でないアカウントの企画につないだセッションは、利用者がその企画を窓口から読んでよい
+    /// にしていなければ断る（[`Visibility`]）。
     pub(super) fn refuse_withheld_session(&self, session: &SessionId) -> Result<(), ApiError> {
         if self.claude_accounts.get().is_none() {
             return Ok(());
@@ -339,23 +388,30 @@ impl Service {
         let Some(found) = state.sessions.iter().find(|s| &s.id == session) else {
             return Ok(());
         };
-        let chosen = self.chosen_accounts();
-        let facts = self.session_facts(found, &state, &chosen);
+        let seen = self.gateway_visibility();
+        let facts = self.session_facts(found, &state, &seen);
         if !facts.withheld {
             return Ok(());
         }
-        let whose = match (&facts.account, facts.projects.first()) {
+        let hidden = facts.projects.iter().find(|p| seen.other_account(p));
+        let whose = match (&facts.account, hidden) {
             (Some(account), _) => format!("既定でない Claude のアカウント {account} のセッション"),
             (None, Some(project)) => format!(
                 "企画 {} は既定でない Claude のアカウント {} で動く",
                 project.0,
-                chosen.get(project).cloned().flatten().unwrap_or_default()
+                seen.chosen
+                    .get(project)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default()
             ),
             (None, None) => "既定でない Claude のアカウントのセッション".to_owned(),
         };
         Err(api_error(
             ApiErrorKind::Forbidden,
-            format!("{whose}なので、窓口からは会話を読めない。様子は send_to_dot で bot に聞く"),
+            format!(
+                "{whose}なので、窓口からは会話を読めない（利用者が企画を窓口から読んでよいにしたときだけ読める）。様子は send_to_dot で bot に聞く"
+            ),
         ))
     }
 
@@ -385,7 +441,7 @@ impl Service {
             .clamp(1, LIST_MAX);
         let state = lock(&self.inner).store.state()?;
         let hidden = self.hidden_ids(&state);
-        let chosen = self.chosen_accounts();
+        let seen = self.gateway_visibility();
         let mut asks: HashMap<&SessionId, (u32, u32)> = HashMap::new();
         for item in &state.open_attention {
             if let Some(session) = &item.session {
@@ -410,7 +466,7 @@ impl Service {
             if host.is_some_and(|host| host != session.host.0) {
                 continue;
             }
-            let facts = self.session_facts(session, &state, &chosen);
+            let facts = self.session_facts(session, &state, &seen);
             if account.is_some_and(|name| facts.account.as_deref() != Some(name)) {
                 continue;
             }
@@ -451,7 +507,7 @@ impl Service {
         Ok(json!({
             "sessions": sessions,
             "more": more,
-            "note": "最近動いた順。終わったセッション（done・failed）は include_finished か state を指定したときだけ。account が null は端末の既定のログイン。content_withheld のセッションは、既定でない Claude のアカウントなので会話を窓口から読めない（read_session も断る）。状態の変化は read_events で追う。",
+            "note": "最近動いた順。終わったセッション（done・failed）は include_finished か state を指定したときだけ。account が null は端末の既定のログイン。content_withheld のセッションは、既定でない Claude のアカウントで、利用者が企画を窓口から読んでよいにしていないので、会話を窓口から読めない（read_session も断る）。状態の変化は read_events で追う。",
         }))
     }
 
@@ -624,7 +680,7 @@ impl Service {
                     .unwrap_or(from_mail)
             },
         };
-        let chosen = self.chosen_accounts();
+        let seen = self.gateway_visibility();
         let dots: HashMap<String, Vec<ProjectId>> = self
             .coordinators()
             .map(|list| {
@@ -641,7 +697,7 @@ impl Service {
             .map(|item| match item {
                 Item::Change(change) => {
                     let found = sessions.get(&change.session);
-                    let facts = found.map(|s| self.session_facts(s, &state, &chosen));
+                    let facts = found.map(|s| self.session_facts(s, &state, &seen));
                     json!({
                         "eventId": format!("session-{}", change.rev),
                         "name": change_name(change.state),
@@ -659,12 +715,9 @@ impl Service {
                     })
                 }
                 Item::Mail(item) => {
-                    // 既定でないアカウントの企画の bot が残した便りは、本文を出さない。
-                    let withheld = dots.get(&item.dot).is_some_and(|scope| {
-                        scope
-                            .iter()
-                            .any(|project| chosen.get(project).is_some_and(Option::is_some))
-                    });
+                    // 既定でないアカウントの企画の bot が残した便りは、読んでよいにしていなければ本文を出さない。
+                    let scope = dots.get(&item.dot).map(Vec::as_slice).unwrap_or_default();
+                    let withheld = seen.mail_withheld(scope);
                     json!({
                         "eventId": format!("mail-{}", item.id),
                         "name": format!("mail.{}", item.kind),
@@ -673,6 +726,7 @@ impl Service {
                             "id": item.id,
                             "dot": item.dot,
                             "kind": item.kind,
+                            "projects": scope,
                             "issue": item.issue,
                             "text": if withheld { None } else { Some(&item.text) },
                             "content_withheld": withheld,
@@ -715,7 +769,7 @@ fn poll_result(events: Vec<Value>, cursor: Cursor, truncated: bool, more: bool) 
         "truncated": truncated,
         "hasMore": more,
         "nextPollMs": POLL_MS,
-        "note": "古い順。返った cursor を次に渡す（hasMore が true ならすぐ、false なら nextPollMs ほど待って）。cursor を null にすると今から、省くとこの送り手が前に省いて読んだ続きから。truncated が true なら取りこぼしがあるので、list_sessions と read_mailbox で今を確かめる。eventId で重なりを除く。content_withheld のものは既定でない Claude のアカウントなので中身を出さない。",
+        "note": "古い順。返った cursor を次に渡す（hasMore が true ならすぐ、false なら nextPollMs ほど待って）。cursor を null にすると今から、省くとこの送り手が前に省いて読んだ続きから。truncated が true なら取りこぼしがあるので、list_sessions と read_mailbox で今を確かめる。eventId で重なりを除く。content_withheld のものは、既定でない Claude のアカウントで、利用者が企画を窓口から読んでよいにしていないので中身を出さない。",
     })
 }
 
