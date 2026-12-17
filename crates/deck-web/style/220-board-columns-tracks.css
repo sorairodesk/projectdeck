@@ -10,8 +10,9 @@
 .works-center .column-heading.col-done { --tone: var(--idle); }
 .works-center .work-cards { gap: var(--space-4); }
 
-/* 作業のカード（案C）：題、札、bot の今の様子。開く入口と操作は、指を乗せたときだけ出す */
-.works-center .work-card { gap: var(--space-3); padding: var(--space-5); background: var(--surface-panel); border-color: transparent; }
+/* 作業のカード（案C）：題、札、bot の今の様子。開く入口と操作は、指を乗せられる画面では指を
+   乗せたときだけ、指で触る画面では「操作・詳細」のボタンで開いたときだけ出す */
+.works-center .work-card { position: relative; gap: var(--space-3); padding: var(--space-5); background: var(--surface-panel); border-color: transparent; }
 .works-center .work-card:has(.work-body:hover), .works-center .work-card:hover { border-color: var(--line-strong); }
 .works-center .work-body { gap: var(--space-3); }
 .work-title-row { display: flex; align-items: baseline; gap: var(--space-3); min-width: 0; }
@@ -21,14 +22,16 @@
 .work-chips .chip { font-size: var(--text-sm); padding: 0 var(--space-3); }
 .work-status { display: flex; align-items: center; gap: var(--space-3); min-width: 0; font-size: var(--text-sm); color: var(--ink-muted); }
 .work-status .dot { width: var(--size-dot-sm); height: var(--size-dot-sm); }
-/* bot の動きの様子：最後の動きからの経過をいつも出す。動きがない WIP のカードは警告の色の枠と文字、
+/* bot の動きの様子：最後の動きからの経過をいつも出す。動きがない WIP のカードは、bot を止めて
+   いるときは全部が止まるので、黄色の枠と文字では目立ちすぎる。文言で分かるようにし、枠と文字は
+   ふつうの色のままにする（黄色は「判断待ち」の札など、本当に手が必要なものにだけ残す）。
+   止まっていることは「動きがない」の文言で分かり、枠はふつうのカードと同じ透明のままにする。
    観測できていないものは斜体で分ける（警告の色にはしない）。人や順番を待っているもの、終わったものは
    ふつうの色のまま（警告しない） */
 .work-pulse { min-width: 0; font-size: var(--text-note); color: var(--ink-muted); }
 .work-pulse.pulse-unobserved { font-style: italic; }
-.work-pulse.pulse-warn { color: var(--warn); font-weight: var(--weight-strong); }
+.work-pulse.pulse-warn { color: var(--ink-muted); }
 .work-restart { min-width: 0; font-size: var(--text-note); color: var(--ink-muted); overflow-wrap: anywhere; }
-.works-center .work-card.stalled { border-color: var(--warn-line); }
 .work-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
 .work-more { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .works-center .entries { padding-top: var(--space-3); }
@@ -59,26 +62,32 @@
 .works-center .lane-parallel { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
 .works-center .work-status { display: flex; }
 
-/* 指を乗せたとき（とキーボードで中に入ったとき）だけ、入口と操作をカードの下に重ねて出す。カードの
-   大きさは変えず、下のカードの上に重ねる。触れる端末ではいつも出す（カードの下に並ぶ） */
+/* 開く入口と操作は、カードの下に重ねて出す（カードの大きさは変えない）。指を乗せられる画面では
+   指を乗せたとき（とキーボードで中に入ったとき）だけ出し、指で触る画面では「操作・詳細」のボタンで
+   開いたときだけ出す。どちらの場合も、閉じているカードはみな同じ大きさになる */
+.works-center .work-more {
+  position: absolute;
+  top: calc(100% - var(--space-3));
+  left: calc(-1 * var(--border-hair));
+  right: calc(-1 * var(--border-hair));
+  max-height: 60vh;
+  overflow: auto;
+  padding: 0 var(--space-5) var(--space-5);
+  background: var(--surface-panel);
+  border: var(--border-hair) solid var(--line-strong);
+  border-top: 0;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+  box-shadow: var(--shadow-pop);
+}
+.works-center .work-more-toggle { margin-top: var(--space-3); }
 @media (hover: hover) {
-  .works-center .work-card { position: relative; }
-  .works-center .work-card:not(:hover):not(:focus-within) .work-more { display: none; }
-  .works-center .work-card:is(:hover, :focus-within) { z-index: 2; }
-  .works-center .work-more {
-    position: absolute;
-    top: calc(100% - var(--space-3));
-    left: calc(-1 * var(--border-hair));
-    right: calc(-1 * var(--border-hair));
-    max-height: 60vh;
-    overflow: auto;
-    padding: 0 var(--space-5) var(--space-5);
-    background: var(--surface-panel);
-    border: var(--border-hair) solid var(--line-strong);
-    border-top: 0;
-    border-radius: 0 0 var(--radius-card) var(--radius-card);
-    box-shadow: var(--shadow-pop);
-  }
+  .works-center .work-more-toggle { display: none; }
+  .works-center .work-card:not(:hover):not(:focus-within):not(.open) .work-more { display: none; }
+  .works-center .work-card:is(:hover, :focus-within, .open) { z-index: 2; }
+}
+@media (hover: none) {
+  .works-center .work-card:not(.open) .work-more { display: none; }
+  .works-center .work-card.open { z-index: 2; }
 }
 
 
