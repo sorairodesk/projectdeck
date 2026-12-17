@@ -286,9 +286,13 @@ impl Priority {
     }
 
     /// GitHub ラベルの名前（`priority:0`〜`priority:4`）から作る。ほかは `None`。
+    /// 正規形（数字1文字）以外は受け付けない（`priority:01` や `priority:+1` はタグのまま残す）。
     pub fn from_github_label(name: &str) -> Option<Self> {
-        let number = name.strip_prefix("priority:")?.parse::<u8>().ok()?;
-        Self::from_value(number)
+        let rest = name.strip_prefix("priority:")?;
+        if !matches!(rest.as_bytes(), [b'0'..=b'4']) {
+            return None;
+        }
+        Self::from_value(rest.as_bytes()[0] - b'0')
     }
 }
 
@@ -354,6 +358,12 @@ mod priority_tests {
         assert_eq!(Priority::from_github_label("priority:P0"), None);
         assert_eq!(Priority::from_github_label("priority:"), None);
         assert_eq!(Priority::from_github_label("feature"), None);
+        // 正規形（数字1文字）以外は優先度にしない。
+        assert_eq!(Priority::from_github_label("priority:01"), None);
+        assert_eq!(Priority::from_github_label("priority:004"), None);
+        assert_eq!(Priority::from_github_label("priority:+1"), None);
+        assert_eq!(Priority::from_github_label("priority: 1"), None);
+        assert_eq!(Priority::from_github_label("Priority:1"), None);
     }
 }
 
