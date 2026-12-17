@@ -657,7 +657,8 @@ fn TrackCardView(
     // 最後の動きからの経過。文言は画面全体の「今」（1分ごと）で作り直す。
     let minute = minute::current(shared.clock_skew);
     let pulse = pulse.map(|pulse| Memo::new(move |_| pulse.line(column, waiting, minute.get())));
-    let stalled = move || pulse.is_some_and(|line| line.with(|l| l.warn));
+    // 指で触る画面では指を乗せたときの重ねが出ないので、操作の欄は押すボタンで開く。
+    let more_open = RwSignal::new(false);
     let key = id.clone();
     let key_docs = id.clone();
     // 再起動のあと Deck がこの作業をどう扱ったか（#491）。1日以内で、そのあと作業のセッションが
@@ -781,14 +782,25 @@ fn TrackCardView(
         <li>
             <div
                 class=format!("plate work-card {tone}")
-                class:stalled=stalled
                 class:held=held
+                class:open=move || more_open.get()
                 data-ui="work-card"
                 data-ui-key=key
             >
                 {selected.map(|selected| pick_check(id.clone(), selected))}
                 {body}
-                // 開く入口と操作。看板では指を乗せたときだけ、カードの下に重ねて出す（カードの大きさは変えない）。
+                // 指で触る画面では、開く入口と操作は押すボタンで開く（カードの大きさは変えない）。
+                // 指を乗せられる画面では、指を乗せたときだけ重ねて出すのでこのボタンは出さない。
+                <button
+                    type="button"
+                    class="button work-more-toggle"
+                    aria-expanded=move || more_open.get().to_string()
+                    on:click=move |_| more_open.update(|open| *open = !*open)
+                >
+                    {move || if more_open.get() { "操作を閉じる" } else { "操作・詳細" }}
+                </button>
+                // 開く入口と操作。指を乗せられる画面では指を乗せたときだけ、指で触る画面では
+                // 「操作・詳細」のボタンで開いたときだけ、カードの下に重ねて出す（カードの大きさは変えない）。
                 <div class="work-more">
                     <span class="entries">
                         {issue_entry}
