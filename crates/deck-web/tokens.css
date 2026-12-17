@@ -78,9 +78,16 @@
   --radius-chip: 4px;
   --radius-control: 6px;
   --radius-card: 8px;
+  --radius-pill: 999px;
   --radius-frame: 16px;
   --radius-sheet: 16px;
   --radius-round: 50%;
+  /* Track の段階の色（G4 グラデーション）。上面の進捗バーと列見出しの丸にだけ使う */
+  --stage-idea: #7ac98b;
+  --stage-todo: #5fc4b8;
+  --stage-wip: #65a9e8;
+  --stage-preview: #c78cd6;
+  --stage-done: #d8889a;
   --border-hair: 1px;
   --border-plate: 1.5px;
   --border-strong: 2px;
@@ -173,6 +180,12 @@
   --idle: #5f5480;
   --idle-fill: #f4f3f6;
   --neutral-fill: #f4f4f5;
+  /* ライトでは同じ色相の濃い版にする。段階の色は丸とバーにだけ使い、列名の文字は --ink のまま */
+  --stage-idea: #2e7d43;
+  --stage-todo: #17756c;
+  --stage-wip: #1c5fa8;
+  --stage-preview: #7a3d99;
+  --stage-done: #a03a52;
   --hue-bar-l: 0.65;
   --hue-bar-c: 0.075;
   --hue-ink-l: 0.46;
@@ -222,6 +235,11 @@
   --idle: #d6cff0;
   --idle-fill: #151526;
   --neutral-fill: #141416;
+  --stage-idea: #7ac98b;
+  --stage-todo: #5fc4b8;
+  --stage-wip: #65a9e8;
+  --stage-preview: #c78cd6;
+  --stage-done: #d8889a;
   --teal: #78ecd0;
   --orange: #f6c299;
   --hue-bar-l: 0.78;
