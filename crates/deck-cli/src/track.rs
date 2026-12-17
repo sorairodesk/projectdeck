@@ -202,7 +202,7 @@ fn track_line(card: &TrackCard) -> String {
         column_name(track.column)
     )];
     if let Some(priority) = track.priority {
-        parts.push(enum_name(priority));
+        parts.push(priority.label().to_owned());
     }
     parts.push(format!("「{}」", track.title));
     parts.push(card.display.agent.label.clone());
@@ -236,7 +236,7 @@ pub fn track_detail(card: &TrackCard) -> Vec<String> {
         format!("列 {}", column_name(track.column)),
     ];
     if let Some(priority) = track.priority {
-        head.push(format!("優先度 {}", enum_name(priority)));
+        head.push(format!("優先度 {}", priority.label()));
     }
     if let Some(model) = &track.model {
         head.push(format!("モデル {model}"));
@@ -416,7 +416,7 @@ mod tests {
         assert_eq!(
             line,
             &format!(
-                "project-deck tr6a1f0000-0123456789abcdef [in_progress] p1 「{}」 Agent・許可待ち 判断待ち 1 Draft #134（CI 成功）",
+                "project-deck tr6a1f0000-0123456789abcdef [in_progress] 急ぎ 「{}」 Agent・許可待ち 判断待ち 1 Draft #134（CI 成功）",
                 card.track.title
             )
         );

@@ -1182,13 +1182,9 @@ fn agent_badge(
 }
 
 /// 列の中の並び。判断待ちがあるもの、優先度の高い順、更新の新しい順。
+/// 優先度は 0 が最も高く、4 保留が最後。優先度のない Track は 保留のあと。
 fn sort_key(track: &Track, waiting: bool, updated: Timestamp) -> String {
-    let priority = match track.priority {
-        Some(Priority::P1) => 1,
-        Some(Priority::P2) => 2,
-        Some(Priority::P3) => 3,
-        None => 4,
-    };
+    let priority = track.priority.map_or(5, |p| p.value());
     let age = SORT_TIME_MAX - updated.unix_secs().clamp(0, SORT_TIME_MAX);
     format!("{}{priority}{age:012}{}", u8::from(!waiting), track.id)
 }
@@ -1461,6 +1457,33 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(cards[0].moved_at, None, "セッションがなければ省く");
+    }
+
+    #[test]
+    fn sort_key_orders_priority_0_first_held_4_last_and_unassigned_after() {
+        let track = |priority: Option<Priority>| Track {
+            id: TrackId("t".into()),
+            project: ProjectId("p".into()),
+            title: "T".into(),
+            column: Column::Todo,
+            priority,
+            tags: Vec::new(),
+            links: Vec::new(),
+            created_at: at(),
+            updated_at: at(),
+            archived_at: None,
+            after: Vec::new(),
+            auto_start: None,
+            lanes: vec![],
+            model: None,
+        };
+        let key = |priority: Option<Priority>| sort_key(&track(priority), false, at());
+        assert!(key(Some(Priority::P0)) < key(Some(Priority::P1)));
+        assert!(key(Some(Priority::P1)) < key(Some(Priority::P2)));
+        assert!(key(Some(Priority::P2)) < key(Some(Priority::P3)));
+        assert!(key(Some(Priority::P3)) < key(Some(Priority::P4)));
+        // 4 保留は優先度つきの最後で、優先度なしはさらにあと。
+        assert!(key(Some(Priority::P4)) < key(None));
     }
 
     #[test]

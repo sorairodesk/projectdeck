@@ -311,7 +311,7 @@ fn tools() -> Value {
                     "project": { "type": "string", "description": "企画の ID。企画の dot は省ける" },
                     "title": { "type": "string" },
                     "column": column_schema(),
-                    "priority": { "type": "string", "enum": ["p1", "p2", "p3"] },
+                    "priority": { "type": "string", "enum": ["p0", "p1", "p2", "p3", "p4"] },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "タグ。仕事の種類は tags ではなく kind で付ける（kind: のタグも5種類のどれかに限る）" },
                     "links": {
                         "type": "array",

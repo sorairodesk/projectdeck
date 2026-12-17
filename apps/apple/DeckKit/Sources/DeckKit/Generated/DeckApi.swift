@@ -2811,11 +2811,15 @@ public enum Column: String, Codable, Sendable, Equatable, Hashable {
 	case done
 }
 
-/// 優先度（GitHub のタグ `priority:1/2/3`）。
+/// 優先度（GitHub のタグ `priority:0/1/2/3/4`）。値は小さいほど高く、0 が最も高い。
+/// 旧3段階（`P1`/`P2`/`P3`）はそのまま `1`/`2`/`3` に対応し、並び順は変わらない。
+/// シリアライズは `p0`〜`p4` で、保存済みの `p1`/`p2`/`p3` は読み替えなしに読める。
 public enum Priority: String, Codable, Sendable, Equatable, Hashable {
+	case p0
 	case p1
 	case p2
 	case p3
+	case p4
 }
 
 /// Track に入れるもの。

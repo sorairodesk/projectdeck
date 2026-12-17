@@ -665,6 +665,33 @@ mod tests {
     }
 
     #[test]
+    fn waiting_tracks_put_p0_first_p4_before_unlabelled() {
+        // P0・P4・未設定が混在しても、P0 → P2 → P4 → 未設定（古い順）の並びになる。
+        let state = StoredState {
+            tracks: vec![
+                track("p4", Column::Todo, Some(Priority::P4), 1),
+                track("unlabelled-old", Column::Todo, None, 2),
+                track("p0", Column::Todo, Some(Priority::P0), 3),
+                track("p2", Column::Todo, Some(Priority::P2), 4),
+                track("unlabelled-new", Column::Todo, None, 5),
+            ],
+            works: [1, 2, 3, 4, 5]
+                .into_iter()
+                .map(|issue| work(issue, "採用"))
+                .collect(),
+            ..StoredState::default()
+        };
+        let cloud = |_: &TrackId| false;
+        let outside = Outside { cloud: &cloud };
+        let waiting = waiting_tracks(&state, &outside);
+        let ids: Vec<&str> = waiting[&ProjectId("p".into())]
+            .iter()
+            .map(|t| t.id.0.as_str())
+            .collect();
+        assert_eq!(ids, ["p0", "p2", "p4", "unlabelled-old", "unlabelled-new"]);
+    }
+
+    #[test]
     fn the_notice_names_each_track_and_the_rest() {
         let mut a = track("a", Column::Todo, None, 12);
         // Idea の Track にもつないだ Issue（#13）は知らせに載せない（そこから始めると承認待ちになる）。

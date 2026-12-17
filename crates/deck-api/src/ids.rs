@@ -234,16 +234,137 @@ pub enum Column {
     Done,
 }
 
-/// 優先度（GitHub のタグ `priority:1/2/3`）。
+/// 優先度（GitHub のタグ `priority:0/1/2/3/4`）。値は小さいほど高く、0 が最も高い。
+/// 旧3段階（`P1`/`P2`/`P3`）はそのまま `1`/`2`/`3` に対応し、並び順は変わらない。
+/// シリアライズは `p0`〜`p4` で、保存済みの `p1`/`p2`/`p3` は読み替えなしに読める。
 #[typeshare]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Priority {
+    P0,
     P1,
     P2,
     P3,
+    P4,
+}
+
+impl Priority {
+    /// GitHub ラベルや並び順で使う数値（0 が最も高い）。
+    pub fn value(self) -> u8 {
+        match self {
+            Priority::P0 => 0,
+            Priority::P1 => 1,
+            Priority::P2 => 2,
+            Priority::P3 => 3,
+            Priority::P4 => 4,
+        }
+    }
+
+    /// #775 で決めた表示名。
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::P0 => "最優先",
+            Priority::P1 => "急ぎ",
+            Priority::P2 => "普通",
+            Priority::P3 => "後でいい",
+            Priority::P4 => "保留",
+        }
+    }
+
+    /// 数値（0〜4）から作る。範囲外は `None`。
+    pub fn from_value(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Priority::P0),
+            1 => Some(Priority::P1),
+            2 => Some(Priority::P2),
+            3 => Some(Priority::P3),
+            4 => Some(Priority::P4),
+            _ => None,
+        }
+    }
+
+    /// GitHub ラベルの名前（`priority:0`〜`priority:4`）から作る。ほかは `None`。
+    /// 正規形（数字1文字）以外は受け付けない（`priority:01` や `priority:+1` はタグのまま残す）。
+    pub fn from_github_label(name: &str) -> Option<Self> {
+        let rest = name.strip_prefix("priority:")?;
+        if !matches!(rest.as_bytes(), [b'0'..=b'4']) {
+            return None;
+        }
+        Self::from_value(rest.as_bytes()[0] - b'0')
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+
+    #[test]
+    fn five_levels_in_ascending_order() {
+        assert!(Priority::P0 < Priority::P1);
+        assert!(Priority::P1 < Priority::P2);
+        assert!(Priority::P2 < Priority::P3);
+        assert!(Priority::P3 < Priority::P4);
+        assert_eq!(Priority::P0.value(), 0,);
+        assert_eq!(Priority::P4.value(), 4);
+    }
+
+    #[test]
+    fn labels_are_the_names_decided_in_775() {
+        assert_eq!(Priority::P0.label(), "最優先");
+        assert_eq!(Priority::P1.label(), "急ぎ");
+        assert_eq!(Priority::P2.label(), "普通");
+        assert_eq!(Priority::P3.label(), "後でいい");
+        assert_eq!(Priority::P4.label(), "保留");
+    }
+
+    #[test]
+    fn serializes_as_p0_to_p4_and_reads_old_p1_to_p3() {
+        for (priority, text) in [
+            (Priority::P0, "\"p0\""),
+            (Priority::P1, "\"p1\""),
+            (Priority::P2, "\"p2\""),
+            (Priority::P3, "\"p3\""),
+            (Priority::P4, "\"p4\""),
+        ] {
+            assert_eq!(serde_json::to_string(&priority).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Priority>(text).unwrap(), priority);
+        }
+        // 保存済みの旧3段階は読み替えなしに同じ値で読める。
+        assert_eq!(
+            serde_json::from_str::<Priority>("\"p1\"").unwrap(),
+            Priority::P1
+        );
+        assert_eq!(
+            serde_json::from_str::<Priority>("\"p3\"").unwrap(),
+            Priority::P3
+        );
+    }
+
+    #[test]
+    fn github_label_round_trip_and_out_of_range() {
+        for (name, priority) in [
+            ("priority:0", Priority::P0),
+            ("priority:1", Priority::P1),
+            ("priority:2", Priority::P2),
+            ("priority:3", Priority::P3),
+            ("priority:4", Priority::P4),
+        ] {
+            assert_eq!(Priority::from_github_label(name), Some(priority));
+        }
+        assert_eq!(Priority::from_github_label("priority:5"), None);
+        assert_eq!(Priority::from_github_label("priority:9"), None);
+        assert_eq!(Priority::from_github_label("priority:P0"), None);
+        assert_eq!(Priority::from_github_label("priority:"), None);
+        assert_eq!(Priority::from_github_label("feature"), None);
+        // 正規形（数字1文字）以外は優先度にしない。
+        assert_eq!(Priority::from_github_label("priority:01"), None);
+        assert_eq!(Priority::from_github_label("priority:004"), None);
+        assert_eq!(Priority::from_github_label("priority:+1"), None);
+        assert_eq!(Priority::from_github_label("priority: 1"), None);
+        assert_eq!(Priority::from_github_label("Priority:1"), None);
+    }
 }
 
 /// サービスの全体の版番号。画面に出る値が変わるたびに1つ増える（いつ上げるかは `api.rs` の
