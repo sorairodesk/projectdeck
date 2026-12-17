@@ -767,7 +767,7 @@ async fn work_and_pr_states_move_the_track_forward_and_are_written_to_its_thread
         posts,
         [
             "PR #7 を Draft で作った\n列を「WIP」に動かした",
-            "PR #7 を Ready にした\n列を「Review」に動かした",
+            "PR #7 を Ready にした\n列を「Preview」に動かした",
         ]
     );
     assert!(
