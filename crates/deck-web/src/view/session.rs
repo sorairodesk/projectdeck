@@ -330,11 +330,14 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
     let pane = use_context::<PaneScroll>();
     // ページ全体のスクロールで一番下から離れたか。「最新へ」のボタンを出す目印。
     // 欄の中のときは PaneScroll.away を使う（dot 画面の jump-latest と同じ目印）。
-    let page_away = RwSignal::new(false);
-    let page_scroll_listener = window_event_listener(leptos::ev::scroll, move |_| {
-        page_away.try_set(!near_bottom());
-    });
-    on_cleanup(move || page_scroll_listener.remove());
+    // ページ全体のときだけ window のスクロールを聞く。描いた直後の位置でも出るよう、初期値は今の位置で決める。
+    let page_away = RwSignal::new(!near_bottom());
+    if pane.is_none() {
+        let page_scroll_listener = window_event_listener(leptos::ev::scroll, move |_| {
+            page_away.try_set(!near_bottom());
+        });
+        on_cleanup(move || page_scroll_listener.remove());
+    }
     let away = Signal::derive(move || match pane {
         Some(pane) => pane.away.get(),
         None => page_away.get(),
@@ -693,7 +696,7 @@ pub fn SessionPage(shared: Shared, session: SessionId) -> impl IntoView {
                 }}
             </ol>
         </div>
-        <div class="chat-foot">
+        <div class="chat-foot session-foot">
             <Show when=move || away.get()>
                 <button type="button" class="jump-latest" on:click=jump_latest>
                     "最新へ ↓"
