@@ -41,7 +41,7 @@ pub fn WorksPage(shared: Shared, project: ProjectId) -> impl IntoView {
     TimeUseIndex::provide(project.clone());
     let show_icon = Memo::new(move |_| !mode.get().mode.is_saver());
     let show_more = RwSignal::new(false);
-    // スマホ幅で出す列。案C のとおり、開いたときは WIP を出す。
+    // スマホ幅で出す列。開いたときは WIP を出す。
     let picked = RwSignal::new(Column::InProgress);
     // 列の切り替え（タブ）を出す狭い画面か。画面の幅が変わったら合わせる（列の role が変わる）。
     let narrow_now = RwSignal::new(narrow_screen());
@@ -350,8 +350,8 @@ fn WorkColumn(
         });
     }
     // 狭い画面では列を details/summary の折りたたみにし、タップで開く（▶/▼）。開いている列は
-    // `picked`（既定は WIP）で決め、タブの切り替えと左右のスワイプもそのまま動く。広い画面では
-    // 今までどおり section の列を並べる。
+    // `picked`（既定は WIP）で決め、左右のスワイプもそのまま動く。タブの切り替えはスマホ幅では
+    // 出さない。広い画面では今までどおり section の列を並べる。
     let fold = move |ev: leptos::ev::MouseEvent| {
         ev.prevent_default();
         picked.set(column);
@@ -739,7 +739,7 @@ fn TrackCardView(
             {agent}
         </span>
         <span class="work-meta">
-            {tags.first().map(|tag| view! { <span class=cards::tag_class(tag)>{tag.clone()}</span> })}
+            {cards::face_tag(&tags).map(|tag| view! { <span class=cards::tag_class(tag)>{tag.to_owned()}</span> })}
             {priority_chip(priority)}
         </span>
     }

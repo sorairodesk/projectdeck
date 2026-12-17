@@ -504,6 +504,37 @@ pub fn tag_class(name: &str) -> &'static str {
     ["tag tag-0", "tag tag-1", "tag tag-2", "tag tag-3"][sum % 4]
 }
 
+/// カードの面に出す札（1つ）。面には区画（`area:`）を出し、状態管理の札は出さない。
+/// `area:` がなければ、状態管理の札以外の最初の札を出す。どれもなければ `None`。
+pub fn face_tag(tags: &[String]) -> Option<&str> {
+    tags.iter()
+        .find(|tag| tag.starts_with("area:"))
+        .map(String::as_str)
+        .or_else(|| {
+            tags.iter()
+                .find(|tag| !is_state_tag(tag))
+                .map(String::as_str)
+        })
+}
+
+/// 状態管理の札（進捗バーと色で示すので、カードの面には出さない）。
+fn is_state_tag(tag: &str) -> bool {
+    [
+        "design:",
+        "design-review:",
+        "impl:",
+        "impl-review:",
+        "triage:",
+        "user-review:",
+        "needs:",
+        "kanban:",
+        "priority:",
+        "kind:",
+    ]
+    .iter()
+    .any(|prefix| tag.starts_with(prefix))
+}
+
 /// Track の仕事の種類（#247）。bot が Track に付けるタグ `kind:<種類>` の値と、画面に出す名前。
 /// 並びは作業の詳細で選ぶ欄の順。サービスの `run_outcomes::TASK_KINDS` と同じ5つ。
 pub const TRACK_KINDS: [(&str, &str); 5] = [
@@ -2926,6 +2957,40 @@ mod tests {
         // "Rust" のバイトの和は 82+117+115+116=430、430 % 4 = 2。
         assert_eq!(tag_class("Rust"), "tag tag-2");
         assert_eq!(tag_class(""), "tag tag-0");
+    }
+
+    #[test]
+    fn face_tag_prefers_area_and_hides_state_tags() {
+        // 区画が先頭になくても、状態管理の札より区画を出す。
+        assert_eq!(
+            face_tag(&[
+                "design:done".to_owned(),
+                "area:deck-web".to_owned(),
+                "impl:wip".to_owned(),
+            ]),
+            Some("area:deck-web")
+        );
+        // 区画がなければ、状態管理の札以外の最初の札を出す。
+        assert_eq!(
+            face_tag(&["triage:candidate".to_owned(), "Rust".to_owned()]),
+            Some("Rust")
+        );
+        // 状態管理の札だけなら出さない。
+        assert_eq!(
+            face_tag(&[
+                "design:done".to_owned(),
+                "design-review:blocked".to_owned(),
+                "impl:wip".to_owned(),
+                "impl-review:pass".to_owned(),
+                "triage:accepted".to_owned(),
+                "user-review:done".to_owned(),
+                "needs:decision".to_owned(),
+                "kanban:wip".to_owned(),
+                "priority:1".to_owned(),
+            ]),
+            None
+        );
+        assert_eq!(face_tag(&[]), None);
     }
 
     fn coordinator(name: &str, scope: &[&str]) -> Coordinator {
