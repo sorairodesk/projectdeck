@@ -199,14 +199,7 @@ pub fn chip(ui: &mut Ui, text: &str) {
 
 pub fn priority_chip(ui: &mut Ui, priority: Option<Priority>) {
     if let Some(priority) = priority {
-        chip(
-            ui,
-            match priority {
-                Priority::P1 => "P1",
-                Priority::P2 => "P2",
-                Priority::P3 => "P3",
-            },
-        );
+        chip(ui, priority.label());
     }
 }
 

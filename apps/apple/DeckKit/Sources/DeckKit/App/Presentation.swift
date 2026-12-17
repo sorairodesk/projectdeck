@@ -112,9 +112,11 @@ public enum Presentation {
 
     public static func priorityLabel(_ priority: Priority) -> String {
         switch priority {
-        case .p1: return "P1"
-        case .p2: return "P2"
-        case .p3: return "P3"
+        case .p0: return "最優先"
+        case .p1: return "急ぎ"
+        case .p2: return "普通"
+        case .p3: return "後でいい"
+        case .p4: return "保留"
         }
     }
 

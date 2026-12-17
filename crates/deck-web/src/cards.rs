@@ -810,12 +810,9 @@ pub fn model_suggestion_lines(
     lines
 }
 
+/// #775 で決めた表示名（0 最優先〜4 保留）。
 pub fn priority_label(priority: Priority) -> &'static str {
-    match priority {
-        Priority::P1 => "P1",
-        Priority::P2 => "P2",
-        Priority::P3 => "P3",
-    }
+    priority.label()
 }
 
 /// 企画のアイコンの画像の URL（版つき）。アイコンがなければ `None`。
@@ -2957,6 +2954,15 @@ mod tests {
         // "Rust" のバイトの和は 82+117+115+116=430、430 % 4 = 2。
         assert_eq!(tag_class("Rust"), "tag tag-2");
         assert_eq!(tag_class(""), "tag tag-0");
+    }
+
+    #[test]
+    fn priority_label_shows_the_names_decided_in_775() {
+        assert_eq!(priority_label(Priority::P0), "最優先");
+        assert_eq!(priority_label(Priority::P1), "急ぎ");
+        assert_eq!(priority_label(Priority::P2), "普通");
+        assert_eq!(priority_label(Priority::P3), "後でいい");
+        assert_eq!(priority_label(Priority::P4), "保留");
     }
 
     #[test]
