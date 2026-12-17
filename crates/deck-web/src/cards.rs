@@ -320,7 +320,7 @@ pub struct LaneOverlap {
     pub lanes: Vec<String>,
 }
 
-/// 区画が重なる相手が、今ぶつかりうるか。作業中（WIP）と Preview（マージ待ち・Review）だけを数える。
+/// 区画が重なる相手が、今ぶつかりうるか。作業中（WIP）と Preview（マージ待ち）だけを数える。
 /// Todo・Idea どうしはまだ走っておらず、Done は develop に入っている。見つからない Track も数えない。
 fn collides_now(snapshot: &StateSnapshot, track: &deck_api::TrackId) -> bool {
     snapshot.tracks.iter().any(|other| {
@@ -434,13 +434,13 @@ pub struct CardSessions {
     pub restart: Option<RestartHandling>,
 }
 
-/// 列の表示名。In progress は「WIP」、Preview は「Review」と出す（API の値は変えない）。
+/// 列の表示名。In progress は「WIP」と出す（API の値は変えない）。
 pub fn column_label(column: Column) -> &'static str {
     match column {
         Column::Idea => "Idea",
         Column::Todo => "Todo",
         Column::InProgress => "WIP",
-        Column::Preview => "Review",
+        Column::Preview => "Preview",
         Column::Done => "Done",
     }
 }
@@ -464,6 +464,30 @@ pub fn column_class(column: Column) -> &'static str {
         Column::InProgress => "col-wip",
         Column::Preview => "col-preview",
         Column::Done => "col-done",
+    }
+}
+
+/// 列の段階の色を選ぶ CSS のクラスの名前。上面の進捗バーに使う。`col-*` は枠の色（`--tone`）も
+/// 決めるので、カードの面にはこちらの専用の名前を使う。
+pub fn column_stage_class(column: Column) -> &'static str {
+    match column {
+        Column::Idea => "stage-idea",
+        Column::Todo => "stage-todo",
+        Column::InProgress => "stage-wip",
+        Column::Preview => "stage-preview",
+        Column::Done => "stage-done",
+    }
+}
+
+/// 列の進みの割合（0〜100）。上面の進捗バーが左から満たす長さ。段階の位置だけを表し、作業量
+/// ではない（Idea 10・Todo 30・WIP 55・Preview 85・Done 100）。
+pub fn column_progress(column: Column) -> u8 {
+    match column {
+        Column::Idea => 10,
+        Column::Todo => 30,
+        Column::InProgress => 55,
+        Column::Preview => 85,
+        Column::Done => 100,
     }
 }
 
@@ -977,7 +1001,7 @@ pub const ALL_COLUMNS: [Column; 5] = [
     Column::Done,
 ];
 
-/// 下の層の列の並び。案C のとおり Todo・WIP・Review を出し、Idea と Done は `show_more` のときだけ足す。
+/// 下の層の列の並び。案C のとおり Todo・WIP・Preview を出し、Idea と Done は `show_more` のときだけ足す。
 pub fn board_columns(show_more: bool) -> Vec<Column> {
     if show_more {
         ALL_COLUMNS.to_vec()
@@ -2876,8 +2900,15 @@ mod tests {
     #[test]
     fn labels_match_deck_ui() {
         assert_eq!(column_label(Column::InProgress), "WIP");
-        assert_eq!(column_label(Column::Preview), "Review");
+        assert_eq!(column_label(Column::Preview), "Preview");
         assert_eq!(column_class(Column::InProgress), "col-wip");
+        assert_eq!(column_stage_class(Column::Todo), "stage-todo");
+        assert_eq!(column_stage_class(Column::Preview), "stage-preview");
+        assert_eq!(column_progress(Column::Idea), 10);
+        assert_eq!(column_progress(Column::Todo), 30);
+        assert_eq!(column_progress(Column::InProgress), 55);
+        assert_eq!(column_progress(Column::Preview), 85);
+        assert_eq!(column_progress(Column::Done), 100);
         assert_eq!(
             board_columns(false),
             [Column::Todo, Column::InProgress, Column::Preview]

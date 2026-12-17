@@ -27,7 +27,7 @@
   .works-split.bot-open .bot-backdrop { display: block; position: fixed; inset: 0; z-index: 8; background: color-mix(in srgb, var(--surface-sunken) var(--mix-border-soft), transparent); }
 }
 
-/* スマホ幅：左の欄を下のタブにし、看板は1列ずつ（上の切り替えか左右のスワイプで移る） */
+/* スマホ幅：左の欄を下のタブにし、看板の列は details/summary で折りたたみ、タップか左右のスワイプで開く列を移る */
 @media (max-width: 759px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   .deck-nav { display: none; }
@@ -100,17 +100,29 @@
   .works-back { display: inline-flex; align-items: center; justify-content: center; }
   .works-center > .works-head { flex-wrap: wrap; }
   .works-stats { order: 9; flex-basis: 100%; padding-left: calc(var(--size-control) + var(--space-4)); }
-  .col-switch { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: var(--space-2); padding: var(--space-2); background: var(--surface-panel); border-radius: var(--radius-card); }
-  .col-switch-item { min-height: var(--size-control); padding: 0 var(--space-2); font-size: var(--text-sm); color: var(--ink-muted); background: transparent; border: 0; }
-  .col-switch-item.on, .col-switch-item.on:hover:not(:disabled) { color: var(--accent-ink); background: linear-gradient(var(--accent-fill), var(--accent-fill)), var(--surface-control); box-shadow: inset 0 0 0 var(--border-hair) var(--accent-line); }
-  .works-center .board { overflow-x: visible; }
+  .col-switch { display: none; }
+  /* スマホ幅：看板の列をまとめて、列ごとに details/summary で折りたたむ。タップで開く */
+  .works-center .board { grid-template-columns: minmax(0, 1fr); overflow-x: visible; }
   .works-center .column { min-width: 0; }
-  .works-center .column:not(.picked) { display: none; }
-  .works-center .column-heading { display: none; }
+  .works-center details.column { display: flex; flex-direction: column; gap: var(--space-4); }
+  .works-center .column-fold-head { display: block; cursor: pointer; min-height: var(--size-touch); padding: var(--space-2); }
+  /* 標準の三角は隠し、列名のすぐ横に置いた三角だけを出す */
+  .works-center .column-fold-head::marker { content: ""; }
+  .works-center .column-fold-head::-webkit-details-marker { display: none; }
+  .works-center .column-fold-head .column-fold-inner { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
+  .works-center .column-fold-head .column-fold-marker { flex: none; font-size: var(--text-xs); color: var(--ink-subtle); transition: transform 0.15s ease; }
+  .works-center details[open] > .column-fold-head .column-fold-marker { transform: rotate(90deg); }
+  .works-center .column-fold-head .column-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .works-center .column-fold-head .column-count { flex: none; }
   .works-split.bot-open .bot-pane { width: 100vw; }
   .plates { grid-template-columns: minmax(0, 1fr); }
   /* 名前の横に選ぶ欄を置いた入力は、縦に並べて名前を1行で読めるようにする（#366） */
   main label:has(> select) { display: flex; flex-direction: column; align-items: stretch; gap: var(--space-2); }
   main label:has(> select) > select { width: 100%; }
+}
+
+/* 動きを減らす設定では、折りたたみの三角の回転を止める */
+@media (prefers-reduced-motion: reduce) {
+  .works-center .column-fold-head .column-fold-marker { transition: none; }
 }
 

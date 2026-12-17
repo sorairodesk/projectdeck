@@ -63,7 +63,7 @@ pub fn ProjectCardView(card: ProjectCard, show_icon: Memo<bool>) -> impl IntoVie
                 <span class="plate-counts">
                     {count(columns.todo, "Todo", "count-todo")}
                     {count(columns.wip, "WIP", "count-wip")}
-                    {count(columns.review, "Review", "count-review")}
+                    {count(columns.review, "Preview", "count-review")}
                     {count(columns.done, "Done", "count-done")}
                 </span>
                 {progress_bar(columns.progress())}

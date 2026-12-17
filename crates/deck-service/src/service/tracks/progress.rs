@@ -94,7 +94,7 @@ pub(in crate::service) fn column_name(column: Column) -> &'static str {
         Column::Idea => "Idea",
         Column::Todo => "Todo",
         Column::InProgress => "WIP",
-        Column::Preview => "Review",
+        Column::Preview => "Preview",
         Column::Done => "Done",
     }
 }

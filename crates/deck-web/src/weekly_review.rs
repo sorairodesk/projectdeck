@@ -768,7 +768,7 @@ mod tests {
             done,
             [
                 "判断待ち · 答えた",
-                "止まった Track · 動いた（Review）",
+                "止まった Track · 動いた（Preview）",
                 "止まった Track · しまった",
             ]
         );

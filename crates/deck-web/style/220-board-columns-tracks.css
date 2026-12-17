@@ -1,19 +1,36 @@
 /* 看板の列：見出しは名前と件数だけにし、色は案C（Todo は灰、WIP は緑、Review は青） */
 .works-center .board { touch-action: pan-y; }
 .works-center .column-heading { min-height: 0; margin: 0; padding: 0 var(--space-2); border-bottom: 0; }
-.works-center .column-heading .dot { display: none; }
-.works-center .column-name { font-size: var(--text-md); font-weight: var(--weight-strong); }
+.works-center .column-heading .dot { display: inline-block; background: var(--tone); }
+.works-center .column-name { font-size: var(--text-md); font-weight: var(--weight-strong); color: var(--ink); }
 .works-center .column-count { display: inline-grid; place-items: center; min-width: var(--size-badge); height: var(--size-badge); padding: 0 var(--space-3); border-radius: var(--size-badge); font-size: var(--text-xs); background: var(--surface-control); }
-.works-center .column-heading.col-todo { --tone: var(--ink-muted); }
-.works-center .column-heading.col-wip { --tone: var(--ok); }
-.works-center .column-heading.col-preview { --tone: var(--info); }
-.works-center .column-heading.col-done { --tone: var(--idle); }
+.works-center .column-heading.col-idea { --tone: var(--stage-idea); }
+.works-center .column-heading.col-todo { --tone: var(--stage-todo); }
+.works-center .column-heading.col-wip { --tone: var(--stage-wip); }
+.works-center .column-heading.col-preview { --tone: var(--stage-preview); }
+.works-center .column-heading.col-done { --tone: var(--stage-done); }
 .works-center .work-cards { gap: var(--space-4); }
 
 /* 作業のカード（案C）：題、札、bot の今の様子。開く入口と操作は、指を乗せられる画面では指を
    乗せたときだけ、指で触る画面では「操作・詳細」のボタンで開いたときだけ出す */
-.works-center .work-card { position: relative; gap: var(--space-3); padding: var(--space-5); background: var(--surface-panel); border-color: transparent; }
+/* 作業のカード：面は 140px で一定。上は直角・下だけ角丸。上面に 4px の進捗バーを置く。
+   進捗は段階の位置（Idea 10・Todo 30・WIP 55・Preview 85・Done 100）で、残りは薄い色 */
+.works-center .work-card { position: relative; height: 140px; gap: var(--space-3); padding: var(--space-3) var(--space-4) var(--space-4); background: var(--surface-panel); border-color: transparent; border-radius: 0 0 var(--radius-card) var(--radius-card); }
 .works-center .work-card:has(.work-body:hover), .works-center .work-card:hover { border-color: var(--line-strong); }
+.work-progress { position: absolute; left: 0; right: 0; top: 0; height: 4px; }
+.work-progress-fill { display: block; height: 4px; }
+.works-center .work-card.stage-idea .work-progress { background: color-mix(in srgb, var(--stage-idea) 25%, transparent); }
+.works-center .work-card.stage-todo .work-progress { background: color-mix(in srgb, var(--stage-todo) 25%, transparent); }
+.works-center .work-card.stage-wip .work-progress { background: color-mix(in srgb, var(--stage-wip) 25%, transparent); }
+.works-center .work-card.stage-preview .work-progress { background: color-mix(in srgb, var(--stage-preview) 25%, transparent); }
+.works-center .work-card.stage-done .work-progress { background: color-mix(in srgb, var(--stage-done) 25%, transparent); }
+.works-center .work-card.stage-idea .work-progress-fill { background: var(--stage-idea); }
+.works-center .work-card.stage-todo .work-progress-fill { background: var(--stage-todo); }
+.works-center .work-card.stage-wip .work-progress-fill { background: var(--stage-wip); }
+.works-center .work-card.stage-preview .work-progress-fill { background: var(--stage-preview); }
+.works-center .work-card.stage-done .work-progress-fill { background: var(--stage-done); }
+/* 判断待ちはカードの右上に貼り付けるタブ。黄色はここだけに使う */
+.work-wait-badge { position: absolute; top: 0; right: var(--space-4); z-index: 2; padding: var(--space-1) var(--space-3) var(--space-2); border-radius: 0 0 var(--radius-chip) var(--radius-chip); font-size: var(--text-xs); font-weight: var(--weight-strong); color: var(--surface-rail); background: var(--warn); white-space: nowrap; }
 .works-center .work-body { gap: var(--space-3); }
 .work-title-row { display: flex; align-items: baseline; gap: var(--space-3); min-width: 0; }
 .works-center .issue { flex: none; font-weight: var(--weight-strong); color: var(--ink-muted); }
@@ -36,31 +53,18 @@
 .work-more { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
 .works-center .entries { padding-top: var(--space-3); }
 
-/* 看板のカードの大きさは全部同じにする（見比べやすくするため）。中身は題2行・札1行・ほかの行は1行ずつで、
-   はみ出した分は省く。全部は作業の詳細の欄（「重なりと順番」など）と、行に付けた title で見る。
-   高さは文字の大きさの設定に合わせて em で決める（題2行＋札1行＋bot の様子と待ちの行が数行） */
-.works-center .work-body { height: 14em; overflow: hidden; }
-/* 省くときに大事な行が残るよう、並びを決める：題、札、bot の様子、待ち・前・後、区画と重なり、付け札 */
-.works-center .work-title-row { order: 0; }
-.works-center .work-chips { order: 1; }
-.works-center .work-status, .works-center .work-pulse, .works-center .work-restart { order: 2; }
-.works-center .work-body > .work-row, .works-center [data-ui="order-line"] { order: 3; }
-.works-center .lane-row, .works-center [data-ui="lane-overlap"], .works-center .lane-parallel { order: 4; }
-.works-center .work-tags { order: 5; }
-.works-center .work-body > .work-row { min-height: 0; }
-.works-center [data-ui="lane-overlap"] { align-self: flex-start; flex: none; }
-.works-center .work-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
-.works-center .work-chips,
-.works-center .work-tags,
-.works-center .lane-row { flex-wrap: nowrap; overflow: hidden; }
-.works-center .work-chips > *,
-.works-center .lane-row > * { flex: none; }
-.works-center .work-tags, .works-center .work-tags .tags { flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
-.works-center .work-status,
-.works-center .work-pulse,
-.works-center .work-restart,
-.works-center .lane-parallel { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
-.works-center .work-status { display: flex; }
+/* カードの面は 140px で一定。題2行・bot の様子2行まで・付け札1行で、はみ出した分は省く。
+   札や動きの様子などのほかの行は「操作・詳細」の重ね（.work-details）で見る */
+.works-center .work-body { flex: 1 1 auto; min-height: 0; gap: var(--space-2); overflow: hidden; }
+.works-center .work-title-row { margin-top: var(--space-3); }
+.works-center .work-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; font-size: var(--text-sm); }
+.works-center .work-status { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); }
+.works-center .work-meta { margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.works-center .work-meta .tag, .works-center .work-meta .chip { border-radius: var(--radius-pill); font-size: var(--text-xs); padding: var(--space-1) var(--space-3); white-space: nowrap; }
+/* 面から外した行は「操作・詳細」の重ねで出す。札は折り返して全部読めるようにする */
+.work-details { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.work-details .work-chips { flex-wrap: wrap; }
+.work-details .work-tags, .work-details .work-tags .tags { flex-wrap: wrap; white-space: normal; }
 
 /* 開く入口と操作は、カードの下に重ねて出す（カードの大きさは変えない）。指を乗せられる画面では
    指を乗せたとき（とキーボードで中に入ったとき）だけ出し、指で触る画面では「操作・詳細」のボタンで
