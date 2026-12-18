@@ -342,13 +342,13 @@ mod tests {
         }
     }
 
-    /// 区画は14。ルートの件数はここに書かない（ルートを足す PR が区画のファイルだけで済むように）。
+    /// 区画は15。ルートの件数はここに書かない（ルートを足す PR が区画のファイルだけで済むように）。
     #[test]
     fn lane_names_are_unique() {
         let mut lanes = HashSet::new();
         for route in Route::all() {
             lanes.insert(route.lane());
         }
-        assert_eq!(lanes.len(), 14);
+        assert_eq!(lanes.len(), 15);
     }
 }

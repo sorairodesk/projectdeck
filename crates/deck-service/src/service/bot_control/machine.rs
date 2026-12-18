@@ -21,6 +21,7 @@ use super::state::{
 pub(crate) enum RejectKind {
     Conflict,
     Invalid,
+    #[allow(dead_code)]
     Forbidden,
 }
 
@@ -1077,7 +1078,20 @@ mod tests {
             ItemKind::Ledger | ItemKind::PersistentExclusion => item_scope(Some("example/a")),
             _ => repo_all("example/a"),
         };
-        add_item(&mut state, item(kind, scope, 1, "held-1"));
+        if kind == ItemKind::PersistentExclusion {
+            // 永続除外は、項目と被覆する排他が同じ書き込みで保存される（§2.2）。
+            add_persistent_exclusion(
+                &mut state,
+                &ctx(0),
+                Some("example/a"),
+                "held-1",
+                "run 履歴の期限切れ",
+                "bot_pause_persistent_exclusion",
+                1,
+            );
+        } else {
+            add_item(&mut state, item(kind, scope, 1, "held-1"));
+        }
         cancel_pause(
             &mut state,
             &ctx(1),

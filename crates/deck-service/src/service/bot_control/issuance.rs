@@ -33,6 +33,7 @@ pub(crate) struct IssueTarget<'a> {
 
 pub(crate) struct IssueTicket {
     pub operation_id: String,
+    #[allow(dead_code)]
     pub generation: u64,
 }
 
@@ -371,7 +372,7 @@ impl Service {
         }
         let reference = row.operation_id.clone();
         let item_scope = row.scope();
-        let mut ensure_item = |state: &mut BotState, detail: String| {
+        let ensure_item = |state: &mut BotState, detail: String| {
             machine::add_item(
                 state,
                 Item {

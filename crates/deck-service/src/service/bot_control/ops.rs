@@ -21,8 +21,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::ledger::{
-    APPROVAL_TTL_SECS, Approval, ApprovalStatus, Grant, IssuanceRow, IssuanceState,
-    READ_DELEGATION_SCOPE, READ_DELEGATION_TTL_SECS, ReadDelegation,
+    Approval, ApprovalStatus, Grant, IssuanceRow, IssuanceState, READ_DELEGATION_SCOPE,
+    READ_DELEGATION_TTL_SECS, ReadDelegation,
 };
 use super::machine::{self, Audit, CancelInput, Ctx, Finalize, PauseInput, Reject, RejectKind};
 use super::ports::{HandoffPort, HostObserver, UnwiredHandoffPort, UnwiredHostObserver};
@@ -389,6 +389,8 @@ impl Service {
     }
 
     /// `scope` が保護範囲（個別排他）に重なる、または停止中なら、理由つきで断る（Running の書込み用）。
+    // 個別排他の書込み門。各書込み口への配線は未了（報告に記載）。
+    #[allow(dead_code)]
     pub(crate) fn bot_scope_gate(&self, scope: &BotScope) -> Result<(), ApiError> {
         if !self.bot_running() {
             return Err(conflict("bot_pause_fenced", "bot は停止中"));
@@ -517,6 +519,7 @@ impl Service {
     }
 
     /// 状態を書き、要求の記録（冪等）を同じ取引で残して、応答を作る。
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bot_finish(
         &self,
         revision: i64,
@@ -864,6 +867,7 @@ impl Service {
             "evidence_ref": evidence_ref,
             "reference": state.items[at].reference,
         });
+        #[allow(clippy::needless_late_init)]
         let event;
         if resolving {
             let observed = observed.unwrap_or_default();
@@ -1393,6 +1397,7 @@ impl Service {
         let label = actor.label();
         let mut docs: Vec<(BotTable, String, String)> = Vec::new();
         let mut issued: (Option<String>, Option<String>) = (None, None);
+        #[allow(clippy::needless_late_init)]
         let event;
         match command.op {
             BotOperation::IssueApproval => {

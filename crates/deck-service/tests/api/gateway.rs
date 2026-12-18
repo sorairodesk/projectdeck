@@ -91,6 +91,7 @@ async fn agents_talk_to_the_bot_under_their_own_names() {
             "deck_work",
             "list_dots",
             "read_dot",
+            "bot_control_status",
             "send_to_dot",
             "read_session",
             "send_to_session",

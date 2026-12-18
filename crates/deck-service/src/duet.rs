@@ -383,6 +383,7 @@ mod tests {
                 "mcp__deck__list_dots",
                 "mcp__deck__read_dot",
                 "mcp__deck__send_to_dot",
+                "mcp__deck__bot_control_status",
             ]
         );
         let deny = claude["permissions"]["deny"].as_array().unwrap();

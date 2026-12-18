@@ -1,0 +1,54 @@
+{
+  "issued_id": "approval-0001",
+  "status": {
+    "actor": "owner",
+    "cancelled_unconfirmed": false,
+    "checked_at": "2026-12-18T01:05:00Z",
+    "conditions": [
+      "release_handoff",
+      "resume"
+    ],
+    "exclusions": [
+      {
+        "exclusion_id": "excl-0001",
+        "origin_generation": 1,
+        "scope": {
+          "kind": "repo_all",
+          "repo": "example/project-deck"
+        },
+        "source": "ledger"
+      }
+    ],
+    "external_work_ready": true,
+    "generation": 2,
+    "handoff_mode": "registered",
+    "handoffs": [
+      {
+        "handoff_id": "handoff-0001",
+        "scope": {
+          "kind": "repo_all",
+          "repo": "example/project-deck"
+        },
+        "state": "active"
+      }
+    ],
+    "note": "別のエージェントで repo を直す",
+    "origin": "web",
+    "overlong": false,
+    "phase": "paused",
+    "reason": "external_agent_work",
+    "revision": 4,
+    "since": "2026-12-18T01:00:00Z",
+    "unresolved": [
+      {
+        "code": "bot_pause_handoff_unresolved",
+        "detail": "ラベル発行の結果が未確認",
+        "scope": {
+          "kind": "repo_all",
+          "repo": "example/project-deck"
+        },
+        "target": "op-0001"
+      }
+    ]
+  }
+}

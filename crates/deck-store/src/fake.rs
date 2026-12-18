@@ -1136,6 +1136,70 @@ impl DeckStore for MemoryStore {
     }
 }
 
+fn bot_table_key(table: BotTable) -> u8 {
+    BotTable::ALL.iter().position(|t| *t == table).unwrap_or(0) as u8
+}
+
+impl BotControlStore for MemoryStore {
+    fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError> {
+        Ok(self.bot_control.clone())
+    }
+
+    fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError> {
+        let revision = self.bot_control.as_ref().map_or(0, |row| row.revision);
+        // 本物と同じく、検査をすべて終えてから書く（途中で失敗したら何も書かない）。
+        if commit.control.is_some() && revision != commit.expected_revision {
+            return Err(StoreError::Conflict(format!(
+                "bot 制御の版が違う（今は {revision}、要求は {}）",
+                commit.expected_revision
+            )));
+        }
+        for (table, id, _) in &commit.docs {
+            if *table == BotTable::Requests
+                && self
+                    .bot_docs
+                    .contains_key(&(bot_table_key(*table), id.clone()))
+            {
+                return Err(StoreError::Conflict(format!("要求 {id} はもう記録した")));
+            }
+        }
+        let mut next = revision;
+        if let Some(body) = &commit.control {
+            next = revision + 1;
+            self.bot_control = Some(BotControlRow {
+                revision: next,
+                body: body.clone(),
+            });
+        }
+        self.bot_audit.extend(commit.audit.iter().cloned());
+        for (table, id, body) in &commit.docs {
+            self.bot_docs
+                .insert((bot_table_key(*table), id.clone()), body.clone());
+        }
+        Ok(next)
+    }
+
+    fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .bot_docs
+            .get(&(bot_table_key(table), id.to_string()))
+            .cloned())
+    }
+
+    fn bot_docs(&self, table: BotTable) -> Result<Vec<(String, String)>, StoreError> {
+        let key = bot_table_key(table);
+        Ok(self
+            .bot_docs
+            .iter()
+            .filter(|((k, _), _)| *k == key)
+            .map(|((_, id), body)| (id.clone(), body.clone()))
+            .collect())
+    }
+
+    fn bot_audit(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(self.bot_audit.iter().rev().take(limit).cloned().collect())
+    }
+}
 #[cfg(test)]
 mod tests {
     use deck_api::{
@@ -1376,70 +1440,5 @@ mod tests {
             store.commit(at(), vec![DeckEvent::MessageAppended(message)]),
             Err(StoreError::Conflict(_))
         ));
-    }
-}
-
-fn bot_table_key(table: BotTable) -> u8 {
-    BotTable::ALL.iter().position(|t| *t == table).unwrap_or(0) as u8
-}
-
-impl BotControlStore for MemoryStore {
-    fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError> {
-        Ok(self.bot_control.clone())
-    }
-
-    fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError> {
-        let revision = self.bot_control.as_ref().map_or(0, |row| row.revision);
-        // 本物と同じく、検査をすべて終えてから書く（途中で失敗したら何も書かない）。
-        if commit.control.is_some() && revision != commit.expected_revision {
-            return Err(StoreError::Conflict(format!(
-                "bot 制御の版が違う（今は {revision}、要求は {}）",
-                commit.expected_revision
-            )));
-        }
-        for (table, id, _) in &commit.docs {
-            if *table == BotTable::Requests
-                && self
-                    .bot_docs
-                    .contains_key(&(bot_table_key(*table), id.clone()))
-            {
-                return Err(StoreError::Conflict(format!("要求 {id} はもう記録した")));
-            }
-        }
-        let mut next = revision;
-        if let Some(body) = &commit.control {
-            next = revision + 1;
-            self.bot_control = Some(BotControlRow {
-                revision: next,
-                body: body.clone(),
-            });
-        }
-        self.bot_audit.extend(commit.audit.iter().cloned());
-        for (table, id, body) in &commit.docs {
-            self.bot_docs
-                .insert((bot_table_key(*table), id.clone()), body.clone());
-        }
-        Ok(next)
-    }
-
-    fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .bot_docs
-            .get(&(bot_table_key(table), id.to_string()))
-            .cloned())
-    }
-
-    fn bot_docs(&self, table: BotTable) -> Result<Vec<(String, String)>, StoreError> {
-        let key = bot_table_key(table);
-        Ok(self
-            .bot_docs
-            .iter()
-            .filter(|((k, _), _)| *k == key)
-            .map(|((_, id), body)| (id.clone(), body.clone()))
-            .collect())
-    }
-
-    fn bot_audit(&self, limit: usize) -> Result<Vec<String>, StoreError> {
-        Ok(self.bot_audit.iter().rev().take(limit).cloned().collect())
     }
 }

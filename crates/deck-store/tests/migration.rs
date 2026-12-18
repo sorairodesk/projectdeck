@@ -112,8 +112,8 @@ fn v8_reports_are_migrated_to_v9_threads() {
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        SchemaVersion(41),
-        "user_version が 41 になる"
+        SchemaVersion(42),
+        "user_version が 42 になる"
     );
 
     let state = store.state().unwrap();
@@ -178,7 +178,7 @@ fn thread_created_and_post_added_events_are_in_events_since() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
 
     // 企画とスレッドを作る。
     store.commit(at(), vec![project()]).unwrap();
@@ -262,7 +262,7 @@ fn v9_to_v10_adds_thread_post_drafts_table() {
         backup_dir: dir.path().join("backups"),
     };
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
 
     // 投稿を作り、下書きを保存・確認できる。
     let thread_id = ThreadId("th-draft-test".into());
@@ -366,7 +366,7 @@ fn v10_to_v11_keeps_old_data_and_adds_tracks() {
         store.commit(at(), vec![project()]).unwrap();
     }
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     let before = store.state().unwrap();
     assert_eq!(before.rev, Rev(1));
     assert_eq!(before.projects.len(), 1);
@@ -439,7 +439,7 @@ fn v15_to_v16_keeps_threads_and_drafts_in_the_project_channel() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     let id = ThreadId("th-old".into());
     let anchor = ThreadAnchor::project(ProjectId("p".into()));
 
@@ -552,7 +552,7 @@ fn v17_to_v18_keeps_tracks_without_order_and_stores_the_order() {
     }
 
     let mut store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     assert_eq!(store.state().unwrap().tracks, vec![plain("a")]);
 
     let waiting = Track {
@@ -626,7 +626,7 @@ fn v27_to_v28_reads_old_waits_without_a_label() {
     }
 
     let store = SqliteStore::open(location).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     let outbox = store.outbox().unwrap();
     assert_eq!(outbox.len(), 1);
     assert_eq!(outbox[0].column, Column::Todo);
@@ -668,7 +668,7 @@ fn v38_to_v39_reads_old_tracks_as_imported_and_keeps_new_records() {
     }
 
     let mut store = SqliteStore::open(location.clone()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     assert_eq!(store.state().unwrap().tracks, vec![track.clone()]);
     let old = store.track_provenance(&track.id).unwrap();
     assert_eq!(old.created_by, TrackActor::Imported);
@@ -778,7 +778,7 @@ fn v39_to_v40_starts_with_no_attention_limits_and_keeps_new_ones() {
     }
 
     let mut store = SqliteStore::open(location.clone()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     let before = store.state().unwrap();
     assert!(before.attention_limits.is_empty());
 
@@ -833,7 +833,7 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
     }
 
     let mut store = SqliteStore::open(location.clone()).unwrap();
-    assert_eq!(store.schema_version().unwrap(), SchemaVersion(41));
+    assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
     assert_eq!(store.launch_stamps(&session).unwrap(), [stamp("h0", None)]);
     store
         .add_launch_stamp(&session, &stamp("h1", Some("lab")))
