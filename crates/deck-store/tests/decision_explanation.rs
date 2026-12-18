@@ -12,7 +12,7 @@ use deck_api::*;
 use deck_store::{
     AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionExplanationStore,
     DecisionPackCommit, DecisionScopeUpdate, DeckStore, EnrollmentIssuer, IdempotentResponse,
-    PackLookup, SqliteStore, StoreError, StoreLocation, StoreWrite,
+    SqliteStore, StoreError, StoreLocation, StoreWrite,
 };
 use rusqlite::Connection;
 
@@ -123,18 +123,6 @@ fn choose(id: &str, index: u32) -> DeckEvent {
     })
 }
 
-fn dismiss(id: &str, reason: Option<&str>) -> DeckEvent {
-    DeckEvent::AttentionResolved(AttentionResolved {
-        id: aid(id),
-        status: AttentionStatus::Dismissed,
-        answer: Some(AttentionAnswer::Dismiss(DismissAnswer {
-            reason: reason.map(str::to_string),
-        })),
-        resolved_at: at(10),
-        resolution: None,
-    })
-}
-
 fn timeline() -> DeckEvent {
     DeckEvent::TimelineAppended(TimelineEntry {
         rev: Rev(0),
@@ -158,60 +146,6 @@ fn enrolling(id: &str, generation: i64) -> StoreWrite {
             generation,
         }],
         ..StoreWrite::default()
-    }
-}
-
-fn presentation(id: &str, ask: &str) -> DecisionPresentation {
-    DecisionPresentation {
-        presentation_id: "ignored-by-store".into(),
-        judgment_id: aid(id),
-        project_id: project(),
-        scope: DecisionScope::OrdinaryAnswerAttention,
-        presented_at: at(99),
-        snapshot: DecisionSnapshot {
-            model_version: PRESENTATION_MODEL_VERSION,
-            ask: ask.into(),
-            options: vec![
-                PresentedOption {
-                    key: "opt-a".into(),
-                    label: "A".into(),
-                },
-                PresentedOption {
-                    key: "opt-b".into(),
-                    label: "B".into(),
-                },
-            ],
-            multi_select: false,
-            recommended_key: Some("opt-a".into()),
-            recommendation_basis: None,
-            risk: None,
-            reversibility: None,
-            deadline: None,
-            premise: None,
-            missing: vec![],
-        },
-        materials: vec![DecisionMaterial {
-            material_id: "m1".into(),
-            origin: "attention".into(),
-            kind: "premise".into(),
-            stable_id: id.into(),
-            version: None,
-            version_absent_reason: Some("版のない要約".into()),
-            fetched_at: None,
-            status: "not_fetched".into(),
-            excerpt: "前提の要約".into(),
-            // クライアント由来のダイジェストは採用しない。
-            excerpt_hash: "forged".into(),
-        }],
-        session_refs: vec![],
-        redaction: RedactionRecord {
-            ruleset_id: "deck-redact".into(),
-            ruleset_version: 1,
-            replacements: vec![],
-            missing: vec![],
-            truncated: vec![],
-        },
-        presentation_hash: "forged".into(),
     }
 }
 
