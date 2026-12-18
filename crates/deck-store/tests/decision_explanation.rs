@@ -12,7 +12,7 @@ use deck_api::*;
 use deck_store::{
     AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionExplanationStore,
     DecisionPackCommit, DecisionScopeUpdate, DeckStore, EnrollmentIssuer, IdempotentResponse,
-    SqliteStore, StoreError, StoreLocation, StoreWrite,
+    PackLookup, SqliteStore, StoreError, StoreLocation, StoreWrite,
 };
 use rusqlite::Connection;
 
@@ -117,6 +117,71 @@ fn choose(id: &str, index: u32) -> DeckEvent {
         answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
             indexes: vec![index],
             edits: None,
+        })),
+        resolved_at: at(10),
+        resolution: None,
+    })
+}
+
+fn presentation(id: &str, ask: &str) -> DecisionPresentation {
+    DecisionPresentation {
+        presentation_id: String::new(),
+        judgment_id: aid(id),
+        project_id: project(),
+        scope: DecisionScope::OrdinaryAnswerAttention,
+        presented_at: at(1),
+        snapshot: DecisionSnapshot {
+            model_version: 1,
+            ask: ask.into(),
+            options: vec![
+                PresentedOption {
+                    key: "opt-a".into(),
+                    label: "A".into(),
+                },
+                PresentedOption {
+                    key: "opt-b".into(),
+                    label: "B".into(),
+                },
+            ],
+            multi_select: false,
+            recommended_key: Some("opt-a".into()),
+            recommendation_basis: None,
+            risk: None,
+            reversibility: None,
+            deadline: None,
+            premise: None,
+            missing: vec![],
+        },
+        materials: vec![DecisionMaterial {
+            material_id: "m1".into(),
+            origin: "attention".into(),
+            kind: "premise".into(),
+            stable_id: id.into(),
+            version: Some("1".into()),
+            version_absent_reason: None,
+            fetched_at: Some(at(1)),
+            status: "fetched".into(),
+            excerpt: "前提の要約".into(),
+            excerpt_hash: "forged".into(),
+        }],
+        session_refs: vec![],
+        redaction: RedactionRecord {
+            ruleset_id: "test".into(),
+            ruleset_version: 1,
+            replacements: vec![],
+            missing: vec![],
+            truncated: vec![],
+        },
+        presentation_hash: String::new(),
+    }
+}
+
+fn dismiss(id: &str, reason: Option<&str>) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id: aid(id),
+        status: AttentionStatus::Dismissed,
+        answer: Some(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: reason.map(str::to_string),
         })),
         resolved_at: at(10),
         resolution: None,
