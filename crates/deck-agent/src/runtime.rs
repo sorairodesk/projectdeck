@@ -443,6 +443,8 @@ where
         if !generation_ok || !scope_ok || !sup.comm_ok.load(Ordering::SeqCst) {
             return Written::Rejected;
         }
+        // writer直前の期限検査は人回答の返信にだけ適用する（期限側の拒否は `deadline: None` で
+        // 世代・束縛・範囲の検査のみ。#90 設計 v2.9 §3.1・§3.3 手順4、Opus 軽微1）。
         if let Some(deadline) = deadline
             && (self.clock)() >= deadline
         {
