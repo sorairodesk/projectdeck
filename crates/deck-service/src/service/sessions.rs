@@ -468,6 +468,13 @@ impl Service {
         if spec.role != SessionRole::Chat {
             self.refuse_while_draining()?;
         }
+        // bot 一時停止（#773）：統括 bot の起動は、フェンスが開いている間だけ。取っている間は、停止のフェンス
+        // 切替が待つので、起動は「登録済みで排出対象」か「開始されない」かのどちらかになる。
+        let _bot_gate = if spec.role == SessionRole::Coordinator {
+            Some(self.bot_launch_guard()?)
+        } else {
+            None
+        };
         // 別の端末で動かすセッションには渡さない（フォルダはサービスの PC のパス）。
         if spec.remote.is_none() && spec.env.is_empty() {
             spec.env = self.gh_env(&targets);

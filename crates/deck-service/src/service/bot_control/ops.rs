@@ -317,6 +317,7 @@ impl Service {
     }
 
     pub fn set_bot_stop_port(&self, port: StopPort) {
+        port.set_service_boot(self.bot_boot_generation());
         *lock(&self.bot.stop_port) = Some(port);
     }
 

@@ -324,10 +324,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
     let board_io = Arc::new(GitHubBoards::new(projects.clone()).with_accounts(gh_accounts.clone()));
+    // #773：すべての実行を開始時に登録する停止ポート。起動世代は Service が決めてから合わせる。
+    let stop_port = deck_agent::StopPort::new(0);
     let service = Arc::new(Service::new(Deps {
         store: Box::new(store),
         runtime: Box::new(ProcessPool::new(
-            ClaudeRuntime::new(launcher, host.clone()),
+            ClaudeRuntime::new(launcher, host.clone()).with_stop_port(stop_port.clone()),
             config.pool_limits(),
             host.clone(),
         )),
@@ -374,6 +376,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         devices,
         gh_accounts: gh_accounts.clone(),
     })?);
+    service.set_bot_stop_port(stop_port);
     if cloud.is_some() {
         let mut access = CloudAccess::load(&settings.data_dir)?;
         // 掲示板。書き込みは手元の gh で行い、見直しは設定の命令で起こす。

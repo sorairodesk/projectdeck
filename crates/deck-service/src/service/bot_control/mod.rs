@@ -18,9 +18,6 @@ pub mod ports;
 pub mod scope;
 pub(crate) mod state;
 
-#[cfg(test)]
-mod tests;
-
 pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
 pub(crate) use ops::BotRuntime;
 pub use ops::BotActor;

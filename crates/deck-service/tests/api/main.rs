@@ -6,6 +6,7 @@ mod attention;
 mod attention_digest;
 mod attention_seen;
 mod auth;
+mod bot_control;
 mod budget_policy;
 mod calibration;
 mod claude_account;

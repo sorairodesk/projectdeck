@@ -151,7 +151,7 @@ struct Registry {
 /// 停止ポート。複製しても同じ登録表を指す。
 #[derive(Clone)]
 pub struct StopPort {
-    service_boot: u64,
+    service_boot: Arc<std::sync::atomic::AtomicU64>,
     registry: Arc<Mutex<Registry>>,
 }
 
@@ -159,7 +159,7 @@ impl StopPort {
     /// `service_boot` は Service の起動世代（実行の受付記録と同じ値を使う）。
     pub fn new(service_boot: u64) -> Self {
         Self {
-            service_boot,
+            service_boot: Arc::new(std::sync::atomic::AtomicU64::new(service_boot)),
             registry: Arc::new(Mutex::new(Registry {
                 entries: HashMap::new(),
                 next_generation: HashMap::new(),
@@ -169,7 +169,12 @@ impl StopPort {
     }
 
     pub fn service_boot(&self) -> u64 {
-        self.service_boot
+        self.service_boot.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Service が起動世代を決めたあとに合わせる（ポートは Service より先に作るため）。
+    pub fn set_service_boot(&self, boot: u64) {
+        self.service_boot.store(boot, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry> {
@@ -201,7 +206,7 @@ impl StopPort {
         let registered = Registered {
             execution_id: registration.execution_id.clone(),
             execution_generation: generation,
-            service_boot: self.service_boot,
+            service_boot: self.service_boot(),
         };
         registry.entries.insert(
             registration.execution_id.clone(),
@@ -229,7 +234,7 @@ impl StopPort {
                     Registered {
                         execution_id: entry.registration.execution_id.clone(),
                         execution_generation: entry.generation,
-                        service_boot: self.service_boot,
+                        service_boot: self.service_boot(),
                     },
                     entry.registration.role.clone(),
                     entry.registration.scope_digest.clone(),
@@ -256,7 +261,7 @@ impl StopPort {
                 .get(&request.execution_id)
                 .ok_or_else(|| StopError::NotRegistered(request.execution_id.clone()))?;
             if entry.generation != request.execution_generation
-                || self.service_boot != request.service_boot
+                || self.service_boot() != request.service_boot
                 || entry.registration.scope_digest != request.scope_digest
             {
                 return Err(StopError::Mismatch(
