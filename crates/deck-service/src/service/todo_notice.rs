@@ -45,8 +45,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use deck_api::{
-    AttentionItem, AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT, HeldProject, ProjectId,
-    SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem, WorkRef,
+    AttentionItem, AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT,
+    HeldProject, ProjectId, SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem,
+    WorkRef,
 };
 use deck_store::{StoreError, StoredState};
 use serde::{Deserialize, Serialize};

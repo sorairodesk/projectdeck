@@ -3,9 +3,8 @@
 use deck_api::*;
 use deck_store::{
     AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardSyncStore, DeckStore,
-    EventsSince,
-    IdempotentResponse, SchemaVersion, SqliteStore, StoreError, StoreLocation, StoreWrite,
-    TrackRecord,
+    EventsSince, IdempotentResponse, SchemaVersion, SqliteStore, StoreError, StoreLocation,
+    StoreWrite, TrackRecord,
 };
 
 fn at() -> Timestamp {
@@ -853,7 +852,6 @@ fn v40_to_v41_reads_old_launches_without_an_account_and_keeps_new_names() {
     );
 }
 
-
 #[test]
 fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
     let dir = tempfile::tempdir().unwrap();
@@ -871,9 +869,17 @@ fn v41_to_v42_adds_the_pressure_tables_without_touching_the_legacy_limits() {
     }
     let mut store = SqliteStore::open(location.clone()).unwrap();
     assert_eq!(store.schema_version().unwrap(), SchemaVersion(42));
-    assert_eq!(store.state().unwrap().attention_limits.len(), 1, "旧設定は唯一の正本のまま");
+    assert_eq!(
+        store.state().unwrap().attention_limits.len(),
+        1,
+        "旧設定は唯一の正本のまま"
+    );
     let project = ProjectId("p".into());
-    assert_eq!(store.pressure_record(&project).unwrap(), None, "行がなければ世代0の未設定 observe");
+    assert_eq!(
+        store.pressure_record(&project).unwrap(),
+        None,
+        "行がなければ世代0の未設定 observe"
+    );
     assert_eq!(store.pressure_audit(&project).unwrap(), Vec::new());
     let record = deck_api::PressureRecord {
         generation: 1,

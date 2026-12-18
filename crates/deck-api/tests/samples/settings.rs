@@ -368,7 +368,6 @@ pub fn root_schemas() -> Vec<(String, Value)> {
     ]
 }
 
-
 /// 数値欄は省略／null／値の3状態を持つ。見本は、値・明示 null・省略を1つずつ含める。
 fn pressure_request() -> SetPressurePolicyRequest {
     SetPressurePolicyRequest {

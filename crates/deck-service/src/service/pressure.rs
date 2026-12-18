@@ -227,9 +227,7 @@ impl Service {
         }
     }
 
-    fn read_pressure_state(
-        &self,
-    ) -> Result<(StoredState, Vec<AttentionItem>), PressureFailure> {
+    fn read_pressure_state(&self) -> Result<(StoredState, Vec<AttentionItem>), PressureFailure> {
         let inner = lock(&self.inner);
         let state = inner.store.state().map_err(store)?;
         let closed = inner
@@ -481,7 +479,9 @@ impl Service {
         let hold_limit = effective_hold_limit(&state, project);
         let mut shown = record;
         shown.since = next_since(&shown, hold_limit, measured.admission, now);
-        Ok(Self::pressure_response(project, &shown, &state, &measured, now))
+        Ok(Self::pressure_response(
+            project, &shown, &state, &measured, now,
+        ))
     }
 
     /// `GET /v2/attention-pressure/{project}/policy`。保存状態と、強い `ETag`。
@@ -603,7 +603,13 @@ impl Service {
                 ),
             });
         }
-        audit.extend(stage_audit(project, &current, &next, measured.admission, now));
+        audit.extend(stage_audit(
+            project,
+            &current,
+            &next,
+            measured.admission,
+            now,
+        ));
         inner
             .store
             .commit_pressure(PressureCommit {
@@ -733,7 +739,9 @@ impl Service {
                 daily_target,
                 updated_at: now,
             });
-            after.attention_limits.sort_by(|a, b| a.project.cmp(&b.project));
+            after
+                .attention_limits
+                .sort_by(|a, b| a.project.cmp(&b.project));
         }
         let limits = self.attention_limits_of(&after);
         let body = serde_json::to_string(&limits)
@@ -868,7 +876,13 @@ mod tests {
         assert!(if_match_holds(&format!("{stale}, {current}"), &current));
         assert!(if_match_holds("*", &current));
         assert!(!if_match_holds(&stale, &current));
-        assert!(!if_match_holds(&other, &current), "別企画の ETag は一致しない");
-        assert!(!if_match_holds(&format!("W/{current}"), &current), "弱い ETag は強い比較で一致しない");
+        assert!(
+            !if_match_holds(&other, &current),
+            "別企画の ETag は一致しない"
+        );
+        assert!(
+            !if_match_holds(&format!("W/{current}"), &current),
+            "弱い ETag は強い比較で一致しない"
+        );
     }
 }

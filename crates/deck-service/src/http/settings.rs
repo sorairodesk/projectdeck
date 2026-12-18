@@ -41,18 +41,16 @@ pub(super) fn dispatch(
                 Err(failure) => pressure_error_response(failure),
             })
         }
-        SettingsRoute::GetAttentionPressure => Ok(
-            match query::<AttentionPressureQuery>(req.uri) {
-                Err(error) => pressure_error_response(PressureFailure::new(
-                    PressureErrorCode::InvalidRequest,
-                    error.message,
-                )),
-                Ok(query) => match service.attention_pressure(&query.project) {
-                    Ok(response) => json(response)?,
-                    Err(failure) => pressure_error_response(failure),
-                },
+        SettingsRoute::GetAttentionPressure => Ok(match query::<AttentionPressureQuery>(req.uri) {
+            Err(error) => pressure_error_response(PressureFailure::new(
+                PressureErrorCode::InvalidRequest,
+                error.message,
+            )),
+            Ok(query) => match service.attention_pressure(&query.project) {
+                Ok(response) => json(response)?,
+                Err(failure) => pressure_error_response(failure),
             },
-        ),
+        }),
         SettingsRoute::GetAttentionPressurePolicy => {
             let project = ProjectId(req.params[0].clone());
             Ok(match service.attention_pressure_policy(&project) {
@@ -86,28 +84,33 @@ pub(super) fn dispatch(
             let if_match = headers
                 .get(header::IF_MATCH)
                 .and_then(|value| value.to_str().ok());
-            Ok(match service.set_pressure_policy(&project, if_match, request) {
-                Ok(reply) => {
-                    let status = StatusCode::from_u16(reply.status)
-                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-                    let mut response = (
-                        status,
-                        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
-                        reply.body,
-                    )
-                        .into_response();
-                    for (name, value) in reply.headers {
-                        if let (Ok(name), Ok(value)) = (
-                            axum::http::HeaderName::from_bytes(name.as_bytes()),
-                            HeaderValue::from_str(&value),
-                        ) {
-                            response.headers_mut().insert(name, value);
+            Ok(
+                match service.set_pressure_policy(&project, if_match, request) {
+                    Ok(reply) => {
+                        let status = StatusCode::from_u16(reply.status)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        let mut response = (
+                            status,
+                            [(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static("application/json"),
+                            )],
+                            reply.body,
+                        )
+                            .into_response();
+                        for (name, value) in reply.headers {
+                            if let (Ok(name), Ok(value)) = (
+                                axum::http::HeaderName::from_bytes(name.as_bytes()),
+                                HeaderValue::from_str(&value),
+                            ) {
+                                response.headers_mut().insert(name, value);
+                            }
                         }
+                        response
                     }
-                    response
-                }
-                Err(failure) => pressure_error_response(failure),
-            })
+                    Err(failure) => pressure_error_response(failure),
+                },
+            )
         }
         SettingsRoute::ListMcpServers => json(service.mcp_servers()),
         SettingsRoute::SetMcpServer => json(service.set_mcp_server(body(headers, payload)?)?),

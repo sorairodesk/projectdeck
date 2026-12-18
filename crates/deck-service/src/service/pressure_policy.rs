@@ -77,11 +77,9 @@ fn patch_stage(
                 *blocked = false;
                 Ok(())
             }
-            _ => {
-                Err(format!(
-                    "{name}: 無効段の復帰には発火値と解除欄（数値または明示 null）の両方を明示する"
-                ))
-            }
+            _ => Err(format!(
+                "{name}: 無効段の復帰には発火値と解除欄（数値または明示 null）の両方を明示する"
+            )),
         };
     }
     match (*stage, trigger) {
@@ -608,7 +606,10 @@ mod tests {
         let mut six = request(Mode::Observe);
         six.l1_trigger = Patch::Value(6);
         six.l1_release_below_or_at = Patch::Value(8);
-        assert!(apply_put(&base, l3_room, &six).is_err(), "6 で明示 8 は範囲外");
+        assert!(
+            apply_put(&base, l3_room, &six).is_err(),
+            "6 で明示 8 は範囲外"
+        );
         // 同じ発火値の送り直しは変更ではないので、解除欄を省略できる。
         let mut same = request(Mode::Observe);
         same.l1_trigger = Patch::Value(10);
@@ -659,7 +660,9 @@ mod tests {
         unset.l1_trigger = Patch::Value(1);
         unset.l1_release_below_or_at = Patch::Null;
         assert_eq!(
-            apply_put(&PressureRecord::default(), 10, &unset).unwrap().l1,
+            apply_put(&PressureRecord::default(), 10, &unset)
+                .unwrap()
+                .l1,
             Some(stage(1, None, None))
         );
         // 発火値1の解除値は 0 のみ。
@@ -910,7 +913,11 @@ mod tests {
             since = next_since(&record, hold, Some(count), at(3));
             assert_eq!(since[2], Some(at(2)), "{count} は維持域");
         }
-        assert_eq!(next_since(&record, hold, Some(8), at(4))[2], None, "8 で解除");
+        assert_eq!(
+            next_since(&record, hold, Some(8), at(4))[2],
+            None,
+            "8 で解除"
+        );
         // 欠測：新しく入らず、入っていた段は解除したと見なさない。
         assert_eq!(next_since(&record, hold, None, at(5))[2], Some(at(2)));
         assert_eq!(

@@ -14,12 +14,13 @@ use deck_api::{
 };
 
 use crate::{
-    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
-    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
-    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredSettingsResponse, StoredState,
-    TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail,
-    span_elapsed_ms, span_replaces,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove,
+    BoardSyncStore, CoordinatorRecord, CoordinatorSessionRecord, CoordinatorStore, DeckStore,
+    EventsSince, HarnessStore, IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit,
+    PressureCommit, QueueTarget, QueuedRecord, SendQueueStore, SpanDetailRecord, SpanFilter,
+    StoreError, StoreWrite, StoredSettingsResponse, StoredState, TimelineScope, TraceStore,
+    TrackRecord, UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms,
+    span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -50,7 +51,8 @@ pub struct MemoryStore {
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
     attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
     pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
-    settings_responses: BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+    settings_responses:
+        BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
     pressure_audit: Vec<PressureAudit>,
     /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
     /// （確定の障害のテスト用。複製とも共有する）。

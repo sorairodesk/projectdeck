@@ -9,8 +9,7 @@ use super::SqliteStore;
 use super::read::many;
 use super::value::time;
 use crate::{
-    AttentionPressureStore, PressureAudit, PressureCommit, StoreError,
-    StoredSettingsResponse,
+    AttentionPressureStore, PressureAudit, PressureCommit, StoreError, StoredSettingsResponse,
 };
 
 fn mode_text(mode: Mode) -> &'static str {
@@ -246,7 +245,7 @@ impl AttentionPressureStore for SqliteStore {
 
 #[cfg(test)]
 mod tests {
-    use deck_api::{StageConfig, ReleaseSource};
+    use deck_api::{ReleaseSource, StageConfig};
 
     use crate::{DeckStore, StoreLocation};
 
@@ -321,13 +320,18 @@ mod tests {
         let project = ProjectId("p".into());
         let mut store = open(dir.path());
         assert_eq!(store.pressure_record(&project).unwrap(), None);
-        store.commit_pressure(commit(&project, sample(), "k")).unwrap();
+        store
+            .commit_pressure(commit(&project, sample(), "k"))
+            .unwrap();
         drop(store);
 
         let store = open(dir.path());
         assert_eq!(store.pressure_record(&project).unwrap(), Some(sample()));
         let limits = store.state().unwrap().attention_limits;
-        assert_eq!((limits[0].hold_limit, limits[0].daily_target), (6, Some(20)));
+        assert_eq!(
+            (limits[0].hold_limit, limits[0].daily_target),
+            (6, Some(20))
+        );
         let saved = store
             .settings_idempotency("deck-api", "PUT", &project, &IdempotencyKey("k".into()))
             .unwrap()
@@ -343,7 +347,12 @@ mod tests {
         ] {
             assert!(
                 store
-                    .settings_idempotency(principal, route, &ProjectId(p.into()), &IdempotencyKey(k.into()))
+                    .settings_idempotency(
+                        principal,
+                        route,
+                        &ProjectId(p.into()),
+                        &IdempotencyKey(k.into())
+                    )
                     .unwrap()
                     .is_none()
             );
@@ -358,7 +367,9 @@ mod tests {
         let mut store = open(dir.path());
         let mut first = sample();
         first.generation = 1;
-        store.commit_pressure(commit(&project, first.clone(), "k1")).unwrap();
+        store
+            .commit_pressure(commit(&project, first.clone(), "k1"))
+            .unwrap();
         // 監査の挿入を失敗させて、確定の途中の障害を作る。
         store
             .connection
@@ -373,7 +384,11 @@ mod tests {
         broken.legacy = Some(None);
         assert!(store.commit_pressure(broken).is_err());
         assert_eq!(store.pressure_record(&project).unwrap(), Some(first));
-        assert_eq!(store.state().unwrap().attention_limits.len(), 1, "旧設定の行も戻る");
+        assert_eq!(
+            store.state().unwrap().attention_limits.len(),
+            1,
+            "旧設定の行も戻る"
+        );
         assert!(
             store
                 .settings_idempotency("deck-api", "PUT", &project, &IdempotencyKey("k2".into()))
@@ -402,6 +417,9 @@ mod tests {
         store.commit_pressure(update).unwrap();
         assert_eq!(store.pressure_record(&a).unwrap(), Some(moved));
         assert_eq!(store.pressure_record(&b).unwrap(), Some(sample()));
-        assert!(store.state().unwrap().attention_limits.is_empty(), "legacy: None は旧設定に触らない");
+        assert!(
+            store.state().unwrap().attention_limits.is_empty(),
+            "legacy: None は旧設定に触らない"
+        );
     }
 }
