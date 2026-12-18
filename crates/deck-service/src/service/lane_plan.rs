@@ -367,6 +367,10 @@ impl Service {
     /// （リポジトリごとに1回）。本文は、前に読んだときから更新された Issue だけを、1回に
     /// [`MAX_READS`] 件まで読む。読めなかったものは前の値のまま、次の回に読み直す。
     pub fn watch_lane_plan(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() || self.stopping.load(Ordering::SeqCst) {
             return Ok(());
         }

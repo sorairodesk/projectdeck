@@ -1,0 +1,266 @@
+//! Deck 内 bot の一時停止（#773）の公開契約。
+//!
+//! 停止対象は Deck 内の統括 bot と、統括 bot が所有する開発の起動・再開・指示・新規判断・書き込みだけ
+//! （deck-agent 全体・Deck サービス・登録済み実行役・外部エージェント・独立した読み取りは止めない）。
+//! 世代付きの4状態（[`BotPhase`]）と永続フェンスはサービスが持ち、ここにはその読み方（[`BotControlStatus`]）と
+//! 操作（[`BotControlCommand`]）の型を置く。ルートは [`crate::BotControlRoute`]。
+//!
+//! 拒否の理由は `ApiError::message` の先頭の理由コード（`bot_pause_handoff_scope_held: …`）で返す
+//! （[`BOT_PAUSE_REASONS`]）。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use typeshare::typeshare;
+
+use crate::Timestamp;
+
+/// 停止の4状態。`Pausing` は新規を遮断して排出している途中で、外部作業はまだ始められない。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotPhase {
+    Running,
+    Pausing,
+    Paused,
+    Resuming,
+}
+
+/// 引き渡しの種類。省略や空の範囲を `Without` に解釈しない。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotHandoffMode {
+    /// 1件以上の範囲を登録して外部へ引き渡す。
+    Registered,
+    /// 外部へ引き渡さない全体停止（`none`）。「外部作業開始可」は出さない。
+    #[serde(rename = "none")]
+    Without,
+}
+
+/// 範囲の種類。`Partition` は管理者が登録した区画、`RepoAll` は同じ repo の全区画、`InstanceAll` は
+/// この Deck インスタンスの全 repo。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotScopeKind {
+    Partition,
+    RepoAll,
+    InstanceAll,
+}
+
+/// 作業範囲。`repo` は正規の repo ID（`owner/name`、小文字）。`InstanceAll` では持たない。
+/// `partition` は `Partition` だけが持つ。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub struct BotScope {
+    pub kind: BotScopeKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition: Option<String>,
+}
+
+/// 操作の種類。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotOperation {
+    Pause,
+    Resume,
+    CancelPause,
+    ReleaseHandoff,
+    ForceInterrupt,
+    ForceTerminate,
+    ResolveHandoff,
+    ResolveLocalHold,
+    RetireLocalHold,
+    IssueApproval,
+    RevokeApproval,
+    IssueReadDelegation,
+    RevokeReadDelegation,
+    IssueGrant,
+    RevokeGrant,
+}
+
+/// 別承認の種類（`bot_control_approvals`）。
+#[typeshare]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BotApprovalKind {
+    ForceInterrupt,
+    ForceTerminate,
+    HandoffRemoveLabel,
+    HandoffCancelRun,
+}
+
+/// `POST /v2/bot-control` の本文。どの操作も `request_id` と `expected_revision` を持つ。同じ
+/// `request_id` の再送は最初の結果を返すだけで、副作用を重ねない。操作ごとに使う欄は決まっていて、
+/// 使わない欄を入れた要求は断る。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotControlCommand {
+    pub op: BotOperation,
+    pub request_id: String,
+    pub expected_revision: i64,
+    /// 停止世代。`cancel_pause`・`release_handoff` と、停止世代に束縛する操作が使う。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_generation: Option<u64>,
+    /// `pause`：理由の選択（既定 `external_agent_work`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// `pause`：引き渡しの種類（必須）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_mode: Option<BotHandoffMode>,
+    /// `pause`：引き渡す範囲。`release_handoff`：解放した範囲。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<BotScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_id: Option<String>,
+    /// `resolve_handoff`：元の台帳の `operation_id`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<String>,
+    /// `resolve_local_hold`・`retire_local_hold`：保留ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_generation: Option<u64>,
+    /// `issue_approval`（`handoff_cancel_run`）：取り消す Actions run とその attempt。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
+    /// 別承認の ID（`force_*`・`resolve_handoff`）、または失効させる承認・委任・grant の ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_kind: Option<BotApprovalKind>,
+    /// 証跡の参照・理由（`resolve_local_hold`・`retire_local_hold`・`release_handoff`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<String>,
+    /// 成果物のリンク（`release_handoff`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// 操作ごとの明示確認。`resume`＝外部作業・引き渡しがない確認（`none` の再開）、`cancel_pause`＝
+    /// 引き渡しは開始していない確認、`release_handoff`＝終了・今後書込みなしの確認。
+    #[serde(default)]
+    pub confirm: bool,
+    /// `issue_grant`：許可する操作（`force_interrupt`／`force_terminate`／`pause`）と主体。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+}
+
+/// 引き渡し1件（`registered`）の表示。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotHandoffView {
+    pub handoff_id: String,
+    pub scope: BotScope,
+    /// `requested`／`active`／`released`／`cancelled`。
+    pub state: String,
+}
+
+/// 未確定の項目（確認対象）。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotUnresolvedView {
+    /// 理由コード（`bot_pause_handoff_unresolved`・`bot_pause_stop_registration_missing` など）。
+    pub code: String,
+    /// 対象（実行ID・操作ID・保留IDなど）。
+    pub target: String,
+    pub scope: BotScope,
+    /// 不足している証拠・次の確認。
+    pub detail: String,
+}
+
+/// 有効な個別排他。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotExclusionView {
+    pub exclusion_id: String,
+    pub scope: BotScope,
+    /// 元の停止世代。
+    pub origin_generation: u64,
+    /// 由来（`cancelled_unconfirmed`・`ledger`・`local_hold`・`persistent_exclusion`・`handoff`）。
+    pub source: String,
+}
+
+/// `GET /v2/bot-control` の応答。通信断のときクライアントは最終確認時刻（`checked_at`）と状態未確認を出し、
+/// 成功を先取りしない。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotControlStatus {
+    pub phase: BotPhase,
+    pub revision: i64,
+    /// 稼働世代。停止のたびに進み、旧世代の起点は新規確定できない。
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// 操作起点（`web`／`cli`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_mode: Option<BotHandoffMode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<BotHandoffView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unresolved: Vec<BotUnresolvedView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclusions: Vec<BotExclusionView>,
+    /// 解除条件・次にできること（理由コード）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<String>,
+    /// 「外部作業開始可」。`Paused` で `registered` の引き渡しが `active` のときだけ真。
+    pub external_work_ready: bool,
+    /// 停止取消済みで、対象は未確認（Running でも外部作業可と表示しない）。
+    pub cancelled_unconfirmed: bool,
+    /// 停止が目安（24時間）を超えた。警告だけで、自動再開しない。
+    pub overlong: bool,
+    pub checked_at: Timestamp,
+}
+
+/// `POST /v2/bot-control` の応答。発行した秘密や ID は一度だけここに返す。
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BotControlResponse {
+    pub status: BotControlStatus,
+    /// `issue_approval`・`issue_grant`・`issue_read_delegation`・`resolve_handoff` が返す ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_id: Option<String>,
+    /// `issue_read_delegation` が一度だけ返す不透明トークン。サービスは平文を保存しない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issued_token: Option<String>,
+}
+
+/// 拒否・保留の理由コード。`ApiError::message` の先頭に付く。
+pub const BOT_PAUSE_REASONS: &[&str] = &[
+    "bot_pause_handoff_scope_held",
+    "bot_pause_handoff_unresolved",
+    "bot_pause_stop_registration_missing",
+    "bot_pause_stop_registration_failed",
+    "bot_pause_stop_evidence_timeout",
+    "bot_pause_force_interrupt",
+    "bot_pause_process_terminated",
+    "bot_pause_cancelled_by_owner",
+    "bot_pause_manual_hold_required",
+    "bot_pause_retired_read_only",
+    "bot_pause_not_running",
+    "bot_pause_fenced",
+];
+
+/// 停止の既定理由。
+pub const BOT_PAUSE_DEFAULT_REASON: &str = "external_agent_work";
+
+/// 停止がこの秒数を超えたら「長い停止」と表示する（警告だけ。自動再開しない）。
+pub const BOT_PAUSE_OVERLONG_SECS: i64 = 24 * 60 * 60;

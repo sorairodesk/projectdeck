@@ -1,0 +1,28 @@
+//! Deck 内 bot の一時停止（#773、設計書 v3.2）。
+//!
+//! - [`scope`]：作業範囲の正規化・競合・被覆（純粋）。
+//! - [`state`]・[`machine`]：永続する制御状態と、4状態の遷移（純粋）。
+//! - [`ledger`]：外部発行台帳・別承認・grant・閲覧委任の型。
+//! - [`ports`]：GitHub・ホストへの口（配線がなければ失敗する既定つき）。
+//! - [`ops`]：`Service` への組み込み（読み込み・フェンス・コマンド・停止の進行）。
+//! - [`issuance`]：外部発行の前後に挟む台帳の記録と、照合・回収。
+//!
+//! 停止対象は Deck 内の統括 bot と、統括 bot が所有する開発の起動・再開・指示・新規判断・書き込みだけ。
+//! deck-agent 全体・Deck サービス・登録済み実行役・外部エージェント・独立した読み取りは止めない。
+
+mod issuance;
+pub(crate) mod ledger;
+pub(crate) mod machine;
+mod ops;
+pub mod ports;
+pub mod scope;
+pub(crate) mod state;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
+pub(crate) use ops::BotRuntime;
+pub use ops::BotActor;
+pub(crate) use ops::fenced;
+pub use scope::PartitionRegistry;

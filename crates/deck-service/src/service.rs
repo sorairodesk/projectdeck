@@ -43,6 +43,7 @@ mod calibration;
 pub(crate) use attention_digest::PushPlan;
 pub(crate) use attention_timeout::ask_timeout_properties;
 mod board_sync;
+mod bot_control;
 mod budget_policy;
 mod clarify;
 mod claude_account;
@@ -71,6 +72,11 @@ mod dot_writes;
 mod drain;
 pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
 pub(crate) use drain::draining_refusal;
+pub use bot_control::ports::{
+    HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
+    UnwiredHandoffPort, UnwiredHostObserver,
+};
+pub use bot_control::{BotActor, PartitionRegistry};
 pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;
@@ -382,6 +388,8 @@ pub struct Service {
     pub(crate) mcp_calls: crate::mcp_calls::McpCalls,
     /// Deck の側が使う MCP サーバーの一覧（`crate::mcp_servers`、#88）。
     pub(crate) mcp_servers: crate::mcp_servers::McpServers,
+    /// Deck 内 bot の一時停止（#773）の実行時の覚えと口。
+    pub(crate) bot: bot_control::BotRuntime,
     /// 会話の記録から添付の本体を読む枠（[`sessions::CONCURRENT_BLOCK_READS`]）。
     block_reads: Arc<tokio::sync::Semaphore>,
     /// worktree の変更を読む枠（[`CONCURRENT_DIFF_READS`]）。
@@ -919,10 +927,13 @@ impl Service {
                 data_dir.join(crate::mcp_servers::MCP_SERVERS_FILE),
             ),
             diff_reads: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_DIFF_READS)),
+            bot: Default::default(),
             block_reads: Arc::new(tokio::sync::Semaphore::new(
                 sessions::CONCURRENT_BLOCK_READS,
             )),
         };
+        // 停止の状態を復元してから、プロセスの整理と統括 bot の起動に進む（復元できなければ起動しない）。
+        service.bot_open()?;
         service.forget_owned_processes()?;
         service.open_coordinators()?;
         service.fail_interrupted_drafts();

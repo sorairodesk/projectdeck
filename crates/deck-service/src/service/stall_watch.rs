@@ -1030,6 +1030,10 @@ fn ask_text(kind: StallKind, stalls: &[&Stall]) -> String {
 impl Service {
     /// 開発の止まりを見張る。定期の処理から呼び、[`EVERY_SECS`] 秒より詰めない。
     pub fn watch_stalls(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }

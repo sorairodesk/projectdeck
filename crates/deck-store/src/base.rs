@@ -513,6 +513,86 @@ pub trait SendQueueStore {
     fn remove_queued_message(&mut self, id: &QueuedMessageId) -> Result<bool, StoreError>;
 }
 
+/// Bot 一時停止（#773）の永続表。名前は設計書 v3.2 の表名と同じ。本文は deck-service が決めた JSON で、
+/// 保存は中身を読まない。制御状態（[`BotControlRow`]）は版の比較更新（CAS）で書き、監査・要求・各表の
+/// 行は同じトランザクションで一緒に書く（[`BotControlCommit`]）。どの書き込みも出来事を記録せず、
+/// `rev` を進めない。
+pub trait BotControlStore {
+    /// 制御状態。まだ一度も書いていなければ `None`（deck-service は Running・版0として扱う）。
+    fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError>;
+    /// 1つのトランザクションで、制御状態の比較更新・監査・要求・各表の行を書く。新しい制御の版を返す
+    /// （`control` がなければ今の版）。版が合わない・要求IDが記録済みなら [`StoreError::Conflict`] で
+    /// 何も書かない。
+    fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError>;
+    /// 表の1行の本文。
+    fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError>;
+    /// 表の全行（ID の順）。
+    fn bot_docs(&self, table: BotTable) -> Result<Vec<(String, String)>, StoreError>;
+    /// 監査の本文。新しい順に `limit` 件。
+    fn bot_audit(&self, limit: usize) -> Result<Vec<String>, StoreError>;
+}
+
+/// [`BotControlStore`] の制御状態の行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotControlRow {
+    pub revision: i64,
+    pub body: String,
+}
+
+/// [`BotControlStore`] の表。`Requests` は足すだけ（同じ ID の2回目は Conflict）で、ほかは置き換える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotTable {
+    /// `bot_external_issuance`：外部発行台帳。
+    Issuance,
+    /// `bot_control_grants`：追加権限。
+    Grants,
+    /// `bot_control_approvals`：操作ごとの別承認。
+    Approvals,
+    /// `bot_control_read_delegations`：Duet 向けの状態閲覧の委任。
+    ReadDelegations,
+    /// `bot_service_boots`：Service の起動世代。
+    ServiceBoots,
+    /// `bot_control_requests`：受理した要求IDと結果。
+    Requests,
+}
+
+impl BotTable {
+    pub const ALL: [BotTable; 6] = [
+        BotTable::Issuance,
+        BotTable::Grants,
+        BotTable::Approvals,
+        BotTable::ReadDelegations,
+        BotTable::ServiceBoots,
+        BotTable::Requests,
+    ];
+
+    /// SQLite の表の名前。
+    pub fn table_name(self) -> &'static str {
+        match self {
+            BotTable::Issuance => "bot_external_issuance",
+            BotTable::Grants => "bot_control_grants",
+            BotTable::Approvals => "bot_control_approvals",
+            BotTable::ReadDelegations => "bot_control_read_delegations",
+            BotTable::ServiceBoots => "bot_service_boots",
+            BotTable::Requests => "bot_control_requests",
+        }
+    }
+}
+
+/// [`BotControlStore::bot_control_commit`] で一緒に書くもの。
+#[derive(Debug, Clone)]
+pub struct BotControlCommit {
+    pub at: Timestamp,
+    /// 制御状態を書くとき、いまの版（まだ書いていなければ 0）。
+    pub expected_revision: i64,
+    /// 新しい制御状態の本文。`None` なら制御状態は触らない。
+    pub control: Option<String>,
+    /// 監査の本文。足した順に書く。
+    pub audit: Vec<String>,
+    /// 置き換える（`Requests` は足すだけ）行：（表、ID、本文）。
+    pub docs: Vec<(BotTable, String, String)>,
+}
+
 /// 作業セッションの起動に使った AI の構成（[`deck_api::AgentConfigUse`]）の記録。画面に出る一覧
 /// （`StateSnapshot`）には入らないので、`rev` を進めない。
 pub trait AgentConfigStore {
@@ -620,6 +700,7 @@ pub trait DeckStore:
     + AgentConfigStore
     + HarnessStore
     + AttentionLimitStore
+    + BotControlStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と

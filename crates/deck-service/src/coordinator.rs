@@ -453,13 +453,21 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         self.pump_locked(runtime.as_mut());
         self.expire_attention(runtime.as_mut());
-        self.decide_overnight(runtime.as_mut());
-        self.report_interrupted_workers(runtime.as_mut());
+        // bot 一時停止（#773）：停止中は、夜間の自動許可・中断した作業の通知・統括の定期整理（起こし直し、
+        // 引き継ぎ、新規判断）を行わない。出来事の取り込み（上の pump）と、利用者が送った発言の受け渡しは続ける。
+        let fenced = !self.bot_running();
+        if !fenced {
+            self.decide_overnight(runtime.as_mut());
+            self.report_interrupted_workers(runtime.as_mut());
+        }
         self.settle_stale_sessions(runtime.as_mut());
         let ids: Vec<CoordinatorId> = lock(&self.dots).keys().cloned().collect();
         // ドレインの間は、引き継ぎや起こし直しで新しいターンを始めない。知らせは順番待ちにためる。
         let draining = self.draining();
         for id in ids {
+            if fenced {
+                continue;
+            }
             if draining {
                 self.send_dot_results(runtime.as_mut(), &id);
                 continue;

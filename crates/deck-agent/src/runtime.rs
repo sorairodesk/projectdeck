@@ -38,6 +38,8 @@ pub struct ClaudeRuntime<L: CliLauncher = ProcessCliLauncher> {
     events: Sinks,
     received: Receiver<DeckEvent>,
     spans_received: Receiver<TraceSpan>,
+    /// #773：すべての実行の開始時に監督者を登録する停止ポート。付けたときは、登録できない実行を起動しない。
+    stop_port: Option<StopPort>,
 }
 
 /// 子プロセスを読むスレッドから、出来事と実行の記録を渡す先。
@@ -64,7 +66,15 @@ where
             events,
             received,
             spans_received,
+            stop_port: None,
         }
+    }
+
+    /// 停止ポート（#773）に接続する。以後の実行は、開始許可（最初の発言）の前に監督者を登録し、登録できない
+    /// ときは子を回収して起動を断る（`bot_pause_stop_registration_failed`）。
+    pub fn with_stop_port(mut self, port: StopPort) -> Self {
+        self.stop_port = Some(port);
+        self
     }
 
     pub fn with_close_grace(mut self, grace: Duration) -> Self {
@@ -166,6 +176,29 @@ where
         let started = machine.started(now());
         emit(&self.events, started.events, started.spans);
         let machine = Arc::new(Mutex::new(machine));
+        if let Some(port) = &self.stop_port {
+            let supervisor = Arc::new(ChildSupervisor {
+                stdin: Arc::clone(&stdin),
+                machine: Arc::clone(&machine),
+                events: self.events.clone(),
+                grace: self.close_grace,
+            });
+            let registration = Registration {
+                execution_id: id.0.clone(),
+                role: format!("{:?}", spec.role).to_ascii_lowercase(),
+                scope_digest: scope_digest(&[&spec.cwd.to_string_lossy(), &id.0]),
+                supervisor,
+            };
+            if let Err(error) = port.register(registration) {
+                // 開始許可（最初の発言）を出す前なので、準備した子を回収して起動を断る。
+                let mut child = lock(&stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(AgentError::Spawn(format!(
+                    "bot_pause_stop_registration_failed: {error:?}"
+                )));
+            }
+        }
         let reader = {
             let stdin = Arc::clone(&stdin);
             let machine = Arc::clone(&machine);
@@ -241,7 +274,14 @@ where
             .sessions
             .remove(session)
             .ok_or_else(|| AgentError::NotOwned(session.clone()))?;
-        self.shutdown(handle)
+        let closed = self.shutdown(handle);
+        // 回収まで済ませたセッションは登録から外す（失敗したときは、未確認のまま残す）。
+        if closed.is_ok()
+            && let Some(port) = &self.stop_port
+        {
+            port.forget(&session.0);
+        }
+        closed
     }
 
     fn drain_events(&mut self) -> Vec<DeckEvent> {
@@ -262,6 +302,45 @@ where
 
     fn executor_name(&self) -> &'static str {
         self.launcher.executor().name()
+    }
+}
+
+/// 子プロセスの OS ハンドル（stdin 側が持つ `kill`／`wait`）を持つ監督者。runtime の Mutex を通らず、
+/// セッションごとの Arc だけで動く。
+struct ChildSupervisor<W> {
+    stdin: Arc<Mutex<W>>,
+    machine: Arc<Mutex<Box<dyn ExecutorSession>>>,
+    events: Sinks,
+    grace: Duration,
+}
+
+impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
+    fn interrupt(&self) -> Result<(), String> {
+        let request_id = new_uuid().map_err(|e| e.to_string())?;
+        let out = {
+            let mut machine = lock(&self.machine);
+            machine
+                .interrupt(&request_id, now())
+                .map_err(|e| e.to_string())?
+        };
+        emit(&self.events, out.events, out.spans);
+        write_lines(&self.stdin, &out.replies).map_err(|e| e.to_string())
+    }
+
+    fn terminate_and_reap(&self) -> Result<(), String> {
+        {
+            let mut child = lock(&self.stdin);
+            // 終わっていれば kill は要らない。失敗しても、回収できたかを下の wait で決める。
+            let _ = child.kill();
+        }
+        reap(&self.stdin, self.grace).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn observe(&self) -> Observation {
+        match lock(&self.stdin).try_wait() {
+            Ok(Some(_)) => Observation::ExitedAndReaped,
+            _ => Observation::Alive,
+        }
     }
 }
 

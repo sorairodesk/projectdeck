@@ -369,6 +369,10 @@ impl Service {
     /// 決めたチャンネルに新しい発言があれば、統括 bot に1通知らせる。`check_minutes` ごとに1回だけ
     /// 見るので、短い間隔で呼んでよい。統括 bot がいなければ見ない。
     pub fn slack_tick(&self) {
+        // bot 一時停止（#773）：停止中は、統括 bot への新規の知らせ・起動をしない。
+        if !self.bot_running() {
+            return;
+        }
         let Some(access) = self.slack.get() else {
             return;
         };

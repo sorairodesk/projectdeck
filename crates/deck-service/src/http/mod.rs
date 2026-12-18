@@ -43,6 +43,7 @@ use crate::{Intervals, Service, Subscription, view, web};
 mod attention;
 mod auth;
 mod calibration_stats;
+mod bot_control;
 mod devices;
 mod dot;
 mod export;
@@ -99,11 +100,13 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         };
         let handler = move |State(service): State<Arc<Service>>,
                             mod_origin_only: Option<Extension<auth::ModOriginOnly>>,
+                            authenticated: Option<Extension<auth::Authenticated>>,
                             params: RawPathParams,
                             uri: Uri,
                             headers: HeaderMap,
                             body: Body| async move {
             let mod_origin_only = mod_origin_only.is_some();
+            let authenticated = authenticated.is_some();
             let params: Vec<String> = params.iter().map(|(_, v)| v.to_string()).collect();
             if route == Route::State(StateRoute::StreamEvents) {
                 return state::stream_events(service, &uri, &headers)
@@ -149,6 +152,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
                     headers: &headers,
                     payload: &body,
                     mod_origin_only,
+                    authenticated,
                 };
                 dispatch(&service, route, &req)
             })
@@ -275,6 +279,13 @@ pub fn spawn_background(service: Arc<Service>, every: Intervals) -> Vec<JoinHand
     let mut tasks = vec![
         repeat(service.clone(), every.runtime, |s| {
             s.pump_runtime();
+            Ok(())
+        }),
+        // 停止の進行（#773）：Pausing の確認対象を実測し、そろえば Paused に確定する。Running では何もしない。
+        repeat(service.clone(), every.runtime, |s| {
+            if let Err(error) = s.bot_drive() {
+                eprintln!("deck-service: bot 停止の進行に失敗した: {}", error.message);
+            }
             Ok(())
         }),
         repeat(service.clone(), every.freshness, Service::refresh_freshness),
@@ -1023,6 +1034,8 @@ struct Req<'a> {
     /// トークンなしで、mod のオリジンだからと通した要求（[`auth::ModOriginOnly`]）。応答で
     /// 内部の文を見せない。
     mod_origin_only: bool,
+    /// トークンか Tailscale の利用者の見出しで認証できた要求（[`auth::Authenticated`]）。
+    authenticated: bool,
 }
 
 fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response, ApiError> {
@@ -1042,6 +1055,7 @@ fn dispatch(service: &Arc<Service>, route: Route, req: &Req) -> Result<Response,
         Route::Devices(route) => devices::dispatch(service, route, &req),
         Route::MergeQueue(route) => merge_queue::dispatch(service, route, &req),
         Route::Vault(route) => vault::dispatch(service, route, &req),
+        Route::BotControl(route) => bot_control::dispatch(service, route, &req),
     }
 }
 

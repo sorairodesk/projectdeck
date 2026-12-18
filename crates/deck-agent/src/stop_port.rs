@@ -1,0 +1,628 @@
+//! #773：プロセス内の停止ポート（設計書 §4「deck-agent の停止証拠」）。
+//!
+//! 単一の [`crate::AgentRuntime`] が起動時に [`StopPort`] へ接続し、実行を開始するたびに、子プロセス
+//! （とそのプロセスグループ）の OS ハンドルを持つ監督者 [`Supervisor`] を登録する。停止要求
+//! （[`BotStopRequest`]）は runtime の Mutex を取らず、登録表から引いた監督者へ直接届く。監督者が OS から
+//! 観測した終了・回収だけが、内部の完了チャネルを通って型付きの証拠（[`BotStopEvidence`]）になる。
+//!
+//! - 証拠はデータ面（HTTP／SSE／MCP）や子の stdout からは作れない。この型を作れるのは deck-agent の中だけ
+//!   （`BotStopEvidence` は `#[non_exhaustive]`）。
+//! - 中断の受付（[`StopResult::InterruptAcknowledged`]）は安全の証拠ではない。
+//! - 30 秒（[`STOP_DEADLINE`]）は要求受付からの総期限で、登録表の照会・監督通知・OS 観測・結果受領を
+//!   すべて含む。処理の途中で時計をやり直さない。
+//! - 登録表のロックは照会だけで放し、OS の待機中には持たない。
+
+use std::collections::HashMap;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+/// 停止要求の総期限。
+pub const STOP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// 要求の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StopOp {
+    /// 今のターンを打ち切る要求（プロセスが消えた証拠ではない）。
+    Interrupt,
+    /// プロセスの実終了と回収。
+    Terminate,
+    /// 書き込み能力が残っていないかの確認（観測だけ。止めない）。
+    CapabilityCheck,
+}
+
+/// 監督者が OS から観測した、子の状態。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    /// まだ動いている（書き込み能力が残り得る）。
+    Alive,
+    /// 終了して回収した（子とプロセスグループを含む）。
+    ExitedAndReaped,
+    /// 終了していないが、書き込み能力の失効を監督側が証明できる。
+    WriteRevoked,
+}
+
+/// 子プロセスの OS ハンドルを持つ監督者。
+pub trait Supervisor: Send + Sync {
+    /// 今のターンを打ち切る。
+    fn interrupt(&self) -> Result<(), String>;
+    /// プロセスを終わらせて回収する。
+    fn terminate_and_reap(&self) -> Result<(), String>;
+    /// OS から見た今の状態。子・派生ジョブまで確かめられないときは `Alive` を返す。
+    fn observe(&self) -> Observation;
+}
+
+/// 登録の内容。名前や PID だけの予約は登録にならない。
+#[derive(Clone)]
+pub struct Registration {
+    pub execution_id: String,
+    /// 起動の役割（`dot`／`work` など）。所有範囲の判定は呼ぶ側が行う。
+    pub role: String,
+    /// 対象区画の digest（作業フォルダなどから作る）。
+    pub scope_digest: String,
+    pub supervisor: Arc<dyn Supervisor>,
+}
+
+/// 登録の結果。以後の要求はこの世代と照合する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Registered {
+    pub execution_id: String,
+    pub execution_generation: u64,
+    pub service_boot: u64,
+}
+
+/// 停止要求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotStopRequest {
+    pub request_id: String,
+    pub stop_generation: u64,
+    pub execution_id: String,
+    pub execution_generation: u64,
+    pub service_boot: u64,
+    pub scope_digest: String,
+    pub op: StopOp,
+}
+
+/// 結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopResult {
+    InterruptAcknowledged,
+    ExitedAndReaped,
+    WriteRevoked,
+    Unknown,
+}
+
+/// 停止の証拠。作れるのは監督者の完了チャネルを経由した [`StopPort`] だけ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BotStopEvidence {
+    pub request_id: String,
+    pub stop_generation: u64,
+    pub execution_id: String,
+    pub execution_generation: u64,
+    pub service_boot: u64,
+    pub scope_digest: String,
+    pub op: StopOp,
+    pub result: StopResult,
+    /// 子と派生ジョブまで確かめた範囲。
+    pub children_checked: bool,
+    /// 残存能力・未確認の理由。
+    pub unknown_reason: Option<String>,
+}
+
+impl BotStopEvidence {
+    /// 書き込み能力がないと確認できた証拠か。`InterruptAcknowledged` と `Unknown` は含めない。
+    pub fn proves_no_write(&self) -> bool {
+        matches!(
+            self.result,
+            StopResult::ExitedAndReaped | StopResult::WriteRevoked
+        ) && self.children_checked
+    }
+}
+
+/// 停止要求の失敗。いずれも安全の証拠にならない（Pausing を維持する）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopError {
+    /// 登録がない・世代が違う（未登録）。
+    NotRegistered(String),
+    /// 期限内に証拠が届かない。
+    Timeout,
+    /// 届いた証拠の相関・世代・digest が要求と一致しない。
+    Mismatch(String),
+    /// ポートが閉じている（登録を受けない）。
+    Closed,
+}
+
+struct Entry {
+    registration: Registration,
+    generation: u64,
+}
+
+struct Registry {
+    entries: HashMap<String, Entry>,
+    /// 実行IDごとに次の世代。登録を消しても使い回さない。
+    next_generation: HashMap<String, u64>,
+    closed: bool,
+}
+
+/// 停止ポート。複製しても同じ登録表を指す。
+#[derive(Clone)]
+pub struct StopPort {
+    service_boot: u64,
+    registry: Arc<Mutex<Registry>>,
+}
+
+impl StopPort {
+    /// `service_boot` は Service の起動世代（実行の受付記録と同じ値を使う）。
+    pub fn new(service_boot: u64) -> Self {
+        Self {
+            service_boot,
+            registry: Arc::new(Mutex::new(Registry {
+                entries: HashMap::new(),
+                next_generation: HashMap::new(),
+                closed: false,
+            })),
+        }
+    }
+
+    pub fn service_boot(&self) -> u64 {
+        self.service_boot
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Registry> {
+        self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 登録を受けなくする（登録できない実行は起動を拒否する側の試験・停止用）。
+    pub fn close(&self) {
+        self.lock().closed = true;
+    }
+
+    /// 実行を登録する。同じ実行IDの前の登録は新しい世代で置き換える。
+    pub fn register(&self, registration: Registration) -> Result<Registered, StopError> {
+        if registration.execution_id.is_empty() || registration.scope_digest.is_empty() {
+            return Err(StopError::NotRegistered(
+                "実行IDまたは区画 digest が空".into(),
+            ));
+        }
+        let mut registry = self.lock();
+        if registry.closed {
+            return Err(StopError::Closed);
+        }
+        let next = registry
+            .next_generation
+            .entry(registration.execution_id.clone())
+            .or_insert(1);
+        let generation = *next;
+        *next += 1;
+        let registered = Registered {
+            execution_id: registration.execution_id.clone(),
+            execution_generation: generation,
+            service_boot: self.service_boot,
+        };
+        registry.entries.insert(
+            registration.execution_id.clone(),
+            Entry {
+                registration,
+                generation,
+            },
+        );
+        Ok(registered)
+    }
+
+    /// 登録を消す（実行が終わって回収済みのとき）。世代は使い回さない。
+    pub fn forget(&self, execution_id: &str) {
+        self.lock().entries.remove(execution_id);
+    }
+
+    /// 登録されている実行（実行ID、世代、役割、区画 digest）。
+    pub fn registered(&self) -> Vec<(Registered, String, String)> {
+        let registry = self.lock();
+        let mut all: Vec<_> = registry
+            .entries
+            .values()
+            .map(|entry| {
+                (
+                    Registered {
+                        execution_id: entry.registration.execution_id.clone(),
+                        execution_generation: entry.generation,
+                        service_boot: self.service_boot,
+                    },
+                    entry.registration.role.clone(),
+                    entry.registration.scope_digest.clone(),
+                )
+            })
+            .collect();
+        all.sort_by(|a, b| a.0.execution_id.cmp(&b.0.execution_id));
+        all
+    }
+
+    /// 停止要求を出し、`deadline`（要求受付の時刻 + [`STOP_DEADLINE`]）までに届く証拠を待つ。
+    ///
+    /// runtime の Mutex は取らない。登録表のロックは監督者を引くあいだだけ持つ。監督者の操作は別のスレッドで
+    /// 行い、結果は内部の完了チャネルで受ける。
+    pub fn request(
+        &self,
+        request: BotStopRequest,
+        deadline: Instant,
+    ) -> Result<BotStopEvidence, StopError> {
+        let supervisor = {
+            let registry = self.lock();
+            let entry = registry
+                .entries
+                .get(&request.execution_id)
+                .ok_or_else(|| StopError::NotRegistered(request.execution_id.clone()))?;
+            if entry.generation != request.execution_generation
+                || self.service_boot != request.service_boot
+                || entry.registration.scope_digest != request.scope_digest
+            {
+                return Err(StopError::Mismatch(
+                    "実行世代・起動世代・区画 digest が登録と違う".into(),
+                ));
+            }
+            Arc::clone(&entry.registration.supervisor)
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(StopError::Timeout);
+        }
+        let (sender, completion) = mpsc::channel::<BotStopEvidence>();
+        let sent = request.clone();
+        let children_checked = true;
+        thread::spawn(move || {
+            let (result, reason) = run(&*supervisor, sent.op);
+            let evidence = BotStopEvidence {
+                request_id: sent.request_id,
+                stop_generation: sent.stop_generation,
+                execution_id: sent.execution_id,
+                execution_generation: sent.execution_generation,
+                service_boot: sent.service_boot,
+                scope_digest: sent.scope_digest,
+                op: sent.op,
+                result,
+                children_checked,
+                unknown_reason: reason,
+            };
+            // 受け手が期限で去っていれば送れないが、それでよい。
+            let _ = sender.send(evidence);
+        });
+        let evidence = match completion.recv_timeout(remaining) {
+            Ok(evidence) => evidence,
+            Err(RecvTimeoutError::Timeout) => return Err(StopError::Timeout),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(StopError::Mismatch("完了チャネルが証拠なしで閉じた".into()));
+            }
+        };
+        if evidence.request_id != request.request_id
+            || evidence.stop_generation != request.stop_generation
+            || evidence.execution_id != request.execution_id
+            || evidence.execution_generation != request.execution_generation
+            || evidence.service_boot != request.service_boot
+            || evidence.scope_digest != request.scope_digest
+        {
+            return Err(StopError::Mismatch("証拠の相関が要求と一致しない".into()));
+        }
+        Ok(evidence)
+    }
+}
+
+fn run(supervisor: &dyn Supervisor, op: StopOp) -> (StopResult, Option<String>) {
+    match op {
+        StopOp::Interrupt => match supervisor.interrupt() {
+            Ok(()) => (
+                StopResult::InterruptAcknowledged,
+                Some("中断の受付だけで、書き込み能力の失効は未確認".into()),
+            ),
+            Err(error) => (StopResult::Unknown, Some(error)),
+        },
+        StopOp::Terminate => {
+            if let Err(error) = supervisor.terminate_and_reap() {
+                return (StopResult::Unknown, Some(error));
+            }
+            observed(supervisor.observe())
+        }
+        StopOp::CapabilityCheck => observed(supervisor.observe()),
+    }
+}
+
+fn observed(observation: Observation) -> (StopResult, Option<String>) {
+    match observation {
+        Observation::ExitedAndReaped => (StopResult::ExitedAndReaped, None),
+        Observation::WriteRevoked => (StopResult::WriteRevoked, None),
+        Observation::Alive => (
+            StopResult::Unknown,
+            Some("プロセスが生きていて、書き込み能力の失効を証明できない".into()),
+        ),
+    }
+}
+
+/// 区画の digest（作業フォルダなど、実行が書き込める場所の識別から作る）。
+pub fn scope_digest(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// 試験用の監督者。実プロセスなしで、観測の結果と待ち時間を決められる。
+pub struct FakeSupervisor {
+    state: Mutex<FakeState>,
+}
+
+struct FakeState {
+    observation: Observation,
+    /// `terminate_and_reap` のあとに `observe` が返す状態。
+    after_terminate: Observation,
+    delay: Duration,
+    interrupts: u32,
+    terminations: u32,
+}
+
+impl FakeSupervisor {
+    pub fn alive() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(FakeState {
+                observation: Observation::Alive,
+                after_terminate: Observation::ExitedAndReaped,
+                delay: Duration::ZERO,
+                interrupts: 0,
+                terminations: 0,
+            }),
+        })
+    }
+
+    pub fn exited() -> Arc<Self> {
+        let fake = Self::alive();
+        fake.set_observation(Observation::ExitedAndReaped);
+        fake
+    }
+
+    pub fn set_observation(&self, observation: Observation) {
+        self.state.lock().unwrap().observation = observation;
+    }
+
+    /// `terminate_and_reap` を呼んでも `observe` が変わらない（回収できない）ようにする。
+    pub fn set_after_terminate(&self, observation: Observation) {
+        self.state.lock().unwrap().after_terminate = observation;
+    }
+
+    /// 監督者の操作に時間がかかるようにする（期限の試験）。
+    pub fn set_delay(&self, delay: Duration) {
+        self.state.lock().unwrap().delay = delay;
+    }
+
+    pub fn interrupts(&self) -> u32 {
+        self.state.lock().unwrap().interrupts
+    }
+
+    pub fn terminations(&self) -> u32 {
+        self.state.lock().unwrap().terminations
+    }
+
+    fn pause(&self) {
+        let delay = self.state.lock().unwrap().delay;
+        if !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+}
+
+impl Supervisor for FakeSupervisor {
+    fn interrupt(&self) -> Result<(), String> {
+        self.pause();
+        self.state.lock().unwrap().interrupts += 1;
+        Ok(())
+    }
+
+    fn terminate_and_reap(&self) -> Result<(), String> {
+        self.pause();
+        let mut state = self.state.lock().unwrap();
+        state.terminations += 1;
+        state.observation = state.after_terminate;
+        Ok(())
+    }
+
+    fn observe(&self) -> Observation {
+        self.pause();
+        self.state.lock().unwrap().observation
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registration(id: &str, supervisor: Arc<dyn Supervisor>) -> Registration {
+        Registration {
+            execution_id: id.into(),
+            role: "work".into(),
+            scope_digest: scope_digest(&["/work", id]),
+            supervisor,
+        }
+    }
+
+    fn request(registered: &Registered, digest: &str, op: StopOp) -> BotStopRequest {
+        BotStopRequest {
+            request_id: "req-1".into(),
+            stop_generation: 3,
+            execution_id: registered.execution_id.clone(),
+            execution_generation: registered.execution_generation,
+            service_boot: registered.service_boot,
+            scope_digest: digest.into(),
+            op,
+        }
+    }
+
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn registration_gets_a_generation_and_the_boot() {
+        let port = StopPort::new(7);
+        let a = port
+            .register(registration("s1", FakeSupervisor::alive()))
+            .unwrap();
+        assert_eq!((a.execution_generation, a.service_boot), (1, 7));
+        let b = port
+            .register(registration("s1", FakeSupervisor::alive()))
+            .unwrap();
+        assert_eq!(b.execution_generation, 2);
+        port.forget("s1");
+        // 消しても世代は使い回さない。
+        let c = port
+            .register(registration("s1", FakeSupervisor::alive()))
+            .unwrap();
+        assert_eq!(c.execution_generation, 3);
+        assert_eq!(port.registered().len(), 1);
+    }
+
+    #[test]
+    fn closed_port_or_empty_registration_is_refused() {
+        let port = StopPort::new(1);
+        port.close();
+        assert_eq!(
+            port.register(registration("s1", FakeSupervisor::alive())),
+            Err(StopError::Closed)
+        );
+        let open = StopPort::new(1);
+        let mut empty = registration("", FakeSupervisor::alive());
+        assert!(matches!(
+            open.register(empty.clone()),
+            Err(StopError::NotRegistered(_))
+        ));
+        empty.execution_id = "s".into();
+        empty.scope_digest.clear();
+        assert!(matches!(
+            open.register(empty),
+            Err(StopError::NotRegistered(_))
+        ));
+    }
+
+    #[test]
+    fn terminate_with_reap_is_the_only_proof_of_exit() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::alive();
+        let reg = port.register(registration("s1", fake.clone())).unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+
+        // 中断の受付だけでは安全の証拠にならない。
+        let ack = port
+            .request(request(&reg, &digest, StopOp::Interrupt), soon())
+            .unwrap();
+        assert_eq!(ack.result, StopResult::InterruptAcknowledged);
+        assert!(!ack.proves_no_write());
+
+        // 生きたままの能力確認は未確認。
+        let alive = port
+            .request(request(&reg, &digest, StopOp::CapabilityCheck), soon())
+            .unwrap();
+        assert_eq!(alive.result, StopResult::Unknown);
+        assert!(!alive.proves_no_write());
+
+        // 実終了と回収の観測で初めて証拠になる。
+        let done = port
+            .request(request(&reg, &digest, StopOp::Terminate), soon())
+            .unwrap();
+        assert_eq!(done.result, StopResult::ExitedAndReaped);
+        assert!(done.proves_no_write());
+        assert_eq!((fake.interrupts(), fake.terminations()), (1, 1));
+    }
+
+    #[test]
+    fn terminate_that_cannot_reap_is_unknown() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::alive();
+        fake.set_after_terminate(Observation::Alive);
+        let reg = port.register(registration("s1", fake)).unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+        let evidence = port
+            .request(request(&reg, &digest, StopOp::Terminate), soon())
+            .unwrap();
+        assert_eq!(evidence.result, StopResult::Unknown);
+        assert!(!evidence.proves_no_write());
+    }
+
+    #[test]
+    fn mismatched_generation_boot_or_digest_is_refused() {
+        let port = StopPort::new(1);
+        let reg = port
+            .register(registration("s1", FakeSupervisor::exited()))
+            .unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+        let mut stale = request(&reg, &digest, StopOp::CapabilityCheck);
+        stale.execution_generation += 1;
+        assert!(matches!(
+            port.request(stale, soon()),
+            Err(StopError::Mismatch(_))
+        ));
+        let mut boot = request(&reg, &digest, StopOp::CapabilityCheck);
+        boot.service_boot = 99;
+        assert!(matches!(
+            port.request(boot, soon()),
+            Err(StopError::Mismatch(_))
+        ));
+        assert!(matches!(
+            port.request(request(&reg, "other", StopOp::CapabilityCheck), soon()),
+            Err(StopError::Mismatch(_))
+        ));
+        let mut missing = request(&reg, &digest, StopOp::CapabilityCheck);
+        missing.execution_id = "nope".into();
+        assert!(matches!(
+            port.request(missing, soon()),
+            Err(StopError::NotRegistered(_))
+        ));
+    }
+
+    #[test]
+    fn deadline_covers_the_whole_request() {
+        let port = StopPort::new(1);
+        let fake = FakeSupervisor::exited();
+        fake.set_delay(Duration::from_millis(400));
+        let reg = port.register(registration("s1", fake)).unwrap();
+        let digest = scope_digest(&["/work", "s1"]);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        assert_eq!(
+            port.request(request(&reg, &digest, StopOp::CapabilityCheck), deadline),
+            Err(StopError::Timeout)
+        );
+        // 期限を過ぎた要求は、監督者に触れずに断る。
+        let past = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            port.request(request(&reg, &digest, StopOp::CapabilityCheck), past),
+            Err(StopError::Timeout)
+        );
+    }
+
+    /// 長い呼出しが登録表のロックを占有しない（ほかの登録・照会が進む）。
+    #[test]
+    fn slow_supervisor_does_not_hold_the_registry() {
+        let port = StopPort::new(1);
+        let slow = FakeSupervisor::exited();
+        slow.set_delay(Duration::from_millis(500));
+        let reg = port.register(registration("slow", slow)).unwrap();
+        let digest = scope_digest(&["/work", "slow"]);
+        let background = {
+            let port = port.clone();
+            let request = request(&reg, &digest, StopOp::CapabilityCheck);
+            thread::spawn(move || port.request(request, Instant::now() + Duration::from_secs(3)))
+        };
+        thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        port.register(registration("other", FakeSupervisor::alive()))
+            .unwrap();
+        assert_eq!(port.registered().len(), 2);
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(background.join().unwrap().is_ok());
+    }
+}

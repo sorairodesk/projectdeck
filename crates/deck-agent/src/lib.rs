@@ -38,6 +38,7 @@ mod risk;
 mod runtime;
 mod spec;
 mod stamp;
+mod stop_port;
 #[cfg(test)]
 mod testing;
 mod trace;
@@ -58,5 +59,6 @@ pub use review_antigravity::*;
 pub use risk::*;
 pub use runtime::*;
 pub use spec::*;
+pub use stop_port::*;
 pub use stamp::*;
 pub use weekly_pick::*;

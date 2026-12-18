@@ -1,0 +1,791 @@
+//! 外部発行（PR ラベルの付与など）を挟む台帳の記録と、停止中の照合・所有者の別承認による回収。
+//!
+//! 照合は GitHub の読取りと台帳の更新だけ。ラベル削除・Actions 取消・Ready 化・再投入はしない。2xx・取消受付・
+//! ラベル不在だけでは回収済みとしない（`label_absent`／`label_retained_inert` の全条件が必要）。
+
+use deck_api::{
+    ApiError, ApiErrorKind, BotApprovalKind, BotControlCommand, BotControlResponse, BotOperation,
+    BotPhase, BotScope, Timestamp,
+};
+use deck_store::BotTable;
+use serde_json::json;
+
+use super::ledger::{
+    APPROVAL_TTL_SECS, Approval, ApprovalStatus, IssuanceKind, IssuanceRow, IssuanceState,
+    fingerprint,
+};
+use super::machine::{self, Audit, Ctx};
+use super::ops::{BotActor, conflict, forbidden};
+use super::ports::LabelObservation;
+use super::scope;
+use super::state::{BotState, Item, ItemKind, ItemStatus};
+use crate::service::{Service, api_error, internal, lock};
+
+/// 台帳に残す対象。
+pub(crate) struct IssueTarget<'a> {
+    /// 正規の repo ID（`owner/name`）。確定できなければ `None`（範囲は `instance_all`）。
+    pub repo: Option<&'a str>,
+    pub pr: u32,
+    pub head_sha: &'a str,
+    pub label: &'a str,
+    pub entry_id: Option<&'a str>,
+}
+
+pub(crate) struct IssueTicket {
+    pub operation_id: String,
+    pub generation: u64,
+}
+
+pub(crate) enum IssueResult {
+    /// 送信が成功した。
+    Applied,
+    /// 送られなかったと確定した（コマンドが起動できない・認証切れ）。
+    NotSent,
+    /// 通信失敗など、結果が分からない。
+    Indeterminate(String),
+}
+
+/// 1行の照合の結果。
+pub(super) enum Verdict {
+    /// 送信中（結果の記録待ち）。
+    Waiting(String),
+    /// 確認できない。理由・次に必要な証拠。
+    Unresolved(String),
+    /// `label_absent` が全条件で成立した。
+    Absent(String),
+    /// `label_retained_inert` が全条件で成立した。
+    Inert(String),
+}
+
+impl Service {
+    fn bot_op_id(&self) -> String {
+        format!(
+            "op-{}-{}-{}",
+            self.bot_boot_generation(),
+            self.clock.now().unix_secs(),
+            self.bot_next_counter()
+        )
+    }
+
+    /// 送信の前に、追跡を永続化する。外部発行ロック（`bot.lock`）の内側で、Running・世代・保護範囲を再照合し、
+    /// 送信着手の記録がコミットできた場合だけ通信へ渡す。停止が先なら、何も記録せず断る（未送信の予約は失効）。
+    pub(crate) fn bot_issue_begin(&self, target: &IssueTarget<'_>) -> Result<IssueTicket, ApiError> {
+        let _serial = lock(&self.bot.lock);
+        if !self.bot_running() {
+            return Err(conflict("bot_pause_fenced", "bot は停止中なので、外部発行しない"));
+        }
+        let (state, _) = self.bot_read().map_err(internal)?;
+        if state.phase != BotPhase::Running {
+            return Err(conflict("bot_pause_fenced", "bot は停止中なので、外部発行しない"));
+        }
+        let repo = target.repo.map(scope::canonical_repo);
+        let item_scope = scope::item_scope(repo.as_deref());
+        if let Some(held) = machine::write_blocked(&state, &item_scope) {
+            return Err(conflict(
+                "bot_pause_handoff_scope_held",
+                format!(
+                    "{} は保護中の範囲 {} と重なる（排他を伴う場合は repo 全体が読取り専用）",
+                    scope::label(&item_scope),
+                    scope::label(&held.scope)
+                ),
+            ));
+        }
+        let print = fingerprint(
+            IssuanceKind::LabelAdd,
+            repo.as_deref(),
+            Some(target.pr),
+            Some(target.head_sha),
+            Some(target.label),
+            None,
+        );
+        // 同じ対象の未解決操作は一意にする（重複の副作用を再発行しない）。
+        if self
+            .bot_docs::<IssuanceRow>(BotTable::Issuance)?
+            .iter()
+            .any(|row| row.fingerprint == print && row.state.open())
+        {
+            return Err(conflict(
+                "bot_pause_handoff_unresolved",
+                "同じ対象の未解決の外部発行が残っている",
+            ));
+        }
+        let now = self.clock.now();
+        let row = IssuanceRow {
+            operation_id: self.bot_op_id(),
+            parent_operation_id: None,
+            approval_id: None,
+            kind: IssuanceKind::LabelAdd,
+            generation: state.generation,
+            stop_generation: None,
+            repo,
+            pr: Some(target.pr),
+            head_sha: Some(target.head_sha.to_string()),
+            label: Some(target.label.to_string()),
+            entry_id: target.entry_id.map(str::to_string),
+            run_id: None,
+            run_attempt: None,
+            fingerprint: print,
+            state: IssuanceState::Sending,
+            evidence: None,
+            note: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let ticket = IssueTicket {
+            operation_id: row.operation_id.clone(),
+            generation: state.generation,
+        };
+        self.bot_write_docs(
+            &[],
+            vec![(
+                BotTable::Issuance,
+                row.operation_id.clone(),
+                serde_json::to_string(&row).map_err(internal)?,
+            )],
+        )?;
+        lock(&self.bot.inflight).insert(row.operation_id);
+        Ok(ticket)
+    }
+
+    /// 送信の結果を台帳に残す。停止中でも書く（排出のために結果が要る）。書けなければ、結果不明のまま残る。
+    pub(crate) fn bot_issue_finish(&self, ticket: &IssueTicket, result: IssueResult) {
+        let outcome = (|| -> Result<(), ApiError> {
+            let _serial = lock(&self.bot.lock);
+            let Some(mut row) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &ticket.operation_id)? else {
+                return Ok(());
+            };
+            row.state = match &result {
+                IssueResult::Applied => IssuanceState::Sent,
+                IssueResult::NotSent => IssuanceState::NotSent,
+                IssueResult::Indeterminate(why) => {
+                    row.note = Some(why.clone());
+                    IssuanceState::Unresolved
+                }
+            };
+            row.updated_at = self.clock.now();
+            self.bot_write_docs(
+                &[],
+                vec![(
+                    BotTable::Issuance,
+                    row.operation_id.clone(),
+                    serde_json::to_string(&row).map_err(internal)?,
+                )],
+            )
+        })();
+        lock(&self.bot.inflight).remove(&ticket.operation_id);
+        if let Err(error) = outcome {
+            // 結果を記録できないときは、結果不明のまま残る（再起動時に `Sending` が `Unresolved` になる）。
+            eprintln!("deck-service: 外部発行台帳に結果を書けない: {}", error.message);
+        }
+    }
+
+    /// 通常の entry を保存できた。台帳の追跡を終える（参照で対応づけるだけで、重複・再実行は起こさない）。
+    pub(crate) fn bot_issue_settle(&self, ticket: &IssueTicket) {
+        let outcome = (|| -> Result<(), ApiError> {
+            let _serial = lock(&self.bot.lock);
+            let Some(mut row) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &ticket.operation_id)? else {
+                return Ok(());
+            };
+            if row.state == IssuanceState::Sent {
+                row.state = IssuanceState::Settled;
+                row.updated_at = self.clock.now();
+                self.bot_write_docs(
+                    &[],
+                    vec![(
+                        BotTable::Issuance,
+                        row.operation_id.clone(),
+                        serde_json::to_string(&row).map_err(internal)?,
+                    )],
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            eprintln!("deck-service: 外部発行台帳を確定できない: {}", error.message);
+        }
+    }
+
+    pub(super) fn bot_issuance_open_rows(&self) -> Result<Vec<IssuanceRow>, ApiError> {
+        Ok(self
+            .bot_docs::<IssuanceRow>(BotTable::Issuance)?
+            .into_iter()
+            .filter(|row| row.state.open())
+            .collect())
+    }
+
+    /// 台帳の1行を、読取りだけで照合する（取引の外で呼ぶ）。
+    pub(super) fn bot_reconcile_row(&self, row: &IssuanceRow) -> Verdict {
+        if row.state == IssuanceState::Sending {
+            return if lock(&self.bot.inflight).contains(&row.operation_id) {
+                Verdict::Waiting("送信中（結果の記録待ち）".into())
+            } else {
+                Verdict::Unresolved("送信に着手したが結果を記録していない（結果不明）".into())
+            };
+        }
+        let port = lock(&self.bot.handoff).clone();
+        let (Some(repo), Some(head)) = (row.repo.as_deref(), row.head_sha.as_deref()) else {
+            return match (row.kind, row.run_id, row.repo.as_deref()) {
+                (IssuanceKind::RunCancel, Some(_), Some(_)) => self.reconcile_run_child(row, &*port),
+                _ => Verdict::Unresolved("repo・head を確定できず、GitHub を照合できない".into()),
+            };
+        };
+        match row.kind {
+            IssuanceKind::LabelRemove => return self.reconcile_label_child(row, &*port),
+            IssuanceKind::RunCancel => return self.reconcile_run_child(row, &*port),
+            IssuanceKind::LabelAdd => {}
+        }
+        let (Some(pr), Some(label)) = (row.pr, row.label.as_deref()) else {
+            return Verdict::Unresolved("PR・ラベルを確定できない".into());
+        };
+        let label_state = match port.read_label(repo, pr, label) {
+            Ok(state) => state,
+            Err(error) => return Verdict::Unresolved(format!("回収未確認（ラベルを読めない）: {error}")),
+        };
+        let runs = match port.read_runs(repo, head) {
+            Ok(runs) => runs,
+            Err(error) => return Verdict::Unresolved(format!("回収未確認（run を読めない）: {error}")),
+        };
+        if runs.iter().any(|r| r.history_expired && !r.write_revoked) {
+            return Verdict::Unresolved(
+                "履歴期限切れ・終端未確認（当時の終端監査か書込み能力失効の検証が要る）".into(),
+            );
+        }
+        if let Some(run) = runs.iter().find(|r| !r.terminal && !r.write_revoked) {
+            return Verdict::Unresolved(format!(
+                "派生 run {}@{} の終端または書込み能力の失効が未確認",
+                run.run_id, run.attempt
+            ));
+        }
+        match port.late_events_excluded(repo, head) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Verdict::Unresolved("遅着の発行要求・既送イベントの除外が未確認".into());
+            }
+            Err(error) => return Verdict::Unresolved(format!("回収未確認: {error}")),
+        }
+        match label_state {
+            LabelObservation::Absent => Verdict::Absent(format!(
+                "label_absent: ラベル不在・派生 run {} 件が終端/失効・遅着なし",
+                runs.len()
+            )),
+            LabelObservation::Present => match port.inert_proof(repo, pr, label) {
+                Ok(proof) if proof.complete() => Verdict::Inert(
+                    "label_retained_inert: イベント限定・既発行世代の失効・Deck の永続除外".into(),
+                ),
+                Ok(_) => Verdict::Unresolved(
+                    "ラベルが残っている。回収未確認（label_retained_inert の証拠が不足）".into(),
+                ),
+                Err(error) => Verdict::Unresolved(format!("ラベルが残っている。回収未確認: {error}")),
+            },
+        }
+    }
+
+    fn reconcile_label_child(&self, row: &IssuanceRow, port: &dyn super::ports::HandoffPort) -> Verdict {
+        let (Some(repo), Some(pr), Some(label)) = (row.repo.as_deref(), row.pr, row.label.as_deref()) else {
+            return Verdict::Unresolved("ラベル削除の対象を確定できない".into());
+        };
+        match port.read_label(repo, pr, label) {
+            Ok(LabelObservation::Absent) => Verdict::Absent("ラベル削除を読取りで確認した".into()),
+            Ok(LabelObservation::Present) => Verdict::Unresolved("ラベルがまだ残っている".into()),
+            Err(error) => Verdict::Unresolved(format!("ラベルを読めない: {error}")),
+        }
+    }
+
+    fn reconcile_run_child(&self, row: &IssuanceRow, port: &dyn super::ports::HandoffPort) -> Verdict {
+        let (Some(repo), Some(run_id), Some(attempt), Some(head)) =
+            (row.repo.as_deref(), row.run_id, row.run_attempt, row.head_sha.as_deref())
+        else {
+            return Verdict::Unresolved("run 取消の対象を確定できない".into());
+        };
+        match port.read_runs(repo, head) {
+            Ok(runs) => match runs.iter().find(|r| r.run_id == run_id && r.attempt == attempt) {
+                Some(run) if run.terminal || run.write_revoked => {
+                    Verdict::Absent("run の終端を読取りで確認した".into())
+                }
+                Some(_) => Verdict::Unresolved("run がまだ終端でない".into()),
+                None => Verdict::Unresolved("run を読み取れない（履歴期限切れ・終端未確認）".into()),
+            },
+            Err(error) => Verdict::Unresolved(format!("run を読めない: {error}")),
+        }
+    }
+
+    /// 照合の結果を、制御状態（項目・永続除外）と台帳の行に反映する。呼ぶ側が版の比較更新で保存する。
+    pub(super) fn bot_apply_ledger(
+        &self,
+        state: &mut BotState,
+        ctx: &Ctx<'_>,
+        stop: u64,
+        mut row: IssuanceRow,
+        verdict: Verdict,
+        docs: &mut Vec<(BotTable, String, String)>,
+    ) {
+        let origin = row.stop_generation.unwrap_or(stop);
+        let before = serde_json::to_string(&row).unwrap_or_default();
+        if row.stop_generation.is_none() {
+            row.stop_generation = Some(stop);
+        }
+        let reference = row.operation_id.clone();
+        let item_scope = row.scope();
+        let mut ensure_item = |state: &mut BotState, detail: String| {
+            machine::add_item(
+                state,
+                Item {
+                    id: String::new(),
+                    kind: ItemKind::Ledger,
+                    scope: item_scope.clone(),
+                    origin_generation: origin,
+                    status: ItemStatus::Open,
+                    code: "bot_pause_handoff_unresolved".into(),
+                    detail,
+                    reference: reference.clone(),
+                    service_boot: None,
+                    created_at: ctx.now,
+                },
+            )
+        };
+        match verdict {
+            Verdict::Waiting(detail) | Verdict::Unresolved(detail) => {
+                let id = ensure_item(state, detail.clone());
+                if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
+                    item.detail = detail;
+                }
+                if row.state == IssuanceState::Sending && !lock(&self.bot.inflight).contains(&row.operation_id) {
+                    row.state = IssuanceState::Unresolved;
+                }
+            }
+            Verdict::Absent(evidence) => {
+                row.state = IssuanceState::RecoveredLabelAbsent;
+                row.evidence = Some(evidence);
+                if let Some(id) = ledger_item(state, &reference) {
+                    machine::resolve_item(state, &id);
+                }
+                // 永続除外があれば、`label_absent` が全条件で成立したので同じ書き込みで終了する。
+                retire_persistent(state, &reference);
+            }
+            Verdict::Inert(evidence) => {
+                row.state = IssuanceState::RetainedInert;
+                row.evidence = Some(evidence);
+                let existing = state.items.iter().any(|i| {
+                    i.kind == ItemKind::PersistentExclusion
+                        && i.reference == reference
+                        && i.status != ItemStatus::Resolved
+                });
+                if !existing {
+                    machine::add_persistent_exclusion(
+                        state,
+                        ctx,
+                        row.repo.as_deref(),
+                        &reference,
+                        "有効な永続除外（書込み保留）。ラベルの個別承認での除去と `label_absent` の再照合を案内",
+                        "bot_pause_handoff_unresolved",
+                        origin,
+                    );
+                }
+                if let Some(id) = ledger_item(state, &reference) {
+                    machine::resolve_item(state, &id);
+                }
+            }
+        }
+        if serde_json::to_string(&row).unwrap_or_default() != before {
+            row.updated_at = ctx.now;
+            if let Ok(body) = serde_json::to_string(&row) {
+                docs.push((BotTable::Issuance, row.operation_id.clone(), body));
+            }
+        }
+    }
+
+    /// 承認を作る（所有者のみ。呼ぶ側が認可を確認済み）。
+    pub(super) fn bot_new_approval(
+        &self,
+        state: &BotState,
+        owner: &str,
+        kind: BotApprovalKind,
+        command: &BotControlCommand,
+        now: Timestamp,
+    ) -> Result<Approval, ApiError> {
+        let mut approval = Approval {
+            approval_id: format!("approval-{}", self.bot_next_counter()),
+            kind,
+            owner: owner.to_string(),
+            issued_at: now,
+            expires_at: Timestamp::from_unix_secs(now.unix_secs() + APPROVAL_TTL_SECS).unwrap_or(now),
+            issued_generation: state.generation,
+            stop_generation: command.stop_generation,
+            execution_id: None,
+            execution_generation: None,
+            operation_id: None,
+            fingerprint: None,
+            run_id: None,
+            run_attempt: None,
+            request_id: command.request_id.clone(),
+            status: ApprovalStatus::Issued,
+            consumed_by: None,
+        };
+        match kind {
+            BotApprovalKind::ForceInterrupt | BotApprovalKind::ForceTerminate => {
+                let execution = command
+                    .execution_id
+                    .clone()
+                    .ok_or_else(|| api_error(ApiErrorKind::Invalid, "execution_id が要る"))?;
+                let generation = command
+                    .execution_generation
+                    .ok_or_else(|| api_error(ApiErrorKind::Invalid, "execution_generation が要る"))?;
+                if command.stop_generation.is_none() || command.stop_generation != state.stop_generation {
+                    return Err(conflict("bot_pause_fenced", "停止世代が今の停止と違う"));
+                }
+                // 承認は execution_id 1個・実行世代・停止世代に固定する（登録のない実行には発行しない）。
+                let registered = self
+                    .bot_port()
+                    .map(|p| p.registered())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|(r, _, _)| r.execution_id == execution && r.execution_generation == generation);
+                if !registered {
+                    return Err(conflict(
+                        "bot_pause_stop_registration_missing",
+                        "その実行・世代は監督に登録されていない",
+                    ));
+                }
+                approval.execution_id = Some(execution);
+                approval.execution_generation = Some(generation);
+            }
+            BotApprovalKind::HandoffRemoveLabel | BotApprovalKind::HandoffCancelRun => {
+                let op = command
+                    .operation_id
+                    .clone()
+                    .ok_or_else(|| api_error(ApiErrorKind::Invalid, "元の operation_id が要る"))?;
+                let row: IssuanceRow = self
+                    .bot_doc(BotTable::Issuance, &op)?
+                    .ok_or_else(|| api_error(ApiErrorKind::NotFound, "その台帳の項目はない"))?;
+                if row.parent_operation_id.is_some() {
+                    return Err(api_error(ApiErrorKind::Invalid, "承認は元の操作に対して発行する"));
+                }
+                approval.stop_generation = row.stop_generation;
+                approval.operation_id = Some(op);
+                if kind == BotApprovalKind::HandoffCancelRun {
+                    let (Some(run), Some(attempt)) = (command.run_id, command.run_attempt) else {
+                        return Err(api_error(ApiErrorKind::Invalid, "run_id と run_attempt が要る"));
+                    };
+                    approval.run_id = Some(run);
+                    approval.run_attempt = Some(attempt);
+                    approval.fingerprint = Some(fingerprint(
+                        IssuanceKind::RunCancel,
+                        row.repo.as_deref(),
+                        None,
+                        row.head_sha.as_deref(),
+                        None,
+                        Some((run, attempt)),
+                    ));
+                } else {
+                    approval.fingerprint = Some(fingerprint(
+                        IssuanceKind::LabelRemove,
+                        row.repo.as_deref(),
+                        row.pr,
+                        row.head_sha.as_deref(),
+                        row.label.as_deref(),
+                        None,
+                    ));
+                }
+            }
+        }
+        Ok(approval)
+    }
+
+    /// `resolve_handoff`：承認なしなら読取りの再照合（永続除外の終了を含む）。承認つきなら、所有者の個別承認で
+    /// ラベル削除・run 取消を1件だけ行う。
+    pub(super) fn bot_do_resolve_handoff(
+        &self,
+        actor: &BotActor,
+        origin: &str,
+        command: &BotControlCommand,
+        fingerprint_text: &str,
+    ) -> Result<BotControlResponse, ApiError> {
+        let operation = command
+            .operation_id
+            .clone()
+            .ok_or_else(|| api_error(ApiErrorKind::Invalid, "元の operation_id が要る"))?;
+        let parent: IssuanceRow = self
+            .bot_doc(BotTable::Issuance, &operation)?
+            .ok_or_else(|| api_error(ApiErrorKind::NotFound, "その台帳の項目はない"))?;
+        if parent.parent_operation_id.is_some() {
+            return Err(api_error(ApiErrorKind::Invalid, "元の操作の ID を指定する"));
+        }
+        let label = actor.label();
+        let Some(approval_id) = command.approval_id.clone() else {
+            // 読取りの再照合だけ（承認は消費しない）。
+            let verdict = self.bot_reconcile_row(&parent);
+            let _serial = lock(&self.bot.lock);
+            let (mut state, revision) = self.bot_read().map_err(internal)?;
+            self.bot_expect_rev(command, revision)?;
+            let ctx = Ctx { now: self.clock.now(), revision, actor: &label, origin };
+            let stop = state.stop_generation.unwrap_or(state.generation);
+            let mut docs = Vec::new();
+            self.bot_apply_ledger(&mut state, &ctx, stop, parent, verdict, &mut docs);
+            let audits = vec![Audit(json!({
+                "event": "handoff_rechecked", "actor": label, "origin": origin, "revision": revision,
+                "detail": {"operation_id": operation},
+            }))];
+            return self.bot_finish(revision, &state, audits, docs, command, fingerprint_text, (None, None));
+        };
+
+        // 承認つき：回収。ここでも取引の外で、attempt 限定の保証を先に確かめる（保証がなければ消費しない）。
+        let approval: Approval = self
+            .bot_doc(BotTable::Approvals, &approval_id)?
+            .ok_or_else(|| forbidden("その承認はない"))?;
+        let port = lock(&self.bot.handoff).clone();
+        let (kind, child_kind) = match approval.kind {
+            BotApprovalKind::HandoffRemoveLabel => (BotApprovalKind::HandoffRemoveLabel, IssuanceKind::LabelRemove),
+            BotApprovalKind::HandoffCancelRun => (BotApprovalKind::HandoffCancelRun, IssuanceKind::RunCancel),
+            _ => return Err(forbidden("この承認は回収用ではない")),
+        };
+        if kind == BotApprovalKind::HandoffCancelRun {
+            let (Some(repo), Some(run), Some(attempt)) =
+                (parent.repo.as_deref(), approval.run_id, approval.run_attempt)
+            else {
+                return Err(forbidden("承認の run が確定していない"));
+            };
+            match port.run_cancel_is_attempt_scoped(repo, run, attempt) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    return Err(conflict(
+                        "bot_pause_handoff_unresolved",
+                        "取消が承認した attempt だけに作用すると確認できない。承認は消費せず送らない（GitHub 側で対応し、読取り照合を続ける）",
+                    ));
+                }
+            }
+        }
+        let child_id;
+        {
+            let _serial = lock(&self.bot.lock);
+            let (state, revision) = self.bot_read().map_err(internal)?;
+            self.bot_expect_rev(command, revision)?;
+            let now = self.clock.now();
+            // 承認は消費の取引内で、サーバーが判定する（取消の前に発行した古い承認は新承認が要る）。
+            let mut approval: Approval = self
+                .bot_doc(BotTable::Approvals, &approval_id)?
+                .ok_or_else(|| forbidden("その承認はない"))?;
+            let expected_fingerprint = match child_kind {
+                IssuanceKind::RunCancel => super::ledger::fingerprint(
+                    IssuanceKind::RunCancel,
+                    parent.repo.as_deref(),
+                    None,
+                    parent.head_sha.as_deref(),
+                    None,
+                    approval.run_id.zip(approval.run_attempt),
+                ),
+                _ => super::ledger::fingerprint(
+                    IssuanceKind::LabelRemove,
+                    parent.repo.as_deref(),
+                    parent.pr,
+                    parent.head_sha.as_deref(),
+                    parent.label.as_deref(),
+                    None,
+                ),
+            };
+            let valid = approval.status == ApprovalStatus::Issued
+                && !approval.expired(now)
+                && approval.operation_id.as_deref() == Some(operation.as_str())
+                && approval.fingerprint.as_deref() == Some(expected_fingerprint.as_str())
+                && approval.stop_generation == parent.stop_generation
+                && approval.issued_generation == state.generation
+                && parent.state.open_or_inert();
+            if !valid {
+                return Err(forbidden(
+                    "承認が使えない（失効・消費済み・対象/世代/attempt の違い、または取消をまたいだ古い承認）",
+                ));
+            }
+            approval.status = ApprovalStatus::Consumed;
+            approval.consumed_by = Some(command.request_id.clone());
+            child_id = self.bot_op_id();
+            let child = IssuanceRow {
+                operation_id: child_id.clone(),
+                parent_operation_id: Some(operation.clone()),
+                approval_id: Some(approval_id.clone()),
+                kind: child_kind,
+                generation: state.generation,
+                stop_generation: parent.stop_generation,
+                repo: parent.repo.clone(),
+                pr: parent.pr,
+                head_sha: parent.head_sha.clone(),
+                label: parent.label.clone(),
+                entry_id: None,
+                run_id: approval.run_id,
+                run_attempt: approval.run_attempt,
+                fingerprint: expected_fingerprint,
+                state: IssuanceState::Sending,
+                evidence: None,
+                note: None,
+                created_at: now,
+                updated_at: now,
+            };
+            // 承認の消費・子の記録・送信着手・要求の記録を、同じローカル取引で確定する。失敗すれば送らない。
+            let response = BotControlResponse {
+                status: machine::status(&state, revision, now),
+                issued_id: Some(child_id.clone()),
+                issued_token: None,
+            };
+            let record = serde_json::to_string(&json!({
+                "fingerprint": fingerprint_text,
+                "response": response,
+            }))
+            .map_err(internal)?;
+            self.bot_write_docs(
+                &[Audit(json!({
+                    "event": "handoff_recovery_started", "actor": label, "origin": origin, "revision": revision,
+                    "detail": {"parent": operation, "child": child_id, "approval_id": approval_id},
+                }))],
+                vec![
+                    (BotTable::Approvals, approval_id.clone(), serde_json::to_string(&approval).map_err(internal)?),
+                    (BotTable::Issuance, child_id.clone(), serde_json::to_string(&child).map_err(internal)?),
+                    (BotTable::Requests, command.request_id.clone(), record),
+                ],
+            )?;
+            lock(&self.bot.inflight).insert(child_id.clone());
+        }
+        // 送信（ロックの外）。結果不明なら読取り照合だけを続け、自動で再送しない。
+        let sent = match child_kind {
+            IssuanceKind::RunCancel => port.cancel_run(
+                parent.repo.as_deref().unwrap_or_default(),
+                approval.run_id.unwrap_or_default(),
+                approval.run_attempt.unwrap_or_default(),
+            ),
+            _ => port.remove_label(
+                parent.repo.as_deref().unwrap_or_default(),
+                parent.pr.unwrap_or_default(),
+                parent.label.as_deref().unwrap_or_default(),
+            ),
+        };
+        {
+            let _serial = lock(&self.bot.lock);
+            if let Some(mut child) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &child_id)? {
+                match &sent {
+                    Ok(()) => child.state = IssuanceState::Sent,
+                    Err(error) => {
+                        child.state = IssuanceState::Unresolved;
+                        child.note = Some(error.clone());
+                    }
+                }
+                child.updated_at = self.clock.now();
+                self.bot_write_docs(
+                    &[],
+                    vec![(BotTable::Issuance, child_id.clone(), serde_json::to_string(&child).map_err(internal)?)],
+                )?;
+            }
+            lock(&self.bot.inflight).remove(&child_id);
+        }
+        // 読取り照合（子と元）。
+        self.bot_reconcile_commit(&[child_id.clone(), operation.clone()], &label, origin)?;
+        let status = self.bot_status()?;
+        Ok(BotControlResponse {
+            status,
+            issued_id: Some(child_id),
+            issued_token: None,
+        })
+    }
+
+    fn bot_expect_rev(&self, command: &BotControlCommand, revision: i64) -> Result<(), ApiError> {
+        if command.expected_revision != revision {
+            return Err(conflict(
+                "bot_pause_fenced",
+                format!("expected_revision が古い（今は {revision}、要求は {}）", command.expected_revision),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 指定した台帳の行を読取りで照合し、結果を制御状態に反映して保存する（停止の進行とは別に使う）。
+    pub(super) fn bot_reconcile_commit(
+        &self,
+        operations: &[String],
+        actor: &str,
+        origin: &str,
+    ) -> Result<(), ApiError> {
+        let mut verdicts = Vec::new();
+        for id in operations {
+            if let Some(row) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, id)? {
+                let verdict = self.bot_reconcile_row(&row);
+                verdicts.push((row, verdict));
+            }
+        }
+        let _serial = lock(&self.bot.lock);
+        let (mut state, revision) = self.bot_read().map_err(internal)?;
+        let ctx = Ctx { now: self.clock.now(), revision, actor, origin };
+        let stop = state.stop_generation.unwrap_or(state.generation);
+        let mut docs = Vec::new();
+        for (row, verdict) in verdicts {
+            // 子の行は台帳の更新だけで、停止の確認対象（項目）にはしない（元の行が確認対象を持つ）。
+            if row.parent_operation_id.is_some() {
+                self.bot_apply_child(&row, verdict, &mut docs);
+            } else {
+                self.bot_apply_ledger(&mut state, &ctx, stop, row, verdict, &mut docs);
+            }
+        }
+        // 保存済みの状態と同じなら、版を進めない。
+        let (stored, _) = self.bot_read().map_err(internal)?;
+        if stored != state || !docs.is_empty() {
+            let audits = vec![Audit(json!({
+                "event": "handoff_reconciled", "actor": actor, "origin": origin, "revision": revision,
+                "detail": {"operations": operations},
+            }))];
+            self.bot_write(revision, &state, &audits, docs)?;
+        }
+        Ok(())
+    }
+
+    fn bot_apply_child(
+        &self,
+        row: &IssuanceRow,
+        verdict: Verdict,
+        docs: &mut Vec<(BotTable, String, String)>,
+    ) {
+        let mut row = row.clone();
+        match verdict {
+            Verdict::Absent(evidence) | Verdict::Inert(evidence) => {
+                row.state = IssuanceState::RecoveredLabelAbsent;
+                row.evidence = Some(evidence);
+            }
+            Verdict::Waiting(note) | Verdict::Unresolved(note) => {
+                row.note = Some(note);
+            }
+        }
+        row.updated_at = self.clock.now();
+        if let Ok(body) = serde_json::to_string(&row) {
+            docs.push((BotTable::Issuance, row.operation_id.clone(), body));
+        }
+    }
+}
+
+impl IssuanceState {
+    fn open_or_inert(self) -> bool {
+        self.open() || self == IssuanceState::RetainedInert
+    }
+}
+
+fn ledger_item(state: &BotState, reference: &str) -> Option<String> {
+    state
+        .items
+        .iter()
+        .find(|i| i.kind == ItemKind::Ledger && i.reference == reference && i.status == ItemStatus::Open)
+        .map(|i| i.id.clone())
+}
+
+/// `label_absent` が全条件で成立したとき、同じ元操作の永続除外を `active → retired` にする
+/// （履歴は監査用に残し、削除しない）。
+fn retire_persistent(state: &mut BotState, reference: &str) {
+    let ids: Vec<String> = state
+        .items
+        .iter()
+        .filter(|i| {
+            i.kind == ItemKind::PersistentExclusion
+                && i.reference == reference
+                && i.status != ItemStatus::Resolved
+        })
+        .map(|i| i.id.clone())
+        .collect();
+    for id in ids {
+        machine::resolve_item(state, &id);
+    }
+}
+
+#[allow(dead_code)]
+fn _scope_type(_: BotScope, _: BotOperation) {}

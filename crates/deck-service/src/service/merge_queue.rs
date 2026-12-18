@@ -340,8 +340,10 @@ impl Service {
         let _queue = lock(&self.queue_lock);
         let unapproved = self.queue_config(project, pr)?.dot_enqueue_auto;
         let mut entry = self.new_entry(project, pr, Some(dot.clone()), unapproved)?;
-        self.hand_over(&mut entry)?;
+        // 統括 bot の頼みによる外部発行は、停止のフェンスと台帳（#773）を通す。
+        let ticket = self.hand_over_tracked(&mut entry)?;
         self.save_entry(&entry)?;
+        self.bot_issue_settle(&ticket);
         Ok(entry)
     }
 
@@ -357,6 +359,52 @@ impl Service {
             config.label
         ));
         Ok(())
+    }
+
+    /// [`Self::hand_over`] の、統括 bot 所有の外部発行用（#773）。送信の前に外部発行台帳へ着手を記録し
+    /// （停止中・保護範囲なら送らずに断る）、結果を台帳に残す。entry を保存できたら呼ぶ側が
+    /// [`Self::bot_issue_settle`] で追跡を終える。利用者が押した [`Self::enqueue_pr`] は bot の発行では
+    /// ないので、これを通さない。
+    fn hand_over_tracked(
+        &self,
+        entry: &mut MergeQueueEntry,
+    ) -> Result<super::bot_control::IssueTicket, ApiError> {
+        let config = self.queue_config(&entry.project, &entry.pr)?;
+        let repo_id = format!("{}/{}", config.repo.owner, config.repo.name);
+        let ticket = self.bot_issue_begin(&super::bot_control::IssueTarget {
+            repo: Some(&repo_id),
+            pr: entry.pr.number().0,
+            head_sha: &entry.head_sha,
+            label: &config.label,
+            entry_id: Some(&entry.id.0),
+        })?;
+        match self
+            .queue()?
+            .github
+            .add_label(&config.repo, entry.pr.number().0, &config.label)
+        {
+            Ok(()) => {
+                self.bot_issue_finish(&ticket, super::bot_control::IssueResult::Applied);
+                entry.message = Some(format!(
+                    "Actions のキューに渡した（{} ラベル）",
+                    config.label
+                ));
+                Ok(ticket)
+            }
+            Err(error) => {
+                // コマンドが起動できない・認証切れは、送られなかったと確定できる。それ以外は結果不明。
+                let result = match &error {
+                    SourceError::Unavailable(_) | SourceError::Unauthorized(_) => {
+                        super::bot_control::IssueResult::NotSent
+                    }
+                    SourceError::Failed(_) => {
+                        super::bot_control::IssueResult::Indeterminate(error.to_string())
+                    }
+                };
+                self.bot_issue_finish(&ticket, result);
+                Err(upstream(error))
+            }
+        }
     }
 
     /// 入れる件を作る（記録はしない）。PR が開いていて Draft でなく、merge 先が設定のとおりで、
@@ -482,6 +530,10 @@ impl Service {
     /// 定期の処理。設定のリポジトリごとに、件を PR の様子に合わせ、レビューを進める。GitHub の失敗は
     /// 次の回にやり直すので、ログに残すだけにする。
     pub fn advance_merge_queue(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         // PR の節目は、マージキューを設定していなくても（CI の失敗など）書いているセッションに知らせる。
         self.send_pr_notices();
         let Some(queue) = self.merge_queue.get() else {
@@ -709,14 +761,20 @@ impl Service {
             return Ok(None);
         }
         entry.message = Some(message);
-        if let Err(error) = self.hand_over(&mut entry) {
-            eprintln!(
-                "deck-service: マージキュー {}/{} の #{} に Actions のラベルを付けられなかった: {}",
-                config.repo.owner, config.repo.name, pr.number, error.message
-            );
-            return Ok(None);
-        }
+        // ラベルを付ける直前に、停止のフェンス・保護範囲を台帳の取引の内側で再照合する（#773）。
+        // 停止が先なら送らず、次の回に見直す。
+        let ticket = match self.hand_over_tracked(&mut entry) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                eprintln!(
+                    "deck-service: マージキュー {}/{} の #{} に Actions のラベルを付けられなかった: {}",
+                    config.repo.owner, config.repo.name, pr.number, error.message
+                );
+                return Ok(None);
+            }
+        };
         self.save_entry(&entry)?;
+        self.bot_issue_settle(&ticket);
         Ok(Some(entry.id))
     }
 

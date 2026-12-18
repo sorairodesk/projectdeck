@@ -126,6 +126,12 @@ impl Service {
         let item = GitHubItem::new(config.repo.clone(), IssueNumber(pr.number));
         let result = (|| -> Result<bool, StoreError> {
             let mut inner = lock(&self.inner);
+            // bot 一時停止（#773）：停止が先なら、起票は0件。起票がフェンスを先に越えてコミット済みなら、既存の
+            // カードとして残る。停止のフェンスは `inner` のロックの内側で閉じるので、この確認とコミットの間に
+            // 割り込まれない。
+            if !self.bot_running() {
+                return Ok(false);
+            }
             if inner.store.attention(&id).is_ok() {
                 return Ok(false);
             }

@@ -8,6 +8,7 @@ mod harness;
 mod provenance;
 mod read;
 mod schema;
+mod bot_control;
 mod send_queue;
 mod trace;
 mod ui_pick;

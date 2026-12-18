@@ -12,7 +12,8 @@ use deck_api::{
 };
 
 use crate::{
-    AgentConfigStore, AttentionLimitStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
+    AgentConfigStore, AttentionLimitStore, BoardItem, BotControlCommit, BotControlRow,
+    BotControlStore, BotTable, BoardMove, BoardSyncStore, CoordinatorRecord,
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
     IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
     SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
@@ -47,6 +48,9 @@ pub struct MemoryStore {
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
     attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
+    bot_control: Option<BotControlRow>,
+    bot_audit: Vec<String>,
+    bot_docs: BTreeMap<(u8, String), String>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -1373,5 +1377,70 @@ mod tests {
             store.commit(at(), vec![DeckEvent::MessageAppended(message)]),
             Err(StoreError::Conflict(_))
         ));
+    }
+}
+
+fn bot_table_key(table: BotTable) -> u8 {
+    BotTable::ALL.iter().position(|t| *t == table).unwrap_or(0) as u8
+}
+
+impl BotControlStore for MemoryStore {
+    fn bot_control_load(&self) -> Result<Option<BotControlRow>, StoreError> {
+        Ok(self.bot_control.clone())
+    }
+
+    fn bot_control_commit(&mut self, commit: &BotControlCommit) -> Result<i64, StoreError> {
+        let revision = self.bot_control.as_ref().map_or(0, |row| row.revision);
+        // 本物と同じく、検査をすべて終えてから書く（途中で失敗したら何も書かない）。
+        if commit.control.is_some() && revision != commit.expected_revision {
+            return Err(StoreError::Conflict(format!(
+                "bot 制御の版が違う（今は {revision}、要求は {}）",
+                commit.expected_revision
+            )));
+        }
+        for (table, id, _) in &commit.docs {
+            if *table == BotTable::Requests
+                && self
+                    .bot_docs
+                    .contains_key(&(bot_table_key(*table), id.clone()))
+            {
+                return Err(StoreError::Conflict(format!("要求 {id} はもう記録した")));
+            }
+        }
+        let mut next = revision;
+        if let Some(body) = &commit.control {
+            next = revision + 1;
+            self.bot_control = Some(BotControlRow {
+                revision: next,
+                body: body.clone(),
+            });
+        }
+        self.bot_audit.extend(commit.audit.iter().cloned());
+        for (table, id, body) in &commit.docs {
+            self.bot_docs
+                .insert((bot_table_key(*table), id.clone()), body.clone());
+        }
+        Ok(next)
+    }
+
+    fn bot_doc(&self, table: BotTable, id: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .bot_docs
+            .get(&(bot_table_key(table), id.to_string()))
+            .cloned())
+    }
+
+    fn bot_docs(&self, table: BotTable) -> Result<Vec<(String, String)>, StoreError> {
+        let key = bot_table_key(table);
+        Ok(self
+            .bot_docs
+            .iter()
+            .filter(|((k, _), _)| *k == key)
+            .map(|((_, id), body)| (id.clone(), body.clone()))
+            .collect())
+    }
+
+    fn bot_audit(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        Ok(self.bot_audit.iter().rev().take(limit).cloned().collect())
     }
 }

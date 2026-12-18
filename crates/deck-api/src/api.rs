@@ -162,6 +162,7 @@ macro_rules! lanes {
 }
 
 mod attention;
+mod bot_control;
 mod devices;
 mod dot;
 mod ideas;
@@ -177,6 +178,7 @@ mod ui_pick;
 mod vault;
 
 pub use attention::AttentionRoute;
+pub use bot_control::BotControlRoute;
 pub use devices::DeviceRoute;
 pub use dot::DotRoute;
 pub use ideas::IdeaRoute;
@@ -206,6 +208,7 @@ lanes! {
     Devices(DeviceRoute) = "devices",
     MergeQueue(MergeQueueRoute) = "merge_queue",
     Vault(VaultRoute) = "vault",
+    BotControl(BotControlRoute) = "bot_control",
 }
 
 /// 失敗の種類。

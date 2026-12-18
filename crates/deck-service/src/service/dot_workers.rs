@@ -627,6 +627,10 @@ impl Service {
 
     /// `session` を `dot` の worker として覚える。
     pub(super) fn assign_worker(&self, session: &SessionId, dot: &CoordinatorId) {
+        // bot 一時停止（#773）：統括 bot による新規割当・付け替えは拒否する。既存の割当は読取・監査に残る。
+        if !self.bot_running() {
+            return;
+        }
         lock(&self.dot_workers).assign(session, dot);
     }
 

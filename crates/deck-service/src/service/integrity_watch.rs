@@ -463,6 +463,10 @@ fn audit_live(database: &Path) -> Result<AuditReport, StoreError> {
 impl Service {
     /// 週に1回、今の保存先の整合性を調べ、見つけたものがあれば直す案を判断待ちで聞く（定期の処理）。
     pub fn watch_integrity(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() {
             return Ok(());
         }

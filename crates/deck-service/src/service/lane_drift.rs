@@ -258,6 +258,10 @@ impl Service {
     /// 区画の外を触り始めた Track を見つけて dot に知らせる。定期の処理から呼び、[`EVERY_SECS`] 秒より
     /// 詰めない。
     pub fn watch_lane_drift(&self) -> Result<(), StoreError> {
+        // bot 一時停止（#773）：停止中は、統括 bot の新規の起動・指示・判断・書き込みを始めない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if self.draining() || self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }

@@ -735,6 +735,10 @@ impl Service {
         tool: &str,
         input: &Value,
     ) -> Result<Value, ApiError> {
+        // bot 一時停止（#773）：統括 bot の書き込み（承認の起票を含む）は、停止中は受けない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let mut runtime = lock(&self.runtime);
         let scope = self.coordinator_scope(coordinator)?;
         let resolved = self.resolve_dot_write(coordinator, scope.as_ref(), tool, input)?;
@@ -1323,6 +1327,10 @@ impl Service {
 
     /// dot が送れるセッション。Deck が持つ、統括 dot でないもの。
     pub(super) fn dot_send_target(&self, id: &SessionId) -> Result<AgentSession, ApiError> {
+        // bot 一時停止（#773）：統括 bot から作業セッションへの新規の指示は、停止中は送らない。
+        if !self.bot_running() {
+            return Err(super::bot_control::fenced());
+        }
         let session = self.owned_session(id)?;
         if session.role == Some(SessionRole::Coordinator) {
             return Err(api_error(

@@ -774,6 +774,11 @@ impl Service {
         config: &QueueRepo,
         open: Vec<QueuePr>,
     ) -> Result<(), QueueError> {
+        // bot 一時停止（#773）：Pausing／Paused／Resuming では `advance_reviews` を呼ばない（案A）。
+        // 保存済みのレビュー結果は閲覧だけ残し、上書き・削除・自動投稿をしない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         queue.forget_stale_jobs(&config.repo, &open);
         queue.remember_open(&config.repo, &open);
         let now = self.clock.now();
@@ -900,6 +905,11 @@ impl Service {
         mut review: PrReview,
         now: Timestamp,
     ) -> Result<(), QueueError> {
+        // bot 一時停止（#773）：停止中は前進させない。レビューの結果は取り出さずに残し、保存済みの記録は
+        // そのまま（上書き・削除・自動投稿をしない）。復帰後に、現在の PR・head から評価し直す。
+        if !self.bot_running() {
+            return Ok(());
+        }
         let repo = repo_key(&config.repo);
         if review.state == PrReviewState::Reviewing {
             let key = (repo.clone(), pr.number, pr.head_sha.clone());
@@ -981,6 +991,10 @@ impl Service {
                     review.message =
                         Some("レビューを通した。決まりでキューに入れるかを確かめている".into());
                     self.save_review(&review)?;
+                    // 結果の保存の直後に、起票の前で再照合する（結果は保存済みで、次の副作用は未発行）。
+                    if !self.bot_running() {
+                        return Ok(());
+                    }
                     if let Some(ideas) = ideas {
                         self.ask_test_ideas(queue, config, pr, &ideas, now);
                     }
@@ -1009,8 +1023,16 @@ impl Service {
             return Ok(());
         }
         drop(state);
+        // `mark_ready` と `auto_add` の外部発行の直前にも再照合する。`mark_ready` 待ちの間に停止されたら、
+        // 返答の再照合だけで `auto_add` へ進まない。
+        if !self.bot_running() {
+            return Ok(());
+        }
         if pr.state == PrState::Draft {
             queue.github.mark_ready(&config.repo, pr.number)?;
+            if !self.bot_running() {
+                return Ok(());
+            }
         }
         let reason = "独立レビューを通り、キューに入れるのを止める決まりにも当たらなかった";
         let message = format!("{reason}ので、キューに入れた");

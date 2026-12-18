@@ -100,6 +100,11 @@ pub use service::apply_work_harness;
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};
+// bot 一時停止（#773）の外部口と操作者。
+pub use service::{
+    BotActor, HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost,
+    PartitionRegistry, RunObservation, UnwiredHandoffPort, UnwiredHostObserver,
+};
 pub use workspace::{Shell, Workspaces};
 // 判断待ちをスマホに知らせる。
 pub use config::NtfyConfig;
