@@ -19,8 +19,10 @@ use deck_api::{
 
 use crate::runtime::{new_uuid, now};
 use crate::{
-    AgentError, AgentRuntime, ClaudeCodeExecutor, Executor, ImageInput, LaunchSpec,
-    PermissionDecision, StartFrom, StartedSession,
+    AgentError, AgentRuntime, ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind,
+    ApprovalAnswerOutcome, ApprovalExpiry, ApprovalExpiryOutcome, ClaudeCodeExecutor, Executor,
+    ExecutorRoute, ExpireApprovalError, ExpireApprovalErrorKind, ImageInput, LaunchGeneration,
+    LaunchSpec, PermissionDecision, StartFrom, StartedSession,
 };
 
 /// まだ起こしていないプロセスの pid。
@@ -224,6 +226,32 @@ impl<R: AgentRuntime> ProcessPool<R> {
             }
             self.observe(event);
         }
+    }
+
+    /// 委譲の前に、保存済みの経路・実行枠・世代を確かめる。どれかが合わなければ委譲も回収もしない。
+    /// 経路の不一致は `wrong_route`、経路が一致しても実行枠・生きた委譲先がない、または世代が
+    /// 一致しなければ `stale_generation`（v2.9 §3.1）。
+    fn approval_gate(
+        &self,
+        route: ExecutorRoute,
+        session: &SessionId,
+        generation: LaunchGeneration,
+    ) -> Result<(), ApprovalAnswerErrorKind> {
+        let mine = match self.inner.executor_name() {
+            crate::CodexAppServerExecutor::NAME => ExecutorRoute::CodexAppServer,
+            _ => ExecutorRoute::ClaudeCode,
+        };
+        if route != mine {
+            return Err(ApprovalAnswerErrorKind::WrongRoute);
+        }
+        let running = matches!(
+            self.sessions.get(session).map(|t| &t.slot),
+            Some(Slot::Running { .. })
+        );
+        if !running || self.inner.generation(session) != Some(generation) {
+            return Err(ApprovalAnswerErrorKind::StaleGeneration);
+        }
+        Ok(())
     }
 
     fn stop_idle(&mut self) {
@@ -460,6 +488,48 @@ impl<R: AgentRuntime> AgentRuntime for ProcessPool<R> {
             tracked.last_activity = now;
         }
         Ok(())
+    }
+
+    fn answer_approval(
+        &mut self,
+        answer: ApprovalAnswer,
+    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+        self.approval_gate(answer.route, &answer.session, answer.generation)
+            .map_err(ApprovalAnswerError::not_needed)?;
+        let session = answer.session.clone();
+        // 委譲後は、結果の型も意味も変えずに伝える。
+        let result = self.inner.answer_approval(answer);
+        if let Some(tracked) = self.sessions.get_mut(&session) {
+            tracked.last_activity = (self.clock)();
+        }
+        result
+    }
+
+    fn expire_approval(
+        &mut self,
+        expiry: ApprovalExpiry,
+    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
+        self.approval_gate(expiry.route, &expiry.session, expiry.generation)
+            .map_err(|kind| {
+                ExpireApprovalError::not_needed(match kind {
+                    ApprovalAnswerErrorKind::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
+                    _ => ExpireApprovalErrorKind::StaleGeneration,
+                })
+            })?;
+        let session = expiry.session.clone();
+        let result = self.inner.expire_approval(expiry);
+        if let Some(tracked) = self.sessions.get_mut(&session) {
+            tracked.last_activity = (self.clock)();
+        }
+        result
+    }
+
+    fn generation(&self, session: &SessionId) -> Option<LaunchGeneration> {
+        self.inner.generation(session)
+    }
+
+    fn approval_fingerprint(&self, session: &SessionId, request_id: &str) -> Option<String> {
+        self.inner.approval_fingerprint(session, request_id)
     }
 
     /// 順番待ちでは、ためた発言を取り消す。止めたセッションには、止めるターンがない。

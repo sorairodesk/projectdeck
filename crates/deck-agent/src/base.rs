@@ -5,6 +5,12 @@ use std::path::PathBuf;
 
 use deck_api::{DeckEvent, Effort, HostId, SendOutcome, SessionId, SessionRole, UsageTotal};
 
+use crate::{
+    ApprovalAnswer, ApprovalAnswerError, ApprovalAnswerErrorKind, ApprovalAnswerOutcome,
+    ApprovalExpiry, ApprovalExpiryOutcome, ExpireApprovalError, ExpireApprovalErrorKind,
+    LaunchGeneration,
+};
+
 /// どこからセッションを始めるか。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartFrom {
@@ -308,6 +314,46 @@ pub trait AgentRuntime: Send {
     fn can_run_now(&self, _session: &SessionId) -> bool {
         true
     }
+    /// 人の承認の回答（Codex 用。v2.9 §3.1）。`answer_permission` は Claude 互換経路として変えない。
+    /// 既定は、この経路を持たない実行役への誤配線なので `wrong_route` で断る（委譲・回収なし）。
+    fn answer_approval(
+        &mut self,
+        _answer: ApprovalAnswer,
+    ) -> Result<ApprovalAnswerOutcome, ApprovalAnswerError> {
+        Err(ApprovalAnswerError::not_needed(
+            ApprovalAnswerErrorKind::WrongRoute,
+        ))
+    }
+    /// 承認の期限処理（Codex 用。v2.9 §3.3）。Claude の期限は既存の `answer_permission(Expire)`。
+    fn expire_approval(
+        &mut self,
+        _expiry: ApprovalExpiry,
+    ) -> Result<ApprovalExpiryOutcome, ExpireApprovalError> {
+        Err(ExpireApprovalError::not_needed(
+            ExpireApprovalErrorKind::WrongRoute,
+        ))
+    }
+    /// 承認要求の操作指紋と、消費済み印の件数の観測。持たない実行役は `None`。
+    fn approval_fingerprint(&self, _session: &SessionId, _request_id: &str) -> Option<String> {
+        None
+    }
+    /// いま動いている起動世代。持たない実行役は `None`。
+    fn generation(&self, _session: &SessionId) -> Option<LaunchGeneration> {
+        None
+    }
+}
+
+/// 1フレームの書込み結果。承認の送達を `written` / `not_sent` / `unknown` に分けるための情報。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameWrite {
+    /// 対象フレーム全体を書き終えた。
+    Complete,
+    /// 0バイトであることが確定している（書込み経路の障害）。
+    ZeroBytes,
+    /// 一部だけ書いた。
+    Partial,
+    /// 0バイトも完全書込みも証明できない。
+    Unknown,
 }
 
 /// 起動した子プロセス。stdin 側と stdout 側を別の値にして、出力を読んで待っているあいだも、
@@ -331,6 +377,14 @@ pub struct ProcessExit {
 /// 終わったプロセスは必ず [`CliWriter::wait`] か [`CliWriter::try_wait`] で回収する（ゾンビを残さない）。
 pub trait CliWriter: Send {
     fn write_line(&mut self, line: &str) -> Result<(), AgentError>;
+    /// 承認の返信用。書込みの結果を、0バイト確定・一部・不明に分けて返す。既定は、成功なら `Complete`、
+    /// 失敗なら 0バイトを証明できないので `Unknown`（0バイトと仮定しない）。
+    fn write_frame(&mut self, line: &str) -> FrameWrite {
+        match self.write_line(line) {
+            Ok(()) => FrameWrite::Complete,
+            Err(_) => FrameWrite::Unknown,
+        }
+    }
     /// stdin を閉じる。CLI は入力の終わりを受けて、今のターンのあとに終わる（穏やかな終わらせ方）。
     fn close_stdin(&mut self) -> Result<(), AgentError>;
     /// プロセスをすぐ終わらせる。終わりの回収は `wait` で行う。

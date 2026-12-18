@@ -1,0 +1,1296 @@
+//! Codex app-server（stdio の双方向 JSON-RPC）の実行役（#90 設計 v2.9）。
+//!
+//! [`CodexAppServerExecutor`] は #550 の [`Executor`] の裏に置く。`exec --json` と ACP は使わない。
+//! ワイヤの形は固定スキーマ（契約テストの fixture）が正本で、このファイルの形は「検証済み版の許可リスト」
+//! に載った版でだけ有効になる。**許可リストは既定で空**（実バイナリの契約テストが通るまで、どの版も
+//! 起動できない＝fail closed）。
+//!
+//! 承認の扱いは §3：server 発の要求の元 RPC ID は [`ApprovalBindings`] にだけ持ち、人の回答と期限処理が
+//! 同じ表・同じ印で一つの終端だけを取る。許可（accept）は、表示でき、worktree の内側に収まる単発の操作に
+//! 限る。`acceptForSession`・execpolicy／network-policy の amendment・managed network・permissions・
+//! MCP elicitation・未知の要求は許可に割り当てない。
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+
+use deck_api::{
+    AgentSession, AttentionAnswer, AttentionId, AttentionItem, AttentionKind, AttentionResolution,
+    AttentionResolved, AttentionStatus, ContentBlock, ConversationMessage, DeckEvent, DenyAnswer,
+    Freshness, HostId, MessageRole, ObservationSource, OwnedProcess, Ownership,
+    PERMISSION_WAIT_SECS, PermissionRequest, Provider, SessionId, SessionObservation, SessionState,
+    TextBlock, TimeoutDefault, Timestamp, TurnFinished, TurnId, Usage,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::approval::{Admit, ApprovalBindings, ApprovalMethod, PendingBinding, RpcId};
+use crate::{
+    AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalChoice,
+    ApprovalExpiry, ApprovalPolicy, CancelUnrepresentable, DeclineUnrepresentable, Executor,
+    ExecutorRoute, ExecutorSession, ExpireApprovalErrorKind, ExpiryPlan, ImageInput,
+    LaunchGeneration, LaunchKind, LaunchPreparationError, LaunchPreparationRequest, LaunchSpec,
+    PermissionDecision, PreparedLaunch, ProviderTurnId, Readiness, ReadinessStage, RecoveryTarget,
+    ResumeBinding, SandboxMode, SessionOutput, StartFrom,
+};
+
+/// 初版の最低の検証候補（これ未満は不可。新しい版も自動では可にしない）。
+pub const MIN_CODEX_VERSION: (u32, u32, u32) = (0, 177, 4);
+
+/// 起動前に必ず確認する能力（検証済み版の許可リスト＋固定スキーマで確かめたものだけ）。
+pub const REQUIRED_CAPABILITIES: [&str; 5] = [
+    "thread/start",
+    "thread/resume",
+    "turn/interrupt",
+    "approval/commandExecution",
+    "approval/fileChange",
+];
+
+/// 要求に `availableDecisions` が無いときに、固定スキーマが許す決定。
+const DEFAULT_DECISIONS: [&str; 3] = ["accept", "decline", "cancel"];
+
+/// 検証済み版・方針・隔離の設定。管理側が明示有効化するまで Codex は起動しない。
+#[derive(Debug, Clone)]
+pub struct CodexProfile {
+    /// 検証済みの版の許可リスト（完全一致）。**既定は空**で、どの版も通さない。
+    pub allowed_versions: Vec<String>,
+    /// 許可リストの版で確かめた能力。[`REQUIRED_CAPABILITIES`] を全て含まなければ起動しない。
+    pub verified_capabilities: Vec<String>,
+    pub approval_policy: ApprovalPolicy,
+    pub sandbox: SandboxMode,
+    /// 管理者が承認した workspace-write のプロファイル。なければ read-only だけ。
+    pub workspace_write_approved: bool,
+    /// 承認のレビュー先が利用者（自動 review への差し替えを認めない）。
+    pub review_by_user: bool,
+    pub profile_revision: u64,
+}
+
+impl Default for CodexProfile {
+    /// 既定：on-request・read-only・レビュー先は利用者。許可リストと能力は空（起動不可）。
+    fn default() -> Self {
+        Self {
+            allowed_versions: Vec::new(),
+            verified_capabilities: Vec::new(),
+            approval_policy: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::ReadOnly,
+            workspace_write_approved: false,
+            review_by_user: true,
+            profile_revision: 0,
+        }
+    }
+}
+
+/// 試験用の故障の注入。本番の設定では使わない。
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodexFaults {
+    /// 照合後・消費前の変換・構築失敗を起こす（人回答側・期限側の両方）。
+    pub adapter_failure: bool,
+}
+
+/// Codex app-server の実行役。
+#[derive(Debug, Clone, Default)]
+pub struct CodexAppServerExecutor {
+    profile: CodexProfile,
+    resume: Option<ResumeBinding>,
+    faults: CodexFaults,
+}
+
+impl CodexAppServerExecutor {
+    pub const NAME: &'static str = "codex_app_server";
+
+    pub fn new(profile: CodexProfile) -> Self {
+        Self {
+            profile,
+            resume: None,
+            faults: CodexFaults::default(),
+        }
+    }
+
+    /// 再開の束縛（保存済み）。
+    pub fn with_resume(mut self, resume: ResumeBinding) -> Self {
+        self.resume = Some(resume);
+        self
+    }
+
+    #[doc(hidden)]
+    pub fn with_faults(mut self, faults: CodexFaults) -> Self {
+        self.faults = faults;
+        self
+    }
+}
+
+/// `codex-cli 0.177.4` のような出力から、版の部分（最後の語）を取り出す。
+fn version_token(text: &str) -> Option<String> {
+    let token = text.split_whitespace().last()?;
+    parse_version(token).map(|_| token.to_string())
+}
+
+fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = text.trim_start_matches('v').split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
+}
+
+fn policy_str(policy: ApprovalPolicy) -> &'static str {
+    match policy {
+        ApprovalPolicy::Untrusted => "untrusted",
+        ApprovalPolicy::OnRequest => "on-request",
+        ApprovalPolicy::OnFailure => "on-failure",
+        ApprovalPolicy::Never => "never",
+    }
+}
+
+fn sandbox_str(sandbox: SandboxMode) -> &'static str {
+    match sandbox {
+        SandboxMode::ReadOnly => "read-only",
+        SandboxMode::WorkspaceWrite => "workspace-write",
+        SandboxMode::DangerFullAccess => "danger-full-access",
+    }
+}
+
+impl Executor for CodexAppServerExecutor {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn default_program(&self) -> &'static str {
+        "codex"
+    }
+
+    fn version_args(&self) -> Option<&'static [&'static str]> {
+        Some(&["--version"])
+    }
+
+    fn args(&self, _spec: &LaunchSpec) -> Result<Vec<String>, AgentError> {
+        // 承認方針と sandbox は argv でなく thread 要求で明示する（応答で照合する）。
+        Ok(vec!["app-server".to_string()])
+    }
+
+    fn launch_env(&self) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    // `trace_env` は既定の `None`：版と対応を確認するまで、新しいトレース環境を渡さない。
+
+    fn route(&self) -> ExecutorRoute {
+        ExecutorRoute::CodexAppServer
+    }
+
+    fn requires_verified_version(&self) -> bool {
+        true
+    }
+
+    fn session(
+        &self,
+        spec: &LaunchSpec,
+        id: SessionId,
+        host: HostId,
+        pid: u32,
+    ) -> Box<dyn ExecutorSession> {
+        Box::new(CodexSession::new(
+            spec,
+            id,
+            host,
+            pid,
+            &self.profile,
+            self.resume.as_ref().map(|r| r.thread_id.clone()),
+            self.faults,
+        ))
+    }
+
+    fn prepare_launch(
+        &self,
+        request: &LaunchPreparationRequest<'_>,
+    ) -> Result<PreparedLaunch, LaunchPreparationError> {
+        use LaunchPreparationError as E;
+        let spec = request.spec;
+        // 別の端末（SSH）では動かさない。作業フォルダは絶対パス。
+        if spec.remote.is_some() || !spec.cwd.is_absolute() {
+            return Err(E::InvalidLaunchSpec);
+        }
+        let Some(version) = request.cli_version.as_deref().and_then(version_token) else {
+            return Err(E::BinaryUnverified);
+        };
+        let parsed = parse_version(&version).ok_or(E::BinaryUnverified)?;
+        if parsed < MIN_CODEX_VERSION || !self.profile.allowed_versions.contains(&version) {
+            return Err(E::UnsupportedVersion);
+        }
+        // on-failure は旧互換で選べない。on-request 以外は初版の有効設定にしない（never・untrusted も）。
+        if self.profile.approval_policy != ApprovalPolicy::OnRequest {
+            return Err(E::ApprovalPolicyRejected);
+        }
+        match self.profile.sandbox {
+            SandboxMode::ReadOnly => {}
+            SandboxMode::WorkspaceWrite if self.profile.workspace_write_approved => {}
+            SandboxMode::WorkspaceWrite | SandboxMode::DangerFullAccess => {
+                return Err(E::SandboxRejected);
+            }
+        }
+        if !self.profile.review_by_user {
+            return Err(E::ReviewTargetMissing);
+        }
+        if !REQUIRED_CAPABILITIES
+            .iter()
+            .all(|cap| self.profile.verified_capabilities.iter().any(|c| c == cap))
+        {
+            return Err(E::CapabilityUnavailable);
+        }
+        if request.kind == LaunchKind::Resume {
+            let ok = match (&request.resume, &self.resume) {
+                (Some(asked), Some(bound)) => {
+                    asked == bound
+                        && asked.cwd == spec.cwd
+                        && asked.profile_revision == self.profile.profile_revision
+                        && matches!(spec.start, StartFrom::Resume(_))
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(E::ResumeBindingMismatch);
+            }
+        }
+        Ok(PreparedLaunch {
+            program: None,
+            version: Some(version),
+            cwd: spec.cwd.clone(),
+            argv: vec!["app-server".to_string()],
+            env: Vec::new(),
+            env_remove: Vec::new(),
+            approval_policy: Some(self.profile.approval_policy),
+            sandbox: Some(self.profile.sandbox),
+            required_capabilities: REQUIRED_CAPABILITIES.map(String::from).to_vec(),
+        })
+    }
+}
+
+// ---- セッション -------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    AwaitInitialize,
+    AwaitAuth,
+    AwaitThread,
+    Ready,
+    Rejected,
+}
+
+/// Deck が出した RPC（server 発の要求とは別の ID 空間）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Call {
+    Initialize,
+    Auth,
+    Thread,
+    TurnStart,
+    Interrupt,
+}
+
+#[derive(Debug)]
+struct PendingCard {
+    attention: AttentionId,
+}
+
+#[derive(Debug)]
+struct CodexSession {
+    session: AgentSession,
+    cwd: PathBuf,
+    policy: ApprovalPolicy,
+    sandbox: SandboxMode,
+    resume_thread: Option<String>,
+    stage: Stage,
+    next_call: i64,
+    calls: HashMap<i64, Call>,
+    thread_id: Option<String>,
+    current_turn: Option<ProviderTurnId>,
+    /// Deck が送って、まだ `turn/completed` が来ていないターン。先頭が今のターン。
+    deck_turns: VecDeque<TurnId>,
+    /// 作業中に送られた発言（今のターンのあとに送る）。
+    queued: VecDeque<(TurnId, String)>,
+    bindings: ApprovalBindings,
+    cards: HashMap<String, PendingCard>,
+    rpc_to_deck: HashMap<RpcId, String>,
+    /// fileChange の item ごとの対象パス（関連 item からパッチと対象を結合する）。
+    file_items: HashMap<String, Vec<String>>,
+    /// 許可の範囲内として消費した要求（writer 直前の範囲検査に使う）。
+    scope_ok: HashSet<String>,
+    next_deck_request: u64,
+    next_seq: u32,
+    cli_version: Option<String>,
+    emitted: Option<AgentSession>,
+    exited: Option<Option<i32>>,
+    closing: bool,
+    fatal: bool,
+    faults: CodexFaults,
+    /// 未知・未対応の server 要求の件数（診断。本文は残さない）。
+    unsupported: u32,
+}
+
+impl CodexSession {
+    fn new(
+        spec: &LaunchSpec,
+        id: SessionId,
+        host: HostId,
+        pid: u32,
+        profile: &CodexProfile,
+        resume_thread: Option<String>,
+        faults: CodexFaults,
+    ) -> Self {
+        let parent = match &spec.start {
+            StartFrom::Fork(from) => Some(from.clone()),
+            _ => None,
+        };
+        Self {
+            session: AgentSession {
+                id: id.clone(),
+                provider: Provider::Codex,
+                role: Some(spec.role),
+                ownership: Ownership::Owned(OwnedProcess { pid }),
+                state: SessionState::Idle,
+                observed: None,
+                freshness: Freshness::Fresh,
+                host,
+                cwd: Some(spec.cwd.display().to_string()),
+                name: None,
+                model: spec.model.clone(),
+                effort: spec.effort,
+                permission_mode: None,
+                cli_version: None,
+                parent,
+                usage: spec.prior_usage.clone(),
+                context_tokens: None,
+                last_message_preview: None,
+                started_at: None,
+                restart_handling: None,
+            },
+            cwd: spec.cwd.clone(),
+            policy: profile.approval_policy,
+            sandbox: profile.sandbox,
+            resume_thread,
+            stage: Stage::AwaitInitialize,
+            next_call: 0,
+            calls: HashMap::new(),
+            thread_id: None,
+            current_turn: None,
+            deck_turns: VecDeque::new(),
+            queued: VecDeque::new(),
+            bindings: ApprovalBindings::new(id, LaunchGeneration(0)),
+            cards: HashMap::new(),
+            rpc_to_deck: HashMap::new(),
+            file_items: HashMap::new(),
+            scope_ok: HashSet::new(),
+            next_deck_request: 0,
+            next_seq: spec.first_seq,
+            cli_version: None,
+            emitted: None,
+            exited: None,
+            closing: false,
+            fatal: false,
+            faults,
+            unsupported: 0,
+        }
+    }
+
+    fn call(&mut self, kind: Call, method: &str, params: Value) -> String {
+        self.next_call += 1;
+        let id = self.next_call;
+        self.calls.insert(id, kind);
+        json!({ "id": id, "method": method, "params": params }).to_string()
+    }
+
+    fn refresh(&mut self, now: Timestamp, out: &mut SessionOutput) {
+        if self.emitted.as_ref() == Some(&self.session) {
+            return;
+        }
+        self.emitted = Some(self.session.clone());
+        let mut session = self.session.clone();
+        session.observed = Some(SessionObservation {
+            at: now,
+            source: ObservationSource::StreamJson,
+        });
+        out.events.push(DeckEvent::SessionUpdated(session));
+    }
+
+    fn message(
+        &mut self,
+        role: MessageRole,
+        text: &str,
+        turn: Option<TurnId>,
+        uuid: Option<String>,
+        at: Timestamp,
+    ) -> ConversationMessage {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        ConversationMessage {
+            attachments: Vec::new(),
+            session: self.session.id.clone(),
+            seq,
+            role,
+            blocks: vec![ContentBlock::Text(TextBlock { text: text.into() })],
+            at,
+            turn_id: turn,
+            uuid,
+            parent_uuid: None,
+            parent_tool_use_id: None,
+        }
+    }
+
+    /// 契約に合わない／必須フレームが壊れた。ターンを始めず、保留を失効させ、世代は回収に回す。
+    fn reject(&mut self, now: Timestamp, out: &mut SessionOutput) {
+        self.stage = Stage::Rejected;
+        self.fatal = true;
+        self.fail_pending(now, out);
+        self.session.state = SessionState::Failed;
+        self.refresh(now, out);
+    }
+
+    /// 保留中の承認を全て失効させる（`WaitingPermission` を残さない）。印は世代の間は残す。
+    fn fail_pending(&mut self, now: Timestamp, out: &mut SessionOutput) {
+        for request_id in self.bindings.fail_all_pending() {
+            if let Some(card) = self.cards.remove(&request_id) {
+                out.events
+                    .push(DeckEvent::AttentionResolved(AttentionResolved {
+                        id: card.attention,
+                        status: AttentionStatus::Dismissed,
+                        answer: None,
+                        resolved_at: now,
+                        resolution: None,
+                    }));
+            }
+        }
+    }
+
+    fn settle_state(&mut self) {
+        if matches!(
+            self.session.state,
+            SessionState::Failed | SessionState::Done
+        ) {
+            return;
+        }
+        self.session.state = if self.bindings.pending_len() > 0 {
+            SessionState::WaitingPermission
+        } else if self.current_turn.is_some() || !self.deck_turns.is_empty() {
+            SessionState::Working
+        } else {
+            SessionState::Idle
+        };
+    }
+
+    fn start_turn_frame(&mut self, text: &str) -> Option<String> {
+        let thread = self.thread_id.clone()?;
+        Some(self.call(
+            Call::TurnStart,
+            "turn/start",
+            json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] }),
+        ))
+    }
+
+    fn response(&mut self, id: i64, frame: &Value, now: Timestamp, out: &mut SessionOutput) {
+        let Some(call) = self.calls.remove(&id) else {
+            return; // 知らない応答は無視する（成功や承認には解釈しない）。
+        };
+        let result = frame.get("result");
+        let failed = frame.get("error").is_some() || result.is_none();
+        match call {
+            Call::Initialize => {
+                let agent = result
+                    .and_then(|r| r.get("userAgent"))
+                    .and_then(Value::as_str);
+                let Some(agent) = agent.filter(|_| !failed) else {
+                    return self.reject(now, out);
+                };
+                // 起動前に読んだ版と、initialize の識別情報の版が食い違えば拒否する。
+                let seen = agent
+                    .split(|c: char| c == '/' || c.is_whitespace())
+                    .find_map(|part| parse_version(part).map(|_| part.to_string()));
+                if let (Some(known), Some(seen)) = (&self.cli_version, &seen)
+                    && known != seen
+                {
+                    return self.reject(now, out);
+                }
+                self.stage = Stage::AwaitAuth;
+                out.replies
+                    .push(json!({ "method": "initialized" }).to_string());
+                let frame = self.call(Call::Auth, "account/read", json!({ "refreshToken": false }));
+                out.replies.push(frame);
+            }
+            Call::Auth => {
+                let account = result.and_then(|r| r.get("account"));
+                if failed || !account.is_some_and(Value::is_object) {
+                    return self.reject(now, out); // 認証を確認できなければ、初回発話を送らない。
+                }
+                self.stage = Stage::AwaitThread;
+                let mut params = json!({
+                    "cwd": self.cwd.display().to_string(),
+                    "approvalPolicy": policy_str(self.policy),
+                    "sandbox": sandbox_str(self.sandbox),
+                });
+                let method = match &self.resume_thread {
+                    Some(thread) => {
+                        params["threadId"] = json!(thread);
+                        "thread/resume"
+                    }
+                    None => "thread/start",
+                };
+                let frame = self.call(Call::Thread, method, params);
+                out.replies.push(frame);
+            }
+            Call::Thread => {
+                let result = result.filter(|_| !failed);
+                let thread = result
+                    .and_then(|r| r.get("thread"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str);
+                // 有効な方針・sandbox を応答で照合する。欠落や不一致は拒否（ターン開始で上書きしない）。
+                let policy = result
+                    .and_then(|r| r.get("approvalPolicy"))
+                    .and_then(Value::as_str);
+                let sandbox = result
+                    .and_then(|r| r.get("sandbox"))
+                    .and_then(Value::as_str);
+                let resumed_ok = self
+                    .resume_thread
+                    .as_deref()
+                    .is_none_or(|asked| Some(asked) == thread);
+                match (thread, policy, sandbox) {
+                    (Some(thread), Some(p), Some(s))
+                        if p == policy_str(self.policy)
+                            && s == sandbox_str(self.sandbox)
+                            && resumed_ok =>
+                    {
+                        self.thread_id = Some(thread.to_string());
+                        self.stage = Stage::Ready;
+                        self.session.state = SessionState::Idle;
+                        self.refresh(now, out);
+                    }
+                    _ => self.reject(now, out),
+                }
+            }
+            Call::TurnStart => {
+                if failed {
+                    // 開始できなかったターンは、失敗として閉じる（結果不明の再送はしない）。
+                    if let Some(turn) = self.deck_turns.pop_front() {
+                        out.events.push(finished(
+                            &self.session.id,
+                            Some(turn),
+                            true,
+                            "turn_start_failed",
+                            0,
+                        ));
+                    }
+                    self.settle_state();
+                    self.refresh(now, out);
+                    return;
+                }
+                if let Some(turn) = result
+                    .and_then(|r| r.get("turn"))
+                    .and_then(|t| t.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.current_turn = Some(ProviderTurnId(turn.to_string()));
+                }
+            }
+            Call::Interrupt => {}
+        }
+    }
+
+    fn notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        match method {
+            "turn/started" => {
+                if let Some(turn) = params.pointer("/turn/id").and_then(Value::as_str) {
+                    self.current_turn = Some(ProviderTurnId(turn.to_string()));
+                }
+                self.settle_state();
+                self.refresh(now, out);
+            }
+            "turn/completed" => {
+                let status = params
+                    .pointer("/turn/status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("failed");
+                let failed = !matches!(status, "completed" | "interrupted");
+                self.current_turn = None;
+                // 今のターンの保留中の承認は、終わったターンのものなので失効させる。
+                self.fail_pending(now, out);
+                out.events.push(finished(
+                    &self.session.id,
+                    self.deck_turns.pop_front(),
+                    failed,
+                    status,
+                    0,
+                ));
+                if let Some((turn, text)) = self.queued.pop_front()
+                    && let Some(frame) = self.start_turn_frame(&text)
+                {
+                    self.deck_turns.push_front(turn);
+                    out.replies.push(frame);
+                }
+                self.settle_state();
+                self.refresh(now, out);
+            }
+            "item/started" => {
+                let item = &params["item"];
+                if item.get("type").and_then(Value::as_str) == Some("fileChange")
+                    && let Some(id) = item.get("id").and_then(Value::as_str)
+                {
+                    let paths = item
+                        .get("changes")
+                        .and_then(Value::as_array)
+                        .map(|changes| {
+                            changes
+                                .iter()
+                                .filter_map(|c| c.get("path").and_then(Value::as_str))
+                                .map(String::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.file_items.insert(id.to_string(), paths);
+                }
+            }
+            "item/completed" => {
+                let item = &params["item"];
+                if item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                    && let Some(text) = item.get("text").and_then(Value::as_str)
+                {
+                    let turn = self.deck_turns.front().cloned();
+                    let uuid = item.get("id").and_then(Value::as_str).map(String::from);
+                    let message = self.message(MessageRole::Assistant, text, turn, uuid, now);
+                    self.session.last_message_preview = Some(text.chars().take(120).collect());
+                    out.events.push(DeckEvent::MessageAppended(message));
+                    self.refresh(now, out);
+                }
+            }
+            // 表示の delta・reasoning・usage・未知の通知：確定 item が正本。未知の任意通知は成功や承認に解釈しない。
+            _ => {}
+        }
+    }
+
+    /// server 発の要求。承認の2種類だけを判断待ちにし、それ以外は許可の代わりにターンを止める。
+    fn server_request(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        let Some(rpc) = RpcId::from_value(id) else {
+            return; // ID の型が不明なものには応答できない。
+        };
+        let kind = match method {
+            "item/commandExecution/requestApproval" => Some(ApprovalMethod::CommandExecution),
+            "item/fileChange/requestApproval" => Some(ApprovalMethod::FileChange),
+            _ => None,
+        };
+        let Some(kind) = kind else {
+            // managed network・permissions・MCP elicitation・未知の要求：許可不可。型で確認済みの拒否は
+            // 持たないので、JSON-RPC のエラーで断り、許可の代わりに今のターンを止める。
+            self.unsupported = self.unsupported.saturating_add(1);
+            out.replies.push(rpc_error(&rpc, "unsupported request"));
+            self.push_turn_interrupt(out);
+            return;
+        };
+        if self.stage != Stage::Ready
+            || params.get("threadId").and_then(Value::as_str) != self.thread_id.as_deref()
+        {
+            // 別のスレッドや、準備前の要求への承認転送は受けない。
+            out.replies.push(rpc_error(&rpc, "unexpected request"));
+            return;
+        }
+        let (fingerprint, allow_in_scope, decisions, summary) = self.inspect(kind, params);
+        if let Some(existing) = self.rpc_to_deck.get(&rpc).cloned() {
+            // 再送でカードを増やさない。同じ ID に別の内容の要求は断る。
+            let same = self
+                .bindings
+                .admit(
+                    true,
+                    &self.session.id.clone(),
+                    self.bindings.generation(),
+                    &existing,
+                    &fingerprint,
+                )
+                .map_or_else(|e| e == Admit::AlreadyConsumed, |_| true);
+            if !same {
+                out.replies.push(rpc_error(&rpc, "conflicting request id"));
+            }
+            return;
+        }
+        self.next_deck_request += 1;
+        let request_id = format!(
+            "cx{}-{}",
+            self.bindings.generation().0,
+            self.next_deck_request
+        );
+        let binding = PendingBinding {
+            rpc_id: rpc.clone(),
+            turn: params
+                .get("turnId")
+                .and_then(Value::as_str)
+                .map(|t| ProviderTurnId(t.to_string()))
+                .or_else(|| self.current_turn.clone()),
+            fingerprint,
+            allow_in_scope: allow_in_scope && decisions.iter().any(|d| d == "accept"),
+            cancel_representable: decisions.iter().any(|d| d == "cancel"),
+            decline_representable: decisions.iter().any(|d| d == "decline"),
+        };
+        self.bindings.insert(request_id.clone(), binding);
+        self.rpc_to_deck.insert(rpc, request_id.clone());
+        let attention = AttentionId(format!("permission:{}:{request_id}", self.session.id));
+        let tool = match kind {
+            ApprovalMethod::CommandExecution => "commandExecution",
+            ApprovalMethod::FileChange => "fileChange",
+        };
+        // UI へは安全な表示項目だけ。RPC ID と provider の thread／turn／item の ID は渡さない。
+        out.events.push(DeckEvent::AttentionOpened(AttentionItem {
+            id: attention.clone(),
+            kind: AttentionKind::Permission,
+            status: AttentionStatus::Open,
+            ask: format!("{tool} を許可してよいですか"),
+            options: Vec::new(),
+            multi_select: false,
+            recommended: None,
+            work: None,
+            session: Some(self.session.id.clone()),
+            permission: Some(PermissionRequest {
+                request_id: request_id.clone(),
+                tool_name: tool.to_string(),
+                tool_use_id: None,
+                block_id: None,
+                input_preview: summary,
+                truncation: None,
+                blocked_path: None,
+            }),
+            answer: None,
+            created_at: now,
+            resolved_at: None,
+            deadline: Timestamp::from_unix_secs(now.unix_secs() + PERMISSION_WAIT_SECS),
+            on_timeout: TimeoutDefault::Cancel,
+            premise: None,
+            replaces: None,
+            resolution: None,
+            risk: None,
+            by_policy: None,
+            reversal: None,
+            display: None,
+        }));
+        self.cards.insert(request_id, PendingCard { attention });
+        self.session.state = SessionState::WaitingPermission;
+        self.refresh(now, out);
+    }
+
+    /// 要求を検査して (指紋, 許可境界内の単発か, 使える決定, 表示用の要約) を返す。
+    fn inspect(&self, kind: ApprovalMethod, params: &Value) -> (String, bool, Vec<String>, String) {
+        let decisions: Vec<String> =
+            match params.get("availableDecisions").and_then(Value::as_array) {
+                // `acceptForSession` や amendment のオブジェクトは割り当てない（文字列の accept/decline/cancel だけ）。
+                Some(list) => list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|d| DEFAULT_DECISIONS.contains(d))
+                    .map(String::from)
+                    .collect(),
+                None => DEFAULT_DECISIONS.map(String::from).to_vec(),
+            };
+        match kind {
+            ApprovalMethod::CommandExecution => {
+                let command = params.get("command").and_then(Value::as_str).unwrap_or("");
+                let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
+                let network = params
+                    .get("networkApprovalContext")
+                    .is_some_and(|v| !v.is_null());
+                let ok =
+                    !command.is_empty() && !cwd.is_empty() && !network && inside(&self.cwd, cwd);
+                (
+                    fingerprint(&["command", command, cwd, if network { "net" } else { "" }]),
+                    ok,
+                    decisions,
+                    format!("{command}\n(cwd: {cwd})"),
+                )
+            }
+            ApprovalMethod::FileChange => {
+                let item = params.get("itemId").and_then(Value::as_str).unwrap_or("");
+                let paths = self.file_items.get(item).cloned().unwrap_or_default();
+                let grant = params.get("grantRoot").and_then(Value::as_str);
+                let root_ok = grant.is_none_or(|root| inside(&self.cwd, root));
+                // 関連 item からパッチと対象を結合できない、または範囲が不明なら許可不可。
+                let ok = !paths.is_empty() && root_ok && paths.iter().all(|p| inside(&self.cwd, p));
+                let mut parts = vec!["fileChange"];
+                parts.extend(paths.iter().map(String::as_str));
+                parts.push(grant.unwrap_or(""));
+                (fingerprint(&parts), ok, decisions, paths.join("\n"))
+            }
+        }
+    }
+
+    fn push_turn_interrupt(&mut self, out: &mut SessionOutput) {
+        if let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.current_turn.clone()) {
+            let frame = self.call(
+                Call::Interrupt,
+                "turn/interrupt",
+                json!({ "threadId": thread, "turnId": turn.0 }),
+            );
+            out.replies.push(frame);
+        }
+    }
+
+    fn target(&self, turn: Option<ProviderTurnId>) -> RecoveryTarget {
+        RecoveryTarget {
+            session_id: self.session.id.clone(),
+            generation: self.bindings.generation(),
+            turn_id: turn,
+        }
+    }
+
+    fn resolved_event(
+        &mut self,
+        request_id: &str,
+        answer: Option<AttentionAnswer>,
+        resolution: Option<AttentionResolution>,
+        now: Timestamp,
+        out: &mut SessionOutput,
+    ) {
+        if let Some(card) = self.cards.remove(request_id) {
+            out.events
+                .push(DeckEvent::AttentionResolved(AttentionResolved {
+                    id: card.attention,
+                    status: AttentionStatus::Answered,
+                    answer,
+                    resolved_at: now,
+                    resolution,
+                }));
+        }
+        self.settle_state();
+        self.refresh(now, out);
+    }
+}
+
+fn admit_to_answer(e: Admit) -> ApprovalAnswerSessionError {
+    match e {
+        Admit::WrongRoute => ApprovalAnswerSessionError::WrongRoute,
+        Admit::StaleGeneration => ApprovalAnswerSessionError::StaleGeneration,
+        Admit::FingerprintMismatch => ApprovalAnswerSessionError::FingerprintMismatch,
+        Admit::AlreadyConsumed => ApprovalAnswerSessionError::AlreadyConsumed,
+        Admit::RpcBindingMissing => ApprovalAnswerSessionError::RpcBindingMissing,
+    }
+}
+
+fn admit_to_expire(e: Admit) -> ExpireApprovalErrorKind {
+    match e {
+        Admit::WrongRoute => ExpireApprovalErrorKind::WrongRoute,
+        Admit::StaleGeneration => ExpireApprovalErrorKind::StaleGeneration,
+        Admit::FingerprintMismatch => ExpireApprovalErrorKind::FingerprintMismatch,
+        Admit::AlreadyConsumed => ExpireApprovalErrorKind::AlreadyConsumed,
+        Admit::RpcBindingMissing => ExpireApprovalErrorKind::RpcBindingMissing,
+    }
+}
+
+fn rpc_reply(rpc: &RpcId, decision: &str) -> String {
+    json!({ "id": rpc.to_value(), "result": { "decision": decision } }).to_string()
+}
+
+fn rpc_error(rpc: &RpcId, message: &str) -> String {
+    json!({ "id": rpc.to_value(), "error": { "code": -32601, "message": message } }).to_string()
+}
+
+fn finished(
+    session: &SessionId,
+    turn: Option<TurnId>,
+    is_error: bool,
+    reason: &str,
+    ms: u32,
+) -> DeckEvent {
+    DeckEvent::TurnFinished(TurnFinished {
+        session: session.clone(),
+        turn_id: turn,
+        is_error,
+        stop_reason: Some(reason.to_string()),
+        duration_ms: ms,
+        // usage は取得不能なら 0 でなく「不明」にしたいが、共通型に欠落を表す欄がないので 0 を置く
+        // （通知の usage は単純に足さない。固定スキーマの確認後に任意欄を足す）。
+        usage: Usage {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cost_usd: 0.0,
+        },
+    })
+}
+
+fn fingerprint(parts: &[&str]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `path` が `root` の内側（`..` を含まない）にあるか。相対パスは `root` の下とみなす。
+fn inside(root: &Path, path: &str) -> bool {
+    let p = Path::new(path);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return false;
+    }
+    if p.is_absolute() {
+        p.starts_with(root)
+    } else {
+        !path.is_empty()
+    }
+}
+
+impl ExecutorSession for CodexSession {
+    fn snapshot(&self) -> AgentSession {
+        self.session.clone()
+    }
+
+    fn exit_code(&self) -> Option<Option<i32>> {
+        self.exited
+    }
+
+    fn busy(&self) -> bool {
+        !self.deck_turns.is_empty()
+            || self.current_turn.is_some()
+            || self.bindings.pending_len() > 0
+    }
+
+    fn set_closing(&mut self) {
+        self.closing = true;
+    }
+
+    fn note_cli_version(&mut self, version: String) {
+        let token = version_token(&version).unwrap_or(version);
+        self.session.cli_version = Some(token.clone());
+        self.cli_version = Some(token);
+    }
+
+    fn started(&mut self, now: Timestamp) -> SessionOutput {
+        let mut out = SessionOutput::default();
+        let frame = self.call(
+            Call::Initialize,
+            "initialize",
+            json!({ "clientInfo": { "name": "project-deck", "title": "ProjectDeck", "version": "1" } }),
+        );
+        out.replies.push(frame);
+        self.refresh(now, &mut out);
+        out
+    }
+
+    fn send(
+        &mut self,
+        text: &str,
+        _images: &[ImageInput],
+        turn: TurnId,
+        now: Timestamp,
+    ) -> Result<(bool, SessionOutput), AgentError> {
+        if let Some(code) = self.exited {
+            return Err(AgentError::Exited { code });
+        }
+        // Ready の前は送らない（初回プロンプトも）。
+        if self.stage != Stage::Ready {
+            return Err(AgentError::Protocol("Codex の準備ができていない".into()));
+        }
+        let mut out = SessionOutput::default();
+        let queued = self.busy();
+        let message = self.message(
+            MessageRole::User,
+            text,
+            Some(turn.clone()),
+            Some(turn.0.clone()),
+            now,
+        );
+        out.events.push(DeckEvent::MessageAppended(message));
+        self.session.last_message_preview = Some(text.chars().take(120).collect());
+        if queued {
+            self.queued.push_back((turn, text.to_string()));
+        } else if let Some(frame) = self.start_turn_frame(text) {
+            self.deck_turns.push_back(turn);
+            out.replies.push(frame);
+        }
+        self.settle_state();
+        self.refresh(now, &mut out);
+        Ok((queued, out))
+    }
+
+    /// Claude 互換の経路。Codex には呼ばない（呼ばれても何も消費しない）。
+    fn answer_permission(
+        &mut self,
+        request_id: &str,
+        _decision: PermissionDecision,
+        _now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        Err(AgentError::UnknownRequest(request_id.to_string()))
+    }
+
+    fn interrupt(
+        &mut self,
+        _request_id: &str,
+        now: Timestamp,
+    ) -> Result<SessionOutput, AgentError> {
+        if let Some(code) = self.exited {
+            return Err(AgentError::Exited { code });
+        }
+        let mut out = SessionOutput::default();
+        self.push_turn_interrupt(&mut out);
+        self.refresh(now, &mut out);
+        Ok(out)
+    }
+
+    fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput {
+        let mut out = SessionOutput::default();
+        if self.fatal {
+            return out;
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(line) else {
+            // 必須フレームの破損：以後の応答を信用しない。
+            self.reject(now, &mut out);
+            return out;
+        };
+        let method = frame.get("method").and_then(Value::as_str);
+        let id = frame.get("id");
+        match (method, id) {
+            (Some(method), Some(id)) => {
+                let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                self.server_request(id, method, &params, now, &mut out);
+            }
+            (Some(method), None) => {
+                let params = frame.get("params").cloned().unwrap_or(Value::Null);
+                self.notification(method, &params, now, &mut out);
+            }
+            (None, Some(id)) => {
+                if let Some(id) = id.as_i64() {
+                    self.response(id, &frame, now, &mut out);
+                }
+            }
+            (None, None) => {}
+        }
+        out
+    }
+
+    fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput {
+        let mut out = SessionOutput::default();
+        if self.exited.is_some() {
+            return out;
+        }
+        self.exited = Some(code);
+        // 終わっていないターンは、結果を未確認として閉じる。保留の承認は全て失効させる。
+        for turn in std::mem::take(&mut self.deck_turns) {
+            out.events.push(finished(
+                &self.session.id,
+                Some(turn),
+                !self.closing,
+                "process_exited",
+                0,
+            ));
+        }
+        self.fail_pending(now, &mut out);
+        self.current_turn = None;
+        // app-server は自分では終わらない。Deck が終わらせたとき以外の EOF・終了は、終了コードによらず失敗
+        // （送信済みの処理の結果は未確認）。
+        let ok = self.closing;
+        if !matches!(self.session.state, SessionState::Failed) {
+            self.session.state = if ok {
+                SessionState::Done
+            } else {
+                SessionState::Failed
+            };
+        }
+        self.refresh(now, &mut out);
+        out
+    }
+
+    fn readiness(&self) -> Readiness {
+        match self.stage {
+            Stage::AwaitInitialize => Readiness::Initializing(ReadinessStage::Initialize),
+            Stage::AwaitAuth => Readiness::Initializing(ReadinessStage::Auth),
+            Stage::AwaitThread => Readiness::Initializing(ReadinessStage::Thread),
+            Stage::Ready => Readiness::Ready,
+            Stage::Rejected => Readiness::Rejected,
+        }
+    }
+
+    fn fatal(&self) -> bool {
+        self.fatal
+    }
+
+    fn set_generation(&mut self, generation: LaunchGeneration) {
+        self.bindings = ApprovalBindings::new(self.session.id.clone(), generation);
+    }
+
+    fn route(&self) -> ExecutorRoute {
+        ExecutorRoute::CodexAppServer
+    }
+
+    fn answer_approval(
+        &mut self,
+        answer: &ApprovalAnswer,
+        now: Timestamp,
+    ) -> Result<ApprovalAnswerPlan, ApprovalAnswerSessionError> {
+        // 経路 → セッション／世代 → 要求 ID → 指紋 → 既消費。
+        let binding = self
+            .bindings
+            .admit(
+                answer.route == ExecutorRoute::CodexAppServer,
+                &answer.session,
+                answer.generation,
+                &answer.request_id,
+                &answer.fingerprint,
+            )
+            .map_err(admit_to_answer)?
+            .clone();
+        // 組立て時の期限。返信は作らず、照合済みの元 ID は消費する。
+        if now >= answer.deadline {
+            self.bindings.consume(&answer.request_id);
+            let target = self.target(binding.turn.clone());
+            return Err(ApprovalAnswerSessionError::DeadlineElapsed { target });
+        }
+        // 組立て可能性と返信型の検査（消費前）。
+        if self.faults.adapter_failure {
+            return Err(ApprovalAnswerSessionError::AdapterFailure);
+        }
+        enum Reply {
+            Decision(&'static str),
+            Unrepresentable,
+        }
+        let reply = match answer.choice {
+            ApprovalChoice::AllowOnce => {
+                if !binding.allow_in_scope {
+                    return Err(ApprovalAnswerSessionError::AdapterFailure);
+                }
+                Reply::Decision("accept")
+            }
+            ApprovalChoice::Deny if binding.decline_representable => Reply::Decision("decline"),
+            ApprovalChoice::Deny if binding.cancel_representable => Reply::Decision("cancel"),
+            ApprovalChoice::Cancel if binding.cancel_representable => Reply::Decision("cancel"),
+            // 取消と同じ効果が確認済みの拒否があれば元 ID へ返す。
+            ApprovalChoice::Cancel if binding.decline_representable => Reply::Decision("decline"),
+            _ => Reply::Unrepresentable,
+        };
+        let consumed = self
+            .bindings
+            .consume(&answer.request_id)
+            .ok_or(ApprovalAnswerSessionError::RpcBindingMissing)?;
+        if consumed.allow_in_scope && answer.choice == ApprovalChoice::AllowOnce {
+            self.scope_ok.insert(answer.request_id.clone());
+        }
+        let human = match answer.choice {
+            ApprovalChoice::AllowOnce => AttentionAnswer::Allow(deck_api::AllowAnswer {
+                remember: false,
+                edited_input: None,
+                edited_risk: None,
+            }),
+            ApprovalChoice::Deny | ApprovalChoice::Cancel => AttentionAnswer::Deny(DenyAnswer {
+                message: "利用者が断った".into(),
+            }),
+        };
+        let mut output = SessionOutput::default();
+        self.resolved_event(&answer.request_id, Some(human), None, now, &mut output);
+        match reply {
+            Reply::Decision(decision) => {
+                output.replies.push(rpc_reply(&consumed.rpc_id, decision));
+                Ok(ApprovalAnswerPlan::Reply { output })
+            }
+            Reply::Unrepresentable => Ok(ApprovalAnswerPlan::Interrupt {
+                output,
+                cause: CancelUnrepresentable::CancelUnrepresentable,
+                target: self.target(consumed.turn),
+            }),
+        }
+    }
+
+    fn expire_approval(
+        &mut self,
+        expiry: &ApprovalExpiry,
+        now: Timestamp,
+    ) -> Result<ExpiryPlan, ExpireApprovalErrorKind> {
+        // 入口は人回答側と同じ順序。期限到達は呼出しの前提なので、人回答の「期限後は許可を送らない」検査は流用しない。
+        let binding = self
+            .bindings
+            .admit(
+                expiry.route == ExecutorRoute::CodexAppServer,
+                &expiry.session,
+                expiry.generation,
+                &expiry.request_id,
+                &expiry.fingerprint,
+            )
+            .map_err(admit_to_expire)?
+            .clone();
+        if self.faults.adapter_failure {
+            return Err(ExpireApprovalErrorKind::AdapterFailure);
+        }
+        let consumed = self
+            .bindings
+            .consume(&expiry.request_id)
+            .ok_or(ExpireApprovalErrorKind::RpcBindingMissing)?;
+        let mut output = SessionOutput::default();
+        // 人の answer なし・Expired。
+        self.resolved_event(
+            &expiry.request_id,
+            None,
+            Some(AttentionResolution::Expired),
+            now,
+            &mut output,
+        );
+        if binding.decline_representable {
+            output.replies.push(rpc_reply(&consumed.rpc_id, "decline"));
+            Ok(ExpiryPlan::Decline { output })
+        } else {
+            Ok(ExpiryPlan::Interrupt {
+                output,
+                cause: DeclineUnrepresentable::DeclineUnrepresentable,
+                target: self.target(consumed.turn),
+            })
+        }
+    }
+
+    fn close_after_deadline(&mut self, answer: &ApprovalAnswer, now: Timestamp) -> SessionOutput {
+        let human = match answer.choice {
+            ApprovalChoice::AllowOnce => AttentionAnswer::Allow(deck_api::AllowAnswer {
+                remember: false,
+                edited_input: None,
+                edited_risk: None,
+            }),
+            ApprovalChoice::Deny | ApprovalChoice::Cancel => AttentionAnswer::Deny(DenyAnswer {
+                message: "利用者が断った".into(),
+            }),
+        };
+        let mut output = SessionOutput::default();
+        self.resolved_event(&answer.request_id, Some(human), None, now, &mut output);
+        output
+    }
+
+    fn writer_scope_ok(&self, request_id: &str, allow: bool) -> bool {
+        // 消費済みの印があり、許可を出すなら範囲内として消費したものだけ。
+        let stamped = self.bindings.is_consumed(request_id);
+        stamped && (!allow || self.scope_ok.contains(request_id))
+    }
+
+    fn recovery_target(&self) -> Option<RecoveryTarget> {
+        Some(self.target(self.current_turn.clone()))
+    }
+
+    fn open_approvals(&self) -> Vec<String> {
+        self.bindings.pending_ids()
+    }
+
+    fn approval_fingerprint(&self, request_id: &str) -> Option<String> {
+        self.bindings.fingerprint_of(request_id)
+    }
+
+    fn consumed_stamps(&self) -> usize {
+        self.bindings.consumed_len()
+    }
+
+    fn revoke_scope(&mut self, request_id: &str) {
+        self.scope_ok.remove(request_id);
+    }
+}

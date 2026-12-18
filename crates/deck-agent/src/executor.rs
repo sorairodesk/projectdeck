@@ -16,7 +16,11 @@ use deck_api::{AgentSession, DeckEvent, HostId, SessionId, Timestamp, TraceSpan,
 
 use crate::machine::Machine;
 use crate::otel::TraceExport;
-use crate::{AgentError, ImageInput, LaunchSpec, PermissionDecision};
+use crate::{
+    AgentError, ApprovalAnswer, ApprovalAnswerPlan, ApprovalAnswerSessionError, ApprovalExpiry,
+    ExecutorRoute, ExpireApprovalErrorKind, ExpiryPlan, ImageInput, LaunchGeneration, LaunchSpec,
+    PermissionDecision, RecoveryTarget,
+};
 
 /// コーディングエージェントの CLI 1種類。
 pub trait Executor: Send + Sync + fmt::Debug {
@@ -48,6 +52,145 @@ pub trait Executor: Send + Sync + fmt::Debug {
         host: HostId,
         pid: u32,
     ) -> Box<dyn ExecutorSession>;
+    /// 起動の前に CLI の版が確定している必要があるか。`true` の実行役（Codex）は、版が読めるまで（起動の
+    /// 期限の枠内で）待ち、読めなければ起動しない。Claude は読めなくても起動する（今までどおり）。
+    fn requires_verified_version(&self) -> bool {
+        false
+    }
+    /// この実行役のセッションが使う経路（保存済み `executor_route` と照合する）。
+    fn route(&self) -> ExecutorRoute {
+        ExecutorRoute::ClaudeCode
+    }
+    /// 起動の前の検査（v2.9 §2.1）。同期・I/Oなしで、実行先・argv・環境・実効の承認方針と sandbox を決める。
+    /// 失敗したらプロセスを起動せず、他の実行役へ自動で代わらない。Claude の既定は、今の argv と環境を
+    /// そのまま使い、失敗しない（既存の起動の挙動を変えない）。`version_args`・`trace_env` は実行も上書きもしない。
+    fn prepare_launch(
+        &self,
+        request: &LaunchPreparationRequest<'_>,
+    ) -> Result<PreparedLaunch, LaunchPreparationError> {
+        Ok(PreparedLaunch {
+            program: None,
+            version: request.cli_version.clone(),
+            cwd: request.spec.cwd.clone(),
+            argv: self.args(request.spec).unwrap_or_default(),
+            env: self
+                .launch_env()
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+            env_remove: Vec::new(),
+            approval_policy: None,
+            sandbox: None,
+            required_capabilities: Vec::new(),
+        })
+    }
+}
+
+/// 起動の区分。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchKind {
+    Start,
+    Resume,
+}
+
+/// 再開の束縛（保存済み。再開は同じ実行役・作業領域・プロファイル版・thread だけ）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeBinding {
+    pub thread_id: String,
+    pub cwd: std::path::PathBuf,
+    pub profile_revision: u64,
+}
+
+/// [`Executor::prepare_launch`] の入力。束縛済みのプロファイル・設定版・要求の方針は実行役が持つ。
+#[derive(Debug, Clone)]
+pub struct LaunchPreparationRequest<'a> {
+    pub spec: &'a LaunchSpec,
+    pub kind: LaunchKind,
+    /// 起動の前に読んだ CLI の版（読めなければ `None`）。
+    pub cli_version: Option<String>,
+    /// `kind == Resume` のとき、保存済みの束縛。
+    pub resume: Option<ResumeBinding>,
+}
+
+/// Codex の承認方針。`on-failure` は旧互換で、初版は選べない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPolicy {
+    Untrusted,
+    OnRequest,
+    OnFailure,
+    Never,
+}
+
+/// Codex の sandbox。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    ReadOnly,
+    WorkspaceWrite,
+    DangerFullAccess,
+}
+
+/// 検査を通った起動の内容。秘密の値は持たない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedLaunch {
+    /// 検証済みの実行先。`None` は既存どおり launcher の `program`。
+    pub program: Option<std::path::PathBuf>,
+    pub version: Option<String>,
+    pub cwd: std::path::PathBuf,
+    pub argv: Vec<String>,
+    /// 許可する環境変数（キーと値）。
+    pub env: Vec<(String, String)>,
+    pub env_remove: Vec<String>,
+    pub approval_policy: Option<ApprovalPolicy>,
+    pub sandbox: Option<SandboxMode>,
+    pub required_capabilities: Vec<String>,
+}
+
+/// 起動の前の検査で断った理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchPreparationError {
+    BinaryUnverified,
+    UnsupportedVersion,
+    InvalidLaunchSpec,
+    ApprovalPolicyRejected,
+    SandboxRejected,
+    ReviewTargetMissing,
+    CapabilityUnavailable,
+    ResumeBindingMismatch,
+}
+
+impl LaunchPreparationError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BinaryUnverified => "binary_unverified",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::InvalidLaunchSpec => "invalid_launch_spec",
+            Self::ApprovalPolicyRejected => "approval_policy_rejected",
+            Self::SandboxRejected => "sandbox_rejected",
+            Self::ReviewTargetMissing => "review_target_missing",
+            Self::CapabilityUnavailable => "capability_unavailable",
+            Self::ResumeBindingMismatch => "resume_binding_mismatch",
+        }
+    }
+}
+
+/// 起動のあと、送受信を始めてよいか（Codex の initialize → 認証 → thread の確認）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Readiness {
+    Initializing(ReadinessStage),
+    Ready,
+    /// 契約に合わない。ターンを始めない。
+    Rejected,
+}
+
+/// 初期化のどこまで進んだか（期限の種類を分ける）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadinessStage {
+    /// 子の起動と `initialize` の応答待ち（全体で10秒）。
+    Initialize,
+    /// 認証の確認待ち（30秒）。
+    Auth,
+    /// `thread/start`・`thread/resume` の応答待ち（30秒）。
+    Thread,
 }
 
 /// 1つのセッションの状態。CLI の出力の行と Deck からの操作を受けて、[`SessionOutput`] を返す。
@@ -87,6 +230,65 @@ pub trait ExecutorSession: Send {
     fn line(&mut self, line: &str, now: Timestamp) -> SessionOutput;
     /// プロセスが終わった。
     fn exit(&mut self, code: Option<i32>, now: Timestamp) -> SessionOutput;
+    /// 送受信を始めてよいか。Claude は起動した時点で `Ready`。
+    fn readiness(&self) -> Readiness {
+        Readiness::Ready
+    }
+    /// この起動世代（[`crate::CliRuntime`] が採番して渡す）。Claude は使わない。
+    fn set_generation(&mut self, _generation: LaunchGeneration) {}
+    /// 承認の経路。
+    fn route(&self) -> ExecutorRoute {
+        ExecutorRoute::ClaudeCode
+    }
+    /// 人の承認の回答（Codex 用。v2.9 §3.1）。受付と消費の境界はここ。Claude は呼ばれない（誤経路は拒否）。
+    fn answer_approval(
+        &mut self,
+        _answer: &ApprovalAnswer,
+        _now: Timestamp,
+    ) -> Result<ApprovalAnswerPlan, ApprovalAnswerSessionError> {
+        Err(ApprovalAnswerSessionError::WrongRoute)
+    }
+    /// 承認の期限処理（Codex 用。v2.9 §3.3）。人の回答と同じ表・同じ印を使う。
+    fn expire_approval(
+        &mut self,
+        _expiry: &ApprovalExpiry,
+        _now: Timestamp,
+    ) -> Result<ExpiryPlan, ExpireApprovalErrorKind> {
+        Err(ExpireApprovalErrorKind::WrongRoute)
+    }
+    /// 書込み直前の検査用：この要求の許可を、まだ出してよい範囲か（世代・束縛・範囲）。既に消費された
+    /// 束縛を引く。Claude は常に `false`。
+    fn writer_scope_ok(&self, _request_id: &str, _allow: bool) -> bool {
+        false
+    }
+    /// 世代をまたぐ回収の対象（元世代で確認できたターンを持つ）。
+    fn recovery_target(&self) -> Option<RecoveryTarget> {
+        None
+    }
+    /// 組立て時の期限（`DeadlineElapsed`）で返信を作らなかったとき、人の確定（許可／拒否・非 Expired）を
+    /// 判断待ちの終端として出す。元の ID は消費済み。送らなかったことは送達の欄に別に残る。
+    fn close_after_deadline(&mut self, _answer: &ApprovalAnswer, _now: Timestamp) -> SessionOutput {
+        SessionOutput::default()
+    }
+    /// 保留中の承認要求の Deck 要求 ID。
+    fn open_approvals(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// 承認要求の操作指紋（UI へは出さない。deck-service が保存して回答・期限処理に添える）。
+    fn approval_fingerprint(&self, _request_id: &str) -> Option<String> {
+        None
+    }
+    /// 消費済み印の件数（容量の観測用。早期削除はしない）。
+    fn consumed_stamps(&self) -> usize {
+        0
+    }
+    /// 必須フレームの破損・契約不一致などで、このプロセスをもう信用できない。ランタイムが子を止める。
+    fn fatal(&self) -> bool {
+        false
+    }
+    /// 試験用：消費済みの許可の範囲を、検査後に取り消す（writer 直前の範囲検査の注入）。
+    #[doc(hidden)]
+    fn revoke_scope(&mut self, _request_id: &str) {}
 }
 
 /// 状態を変えた結果。`events` と `spans` は deck-service に渡し、`replies` は CLI の stdin に書く。

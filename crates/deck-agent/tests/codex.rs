@@ -1,0 +1,582 @@
+//! #90 設計 v2.9 §8.1：Codex app-server の偽プロセス試験（その1：起動・準備・承認の基本）。
+//! 外部通信はしない。時刻は注入式の試験時計。
+
+mod codex_support;
+
+use codex_support::*;
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use deck_agent::{
+    AgentError, AgentRuntime, AnswerCause as C, AnswerDelivery as D, ApprovalAnswerErrorKind as K,
+    ApprovalAnswerOutcome, ApprovalChoice, ApprovalPolicy, ApprovalRecovery as R, CliRuntime,
+    CodexProfile, Executor, LaunchKind, LaunchPreparationError as E, LaunchPreparationRequest,
+    LaunchSpec, ResumeBinding, SandboxMode, StartFrom,
+};
+use deck_api::{SessionId, SessionState};
+use serde_json::json;
+
+fn spawn_err(opts: Opts) -> (String, usize) {
+    let launcher = launcher(&opts);
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
+    let hook = std::sync::Arc::default();
+    let mut runtime = runtime_for(&launcher, &clock, &hook, &opts);
+    let error = runtime.start(spec(opts.prompt)).expect_err("起動できない");
+    let AgentError::Spawn(message) = error else {
+        panic!("Spawn 以外: {error:?}");
+    };
+    (message, launcher.launches.load(Ordering::SeqCst))
+}
+
+// ---- 1. initialize → initialized → 認証 → thread → Ready → 初回発話 -------------------------
+
+#[test]
+fn handshake_orders_frames_and_sends_first_prompt_only_after_ready() {
+    let h = Harness::new();
+    let world = h.world();
+    h.wait_until_frames(&world, 5);
+    assert_eq!(
+        world.methods(),
+        [
+            "initialize",
+            "initialized",
+            "account/read",
+            "thread/start",
+            "turn/start"
+        ]
+    );
+    let frames = world.sent();
+    let thread = &frames[3]["params"];
+    // 方針と sandbox は thread 要求で明示する（argv ではない）。
+    assert_eq!(thread["approvalPolicy"], "on-request");
+    assert_eq!(thread["sandbox"], "read-only");
+    assert_eq!(frames[4]["params"]["input"][0]["text"], "go");
+    assert_eq!(frames[4]["params"]["threadId"], "th1");
+}
+
+impl Harness {
+    fn wait_until_frames(&self, world: &World, n: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while world.total_frames() < n {
+            assert!(std::time::Instant::now() < deadline, "フレームが足りない");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn missing_or_mismatched_policy_sandbox_rejects_and_sends_no_prompt() {
+    for (policy, sandbox) in [
+        (None, Some("read-only")),
+        (Some("on-request"), None),
+        (Some("never"), Some("read-only")),
+        (Some("on-request"), Some("danger-full-access")),
+    ] {
+        let mut opts = Opts::default();
+        opts.script.policy = policy.map(String::from);
+        opts.script.sandbox = sandbox.map(String::from);
+        let launcher = launcher(&opts);
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
+        let mut runtime = runtime_for(&launcher, &clock, &std::sync::Arc::default(), &opts);
+        assert!(
+            runtime.start(spec(Some("go"))).is_err(),
+            "{policy:?} {sandbox:?}"
+        );
+        let world = launcher.worlds.lock().unwrap()[0].clone();
+        assert_eq!(world.count_method("turn/start"), 0, "初回発話なし");
+    }
+}
+
+#[test]
+fn bad_init_shape_or_unauthenticated_sends_no_prompt() {
+    let mut no_agent = Opts::default();
+    no_agent.script.user_agent = None;
+    let mut unauth = Opts::default();
+    unauth.script.account = serde_json::Value::Null;
+    let mut mismatch = Opts::default();
+    mismatch.script.user_agent = Some("codex/0.178.0".into());
+    for opts in [no_agent, unauth, mismatch] {
+        let (message, launches) = spawn_err(opts);
+        assert!(message.contains("起動を断った"), "{message}");
+        assert_eq!(launches, 1, "子は起動したが、発話は送らない");
+    }
+}
+
+#[test]
+fn init_timeout_is_a_failed_start_with_no_prompt() {
+    let mut opts = Opts::default();
+    opts.script.no_init_reply = true;
+    let (message, _) = spawn_err(opts);
+    assert!(message.contains("初期化の期限切れ"), "{message}");
+}
+
+// ---- prepare_launch：版・方針・sandbox・能力・再開束縛 ------------------------------------
+
+fn prepare(profile: CodexProfile, version: Option<&str>) -> Result<deck_agent::PreparedLaunch, E> {
+    let executor = deck_agent::CodexAppServerExecutor::new(profile);
+    let spec = LaunchSpec::work("/work");
+    executor.prepare_launch(&LaunchPreparationRequest {
+        spec: &spec,
+        kind: LaunchKind::Start,
+        cli_version: version.map(String::from),
+        resume: None,
+    })
+}
+
+#[test]
+fn prepare_launch_fails_closed() {
+    let ok = || test_profile();
+    let v = Some("codex-cli 0.177.4");
+    let prepared = prepare(ok(), v).expect("通る");
+    assert_eq!(prepared.argv, ["app-server"]);
+    assert_eq!(prepared.approval_policy, Some(ApprovalPolicy::OnRequest));
+    assert_eq!(prepared.sandbox, Some(SandboxMode::ReadOnly));
+    assert!(prepared.env.is_empty(), "新しいトレース環境を渡さない");
+
+    // 許可リストは既定で空：どの版も通さない。
+    assert_eq!(
+        prepare(CodexProfile::default(), v).unwrap_err(),
+        E::UnsupportedVersion
+    );
+    assert_eq!(prepare(ok(), None).unwrap_err(), E::BinaryUnverified);
+    assert_eq!(
+        prepare(ok(), Some("codex-cli dev")).unwrap_err(),
+        E::BinaryUnverified
+    );
+    // 最低版未満は許可リストにあっても不可。新しい版も自動では可にしない。
+    let mut old = ok();
+    old.allowed_versions.push("0.177.3".into());
+    assert_eq!(
+        prepare(old, Some("0.177.3")).unwrap_err(),
+        E::UnsupportedVersion
+    );
+    assert_eq!(
+        prepare(ok(), Some("0.178.0")).unwrap_err(),
+        E::UnsupportedVersion
+    );
+
+    for policy in [
+        ApprovalPolicy::Never,
+        ApprovalPolicy::OnFailure,
+        ApprovalPolicy::Untrusted,
+    ] {
+        let mut profile = ok();
+        profile.approval_policy = policy;
+        assert_eq!(
+            prepare(profile, v).unwrap_err(),
+            E::ApprovalPolicyRejected,
+            "{policy:?}"
+        );
+    }
+    let mut danger = ok();
+    danger.sandbox = SandboxMode::DangerFullAccess;
+    assert_eq!(prepare(danger, v).unwrap_err(), E::SandboxRejected);
+    let mut write = ok();
+    write.sandbox = SandboxMode::WorkspaceWrite;
+    assert_eq!(prepare(write.clone(), v).unwrap_err(), E::SandboxRejected);
+    write.workspace_write_approved = true;
+    assert_eq!(
+        prepare(write, v).unwrap().sandbox,
+        Some(SandboxMode::WorkspaceWrite)
+    );
+    let mut auto_review = ok();
+    auto_review.review_by_user = false;
+    assert_eq!(prepare(auto_review, v).unwrap_err(), E::ReviewTargetMissing);
+    let mut no_cap = ok();
+    no_cap.verified_capabilities.pop();
+    assert_eq!(prepare(no_cap, v).unwrap_err(), E::CapabilityUnavailable);
+
+    // 別の端末・相対パスの作業フォルダは不可。
+    let executor = deck_agent::CodexAppServerExecutor::new(ok());
+    let relative = LaunchSpec::work("relative");
+    let request = LaunchPreparationRequest {
+        spec: &relative,
+        kind: LaunchKind::Start,
+        cli_version: v.map(String::from),
+        resume: None,
+    };
+    assert_eq!(
+        executor.prepare_launch(&request).unwrap_err(),
+        E::InvalidLaunchSpec
+    );
+}
+
+#[test]
+fn prepare_failure_never_launches_a_process() {
+    for opts in [
+        Opts {
+            profile: CodexProfile::default(),
+            ..Opts::default()
+        },
+        Opts {
+            script: Script {
+                cli_version: Some("codex-cli 0.200.0".into()),
+                ..Script::default()
+            },
+            ..Opts::default()
+        },
+        Opts {
+            script: Script {
+                cli_version: None,
+                ..Script::default()
+            },
+            ..Opts::default()
+        },
+    ] {
+        let (message, launches) = spawn_err(opts);
+        assert!(message.contains("起動を断った"), "{message}");
+        assert_eq!(launches, 0, "起動前の検査で断り、プロセスを起動しない");
+    }
+}
+
+#[test]
+fn resume_requires_the_stored_binding() {
+    let binding = ResumeBinding {
+        thread_id: "th1".into(),
+        cwd: "/work".into(),
+        profile_revision: 0,
+    };
+    let id = SessionId("s-resume".into());
+    let mut spec = LaunchSpec::work("/work");
+    spec.start = StartFrom::Resume(id.clone());
+    let executor =
+        deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone());
+    let request = |resume: Option<ResumeBinding>| LaunchPreparationRequest {
+        spec: &spec,
+        kind: LaunchKind::Resume,
+        cli_version: Some("0.177.4".into()),
+        resume,
+    };
+    assert!(
+        executor
+            .prepare_launch(&request(Some(binding.clone())))
+            .is_ok()
+    );
+    assert_eq!(
+        executor.prepare_launch(&request(None)).unwrap_err(),
+        E::ResumeBindingMismatch
+    );
+    let mut other_cwd = binding.clone();
+    other_cwd.cwd = "/other".into();
+    assert_eq!(
+        executor
+            .prepare_launch(&request(Some(other_cwd)))
+            .unwrap_err(),
+        E::ResumeBindingMismatch
+    );
+    let mut other_rev = binding.clone();
+    other_rev.profile_revision = 9;
+    assert_eq!(
+        executor
+            .prepare_launch(&request(Some(other_rev)))
+            .unwrap_err(),
+        E::ResumeBindingMismatch
+    );
+
+    // 実際の再開：thread/resume に保存済みの thread ID を渡し、応答の thread ID が違えば拒否する。
+    let opts = Opts::default();
+    let mut l = codex_support::launcher(&opts);
+    l.executor = std::sync::Arc::new(
+        deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone()),
+    );
+    let clock = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(T0));
+    let mut runtime: CliRuntime<Launcher> =
+        runtime_for(&l, &clock, &std::sync::Arc::default(), &opts)
+            .with_resume_binding(binding.clone());
+    let mut resume = LaunchSpec::work("/work");
+    resume.start = StartFrom::Resume(id.clone());
+    runtime.start(resume.clone()).expect("再開できる");
+    let world = l.worlds.lock().unwrap()[0].clone();
+    let frames = world.sent();
+    let resumed = frames
+        .iter()
+        .find(|f| f["method"] == "thread/resume")
+        .expect("thread/resume");
+    assert_eq!(resumed["params"]["threadId"], "th1");
+
+    // 応答の thread ID が違う（履歴が見えない・別の履歴）なら拒否。
+    let mut wrong = Opts::default();
+    wrong.script.thread_id = "other-thread".into();
+    let mut l2 = codex_support::launcher(&wrong);
+    l2.executor = std::sync::Arc::new(
+        deck_agent::CodexAppServerExecutor::new(test_profile()).with_resume(binding.clone()),
+    );
+    let mut runtime2: CliRuntime<Launcher> =
+        runtime_for(&l2, &clock, &std::sync::Arc::default(), &wrong).with_resume_binding(binding);
+    assert!(runtime2.start(resume).is_err());
+}
+
+// ---- 2. command／file の server 要求・ID の型・元 ID への一回の応答 --------------------------
+
+#[test]
+fn command_approval_replies_once_to_the_original_numeric_or_string_id() {
+    for rpc in [json!(7), json!("7"), json!("req-abc")] {
+        let (mut h, id, fp) = with_command_card(rpc.clone());
+        assert_eq!(h.last_state(), Some(SessionState::WaitingPermission));
+        let outcome = h
+            .runtime
+            .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
+            .expect("承認できる");
+        assert_eq!(
+            outcome,
+            ApprovalAnswerOutcome::new(D::Written, C::None, R::NotNeeded).unwrap()
+        );
+        let world = h.world();
+        // 元の要求 ID（数値か文字列かも含めて）に accept を一回だけ返す。
+        assert_eq!(world.decisions(), vec![(rpc.clone(), "accept".to_string())]);
+        // 二度目は、元の送達を変えずに already_consumed。
+        let again = h
+            .runtime
+            .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
+        assert_eq!(again.unwrap_err().kind, K::AlreadyConsumed);
+        assert_eq!(world.decisions().len(), 1);
+        // 判断待ちは閉じ、人の許可として残る。
+        h.wait_until("解決", |h| !h.resolved().is_empty());
+        let resolved = h.resolved();
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].resolution.is_none());
+        assert!(matches!(
+            resolved[0].answer,
+            Some(deck_api::AttentionAnswer::Allow(_))
+        ));
+    }
+}
+
+#[test]
+fn file_change_approval_joins_the_item_paths_and_checks_the_scope() {
+    let mut h = Harness::new();
+    let world = h.world();
+    let item = |id: &str, path: &str| {
+        json!({
+            "method": "item/started",
+            "params": { "threadId": "th1", "item": { "type": "fileChange", "id": id, "changes": [{ "path": path }] } },
+        })
+    };
+    world.push_json(item("f1", "src/a.rs"));
+    world.push_json(item("f2", "../escape.rs"));
+    let request = |rpc: i64, item: &str, extra: serde_json::Value| {
+        let mut params = json!({ "threadId": "th1", "turnId": "tu1", "itemId": item });
+        if let (Some(p), Some(e)) = (params.as_object_mut(), extra.as_object()) {
+            p.extend(e.clone());
+        }
+        json!({ "id": rpc, "method": "item/fileChange/requestApproval", "params": params })
+    };
+    world.push_json(request(1, "f1", json!({})));
+    world.push_json(request(2, "f2", json!({})));
+    world.push_json(request(3, "missing", json!({})));
+    world.push_json(request(4, "f1", json!({ "grantRoot": "/etc" })));
+    let ids: Vec<(String, String)> = (0..4).map(|n| h.card(n)).collect();
+    let try_allow = |h: &mut Harness, n: usize| {
+        let (id, fp) = &ids[n];
+        h.runtime
+            .answer_approval(h.answer(id, fp, ApprovalChoice::AllowOnce))
+    };
+    // 範囲内の対象だけ許可できる。範囲外・結合不可・grantRoot が境界外は、許可の返信を作れない。
+    assert!(try_allow(&mut h, 0).is_ok());
+    for n in 1..4 {
+        assert_eq!(
+            try_allow(&mut h, n).unwrap_err().kind,
+            K::AdapterFailure,
+            "{n}"
+        );
+    }
+    assert_eq!(world.decisions(), vec![(json!(1), "accept".to_string())]);
+}
+
+#[test]
+fn command_scope_rejects_outside_cwd_network_and_missing_accept() {
+    let mut h = Harness::new();
+    h.command_request(json!(1), "ls", "/work/sub", None);
+    h.command_request(json!(2), "rm -rf x", "/elsewhere", None);
+    h.command_request(json!(3), "ls", "/work", Some(json!(["decline", "cancel"])));
+    h.command_request(
+        json!(4),
+        "ls",
+        "/work",
+        Some(json!([{ "acceptWithExecpolicyAmendment": {} }])),
+    );
+    h.world().push_json(json!({
+        "id": 5, "method": "item/commandExecution/requestApproval",
+        "params": { "threadId": "th1", "turnId": "tu1", "itemId": "i", "command": "curl x", "cwd": "/work",
+                    "networkApprovalContext": { "host": "example.com" } },
+    }));
+    let cards: Vec<_> = (0..5).map(|n| h.card(n)).collect();
+    let allow = |h: &mut Harness, n: usize| {
+        h.runtime
+            .answer_approval(h.answer(&cards[n].0, &cards[n].1, ApprovalChoice::AllowOnce))
+    };
+    assert!(allow(&mut h, 0).is_ok());
+    for n in 1..5 {
+        assert_eq!(allow(&mut h, n).unwrap_err().kind, K::AdapterFailure, "{n}");
+    }
+    // 許可できなくても、拒否は返せる（acceptForSession・amendment は割り当てない）。
+    let deny = h
+        .runtime
+        .answer_approval(h.answer(&cards[2].0, &cards[2].1, ApprovalChoice::Deny));
+    assert!(deny.is_ok());
+    let accepted: Vec<_> = h
+        .world()
+        .decisions()
+        .into_iter()
+        .filter(|(_, d)| d == "accept")
+        .collect();
+    assert_eq!(accepted.len(), 1);
+}
+
+#[test]
+fn unsupported_and_unknown_requests_get_no_card_no_accept_and_interrupt_the_turn() {
+    let mut h = Harness::new();
+    // 初回発話の turn が始まるまで待つ。
+    h.command_request(json!(1), "ls", "/work", None);
+    h.card(0);
+    let world = h.world();
+    for (n, method) in [
+        "item/permissions/requestApproval",
+        "mcpServer/elicitation/request",
+        "item/network/managedApproval",
+        "totally/unknown",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        world
+            .push_json(json!({ "id": 100 + n, "method": method, "params": { "threadId": "th1" } }));
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while world.count_method("turn/interrupt") < 4 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.drain();
+    assert_eq!(h.cards().len(), 1, "未対応の要求はカードにしない");
+    assert!(world.decisions().is_empty(), "許可を一件も返さない");
+    let errors = world
+        .sent()
+        .iter()
+        .filter(|f| f["error"]["code"] == -32601)
+        .count();
+    assert_eq!(errors, 4);
+}
+
+#[test]
+fn resent_wire_request_does_not_add_a_card_and_conflicting_content_is_refused() {
+    let mut h = Harness::new();
+    h.command_request(json!(9), "ls", "/work", None);
+    h.card(0);
+    h.command_request(json!(9), "ls", "/work", None); // 同じ内容の再送
+    h.command_request(json!(9), "rm -rf /work", "/work", None); // 同じ ID で別内容
+    // 別内容の拒否が返るのを待ってから数える（後続の行は順に処理される）。
+    let world = h.world();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !world
+        .sent()
+        .iter()
+        .any(|f| f["error"]["message"] == "conflicting request id")
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.drain();
+    assert_eq!(h.cards().len(), 1);
+    assert!(world.decisions().is_empty());
+}
+
+#[test]
+fn requests_for_another_thread_are_not_forwarded() {
+    let mut h = Harness::new();
+    h.world().push_json(json!({
+        "id": 1, "method": "item/commandExecution/requestApproval",
+        "params": { "threadId": "other", "turnId": "t", "itemId": "i", "command": "ls", "cwd": "/work" },
+    }));
+    let world = h.world();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !world
+        .sent()
+        .iter()
+        .any(|f| f["error"]["message"] == "unexpected request")
+    {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.drain();
+    assert!(h.cards().is_empty());
+}
+
+#[test]
+fn answer_with_old_generation_wrong_fingerprint_or_wrong_route_is_refused_with_zero_frames() {
+    let (mut h, id, fp) = with_command_card(json!(1));
+    let world = h.world();
+    let before = world.total_frames();
+    let mut stale = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
+    stale.generation = deck_agent::LaunchGeneration(h.generation.0 + 1);
+    assert_eq!(
+        h.runtime.answer_approval(stale).unwrap_err().kind,
+        K::StaleGeneration
+    );
+    let bad_fp = h.answer(&id, "not-the-fingerprint", ApprovalChoice::AllowOnce);
+    assert_eq!(
+        h.runtime.answer_approval(bad_fp).unwrap_err().kind,
+        K::FingerprintMismatch
+    );
+    let mut claude = h.answer(&id, &fp, ApprovalChoice::AllowOnce);
+    claude.route = deck_agent::ExecutorRoute::ClaudeCode;
+    assert_eq!(
+        h.runtime.answer_approval(claude).unwrap_err().kind,
+        K::WrongRoute
+    );
+    let unknown = h.answer("no-such-request", &fp, ApprovalChoice::AllowOnce);
+    assert_eq!(
+        h.runtime.answer_approval(unknown).unwrap_err().kind,
+        K::RpcBindingMissing
+    );
+    // Claude 互換の経路を Codex に呼んでも、何も消費せず何も書かない。
+    assert!(
+        h.runtime
+            .answer_permission(
+                &h.session,
+                &id,
+                deck_agent::PermissionDecision::Allow {
+                    remember: false,
+                    updated_input: None
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(world.total_frames(), before);
+    // 拒否された呼出しは何も消費していないので、正しい回答はまだ通る。
+    assert!(
+        h.runtime
+            .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce))
+            .is_ok()
+    );
+}
+
+#[test]
+fn eof_with_pending_approval_expires_everything_and_never_accepts() {
+    let (mut h, id, fp) = with_command_card(json!(1));
+    let world = h.world();
+    world.crash();
+    h.wait_until("失敗", |h| h.last_state() == Some(SessionState::Failed));
+    assert_eq!(h.resolved().len(), 1, "保留承認は失効する");
+    assert_eq!(h.resolved()[0].status, deck_api::AttentionStatus::Dismissed);
+    assert!(world.decisions().is_empty());
+    // 失効後の回答は束縛がなく、監督記録にも開いた要求がないので回収は始めない。
+    let late = h
+        .runtime
+        .answer_approval(h.answer(&id, &fp, ApprovalChoice::AllowOnce));
+    let error = late.unwrap_err();
+    assert_eq!(error.kind, K::RpcBindingMissing);
+    assert_eq!(error.recovery, R::NotNeeded);
+    assert!(world.decisions().is_empty());
+}
+
+#[test]
+fn corrupt_required_frame_stops_the_child_and_expires_pending() {
+    let (mut h, _id, _fp) = with_command_card(json!(1));
+    let world = h.world();
+    world.push("{ this is not json");
+    h.wait_until("失敗", |h| h.last_state() == Some(SessionState::Failed));
+    assert_eq!(world.kills.load(Ordering::SeqCst), 1, "子を止める");
+    assert!(world.decisions().is_empty());
+}
