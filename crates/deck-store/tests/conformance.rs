@@ -1916,9 +1916,18 @@ fn the_previous_version_reads_and_writes_a_store_with_restart_handlings() {
         10,
     ));
     {
-        let mut store = SqliteStore::open(location(dir.path())).unwrap();
+        // V42（#246）は `MIN_READER` を 42 に上げ、旧 writer に開かせない。ここは V31 の読み手が「その後の移行を
+        // 済ませた保存先」を読めることの確認なので、V42 の手前（V41）までの保存先を使う。V42 での旧 writer の
+        // 拒否は `decision_explanation` の試験で確かめる。
+        let mut store = SqliteStore::create_up_to_version(location(dir.path()), 41).unwrap();
         store
             .commit(at(10), vec![DeckEvent::SessionUpdated(a.clone())])
+            .unwrap();
+    }
+    {
+        // 試験用の作り方は今の `MIN_READER`（42）を書くので、V41 のコードが作った保存先の値（22）に戻す。
+        let c = rusqlite::Connection::open(dir.path().join("deck.sqlite3")).unwrap();
+        c.execute("UPDATE deck_compat SET min_reader = 22", [])
             .unwrap();
     }
     {

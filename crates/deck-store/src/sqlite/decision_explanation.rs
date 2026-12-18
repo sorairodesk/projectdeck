@@ -138,11 +138,28 @@ pub(super) struct Plan {
     pack: Option<PackPlan>,
 }
 
+/// V42 の表がある保存先か。`create_up_to_version` で作る旧い版の保存先（旧版の挙動を確かめる試験）には
+/// 説明パックの表がないので、その書込みでは何も検査・保存しない。
+fn schema_ready(c: &Connection) -> Result<bool, StoreError> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'decision_scope_enrollments')",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn plan(
     tx: &Transaction<'_>,
     write: &StoreWrite,
     pack: Option<&DecisionPackCommit>,
 ) -> Result<Plan, StoreError> {
+    if !schema_ready(tx)? {
+        return Ok(Plan {
+            strict_open_before: HashSet::new(),
+            checked: Vec::new(),
+            pack: None,
+        });
+    }
     let any_enrollment: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM decision_scope_enrollments)",
         [],
@@ -405,6 +422,9 @@ pub(super) fn finish(
     plan: &Plan,
     revs: &[Rev],
 ) -> Result<(), StoreError> {
+    if !schema_ready(tx)? {
+        return Ok(());
+    }
     // 検査済みの閉鎖：確定した投影とイベント固有の rev・判断 ID・結果・時刻の照合。
     for (index, id, _) in &plan.checked {
         let (Some(rev), Some(DeckEvent::AttentionResolved(resolved))) =
