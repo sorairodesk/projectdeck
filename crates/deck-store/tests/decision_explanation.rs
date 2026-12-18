@@ -12,7 +12,7 @@ use deck_api::*;
 use deck_store::{
     AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionExplanationStore,
     DecisionPackCommit, DecisionScopeUpdate, DeckStore, EnrollmentIssuer, IdempotentResponse,
-    PackLookup, SqliteStore, StoreError, StoreLocation, StoreWrite,
+    SqliteStore, StoreError, StoreLocation, StoreWrite,
 };
 use rusqlite::Connection;
 
@@ -123,6 +123,7 @@ fn choose(id: &str, index: u32) -> DeckEvent {
     })
 }
 
+#[cfg(feature = "decision_explanation_ordinary_enrollment")]
 fn presentation(id: &str, ask: &str) -> DecisionPresentation {
     DecisionPresentation {
         presentation_id: String::new(),
@@ -176,6 +177,7 @@ fn presentation(id: &str, ask: &str) -> DecisionPresentation {
     }
 }
 
+#[cfg(feature = "decision_explanation_ordinary_enrollment")]
 fn dismiss(id: &str, reason: Option<&str>) -> DeckEvent {
     DeckEvent::AttentionResolved(AttentionResolved {
         id: aid(id),
@@ -434,6 +436,7 @@ mod without_the_build_feature {
 #[cfg(feature = "decision_explanation_ordinary_enrollment")]
 mod strict {
     use super::*;
+    use deck_store::PackLookup;
 
     fn enable(f: &mut Fixture, expected: i64) -> deck_store::DecisionScopeRow {
         f.store
