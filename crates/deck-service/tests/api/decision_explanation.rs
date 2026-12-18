@@ -387,7 +387,7 @@ mod strict {
         let first = f.ask("最初の問い").await;
         // 同じ dot が `replaces` で出し直すと、前の質問は置換で失効する（厳格範囲の閉鎖にタグが要る）。
         let arguments = serde_json::json!({
-            "question": "出し直した問い", "options": ["A", "B"], "replaces": first.0,
+            "question": "出し直した問い", "options": ["A", "B"], "recommended": 0, "replaces": first.0,
         });
         let (is_error, text) = tool(&f.app, "project-p", "ask_user", arguments).await;
         assert!(!is_error, "{text}");
