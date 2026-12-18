@@ -45,7 +45,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use deck_api::{
-    AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT, HeldProject, ProjectId,
+    AttentionItem, AttentionStatus, Column, CoordinatorId, DEFAULT_ATTENTION_HOLD_LIMIT, HeldProject, ProjectId,
     SessionRole, SessionState, Timestamp, Track, TrackId, TrackItem, WorkRef,
 };
 use deck_store::{StoreError, StoredState};
@@ -191,8 +191,19 @@ pub(super) fn hold_limit(state: &StoredState, project: &ProjectId) -> usize {
 /// 企画ごとの、開いている判断待ちの数（[`hold_limit`] と比べる）。Track のある企画だけを
 /// 数える。リスクの段階の設定で Deck が答えたものは数えない。
 pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<ProjectId, usize> {
+    open_attention_items_by_project(state)
+        .into_iter()
+        .map(|(project, items)| (project, items.len()))
+        .collect()
+}
+
+/// [`open_attention_by_project`] の数える判断待ちそのもの（#272 の新しい段階制御が、既存の開始ゲートと
+/// 同じ企画帰属・除外規則で、重複なく集計し、最古の作成時刻を読むために使う）。
+pub(super) fn open_attention_items_by_project(
+    state: &StoredState,
+) -> BTreeMap<ProjectId, Vec<&AttentionItem>> {
     let projects: BTreeSet<&ProjectId> = state.tracks.iter().map(|t| &t.project).collect();
-    let mut counts = BTreeMap::new();
+    let mut found: BTreeMap<ProjectId, Vec<&AttentionItem>> = BTreeMap::new();
     for item in state
         .open_attention
         .iter()
@@ -207,11 +218,11 @@ pub(super) fn open_attention_by_project(state: &StoredState) -> BTreeMap<Project
                 || asker.as_ref() == Some(&coordinator_id(project))
                 || stall.as_ref() == Some(*project);
             if of_project {
-                *counts.entry((*project).clone()).or_insert(0) += 1;
+                found.entry((*project).clone()).or_default().push(item);
             }
         }
     }
-    counts
+    found
 }
 
 /// 判断待ちが多いので、新しい作業の始まりを止める企画と、その開いている判断待ちの数。上限は企画ごと
@@ -417,6 +428,8 @@ impl Service {
         let mut runtime = lock(&self.runtime);
         let state = lock(&self.inner).store.state()?;
         let now = self.clock.now();
+        // 新ポリシー（#272）の段の入った時刻を、最新の実測に合わせる。ここでの開始ゲートの判定は変えない。
+        self.tick_pressure_locked(&state, now);
         let waiting = self.waiting_todo(&state);
         let counts = open_attention_by_project(&state);
         let limit_of = |project: &ProjectId| hold_limit(&state, project);

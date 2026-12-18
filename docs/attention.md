@@ -168,3 +168,13 @@ curl -s http://127.0.0.1:18765/v2/attention-stats | jq '.tiers[] | {tier, sugges
 - **食い違いの注意：** 答える前に、直近24時間に利用者が答えて閉じた判断待ちのうち、同じ決まりで似ているものがあれば、カードの上に「似た問い（題）には『前の答え』と答えています」と出します。送るのは止めません。
 - **組から外す：** 組の各行の「この組から外す」で、別の問いを組から外せます。外したことはその画面を開いているあいだだけ端末の中で覚え、サービスには送りません。
 - サービスの側には、合流した記録を今は持ちません。
+
+## 注意予算と生成側の背圧（#272、設計 v2.7）
+
+判断待ちが増えると判断が古くなる問題に対し、既存の開始ゲート（`open_count >= hold_limit`）とは別に、企画ごとの段階（L1・L2・L3）を持てます。**既定は observe（計測と警告だけ）**で、自動で絞るのは、利用者が企画ごとに `enforce` を選び、現在の実効旧上限を明示確認したときだけです。60 や同時 3 を既定の制御値にはしません。`attention=(100-work)×absorption` のような合成の点数は採らず、保存もしません。
+
+- **読む**：`GET /v2/attention-pressure?project=…`（計測と段・理由。副作用なし。`ETag` は付けない）、`GET /v2/attention-pressure/{project}/policy`（保存状態と強い `ETag`＝企画＋設定世代）。
+- **変える**：`PUT /v2/attention-pressure/{project}/policy`（`If-Match` と `idempotency_key` が必須。省略は既存値を保つ、明示 null は削除・解除値を空にする）。旧 `POST /v2/attention-limits` は旧欄（`hold_limit`・`daily_target`）だけを書き、実効旧上限が変わったときだけ、新ポリシーを observe に戻し、L3 の解除値を捨てて再確認待ちにし、新 L3 以上の段に無効印を付けます。
+- **段**：`admission_count`（未解決＋予約）が発火値以上で入り、解除値以下で解除、その間は直前の状態を保ちます。L1・L2 の発火値は 1 以上（0 は 422 `invalid_pressure_policy`）、L3 の発火値は常に実効旧上限です。L2 の低優先度は `P3`／`P4` に固定で、設定欄はありません。旧 10 件ゲートは別に評価します。
+- **失敗の契約**：HTTP の状態と本文の `code`（400 `invalid_request`、403 `forbidden`、404 `project_not_found`、409 `idempotency_conflict`、412 `config_generation_conflict`、422 `invalid_pressure_policy`、428 `if_match_required`、503 `pressure_store_unavailable`）。
+- **この版で未接続のもの**：生成の予約と緊急割込み、各 producer からの入場の判定は、原子的に接続できる接続点が未確認なので入れていません（`GET` は経路を `not_supported`、`reserved_count` は予約の仕組みがないので 0 枠、`generated_today`・`active_auto_generations` は欠測）。入場の判定そのものは `Service::pressure_admission` で試せます。Web・MCP・CLI は後続の別件です。

@@ -564,6 +564,80 @@ pub trait AttentionLimitStore {
     ) -> Result<(), StoreError>;
 }
 
+/// 設定 API が成功したときに残す応答の控え（`attention_settings_idempotency`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsIdempotency {
+    /// 認証済みの主体。
+    pub principal: String,
+    /// HTTP の route と method（例: `PUT attention_pressure_policy`）。
+    pub route: String,
+    pub project: deck_api::ProjectId,
+    pub key: IdempotencyKey,
+    /// 正規化した本文（省略と null を区別し、既定補完の前）と、PUT の `If-Match` から作る指紋。
+    pub fingerprint: String,
+    pub status: u16,
+    /// 再送で返すヘッダー（JSON のオブジェクト）。
+    pub headers: String,
+    pub body: String,
+}
+
+/// 保存済みの応答の控え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSettingsResponse {
+    pub fingerprint: String,
+    pub status: u16,
+    pub headers: String,
+    pub body: String,
+}
+
+/// 新ポリシーの監査の1行（`attention_pressure_audit`）。主体・世代・理由と必要な値だけで、本文は複製しない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressureAudit {
+    pub at: Timestamp,
+    pub project: deck_api::ProjectId,
+    pub operation: String,
+    pub principal: String,
+    pub generation: u64,
+    pub detail: String,
+}
+
+/// 新ポリシーの1回の確定。ここに入れたものは同じトランザクションで保存し、途中で失敗したら全部戻す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PressureCommit {
+    pub project: deck_api::ProjectId,
+    pub record: deck_api::PressureRecord,
+    /// 旧設定（`project_attention_limits`）の変更。`None` は触らない、`Some(None)` は行を消す。
+    /// 旧設定の正本はこの1つの表で、複製しない。
+    pub legacy: Option<Option<(u32, Option<u32>)>>,
+    pub idempotency: Option<SettingsIdempotency>,
+    pub audit: Vec<PressureAudit>,
+    pub at: Timestamp,
+}
+
+/// 企画ごとの新ポリシー（注意予算と生成側の背圧、#272）。画面に出る一覧（`StateSnapshot`）には入らないので、
+/// `rev` を進めない。行のない企画は [`deck_api::PressureRecord::default`]（世代0の未設定 observe）。
+pub trait AttentionPressureStore {
+    fn pressure_record(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Option<deck_api::PressureRecord>, StoreError>;
+    /// 設定 API の成功済みの応答の控え。検索キーは主体・route・企画・`idempotency_key`。
+    fn settings_idempotency(
+        &self,
+        principal: &str,
+        route: &str,
+        project: &deck_api::ProjectId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<StoredSettingsResponse>, StoreError>;
+    /// 新ポリシー・旧設定の変更・応答の控え・監査を、1つのトランザクションで確定する。
+    fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError>;
+    /// 企画の監査（時刻順）。
+    fn pressure_audit(
+        &self,
+        project: &deck_api::ProjectId,
+    ) -> Result<Vec<PressureAudit>, StoreError>;
+}
+
 /// 1つのトランザクションで書くもの（[`DeckStore::write`]）。
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StoreWrite {
@@ -620,6 +694,7 @@ pub trait DeckStore:
     + AgentConfigStore
     + HarnessStore
     + AttentionLimitStore
+    + AttentionPressureStore
     + Send
 {
     /// 出来事を順に当てはめて記録し、同じトランザクションで列の変更を outbox に積み、再送の鍵と

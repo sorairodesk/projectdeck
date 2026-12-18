@@ -97,6 +97,20 @@ pub fn cases() -> Vec<Case> {
             },
         ),
         case(
+            "set_pressure_policy_request",
+            pressure_request(),
+        ),
+        case("attention_pressure_policy_snapshot", pressure_snapshot()),
+        case("attention_pressure_response", pressure_response()),
+        case(
+            "pressure_error_body",
+            PressureFailure::new(
+                PressureErrorCode::InvalidPressurePolicy,
+                "l1_trigger は 1 以上にする（0 は不可。削除は null）",
+            )
+            .body(),
+        ),
+        case(
             "set_attention_limit_request",
             SetAttentionLimitRequest {
                 project: ProjectId("project-deck".into()),
@@ -331,6 +345,11 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<SetProjectClaudeAccountRequest>(),
         schema::<AttentionLimits>(),
         schema::<SetAttentionLimitRequest>(),
+        schema::<SetPressurePolicyRequest>(),
+        schema::<AttentionPressurePolicySnapshot>(),
+        schema::<AttentionPressureResponse>(),
+        schema::<AttentionPressureQuery>(),
+        schema::<PressureErrorBody>(),
         schema::<AgentDefaults>(),
         schema::<SetAgentSettingsRequest>(),
         schema::<AgentSettings>(),
@@ -347,4 +366,140 @@ pub fn root_schemas() -> Vec<(String, Value)> {
         schema::<McpImportRequest>(),
         schema::<McpImportPreview>(),
     ]
+}
+
+
+/// 数値欄は省略／null／値の3状態を持つ。見本は、値・明示 null・省略を1つずつ含める。
+fn pressure_request() -> SetPressurePolicyRequest {
+    SetPressurePolicyRequest {
+        l1_trigger: Patch::Value(5),
+        l1_release_below_or_at: Patch::Null,
+        l2_trigger: Patch::Value(8),
+        confirmed_hold_limit: Patch::Value(10),
+        accept_adjacent_threshold: false,
+        ..SetPressurePolicyRequest::new(Mode::Enforce, "9b2d6c1e-pressure-0001")
+    }
+}
+
+fn pressure_policy() -> PressurePolicy {
+    PressurePolicy {
+        mode: Mode::Observe,
+        l1: Some(StagePolicy {
+            trigger: 5,
+            release_below_or_at: Some(3),
+            release_source: Some(ReleaseSource::Default),
+        }),
+        l2: None,
+        l3: StagePolicy {
+            trigger: 10,
+            release_below_or_at: None,
+            release_source: None,
+        },
+        effective_hold_limit: 10,
+        daily_target: Some(20),
+        max_concurrent_auto_generations: None,
+    }
+}
+
+fn pressure_snapshot() -> AttentionPressurePolicySnapshot {
+    AttentionPressurePolicySnapshot {
+        project: ProjectId("project-deck".into()),
+        config_generation: 3,
+        policy: pressure_policy(),
+        needs_hold_limit_confirmation: true,
+        blocked_stages: vec![Stage::L2],
+    }
+}
+
+fn pressure_response() -> AttentionPressureResponse {
+    let now = at("2026-12-18T10:00:00Z");
+    let count = |value: u64| MetricReading::complete(value, MetricUnit::Count, now);
+    let reason = PressureReason {
+        reason_code: ReasonCode::QueuePressure,
+        scope: ReasonScope::NewPolicy,
+        effect: ReasonEffect::Warn,
+        stage: Some(Stage::L1),
+        metric: Some(MetricName::AdmissionCount),
+        observed: Some(6),
+        threshold: Some(MetricThreshold {
+            op: CompareOp::Gte,
+            value: 5,
+        }),
+        since: Some(at("2026-12-18T09:50:00Z")),
+        release: ReleaseCondition {
+            kind: ReleaseKind::Metric,
+            metric: Some(MetricName::AdmissionCount),
+            threshold: Some(MetricThreshold {
+                op: CompareOp::Lte,
+                value: 3,
+            }),
+            action: None,
+            expires_at: None,
+            text: "判断待ち＋予約が 3 件以下になれば再判定".into(),
+        },
+    };
+    let not_supported = PressureReason {
+        reason_code: ReasonCode::GeneratorNotSupported,
+        scope: ReasonScope::Capability,
+        effect: ReasonEffect::Info,
+        stage: None,
+        metric: None,
+        observed: None,
+        threshold: None,
+        since: None,
+        release: ReleaseCondition {
+            kind: ReleaseKind::Capability,
+            metric: None,
+            threshold: None,
+            action: Some(ReleaseAction::VerifyGenerator),
+            expires_at: None,
+            text: "生成経路の接続・認可を検証できていない".into(),
+        },
+    };
+    AttentionPressureResponse {
+        schema_version: 1,
+        project: ProjectId("project-deck".into()),
+        config_generation: 3,
+        observed_at: now,
+        next_check_at: None,
+        policy: pressure_policy(),
+        active_stage: Stage::L0,
+        would_stage: Some(Stage::L1),
+        metrics: PressureMetrics {
+            open_count: count(6),
+            reserved_count: count(0),
+            admission_count: count(6),
+            oldest_open_age_s: MetricReading {
+                value: Some(600),
+                unit: MetricUnit::Seconds,
+                ..count(0)
+            },
+            generated_today: MetricReading::unavailable(MetricUnit::Count),
+            resolved_by_user_today: MetricReading {
+                coverage_start: Some(at("2026-12-18T00:00:00Z")),
+                coverage_end: Some(at("2026-12-19T00:00:00Z")),
+                ..count(4)
+            },
+            active_auto_generations: MetricReading::unavailable(MetricUnit::Count),
+            day_start: at("2026-12-18T00:00:00Z"),
+            day_end: at("2026-12-19T00:00:00Z"),
+            offset_secs: 0,
+        },
+        generators: vec![GeneratorStatus {
+            kind: GeneratorKind::Survey,
+            effect: GeneratorEffect::NotSupported,
+            would_hold: Some(true),
+            reasons: vec![not_supported.clone()],
+        }],
+        legacy_start_hold: LegacyHoldStatus {
+            active: Some(false),
+            reasons: vec![],
+        },
+        blocked_stages: vec![],
+        research: ResearchStatus {
+            requested: None,
+            effective: ResearchEffect::NotSupported,
+        },
+        reasons: vec![reason, not_supported],
+    }
 }

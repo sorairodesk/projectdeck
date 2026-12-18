@@ -10,6 +10,7 @@ pub(super) fn dispatch(
     let Req {
         headers, payload, ..
     } = *req;
+    let req = *req;
     match route {
         SettingsRoute::SetAgentSettings => {
             json(service.set_agent_settings(body(headers, payload)?)?)
@@ -33,7 +34,80 @@ pub(super) fn dispatch(
         SettingsRoute::GetOvernightSummary => json(service.overnight_summary()?),
         SettingsRoute::GetAttentionLimits => json(service.attention_limits()?),
         SettingsRoute::SetAttentionLimit => {
-            json(service.set_attention_limit(body(headers, payload)?)?)
+            // 旧 POST も設定専用の冪等口（主体・応答範囲つき）を通る。失敗は状態と識別子（`code`）で返す。
+            let request = body(headers, payload)?;
+            Ok(match service.set_attention_limit(request) {
+                Ok(limits) => json(limits)?,
+                Err(failure) => pressure_error_response(failure),
+            })
+        }
+        SettingsRoute::GetAttentionPressure => Ok(
+            match query::<AttentionPressureQuery>(req.uri) {
+                Err(error) => pressure_error_response(PressureFailure::new(
+                    PressureErrorCode::InvalidRequest,
+                    error.message,
+                )),
+                Ok(query) => match service.attention_pressure(&query.project) {
+                    Ok(response) => json(response)?,
+                    Err(failure) => pressure_error_response(failure),
+                },
+            },
+        ),
+        SettingsRoute::GetAttentionPressurePolicy => {
+            let project = ProjectId(req.params[0].clone());
+            Ok(match service.attention_pressure_policy(&project) {
+                Ok((snapshot, etag)) => {
+                    let mut response = json(snapshot)?;
+                    if let Ok(value) = HeaderValue::from_str(&etag) {
+                        response.headers_mut().insert(header::ETAG, value);
+                    }
+                    response
+                }
+                Err(failure) => pressure_error_response(failure),
+            })
+        }
+        SettingsRoute::SetAttentionPressurePolicy => {
+            let project = ProjectId(req.params[0].clone());
+            // 最小限の復号（Content-Type・JSON の構文・必須キー・型）。失敗は 400 `invalid_request`。
+            let decoded: Result<SetPressurePolicyRequest, String> = if is_json(headers) {
+                serde_json::from_slice(payload).map_err(|error| error.to_string())
+            } else {
+                Err("Content-Type は application/json にする".into())
+            };
+            let request = match decoded {
+                Ok(request) => request,
+                Err(message) => {
+                    return Ok(pressure_error_response(PressureFailure::new(
+                        PressureErrorCode::InvalidRequest,
+                        message,
+                    )));
+                }
+            };
+            let if_match = headers
+                .get(header::IF_MATCH)
+                .and_then(|value| value.to_str().ok());
+            Ok(match service.set_pressure_policy(&project, if_match, request) {
+                Ok(reply) => {
+                    let status = StatusCode::from_u16(reply.status)
+                        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    let mut response = (
+                        status,
+                        [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                        reply.body,
+                    )
+                        .into_response();
+                    for (name, value) in reply.headers {
+                        if let (Ok(name), Ok(value)) = (
+                            axum::http::HeaderName::from_bytes(name.as_bytes()),
+                            HeaderValue::from_str(&value),
+                        ) {
+                            response.headers_mut().insert(name, value);
+                        }
+                    }
+                    response
+                }
+                Err(failure) => pressure_error_response(failure),
+            })
         }
         SettingsRoute::ListMcpServers => json(service.mcp_servers()),
         SettingsRoute::SetMcpServer => json(service.set_mcp_server(body(headers, payload)?)?),

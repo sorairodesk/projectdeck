@@ -97,6 +97,7 @@ pub use service::{
 };
 // ハーネスの作業の追記・プラグイン・権限のモードを起動の設定に重ねる（deck-eval も使う）。
 pub use service::apply_work_harness;
+pub use service::{Admission, AdmissionBasis, AdmissionEffect, PressureReply, PriorityState};
 // CI の直しの止めどころ（service/fix_loop.rs）。
 pub use service::{CheckResults, FailedChecks, FixLoop, FixLoopSettings, GhFailedChecks};
 pub use service::{DRAIN_MAX_SECS, DRAIN_PATH};

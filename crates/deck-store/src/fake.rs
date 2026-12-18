@@ -2,6 +2,8 @@
 //! 本物と同じ取り決め（出来事ごとに rev を進める、保存しない出来事を断る）を守る。
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deck_api::{
     ApprovalMode, AttentionId, AttentionItem, AttentionStatus, CoordinatorId, DeckEvent,
@@ -12,10 +14,10 @@ use deck_api::{
 };
 
 use crate::{
-    AgentConfigStore, AttentionLimitStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
+    AgentConfigStore, AttentionLimitStore, AttentionPressureStore, BoardItem, BoardMove, BoardSyncStore, CoordinatorRecord,
     CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
-    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
+    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, PressureAudit, PressureCommit, QueueTarget, QueuedRecord,
+    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredSettingsResponse, StoredState,
     TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail,
     span_elapsed_ms, span_replaces,
 };
@@ -47,6 +49,12 @@ pub struct MemoryStore {
     launch_stamps: Vec<(SessionId, deck_api::LaunchStamp)>,
     project_harnesses: BTreeMap<ProjectId, deck_api::ProjectHarness>,
     attention_limits: BTreeMap<ProjectId, deck_api::ProjectAttentionLimit>,
+    pressure: BTreeMap<ProjectId, deck_api::PressureRecord>,
+    settings_responses: BTreeMap<(String, String, ProjectId, IdempotencyKey), StoredSettingsResponse>,
+    pressure_audit: Vec<PressureAudit>,
+    /// 立てると、新ポリシーの確定（[`AttentionPressureStore::commit_pressure`]）が何も書かずに失敗する
+    /// （確定の障害のテスト用。複製とも共有する）。
+    pressure_fault: Arc<AtomicBool>,
     /// セッションを初めて記録した時刻。本物と同じく、記録するときに渡した値は使わない。
     started: HashMap<SessionId, Timestamp>,
     /// セッションごとのいちばん新しい再起動のあとの扱い（本物は版ごとに読むが、ここでは最新だけ）。
@@ -61,6 +69,11 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    /// 新ポリシーの確定を失敗させる印。立てている間、`commit_pressure` は何も書かずに失敗する。
+    pub fn pressure_fault(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.pressure_fault)
+    }
+
     fn apply(&mut self, event: &DeckEvent) -> Result<(), StoreError> {
         let state = &mut self.state;
         match event {
@@ -669,6 +682,79 @@ impl AttentionLimitStore for MemoryStore {
             }
         }
         Ok(())
+    }
+}
+
+impl AttentionPressureStore for MemoryStore {
+    fn pressure_record(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Option<deck_api::PressureRecord>, StoreError> {
+        Ok(self.pressure.get(project).cloned())
+    }
+
+    fn settings_idempotency(
+        &self,
+        principal: &str,
+        route: &str,
+        project: &ProjectId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<StoredSettingsResponse>, StoreError> {
+        Ok(self
+            .settings_responses
+            .get(&(
+                principal.to_owned(),
+                route.to_owned(),
+                project.clone(),
+                key.clone(),
+            ))
+            .cloned())
+    }
+
+    fn commit_pressure(&mut self, commit: PressureCommit) -> Result<(), StoreError> {
+        if self.pressure_fault.load(Ordering::SeqCst) {
+            return Err(StoreError::Io("新ポリシーの確定の障害（テスト）".into()));
+        }
+        self.pressure.insert(commit.project.clone(), commit.record);
+        match commit.legacy {
+            Some(Some((hold_limit, daily_target))) => {
+                self.attention_limits.insert(
+                    commit.project.clone(),
+                    deck_api::ProjectAttentionLimit {
+                        project: commit.project.clone(),
+                        hold_limit,
+                        daily_target,
+                        updated_at: commit.at,
+                    },
+                );
+            }
+            Some(None) => {
+                self.attention_limits.remove(&commit.project);
+            }
+            None => {}
+        }
+        if let Some(saved) = commit.idempotency {
+            self.settings_responses.insert(
+                (saved.principal, saved.route, saved.project, saved.key),
+                StoredSettingsResponse {
+                    fingerprint: saved.fingerprint,
+                    status: saved.status,
+                    headers: saved.headers,
+                    body: saved.body,
+                },
+            );
+        }
+        self.pressure_audit.extend(commit.audit);
+        Ok(())
+    }
+
+    fn pressure_audit(&self, project: &ProjectId) -> Result<Vec<PressureAudit>, StoreError> {
+        Ok(self
+            .pressure_audit
+            .iter()
+            .filter(|a| &a.project == project)
+            .cloned()
+            .collect())
     }
 }
 
