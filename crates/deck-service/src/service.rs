@@ -70,13 +70,13 @@ pub use dot_slack::SlackAccess;
 mod dot_workers;
 mod dot_writes;
 mod drain;
-pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
-pub(crate) use drain::draining_refusal;
 pub use bot_control::ports::{
     HandoffPort, HostObserver, InertProof, LabelObservation, LocalLinuxHost, RunObservation,
     UnwiredHandoffPort, UnwiredHostObserver,
 };
 pub use bot_control::{BotActor, PartitionRegistry};
+pub(crate) use dot_writes::{dot_write_editable, is_dot_write};
+pub(crate) use drain::draining_refusal;
 pub use drain::{DRAIN_MAX_SECS, DRAIN_PATH};
 pub(crate) use sessions::{BlockAttachment, BlockReply, append_launch, gh_env_for};
 mod export;

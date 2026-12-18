@@ -12,13 +12,12 @@ use deck_api::{
 };
 
 use crate::{
-    AgentConfigStore, AttentionLimitStore, BoardItem, BotControlCommit, BotControlRow,
-    BotControlStore, BotTable, BoardMove, BoardSyncStore, CoordinatorRecord,
-    CoordinatorSessionRecord, CoordinatorStore, DeckStore, EventsSince, HarnessStore,
-    IdempotentResponse, OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord,
-    SendQueueStore, SpanDetailRecord, SpanFilter, StoreError, StoreWrite, StoredState,
-    TimelineScope, TraceStore, TrackRecord, UiPickStore, attach_span_detail, merge_span_detail,
-    span_elapsed_ms, span_replaces,
+    AgentConfigStore, AttentionLimitStore, BoardItem, BoardMove, BoardSyncStore, BotControlCommit,
+    BotControlRow, BotControlStore, BotTable, CoordinatorRecord, CoordinatorSessionRecord,
+    CoordinatorStore, DeckStore, EventsSince, HarnessStore, IdempotentResponse,
+    OUTBOX_MAX_ATTEMPTS, OutboxEntry, QueueTarget, QueuedRecord, SendQueueStore, SpanDetailRecord,
+    SpanFilter, StoreError, StoreWrite, StoredState, TimelineScope, TraceStore, TrackRecord,
+    UiPickStore, attach_span_detail, merge_span_detail, span_elapsed_ms, span_replaces,
 };
 
 #[derive(Debug, Default, Clone)]

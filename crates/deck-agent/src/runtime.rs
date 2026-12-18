@@ -12,8 +12,8 @@ use deck_api::{DeckEvent, HostId, SendOutcome, SessionId, Timestamp, TraceSpan, 
 
 use crate::{
     AgentError, AgentRuntime, CliChild, CliLauncher, CliReader, CliWriter, ExecutorSession,
-    ImageInput, LaunchSpec, PermissionDecision, ProcessCliLauncher, ProcessExit, SessionOutput,
-    Observation, Registration, StartFrom, StartedSession, StopPort, Supervisor, scope_digest,
+    ImageInput, LaunchSpec, Observation, PermissionDecision, ProcessCliLauncher, ProcessExit,
+    Registration, SessionOutput, StartFrom, StartedSession, StopPort, Supervisor, scope_digest,
 };
 
 /// 終わらせるときに、stdin を閉じてから kill するまで待つ時間。
@@ -333,7 +333,9 @@ impl<W: CliWriter + 'static> Supervisor for ChildSupervisor<W> {
             // 終わっていれば kill は要らない。失敗しても、回収できたかを下の wait で決める。
             let _ = child.kill();
         }
-        reap(&self.stdin, self.grace).map(|_| ()).map_err(|e| e.to_string())
+        reap(&self.stdin, self.grace)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn observe(&self) -> Observation {

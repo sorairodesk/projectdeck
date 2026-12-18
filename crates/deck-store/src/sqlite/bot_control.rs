@@ -136,7 +136,10 @@ mod tests {
         ];
         assert_eq!(store.bot_control_commit(&first).unwrap(), 1);
         let row = store.bot_control_load().unwrap().unwrap();
-        assert_eq!((row.revision, row.body.as_str()), (1, "{\"phase\":\"pausing\"}"));
+        assert_eq!(
+            (row.revision, row.body.as_str()),
+            (1, "{\"phase\":\"pausing\"}")
+        );
         assert_eq!(store.bot_audit(10).unwrap(), vec!["a2", "a1"]);
         assert_eq!(
             store.bot_doc(BotTable::Requests, "r1").unwrap().as_deref(),
@@ -180,10 +183,7 @@ mod tests {
         assert!(store.bot_docs(BotTable::Grants).unwrap().is_empty());
 
         // 次の版へ。
-        assert_eq!(
-            store.bot_control_commit(&commit(1, Some("{}"))).unwrap(),
-            2
-        );
+        assert_eq!(store.bot_control_commit(&commit(1, Some("{}"))).unwrap(), 2);
     }
 
     #[test]

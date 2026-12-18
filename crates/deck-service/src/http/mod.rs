@@ -42,8 +42,8 @@ use crate::{Intervals, Service, Subscription, view, web};
 
 mod attention;
 mod auth;
-mod calibration_stats;
 mod bot_control;
+mod calibration_stats;
 mod devices;
 mod dot;
 mod export;

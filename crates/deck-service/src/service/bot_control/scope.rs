@@ -120,7 +120,9 @@ pub(crate) fn normalize(
                 .filter(|p| !p.is_empty())
                 .ok_or_else(|| ScopeError("partition には区画IDが要る".into()))?;
             if partition == "repo_all" || partition == "instance_all" {
-                return Err(ScopeError(format!("{partition} は予約値で、区画IDにできない")));
+                return Err(ScopeError(format!(
+                    "{partition} は予約値で、区画IDにできない"
+                )));
             }
             if registry.knows(&repo, partition) {
                 Ok(BotScope {
@@ -164,7 +166,9 @@ pub(crate) fn covers(exclusion: &BotScope, item: &BotScope) -> bool {
     match (exclusion.kind, item.kind) {
         (InstanceAll, _) => true,
         (RepoAll, RepoAll) | (RepoAll, Partition) => exclusion.repo == item.repo,
-        (Partition, Partition) => exclusion.repo == item.repo && exclusion.partition == item.partition,
+        (Partition, Partition) => {
+            exclusion.repo == item.repo && exclusion.partition == item.partition
+        }
         // 区画の排他は repo_all を覆わず、repo_all は instance_all を覆わない。
         (Partition, RepoAll | InstanceAll) | (RepoAll, InstanceAll) => false,
     }
@@ -188,7 +192,10 @@ mod tests {
     use super::*;
 
     fn registry() -> PartitionRegistry {
-        PartitionRegistry::new([("Example/Repo-A".to_string(), vec!["docs".into(), "web".into()])])
+        PartitionRegistry::new([(
+            "Example/Repo-A".to_string(),
+            vec!["docs".into(), "web".into()],
+        )])
     }
 
     fn partition(repo: &str, id: &str) -> BotScope {
@@ -202,9 +209,18 @@ mod tests {
     #[test]
     fn ledger_items_are_never_narrower_than_repo_all() {
         // repo が確定していれば repo_all。PR・run・branch・元の区画は引数にも取れない。
-        assert_eq!(item_scope(Some("Example/Repo-A")), repo_all("example/repo-a"));
+        assert_eq!(
+            item_scope(Some("Example/Repo-A")),
+            repo_all("example/repo-a")
+        );
         // 確定できない（なし・空・形が違う）なら instance_all。
-        for unknown in [None, Some(""), Some("noslash"), Some("a/b/c"), Some("a b/c")] {
+        for unknown in [
+            None,
+            Some(""),
+            Some("noslash"),
+            Some("a/b/c"),
+            Some("a b/c"),
+        ] {
             assert_eq!(item_scope(unknown), instance_all(), "{unknown:?}");
         }
     }
@@ -258,7 +274,10 @@ mod tests {
         let b_docs = partition("example/repo-b", "docs");
         assert!(conflicts(&a_docs, &a_docs));
         assert!(!conflicts(&a_docs, &a_web), "別区画は競合しない");
-        assert!(!conflicts(&a_docs, &b_docs), "別 repo の同名区画は競合しない");
+        assert!(
+            !conflicts(&a_docs, &b_docs),
+            "別 repo の同名区画は競合しない"
+        );
         assert!(conflicts(&a_all, &a_docs) && conflicts(&a_docs, &a_all));
         assert!(conflicts(&a_all, &a_all));
         assert!(!conflicts(&a_all, &b_all));
@@ -290,10 +309,16 @@ mod tests {
         let a_docs = partition("example/repo-a", "docs");
         let a_web = partition("example/repo-a", "web");
         let a_all = repo_all("example/repo-a");
-        assert!(covers(&a_all, &a_docs), "repo_all は同じ repo の全区画を覆う");
+        assert!(
+            covers(&a_all, &a_docs),
+            "repo_all は同じ repo の全区画を覆う"
+        );
         assert!(covers(&a_docs, &a_docs));
         assert!(!covers(&a_docs, &a_web), "重なりのない区画は覆わない");
-        assert!(!covers(&a_docs, &a_all), "部分的に重なるだけの排他は覆わない");
+        assert!(
+            !covers(&a_docs, &a_all),
+            "部分的に重なるだけの排他は覆わない"
+        );
         assert!(!covers(&a_all, &instance_all()));
         assert!(covers(&instance_all(), &a_all) && covers(&instance_all(), &instance_all()));
         // 重なる（競合する）ことと、覆うことは別。

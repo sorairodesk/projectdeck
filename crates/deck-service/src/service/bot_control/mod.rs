@@ -19,7 +19,7 @@ pub mod scope;
 pub(crate) mod state;
 
 pub(crate) use issuance::{IssueResult, IssueTarget, IssueTicket};
-pub(crate) use ops::BotRuntime;
 pub use ops::BotActor;
+pub(crate) use ops::BotRuntime;
 pub(crate) use ops::fenced;
 pub use scope::PartitionRegistry;

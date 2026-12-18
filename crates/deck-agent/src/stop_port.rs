@@ -174,7 +174,8 @@ impl StopPort {
 
     /// Service が起動世代を決めたあとに合わせる（ポートは Service より先に作るため）。
     pub fn set_service_boot(&self, boot: u64) {
-        self.service_boot.store(boot, std::sync::atomic::Ordering::SeqCst);
+        self.service_boot
+            .store(boot, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn lock(&self) -> MutexGuard<'_, Registry> {

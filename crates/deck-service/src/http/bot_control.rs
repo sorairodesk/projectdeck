@@ -24,7 +24,8 @@ pub(super) fn dispatch(
                 return Err(ApiError {
                     hint: None,
                     kind: ApiErrorKind::Forbidden,
-                    message: "bot の停止・再開は、トークンなどで認証した Deck の所有者だけができる".into(),
+                    message: "bot の停止・再開は、トークンなどで認証した Deck の所有者だけができる"
+                        .into(),
                 });
             }
             let command: BotControlCommand = body(headers, payload)?;

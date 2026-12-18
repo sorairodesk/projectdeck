@@ -134,7 +134,10 @@ async fn none_resume_needs_an_explicit_confirmation_and_opens_a_new_generation()
     let revision = paused.revision;
     // 外部作業・引き渡しがないことの明示確認がなければ再開しない。
     let unconfirmed = command(BotOperation::Resume, "r1", revision);
-    assert_eq!(run(&h, unconfirmed).unwrap_err().kind, ApiErrorKind::Invalid);
+    assert_eq!(
+        run(&h, unconfirmed).unwrap_err().kind,
+        ApiErrorKind::Invalid
+    );
     assert!(!h.service.bot_running());
     let confirmed = BotControlCommand {
         confirm: true,
@@ -156,7 +159,10 @@ async fn cancel_pause_returns_to_running_with_a_new_generation_and_an_audit() {
         stop_generation: Some(pausing.generation),
         ..command(BotOperation::CancelPause, "c1", pausing.revision)
     };
-    assert_eq!(run(&h, unconfirmed).unwrap_err().kind, ApiErrorKind::Invalid);
+    assert_eq!(
+        run(&h, unconfirmed).unwrap_err().kind,
+        ApiErrorKind::Invalid
+    );
     let wrong_generation = BotControlCommand {
         confirm: true,
         stop_generation: Some(pausing.generation + 7),
@@ -293,13 +299,21 @@ async fn the_mcp_status_read_needs_an_owner_issued_delegation() {
     assert!(!is_error, "{text}");
     assert!(text.contains("running"), "{text}");
     // 読むだけで、状態の版は動かない。
-    assert_eq!(h.service.bot_status().unwrap().revision, issued.status.revision);
+    assert_eq!(
+        h.service.bot_status().unwrap().revision,
+        issued.status.revision
+    );
 
     // 15 分ちょうどで失効（更新なし）。
-    h.clock.0.fetch_add(15 * 60 - 1, std::sync::atomic::Ordering::SeqCst);
+    h.clock
+        .0
+        .fetch_add(15 * 60 - 1, std::sync::atomic::Ordering::SeqCst);
     assert!(!mcp_status(&h, Some(&token)).await.0);
     h.clock.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    assert!(mcp_status(&h, Some(&token)).await.0, "now >= expires_at は拒否");
+    assert!(
+        mcp_status(&h, Some(&token)).await.0,
+        "now >= expires_at は拒否"
+    );
 }
 
 #[tokio::test]
@@ -318,7 +332,11 @@ async fn a_revoked_delegation_and_a_non_owner_issue_are_refused() {
     let operator = BotActor::Operator("ops".into());
     let denied = h
         .service
-        .bot_command(&operator, "web", command(BotOperation::IssueReadDelegation, "d3", 0))
+        .bot_command(
+            &operator,
+            "web",
+            command(BotOperation::IssueReadDelegation, "d3", 0),
+        )
         .unwrap_err();
     assert_eq!(denied.kind, ApiErrorKind::Forbidden);
 }

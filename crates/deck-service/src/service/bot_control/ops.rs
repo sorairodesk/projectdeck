@@ -27,9 +27,7 @@ use super::ledger::{
 use super::machine::{self, Audit, CancelInput, Ctx, Finalize, PauseInput, Reject, RejectKind};
 use super::ports::{HandoffPort, HostObserver, UnwiredHandoffPort, UnwiredHostObserver};
 use super::scope::{self, PartitionRegistry};
-use super::state::{
-    BotState, ExclusionSource, Item, ItemKind, ItemStatus, Release,
-};
+use super::state::{BotState, ExclusionSource, Item, ItemKind, ItemStatus, Release};
 use crate::service::{Service, api_error, internal, lock};
 
 const PHASE_UNKNOWN: u8 = 255;
@@ -124,7 +122,10 @@ pub(super) fn forbidden(message: impl Into<String>) -> ApiError {
 }
 
 pub(super) fn conflict(code: &str, message: impl Into<String>) -> ApiError {
-    api_error(ApiErrorKind::Conflict, format!("{code}: {}", message.into()))
+    api_error(
+        ApiErrorKind::Conflict,
+        format!("{code}: {}", message.into()),
+    )
 }
 
 fn store_error(error: StoreError) -> ApiError {
@@ -180,7 +181,9 @@ impl Service {
         self.bot
             .generation
             .store(state.generation, Ordering::SeqCst);
-        self.bot.phase.store(phase_code(state.phase), Ordering::SeqCst);
+        self.bot
+            .phase
+            .store(phase_code(state.phase), Ordering::SeqCst);
     }
 
     /// 制御状態・監査・各表の行を、版の比較更新で1回に書く。成功したらフェンスの覚えを更新する。
@@ -286,7 +289,11 @@ impl Service {
             "boot_id": host.current_boot_id().ok(),
             "started_at": now.unix_secs(),
         });
-        let mut docs = vec![(BotTable::ServiceBoots, format!("{boot:012}"), record.to_string())];
+        let mut docs = vec![(
+            BotTable::ServiceBoots,
+            format!("{boot:012}"),
+            record.to_string(),
+        )];
         // 前の実行が送信に着手したまま結果を記録していない台帳は、結果不明として扱う。
         let rows = lock(&self.inner).store.bot_docs(BotTable::Issuance)?;
         for (id, body) in rows {
@@ -297,16 +304,22 @@ impl Service {
                 row.state = IssuanceState::Unresolved;
                 row.updated_at = now;
                 row.note = Some("サービスの再起動で送信の結果が不明になった".into());
-                docs.push((BotTable::Issuance, id, serde_json::to_string(&row).unwrap_or(body)));
+                docs.push((
+                    BotTable::Issuance,
+                    id,
+                    serde_json::to_string(&row).unwrap_or(body),
+                ));
             }
         }
-        lock(&self.inner).store.bot_control_commit(&BotControlCommit {
-            at: now,
-            expected_revision: 0,
-            control: None,
-            audit: vec![],
-            docs,
-        })?;
+        lock(&self.inner)
+            .store
+            .bot_control_commit(&BotControlCommit {
+                at: now,
+                expected_revision: 0,
+                control: None,
+                audit: vec![],
+                docs,
+            })?;
         self.bot_remember(&state);
         Ok(())
     }
@@ -360,9 +373,7 @@ impl Service {
 
     /// bot 所有の起動の入口で取る。フェンスが閉じていれば `bot_pause_fenced`。取っている間、停止のフェンス
     /// 切替は待つので、起動は「登録済みで排出対象になる」か「開始されない」かのどちらかになる。
-    pub(crate) fn bot_launch_guard(
-        &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {
+    pub(crate) fn bot_launch_guard(&self) -> Result<std::sync::RwLockReadGuard<'_, ()>, ApiError> {
         let guard = self
             .bot
             .launch_gate
@@ -451,7 +462,9 @@ impl Service {
             return Err(api_error(ApiErrorKind::Invalid, "request_id が空"));
         }
         let fingerprint = serde_json::to_string(&command).map_err(internal)?;
-        if let Some(record) = self.bot_doc::<RequestRecord>(BotTable::Requests, &command.request_id)? {
+        if let Some(record) =
+            self.bot_doc::<RequestRecord>(BotTable::Requests, &command.request_id)?
+        {
             if record.fingerprint != fingerprint {
                 return Err(api_error(
                     ApiErrorKind::Invalid,
@@ -577,9 +590,19 @@ impl Service {
             // 起票・外部発行のコミットは `inner` のロックの内側でフェンスを確かめる。同じロックの内側で閉じて、
             // 確認とコミットの間に割り込まないようにする。
             let _inner = lock(&self.inner);
-            self.bot.phase.swap(phase_code(BotPhase::Pausing), Ordering::SeqCst)
+            self.bot
+                .phase
+                .swap(phase_code(BotPhase::Pausing), Ordering::SeqCst)
         };
-        match self.bot_finish(revision, &state, audits, vec![], command, fingerprint, (None, None)) {
+        match self.bot_finish(
+            revision,
+            &state,
+            audits,
+            vec![],
+            command,
+            fingerprint,
+            (None, None),
+        ) {
             Ok(response) => Ok(response),
             Err(error) => {
                 self.bot.phase.store(before, Ordering::SeqCst);
@@ -614,7 +637,15 @@ impl Service {
             },
         )
         .map_err(reject)?;
-        self.bot_finish(revision, &state, audits, vec![], command, fingerprint, (None, None))
+        self.bot_finish(
+            revision,
+            &state,
+            audits,
+            vec![],
+            command,
+            fingerprint,
+            (None, None),
+        )
     }
 
     fn bot_do_release(
@@ -663,7 +694,15 @@ impl Service {
             &registry,
         )
         .map_err(reject)?;
-        self.bot_finish(revision, &state, audits, vec![], command, fingerprint, (None, None))
+        self.bot_finish(
+            revision,
+            &state,
+            audits,
+            vec![],
+            command,
+            fingerprint,
+            (None, None),
+        )
     }
 
     fn bot_do_resume(
@@ -685,7 +724,8 @@ impl Service {
                 actor: &label,
                 origin,
             };
-            let audits = machine::begin_resume(&mut state, &ctx, command.confirm).map_err(reject)?;
+            let audits =
+                machine::begin_resume(&mut state, &ctx, command.confirm).map_err(reject)?;
             let next = self.bot_write(revision, &state, &audits, vec![])?;
             (next, ())
         };
@@ -697,7 +737,10 @@ impl Service {
         let _serial = lock(&self.bot.lock);
         let (mut state, current) = self.bot_read().map_err(internal)?;
         if current != revision {
-            return Err(conflict("bot_pause_fenced", "再開の途中で制御状態が変わった"));
+            return Err(conflict(
+                "bot_pause_fenced",
+                "再開の途中で制御状態が変わった",
+            ));
         }
         let ctx = Ctx {
             now: self.clock.now(),
@@ -721,7 +764,8 @@ impl Service {
                     "revision": revision,
                     "detail": {"reason": reason},
                 }))];
-                let response = self.bot_finish_after(revision, &state, audits, command, fingerprint)?;
+                let response =
+                    self.bot_finish_after(revision, &state, audits, command, fingerprint)?;
                 drop(launches);
                 return Err(conflict(
                     "bot_pause_handoff_unresolved",
@@ -746,7 +790,15 @@ impl Service {
         command: &BotControlCommand,
         fingerprint: &str,
     ) -> Result<BotControlResponse, ApiError> {
-        self.bot_finish(revision, state, audits, vec![], command, fingerprint, (None, None))
+        self.bot_finish(
+            revision,
+            state,
+            audits,
+            vec![],
+            command,
+            fingerprint,
+            (None, None),
+        )
     }
 
     fn bot_do_hold(
@@ -789,7 +841,10 @@ impl Service {
             .position(|i| i.id == hold_id && i.kind == ItemKind::LocalHold)
             .ok_or_else(|| api_error(ApiErrorKind::NotFound, format!("保留 {hold_id} がない")))?;
         if state.items[at].origin_generation != command.stop_generation.unwrap_or(0) {
-            return Err(conflict("bot_pause_fenced", "元の停止世代が保留の記録と違う"));
+            return Err(conflict(
+                "bot_pause_fenced",
+                "元の停止世代が保留の記録と違う",
+            ));
         }
         match state.items[at].status {
             ItemStatus::Open => {}
@@ -850,7 +905,15 @@ impl Service {
             "revision": revision,
             "detail": audit_detail,
         }))];
-        self.bot_finish(revision, &state, audits, vec![], command, fingerprint, (None, None))
+        self.bot_finish(
+            revision,
+            &state,
+            audits,
+            vec![],
+            command,
+            fingerprint,
+            (None, None),
+        )
     }
 
     /// ホスト OS 再起動後の手動照合（観測は信頼済みの口だけ）。条件がそろわなければ失敗して保留を維持する。
@@ -881,11 +944,19 @@ impl Service {
         if new_boot == old_boot {
             return Err(fail("新旧のブートIDが同じ（ホストは再起動していない）"));
         }
-        if !host.execution_bound_to_host(&hold.reference).map_err(|e| fail(&e))? {
+        if !host
+            .execution_bound_to_host(&hold.reference)
+            .map_err(|e| fail(&e))?
+        {
             return Err(fail("旧実行と子孫のホスト束縛を確認できない"));
         }
-        if !host.execution_not_continued(&hold.reference).map_err(|e| fail(&e))? {
-            return Err(fail("VM 復元・自動再起動等で現世代へ継続していないと言えない"));
+        if !host
+            .execution_not_continued(&hold.reference)
+            .map_err(|e| fail(&e))?
+        {
+            return Err(fail(
+                "VM 復元・自動再起動等で現世代へ継続していないと言えない",
+            ));
         }
         Ok(json!({"host_id": host.host_id(), "old_boot_id": old_boot, "new_boot_id": new_boot}))
     }
@@ -902,8 +973,8 @@ impl Service {
         let workers = lock(&self.dot_workers);
         let mut found = Vec::new();
         for session in sessions {
-            let live = !super::super::is_ended(session.state)
-                && session.state != SessionState::Unknown;
+            let live =
+                !super::super::is_ended(session.state) && session.state != SessionState::Unknown;
             if !live || !matches!(session.ownership, Ownership::Owned(_)) {
                 continue;
             }
@@ -1077,7 +1148,9 @@ impl Service {
         let Some((registered, _, digest)) = registered else {
             return Probe::Unproven {
                 code: "bot_pause_stop_registration_missing",
-                detail: "監督に登録されていない実行（外部作業開始不可。所有者の停止取消の入口を使える）".into(),
+                detail:
+                    "監督に登録されていない実行（外部作業開始不可。所有者の停止取消の入口を使える）"
+                        .into(),
             };
         };
         let request = BotStopRequest {
@@ -1210,7 +1283,11 @@ impl Service {
             execution_generation: exec_generation,
             service_boot: registered.0.service_boot,
             scope_digest: digest,
-            op: if terminate { StopOp::Terminate } else { StopOp::Interrupt },
+            op: if terminate {
+                StopOp::Terminate
+            } else {
+                StopOp::Interrupt
+            },
         };
         let result = port.request(request, Instant::now() + STOP_DEADLINE);
         // 結果の記録。
@@ -1225,7 +1302,11 @@ impl Service {
                 true,
             ),
             Ok(evidence) => (
-                if terminate { "bot_pause_stop_evidence_timeout" } else { "bot_pause_force_interrupt" },
+                if terminate {
+                    "bot_pause_stop_evidence_timeout"
+                } else {
+                    "bot_pause_force_interrupt"
+                },
                 evidence
                     .unknown_reason
                     .clone()
@@ -1272,7 +1353,15 @@ impl Service {
             "detail": {"code": code, "execution_id": execution, "proven": proven, "reason": detail},
         }))];
         let _ = revision;
-        self.bot_finish(current, &state, audits, vec![], command, fingerprint, (None, None))
+        self.bot_finish(
+            current,
+            &state,
+            audits,
+            vec![],
+            command,
+            fingerprint,
+            (None, None),
+        )
     }
 
     fn bot_scope_of(&self, execution: &str) -> BotScope {
@@ -1293,7 +1382,9 @@ impl Service {
         fingerprint: &str,
     ) -> Result<BotControlResponse, ApiError> {
         let BotActor::Owner(owner) = actor else {
-            return Err(forbidden("承認・grant・委任の発行と撤回は Deck の所有者だけ"));
+            return Err(forbidden(
+                "承認・grant・委任の発行と撤回は Deck の所有者だけ",
+            ));
         };
         let _serial = lock(&self.bot.lock);
         let (state, revision) = self.bot_read().map_err(internal)?;
@@ -1328,7 +1419,11 @@ impl Service {
                 if approval.status == ApprovalStatus::Issued {
                     approval.status = ApprovalStatus::Revoked;
                 }
-                docs.push((BotTable::Approvals, id.clone(), serde_json::to_string(&approval).map_err(internal)?));
+                docs.push((
+                    BotTable::Approvals,
+                    id.clone(),
+                    serde_json::to_string(&approval).map_err(internal)?,
+                ));
                 issued.0 = Some(id);
                 event = "approval_revoked";
             }
@@ -1340,7 +1435,10 @@ impl Service {
                     .ok_or_else(|| api_error(ApiErrorKind::Invalid, "subject が要る"))?;
                 let operation = command.grant_operation.clone().unwrap_or_default();
                 // 回収の種別は grant に持たせない（運用管理者は回収の承認を発行・代理実行できない）。
-                if !matches!(operation.as_str(), "pause" | "force_interrupt" | "force_terminate") {
+                if !matches!(
+                    operation.as_str(),
+                    "pause" | "force_interrupt" | "force_terminate"
+                ) {
                     return Err(api_error(
                         ApiErrorKind::Invalid,
                         "grant_operation は pause／force_interrupt／force_terminate のどれか",
@@ -1357,19 +1455,26 @@ impl Service {
                     revoked: false,
                 };
                 issued.0 = Some(grant.grant_id.clone());
-                docs.push((BotTable::Grants, grant.grant_id.clone(), serde_json::to_string(&grant).map_err(internal)?));
+                docs.push((
+                    BotTable::Grants,
+                    grant.grant_id.clone(),
+                    serde_json::to_string(&grant).map_err(internal)?,
+                ));
                 event = "grant_issued";
             }
             BotOperation::RevokeGrant => {
-                let id = command
-                    .approval_id
-                    .clone()
-                    .ok_or_else(|| api_error(ApiErrorKind::Invalid, "grant の ID（approval_id）が要る"))?;
+                let id = command.approval_id.clone().ok_or_else(|| {
+                    api_error(ApiErrorKind::Invalid, "grant の ID（approval_id）が要る")
+                })?;
                 let mut grant: Grant = self
                     .bot_doc(BotTable::Grants, &id)?
                     .ok_or_else(|| api_error(ApiErrorKind::NotFound, "その grant はない"))?;
                 grant.revoked = true;
-                docs.push((BotTable::Grants, id.clone(), serde_json::to_string(&grant).map_err(internal)?));
+                docs.push((
+                    BotTable::Grants,
+                    id.clone(),
+                    serde_json::to_string(&grant).map_err(internal)?,
+                ));
                 issued.0 = Some(id);
                 event = "grant_revoked";
             }
@@ -1382,8 +1487,10 @@ impl Service {
                     scope: READ_DELEGATION_SCOPE.into(),
                     token_digest: sha256_hex(&token),
                     issued_at: now,
-                    expires_at: Timestamp::from_unix_secs(now.unix_secs() + READ_DELEGATION_TTL_SECS)
-                        .unwrap_or(now),
+                    expires_at: Timestamp::from_unix_secs(
+                        now.unix_secs() + READ_DELEGATION_TTL_SECS,
+                    )
+                    .unwrap_or(now),
                     revoked_at: None,
                 };
                 issued = (Some(delegation.delegation_id.clone()), Some(token));
@@ -1395,10 +1502,9 @@ impl Service {
                 event = "read_delegation_issued";
             }
             BotOperation::RevokeReadDelegation => {
-                let id = command
-                    .approval_id
-                    .clone()
-                    .ok_or_else(|| api_error(ApiErrorKind::Invalid, "委任の ID（approval_id）が要る"))?;
+                let id = command.approval_id.clone().ok_or_else(|| {
+                    api_error(ApiErrorKind::Invalid, "委任の ID（approval_id）が要る")
+                })?;
                 let mut delegation: ReadDelegation = self
                     .bot_doc(BotTable::ReadDelegations, &id)?
                     .ok_or_else(|| api_error(ApiErrorKind::NotFound, "その委任はない"))?;

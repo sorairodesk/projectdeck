@@ -234,26 +234,92 @@ mod tests {
             consumed_by: None,
         };
         assert!(!approval.expired(at(APPROVAL_TTL_SECS - 1)));
-        assert!(approval.expired(at(APPROVAL_TTL_SECS)), "now >= expires_at は失効");
+        assert!(
+            approval.expired(at(APPROVAL_TTL_SECS)),
+            "now >= expires_at は失効"
+        );
     }
 
     #[test]
     fn fingerprint_changes_with_any_target_field() {
-        let base = fingerprint(IssuanceKind::LabelAdd, Some("o/r"), Some(1), Some("abc"), Some("q"), None);
+        let base = fingerprint(
+            IssuanceKind::LabelAdd,
+            Some("o/r"),
+            Some(1),
+            Some("abc"),
+            Some("q"),
+            None,
+        );
         for other in [
-            fingerprint(IssuanceKind::LabelRemove, Some("o/r"), Some(1), Some("abc"), Some("q"), None),
-            fingerprint(IssuanceKind::LabelAdd, Some("o/x"), Some(1), Some("abc"), Some("q"), None),
-            fingerprint(IssuanceKind::LabelAdd, Some("o/r"), Some(2), Some("abc"), Some("q"), None),
-            fingerprint(IssuanceKind::LabelAdd, Some("o/r"), Some(1), Some("abd"), Some("q"), None),
-            fingerprint(IssuanceKind::LabelAdd, Some("o/r"), Some(1), Some("abc"), Some("z"), None),
-            fingerprint(IssuanceKind::RunCancel, Some("o/r"), Some(1), Some("abc"), Some("q"), Some((9, 1))),
+            fingerprint(
+                IssuanceKind::LabelRemove,
+                Some("o/r"),
+                Some(1),
+                Some("abc"),
+                Some("q"),
+                None,
+            ),
+            fingerprint(
+                IssuanceKind::LabelAdd,
+                Some("o/x"),
+                Some(1),
+                Some("abc"),
+                Some("q"),
+                None,
+            ),
+            fingerprint(
+                IssuanceKind::LabelAdd,
+                Some("o/r"),
+                Some(2),
+                Some("abc"),
+                Some("q"),
+                None,
+            ),
+            fingerprint(
+                IssuanceKind::LabelAdd,
+                Some("o/r"),
+                Some(1),
+                Some("abd"),
+                Some("q"),
+                None,
+            ),
+            fingerprint(
+                IssuanceKind::LabelAdd,
+                Some("o/r"),
+                Some(1),
+                Some("abc"),
+                Some("z"),
+                None,
+            ),
+            fingerprint(
+                IssuanceKind::RunCancel,
+                Some("o/r"),
+                Some(1),
+                Some("abc"),
+                Some("q"),
+                Some((9, 1)),
+            ),
         ] {
             assert_ne!(base, other);
         }
         // run の attempt が変わると別の対象。
         assert_ne!(
-            fingerprint(IssuanceKind::RunCancel, Some("o/r"), None, None, None, Some((9, 1))),
-            fingerprint(IssuanceKind::RunCancel, Some("o/r"), None, None, None, Some((9, 2)))
+            fingerprint(
+                IssuanceKind::RunCancel,
+                Some("o/r"),
+                None,
+                None,
+                None,
+                Some((9, 1))
+            ),
+            fingerprint(
+                IssuanceKind::RunCancel,
+                Some("o/r"),
+                None,
+                None,
+                None,
+                Some((9, 2))
+            )
         );
     }
 
@@ -272,7 +338,10 @@ mod tests {
         assert!(!grant.valid_for("ops", "pause", at(100)));
         assert!(!grant.valid_for("ops", "force_terminate", at(1)));
         assert!(!grant.valid_for("other", "pause", at(1)));
-        let revoked = Grant { revoked: true, ..grant };
+        let revoked = Grant {
+            revoked: true,
+            ..grant
+        };
         assert!(!revoked.valid_for("ops", "pause", at(1)));
     }
 }

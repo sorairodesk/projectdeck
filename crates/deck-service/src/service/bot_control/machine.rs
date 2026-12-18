@@ -358,7 +358,10 @@ pub(crate) fn cancel_pause(
         ));
     }
     let stop = state.stop_generation.unwrap_or(state.generation);
-    let leased = state.handoffs.iter().any(|h| h.state == HandoffState::Active)
+    let leased = state
+        .handoffs
+        .iter()
+        .any(|h| h.state == HandoffState::Active)
         || state
             .exclusions
             .iter()
@@ -590,11 +593,9 @@ pub(crate) fn finish_resume(
 
 /// 項目を足す（同じ `reference` の未解決項目があれば、新しい項目は作らない）。
 pub(crate) fn add_item(state: &mut BotState, mut item: Item) -> String {
-    if let Some(existing) = state
-        .items
-        .iter()
-        .find(|i| i.reference == item.reference && i.kind == item.kind && i.status != ItemStatus::Resolved)
-    {
+    if let Some(existing) = state.items.iter().find(|i| {
+        i.reference == item.reference && i.kind == item.kind && i.status != ItemStatus::Resolved
+    }) {
         return existing.id.clone();
     }
     item.id = state.next_id("item");
@@ -846,7 +847,10 @@ mod tests {
     fn paused_state(scopes: &[BotScope]) -> BotState {
         let mut state = BotState::default();
         pause(&mut state, &ctx(0), registered(scopes), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut state, &ctx(1)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(1)),
+            Finalize::Paused(_)
+        ));
         state
     }
 
@@ -861,7 +865,10 @@ mod tests {
             mode: None,
             scopes: &[],
         };
-        assert_eq!(pause(&mut state, &ctx(0), missing, &reg).unwrap_err().kind, RejectKind::Invalid);
+        assert_eq!(
+            pause(&mut state, &ctx(0), missing, &reg).unwrap_err().kind,
+            RejectKind::Invalid
+        );
         // registered の空集合は断る。
         assert!(pause(&mut state, &ctx(0), registered(&[]), &reg).is_err());
         // none は範囲を持てない。
@@ -878,7 +885,10 @@ mod tests {
     #[test]
     fn pause_closes_the_fence_with_a_new_generation_and_defaults_the_reason() {
         let mut state = BotState::default();
-        let scopes = [partition("Example/A", "docs"), partition("example/a", "nope")];
+        let scopes = [
+            partition("Example/A", "docs"),
+            partition("example/a", "nope"),
+        ];
         let audits = pause(&mut state, &ctx(0), registered(&scopes), &registry()).unwrap();
         assert_eq!(audits.len(), 1);
         assert_eq!(state.phase, BotPhase::Pausing);
@@ -888,13 +898,20 @@ mod tests {
         assert_eq!(state.handoffs.len(), 2);
         assert_eq!(state.handoffs[0].scope, partition("example/a", "docs"));
         assert_eq!(state.handoffs[1].scope, repo_all("example/a"));
-        assert!(state.handoffs.iter().all(|h| h.state == HandoffState::Requested));
+        assert!(
+            state
+                .handoffs
+                .iter()
+                .all(|h| h.state == HandoffState::Requested)
+        );
         // Pausing の間は、外部作業開始可を出さない。
         let shown = status(&state, 1, at(1));
         assert!(!shown.external_work_ready);
         // 2回目の停止は Running のときだけ。
         assert_eq!(
-            pause(&mut state, &ctx(1), none(), &registry()).unwrap_err().code,
+            pause(&mut state, &ctx(1), none(), &registry())
+                .unwrap_err()
+                .code,
             "bot_pause_not_running"
         );
     }
@@ -904,7 +921,12 @@ mod tests {
         let scopes = [repo_all("example/a")];
         let state = paused_state(&scopes);
         assert_eq!(state.phase, BotPhase::Paused);
-        assert!(state.handoffs.iter().all(|h| h.state == HandoffState::Active));
+        assert!(
+            state
+                .handoffs
+                .iter()
+                .all(|h| h.state == HandoffState::Active)
+        );
         // active なリースが、同じ取引で保存されている。
         assert_eq!(
             state
@@ -921,7 +943,10 @@ mod tests {
     fn none_mode_never_shows_external_work_ready() {
         let mut state = BotState::default();
         pause(&mut state, &ctx(0), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut state, &ctx(1)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(1)),
+            Finalize::Paused(_)
+        ));
         assert!(state.handoffs.is_empty());
         assert!(!status(&state, 2, at(1)).external_work_ready);
     }
@@ -930,16 +955,28 @@ mod tests {
     fn open_items_keep_pausing() {
         let mut state = BotState::default();
         pause(&mut state, &ctx(0), none(), &registry()).unwrap();
-        let id = add_item(&mut state, item(ItemKind::Execution, instance_all(), 1, "exec-1"));
-        assert!(matches!(try_finalize(&mut state, &ctx(1)), Finalize::Blocked));
+        let id = add_item(
+            &mut state,
+            item(ItemKind::Execution, instance_all(), 1, "exec-1"),
+        );
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(1)),
+            Finalize::Blocked
+        ));
         assert_eq!(state.phase, BotPhase::Pausing);
         // 同じ参照の未解決項目は重複して作らない。
         assert_eq!(
-            add_item(&mut state, item(ItemKind::Execution, instance_all(), 1, "exec-1")),
+            add_item(
+                &mut state,
+                item(ItemKind::Execution, instance_all(), 1, "exec-1")
+            ),
             id
         );
         resolve_item(&mut state, &id);
-        assert!(matches!(try_finalize(&mut state, &ctx(1)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(1)),
+            Finalize::Paused(_)
+        ));
     }
 
     #[test]
@@ -950,7 +987,10 @@ mod tests {
             stop_generation: Some(9),
             confirm: true,
         };
-        assert_eq!(cancel_pause(&mut state, &ctx(1), wrong).unwrap_err().code, "bot_pause_fenced");
+        assert_eq!(
+            cancel_pause(&mut state, &ctx(1), wrong).unwrap_err().code,
+            "bot_pause_fenced"
+        );
         let unconfirmed = CancelInput {
             stop_generation: Some(1),
             confirm: false,
@@ -981,9 +1021,21 @@ mod tests {
     #[test]
     fn cancel_protects_unconfirmed_targets_and_opens_a_new_generation() {
         let mut state = BotState::default();
-        pause(&mut state, &ctx(0), registered(&[repo_all("example/b")]), &registry()).unwrap();
-        add_item(&mut state, item(ItemKind::Execution, repo_all("example/a"), 1, "exec-1"));
-        add_item(&mut state, item(ItemKind::Ledger, item_scope(Some("example/a")), 1, "op-1"));
+        pause(
+            &mut state,
+            &ctx(0),
+            registered(&[repo_all("example/b")]),
+            &registry(),
+        )
+        .unwrap();
+        add_item(
+            &mut state,
+            item(ItemKind::Execution, repo_all("example/a"), 1, "exec-1"),
+        );
+        add_item(
+            &mut state,
+            item(ItemKind::Ledger, item_scope(Some("example/a")), 1, "op-1"),
+        );
         let audits = cancel_pause(
             &mut state,
             &ctx(1),
@@ -998,8 +1050,15 @@ mod tests {
         assert_eq!(state.generation, 2, "新しい稼働世代でフェンスを開く");
         assert_eq!(state.handoffs[0].state, HandoffState::Cancelled);
         // 未登録の実行は恒久保留に、台帳項目は台帳の排他になる。
-        let hold = state.items.iter().find(|i| i.reference == "exec-1").unwrap();
-        assert_eq!((hold.kind, hold.code.as_str()), (ItemKind::LocalHold, "bot_pause_manual_hold_required"));
+        let hold = state
+            .items
+            .iter()
+            .find(|i| i.reference == "exec-1")
+            .unwrap();
+        assert_eq!(
+            (hold.kind, hold.code.as_str()),
+            (ItemKind::LocalHold, "bot_pause_manual_hold_required")
+        );
         assert_eq!(state.exclusions.iter().filter(|e| e.active).count(), 2);
         // Running でも「停止取消済み・対象は未確認」。外部作業可とは表示しない。
         let shown = status(&state, 2, at(1));
@@ -1033,7 +1092,11 @@ mod tests {
 
     #[test]
     fn covered_past_items_do_not_block_later_generations() {
-        for kind in [ItemKind::LocalHold, ItemKind::Ledger, ItemKind::PersistentExclusion] {
+        for kind in [
+            ItemKind::LocalHold,
+            ItemKind::Ledger,
+            ItemKind::PersistentExclusion,
+        ] {
             let mut state = cancelled_with_repo_a_item(kind);
             // repo B の registered はそのまま Paused に達し、B だけ開始可。
             let scopes = [repo_all("example/b")];
@@ -1041,7 +1104,10 @@ mod tests {
             match try_finalize(&mut state, &ctx(3)) {
                 Finalize::Paused(audits) => {
                     // 除外した元の停止世代・後続世代・保留ID・排他ID・範囲・版を監査に残す。
-                    let applied: Vec<_> = audits.iter().filter(|a| a.0["event"] == "exclusion_applied").collect();
+                    let applied: Vec<_> = audits
+                        .iter()
+                        .filter(|a| a.0["event"] == "exclusion_applied")
+                        .collect();
                     assert_eq!(applied.len(), 1, "{kind:?}");
                     let detail = &applied[0].0["detail"];
                     assert_eq!(detail["origin_generation"], 1);
@@ -1054,7 +1120,12 @@ mod tests {
             }
             assert!(status(&state, 4, at(1)).external_work_ready);
             // 排他は維持され、除外は照合の免除にすぎない（回収済みの認定ではない）。
-            assert!(state.items.iter().any(|i| i.reference == "held-1" && i.status == ItemStatus::Open));
+            assert!(
+                state
+                    .items
+                    .iter()
+                    .any(|i| i.reference == "held-1" && i.status == ItemStatus::Open)
+            );
         }
     }
 
@@ -1062,7 +1133,10 @@ mod tests {
     fn none_resume_is_allowed_with_only_covered_items() {
         let mut state = cancelled_with_repo_a_item(ItemKind::Ledger);
         pause(&mut state, &ctx(2), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut state, &ctx(3)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(3)),
+            Finalize::Paused(_)
+        ));
         // 外部作業がないことの明示確認がなければ再開しない。
         assert!(begin_resume(&mut state, &ctx(4), false).is_err());
         begin_resume(&mut state, &ctx(4), true).unwrap();
@@ -1082,7 +1156,10 @@ mod tests {
         let mut state = cancelled_with_repo_a_item(ItemKind::LocalHold);
         let scopes = [repo_all("example/b")];
         pause(&mut state, &ctx(2), registered(&scopes), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut state, &ctx(3)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(3)),
+            Finalize::Paused(_)
+        ));
         let handoff = state.handoffs[0].id.clone();
         let release = Release {
             actor: "owner".into(),
@@ -1091,7 +1168,16 @@ mod tests {
             evidence_ref: None,
             kind: "user_confirmed".into(),
         };
-        release_handoff(&mut state, &ctx(4), Some(3), &handoff, &scopes, release, &registry()).unwrap();
+        release_handoff(
+            &mut state,
+            &ctx(4),
+            Some(3),
+            &handoff,
+            &scopes,
+            release,
+            &registry(),
+        )
+        .unwrap();
         begin_resume(&mut state, &ctx(5), false).unwrap();
         let Resumed::Running(audits) = finish_resume(&mut state, &ctx(6), Ok(())) else {
             panic!("再開できる");
@@ -1104,7 +1190,10 @@ mod tests {
     fn partition_only_exclusion_does_not_exclude_a_ledger_item() {
         let mut state = BotState::default();
         pause(&mut state, &ctx(0), none(), &registry()).unwrap();
-        add_item(&mut state, item(ItemKind::Ledger, item_scope(Some("example/a")), 1, "op-1"));
+        add_item(
+            &mut state,
+            item(ItemKind::Ledger, item_scope(Some("example/a")), 1, "op-1"),
+        );
         cancel_pause(
             &mut state,
             &ctx(1),
@@ -1119,8 +1208,8 @@ mod tests {
             e.scope = partition("example/a", "docs");
         }
         for scopes in [
-            vec![repo_all("example/a")],               // 同じ repo の別区画
-            vec![repo_all("example/b")],               // 別 repo
+            vec![repo_all("example/a")], // 同じ repo の別区画
+            vec![repo_all("example/b")], // 別 repo
         ] {
             let mut next = state.clone();
             // repo A の registered は、区画排他と重なるので受付時に 409。repo B は受け付けるが、台帳項目が残る。
@@ -1130,9 +1219,17 @@ mod tests {
                 continue;
             }
             accepted.unwrap();
-            assert!(matches!(try_finalize(&mut next, &ctx(3)), Finalize::Blocked));
+            assert!(matches!(
+                try_finalize(&mut next, &ctx(3)),
+                Finalize::Blocked
+            ));
             assert_eq!(next.phase, BotPhase::Pausing, "Paused に達しない");
-            assert!(next.handoffs.iter().all(|h| h.state == HandoffState::Requested), "handoff は active にならない");
+            assert!(
+                next.handoffs
+                    .iter()
+                    .all(|h| h.state == HandoffState::Requested),
+                "handoff は active にならない"
+            );
             assert!(!status(&next, 4, at(1)).external_work_ready);
         }
         // 別 repo の repo_all の排他も被覆にならない。
@@ -1141,14 +1238,20 @@ mod tests {
         }
         let mut next = state.clone();
         pause(&mut next, &ctx(2), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut next, &ctx(3)), Finalize::Blocked));
+        assert!(matches!(
+            try_finalize(&mut next, &ctx(3)),
+            Finalize::Blocked
+        ));
     }
 
     #[test]
     fn unknown_repo_ledger_item_needs_instance_all() {
         let mut state = BotState::default();
         pause(&mut state, &ctx(0), none(), &registry()).unwrap();
-        add_item(&mut state, item(ItemKind::Ledger, item_scope(None), 1, "op-x"));
+        add_item(
+            &mut state,
+            item(ItemKind::Ledger, item_scope(None), 1, "op-x"),
+        );
         cancel_pause(
             &mut state,
             &ctx(1),
@@ -1163,17 +1266,28 @@ mod tests {
         let mut weak = state.clone();
         weak.exclusions[0].scope = repo_all("example/a");
         pause(&mut weak, &ctx(2), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut weak, &ctx(3)), Finalize::Blocked));
+        assert!(matches!(
+            try_finalize(&mut weak, &ctx(3)),
+            Finalize::Blocked
+        ));
         // instance_all なら覆い、registered は全 repo で受付時 409。
         let mut ok = state.clone();
         assert_eq!(
-            pause(&mut ok, &ctx(2), registered(&[repo_all("example/zzz")]), &registry())
-                .unwrap_err()
-                .code,
+            pause(
+                &mut ok,
+                &ctx(2),
+                registered(&[repo_all("example/zzz")]),
+                &registry()
+            )
+            .unwrap_err()
+            .code,
             "bot_pause_handoff_scope_held"
         );
         pause(&mut ok, &ctx(2), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut ok, &ctx(3)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut ok, &ctx(3)),
+            Finalize::Paused(_)
+        ));
     }
 
     #[test]
@@ -1182,7 +1296,10 @@ mod tests {
         let mut state = cancelled_with_repo_a_item(ItemKind::Ledger);
         state.exclusions.clear();
         pause(&mut state, &ctx(2), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut state, &ctx(3)), Finalize::Blocked));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(3)),
+            Finalize::Blocked
+        ));
         // 停止取消は、被覆されない過去世代の項目にも排他を作り直す（修復経路）。
         cancel_pause(
             &mut state,
@@ -1202,8 +1319,14 @@ mod tests {
         let mut state = cancelled_with_repo_a_item(ItemKind::Ledger);
         pause(&mut state, &ctx(2), none(), &registry()).unwrap();
         // 今の停止世代で生まれた項目は、同じ範囲を覆う排他があっても除外しない。
-        add_item(&mut state, item(ItemKind::Ledger, item_scope(Some("example/a")), 3, "op-new"));
-        assert!(matches!(try_finalize(&mut state, &ctx(3)), Finalize::Blocked));
+        add_item(
+            &mut state,
+            item(ItemKind::Ledger, item_scope(Some("example/a")), 3, "op-new"),
+        );
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(3)),
+            Finalize::Blocked
+        ));
         assert_eq!(blocking_items(&state).len(), 1);
     }
 
@@ -1225,18 +1348,75 @@ mod tests {
             "bot_pause_handoff_scope_held"
         );
         // 範囲が違う・世代が違う解放は受けない。
-        assert!(release_handoff(&mut state, &ctx(2), Some(1), &first, &[repo_all("example/zzz")], release(), &registry()).is_err());
-        assert!(release_handoff(&mut state, &ctx(2), Some(99), &first, &scopes[..1], release(), &registry()).is_err());
-        release_handoff(&mut state, &ctx(2), Some(1), &first, &scopes[..1], release(), &registry()).unwrap();
+        assert!(
+            release_handoff(
+                &mut state,
+                &ctx(2),
+                Some(1),
+                &first,
+                &[repo_all("example/zzz")],
+                release(),
+                &registry()
+            )
+            .is_err()
+        );
+        assert!(
+            release_handoff(
+                &mut state,
+                &ctx(2),
+                Some(99),
+                &first,
+                &scopes[..1],
+                release(),
+                &registry()
+            )
+            .is_err()
+        );
+        release_handoff(
+            &mut state,
+            &ctx(2),
+            Some(1),
+            &first,
+            &scopes[..1],
+            release(),
+            &registry(),
+        )
+        .unwrap();
         // 同じ解放の2回目は active ではないので断る。
-        assert!(release_handoff(&mut state, &ctx(3), Some(1), &first, &scopes[..1], release(), &registry()).is_err());
-        assert!(begin_resume(&mut state, &ctx(3), false).is_err(), "1件だけの解放では全体再開しない");
+        assert!(
+            release_handoff(
+                &mut state,
+                &ctx(3),
+                Some(1),
+                &first,
+                &scopes[..1],
+                release(),
+                &registry()
+            )
+            .is_err()
+        );
+        assert!(
+            begin_resume(&mut state, &ctx(3), false).is_err(),
+            "1件だけの解放では全体再開しない"
+        );
         let second = state.handoffs[1].id.clone();
         // 登録外の区画は repo_all に広がるので、登録した範囲と同じ正規形で解放する。
-        release_handoff(&mut state, &ctx(4), Some(1), &second, &scopes[1..], release(), &registry()).unwrap();
+        release_handoff(
+            &mut state,
+            &ctx(4),
+            Some(1),
+            &second,
+            &scopes[1..],
+            release(),
+            &registry(),
+        )
+        .unwrap();
         begin_resume(&mut state, &ctx(5), false).unwrap();
         assert_eq!(state.phase, BotPhase::Resuming);
-        assert!(matches!(finish_resume(&mut state, &ctx(6), Ok(())), Resumed::Running(_)));
+        assert!(matches!(
+            finish_resume(&mut state, &ctx(6), Ok(())),
+            Resumed::Running(_)
+        ));
         assert_eq!(state.phase, BotPhase::Running);
         assert_eq!(state.generation, 2);
         assert!(state.exclusions.iter().all(|e| !e.active));
@@ -1246,19 +1426,33 @@ mod tests {
     fn failed_restore_goes_back_to_paused_without_opening_the_fence() {
         let mut state = BotState::default();
         pause(&mut state, &ctx(0), none(), &registry()).unwrap();
-        assert!(matches!(try_finalize(&mut state, &ctx(1)), Finalize::Paused(_)));
+        assert!(matches!(
+            try_finalize(&mut state, &ctx(1)),
+            Finalize::Paused(_)
+        ));
         begin_resume(&mut state, &ctx(2), true).unwrap();
         let generation = state.generation;
-        let Resumed::BackToPaused(why) = finish_resume(&mut state, &ctx(3), Err("復元に失敗".into())) else {
+        let Resumed::BackToPaused(why) =
+            finish_resume(&mut state, &ctx(3), Err("復元に失敗".into()))
+        else {
             panic!("開けない");
         };
         assert_eq!(why, "復元に失敗");
-        assert_eq!((state.phase, state.generation), (BotPhase::Paused, generation));
+        assert_eq!(
+            (state.phase, state.generation),
+            (BotPhase::Paused, generation)
+        );
         assert_eq!(state.blocked.as_deref(), Some("復元に失敗"));
         // 新しい残件が現れたときも、フェンスは開けない。
         begin_resume(&mut state, &ctx(4), true).unwrap();
-        add_item(&mut state, item(ItemKind::Ledger, instance_all(), 1, "op-late"));
-        assert!(matches!(finish_resume(&mut state, &ctx(5), Ok(())), Resumed::BackToPaused(_)));
+        add_item(
+            &mut state,
+            item(ItemKind::Ledger, instance_all(), 1, "op-late"),
+        );
+        assert!(matches!(
+            finish_resume(&mut state, &ctx(5), Ok(())),
+            Resumed::BackToPaused(_)
+        ));
         assert_eq!(state.phase, BotPhase::Paused);
     }
 
@@ -1269,7 +1463,12 @@ mod tests {
         state.items[0].status = ItemStatus::RetiredReadOnly;
         // 終結しても排他は失効しない。
         resolve_unrelated(&mut state);
-        assert!(state.exclusions.iter().any(|e| e.active && e.item_ids.contains(&id)));
+        assert!(
+            state
+                .exclusions
+                .iter()
+                .any(|e| e.active && e.item_ids.contains(&id))
+        );
         assert!(write_blocked(&state, &repo_all("example/a")).is_some());
         let shown = status(&state, 3, at(1));
         assert_eq!(shown.unresolved[0].code, "bot_pause_retired_read_only");

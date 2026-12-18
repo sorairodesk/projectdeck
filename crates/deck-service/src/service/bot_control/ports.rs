@@ -58,7 +58,12 @@ pub trait HandoffPort: Send + Sync {
     fn remove_label(&self, repo: &str, pr: u32, label: &str) -> Result<(), String>;
     /// 取消が、承認した attempt だけに作用すると確認できる経路か。APIにその保証がなく再実行との競合を
     /// 排除できないときは `false`（承認を消費せず、送らない）。
-    fn run_cancel_is_attempt_scoped(&self, repo: &str, run_id: u64, attempt: u32) -> Result<bool, String>;
+    fn run_cancel_is_attempt_scoped(
+        &self,
+        repo: &str,
+        run_id: u64,
+        attempt: u32,
+    ) -> Result<bool, String>;
     fn cancel_run(&self, repo: &str, run_id: u64, attempt: u32) -> Result<(), String>;
 }
 

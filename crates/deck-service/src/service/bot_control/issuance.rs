@@ -69,14 +69,23 @@ impl Service {
 
     /// 送信の前に、追跡を永続化する。外部発行ロック（`bot.lock`）の内側で、Running・世代・保護範囲を再照合し、
     /// 送信着手の記録がコミットできた場合だけ通信へ渡す。停止が先なら、何も記録せず断る（未送信の予約は失効）。
-    pub(crate) fn bot_issue_begin(&self, target: &IssueTarget<'_>) -> Result<IssueTicket, ApiError> {
+    pub(crate) fn bot_issue_begin(
+        &self,
+        target: &IssueTarget<'_>,
+    ) -> Result<IssueTicket, ApiError> {
         let _serial = lock(&self.bot.lock);
         if !self.bot_running() {
-            return Err(conflict("bot_pause_fenced", "bot は停止中なので、外部発行しない"));
+            return Err(conflict(
+                "bot_pause_fenced",
+                "bot は停止中なので、外部発行しない",
+            ));
         }
         let (state, _) = self.bot_read().map_err(internal)?;
         if state.phase != BotPhase::Running {
-            return Err(conflict("bot_pause_fenced", "bot は停止中なので、外部発行しない"));
+            return Err(conflict(
+                "bot_pause_fenced",
+                "bot は停止中なので、外部発行しない",
+            ));
         }
         let repo = target.repo.map(scope::canonical_repo);
         let item_scope = scope::item_scope(repo.as_deref());
@@ -151,7 +160,9 @@ impl Service {
     pub(crate) fn bot_issue_finish(&self, ticket: &IssueTicket, result: IssueResult) {
         let outcome = (|| -> Result<(), ApiError> {
             let _serial = lock(&self.bot.lock);
-            let Some(mut row) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &ticket.operation_id)? else {
+            let Some(mut row) =
+                self.bot_doc::<IssuanceRow>(BotTable::Issuance, &ticket.operation_id)?
+            else {
                 return Ok(());
             };
             row.state = match &result {
@@ -175,7 +186,10 @@ impl Service {
         lock(&self.bot.inflight).remove(&ticket.operation_id);
         if let Err(error) = outcome {
             // 結果を記録できないときは、結果不明のまま残る（再起動時に `Sending` が `Unresolved` になる）。
-            eprintln!("deck-service: 外部発行台帳に結果を書けない: {}", error.message);
+            eprintln!(
+                "deck-service: 外部発行台帳に結果を書けない: {}",
+                error.message
+            );
         }
     }
 
@@ -183,7 +197,9 @@ impl Service {
     pub(crate) fn bot_issue_settle(&self, ticket: &IssueTicket) {
         let outcome = (|| -> Result<(), ApiError> {
             let _serial = lock(&self.bot.lock);
-            let Some(mut row) = self.bot_doc::<IssuanceRow>(BotTable::Issuance, &ticket.operation_id)? else {
+            let Some(mut row) =
+                self.bot_doc::<IssuanceRow>(BotTable::Issuance, &ticket.operation_id)?
+            else {
                 return Ok(());
             };
             if row.state == IssuanceState::Sent {
@@ -201,7 +217,10 @@ impl Service {
             Ok(())
         })();
         if let Err(error) = outcome {
-            eprintln!("deck-service: 外部発行台帳を確定できない: {}", error.message);
+            eprintln!(
+                "deck-service: 外部発行台帳を確定できない: {}",
+                error.message
+            );
         }
     }
 
@@ -225,7 +244,9 @@ impl Service {
         let port = lock(&self.bot.handoff).clone();
         let (Some(repo), Some(head)) = (row.repo.as_deref(), row.head_sha.as_deref()) else {
             return match (row.kind, row.run_id, row.repo.as_deref()) {
-                (IssuanceKind::RunCancel, Some(_), Some(_)) => self.reconcile_run_child(row, &*port),
+                (IssuanceKind::RunCancel, Some(_), Some(_)) => {
+                    self.reconcile_run_child(row, &*port)
+                }
                 _ => Verdict::Unresolved("repo・head を確定できず、GitHub を照合できない".into()),
             };
         };
@@ -239,11 +260,15 @@ impl Service {
         };
         let label_state = match port.read_label(repo, pr, label) {
             Ok(state) => state,
-            Err(error) => return Verdict::Unresolved(format!("回収未確認（ラベルを読めない）: {error}")),
+            Err(error) => {
+                return Verdict::Unresolved(format!("回収未確認（ラベルを読めない）: {error}"));
+            }
         };
         let runs = match port.read_runs(repo, head) {
             Ok(runs) => runs,
-            Err(error) => return Verdict::Unresolved(format!("回収未確認（run を読めない）: {error}")),
+            Err(error) => {
+                return Verdict::Unresolved(format!("回収未確認（run を読めない）: {error}"));
+            }
         };
         if runs.iter().any(|r| r.history_expired && !r.write_revoked) {
             return Verdict::Unresolved(
@@ -275,13 +300,21 @@ impl Service {
                 Ok(_) => Verdict::Unresolved(
                     "ラベルが残っている。回収未確認（label_retained_inert の証拠が不足）".into(),
                 ),
-                Err(error) => Verdict::Unresolved(format!("ラベルが残っている。回収未確認: {error}")),
+                Err(error) => {
+                    Verdict::Unresolved(format!("ラベルが残っている。回収未確認: {error}"))
+                }
             },
         }
     }
 
-    fn reconcile_label_child(&self, row: &IssuanceRow, port: &dyn super::ports::HandoffPort) -> Verdict {
-        let (Some(repo), Some(pr), Some(label)) = (row.repo.as_deref(), row.pr, row.label.as_deref()) else {
+    fn reconcile_label_child(
+        &self,
+        row: &IssuanceRow,
+        port: &dyn super::ports::HandoffPort,
+    ) -> Verdict {
+        let (Some(repo), Some(pr), Some(label)) =
+            (row.repo.as_deref(), row.pr, row.label.as_deref())
+        else {
             return Verdict::Unresolved("ラベル削除の対象を確定できない".into());
         };
         match port.read_label(repo, pr, label) {
@@ -291,19 +324,31 @@ impl Service {
         }
     }
 
-    fn reconcile_run_child(&self, row: &IssuanceRow, port: &dyn super::ports::HandoffPort) -> Verdict {
-        let (Some(repo), Some(run_id), Some(attempt), Some(head)) =
-            (row.repo.as_deref(), row.run_id, row.run_attempt, row.head_sha.as_deref())
-        else {
+    fn reconcile_run_child(
+        &self,
+        row: &IssuanceRow,
+        port: &dyn super::ports::HandoffPort,
+    ) -> Verdict {
+        let (Some(repo), Some(run_id), Some(attempt), Some(head)) = (
+            row.repo.as_deref(),
+            row.run_id,
+            row.run_attempt,
+            row.head_sha.as_deref(),
+        ) else {
             return Verdict::Unresolved("run 取消の対象を確定できない".into());
         };
         match port.read_runs(repo, head) {
-            Ok(runs) => match runs.iter().find(|r| r.run_id == run_id && r.attempt == attempt) {
+            Ok(runs) => match runs
+                .iter()
+                .find(|r| r.run_id == run_id && r.attempt == attempt)
+            {
                 Some(run) if run.terminal || run.write_revoked => {
                     Verdict::Absent("run の終端を読取りで確認した".into())
                 }
                 Some(_) => Verdict::Unresolved("run がまだ終端でない".into()),
-                None => Verdict::Unresolved("run を読み取れない（履歴期限切れ・終端未確認）".into()),
+                None => {
+                    Verdict::Unresolved("run を読み取れない（履歴期限切れ・終端未確認）".into())
+                }
             },
             Err(error) => Verdict::Unresolved(format!("run を読めない: {error}")),
         }
@@ -349,7 +394,9 @@ impl Service {
                 if let Some(item) = state.items.iter_mut().find(|i| i.id == id) {
                     item.detail = detail;
                 }
-                if row.state == IssuanceState::Sending && !lock(&self.bot.inflight).contains(&row.operation_id) {
+                if row.state == IssuanceState::Sending
+                    && !lock(&self.bot.inflight).contains(&row.operation_id)
+                {
                     row.state = IssuanceState::Unresolved;
                 }
             }
@@ -408,7 +455,8 @@ impl Service {
             kind,
             owner: owner.to_string(),
             issued_at: now,
-            expires_at: Timestamp::from_unix_secs(now.unix_secs() + APPROVAL_TTL_SECS).unwrap_or(now),
+            expires_at: Timestamp::from_unix_secs(now.unix_secs() + APPROVAL_TTL_SECS)
+                .unwrap_or(now),
             issued_generation: state.generation,
             stop_generation: command.stop_generation,
             execution_id: None,
@@ -427,10 +475,12 @@ impl Service {
                     .execution_id
                     .clone()
                     .ok_or_else(|| api_error(ApiErrorKind::Invalid, "execution_id が要る"))?;
-                let generation = command
-                    .execution_generation
-                    .ok_or_else(|| api_error(ApiErrorKind::Invalid, "execution_generation が要る"))?;
-                if command.stop_generation.is_none() || command.stop_generation != state.stop_generation {
+                let generation = command.execution_generation.ok_or_else(|| {
+                    api_error(ApiErrorKind::Invalid, "execution_generation が要る")
+                })?;
+                if command.stop_generation.is_none()
+                    || command.stop_generation != state.stop_generation
+                {
                     return Err(conflict("bot_pause_fenced", "停止世代が今の停止と違う"));
                 }
                 // 承認は execution_id 1個・実行世代・停止世代に固定する（登録のない実行には発行しない）。
@@ -439,7 +489,9 @@ impl Service {
                     .map(|p| p.registered())
                     .unwrap_or_default()
                     .into_iter()
-                    .any(|(r, _, _)| r.execution_id == execution && r.execution_generation == generation);
+                    .any(|(r, _, _)| {
+                        r.execution_id == execution && r.execution_generation == generation
+                    });
                 if !registered {
                     return Err(conflict(
                         "bot_pause_stop_registration_missing",
@@ -458,13 +510,19 @@ impl Service {
                     .bot_doc(BotTable::Issuance, &op)?
                     .ok_or_else(|| api_error(ApiErrorKind::NotFound, "その台帳の項目はない"))?;
                 if row.parent_operation_id.is_some() {
-                    return Err(api_error(ApiErrorKind::Invalid, "承認は元の操作に対して発行する"));
+                    return Err(api_error(
+                        ApiErrorKind::Invalid,
+                        "承認は元の操作に対して発行する",
+                    ));
                 }
                 approval.stop_generation = row.stop_generation;
                 approval.operation_id = Some(op);
                 if kind == BotApprovalKind::HandoffCancelRun {
                     let (Some(run), Some(attempt)) = (command.run_id, command.run_attempt) else {
-                        return Err(api_error(ApiErrorKind::Invalid, "run_id と run_attempt が要る"));
+                        return Err(api_error(
+                            ApiErrorKind::Invalid,
+                            "run_id と run_attempt が要る",
+                        ));
                     };
                     approval.run_id = Some(run);
                     approval.run_attempt = Some(attempt);
@@ -517,7 +575,12 @@ impl Service {
             let _serial = lock(&self.bot.lock);
             let (mut state, revision) = self.bot_read().map_err(internal)?;
             self.bot_expect_rev(command, revision)?;
-            let ctx = Ctx { now: self.clock.now(), revision, actor: &label, origin };
+            let ctx = Ctx {
+                now: self.clock.now(),
+                revision,
+                actor: &label,
+                origin,
+            };
             let stop = state.stop_generation.unwrap_or(state.generation);
             let mut docs = Vec::new();
             self.bot_apply_ledger(&mut state, &ctx, stop, parent, verdict, &mut docs);
@@ -525,7 +588,15 @@ impl Service {
                 "event": "handoff_rechecked", "actor": label, "origin": origin, "revision": revision,
                 "detail": {"operation_id": operation},
             }))];
-            return self.bot_finish(revision, &state, audits, docs, command, fingerprint_text, (None, None));
+            return self.bot_finish(
+                revision,
+                &state,
+                audits,
+                docs,
+                command,
+                fingerprint_text,
+                (None, None),
+            );
         };
 
         // 承認つき：回収。ここでも取引の外で、attempt 限定の保証を先に確かめる（保証がなければ消費しない）。
@@ -534,14 +605,21 @@ impl Service {
             .ok_or_else(|| forbidden("その承認はない"))?;
         let port = lock(&self.bot.handoff).clone();
         let (kind, child_kind) = match approval.kind {
-            BotApprovalKind::HandoffRemoveLabel => (BotApprovalKind::HandoffRemoveLabel, IssuanceKind::LabelRemove),
-            BotApprovalKind::HandoffCancelRun => (BotApprovalKind::HandoffCancelRun, IssuanceKind::RunCancel),
+            BotApprovalKind::HandoffRemoveLabel => (
+                BotApprovalKind::HandoffRemoveLabel,
+                IssuanceKind::LabelRemove,
+            ),
+            BotApprovalKind::HandoffCancelRun => {
+                (BotApprovalKind::HandoffCancelRun, IssuanceKind::RunCancel)
+            }
             _ => return Err(forbidden("この承認は回収用ではない")),
         };
         if kind == BotApprovalKind::HandoffCancelRun {
-            let (Some(repo), Some(run), Some(attempt)) =
-                (parent.repo.as_deref(), approval.run_id, approval.run_attempt)
-            else {
+            let (Some(repo), Some(run), Some(attempt)) = (
+                parent.repo.as_deref(),
+                approval.run_id,
+                approval.run_attempt,
+            ) else {
                 return Err(forbidden("承認の run が確定していない"));
             };
             match port.run_cancel_is_attempt_scoped(repo, run, attempt) {
@@ -668,7 +746,11 @@ impl Service {
                 child.updated_at = self.clock.now();
                 self.bot_write_docs(
                     &[],
-                    vec![(BotTable::Issuance, child_id.clone(), serde_json::to_string(&child).map_err(internal)?)],
+                    vec![(
+                        BotTable::Issuance,
+                        child_id.clone(),
+                        serde_json::to_string(&child).map_err(internal)?,
+                    )],
                 )?;
             }
             lock(&self.bot.inflight).remove(&child_id);
@@ -687,7 +769,10 @@ impl Service {
         if command.expected_revision != revision {
             return Err(conflict(
                 "bot_pause_fenced",
-                format!("expected_revision が古い（今は {revision}、要求は {}）", command.expected_revision),
+                format!(
+                    "expected_revision が古い（今は {revision}、要求は {}）",
+                    command.expected_revision
+                ),
             ));
         }
         Ok(())
@@ -709,7 +794,12 @@ impl Service {
         }
         let _serial = lock(&self.bot.lock);
         let (mut state, revision) = self.bot_read().map_err(internal)?;
-        let ctx = Ctx { now: self.clock.now(), revision, actor, origin };
+        let ctx = Ctx {
+            now: self.clock.now(),
+            revision,
+            actor,
+            origin,
+        };
         let stop = state.stop_generation.unwrap_or(state.generation);
         let mut docs = Vec::new();
         for (row, verdict) in verdicts {
@@ -765,7 +855,9 @@ fn ledger_item(state: &BotState, reference: &str) -> Option<String> {
     state
         .items
         .iter()
-        .find(|i| i.kind == ItemKind::Ledger && i.reference == reference && i.status == ItemStatus::Open)
+        .find(|i| {
+            i.kind == ItemKind::Ledger && i.reference == reference && i.status == ItemStatus::Open
+        })
         .map(|i| i.id.clone())
 }
 

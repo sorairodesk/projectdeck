@@ -3,12 +3,12 @@
 mod agent_config;
 mod attention_limits;
 mod board;
+mod bot_control;
 mod coordinator;
 mod harness;
 mod provenance;
 mod read;
 mod schema;
-mod bot_control;
 mod send_queue;
 mod trace;
 mod ui_pick;
