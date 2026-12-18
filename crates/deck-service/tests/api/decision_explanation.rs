@@ -1,0 +1,376 @@
+//! 判断の説明パック（#246、設計書 v2.9 §3・§10）のサービス越しの確かめ。
+//!
+//! 有効化が要る試験は、ビルド機能 `decision_explanation_ordinary_enrollment` を付けたときだけ走る。
+//!
+//! ```text
+//! cargo test -p deck-service --test api decision_explanation
+//! cargo test -p deck-service --test api --features decision_explanation_ordinary_enrollment decision_explanation
+//! ```
+
+use axum::Router;
+use deck_service::mcp_router;
+use deck_store::{SqliteStore, StoreLocation};
+
+use crate::common::*;
+
+struct Fixture {
+    h: Harness,
+    app: Router,
+    dir: tempfile::TempDir,
+}
+
+/// 本物の SQLite で動く、企画 `p` の統括 dot つきの Harness。
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let h = harness_built(SqliteStore::open(location).unwrap(), None, true, None);
+    h.service.poll_works().unwrap();
+    let create = CreateCoordinatorRequest {
+        project: ProjectId("p".into()),
+    };
+    let _: Coordinator = read(h.post("/v2/coordinators", &create).await).await;
+    let app = mcp_router(h.service.clone());
+    Fixture { h, app, dir }
+}
+
+impl Fixture {
+    fn raw(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.dir.path().join("deck.sqlite3")).unwrap()
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        self.raw()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .unwrap()
+    }
+
+    async fn ask(&self, question: &str) -> AttentionId {
+        let arguments = serde_json::json!({
+            "question": question, "options": ["A 案", "B 案"], "recommended": 0,
+        });
+        let (is_error, text) = tool(&self.app, "project-p", "ask_user", arguments).await;
+        assert!(!is_error, "{text}");
+        let reply: serde_json::Value = serde_json::from_str(&text).unwrap();
+        AttentionId(reply["attention"].as_str().unwrap().into())
+    }
+
+    async fn scopes(&self) -> DecisionScopeList {
+        read(self.h.get("/v2/projects/p/decision-explanation").await).await
+    }
+
+    async fn put_scopes(&self, changes: Vec<(&str, bool, i64)>) -> axum::response::Response {
+        let request = SetDecisionScopeRequest {
+            changes: changes
+                .into_iter()
+                .map(|(scope, enabled, expected_revision)| DecisionScopeChange {
+                    scope: scope.into(),
+                    enabled,
+                    expected_revision,
+                })
+                .collect(),
+        };
+        self.h.put("/v2/projects/p/decision-explanation", &request).await
+    }
+
+    fn jsonl_lines(&self) -> usize {
+        std::fs::read_to_string(self.h.home.path().join("decision-packs.jsonl"))
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    }
+}
+
+fn pick(index: u32) -> AttentionAnswer {
+    AttentionAnswer::Choice(ChoiceAnswer {
+        indexes: vec![index],
+        edits: None,
+    })
+}
+
+#[tokio::test]
+async fn scopes_start_off_and_unsupported_values_are_refused_with_422() {
+    let f = fixture().await;
+    let list = f.scopes().await;
+    assert_eq!(list.items.len(), 1);
+    assert!(!list.items[0].enabled);
+    assert_eq!(list.items[0].state, DecisionScopeState::NotEnabled);
+
+    // 許可リスト外（Permission・昇格・Dot書込み・夜間・期限・未知）は 422。設定・版は変わらない。
+    for scope in ["permission", "promote", "dot_write", "overnight", "timeout", "unknown", ""] {
+        let response = f.put_scopes(vec![(scope, true, 0)]).await;
+        assert_eq!(response.status().as_u16(), 422, "{scope}");
+        let error: ApiError = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert!(error.message.starts_with("decision_scope_not_supported"), "{error:?}");
+    }
+    // 許可された区分と混ぜても、設定全体を変えない。
+    let mixed = f
+        .put_scopes(vec![("ordinary_answer_attention", true, 0), ("permission", true, 0)])
+        .await;
+    assert_eq!(mixed.status().as_u16(), 422);
+    let after = f.scopes().await;
+    assert_eq!(after, list);
+    assert_eq!(f.count("decision_explanation_scopes"), 0);
+    // 知らない企画は 404。
+    let missing = f.h.get("/v2/projects/nope/decision-explanation").await;
+    error(missing, ApiErrorKind::NotFound).await;
+}
+
+#[tokio::test]
+async fn ordinary_questions_and_answers_are_untouched_while_the_scope_is_off() {
+    let f = fixture().await;
+    let id = f.ask("どちらにしますか").await;
+    assert_eq!(f.count("decision_scope_enrollments"), 0, "OFF では登録しない");
+    // 従来の回答の道でそのまま閉じ、旧控え（JSONL）が残る。
+    let closed: AttentionItem = read(answer(&f.h, &id, pick(1), "k1").await).await;
+    assert_eq!(closed.status, AttentionStatus::Answered);
+    assert_eq!(f.jsonl_lines(), 1);
+    assert_eq!(f.count("decision_explanation_packs"), 0);
+    // 説明の照会は、旧控えありと表示する（提示内容の整合性は未検証）。
+    let explained: DecisionExplanation =
+        read(f.h.get(&format!("/v2/attention/{}/explanation", id.0)).await).await;
+    assert_eq!(explained.class, DecisionRecordClass::LegacyReceipt);
+    assert!(explained.notes.iter().any(|n| n.contains("整合性は未検証")));
+    // 提示版は、対象外の判断には作らない。
+    let q = f.ask("別の問い").await;
+    let response = f.h.post(&format!("/v2/attention/{}/presentation", q.0), &serde_json::json!({})).await;
+    error(response, ApiErrorKind::Conflict).await;
+}
+
+#[cfg(not(feature = "decision_explanation_ordinary_enrollment"))]
+#[tokio::test]
+async fn turning_the_scope_on_is_refused_without_the_build_feature() {
+    let f = fixture().await;
+    let response = f.put_scopes(vec![("ordinary_answer_attention", true, 0)]).await;
+    assert_eq!(response.status().as_u16(), 422);
+    assert!(!deck_service::DECISION_EXPLANATION_BUILD);
+    assert_eq!(f.count("decision_explanation_scopes"), 0);
+}
+
+#[tokio::test]
+async fn export_adds_packs_only_when_asked() {
+    let f = fixture().await;
+    let id = f.ask("どちら").await;
+    let _: AttentionItem = read(answer(&f.h, &id, pick(0), "k").await).await;
+    let plain: serde_json::Value = read(f.h.get("/v2/export").await).await;
+    assert!(plain.get("decision_explanation_packs").is_none());
+    let asked: serde_json::Value = read(f.h.get("/v2/export?decision_packs=true").await).await;
+    // 正式パックのない判断は、追加型に入らない（空は省く）。既存の decisions の解釈は変わらない。
+    assert!(asked.get("decision_explanation_packs").is_none());
+    assert_eq!(asked["decisions"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(feature = "decision_explanation_ordinary_enrollment")]
+mod strict {
+    use super::*;
+
+    async fn enable(f: &Fixture) -> DecisionScopeSetting {
+        let response = f.put_scopes(vec![("ordinary_answer_attention", true, 0)]).await;
+        let list: DecisionScopeList = read(response).await;
+        let setting = list.items.into_iter().next().unwrap();
+        assert!(setting.enabled);
+        assert_eq!(setting.state, DecisionScopeState::Enabled);
+        setting
+    }
+
+    async fn presentation(f: &Fixture, id: &AttentionId) -> DecisionPresentation {
+        read(
+            f.h.post(&format!("/v2/attention/{}/presentation", id.0), &serde_json::json!({}))
+                .await,
+        )
+        .await
+    }
+
+    async fn explained(
+        f: &Fixture,
+        id: &AttentionId,
+        answer: AttentionAnswer,
+        presentation_id: &str,
+        reason: Option<DecisionReason>,
+        k: &str,
+    ) -> axum::response::Response {
+        let request = ExplainedAnswerRequest {
+            answer: AnswerRequest {
+                answer,
+                idempotency_key: key(k),
+            },
+            presentation_id: presentation_id.into(),
+            reason,
+        };
+        f.h.post(&format!("/v2/attention/{}/explained-answer", id.0), &request)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_new_question_is_enrolled_and_an_answer_leaves_one_atomic_pack() {
+        let f = fixture().await;
+        let before = f.ask("OFF のうちに出した問い").await;
+        enable(&f).await;
+        assert_eq!(f.count("decision_scope_enrollments"), 0, "既存の Open は登録しない");
+        let id = f.ask("どちらの案にしますか").await;
+        assert_eq!(f.count("decision_scope_enrollments"), 1);
+        // 同じ質問をもう一度出しても、既存の Open を再利用するので登録は増えない。
+        assert_eq!(f.ask("どちらの案にしますか").await, id);
+        assert_eq!(f.count("decision_scope_enrollments"), 1);
+
+        // 従来の回答の道は断る（提示版なし）。共有の deciding も入れず、何も確定しない。
+        let refused = answer(&f.h, &id, pick(1), "old").await;
+        let error = error(refused, ApiErrorKind::Conflict).await;
+        assert!(error.message.starts_with("decision_presentation_required"), "{error:?}");
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        assert_eq!(f.jsonl_lines(), 0);
+
+        let shown = presentation(&f, &id).await;
+        assert_eq!(shown.snapshot.options[1].key, "opt-1");
+        assert_ne!(shown.presentation_hash, "");
+        // 同じ内容なら同じ提示版。
+        assert_eq!(presentation(&f, &id).await.presentation_id, shown.presentation_id);
+
+        let done: AttentionItem = read(
+            explained(&f, &id, pick(1), &shown.presentation_id, None, "k1").await,
+        )
+        .await;
+        assert_eq!(done.status, AttentionStatus::Answered);
+        // 再送：同じ結果、パック・原因は増えない。dot への知らせも1回だけ。
+        let again: AttentionItem = read(
+            explained(&f, &id, pick(1), &shown.presentation_id, None, "k1").await,
+        )
+        .await;
+        assert_eq!(again.id, done.id);
+        assert_eq!(f.count("decision_explanation_packs"), 1);
+        assert_eq!(f.count("decision_closure_causes"), 1);
+        assert_eq!(f.count("decision_explanation_receipts"), 1);
+        // 正式パックがあるので、旧控え（JSONL）は書かない。
+        assert_eq!(f.jsonl_lines(), 0);
+
+        let explanation: DecisionExplanation =
+            read(f.h.get(&format!("/v2/attention/{}/explanation", id.0)).await).await;
+        assert_eq!(explanation.class, DecisionRecordClass::FormalPack);
+        let pack = explanation.pack.unwrap();
+        assert_eq!(pack.resolution.chosen_keys, vec!["opt-1".to_string()]);
+        assert_eq!(pack.resolution.operation, "approve");
+        assert_eq!(pack.snapshot.ask, "どちらの案にしますか");
+        // 判断後に表示が変わっても、パックだけで当時の内容を出せる（読み出しはライブを読まない）。
+        let export: serde_json::Value = read(f.h.get("/v2/export?decision_packs=true").await).await;
+        let packs = export["decision_explanation_packs"].as_array().unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0]["kind"], "decision_explanation");
+        assert_eq!(packs[0]["judgment_id"], id.0);
+
+        // ON にする前から Open だった質問は、タグなしの従来経路でそのまま閉じる。
+        let old: AttentionItem = read(answer(&f.h, &before, pick(0), "old-open").await).await;
+        assert_eq!(old.status, AttentionStatus::Answered);
+        assert_eq!(f.jsonl_lines(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dismiss_needs_a_reason_and_a_stale_presentation_is_refused() {
+        let f = fixture().await;
+        enable(&f).await;
+        let id = f.ask("見送りますか").await;
+        let shown = presentation(&f, &id).await;
+        let dismiss = || AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        // 理由なし・「その他」だけは確定しない。
+        let refused = explained(&f, &id, dismiss(), &shown.presentation_id, None, "k1").await;
+        error(refused, ApiErrorKind::Invalid).await;
+        let other = Some(DecisionReason {
+            code: DecisionReasonCode::Other,
+            text: None,
+        });
+        let refused = explained(&f, &id, dismiss(), &shown.presentation_id, other, "k2").await;
+        error(refused, ApiErrorKind::Invalid).await;
+        // 存在しない・現行でない提示版は、再表示を求めて断る。
+        let reason = Some(DecisionReason {
+            code: DecisionReasonCode::RiskTooHigh,
+            text: None,
+        });
+        let stale = explained(&f, &id, dismiss(), "pres-0000", reason.clone(), "k3").await;
+        error(stale, ApiErrorKind::Conflict).await;
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        let done: AttentionItem =
+            read(explained(&f, &id, dismiss(), &shown.presentation_id, reason, "k4").await).await;
+        assert_eq!(done.status, AttentionStatus::Dismissed);
+        let explanation: DecisionExplanation =
+            read(f.h.get(&format!("/v2/attention/{}/explanation", id.0)).await).await;
+        let pack = explanation.pack.unwrap();
+        assert_eq!(pack.resolution.operation, "dismiss");
+        assert_eq!(pack.resolution.reason.unwrap().code, DecisionReasonCode::RiskTooHigh);
+    }
+
+    #[tokio::test]
+    async fn secrets_in_the_reason_and_the_question_never_reach_the_store() {
+        let f = fixture().await;
+        enable(&f).await;
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD";
+        let id = f.ask(&format!("鍵 {secret} を使いますか")).await;
+        let shown = presentation(&f, &id).await;
+        assert!(!shown.snapshot.ask.contains(secret));
+        assert!(!shown.redaction.replacements.is_empty());
+        let reason = Some(DecisionReason {
+            code: DecisionReasonCode::Other,
+            text: Some(format!("{secret} が漏れた")),
+        });
+        let dismiss = AttentionAnswer::Dismiss(DismissAnswer { reason: None });
+        let _: AttentionItem = read(
+            explained(&f, &id, dismiss, &shown.presentation_id, reason, "k").await,
+        )
+        .await;
+        for table in [
+            "decision_presentations",
+            "decision_explanation_packs",
+        ] {
+            let body: String = f
+                .raw()
+                .query_row(&format!("SELECT group_concat(body) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert!(!body.contains(secret), "{table}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_question_is_closed_with_a_server_side_cause_and_no_pack() {
+        let f = fixture().await;
+        enable(&f).await;
+        let first = f.ask("最初の問い").await;
+        // 同じ dot が `replaces` で出し直すと、前の質問は置換で失効する（厳格範囲の閉鎖にタグが要る）。
+        let arguments = serde_json::json!({
+            "question": "出し直した問い", "options": ["A", "B"], "replaces": first.0,
+        });
+        let (is_error, text) = tool(&f.app, "project-p", "ask_user", arguments).await;
+        assert!(!is_error, "{text}");
+        let closed: ResolvedAttentionList = read(f.h.get("/v2/attention/resolved").await).await;
+        let old = closed.items.iter().find(|a| a.id == first).unwrap();
+        assert_eq!(old.resolution, Some(AttentionResolution::Superseded));
+        let cause: String = f
+            .raw()
+            .query_row(
+                "SELECT cause FROM decision_closure_causes WHERE judgment_id = ?1",
+                [&first.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cause, "superseded");
+        assert_eq!(f.count("decision_explanation_packs"), 0, "システム閉鎖にパックは作らない");
+        // 新しい問いは登録されている。
+        assert_eq!(f.count("decision_scope_enrollments"), 2);
+    }
+
+    #[tokio::test]
+    async fn turning_the_scope_off_stops_enforcement_without_stopping_decisions() {
+        let f = fixture().await;
+        let on = enable(&f).await;
+        let id = f.ask("OFF にする前の問い").await;
+        let off: DecisionScopeList =
+            read(f.put_scopes(vec![("ordinary_answer_attention", false, on.revision)]).await)
+                .await;
+        assert_eq!(off.items[0].state, DecisionScopeState::NotEnabled);
+        // OFF 後は、登録済みの Open も従来の道で閉じる（既存の判断は止まらない）。
+        let closed: AttentionItem = read(answer(&f.h, &id, pick(0), "k").await).await;
+        assert_eq!(closed.status, AttentionStatus::Answered);
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        // 古い revision での変更は 409。
+        let stale = f.put_scopes(vec![("ordinary_answer_attention", true, on.revision)]).await;
+        error(stale, ApiErrorKind::Conflict).await;
+    }
+}

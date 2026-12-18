@@ -642,8 +642,11 @@ impl Service {
                     events,
                     moves,
                     response: None,
+
+                    ..StoreWrite::default()
                 },
                 &records,
+                None,
             )?;
             self.publish(&inner, rev, count)?;
             track

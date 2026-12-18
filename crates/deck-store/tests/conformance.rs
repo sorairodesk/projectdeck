@@ -1636,6 +1636,8 @@ fn board_outbox_matches_and_drops_stale_results() {
                         mv(&three, &pr, Column::InProgress),
                     ],
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )
             .unwrap();
@@ -1685,6 +1687,8 @@ fn board_outbox_matches_and_drops_stale_results() {
                 events: vec![track_with("tr-other", &[127])],
                 moves: vec![mv(&two, &issue, Column::Idea)],
                 response: None,
+
+                ..StoreWrite::default()
             },
         );
         log.push(format!("{failed:?}"));

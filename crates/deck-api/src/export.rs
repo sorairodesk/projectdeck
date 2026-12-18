@@ -49,6 +49,9 @@ pub struct ExportQuery {
     /// 会話の本文も入れる。省くと入れない（大きくなるため）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conversations: bool,
+    /// 判断の説明パック（#246、`decision_explanation_packs`）も入れる。省くと入れない。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decision_packs: bool,
 }
 
 /// 書き出した判断の記録。
@@ -82,6 +85,11 @@ pub struct DeckExport {
     /// 会話の発言が全体の上限（[`EXPORT_MESSAGES_MAX`]）を超えて、書き出さなかった発言があれば `true`。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conversations_truncated: bool,
+    /// 判断の説明パック（`kind: decision_explanation`、[`ExportQuery::decision_packs`] のときだけ）。
+    /// 既存の `decisions` と `judgment_id` で結ぶ。照合に失敗したもの・出さないセッションの判断は入れない。
+    /// 既存の欄の意味は変えない（欄を足すだけなので `format` は上げない）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_explanation_packs: Vec<crate::ExportedDecisionPack>,
 }
 
 /// 書き出す会話。1つのセッションのやり取り。

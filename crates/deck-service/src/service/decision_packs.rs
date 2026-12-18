@@ -106,6 +106,16 @@ impl DecisionPacks {
         }
     }
 
+    /// 利用者・おやすみモードが答えている最中の判断待ちの、決めた人（閉鎖のタグの原因を決めるのに使う）。
+    pub(crate) fn deciding_by(&self, id: &AttentionId) -> Option<DecidedBy> {
+        self.deciding.get(id).copied()
+    }
+
+    /// 旧控え（JSONL）に書いた判断待ちか。
+    pub(crate) fn has_receipt(&self, id: &AttentionId) -> bool {
+        self.written.contains(id)
+    }
+
     /// 書いた控えの数（試験用）。
     #[cfg(test)]
     fn written(&self) -> usize {

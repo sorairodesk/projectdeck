@@ -1,0 +1,1122 @@
+//! 判断の説明パック（#246、設計書 v2.9 §3・§10）の保存の確かめ。
+//!
+//! 厳格範囲（明示 ON の区分に登録された通常の Open）の試験は、ビルド機能
+//! `decision_explanation_ordinary_enrollment` を付けたときだけ走る（既定の構成では、ON を断ることを確かめる）。
+//!
+//! ```text
+//! cargo test -p deck-store --test decision_explanation
+//! cargo test -p deck-store --test decision_explanation --features decision_explanation_ordinary_enrollment
+//! ```
+
+use deck_api::*;
+use deck_store::{
+    AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionExplanationStore,
+    DecisionPackCommit, DecisionScopeUpdate, DeckStore, EnrollmentIssuer, IdempotentResponse,
+    PackLookup, SqliteStore, StoreError, StoreLocation, StoreWrite,
+};
+use rusqlite::Connection;
+
+fn at(n: i64) -> Timestamp {
+    Timestamp::from_unix_secs(1_796_117_400 + n).unwrap()
+}
+
+struct Fixture {
+    store: SqliteStore,
+    dir: tempfile::TempDir,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let mut store = SqliteStore::open(location).unwrap();
+    store
+        .commit(
+            at(0),
+            vec![DeckEvent::ProjectUpdated(ProjectSummary {
+                active: true,
+                icon_version: None,
+                id: ProjectId("p".into()),
+                name: "企画".into(),
+                column: Column::InProgress,
+                priority: None,
+                tags: vec![],
+                kinds: vec![],
+                tone: None,
+                hue: None,
+                repos: vec![],
+                updated_at: None,
+            })],
+        )
+        .unwrap();
+    Fixture { store, dir }
+}
+
+impl Fixture {
+    fn raw(&self) -> Connection {
+        Connection::open(self.dir.path().join("deck.sqlite3")).unwrap()
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        self.raw()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    fn status(&self, id: &str) -> AttentionStatus {
+        self.store
+            .attention(&AttentionId(id.into()))
+            .unwrap()
+            .status
+    }
+}
+
+fn project() -> ProjectId {
+    ProjectId("p".into())
+}
+
+fn item(id: &str) -> AttentionItem {
+    AttentionItem {
+        id: AttentionId(id.into()),
+        kind: AttentionKind::Decision,
+        status: AttentionStatus::Open,
+        ask: "どれにするか".into(),
+        options: vec!["A".into(), "B".into()],
+        multi_select: false,
+        recommended: Some(0),
+        work: None,
+        session: None,
+        permission: None,
+        answer: None,
+        created_at: at(1),
+        resolved_at: None,
+        deadline: None,
+        on_timeout: TimeoutDefault::Hold,
+        premise: None,
+        replaces: None,
+        resolution: None,
+        risk: None,
+        by_policy: None,
+        reversal: None,
+        display: None,
+    }
+}
+
+fn aid(id: &str) -> AttentionId {
+    AttentionId(id.into())
+}
+
+fn choose(id: &str, index: u32) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id: aid(id),
+        status: AttentionStatus::Answered,
+        answer: Some(AttentionAnswer::Choice(ChoiceAnswer {
+            indexes: vec![index],
+            edits: None,
+        })),
+        resolved_at: at(10),
+        resolution: None,
+    })
+}
+
+fn dismiss(id: &str, reason: Option<&str>) -> DeckEvent {
+    DeckEvent::AttentionResolved(AttentionResolved {
+        id: aid(id),
+        status: AttentionStatus::Dismissed,
+        answer: Some(AttentionAnswer::Dismiss(DismissAnswer {
+            reason: reason.map(str::to_string),
+        })),
+        resolved_at: at(10),
+        resolution: None,
+    })
+}
+
+fn timeline() -> DeckEvent {
+    DeckEvent::TimelineAppended(TimelineEntry {
+        rev: Rev(0),
+        at: at(0),
+        kind: TimelineKind::SessionStarted,
+        summary: "後ろに足した出来事".into(),
+        work: None,
+        session: None,
+    })
+}
+
+fn enrolling(id: &str, generation: i64) -> StoreWrite {
+    StoreWrite {
+        events: vec![DeckEvent::AttentionOpened(item(id))],
+        attention_enrollments: vec![AttentionEnrollment {
+            event_index: 0,
+            judgment_id: aid(id),
+            issuer: EnrollmentIssuer::DotAsk,
+            project: project(),
+            scope: DecisionScope::OrdinaryAnswerAttention,
+            generation,
+        }],
+        ..StoreWrite::default()
+    }
+}
+
+fn presentation(id: &str, ask: &str) -> DecisionPresentation {
+    DecisionPresentation {
+        presentation_id: "ignored-by-store".into(),
+        judgment_id: aid(id),
+        project_id: project(),
+        scope: DecisionScope::OrdinaryAnswerAttention,
+        presented_at: at(99),
+        snapshot: DecisionSnapshot {
+            model_version: PRESENTATION_MODEL_VERSION,
+            ask: ask.into(),
+            options: vec![
+                PresentedOption {
+                    key: "opt-a".into(),
+                    label: "A".into(),
+                },
+                PresentedOption {
+                    key: "opt-b".into(),
+                    label: "B".into(),
+                },
+            ],
+            multi_select: false,
+            recommended_key: Some("opt-a".into()),
+            recommendation_basis: None,
+            risk: None,
+            reversibility: None,
+            deadline: None,
+            premise: None,
+            missing: vec![],
+        },
+        materials: vec![DecisionMaterial {
+            material_id: "m1".into(),
+            origin: "attention".into(),
+            kind: "premise".into(),
+            stable_id: id.into(),
+            version: None,
+            version_absent_reason: Some("版のない要約".into()),
+            fetched_at: None,
+            status: "not_fetched".into(),
+            excerpt: "前提の要約".into(),
+            // クライアント由来のダイジェストは採用しない。
+            excerpt_hash: "forged".into(),
+        }],
+        session_refs: vec![],
+        redaction: RedactionRecord {
+            ruleset_id: "deck-redact".into(),
+            ruleset_version: 1,
+            replacements: vec![],
+            missing: vec![],
+            truncated: vec![],
+        },
+        presentation_hash: "forged".into(),
+    }
+}
+
+fn tag(index: usize, id: &str, cause: ClosureCause) -> AttentionClosureTag {
+    AttentionClosureTag {
+        event_index: index,
+        judgment_id: aid(id),
+        cause,
+    }
+}
+
+fn answer_write(events: Vec<DeckEvent>, key: &str, tags: Vec<AttentionClosureTag>) -> StoreWrite {
+    StoreWrite {
+        events,
+        response: Some(IdempotentResponse {
+            key: IdempotencyKey(key.into()),
+            response: "{}".into(),
+        }),
+        attention_closures: tags,
+        ..StoreWrite::default()
+    }
+}
+
+fn commit(
+    id: &str,
+    presentation_id: &str,
+    op: &str,
+    revision: i64,
+    key: &str,
+) -> DecisionPackCommit {
+    DecisionPackCommit {
+        judgment_id: aid(id),
+        pack_id: format!("pack-{id}"),
+        presentation_id: presentation_id.into(),
+        expected_scope_revision: revision,
+        project: project(),
+        scope: DecisionScope::OrdinaryAnswerAttention,
+        principal_ref: Some("principal-1".into()),
+        operation: op.into(),
+        reason: None,
+        response_key: IdempotencyKey(key.into()),
+    }
+}
+
+// ---- どちらの構成でも成り立つこと ----
+
+#[test]
+fn v42_adds_only_the_first_release_tables() {
+    let f = fixture();
+    let raw = f.raw();
+    let tables: Vec<String> = raw
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'decision_%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut expected = vec![
+        "decision_closure_causes",
+        "decision_explanation_corrections",
+        "decision_explanation_packs",
+        "decision_explanation_receipts",
+        "decision_explanation_scopes",
+        "decision_presentations",
+        "decision_scope_enrollments",
+    ];
+    // 後続版の補助原因の表は、初版の移行に含めない。
+    let mut found: Vec<&str> = tables.iter().map(String::as_str).collect();
+    found.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+    assert!(!tables.iter().any(|t| t == "decision_aux_closure_causes"));
+    // 旧 writer を開かせない：読める最も古い版がこの移行の版（42）。
+    let floor: u32 = raw
+        .query_row("SELECT min_reader FROM deck_compat", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(floor, 42);
+    // 新規の設定は全部 OFF（行なし）。
+    assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
+}
+
+#[test]
+fn closures_outside_the_scope_stay_untouched_and_write_no_auxiliary_rows() {
+    let mut f = fixture();
+    f.store
+        .commit(at(1), vec![DeckEvent::AttentionOpened(item("a1"))])
+        .unwrap();
+    // 登録のない判断待ちは、タグなしで従来どおり閉じる。
+    f.store.commit(at(2), vec![choose("a1", 0)]).unwrap();
+    assert_eq!(f.status("a1"), AttentionStatus::Answered);
+    assert_eq!(f.count("decision_closure_causes"), 0);
+    assert_eq!(f.count("decision_explanation_packs"), 0);
+
+    // 区分外に誤って補助タグが来ても、除外して閉鎖を続ける（原因は保存しない）。
+    f.store
+        .commit(at(3), vec![DeckEvent::AttentionOpened(item("a2"))])
+        .unwrap();
+    f.store
+        .write(
+            at(4),
+            answer_write(
+                vec![choose("a2", 1)],
+                "k-aux",
+                vec![tag(0, "a2", ClosureCause::Overnight)],
+            ),
+        )
+        .unwrap();
+    assert_eq!(f.status("a2"), AttentionStatus::Answered);
+    assert_eq!(
+        f.count("decision_closure_causes"),
+        0,
+        "区分外閉鎖で補助書込みは0件"
+    );
+
+    // 区分外に Some のパックは付けられない。
+    f.store
+        .commit(at(5), vec![DeckEvent::AttentionOpened(item("a3"))])
+        .unwrap();
+    let refused = f.store.write_with_records(
+        at(6),
+        answer_write(
+            vec![choose("a3", 0)],
+            "k-pack",
+            vec![tag(0, "a3", ClosureCause::UserAnswer)],
+        ),
+        &[],
+        Some(commit("a3", "pres-x", "approve", 1, "k-pack")),
+    );
+    assert!(matches!(refused, Err(StoreError::Conflict(_))));
+    assert_eq!(f.status("a3"), AttentionStatus::Open);
+}
+
+#[test]
+fn a_tag_that_does_not_match_the_batch_is_dropped_outside_the_scope() {
+    let mut f = fixture();
+    f.store
+        .commit(at(1), vec![DeckEvent::AttentionOpened(item("a1"))])
+        .unwrap();
+    // 添字が別の出来事を指していても、区分外なら閉鎖は続ける。
+    f.store
+        .write(
+            at(2),
+            answer_write(
+                vec![timeline(), choose("a1", 0)],
+                "k",
+                vec![tag(0, "a1", ClosureCause::Overnight)],
+            ),
+        )
+        .unwrap();
+    assert_eq!(f.status("a1"), AttentionStatus::Answered);
+    assert_eq!(f.count("decision_closure_causes"), 0);
+}
+
+#[cfg(not(feature = "decision_explanation_ordinary_enrollment"))]
+mod without_the_build_feature {
+    use super::*;
+
+    #[test]
+    fn turning_a_scope_on_is_refused() {
+        let mut f = fixture();
+        let refused = f.store.set_decision_scopes(
+            &project(),
+            &[DecisionScopeUpdate {
+                scope: DecisionScope::OrdinaryAnswerAttention,
+                enabled: true,
+                expected_revision: 0,
+            }],
+            at(1),
+        );
+        assert!(
+            matches!(refused, Err(StoreError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
+        assert!(!deck_store::ENROLLMENT_BUILD);
+    }
+
+    #[test]
+    fn registering_an_open_is_refused_and_nothing_is_written() {
+        let mut f = fixture();
+        let refused = f.store.write(at(1), enrolling("a1", 1));
+        assert!(matches!(refused, Err(StoreError::Conflict(_))));
+        assert_eq!(f.count("decision_scope_enrollments"), 0);
+        // Open も残らない（登録と Open は同じトランザクション）。
+        assert!(f.store.attention(&aid("a1")).is_err());
+    }
+
+    #[test]
+    fn an_on_row_in_an_existing_database_does_not_start_enforcement() {
+        let mut f = fixture();
+        // 手でON行と登録を入れても、featureなしのビルドは強制しない。
+        f.store
+            .commit(at(1), vec![DeckEvent::AttentionOpened(item("a1"))])
+            .unwrap();
+        let raw = f.raw();
+        raw.execute(
+            "INSERT INTO decision_explanation_scopes VALUES ('p','ordinary_answer_attention',1,1,1,0)",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO decision_scope_enrollments VALUES ('a1','p','ordinary_answer_attention',1,'dot_ask',1,0)",
+            [],
+        )
+        .unwrap();
+        assert!(
+            !f.store
+                .decision_enrollment(&aid("a1"))
+                .unwrap()
+                .unwrap()
+                .strict
+        );
+        // タグなしでも閉じられる。
+        f.store.commit(at(2), vec![choose("a1", 0)]).unwrap();
+        assert_eq!(f.status("a1"), AttentionStatus::Answered);
+    }
+}
+
+// ---- 厳格範囲（有効化ビルド） ----
+
+#[cfg(feature = "decision_explanation_ordinary_enrollment")]
+mod strict {
+    use super::*;
+
+    fn enable(f: &mut Fixture, expected: i64) -> deck_store::DecisionScopeRow {
+        f.store
+            .set_decision_scopes(
+                &project(),
+                &[DecisionScopeUpdate {
+                    scope: DecisionScope::OrdinaryAnswerAttention,
+                    enabled: true,
+                    expected_revision: expected,
+                }],
+                at(1),
+            )
+            .unwrap()
+            .remove(0)
+    }
+
+    fn disable(f: &mut Fixture, expected: i64) {
+        f.store
+            .set_decision_scopes(
+                &project(),
+                &[DecisionScopeUpdate {
+                    scope: DecisionScope::OrdinaryAnswerAttention,
+                    enabled: false,
+                    expected_revision: expected,
+                }],
+                at(1),
+            )
+            .unwrap();
+    }
+
+    /// ON にして、登録つきの Open と提示版を作る。（設定の revision、提示版 ID）を返す。
+    fn ready(f: &mut Fixture, id: &str) -> (i64, String) {
+        let setting = enable(f, 0);
+        f.store
+            .write(at(2), enrolling(id, setting.generation))
+            .unwrap();
+        let saved = f
+            .store
+            .save_presentation(presentation(id, "どれにするか"), at(3))
+            .unwrap();
+        (setting.revision, saved.presentation_id)
+    }
+
+    fn answer_with_pack(
+        f: &mut Fixture,
+        id: &str,
+        pres: &str,
+        revision: i64,
+        key: &str,
+    ) -> Result<Rev, StoreError> {
+        // 閉鎖のあとに別の出来事を足して、バッチ末尾の rev と閉鎖 rev を別にする。
+        f.store.write_with_records(
+            at(10),
+            answer_write(
+                vec![choose(id, 1), timeline()],
+                key,
+                vec![tag(0, id, ClosureCause::UserAnswer)],
+            ),
+            &[],
+            Some(commit(id, pres, "approve", revision, key)),
+        )
+    }
+
+    #[test]
+    fn enabling_bumps_the_generation_and_checks_the_revision() {
+        let mut f = fixture();
+        let first = enable(&mut f, 0);
+        assert_eq!(
+            (first.revision, first.generation, first.enabled),
+            (1, 1, true)
+        );
+        // 古い revision は食い違い。
+        let stale = f.store.set_decision_scopes(
+            &project(),
+            &[DecisionScopeUpdate {
+                scope: DecisionScope::OrdinaryAnswerAttention,
+                enabled: false,
+                expected_revision: 0,
+            }],
+            at(2),
+        );
+        assert!(matches!(stale, Err(StoreError::Conflict(_))));
+        disable(&mut f, 1);
+        let rows = f.store.decision_scopes(&project()).unwrap();
+        assert_eq!(
+            (rows[0].revision, rows[0].generation, rows[0].enabled),
+            (2, 1, false)
+        );
+        // 再度 ON：世代が進む（revision とは別）。
+        let again = enable(&mut f, 2);
+        assert_eq!((again.revision, again.generation), (3, 2));
+    }
+
+    #[test]
+    fn a_human_answer_commits_the_event_the_pack_and_the_key_together() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        let returned = answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
+        assert_eq!(f.status("a1"), AttentionStatus::Answered);
+
+        let PackLookup::Verified(pack) = f.store.decision_pack(&aid("a1")).unwrap() else {
+            panic!("検証済みのパックがあるはず");
+        };
+        // イベント固有の rev を使い、バッチ末尾の rev は使わない。
+        let (_, closure_rev) = {
+            let raw = f.raw();
+            let rev: i64 = raw
+                .query_row(
+                    "SELECT closure_rev FROM decision_explanation_packs",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            ((), rev)
+        };
+        assert_eq!(pack.resolution.event_rev, closure_rev);
+        assert_eq!(
+            closure_rev,
+            returned.0 - 1,
+            "閉鎖は末尾の1つ前（後ろに足した出来事がある）"
+        );
+        assert_eq!(pack.resolution.chosen_keys, vec!["opt-b".to_string()]);
+        assert_eq!(pack.resolution.operation, "approve");
+        assert_eq!(
+            pack.resolution.principal_ref.as_deref(),
+            Some("principal-1")
+        );
+        assert_eq!(pack.snapshot.ask, "どれにするか");
+        assert_eq!(pack.integrity.hash_algorithm, "sha256");
+        // 材料の抜粋ハッシュはクライアントの値でなく store が算出する。
+        assert_ne!(pack.materials[0].excerpt_hash, "forged");
+        assert_eq!(
+            pack.materials[0].excerpt_hash,
+            deck_store::excerpt_hash("前提の要約")
+        );
+        // 原因・応答の対応・応答キーも同じ確定。
+        assert_eq!(
+            f.store.decision_closure_cause(closure_rev).unwrap(),
+            Some((aid("a1"), ClosureCause::UserAnswer))
+        );
+        assert!(
+            f.store
+                .decision_pack_matches(&aid("a1"), closure_rev)
+                .unwrap()
+        );
+        assert_eq!(f.count("decision_explanation_receipts"), 1);
+        assert!(
+            f.store
+                .idempotent_response(&IdempotencyKey("key-1".into()))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_dismiss_needs_a_meaningful_reason() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        let reason = |code, text: Option<&str>| DecisionReason {
+            code,
+            text: text.map(str::to_string),
+        };
+        let attempt = |f: &mut Fixture,
+                       reason: Option<DecisionReason>,
+                       event_reason: Option<&str>,
+                       key: &str| {
+            let mut c = commit("a1", &pres, "dismiss", revision, key);
+            c.reason = reason;
+            f.store.write_with_records(
+                at(10),
+                answer_write(
+                    vec![dismiss("a1", event_reason)],
+                    key,
+                    vec![tag(0, "a1", ClosureCause::UserDismiss)],
+                ),
+                &[],
+                Some(c),
+            )
+        };
+        // 理由なし・「その他」だけは確定しない。
+        assert!(attempt(&mut f, None, None, "k1").is_err());
+        let other = reason(DecisionReasonCode::Other, None);
+        assert!(attempt(&mut f, Some(other.clone()), Some(&other.summary()), "k2").is_err());
+        // 出来事の理由と、パックの理由が違えば断る。
+        let risk = reason(DecisionReasonCode::RiskTooHigh, None);
+        assert!(attempt(&mut f, Some(risk.clone()), Some("別の理由"), "k3").is_err());
+        assert_eq!(f.status("a1"), AttentionStatus::Open);
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        // 非開示の選択肢は意味のある理由として通る。
+        let hidden = reason(DecisionReasonCode::Undisclosed, None);
+        attempt(&mut f, Some(hidden.clone()), Some(&hidden.summary()), "k4").unwrap();
+        assert_eq!(f.status("a1"), AttentionStatus::Dismissed);
+        let PackLookup::Verified(pack) = f.store.decision_pack(&aid("a1")).unwrap() else {
+            panic!()
+        };
+        assert_eq!(pack.resolution.operation, "dismiss");
+        assert_eq!(pack.resolution.reason, Some(hidden));
+    }
+
+    #[test]
+    fn each_failure_leaves_nothing_behind() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        let rev_before = f.store.state().unwrap().rev;
+        let nothing_changed = |f: &Fixture| {
+            assert_eq!(f.status("a1"), AttentionStatus::Open);
+            assert_eq!(f.store.state().unwrap().rev, rev_before);
+            assert_eq!(f.count("decision_explanation_packs"), 0);
+            assert_eq!(f.count("decision_closure_causes"), 0);
+            assert_eq!(f.count("decision_explanation_receipts"), 0);
+            assert!(
+                f.store
+                    .idempotent_response(&IdempotencyKey("key".into()))
+                    .unwrap()
+                    .is_none()
+            );
+        };
+        let write = |tags: Vec<AttentionClosureTag>| {
+            answer_write(vec![choose("a1", 0), timeline()], "key", tags)
+        };
+
+        // タグなし／別の原因／人の原因なのにパックなし。
+        let c = || Some(commit("a1", &pres, "approve", revision, "key"));
+        assert!(
+            f.store
+                .write_with_records(at(10), write(vec![]), &[], c())
+                .is_err()
+        );
+        nothing_changed(&f);
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::Overnight)]),
+                    &[],
+                    c()
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::UserAnswer)]),
+                    &[],
+                    None
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        // 添字違い・判断ID違い・重複。
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(1, "a1", ClosureCause::UserAnswer)]),
+                    &[],
+                    c()
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "zz", ClosureCause::UserAnswer)]),
+                    &[],
+                    c()
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        let dup = vec![
+            tag(0, "a1", ClosureCause::UserAnswer),
+            tag(0, "a1", ClosureCause::UserAnswer),
+        ];
+        assert!(
+            f.store
+                .write_with_records(at(10), write(dup), &[], c())
+                .is_err()
+        );
+        nothing_changed(&f);
+        // 人の閉鎖の形ではない原因の偽装（期限切れ）。
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::JudgmentTimeout)]),
+                    &[],
+                    c()
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        // 応答キーの不一致・欠落。
+        let mut mismatch = commit("a1", &pres, "approve", revision, "other");
+        mismatch.pack_id = "p".into();
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::UserAnswer)]),
+                    &[],
+                    Some(mismatch)
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        let mut no_key = write(vec![tag(0, "a1", ClosureCause::UserAnswer)]);
+        no_key.response = None;
+        assert!(
+            f.store
+                .write_with_records(at(10), no_key, &[], c())
+                .is_err()
+        );
+        nothing_changed(&f);
+        // 設定の revision の競合、現行でない提示版、操作の不一致。
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::UserAnswer)]),
+                    &[],
+                    Some(commit("a1", &pres, "approve", revision + 7, "key"))
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::UserAnswer)]),
+                    &[],
+                    Some(commit("a1", "pres-unknown", "approve", revision, "key"))
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        assert!(
+            f.store
+                .write_with_records(
+                    at(10),
+                    write(vec![tag(0, "a1", ClosureCause::UserAnswer)]),
+                    &[],
+                    Some(commit("a1", &pres, "dismiss", revision, "key"))
+                )
+                .is_err()
+        );
+        nothing_changed(&f);
+        // 提示版にない案の添字。
+        let mut far = write(vec![tag(0, "a1", ClosureCause::UserAnswer)]);
+        far.events[0] = choose("a1", 5);
+        assert!(f.store.write_with_records(at(10), far, &[], c()).is_err());
+        nothing_changed(&f);
+    }
+
+    #[test]
+    fn an_insert_failure_after_the_events_rolls_everything_back() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        // パックの後の最後の INSERT（受領）を、トリガーで失敗させる。
+        f.raw()
+            .execute_batch(
+                "CREATE TRIGGER boom BEFORE INSERT ON decision_explanation_receipts
+                 WHEN NEW.response_key = 'key-boom'
+                 BEGIN SELECT RAISE(ABORT, 'injected failure'); END;",
+            )
+            .unwrap();
+        let rev_before = f.store.state().unwrap().rev;
+        let failed = answer_with_pack(&mut f, "a1", &pres, revision, "key-boom");
+        assert!(failed.is_err());
+        assert_eq!(f.status("a1"), AttentionStatus::Open, "判断は未確定のまま");
+        assert_eq!(f.store.state().unwrap().rev, rev_before);
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        assert_eq!(f.count("decision_closure_causes"), 0);
+        assert!(
+            f.store
+                .idempotent_response(&IdempotencyKey("key-boom".into()))
+                .unwrap()
+                .is_none()
+        );
+        // 失敗した鍵は消費されず、別の鍵（正常）で確定できる。
+        answer_with_pack(&mut f, "a1", &pres, revision, "key-ok").unwrap();
+        assert_eq!(f.status("a1"), AttentionStatus::Answered);
+    }
+
+    #[test]
+    fn a_second_resolution_and_a_second_pack_are_refused() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
+        // 閉鎖済みへの二重確定。
+        assert!(answer_with_pack(&mut f, "a1", &pres, revision, "key-2").is_err());
+        assert_eq!(f.count("decision_explanation_packs"), 1);
+        assert_eq!(f.count("decision_closure_causes"), 1);
+    }
+
+    #[test]
+    fn system_closures_need_their_cause_and_never_a_pack() {
+        let mut f = fixture();
+        let setting = enable(&mut f, 0);
+        for id in ["t1", "t2", "t3"] {
+            f.store
+                .write(at(2), enrolling(id, setting.generation))
+                .unwrap();
+        }
+        let expire = |id: &str| {
+            DeckEvent::AttentionResolved(AttentionResolved {
+                id: aid(id),
+                status: AttentionStatus::Dismissed,
+                answer: None,
+                resolved_at: at(11),
+                resolution: Some(AttentionResolution::Expired),
+            })
+        };
+        // タグなしの期限閉鎖は拒否（厳格範囲）。
+        assert!(
+            f.store
+                .write(
+                    at(11),
+                    StoreWrite {
+                        events: vec![expire("t1")],
+                        ..StoreWrite::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(f.status("t1"), AttentionStatus::Open);
+        // 期限の原因つきなら閉じ、原因が保存される。
+        f.store
+            .write(
+                at(11),
+                StoreWrite {
+                    events: vec![expire("t1")],
+                    attention_closures: vec![tag(0, "t1", ClosureCause::JudgmentTimeout)],
+                    ..StoreWrite::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(f.status("t1"), AttentionStatus::Dismissed);
+        assert_eq!(f.count("decision_closure_causes"), 1);
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        // 夜間の原因（回答の形）にパックを付けると拒否。
+        let refused = f.store.write_with_records(
+            at(12),
+            answer_write(
+                vec![choose("t2", 0)],
+                "kn",
+                vec![tag(0, "t2", ClosureCause::Overnight)],
+            ),
+            &[],
+            Some(commit("t2", "x", "approve", setting.revision, "kn")),
+        );
+        assert!(refused.is_err());
+        f.store
+            .write(
+                at(12),
+                answer_write(
+                    vec![choose("t2", 0)],
+                    "kn",
+                    vec![tag(0, "t2", ClosureCause::Overnight)],
+                ),
+            )
+            .unwrap();
+        assert_eq!(f.count("decision_explanation_packs"), 0);
+        // 置換の原因は、置換の形の閉鎖にだけ付く。
+        let wrong = f.store.write(
+            at(13),
+            StoreWrite {
+                events: vec![choose("t3", 0)],
+                attention_closures: vec![tag(0, "t3", ClosureCause::Superseded)],
+                ..StoreWrite::default()
+            },
+        );
+        assert!(wrong.is_err());
+    }
+
+    #[test]
+    fn old_and_off_and_other_generation_opens_close_without_tags() {
+        let mut f = fixture();
+        // ON にする前から Open だったもの。
+        f.store
+            .commit(at(1), vec![DeckEvent::AttentionOpened(item("old"))])
+            .unwrap();
+        let setting = enable(&mut f, 0);
+        f.store
+            .write(at(2), enrolling("strict", setting.generation))
+            .unwrap();
+        // 登録のない Open は、ON にしても対象化されない。
+        f.store.commit(at(3), vec![choose("old", 0)]).unwrap();
+        // OFF にすると、未確定の登録済み Open への強制は止まる。
+        disable(&mut f, setting.revision);
+        assert!(
+            !f.store
+                .decision_enrollment(&aid("strict"))
+                .unwrap()
+                .unwrap()
+                .strict
+        );
+        f.store.commit(at(4), vec![choose("strict", 0)]).unwrap();
+        // 再 ON：新しい世代。前の世代の登録は、登録し直さず、対象にならない。
+        f.store
+            .commit(at(5), vec![DeckEvent::AttentionOpened(item("gen1"))])
+            .unwrap();
+        let again = enable(&mut f, setting.revision + 1);
+        assert_eq!(again.generation, 2);
+        f.store
+            .write(at(6), enrolling("gen2", again.generation))
+            .unwrap();
+        assert!(
+            f.store
+                .decision_enrollment(&aid("gen2"))
+                .unwrap()
+                .unwrap()
+                .strict
+        );
+        // OFF 中に開いた Open（登録なし）は ON に戻しても登録されない。
+        assert!(f.store.decision_enrollment(&aid("gen1")).unwrap().is_none());
+        f.store.commit(at(7), vec![choose("gen1", 0)]).unwrap();
+    }
+
+    #[test]
+    fn enrollment_rules_are_checked_by_the_store() {
+        let mut f = fixture();
+        let setting = enable(&mut f, 0);
+        let g = setting.generation;
+        // 権限確認・by_policy は登録できない。
+        let mut perm = item("perm");
+        perm.kind = AttentionKind::Permission;
+        let mut write = enrolling("perm", g);
+        write.events = vec![DeckEvent::AttentionOpened(perm)];
+        assert!(f.store.write(at(2), write).is_err());
+        let mut policy = item("pol");
+        policy.by_policy = Some(true);
+        let mut write = enrolling("pol", g);
+        write.events = vec![DeckEvent::AttentionOpened(policy)];
+        assert!(f.store.write(at(2), write).is_err());
+        // 添字違い、世代違い、未知の企画。
+        let mut write = enrolling("a1", g);
+        write.attention_enrollments[0].event_index = 3;
+        assert!(f.store.write(at(2), write).is_err());
+        assert!(f.store.write(at(2), enrolling("a1", g + 1)).is_err());
+        let mut write = enrolling("a1", g);
+        write.attention_enrollments[0].project = ProjectId("nope".into());
+        assert!(f.store.write(at(2), write).is_err());
+        // どれも Open を残さない（登録と Open は片側だけ残らない）。
+        for id in ["perm", "pol", "a1"] {
+            assert!(f.store.attention(&aid(id)).is_err(), "{id}");
+        }
+        assert_eq!(f.count("decision_scope_enrollments"), 0);
+        // 正常な登録は1対1で、同じ判断の再登録は断る。
+        f.store.write(at(3), enrolling("a1", g)).unwrap();
+        assert_eq!(f.count("decision_scope_enrollments"), 1);
+        assert!(f.store.write(at(4), enrolling("a1", g)).is_err());
+    }
+
+    #[test]
+    fn presentations_are_versioned_and_verified() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        // 同じ内容は新しい版を作らない。
+        let same = f
+            .store
+            .save_presentation(presentation("a1", "どれにするか"), at(4))
+            .unwrap();
+        assert_eq!(same.presentation_id, pres);
+        // 内容が変われば別の版になり、前の版は現行でなくなる。
+        let changed = f
+            .store
+            .save_presentation(presentation("a1", "別の問い"), at(5))
+            .unwrap();
+        assert_ne!(changed.presentation_id, pres);
+        assert!(
+            f.store.presentation(&pres).unwrap().is_some(),
+            "前の版は残る"
+        );
+        // 現行でない版を見せた答えは断る（再表示が要る）。
+        assert!(answer_with_pack(&mut f, "a1", &pres, revision, "key-old").is_err());
+        answer_with_pack(&mut f, "a1", &changed.presentation_id, revision, "key-new").unwrap();
+        // 閉じた判断待ちに新しい提示版は作らない。
+        assert!(
+            f.store
+                .save_presentation(presentation("a1", "遅い"), at(6))
+                .is_err()
+        );
+        // ハッシュはストアが算出した値で、書き換えれば照合で見つかる。
+        let stored = f
+            .store
+            .presentation(&changed.presentation_id)
+            .unwrap()
+            .unwrap();
+        assert_ne!(stored.presentation_hash, "forged");
+        f.raw()
+            .execute(
+                "UPDATE decision_presentations SET body = replace(body, '別の問い', '改ざん')",
+                [],
+            )
+            .unwrap();
+        assert!(f.store.presentation(&changed.presentation_id).is_err());
+    }
+
+    #[test]
+    fn a_tampered_or_unknown_version_pack_is_unreproducible() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
+        assert!(matches!(
+            f.store.decision_pack(&aid("a1")).unwrap(),
+            PackLookup::Verified(_)
+        ));
+        // 本文の書き換え：ハッシュ不一致。
+        f.raw()
+            .execute("UPDATE decision_explanation_packs SET body = replace(body, '\"approve\"', '\"text\"')", [])
+            .unwrap();
+        assert!(matches!(
+            f.store.decision_pack(&aid("a1")).unwrap(),
+            PackLookup::Unreproducible(_)
+        ));
+        // 戻して、未知の版にする：本文は返さない。
+        f.raw()
+            .execute("UPDATE decision_explanation_packs SET body = replace(body, '\"text\"', '\"approve\"'), schema_version = 99", [])
+            .unwrap();
+        assert!(matches!(
+            f.store.decision_pack(&aid("a1")).unwrap(),
+            PackLookup::Unreproducible(_)
+        ));
+    }
+
+    #[test]
+    fn a_derived_closure_without_a_checked_tag_is_rolled_back() {
+        let mut f = fixture();
+        let (_, _) = ready(&mut f, "a1");
+        // 別のイベントの適用で、登録済みの Open を閉じてしまう異常を、トリガーで再現する。
+        f.raw()
+            .execute_batch(
+                "CREATE TRIGGER sneaky AFTER INSERT ON timeline BEGIN
+                     INSERT INTO attention_resolutions(rev, id, status, resolved_at, resolution)
+                         VALUES (NEW.rev, 'a1', 'dismissed', 0, NULL);
+                     UPDATE attention SET resolution_rev = NEW.rev WHERE id = 'a1';
+                 END;",
+            )
+            .unwrap();
+        let rev_before = f.store.state().unwrap().rev;
+        let refused = f.store.commit(at(8), vec![timeline()]);
+        assert!(
+            matches!(refused, Err(StoreError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert_eq!(f.status("a1"), AttentionStatus::Open);
+        assert_eq!(f.store.state().unwrap().rev, rev_before);
+    }
+
+    #[test]
+    fn corrections_are_appended_and_the_base_pack_is_untouched() {
+        let mut f = fixture();
+        let (revision, pres) = ready(&mut f, "a1");
+        answer_with_pack(&mut f, "a1", &pres, revision, "key-1").unwrap();
+        let PackLookup::Verified(pack) = f.store.decision_pack(&aid("a1")).unwrap() else {
+            panic!()
+        };
+        let correction = deck_store::DecisionCorrection {
+            correction_id: "c1".into(),
+            pack_id: pack.pack_id.clone(),
+            original_hash: pack.integrity.content_hash.clone(),
+            corrected_by: "principal-2".into(),
+            reason: "誤記".into(),
+            content: "補足".into(),
+        };
+        f.store
+            .append_decision_correction(&correction, at(20))
+            .unwrap();
+        let mut wrong = correction.clone();
+        wrong.correction_id = "c2".into();
+        wrong.original_hash = "0".repeat(64);
+        assert!(f.store.append_decision_correction(&wrong, at(21)).is_err());
+        assert_eq!(f.count("decision_explanation_corrections"), 1);
+        assert_eq!(
+            f.store.decision_pack(&aid("a1")).unwrap(),
+            PackLookup::Verified(pack)
+        );
+    }
+}

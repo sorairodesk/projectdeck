@@ -97,6 +97,18 @@ pub use merge_queue::{
 };
 mod harness;
 pub use harness::apply_work_harness;
+mod decision_explanation;
+/// このビルドが #246 の有効化ビルド機能を付けているか。deck-store の値と違うビルド（別の crate が
+/// deck-store の feature だけを有効にした構成）はコンパイルを断る。
+pub const DECISION_EXPLANATION_BUILD: bool =
+    cfg!(feature = "decision_explanation_ordinary_enrollment");
+const _: () = assert!(
+    DECISION_EXPLANATION_BUILD == deck_store::ENROLLMENT_BUILD,
+    "decision_explanation_ordinary_enrollment は deck-service と deck-store で同じにする（feature の統合で片側だけ有効になっている）"
+);
+pub use decision_explanation::{
+    PRESENTATION_REQUIRED, SCOPE_NOT_SUPPORTED, SCOPE_ROUTE_CONFLICT, is_unprocessable,
+};
 mod decision_packs;
 mod lane_lock;
 mod lane_plan;
@@ -1116,12 +1128,24 @@ impl Service {
         at: Timestamp,
         events: Vec<DeckEvent>,
     ) -> Result<(), StoreError> {
+        self.record_all_enrolling(inner, at, events, None)
+    }
+
+    /// [`Service::record_all`] に、新規 Open の登録（#246、`dot_ask` の新規質問だけ）を添えたもの。
+    pub(crate) fn record_all_enrolling(
+        &self,
+        inner: &mut Inner,
+        at: Timestamp,
+        events: Vec<DeckEvent>,
+        enroll: Option<&decision_explanation::EnrollRequest>,
+    ) -> Result<(), StoreError> {
         if events.is_empty() {
             return Ok(());
         }
         let batch = batch(inner, at, events)?;
         let count = batch.len();
-        let rev = inner.store.commit(at, batch)?;
+        let write = self.decision_write(inner, batch, enroll, None)?;
+        let rev = inner.store.write(at, write)?;
         self.publish(inner, rev, count)
     }
 
@@ -1148,11 +1172,22 @@ impl Service {
             let closed: Vec<(AttentionItem, i64)> = events
                 .iter()
                 .filter_map(|envelope| match &envelope.event {
-                    DeckEvent::AttentionResolved(resolved) => inner
-                        .store
-                        .attention(&resolved.id)
-                        .ok()
-                        .map(|item| (item, envelope.rev.0)),
+                    DeckEvent::AttentionResolved(resolved) => {
+                        // 同じ判断IDと閉鎖 rev の正式パックがあれば、旧控え（JSONL）は書かない（#246）。
+                        // フラグだけでは抑止せず、確定済みのパックと rev の一致を読んで確かめる。
+                        if inner
+                            .store
+                            .decision_pack_matches(&resolved.id, envelope.rev.0)
+                            .unwrap_or(false)
+                        {
+                            return None;
+                        }
+                        inner
+                            .store
+                            .attention(&resolved.id)
+                            .ok()
+                            .map(|item| (item, envelope.rev.0))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -1402,6 +1437,8 @@ impl Service {
                     events,
                     moves,
                     response: None,
+
+                    ..StoreWrite::default()
                 },
             )?;
             self.publish(&inner, rev, count)?;
@@ -1565,10 +1602,17 @@ impl Service {
         let mut inner = lock(&self.inner);
         let batch = batch(&inner, now, events)?;
         let count = batch.len();
-        match inner
-            .store
-            .commit_with_response(now, batch, key.clone(), stored)
-        {
+        // 厳格範囲（#246）の Open を閉じる期限・置換・夜間には、サーバー側の発行元として原因を付ける。
+        let write = self.decision_write(
+            &inner,
+            batch,
+            None,
+            Some(deck_store::IdempotentResponse {
+                key: key.clone(),
+                response: stored,
+            }),
+        )?;
+        match inner.store.write(now, write) {
             Ok(rev) => self.publish(&inner, rev, count)?,
             Err(error) if count > 0 => return Err(error.into()),
             // 子プロセスへの操作は済んでいるので、鍵を記録できなくても結果は返す。

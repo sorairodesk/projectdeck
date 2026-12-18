@@ -16,7 +16,7 @@ pub(crate) const APPLICATION_ID: i64 = 0x4445_4b32; // "DEK2"
 pub(crate) const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41,
+    V41, V42,
 ];
 
 pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u32);
@@ -28,7 +28,7 @@ pub(crate) const SUPPORTED: SchemaVersion = SchemaVersion(MIGRATIONS.len() as u3
 /// 既定値のない NOT NULL の列を足す、行を書き換えるなど）を足すときだけ、この値をその移行の版に上げる。
 /// 上げた版へ切り替えたあとに戻すには、移行の前に取った写し（`backups/deck-v<n>-*.sqlite3`）から
 /// 復元する。決まりの全体は `docs/data-compat.md`。
-pub(crate) const MIN_READER: u32 = 22;
+pub(crate) const MIN_READER: u32 = 42;
 
 /// 読める最も古い版を書いておく表。移行（`user_version`）とは別に持ち、版を進めない。
 /// この表を知らない版は、この表を読まずに無視する。
@@ -916,6 +916,90 @@ CREATE TABLE project_attention_limits (
 const V41: &str = "
 ALTER TABLE session_launches ADD COLUMN claude_account TEXT;
 ALTER TABLE session_launches ADD COLUMN claude_default_login INTEGER;
+";
+
+/// #246: 判断の説明パック。表を足すだけだが、確定を片側だけ行う旧版の writer を除くため、`MIN_READER` を
+/// この版に上げる（移行済みの保存先を、この契約を知らない旧 writer には開かせない）。既存の行と
+/// 旧控え（JSONL）は移さず、設定は全部 OFF（行なし）で始まる。後続版の補助原因の表はここに含めない。
+const V42: &str = "
+CREATE TABLE decision_presentations (
+    presentation_id TEXT PRIMARY KEY,
+    judgment_id TEXT NOT NULL,
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    model_version INTEGER NOT NULL,
+    canonical_version INTEGER NOT NULL,
+    presentation_hash TEXT NOT NULL,
+    body TEXT NOT NULL,
+    is_current INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
+    UNIQUE (judgment_id, seq)
+);
+CREATE UNIQUE INDEX decision_presentations_current ON decision_presentations(judgment_id)
+    WHERE is_current = 1;
+CREATE INDEX decision_presentations_by_project ON decision_presentations(project, created_at);
+
+CREATE TABLE decision_explanation_packs (
+    pack_id TEXT PRIMARY KEY,
+    judgment_id TEXT NOT NULL UNIQUE,
+    closure_rev INTEGER NOT NULL UNIQUE,
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    presentation_id TEXT NOT NULL REFERENCES decision_presentations(presentation_id),
+    schema_version INTEGER NOT NULL,
+    canonical_version INTEGER NOT NULL,
+    content_hash TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX decision_explanation_packs_by_project ON decision_explanation_packs(project, created_at);
+
+CREATE TABLE decision_explanation_corrections (
+    correction_id TEXT PRIMARY KEY,
+    pack_id TEXT NOT NULL REFERENCES decision_explanation_packs(pack_id),
+    original_hash TEXT NOT NULL,
+    corrected_at INTEGER NOT NULL,
+    corrected_by TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX decision_explanation_corrections_by_pack ON decision_explanation_corrections(pack_id);
+
+CREATE TABLE decision_explanation_scopes (
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    revision INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (project, scope)
+);
+
+CREATE TABLE decision_scope_enrollments (
+    judgment_id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    issuer TEXT NOT NULL,
+    open_rev INTEGER NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE decision_explanation_receipts (
+    response_key TEXT PRIMARY KEY,
+    principal_ref TEXT,
+    judgment_id TEXT NOT NULL UNIQUE,
+    pack_id TEXT NOT NULL REFERENCES decision_explanation_packs(pack_id),
+    closure_rev INTEGER NOT NULL
+);
+
+CREATE TABLE decision_closure_causes (
+    closure_rev INTEGER PRIMARY KEY,
+    judgment_id TEXT NOT NULL UNIQUE,
+    route_class TEXT NOT NULL,
+    cause TEXT NOT NULL
+);
 ";
 
 /// 保存先のファイルが何かを、書き込まずに調べた結果。

@@ -43,6 +43,7 @@ use crate::{Intervals, Service, Subscription, view, web};
 mod attention;
 mod auth;
 mod calibration_stats;
+mod decision_explanation;
 mod devices;
 mod dot;
 mod export;
@@ -174,6 +175,7 @@ pub fn router_with_web(service: Arc<Service>, web_dir: Option<PathBuf>) -> Route
         .merge(search_log::routes())
         .merge(measurement::routes())
         .merge(export::routes())
+        .merge(decision_explanation::routes())
         .merge(mcp_usage_routes())
         .merge(mcp_scopes::routes())
         .merge(attention_stats_routes())

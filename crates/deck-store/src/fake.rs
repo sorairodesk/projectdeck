@@ -702,9 +702,11 @@ impl HarnessStore for MemoryStore {
     }
 }
 
+impl crate::DecisionExplanationStore for MemoryStore {}
+
 impl DeckStore for MemoryStore {
     fn write(&mut self, at: Timestamp, write: StoreWrite) -> Result<Rev, StoreError> {
-        self.write_with_records(at, write, &[])
+        self.write_with_records(at, write, &[], None)
     }
 
     fn write_with_records(
@@ -712,7 +714,17 @@ impl DeckStore for MemoryStore {
         at: Timestamp,
         write: StoreWrite,
         records: &[TrackRecord],
+        decision_pack: Option<crate::DecisionPackCommit>,
     ) -> Result<Rev, StoreError> {
+        // 判断の説明パック（#246）は SQLite だけが対応する。未対応の保存先での正式確定・タグ・登録は断る。
+        if decision_pack.is_some()
+            || !write.attention_closures.is_empty()
+            || !write.attention_enrollments.is_empty()
+        {
+            return Err(StoreError::Conflict(
+                "この保存先は判断の説明パックに対応していない".into(),
+            ));
+        }
         if let Some(IdempotentResponse { key, .. }) = &write.response
             && self.responses.contains_key(key)
         {

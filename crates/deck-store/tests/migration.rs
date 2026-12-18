@@ -112,8 +112,8 @@ fn v8_reports_are_migrated_to_v9_threads() {
     let store = SqliteStore::open(location).unwrap();
     assert_eq!(
         store.schema_version().unwrap(),
-        SchemaVersion(41),
-        "user_version が 41 になる"
+        SchemaVersion(42),
+        "user_version が 42 になる"
     );
 
     let state = store.state().unwrap();
@@ -707,6 +707,7 @@ fn v38_to_v39_reads_old_tracks_as_imported_and_keeps_new_records() {
                     adoption: adoption.clone(),
                 },
             ],
+            None,
         )
         .unwrap();
     let made = store.track_provenance(&todo.id).unwrap();
@@ -745,6 +746,7 @@ fn v38_to_v39_reads_old_tracks_as_imported_and_keeps_new_records() {
                 approval: None,
             },
         }],
+        None,
     );
     assert!(refused.is_err());
     assert_eq!(store.track_provenance(&todo.id).unwrap(), made);

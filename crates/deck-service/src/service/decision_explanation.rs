@@ -1,0 +1,752 @@
+//! 判断の説明パック（#246、設計書 v2.9）の、サービス側の入口。
+//!
+//! - 設定：区分の有効化は許可リスト（初版は `ordinary_answer_attention` だけ）とビルド機能を確かめる。
+//! - 提示：登録済みの判断待ちから、伏字済みの提示版を組み立てて deck-store に保存する。
+//! - 確定：`explained_answer` が、提示版・選択・理由を現在の判断と照合し、閉鎖・パック・応答キーを
+//!   deck-store の1つのトランザクション（[`deck_store::DeckStore::write_with_records`]）で確定する。
+//!   `deciding`（共有メモリの帰属印）と `once()`（コールバックが子プロセス操作を先行できる）は使わない。
+//! - 閉鎖のタグ：厳格範囲の Open を閉じる出来事（期限・置換・夜間）に、サーバー側の発行元として原因を付ける。
+//! - 読み出し：パックの照合は deck-store、ここは権限の確認と現在の伏字方針の投影だけ。
+
+use deck_api::*;
+use deck_store::{
+    AttentionClosureTag, AttentionEnrollment, ClosureCause, DecisionEnrollment, DecisionPackCommit,
+    DecisionScopeUpdate, ENROLLMENT_BUILD, EnrollmentIssuer, PackLookup, StoreError, StoreWrite,
+};
+
+use super::decision_packs::DecidedBy;
+use super::{Inner, Service, api_error, conflict, invalid, lock, merge_queue, not_found};
+use crate::redact;
+
+/// 許可リスト外・未対応ビルドの有効化を断る印（HTTP では 422）。
+pub const SCOPE_NOT_SUPPORTED: &str = "decision_scope_not_supported";
+/// 厳格な登録済みの判断待ちが、専用の回答経路に入ろうとした印（HTTP では 409）。
+pub const SCOPE_ROUTE_CONFLICT: &str = "decision_scope_route_conflict";
+/// 提示版IDのない（旧クライアントの）回答を断る印（HTTP では 409）。
+pub const PRESENTATION_REQUIRED: &str = "decision_presentation_required";
+
+/// 伏字のルールセット（`redact.rs`）の名前と版。ルールを変えるときは版を上げる。
+const RULESET_ID: &str = "deck-redact";
+const RULESET_VERSION: u32 = 1;
+
+/// 422 で返すべき失敗か。
+pub fn is_unprocessable(error: &ApiError) -> bool {
+    error.kind == ApiErrorKind::Invalid && error.message.starts_with(SCOPE_NOT_SUPPORTED)
+}
+
+fn unsupported(message: impl std::fmt::Display) -> ApiError {
+    api_error(
+        ApiErrorKind::Invalid,
+        format!("{SCOPE_NOT_SUPPORTED}: {message}"),
+    )
+}
+
+/// 新規 Open の登録の依頼（`dot_ask` が渡す）。
+pub(crate) struct EnrollRequest {
+    pub id: AttentionId,
+    pub project: ProjectId,
+}
+
+fn setting(row: &deck_store::DecisionScopeRow) -> DecisionScopeSetting {
+    DecisionScopeSetting {
+        project: row.project.clone(),
+        scope: row.scope,
+        enabled: row.enabled,
+        revision: row.revision,
+        generation: row.generation,
+        state: match (row.enabled, ENROLLMENT_BUILD) {
+            (true, true) => DecisionScopeState::Enabled,
+            (true, false) => DecisionScopeState::BuildUnavailable,
+            (false, _) => DecisionScopeState::NotEnabled,
+        },
+    }
+}
+
+fn operation_of(answer: &AttentionAnswer) -> Option<&'static str> {
+    match answer {
+        AttentionAnswer::Choice(_) => Some("approve"),
+        AttentionAnswer::Text(_) => Some("text"),
+        AttentionAnswer::Dismiss(_) => Some("dismiss"),
+        AttentionAnswer::Allow(_) | AttentionAnswer::Deny(_) => None,
+    }
+}
+
+impl Service {
+    // ---- 設定 ----
+
+    /// 企画の区分の設定。まだ設定のない区分も、OFF として並べる。
+    pub fn decision_scopes(&self, project: &ProjectId) -> Result<DecisionScopeList, ApiError> {
+        let inner = lock(&self.inner);
+        self.check_project(&inner, project)?;
+        let rows = inner.store.decision_scopes(project)?;
+        let mut items: Vec<DecisionScopeSetting> = rows.iter().map(setting).collect();
+        for scope in [DecisionScope::OrdinaryAnswerAttention] {
+            if !items.iter().any(|s| s.scope == scope) {
+                items.push(DecisionScopeSetting {
+                    project: project.clone(),
+                    scope,
+                    enabled: false,
+                    revision: 0,
+                    generation: 0,
+                    state: DecisionScopeState::NotEnabled,
+                });
+            }
+        }
+        Ok(DecisionScopeList { items })
+    }
+
+    /// 区分を有効化・無効化する。許可リスト外・未知の区分が1つでもあれば、変更全体を断る。
+    pub fn set_decision_scopes(
+        &self,
+        project: &ProjectId,
+        request: SetDecisionScopeRequest,
+    ) -> Result<DecisionScopeList, ApiError> {
+        if request.changes.is_empty() {
+            return Err(invalid("changes が空"));
+        }
+        let mut updates = Vec::new();
+        for change in &request.changes {
+            let Some(scope) = DecisionScope::parse(&change.scope) else {
+                return Err(unsupported(format!(
+                    "区分 {:?} は初版で有効化できない（許可は {} だけ）",
+                    change.scope, SCOPE_ORDINARY_ANSWER
+                )));
+            };
+            if change.enabled && !ENROLLMENT_BUILD {
+                return Err(unsupported(
+                    "このビルドは判断の説明パックの有効化に対応していない",
+                ));
+            }
+            updates.push(DecisionScopeUpdate {
+                scope,
+                enabled: change.enabled,
+                expected_revision: change.expected_revision,
+            });
+        }
+        {
+            let mut inner = lock(&self.inner);
+            self.check_project(&inner, project)?;
+            inner
+                .store
+                .set_decision_scopes(project, &updates, self.clock.now())?;
+        }
+        self.decision_scopes(project)
+    }
+
+    fn check_project(&self, inner: &Inner, project: &ProjectId) -> Result<(), ApiError> {
+        if inner
+            .store
+            .state()?
+            .projects
+            .iter()
+            .any(|p| &p.id == project)
+        {
+            Ok(())
+        } else {
+            Err(not_found(format!("企画 {}", project.0)))
+        }
+    }
+
+    /// 厳格範囲の登録（今 ON・同じ世代・対応ビルド）。範囲外なら `None`。
+    pub(crate) fn strict_enrollment(
+        &self,
+        inner: &Inner,
+        id: &AttentionId,
+    ) -> Result<Option<DecisionEnrollment>, ApiError> {
+        Ok(inner
+            .store
+            .decision_enrollment(id)?
+            .filter(|enrollment| enrollment.strict))
+    }
+
+    /// 従来の回答の入口（`answer_attention`）で、厳格範囲の Open を検査する。認可の後、`deciding` を入れる
+    /// 前に呼ぶ。専用経路に入るものは 409、通常の回答経路でも提示版のない回答は断る。
+    pub(super) fn guard_strict_route(&self, id: &AttentionId) -> Result<(), ApiError> {
+        let inner = lock(&self.inner);
+        let Some(_) = self.strict_enrollment(&inner, id)? else {
+            return Ok(());
+        };
+        let item = inner.store.attention(id)?;
+        if item.status != AttentionStatus::Open {
+            // 閉じたものの再送などは、従来の応答（もう閉じている）に任せる。
+            return Ok(());
+        }
+        if merge_queue::is_promote(id)
+            || super::is_dot_write(id)
+            || item.kind == AttentionKind::Permission
+        {
+            return Err(conflict(format!(
+                "{SCOPE_ROUTE_CONFLICT}: 登録済みの判断待ちが専用の回答経路に入ろうとした。再表示して通常の経路で答える"
+            )));
+        }
+        Err(conflict(format!(
+            "{PRESENTATION_REQUIRED}: この判断待ちは正式パックの対象。提示版（presentation）を見せて explained-answer で答える（対応クライアントで再確認）"
+        )))
+    }
+
+    // ---- 提示 ----
+
+    /// 判断待ちの提示版（伏字済み）を保存して返す。同じ内容なら同じ版、内容が変われば別の版。
+    pub fn decision_presentation(
+        &self,
+        id: &AttentionId,
+    ) -> Result<DecisionPresentation, ApiError> {
+        let mut inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        let item = inner.store.attention(id)?;
+        if item.session.as_ref().is_some_and(|s| hidden.contains(s)) {
+            return Err(not_found(format!("判断待ち {id}")));
+        }
+        let Some(enrollment) = self.strict_enrollment(&inner, id)? else {
+            return Err(conflict("この判断待ちは正式パックの対象ではない"));
+        };
+        if item.status != AttentionStatus::Open {
+            return Err(conflict("この判断待ちはもう閉じている"));
+        }
+        let draft = build_presentation(&item, &enrollment);
+        let now = self.clock.now();
+        Ok(inner.store.save_presentation(draft, now)?)
+    }
+
+    // ---- 確定 ----
+
+    /// 正式パックの対象の判断待ちに、提示版つきで答える。対象外なら従来の回答と同じ。
+    pub fn explained_answer(
+        &self,
+        id: &AttentionId,
+        request: ExplainedAnswerRequest,
+        principal: Option<String>,
+    ) -> Result<AttentionItem, ApiError> {
+        let ExplainedAnswerRequest {
+            answer: plain,
+            presentation_id,
+            reason,
+        } = request;
+        let enrollment = {
+            let inner = lock(&self.inner);
+            self.strict_enrollment(&inner, id)?
+        };
+        let Some(enrollment) = enrollment else {
+            return self.answer_attention(id, plain);
+        };
+        let print = Self::fingerprint(
+            AttentionRoute::AnswerAttention,
+            &id.0,
+            &(&plain, &presentation_id, &reason, &principal),
+        );
+        let mut runtime = lock(&self.runtime);
+        if let Some(mut item) =
+            Self::replay::<AttentionItem>(&lock(&self.inner), &plain.idempotency_key, &print)?
+        {
+            crate::attention::decorate(&mut item);
+            return Ok(item);
+        }
+        let item = {
+            let mut inner = lock(&self.inner);
+            let mut item = inner.store.attention(id)?;
+            if item.status != AttentionStatus::Open {
+                return Err(conflict("この判断待ちはもう閉じている"));
+            }
+            if merge_queue::is_promote(id)
+                || super::is_dot_write(id)
+                || item.kind == AttentionKind::Permission
+            {
+                return Err(conflict(format!(
+                    "{SCOPE_ROUTE_CONFLICT}: 専用の回答経路に入る判断待ちは正式パックにできない"
+                )));
+            }
+            let Some(operation) = operation_of(&plain.answer) else {
+                return Err(invalid("通常の判断待ちには allow・deny で答えられない"));
+            };
+            super::check_answer(&item, &plain.answer)?;
+            // 理由は人の却下・見送りに必須。伏字をかけてから使う（理由の原文を保存しない）。
+            let reason = reason.map(redact_reason);
+            let answer = match plain.answer.clone() {
+                AttentionAnswer::Dismiss(_) => {
+                    let Some(reason) = reason.as_ref().filter(|r| r.is_meaningful()) else {
+                        return Err(invalid(
+                            "却下・見送りには理由が要る（reason に、根拠不足・リスク過大・優先度不足・\
+                             理由は非開示のどれか、または「その他」と短い説明を付けて出し直す）",
+                        ));
+                    };
+                    AttentionAnswer::Dismiss(DismissAnswer {
+                        reason: Some(reason.summary()),
+                    })
+                }
+                other => other,
+            };
+            let now = self.clock.now();
+            item.status = match answer {
+                AttentionAnswer::Dismiss(_) => AttentionStatus::Dismissed,
+                _ => AttentionStatus::Answered,
+            };
+            item.answer = Some(answer.clone());
+            item.resolved_at = Some(now);
+            item.resolution = None;
+            let event = DeckEvent::AttentionResolved(AttentionResolved {
+                id: id.clone(),
+                status: item.status,
+                answer: Some(answer),
+                resolved_at: now,
+                resolution: None,
+            });
+            let batch = super::batch(&inner, now, vec![event])?;
+            let count = batch.len();
+            let index = batch
+                .iter()
+                .position(|e| matches!(e, DeckEvent::AttentionResolved(_)))
+                .ok_or_else(|| super::internal("閉鎖の出来事がバッチにない"))?;
+            let cause = if operation == "dismiss" {
+                ClosureCause::UserDismiss
+            } else {
+                ClosureCause::UserAnswer
+            };
+            let revision = inner
+                .store
+                .decision_scopes(&enrollment.project)?
+                .into_iter()
+                .find(|row| row.scope == enrollment.scope)
+                .map_or(0, |row| row.revision);
+            let key = plain.idempotency_key.clone();
+            let stored = Self::remembered(print, &item).map_err(super::internal)?;
+            let commit = DecisionPackCommit {
+                judgment_id: id.clone(),
+                pack_id: format!("pk-{}", &deck_store::sha256_hex(id.0.as_bytes())[..16]),
+                presentation_id,
+                expected_scope_revision: revision,
+                project: enrollment.project.clone(),
+                scope: enrollment.scope,
+                principal_ref: principal,
+                operation: operation.to_string(),
+                reason,
+                response_key: key.clone(),
+            };
+            let write = StoreWrite {
+                events: batch,
+                response: Some(deck_store::IdempotentResponse {
+                    key,
+                    response: stored,
+                }),
+                attention_closures: vec![AttentionClosureTag {
+                    event_index: index,
+                    judgment_id: id.clone(),
+                    cause,
+                }],
+                ..StoreWrite::default()
+            };
+            // ここまで、共有メモリ・runtime・待機者・外部には何も触れていない。
+            let rev = inner
+                .store
+                .write_with_records(now, write, &[], Some(commit))
+                .map_err(|error| match error {
+                    StoreError::Conflict(message) => conflict(message),
+                    other => other.into(),
+                })?;
+            // コミット後。publish の失敗は保存済みの結果を返す（再送で再発行しない）。
+            if let Err(error) = self.publish(&inner, rev, count) {
+                eprintln!("deck-service: 確定後の配信に失敗した（保存済み）: {error}");
+            }
+            item
+        };
+        // 頼んだ dot へ答えを送る（コミット済みの結果から、1回だけ）。
+        self.deliver_dot_answer(runtime.as_mut(), &item);
+        let mut item = item;
+        crate::attention::decorate(&mut item);
+        Ok(item)
+    }
+
+    // ---- 厳格範囲の閉鎖のタグと登録 ----
+
+    /// 最終バッチから、書込みを組み立てる。厳格範囲の Open を閉じる出来事に、サーバー側の発行元として
+    /// 原因を付ける（期限・置換・夜間）。`enroll` があれば、新規 Open の登録を添える。人の回答は
+    /// [`Service::explained_answer`] が自分で付けるので、ここでは付けない（付かなければ store が断る）。
+    pub(crate) fn decision_write(
+        &self,
+        inner: &Inner,
+        events: Vec<DeckEvent>,
+        enroll: Option<&EnrollRequest>,
+        response: Option<deck_store::IdempotentResponse>,
+    ) -> Result<StoreWrite, StoreError> {
+        let mut closures = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            let DeckEvent::AttentionResolved(resolved) = event else {
+                continue;
+            };
+            let strict = inner
+                .store
+                .decision_enrollment(&resolved.id)?
+                .is_some_and(|e| e.strict);
+            if !strict {
+                continue;
+            }
+            let cause = match resolved.resolution {
+                Some(AttentionResolution::Expired) => Some(ClosureCause::JudgmentTimeout),
+                Some(AttentionResolution::Superseded) => Some(ClosureCause::Superseded),
+                None => (lock(&self.decision_packs).deciding_by(&resolved.id)
+                    == Some(DecidedBy::Overnight))
+                .then_some(ClosureCause::Overnight),
+            };
+            if let Some(cause) = cause {
+                closures.push(AttentionClosureTag {
+                    event_index: index,
+                    judgment_id: resolved.id.clone(),
+                    cause,
+                });
+            }
+        }
+        let mut enrollments = Vec::new();
+        if let Some(request) = enroll
+            && let Some(index) = events.iter().position(
+                |e| matches!(e, DeckEvent::AttentionOpened(item) if item.id == request.id),
+            )
+            && let Some(row) = inner
+                .store
+                .decision_scopes(&request.project)?
+                .into_iter()
+                .find(|row| row.scope == DecisionScope::OrdinaryAnswerAttention)
+            && row.enabled
+            && ENROLLMENT_BUILD
+        {
+            enrollments.push(AttentionEnrollment {
+                event_index: index,
+                judgment_id: request.id.clone(),
+                issuer: EnrollmentIssuer::DotAsk,
+                project: request.project.clone(),
+                scope: row.scope,
+                generation: row.generation,
+            });
+        }
+        Ok(StoreWrite {
+            events,
+            response,
+            attention_closures: closures,
+            attention_enrollments: enrollments,
+            ..StoreWrite::default()
+        })
+    }
+
+    // ---- 読み出し ----
+
+    /// 判断の説明（照合済みのパック、または旧控えの区分）。権限外・出さないセッションの判断待ちは
+    /// 「ない」と同じ応答にする。
+    pub fn decision_explanation(&self, id: &AttentionId) -> Result<DecisionExplanation, ApiError> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        let item = inner.store.attention(id)?;
+        if item.session.as_ref().is_some_and(|s| hidden.contains(s)) {
+            return Err(not_found(format!("判断待ち {id}")));
+        }
+        let mut explanation = DecisionExplanation {
+            judgment_id: id.clone(),
+            class: DecisionRecordClass::NoRecord,
+            pack: None,
+            unreproducible: false,
+            notes: Vec::new(),
+        };
+        match inner.store.decision_pack(id)? {
+            PackLookup::Verified(pack) => {
+                explanation.class = DecisionRecordClass::FormalPack;
+                explanation.pack = Some(project_pack(*pack, &mut explanation.notes));
+            }
+            PackLookup::Unreproducible(reason) => {
+                // 本文は返さず、再現不能として隔離する。現在の資料で補わない。
+                explanation.class = DecisionRecordClass::FormalPack;
+                explanation.unreproducible = true;
+                explanation.notes.push(format!("再現不能: {reason}"));
+            }
+            PackLookup::Missing => {
+                if lock(&self.decision_packs).has_receipt(id) {
+                    explanation.class = DecisionRecordClass::LegacyReceipt;
+                    explanation
+                        .notes
+                        .push("旧控え: 提示版・承認版の一致は未確認".into());
+                    explanation
+                        .notes
+                        .push("当時の提示内容の整合性は未検証".into());
+                } else if item.status != AttentionStatus::Open
+                    && (item.is_by_policy()
+                        || item.resolution == Some(AttentionResolution::Superseded))
+                {
+                    // 初版で③になるのは、既存フィールド（`by_policy`、Superseded）から確認できる場合だけ。
+                    // セッション終了などの原因は保存していないので、確認できず④になる。
+                    explanation.class = DecisionRecordClass::NotEligibleForLegacy;
+                } else {
+                    explanation.notes.push("記録なし・対象性未確認".into());
+                }
+            }
+        }
+        Ok(explanation)
+    }
+
+    /// 書き出し用のパック（#207）。企画を絞れる。照合に失敗したもの・出さないセッションの判断は入れない。
+    pub(super) fn export_decision_packs(
+        &self,
+        project: Option<&ProjectId>,
+    ) -> Result<Vec<ExportedDecisionPack>, ApiError> {
+        let inner = lock(&self.inner);
+        let state = inner.store.state()?;
+        let hidden = self.hidden_ids(&state);
+        let mut out = Vec::new();
+        for lookup in inner
+            .store
+            .decision_packs(project, super::export::DECISIONS_SCAN)?
+        {
+            let PackLookup::Verified(pack) = lookup else {
+                continue;
+            };
+            let visible = inner
+                .store
+                .attention(&pack.judgment_id)
+                .ok()
+                .is_some_and(|item| item.session.as_ref().is_none_or(|s| !hidden.contains(s)));
+            if visible {
+                let mut notes = Vec::new();
+                out.push(project_pack(*pack, &mut notes).into());
+            }
+        }
+        Ok(out)
+    }
+}
+
+// ---- 純粋な組み立て ----
+
+fn redact_reason(mut reason: DecisionReason) -> DecisionReason {
+    if let Some(text) = reason.text.take() {
+        let text = redact::redacted(text.trim());
+        reason.text = (!text.is_empty()).then_some(text);
+    }
+    reason
+}
+
+/// 伏字済みの文を、置換箇所の記録つきで作る。
+fn masked(path: &str, text: &str, replacements: &mut Vec<Replacement>) -> String {
+    match redact::redact(text) {
+        None => text.to_string(),
+        Some((out, found)) => {
+            for (kind, count) in found.kinds() {
+                for _ in 0..count {
+                    replacements.push(Replacement {
+                        path: path.to_string(),
+                        kind: kind.to_string(),
+                        marker: redact::mask_text(kind),
+                    });
+                }
+            }
+            out
+        }
+    }
+}
+
+/// 判断待ちから提示版（ID とハッシュは store が決める）を組み立てる。ライブの状態は読まない。
+pub(crate) fn build_presentation(
+    item: &AttentionItem,
+    enrollment: &DecisionEnrollment,
+) -> DecisionPresentation {
+    let mut replacements = Vec::new();
+    let ask = masked("ask", &item.ask, &mut replacements);
+    let options = item
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, label)| PresentedOption {
+            // 表示順と独立した安定キー。同じ判断待ちの中で、並びを変えても同じ案は同じキー。
+            key: format!("opt-{index}"),
+            label: masked(&format!("options[{index}]"), label, &mut replacements),
+        })
+        .collect();
+    let premise = item
+        .premise
+        .as_deref()
+        .map(|p| masked("premise", p, &mut replacements));
+    let how = item
+        .reversal
+        .as_ref()
+        .and_then(|plan| plan.how.as_deref())
+        .map(|h| masked("reversal.how", h, &mut replacements));
+    let missing: Vec<String> = crate::attention::packet_gaps(&{
+        let mut open = item.clone();
+        open.status = AttentionStatus::Open;
+        open
+    })
+    .into_iter()
+    .map(|gap| format!("{gap:?}").to_lowercase())
+    .collect();
+    let mut materials = Vec::new();
+    if let Some(premise) = &premise {
+        materials.push(DecisionMaterial {
+            material_id: "premise".into(),
+            origin: "attention".into(),
+            kind: "premise".into(),
+            stable_id: item.id.0.clone(),
+            version: None,
+            version_absent_reason: Some(
+                "判断待ちの前提は版を持たない（提示した要約を固定した）".into(),
+            ),
+            fetched_at: None,
+            status: "presented".into(),
+            excerpt: premise.clone(),
+            excerpt_hash: String::new(),
+        });
+    }
+    DecisionPresentation {
+        presentation_id: String::new(),
+        judgment_id: item.id.clone(),
+        project_id: enrollment.project.clone(),
+        scope: enrollment.scope,
+        presented_at: item.created_at,
+        snapshot: DecisionSnapshot {
+            model_version: PRESENTATION_MODEL_VERSION,
+            ask,
+            options,
+            multi_select: item.multi_select,
+            recommended_key: item.recommended.map(|index| format!("opt-{index}")),
+            recommendation_basis: item
+                .display
+                .as_ref()
+                .and_then(|d| d.recommendation.as_deref())
+                .map(|r| masked("recommendation", r, &mut replacements)),
+            risk: where_text(&item.risk),
+            reversibility: how.or_else(|| item.reversal.as_ref().map(|plan| format!("{plan:?}"))),
+            deadline: item.deadline,
+            premise,
+            missing,
+        },
+        materials,
+        session_refs: item
+            .session
+            .iter()
+            .map(|s| SessionRef {
+                session: s.0.clone(),
+                seq: None,
+            })
+            .collect(),
+        redaction: RedactionRecord {
+            ruleset_id: RULESET_ID.into(),
+            ruleset_version: RULESET_VERSION,
+            replacements,
+            missing: Vec::new(),
+            truncated: Vec::new(),
+        },
+        presentation_hash: String::new(),
+    }
+}
+
+/// enum を API と同じ snake_case の文字列にする。
+fn where_text<T: serde::Serialize>(value: &Option<T>) -> Option<String> {
+    match serde_json::to_value(value.as_ref()?) {
+        Ok(serde_json::Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// 読み取り・書き出しの投影：保存時の版を保ったまま、現在の伏字方針で再検査して、追加の伏字に印を付ける。
+/// 追加の伏字は原本の更新ではない（正本は変えない）。
+fn project_pack(
+    mut pack: DecisionExplanationPack,
+    notes: &mut Vec<String>,
+) -> DecisionExplanationPack {
+    let mut extra = Vec::new();
+    let mut fix = |path: &str, text: &mut String| {
+        if let Some((out, _)) = redact::redact(text) {
+            extra.push(path.to_string());
+            *text = out;
+        }
+    };
+    fix("snapshot.ask", &mut pack.snapshot.ask);
+    for (index, option) in pack.snapshot.options.iter_mut().enumerate() {
+        fix(&format!("snapshot.options[{index}]"), &mut option.label);
+    }
+    if let Some(premise) = &mut pack.snapshot.premise {
+        fix("snapshot.premise", premise);
+    }
+    for (index, material) in pack.materials.iter_mut().enumerate() {
+        fix(&format!("materials[{index}]"), &mut material.excerpt);
+    }
+    if let Some(reason) = pack
+        .resolution
+        .reason
+        .as_mut()
+        .and_then(|r| r.text.as_mut())
+    {
+        fix("resolution.reason", reason);
+    }
+    if !extra.is_empty() {
+        notes.push(format!(
+            "現在の伏字方針で追加の伏字を当てた（原本は更新していない）: {}",
+            extra.join(", ")
+        ));
+    }
+    pack
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enrollment() -> DecisionEnrollment {
+        DecisionEnrollment {
+            judgment_id: AttentionId("a".into()),
+            project: ProjectId("p".into()),
+            scope: DecisionScope::OrdinaryAnswerAttention,
+            generation: 1,
+            strict: true,
+        }
+    }
+
+    fn item() -> AttentionItem {
+        AttentionItem {
+            id: AttentionId("a".into()),
+            kind: AttentionKind::Decision,
+            status: AttentionStatus::Open,
+            ask: "どれにするか".into(),
+            options: vec!["A".into(), "B".into()],
+            multi_select: false,
+            recommended: Some(1),
+            work: None,
+            session: None,
+            permission: None,
+            answer: None,
+            created_at: Timestamp::from_unix_secs(1_796_117_400).unwrap(),
+            resolved_at: None,
+            deadline: None,
+            on_timeout: TimeoutDefault::Hold,
+            premise: Some("前提".into()),
+            replaces: None,
+            resolution: None,
+            risk: Some(RiskTier::Irreversible),
+            by_policy: None,
+            reversal: None,
+            display: None,
+        }
+    }
+
+    #[test]
+    fn the_presentation_keeps_keys_order_and_redacts_before_storing() {
+        let mut item = item();
+        item.ask = "鍵 ghp_abcdefghijklmnopqrstuvwxyz0123456789ABCD で聞く".into();
+        let draft = build_presentation(&item, &enrollment());
+        assert_eq!(draft.snapshot.options[0].key, "opt-0");
+        assert_eq!(draft.snapshot.recommended_key.as_deref(), Some("opt-1"));
+        assert!(
+            !draft.snapshot.ask.contains("ghp_"),
+            "{}",
+            draft.snapshot.ask
+        );
+        // 置換箇所は、パス・種類・マーカーだけ（元の値・位置・長さを持たない）。
+        let replacement = &draft.redaction.replacements[0];
+        assert_eq!(replacement.path, "ask");
+        assert!(!replacement.marker.contains("ghp_"));
+        assert_eq!(draft.materials[0].kind, "premise");
+        // 取得時刻を捏造しない。
+        assert!(draft.materials[0].fetched_at.is_none());
+        assert_eq!(draft.snapshot.risk.as_deref(), Some("irreversible"));
+    }
+
+    #[test]
+    fn unsupported_errors_are_recognised_for_422() {
+        assert!(is_unprocessable(&unsupported("x")));
+        assert!(!is_unprocessable(&conflict("x")));
+    }
+}

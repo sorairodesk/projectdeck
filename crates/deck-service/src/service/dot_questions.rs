@@ -616,12 +616,14 @@ impl Service {
             |a| a.ask == ask.question,
             now,
         )?;
-        let session = inner
+        let record = inner
             .store
             .coordinators()?
             .into_iter()
-            .find(|r| &r.id == coordinator)
-            .and_then(|r| r.session);
+            .find(|r| &r.id == coordinator);
+        // 判断の説明パック（#246）の登録の企画：サービスの永続的な関連付けで一意に決まるときだけ。
+        let enroll_project = record.as_ref().and_then(|r| r.project.clone());
+        let session = record.and_then(|r| r.session);
         let Ask {
             question,
             options,
@@ -635,6 +637,7 @@ impl Service {
             risk,
             reversal,
         } = ask;
+        let mut enroll = None;
         let id = match waiting {
             Some(id) => id,
             None => {
@@ -668,12 +671,21 @@ impl Service {
                     reversal,
                     display: None,
                 };
+                // 登録するのは、この新規の Open だけ（既存の Open を再利用するときは登録しない）。
+                if matches!(item.kind, AttentionKind::Decision | AttentionKind::Question)
+                    && let Some(project) = enroll_project
+                {
+                    enroll = Some(super::decision_explanation::EnrollRequest {
+                        id: id.clone(),
+                        project,
+                    });
+                }
                 events.push(DeckEvent::AttentionOpened(item));
                 id
             }
         };
         // 前の質問の失効と新しい質問は、1つのトランザクションで記録する。
-        self.record_all(&mut inner, now, events)?;
+        self.record_all_enrolling(&mut inner, now, events, enroll.as_ref())?;
         Ok(asked_reply(
             &id,
             &superseded,

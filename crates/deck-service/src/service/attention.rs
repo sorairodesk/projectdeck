@@ -15,6 +15,8 @@ impl Service {
         id: &AttentionId,
         request: AnswerRequest,
     ) -> Result<AttentionItem, ApiError> {
+        // 正式パックの対象（#246）の判断待ちは、共有の `deciding` や専用経路に入る前に断る。
+        self.guard_strict_route(id)?;
         // この答えで閉じたら、利用者が決めた判断として控えを残す（#246）。
         let _deciding = self.deciding(id, super::decision_packs::DecidedBy::User);
         let print = Self::fingerprint(AttentionRoute::AnswerAttention, &id.0, &request);
