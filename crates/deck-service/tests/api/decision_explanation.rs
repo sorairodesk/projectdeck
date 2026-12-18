@@ -174,7 +174,7 @@ async fn turning_the_scope_on_is_refused_without_the_build_feature() {
         .put_scopes(vec![("ordinary_answer_attention", true, 0)])
         .await;
     assert_eq!(response.status().as_u16(), 422);
-    assert!(!deck_service::DECISION_EXPLANATION_BUILD);
+    const { assert!(!deck_service::DECISION_EXPLANATION_BUILD) };
     assert_eq!(f.count("decision_explanation_scopes"), 0);
 }
 

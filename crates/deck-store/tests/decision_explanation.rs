@@ -320,7 +320,7 @@ mod without_the_build_feature {
             "{refused:?}"
         );
         assert!(f.store.decision_scopes(&project()).unwrap().is_empty());
-        assert!(!deck_store::ENROLLMENT_BUILD);
+        const { assert!(!deck_store::ENROLLMENT_BUILD) };
     }
 
     #[test]

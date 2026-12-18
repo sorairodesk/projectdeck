@@ -80,17 +80,16 @@ impl Service {
         self.check_project(&inner, project)?;
         let rows = inner.store.decision_scopes(project)?;
         let mut items: Vec<DecisionScopeSetting> = rows.iter().map(setting).collect();
-        for scope in [DecisionScope::OrdinaryAnswerAttention] {
-            if !items.iter().any(|s| s.scope == scope) {
-                items.push(DecisionScopeSetting {
-                    project: project.clone(),
-                    scope,
-                    enabled: false,
-                    revision: 0,
-                    generation: 0,
-                    state: DecisionScopeState::NotEnabled,
-                });
-            }
+        let scope = DecisionScope::OrdinaryAnswerAttention;
+        if !items.iter().any(|s| s.scope == scope) {
+            items.push(DecisionScopeSetting {
+                project: project.clone(),
+                scope,
+                enabled: false,
+                revision: 0,
+                generation: 0,
+                state: DecisionScopeState::NotEnabled,
+            });
         }
         Ok(DecisionScopeList { items })
     }
