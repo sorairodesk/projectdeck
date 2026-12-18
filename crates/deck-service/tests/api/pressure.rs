@@ -119,10 +119,7 @@ async fn legacy(h: &Harness, hold: Option<u32>, daily: Option<u32>, k: &str) -> 
     read(h.post(LIMITS, &limit(hold, daily, k)).await).await
 }
 
-fn reason<'r>(
-    response: &'r AttentionPressureResponse,
-    code: ReasonCode,
-) -> Vec<&'r PressureReason> {
+fn reason(response: &AttentionPressureResponse, code: ReasonCode) -> Vec<&PressureReason> {
     response
         .reasons
         .iter()

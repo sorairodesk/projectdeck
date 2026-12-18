@@ -585,8 +585,10 @@ mod tests {
 
     #[test]
     fn changing_a_trigger_needs_the_release_field_when_a_release_is_saved() {
-        let mut base = PressureRecord::default();
-        base.l1 = Some(stage(10, Some(8), Some(ReleaseSource::Explicit)));
+        let base = PressureRecord {
+            l1: Some(stage(10, Some(8), Some(ReleaseSource::Explicit))),
+            ..PressureRecord::default()
+        };
         let l3_room = 20;
         for new_trigger in [12, 6] {
             let mut put = request(Mode::Observe);
@@ -902,17 +904,17 @@ mod tests {
 
     #[test]
     fn a_stage_enters_at_the_trigger_holds_in_between_and_leaves_at_the_release() {
-        let mut record = PressureRecord::default();
-        record.l3_release = Some(8);
+        let mut record = PressureRecord {
+            l3_release: Some(8),
+            ..PressureRecord::default()
+        };
         let hold = 10;
         let mut since = next_since(&record, hold, Some(9), at(1));
         assert_eq!(since, [None; 3], "9 では入らない");
         record.since = next_since(&record, hold, Some(10), at(2));
         assert_eq!(record.since[2], Some(at(2)), "10 で入る");
-        for count in [9_u64] {
-            since = next_since(&record, hold, Some(count), at(3));
-            assert_eq!(since[2], Some(at(2)), "{count} は維持域");
-        }
+        since = next_since(&record, hold, Some(9), at(3));
+        assert_eq!(since[2], Some(at(2)), "9 は維持域");
         assert_eq!(
             next_since(&record, hold, Some(8), at(4))[2],
             None,
