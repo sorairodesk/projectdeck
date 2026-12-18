@@ -203,17 +203,25 @@ async fn an_operator_without_a_grant_cannot_pause_and_never_cancels() {
     );
 }
 
+/// 停止中は、利用者の発言でも統括 bot（Coordinator）のプロセスを新しく起こさない。
+async fn assert_no_coordinator_launch(h: &Harness) {
+    let _ = h
+        .post("/v2/coordinators/global/messages", &say("相談", "c1"))
+        .await;
+    assert!(
+        h.launched()
+            .iter()
+            .all(|spec| spec.role != SessionRole::Coordinator),
+        "停止中に統括 bot が起動された"
+    );
+}
+
 #[tokio::test]
 async fn the_fence_refuses_new_coordinator_launches_and_a_resume_reopens_it() {
     let h = harness();
     let status = pause_to_paused(&h);
     // 停止中は統括 bot を新しく起動しない。
-    error(
-        h.post("/v2/sessions", &start_request(SessionRole::Coordinator, "k"))
-            .await,
-        ApiErrorKind::Conflict,
-    )
-    .await;
+    assert_no_coordinator_launch(&h).await;
     // 作業用・会話用のセッション（利用者起点）は止めない。
     h.start(SessionRole::Work, "w").await;
     let resume = BotControlCommand {
@@ -334,10 +342,5 @@ async fn paused_survives_a_real_restart_and_an_active_fence_is_not_overwritten()
     assert_eq!(status.phase, BotPhase::Paused);
     assert_eq!(status.generation, generation);
     assert!(!h.service.bot_running());
-    error(
-        h.post("/v2/sessions", &start_request(SessionRole::Coordinator, "k"))
-            .await,
-        ApiErrorKind::Conflict,
-    )
-    .await;
+    assert_no_coordinator_launch(&h).await;
 }

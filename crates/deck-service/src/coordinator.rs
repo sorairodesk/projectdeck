@@ -650,6 +650,14 @@ impl Service {
         text: &str,
         images: &[ImageInput],
     ) -> Result<DotSent, ApiError> {
+        // bot 一時停止（#773）：停止中は、利用者の発言でも統括 bot のプロセスを新しく起こさない
+        // （別経路で bot の仕事を新規に起こさない。§3）。
+        if !self.bot_running() {
+            return Err(api_error(
+                ApiErrorKind::Conflict,
+                "bot_pause_fenced: bot は停止中（またはまだ状態を復元していない）ので、統括 bot へは送れない",
+            ));
+        }
         // ドレインの間は dot を起こさず、会話があれば順番待ちにためる（切り替えたあとの版が渡す）。
         if self.draining() {
             let session = lock(&self.dots)
