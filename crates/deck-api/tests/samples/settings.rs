@@ -103,6 +103,12 @@ pub fn cases() -> Vec<Case> {
         case("attention_pressure_policy_snapshot", pressure_snapshot()),
         case("attention_pressure_response", pressure_response()),
         case(
+            "attention_pressure_query",
+            AttentionPressureQuery {
+                project: ProjectId("project-deck".into()),
+            },
+        ),
+        case(
             "pressure_error_body",
             PressureFailure::new(
                 PressureErrorCode::InvalidPressurePolicy,

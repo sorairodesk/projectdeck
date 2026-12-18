@@ -854,13 +854,17 @@ async fn legacy_changes_that_keep_the_effective_limit_leave_the_new_policy_and_t
     legacy(&h, None, Some(5), "d").await;
     assert_eq!(generation(&h).await, g0 + 1, "日次の変更で世代を一度進める");
     legacy(&h, Some(10), Some(5), "ten").await;
-    assert_eq!(generation(&h).await, g0 + 2, "旧行ができる");
+    assert_eq!(
+        generation(&h).await,
+        g0 + 1,
+        "日次の変更で (10,5) の行ができているので、明示 10 の送り直しは同値で世代を進めない"
+    );
     legacy(&h, None, None, "del").await;
-    assert_eq!(generation(&h).await, g0 + 3, "旧行がなくなる");
+    assert_eq!(generation(&h).await, g0 + 2, "旧行がなくなる");
     legacy(&h, None, None, "del2").await;
     assert_eq!(
         generation(&h).await,
-        g0 + 3,
+        g0 + 2,
         "同値の更新（新しいキー）は世代を進めない"
     );
     let (snap, _) = snapshot(&h).await;
@@ -1463,7 +1467,10 @@ async fn a_failed_commit_changes_nothing_on_either_side_and_is_not_remembered() 
 
     fault.store(true, std::sync::atomic::Ordering::SeqCst);
     // 新 PUT：503 pressure_store_unavailable。設定・世代・応答の控えのどれも片側だけ確定しない。
-    let body = with(Mode::Observe, "put", |r| r.l1_trigger = Patch::Value(6));
+    let body = with(Mode::Observe, "put", |r| {
+        r.l1_trigger = Patch::Value(6);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
     refuse(
         put(&h, Some(&tag), &body).await,
         PressureErrorCode::PressureStoreUnavailable,
@@ -1496,7 +1503,10 @@ async fn an_older_etag_fails_with_412_after_a_legacy_change_that_came_first() {
     .await;
     let (_, stale) = snapshot(&h).await;
     legacy(&h, Some(7), None, "first").await;
-    let body = with(Mode::Observe, "late", |r| r.l1_trigger = Patch::Value(4));
+    let body = with(Mode::Observe, "late", |r| {
+        r.l1_trigger = Patch::Value(4);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
     refuse(
         put(&h, Some(&stale), &body).await,
         PressureErrorCode::ConfigGenerationConflict,
@@ -1517,8 +1527,14 @@ async fn concurrent_puts_with_one_key_change_the_state_once_and_agree_on_the_ans
     assert_eq!(snapshot(&h).await.0.config_generation, 1, "更新は一度だけ");
     // 別のキーの同時要求は、一方だけが更新し、もう一方は 412。
     let (_, tag) = snapshot(&h).await;
-    let x = with(Mode::Observe, "x", |r| r.l1_trigger = Patch::Value(6));
-    let y = with(Mode::Observe, "y", |r| r.l1_trigger = Patch::Value(7));
+    let x = with(Mode::Observe, "x", |r| {
+        r.l1_trigger = Patch::Value(6);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
+    let y = with(Mode::Observe, "y", |r| {
+        r.l1_trigger = Patch::Value(7);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
     let (rx, ry) = tokio::join!(put(&h, Some(&tag), &x), put(&h, Some(&tag), &y));
     let mut statuses = [rx.status().as_u16(), ry.status().as_u16()];
     statuses.sort_unstable();
@@ -1535,9 +1551,15 @@ async fn config_generation_moves_only_when_the_stored_state_changes() {
     let same = with(Mode::Observe, "b", |r| r.l1_trigger = Patch::Value(5));
     assert_eq!(apply(&h, &same).await.config_generation, 1);
     // A→B→A はそれぞれ進める。
-    let b = with(Mode::Observe, "c", |r| r.l1_trigger = Patch::Value(6));
+    let b = with(Mode::Observe, "c", |r| {
+        r.l1_trigger = Patch::Value(6);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
     assert_eq!(apply(&h, &b).await.config_generation, 2);
-    let a = with(Mode::Observe, "d", |r| r.l1_trigger = Patch::Value(5));
+    let a = with(Mode::Observe, "d", |r| {
+        r.l1_trigger = Patch::Value(5);
+        r.l1_release_below_or_at = Patch::Value(1);
+    });
     assert_eq!(apply(&h, &a).await.config_generation, 3);
     // 設定の削除後も世代は保持する。
     let del = with(Mode::Observe, "e", |r| r.l1_trigger = Patch::Null);
