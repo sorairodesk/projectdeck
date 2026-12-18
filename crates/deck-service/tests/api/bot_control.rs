@@ -242,3 +242,102 @@ async fn read_only_status_is_not_a_mutation_and_the_audit_keeps_the_reason() {
     let b: BotControlStatus = read(h.get(PATH).await).await;
     assert_eq!(a.revision, b.revision);
 }
+
+/// `/mcp-duet` の `bot_control_status` を呼ぶ。`bearer` は `Authorization: Bearer` に載せる。
+async fn mcp_status(h: &Harness, bearer: Option<&str>) -> (bool, String) {
+    let app = mcp_router(h.service.clone());
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "bot_control_status", "arguments": {} },
+    });
+    let mut request = Request::post(DUET_MCP_PATH)
+        .header(header::HOST, "127.0.0.1:5000")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = bearer {
+        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    let reply: serde_json::Value = read(
+        app.oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let result = &reply["result"];
+    (
+        result["isError"].as_bool().unwrap(),
+        result["content"][0]["text"].as_str().unwrap().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn the_mcp_status_read_needs_an_owner_issued_delegation() {
+    let h = harness();
+    // 委任なし・でたらめなトークンは断り、判断待ちも起票しない。
+    let (denied, _) = mcp_status(&h, None).await;
+    assert!(denied);
+    let (denied, _) = mcp_status(&h, Some("nope")).await;
+    assert!(denied);
+    assert!(h.state().await.attention.is_empty());
+
+    let issued = run(&h, command(BotOperation::IssueReadDelegation, "d1", 0)).unwrap();
+    let token = issued.issued_token.clone().unwrap();
+    let (is_error, text) = mcp_status(&h, Some(&token)).await;
+    assert!(!is_error, "{text}");
+    assert!(text.contains("running"), "{text}");
+    // 読むだけで、状態の版は動かない。
+    assert_eq!(h.service.bot_status().unwrap().revision, issued.status.revision);
+
+    // 15 分ちょうどで失効（更新なし）。
+    h.clock.0.fetch_add(15 * 60 - 1, std::sync::atomic::Ordering::SeqCst);
+    assert!(!mcp_status(&h, Some(&token)).await.0);
+    h.clock.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(mcp_status(&h, Some(&token)).await.0, "now >= expires_at は拒否");
+}
+
+#[tokio::test]
+async fn a_revoked_delegation_and_a_non_owner_issue_are_refused() {
+    let h = harness();
+    let issued = run(&h, command(BotOperation::IssueReadDelegation, "d1", 0)).unwrap();
+    let token = issued.issued_token.clone().unwrap();
+    assert!(!mcp_status(&h, Some(&token)).await.0);
+    let revoke = BotControlCommand {
+        approval_id: issued.issued_id.clone(),
+        ..command(BotOperation::RevokeReadDelegation, "d2", 0)
+    };
+    run(&h, revoke).unwrap();
+    assert!(mcp_status(&h, Some(&token)).await.0);
+    // 運用管理者は委任を発行できない。
+    let operator = BotActor::Operator("ops".into());
+    let denied = h
+        .service
+        .bot_command(&operator, "web", command(BotOperation::IssueReadDelegation, "d3", 0))
+        .unwrap_err();
+    assert_eq!(denied.kind, ApiErrorKind::Forbidden);
+}
+
+#[tokio::test]
+async fn paused_survives_a_real_restart_and_an_active_fence_is_not_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let location = StoreLocation {
+        database: dir.path().join("deck.sqlite3"),
+        backup_dir: dir.path().join("backups"),
+    };
+    let generation = {
+        let h = harness_with(SqliteStore::open(location.clone()).unwrap());
+        let status = pause_to_paused(&h);
+        assert_eq!(status.phase, BotPhase::Paused);
+        status.generation
+    };
+    // サービスを作り直しても Paused のまま（Running で上書きしない）。
+    let h = harness_with(SqliteStore::open(location).unwrap());
+    let status = h.service.bot_status().unwrap();
+    assert_eq!(status.phase, BotPhase::Paused);
+    assert_eq!(status.generation, generation);
+    assert!(!h.service.bot_running());
+    error(
+        h.post("/v2/sessions", &start_request(SessionRole::Coordinator, "k"))
+            .await,
+        ApiErrorKind::Conflict,
+    )
+    .await;
+}

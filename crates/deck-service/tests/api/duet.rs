@@ -36,6 +36,7 @@ async fn duet_gateway_reads_the_deck_and_talks_to_dots() {
             "deck_work",
             "list_dots",
             "read_dot",
+            "bot_control_status",
             "send_to_dot"
         ]
     );
@@ -46,7 +47,13 @@ async fn duet_gateway_reads_the_deck_and_talks_to_dots() {
         .collect();
     assert_eq!(
         read_only,
-        ["deck_state", "deck_work", "list_dots", "read_dot"]
+        [
+            "deck_state",
+            "deck_work",
+            "list_dots",
+            "read_dot",
+            "bot_control_status"
+        ]
     );
 
     // 全企画を読める。Track を直接動かすツールはない。
